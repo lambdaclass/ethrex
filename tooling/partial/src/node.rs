@@ -712,7 +712,7 @@ impl Node {
                 .push(next_base_fee(last.header(), config));
             history
                 .base_fee_per_blob_gas
-                .push(next_blob_base_fee(last.header(), config));
+                .push(next_blob_base_fee(last.header(), config)?);
         }
         Ok(history)
     }
@@ -798,11 +798,19 @@ fn blob_base_fee(header: &BlockHeader, config: &ChainConfig) -> U256 {
     )
 }
 
-fn next_blob_base_fee(header: &BlockHeader, config: &ChainConfig) -> U256 {
+fn next_blob_base_fee(header: &BlockHeader, config: &ChainConfig) -> Result<U256, NodeError> {
     let Some(schedule) = config.get_fork_blob_schedule(header.timestamp) else {
-        return U256::zero();
+        return Ok(U256::zero());
     };
     let fork = config.fork(header.timestamp);
-    let excess = ethrex_common::types::calc_excess_blob_gas(header, schedule, fork);
-    calculate_base_fee_per_blob_gas(excess, schedule.base_fee_update_fraction)
+    let excess =
+        ethrex_common::types::calc_excess_blob_gas(header, schedule, fork).ok_or_else(|| {
+            NodeError::Unsupported {
+                what: "a head without a valid excess blob gas for its child".into(),
+            }
+        })?;
+    Ok(calculate_base_fee_per_blob_gas(
+        excess,
+        schedule.base_fee_update_fraction,
+    ))
 }

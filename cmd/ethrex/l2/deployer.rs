@@ -1,7 +1,7 @@
 use std::{
     fs::{File, OpenOptions, read_to_string},
     io::{BufWriter, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
     str::FromStr,
 };
@@ -9,12 +9,16 @@ use std::{
 use bytes::Bytes;
 use clap::Parser;
 use ethrex_common::H256;
+use ethrex_common::constants::TX_MAX_GAS_LIMIT_AMSTERDAM;
 use ethrex_common::utils::keccak;
 use ethrex_common::{
     Address, U256,
-    types::{Genesis, TxType},
+    types::{Genesis, GenesisError, TxType, child_gas_limits},
 };
-use ethrex_l2::{sequencer::utils::get_git_commit_hash, utils::test_data_io::read_genesis_file};
+use ethrex_l2::sequencer::native_rollup::settlement::{
+    BLOCK_INPUT_RESERVE, MIN_L2_GAS_LIMIT, can_settle, check_l2_rules,
+};
+use ethrex_l2::sequencer::utils::get_git_commit_hash;
 use ethrex_l2_common::{calldata::Value, prover::ProverType, utils::get_address_from_secret_key};
 use ethrex_l2_rpc::signer::{LocalSigner, Signer};
 use ethrex_l2_sdk::{
@@ -503,7 +507,7 @@ impl Default for DeployerOptions {
             // caps a tx's regular gas at TX_MAX_GAS_LIMIT_AMSTERDAM (2^24 ≈ 16.77M), so
             // l2GasLimit must stay below that (with headroom for the witness charge and
             // the 63/64 call-gas rule) or advance() can never fund EXECUTE. 15M leaves
-            // ~1.4M of headroom for the per-byte witness charge.
+            // room for an EXECUTE input of ~43 KB; see `native_rollup::settlement`.
             l2_gas_limit: 15_000_000,
             use_compiled_genesis: true,
             router: None,
@@ -554,6 +558,8 @@ pub enum DeployerError {
     BytecodeNotFound,
     #[error("Failed to parse genesis")]
     Genesis,
+    #[error("Failed to read the genesis {0}: {1}")]
+    GenesisFile(PathBuf, GenesisError),
     #[error("Transaction receipt error")]
     TransactionReceiptError,
 }
@@ -654,6 +660,22 @@ pub struct ContractAddresses {
     pub timelock_address: Option<Address>,
 }
 
+fn read_genesis(path: &Path) -> Result<Genesis, DeployerError> {
+    Genesis::try_from(path).map_err(|e| DeployerError::GenesisFile(path.to_path_buf(), e))
+}
+
+/// The genesis of the L1, whose rich accounts make the deposits of `--deposit-rich`.
+fn read_l1_genesis(opts: &DeployerOptions) -> Result<Genesis, DeployerError> {
+    if opts.use_compiled_genesis {
+        return serde_json::from_str(LOCAL_DEVNET_GENESIS_CONTENTS)
+            .map_err(|_| DeployerError::Genesis);
+    }
+    let genesis_path = opts.genesis_l1_path.as_ref();
+    read_genesis(genesis_path.ok_or(DeployerError::ConfigValueNotSet(
+        "--genesis-l1-path".to_string(),
+    ))?)
+}
+
 pub async fn deploy_l1_contracts(
     opts: DeployerOptions,
 ) -> Result<ContractAddresses, DeployerError> {
@@ -675,12 +697,14 @@ pub async fn deploy_l1_contracts(
     let genesis: Genesis = if opts.use_compiled_genesis {
         serde_json::from_str(LOCAL_DEVNETL2_GENESIS_CONTENTS).map_err(|_| DeployerError::Genesis)?
     } else {
-        read_genesis_file(
-            opts.genesis_l2_path
-                .to_str()
-                .ok_or(DeployerError::FailedToGetStringFromPath)?,
-        )
+        read_genesis(&opts.genesis_l2_path)?
     };
+    // Only the deposits need it, and they come last. One that cannot be read stops the deployment
+    // here, before anything is sent to the L1.
+    let genesis_l1 = opts
+        .deposit_rich
+        .then(|| read_l1_genesis(&opts))
+        .transpose()?;
 
     let (contract_addresses, deploy_tx_hashes) =
         deploy_contracts(&eth_client, &opts, &signer).await?;
@@ -722,12 +746,17 @@ pub async fn deploy_l1_contracts(
         });
     }
 
-    if opts.deposit_rich {
-        let _ = make_deposits(contract_addresses.bridge_address, &eth_client, &opts)
-            .await
-            .inspect_err(|err| {
-                warn!("Failed to make deposits: {err}");
-            });
+    if let Some(genesis_l1) = genesis_l1 {
+        let _ = make_deposits(
+            contract_addresses.bridge_address,
+            &eth_client,
+            &opts,
+            &genesis_l1,
+        )
+        .await
+        .inspect_err(|err| {
+            warn!("Failed to make deposits: {err}");
+        });
     }
 
     write_contract_addresses_to_env(contract_addresses.clone(), opts.env_file_path)?;
@@ -1582,22 +1611,9 @@ async fn make_deposits(
     bridge: Address,
     eth_client: &EthClient,
     opts: &DeployerOptions,
+    genesis: &Genesis,
 ) -> Result<(), DeployerError> {
     trace!("Making deposits");
-
-    let genesis: Genesis = if opts.use_compiled_genesis {
-        serde_json::from_str(LOCAL_DEVNET_GENESIS_CONTENTS).map_err(|_| DeployerError::Genesis)?
-    } else {
-        read_genesis_file(
-            opts.genesis_l1_path
-                .clone()
-                .ok_or(DeployerError::ConfigValueNotSet(
-                    "--genesis-l1-path".to_string(),
-                ))?
-                .to_str()
-                .ok_or(DeployerError::FailedToGetStringFromPath)?,
-        )
-    };
 
     let pks = if let Some(path) = &opts.private_keys_file_path {
         &read_to_string(path).map_err(|_| DeployerError::FailedToGetStringFromPath)?
@@ -1799,11 +1815,8 @@ pub async fn deploy_native_rollup_contracts(
     // 2. Read the existing L2 genesis (preserves system contracts and other
     //    pre-configured entries), then merge deployer-generated accounts on top.
     let genesis_path = &opts.genesis_l2_path;
-    let mut genesis = read_genesis_file(
-        genesis_path
-            .to_str()
-            .ok_or_else(|| DeployerError::InternalError("invalid genesis path".into()))?,
-    );
+    let mut genesis = read_genesis(genesis_path)?;
+    check_native_l2_gas_limit(&genesis, opts.l2_gas_limit)?;
     let deployer_alloc = build_native_l2_alloc(relayer_address)?;
     for (addr, account) in deployer_alloc {
         genesis.alloc.insert(addr, account);
@@ -1847,22 +1860,6 @@ pub async fn deploy_native_rollup_contracts(
             "NativeRollup FINALITY_DELAY set to 0 (instant finality). LOCAL DEMO ONLY — \
              a production deployment must use a reorg-safe delay."
         );
-    }
-    // advance() re-executes the whole L2 block inside one L1 tx via the EXECUTE
-    // precompile, so l2GasLimit can't exceed the L1 per-tx gas cap (EIP-7825) or
-    // every advance() runs out of gas — and l2GasLimit is immutable, so that would
-    // brick the rollup for good. Fail loud here rather than let the CLI's 30M
-    // default (or any oversized value) get baked in. Mirrors the constructor's
-    // MAX_L2_GAS_LIMIT require; deployments should leave headroom for the
-    // precompile's witness/bookkeeping gas (the docs/Makefile use 15000000).
-    if opts.l2_gas_limit > ethrex_common::constants::TX_MAX_GAS_LIMIT_AMSTERDAM {
-        return Err(DeployerError::InternalError(format!(
-            "--l2-gas-limit {} exceeds the native-rollup cap of {} (EIP-7825 per-tx gas limit). \
-             advance() re-executes the L2 block in a single L1 tx, so a larger value bricks the \
-             immutable contract. Use a smaller value (e.g. 15000000).",
-            opts.l2_gas_limit,
-            ethrex_common::constants::TX_MAX_GAS_LIMIT_AMSTERDAM,
-        )));
     }
     let constructor_args = encode_calldata(
         "constructor(bytes32,bytes32,uint256,uint256,address,uint256)",
@@ -1954,6 +1951,52 @@ pub async fn deploy_native_rollup_contracts(
     Ok(contract_address)
 }
 
+/// Check that a native rollup L2 that starts from `genesis` can run with `l2_gas_limit`, which
+/// the NativeRollup contract never changes: `advance()` settles only blocks with this gas limit,
+/// in order, so if block 1 cannot be settled no block ever is.
+fn check_native_l2_gas_limit(genesis: &Genesis, l2_gas_limit: u64) -> Result<(), DeployerError> {
+    // advance() re-executes the whole L2 block inside one L1 tx via the EXECUTE
+    // precompile, and has to pay for the block's gas limit and witness under the L1
+    // per-tx gas cap (EIP-7825). Fail loud here rather than let the CLI's 30M default
+    // (or any oversized value) get to the constructor, which checks the same.
+    if !can_settle(l2_gas_limit, BLOCK_INPUT_RESERVE, 1) {
+        return Err(DeployerError::InternalError(format!(
+            "with --l2-gas-limit {l2_gas_limit}, advance() cannot settle a block: it re-executes \
+             the block in a single L1 tx, whose regular gas is capped at \
+             {TX_MAX_GAS_LIMIT_AMSTERDAM} (EIP-7825). Use a smaller value (e.g. 15000000)."
+        )));
+    }
+    // The constructor checks this too, but after the genesis is written and the
+    // deployment is paid for.
+    if l2_gas_limit < MIN_L2_GAS_LIMIT {
+        return Err(DeployerError::InternalError(format!(
+            "with --l2-gas-limit {l2_gas_limit}, no block can deliver an L1 message, and the \
+             NativeRollup constructor refuses it. Use at least {MIN_L2_GAS_LIMIT}."
+        )));
+    }
+    check_l2_rules(genesis).map_err(DeployerError::InternalError)?;
+    // By those rules, the gas limit of block 1, as of any other block, is less than a 1024th
+    // of its parent's away from it. Only the block that activates London can have twice that.
+    let reachable = child_gas_limits(genesis.gas_limit, 1);
+    if !reachable
+        .as_ref()
+        .is_some_and(|limits| limits.contains(&l2_gas_limit))
+    {
+        return Err(DeployerError::InternalError(format!(
+            "block 1 cannot have the gas limit of --l2-gas-limit {l2_gas_limit}, which advance() \
+             requires of every block: the gas limit of the L2 genesis is {}, so block 1 can have \
+             {}. Set the genesis gasLimit to {l2_gas_limit:#x}.",
+            genesis.gas_limit,
+            reachable.map_or("none".to_string(), |limits| format!(
+                "{} to {}",
+                limits.start(),
+                limits.end()
+            )),
+        )));
+    }
+    Ok(())
+}
+
 /// Build the deployer-generated alloc entries for the native rollup L2.
 ///
 /// Returns the accounts that the deployer needs to inject: L2Bridge predeploy,
@@ -2020,4 +2063,305 @@ fn build_native_l2_alloc(
     }
 
     Ok(alloc)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use ethrex_blockchain::payload::{BuildPayloadArgs, create_payload};
+    use ethrex_common::genesis_utils::write_genesis_as_json;
+    use ethrex_common::types::block_execution_witness::amsterdam_chain_config;
+    use ethrex_common::types::{ChainConfig, ELASTICITY_MULTIPLIER, validate_block_header};
+    use ethrex_l2::utils::test_data_io::read_genesis_file;
+    use ethrex_storage::{EngineType, Store};
+    use std::time::Duration;
+
+    const NATIVE_L2_GENESIS: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../fixtures/genesis/native_l2.json"
+    );
+
+    /// Whether the EXECUTE precompile takes the header of the block 1 that the L2 makes from
+    /// `genesis`, for a gas limit of `l2_gas_limit`.
+    async fn execute_takes_block_1(genesis: &Genesis, l2_gas_limit: u64) -> bool {
+        let mut store = Store::new("", EngineType::InMemory).unwrap();
+        store.add_initial_state(genesis.clone()).await.unwrap();
+        let parent = genesis.get_block().header;
+        let arguments = BuildPayloadArgs {
+            parent: parent.hash(),
+            timestamp: parent.timestamp + 1,
+            fee_recipient: Address::zero(),
+            random: H256::zero(),
+            withdrawals: Some(vec![]),
+            beacon_root: Some(H256::zero()),
+            slot_number: Some(1),
+            version: 3,
+            elasticity_multiplier: ELASTICITY_MULTIPLIER,
+            gas_ceil: l2_gas_limit,
+        };
+        let Ok(block) = create_payload(&arguments, &store, Bytes::new()) else {
+            return false;
+        };
+        let config = amsterdam_chain_config(genesis.config.chain_id);
+        block.header.gas_limit == l2_gas_limit
+            && validate_block_header(&block.header, &parent, &config, ELASTICITY_MULTIPLIER).is_ok()
+    }
+
+    /// Block 1 can have only a gas limit less than a 1024th of the genesis' away from it, by the
+    /// rules of the EXECUTE precompile.
+    #[tokio::test]
+    async fn native_l2_gas_limit_has_to_be_reachable_from_the_genesis() {
+        let mut genesis = read_genesis_file(NATIVE_L2_GENESIS).unwrap();
+        assert_eq!(genesis.gas_limit, 15_000_000);
+        for (l2_gas_limit, reachable) in [
+            (15_000_000, true),
+            (14_985_353, true),
+            (14_985_352, false),
+            (15_014_647, true),
+            (15_014_648, false),
+            (12_000_000, false),
+            (0, false),
+        ] {
+            let check = check_native_l2_gas_limit(&genesis, l2_gas_limit);
+            assert_eq!(check.is_ok(), reachable, "{l2_gas_limit}: {check:?}");
+            let settles = execute_takes_block_1(&genesis, l2_gas_limit).await;
+            assert_eq!(settles, reachable, "{l2_gas_limit}");
+        }
+        // The block that activates London is bounded by twice the gas limit of its parent. The L2
+        // can make it, but the EXECUTE precompile has London active in the genesis.
+        genesis.config.london_block = Some(1);
+        for (genesis_gas_limit, l2_gas_limit) in [
+            (7_500_000, 15_000_000),
+            (7_500_000, 7_500_000),
+            (15_000_000, 15_000_000),
+        ] {
+            genesis.gas_limit = genesis_gas_limit;
+            let check = check_native_l2_gas_limit(&genesis, l2_gas_limit);
+            let error = check.unwrap_err().to_string();
+            assert!(error.contains("has to activate London"), "{error}");
+            assert!(!execute_takes_block_1(&genesis, l2_gas_limit).await);
+        }
+        genesis.config.london_block = Some(0);
+        genesis.gas_limit = 7_500_000;
+        assert!(check_native_l2_gas_limit(&genesis, 15_000_000).is_err());
+        assert!(!execute_takes_block_1(&genesis, 15_000_000).await);
+        assert!(check_native_l2_gas_limit(&genesis, 7_500_000).is_ok());
+        assert!(execute_takes_block_1(&genesis, 7_500_000).await);
+        genesis.config.amsterdam_time = None;
+        assert!(check_native_l2_gas_limit(&genesis, 7_500_000).is_err());
+        genesis.config.amsterdam_time = Some(0);
+        // Reachable, but over what one L1 transaction can settle, or under what it takes to
+        // deliver an L1 message.
+        for (gas_limit, accepted) in [
+            (TX_MAX_GAS_LIMIT_AMSTERDAM, false),
+            (30_000_000, false),
+            (400_000, false),
+            (MIN_L2_GAS_LIMIT - 1, false),
+            (MIN_L2_GAS_LIMIT, true),
+        ] {
+            genesis.gas_limit = gas_limit;
+            let check = check_native_l2_gas_limit(&genesis, gas_limit);
+            assert_eq!(check.is_ok(), accepted, "{gas_limit}: {check:?}");
+        }
+    }
+
+    /// The deployment stops at a gas limit that no block 1 can have, or that the constructor
+    /// refuses, before it writes the genesis or sends anything to the L1.
+    #[tokio::test]
+    async fn native_deployment_stops_at_a_gas_limit_that_cannot_work() {
+        let mut genesis = read_genesis_file(NATIVE_L2_GENESIS).unwrap();
+        for (genesis_gas_limit, london_block, l2_gas_limit, reason) in [
+            (
+                15_000_000,
+                0,
+                12_000_000,
+                "block 1 cannot have the gas limit",
+            ),
+            (
+                7_500_000,
+                0,
+                15_000_000,
+                "block 1 cannot have the gas limit",
+            ),
+            (7_500_000, 1, 15_000_000, "has to activate London"),
+            (400_000, 0, 400_000, "no block can deliver an L1 message"),
+            (30_000_000, 0, 30_000_000, "advance() cannot settle a block"),
+        ] {
+            genesis.gas_limit = genesis_gas_limit;
+            genesis.config.london_block = Some(london_block);
+            let dir = tempfile::tempdir().unwrap();
+            let genesis_l2_path = dir.path().join("native_l2.json");
+            write_genesis_as_json(genesis.clone(), &genesis_l2_path).unwrap();
+            let before = std::fs::read(&genesis_l2_path).unwrap();
+            let options = DeployerOptions {
+                native_rollups: true,
+                native_rollups_relayer_pk: Some(SecretKey::from_slice(&[1; 32]).unwrap()),
+                native_rollups_finality_delay: Some(0),
+                genesis_l2_path: genesis_l2_path.clone(),
+                l2_gas_limit,
+                ..Default::default()
+            };
+            let error = deploy_native_rollup_contracts(options).await.unwrap_err();
+            assert!(error.to_string().contains(reason), "{error}");
+            assert_eq!(std::fs::read(genesis_l2_path).unwrap(), before);
+        }
+    }
+
+    /// A genesis that cannot be read stops the deployments with an error that names it, before they
+    /// send anything to the L1. The one of the L1 is only for the deposits.
+    #[tokio::test]
+    async fn deployments_stop_at_a_genesis_that_cannot_be_read() {
+        let l1 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l1.set_nonblocking(true).unwrap();
+        let rpc_url = Url::parse(&format!("http://{}", l1.local_addr().unwrap())).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let genesis = std::fs::read(NATIVE_L2_GENESIS).unwrap();
+        // This L1 never answers, so a deployment that asks it for something would not end.
+        let deploy_stack = async |options| {
+            let deployment = deploy_l1_contracts(options);
+            let result = tokio::time::timeout(Duration::from_secs(60), deployment).await;
+            result.expect("no request to the L1").map(|_| ())
+        };
+        for (name, contents, reason) in [
+            ("missing.json", None, "open"),
+            ("empty.json", Some(&[][..]), "decode"),
+            ("text.json", Some(&b"no genesis"[..]), "decode"),
+            ("other.json", Some(&b"{\"config\": 1}"[..]), "decode"),
+            ("cut.json", Some(&genesis[..genesis.len() / 2]), "decode"),
+        ] {
+            let unreadable = dir.path().join(name);
+            if let Some(contents) = contents {
+                std::fs::write(&unreadable, contents).unwrap();
+            }
+            let options = || DeployerOptions {
+                rpc_url: rpc_url.clone(),
+                native_rollups_relayer_pk: Some(SecretKey::from_slice(&[1; 32]).unwrap()),
+                native_rollups_finality_delay: Some(0),
+                genesis_l2_path: unreadable.clone(),
+                use_compiled_genesis: false,
+                ..Default::default()
+            };
+            let native = deploy_native_rollup_contracts(options()).await.map(|_| ());
+            let stack = deploy_stack(options()).await;
+            let deposits = deploy_stack(DeployerOptions {
+                deposit_rich: true,
+                genesis_l1_path: Some(unreadable.clone()),
+                genesis_l2_path: NATIVE_L2_GENESIS.into(),
+                ..options()
+            });
+            for result in [native, stack, deposits.await] {
+                let error = result.unwrap_err();
+                assert!(matches!(error, DeployerError::GenesisFile(..)), "{error}");
+                let error = error.to_string();
+                assert!(error.contains(name) && error.contains(reason), "{error}");
+            }
+            assert_eq!(unreadable.exists(), contents.is_some());
+        }
+        let options = |deposit_rich| DeployerOptions {
+            rpc_url: rpc_url.clone(),
+            deposit_rich,
+            genesis_l1_path: None,
+            genesis_l2_path: NATIVE_L2_GENESIS.into(),
+            use_compiled_genesis: false,
+            ..Default::default()
+        };
+        let error = deploy_stack(options(true)).await.unwrap_err().to_string();
+        assert!(error.contains("--genesis-l1-path"), "{error}");
+        let connection = l1.accept().map(|(_, address)| address);
+        assert_eq!(
+            connection.unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+
+        // Without the deposits, the deployment goes on to the L1.
+        let l1 = tokio::net::TcpListener::from_std(l1).unwrap();
+        tokio::select! {
+            connection = l1.accept() => assert!(connection.is_ok()),
+            result = deploy_stack(options(false)) => panic!("no request to the L1: {result:?}"),
+        }
+    }
+
+    /// A path of a file on Unix, where paths do not have to be UTF-8.
+    #[cfg(unix)]
+    fn path_that_is_not_utf8(dir: &tempfile::TempDir) -> PathBuf {
+        use std::os::unix::ffi::OsStrExt;
+        let name = std::ffi::OsStr::from_bytes(b"genesis-\xff.json");
+        let path = dir.path().join(name);
+        assert!(path.to_str().is_none());
+        path
+    }
+
+    // The file systems of macOS refuse to make a file with such a name.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn genesis_at_a_path_that_is_not_utf8_is_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = path_that_is_not_utf8(&dir);
+        std::fs::copy(NATIVE_L2_GENESIS, &path).unwrap();
+        let expected = read_genesis_file(NATIVE_L2_GENESIS).unwrap().get_block();
+        assert_eq!(read_genesis(&path).unwrap().get_block(), expected);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn missing_genesis_at_a_path_that_is_not_utf8_is_an_error_with_that_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = path_that_is_not_utf8(&dir);
+        match read_genesis(&missing).unwrap_err() {
+            DeployerError::GenesisFile(path, GenesisError::File(error)) => {
+                assert_eq!(path, missing);
+                assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+            }
+            error => panic!("{error}"),
+        }
+    }
+
+    /// The deployment stops at a genesis whose blocks would have other rules than those that
+    /// advance() checks them by, before it writes the genesis or sends anything to the L1.
+    #[tokio::test]
+    async fn native_deployment_stops_at_a_genesis_with_other_rules_than_advance() {
+        type Change = fn(&mut ChainConfig);
+        let l1 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l1.set_nonblocking(true).unwrap();
+        let rpc_url = format!("http://{}", l1.local_addr().unwrap());
+        let refused: [(&str, Change); 6] = [
+            ("cannot schedule LStar", |c| c.lstar_time = Some(0)),
+            ("cannot schedule LStar", |c| c.lstar_time = Some(u64::MAX)),
+            ("cannot schedule Hegota", |c| c.hegota_time = Some(0)),
+            ("has to activate Amsterdam", |c| c.amsterdam_time = Some(1)),
+            ("has to activate Osaka", |c| c.osaka_time = Some(1)),
+            ("has the deposit contract", |c| {
+                c.deposit_contract_address = Address::repeat_byte(0xd0)
+            }),
+        ];
+        for (reason, change) in refused {
+            let mut genesis = read_genesis_file(NATIVE_L2_GENESIS).unwrap();
+            change(&mut genesis.config);
+            let dir = tempfile::tempdir().unwrap();
+            let genesis_l2_path = dir.path().join("native_l2.json");
+            write_genesis_as_json(genesis.clone(), &genesis_l2_path).unwrap();
+            let before = std::fs::read(&genesis_l2_path).unwrap();
+            let options = DeployerOptions {
+                rpc_url: Url::parse(&rpc_url).unwrap(),
+                native_rollups: true,
+                native_rollups_relayer_pk: Some(SecretKey::from_slice(&[1; 32]).unwrap()),
+                native_rollups_finality_delay: Some(0),
+                genesis_l2_path: genesis_l2_path.clone(),
+                l2_gas_limit: genesis.gas_limit,
+                ..Default::default()
+            };
+            // This L1 never answers, so a deployment that asks it for something would not end.
+            let deployment = deploy_native_rollup_contracts(options);
+            let result = tokio::time::timeout(Duration::from_secs(60), deployment).await;
+            let error = result.expect("no request to the L1").unwrap_err();
+            assert!(error.to_string().contains(reason), "{reason}: {error}");
+            assert_eq!(std::fs::read(genesis_l2_path).unwrap(), before);
+            let connection = l1.accept().map(|(_, address)| address);
+            assert_eq!(
+                connection.unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+        }
+    }
 }

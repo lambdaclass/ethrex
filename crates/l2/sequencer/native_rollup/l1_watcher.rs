@@ -3,6 +3,11 @@
 //! `EnqueueL1Messages` messages. There is no shared queue: the producer owns a
 //! private `pending_l1_messages` `VecDeque` that only it mutates (this is
 //! distinct from the contract's on-chain `pendingL1Messages` array).
+//!
+//! It reads only finalized L1 blocks. An L2 block commits to the hashes of the
+//! messages it processes, and `NativeRollup.advance()` settles it only if the
+//! contract has the same ones: a message from an L1 block that a reorg replaces
+//! would leave the L2 with a block that can never be settled.
 
 use std::sync::LazyLock;
 use std::time::Duration;
@@ -11,8 +16,11 @@ use bytes::Bytes;
 use ethrex_common::utils::keccak;
 use ethrex_common::{Address, H256, U256};
 use ethrex_crypto::keccak::keccak_hash;
-use ethrex_l2_sdk::{get_last_fetched_l1_block, get_native_rollup_l1_message_index};
+use ethrex_l2_sdk::{
+    get_native_rollup_finalized_deployment_block, get_native_rollup_l1_message_index,
+};
 use ethrex_rpc::clients::eth::EthClient;
+use ethrex_rpc::types::block_identifier::{BlockIdentifier, BlockTag};
 use ethrex_rpc::types::receipt::RpcLog;
 use spawned_concurrency::{
     actor,
@@ -25,10 +33,11 @@ use tracing::{debug, error, info};
 use super::block_producer::{NativeBlockProducer, native_block_producer_protocol};
 use super::types::L1Message;
 
-/// Cached event topic: keccak256("L1MessageRecorded(address,address,uint256,uint256,bytes,uint256)")
+/// Cached event topic, of [`NativeL1Watcher::parse_l1_message_recorded`].
 /// Must stay in sync with the event declaration in NativeRollup.sol.
-static L1_MESSAGE_RECORDED_TOPIC: LazyLock<H256> =
-    LazyLock::new(|| keccak(b"L1MessageRecorded(address,address,uint256,uint256,bytes,uint256)"));
+pub(super) static L1_MESSAGE_RECORDED_TOPIC: LazyLock<H256> = LazyLock::new(|| {
+    keccak(b"L1MessageRecorded(address,address,address,uint256,uint256,bytes,uint256)")
+});
 
 #[protocol]
 pub trait NativeL1WatcherProtocol: Send + Sync {
@@ -49,7 +58,9 @@ pub struct NativeL1Watcher {
     eth_client: EthClient,
     contract_address: Address,
     producer_ref: ActorRef<NativeBlockProducer>,
-    last_block_fetched: U256,
+    /// The first L1 block that is not scanned yet. `None` until the first scan, which starts at the
+    /// block that has the contract in the finalized chain.
+    pub(super) next_block: Option<U256>,
     check_interval_ms: u64,
     max_block_step: U256,
 }
@@ -66,47 +77,64 @@ impl NativeL1Watcher {
             eth_client,
             contract_address,
             producer_ref,
-            last_block_fetched: U256::zero(),
+            next_block: None,
             check_interval_ms,
             max_block_step: U256::from(max_block_step),
         }
     }
 
-    async fn poll_l1_messages(&mut self) {
+    pub(super) async fn poll_l1_messages(&mut self) {
         let topic = *L1_MESSAGE_RECORDED_TOPIC;
 
-        if self.last_block_fetched.is_zero() {
-            match get_last_fetched_l1_block(&self.eth_client, self.contract_address).await {
-                Ok(deploy_block) => {
-                    self.last_block_fetched = U256::from(deploy_block);
-                    info!(
-                        "NativeL1Watcher: seeded cursor at L1 block {} from contract",
-                        deploy_block
-                    );
-                }
-                Err(e) => {
-                    error!("NativeL1Watcher: failed to read lastFetchedL1Block from contract: {e}");
-                    return;
+        let from_block = match self.next_block {
+            Some(next_block) => next_block,
+            // The block that has the contract can have messages too, in the transactions after
+            // the one that deployed it. It is read from the finalized chain: a reorg can move the
+            // deployment to an earlier block than the one that the latest chain has it in, and
+            // the messages between the two would be skipped. It is read again at every poll until
+            // the first scan, so that a wrong answer of the L1 node, as a block that is not
+            // finalized yet, is not kept.
+            None => {
+                let deploy_block = get_native_rollup_finalized_deployment_block(
+                    &self.eth_client,
+                    self.contract_address,
+                );
+                match deploy_block.await {
+                    Ok(Some(deploy_block)) => U256::from(deploy_block),
+                    Ok(None) => {
+                        debug!("NativeL1Watcher: no finalized L1 block has the contract yet");
+                        return;
+                    }
+                    Err(e) => {
+                        error!(
+                            "NativeL1Watcher: failed to read lastFetchedL1Block from contract: {e}"
+                        );
+                        return;
+                    }
                 }
             }
-        }
+        };
 
-        let latest_block = match self.eth_client.get_block_number().await {
-            Ok(n) => U256::from(n),
+        let finalized = BlockIdentifier::Tag(BlockTag::Finalized);
+        let finalized_block = match self.eth_client.get_block_by_number(finalized, false).await {
+            Ok(block) => U256::from(block.header.number),
             Err(e) => {
-                error!("NativeL1Watcher: failed to get block number: {e}");
+                error!("NativeL1Watcher: failed to get the last finalized L1 block: {e}");
                 return;
             }
         };
 
-        // Don't go past the latest block
-        if self.last_block_fetched >= latest_block {
-            debug!("NativeL1Watcher: no new blocks to scan");
+        // Don't go past the last finalized block
+        if from_block > finalized_block {
+            debug!("NativeL1Watcher: no new finalized blocks to scan");
             return;
         }
+        if self.next_block.is_none() {
+            info!("NativeL1Watcher: starting at L1 block {from_block}, which has the contract");
+        }
 
-        let from_block = self.last_block_fetched + 1;
-        let to_block = std::cmp::min(self.last_block_fetched + self.max_block_step, latest_block);
+        let last_of_step = from_block + self.max_block_step.saturating_sub(U256::one());
+        let to_block = std::cmp::min(last_of_step, finalized_block);
 
         debug!(
             "NativeL1Watcher: scanning blocks {:#x} to {:#x}",
@@ -142,7 +170,7 @@ impl NativeL1Watcher {
                     // a parser bug, not adversarial input. The previous behavior
                     // dropped the log and let the cursor advance below, silently
                     // stranding that deposit forever. Instead, abort this scan without
-                    // advancing `last_block_fetched` or enqueuing anything from the
+                    // advancing `next_block` or enqueuing anything from the
                     // range: it is re-scanned on the next tick (nothing lost, no
                     // duplicate enqueue) and the repeated error is loud enough for an
                     // operator to notice. This deliberately wedges the watcher on a
@@ -158,10 +186,11 @@ impl NativeL1Watcher {
             }
         }
 
-        // Skip messages the contract has already consumed (restart safety).
-        // Reading l1MessageIndex here is the authoritative source: the merkle root
-        // in advance() is anchored on pendingL1Messages[l1MessageIndex..], so our
-        // queue head must align with that index after every restart.
+        // Skip messages the contract has already consumed (restart safety): L2
+        // blocks that processed them are settled. The L2 can be ahead of the
+        // contract, with later messages processed in blocks not settled yet. The
+        // block producer drops those, by the nonce of the L2 bridge, after it checks
+        // that they are the ones the L2 processed.
         let parsed = if !parsed.is_empty() {
             match get_native_rollup_l1_message_index(&self.eth_client, self.contract_address).await
             {
@@ -195,7 +224,7 @@ impl NativeL1Watcher {
             return; // Don't advance cursor if we failed to enqueue.
         }
 
-        self.last_block_fetched = to_block;
+        self.next_block = Some(to_block + 1);
     }
 
     /// Parse an `L1MessageRecorded` event log.
@@ -205,15 +234,16 @@ impl NativeL1Watcher {
     /// L1MessageRecorded(
     ///     address indexed sender,   // topic[1]
     ///     address indexed to,       // topic[2]
-    ///     uint256 value,            // data[0..32]
-    ///     uint256 gasLimit,         // data[32..64]
-    ///     bytes data,               // data[64..96] = ABI offset, data[96..128] = byte length, data[128..128+len] = bytes
+    ///     address refundTo,         // data[0..32]
+    ///     uint256 value,            // data[32..64]
+    ///     uint256 gasLimit,         // data[64..96]
+    ///     bytes data,               // data[96..128] = ABI offset, data[128..160] = byte length, data[160..160+len] = bytes
     ///     uint256 indexed nonce     // topic[3]
     /// )
     /// ```
     ///
     /// Because `bytes` is a dynamic ABI type, the log data uses the standard
-    /// head/tail encoding: a 32-byte offset pointer at position 64, followed by
+    /// head/tail encoding: a 32-byte offset pointer at position 96, followed by
     /// the length-prefixed byte array at the pointed-to position.
     fn parse_l1_message_recorded(log: &RpcLog) -> Result<L1Message, NativeL1WatcherError> {
         let topics = &log.log.topics;
@@ -225,9 +255,9 @@ impl NativeL1Watcher {
                 topics.len()
             )));
         }
-        if data.len() < 128 {
+        if data.len() < 160 {
             return Err(NativeL1WatcherError::Parse(format!(
-                "Expected at least 128 bytes of data, got {}",
+                "Expected at least 160 bytes of data, got {}",
                 data.len()
             )));
         }
@@ -254,15 +284,21 @@ impl NativeL1Watcher {
         let nonce_topic = topics.get(3).ok_or(parse_err("missing topic[3]"))?;
         let nonce = U256::from_big_endian(nonce_topic.as_bytes());
 
-        // data[0..32] = value
+        // data[0..32] = refundTo (address, left-padded to 32 bytes)
+        let refund_to_bytes = data
+            .get(12..32)
+            .ok_or(parse_err("data too short for refundTo"))?;
+        let refund_to = Address::from_slice(refund_to_bytes);
+
+        // data[32..64] = value
         let value_bytes = data
-            .get(..32)
+            .get(32..64)
             .ok_or(parse_err("data too short for value"))?;
         let value = U256::from_big_endian(value_bytes);
 
-        // data[32..64] = gasLimit
+        // data[64..96] = gasLimit
         let gas_limit_bytes = data
-            .get(32..64)
+            .get(64..96)
             .ok_or(parse_err("data too short for gasLimit"))?;
         let gas_limit_u256 = U256::from_big_endian(gas_limit_bytes);
         let gas_limit: u64 = gas_limit_u256
@@ -271,9 +307,9 @@ impl NativeL1Watcher {
 
         // Verify the dynamic-bytes ABI offset so a future event-shape change
         // fails loudly here instead of silently parsing garbage.
-        const EXPECTED_BYTES_OFFSET: u64 = 96;
+        const EXPECTED_BYTES_OFFSET: u64 = 128;
         let offset_word = data
-            .get(64..96)
+            .get(96..128)
             .ok_or(parse_err("data too short for bytes offset"))?;
         let offset = U256::from_big_endian(offset_word);
         if offset != U256::from(EXPECTED_BYTES_OFFSET) {
@@ -282,23 +318,21 @@ impl NativeL1Watcher {
             )));
         }
 
-        // data[96..128] = byte length of `data`
+        // data[128..160] = byte length of `data`
         let byte_len_word = data
-            .get(96..128)
+            .get(128..160)
             .ok_or(parse_err("data too short for bytes length"))?;
         let byte_len: usize = U256::from_big_endian(byte_len_word)
             .try_into()
             .map_err(|_| NativeL1WatcherError::Parse("bytes length exceeds usize".into()))?;
 
-        // data[128..128+byte_len] = actual calldata bytes
-        let msg_data: Bytes = if byte_len == 0 {
-            Bytes::new()
-        } else {
-            let raw = data
-                .get(128..128 + byte_len)
-                .ok_or(parse_err("data too short for bytes content"))?;
-            Bytes::copy_from_slice(raw)
-        };
+        // data[160..160+byte_len] = actual calldata bytes. `byte_len` is whatever the log has, so
+        // it is not added to the offset, which could overflow.
+        let msg_data = data
+            .get(160..)
+            .and_then(|content| content.get(..byte_len))
+            .ok_or(parse_err("data too short for bytes content"))?;
+        let msg_data = Bytes::copy_from_slice(msg_data);
 
         // Compute data_hash = keccak256(msg_data) at parse time
         let data_hash = H256(keccak_hash(&msg_data));
@@ -306,6 +340,7 @@ impl NativeL1Watcher {
         Ok(L1Message {
             sender,
             to,
+            refund_to,
             nonce,
             value,
             gas_limit,
@@ -357,8 +392,8 @@ impl NativeL1Watcher {
 /// On restart the watcher rescans from the deploy block and re-parses every
 /// `L1MessageRecorded` event. The on-chain `l1MessageIndex` tells us how many
 /// messages the contract has already consumed (`pendingL1Messages[0..l1MessageIndex]`
-/// are gone). We discard those so the producer's queue head aligns with
-/// `pendingL1Messages[l1MessageIndex]`.
+/// are gone). We discard those here. The L2 may have processed more, which the block
+/// producer drops from its queue.
 pub(crate) fn filter_unconsumed(messages: Vec<L1Message>, on_chain_index: u64) -> Vec<L1Message> {
     let threshold = U256::from(on_chain_index);
     messages
@@ -370,13 +405,16 @@ pub(crate) fn filter_unconsumed(messages: Vec<L1Message>, on_chain_index: u64) -
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 mod tests {
+    use super::super::mock_l1::{CONTRACT, L1State, MockL1, recorded_event};
     use super::*;
+    use ethrex_l2_sdk::{get_native_rollup_block_number, get_native_rollup_finalized_block_number};
 
     fn make_msg(nonce: u64) -> L1Message {
         use ethrex_common::H256;
         L1Message {
             sender: Address::zero(),
             to: Address::zero(),
+            refund_to: Address::zero(),
             nonce: U256::from(nonce),
             value: U256::zero(),
             gas_limit: 21_000,
@@ -412,5 +450,89 @@ mod tests {
         // None consumed — all five survive.
         let result = filter_unconsumed(messages, 0);
         assert_eq!(result.len(), 5, "expected all 5 when on_chain_index=0");
+    }
+
+    /// A getter returns nothing where there is no contract. That is no number, except in the
+    /// finalized L1 chain while it does not have the contract: no block is settled in it.
+    #[tokio::test]
+    async fn getters_give_no_number_without_the_contract() {
+        let getters = ["blockNumber()", "lastFetchedL1Block()", "l1MessageIndex()"];
+        let l1 = MockL1::start(L1State {
+            returned: getters.map(|getter| (getter, "0x".to_string())).into(),
+            ..Default::default()
+        })
+        .await;
+        let l1 = &l1.client;
+        let deployment = get_native_rollup_finalized_deployment_block(l1, CONTRACT).await;
+        assert_eq!(deployment.unwrap(), None);
+        let settled = get_native_rollup_finalized_block_number(l1, CONTRACT).await;
+        assert_eq!(settled.unwrap(), 0);
+        for number in [
+            get_native_rollup_block_number(l1, CONTRACT).await,
+            get_native_rollup_l1_message_index(l1, CONTRACT).await,
+        ] {
+            let error = number.unwrap_err().to_string();
+            assert!(error.contains("no native rollup contract at"), "{error}");
+        }
+    }
+
+    /// The length of the data of a message is whatever the L1 node says. One past the data is an
+    /// error, also if it is so large that the position of the last byte overflows.
+    #[test]
+    fn event_with_a_length_past_its_data_is_an_error() {
+        let message = L1Message {
+            data: Bytes::from(vec![0xab; 33]),
+            ..make_msg(7)
+        };
+        let event = |change: &dyn Fn(&mut Vec<u8>)| {
+            let mut log = recorded_event(&message);
+            let mut data = log.data.to_vec();
+            change(&mut data);
+            log.data = data.into();
+            RpcLog {
+                log: log.into(),
+                log_index: 0,
+                removed: false,
+                transaction_hash: H256::zero(),
+                transaction_index: 0,
+                block_hash: H256::zero(),
+                block_number: 1,
+                block_timestamp: 1,
+            }
+        };
+        let parsed = NativeL1Watcher::parse_l1_message_recorded(&event(&|_| ()));
+        let parsed = parsed.expect("the event of the contract");
+        assert_eq!(
+            (parsed.nonce, parsed.data),
+            (message.nonce, message.data.clone())
+        );
+
+        // The 33 bytes are padded to 64.
+        let largest = U256::from(usize::MAX);
+        for length in [
+            U256::from(65),
+            largest - 160,
+            largest - 159,
+            largest - 1,
+            largest,
+            U256::from(u64::MAX),
+            U256::from(u64::MAX) + 1,
+            U256::MAX,
+        ] {
+            let log = event(&|data| data[128..160].copy_from_slice(&length.to_big_endian()));
+            let result = NativeL1Watcher::parse_l1_message_recorded(&log);
+            assert!(
+                matches!(result, Err(NativeL1WatcherError::Parse(_))),
+                "{length}: {result:?}"
+            );
+        }
+        for data_len in [0, 159, 160, 192] {
+            let log = event(&|data| data.truncate(data_len));
+            let result = NativeL1Watcher::parse_l1_message_recorded(&log);
+            assert!(
+                matches!(result, Err(NativeL1WatcherError::Parse(_))),
+                "{data_len}: {result:?}"
+            );
+        }
     }
 }

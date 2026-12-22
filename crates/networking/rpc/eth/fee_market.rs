@@ -470,9 +470,7 @@ fn fee_history_response(
     reward_percentiles: &[f64],
     gas_ceil: u64,
 ) -> Result<FeeHistoryResponse, RpcErr> {
-    let blob_schedule = config
-        .get_fork_blob_schedule(end_header.timestamp)
-        .unwrap_or_default();
+    let blob_schedule = config.get_fork_blob_schedule(end_header.timestamp);
     let fork = config.get_fork(end_header.timestamp);
     let (next_base_fee_per_gas, next_base_fee_per_blob_gas) =
         project_next_block_base_fee_values(end_header, blob_schedule, fork, gas_ceil)?;
@@ -639,7 +637,7 @@ impl FeeHistoryScan {
 
             if block_number == end_block {
                 (base_fee_per_gas[idx + 1], base_fee_per_blob_gas[idx + 1]) =
-                    project_next_block_base_fee_values(&header, blob_schedule, fork, gas_ceil)?;
+                    project_next_block_base_fee_values(&header, blob_schedule_opt, fork, gas_ceil)?;
             }
             // Only the rewards need the block's transactions, so its body is read
             // only when percentiles are requested.
@@ -682,7 +680,7 @@ impl FeeHistoryScan {
 // Project base_fee_per_gas and base_fee_per_blob_gas of next block, from provided block
 fn project_next_block_base_fee_values(
     header: &BlockHeader,
-    schedule: ForkBlobSchedule,
+    schedule: Option<ForkBlobSchedule>,
     fork: Fork,
     gas_ceil: u64,
 ) -> Result<(u64, U256), RpcErr> {
@@ -698,10 +696,17 @@ fn project_next_block_base_fee_values(
         header.base_fee_per_gas.unwrap_or_default(),
         ELASTICITY_MULTIPLIER,
     )
-    .unwrap_or_default();
-    let next_excess_blob_gas = calc_excess_blob_gas(header, schedule, fork);
-    let base_fee_per_blob =
-        calculate_base_fee_per_blob_gas(next_excess_blob_gas, schedule.base_fee_update_fraction);
+    .ok_or_else(|| RpcErr::Internal("the next block has no valid base fee".to_owned()))?;
+    let base_fee_per_blob = match schedule {
+        Some(schedule) => {
+            let excess_blob_gas =
+                calc_excess_blob_gas(header, schedule, fork).ok_or_else(|| {
+                    RpcErr::Internal("the next block has no valid excess blob gas".to_owned())
+                })?;
+            calculate_base_fee_per_blob_gas(excess_blob_gas, schedule.base_fee_update_fraction)
+        }
+        None => U256::zero(),
+    };
     Ok((base_fee_per_gas, base_fee_per_blob))
 }
 
@@ -997,6 +1002,48 @@ mod tests {
             .await
             .unwrap();
         canonical
+    }
+
+    /// The next block after a full one at the highest base fee has a base fee past 64 bits, which
+    /// no header can hold: the fee history up to it is an error, and not a next base fee of 0.
+    #[tokio::test]
+    async fn next_base_fee_past_64_bits_is_an_error() {
+        use ethrex_common::types::BlockBody;
+        let gas_limit = 30_000_000;
+        for (gas_used, next_base_fee) in [(gas_limit / 2, Some(u64::MAX)), (gas_limit, None)] {
+            let storage = setup_store().await;
+            let header = BlockHeader {
+                gas_limit,
+                gas_used,
+                base_fee_per_gas: Some(u64::MAX),
+                ..varied_header(1, 0)
+            };
+            let hash = header.hash();
+            let block = Block::new(header, BlockBody::default());
+            storage.add_block(block).await.unwrap();
+            storage
+                .forkchoice_update(vec![(1, hash)], 1, hash, None, None)
+                .await
+                .unwrap();
+            let context = default_context_with_storage(storage).await;
+            let request = FeeHistoryRequest {
+                block_count: 1,
+                newest_block: BlockIdentifier::Number(1),
+                reward_percentiles: vec![],
+            };
+            let result = request.handle(context.clone()).await;
+            match next_base_fee {
+                Some(fee) => {
+                    let fee = format!("{fee:#x}");
+                    let fees = &result.unwrap()["baseFeePerGas"];
+                    assert_eq!(*fees, serde_json::json!([fee.clone(), fee]));
+                }
+                None => assert!(
+                    matches!(&result, Err(RpcErr::Internal(error)) if error.contains("base fee")),
+                    "{result:?}"
+                ),
+            }
+        }
     }
 
     /// The fee history of `block_count` blocks up to `newest` computed without the cache,

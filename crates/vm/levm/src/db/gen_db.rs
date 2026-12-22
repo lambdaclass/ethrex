@@ -581,6 +581,9 @@ pub struct GeneralizedDatabase {
     pub(crate) bal_seeded_code_hashes: SeededHashSet<H256>,
     pub code_metadata: SeededHashMap<H256, CodeMetadata>,
     pub tx_backup: Option<CallFrameBackup>,
+    /// Whether an L1 transaction leaves its backup in `tx_backup`, as an L2 one always does, so
+    /// that [`Self::undo_last_transaction`] can take it back. Only a block builder needs it.
+    pub keep_tx_backup: bool,
     /// Optional BAL recorder for EIP-7928 Block Access List recording.
     pub bal_recorder: Option<BlockAccessListRecorder>,
     /// When true, skip cloning accounts into `initial_accounts_state` on load.
@@ -1006,6 +1009,7 @@ impl GeneralizedDatabase {
             bal_seeded_code_hashes,
             code_metadata,
             tx_backup,
+            keep_tx_backup: _,
             bal_recorder,
             skip_initial_tracking: _,
             accessed_accounts,
@@ -1064,6 +1068,7 @@ impl GeneralizedDatabase {
             track_dirty_storage: false,
             shared_base: None,
             tx_backup: None,
+            keep_tx_backup: false,
             codes: Default::default(),
             deployed_code_cache: DeployedCodeCache::default(),
             bal_seeded_code_hashes: Default::default(),
@@ -1143,6 +1148,7 @@ impl GeneralizedDatabase {
             track_dirty_storage: false,
             shared_base: None,
             tx_backup: None,
+            keep_tx_backup: false,
             codes,
             deployed_code_cache: DeployedCodeCache::default(),
             bal_seeded_code_hashes,
@@ -1190,6 +1196,7 @@ impl GeneralizedDatabase {
             track_dirty_storage: false,
             shared_base: Some(shared_base),
             tx_backup: None,
+            keep_tx_backup: false,
             codes: SeededHashMap::with_capacity_and_hasher(capacity / 4, Default::default()),
             deployed_code_cache: DeployedCodeCache::default(),
             bal_seeded_code_hashes: Default::default(),
@@ -1271,6 +1278,7 @@ impl GeneralizedDatabase {
             track_dirty_storage: false,
             shared_base: None,
             tx_backup: None,
+            keep_tx_backup: false,
             codes,
             deployed_code_cache: DeployedCodeCache::default(),
             bal_seeded_code_hashes: Default::default(),

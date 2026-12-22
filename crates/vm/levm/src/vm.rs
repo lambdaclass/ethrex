@@ -2108,8 +2108,12 @@ impl<'a> VM<'a> {
         // keeps the flag correct if hook wiring ever changes (e.g. a future `vm_type` that adds
         // `BackupHook`, or L2 dropping it), and `add_hook` keeps it in sync for the `BackupHook`
         // that `stateless_execute` installs after construction. L1 block execution installs no
-        // `BackupHook` (see `l1_hooks`), so the backup is dead once the cache is restored.
-        let hooks = VmHooks::from_vm_type(&vm_type);
+        // `BackupHook` (see `l1_hooks`) unless a block builder asked for backups, so the backup
+        // is dead once the cache is restored.
+        let mut hooks = VmHooks::from_vm_type(&vm_type);
+        if db.keep_tx_backup {
+            hooks.enable_backup();
+        }
         let preserve_top_level_backup = hooks.reads_top_level_backup();
 
         let tx_epoch = db.begin_tx();

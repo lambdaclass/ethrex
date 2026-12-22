@@ -492,4 +492,38 @@ impl Store {
     ) -> Result<Option<FeeConfig>, RollupStoreError> {
         self.engine.get_fee_config_by_block(block_number).await
     }
+
+    /// Stores the EXECUTE precompile input that settles a native rollup block, by the hash of
+    /// the block.
+    pub async fn store_execute_input(
+        &self,
+        block_number: BlockNumber,
+        block_hash: H256,
+        input: Vec<u8>,
+    ) -> Result<(), RollupStoreError> {
+        self.engine
+            .store_execute_input(block_number, block_hash, input)
+            .await
+    }
+
+    /// Returns the EXECUTE precompile input of a native rollup block.
+    pub async fn get_execute_input(
+        &self,
+        block_hash: H256,
+    ) -> Result<Option<Vec<u8>>, RollupStoreError> {
+        self.engine.get_execute_input(block_hash).await
+    }
+
+    /// Removes the EXECUTE precompile input of a native rollup block.
+    pub async fn remove_execute_input(&self, block_hash: H256) -> Result<(), RollupStoreError> {
+        self.engine.remove_execute_input(block_hash).await
+    }
+
+    /// Removes the EXECUTE precompile inputs of the blocks up to `block_number`, included.
+    pub async fn prune_execute_inputs(
+        &self,
+        block_number: BlockNumber,
+    ) -> Result<(), RollupStoreError> {
+        self.engine.prune_execute_inputs(block_number).await
+    }
 }

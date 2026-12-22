@@ -323,7 +323,12 @@ fn validate_block_pre_execution_inner(
     precomputed_rlp_size: BoundRlpSize,
 ) -> Result<(), InvalidBlockError> {
     // Verify initial header validity against parent
-    validate_block_header(&block.header, parent_header, elasticity_multiplier)?;
+    validate_block_header(
+        &block.header,
+        parent_header,
+        chain_config,
+        elasticity_multiplier,
+    )?;
 
     // EIP-4895: a Shanghai+ header commits to withdrawals, an earlier one does not. The
     // engine API's payload versions enforce this for payloads, but a block can also reach
@@ -700,26 +705,35 @@ pub fn validate_block_access_list_size(
 /// Perform validations over the block's blob gas usage.
 /// Must be called only if the block has cancun activated.
 pub fn verify_blob_gas_usage(block: &Block, config: &ChainConfig) -> Result<(), InvalidBlockError> {
-    let mut blob_gas_used = 0_u32;
-    let mut blobs_in_block = 0_u32;
-    let max_blob_number_per_block = config
-        .get_fork_blob_schedule(block.header.timestamp)
-        .map(|schedule| schedule.max)
-        .ok_or(InvalidBlockError::InvalidBlockFork)?;
-    let max_blob_gas_per_block = max_blob_number_per_block * GAS_PER_BLOB;
+    let mut blob_gas_used = 0_u64;
+    let mut blobs_in_block = 0_u64;
+    let max_blob_number_per_block = u64::from(
+        config
+            .get_fork_blob_schedule(block.header.timestamp)
+            .map(|schedule| schedule.max)
+            .ok_or(InvalidBlockError::InvalidBlockFork)?,
+    );
+    let max_blob_gas_per_block = max_blob_number_per_block
+        .checked_mul(u64::from(GAS_PER_BLOB))
+        .ok_or(InvalidBlockError::ExceededMaxBlobGasPerBlock)?;
 
     for transaction in block.body.transactions.iter() {
-        match transaction {
-            crate::types::Transaction::EIP4844Transaction(tx) => {
-                blob_gas_used += get_total_blob_gas(tx);
-                blobs_in_block += tx.blob_versioned_hashes.len() as u32;
-            }
-            crate::types::Transaction::FrameTransaction(tx) => {
-                blob_gas_used += GAS_PER_BLOB * tx.blob_versioned_hashes.len() as u32;
-                blobs_in_block += tx.blob_versioned_hashes.len() as u32;
-            }
-            _ => {}
-        }
+        let tx_blobs = match transaction {
+            crate::types::Transaction::EIP4844Transaction(tx) => tx.blob_versioned_hashes.len(),
+            crate::types::Transaction::FrameTransaction(tx) => tx.blob_versioned_hashes.len(),
+            _ => continue,
+        };
+        let tx_blobs_u64 = u64::try_from(tx_blobs)
+            .map_err(|_| InvalidBlockError::ExceededMaxBlobNumberPerBlock)?;
+        let tx_blob_gas = tx_blobs_u64
+            .checked_mul(u64::from(GAS_PER_BLOB))
+            .ok_or(InvalidBlockError::ExceededMaxBlobGasPerBlock)?;
+        blob_gas_used = blob_gas_used
+            .checked_add(tx_blob_gas)
+            .ok_or(InvalidBlockError::ExceededMaxBlobGasPerBlock)?;
+        blobs_in_block = blobs_in_block
+            .checked_add(tx_blobs_u64)
+            .ok_or(InvalidBlockError::ExceededMaxBlobNumberPerBlock)?;
     }
     if blob_gas_used > max_blob_gas_per_block {
         return Err(InvalidBlockError::ExceededMaxBlobGasPerBlock);
@@ -730,7 +744,7 @@ pub fn verify_blob_gas_usage(block: &Block, config: &ChainConfig) -> Result<(), 
     if block
         .header
         .blob_gas_used
-        .is_some_and(|header_blob_gas_used| header_blob_gas_used != blob_gas_used as u64)
+        .is_some_and(|header_blob_gas_used| header_blob_gas_used != blob_gas_used)
     {
         return Err(InvalidBlockError::BlobGasUsedMismatch);
     }
@@ -755,7 +769,9 @@ fn verify_transaction_max_gas_limit(block: &Block) -> Result<(), InvalidBlockErr
 
 /// Calculates the blob gas required by a transaction.
 pub fn get_total_blob_gas(tx: &EIP4844Transaction) -> u32 {
-    GAS_PER_BLOB * tx.blob_versioned_hashes.len() as u32
+    u32::try_from(tx.blob_versioned_hashes.len())
+        .unwrap_or(u32::MAX)
+        .saturating_mul(GAS_PER_BLOB)
 }
 
 #[cfg(test)]
@@ -763,6 +779,104 @@ mod tests {
     use super::*;
     use crate::H256;
     use crate::types::{Block, BlockBody, BlockHeader, ChainConfig, Transaction};
+
+    /// EIP-1559: a block has a base fee from the one that activates London on, and an earlier
+    /// one does not, whatever its parent has. The block that activates London, by the chain
+    /// config's `london_block`, has the initial base fee and twice its parent's gas limit, also
+    /// on a parent with a base fee, as on a custom genesis that sets one.
+    #[test]
+    fn base_fee_follows_the_london_block() {
+        use crate::types::{INITIAL_BASE_FEE, InvalidBlockHeaderError, calculate_base_fee_per_gas};
+        let parent = |base_fee_per_gas| BlockHeader {
+            ommers_hash: *crate::constants::DEFAULT_OMMERS_HASH,
+            gas_limit: 30_000_000,
+            base_fee_per_gas,
+            ..Default::default()
+        };
+        let block = |parent: &BlockHeader, gas_limit, base_fee_per_gas| Block {
+            header: BlockHeader {
+                parent_hash: parent.hash(),
+                ommers_hash: *crate::constants::DEFAULT_OMMERS_HASH,
+                number: 1,
+                timestamp: 12,
+                gas_limit,
+                base_fee_per_gas,
+                ..Default::default()
+            },
+            body: BlockBody::default(),
+        };
+        let validate = |block: &Block, parent: &BlockHeader, london_block| {
+            let config = ChainConfig {
+                london_block,
+                ..Default::default()
+            };
+            validate_block_pre_execution(block, parent, &config, 2)
+        };
+        let has_error = |result, error: InvalidBlockHeaderError| {
+            matches!(
+                result,
+                Err(InvalidBlockError::InvalidHeader(found))
+                    if found.to_string() == error.to_string()
+            )
+        };
+
+        for parent_base_fee in [None, Some(7), Some(INITIAL_BASE_FEE)] {
+            let parent = parent(parent_base_fee);
+            let first_london = block(&parent, 60_000_000, Some(INITIAL_BASE_FEE));
+            let before_london = block(&parent, 30_000_000, None);
+            let case = format!("parent base fee {parent_base_fee:?}");
+            validate(&first_london, &parent, Some(1)).expect(&case);
+            for london_block in [Some(0), Some(1)] {
+                assert!(
+                    has_error(
+                        validate(&before_london, &parent, london_block),
+                        InvalidBlockHeaderError::BaseFeePerGasNotPresent
+                    ),
+                    "{case}"
+                );
+            }
+            for london_block in [None, Some(2)] {
+                validate(&before_london, &parent, london_block).expect(&case);
+                assert!(
+                    has_error(
+                        validate(&first_london, &parent, london_block),
+                        InvalidBlockHeaderError::BaseFeePerGasPresent
+                    ),
+                    "{case}"
+                );
+            }
+            // After the block that activates London, the base fee follows the parent's.
+            match parent_base_fee {
+                Some(parent_base_fee) => {
+                    let base_fee =
+                        calculate_base_fee_per_gas(30_000_000, 30_000_000, 0, parent_base_fee, 2);
+                    let later = block(&parent, 30_000_000, base_fee);
+                    validate(&later, &parent, Some(0)).expect(&case);
+                    assert!(
+                        has_error(
+                            validate(&later, &parent, Some(1)),
+                            InvalidBlockHeaderError::GasLimitTooFarFromParent
+                        ),
+                        "{case}"
+                    );
+                    assert!(
+                        has_error(
+                            validate(&first_london, &parent, Some(0)),
+                            InvalidBlockHeaderError::GasLimitTooFarFromParent
+                        ),
+                        "{case}"
+                    );
+                }
+                None => assert!(
+                    has_error(
+                        validate(&first_london, &parent, Some(0)),
+                        InvalidBlockHeaderError::BaseFeePerGasIncorrect
+                    ),
+                    "{case}"
+                ),
+            }
+        }
+    }
 
     /// Minimal cancun-active ChainConfig: only cancun_time set (= 0), default
     /// blob schedule (max = 6 blobs per block).
@@ -1071,5 +1185,50 @@ mod tests {
             block_rlp_size_from_txs_payload_len(&block, exact_max_inner + 1),
             None
         );
+    }
+
+    /// The blob gas of a body is counted in 64 bits: 32_768 blobs, in one transaction or over
+    /// several of either blob-carrying type, are 2^32 blob gas, which 32 bits hold as 0.
+    #[test]
+    fn blob_gas_past_32_bits_is_over_the_limit() {
+        let config = cancun_config();
+        let blob_tx = |blobs| {
+            Transaction::EIP4844Transaction(EIP4844Transaction {
+                blob_versioned_hashes: vec![H256::zero(); blobs],
+                ..Default::default()
+            })
+        };
+        let frame_tx = |blobs| {
+            Transaction::FrameTransaction(crate::types::FrameTransaction {
+                blob_versioned_hashes: vec![H256::zero(); blobs],
+                ..Default::default()
+            })
+        };
+        for transactions in [
+            vec![blob_tx(32_768)],
+            vec![frame_tx(32_768)],
+            vec![blob_tx(16_384), blob_tx(16_384)],
+            vec![frame_tx(16_384), blob_tx(16_384)],
+            vec![blob_tx(32_768), blob_tx(1)],
+        ] {
+            assert!(matches!(
+                verify_blob_gas_usage(&make_block(transactions, 0), &config),
+                Err(InvalidBlockError::ExceededMaxBlobGasPerBlock)
+            ));
+        }
+        let Transaction::EIP4844Transaction(tx) = blob_tx(32_768) else {
+            unreachable!()
+        };
+        assert_eq!(get_total_blob_gas(&tx), u32::MAX);
+
+        // The most blobs a block can have, 6, and one more.
+        let gas = |blobs| blobs * u64::from(GAS_PER_BLOB);
+        let most = make_block(vec![frame_tx(3), blob_tx(3)], gas(6));
+        assert!(verify_blob_gas_usage(&most, &config).is_ok());
+        let over = make_block(vec![frame_tx(3), blob_tx(3), frame_tx(1)], gas(7));
+        assert!(matches!(
+            verify_blob_gas_usage(&over, &config),
+            Err(InvalidBlockError::ExceededMaxBlobGasPerBlock)
+        ));
     }
 }

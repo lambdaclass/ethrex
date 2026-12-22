@@ -105,6 +105,27 @@ charge = gas_limit + calldata_len · EXECUTE_GAS_PER_WITNESS_BYTE
 
 where `gas_limit` is from `ExecutionPayload.gas_limit` and `calldata_len` is the length of the raw `_sszStatelessInput` bytes. The precompile **fails closed** (CALL-level `ExceptionalHalt`) if the input is invalid or the charge cannot be applied — the `advance()` call reverts rather than committing an unvalidated state.
 
+### What a block can have
+
+`advance()` settles an L2 block inside one L1 transaction, and from Amsterdam on a transaction uses at most 16,777,216 regular gas, whatever its gas limit (EIP-7825, EIP-8037). Settling a block costs:
+
+```
+execute = l2GasLimit + 16 · input_len
+advance = 100,000 + 17 · input_len + 5,000 · l1_messages + execute · 64/63
+```
+
+`input_len` is the length of `_sszStatelessInput`: 16 gas per byte go to EXECUTE, 16 to calldata and less than 1 to memory. EXECUTE gets at most 63/64 of the gas left. L1 nodes also take no transaction over 131,072 bytes in their mempools. The one that calls `advance()` has the input, padded to 32 bytes, and at most 244 bytes more, so `input_len` is at most 130,816. That is what bounds it with an `l2GasLimit` of 12,000,000 or less. The same two bounds decide what is accepted at each step, in `NativeRollup.sol` and in `crates/l2/sequencer/native_rollup/settlement.rs`:
+
+- The **constructor** and the **deployer** accept an `l2GasLimit` of at most 15,339,072, which leaves 32,768 bytes of input for what every block has: its header, its access list and the witness of the system contracts and the L2 bridge. They accept one of at least 418,506, the lowest with which a block can deliver an L1 message.
+- **`sendL1Message`** accepts a message only if its data fits in the input on top of that: 10,358 bytes with an `l2GasLimit` of 15,000,000, and 98,048 with 12,000,000.
+- The **block producer** makes the EXECUTE input of each block before it stores it. If the block costs more, it takes the most mempool transactions with which it does not, and drops from the pool one that costs more by itself.
+
+The producer also makes no block with EIP-7685 requests canonical, as EXECUTE rejects them. It drops a mempool transaction that makes one.
+
+An L1 message whose call makes a request, or reads more state than fits in the input, cannot be left out: the L2 bridge takes messages in order, and it would hold up every later one. The producer has the bridge process it without its call (`processL1MessageWithoutCall`), as if the call had failed: the beneficiary of the message, `refundTo`, can reclaim the value with `claimRecoverable()`. The recipient may be a contract that cannot, as a system contract.
+
+The producer also checks the header of each block against its parent by the rules of the precompile, for which every fork up to Amsterdam is active from the genesis on, whatever the chain config of the L2 has. It makes no block while the clock, in seconds, is not past the timestamp of the last one.
+
 ## L1 Anchoring
 
 L1 messages are anchored via **`parent_beacon_block_root`** in the block header. The NativeBlockProducer on L2 sets this field to the Merkle root of consumed L1 messages. During L2 block processing, the EIP-4788 BEACON_ROOTS system contract stores this root at `0x000F3df6D732807Ef1319fB7B8bB8522d0Beac02`, making it available to L2 contracts.
@@ -113,11 +134,11 @@ L1 messages are anchored via **`parent_beacon_block_root`** in the block header.
 
 The L1→L2 message flow uses a relayer, a prefunded L2 bridge contract, and Merkle proof verification against the anchored L1 messages root:
 
-1. Users call `NativeRollup.sendL1Message(to, gasLimit, data)` on L1 with ETH value — this records `keccak256(abi.encodePacked(from, to, value, gasLimit, keccak256(data), nonce))` as an L1 message hash in the contract's `pendingL1Messages` array
-2. When `advance()` is called with `_l1MessagesCount`, the L2 advancer computes a **Merkle root** over the consumed L1 message hashes (commutative Keccak256)
+1. Users call `NativeRollup.sendL1Message(to, refundTo, gasLimit, data)` on L1 with ETH value — this records `keccak256(abi.encodePacked(from, to, refundTo, value, gasLimit, keccak256(data), nonce))` as an L1 message hash in the contract's `pendingL1Messages` array
+2. When `advance()` is called with `_l1MessagesCount` (one for each `L1MessageProcessed` event of the L2 bridge in the block), the L2 advancer computes a **Merkle root** over the consumed L1 message hashes (commutative Keccak256)
 3. The Merkle root is embedded in the `parent_beacon_block_root` field of the SSZ `NewPayloadRequest`
 4. During L2 block processing, the EIP-4788 system contract stores this root at `BEACON_ROOTS_ADDRESS`
-5. On L2, a relayer sends transactions calling `L2Bridge.processL1Message(from, to, value, gasLimit, data, nonce, merkleProof)`, which reads the root from BEACON_ROOTS, verifies the Merkle inclusion proof, then executes `to.call{value: value, gas: gasLimit}(data)`
+5. On L2, a relayer sends transactions calling `L2Bridge.processL1Message(from, to, refundTo, value, gasLimit, data, nonce, merkleProof)`, which reads the root from BEACON_ROOTS, verifies the Merkle inclusion proof, then executes `to.call{value: value, gas: gasLimit}(data)`. If the call fails, the bridge keeps the value for `refundTo`
 6. The **state root check** at the end of execution implicitly guarantees correct message processing
 
 **Block builder constraint:** The relayer chooses how many L1 messages to consume (`_l1MessagesCount` can be 0). The Merkle root is encoded in `parent_beacon_block_root` *before* the block transactions execute. The block builder must include the matching `processL1Message()` transactions — if they don't match, the state root will differ and the EXECUTE precompile will return `successful_validation = false`.
@@ -214,7 +235,7 @@ Constructor: `constructor(bytes32 _initialStateRoot, bytes32 _initialBlockHash, 
 
 Functions:
 
-- **`sendL1Message(address _to, uint256 _gasLimit, bytes _data)`** — payable; records `keccak256(abi.encodePacked(from, to, value, gasLimit, keccak256(data), nonce))` as an L1 message hash, burns `_gasLimit` gas on L1
+- **`sendL1Message(address _to, address _refundTo, uint256 _gasLimit, bytes _data)`** — payable; records `keccak256(abi.encodePacked(from, to, refundTo, value, gasLimit, keccak256(data), nonce))` as an L1 message hash, burns `_gasLimit` gas on L1. `_refundTo`, who can reclaim the value on L2 if the call to `_to` fails, cannot be the zero address, and has no default: the sender may be a contract that does not exist on L2
 - **`receive()`** — payable fallback; accepts ETH without recording an L1 message (used to fund the contract)
 - **`advance(uint16 _l1MessagesCount, bytes _sszStatelessInput)`** — calls the EXECUTE precompile, decodes the block-level fields and the L1 messages Merkle root (`parent_beacon_block_root`) from the SSZ input, recomputes the root over `pendingL1Messages[l1MessageIndex .. +count]` and reverts on mismatch, then commits the new L2 state. Mirrors `OnChainProposer.commitBatch`'s `processedPrivilegedTransactionsRollingHash` check.
 - **`claimWithdrawal(address, address, uint256, uint256, uint256, bytes[], bytes[])`** — verifies MPT account + storage proofs against `stateRootHistory[blockNumber]`, enforces finality delay, transfers ETH
@@ -222,9 +243,11 @@ Functions:
 
 ### L2Bridge.sol
 
-L2 predeploy at `0x00...fffd` handling both L1 message processing and withdrawals. Storage: slot 0 = relayer, slot 1 = l1MessageNonce, slot 2 = withdrawalNonce, slot 3 = `sentMessages` mapping.
+L2 predeploy at `0x00...fffd` handling both L1 message processing and withdrawals. Storage: slot 0 = relayer, slot 1 = l1MessageNonce, slot 2 = withdrawalNonce, slot 3 = `sentMessages` mapping, slot 4 = `recoverableBalance` mapping.
 
-- **`processL1Message(..., bytes32[] merkleProof)`** — verifies Merkle inclusion proof against the L1 messages root read from the EIP-4788 BEACON_ROOTS contract at `0x000F3df6D732807Ef1319fB7B8bB8522d0Beac02`, executes `to.call{value, gas}(data)`
+- **`processL1MessageWithoutCall(..., bytes32 dataHash, ..., bytes32[] merkleProof)`** — verifies the proof as `processL1Message` does, and keeps the value for `refundTo` without making the call
+- **`processL1Message(..., bytes32[] merkleProof)`** — verifies Merkle inclusion proof against the L1 messages root read from the EIP-4788 BEACON_ROOTS contract at `0x000F3df6D732807Ef1319fB7B8bB8522d0Beac02`, executes `to.call{value, gas}(data)`, and keeps the value for `refundTo` if it fails
+- **`claimRecoverable()`** — sends the caller what the bridge keeps for it from the messages that have it as `refundTo`
 - **`withdraw(address receiver)`** — payable; writes `sentMessages[hash] = true` for MPT proving on L1
 
 ### MPTProof.sol

@@ -3708,6 +3708,7 @@ name = "ethrex"
 version = "33.0.0"
 dependencies = [
  "anyhow",
+ "axum 0.8.9",
  "bytes",
  "clap",
  "directories 5.0.1",

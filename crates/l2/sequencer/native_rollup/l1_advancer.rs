@@ -1,36 +1,45 @@
-//! NativeL1Advancer GenServer — reads produced L2 blocks from the Store,
-//! generates an execution witness, and submits them to the NativeRollup.sol
-//! contract via advance(uint16 l1MessagesCount, bytes sszStatelessInput).
+//! NativeL1Advancer GenServer — reads produced L2 blocks from the Store, with
+//! the EXECUTE inputs that the block producer stored for them, and submits them
+//! to the NativeRollup.sol contract via
+//! advance(uint16 l1MessagesCount, bytes sszStatelessInput).
 
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use bytes::Bytes;
-use ethrex_blockchain::{Blockchain, WitnessBlockOutput};
+use ethrex_blockchain::Blockchain;
 use ethrex_common::types::{
     Block, BlockHeader, TxType,
     requests::{EncodedRequests, Requests},
 };
+use ethrex_common::utils::keccak;
 use ethrex_common::{Address, H256, U256};
 use ethrex_crypto::NativeCrypto;
-use ethrex_l2_common::calldata::Value;
+use ethrex_l2_common::messages::NATIVE_ROLLUP_L2_BRIDGE;
 use ethrex_l2_rpc::signer::Signer;
 use ethrex_l2_sdk::{
-    build_generic_tx, calldata::encode_calldata, get_native_rollup_block_number,
+    build_generic_tx, get_native_rollup_block_number, get_native_rollup_finalized_block_number,
     send_tx_bump_gas_exponential_backoff,
 };
 use ethrex_rpc::clients::Overrides;
 use ethrex_rpc::clients::eth::EthClient;
 use ethrex_storage::Store;
+use ethrex_storage_rollup::{RollupStoreError, StoreRollup};
 use spawned_concurrency::{
     actor,
     error::ActorError,
     protocol,
     tasks::{Actor, ActorRef, ActorStart as _, Context, Handler, send_after},
 };
-use tracing::{debug, error, info};
+use tracing::{debug, error, info, warn};
 
-const ADVANCE_FUNCTION_SIGNATURE: &str = "advance(uint16,bytes)";
+use super::settlement::{advance_calldata, advance_gas_limit, settlement_input};
+
+/// The event `L2Bridge.sol` emits once for each L1 message it processes. Its last topic is the
+/// nonce of the message, and the last word of its data the hash of the message.
+pub(super) static L1_MESSAGE_PROCESSED_TOPIC: LazyLock<H256> = LazyLock::new(|| {
+    keccak(b"L1MessageProcessed(address,address,uint256,uint256,bytes32,uint256,bytes32)")
+});
 
 #[protocol]
 pub trait NativeL1AdvancerProtocol: Send + Sync {
@@ -49,12 +58,22 @@ pub enum NativeL1AdvancerError {
     Signer(String),
     #[error("Store error: {0}")]
     Store(#[from] ethrex_storage::error::StoreError),
+    #[error("Rollup store error: {0}")]
+    RollupStore(#[from] RollupStoreError),
     #[error("Chain error: {0}")]
     Chain(#[from] ethrex_blockchain::error::ChainError),
     #[error("advance() reverted on L1: {0}")]
     RevertedAdvance(String),
-    #[error("NativeRollup.sol reports block {0}, and no block number follows it")]
-    NoNextBlock(u64),
+    #[error("the L1 node gave {number} as the number of the last settled block, but {reason}")]
+    InvalidSettledBlock { number: u64, reason: &'static str },
+    #[error(
+        "block {block_number} has {transactions} transactions, and {receipts} receipts in the store"
+    )]
+    MissingReceipts {
+        block_number: u64,
+        transactions: usize,
+        receipts: usize,
+    },
 }
 
 pub struct NativeL1Advancer {
@@ -62,20 +81,21 @@ pub struct NativeL1Advancer {
     contract_address: Address,
     signer: Signer,
     store: Store,
+    rollup_store: StoreRollup,
     blockchain: Arc<Blockchain>,
-    relayer_address: Address,
     advance_interval_ms: u64,
+    /// The last block whose EXECUTE input is pruned, with the ones before it.
+    last_pruned_block: u64,
 }
 
 impl NativeL1Advancer {
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         eth_client: EthClient,
         contract_address: Address,
         signer: Signer,
         store: Store,
+        rollup_store: StoreRollup,
         blockchain: Arc<Blockchain>,
-        relayer_address: Address,
         advance_interval_ms: u64,
     ) -> Self {
         Self {
@@ -83,21 +103,56 @@ impl NativeL1Advancer {
             contract_address,
             signer,
             store,
+            rollup_store,
             blockchain,
-            relayer_address,
             advance_interval_ms,
+            last_pruned_block: 0,
         }
     }
 
+    /// Removes the EXECUTE inputs of the blocks that the rollup cannot ask for again: those
+    /// settled in a finalized L1 block. An L1 reorg can still undo the other `advance()` calls.
+    /// `latest_settled` is the last block that is settled in the latest L1 block.
+    async fn prune_settled_inputs(
+        &mut self,
+        latest_settled: u64,
+    ) -> Result<(), NativeL1AdvancerError> {
+        let settled =
+            get_native_rollup_finalized_block_number(&self.eth_client, self.contract_address)
+                .await?;
+        // By such a number, the inputs of blocks that are not settled would be removed.
+        if settled > latest_settled {
+            return Err(NativeL1AdvancerError::InvalidSettledBlock {
+                number: settled,
+                reason: "in the finalized L1 chain, and the latest one has less",
+            });
+        }
+        if settled > self.last_pruned_block {
+            self.rollup_store.prune_execute_inputs(settled).await?;
+            self.last_pruned_block = settled;
+        }
+        Ok(())
+    }
+
     /// Determine the next block to advance and submit it to L1.
-    async fn advance_next_block(&mut self) -> Result<(), NativeL1AdvancerError> {
+    pub(super) async fn advance_next_block(&mut self) -> Result<(), NativeL1AdvancerError> {
         // 1. Query the on-chain block number from NativeRollup.sol
         let on_chain_block_number =
             get_native_rollup_block_number(&self.eth_client, self.contract_address).await?;
+        let next_block = on_chain_block_number.checked_add(1).ok_or(
+            NativeL1AdvancerError::InvalidSettledBlock {
+                number: on_chain_block_number,
+                reason: "no block can come after it",
+            },
+        )?;
 
-        let next_block = on_chain_block_number
-            .checked_add(1)
-            .ok_or(NativeL1AdvancerError::NoNextBlock(on_chain_block_number))?;
+        // Settling goes on without it: what is not pruned now is pruned with a later block.
+        if on_chain_block_number > self.last_pruned_block {
+            let pruned = self.prune_settled_inputs(on_chain_block_number).await;
+            let _ = pruned.inspect_err(|e| {
+                warn!("NativeL1Advancer: failed to prune the inputs of settled blocks: {e}")
+            });
+        }
 
         // 2. Fetch block from Store
         let block_header = match self.store.get_block_header(next_block)? {
@@ -123,22 +178,24 @@ impl NativeL1Advancer {
         };
 
         let block = Block {
-            header: block_header.clone(),
+            header: block_header,
             body: block_body,
         };
 
-        // 3-5. Witness, BAL and requests from executing the block, then the SSZ input.
-        let (ssz_input, l1_messages_count) =
-            build_advance_input(&self.blockchain, self.relayer_address, block).await?;
+        // 3. Get the EXECUTE input that the block producer stored for the block.
+        let ssz_input = settlement_input(&self.rollup_store, &self.blockchain, &block).await?;
 
-        // 6. Send advance() tx (gas driven by the L2 block's gas limit — see send_advance)
+        // 4. Count the L1 messages the block processed.
+        let l1_messages_count = l1_messages_count(&self.store, &block).await?;
+
+        // 5. Send advance() tx (gas driven by the L2 block's gas limit — see send_advance)
         let tx_hash = self
-            .send_advance(&ssz_input, l1_messages_count, block_header.gas_limit)
+            .send_advance(ssz_input, l1_messages_count, block.header.gas_limit)
             .await?;
 
         info!(
             "NativeL1Advancer: advanced block {} on L1 (state_root={:?}, l1_msgs={}, tx={:?})",
-            next_block, block_header.state_root, l1_messages_count, tx_hash
+            next_block, block.header.state_root, l1_messages_count, tx_hash
         );
 
         Ok(())
@@ -152,40 +209,30 @@ impl NativeL1Advancer {
     /// the whole L2 block. Because of the 63/64 call-gas rule plus advance()'s
     /// own overhead, the tx must carry well more than that, and gas *estimation*
     /// underestimates it (the precompile's up-front charge isn't modeled), so we
-    /// set an explicit generous limit instead of relying on `build_generic_tx`'s
-    /// estimate. Kept below the L1 block gas limit.
+    /// set an explicit limit, the one the block producer kept the block under (see
+    /// `settlement`), instead of relying on `build_generic_tx`'s estimate.
     async fn send_advance(
         &self,
-        ssz_input: &[u8],
+        ssz_input: Vec<u8>,
         l1_messages_count: u16,
         l2_block_gas_limit: u64,
     ) -> Result<H256, NativeL1AdvancerError> {
-        let calldata = encode_calldata(
-            ADVANCE_FUNCTION_SIGNATURE,
-            &[
-                Value::Uint(U256::from(l1_messages_count)),
-                Value::Bytes(Bytes::from(ssz_input.to_vec())),
-            ],
-        )
-        .map_err(|e| NativeL1AdvancerError::Encoding(e.to_string()))?;
-
-        let calldata_gas = u64::try_from(ssz_input.len())
-            .unwrap_or(u64::MAX)
-            .saturating_mul(16);
-        let advance_gas_limit = l2_block_gas_limit
-            .saturating_mul(2)
-            .saturating_add(calldata_gas)
-            .saturating_add(3_000_000);
+        let gas_limit = advance_gas_limit(
+            l2_block_gas_limit,
+            ssz_input.len(),
+            usize::from(l1_messages_count),
+        );
+        let calldata = advance_calldata(Bytes::from(ssz_input), l1_messages_count)?;
 
         let tx = build_generic_tx(
             &self.eth_client,
             TxType::EIP1559,
             self.contract_address,
             self.signer.address(),
-            Bytes::from(calldata),
+            calldata,
             Overrides {
                 from: Some(self.signer.address()),
-                gas_limit: Some(advance_gas_limit),
+                gas_limit: Some(gas_limit),
                 ..Default::default()
             },
         )
@@ -222,62 +269,53 @@ impl NativeL1Advancer {
     }
 }
 
-/// The SSZ `StatelessInput` that `advance()` submits for `block`, and the number of L1
-/// messages the block carries: the transactions `relayer_address` sent.
-async fn build_advance_input(
-    blockchain: &Blockchain,
-    relayer_address: Address,
-    block: Block,
-) -> Result<(Vec<u8>, u16), NativeL1AdvancerError> {
-    // 3. Re-execute the block, once, to produce the execution witness, the BAL and the
-    //    EIP-7685 requests, which the SSZ input must carry for the consumer to rebuild
-    //    the same header.
-    //    Native blocks are persisted via store_block, which does not write
-    //    the witness cache (only add_block_pipeline_inner / store_witness
-    //    does). The cache is therefore never populated on this path, so
-    //    the witness is always generated on demand here.
-    //    The parent_beacon_block_root carries the L1 messages Merkle root.
-    //    The EIP-4788 system contract writes it during block processing,
-    //    so the witness must include the beacon roots contract state.
-    //    Amsterdam+ blocks also return a BAL alongside the witness.
-    // BlockchainType::L1 — None is correct for fee_configs.
-    let (witness, outputs) = blockchain
-        .generate_witness_and_outputs_for_blocks_with_fee_configs(
-            std::slice::from_ref(&block),
-            None,
-        )
-        .await?;
-    let WitnessBlockOutput {
-        block_access_list,
-        requests,
-    } = outputs.into_iter().next().ok_or_else(|| {
-        NativeL1AdvancerError::Encoding("witness generation left out the block".into())
-    })?;
-
-    // 4. Count L1 messages by counting relayer txs.
-    let l1_messages_count: u16 = block
-        .body
-        .transactions
+/// The nonces and the hashes of the L1 messages that the L2 bridge processed in `block`. The
+/// bridge emits one event for each, in a transaction that succeeded. The relayer's transactions
+/// do not tell: its account can send others.
+pub(super) async fn processed_l1_messages(
+    store: &Store,
+    block: &Block,
+) -> Result<Vec<(U256, H256)>, NativeL1AdvancerError> {
+    let receipts = store.get_receipts_for_block(&block.hash()).await?;
+    if receipts.len() != block.body.transactions.len() {
+        return Err(NativeL1AdvancerError::MissingReceipts {
+            block_number: block.header.number,
+            transactions: block.body.transactions.len(),
+            receipts: receipts.len(),
+        });
+    }
+    receipts
         .iter()
-        .filter(|tx| tx.sender(&NativeCrypto).ok() == Some(relayer_address))
-        .count()
+        .filter(|receipt| receipt.succeeded)
+        .flat_map(|receipt| &receipt.logs)
+        .filter(|log| {
+            log.address == NATIVE_ROLLUP_L2_BRIDGE
+                && log.topics.first() == Some(&*L1_MESSAGE_PROCESSED_TOPIC)
+        })
+        .map(|log| {
+            let nonce = log.topics.last().map(|topic| topic.as_bytes());
+            let hash = log.data.last_chunk::<32>();
+            match (nonce, hash) {
+                (Some(nonce), Some(hash)) => Ok((U256::from_big_endian(nonce), H256(*hash))),
+                _ => Err(NativeL1AdvancerError::Encoding(
+                    "an L1MessageProcessed event without the hash of its message".into(),
+                )),
+            }
+        })
+        .collect()
+}
+
+/// The number of L1 messages the L2 bridge processed in `block`, which `advance()` takes off the
+/// contract's queue.
+pub(super) async fn l1_messages_count(
+    store: &Store,
+    block: &Block,
+) -> Result<u16, NativeL1AdvancerError> {
+    let messages = processed_l1_messages(store, block).await?;
+    messages
+        .len()
         .try_into()
-        .map_err(|_| {
-            NativeL1AdvancerError::Encoding("l1 messages count exceeds u16::MAX".into())
-        })?;
-
-    // 5. Build SSZ StatelessInput, refused when the requests are not the ones the header
-    //    commits to
-    let ssz_input = build_ssz_stateless_input_with_requests(
-        &block.header,
-        &block.body,
-        &witness,
-        block_access_list.as_ref(),
-        &listed_requests(&requests),
-    )
-    .map_err(|e| NativeL1AdvancerError::Encoding(format!("SSZ encoding: {e}")))?;
-
-    Ok((ssz_input, l1_messages_count))
+        .map_err(|_| NativeL1AdvancerError::Encoding("l1 messages count exceeds u16::MAX".into()))
 }
 
 /// Encode a Block Access List (EIP-7928) into the SSZ `ExecutionPayload`
@@ -303,7 +341,7 @@ pub fn bal_to_ssz_block_access_list(
 /// Execution yields an entry per request type, holding only the type byte when the block
 /// has no request of it. Those entries are left out: as in the `executionRequests` of
 /// `engine_newPayloadV4`, only request types with at least one request are listed.
-fn listed_requests(requests: &[Requests]) -> Vec<EncodedRequests> {
+pub(super) fn listed_requests(requests: &[Requests]) -> Vec<EncodedRequests> {
     requests
         .iter()
         .map(Requests::encode)
@@ -634,8 +672,8 @@ impl NativeL1Advancer {
         contract_address: Address,
         signer: Signer,
         store: Store,
+        rollup_store: StoreRollup,
         blockchain: Arc<Blockchain>,
-        relayer_address: Address,
         advance_interval_ms: u64,
     ) -> ActorRef<NativeL1Advancer> {
         let advancer = Self::new(
@@ -643,8 +681,8 @@ impl NativeL1Advancer {
             contract_address,
             signer,
             store,
+            rollup_store,
             blockchain,
-            relayer_address,
             advance_interval_ms,
         );
         advancer.start()
@@ -707,11 +745,14 @@ mod devnet_tests {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use crate::sequencer::native_rollup::settlement::execute_input;
     use ethrex_common::H256;
     use ethrex_common::types::block_access_list::{AccountChanges, BlockAccessList};
     use ethrex_common::types::block_execution_witness::ExecutionWitness;
     use ethrex_common::types::{Block, BlockBody, BlockHeader};
     use ethrex_crypto::NativeCrypto;
+    use ethrex_storage_rollup::EngineTypeRollup;
+    use std::path::Path;
     use std::sync::Arc;
 
     /// Test that Block → SSZ → Block round-trip preserves the block hash.
@@ -783,6 +824,13 @@ mod tests {
         // Block → SSZ (no BAL for pre-Amsterdam test block)
         let ssz_bytes = build_ssz_stateless_input(&header, &body, &witness, None)
             .expect("SSZ encoding should succeed");
+
+        // The input has no place for the requests of a block that has them.
+        let with_requests = BlockHeader {
+            requests_hash: Some(H256::repeat_byte(0x01)),
+            ..header.clone()
+        };
+        assert!(build_ssz_stateless_input(&with_requests, &body, &witness, None).is_err());
 
         // SSZ → deserialize → reconstruct Block
         let input = ethrex_guest_program::l1::decode_stateless_input(&ssz_bytes)
@@ -1353,20 +1401,26 @@ mod tests {
             Address::zero(),
             LocalSigner::new(secp256k1::SecretKey::from_slice(&[7; 32]).unwrap()).into(),
             store.clone(),
+            StoreRollup::new(Path::new(""), EngineTypeRollup::InMemory).unwrap(),
             Arc::new(Blockchain::default_with_store(store)),
-            Address::zero(),
             1_000,
         );
         let outcome = advancer.advance_next_block().await;
         assert!(
-            matches!(outcome, Err(NativeL1AdvancerError::NoNextBlock(u64::MAX))),
+            matches!(
+                outcome,
+                Err(NativeL1AdvancerError::InvalidSettledBlock {
+                    number: u64::MAX,
+                    ..
+                })
+            ),
             "{outcome:?}"
         );
     }
 
     /// A block whose transaction queues an EIP-7002 withdrawal request commits to that
-    /// request. The advancer gets it from the execution that generates the witness, and the
-    /// stateless input it builds rebuilds into the same block.
+    /// request. The EXECUTE input gets it from the execution that generates the witness, and
+    /// rebuilds into the same block. The precompile rejects it, so nothing is settled with it.
     #[tokio::test]
     async fn the_advancer_carries_the_requests_its_block_executes_to() {
         use ethrex_blockchain::{
@@ -1498,13 +1552,7 @@ mod tests {
         assert_eq!(withdrawal.validator_pubkey, validator_pubkey);
         assert_eq!(withdrawal.amount, 1_000);
 
-        // The input `advance_next_block` submits for the block. With the signer as the
-        // relayer, its transaction is the block's one L1 message.
-        let (ssz_bytes, l1_messages_count) =
-            build_advance_input(&blockchain, signer.address(), block.clone())
-                .await
-                .unwrap();
-        assert_eq!(l1_messages_count, 1);
+        let ssz_bytes = execute_input(&blockchain, &block).await.unwrap();
         let input = ethrex_guest_program::l1::decode_stateless_input(&ssz_bytes).unwrap();
         let rebuilt = ethrex_guest_program::l1::new_payload_request_to_block(
             &input.new_payload_request,
@@ -1519,12 +1567,34 @@ mod tests {
         for commitment in [H256::repeat_byte(0x11), *DEFAULT_REQUESTS_HASH] {
             let mut other_commitment = block.clone();
             other_commitment.header.requests_hash = Some(commitment);
-            let error = build_advance_input(&blockchain, signer.address(), other_commitment)
+            let error = execute_input(&blockchain, &other_commitment)
                 .await
                 .expect_err("the block does not execute to the requests of its header");
             assert!(
                 error.to_string().contains("the header commits to"),
                 "{error}"
+            );
+        }
+
+        // The precompile rejects the requests, so there is no input to settle the block with,
+        // not even a stored one.
+        let rollup_store = StoreRollup::new(Path::new(""), EngineTypeRollup::InMemory).unwrap();
+        for stored in [false, true] {
+            if stored {
+                let input = ssz_bytes.clone();
+                rollup_store
+                    .store_execute_input(block.header.number, block.hash(), input)
+                    .await
+                    .unwrap();
+            }
+            let error = settlement_input(&rollup_store, &blockchain, &block)
+                .await
+                .expect_err("the block has a request, which EXECUTE rejects");
+            assert!(
+                error
+                    .to_string()
+                    .contains("the block has execution requests"),
+                "stored: {stored}, {error}"
             );
         }
     }

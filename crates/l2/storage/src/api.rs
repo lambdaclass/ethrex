@@ -215,4 +215,25 @@ pub trait StoreEngineRollup: Debug + Send + Sync {
         &self,
         block_number: BlockNumber,
     ) -> Result<Option<FeeConfig>, RollupStoreError>;
+
+    /// Stores the EXECUTE precompile input that settles a native rollup block.
+    async fn store_execute_input(
+        &self,
+        block_number: BlockNumber,
+        block_hash: H256,
+        input: Vec<u8>,
+    ) -> Result<(), RollupStoreError>;
+
+    /// Returns the EXECUTE precompile input of a native rollup block.
+    async fn get_execute_input(
+        &self,
+        block_hash: H256,
+    ) -> Result<Option<Vec<u8>>, RollupStoreError>;
+
+    /// Removes the EXECUTE precompile input of a native rollup block.
+    async fn remove_execute_input(&self, block_hash: H256) -> Result<(), RollupStoreError>;
+
+    /// Removes the EXECUTE precompile inputs of the blocks up to `block_number`, included.
+    async fn prune_execute_inputs(&self, block_number: BlockNumber)
+    -> Result<(), RollupStoreError>;
 }

@@ -2894,12 +2894,12 @@ fn mine_one_block_locked(
     };
 
     let excess_blob_gas = if fork >= Fork::Cancun {
-        let schedule = chain_cfg.get_fork_blob_schedule(next_timestamp);
-        Some(
-            schedule
-                .map(|s| calc_excess_blob_gas(&parent, s, fork))
-                .unwrap_or(0),
-        )
+        match chain_cfg.get_fork_blob_schedule(next_timestamp) {
+            Some(schedule) => Some(calc_excess_blob_gas(&parent, schedule, fork).ok_or_else(
+                || ForkError::Internal("the parent has no valid excess blob gas".into()),
+            )?),
+            None => Some(0),
+        }
     } else {
         None
     };

@@ -4,6 +4,7 @@ use crate::{
     l2::{
         self,
         deployer::{DeployerOptions, deploy_l1_contracts},
+        initializers::{ROLLUP_STORE_ENGINE, check_rollup_store_outlives_a_restart},
         options::{Options, ProverClientOptions, parse_signer},
     },
     utils::{self, default_datadir, init_datadir, parse_private_key},
@@ -90,6 +91,17 @@ impl L2Command {
             return Err(eyre::eyre!(
                 "EthrexDB hybrid backend (`--storage-backend ethrexdb`) is currently supported for L1 nodes only; L2 requires MPT state trie storage for prover witness generation"
             ));
+        }
+
+        // The same goes for a native rollup that would lose its rollup store in a restart. The L2 of
+        // dev mode has the datadir of its default options, and not the one of the arguments.
+        if l2_options.sequencer_opts.native_rollups {
+            let datadir = if l2_options.node_opts.dev {
+                crate::cli::Options::default_l2().datadir
+            } else {
+                l2_options.node_opts.datadir.clone()
+            };
+            check_rollup_store_outlives_a_restart(&datadir, ROLLUP_STORE_ENGINE)?;
         }
 
         // Keep any embedded L1 handle (including its `DatadirLock`) alive for the entire L2
@@ -745,7 +757,7 @@ impl ContractCallOptions {
 
 async fn delete_batch_from_rollup_store(batch: u64, rollup_store_dir: &Path) -> eyre::Result<u64> {
     info!("Deleting batch from rollup store...");
-    let rollup_store = l2::init_rollup_store(rollup_store_dir).await;
+    let rollup_store = l2::init_rollup_store(rollup_store_dir).await?;
     let last_kept_block = rollup_store
         .get_block_numbers_by_batch(batch)
         .await?

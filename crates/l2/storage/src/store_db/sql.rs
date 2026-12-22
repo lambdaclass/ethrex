@@ -32,7 +32,7 @@ impl Debug for SQLStore {
     }
 }
 
-const DB_SCHEMA: [&str; 22] = [
+const DB_SCHEMA: [&str; 24] = [
     "CREATE TABLE IF NOT EXISTS blocks (block_number INT PRIMARY KEY, batch INT)",
     "CREATE TABLE IF NOT EXISTS l1_messages (batch INT, idx INT, message_hash BLOB, PRIMARY KEY (batch, idx))",
     "CREATE TABLE IF NOT EXISTS l2_rolling_hashes (batch INT PRIMARY KEY, value BLOB)",
@@ -55,6 +55,8 @@ const DB_SCHEMA: [&str; 22] = [
     "CREATE TABLE IF NOT EXISTS fee_config (block_number INT PRIMARY KEY, fee_config BLOB)",
     "CREATE TABLE IF NOT EXISTS latest_sent_to_aligned (_id INT PRIMARY KEY, batch INT, sent_at INT)",
     "INSERT INTO latest_sent_to_aligned VALUES (0, 0, 0) ON CONFLICT(_id) DO NOTHING",
+    "CREATE TABLE IF NOT EXISTS execute_inputs (block_hash BLOB PRIMARY KEY, block_number INT, input BLOB)",
+    "CREATE INDEX IF NOT EXISTS execute_inputs_block_number ON execute_inputs (block_number)",
 ];
 
 impl SQLStore {
@@ -1147,5 +1149,53 @@ impl StoreEngineRollup for SQLStore {
             return Ok(Some(bincode::deserialize(&vec)?));
         }
         Ok(None)
+    }
+
+    async fn store_execute_input(
+        &self,
+        block_number: BlockNumber,
+        block_hash: H256,
+        input: Vec<u8>,
+    ) -> Result<(), RollupStoreError> {
+        self.execute(
+            "INSERT OR REPLACE INTO execute_inputs VALUES (?1, ?2, ?3)",
+            (Vec::from(block_hash.to_fixed_bytes()), block_number, input),
+        )
+        .await
+    }
+
+    async fn get_execute_input(
+        &self,
+        block_hash: H256,
+    ) -> Result<Option<Vec<u8>>, RollupStoreError> {
+        let mut rows = self
+            .query(
+                "SELECT input FROM execute_inputs WHERE block_hash = ?1",
+                vec![Vec::from(block_hash.to_fixed_bytes())],
+            )
+            .await?;
+        rows.next()
+            .await?
+            .map(|row| read_from_row_blob(&row, 0))
+            .transpose()
+    }
+
+    async fn remove_execute_input(&self, block_hash: H256) -> Result<(), RollupStoreError> {
+        self.execute(
+            "DELETE FROM execute_inputs WHERE block_hash = ?1",
+            vec![Vec::from(block_hash.to_fixed_bytes())],
+        )
+        .await
+    }
+
+    async fn prune_execute_inputs(
+        &self,
+        block_number: BlockNumber,
+    ) -> Result<(), RollupStoreError> {
+        self.execute(
+            "DELETE FROM execute_inputs WHERE block_number <= ?1",
+            vec![block_number],
+        )
+        .await
     }
 }

@@ -1,4 +1,4 @@
-mod test_db;
+pub(crate) mod test_db;
 
 mod bal_coinbase_tests;
 mod bal_net_zero_cleanup_tests;

@@ -952,7 +952,8 @@ pub struct TxCheckpoint {
     inner: BlockAccessListCheckpoint,
     current_index: u32,
     touched_addresses_len: usize,
-    storage_reads_lens: IndexMap<Address, usize>,
+    storage_reads_journal_len: usize,
+    storage_slot_count: usize,
     initial_balances_len: usize,
     addresses_with_initial_code_len: usize,
 }
@@ -1008,6 +1009,9 @@ pub struct BlockAccessListRecorder {
     storage_reads: IndexMap<Address, IndexSet<U256>>,
     /// Storage writes per address (slot -> list of (index, post_value) pairs).
     storage_writes: StorageWritesMap,
+    /// How many (address, slot) pairs `storage_reads` and `storage_writes` have between them,
+    /// a pair in both counted once.
+    storage_slot_count: usize,
     /// Initial balances for detecting balance round-trips.
     /// IndexMap for length-based tx-level checkpoint/restore.
     initial_balances: IndexMap<Address, U256>,
@@ -1058,6 +1062,9 @@ pub struct BlockAccessListRecorder {
     code_changes_journal: Vec<(Address, usize)>,
     storage_writes_journal: Vec<(Address, U256, usize)>,
     reads_promoted_journal: Vec<(Address, usize)>,
+    /// The address of each slot added to `storage_reads`, for `tx_restore`: a call's revert
+    /// keeps its reads.
+    storage_reads_journal: Vec<Address>,
 }
 
 impl BlockAccessListRecorder {
@@ -1090,6 +1097,7 @@ impl BlockAccessListRecorder {
             self.code_changes_journal.clear();
             self.storage_writes_journal.clear();
             self.reads_promoted_journal.clear();
+            self.storage_reads_journal.clear();
         }
         self.current_index = index;
     }
@@ -1162,7 +1170,7 @@ impl BlockAccessListRecorder {
             }
 
             // Add as a read instead
-            self.storage_reads.entry(addr).or_default().insert(slot);
+            self.insert_storage_read(addr, slot);
         }
     }
 
@@ -1254,6 +1262,8 @@ impl BlockAccessListRecorder {
     /// [`take_tx_initial_storage`](Self::take_tx_initial_storage)).
     pub fn take_storage_reads(&mut self) -> Vec<(Address, U256)> {
         let reads = std::mem::take(&mut self.storage_reads);
+        self.storage_reads_journal.clear();
+        self.storage_slot_count = self.storage_writes.values().map(BTreeMap::len).sum();
         let mut out = Vec::new();
         for (addr, slots) in reads {
             for slot in slots {
@@ -1291,6 +1301,15 @@ impl BlockAccessListRecorder {
         }
     }
 
+    /// Adds the slot to the reads. Returns whether it was not among them.
+    fn insert_storage_read(&mut self, address: Address, slot: U256) -> bool {
+        let is_new = self.storage_reads.entry(address).or_default().insert(slot);
+        if is_new {
+            self.storage_reads_journal.push(address);
+        }
+        is_new
+    }
+
     /// Records an address as touched during execution.
     /// The address will appear in the BAL even if it has no state changes.
     ///
@@ -1326,7 +1345,9 @@ impl BlockAccessListRecorder {
         {
             return;
         }
-        self.storage_reads.entry(address).or_default().insert(slot);
+        if self.insert_storage_read(address, slot) {
+            self.storage_slot_count += 1;
+        }
         // Also mark the address as touched
         self.insert_touched(address);
     }
@@ -1340,11 +1361,11 @@ impl BlockAccessListRecorder {
     pub fn record_storage_write(&mut self, address: Address, slot: U256, post_value: U256) {
         // Track if this read is being promoted to a write (for checkpoint/restore)
         // We don't remove from storage_reads here - filtering happens in build()
-        if self
+        let was_read = self
             .storage_reads
             .get(&address)
-            .is_some_and(|reads| reads.contains(&slot))
-        {
+            .is_some_and(|reads| reads.contains(&slot));
+        if was_read {
             // Only track promotion if not already tracked. `IndexSet::insert`
             // returns true iff the slot is new, giving us O(1) dedup.
             let promoted = self.reads_promoted_to_writes.entry(address).or_default();
@@ -1366,6 +1387,10 @@ impl BlockAccessListRecorder {
             .or_default();
 
         let prev_len = changes.len();
+        // A slot leaves the writes with its last change, so one without changes is new to them.
+        if prev_len == 0 && !was_read {
+            self.storage_slot_count += 1;
+        }
         changes.push((self.current_index, post_value));
         self.storage_writes_journal.push((address, slot, prev_len));
         // Mark address as touched (include SYSTEM_ADDRESS for actual state changes)
@@ -1624,6 +1649,13 @@ impl BlockAccessListRecorder {
         bal
     }
 
+    /// The [`BlockAccessList::item_count`] of the list [`Self::build`] would return now: one per
+    /// touched address, and one per storage slot read or written. O(1), so that a block builder
+    /// can check it after every transaction.
+    pub fn item_count(&self) -> u64 {
+        (self.touched_addresses.len() + self.storage_slot_count) as u64
+    }
+
     /// Returns true if the recorder has no recorded data.
     pub fn is_empty(&self) -> bool {
         self.touched_addresses.is_empty()
@@ -1685,6 +1717,7 @@ impl BlockAccessListRecorder {
 
         // storage_writes: walk in reverse. When a slot's vec becomes empty, the
         // entry was a fresh write since the checkpoint — promote to storage_reads.
+        // A slot stays in one of the two, so `storage_slot_count` does not change.
         while self.storage_writes_journal.len() > checkpoint.storage_writes_journal_len {
             // SAFETY: while-condition guarantees non-empty.
             let (addr, slot, prev_len) = self
@@ -1702,10 +1735,12 @@ impl BlockAccessListRecorder {
             };
             if promote_to_read {
                 slots.remove(&slot);
-                self.storage_reads.entry(addr).or_default().insert(slot);
             }
             if slots.is_empty() {
                 self.storage_writes.remove(&addr);
+            }
+            if promote_to_read {
+                self.insert_storage_read(addr, slot);
             }
         }
 
@@ -1803,11 +1838,8 @@ impl BlockAccessListRecorder {
             inner: self.checkpoint(),
             current_index: self.current_index,
             touched_addresses_len: self.touched_addresses.len(),
-            storage_reads_lens: self
-                .storage_reads
-                .iter()
-                .map(|(addr, slots)| (*addr, slots.len()))
-                .collect(),
+            storage_reads_journal_len: self.storage_reads_journal.len(),
+            storage_slot_count: self.storage_slot_count,
             initial_balances_len: self.initial_balances.len(),
             addresses_with_initial_code_len: self.addresses_with_initial_code.len(),
         }
@@ -1829,7 +1861,8 @@ impl BlockAccessListRecorder {
                 && self.nonce_changes_journal.len() >= checkpoint.inner.nonce_changes_journal_len
                 && self.code_changes_journal.len() >= checkpoint.inner.code_changes_journal_len
                 && self.storage_writes_journal.len() >= checkpoint.inner.storage_writes_journal_len
-                && self.reads_promoted_journal.len() >= checkpoint.inner.reads_promoted_journal_len,
+                && self.reads_promoted_journal.len() >= checkpoint.inner.reads_promoted_journal_len
+                && self.storage_reads_journal.len() >= checkpoint.storage_reads_journal_len,
             "BAL recorder journal shrank between tx_checkpoint and tx_restore — \
              likely a set_block_access_index call in between"
         );
@@ -1843,21 +1876,21 @@ impl BlockAccessListRecorder {
         self.addresses_with_initial_code
             .truncate(checkpoint.addresses_with_initial_code_len);
 
-        // Truncate storage_reads: remove new addresses, truncate existing inner sets.
-        // INVARIANT: storage_reads is append-only (entries never removed or reordered).
-        // checkpoint.storage_reads_lens.len() is the number of addresses present at
-        // checkpoint time, which are exactly the first N entries by insertion order.
-        self.storage_reads
-            .truncate(checkpoint.storage_reads_lens.len());
-        for (addr, slots) in &mut self.storage_reads {
-            if let Some(&len) = checkpoint.storage_reads_lens.get(addr) {
-                slots.truncate(len);
-            } else {
-                // Address was not in checkpoint — should not happen after outer truncate,
-                // but defensive clear to avoid stale state.
-                slots.clear();
+        // Remove the reads added since the checkpoint, last first.
+        // INVARIANT: storage_reads is append-only (entries never removed or reordered), so
+        // the last read of an address is its last slot, and an address without reads left is
+        // the last one of the map.
+        while self.storage_reads_journal.len() > checkpoint.storage_reads_journal_len {
+            // SAFETY: while-condition guarantees non-empty.
+            let addr = self.storage_reads_journal.pop().expect("checked non-empty");
+            if let Some(slots) = self.storage_reads.get_mut(&addr) {
+                slots.pop();
+                if slots.is_empty() {
+                    self.storage_reads.pop();
+                }
             }
         }
+        self.storage_slot_count = checkpoint.storage_slot_count;
 
         // Clear per-tx state
         self.tx_initial_storage.clear();
@@ -1969,7 +2002,7 @@ impl BlockAccessListRecorder {
             }
 
             for slot in slots_to_read {
-                self.storage_reads.entry(address).or_default().insert(slot);
+                self.insert_storage_read(address, slot);
                 // Undo read-to-write promotion for these slots
                 if let Some(promoted) = self.reads_promoted_to_writes.get_mut(&address) {
                     promoted.retain(|s| *s != slot);
@@ -3136,6 +3169,109 @@ mod checkpoint_restore_tests {
         assert!(r.balance_changes.contains_key(&addr(99)));
         // current_index rewound to tx 2's start (= tx 2's index).
         assert_eq!(r.current_index, 2);
+    }
+
+    /// The count follows the list through every way a slot moves between its reads and its
+    /// writes: promoted, written back to its first value, reverted, and dropped with a
+    /// rejected transaction.
+    #[test]
+    fn item_count_is_that_of_the_list_built() {
+        let slot = U256::from;
+        let mut r = BlockAccessListRecorder::new();
+        let check = |r: &BlockAccessListRecorder, items| {
+            assert_eq!(r.item_count(), items);
+            assert_eq!(r.clone().build().item_count(), items);
+        };
+        check(&r, 0);
+
+        r.set_block_access_index(1);
+        r.record_touched_address(addr(1));
+        r.record_storage_read(addr(2), slot(1));
+        r.record_storage_read(addr(2), slot(2));
+        check(&r, 4);
+        // A slot read and then written is one item, whichever comes first.
+        r.capture_pre_storage(addr(2), slot(2), slot(0));
+        r.record_storage_write(addr(2), slot(2), slot(5));
+        r.record_storage_write(addr(3), slot(1), slot(5));
+        r.record_storage_read(addr(3), slot(1));
+        check(&r, 6);
+
+        // Written back to its value before the transaction, a slot is a read again.
+        r.set_block_access_index(2);
+        r.capture_pre_storage(addr(2), slot(2), slot(5));
+        r.record_storage_write(addr(2), slot(2), slot(6));
+        r.record_storage_write(addr(2), slot(2), slot(5));
+        check(&r, 6);
+
+        // A reverted call leaves the slots it wrote as reads.
+        r.set_block_access_index(3);
+        let transaction = r.tx_checkpoint();
+        let call = r.checkpoint();
+        r.record_storage_write(addr(4), slot(1), slot(5));
+        check(&r, 8);
+        r.restore(call);
+        check(&r, 8);
+        r.tx_restore(transaction);
+        check(&r, 6);
+    }
+
+    /// The count is kept as the recorder changes, not taken from its slots, so every way they
+    /// change has to keep it: any mix of reads, writes, reverted calls, rejected transactions
+    /// and self-destructs leaves the count of the list built, and a rejected transaction
+    /// leaves the list as it was.
+    #[test]
+    fn item_count_follows_any_sequence_of_accesses() {
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut below = |bound: u64| {
+            // xorshift64
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % bound
+        };
+        let check = |r: &BlockAccessListRecorder| {
+            let listed = r.clone().build().item_count();
+            assert_eq!(r.item_count(), listed, "items counted and items listed");
+        };
+        for _ in 0..200 {
+            let mut r = BlockAccessListRecorder::new();
+            for index in 1..=8 {
+                r.set_block_access_index(index);
+                let before = r.clone().build();
+                let transaction = r.tx_checkpoint();
+                let mut calls = Vec::new();
+                for _ in 0..below(40) {
+                    let address = addr(below(4) as u8 + 1);
+                    let slot = U256::from(below(6));
+                    match below(8) {
+                        0 | 1 => r.record_storage_read(address, slot),
+                        2..=4 => {
+                            r.capture_pre_storage(address, slot, U256::zero());
+                            r.record_storage_write(address, slot, U256::from(below(3)));
+                        }
+                        5 => r.record_touched_address(address),
+                        6 => calls.push(r.checkpoint()),
+                        _ => {
+                            if let Some(call) = calls.pop() {
+                                r.restore(call);
+                            }
+                        }
+                    }
+                    check(&r);
+                }
+                if below(4) == 0 {
+                    r.track_selfdestruct(addr(below(4) as u8 + 1), below(2) == 0);
+                    check(&r);
+                } else if below(3) == 0 {
+                    r.tx_restore(transaction);
+                    assert_eq!(r.clone().build(), before);
+                    assert_eq!(r.item_count(), before.item_count());
+                }
+            }
+            let written: usize = r.storage_writes.values().map(BTreeMap::len).sum();
+            r.take_storage_reads();
+            assert_eq!(r.storage_slot_count, written);
+        }
     }
 
     #[test]

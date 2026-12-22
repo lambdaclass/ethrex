@@ -35,3 +35,7 @@ ethrex-crypto = { path = "../../common/crypto", features = ["c-kzg"] }
 ethrex-rlp = { path = "../../common/rlp" }
 # Oracle 1: revm, the version `REVM_VERSION` in src/lib.rs names. Oracle 2, geth's `evm t8n`, is a subprocess.
 revm = { version = "=43.0.1", default-features = false, features = ["std", "secp256k1", "portable", "c-kzg", "blst"] }
+
+# The guest's header rules, which `tests/header_parity.rs` compares with the node's.
+[target.'cfg(not(target_os = "zkvm"))'.dev-dependencies]
+stateless = { path = "../crates/stateless" }

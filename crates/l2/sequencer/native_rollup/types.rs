@@ -12,6 +12,8 @@ use ethrex_crypto::keccak::keccak_hash;
 pub struct L1Message {
     pub sender: Address,
     pub to: Address,
+    /// Who can reclaim `value` from the L2 bridge if the message's call fails or is not made.
+    pub refund_to: Address,
     pub nonce: U256,
     pub value: U256,
     pub gas_limit: u64,
@@ -23,12 +25,13 @@ pub struct L1Message {
 }
 
 impl L1Message {
-    /// Compute keccak256(abi.encodePacked(sender, to, value, gasLimit, dataHash, nonce))
+    /// Compute keccak256(abi.encodePacked(sender, to, refundTo, value, gasLimit, dataHash, nonce))
     /// matching NativeRollup.sol `_recordL1Message`.
     pub fn compute_hash(&self) -> H256 {
-        let mut preimage = Vec::with_capacity(168);
+        let mut preimage = Vec::with_capacity(188);
         preimage.extend_from_slice(self.sender.as_bytes()); // 20 bytes
         preimage.extend_from_slice(self.to.as_bytes()); // 20 bytes
+        preimage.extend_from_slice(self.refund_to.as_bytes()); // 20 bytes
         preimage.extend_from_slice(&self.value.to_big_endian()); // 32 bytes
         preimage.extend_from_slice(&U256::from(self.gas_limit).to_big_endian()); // 32 bytes
         preimage.extend_from_slice(self.data_hash.as_bytes()); // 32 bytes

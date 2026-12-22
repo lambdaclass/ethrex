@@ -130,6 +130,14 @@ pub struct ForkBlobSchedule {
     pub target: u32,
 }
 
+impl ForkBlobSchedule {
+    /// Whether the blob gas formulas are defined for the schedule: they divide by the update
+    /// fraction and by the maximum, and EIP-7918 subtracts the target from the maximum.
+    pub fn is_valid(&self) -> bool {
+        self.base_fee_update_fraction != 0 && self.max != 0 && self.target <= self.max
+    }
+}
+
 #[allow(unused)]
 #[derive(
     Clone, Copy, Debug, Serialize, Deserialize, PartialEq, RSerialize, RDeserialize, Archive,

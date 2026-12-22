@@ -1250,14 +1250,45 @@ pub async fn get_native_rollup_block_number(
     client: &EthClient,
     contract_address: Address,
 ) -> Result<u64, EthClientError> {
-    _call_u64_variable(client, b"blockNumber()", contract_address).await
+    _call_native_rollup_variable(client, b"blockNumber()", contract_address).await
+}
+
+/// The number of the last L2 block that is settled in the last finalized L1 block, so that no L1
+/// reorg can make the rollup ask for it again. 0 if the finalized chain does not have the contract
+/// yet.
+pub async fn get_native_rollup_finalized_block_number(
+    client: &EthClient,
+    contract_address: Address,
+) -> Result<u64, EthClientError> {
+    let finalized = BlockIdentifier::Tag(BlockTag::Finalized);
+    let settled = _call_u64_variable_at(client, b"blockNumber()", contract_address, finalized);
+    Ok(settled.await?.unwrap_or_default())
+}
+
+/// The L1 block that has the rollup contract, by the last finalized L1 block, so that no L1 reorg
+/// can move the deployment to another one. `None` if the finalized chain does not have the
+/// contract yet.
+pub async fn get_native_rollup_finalized_deployment_block(
+    client: &EthClient,
+    contract_address: Address,
+) -> Result<Option<u64>, EthClientError> {
+    let finalized = BlockIdentifier::Tag(BlockTag::Finalized);
+    _call_u64_variable_at(client, b"lastFetchedL1Block()", contract_address, finalized).await
+}
+
+/// The chain id that `NativeRollup.advance()` requires of every L2 block.
+pub async fn get_native_rollup_chain_id(
+    client: &EthClient,
+    contract_address: Address,
+) -> Result<u64, EthClientError> {
+    _call_native_rollup_variable(client, b"chainId()", contract_address).await
 }
 
 pub async fn get_native_rollup_l1_message_index(
     client: &EthClient,
     contract_address: Address,
 ) -> Result<u64, EthClientError> {
-    _call_u64_variable(client, b"l1MessageIndex()", contract_address).await
+    _call_native_rollup_variable(client, b"l1MessageIndex()", contract_address).await
 }
 
 pub async fn get_last_verified_batch(
@@ -1463,32 +1494,95 @@ async fn _generic_call(
     selector: &[u8],
     contract_address: Address,
 ) -> Result<String, EthClientError> {
+    let latest = BlockIdentifier::Tag(BlockTag::Latest);
+    _generic_call_at(client, selector, contract_address, latest).await
+}
+
+async fn _generic_call_at(
+    client: &EthClient,
+    selector: &[u8],
+    contract_address: Address,
+    block: BlockIdentifier,
+) -> Result<String, EthClientError> {
     let selector = keccak(selector)
         .as_bytes()
         .get(..4)
         .ok_or(EthClientError::Custom("Failed to get selector.".to_owned()))?
         .to_vec();
     let hex_string = client
-        .call(contract_address, selector.into(), Overrides::default())
+        .call(
+            contract_address,
+            selector.into(),
+            Overrides {
+                block: Some(block),
+                ..Default::default()
+            },
+        )
         .await?;
 
     Ok(hex_string)
 }
 
+/// The value of a `uint256` variable of a contract, or 0 if there is no contract at the address.
 async fn _call_u64_variable(
     client: &EthClient,
     selector: &[u8],
     contract_address: Address,
 ) -> Result<u64, EthClientError> {
-    let hex_string = _generic_call(client, selector, contract_address).await?;
+    let latest = BlockIdentifier::Tag(BlockTag::Latest);
+    let value = _call_u64_variable_at(client, selector, contract_address, latest).await?;
+    Ok(value.unwrap_or_default())
+}
 
-    let value = U256::from_str_radix(hex_string.trim_start_matches("0x"), 16)?
-        .try_into()
-        .map_err(|_| {
-            EthClientError::Custom("Failed to convert from_hex_string_to_u256()".to_owned())
-        })?;
+/// The value of a `uint256` variable of the native rollup contract. Fails if there is no contract at
+/// the address.
+async fn _call_native_rollup_variable(
+    client: &EthClient,
+    selector: &[u8],
+    contract_address: Address,
+) -> Result<u64, EthClientError> {
+    let latest = BlockIdentifier::Tag(BlockTag::Latest);
+    _call_u64_variable_at(client, selector, contract_address, latest)
+        .await?
+        .ok_or_else(|| {
+            EthClientError::Custom(format!(
+                "there is no native rollup contract at {contract_address:#x}"
+            ))
+        })
+}
 
-    Ok(value)
+/// The value of a `uint256` variable of a contract in `block`. `None` if the block does not have the
+/// contract: a call to an address without code succeeds, and returns nothing.
+async fn _call_u64_variable_at(
+    client: &EthClient,
+    selector: &[u8],
+    contract_address: Address,
+    block: BlockIdentifier,
+) -> Result<Option<u64>, EthClientError> {
+    let return_data = _generic_call_at(client, selector, contract_address, block).await?;
+    if return_data == "0x" {
+        return Ok(None);
+    }
+    parse_u64_variable(&return_data).map(Some)
+}
+
+/// Decodes the return data of a call that returns one `uint256`, which is a word of 32 bytes. Any
+/// other length is no value of the contract, but a reply that was cut or made up.
+fn parse_u64_variable(return_data: &str) -> Result<u64, EthClientError> {
+    let mut word = [0; 32];
+    let digits = return_data.strip_prefix("0x").ok_or_else(|| {
+        EthClientError::Custom("the return data of the call does not start with 0x".to_owned())
+    })?;
+    hex::decode_to_slice(digits, &mut word).map_err(|e| {
+        EthClientError::Custom(format!(
+            "the call has to return a 32-byte word, and returned {} hex digits: {e}",
+            digits.len()
+        ))
+    })?;
+    let value = U256::from_big_endian(&word);
+    value.try_into().map_err(|_| {
+        EthClientError::Custom(format!("the call returned {value}, which is over 64 bits"))
+    })
 }
 
 async fn _call_address_variable(
@@ -1617,6 +1711,52 @@ mod tests {
     /// mempool's own defaults so a change on either side is caught here.
     const MEMPOOL_PRICE_BUMP_PERCENT: u64 = DEFAULT_PRICE_BUMP_PERCENT;
     const MEMPOOL_BLOB_PRICE_BUMP_PERCENT: u64 = DEFAULT_BLOB_PRICE_BUMP_PERCENT;
+
+    /// The `uint256` that a contract returns is a word of 32 bytes. Return data of any other length
+    /// has no value, and neither has a word over 64 bits.
+    #[test]
+    #[allow(clippy::unwrap_used, clippy::indexing_slicing)]
+    fn u64_variable_is_one_abi_word() {
+        for value in [0, 1, 0x1234, u64::MAX - 1, u64::MAX] {
+            let word = format!("0x{value:064x}");
+            assert_eq!(parse_u64_variable(&word).unwrap(), value);
+            assert_eq!(
+                parse_u64_variable(&word.to_uppercase().replace('X', "x")).unwrap(),
+                value
+            );
+        }
+        let word = format!("{:064x}", 0x1234);
+        let over_64_bits = U256::from(u64::MAX) + 1;
+        for return_data in [
+            String::new(),
+            "0x".to_owned(),
+            "0x0".to_owned(),
+            "0x01".to_owned(),
+            "0x1234".to_owned(),
+            // An odd number of digits.
+            "0x123".to_owned(),
+            format!("0x{}", &word[1..]),
+            format!("0x0{word}"),
+            // 31, 33 and 64 bytes.
+            format!("0x{}", &word[2..]),
+            format!("0x00{word}"),
+            format!("0x{word}{word}"),
+            // 32 bytes that are not in hex, or not after one 0x.
+            format!("0x{}zz", &word[2..]),
+            format!("0x{}", " ".repeat(64)),
+            word.clone(),
+            format!("0x0x{}", &word[2..]),
+            format!("0x{over_64_bits:064x}"),
+            format!("0x01{}", &word[2..]),
+            format!("{:#066x}", U256::MAX),
+        ] {
+            let result = parse_u64_variable(&return_data);
+            assert!(
+                matches!(result, Err(EthClientError::Custom(_))),
+                "{return_data}: {result:?}"
+            );
+        }
+    }
 
     /// The mempool admits a replacement when the new bid is at least the pooled
     /// bid raised by `bump_percent`, rounded down. Mirrors `is_bumped_u256`.
