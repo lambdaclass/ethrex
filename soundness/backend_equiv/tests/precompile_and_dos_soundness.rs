@@ -1696,9 +1696,12 @@ fn p0c3_all_18_precompiles_differential_vs_revm_and_cache_parity() {
 
     // Bounded PrecompileCache saturation check: set budget to fit EXACTLY 3 SHA256(512B -> 32B)
     // entries; verify first 3 are genuinely admitted (`get() == Some`), entries 3..32 are cleanly
-    // rejected by budget (`get() == None`), byte usage stays pinned at `3 * entry_size`, AND all
-    // 32 calls still return bit-identical cold output!
+    // rejected by budget (`get() == None`), the payload held (calldata + output, without the
+    // table slots the budget also charges) stays pinned at three entries, AND all 32 calls still
+    // return bit-identical cold output!
+    let single_entry_payload = 512 + 32;
     let single_entry_bytes = PrecompileCache::entry_size(512, 32);
+    assert!(single_entry_bytes > single_entry_payload);
     let exact_3_budget = single_entry_bytes * 3;
     let tiny_cache = PrecompileCache::with_max_bytes(exact_3_budget);
     for i in 0u8..32u8 {
@@ -1742,17 +1745,12 @@ fn p0c3_all_18_precompiles_differential_vs_revm_and_cache_parity() {
                 "entry {i} must be rejected once bounded PrecompileCache reaches capacity"
             );
         }
-        assert!(
-            tiny_cache.min_entries_bytes() <= exact_3_budget,
-            "bounded PrecompileCache exceeded its budget ({exact_3_budget}): {}",
-            tiny_cache.min_entries_bytes()
+        assert_eq!(
+            tiny_cache.min_entries_bytes(),
+            single_entry_payload * (usize::from(i) + 1).min(3),
+            "bounded PrecompileCache must retain exactly the first 3 entries after call {i}"
         );
     }
-    assert_eq!(
-        tiny_cache.min_entries_bytes(),
-        exact_3_budget,
-        "bounded PrecompileCache must retain exactly 3 admitted entries ({exact_3_budget} bytes)"
-    );
 
     // Cache-consumption witness: insert a synthetic sentinel `(output, gas=777)` for Osaka
     // SHA256(512B), verify `execute_precompile` ACTUALLY consumes the cached entry on Osaka
