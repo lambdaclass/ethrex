@@ -34,9 +34,7 @@ impl<'de> Deserialize<'de> for EncodedRequests {
     where
         D: serde::Deserializer<'de>,
     {
-        Ok(EncodedRequests(serde_utils::bytes::deserialize(
-            deserializer,
-        )?))
+        serde_utils::data::deserialize(deserializer).map(EncodedRequests)
     }
 }
 

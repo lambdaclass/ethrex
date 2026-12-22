@@ -57,14 +57,13 @@ impl From<ExchangeCapabilitiesRequest> for RpcRequest {
 
 impl RpcHandler for ExchangeCapabilitiesRequest {
     fn parse(params: &Option<Vec<Box<RawValue>>>) -> Result<Self, RpcErr> {
-        params
+        let params = params
             .as_ref()
-            .ok_or(RpcErr::BadParams("No params provided".to_owned()))?
-            .first()
-            .ok_or(RpcErr::BadParams("Expected 1 param".to_owned()))
-            .and_then(|v| {
-                serde_json::from_str(v.get()).map_err(|error| RpcErr::BadParams(error.to_string()))
-            })
+            .ok_or(RpcErr::BadParams("No params provided".to_owned()))?;
+        let [param] = params.as_slice() else {
+            return Err(RpcErr::BadParams("Expected 1 param".to_owned()));
+        };
+        serde_json::from_str(param.get()).map_err(|error| RpcErr::BadParams(error.to_string()))
     }
 
     async fn handle(&self, _context: RpcApiContext) -> Result<Value, RpcErr> {
@@ -76,10 +75,11 @@ impl RpcHandler for ExchangeCapabilitiesRequest {
 mod tests {
     use super::{CAPABILITIES, ExchangeCapabilitiesRequest};
     use crate::{
-        rpc::map_engine_requests,
+        rpc::{RpcHandler, map_engine_requests},
         test_utils::{default_context_with_storage, setup_store},
-        utils::RpcErr,
+        utils::{RpcErr, RpcErrorMetadata},
     };
+    use serde_json::value::RawValue;
 
     #[test]
     fn capabilities_include_new_payload_with_witness_v4_and_v5() {
@@ -118,6 +118,34 @@ mod tests {
                 "{}",
                 request.method
             );
+        }
+    }
+
+    /// The response lists the Engine API methods the client supports (execution-apis
+    /// common.md, engine_exchangeCapabilities, point 2), and `engine_getBlobsV4` is served.
+    #[test]
+    fn capabilities_include_get_blobs_v4() {
+        assert!(CAPABILITIES.contains(&"engine_getBlobsV4"));
+    }
+
+    fn params(values: &[&str]) -> Option<Vec<Box<RawValue>>> {
+        Some(
+            values
+                .iter()
+                .map(|value| RawValue::from_string((*value).to_owned()).unwrap())
+                .collect(),
+        )
+    }
+
+    /// `engine_exchangeCapabilities` takes exactly one parameter, the consensus client's
+    /// method list; any other count is `-32602: Invalid params`.
+    #[test]
+    fn exchange_capabilities_rejects_a_param_count_other_than_one() {
+        assert!(ExchangeCapabilitiesRequest::parse(&params(&["[]"])).is_ok());
+        for values in [&[][..], &["[]", "[]"][..]] {
+            let error = ExchangeCapabilitiesRequest::parse(&params(values))
+                .expect_err("only one parameter is accepted");
+            assert_eq!(RpcErrorMetadata::from(error).code, -32602, "{values:?}");
         }
     }
 }
