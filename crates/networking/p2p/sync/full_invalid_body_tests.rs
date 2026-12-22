@@ -11,12 +11,8 @@ use ethrex_common::{
     constants::{DEFAULT_OMMERS_HASH, EMPTY_TRIE_HASH, EMPTY_WITHDRAWALS_HASH},
     types::{BlockBody, ChainConfig, ELASTICITY_MULTIPLIER, Genesis, calculate_base_fee_per_gas},
 };
-
 use ethrex_storage::EngineType;
 use std::{collections::HashMap, sync::Mutex};
-
-/// A cycle that asks again for a body it was served would take the retry backoff, seconds.
-const PROMPT: Duration = Duration::from_secs(2);
 
 /// A chain on a genesis that activates Shanghai, and what a peer serves of it.
 struct Chain {
@@ -165,15 +161,15 @@ impl Chain {
     }
 
     /// Syncs to `head` from a peer that serves the whole chain and checks that the cycle fails
-    /// at once with every block of `invalid` recorded as invalid after `last_valid`.
-    async fn assert_invalid(&self, head: H256, last_valid: H256, invalid: &[H256]) -> Answers {
+    /// with every block of `invalid` recorded as invalid after `last_valid`, and that it asked
+    /// for the bodies once.
+    async fn assert_invalid(&self, head: H256, last_valid: H256, invalid: &[H256]) {
         let mut peers = handler(&self.store);
         let answers = self.connect(&peers, 1, &[]).await;
-        let start = Instant::now();
         let result = self.sync(&mut peers, head).await;
-        assert!(start.elapsed() < PROMPT, "took {:?}", start.elapsed());
         self.assert_recorded(result, last_valid, invalid).await;
-        answers
+        let served: Vec<u64> = self.headers.iter().map(|header| header.number).collect();
+        assert_eq!(answers.get(), [served]);
     }
 
     async fn assert_recorded(
@@ -211,12 +207,12 @@ fn unknown_type() -> Vec<Vec<u8>> {
 
 #[tokio::test]
 async fn an_undecodable_first_block_is_invalid_after_the_genesis() {
-    for (what, tx) in undecodable() {
+    for (_, tx) in undecodable() {
         let mut chain = Chain::new().await;
         let head = chain.push(&[decodable(), tx]);
-        let genesis = chain.genesis.hash();
-        let answers = chain.assert_invalid(head, genesis, &[head]).await;
-        assert_eq!(answers.get(), [[1]], "{what}: its body is asked for once");
+        chain
+            .assert_invalid(head, chain.genesis.hash(), &[head])
+            .await;
     }
 }
 
@@ -229,8 +225,7 @@ async fn blocks_after_an_undecodable_one_are_invalid_and_blocks_before_it_execut
         chain.push(&[]),
         chain.push(&[]),
     ];
-    let answers = chain.assert_invalid(invalid[2], valid[1], &invalid).await;
-    assert_eq!(answers.get(), [[1, 2, 3, 4, 5]]);
+    chain.assert_invalid(invalid[2], valid[1], &invalid).await;
     assert_eq!(chain.latest_valid_ancestor(valid[0]).await, None);
     assert_eq!(chain.store.get_latest_block_number().unwrap(), 2);
 }
