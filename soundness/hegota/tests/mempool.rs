@@ -603,6 +603,8 @@ fn body_and_header(transactions: Vec<Transaction>) -> (BlockBody, BlockHeader) {
 
 #[test]
 fn an_undecodable_body_proves_the_block_that_commits_to_it_invalid() {
+    use ethrex_soundness_hegota::mempool::{BlockBodies, DecodedBlockBody, RLPxMessage};
+
     let (valid, _) = variants();
     let two_to_the_128 = U256::from(u128::MAX) + 1;
     let mut cut_short = secp_proof(secp_key(0x42).1);
@@ -647,6 +649,10 @@ fn an_undecodable_body_proves_the_block_that_commits_to_it_invalid() {
 
 #[test]
 fn a_peer_cannot_make_a_valid_blocks_body_prove_it_invalid() {
+    use ethrex_soundness_hegota::mempool::{
+        BlockBodies, DecodedBlockBody, RLPxMessage, snappy_compress,
+    };
+
     let legacy = Transaction::LegacyTransaction(LegacyTransaction::default());
     let canonical = legacy.encode_canonical_to_vec();
     // The transactions trie holds a legacy transaction whole and the payload of a byte
