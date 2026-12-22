@@ -4,7 +4,7 @@ set -euo pipefail
 # Planted-bug mutation gate ("tests that test the tests").
 #
 # Runs 9 passing controls in an isolated temporary workspace first (verifying exact
-# executed test names, counts, and anchored TLC state counts!), then injects 43
+# executed test names, counts, and anchored TLC state counts!), then injects 44
 # controlled regressions inside fresh isolated temporary copies (NEVER modifying
 # the real working tree, symlinking `.git`, or touching an inherited caller
 # `CARGO_TARGET_DIR` root) and asserts that every mutant is KILLED by the exact
@@ -28,7 +28,7 @@ set -euo pipefail
 #     Control 9: guest_stateless_and_consensus_math arithmetic oracle + witness attacks +
 #                blob base fee past 256 bits (exact 3 named tests passed)
 #
-#   Mutants (43 total: 40 Rust + 3 TLC):
+#   Mutants (44 total: 41 Rust + 3 TLC):
 #     Mutant 1a (drift_guard ordering): Swap `set_latest_valid_ancestor` /
 #         `add_bad_block` inside `classify_execution`'s `InvalidBlock` arm.
 #     Mutant 1b (drift_guard control-flow): Wrap `pending_trie_roots.clear` inside
@@ -1694,6 +1694,37 @@ assert_cargo_killed \
         -- --exact history_sync::tests::retention_profile_parsing_and_cl_window_barrier_parity
 
 # ---------------------------------------------------------------------------
+# Mutant 5m: Drop max_bytes cap in read_bounded_body (snapshot_sync.rs)
+# ---------------------------------------------------------------------------
+M5M="$TMP_ROOT/m5m"
+setup_isolated_repo "$M5M"
+rm -rf \
+    "$PLANTED_TARGET_DIR/debug/.fingerprint/ethrex-archive-"* \
+    "$PLANTED_TARGET_DIR/debug/build/ethrex-archive"* \
+    "$PLANTED_TARGET_DIR/debug/deps/libethrex_archive"*
+materialize_repo_file "$M5M" "tooling" "archive/src/snapshot_sync.rs"
+
+python3 - "$M5M/tooling/archive/src/snapshot_sync.rs" <<'PY'
+import sys
+p = sys.argv[1]
+src = open(p).read()
+old = """        if buf.len().saturating_add(part.len()) > max_bytes {"""
+new = """        if false { // planted bug: allow unbounded HTTP body allocation in snapshot-sync"""
+assert src.count(old) == 1, f"expected unique max_bytes guard in snapshot_sync.rs, found {src.count(old)}"
+open(p, "w").write(src.replace(old, new, 1))
+PY
+
+touch "$PLANTED_TARGET_DIR/.mutated-ethrex-archive"
+assert_cargo_killed \
+    "Mutant 5m (Unbounded HTTP body read in snapshot_sync read_bounded_body)" \
+    "snapshot_sync::tests::read_bounded_body_aborts_oversized_chunked_response" \
+    "oversized chunked body must fail closed" \
+    "" \
+    cargo test --locked --manifest-path "$M5M/Cargo.toml" \
+        -p ethrex-archive --lib \
+        -- --exact snapshot_sync::tests::read_bounded_body_aborts_oversized_chunked_response
+
+# ---------------------------------------------------------------------------
 # Mutant 7: System-call Environment without the header slot number (EIP-7843). Only the
 # slot_number field changes; the other fields of the Environment keep their values.
 # ---------------------------------------------------------------------------
@@ -1910,7 +1941,7 @@ assert_cargo_killed \
         -- --exact "$BLOB_BASE_FEE_TEST"
 
 if [[ "$TLC_MUTANTS_RUN" == "1" ]]; then
-    echo "=== ALL 43 PLANTED MUTANTS KILLED (incl. EIP-6110 deposit word bounds, replayed-chain finality, system-call SLOTNUM, gas limit bounds, access list item count, guest witness headers, EIP-7918 reserve price, blob base fee past 256 bits, Chain History HistoryFileV1/TxLocatorV2/Router/Genesis/ReceiptsRoot/CL-Window, Snapshot Sync SHA-256 gate, HyperSync witness & tx-locator collision defense, archive 3-DB ordering, packed-history prefix isolation, RLPx pruned stop, closure control-flow, precedence, epoch/saturation fills, split overlays, recovery head + watermark rewrite, real upstream bugs, TLC safety & isolated fairness)! Working tree untouched. ==="
+    echo "=== ALL 44 PLANTED MUTANTS KILLED (incl. EIP-6110 deposit word bounds, replayed-chain finality, system-call SLOTNUM, gas limit bounds, access list item count, guest witness headers, EIP-7918 reserve price, blob base fee past 256 bits, Chain History HistoryFileV1/TxLocatorV2/Router/Genesis/ReceiptsRoot/CL-Window, Snapshot Sync SHA-256 & HTTP Range OOM gates, HyperSync witness & tx-locator collision defense, archive 3-DB ordering, packed-history prefix isolation, RLPx pruned stop, closure control-flow, precedence, epoch/saturation fills, split overlays, recovery head + watermark rewrite, real upstream bugs, TLC safety & isolated fairness)! Working tree untouched. ==="
 else
-    echo "=== 40/40 RUST PLANTED MUTANTS KILLED (3 TLC mutants skipped; set REQUIRE_TLC=1 to require TLC). Working tree untouched. ==="
+    echo "=== 41/41 RUST PLANTED MUTANTS KILLED (3 TLC mutants skipped; set REQUIRE_TLC=1 to require TLC). Working tree untouched. ==="
 fi

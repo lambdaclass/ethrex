@@ -1,9 +1,9 @@
 #![forbid(unsafe_code)]
 
-//! Chain History Snapshot Sync v2: `#6673`-compatible retention profiles, fail-closed v2
-//! manifest resolution, full `0..=D` canonical header & payload cryptographic verification,
-//! bounded-RAM `CompactTxLocatorV2` construction, crash-atomic generation publication, and
-//! streaming `.ere`/`.erae`/`Store` history segment exporters for Cloudflare R2.
+//! Chain History Snapshot Sync: EIP-4444 retention profiles, fail-closed manifest resolution,
+//! full `0..=D` canonical header & payload cryptographic verification, bounded-RAM
+//! `CompactTxLocatorV2` construction, crash-atomic generation publication, and streaming
+//! `.ere`/`.erae`/`Store` history segment exporters for remote snapshot catalogs.
 
 use std::{
     collections::{BTreeMap, HashSet},
@@ -43,24 +43,24 @@ use crate::{
     snapshot_sync::{SnapshotManifest, resolve_from_fork},
 };
 
-/// Minimum CL block-retention window (ACDE `ethereum/pm#2197` / `ethrex#6673`): 33,024 consensus epochs.
+/// Minimum CL block-retention window (ACDE `ethereum/pm#2197`): 33,024 consensus epochs.
 pub const CL_WINDOW_EPOCHS: u64 = 33_024;
 /// Slots per Ethereum consensus epoch.
 pub const SLOTS_PER_EPOCH: u64 = 32;
-/// Safety buffer blocks retained below the epoch barrier (`ethrex#6673`).
+/// Safety buffer blocks retained below the epoch barrier.
 pub const PRUNE_SAFETY_BUFFER_BLOCKS: u64 = 7_200;
-/// Canonical wire/storage format tag for `HistoryFileV1` segments in Manifest v2.
+/// Canonical wire/storage format tag for `HistoryFileV1` segments in the snapshot manifest.
 pub const HISTORY_SEGMENT_FORMAT_V1: &str = "ethrex-history-v1";
-/// Default Zstd level for published immutable `HistoryFileV1` segments (proven optimal in Phase 0:
-/// `237.7 B/tx`, `0.666x` vs `.ere` Snappy, `4.16 GiB/s` client verification).
+/// Default Zstd level for published immutable `HistoryFileV1` segments (`237.7 B/tx`, `0.666x`
+/// vs `.ere` Snappy, multi-GiB/s client verification).
 pub const DEFAULT_HISTORY_ZSTD_LEVEL: i32 = 9;
 
-/// Chain history retention / download profile (`ethrex#6673` & Snapshot Sync v2 compatible).
+/// Chain history retention / download profile (EIP-4444 compatible).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HistoryRetentionProfile {
     /// No historical chain payloads beyond the minimal bootstrap tail (explicit below-CL opt-in).
     None,
-    /// ACDE / `ethrex#6673` default: `33,024` consensus epochs (~1.06M blocks / ~4.8 months).
+    /// ACDE default: `33,024` consensus epochs (~1.06M blocks / ~4.8 months).
     ClWindow,
     /// Exact epoch count (`<N>epochs`), converted purely by block-number barrier
     /// `head.saturating_sub(epochs * 32 + 7200)`.
@@ -140,7 +140,7 @@ impl HistoryRetentionProfile {
     }
 
     /// Returns `true` if this profile retains strictly less history than `cl-window` at
-    /// `target_block` (requiring explicit `--below-cl-window` opt-in for pruning per `#6673`).
+    /// `target_block` (requiring explicit `--below-cl-window` opt-in for pruning).
     pub fn is_below_cl_window(
         &self,
         target_block: BlockNumber,
@@ -155,7 +155,7 @@ impl HistoryRetentionProfile {
     }
 }
 
-/// One downloadable immutable `HistoryFileV1` object entry in Manifest v2.
+/// One downloadable immutable `HistoryFileV1` object entry in the snapshot manifest.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SnapshotHistoryObject {
     pub key: String,
@@ -164,7 +164,7 @@ pub struct SnapshotHistoryObject {
     pub codec: String,
 }
 
-/// One immutable chain history segment descriptor in Manifest v2 (`chain_history_segments`).
+/// One immutable chain history segment descriptor in the snapshot manifest (`chain_history_segments`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SnapshotHistorySegment {
     pub id: String,
@@ -184,7 +184,7 @@ pub struct SnapshotHistorySegment {
     pub bals: Option<SnapshotHistoryObject>,
 }
 
-/// Transaction locator specification in Manifest v2.
+/// Transaction locator specification in the snapshot manifest.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SnapshotTxLocatorSpec {
     pub version: u32,
@@ -241,7 +241,7 @@ fn validate_history_object(
 }
 
 /// Resolves and fail-closed validates the exact disjoint contiguous chain-history segment suffix
-/// covering `[requested_floor ..= target_block]` from a v2 [`SnapshotManifest`].
+/// covering `[requested_floor ..= target_block]` from a [`SnapshotManifest`].
 pub fn resolve_history_plan(
     manifest: &SnapshotManifest,
     target_block: BlockNumber,
@@ -256,8 +256,7 @@ pub fn resolve_history_plan(
     };
     if manifest.chain_history_segments.is_empty() {
         return Err(StoreError::Custom(
-            "history profile requested, but manifest contains no `chain_history_segments` (v1-only catalog)"
-                .into(),
+            "history profile requested, but manifest contains no `chain_history_segments`".into(),
         ));
     }
     if let Some(cid) = manifest.chain_id
@@ -599,7 +598,7 @@ impl Default for HistoryExportConfig {
             chain_id: 1,
             genesis_hash: H256::zero(),
             network: "mainnet".to_string(),
-            key_prefix: "mainnet/v2/history/objects".to_string(),
+            key_prefix: "mainnet/v1/history/objects".to_string(),
             fork_label: "mainnet".to_string(),
             chunk_blocks: DEFAULT_HISTORY_CHUNK_BLOCKS,
             zstd_level: DEFAULT_HISTORY_ZSTD_LEVEL,
@@ -1121,13 +1120,13 @@ mod tests {
                 format: HISTORY_SEGMENT_FORMAT_V1.into(),
                 chunk_blocks: 64,
                 bodies: SnapshotHistoryObject {
-                    key: format!("mainnet/v2/history/objects/{idx:02x}.bodies"),
+                    key: format!("mainnet/v1/history/objects/{idx:02x}.bodies"),
                     sha256: format!("{idx:02x}").repeat(32),
                     size_bytes: 1000,
                     codec: "bodies_v2-zstd".into(),
                 },
                 receipts: SnapshotHistoryObject {
-                    key: format!("mainnet/v2/history/objects/{idx:02x}.receipts"),
+                    key: format!("mainnet/v1/history/objects/{idx:02x}.receipts"),
                     sha256: format!("{:02x}", idx + 100).repeat(32),
                     size_bytes: 500,
                     codec: "receipts_v4-zstd".into(),
@@ -1135,25 +1134,36 @@ mod tests {
                 bals: None,
             };
 
-        let mut v2 = v1_manifest.clone();
-        v2.schema_version = 2;
-        v2.chain_history_segments = vec![
+        let mut unified_v1 = v1_manifest.clone();
+        unified_v1.schema_version = 1;
+        unified_v1.chain_history_segments = vec![
             make_seg("s0", 0, 49, H256::zero(), 1),
             make_seg("s1", 50, 100, hash_of(49), 2),
         ];
-        let plan =
-            resolve_history_plan(&v2, 100, hash_of(100), &HistoryRetentionProfile::All, &cfg)
-                .expect("plan")
-                .expect("some");
+        let plan = resolve_history_plan(
+            &unified_v1,
+            100,
+            hash_of(100),
+            &HistoryRetentionProfile::All,
+            &cfg,
+        )
+        .expect("plan")
+        .expect("some");
         assert_eq!(plan.segments.len(), 2);
         assert_eq!(plan.actual_first_block, 0);
         assert_eq!(plan.total_download_bytes, 3000);
 
         // Corrupt seam parent_hash -> MUST fail closed!
-        v2.chain_history_segments[1].parent_hash = hash_of(999);
+        unified_v1.chain_history_segments[1].parent_hash = hash_of(999);
         assert!(
-            resolve_history_plan(&v2, 100, hash_of(100), &HistoryRetentionProfile::All, &cfg)
-                .is_err()
+            resolve_history_plan(
+                &unified_v1,
+                100,
+                hash_of(100),
+                &HistoryRetentionProfile::All,
+                &cfg
+            )
+            .is_err()
         );
     }
 }

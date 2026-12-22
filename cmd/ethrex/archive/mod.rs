@@ -306,11 +306,11 @@ pub enum ArchiveSubcommand {
     #[command(name = "build-tx-locator")]
     BuildTxLocator(BuildTxLocatorCommand),
     /// Export verified immutable `HistoryFileV1` segments (`<sha256>.bodies` + `<sha256>.receipts`)
-    /// from `.ere`/`.erae` files or a local store for Snapshot Sync v2 distribution.
+    /// from `.ere`/`.erae` files or a local store for Snapshot Sync distribution.
     #[command(name = "export-history")]
     ExportHistory(ExportHistoryCommand),
     /// Prune expired mounted immutable chain-history segments in O(1) via `unlink()` under
-    /// EIP-4444 / `ethrex#6673` rules (preserving genesis `#0`, supporting `--dry-run`).
+    /// EIP-4444 retention rules (preserving genesis `#0`, supporting `--dry-run`).
     #[command(name = "prune-history")]
     PruneHistory(PruneHistoryCommand),
 }
@@ -3091,11 +3091,11 @@ pub struct ExportHistoryCommand {
     /// Optional JSON output path for the emitted `Vec<SnapshotHistorySegment>` manifest entries.
     #[arg(long = "manifest-out", value_name = "FILE")]
     pub manifest_out: Option<PathBuf>,
-    /// Object key prefix in the emitted manifest entries (default: `mainnet/v2/history/objects`).
+    /// Object key prefix in the emitted manifest entries (default: `mainnet/v1/history/objects`).
     #[arg(
         long = "key-prefix",
         value_name = "PREFIX",
-        default_value = "mainnet/v2/history/objects"
+        default_value = "mainnet/v1/history/objects"
     )]
     pub key_prefix: String,
     /// Logical fork label for segment IDs (default: `osaka`).
@@ -3186,8 +3186,7 @@ pub struct PruneHistoryCommand {
     /// Retention policy (`cl-window`, `all`, `<N>epochs`, or `from-fork:<fork>`).
     #[arg(long = "retention", value_name = "POLICY", default_value = "cl-window")]
     pub retention: String,
-    /// Explicit opt-in required to prune shorter than `cl-window` (33,024 epochs), matching
-    /// `ethrex#6673`.
+    /// Explicit opt-in required to prune shorter than `cl-window` (33,024 consensus epochs).
     #[arg(long = "below-cl-window", default_value_t = false)]
     pub below_cl_window: bool,
     /// Preview which immutable history segments and bytes would be reclaimed without mutating disk.

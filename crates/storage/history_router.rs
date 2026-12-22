@@ -55,8 +55,7 @@ pub const CHAIN_HISTORY_OBJECTS_DIR: &str = "objects";
 pub const HISTORY_GENERATION_MANIFEST_FILE: &str = "history.json";
 pub const HISTORY_GENERATION_SCHEMA_VERSION: u32 = 1;
 
-/// Lowest block height eligible for history pruning (matches `ethrex#6673`: genesis `#0` is
-/// never pruned).
+/// Lowest block height eligible for history pruning (genesis `#0` is never pruned).
 pub const LOWEST_PRUNABLE_BLOCK: BlockNumber = 1;
 
 /// Coverage summary exposed by a [`MountedHistory`] generation.
@@ -662,7 +661,7 @@ pub fn publish_history_generation(
 /// Computes and optionally executes O(1) `unlink()` pruning of mounted immutable segments whose
 /// entire block range lies strictly below `barrier_block`.
 ///
-/// # Safety invariants (`ethrex#6673` parity)
+/// # Safety invariants (EIP-4444 retention parity)
 /// - Genesis block `#0` is NEVER pruned (`LOWEST_PRUNABLE_BLOCK = 1`): any segment holding
 ///   block `0` is preserved intact.
 /// - When `dry_run == true`, performs ZERO filesystem writes or unlinks.

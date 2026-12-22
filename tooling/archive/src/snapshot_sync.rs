@@ -63,9 +63,8 @@ pub const SYNC_JOURNAL_FILE: &str = ".snapshot_sync_state.json";
 /// Bootstrap metadata filename written inside the exported bootstrap directory.
 pub const BOOTSTRAP_META_FILE: &str = "bootstrap_meta.json";
 
-/// Remote snapshot catalog (`mainnet/v1/manifest.json` and `mainnet/v2/manifest.json`)
-/// supporting state snapshots, bootstraps, archive segments, and v2 immutable chain-history
-/// segments.
+/// Remote snapshot catalog (`mainnet/v1/manifest.json`) supporting state snapshots, bootstraps,
+/// archive segments, and immutable chain-history segments.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SnapshotManifest {
     pub schema_version: u32,

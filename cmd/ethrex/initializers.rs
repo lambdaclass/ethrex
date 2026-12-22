@@ -1914,14 +1914,18 @@ pub async fn init_l1(
         &opts.self_heal_config,
     )?;
     let archive_present_on_disk = !is_memory_datadir(&datadir) && datadir.join("archive").exists();
-    let archive_protected = opts.archive || archive_present_on_disk;
+    #[cfg(feature = "archive")]
+    let archive_flag = opts.archive;
+    #[cfg(not(feature = "archive"))]
+    let archive_flag = false;
+    let archive_protected = archive_flag || archive_present_on_disk;
     let requested_backend = storage_policy.backend;
     let requested_epoch = storage_policy.data_epoch.clone();
     let auto_reset_on_mismatch = if archive_protected {
         if storage_policy.auto_reset_on_mismatch {
             warn!(
                 datadir = %datadir.display(),
-                archive_flag = opts.archive,
+                archive_flag,
                 archive_dir_exists = archive_present_on_disk,
                 "Disabling automatic mismatch reset because archive storage is attached or present on disk"
             );
@@ -1934,7 +1938,7 @@ pub async fn init_l1(
         if storage_policy.auto_reset_on_corrupt {
             warn!(
                 datadir = %datadir.display(),
-                archive_flag = opts.archive,
+                archive_flag,
                 archive_dir_exists = archive_present_on_disk,
                 "Disabling automatic corruption reset because archive storage is attached or present on disk"
             );

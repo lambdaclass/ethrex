@@ -8049,8 +8049,8 @@ impl Store {
         self.update_earliest_block_number(block_number).await
     }
 
-    /// Monotonically advances `EarliestBlockNumber` upward (for EIP-4444 / `ethrex#6673`
-    /// rolling pruning). Never lowers an already-higher persisted floor.
+    /// Monotonically advances `EarliestBlockNumber` upward (for EIP-4444 rolling pruning).
+    /// Never lowers an already-higher persisted floor.
     pub async fn advance_earliest_block_number(
         &self,
         block_number: BlockNumber,
