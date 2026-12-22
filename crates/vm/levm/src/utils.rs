@@ -142,18 +142,17 @@ pub fn restore_cache_state(
 
 // ================= Blob hash related functions =====================
 
-/// What [`get_base_fee_per_blob_gas`] gives for a blob base fee past 2**256. No transaction
-/// can pay for blob gas at it: a single blob costs more than any balance, or any EIP-8141
-/// `max_fee`, can hold. `BLOBBASEFEE` cannot push it and fails the transaction. A block with
-/// neither executes as at any other fee.
-pub const BLOB_BASE_FEE_OUT_OF_RANGE: U256 = U256::MAX;
-
-/// The blob base fee of a block whose excess blob gas is `block_excess_blob_gas`, or
-/// [`BLOB_BASE_FEE_OUT_OF_RANGE`] when it does not fit in 256 bits.
+/// The blob base fee of a block whose excess blob gas is `block_excess_blob_gas`, or `None`
+/// when it does not fit in 256 bits.
+///
+/// No transaction can pay for blob gas at such a fee, nor at one of `U256::MAX`, which stands
+/// for it in [`crate::Environment::base_blob_fee_per_gas`]: a single blob costs more than any
+/// balance, or any EIP-8141 `max_fee`, can hold. `BLOBBASEFEE` cannot push it and fails the
+/// transaction. A block with neither executes as at any other fee.
 pub fn get_base_fee_per_blob_gas(
     block_excess_blob_gas: Option<u64>,
     evm_config: &EVMConfig,
-) -> Result<U256, VMError> {
+) -> Result<Option<U256>, VMError> {
     let base_fee_update_fraction = evm_config.blob_schedule.base_fee_update_fraction;
     let excess_blob_gas = block_excess_blob_gas.unwrap_or_default();
 
@@ -162,8 +161,9 @@ pub fn get_base_fee_per_blob_gas(
         excess_blob_gas.into(),
         base_fee_update_fraction,
     ) {
-        Err(FakeExponentialError::ResultOverflow) => Ok(BLOB_BASE_FEE_OUT_OF_RANGE),
-        result => result.map_err(|err| InternalError::FakeExponentialError(err).into()),
+        Ok(fee) => Ok(Some(fee)),
+        Err(FakeExponentialError::ResultOverflow) => Ok(None),
+        Err(err) => Err(InternalError::FakeExponentialError(err).into()),
     }
 }
 
@@ -1910,21 +1910,20 @@ mod tests {
         }
     }
 
-    /// A blob base fee past 2**256 is out of range, not a failure of the block's setup, and
-    /// one within it is exact: at the Prague update fraction, 177 fractions of excess blob
-    /// gas give the last multiple within it.
+    /// A blob base fee past 2**256 is no fee, not a failure of the block's setup, and one
+    /// within it is exact: at the Prague update fraction, 177 fractions of excess blob gas
+    /// give the last multiple within it.
     #[test]
     #[allow(clippy::arithmetic_side_effects)]
-    fn a_blob_base_fee_past_256_bits_is_out_of_range() {
+    fn a_blob_base_fee_past_256_bits_is_none() {
         let config = EVMConfig::new(Fork::Prague, EVMConfig::canonical_values(Fork::Prague));
         let fraction = config.blob_schedule.base_fee_update_fraction;
         let fee = |excess: u64| get_base_fee_per_blob_gas(Some(excess), &config);
 
         let last = fake_exponential(U256::one(), (177 * fraction).into(), fraction).unwrap();
-        assert!(last < BLOB_BASE_FEE_OUT_OF_RANGE);
-        assert_eq!(fee(177 * fraction), Ok(last));
+        assert_eq!(fee(177 * fraction), Ok(Some(last)));
         for excess in [178 * fraction, u64::MAX] {
-            assert_eq!(fee(excess), Ok(BLOB_BASE_FEE_OUT_OF_RANGE), "{excess}");
+            assert_eq!(fee(excess), Ok(None), "{excess}");
         }
     }
 
@@ -1935,10 +1934,7 @@ mod tests {
     fn a_blob_gas_cost_past_256_bits_is_unaffordable() {
         let unaffordable = Err(TxValidationError::InsufficientAccountFunds.into());
         let blob = [H256::zero()];
-        for fee in [
-            U256::MAX / BLOB_GAS_PER_BLOB + 1,
-            BLOB_BASE_FEE_OUT_OF_RANGE,
-        ] {
+        for fee in [U256::MAX / BLOB_GAS_PER_BLOB + 1, U256::MAX] {
             assert_eq!(get_max_blob_gas_price(&blob, Some(fee)), unaffordable);
             assert_eq!(calculate_blob_gas_cost(&blob, fee), unaffordable);
             // A transaction without blobs buys no blob gas, whatever the fee.

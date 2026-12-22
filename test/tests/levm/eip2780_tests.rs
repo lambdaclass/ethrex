@@ -109,6 +109,7 @@ fn intrinsic_env(fork: Fork) -> Environment {
         chain_id: U256::from(1),
         base_fee_per_gas: U256::zero(),
         base_blob_fee_per_gas: U256::from(1),
+        base_blob_fee_overflow: false,
         gas_price: U256::zero(),
         block_excess_blob_gas: None,
         block_blob_gas_used: None,

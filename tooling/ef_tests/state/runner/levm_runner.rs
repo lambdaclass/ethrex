@@ -210,7 +210,7 @@ async fn run_frame_tx(
     // A budget below the requirement leaves the transaction invalid, which the VM reports
     // before any frame can read the price.
     let gas_price = frame_tx
-        .fee_budget(base_fee_per_gas, base_blob_fee_per_gas)
+        .fee_budget(base_fee_per_gas, base_blob_fee_per_gas.unwrap_or(U256::MAX))
         .map_or(base_fee_per_gas, |budget| budget.gas_price);
 
     let env = Environment {
@@ -225,7 +225,8 @@ async fn run_frame_tx(
         slot_number: test.env.slot_number.unwrap_or_default(),
         chain_id: U256::from(1),
         base_fee_per_gas,
-        base_blob_fee_per_gas,
+        base_blob_fee_per_gas: base_blob_fee_per_gas.unwrap_or(U256::MAX),
+        base_blob_fee_overflow: base_blob_fee_per_gas.is_none(),
         gas_price,
         block_excess_blob_gas,
         block_blob_gas_used: None,
@@ -463,7 +464,8 @@ pub fn prepare_vm_for_tx<'a>(
             slot_number: test.env.slot_number.unwrap_or_default(),
             chain_id: U256::from(1),
             base_fee_per_gas: test.env.current_base_fee.unwrap_or_default(),
-            base_blob_fee_per_gas,
+            base_blob_fee_per_gas: base_blob_fee_per_gas.unwrap_or(U256::MAX),
+            base_blob_fee_overflow: base_blob_fee_per_gas.is_none(),
             gas_price: effective_gas_price(test, &test_tx)?,
             block_excess_blob_gas: test
                 .env

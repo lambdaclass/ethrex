@@ -226,7 +226,10 @@ fn lstar_burned_fees(
 ) -> u64 {
     let evm_cfg = EVMConfig::new_from_chain_config(chain_config, header);
     let blob_base_fee = get_base_fee_per_blob_gas(header.excess_blob_gas, &evm_cfg)
-        .map(|v| u64::try_from(v).unwrap_or(u64::MAX))
+        .map(|fee| {
+            fee.and_then(|fee| u64::try_from(fee).ok())
+                .unwrap_or(u64::MAX)
+        })
         .unwrap_or(0);
     let blob_gas_used = header.blob_gas_used.unwrap_or(0);
     compute_burned_fees(
@@ -1365,14 +1368,19 @@ pub struct PrewarmHeaderEnv {
     pub gas_limit: u64,
     pub base_fee_per_gas: Option<u64>,
     pub excess_blob_gas: Option<u64>,
-    /// Effective EIP-4844/7892 blob base fee computed under the active blob schedule.
-    pub base_blob_fee_per_gas: U256,
+    /// Effective EIP-4844/7892 blob base fee computed under the active blob schedule, `None`
+    /// when it does not fit in 256 bits.
+    pub base_blob_fee_per_gas: Option<U256>,
     pub coinbase: Address,
     pub prev_randao: H256,
 }
 
 impl PrewarmHeaderEnv {
-    pub fn from_header(header: &BlockHeader, base_blob_fee_per_gas: U256, fork: Fork) -> Self {
+    pub fn from_header(
+        header: &BlockHeader,
+        base_blob_fee_per_gas: Option<U256>,
+        fork: Fork,
+    ) -> Self {
         Self {
             parent_hash: header.parent_hash,
             fork,
@@ -2678,7 +2686,7 @@ impl WarmedTx {
     fn prewarm_env_compatible(
         &self,
         header: &BlockHeader,
-        base_blob_fee_per_gas: U256,
+        base_blob_fee_per_gas: Option<U256>,
         tx: &Transaction,
         fork: Option<Fork>,
     ) -> bool {
@@ -2729,7 +2737,7 @@ impl WarmedTx {
         db: &GeneralizedDatabase,
         tx: &Transaction,
         header: &BlockHeader,
-        base_blob_fee_per_gas: U256,
+        base_blob_fee_per_gas: Option<U256>,
         same_parent_store: bool,
     ) -> Result<bool, EvmError> {
         self.holds_inner(
@@ -2768,7 +2776,7 @@ impl WarmedTx {
         db: &GeneralizedDatabase,
         tx: &Transaction,
         header: &BlockHeader,
-        base_blob_fee_per_gas: U256,
+        base_blob_fee_per_gas: Option<U256>,
         same_parent_store: bool,
         skip_initial_on_miss: bool,
     ) -> Result<bool, EvmError> {
@@ -21535,7 +21543,7 @@ impl LEVM {
         local_abort: &AtomicBool,
         evm_config: EVMConfig,
         chain_id: u64,
-        base_blob_fee_per_gas: U256,
+        base_blob_fee_per_gas: Option<U256>,
         caller_off_global_rayon: bool,
         drain_prior: Option<DrainPriorFn<'_>>,
     ) {
@@ -23247,8 +23255,10 @@ impl LEVM {
         config: EVMConfig,
         chain_id: u64,
         vm_type: VMType,
-        base_blob_fee_per_gas: U256,
+        base_blob_fee_per_gas: Option<U256>,
     ) -> Result<Environment, VMError> {
+        let base_blob_fee_overflow = base_blob_fee_per_gas.is_none();
+        let base_blob_fee_per_gas = base_blob_fee_per_gas.unwrap_or(U256::MAX);
         let base_fee_per_gas = block_header.base_fee_per_gas.unwrap_or_default();
         let gas_price: U256 = match tx {
             // EIP-8141: `GASPRICE` reports the price the `max_fee` budget pays per
@@ -23277,6 +23287,7 @@ impl LEVM {
             chain_id: chain_id.into(),
             base_fee_per_gas: block_header.base_fee_per_gas.unwrap_or_default().into(),
             base_blob_fee_per_gas,
+            base_blob_fee_overflow,
             gas_price,
             block_excess_blob_gas,
             block_blob_gas_used: block_header.blob_gas_used,
@@ -23389,6 +23400,7 @@ impl LEVM {
         // them explicitly (mirrors `adjust_disabled_base_fee`'s blob branch).
         if !validate && tx.max_fee_per_blob_gas().unwrap_or_default().is_zero() {
             env.base_blob_fee_per_gas = U256::zero();
+            env.base_blob_fee_overflow = false;
             env.block_excess_blob_gas = None;
         }
         // No stateless validator: simulation answers a query and produces no
@@ -23421,7 +23433,7 @@ impl LEVM {
         block_header: &BlockHeader,
         db: &mut GeneralizedDatabase,
         vm_type: VMType,
-        base_blob_fee_per_gas: U256,
+        base_blob_fee_per_gas: Option<U256>,
         scratch: &mut VmScratch,
         disable_balance_check: bool,
         // Only warming sets this, for a transaction run out of order against the parent state.
@@ -23458,7 +23470,7 @@ impl LEVM {
         block_header: &BlockHeader,
         db: &mut GeneralizedDatabase,
         vm_type: VMType,
-        base_blob_fee_per_gas: U256,
+        base_blob_fee_per_gas: Option<U256>,
         scratch: &mut VmScratch,
         disable_balance_check: bool,
         disable_nonce_check: bool,
@@ -23492,7 +23504,7 @@ impl LEVM {
         block_header: &BlockHeader,
         db: &mut GeneralizedDatabase,
         vm_type: VMType,
-        base_blob_fee_per_gas: U256,
+        base_blob_fee_per_gas: Option<U256>,
         scratch: &mut VmScratch,
         disable_balance_check: bool,
         disable_nonce_check: bool,
@@ -23530,7 +23542,7 @@ impl LEVM {
         block_header: &BlockHeader,
         db: &mut GeneralizedDatabase,
         vm_type: VMType,
-        base_blob_fee_per_gas: U256,
+        base_blob_fee_per_gas: Option<U256>,
         scratch: &mut VmScratch,
         disable_balance_check: bool,
         disable_nonce_check: bool,
@@ -23574,7 +23586,7 @@ impl LEVM {
         block_header: &BlockHeader,
         db: &mut GeneralizedDatabase,
         vm_type: VMType,
-        base_blob_fee_per_gas: U256,
+        base_blob_fee_per_gas: Option<U256>,
         scratch: &mut VmScratch,
         disable_balance_check: bool,
         disable_nonce_check: bool,
@@ -23611,7 +23623,7 @@ impl LEVM {
         block_header: &BlockHeader,
         db: &mut GeneralizedDatabase,
         vm_type: VMType,
-        base_blob_fee_per_gas: U256,
+        base_blob_fee_per_gas: Option<U256>,
         scratch: &mut VmScratch,
         disable_balance_check: bool,
         disable_nonce_check: bool,
@@ -24484,7 +24496,7 @@ pub(crate) fn env_from_generic(
     };
     // A zero cap zeroes the blob base fee, as geth does.
     let base_blob_fee_per_gas = if max_fee_per_blob_gas.is_some_and(|cap| cap.is_zero()) {
-        U256::zero()
+        Some(U256::zero())
     } else {
         get_base_fee_per_blob_gas(block_excess_blob_gas, &config)?
     };
@@ -24521,7 +24533,8 @@ pub(crate) fn env_from_generic(
         slot_number,
         chain_id: chain_config.chain_id.into(),
         base_fee_per_gas: header.base_fee_per_gas.unwrap_or_default().into(),
-        base_blob_fee_per_gas,
+        base_blob_fee_per_gas: base_blob_fee_per_gas.unwrap_or(U256::MAX),
+        base_blob_fee_overflow: base_blob_fee_per_gas.is_none(),
         gas_price,
         block_excess_blob_gas,
         block_blob_gas_used: header.blob_gas_used,
@@ -26656,7 +26669,7 @@ mod reuse_tests {
         header: &BlockHeader,
         same_parent_store: bool,
     ) -> bool {
-        w.holds_inner(db, tx, header, U256::one(), same_parent_store, true)
+        w.holds_inner(db, tx, header, Some(U256::one()), same_parent_store, true)
             .unwrap()
     }
 
@@ -27313,7 +27326,7 @@ mod reuse_tests {
     fn prewarm_env_rejects_sibling_parent_hash_and_fork_mismatch() {
         let mut hdr = header();
         hdr.parent_hash = H256::repeat_byte(0x11);
-        let blob_fee = U256::one();
+        let blob_fee = Some(U256::one());
         let mut w = warmed();
         w.prewarm_env = Some(PrewarmHeaderEnv::from_header(&hdr, blob_fee, Fork::Prague));
 
@@ -27508,11 +27521,13 @@ mod reuse_tests {
                 .holds(&db(), &tx(4), &diff_bf, blob_fee, false)
                 .unwrap()
         );
-        assert!(
-            !make_prewarmed(BlockEnvReads::default())
-                .holds(&db(), &tx(4), &real_header, blob_fee + U256::from(1), false)
-                .unwrap()
-        );
+        for other_blob_fee in [blob_fee.map(|fee| fee + 1), None] {
+            assert!(
+                !make_prewarmed(BlockEnvReads::default())
+                    .holds(&db(), &tx(4), &real_header, other_blob_fee, false)
+                    .unwrap()
+            );
+        }
         let mut tiny_gl = real_header.clone();
         tiny_gl.gas_limit = 10_000;
         let big_tx = Transaction::EIP1559Transaction(EIP1559Transaction {
@@ -32152,7 +32167,7 @@ mod read_ahead_retry_tests {
                 &header(),
                 &mut db,
                 VMType::L1,
-                U256::zero(),
+                Some(U256::zero()),
                 &mut VmScratch::new(),
                 true,
                 true,
@@ -32563,7 +32578,7 @@ mod read_ahead_retry_tests {
             &header(),
             &mut db,
             VMType::L1,
-            U256::zero(),
+            Some(U256::zero()),
             &mut VmScratch::new(),
             true,
             true,
@@ -32616,7 +32631,7 @@ mod read_ahead_retry_tests {
             &header(),
             &mut db,
             VMType::L1,
-            U256::zero(),
+            Some(U256::zero()),
             &mut VmScratch::new(),
             true,
             true,
@@ -32820,7 +32835,7 @@ mod read_ahead_retry_tests {
                     &header(),
                     &mut GeneralizedDatabase::new(view.clone()),
                     VMType::L1,
-                    U256::zero(),
+                    Some(U256::zero()),
                     &mut VmScratch::new(),
                     true,
                     true,
@@ -34108,7 +34123,7 @@ mod read_ahead_retry_tests {
                     &hdr,
                     &mut GeneralizedDatabase::new(view.clone()),
                     VMType::L1,
-                    U256::zero(),
+                    Some(U256::zero()),
                     &mut VmScratch::new(),
                     true,
                     true,
@@ -34234,7 +34249,7 @@ mod read_ahead_retry_tests {
                     &hdr,
                     &mut GeneralizedDatabase::new(view.clone()),
                     VMType::L1,
-                    U256::zero(),
+                    Some(U256::zero()),
                     &mut VmScratch::new(),
                     true,
                     true,
@@ -34380,7 +34395,7 @@ mod read_ahead_retry_tests {
             &hdr,
             &mut GeneralizedDatabase::new(view1.clone()),
             l2_type,
-            U256::zero(),
+            Some(U256::zero()),
             &mut VmScratch::new(),
             true,
             true,
@@ -34426,7 +34441,7 @@ mod read_ahead_retry_tests {
             &hdr,
             &mut GeneralizedDatabase::new(view2.clone()),
             l2_type,
-            U256::zero(),
+            Some(U256::zero()),
             &mut VmScratch::new(),
             true,
             true,
@@ -34469,7 +34484,7 @@ mod read_ahead_retry_tests {
                 &header(),
                 &mut GeneralizedDatabase::new(view.clone()),
                 VMType::L1,
-                U256::zero(),
+                Some(U256::zero()),
                 &mut VmScratch::new(),
                 true,
                 true,
@@ -34670,7 +34685,7 @@ mod read_ahead_retry_tests {
             &header(),
             &mut GeneralizedDatabase::new(view.clone()),
             VMType::L1,
-            U256::zero(),
+            Some(U256::zero()),
             &mut VmScratch::new(),
             true,
             true,
@@ -35405,7 +35420,7 @@ mod read_ahead_retry_tests {
             &header(),
             &mut db,
             VMType::L1,
-            U256::zero(),
+            Some(U256::zero()),
             &mut VmScratch::new(),
             true,
             true,
@@ -36411,7 +36426,7 @@ mod read_ahead_retry_tests {
             &block.header,
             &mut db,
             VMType::L1,
-            U256::zero(),
+            Some(U256::zero()),
             &mut VmScratch::new(),
             false,
             false,
@@ -39032,7 +39047,7 @@ mod read_ahead_retry_tests {
             .unwrap()
             .storage
             .insert(slot_key, U256::from(9));
-        let prewarm_env = PrewarmHeaderEnv::from_header(&header(), U256::one(), Fork::Prague);
+        let prewarm_env = PrewarmHeaderEnv::from_header(&header(), Some(U256::one()), Fork::Prague);
         let w = WarmedTx::capture(
             &mut db2,
             ExecutionReport {
@@ -40264,7 +40279,7 @@ mod cross_sender_speculative_forwarding_tests {
             header,
             &mut db,
             VMType::L1,
-            U256::zero(),
+            Some(U256::zero()),
             &mut VmScratch::new(),
             false,
             false,
@@ -40365,13 +40380,13 @@ mod cross_sender_speculative_forwarding_tests {
         let p_taken = warmed.take_now(0).unwrap();
         assert!(
             p_taken
-                .holds(&canon_db, &tx_p, &header, U256::zero(), true)
+                .holds(&canon_db, &tx_p, &header, Some(U256::zero()), true)
                 .unwrap()
         );
         let _ = p_taken.apply(&mut canon_db, coinbase, true, None).unwrap();
         assert!(
             cap_c
-                .holds(&canon_db, &tx_c, &header, U256::zero(), true)
+                .holds(&canon_db, &tx_c, &header, Some(U256::zero()), true)
                 .unwrap(),
             "forwarded capture must pass full canonical holds() once producer commits matching value"
         );
@@ -40460,7 +40475,7 @@ mod cross_sender_speculative_forwarding_tests {
         let canon_db = GeneralizedDatabase::new(parent_store.clone());
         assert!(
             !cap_c
-                .holds(&canon_db, &tx_c, &header, U256::zero(), true)
+                .holds(&canon_db, &tx_c, &header, Some(U256::zero()), true)
                 .unwrap(),
             "forwarded capture MUST fail holds() when producer reverted and left parent_store unchanged"
         );
@@ -40678,7 +40693,7 @@ mod cross_sender_speculative_forwarding_tests {
         }
         assert!(
             !cap_c
-                .holds(&canon_db, &tx_c, &header, U256::zero(), true)
+                .holds(&canon_db, &tx_c, &header, Some(U256::zero()), true)
                 .unwrap(),
             "destroyed account between producer and consumer MUST fail holds()"
         );
@@ -41095,7 +41110,7 @@ mod cross_sender_speculative_forwarding_tests {
                 &header,
                 &mut db_canon,
                 VMType::L1,
-                U256::zero(),
+                Some(U256::zero()),
                 &mut VmScratch::new(),
                 false,
                 false,
@@ -41113,7 +41128,7 @@ mod cross_sender_speculative_forwarding_tests {
                         "production warm_waves capture with used_spec_forward MUST set base_is_parent_store = false"
                     );
                 }
-                if w.holds(&db_replay, &tx, &header, U256::zero(), true)
+                if w.holds(&db_replay, &tx, &header, Some(U256::zero()), true)
                     .unwrap()
                 {
                     if was_fwd {
@@ -41130,7 +41145,7 @@ mod cross_sender_speculative_forwarding_tests {
                         &header,
                         &mut db_replay,
                         VMType::L1,
-                        U256::zero(),
+                        Some(U256::zero()),
                         &mut VmScratch::new(),
                         false,
                         false,
@@ -41149,7 +41164,7 @@ mod cross_sender_speculative_forwarding_tests {
                     &header,
                     &mut db_replay,
                     VMType::L1,
-                    U256::zero(),
+                    Some(U256::zero()),
                     &mut VmScratch::new(),
                     false,
                     false,

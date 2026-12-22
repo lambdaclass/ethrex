@@ -215,7 +215,8 @@ pub fn get_vm_env_for_test(
         slot_number: test_env.slot_number.unwrap_or_default(),
         chain_id: U256::from(1),
         base_fee_per_gas: test_env.current_base_fee.unwrap_or_default(),
-        base_blob_fee_per_gas,
+        base_blob_fee_per_gas: base_blob_fee_per_gas.unwrap_or(U256::MAX),
+        base_blob_fee_overflow: base_blob_fee_per_gas.is_none(),
         gas_price,
         block_excess_blob_gas: test_env
             .current_excess_blob_gas

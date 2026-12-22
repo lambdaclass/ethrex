@@ -36,7 +36,6 @@ use crate::{
     errors::{ContextResult, DatabaseError, InternalError, TxResult, VMError},
     gas_cost,
     opcodes::is_instruction,
-    utils::BLOB_BASE_FEE_OUT_OF_RANGE,
     vm::{VM, VMType},
 };
 use bytes::Bytes;
@@ -258,17 +257,17 @@ fn run(fork: Fork, bytecode: &[u8], path: Path) -> Run {
 
 /// Runs a call from the sender to the target, whose code `db` provides, through `path`.
 fn run_on(fork: Fork, db: impl Database + 'static, path: Path) -> Run {
-    try_run_on(fork, db, path, U256::zero())
+    try_run_on(fork, db, path, Some(U256::zero()))
         .unwrap_or_else(|e| panic!("{path:?} returned an error on {fork:?}: {e:?}"))
 }
 
-/// [`run_on`] in a block of the given blob base fee, with the error of a path that fails the
-/// transaction.
+/// [`run_on`] in a block of the given blob base fee, `None` when it does not fit in 256 bits,
+/// with the error of a path that fails the transaction.
 fn try_run_on(
     fork: Fork,
     db: impl Database + 'static,
     path: Path,
-    base_blob_fee_per_gas: U256,
+    base_blob_fee_per_gas: Option<U256>,
 ) -> Result<Run, VMError> {
     let sender = Address::from_low_u64_be(SENDER);
     let tx = Transaction::LegacyTransaction(LegacyTransaction {
@@ -288,7 +287,8 @@ fn try_run_on(
         coinbase: Address::from_low_u64_be(0xC0C0),
         chain_id: U256::from(1),
         gas_price: U256::from(1u64),
-        base_blob_fee_per_gas,
+        base_blob_fee_per_gas: base_blob_fee_per_gas.unwrap_or(U256::MAX),
+        base_blob_fee_overflow: base_blob_fee_per_gas.is_none(),
         ..Default::default()
     };
     env.config.fork = fork;
@@ -1466,35 +1466,42 @@ fn prevrandao_pushes_prev_randao_on_every_path() {
     }
 }
 
-/// `BLOBBASEFEE` pushes any blob base fee that fits in 256 bits on every path and, for one
-/// that does not, fails the transaction on every path rather than halting its frame or
-/// pushing a fee the block does not have. Code that does not ask for it runs either way.
+/// `BLOBBASEFEE` pushes any blob base fee that fits in 256 bits, `U256::MAX` included, on
+/// every path and, for one that does not, fails the transaction on every path rather than
+/// halting its frame or pushing a fee the block does not have. Code that does not ask for it
+/// runs either way.
 #[test]
 fn blobbasefee_fails_the_transaction_past_256_bits_on_every_path() {
     // BLOBBASEFEE; MSTORE(0); RETURN(0, 32).
     const READER: [u8; 9] = [0x4A, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xF3];
-    let largest = BLOB_BASE_FEE_OUT_OF_RANGE - 1;
     for fork in ALL_FORKS.into_iter().filter(|f| *f >= Fork::Cancun) {
         for path in paths_for(fork) {
-            let run_at = |code: &[u8], fee: U256| {
+            let run_at = |code: &[u8], fee: Option<U256>| {
                 let code = code_of(code);
                 try_run_on(fork, OneContractDb { code }, path, fee)
             };
 
-            let read = run_at(&READER, largest).unwrap();
-            assert_eq!(
-                read.result.output.as_ref(),
-                &largest.to_big_endian()[..],
-                "{fork:?} {path:?}"
-            );
-            if path == Path::Tco {
-                assert!(
-                    !read.went_slow(0x4A),
-                    "{fork:?}: handed to the opcode table"
+            for fee in [U256::MAX - 1, U256::MAX] {
+                let read = run_at(&READER, Some(fee)).unwrap();
+                assert_eq!(
+                    outcome_of(&read.result),
+                    Outcome::Success,
+                    "{fork:?} {path:?} {fee}"
                 );
+                assert_eq!(
+                    read.result.output.as_ref(),
+                    &fee.to_big_endian()[..],
+                    "{fork:?} {path:?} {fee}"
+                );
+                if path == Path::Tco {
+                    assert!(
+                        !read.went_slow(0x4A),
+                        "{fork:?} {fee}: handed to the opcode table"
+                    );
+                }
             }
             assert_eq!(
-                run_at(&READER, BLOB_BASE_FEE_OUT_OF_RANGE).err(),
+                run_at(&READER, None).err(),
                 Some(
                     InternalError::FakeExponentialError(FakeExponentialError::ResultOverflow)
                         .into()
@@ -1502,7 +1509,7 @@ fn blobbasefee_fails_the_transaction_past_256_bits_on_every_path() {
                 "{fork:?} {path:?}"
             );
             // NUMBER; POP; STOP.
-            let other = run_at(&[0x43, 0x50, 0x00], BLOB_BASE_FEE_OUT_OF_RANGE).unwrap();
+            let other = run_at(&[0x43, 0x50, 0x00], None).unwrap();
             assert_eq!(
                 outcome_of(&other.result),
                 Outcome::Success,

@@ -56,7 +56,7 @@ use crate::{
         arithmetic::{sign_extend, wrapping_mul, wrapping_pow},
         bitwise_comparison::{shift_left, shift_right},
     },
-    utils::{BLOB_BASE_FEE_OUT_OF_RANGE, size_offset_to_usize, u256_to_usize, word_to_address},
+    utils::{size_offset_to_usize, u256_to_usize, word_to_address},
     vm::{SubstateJournalEntry, TcoSlotCache, VM},
 };
 use bytes::Bytes;
@@ -1997,14 +1997,13 @@ extern "rust-preserve-none" fn op_blobbasefee(
     if sp_bytes > -STACK_BYTES {
         let new_sp = sp_bytes - WORD_BYTES;
         unsafe {
-            let fee = *addr_of!((*vm).env.base_blob_fee_per_gas);
             // The canonical handler fails the transaction for a fee that does not fit in 256
             // bits.
-            if fee == BLOB_BASE_FEE_OUT_OF_RANGE {
+            if *addr_of!((*vm).env.base_blob_fee_overflow) {
                 bail_cold!(vm, code_ptr, ip, gas_rem, sp_bytes, stack_end, table)
             }
             (*slot_ptr(stack_end, new_sp).cast::<core::mem::MaybeUninit<AlignedWord>>())
-                .write(AlignedWord(fee));
+                .write(AlignedWord(*addr_of!((*vm).env.base_blob_fee_per_gas)));
             dispatch_next!(vm, code_ptr, ip, gas_rem - 2, new_sp, stack_end, table)
         }
     } else {

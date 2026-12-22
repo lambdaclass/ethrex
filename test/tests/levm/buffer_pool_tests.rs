@@ -138,6 +138,7 @@ fn caller_env(fork: Fork, gas_limit: u64) -> Environment {
         chain_id: U256::from(1),
         base_fee_per_gas: U256::zero(),
         base_blob_fee_per_gas: U256::from(1),
+        base_blob_fee_overflow: false,
         gas_price: U256::zero(),
         block_excess_blob_gas: None,
         block_blob_gas_used: None,

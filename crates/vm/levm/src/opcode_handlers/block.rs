@@ -247,7 +247,7 @@ impl OpcodeHandler for OpBlobBaseFeeHandler {
 
         // A fee past 2**256 has no word to push. EELS's `U256` conversion raises on it, which
         // is no exceptional halt a caller could observe: the transaction has no result.
-        if vm.env.base_blob_fee_per_gas == BLOB_BASE_FEE_OUT_OF_RANGE {
+        if vm.env.base_blob_fee_overflow {
             return Err(
                 InternalError::FakeExponentialError(FakeExponentialError::ResultOverflow).into(),
             );

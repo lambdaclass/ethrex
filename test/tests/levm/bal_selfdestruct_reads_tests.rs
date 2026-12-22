@@ -149,6 +149,7 @@ fn selfdestruct_does_not_record_warm_unread_slots_as_bal_reads() {
         chain_id: U256::from(1),
         base_fee_per_gas: U256::from(1000),
         base_blob_fee_per_gas: U256::from(1),
+        base_blob_fee_overflow: false,
         gas_price: U256::from(1000),
         block_excess_blob_gas: None,
         block_blob_gas_used: None,
