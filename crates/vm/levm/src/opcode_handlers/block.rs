@@ -17,13 +17,13 @@ use std::mem;
 
 use crate::{
     constants::LAST_AVAILABLE_BLOCK_LIMIT,
-    errors::{OpcodeResult, VMError},
+    errors::{InternalError, OpcodeResult, VMError},
     gas_cost,
     opcode_handlers::OpcodeHandler,
     utils::*,
     vm::VM,
 };
-use ethrex_common::U256;
+use ethrex_common::{U256, types::FakeExponentialError};
 
 /// Implementation for the `BLOCKHASH` opcode.
 pub struct OpBlockHashHandler;
@@ -245,6 +245,13 @@ impl OpcodeHandler for OpBlobBaseFeeHandler {
         vm.current_call_frame
             .increase_consumed_gas(gas_cost::BLOBBASEFEE)?;
 
+        // A fee past 2**256 has no word to push. EELS's `U256` conversion raises on it, which
+        // is no exceptional halt a caller could observe: the transaction has no result.
+        if vm.env.base_blob_fee_per_gas == BLOB_BASE_FEE_OUT_OF_RANGE {
+            return Err(
+                InternalError::FakeExponentialError(FakeExponentialError::ResultOverflow).into(),
+            );
+        }
         vm.current_call_frame
             .stack
             .push(vm.env.base_blob_fee_per_gas)?;

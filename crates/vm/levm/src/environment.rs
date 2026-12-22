@@ -424,6 +424,7 @@ pub struct Environment {
     pub slot_number: U256,
     pub chain_id: U256,
     pub base_fee_per_gas: U256,
+    /// [`crate::utils::BLOB_BASE_FEE_OUT_OF_RANGE`] when the fee does not fit in 256 bits.
     pub base_blob_fee_per_gas: U256,
     pub gas_price: U256, // Effective gas price
     pub block_excess_blob_gas: Option<u64>,

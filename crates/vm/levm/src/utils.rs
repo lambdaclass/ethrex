@@ -20,7 +20,9 @@ use ethrex_common::types::Log;
 use ethrex_common::{
     Address, H256, U256,
     evm::calculate_create_address,
-    types::{Account, Code, Fork, Transaction, fake_exponential, tx_fields::*},
+    types::{
+        Account, Code, FakeExponentialError, Fork, Transaction, fake_exponential, tx_fields::*,
+    },
     utils::{keccak, u256_to_big_endian},
 };
 use ethrex_common::{types::TxKind, utils::u256_from_big_endian_const};
@@ -139,6 +141,15 @@ pub fn restore_cache_state(
 }
 
 // ================= Blob hash related functions =====================
+
+/// What [`get_base_fee_per_blob_gas`] gives for a blob base fee past 2**256. No transaction
+/// can pay for blob gas at it: a single blob costs more than any balance, or any EIP-8141
+/// `max_fee`, can hold. `BLOBBASEFEE` cannot push it and fails the transaction. A block with
+/// neither executes as at any other fee.
+pub const BLOB_BASE_FEE_OUT_OF_RANGE: U256 = U256::MAX;
+
+/// The blob base fee of a block whose excess blob gas is `block_excess_blob_gas`, or
+/// [`BLOB_BASE_FEE_OUT_OF_RANGE`] when it does not fit in 256 bits.
 pub fn get_base_fee_per_blob_gas(
     block_excess_blob_gas: Option<u64>,
     evm_config: &EVMConfig,
@@ -146,12 +157,14 @@ pub fn get_base_fee_per_blob_gas(
     let base_fee_update_fraction = evm_config.blob_schedule.base_fee_update_fraction;
     let excess_blob_gas = block_excess_blob_gas.unwrap_or_default();
 
-    fake_exponential(
+    match fake_exponential(
         MIN_BASE_FEE_PER_BLOB_GAS.into(),
         excess_blob_gas.into(),
         base_fee_update_fraction,
-    )
-    .map_err(|err| VMError::from(InternalError::FakeExponentialError(err)))
+    ) {
+        Err(FakeExponentialError::ResultOverflow) => Ok(BLOB_BASE_FEE_OUT_OF_RANGE),
+        result => result.map_err(|err| InternalError::FakeExponentialError(err).into()),
+    }
 }
 
 /// Gets the max blob gas cost for a transaction that a user is
@@ -173,10 +186,11 @@ pub fn get_max_blob_gas_price(
         .checked_mul(BLOB_GAS_PER_BLOB)
         .unwrap_or_default();
 
+    // No balance covers a cost past 2**256.
     let max_blob_gas_cost = tx_max_fee_per_blob_gas
         .unwrap_or_default()
         .checked_mul(blob_gas_used.into())
-        .ok_or(InternalError::Overflow)?;
+        .ok_or(TxValidationError::InsufficientAccountFunds)?;
 
     Ok(max_blob_gas_cost)
 }
@@ -199,9 +213,10 @@ pub fn calculate_blob_gas_cost(
         .unwrap_or_default();
 
     let blob_gas_used: U256 = blob_gas_used.into();
+    // No balance covers a cost past 2**256.
     let blob_fee: U256 = blob_gas_used
         .checked_mul(base_blob_fee_per_gas)
-        .ok_or(InternalError::Overflow)?;
+        .ok_or(TxValidationError::InsufficientAccountFunds)?;
 
     Ok(blob_fee)
 }
@@ -1893,6 +1908,46 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A blob base fee past 2**256 is out of range, not a failure of the block's setup, and
+    /// one within it is exact: at the Prague update fraction, 177 fractions of excess blob
+    /// gas give the last multiple within it.
+    #[test]
+    #[allow(clippy::arithmetic_side_effects)]
+    fn a_blob_base_fee_past_256_bits_is_out_of_range() {
+        let config = EVMConfig::new(Fork::Prague, EVMConfig::canonical_values(Fork::Prague));
+        let fraction = config.blob_schedule.base_fee_update_fraction;
+        let fee = |excess: u64| get_base_fee_per_blob_gas(Some(excess), &config);
+
+        let last = fake_exponential(U256::one(), (177 * fraction).into(), fraction).unwrap();
+        assert!(last < BLOB_BASE_FEE_OUT_OF_RANGE);
+        assert_eq!(fee(177 * fraction), Ok(last));
+        for excess in [178 * fraction, u64::MAX] {
+            assert_eq!(fee(excess), Ok(BLOB_BASE_FEE_OUT_OF_RANGE), "{excess}");
+        }
+    }
+
+    /// Blob gas whose cost passes 2**256, at its cap or at the block's fee, makes the
+    /// transaction invalid, as any other cost past its sender's balance does.
+    #[test]
+    #[allow(clippy::arithmetic_side_effects)]
+    fn a_blob_gas_cost_past_256_bits_is_unaffordable() {
+        let unaffordable = Err(TxValidationError::InsufficientAccountFunds.into());
+        let blob = [H256::zero()];
+        for fee in [
+            U256::MAX / BLOB_GAS_PER_BLOB + 1,
+            BLOB_BASE_FEE_OUT_OF_RANGE,
+        ] {
+            assert_eq!(get_max_blob_gas_price(&blob, Some(fee)), unaffordable);
+            assert_eq!(calculate_blob_gas_cost(&blob, fee), unaffordable);
+            // A transaction without blobs buys no blob gas, whatever the fee.
+            assert_eq!(calculate_blob_gas_cost(&[], fee), Ok(U256::zero()));
+        }
+        let fee = U256::MAX / BLOB_GAS_PER_BLOB;
+        let cost = Ok(fee * BLOB_GAS_PER_BLOB);
+        assert_eq!(get_max_blob_gas_price(&blob, Some(fee)), cost);
+        assert_eq!(calculate_blob_gas_cost(&blob, fee), cost);
     }
 
     /// The fast product matches the full one on values at and around every limb boundary,

@@ -56,7 +56,7 @@ use crate::{
         arithmetic::{sign_extend, wrapping_mul, wrapping_pow},
         bitwise_comparison::{shift_left, shift_right},
     },
-    utils::{size_offset_to_usize, u256_to_usize, word_to_address},
+    utils::{BLOB_BASE_FEE_OUT_OF_RANGE, size_offset_to_usize, u256_to_usize, word_to_address},
     vm::{SubstateJournalEntry, TcoSlotCache, VM},
 };
 use bytes::Bytes;
@@ -1994,7 +1994,10 @@ extern "rust-preserve-none" fn op_blobbasefee(
     stack_end: *mut U256,
     table: *const TcoHandler,
 ) -> TcoExit {
-    if sp_bytes > -STACK_BYTES {
+    // The canonical handler fails the transaction for a fee that does not fit in 256 bits.
+    let in_range =
+        unsafe { *addr_of!((*vm).env.base_blob_fee_per_gas) } != BLOB_BASE_FEE_OUT_OF_RANGE;
+    if sp_bytes > -STACK_BYTES && in_range {
         let new_sp = sp_bytes - WORD_BYTES;
         unsafe {
             (*slot_ptr(stack_end, new_sp).cast::<core::mem::MaybeUninit<AlignedWord>>())
