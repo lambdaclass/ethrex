@@ -6,8 +6,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use ethrex_blockchain::Blockchain;
-use ethrex_common::types::{Block, BlockHeader, TxType};
+use ethrex_blockchain::{Blockchain, WitnessBlockOutput};
+use ethrex_common::types::{
+    Block, BlockHeader, TxType,
+    requests::{EncodedRequests, Requests},
+};
 use ethrex_common::{Address, H256, U256};
 use ethrex_crypto::NativeCrypto;
 use ethrex_l2_common::calldata::Value;
@@ -50,6 +53,8 @@ pub enum NativeL1AdvancerError {
     Chain(#[from] ethrex_blockchain::error::ChainError),
     #[error("advance() reverted on L1: {0}")]
     RevertedAdvance(String),
+    #[error("NativeRollup.sol reports block {0}, and no block number follows it")]
+    NoNextBlock(u64),
 }
 
 pub struct NativeL1Advancer {
@@ -90,7 +95,9 @@ impl NativeL1Advancer {
         let on_chain_block_number =
             get_native_rollup_block_number(&self.eth_client, self.contract_address).await?;
 
-        let next_block = on_chain_block_number + 1;
+        let next_block = on_chain_block_number
+            .checked_add(1)
+            .ok_or(NativeL1AdvancerError::NoNextBlock(on_chain_block_number))?;
 
         // 2. Fetch block from Store
         let block_header = match self.store.get_block_header(next_block)? {
@@ -117,43 +124,12 @@ impl NativeL1Advancer {
 
         let block = Block {
             header: block_header.clone(),
-            body: block_body.clone(),
+            body: block_body,
         };
 
-        // 3. Re-execute the block to produce the execution witness and BAL.
-        //    Native blocks are persisted via store_block, which does not write
-        //    the witness cache (only add_block_pipeline_inner / store_witness
-        //    does). The cache is therefore never populated on this path, so
-        //    the witness is always generated on demand here.
-        //    The parent_beacon_block_root carries the L1 messages Merkle root.
-        //    The EIP-4788 system contract writes it during block processing,
-        //    so the witness must include the beacon roots contract state.
-        //    Amsterdam+ blocks also return a BAL alongside the witness.
-        // BlockchainType::L1 — None is correct for fee_configs.
-        let (witness, bals) = self
-            .blockchain
-            .generate_witness_and_bal_for_blocks_with_fee_configs(&[block], None)
-            .await?;
-        let (witness, bal): (
-            ethrex_common::types::block_execution_witness::ExecutionWitness,
-            Option<ethrex_common::types::block_access_list::BlockAccessList>,
-        ) = (witness, bals.into_iter().next().flatten());
-
-        // 4. Count L1 messages by counting relayer txs.
-        let l1_messages_count: u16 = block_body
-            .transactions
-            .iter()
-            .filter(|tx| tx.sender(&NativeCrypto).ok() == Some(self.relayer_address))
-            .count()
-            .try_into()
-            .map_err(|_| {
-                NativeL1AdvancerError::Encoding("l1 messages count exceeds u16::MAX".into())
-            })?;
-
-        // 5. Build SSZ StatelessInput
-        let ssz_input =
-            build_ssz_stateless_input(&block_header, &block_body, &witness, bal.as_ref())
-                .map_err(|e| NativeL1AdvancerError::Encoding(format!("SSZ encoding: {e}")))?;
+        // 3-5. Witness, BAL and requests from executing the block, then the SSZ input.
+        let (ssz_input, l1_messages_count) =
+            build_advance_input(&self.blockchain, self.relayer_address, block).await?;
 
         // 6. Send advance() tx (gas driven by the L2 block's gas limit — see send_advance)
         let tx_hash = self
@@ -246,6 +222,64 @@ impl NativeL1Advancer {
     }
 }
 
+/// The SSZ `StatelessInput` that `advance()` submits for `block`, and the number of L1
+/// messages the block carries: the transactions `relayer_address` sent.
+async fn build_advance_input(
+    blockchain: &Blockchain,
+    relayer_address: Address,
+    block: Block,
+) -> Result<(Vec<u8>, u16), NativeL1AdvancerError> {
+    // 3. Re-execute the block, once, to produce the execution witness, the BAL and the
+    //    EIP-7685 requests, which the SSZ input must carry for the consumer to rebuild
+    //    the same header.
+    //    Native blocks are persisted via store_block, which does not write
+    //    the witness cache (only add_block_pipeline_inner / store_witness
+    //    does). The cache is therefore never populated on this path, so
+    //    the witness is always generated on demand here.
+    //    The parent_beacon_block_root carries the L1 messages Merkle root.
+    //    The EIP-4788 system contract writes it during block processing,
+    //    so the witness must include the beacon roots contract state.
+    //    Amsterdam+ blocks also return a BAL alongside the witness.
+    // BlockchainType::L1 — None is correct for fee_configs.
+    let (witness, outputs) = blockchain
+        .generate_witness_and_outputs_for_blocks_with_fee_configs(
+            std::slice::from_ref(&block),
+            None,
+        )
+        .await?;
+    let WitnessBlockOutput {
+        block_access_list,
+        requests,
+    } = outputs.into_iter().next().ok_or_else(|| {
+        NativeL1AdvancerError::Encoding("witness generation left out the block".into())
+    })?;
+
+    // 4. Count L1 messages by counting relayer txs.
+    let l1_messages_count: u16 = block
+        .body
+        .transactions
+        .iter()
+        .filter(|tx| tx.sender(&NativeCrypto).ok() == Some(relayer_address))
+        .count()
+        .try_into()
+        .map_err(|_| {
+            NativeL1AdvancerError::Encoding("l1 messages count exceeds u16::MAX".into())
+        })?;
+
+    // 5. Build SSZ StatelessInput, refused when the requests are not the ones the header
+    //    commits to
+    let ssz_input = build_ssz_stateless_input_with_requests(
+        &block.header,
+        &block.body,
+        &witness,
+        block_access_list.as_ref(),
+        &listed_requests(&requests),
+    )
+    .map_err(|e| NativeL1AdvancerError::Encoding(format!("SSZ encoding: {e}")))?;
+
+    Ok((ssz_input, l1_messages_count))
+}
+
 /// Encode a Block Access List (EIP-7928) into the SSZ `ExecutionPayload`
 /// `block_access_list` field. Uses ethrex's RLP encoding, which is the
 /// preimage of `block_access_list_hash` (see `BlockAccessList::compute_hash`),
@@ -264,15 +298,152 @@ pub fn bal_to_ssz_block_access_list(
     }
 }
 
+/// The encoded EIP-7685 `requests` that executing a block yielded, without the empty ones.
+///
+/// Execution yields an entry per request type, holding only the type byte when the block
+/// has no request of it. Those entries are left out: as in the `executionRequests` of
+/// `engine_newPayloadV4`, only request types with at least one request are listed.
+fn listed_requests(requests: &[Requests]) -> Vec<EncodedRequests> {
+    requests
+        .iter()
+        .map(Requests::encode)
+        .filter(|request| !request.is_empty())
+        .collect()
+}
+
+/// EIP-7685 request types: deposits (EIP-6110), withdrawals (EIP-7002), consolidations
+/// (EIP-7251), builder deposits and builder exits (EIP-8282).
+const DEPOSIT_REQUEST_TYPE: u8 = 0x00;
+const WITHDRAWAL_REQUEST_TYPE: u8 = 0x01;
+const CONSOLIDATION_REQUEST_TYPE: u8 = 0x02;
+const BUILDER_DEPOSIT_REQUEST_TYPE: u8 = 0x03;
+const BUILDER_EXIT_REQUEST_TYPE: u8 = 0x04;
+
+/// Convert EIP-7685 requests, each `request_type ++ concat(items)` and only of the types
+/// with requests, into the SSZ `ExecutionRequests` of a `NewPayloadRequest`.
+///
+/// The entries come in strictly increasing type order (EIP-7685), each of a known type and
+/// holding a whole, non-zero number of that type's fixed-size SSZ items. An entry with a
+/// type and no item is refused: as in the `executionRequests` of `engine_newPayloadV4`, a
+/// request type is listed only when it has requests. The non-empty entries of
+/// `ExecutionRequests::to_encoded_requests` on the result are then those of `encoded`, byte
+/// for byte, so both hash to the same `requests_hash`.
+pub fn encoded_requests_to_ssz(
+    encoded: &[EncodedRequests],
+) -> Result<ethrex_common::types::stateless_ssz::ExecutionRequests, String> {
+    use ethrex_common::types::stateless_ssz::ExecutionRequests;
+    use libssz::SszDecode;
+    use libssz_types::ProgressiveList;
+
+    fn items<T: SszDecode>(request_type: u8, payload: &[u8]) -> Result<ProgressiveList<T>, String> {
+        let size = T::fixed_size();
+        if payload.len().checked_rem(size) != Some(0) {
+            return Err(format!(
+                "requests of type {request_type:#04x}: {} bytes are not a whole number of {size}-byte items",
+                payload.len()
+            ));
+        }
+        payload
+            .chunks_exact(size)
+            .map(|item| {
+                T::from_ssz_bytes(item)
+                    .map_err(|e| format!("requests of type {request_type:#04x}: {e:?}"))
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .map(ProgressiveList::from)
+    }
+
+    let mut requests = ExecutionRequests {
+        deposits: ProgressiveList::new(),
+        withdrawals: ProgressiveList::new(),
+        consolidations: ProgressiveList::new(),
+        builder_deposits: ProgressiveList::new(),
+        builder_exits: ProgressiveList::new(),
+    };
+    let mut previous_type = None;
+    for entry in encoded {
+        let Some((&request_type, payload)) = entry.0.split_first() else {
+            return Err("a request entry without a request type".to_string());
+        };
+        if payload.is_empty() {
+            return Err(format!(
+                "request type {request_type:#04x} is listed without a request"
+            ));
+        }
+        if previous_type.is_some_and(|previous| request_type <= previous) {
+            return Err(format!(
+                "request type {request_type:#04x} is repeated or out of order"
+            ));
+        }
+        previous_type = Some(request_type);
+        match request_type {
+            DEPOSIT_REQUEST_TYPE => requests.deposits = items(request_type, payload)?,
+            WITHDRAWAL_REQUEST_TYPE => requests.withdrawals = items(request_type, payload)?,
+            CONSOLIDATION_REQUEST_TYPE => requests.consolidations = items(request_type, payload)?,
+            BUILDER_DEPOSIT_REQUEST_TYPE => {
+                requests.builder_deposits = items(request_type, payload)?
+            }
+            BUILDER_EXIT_REQUEST_TYPE => requests.builder_exits = items(request_type, payload)?,
+            unknown => return Err(format!("unknown request type {unknown:#04x}")),
+        }
+    }
+    Ok(requests)
+}
+
 /// Build SSZ-encoded StatelessInput from block data and execution witness.
 ///
 /// Converts internal types to SSZ containers and serializes the full
 /// `StatelessInput` structure that the EXECUTE precompile expects.
+///
+/// The input carries no EIP-7685 requests, so a block whose header commits to some is
+/// refused; [`build_ssz_stateless_input_with_requests`] covers it.
 pub fn build_ssz_stateless_input(
     header: &BlockHeader,
     body: &ethrex_common::types::BlockBody,
     witness: &ethrex_common::types::block_execution_witness::ExecutionWitness,
     bal: Option<&ethrex_common::types::block_access_list::BlockAccessList>,
+) -> Result<Vec<u8>, String> {
+    build_ssz_stateless_input_with_requests(header, body, witness, bal, &[])
+}
+
+/// [`build_ssz_stateless_input`] for a block with its EIP-7685 `requests`: only the
+/// request types it has requests of, as [`encoded_requests_to_ssz`] takes them.
+///
+/// The consumer rebuilds the header's `requests_hash` from the SSZ requests, so they must
+/// hash to the header's commitment; otherwise the rebuilt block would have another hash and
+/// the input is refused here. It always sets the field, to the hash of no requests when there
+/// are none, so a header without a `requests_hash` never rebuilds into itself and is refused
+/// too.
+pub fn build_ssz_stateless_input_with_requests(
+    header: &BlockHeader,
+    body: &ethrex_common::types::BlockBody,
+    witness: &ethrex_common::types::block_execution_witness::ExecutionWitness,
+    bal: Option<&ethrex_common::types::block_access_list::BlockAccessList>,
+    requests: &[EncodedRequests],
+) -> Result<Vec<u8>, String> {
+    use ethrex_common::types::requests::compute_requests_hash;
+
+    let committed = header
+        .requests_hash
+        .ok_or("the header has no requests hash, which the stateless input always implies")?;
+    let execution_requests = encoded_requests_to_ssz(requests)?;
+    let carried = compute_requests_hash(&execution_requests.to_encoded_requests());
+    if carried != committed {
+        return Err(format!(
+            "the requests hash to {carried:#x}, but the header commits to {committed:#x}"
+        ));
+    }
+    encode_stateless_input(header, body, witness, bal, execution_requests)
+}
+
+/// The schema-prefixed SSZ `StatelessInput` of a block, with `execution_requests` as the
+/// requests of its `NewPayloadRequest`.
+fn encode_stateless_input(
+    header: &BlockHeader,
+    body: &ethrex_common::types::BlockBody,
+    witness: &ethrex_common::types::block_execution_witness::ExecutionWitness,
+    bal: Option<&ethrex_common::types::block_access_list::BlockAccessList>,
+    execution_requests: ethrex_common::types::stateless_ssz::ExecutionRequests,
 ) -> Result<Vec<u8>, String> {
     use ethrex_common::types::stateless_ssz::*;
     use libssz::SszEncode;
@@ -338,15 +509,6 @@ pub fn build_ssz_stateless_input(
         .parent_beacon_block_root
         .map(|h| h.0)
         .unwrap_or([0u8; 32]);
-
-    // L2 blocks never carry EIP-7685 requests.
-    let execution_requests = ExecutionRequests {
-        deposits: ProgressiveList::new(),
-        withdrawals: ProgressiveList::new(),
-        consolidations: ProgressiveList::new(),
-        builder_deposits: ProgressiveList::new(),
-        builder_exits: ProgressiveList::new(),
-    };
 
     let new_payload_request = NewPayloadRequest {
         execution_payload,
@@ -828,5 +990,542 @@ mod tests {
             "Amsterdam block hash mismatch after BAL SSZ round-trip!\n  original:      {original_hash:?}\n  reconstructed: {:?}",
             reconstructed_block.hash()
         );
+    }
+
+    /// `count` items of `size` bytes, no byte equal to the one before it.
+    fn item_bytes(count: usize, size: usize) -> Vec<u8> {
+        (0u8..=255).cycle().take(count * size).collect()
+    }
+
+    /// Requests of every EIP-7685 type, encoded as block execution encodes them.
+    fn requests_of_every_type() -> Vec<EncodedRequests> {
+        use ethrex_common::types::requests::Deposit;
+
+        let deposit = |index| Deposit {
+            pub_key: [1; 48],
+            withdrawal_credentials: [2; 32],
+            amount: 32_000_000_000,
+            signature: [3; 96],
+            index,
+        };
+        vec![
+            Requests::Deposit(vec![deposit(0), deposit(1)]).encode(),
+            Requests::from_withdrawals_data(item_bytes(3, 76)).encode(),
+            Requests::from_consolidation_data(item_bytes(1, 116)).encode(),
+            Requests::from_builder_deposit_data(item_bytes(2, 184)).encode(),
+            Requests::from_builder_exit_data(item_bytes(1, 68)).encode(),
+        ]
+    }
+
+    /// The non-empty entries of `requests`, the ones `compute_requests_hash` reads.
+    fn non_empty(requests: &[EncodedRequests]) -> Vec<bytes::Bytes> {
+        requests
+            .iter()
+            .filter(|request| !request.is_empty())
+            .map(|request| request.0.clone())
+            .collect()
+    }
+
+    #[test]
+    fn requests_of_every_type_convert_to_ssz_with_their_hash() {
+        use ethrex_common::types::requests::compute_requests_hash;
+
+        let encoded = requests_of_every_type();
+        let ssz = encoded_requests_to_ssz(&encoded).unwrap();
+        assert_eq!(
+            (
+                ssz.deposits.len(),
+                ssz.withdrawals.len(),
+                ssz.consolidations.len(),
+                ssz.builder_deposits.len(),
+                ssz.builder_exits.len()
+            ),
+            (2, 3, 1, 2, 1)
+        );
+        let converted = ssz.to_encoded_requests();
+        assert_eq!(non_empty(&converted), non_empty(&encoded));
+        assert_eq!(
+            compute_requests_hash(&converted),
+            compute_requests_hash(&encoded)
+        );
+
+        // A block lists only the request types it has requests of.
+        let withdrawals = Requests::from_withdrawals_data(item_bytes(2, 76)).encode();
+        let sparse = vec![withdrawals.clone()];
+        let ssz = encoded_requests_to_ssz(&sparse).unwrap();
+        assert_eq!(ssz.deposits.len(), 0);
+        assert_eq!(ssz.withdrawals.len(), 2);
+        let converted = ssz.to_encoded_requests();
+        assert_eq!(non_empty(&converted), vec![withdrawals.0.clone()]);
+        assert_eq!(
+            compute_requests_hash(&converted),
+            compute_requests_hash(&sparse)
+        );
+
+        // Execution yields an entry per type even with no request of it: the type byte
+        // alone. Listed beside a type with requests, such an entry is refused.
+        let no_deposit = Requests::Deposit(vec![]).encode();
+        let no_consolidation = Requests::from_consolidation_data(vec![]).encode();
+        for listed in [
+            vec![no_deposit.clone(), withdrawals.clone()],
+            vec![withdrawals.clone(), no_consolidation.clone()],
+            vec![no_deposit, withdrawals, no_consolidation],
+        ] {
+            assert!(encoded_requests_to_ssz(&listed).is_err());
+        }
+    }
+
+    #[test]
+    fn malformed_request_entries_are_refused() {
+        let entry = |bytes: Vec<u8>| EncodedRequests(bytes.into());
+        let typed =
+            |request_type: u8, payload: Vec<u8>| entry([vec![request_type], payload].concat());
+        for (case, requests) in [
+            ("unknown type", vec![entry(vec![0x05])]),
+            (
+                "unknown type with items",
+                vec![typed(0xff, item_bytes(1, 76))],
+            ),
+            ("no request type", vec![entry(vec![])]),
+            (
+                "repeated type",
+                vec![
+                    typed(WITHDRAWAL_REQUEST_TYPE, item_bytes(1, 76)),
+                    typed(WITHDRAWAL_REQUEST_TYPE, item_bytes(1, 76)),
+                ],
+            ),
+            (
+                "types out of order",
+                vec![
+                    typed(CONSOLIDATION_REQUEST_TYPE, item_bytes(1, 116)),
+                    typed(WITHDRAWAL_REQUEST_TYPE, item_bytes(1, 76)),
+                ],
+            ),
+            (
+                "truncated withdrawal",
+                vec![typed(WITHDRAWAL_REQUEST_TYPE, item_bytes(1, 75))],
+            ),
+            (
+                "withdrawal with a byte too many",
+                vec![typed(WITHDRAWAL_REQUEST_TYPE, item_bytes(1, 77))],
+            ),
+            (
+                "truncated deposit",
+                vec![typed(DEPOSIT_REQUEST_TYPE, item_bytes(2, 192).split_off(1))],
+            ),
+            (
+                "truncated builder exit",
+                vec![typed(BUILDER_EXIT_REQUEST_TYPE, item_bytes(1, 67))],
+            ),
+        ] {
+            assert!(
+                encoded_requests_to_ssz(&requests).is_err(),
+                "{case} is accepted"
+            );
+        }
+
+        // The type byte of a known type with no request after it.
+        for request_type in [
+            DEPOSIT_REQUEST_TYPE,
+            WITHDRAWAL_REQUEST_TYPE,
+            CONSOLIDATION_REQUEST_TYPE,
+            BUILDER_DEPOSIT_REQUEST_TYPE,
+            BUILDER_EXIT_REQUEST_TYPE,
+        ] {
+            let error = encoded_requests_to_ssz(&[typed(request_type, Vec::new())])
+                .expect_err("a request type listed without a request is accepted");
+            assert!(
+                error.contains("without a request"),
+                "{request_type:#04x}: {error}"
+            );
+        }
+    }
+
+    /// A block whose header commits to requests rebuilds, from the stateless input, into the
+    /// same block: same `requests_hash`, same hash.
+    #[test]
+    fn block_with_requests_keeps_its_hash_through_the_stateless_input() {
+        use ethrex_common::constants::DEFAULT_REQUESTS_HASH;
+        use ethrex_common::types::requests::compute_requests_hash;
+
+        let crypto = Arc::new(NativeCrypto);
+        let requests = vec![
+            Requests::from_withdrawals_data(item_bytes(2, 76)).encode(),
+            Requests::from_consolidation_data(item_bytes(1, 116)).encode(),
+        ];
+        let header = BlockHeader {
+            ommers_hash: *ethrex_common::constants::DEFAULT_OMMERS_HASH,
+            state_root: H256::from_low_u64_be(0x1234),
+            transactions_root: ethrex_common::types::compute_transactions_root(&[], &NativeCrypto),
+            receipts_root: ethrex_common::types::compute_receipts_root(&[], &NativeCrypto),
+            number: 1,
+            gas_limit: 30_000_000,
+            timestamp: 1000,
+            base_fee_per_gas: Some(7),
+            withdrawals_root: Some(ethrex_common::types::compute_withdrawals_root(
+                &[],
+                &NativeCrypto,
+            )),
+            blob_gas_used: Some(0),
+            excess_blob_gas: Some(0),
+            parent_beacon_block_root: Some(H256::zero()),
+            requests_hash: Some(compute_requests_hash(&requests)),
+            slot_number: Some(42),
+            ..Default::default()
+        };
+        assert_ne!(header.requests_hash, Some(*DEFAULT_REQUESTS_HASH));
+        let body = BlockBody {
+            transactions: vec![],
+            ommers: vec![],
+            withdrawals: Some(vec![]),
+        };
+        let original_hash = Block::new(header.clone(), body.clone()).hash();
+        let witness = ExecutionWitness {
+            codes: vec![],
+            block_headers_bytes: vec![],
+            first_block_number: 1,
+            chain_config: ethrex_common::types::ChainConfig {
+                chain_id: 1,
+                cancun_time: Some(0),
+                prague_time: Some(0),
+                ..Default::default()
+            },
+            state_trie_root: None,
+            storage_trie_roots: Default::default(),
+        };
+        let rebuild = |ssz_bytes: Vec<u8>| {
+            let input = ethrex_guest_program::l1::decode_stateless_input(&ssz_bytes).unwrap();
+            ethrex_guest_program::l1::new_payload_request_to_block(
+                &input.new_payload_request,
+                crypto.as_ref(),
+            )
+            .unwrap()
+        };
+
+        let rebuilt = rebuild(
+            build_ssz_stateless_input_with_requests(&header, &body, &witness, None, &requests)
+                .unwrap(),
+        );
+        assert_eq!(rebuilt.header.requests_hash, header.requests_hash);
+        assert_eq!(rebuilt.hash(), original_hash);
+
+        // Without its requests, the input would describe another block, so it is refused.
+        let error = build_ssz_stateless_input(&header, &body, &witness, None)
+            .expect_err("a block with requests is encoded without them");
+        assert!(error.contains("the header commits to"), "{error}");
+
+        // Requests other than the ones the header commits to are refused.
+        let fewer = requests.get(..1).unwrap();
+        assert!(
+            build_ssz_stateless_input_with_requests(&header, &body, &witness, None, fewer).is_err()
+        );
+        // So are the same requests listed with the type-only entry execution yields for a
+        // type it has no request of.
+        let with_type_only_entry =
+            [vec![Requests::Deposit(vec![]).encode()], requests.clone()].concat();
+        assert!(
+            build_ssz_stateless_input_with_requests(
+                &header,
+                &body,
+                &witness,
+                None,
+                &with_type_only_entry
+            )
+            .is_err()
+        );
+        let mut no_requests_header = header;
+        no_requests_header.requests_hash = Some(*DEFAULT_REQUESTS_HASH);
+        assert!(
+            build_ssz_stateless_input_with_requests(
+                &no_requests_header,
+                &body,
+                &witness,
+                None,
+                &requests
+            )
+            .is_err()
+        );
+        // Without requests to carry, both builders give the input that rebuilds the block.
+        let ssz_bytes =
+            build_ssz_stateless_input(&no_requests_header, &body, &witness, None).unwrap();
+        assert_eq!(
+            ssz_bytes,
+            build_ssz_stateless_input_with_requests(
+                &no_requests_header,
+                &body,
+                &witness,
+                None,
+                &[]
+            )
+            .unwrap()
+        );
+        assert_eq!(
+            rebuild(ssz_bytes).hash(),
+            Block::new(no_requests_header, body).hash()
+        );
+    }
+
+    /// The block rebuilt from the stateless input always has a `requests_hash`. A header that
+    /// commits to no requests rebuilds into the same block, and a header without the field,
+    /// which has another hash, is refused.
+    #[test]
+    fn a_header_without_a_requests_hash_is_not_one_that_commits_to_no_requests() {
+        use ethrex_common::constants::DEFAULT_REQUESTS_HASH;
+
+        let commits_to_none = BlockHeader {
+            ommers_hash: *ethrex_common::constants::DEFAULT_OMMERS_HASH,
+            transactions_root: ethrex_common::types::compute_transactions_root(&[], &NativeCrypto),
+            number: 1,
+            base_fee_per_gas: Some(7),
+            withdrawals_root: Some(ethrex_common::types::compute_withdrawals_root(
+                &[],
+                &NativeCrypto,
+            )),
+            blob_gas_used: Some(0),
+            excess_blob_gas: Some(0),
+            parent_beacon_block_root: Some(H256::zero()),
+            requests_hash: Some(*DEFAULT_REQUESTS_HASH),
+            slot_number: Some(42),
+            ..Default::default()
+        };
+        // Reset by hand: a cloned header keeps the hash cached by the original.
+        let without_the_field = BlockHeader {
+            hash: Default::default(),
+            requests_hash: None,
+            ..commits_to_none.clone()
+        };
+        let body = BlockBody {
+            transactions: vec![],
+            ommers: vec![],
+            withdrawals: Some(vec![]),
+        };
+        let witness = ExecutionWitness {
+            codes: vec![],
+            block_headers_bytes: vec![],
+            first_block_number: 1,
+            chain_config: Default::default(),
+            state_trie_root: None,
+            storage_trie_roots: Default::default(),
+        };
+
+        let ssz_bytes = build_ssz_stateless_input(&commits_to_none, &body, &witness, None).unwrap();
+        let input = ethrex_guest_program::l1::decode_stateless_input(&ssz_bytes).unwrap();
+        let rebuilt = ethrex_guest_program::l1::new_payload_request_to_block(
+            &input.new_payload_request,
+            &NativeCrypto,
+        )
+        .unwrap();
+        assert_eq!(rebuilt.hash(), commits_to_none.hash());
+        assert_ne!(rebuilt.hash(), without_the_field.hash());
+
+        for result in [
+            build_ssz_stateless_input(&without_the_field, &body, &witness, None),
+            build_ssz_stateless_input_with_requests(&without_the_field, &body, &witness, None, &[]),
+        ] {
+            let error = result.expect_err("a header without a requests hash is encoded");
+            assert!(error.contains("no requests hash"), "{error}");
+        }
+    }
+
+    /// A contract that reports the last block number has no next block to advance: the
+    /// advancer says so instead of going on to look one up.
+    #[tokio::test]
+    async fn the_advancer_refuses_an_on_chain_block_number_without_a_next_one() {
+        use axum::{Json, Router};
+        use ethrex_l2_rpc::signer::LocalSigner;
+        use ethrex_storage::EngineType;
+
+        // An L1 node that answers every `eth_call` with `u64::MAX`.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let l1_node = Router::new().fallback(|| async {
+            Json(serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "result": format!("{:#066x}", u64::MAX),
+            }))
+        });
+        tokio::spawn(async move { axum::serve(listener, l1_node).await });
+
+        let store = Store::new("in-mem", EngineType::InMemory).unwrap();
+        let mut advancer = NativeL1Advancer::new(
+            EthClient::new(url.parse().unwrap()).unwrap(),
+            Address::zero(),
+            LocalSigner::new(secp256k1::SecretKey::from_slice(&[7; 32]).unwrap()).into(),
+            store.clone(),
+            Arc::new(Blockchain::default_with_store(store)),
+            Address::zero(),
+            1_000,
+        );
+        let outcome = advancer.advance_next_block().await;
+        assert!(
+            matches!(outcome, Err(NativeL1AdvancerError::NoNextBlock(u64::MAX))),
+            "{outcome:?}"
+        );
+    }
+
+    /// A block whose transaction queues an EIP-7002 withdrawal request commits to that
+    /// request. The advancer gets it from the execution that generates the witness, and the
+    /// stateless input it builds rebuilds into the same block.
+    #[tokio::test]
+    async fn the_advancer_carries_the_requests_its_block_executes_to() {
+        use ethrex_blockchain::{
+            BlockchainOptions,
+            payload::{BuildPayloadArgs, create_payload},
+        };
+        use ethrex_common::constants::DEFAULT_REQUESTS_HASH;
+        use ethrex_common::types::requests::compute_requests_hash;
+        use ethrex_common::types::{
+            EIP1559Transaction, ELASTICITY_MULTIPLIER, Genesis, GenesisAccount, Transaction, TxKind,
+        };
+        use ethrex_l2_rpc::signer::{LocalSigner, Signable};
+        use ethrex_storage::EngineType;
+
+        // The native L2 genesis deploys the EIP-7002 queue, empty, so its fee is 1 wei.
+        let genesis_file = std::fs::File::open(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/genesis/native_l2.json"
+        ))
+        .unwrap();
+        let mut genesis: Genesis =
+            serde_json::from_reader(std::io::BufReader::new(genesis_file)).unwrap();
+        let signer: Signer =
+            LocalSigner::new(secp256k1::SecretKey::from_slice(&[7; 32]).unwrap()).into();
+        genesis.alloc.insert(
+            signer.address(),
+            GenesisAccount {
+                code: Bytes::new(),
+                storage: Default::default(),
+                balance: U256::from(10).pow(U256::from(18)),
+                nonce: 0,
+            },
+        );
+        let mut store = Store::new("in-mem", EngineType::InMemory).unwrap();
+        store.add_initial_state(genesis).await.unwrap();
+        let blockchain = Blockchain::new(store.clone(), BlockchainOptions::default());
+
+        // The request: a validator public key, then the amount, big-endian.
+        let withdrawal_queue: Address = "0x00000961ef480eb55e80d19ad83579a64c007002"
+            .parse()
+            .unwrap();
+        let validator_pubkey = [0xab; 48];
+        let mut calldata = validator_pubkey.to_vec();
+        calldata.extend_from_slice(&1_000u64.to_be_bytes());
+        let mut tx = Transaction::EIP1559Transaction(EIP1559Transaction {
+            chain_id: store.get_chain_config().chain_id,
+            nonce: 0,
+            max_priority_fee_per_gas: U256::from(1u64),
+            max_fee_per_gas: U256::from(10_000_000_000u64),
+            // Queueing the request takes about 575,000 gas at Amsterdam.
+            gas_limit: 1_000_000,
+            to: TxKind::Call(withdrawal_queue),
+            value: U256::one(),
+            data: calldata.into(),
+            ..Default::default()
+        });
+        tx.sign_inplace(&signer).await.unwrap();
+        blockchain.add_transaction_to_pool(tx).await.unwrap();
+
+        let genesis_header = store.get_block_header(0).unwrap().unwrap();
+        let args = BuildPayloadArgs {
+            parent: genesis_header.hash(),
+            timestamp: genesis_header.timestamp + 12,
+            fee_recipient: Address::zero(),
+            random: H256::zero(),
+            withdrawals: Some(vec![]),
+            beacon_root: Some(H256::zero()),
+            slot_number: Some(1),
+            version: 3,
+            elasticity_multiplier: ELASTICITY_MULTIPLIER,
+            gas_ceil: genesis_header.gas_limit,
+        };
+        let payload = create_payload(&args, &store, Bytes::new()).unwrap();
+        let block = blockchain.build_payload(payload).unwrap().payload;
+        assert_eq!(block.body.transactions.len(), 1);
+        assert!(
+            block
+                .header
+                .requests_hash
+                .is_some_and(|hash| hash != *DEFAULT_REQUESTS_HASH),
+            "the block dequeues the withdrawal request"
+        );
+
+        // The execution that generates the witness also yields the deposit and consolidation
+        // types, each as its type byte alone since the block has no request of either.
+        let (_, outputs) = blockchain
+            .generate_witness_and_outputs_for_blocks_with_fee_configs(
+                std::slice::from_ref(&block),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(outputs.len(), 1);
+        let output = outputs.first().unwrap();
+        assert_eq!(
+            output
+                .block_access_list
+                .as_ref()
+                .map(|bal| bal.compute_hash(&NativeCrypto)),
+            block.header.block_access_list_hash
+        );
+        let type_only: Vec<u8> = output
+            .requests
+            .iter()
+            .map(Requests::encode)
+            .filter(|request| request.is_empty())
+            .filter_map(|request| request.0.first().copied())
+            .collect();
+        assert!(
+            type_only.contains(&DEPOSIT_REQUEST_TYPE)
+                && type_only.contains(&CONSOLIDATION_REQUEST_TYPE),
+            "{type_only:?}"
+        );
+
+        // The advancer lists the withdrawal type alone.
+        let requests = listed_requests(&output.requests);
+        assert_eq!(requests.len(), 1, "request types listed");
+        let withdrawals = requests.first().unwrap();
+        assert_eq!(withdrawals.0.first(), Some(&WITHDRAWAL_REQUEST_TYPE));
+        assert!(!withdrawals.is_empty());
+        assert_eq!(
+            Some(compute_requests_hash(&requests)),
+            block.header.requests_hash
+        );
+        let ssz_requests = encoded_requests_to_ssz(&requests).unwrap();
+        assert_eq!(ssz_requests.withdrawals.len(), 1);
+        let withdrawal = ssz_requests.withdrawals.iter().next().unwrap();
+        assert_eq!(withdrawal.source_address.0, signer.address().0);
+        assert_eq!(withdrawal.validator_pubkey, validator_pubkey);
+        assert_eq!(withdrawal.amount, 1_000);
+
+        // The input `advance_next_block` submits for the block. With the signer as the
+        // relayer, its transaction is the block's one L1 message.
+        let (ssz_bytes, l1_messages_count) =
+            build_advance_input(&blockchain, signer.address(), block.clone())
+                .await
+                .unwrap();
+        assert_eq!(l1_messages_count, 1);
+        let input = ethrex_guest_program::l1::decode_stateless_input(&ssz_bytes).unwrap();
+        let rebuilt = ethrex_guest_program::l1::new_payload_request_to_block(
+            &input.new_payload_request,
+            &NativeCrypto,
+        )
+        .unwrap();
+        assert_eq!(rebuilt.header.requests_hash, block.header.requests_hash);
+        assert_eq!(rebuilt.hash(), block.hash());
+
+        // A header that commits to other requests than the block executes to, none included, is
+        // refused.
+        for commitment in [H256::repeat_byte(0x11), *DEFAULT_REQUESTS_HASH] {
+            let mut other_commitment = block.clone();
+            other_commitment.header.requests_hash = Some(commitment);
+            let error = build_advance_input(&blockchain, signer.address(), other_commitment)
+                .await
+                .expect_err("the block does not execute to the requests of its header");
+            assert!(
+                error.to_string().contains("the header commits to"),
+                "{error}"
+            );
+        }
     }
 }

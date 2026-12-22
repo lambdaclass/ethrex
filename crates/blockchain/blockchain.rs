@@ -83,6 +83,7 @@ use ethrex_common::types::MAX_TX_SIZE;
 use ethrex_common::types::block_access_list::BlockAccessList;
 use ethrex_common::types::block_execution_witness::ExecutionWitness;
 use ethrex_common::types::fee_config::FeeConfig;
+use ethrex_common::types::requests::Requests;
 use ethrex_common::types::{
     AccountInfo, AccountState, AccountUpdate, BalSynthesisBatch, Block, BlockHash, BlockHeader,
     BlockNumber, Code, CompactAccountUpdateBatch, CompactBalSynthesisItem,
@@ -4503,6 +4504,17 @@ pub const DEFAULT_BLOB_PRICE_BUMP_PERCENT: u64 = 100;
 /// executable txs are uncapped.
 pub const DEFAULT_MAX_QUEUED_TXS_PER_ACCOUNT: usize = 64;
 
+/// What executing a block for its witness yielded (see
+/// [`Blockchain::generate_witness_and_outputs_for_blocks_with_fee_configs`]).
+#[derive(Debug, Clone)]
+pub struct WitnessBlockOutput {
+    /// The EIP-7928 block access list, from Amsterdam on.
+    pub block_access_list: Option<BlockAccessList>,
+    /// The EIP-7685 requests: from Prague on, an entry per request type, with no request in it
+    /// when the block has none of that type.
+    pub requests: Vec<Requests>,
+}
+
 #[derive(Debug, Clone)]
 pub struct BatchBlockProcessingFailure {
     pub last_valid_hash: H256,
@@ -7657,8 +7669,8 @@ impl Blockchain {
         blocks: &[Block],
         should_stop: &(dyn Fn() -> bool + Sync),
     ) -> Result<ExecutionWitness, ChainError> {
-        let (witness, _bals) = self
-            .generate_witness_and_bal_until(blocks, None, should_stop)
+        let (witness, _outputs) = self
+            .generate_witness_and_outputs_until(blocks, None, should_stop)
             .await?;
         Ok(witness)
     }
@@ -7722,18 +7734,35 @@ impl Blockchain {
         blocks: &[Block],
         fee_configs: Option<&[FeeConfig]>,
     ) -> Result<(ExecutionWitness, Vec<Option<BlockAccessList>>), ChainError> {
-        self.generate_witness_and_bal_until(blocks, fee_configs, &|| false)
+        let (witness, outputs) = self
+            .generate_witness_and_outputs_for_blocks_with_fee_configs(blocks, fee_configs)
+            .await?;
+        let block_access_lists = outputs
+            .into_iter()
+            .map(|output| output.block_access_list)
+            .collect();
+        Ok((witness, block_access_lists))
+    }
+
+    /// The witness of `blocks`, with what executing each of them for it yielded, so a caller that
+    /// needs both executes every block once.
+    pub async fn generate_witness_and_outputs_for_blocks_with_fee_configs(
+        &self,
+        blocks: &[Block],
+        fee_configs: Option<&[FeeConfig]>,
+    ) -> Result<(ExecutionWitness, Vec<WitnessBlockOutput>), ChainError> {
+        self.generate_witness_and_outputs_until(blocks, fee_configs, &|| false)
             .await
     }
 
-    async fn generate_witness_and_bal_until(
+    async fn generate_witness_and_outputs_until(
         &self,
         blocks: &[Block],
         fee_configs: Option<&[FeeConfig]>,
         should_stop: witness::ShouldStop<'_>,
-    ) -> Result<(ExecutionWitness, Vec<Option<BlockAccessList>>), ChainError> {
+    ) -> Result<(ExecutionWitness, Vec<WitnessBlockOutput>), ChainError> {
         if self.storage.is_inline_merkle_v2() {
-            return self.generate_v2_witness_and_bal_for_blocks_with_fee_configs(
+            return self.generate_v2_witness_and_outputs_for_blocks_with_fee_configs(
                 blocks,
                 fee_configs,
                 should_stop,
@@ -7795,7 +7824,7 @@ impl Blockchain {
 
         let mut blockhash_opcode_references = HashMap::new();
         let mut codes = Vec::new();
-        let mut block_access_lists: Vec<Option<BlockAccessList>> = Vec::with_capacity(blocks.len());
+        let mut outputs: Vec<WitnessBlockOutput> = Vec::with_capacity(blocks.len());
 
         for (i, block) in blocks.iter().enumerate() {
             if should_stop() {
@@ -7851,8 +7880,11 @@ impl Blockchain {
             attach_stateless_validator(&mut vm);
 
             // Re-execute block with logger
-            let (execution_result, bal) = vm.execute_block(block)?;
-            block_access_lists.push(bal);
+            let (execution_result, block_access_list) = vm.execute_block(block)?;
+            outputs.push(WitnessBlockOutput {
+                block_access_list,
+                requests: execution_result.requests.clone(),
+            });
 
             // Gather account updates
             let account_updates = vm.get_state_transitions()?;
@@ -8003,7 +8035,9 @@ impl Blockchain {
                     // their header or state root (e.g., L2 one-time checkpoint or
                     // stateless test runner), and validate the block first so witness
                     // generation can never mark an invalid block as validated.
-                    let block_bal = block_access_lists.last().and_then(Option::as_ref);
+                    let block_bal = outputs
+                        .last()
+                        .and_then(|output| output.block_access_list.as_ref());
                     self.validate_block_for_witness_persist(
                         block,
                         &parent_header,
@@ -8114,27 +8148,27 @@ impl Blockchain {
                 state_trie_root,
                 storage_trie_roots,
             },
-            block_access_lists,
+            outputs,
         ))
     }
 
-    /// Generates an [`ExecutionWitness`] (and BALs) on EthrexDB, which keeps no trie nodes to
-    /// replay against: the blocks are re-executed (see [`Self::replay_blocks_for_proofs`]) and
+    /// Generates an [`ExecutionWitness`] (and block outputs) on EthrexDB, which keeps no trie nodes
+    /// to replay against: the blocks are re-executed (see [`Self::replay_blocks_for_proofs`]) and
     /// their reads and updates replayed on tries of the first block's parent state backed by
     /// proofs of it. Each block's post-state root is hashed on those tries and checked against
     /// its header.
-    fn generate_v2_witness_and_bal_for_blocks_with_fee_configs(
+    fn generate_v2_witness_and_outputs_for_blocks_with_fee_configs(
         &self,
         blocks: &[Block],
         fee_configs: Option<&[FeeConfig]>,
         should_stop: witness::ShouldStop<'_>,
-    ) -> Result<(ExecutionWitness, Vec<Option<BlockAccessList>>), ChainError> {
+    ) -> Result<(ExecutionWitness, Vec<WitnessBlockOutput>), ChainError> {
         let replay = self.replay_blocks_for_proofs(blocks, fee_configs, should_stop)?;
         let parts = self.collect_replayed_proofs(&replay, should_stop)?;
-        let ProofReplay { access_lists, .. } = replay;
+        let ProofReplay { outputs, .. } = replay;
         Ok((
             parts.into_execution_witness(self.storage.get_chain_config())?,
-            access_lists,
+            outputs,
         ))
     }
 
@@ -8173,7 +8207,7 @@ impl Blockchain {
             .ok_or(ChainError::ParentStateNotFound)?;
 
         let mut inputs = Vec::with_capacity(blocks.len());
-        let mut access_lists = Vec::with_capacity(blocks.len());
+        let mut outputs = Vec::with_capacity(blocks.len());
         for (i, block) in blocks.iter().enumerate() {
             if should_stop() {
                 return Err(witness::stopped());
@@ -8237,20 +8271,23 @@ impl Blockchain {
             };
             attach_stateless_validator(&mut vm);
 
-            let (_execution_result, bal) = vm.execute_block(block)?;
+            let (execution_result, block_access_list) = vm.execute_block(block)?;
             let account_updates = vm.get_state_transitions()?;
             drop(vm);
             let reads = logger
                 .log()
                 .take()
                 .map_err(|e| ChainError::WitnessGeneration(e.to_string()))?;
-            access_lists.push(bal);
+            outputs.push(WitnessBlockOutput {
+                block_access_list,
+                requests: execution_result.requests,
+            });
             inputs.push(witness::WitnessInputs::new(block, account_updates, reads));
         }
         Ok(ProofReplay {
             reader,
             inputs,
-            access_lists,
+            outputs,
         })
     }
 
@@ -17721,7 +17758,8 @@ struct ProofReplay {
     reader: witness::ProofReader,
     /// What each block read and changed.
     inputs: Vec<witness::WitnessInputs>,
-    access_lists: Vec<Option<BlockAccessList>>,
+    /// What executing each block yielded.
+    outputs: Vec<WitnessBlockOutput>,
 }
 
 /// The code hashes in `accessed`, each once, in the order they were first read. The logger
