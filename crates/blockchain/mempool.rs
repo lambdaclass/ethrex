@@ -1018,7 +1018,7 @@ impl Mempool {
 
     /// Add transaction to the pool without doing validity checks, except for the
     /// one-pending-frame-tx-per-sender policy which must run under this lock to
-    /// avoid a TOCTOU race (EIP-8141, review fix 1.6).
+    /// avoid a TOCTOU race (EIP-8141).
     ///
     /// The per-sender admission gates (queued cap, gapped-nonce, cumulative
     /// balance) are re-checked *here*, atomically under the write lock, when a
@@ -4287,7 +4287,7 @@ mod tests {
 
     #[test]
     fn typed_replacement_against_legacy_pool_tx_uses_translated_dimensions() {
-        // Regression (review): previously the pooled legacy tx's per-field
+        // Regression: previously the pooled legacy tx's per-field
         // maxes were `None` → 0, so an underpriced typed replacement was
         // accepted. The gas_fee_cap/gas_tip_cap translation closes the hole.
         let pool = Mempool::new(64);

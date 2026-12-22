@@ -2390,9 +2390,9 @@ async fn mempool_fee_bump_replaces_pending_frame_tx() {
 
 #[tokio::test]
 async fn mempool_frame_tx_replaces_same_nonce_non_frame_tx() {
-    // Regression for the EIP-8141 review fix: a frame tx that replaces a
-    // same-(sender, nonce) NON-frame tx must evict the predecessor, not orphan
-    // it. `find_tx_to_replace` (used during admission) matches any tx type and
+    // Regression: an EIP-8141 frame tx that replaces a same-(sender, nonce)
+    // NON-frame tx must evict the predecessor, not orphan it.
+    // `find_tx_to_replace` (used during admission) matches any tx type and
     // validated the fee bump, but the locked removal in `add_transaction`
     // previously only consulted `check_frame_tx_sender_pending`, which sees frame
     // predecessors only — so a same-nonce legacy/EIP-1559 tx survived in the pool

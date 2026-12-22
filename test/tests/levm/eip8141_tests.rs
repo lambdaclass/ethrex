@@ -1191,7 +1191,7 @@ const LOG0_CODE: &[u8] = &[
 /// each carry only their own log in `frame_receipts[i].logs`, and the aggregate
 /// `report.logs` must contain each log exactly once.
 ///
-/// Regression for the double-commit bug (PR #6326, iovoid review): the CallFrame
+/// Regression for the double-commit bug (PR #6326): the CallFrame
 /// branch pushed a substate backup and let `run_execution` commit it (the inner
 /// frame is the initial call frame, so it commits via `handle_state_backup`), but
 /// then ALSO called `commit_backup` a second time and read `current_logs()` after
@@ -1652,9 +1652,8 @@ mod frame_tx_opcode_handler_tests {
 // (migrated from crates/vm/levm/src/vm.rs)
 
 mod frame_tx_security_tests {
-    //! Regression tests for the security review of EIP-8141 Frame Transaction
-    //! execution. These tests lock in invariants whose violation previously
-    //! produced:
+    //! Regression tests for the security of EIP-8141 Frame Transaction execution.
+    //! These tests lock in invariants whose violation previously produced:
     //!   (1) Log duplication across frames → receipts-root divergence.
     //!   (2) Free money + nonce replay via `restore_cache_state()` undoing
     //!       APPROVE-side state from an earlier successful frame.
