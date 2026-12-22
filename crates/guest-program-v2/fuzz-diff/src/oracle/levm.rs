@@ -374,10 +374,14 @@ fn parent(env: &Env, config: &ChainConfig) -> Option<BlockHeader> {
         for blobs in 0..=u64::from(schedule.max) {
             let blob_gas = blobs * gas_per_blob;
             // (parent excess) under EIP-7918's reserve-price update, under the plain one, and
-            // from nothing (an excess that the plain update floors at zero).
+            // from nothing (an excess that the plain update floors at zero). The plain one
+            // takes the target from the parent's excess and blob gas together, which the node
+            // adds in 64 bits: past them, no parent has that sum.
             let candidates = [
                 excess.checked_sub(blob_gas * (max - target) / max),
-                (excess + target).checked_sub(blob_gas),
+                excess
+                    .checked_add(target)
+                    .and_then(|total| total.checked_sub(blob_gas)),
                 (excess == 0).then_some(0),
             ];
             for parent_excess in candidates.into_iter().flatten() {
@@ -1139,6 +1143,23 @@ mod tests {
             ),
             Some(17)
         );
+    }
+
+    /// The plain update takes the target from a sum of 64 bits, so the greatest excess blob gas
+    /// it gives is the one a target below their maximum. No parent gives a greater one, and
+    /// looking for it is not an overflow.
+    #[test]
+    fn an_excess_blob_gas_within_the_target_of_64_bits_has_no_parent() {
+        let mut case = crate::case::call_case(&[0x00], 0);
+        let config = chain_config(case.fork);
+        let schedule = config
+            .get_fork_blob_schedule(case.env.timestamp)
+            .expect("a blob schedule");
+        let greatest = u64::MAX - u64::from(schedule.target) * u64::from(GAS_PER_BLOB);
+        for (excess, has_parent) in [(greatest, true), (greatest + 1, false), (u64::MAX, false)] {
+            case.env.excess_blob_gas = excess;
+            assert_eq!(parent(&case.env, &config).is_some(), has_parent, "{excess}");
+        }
     }
 
     /// The forks the fuzzer runs are the ones `CaseFork` has.
