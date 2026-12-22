@@ -79,20 +79,35 @@ impl VmDatabase for EmptyState {
     }
 }
 
-/// Runs every case of the fixtures under `dir`. Returns how many there are, and a line for
-/// each one that fails.
-pub fn run_transaction_tests(dir: &Path) -> Result<(usize, Vec<String>), String> {
-    let mut cases = 0;
-    let mut failures = Vec::new();
+/// The cases of the fixtures that ran.
+#[derive(Debug, Default)]
+pub struct TransactionTestSummary {
+    /// Cases whose transaction the fixture says is valid.
+    pub valid: usize,
+    /// Cases whose transaction it says is invalid.
+    pub invalid: usize,
+    /// A line for each case, of either kind, that fails.
+    pub failures: Vec<String>,
+}
+
+/// Runs every case of the fixtures under `dir`.
+pub fn run_transaction_tests(dir: &Path) -> Result<TransactionTestSummary, String> {
+    let mut summary = TransactionTestSummary::default();
+    run_transaction_tests_in(dir, &mut summary)?;
+    Ok(summary)
+}
+
+fn run_transaction_tests_in(
+    dir: &Path,
+    summary: &mut TransactionTestSummary,
+) -> Result<(), String> {
     let entries = fs::read_dir(dir).map_err(|err| format!("{}: {err}", dir.display()))?;
     for entry in entries {
         let path = entry
             .map_err(|err| format!("{}: {err}", dir.display()))?
             .path();
         if path.is_dir() {
-            let (dir_cases, dir_failures) = run_transaction_tests(&path)?;
-            cases += dir_cases;
-            failures.extend(dir_failures);
+            run_transaction_tests_in(&path, summary)?;
         } else if path
             .extension()
             .is_some_and(|extension| extension == "json")
@@ -101,14 +116,18 @@ pub fn run_transaction_tests(dir: &Path) -> Result<(usize, Vec<String>), String>
             let tests: BTreeMap<String, TransactionTest> = serde_json::from_slice(&file)
                 .map_err(|err| format!("{}: {err}", path.display()))?;
             for (name, test) in tests {
-                cases += 1;
+                if test.result.values().all(|fork| fork.exception.is_none()) {
+                    summary.valid += 1;
+                } else {
+                    summary.invalid += 1;
+                }
                 if let Err(reason) = run_transaction_test(&test) {
-                    failures.push(format!("{name}: {reason}"));
+                    summary.failures.push(format!("{name}: {reason}"));
                 }
             }
         }
     }
-    Ok((cases, failures))
+    Ok(())
 }
 
 fn run_transaction_test(test: &TransactionTest) -> Result<(), String> {
