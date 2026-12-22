@@ -691,6 +691,7 @@ impl ChainConfig {
             self.bpo5_time,
             self.amsterdam_time,
             self.hegota_time,
+            self.lstar_time,
             self.verkle_time,
         ]
         .into_iter()
