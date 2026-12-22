@@ -297,6 +297,11 @@ RPC options:
           [env: ETHREX_HTTP_API=]
           [default: eth,net,web3]
 
+      --http.disable-compression
+          Send HTTP JSON-RPC responses uncompressed, even to clients that ask for compression. By default a response of 1 KiB or more is compressed with zstd, or gzip, when the client's `Accept-Encoding` header accepts it; clients that send no `Accept-Encoding` always get it uncompressed.
+          
+          [env: ETHREX_HTTP_DISABLE_COMPRESSION=]
+
       --rpc.gascap <GAS>
           Upper bound on the gas a simulation RPC (eth_call, eth_estimateGas, eth_createAccessList, debug_traceCall) runs with, whatever the request asks for. The memory a call can use grows with its gas, so the cap bounds what one request can make the node allocate. 0 disables the cap.
           
@@ -556,6 +561,11 @@ RPC options:
 
           [env: ETHREX_HTTP_API=]
           [default: eth,net,web3]
+
+      --http.disable-compression
+          Send HTTP JSON-RPC responses uncompressed, even to clients that ask for compression. By default a response of 1 KiB or more is compressed with zstd, or gzip, when the client's `Accept-Encoding` header accepts it; clients that send no `Accept-Encoding` always get it uncompressed.
+
+          [env: ETHREX_HTTP_DISABLE_COMPRESSION=]
 
       --rpc.gascap <GAS>
           Upper bound on the gas a simulation RPC (eth_call, eth_estimateGas, eth_createAccessList, debug_traceCall) runs with, whatever the request asks for. The memory a call can use grows with its gas, so the cap bounds what one request can make the node allocate. 0 disables the cap.
