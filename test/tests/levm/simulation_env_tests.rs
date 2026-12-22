@@ -26,7 +26,7 @@ use ethrex_levm::errors::TxValidationError;
 use ethrex_levm::vm::VMType;
 use ethrex_storage::{EngineType, Store};
 use ethrex_vm::backends::ExecutionGasCap;
-use ethrex_vm::backends::levm::LEVM;
+use ethrex_vm::backends::levm::{LEVM, calculate_gas_price_for_generic};
 use ethrex_vm::{DynVmDatabase, EvmError, ExecutionResult, VMError};
 use rustc_hash::FxHashMap;
 use std::sync::Arc;
@@ -634,4 +634,139 @@ fn simulation_treats_blob_hashes_without_a_cap_as_a_blob_call() {
         simulated_blob_base_fee(None, vec![H256(valid_hash)]),
         U256::zero()
     );
+}
+
+/// A chain at each fork from Paris to Amsterdam.
+fn chains_by_fork() -> [ChainConfig; 6] {
+    let paris = ChainConfig::default();
+    let shanghai = ChainConfig {
+        shanghai_time: Some(0),
+        ..paris
+    };
+    let cancun = ChainConfig {
+        cancun_time: Some(0),
+        ..shanghai
+    };
+    let prague = ChainConfig {
+        prague_time: Some(0),
+        ..cancun
+    };
+    let osaka = ChainConfig {
+        osaka_time: Some(0),
+        ..prague
+    };
+    let amsterdam = ChainConfig {
+        amsterdam_time: Some(0),
+        ..osaka
+    };
+    [paris, shanghai, cancun, prague, osaka, amsterdam]
+}
+
+/// A call object with `fields` in it, parsed from JSON as an RPC request is.
+fn call_with_json_fields(fields: &str) -> GenericTransaction {
+    serde_json::from_str(&format!(
+        r#"{{"from":"{SENDER:#x}","to":"{GASLIMIT_READER:#x}"{fields}}}"#
+    ))
+    .expect("the call object parses")
+}
+
+/// Clients send `blobVersionedHashes: []` with calls that have no blob, so on its own it does
+/// not make the call a blob transaction, at any fork. Neither does `type`, which calls ignore.
+#[test]
+fn simulation_runs_a_call_with_an_empty_blob_hash_list_and_no_blob_fields() {
+    let omitted = call_with_json_fields("");
+    let empty = call_with_json_fields(r#","blobVersionedHashes":[]"#);
+    assert_eq!(empty, omitted);
+
+    for chain_config in chains_by_fork() {
+        for call in [
+            empty.clone(),
+            call_with_json_fields(r#","blobVersionedHashes":[],"blobs":[]"#),
+            call_with_json_fields(r#","blobVersionedHashes":[],"type":"0x3""#),
+        ] {
+            let (mut db, header) = db_and_header(chain_config, None);
+            let simulated = LEVM::simulate_tx_from_generic(
+                &call,
+                &header,
+                &mut db,
+                VMType::L1,
+                &NativeCrypto,
+                None,
+                ExecutionGasCap::Enforced,
+            )
+            .expect("the call is not a blob transaction");
+            let (mut db, header) = db_and_header(chain_config, None);
+            let (with_list, _) =
+                LEVM::create_access_list(call, &header, &mut db, VMType::L1, &NativeCrypto)
+                    .expect("the call is not a blob transaction");
+            for result in [simulated, with_list] {
+                assert!(
+                    matches!(result, ExecutionResult::Success { .. }),
+                    "expected the call to run, got {result:?}"
+                );
+            }
+        }
+    }
+
+    // The call reads the block's blob base fee, which has a floor of 1. A blob call without a
+    // cap reads zero instead.
+    assert_eq!(simulated_blob_base_fee(None, vec![]), U256::one());
+}
+
+/// A blob fee cap or a blob makes the call a blob transaction, which no fork allows without a
+/// blob hash: blob transactions start at Cancun and carry at least one. An authorization list
+/// beside them does not hide them.
+#[test]
+fn simulation_rejects_a_blob_call_without_blob_hashes_at_every_fork() {
+    for chain_config in chains_by_fork() {
+        let want = if chain_config.cancun_time.is_none() {
+            TxValidationError::Type3TxPreFork
+        } else {
+            TxValidationError::Type3TxZeroBlobs
+        };
+        for blob_fields in [
+            r#","blobVersionedHashes":[],"maxFeePerBlobGas":"0x1""#,
+            r#","blobVersionedHashes":[],"maxFeePerBlobGas":"0x0""#,
+            r#","blobVersionedHashes":[],"blobs":["0x00"]"#,
+            r#","maxFeePerBlobGas":"0x1""#,
+            r#","blobs":["0x00"]"#,
+        ] {
+            for authorization_list in ["", r#","authorizationList":[]"#] {
+                let call = call_with_json_fields(&format!("{blob_fields}{authorization_list}"));
+                assert_simulation_rejects(chain_config, call.clone(), want.clone());
+                let (mut db, header) = db_and_header(chain_config, None);
+                let err =
+                    LEVM::create_access_list(call, &header, &mut db, VMType::L1, &NativeCrypto)
+                        .expect_err("the call must be rejected");
+                assert_eq!(err, want.clone().into());
+            }
+        }
+    }
+}
+
+/// The priority fee of a call object is any `u64`, so it can be too large to add the base fee
+/// to. The price is then the fee cap, as for any sum above it.
+#[test]
+fn simulated_gas_price_is_the_fee_cap_when_the_fees_do_not_add_up_in_a_u64() {
+    const BASE_FEE: u64 = 1_000_000_000;
+    let price = |max_priority_fee_per_gas, max_fee_per_gas| {
+        let tx = GenericTransaction {
+            max_priority_fee_per_gas,
+            max_fee_per_gas,
+            ..Default::default()
+        };
+        calculate_gas_price_for_generic(&tx, BASE_FEE)
+    };
+    for cap in [1, BASE_FEE, u64::MAX] {
+        for tip in [u64::MAX, u64::MAX - BASE_FEE + 1] {
+            assert_eq!(price(Some(tip), Some(cap)), U256::from(cap), "{tip} {cap}");
+        }
+    }
+    assert_eq!(price(Some(u64::MAX), None), U256::zero());
+    // The largest priority fee whose sum still fits, and a small one.
+    assert_eq!(
+        price(Some(u64::MAX - BASE_FEE), Some(u64::MAX)),
+        U256::from(u64::MAX)
+    );
+    assert_eq!(price(Some(2), Some(u64::MAX)), U256::from(BASE_FEE + 2));
 }

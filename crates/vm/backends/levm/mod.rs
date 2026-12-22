@@ -14939,6 +14939,11 @@ impl MerkleizerSender {
 #[cfg(feature = "rayon")]
 type DrainPriorFn<'a> = &'a (dyn Fn(bool, &mut VmScratch, &dyn Fn() -> bool) + Sync);
 
+/// The most times [`LEVM::create_access_list`] runs a call while its access list grows. Each run
+/// is bounded by the call's gas limit, and most calls need two: one that builds the list and one
+/// that confirms it. A call that still accesses something new after this many runs gets an error.
+const MAX_ACCESS_LIST_RUNS: usize = 16;
+
 impl LEVM {
     /// Execute a block and return the execution result.
     ///
@@ -24253,25 +24258,43 @@ impl LEVM {
 
         adjust_disabled_base_fee(&mut env);
 
-        let converted_tx = generic_tx_to_transaction(&tx)?;
-        let mut vm = vm_from_generic(&converted_tx, env.clone(), db, vm_type, crypto, None)?;
+        // The answer leaves out the sender, the recipient and the precompiles without a storage
+        // key, so the request's own entries for them go before the first run: their intrinsic
+        // gas could fail a call that has just enough gas for the list it gets. The list of a
+        // VM that has not run is the request's, with those left out.
+        let requested_tx = generic_tx_to_transaction(&tx)?;
+        tx.access_list = vm_from_generic(&requested_tx, env.clone(), db, vm_type, crypto, None)?
+            .make_access_list();
 
-        vm.stateless_execute()?;
-
-        // Execute the tx again, now with the created access list.
-        tx.access_list = vm.make_access_list();
-        let converted_tx = generic_tx_to_transaction(&tx)?;
-        let mut vm = vm_from_generic(&converted_tx, env, db, vm_type, crypto, None)?;
-
-        let report = vm.stateless_execute()?;
-
-        Ok((
-            report.into(),
-            tx.access_list
-                .into_iter()
-                .map(|x| (x.address, x.storage_keys))
-                .collect(),
-        ))
+        // A call can branch on the gas left, which its access list changes, so the run with a
+        // list may access more than the run that built it. A run lists what it accessed on top
+        // of the list it was given, so the list only grows, and the answer is the list that a
+        // run adds nothing to, with the gas of that run.
+        for _ in 0..MAX_ACCESS_LIST_RUNS {
+            let converted_tx = generic_tx_to_transaction(&tx)?;
+            let mut vm = vm_from_generic(&converted_tx, env.clone(), db, vm_type, crypto, None)?;
+            // What a reverted call or a failed transaction accessed is listed too, and so are
+            // the coinbase and a precompile address that a state override made an ordinary
+            // account.
+            vm.keep_accesses_for_access_list();
+            let mut report = vm.stateless_execute()?;
+            let access_list = vm.make_access_list();
+            if access_list == tx.access_list {
+                // The answer's gas is what the transaction is charged, as in its receipt. From
+                // Amsterdam on, `gas_used` is what it adds to the block's gas instead, which
+                // refunds do not lower (EIP-7778).
+                report.gas_used = report.gas_spent;
+                return Ok((
+                    report.into(),
+                    access_list
+                        .into_iter()
+                        .map(|entry| (entry.address, entry.storage_keys))
+                        .collect(),
+                ));
+            }
+            tx.access_list = access_list;
+        }
+        Err(InternalError::msg("the access list did not settle within the maximum of runs").into())
     }
 
     pub fn prepare_block(
@@ -24554,9 +24577,13 @@ pub fn calculate_gas_price_for_generic(tx: &GenericTransaction, basefee: u64) ->
         // Legacy gas field was specified, use it
         tx.gas_price
     } else {
-        // Backfill the legacy gas price for EVM execution, (zero if max_fee_per_gas is zero)
+        // Backfill the legacy gas price for EVM execution, (zero if max_fee_per_gas is zero).
+        // The caller sets the priority fee and nothing bounds it. The cap is a `u64` too, so it
+        // is the price whenever the sum does not fit one, as it is when the sum saturates.
         min(
-            tx.max_priority_fee_per_gas.unwrap_or(0) + basefee,
+            tx.max_priority_fee_per_gas
+                .unwrap_or(0)
+                .saturating_add(basefee),
             tx.max_fee_per_gas.unwrap_or(0),
         )
         .into()
@@ -24580,10 +24607,38 @@ pub fn calculate_gas_price_for_tx(
     if let VMType::L2(fee_config) = vm_type
         && let Some(operator_fee_config) = &fee_config.operator_fee_config
     {
-        fee_per_gas += operator_fee_config.operator_fee_per_gas;
+        fee_per_gas = fee_per_gas.saturating_add(operator_fee_config.operator_fee_per_gas);
     }
 
-    Ok(min(max_priority_fee + fee_per_gas, max_fee_per_gas).into())
+    // The sender sets the priority fee and nothing bounds it. The cap is a `u64` too, so it is
+    // the price whenever the sum does not fit one, as it is when the sum saturates.
+    Ok(min(
+        max_priority_fee.saturating_add(fee_per_gas),
+        max_fee_per_gas,
+    )
+    .into())
+}
+
+/// Rejects a call that carries a blob fee cap or blobs and no blob hash: either makes it a blob
+/// transaction, which is invalid without a blob hash (EIP-4844). An empty list of blob hashes
+/// does not make it one, as clients send `blobVersionedHashes: []` with calls that have no blob.
+///
+/// It is checked on the call because execution does not always see these fields: a transaction
+/// with an authorization list has no blob fields, and the L2 does not validate the blobs of a
+/// call that pays with a fee token.
+pub fn validate_blob_hash_list(
+    tx: &GenericTransaction,
+    fork: Fork,
+) -> Result<(), TxValidationError> {
+    let is_blob_call = tx.max_fee_per_blob_gas.is_some() || !tx.blobs.is_empty();
+    if is_blob_call && tx.blob_versioned_hashes.is_empty() {
+        return Err(if fork < Fork::Cancun {
+            TxValidationError::Type3TxPreFork
+        } else {
+            TxValidationError::Type3TxZeroBlobs
+        });
+    }
+    Ok(())
 }
 
 /// When basefee tracking is disabled  (ie. env.disable_base_fee = true; env.disable_block_gas_limit = true;)
@@ -24636,6 +24691,7 @@ pub(crate) fn env_from_generic(
     {
         return Err(TxValidationError::Type2TxPreFork.into());
     }
+    validate_blob_hash_list(tx, config.fork)?;
     // The fields decide the type: blob hashes make the call a blob transaction, with a
     // zero cap when the caller sets none, as geth does.
     let max_fee_per_blob_gas = if tx.blob_versioned_hashes.is_empty() {
@@ -26273,6 +26329,52 @@ mod simulated_tx_encoding_tests {
                 data.len(),
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod transaction_gas_price_tests {
+    use super::*;
+    use ethrex_common::types::fee_config::OperatorFeeConfig;
+
+    fn price(max_priority_fee_per_gas: u64, max_fee_per_gas: u64, vm_type: VMType) -> U256 {
+        const BASE_FEE: u64 = 1;
+        let tx = Transaction::EIP1559Transaction(EIP1559Transaction {
+            max_priority_fee_per_gas,
+            max_fee_per_gas,
+            ..Default::default()
+        });
+        calculate_gas_price_for_tx(&tx, BASE_FEE, &vm_type).expect("the transaction has a fee cap")
+    }
+
+    /// A priority fee can be too large to add the base fee to in a `u64`. The price is then the
+    /// fee cap, as for any sum above it.
+    #[test]
+    fn the_price_is_the_fee_cap_when_the_fees_do_not_add_up_in_a_u64() {
+        assert_eq!(price(u64::MAX, u64::MAX, VMType::L1), U256::from(u64::MAX));
+        assert_eq!(price(u64::MAX, 10, VMType::L1), U256::from(10));
+        // The largest priority fee whose sum still fits, and a small one.
+        assert_eq!(
+            price(u64::MAX - 1, u64::MAX, VMType::L1),
+            U256::from(u64::MAX)
+        );
+        assert_eq!(price(2, u64::MAX, VMType::L1), U256::from(3));
+    }
+
+    /// The L2 adds its operator fee to the base fee, and that sum may not fit either.
+    #[test]
+    fn the_price_is_the_fee_cap_when_the_operator_fee_does_not_add_up_in_a_u64() {
+        let l2 = |operator_fee_per_gas| {
+            VMType::L2(FeeConfig {
+                operator_fee_config: Some(OperatorFeeConfig {
+                    operator_fee_vault: Address::zero(),
+                    operator_fee_per_gas,
+                }),
+                ..Default::default()
+            })
+        };
+        assert_eq!(price(2, 10, l2(u64::MAX)), U256::from(10));
+        assert_eq!(price(2, 10, l2(3)), U256::from(6));
     }
 }
 

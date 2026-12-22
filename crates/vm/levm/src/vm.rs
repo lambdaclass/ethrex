@@ -21,11 +21,12 @@ use crate::{
     },
     memory::{CallData, Memory, ReturnData},
     opcode_tracer::{LevmOpcodeTracer, OpcodeTracerCheckpoint},
-    opcodes::OpCodeFn,
+    opcodes::{OpCodeFn, Opcode},
     precompiles::{
         self, SIZE_PRECOMPILES_CANCUN, SIZE_PRECOMPILES_PRAGUE, SIZE_PRECOMPILES_PRE_CANCUN,
     },
     tracing::{CallTracerCheckpoint, LevmCallTracer},
+    utils::word_to_address,
     validation_observer::ValidationObserver,
 };
 use bytes::Bytes;
@@ -38,6 +39,7 @@ use ethrex_common::{
         block_access_list::{BlockAccessListCheckpoint, TxCheckpoint},
         fee_config::FeeConfig,
     },
+    utils::u256_to_h256,
 };
 use ethrex_crypto::Crypto;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -106,6 +108,16 @@ pub(crate) enum SubstateJournalEntry {
 }
 
 const _: () = assert!(size_of::<SubstateJournalEntry>() <= 64);
+
+/// What an execution accessed, for the access list built from it: every account and storage slot
+/// it named, though a revert made it cold again, it was warm from the start and so never entered
+/// the accessed set, or the opcode failed before the access. The next run may not revert or fail
+/// there.
+#[derive(Debug, Default)]
+pub(crate) struct KeptAccesses {
+    addresses: BTreeSet<Address>,
+    slots: BTreeSet<(Address, H256)>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct SubstateCheckpoint {
@@ -181,6 +193,10 @@ pub struct Substate {
     /// mutation/reuse so `reset_for_reuse` skips the redundant second clear pass on hot
     /// pooled transactions.
     pub(crate) clean_in_pool: bool,
+    /// The accesses kept while an access list is built from the execution (see
+    /// [`VM::keep_accesses_for_access_list`]). `None`, and never touched, on every other
+    /// execution. Neither the gas nor the block access list reads them.
+    kept_accesses: Option<Box<KeptAccesses>>,
 }
 
 const _: fn() = || {
@@ -223,6 +239,7 @@ impl Substate {
             logs: Vec::new(),
             keccak_scratch: std::sync::Mutex::new(Vec::new()),
             clean_in_pool: false,
+            kept_accesses: None,
         }
     }
 
@@ -252,6 +269,15 @@ impl Substate {
             }
             None => false,
         }
+    }
+
+    /// Whether `address` is the transaction's sender, or its recipient or the contract it
+    /// creates.
+    fn is_tx_sender_or_recipient(&self, address: &Address) -> bool {
+        matches!(
+            &self.warm_tx_addresses,
+            Some([sender, _, recipient]) if sender == address || recipient == address
+        )
     }
 
     /// Sets the sender and, from Shanghai on, the coinbase (EIP-3651) as warm for the whole
@@ -483,10 +509,30 @@ impl Substate {
         self.selfdestruct_set.contains(address)
     }
 
-    /// Build an access list from all accessed storage slots and initial access-list addresses.
+    /// Build an access list from every address and storage slot accessed in this substate.
+    /// The precompiles it leaves out are those of the fork's range: a `Substate` knows
+    /// neither the VM type nor a state override (see [`VM::make_access_list`]).
     pub fn make_access_list(&self) -> Vec<AccessListEntry> {
-        let mut entries = BTreeMap::<Address, BTreeSet<H256>>::new();
-        for &address in &self.initial_access_list_addresses {
+        self.access_list_with(BTreeMap::new(), |address| self.is_warm_precompile(address))
+    }
+
+    /// The access list of `entries`, storage slots warmed outside this substate, with every
+    /// address and slot it accessed: the initial access list, the accessed addresses, the
+    /// warm slots and, when kept, everything the execution named. The sender, the recipient or
+    /// created contract and the addresses `is_precompile` holds are left out unless they have
+    /// a storage key, and no other address is, though listing the coinbase, warm since
+    /// EIP-3651, saves no gas (execution-apis, `eth_createAccessList`). Sorted by address,
+    /// then key.
+    fn access_list_with(
+        &self,
+        mut entries: BTreeMap<Address, BTreeSet<H256>>,
+        is_precompile: impl Fn(&Address) -> bool,
+    ) -> Vec<AccessListEntry> {
+        for &address in self
+            .initial_access_list_addresses
+            .iter()
+            .chain(&self.accessed_addresses)
+        {
             entries.entry(address).or_default();
         }
         for (&(address, key), slot) in &self.accessed_storage_slots {
@@ -494,8 +540,20 @@ impl Substate {
                 entries.entry(address).or_default().insert(key);
             }
         }
+        if let Some(kept) = self.kept_accesses.as_deref() {
+            for &address in &kept.addresses {
+                entries.entry(address).or_default();
+            }
+            for &(address, key) in &kept.slots {
+                entries.entry(address).or_default().insert(key);
+            }
+        }
         entries
             .into_iter()
+            .filter(|(address, storage_keys)| {
+                !storage_keys.is_empty()
+                    || !(is_precompile(address) || self.is_tx_sender_or_recipient(address))
+            })
             .map(|(address, storage_keys)| AccessListEntry {
                 address,
                 storage_keys: storage_keys.into_iter().collect(),
@@ -585,6 +643,9 @@ impl Substate {
     /// Mark an address as accessed and return whether the address was cold.
     #[inline]
     pub fn add_accessed_address(&mut self, address: Address) -> bool {
+        if let Some(kept) = self.kept_accesses.as_deref_mut() {
+            kept.addresses.insert(address);
+        }
         if self.is_warm_precompile(&address) || self.is_inline_warm_address(&address) {
             return false;
         }
@@ -4347,6 +4408,11 @@ impl<'a> VM<'a> {
         // `stack.offset`, `gas_remaining`, and frame pointers in CPU registers across inline
         // opcodes and fused basic blocks, spilling only on slow-path handler calls or frame exits.
         match (self.opcode_tracer.active, self.validation_observer.active) {
+            // Only `run_dispatch` keeps what each opcode names for an access list, so the fast
+            // loops have no such step.
+            (false, false) if self.substate.kept_accesses.is_some() => {
+                self.run_dispatch::<false, false>()
+            }
             #[cfg(all(
                 feature = "nightly-tco",
                 not(feature = "perf_opcode_timings"),
@@ -5342,6 +5408,10 @@ impl<'a> VM<'a> {
                 self.check_validation_banned_opcode(opcode);
             }
 
+            if self.substate.kept_accesses.is_some() {
+                self.keep_opcode_access(opcode);
+            }
+
             // Struct-log pre-step capture (compiled out entirely when !TRACED).
             let gas_before_op = if TRACED {
                 self.trace_pre_step(opcode, pc_of_current_op)
@@ -5580,6 +5650,42 @@ impl<'a> VM<'a> {
                 self.env.config.fork,
             )?;
         self.validation_check_call_target(target, is_delegation_7702)
+    }
+
+    /// Keeps, for the access list built from this execution, the account or the storage slot
+    /// `opcode` names: the operand on top of the stack, or the second one for a call. Runs
+    /// before the opcode, so it holds what an opcode that then fails was about to access, out
+    /// of gas for a cold access included, with the opcodes and the operand counts that
+    /// go-ethereum's access-list tracer looks at.
+    #[cold]
+    #[inline(never)]
+    fn keep_opcode_access(&mut self, opcode: u8) {
+        let Some(kept) = self.substate.kept_accesses.as_deref_mut() else {
+            return;
+        };
+        let frame = &self.current_call_frame;
+        match Opcode::from(opcode) {
+            Opcode::SLOAD | Opcode::SSTORE => {
+                if let Ok(&[key]) = frame.stack.peek() {
+                    kept.slots.insert((frame.to, u256_to_h256(key)));
+                }
+            }
+            Opcode::BALANCE
+            | Opcode::EXTCODESIZE
+            | Opcode::EXTCODECOPY
+            | Opcode::EXTCODEHASH
+            | Opcode::SELFDESTRUCT => {
+                if let Ok(&[address]) = frame.stack.peek() {
+                    kept.addresses.insert(word_to_address(address));
+                }
+            }
+            Opcode::CALL | Opcode::CALLCODE | Opcode::DELEGATECALL | Opcode::STATICCALL => {
+                if let Ok(&[_, address, _, _, _]) = frame.stack.peek() {
+                    kept.addresses.insert(word_to_address(address));
+                }
+            }
+            _ => {}
+        }
     }
 
     /// Struct-log pre-step capture, split out of the interpreter loop and kept
@@ -6530,6 +6636,7 @@ impl Substate {
         {
             self.shrink_oversized_buffers();
         }
+        self.kept_accesses = None;
         self.clean_in_pool = true;
     }
 
@@ -6622,6 +6729,7 @@ impl Substate {
             debug_assert!(self.transient_storage.is_empty());
             debug_assert!(self.transient_journal.is_empty());
             debug_assert!(self.logs.is_empty());
+            debug_assert!(self.kept_accesses.is_none());
         }
         self.clean_in_pool = false;
         self.fork = env.config.fork;
@@ -6770,20 +6878,17 @@ impl<'a> VM<'a> {
         self.substate.has_access_list_slots && self.substate.is_slot_accessed(address, key)
     }
 
-    /// Builds an EIP-2930 access list combining `Substate` initial/fallback entries with all
-    /// storage slots warmed in unified [`crate::account::SlotEntry`] records for this tx.
+    /// Builds an EIP-2930 access list of every address and storage slot this tx accessed:
+    /// the `Substate` entries (see [`Substate::make_access_list`]) and the storage slots warmed
+    /// in unified [`crate::account::SlotEntry`] records. Accesses a revert undid, those to an
+    /// address warm from the start of the tx and those that failed are listed only after
+    /// [`Self::keep_accesses_for_access_list`]. A key-less address is left out when it is the
+    /// sender, the recipient or created contract, or one of this VM's precompiles, as
+    /// `address_is_precompile` holds them: for its VM type and fork, and with the state
+    /// override's relocations and removals. Before the tx runs, this is its own access list
+    /// with those left out.
     pub fn make_access_list(&self) -> Vec<AccessListEntry> {
         let mut entries = BTreeMap::<Address, BTreeSet<H256>>::new();
-        for &address in &self.substate.initial_access_list_addresses {
-            entries.entry(address).or_default();
-        }
-        if self.substate.has_access_list_slots {
-            for (&(address, key), slot) in &self.substate.accessed_storage_slots {
-                if slot.warm {
-                    entries.entry(address).or_default().insert(key);
-                }
-            }
-        }
         let tx_epoch = self.tx_epoch;
         for (&address, account) in &self.db.current_accounts_state {
             for (&key, entry) in &account.storage.entries {
@@ -6792,13 +6897,20 @@ impl<'a> VM<'a> {
                 }
             }
         }
-        entries
-            .into_iter()
-            .map(|(address, storage_keys)| AccessListEntry {
-                address,
-                storage_keys: storage_keys.into_iter().collect(),
-            })
-            .collect()
+        self.substate
+            .access_list_with(entries, |address| self.address_is_precompile(address))
+    }
+
+    /// Keeps, for [`Self::make_access_list`], every account and storage slot the execution
+    /// names, those the accessed set does not hold at its end included: a revert made them cold
+    /// again, inside the transaction or of all of it, they were warm from its start, or the
+    /// opcode failed before the access. An access list built from the execution needs them,
+    /// while no other execution does, so they are kept only from this call on, apart from the
+    /// warmth that gas depends on and from the block access list, by an execution that takes
+    /// the canonical dispatch loop.
+    pub fn keep_accesses_for_access_list(&mut self) {
+        self.substate.clean_in_pool = false;
+        self.substate.kept_accesses = Some(Box::default());
     }
 
     /// Returns true if an optional cooperative cancellation callback or atomic flag has fired.
@@ -7674,10 +7786,11 @@ mod tx_entry_warmth_and_call_frame_pool_tests {
     }
 
     /// `make_access_list` lists the transaction's access-list addresses and the addresses of
-    /// warm slots, as before: touching the coinbase adds nothing, and the sender appears only
-    /// because the access list names it.
+    /// warm slots, leaving out a key-less sender or recipient: the sender is left out even
+    /// though the access list names it, while the recipient stays for its slot. Touching the
+    /// coinbase adds nothing unless accesses are kept.
     #[test]
-    fn make_access_list_lists_only_access_list_addresses_and_warm_slots() -> Result<(), VMError> {
+    fn make_access_list_leaves_out_a_keyless_sender_and_recipient() -> Result<(), VMError> {
         let slot = H256::from_low_u64_be(7);
         let mut db = database();
         let tx = transaction(
@@ -7699,12 +7812,122 @@ mod tx_entry_warmth_and_call_frame_pool_tests {
         assert_eq!(
             vm.substate.make_access_list(),
             vec![
-                entry(ORIGIN, Vec::new()),
                 entry(RECIPIENT, vec![slot]),
                 entry(OTHER, Vec::new()),
                 entry(LISTED, vec![slot]),
             ]
         );
+        Ok(())
+    }
+
+    /// An address a reverted checkpoint accessed stays in the access list once accesses are
+    /// kept, and leaves it with the revert otherwise; returning the substate to the pool stops
+    /// keeping them.
+    #[test]
+    fn reverted_accesses_are_listed_only_when_kept() -> Result<(), VMError> {
+        let tx = call_to_recipient();
+        for keep in [false, true] {
+            let mut substate = Substate::initialize(&environment(Fork::Osaka), &tx)?;
+            if keep {
+                substate.kept_accesses = Some(Box::default());
+            }
+            substate.push_backup();
+            assert!(substate.add_accessed_address(addr(OTHER)));
+            substate.revert_backup();
+            assert!(!substate.is_address_accessed(&addr(OTHER)));
+            let expected = if keep {
+                vec![AccessListEntry {
+                    address: addr(OTHER),
+                    storage_keys: Vec::new(),
+                }]
+            } else {
+                Vec::new()
+            };
+            assert_eq!(substate.make_access_list(), expected, "keep {keep}");
+            substate.clear_for_pool();
+            assert!(substate.kept_accesses.is_none());
+        }
+        Ok(())
+    }
+
+    /// `VM::make_access_list` leaves out a key-less precompile of the VM's own set, which
+    /// `Substate::is_warm_precompile` does not fully hold: `0x0101` is a precompile on L1 from
+    /// LStar, so it is left out there, and listed like any other account before LStar or on
+    /// L2.
+    #[test]
+    fn vm_make_access_list_leaves_out_the_vms_own_keyless_precompiles() -> Result<(), VMError> {
+        let execute = Address::from_low_u64_be(0x0101);
+        let tx = call_to_recipient();
+        for (fork, vm_type, listed) in [
+            (Fork::Osaka, VMType::L1, true),
+            (Fork::LStar, VMType::L1, false),
+            (Fork::LStar, VMType::L2(Default::default()), true),
+        ] {
+            let mut db = database();
+            let mut vm = VM::new(
+                environment(fork),
+                &mut db,
+                &tx,
+                LevmCallTracer::disabled(),
+                vm_type,
+                ethrex_crypto::native_crypto(),
+                None,
+            )?;
+            vm.substate.add_accessed_address(execute);
+            let expected = if listed {
+                vec![AccessListEntry {
+                    address: execute,
+                    storage_keys: Vec::new(),
+                }]
+            } else {
+                Vec::new()
+            };
+            assert_eq!(vm.make_access_list(), expected, "{fork:?} {vm_type:?}");
+        }
+        Ok(())
+    }
+
+    /// The coinbase is listed when the execution accessed it, on every fork, though it is
+    /// warm from the start from Shanghai on (EIP-3651); not accessed, or also the sender or
+    /// the recipient, it is left out.
+    #[test]
+    fn make_access_list_lists_an_accessed_coinbase() -> Result<(), VMError> {
+        let tx = call_to_recipient();
+        for fork in [Fork::Paris, Fork::Shanghai, Fork::Osaka, Fork::Amsterdam] {
+            for (coinbase, accessed, listed) in [
+                (COINBASE, true, true),
+                (COINBASE, false, false),
+                (ORIGIN, true, false),
+                (RECIPIENT, true, false),
+            ] {
+                let mut env = environment(fork);
+                env.coinbase = addr(coinbase);
+                let mut substate = Substate::initialize(&env, &tx)?;
+                substate.warm_tx_recipient(addr(RECIPIENT));
+                substate.kept_accesses = Some(Box::default());
+                if accessed {
+                    let cold = substate.add_accessed_address(addr(coinbase));
+                    assert_eq!(
+                        cold,
+                        coinbase == COINBASE && fork < Fork::Shanghai,
+                        "{fork:?} {coinbase:#x}"
+                    );
+                }
+                let expected = if listed {
+                    vec![AccessListEntry {
+                        address: addr(coinbase),
+                        storage_keys: Vec::new(),
+                    }]
+                } else {
+                    Vec::new()
+                };
+                assert_eq!(
+                    substate.make_access_list(),
+                    expected,
+                    "{fork:?} {coinbase:#x} accessed {accessed}"
+                );
+            }
+        }
         Ok(())
     }
 
