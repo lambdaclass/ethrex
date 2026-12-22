@@ -4963,7 +4963,7 @@ mod tests {
     use crate::test_utils::default_context_with_storage;
     use ethrex_common::types::Block;
     use ethrex_common::{
-        H160, H256,
+        H160, H256, U256,
         types::{BlockHeader, ChainConfig, Genesis},
     };
     use ethrex_crypto::keccak::keccak_hash;
@@ -6039,7 +6039,7 @@ mod tests {
             shanghai_time: Some(0),
             cancun_time: Some(0),
             prague_time: Some(1718232101),
-            terminal_total_difficulty: Some(0),
+            terminal_total_difficulty: Some(U256::zero()),
             terminal_total_difficulty_passed: true,
             deposit_contract_address: H160::from_str("0x00000000219ab540356cbb839cbe05303d7705fa")
                 .unwrap(),
@@ -6054,7 +6054,7 @@ mod tests {
     async fn admin_nodeinfo_large_terminal_total_difficulty() {
         // Mainnet's terminal_total_difficulty: 58_750_000_000_000_000_000_000
         // This exceeds u64::MAX (~1.8e19) and triggers the bug with serde_json::to_value().
-        let mainnet_ttd: u128 = 58_750_000_000_000_000_000_000;
+        let mainnet_ttd = U256::from(58_750_000_000_000_000_000_000u128);
 
         let body = r#"{"jsonrpc":"2.0", "method":"admin_nodeInfo", "params":[], "id":1}"#;
         let request: RpcRequest = serde_json::from_str(body).unwrap();

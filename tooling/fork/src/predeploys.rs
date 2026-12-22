@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 use bytes::Bytes;
-use ethrex_common::{Address, types::ChainConfig};
+use ethrex_common::{Address, U256, types::ChainConfig};
 
 use crate::error::ForkError;
 
@@ -106,7 +106,7 @@ pub fn chain_config_for_hardfork(chain_id: u64, hardfork: &str) -> Result<ChainC
         arrow_glacier_block: Some(0),
         gray_glacier_block: Some(0),
         merge_netsplit_block: Some(0),
-        terminal_total_difficulty: Some(0),
+        terminal_total_difficulty: Some(U256::zero()),
         terminal_total_difficulty_passed: true,
         ..Default::default()
     };

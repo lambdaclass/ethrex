@@ -18566,7 +18566,7 @@ mod tests {
             arrow_glacier_block: Some(0),
             gray_glacier_block: Some(0),
             merge_netsplit_block: Some(0),
-            terminal_total_difficulty: Some(0),
+            terminal_total_difficulty: Some(U256::zero()),
             terminal_total_difficulty_passed: true,
             shanghai_time: Some(0),
             ..Default::default()

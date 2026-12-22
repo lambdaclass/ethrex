@@ -1,7 +1,7 @@
 use bytes::Bytes;
 use ethereum_types::{Bloom, H160, H256, U256};
 use rkyv::{
-    Archive, Archived, Deserialize, Serialize,
+    Archive, Archived, Deserialize, Place, Serialize,
     rancor::{Fallible, Source},
     ser::{Allocator, Writer},
     vec::{ArchivedVec, VecResolver},
@@ -39,6 +39,74 @@ pub struct U256Wrapper([u64; 4]);
 impl From<U256Wrapper> for U256 {
     fn from(value: U256Wrapper) -> Self {
         Self(value.0)
+    }
+}
+
+/// Archives an `Option<U256>` with the layout of an `Option<u128>`, for a field that was one
+/// when prover inputs a rollup store may still hold were written. `None` and a value up to
+/// `u128::MAX` have the same bytes under both types, so archives from before and after the
+/// change read the same way. A larger value, which an `Option<u128>` could not hold, is
+/// archived out of line under a tag of its own.
+pub struct OptionU256Wrapper;
+
+#[derive(Archive, Serialize)]
+pub enum OptionU256Layout {
+    None,
+    UpToU128Max(u128),
+    AboveU128Max(Box<[u64; 4]>),
+}
+
+const _: () = assert!(
+    size_of::<ArchivedOptionU256Layout>() == size_of::<Archived<Option<u128>>>()
+        && align_of::<ArchivedOptionU256Layout>() == align_of::<Archived<Option<u128>>>()
+);
+
+impl From<&Option<U256>> for OptionU256Layout {
+    fn from(value: &Option<U256>) -> Self {
+        match value {
+            None => Self::None,
+            Some(value) if *value <= U256::from(u128::MAX) => Self::UpToU128Max(value.low_u128()),
+            Some(value) => Self::AboveU128Max(Box::new(value.0)),
+        }
+    }
+}
+
+impl ArchiveWith<Option<U256>> for OptionU256Wrapper {
+    type Archived = ArchivedOptionU256Layout;
+    type Resolver = OptionU256LayoutResolver;
+
+    fn resolve_with(value: &Option<U256>, resolver: Self::Resolver, out: Place<Self::Archived>) {
+        OptionU256Layout::from(value).resolve(resolver, out);
+    }
+}
+
+impl<S> SerializeWith<Option<U256>, S> for OptionU256Wrapper
+where
+    S: Fallible + Writer + ?Sized,
+{
+    fn serialize_with(
+        value: &Option<U256>,
+        serializer: &mut S,
+    ) -> Result<Self::Resolver, S::Error> {
+        OptionU256Layout::from(value).serialize(serializer)
+    }
+}
+
+impl<D> DeserializeWith<ArchivedOptionU256Layout, Option<U256>, D> for OptionU256Wrapper
+where
+    D: Fallible + ?Sized,
+{
+    fn deserialize_with(
+        value: &ArchivedOptionU256Layout,
+        _: &mut D,
+    ) -> Result<Option<U256>, D::Error> {
+        Ok(match value {
+            ArchivedOptionU256Layout::None => None,
+            ArchivedOptionU256Layout::UpToU128Max(value) => Some(U256::from(value.to_native())),
+            ArchivedOptionU256Layout::AboveU128Max(words) => {
+                Some(U256(words.get().map(|word| word.to_native())))
+            }
+        })
     }
 }
 
@@ -221,5 +289,75 @@ where
             end = start + 32_usize;
         }
         Ok((address, access_list_keys))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rkyv::rancor::Error;
+
+    /// The two types a field can have around the change, between two other fields so that a
+    /// difference in size or alignment moves the one after it.
+    #[derive(Archive, Serialize)]
+    struct WithU128 {
+        before: u64,
+        value: Option<u128>,
+        after: bool,
+    }
+
+    #[derive(Archive, Serialize, Deserialize, Debug, PartialEq)]
+    struct WithU256 {
+        before: u64,
+        #[rkyv(with = OptionU256Wrapper)]
+        value: Option<U256>,
+        after: bool,
+    }
+
+    #[test]
+    fn option_u256_archives_as_an_option_u128_up_to_u128_max() {
+        for value in [
+            None,
+            Some(0),
+            Some(1),
+            Some(u128::from(u64::MAX) + 1),
+            Some(58_750_000_000_000_000_000_000),
+            Some(u128::MAX),
+        ] {
+            let old = rkyv::to_bytes::<Error>(&WithU128 {
+                before: 7,
+                value,
+                after: true,
+            })
+            .unwrap();
+            let current = WithU256 {
+                before: 7,
+                value: value.map(U256::from),
+                after: true,
+            };
+            assert_eq!(
+                rkyv::to_bytes::<Error>(&current).unwrap().as_slice(),
+                old.as_slice(),
+                "{value:?}"
+            );
+            assert_eq!(rkyv::from_bytes::<WithU256, Error>(&old).unwrap(), current);
+        }
+    }
+
+    #[test]
+    fn option_u256_above_u128_max_survives_its_archive() {
+        for value in [
+            U256::from(u128::MAX) + 1,
+            U256::MAX - U256::from(1023),
+            U256::MAX,
+        ] {
+            let config = WithU256 {
+                before: 7,
+                value: Some(value),
+                after: true,
+            };
+            let bytes = rkyv::to_bytes::<Error>(&config).unwrap();
+            assert_eq!(rkyv::from_bytes::<WithU256, Error>(&bytes).unwrap(), config);
+        }
     }
 }

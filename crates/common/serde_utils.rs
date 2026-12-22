@@ -180,6 +180,59 @@ pub mod u256 {
             }
         }
     }
+
+    /// Reads an `Option<U256>` from the two forms genesis files use, each exactly: a hex
+    /// string, with or without its `0x` prefix, or a JSON number of decimal digits. Only
+    /// `null` reads as `None`. Anything else is an error: a number with a sign, a fraction
+    /// or an exponent, a value of `2^256` or more, an empty string, a boolean, an array or
+    /// an object. Writes a `0x`-hex string.
+    ///
+    /// The number is read from its JSON text, since serde_json holds one above `u64::MAX`
+    /// as an `f64`. That text comes from serde_json's own deserializers only.
+    pub mod hex_str_or_number_opt {
+        use serde::Serialize;
+        use serde_json::value::RawValue;
+
+        use super::*;
+
+        pub fn serialize<S>(value: &Option<U256>, serializer: S) -> Result<S::Ok, S::Error>
+        where
+            S: Serializer,
+        {
+            Option::<String>::serialize(&value.map(|v| format!("{v:#x}")), serializer)
+        }
+
+        pub fn deserialize<'de, D>(d: D) -> Result<Option<U256>, D::Error>
+        where
+            D: Deserializer<'de>,
+        {
+            Option::<Box<RawValue>>::deserialize(d)?
+                .map(|json| {
+                    parse(json.get()).ok_or_else(|| {
+                        D::Error::custom(
+                            "a u256 value must be null, a hex string or a number of decimal digits, below 2^256",
+                        )
+                    })
+                })
+                .transpose()
+        }
+
+        fn parse(json: &str) -> Option<U256> {
+            if json.starts_with('"') {
+                let text: String = serde_json::from_str(json).ok()?;
+                let digits = text.strip_prefix("0x").unwrap_or(&text);
+                // Checked here because `from_str_radix` takes a `0x` prefix of its own,
+                // so it would read a repeated one.
+                if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return None;
+                }
+                return U256::from_str_radix(digits, 16).ok();
+            }
+            // `from_dec_str` takes decimal digits only, which refuses a sign, a fraction, an
+            // exponent and every other JSON value.
+            U256::from_dec_str(json).ok()
+        }
+    }
 }
 
 pub mod u32 {
@@ -565,60 +618,6 @@ pub mod u128 {
             S: Serializer,
         {
             serializer.serialize_str(&format!("{value:#x}"))
-        }
-    }
-
-    /// Deserializes an `Option<u128>` from either a `0x`-hex string or a bare
-    /// JSON number, for geth/reth genesis compatibility.
-    ///
-    /// **Precision**: bare numbers above `u64::MAX` are read through an `f64`
-    /// cast, losing ~3 decimal digits. Acceptable for sentinel-only fields like
-    /// `terminalTotalDifficulty`; if you need bit-exact `u128` here, add a new
-    /// deserializer rather than reusing this one.
-    pub mod hex_str_opt {
-        use serde::Serialize;
-
-        use super::*;
-
-        pub fn serialize<S>(value: &Option<u128>, serializer: S) -> Result<S::Ok, S::Error>
-        where
-            S: Serializer,
-        {
-            Option::<String>::serialize(&value.map(|v| format!("{v:#x}")), serializer)
-        }
-
-        pub fn deserialize<'de, D>(d: D) -> Result<Option<u128>, D::Error>
-        where
-            D: Deserializer<'de>,
-        {
-            let value: Option<serde_json::Value> = Option::deserialize(d)?;
-            match value {
-                Some(serde_json::Value::Number(n)) => {
-                    // Values above u64::MAX (e.g. mainnet's TTD) are stored by
-                    // serde_json as f64, so `n.to_string()` can be "5.875e22",
-                    // which won't parse as u128. Read the integer directly and
-                    // fall back to f64 for the out-of-u64-range case (TTD is only
-                    // used as a post-merge sentinel, so f64 imprecision is moot).
-                    let v = if let Some(u) = n.as_u64() {
-                        u as u128
-                    } else if let Some(f) = n.as_f64().filter(|f| f.is_finite() && *f >= 0.0) {
-                        // `f as u128` saturates negatives to 0, which would mean
-                        // "PoS active" for TTD; reject them above instead.
-                        f as u128
-                    } else {
-                        return Err(D::Error::custom(format!(
-                            "u128 value must be a finite, non-negative number; got {n}"
-                        )));
-                    };
-                    Ok(Some(v))
-                }
-                Some(serde_json::Value::String(s)) if !s.is_empty() => {
-                    u128::from_str_radix(s.trim_start_matches("0x"), 16)
-                        .map_err(|_| D::Error::custom("Failed to deserialize u128 value"))
-                        .map(Some)
-                }
-                _ => Ok(None),
-            }
         }
     }
 }
