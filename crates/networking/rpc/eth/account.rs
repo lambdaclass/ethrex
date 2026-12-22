@@ -494,6 +494,46 @@ pub(crate) fn proof_storage_key_count(req: &crate::utils::RpcRequest) -> usize {
         .map_or(0, |keys| keys.len())
 }
 
+/// Reads the storage keys of an `eth_getProof` request. The cap of
+/// [`MAX_PROOF_STORAGE_KEYS`] is applied while the list is read: a list that goes past
+/// it is refused at the first element over the cap, which is skipped without being
+/// allocated, so an oversized request never has all its keys held in memory.
+fn read_storage_keys(raw: &RawValue) -> Result<Vec<String>, serde_json::Error> {
+    struct StorageKeys;
+
+    impl<'de> serde::de::Visitor<'de> for StorageKeys {
+        type Value = Vec<String>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+            formatter.write_str("an array of storage keys")
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> Result<Vec<String>, A::Error>
+        where
+            A: serde::de::SeqAccess<'de>,
+        {
+            let mut keys = Vec::new();
+            while keys.len() < MAX_PROOF_STORAGE_KEYS {
+                match seq.next_element()? {
+                    Some(key) => keys.push(key),
+                    None => return Ok(keys),
+                }
+            }
+            match seq.next_element::<serde::de::IgnoredAny>()? {
+                Some(_) => Err(serde::de::Error::custom(format_args!(
+                    "too many storage keys (max {MAX_PROOF_STORAGE_KEYS})"
+                ))),
+                None => Ok(keys),
+            }
+        }
+    }
+
+    let mut deserializer = serde_json::Deserializer::from_str(raw.get());
+    let keys = serde::Deserializer::deserialize_seq(&mut deserializer, StorageKeys)?;
+    deserializer.end()?;
+    Ok(keys)
+}
+
 impl RpcHandler for GetProofRequest {
     fn parse(params: &Option<Vec<Box<RawValue>>>) -> Result<Self, RpcErr> {
         let params = params
@@ -503,13 +543,10 @@ impl RpcHandler for GetProofRequest {
         if params.len() != 2 && params.len() != 3 {
             return Err(RpcErr::BadParams("Expected 2 or 3 params".to_owned()));
         };
-        let raw_keys: Vec<String> = serde_json::from_str(params[1].get())
+        // execution-apis: a request over the client's key limit gets -32602, like any
+        // other key list that does not parse.
+        let raw_keys = read_storage_keys(&params[1])
             .map_err(|error| RpcErr::InvalidParams(format!("invalid storage keys: {error}")))?;
-        if raw_keys.len() > MAX_PROOF_STORAGE_KEYS {
-            return Err(RpcErr::LimitExceeded(format!(
-                "too many storage keys (max {MAX_PROOF_STORAGE_KEYS})"
-            )));
-        }
         let (storage_keys, storage_key_echoes) = raw_keys
             .iter()
             .map(|key| parse_storage_key(key))
@@ -1119,7 +1156,20 @@ mod tests {
         let keys = vec!["0x"; MAX_PROOF_STORAGE_KEYS + 1];
         assert!(matches!(
             GetProofRequest::parse(&proof_params(json!(keys))),
-            Err(RpcErr::LimitExceeded(ref msg)) if msg.contains("too many storage keys")
+            Err(RpcErr::InvalidParams(ref msg)) if msg.contains("too many storage keys")
+        ));
+    }
+
+    /// The cap is applied while the keys are read: a list that reaches it and goes on is
+    /// refused at the next element, whatever that element is. A length check made after
+    /// reading every key would answer this list's non-string element with "invalid type".
+    #[test]
+    fn get_proof_parse_refuses_keys_past_the_cap_while_reading_them() {
+        let mut keys = vec![json!("0x"); MAX_PROOF_STORAGE_KEYS];
+        keys.push(json!(1));
+        assert!(matches!(
+            GetProofRequest::parse(&proof_params(json!(keys))),
+            Err(RpcErr::InvalidParams(ref msg)) if msg.contains("too many storage keys")
         ));
     }
 
