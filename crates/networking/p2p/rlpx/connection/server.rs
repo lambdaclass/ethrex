@@ -2161,6 +2161,27 @@ fn tracked_hashes(
         .collect()
 }
 
+/// EIP-8141 §Peer Handling: disconnects a peer that sent a frame transaction without tree
+/// hashes, one whose fee field is 2**128 or more, and returns the error its message ends
+/// with. The transaction has no payload hash to track it by and proves the peer invalid
+/// whatever this node's own state is, so a message holding one is refused whole ahead of
+/// everything that depends on that state: while the node is syncing, under admission
+/// backpressure, before the peer counts as one that supplies transactions, and before the
+/// request it answers is removed, which teardown then clears and retries on an alternate
+/// announcer.
+async fn disconnect_unhashable_frame_tx(
+    state: &mut Established,
+    error: FrameHashError,
+) -> PeerConnectionError {
+    debug!(
+        peer=%state.node,
+        reason=%error,
+        "Disconnecting peer: invalid frame transaction",
+    );
+    send_disconnect_message(state, Some(DisconnectReason::SubprotocolError)).await;
+    PeerConnectionError::DisconnectSent(DisconnectReason::SubprotocolError)
+}
+
 /// The payload hashes of `received`, transactions a peer sent unsolicited, that the pool did
 /// not admit: the broadcaster forgets them for that peer. A pooled EIP-8141 frame transaction
 /// admits only its own payload hash, never that of another variant sharing its transaction
@@ -2416,6 +2437,14 @@ async fn handle_incoming_message(
         }
         Message::Transactions(txs) if peer_supports_eth => {
             // https://github.com/ethereum/devp2p/blob/master/caps/eth.md#transactions-0x02
+            // Before the returns below, for a node that is syncing or out of admission room.
+            if let Err(error) = txs
+                .transactions
+                .iter()
+                .try_for_each(ethrex_common::types::Transaction::check_hashable)
+            {
+                return Err(disconnect_unhashable_frame_tx(state, error).await);
+            }
             if !txs.transactions.is_empty() {
                 state.received_txs_from_peer = true;
             }
@@ -2445,24 +2474,13 @@ async fn handle_incoming_message(
                     }
                 };
 
-                // EIP-8141 §Peer Handling: a frame transaction without tree hashes, whose fee
-                // field is 2**128 or more, has no payload hash to track it by and proves the
-                // peer that sent it invalid. The batch is refused before the broadcaster marks
-                // any of it as known to the peer and before any of it reaches the pool.
+                // The hashing, unlike the check above that every transaction has a hash, is
+                // work the reservation bounds.
                 let tx_hashes = match tracked_hashes(&txs.transactions) {
                     Ok(tx_hashes) => tx_hashes,
                     Err(error) => {
                         drop(reservation);
-                        debug!(
-                            peer=%state.node,
-                            reason=%error,
-                            "Disconnecting peer: invalid frame transaction",
-                        );
-                        send_disconnect_message(state, Some(DisconnectReason::SubprotocolError))
-                            .await;
-                        return Err(PeerConnectionError::DisconnectSent(
-                            DisconnectReason::SubprotocolError,
-                        ));
+                        return Err(disconnect_unhashable_frame_tx(state, error).await);
                     }
                 };
 
@@ -2866,6 +2884,14 @@ async fn handle_incoming_message(
             state.txs_sent_to_peer += batch_size;
         }
         Message::PooledTransactions(msg) if peer_supports_eth => {
+            // Before the request this answers is removed: teardown clears and retries it.
+            if let Err(error) = msg
+                .pooled_transactions
+                .iter()
+                .try_for_each(P2PTransaction::check_hashable)
+            {
+                return Err(disconnect_unhashable_frame_tx(state, error).await);
+            }
             if !msg.pooled_transactions.is_empty() {
                 state.received_txs_from_peer = true;
             }
@@ -3014,6 +3040,14 @@ async fn handle_incoming_message(
         // eth/72 (EIP-8070): PooledTransactions72 handler.
         // Blob txs arrive with elided blobs — do NOT trigger the missing-blob disconnect.
         Message::PooledTransactions72(msg) if peer_supports_eth => {
+            // Before the request this answers is removed: teardown clears and retries it.
+            if let Err(error) = msg
+                .pooled_transactions
+                .iter()
+                .try_for_each(P2PTransaction::check_hashable)
+            {
+                return Err(disconnect_unhashable_frame_tx(state, error).await);
+            }
             if !msg.pooled_transactions.is_empty() {
                 state.received_txs_from_peer = true;
             }
@@ -7252,10 +7286,97 @@ mod tx_announcement_tests {
         }
     }
 
+    /// A node that is syncing drops the transactions it is sent, and one under admission
+    /// backpressure drops them unread, but a frame transaction without tree hashes proves
+    /// its peer invalid whatever the node's state: the peer is disconnected in both, in
+    /// every message that delivers transactions, and never counts as one that supplies
+    /// them. The same message without it is dropped as before and keeps the peer.
+    #[tokio::test]
+    async fn an_unhashable_frame_transaction_disconnects_its_peer_while_syncing_or_overloaded() {
+        use crate::rlpx::eth::transactions::{Transactions, frame_tx_variant};
+        use crate::rlpx::tx_admission::TxAdmissionConfig;
+        let secret = SecretKey::from_slice(&[0x54; 32]).expect("a key");
+        let approve = Bytes::from(vec![0x60, 0x03, 0x60, 0x00, 0x60, 0x00, 0xAA, 0x00]);
+        let alloc = [(account_of(&secret), U256::MAX, approve, 0)];
+        let valid = signed_frame_tx(&secret, |_| {});
+        let mut unhashable = frame_tx_variant(account_of(&secret), &[0; 65]);
+        unhashable.max_priority_fee_per_gas = U256::from(u128::MAX) + 1;
+
+        for syncing in [true, false] {
+            for (eth_version, pooled_answer) in [(68, false), (72, false), (68, true), (72, true)] {
+                for refused in [true, false] {
+                    let (mut state, mut outbound) =
+                        hegota_session_with(eth_version, 0, 0, &alloc).await;
+                    let _held_queue = if syncing {
+                        state.blockchain.set_not_synced();
+                        None
+                    } else {
+                        // Room for one batch, which is taken.
+                        state.tx_admission_limiter = TxAdmissionLimiter::new(TxAdmissionConfig {
+                            active_permits: 1,
+                            max_pending_batches: 1,
+                            max_detached_batches: 1,
+                            max_pending_bytes: 1024 * 1024,
+                            max_detached_bytes: 1024 * 1024,
+                            max_detached_batches_per_peer: 1,
+                            max_detached_bytes_per_peer: 1024 * 1024,
+                        });
+                        Some(
+                            state
+                                .tx_admission_limiter
+                                .try_reserve_pooled(128)
+                                .expect("the only slot"),
+                        )
+                    };
+                    let mut txs = vec![valid.clone()];
+                    if refused {
+                        txs.push(unhashable.clone());
+                    }
+                    let message = if pooled_answer {
+                        let txs = txs.into_iter().map(P2PTransaction::FrameTransaction);
+                        answer(eth_version, 7, txs.collect())
+                    } else {
+                        let txs = txs
+                            .into_iter()
+                            .map(ethrex_common::types::Transaction::FrameTransaction);
+                        Message::Transactions(Transactions::new(txs.collect()))
+                    };
+                    let result = handle_incoming_message(&mut state, message).await;
+                    let mut disconnected = false;
+                    while let Ok(item) = outbound.try_recv() {
+                        disconnected |= matches!(item.message, Message::Disconnect(_));
+                    }
+                    let what = format!(
+                        "eth/{eth_version}, syncing {syncing}, pooled answer {pooled_answer}, \
+                         refused {refused}"
+                    );
+                    if refused {
+                        assert!(
+                            matches!(
+                                result,
+                                Err(PeerConnectionError::DisconnectSent(
+                                    DisconnectReason::SubprotocolError
+                                ))
+                            ),
+                            "{what}: {result:?}"
+                        );
+                    } else {
+                        assert!(result.is_ok(), "{what}: {result:?}");
+                    }
+                    assert_eq!(disconnected, refused, "{what}");
+                    assert_eq!(state.received_txs_from_peer, !refused, "{what}");
+                    assert_eq!(state.blockchain.mempool.status().unwrap(), 0, "{what}");
+                }
+            }
+        }
+    }
+
     /// A peer that announces a frame transaction without tree hashes by the Keccak-256
-    /// hash of its encoding, and answers the request with it, is disconnected while its
-    /// answer is validated: the answer is never matched to the request, so it settles no
-    /// delivery accounting, and nothing is pooled.
+    /// hash of its encoding, and answers the request with it, is disconnected before its
+    /// answer is matched to the request: it settles no delivery accounting, nothing is
+    /// pooled, and the request stays outstanding with its hash in flight, which another
+    /// announcer of the hash can only stand by for. The connection's teardown is what
+    /// clears the request and turns to that announcer.
     #[tokio::test]
     async fn an_unhashable_frame_transaction_answers_no_request() {
         use crate::rlpx::eth::transactions::frame_tx_variant;
@@ -7297,6 +7418,26 @@ mod tx_announcement_tests {
                 "eth/{eth_version}: the announcement was requested"
             );
             let (id, _) = requests[0];
+            let outstanding = |state: &Established| {
+                if eth_version >= 72 {
+                    state.requested_pooled_txs_72.contains_key(&id)
+                } else {
+                    state.requested_pooled_txs.contains_key(&id)
+                }
+            };
+            // The hashes a new announcer of the transaction gets to request.
+            let announced_by = |state: &Established, peer: u64| {
+                state
+                    .blockchain
+                    .mempool
+                    .reserve_unknown_hashes(
+                        &[encoding_hash],
+                        &types,
+                        &sizes,
+                        H256::from_low_u64_be(peer),
+                    )
+                    .unwrap()
+            };
             state.short_tx_answer_strikes = 2;
             let result = handle_incoming_message(
                 &mut state,
@@ -7320,10 +7461,42 @@ mod tx_announcement_tests {
                 state.short_tx_answer_strikes, 2,
                 "eth/{eth_version}: the answer settled delivery accounting"
             );
+            assert!(
+                !state.received_txs_from_peer,
+                "eth/{eth_version}: the peer counts as one that supplies transactions"
+            );
             assert_eq!(
                 state.blockchain.mempool.status().unwrap(),
                 0,
                 "eth/{eth_version}"
+            );
+            assert!(
+                outstanding(&state),
+                "eth/{eth_version}: the answer removed the request"
+            );
+            assert!(
+                announced_by(&state, 0xa1).is_empty(),
+                "eth/{eth_version}: the answer cleared the hash in flight"
+            );
+
+            state.teardown().await;
+            assert!(
+                !outstanding(&state),
+                "eth/{eth_version}: teardown kept the request"
+            );
+            assert!(
+                state
+                    .blockchain
+                    .mempool
+                    .pop_alternate(encoding_hash)
+                    .unwrap()
+                    .is_none(),
+                "eth/{eth_version}: teardown did not turn to the other announcer"
+            );
+            assert_eq!(
+                announced_by(&state, 0xa2),
+                [encoding_hash],
+                "eth/{eth_version}: teardown left the hash in flight"
             );
         }
     }
