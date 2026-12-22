@@ -1,0 +1,20 @@
+Invariant: BDY-001
+Test: mempool::an_undecodable_body_proves_the_block_that_commits_to_it_invalid
+Profiles: tco
+Expect: BDY-001
+Mutation: A body with a transaction that does not decode fails the whole message, as if its sender were at fault.
+
+diff --git a/crates/networking/p2p/rlpx/eth/blocks.rs b/crates/networking/p2p/rlpx/eth/blocks.rs
+--- a/crates/networking/p2p/rlpx/eth/blocks.rs
++++ b/crates/networking/p2p/rlpx/eth/blocks.rs
+@@ -478,9 +478,7 @@
+     fn decode_unfinished(rlp: &[u8]) -> Result<(Self, &[u8]), RLPDecodeError> {
+         match BlockBody::decode_unfinished(rlp) {
+             Ok((body, rest)) => Ok((Self::Valid(body), rest)),
+-            Err(error) => UndecodableBlockBody::decode_unfinished(rlp)
+-                .map(|(body, rest)| (Self::UndecodableTransactions(body), rest))
+-                .map_err(|_| error),
++            Err(error) => Err(error),
+         }
+     }
+ }

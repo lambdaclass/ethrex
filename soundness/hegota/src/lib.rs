@@ -784,9 +784,14 @@ pub mod mempool {
         mempool::{Mempool, StorageDependency},
     };
     use ethrex_common::types::{ChainConfig, Genesis, GenesisAccount, MempoolTransaction};
-    /// What a peer sends: a `Transactions` message is snappy-compressed RLP.
+    /// What a peer sends: a `Transactions` or `BlockBodies` message is snappy-compressed RLP.
     pub use ethrex_p2p::rlpx::{
-        eth::transactions::Transactions, message::RLPxMessage, utils::snappy_compress,
+        eth::{
+            blocks::{BlockBodies, DecodedBlockBody},
+            transactions::Transactions,
+        },
+        message::RLPxMessage,
+        utils::snappy_compress,
     };
     use ethrex_storage::{EngineType, Store};
     use std::collections::BTreeMap;

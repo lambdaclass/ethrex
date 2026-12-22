@@ -1,0 +1,24 @@
+Invariant: BDY-002
+Test: mempool::a_peer_cannot_make_a_valid_blocks_body_prove_it_invalid
+Profiles: tco
+Expect: BDY-002
+Mutation: A body is undecodable as soon as an item of its transaction list is, whether or not the bytes a header commits to decode.
+
+diff --git a/crates/networking/p2p/rlpx/eth/blocks.rs b/crates/networking/p2p/rlpx/eth/blocks.rs
+--- a/crates/networking/p2p/rlpx/eth/blocks.rs
++++ b/crates/networking/p2p/rlpx/eth/blocks.rs
+@@ -537,12 +537,10 @@
+         let (true, transactions, _) = decode_rlp_item(transactions)? else {
+             return Err(RLPDecodeError::UnexpectedString);
+         };
+-        let Some(error) = trie_values(transactions)?
++        let error = trie_values(transactions)?
+             .into_iter()
+             .find_map(|value| Transaction::decode_canonical(value).err())
+-        else {
+-            return Err(RLPDecodeError::MalformedData);
+-        };
++            .unwrap_or(RLPDecodeError::MalformedData);
+         let (ommers, decoder) = decoder.decode_field("ommers")?;
+         let (withdrawals, decoder) = decoder.decode_optional_field();
+         let rest = decoder.finish()?;

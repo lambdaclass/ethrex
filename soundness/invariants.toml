@@ -806,6 +806,26 @@ mutation = "planted/hegota/BAL-002.patch"
 diagnostic = "BAL-002"
 
 [[invariant]]
+id = "BDY-001"
+spec = "EIP-8141 §Constraints; devp2p eth §BlockBodies"
+statement = "A served block body with a transaction that does not decode is kept, and proves invalid the block of the header that commits to it, and no other."
+package = "ethrex-soundness-hegota"
+test = "mempool::an_undecodable_body_proves_the_block_that_commits_to_it_invalid"
+profiles = ["tco"]
+mutation = "planted/hegota/BDY-001.patch"
+diagnostic = "BDY-001"
+
+[[invariant]]
+id = "BDY-002"
+spec = "EIP-2718; devp2p eth §BlockBodies"
+statement = "A peer cannot make a valid block's body prove the block invalid: a legacy transaction wrapped in a byte string keeps its trie value, so it makes the message malformed, not the block."
+package = "ethrex-soundness-hegota"
+test = "mempool::a_peer_cannot_make_a_valid_blocks_body_prove_it_invalid"
+profiles = ["tco"]
+mutation = "planted/hegota/BDY-002.patch"
+diagnostic = "BDY-002"
+
+[[invariant]]
 id = "EXT-001"
 spec = "EIP-8163"
 statement = "EXTENSION (0xae) halts exactly as INVALID does and hides no JUMPDEST."
