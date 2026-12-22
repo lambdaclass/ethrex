@@ -2401,6 +2401,7 @@ mod tests {
             ethrex_common::types::InvalidBlockBodyError::WithdrawalsRootNotMatch,
             ethrex_common::types::InvalidBlockBodyError::TransactionsRootNotMatch,
             ethrex_common::types::InvalidBlockBodyError::OmmersIsNotEmpty,
+            ethrex_common::types::InvalidBlockBodyError::OmmersHashNotMatch,
         ] {
             let mapped = map_chain_error_for_fcu(
                 ChainError::InvalidBlock(InvalidBlockError::InvalidBody(body_err)),

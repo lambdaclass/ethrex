@@ -4512,7 +4512,7 @@ async fn retry_on_alternates(
 }
 
 #[cfg(test)]
-mod tx_announcement_tests {
+pub(crate) mod tx_announcement_tests {
     use super::*;
     use crate::{peer_table::PeerTableServer, rlpx::eth::transactions::PooledTransactions};
     use bytes::Bytes;
@@ -4529,7 +4529,7 @@ mod tx_announcement_tests {
 
     /// An established, synced session with a peer speaking `eth_version`, and the receiving end
     /// of its outbound queue, to see what the handler sends back.
-    fn session(eth_version: u8) -> (Established, mpsc::Receiver<OutboundItem>) {
+    pub(crate) fn session(eth_version: u8) -> (Established, mpsc::Receiver<OutboundItem>) {
         let store = Store::new("memory", EngineType::InMemory).expect("in-memory store");
         let blockchain = Arc::new(Blockchain::default_with_store(store.clone()));
         blockchain.set_synced();
@@ -5570,7 +5570,7 @@ mod tx_announcement_tests {
         conn.awaited_responses
             .lock()
             .expect("lock awaited")
-            .insert(4242);
+            .insert(4242, 0);
         let extra = Arc::new(Arc::clone(&sem).try_acquire_many_owned(2).expect("acquire"));
         conn.awaited_responses
             .lock()

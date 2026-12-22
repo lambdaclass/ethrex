@@ -637,7 +637,9 @@ async fn backfill_step(
     // Receipts are requested first because they are the likelier of the two to come
     // back short or not at all (they are far larger on the wire and fewer peers
     // retain them), and whatever the other request returned would be discarded and
-    // re-fetched next round.
+    // re-fetched next round. Only a block whose receipts a peer splits across responses
+    // needs its body before them, and the receipts request gets that body by itself: its
+    // partial lists are checked against the block's transactions, as EIP-7975 asks.
     let receipts_opt = tokio::select! {
         biased;
         _ = cancel_token.cancelled() => return Ok(BackfillProgress::Waiting),

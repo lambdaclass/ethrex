@@ -13,7 +13,8 @@ use super::eth::cells::{Cells, GetCells};
 use super::eth::eth72::status::StatusMessage72;
 use super::eth::eth72::transactions::{NewPooledTransactionHashes72, PooledTransactions72};
 use super::eth::receipts::{
-    GetReceipts68, GetReceipts69, GetReceipts70, Receipts68, Receipts69, Receipts70,
+    GetReceipts68, GetReceipts69, GetReceipts70, MAX_RECEIPTS_BLOCK_LISTS, Receipts68, Receipts69,
+    Receipts70,
 };
 use super::eth::status::{StatusMessage68, StatusMessage69, StatusMessage70, StatusMessage71};
 use super::eth::transactions::{
@@ -259,12 +260,30 @@ impl Message {
             }
         }
     }
-    #[allow(clippy::arithmetic_side_effects)]
     pub fn decode(
         msg_id: u8,
         data: &[u8],
         eth_version: EthCapVersion,
         snap_version: Option<SnapCapVersion>,
+    ) -> Result<Message, RLPDecodeError> {
+        Self::decode_with_max_receipts_lists(
+            msg_id,
+            data,
+            eth_version,
+            snap_version,
+            MAX_RECEIPTS_BLOCK_LISTS,
+        )
+    }
+
+    /// [`Self::decode`], refusing an eth/70 `Receipts` message with more than
+    /// `max_receipts_lists` block lists before any of them is decoded.
+    #[allow(clippy::arithmetic_side_effects)]
+    pub(crate) fn decode_with_max_receipts_lists(
+        msg_id: u8,
+        data: &[u8],
+        eth_version: EthCapVersion,
+        snap_version: Option<SnapCapVersion>,
+        max_receipts_lists: usize,
     ) -> Result<Message, RLPDecodeError> {
         if msg_id < eth_version.eth_capability_offset() {
             match msg_id {
@@ -353,7 +372,10 @@ impl Message {
                         EthCapVersion::V70 | EthCapVersion::V71 | EthCapVersion::V72
                     ) =>
                 {
-                    Ok(Message::Receipts70(Receipts70::decode(data)?))
+                    Ok(Message::Receipts70(Receipts70::decode_with_max_lists(
+                        data,
+                        max_receipts_lists,
+                    )?))
                 }
                 BlockRangeUpdate::CODE => {
                     Ok(Message::BlockRangeUpdate(BlockRangeUpdate::decode(data)?))
@@ -496,6 +518,18 @@ impl Message {
             Message::GetBlockAccessLists(message) => Some(message.id),
             Message::Snap2GetBlockAccessLists(message) => Some(message.id),
             _ => None,
+        }
+    }
+
+    /// The most block lists that an eth/70 `Receipts` message may answer this request with: one
+    /// for each block it names, so a single one for the rest of a block split across responses,
+    /// and none for a request that is not for receipts.
+    pub(crate) fn max_receipts_lists(&self) -> usize {
+        match self {
+            Message::GetReceipts70(request) => {
+                request.block_hashes.len().min(MAX_RECEIPTS_BLOCK_LISTS)
+            }
+            _ => 0,
         }
     }
 

@@ -66,7 +66,9 @@ fn count_bounded_rlp_items(
     Ok(count)
 }
 
-fn decode_bounded_list<'a, T: RLPDecode>(
+/// Decodes the next field as a list of at most `max_items` items. They are counted before any is
+/// decoded, so a longer list is refused without allocating for its items.
+pub(crate) fn decode_bounded_list<'a, T: RLPDecode>(
     decoder: Decoder<'a>,
     field_name: &str,
     max_items: usize,

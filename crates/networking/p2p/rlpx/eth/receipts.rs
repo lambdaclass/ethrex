@@ -17,6 +17,12 @@ use ethrex_rlp::{
     structs::{Decoder, Encoder},
 };
 
+/// Most block receipt lists accepted in a `Receipts` message: as many blocks as a request of any
+/// `eth` version is served for, and more than any request sent names. An empty list takes one byte
+/// in the message and a whole `Vec` once decoded, so a longer message is refused before its lists
+/// are decoded.
+pub const MAX_RECEIPTS_BLOCK_LISTS: usize = 256;
+
 // https://github.com/ethereum/devp2p/blob/master/caps/eth.md#getreceipts-0x0f
 #[derive(Debug, Clone)]
 pub struct GetReceipts {
