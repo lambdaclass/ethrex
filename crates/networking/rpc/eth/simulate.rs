@@ -616,6 +616,7 @@ fn validation_error_code(error: &TxValidationError) -> i32 {
         | TxValidationError::Type3TxZeroBlobs
         | TxValidationError::Type3TxInvalidBlobVersionedHash
         | TxValidationError::Type3TxBlobCountExceeded { .. }
+        | TxValidationError::Type3TxMaxBlobGasAllowanceExceeded { .. }
         | TxValidationError::Type3TxContractCreation
         | TxValidationError::Type4TxPreFork
         | TxValidationError::Type4TxAuthorizationListIsEmpty

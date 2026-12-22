@@ -713,6 +713,64 @@ mod tests {
         }
     }
 
+    /// A blob transaction past the blobs a block holds is refused for either exception, and one
+    /// past those a transaction may carry, which a block holds, for that alone. Before Osaka,
+    /// which set the limit of a transaction, there is only the block's.
+    #[tokio::test]
+    async fn a_blob_transaction_exceeds_a_block_only_past_the_blobs_a_block_holds() {
+        use TransactionExpectedException::*;
+        for (fork, blobs, exceeds_block) in [
+            ("Cancun", 7, true),
+            ("Prague", 10, true),
+            ("Osaka", 7, false),
+            ("Osaka", 9, false),
+            ("Osaka", 10, true),
+        ] {
+            let signer = LocalSigner::new(SecretKey::from_slice(&[0x46; 32]).unwrap());
+            let mut test = frame_fixture(fork);
+            let mut account = test.pre[&SENDER].clone();
+            account.code = Bytes::new();
+            test.pre.insert(signer.address, account);
+            let case = &mut test.test_cases[0];
+            case.tx_bytes = Bytes::new();
+            case.secret_key = Some(H256::repeat_byte(0x46));
+            case.sender = signer.address;
+            case.to = TxKind::Call(Address::repeat_byte(0xaa));
+            case.gas = 100_000;
+            case.max_fee_per_gas = Some(100.into());
+            case.max_priority_fee_per_gas = Some(1.into());
+            case.max_fee_per_blob_gas = Some(100.into());
+            case.blob_versioned_hashes = vec![H256::repeat_byte(0x01); blobs];
+            for (exception, expected) in [
+                (Type3TxBlobCountExceeded, true),
+                (Type3TxMaxBlobGasAllowanceExceeded, exceeds_block),
+            ] {
+                let what = format!("{blobs} blobs at {fork}, {exception:?}");
+                let result = run(&expecting(test.clone(), exception)).await;
+                if expected {
+                    assert!(result.is_ok(), "{what}: {result:?}");
+                } else {
+                    assert!(
+                        matches!(
+                            &result,
+                            Err(RunnerError::UnexpectedOutcome {
+                                got: Some(VMError::TxValidation(got)),
+                                ..
+                            }) if matches!(
+                                **got,
+                                TxValidationError::Type3TxBlobCountExceeded {
+                                    max_blob_count: 6,
+                                    ..
+                                }
+                            )
+                        ),
+                        "{what}: {result:?}"
+                    );
+                }
+            }
+        }
+    }
+
     /// Only what block validation finds of the transaction itself counts as refusing it.
     #[test]
     fn only_a_fault_of_the_transaction_refuses_it() {

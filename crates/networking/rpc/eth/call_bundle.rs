@@ -886,6 +886,9 @@ fn invalid_tx_error(error: &TxValidationError) -> RpcErr {
         }
         TxValidationError::Type3TxBlobCountExceeded {
             actual_blob_count, ..
+        }
+        | TxValidationError::Type3TxMaxBlobGasAllowanceExceeded {
+            actual_blob_count, ..
         } => rejected(format!(
             "blob transaction exceeds max blobs per block; got {actual_blob_count}"
         )),

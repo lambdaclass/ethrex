@@ -615,6 +615,7 @@ pub enum TransactionExpectedException {
     InitcodeSizeExceeded,
     NonceIsMax,
     Type3TxBlobCountExceeded,
+    Type3TxMaxBlobGasAllowanceExceeded,
     Type3TxZeroBlobs,
     Type3TxContractCreation,
     Type3TxInvalidBlobVersionedHash,

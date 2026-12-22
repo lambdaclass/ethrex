@@ -218,11 +218,15 @@ pub(crate) fn exception_matches_expected(
                 TransactionExpectedException::Type3TxPreFork,
                 TxValidationError::Type3TxPreFork
             ) | (
+                // More blobs than a block holds are more than a transaction may carry too, and
+                // fixtures of forks before Osaka, which set the latter limit, expect this name
+                // for the former.
                 TransactionExpectedException::Type3TxBlobCountExceeded,
-                TxValidationError::Type3TxBlobCountExceeded {
-                    max_blob_count: _,
-                    actual_blob_count: _
-                }
+                TxValidationError::Type3TxBlobCountExceeded { .. }
+                    | TxValidationError::Type3TxMaxBlobGasAllowanceExceeded { .. }
+            ) | (
+                TransactionExpectedException::Type3TxMaxBlobGasAllowanceExceeded,
+                TxValidationError::Type3TxMaxBlobGasAllowanceExceeded { .. }
             ) | (
                 TransactionExpectedException::Type3TxZeroBlobs,
                 TxValidationError::Type3TxZeroBlobs
@@ -418,7 +422,21 @@ mod tests {
             ..Default::default()
         });
         let format = TxValidationError::InvalidFrameTransactionFormat("nonce_keys".to_string());
-        let cases: [(TxValidationError, &[TransactionExpectedException]); 13] = [
+        // Seven blobs where a transaction may carry six, and ten where a block holds nine.
+        let past_the_transaction = TxValidationError::Type3TxBlobCountExceeded {
+            max_blob_count: 6,
+            actual_blob_count: 7,
+        };
+        let past_the_block = TxValidationError::Type3TxMaxBlobGasAllowanceExceeded {
+            max_blob_count: 9,
+            actual_blob_count: 10,
+        };
+        let cases: [(TxValidationError, &[TransactionExpectedException]); 15] = [
+            (past_the_transaction, &[Type3TxBlobCountExceeded]),
+            (
+                past_the_block,
+                &[Type3TxBlobCountExceeded, Type3TxMaxBlobGasAllowanceExceeded],
+            ),
             (nonce(5, 4), &[NonceMismatchTooLow]),
             (nonce(5, 6), &[NonceMismatchTooHigh]),
             (TxValidationError::Type4TxPreFork, &[Type4TxPreFork]),
@@ -456,6 +474,8 @@ mod tests {
         ];
         for (error, matched) in cases {
             for exception in [
+                Type3TxBlobCountExceeded,
+                Type3TxMaxBlobGasAllowanceExceeded,
                 NonceMismatchTooLow,
                 NonceMismatchTooHigh,
                 Type4TxPreFork,

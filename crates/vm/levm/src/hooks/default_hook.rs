@@ -928,7 +928,8 @@ pub fn validate_4844_tx(vm: &mut VM<'_>) -> Result<(), VMError> {
         }
     }
 
-    // (14) TYPE_3_TX_BLOB_COUNT_EXCEEDED
+    // (14) TYPE_3_TX_MAX_BLOB_GAS_ALLOWANCE_EXCEEDED, for more blobs than a block holds, and
+    // TYPE_3_TX_BLOB_COUNT_EXCEEDED, for more than a transaction may carry (EIP-7594)
     let max_blob_count = vm
         .env
         .config
@@ -938,7 +939,7 @@ pub fn validate_4844_tx(vm: &mut VM<'_>) -> Result<(), VMError> {
         .map_err(|_| InternalError::TypeConversion)?;
     let blob_count = blob_hashes.len();
     if blob_count > max_blob_count {
-        return Err(TxValidationError::Type3TxBlobCountExceeded {
+        return Err(TxValidationError::Type3TxMaxBlobGasAllowanceExceeded {
             max_blob_count,
             actual_blob_count: blob_count,
         }

@@ -86,10 +86,9 @@ where
                     "TransactionException.NONCE_MISMATCH_TOO_HIGH" => {
                         TransactionExpectedException::NonceMismatchTooHigh
                     }
-                    // More blobs than a block holds, which LEVM reports as it does more than
-                    // a transaction may carry.
+                    // More blobs than a block holds, not only than a transaction may carry.
                     "TransactionException.TYPE_3_TX_MAX_BLOB_GAS_ALLOWANCE_EXCEEDED" => {
-                        TransactionExpectedException::Type3TxBlobCountExceeded
+                        TransactionExpectedException::Type3TxMaxBlobGasAllowanceExceeded
                     }
                     "TransactionException.TYPE_4_TX_PRE_FORK" => {
                         TransactionExpectedException::Type4TxPreFork
@@ -256,9 +255,10 @@ mod tests {
             ("GAS_LIMIT_EXCEEDS_MAXIMUM", TxMaxGasLimitExceeded),
             ("NONCE_MISMATCH_TOO_LOW", NonceMismatchTooLow),
             ("NONCE_MISMATCH_TOO_HIGH", NonceMismatchTooHigh),
+            ("TYPE_3_TX_BLOB_COUNT_EXCEEDED", Type3TxBlobCountExceeded),
             (
                 "TYPE_3_TX_MAX_BLOB_GAS_ALLOWANCE_EXCEEDED",
-                Type3TxBlobCountExceeded,
+                Type3TxMaxBlobGasAllowanceExceeded,
             ),
             ("TYPE_4_TX_PRE_FORK", Type4TxPreFork),
             (

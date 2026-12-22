@@ -616,6 +616,9 @@ fn exception_is_expected(
                 TxValidationError::Type3TxBlobCountExceeded {
                     max_blob_count: _,
                     actual_blob_count: _
+                } | TxValidationError::Type3TxMaxBlobGasAllowanceExceeded {
+                    max_blob_count: _,
+                    actual_blob_count: _
                 }
             ) | (
                 TransactionExpectedException::Type3TxZeroBlobs,
