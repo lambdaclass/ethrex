@@ -3133,8 +3133,8 @@ async fn handle_incoming_message(
                     .mempool
                     .clear_in_flight_txs(requested_hashes)?;
             }
-            // As for `PooledTransactions`, but an EIP-4844 transaction arrives with its blobs
-            // elided, which is not missing them.
+            // As for `PooledTransactions`, but an EIP-4844 transaction in the version 1 wrapper
+            // arrives with its blobs elided, which is not missing them.
             if msg
                 .pooled_transactions
                 .iter()
@@ -6748,6 +6748,16 @@ mod tx_announcement_tests {
         }
     }
 
+    /// The sidecar of one blob in the version 0 wrapper, whole but for that blob.
+    fn version_0_without_blobs() -> BlobsBundle {
+        BlobsBundle {
+            blobs: vec![],
+            commitments: vec![COMMITMENT],
+            proofs: vec![[0x33; 48]],
+            version: 0,
+        }
+    }
+
     /// A transaction with one versioned hash and `blobs_bundle` as its sidecar: an EIP-8141
     /// frame transaction or an EIP-4844 one.
     fn blob_carrying(is_frame: bool, blobs_bundle: BlobsBundle) -> P2PTransaction {
@@ -6891,7 +6901,7 @@ mod tx_announcement_tests {
     /// disconnects its peer whatever the node's state, as telling it takes no hashing: with
     /// admission room, with the queue full and on a syncing node, whether it answers a request,
     /// which goes to another announcer, or none. The blobs eth/72 leaves out of an EIP-4844
-    /// transaction are not missing.
+    /// transaction in the version 1 wrapper are not missing.
     #[tokio::test]
     async fn a_transaction_without_its_sidecar_disconnects_its_peer_whatever_the_node_does() {
         let whole = sidecar(COMMITMENT);
@@ -6924,6 +6934,10 @@ mod tx_announcement_tests {
                     proofs: vec![[0x33; 48]; CELLS_PER_EXT_BLOB - 1],
                     ..whole
                 },
+            ),
+            (
+                "no blobs in the version 0 wrapper",
+                version_0_without_blobs(),
             ),
         ];
         for eth_version in [68, 72] {
@@ -6991,6 +7005,79 @@ mod tx_announcement_tests {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    /// An EIP-4844 transaction in the version 0 wrapper has no cell proofs to stand in for its
+    /// blobs, so eth/72 does not elide them: without them it disconnects its peer with
+    /// admission room, with the queue full and on a syncing node, whether it answers a request
+    /// or none. Nothing of the response is hashed for it, not even the regular transaction
+    /// before it: that one is not admitted, and a peer asked for both is not credited with an
+    /// answer. Both are then requested from their other announcer.
+    #[tokio::test]
+    async fn blobs_missing_from_a_version_0_wrapper_disconnect_an_eth72_peer_unhashed() {
+        let mut delivered = txs(0, 1);
+        delivered.push(blob_carrying(false, version_0_without_blobs()));
+        let hashes: Vec<H256> = delivered
+            .iter()
+            .map(|tx| tx.try_payload_hash().unwrap())
+            .collect();
+        for node_state in [
+            NodeState::Room,
+            NodeState::Full,
+            NodeState::FullForGossip,
+            NodeState::Syncing,
+        ] {
+            for requested in [false, true] {
+                let what = format!("{node_state:?}, requested {requested}");
+                let (mut state, mut outbound) = hegota_session(72).await;
+                let blockchain = Arc::clone(&state.blockchain);
+                let mempool = &blockchain.mempool;
+                let announce = |peer: u64| {
+                    mempool
+                        .reserve_unknown_hashes(
+                            &hashes,
+                            &[2, 3],
+                            &[100, 100],
+                            H256::from_low_u64_be(peer),
+                        )
+                        .unwrap()
+                };
+                let mut id = 7;
+                if requested {
+                    handle_incoming_message(&mut state, announcement(72, &delivered))
+                        .await
+                        .unwrap();
+                    assert!(announce(0xfa7d).is_empty(), "{what}: in flight");
+                    id = flush_requests(&mut state, &mut outbound).await[0].0;
+                }
+                state.short_tx_answer_strikes = 2;
+                let held = put_in(&mut state, node_state);
+
+                let (result, disconnected) =
+                    handle(&mut state, &mut outbound, answer(72, id, delivered.clone())).await;
+                assert!(disconnected, "{what}: {result:?}");
+                assert_eq!(state.short_tx_answer_strikes, 2, "{what}");
+                let limiter = &state.tx_admission_limiter;
+                assert_eq!(limiter.quanta_run(), 0, "{what}");
+                assert_eq!(
+                    limiter.pending_batches(),
+                    usize::from(held.is_some()),
+                    "{what}"
+                );
+                assert_eq!(mempool.status().unwrap(), 0, "{what}");
+                assert!(state.requested_pooled_txs_72.is_empty(), "{what}");
+                // The other announcer was turned to. It is not connected here, so the hashes
+                // are free for the next one.
+                assert_eq!(
+                    mempool
+                        .announced_hashes_tracked_for(H256::from_low_u64_be(0xfa7d))
+                        .unwrap(),
+                    0,
+                    "{what}"
+                );
+                assert_eq!(announce(0xfa7e), hashes, "{what}");
             }
         }
     }

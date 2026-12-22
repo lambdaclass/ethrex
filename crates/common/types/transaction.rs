@@ -482,10 +482,12 @@ impl P2PTransaction {
 
     /// Whether a network-wrapped blob-carrying transaction came without its whole sidecar: a
     /// blob, its commitment and its proofs for each of its versioned hashes, of which there is
-    /// at least one. An EIP-4844 transaction may leave its blobs out, all of them, where
-    /// `elides_blobs` is set, as in eth/72 (EIP-8070); an EIP-8141 frame transaction never
-    /// does. Only lengths are compared: whether the commitments are those the versioned hashes
-    /// name takes hashing them (see `BlobsBundle::validate_cheap_for_hashes`).
+    /// at least one. Where `elides_blobs` is set, as in eth/72 (EIP-8070), an EIP-4844
+    /// transaction in the version 1 wrapper (EIP-7594) may leave its blobs out, all of them:
+    /// its cell proofs verify the cells fetched in their place, which the blob proofs of a
+    /// version 0 wrapper cannot. An EIP-8141 frame transaction never leaves them out. Only
+    /// lengths are compared: whether the commitments are those the versioned hashes name takes
+    /// hashing them (see `BlobsBundle::validate_cheap_for_hashes`).
     pub fn lacks_sidecar(&self, elides_blobs: bool) -> bool {
         let Some((blob_versioned_hashes, bundle)) = self.blob_parts() else {
             return false;
@@ -497,6 +499,7 @@ impl P2PTransaction {
             CELLS_PER_EXT_BLOB
         };
         let blobs_elided = elides_blobs
+            && bundle.version == 1
             && bundle.blobs.is_empty()
             && matches!(self, Self::EIP4844TransactionWithBlobs(_));
         blob_count == 0
@@ -8619,7 +8622,8 @@ mod tests {
 
     /// A blob-carrying transaction lacks its sidecar unless it holds a blob, a commitment and
     /// the proofs of its wrapper version for each versioned hash. Where blobs are elided, an
-    /// EIP-4844 transaction may leave all of them out, and a frame transaction none.
+    /// EIP-4844 transaction in the version 1 wrapper may leave all of them out. One in the
+    /// wrapper of another version may not, nor may a frame transaction.
     #[test]
     fn a_blob_carrying_transaction_lacks_a_sidecar_that_is_not_whole() {
         let bundle = |blobs: usize, commitments: usize, proofs: usize, version: u8| BlobsBundle {
@@ -8634,8 +8638,11 @@ mod tests {
         for (hashes, sidecar, missing) in [
             (2, bundle(2, 2, 2, 0), [false, false]),
             (2, bundle(2, 2, 2 * CELLS, 1), [false, false]),
-            (2, bundle(0, 2, 2, 0), [true, false]),
             (2, bundle(0, 2, 2 * CELLS, 1), [true, false]),
+            (2, bundle(0, 2, 2, 0), [true, true]),
+            (2, bundle(0, 2, 2 * CELLS, 0), [true, true]),
+            (2, bundle(0, 2, 2, 1), [true, true]),
+            (2, bundle(0, 2, 2 * CELLS, 2), [true, true]),
             (2, bundle(0, 0, 0, 0), [true, true]),
             (2, bundle(1, 2, 2 * CELLS, 1), [true, true]),
             (2, bundle(3, 2, 2 * CELLS, 1), [true, true]),
