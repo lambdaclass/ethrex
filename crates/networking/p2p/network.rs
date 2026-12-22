@@ -14,7 +14,7 @@ use crate::{
     },
     snap::telemetry::{SNAP_TELEMETRY, SnapTelemetrySnapshot},
     tx_broadcaster::{TxBroadcaster, TxBroadcasterError},
-    types::{INITIAL_ENR_SEQ, NetworkConfig, Node, NodeError, NodeRecord, SharedLocalNode},
+    types::{LocalNode, NetworkConfig, Node, NodeError, SharedLocalNode},
 };
 use ethrex_blockchain::Blockchain;
 use ethrex_common::H256;
@@ -25,11 +25,11 @@ use spawned_concurrency::tasks::ActorRef;
 use std::{
     io,
     net::SocketAddr,
-    sync::{Arc, atomic::Ordering},
+    sync::{Arc, Mutex, MutexGuard, PoisonError, atomic::Ordering},
     time::Duration,
 };
 use tokio::net::{TcpListener, TcpSocket, UdpSocket};
-use tokio::sync::watch;
+use tokio::sync::{Notify, futures::OwnedNotified, watch};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use tracing::{debug, error, info};
 
@@ -74,6 +74,110 @@ pub struct P2PContext {
     /// Node-wide shutdown token; each established connection derives a child token so node
     /// shutdown cancels queued and in-flight serving and admission across all connections.
     pub(crate) shutdown: CancellationToken,
+    /// How far [`start_network`] and [`Self::stop_discovery`] have got. Shared by every clone
+    /// of the context, so the clone a caller kept can stop the discovery another one started.
+    pub(crate) discovery: Arc<Mutex<DiscoveryLifecycle>>,
+}
+
+/// The life of the one discovery server a [`P2PContext`] runs.
+///
+/// `Idle -> Starting -> Running -> Stopped`. A start that fails goes back to `Idle`, unless a
+/// stop was requested meanwhile. `Stopped` is final, and reached from every other state.
+#[derive(Debug, Default)]
+pub(crate) enum DiscoveryLifecycle {
+    #[default]
+    Idle,
+    /// [`start_network`] is running, and has no server to hand over yet.
+    Starting {
+        /// Notified when the start leaves this state, however it ends.
+        finished: Arc<Notify>,
+        /// Set by [`P2PContext::stop_discovery`]: the start stops the server it spawns instead
+        /// of handing it over.
+        stop_requested: bool,
+    },
+    Running(ActorRef<DiscoveryServer>),
+    /// Holds the server that ran, if any: it was told to stop, but may still be handling its
+    /// last message.
+    Stopped(Option<ActorRef<DiscoveryServer>>),
+}
+
+/// The start [`start_network`] has in progress. Dropping it before [`Self::finish`] undoes the
+/// claim, so a start that fails or is cancelled leaves nothing for a later one to trip over.
+struct DiscoveryStart<'a> {
+    context: &'a P2PContext,
+    finished: Arc<Notify>,
+}
+
+impl<'a> DiscoveryStart<'a> {
+    /// Claims the start for the caller. Fails when another start came first, whether it is still
+    /// in progress or done, and once discovery was told to stop, even if that start has yet to
+    /// act on it.
+    fn claim(context: &'a P2PContext) -> Result<Self, NetworkError> {
+        let mut lifecycle = context.lock_discovery();
+        match *lifecycle {
+            DiscoveryLifecycle::Idle => {}
+            DiscoveryLifecycle::Starting {
+                stop_requested: false,
+                ..
+            }
+            | DiscoveryLifecycle::Running(_) => return Err(NetworkError::AlreadyStarted),
+            DiscoveryLifecycle::Starting {
+                stop_requested: true,
+                ..
+            }
+            | DiscoveryLifecycle::Stopped(_) => return Err(NetworkError::Shutdown),
+        }
+        let finished = Arc::new(Notify::new());
+        *lifecycle = DiscoveryLifecycle::Starting {
+            finished: Arc::clone(&finished),
+            stop_requested: false,
+        };
+        Ok(Self { context, finished })
+    }
+
+    /// Hands over the spawned server, and calls `spawn_tasks` to spawn the tasks that go with it.
+    /// Returns `false` when a stop was requested meanwhile: the server has been told to stop,
+    /// `spawn_tasks` was not called, and the network must not start.
+    ///
+    /// `spawn_tasks` runs under the lifecycle lock, so it must not block or take that lock. A stop
+    /// takes the lock too: it comes either before the tasks, and none is spawned, or after all of
+    /// them. None can be spawned once [`P2PContext::stop_discovery`] has returned `true`.
+    fn finish(self, server: ActorRef<DiscoveryServer>, spawn_tasks: impl FnOnce()) -> bool {
+        let mut lifecycle = self.context.lock_discovery();
+        let stop_requested = matches!(
+            *lifecycle,
+            DiscoveryLifecycle::Starting {
+                stop_requested: true,
+                ..
+            }
+        );
+        *lifecycle = if stop_requested {
+            server.child_handle().stop();
+            DiscoveryLifecycle::Stopped(Some(server))
+        } else {
+            spawn_tasks();
+            DiscoveryLifecycle::Running(server)
+        };
+        // Released here because dropping `self` takes it again.
+        drop(lifecycle);
+        !stop_requested
+    }
+}
+
+impl Drop for DiscoveryStart<'_> {
+    fn drop(&mut self) {
+        let mut lifecycle = self.context.lock_discovery();
+        // Any other state means `finish` ran.
+        if let DiscoveryLifecycle::Starting { stop_requested, .. } = *lifecycle {
+            *lifecycle = if stop_requested {
+                DiscoveryLifecycle::Stopped(None)
+            } else {
+                DiscoveryLifecycle::Idle
+            };
+        }
+        drop(lifecycle);
+        self.finished.notify_waiters();
+    }
 }
 
 /// Max concurrent inbound connections (peer_table TARGET_PEERS = 100, plus headroom for
@@ -154,6 +258,7 @@ impl P2PContext {
                 ethrex_common::utils::effective_fast_cpus(),
             ),
             shutdown: CancellationToken::new(),
+            discovery: Arc::default(),
         })
     }
 
@@ -188,6 +293,64 @@ impl P2PContext {
         self.begin_snap_serving_shutdown();
         self.drain_snap_serving(timeout).await
     }
+
+    /// Stops discovery for good and waits for it to exit (bounded by `timeout`). Returns `true`
+    /// once it has, or when it never started: from then on discovery no longer changes the local
+    /// ENR, and with this context [`start_network`] spawns no task and accepts no new start.
+    ///
+    /// A [`start_network`] in progress is waited for too: it stops the server it was starting and
+    /// fails with [`NetworkError::Shutdown`].
+    ///
+    /// A message being handled runs to its end, and may still update the ENR; messages still
+    /// queued are dropped. On `false` that last message, or the start in progress, has not
+    /// finished yet, and both may still update the ENR. Calling again waits for them again.
+    pub async fn stop_discovery(&self, timeout: Duration) -> bool {
+        tokio::time::timeout(timeout, async {
+            if let Some(start_finished) = self.request_discovery_stop() {
+                start_finished.await;
+            }
+            // Read after the wait: the start may have left a server behind.
+            let server = match &*self.lock_discovery() {
+                DiscoveryLifecycle::Stopped(server) => server.clone(),
+                _ => None,
+            };
+            if let Some(server) = server {
+                server.wait_exit().await;
+            }
+        })
+        .await
+        .is_ok()
+    }
+
+    /// Tells discovery to stop, without waiting. Returns what to wait for when a start is in
+    /// progress: only that start can stop the server it is about to spawn.
+    fn request_discovery_stop(&self) -> Option<OwnedNotified> {
+        let mut lifecycle = self.lock_discovery();
+        match &mut *lifecycle {
+            DiscoveryLifecycle::Idle => *lifecycle = DiscoveryLifecycle::Stopped(None),
+            DiscoveryLifecycle::Starting {
+                finished,
+                stop_requested,
+            } => {
+                *stop_requested = true;
+                // Created under the lock, so the notification cannot come before it and be lost.
+                return Some(Arc::clone(finished).notified_owned());
+            }
+            DiscoveryLifecycle::Running(server) => {
+                server.child_handle().stop();
+                let server = server.clone();
+                *lifecycle = DiscoveryLifecycle::Stopped(Some(server));
+            }
+            DiscoveryLifecycle::Stopped(_) => {}
+        }
+        None
+    }
+
+    fn lock_discovery(&self) -> MutexGuard<'_, DiscoveryLifecycle> {
+        self.discovery
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -200,104 +363,146 @@ pub enum NetworkError {
     UdpSocketError(std::io::Error),
     #[error("Failed to build the local node record: {0}")]
     LocalNodeRecordError(#[from] NodeError),
+    #[error("The network was already started with this context")]
+    AlreadyStarted,
+    #[error("Discovery was stopped with this context, so the network cannot start")]
+    Shutdown,
 }
 
-/// The ENR this node publishes: whatever `local_node` advertises, plus our own
-/// EIP-2124 fork id and the `snap` entry.
+/// Adds what this node announces about itself to the record in `local_node`:
+/// our own EIP-2124 fork id and the `snap` entry.
 ///
-/// Built here rather than inside discovery, which has no say in what this node
+/// Done here rather than inside discovery, which has no say in what this node
 /// announces about itself.
+///
+/// An edit on top of the record the slot holds, not a rebuild. The initializer
+/// seeds the slot with a `seq` past the one persisted at the last shutdown, so
+/// the served `seq` keeps growing across restarts instead of falling back to
+/// [`INITIAL_ENR_SEQ`](crate::types::INITIAL_ENR_SEQ), and entries a consumer
+/// set before the network started survive. `signer` must own the record.
 ///
 /// A chain that cannot supply a fork id leaves the entry out instead of failing
 /// startup. The record is still usable for discovery, and a peer that requires
 /// `eth` simply passes us over until we republish with it. A record we cannot
 /// sign is different, and is reported.
 ///
-/// Also returns the fork id the record was built with, so the refresh channel can
-/// be seeded with the exact value the ENR advertises: seeding from a second
-/// storage read could straddle a fork crossing, and a seed the ENR never carried
-/// is a change the refresh would never see.
-async fn build_local_node_record(
-    context: &P2PContext,
-) -> Result<(NodeRecord, Option<ForkId>), NodeError> {
-    let fork_id = context.storage.get_fork_id().await.ok();
-    let record = local_node_record(&context.local_node, fork_id.clone(), &context.signer)?;
-    Ok((record, fork_id))
-}
-
 /// Every connection offers snap (see
 /// [`advertised_snap_capabilities`](crate::rlpx::p2p::advertised_snap_capabilities)),
 /// so the record always carries the `snap` entry, listing the served versions
 /// (ethereum/devp2p#286). DNS discovery lists such as the EIP-1459 `snap.*` trees
 /// select snap servers by this entry.
+pub(crate) fn advertise_local_entries(
+    local_node: &SharedLocalNode,
+    fork_id: Option<ForkId>,
+    signer: &SecretKey,
+) -> Result<Arc<LocalNode>, NodeError> {
+    local_node.edit_record(signer, |entries| {
+        entries.set_eth(fork_id.clone());
+        entries.set_snap(Some(vec![1, 2]));
+    })
+}
+
+/// The record [`advertise_local_entries`] makes of a fresh record for `node`,
+/// signed at [`INITIAL_ENR_SEQ`](crate::types::INITIAL_ENR_SEQ).
+#[cfg(any(test, feature = "test-utils"))]
 pub(crate) fn local_node_record(
     node: &Node,
     fork_id: Option<ForkId>,
     signer: &SecretKey,
-) -> Result<NodeRecord, NodeError> {
-    let mut record = NodeRecord::from_node(node, INITIAL_ENR_SEQ, signer)?;
-    record.edit(signer, |pairs| {
-        pairs.eth = fork_id;
-        pairs.snap = Some(vec![1, 2]);
-    })?;
-    Ok(record)
+) -> Result<crate::types::NodeRecord, NodeError> {
+    let record = crate::types::NodeRecord::from_node(node, crate::types::INITIAL_ENR_SEQ, signer)?;
+    let local_node = SharedLocalNode::new(LocalNode {
+        node: node.clone(),
+        record,
+    });
+    Ok(advertise_local_entries(&local_node, fork_id, signer)?
+        .record
+        .clone())
 }
 
+/// Starts discovery, serving the record in `shared_local_node`, and the P2P listener.
+///
+/// A context starts its network once. Another start, while one is in progress or after it
+/// succeeded, fails with [`NetworkError::AlreadyStarted`], and one after
+/// [`P2PContext::stop_discovery`] was called, even if it timed out, fails with
+/// [`NetworkError::Shutdown`]. Both are refused before a socket is bound or `shared_local_node` is
+/// edited.
+///
+/// A start still in progress when `stop_discovery` is called stops the server it spawned, and
+/// fails with [`NetworkError::Shutdown`] too. One that fails for any other reason can be tried
+/// again.
 pub async fn start_network(
     context: P2PContext,
     bootnodes: Vec<Node>,
     config: DiscoveryConfig,
     shared_local_node: SharedLocalNode,
 ) -> Result<(), NetworkError> {
+    // Before anything else: a start that is going to be refused must not touch the socket or the
+    // record that a running discovery uses.
+    let start = DiscoveryStart::claim(&context)?;
+
     let udp_socket = Arc::new(
         UdpSocket::bind(context.network_config.bind_udp_addr())
             .await
             .map_err(NetworkError::UdpSocketError)?,
     );
 
-    let (local_node_record, initial_fork_id) = build_local_node_record(&context).await?;
+    // Read once, so the refresh channel below is seeded with the exact fork id
+    // the ENR advertises: a second storage read could straddle a fork crossing,
+    // and a seed the ENR never carried is a change the refresh would never see.
+    let initial_fork_id = context.storage.get_fork_id().await.ok();
+    // Discovery serves straight from the shared slot, so this is the record
+    // peers get, and the one RPC and shutdown read back. The slot was seeded
+    // from `context.local_node`, so the endpoint already matches it.
+    advertise_local_entries(&shared_local_node, initial_fork_id.clone(), &context.signer)?;
 
     // The ENR's `eth` entry is only correct for the fork the chain is on. Nothing
     // recomputed it after startup, so once the chain crossed a fork we kept
     // advertising the old fork id and geth's dial-candidate filter
     // (`NewNodeFilter`) dropped us. Publish it on a channel instead: this layer
     // decides what the node announces, discovery only republishes.
-    let fork_id_rx = spawn_fork_id_publisher(&context, initial_fork_id);
+    let (fork_id_tx, fork_id_rx) = watch::channel(initial_fork_id);
 
     #[cfg(feature = "ethrexdb")]
     let seed_snap = context.storage.is_inline_merkle_v2()
         && (config.discv4_enabled || config.discv5_enabled)
         && context.storage.get_chain_config().chain_id == 1
         && !context.blockchain.is_synced();
-    DiscoveryServer::spawn(
-        context.local_node.clone(),
-        local_node_record,
+    let discovery = DiscoveryServer::spawn(
+        shared_local_node,
         context.signer,
         udp_socket,
         context.table.clone(),
         bootnodes,
         config,
-        shared_local_node,
         fork_id_rx,
     )
     .await
     .inspect_err(|e| {
         error!("Failed to start discovery server: {e}");
     })?;
+    // Only once discovery runs: a refused start must not leave a task behind.
+    let spawn_tasks = || {
+        spawn_fork_id_publisher(&context, fork_id_tx);
 
-    #[cfg(feature = "ethrexdb")]
-    if seed_snap {
-        let table = context.table.clone();
-        let blockchain = context.blockchain.clone();
-        let shutdown = context.shutdown.clone();
-        context.tracker.spawn(async move {
-            tokio::select! {
-                _ = shutdown.cancelled() => {},
-                _ = crate::discovery::snap_dns::bootstrap_and_maintain(table, blockchain) => {},
-            }
-        });
+        #[cfg(feature = "ethrexdb")]
+        if seed_snap {
+            let table = context.table.clone();
+            let blockchain = context.blockchain.clone();
+            let shutdown = context.shutdown.clone();
+            context.tracker.spawn(async move {
+                tokio::select! {
+                    _ = shutdown.cancelled() => {},
+                    _ = crate::discovery::snap_dns::bootstrap_and_maintain(table, blockchain) => {},
+                }
+            });
+        }
+        context.tracker.spawn(serve_p2p_requests(context.clone()));
+    };
+    if !start.finish(discovery.clone(), spawn_tasks) {
+        discovery.wait_exit().await;
+        return Err(NetworkError::Shutdown);
     }
-    context.tracker.spawn(serve_p2p_requests(context.clone()));
 
     Ok(())
 }
@@ -1435,24 +1640,24 @@ fn format_duration(duration: Duration) -> String {
 /// can lag a crossing by at most this long; cheap enough to keep tight.
 const FORK_ID_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
 
-/// Publishes the current fork id, re-deriving it periodically.
+/// Publishes the current fork id on `tx`, re-deriving it periodically, until
+/// discovery, which holds the receiver, is gone.
 ///
-/// `initial` is the fork id the initial ENR was built with — the channel must be
-/// seeded with what the record actually advertises, not a fresh storage read, or a
-/// fork crossed between the two reads would never register as a change. `None`
-/// (the chain could not supply one at startup) still spawns the publisher: the
-/// first successful derivation then counts as a change and gives the ENR its
-/// `eth` entry, instead of a transient startup failure disabling refresh for good.
-fn spawn_fork_id_publisher(
-    context: &P2PContext,
-    initial: Option<ForkId>,
-) -> watch::Receiver<Option<ForkId>> {
+/// The channel must be seeded with the fork id the initial ENR was built with: what
+/// the record actually advertises, not a fresh storage read, or a fork crossed
+/// between the two reads would never register as a change. `None` (the chain could
+/// not supply one at startup) still needs the publisher: the first successful
+/// derivation then counts as a change and gives the ENR its `eth` entry, instead of
+/// a transient startup failure disabling refresh for good.
+fn spawn_fork_id_publisher(context: &P2PContext, tx: watch::Sender<Option<ForkId>>) {
     let storage = context.storage.clone();
-    let (tx, rx) = watch::channel(initial);
     context.tracker.spawn(async move {
         let mut interval = tokio::time::interval(FORK_ID_REFRESH_INTERVAL);
         loop {
-            interval.tick().await;
+            tokio::select! {
+                () = tx.closed() => return,
+                _ = interval.tick() => {}
+            }
             match storage.get_fork_id().await {
                 // `send_if_modified` keeps the receiver's change flag clean when the
                 // chain has not moved across a fork, so discovery does no work.
@@ -1471,7 +1676,6 @@ fn spawn_fork_id_publisher(
             }
         }
     });
-    rx
 }
 
 #[cfg(test)]
@@ -1754,5 +1958,570 @@ mod snap_serving_cap_tests {
         assert_eq!(snap_serving_permits_for_cpus(12), 4);
         assert_eq!(snap_serving_permits_for_cpus(16), 4);
         assert_eq!(snap_serving_permits_for_cpus(64), 4);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::discovery::server::DiscoveryServerProtocol as _;
+    use crate::peer_table::{PeerTableServer, TARGET_PEERS};
+    use crate::types::NodeRecord;
+    use crate::utils::public_key_from_signing_key;
+    use ethrex_common::H32;
+    use ethrex_storage::EngineType;
+    use spawned_concurrency::ExitReason;
+    use std::{
+        pin::{Pin, pin},
+        sync::{Barrier, TryLockError},
+        task::Poll,
+        time::Instant,
+    };
+
+    const TEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+    fn localhost_node(key: &SecretKey) -> Node {
+        Node::new(
+            "127.0.0.1".parse().unwrap(),
+            0,
+            0,
+            public_key_from_signing_key(key),
+        )
+    }
+
+    /// A context on free localhost ports, and the slot `start_network` takes,
+    /// holding `node` and a record `signer` owns.
+    fn localhost_network(signer: SecretKey, node: Node) -> (P2PContext, SharedLocalNode) {
+        let storage = Store::new("", EngineType::InMemory).unwrap();
+        let context = P2PContext::new(
+            node.clone(),
+            NetworkConfig::from_node(&node),
+            TaskTracker::new(),
+            signer,
+            PeerTableServer::spawn(node.node_id(), TARGET_PEERS, storage.clone()),
+            storage.clone(),
+            Arc::new(Blockchain::default_with_store(storage)),
+            "test".to_string(),
+            None,
+            1000,
+            100.0,
+        )
+        .unwrap();
+        let record = NodeRecord::from_node(&localhost_node(&signer), 1, &signer).unwrap();
+        (context, SharedLocalNode::new(LocalNode { node, record }))
+    }
+
+    fn discv5_only() -> DiscoveryConfig {
+        DiscoveryConfig {
+            discv4_enabled: false,
+            discv5_enabled: true,
+            nat_extip_set: false,
+        }
+    }
+
+    /// The server [`start_network`] spawns, without the rest of the network.
+    async fn spawn_discovery(
+        context: &P2PContext,
+        local_node: SharedLocalNode,
+        fork_id_rx: watch::Receiver<Option<ForkId>>,
+    ) -> ActorRef<DiscoveryServer> {
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        DiscoveryServer::spawn(
+            local_node,
+            context.signer,
+            socket,
+            context.table.clone(),
+            vec![],
+            discv5_only(),
+            fork_id_rx,
+        )
+        .await
+        .unwrap()
+    }
+
+    fn running_discovery(context: &P2PContext) -> ActorRef<DiscoveryServer> {
+        match &*context.lock_discovery() {
+            DiscoveryLifecycle::Running(server) => server.clone(),
+            other => panic!("discovery must be running, not {other:?}"),
+        }
+    }
+
+    /// What `start_network` needs to stay in progress after its first poll: it pings the
+    /// bootnode before it starts the server, and a new UDP socket is only writable once the
+    /// runtime has polled it.
+    fn suspending_start() -> (Vec<Node>, DiscoveryConfig) {
+        let bootnode = Node::new(
+            "127.0.0.1".parse().unwrap(),
+            9,
+            9,
+            public_key_from_signing_key(&SecretKey::from_slice(&[9; 32]).unwrap()),
+        );
+        let config = DiscoveryConfig {
+            discv4_enabled: true,
+            ..discv5_only()
+        };
+        (vec![bootnode], config)
+    }
+
+    /// Polls once. No other task runs meanwhile, so the result does not depend on timing.
+    async fn poll_once<F: Future>(mut future: Pin<&mut F>) -> Poll<F::Output> {
+        std::future::poll_fn(|cx| Poll::Ready(future.as_mut().poll(cx))).await
+    }
+
+    /// Clones share the network, so a start through one must be refused once another started
+    /// it. The refusal comes before the socket: the second clone is given a port that is taken,
+    /// and must not get as far as finding out.
+    #[tokio::test]
+    async fn a_second_start_is_refused_before_it_touches_the_socket_or_the_record() {
+        let signer = SecretKey::from_slice(&[7; 32]).unwrap();
+        let (context, local_node) = localhost_network(signer, localhost_node(&signer));
+        start_network(context.clone(), vec![], discv5_only(), local_node)
+            .await
+            .unwrap();
+        let discovery = running_discovery(&context);
+        let tasks = context.tracker.len();
+        let taken = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let taken_port = taken.local_addr().unwrap().port();
+
+        for udp_port in [0, taken_port] {
+            let mut second = context.clone();
+            second.network_config.udp_port = udp_port;
+            // A record with neither `eth` nor `snap`, which a start would add.
+            let (_, slot) = localhost_network(signer, localhost_node(&signer));
+            let before = slot.load();
+
+            let result = start_network(second, vec![], discv5_only(), slot.clone()).await;
+
+            assert!(
+                matches!(result, Err(NetworkError::AlreadyStarted)),
+                "port {udp_port}: {result:?}"
+            );
+            assert!(
+                Arc::ptr_eq(&slot.load(), &before),
+                "port {udp_port}: the refused start changed the record"
+            );
+            assert_eq!(context.tracker.len(), tasks, "port {udp_port}");
+            assert_eq!(
+                running_discovery(&context).id(),
+                discovery.id(),
+                "port {udp_port}: the refused start replaced the running server"
+            );
+        }
+        assert_eq!(discovery.exit_reason(), None);
+        assert!(context.stop_discovery(TEST_TIMEOUT).await);
+    }
+
+    #[tokio::test]
+    async fn a_start_is_refused_while_another_is_in_progress() {
+        let signer = SecretKey::from_slice(&[7; 32]).unwrap();
+        let (context, local_node) = localhost_network(signer, localhost_node(&signer));
+        let (bootnodes, config) = suspending_start();
+        let mut first = pin!(start_network(
+            context.clone(),
+            bootnodes,
+            config,
+            local_node.clone()
+        ));
+        assert!(poll_once(first.as_mut()).await.is_pending());
+        let advertised = local_node.load();
+
+        let second =
+            start_network(context.clone(), vec![], discv5_only(), local_node.clone()).await;
+
+        assert!(
+            matches!(second, Err(NetworkError::AlreadyStarted)),
+            "{second:?}"
+        );
+        assert!(Arc::ptr_eq(&local_node.load(), &advertised));
+        first
+            .await
+            .expect("the refused start must not undo the one in progress");
+        assert_eq!(running_discovery(&context).exit_reason(), None);
+        assert!(context.stop_discovery(TEST_TIMEOUT).await);
+    }
+
+    /// A stop that comes before the server exists has nothing to stop yet. It must wait for the
+    /// start and leave no server behind, or shutdown would store a record that is still changing.
+    #[tokio::test]
+    async fn a_stop_during_a_start_leaves_nothing_running() {
+        let signer = SecretKey::from_slice(&[7; 32]).unwrap();
+        let (context, local_node) = localhost_network(signer, localhost_node(&signer));
+        let (bootnodes, config) = suspending_start();
+        let mut start = pin!(start_network(
+            context.clone(),
+            bootnodes,
+            config,
+            local_node.clone()
+        ));
+        assert!(poll_once(start.as_mut()).await.is_pending());
+
+        let mut stop = pin!(context.stop_discovery(TEST_TIMEOUT));
+        assert!(
+            poll_once(stop.as_mut()).await.is_pending(),
+            "the start in progress can still spawn a server"
+        );
+        let (started, stopped) = tokio::join!(start, stop);
+
+        assert!(
+            matches!(started, Err(NetworkError::Shutdown)),
+            "{started:?}"
+        );
+        assert!(stopped);
+        let lifecycle = context.lock_discovery();
+        let DiscoveryLifecycle::Stopped(Some(server)) = &*lifecycle else {
+            panic!("the start spawned a server and must have stopped it, not {lifecycle:?}");
+        };
+        assert_eq!(server.exit_reason(), Some(ExitReason::Normal));
+        assert_eq!(context.tracker.len(), 0, "a task outlived the stop");
+    }
+
+    /// The stop comes when the server is already spawned, just before the start hands it over.
+    #[tokio::test]
+    async fn a_start_told_to_stop_does_not_spawn_its_tasks() {
+        let signer = SecretKey::from_slice(&[7; 32]).unwrap();
+        let (context, local_node) = localhost_network(signer, localhost_node(&signer));
+        let start = DiscoveryStart::claim(&context).unwrap();
+        let discovery = spawn_discovery(&context, local_node, watch::channel(None).1).await;
+        let mut stop = pin!(context.stop_discovery(TEST_TIMEOUT));
+        assert!(poll_once(stop.as_mut()).await.is_pending());
+
+        let mut spawned = false;
+        let running = start.finish(discovery.clone(), || spawned = true);
+
+        assert!(!running);
+        assert!(!spawned, "the network is not going to start");
+        assert!(stop.await);
+        assert_eq!(discovery.exit_reason(), Some(ExitReason::Normal));
+    }
+
+    /// A stop takes the lifecycle lock, so holding it while the tasks are spawned is what keeps
+    /// a stop from returning in between.
+    #[tokio::test]
+    async fn a_start_holds_the_lifecycle_lock_while_it_spawns_its_tasks() {
+        let signer = SecretKey::from_slice(&[7; 32]).unwrap();
+        let (context, local_node) = localhost_network(signer, localhost_node(&signer));
+        let start = DiscoveryStart::claim(&context).unwrap();
+        let discovery = spawn_discovery(&context, local_node, watch::channel(None).1).await;
+
+        let mut locked = None;
+        let running = start.finish(discovery, || {
+            locked = Some(matches!(
+                context.discovery.try_lock(),
+                Err(TryLockError::WouldBlock)
+            ));
+        });
+
+        assert!(running);
+        assert_eq!(locked, Some(true));
+        assert!(context.stop_discovery(TEST_TIMEOUT).await);
+    }
+
+    /// Whoever sees discovery running can stop it, so the tasks must all be there by then: one
+    /// spawned later could come after the stop. Another thread looks for the first moment it runs,
+    /// over several rounds because it can miss a short gap.
+    #[tokio::test]
+    async fn a_running_network_has_spawned_all_its_tasks() {
+        let signer = SecretKey::from_slice(&[7; 32]).unwrap();
+        let (context, local_node) = localhost_network(signer, localhost_node(&signer));
+        for round in 0..50 {
+            let context = P2PContext {
+                tracker: TaskTracker::new(),
+                discovery: Arc::default(),
+                ..context.clone()
+            };
+            let watched = context.clone();
+            let watching = Arc::new(Barrier::new(2));
+            let ready = Arc::clone(&watching);
+            let watcher = std::thread::spawn(move || {
+                ready.wait();
+                let deadline = Instant::now() + TEST_TIMEOUT;
+                while Instant::now() < deadline {
+                    // Counted before the lock is released, so nothing can be spawned meanwhile.
+                    if let DiscoveryLifecycle::Running(_) = &*watched.lock_discovery() {
+                        return Some(watched.tracker.len());
+                    }
+                }
+                None
+            });
+            watching.wait();
+
+            start_network(context.clone(), vec![], discv5_only(), local_node.clone())
+                .await
+                .unwrap();
+
+            assert_eq!(
+                watcher.join().unwrap(),
+                Some(2),
+                "round {round}: the fork id publisher and the TCP listener"
+            );
+            assert!(context.stop_discovery(TEST_TIMEOUT).await);
+        }
+    }
+
+    /// A stop that ran out of time leaves the start in progress, but the network is shut down all
+    /// the same: another start must be told so, and the first must spawn nothing when it goes on.
+    #[tokio::test]
+    async fn a_start_after_a_stop_that_timed_out_is_refused_as_shut_down() {
+        let signer = SecretKey::from_slice(&[7; 32]).unwrap();
+        let (context, local_node) = localhost_network(signer, localhost_node(&signer));
+        let (bootnodes, config) = suspending_start();
+        let mut first = pin!(start_network(
+            context.clone(),
+            bootnodes,
+            config,
+            local_node.clone()
+        ));
+        assert!(poll_once(first.as_mut()).await.is_pending());
+        // The start is not polled meanwhile, so the stop cannot see it end.
+        assert!(!context.stop_discovery(Duration::from_millis(10)).await);
+        let advertised = local_node.load();
+
+        let second =
+            start_network(context.clone(), vec![], discv5_only(), local_node.clone()).await;
+
+        assert!(matches!(second, Err(NetworkError::Shutdown)), "{second:?}");
+        assert!(Arc::ptr_eq(&local_node.load(), &advertised));
+        let first = first.await;
+        assert!(matches!(first, Err(NetworkError::Shutdown)), "{first:?}");
+        assert_eq!(context.tracker.len(), 0, "a task outlived the stop");
+        assert!(context.stop_discovery(TEST_TIMEOUT).await);
+    }
+
+    /// A failed start goes back to `Idle` for another try, but not once a stop was requested:
+    /// that try would run after `stop_discovery` returned.
+    #[tokio::test]
+    async fn a_stop_during_a_start_that_fails_still_holds() {
+        let signer = SecretKey::from_slice(&[7; 32]).unwrap();
+        let (context, local_node) = localhost_network(signer, localhost_node(&signer));
+        let start = DiscoveryStart::claim(&context).unwrap();
+        let mut stop = pin!(context.stop_discovery(TEST_TIMEOUT));
+        assert!(poll_once(stop.as_mut()).await.is_pending());
+
+        drop(start);
+
+        assert!(stop.await);
+        let before = local_node.load();
+        let result =
+            start_network(context.clone(), vec![], discv5_only(), local_node.clone()).await;
+        assert!(matches!(result, Err(NetworkError::Shutdown)), "{result:?}");
+        assert!(Arc::ptr_eq(&local_node.load(), &before));
+        assert_eq!(context.tracker.len(), 0);
+    }
+
+    /// Stopping a network that never started is final too, and the refusal comes before the
+    /// socket: the port is taken, and the start must not get as far as finding out.
+    #[tokio::test]
+    async fn a_start_after_a_stop_is_refused_before_it_touches_the_socket_or_the_record() {
+        let signer = SecretKey::from_slice(&[7; 32]).unwrap();
+        let (mut context, local_node) = localhost_network(signer, localhost_node(&signer));
+        let taken = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        context.network_config.udp_port = taken.local_addr().unwrap().port();
+        assert!(context.stop_discovery(TEST_TIMEOUT).await);
+        let before = local_node.load();
+
+        let result =
+            start_network(context.clone(), vec![], discv5_only(), local_node.clone()).await;
+
+        assert!(matches!(result, Err(NetworkError::Shutdown)), "{result:?}");
+        assert!(Arc::ptr_eq(&local_node.load(), &before));
+        assert_eq!(context.tracker.len(), 0);
+    }
+
+    /// A stop that ran out of time leaves the server handling its last message. Calling again
+    /// must wait for it, not report it gone because it was already told to stop.
+    #[tokio::test]
+    async fn a_repeated_stop_still_waits_for_the_server() {
+        let signer = SecretKey::from_slice(&[7; 32]).unwrap();
+        let (context, local_node) = localhost_network(signer, localhost_node(&signer));
+        start_network(context.clone(), vec![], discv5_only(), local_node)
+            .await
+            .unwrap();
+
+        // Dropped while it waits, as when its time runs out. The server does not get to run
+        // between the two polls, so it cannot have exited by the second.
+        assert!(
+            poll_once(pin!(context.stop_discovery(TEST_TIMEOUT)))
+                .await
+                .is_pending()
+        );
+        let mut again = pin!(context.stop_discovery(TEST_TIMEOUT));
+        assert!(poll_once(again.as_mut()).await.is_pending());
+
+        assert!(again.await);
+    }
+
+    #[tokio::test]
+    async fn a_failed_start_can_be_tried_again() {
+        let signer = SecretKey::from_slice(&[7; 32]).unwrap();
+        let (mut context, local_node) = localhost_network(signer, localhost_node(&signer));
+        let taken = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        context.network_config.udp_port = taken.local_addr().unwrap().port();
+
+        let failed =
+            start_network(context.clone(), vec![], discv5_only(), local_node.clone()).await;
+        assert!(
+            matches!(failed, Err(NetworkError::UdpSocketError(_))),
+            "{failed:?}"
+        );
+
+        drop(taken);
+        context.network_config.udp_port = 0;
+        start_network(context.clone(), vec![], discv5_only(), local_node)
+            .await
+            .unwrap();
+        assert_eq!(running_discovery(&context).exit_reason(), None);
+        assert!(context.stop_discovery(TEST_TIMEOUT).await);
+    }
+
+    fn fork_id(fork_next: u64) -> ForkId {
+        ForkId {
+            fork_hash: H32::from_low_u64_be(0xdead_beef),
+            fork_next,
+        }
+    }
+
+    /// Nothing ends the fork id publisher of a network that never started, so
+    /// a refused start must not have spawned it.
+    #[tokio::test]
+    async fn a_refused_start_leaves_no_task_running() {
+        let signer = SecretKey::from_slice(&[7; 32]).unwrap();
+        let foreign = SecretKey::from_slice(&[8; 32]).unwrap();
+        // The record is the signer's, so it is edited; the node is not, so
+        // discovery refuses the identity.
+        let (context, local_node) = localhost_network(signer, localhost_node(&foreign));
+
+        let result = start_network(context.clone(), vec![], discv5_only(), local_node).await;
+
+        assert!(
+            matches!(
+                result,
+                Err(NetworkError::DiscoveryError(
+                    DiscoveryServerError::ForeignSigner("node")
+                ))
+            ),
+            "{result:?}"
+        );
+        assert_eq!(context.tracker.len(), 0, "a task outlived the refusal");
+        assert!(
+            context.stop_discovery(TEST_TIMEOUT).await,
+            "there is no discovery to wait for"
+        );
+    }
+
+    /// The caller stops discovery through the clone of the context it kept, and
+    /// the fork id publisher ends with it.
+    #[tokio::test]
+    async fn stop_discovery_ends_the_server_and_its_fork_id_publisher() {
+        let signer = SecretKey::from_slice(&[7; 32]).unwrap();
+        let (context, local_node) = localhost_network(signer, localhost_node(&signer));
+        start_network(context.clone(), vec![], discv5_only(), local_node)
+            .await
+            .unwrap();
+        let discovery = running_discovery(&context);
+        assert_eq!(discovery.exit_reason(), None);
+        assert_eq!(
+            context.tracker.len(),
+            2,
+            "the fork id publisher and the TCP listener"
+        );
+
+        assert!(context.stop_discovery(TEST_TIMEOUT).await);
+
+        assert_eq!(discovery.exit_reason(), Some(ExitReason::Normal));
+        tokio::time::timeout(TEST_TIMEOUT, async {
+            while context.tracker.len() > 1 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the fork id publisher must end once discovery is gone");
+    }
+
+    /// Shutdown stores the record right after stopping discovery, so an update
+    /// still queued by then, or sent later, must not reach it.
+    #[tokio::test]
+    async fn no_enr_update_lands_after_discovery_stopped() {
+        let signer = SecretKey::from_slice(&[7; 32]).unwrap();
+        let (context, local_node) = localhost_network(signer, localhost_node(&signer));
+        let (fork_id_tx, fork_id_rx) = watch::channel(None);
+        let discovery = spawn_discovery(&context, local_node.clone(), fork_id_rx).await;
+        *context.lock_discovery() = DiscoveryLifecycle::Running(discovery.clone());
+
+        // While discovery runs, a new fork id reaches the record on a prune.
+        fork_id_tx.send(Some(fork_id(1))).unwrap();
+        discovery.prune().unwrap();
+        tokio::time::timeout(TEST_TIMEOUT, async {
+            while local_node.load().record.get_fork_id() != Some(&fork_id(1)) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("a running discovery must publish the fork id");
+
+        fork_id_tx.send(Some(fork_id(2))).unwrap();
+        discovery.prune().unwrap();
+        assert!(context.stop_discovery(TEST_TIMEOUT).await);
+        let stored = local_node.load();
+
+        let _ = fork_id_tx.send(Some(fork_id(3)));
+        assert!(
+            discovery.prune().is_err(),
+            "a stopped discovery must not take another message"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            Arc::ptr_eq(&local_node.load(), &stored),
+            "the record changed after discovery stopped"
+        );
+    }
+
+    #[test]
+    fn advertising_local_entries_edits_the_seeded_record_instead_of_rebuilding_it() {
+        let signer = SecretKey::from_slice(&[7; 32]).unwrap();
+        let node = Node::new(
+            "203.0.113.7".parse().unwrap(),
+            30303,
+            30303,
+            public_key_from_signing_key(&signer),
+        );
+        // The slot as the initializer seeds it after a restart, at the persisted
+        // `seq` plus one, with an entry a consumer set before the network started.
+        let mut record = NodeRecord::from_node(&node, 100, &signer).unwrap();
+        record
+            .edit(&signer, |pairs| {
+                assert!(pairs.set_extra(b"eth2", vec![0xab; 16]));
+            })
+            .unwrap();
+        assert_eq!(record.seq, 101);
+        let local_node = SharedLocalNode::new(LocalNode {
+            node: node.clone(),
+            record: record.clone(),
+        });
+        let fork_id = ForkId {
+            fork_hash: H32::from_low_u64_be(0xdead_beef),
+            fork_next: 42,
+        };
+
+        let advertised =
+            advertise_local_entries(&local_node, Some(fork_id.clone()), &signer).unwrap();
+
+        assert_eq!(
+            advertised.record.seq, 102,
+            "one bump on top of the seeded seq, never back to INITIAL_ENR_SEQ"
+        );
+        let (before, after) = (record.pairs(), advertised.record.pairs());
+        assert_eq!(after.eth, Some(fork_id));
+        assert_eq!(after.snap, Some(vec![1, 2]));
+        assert_eq!(after.extra(b"eth2"), Some(vec![0xab; 16].into()));
+        assert_eq!(
+            (after.ip, after.ip6, after.tcp_port, after.udp_port),
+            (before.ip, before.ip6, before.tcp_port, before.udp_port)
+        );
+        assert_eq!(advertised.node, node);
+        assert!(advertised.record.verify_signature());
+        assert!(
+            Arc::ptr_eq(&local_node.load(), &advertised),
+            "the advertised record must be what the slot serves"
+        );
     }
 }

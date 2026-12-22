@@ -42,6 +42,16 @@ const WHOAREYOU_RATE_LIMIT: Duration = Duration::from_secs(1);
 /// Maximum number of WHOAREYOU packets sent globally per second.
 const GLOBAL_WHOAREYOU_RATE_LIMIT: u32 = 100;
 
+/// The record to attach to the handshake that answers a WHOAREYOU, whose
+/// `enr_seq` is the highest `seq` of ours the peer holds.
+///
+/// Ours goes along when it is newer. It also goes along, whatever its `seq`,
+/// even zero, when `enr_seq` is zero: that is what a peer holding no record of
+/// ours sends, and without one it cannot verify the handshake.
+fn handshake_record(local: &NodeRecord, enr_seq: u64) -> Option<NodeRecord> {
+    (enr_seq == 0 || local.seq > enr_seq).then(|| local.clone())
+}
+
 impl DiscoveryServer {
     pub(crate) async fn discv5_handle_packet(
         &mut self,
@@ -162,7 +172,7 @@ impl DiscoveryServer {
         let session = derive_session_keys(
             &ephemeral_key,
             &dest_pubkey,
-            &self.local_node.node_id(),
+            &self.local_node_id,
             &node.node_id(),
             &challenge_data,
             true,
@@ -178,8 +188,7 @@ impl DiscoveryServer {
         self.peer_table.set_session_info(node.node_id(), session)?;
 
         let whoareyou = WhoAreYou::decode(&packet)?;
-        let record = (self.local_node_record.seq != whoareyou.enr_seq)
-            .then(|| self.local_node_record.clone());
+        let record = handshake_record(&self.local_node.load().record, whoareyou.enr_seq);
         self.discv5_send_handshake(message, signature, &ephemeral_pubkey, node, record)
             .await
     }
@@ -226,7 +235,7 @@ impl DiscoveryServer {
             &src_pubkey,
             &challenge_data,
             &self.signer,
-            &self.local_node.node_id(),
+            &self.local_node_id,
         )
         .map_err(|_| DiscoveryServerError::CryptographyError("Invalid signature format".into()))?
         else {
@@ -409,7 +418,7 @@ impl DiscoveryServer {
 
         let pong = Message::Pong(PongMessage {
             req_id: ping_message.req_id,
-            enr_seq: self.local_node_record.seq,
+            enr_seq: self.local_node.load().record.seq,
             recipient_addr: sender_addr,
         });
 
@@ -494,7 +503,7 @@ impl DiscoveryServer {
             .get_nodes_at_distances(find_node_message.distances.clone())
             .await?;
         if find_node_message.distances.contains(&0) {
-            nodes.push(self.local_node_record.clone());
+            nodes.push(self.local_node.load().record.clone());
         }
 
         let key = self
@@ -583,7 +592,7 @@ impl DiscoveryServer {
 
         let ping = Message::Ping(PingMessage {
             req_id: req_id.clone(),
-            enr_seq: self.local_node_record.seq,
+            enr_seq: self.local_node.load().record.seq,
         });
 
         self.discv5_send_ordinary(ping, node).await?;
@@ -609,7 +618,7 @@ impl DiscoveryServer {
             METRICS_P2P.inc_discv5_outgoing(message.metric_label());
         }
         let ordinary = Ordinary {
-            src_id: self.local_node.node_id(),
+            src_id: self.local_node_id,
             message: message.clone(),
         };
         let encrypt_key = match self.peer_table.get_session_info(node.node_id()).await? {
@@ -690,7 +699,7 @@ impl DiscoveryServer {
                 .insert((*dest_id, find_node.req_id.clone()), Instant::now());
         }
         let ordinary = Ordinary {
-            src_id: self.local_node.node_id(),
+            src_id: self.local_node_id,
             message,
         };
 
@@ -719,7 +728,7 @@ impl DiscoveryServer {
             METRICS_P2P.inc_discv5_outgoing("Handshake");
         }
         let handshake = Handshake {
-            src_id: self.local_node.node_id(),
+            src_id: self.local_node_id,
             id_signature: signature.serialize_compact().to_vec(),
             eph_pubkey: eph_pubkey.to_vec(),
             record,
@@ -879,7 +888,7 @@ impl DiscoveryServer {
         outbound_key: Option<[u8; 16]>,
     ) -> Result<(), DiscoveryServerError> {
         let sender_id = ordinary.src_id;
-        if sender_id == self.local_node.node_id() {
+        if sender_id == self.local_node_id {
             return Ok(());
         }
         #[cfg(feature = "metrics")]
@@ -942,4 +951,32 @@ impl DiscoveryServer {
 fn generate_req_id() -> Bytes {
     let mut rng = OsRng;
     Bytes::from(rng.r#gen::<u64>().to_be_bytes().to_vec())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::utils::public_key_from_signing_key;
+
+    #[test]
+    fn handshake_attaches_the_record_a_peer_lacks() {
+        let signer = SecretKey::new(&mut OsRng);
+        let node = Node::new(
+            "203.0.113.7".parse().unwrap(),
+            30303,
+            30303,
+            public_key_from_signing_key(&signer),
+        );
+        let at_seq_zero = NodeRecord::from_node(&node, 0, &signer).unwrap();
+        let at_seq_five = NodeRecord::from_node(&node, 5, &signer).unwrap();
+
+        // A peer that holds no record of ours gets one, even at `seq` zero.
+        assert_eq!(handshake_record(&at_seq_zero, 0), Some(at_seq_zero));
+        assert_eq!(handshake_record(&at_seq_five, 0), Some(at_seq_five.clone()));
+        // A peer holding an older one gets the newer one.
+        assert_eq!(handshake_record(&at_seq_five, 3), Some(at_seq_five.clone()));
+        // A peer holding this one, or a newer one, gets none.
+        assert_eq!(handshake_record(&at_seq_five, 5), None);
+        assert_eq!(handshake_record(&at_seq_five, 6), None);
+    }
 }

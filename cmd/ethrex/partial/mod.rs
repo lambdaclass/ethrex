@@ -34,7 +34,6 @@ use ethrex_partial::verify::TrustedHash;
 use ethrex_partial::working::WorkingSet;
 use ethrex_storage::{EngineType, Store};
 use serde::{Deserialize, Serialize};
-use std::sync::RwLock;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use tracing::{info, warn};
@@ -44,7 +43,10 @@ use crate::cli::{Options, compute_effective_datadir};
 use crate::initializers::{
     get_local_node_record, get_local_p2p_node, get_network, get_signer, init_network, init_tracing,
 };
-use crate::utils::get_client_version_string;
+use crate::utils::{
+    NodeConfigFile, get_client_version_string, is_memory_datadir, stop_discovery_at_shutdown,
+    store_node_config_file,
+};
 
 /// `ethrex partial-stateful-node`.
 #[derive(Parser)]
@@ -171,11 +173,11 @@ impl PartialCommand {
 
         let signer = get_signer(&datadir);
         let (local_node, network_config) = get_local_p2p_node(&opts, &signer);
-        let record = get_local_node_record(&datadir, &local_node, &signer);
-        let shared_local_node: SharedLocalNode = Arc::new(RwLock::new(LocalNode {
+        let record = get_local_node_record(&datadir, &local_node, &signer)?;
+        let shared_local_node: SharedLocalNode = SharedLocalNode::new(LocalNode {
             node: local_node.clone(),
             record,
-        }));
+        });
         let peer_table =
             PeerTableServer::spawn(local_node.node_id(), opts.target_peers, store.clone());
         let tracker = TaskTracker::new();
@@ -204,10 +206,11 @@ impl PartialCommand {
             tracker.clone(),
             blockchain,
             p2p_context,
-            shared_local_node,
+            shared_local_node.clone(),
         )
-        .await;
-        let peers: Arc<dyn Peers> = Arc::new(P2pPeers::new(peer_table, peer_handler, store));
+        .await?;
+        let peers: Arc<dyn Peers> =
+            Arc::new(P2pPeers::new(peer_table.clone(), peer_handler, store));
 
         let beacon = BeaconApi::new(partial.beacon_url.clone(), Duration::from_secs(30))?;
         let light_client = LightClient::start(beacon.clone(), partial.checkpoint).await?;
@@ -318,6 +321,13 @@ impl PartialCommand {
             warn!(
                 "Active snap-serving blocking work did not finish within partial-node shutdown drain budget"
             );
+        }
+        stop_discovery_at_shutdown(&p2p_context_shutdown, &shared_local_node).await;
+        // The next start continues the ENR `seq` stored here. Checked on the
+        // configured datadir, since `datadir` always ends in "partial".
+        if !is_memory_datadir(&opts.datadir) {
+            let config = NodeConfigFile::new(peer_table, &shared_local_node).await;
+            store_node_config_file(config, datadir.join("node_config.json"));
         }
         tracker.close();
         tokio::time::timeout(Duration::from_secs(10), tracker.wait())

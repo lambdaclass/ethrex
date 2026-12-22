@@ -12,7 +12,7 @@
 
 use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr};
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
@@ -437,7 +437,7 @@ fn deterministic_shared_local_node() -> Result<SharedLocalNode, String> {
     let node = Node::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 30303, 30303, pubkey_h512);
     let record = NodeRecord::from_node(&node, 1, &signer)
         .map_err(|e| format!("failed to build deterministic ENR: {e}"))?;
-    Ok(Arc::new(RwLock::new(LocalNode { node, record })))
+    Ok(SharedLocalNode::new(LocalNode { node, record }))
 }
 
 async fn build_offline_sync_manager(
