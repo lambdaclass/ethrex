@@ -337,6 +337,20 @@ impl Chain {
                 }
             }
         }
+        // Every leg of a route is a swap on the pool as it is, so the contracts must agree.
+        for (from, to, amount) in [(WETH, USDC, 800 * E18), (USDC, WETH, 10u128.pow(12))] {
+            let route = snapshot
+                .route(address(from), address(to), amount, 0)
+                .unwrap();
+            let (_, single) = snapshot.best(address(from), address(to), amount).unwrap();
+            assert!(route.amount_out >= single);
+            for leg in &route.legs {
+                let kind = snapshot.pools[leg.pool].kind;
+                let theirs = self.contract_quote(header, kind, leg.amount_in, leg.zero_for_one);
+                assert_eq!(leg.amount_out, theirs, "{leg:?}");
+                compared += 1;
+            }
+        }
         compared
     }
 }

@@ -1,3 +1,4 @@
+use crate::route::Trade;
 use ruint::aliases::U256;
 
 /// Share of the input left after the fee.
@@ -48,14 +49,16 @@ impl V2Pool {
         if rin > 0.0 { KEEP * rout / rin } else { 0.0 }
     }
 
-    /// Approximate `(input, output)` that brings that rate down to `rate`.
-    pub(crate) fn trade_to(&self, rate: f64, zero_for_one: bool) -> (f64, f64) {
-        if self.rate(zero_for_one) <= rate {
-            return (0.0, 0.0);
-        }
+    /// Approximate trade that brings that rate down to `rate`, which must not be above it.
+    pub(crate) fn trade_to(&self, rate: f64, zero_for_one: bool) -> Trade {
         let (rin, rout) = self.sides(zero_for_one);
-        let kept = (KEEP * rin * rout / rate).sqrt() - rin;
-        (kept / KEEP, kept * rout / (rin + kept))
+        let after = (KEEP * rin * rout / rate).sqrt();
+        let kept = (after - rin).max(0.0);
+        Trade {
+            input: kept / KEEP,
+            output: kept * rout / after,
+            slope: after / (2.0 * KEEP),
+        }
     }
 
     /// Output for an exact input, and the pool after that swap.

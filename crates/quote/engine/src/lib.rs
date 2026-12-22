@@ -11,7 +11,7 @@ mod load;
 
 use arc_swap::ArcSwapOption;
 use ethrex_common::{Address, Bloom, BloomInput, H256, types::BlockHeader};
-use ethrex_quote::{V2Pool, V3Pool};
+use ethrex_quote::{AnyPool, Edge, Route, V2Pool, V3Pool, route};
 use ethrex_storage::{StateView, Store, error::StoreError};
 use std::{
     collections::HashSet,
@@ -143,6 +143,41 @@ impl Snapshot {
                 Some((pool, pool.quote(amount_in, zero_for_one)?))
             })
             .max_by_key(|(_, out)| *out)
+    }
+
+    /// The best way to spend `amount_in` over all the pools, through any of their tokens. Each
+    /// leg names its pool by index in `pools`. `leg_cost` is what a swap costs in `token_out`.
+    pub fn route(
+        &self,
+        token_in: Address,
+        token_out: Address,
+        amount_in: u128,
+        leg_cost: u128,
+    ) -> Option<Route> {
+        let mut tokens = vec![token_in, token_out];
+        let mut number = |token: Address| {
+            let known = tokens.iter().position(|t| *t == token);
+            known.unwrap_or_else(|| {
+                tokens.push(token);
+                tokens.len() - 1
+            })
+        };
+        let edges: Vec<Edge> = self
+            .pools
+            .iter()
+            .map(|pool| Edge {
+                pool: match &pool.state {
+                    State::V2(pool) => AnyPool::V2(pool),
+                    State::V3(pool) => AnyPool::V3(pool),
+                },
+                token0: number(pool.token0),
+                token1: number(pool.token1),
+            })
+            .collect();
+        if token_in == token_out {
+            return None;
+        }
+        route(&edges, 0, 1, amount_in, leg_cost)
     }
 }
 

@@ -60,7 +60,7 @@ use crate::eth::{
     },
 };
 use crate::ipc::IpcListener;
-use crate::quote::{ExactInputRequest, PoolsRequest};
+use crate::quote::{ExactInputRequest, PoolsRequest, RouteRequest};
 use crate::response::{
     ResponseBytes, RpcOutput, json_http_response, json_http_response_bytes, null_id_error_bytes,
     response_parts, write_batch, write_batch_vectored, write_response,
@@ -5021,6 +5021,7 @@ pub async fn map_testing_requests(
 pub async fn map_quote_requests(req: &RpcRequest, context: RpcApiContext) -> Result<Value, RpcErr> {
     match req.method.as_str() {
         "quote_exactInput" => ExactInputRequest::call(req, context).await,
+        "quote_route" => RouteRequest::call(req, context).await,
         "quote_pools" => PoolsRequest::call(req, context).await,
         unknown_quote_method => Err(RpcErr::MethodNotFound(unknown_quote_method.to_owned())),
     }

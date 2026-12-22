@@ -1,0 +1,194 @@
+//! Routes trades over real mainnet pools of five tokens, compares them with simpler choices and
+//! times them. With a path as argument, writes every leg there as JSON, to be checked against
+//! the contracts.
+//!
+//! `cargo run --release -p ethrex-fork --example route_bench`
+
+use ethrex_quote::{AnyPool, Edge, V2Pool, V3Pool, route, v3::V3State};
+use serde_json::{Value, json};
+use std::{hint::black_box, time::Instant};
+
+const DATA: &str = include_str!("../testdata/uniswap-market.json");
+
+fn number<T: std::str::FromStr>(v: &Value) -> T {
+    let text = v.as_str().map_or_else(|| v.to_string(), str::to_owned);
+    text.parse().unwrap_or_else(|_| panic!("{v}"))
+}
+
+enum Pool {
+    V2(V2Pool),
+    V3(V3Pool),
+}
+
+fn pool(p: &Value) -> Pool {
+    if let Some(r) = p.get("reserves") {
+        return Pool::V2(V2Pool {
+            reserve0: number(&r[0]),
+            reserve1: number(&r[1]),
+        });
+    }
+    let ticks = p["ticks"].as_array().expect("ticks");
+    let state = V3State {
+        sqrt_price: number(&p["sqrt_price"]),
+        tick: number(&p["tick"]),
+        liquidity: number(&p["liquidity"]),
+        fee: number(&p["fee"]),
+        spacing: number(&p["spacing"]),
+        tick_lo: number(&p["tick_lo"]),
+        tick_hi: number(&p["tick_hi"]),
+        ticks: ticks
+            .iter()
+            .map(|t| (number(&t[0]), number(&t[1])))
+            .collect(),
+    };
+    Pool::V3(V3Pool::new(&state).expect("pool"))
+}
+
+/// The most any single path of up to `hops` pools gives for the whole amount, after `cost` for
+/// every pool on it.
+fn best_path(
+    edges: &[Edge],
+    from: usize,
+    to: usize,
+    amount: u128,
+    hops: usize,
+    cost: u128,
+) -> u128 {
+    if from == to {
+        return amount;
+    }
+    if hops == 0 {
+        return 0;
+    }
+    let next = |e: &Edge| {
+        let (zero_for_one, next) = match from {
+            t if t == e.token0 => (true, e.token1),
+            t if t == e.token1 => (false, e.token0),
+            _ => return None,
+        };
+        let out = e.pool.quote(amount, zero_for_one)?;
+        best_path(edges, next, to, out, hops - 1, cost).checked_sub(cost)
+    };
+    edges.iter().filter_map(next).max().unwrap_or(0)
+}
+
+fn main() {
+    let data: Value = serde_json::from_str(DATA).expect("json");
+    let names: Vec<&str> = data["tokens"]
+        .as_array()
+        .expect("tokens")
+        .iter()
+        .map(|t| t["name"].as_str().expect("name"))
+        .collect();
+    let listed = data["pools"].as_array().expect("pools");
+    let pools: Vec<Pool> = listed.iter().map(pool).collect();
+    let edges: Vec<Edge> = pools
+        .iter()
+        .zip(listed)
+        .map(|(pool, p)| Edge {
+            pool: match pool {
+                Pool::V2(p) => AnyPool::V2(p),
+                Pool::V3(p) => AnyPool::V3(p),
+            },
+            token0: number(&p["token0"]),
+            token1: number(&p["token1"]),
+        })
+        .collect();
+    let decimals = |t: usize| match names[t] {
+        "USDC" | "USDT" => 6,
+        "WBTC" => 8,
+        _ => 18,
+    };
+    let find = |name: &str| names.iter().position(|n| *n == name).expect("token");
+    let eth_price = {
+        let one = best_path(&edges, find("WETH"), find("USDC"), 10u128.pow(18), 1, 0);
+        one as f64 / 1e6
+    };
+    println!(
+        "{} pools of {} tokens at block {}, 1 WETH = {eth_price:.2} USDC",
+        edges.len(),
+        names.len(),
+        data["block"]
+    );
+    println!("gain over the best single pool and the best single path of up to 3 pools, in bps");
+    println!(
+        "{:<18}{:>12} {:>10} {:>10} {:>5} {:>9}  after gas: {:>10} {:>5} {:>9}",
+        "trade", "amount", "vs pool", "vs path", "legs", "us", "vs path", "legs", "us"
+    );
+    let mut legs = Vec::new();
+    for (from, to, dollars) in [
+        ("WETH", "USDC", 3e3),
+        ("WETH", "USDC", 3e5),
+        ("WETH", "USDC", 3e6),
+        ("WETH", "USDC", 3e7),
+        ("USDC", "WETH", 3e5),
+        ("WBTC", "USDC", 3e4),
+        ("WBTC", "USDC", 3e6),
+        ("DAI", "WBTC", 3e5),
+        ("DAI", "WETH", 3e6),
+        ("USDT", "DAI", 1e6),
+        ("WBTC", "DAI", 1e6),
+    ] {
+        let (a, b) = (find(from), find(to));
+        let dollars_of = |t: usize| match names[t] {
+            "USDC" | "USDT" | "DAI" => 1.0,
+            _ => {
+                let one = best_path(&edges, t, find("USDC"), 10u128.pow(decimals(t)), 1, 0);
+                one as f64 / 1e6
+            }
+        };
+        let units = |t: usize, dollars: f64| {
+            (dollars / dollars_of(t) * 10f64.powi(decimals(t) as i32)) as u128
+        };
+        let amount = units(a, dollars);
+        // 120k gas a swap at 1 gwei.
+        let leg_cost = units(b, 120_000.0 * 1e-9 * eth_price);
+        let timed = |leg_cost: u128| {
+            let r = route(&edges, a, b, amount, leg_cost).expect("route");
+            let t = Instant::now();
+            for _ in 0..300 {
+                black_box(route(black_box(&edges), a, b, amount, leg_cost));
+            }
+            (r, t.elapsed().as_secs_f64() * 1e6 / 300.0)
+        };
+        let (free, time) = timed(0);
+        let (paid, paid_time) = timed(leg_cost);
+        let single = best_path(&edges, a, b, amount, 1, 0);
+        let path = best_path(&edges, a, b, amount, 3, 0);
+        let paid_path = best_path(&edges, a, b, amount, 3, leg_cost);
+        assert!(free.amount_out >= path, "{from} {to} {dollars}");
+        let bps = |ours: f64, other: u128| (ours / other as f64 - 1.0) * 1e4;
+        let net = paid.amount_out as f64 - leg_cost as f64 * paid.legs.len() as f64;
+        assert!(
+            net >= paid_path as f64 * (1.0 - 1e-9),
+            "{from} {to} {dollars} after gas"
+        );
+        println!(
+            "{:<18}{:>12.4} {:>10.2} {:>10.2} {:>5} {:>9.1}             {:>10.2} {:>5} {:>9.1}",
+            format!("{from}->{to}"),
+            amount as f64 / 10f64.powi(decimals(a) as i32),
+            bps(free.amount_out as f64, single),
+            bps(free.amount_out as f64, path),
+            free.legs.len(),
+            time,
+            bps(net, paid_path),
+            paid.legs.len(),
+            paid_time,
+        );
+        for leg in free.legs.iter().chain(&paid.legs) {
+            legs.push(json!({
+                "pool": listed[leg.pool],
+                "zero_for_one": leg.zero_for_one,
+                "amount_in": leg.amount_in.to_string(),
+                "amount_out": leg.amount_out.to_string(),
+                "borrowed": leg.borrowed,
+            }));
+        }
+    }
+    if let Some(path) = std::env::args().nth(1) {
+        for leg in &mut legs {
+            leg["pool"].as_object_mut().expect("pool").remove("ticks");
+        }
+        std::fs::write(path, json!(legs).to_string()).expect("write");
+    }
+}

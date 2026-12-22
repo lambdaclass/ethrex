@@ -10,7 +10,7 @@ use ethrex_common::{
 };
 use ethrex_crypto::{Crypto, NativeCrypto, keccak::keccak_hash};
 use ethrex_fork::predeploys::chain_config_for_hardfork;
-use ethrex_quote::{AnyPool, V2Pool, V3Pool, split, v3::V3State};
+use ethrex_quote::{AnyPool, Edge, V2Pool, V3Pool, route, v3::V3State};
 use ethrex_vm::{Evm, EvmError, ExecutionResult, VmDatabase, backends::ExecutionGasCap};
 use serde_json::Value;
 use std::{collections::HashMap, hint::black_box, str::FromStr, sync::Arc, time::Instant};
@@ -602,11 +602,15 @@ fn main() {
         for _ in 0..500 {
             black_box(solve());
         }
-        let pools = [AnyPool::V2(&v2), AnyPool::V3(&v3[0]), AnyPool::V3(&v3[1])];
-        let found = split(&pools, total, false, 0).expect("split");
+        let edges = [AnyPool::V2(&v2), AnyPool::V3(&v3[0]), AnyPool::V3(&v3[1])].map(|pool| Edge {
+            pool,
+            token0: 0,
+            token1: 1,
+        });
+        let found = route(&edges, 1, 0, total, 0).expect("route");
         let t2 = Instant::now();
         for _ in 0..2000 {
-            black_box(split(black_box(&pools), total, false, 0));
+            black_box(route(black_box(&edges), 1, 0, total, 0));
         }
         println!(
             "{eth:>5} WETH: rate search {:.2} USDC (+{:.2} bps), {:.2} us, {} legs",

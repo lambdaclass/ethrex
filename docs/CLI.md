@@ -315,7 +315,7 @@ RPC options:
           [default: eth,net,web3]
 
       --quote.pairs <PAIRS>
-          Token pairs to keep exact swap quotes for, as TOKEN/TOKEN addresses separated by commas. The node follows the mainnet Uniswap V2 and V3 pools of each pair and answers `quote_exactInput` and `quote_pools`; add `quote` to `--http.api` to serve them. Off unless set.
+          Token pairs to keep exact swap quotes for, as TOKEN/TOKEN addresses separated by commas. The node follows the mainnet Uniswap V2 and V3 pools of each pair and answers `quote_exactInput`, `quote_route` and `quote_pools`; routes go through every token of the pairs; add `quote` to `--http.api` to serve them. Off unless set.
 
           [env: ETHREX_QUOTE_PAIRS=]
 

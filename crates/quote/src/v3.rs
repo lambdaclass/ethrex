@@ -12,7 +12,10 @@
 //! Pools also stop at the edge of each 256-tick bitmap word, even with no liquidity change
 //! there. Amounts are rounded at every stop, so those stops are kept to stay exact.
 
-use crate::math::{div_up, mul_div, mul_div_up, sqrt_price_at_tick};
+use crate::{
+    math::{div_up, mul_div, mul_div_up, sqrt_price_at_tick},
+    route::Trade,
+};
 use ruint::aliases::U256;
 use std::sync::Arc;
 
@@ -24,7 +27,7 @@ const WORD: i32 = 256;
 #[derive(Debug, Default)]
 struct Table {
     end: Vec<U256>,
-    /// `end` as a square-root price in floating point, for the split search.
+    /// `end` as a square-root price in floating point, for the route search.
     root: Vec<f64>,
     liquidity: Vec<u128>,
     cost: Vec<u128>,
@@ -286,12 +289,9 @@ impl V3Pool {
         self.keep() * if zero_for_one { price } else { 1.0 / price }
     }
 
-    /// Approximate `(input, output)` that brings that rate down to `rate`, or to the end of the
-    /// loaded ticks.
-    pub(crate) fn trade_to(&self, rate: f64, zero_for_one: bool) -> (f64, f64) {
-        if self.rate(zero_for_one) <= rate {
-            return (0.0, 0.0);
-        }
+    /// Approximate trade that brings that rate down to `rate`, which must not be above it, or
+    /// to the end of the loaded ticks.
+    pub(crate) fn trade_to(&self, rate: f64, zero_for_one: bool) -> Trade {
         let (t, index, step) = self.side(zero_for_one);
         let keep = self.keep();
         let target = if zero_for_one {
@@ -309,7 +309,7 @@ impl V3Pool {
             (root(self.sqrt_price), 0.0, 0.0)
         } else {
             let Some((cost, out)) = step else {
-                return (0.0, 0.0);
+                return Trade::default();
             };
             (
                 t.root[passed - 1],
@@ -317,6 +317,7 @@ impl V3Pool {
                 out as f64 + (t.out[passed] - t.out[index + 1]) as f64,
             )
         };
+        let mut slope = 0.0;
         if let Some(liquidity) = t.liquidity.get(passed.max(index)) {
             let l = *liquidity as f64;
             let (zero, one) = (
@@ -330,8 +331,13 @@ impl V3Pool {
             };
             input += i / keep;
             output += o;
+            slope = l * if zero_for_one { 1.0 / target } else { target } / (2.0 * keep);
         }
-        (input.min(self.max_in(zero_for_one) as f64), output)
+        Trade {
+            input: input.min(self.max_in(zero_for_one) as f64),
+            output,
+            slope,
+        }
     }
 
     /// The same quote by walking every step, as the contract does. Reference for tests and
