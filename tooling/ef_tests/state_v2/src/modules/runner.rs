@@ -19,8 +19,10 @@ use crate::modules::{
     error::RunnerError,
     report::{add_test_to_report, ensure_reports_dir},
     result_check::{PostCheckResult, check_test_case_results},
-    types::{Env, Test, TestCase, TransactionExpectedException, get_chain_config_from_fork},
-    utils::{effective_gas_price, load_initial_state},
+    types::{
+        Env, Test, TestCase, TransactionExpectedException, get_chain_config_from_fork, header_u64,
+    },
+    utils::{effective_gas_price, load_initial_state, required},
 };
 
 /// Runs all the tests that have been parsed.
@@ -84,7 +86,7 @@ pub async fn run_test(
 
         // Setup VM for transaction.
         let (mut db, initial_block_hash, storage, genesis) =
-            load_initial_state(test, &test_case.fork, true).await;
+            load_initial_state(test, &test_case.fork, true).await?;
         let env = get_vm_env_for_test(test.env, test_case)?;
         let tx = get_tx_from_test_case(test_case).await?;
         let tracer = LevmCallTracer::disabled();
@@ -212,13 +214,12 @@ pub fn get_vm_env_for_test(
         .get_fork_blob_schedule(test_env.current_timestamp.try_into().unwrap_or(u64::MAX))
         .unwrap_or_else(|| EVMConfig::canonical_values(test_case.fork));
     let config = EVMConfig::new(test_case.fork, blob_schedule);
-    let base_blob_fee_per_gas = get_base_fee_per_blob_gas(
-        test_env
-            .current_excess_blob_gas
-            .map(|x| x.try_into().unwrap()),
-        &config,
-    )
-    .map_err(|e| RunnerError::Custom(format!("Failed to get blob base fee: {e}")))?;
+    let block_excess_blob_gas = test_env
+        .current_excess_blob_gas
+        .map(|excess| header_u64("currentExcessBlobGas", excess))
+        .transpose()?;
+    let base_blob_fee_per_gas = get_base_fee_per_blob_gas(block_excess_blob_gas, &config)
+        .map_err(|e| RunnerError::Custom(format!("Failed to get blob base fee: {e}")))?;
     let base_fee_per_gas = test_env.current_base_fee.unwrap_or_default();
     let frame_tx = frame_tx_from_txbytes(test_case);
     let gas_price = match &frame_tx {
@@ -234,9 +235,9 @@ pub fn get_vm_env_for_test(
         origin: test_case.sender,
         gas_limit: test_case.gas,
         config,
-        block_number: test_env.current_number.try_into().unwrap(),
+        block_number: header_u64("currentNumber", test_env.current_number)?,
         coinbase: test_env.current_coinbase,
-        timestamp: test_env.current_timestamp.try_into().unwrap(),
+        timestamp: header_u64("currentTimestamp", test_env.current_timestamp)?,
         prev_randao: test_env.current_random,
         difficulty: test_env.current_difficulty,
         slot_number: test_env.slot_number.unwrap_or_default(),
@@ -244,9 +245,7 @@ pub fn get_vm_env_for_test(
         base_fee_per_gas,
         base_blob_fee_per_gas,
         gas_price,
-        block_excess_blob_gas: test_env
-            .current_excess_blob_gas
-            .map(|x| x.try_into().unwrap()),
+        block_excess_blob_gas,
         block_blob_gas_used: None,
         tx_blob_hashes: test_case.blob_versioned_hashes.clone(),
         tx_max_priority_fee_per_gas: test_case.max_priority_fee_per_gas,
@@ -312,6 +311,7 @@ pub fn tx_from_fields(test_case: &TestCase) -> Result<Transaction, RunnerError> 
     let nonce = test_case.nonce;
     let to = test_case.to.clone();
     let chain_id = 1; // It's actually in the test config but it's always 1 I believe.
+    let fee = |field: &str, value: Option<U256>| header_u64(field, required(field, value)?);
     let access_list = test_case
         .access_list
         .iter()
@@ -333,12 +333,11 @@ pub fn tx_from_fields(test_case: &TestCase) -> Result<Transaction, RunnerError> 
                 .collect(),
             chain_id,
             nonce,
-            max_priority_fee_per_gas: test_case
-                .max_priority_fee_per_gas
-                .unwrap()
-                .try_into()
-                .unwrap(),
-            max_fee_per_gas: test_case.max_fee_per_gas.unwrap().try_into().unwrap(),
+            max_priority_fee_per_gas: fee(
+                "maxPriorityFeePerGas",
+                test_case.max_priority_fee_per_gas,
+            )?,
+            max_fee_per_gas: fee("maxFeePerGas", test_case.max_fee_per_gas)?,
             gas_limit: test_case.gas,
             ..Default::default()
         })
@@ -346,12 +345,11 @@ pub fn tx_from_fields(test_case: &TestCase) -> Result<Transaction, RunnerError> 
         Transaction::EIP4844Transaction(EIP4844Transaction {
             chain_id,
             nonce,
-            max_priority_fee_per_gas: test_case
-                .max_priority_fee_per_gas
-                .unwrap()
-                .try_into()
-                .unwrap(),
-            max_fee_per_gas: test_case.max_fee_per_gas.unwrap().try_into().unwrap(),
+            max_priority_fee_per_gas: fee(
+                "maxPriorityFeePerGas",
+                test_case.max_priority_fee_per_gas,
+            )?,
+            max_fee_per_gas: fee("maxFeePerGas", test_case.max_fee_per_gas)?,
             gas: test_case.gas,
             to: match to {
                 TxKind::Call(to) => to,
@@ -364,15 +362,15 @@ pub fn tx_from_fields(test_case: &TestCase) -> Result<Transaction, RunnerError> 
             blob_versioned_hashes: test_case.blob_versioned_hashes.clone(),
             ..Default::default()
         })
-    } else if let (Some(max_priority_fee_per_gas), Some(max_fee_per_gas)) = (
-        test_case.max_priority_fee_per_gas,
-        test_case.max_fee_per_gas,
-    ) {
+    } else if test_case.max_priority_fee_per_gas.is_some() && test_case.max_fee_per_gas.is_some() {
         Transaction::EIP1559Transaction(EIP1559Transaction {
             chain_id,
             nonce,
-            max_priority_fee_per_gas: max_priority_fee_per_gas.try_into().unwrap(),
-            max_fee_per_gas: max_fee_per_gas.try_into().unwrap(),
+            max_priority_fee_per_gas: fee(
+                "maxPriorityFeePerGas",
+                test_case.max_priority_fee_per_gas,
+            )?,
+            max_fee_per_gas: fee("maxFeePerGas", test_case.max_fee_per_gas)?,
             gas_limit: test_case.gas,
             to,
             value,
@@ -385,7 +383,7 @@ pub fn tx_from_fields(test_case: &TestCase) -> Result<Transaction, RunnerError> 
         Transaction::EIP2930Transaction(EIP2930Transaction {
             chain_id,
             nonce,
-            gas_price: test_case.gas_price.unwrap(),
+            gas_price: required("gasPrice", test_case.gas_price)?,
             gas_limit: test_case.gas,
             to,
             value,
@@ -396,7 +394,7 @@ pub fn tx_from_fields(test_case: &TestCase) -> Result<Transaction, RunnerError> 
     } else {
         Transaction::LegacyTransaction(LegacyTransaction {
             nonce,
-            gas_price: test_case.gas_price.unwrap(),
+            gas_price: required("gasPrice", test_case.gas_price)?,
             gas: test_case.gas,
             to,
             value,

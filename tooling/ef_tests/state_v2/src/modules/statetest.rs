@@ -79,7 +79,7 @@ pub async fn execute_case(
     tracer: Option<OpcodeTracerConfig>,
 ) -> Result<CaseExecution, RunnerError> {
     let (mut db, initial_block_hash, storage, _genesis) =
-        load_initial_state(test, &test_case.fork, true).await;
+        load_initial_state(test, &test_case.fork, true).await?;
 
     let rejected = |reason: String, storage: Store| CaseExecution {
         steps: Vec::new(),

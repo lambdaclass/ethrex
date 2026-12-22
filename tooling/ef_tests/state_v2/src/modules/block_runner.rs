@@ -34,8 +34,8 @@ use crate::modules::types::TestCase;
 use crate::modules::{
     error::RunnerError,
     runner::{get_tx_from_test_case, get_vm_env_for_test},
-    types::Test,
-    utils::load_initial_state,
+    types::{Test, header_u64},
+    utils::{load_initial_state, required},
 };
 
 pub async fn run_tests(tests: Vec<Test>) -> Result<(), RunnerError> {
@@ -93,12 +93,18 @@ fn block_receipts(tx: &Transaction, report: &ExecutionReport) -> (Vec<Receipt>, 
 /// it yet, on the test's pre-state records, the block's system calls included. A block that
 /// fails to execute records none and gets the zero hash: its import fails as well, on what
 /// the execution failed on.
-async fn block_access_list_hash(test: &Test, fork: &Fork, block: &Block) -> H256 {
-    let (mut db, ..) = load_initial_state(test, fork, false).await;
-    match LEVM::execute_block(block, &mut db, VMType::L1, &NativeCrypto, None) {
-        Ok((_, Some(access_list))) => access_list.compute_hash(&NativeCrypto),
-        _ => H256::zero(),
-    }
+async fn block_access_list_hash(
+    test: &Test,
+    fork: &Fork,
+    block: &Block,
+) -> Result<H256, RunnerError> {
+    let (mut db, ..) = load_initial_state(test, fork, false).await?;
+    Ok(
+        match LEVM::execute_block(block, &mut db, VMType::L1, &NativeCrypto, None) {
+            Ok((_, Some(access_list))) => access_list.compute_hash(&NativeCrypto),
+            _ => H256::zero(),
+        },
+    )
 }
 
 pub async fn run_test(test: &Test, test_case: &TestCase) -> Result<(), RunnerError> {
@@ -108,7 +114,7 @@ pub async fn run_test(test: &Test, test_case: &TestCase) -> Result<(), RunnerErr
     let tracer = LevmCallTracer::disabled();
 
     let (mut db, initial_block_hash, store, _genesis) =
-        load_initial_state(test, &test_case.fork, false).await;
+        load_initial_state(test, &test_case.fork, false).await?;
     let mut vm = VM::new(
         env.clone(),
         &mut db,
@@ -168,13 +174,10 @@ pub async fn run_test(test: &Test, test_case: &TestCase) -> Result<(), RunnerErr
             _ => Some(0),
         };
 
-        let excess_blob_gas = Some(
-            test.env
-                .current_excess_blob_gas
-                .unwrap_or_default()
-                .try_into()
-                .unwrap(),
-        );
+        let excess_blob_gas = Some(header_u64(
+            "currentExcessBlobGas",
+            test.env.current_excess_blob_gas.unwrap_or_default(),
+        )?);
         let parent_beacon_block_root = Some(H256::zero());
         // Prague added requests; the forks after it inherit the same mechanism.
         let requests_hash = (fork >= Fork::Prague).then_some(*DEFAULT_REQUESTS_HASH);
@@ -189,8 +192,9 @@ pub async fn run_test(test: &Test, test_case: &TestCase) -> Result<(), RunnerErr
     };
     // Amsterdam added the slot number (EIP-7843) and the access list hash (EIP-7928) below.
     let amsterdam = fork >= Fork::Amsterdam;
-    let slot_number =
-        amsterdam.then(|| test.env.slot_number.unwrap_or_default().try_into().unwrap());
+    let slot_number = amsterdam
+        .then(|| header_u64("slotNumber", test.env.slot_number.unwrap_or_default()))
+        .transpose()?;
 
     let mut header = BlockHeader {
         hash: Default::default(), // It is initialized later with block.hash().
@@ -209,11 +213,14 @@ pub async fn run_test(test: &Test, test_case: &TestCase) -> Result<(), RunnerErr
         number: 1, // In Ethereum state tests, the block being constructed is always the first block after genesis, which has block number 1.
         gas_limit: test.env.current_gas_limit,
         gas_used,
-        timestamp: test.env.current_timestamp.try_into().unwrap(),
+        timestamp: header_u64("currentTimestamp", test.env.current_timestamp)?,
         extra_data: Bytes::new(),
         prev_randao: test.env.current_random.unwrap_or_default(),
         nonce: 0,
-        base_fee_per_gas: test.env.current_base_fee.map(|f| f.try_into().unwrap()),
+        base_fee_per_gas: Some(header_u64(
+            "currentBaseFee",
+            required("currentBaseFee", test.env.current_base_fee)?,
+        )?),
         withdrawals_root,
         blob_gas_used,
         excess_blob_gas,
@@ -225,7 +232,7 @@ pub async fn run_test(test: &Test, test_case: &TestCase) -> Result<(), RunnerErr
     };
     if amsterdam {
         let block = Block::new(header.clone(), body.clone());
-        header.block_access_list_hash = Some(block_access_list_hash(test, &fork, &block).await);
+        header.block_access_list_hash = Some(block_access_list_hash(test, &fork, &block).await?);
     }
     let block = Block::new(header, body);
 
@@ -427,7 +434,9 @@ mod tests {
             undecodable.tx_bytes.truncate(2);
             assert!(needs_txbytes_validation(&undecodable));
 
-            let (mut db, _, _, genesis) = load_initial_state(&test, &test_case.fork, false).await;
+            let (mut db, _, _, genesis) = load_initial_state(&test, &test_case.fork, false)
+                .await
+                .unwrap();
             let env = get_vm_env_for_test(test.env, test_case).unwrap();
             let tx = get_tx_from_test_case(test_case).await.unwrap();
             let report = VM::new(

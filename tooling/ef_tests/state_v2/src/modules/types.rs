@@ -12,7 +12,8 @@ use ethrex_common::{
     Address, Bytes, H160, H256, U256,
     constants::GAS_PER_BLOB,
     types::{
-        AuthorizationTuple, BASE_FEE_MAX_CHANGE_DENOMINATOR, Fork, Genesis, GenesisAccount, TxKind,
+        AuthorizationTuple, BASE_FEE_MAX_CHANGE_DENOMINATOR, BlockHeader, Fork, ForkBlobSchedule,
+        Genesis, GenesisAccount, TxKind, calc_excess_blob_gas,
     },
 };
 use ethrex_common::{
@@ -333,21 +334,100 @@ pub fn get_chain_config_from_fork(fork: &Fork) -> ChainConfig {
     basic_chain_config
 }
 
-pub fn genesis_from_test_and_fork(test: &Test, fork: &Fork) -> Genesis {
+/// A fixture's `field` as the 64-bit integer a block header holds it as. A wider value is the
+/// fixture's error: no block has it.
+pub fn header_u64(field: &str, value: U256) -> Result<u64, RunnerError> {
+    u64::try_from(value)
+        .map_err(|_| RunnerError::Custom(format!("{field} {value:#x} does not fit in 64 bits")))
+}
+
+/// The base fee of a parent that used no gas and whose child's is `child`, in which
+/// `calculate_base_fee_per_gas` lowers it by an eighth, rounded down: `parent - parent / 8`
+/// is `child` for `parent = child * 8 / 7`, whatever the remainders.
+fn parent_base_fee(child: u64) -> Result<u64, RunnerError> {
+    u64::try_from(u128::from(child) * BASE_FEE_MAX_CHANGE_DENOMINATOR / 7).map_err(|_| {
+        RunnerError::Custom(format!(
+            "no parent has the base fee that leads to currentBaseFee {child}"
+        ))
+    })
+}
+
+/// The excess blob gas and blob gas used of a parent of base fee `base_fee` whose child's
+/// excess blob gas `calc_excess_blob_gas` finds to be `excess`, `None` when no parent of that
+/// base fee has such a child.
+///
+/// EIP-7918 updates the excess in two ways, by which of the parent's fees prices a blob higher,
+/// so the parent's excess depends on its base fee: from Osaka on, one the target above
+/// `excess` leads to it only while its blob base fee is at least the reserve price. Each blob
+/// count a parent can carry gives one candidate under each update, and the node's own function
+/// says which of them holds.
+fn parent_blob_gas(
+    excess: u64,
+    base_fee: u64,
+    schedule: ForkBlobSchedule,
+    fork: Fork,
+) -> Option<(u64, u64)> {
+    let gas_per_blob = u64::from(GAS_PER_BLOB);
+    let (target, max) = (u64::from(schedule.target), u64::from(schedule.max));
+    (0..=max).find_map(|blobs| {
+        let blob_gas_used = blobs.checked_mul(gas_per_blob)?;
+        let over_target = target
+            .checked_mul(gas_per_blob)
+            .and_then(|target_gas| excess.checked_add(target_gas))
+            .and_then(|sum| sum.checked_sub(blob_gas_used));
+        let under_reserve_price = blob_gas_used
+            .checked_mul(max.saturating_sub(target))
+            .and_then(|scaled| scaled.checked_div(max))
+            .and_then(|added| excess.checked_sub(added));
+        [over_target, under_reserve_price]
+            .into_iter()
+            .flatten()
+            .filter(|parent_excess| parent_excess.checked_add(blob_gas_used).is_some())
+            .find(|parent_excess| {
+                let parent = BlockHeader {
+                    base_fee_per_gas: Some(base_fee),
+                    excess_blob_gas: Some(*parent_excess),
+                    blob_gas_used: Some(blob_gas_used),
+                    ..Default::default()
+                };
+                calc_excess_blob_gas(&parent, schedule, fork) == excess
+            })
+            .map(|parent_excess| (parent_excess, blob_gas_used))
+    })
+}
+
+/// The genesis holding the test's pre-state, whose block is a parent the test's block can
+/// follow: its base fee and blob gas are those that lead to the block's by the rules header
+/// validation applies.
+///
+/// A state test can name an excess blob gas no parent leads to at its base fee. It runs all
+/// the same, as only a block has a parent: imported as one, its header is refused.
+pub fn genesis_from_test_and_fork(test: &Test, fork: &Fork) -> Result<Genesis, RunnerError> {
     let chain_config = get_chain_config_from_fork(fork);
+    let base_fee = test
+        .env
+        .current_base_fee
+        .ok_or_else(|| RunnerError::Custom("currentBaseFee is missing".to_string()))?;
+    let base_fee_per_gas = parent_base_fee(header_u64("currentBaseFee", base_fee)?)?;
 
-    let genesis_excess_blob_gas = if let Some(excess_blob_gas) = test.env.current_excess_blob_gas {
-        // The target of the schedule the fork runs with: its own, or the one it inherits.
-        let target = chain_config
-            .get_fork_blob_schedule(0)
-            .map_or(0, |schedule| schedule.target);
+    let excess_blob_gas = test
+        .env
+        .current_excess_blob_gas
+        .map(|excess| header_u64("currentExcessBlobGas", excess))
+        .transpose()?;
+    // The schedule the fork runs with: its own, or the one it inherits.
+    let (excess_blob_gas, blob_gas_used) =
+        match (excess_blob_gas, chain_config.get_fork_blob_schedule(0)) {
+            (Some(excess), Some(schedule)) => {
+                let (parent_excess, blob_gas_used) =
+                    parent_blob_gas(excess, base_fee_per_gas, schedule, *fork)
+                        .unwrap_or((excess, 0));
+                (Some(parent_excess), Some(blob_gas_used))
+            }
+            (excess, _) => (excess, None),
+        };
 
-        Some(u64::try_from(excess_blob_gas).unwrap() + target as u64 * GAS_PER_BLOB as u64)
-    } else {
-        None
-    };
-
-    Genesis {
+    Ok(Genesis {
         alloc: {
             let mut alloc = BTreeMap::new();
             for (account, account_state) in &test.pre {
@@ -360,12 +440,11 @@ pub fn genesis_from_test_and_fork(test: &Test, fork: &Fork) -> Genesis {
         timestamp: 0,
         config: chain_config,
         gas_limit: test.env.current_gas_limit,
-        base_fee_per_gas: (u64::try_from(test.env.current_base_fee.unwrap()).unwrap()
-            * BASE_FEE_MAX_CHANGE_DENOMINATOR as u64)
-            .checked_div(7), // This was VERY carefully calculated so that the header passes validations in calculate_base_fee_per_gas
-        excess_blob_gas: genesis_excess_blob_gas,
+        base_fee_per_gas: Some(base_fee_per_gas),
+        excess_blob_gas,
+        blob_gas_used,
         ..Default::default()
-    }
+    })
 }
 
 /// General information about the test. Matches the `_info` field in the `.json` file.
@@ -630,6 +709,7 @@ pub struct RawTransaction {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ethrex_common::types::{ELASTICITY_MULTIPLIER, calculate_base_fee_per_gas};
 
     /// Each test fork runs with the blob schedule EEST and geth give it:
     /// Prague's for Prague and Osaka, BPO2's for Amsterdam and Hegota (EIP-7892: a
@@ -643,6 +723,99 @@ mod tests {
         assert_eq!(at(Fork::Osaka), Some(schedule.osaka));
         assert_eq!(at(Fork::Amsterdam), Some(schedule.bpo2));
         assert_eq!(at(Fork::Hegota), Some(schedule.bpo2));
+    }
+
+    /// The genesis of a test is a parent whose child, by the rules header validation applies,
+    /// has the test's base fee and excess blob gas, at every fork and under both of EIP-7918's
+    /// updates.
+    #[test]
+    fn the_genesis_leads_to_the_base_fee_and_excess_blob_gas_of_its_test() {
+        let gas_per_blob = u64::from(GAS_PER_BLOB);
+        let json = fixture_json(false);
+        let mut test = serde_json::from_str::<Tests>(&json).unwrap().0.remove(0);
+        test.env.current_gas_limit = 30_000_000;
+        let header = |test: &Test, fork: Fork| {
+            genesis_from_test_and_fork(test, &fork)
+                .unwrap()
+                .get_block()
+                .header
+        };
+        let child_excess = |parent: &BlockHeader, fork: Fork| {
+            let schedule = get_chain_config_from_fork(&fork)
+                .get_fork_blob_schedule(1)
+                .expect("a blob schedule");
+            calc_excess_blob_gas(parent, schedule, fork)
+        };
+        for fork in [
+            Fork::Cancun,
+            Fork::Prague,
+            Fork::Osaka,
+            Fork::Amsterdam,
+            Fork::Hegota,
+        ] {
+            for base_fee in [
+                0,
+                1,
+                6,
+                7,
+                8,
+                13,
+                14,
+                16,
+                70,
+                1_000_000_007,
+                u64::MAX / 8 * 7,
+            ] {
+                for excess in [
+                    0,
+                    5 * gas_per_blob,
+                    14 * gas_per_blob + 1,
+                    200 * gas_per_blob,
+                ] {
+                    test.env.current_base_fee = Some(base_fee.into());
+                    test.env.current_excess_blob_gas = Some(excess.into());
+                    let parent = header(&test, fork);
+                    let what = format!("{fork:?}, base fee {base_fee}, excess {excess}");
+                    assert_eq!(
+                        calculate_base_fee_per_gas(
+                            parent.gas_limit,
+                            parent.gas_limit,
+                            parent.gas_used,
+                            parent.base_fee_per_gas.unwrap(),
+                            ELASTICITY_MULTIPLIER,
+                        ),
+                        Some(base_fee),
+                        "{what}"
+                    );
+                    assert_eq!(child_excess(&parent, fork), excess, "{what}");
+                }
+            }
+        }
+
+        // The case of a reserve price above the blob base fee: the parent has no excess, where
+        // the target's would lead to 14 blobs' worth of it.
+        test.env.current_base_fee = Some(70.into());
+        test.env.current_excess_blob_gas = Some(U256::zero());
+        let parent = header(&test, Fork::Hegota);
+        assert_eq!(parent.base_fee_per_gas, Some(80));
+        assert_eq!(parent.excess_blob_gas, Some(0));
+        let over_target = BlockHeader {
+            excess_blob_gas: Some(14 * gas_per_blob),
+            ..parent
+        };
+        assert_eq!(child_excess(&over_target, Fork::Hegota), 14 * gas_per_blob);
+
+        // No parent leads to one blob of excess at this base fee. A state test has a genesis
+        // all the same, and only its import as a block finds the header invalid.
+        test.env.current_excess_blob_gas = Some(gas_per_blob.into());
+        let parent = header(&test, Fork::Hegota);
+        assert_ne!(child_excess(&parent, Fork::Hegota), gas_per_blob);
+
+        // The largest numbers a header holds overflow nothing.
+        test.env.current_excess_blob_gas = Some(u64::MAX.into());
+        header(&test, Fork::Hegota);
+        test.env.current_base_fee = Some(u64::MAX.into());
+        assert!(genesis_from_test_and_fork(&test, &Fork::Hegota).is_err());
     }
 
     /// Minimal fixture body — Tests::deserialize parses every test object as a
