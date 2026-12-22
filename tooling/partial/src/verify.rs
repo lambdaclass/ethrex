@@ -1068,6 +1068,73 @@ mod tests {
         ));
     }
 
+    /// A frame receipt decoded from a peer carries its frames' logs, which the header's logs
+    /// bloom covers: the block's receipts verify, and would not without those logs.
+    #[test]
+    fn frame_receipts_decoded_from_a_peer_verify_against_the_header_bloom() {
+        use ethrex_common::types::{FRAME_RECEIPT_STATUS_SUCCESS, FrameReceipt, Log, TxType};
+        let log = |n: u64| Log {
+            address: Address::from_low_u64_be(n),
+            topics: vec![H256::from_low_u64_be(n)],
+            data: bytes::Bytes::new(),
+        };
+        let frame = |logs| FrameReceipt {
+            status: FRAME_RECEIPT_STATUS_SUCCESS,
+            gas_used: 21_000,
+            state_gas_used: 0,
+            logs,
+        };
+        let executed = vec![
+            Receipt {
+                tx_type: TxType::Frame,
+                succeeded: true,
+                cumulative_gas_used: 42_000,
+                logs: vec![log(1), log(2)],
+                payer: Some(Address::from_low_u64_be(9)),
+                frame_receipts: Some(vec![frame(vec![log(1)]), frame(vec![log(2)])]),
+            },
+            Receipt::new(TxType::EIP1559, true, 63_000, vec![log(3)]),
+        ];
+        let (receipts_root, logs_bloom) =
+            compute_receipts_root_and_logs_bloom(&executed, &NativeCrypto);
+        let block = BlockHeader {
+            receipts_root,
+            logs_bloom,
+            ..Default::default()
+        };
+        let verified = header(
+            TrustedHash::attested(block.compute_block_hash(&NativeCrypto)),
+            block,
+        )
+        .unwrap();
+
+        let decoded: Vec<Receipt> = executed
+            .iter()
+            .map(|receipt| Receipt::decode(&receipt.encode_to_vec()).unwrap())
+            .collect();
+        let receipts = super::receipts(verified.clone(), decoded).unwrap();
+        assert_eq!(receipts.receipts(), executed.as_slice());
+        // The consensus encoding leaves a frame receipt's top-level logs out, so only the
+        // logs bloom can tell them missing.
+        let without_frame_logs = executed
+            .iter()
+            .map(|receipt| match receipt.tx_type {
+                TxType::Frame => Receipt {
+                    logs: Vec::new(),
+                    ..receipt.clone()
+                },
+                _ => receipt.clone(),
+            })
+            .collect();
+        assert!(matches!(
+            super::receipts(verified, without_frame_logs),
+            Err(VerifyError::Root {
+                part: BlockPart::LogsBloom,
+                ..
+            })
+        ));
+    }
+
     #[tokio::test]
     async fn body_receipts_and_bal_are_checked_against_the_header() {
         let mut world = World::new().await;
