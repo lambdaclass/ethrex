@@ -1013,6 +1013,7 @@ impl PeerHandler {
     }
 
     /// Requests block bodies from any suitable peer given their block headers and validates them
+    /// Asks for the first [`MAX_BLOCK_BODIES_TO_REQUEST`] of them at most
     /// Returns the requested block bodies, or the requested header whose committed body proves
     /// its block invalid, or None if:
     /// - There are no available peers (the node just started up or was rejected by all other nodes)
@@ -1022,6 +1023,10 @@ impl PeerHandler {
         &mut self,
         block_headers: &[BlockHeader],
     ) -> Result<Option<BlockBodiesOutcome>, PeerHandlerError> {
+        // An answer with more bodies than this does not decode.
+        let block_headers = block_headers
+            .get(..MAX_BLOCK_BODIES_TO_REQUEST)
+            .unwrap_or(block_headers);
         let block_hashes: Vec<H256> = block_headers.iter().map(|h| h.hash()).collect();
 
         for _ in 0..REQUEST_RETRY_ATTEMPTS {
@@ -1747,6 +1752,26 @@ mod tests {
             assert_eq!(*invalid.header, headers[1], "{what}");
             assert_eq!((score, asked), (1, 1), "{what}");
         }
+    }
+
+    /// A request SHALL not ask for more bodies than an answer can hold, or an honest peer that
+    /// serves them all would be disconnected.
+    #[tokio::test]
+    async fn a_request_asks_for_no_more_bodies_than_an_answer_can_hold() {
+        let blocks = vec![vec![]; MAX_BLOCK_BODIES_TO_REQUEST + 1];
+        let headers = headers_committing_to(&blocks);
+        let store = ethrex_storage::Store::new("", ethrex_storage::EngineType::InMemory)
+            .expect("in-memory store");
+        let mut peers = handler(&store);
+        connect(&peers, &store, 1, vec![], |hashes| {
+            vec![encoded_body(&[]); hashes.len()]
+        })
+        .await;
+        let outcome = peers.request_block_bodies(&headers).await.expect("a table");
+        let Some(BlockBodiesOutcome::Bodies(bodies)) = outcome else {
+            panic!("{outcome:?}");
+        };
+        assert_eq!(bodies.len(), MAX_BLOCK_BODIES_TO_REQUEST);
     }
 
     /// The same holds when the peer skipped blocks it does not have. The bodies kept SHALL

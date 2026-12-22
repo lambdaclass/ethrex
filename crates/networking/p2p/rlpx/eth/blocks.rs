@@ -1,6 +1,9 @@
-use crate::rlpx::{
-    message::RLPxMessage,
-    utils::{snappy_compress, snappy_decompress},
+use crate::{
+    rlpx::{
+        message::RLPxMessage,
+        utils::{snappy_compress, snappy_decompress},
+    },
+    snap::constants::MAX_BLOCK_BODIES_TO_REQUEST,
 };
 use bytes::BufMut;
 use ethrex_common::{
@@ -625,13 +628,35 @@ impl RLPxMessage for BlockBodies {
         let decompressed_data = snappy_decompress(msg_data)?;
         let decoder = Decoder::new(&decompressed_data)?;
         let (id, decoder): (u64, _) = decoder.decode_field("request-id")?;
-        let (block_bodies, decoder) = decoder.decode_field("blockBodies")?;
+        let (block_bodies, decoder) = decoder.get_encoded_item_ref()?;
         if !decoder.finish()?.is_empty() {
             return Err(RLPDecodeError::InvalidLength);
         }
+        let block_bodies = decode_bodies(block_bodies)?;
 
         Ok(Self { id, block_bodies })
     }
+}
+
+/// Decodes the RLP list of bodies of a [`BlockBodies`] message.
+///
+/// Fails at the first body past [`MAX_BLOCK_BODIES_TO_REQUEST`], the most this node asks for at
+/// once, before decoding it. An empty body takes 3 bytes, so a message can hold millions, each
+/// many times larger once decoded.
+fn decode_bodies(encoded: &[u8]) -> Result<Vec<DecodedBlockBody>, RLPDecodeError> {
+    let (true, mut remaining, _) = decode_rlp_item(encoded)? else {
+        return Err(RLPDecodeError::UnexpectedString);
+    };
+    let mut bodies = Vec::new();
+    while !remaining.is_empty() {
+        if bodies.len() == MAX_BLOCK_BODIES_TO_REQUEST {
+            return Err(RLPDecodeError::InvalidLength);
+        }
+        let (body, rest) = DecodedBlockBody::decode_unfinished(remaining)?;
+        bodies.push(body);
+        remaining = rest;
+    }
+    Ok(bodies)
 }
 
 /// An in-memory store holding a canonical chain of `len` headers (`len > 0`), numbered
@@ -707,7 +732,8 @@ mod block_bodies_tests {
     };
     use ethrex_common::types::{
         EIP1559Transaction, EIP2930Transaction, EIP4844Transaction, EIP7702Transaction,
-        FrameTransaction, LegacyTransaction, compute_transactions_root,
+        FeeTokenTransaction, FrameTransaction, LegacyTransaction, PrivilegedL2Transaction,
+        compute_transactions_root,
     };
 
     /// A header after Shanghai that commits to the given transactions, each as the trie holds
@@ -743,6 +769,8 @@ mod block_bodies_tests {
             Transaction::EIP4844Transaction(EIP4844Transaction::default()),
             Transaction::EIP7702Transaction(EIP7702Transaction::default()),
             Transaction::FrameTransaction(FrameTransaction::default()),
+            Transaction::PrivilegedL2Transaction(PrivilegedL2Transaction::default()),
+            Transaction::FeeTokenTransaction(FeeTokenTransaction::default()),
         ];
         let blocks = types.iter().map(|tx| vec![tx.clone()]).chain(
             [0, 6, 15, 16, 17, 130].map(|len| types.iter().cycle().take(len).cloned().collect()),
@@ -960,6 +988,34 @@ mod block_bodies_tests {
             trie_values(&over_the_limit),
             Err(RLPDecodeError::InvalidLength)
         );
+    }
+
+    /// A message SHALL be refused at the first body past what a request can ask for, whatever
+    /// follows it: here bytes that do not decode as a body, which SHALL go unread.
+    #[test]
+    fn a_message_with_more_bodies_than_a_request_asks_for_does_not_decode() {
+        for body in [
+            list(&[list(&[]), list(&[])]),
+            encoded_body(&[]),
+            encoded_body(&[vec![0x05, 0xc0]]),
+        ] {
+            let mut bodies = vec![body; MAX_BLOCK_BODIES_TO_REQUEST];
+            let message = BlockBodies::decode(&block_bodies_payload(7, &bodies)).unwrap();
+            assert_eq!(message.id, 7);
+            assert_eq!(message.block_bodies.len(), MAX_BLOCK_BODIES_TO_REQUEST);
+
+            for excess in [bodies[0].clone(), vec![0x01]] {
+                bodies.push(excess);
+                let refused = BlockBodies::decode(&block_bodies_payload(7, &bodies));
+                assert_eq!(
+                    refused.map(|message| message.block_bodies.len()),
+                    Err(RLPDecodeError::InvalidLength)
+                );
+                bodies.pop();
+            }
+        }
+        let empty = BlockBodies::decode(&block_bodies_payload(7, &[])).unwrap();
+        assert!(empty.block_bodies.is_empty());
     }
 
     /// The node SHALL serve its blocks as before, and fail rather than serve an undecodable
