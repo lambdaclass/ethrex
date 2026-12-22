@@ -560,7 +560,7 @@ mod tests {
         }));
         let tx = Transaction::EIP1559Transaction(EIP1559Transaction {
             chain_id: 1,
-            max_fee_per_gas: 1,
+            max_fee_per_gas: U256::from(1u64),
             gas_limit,
             to: TxKind::Call(Address::from_low_u64_be(TARGET)),
             ..Default::default()

@@ -88,8 +88,8 @@ fn signed_eip1559_transfer(
     let mut tx = EIP1559Transaction {
         chain_id,
         nonce,
-        max_priority_fee_per_gas: 1,
-        max_fee_per_gas,
+        max_priority_fee_per_gas: U256::from(1u64),
+        max_fee_per_gas: U256::from(max_fee_per_gas),
         gas_limit: 21_000,
         to: TxKind::Call(to),
         value,

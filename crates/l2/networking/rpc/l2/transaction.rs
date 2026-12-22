@@ -234,8 +234,8 @@ impl RpcHandler for SponsoredTx {
         match tx {
             SendRawTransactionRequest::EIP7702(ref mut tx) => {
                 tx.gas_limit = gas_limit;
-                tx.max_fee_per_gas = max_fee_per_gas;
-                tx.max_priority_fee_per_gas = max_priority_fee_per_gas;
+                tx.max_fee_per_gas = U256::from(max_fee_per_gas);
+                tx.max_priority_fee_per_gas = U256::from(max_priority_fee_per_gas);
                 tx.nonce = nonce;
                 tx.sign_inplace(&signer)
                     .await
@@ -243,8 +243,8 @@ impl RpcHandler for SponsoredTx {
             }
             SendRawTransactionRequest::EIP1559(ref mut tx) => {
                 tx.gas_limit = gas_limit;
-                tx.max_fee_per_gas = max_fee_per_gas;
-                tx.max_priority_fee_per_gas = max_priority_fee_per_gas;
+                tx.max_fee_per_gas = U256::from(max_fee_per_gas);
+                tx.max_priority_fee_per_gas = U256::from(max_priority_fee_per_gas);
                 tx.nonce = nonce;
                 tx.sign_inplace(&signer)
                     .await

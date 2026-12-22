@@ -4386,8 +4386,8 @@ mod payload_lifecycle_tests {
         let tx = Transaction::EIP1559Transaction(EIP1559Transaction {
             chain_id,
             nonce,
-            max_priority_fee_per_gas: tip,
-            max_fee_per_gas: 1_000_000_000_000 + tip,
+            max_priority_fee_per_gas: U256::from(tip),
+            max_fee_per_gas: U256::from(1_000_000_000_000 + tip),
             gas_limit,
             to: TxKind::Call(Address::from_low_u64_be(0xdead)),
             value: U256::from(1u64),
@@ -6848,8 +6848,8 @@ mod payload_lifecycle_tests {
                 let tx = Transaction::EIP1559Transaction(EIP1559Transaction {
                     chain_id,
                     nonce,
-                    max_priority_fee_per_gas: tip,
-                    max_fee_per_gas: 1_000_000_000_000 + tip,
+                    max_priority_fee_per_gas: U256::from(tip),
+                    max_fee_per_gas: U256::from(1_000_000_000_000 + tip),
                     gas_limit: 16_500_000,
                     to: TxKind::Call(Address::from_low_u64_be(0xdead)),
                     value: U256::zero(),
@@ -6869,8 +6869,8 @@ mod payload_lifecycle_tests {
                 let tx = Transaction::EIP7702Transaction(EIP7702Transaction {
                     chain_id,
                     nonce,
-                    max_priority_fee_per_gas: tip,
-                    max_fee_per_gas: 1_000_000_000_000 + tip,
+                    max_priority_fee_per_gas: U256::from(tip),
+                    max_fee_per_gas: U256::from(1_000_000_000_000 + tip),
                     gas_limit: 500_000,
                     to: Address::from_low_u64_be(0xdead),
                     value: U256::zero(),
@@ -7153,8 +7153,8 @@ mod payload_lifecycle_tests {
             let tx = Transaction::EIP1559Transaction(EIP1559Transaction {
                 chain_id,
                 nonce,
-                max_priority_fee_per_gas: tip,
-                max_fee_per_gas: 1_000_000_000_000 + tip,
+                max_priority_fee_per_gas: U256::from(tip),
+                max_fee_per_gas: U256::from(1_000_000_000_000 + tip),
                 gas_limit,
                 to: TxKind::Call(Address::from_low_u64_be(0xdead)),
                 value: U256::from(1u64),
@@ -7279,8 +7279,8 @@ mod payload_lifecycle_tests {
         let tx_v1 = Transaction::EIP4844Transaction(EIP4844Transaction {
             chain_id,
             nonce: 0,
-            max_priority_fee_per_gas: 20,
-            max_fee_per_gas: 1_000_000_000_000,
+            max_priority_fee_per_gas: U256::from(20u64),
+            max_fee_per_gas: U256::from(1_000_000_000_000u64),
             gas: 21_000,
             to: Address::from_low_u64_be(0xdead),
             value: U256::zero(),
@@ -7298,8 +7298,8 @@ mod payload_lifecycle_tests {
         let tx_v0 = Transaction::EIP4844Transaction(EIP4844Transaction {
             chain_id,
             nonce: 0,
-            max_priority_fee_per_gas: 10,
-            max_fee_per_gas: 1_000_000_000_000,
+            max_priority_fee_per_gas: U256::from(10u64),
+            max_fee_per_gas: U256::from(1_000_000_000_000u64),
             gas: 21_000,
             to: Address::from_low_u64_be(0xdead),
             value: U256::zero(),
@@ -7389,8 +7389,8 @@ mod payload_lifecycle_tests {
         let tx = Transaction::EIP4844Transaction(EIP4844Transaction {
             chain_id,
             nonce: 0,
-            max_priority_fee_per_gas: 20,
-            max_fee_per_gas: 1_000_000_000_000,
+            max_priority_fee_per_gas: U256::from(20u64),
+            max_fee_per_gas: U256::from(1_000_000_000_000u64),
             gas: 21_000,
             to: Address::from_low_u64_be(0xdead),
             value: U256::zero(),
@@ -7448,8 +7448,8 @@ mod payload_lifecycle_tests {
         let tx_full = Transaction::EIP4844Transaction(EIP4844Transaction {
             chain_id,
             nonce: 0,
-            max_priority_fee_per_gas: 20,
-            max_fee_per_gas: 1_000_000_000_000,
+            max_priority_fee_per_gas: U256::from(20u64),
+            max_fee_per_gas: U256::from(1_000_000_000_000u64),
             gas: 21_000,
             to: Address::from_low_u64_be(0xdead),
             value: U256::zero(),
@@ -7467,8 +7467,8 @@ mod payload_lifecycle_tests {
         let tx_elided = Transaction::EIP4844Transaction(EIP4844Transaction {
             chain_id,
             nonce: 0,
-            max_priority_fee_per_gas: 20,
-            max_fee_per_gas: 1_000_000_000_000,
+            max_priority_fee_per_gas: U256::from(20u64),
+            max_fee_per_gas: U256::from(1_000_000_000_000u64),
             gas: 21_000,
             to: Address::from_low_u64_be(0xdead),
             value: U256::zero(),
@@ -7559,8 +7559,8 @@ mod payload_lifecycle_tests {
         let tx2 = Transaction::EIP1559Transaction(EIP1559Transaction {
             chain_id,
             nonce: 0,
-            max_priority_fee_per_gas: 50,
-            max_fee_per_gas: 1_000_000_000_050,
+            max_priority_fee_per_gas: U256::from(50u64),
+            max_fee_per_gas: U256::from(1_000_000_000_050u64),
             gas_limit: 21_000,
             to: TxKind::Call(Address::from_low_u64_be(0xbeef)),
             value: U256::from(1u64),
@@ -8037,8 +8037,8 @@ mod payload_lifecycle_tests {
             let tx = Transaction::EIP1559Transaction(EIP1559Transaction {
                 chain_id,
                 nonce: 0,
-                max_priority_fee_per_gas: 1_000_000_000,
-                max_fee_per_gas: 100_000_000_000,
+                max_priority_fee_per_gas: U256::from(1_000_000_000u64),
+                max_fee_per_gas: U256::from(100_000_000_000u64),
                 gas_limit: 100_000,
                 to: TxKind::Call(if is_contract {
                     contract_addr
@@ -8407,8 +8407,8 @@ mod payload_lifecycle_tests {
             let tx = Transaction::EIP1559Transaction(EIP1559Transaction {
                 chain_id,
                 nonce: 0,
-                max_priority_fee_per_gas: 1_000_000_000,
-                max_fee_per_gas: 100_000_000_000,
+                max_priority_fee_per_gas: U256::from(1_000_000_000u64),
+                max_fee_per_gas: U256::from(100_000_000_000u64),
                 gas_limit: 500_000,
                 to: TxKind::Call(if is_contract {
                     contract_addr

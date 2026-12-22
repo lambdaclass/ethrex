@@ -114,8 +114,8 @@ async fn create_selfdestruct_deploy_tx(
     let mut tx = Transaction::EIP1559Transaction(EIP1559Transaction {
         chain_id,
         nonce,
-        max_priority_fee_per_gas: 0,
-        max_fee_per_gas: TEST_MAX_FEE_PER_GAS,
+        max_priority_fee_per_gas: U256::from(0u64),
+        max_fee_per_gas: U256::from(TEST_MAX_FEE_PER_GAS),
         gas_limit: TEST_GAS_LIMIT,
         to: TxKind::Create,
         value: U256::zero(),
@@ -199,8 +199,8 @@ async fn batch_selfdestruct_created_account_no_spurious_state() {
     let mut tx2 = Transaction::EIP1559Transaction(EIP1559Transaction {
         chain_id,
         nonce: 1,
-        max_priority_fee_per_gas: 0,
-        max_fee_per_gas: TEST_MAX_FEE_PER_GAS,
+        max_priority_fee_per_gas: U256::from(0u64),
+        max_fee_per_gas: U256::from(TEST_MAX_FEE_PER_GAS),
         gas_limit: TEST_GAS_LIMIT,
         to: TxKind::Call(contract_address),
         value: U256::zero(),
@@ -307,8 +307,8 @@ async fn batch_cross_batch_blockhash_regression() {
     let mut tx1 = Transaction::EIP1559Transaction(EIP1559Transaction {
         chain_id,
         nonce: 0,
-        max_priority_fee_per_gas: 0,
-        max_fee_per_gas: TEST_MAX_FEE_PER_GAS,
+        max_priority_fee_per_gas: U256::from(0u64),
+        max_fee_per_gas: U256::from(TEST_MAX_FEE_PER_GAS),
         gas_limit: TEST_GAS_LIMIT,
         to: TxKind::Create,
         value: U256::zero(),
@@ -353,8 +353,8 @@ async fn batch_cross_batch_blockhash_regression() {
     let mut tx3 = Transaction::EIP1559Transaction(EIP1559Transaction {
         chain_id,
         nonce: 1,
-        max_priority_fee_per_gas: 0,
-        max_fee_per_gas: TEST_MAX_FEE_PER_GAS,
+        max_priority_fee_per_gas: U256::from(0u64),
+        max_fee_per_gas: U256::from(TEST_MAX_FEE_PER_GAS),
         gas_limit: TEST_GAS_LIMIT,
         to: TxKind::Call(contract_address),
         value: U256::zero(),

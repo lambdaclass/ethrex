@@ -146,11 +146,11 @@ fn eip1559_tx_for_test(nonce: u64) -> Transaction {
     Transaction::EIP1559Transaction(EIP1559Transaction {
         chain_id: 1,
         nonce,
-        max_fee_per_gas: nonce * BASE_PRICE_IN_WEI,
+        max_fee_per_gas: U256::from(nonce * BASE_PRICE_IN_WEI),
         // This is less than gas_price in legacy txs because we should add base_fee to it
         // base_fee is 10^9, so (nonce - 1) * 10^9 + base_fee equals the legacy gas_price
         // for the same nonce. For consistency, we use the same value here.
-        max_priority_fee_per_gas: (nonce - 1) * BASE_PRICE_IN_WEI,
+        max_priority_fee_per_gas: U256::from((nonce - 1) * BASE_PRICE_IN_WEI),
         gas_limit: 10000,
         to: TxKind::Create,
         value: 100.into(),

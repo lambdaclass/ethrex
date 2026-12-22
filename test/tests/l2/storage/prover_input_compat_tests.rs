@@ -18,6 +18,9 @@
 //! rows changes. To regenerate the archive for a future rkyv version, check
 //! out the old lockfile and run the ignored `write_prover_input_archive` test
 //! with `ETHREX_WRITE_PROVER_INPUT_ARCHIVE=<path>`.
+//!
+//! Regenerate it the same way when the archived layout of `ProverInputData` changes.
+//! That is safe because production rows are keyed by the commit hash of the build that wrote them.
 
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -168,8 +171,9 @@ fn l2_deposit_batch() -> ProverInputData {
     let eip1559 = Transaction::EIP1559Transaction(EIP1559Transaction {
         chain_id: L2_CHAIN_ID,
         nonce: 3,
-        max_priority_fee_per_gas: 1,
-        max_fee_per_gas: 20,
+        max_priority_fee_per_gas: U256::from(1u64),
+        // Above 2^64, so the archived fee has non-zero high limbs.
+        max_fee_per_gas: (U256::from(1u64) << 64) + U256::from(0x1234u64),
         gas_limit: 100_000,
         to: TxKind::Create,
         value: U256::zero(),
@@ -184,8 +188,8 @@ fn l2_deposit_batch() -> ProverInputData {
     let eip7702 = Transaction::EIP7702Transaction(EIP7702Transaction {
         chain_id: L2_CHAIN_ID,
         nonce: 4,
-        max_priority_fee_per_gas: 1,
-        max_fee_per_gas: 20,
+        max_priority_fee_per_gas: U256::from(1u64),
+        max_fee_per_gas: U256::from(20u64),
         gas_limit: 80_000,
         to: alice,
         value: U256::zero(),

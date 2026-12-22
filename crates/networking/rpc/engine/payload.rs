@@ -4368,8 +4368,8 @@ mod tests {
                 let mut tx = Transaction::EIP1559Transaction(EIP1559Transaction {
                     chain_id,
                     nonce,
-                    max_priority_fee_per_gas: 1_000_000_000,
-                    max_fee_per_gas: 100_000_000_000,
+                    max_priority_fee_per_gas: U256::from(1_000_000_000u64),
+                    max_fee_per_gas: U256::from(100_000_000_000u64),
                     gas_limit: 100_000,
                     to: TxKind::Call(ethrex_common::Address::repeat_byte(0x42)),
                     // No value, so the recipient is never created.
@@ -5376,8 +5376,8 @@ mod tests {
                     ethrex_common::types::EIP1559Transaction {
                         chain_id: 1,
                         nonce: i as u64,
-                        max_priority_fee_per_gas: 1,
-                        max_fee_per_gas: 10,
+                        max_priority_fee_per_gas: U256::from(1u64),
+                        max_fee_per_gas: U256::from(10u64),
                         gas_limit: 21_000,
                         ..Default::default()
                     },
@@ -5766,8 +5766,8 @@ mod tests {
                 ethrex_common::types::EIP4844Transaction {
                     chain_id: 1,
                     nonce: 100,
-                    max_priority_fee_per_gas: 1,
-                    max_fee_per_gas: 10,
+                    max_priority_fee_per_gas: U256::from(1u64),
+                    max_fee_per_gas: U256::from(10u64),
                     gas: 21_000,
                     blob_versioned_hashes: blob_hashes.clone(),
                     ..Default::default()
@@ -5928,8 +5928,8 @@ mod tests {
             let mut tx = Transaction::EIP1559Transaction(EIP1559Transaction {
                 chain_id: 1,
                 nonce,
-                max_priority_fee_per_gas: 1,
-                max_fee_per_gas: 100,
+                max_priority_fee_per_gas: U256::from(1u64),
+                max_fee_per_gas: U256::from(100u64),
                 gas_limit: 21_000,
                 to: TxKind::Call(ethrex_common::Address::repeat_byte(0x99)),
                 value: U256::from(nonce),
@@ -6300,8 +6300,8 @@ mod tests {
             Transaction::EIP1559Transaction(EIP1559Transaction {
                 chain_id: 1,
                 nonce: 3,
-                max_priority_fee_per_gas: 1,
-                max_fee_per_gas: 300,
+                max_priority_fee_per_gas: U256::from(1u64),
+                max_fee_per_gas: U256::from(300u64),
                 gas_limit: 100_000,
                 to: TxKind::Create,
                 data: Bytes::from(vec![0xcc; 256]),

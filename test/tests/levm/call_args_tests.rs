@@ -149,7 +149,7 @@ fn transaction() -> Transaction {
     Transaction::EIP1559Transaction(EIP1559Transaction {
         to: TxKind::Call(Address::from_low_u64_be(CALLER)),
         gas_limit: GAS_LIMIT,
-        max_fee_per_gas: 1,
+        max_fee_per_gas: U256::from(1u64),
         ..Default::default()
     })
 }

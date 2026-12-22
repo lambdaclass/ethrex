@@ -95,8 +95,8 @@ fn bal_addresses(
         value,
         data: Bytes::new(),
         gas_limit: GAS_LIMIT,
-        max_fee_per_gas: gas_price,
-        max_priority_fee_per_gas: 0,
+        max_fee_per_gas: U256::from(gas_price),
+        max_priority_fee_per_gas: U256::from(0u64),
         ..Default::default()
     });
 

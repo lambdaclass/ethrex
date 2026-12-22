@@ -243,8 +243,8 @@ enum VerifiedTxSnapshot {
     EIP1559 {
         chain_id: u64,
         nonce: u64,
-        max_priority_fee_per_gas: u64,
-        max_fee_per_gas: u64,
+        max_priority_fee_per_gas: U256,
+        max_fee_per_gas: U256,
         gas_limit: u64,
         to: TxKind,
         value: U256,
@@ -257,8 +257,8 @@ enum VerifiedTxSnapshot {
     EIP4844 {
         chain_id: u64,
         nonce: u64,
-        max_priority_fee_per_gas: u64,
-        max_fee_per_gas: u64,
+        max_priority_fee_per_gas: U256,
+        max_fee_per_gas: U256,
         gas: u64,
         to: Address,
         value: U256,
@@ -273,8 +273,8 @@ enum VerifiedTxSnapshot {
     EIP7702 {
         chain_id: u64,
         nonce: u64,
-        max_priority_fee_per_gas: u64,
-        max_fee_per_gas: u64,
+        max_priority_fee_per_gas: U256,
+        max_fee_per_gas: U256,
         gas_limit: u64,
         to: Address,
         value: U256,
@@ -649,8 +649,10 @@ impl PartialEq for EIP2930Transaction {
 pub struct EIP1559Transaction {
     pub chain_id: u64,
     pub nonce: u64,
-    pub max_priority_fee_per_gas: u64,
-    pub max_fee_per_gas: u64,
+    #[rkyv(with=crate::rkyv_utils::U256Wrapper)]
+    pub max_priority_fee_per_gas: U256,
+    #[rkyv(with=crate::rkyv_utils::U256Wrapper)]
+    pub max_fee_per_gas: U256,
     pub gas_limit: u64,
     pub to: TxKind,
     #[rkyv(with=crate::rkyv_utils::U256Wrapper)]
@@ -696,8 +698,10 @@ impl PartialEq for EIP1559Transaction {
 pub struct EIP4844Transaction {
     pub chain_id: u64,
     pub nonce: u64,
-    pub max_priority_fee_per_gas: u64,
-    pub max_fee_per_gas: u64,
+    #[rkyv(with=crate::rkyv_utils::U256Wrapper)]
+    pub max_priority_fee_per_gas: U256,
+    #[rkyv(with=crate::rkyv_utils::U256Wrapper)]
+    pub max_fee_per_gas: U256,
     pub gas: u64,
     #[rkyv(with=crate::rkyv_utils::H160Wrapper)]
     pub to: Address,
@@ -750,8 +754,10 @@ impl PartialEq for EIP4844Transaction {
 pub struct EIP7702Transaction {
     pub chain_id: u64,
     pub nonce: u64,
-    pub max_priority_fee_per_gas: u64,
-    pub max_fee_per_gas: u64,
+    #[rkyv(with=crate::rkyv_utils::U256Wrapper)]
+    pub max_priority_fee_per_gas: U256,
+    #[rkyv(with=crate::rkyv_utils::U256Wrapper)]
+    pub max_fee_per_gas: U256,
     pub gas_limit: u64,
     #[rkyv(with=crate::rkyv_utils::H160Wrapper)]
     pub to: Address,
@@ -926,7 +932,7 @@ impl Transaction {
     }
 
     fn calc_effective_gas_price(&self, base_fee_per_gas: Option<u64>) -> Option<U256> {
-        let base_fee = base_fee_per_gas?;
+        let base_fee = U256::from(base_fee_per_gas?);
         let max_fee = self.max_fee_per_gas()?;
         if max_fee < base_fee {
             // This is invalid, can't calculate
@@ -934,7 +940,7 @@ impl Transaction {
         }
 
         let priority_fee_per_gas = min(self.max_priority_fee()?, max_fee.saturating_sub(base_fee));
-        Some(U256::from(priority_fee_per_gas) + U256::from(base_fee))
+        Some(priority_fee_per_gas + base_fee)
     }
 
     pub fn effective_gas_price(&self, base_fee_per_gas: Option<u64>) -> Option<U256> {
@@ -954,11 +960,11 @@ impl Transaction {
         let price = match self.tx_type() {
             TxType::Legacy => self.gas_price(),
             TxType::EIP2930 => self.gas_price(),
-            TxType::EIP1559 => U256::from(self.max_fee_per_gas()?),
-            TxType::EIP4844 => U256::from(self.max_fee_per_gas()?),
-            TxType::EIP7702 => U256::from(self.max_fee_per_gas()?),
-            TxType::Frame => U256::from(self.max_fee_per_gas()?),
-            TxType::FeeToken => U256::from(self.max_fee_per_gas()?),
+            TxType::EIP1559 => self.max_fee_per_gas()?,
+            TxType::EIP4844 => self.max_fee_per_gas()?,
+            TxType::EIP7702 => self.max_fee_per_gas()?,
+            TxType::Frame => self.max_fee_per_gas()?,
+            TxType::FeeToken => self.max_fee_per_gas()?,
             TxType::Privileged => self.gas_price(),
         };
 
@@ -1993,9 +1999,9 @@ impl Transaction {
         match self {
             Transaction::LegacyTransaction(tx) => tx.gas_price,
             Transaction::EIP2930Transaction(tx) => tx.gas_price,
-            Transaction::EIP1559Transaction(tx) => U256::from(tx.max_fee_per_gas),
-            Transaction::EIP7702Transaction(tx) => U256::from(tx.max_fee_per_gas),
-            Transaction::EIP4844Transaction(tx) => U256::from(tx.max_fee_per_gas),
+            Transaction::EIP1559Transaction(tx) => tx.max_fee_per_gas,
+            Transaction::EIP7702Transaction(tx) => tx.max_fee_per_gas,
+            Transaction::EIP4844Transaction(tx) => tx.max_fee_per_gas,
             Transaction::PrivilegedL2Transaction(tx) => U256::from(tx.max_fee_per_gas),
             Transaction::FeeTokenTransaction(tx) => U256::from(tx.max_fee_per_gas),
             Transaction::FrameTransaction(tx) => U256::from(tx.max_fee_per_gas),
@@ -2028,16 +2034,18 @@ impl Transaction {
         }
     }
 
-    pub fn max_priority_fee(&self) -> Option<u64> {
+    pub fn max_priority_fee(&self) -> Option<U256> {
         match self {
             Transaction::LegacyTransaction(_tx) => None,
             Transaction::EIP2930Transaction(_tx) => None,
             Transaction::EIP1559Transaction(tx) => Some(tx.max_priority_fee_per_gas),
             Transaction::EIP4844Transaction(tx) => Some(tx.max_priority_fee_per_gas),
             Transaction::EIP7702Transaction(tx) => Some(tx.max_priority_fee_per_gas),
-            Transaction::PrivilegedL2Transaction(tx) => Some(tx.max_priority_fee_per_gas),
-            Transaction::FeeTokenTransaction(tx) => Some(tx.max_priority_fee_per_gas),
-            Transaction::FrameTransaction(tx) => Some(tx.max_priority_fee_per_gas),
+            Transaction::PrivilegedL2Transaction(tx) => {
+                Some(U256::from(tx.max_priority_fee_per_gas))
+            }
+            Transaction::FeeTokenTransaction(tx) => Some(U256::from(tx.max_priority_fee_per_gas)),
+            Transaction::FrameTransaction(tx) => Some(U256::from(tx.max_priority_fee_per_gas)),
         }
     }
 
@@ -2168,16 +2176,16 @@ impl Transaction {
         matches!(self, Transaction::PrivilegedL2Transaction(_))
     }
 
-    pub fn max_fee_per_gas(&self) -> Option<u64> {
+    pub fn max_fee_per_gas(&self) -> Option<U256> {
         match self {
             Transaction::LegacyTransaction(_tx) => None,
             Transaction::EIP2930Transaction(_tx) => None,
             Transaction::EIP1559Transaction(tx) => Some(tx.max_fee_per_gas),
             Transaction::EIP4844Transaction(tx) => Some(tx.max_fee_per_gas),
             Transaction::EIP7702Transaction(tx) => Some(tx.max_fee_per_gas),
-            Transaction::PrivilegedL2Transaction(tx) => Some(tx.max_fee_per_gas),
-            Transaction::FeeTokenTransaction(tx) => Some(tx.max_fee_per_gas),
-            Transaction::FrameTransaction(tx) => Some(tx.max_fee_per_gas),
+            Transaction::PrivilegedL2Transaction(tx) => Some(U256::from(tx.max_fee_per_gas)),
+            Transaction::FeeTokenTransaction(tx) => Some(U256::from(tx.max_fee_per_gas)),
+            Transaction::FrameTransaction(tx) => Some(U256::from(tx.max_fee_per_gas)),
         }
     }
 
@@ -3083,15 +3091,11 @@ impl Transaction {
     }
 
     pub fn gas_tip_cap(&self) -> U256 {
-        self.max_priority_fee()
-            .map(U256::from)
-            .unwrap_or_else(|| self.gas_price())
+        self.max_priority_fee().unwrap_or_else(|| self.gas_price())
     }
 
     pub fn gas_fee_cap(&self) -> U256 {
-        self.max_fee_per_gas()
-            .map(U256::from)
-            .unwrap_or_else(|| self.gas_price())
+        self.max_fee_per_gas().unwrap_or_else(|| self.gas_price())
     }
 
     /// Returns the effective tip per gas for this transaction.
@@ -5036,11 +5040,11 @@ mod serde_impl {
             Ok(EIP1559Transaction {
                 chain_id: deserialize_u64_field::<D>(&mut map, "chainId")?,
                 nonce: deserialize_u64_field::<D>(&mut map, "nonce")?,
-                max_priority_fee_per_gas: deserialize_u64_field::<D>(
+                max_priority_fee_per_gas: deserialize_field::<U256, D>(
                     &mut map,
                     "maxPriorityFeePerGas",
                 )?,
-                max_fee_per_gas: deserialize_u64_field::<D>(&mut map, "maxFeePerGas")?,
+                max_fee_per_gas: deserialize_field::<U256, D>(&mut map, "maxFeePerGas")?,
                 gas_limit: deserialize_u64_field::<D>(&mut map, "gas")?,
                 to: deserialize_field::<TxKind, D>(&mut map, "to")?,
                 value: deserialize_field::<U256, D>(&mut map, "value")?,
@@ -5071,11 +5075,11 @@ mod serde_impl {
             Ok(EIP4844Transaction {
                 chain_id: deserialize_u64_field::<D>(&mut map, "chainId")?,
                 nonce: deserialize_u64_field::<D>(&mut map, "nonce")?,
-                max_priority_fee_per_gas: deserialize_u64_field::<D>(
+                max_priority_fee_per_gas: deserialize_field::<U256, D>(
                     &mut map,
                     "maxPriorityFeePerGas",
                 )?,
-                max_fee_per_gas: deserialize_u64_field::<D>(&mut map, "maxFeePerGas")?,
+                max_fee_per_gas: deserialize_field::<U256, D>(&mut map, "maxFeePerGas")?,
                 gas: deserialize_u64_field::<D>(&mut map, "gas")?,
                 to: deserialize_field::<Address, D>(&mut map, "to")?,
                 value: deserialize_field::<U256, D>(&mut map, "value")?,
@@ -5111,11 +5115,11 @@ mod serde_impl {
             Ok(EIP7702Transaction {
                 chain_id: deserialize_u64_field::<D>(&mut map, "chainId")?,
                 nonce: deserialize_u64_field::<D>(&mut map, "nonce")?,
-                max_priority_fee_per_gas: deserialize_u64_field::<D>(
+                max_priority_fee_per_gas: deserialize_field::<U256, D>(
                     &mut map,
                     "maxPriorityFeePerGas",
                 )?,
-                max_fee_per_gas: deserialize_u64_field::<D>(&mut map, "maxFeePerGas")?,
+                max_fee_per_gas: deserialize_field::<U256, D>(&mut map, "maxFeePerGas")?,
                 gas_limit: deserialize_u64_field::<D>(&mut map, "gas")?,
                 to: deserialize_field::<Address, D>(&mut map, "to")?,
                 value: deserialize_field::<U256, D>(&mut map, "value")?,
@@ -5238,10 +5242,10 @@ mod serde_impl {
         pub value: U256,
         #[serde(default)]
         pub gas_price: U256,
-        #[serde(default, with = "crate::serde_utils::u64::hex_str_opt")]
-        pub max_priority_fee_per_gas: Option<u64>,
-        #[serde(default, with = "crate::serde_utils::u64::hex_str_opt")]
-        pub max_fee_per_gas: Option<u64>,
+        #[serde(default)]
+        pub max_priority_fee_per_gas: Option<U256>,
+        #[serde(default)]
+        pub max_fee_per_gas: Option<U256>,
         pub max_fee_per_blob_gas: Option<U256>,
         #[serde(default)]
         pub access_list: Vec<AccessListEntry>,
@@ -5318,7 +5322,7 @@ mod serde_impl {
                 gas: Some(value.gas_limit),
                 value: value.value,
                 input: value.data.clone(),
-                gas_price: U256::from(value.max_fee_per_gas),
+                gas_price: value.max_fee_per_gas,
                 max_priority_fee_per_gas: Some(value.max_priority_fee_per_gas),
                 max_fee_per_gas: Some(value.max_fee_per_gas),
                 max_fee_per_blob_gas: None,
@@ -5353,11 +5357,7 @@ mod serde_impl {
                 value: value.value,
                 data: value.input.clone(),
                 max_priority_fee_per_gas: value.max_priority_fee_per_gas.unwrap_or_default(),
-                max_fee_per_gas: value.max_fee_per_gas.unwrap_or(
-                    u64::try_from(value.gas_price).map_err(|_| {
-                        GenericTransactionError::InvalidField("gas_price overflows u64".to_owned())
-                    })?,
-                ),
+                max_fee_per_gas: value.max_fee_per_gas.unwrap_or(value.gas_price),
                 access_list: value
                     .access_list
                     .into_iter()
@@ -5378,7 +5378,7 @@ mod serde_impl {
                 gas: Some(value.gas),
                 value: value.value,
                 input: value.data.clone(),
-                gas_price: U256::from(value.max_fee_per_gas),
+                gas_price: value.max_fee_per_gas,
                 max_priority_fee_per_gas: Some(value.max_priority_fee_per_gas),
                 max_fee_per_gas: Some(value.max_fee_per_gas),
                 max_fee_per_blob_gas: Some(value.max_fee_per_blob_gas),
@@ -5440,11 +5440,7 @@ mod serde_impl {
                 value: value.value,
                 data: value.input.clone(),
                 max_priority_fee_per_gas: value.max_priority_fee_per_gas.unwrap_or_default(),
-                max_fee_per_gas: value.max_fee_per_gas.unwrap_or(
-                    u64::try_from(value.gas_price).map_err(|_| {
-                        GenericTransactionError::InvalidField("gas_price overflows u64".to_owned())
-                    })?,
-                ),
+                max_fee_per_gas: value.max_fee_per_gas.unwrap_or(value.gas_price),
                 max_fee_per_blob_gas: value.max_fee_per_blob_gas.unwrap_or_default(),
                 access_list: value
                     .access_list
@@ -5467,7 +5463,7 @@ mod serde_impl {
                 gas: Some(value.gas_limit),
                 value: value.value,
                 input: value.data.clone(),
-                gas_price: U256::from(value.max_fee_per_gas),
+                gas_price: value.max_fee_per_gas,
                 max_priority_fee_per_gas: Some(value.max_priority_fee_per_gas),
                 max_fee_per_gas: Some(value.max_fee_per_gas),
                 max_fee_per_blob_gas: None,
@@ -5507,11 +5503,7 @@ mod serde_impl {
                 chain_id: value.chain_id.unwrap_or_default(),
                 nonce: value.nonce.unwrap_or_default(),
                 max_priority_fee_per_gas: value.max_priority_fee_per_gas.unwrap_or_default(),
-                max_fee_per_gas: value.max_fee_per_gas.unwrap_or(
-                    u64::try_from(value.gas_price).map_err(|_| {
-                        GenericTransactionError::InvalidField("gas_price overflows u64".to_owned())
-                    })?,
-                ),
+                max_fee_per_gas: value.max_fee_per_gas.unwrap_or(value.gas_price),
                 gas_limit: value.gas.unwrap_or_default(),
                 to,
                 value: value.value,
@@ -5542,8 +5534,8 @@ mod serde_impl {
                 value: value.value,
                 input: value.data.clone(),
                 gas_price: U256::from(value.max_fee_per_gas),
-                max_priority_fee_per_gas: Some(value.max_priority_fee_per_gas),
-                max_fee_per_gas: Some(value.max_fee_per_gas),
+                max_priority_fee_per_gas: Some(U256::from(value.max_priority_fee_per_gas)),
+                max_fee_per_gas: Some(U256::from(value.max_fee_per_gas)),
                 max_fee_per_blob_gas: None,
                 access_list: value
                     .access_list
@@ -5561,6 +5553,12 @@ mod serde_impl {
         }
     }
 
+    /// Narrows a fee to the u64 that the L2 transaction types store.
+    fn fee_to_u64(value: U256, field: &str) -> Result<u64, GenericTransactionError> {
+        u64::try_from(value)
+            .map_err(|_| GenericTransactionError::InvalidField(format!("{field} overflows u64")))
+    }
+
     impl TryFrom<GenericTransaction> for PrivilegedL2Transaction {
         type Error = GenericTransactionError;
 
@@ -5574,12 +5572,14 @@ mod serde_impl {
                 gas_limit: value.gas.unwrap_or_default(),
                 value: value.value,
                 data: value.input.clone(),
-                max_priority_fee_per_gas: value.max_priority_fee_per_gas.unwrap_or_default(),
-                max_fee_per_gas: value.max_fee_per_gas.unwrap_or(
-                    u64::try_from(value.gas_price).map_err(|_| {
-                        GenericTransactionError::InvalidField("gas_price overflows u64".to_owned())
-                    })?,
-                ),
+                max_priority_fee_per_gas: fee_to_u64(
+                    value.max_priority_fee_per_gas.unwrap_or_default(),
+                    "max_priority_fee_per_gas",
+                )?,
+                max_fee_per_gas: fee_to_u64(
+                    value.max_fee_per_gas.unwrap_or(value.gas_price),
+                    "max_fee_per_gas",
+                )?,
                 access_list: value
                     .access_list
                     .into_iter()
@@ -5602,8 +5602,8 @@ mod serde_impl {
                 value: value.value,
                 input: value.data.clone(),
                 gas_price: U256::from(value.max_fee_per_gas),
-                max_priority_fee_per_gas: Some(value.max_priority_fee_per_gas),
-                max_fee_per_gas: Some(value.max_fee_per_gas),
+                max_priority_fee_per_gas: Some(U256::from(value.max_priority_fee_per_gas)),
+                max_fee_per_gas: Some(U256::from(value.max_fee_per_gas)),
                 max_fee_per_blob_gas: None,
                 access_list: value
                     .access_list
@@ -5635,12 +5635,14 @@ mod serde_impl {
                 gas_limit: value.gas.unwrap_or_default(),
                 value: value.value,
                 data: value.input.clone(),
-                max_priority_fee_per_gas: value.max_priority_fee_per_gas.unwrap_or_default(),
-                max_fee_per_gas: value.max_fee_per_gas.unwrap_or(
-                    u64::try_from(value.gas_price).map_err(|_| {
-                        GenericTransactionError::InvalidField("gas_price overflows u64".to_owned())
-                    })?,
-                ),
+                max_priority_fee_per_gas: fee_to_u64(
+                    value.max_priority_fee_per_gas.unwrap_or_default(),
+                    "max_priority_fee_per_gas",
+                )?,
+                max_fee_per_gas: fee_to_u64(
+                    value.max_fee_per_gas.unwrap_or(value.gas_price),
+                    "max_fee_per_gas",
+                )?,
                 access_list: value
                     .access_list
                     .into_iter()
@@ -5739,8 +5741,8 @@ mod serde_impl {
                 gas: Some(value.max_gas()),
                 value: U256::zero(),
                 gas_price: value.max_fee_per_gas.into(),
-                max_priority_fee_per_gas: Some(value.max_priority_fee_per_gas),
-                max_fee_per_gas: Some(value.max_fee_per_gas),
+                max_priority_fee_per_gas: Some(U256::from(value.max_priority_fee_per_gas)),
+                max_fee_per_gas: Some(U256::from(value.max_fee_per_gas)),
                 max_fee_per_blob_gas: if value.blob_versioned_hashes.is_empty() {
                     None
                 } else {
@@ -6107,8 +6109,8 @@ mod tests {
         let tx = EIP1559Transaction::decode(&encoded_tx_bytes).unwrap();
         let expected_tx = EIP1559Transaction {
             nonce: 0,
-            max_fee_per_gas: 78,
-            max_priority_fee_per_gas: 17,
+            max_fee_per_gas: U256::from(78u64),
+            max_priority_fee_per_gas: U256::from(17u64),
             to: TxKind::Call(Address::from_slice(
                 &hex::decode("6177843db3138ae69679A54b95cf345ED759450d").unwrap(),
             )),
@@ -6131,6 +6133,238 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(tx, expected_tx);
+    }
+
+    // Vectors from an independent RLP encoder: chain 1, nonce 0, gas 21000, to 0x11..11, value 0.
+    // A fee of 2^64 encodes as the 9-byte string 0x89 01 00 00 00 00 00 00 00 00.
+    fn two_pow_64() -> U256 {
+        U256::from(u64::MAX) + 1
+    }
+
+    fn assert_canonical_fee_caps(encoded_hex: &str, fee_cap: U256, tip_cap: U256) {
+        let encoded = hex::decode(encoded_hex).unwrap();
+        // A uint256 fee above u64 decodes.
+        let tx = Transaction::decode_canonical(&encoded).unwrap();
+        // Re-encoding gives the same canonical bytes, so the hash is unchanged.
+        assert_eq!(tx.encode_canonical_to_vec(), encoded);
+        // The fee accessors return the full value, not a truncated one.
+        assert_eq!(tx.gas_fee_cap(), fee_cap);
+        assert_eq!(tx.gas_tip_cap(), tip_cap);
+        assert_eq!(tx.max_fee_per_gas(), Some(fee_cap));
+        assert_eq!(tx.max_priority_fee(), Some(tip_cap));
+    }
+
+    #[test]
+    fn eip1559_fee_cap_of_2_pow_64_round_trips() {
+        // Fixture state: tip 1, fee cap 2^64.
+        assert_canonical_fee_caps(
+            "02eb018001890100000000000000008252089411111111111111111111111111111111111111118080c0800101",
+            two_pow_64(),
+            U256::one(),
+        );
+    }
+
+    #[test]
+    fn eip1559_tip_cap_of_2_pow_64_round_trips() {
+        // Fixture state: tip 2^64, fee cap 2^64.
+        assert_canonical_fee_caps(
+            "02f4018089010000000000000000890100000000000000008252089411111111111111111111111111111111111111118080c0800101",
+            two_pow_64(),
+            two_pow_64(),
+        );
+    }
+
+    #[test]
+    fn eip4844_fee_cap_of_2_pow_64_round_trips() {
+        // Fixture state: tip 1, fee cap 2^64, blob fee cap 1, one versioned hash 0x01 00..00.
+        assert_canonical_fee_caps(
+            "03f84e018001890100000000000000008252089411111111111111111111111111111111111111118080c001e1a00100000000000000000000000000000000000000000000000000000000000000800101",
+            two_pow_64(),
+            U256::one(),
+        );
+    }
+
+    #[test]
+    fn eip4844_tip_cap_of_2_pow_64_round_trips() {
+        // Fixture state: tip 2^64, fee cap 2^64, blob fee cap 1, one versioned hash 0x01 00..00.
+        assert_canonical_fee_caps(
+            "03f857018089010000000000000000890100000000000000008252089411111111111111111111111111111111111111118080c001e1a00100000000000000000000000000000000000000000000000000000000000000800101",
+            two_pow_64(),
+            two_pow_64(),
+        );
+    }
+
+    #[test]
+    fn eip7702_fee_cap_of_2_pow_64_round_trips() {
+        // Fixture state: tip 1, fee cap 2^64, one authorization (chain 1, 0x11..11, nonce 0).
+        assert_canonical_fee_caps(
+            "04f847018001890100000000000000008252089411111111111111111111111111111111111111118080c0dbda0194111111111111111111111111111111111111111180800101800101",
+            two_pow_64(),
+            U256::one(),
+        );
+    }
+
+    #[test]
+    fn eip7702_tip_cap_of_2_pow_64_round_trips() {
+        // Fixture state: tip 2^64, fee cap 2^64, one authorization (chain 1, 0x11..11, nonce 0).
+        assert_canonical_fee_caps(
+            "04f850018089010000000000000000890100000000000000008252089411111111111111111111111111111111111111118080c0dbda0194111111111111111111111111111111111111111180800101800101",
+            two_pow_64(),
+            two_pow_64(),
+        );
+    }
+
+    #[test]
+    fn eip1559_fee_cap_with_leading_zero_is_rejected() {
+        // Mutation: the fee cap 2^64 is written as 0x8a 00 01 00..00, a 10-byte string with a leading zero.
+        let encoded = hex::decode(
+            "02ec0180018a000100000000000000008252089411111111111111111111111111111111111111118080c0800101",
+        )
+        .unwrap();
+        // Expected outcome: the non-canonical integer is rejected as malformed.
+        let expected = RLPDecodeError::Custom(format!(
+            "Error decoding field 'max_fee_per_gas' of type {}: MalformedData",
+            core::any::type_name::<U256>()
+        ));
+        assert_eq!(Transaction::decode_canonical(&encoded), Err(expected));
+    }
+
+    #[test]
+    fn eip1559_json_fee_cap_of_2_pow_64_round_trips() {
+        // Fixture state: tip 1 and fee cap 2^64 = 0x10000000000000000 as JSON quantities.
+        let json = r#"{
+            "type":"0x2", "chainId":"0x1", "nonce":"0x0", "gas":"0x5208",
+            "maxPriorityFeePerGas":"0x1", "maxFeePerGas":"0x10000000000000000",
+            "to":"0x1111111111111111111111111111111111111111", "value":"0x0", "input":"0x",
+            "accessList":[], "yParity":"0x0", "r":"0x1", "s":"0x1"
+        }"#;
+        let tx: Transaction = serde_json::from_str(json).unwrap();
+        // Expected outcome: both quantities come back out unchanged.
+        let emitted = serde_json::to_value(&tx).unwrap();
+        assert_eq!(emitted["maxFeePerGas"], "0x10000000000000000");
+        assert_eq!(emitted["maxPriorityFeePerGas"], "0x1");
+    }
+
+    #[test]
+    fn generic_json_fee_caps_of_2_pow_64_convert_to_eip1559() {
+        // Fixture state: an eth_call style request with tip and fee cap both 2^64.
+        let json = r#"{
+            "type":"0x2", "to":"0x1111111111111111111111111111111111111111",
+            "maxPriorityFeePerGas":"0x10000000000000000", "maxFeePerGas":"0x10000000000000000"
+        }"#;
+        let generic: GenericTransaction = serde_json::from_str(json).unwrap();
+        let tx = Transaction::EIP1559Transaction(EIP1559Transaction::try_from(generic).unwrap());
+        // Expected outcome: the typed transaction carries both caps in full.
+        let emitted = serde_json::to_value(&tx).unwrap();
+        assert_eq!(emitted["maxFeePerGas"], "0x10000000000000000");
+        assert_eq!(emitted["maxPriorityFeePerGas"], "0x10000000000000000");
+    }
+
+    #[test]
+    fn eip1559_signed_with_fee_caps_of_2_pow_64_recovers_its_sender() {
+        // Fixture state: tip = cap = 2^64, signed with eth-account by key 0x45a9..f2d8.
+        let encoded = hex::decode(
+            "02f874018089010000000000000000890100000000000000008252089411111111111111111111111111111111111111118080c001a006ccf7febd7372e3ad70bad765ee94af39a86b05bf4a412db1e7f51308d6b2b8a0672ff95d0feda38697cbfe2869b390bfbdfd8ebc1b7f7f60af608286f6bcadd6",
+        )
+        .unwrap();
+        let tx = Transaction::decode_canonical(&encoded).unwrap();
+        // The payload a signer hashes commits to both 9-byte fees; the hash is eth-account's.
+        let mut payload = vec![0x02];
+        payload.extend(tx.encode_payload_to_vec());
+        assert_eq!(
+            H256(NativeCrypto.keccak256(&payload)),
+            H256::from_str("0x6b9c0bb108f8094577e425459b066c8c61d695d7aaddaadf486243ae2a7cf886")
+                .unwrap()
+        );
+        // Recovery hashes the same payload, so a truncated fee recovers another address.
+        assert_eq!(
+            tx.sender(&NativeCrypto).unwrap(),
+            Address::from_str("0xa94f5374fce5edbc8e2a8697c15331677e6ebf0b").unwrap()
+        );
+        assert_eq!(
+            tx.hash(&NativeCrypto),
+            H256::from_str("0x9bd67a41026663ab49c167a237e4f59e5b6fdf7350fe2a67f6180b54d0a8f287")
+                .unwrap()
+        );
+        assert_eq!(tx.encode_canonical_to_vec(), encoded);
+    }
+
+    #[test]
+    fn eip1559_fee_cap_of_2_pow_256_minus_1_round_trips() {
+        // Fixture state: tip 1, fee cap 2^256 - 1, the 32-byte string 0xa0 ff..ff.
+        assert_canonical_fee_caps(
+            "02f842018001a0ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff8252089411111111111111111111111111111111111111118080c0800101",
+            U256::MAX,
+            U256::one(),
+        );
+    }
+
+    #[test]
+    fn eip1559_fee_cap_of_33_bytes_is_rejected() {
+        // Mutation: the fee cap is the 33-byte string 0xa1 01 00..00, which is 2^256.
+        let encoded = hex::decode(
+            "02f843018001a10100000000000000000000000000000000000000000000000000000000000000008252089411111111111111111111111111111111111111118080c0800101",
+        )
+        .unwrap();
+        // Expected outcome: a uint256 holds at most 32 bytes.
+        let expected = RLPDecodeError::Custom(format!(
+            "Error decoding field 'max_fee_per_gas' of type {}: InvalidLength",
+            core::any::type_name::<U256>()
+        ));
+        assert_eq!(Transaction::decode_canonical(&encoded), Err(expected));
+    }
+
+    // An eth_call request of the given L2 type with one fee field set to 2^64.
+    fn generic_l2_request(
+        r#type: TxType,
+        tip: Option<U256>,
+        cap: Option<U256>,
+    ) -> GenericTransaction {
+        GenericTransaction {
+            r#type,
+            max_priority_fee_per_gas: tip,
+            max_fee_per_gas: cap,
+            fee_token: Some(Address::repeat_byte(0xfe)),
+            ..Default::default()
+        }
+    }
+
+    fn assert_overflows_u64(result: Result<(), GenericTransactionError>, field: &str) {
+        match result {
+            Err(GenericTransactionError::InvalidField(message)) => {
+                assert_eq!(message, format!("{field} overflows u64"))
+            }
+            other => panic!("expected {field} to overflow u64, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn privileged_l2_request_with_fee_of_2_pow_64_is_rejected() {
+        // Invariant: the L2 types store u64 fees, so a wider fee is an error, never a truncation.
+        let cap = generic_l2_request(TxType::Privileged, None, Some(two_pow_64()));
+        assert_overflows_u64(
+            PrivilegedL2Transaction::try_from(cap).map(|_| ()),
+            "max_fee_per_gas",
+        );
+        let tip = generic_l2_request(TxType::Privileged, Some(two_pow_64()), None);
+        assert_overflows_u64(
+            PrivilegedL2Transaction::try_from(tip).map(|_| ()),
+            "max_priority_fee_per_gas",
+        );
+    }
+
+    #[test]
+    fn fee_token_request_with_fee_of_2_pow_64_is_rejected() {
+        let cap = generic_l2_request(TxType::FeeToken, None, Some(two_pow_64()));
+        assert_overflows_u64(
+            FeeTokenTransaction::try_from(cap).map(|_| ()),
+            "max_fee_per_gas",
+        );
+        let tip = generic_l2_request(TxType::FeeToken, Some(two_pow_64()), None);
+        assert_overflows_u64(
+            FeeTokenTransaction::try_from(tip).map(|_| ()),
+            "max_priority_fee_per_gas",
+        );
     }
 
     #[test]
@@ -6326,8 +6560,8 @@ mod tests {
             to: Address::from_slice(
                 &hex::decode("6177843db3138ae69679A54b95cf345ED759450d").unwrap(),
             ),
-            max_priority_fee_per_gas: 1,
-            max_fee_per_gas: 1,
+            max_priority_fee_per_gas: U256::from(1u64),
+            max_fee_per_gas: U256::from(1u64),
             max_fee_per_blob_gas: U256::from(0x03),
             gas: 0x5208,
             value: U256::from(0x01),
@@ -6357,8 +6591,8 @@ mod tests {
         let eip1559 = EIP1559Transaction {
             chain_id: 65536999,
             nonce: 1,
-            max_priority_fee_per_gas: 1000,
-            max_fee_per_gas: 2000,
+            max_priority_fee_per_gas: U256::from(1000u64),
+            max_fee_per_gas: U256::from(2000u64),
             gas_limit: 21000,
             to: TxKind::Call(H160::from_str("0x000a52D537c4150ec274dcE3962a0d179B7E71B0").unwrap()),
             value: U256::from(100000),
@@ -6390,8 +6624,8 @@ mod tests {
         let eip7702 = EIP7702Transaction {
             chain_id: 65536999,
             nonce: 1,
-            max_priority_fee_per_gas: 1000,
-            max_fee_per_gas: 2000,
+            max_priority_fee_per_gas: U256::from(1000u64),
+            max_fee_per_gas: U256::from(2000u64),
             gas_limit: 21000,
             to: Address::from_str("0x000a52D537c4150ec274dcE3962a0d179B7E71B0").unwrap(),
             value: U256::from(100000),
@@ -6616,8 +6850,8 @@ mod tests {
         let eip1559 = EIP1559Transaction {
             chain_id: 1,
             nonce: 7,
-            max_priority_fee_per_gas: 1_000_000_000,
-            max_fee_per_gas: 30_000_000_000,
+            max_priority_fee_per_gas: U256::from(1_000_000_000u64),
+            max_fee_per_gas: U256::from(30_000_000_000u64),
             gas_limit: 21_000,
             to: TxKind::Call(Address::repeat_byte(0x42)),
             value: U256::from(12345),
@@ -6877,8 +7111,8 @@ mod tests {
         assert_eq!(tx.data(), &Bytes::new());
         assert!(tx.access_list().is_empty());
         assert!(tx.authorization_list().is_none());
-        assert_eq!(tx.max_priority_fee(), Some(1_000_000_000));
-        assert_eq!(tx.max_fee_per_gas(), Some(30_000_000_000));
+        assert_eq!(tx.max_priority_fee(), Some(U256::from(1_000_000_000u64)));
+        assert_eq!(tx.max_fee_per_gas(), Some(U256::from(30_000_000_000u64)));
         assert_eq!(tx.max_fee_per_blob_gas(), None); // no blobs
         assert!(!tx.is_contract_creation());
         // sender returns explicit sender, no ECDSA
@@ -7466,7 +7700,7 @@ mod tests {
         let blob_count: usize = 1;
 
         let tx = Transaction::EIP4844Transaction(EIP4844Transaction {
-            max_fee_per_gas,
+            max_fee_per_gas: U256::from(max_fee_per_gas),
             gas,
             value,
             max_fee_per_blob_gas,

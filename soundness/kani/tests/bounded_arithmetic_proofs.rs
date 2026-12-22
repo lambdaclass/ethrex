@@ -619,8 +619,8 @@ fn exec_and_compare_words_osaka(label: &str, bytecode: &[u8], expected_words: &[
     let tx = Transaction::EIP1559Transaction(EIP1559Transaction {
         chain_id: 1,
         nonce: 0,
-        max_priority_fee_per_gas: 0,
-        max_fee_per_gas: 1,
+        max_priority_fee_per_gas: U256::from(0u64),
+        max_fee_per_gas: U256::from(1u64),
         gas_limit,
         to: TxKind::Call(contract),
         value: U256::zero(),

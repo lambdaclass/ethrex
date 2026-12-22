@@ -327,8 +327,8 @@ mod test {
 
         let tx = EIP1559Transaction {
             nonce: 0,
-            max_fee_per_gas: 78,
-            max_priority_fee_per_gas: 17,
+            max_fee_per_gas: U256::from(78u64),
+            max_priority_fee_per_gas: U256::from(17u64),
             to: TxKind::Call(Address::from_slice(
                 &hex::decode("6177843db3138ae69679A54b95cf345ED759450d").unwrap(),
             )),
@@ -425,8 +425,8 @@ mod test {
             2 => Transaction::EIP1559Transaction(EIP1559Transaction {
                 chain_id: 1,
                 nonce: index,
-                max_priority_fee_per_gas: 2,
-                max_fee_per_gas: 9,
+                max_priority_fee_per_gas: U256::from(2u64),
+                max_fee_per_gas: U256::from(9u64),
                 gas_limit: 40_000,
                 to: TxKind::Call(to),
                 value: U256::MAX,
@@ -437,8 +437,8 @@ mod test {
             3 => Transaction::EIP4844Transaction(EIP4844Transaction {
                 chain_id: 1,
                 nonce: index,
-                max_priority_fee_per_gas: 2,
-                max_fee_per_gas: 9,
+                max_priority_fee_per_gas: U256::from(2u64),
+                max_fee_per_gas: U256::from(9u64),
                 gas: 50_000,
                 to,
                 data,
@@ -450,8 +450,8 @@ mod test {
             _ => Transaction::EIP7702Transaction(EIP7702Transaction {
                 chain_id: 1,
                 nonce: index,
-                max_priority_fee_per_gas: 2,
-                max_fee_per_gas: 9,
+                max_priority_fee_per_gas: U256::from(2u64),
+                max_fee_per_gas: U256::from(9u64),
                 gas_limit: 60_000,
                 to,
                 data,

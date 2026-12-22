@@ -79,8 +79,8 @@ fn decode_canonical_still_accepts_a_valid_typed_transaction() {
     let tx = Transaction::EIP1559Transaction(EIP1559Transaction {
         chain_id: 1,
         nonce: 0,
-        max_priority_fee_per_gas: 0,
-        max_fee_per_gas: 1,
+        max_priority_fee_per_gas: U256::from(0u64),
+        max_fee_per_gas: U256::from(1u64),
         gas_limit: 21_000,
         to: TxKind::Call(Address::from_low_u64_be(0x1234)),
         value: U256::one(),

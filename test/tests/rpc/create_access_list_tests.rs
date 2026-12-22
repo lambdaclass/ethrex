@@ -954,7 +954,7 @@ async fn create_access_list_reports_the_receipt_gas_of_a_refunded_call_on_amster
         serde_json::from_value(answer["accessList"].clone()).unwrap();
     let mut tx = Transaction::EIP1559Transaction(EIP1559Transaction {
         chain_id: store.get_chain_config().chain_id,
-        max_fee_per_gas: 10_000_000_000,
+        max_fee_per_gas: U256::from(10_000_000_000u64),
         gas_limit: 200_000,
         to: TxKind::Call(CLEARS_SLOT),
         access_list: access_list

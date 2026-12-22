@@ -1216,8 +1216,8 @@ mod tests {
         let mut tx = EIP1559Transaction {
             chain_id: 1,
             nonce,
-            max_priority_fee_per_gas: 1,
-            max_fee_per_gas: 2_000_000_000,
+            max_priority_fee_per_gas: U256::from(1u64),
+            max_fee_per_gas: U256::from(2_000_000_000u64),
             gas_limit: 21_000,
             to: TxKind::Call(Address::repeat_byte(0xaa)),
             value: U256::one(),

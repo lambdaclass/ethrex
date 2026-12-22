@@ -63,8 +63,8 @@ async fn three_transaction_block(sender: &Signer) -> (Block, BlockAccessList) {
         let mut tx = Transaction::EIP1559Transaction(EIP1559Transaction {
             chain_id,
             nonce,
-            max_priority_fee_per_gas: 0,
-            max_fee_per_gas: MAX_FEE_PER_GAS,
+            max_priority_fee_per_gas: U256::from(0u64),
+            max_fee_per_gas: U256::from(MAX_FEE_PER_GAS),
             gas_limit: 100_000,
             to: TxKind::Call(SINK),
             value: U256::one(),
