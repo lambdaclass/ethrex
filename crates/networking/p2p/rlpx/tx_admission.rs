@@ -61,8 +61,10 @@ fn access_list_bytes(access_list: &AccessList) -> usize {
 #[inline]
 fn frame_tx_extra_bytes(frame_tx: &FrameTransaction) -> usize {
     // A devnet frame transaction has no outer signature list: signatures and
-    // PROOF-frame witnesses travel inside frame data.
-    frame_tx.frames.iter().fold(0usize, |acc, f| {
+    // PROOF-frame witnesses travel inside frame data. Its nonce keys, 256-bit integers, must
+    // be empty for it to be valid, which is checked only after it leaves the queue.
+    let nonce_keys_bytes = frame_tx.nonce_keys.len().saturating_mul(32);
+    frame_tx.frames.iter().fold(nonce_keys_bytes, |acc, f| {
         acc.saturating_add(64usize.saturating_add(f.data.len()))
     })
 }
@@ -534,6 +536,35 @@ mod tests {
         assert_eq!(tx_admission_permits_for_cpus(12), 2);
         assert_eq!(tx_admission_permits_for_cpus(16), 2);
         assert_eq!(tx_admission_permits_for_cpus(64), 2);
+    }
+
+    /// The byte estimate of a frame transaction counts its nonce keys, bare or in the pooled
+    /// response that carries its blobs: a list of them that no valid transaction has weighs
+    /// in the queue what it holds in memory.
+    #[test]
+    fn frame_transaction_nonce_keys_count_in_the_byte_estimate() {
+        use ethrex_common::U256;
+        use ethrex_common::types::WrappedFrameTransaction;
+        let estimates = |keys: usize| {
+            let tx = FrameTransaction {
+                nonce_keys: vec![U256::MAX; keys],
+                ..Default::default()
+            };
+            let wrapped = WrappedFrameTransaction {
+                tx: tx.clone(),
+                wrapper_version: None,
+                blobs_bundle: Default::default(),
+            };
+            [
+                estimated_tx_bytes(&Transaction::FrameTransaction(tx.clone())),
+                estimated_p2p_tx_bytes(&P2PTransaction::FrameTransaction(tx)),
+                estimated_p2p_tx_bytes(&P2PTransaction::FrameTransactionWithBlobs(wrapped)),
+            ]
+        };
+        let without = estimates(0);
+        for keys in [1, 10_000] {
+            assert_eq!(estimates(keys), without.map(|bytes| bytes + 32 * keys));
+        }
     }
 
     #[test]
