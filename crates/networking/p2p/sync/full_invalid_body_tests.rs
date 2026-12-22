@@ -445,6 +445,32 @@ async fn a_number_gap_in_a_chain_of_many_batches_invalidates_every_block_above_i
     }
 }
 
+/// The first invalid block can be batches below the gap. The blocks above the gap SHALL be
+/// recorded with the ones in between, whether that block is undecodable or fails validation.
+#[tokio::test]
+async fn an_invalid_block_batches_below_a_number_gap_invalidates_the_blocks_above_it() {
+    for undecodable in [true, false] {
+        for received in [0, 2] {
+            let mut chain = Chain::new().await;
+            let mut hashes = vec![chain.genesis.hash()];
+            for position in 1..=2100 {
+                hashes.push(match position {
+                    5 if undecodable => chain.push(&unknown_type()),
+                    5 => chain.push_failing(),
+                    1500 => chain.push_numbered(9000),
+                    _ => chain.push(&[]),
+                });
+            }
+            chain.receive_last(received);
+            let (valid, invalid) = hashes.split_at(5);
+            let mut peers = handler(&chain.store);
+            chain.connect(&peers, 1, &[]).await;
+            let result = chain.sync(&mut peers, hashes[2100]).await;
+            chain.assert_recorded(result, valid[4], invalid).await;
+        }
+    }
+}
+
 #[test]
 fn number_gaps_are_found_without_overflowing() {
     let headers = |numbers: &[u64]| -> Vec<BlockHeader> {

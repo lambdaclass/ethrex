@@ -335,9 +335,9 @@ enum InvalidChainRecord {
 /// answers `INVALID` with `last_valid_hash` for any of them.
 ///
 /// `batch` holds the last blocks of the invalid one's batch, up to its newest, `later_batches`
-/// the numbers of the later downloaded headers, which the store holds, and `pending_blocks` the
-/// blocks after those, received from the consensus client. The sync head goes first: it is
-/// the block the consensus client asks about.
+/// the numbers of the later downloaded headers, which the store holds, and `blocks_above` the
+/// blocks after those. The sync head goes first: it is the block the consensus client asks
+/// about.
 ///
 /// The stored headers are all that tells which blocks the later batches hold, so they are
 /// removed only once every block is recorded. A header missing among them is an error: the
@@ -347,14 +347,14 @@ async fn record_invalid_chain(
     last_valid_hash: H256,
     batch: Vec<H256>,
     later_batches: Range<u64>,
-    pending_blocks: &[Block],
+    blocks_above: &[H256],
     sync_head: H256,
     cancel_token: &CancellationToken,
 ) -> Result<InvalidChainRecord, SyncError> {
     let mut parent_hash = batch.last().copied().ok_or(SyncError::NoBlocks)?;
     let hashes = std::iter::once(sync_head)
         .chain(batch)
-        .chain(pending_blocks.iter().map(Block::hash));
+        .chain(blocks_above.iter().copied());
     for hash in hashes {
         store
             .set_latest_valid_ancestor(hash, last_valid_hash)
@@ -2089,6 +2089,17 @@ pub(crate) async fn sync_cycle_full_with_target(
     end_block_number = next_block_number(end_block_number)?;
     start_block_number = start_block_number.max(1);
 
+    // The blocks after the downloaded headers, which a block of any batch can turn out to
+    // invalidate: those above a number gap, or else those from the consensus client.
+    let blocks_above: Vec<H256> = match &mut invalid_suffix {
+        Some(suffix) => {
+            let hashes = suffix.hashes.clone();
+            suffix.hashes.truncate(1);
+            hashes
+        }
+        None => pending_blocks.iter().map(Block::hash).collect(),
+    };
+
     // Pipeline: download block bodies in a background task while the main loop executes.
     // This overlaps network I/O with block execution for better throughput.
     let (body_tx, mut body_rx) =
@@ -2281,7 +2292,7 @@ pub(crate) async fn sync_cycle_full_with_target(
                 last_valid_hash,
                 invalid_hashes,
                 later_batches,
-                &pending_blocks,
+                &blocks_above,
                 fcu_head_hash,
                 &cancel_token,
             )
