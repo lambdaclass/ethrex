@@ -27,7 +27,7 @@ use crate::{
 use ethrex_storage::Store;
 
 // Those are some offspec constants
-const MAX_PERCENTILE_ARRAY_LEN: usize = 128;
+pub const MAX_PERCENTILE_ARRAY_LEN: usize = 128;
 const MAX_BLOCK_COUNT: u64 = 1024;
 
 /// Most blocks a fee history answered in place, on the async worker, from kept per-block

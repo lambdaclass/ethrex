@@ -127,8 +127,12 @@ pub enum NodeError {
     /// The raw transaction is not acceptable.
     #[error("invalid transaction: {0}")]
     InvalidTransaction(String),
-    /// The reward percentiles are not in increasing order within 0 and 100.
-    #[error("reward percentiles must be ascending within 0..=100")]
+    /// The reward percentiles are not in increasing order within 0 and 100, or are more than
+    /// [`ethrex_rpc::MAX_PERCENTILE_ARRAY_LEN`].
+    #[error(
+        "reward percentiles must be ascending within 0..=100, and at most {max}",
+        max = ethrex_rpc::MAX_PERCENTILE_ARRAY_LEN
+    )]
     InvalidRewardPercentiles,
     /// No block can follow this one, so it has no next blob base fee: no excess blob gas
     /// follows its own.
@@ -646,7 +650,8 @@ impl Node {
     /// the gas its receipt says it used, as a full node computes them. `newest` is the
     /// newest block included. The percentiles must be in increasing order, repeats allowed,
     /// within 0 and 100, and are otherwise refused: they are read off the sorted rewards in
-    /// one pass, which would answer any that goes back with the reward it had reached.
+    /// one pass, which would answer any that goes back with the reward it had reached. More
+    /// of them than a full node takes are refused too, before a body or a receipt is fetched.
     pub async fn fee_history(
         &self,
         block_count: u64,
@@ -656,7 +661,8 @@ impl Node {
         const MAX_BLOCKS: u64 = 1024;
         const MAX_BLOCKS_WITH_REWARDS: u64 = 16;
         // A NaN is in no range.
-        if !reward_percentiles.iter().all(|p| (0.0..=100.0).contains(p))
+        if reward_percentiles.len() > ethrex_rpc::MAX_PERCENTILE_ARRAY_LEN
+            || !reward_percentiles.iter().all(|p| (0.0..=100.0).contains(p))
             || !reward_percentiles.is_sorted()
         {
             return Err(NodeError::InvalidRewardPercentiles);

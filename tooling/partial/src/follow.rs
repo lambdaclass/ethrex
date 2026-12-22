@@ -775,12 +775,14 @@ mod tests {
     }
 
     /// `Node::fee_history` refuses percentiles out of order or out of range, which it would
-    /// otherwise answer with wrong rewards: `[100, 0]` with the largest one twice.
+    /// otherwise answer with wrong rewards: `[100, 0]` with the largest one twice. It also
+    /// refuses more of them than a full node takes.
     #[tokio::test]
-    async fn fee_history_refuses_percentiles_out_of_order_or_range() {
+    async fn fee_history_refuses_percentiles_out_of_order_or_range_or_too_many() {
         let h = harness(vec![], ProofMode::Off).await;
         for percentiles in [
-            &[100.0, 0.0][..],
+            &[50.0; 129][..],
+            &[100.0, 0.0],
             &[0.0, 50.0, 49.9],
             &[-0.1],
             &[100.1],
@@ -797,7 +799,7 @@ mod tests {
                 "{percentiles:?}: {refused:?}"
             );
         }
-        for percentiles in [&[][..], &[0.0, 0.0, 100.0, 100.0]] {
+        for percentiles in [&[][..], &[0.0, 0.0, 100.0, 100.0], &[50.0; 128]] {
             h.node
                 .fee_history(1, BlockSel::Latest, percentiles)
                 .await
