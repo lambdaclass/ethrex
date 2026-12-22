@@ -27,13 +27,14 @@ use std::{
     path::PathBuf,
 };
 
-const DEFAULT_FORKS: [&str; 6] = [
+const DEFAULT_FORKS: [&str; 7] = [
     "Paris",
     "Shanghai",
     "Cancun",
     "Prague",
     "Osaka",
     "Amsterdam",
+    "Hegota",
 ];
 
 /// `Tests` structure is the result of parsing a whole `.json` file from the EF tests. This file includes at
@@ -63,10 +64,18 @@ impl<'de> Deserialize<'de> for Tests {
                 .ok_or(serde::de::Error::missing_field("test data value"))?;
 
             // Obtain the value of the `transaction` field in the JSON.
-            let tx_field = test_data
+            let mut tx_field = test_data
                 .get("transaction")
                 .ok_or(serde::de::Error::missing_field("transaction"))?
                 .clone();
+            // An EIP-8141 frame transaction runs from its `post[].txbytes`, so its priority
+            // fee is never read from here, and a case with an invalid one sets it past
+            // 2**256, which would fail the whole file.
+            if let Some(tx) = tx_field.as_object_mut()
+                && tx.contains_key("frames")
+            {
+                tx.remove("maxPriorityFeePerGas");
+            }
             // Parse the field value as a `RawTransaction`.
             let raw_tx: RawTransaction = serde_json::from_value(tx_field).map_err(|err| {
                 serde::de::Error::custom(format!(
@@ -317,6 +326,9 @@ pub fn get_chain_config_from_fork(fork: &Fork) -> ChainConfig {
     if *fork >= Fork::Amsterdam {
         basic_chain_config.amsterdam_time = Some(0);
     }
+    if *fork >= Fork::Hegota {
+        basic_chain_config.hegota_time = Some(0);
+    }
 
     basic_chain_config
 }
@@ -325,16 +337,10 @@ pub fn genesis_from_test_and_fork(test: &Test, fork: &Fork) -> Genesis {
     let chain_config = get_chain_config_from_fork(fork);
 
     let genesis_excess_blob_gas = if let Some(excess_blob_gas) = test.env.current_excess_blob_gas {
-        let schedule = BlobSchedule::default();
-        let target = if *fork == Fork::Cancun {
-            schedule.cancun.target
-        } else if *fork == Fork::Prague {
-            schedule.prague.target
-        } else if *fork == Fork::Osaka {
-            schedule.osaka.target
-        } else {
-            0
-        };
+        // The target of the schedule the fork runs with: its own, or the one it inherits.
+        let target = chain_config
+            .get_fork_blob_schedule(0)
+            .map_or(0, |schedule| schedule.target);
 
         Some(u64::try_from(excess_blob_gas).unwrap() + target as u64 * GAS_PER_BLOB as u64)
     } else {
@@ -626,8 +632,8 @@ mod tests {
     use super::*;
 
     /// Each test fork runs with the blob schedule EEST and geth give it:
-    /// Prague's for Prague and Osaka, BPO2's for Amsterdam (EIP-7892: a named
-    /// fork inherits the latest BPO entry). Prague's schedule under Amsterdam
+    /// Prague's for Prague and Osaka, BPO2's for Amsterdam and Hegota (EIP-7892: a
+    /// named fork inherits the latest BPO entry). Prague's schedule under Amsterdam
     /// made BLOBBASEFEE 2 instead of 1 at an excess blob gas of 5,000,000.
     #[test]
     fn test_forks_use_their_blob_schedule() {
@@ -636,6 +642,7 @@ mod tests {
         assert_eq!(at(Fork::Prague), Some(schedule.prague));
         assert_eq!(at(Fork::Osaka), Some(schedule.osaka));
         assert_eq!(at(Fork::Amsterdam), Some(schedule.bpo2));
+        assert_eq!(at(Fork::Hegota), Some(schedule.bpo2));
     }
 
     /// Minimal fixture body — Tests::deserialize parses every test object as a

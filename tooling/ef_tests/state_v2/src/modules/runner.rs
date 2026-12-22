@@ -6,7 +6,7 @@ use ethrex_common::{
     U256,
     types::{
         EIP1559Transaction, EIP2930Transaction, EIP4844Transaction, EIP7702Transaction,
-        LegacyTransaction, Transaction, TxKind,
+        LegacyTransaction, Transaction, TxKind, TxType,
     },
 };
 use ethrex_crypto::NativeCrypto;
@@ -70,28 +70,7 @@ pub async fn run_test(
 ) -> Result<(), RunnerError> {
     let mut failing_test_cases = Vec::new();
     for test_case in &test.test_cases {
-        // Some transaction-validation failures are encoded only in the signed `post[].txbytes`
-        // and cannot be reconstructed from the `transaction` fields: an invalid signature (no
-        // `secretKey`, since no key produces a bad one) or a wrong chain id (the `transaction`
-        // object has no `chainId`). The VM receives the sender/chain pre-resolved, so we validate
-        // those directly from the signed bytes instead of executing.
-        let expected = test_case
-            .post
-            .expected_exceptions
-            .clone()
-            .unwrap_or_default();
-        // A fixture with neither `secretKey` nor `txbytes` names only its `sender`: it runs
-        // unsigned from that sender below, as in `get_tx_from_test_case` and geth.
-        let needs_txbytes_validation = (test_case.secret_key.is_none()
-            && !test_case.tx_bytes.is_empty())
-            || expected.iter().any(|e| {
-                matches!(
-                    e,
-                    TransactionExpectedException::InvalidSignatureVrs
-                        | TransactionExpectedException::InvalidChainId
-                )
-            });
-        if needs_txbytes_validation {
+        if needs_txbytes_validation(test_case) {
             let checks_result = validate_from_txbytes(test_case);
             if checks_result.passed {
                 *passing_tests += 1;
@@ -147,6 +126,43 @@ pub async fn run_test(
     Ok(())
 }
 
+/// Whether a test case is judged by its signed `post[].txbytes` alone instead of executed.
+///
+/// Some transaction-validation failures are encoded only there and cannot be reconstructed
+/// from the `transaction` fields: an invalid signature (no `secretKey`, since no key produces
+/// a bad one) or a wrong chain id (the `transaction` object has no `chainId`). The VM receives
+/// the sender/chain pre-resolved, so those are validated directly from the signed bytes.
+pub(crate) fn needs_txbytes_validation(test_case: &TestCase) -> bool {
+    // A fixture with neither `secretKey` nor `txbytes` names only its `sender`: it runs
+    // unsigned from that sender, as in `get_tx_from_test_case` and geth. An EIP-8141 frame
+    // transaction has no `secretKey` either, and one that decodes runs from its `txbytes`.
+    (test_case.secret_key.is_none()
+        && !test_case.tx_bytes.is_empty()
+        && frame_tx_from_txbytes(test_case).is_none())
+        || test_case
+            .post
+            .expected_exceptions
+            .iter()
+            .flatten()
+            .any(|e| {
+                matches!(
+                    e,
+                    TransactionExpectedException::InvalidSignatureVrs
+                        | TransactionExpectedException::InvalidChainId
+                )
+            })
+}
+
+/// The EIP-8141 frame transaction a test case runs, decoded from its signed
+/// `post[].txbytes`: the fixture's `transaction` fields do not hold what it is made of.
+/// `None` for every other test case, and for a frame transaction that does not decode.
+fn frame_tx_from_txbytes(test_case: &TestCase) -> Option<Transaction> {
+    if test_case.tx_bytes.first() != Some(&(TxType::Frame as u8)) {
+        return None;
+    }
+    Transaction::decode_canonical(&test_case.tx_bytes).ok()
+}
+
 /// Validates a transaction whose invalidity lives only in the signed `post[].txbytes` —
 /// a bad signature (`INVALID_SIGNATURE_VRS`) or a wrong chain id (`INVALID_CHAINID`). The tx is
 /// decoded and checked directly: `Transaction::sender` enforces the EIP-2 low-s rule and r/s
@@ -196,7 +212,6 @@ pub fn get_vm_env_for_test(
         .get_fork_blob_schedule(test_env.current_timestamp.try_into().unwrap_or(u64::MAX))
         .unwrap_or_else(|| EVMConfig::canonical_values(test_case.fork));
     let config = EVMConfig::new(test_case.fork, blob_schedule);
-    let gas_price = effective_gas_price(&test_env, test_case)?;
     let base_blob_fee_per_gas = get_base_fee_per_blob_gas(
         test_env
             .current_excess_blob_gas
@@ -204,7 +219,18 @@ pub fn get_vm_env_for_test(
         &config,
     )
     .map_err(|e| RunnerError::Custom(format!("Failed to get blob base fee: {e}")))?;
-    Ok(Environment {
+    let base_fee_per_gas = test_env.current_base_fee.unwrap_or_default();
+    let frame_tx = frame_tx_from_txbytes(test_case);
+    let gas_price = match &frame_tx {
+        // As in block execution: the price the `max_fee` budget pays at the block's base
+        // fees. A budget below the requirement leaves the transaction invalid, which the
+        // VM reports before any frame can read the price.
+        Some(Transaction::FrameTransaction(tx)) => tx
+            .fee_budget(base_fee_per_gas, base_blob_fee_per_gas)
+            .map_or(base_fee_per_gas, |budget| budget.gas_price),
+        _ => effective_gas_price(&test_env, test_case)?,
+    };
+    let mut env = Environment {
         origin: test_case.sender,
         gas_limit: test_case.gas,
         config,
@@ -215,7 +241,7 @@ pub fn get_vm_env_for_test(
         difficulty: test_env.current_difficulty,
         slot_number: test_env.slot_number.unwrap_or_default(),
         chain_id: U256::from(1),
-        base_fee_per_gas: test_env.current_base_fee.unwrap_or_default(),
+        base_fee_per_gas,
         base_blob_fee_per_gas,
         gas_price,
         block_excess_blob_gas: test_env
@@ -237,7 +263,17 @@ pub fn get_vm_env_for_test(
         disable_sender_eoa_check: false,
         disable_execution_gas_cap: false,
         is_system_call: false,
-    })
+    };
+    // A frame transaction's limits, nonce and blobs are those it encodes.
+    if let Some(tx) = frame_tx {
+        env.gas_limit = tx.gas_limit();
+        env.tx_nonce = tx.nonce();
+        env.tx_blob_hashes = tx.blob_versioned_hashes();
+        env.tx_max_priority_fee_per_gas = tx.max_priority_fee();
+        env.tx_max_fee_per_gas = tx.max_fee_per_gas();
+        env.tx_max_fee_per_blob_gas = tx.max_fee_per_blob_gas();
+    }
+    Ok(env)
 }
 
 /// Constructs the transaction that will be executed in a specific test case.

@@ -170,6 +170,8 @@ where
             "BPO4" => Fork::BPO4,
             "BPO5" => Fork::BPO5,
             "Amsterdam" => Fork::Amsterdam,
+            // The fixtures name Hegota `Bogota`.
+            "Bogota" | "Hegota" => Fork::Hegota,
             other => {
                 return Err(serde::de::Error::custom(format!(
                     "Unknown fork name: {other}",
@@ -200,5 +202,15 @@ mod tests {
         assert_eq!(parse(r#"{"Paris": [], "Shanghai": []}"#).unwrap(), 2);
         let err = parse(r#"{"Paris": [], "Merge": []}"#).unwrap_err();
         assert!(err.to_string().contains("under two names"), "{err}");
+    }
+
+    #[test]
+    fn hegota_is_read_by_either_of_its_names() {
+        for name in ["Hegota", "Bogota"] {
+            let json = format!(r#"{{"Amsterdam": [], "{name}": []}}"#);
+            let post = deserialize_post(&mut serde_json::Deserializer::from_str(&json)).unwrap();
+            assert!(post.contains_key(&Fork::Hegota), "{name}");
+            assert_eq!(post.len(), 2, "{name}");
+        }
     }
 }
