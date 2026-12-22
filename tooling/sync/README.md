@@ -267,7 +267,7 @@ Notifications include:
 ### Requirements
 
 - `rclone`, `zstd` and Python 3.9 or newer.
-- An `ethrex` binary built with `--features archive,ethrexdb`.
+- An `ethrex` binary with archive support and EthrexDB: a standard Linux L1 release binary, or a build with `--features archive,ethrexdb`.
 - For `full` mode, a node that runs with `code_slab = true` under `[storage.ethrexdb]` in `ethrex.toml`, and an archive that starts at the block where the last published segment ends (see step 5).
 - `R2_ENDPOINT_URL`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY` and `R2_BUCKET`, in the environment or in a file passed with `--r2-env`.
 - Free space in `--work-dir` for the compressed exports.
@@ -298,9 +298,11 @@ Notifications include:
    ```
 
 4. If a run fails, run the same command again. It reuses the exports in `--work-dir` that were already complete.
-5. After a `full` publish, start the next archive segment before restarting the node. Move `<datadir>/<network>/archive` away and run `ethrex archive anchor-pivot`, which anchors a new archive at the block just published.
+5. After a `full` publish, the next archive segment must start before the node does. Add `--anchor-next` to the command in step 3 to do it in the same run: it builds and checks an archive that starts at the published block, puts it in place of `<datadir>/<network>/archive`, and keeps the current one as `archive.published-<block>`. To do it by hand, move the archive away and run `ethrex archive anchor-pivot`. Without this step, the next `full` publish is refused.
 
-Pass `--rpc-url` whenever possible. It is the only check that the target block is finalized, and published history cannot be changed later.
+After `--anchor-next`, the node serves historical state only from the published block on, so publish from a node dedicated to it. Delete `archive.published-<block>` yourself once a restore of the new catalog has been checked; until then it takes up disk space.
+
+Pass `--rpc-url`, or set `ARCHIVE_REFERENCE_RPC`, whenever possible. It is the only check that the target block is finalized, and published history cannot be changed later.
 
 ### Publish order
 
@@ -310,12 +312,44 @@ Pass `--rpc-url` whenever possible. It is the only check that the target block i
 | Upload the new objects, then check each one through `--public-base-url` | Unreferenced objects stay in the bucket; the next run reuses them |
 | Copy the live manifest to `<network>/v1/manifests/` | The catalog is unchanged |
 | Replace `manifest.json` with a single PUT and read it back | The new catalog is live |
+| With `--anchor-next`, start the next archive | The new catalog is live, and the node keeps its current archive |
 
 To roll back, copy the manifest from `<network>/v1/manifests/` over `manifest.json`. This works while the objects it lists still exist.
 
 ### Garbage collection
 
 `--gc` runs after a successful publish. It deletes an object only if it was uploaded more than `--gc-grace-hours` ago (default 24, minimum 6) and none of these list it: the live manifest, a manifest replaced within that period, or another catalog of the same network. The grace period keeps running downloads alive, because a client uses the manifest it read when it started.
+
+### Slack
+
+Set `SLACK_WEBHOOK_URL`, or pass `--slack-webhook`, to get a message when a run ends: the network, the published block, the bytes uploaded and the time taken, or the reason it failed. Prefer the variable, because options show in the process list. Credentials, the webhook and the RPC URL are removed from everything the publisher prints or posts. A message that cannot be posted is only logged: it changes neither the published catalog nor the exit code.
+
+### Weekly publishing
+
+`systemd/` holds a timer for Sundays at 03:00 UTC and the service it starts. The service stops `ethrex-archive.service`, runs a `full` publish with `--anchor-next` and `--gc`, and starts the node again however the publish ends.
+
+1. Have the node run as `ethrex-archive.service`, with its own `Restart=` policy and enabled at boot. The templates expect its user to be `ethrex` and this repository in `/opt/ethrex`; edit `User=` and `ExecStart=` if yours differ.
+2. Publish once by hand with `--anchor-next`, so that the node's archive starts where the catalog ends.
+3. Install the settings, readable by root only, and fill them in:
+
+   ```bash
+   sudo install -d /etc/ethrex
+   sudo install -m 600 systemd/archive-snapshot-publish.env.example /etc/ethrex/archive-snapshot-publish.env
+   sudoedit /etc/ethrex/archive-snapshot-publish.env
+   ```
+
+4. Create `ARCHIVE_PUBLISH_WORK_DIR`, owned by the node's user.
+5. Install the units and enable the timer:
+
+   ```bash
+   sudo cp systemd/ethrex-archive-snapshot-publish.{service,timer} /etc/systemd/system/
+   sudo systemctl daemon-reload
+   sudo systemctl enable --now ethrex-archive-snapshot-publish.timer
+   ```
+
+`systemctl list-timers ethrex-archive-snapshot-publish.timer` shows the next run. `sudo systemctl start ethrex-archive-snapshot-publish.service` publishes now, and `journalctl -u ethrex-archive-snapshot-publish.service` shows the log. The node is down for the whole run.
+
+If the host goes down in the instant when the archives are swapped, `<datadir>/<network>/archive` is missing and `archive.next` is there. Stop the node and rename it to `archive`.
 
 ### Tests
 

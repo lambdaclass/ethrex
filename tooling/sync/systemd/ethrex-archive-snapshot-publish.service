@@ -1,0 +1,36 @@
+# Publishes the archive snapshot of a stopped node, then starts the node again. Started by
+# ethrex-archive-snapshot-publish.timer. See "Weekly publishing" in tooling/sync/README.md.
+
+[Unit]
+Description=Publish the ethrex archive snapshot
+Wants=network-online.target
+After=network-online.target
+# Starts the node when ExecStopPost= below was killed along with the rest of this unit, as
+# `systemctl kill` and systemd-oomd do.
+OnFailure=ethrex-archive.service
+
+[Service]
+Type=oneshot
+# The user that runs ethrex-archive.service and owns its data directory.
+User=ethrex
+# Holds the credentials, so it is readable by root only.
+EnvironmentFile=/etc/ethrex/archive-snapshot-publish.env
+
+# Without a reference RPC nothing checks that the block to publish is finalized. Checked before
+# the node is stopped.
+ExecStartPre=/bin/sh -c 'test -n "$$ARCHIVE_REFERENCE_RPC" || { echo "ARCHIVE_REFERENCE_RPC is not set" >&2; exit 1; }'
+ExecStartPre=+/usr/bin/systemctl stop ethrex-archive.service
+ExecStart=/usr/bin/python3 /opt/ethrex/tooling/sync/publish_archive_snapshot.py \
+    --mode full --anchor-next --gc --gc-grace-hours 24 \
+    --ethrex-bin ${ETHREX_BIN} \
+    --network ${ARCHIVE_NETWORK} \
+    --datadir ${ARCHIVE_DATADIR} \
+    --work-dir ${ARCHIVE_PUBLISH_WORK_DIR}
+
+# Runs whether the steps above succeed or fail. The start is only queued, so no time limit of
+# this unit can leave the node stopped.
+ExecStopPost=+/usr/bin/systemctl start --no-block ethrex-archive.service
+
+# Exports and uploads take hours.
+TimeoutStartSec=infinity
+NoNewPrivileges=true

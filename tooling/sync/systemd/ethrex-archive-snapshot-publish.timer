@@ -1,0 +1,10 @@
+[Unit]
+Description=Publish the ethrex archive snapshot every Sunday at 03:00 UTC
+
+[Timer]
+OnCalendar=Sun *-*-* 03:00:00 UTC
+# Run on the next boot if the host was down at that time.
+Persistent=true
+
+[Install]
+WantedBy=timers.target
