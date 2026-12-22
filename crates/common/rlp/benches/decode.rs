@@ -471,6 +471,7 @@ fn bench_decode_common_types(c: &mut Criterion) {
                             logs: (0..2).map(|_| random_log(&mut rng)).collect(),
                             payer: None,
                             frame_receipts: None,
+                            post_state_root: None,
                         }
                         .encode_to_vec()
                     })

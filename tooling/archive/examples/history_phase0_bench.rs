@@ -332,7 +332,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Exact Mainnet catalog sizes from Nimbus (3204 epochs = 1293.47 GiB + ~53 tail Osaka epochs ~52 GiB = ~1345.5 GiB Snappy ERE)
     // and cl-window (130 Osaka epochs = 122.06 GiB Snappy ERE).
-    let mainnet_all_ere_gib = 1293.47 + 53.0 * (1024.0 / 1024.0);
+    let mainnet_all_ere_gib = 1293.47 + 53.0;
     let cl_window_ere_gib = 122.06;
 
     for &(cb, zl) in configs {

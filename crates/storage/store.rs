@@ -12036,7 +12036,9 @@ impl Store {
         }
         txn.commit()?;
         self.backend.sync_wal()?;
-        self.canonical.committed(pairs.into_iter(), 1..=0);
+        // Nothing was removed: the range is empty.
+        self.canonical
+            .committed(pairs, std::ops::RangeInclusive::new(1, 0));
         Ok(())
     }
 
@@ -14541,6 +14543,7 @@ impl Store {
         )
     }
 
+    #[cfg(test)]
     fn from_backend(
         backend: Arc<dyn StorageBackend>,
         db_path: PathBuf,
@@ -14575,6 +14578,7 @@ impl Store {
         )
     }
 
+    #[cfg(test)]
     fn from_backend_inner(
         backend: Arc<dyn StorageBackend>,
         db_path: PathBuf,
@@ -28775,6 +28779,7 @@ fn commit_to_disk(
     )
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn commit_to_disk_with_fkv_trust(
     backend: &dyn StorageBackend,
@@ -50249,9 +50254,10 @@ mod durable_head_tests {
             )
             .unwrap();
             txn.commit().unwrap();
-            store
-                .canonical
-                .committed(std::iter::once((head.number, head_hash)), 1..=0);
+            store.canonical.committed(
+                [(head.number, head_hash)],
+                std::ops::RangeInclusive::new(1, 0),
+            );
         }
 
         // A broken parent link inside the ancestor window must be rejected before mutating state.
