@@ -1,4 +1,4 @@
-.PHONY: download-evm-ef-tests clean-evm-ef-tests run-evm-ef-tests test-levm test-levm-nostd-crypto test-revm run-evm-ef-tests flamegraph-run-ef-tests samply-run-ef-tests hegota-vectors
+.PHONY: download-evm-ef-tests clean-evm-ef-tests run-evm-ef-tests test-levm test-levm-nostd-crypto test-transactions test-revm run-evm-ef-tests flamegraph-run-ef-tests samply-run-ef-tests hegota-vectors
 
 FIXTURES_FILE := ../.fixtures_url
 STATETEST_ARTIFACT := test.tar.gz
@@ -37,11 +37,17 @@ $(VECTORS_DIR): $(STATETEST_ARTIFACT)
 HEGOTA_SUBTREE := $(VECTORS_DIR)/state_tests/for_bogota
 HEGOTA_STAMP := $(VECTORS_DIR)/state_tests/.hegota_overlay
 
+# The bundle's transaction fixtures of the transactions Bogota adds, frame transactions
+# (EIP-8141). They have a root of their own because the state runner parses every file
+# under $(VECTORS_DIR) as a state test.
+TRANSACTION_VECTORS_DIR := vectors_transaction
+HEGOTA_TRANSACTION_SUBTREE := $(TRANSACTION_VECTORS_DIR)/for_bogota/bogota
+
 # The overlay is keyed on the release URL it was built from, recorded in
 # $(HEGOTA_STAMP). Timestamps cannot express this: a bundle left on disk by another
 # branch says nothing in its mtime about which release it came from, so one that
 # merely looks newer than the URL file would be re-extracted as if it were the
-# requested release. Clearing the subtree before extracting also drops fixtures that
+# requested release. Clearing the subtrees before extracting also drops fixtures that
 # upstream renamed or removed, which would otherwise survive and run against the
 # current client. $(DOWNLOAD) fetches through a temporary file, so a failed download
 # leaves the previous bundle and stamp untouched instead of truncating them. Once the
@@ -49,14 +55,18 @@ HEGOTA_STAMP := $(VECTORS_DIR)/state_tests/.hegota_overlay
 # back only after the extraction succeeds: an extraction that fails partway leaves no
 # stamp, so the next run extracts again instead of accepting a partial overlay.
 hegota-vectors: | $(VECTORS_DIR) ## 📥 Overlay Hegota devnet fixtures, re-fetching when the pinned release changed
-	@if [ "$$(cat $(HEGOTA_STAMP) 2>/dev/null)" = "$(HEGOTA_URL)" ] && [ -d $(HEGOTA_SUBTREE) ]; then \
+	@if [ "$$(cat $(HEGOTA_STAMP) 2>/dev/null)" = "$(HEGOTA_URL)" ] && [ -d $(HEGOTA_SUBTREE) ] && \
+		[ -d $(HEGOTA_TRANSACTION_SUBTREE) ]; then \
 		echo "Hegota fixtures already overlaid from $(HEGOTA_URL)"; \
 	else \
 		$(DOWNLOAD) $(HEGOTA_URL) $(HEGOTA_ARTIFACT) && \
 		rm -f $(HEGOTA_STAMP) && \
-		rm -rf $(HEGOTA_SUBTREE) && \
+		rm -rf $(HEGOTA_SUBTREE) $(HEGOTA_TRANSACTION_SUBTREE) && \
+		mkdir -p $(TRANSACTION_VECTORS_DIR) && \
 		tar -xzf $(HEGOTA_ARTIFACT) --strip-components=2 -C $(VECTORS_DIR)/state_tests \
 			fixtures/state_tests/for_bogota && \
+		tar -xzf $(HEGOTA_ARTIFACT) --strip-components=2 -C $(TRANSACTION_VECTORS_DIR) \
+			fixtures/transaction_tests/for_bogota/bogota && \
 		echo "$(HEGOTA_URL)" > $(HEGOTA_STAMP); \
 	fi
 
@@ -79,7 +89,7 @@ clone-ef-tests: ## 📥 Download Ethereum Tests repository with submodules
 download-evm-ef-tests: $(VECTORS_DIR) hegota-vectors ## 📥 Download and setup state tests fixtures
 
 clean-evm-ef-tests: ## 🗑️ Clean test vectors and temporary files
-	rm -rf $(VECTORS_DIR)
+	rm -rf $(VECTORS_DIR) $(TRANSACTION_VECTORS_DIR)
 	rm -rf $(TMP_DIR)
 	rm -f $(STATETEST_ARTIFACT) $(HEGOTA_ARTIFACT) $(HEGOTA_ARTIFACT).part
 
@@ -102,6 +112,9 @@ test-levm: $(VECTORS_DIR) hegota-vectors
 
 test-levm-nostd-crypto: $(VECTORS_DIR) hegota-vectors ## 🧪 Run EF state tests with no_std crypto fallbacks
 	cargo test --test all --profile release-fast --no-default-features --features nostd-crypto -- --summary
+
+test-transactions: $(VECTORS_DIR) hegota-vectors ## 🧪 Run the transaction tests of frame transactions (EIP-8141)
+	cargo test -p ef_tests-state --test transaction --profile release-fast -- --nocapture
 
 test-revm: $(VECTORS_DIR)
 	$(MAKE) run-evm-ef-tests flags="--revm"

@@ -294,7 +294,7 @@ fn ensure_frame_decode_failure_expected(
 /// field tells the exceptions apart: a frame or a reserved nonce key too wide for its type
 /// breaks the frame format, and a fee of 2**128 or more overflows the fee it names. Any other
 /// decoding failure matches no exception.
-fn frame_decode_error_is_expected(
+pub(super) fn frame_decode_error_is_expected(
     exception: &TransactionExpectedException,
     error: &RLPDecodeError,
 ) -> bool {
@@ -553,7 +553,7 @@ fn ensure_pre_state_condition(
 
 // Exceptions not covered: RlpInvalidValue, and GasPriceOverflow and PriorityOverflow, which
 // only a decoding failure raises (see `frame_decode_error_is_expected`).
-fn exception_is_expected(
+pub(super) fn exception_is_expected(
     expected_exceptions: Vec<TransactionExpectedException>,
     returned_error: VMError,
 ) -> bool {

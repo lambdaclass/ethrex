@@ -27,6 +27,16 @@ then run the tests:
 make run-evm-ef-tests
 ```
 
+### Transaction tests
+
+A transaction test is one encoded transaction and what it is on its own, whatever the block and the state are: its hash, sender and intrinsic gas, or the exception that makes it invalid. `make download-evm-ef-tests` also extracts the transaction tests of Hegota's frame transactions (EIP-8141) into `tooling/ef_tests/state/vectors_transaction`. From `tooling/ef_tests/state`:
+
+```sh
+make test-transactions
+```
+
+An invalid transaction must fail to decode, or fail both `FrameTransaction::validate_static_constraints` and execution, for an exception the fixture lists.
+
 ### Blockchain tests
 
 

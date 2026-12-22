@@ -10,6 +10,7 @@ on:
       - "tooling/ef_tests/.fixtures_url_hegota"
       - "crates/vm/levm/**"
       - "crates/common/crypto/**"
+      - "crates/common/types/transaction.rs"
       - ".github/workflows/pr-main_levm.yaml"
       - "tooling/ef_tests/state"
   workflow_dispatch:
@@ -76,6 +77,9 @@ jobs:
               echo "Percentage is not 100%."
               # exit 1 # uncomment when we expect 100% pass-rate
           fi
+
+      - name: Run transaction tests
+        run: make -C tooling/ef_tests/state test-transactions
 
   ef-test-nostd-crypto:
     if: ${{ github.event_name != 'merge_group' }}
