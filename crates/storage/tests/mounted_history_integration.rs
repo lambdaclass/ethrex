@@ -324,6 +324,30 @@ async fn mounted_history_serves_bodies_receipts_txs_bals_and_survives_restart() 
             .expect("loc after restart")
             .expect("present");
         assert_eq!(loc, (7, headers[7].hash(), 1));
+
+        // Verify sequential canonical header chain check passes on valid persisted chain
+        // and fails closed on mismatched genesis/tip anchors.
+        reopened
+            .verify_canonical_header_chain_sequential(genesis_hash, 9, headers[9].hash())
+            .expect("valid canonical header chain must pass");
+        assert!(
+            reopened
+                .verify_canonical_header_chain_sequential(
+                    H256::from_low_u64_be(999),
+                    9,
+                    headers[9].hash()
+                )
+                .is_err()
+        );
+        assert!(
+            reopened
+                .verify_canonical_header_chain_sequential(
+                    genesis_hash,
+                    9,
+                    H256::from_low_u64_be(999)
+                )
+                .is_err()
+        );
     }
 
     // 4. O(1) unlink pruning below barrier 6: removes seg-1-5, retains seg-6-9!

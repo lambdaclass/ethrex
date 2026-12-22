@@ -8177,6 +8177,201 @@ impl Store {
             .await
     }
 
+    /// Cryptographically verifies the complete canonical header chain `0..=target_block`
+    /// (`CANONICAL_BLOCK_HASHES`, `HEADERS` RLP hash + `number` + `parent_hash`, and
+    /// `BLOCK_NUMBERS` inverse mapping) using sequential table scans instead of 80M+ random
+    /// point lookups, with exact fallback for any buffered/unflushed entries.
+    pub fn verify_canonical_header_chain_sequential(
+        &self,
+        expected_genesis_hash: H256,
+        target_block: BlockNumber,
+        expected_target_hash: H256,
+    ) -> Result<(), StoreError> {
+        use rayon::prelude::*;
+        use std::sync::atomic::{AtomicU8, Ordering};
+
+        let total_blocks = usize::try_from(
+            target_block
+                .checked_add(1)
+                .ok_or_else(|| StoreError::Custom("target_block overflow".into()))?,
+        )
+        .map_err(|_| StoreError::Custom("target_block exceeds platform usize".into()))?;
+
+        // 1. Sequentially scan CANONICAL_BLOCK_HASHES once (~1 GB linear read).
+        let mut canon_hashes = vec![H256::zero(); total_blocks];
+        let mut canon_present = vec![false; total_blocks];
+        {
+            let view = self.backend.begin_read()?;
+            for entry in view.range_scan_iterator(CANONICAL_BLOCK_HASHES, &[], None)? {
+                let (k, v) = entry?;
+                if k.len() != 8 {
+                    continue;
+                }
+                let mut num_bytes = [0u8; 8];
+                num_bytes.copy_from_slice(&k);
+                let num = u64::from_le_bytes(num_bytes);
+                if num <= target_block {
+                    let hash = H256::decode(&v)?;
+                    let idx = num as usize;
+                    canon_hashes[idx] = hash;
+                    canon_present[idx] = true;
+                }
+            }
+        }
+        // Fill any heights held only in the in-memory block buffer (e.g. unit tests).
+        for n in 0..=target_block {
+            let idx = n as usize;
+            if !canon_present[idx]
+                && let Some(h) = self.get_canonical_block_hash_sync(n)?
+            {
+                canon_hashes[idx] = h;
+                canon_present[idx] = true;
+            }
+            if !canon_present[idx] {
+                return Err(StoreError::Custom(format!(
+                    "missing canonical hash at block {n}"
+                )));
+            }
+        }
+        if canon_hashes[0] != expected_genesis_hash {
+            return Err(StoreError::Custom(format!(
+                "genesis canonical hash {:#x} != expected {expected_genesis_hash:#x}",
+                canon_hashes[0]
+            )));
+        }
+        if canon_hashes[target_block as usize] != expected_target_hash {
+            return Err(StoreError::Custom(format!(
+                "target block {target_block} canonical hash {:#x} != expected {expected_target_hash:#x}",
+                canon_hashes[target_block as usize]
+            )));
+        }
+
+        // Bitmask per block height: bit 0 = header verified, bit 1 = BLOCK_NUMBERS verified.
+        const FLAG_HEADER: u8 = 0b01;
+        const FLAG_NUMBER: u8 = 0b10;
+        const FLAG_ALL: u8 = FLAG_HEADER | FLAG_NUMBER;
+        let verified_flags: Vec<AtomicU8> = (0..total_blocks).map(|_| AtomicU8::new(0)).collect();
+
+        // 2. Parallel sequential scan of HEADERS and BLOCK_NUMBERS partitioned by first hash byte.
+        // Both tables use RLP-encoded H256 keys: `[0xa0, hash[0], ..., hash[31]]` (33 bytes).
+        (0u16..256u16)
+            .into_par_iter()
+            .try_for_each(|bucket| -> Result<(), StoreError> {
+                let first_byte = bucket as u8;
+                let start_key = [0xa0u8, first_byte];
+                let end_buf: [u8; 2] = if first_byte == 255 {
+                    [0xa1u8, 0x00u8]
+                } else {
+                    [0xa0u8, first_byte + 1]
+                };
+                let view = self.backend.begin_read()?;
+
+                // 2a. HEADERS sequential scan for this 1/256th slice.
+                for entry in view.range_scan_iterator(HEADERS, &start_key, Some(&end_buf))? {
+                    let (k, v) = entry?;
+                    if k.len() != 33 || k[0] != 0xa0 {
+                        continue;
+                    }
+                    let key_hash = H256::from_slice(&k[1..33]);
+                    let header = BlockHeader::decode(&v)?;
+                    let n = header.number;
+                    if n > target_block {
+                        continue;
+                    }
+                    let idx = n as usize;
+                    if canon_hashes[idx] != key_hash {
+                        // Non-canonical side/uncle header; skip.
+                        continue;
+                    }
+                    let actual_hash = header.hash();
+                    if actual_hash != key_hash {
+                        return Err(StoreError::Custom(format!(
+                            "header hash mismatch at block {n}: computed {actual_hash:#x} != canonical {key_hash:#x}"
+                        )));
+                    }
+                    if n > 0 && header.parent_hash != canon_hashes[idx - 1] {
+                        return Err(StoreError::Custom(format!(
+                            "header parent_hash discontinuity at block {n}: parent {:#x} != block {} hash {:#x}",
+                            header.parent_hash,
+                            n - 1,
+                            canon_hashes[idx - 1]
+                        )));
+                    }
+                    verified_flags[idx].fetch_or(FLAG_HEADER, Ordering::Relaxed);
+                }
+
+                // 2b. BLOCK_NUMBERS sequential scan for this 1/256th slice.
+                for entry in
+                    view.range_scan_iterator(BLOCK_NUMBERS, &start_key, Some(&end_buf))?
+                {
+                    let (k, v) = entry?;
+                    if k.len() != 33 || k[0] != 0xa0 {
+                        continue;
+                    }
+                    let key_hash = H256::from_slice(&k[1..33]);
+                    let num = decode_block_number(v.into_vec())?;
+                    if num > target_block {
+                        continue;
+                    }
+                    let idx = num as usize;
+                    if canon_hashes[idx] != key_hash {
+                        continue;
+                    }
+                    verified_flags[idx].fetch_or(FLAG_NUMBER, Ordering::Relaxed);
+                }
+
+                Ok(())
+            })?;
+
+        // 3. Verify 100% completeness across 0..=target_block (with buffer fallback for any
+        //    unflushed entries, failing closed on any missing or inconsistent height).
+        for n in 0..=target_block {
+            let idx = n as usize;
+            let flags = verified_flags[idx].load(Ordering::Relaxed);
+            if flags == FLAG_ALL {
+                continue;
+            }
+            let canon_hash = canon_hashes[idx];
+            if flags & FLAG_HEADER == 0 {
+                let header = self.get_block_header_by_hash(canon_hash)?.ok_or_else(|| {
+                    StoreError::Custom(format!(
+                        "missing header for canonical block {n} ({canon_hash:#x})"
+                    ))
+                })?;
+                if header.number != n {
+                    return Err(StoreError::Custom(format!(
+                        "header at block {n} claims number {}",
+                        header.number
+                    )));
+                }
+                let actual_hash = header.hash();
+                if actual_hash != canon_hash {
+                    return Err(StoreError::Custom(format!(
+                        "header hash mismatch at block {n}: computed {actual_hash:#x} != canonical {canon_hash:#x}"
+                    )));
+                }
+                if n > 0 && header.parent_hash != canon_hashes[idx - 1] {
+                    return Err(StoreError::Custom(format!(
+                        "header parent_hash discontinuity at block {n}: parent {:#x} != block {} hash {:#x}",
+                        header.parent_hash,
+                        n - 1,
+                        canon_hashes[idx - 1]
+                    )));
+                }
+            }
+            if flags & FLAG_NUMBER == 0 {
+                let num_lookup = self.get_block_number_sync(canon_hash)?;
+                if num_lookup != Some(n) {
+                    return Err(StoreError::Custom(format!(
+                        "block_numbers[{canon_hash:#x}] = {num_lookup:?}, expected Some({n})"
+                    )));
+                }
+            }
+        }
+
+        Ok(())
+    }
+
     /// Atomically publishes verified history coverage bounds after a completed backfill join:
     /// updates `EarliestBlockNumber`, `TxIndexFloor`, and `HistoryBoundsReconciled` together in
     /// one write batch so capabilities never advertise a stale transaction-index floor.

@@ -402,98 +402,11 @@ pub fn verify_canonical_header_chain(
     expected_target_hash: H256,
 ) -> Result<(), StoreError> {
     let started = Instant::now();
-    let gen_hash = store
-        .get_canonical_block_hash_sync(0)?
-        .ok_or_else(|| StoreError::Custom("missing canonical genesis hash at block 0".into()))?;
-    if gen_hash != expected_genesis_hash {
-        return Err(StoreError::Custom(format!(
-            "genesis canonical hash {gen_hash:#x} != expected {expected_genesis_hash:#x}"
-        )));
-    }
-    let tip_hash = store
-        .get_canonical_block_hash_sync(target_block)?
-        .ok_or_else(|| {
-            StoreError::Custom(format!(
-                "missing canonical hash at target block {target_block}"
-            ))
-        })?;
-    if tip_hash != expected_target_hash {
-        return Err(StoreError::Custom(format!(
-            "target block {target_block} canonical hash {tip_hash:#x} != expected {expected_target_hash:#x}"
-        )));
-    }
-
-    // Verify in parallel windows of 16,384 blocks (checking parent linkage across every boundary).
-    const WINDOW: u64 = 16_384;
-    let total_blocks = target_block
-        .checked_add(1)
-        .ok_or_else(|| StoreError::Custom("target_block overflow".into()))?;
-    let window_count = total_blocks.div_ceil(WINDOW);
-
-    (0..window_count)
-        .into_par_iter()
-        .try_for_each(|w| -> Result<(), StoreError> {
-            let start = w * WINDOW;
-            let end = (start + WINDOW - 1).min(target_block);
-            let mut prev_hash = if start == 0 {
-                None
-            } else {
-                Some(
-                    store
-                        .get_canonical_block_hash_sync(start - 1)?
-                        .ok_or_else(|| {
-                            StoreError::Custom(format!(
-                                "missing canonical hash at boundary block {}",
-                                start - 1
-                            ))
-                        })?,
-                )
-            };
-            for n in start..=end {
-                let canon_hash = store
-                    .get_canonical_block_hash_sync(n)?
-                    .ok_or_else(|| {
-                        StoreError::Custom(format!("missing canonical hash at block {n}"))
-                    })?;
-                let header = store
-                    .get_block_header_by_hash(canon_hash)?
-                    .ok_or_else(|| {
-                        StoreError::Custom(format!(
-                            "missing header for canonical block {n} ({canon_hash:#x})"
-                        ))
-                    })?;
-                if header.number != n {
-                    return Err(StoreError::Custom(format!(
-                        "header at block {n} claims number {}",
-                        header.number
-                    )));
-                }
-                let actual_hash = header.hash();
-                if actual_hash != canon_hash {
-                    return Err(StoreError::Custom(format!(
-                        "header hash mismatch at block {n}: computed {actual_hash:#x} != canonical {canon_hash:#x}"
-                    )));
-                }
-                let num_lookup = store.get_block_number_sync(canon_hash)?;
-                if num_lookup != Some(n) {
-                    return Err(StoreError::Custom(format!(
-                        "block_numbers[{canon_hash:#x}] = {num_lookup:?}, expected Some({n})"
-                    )));
-                }
-                if let Some(expected_parent) = prev_hash
-                    && header.parent_hash != expected_parent
-                {
-                    return Err(StoreError::Custom(format!(
-                        "header parent_hash discontinuity at block {n}: parent {:#x} != block {} hash {expected_parent:#x}",
-                        header.parent_hash,
-                        n - 1
-                    )));
-                }
-                prev_hash = Some(canon_hash);
-            }
-            Ok(())
-        })?;
-
+    store.verify_canonical_header_chain_sequential(
+        expected_genesis_hash,
+        target_block,
+        expected_target_hash,
+    )?;
     info!(
         target_block,
         elapsed_secs = started.elapsed().as_secs_f64(),
