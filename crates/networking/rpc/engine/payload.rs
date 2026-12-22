@@ -16,7 +16,7 @@ use ethrex_crypto::NativeCrypto;
 use ethrex_p2p::sync::SyncMode;
 use ethrex_p2p::sync_manager::SyncManager;
 use ethrex_rlp::{decode::RLPDecode, encode::RLPEncode, error::RLPDecodeError};
-use ethrex_storage::{Store, error::StoreError};
+use ethrex_storage::{Store, WitnessLookup, error::StoreError};
 use ethrex_vm::EvmError;
 use rayon::iter::{IndexedParallelIterator, IntoParallelIterator, ParallelIterator};
 use serde::Deserialize;
@@ -3144,8 +3144,13 @@ async fn try_execute_payload(
             requests_hash,
             block_access_list_hash,
         )?;
-        match witness_for_existing_block_or_syncing(&block, &context.storage, &context.blockchain)
-            .await?
+        match witness_for_existing_block_or_syncing(
+            &block,
+            &context.storage,
+            &context.blockchain,
+            IN_FLIGHT_WITNESS_WAIT,
+        )
+        .await?
         {
             Some(witness) => status.witness = Some(witness),
             None => return Ok(PayloadStatus::syncing()),
@@ -3377,7 +3382,14 @@ async fn payload_status_for_existing_block(
     let mut status = PayloadStatus::valid_with_hash(block_hash);
 
     if make_witness {
-        match witness_for_existing_block_or_syncing(block, storage, blockchain).await? {
+        match witness_for_existing_block_or_syncing(
+            block,
+            storage,
+            blockchain,
+            IN_FLIGHT_WITNESS_WAIT,
+        )
+        .await?
+        {
             Some(witness) => status.witness = Some(witness),
             None => return Ok(PayloadStatus::syncing()),
         }
@@ -3391,17 +3403,35 @@ async fn payload_status_for_existing_block(
 /// state root is unavailable/pruned, or a deep reorg is being applied (callers translate
 /// `Ok(None)` to `PayloadStatus::syncing()`).
 /// Storage/decode failures always propagate as `Err(RpcErr::Internal(..))`.
+/// A witness being built elsewhere is waited for, up to `in_flight_wait`, before one is
+/// generated here.
 async fn witness_for_existing_block_or_syncing(
     block: &Block,
     storage: &Store,
     blockchain: &Blockchain,
+    in_flight_wait: std::time::Duration,
 ) -> Result<Option<Bytes>, RpcErr> {
     let block_hash = block.hash();
     if let Some(json_bytes) = storage.get_witness_json_bytes(block.header.number, block_hash)? {
-        let rpc_witness = serde_json::from_slice(&json_bytes).map_err(|error| {
-            RpcErr::Internal(format!("Failed to parse cached witness: {error}"))
-        })?;
-        return encode_rpc_witness_for_engine_rpc(rpc_witness).map(Some);
+        return encode_witness_json_for_engine_rpc(&json_bytes).map(Some);
+    }
+    // A witness being built, on the witness thread for the block's import or by another
+    // request, is waited for rather than built again: that build pinned the parent state it
+    // reads, which a checkpoint may since have taken out of the database. One lookup finds it
+    // kept or in flight, so a build that publishes after the read above is found kept.
+    match storage.witness_cache().lookup(&block_hash) {
+        WitnessLookup::Ready(json_bytes) => {
+            return encode_witness_json_for_engine_rpc(&json_bytes).map(Some);
+        }
+        WitnessLookup::Pending(waiter) => {
+            if let Ok(Some(json_bytes)) = tokio::time::timeout(in_flight_wait, waiter.wait()).await
+            {
+                return encode_witness_json_for_engine_rpc(&json_bytes).map(Some);
+            }
+            // The build ended without a witness, or is still running past the wait: the
+            // witness is built here.
+        }
+        WitnessLookup::Miss => {}
     }
 
     let parent_state_available = || -> Result<bool, RpcErr> {
@@ -3446,6 +3476,18 @@ async fn witness_for_existing_block_or_syncing(
     }
 }
 
+/// How long `engine_newPayloadWithWitness*` waits for a witness being built elsewhere before
+/// building one itself.
+const IN_FLIGHT_WITNESS_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Encodes a witness kept or built as `debug_executionWitness` JSON in the standard opaque
+/// `engine_newPayloadWithWitness*` witness format.
+fn encode_witness_json_for_engine_rpc(json: &[u8]) -> Result<Bytes, RpcErr> {
+    let rpc_witness = serde_json::from_slice(json)
+        .map_err(|error| RpcErr::Internal(format!("Failed to parse cached witness: {error}")))?;
+    encode_rpc_witness_for_engine_rpc(rpc_witness)
+}
+
 fn encode_witness_for_engine_rpc(witness: ExecutionWitness) -> Result<Bytes, RpcErr> {
     let rpc_witness = RpcExecutionWitness::try_from(witness).map_err(|error| {
         RpcErr::Internal(format!("Failed to encode execution witness: {error}"))
@@ -3453,7 +3495,7 @@ fn encode_witness_for_engine_rpc(witness: ExecutionWitness) -> Result<Bytes, Rpc
     encode_rpc_witness_for_engine_rpc(rpc_witness)
 }
 
-/// Encodes the witness in geth's opaque `engine_newPayloadWithWitness*` shape.
+/// Encodes the witness in the standard opaque `engine_newPayloadWithWitness*` shape.
 ///
 /// Format: geth returns `rlp.EncodeToBytes(proofs)` from `newPayload`, and
 /// `stateless.Witness::EncodeRLP` delegates to [`ExtWitness`] — see its docs
@@ -3728,6 +3770,101 @@ mod tests {
             .expect("handle");
         assert_eq!(plain["status"], "VALID", "{plain:?}");
         assert!(plain.get("witness").is_none(), "{plain:?}");
+    }
+
+    /// A block imported by plain `newPayload` whose witness is still being built, as the
+    /// witness thread builds it, SHALL have `engine_newPayloadWithWitnessV4` for that block
+    /// wait for the build and return its witness rather than build one of its own.
+    #[tokio::test]
+    async fn new_payload_with_witness_v4_waits_for_the_witness_being_built() {
+        let (block, store) = prague_block_and_store().await;
+        let params = v4_params_for(&block);
+        let ctx = default_context_with_storage(store.clone()).await;
+        let plain = NewPayloadV4Request::parse(&raw_params(&params))
+            .expect("parse")
+            .handle(ctx.clone())
+            .await
+            .expect("handle");
+        assert_eq!(plain["status"], "VALID", "{plain:?}");
+
+        let publisher = store
+            .witness_cache()
+            .begin(block.hash())
+            .expect("nothing kept or in flight");
+        let request = NewPayloadWithWitnessV4Request::parse(&raw_params(&params)).expect("parse");
+        let response = tokio::spawn({
+            let ctx = ctx.clone();
+            async move { request.handle(ctx).await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(
+            !response.is_finished(),
+            "the request waits for the build in flight"
+        );
+
+        // The build in flight publishes a witness no build of the block gives: the one
+        // returned can only be it.
+        let built = ctx
+            .blockchain
+            .generate_witness_for_blocks(std::slice::from_ref(&block))
+            .await
+            .expect("witness");
+        let mut published = RpcExecutionWitness::try_from(built).expect("rpc witness");
+        published.codes = vec![Bytes::from_static(&[0xfe])];
+        let expected = encode_rpc_witness_for_engine_rpc(published.clone()).expect("encode");
+        publisher.publish(Bytes::from(published.to_json_bytes()));
+
+        let response = response.await.expect("task").expect("handle");
+        assert_eq!(response["status"], "VALID", "{response:?}");
+        let witness_hex = response["witness"].as_str().expect("a witness");
+        let witness = hex::decode(witness_hex.strip_prefix("0x").expect("0x")).expect("hex");
+        assert_eq!(witness, expected.as_ref());
+    }
+
+    /// A witness build still running past the wait SHALL not hold the request: the witness is
+    /// built for it instead, and the build in flight stays registered.
+    #[tokio::test]
+    async fn a_witness_build_running_past_the_wait_is_not_waited_for() {
+        let (block, store) = prague_block_and_store().await;
+        let params = v4_params_for(&block);
+        let ctx = default_context_with_storage(store.clone()).await;
+        let plain = NewPayloadV4Request::parse(&raw_params(&params))
+            .expect("parse")
+            .handle(ctx.clone())
+            .await
+            .expect("handle");
+        assert_eq!(plain["status"], "VALID", "{plain:?}");
+
+        let _publisher = store
+            .witness_cache()
+            .begin(block.hash())
+            .expect("nothing kept or in flight");
+        let witness = tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            witness_for_existing_block_or_syncing(
+                &block,
+                &store,
+                &ctx.blockchain,
+                std::time::Duration::from_millis(50),
+            ),
+        )
+        .await
+        .expect("the wait for the build in flight ends")
+        .expect("witness")
+        .expect("the parent state is available");
+        let built = ctx
+            .blockchain
+            .generate_witness_for_blocks(std::slice::from_ref(&block))
+            .await
+            .expect("witness");
+        assert_eq!(
+            witness,
+            encode_witness_for_engine_rpc(built).expect("encode")
+        );
+        assert!(
+            store.witness_cache().is_in_flight(&block.hash()),
+            "the build in flight stays registered"
+        );
     }
 
     /// The witness variant shares V4's fork window. An Amsterdam-active

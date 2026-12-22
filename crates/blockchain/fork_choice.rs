@@ -264,8 +264,13 @@ async fn apply_fork_choice_with_hook(
             }
             // Authoritative reaffirmation of a finalized canonical ancestor: advance
             // `fcu_epoch` INSIDE `fcu_guard` before returning so no racing full-sync
-            // publication can adopt this epoch or commit.
-            store.bump_fcu_epoch();
+            // publication can adopt this epoch or commit. Also under the branch-mutation lock,
+            // like a committing update, so a checkpoint admitted with canonical updates locked
+            // out never reserves its target on the epoch this reaffirmation ends.
+            {
+                let _v2_branch_guard = store.lock_v2_branch_mutation()?;
+                store.bump_fcu_epoch();
+            }
             return Err(InvalidForkChoice::NewHeadAlreadyCanonical);
         }
 
@@ -1215,6 +1220,9 @@ async fn reorg_apply_deep(
     if store.is_snap_sync_active() {
         return Err(InvalidForkChoice::Syncing);
     }
+    // Keep EthrexDB durable checkpoints from sealing blocks this pass unwinds or replays onto.
+    // Taken before any EthrexDB branch lock, which the checkpoint in progress may wait for.
+    let _checkpoint_pause = store.pause_inline_merkle_v2_checkpoints().await?;
 
     // `find_link_with_canonical_chain` returns an empty branch in two distinct
     // cases that must NOT be conflated for replay purposes:

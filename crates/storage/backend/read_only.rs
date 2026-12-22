@@ -7,10 +7,11 @@
 use std::{any::Any, path::Path, sync::Arc};
 
 use crate::api::{
-    BulkAccountIter, FlatStateSlotOpener, InlineMerkleV2Proof, InlineMerkleV2Session,
-    PinnedSliceResult, PrefixResult, RocksDbStats, SaveHotPagesOutcome, ShardedBulkLoadSession,
-    ShardedFlatStateSource, SpeculativeBatchResult, SstFilterProbe, StagedInlineMerkleV2Pivot,
-    StorageBackend, StorageLockedView, StorageReadView, StorageWriteBatch, V2CommitOutput,
+    BulkAccountIter, FlatStateSlotOpener, InlineMerkleV2PreviewBranch, InlineMerkleV2Proof,
+    InlineMerkleV2ProofReader, InlineMerkleV2Session, PinnedSliceResult, PrefixResult,
+    RocksDbStats, SaveHotPagesOutcome, ShardedBulkLoadSession, ShardedFlatStateSource,
+    SpeculativeBatchResult, SstFilterProbe, StagedInlineMerkleV2Pivot, StorageBackend,
+    StorageLockedView, StorageReadView, StorageWriteBatch, V2BranchGuard, V2CommitOutput,
 };
 use crate::error::StoreError;
 
@@ -103,6 +104,16 @@ impl StorageReadView for ReadOnlyReadView {
         code_hashes: &[[u8; 32]],
     ) -> Option<Vec<Result<Option<bytes::Bytes>, StoreError>>> {
         self.inner.get_raw_codes_batch_typed(code_hashes)
+    }
+
+    fn inline_merkle_v2_hashed_proof(
+        &self,
+        state_root: ethrex_common::H256,
+        account_hash: ethrex_common::H256,
+        slot_hashes: &[ethrex_common::H256],
+    ) -> Result<Option<InlineMerkleV2Proof>, StoreError> {
+        self.inner
+            .inline_merkle_v2_hashed_proof(state_root, account_hash, slot_hashes)
     }
 
     fn supports_ira_read_arena(&self) -> bool {
@@ -238,6 +249,65 @@ struct ReadOnlyLockedView {
 impl StorageLockedView for ReadOnlyLockedView {
     fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
         self.inner.get(key)
+    }
+}
+
+/// Proof reader wrapper that retains the backend's shared datadir lock guard until dropped,
+/// as a read view does. Field declaration order ensures `inner`, with the state it pins, drops
+/// before `_datadir_lock`.
+struct ReadOnlyProofReader {
+    inner: Arc<dyn InlineMerkleV2ProofReader>,
+    _datadir_lock: Option<LockGuard>,
+}
+
+impl InlineMerkleV2ProofReader for ReadOnlyProofReader {
+    fn state_root(&self) -> ethrex_common::H256 {
+        self.inner.state_root()
+    }
+
+    fn prove_hashed(
+        &self,
+        account_hash: ethrex_common::H256,
+        slot_hashes: &[ethrex_common::H256],
+    ) -> Result<InlineMerkleV2Proof, StoreError> {
+        self.inner.prove_hashed(account_hash, slot_hashes)
+    }
+}
+
+/// Preview branch wrapper that retains the backend's shared datadir lock guard until dropped.
+/// The branch's overlays are private and in memory, so applying blocks to it writes nothing to
+/// the datadir. Field declaration order ensures `inner`, with the state it pins, drops before
+/// `_datadir_lock`.
+struct ReadOnlyPreviewBranch {
+    inner: Box<dyn InlineMerkleV2PreviewBranch>,
+    _datadir_lock: Option<LockGuard>,
+}
+
+impl InlineMerkleV2PreviewBranch for ReadOnlyPreviewBranch {
+    fn state_root(&self) -> ethrex_common::H256 {
+        self.inner.state_root()
+    }
+
+    fn apply_block(
+        &mut self,
+        updates: &[ethrex_common::types::AccountUpdate],
+    ) -> Result<ethrex_common::H256, StoreError> {
+        self.inner.apply_block(updates)
+    }
+
+    fn account_storage_root(
+        &self,
+        address: ethrex_common::Address,
+    ) -> Result<Option<ethrex_common::H256>, StoreError> {
+        self.inner.account_storage_root(address)
+    }
+
+    fn estimated_overlay_bytes(&self) -> usize {
+        self.inner.estimated_overlay_bytes()
+    }
+
+    fn ensure_rows_fit(&self, accounts: usize, slots: usize) -> Result<(), StoreError> {
+        self.inner.ensure_rows_fit(accounts, slots)
     }
 }
 
@@ -410,6 +480,10 @@ impl StorageBackend for ReadOnlyBackend {
         Ok(self.wrap_read_view(self.inner.begin_read()?))
     }
 
+    fn begin_history_read(&self) -> Result<Arc<dyn StorageReadView>, StoreError> {
+        Ok(self.wrap_read_view(self.inner.begin_history_read()?))
+    }
+
     fn has_read_cache(&self) -> bool {
         self.inner.has_read_cache()
     }
@@ -497,7 +571,7 @@ impl StorageBackend for ReadOnlyBackend {
         None
     }
 
-    fn lock_v2_branch_mutation(&self) -> Result<Option<std::sync::MutexGuard<'_, ()>>, StoreError> {
+    fn lock_v2_branch_mutation(&self) -> Result<Option<V2BranchGuard<'_>>, StoreError> {
         Err(Self::reject("lock_v2_branch_mutation"))
     }
 
@@ -525,6 +599,22 @@ impl StorageBackend for ReadOnlyBackend {
     ) -> Result<Option<InlineMerkleV2Proof>, StoreError> {
         self.inner
             .get_inline_merkle_v2_hashed_proof(state_root, account_hash, slot_hashes)
+    }
+
+    fn open_inline_merkle_v2_proof_reader(
+        &self,
+        state_root: ethrex_common::H256,
+    ) -> Result<Option<Arc<dyn InlineMerkleV2ProofReader>>, StoreError> {
+        let Some(reader) = self.inner.open_inline_merkle_v2_proof_reader(state_root)? else {
+            return Ok(None);
+        };
+        Ok(Some(match &self._datadir_lock {
+            Some(lock) => Arc::new(ReadOnlyProofReader {
+                inner: reader,
+                _datadir_lock: Some(Arc::clone(lock)),
+            }),
+            None => reader,
+        }))
     }
 
     fn inline_merkle_v2_generation(&self) -> u64 {
@@ -694,6 +784,33 @@ impl StorageBackend for ReadOnlyBackend {
             parent_state_root,
             updates,
         )
+    }
+
+    fn begin_flat_v2_preview_branch(
+        &self,
+        parent_block_number: u64,
+        parent_block_hash: ethrex_common::H256,
+        parent_state_root: ethrex_common::H256,
+        max_depth: usize,
+        max_overlay_bytes: usize,
+    ) -> Result<Option<Box<dyn InlineMerkleV2PreviewBranch>>, StoreError> {
+        let Some(branch) = self.inner.begin_flat_v2_preview_branch(
+            parent_block_number,
+            parent_block_hash,
+            parent_state_root,
+            max_depth,
+            max_overlay_bytes,
+        )?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(match &self._datadir_lock {
+            Some(lock) => Box::new(ReadOnlyPreviewBranch {
+                inner: branch,
+                _datadir_lock: Some(Arc::clone(lock)),
+            }),
+            None => branch,
+        }))
     }
 
     fn begin_inline_merkle_v2_session(
@@ -1118,6 +1235,216 @@ mod tests {
         assert!(
             dropped.load(Ordering::SeqCst),
             "lock guard must drop once all backends and views drop"
+        );
+    }
+
+    /// `begin_history_read` hands out the inner backend's chain history view, which opens no
+    /// state snapshot and refuses state reads, and that view keeps the wrapper's lock guard
+    /// alive after the wrapper drops.
+    #[cfg(feature = "ethrexdb")]
+    #[tokio::test]
+    async fn history_read_opens_no_state_snapshot_and_keeps_lock_guard_alive() {
+        use crate::api::tables::ACCOUNT_FLATKEYVALUE;
+        use crate::backend::ethrexdb_hybrid::EthrexDbHybridBackend;
+        use crate::{EngineType, Store, store::EthrexDbConfig};
+        use ethrex_common::{
+            Address, U256,
+            types::{Genesis, GenesisAccount},
+        };
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let address = Address::from_low_u64_be(0xCAFE);
+        let mut genesis = Genesis::default();
+        genesis.alloc.insert(
+            address,
+            GenesisAccount {
+                code: Default::default(),
+                storage: Default::default(),
+                balance: U256::from(1u64),
+                nonce: 1,
+            },
+        );
+        {
+            let mut store =
+                Store::new(dir.path(), EngineType::EthrexDbHybrid).expect("open hybrid");
+            store.add_initial_state(genesis).await.expect("add genesis");
+            store.shutdown().await.expect("shutdown writer");
+        }
+
+        let raw = Arc::new(
+            EthrexDbHybridBackend::open_read_only(dir.path(), &EthrexDbConfig::default())
+                .expect("open read-only"),
+        );
+        let dropped = Arc::new(AtomicBool::new(false));
+        let guard: LockGuard = Arc::new(DropFlag(Arc::clone(&dropped)));
+        let ro =
+            ReadOnlyBackend::with_lock_guard(Arc::clone(&raw) as Arc<dyn StorageBackend>, guard);
+        let hashed_address: [u8; 32] = crate::hash_address(&address)
+            .try_into()
+            .expect("hashed address is 32 bytes");
+        let head_root = raw
+            .inline_merkle_v2_head_root()
+            .expect("the store is inline-Merkle");
+        let account_hash = ethrex_common::H256(hashed_address);
+
+        let opened_before = raw.state_snapshots_opened();
+        let history = ro.begin_history_read().expect("begin_history_read");
+        assert_eq!(
+            raw.state_snapshots_opened(),
+            opened_before,
+            "a history read must not open an EthrexDB state snapshot"
+        );
+        assert!(matches!(
+            history.get_flat_account_typed(&hashed_address),
+            Some(Err(_))
+        ));
+        assert!(history.get(ACCOUNT_FLATKEYVALUE, &hashed_address).is_err());
+        // The wrapper forwards the proof call, so the history view's refusal is not replaced
+        // by the trait default `Ok(None)`.
+        assert!(
+            history
+                .inline_merkle_v2_hashed_proof(head_root, account_hash, &[])
+                .is_err()
+        );
+
+        // The full read view does pin the state, and the counter counts it.
+        let full = ro.begin_read().expect("begin_read");
+        assert_eq!(raw.state_snapshots_opened(), opened_before + 1);
+        assert!(matches!(
+            full.get_flat_account_typed(&hashed_address),
+            Some(Ok(Some(_)))
+        ));
+        assert!(matches!(
+            full.inline_merkle_v2_hashed_proof(head_root, account_hash, &[]),
+            Ok(Some(_))
+        ));
+        drop(full);
+
+        drop(ro);
+        drop(raw);
+        assert!(
+            !dropped.load(Ordering::SeqCst),
+            "lock guard must remain alive while the history read view exists"
+        );
+        drop(history);
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "lock guard must drop once the history read view drops"
+        );
+    }
+
+    /// The wrapper SHALL hand out the inner backend's proof reader and preview branch, which
+    /// prove and compute what the inner backend's own do, and each of them, on its own, SHALL
+    /// keep the wrapper's lock guard alive after the wrapper and the inner backend drop, until
+    /// it drops.
+    #[cfg(feature = "ethrexdb")]
+    #[tokio::test]
+    async fn proof_reader_and_preview_branch_keep_lock_guard_alive() {
+        use crate::backend::ethrexdb_hybrid::EthrexDbHybridBackend;
+        use crate::{EngineType, Store, store::EthrexDbConfig};
+        use ethrex_common::{
+            Address, U256,
+            types::{AccountInfo, AccountUpdate, Genesis, GenesisAccount},
+        };
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let address = Address::from_low_u64_be(0xCAFE);
+        let mut genesis = Genesis::default();
+        genesis.alloc.insert(
+            address,
+            GenesisAccount {
+                code: Default::default(),
+                storage: Default::default(),
+                balance: U256::from(1u64),
+                nonce: 1,
+            },
+        );
+        let header = genesis.get_block().header;
+        {
+            let mut store =
+                Store::new(dir.path(), EngineType::EthrexDbHybrid).expect("open hybrid");
+            store.add_initial_state(genesis).await.expect("add genesis");
+            store.shutdown().await.expect("shutdown writer");
+        }
+        let open_raw = || {
+            Arc::new(
+                EthrexDbHybridBackend::open_read_only(dir.path(), &EthrexDbConfig::default())
+                    .expect("open read-only"),
+            ) as Arc<dyn StorageBackend>
+        };
+        // A wrapper owning the only handle to its inner backend, and whether its guard dropped.
+        let open_wrapper = || {
+            let dropped = Arc::new(AtomicBool::new(false));
+            let guard: LockGuard = Arc::new(DropFlag(Arc::clone(&dropped)));
+            (ReadOnlyBackend::with_lock_guard(open_raw(), guard), dropped)
+        };
+        let account_hash = H256::from_slice(&crate::hash_address(&address));
+        let mut update = AccountUpdate::new(address);
+        update.info = Some(AccountInfo {
+            balance: U256::from(2u64),
+            nonce: 2,
+            ..Default::default()
+        });
+        let updates = [update];
+
+        let raw = open_raw();
+        let expected_proof = raw
+            .open_inline_merkle_v2_proof_reader(header.state_root)
+            .expect("open the inner backend's proof reader")
+            .expect("the inner backend holds the genesis state")
+            .prove_hashed(account_hash, &[])
+            .expect("prove through the inner backend");
+        let expected_root = raw
+            .begin_flat_v2_preview_branch(0, header.hash(), header.state_root, 1, 1 << 20)
+            .expect("begin the inner backend's preview branch")
+            .expect("the inner backend holds the genesis block")
+            .apply_block(&updates)
+            .expect("apply through the inner backend");
+        assert_ne!(expected_root, header.state_root);
+        drop(raw);
+
+        let (ro, dropped) = open_wrapper();
+        let reader = ro
+            .open_inline_merkle_v2_proof_reader(header.state_root)
+            .expect("open proof reader")
+            .expect("the wrapper forwards the proof reader");
+        drop(ro);
+        assert!(
+            !dropped.load(Ordering::SeqCst),
+            "lock guard must remain alive while the proof reader exists"
+        );
+        assert_eq!(reader.state_root(), header.state_root);
+        let proof = reader
+            .prove_hashed(account_hash, &[])
+            .expect("prove after the wrapper drops");
+        assert_eq!(proof.account_proof, expected_proof.account_proof);
+        assert_eq!(proof.account, expected_proof.account);
+        drop(reader);
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "lock guard must drop once the proof reader drops"
+        );
+
+        let (ro, dropped) = open_wrapper();
+        let mut branch = ro
+            .begin_flat_v2_preview_branch(0, header.hash(), header.state_root, 1, 1 << 20)
+            .expect("begin preview branch")
+            .expect("the wrapper forwards the preview branch");
+        drop(ro);
+        assert!(
+            !dropped.load(Ordering::SeqCst),
+            "lock guard must remain alive while the preview branch exists"
+        );
+        assert_eq!(
+            branch
+                .apply_block(&updates)
+                .expect("apply after the wrapper drops"),
+            expected_root
+        );
+        drop(branch);
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "lock guard must drop once the preview branch drops"
         );
     }
 }

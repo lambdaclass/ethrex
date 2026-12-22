@@ -10,6 +10,11 @@
 //! The storage tries of distinct accounts are replayed in parallel, on a small pool of their
 //! own: block execution relies on the global one, and a witness is built while the next block
 //! may already be executing.
+//!
+//! EthrexDB keeps no trie nodes to replay against; there the nodes are proofs of the parent
+//! state instead (see [`proofs`]), built on the same pool and put in the same two shapes.
+
+mod proofs;
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
@@ -40,11 +45,23 @@ use ethrex_trie::{
 use ethrex_vm::backends::levm::db::WitnessReads;
 #[cfg(feature = "rayon")]
 use rayon::prelude::*;
+use rustc_hash::FxHashSet;
 use tracing::{info, warn};
 
 use crate::error::ChainError;
 
+pub(crate) use proofs::{ProofReader, collect_proof_witness_parts};
+
+/// Asked between the steps of a witness build, which stops once it holds.
+pub(crate) type ShouldStop<'a> = &'a (dyn Fn() -> bool + Sync);
+
+/// The error of a witness build stopped before it finished.
+pub(crate) fn stopped() -> ChainError {
+    ChainError::WitnessGeneration("Execution witness build stopped before it finished".to_string())
+}
+
 /// What a block's witness is built from, besides the parent state it is replayed against.
+#[cfg_attr(test, derive(Clone))]
 pub(crate) struct WitnessInputs {
     header: BlockHeader,
     withdrawal_addresses: Vec<Address>,
@@ -89,7 +106,7 @@ pub(crate) struct WitnessParts {
     block_headers_bytes: Vec<Vec<u8>>,
     first_block_number: u64,
     /// How the build went, for the log.
-    stats: CollectStats,
+    stats: BuildStats,
 }
 
 /// A trie node read from the parent state: the bytes it is stored as, their hash, and the node
@@ -165,6 +182,8 @@ pub(crate) struct CollectStats {
 pub(crate) struct JsonStats {
     /// Finding the nodes the embedded tries hold.
     pub(crate) walk_ms: f64,
+    /// Node encodings the walk took, before repeats are dropped.
+    pub(crate) walked: usize,
     /// Putting the lists in canonical order.
     pub(crate) sort_ms: f64,
     /// Writing the JSON.
@@ -191,12 +210,29 @@ impl std::fmt::Display for CollectStats {
     }
 }
 
+/// How a witness build went, for the log: a replay against the parent state's trie nodes, or
+/// proofs of the parent state.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum BuildStats {
+    Replay(CollectStats),
+    Proofs(proofs::ProofStats),
+}
+
+impl std::fmt::Display for BuildStats {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Replay(stats) => std::fmt::Display::fmt(stats, f),
+            Self::Proofs(stats) => std::fmt::Display::fmt(stats, f),
+        }
+    }
+}
+
 impl std::fmt::Display for JsonStats {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "walk_ms={:.1} sort_ms={:.1} write_ms={:.1}",
-            self.walk_ms, self.sort_ms, self.write_ms
+            "walk_ms={:.1} walked={} sort_ms={:.1} write_ms={:.1}",
+            self.walk_ms, self.walked, self.sort_ms, self.write_ms
         )
     }
 }
@@ -647,7 +683,7 @@ fn collect(
         codes,
         block_headers_bytes,
         first_block_number: header.number,
-        stats,
+        stats: BuildStats::Replay(stats),
     })
 }
 
@@ -765,7 +801,7 @@ fn replay_account_storage(
                 "Failed to open storage trie".to_string(),
             ));
         };
-        for (key, value) in &update.added_storage {
+        for (key, value) in update.added_storage_by_slot() {
             let hashed_key = hash_key(key);
             if value.is_zero() {
                 trie.remove(&hashed_key)?;
@@ -845,7 +881,7 @@ impl WitnessParts {
     }
 
     /// How the build went, for the log.
-    pub(crate) fn stats(&self) -> CollectStats {
+    pub(crate) fn stats(&self) -> BuildStats {
         self.stats
     }
 
@@ -873,6 +909,8 @@ impl WitnessParts {
             None => Trie::new_temp(),
         };
         let mut storage_trie_roots = BTreeMap::new();
+        // Accounts sharing a storage root share its embedded trie, which is built once.
+        let mut embedded: FxHashMap<H256, Node> = FxHashMap::default();
         for address in &self.storage_accounts {
             let hashed_address = hash_address(address);
             let Some(encoded_account) = state_trie.get(&hashed_address)? else {
@@ -885,12 +923,20 @@ impl WitnessParts {
             if !nodes.contains_key(&storage_root_hash) {
                 continue; // storage trie isn't relevant to this execution
             }
-            let NodeRef::Node(node, _) = Trie::get_embedded_root(&nodes, storage_root_hash)? else {
-                return Err(ChainError::Custom(
-                    "execution witness does not contain non-empty storage trie".to_string(),
-                ));
+            let node = match embedded.entry(storage_root_hash) {
+                std::collections::hash_map::Entry::Occupied(entry) => entry.get().clone(),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    let NodeRef::Node(node, _) =
+                        Trie::get_embedded_root(&nodes, storage_root_hash)?
+                    else {
+                        return Err(ChainError::Custom(
+                            "execution witness does not contain non-empty storage trie".to_string(),
+                        ));
+                    };
+                    entry.insert((*node).clone()).clone()
+                }
             };
-            storage_trie_roots.insert(H256::from_slice(&hashed_address), (*node).clone());
+            storage_trie_roots.insert(H256::from_slice(&hashed_address), node);
         }
 
         Ok(ExecutionWitness {
@@ -942,6 +988,9 @@ impl WitnessParts {
             .map(|recorded| (recorded.hash, recorded))
             .collect();
         let mut encoded: Vec<Cow<[u8]>> = Vec::with_capacity(recorded.len());
+        // Accounts sharing a storage root, and tries sharing a subtrie, reach the same nodes:
+        // each is walked once.
+        let mut walked = FxHashSet::default();
         // An empty parent state embeds no trie, so it carries no nodes.
         if initial_state_root != *EMPTY_TRIE_HASH {
             let state_root = nodes.get(&initial_state_root).copied().ok_or_else(|| {
@@ -949,7 +998,7 @@ impl WitnessParts {
                     initial_state_root,
                 )))
             })?;
-            encode_logged_subtrie(state_root, &nodes, &mut encoded)?;
+            encode_logged_subtrie(state_root, &nodes, &mut walked, &mut encoded)?;
             for address in storage_accounts {
                 let Some(encoded_account) =
                     get_logged_value(&nodes, &state_root.node, &hash_address(address))?
@@ -963,10 +1012,11 @@ impl WitnessParts {
                 let Some(storage_root_node) = nodes.get(&storage_root) else {
                     continue; // storage trie isn't relevant to this execution
                 };
-                encode_logged_subtrie(storage_root_node, &nodes, &mut encoded)?;
+                encode_logged_subtrie(storage_root_node, &nodes, &mut walked, &mut encoded)?;
             }
         }
         stats.walk_ms = elapsed_ms(started);
+        stats.walked = encoded.len();
 
         let sort_started = Instant::now();
         let mut codes: Vec<&[u8]> = codes.iter().map(Vec::as_slice).collect();
@@ -1127,18 +1177,23 @@ fn write_list_parallel<'a, T: AsRef<[u8]> + Sync>(out: &'a mut [u8], items: &[T]
 /// Pushes, after every node beneath it the recorded `nodes` hold, the stored bytes of `node`,
 /// as `Node::encode_subtrie` encodes the subtrie `Trie::get_embedded_root` embeds from them: a
 /// branch's child is embedded through a valid hash, an extension's through any hash, and a
-/// child already embedded is kept as it is.
+/// child already embedded is kept as it is. A node in `walked` was pushed, with everything
+/// beneath it, by an earlier walk, so it is skipped; every node walked is added to it.
 fn encode_logged_subtrie<'a>(
     node: &'a RecordedNode,
     nodes: &NodesByHash<'a>,
+    walked: &mut FxHashSet<H256>,
     encoded: &mut Vec<Cow<'a, [u8]>>,
 ) -> Result<(), ChainError> {
+    if !walked.insert(node.hash) {
+        return Ok(());
+    }
     match &node.node {
         Node::Branch(branch) => {
             for choice in &branch.choices {
                 match choice {
                     NodeRef::Hash(hash) if hash.is_valid() => {
-                        encode_logged_child(*hash, nodes, encoded)?
+                        encode_logged_child(*hash, nodes, walked, encoded)?
                     }
                     NodeRef::Hash(_) => {}
                     NodeRef::Node(child, _) => encode_embedded(child, encoded)?,
@@ -1146,7 +1201,7 @@ fn encode_logged_subtrie<'a>(
             }
         }
         Node::Extension(extension) => match &extension.child {
-            NodeRef::Hash(hash) => encode_logged_child(*hash, nodes, encoded)?,
+            NodeRef::Hash(hash) => encode_logged_child(*hash, nodes, walked, encoded)?,
             NodeRef::Node(child, _) => encode_embedded(child, encoded)?,
         },
         Node::Leaf(_) => {}
@@ -1159,10 +1214,11 @@ fn encode_logged_subtrie<'a>(
 fn encode_logged_child<'a>(
     hash: NodeHash,
     nodes: &NodesByHash<'a>,
+    walked: &mut FxHashSet<H256>,
     encoded: &mut Vec<Cow<'a, [u8]>>,
 ) -> Result<(), ChainError> {
     if let Some(child) = nodes.get(&hash.finalize(&NativeCrypto)) {
-        encode_logged_subtrie(child, nodes, encoded)?;
+        encode_logged_subtrie(child, nodes, walked, encoded)?;
     }
     Ok(())
 }
@@ -1236,12 +1292,20 @@ fn logged_child<'a>(nodes: &NodesByHash<'a>, child: &NodeRef) -> Result<Cow<'a, 
     }
 }
 
+/// The parent state a queued witness is built against, pinned until its nodes are read.
+pub(crate) enum WitnessParent {
+    /// The parent state's trie nodes, which the block's reads and updates are replayed against.
+    Trie(Box<TrieReadContext>),
+    /// EthrexDB's parent state, which keeps no trie nodes: the witness is replayed on tries
+    /// backed by its proofs.
+    Proofs(ProofReader),
+}
+
 /// A block whose witness the background thread builds.
 pub(crate) struct WitnessJob {
     pub(crate) publisher: WitnessPublisher,
     pub(crate) block_number: u64,
-    /// Pins the parent state until the nodes are read.
-    pub(crate) trie_ctx: TrieReadContext,
+    pub(crate) parent: WitnessParent,
     pub(crate) inputs: WitnessInputs,
     pub(crate) queued_at: Instant,
 }
@@ -1402,14 +1466,26 @@ fn build_and_publish(store: &Store, job: WitnessJob) {
     let WitnessJob {
         publisher,
         block_number,
-        trie_ctx,
+        parent,
         inputs,
         queued_at,
     } = job;
     let block_hash = publisher.block_hash();
     let started = Instant::now();
     // The block's import checked the state its updates lead to.
-    let parts = match collect_witness_parts(store, &trie_ctx, inputs, PostState::Skip) {
+    let parts = match &parent {
+        WitnessParent::Trie(trie_ctx) => {
+            collect_witness_parts(store, trie_ctx, inputs, PostState::Skip)
+        }
+        WitnessParent::Proofs(reader) => collect_proof_witness_parts(
+            store,
+            reader,
+            std::slice::from_ref(&inputs),
+            PostState::Skip,
+            &|| false,
+        ),
+    };
+    let parts = match parts {
         Ok(parts) => parts,
         Err(error) => {
             warn!(block = block_number, %error, "Failed to build execution witness");
@@ -1417,7 +1493,7 @@ fn build_and_publish(store: &Store, job: WitnessJob) {
         }
     };
     // Every node is read: release the parent state before serializing and writing.
-    drop(trie_ctx);
+    drop(parent);
     let collected = Instant::now();
     let collect_stats = parts.stats();
     let (json, json_stats) = match parts.rpc_json_with_stats() {
@@ -1492,10 +1568,14 @@ mod tests {
     }
 
     /// The parent state: contracts every way a block can replay storage, one of them with
-    /// enough slots for a block's reads of it to be split into several batch reads, among
-    /// enough plain accounts for the state trie to branch a few levels deep and for the reads
-    /// of the accounts to be split too.
+    /// enough slots for a block's reads of it to be split into several batch reads, two with
+    /// the same storage, among enough plain accounts for the state trie to branch a few levels
+    /// deep and for the reads of the accounts to be split too.
     async fn parent_state() -> (Store, BlockHeader) {
+        parent_state_on("", EngineType::InMemory).await
+    }
+
+    async fn parent_state_on(path: &str, engine: EngineType) -> (Store, BlockHeader) {
         let mut alloc = BTreeMap::new();
         for (n, slots) in [
             (1, 300),
@@ -1511,6 +1591,19 @@ mod tests {
         ] {
             alloc.insert(address(n), account(n, slots));
         }
+        let (deleted, read, beside) = shared_slots();
+        for n in [14, 15] {
+            alloc.insert(
+                address(n),
+                GenesisAccount {
+                    storage: [deleted, read, beside]
+                        .into_iter()
+                        .map(|key| (U256::from(key), U256::from(key + 1)))
+                        .collect(),
+                    ..account(n, 0)
+                },
+            );
+        }
         for n in 100..1600 {
             alloc.insert(address(n), account(n, 0));
         }
@@ -1519,12 +1612,36 @@ mod tests {
             ..Default::default()
         };
         let parent = genesis.get_block().header;
-        let mut store = Store::new("", EngineType::InMemory).expect("in-memory store");
+        let mut store = Store::new(path, engine).expect("store");
         store
             .add_initial_state(genesis)
             .await
             .expect("initialize genesis");
         (store, parent)
+    }
+
+    /// The slots of the storage trie accounts 14 and 15 share, `(deleted, read, beside)`,
+    /// which root it at a branch of two children: the leaf of `deleted`, and a branch holding
+    /// `read` and, under nibble 0, `beside`. Deleting `deleted` from one account collapses the
+    /// root into that branch, which that account's trie lacks, so the branch is proved there
+    /// along nibble 0, down to `beside`, although the other account's proof of `read` already
+    /// holds the branch.
+    fn shared_slots() -> (u64, u64, u64) {
+        let nibbles = |key: &u64| {
+            let hashed = hash_key(&slot(*key));
+            (hashed[0] >> 4, hashed[0] & 0x0f)
+        };
+        let beside = (0u64..)
+            .find(|key| nibbles(key).1 == 0)
+            .expect("a slot hashing to a zero second nibble");
+        let branch = nibbles(&beside).0;
+        let read = (0u64..)
+            .find(|key| nibbles(key).0 == branch && nibbles(key).1 != 0)
+            .expect("a slot under the same first nibble");
+        let deleted = (0u64..)
+            .find(|key| nibbles(key).0 != branch)
+            .expect("a slot under another first nibble");
+        (deleted, read, beside)
     }
 
     fn child_of(parent: &BlockHeader) -> BlockHeader {
@@ -1562,6 +1679,14 @@ mod tests {
         /// [`Case::Block`] plus reads of more accounts, and of more slots of one account,
         /// than one batch read takes on the pool, with some of those slots written.
         Wide,
+        /// A slot deleted from one of two accounts whose storage tries are the same trie,
+        /// while a slot of the other is read (see [`shared_slots`]).
+        SharedStorage,
+        /// Every slot but one deleted from one of those accounts, so its trie collapses twice,
+        /// while the other account's trie loses one slot, and accounts removed from the state
+        /// trie.
+        #[cfg(feature = "ethrexdb")]
+        Deletions,
     }
 
     fn inputs(header: &BlockHeader, case: Case) -> WitnessInputs {
@@ -1621,6 +1746,21 @@ mod tests {
             ));
             updates.push(update(401, &[]));
             updates.push(AccountUpdate::removed(address(403)));
+        }
+        if matches!(case, Case::SharedStorage) {
+            let (deleted, read, _) = shared_slots();
+            reads.state.insert(address(14), vec![slot(read)]);
+            updates.push(update(15, &[(deleted, 0)]));
+        }
+        #[cfg(feature = "ethrexdb")]
+        if matches!(case, Case::Deletions) {
+            let (deleted, read, beside) = shared_slots();
+            reads.state.insert(address(14), vec![slot(beside)]);
+            updates.push(update(14, &[(read, 0)]));
+            updates.push(update(15, &[(deleted, 0), (beside, 0)]));
+            for n in [3, 11, 100, 101, 1599] {
+                updates.push(AccountUpdate::removed(address(n)));
+            }
         }
         if matches!(case, Case::RepeatedUpdates) {
             updates.push(update(9, &[(0, 0), (50, 50)]));
@@ -1918,6 +2058,47 @@ mod tests {
         }
     }
 
+    /// Accounts whose storage tries are the same trie SHALL have its nodes walked once when the
+    /// witness is written as JSON, and once embedded: the walk takes in no node twice, and the
+    /// JSON is still the converted witness's.
+    #[tokio::test]
+    async fn a_storage_trie_accounts_share_is_walked_once() {
+        let (store, parent) = parent_state().await;
+        let header = child_of(&parent);
+        let trie_ctx = store
+            .open_trie_read_context(parent.state_root)
+            .expect("parent state");
+        let parts = collect_witness_parts(
+            &store,
+            &trie_ctx,
+            inputs(&header, Case::SharedStorage),
+            PostState::Skip,
+        )
+        .expect("replay");
+        assert!(
+            parts.storage_accounts.contains(&address(14))
+                && parts.storage_accounts.contains(&address(15)),
+            "both accounts' storage tries are embedded"
+        );
+        let (json, stats) = parts.rpc_json_with_stats().expect("json");
+        let rpc: RpcExecutionWitness = serde_json::from_slice(&json).expect("parse");
+        assert_eq!(stats.walked, rpc.state.len(), "no node is walked twice");
+        let witness = parts
+            .into_execution_witness(ChainConfig::default())
+            .expect("embedded");
+        let (first, second) = (
+            H256::from_slice(&hash_address(&address(14))),
+            H256::from_slice(&hash_address(&address(15))),
+        );
+        assert_eq!(
+            witness.storage_trie_roots.get(&first),
+            witness.storage_trie_roots.get(&second),
+            "the accounts share one embedded trie"
+        );
+        assert!(witness.storage_trie_roots.contains_key(&first));
+        assert_eq!(rpc_json(witness), json);
+    }
+
     /// The witness the replay records, with the state the updates lead to left unhashed as
     /// a block's import leaves it, lets a guest apply the block's updates and reach the state
     /// root the replay hashes when asked to.
@@ -1957,6 +2138,161 @@ mod tests {
                 post_state_root,
                 "{case:?}"
             );
+        }
+    }
+
+    /// A block whose one update is `update`, on `header`'s parent.
+    fn one_update(header: &BlockHeader, update: &AccountUpdate) -> WitnessInputs {
+        WitnessInputs {
+            header: header.clone(),
+            withdrawal_addresses: Vec::new(),
+            account_updates: vec![update.clone()],
+            reads: WitnessReads::default(),
+        }
+    }
+
+    /// Clearing one child of a two-child branch collapses the branch onto the other child when
+    /// cleared before a slot is written under a third child, and does not when cleared after.
+    /// A block doing both SHALL have one witness whatever order its map iterates the two
+    /// writes in: the same bytes from the store's replay, from the replay on and off the pool,
+    /// and on EthrexDB from proofs; and the guest SHALL apply the block's update on it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_witness_is_the_same_whatever_order_slot_writes_iterate_in() {
+        let (store, parent) = parent_state().await;
+        let trie_ctx = store
+            .open_trie_read_context(parent.state_root)
+            .expect("parent state");
+        // Account 15's storage trie roots at a branch of `deleted`'s leaf and of a branch
+        // holding `read`.
+        let (deleted, read, _) = shared_slots();
+        let first_nibble = |key: u64| hash_key(&slot(key))[0] >> 4;
+        let written = (0u64..)
+            .find(|key| ![first_nibble(deleted), first_nibble(read)].contains(&first_nibble(*key)))
+            .expect("a slot under a third child of the root");
+        // Maps of the same two writes, built until each order was iterated.
+        let mut by_order: [Option<AccountUpdate>; 2] = [None, None];
+        for _ in 0..64 {
+            let update = update(15, &[(deleted, 0), (written, 1)]);
+            let clears_first = update
+                .added_storage
+                .values()
+                .next()
+                .is_some_and(U256::is_zero);
+            by_order[usize::from(clears_first)].get_or_insert(update);
+        }
+        let [Some(writes_first), Some(clears_first)] = by_order else {
+            panic!("maps iterated the two writes both ways");
+        };
+        let orders = [
+            ("written first", &writes_first),
+            ("cleared first", &clears_first),
+        ];
+
+        let mut header = child_of(&parent);
+        header.state_root =
+            serial_parts(&store, &trie_ctx, one_update(&header, &writes_first)).post_state_root;
+        let expected = rpc_json(embedded_witness(serial_parts(
+            &store,
+            &trie_ctx,
+            one_update(&header, &writes_first),
+        )));
+        for (order, update) in orders {
+            let serial = serial_parts(&store, &trie_ctx, one_update(&header, update));
+            assert_eq!(serial.post_state_root, header.state_root, "{order}");
+            assert_eq!(
+                rpc_json(embedded_witness(serial)),
+                expected,
+                "{order}: the store's replay"
+            );
+            let parallel = collect_witness_parts(
+                &store,
+                &trie_ctx,
+                one_update(&header, update),
+                PostState::Hash,
+            )
+            .expect("parallel replay");
+            let one_by_one = collect(
+                &store,
+                &trie_ctx,
+                one_update(&header, update),
+                false,
+                PostState::Hash,
+            )
+            .expect("serial replay");
+            for parts in [parallel, one_by_one] {
+                assert_eq!(parts.post_state_root(), Some(header.state_root), "{order}");
+                assert_eq!(
+                    parts.into_rpc_json().expect("json"),
+                    expected,
+                    "{order}: the replay"
+                );
+            }
+        }
+
+        let rpc: RpcExecutionWitness = serde_json::from_slice(&expected).expect("parse");
+        let witness = rpc
+            .into_execution_witness(
+                store.get_chain_config(),
+                header.number,
+                std::slice::from_ref(&parent),
+                &NativeCrypto,
+            )
+            .expect("witness");
+        for (order, update) in orders {
+            let mut guest =
+                GuestProgramState::from_witness(witness.clone(), &NativeCrypto).expect("guest");
+            guest
+                .apply_account_updates(std::slice::from_ref(update), &NativeCrypto)
+                .expect("the witness holds every node the update needs");
+            assert_eq!(
+                guest.state_trie_root(&NativeCrypto).expect("guest root"),
+                header.state_root,
+                "{order}"
+            );
+        }
+
+        #[cfg(feature = "ethrexdb")]
+        {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().to_str().expect("utf-8");
+            let (proved_store, proved_parent) =
+                parent_state_on(path, EngineType::EthrexDbHybrid).await;
+            assert!(proved_store.is_inline_merkle_v2());
+            assert_eq!(proved_parent.hash(), parent.hash());
+            let reader = proved_store
+                .open_inline_merkle_v2_proof_reader(parent.state_root)
+                .expect("open reader")
+                .expect("parent state");
+            for (order, update) in orders {
+                let blocks = [one_update(&header, update)];
+                let parallel = collect_proof_witness_parts(
+                    &proved_store,
+                    &reader,
+                    &blocks,
+                    PostState::Hash,
+                    &|| false,
+                )
+                .expect("parallel build");
+                assert_eq!(
+                    parallel.rpc_json_with_stats().expect("json").0,
+                    expected,
+                    "{order}: from proofs"
+                );
+                let serial = proofs::collect(
+                    &proved_store,
+                    &reader,
+                    &blocks,
+                    false,
+                    PostState::Hash,
+                    &|| false,
+                )
+                .expect("serial build");
+                assert_eq!(
+                    serial.into_rpc_json().expect("json"),
+                    expected,
+                    "{order}: from proofs, serially"
+                );
+            }
         }
     }
 
@@ -2018,12 +2354,49 @@ mod tests {
         }
     }
 
+    /// The parent state of `parent`'s child, pinned as the import pins it for the witness
+    /// thread: its trie nodes, or on EthrexDB a reader proving it.
+    fn pinned_parent(store: &Store, parent: &BlockHeader) -> WitnessParent {
+        if store.is_inline_merkle_v2() {
+            return WitnessParent::Proofs(
+                store
+                    .open_inline_merkle_v2_proof_reader(parent.state_root)
+                    .expect("open reader")
+                    .expect("parent state"),
+            );
+        }
+        WitnessParent::Trie(Box::new(
+            store
+                .open_trie_read_context(parent.state_root)
+                .expect("parent state"),
+        ))
+    }
+
     /// Shutting the worker down SHALL drop the jobs waiting, releasing their parent states
     /// and waking their requests with nothing, drop jobs submitted afterwards, join its
     /// thread, and do nothing more when called again or on drop.
     #[tokio::test]
     async fn shutdown_drops_the_jobs_joins_the_thread_and_runs_once() {
         let (store, parent) = parent_state().await;
+        assert_shutdown_drops_the_jobs_joins_the_thread_and_runs_once(store, parent).await;
+    }
+
+    /// The same on EthrexDB, whose jobs pin readers of their parent states; the store then
+    /// shuts down cleanly.
+    #[cfg(feature = "ethrexdb")]
+    #[tokio::test]
+    async fn on_ethrexdb_shutdown_drops_the_jobs_joins_the_thread_and_runs_once() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().to_str().expect("utf-8");
+        let (store, parent) = parent_state_on(path, EngineType::EthrexDbHybrid).await;
+        assert_shutdown_drops_the_jobs_joins_the_thread_and_runs_once(store.clone(), parent).await;
+        store.shutdown().await.expect("store shuts down");
+    }
+
+    async fn assert_shutdown_drops_the_jobs_joins_the_thread_and_runs_once(
+        store: Store,
+        parent: BlockHeader,
+    ) {
         let header = child_of(&parent);
         let cache = store.witness_cache();
         let worker = WitnessWorker::without_thread();
@@ -2036,9 +2409,7 @@ mod tests {
             let job = WitnessJob {
                 publisher,
                 block_number: n,
-                trie_ctx: store
-                    .open_trie_read_context(parent.state_root)
-                    .expect("parent state"),
+                parent: pinned_parent(&store, &parent),
                 inputs: inputs(&header, Case::Empty),
                 queued_at: Instant::now(),
             };
@@ -2089,6 +2460,20 @@ mod tests {
     #[tokio::test]
     async fn a_full_queue_drops_its_oldest_jobs_and_wakes_their_waiters_with_nothing() {
         let (store, parent) = parent_state().await;
+        assert_a_full_queue_drops_its_oldest_jobs(store, parent).await;
+    }
+
+    /// The same on EthrexDB, where each queued job pins a reader of its parent state.
+    #[cfg(feature = "ethrexdb")]
+    #[tokio::test]
+    async fn on_ethrexdb_a_full_queue_drops_its_oldest_jobs_and_wakes_their_waiters_with_nothing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().to_str().expect("utf-8");
+        let (store, parent) = parent_state_on(path, EngineType::EthrexDbHybrid).await;
+        assert_a_full_queue_drops_its_oldest_jobs(store, parent).await;
+    }
+
+    async fn assert_a_full_queue_drops_its_oldest_jobs(store: Store, parent: BlockHeader) {
         let header = child_of(&parent);
         let worker = WitnessWorker::without_thread();
         let cache = store.witness_cache();
@@ -2103,9 +2488,7 @@ mod tests {
             worker.submit(WitnessJob {
                 publisher,
                 block_number: number,
-                trie_ctx: store
-                    .open_trie_read_context(parent.state_root)
-                    .expect("parent state"),
+                parent: pinned_parent(&store, &parent),
                 inputs: inputs(&header, Case::Empty),
                 queued_at: Instant::now(),
             });
@@ -2125,6 +2508,101 @@ mod tests {
             assert_eq!(waiter.await.expect("waiter"), None);
         }
         assert!(hashes.iter().all(|hash| !cache.is_in_flight(hash)));
+    }
+
+    /// The JSON `debug_executionWitness` answers with for `witness`.
+    #[cfg(feature = "ethrexdb")]
+    fn to_json_bytes(witness: ExecutionWitness) -> Vec<u8> {
+        RpcExecutionWitness::try_from(witness)
+            .expect("rpc witness")
+            .to_json_bytes()
+    }
+
+    /// On EthrexDB, the witness built on tries backed by proofs SHALL be, as JSON written
+    /// straight from its nodes and through the embedded tries, the bytes of the witness a store
+    /// holding the same state as trie nodes replays, for every case and with or without the
+    /// pool. Hashing the state the updates lead to, it SHALL reach the root that replay
+    /// reaches, and fail when the block's header names another.
+    #[cfg(feature = "ethrexdb")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn proof_witnesses_match_the_trie_replay_on_ethrexdb() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().to_str().expect("utf-8");
+        let (store, parent) = parent_state_on(path, EngineType::EthrexDbHybrid).await;
+        assert!(store.is_inline_merkle_v2());
+        let (trie_store, trie_parent) = parent_state().await;
+        assert_eq!(parent.state_root, trie_parent.state_root);
+        let trie_ctx = trie_store
+            .open_trie_read_context(parent.state_root)
+            .expect("parent state");
+        let chain_config = store.get_chain_config();
+        let reader = store
+            .open_inline_merkle_v2_proof_reader(parent.state_root)
+            .expect("open reader")
+            .expect("parent state");
+        for case in CASES
+            .into_iter()
+            .chain([Case::SharedStorage, Case::Deletions])
+        {
+            // Built once, its header then naming the state root the trie replay reaches.
+            let mut inputs = inputs(&child_of(&parent), case);
+            let replayed = collect(
+                &trie_store,
+                &trie_ctx,
+                inputs.clone(),
+                false,
+                PostState::Hash,
+            )
+            .expect("trie replay");
+            let post_state_root = replayed.post_state_root().expect("hashed");
+            inputs.header.state_root = post_state_root;
+            let expected = replayed.into_rpc_json().expect("json");
+            let blocks = std::slice::from_ref(&inputs);
+            for post_state in [PostState::Hash, PostState::Skip] {
+                let label = format!("{case:?} {post_state:?}");
+                let parallel =
+                    collect_proof_witness_parts(&store, &reader, blocks, post_state, &|| false)
+                        .expect("parallel build");
+                let serial = proofs::collect(&store, &reader, blocks, false, post_state, &|| false)
+                    .expect("serial build");
+                let hashed = (post_state == PostState::Hash).then_some(post_state_root);
+                assert_eq!(parallel.post_state_root(), hashed, "{label}");
+                assert_eq!(serial.post_state_root(), hashed, "{label}");
+                let (json, _) = parallel.rpc_json_with_stats().expect("json");
+                assert_eq!(json, expected, "{label}: trie replay");
+                assert_eq!(
+                    serial.into_rpc_json().expect("json"),
+                    expected,
+                    "{label}: serial"
+                );
+                assert_eq!(
+                    to_json_bytes(
+                        parallel
+                            .into_execution_witness(chain_config)
+                            .expect("embedded")
+                    ),
+                    expected,
+                    "{label}: embedded tries"
+                );
+            }
+            inputs.header.state_root = H256::repeat_byte(0x42);
+            let result = collect_proof_witness_parts(
+                &store,
+                &reader,
+                std::slice::from_ref(&inputs),
+                PostState::Hash,
+                &|| false,
+            );
+            assert!(
+                matches!(
+                    result,
+                    Err(ChainError::InvalidBlock(
+                        crate::error::InvalidBlockError::StateRootMismatch
+                    ))
+                ),
+                "{case:?}: a header naming another state root fails the build"
+            );
+        }
     }
 
     /// Blocks of real transactions, imported with witnesses precomputed.
@@ -2162,6 +2640,19 @@ mod tests {
         const FRESH: Address = H160([0xf0; 20]);
         /// A withdrawal recipient that does not exist before.
         const FRESH_RECIPIENT: Address = H160([0xf1; 20]);
+        /// Runs `WRITER_CODE` on the same storage as `SHARED_B`, so both have one storage trie.
+        const SHARED_A: Address = H160([0xc5; 20]);
+        /// Runs `WRITER_CODE` on the same storage as `SHARED_A`.
+        const SHARED_B: Address = H160([0xc6; 20]);
+        /// Runs `WRITER_CODE` on the two slots of [`split_slots`] whose hashed keys share their
+        /// first nibble alone: its storage trie is an extension of that nibble, leading to the
+        /// branch of the two slots, which the extension refers to by hash.
+        const SPLIT: Address = H160([0xc7; 20]);
+        /// Init code that destroys the contract it creates: `CALLER SELFDESTRUCT`. Deployed by
+        /// `sender(3)`'s first transaction, at an address the parent state already funds, it
+        /// removes that account from the state trie.
+        #[cfg(feature = "ethrexdb")]
+        const SELF_DESTRUCT_CODE: [u8; 2] = [0x33, 0xff];
 
         const WRITER_CODE: [u8; 8] = [0x60, 0x20, 0x35, 0x60, 0x00, 0x35, 0x55, 0x00];
         const BRANCHER_CODE: [u8; 28] = [
@@ -2180,6 +2671,24 @@ mod tests {
             0x60, 0x05, 0x60, 0x00, 0xf3, // RETURN(0, 5)
             0x60, 0x00, 0x54, 0x50, 0x00,
         ];
+
+        /// The slots `SPLIT` holds, `(first, second)`, and a slot whose hashed key starts with
+        /// another nibble than theirs.
+        fn split_slots() -> (u64, u64, u64) {
+            let nibbles = |key: u64| {
+                let hashed = hash_key(&H256::from_low_u64_be(key));
+                (hashed[0] >> 4, hashed[0] & 0x0f)
+            };
+            let first = 1;
+            let (shared, after) = nibbles(first);
+            let second = (2u64..)
+                .find(|key| nibbles(*key).0 == shared && nibbles(*key).1 != after)
+                .expect("a slot sharing only the first nibble");
+            let diverging = (2u64..)
+                .find(|key| nibbles(*key).0 != shared)
+                .expect("a slot under another first nibble");
+            (first, second, diverging)
+        }
 
         fn caller_code() -> Vec<u8> {
             let mut code = vec![
@@ -2282,6 +2791,24 @@ mod tests {
                 .alloc
                 .insert(READER, contract(&READER_CODE, &[(3, 41)]));
             genesis.alloc.insert(HASHER, contract(&HASHER_CODE, &[]));
+            for shared in [SHARED_A, SHARED_B] {
+                genesis
+                    .alloc
+                    .insert(shared, contract(&WRITER_CODE, &[(1, 7), (2, 8)]));
+            }
+            let (first, second, _) = split_slots();
+            genesis
+                .alloc
+                .insert(SPLIT, contract(&WRITER_CODE, &[(first, 1), (second, 2)]));
+            genesis.alloc.insert(
+                calculate_create_address(sender(3), 0),
+                GenesisAccount {
+                    code: Bytes::new(),
+                    storage: Default::default(),
+                    balance: U256::from(1_000),
+                    nonce: 0,
+                },
+            );
             for index in 0..8 {
                 genesis.alloc.insert(
                     sender(index),
@@ -2327,20 +2854,21 @@ mod tests {
             real_blocks_match_the_reference(builder_store, store).await;
         }
 
-        /// The same blocks on EthrexDB, where each witness is built from proofs of the parent's
-        /// state while its block is imported, and on demand: the warmer, the warmed cache and
-        /// the flat state cache hide none of the reads the witness is built from there either.
+        /// The same blocks on EthrexDB, where each witness is built on tries backed by proofs
+        /// of the parent's state while its block is imported, and on demand: the warmer, the
+        /// warmed cache and the flat state cache hide none of the reads the witness is built
+        /// from there either, and every witness is the bytes of the one the builder, which
+        /// holds the same chain as trie nodes, replays.
         #[cfg(feature = "ethrexdb")]
         #[tokio::test(flavor = "multi_thread")]
         async fn precomputed_witnesses_of_real_blocks_match_the_reference_on_ethrexdb() {
-            let (builder_dir, dir) = (
-                tempfile::tempdir().expect("tempdir"),
-                tempfile::tempdir().expect("tempdir"),
-            );
-            let path = |dir: &tempfile::TempDir| dir.path().to_str().expect("utf-8").to_owned();
-            let builder_store =
-                genesis_store(&path(&builder_dir), EngineType::EthrexDbHybrid).await;
-            let store = genesis_store(&path(&dir), EngineType::EthrexDbHybrid).await;
+            let dir = tempfile::tempdir().expect("tempdir");
+            let builder_store = genesis_store("", EngineType::InMemory).await;
+            let store = genesis_store(
+                dir.path().to_str().expect("utf-8"),
+                EngineType::EthrexDbHybrid,
+            )
+            .await;
             real_blocks_match_the_reference(builder_store, store).await;
         }
 
@@ -2435,6 +2963,7 @@ mod tests {
             let setter = blocks[0].0[0].hash(&NativeCrypto);
             let branching = blocks[0].0[1].hash(&NativeCrypto);
             let mut parent = genesis.clone();
+            let mut imported = Vec::new();
             for (number, (transactions, withdrawals)) in (1u64..).zip(blocks) {
                 let count = transactions.len();
                 let args = BuildPayloadArgs {
@@ -2565,6 +3094,11 @@ mod tests {
                 let (reference, reference_witness) = reference_json(&importer, &block).await;
                 assert_eq!(precomputed, reference, "block {number}: precomputed");
                 assert_eq!(on_demand, reference, "block {number}: on demand");
+                assert_eq!(
+                    reference_json(&builder, &block).await.0,
+                    reference,
+                    "block {number}: the builder's trie replay"
+                );
                 let deadline = Instant::now() + Duration::from_secs(10);
                 loop {
                     if let Some(json) = store
@@ -2584,7 +3118,9 @@ mod tests {
                 )
                 .expect("the witness validates the block");
                 parent = block.header.clone();
+                imported.push(block);
             }
+            assert_batch_witness_validates(&importer, &builder, &imported).await;
 
             // The deployment, the calls and the `BLOCKHASH` read all ran.
             let state = |address: Address, slot: u64| {
@@ -2602,6 +3138,488 @@ mod tests {
             assert_eq!(state(BRANCHER, 0), U256::one());
             let block_1 = store.get_block_header(1).expect("read").expect("stored");
             assert_eq!(H256(state(HASHER, 0).to_big_endian()), block_1.hash());
+        }
+
+        /// The witness of `blocks` taken together validates them, and is the bytes of the one
+        /// `trie_replay`, which holds the same chain as trie nodes, builds.
+        async fn assert_batch_witness_validates(
+            blockchain: &Blockchain,
+            trie_replay: &Blockchain,
+            blocks: &[Block],
+        ) {
+            let witness = blockchain
+                .generate_witness_for_blocks(blocks)
+                .await
+                .expect("batch witness");
+            let trie_witness = trie_replay
+                .generate_witness_for_blocks(blocks)
+                .await
+                .expect("batch witness of the trie replay");
+            assert_eq!(
+                rpc_json(witness.clone()),
+                rpc_json(trie_witness),
+                "batch: trie replay"
+            );
+            ethrex_guest_program::l1::validate_blocks_statelessly(
+                blocks,
+                witness,
+                Arc::new(NativeCrypto),
+            )
+            .expect("the batch witness validates the blocks");
+        }
+
+        /// On EthrexDB, blocks that delete slots from a storage trie two accounts share, remove
+        /// an account of the parent state by creating and destroying a contract at its address
+        /// in one transaction, and carry no transactions at all: each block's witness kept in
+        /// memory, built on demand and built by the reference re-execution are the bytes of
+        /// the one the builder, which holds the same chain as trie nodes, replays, as is the
+        /// witness of all of them together, and each validates its blocks.
+        #[cfg(feature = "ethrexdb")]
+        #[tokio::test(flavor = "multi_thread")]
+        async fn deletions_and_empty_blocks_match_the_trie_replay_on_ethrexdb() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let builder_store = genesis_store("", EngineType::InMemory).await;
+            let store = genesis_store(
+                dir.path().to_str().expect("utf-8"),
+                EngineType::EthrexDbHybrid,
+            )
+            .await;
+            let builder = Blockchain::default_with_store(builder_store.clone());
+            let importer = Blockchain::new(
+                store.clone(),
+                BlockchainOptions {
+                    precompute_witnesses: true,
+                    ..Default::default()
+                },
+            );
+            importer.set_synced();
+            let chain_id = store.get_chain_config().chain_id;
+            let call = |to: Address| TxKind::Call(to);
+            let destroyed = calculate_create_address(sender(3), 0);
+            let blocks: [(Vec<Transaction>, Vec<Withdrawal>); 3] = [
+                (
+                    vec![
+                        transaction(chain_id, 0, 0, call(SHARED_A), 0, write(2, 0)),
+                        transaction(chain_id, 1, 0, call(SHARED_B), 0, write(1, 9)),
+                        transaction(
+                            chain_id,
+                            3,
+                            0,
+                            TxKind::Create,
+                            0,
+                            SELF_DESTRUCT_CODE.to_vec(),
+                        ),
+                    ],
+                    vec![],
+                ),
+                (vec![], vec![]),
+                (
+                    vec![transaction(chain_id, 0, 1, call(SHARED_B), 0, write(2, 0))],
+                    vec![Withdrawal {
+                        index: 0,
+                        validator_index: 1,
+                        address: SHARED_A,
+                        amount: 3,
+                    }],
+                ),
+            ];
+
+            assert!(
+                store
+                    .get_account_info(0, destroyed)
+                    .await
+                    .expect("account read")
+                    .is_some(),
+                "the parent state holds the account the contract is created at"
+            );
+            let mut parent = store
+                .get_block_header(0)
+                .expect("genesis read")
+                .expect("genesis stored");
+            let mut imported = Vec::new();
+            for (number, (transactions, withdrawals)) in (1u64..).zip(blocks) {
+                let count = transactions.len();
+                let args = BuildPayloadArgs {
+                    parent: parent.hash(),
+                    timestamp: parent.timestamp + 12,
+                    fee_recipient: H160::zero(),
+                    random: H256::zero(),
+                    withdrawals: Some(withdrawals),
+                    beacon_root: Some(H256::zero()),
+                    slot_number: None,
+                    version: 1,
+                    elasticity_multiplier: ELASTICITY_MULTIPLIER,
+                    gas_ceil: DEFAULT_BUILDER_GAS_CEIL,
+                };
+                let template =
+                    create_payload(&args, &builder_store, Bytes::new()).expect("template");
+                let block = builder
+                    .build_payload_with_transactions(template, transactions)
+                    .expect("block builds")
+                    .payload;
+                assert_eq!(block.body.transactions.len(), count, "block {number}");
+                builder.add_block(block.clone()).expect("builder imports");
+                let hash = block.hash();
+                importer
+                    .add_block_pipeline(block.clone(), None)
+                    .expect("import");
+                store
+                    .forkchoice_update(vec![], number, hash, None, None)
+                    .await
+                    .expect("forkchoice");
+
+                let precomputed = match store.witness_cache().slot(hash) {
+                    WitnessSlot::Ready(json) => json,
+                    WitnessSlot::Pending(waiter) => {
+                        waiter.wait().await.expect("built on the witness thread")
+                    }
+                    WitnessSlot::Build(_) => {
+                        panic!("the import hands the witness to the witness thread")
+                    }
+                };
+                let on_demand = importer
+                    .build_block_witness_json(hash)
+                    .expect("built on demand");
+                let (reference, reference_witness) = reference_json(&importer, &block).await;
+                let (trie_replay, _) = reference_json(&builder, &block).await;
+                assert_eq!(reference, trie_replay, "block {number}: reference");
+                assert_eq!(precomputed, trie_replay, "block {number}: precomputed");
+                assert_eq!(on_demand, trie_replay, "block {number}: on demand");
+                ethrex_guest_program::l1::validate_blocks_statelessly(
+                    std::slice::from_ref(&block),
+                    reference_witness,
+                    Arc::new(NativeCrypto),
+                )
+                .expect("the witness validates the block");
+                parent = block.header.clone();
+                imported.push(block);
+            }
+            assert_batch_witness_validates(&importer, &builder, &imported).await;
+
+            // The shared trie lost a slot in each account, and the destroyed contract took the
+            // account at its address with it.
+            let slot_at = |address: Address, slot: u64| {
+                store
+                    .get_storage_at(3, address, H256::from_low_u64_be(slot))
+                    .expect("storage read")
+                    .unwrap_or_default()
+            };
+            assert_eq!(slot_at(SHARED_A, 1), U256::from(7));
+            assert_eq!(slot_at(SHARED_A, 2), U256::zero());
+            assert_eq!(slot_at(SHARED_B, 1), U256::from(9));
+            assert_eq!(slot_at(SHARED_B, 2), U256::zero());
+            assert!(
+                store
+                    .get_account_info(3, destroyed)
+                    .await
+                    .expect("account read")
+                    .is_none(),
+                "the destroyed contract's account is removed"
+            );
+        }
+
+        /// Builds a block of each list of transactions on the builder and imports it into
+        /// `importer`, making it canonical there, oldest first.
+        #[cfg(feature = "ethrexdb")]
+        async fn build_and_import(
+            builder: &Blockchain,
+            importer: &Blockchain,
+            blocks: Vec<Vec<Transaction>>,
+        ) -> Vec<Block> {
+            let store = &importer.storage;
+            let mut parent = store
+                .get_block_header(0)
+                .expect("genesis read")
+                .expect("genesis stored");
+            let mut imported = Vec::new();
+            for (number, transactions) in (1u64..).zip(blocks) {
+                let count = transactions.len();
+                let args = BuildPayloadArgs {
+                    parent: parent.hash(),
+                    timestamp: parent.timestamp + 12,
+                    fee_recipient: H160::zero(),
+                    random: H256::zero(),
+                    withdrawals: Some(Vec::new()),
+                    beacon_root: Some(H256::zero()),
+                    slot_number: None,
+                    version: 1,
+                    elasticity_multiplier: ELASTICITY_MULTIPLIER,
+                    gas_ceil: DEFAULT_BUILDER_GAS_CEIL,
+                };
+                let template =
+                    create_payload(&args, &builder.storage, Bytes::new()).expect("template");
+                let block = builder
+                    .build_payload_with_transactions(template, transactions)
+                    .expect("block builds")
+                    .payload;
+                assert_eq!(block.body.transactions.len(), count, "block {number}");
+                builder.add_block(block.clone()).expect("builder imports");
+                importer
+                    .add_block_pipeline(block.clone(), None)
+                    .expect("import");
+                store
+                    .forkchoice_update(vec![], number, block.hash(), None, None)
+                    .await
+                    .expect("forkchoice");
+                parent = block.header.clone();
+                imported.push(block);
+            }
+            imported
+        }
+
+        /// A builder holding its chain as trie nodes, an importer on EthrexDB, and two blocks
+        /// imported into both: the first writes a slot of `SPLIT` whose hashed key leaves the
+        /// extension at the root of its storage trie, splitting it into a branch that keeps
+        /// the extension's child by hash; the second clears that slot, collapsing the branch
+        /// back onto that child, which the second block must read, and which no proof of a
+        /// slot the blocks touch carries.
+        #[cfg(feature = "ethrexdb")]
+        async fn insert_then_clear_blocks(
+            dir: &tempfile::TempDir,
+        ) -> (Blockchain, Blockchain, Vec<Block>) {
+            let builder =
+                Blockchain::default_with_store(genesis_store("", EngineType::InMemory).await);
+            let importer = Blockchain::default_with_store(
+                genesis_store(
+                    dir.path().to_str().expect("utf-8"),
+                    EngineType::EthrexDbHybrid,
+                )
+                .await,
+            );
+            assert!(importer.storage.is_inline_merkle_v2());
+            let genesis = builder
+                .storage
+                .get_block_header(0)
+                .expect("genesis read")
+                .expect("genesis stored");
+            let root = builder
+                .storage
+                .storage_trie(genesis.hash(), SPLIT)
+                .expect("storage trie read")
+                .expect("storage trie")
+                .root_node()
+                .expect("root read")
+                .expect("a root");
+            assert!(
+                matches!(
+                    &*root,
+                    Node::Extension(extension)
+                        if extension.prefix.len() == 1
+                            && matches!(extension.child, NodeRef::Hash(NodeHash::Hashed(_)))
+                ),
+                "the storage trie is an extension leading to a branch by hash: {root:?}"
+            );
+            let chain_id = importer.storage.get_chain_config().chain_id;
+            let (_, _, diverging) = split_slots();
+            let blocks = build_and_import(
+                &builder,
+                &importer,
+                vec![
+                    vec![transaction(
+                        chain_id,
+                        0,
+                        0,
+                        TxKind::Call(SPLIT),
+                        0,
+                        write(diverging, 1),
+                    )],
+                    vec![transaction(
+                        chain_id,
+                        0,
+                        1,
+                        TxKind::Call(SPLIT),
+                        0,
+                        write(diverging, 0),
+                    )],
+                ],
+            )
+            .await;
+            (builder, importer, blocks)
+        }
+
+        /// On EthrexDB, the witness of a slot written by one block and cleared by the next,
+        /// taken together, SHALL hold the child the clearing collapses the storage trie onto,
+        /// read where the first block's write moved it, and be the bytes of the builder's trie
+        /// replay; the guest SHALL run both blocks on it, and each block on its own witness.
+        #[cfg(feature = "ethrexdb")]
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_range_that_inserts_then_clears_a_slot_validates_on_ethrexdb() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let (builder, importer, blocks) = insert_then_clear_blocks(&dir).await;
+            assert_batch_witness_validates(&importer, &builder, &blocks).await;
+            for block in &blocks {
+                let number = block.header.number;
+                let (json, witness) = reference_json(&importer, block).await;
+                assert_eq!(
+                    json,
+                    reference_json(&builder, block).await.0,
+                    "block {number}"
+                );
+                ethrex_guest_program::l1::validate_blocks_statelessly(
+                    std::slice::from_ref(block),
+                    witness,
+                    Arc::new(NativeCrypto),
+                )
+                .expect("the witness validates the block");
+            }
+            let slot_at = |number: u64, slot: u64| {
+                importer
+                    .storage
+                    .get_storage_at(number, SPLIT, H256::from_low_u64_be(slot))
+                    .expect("storage read")
+                    .unwrap_or_default()
+            };
+            let (_, _, diverging) = split_slots();
+            assert_eq!(slot_at(1, diverging), U256::one());
+            assert_eq!(slot_at(2, diverging), U256::zero());
+        }
+
+        /// On EthrexDB, a witness built on demand SHALL read every node of the parent state
+        /// through the reader pinned before the block ran, and check the state its updates lead
+        /// to on the tries it replays them on: a checkpoint that takes the parent's state out
+        /// of the database once the block has run neither fails the build nor changes the
+        /// witness, which still validates the block.
+        #[cfg(feature = "ethrexdb")]
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_witness_outlives_a_checkpoint_past_its_parent_on_ethrexdb() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let (builder, importer, blocks) = insert_then_clear_blocks(&dir).await;
+            let (parent, block) = (&blocks[0], &blocks[1]);
+            let replay = importer
+                .replay_blocks_for_proofs(std::slice::from_ref(block), None, &|| false)
+                .expect("the block runs on its parent's state");
+            importer
+                .storage
+                .checkpoint_inline_merkle_v2_through(block.hash())
+                .expect("checkpoint");
+            assert!(
+                !importer
+                    .storage
+                    .has_block_state(&parent.header)
+                    .expect("state read"),
+                "the checkpoint took the parent's state out of the database"
+            );
+            let witness = importer
+                .collect_replayed_proofs(&replay, &|| false)
+                .expect("built through the pinned reader")
+                .into_execution_witness(importer.storage.get_chain_config())
+                .expect("embedded");
+            drop(replay);
+            assert_eq!(
+                rpc_json(witness.clone()),
+                reference_json(&builder, block).await.0
+            );
+            ethrex_guest_program::l1::validate_blocks_statelessly(
+                std::slice::from_ref(block),
+                witness,
+                Arc::new(NativeCrypto),
+            )
+            .expect("the witness validates the block");
+        }
+
+        /// A witness build of a range SHALL ask whether to stop before each block runs, and on
+        /// EthrexDB also before each batch of proofs, each step of each account's replay of its
+        /// storage trie and each block's replay of the state trie; asked to stop at any of
+        /// those, it
+        /// SHALL fail without a witness and ask nothing more, on a store of trie nodes and on
+        /// EthrexDB alike, but for the storage replays already running beside the one told to
+        /// stop. Never asked to, it builds the witness `generate_witness_for_blocks` builds.
+        #[cfg(feature = "ethrexdb")]
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_range_witness_build_stops_when_asked() {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+
+            let dir = tempfile::tempdir().expect("tempdir");
+            let (builder, importer, blocks) = insert_then_clear_blocks(&dir).await;
+            for blockchain in [&builder, &importer] {
+                let on_ethrexdb = blockchain.storage.is_inline_merkle_v2();
+                let label = if on_ethrexdb {
+                    "EthrexDB"
+                } else {
+                    "trie nodes"
+                };
+                let asked = AtomicUsize::new(0);
+                let never = || {
+                    asked.fetch_add(1, Ordering::Relaxed);
+                    false
+                };
+                let built = blockchain
+                    .generate_witness_for_blocks_until(&blocks, &never)
+                    .await
+                    .expect("never stopped");
+                assert_eq!(
+                    rpc_json(built),
+                    rpc_json(
+                        blockchain
+                            .generate_witness_for_blocks(&blocks)
+                            .await
+                            .expect("witness")
+                    ),
+                    "{label}"
+                );
+                // The blocks touch fewer accounts and slots than one batch proves; each account
+                // whose storage the blocks read or update replays it, asking before each step:
+                // the slots a block read from it, and each of a block's updates of it.
+                let (checks, storage_replays) = if on_ethrexdb {
+                    let replay = blockchain
+                        .replay_blocks_for_proofs(&blocks, None, &|| false)
+                        .expect("replay");
+                    let accounts = blockchain
+                        .collect_replayed_proofs(&replay, &|| false)
+                        .expect("witness parts")
+                        .storage_accounts
+                        .len();
+                    assert!(accounts > 0, "the blocks update accounts");
+                    let steps: usize = replay
+                        .inputs
+                        .iter()
+                        .map(|inputs| {
+                            inputs
+                                .reads
+                                .state
+                                .values()
+                                .filter(|slots| !slots.is_empty())
+                                .count()
+                                + inputs.account_updates.len()
+                        })
+                        .sum();
+                    assert!(steps >= accounts, "each replayed account takes a step");
+                    let first = blocks.len() + 1;
+                    (2 * blocks.len() + 1 + steps, first..first + steps)
+                } else {
+                    (blocks.len(), 0..0)
+                };
+                assert_eq!(asked.load(Ordering::Relaxed), checks, "{label}");
+                for stop_at in 0..checks {
+                    let asked = AtomicUsize::new(0);
+                    let stop = || asked.fetch_add(1, Ordering::Relaxed) >= stop_at;
+                    match blockchain
+                        .generate_witness_for_blocks_until(&blocks, &stop)
+                        .await
+                    {
+                        Err(ChainError::WitnessGeneration(message)) => {
+                            assert!(message.contains("stopped"), "{label}: {message}")
+                        }
+                        Err(other) => panic!("{label}: expected a stopped build, got {other}"),
+                        Ok(_) => panic!("{label}: expected a stopped build, got a witness"),
+                    }
+                    let asked = asked.load(Ordering::Relaxed);
+                    if storage_replays.contains(&stop_at) {
+                        // The storage replays run side by side, each asking once per step.
+                        assert!(
+                            (stop_at + 1..=storage_replays.end).contains(&asked),
+                            "{label}: only storage replays ask once the build stops at check \
+                             {stop_at}, asked {asked}"
+                        );
+                    } else {
+                        assert_eq!(
+                            asked,
+                            stop_at + 1,
+                            "{label}: nothing is asked once the build stops at check {stop_at}"
+                        );
+                    }
+                }
+            }
         }
     }
 }

@@ -68,6 +68,7 @@ pub mod api;
 pub mod backend;
 pub mod block_data_buffer;
 mod canonical_cache;
+mod checkpoint_worker;
 pub mod error;
 #[cfg(any(test, feature = "testing"))]
 pub mod failpoint;
@@ -88,15 +89,17 @@ pub use api::{CfStats, RocksDbStats, SaveHotPagesOutcome, SpeculativeBatchResult
 pub use backend::read_only::ReadOnlyBackend;
 #[cfg(feature = "ethrexdb")]
 pub use backend::read_only::{ReadOnlyEthrexDb, ReadOnlyStateBranch};
+pub use checkpoint_worker::{CheckpointPauseGuard, ExtendedBlockGuard};
 #[cfg(feature = "ethrexdb")]
 pub use ethrexdb;
 pub use layering::apply_prefix;
 pub use store::{
     AccountUpdatesList, BATCH_COMMIT_THRESHOLD, BackfilledBlock, CONSTRAINED_CODE_CACHE_SIZE,
-    CONSTRAINED_MEMORY_MAX_BYTES, CONSTRAINED_ROCKSDB_BLOCK_CACHE_MAX_BYTES, DATADIR_LOCK_FILENAME,
-    DB_COMMIT_THRESHOLD, DatadirLock, DbIdentity, EngineType, EthrexDbConfig, EthrexDbIoBackend,
-    FLAT_STATE_CACHE_MID_MEMORY_MIN_BYTES, FLAT_STATE_CACHE_MIN_MEMORY_BYTES, FlatStateCacheBudget,
-    HostMemoryInfo, MAX_ROCKSDB_BLOCK_CACHE_SIZE_BYTES, MAX_TRIE_NODE_RLP_BYTES,
+    CONSTRAINED_MEMORY_MAX_BYTES, CONSTRAINED_ROCKSDB_BLOCK_CACHE_MAX_BYTES, CapacityReliefOutcome,
+    DATADIR_LOCK_FILENAME, DB_COMMIT_THRESHOLD, DatadirLock, DbIdentity, EngineType,
+    EthrexDbConfig, EthrexDbIoBackend, FLAT_STATE_CACHE_MID_MEMORY_MIN_BYTES,
+    FLAT_STATE_CACHE_MIN_MEMORY_BYTES, FlatStateCacheBudget, HostMemoryInfo,
+    InlineMerkleV2CapacityRelief, MAX_ROCKSDB_BLOCK_CACHE_SIZE_BYTES, MAX_TRIE_NODE_RLP_BYTES,
     MIN_ROCKSDB_BLOCK_CACHE_SIZE_BYTES, PersistStats, PersistStatsSnapshot, PersistTelemetryHooks,
     ROCKSDB_BLOCK_CACHE_MEMORY_PERCENT, RocksDbNativeLockGuard, SpeculativeCodeWarm,
     SpeculativeCodeWarmOutcome, StateView, Store, StoreConfig, TrieReadContext,
@@ -115,7 +118,9 @@ pub use store::{
     verify_ethrexdb_head_ancestry_read_only, verify_pgo_seed_db_read_only,
 };
 pub use trie_handoff::{HandoffInsertOutcome, PrewarmedTrieHandoff, TrieHandoffOutcome};
-pub use witness_cache::{WitnessCache, WitnessPublisher, WitnessSlot, WitnessWaiter};
+pub use witness_cache::{
+    WitnessCache, WitnessLookup, WitnessPublisher, WitnessSlot, WitnessWaiter,
+};
 
 /// Canonical filename for the primary EthrexDB Format v6 state file inside a datadir.
 pub const ETHREXDB_STATE_FILENAME: &str = "ethrexdb.dat";

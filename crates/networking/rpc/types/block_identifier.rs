@@ -35,19 +35,19 @@ fn plain_json_string(param: &RawValue) -> Option<&str> {
     (!contents.contains('\\')).then_some(contents)
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum BlockIdentifier {
     Number(BlockNumber),
     Tag(BlockTag),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum BlockIdentifierOrHash {
     Hash(BlockHash),
     Identifier(BlockIdentifier),
 }
 
-#[derive(Deserialize, Default, Clone, Debug, PartialEq)]
+#[derive(Deserialize, Default, Clone, Debug, PartialEq, Eq, Hash)]
 #[serde(rename_all = "camelCase")]
 pub enum BlockTag {
     Earliest,
@@ -92,6 +92,26 @@ impl BlockIdentifier {
                         Ok(Some(storage.get_latest_block_number()?))
                     }
                 }
+            },
+        }
+    }
+
+    /// [`Self::resolve_block_number`], read on the calling thread.
+    fn resolve_block_number_sync(
+        &self,
+        storage: &Store,
+    ) -> Result<Option<BlockNumber>, StoreError> {
+        match self {
+            BlockIdentifier::Number(num) => Ok(Some(*num)),
+            BlockIdentifier::Tag(tag) => match tag {
+                BlockTag::Earliest => storage.get_earliest_block_number_sync().map(Some),
+                BlockTag::Finalized => storage.get_finalized_block_number_sync(),
+                BlockTag::Safe => storage.get_safe_block_number_sync(),
+                BlockTag::Latest => storage.get_latest_block_number().map(Some),
+                BlockTag::Pending => match storage.get_pending_block_number_sync()? {
+                    Some(number) => Ok(Some(number)),
+                    None => storage.get_latest_block_number().map(Some),
+                },
             },
         }
     }
@@ -200,6 +220,32 @@ impl BlockIdentifierOrHash {
             return Ok(Some(storage.try_get_latest_block_header()?));
         }
         Ok(self.resolve_block_header(storage).await?.map(Arc::new))
+    }
+
+    /// [`Self::resolve_block_header_arc`], read on the calling thread, which may wait for the
+    /// database or for a forkchoice update being committed. The number a tag stands for and the
+    /// header at that number are read as of one forkchoice update, so a reorg between the two
+    /// cannot give a block the tag never stood for.
+    pub fn resolve_block_header_sync(
+        &self,
+        storage: &Store,
+    ) -> Result<Option<Arc<BlockHeader>>, StoreError> {
+        let header = match self {
+            BlockIdentifierOrHash::Hash(hash) => storage.get_block_header_by_hash(*hash)?,
+            BlockIdentifierOrHash::Identifier(BlockIdentifier::Tag(BlockTag::Latest)) => {
+                return Ok(Some(storage.try_get_latest_block_header()?));
+            }
+            BlockIdentifierOrHash::Identifier(BlockIdentifier::Number(number)) => {
+                storage.get_block_header(*number)?
+            }
+            BlockIdentifierOrHash::Identifier(tag) => {
+                storage.read_canonical_sync(|| match tag.resolve_block_number_sync(storage)? {
+                    Some(number) => storage.get_block_header(number),
+                    None => Ok(None),
+                })?
+            }
+        };
+        Ok(header.map(Arc::new))
     }
 
     pub async fn resolve_block_number(

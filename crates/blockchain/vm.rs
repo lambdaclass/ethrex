@@ -4,8 +4,8 @@ use ethrex_common::{
     Address, H256, U256,
     constants::{EMPTY_KECCAK_HASH, EMPTY_TRIE_HASH},
     types::{
-        AccountState, AccountUpdate, BlockHash, BlockHeader, BlockNumber, ChainConfig, Code,
-        CodeMetadata,
+        AccountInfo, AccountState, AccountUpdate, BlockHash, BlockHeader, BlockNumber, ChainConfig,
+        Code, CodeMetadata,
     },
 };
 use ethrex_crypto::keccak::keccak_hash;
@@ -38,11 +38,23 @@ pub struct StateOverride {
 impl StateOverride {
     /// True if this override carries no effective change.
     pub fn is_noop(&self) -> bool {
-        self.balance.is_none()
-            && self.nonce.is_none()
-            && self.code.is_none()
-            && matches!(self.storage_mode, StorageMode::None)
-            && self.move_precompile_to.is_none()
+        !self.has_state_write() && self.move_precompile_to.is_none()
+    }
+
+    /// True if this override writes account state: balance, nonce, code or storage.
+    /// `movePrecompileToAddress` alone changes precompile dispatch, not state.
+    pub fn has_state_write(&self) -> bool {
+        self.balance.is_some()
+            || self.nonce.is_some()
+            || self.code.is_some()
+            || self.writes_storage()
+    }
+
+    /// True if this override writes the account's storage, by replacing it (an empty `state`
+    /// still wipes it) or by setting slots over it. An empty `stateDiff` sets nothing.
+    pub fn writes_storage(&self) -> bool {
+        matches!(self.storage_mode, StorageMode::Replace(_))
+            || matches!(&self.storage_mode, StorageMode::Diff(slots) if !slots.is_empty())
     }
 }
 
@@ -284,6 +296,25 @@ fn storage_root_for(has_storage: bool) -> H256 {
     }
 }
 
+/// The `storage_root` to report for an account whose root at `base_root` `update` changed,
+/// without opening its storage trie: the empty-trie root once `removed_storage` resets it,
+/// then [`UNMATERIALISED_STORAGE_ROOT`] if the reset trie is empty and `update` writes a
+/// non-zero slot. Exact in emptiness except one way, and that one over-reports a collision,
+/// the safe direction: a non-empty base root that `update` empties by zeroing every slot is
+/// still reported, as it would take the real trie to tell.
+fn storage_root_after(base_root: H256, update: &AccountUpdate) -> H256 {
+    let root_after_wipe = if update.removed_storage {
+        *EMPTY_TRIE_HASH
+    } else {
+        base_root
+    };
+    if root_after_wipe != *EMPTY_TRIE_HASH {
+        root_after_wipe
+    } else {
+        storage_root_for(update.added_storage.values().any(|v| !v.is_zero()))
+    }
+}
+
 /// `VmDatabase` decorator that layers a finished block replay over the state that replay
 /// started from, so the replay can be read as a database.
 ///
@@ -376,20 +407,7 @@ impl<Inner: VmDatabase + Clone> VmDatabase for ReplayedVmDatabase<Inner> {
         // reports non-empty. Detecting that needs the real trie, which this layer
         // deliberately does not open, and over-reporting a collision is the safe
         // direction to be wrong in.
-        let storage_root = |base_root: H256| {
-            let root_after_wipe = if update.removed_storage {
-                *EMPTY_TRIE_HASH
-            } else {
-                base_root
-            };
-            if root_after_wipe != *EMPTY_TRIE_HASH {
-                root_after_wipe
-            } else if update.added_storage.values().any(|v| !v.is_zero()) {
-                UNMATERIALISED_STORAGE_ROOT
-            } else {
-                *EMPTY_TRIE_HASH
-            }
-        };
+        let storage_root = |base_root: H256| storage_root_after(base_root, update);
         // No `info` means a storage-only update: the account itself is unchanged, and an
         // `added_storage` entry alone must never bring an absent account into existence.
         let Some(info) = &update.info else {
@@ -511,6 +529,10 @@ pub struct SimulationOverlay {
     block_hashes: BTreeMap<BlockNumber, BlockHash>,
     /// Height of the base (real) block the simulation runs on.
     base_block_number: BlockNumber,
+    /// The storage root each account whose storage the simulation changed has at the
+    /// overlay's current state, the empty-trie root for a destroyed one, as recorded by
+    /// [`Self::record_storage_root`] after each state-root computation.
+    storage_roots: BTreeMap<Address, H256>,
 }
 
 impl SimulationOverlay {
@@ -521,15 +543,8 @@ impl SimulationOverlay {
         }
     }
 
-    /// Merge one more [`AccountUpdate`] into the accumulated set.
-    ///
-    /// [`AccountUpdate::merge`] is not usable here: it neither clears
-    /// accumulated `added_storage` on an incoming `removed`/`removed_storage`
-    /// nor handles re-creation over a destroyed account. Re-creation must not
-    /// keep `removed: true` — the trie application
-    /// (`apply_account_updates_from_trie_batch`) short-circuits on `removed`
-    /// and would drop the new `info` — so it is folded into
-    /// `removed_storage: true` + `info` instead.
+    /// Merge one more [`AccountUpdate`] into the accumulated set, as
+    /// [`merge_cumulative_update`] describes.
     pub fn merge_update(&mut self, update: AccountUpdate) {
         self.merge_update_reporting_clear(update);
     }
@@ -567,6 +582,17 @@ impl SimulationOverlay {
     pub fn get_update(&self, address: &Address) -> Option<&AccountUpdate> {
         self.updates.get(address)
     }
+
+    /// Records `storage_root`, computed from the state the merged updates give, as the
+    /// storage root of `address` from now on, until the next record for it.
+    pub fn record_storage_root(&mut self, address: Address, storage_root: H256) {
+        self.storage_roots.insert(address, storage_root);
+    }
+
+    /// The storage root last recorded for `address`, if any.
+    pub fn storage_root(&self, address: &Address) -> Option<H256> {
+        self.storage_roots.get(address).copied()
+    }
 }
 
 /// Folds `update` into `entry`, everything merged for the same address so far, and
@@ -574,17 +600,30 @@ impl SimulationOverlay {
 /// reset, or a re-creation over a tombstone. After a clear the address's storage is
 /// exactly the writes merged since.
 ///
+/// The result is the state the commit path (`apply_account_updates_from_trie_batch`,
+/// `collapse_account_updates_to_flat`) reaches applying the same updates in order:
+/// - A `removed` update deletes the account whatever else it carries. LEVM emits the
+///   emptied account's `info` and empty `code` along with `removed` for a pre-Cancun
+///   `SELFDESTRUCT` or an account left empty, and the commit path ignores both.
+/// - Any later update re-creates the account, starting from an empty account without
+///   storage. The entry cannot keep `removed: true`, which the commit path would also
+///   apply as a deletion, so it becomes `removed_storage: true` with the empty account's
+///   `info` until an update sets its own.
+///
 /// [`AccountUpdate::merge`] is not usable here: it neither clears accumulated
 /// `added_storage` on an incoming `removed`/`removed_storage` nor handles re-creation
-/// over a destroyed account. Re-creation must not keep `removed: true` (the trie
-/// application, `apply_account_updates_from_trie_batch`, short-circuits on `removed` and
-/// would drop the new `info`), so it is folded into `removed_storage: true` + `info`.
+/// over a destroyed account.
 fn merge_cumulative_update(entry: &mut AccountUpdate, update: AccountUpdate) -> bool {
-    let mut cleared = false;
-
     if update.removed {
-        // Destruction voids everything accumulated for the address.
         *entry = AccountUpdate::removed(update.address);
+        return true;
+    }
+    let mut cleared = false;
+    if entry.removed {
+        entry.removed = false;
+        entry.removed_storage = true;
+        entry.added_storage.clear();
+        entry.info = Some(AccountInfo::default());
         cleared = true;
     }
     if update.removed_storage {
@@ -593,14 +632,6 @@ fn merge_cumulative_update(entry: &mut AccountUpdate, update: AccountUpdate) -> 
         cleared = true;
     }
     if let Some(info) = update.info {
-        if entry.removed {
-            // Re-created over a tombstone: the account exists again with
-            // its old storage cleared.
-            entry.removed = false;
-            entry.removed_storage = true;
-            entry.added_storage.clear();
-            cleared = true;
-        }
         entry.info = Some(info);
     }
     if let Some(code) = update.code {
@@ -635,9 +666,33 @@ impl<Inner: VmDatabase + Clone> VmDatabase for SimulationVmDatabase<Inner> {
             return Ok(None);
         }
         let base = self.inner.get_account_state(address)?;
+        // No slot read goes through `storage_root`, but LEVM turns it into
+        // `LevmAccount::has_storage`, which the EIP-7610 create-collision check reads, and
+        // into `LevmAccount::exists`. So it has to be the root at the simulated state: the
+        // one recorded after the last state-root computation that changed the account's
+        // storage, or, with none recorded, the base root after the cumulative update.
+        let storage_root = |base_root: H256| {
+            self.overlay
+                .storage_root(&address)
+                .unwrap_or_else(|| storage_root_after(base_root, update))
+        };
         let Some(info) = &update.info else {
-            // Storage-only change: account identity is whatever the base says.
-            return Ok(base);
+            // Storage-only change: the account keeps the base's identity. Storage alone
+            // brings an absent account into the state, as the commit path inserts it, though
+            // only storage tells it apart from an absent one.
+            return Ok(match base {
+                Some(mut state) => {
+                    state.storage_root = storage_root(state.storage_root);
+                    Some(state)
+                }
+                None => {
+                    let storage_root = storage_root(*EMPTY_TRIE_HASH);
+                    (storage_root != *EMPTY_TRIE_HASH).then(|| AccountState {
+                        storage_root,
+                        ..Default::default()
+                    })
+                }
+            });
         };
         // `info` is the full final state of the account (LEVM emits complete
         // `AccountInfo`s), so it replaces the base wholesale.
@@ -645,8 +700,7 @@ impl<Inner: VmDatabase + Clone> VmDatabase for SimulationVmDatabase<Inner> {
         state.balance = info.balance;
         state.nonce = info.nonce;
         state.code_hash = info.code_hash;
-        // storage_root is left untouched: the wrapper intercepts
-        // get_storage_slot directly, so the EVM never observes it.
+        state.storage_root = storage_root(state.storage_root);
         Ok(Some(state))
     }
 
@@ -1870,6 +1924,128 @@ mod simulation_db_tests {
         assert_eq!(
             db.get_storage_slot(addr(1), slot(1)).unwrap(),
             Some(U256::zero())
+        );
+    }
+
+    /// A destruction as LEVM emits it, carrying the emptied account's info and code, SHALL
+    /// merge into a plain tombstone, as the commit path applies it, and read as absent.
+    #[test]
+    fn a_destruction_carrying_info_merges_into_a_tombstone() {
+        let mut overlay = SimulationOverlay::new(0);
+        overlay.merge_update(update_with_info(addr(1), 5, 1));
+        let cleared = overlay.merge_update_reporting_clear(AccountUpdate {
+            removed: true,
+            info: Some(AccountInfo::default()),
+            code: Some(Code::default()),
+            added_storage: [(slot(2), U256::from(22))].into_iter().collect(),
+            ..AccountUpdate::new(addr(1))
+        });
+        assert!(cleared);
+        let update = overlay.get_update(&addr(1)).unwrap();
+        assert!(update.removed && update.info.is_none() && update.code.is_none());
+        assert!(update.added_storage.is_empty());
+        let db = SimulationVmDatabase::new(MockDb::default(), Arc::new(overlay));
+        assert!(db.get_account_state(addr(1)).unwrap().is_none());
+        assert_eq!(
+            db.get_storage_slot(addr(1), slot(2)).unwrap(),
+            Some(U256::zero())
+        );
+    }
+
+    /// Any update after a destruction SHALL re-create the account from an empty one without
+    /// storage, a storage-only update included, as the commit path does.
+    #[test]
+    fn a_storage_only_update_re_creates_a_destroyed_account() {
+        let mut overlay = SimulationOverlay::new(0);
+        overlay.merge_update(update_with_info(addr(1), 5, 1));
+        overlay.merge_update(AccountUpdate::removed(addr(1)));
+        let cleared = overlay.merge_update_reporting_clear(AccountUpdate {
+            added_storage: [(slot(1), U256::from(7))].into_iter().collect(),
+            ..AccountUpdate::new(addr(1))
+        });
+        assert!(cleared);
+        let update = overlay.get_update(&addr(1)).unwrap();
+        assert!(!update.removed && update.removed_storage);
+        assert_eq!(update.info, Some(AccountInfo::default()));
+        assert_eq!(update.added_storage.len(), 1);
+        assert_eq!(update.added_storage.get(&slot(1)), Some(&U256::from(7)));
+    }
+
+    /// The storage root recorded for an account SHALL be the one it reads with, whatever the
+    /// base says; storage alone SHALL bring an absent account into the state only when that
+    /// root is not empty; and no root hint SHALL ever leave this layer.
+    #[test]
+    fn recorded_storage_roots_answer_for_changed_accounts() {
+        let mock = MockDb::default();
+        let base_root = H256::repeat_byte(0xab);
+        mock.accounts.lock().unwrap().insert(
+            addr(1),
+            AccountState {
+                storage_root: base_root,
+                ..Default::default()
+            },
+        );
+        let recorded = H256::repeat_byte(0xcd);
+        let mut overlay = SimulationOverlay::new(0);
+        overlay.merge_update(AccountUpdate {
+            added_storage: [(slot(1), U256::zero())].into_iter().collect(),
+            ..update_with_info(addr(1), 0, 0)
+        });
+        overlay.record_storage_root(addr(1), *EMPTY_TRIE_HASH);
+        for (at, root) in [(2, recorded), (3, *EMPTY_TRIE_HASH)] {
+            overlay.merge_update(AccountUpdate {
+                added_storage: [(slot(1), U256::from(at))].into_iter().collect(),
+                ..AccountUpdate::new(addr(at))
+            });
+            overlay.record_storage_root(addr(at), root);
+        }
+        let db = SimulationVmDatabase::new(mock, Arc::new(overlay));
+
+        let state = db.get_account_state(addr(1)).unwrap().unwrap();
+        assert_eq!(state.storage_root, *EMPTY_TRIE_HASH);
+        assert_eq!(
+            db.get_account_state(addr(2)).unwrap(),
+            Some(AccountState {
+                storage_root: recorded,
+                ..Default::default()
+            })
+        );
+        assert_eq!(db.get_account_state(addr(3)).unwrap(), None);
+        for at in 1..=3 {
+            let (_, hint) = db.get_account_state_with_root_hint(addr(at)).unwrap();
+            assert_eq!(hint, None);
+        }
+    }
+
+    /// With no root recorded, an account's storage root SHALL be the base root after the
+    /// cumulative update: emptied by a reset, given a non-empty one by a non-zero write.
+    #[test]
+    fn unrecorded_storage_roots_follow_the_cumulative_update() {
+        let mock = MockDb::default();
+        mock.accounts.lock().unwrap().insert(
+            addr(1),
+            AccountState {
+                storage_root: H256::repeat_byte(0xab),
+                ..Default::default()
+            },
+        );
+        let mut overlay = SimulationOverlay::new(0);
+        overlay.merge_update(AccountUpdate {
+            removed_storage: true,
+            ..update_with_info(addr(1), 0, 0)
+        });
+        overlay.merge_update(AccountUpdate {
+            added_storage: [(slot(1), U256::from(1))].into_iter().collect(),
+            ..update_with_info(addr(2), 0, 0)
+        });
+        let db = SimulationVmDatabase::new(mock, Arc::new(overlay));
+        assert_eq!(
+            db.get_account_state(addr(1)).unwrap().unwrap().storage_root,
+            *EMPTY_TRIE_HASH
+        );
+        assert_ne!(
+            db.get_account_state(addr(2)).unwrap().unwrap().storage_root,
+            *EMPTY_TRIE_HASH
         );
     }
 

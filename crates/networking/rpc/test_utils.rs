@@ -124,7 +124,7 @@ async fn add_blocks_with_transactions(
         .unwrap();
 }
 
-fn legacy_tx_for_test(nonce: u64) -> Transaction {
+pub(crate) fn legacy_tx_for_test(nonce: u64) -> Transaction {
     Transaction::LegacyTransaction(LegacyTransaction {
         nonce,
         gas_price: U256::from(nonce) * U256::from(BASE_PRICE_IN_WEI),
@@ -1104,4 +1104,57 @@ pub fn blobs_v4_request(
         versioned_blob_hashes,
         indices_bitarray,
     }
+}
+
+/// Executes an empty block on `parent` straight into EthrexDB, as block import does, gives it a
+/// state root of its own, and makes it canonical.
+#[cfg(feature = "ethrexdb")]
+pub async fn add_ethrexdb_block(storage: &Store, parent: &BlockHeader) -> BlockHeader {
+    use ethrex_common::types::{AccountInfo, AccountUpdate};
+
+    let number = parent.number + 1;
+    let mut update = AccountUpdate::new(Address::repeat_byte(0xe7));
+    update.info = Some(AccountInfo {
+        balance: U256::from(number),
+        ..Default::default()
+    });
+    let updates = [update];
+    let state_root = storage
+        .preview_flat_v2_state_root(parent.number, parent.hash(), parent.state_root, &updates)
+        .unwrap()
+        .expect("parent state is held");
+    let header = BlockHeader {
+        hash: Default::default(),
+        parent_hash: parent.hash(),
+        number,
+        state_root,
+        timestamp: parent.timestamp + 12,
+        gas_used: 0,
+        ..parent.clone()
+    };
+    let hash = header.hash();
+    storage
+        .add_block(Block::new(header.clone(), BlockBody::default()))
+        .await
+        .unwrap();
+    {
+        let _v2_guard = storage.lock_v2_branch_mutation().unwrap();
+        storage
+            .commit_flat_v2_block(
+                parent.number,
+                parent.hash(),
+                parent.state_root,
+                number,
+                hash,
+                None,
+                &updates,
+            )
+            .unwrap();
+    }
+    storage.advance_flushed_upto(number).unwrap();
+    storage
+        .forkchoice_update(vec![], number, hash, None, None)
+        .await
+        .unwrap();
+    header
 }

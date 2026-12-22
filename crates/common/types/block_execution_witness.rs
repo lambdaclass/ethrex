@@ -10,12 +10,13 @@ use crate::{
     types::{AccountState, AccountUpdate, BlockHeader, ChainConfig},
 };
 use ethereum_types::{Address, H256, U256};
-use ethrex_crypto::Crypto;
+use ethrex_crypto::{Crypto, NativeCrypto};
 use ethrex_rlp::error::RLPDecodeError;
 use ethrex_rlp::structs::{Decoder, Encoder};
 use ethrex_rlp::{decode::RLPDecode, encode::RLPEncode};
-use ethrex_trie::{EMPTY_TRIE_HASH, FxHashMap, Nibbles, Node, NodeRef, Trie, TrieError};
+use ethrex_trie::{EMPTY_TRIE_HASH, FxHashMap, Nibbles, Node, NodeHash, NodeRef, Trie, TrieError};
 use rkyv::with::{Identity, MapKV};
+use rustc_hash::FxHashSet;
 use serde::{Deserialize, Serialize};
 
 /// State produced by the guest program execution inside the zkVM. It is
@@ -118,11 +119,20 @@ impl TryFrom<ExecutionWitness> for RpcExecutionWitness {
 
     fn try_from(value: ExecutionWitness) -> Result<Self, Self::Error> {
         let mut nodes = Vec::new();
-        if let Some(state_trie_root) = value.state_trie_root {
-            state_trie_root.encode_subtrie(&mut nodes)?;
-        }
-        for node in value.storage_trie_roots.values() {
-            node.encode_subtrie(&mut nodes)?;
+        // Accounts sharing a storage root, and tries sharing a subtrie, embed the same nodes:
+        // each subtrie is encoded once.
+        let mut encoded = FxHashSet::default();
+        for root in value
+            .state_trie_root
+            .iter()
+            .chain(value.storage_trie_roots.values())
+        {
+            encode_subtrie_once(
+                root,
+                root.compute_hash(&NativeCrypto),
+                &mut encoded,
+                &mut nodes,
+            );
         }
         let mut codes = value.codes;
         let mut headers = value.block_headers_bytes;
@@ -134,6 +144,37 @@ impl TryFrom<ExecutionWitness> for RpcExecutionWitness {
             headers: headers.into_iter().map(Bytes::from).collect(),
         })
     }
+}
+
+/// Pushes the encoding of `node`, whose hash is `hash`, and of every node embedded beneath it,
+/// as `Node::encode_subtrie` does, unless `encoded` holds `hash`: that subtrie was pushed
+/// already. Embedding builds every subtrie from one set of nodes by hash
+/// (`Trie::get_embedded_root`), so subtries of equal hash embed the same nodes.
+fn encode_subtrie_once(
+    node: &Node,
+    hash: NodeHash,
+    encoded: &mut FxHashSet<NodeHash>,
+    nodes: &mut Vec<Vec<u8>>,
+) {
+    if !encoded.insert(hash) {
+        return;
+    }
+    let children: &[NodeRef] = match node {
+        Node::Branch(branch) => &branch.choices,
+        Node::Extension(extension) => std::slice::from_ref(&extension.child),
+        Node::Leaf(_) => &[],
+    };
+    for child in children {
+        if let NodeRef::Node(child_node, _) = child {
+            encode_subtrie_once(
+                child_node,
+                child.compute_hash(&NativeCrypto),
+                encoded,
+                nodes,
+            );
+        }
+    }
+    nodes.push(node.encode_to_vec());
 }
 
 /// Puts a witness's lists in canonical order (EIP-8025, `ExtWitness`): state nodes and
@@ -1968,5 +2009,84 @@ mod witness_json_tests {
         assert_eq!(parsed.codes, witness.codes);
         assert_eq!(parsed.headers, witness.headers);
         assert!(parsed.keys.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod witness_state_tests {
+    use super::*;
+
+    /// The root of a trie holding `keys`, hashed, with every node of it embedded beneath.
+    fn embedded_trie(keys: impl Iterator<Item = u64>) -> Node {
+        let mut trie = Trie::new_temp();
+        for key in keys {
+            trie.insert(
+                NativeCrypto.keccak256(&key.to_be_bytes()).to_vec(),
+                U256::from(key + 1).encode_to_vec(),
+            )
+            .expect("insert");
+        }
+        Node::clone(&trie.root_node().expect("root read").expect("a root"))
+    }
+
+    /// The state nodes of `witness` as encoding each embedded trie whole, then sorting and
+    /// deduplicating, lists them.
+    fn encoded_whole(witness: &ExecutionWitness) -> Vec<Vec<u8>> {
+        let mut nodes = Vec::new();
+        for root in witness
+            .state_trie_root
+            .iter()
+            .chain(witness.storage_trie_roots.values())
+        {
+            root.encode_subtrie(&mut nodes).expect("encode");
+        }
+        nodes.sort();
+        nodes.dedup();
+        nodes
+    }
+
+    /// Storage tries that are the same trie, embedded as clones of one root and as copies
+    /// embedded apart, and tries sharing a subtrie, SHALL have each of their nodes encoded and
+    /// pushed once, and the witness SHALL list the state nodes that encoding each trie whole
+    /// lists.
+    #[test]
+    fn shared_subtries_are_encoded_once() {
+        let shared = embedded_trie(0..200);
+        let mut storage_trie_roots = BTreeMap::new();
+        for n in 0..4 {
+            storage_trie_roots.insert(H256::from_low_u64_be(n), shared.clone());
+        }
+        storage_trie_roots.insert(H256::from_low_u64_be(10), embedded_trie(0..200));
+        storage_trie_roots.insert(H256::from_low_u64_be(11), embedded_trie(0..201));
+        let witness = ExecutionWitness {
+            state_trie_root: Some(embedded_trie(1000..1100)),
+            storage_trie_roots,
+            ..Default::default()
+        };
+        let expected = encoded_whole(&witness);
+
+        let mut encoded = FxHashSet::default();
+        let mut nodes = Vec::new();
+        for root in witness
+            .state_trie_root
+            .iter()
+            .chain(witness.storage_trie_roots.values())
+        {
+            encode_subtrie_once(
+                root,
+                root.compute_hash(&NativeCrypto),
+                &mut encoded,
+                &mut nodes,
+            );
+        }
+        let pushed = nodes.len();
+        nodes.sort();
+        nodes.dedup();
+        assert_eq!(pushed, nodes.len(), "no node is pushed twice");
+        assert_eq!(nodes, expected);
+
+        let rpc = RpcExecutionWitness::try_from(witness).expect("rpc witness");
+        let state: Vec<Vec<u8>> = rpc.state.iter().map(|node| node.to_vec()).collect();
+        assert_eq!(state, expected);
     }
 }

@@ -59,6 +59,16 @@ impl AccountUpdate {
         }
     }
 
+    /// The slots this update writes, by slot key, a zero value clearing its slot. Clearing a
+    /// slot before or after writing another under the same branch can read different trie
+    /// nodes, and the map iterates in a seeded order, so a replay that records the nodes it
+    /// reads takes the writes in this order to record the same nodes in every process.
+    pub fn added_storage_by_slot(&self) -> Vec<(&H256, &U256)> {
+        let mut writes: Vec<(&H256, &U256)> = self.added_storage.iter().collect();
+        writes.sort_unstable_by_key(|(slot, _)| **slot);
+        writes
+    }
+
     pub fn merge(&mut self, other: AccountUpdate) {
         if other.removed {
             self.removed = true;
