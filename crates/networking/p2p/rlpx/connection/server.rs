@@ -2164,7 +2164,9 @@ fn tracked_hashes(
 
 /// EIP-8141 §Peer Handling: disconnects a peer that sent a frame transaction without tree
 /// hashes, one whose fee field is 2**128 or more, and returns the error its message ends
-/// with. The transaction has no payload hash to track it by and proves the peer invalid
+/// with. The decoder refuses such a transaction already, which closes the connection before
+/// any handler runs, so this keeps the handlers from hashing one however it reaches them.
+/// The transaction has no payload hash to track it by and proves the peer invalid
 /// whatever this node's own state is, so a message holding one is refused whole ahead of
 /// everything that depends on that state: while the node is syncing, under admission
 /// backpressure, before the peer counts as one that supplies transactions, and before the
