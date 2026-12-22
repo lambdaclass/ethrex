@@ -6705,16 +6705,26 @@ mod mempool {
         /// A pooled `tx` sent by `sender`. Fails for a frame transaction without tree
         /// hashes, which has no payload hash for the pool to track it by.
         pub fn new(tx: Transaction, sender: Address) -> Result<Self, FrameHashError> {
-            Ok(Self {
+            let payload_hash = tx.try_payload_hash(&NativeCrypto)?;
+            Ok(Self::with_payload_hash(tx, sender, payload_hash))
+        }
+
+        /// [`Self::new`] for a `tx` whose payload hash the caller already computed, so
+        /// that it is not computed again. `payload_hash` must be what
+        /// [`Transaction::try_payload_hash`] answers for `tx`: the pool tracks, announces
+        /// and serves the transaction by it without checking it.
+        pub fn with_payload_hash(tx: Transaction, sender: Address, payload_hash: H256) -> Self {
+            Self {
                 timestamp: SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .expect("Invalid system time")
                     .as_micros(),
                 sender,
-                payload_hash: tx.try_payload_hash(&NativeCrypto)?,
+                payload_hash,
                 inner: Arc::new(tx),
-            })
+            }
         }
+
         pub fn time(&self) -> u128 {
             self.timestamp
         }

@@ -727,7 +727,7 @@ impl PooledTransactions {
 pub struct CheckedAnswer {
     /// The payload hash of each transaction it delivers, in wire order, as checking the
     /// answer computed them (see [`PooledTransactions::validate_requested`]): admission
-    /// reports a transaction by its hash here and does not compute it again.
+    /// pools and reports a transaction by its hash here and does not compute it again.
     pub payload_hashes: Vec<H256>,
     /// The room the answer was given before any of it was hashed (see [`reserve_answer`]).
     pub reservation: Option<TxAdmissionReservation>,
@@ -808,9 +808,9 @@ enum QuantumEnd {
 ///   same-nonce / cumulative-balance ordering across categories are preserved.
 ///
 /// An answer to a request comes with the hashes and the room checking it gave (`requested`),
-/// so nothing here hashes a transaction to report it. An unsolicited response has neither: it
-/// competes for room under the stricter detached limits, and nothing it leaves unprocessed is
-/// reported.
+/// so nothing here computes a payload hash to pool or report a transaction. An unsolicited
+/// response has neither: it competes for room under the stricter detached limits, and nothing
+/// it leaves unprocessed is reported.
 pub(crate) async fn handle_pooled_transactions_bounded(
     pooled_transactions: Vec<P2PTransaction>,
     node: &Node,
@@ -924,7 +924,7 @@ pub(crate) async fn handle_pooled_transactions_bounded(
             }
             let is_frame = matches!(tx, Transaction::FrameTransaction(_));
             if let Err(e) = blockchain
-                .add_blob_transaction_to_pool(tx, blobs_bundle)
+                .add_blob_transaction_to_pool_with_payload_hash(tx, payload_hash, blobs_bundle)
                 .await
             {
                 match blob_rejection(&e, is_frame) {
@@ -960,10 +960,11 @@ pub(crate) async fn handle_pooled_transactions_bounded(
         if let Some(reservation) = reservation.as_ref() {
             let mut remaining = regular_run.into_iter();
             while remaining.len() > 0 {
-                let (chunk, chunk_hashes): (Vec<Transaction>, Vec<Option<H256>>) = remaining
+                let chunk: Vec<(Transaction, Option<H256>)> = remaining
                     .by_ref()
                     .take(MAX_TXS_PER_ADMISSION_QUANTUM)
-                    .unzip();
+                    .collect();
+                let chunk_hashes: Vec<Option<H256>> = chunk.iter().map(|(_, hash)| *hash).collect();
                 let processed = Arc::new(AtomicUsize::new(0));
                 let processed_in_worker = Arc::clone(&processed);
                 let bc = Arc::clone(blockchain);
@@ -971,12 +972,14 @@ pub(crate) async fn handle_pooled_transactions_bounded(
 
                 let ended = limiter
                     .run_quantum(reservation, cancel, move |cancel| {
-                        for tx in chunk {
+                        for (tx, payload_hash) in chunk {
                             if cancel.is_cancelled() {
                                 return QuantumEnd::Cancelled;
                             }
                             let is_frame = matches!(tx, Transaction::FrameTransaction(_));
-                            if let Err(e) = bc.add_transaction_to_pool_sync(tx) {
+                            if let Err(e) =
+                                bc.add_transaction_to_pool_sync_with_payload_hash(tx, payload_hash)
+                            {
                                 // EIP-8141 §Peer Handling: a provably invalid frame
                                 // transaction payload disconnects the peer.
                                 if is_frame && e.proves_frame_tx_invalid() {

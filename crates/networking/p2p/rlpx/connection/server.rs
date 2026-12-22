@@ -2530,8 +2530,12 @@ async fn handle_incoming_message(
                 // payload is provably invalid disconnects the peer that sent it. Their
                 // validity never depends on the batch's other transactions: each must
                 // carry its sender's current nonce.
-                let (frame_txs, transactions): (Vec<_>, Vec<_>) =
-                    txs.transactions.into_iter().partition(|tx| {
+                // Each goes with its payload hash, which admission then does not compute again.
+                let (frame_txs, transactions): (Vec<_>, Vec<_>) = txs
+                    .transactions
+                    .into_iter()
+                    .zip(tx_hashes.iter().copied())
+                    .partition(|(tx, _)| {
                         matches!(tx, ethrex_common::types::Transaction::FrameTransaction(_))
                     });
                 // They are admitted in quanta of `MAX_TXS_PER_ADMISSION_QUANTUM`, each under its
@@ -2539,7 +2543,7 @@ async fn handle_incoming_message(
                 // admission workers ahead of other peers.
                 let mut remaining_frame_txs = frame_txs.into_iter();
                 while remaining_frame_txs.len() > 0 {
-                    let chunk: Vec<ethrex_common::types::Transaction> = remaining_frame_txs
+                    let chunk: Vec<(ethrex_common::types::Transaction, H256)> = remaining_frame_txs
                         .by_ref()
                         .take(MAX_TXS_PER_ADMISSION_QUANTUM)
                         .collect();
@@ -2548,11 +2552,16 @@ async fn handle_incoming_message(
                     let admitted = state
                         .tx_admission_limiter
                         .run_quantum(&reservation, &state.connection_closed, move |cancel| {
-                            for tx in chunk {
+                            for (tx, payload_hash) in chunk {
                                 if cancel.is_cancelled() {
                                     break;
                                 }
-                                if let Err(error) = blockchain.add_transaction_to_pool_sync(tx) {
+                                if let Err(error) = blockchain
+                                    .add_transaction_to_pool_sync_with_payload_hash(
+                                        tx,
+                                        Some(payload_hash),
+                                    )
+                                {
                                     if error.proves_frame_tx_invalid() {
                                         return Some(error);
                                     }
@@ -2609,7 +2618,7 @@ async fn handle_incoming_message(
                         if shutdown.is_cancelled() {
                             break;
                         }
-                        let chunk: Vec<ethrex_common::types::Transaction> = remaining
+                        let chunk: Vec<(ethrex_common::types::Transaction, H256)> = remaining
                             .by_ref()
                             .take(MAX_TXS_PER_ADMISSION_QUANTUM)
                             .collect();
@@ -2617,7 +2626,7 @@ async fn handle_incoming_message(
                         let peer_for_worker = peer.clone();
                         let quantum_res = limiter
                             .run_quantum(&_reservation, &shutdown, move |cancel| {
-                                for tx in chunk {
+                                for (tx, payload_hash) in chunk {
                                     if cancel.is_cancelled() {
                                         return;
                                     }
@@ -2630,7 +2639,12 @@ async fn handle_incoming_message(
                                         debug!(peer=%peer_for_worker, "Rejecting transaction in L2 mode - {tx_type} transactions are not broadcasted in L2");
                                         continue;
                                     }
-                                    if let Err(e) = bc.add_transaction_to_pool_sync(tx) {
+                                    if let Err(e) = bc
+                                        .add_transaction_to_pool_sync_with_payload_hash(
+                                            tx,
+                                            Some(payload_hash),
+                                        )
+                                    {
                                         debug!(
                                             peer=%peer_for_worker,
                                             error=%e,
@@ -7841,6 +7855,72 @@ mod tx_announcement_tests {
                 [encoding_hash],
                 "eth/{eth_version}: teardown left the hash in flight"
             );
+        }
+    }
+
+    /// Admission pools a requested frame transaction, with blobs or without, under the
+    /// payload hash that checking its answer computed, and computes none again: the hash
+    /// here is made up, and the pool knows the transaction by it and not by its own. One
+    /// nobody asked for, which nothing hashed before, is pooled under its own.
+    #[cfg(feature = "c-kzg")]
+    #[tokio::test]
+    async fn a_requested_frame_transaction_is_pooled_under_the_hash_its_check_computed() {
+        use crate::rlpx::eth::transactions::handle_pooled_transactions_bounded;
+        use ethrex_common::types::{BYTES_PER_BLOB, Transaction, kzg_commitment_to_versioned_hash};
+        let secret = SecretKey::from_slice(&[0x57; 32]).expect("a key");
+        let approve = Bytes::from(vec![0x60, 0x03, 0x60, 0x00, 0x60, 0x00, 0xAA, 0x00]);
+        let alloc = [(account_of(&secret), U256::MAX, approve, 0)];
+        let sidecar =
+            BlobsBundle::create_from_blobs(&vec![[0; BYTES_PER_BLOB]], Some(1)).expect("a sidecar");
+        let computed = H256::repeat_byte(0xa1);
+        for with_blobs in [false, true] {
+            for requested in [true, false] {
+                let what = format!("with blobs: {with_blobs}, requested: {requested}");
+                let (state, _outbound) = hegota_session_with(68, 0, 0, &alloc).await;
+                let delivered = if with_blobs {
+                    let tx = signed_frame_tx(&secret, |tx| {
+                        tx.blob_versioned_hashes =
+                            vec![kzg_commitment_to_versioned_hash(&sidecar.commitments[0])];
+                    });
+                    P2PTransaction::with_blobs_bundle(
+                        Transaction::FrameTransaction(tx),
+                        sidecar.clone(),
+                    )
+                    .expect("a blob-carrying frame transaction wraps")
+                } else {
+                    P2PTransaction::FrameTransaction(signed_frame_tx(&secret, |_| {}))
+                };
+                let own = delivered.try_payload_hash().unwrap();
+                let checked = requested.then(|| CheckedAnswer {
+                    payload_hashes: vec![computed],
+                    reservation: reserve_answer(
+                        &state.tx_admission_limiter,
+                        std::slice::from_ref(&delivered),
+                    )
+                    .expect("room"),
+                });
+                let outcome = handle_pooled_transactions_bounded(
+                    vec![delivered],
+                    &state.node,
+                    &state.blockchain,
+                    false,
+                    checked,
+                    &state.tx_admission_limiter,
+                    &state.connection_closed,
+                )
+                .await
+                .expect(&what);
+                assert!(outcome.overloaded.is_empty(), "{what}");
+                assert!(outcome.aborted.is_none(), "{what}");
+                let mempool = &state.blockchain.mempool;
+                assert_eq!(mempool.status().unwrap(), 1, "{what}");
+                assert_eq!(
+                    mempool.contains_p2p_tx(computed).unwrap(),
+                    requested,
+                    "{what}"
+                );
+                assert_eq!(mempool.contains_p2p_tx(own).unwrap(), !requested, "{what}");
+            }
         }
     }
 

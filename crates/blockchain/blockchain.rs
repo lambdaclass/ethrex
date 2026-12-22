@@ -11228,7 +11228,21 @@ impl Blockchain {
         transaction: Transaction,
         blobs_bundle: BlobsBundle,
     ) -> Result<H256, MempoolError> {
-        self.add_blob_transaction_to_pool_inner(transaction, blobs_bundle, true)
+        self.add_blob_transaction_to_pool_with_payload_hash(transaction, None, blobs_bundle)
+            .await
+    }
+
+    /// [`Self::add_blob_transaction_to_pool`] for a transaction whose payload hash the
+    /// caller may have computed already: it is then pooled under `payload_hash`, which is
+    /// not computed again (see [`MempoolTransaction::with_payload_hash`]).
+    #[cfg(feature = "c-kzg")]
+    pub async fn add_blob_transaction_to_pool_with_payload_hash(
+        &self,
+        transaction: Transaction,
+        payload_hash: Option<H256>,
+        blobs_bundle: BlobsBundle,
+    ) -> Result<H256, MempoolError> {
+        self.add_blob_transaction_to_pool_inner(transaction, payload_hash, blobs_bundle, true)
             .await
     }
 
@@ -11243,7 +11257,7 @@ impl Blockchain {
         blobs_bundle: BlobsBundle,
     ) -> Result<H256, MempoolError> {
         let broadcast = !self.options.private_mempool;
-        self.add_blob_transaction_to_pool_inner(transaction, blobs_bundle, broadcast)
+        self.add_blob_transaction_to_pool_inner(transaction, None, blobs_bundle, broadcast)
             .await
     }
 
@@ -11253,6 +11267,7 @@ impl Blockchain {
     async fn add_blob_transaction_to_pool_inner(
         &self,
         transaction: Transaction,
+        payload_hash: Option<H256>,
         blobs_bundle: BlobsBundle,
         broadcast: bool,
     ) -> Result<H256, MempoolError> {
@@ -11352,10 +11367,7 @@ impl Blockchain {
             };
 
         let signer_promotion = transaction.prepare_global_signer_cache_promotion(&NativeCrypto);
-        // Validation refuses a frame transaction without tree hashes before it is pooled;
-        // one never reaches the pool without the payload hash it is tracked by.
-        let mempool_tx = MempoolTransaction::new(transaction, sender)
-            .map_err(|error| MempoolError::InvalidFrameTransaction(error.to_string()))?;
+        let mempool_tx = mempool_transaction(transaction, sender, payload_hash)?;
         if broadcast {
             self.mempool.add_blob_transaction(
                 hash,
@@ -11443,7 +11455,18 @@ impl Blockchain {
         &self,
         transaction: Transaction,
     ) -> Result<H256, MempoolError> {
-        self.add_transaction_to_pool_inner_sync(transaction, true)
+        self.add_transaction_to_pool_sync_with_payload_hash(transaction, None)
+    }
+
+    /// [`Self::add_transaction_to_pool_sync`] for a transaction whose payload hash the
+    /// caller may have computed already: it is then pooled under `payload_hash`, which is
+    /// not computed again (see [`MempoolTransaction::with_payload_hash`]).
+    pub fn add_transaction_to_pool_sync_with_payload_hash(
+        &self,
+        transaction: Transaction,
+        payload_hash: Option<H256>,
+    ) -> Result<H256, MempoolError> {
+        self.add_transaction_to_pool_with(transaction, payload_hash, true, &|| {})
     }
 
     /// Equivalent of `add_transaction_to_pool` for transactions submitted via
@@ -11502,17 +11525,13 @@ impl Blockchain {
     fn insert_validated_regular_tx(
         &self,
         hash: H256,
-        sender: Address,
-        transaction: Transaction,
+        mempool_tx: MempoolTransaction,
         broadcast: bool,
         frame_dependencies: Option<Vec<StorageDependency>>,
         sender_admission: Option<SenderAdmission>,
     ) -> Result<H256, MempoolError> {
-        let signer_promotion = transaction.prepare_global_signer_cache_promotion(&NativeCrypto);
-        // Validation refuses a frame transaction without tree hashes before it is pooled;
-        // one never reaches the pool without the payload hash it is tracked by.
-        let mempool_tx = MempoolTransaction::new(transaction, sender)
-            .map_err(|error| MempoolError::InvalidFrameTransaction(error.to_string()))?;
+        let sender = mempool_tx.sender();
+        let signer_promotion = mempool_tx.prepare_global_signer_cache_promotion(&NativeCrypto);
         if broadcast {
             self.mempool.add_transaction(
                 hash,
@@ -11560,20 +11579,11 @@ impl Blockchain {
 
         self.insert_validated_regular_tx(
             hash,
-            sender,
-            transaction,
+            mempool_transaction(transaction, sender, None)?,
             broadcast,
             frame_dependencies,
             sender_admission,
         )
-    }
-
-    fn add_transaction_to_pool_inner_sync(
-        &self,
-        transaction: Transaction,
-        broadcast: bool,
-    ) -> Result<H256, MempoolError> {
-        self.add_transaction_to_pool_with(transaction, broadcast, &|| {})
     }
 
     /// [`Self::add_transaction_to_pool_sync`], running `after_validation` after each
@@ -11585,12 +11595,13 @@ impl Blockchain {
         transaction: Transaction,
         after_validation: &dyn Fn(),
     ) -> Result<H256, MempoolError> {
-        self.add_transaction_to_pool_with(transaction, true, after_validation)
+        self.add_transaction_to_pool_with(transaction, None, true, after_validation)
     }
 
     fn add_transaction_to_pool_with(
         &self,
         transaction: Transaction,
+        payload_hash: Option<H256>,
         broadcast: bool,
         after_validation: &dyn Fn(),
     ) -> Result<H256, MempoolError> {
@@ -11603,8 +11614,7 @@ impl Blockchain {
 
         self.insert_validated_regular_tx(
             hash,
-            sender,
-            transaction,
+            mempool_transaction(transaction, sender, payload_hash)?,
             broadcast,
             frame_dependencies,
             sender_admission,
@@ -17983,6 +17993,26 @@ fn admission_hash(transaction: &Transaction) -> Result<H256, MempoolError> {
     transaction
         .try_hash(&NativeCrypto)
         .map_err(|err| MempoolError::InvalidFrameTransaction(err.to_string()))
+}
+
+/// `transaction` of `sender` as the pool holds it, tracked by `payload_hash`, or by the
+/// payload hash computed here when the caller has none. Validation refuses a frame
+/// transaction without tree hashes before it is pooled; one never reaches the pool without
+/// the payload hash it is tracked by.
+fn mempool_transaction(
+    transaction: Transaction,
+    sender: Address,
+    payload_hash: Option<H256>,
+) -> Result<MempoolTransaction, MempoolError> {
+    match payload_hash {
+        Some(payload_hash) => Ok(MempoolTransaction::with_payload_hash(
+            transaction,
+            sender,
+            payload_hash,
+        )),
+        None => MempoolTransaction::new(transaction, sender)
+            .map_err(|error| MempoolError::InvalidFrameTransaction(error.to_string())),
+    }
 }
 
 /// EIP-8141 fork gating, the first admission check of a frame transaction: before
