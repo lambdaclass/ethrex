@@ -1456,6 +1456,45 @@ mod override_parse_tests {
         })
     }
 
+    /// A call object naming its calldata twice under one name is refused rather than called
+    /// with the last of the two. Named once, by either name or by both alike, it is accepted.
+    #[test]
+    fn a_call_naming_its_input_or_data_twice_is_refused() {
+        let parse = |fields: &str| {
+            let request: crate::utils::RpcRequest = serde_json::from_str(&format!(
+                r#"{{"jsonrpc": "2.0", "id": 1, "method": "eth_call", "params": [
+                    {{"to": "0x000000000000000000000000000000000000cafe", {fields}}}, "latest"]}}"#
+            ))
+            .unwrap();
+            CallRequest::parse(&request.params).map(|request| request.transaction.input)
+        };
+        for (field, fields) in [
+            ("input", r#""input": "0x01", "input": "0x02""#),
+            ("input", r#""input": "0x01", "input": "0x01""#),
+            (
+                "input",
+                r#""input": "0x01", "data": "0x01", "input": "0x01""#,
+            ),
+            ("data", r#""data": "0x01", "data": "0x02""#),
+            ("data", r#""data": "0x01", "data": "0x01""#),
+            ("data", r#""data": "0x01", "input": "0x01", "data": "0x02""#),
+        ] {
+            let error = parse(fields).expect_err(fields).to_string();
+            assert!(
+                error.contains(&format!("duplicate field `{field}`")),
+                "{fields}: {error}"
+            );
+        }
+        for fields in [
+            r#""input": "0x01""#,
+            r#""data": "0x01""#,
+            r#""input": "0x01", "data": "0x01""#,
+        ] {
+            assert_eq!(parse(fields).unwrap().as_ref(), [0x01], "{fields}");
+        }
+        assert!(parse(r#""input": "0x01", "data": "0x02""#).is_err());
+    }
+
     #[test]
     fn call_request_accepts_state_override_3rd_param() {
         let params = Some(vec![

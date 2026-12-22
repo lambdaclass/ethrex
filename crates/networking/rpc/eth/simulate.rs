@@ -1319,6 +1319,13 @@ mod integration_tests {
             ("type", r#""type": "0x6", "type": "0x2""#),
             ("type", r#""type": "0x2", "type": "0x6""#),
             ("gas", r#""gas": "0x5208", "gas": "0x5209""#),
+            ("input", r#""input": "0x01", "input": "0x02""#),
+            (
+                "input",
+                r#""input": "0x01", "data": "0x01", "input": "0x01""#,
+            ),
+            ("data", r#""data": "0x01", "data": "0x02""#),
+            ("data", r#""data": "0x01", "input": "0x01", "data": "0x01""#),
             ("frames", r#""frames": [], "frames": null"#),
         ] {
             let duplicate = format!("duplicate field `{field}`");
@@ -1332,8 +1339,18 @@ mod integration_tests {
                 assert!(error.contains(&duplicate), "{error}");
             }
         }
-        let (refused, call) = refusal(r#""type": "0x2", "gas": "0x5208""#);
-        assert!(refused.is_none() && call.is_ok(), "each field named once");
+        for fields in [
+            r#""type": "0x2", "gas": "0x5208""#,
+            r#""input": "0x01""#,
+            r#""data": "0x01""#,
+            r#""input": "0x01", "data": "0x01""#,
+        ] {
+            let (refused, call) = refusal(fields);
+            assert!(
+                refused.is_none() && call.is_ok(),
+                "{fields}: each field named once"
+            );
+        }
     }
 
     #[tokio::test]

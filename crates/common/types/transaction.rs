@@ -6159,16 +6159,48 @@ mod serde_impl {
         Ok(TxType::from_u8(tx_num).unwrap_or_default())
     }
 
-    /// Custom deserialization function to parse either `data` or `input` fields, or both as long as they have the same value
+    /// Custom deserialization function to parse either `data` or `input` fields, or both as long as they have the same value.
+    /// Neither may be repeated: like every other field of a transaction, a second one is an error and never replaces the first.
     pub fn deserialize_input<'de, D>(deserializer: D) -> Result<Bytes, D::Error>
     where
         D: Deserializer<'de>,
     {
+        /// The `data` and `input` fields of an object, whatever its others.
+        struct InputFields;
+
+        impl<'de> serde::de::Visitor<'de> for InputFields {
+            type Value = (Option<Value>, Option<Value>);
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("the fields of a transaction")
+            }
+
+            fn visit_map<A>(self, mut fields: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let (mut data, mut input) = (None, None);
+                while let Some(name) = fields.next_key::<String>()? {
+                    let (field, name) = match name.as_str() {
+                        "data" => (&mut data, "data"),
+                        "input" => (&mut input, "input"),
+                        _ => {
+                            fields.next_value::<serde::de::IgnoredAny>()?;
+                            continue;
+                        }
+                    };
+                    if field.is_some() {
+                        return Err(serde::de::Error::duplicate_field(name));
+                    }
+                    *field = Some(fields.next_value()?);
+                }
+                Ok((data, input))
+            }
+        }
+
         // The input field can be named either input or data
         // In case we have both fields both should be named the same
-        let variables = HashMap::<String, Value>::deserialize(deserializer)?;
-        let data = variables.get("data");
-        let input = variables.get("input");
+        let (data, input) = deserializer.deserialize_map(InputFields)?;
         let value = match (data, input) {
             // This replaces `default` attribute for this custom implementation
             (None, None) => return Ok(Bytes::new()),
@@ -7139,6 +7171,39 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    /// Neither `data` nor `input` may be named twice, whether the two agree or not: the
+    /// second is an error, as another field's is, and never replaces the first.
+    #[test]
+    fn deserialize_generic_transaction_refuses_a_repeated_data_or_input_field() {
+        let parse = |fields: &str| {
+            serde_json::from_str::<GenericTransaction>(&format!(
+                r#"{{"to":"0x6177843db3138ae69679A54b95cf345ED759450d","unknown":[1],{fields}}}"#
+            ))
+            .map(|tx| tx.input)
+        };
+        for name in ["data", "input"] {
+            for second in ["0x01", "0x02"] {
+                let error = parse(&format!(r#""{name}":"0x01","{name}":"{second}""#))
+                    .unwrap_err()
+                    .to_string();
+                assert!(
+                    error.contains(&format!("duplicate field `{name}`")),
+                    "{error}"
+                );
+            }
+            assert_eq!(
+                parse(&format!(r#""{name}":"0x01""#)).unwrap().as_ref(),
+                [0x01]
+            );
+            // A value that is no hex string is an error under either name.
+            for value in ["null", "1", r#""zz""#] {
+                assert!(parse(&format!(r#""{name}":{value}"#)).is_err(), "{value}");
+            }
+        }
+        assert!(parse(r#""data":"0x01","input":"0x02""#).is_err());
+        assert!(parse(r#""value":"0x1""#).unwrap().is_empty());
     }
 
     #[test]
