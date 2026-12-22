@@ -188,34 +188,21 @@ impl Tests {
         fork: &Fork,
         raw_post: &RawPostValue,
     ) -> Result<TestCase, RunnerError> {
-        let data_index: usize = (*raw_post
-            .indexes
-            .get("data")
-            .ok_or(RunnerError::FailedToGetIndexValue("value".to_string()))?)
-        .try_into()
-        .unwrap();
-        let value_index: usize = (*raw_post
-            .indexes
-            .get("value")
-            .ok_or(RunnerError::FailedToGetIndexValue("value".to_string()))?)
-        .try_into()
-        .unwrap();
-        let gas_index: usize = (*raw_post
-            .indexes
-            .get("gas")
-            .ok_or(RunnerError::FailedToGetIndexValue("value".to_string()))?)
-        .try_into()
-        .unwrap();
-        let access_list_raw = raw_tx.access_lists.clone().unwrap_or_default();
-        let mut access_list = Vec::new();
-        if !access_list_raw.is_empty() {
-            access_list = access_list_raw[data_index].clone();
-        }
+        let (data_index, data) = indexed_entry(raw_post, "data", "data", &raw_tx.data)?;
+        let (value_index, value) = indexed_entry(raw_post, "value", "value", &raw_tx.value)?;
+        let (gas_index, gas) = indexed_entry(raw_post, "gas", "gasLimit", &raw_tx.gas_limit)?;
+        // A transaction with access lists has one for each of its `data`.
+        let access_list = match raw_tx.access_lists.as_deref() {
+            None | Some([]) => Vec::new(),
+            Some(lists) => indexed_entry(raw_post, "data", "accessLists", lists)?
+                .1
+                .clone(),
+        };
         let test_case = TestCase {
             vector: (data_index, value_index, gas_index),
-            data: raw_tx.data[data_index].clone(),
-            value: raw_tx.value[value_index],
-            gas: raw_tx.gas_limit[gas_index],
+            data: data.clone(),
+            value: *value,
+            gas: *gas,
             tx_bytes: raw_post.txbytes.clone(),
             gas_price: raw_tx.gas_price,
             nonce: raw_tx.nonce,
@@ -253,6 +240,30 @@ impl Tests {
         };
         Ok(test_case)
     }
+}
+
+/// The entry of `entries`, the `transaction.<field>` list of a fixture, that the
+/// `indexes.<index>` of a `post` case picks, and its position. An index that is missing or
+/// past the end of the list is the fixture's error.
+fn indexed_entry<'a, T>(
+    raw_post: &RawPostValue,
+    index: &str,
+    field: &str,
+    entries: &'a [T],
+) -> Result<(usize, &'a T), RunnerError> {
+    let position = *raw_post
+        .indexes
+        .get(index)
+        .ok_or_else(|| RunnerError::FailedToGetIndexValue(index.to_string()))?;
+    usize::try_from(position)
+        .ok()
+        .and_then(|position| Some((position, entries.get(position)?)))
+        .ok_or_else(|| {
+            RunnerError::Custom(format!(
+                "indexes.{index} is {position}, but transaction.{field} has {} entries",
+                entries.len()
+            ))
+        })
 }
 
 /// This structure represents the general enviroment for a set of specific test cases. It includes all the
@@ -916,6 +927,58 @@ mod tests {
                 }}
             }}"#
         )
+    }
+
+    /// A `post` case that picks an entry its transaction does not have, or names none, makes
+    /// the fixture an error that says which, never a panic.
+    #[test]
+    fn indexes_past_their_lists_are_errors_of_the_fixture() {
+        let parse = |edit: &dyn Fn(&mut Value)| {
+            let mut json: Value = serde_json::from_str(&fixture_json(false)).unwrap();
+            edit(&mut json["blockhash_divergence"]);
+            serde_json::from_value::<Tests>(json)
+        };
+        let set = |index: &'static str, position: Value| {
+            move |test: &mut Value| test["post"]["Prague"][0]["indexes"][index] = position.clone()
+        };
+        for (index, field) in [("data", "data"), ("value", "value"), ("gas", "gasLimit")] {
+            assert!(parse(&set(index, 0.into())).is_ok());
+            for position in [1, u64::MAX] {
+                let error = parse(&set(index, position.into())).expect_err("out of range");
+                let reason =
+                    format!("indexes.{index} is {position}, but transaction.{field} has 1 entries");
+                assert!(error.to_string().contains(&reason), "{error}");
+            }
+            let missing = |test: &mut Value| {
+                let indexes = &mut test["post"]["Prague"][0]["indexes"];
+                indexes.as_object_mut().unwrap().remove(index);
+            };
+            let error = parse(&missing).expect_err("no index");
+            let reason = format!("FailedToGetIndexValue(\"{index}\")");
+            assert!(error.to_string().contains(&reason), "{error}");
+        }
+
+        // Fewer access lists than `data`: the second one has none. No access list at all is a
+        // transaction without any.
+        let with_access_lists = |lists: Value, position: u64| {
+            move |test: &mut Value| {
+                test["transaction"]["data"] = serde_json::json!(["0x", "0x01"]);
+                test["transaction"]["accessLists"] = lists.clone();
+                test["post"]["Prague"][0]["indexes"]["data"] = position.into();
+            }
+        };
+        let list = serde_json::json!([[{"address": Address::zero(), "storageKeys": []}]]);
+        let test = parse(&with_access_lists(list.clone(), 0)).unwrap();
+        assert_eq!(test.0[0].test_cases[0].access_list.len(), 1);
+        let error = parse(&with_access_lists(list, 1)).expect_err("out of range");
+        assert!(
+            error
+                .to_string()
+                .contains("indexes.data is 1, but transaction.accessLists has 1 entries"),
+            "{error}"
+        );
+        let test = parse(&with_access_lists(serde_json::json!([]), 1)).unwrap();
+        assert!(test.0[0].test_cases[0].access_list.is_empty());
     }
 
     #[test]
