@@ -215,6 +215,12 @@ pub async fn run_test(test: &Test, test_case: &TestCase) -> Result<(), RunnerErr
         }
     };
 
+    // A frame transaction with a fee of 2**128 or more has no tree hash, so no transactions
+    // root can commit to it: there is no block to import, as when it does not decode.
+    if expected_exceptions.is_some() && tx.check_hashable().is_err() {
+        return Ok(());
+    }
+
     // 2. Set up Block Body and Block Header
 
     let transactions = vec![tx.clone()];
@@ -327,7 +333,7 @@ pub async fn run_test(test: &Test, test_case: &TestCase) -> Result<(), RunnerErr
 mod tests {
     use super::*;
     use crate::modules::{
-        test_fixtures::{SENDER, frame_fixture, frame_tx, run_alone, txbytes},
+        test_fixtures::{SENDER, STORER, frame_fixture, frame_tx, run_alone, txbytes},
         types::{Env, TransactionExpectedException},
     };
     use ethrex_common::Address;
@@ -338,6 +344,7 @@ mod tests {
     };
     use ethrex_l2_rpc::signer::{LocalSigner, Signable, Signer};
     use ethrex_levm::errors::{TxResult, TxValidationError, VMError};
+    use ethrex_rlp::structs::Encoder;
     use ethrex_vm::{EvmError, system_contracts::WITHDRAWAL_REQUEST_PREDEPLOY_ADDRESS};
     use secp256k1::SecretKey;
 
@@ -558,27 +565,38 @@ mod tests {
         run(&expecting(unpayable.clone(), InsufficientMaxFeePerGas))
             .await
             .unwrap();
-        run(&expecting(unpayable.clone(), Other)).await.unwrap();
 
-        // Refused for another reason than the one expected.
-        let error = run(&expecting(unpayable.clone(), NonceIsMax))
-            .await
-            .expect_err("another exception");
-        assert!(
-            matches!(
-                &error,
-                RunnerError::UnexpectedOutcome {
-                    got: Some(VMError::TxValidation(got)),
-                    ..
-                } if matches!(**got, TxValidationError::InsufficientMaxFeePerGas)
-            ),
-            "{error:?}"
-        );
+        // Refused for another reason than the one expected, or than one the runner has no
+        // error for.
+        for unrelated in [
+            NonceIsMax,
+            Type6InvalidFrameFormat,
+            Type6InvalidFrameExecution,
+            Type6FieldWidthExceeded,
+            GasPriceOverflow,
+            PriorityOverflow,
+            Unsupported("TransactionException.NOT_A_LISTED_EXCEPTION".to_string()),
+        ] {
+            let error = run(&expecting(unpayable.clone(), unrelated.clone()))
+                .await
+                .expect_err("another exception");
+            assert!(
+                matches!(
+                    &error,
+                    RunnerError::UnexpectedOutcome {
+                        got: Some(VMError::TxValidation(got)),
+                        expected,
+                    } if matches!(**got, TxValidationError::InsufficientMaxFeePerGas)
+                        && *expected == [unrelated.clone()]
+                ),
+                "{unrelated:?}: {error:?}"
+            );
+        }
         // Refused when no exception is expected.
         let error = run(&unpayable).await.expect_err("an unexpected exception");
         assert!(matches!(error, RunnerError::VMError(_)), "{error:?}");
         // Not refused at all.
-        let error = run(&expecting(passing_fixture().await, Other))
+        let error = run(&expecting(passing_fixture().await, Type6InvalidFrameFormat))
             .await
             .expect_err("no exception");
         assert!(
@@ -599,6 +617,89 @@ mod tests {
             ),
             "{error:?}"
         );
+    }
+
+    /// The exceptions of a frame transaction, and the fee overflows, are those that refuse it,
+    /// alone and in the block, whether it decodes or not: a static rule it breaks, a VERIFY
+    /// frame that approves nothing, and a fee of 2**128, which decodes, or of 2**256, which
+    /// does not.
+    #[tokio::test]
+    async fn a_frame_transaction_is_refused_for_the_exception_that_names_its_fault() {
+        use TransactionExpectedException::*;
+        let valid = passing_fixture().await;
+        let encoded = |shape: fn(&mut FrameTransaction)| {
+            let mut tx = frame_tx();
+            shape(&mut tx);
+            txbytes(tx)
+        };
+        // With a priority fee of 33 bytes, which no `FrameTransaction` holds.
+        let too_wide = {
+            let tx = frame_tx();
+            let mut fees = Vec::new();
+            Encoder::new(&mut fees)
+                .encode_field(&tx.max_fee)
+                .encode_field(&Bytes::from_static(&[1; 33]))
+                .finish();
+            let mut bytes = vec![TxType::Frame as u8];
+            Encoder::new(&mut bytes)
+                .encode_field(&tx.chain_id)
+                .encode_field(&tx.nonce_keys)
+                .encode_field(&tx.nonce)
+                .encode_field(&tx.sender)
+                .encode_field(&tx.frames)
+                .encode_raw(&fees)
+                .encode_field(&tx.blob_versioned_hashes)
+                .finish();
+            Bytes::from(bytes)
+        };
+        let cases: [(Bytes, &[TransactionExpectedException]); 5] = [
+            (
+                encoded(|tx| tx.frames[0].flags |= 0x80),
+                &[Type6InvalidFrameFormat],
+            ),
+            (
+                encoded(|tx| tx.frames[0].target = STORER),
+                &[Type6InvalidFrameFormat],
+            ),
+            (
+                encoded(|tx| {
+                    tx.frames[0].flags = 0;
+                    tx.frames[0].target = STORER;
+                }),
+                &[Type6InvalidFrameExecution],
+            ),
+            (
+                encoded(|tx| tx.max_fee = U256::from(u128::MAX) + 1),
+                &[Type6InvalidFrameFormat, GasPriceOverflow],
+            ),
+            (too_wide, &[PriorityOverflow, Type6FieldWidthExceeded]),
+        ];
+        for (bytes, faults) in cases {
+            for exception in [
+                Type6InvalidFrameFormat,
+                Type6InvalidFrameExecution,
+                Type6FieldWidthExceeded,
+                GasPriceOverflow,
+                PriorityOverflow,
+                InsufficientMaxFeePerGas,
+            ] {
+                let mut test = expecting(valid.clone(), exception.clone());
+                test.test_cases[0].tx_bytes = bytes.clone();
+                let result = run(&test).await;
+                if faults.contains(&exception) {
+                    assert!(result.is_ok(), "{exception:?} of {faults:?}: {result:?}");
+                } else {
+                    assert!(
+                        matches!(
+                            result,
+                            Err(RunnerError::UnexpectedOutcome { .. }
+                                | RunnerError::TxBytesWithoutFault { .. })
+                        ),
+                        "{exception:?} against {faults:?}: {result:?}"
+                    );
+                }
+            }
+        }
     }
 
     /// Only what block validation finds of the transaction itself counts as refusing it.
@@ -671,13 +772,16 @@ mod tests {
             run(&expecting(undecodable.clone(), RlpInvalidValue))
                 .await
                 .unwrap();
-            let error = run(&expecting(undecodable.clone(), NonceIsMax))
-                .await
-                .expect_err("another exception");
-            assert!(
-                matches!(error, RunnerError::TxBytesWithoutFault { .. }),
-                "{error:?}"
-            );
+            // It has no signature to be invalid.
+            for unrelated in [NonceIsMax, InvalidSignatureVrs] {
+                let error = run(&expecting(undecodable.clone(), unrelated))
+                    .await
+                    .expect_err("another exception");
+                assert!(
+                    matches!(error, RunnerError::TxBytesWithoutFault { .. }),
+                    "{error:?}"
+                );
+            }
             let error = run(&undecodable).await.expect_err("nothing to run");
             assert!(
                 matches!(&error, RunnerError::Custom(reason) if reason.contains("txbytes")),

@@ -157,6 +157,28 @@ pub(crate) fn exception_matches_expected(
         return false;
     };
     expected_exceptions.iter().any(|exception| {
+        // What some errors hold tells apart the exceptions they stand for.
+        match (exception, returned_error.as_ref()) {
+            (
+                TransactionExpectedException::NonceMismatchTooLow,
+                TxValidationError::NonceMismatch { expected, actual },
+            ) => return actual < expected,
+            (
+                TransactionExpectedException::NonceMismatchTooHigh,
+                TxValidationError::NonceMismatch { expected, actual },
+            ) => return actual > expected,
+            // A frame transaction's fee of 2**128 or more, which decodes when it is below
+            // 2**256, breaks a static rule that names it.
+            (
+                TransactionExpectedException::GasPriceOverflow,
+                TxValidationError::InvalidFrameTransactionFormat(reason),
+            ) => return reason.starts_with("max_fee "),
+            (
+                TransactionExpectedException::PriorityOverflow,
+                TxValidationError::InvalidFrameTransactionFormat(reason),
+            ) => return reason.starts_with("max_priority_fee_per_gas "),
+            _ => {}
+        }
         matches!(
             (exception, returned_error.as_ref()),
             (
@@ -226,8 +248,26 @@ pub(crate) fn exception_matches_expected(
                 TransactionExpectedException::Type4TxContractCreation,
                 TxValidationError::Type4TxContractCreation
             ) | (
-                TransactionExpectedException::Other,
-                _ //TODO: Decide whether to support more specific errors, I think this is enough.
+                TransactionExpectedException::Type4TxPreFork,
+                TxValidationError::Type4TxPreFork
+            ) | (
+                TransactionExpectedException::Type4EmptyAuthorizationList,
+                TxValidationError::Type4TxAuthorizationListIsEmpty
+            ) | (
+                TransactionExpectedException::TxMaxGasLimitExceeded,
+                TxValidationError::TxMaxGasLimitExceeded {
+                    tx_hash: _,
+                    tx_gas_limit: _
+                }
+            ) | (
+                // EIP-8141 invalidates a frame transaction during execution when no VERIFY
+                // frame approves it or a proof frame's claim does not hold.
+                TransactionExpectedException::Type6InvalidFrameExecution,
+                TxValidationError::InvalidFrameTransaction | TxValidationError::InvalidFrameProof
+            ) | (
+                // A static frame rule the transaction breaks, which the error names.
+                TransactionExpectedException::Type6InvalidFrameFormat,
+                TxValidationError::InvalidFrameTransactionFormat(_)
             )
         )
     })
@@ -348,5 +388,101 @@ fn verify_matching_accounts(
         Some(account_mismatch)
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use TransactionExpectedException::*;
+    use ethrex_common::types::FrameTransaction;
+
+    /// An expected exception is the error that stands for it and no other, and one this runner
+    /// has no error for is none.
+    #[test]
+    fn an_exception_matches_only_the_errors_that_stand_for_it() {
+        let nonce = |expected, actual| TxValidationError::NonceMismatch { expected, actual };
+        let oversized_fee = |tx: FrameTransaction| {
+            TxValidationError::InvalidFrameTransactionFormat(
+                tx.validate_static_constraints()
+                    .expect_err("a fee of 2**128"),
+            )
+        };
+        let bound = U256::from(u128::MAX) + 1;
+        let max_fee = oversized_fee(FrameTransaction {
+            max_fee: bound,
+            ..Default::default()
+        });
+        let priority_fee = oversized_fee(FrameTransaction {
+            max_priority_fee_per_gas: bound,
+            ..Default::default()
+        });
+        let format = TxValidationError::InvalidFrameTransactionFormat("nonce_keys".to_string());
+        let cases: [(TxValidationError, &[TransactionExpectedException]); 13] = [
+            (nonce(5, 4), &[NonceMismatchTooLow]),
+            (nonce(5, 6), &[NonceMismatchTooHigh]),
+            (TxValidationError::Type4TxPreFork, &[Type4TxPreFork]),
+            (
+                TxValidationError::Type4TxAuthorizationListIsEmpty,
+                &[Type4EmptyAuthorizationList],
+            ),
+            (
+                TxValidationError::TxMaxGasLimitExceeded {
+                    tx_hash: H256::zero(),
+                    tx_gas_limit: 1,
+                },
+                &[TxMaxGasLimitExceeded],
+            ),
+            (
+                TxValidationError::InvalidFrameTransaction,
+                &[Type6InvalidFrameExecution],
+            ),
+            (
+                TxValidationError::InvalidFrameProof,
+                &[Type6InvalidFrameExecution],
+            ),
+            (format, &[Type6InvalidFrameFormat]),
+            (max_fee, &[Type6InvalidFrameFormat, GasPriceOverflow]),
+            (priority_fee, &[Type6InvalidFrameFormat, PriorityOverflow]),
+            (
+                TxValidationError::InsufficientMaxFeePerGas,
+                &[InsufficientMaxFeePerGas],
+            ),
+            (
+                TxValidationError::InsufficientAccountFunds,
+                &[InsufficientAccountFunds],
+            ),
+            (TxValidationError::FrameTxPreFork, &[]),
+        ];
+        for (error, matched) in cases {
+            for exception in [
+                NonceMismatchTooLow,
+                NonceMismatchTooHigh,
+                Type4TxPreFork,
+                Type4EmptyAuthorizationList,
+                TxMaxGasLimitExceeded,
+                Type6InvalidFrameExecution,
+                Type6InvalidFrameFormat,
+                Type6FieldWidthExceeded,
+                GasPriceOverflow,
+                PriorityOverflow,
+                InsufficientMaxFeePerGas,
+                InsufficientAccountFunds,
+                RlpInvalidValue,
+                InvalidSignatureVrs,
+                Unsupported("TransactionException.NOT_A_LISTED_EXCEPTION".to_string()),
+            ] {
+                assert_eq!(
+                    exception_matches_expected(vec![exception.clone()], error.clone().into()),
+                    matched.contains(&exception),
+                    "{exception:?} against {error:?}"
+                );
+            }
+        }
+        // Any of several does.
+        assert!(exception_matches_expected(
+            vec![Unsupported("unknown".to_string()), NonceIsMax],
+            TxValidationError::NonceIsMax.into()
+        ));
     }
 }

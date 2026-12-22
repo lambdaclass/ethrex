@@ -181,8 +181,9 @@ pub(crate) fn is_frame_tx(test_case: &TestCase) -> bool {
 }
 
 /// Validates a transaction whose invalidity lives only in the signed `post[].txbytes`, which
-/// `decoded` is the [`decode_txbytes`] of: a bad signature (`INVALID_SIGNATURE_VRS`) or a wrong
-/// chain id (`INVALID_CHAINID`). `Transaction::sender` enforces the EIP-2 low-s rule and r/s
+/// `decoded` is the [`decode_txbytes`] of: a bad signature (`INVALID_SIGNATURE_VRS`), a wrong
+/// chain id (`INVALID_CHAINID`), or bytes that encode no transaction (see
+/// [`decode_error_is_expected`]). `Transaction::sender` enforces the EIP-2 low-s rule and r/s
 /// range checks, and `chain_id()` is compared against the network id (1). A detected fault that
 /// matches the fixture's expected exception is a pass.
 pub(crate) fn validate_from_txbytes(
@@ -195,23 +196,17 @@ pub(crate) fn validate_from_txbytes(
         .clone()
         .unwrap_or_default();
 
-    // Without signed bytes there is no fault in them.
-    let undecodable = matches!(decoded, Some(Err(_)));
-    let (signature_bad, chain_id_bad) = match decoded {
-        Some(Ok(tx)) => (
-            tx.sender(&NativeCrypto).is_err(),
-            tx.chain_id()
+    let passed = expected.iter().any(|exception| match decoded {
+        // No signed bytes, so no fault in them.
+        None => false,
+        Some(Err(error)) => decode_error_is_expected(exception, error, is_frame_tx(test_case)),
+        Some(Ok(tx)) => match exception {
+            TransactionExpectedException::InvalidSignatureVrs => tx.sender(&NativeCrypto).is_err(),
+            TransactionExpectedException::InvalidChainId => tx
+                .chain_id()
                 .is_some_and(|chain_id| chain_id != U256::one()),
-        ),
-        _ => (undecodable, false),
-    };
-
-    let passed = expected.iter().any(|e| match e {
-        TransactionExpectedException::InvalidSignatureVrs => signature_bad,
-        TransactionExpectedException::InvalidChainId => chain_id_bad,
-        TransactionExpectedException::RlpInvalidValue => undecodable,
-        TransactionExpectedException::Other => signature_bad || chain_id_bad,
-        _ => false,
+            _ => false,
+        },
     });
 
     PostCheckResult {
@@ -220,6 +215,61 @@ pub(crate) fn validate_from_txbytes(
         passed,
         exception_diff: (!passed).then_some((expected, None)),
         ..Default::default()
+    }
+}
+
+/// Whether `error`, which a test case's `txbytes` fail to decode with, is the `exception` its
+/// fixture expects. `is_frame` tells whether they are a frame transaction's.
+///
+/// Any such failure is an invalid RLP value. Otherwise the field the decoder rejected, which it
+/// names (`Error decoding field '<name>' of type ...`), tells the exceptions apart. A signature
+/// is at fault only when it is that field: a frame transaction has none, so failing to decode
+/// is never an invalid signature of it.
+fn decode_error_is_expected(
+    exception: &TransactionExpectedException,
+    error: &RLPDecodeError,
+    is_frame: bool,
+) -> bool {
+    if *exception == TransactionExpectedException::RlpInvalidValue {
+        return true;
+    }
+    let RLPDecodeError::Custom(message) = error else {
+        return false;
+    };
+    let rejected = |fields: &[&str]| {
+        fields
+            .iter()
+            .any(|field| message.starts_with(&format!("Error decoding field '{field}' ")))
+    };
+    match exception {
+        TransactionExpectedException::InvalidSignatureVrs => rejected(&[
+            "signature_y_parity",
+            "signature_r",
+            "signature_s",
+            "v",
+            "r",
+            "s",
+        ]),
+        TransactionExpectedException::GasPriceOverflow => {
+            rejected(&["max_fee", "max_fee_per_gas", "gas_price"])
+        }
+        TransactionExpectedException::PriorityOverflow => rejected(&["max_priority_fee_per_gas"]),
+        TransactionExpectedException::Type6InvalidFrameFormat => {
+            is_frame && rejected(&["frames", "nonce_keys", "nonce"])
+        }
+        // A field wider than its type, whichever it is.
+        TransactionExpectedException::Type6FieldWidthExceeded => {
+            is_frame
+                && message.ends_with(&RLPDecodeError::InvalidLength.to_string())
+                && rejected(&[
+                    "frames",
+                    "nonce_keys",
+                    "nonce",
+                    "max_fee",
+                    "max_priority_fee_per_gas",
+                ])
+        }
+        _ => false,
     }
 }
 
@@ -441,6 +491,7 @@ mod tests {
     use super::*;
     use crate::modules::test_fixtures::{SENDER, frame_fixture, frame_tx, txbytes};
     use ethrex_common::{Address, Bytes, H256};
+    use ethrex_rlp::{encode::RLPEncode, structs::Encoder};
 
     /// A frame transaction and the environment it runs in are both those its `txbytes` encode,
     /// with a `secretKey` beside them, which could sign the fixture's fields, or without.
@@ -484,10 +535,11 @@ mod tests {
             let decoded = decode_txbytes(&case);
             assert!(matches!(decoded, Some(Err(_))), "{decoded:?}");
             assert!(needs_txbytes_validation(&case, decoded.as_ref()));
-            // It has the faults of bytes that hold no transaction, and no other.
+            // It has the fault of bytes that hold no transaction, and no other: it has no
+            // signature to be invalid.
             for (expected, passes) in [
                 (TransactionExpectedException::RlpInvalidValue, true),
-                (TransactionExpectedException::InvalidSignatureVrs, true),
+                (TransactionExpectedException::InvalidSignatureVrs, false),
                 (TransactionExpectedException::InvalidChainId, false),
                 (TransactionExpectedException::NonceIsMax, false),
             ] {
@@ -541,6 +593,177 @@ mod tests {
             TransactionExpectedException::RlpInvalidValue,
         ]);
         assert!(!validate_from_txbytes(&case, decoded.as_ref()).passed);
+    }
+
+    /// An RLP string of `len` bytes: past a field's width, it fails to decode as that field.
+    fn wide_integer(len: usize) -> Bytes {
+        vec![0xff; len].into()
+    }
+
+    /// The RLP list of one frame whose execution gas limit is `gas_limit`.
+    fn frames_with_gas_limit<G: RLPEncode>(gas_limit: G) -> Vec<u8> {
+        let mut frame = Vec::new();
+        Encoder::new(&mut frame)
+            .encode_field(&0u64) // mode
+            .encode_field(&0u64) // flags
+            .encode_field(&Address::zero()) // target
+            .encode_field(&(gas_limit, 0u64)) // limits
+            .encode_field(&U256::zero()) // value
+            .encode_field(&Bytes::new()) // data
+            .finish();
+        let mut frames = Vec::new();
+        Encoder::new(&mut frames).encode_raw(&frame).finish();
+        frames
+    }
+
+    /// The error a frame transaction with these RLP nonce keys, nonce, frames and fees fails
+    /// to decode with, if it does.
+    fn frame_decode_error(
+        nonce_keys: &[u8],
+        nonce: &[u8],
+        frames: &[u8],
+        fees: &[u8],
+    ) -> Option<RLPDecodeError> {
+        let mut payload = vec![TxType::Frame as u8];
+        Encoder::new(&mut payload)
+            .encode_field(&1u64) // chain_id
+            .encode_raw(nonce_keys)
+            .encode_raw(nonce)
+            .encode_field(&Address::zero()) // sender
+            .encode_raw(frames)
+            .encode_raw(fees)
+            .encode_field(&Vec::<H256>::new()) // blob_versioned_hashes
+            .finish();
+        Transaction::decode_canonical(&payload).err()
+    }
+
+    /// A frame transaction that does not decode for a field too wide for its type is the
+    /// exception that names the field, or the width, and no other.
+    #[test]
+    fn a_field_too_wide_to_decode_is_the_exception_that_names_it() {
+        use TransactionExpectedException::*;
+        let no_keys = Vec::<U256>::new().encode_to_vec();
+        let nonce = 0u64.encode_to_vec();
+        let frames = frames_with_gas_limit(0u64);
+        let fees = (U256::zero(), U256::zero()).encode_to_vec();
+        // The well-formed payload decodes, so each failure below comes from the field it widens.
+        assert_eq!(frame_decode_error(&no_keys, &nonce, &frames, &fees), None);
+
+        let wide_key = vec![wide_integer(33)].encode_to_vec();
+        let wide_nonce = wide_integer(9).encode_to_vec();
+        let wide_gas = frames_with_gas_limit(wide_integer(9));
+        let wide_max_fee = (wide_integer(33), U256::zero()).encode_to_vec();
+        let wide_priority_fee = (U256::zero(), wide_integer(33)).encode_to_vec();
+        for (error, named) in [
+            (
+                frame_decode_error(&wide_key, &nonce, &frames, &fees),
+                Type6InvalidFrameFormat,
+            ),
+            (
+                frame_decode_error(&no_keys, &wide_nonce, &frames, &fees),
+                Type6InvalidFrameFormat,
+            ),
+            (
+                frame_decode_error(&no_keys, &nonce, &wide_gas, &fees),
+                Type6InvalidFrameFormat,
+            ),
+            (
+                frame_decode_error(&no_keys, &nonce, &frames, &wide_max_fee),
+                GasPriceOverflow,
+            ),
+            (
+                frame_decode_error(&no_keys, &nonce, &frames, &wide_priority_fee),
+                PriorityOverflow,
+            ),
+        ] {
+            let error = error.expect("a field too wide");
+            for exception in [
+                Type6InvalidFrameFormat,
+                Type6InvalidFrameExecution,
+                GasPriceOverflow,
+                PriorityOverflow,
+                InvalidSignatureVrs,
+                InvalidChainId,
+                InsufficientMaxFeePerGas,
+                Unsupported("TransactionException.NOT_A_LISTED_EXCEPTION".to_string()),
+            ] {
+                assert_eq!(
+                    decode_error_is_expected(&exception, &error, true),
+                    exception == named,
+                    "{exception:?} against {error:?}"
+                );
+            }
+            for exception in [Type6FieldWidthExceeded, RlpInvalidValue] {
+                assert!(
+                    decode_error_is_expected(&exception, &error, true),
+                    "{exception:?} against {error:?}"
+                );
+            }
+        }
+
+        // A payload cut short is an invalid value, and too wide in no field.
+        for payload in [&[0x06][..], &[0x06, 0xc0]] {
+            let error = Transaction::decode_canonical(payload).expect_err("cut short");
+            assert!(decode_error_is_expected(&RlpInvalidValue, &error, true));
+            for exception in [
+                Type6InvalidFrameFormat,
+                Type6FieldWidthExceeded,
+                GasPriceOverflow,
+                PriorityOverflow,
+                InvalidSignatureVrs,
+            ] {
+                assert!(
+                    !decode_error_is_expected(&exception, &error, true),
+                    "{exception:?} against {error:?}"
+                );
+            }
+        }
+    }
+
+    /// Another type's transaction fails to decode as an invalid signature only for a
+    /// signature field, here an `r` of 33 bytes.
+    #[test]
+    fn only_an_undecodable_signature_is_an_invalid_one() {
+        let encoded = |chain_id: Bytes, r: Bytes| {
+            let mut payload = vec![TxType::EIP1559 as u8];
+            Encoder::new(&mut payload)
+                .encode_field(&chain_id)
+                .encode_field(&0u64) // nonce
+                .encode_field(&0u64) // max_priority_fee_per_gas
+                .encode_field(&0u64) // max_fee_per_gas
+                .encode_field(&0u64) // gas_limit
+                .encode_field(&Address::zero()) // to
+                .encode_field(&U256::zero()) // value
+                .encode_field(&Bytes::new()) // data
+                .encode_field(&Vec::<(Address, Vec<H256>)>::new()) // access_list
+                .encode_field(&0u64) // signature_y_parity
+                .encode_field(&r)
+                .encode_field(&U256::one()) // s
+                .finish();
+            Transaction::decode_canonical(&payload)
+        };
+        let one = Bytes::from_static(&[1]);
+        assert!(encoded(one.clone(), one.clone()).is_ok());
+        for (decoded, invalid_signature) in [
+            (encoded(one.clone(), wide_integer(33)), true),
+            (encoded(wide_integer(9), one), false),
+        ] {
+            let error = decoded.expect_err("undecodable");
+            for (exception, expected) in [
+                (
+                    TransactionExpectedException::InvalidSignatureVrs,
+                    invalid_signature,
+                ),
+                (TransactionExpectedException::RlpInvalidValue, true),
+                (TransactionExpectedException::Type6FieldWidthExceeded, false),
+            ] {
+                assert_eq!(
+                    decode_error_is_expected(&exception, &error, false),
+                    expected,
+                    "{exception:?} against {error:?}"
+                );
+            }
+        }
     }
 
     /// A fixture without the fees its transaction needs, or with one too wide for it, is in

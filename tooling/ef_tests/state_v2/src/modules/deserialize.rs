@@ -77,7 +77,42 @@ where
                     "TransactionException.INVALID_CHAINID" => {
                         TransactionExpectedException::InvalidChainId
                     }
-                    _other => TransactionExpectedException::Other, //TODO: Support exceptions that enter here.
+                    "TransactionException.GAS_LIMIT_EXCEEDS_MAXIMUM" => {
+                        TransactionExpectedException::TxMaxGasLimitExceeded
+                    }
+                    "TransactionException.NONCE_MISMATCH_TOO_LOW" => {
+                        TransactionExpectedException::NonceMismatchTooLow
+                    }
+                    "TransactionException.NONCE_MISMATCH_TOO_HIGH" => {
+                        TransactionExpectedException::NonceMismatchTooHigh
+                    }
+                    // More blobs than a block holds, which LEVM reports as it does more than
+                    // a transaction may carry.
+                    "TransactionException.TYPE_3_TX_MAX_BLOB_GAS_ALLOWANCE_EXCEEDED" => {
+                        TransactionExpectedException::Type3TxBlobCountExceeded
+                    }
+                    "TransactionException.TYPE_4_TX_PRE_FORK" => {
+                        TransactionExpectedException::Type4TxPreFork
+                    }
+                    "TransactionException.TYPE_4_EMPTY_AUTHORIZATION_LIST" => {
+                        TransactionExpectedException::Type4EmptyAuthorizationList
+                    }
+                    "TransactionException.TYPE_6_INVALID_FRAME_EXECUTION" => {
+                        TransactionExpectedException::Type6InvalidFrameExecution
+                    }
+                    "TransactionException.TYPE_6_INVALID_FRAME_FORMAT" => {
+                        TransactionExpectedException::Type6InvalidFrameFormat
+                    }
+                    "TransactionException.TYPE_6_FIELD_WIDTH_EXCEEDED" => {
+                        TransactionExpectedException::Type6FieldWidthExceeded
+                    }
+                    "TransactionException.GASPRICE_OVERFLOW" => {
+                        TransactionExpectedException::GasPriceOverflow
+                    }
+                    "TransactionException.PRIORITY_OVERFLOW" => {
+                        TransactionExpectedException::PriorityOverflow
+                    }
+                    other => TransactionExpectedException::Unsupported(other.to_string()),
                 }
             })
             .collect();
@@ -202,6 +237,47 @@ mod tests {
         assert_eq!(parse(r#"{"Paris": [], "Shanghai": []}"#).unwrap(), 2);
         let err = parse(r#"{"Paris": [], "Merge": []}"#).unwrap_err();
         assert!(err.to_string().contains("under two names"), "{err}");
+    }
+
+    /// Every exception with an error of its own is read as itself, alone or as one of several,
+    /// and any other keeps its name, which the failure of its test then shows.
+    #[test]
+    fn expected_exceptions_are_read_by_their_names() {
+        use TransactionExpectedException::*;
+        let parse = |names: &str| {
+            let json = serde_json::to_string(names).unwrap();
+            deserialize_transaction_expected_exception(&mut serde_json::Deserializer::from_str(
+                &json,
+            ))
+            .unwrap()
+            .unwrap()
+        };
+        for (name, exception) in [
+            ("GAS_LIMIT_EXCEEDS_MAXIMUM", TxMaxGasLimitExceeded),
+            ("NONCE_MISMATCH_TOO_LOW", NonceMismatchTooLow),
+            ("NONCE_MISMATCH_TOO_HIGH", NonceMismatchTooHigh),
+            (
+                "TYPE_3_TX_MAX_BLOB_GAS_ALLOWANCE_EXCEEDED",
+                Type3TxBlobCountExceeded,
+            ),
+            ("TYPE_4_TX_PRE_FORK", Type4TxPreFork),
+            (
+                "TYPE_4_EMPTY_AUTHORIZATION_LIST",
+                Type4EmptyAuthorizationList,
+            ),
+            ("TYPE_6_INVALID_FRAME_EXECUTION", Type6InvalidFrameExecution),
+            ("TYPE_6_INVALID_FRAME_FORMAT", Type6InvalidFrameFormat),
+            ("TYPE_6_FIELD_WIDTH_EXCEEDED", Type6FieldWidthExceeded),
+            ("GASPRICE_OVERFLOW", GasPriceOverflow),
+            ("PRIORITY_OVERFLOW", PriorityOverflow),
+        ] {
+            assert_eq!(parse(&format!("TransactionException.{name}")), [exception]);
+        }
+        let unlisted = "TransactionException.NOT_A_LISTED_EXCEPTION";
+        assert_eq!(
+            parse(&format!("TransactionException.NONCE_IS_MAX|{unlisted}")),
+            [NonceIsMax, Unsupported(unlisted.to_string())]
+        );
     }
 
     #[test]

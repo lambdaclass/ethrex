@@ -582,7 +582,7 @@ impl From<&AccountState> for GenesisAccount {
     }
 }
 
-#[derive(Debug, Deserialize, Clone)]
+#[derive(Debug, Deserialize, Clone, PartialEq, Eq)]
 pub enum TransactionExpectedException {
     InitcodeSizeExceeded,
     NonceIsMax,
@@ -604,7 +604,19 @@ pub enum TransactionExpectedException {
     InsufficientMaxFeePerBlobGas,
     InvalidSignatureVrs,
     InvalidChainId,
-    Other,
+    TxMaxGasLimitExceeded,
+    NonceMismatchTooLow,
+    NonceMismatchTooHigh,
+    Type4TxPreFork,
+    Type4EmptyAuthorizationList,
+    Type6InvalidFrameExecution,
+    Type6InvalidFrameFormat,
+    Type6FieldWidthExceeded,
+    GasPriceOverflow,
+    PriorityOverflow,
+    /// An exception this runner has no error for, by its name in the fixture. No refusal is
+    /// known to be it, so none passes a test that expects it.
+    Unsupported(String),
 }
 
 #[derive(Debug, Deserialize, Clone)]
