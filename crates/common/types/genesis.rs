@@ -298,6 +298,21 @@ pub struct ChainConfig {
     pub hegota_time: Option<u64>,
     pub lstar_time: Option<u64>,
 
+    /// `pqRegistrationCutoffTime` in genesis JSON: the timestamp from which the
+    /// EIP-8483 registration contracts are closed (None = never). Meant to be the
+    /// start of a slot, set when the consensus layer schedules Izar, the fork that
+    /// consumes the registrations, early enough for the last of them to be final
+    /// before it. See [`ChainConfig::is_pq_registration_closed`].
+    ///
+    /// Left out of the rkyv archive, where it reads as None: the rollup store holds
+    /// prover inputs written before the field existed, and a wider `ChainConfig`
+    /// would make them unreadable. An L2 has no registration contracts to close, but
+    /// a guest given an L1 block past the cutoff this way would execute it without
+    /// the cutoff and reject it.
+    #[serde(default)]
+    #[rkyv(with = rkyv::with::Skip)]
+    pub pq_registration_cutoff_time: Option<u64>,
+
     /// Amount of total difficulty reached by the network that triggers the consensus upgrade.
     #[serde(default, with = "crate::serde_utils::u128::hex_str_opt")]
     pub terminal_total_difficulty: Option<u128>,
@@ -401,6 +416,17 @@ impl ChainConfig {
         self.hegota_time.is_some_and(|time| time <= block_timestamp)
     }
 
+    /// Whether the system calls that end a block at `block_timestamp` leave the
+    /// EIP-8483 registration contracts closed.
+    ///
+    /// The first block at or after the cutoff closes them as it ends, so it is the
+    /// last one whose transactions can register. Its predecessor cannot do it: no
+    /// block knows whether the next slot has one.
+    pub fn is_pq_registration_closed(&self, block_timestamp: u64) -> bool {
+        self.pq_registration_cutoff_time
+            .is_some_and(|time| time <= block_timestamp)
+    }
+
     pub fn is_lstar_activated(&self, block_timestamp: u64) -> bool {
         self.lstar_time.is_some_and(|time| time <= block_timestamp)
     }
@@ -471,6 +497,7 @@ impl ChainConfig {
             ("Osaka", self.osaka_time),
             ("Amsterdam", self.amsterdam_time),
             ("Hegota", self.hegota_time),
+            ("PQ registration cutoff", self.pq_registration_cutoff_time),
         ];
 
         let active_forks: Vec<_> = post_merge_forks
@@ -722,6 +749,10 @@ impl ChainConfig {
             self.bpo5_time,
             self.amsterdam_time,
             self.hegota_time,
+            // Not a named fork, but a rule change all the same: a node without it
+            // computes another state root from the cutoff on, so peers must tell
+            // the two apart (EIP-2124), as with a blob-parameter-only fork.
+            self.pq_registration_cutoff_time,
             self.verkle_time,
         ]
         .into_iter()
@@ -1542,6 +1573,36 @@ mod tests {
                 .unwrap_or_else(|e| panic!("alias {key} must deserialize: {e}"));
             assert_eq!(cfg.hegota_time, Some(1_700_000_000), "alias {key}");
         }
+    }
+
+    /// Unset, the EIP-8483 registration contracts never close. Set, they close at
+    /// the cutoff, which peers see in the fork ID's timestamps.
+    #[test]
+    fn pq_registration_cutoff_is_unset_by_default_and_counts_as_a_fork() {
+        let parse = |cutoff: &str| -> ChainConfig {
+            serde_json::from_str(&format!(
+                r#"{{
+                    "chainId": 1,
+                    "depositContractAddress": "0x0000000000000000000000000000000000000000",
+                    "hegotaTime": 1000{cutoff}
+                }}"#
+            ))
+            .expect("a chain config")
+        };
+        let forks = |config: &ChainConfig| config.gather_forks(BlockHeader::default()).1;
+
+        let unset = parse("");
+        assert_eq!(unset.pq_registration_cutoff_time, None);
+        assert!(!unset.is_pq_registration_closed(u64::MAX));
+        assert_eq!(forks(&unset), [1000]);
+
+        let set = parse(r#", "pqRegistrationCutoffTime": 2000"#);
+        assert!(!set.is_pq_registration_closed(1999));
+        assert!(set.is_pq_registration_closed(2000));
+        assert!(set.is_pq_registration_closed(u64::MAX));
+        assert_eq!(forks(&set), [1000, 2000]);
+        // It activates no fork of its own.
+        assert_eq!(set.get_fork(2000), Fork::Hegota);
     }
 
     #[test]

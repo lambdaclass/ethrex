@@ -13,8 +13,8 @@ use crate::system_contracts::{
     AMSTERDAM_REQUEST_PREDEPLOYS, BEACON_ROOTS_ADDRESS, BUILDER_DEPOSIT_CONTRACT_ADDRESS,
     BUILDER_EXIT_CONTRACT_ADDRESS, BUILDER_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS,
     CONSOLIDATION_REQUEST_PREDEPLOY_ADDRESS, HEGOTA_REQUEST_PREDEPLOYS, HISTORY_STORAGE_ADDRESS,
-    PRAGUE_SYSTEM_CONTRACTS, SYSTEM_ADDRESS, VALIDATOR_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS,
-    WITHDRAWAL_REQUEST_PREDEPLOY_ADDRESS,
+    PQ_REGISTRATION_CLOSE_CALLDATA, PRAGUE_SYSTEM_CONTRACTS, SYSTEM_ADDRESS,
+    VALIDATOR_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS, WITHDRAWAL_REQUEST_PREDEPLOY_ADDRESS,
 };
 use crate::{EvmError, ExecutionResult, SimulationTxError};
 use bytes::Bytes;
@@ -24031,8 +24031,12 @@ impl LEVM {
     }
 
     /// Dequeues the EIP-8483 post-quantum registration requests queued in the
-    /// predeploy at `predeploy`, by a system call with empty calldata. Missing
-    /// code or a failed call invalidates the block.
+    /// predeploy at `predeploy`, by a system call. Missing code or a failed call
+    /// invalidates the block.
+    ///
+    /// The call has empty calldata, which leaves the contract open, until the
+    /// chain's registration cutoff, and `PQ_REGISTRATION_CLOSE_CALLDATA` from then
+    /// on, which closes it. Requests queued before it closed are still dequeued.
     pub(crate) fn dequeue_pq_registration_requests(
         block_header: &BlockHeader,
         db: &mut GeneralizedDatabase,
@@ -24046,9 +24050,18 @@ impl LEVM {
             ));
         }
 
+        let closed = db
+            .store
+            .get_chain_config()?
+            .is_pq_registration_closed(block_header.timestamp);
+        let calldata = if closed {
+            Bytes::from_static(&PQ_REGISTRATION_CLOSE_CALLDATA)
+        } else {
+            Bytes::new()
+        };
         let report = generic_system_contract_levm(
             block_header,
-            Bytes::new(),
+            calldata,
             db,
             predeploy,
             SYSTEM_ADDRESS,

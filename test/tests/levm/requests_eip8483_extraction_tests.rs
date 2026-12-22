@@ -3,7 +3,8 @@
 //! From Hegota, after the EIP-8282 builder exits, a block makes one system call to
 //! each post-quantum registration predeploy, validators' then builders', from
 //! `SYSTEM_ADDRESS` with empty calldata, and appends their outputs as requests of
-//! type 0x05 and 0x06. Missing code or a failed call invalidates the block.
+//! type 0x05 and 0x06. Missing code or a failed call invalidates the block. From the
+//! chain's registration cutoff the calls carry calldata, which closes the predeploys.
 //!
 //! The predeploys `STATICCALL` the standalone leanXMSS verifier to check a
 //! registration's proof of possession. No system call reaches the verifier, so missing
@@ -198,7 +199,22 @@ fn test_database(
 }
 
 fn extract(db: &mut GeneralizedDatabase) -> Result<Vec<Requests>, EvmError> {
-    extract_all_requests_levm(&[], db, &header(), VMType::L1, &NativeCrypto)
+    extract_at(db, header().timestamp)
+}
+
+/// Ends a block at `timestamp`.
+fn extract_at(db: &mut GeneralizedDatabase, timestamp: u64) -> Result<Vec<Requests>, EvmError> {
+    let header = BlockHeader {
+        timestamp,
+        ..header()
+    };
+    extract_all_requests_levm(&[], db, &header, VMType::L1, &NativeCrypto)
+}
+
+/// `db` on a chain that closes the registration predeploys at `cutoff`.
+fn with_cutoff(mut db: TestDatabase, cutoff: Option<u64>) -> GeneralizedDatabase {
+    db.chain_config.pq_registration_cutoff_time = cutoff;
+    GeneralizedDatabase::new(Arc::new(db))
 }
 
 /// The outputs of the validator and the builder registration system calls.
@@ -323,6 +339,10 @@ fn proofs_of_possession() -> Vec<ProofOfPossession> {
 /// The request predeploys of `db` with the code the Hegota genesis allocates for the
 /// EIP-8483 ones, the leanXMSS verifier if `with_verifier`, and a funded `SENDER`.
 fn genesis_code_db(with_verifier: bool) -> GeneralizedDatabase {
+    GeneralizedDatabase::new(Arc::new(genesis_code_test_db(with_verifier)))
+}
+
+fn genesis_code_test_db(with_verifier: bool) -> TestDatabase {
     let mut test_db = test_database(
         Some(0),
         &genesis_code(VALIDATOR_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS.address),
@@ -343,7 +363,7 @@ fn genesis_code_db(with_verifier: bool) -> GeneralizedDatabase {
             predeploy(&genesis_code(LEANXMSS_VERIFIER_ADDRESS)),
         );
     }
-    GeneralizedDatabase::new(Arc::new(test_db))
+    test_db
 }
 
 /// Sends `calldata` and the request fee from `SENDER` to `to` at Hegota on chain 1.
@@ -660,4 +680,106 @@ fn without_the_verifier_registrations_revert_and_consolidations_are_dequeued() {
     .concat();
     assert_eq!(record.len(), 150);
     assert_eq!(pq_registration_data(&requests), (&record[..], &[][..]));
+}
+
+/// The calls carry no calldata before the cutoff, or ever without one, and one byte in
+/// every block from it on.
+#[test]
+fn pq_registration_calls_carry_calldata_from_the_cutoff_on() {
+    for (cutoff, timestamp, calldata_size) in [
+        (None, u64::MAX, 0),
+        (Some(1_000), 999, 0),
+        (Some(1_000), 1_000, 1),
+        (Some(1_000), u64::MAX, 1),
+    ] {
+        let probes = test_database(Some(0), &CALL_PROBE_BYTECODE, &CALL_PROBE_BYTECODE);
+        let requests = extract_at(&mut with_cutoff(probes, cutoff), timestamp).expect("ok");
+        let (validators, builders) = pq_registration_data(&requests);
+        for output in [validators, builders] {
+            assert_eq!(
+                U256::from_big_endian(&output[20..52]),
+                U256::from(calldata_size),
+                "cutoff {cutoff:?}, block at {timestamp}"
+            );
+        }
+    }
+}
+
+/// The contracts of the genesis take registrations up to and including the first block
+/// at or after the cutoff, whose own are still dequeued. From the next block on every
+/// registration reverts, and later blocks keep the contracts closed.
+#[test]
+fn the_genesis_contracts_refuse_registrations_after_the_cutoff_block() {
+    const CUTOFF: u64 = 1_000;
+    let proofs = proofs_of_possession();
+    let validator = VALIDATOR_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS.address;
+    let builder = BUILDER_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS.address;
+    let consolidation = [
+        &proofs[0].bls_pubkey[..],
+        &[0; 32],
+        &proofs[1].bls_pubkey[..],
+    ]
+    .concat();
+    // One request of each kind.
+    let requests = [
+        (
+            validator,
+            validator_registration(
+                &proofs[0].bls_pubkey,
+                &validator_pq_data(&proofs[0]),
+                &proofs[0],
+            ),
+        ),
+        (validator, consolidation),
+        (builder, builder_registration(&proofs[1])),
+    ];
+    let mut nonce = 0;
+    let mut send_all = |db: &mut GeneralizedDatabase| -> Vec<bool> {
+        requests
+            .iter()
+            .map(|(to, calldata)| {
+                let report = send_request(db, nonce, *to, calldata.clone());
+                nonce += 1;
+                report.is_success()
+            })
+            .collect()
+    };
+
+    let mut db = with_cutoff(genesis_code_test_db(true), Some(CUTOFF));
+    // The block before the cutoff, then the one that closes the contracts.
+    for timestamp in [CUTOFF - 12, CUTOFF] {
+        assert_eq!(send_all(&mut db), [true; 3], "block at {timestamp}");
+        let requests = extract_at(&mut db, timestamp).expect("ok");
+        let (validators, builders) = pq_registration_data(&requests);
+        assert_eq!((validators.len(), builders.len()), (2 * 150, 108));
+    }
+    for timestamp in [CUTOFF + 12, CUTOFF + 24] {
+        assert_eq!(send_all(&mut db), [false; 3], "block at {timestamp}");
+        let requests = extract_at(&mut db, timestamp).expect("ok");
+        assert_eq!(pq_registration_data(&requests), (&[][..], &[][..]));
+    }
+}
+
+/// Closing a contract does not drop what it already queued: a queue longer than one
+/// block dequeues keeps draining in the blocks after the cutoff.
+#[test]
+fn a_closed_contract_still_drains_its_queue() {
+    const CUTOFF: u64 = 1_000;
+    const QUEUE_TAIL_SLOT: u64 = 3;
+    let address = VALIDATOR_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS.address;
+    let mut queue = predeploy(&genesis_code(address));
+    // 1,024 requests, one block's worth, and one more. Their records read as zeroes.
+    queue
+        .storage
+        .insert(H256::from_low_u64_be(QUEUE_TAIL_SLOT), U256::from(1_025));
+    let mut db = with_cutoff(
+        genesis_code_test_db(true).with_account(address, queue),
+        Some(CUTOFF),
+    );
+
+    for (timestamp, dequeued) in [(CUTOFF, 1_024), (CUTOFF + 12, 1), (CUTOFF + 24, 0)] {
+        let requests = extract_at(&mut db, timestamp).expect("ok");
+        let (validators, _) = pq_registration_data(&requests);
+        assert_eq!(validators.len(), dequeued * 150, "block at {timestamp}");
+    }
 }
