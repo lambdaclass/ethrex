@@ -23,13 +23,16 @@ pub struct Receipts68 {
 /// Per-receipt wire wrapper for the eth/68 `Receipts` message.
 ///
 /// eth/68 serves receipts *with* the bloom filter (unlike eth/69, which dropped
-/// it). Each receipt is encoded as its EIP-2718 consensus byte form
-/// (`tx_type || rlp(payload)` for typed, `rlp(payload)` for legacy) wrapped in
-/// an RLP byte-string for typed receipts. This reproduces the historical
-/// `ReceiptWithBloom` wire bytes for every non-frame receipt while letting frame
-/// receipts carry their EIP-8141 `[cumulative_gas_used, payer, [frame_receipt]]`
-/// payload, so an eth/68 peer reconstructs the same bytes the receipts trie was
-/// built from.
+/// it). Each receipt is encoded as `tx_type || rlp(payload)` for typed receipts,
+/// wrapped in an RLP byte-string, and as `rlp(payload)` for legacy ones. This
+/// reproduces the historical `ReceiptWithBloom` wire bytes for every non-frame
+/// receipt, whose unwrapped bytes are also its receipt trie value.
+///
+/// A frame transaction's receipt carries its EIP-8141 payload,
+/// `[cumulative_gas_used, payer, [frame_receipt, ...]]`, without a bloom. Those bytes
+/// are only its wire encoding: the receipt trie holds the separate 41-byte value
+/// `0x06 || receipt_ssz_root`, the SSZ root of the receipt an eth/68 peer decodes from
+/// them (see `Receipt::encode_trie_value_into`).
 #[derive(Debug, Clone)]
 struct ReceiptItem68(Receipt);
 
@@ -235,8 +238,9 @@ mod tests {
         assert_eq!(decoded.get_receipts(), receipts);
     }
 
-    /// Frame receipts now survive eth/68 with payer + frame_receipts intact, and
-    /// their wire item carries the EIP-8141 consensus payload (matching the trie).
+    /// Frame receipts survive eth/68 with payer + frame_receipts intact. Their wire item
+    /// carries the EIP-8141 payload, which is not what the receipt trie holds: that is
+    /// the 41-byte `0x06 || receipt_ssz_root`, which the decoded receipt gives too.
     #[test]
     fn frame_receipt_roundtrips_over_eth68() {
         let frame = Receipt {
@@ -276,14 +280,27 @@ mod tests {
         assert_eq!(decoded_frame.frame_receipts, frame.frame_receipts);
         assert_eq!(decoded_frame.cumulative_gas_used, 250000);
 
-        // The per-item wire bytes equal the consensus / trie bytes wrapped as an
-        // RLP byte-string (frame is typed, prefix 0x06).
+        // The per-item wire bytes are the wire encoding wrapped as an RLP byte-string
+        // (frame is typed, prefix 0x06).
         let mut item_buf = Vec::new();
         ReceiptItem68(frame.clone()).encode(&mut item_buf);
         let mut expected = Vec::new();
         Bytes::from(frame.encode_inner_with_bloom(&ethrex_crypto::NativeCrypto))
             .encode(&mut expected);
         assert_eq!(item_buf, expected);
+
+        // The trie value is another one, the same on both sides of the wire.
+        let trie_value = |receipt: &Receipt| {
+            let mut value = Vec::new();
+            receipt
+                .encode_trie_value_into(Default::default(), &mut value)
+                .unwrap();
+            value
+        };
+        let root = frame.frame_receipt_root().unwrap();
+        assert_eq!(trie_value(&frame), [&[0x06u8][..], &root].concat());
+        assert_eq!(trie_value(&frame).len(), 41);
+        assert_eq!(trie_value(decoded_frame), trie_value(&frame));
     }
 
     /// Mixed block (non-frame + frame receipts) round-trips, exercising the
