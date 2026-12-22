@@ -1,0 +1,89 @@
+name: Publish Hegota Devnet-1 Treehash Docker
+
+on:
+  push:
+    branches:
+      - hegota-devnet-1-treehash
+  workflow_dispatch:
+
+concurrency:
+  group: ethrex-treehash-docker-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository }}
+  TAG: hegota-devnet-1-treehash
+
+jobs:
+  build-docker:
+    name: Build L1 treehash Docker image (${{ matrix.arch }})
+    if: github.ref == 'refs/heads/hegota-devnet-1-treehash'
+    strategy:
+      matrix:
+        include:
+          - platform: ubuntu-26.04
+            arch: amd64
+          - platform: ubuntu-22.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.platform }}
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6.1.0
+
+      - name: Free Disk Space
+        uses: $/.github/actions/free-disk
+
+      - name: Log in to the Container registry
+        uses: docker/login-action@v4.7.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push L1 Docker image
+        uses: $/.github/actions/build-docker
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+          dockerhub_username: ${{ vars.DOCKERHUB_USERNAME }}
+          dockerhub_password: ${{ secrets.DOCKERHUB_TOKEN }}
+          push: true
+          cache_write: false
+          tags: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ env.TAG }}-${{ matrix.arch }}
+          pgo: "0"
+          platforms: linux/${{ matrix.arch }}
+          variant: l1
+
+  publish-manifest:
+    name: Publish multi-arch treehash Docker manifest
+    if: github.ref == 'refs/heads/hegota-devnet-1-treehash'
+    runs-on: ubuntu-26.04
+    needs: build-docker
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Login to Docker registry
+        uses: docker/login-action@v4.7.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Create and push multi-arch manifest
+        run: |
+          SHORT_SHA="${GITHUB_SHA::7}"
+          docker buildx imagetools create \
+            -t "${REGISTRY}/${IMAGE_NAME}:${TAG}" \
+            -t "${REGISTRY}/${IMAGE_NAME}:${TAG}-${SHORT_SHA}" \
+            "${REGISTRY}/${IMAGE_NAME}:${TAG}-amd64" \
+            "${REGISTRY}/${IMAGE_NAME}:${TAG}-arm64"
