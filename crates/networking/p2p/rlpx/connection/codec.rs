@@ -634,7 +634,7 @@ mod tests {
     use super::*;
     use crate::rlpx::{
         eth::{
-            block_access_lists::{BlockAccessLists, GetBlockAccessLists},
+            block_access_lists::{BLOCK_ACCESS_LIST_LIMIT, BlockAccessLists, GetBlockAccessLists},
             blocks::{BlockHeaders, GetBlockBodies},
             receipts::{GetReceipts70, Receipts70},
         },
@@ -999,7 +999,8 @@ mod tests {
         let block_hashes: Vec<H256> = (0u64..65_536)
             .map(|i| H256(keccak_hash(i.to_be_bytes())))
             .collect();
-        let expected_len = block_hashes.len();
+        // The whole frame is received, and the request keeps the hashes that an answer serves.
+        let served = block_hashes[..BLOCK_ACCESS_LIST_LIMIT].to_vec();
         let mut wire = BytesMut::new();
         a.encode(
             Message::GetBlockAccessLists(GetBlockAccessLists {
@@ -1030,7 +1031,7 @@ mod tests {
                 match res {
                     Some(Message::GetBlockAccessLists(msg)) => {
                         assert_eq!(msg.id, 77);
-                        assert_eq!(msg.block_hashes.len(), expected_len);
+                        assert_eq!(msg.block_hashes, served);
                     }
                     other => panic!("expected decoded GetBlockAccessLists, got {other:?}"),
                 }

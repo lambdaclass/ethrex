@@ -846,6 +846,17 @@ pub struct BlobAnnouncementInfo {
     pub available_cell_mask: u128,
 }
 
+/// What verifying the cells of a pooled blob transaction takes: the commitments and proofs of
+/// its sidecar, copied under a single mempool read lock. The blobs, 128 KiB each against about
+/// 6 KiB of cell proofs, stay in the pool.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SidecarProofs {
+    /// One commitment per blob.
+    pub commitments: Vec<Commitment>,
+    /// `CELLS_PER_EXT_BLOB` cell proofs per blob, blob by blob, in a sidecar with cell proofs.
+    pub proofs: Vec<Proof>,
+}
+
 impl Mempool {
     pub fn new(max_mempool_size: usize) -> Self {
         Mempool {
@@ -1435,6 +1446,18 @@ impl Mempool {
     /// Get a blobs bundle to the pool given its blob transaction hash
     pub fn get_blobs_bundle(&self, tx_hash: H256) -> Result<Option<BlobsBundle>, StoreError> {
         Ok(self.read()?.blobs_bundle_pool.get(&tx_hash).cloned())
+    }
+
+    /// Reads the commitments and proofs of a pooled blob transaction, without copying its blobs.
+    pub fn get_sidecar_proofs(&self, tx_hash: H256) -> Result<Option<SidecarProofs>, StoreError> {
+        Ok(self
+            .read()?
+            .blobs_bundle_pool
+            .get(&tx_hash)
+            .map(|bundle| SidecarProofs {
+                commitments: bundle.commitments.clone(),
+                proofs: bundle.proofs.clone(),
+            }))
     }
 
     /// Reads the announcement size, full-bundle status, and eth/72 cell availability mask
@@ -2641,12 +2664,12 @@ impl Mempool {
         Ok(self.read()?.peer_cell_availability.get(&peer_id).copied())
     }
 
-    /// Retrieve cells for `tx_hash` matching `column_mask`, packed index-major:
-    /// `[colA_blob0, colA_blob1, ..., colB_blob0, ...]` over the columns we hold
+    /// Retrieve cells for `tx_hash` matching `column_mask`, packed blob-major:
+    /// `[blob0_colA, blob0_colB, ..., blob1_colA, ...]` over the columns we hold
     /// within `column_mask` (ascending). Used to build a `Cells` response; this is
-    /// the wire order devp2p `caps/eth.md` mandates for eth/72 `Cells` ("cells are
-    /// listed by ascending index, and for each index in the order in which the
-    /// blobs appear in the transaction").
+    /// the wire order the eth/72 spec mandates for `Cells` ("cells are listed in the
+    /// order in which the blobs appear in the transaction, and for each blob by
+    /// ascending cell index").
     pub fn get_tx_cells_for_mask(
         &self,
         tx_hash: H256,
@@ -2660,11 +2683,11 @@ impl Mempool {
         };
         let have = tc.mask() & column_mask;
         let mut result = Vec::with_capacity((have.count_ones() as usize) * tc.blob_count);
-        for col in 0..CELLS_PER_EXT_BLOB {
-            if (have >> col) & 1 != 1 {
-                continue;
-            }
-            for blob_idx in 0..tc.blob_count {
+        for blob_idx in 0..tc.blob_count {
+            for col in 0..CELLS_PER_EXT_BLOB {
+                if (have >> col) & 1 != 1 {
+                    continue;
+                }
                 if let Some(cell) = tc.cells.get(&(blob_idx * CELLS_PER_EXT_BLOB + col)) {
                     result.push(**cell);
                 }
@@ -4458,6 +4481,41 @@ mod tests {
             .unwrap()
             .expect("blobs bundle must remain attached after duplicate submission");
         assert_eq!(stored_bundle.commitments, vec![commitment]);
+    }
+
+    /// The proofs are those of the stored sidecar, whether the pool holds its blobs or not.
+    #[test]
+    fn sidecar_proofs_are_those_of_the_stored_bundle() {
+        let pool = Mempool::new(16);
+        let commitments = vec![[1u8; 48], [2u8; 48]];
+        let proofs = vec![[3u8; 48], [4u8; 48], [5u8; 48]];
+        let full = H256::from_low_u64_be(1);
+        let elided = H256::from_low_u64_be(2);
+        for (hash, blobs) in [
+            (full, vec![[7u8; ethrex_common::types::BYTES_PER_BLOB]; 2]),
+            (elided, Vec::new()),
+        ] {
+            pool.add_blobs_bundle(
+                hash,
+                BlobsBundle {
+                    blobs,
+                    commitments: commitments.clone(),
+                    proofs: proofs.clone(),
+                    version: 1,
+                },
+            )
+            .unwrap();
+        }
+        let expected = Some(SidecarProofs {
+            commitments,
+            proofs,
+        });
+        assert_eq!(pool.get_sidecar_proofs(full).unwrap(), expected);
+        assert_eq!(pool.get_sidecar_proofs(elided).unwrap(), expected);
+        assert_eq!(
+            pool.get_sidecar_proofs(H256::from_low_u64_be(3)).unwrap(),
+            None
+        );
     }
 
     #[cfg(feature = "c-kzg")]
