@@ -13,7 +13,7 @@ use crate::{
     node_hash::NodeHash,
 };
 
-use super::{ExtensionNode, Node, ValueOrHash};
+use super::{ExtensionNode, Node, ValueOrHash, external_ref};
 /// Leaf Node of an an Ethereum Compatible Patricia Merkle Trie
 /// Contains the node's hash, value & path
 #[derive(
@@ -31,6 +31,18 @@ use super::{ExtensionNode, Node, ValueOrHash};
 pub struct LeafNode {
     pub partial: Nibbles,
     pub value: ValueRLP,
+}
+
+/// One path ran out inside the other. Two full keys never do, as each ends in the leaf flag.
+/// The path of an external hash from a range proof can end anywhere, though, and a hostile
+/// peer can send a key below it.
+fn path_ends_inside_leaf() -> TrieError {
+    TrieError::Verify("path ends inside the path of a leaf".to_string())
+}
+
+/// A hash names a node, so it cannot stand where a branch keeps its value.
+fn external_hash_as_value() -> TrieError {
+    TrieError::Verify("attempt to use an external hash as the value of a branch".to_string())
 }
 
 impl LeafNode {
@@ -76,8 +88,15 @@ impl LeafNode {
             return Ok(None);
         }
         let match_index = Nibbles::count_common_prefix_slices(remaining, self.partial.as_ref());
+        if match_index >= remaining.len() || match_index >= self.partial.len() {
+            return Err(path_ends_inside_leaf());
+        }
         let self_choice_idx = self.partial.at(match_index);
         let new_leaf_choice_idx = usize::from(remaining[match_index]);
+        // Rejected before `self` changes, so a failed insert leaves the leaf intact.
+        if new_leaf_choice_idx == 16 && matches!(value, ValueOrHash::Hash(_)) {
+            return Err(external_hash_as_value());
+        }
         self.partial = self.partial.offset(match_index + 1);
 
         let branch_node = if self_choice_idx == 16 {
@@ -88,7 +107,9 @@ impl LeafNode {
                     value,
                 ))
                 .into(),
-                ValueOrHash::Hash(hash) => hash.into(),
+                ValueOrHash::Hash(hash) => {
+                    external_ref(Nibbles::from_slice(&remaining[match_index + 1..]), hash)
+                }
             };
             BranchNode::new_with_value(choices, mem::take(&mut self.value))
         } else if new_leaf_choice_idx == 16 {
@@ -99,7 +120,7 @@ impl LeafNode {
                 choices,
                 match value {
                     ValueOrHash::Value(value) => value,
-                    ValueOrHash::Hash(_) => todo!("handle override case (error?)"),
+                    ValueOrHash::Hash(_) => return Err(external_hash_as_value()),
                 },
             )
         } else {
@@ -110,7 +131,9 @@ impl LeafNode {
                     value,
                 ))
                 .into(),
-                ValueOrHash::Hash(hash) => hash.into(),
+                ValueOrHash::Hash(hash) => {
+                    external_ref(Nibbles::from_slice(&remaining[match_index + 1..]), hash)
+                }
             };
             let child: Node = self.take().into();
             choices[self_choice_idx] = child.into();
@@ -151,8 +174,15 @@ impl LeafNode {
             Ok(None)
         } else {
             let match_index = path.count_prefix(&self.partial);
+            if match_index >= path.len() || match_index >= self.partial.len() {
+                return Err(path_ends_inside_leaf());
+            }
             let self_choice_idx = self.partial.at(match_index);
             let new_leaf_choice_idx = path.at(match_index);
+            // Rejected before `self` changes, so a failed insert leaves the leaf intact.
+            if new_leaf_choice_idx == 16 && matches!(value, ValueOrHash::Hash(_)) {
+                return Err(external_hash_as_value());
+            }
             self.partial = self.partial.offset(match_index + 1);
 
             let branch_node = if self_choice_idx == 16 {
@@ -164,7 +194,7 @@ impl LeafNode {
                     ValueOrHash::Value(value) => {
                         Node::from(LeafNode::new(path.offset(match_index + 1), value)).into()
                     }
-                    ValueOrHash::Hash(hash) => hash.into(),
+                    ValueOrHash::Hash(hash) => external_ref(path.offset(match_index + 1), hash),
                 };
                 BranchNode::new_with_value(choices, mem::take(&mut self.value))
             } else if new_leaf_choice_idx == 16 {
@@ -177,8 +207,7 @@ impl LeafNode {
                     choices,
                     match value {
                         ValueOrHash::Value(value) => value,
-                        // Value in branches don't happen in our use-case.
-                        ValueOrHash::Hash(_) => todo!("handle override case (error?)"),
+                        ValueOrHash::Hash(_) => return Err(external_hash_as_value()),
                     },
                 )
             } else {
@@ -190,7 +219,7 @@ impl LeafNode {
                     ValueOrHash::Value(value) => {
                         Node::from(LeafNode::new(path.offset(match_index + 1), value)).into()
                     }
-                    ValueOrHash::Hash(hash) => hash.into(),
+                    ValueOrHash::Hash(hash) => external_ref(path.offset(match_index + 1), hash),
                 };
                 let child: Node = self.take().into();
                 choices[self_choice_idx] = child.into();
@@ -262,11 +291,12 @@ impl LeafNode {
 
 #[cfg(test)]
 mod test {
+    use ethereum_types::H256;
     use ethrex_crypto::NativeCrypto;
     use ethrex_rlp::{decode::RLPDecode, encode::RLPEncode};
 
     use super::*;
-    use crate::{Trie, pmt_node};
+    use crate::{Trie, node::NodeRef, pmt_node};
 
     #[test]
     fn new() {
@@ -308,6 +338,75 @@ mod test {
         );
 
         assert_eq!(node.value, vec![0x13]);
+    }
+
+    /// A hostile range proof can place an external hash above a leaf whose key it also sent.
+    #[test]
+    fn insert_hash_at_a_path_ending_inside_the_leaf_is_an_error() {
+        let leaf = LeafNode::new(Nibbles::from_hex(vec![1, 2, 3, 16]), vec![0xab; 4]);
+        let hash = || ValueOrHash::Hash(NodeHash::Hashed(H256([0xcd; 32])));
+        for path in [&[][..], &[1], &[1, 2], &[1, 2, 3]] {
+            let mut node = leaf.clone();
+            assert!(
+                matches!(
+                    node.insert(Nibbles::from_slice(path), hash()),
+                    Err(TrieError::Verify(_))
+                ),
+                "path {path:?}"
+            );
+            assert!(
+                matches!(node.insert_slice(path, hash()), Err(TrieError::Verify(_))),
+                "path {path:?}"
+            );
+            assert_eq!(node, leaf, "path {path:?}");
+        }
+    }
+
+    /// A hash more than one nibble below the new branch keeps the nibbles in between in an
+    /// extension.
+    #[test]
+    fn insert_hash_keeps_the_nibbles_below_the_new_branch() {
+        let mut leaf = LeafNode::new(Nibbles::from_hex(vec![1, 2, 16]), vec![0xab; 4]);
+        let mut same_leaf = leaf.clone();
+        let hash = NodeHash::Hashed(H256([0xcd; 32]));
+        let expected: NodeRef = Node::from(ExtensionNode::new(
+            Nibbles::from_slice(&[4, 5]),
+            hash.into(),
+        ))
+        .into();
+        let path = [3, 4, 5];
+        for inserted in [
+            leaf.insert(Nibbles::from_slice(&path), ValueOrHash::Hash(hash)),
+            same_leaf.insert_slice(&path, ValueOrHash::Hash(hash)),
+        ] {
+            let Ok(Some(Node::Branch(branch))) = inserted else {
+                panic!("expected a branch, got {inserted:?}");
+            };
+            assert_eq!(branch.choices[3], expected);
+        }
+    }
+
+    /// A hash cannot be the value that a branch keeps for a key ending at the branch.
+    #[test]
+    fn insert_hash_where_a_branch_keeps_its_value_is_an_error() {
+        let leaf = LeafNode::new(Nibbles::from_hex(vec![1, 2, 3, 16]), vec![0xab; 4]);
+        let hash = || ValueOrHash::Hash(NodeHash::Hashed(H256([0xcd; 32])));
+        for path in [&[16][..], &[1, 16], &[1, 2, 16]] {
+            let mut node = leaf.clone();
+            assert!(
+                matches!(
+                    node.insert(Nibbles::from_slice(path), hash()),
+                    Err(TrieError::Verify(_))
+                ),
+                "path {path:?}"
+            );
+            assert_eq!(node, leaf, "path {path:?}");
+            assert!(
+                matches!(node.insert_slice(path, hash()), Err(TrieError::Verify(_))),
+                "path {path:?}"
+            );
+            assert_eq!(node, leaf, "path {path:?}");
+        }
     }
 
     #[test]

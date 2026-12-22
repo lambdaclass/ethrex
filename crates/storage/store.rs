@@ -17331,7 +17331,7 @@ impl Store {
     /// If only one hash (account) is received, then the state trie node containing the account will be returned.
     /// If more than one hash is received, then the storage trie nodes where each storage key is stored will be returned
     /// For more information check out snap capability message [`GetTrieNodes`](https://github.com/ethereum/devp2p/blob/master/caps/snap.md#gettrienodes-0x06)
-    /// The paths can be either full paths (hash) or partial paths (compact-encoded nibbles), if a partial path is given for the account this method will not return storage nodes for it
+    /// The path of a trie node is compact-encoded, whatever its length, while an account whose storage nodes are requested is named by its full path (hash): if a partial path is given for it this method will not return storage nodes for it
     pub fn get_trie_nodes(
         &self,
         state_root: H256,
@@ -17345,7 +17345,7 @@ impl Store {
         // State Trie Nodes Request
         if paths.len() == 1 {
             // Fetch state trie node
-            let node = state_trie.get_node(account_path)?;
+            let node = state_trie.get_node_by_compact_path(account_path)?;
             return Ok(vec![node]);
         }
         // Storage Trie Nodes Request
@@ -17372,7 +17372,7 @@ impl Store {
             if bytes_used >= byte_limit {
                 break;
             }
-            let node = storage_trie.get_node(path)?;
+            let node = storage_trie.get_node_by_compact_path(path)?;
             bytes_used += node.len() as u64;
             nodes.push(node);
         }

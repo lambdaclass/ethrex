@@ -272,9 +272,16 @@ pub fn verify_account_range(
         .iter()
         .map(|unit| unit.account.encode_to_vec())
         .collect();
+    // An answer without a proof claims to hold the whole trie, so it is verified from the first
+    // key of the trie on, not from `start`.
+    let left_bound = if proof.is_empty() {
+        H256::zero()
+    } else {
+        start
+    };
     let Ok(should_continue) = verify_range(
         state_root,
-        &start,
+        &left_bound,
         &hashes,
         &encoded,
         &encodable_to_proof(&proof),
@@ -403,7 +410,9 @@ pub fn verify_storage_ranges(
                 }
             }
         } else {
-            if verify_range(*root, &start, &hashes, &encoded, &[]).is_err() {
+            // Verified from the first key of the trie on: a peer may answer with the whole
+            // trie even past the first interval.
+            if verify_range(*root, &H256::zero(), &hashes, &encoded, &[]).is_err() {
                 SNAP_TELEMETRY.record_verify_cpu(verify_start.elapsed());
                 debug!(%peer_id, "snap/2 storage range failed verification");
                 return StorageRangeOutcome::failed(

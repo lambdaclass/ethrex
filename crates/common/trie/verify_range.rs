@@ -4,7 +4,6 @@ use alloc::{
     string::{String, ToString},
     vec::Vec,
 };
-use core::cmp::Ordering;
 
 use ethereum_types::H256;
 use ethrex_crypto::{NativeCrypto, keccak::keccak_hash};
@@ -90,6 +89,9 @@ fn verify_full_trie(
 
 /// Verifies that the key value range belongs to the trie with the given root given the edge proofs for the range
 /// Also returns true if there is more state to be fetched (aka if there are more keys to the right of the given range)
+///
+/// The range starts at `left_bound`: a key before it is an error, and so is a key of the trie that the range leaves out.
+/// Without a proof, the range must hold every key of the trie.
 pub fn verify_range(
     root: H256,
     left_bound: &H256,
@@ -125,6 +127,13 @@ fn verify_range_inner(
     proof: &[Vec<u8>],
     output: Option<&mut Vec<TrieNode>>,
 ) -> Result<bool, TrieError> {
+    // The range starts at the left bound, so no key may precede it, even in an answer without
+    // a proof.
+    if keys.first().is_some_and(|first| first < left_bound) {
+        return Err(TrieError::Verify(String::from(
+            "key range starts before the left bound",
+        )));
+    }
     if proof.is_empty() {
         if let Some(nodes) = output {
             verify_full_trie(root, keys, values, nodes, false)?;
@@ -150,7 +159,7 @@ fn verify_range_inner(
     let (Some(first_key), Some(last_key)) = (keys.first(), keys.last()) else {
         // We need to check that the proof confirms the non-existance of the first key
         // and that there are no more elements to the right of the first key
-        let result = process_proof_nodes(proof, root.into(), (*left_bound, None), None)?;
+        let result = process_proof_nodes(proof, root.into(), (*left_bound, None))?;
         if result.num_right_references > 0 || !result.left_value.is_empty() {
             return Err(TrieError::Verify(
                 "no keys returned but more are available on the trie".to_string(),
@@ -168,12 +177,7 @@ fn verify_range_inner(
                 "correct proof but invalid key".to_string(),
             ));
         }
-        let result = process_proof_nodes(
-            proof,
-            root.into(),
-            (*left_bound, Some(*last_key)),
-            Some(*first_key),
-        )?;
+        let result = process_proof_nodes(proof, root.into(), (*left_bound, Some(*last_key)))?;
         if values.first().is_none_or(|v| result.left_value != *v) {
             return Err(TrieError::Verify(
                 "correct proof but invalid data".to_string(),
@@ -188,12 +192,7 @@ fn verify_range_inner(
     }
 
     // Process proofs to check if they are valid.
-    let result = process_proof_nodes(
-        proof,
-        root.into(),
-        (*left_bound, Some(*last_key)),
-        Some(*first_key),
-    )?;
+    let result = process_proof_nodes(proof, root.into(), (*left_bound, Some(*last_key)))?;
 
     // Reconstruct the internal nodes by inserting the elements on the range
     for (key, value) in keys.iter().zip(values.iter()) {
@@ -262,9 +261,8 @@ impl RangeProof<'_> {
 /// all node references contained within those proofs except the ones that are contained between
 /// `hash_a` and `hash_b` lexicographically.
 ///
-/// Also returns the number of references strictly to the right of the bounds. If the right bound
-/// is unbounded (aka. not provided), all nodes to the right (inclusive) of the left bound will
-/// be counted. Leaf nodes are not counted (the leaf nodes within the proof do not count).
+/// Also returns the number of subtrees strictly to the right of the bounds, single leaves
+/// included. If the right bound is unbounded (aka. not provided), the left bound stands for it.
 struct ProofProcessingResult {
     external_references: Vec<(Nibbles, NodeHash)>,
     left_value: Vec<u8>,
@@ -276,16 +274,13 @@ fn process_proof_nodes(
     raw_proof: &[Vec<u8>],
     root: NodeHash,
     bounds: (H256, Option<H256>),
-    first_key: Option<H256>,
 ) -> Result<ProofProcessingResult, TrieError> {
-    let empty_suffix = bounds.1.is_none();
     // Convert `H256` bounds into `Nibble` bounds for convenience.
     let bounds = (
         Nibbles::from_bytes(&bounds.0.0),
         // In case there's no right bound, we use the left bound as the right bound.
         Nibbles::from_bytes(&bounds.1.unwrap_or(bounds.0).0),
     );
-    let first_key = first_key.map(|first_key| Nibbles::from_bytes(&first_key.0));
 
     // Generate a map of node hashes to node data for obtaining proof nodes given their hashes.
     let proof = RangeProof::from(raw_proof);
@@ -300,14 +295,20 @@ fn process_proof_nodes(
     // The children are processed as follows:
     //   1. Nodes that fall within bounds will be filtered out.
     //   2. Nodes for which we have the proof will push themselves into the queue.
-    //   3. Nodes for which we do not have the proof are treated as external references.
-    let mut stack = VecDeque::from_iter([(
+    //   3. Nodes that fall outside the bounds are treated as external references.
+    //
+    // The root is visited as a child at the empty path, so a root leaf or extension is compared
+    // with the bounds like any other.
+    let mut stack = VecDeque::new();
+    num_right_references += visit_child_node(
+        &mut stack,
+        &mut external_references,
+        &proof,
+        &bounds,
         Nibbles::default(),
-        proof.get_node(root)?.ok_or(TrieError::Verify(format!(
-            "root node missing from proof: {root:?}"
-        )))?,
-    )]);
-    while let Some((mut current_path, current_node)) = stack.pop_front() {
+        root.into(),
+    )?;
+    while let Some((current_path, current_node)) = stack.pop_front() {
         let value = match current_node {
             Node::Branch(node) => {
                 for (index, choice) in node.choices.into_iter().enumerate() {
@@ -319,7 +320,6 @@ fn process_proof_nodes(
                         &mut external_references,
                         &proof,
                         &bounds,
-                        first_key.as_ref(),
                         current_path.append_new(index as u8),
                         choice,
                     )?;
@@ -327,33 +327,17 @@ fn process_proof_nodes(
                 node.value
             }
             Node::Extension(node) => {
-                current_path.extend(&node.prefix);
                 num_right_references += visit_child_node(
                     &mut stack,
                     &mut external_references,
                     &proof,
                     &bounds,
-                    first_key.as_ref(),
                     current_path.clone(),
                     node.child,
                 )?;
                 Vec::new()
             }
-            Node::Leaf(node) => {
-                // Child leaves arrive with their partial path appended by
-                // visit_child_node. A root leaf has no parent to do that.
-                if current_path.as_ref().is_empty() {
-                    current_path.extend(&node.partial);
-                }
-                // A right sibling is counted while walking branches. A leaf
-                // sharing the requested prefix may diverge only in its suffix.
-                if empty_suffix && bounds.0.compare_prefix(&current_path).is_le() {
-                    return Err(TrieError::Verify(
-                        "empty suffix proof contains a key at or after the requested start".into(),
-                    ));
-                }
-                node.value
-            }
+            Node::Leaf(node) => node.value,
         };
 
         if !value.is_empty() && current_path == bounds.0 {
@@ -369,13 +353,17 @@ fn process_proof_nodes(
     Ok(result)
 }
 
+/// Classifies the node `child` at `partial_path`: skips it inside the bounds, adds it to
+/// `external_refs` outside them, and pushes it to `stack`, with the path that its keys share, when
+/// it holds a bound.
+///
+/// Returns the number of subtrees found to the right of the bounds.
 fn visit_child_node(
     stack: &mut VecDeque<(Nibbles, Node)>,
     external_refs: &mut Vec<(Nibbles, NodeHash)>,
     proof: &RangeProof,
     (left_bound, right_bound): &(Nibbles, Nibbles),
-    first_key: Option<&Nibbles>,
-    mut partial_path: Nibbles,
+    partial_path: Nibbles,
     child: NodeRef,
 ) -> Result<usize, TrieError> {
     let cmp_l = left_bound.compare_prefix(&partial_path);
@@ -392,49 +380,33 @@ fn visit_child_node(
         unreachable!()
     };
 
+    // left_bound < partial_path && right_bound < partial_path
+    let mut is_right_of_bounds = cmp_l.is_lt() && cmp_r.is_lt();
+
     match proof.get_node(hash)? {
         Some(node) => {
-            // Handle proofs of absences in the left bound.
+            // The path shared by every key below the node: a leaf or an extension adds its own
+            // nibbles.
+            let mut node_path = partial_path.clone();
+            match &node {
+                Node::Leaf(leaf) => node_path.extend(&leaf.partial),
+                Node::Extension(extension) => node_path.extend(&extension.prefix),
+                Node::Branch(_) => {}
+            }
+            // When every key below the node lies on one side of the bounds, its hash stands for
+            // the whole subtree. That can happen even when the path to the node is a prefix of a
+            // bound: a proof of absence of the left bound ends at such a leaf or extension.
             //
-            // When the proof proves an absence, the left bound won't end up in a leaf
-            // and there will not be a path that the external references can follow to
-            // avoid inconsistent trie errors. In those cases, there will be subtrees
-            // completely outside of the verification range. Since we have the hash of
-            // the entire subtree within the proof, we can just treat it as an external
-            // reference and ignore everything inside.
-            //
-            // This optimization should not be a problem because we're the ones that
-            // have computed the hash of the subtree (it's not part of the proof)
-            // therefore we can always be sure it's representing the data the proof has
-            // provided.
-            //
-            // Note: The right bound cannot be a proof of absence because it cannot be
-            //   specified externally, and is always keys.last(). In other words, if
-            //   there is a right bound, it'll always exist.
-            if first_key.is_some_and(|fk| fk.compare_prefix(&partial_path).is_gt()) {
-                // The subtree is not part of the path to the first available key. Treat
-                // the entire subtree as an external reference.
-                //
-                // That is only sound for keys before the left bound. A subtree on the
-                // path to the left bound can also hold keys between it and the first
-                // key, which the range should have returned, and its hash would
-                // reproduce the root just the same.
-                if cmp_l.is_eq() && holds_key_from(proof, partial_path.clone(), node, left_bound)? {
-                    return Err(TrieError::Verify(
-                        "range omits keys between the left bound and the first key".to_string(),
-                    ));
-                }
+            // The hash is only sound for those nodes. One that starts before the left bound may
+            // also hold keys after it, which the range should have returned, and its hash would
+            // reproduce the root just the same. Walking it leaves such keys out of the
+            // reconstructed trie unless the range holds them.
+            is_right_of_bounds = left_bound.compare_prefix(&node_path).is_lt()
+                && right_bound.compare_prefix(&node_path).is_lt();
+            if is_right_of_bounds || left_bound.compare_prefix(&node_path).is_gt() {
                 external_refs.push((partial_path, hash));
             } else {
-                // Append implicit leaf extension when pushing leaves.
-                if let Node::Leaf(node) = &node {
-                    partial_path.extend(&node.partial);
-                }
-                if right_bound.compare_prefix(&partial_path).is_lt() {
-                    external_refs.push((partial_path.clone(), hash));
-                }
-
-                stack.push_back((partial_path, node));
+                stack.push_back((node_path, node));
             }
         }
         None => {
@@ -446,71 +418,7 @@ fn visit_child_node(
         }
     }
 
-    // left_bound < partial_path && right_bound < partial_path
-    let n_right_references = if cmp_l.is_lt() && cmp_r.is_lt() { 1 } else { 0 };
-
-    Ok(n_right_references)
-}
-
-/// Whether the subtree of `node` at `path`, which `left_bound` lies in, holds a key at
-/// or after `left_bound`.
-///
-/// Follows the path to `left_bound` through the proof, which must hold every node on
-/// it. A child to the right of that path holds such a key; one to the left does not.
-fn holds_key_from(
-    proof: &RangeProof,
-    mut path: Nibbles,
-    mut node: Node,
-    left_bound: &Nibbles,
-) -> Result<bool, TrieError> {
-    loop {
-        let (child_path, child) = match node {
-            Node::Branch(branch) => {
-                let mut on_path = None;
-                for (index, choice) in branch.choices.into_iter().enumerate() {
-                    if !choice.is_valid() {
-                        continue;
-                    }
-                    let nibble = u8::try_from(index)
-                        .map_err(|_| TrieError::Verify("branch choice out of range".to_string()))?;
-                    let child_path = path.append_new(nibble);
-                    match left_bound.compare_prefix(&child_path) {
-                        // Every key below this child comes before the bound.
-                        Ordering::Greater => {}
-                        Ordering::Less => return Ok(true),
-                        Ordering::Equal => on_path = Some((child_path, choice)),
-                    }
-                }
-                // A value stored in the branch belongs to a key that is a prefix of
-                // the bound, which sorts before it.
-                match on_path {
-                    Some(next) => next,
-                    None => return Ok(false),
-                }
-            }
-            Node::Extension(extension) => {
-                path.extend(&extension.prefix);
-                match left_bound.compare_prefix(&path) {
-                    Ordering::Greater => return Ok(false),
-                    Ordering::Less => return Ok(true),
-                    Ordering::Equal => (path.clone(), extension.child),
-                }
-            }
-            Node::Leaf(leaf) => {
-                path.extend(&leaf.partial);
-                return Ok(left_bound.compare_prefix(&path).is_le());
-            }
-        };
-        let NodeRef::Hash(hash) = child else {
-            return Err(TrieError::Verify(
-                "decoded proof node holds an unhashed child".to_string(),
-            ));
-        };
-        node = proof
-            .get_node(hash)?
-            .ok_or_else(|| TrieError::Verify(format!("proof node missing: {hash:?}")))?;
-        path = child_path;
-    }
+    Ok(usize::from(is_right_of_bounds))
 }
 
 #[cfg(all(test, feature = "std"))]
