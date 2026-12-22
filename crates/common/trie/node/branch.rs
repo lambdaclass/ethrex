@@ -11,7 +11,7 @@ use crate::{
     node::NodeRemoveResult, node_hash::NodeHash,
 };
 
-use super::{ExtensionNode, LeafNode, Node, NodeRef, ValueOrHash};
+use super::{ExtensionNode, LeafNode, Node, NodeRef, ValueOrHash, external_ref};
 
 /// Branch Node of an an Ethereum Compatible Patricia Merkle Trie
 /// Contains the node's value and the hash of its children nodes
@@ -134,7 +134,8 @@ impl BranchNode {
                 }
                 (choice_ref, value @ ValueOrHash::Hash(hash)) => {
                     if !choice_ref.is_valid() {
-                        *choice_ref = hash.into();
+                        *choice_ref =
+                            external_ref(Nibbles::from_slice(&full_path[next_pos..]), hash);
                     } else if next_pos >= full_path.len() {
                         return Err(TrieError::Verify(
                             "attempt to override proof node with external hash".to_string(),
@@ -161,7 +162,9 @@ impl BranchNode {
         } else if let ValueOrHash::Value(value) = value {
             self.update(value);
         } else {
-            todo!("handle override case (error?)")
+            return Err(TrieError::Verify(
+                "attempt to override proof node with external hash".to_string(),
+            ));
         }
         Ok(())
     }
@@ -233,7 +236,7 @@ impl BranchNode {
                 // Insert external node hash if there are no overrides.
                 (choice_ref, value @ ValueOrHash::Hash(hash)) => {
                     if !choice_ref.is_valid() {
-                        *choice_ref = hash.into();
+                        *choice_ref = external_ref(path, hash);
                     } else if path.is_empty() {
                         return Err(TrieError::Verify(
                             "attempt to override proof node with external hash".to_string(),
@@ -259,8 +262,11 @@ impl BranchNode {
             // Insert into self
             self.update(value);
         } else {
-            // Value in branches don't happen in our use-case.
-            todo!("handle override case (error?)")
+            // The hash names this branch, or the value it keeps: a hostile range proof can do
+            // that, by sending keys below a node it left out of the proof.
+            return Err(TrieError::Verify(
+                "attempt to override proof node with external hash".to_string(),
+            ));
         }
 
         Ok(())
@@ -470,6 +476,86 @@ mod test {
     use super::*;
 
     use crate::{Trie, pmt_node};
+
+    /// A hostile range proof can name a node by its hash where it also sent keys below it, so
+    /// the path runs out at a branch those keys built.
+    #[test]
+    fn insert_hash_at_a_path_ending_at_the_branch_is_an_error() {
+        let trie = Trie::new_temp();
+        let branch = BranchNode::new({
+            let mut choices = BranchNode::EMPTY_CHOICES;
+            choices[2] = NodeHash::Hashed(H256([2; 32])).into();
+            choices[5] = NodeHash::Hashed(H256([5; 32])).into();
+            choices
+        });
+        let hash = || ValueOrHash::Hash(NodeHash::Hashed(H256([0xcd; 32])));
+        for path in [&[][..], &[16]] {
+            let mut node = branch.clone();
+            assert!(matches!(
+                node.insert(trie.db.as_ref(), Nibbles::from_slice(path), hash()),
+                Err(TrieError::Verify(_))
+            ));
+            assert_eq!(node, branch, "path {path:?}");
+            assert!(matches!(
+                node.insert_slice(trie.db.as_ref(), path, 0, hash()),
+                Err(TrieError::Verify(_))
+            ));
+            assert_eq!(node, branch, "path {path:?}");
+        }
+    }
+
+    /// A hash below an empty choice keeps the nibbles in between in an extension, which a second
+    /// hash under the same choice splits where their paths part.
+    #[test]
+    fn hashes_inserted_below_an_empty_choice_keep_their_nibbles() {
+        let trie = Trie::new_temp();
+        let branch = BranchNode::new({
+            let mut choices = BranchNode::EMPTY_CHOICES;
+            choices[0] = NodeHash::Hashed(H256([1; 32])).into();
+            choices[1] = NodeHash::Hashed(H256([2; 32])).into();
+            choices
+        });
+        let first = NodeHash::Hashed(H256([0xaa; 32]));
+        let second = NodeHash::Hashed(H256([0xbb; 32]));
+        let extension = |prefix: &[u8], child: NodeRef| -> NodeRef {
+            Node::from(ExtensionNode::new(Nibbles::from_slice(prefix), child)).into()
+        };
+        let after_first = extension(&[3, 4], first.into());
+        let after_second = extension(
+            &[3],
+            Node::from(BranchNode::new({
+                let mut choices = BranchNode::EMPTY_CHOICES;
+                choices[4] = first.into();
+                choices[5] = second.into();
+                choices
+            }))
+            .into(),
+        );
+
+        let mut node = branch.clone();
+        for (path, hash, expected) in [
+            ([2, 3, 4], first, &after_first),
+            ([2, 3, 5], second, &after_second),
+        ] {
+            node.insert(
+                trie.db.as_ref(),
+                Nibbles::from_slice(&path),
+                ValueOrHash::Hash(hash),
+            )
+            .expect("insert");
+            assert_eq!(&node.choices[2], expected);
+        }
+
+        let mut node = branch;
+        for (path, hash, expected) in [
+            ([2, 3, 4], first, &after_first),
+            ([2, 3, 5], second, &after_second),
+        ] {
+            node.insert_slice(trie.db.as_ref(), &path, 0, ValueOrHash::Hash(hash))
+                .expect("insert");
+            assert_eq!(&node.choices[2], expected);
+        }
+    }
 
     #[test]
     fn new() {

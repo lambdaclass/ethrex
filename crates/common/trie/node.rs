@@ -1568,6 +1568,18 @@ impl From<NodeHash> for ValueOrHash {
     }
 }
 
+/// Reference to an external node, known only by its hash, for a slot `path` nibbles above it.
+///
+/// An extension node covers the nibbles in between, so the node keeps its place in the trie. A
+/// later external node under the same slot splits the extension where their paths part.
+pub(crate) fn external_ref(path: Nibbles, hash: NodeHash) -> NodeRef {
+    if path.is_empty() {
+        hash.into()
+    } else {
+        Node::from(ExtensionNode::new(path, hash.into())).into()
+    }
+}
+
 #[derive(
     Debug,
     Clone,

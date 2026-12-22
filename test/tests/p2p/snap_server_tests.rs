@@ -11,15 +11,15 @@ use ethrex_common::{
     types::{AccountState, AccountStateSlimCodec, Code},
 };
 use ethrex_crypto::NativeCrypto;
-use ethrex_p2p::rlpx::snap::{GetAccountRange, GetByteCodes, GetStorageRanges};
+use ethrex_p2p::rlpx::snap::{GetAccountRange, GetByteCodes, GetStorageRanges, GetTrieNodes};
 use ethrex_p2p::snap::constants::MAX_RESPONSE_BYTES;
 use ethrex_p2p::snap::{
     MAX_SERVE_LOOKUPS, SnapError, process_account_range_request, process_byte_codes_request,
-    process_storage_ranges_request,
+    process_storage_ranges_request, process_trie_nodes_request,
 };
-use ethrex_rlp::{decode::RLPDecode, encode::RLPEncode};
+use ethrex_rlp::{decode::RLPDecode, encode::RLPEncode, error::RLPDecodeError};
 use ethrex_storage::{EngineType, Store};
-use ethrex_trie::{EMPTY_TRIE_HASH, verify_range};
+use ethrex_trie::{EMPTY_TRIE_HASH, Nibbles, TrieError, verify_range};
 
 use lazy_static::lazy_static;
 
@@ -1038,12 +1038,198 @@ async fn byte_codes_clamps_response_bytes() -> Result<(), SnapError> {
     Ok(())
 }
 
-// NOTE: `GetTrieNodes` is bounded the same way — `process_trie_nodes_request` truncates each
-// pathset to the remaining `MAX_SERVE_LOOKUPS` budget before calling `Store::get_trie_nodes`,
-// so the total sub-path descents per request are capped. It gets no dedicated regression test
-// here: exercising it requires a committed state trie readable through `get_trie_nodes`'
-// snapshot-gated `open_state_trie` path, which the direct-write test fixtures don't populate
-// (it goes through the block/layer commit machinery).
+/// Three keys that part at their last two nibbles, so their trie holds a branch 62 nibbles
+/// deep, a branch and a leaf 63 nibbles deep, and two leaves 64 nibbles deep.
+fn keys_parting_at_the_end() -> [H256; 3] {
+    [0x10, 0x11, 0x20].map(|last| {
+        let mut key = H256::repeat_byte(0x5a);
+        key.0[31] = last;
+        key
+    })
+}
+
+/// The compact paths of the nodes under `keys` below the root, and those nodes, each once.
+fn deep_nodes(trie: &ethrex_trie::Trie, keys: &[H256; 3]) -> (Vec<Bytes>, Vec<Bytes>) {
+    let mut paths = Vec::new();
+    let mut nodes = Vec::new();
+    for key in keys {
+        let proof = trie.get_proof(key.as_bytes()).unwrap();
+        for (depth, node) in [62, 63, 64].into_iter().zip(proof.into_iter().skip(1)) {
+            let path = Nibbles::from_raw(key.as_bytes(), false)
+                .slice(0, depth)
+                .encode_compact();
+            if !paths.contains(&path) {
+                paths.push(path);
+                nodes.push(Bytes::from(node));
+            }
+        }
+    }
+    (paths.into_iter().map(Bytes::from).collect(), nodes)
+}
+
+/// The state and storage tries with the keys of [`keys_parting_at_the_end`].
+struct DeepTries {
+    store: Store,
+    root: H256,
+    /// The account that the storage nodes belong to, as a pathset names it.
+    account: Bytes,
+    state_paths: Vec<Bytes>,
+    state_nodes: Vec<Bytes>,
+    storage_paths: Vec<Bytes>,
+    storage_nodes: Vec<Bytes>,
+}
+
+fn setup_deep_tries() -> Result<DeepTries, SnapError> {
+    let keys = keys_parting_at_the_end();
+    let store = Store::new("null", EngineType::InMemory).unwrap();
+    let mut storage_trie = store.open_direct_storage_trie(keys[0], EMPTY_TRIE_HASH)?;
+    for key in &keys {
+        // Long enough for every node to be stored under its hash.
+        let value = U256::from_big_endian(key.as_bytes()).encode_to_vec();
+        storage_trie.insert(key.0.to_vec(), value).unwrap();
+    }
+    let storage_root = storage_trie.hash(&NativeCrypto).unwrap();
+    let mut state_trie = store.open_direct_state_trie(EMPTY_TRIE_HASH)?;
+    for key in &keys {
+        let account = AccountState {
+            nonce: 1,
+            balance: U256::from(key.0[31]),
+            storage_root,
+            code_hash: H256::repeat_byte(0xcc),
+        };
+        state_trie
+            .insert(key.0.to_vec(), account.encode_to_vec())
+            .unwrap();
+    }
+    let root = state_trie.hash(&NativeCrypto).unwrap();
+
+    let (state_paths, state_nodes) = deep_nodes(&state_trie, &keys);
+    let (storage_paths, storage_nodes) = deep_nodes(&storage_trie, &keys);
+    Ok(DeepTries {
+        store,
+        root,
+        account: Bytes::copy_from_slice(keys[0].as_bytes()),
+        state_paths,
+        state_nodes,
+        storage_paths,
+        storage_nodes,
+    })
+}
+
+/// A `GetTrieNodes` path is compact-encoded whatever its length. One of 62 or 63 nibbles takes
+/// 32 bytes, as a key does, and one of 64 takes 33: the state and storage nodes there are
+/// served like any other.
+#[tokio::test]
+async fn trie_nodes_are_served_at_the_deepest_paths() -> Result<(), SnapError> {
+    let DeepTries {
+        store,
+        root,
+        account,
+        state_paths,
+        state_nodes,
+        storage_paths,
+        storage_nodes,
+    } = setup_deep_tries()?;
+    for (paths, nodes) in [
+        (&state_paths, &state_nodes),
+        (&storage_paths, &storage_nodes),
+    ] {
+        let mut lengths: Vec<usize> = paths.iter().map(Bytes::len).collect();
+        lengths.sort_unstable();
+        assert_eq!(lengths, [32, 32, 32, 33, 33]);
+        assert!(nodes.iter().all(|node| node.len() >= 32));
+    }
+
+    // Each state node in a pathset of its own, then the storage nodes in one led by the account.
+    let request = GetTrieNodes {
+        id: 7,
+        root_hash: root,
+        paths: state_paths
+            .iter()
+            .map(|path| vec![path.clone()])
+            .chain([[vec![account], storage_paths].concat()])
+            .collect(),
+        bytes: MAX_RESPONSE_BYTES,
+    };
+    let response = process_trie_nodes_request(request, store).await?;
+    assert_eq!(response.id, 7);
+    assert_eq!(response.nodes, [state_nodes, storage_nodes].concat());
+    Ok(())
+}
+
+/// `GetTrieNodes`: at most `MAX_SERVE_LOOKUPS` paths are looked up per request, and the account
+/// of a storage pathset is one of them. The pathset that reaches the cap is served in part, and
+/// when only its account fits the answer ends before it: the account's hash is not looked up as
+/// the compact path of a state node, whether it reads as one or not.
+#[tokio::test]
+async fn trie_nodes_bounds_lookup_count() -> Result<(), SnapError> {
+    let tries = setup_deep_tries()?;
+    // A path off the state trie, which takes a lookup and is answered with an empty node.
+    let miss = vec![Bytes::from_static(&[0x11])];
+    let state_root = vec![Bytes::new()];
+    let storage = [vec![tries.account], tries.storage_paths].concat();
+    let compact_like_account = vec![Bytes::from_static(&[0x00; 32]), Bytes::new()];
+    for (lookups_left, pathset, served) in [
+        (1, &storage, 0),
+        (1, &compact_like_account, 0),
+        (2, &storage, 1),
+        (3, &storage, 2),
+    ] {
+        let misses = MAX_SERVE_LOOKUPS - lookups_left;
+        let mut paths = vec![miss.clone(); misses];
+        paths.extend([pathset.clone(), state_root.clone()]);
+        let request = GetTrieNodes {
+            id: 7,
+            root_hash: tries.root,
+            paths,
+            bytes: MAX_RESPONSE_BYTES,
+        };
+        let response = process_trie_nodes_request(request, tries.store.clone()).await?;
+        let mut expected = vec![Bytes::new(); misses];
+        expected.extend_from_slice(&tries.storage_nodes[..served]);
+        assert_eq!(response.nodes, expected, "{lookups_left} lookups left");
+    }
+    Ok(())
+}
+
+/// A path longer than the 64 nibbles of a key names no node. It is refused by its length, for a
+/// state node and for a storage node, before it is expanded into nibbles.
+#[tokio::test]
+async fn trie_node_paths_longer_than_a_key_are_refused() -> Result<(), SnapError> {
+    let tries = setup_deep_tries()?;
+    // Every valid first byte of a compact path: even and odd, without and with the leaf flag.
+    for flags in [0x00, 0x15, 0x20, 0x35] {
+        let mut path = vec![0x5a; 1024];
+        path[0] = flags;
+        let path = Bytes::from(path);
+        let request = |pathset| GetTrieNodes {
+            id: 7,
+            root_hash: tries.root,
+            paths: vec![pathset],
+            bytes: MAX_RESPONSE_BYTES,
+        };
+        for pathset in [
+            vec![path.clone()],
+            vec![tries.account.clone(), path.clone()],
+        ] {
+            let result = process_trie_nodes_request(request(pathset), tries.store.clone()).await;
+            assert!(
+                matches!(
+                    result,
+                    Err(SnapError::Trie(TrieError::RLPDecode(
+                        RLPDecodeError::InvalidLength
+                    )))
+                ),
+                "{flags:#x}: {result:?}"
+            );
+        }
+        // As the account of a storage pathset it is no account.
+        let pathset = vec![path, Bytes::new()];
+        let response = process_trie_nodes_request(request(pathset), tries.store.clone()).await?;
+        assert!(response.nodes.is_empty());
+    }
+    Ok(())
+}
 
 // Request-side amplification guard (distinct from the response-byte clamp above): a handler
 // that walks a peer-supplied list must bound the number of *lookups*, not just the response
