@@ -64,7 +64,7 @@ pub enum GenesisError {
     #[error("Fork not supported. Only post-merge networks are supported.")]
     InvalidFork(),
     #[error(
-        "Invalid blob schedule in the genesis file: {0:?}. `max` and `baseFeeUpdateFraction` must be positive, and `target` at most `max`."
+        "Invalid blob schedule in the genesis: {0:?}. `max` and `baseFeeUpdateFraction` must be positive, and `target` at most `max`."
     )]
     InvalidBlobSchedule(ForkBlobSchedule),
     #[error("Failed to open genesis file: {0}")]
@@ -91,9 +91,7 @@ impl TryFrom<&Path> for Genesis {
             warn!("BPO time set but no BPO BlobSchedule found in ChainConfig")
         }
 
-        if let Some(schedule) = genesis.config.invalid_blob_schedule() {
-            return Err(GenesisError::InvalidBlobSchedule(schedule));
-        }
+        genesis.config.validate_blob_schedules()?;
 
         Ok(genesis)
     }
@@ -559,13 +557,18 @@ impl ChainConfig {
             .map(|(_, schedule)| schedule)
     }
 
-    /// The first scheduled entry of the blob schedule that does not define the blob fee
-    /// market, see [`ForkBlobSchedule::is_valid`]. An entry of a fork without an activation
-    /// time is never in force, so it is not checked.
-    fn invalid_blob_schedule(&self) -> Option<ForkBlobSchedule> {
-        self.scheduled_blob_entries()
+    /// Refuses a blob schedule with a scheduled entry that does not define the blob fee
+    /// market, see [`ForkBlobSchedule::is_valid`]; the error holds the first one. An entry of a
+    /// fork without an activation time is never in force, so it is not checked.
+    pub fn validate_blob_schedules(&self) -> Result<(), GenesisError> {
+        let invalid = self
+            .scheduled_blob_entries()
             .map(|(_, schedule)| schedule)
-            .find(|schedule| !schedule.is_valid())
+            .find(|schedule| !schedule.is_valid());
+        match invalid {
+            Some(schedule) => Err(GenesisError::InvalidBlobSchedule(schedule)),
+            None => Ok(()),
+        }
     }
 
     pub fn fork(&self, block_timestamp: u64) -> Fork {

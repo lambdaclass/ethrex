@@ -11147,18 +11147,15 @@ impl Store {
     }
 
     /// Opens (or creates) a store at `store_path` from genesis, applying the
-    /// supplied [`StoreConfig`].
+    /// supplied [`StoreConfig`]. A genesis file that does not load, or whose chain
+    /// config is invalid, is refused before the store is opened.
     pub async fn new_from_genesis_with_config(
         store_path: &Path,
         engine_type: EngineType,
         genesis_path: &str,
         config: StoreConfig,
     ) -> Result<Self, StoreError> {
-        let file = std::fs::File::open(genesis_path)
-            .map_err(|error| StoreError::Custom(format!("Failed to open genesis file: {error}")))?;
-        let reader = std::io::BufReader::new(file);
-        let genesis: Genesis = serde_json::from_reader(reader)
-            .map_err(|e| StoreError::Custom(format!("Failed to deserialize genesis file: {e}")))?;
+        let genesis = Genesis::try_from(Path::new(genesis_path))?;
         let mut store = Self::new_with_config(store_path, engine_type, config)?;
         store.add_initial_state(genesis).await?;
         Ok(store)
@@ -12202,6 +12199,9 @@ impl Store {
         Ok(out)
     }
 
+    /// Seeds the store with the genesis block, its state and the chain config. A
+    /// genesis whose blob schedule is invalid, or that is not the stored one, is
+    /// refused before anything is written.
     pub async fn add_initial_state(&mut self, genesis: Genesis) -> Result<(), StoreError> {
         self.add_initial_state_inner(genesis, false).await
     }
@@ -12228,6 +12228,10 @@ impl Store {
         genesis: Genesis,
         skip_genesis_validation: bool,
     ) -> Result<(), StoreError> {
+        // Not every caller loads the genesis from a file, whose conversion checks this. The
+        // config is applied to a stored genesis too, so it is checked with or without one.
+        genesis.config.validate_blob_schedules()?;
+
         debug!("Storing initial state from genesis");
 
         // Obtain genesis block
