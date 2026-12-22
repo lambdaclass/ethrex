@@ -293,8 +293,9 @@ fn ensure_frame_decode_failure_expected(
 /// Whether a frame transaction's decoding failure is the exception a fixture expects. The
 /// decoder names the field it rejected (`Error decoding field '<name>' of type ...`), and the
 /// field tells the exceptions apart: a frame or a reserved nonce key too wide for its type
-/// breaks the frame format, and a fee of 2**128 or more overflows the fee it names. Any other
-/// decoding failure matches no exception.
+/// breaks the frame format, and a fee of 2**128 or more overflows the fee it names. A fee
+/// with a leading zero or a list in place of a fee overflows nothing: it, like any other
+/// decoding failure, matches no exception.
 pub(super) fn frame_decode_error_is_expected(
     exception: &TransactionExpectedException,
     error: &RLPDecodeError,
@@ -303,12 +304,15 @@ pub(super) fn frame_decode_error_is_expected(
         return false;
     };
     let rejected = |field: &str| message.starts_with(&format!("Error decoding field '{field}' "));
+    // The error of an integer with more bytes than its type. The decoder gives it for an
+    // item that is missing or cut short as well.
+    let too_wide = |field: &str| rejected(field) && message.ends_with(": InvalidLength");
     match exception {
         TransactionExpectedException::Type6InvalidFrameFormat => {
             rejected("frames") || rejected("nonce_keys")
         }
-        TransactionExpectedException::GasPriceOverflow => rejected("max_fee"),
-        TransactionExpectedException::PriorityOverflow => rejected("max_priority_fee_per_gas"),
+        TransactionExpectedException::GasPriceOverflow => too_wide("max_fee"),
+        TransactionExpectedException::PriorityOverflow => too_wide("max_priority_fee_per_gas"),
         _ => false,
     }
 }
@@ -927,6 +931,60 @@ mod tests {
             assert!(ensure_frame_decode_failure_expected(&[expected], &error).is_ok());
             // A decoding failure the fixture does not expect fails the case.
             assert!(ensure_frame_decode_failure_expected(&[], &error).is_err());
+        }
+    }
+
+    /// A fee that fails to decode for anything but its width, one with a leading zero or a
+    /// list in its place, is no fee overflow, although the error names the same field.
+    #[test]
+    fn a_malformed_fee_is_no_fee_overflow() {
+        let no_keys = Vec::<U256>::new().encode_to_vec();
+        let frames = frames_with_gas_limit(0u64);
+        let leading_zero = || Bytes::from(vec![0, 1]);
+        let wide_leading_zero = || Bytes::from(vec![0; 17]);
+        let list = Vec::<U256>::new;
+        let zero = U256::zero();
+        for (fees, field, reason) in [
+            (
+                (leading_zero(), zero).encode_to_vec(),
+                "max_fee",
+                "MalformedData",
+            ),
+            (
+                (wide_leading_zero(), zero).encode_to_vec(),
+                "max_fee",
+                "MalformedData",
+            ),
+            ((list(), zero).encode_to_vec(), "max_fee", "UnexpectedList"),
+            (
+                (zero, leading_zero()).encode_to_vec(),
+                "max_priority_fee_per_gas",
+                "MalformedData",
+            ),
+            (
+                (zero, wide_leading_zero()).encode_to_vec(),
+                "max_priority_fee_per_gas",
+                "MalformedData",
+            ),
+            (
+                (zero, list()).encode_to_vec(),
+                "max_priority_fee_per_gas",
+                "UnexpectedList",
+            ),
+        ] {
+            let error = decode_error(&frame_tx_payload(&no_keys, &frames, &fees));
+            assert_eq!(
+                error,
+                RLPDecodeError::Custom(format!(
+                    "Error decoding field '{field}' of type u128: {reason}"
+                ))
+            );
+            for exception in [GasPriceOverflow, PriorityOverflow, Type6InvalidFrameFormat] {
+                assert!(
+                    !frame_decode_error_is_expected(&exception, &error),
+                    "{exception:?} against {error:?}"
+                );
+            }
         }
     }
 
