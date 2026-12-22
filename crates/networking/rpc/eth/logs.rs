@@ -3428,7 +3428,7 @@ mod tests {
             withdrawals: Default::default(),
         };
         // (transaction index, block-wide log index, emitter) of every log returned.
-        let expected = vec![(0, 0, 1), (1, 1, 2), (1, 2, 3), (3, 3, 5)];
+        let expected = [(0, 0, 1), (1, 1, 2), (1, 2, 3), (3, 3, 5)];
 
         let mut logs = Vec::new();
         collect_receipt_logs(

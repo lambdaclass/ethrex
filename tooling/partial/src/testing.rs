@@ -286,6 +286,7 @@ impl World {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn eip1559(
         &self,
         from: usize,
