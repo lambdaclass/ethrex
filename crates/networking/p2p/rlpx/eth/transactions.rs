@@ -1271,6 +1271,8 @@ mod tests {
                 // A read of the node's store, the fork read before the sidecar is
                 // verified among them, failing says nothing about the delivery.
                 MempoolError::StoreError(StoreError::Custom("the store is unreadable".into())),
+                // The head changed under every validation of a frame transaction.
+                MempoolError::FrameTxHeadChanged,
             ] {
                 assert_eq!(
                     blob_rejection(&local, is_frame),

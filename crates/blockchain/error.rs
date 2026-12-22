@@ -220,10 +220,11 @@ impl MempoolError {
     /// Whether a delivered transaction was refused for a failure of this node that
     /// says nothing about it: a local KZG failure ([`Self::is_local_kzg_failure`]), a
     /// failed read of the node's own store, the fork read before the sidecar is
-    /// verified among them, the header of its own head missing from its store, or a
-    /// frame transaction's validation prefix that could not be simulated here. The peer
-    /// that delivered it is not at fault, and the delivery does not complete the
-    /// request, which is retried.
+    /// verified among them, the header of its own head missing from its store, a frame
+    /// transaction's validation prefix that could not be simulated here, or a head that
+    /// changed each time a frame transaction was validated against it. The peer that
+    /// delivered it is not at fault, and the delivery does not complete the request,
+    /// which is retried.
     pub fn is_local_failure(&self) -> bool {
         self.is_local_kzg_failure()
             || matches!(
@@ -231,6 +232,7 @@ impl MempoolError {
                 MempoolError::StoreError(_)
                     | MempoolError::NoBlockHeaderError
                     | MempoolError::FrameTxValidationUnavailable(_)
+                    | MempoolError::FrameTxHeadChanged
             )
     }
 
@@ -327,6 +329,14 @@ mod tests {
     fn a_missing_head_header_is_a_local_failure() {
         assert!(MempoolError::NoBlockHeaderError.is_local_failure());
         assert!(!MempoolError::NoBlockHeaderError.proves_frame_tx_invalid());
+    }
+
+    /// A frame transaction refused because the head changed under each of its validations is
+    /// as good as one not validated yet: a local failure, proving nothing about it.
+    #[test]
+    fn a_head_that_kept_changing_is_a_local_failure() {
+        assert!(MempoolError::FrameTxHeadChanged.is_local_failure());
+        assert!(!MempoolError::FrameTxHeadChanged.proves_frame_tx_invalid());
     }
 
     #[test]
