@@ -10,6 +10,7 @@ on:
       - "tooling/ef_tests/.fixtures_url_hegota"
       - "crates/vm/levm/**"
       - "crates/common/crypto/**"
+      - "crates/common/rlp/**"
       - "crates/common/types/transaction.rs"
       - ".github/workflows/pr-main_levm.yaml"
       - "tooling/ef_tests/state"
