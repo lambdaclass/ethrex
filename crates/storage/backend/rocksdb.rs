@@ -2811,6 +2811,39 @@ fn cold_block_cache_bytes(block_cache_size: usize, memory_limit: Option<usize>) 
     target.min(block_cache_size / 8)
 }
 
+/// Smallest memory limit for which the archival sidecar gets the larger block caches of
+/// [`archival_sidecar_block_cache_bytes`].
+const ARCHIVAL_SIDECAR_LARGE_HOST_MIN_MEMORY_BYTES: usize = 48 * 1024 * MIB;
+
+/// Hot and cold block cache bytes of the archival sidecar under `EthrexDbHybridBackend`,
+/// which holds the chain history and none of the execution state. The hot cache serves the
+/// header, block number, canonical hash and transaction location lookups, the cold one the
+/// bodies and receipts that log scans and block reads go through, so a scan over many
+/// blocks cannot evict the lookups.
+///
+/// A host with at least 48 GiB gets 64 MiB hot and 128 MiB cold. Any other host, and one
+/// whose memory is unknown, gets 56 MiB hot and 64 MiB cold. The two never exceed
+/// `block_cache_size` together: a smaller budget is split in the same proportion.
+pub(crate) fn archival_sidecar_block_cache_bytes(
+    block_cache_size: usize,
+    memory_limit: Option<usize>,
+) -> (usize, usize) {
+    let (hot, cold) = if memory_limit
+        .is_some_and(|limit| limit >= ARCHIVAL_SIDECAR_LARGE_HOST_MIN_MEMORY_BYTES)
+    {
+        (64 * MIB, 128 * MIB)
+    } else {
+        (56 * MIB, 64 * MIB)
+    };
+    let total = hot + cold;
+    if block_cache_size >= total {
+        return (hot, cold);
+    }
+    // `block_cache_size < total`, so the product fits in a `u128` and the share in a `usize`.
+    let cold = (block_cache_size as u128 * cold as u128 / total as u128) as usize;
+    (block_cache_size - cold, cold)
+}
+
 /// Whether a column family uses the hot block cache. Execution state and the header
 /// lookups that block import and `BLOCKHASH` run on every block stay here, so scans of
 /// historical data in the cold cache can never evict their blocks, indexes or filters.
@@ -2827,6 +2860,13 @@ fn uses_hot_block_cache(cf_name: &str) -> bool {
             | BLOCK_NUMBERS
             | CANONICAL_BLOCK_HASHES
     )
+}
+
+/// [`uses_hot_block_cache`] for the archival sidecar. It holds no execution state, so the
+/// transaction location index joins the header lookups in the hot cache, where the bodies
+/// and receipts that log scans read cannot evict it.
+fn archival_sidecar_uses_hot_block_cache(cf_name: &str) -> bool {
+    uses_hot_block_cache(cf_name) || cf_name == TRANSACTION_LOCATIONS
 }
 
 /// Committed range deletes per table, keyed by table name.
@@ -3019,7 +3059,8 @@ impl RocksDBBackend {
     /// Opens RocksDB as the archival metadata sidecar for `EthrexDbHybridBackend` (headers,
     /// bodies, receipts, block numbers — no live state/trie), capping background compaction
     /// threads and write bandwidth so `rocksdb:low` compactions never steal foreground CPU
-    /// or L3 cache from live block execution.
+    /// or L3 cache from live block execution. Its block caches are sized by
+    /// [`archival_sidecar_block_cache_bytes`], within `block_cache_size`.
     pub(crate) fn open_archival_sidecar(
         path: impl AsRef<Path>,
         block_cache_size: usize,
@@ -3063,7 +3104,12 @@ impl RocksDBBackend {
     ) -> Result<Self, StoreError> {
         Self::validate_block_cache_size(block_cache_size)?;
         let memory_limit = detected_memory_limit_bytes();
-        let cold_cache_bytes = cold_block_cache_bytes(block_cache_size, memory_limit);
+        let (hot_cache_bytes, cold_cache_bytes) = if archival_sidecar {
+            archival_sidecar_block_cache_bytes(block_cache_size, memory_limit)
+        } else {
+            let cold = cold_block_cache_bytes(block_cache_size, memory_limit);
+            (block_cache_size - cold, cold)
+        };
         // Rocksdb optimizations options
         let mut opts = Options::default();
         opts.create_if_missing(true);
@@ -3239,7 +3285,7 @@ impl RocksDBBackend {
                 parse_hyper_clock_entry_charge(entry_charge_override.as_deref(), capacity);
             Cache::new_hyper_clock_cache(capacity, entry_charge)
         };
-        let hot = new_block_cache(block_cache_size - cold_cache_bytes);
+        let hot = new_block_cache(hot_cache_bytes);
         let cold_is_hot = cold_cache_bytes == 0;
         let block_caches = RocksDBBlockCaches {
             cold: if cold_is_hot {
@@ -3249,7 +3295,7 @@ impl RocksDBBackend {
             },
             hot,
             cold_is_hot,
-            capacity: block_cache_size,
+            capacity: hot_cache_bytes + cold_cache_bytes,
         };
 
         // Hybrid Ribbon filter policy for the 4 large account/storage trie and flat-KV CFs:
@@ -3284,7 +3330,12 @@ impl RocksDBBackend {
         let mut cf_descriptors = Vec::new();
         for cf_name in &all_cfs_to_open {
             let mut cf_opts = Options::default();
-            let cache = if uses_hot_block_cache(cf_name) {
+            let uses_hot = if archival_sidecar {
+                archival_sidecar_uses_hot_block_cache(cf_name)
+            } else {
+                uses_hot_block_cache(cf_name)
+            };
+            let cache = if uses_hot {
                 &block_caches.hot
             } else {
                 &block_caches.cold
@@ -5125,6 +5176,130 @@ pub(crate) mod tests {
                 previous = cold;
             }
         }
+    }
+
+    #[test]
+    fn archival_sidecar_caches_follow_the_host_memory_tier() {
+        const GIB: usize = 1024 * MIB;
+        // The default block cache budgets of a constrained and of an unconstrained host.
+        for budget in [8 * GIB + GIB / 2, 12 * GIB] {
+            for (limit, hot, cold) in [
+                (None, 56 * MIB, 64 * MIB),
+                (Some(4 * GIB), 56 * MIB, 64 * MIB),
+                (Some(31 * GIB), 56 * MIB, 64 * MIB),
+                (Some(32 * GIB), 56 * MIB, 64 * MIB),
+                (Some(40 * GIB), 56 * MIB, 64 * MIB),
+                (Some(48 * GIB), 64 * MIB, 128 * MIB),
+                (Some(62 * GIB), 64 * MIB, 128 * MIB),
+                (Some(128 * GIB), 64 * MIB, 128 * MIB),
+            ] {
+                assert_eq!(
+                    archival_sidecar_block_cache_bytes(budget, limit),
+                    (hot, cold),
+                    "{budget} bytes, limit {limit:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn archival_sidecar_caches_never_exceed_a_smaller_budget() {
+        const GIB: usize = 1024 * MIB;
+        for limit in [None, Some(32 * GIB), Some(62 * GIB)] {
+            let (full_hot, full_cold) = archival_sidecar_block_cache_bytes(usize::MAX, limit);
+            let mut previous = (0, 0);
+            // Steps of 1 MiB - 1 byte cross every MiB boundary off its alignment, up to past
+            // the tier's total.
+            for budget in (1..=256 * MIB).step_by(MIB - 1) {
+                let (hot, cold) = archival_sidecar_block_cache_bytes(budget, limit);
+                assert_eq!(
+                    hot + cold,
+                    budget.min(full_hot + full_cold),
+                    "{budget} bytes"
+                );
+                assert!(hot <= full_hot && cold <= full_cold, "{budget} bytes");
+                assert!(
+                    hot >= previous.0 && cold >= previous.1,
+                    "{budget} bytes: {hot}/{cold} after {previous:?}"
+                );
+                previous = (hot, cold);
+            }
+            // The unit tests' 8 MiB budget gives both caches some of it.
+            let (hot, cold) = archival_sidecar_block_cache_bytes(8 * MIB, limit);
+            assert_eq!(hot + cold, 8 * MIB);
+            assert!(hot > MIB && cold > MIB, "{hot}/{cold}");
+            // A budget too small to split leaves the cold cache empty, and the open falls
+            // back to one cache for every column family.
+            assert_eq!(archival_sidecar_block_cache_bytes(1, limit), (1, 0));
+        }
+    }
+
+    #[test]
+    fn archival_sidecar_keeps_the_transaction_index_in_the_hot_block_cache() {
+        for table in TABLES {
+            assert_eq!(
+                archival_sidecar_uses_hot_block_cache(table),
+                uses_hot_block_cache(table) || table == TRANSACTION_LOCATIONS,
+                "{table}"
+            );
+        }
+        assert!(!archival_sidecar_uses_hot_block_cache(BODIES));
+        assert!(!archival_sidecar_uses_hot_block_cache(RECEIPTS_V2));
+    }
+
+    /// The archival sidecar's cold cache SHALL hold the bodies and receipts a scan reads well
+    /// past 8 MiB, and its transaction index SHALL be read into the hot cache.
+    #[test]
+    fn archival_sidecar_cold_cache_holds_bodies_and_receipts_past_8_mib() {
+        const GIB: usize = 1024 * MIB;
+        let dir = tempfile::tempdir().unwrap();
+        let budget = 12 * GIB;
+        let value = vec![7; 16 * 1024];
+        // 12 MiB of bodies and 12 MiB of receipts.
+        let keys: Vec<[u8; 8]> = (0u64..768).map(|n| n.to_be_bytes()).collect();
+        {
+            let backend = RocksDBBackend::open_archival_sidecar(dir.path(), budget).unwrap();
+            let mut tx = backend.begin_write().unwrap();
+            for key in &keys {
+                tx.put(BODIES, key, &value).unwrap();
+                tx.put(RECEIPTS_V2, key, &value).unwrap();
+            }
+            tx.put(TRANSACTION_LOCATIONS, b"key", &value).unwrap();
+            tx.commit().unwrap();
+            backend.flush().unwrap();
+        }
+        // Reopen so every read below is served from an SST file, not the memtable.
+        let backend = RocksDBBackend::open_archival_sidecar(dir.path(), budget).unwrap();
+        let caches = backend.block_caches.as_ref().unwrap();
+        let (hot, cold) = archival_sidecar_block_cache_bytes(budget, detected_memory_limit_bytes());
+        assert_eq!(caches.capacity, hot + cold);
+        assert!(cold >= 64 * MIB, "{cold}");
+        assert!(!caches.cold_is_hot);
+
+        let live = backend.begin_read().unwrap();
+        let hot_before = caches.hot.get_usage();
+        for key in &keys {
+            for table in [BODIES, RECEIPTS_V2] {
+                assert_eq!(
+                    live.get(table, key).unwrap().as_deref(),
+                    Some(value.as_slice())
+                );
+            }
+        }
+        assert!(
+            caches.cold.get_usage() >= 20 * MIB,
+            "{}",
+            caches.cold.get_usage()
+        );
+        assert_eq!(caches.hot.get_usage(), hot_before);
+
+        let cold_before = caches.cold.get_usage();
+        assert_eq!(
+            live.get(TRANSACTION_LOCATIONS, b"key").unwrap().as_deref(),
+            Some(value.as_slice())
+        );
+        assert!(caches.hot.get_usage() > hot_before);
+        assert_eq!(caches.cold.get_usage(), cold_before);
     }
 
     #[test]

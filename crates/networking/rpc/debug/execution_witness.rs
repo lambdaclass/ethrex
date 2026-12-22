@@ -1,8 +1,8 @@
 use std::sync::{
     Arc, LazyLock,
-    atomic::{AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use ethrex_common::types::{
@@ -41,6 +41,21 @@ static WITNESS_BUILDS_WAITING: AtomicUsize = AtomicUsize::new(0);
 /// Most blocks one `debug_executionWitness` range may span. A range re-executes every block
 /// and keeps the state it reads in memory until its witness is out.
 const MAX_WITNESS_BLOCK_RANGE: u64 = 32;
+
+/// How long a range's witness build may run. Past it, the build stops at its next block (or,
+/// on EthrexDB, its next batch of proofs or account's storage replay), or before its witness
+/// is encoded, and the request fails, freeing its permit.
+const WITNESS_RANGE_BUILD_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Sets its flag when dropped: dropped with a request's future, it tells the build the request
+/// started, which runs on without it, that nobody waits for its witness.
+struct StopOnDrop(Arc<AtomicBool>);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
 
 /// Witness builds started, by store (its witness cache's address) and block, so a test counts
 /// only its own builds while other tests build witnesses, even of the same block, in parallel.
@@ -198,8 +213,13 @@ impl ExecutionWitnessRequest {
         // blocks are read there too, once a permit is held, so requests waiting for one hold
         // no blocks. The writes must not cross a deep reorg's layer-cache swap or the journal
         // edge it reads, so deep reorgs are held off (refusing while one is applied) until the
-        // blocking task ends, even if this request is dropped.
+        // blocking task ends, even if this request is dropped. A dropped request, or one whose
+        // build outlives `WITNESS_RANGE_BUILD_TIMEOUT`, stops the build at its next block, or
+        // before its witness is encoded; the blocking task keeps the permit until it returns.
         let permit = build_permit().await?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let _stop_on_drop = StopOnDrop(Arc::clone(&stop));
+        let deadline = Instant::now() + WITNESS_RANGE_BUILD_TIMEOUT;
         let storage = context.storage.clone();
         let blockchain = context.blockchain.clone();
         let deep_reorgs_held_off = blockchain.try_hold_off_deep_reorgs().ok_or_else(|| {
@@ -215,9 +235,16 @@ impl ExecutionWitnessRequest {
             let _permit = permit;
             let _deep_reorgs_held_off = deep_reorgs_held_off;
             let blocks = chain_ending_at(&storage, from_block_number, to_block_number, to_hash)?;
+            let should_stop = || stop.load(Ordering::Relaxed) || Instant::now() >= deadline;
             let execution_witness = runtime
-                .block_on(blockchain.generate_witness_for_blocks(&blocks))
+                .block_on(blockchain.generate_witness_for_blocks_until(&blocks, &should_stop))
                 .map_err(|e| RpcErr::Internal(format!("Failed to build execution witness {e}")))?;
+            // Encoding the witness walks every node of it: a request gone by now gets none.
+            if should_stop() {
+                return Err(RpcErr::Internal(
+                    "Execution witness build stopped before it finished".to_string(),
+                ));
+            }
             let rpc_execution_witness =
                 RpcExecutionWitness::try_from(execution_witness).map_err(|e| {
                     RpcErr::Internal(format!("Failed to create rpc execution witness {e}"))
@@ -468,14 +495,42 @@ mod tests {
     use serde_json::json;
     use std::sync::atomic::Ordering;
 
+    /// A range request dropped while its witness is built SHALL tell the build to stop: the
+    /// guard it holds sets the flag the build asks when the request's future is dropped.
+    #[tokio::test]
+    async fn a_dropped_range_request_tells_its_build_to_stop() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let request = {
+            let stop = Arc::clone(&stop);
+            async move {
+                let _stop_on_drop = StopOnDrop(stop);
+                std::future::pending::<()>().await
+            }
+        };
+        assert!(
+            tokio::time::timeout(Duration::from_millis(10), request)
+                .await
+                .is_err()
+        );
+        assert!(stop.load(Ordering::Relaxed));
+    }
+
     /// A context whose store holds `count` blocks built and imported on the execution-api
     /// genesis, each made canonical, with no witness precomputed.
     async fn context_with_imported_blocks(count: usize) -> (TestContext, Vec<Block>) {
+        let store = Store::new("", EngineType::InMemory).expect("in-memory store");
+        context_with_imported_blocks_in(store, count).await
+    }
+
+    /// [`context_with_imported_blocks`] on `store`.
+    async fn context_with_imported_blocks_in(
+        mut store: Store,
+        count: usize,
+    ) -> (TestContext, Vec<Block>) {
         let genesis: Genesis = serde_json::from_str(include_str!(
             "../../../../fixtures/genesis/execution-api.json"
         ))
         .expect("genesis");
-        let mut store = Store::new("", EngineType::InMemory).expect("in-memory store");
         store
             .add_initial_state(genesis)
             .await
@@ -593,6 +648,23 @@ mod tests {
     #[tokio::test]
     async fn witness_requests_share_one_build_and_wait_for_the_build_in_flight() {
         let (context, blocks) = context_with_imported_blocks(2).await;
+        assert_witness_requests_share_one_build(context, blocks).await;
+    }
+
+    /// The same on EthrexDB, whose witnesses are built from proofs of the parent state and
+    /// written straight as JSON: still the bytes of the re-execution reference's.
+    #[cfg(feature = "ethrexdb")]
+    #[tokio::test]
+    async fn on_ethrexdb_witness_requests_share_one_build_and_wait_for_the_build_in_flight() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store =
+            Store::new(dir.path(), EngineType::EthrexDbHybrid).expect("open ethrexdb store");
+        assert!(store.is_inline_merkle_v2());
+        let (context, blocks) = context_with_imported_blocks_in(store, 2).await;
+        assert_witness_requests_share_one_build(context, blocks).await;
+    }
+
+    async fn assert_witness_requests_share_one_build(context: TestContext, blocks: Vec<Block>) {
         let builds = |block: &Block| witness_builds_started(&context.storage, block.hash());
 
         // Block 1's witness is being built elsewhere, as a block import builds it.

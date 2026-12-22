@@ -333,6 +333,266 @@ async fn raw_ethrexdb_hybrid_open_read_only_blocks_pivot_and_supports_external_c
     );
 }
 
+/// Seeds an EthrexDB hybrid datadir with [`seed_genesis_account`]'s genesis and closes it,
+/// returning the genesis header and the seeded account's address.
+#[cfg(feature = "ethrexdb")]
+async fn seed_ethrexdb_genesis(
+    dir: &std::path::Path,
+) -> (ethrex_common::types::BlockHeader, Address) {
+    let (genesis, addr, _slot, _val, _code) = seed_genesis_account();
+    let header = genesis.get_block().header;
+    let mut store = Store::new(dir, EngineType::EthrexDbHybrid).expect("open hybrid");
+    store.add_initial_state(genesis).await.expect("add genesis");
+    store.shutdown().await.expect("shutdown writer");
+    (header, addr)
+}
+
+#[cfg(feature = "ethrexdb")]
+#[tokio::test]
+async fn raw_read_only_history_view_proof_reader_and_preview_branch_retain_datadir_lock() {
+    use ethrex_storage::api::StorageBackend;
+    use ethrex_storage::api::tables::HEADERS;
+    use ethrex_storage::backend::ethrexdb_hybrid::EthrexDbHybridBackend;
+    use ethrex_storage::{EthrexDbConfig, hash_address};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (genesis_header, addr) = seed_ethrexdb_genesis(dir.path()).await;
+    let open = || {
+        EthrexDbHybridBackend::open_read_only(dir.path(), &EthrexDbConfig::default())
+            .expect("raw open_read_only")
+    };
+
+    // A chain history read view keeps `.ethrex_datadir.lock` (`LOCK_SH`) held, and still
+    // reads, after the backend that opened it drops.
+    let raw_ro = open();
+    let history_view = raw_ro.begin_history_read().expect("begin_history_read");
+    drop(raw_ro);
+    assert!(
+        DatadirLock::try_acquire(dir.path()).is_err(),
+        "sole surviving chain history read view must retain .ethrex_datadir.lock"
+    );
+    assert!(
+        history_view
+            .first_key(HEADERS)
+            .expect("read headers")
+            .is_some(),
+        "chain history read view must still read after the backend drops"
+    );
+    drop(history_view);
+    assert!(
+        DatadirLock::try_acquire(dir.path()).is_ok(),
+        "exclusive lock must succeed once the chain history read view drops"
+    );
+
+    // A proof reader pinning the genesis state keeps the lock held, and still proves, after
+    // the backend drops.
+    let raw_ro = open();
+    let reader = raw_ro
+        .open_inline_merkle_v2_proof_reader(genesis_header.state_root)
+        .expect("open proof reader")
+        .expect("the genesis state must open a proof reader");
+    drop(raw_ro);
+    assert!(
+        DatadirLock::try_acquire(dir.path()).is_err(),
+        "sole surviving proof reader must retain .ethrex_datadir.lock"
+    );
+    let proof = reader
+        .prove_hashed(H256::from_slice(&hash_address(&addr)), &[])
+        .expect("prove after the backend drops");
+    assert_eq!(proof.account.expect("seeded account proven").nonce, 3);
+    drop(reader);
+    assert!(
+        DatadirLock::try_acquire(dir.path()).is_ok(),
+        "exclusive lock must succeed once the proof reader drops"
+    );
+
+    // A preview branch on the genesis block keeps the lock held, and still reads, after the
+    // backend drops.
+    let raw_ro = open();
+    let branch = raw_ro
+        .begin_flat_v2_preview_branch(
+            genesis_header.number,
+            genesis_header.hash(),
+            genesis_header.state_root,
+            1,
+            1 << 20,
+        )
+        .expect("begin preview branch")
+        .expect("the genesis block must open a preview branch");
+    drop(raw_ro);
+    assert!(
+        DatadirLock::try_acquire(dir.path()).is_err(),
+        "sole surviving preview branch must retain .ethrex_datadir.lock"
+    );
+    assert_eq!(branch.state_root(), genesis_header.state_root);
+    assert!(
+        branch
+            .account_storage_root(addr)
+            .expect("storage root after the backend drops")
+            .is_some(),
+        "preview branch must still read the seeded account after the backend drops"
+    );
+    drop(branch);
+    assert!(
+        DatadirLock::try_acquire(dir.path()).is_ok(),
+        "exclusive lock must succeed once the preview branch drops"
+    );
+}
+
+/// Through `Store::open_read_only`, EthrexDB SHALL open a proof reader and a preview branch at
+/// its durable tip, which prove and compute what the writable store did there, and each SHALL
+/// keep an exclusive writer out after the read-only store drops, until the last of them drops.
+#[cfg(feature = "ethrexdb")]
+#[tokio::test]
+async fn store_open_read_only_opens_proof_reader_and_preview_branch_that_retain_datadir_lock() {
+    use ethrex_common::types::{AccountInfo, AccountUpdate};
+    use ethrex_storage::{hash_address, hash_key};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (genesis, addr, slot, _val, code) = seed_genesis_account();
+    let header = genesis.get_block().header;
+    let account_hash = H256::from_slice(&hash_address(&addr));
+    let slot_hash = H256::from_slice(&hash_key(&slot));
+    let mut update = AccountUpdate::new(addr);
+    update.info = Some(AccountInfo {
+        code_hash: code.hash,
+        balance: U256::from(4_000_000_000u64),
+        nonce: 4,
+    });
+    update.added_storage.insert(slot, U256::from(0x4242u64));
+    let updates = [update];
+    let open_branch = |store: &Store| {
+        store
+            .begin_flat_v2_preview_branch(0, header.hash(), header.state_root, 1, 1 << 20)
+            .expect("begin preview branch")
+            .expect("the durable tip opens a preview branch")
+    };
+
+    // What the writable store proves and computes at its durable tip, the genesis block.
+    let (expected_proof, expected_root) = {
+        let mut store = Store::new(dir.path(), EngineType::EthrexDbHybrid).expect("open hybrid");
+        store.add_initial_state(genesis).await.expect("add genesis");
+        let proof = store
+            .open_inline_merkle_v2_proof_reader(header.state_root)
+            .expect("open proof reader")
+            .expect("the genesis state opens a proof reader")
+            .prove_hashed(account_hash, &[slot_hash])
+            .expect("prove on the writable store");
+        let root = open_branch(&store)
+            .apply_block(&updates)
+            .expect("apply on the writable store");
+        store.shutdown().await.expect("shutdown writer");
+        (proof, root)
+    };
+    assert_ne!(expected_root, header.state_root);
+
+    let ro = Store::open_read_only(dir.path()).expect("open read-only");
+    assert_eq!(
+        ro.inline_merkle_v2_durable_head_block(),
+        Some((0, header.hash(), header.state_root))
+    );
+    let reader = ro
+        .open_inline_merkle_v2_proof_reader(header.state_root)
+        .expect("open proof reader")
+        .expect("the durable tip opens a proof reader");
+    let mut branch = open_branch(&ro);
+    drop(ro);
+    assert!(
+        Store::new(dir.path(), EngineType::EthrexDbHybrid).is_err(),
+        "a writer must fail closed while the proof reader and preview branch exist"
+    );
+    assert!(
+        DatadirLock::try_acquire(dir.path()).is_err(),
+        "the proof reader and preview branch must retain .ethrex_datadir.lock"
+    );
+
+    assert_eq!(reader.state_root(), header.state_root);
+    let proof = reader
+        .prove_hashed(account_hash, &[slot_hash])
+        .expect("prove after the read-only store drops");
+    assert_eq!(proof.account, expected_proof.account);
+    assert_eq!(proof.account_proof, expected_proof.account_proof);
+    assert_eq!(proof.storage_proofs, expected_proof.storage_proofs);
+    assert_eq!(
+        branch
+            .apply_block(&updates)
+            .expect("apply after the read-only store drops"),
+        expected_root
+    );
+    drop(reader);
+    assert!(
+        DatadirLock::try_acquire(dir.path()).is_err(),
+        "the preview branch alone must retain .ethrex_datadir.lock"
+    );
+    drop(branch);
+    assert!(
+        DatadirLock::try_acquire(dir.path()).is_ok(),
+        "an exclusive lock must succeed once the last handle drops"
+    );
+}
+
+#[cfg(feature = "ethrexdb")]
+#[tokio::test]
+async fn read_only_backend_history_read_refuses_state_and_retains_datadir_lock() {
+    use ethrex_storage::ReadOnlyBackend;
+    use ethrex_storage::api::StorageBackend;
+    use ethrex_storage::api::tables::{ACCOUNT_FLATKEYVALUE, HEADERS};
+    use ethrex_storage::backend::ethrexdb_hybrid::EthrexDbHybridBackend;
+    use ethrex_storage::{EthrexDbConfig, hash_address};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (_genesis_header, addr) = seed_ethrexdb_genesis(dir.path()).await;
+    let hashed_address: [u8; 32] = hash_address(&addr)
+        .try_into()
+        .expect("hashed address is 32 bytes");
+    let ro = ReadOnlyBackend::new(std::sync::Arc::new(
+        EthrexDbHybridBackend::open_read_only(dir.path(), &EthrexDbConfig::default())
+            .expect("raw open_read_only"),
+    ));
+
+    // The full read view answers the seeded account from the state.
+    let full_view = ro.begin_read().expect("begin_read");
+    assert!(matches!(
+        full_view.get_flat_account_typed(&hashed_address),
+        Some(Ok(Some(_)))
+    ));
+    drop(full_view);
+
+    // The history read view is the backend's chain history view: it reads the chain history
+    // and refuses the state.
+    let history_view = ro.begin_history_read().expect("begin_history_read");
+    assert!(
+        history_view
+            .first_key(HEADERS)
+            .expect("read headers")
+            .is_some()
+    );
+    assert!(
+        matches!(
+            history_view.get_flat_account_typed(&hashed_address),
+            Some(Err(_))
+        ),
+        "history read view must refuse typed account reads"
+    );
+    assert!(
+        history_view
+            .get(ACCOUNT_FLATKEYVALUE, &hashed_address)
+            .is_err(),
+        "history read view must refuse state table reads"
+    );
+
+    drop(ro);
+    assert!(
+        DatadirLock::try_acquire(dir.path()).is_err(),
+        "sole surviving history read view must retain .ethrex_datadir.lock"
+    );
+    drop(history_view);
+    assert!(
+        DatadirLock::try_acquire(dir.path()).is_ok(),
+        "exclusive lock must succeed once the history read view drops"
+    );
+}
+
 #[tokio::test]
 async fn store_open_read_only_rocksdb_enforces_datadir_lock_live_writer_and_escaping_view_lifetime()
 {

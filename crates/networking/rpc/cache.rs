@@ -3,7 +3,9 @@
 //! for any request id, without reading, decoding, executing or serializing anything; each
 //! block's fee history fields, so a fee history over blocks seen before reads nothing; and
 //! what a log scan reads of each block, its header's logs bloom and its logs, so a scan
-//! over blocks seen before reads nothing either.
+//! over blocks seen before reads nothing either. Each block's logs are summarized too, in a
+//! few kilobytes, so a scan whose filter matches none of them answers it without its logs
+//! long after the logs themselves are evicted.
 //!
 //! Entries are keyed by block hash. A hash fixes the block's header and body, and with
 //! them its receipts, so a reorg changes which hash a block number resolves to but never
@@ -44,7 +46,7 @@ use std::{
 use bytes::Bytes;
 use ethereum_types::Bloom;
 use ethrex_common::{
-    H256, U256,
+    Address, H256, U256,
     types::{BlockHash, BlockHeader, BlockNumber, Log},
 };
 use lru::LruCache;
@@ -90,6 +92,14 @@ const LOG_HEADER_CACHE_BYTES: usize = 4 * 1024 * 1024;
 /// Byte budget of the blocks' logs: a busy mainnet block's take a few hundred kilobytes,
 /// so this keeps those of a few hundred blocks.
 const BLOCK_LOGS_CACHE_BYTES: usize = 48 * 1024 * 1024;
+/// Byte budget of the blocks' log summaries: four bytes per address and topic a block
+/// logs, some thousands of them for a busy mainnet block, so this keeps the summaries of
+/// thousands of blocks, many times the blocks whose logs are kept.
+const LOG_SUMMARY_CACHE_BYTES: usize = 32 * 1024 * 1024;
+/// Most fingerprints a block's log summary is built from, repeats included: as many as one
+/// shard of the summaries' cache holds, past which no summary of the block is kept.
+const MAX_LOG_SUMMARY_FINGERPRINTS: usize =
+    LOG_SUMMARY_CACHE_BYTES / SHARDS / std::mem::size_of::<u32>();
 /// Bytes charged per entry beyond its result: the key, the LRU node and its table slot.
 const ENTRY_OVERHEAD: usize = 128;
 /// Fewest transactions for which a build recovers senders and builds results in parallel.
@@ -121,6 +131,16 @@ pub struct RpcResultCache {
     log_headers: ByteBoundedCache<BlockHash, LogHeader>,
     /// Each block's logs, by its hash, for blocks whose receipts are all stored.
     block_logs: ByteBoundedCache<BlockHash, Arc<BlockLogs>>,
+    /// A summary of each block's logs, by its hash, for blocks whose receipts are all
+    /// stored.
+    log_summaries: ByteBoundedCache<BlockHash, Arc<BlockLogSummary>>,
+    /// Blocks a log summary ruled out, counted so tests can tell that scans used them.
+    #[cfg(test)]
+    summary_rejections: std::sync::atomic::AtomicUsize,
+    /// Run around each header run of a log scan reading through this cache, so tests can
+    /// move the chain between runs.
+    #[cfg(test)]
+    header_run_hook: std::sync::Mutex<Option<HeaderRunHook>>,
     block_builds: SingleFlight<(BlockHash, bool), Outcome<Bytes>>,
     receipt_builds: SingleFlight<BlockHash, Outcome<Arc<BlockReceiptsJson>>>,
     trace_builds: SingleFlight<TraceCacheKey, Bytes>,
@@ -153,6 +173,32 @@ impl Default for RpcResultCache {
 
 impl RpcResultCache {
     fn new(block_bytes: usize, receipt_bytes: usize, trace_bytes: usize) -> Self {
+        Self::with_block_logs_bytes(
+            block_bytes,
+            receipt_bytes,
+            trace_bytes,
+            BLOCK_LOGS_CACHE_BYTES,
+        )
+    }
+
+    /// The default cache, with no room for the blocks' logs, so log scans fall back on the
+    /// log summaries alone.
+    #[cfg(test)]
+    pub(crate) fn without_block_logs() -> Self {
+        Self::with_block_logs_bytes(
+            BLOCK_CACHE_BYTES,
+            RECEIPTS_CACHE_BYTES,
+            TRACE_CACHE_BYTES,
+            0,
+        )
+    }
+
+    fn with_block_logs_bytes(
+        block_bytes: usize,
+        receipt_bytes: usize,
+        trace_bytes: usize,
+        block_logs_bytes: usize,
+    ) -> Self {
         let cores = std::thread::available_parallelism().map_or(4, |cores| cores.get());
         Self {
             blocks: ByteBoundedCache::new(block_bytes),
@@ -164,7 +210,12 @@ impl RpcResultCache {
             tx_locations: ByteBoundedCache::new(TX_LOCATION_CACHE_BYTES),
             fee_history: ByteBoundedCache::new(FEE_HISTORY_CACHE_BYTES),
             log_headers: ByteBoundedCache::new(LOG_HEADER_CACHE_BYTES),
-            block_logs: ByteBoundedCache::new(BLOCK_LOGS_CACHE_BYTES),
+            block_logs: ByteBoundedCache::new(block_logs_bytes),
+            log_summaries: ByteBoundedCache::new(LOG_SUMMARY_CACHE_BYTES),
+            #[cfg(test)]
+            summary_rejections: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            header_run_hook: std::sync::Mutex::new(None),
             block_builds: SingleFlight::default(),
             receipt_builds: SingleFlight::default(),
             trace_builds: SingleFlight::default(),
@@ -370,6 +421,51 @@ impl RpcResultCache {
         self.block_logs.insert(hash, logs, size);
     }
 
+    /// The summary of block `hash`'s logs, if kept.
+    pub(crate) fn cached_log_summary(&self, hash: &BlockHash) -> Option<Arc<BlockLogSummary>> {
+        self.log_summaries.get(hash)
+    }
+
+    /// Keeps `summary`, the summary of the logs of block `hash`, whose receipts are all
+    /// stored.
+    pub(crate) fn insert_log_summary(&self, hash: BlockHash, summary: BlockLogSummary) {
+        let size = summary.weight();
+        self.log_summaries.insert(hash, Arc::new(summary), size);
+    }
+
+    /// Counts a block a log summary ruled out.
+    #[cfg(test)]
+    pub(crate) fn note_summary_rejection(&self) {
+        self.summary_rejections
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Blocks log summaries ruled out so far.
+    #[cfg(test)]
+    pub(crate) fn summary_rejections(&self) -> usize {
+        self.summary_rejections
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Sets the hook run around each header run of the log scans reading through this
+    /// cache.
+    #[cfg(test)]
+    pub(crate) fn set_header_run_hook(&self, hook: HeaderRunHook) {
+        *self
+            .header_run_hook
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(hook);
+    }
+
+    /// The hook run around each header run, if set.
+    #[cfg(test)]
+    pub(crate) fn header_run_hook(&self) -> Option<HeaderRunHook> {
+        self.header_run_hook
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
     /// Waits for a turn to build a single-block result.
     pub(crate) async fn build_permit(&self) -> Result<OwnedSemaphorePermit, RpcErr> {
         Arc::clone(&self.build_permits)
@@ -396,6 +492,15 @@ impl RpcResultCache {
     #[cfg(test)]
     pub(crate) fn available_scan_permits(&self) -> usize {
         self.scan_permits.available_permits()
+    }
+
+    /// Takes every build permit, as builds that never end would.
+    #[cfg(test)]
+    pub(crate) fn take_all_build_permits(&self) -> tokio::sync::SemaphorePermit<'_> {
+        let all = u32::try_from(self.build_permits.available_permits()).unwrap_or(u32::MAX);
+        self.build_permits
+            .try_acquire_many(all)
+            .expect("no build permit is taken yet")
     }
 
     /// Takes every scan permit, as scans that never end would.
@@ -465,6 +570,103 @@ impl BlockLogs {
         std::mem::size_of::<Self>()
             .saturating_add(logs)
             .saturating_add(self.tx_hashes.len() * std::mem::size_of::<std::sync::OnceLock<H256>>())
+    }
+}
+
+/// A hook run around a header run of a log scan, handed the run's first block and the read
+/// of the run, which it calls once.
+#[cfg(test)]
+pub(crate) type HeaderRunHook = Arc<dyn Fn(BlockNumber, &mut dyn FnMut()) + Send + Sync>;
+
+/// What a log scan needs to know of a block to rule it out: the addresses its logs come
+/// from and the topics they hold at each position, as 32-bit fingerprints, and the most
+/// topics a log holds. Built from all the logs of a block whose receipts are all stored, so
+/// a block it rules out has no log a scan of its receipts would match.
+///
+/// A fingerprint names a value at its place (the address, or the topic at its position)
+/// and nothing else, and the same value always gets the same one, so a value the block
+/// logs is always found. Two values can share one, so a block the summary does not rule
+/// out may still have no matching log: such a block is scanned in full.
+#[derive(Debug, Default)]
+pub(crate) struct BlockLogSummary {
+    /// The fingerprints of every address that logged and of every topic at its position,
+    /// sorted, without repeats.
+    fingerprints: Box<[u32]>,
+    /// The most topics a log of the block holds, `None` when the block has no log.
+    most_topics: Option<usize>,
+}
+
+impl BlockLogSummary {
+    /// The summary of a block whose logs are `logs`, each its address and topics, or `None`
+    /// for a block of more than [`MAX_LOG_SUMMARY_FINGERPRINTS`] addresses and topics, whose
+    /// summary the cache could not keep: it is not built past that many.
+    pub(crate) fn of<'a>(
+        logs: impl IntoIterator<Item = (&'a Address, &'a [H256])>,
+    ) -> Option<Self> {
+        let mut fingerprints = Vec::new();
+        let mut most_topics = None;
+        for (address, topics) in logs {
+            if fingerprints.len().saturating_add(1 + topics.len()) > MAX_LOG_SUMMARY_FINGERPRINTS {
+                return None;
+            }
+            fingerprints.push(LogFingerprint::address(address).0);
+            fingerprints.extend(
+                topics
+                    .iter()
+                    .enumerate()
+                    .map(|(position, topic)| LogFingerprint::topic(position, topic).0),
+            );
+            // `None`, no log yet, orders below any count.
+            most_topics = most_topics.max(Some(topics.len()));
+        }
+        fingerprints.sort_unstable();
+        fingerprints.dedup();
+        Some(Self {
+            fingerprints: fingerprints.into_boxed_slice(),
+            most_topics,
+        })
+    }
+
+    /// Whether some log of the block may hold at least `topics` topics.
+    pub(crate) fn may_have_log_with_topics(&self, topics: usize) -> bool {
+        self.most_topics.is_some_and(|most| topics <= most)
+    }
+
+    /// Whether the block may have logged the value of `fingerprint` at its place.
+    pub(crate) fn may_hold(&self, fingerprint: LogFingerprint) -> bool {
+        self.fingerprints.binary_search(&fingerprint.0).is_ok()
+    }
+
+    fn weight(&self) -> usize {
+        std::mem::size_of::<Self>() + std::mem::size_of_val(&*self.fingerprints)
+    }
+}
+
+/// The fingerprint of an address or topic of a log, at its place, as [`BlockLogSummary`]
+/// keeps them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LogFingerprint(u32);
+
+impl LogFingerprint {
+    /// The fingerprint of `address` as the address of a log.
+    pub(crate) fn address(address: &Address) -> Self {
+        Self::of(None, address.as_bytes())
+    }
+
+    /// The fingerprint of `topic` as the topic at `position` of a log.
+    pub(crate) fn topic(position: usize, topic: &H256) -> Self {
+        Self::of(Some(position), topic.as_bytes())
+    }
+
+    /// Hashed with keys drawn once per process, which every summary and filter shares, so
+    /// no one can choose values whose fingerprints collide.
+    fn of(position: Option<usize>, bytes: &[u8]) -> Self {
+        static KEYS: OnceLock<RandomState> = OnceLock::new();
+        let hash = KEYS
+            .get_or_init(RandomState::new)
+            .hash_one((position, bytes));
+        // The high half: the hasher's output is uniform in every bit.
+        Self((hash >> 32) as u32)
     }
 }
 
@@ -979,6 +1181,32 @@ mod tests {
             let shard = shard.lock().unwrap();
             (bytes + shard.bytes, entries + shard.entries.len())
         })
+    }
+
+    /// A block's log summary SHALL be built from up to as many addresses and topics as one
+    /// shard of the summaries' cache holds, repeats included, and SHALL not be built at all
+    /// past that, rather than kept without some of them.
+    #[test]
+    fn log_summaries_past_a_shard_of_fingerprints_are_not_built() {
+        let address = Address::repeat_byte(1);
+        let topics = [
+            H256::repeat_byte(2),
+            H256::repeat_byte(3),
+            H256::repeat_byte(4),
+        ];
+        // An address and three topics per log.
+        let logs_fitting = MAX_LOG_SUMMARY_FINGERPRINTS / 4;
+        let logs = |count: usize| std::iter::repeat_n((&address, topics.as_slice()), count);
+        let summary = BlockLogSummary::of(logs(logs_fitting)).unwrap();
+        assert_eq!(summary.fingerprints.len(), 4);
+        assert!(summary.may_hold(LogFingerprint::address(&address)));
+        assert!(summary.weight() + ENTRY_OVERHEAD <= LOG_SUMMARY_CACHE_BYTES / SHARDS);
+        assert!(BlockLogSummary::of(logs(logs_fitting + 1)).is_none());
+        let cache = RpcResultCache::default();
+        if let Some(summary) = BlockLogSummary::of(logs(logs_fitting + 1)) {
+            cache.insert_log_summary(H256::zero(), summary);
+        }
+        assert!(cache.cached_log_summary(&H256::zero()).is_none());
     }
 
     /// Entries SHALL be found until evicted, the least recently used first, and a shard

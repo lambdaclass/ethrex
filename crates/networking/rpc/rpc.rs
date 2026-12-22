@@ -1251,6 +1251,28 @@ where
     result
 }
 
+/// Records `result`, the answer to `req` that took `elapsed`, in the RPC metrics, as
+/// [`record_rpc_call`] records a call it times.
+fn record_rpc_answer(
+    req: &RpcRequest,
+    elapsed: std::time::Duration,
+    result: &Result<RpcOutput, RpcErr>,
+) {
+    let namespace = match req.namespace() {
+        Ok(RpcNamespace::Engine) => "engine",
+        _ => "rpc",
+    };
+    let method = req.method.as_str();
+    ethrex_metrics::rpc::METRICS_RPC_DURATION
+        .with_label_values(&[namespace, method])
+        .observe(elapsed.as_secs_f64());
+    let outcome = match result {
+        Ok(_) => RpcOutcome::Success,
+        Err(err) => RpcOutcome::Error(get_error_kind(err)),
+    };
+    record_rpc_outcome(namespace, method, outcome);
+}
+
 fn get_error_kind(err: &RpcErr) -> &'static str {
     match err {
         RpcErr::MethodNotFound(_) => "MethodNotFound",
@@ -3042,14 +3064,22 @@ async fn ws_upgrade_handler(
     ws: WebSocketUpgrade,
     State(ctx): State<Arc<RpcApiContext>>,
 ) -> axum::response::Response {
-    limit_websocket_messages(ws).on_upgrade(|socket| async move {
-        let route_context = Arc::clone(&ctx);
-        serve_websocket(socket, (*ctx).clone(), move |req| {
-            let context = Arc::clone(&route_context);
-            async move { dispatch_public_request(&req, &context).await }
-        })
-        .await;
+    limit_websocket_messages(ws).on_upgrade(|socket| serve_public_websocket(socket, ctx))
+}
+
+/// Serves a public WebSocket connection as [`serve_websocket`] does, with each request
+/// served as [`dispatch_public_request`] serves it and each message as
+/// [`serve_public_message`] does, so a batch shares its account reads as over HTTP.
+async fn serve_public_websocket(mut socket: WebSocket, context: Arc<RpcApiContext>) {
+    let route_context = Arc::clone(&context);
+    let route = move |request: RpcRequest| {
+        let context = Arc::clone(&route_context);
+        async move { dispatch_public_request(&request, &context).await }
+    };
+    run_connection(&mut WsTransport(&mut socket), &context, &route, |wrapper| {
+        spawn_public(wrapper, Arc::clone(&context))
     })
+    .await;
 }
 
 /// Graceful-shutdown future for the RPC servers: completes on SIGINT (Ctrl+C) or when
@@ -3192,15 +3222,71 @@ pub(crate) async fn serve_public_body(
     if let Some(err) = validate_batch(&wrapper) {
         return serde_json::to_vec(&err).unwrap_or_default().into();
     }
+    serve_public_message(wrapper, context).await
+}
+
+/// The response to a message on a public endpoint, one request or a batch, as HTTP,
+/// WebSocket and IPC serve it, each request as [`dispatch_public_request`] serves it. The
+/// `eth_getBalance` and `eth_getTransactionCount` requests of a batch share their state
+/// reads (see [`eth::account::BatchAccountReads`]).
+pub(crate) async fn serve_public_message(
+    wrapper: RpcRequestWrapper,
+    context: &RpcApiContext,
+) -> ResponseBytes {
     match wrapper {
         RpcRequestWrapper::Single(request) => serve_public_request(&request, context).await,
         RpcRequestWrapper::Multiple(requests) => {
+            // A batch whose answers may depend on the order its requests run in reads no
+            // account ahead of them.
+            let shared_reads = if requests
+                .iter()
+                .any(|request| is_order_sensitive(&request.method))
+            {
+                eth::account::BatchAccountReads::default()
+            } else {
+                eth::account::BatchAccountReads::read(
+                    requests
+                        .iter()
+                        .filter(|request| public_namespace(request, context).is_ok()),
+                    context,
+                )
+                .await
+            };
+            let shared_reads = &shared_reads;
             serve_batch(requests, |request| async move {
+                if let Some(response) = serve_shared_account_read(&request, context, shared_reads) {
+                    return response;
+                }
                 serve_public_request(&request, context).await
             })
             .await
         }
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Requests this thread answered from a batch's shared account reads, counted so tests
+    /// can tell that batches share them.
+    static SHARED_ACCOUNT_READ_ANSWERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// [`serve_public_request`] for a request of a batch whose account `reads` holds: checked
+/// as on its own, answered from `reads`, and recorded as taking the time from the start of
+/// the batch's reads to its answer. `None` for any other request.
+fn serve_shared_account_read(
+    request: &RpcRequest,
+    context: &RpcApiContext,
+    reads: &eth::account::BatchAccountReads,
+) -> Option<ResponseBytes> {
+    if public_namespace(request, context).is_err() {
+        return None;
+    }
+    let (result, reads_started) = reads.answer(request)?;
+    #[cfg(test)]
+    SHARED_ACCOUNT_READ_ANSWERS.with(|answers| answers.set(answers.get() + 1));
+    record_rpc_answer(request, reads_started.elapsed(), &result);
+    Some(response_parts(&request.id, result))
 }
 
 /// The response to one request on a public endpoint.
@@ -3864,6 +3950,31 @@ where
     O: Into<RpcOutput> + Send + 'static,
     E: Into<RpcErrorMetadata> + Send + 'static,
 {
+    spawn_served(wrapper, move |wrapper| async move {
+        serve_routed(wrapper, &route).await
+    })
+}
+
+/// [`spawn_routed`] for a public connection, whose requests [`dispatch_public_request`]
+/// serves: the message is served as [`serve_public_message`] serves it.
+pub(crate) fn spawn_public(
+    wrapper: RpcRequestWrapper,
+    context: Arc<RpcApiContext>,
+) -> impl std::future::Future<Output = ResponseBytes> {
+    spawn_served(wrapper, move |wrapper| async move {
+        serve_public_message(wrapper, &context).await
+    })
+}
+
+/// Serves `wrapper` with `serve` on a task of its own, as [`spawn_routed`] does.
+fn spawn_served<S, SF>(
+    wrapper: RpcRequestWrapper,
+    serve: S,
+) -> impl std::future::Future<Output = ResponseBytes>
+where
+    S: FnOnce(RpcRequestWrapper) -> SF,
+    SF: std::future::Future<Output = ResponseBytes> + Send + 'static,
+{
     let ids: Vec<RpcRequestId> = match &wrapper {
         RpcRequestWrapper::Single(request) => vec![request.id.clone()],
         RpcRequestWrapper::Multiple(requests) => {
@@ -3871,9 +3982,7 @@ where
         }
     };
     let batch = matches!(wrapper, RpcRequestWrapper::Multiple(_));
-    let mut task = AbortOnDrop(tokio::spawn(
-        async move { serve_routed(wrapper, &route).await },
-    ));
+    let mut task = AbortOnDrop(tokio::spawn(serve(wrapper)));
     async move {
         match (&mut task.0).await {
             Ok(response) => response,
@@ -6512,6 +6621,122 @@ mod tests {
         server.await.unwrap().unwrap();
     }
 
+    /// A batch of account reads sharing blocks SHALL answer with the JSON array of the
+    /// responses its requests get one by one, byte for byte, in their order and with their
+    /// ids: repeated ids, accounts and blocks, both methods for one account, blocks named by
+    /// tag, number and hash or left out, `pending`, an unknown block, bad params and other
+    /// methods in between. So SHALL such a batch holding an order-sensitive request, which
+    /// shares no read.
+    #[tokio::test]
+    async fn batches_sharing_account_reads_answer_as_their_requests_one_by_one() {
+        let storage = crate::test_utils::setup_store().await;
+        crate::test_utils::add_legacy_tx_blocks(&storage, 2, 2).await;
+        let genesis_hash = format!(
+            "{:#x}",
+            storage.get_block_header(0).unwrap().unwrap().hash()
+        );
+        let context = default_context_with_storage(storage).await;
+        let funded = r#""0x0000000000000000000000000000000000000000""#;
+        let with_nonce = r#""0x00000961ef480eb55e80d19ad83579a64c007002""#;
+        let read = |id: &str, method: &str, params: String| {
+            format!(r#"{{"jsonrpc":"2.0","id":{id},"method":"{method}","params":{params}}}"#)
+        };
+        let reads = vec![
+            read("1", "eth_getBalance", format!(r#"[{funded},"earliest"]"#)),
+            read(
+                "2",
+                "eth_getTransactionCount",
+                format!(r#"[{with_nonce},"earliest"]"#),
+            ),
+            read("3", "eth_chainId", "[]".to_string()),
+            read("4", "eth_getBalance", format!(r#"[{funded},"earliest"]"#)),
+            read(
+                "4",
+                "eth_getTransactionCount",
+                format!(r#"[{funded},"earliest"]"#),
+            ),
+            read(
+                r#""five""#,
+                "eth_getBalance",
+                format!(r#"[{with_nonce},"0x0"]"#),
+            ),
+            read("6", "eth_getBalance", format!(r#"[{funded},"0x0"]"#)),
+            read(
+                "7",
+                "eth_getBalance",
+                format!(r#"[{funded},"{genesis_hash}"]"#),
+            ),
+            read(
+                "8",
+                "eth_getTransactionCount",
+                format!(r#"[{with_nonce},{{"blockHash":"{genesis_hash}"}}]"#),
+            ),
+            read("9", "eth_getBalance", format!("[{funded}]")),
+            read(
+                "10",
+                "eth_getTransactionCount",
+                format!(r#"[{with_nonce},"latest"]"#),
+            ),
+            read(
+                "11",
+                "eth_getTransactionCount",
+                format!(r#"[{with_nonce},"pending"]"#),
+            ),
+            read(
+                "12",
+                "eth_getTransactionCount",
+                format!(r#"[{funded},"pending"]"#),
+            ),
+            read("13", "eth_getBalance", format!(r#"[{funded},"0x99"]"#)),
+            read(
+                "14",
+                "eth_getTransactionCount",
+                format!(r#"[{with_nonce},"0x99"]"#),
+            ),
+            read("15", "eth_getBalance", r#"["0x12","earliest"]"#.to_string()),
+            read("16", "eth_getBalance", "[]".to_string()),
+            read("17", "eth_getCode", format!(r#"[{funded},"earliest"]"#)),
+        ];
+        let mut with_send = reads.clone();
+        with_send.insert(
+            3,
+            read("18", "eth_sendRawTransaction", r#"["0x00"]"#.to_string()),
+        );
+        let answered = || SHARED_ACCOUNT_READ_ANSWERS.with(std::cell::Cell::get);
+        // Every request naming a block another one names, other than `pending`, is answered
+        // from the shared reads, unless the batch holds an order-sensitive request, over
+        // HTTP and over WebSocket and IPC, whose messages are served on tasks of their own.
+        for (requests, shared) in [(reads, 12), (with_send, 0)] {
+            let body = format!("[{}]", requests.join(","));
+            let mut expected = b"[".to_vec();
+            for (index, request) in requests.iter().enumerate() {
+                if index > 0 {
+                    expected.push(b',');
+                }
+                let response =
+                    serve_public_request(&serde_json::from_str(request).unwrap(), &context).await;
+                expected.extend_from_slice(&response.into_vec());
+            }
+            expected.push(b']');
+            let expected = String::from_utf8(expected).unwrap();
+            let answered_before = answered();
+            let served = serve_public_body(&context, serde_json::from_str(&body))
+                .await
+                .into_vec();
+            assert_eq!(String::from_utf8(served).unwrap(), expected);
+            assert_eq!(answered() - answered_before, shared);
+            let answered_before = answered();
+            let served = spawn_public(
+                serde_json::from_str(&body).unwrap(),
+                Arc::new(context.clone()),
+            )
+            .await
+            .into_vec();
+            assert_eq!(String::from_utf8(served).unwrap(), expected);
+            assert_eq!(answered() - answered_before, shared);
+        }
+    }
+
     /// A batch holding large results SHALL reach HTTP/1.1 and cleartext HTTP/2 clients as
     /// the JSON array of the responses its requests get one by one, byte for byte, with its
     /// exact length declared and never chunked, its large results kept as they are.
@@ -8247,5 +8472,187 @@ mod tests {
         ] {
             assert!(!is_new_payload_method(m), "did not expect {m} to match");
         }
+    }
+
+    /// Chain history requests SHALL open no EthrexDB state snapshot, cold or warm:
+    /// `eth_getLogs` by range and by block hash, `eth_feeHistory` with rewards,
+    /// `eth_getBlockByNumber` at numbers and at every tag but `pending`, and
+    /// `eth_getBlockReceipts`, and the same requests for blocks the store is missing or
+    /// holds without receipts. They read headers, bodies, receipts and the chain's metadata
+    /// alone, all of it kept apart from the state.
+    #[cfg(feature = "ethrexdb")]
+    #[tokio::test]
+    async fn chain_history_requests_open_no_ethrexdb_state_snapshot() {
+        use ethrex_common::types::{BlockBody, Log, Receipt, Transaction, TxType, bloom_from_logs};
+        use ethrex_crypto::NativeCrypto;
+        use ethrex_storage::api::StorageBackend;
+        use ethrex_storage::backend::ethrexdb_hybrid::EthrexDbHybridBackend;
+        use serde_json::json;
+
+        let dir = tempfile::tempdir().unwrap();
+        let backend = Arc::new(EthrexDbHybridBackend::open(dir.path(), 16 * 1024 * 1024).unwrap());
+        let mut storage = Store::from_backend_for_test(backend.clone(), dir.path()).unwrap();
+        let genesis: Genesis =
+            serde_json::from_str(include_str!("../../../fixtures/genesis/l1.json")).unwrap();
+        storage.add_initial_state(genesis).await.unwrap();
+        let genesis_header = storage.get_block_header(0).unwrap().unwrap();
+        let root = genesis_header.state_root;
+        assert_eq!(backend.inline_merkle_v2_head_root(), Some(root));
+
+        // Blocks 1 to 6, each with two signed, logging transactions; block 5's receipts are
+        // not stored.
+        let (mut parent_number, mut parent_hash) = (0, genesis_header.hash());
+        let mut canonical = Vec::new();
+        for number in 1..=6u64 {
+            let transactions: Vec<Transaction> = (1..=2)
+                .map(|nonce| crate::test_utils::legacy_tx_for_test(number * 10 + nonce))
+                .collect();
+            let receipts: Vec<Receipt> = (0..2u64)
+                .map(|index| {
+                    let log = Log {
+                        address: H160::from_low_u64_be(0xA0 + index),
+                        topics: vec![H256::from_low_u64_be(number)],
+                        data: Default::default(),
+                    };
+                    Receipt::new(TxType::Legacy, true, 21_000 * (index + 1), vec![log])
+                })
+                .collect();
+            let logs: Vec<Log> = receipts
+                .iter()
+                .flat_map(|receipt| receipt.logs.clone())
+                .collect();
+            let header = BlockHeader {
+                parent_hash,
+                number,
+                state_root: root,
+                gas_limit: genesis_header.gas_limit,
+                gas_used: 42_000,
+                base_fee_per_gas: Some(1_000_000_000),
+                timestamp: genesis_header.timestamp + 12 * number,
+                logs_bloom: bloom_from_logs(&logs, &NativeCrypto),
+                ..Default::default()
+            };
+            let hash = header.hash();
+            backend
+                .commit_flat_v2_block(parent_number, parent_hash, root, number, hash, None, &[])
+                .unwrap();
+            storage
+                .add_block(Block::new(
+                    header,
+                    BlockBody {
+                        transactions,
+                        ommers: Default::default(),
+                        withdrawals: Default::default(),
+                    },
+                ))
+                .await
+                .unwrap();
+            if number != 5 {
+                storage.add_receipts(hash, receipts).await.unwrap();
+            }
+            canonical.push((number, hash));
+            (parent_number, parent_hash) = (number, hash);
+        }
+        let hashes: Vec<String> = canonical
+            .iter()
+            .map(|(_, hash)| format!("{hash:#x}"))
+            .collect();
+        let hash_of = |number: usize| hashes[number - 1].clone();
+        let (head_number, head_hash) = canonical.pop().unwrap();
+        storage
+            .forkchoice_update(canonical.clone(), head_number, head_hash, Some(3), Some(2))
+            .await
+            .unwrap();
+        let context = default_context_with_storage(storage).await;
+
+        let requests = [
+            (
+                "eth_getLogs",
+                json!([{"fromBlock": "0x1", "toBlock": "0x4"}]),
+            ),
+            (
+                "eth_getLogs",
+                json!([{"fromBlock": "0x2", "toBlock": "0x4", "address": format!("{:#x}", H160::from_low_u64_be(0xA1))}]),
+            ),
+            (
+                "eth_getLogs",
+                json!([{"fromBlock": "earliest", "toBlock": "safe"}]),
+            ),
+            (
+                "eth_getLogs",
+                json!([{"fromBlock": "finalized", "toBlock": "latest"}]),
+            ),
+            ("eth_getLogs", json!([{"blockHash": hash_of(3)}])),
+            ("eth_getLogs", json!([{"blockHash": hash_of(5)}])),
+            (
+                "eth_getLogs",
+                json!([{"blockHash": format!("{:#x}", H256::repeat_byte(7))}]),
+            ),
+            ("eth_feeHistory", json!(["0x3", "0x4", [25, 75]])),
+            ("eth_feeHistory", json!(["0x2", "latest", [50]])),
+            ("eth_feeHistory", json!(["0x4", "safe", []])),
+            ("eth_getBlockByNumber", json!(["0x2", false])),
+            ("eth_getBlockByNumber", json!(["0x4", true])),
+            ("eth_getBlockByNumber", json!(["safe", false])),
+            ("eth_getBlockByNumber", json!(["finalized", true])),
+            ("eth_getBlockByNumber", json!(["latest", false])),
+            ("eth_getBlockByNumber", json!(["earliest", false])),
+            ("eth_getBlockByNumber", json!(["0x99", false])),
+            ("eth_getBlockReceipts", json!(["0x3"])),
+            ("eth_getBlockReceipts", json!([hash_of(4)])),
+            ("eth_getBlockReceipts", json!(["safe"])),
+            ("eth_getBlockReceipts", json!(["0x5"])),
+            ("eth_getBlockReceipts", json!(["0x99"])),
+        ];
+        let opened_before = backend.state_snapshots_opened();
+        for (method, params) in &requests {
+            let request: RpcRequest = serde_json::from_value(
+                json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}),
+            )
+            .unwrap();
+            let cold = serve_public_request(&request, &context).await.into_vec();
+            let warm = serve_public_request(&request, &context).await.into_vec();
+            let cold = String::from_utf8(cold).unwrap();
+            assert_eq!(cold, String::from_utf8(warm).unwrap(), "{method} {params}");
+            assert_eq!(
+                backend.state_snapshots_opened(),
+                opened_before,
+                "{method} {params}: {cold}"
+            );
+        }
+        // The requests above did reach the chain history, and some failed on what it lacks.
+        let served = |method: &str, params: Value| {
+            let request: RpcRequest = serde_json::from_value(
+                json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}),
+            )
+            .unwrap();
+            let context = &context;
+            async move {
+                let served = serve_public_request(&request, context).await.into_vec();
+                serde_json::from_slice::<Value>(&served).unwrap()
+            }
+        };
+        let logs = served("eth_getLogs", requests[0].1.clone()).await;
+        assert_eq!(logs["result"].as_array().map(Vec::len), Some(8), "{logs}");
+        let missing = served("eth_getLogs", requests[3].1.clone()).await;
+        assert!(missing["error"].is_object(), "{missing}");
+        let safe = served("eth_getBlockByNumber", requests[12].1.clone()).await;
+        assert_eq!(safe["result"]["number"], "0x3", "{safe}");
+        let finalized = served("eth_getBlockByNumber", requests[13].1.clone()).await;
+        assert_eq!(finalized["result"]["number"], "0x2", "{finalized}");
+        let receipts = served("eth_getBlockReceipts", requests[17].1.clone()).await;
+        assert_eq!(
+            receipts["result"].as_array().map(Vec::len),
+            Some(2),
+            "{receipts}"
+        );
+        // Reading the state does open snapshots.
+        let balance = served(
+            "eth_getBalance",
+            json!(["0x0000000000000000000000000000000000000000", "latest"]),
+        )
+        .await;
+        assert!(balance["result"].is_string(), "{balance}");
+        assert!(backend.state_snapshots_opened() > opened_before);
     }
 }

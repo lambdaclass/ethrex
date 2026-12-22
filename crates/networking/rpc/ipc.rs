@@ -33,7 +33,7 @@ use crate::{
         run_connection,
     },
     response::{ResponseBytes, null_id_error_bytes},
-    rpc::{RpcApiContext, RpcRequestWrapper, dispatch_public_request, spawn_routed},
+    rpc::{RpcApiContext, RpcRequestWrapper, dispatch_public_request, spawn_public},
     utils::{RpcErr, RpcRequest},
 };
 
@@ -192,13 +192,14 @@ pub(crate) async fn serve_ipc_connection(stream: UnixStream, context: RpcApiCont
         buffer: BytesMut::with_capacity(8 * 1024),
         incomplete: false,
     };
-    let route_context = std::sync::Arc::new(context.clone());
+    let shared_context = std::sync::Arc::new(context.clone());
+    let route_context = std::sync::Arc::clone(&shared_context);
     let route = move |request: RpcRequest| {
         let context = std::sync::Arc::clone(&route_context);
         async move { dispatch_public_request(&request, &context).await }
     };
     run_connection(&mut transport, &context, &route, |wrapper| {
-        spawn_routed(wrapper, route.clone())
+        spawn_public(wrapper, std::sync::Arc::clone(&shared_context))
     })
     .await;
 }

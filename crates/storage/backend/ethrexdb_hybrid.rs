@@ -15,6 +15,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use arc_swap::{ArcSwap, ArcSwapOption};
 use bytes::Bytes;
@@ -29,12 +30,15 @@ use crate::api::tables::{
     STORAGE_TRIE_NODES,
 };
 use crate::api::{
-    BulkAccountIter, FlatStateSlotOpener, InlineMerkleV2PrefetchHandle, InlineMerkleV2Session,
+    BulkAccountIter, CanonicalCheckpointAdvance, CanonicalCheckpointOutcome,
+    CanonicalCheckpointRequest, ExtendedBlocksSource, ExtendedBlocksVisitor, FlatStateSlotOpener,
+    InlineMerkleV2PrefetchHandle, InlineMerkleV2PreviewBranch, InlineMerkleV2Session,
     PinnedSliceResult, PrefixResult, RocksDbStats, SaveHotPagesOutcome, ShardedBulkLoadSession,
     ShardedFlatStateSource, SpeculativeBatchResult, SstFilterProbe, StagedInlineMerkleV2Pivot,
-    StorageBackend, StorageLockedView, StorageReadView, StorageWriteBatch, V2CommitOutput,
+    StorageBackend, StorageLockedView, StorageReadView, StorageWriteBatch, V2BranchGuard,
+    V2BranchLock, V2CommitOutput,
 };
-use crate::backend::chain_history::{ChainHistoryStore, RocksDbChainHistory};
+use crate::backend::chain_history::{CHAIN_HISTORY_TABLES, ChainHistoryStore, RocksDbChainHistory};
 use crate::backend::ira_arena::{
     IraArenaConfig, IraPinMetrics, IraReadArena, ira_arena_enabled, ira_telemetry_enabled,
 };
@@ -47,12 +51,13 @@ use rustc_hash::FxHashMap;
 
 use ethrexdb::codec::{FlatAccountRow, rlp_decode_u256, rlp_encode_u256_stack};
 use ethrexdb::{
-    AccountHash, AccountState, At, BlockId, BranchLimits, BulkConfig, BulkError, CodeSlab, Config,
-    Database, EMPTY_TRIE_HASH, EthrexSessionPrefetchHandle, EthrexStateStore, FlatBlockUpdate,
-    H256, IoError, KeyTag, LeafDirStats, NibblePath, NodeKey, PageStore, PathUpdate,
-    PosixFileStore, ReadSnapshot, SlotHash, StateDiff, StorageFilterStats, TranslatedEthrexKey,
-    U256 as DbU256, V2BlockCommitSession, V6ShardedBulkSession, default_lidx_path, hash_address,
-    hash_slot, keccak256, translate_ethrex_key,
+    AccountHash, AccountState, At, BlockId, BranchError, BranchLimits, BulkConfig, BulkError,
+    CodeSlab, Config, Database, EMPTY_TRIE_HASH, EthrexSessionPrefetchHandle, EthrexStateStore,
+    FlatBlockUpdate, H256, IoError, KeyTag, LeafDirStats, NibblePath, NodeKey, PageStore,
+    PathUpdate, PosixFileStore, ReadSnapshot, RingError, SlotHash, StateBranch, StateDiff,
+    StorageFilterStats, TranslatedEthrexKey, U256 as DbU256, V2BlockCommitSession,
+    V6ShardedBulkSession, default_lidx_path, hash_address, hash_slot, keccak256,
+    translate_ethrex_key,
 };
 
 #[cfg(target_os = "linux")]
@@ -416,10 +421,12 @@ fn is_block_canonical_in_history<H: ChainHistoryStore>(
 /// Returns `true` iff the live in-memory `state_store` genuinely holds `manifest`'s target block
 /// or a canonical descendant of it — preventing an abandoned competing pivot from ever
 /// masquerading as a committed installation when the sidecar already holds the target block.
+/// The target's state snapshot is opened through `begin_snapshot`.
 fn live_state_matches_committed_manifest<H: ChainHistoryStore>(
     state_store: &EthrexStateStore,
     history: &H,
     manifest: &PivotInstallManifest,
+    begin_snapshot: impl FnOnce(&Database, At) -> ethrexdb::Result<ReadSnapshot>,
 ) -> Result<bool, StoreError> {
     let db = state_store.database();
     let target = BlockId {
@@ -431,10 +438,7 @@ fn live_state_matches_committed_manifest<H: ChainHistoryStore>(
     if live_durable == target || db.head_block() == target {
         return Ok(true);
     }
-    if db
-        .begin_read(At::BlockHash(target.hash))
-        .is_ok_and(|snap| snap.block() == target)
-    {
+    if begin_snapshot(db, At::BlockHash(target.hash)).is_ok_and(|snap| snap.block() == target) {
         return Ok(true);
     }
     if live_durable.number > target.number {
@@ -533,7 +537,10 @@ fn try_reconcile_committed_pivot_manifest<H: ChainHistoryStore>(
         return Ok(false);
     }
     if let Some(state_store) = live_state
-        && !live_state_matches_committed_manifest(state_store, history, &manifest)?
+        // Before any backend is open, so nothing counts this snapshot.
+        && !live_state_matches_committed_manifest(state_store, history, &manifest, |db, at| {
+            db.begin_read(at)
+        })?
     {
         return Ok(false);
     }
@@ -760,6 +767,9 @@ fn map_db_err(err: ethrexdb::DbError) -> StoreError {
                 ethrex_common::H256::from(expected.0),
                 ethrex_common::H256::from(actual.0),
             )))
+        }
+        ethrexdb::DbError::Ring(RingError::OverlayBudgetExceeded { used, budget }) => {
+            StoreError::OverlayBudgetExceeded { used, budget }
         }
         other => StoreError::Custom(format!("ethrexdb: {other}")),
     }
@@ -1821,8 +1831,8 @@ fn save_sflt_best_effort(db: &Database, default_sflt: &Path) {
 
 /// Collapse ordered Ethereum `AccountUpdate`s into canonical `ethrexdb` flat-update vectors,
 /// faithfully preserving producer-order `removed`, `removed_storage`, post-wipe storage writes,
-/// and zero-value slot deletions. Shared by both canonical commits (`commit_flat_v2_block`) and
-/// non-publishing isolated previews (`preview_flat_v2_state_root`).
+/// and zero-value slot deletions. Shared by canonical commits (`commit_flat_v2_block`) and
+/// non-publishing isolated previews (`preview_flat_v2_state_root`, `EthrexDbPreviewBranch`).
 #[allow(clippy::type_complexity)]
 fn collapse_account_updates_to_flat(
     updates: &[ethrex_common::types::AccountUpdate],
@@ -1914,6 +1924,189 @@ fn collapse_account_updates_to_flat(
     }
 
     (accounts, storage, wiped_storages)
+}
+
+/// Opens a private branch on the held block `(parent_block_number, parent_block_hash,
+/// parent_state_root)`, or `None` when that exact block is not in the readable window.
+fn begin_held_block_branch(
+    db: &Database,
+    parent_block_number: u64,
+    parent_block_hash: ethrex_common::H256,
+    parent_state_root: ethrex_common::H256,
+    limits: BranchLimits,
+) -> Result<Option<StateBranch>, StoreError> {
+    let expected_parent = BlockId {
+        number: parent_block_number,
+        hash: H256(parent_block_hash.0),
+        state_root: H256(parent_state_root.0),
+    };
+    match db.begin_branch(At::BlockHash(expected_parent.hash), limits) {
+        Ok(b) if b.block() == expected_parent => Ok(Some(b)),
+        Ok(_) | Err(ethrexdb::DbError::StateUnavailable) => {
+            // Freshly initialized empty block-0 DBs before genesis hash binding use
+            // `H256::ZERO` as their initial block hash.
+            let head = db.head_block();
+            if parent_block_number == 0
+                && head.number == 0
+                && head.hash == H256::ZERO
+                && head.state_root == expected_parent.state_root
+            {
+                match db.begin_branch(At::Head, limits) {
+                    Ok(b) if b.block() == head => Ok(Some(b)),
+                    Ok(_) | Err(ethrexdb::DbError::StateUnavailable) => Ok(None),
+                    Err(e) => Err(map_db_err(e)),
+                }
+            } else {
+                Ok(None)
+            }
+        }
+        Err(e) => Err(map_db_err(e)),
+    }
+}
+
+/// Bytes each private layer of a preview branch holds that [`StateBranch`]'s overlay estimate
+/// leaves out: its boxed bloom filter, about 27 KiB, plus some slack. Charged against the
+/// branch's budget on top of the estimate, which itself still excludes temporary work and
+/// Merkle caches.
+const PREVIEW_LAYER_FIXED_BYTES: usize = 32 * 1024;
+/// The least the overlay estimate charges for an account a block changes and for a storage
+/// slot it writes, zero included: their flat rows alone, before any Merkle node.
+const PREVIEW_MIN_ACCOUNT_BYTES: usize = 128;
+const PREVIEW_MIN_SLOT_BYTES: usize = 160;
+
+/// [`InlineMerkleV2PreviewBranch`] over an owned [`StateBranch`]. Every block with state
+/// changes becomes the next private height after the tip, whatever number the caller's block
+/// has: [`StateBranch::apply`] only takes consecutive heights, and the numbers of the caller's
+/// blocks may skip the ones that changed nothing.
+struct EthrexDbPreviewBranch {
+    branch: StateBranch,
+    /// The budget for the overlay estimate plus [`PREVIEW_LAYER_FIXED_BYTES`] per layer.
+    max_overlay_bytes: usize,
+    // Declared LAST so `branch` drops BEFORE releasing `.ethrex_datadir.lock`.
+    _datadir_lock: Option<Arc<dyn std::any::Any + Send + Sync>>,
+}
+
+/// The bytes `branch` charges against its budget: its overlay estimate and the fixed cost of
+/// each of its layers.
+fn preview_charged_bytes(branch: &StateBranch) -> usize {
+    branch
+        .estimated_overlay_bytes()
+        .saturating_add(branch.depth().saturating_mul(PREVIEW_LAYER_FIXED_BYTES))
+}
+
+/// A lower bound on the overlay estimate of a block changing `accounts` accounts and writing
+/// `slots` storage slots: their flat rows alone.
+fn preview_least_rows_bytes(accounts: usize, slots: usize) -> usize {
+    accounts
+        .saturating_mul(PREVIEW_MIN_ACCOUNT_BYTES)
+        .saturating_add(slots.saturating_mul(PREVIEW_MIN_SLOT_BYTES))
+}
+
+/// A lower bound on the overlay estimate of a block with `updates`, one per address: the
+/// flat rows of the accounts they change and of the slots they write. A removed account is
+/// charged its tombstone alone, since [`collapse_account_updates_to_flat`] drops the slots
+/// its update carries.
+fn preview_least_overlay_bytes(updates: &[ethrex_common::types::AccountUpdate]) -> usize {
+    let (accounts, slots) = updates
+        .iter()
+        .fold((0usize, 0usize), |(accounts, slots), update| {
+            let changes_account = update.removed
+                || update.removed_storage
+                || update.info.is_some()
+                || !update.added_storage.is_empty();
+            let written = if update.removed {
+                0
+            } else {
+                update.added_storage.len()
+            };
+            (
+                accounts.saturating_add(usize::from(changes_account)),
+                slots.saturating_add(written),
+            )
+        });
+    preview_least_rows_bytes(accounts, slots)
+}
+
+impl EthrexDbPreviewBranch {
+    /// Refuses a next layer whose overlay estimate is at least `least_overlay_bytes` when the
+    /// branch's charge, that layer's fixed cost and those bytes overflow the budget.
+    fn ensure_next_layer_fits(&self, least_overlay_bytes: usize) -> Result<(), StoreError> {
+        let least_bytes = preview_charged_bytes(&self.branch)
+            .saturating_add(PREVIEW_LAYER_FIXED_BYTES)
+            .saturating_add(least_overlay_bytes);
+        if least_bytes > self.max_overlay_bytes {
+            return Err(StoreError::PreviewOverlayBudgetExceeded {
+                limit: self.max_overlay_bytes,
+            });
+        }
+        Ok(())
+    }
+}
+
+impl InlineMerkleV2PreviewBranch for EthrexDbPreviewBranch {
+    fn state_root(&self) -> ethrex_common::H256 {
+        ethrex_common::H256::from(self.branch.state_root().0)
+    }
+
+    fn apply_block(
+        &mut self,
+        updates: &[ethrex_common::types::AccountUpdate],
+    ) -> Result<ethrex_common::H256, StoreError> {
+        if updates.is_empty() {
+            return Ok(self.state_root());
+        }
+        let limit = self.max_overlay_bytes;
+        let over_budget = || StoreError::PreviewOverlayBudgetExceeded { limit };
+        // A block whose rows alone cannot fit is refused before it is collapsed and its Merkle
+        // overlay built, the work the budget is there to bound.
+        self.ensure_next_layer_fits(preview_least_overlay_bytes(updates))?;
+        let parent = self.branch.block();
+        let Some(block_number) = parent.number.checked_add(1) else {
+            return Err(StoreError::Custom(
+                "ethrexdb preview block number overflow".to_string(),
+            ));
+        };
+        let (accounts, storage, wiped_storages) = collapse_account_updates_to_flat(updates);
+        let child = self
+            .branch
+            .apply(&FlatBlockUpdate {
+                parent,
+                block_number,
+                block_hash: H256::ZERO,
+                accounts,
+                storage,
+                wiped_storages,
+            })
+            .map_err(|e| match e {
+                BranchError::OverlayLimit { .. } => over_budget(),
+                other => StoreError::Custom(format!("ethrexdb preview branch error: {other}")),
+            })?;
+        if preview_charged_bytes(&child) > limit {
+            return Err(over_budget());
+        }
+        self.branch = child;
+        Ok(self.state_root())
+    }
+
+    fn account_storage_root(
+        &self,
+        address: ethrex_common::Address,
+    ) -> Result<Option<ethrex_common::H256>, StoreError> {
+        Ok(self
+            .branch
+            .snapshot()
+            .account(hash_address(&address.0))
+            .map_err(map_db_err)?
+            .map(|account| ethrex_common::H256::from(account.storage_root.0)))
+    }
+
+    fn estimated_overlay_bytes(&self) -> usize {
+        preview_charged_bytes(&self.branch)
+    }
+
+    fn ensure_rows_fit(&self, accounts: usize, slots: usize) -> Result<(), StoreError> {
+        self.ensure_next_layer_fits(preview_least_rows_bytes(accounts, slots))
+    }
 }
 
 #[inline]
@@ -4209,6 +4402,139 @@ impl Drop for HotPagesPeriodicGuard<'_> {
     }
 }
 
+/// How much state EthrexDB may hold above its durable checkpoint.
+#[derive(Clone, Copy)]
+struct UnsealedLimits {
+    ring_capacity: usize,
+    overlay_budget_bytes: usize,
+}
+
+impl Default for UnsealedLimits {
+    fn default() -> Self {
+        Self {
+            ring_capacity: DEFAULT_RING_CAPACITY,
+            overlay_budget_bytes: DEFAULT_OVERLAY_BUDGET_BYTES,
+        }
+    }
+}
+
+/// What [`EthrexDbHybridBackend::flush_or_checkpoint_canonical`] seals.
+enum CheckpointTarget<'a> {
+    /// The newest canonical block whose data is on disk, or the newest canonical ancestor of
+    /// the blocks being extended that the store gave, when that is older.
+    CanonicalTip,
+    /// This block, if it is canonical, unless it is past the newest canonical ancestor of a
+    /// block being extended that the store gave.
+    Block(ethrex_common::H256),
+    /// A block below the canonical tip, picked as the request says.
+    BelowCanonicalTip(&'a CanonicalCheckpointRequest<'a>),
+}
+
+#[derive(Clone, Copy)]
+struct SelectedCheckpoint {
+    number: u64,
+    hash: ethrex_common::H256,
+    canonical_head: u64,
+}
+
+/// How many times a [`CanonicalCheckpointRequest`] picks its target again because a block was
+/// registered as being extended while it picked one, before it gives up.
+const MAX_CHECKPOINT_SELECTIONS: usize = 8;
+
+enum CheckpointReservation<'a> {
+    Reserved(SelectedCheckpoint, InFlightCheckpointGuard<'a>),
+    NothingEligible,
+    NotAdmitted,
+    /// See [`CanonicalCheckpointOutcome::DeferredByContention`].
+    Contended,
+}
+
+/// Withdraws the reservation of a checkpoint's target when it drops, which is after the target
+/// was sealed, or after `sealed_rollback_floor` covers it, unless nothing was sealed. Armed as
+/// the target is published (see [`EthrexDbHybridBackend::publish_checkpoint_target`]), so a
+/// panic at any point after that withdraws it too.
+struct InFlightCheckpointGuard<'a> {
+    floor: &'a AtomicU64,
+    target: &'a Mutex<Option<(u64, ethrex_common::H256)>>,
+}
+
+impl Drop for InFlightCheckpointGuard<'_> {
+    fn drop(&mut self) {
+        self.floor.store(0, Ordering::Release);
+        // A panic while the target was being published poisons its lock, and must not leave the
+        // target reserved.
+        *self
+            .target
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+}
+
+/// Number of the newest canonical block above `durable` that is `(number, hash)` or one of its
+/// ancestors, following stored headers; `None` when the walk reaches `durable` or a header it
+/// needs is missing.
+fn canonical_ancestor_above(
+    view: &dyn StorageReadView,
+    mut number: u64,
+    mut hash: ethrex_common::H256,
+    durable: u64,
+) -> Result<Option<u64>, StoreError> {
+    while number > durable {
+        let canonical = view
+            .get(CANONICAL_BLOCK_HASHES, &number.to_le_bytes())?
+            .map(|bytes| ethrex_common::H256::decode(&bytes))
+            .transpose()?;
+        if canonical == Some(hash) {
+            return Ok(Some(number));
+        }
+        let Some(header_bytes) = view.get(HEADERS, &hash.encode_to_vec())? else {
+            return Ok(None);
+        };
+        let header = ethrex_common::types::BlockHeader::decode(&header_bytes)?;
+        if header.number != number {
+            return Ok(None);
+        }
+        hash = header.parent_hash;
+        number -= 1;
+    }
+    Ok(None)
+}
+
+/// The newest block a checkpoint may seal while children are being committed on `extended`:
+/// the oldest of their newest canonical ancestors above `durable`, or `durable` for one whose
+/// ancestry does not reach the canonical chain above it, as there is no telling where it
+/// forked. `None` without such blocks.
+fn extended_blocks_bound(
+    view: &dyn StorageReadView,
+    durable: u64,
+    extended: &[(u64, ethrex_common::H256)],
+) -> Result<Option<u64>, StoreError> {
+    let mut bound: Option<u64> = None;
+    for &(number, hash) in extended {
+        let fork_point = canonical_ancestor_above(view, number, hash, durable)?.unwrap_or(durable);
+        bound = Some(bound.map_or(fork_point, |bound| bound.min(fork_point)));
+    }
+    Ok(bound)
+}
+
+/// Records in `overlay_budget_exhausted` whether the last commit was refused for exceeding the
+/// overlay budget.
+fn note_commit_result<T>(overlay_budget_exhausted: &AtomicBool, result: &Result<T, StoreError>) {
+    match result {
+        Ok(_) => overlay_budget_exhausted.store(false, Ordering::Release),
+        Err(StoreError::OverlayBudgetExceeded { .. }) => {
+            overlay_budget_exhausted.store(true, Ordering::Release)
+        }
+        Err(_) => {}
+    }
+}
+
+#[cfg(test)]
+pub(crate) type CheckpointReservedHook = Arc<dyn Fn() + Send + Sync>;
+
+#[cfg(any(test, feature = "testing"))]
+pub type SnapshotOpenHook = Arc<dyn Fn(ethrex_common::H256) + Send + Sync>;
+
 pub struct EthrexDbHybridBackend<H: ChainHistoryStore = RocksDbChainHistory> {
     dir: PathBuf,
     /// Opaque per-instance ownership token verified before finalizing a [`EthrexDbShardedBulkSession`]
@@ -4218,7 +4544,8 @@ pub struct EthrexDbHybridBackend<H: ChainHistoryStore = RocksDbChainHistory> {
     state_store: ArcSwap<EthrexStateStore>,
     /// Strict global lock hierarchy (never acquire out of order):
     /// `fcu_lock` (async) -> `fcu_commit_lock` (async) -> `swap_lock` -> `ckpt_lock` ->
-    /// `v2_branch_lock` -> `pub_fence` -> `in_flight_ckpt_target` (leaf).
+    /// `v2_branch_lock` -> `pub_fence` -> `in_flight_ckpt_target` -> the list of blocks being
+    /// extended that a [`CanonicalCheckpointRequest`] reads (leaf).
     swap_lock: Mutex<()>,
     pub_fence: Arc<PublicationFence>,
     base_cfg: Config,
@@ -4234,7 +4561,7 @@ pub struct EthrexDbHybridBackend<H: ChainHistoryStore = RocksDbChainHistory> {
     ckpt_lock: Mutex<()>,
     /// Shared Format v2 branch-mutation and canonical-publication lock. Serializes execution,
     /// reconciliation, rollback, FCU canonical RocksDB commits, and checkpoint target selection.
-    v2_branch_lock: Mutex<()>,
+    v2_branch_lock: V2BranchLock,
     /// Target block number of the currently in-flight `checkpoint_through` (0 when idle).
     /// Combined with `durable_head().block.number` and `sealed_rollback_floor`, this keeps
     /// `inline_merkle_v2_can_extend_block` and `inline_merkle_v2_rollback_floor` exact during
@@ -4245,8 +4572,25 @@ pub struct EthrexDbHybridBackend<H: ChainHistoryStore = RocksDbChainHistory> {
     /// Reset only when a new database is swapped in via bulk load.
     sealed_rollback_floor: AtomicU64,
     /// Exact `(block_number, block_hash)` target of the currently in-flight `checkpoint_through`.
-    /// Leaf lock: never acquire any other lock while holding `in_flight_ckpt_target`.
+    /// While holding it, take no lock but the list of blocks being extended, which a canonical
+    /// checkpoint reads to reserve its target.
     in_flight_ckpt_target: Mutex<Option<(u64, ethrex_common::H256)>>,
+    /// Reads the blocks being extended that the store gave (see
+    /// [`StorageBackend::set_inline_merkle_v2_extended_blocks`]), which every checkpoint naming
+    /// none of its own reads. Locked only to clone the reader, never while calling it.
+    extended_blocks: Mutex<Option<ExtendedBlocksSource>>,
+    /// Set when a commit is refused for exceeding the overlay budget, cleared by the next commit
+    /// or checkpoint that succeeds.
+    overlay_budget_exhausted: Arc<AtomicBool>,
+    /// Runs with a checkpoint target reserved, before anything is flushed or sealed, so tests can
+    /// hold a checkpoint in flight. No branch lock is held then, except by a copy of the
+    /// database, which holds it and the publication fence throughout.
+    #[cfg(test)]
+    checkpoint_reserved_hook: Mutex<Option<CheckpointReservedHook>>,
+    /// Runs with the state root each time a snapshot of a given state is about to open, so
+    /// tests can seal that state away in between.
+    #[cfg(any(test, feature = "testing"))]
+    snapshot_open_hook: Mutex<Option<SnapshotOpenHook>>,
     /// Retained pre-pivot `Arc<EthrexStateStore>` + `sealed_rollback_floor` while a hard-linked
     /// staged pivot installation is pending RocksDB canonical publication.
     /// Leaf lock: never acquire any other lock while holding `pending_prev_store`.
@@ -4270,6 +4614,10 @@ pub struct EthrexDbHybridBackend<H: ChainHistoryStore = RocksDbChainHistory> {
     /// acquire shard read locks via `db.cache_stats()`.
     page_cache_capacity_frames: AtomicUsize,
     hot_pages_periodic: HotPagesPeriodicGate,
+    /// EthrexDB state snapshots opened after the backend is open, counted so tests, here and
+    /// in the crates above, can check that history-only reads open none.
+    #[cfg(any(test, feature = "testing"))]
+    state_snapshots_opened: AtomicU64,
     /// Optional datadir lock guard retained on both writable (`LOCK_EX`) and read-only (`LOCK_SH`)
     /// backends. Declared LAST so `history` and `state_store` close BEFORE the OS lock is
     /// released, and propagated to escaping read views, read-only handles, and staging sessions.
@@ -4319,6 +4667,9 @@ pub fn default_ethrexdb_cache_bytes_for(memory_limit: Option<usize>) -> usize {
 
 /// Default EthrexDB unsealed ring capacity (rollback window is `DEFAULT_RING_CAPACITY - 1` blocks).
 const DEFAULT_RING_CAPACITY: usize = 256;
+/// Default memory budget for the overlays above the durable checkpoint. Heavy blocks can spend
+/// it before the ring is full.
+const DEFAULT_OVERLAY_BUDGET_BYTES: usize = 1024 * 1024 * 1024;
 /// Default maximum pending sealed overlays queued for compaction/persistence.
 const DEFAULT_MAX_PENDING_SEALED: usize = 64;
 /// Default CodeSlab in-memory bytecode cache budget (64 MiB).
@@ -4699,10 +5050,16 @@ impl EthrexDbHybridBackend<RocksDbChainHistory> {
             code_slab_path,
             commit_seq: Arc::new(AtomicU64::new(head.number)),
             ckpt_lock: Mutex::new(()),
-            v2_branch_lock: Mutex::new(()),
+            v2_branch_lock: V2BranchLock::default(),
             in_flight_ckpt_floor: AtomicU64::new(0),
             sealed_rollback_floor: AtomicU64::new(0),
             in_flight_ckpt_target: Mutex::new(None),
+            extended_blocks: Mutex::new(None),
+            overlay_budget_exhausted: Arc::new(AtomicBool::new(false)),
+            #[cfg(test)]
+            checkpoint_reserved_hook: Mutex::new(None),
+            #[cfg(any(test, feature = "testing"))]
+            snapshot_open_hook: Mutex::new(None),
             pending_prev_store: Mutex::new(None),
             ira_pins: Arc::new(IraPinMetrics::default()),
             ira_cold_recommended: Arc::new(std::sync::atomic::AtomicBool::new(matches!(
@@ -4719,6 +5076,8 @@ impl EthrexDbHybridBackend<RocksDbChainHistory> {
             read_only: true,
             page_cache_capacity_frames: AtomicUsize::new(page_cache_capacity_frames),
             hot_pages_periodic: HotPagesPeriodicGate::new(),
+            #[cfg(any(test, feature = "testing"))]
+            state_snapshots_opened: AtomicU64::new(0),
             _datadir_lock: Some(datadir_lock),
         })
     }
@@ -4750,6 +5109,34 @@ impl EthrexDbHybridBackend<RocksDbChainHistory> {
         Self::open_with_history_and_config(path, block_cache_size, ethrexdb_cfg)
     }
 
+    /// Opens a backend whose unsealed window and overlay budget are small enough for a test to
+    /// exhaust.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn open_with_unsealed_limits_for_test(
+        path: impl AsRef<Path>,
+        ring_capacity: usize,
+        overlay_budget_bytes: usize,
+    ) -> Result<Self, StoreError> {
+        let path = path.as_ref();
+        let history_block_cache_size = 8 * 1024 * 1024;
+        let history = Arc::new(RocksDbChainHistory::open_archival_sidecar(
+            path,
+            history_block_cache_size,
+        )?);
+        Self::open_with_unsealed_limits(
+            path,
+            history,
+            history_block_cache_size,
+            None,
+            None,
+            &crate::store::EthrexDbConfig::default(),
+            UnsealedLimits {
+                ring_capacity,
+                overlay_budget_bytes,
+            },
+        )
+    }
+
     #[cfg(test)]
     fn open_with_code_slab_env(
         path: &Path,
@@ -4771,6 +5158,21 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
     #[inline]
     fn state_store(&self) -> Arc<EthrexStateStore> {
         self.state_store.load_full()
+    }
+
+    /// Opens an EthrexDB state snapshot of `db` at `at`. Every snapshot the open backend
+    /// opens goes through here, so tests can count them.
+    #[inline]
+    fn begin_state_snapshot(&self, db: &Database, at: At) -> ethrexdb::Result<ReadSnapshot> {
+        #[cfg(any(test, feature = "testing"))]
+        self.state_snapshots_opened.fetch_add(1, Ordering::Relaxed);
+        db.begin_read(at)
+    }
+
+    /// EthrexDB state snapshots opened since the backend was opened. For testing only.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn state_snapshots_opened(&self) -> u64 {
+        self.state_snapshots_opened.load(Ordering::SeqCst)
     }
 
     /// Accesses the plugged-in [`ChainHistoryStore`] archival sidecar (test-only to preserve
@@ -4847,12 +5249,13 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
         env_code_slab_path_raw: Option<String>,
         ethrexdb_cfg: &crate::store::EthrexDbConfig,
     ) -> Result<Self, StoreError> {
-        let history_cold_cache = (block_cache_size / 8).clamp(8 * 1024 * 1024, 64 * 1024 * 1024);
-        let history = Arc::new(H::open_archival_sidecar(path, history_cold_cache)?);
+        // The sidecar sizes its own block caches within `block_cache_size` (see
+        // `archival_sidecar_block_cache_bytes`).
+        let history = Arc::new(H::open_archival_sidecar(path, block_cache_size)?);
         Self::open_with_owned_history_and_code_slab_env(
             path,
             history,
-            history_cold_cache,
+            block_cache_size,
             code_slab_env,
             env_code_slab_path_raw,
             ethrexdb_cfg,
@@ -4864,10 +5267,30 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
     fn open_with_owned_history_and_code_slab_env(
         path: &Path,
         history: Arc<H>,
-        history_cold_cache: usize,
+        history_block_cache_size: usize,
         code_slab_env: Option<String>,
         env_code_slab_path_raw: Option<String>,
         ethrexdb_cfg: &crate::store::EthrexDbConfig,
+    ) -> Result<Self, StoreError> {
+        Self::open_with_unsealed_limits(
+            path,
+            history,
+            history_block_cache_size,
+            code_slab_env,
+            env_code_slab_path_raw,
+            ethrexdb_cfg,
+            UnsealedLimits::default(),
+        )
+    }
+
+    fn open_with_unsealed_limits(
+        path: &Path,
+        history: Arc<H>,
+        history_block_cache_size: usize,
+        code_slab_env: Option<String>,
+        env_code_slab_path_raw: Option<String>,
+        ethrexdb_cfg: &crate::store::EthrexDbConfig,
+        unsealed_limits: UnsealedLimits,
     ) -> Result<Self, StoreError> {
         let dir = path.to_path_buf();
         history.drop_obsolete_cfs(&dir);
@@ -4883,11 +5306,14 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
         let state_cache_bytes = env_usize("ETHREXDB_CACHE_BYTES")
             .or(ethrexdb_cfg.cache_bytes)
             .unwrap_or(default_cache_bytes);
-        let ring_capacity = DEFAULT_RING_CAPACITY;
+        let UnsealedLimits {
+            ring_capacity,
+            overlay_budget_bytes,
+        } = unsealed_limits;
         let max_pending_sealed = DEFAULT_MAX_PENDING_SEALED;
-        // Always run explicit checkpoints synchronously on the hybrid backend (`checkpoint_through`
-        // is already offloaded to `spawn_blocking` by FCU) so `durable_head` and the internal
-        // rollback floor never drift apart with hidden pending-sealed overlays.
+        // Always run explicit checkpoints synchronously on the hybrid backend (`Store` already
+        // runs the ones that follow a forkchoice update on its own thread) so `durable_head` and
+        // the internal rollback floor never drift apart with hidden pending-sealed overlays.
         let async_ckpt = false;
         // Always disable automatic speculative checkpointing in the hybrid backend so EthrexDB's
         // durable base can NEVER advance ahead of RocksDB's durable canonical metadata/code or
@@ -4908,7 +5334,7 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
             .cache_bytes(state_cache_bytes)
             .pin_upper_branches(true)
             .ring_capacity(ring_capacity)
-            .overlay_budget_bytes(1024 * 1024 * 1024)
+            .overlay_budget_bytes(overlay_budget_bytes)
             .checkpoint_lag(checkpoint_lag)
             .max_pending_sealed(max_pending_sealed)
             .async_checkpoint(async_ckpt)
@@ -4991,6 +5417,7 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
             None => ethrexdb_cfg.pin_base_snapshot.unwrap_or(false),
         };
         if pin_base_snapshot {
+            // Opened before the backend exists, so nothing counts this snapshot.
             let snap = state_store
                 .database()
                 .begin_read(At::Head)
@@ -5121,6 +5548,11 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
         }
 
         let head = state_store.database().head_block();
+        let (rocks_hot_cache_bytes, rocks_cold_cache_bytes) =
+            crate::backend::rocksdb::archival_sidecar_block_cache_bytes(
+                history_block_cache_size,
+                detected_mem,
+            );
         info!(
             path = %state_path.display(),
             format_major = state_store.database().format_major(),
@@ -5134,7 +5566,8 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
             eff_row_bytes,
             eff_og_bytes,
             storage_row_cache_bytes = ?storage_row_cache_bytes,
-            rocks_cold_cache_bytes = history_cold_cache,
+            rocks_hot_cache_bytes,
+            rocks_cold_cache_bytes,
             async_ckpt,
             checkpoint_lag,
             pin_base_snapshot,
@@ -5172,10 +5605,16 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
             code_slab_path,
             commit_seq: Arc::new(AtomicU64::new(head.number)),
             ckpt_lock: Mutex::new(()),
-            v2_branch_lock: Mutex::new(()),
+            v2_branch_lock: V2BranchLock::default(),
             in_flight_ckpt_floor: AtomicU64::new(0),
             sealed_rollback_floor: AtomicU64::new(0),
             in_flight_ckpt_target: Mutex::new(None),
+            extended_blocks: Mutex::new(None),
+            overlay_budget_exhausted: Arc::new(AtomicBool::new(false)),
+            #[cfg(test)]
+            checkpoint_reserved_hook: Mutex::new(None),
+            #[cfg(any(test, feature = "testing"))]
+            snapshot_open_hook: Mutex::new(None),
             pending_prev_store: Mutex::new(None),
             ira_pins: Arc::new(IraPinMetrics::default()),
             ira_cold_recommended: Arc::new(std::sync::atomic::AtomicBool::new(matches!(
@@ -5192,6 +5631,8 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
             read_only: false,
             page_cache_capacity_frames: AtomicUsize::new(page_cache_capacity_frames),
             hot_pages_periodic: HotPagesPeriodicGate::new(),
+            #[cfg(any(test, feature = "testing"))]
+            state_snapshots_opened: AtomicU64::new(0),
             _datadir_lock: None,
         })
     }
@@ -5199,13 +5640,15 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
     /// Ensure the active `ethrexdb` head matches `(parent_block_number, parent_block_hash,
     /// parent_state_root)`. If the requested parent is an earlier ancestor inside the unsealed
     /// reorg window (e.g. a 1-block or multi-block reorg), atomically rolls `ethrexdb` back to
-    /// that common ancestor before extending. Fails closed if the parent is unknown or sealed.
+    /// that common ancestor before extending. Fails closed if the parent is unknown or sealed,
+    /// and, unless `may_roll_back`, if it is not the head.
     fn ensure_parent_head(
         &self,
         store: &EthrexStateStore,
         parent_block_number: u64,
         parent_block_hash: ethrex_common::H256,
         parent_state_root: ethrex_common::H256,
+        may_roll_back: bool,
     ) -> Result<BlockId, StoreError> {
         let expected_parent = BlockId {
             number: parent_block_number,
@@ -5224,6 +5667,21 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
         {
             return Ok(current_head);
         }
+        if !may_roll_back {
+            return Err(StoreError::Custom(format!(
+                "ethrexdb v2 head moved to block {} ({}) before a child of block {parent_block_number} ({parent_block_hash:#x}) could extend it",
+                current_head.number, current_head.hash,
+            )));
+        }
+        // Checkpoints reserve their target under the branch lock, so the check below holds
+        // through the rollback only under it too.
+        if !self.v2_branch_lock.is_held_by_current_thread() {
+            return Err(StoreError::Custom(format!(
+                "ethrexdb v2 head moved to block {} ({}) while making block {parent_block_number} ({parent_block_hash:#x}) the head without the branch lock",
+                current_head.number, current_head.hash,
+            )));
+        }
+        self.check_rollback_keeps_checkpoint_target(parent_block_number, parent_block_hash)?;
         let rolled = store.rollback_to_block(expected_parent).map_err(|e| {
             StoreError::Custom(format!(
                 "ethrexdb v2 parent mismatch (db head={} blk={} hash={}; requested={} blk={} hash={}): {e}",
@@ -5246,6 +5704,451 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
         Ok(rolled)
     }
 
+    /// Takes the branch lock, unless this thread holds it, when making the parent the head
+    /// rolls EthrexDB back, which must not race a checkpoint reserving its target. Extending the
+    /// head takes no lock: the block pipeline begins its session on its merkleization thread
+    /// while the pipeline's own thread holds the lock. Taken before `pub_fence`, as the lock
+    /// order requires.
+    fn lock_branch_unless_extending_head(
+        &self,
+        parent_block_number: u64,
+        parent_block_hash: ethrex_common::H256,
+        parent_state_root: ethrex_common::H256,
+    ) -> Result<Option<V2BranchGuard<'_>>, StoreError> {
+        let head = self.state_store().database().head_block();
+        let extends_head =
+            head == BlockId {
+                number: parent_block_number,
+                hash: H256(parent_block_hash.0),
+                state_root: H256(parent_state_root.0),
+            } || (head.number == 0
+                && parent_block_number == 0
+                && head.hash == H256::ZERO
+                && head.state_root == H256(parent_state_root.0));
+        if extends_head {
+            return Ok(None);
+        }
+        self.v2_branch_lock.lock_unless_held()
+    }
+
+    /// Opens a session committing a child of `(parent_block_number, parent_block_hash,
+    /// parent_state_root)`. Unless `may_roll_back`, fails when the parent is not the head rather
+    /// than roll back to it, and so never takes the branch lock.
+    #[allow(clippy::too_many_arguments)]
+    fn begin_v2_session(
+        &self,
+        parent_block_number: u64,
+        parent_block_hash: ethrex_common::H256,
+        parent_state_root: ethrex_common::H256,
+        block_number: u64,
+        block_hash: ethrex_common::H256,
+        expected_generation: Option<u64>,
+        may_roll_back: bool,
+    ) -> Result<Box<dyn InlineMerkleV2Session + '_>, StoreError> {
+        // Released on return: the session holds no branch lock, so it may finish on any thread.
+        let _branch_guard = if may_roll_back {
+            self.lock_branch_unless_extending_head(
+                parent_block_number,
+                parent_block_hash,
+                parent_state_root,
+            )?
+        } else {
+            None
+        };
+        let fence_guard = self.pub_fence.acquire_shared()?;
+        if let Some(exp) = expected_generation
+            && fence_guard.generation != exp
+        {
+            return Err(StoreError::Custom(format!(
+                "ethrexdb generation changed before session start (expected {}, current {})",
+                exp, fence_guard.generation
+            )));
+        }
+        let store = self.state_store();
+        self.check_rollback_window(&store, block_number)?;
+        let parent = self.ensure_parent_head(
+            &store,
+            parent_block_number,
+            parent_block_hash,
+            parent_state_root,
+            may_roll_back,
+        )?;
+        let session = store
+            .database_arc()
+            .begin_v2_block_session_owned(parent, block_number, H256(block_hash.0))
+            .map_err(map_db_err)?;
+        Ok(Box::new(EthrexDbV2Session {
+            fence_guard,
+            state_store: store,
+            session,
+            parent,
+            block_number,
+            block_hash: H256(block_hash.0),
+            per_acct: FxHashMap::with_capacity_and_hasher(512, Default::default()),
+            addr_hash_cache: ethrex_common::seeded_hash::SeededHashMap::with_capacity_and_hasher(
+                512,
+                Default::default(),
+            ),
+            slot_hash_cache: ethrex_common::seeded_hash::SeededHashMap::with_capacity_and_hasher(
+                1024,
+                Default::default(),
+            ),
+            order: Vec::with_capacity(512),
+            wave_dirty: Vec::with_capacity(64),
+            batch_accts: Vec::with_capacity(64),
+            batch_wave_slots: Vec::with_capacity(128),
+            batch_acct_deltas: Vec::with_capacity(64),
+            batch_spec_jobs: Vec::with_capacity(16),
+            prepared_update: None,
+            io_mode: self.io_mode,
+            ira_cold_recommended: Arc::clone(&self.ira_cold_recommended),
+            ira_prev_cache_misses: Arc::clone(&self.ira_prev_cache_misses),
+            ira_buffered_slow_point_reads: Arc::clone(&self.ira_buffered_slow_point_reads),
+            ira_buffered_prep_us: Arc::clone(&self.ira_buffered_prep_us),
+            auto_sflt: Arc::clone(&self.auto_sflt),
+            overlay_budget_exhausted: Arc::clone(&self.overlay_budget_exhausted),
+        }))
+    }
+
+    /// Runs `hook` each time a checkpoint has reserved its target, before it flushes or seals.
+    #[cfg(test)]
+    pub(crate) fn set_checkpoint_reserved_hook(&self, hook: Option<CheckpointReservedHook>) {
+        *self
+            .checkpoint_reserved_hook
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = hook;
+    }
+
+    /// Runs `hook` with the state root each time a snapshot of a given state is about to open.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn set_snapshot_open_hook(&self, hook: Option<SnapshotOpenHook>) {
+        *self
+            .snapshot_open_hook
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = hook;
+    }
+
+    /// Refuses to make `(number, hash)` the head while a checkpoint has reserved a block that
+    /// rolling back to it would discard.
+    ///
+    /// EthrexDB itself only refuses once the checkpoint has sealed its target, which happens
+    /// after the CodeSlab and WAL flushes. A rollback in between would pull the target out from
+    /// under the checkpoint. Reservations and rollbacks both run under `v2_branch_lock`, so a
+    /// rollback this lets through cannot race a new reservation.
+    fn check_rollback_keeps_checkpoint_target(
+        &self,
+        number: u64,
+        hash: ethrex_common::H256,
+    ) -> Result<(), StoreError> {
+        let Some((target_number, target_hash)) =
+            self.inline_merkle_v2_in_flight_checkpoint_target()
+        else {
+            return Ok(());
+        };
+        if number > target_number || (number == target_number && hash == target_hash) {
+            return Ok(());
+        }
+        Err(StoreError::Custom(format!(
+            "ethrexdb v2 rollback to block {number} ({hash:#x}) conflicts with in-flight EthrexDB checkpoint at block {target_number} ({target_hash:#x})"
+        )))
+    }
+
+    /// Refuses `block_number` when it would not fit in the unsealed rollback window.
+    fn check_rollback_window(
+        &self,
+        store: &EthrexStateStore,
+        block_number: u64,
+    ) -> Result<(), StoreError> {
+        let durable_number = store.database().durable_head().block.number;
+        let window = self.base_cfg.checkpoint_lag.unwrap_or(1) as u64;
+        if block_number.saturating_sub(durable_number) > window {
+            return Err(StoreError::RollbackWindowFull {
+                block_number,
+                durable_number,
+                window,
+            });
+        }
+        Ok(())
+    }
+
+    /// Picks the block a [`CanonicalCheckpointRequest`] seals and reserves it, with canonical
+    /// updates locked out by the caller.
+    ///
+    /// The blocks being extended are read once to pick the target, with their list unlocked
+    /// while headers are walked, and again, locked, to reserve it. A block registered in between
+    /// would otherwise be sealed past, so when one was, the target is picked again.
+    fn reserve_checkpoint_below_canonical_tip(
+        &self,
+        store: &EthrexStateStore,
+        request: &CanonicalCheckpointRequest<'_>,
+    ) -> Result<CheckpointReservation<'_>, StoreError> {
+        let Some((canonical_head, _)) = read_history_durable_canonical_head(&*self.history)? else {
+            return Ok(CheckpointReservation::NothingEligible);
+        };
+        for _ in 0..MAX_CHECKPOINT_SELECTIONS {
+            let mut extended = Vec::new();
+            (request.extended_blocks)(&mut |blocks| extended = blocks.to_vec());
+            let Some(selected) = self.select_checkpoint_below_canonical_tip(
+                store,
+                canonical_head,
+                request,
+                &extended,
+            )?
+            else {
+                // Blocks held by other callers may be all that leave nothing to seal, which
+                // lasts only until their children are committed.
+                let contended = match request.caller_block {
+                    Some(own) if extended.iter().any(|&block| block != own) => self
+                        .select_checkpoint_below_canonical_tip(
+                            store,
+                            canonical_head,
+                            request,
+                            &[own],
+                        )?
+                        .is_some(),
+                    _ => false,
+                };
+                return Ok(if contended {
+                    CheckpointReservation::Contended
+                } else {
+                    CheckpointReservation::NothingEligible
+                });
+            };
+            if !(request.admit)()? {
+                return Ok(CheckpointReservation::NotAdmitted);
+            }
+            if let Some(guard) =
+                self.publish_checkpoint_target(selected, &extended, request.extended_blocks)?
+            {
+                return Ok(CheckpointReservation::Reserved(selected, guard));
+            }
+        }
+        Ok(CheckpointReservation::Contended)
+    }
+
+    /// Calls `f` with the blocks being extended that the store gave, their list locked
+    /// meanwhile, or with none before it gave any.
+    fn visit_extended_blocks(&self, f: &mut ExtendedBlocksVisitor<'_>) {
+        let source = self
+            .extended_blocks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        match source {
+            Some(source) => source(f),
+            None => f(&[]),
+        }
+    }
+
+    /// Picks and reserves the canonical tip as the block a checkpoint seals, with canonical
+    /// updates locked out by the caller, as [`CheckpointTarget::CanonicalTip`] picks it. While
+    /// children are being committed on blocks the store gave (see
+    /// [`StorageBackend::set_inline_merkle_v2_extended_blocks`]), it picks the newest canonical
+    /// ancestor of all of them instead when that is older, or nothing when that is not above
+    /// the durable head. The blocks are read as [`Self::reserve_checkpoint_below_canonical_tip`]
+    /// reads them, so a block registered while the target is picked is not missed; when they
+    /// keep being registered, nothing is sealed.
+    fn reserve_canonical_tip_checkpoint(
+        &self,
+        store: &EthrexStateStore,
+    ) -> Result<Option<(SelectedCheckpoint, InFlightCheckpointGuard<'_>)>, StoreError> {
+        for _ in 0..MAX_CHECKPOINT_SELECTIONS {
+            let mut extended = Vec::new();
+            self.visit_extended_blocks(&mut |blocks| extended = blocks.to_vec());
+            let Some(tip) = self.select_canonical_checkpoint_target_under_branch_lock(
+                store,
+                &CheckpointTarget::CanonicalTip,
+            )?
+            else {
+                return Ok(None);
+            };
+            let selected = if extended.is_empty() {
+                tip
+            } else {
+                let durable = store.database().durable_head().block.number;
+                let view = self.history.begin_read()?;
+                match extended_blocks_bound(view.as_ref(), durable, &extended)? {
+                    Some(bound) if bound < tip.number => {
+                        let Some(hash) = (bound > durable)
+                            .then(|| self.sealable_canonical_block(store, view.as_ref(), bound))
+                            .transpose()?
+                            .flatten()
+                        else {
+                            return Ok(None);
+                        };
+                        SelectedCheckpoint {
+                            number: bound,
+                            hash,
+                            canonical_head: tip.canonical_head,
+                        }
+                    }
+                    _ => tip,
+                }
+            };
+            if let Some(guard) = self.publish_checkpoint_target(selected, &extended, &|f| {
+                self.visit_extended_blocks(f)
+            })? {
+                return Ok(Some((selected, guard)));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Reserves `selected`, the block a checkpoint through a given block or a copy of the
+    /// database seals, with canonical updates locked out by the caller, unless sealing it would
+    /// seal past the newest canonical ancestor of a block that a child is being committed on
+    /// (see [`StorageBackend::set_inline_merkle_v2_extended_blocks`]): it then fails with
+    /// [`StoreError::CheckpointConflictsWithHeldBlock`], as it does when such blocks keep being
+    /// registered while it is checked. The blocks are read as
+    /// [`Self::reserve_checkpoint_below_canonical_tip`] reads them, so a block registered while
+    /// the ancestors are looked up is not missed.
+    fn reserve_checkpoint_through_block(
+        &self,
+        store: &EthrexStateStore,
+        selected: SelectedCheckpoint,
+    ) -> Result<InFlightCheckpointGuard<'_>, StoreError> {
+        let conflict = || StoreError::CheckpointConflictsWithHeldBlock {
+            block_number: selected.number,
+        };
+        let durable = store.database().durable_head().block.number;
+        let view = self.history.begin_read()?;
+        for _ in 0..MAX_CHECKPOINT_SELECTIONS {
+            let mut extended = Vec::new();
+            self.visit_extended_blocks(&mut |blocks| extended = blocks.to_vec());
+            if extended_blocks_bound(view.as_ref(), durable, &extended)?
+                .is_some_and(|bound| bound < selected.number)
+            {
+                return Err(conflict());
+            }
+            if let Some(guard) = self.publish_checkpoint_target(selected, &extended, &|f| {
+                self.visit_extended_blocks(f)
+            })? {
+                return Ok(guard);
+            }
+        }
+        Err(conflict())
+    }
+
+    /// Reserves `selected` as the target of the checkpoint in flight until the returned guard
+    /// drops, or gives `None`, with nothing reserved, when `visit` calls its visitor with a block
+    /// that is not among `extended`, the blocks being extended that `selected` was picked by.
+    fn publish_checkpoint_target(
+        &self,
+        selected: SelectedCheckpoint,
+        extended: &[(u64, ethrex_common::H256)],
+        visit: &dyn Fn(&mut ExtendedBlocksVisitor<'_>),
+    ) -> Result<Option<InFlightCheckpointGuard<'_>>, StoreError> {
+        // Declared before the lock on the target is taken, so that a panic in `visit` releases
+        // the lock before the guard takes it to withdraw the reservation.
+        let mut reservation = None;
+        let mut target_guard = self
+            .in_flight_ckpt_target
+            .lock()
+            .map_err(|_| StoreError::LockError)?;
+        visit(&mut |blocks| {
+            if blocks.iter().all(|block| extended.contains(block)) {
+                reservation.get_or_insert_with(|| InFlightCheckpointGuard {
+                    floor: &self.in_flight_ckpt_floor,
+                    target: &self.in_flight_ckpt_target,
+                });
+                self.in_flight_ckpt_floor
+                    .store(selected.number, Ordering::Release);
+                *target_guard = Some((selected.number, selected.hash));
+            }
+        });
+        drop(target_guard);
+        Ok(reservation)
+    }
+
+    /// Runs the hook of [`Self::set_checkpoint_reserved_hook`], if one is set.
+    #[cfg(test)]
+    fn run_checkpoint_reserved_hook(&self) {
+        let hook = self
+            .checkpoint_reserved_hook
+            .lock()
+            .ok()
+            .and_then(|hook| hook.clone());
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    /// Picks the block a [`CanonicalCheckpointRequest`] seals, with canonical updates locked out
+    /// by the caller. `canonical_head` is the newest canonical block whose data is on disk, and
+    /// `extended` the blocks that children are being committed on.
+    fn select_checkpoint_below_canonical_tip(
+        &self,
+        store: &EthrexStateStore,
+        canonical_head: u64,
+        request: &CanonicalCheckpointRequest<'_>,
+        extended: &[(u64, ethrex_common::H256)],
+    ) -> Result<Option<SelectedCheckpoint>, StoreError> {
+        let durable = store.database().durable_head().block.number;
+        let view = self.history.begin_read()?;
+        let newest = extended_blocks_bound(view.as_ref(), durable, extended)?
+            .map_or(canonical_head, |bound| bound.min(canonical_head));
+        if newest <= durable {
+            return Ok(None);
+        }
+        let retaining = canonical_head.saturating_sub(request.retain).min(newest);
+        let mut number = if request.relieve_capacity {
+            retaining.max(durable + (newest - durable).div_ceil(2))
+        } else {
+            retaining
+        };
+        while number > durable {
+            if let Some(hash) = self.sealable_canonical_block(store, view.as_ref(), number)? {
+                return Ok(Some(SelectedCheckpoint {
+                    number,
+                    hash,
+                    canonical_head,
+                }));
+            }
+            if !request.relieve_capacity {
+                break;
+            }
+            // EthrexDB may be on a branch that left the canonical chain below `number`.
+            number = durable + (number - durable) / 2;
+        }
+        Ok(None)
+    }
+
+    /// Hash of the canonical block `number` if its header is stored and matches it, it was
+    /// executed here, and EthrexDB holds exactly its state.
+    fn sealable_canonical_block(
+        &self,
+        store: &EthrexStateStore,
+        view: &dyn StorageReadView,
+        number: u64,
+    ) -> Result<Option<ethrex_common::H256>, StoreError> {
+        let Some(hash_bytes) = view.get(CANONICAL_BLOCK_HASHES, &number.to_le_bytes())? else {
+            return Ok(None);
+        };
+        let hash = ethrex_common::H256::decode(&hash_bytes)?;
+        let Some(header_bytes) = view.get(HEADERS, &hash.encode_to_vec())? else {
+            return Ok(None);
+        };
+        let header = ethrex_common::types::BlockHeader::decode(&header_bytes)?;
+        if header.number != number
+            || header.compute_block_hash(&ethrex_crypto::NativeCrypto) != hash
+            || view
+                .get(MISC_VALUES, &crate::store::stashed_accepted_key(hash))?
+                .is_some()
+        {
+            return Ok(None);
+        }
+        let expected = BlockId {
+            number,
+            hash: H256(hash.0),
+            state_root: H256(header.state_root.0),
+        };
+        let held = store
+            .database()
+            .begin_read(At::BlockHash(expected.hash))
+            .is_ok_and(|snapshot| snapshot.block() == expected);
+        Ok(held.then_some(hash))
+    }
+
     /// Reads the durable canonical target from RocksDB while the caller holds `v2_branch_lock`
     /// (preventing concurrent FCU canonical metadata writes), verifying that the target block's
     /// `HEADERS` row exists, is not an unexecuted ACCEPTED stash, and is materialized in EthrexDB
@@ -5253,14 +6156,18 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
     fn select_canonical_checkpoint_target_under_branch_lock(
         &self,
         store: &EthrexStateStore,
-        explicit_target: Option<ethrex_common::H256>,
-    ) -> Result<Option<(u64, ethrex_common::H256)>, StoreError> {
+        target: &CheckpointTarget<'_>,
+    ) -> Result<Option<SelectedCheckpoint>, StoreError> {
+        // Picked and reserved by `reserve_checkpoint_below_canonical_tip` instead.
+        if let CheckpointTarget::BelowCanonicalTip(_) = target {
+            return Ok(None);
+        }
         let Some((head_num, head_hash)) = read_history_durable_canonical_head(&*self.history)?
         else {
             return Ok(None);
         };
         let view = self.history.begin_read()?;
-        let candidate = if let Some(thash) = explicit_target {
+        let candidate = if let &CheckpointTarget::Block(thash) = target {
             let header_key = thash.encode_to_vec();
             let Some(header_bytes) = view.get(HEADERS, &header_key)? else {
                 return Ok(None);
@@ -5294,12 +6201,16 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
         if store.database().durable_head().block.hash == target {
             return Ok(None);
         }
-        let Ok(snap) = store.database().begin_read(At::BlockHash(target)) else {
+        let Ok(snap) = self.begin_state_snapshot(store.database(), At::BlockHash(target)) else {
             return Ok(None);
         };
         let ok = snap.block().number == tnum && snap.block().hash == target;
         drop(snap);
-        Ok(ok.then_some((tnum, thash)))
+        Ok(ok.then_some(SelectedCheckpoint {
+            number: tnum,
+            hash: thash,
+            canonical_head: head_num,
+        }))
     }
 
     /// Unified canonical checkpoint advancement adhering strictly to
@@ -5311,20 +6222,17 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
     /// sealing runs.
     fn flush_or_checkpoint_canonical(
         &self,
-        explicit_target: Option<ethrex_common::H256>,
+        target: CheckpointTarget<'_>,
         flush_rocks: bool,
-    ) -> Result<(), StoreError> {
-        struct InFlightCheckpointGuard<'a> {
-            floor: &'a AtomicU64,
-            target: &'a Mutex<Option<(u64, ethrex_common::H256)>>,
-        }
-        impl Drop for InFlightCheckpointGuard<'_> {
-            fn drop(&mut self) {
-                self.floor.store(0, Ordering::Release);
-                if let Ok(mut guard) = self.target.lock() {
-                    *guard = None;
-                }
-            }
+    ) -> Result<CanonicalCheckpointOutcome, StoreError> {
+        // Reconciling the recovery files a pivot installation left behind syncs the history WAL
+        // and the directory with canonical updates locked out, so a checkpoint that may wait
+        // leaves it to one that may not.
+        if let CheckpointTarget::BelowCanonicalTip(request) = &target
+            && request.defer_pivot_recovery
+            && path_try_exists(&pivot_manifest_path(&self.dir), "stat pivot manifest")?
+        {
+            return Ok(CanonicalCheckpointOutcome::NothingEligible);
         }
 
         let _ckpt_guard = self
@@ -5332,7 +6240,7 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
             .lock()
             .map_err(|_| StoreError::Custom("ethrexdb ckpt_lock poisoned".to_string()))?;
 
-        let (selected, store) = {
+        let (reserved, store) = {
             let _branch_guard = self
                 .v2_branch_lock
                 .lock()
@@ -5343,54 +6251,104 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
             if manifest_clear && let Ok(mut prev_slot) = self.pending_prev_store.lock() {
                 *prev_slot = None;
             }
-            let selected = if manifest_clear && store.database().is_format_v2() {
-                self.select_canonical_checkpoint_target_under_branch_lock(&store, explicit_target)?
-            } else {
+            let reserved = if !manifest_clear || !store.database().is_format_v2() {
                 None
+            } else {
+                match &target {
+                    CheckpointTarget::BelowCanonicalTip(request) => {
+                        match self.reserve_checkpoint_below_canonical_tip(&store, request)? {
+                            CheckpointReservation::Reserved(selected, guard) => {
+                                Some((selected, guard))
+                            }
+                            CheckpointReservation::NothingEligible => None,
+                            CheckpointReservation::NotAdmitted => {
+                                return Ok(CanonicalCheckpointOutcome::NotAdmitted);
+                            }
+                            CheckpointReservation::Contended => {
+                                return Ok(CanonicalCheckpointOutcome::DeferredByContention);
+                            }
+                        }
+                    }
+                    CheckpointTarget::CanonicalTip => {
+                        self.reserve_canonical_tip_checkpoint(&store)?
+                    }
+                    CheckpointTarget::Block(_) => self
+                        .select_canonical_checkpoint_target_under_branch_lock(&store, &target)?
+                        .map(|selected| {
+                            self.reserve_checkpoint_through_block(&store, selected)
+                                .map(|guard| (selected, guard))
+                        })
+                        .transpose()?,
+                }
             };
-            if let Some((tnum, thash)) = selected {
-                self.in_flight_ckpt_floor.store(tnum, Ordering::Release);
-                let mut target_guard = self
-                    .in_flight_ckpt_target
-                    .lock()
-                    .map_err(|_| StoreError::LockError)?;
-                *target_guard = Some((tnum, thash));
+            // A request given up while it waited for canonical updates to be locked out says
+            // so, rather than that nothing was left to seal, which its caller may take for a
+            // chain beyond recovery.
+            if reserved.is_none()
+                && let CheckpointTarget::BelowCanonicalTip(request) = &target
+                && !(request.admit)()?
+            {
+                return Ok(CanonicalCheckpointOutcome::NotAdmitted);
             }
-            (selected, store)
+            (reserved, store)
         };
+        let (selected, _in_flight_guard) = reserved.unzip();
 
-        let _in_flight_guard = selected.map(|_| InFlightCheckpointGuard {
-            floor: &self.in_flight_ckpt_floor,
-            target: &self.in_flight_ckpt_target,
-        });
+        #[cfg(test)]
+        if selected.is_some() {
+            self.run_checkpoint_reserved_hook();
+        }
 
         let _fence = self.pub_fence.acquire_shared()?;
-        if flush_rocks {
-            store.flush_code_slab().map_err(map_db_err)?;
-            self.history.flush()?;
-        } else if selected.is_some() {
+        let mut code_slab_flush = Duration::ZERO;
+        let mut wal_sync = Duration::ZERO;
+        if flush_rocks || selected.is_some() {
             // Ensure CodeSlab and sidecar WAL (canonical metadata + ACCOUNT_CODES) are fsynced
             // BEFORE advancing EthrexDB's durable base so a power loss can never leave EthrexDB
             // ahead of canonical metadata or referencing missing bytecode.
+            let started = Instant::now();
             store.flush_code_slab().map_err(map_db_err)?;
-            self.history.sync_wal()?;
+            code_slab_flush = started.elapsed();
+            let started = Instant::now();
+            if flush_rocks {
+                self.history.flush()?;
+            } else {
+                self.history.sync_wal()?;
+            }
+            wal_sync = started.elapsed();
         }
 
-        if let Some((tnum, thash)) = selected {
-            let target = H256(thash.0);
-            if store.database().durable_head().block.hash != target
-                && let Err(err) = store.database().checkpoint_through(target)
-            {
-                // EthrexDB's `checkpoint_through` advances its internal ring seal (`seal_through`)
-                // before page write/fsync I/O. Latch `sealed_rollback_floor` monotonically on
-                // failure so `inline_merkle_v2_rollback_floor()` and
-                // `inline_merkle_v2_can_extend_block()` never report blocks below the sealed
-                // boundary as rollbackable.
-                self.sealed_rollback_floor.fetch_max(tnum, Ordering::AcqRel);
-                return Err(map_db_err(err));
-            }
+        let Some(selected) = selected else {
+            return Ok(CanonicalCheckpointOutcome::NothingEligible);
+        };
+        let target = H256(selected.hash.0);
+        let previous_durable = store.database().durable_head().block;
+        let started = Instant::now();
+        if previous_durable.hash != target
+            && let Err(err) = store.database().checkpoint_through(target)
+        {
+            // EthrexDB's `checkpoint_through` advances its internal ring seal (`seal_through`)
+            // before page write/fsync I/O. Latch `sealed_rollback_floor` monotonically on
+            // failure so `inline_merkle_v2_rollback_floor()` and
+            // `inline_merkle_v2_can_extend_block()` never report blocks below the sealed
+            // boundary as rollbackable.
+            self.sealed_rollback_floor
+                .fetch_max(selected.number, Ordering::AcqRel);
+            return Err(map_db_err(err));
         }
-        Ok(())
+        self.overlay_budget_exhausted
+            .store(false, Ordering::Release);
+        Ok(CanonicalCheckpointOutcome::Advanced(
+            CanonicalCheckpointAdvance {
+                block_number: selected.number,
+                block_hash: selected.hash,
+                previous_durable: previous_durable.number,
+                canonical_head: selected.canonical_head,
+                code_slab_flush,
+                wal_sync,
+                seal: started.elapsed(),
+            },
+        ))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -6118,7 +7076,12 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
                 .map_err(|e| StoreError::Custom(format!("parse pending pivot manifest: {e}")))?;
             let live_store = self.state_store();
             let existing_committed = is_pivot_manifest_committed(&*self.history, &existing)?
-                && live_state_matches_committed_manifest(&live_store, &*self.history, &existing)?;
+                && live_state_matches_committed_manifest(
+                    &live_store,
+                    &*self.history,
+                    &existing,
+                    |db, at| self.begin_state_snapshot(db, at),
+                )?;
             if existing_committed {
                 self.history.sync_wal()?;
                 remove_file_if_exists(&manifest_path)?;
@@ -6367,6 +7330,8 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
         sflt_pause.reset_for_new_generation(new_gen);
         self.commit_seq.store(block_number, Ordering::SeqCst);
         self.in_flight_ckpt_floor.store(0, Ordering::Release);
+        self.overlay_budget_exhausted
+            .store(false, Ordering::Release);
         self.sealed_rollback_floor.store(0, Ordering::Release);
         if let Ok(mut target_guard) = self.in_flight_ckpt_target.lock() {
             *target_guard = None;
@@ -6577,6 +7542,124 @@ impl StagedInlineMerkleV2Pivot for StagedEthrexDbPivot {
     }
 }
 
+/// The ethrexdb form of hashed slot keys.
+fn db_slot_hashes(slot_hashes: &[ethrex_common::H256]) -> Vec<SlotHash> {
+    slot_hashes.iter().map(|s| SlotHash(H256(s.0))).collect()
+}
+
+/// An ethrexdb proof in the storage API's form.
+fn convert_account_proof(proof: ethrexdb::AccountProofV2) -> crate::api::InlineMerkleV2Proof {
+    crate::api::InlineMerkleV2Proof {
+        account: proof.state.map(convert_account_state),
+        account_proof: proof.account_proof,
+        storage_proofs: proof
+            .storage_proofs
+            .into_iter()
+            .map(|sp| {
+                (
+                    ethrex_common::H256::from(sp.slot.0.0),
+                    ethrex_common::U256::from_big_endian(&sp.value.0),
+                    sp.proof,
+                )
+            })
+            .collect(),
+    }
+}
+
+/// The proof of any account against the empty state: no account, no nodes, and every slot zero.
+fn empty_state_proof(slot_hashes: &[ethrex_common::H256]) -> crate::api::InlineMerkleV2Proof {
+    crate::api::InlineMerkleV2Proof {
+        account: None,
+        account_proof: Vec::new(),
+        storage_proofs: slot_hashes
+            .iter()
+            .map(|&s| (s, ethrex_common::U256::zero(), Vec::new()))
+            .collect(),
+    }
+}
+
+/// The part of a snapshot's state trie every proof against it shares (the 4,096 depth-three
+/// anchors and the branches above them), built by the first proof asked for, not before, and
+/// kept for every later one.
+#[derive(Default)]
+struct LazyPreparedProofs {
+    prepared: std::sync::OnceLock<ethrexdb::PreparedProofsV2>,
+    /// Held by the proof that builds `prepared`, so proofs starting together build it once.
+    preparing: Mutex<()>,
+}
+
+impl LazyPreparedProofs {
+    /// The prepared proofs of `snapshot`, which every call must give the same.
+    fn get(&self, snapshot: &ReadSnapshot) -> Result<&ethrexdb::PreparedProofsV2, StoreError> {
+        if let Some(prepared) = self.prepared.get() {
+            return Ok(prepared);
+        }
+        let _preparing = self
+            .preparing
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(prepared) = self.prepared.get() {
+            return Ok(prepared);
+        }
+        let prepared = snapshot.prepare_proofs_v2().map_err(map_db_err)?;
+        Ok(self.prepared.get_or_init(|| prepared))
+    }
+}
+
+/// [`crate::api::InlineMerkleV2ProofReader`] over one pinned snapshot.
+///
+/// The part of the state trie every proof shares is built by the first proof, not when the
+/// reader opens, so pinning a block's parent state for a witness built later adds nothing to
+/// the block's import but taking the snapshot.
+struct EthrexDbProofReader {
+    state_root: ethrex_common::H256,
+    /// `None` for the empty state, which needs no snapshot.
+    snapshot: Option<ReadSnapshot>,
+    prepared: LazyPreparedProofs,
+    // Declared LAST so `snapshot` and `prepared` drop BEFORE releasing `.ethrex_datadir.lock`.
+    _datadir_lock: Option<Arc<dyn std::any::Any + Send + Sync>>,
+}
+
+impl EthrexDbProofReader {
+    fn new(
+        state_root: ethrex_common::H256,
+        snapshot: Option<ReadSnapshot>,
+        datadir_lock: Option<Arc<dyn std::any::Any + Send + Sync>>,
+    ) -> Self {
+        Self {
+            state_root,
+            snapshot,
+            prepared: LazyPreparedProofs::default(),
+            _datadir_lock: datadir_lock,
+        }
+    }
+}
+
+impl crate::api::InlineMerkleV2ProofReader for EthrexDbProofReader {
+    fn state_root(&self) -> ethrex_common::H256 {
+        self.state_root
+    }
+
+    fn prove_hashed(
+        &self,
+        account_hash: ethrex_common::H256,
+        slot_hashes: &[ethrex_common::H256],
+    ) -> Result<crate::api::InlineMerkleV2Proof, StoreError> {
+        let Some(snapshot) = &self.snapshot else {
+            return Ok(empty_state_proof(slot_hashes));
+        };
+        let proof = self
+            .prepared
+            .get(snapshot)?
+            .prove_account(
+                AccountHash(H256(account_hash.0)),
+                &db_slot_hashes(slot_hashes),
+            )
+            .map_err(map_db_err)?;
+        Ok(convert_account_proof(proof))
+    }
+}
+
 struct EthrexDbHybridReadView {
     history_view: Arc<dyn StorageReadView>,
     state_snap: ReadSnapshot,
@@ -6592,6 +7675,9 @@ struct EthrexDbHybridReadView {
     view_cancelled: std::sync::atomic::AtomicBool,
     view_lifecycle: Mutex<bool>,
     ira_arena: std::sync::OnceLock<Arc<IraReadArena>>,
+    /// Built by the first proof read through this view: a view shared by the requests reading
+    /// one state, such as the head's, proves every later account without building it again.
+    prepared_proofs: LazyPreparedProofs,
     // Declared LAST so `history_view`, `state_snap`, `code_slab`, and `ira_arena` drop BEFORE
     // releasing `.ethrex_datadir.lock`.
     _datadir_lock: Option<Arc<dyn std::any::Any + Send + Sync>>,
@@ -6722,6 +7808,31 @@ fn code_slab_metadata_bytes(slab: &CodeSlab, key: &[u8]) -> Option<[u8; 8]> {
 }
 
 impl StorageReadView for EthrexDbHybridReadView {
+    fn inline_merkle_v2_hashed_proof(
+        &self,
+        state_root: ethrex_common::H256,
+        account_hash: ethrex_common::H256,
+        slot_hashes: &[ethrex_common::H256],
+    ) -> Result<Option<crate::api::InlineMerkleV2Proof>, StoreError> {
+        // A view may be bound to another state than the one asked about (a view of the empty
+        // state reads no snapshot of it), so only a snapshot of exactly that root answers.
+        if !self.is_inline_merkle_v2 || self.state_snap.state_root() != H256(state_root.0) {
+            return Ok(None);
+        }
+        if self.state_snap.state_root() == EMPTY_TRIE_HASH {
+            return Ok(Some(empty_state_proof(slot_hashes)));
+        }
+        let proof = self
+            .prepared_proofs
+            .get(&self.state_snap)?
+            .prove_account(
+                AccountHash(H256(account_hash.0)),
+                &db_slot_hashes(slot_hashes),
+            )
+            .map_err(map_db_err)?;
+        Ok(Some(convert_account_proof(proof)))
+    }
+
     fn get(&self, table: &'static str, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
         if is_ethrexdb_state_table(table) {
             return self
@@ -7471,6 +8582,228 @@ impl StorageReadView for EthrexDbHybridReadView {
     }
 }
 
+/// The archival sidecar's read view as [`EthrexDbHybridBackend::begin_history_read`] hands
+/// it out: it answers only the tables the sidecar holds authoritatively, the chain history
+/// and `CHAIN_DATA`. The sidecar keeps column families for other tables too, whose state
+/// and code [`EthrexDbHybridReadView`] reads from EthrexDB and the CodeSlab instead, so a
+/// read of any other table, or of typed state or code, fails here rather than answering
+/// from rows that are not the live ones.
+struct HistoryOnlyReadView {
+    inner: Arc<dyn StorageReadView>,
+    // Declared LAST so `inner` drops BEFORE releasing `.ethrex_datadir.lock`.
+    _datadir_lock: Option<Arc<dyn std::any::Any + Send + Sync>>,
+}
+
+impl HistoryOnlyReadView {
+    /// `Ok` for a table this view answers, the error a read of any other table fails with
+    /// otherwise.
+    fn check(table: &'static str) -> Result<(), StoreError> {
+        if table == CHAIN_DATA || CHAIN_HISTORY_TABLES.contains(&table) {
+            Ok(())
+        } else {
+            Err(Self::refused(table))
+        }
+    }
+
+    fn refused(what: &str) -> StoreError {
+        StoreError::Custom(format!(
+            "{what} is not readable through a chain history read view"
+        ))
+    }
+}
+
+impl StorageReadView for HistoryOnlyReadView {
+    fn get(&self, table: &'static str, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+        Self::check(table)?;
+        self.inner.get(table, key)
+    }
+
+    fn get_pinned_with(
+        &self,
+        table: &'static str,
+        key: &[u8],
+        f: &mut dyn FnMut(&[u8]),
+    ) -> Result<bool, StoreError> {
+        Self::check(table)?;
+        self.inner.get_pinned_with(table, key, f)
+    }
+
+    fn get_pinned_no_cache_with(
+        &self,
+        table: &'static str,
+        key: &[u8],
+        f: &mut dyn FnMut(&[u8]),
+    ) -> Result<bool, StoreError> {
+        Self::check(table)?;
+        self.inner.get_pinned_no_cache_with(table, key, f)
+    }
+
+    fn get_flat_account_typed(
+        &self,
+        _hashed_address: &[u8; 32],
+    ) -> Option<Result<Option<ethrex_common::types::AccountState>, StoreError>> {
+        Some(Err(Self::refused("account state")))
+    }
+
+    fn get_flat_storage_typed(
+        &self,
+        _hashed_address: &[u8; 32],
+        _hashed_slot: &[u8; 32],
+    ) -> Option<Result<Option<ethrex_common::U256>, StoreError>> {
+        Some(Err(Self::refused("storage state")))
+    }
+
+    fn multi_get_flat_accounts_typed(
+        &self,
+        hashed_addresses: &[[u8; 32]],
+    ) -> Option<Vec<Result<Option<ethrex_common::types::AccountState>, StoreError>>> {
+        Some(
+            hashed_addresses
+                .iter()
+                .map(|_| Err(Self::refused("account state")))
+                .collect(),
+        )
+    }
+
+    fn multi_get_flat_storage_typed(
+        &self,
+        pairs: &[([u8; 32], [u8; 32])],
+    ) -> Option<Vec<Result<Option<ethrex_common::U256>, StoreError>>> {
+        Some(
+            pairs
+                .iter()
+                .map(|_| Err(Self::refused("storage state")))
+                .collect(),
+        )
+    }
+
+    fn get_raw_code_typed(
+        &self,
+        _code_hash: &[u8; 32],
+    ) -> Option<Result<Option<Bytes>, StoreError>> {
+        Some(Err(Self::refused("contract code")))
+    }
+
+    fn get_raw_codes_batch_typed(
+        &self,
+        code_hashes: &[[u8; 32]],
+    ) -> Option<Vec<Result<Option<Bytes>, StoreError>>> {
+        Some(
+            code_hashes
+                .iter()
+                .map(|_| Err(Self::refused("contract code")))
+                .collect(),
+        )
+    }
+
+    fn multi_get_flat_mixed_typed(
+        &self,
+        _hashed_addresses: &[[u8; 32]],
+        _storage_pairs: &[([u8; 32], [u8; 32])],
+        _cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Option<
+        Result<
+            (
+                Vec<Option<ethrex_common::types::AccountState>>,
+                Vec<Option<ethrex_common::U256>>,
+            ),
+            StoreError,
+        >,
+    > {
+        Some(Err(Self::refused("account and storage state")))
+    }
+
+    fn inline_merkle_v2_hashed_proof(
+        &self,
+        _state_root: ethrex_common::H256,
+        _account_hash: ethrex_common::H256,
+        _slot_hashes: &[ethrex_common::H256],
+    ) -> Result<Option<crate::api::InlineMerkleV2Proof>, StoreError> {
+        Err(Self::refused("state proof"))
+    }
+
+    fn multi_get_pinned_with(
+        &self,
+        table: &'static str,
+        keys: &[&[u8]],
+        f: &mut dyn FnMut(usize, PinnedSliceResult<'_>),
+    ) {
+        if Self::check(table).is_err() {
+            for index in 0..keys.len() {
+                f(index, Err(Self::refused(table)));
+            }
+            return;
+        }
+        self.inner.multi_get_pinned_with(table, keys, f)
+    }
+
+    fn warm_multi_get_until(
+        &self,
+        table: &'static str,
+        keys: &[&[u8]],
+        should_stop: &(dyn Fn() -> bool + Sync),
+        attempted_counter: Option<&std::sync::atomic::AtomicUsize>,
+    ) -> (usize, usize, bool) {
+        if Self::check(table).is_err() {
+            return (0, 0, false);
+        }
+        self.inner
+            .warm_multi_get_until(table, keys, should_stop, attempted_counter)
+    }
+
+    fn speculative_multi_get_until(
+        &self,
+        table: &'static str,
+        keys: &[&[u8]],
+        fill_cache: bool,
+        max_value_bytes: Option<usize>,
+        should_stop: &(dyn Fn() -> bool + Sync),
+    ) -> SpeculativeBatchResult {
+        if Self::check(table).is_err() {
+            return SpeculativeBatchResult::Completed(
+                keys.iter().map(|_| Err(Self::refused(table))).collect(),
+            );
+        }
+        self.inner.speculative_multi_get_until(
+            table,
+            keys,
+            fill_cache,
+            max_value_bytes,
+            should_stop,
+        )
+    }
+
+    fn multi_get(
+        &self,
+        table: &'static str,
+        keys: &[&[u8]],
+    ) -> Vec<Result<Option<Vec<u8>>, StoreError>> {
+        if Self::check(table).is_err() {
+            return keys.iter().map(|_| Err(Self::refused(table))).collect();
+        }
+        self.inner.multi_get(table, keys)
+    }
+
+    fn prefix_iterator(
+        &self,
+        table: &'static str,
+        prefix: &[u8],
+    ) -> Result<Box<dyn Iterator<Item = PrefixResult> + '_>, StoreError> {
+        Self::check(table)?;
+        self.inner.prefix_iterator(table, prefix)
+    }
+
+    fn first_key(&self, table: &'static str) -> Result<Option<Vec<u8>>, StoreError> {
+        Self::check(table)?;
+        self.inner.first_key(table)
+    }
+
+    fn last_key(&self, table: &'static str) -> Result<Option<Vec<u8>>, StoreError> {
+        Self::check(table)?;
+        self.inner.last_key(table)
+    }
+}
+
 struct EthrexDbLockedView {
     state_snap: ReadSnapshot,
     // Declared LAST so `state_snap` drops BEFORE releasing `.ethrex_datadir.lock`.
@@ -7870,7 +9203,9 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
         let store = self.state_store();
         let history_view = self.history.begin_read()?;
         let is_inline_merkle_v2 = store.database().is_format_v2();
-        let state_snap = store.database().begin_read(At::Head).map_err(map_db_err)?;
+        let state_snap = self
+            .begin_state_snapshot(store.database(), At::Head)
+            .map_err(map_db_err)?;
         Ok(Arc::new(EthrexDbHybridReadView {
             history_view,
             state_snap,
@@ -7886,6 +9221,18 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
             view_cancelled: std::sync::atomic::AtomicBool::new(false),
             view_lifecycle: Mutex::new(false),
             ira_arena: std::sync::OnceLock::new(),
+            prepared_proofs: LazyPreparedProofs::default(),
+            _datadir_lock: self._datadir_lock.clone(),
+        }))
+    }
+
+    /// The sidecar's own view: every chain-history table and `CHAIN_DATA` live there, so no
+    /// EthrexDB state snapshot is opened, and [`Self::begin_read`] reads those tables from
+    /// the same view. Reads of any other table through it fail (see
+    /// [`HistoryOnlyReadView`]).
+    fn begin_history_read(&self) -> Result<Arc<dyn StorageReadView>, StoreError> {
+        Ok(Arc::new(HistoryOnlyReadView {
+            inner: self.history.begin_read()?,
             _datadir_lock: self._datadir_lock.clone(),
         }))
     }
@@ -7902,7 +9249,9 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
     ) -> Result<bool, StoreError> {
         if is_ethrexdb_state_table(table) {
             let store = self.state_store();
-            let snap = store.database().begin_read(At::Head).map_err(map_db_err)?;
+            let snap = self
+                .begin_state_snapshot(store.database(), At::Head)
+                .map_err(map_db_err)?;
             return snap
                 .trie_db_get_with(key, |opt| match opt {
                     Some(bytes) => {
@@ -7965,7 +9314,7 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
         hashed_address: &[u8; 32],
     ) -> Option<Result<Option<ethrex_common::types::AccountState>, StoreError>> {
         let store = self.state_store();
-        let snap = match store.database().begin_read(At::Head) {
+        let snap = match self.begin_state_snapshot(store.database(), At::Head) {
             Ok(s) => s,
             Err(e) => return Some(Err(map_db_err(e))),
         };
@@ -8067,7 +9416,7 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
         {
             return true;
         }
-        db.begin_read(At::BlockHash(expected.hash))
+        self.begin_state_snapshot(db, At::BlockHash(expected.hash))
             .is_ok_and(|snap| snap.block() == expected)
     }
 
@@ -8115,7 +9464,7 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
         if block_number < floor || head.number.saturating_sub(block_number) > lag {
             return false;
         }
-        db.begin_read(At::BlockHash(expected.hash))
+        self.begin_state_snapshot(db, At::BlockHash(expected.hash))
             .is_ok_and(|snap| snap.block() == expected)
     }
 
@@ -8162,12 +9511,9 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
     }
 
     #[inline]
-    fn lock_v2_branch_mutation(&self) -> Result<Option<std::sync::MutexGuard<'_, ()>>, StoreError> {
+    fn lock_v2_branch_mutation(&self) -> Result<Option<V2BranchGuard<'_>>, StoreError> {
         self.ensure_writable("lock_v2_branch_mutation")?;
-        self.v2_branch_lock
-            .lock()
-            .map(Some)
-            .map_err(|_| StoreError::LockError)
+        self.v2_branch_lock.lock().map(Some)
     }
 
     #[inline]
@@ -8222,40 +9568,60 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
             return Ok(None);
         }
         if state_root == *ethrex_common::constants::EMPTY_TRIE_HASH {
-            return Ok(Some(crate::api::InlineMerkleV2Proof {
-                account: None,
-                account_proof: Vec::new(),
-                storage_proofs: slot_hashes
-                    .iter()
-                    .map(|&s| (s, ethrex_common::U256::zero(), Vec::new()))
-                    .collect(),
-            }));
+            return Ok(Some(empty_state_proof(slot_hashes)));
         }
-        let snap = match db.begin_read(At::StateRoot(H256(state_root.0))) {
+        let snap = match self.begin_state_snapshot(db, At::StateRoot(H256(state_root.0))) {
             Ok(snap) => snap,
             Err(ethrexdb::DbError::StateUnavailable) => return Ok(None),
             Err(err) => return Err(map_db_err(err)),
         };
-        let acct_hash = AccountHash(H256(account_hash.0));
-        let db_slots: Vec<SlotHash> = slot_hashes.iter().map(|s| SlotHash(H256(s.0))).collect();
         let proof = snap
-            .get_proof_v6(acct_hash, &db_slots)
+            .get_proof_v6(
+                AccountHash(H256(account_hash.0)),
+                &db_slot_hashes(slot_hashes),
+            )
             .map_err(map_db_err)?;
-        Ok(Some(crate::api::InlineMerkleV2Proof {
-            account: proof.state.map(convert_account_state),
-            account_proof: proof.account_proof,
-            storage_proofs: proof
-                .storage_proofs
-                .into_iter()
-                .map(|sp| {
-                    (
-                        ethrex_common::H256::from(sp.slot.0.0),
-                        ethrex_common::U256::from_big_endian(&sp.value.0),
-                        sp.proof,
-                    )
-                })
-                .collect(),
-        }))
+        Ok(Some(convert_account_proof(proof)))
+    }
+
+    fn open_inline_merkle_v2_proof_reader(
+        &self,
+        state_root: ethrex_common::H256,
+    ) -> Result<Option<Arc<dyn crate::api::InlineMerkleV2ProofReader>>, StoreError> {
+        if state_root == *ethrex_common::constants::EMPTY_TRIE_HASH {
+            if !self.state_store().database().is_format_v2() {
+                return Ok(None);
+            }
+            return Ok(Some(Arc::new(EthrexDbProofReader::new(
+                state_root,
+                None,
+                self._datadir_lock.clone(),
+            ))));
+        }
+        // The fence is held only while the snapshot is taken: the reader owns the snapshot
+        // afterwards, so a reader kept for a witness built later never delays an exclusive
+        // publication.
+        let snapshot = {
+            let _fence = self.pub_fence.acquire_shared()?;
+            let store = self.state_store();
+            let db = store.database();
+            if !db.is_format_v2() {
+                return Ok(None);
+            }
+            match db.begin_read(At::StateRoot(H256(state_root.0))) {
+                Ok(snapshot) => snapshot,
+                Err(ethrexdb::DbError::StateUnavailable) => return Ok(None),
+                Err(err) => return Err(map_db_err(err)),
+            }
+        };
+        if snapshot.state_root() != H256(state_root.0) {
+            return Ok(None);
+        }
+        Ok(Some(Arc::new(EthrexDbProofReader::new(
+            state_root,
+            Some(snapshot),
+            self._datadir_lock.clone(),
+        ))))
     }
 
     #[inline]
@@ -8270,10 +9636,23 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
         state_root: ethrex_common::H256,
     ) -> Result<bool, StoreError> {
         self.ensure_writable("rollback_inline_merkle_v2_if_head")?;
+        // Checkpoints reserve their target under the branch lock, so the check below holds only
+        // under it too. Taken before `pub_fence`, as the lock order requires.
+        let _branch_guard = self.v2_branch_lock.lock_unless_held()?;
         let _fence = self.pub_fence.acquire_shared()?;
         let store = self.state_store();
         if !store.database().is_format_v2() {
             return Ok(false);
+        }
+        // Rolling the head back one block discards it, so it must sit above a reserved target.
+        if let Some((target_number, target_hash)) =
+            self.inline_merkle_v2_in_flight_checkpoint_target()
+            && block_number <= target_number
+            && store.database().head_block().hash == H256(block_hash.0)
+        {
+            return Err(StoreError::Custom(format!(
+                "ethrexdb v2 rollback of block {block_number} ({block_hash:#x}) conflicts with in-flight EthrexDB checkpoint at block {target_number} ({target_hash:#x})"
+            )));
         }
         store
             .rollback_if_head(BlockId {
@@ -8291,12 +9670,14 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
         state_root: ethrex_common::H256,
     ) -> Result<(), StoreError> {
         self.ensure_writable("rollback_inline_merkle_v2_to_block")?;
+        // See `rollback_inline_merkle_v2_if_head`.
+        let _branch_guard = self.v2_branch_lock.lock_unless_held()?;
         let _fence = self.pub_fence.acquire_shared()?;
         let store = self.state_store();
         if !store.database().is_format_v2() {
             return Ok(());
         }
-        self.ensure_parent_head(&store, block_number, block_hash, state_root)?;
+        self.ensure_parent_head(&store, block_number, block_hash, state_root, true)?;
         Ok(())
     }
 
@@ -8305,7 +9686,27 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
         block_hash: ethrex_common::H256,
     ) -> Result<(), StoreError> {
         self.ensure_writable("checkpoint_inline_merkle_v2_through")?;
-        self.flush_or_checkpoint_canonical(Some(block_hash), false)
+        self.flush_or_checkpoint_canonical(CheckpointTarget::Block(block_hash), false)
+            .map(|_| ())
+    }
+
+    fn checkpoint_inline_merkle_v2_canonical(
+        &self,
+        request: &CanonicalCheckpointRequest<'_>,
+    ) -> Result<CanonicalCheckpointOutcome, StoreError> {
+        self.ensure_writable("checkpoint_inline_merkle_v2_canonical")?;
+        self.flush_or_checkpoint_canonical(CheckpointTarget::BelowCanonicalTip(request), false)
+    }
+
+    fn set_inline_merkle_v2_extended_blocks(&self, blocks: ExtendedBlocksSource) {
+        *self
+            .extended_blocks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(blocks);
+    }
+
+    fn inline_merkle_v2_overlay_budget_exhausted(&self) -> bool {
+        self.overlay_budget_exhausted.load(Ordering::Acquire)
     }
 
     fn flush_code_slab(&self) -> Result<(), StoreError> {
@@ -8598,6 +9999,8 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
         self.commit_seq
             .store(manifest.prev_block_number, Ordering::SeqCst);
         self.in_flight_ckpt_floor.store(0, Ordering::Release);
+        self.overlay_budget_exhausted
+            .store(false, Ordering::Release);
         self.sealed_rollback_floor
             .store(restored_sealed_floor, Ordering::Release);
         if let Ok(mut target_guard) = self.in_flight_ckpt_target.lock() {
@@ -8663,7 +10066,12 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
                 && manifest.target_block_hash == block_hash.0
                 && manifest.target_state_root == state_root.0
                 && is_pivot_manifest_committed(&*self.history, &manifest)?
-                && live_state_matches_committed_manifest(&state_store, &*self.history, &manifest)?
+                && live_state_matches_committed_manifest(
+                    &state_store,
+                    &*self.history,
+                    &manifest,
+                    |db, at| self.begin_state_snapshot(db, at),
+                )?
         };
         if !manifest_ok {
             return Err(StoreError::Custom(format!(
@@ -8735,6 +10143,11 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
         updates: &[ethrex_common::types::AccountUpdate],
     ) -> Result<V2CommitOutput, StoreError> {
         self.ensure_writable("commit_flat_v2_block")?;
+        let _branch_guard = self.lock_branch_unless_extending_head(
+            parent_block_number,
+            parent_block_hash,
+            parent_state_root,
+        )?;
         let fence = self.pub_fence.acquire_shared()?;
         if let Some(exp) = expected_generation
             && fence.generation != exp
@@ -8745,18 +10158,13 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
             )));
         }
         let store = self.state_store();
-        let durable_num = store.database().durable_head().block.number;
-        let max_lag = self.base_cfg.checkpoint_lag.unwrap_or(1) as u64;
-        if block_number.saturating_sub(durable_num) > max_lag {
-            return Err(StoreError::Custom(format!(
-                "ethrexdb unsealed rollback window full (block={block_number}, durable={durable_num}, lag={max_lag}); waiting for FCU checkpoint"
-            )));
-        }
+        self.check_rollback_window(&store, block_number)?;
         let parent = self.ensure_parent_head(
             &store,
             parent_block_number,
             parent_block_hash,
             parent_state_root,
+            true,
         )?;
         fence.verify_current()?;
 
@@ -8772,7 +10180,9 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
                 storage,
                 wiped_storages,
             })
-            .map_err(map_db_err)?;
+            .map_err(map_db_err);
+        note_commit_result(&self.overlay_budget_exhausted, &receipt);
+        let receipt = receipt?;
 
         let commit_gen = fence.generation;
         let state_root = ethrex_common::H256::from(receipt.state_root.0);
@@ -8802,42 +10212,31 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
         parent_state_root: ethrex_common::H256,
         updates: &[ethrex_common::types::AccountUpdate],
     ) -> Result<Option<ethrex_common::H256>, StoreError> {
-        let _fence = self.pub_fence.acquire_shared()?;
-        let store = self.state_store();
-        let db = store.database();
-        if !db.is_format_v2() {
-            return Ok(None);
-        }
-        let expected_parent = BlockId {
-            number: parent_block_number,
-            hash: H256(parent_block_hash.0),
-            state_root: H256(parent_state_root.0),
-        };
-        let limits = BranchLimits {
-            max_depth: 1,
-            max_overlay_bytes: self.base_cfg.overlay_budget_bytes.max(512 * 1024 * 1024),
-        };
-        let branch = match db.begin_branch(At::BlockHash(expected_parent.hash), limits) {
-            Ok(b) if b.block() == expected_parent => b,
-            Ok(_) | Err(ethrexdb::DbError::StateUnavailable) => {
-                // Freshly initialized empty block-0 DBs before genesis hash binding use
-                // `H256::ZERO` as their initial block hash.
-                let head = db.head_block();
-                if parent_block_number == 0
-                    && head.number == 0
-                    && head.hash == H256::ZERO
-                    && head.state_root == expected_parent.state_root
-                {
-                    match db.begin_branch(At::Head, limits) {
-                        Ok(b) if b.block() == head => b,
-                        Ok(_) | Err(ethrexdb::DbError::StateUnavailable) => return Ok(None),
-                        Err(e) => return Err(map_db_err(e)),
-                    }
-                } else {
-                    return Ok(None);
-                }
+        // The fence is held only while the parent's branch is opened: the branch pins the
+        // parent's snapshot, so applying the updates to it, which hashes every bucket they
+        // touch, never delays an exclusive publication.
+        let branch = {
+            let _fence = self.pub_fence.acquire_shared()?;
+            let store = self.state_store();
+            let db = store.database();
+            if !db.is_format_v2() {
+                return Ok(None);
             }
-            Err(e) => return Err(map_db_err(e)),
+            let limits = BranchLimits {
+                max_depth: 1,
+                max_overlay_bytes: self.base_cfg.overlay_budget_bytes.max(512 * 1024 * 1024),
+            };
+            let Some(branch) = begin_held_block_branch(
+                db,
+                parent_block_number,
+                parent_block_hash,
+                parent_state_root,
+                limits,
+            )?
+            else {
+                return Ok(None);
+            };
+            branch
         };
 
         let parent = branch.block();
@@ -8863,6 +10262,50 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
         Ok(Some(ethrex_common::H256::from(child.state_root().0)))
     }
 
+    fn begin_flat_v2_preview_branch(
+        &self,
+        parent_block_number: u64,
+        parent_block_hash: ethrex_common::H256,
+        parent_state_root: ethrex_common::H256,
+        max_depth: usize,
+        max_overlay_bytes: usize,
+    ) -> Result<Option<Box<dyn InlineMerkleV2PreviewBranch>>, StoreError> {
+        // A zero canonical budget means "unbounded" to ethrexdb, so it never lowers the cap.
+        let canonical_budget = self.base_cfg.overlay_budget_bytes;
+        let limits = BranchLimits {
+            max_depth,
+            max_overlay_bytes: if canonical_budget == 0 {
+                max_overlay_bytes
+            } else {
+                max_overlay_bytes.min(canonical_budget)
+            },
+        };
+        // The fence is held only while the branch pins its snapshot: the branch owns that
+        // snapshot afterwards, so a long-lived branch never delays an exclusive publication.
+        let branch = {
+            let _fence = self.pub_fence.acquire_shared()?;
+            let store = self.state_store();
+            let db = store.database();
+            if !db.is_format_v2() {
+                return Ok(None);
+            }
+            begin_held_block_branch(
+                db,
+                parent_block_number,
+                parent_block_hash,
+                parent_state_root,
+                limits,
+            )?
+        };
+        Ok(branch.map(|branch| {
+            Box::new(EthrexDbPreviewBranch {
+                branch,
+                max_overlay_bytes: limits.max_overlay_bytes,
+                _datadir_lock: self._datadir_lock.clone(),
+            }) as Box<dyn InlineMerkleV2PreviewBranch>
+        }))
+    }
+
     fn begin_inline_merkle_v2_session(
         &self,
         parent_block_number: u64,
@@ -8873,63 +10316,36 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
         expected_generation: Option<u64>,
     ) -> Result<Box<dyn InlineMerkleV2Session + '_>, StoreError> {
         self.ensure_writable("begin_inline_merkle_v2_session")?;
-        let fence_guard = self.pub_fence.acquire_shared()?;
-        if let Some(exp) = expected_generation
-            && fence_guard.generation != exp
-        {
-            return Err(StoreError::Custom(format!(
-                "ethrexdb generation changed before session start (expected {}, current {})",
-                exp, fence_guard.generation
-            )));
-        }
-        let store = self.state_store();
-        let durable_num = store.database().durable_head().block.number;
-        let max_lag = self.base_cfg.checkpoint_lag.unwrap_or(1) as u64;
-        if block_number.saturating_sub(durable_num) > max_lag {
-            return Err(StoreError::Custom(format!(
-                "ethrexdb unsealed rollback window full (block={block_number}, durable={durable_num}, lag={max_lag}); waiting for FCU checkpoint"
-            )));
-        }
-        let parent = self.ensure_parent_head(
-            &store,
+        self.begin_v2_session(
             parent_block_number,
             parent_block_hash,
             parent_state_root,
-        )?;
-        let session = store
-            .database_arc()
-            .begin_v2_block_session_owned(parent, block_number, H256(block_hash.0))
-            .map_err(map_db_err)?;
-        Ok(Box::new(EthrexDbV2Session {
-            fence_guard,
-            state_store: store,
-            session,
-            parent,
             block_number,
-            block_hash: H256(block_hash.0),
-            per_acct: FxHashMap::with_capacity_and_hasher(512, Default::default()),
-            addr_hash_cache: ethrex_common::seeded_hash::SeededHashMap::with_capacity_and_hasher(
-                512,
-                Default::default(),
-            ),
-            slot_hash_cache: ethrex_common::seeded_hash::SeededHashMap::with_capacity_and_hasher(
-                1024,
-                Default::default(),
-            ),
-            order: Vec::with_capacity(512),
-            wave_dirty: Vec::with_capacity(64),
-            batch_accts: Vec::with_capacity(64),
-            batch_wave_slots: Vec::with_capacity(128),
-            batch_acct_deltas: Vec::with_capacity(64),
-            batch_spec_jobs: Vec::with_capacity(16),
-            prepared_update: None,
-            io_mode: self.io_mode,
-            ira_cold_recommended: Arc::clone(&self.ira_cold_recommended),
-            ira_prev_cache_misses: Arc::clone(&self.ira_prev_cache_misses),
-            ira_buffered_slow_point_reads: Arc::clone(&self.ira_buffered_slow_point_reads),
-            ira_buffered_prep_us: Arc::clone(&self.ira_buffered_prep_us),
-            auto_sflt: Arc::clone(&self.auto_sflt),
-        }))
+            block_hash,
+            expected_generation,
+            true,
+        )
+    }
+
+    fn begin_inline_merkle_v2_session_extending_head(
+        &self,
+        parent_block_number: u64,
+        parent_block_hash: ethrex_common::H256,
+        parent_state_root: ethrex_common::H256,
+        block_number: u64,
+        block_hash: ethrex_common::H256,
+        expected_generation: Option<u64>,
+    ) -> Result<Box<dyn InlineMerkleV2Session + '_>, StoreError> {
+        self.ensure_writable("begin_inline_merkle_v2_session_extending_head")?;
+        self.begin_v2_session(
+            parent_block_number,
+            parent_block_hash,
+            parent_state_root,
+            block_number,
+            block_hash,
+            expected_generation,
+            false,
+        )
     }
 
     fn ira_pin_counts(&self) -> (usize, usize) {
@@ -8999,7 +10415,9 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
         let store = self.state_store();
         let history_view = self.history.begin_snapshot_read()?;
         let is_inline_merkle_v2 = store.database().is_format_v2();
-        let state_snap = store.database().begin_read(At::Head).map_err(map_db_err)?;
+        let state_snap = self
+            .begin_state_snapshot(store.database(), At::Head)
+            .map_err(map_db_err)?;
         Ok(Arc::new(EthrexDbHybridReadView {
             history_view,
             state_snap,
@@ -9015,6 +10433,7 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
             view_cancelled: std::sync::atomic::AtomicBool::new(false),
             view_lifecycle: Mutex::new(false),
             ira_arena: std::sync::OnceLock::new(),
+            prepared_proofs: LazyPreparedProofs::default(),
             _datadir_lock: self._datadir_lock.clone(),
         }))
     }
@@ -9023,12 +10442,31 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
         &self,
         state_root: ethrex_common::H256,
     ) -> Result<Arc<dyn StorageReadView>, StoreError> {
+        #[cfg(any(test, feature = "testing"))]
+        {
+            let hook = self
+                .snapshot_open_hook
+                .lock()
+                .ok()
+                .and_then(|hook| hook.clone());
+            if let Some(hook) = hook {
+                hook(state_root);
+            }
+        }
         let store = self.state_store();
         let history_view = self.history.begin_snapshot_read()?;
-        let state_snap = store
-            .database()
-            .begin_read(At::StateRoot(H256(state_root.0)))
-            .map_err(map_db_err)?;
+        let state_snap =
+            match self.begin_state_snapshot(store.database(), At::StateRoot(H256(state_root.0))) {
+                Ok(snapshot) => snapshot,
+                // Never held, or sealed away by a checkpoint since the caller looked.
+                Err(ethrexdb::DbError::StateUnavailable) => {
+                    return Err(StoreError::state_unavailable(
+                        state_root,
+                        "EthrexDB holds no state with this root",
+                    ));
+                }
+                Err(err) => return Err(map_db_err(err)),
+            };
         let code_slab = store.code_slab();
         let is_inline_merkle_v2 = store.database().is_format_v2();
         let ira_enabled = is_inline_merkle_v2
@@ -9064,6 +10502,7 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
             view_cancelled: std::sync::atomic::AtomicBool::new(false),
             view_lifecycle: Mutex::new(false),
             ira_arena: std::sync::OnceLock::new(),
+            prepared_proofs: LazyPreparedProofs::default(),
             _datadir_lock: self._datadir_lock.clone(),
         }))
     }
@@ -9095,7 +10534,9 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
     ) -> Result<Box<dyn StorageLockedView + 'static>, StoreError> {
         if is_ethrexdb_state_table(table_name) {
             let store = self.state_store();
-            let state_snap = store.database().begin_read(At::Head).map_err(map_db_err)?;
+            let state_snap = self
+                .begin_state_snapshot(store.database(), At::Head)
+                .map_err(map_db_err)?;
             return Ok(Box::new(EthrexDbLockedView {
                 state_snap,
                 _datadir_lock: self._datadir_lock.clone(),
@@ -9142,14 +10583,30 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
             *prev_slot = None;
         }
         let selected = if store.database().is_format_v2() {
-            self.select_canonical_checkpoint_target_under_branch_lock(&store, None)?
+            self.select_canonical_checkpoint_target_under_branch_lock(
+                &store,
+                &CheckpointTarget::CanonicalTip,
+            )?
         } else {
             None
         };
+        // The copy holds canonical metadata and state at one block, the tip, so it is refused
+        // rather than sealed short of the tip while a block being extended keeps it there. The
+        // tip stays reserved until it is sealed: a block registered meanwhile finds the rollback
+        // floor at the tip already, instead of losing its rollback point later while it is held.
+        let _in_flight_guard = selected
+            .map(|selected| self.reserve_checkpoint_through_block(&store, selected))
+            .transpose()?;
+
+        #[cfg(test)]
+        if selected.is_some() {
+            self.run_checkpoint_reserved_hook();
+        }
+
         store.flush_code_slab().map_err(map_db_err)?;
         self.history.flush()?;
-        if let Some((tnum, thash)) = selected {
-            let target = H256(thash.0);
+        if let Some(SelectedCheckpoint { number, hash, .. }) = selected {
+            let target = H256(hash.0);
             if store.database().durable_head().block.hash != target
                 && let Err(err) = store.database().checkpoint_through(target)
             {
@@ -9158,7 +10615,8 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
                 // failure so `inline_merkle_v2_rollback_floor()` and
                 // `inline_merkle_v2_can_extend_block()` never report blocks below the sealed
                 // boundary as rollbackable.
-                self.sealed_rollback_floor.fetch_max(tnum, Ordering::AcqRel);
+                self.sealed_rollback_floor
+                    .fetch_max(number, Ordering::AcqRel);
                 return Err(map_db_err(err));
             }
         }
@@ -9205,7 +10663,8 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
 
     fn flush(&self) -> Result<(), StoreError> {
         self.ensure_writable("flush")?;
-        self.flush_or_checkpoint_canonical(None, true)
+        self.flush_or_checkpoint_canonical(CheckpointTarget::CanonicalTip, true)
+            .map(|_| ())
     }
 
     fn sync_wal(&self) -> Result<(), StoreError> {
@@ -9234,7 +10693,9 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
         //    accelerator. On graceful SIGTERM/SIGINT shutdown, seal through the exact canonical
         //    tip so restarts resume with a 0-block gap (< 3s).
         let started = std::time::Instant::now();
-        let res = self.flush_or_checkpoint_canonical(None, true);
+        let res = self
+            .flush_or_checkpoint_canonical(CheckpointTarget::CanonicalTip, true)
+            .map(|_| ());
         let store = self.state_store();
         let db = store.database();
         // 3. Reap any cancelled background builder AFTER canonical state is already durable.
@@ -9482,6 +10943,7 @@ struct EthrexDbV2Session<'a> {
     ira_buffered_slow_point_reads: Arc<AtomicU64>,
     ira_buffered_prep_us: Arc<AtomicU64>,
     auto_sflt: Arc<AutoSfltCoordinator>,
+    overlay_budget_exhausted: Arc<AtomicBool>,
 }
 
 impl EthrexDbV2Session<'_> {
@@ -9843,7 +11305,9 @@ impl InlineMerkleV2Session for EthrexDbV2Session<'_> {
             .take()
             .unwrap_or_else(|| self.build_flat_block_update());
 
-        let receipt = self.session.finish(update).map_err(map_db_err)?;
+        let receipt = self.session.finish(update).map_err(map_db_err);
+        note_commit_result(&self.overlay_budget_exhausted, &receipt);
+        let receipt = receipt?;
 
         let fast_cpus = ethrex_common::utils::effective_fast_cpus();
         let slow_points = self
@@ -10139,6 +11603,257 @@ mod tests {
         );
     }
 
+    type ProofParts = (
+        Option<ethrex_common::types::AccountState>,
+        Vec<Vec<u8>>,
+        Vec<(ethrex_common::H256, CommonU256, Vec<Vec<u8>>)>,
+    );
+
+    fn proof_parts(proof: crate::api::InlineMerkleV2Proof) -> ProofParts {
+        (proof.account, proof.account_proof, proof.storage_proofs)
+    }
+
+    /// A snapshot of a state root the database does not hold, never or no longer, SHALL fail
+    /// as unavailable state, which callers tell apart from a failure to read the database.
+    #[test]
+    fn a_snapshot_of_a_state_not_held_fails_as_unavailable_state() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let backend =
+            EthrexDbHybridBackend::open(dir.path(), 32 * 1024 * 1024).expect("open hybrid");
+        let (accts, slot_opener, samples) = sample_bulk_accounts();
+        let parent_hash = ethrex_common::H256::from([0x10; 32]);
+        let parent_root = backend
+            .bulk_load_inline_merkle_v2(
+                50,
+                parent_hash,
+                None,
+                true,
+                Box::new(accts.iter().cloned().map(Ok)),
+                &slot_opener,
+            )
+            .expect("bulk load parent");
+        let (child_root, _, _) = backend
+            .commit_flat_v2_block(
+                50,
+                parent_hash,
+                parent_root,
+                51,
+                ethrex_common::H256::from([0x11; 32]),
+                None,
+                &[make_update(
+                    samples[0].0,
+                    Some(AccountInfo {
+                        nonce: 2,
+                        balance: CommonU256::from(5u64),
+                        code_hash: ethrex_common::H256::from(ethrexdb::EMPTY_KECCAK_HASH.0),
+                    }),
+                    &[],
+                    false,
+                )],
+            )
+            .expect("commit child");
+        assert!(
+            backend
+                .begin_snapshot_read_at_state_root(child_root)
+                .is_ok()
+        );
+        backend
+            .rollback_inline_merkle_v2_to_block(50, parent_hash, parent_root)
+            .expect("roll the child back");
+        assert!(
+            backend
+                .begin_snapshot_read_at_state_root(parent_root)
+                .is_ok()
+        );
+        for root in [child_root, ethrex_common::H256::repeat_byte(0x77)] {
+            match backend.begin_snapshot_read_at_state_root(root) {
+                Err(StoreError::StateUnavailable(unavailable)) => {
+                    assert_eq!(unavailable.state_root, root);
+                }
+                Err(other) => panic!("{root:#x}: expected unavailable state, got {other}"),
+                Ok(_) => panic!("{root:#x}: the database does not hold this state"),
+            }
+        }
+    }
+
+    /// A proof reader SHALL give, for every account and list of slots, the proof the one-shot
+    /// call gives at its root, from several threads at once; the read view of that root SHALL
+    /// give it too; and the reader SHALL keep proving its root after that state leaves the
+    /// database.
+    #[test]
+    fn proof_reader_matches_one_shot_proofs_and_outlives_its_state() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let backend =
+            EthrexDbHybridBackend::open(dir.path(), 32 * 1024 * 1024).expect("open hybrid");
+        let (accts, slot_opener, samples) = sample_bulk_accounts();
+        let parent_hash = ethrex_common::H256::from([0x10; 32]);
+        let parent_root = backend
+            .bulk_load_inline_merkle_v2(
+                50,
+                parent_hash,
+                None,
+                true,
+                Box::new(accts.iter().cloned().map(Ok)),
+                &slot_opener,
+            )
+            .expect("bulk load parent");
+        // The child rewrites and adds slots of account 1 and creates an account.
+        let (addr_1, _, raw_slot_1, _) = samples[0];
+        let created = Address::from_slice(&[0xCC; 20]);
+        let child_hash = ethrex_common::H256::from([0x11; 32]);
+        let (child_root, _, _) = backend
+            .commit_flat_v2_block(
+                50,
+                parent_hash,
+                parent_root,
+                51,
+                child_hash,
+                None,
+                &[
+                    make_update(
+                        addr_1,
+                        Some(AccountInfo {
+                            nonce: 2,
+                            balance: CommonU256::from(5u64),
+                            code_hash: ethrex_common::H256::from(ethrexdb::EMPTY_KECCAK_HASH.0),
+                        }),
+                        &[
+                            (raw_slot_1, CommonU256::from(77u64)),
+                            (
+                                ethrex_common::H256::from([0xA1; 32]),
+                                CommonU256::from(1u64),
+                            ),
+                        ],
+                        false,
+                    ),
+                    make_update(
+                        created,
+                        Some(AccountInfo {
+                            nonce: 1,
+                            balance: CommonU256::from(9u64),
+                            code_hash: ethrex_common::H256::from(ethrexdb::EMPTY_KECCAK_HASH.0),
+                        }),
+                        &[],
+                        false,
+                    ),
+                ],
+            )
+            .expect("commit child");
+        assert_ne!(child_root, parent_root);
+
+        let slot_hash = |raw: ethrex_common::H256| ethrex_common::H256::from(hash_slot(&raw.0).0.0);
+        let account_hash =
+            |address: Address| ethrex_common::H256::from(hash_address(&address.0).0.0);
+        // Each sample account with its slots, one of them repeated, and a slot it lacks; an
+        // account without slots asked; the created account; and an absent account.
+        let mut requests: Vec<(ethrex_common::H256, Vec<ethrex_common::H256>)> = samples
+            .chunks(4)
+            .map(|chunk| {
+                let mut slots: Vec<_> = chunk.iter().map(|sample| slot_hash(sample.2)).collect();
+                slots.push(slots[0]);
+                slots.push(slot_hash(ethrex_common::H256::from([0xEE; 32])));
+                (chunk[0].1, slots)
+            })
+            .collect();
+        requests.push((samples[4].1, Vec::new()));
+        requests.push((account_hash(created), vec![slot_hash(raw_slot_1)]));
+        requests.push((
+            account_hash(Address::from_slice(&[0xAB; 20])),
+            vec![slot_hash(raw_slot_1)],
+        ));
+
+        let one_shot: Vec<ProofParts> = requests
+            .iter()
+            .map(|(account, slots)| {
+                proof_parts(
+                    backend
+                        .get_inline_merkle_v2_hashed_proof(child_root, *account, slots)
+                        .expect("one-shot proof")
+                        .expect("child state held"),
+                )
+            })
+            .collect();
+        assert!(one_shot.iter().all(|proof| !proof.1.is_empty()));
+
+        let view = backend
+            .begin_snapshot_read_at_state_root(child_root)
+            .expect("view of the child");
+        for ((account, slots), expected) in requests.iter().zip(&one_shot) {
+            let proof = view
+                .inline_merkle_v2_hashed_proof(child_root, *account, slots)
+                .expect("view proof")
+                .expect("the view reads inline-Merkle state");
+            assert_eq!(&proof_parts(proof), expected);
+            assert!(
+                view.inline_merkle_v2_hashed_proof(parent_root, *account, slots)
+                    .expect("view proof")
+                    .is_none(),
+                "a view proves only the root it reads"
+            );
+        }
+
+        let reader = backend
+            .open_inline_merkle_v2_proof_reader(child_root)
+            .expect("open reader")
+            .expect("child state held");
+        assert_eq!(reader.state_root(), child_root);
+        let reader = reader.as_ref();
+        let prove_all = || {
+            for ((account, slots), expected) in requests.iter().zip(&one_shot) {
+                let proof = reader.prove_hashed(*account, slots).expect("reader proof");
+                assert_eq!(&proof_parts(proof), expected);
+            }
+        };
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(prove_all);
+            }
+        });
+
+        // Rolling the child back takes its state out of the database; the reader keeps it.
+        backend
+            .rollback_inline_merkle_v2_to_block(50, parent_hash, parent_root)
+            .expect("roll the child back");
+        assert!(
+            backend
+                .get_inline_merkle_v2_hashed_proof(child_root, requests[0].0, &requests[0].1)
+                .expect("one-shot proof")
+                .is_none(),
+            "the rolled-back state is gone"
+        );
+        assert!(
+            backend
+                .open_inline_merkle_v2_proof_reader(child_root)
+                .expect("open reader")
+                .is_none()
+        );
+        prove_all();
+
+        // The empty state proves every account absent and every slot zero, with no nodes.
+        let empty = backend
+            .open_inline_merkle_v2_proof_reader(ethrex_common::H256::from(EMPTY_TRIE_HASH.0))
+            .expect("open reader")
+            .expect("the empty state is always held");
+        let slots = [slot_hash(raw_slot_1), slot_hash(raw_slot_1)];
+        assert_eq!(
+            proof_parts(
+                empty
+                    .prove_hashed(requests[0].0, &slots)
+                    .expect("empty proof")
+            ),
+            proof_parts(
+                backend
+                    .get_inline_merkle_v2_hashed_proof(
+                        ethrex_common::H256::from(EMPTY_TRIE_HASH.0),
+                        requests[0].0,
+                        &slots,
+                    )
+                    .expect("one-shot empty proof")
+                    .expect("the empty state is always held")
+            )
+        );
+    }
+
     #[test]
     fn preview_flat_v2_state_root_is_non_publishing_and_bit_identical_to_canonical_commit() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -10304,6 +12019,555 @@ mod tests {
         assert_eq!(
             backend.inline_merkle_v2_head_block(),
             Some((52, block_b1_hash, committed_root_b1))
+        );
+    }
+
+    fn preview_info(balance: u64, nonce: u64) -> Option<AccountInfo> {
+        Some(AccountInfo {
+            nonce,
+            balance: CommonU256::from(balance),
+            code_hash: ethrex_common::H256::from(ethrexdb::EMPTY_KECCAK_HASH.0),
+        })
+    }
+
+    fn preview_slot(byte: u8) -> ethrex_common::H256 {
+        ethrex_common::H256::from([byte; 32])
+    }
+
+    /// The bulk-loaded slot `s` (1..=4) of sample account `i` (1..=8).
+    fn sample_slot(i: u8, s: u8) -> ethrex_common::H256 {
+        ethrex_common::H256::from([i.wrapping_mul(17) ^ s; 32])
+    }
+
+    /// One block's changes per entry, chained on the bulk-loaded sample state: repeated
+    /// writes to one slot, zero-value deletions, a storage reset followed by writes in the next
+    /// blocks, a destruction and a later re-creation, a new account, and a block that changes
+    /// nothing.
+    fn preview_branch_blocks() -> Vec<Vec<AccountUpdate>> {
+        let a = Address::from_slice(&[0x01; 20]);
+        let b = Address::from_slice(&[0x02; 20]);
+        let c = Address::from_slice(&[0x03; 20]);
+        let new = Address::from_slice(&[0xC1; 20]);
+        vec![
+            vec![
+                make_update(
+                    a,
+                    preview_info(10, 1),
+                    &[(sample_slot(1, 1), CommonU256::from(7u64))],
+                    false,
+                ),
+                make_update(
+                    b,
+                    preview_info(20, 2),
+                    &[(sample_slot(2, 2), CommonU256::from(0u64))],
+                    false,
+                ),
+            ],
+            vec![make_update(
+                a,
+                None,
+                &[
+                    (sample_slot(1, 1), CommonU256::from(8u64)),
+                    (preview_slot(0xA0), CommonU256::from(1u64)),
+                ],
+                false,
+            )],
+            // Storage reset: every slot `b` held before is gone, only these remain.
+            vec![make_update(
+                b,
+                preview_info(21, 2),
+                &[(preview_slot(0xB0), CommonU256::from(3u64))],
+                true,
+            )],
+            vec![],
+            vec![make_update(
+                b,
+                None,
+                &[(preview_slot(0xB1), CommonU256::from(4u64))],
+                false,
+            )],
+            vec![
+                make_update(
+                    b,
+                    None,
+                    &[(preview_slot(0xB0), CommonU256::from(0u64))],
+                    false,
+                ),
+                AccountUpdate::removed(c),
+            ],
+            vec![make_update(
+                new,
+                preview_info(1, 0),
+                &[(preview_slot(0xC0), CommonU256::from(9u64))],
+                false,
+            )],
+            // Re-created over the destroyed account: none of its old storage comes back.
+            vec![make_update(
+                c,
+                preview_info(5, 0),
+                &[(sample_slot(3, 4), CommonU256::from(2u64))],
+                true,
+            )],
+            vec![make_update(
+                a,
+                preview_info(11, 2),
+                &[(sample_slot(1, 1), CommonU256::from(9u64))],
+                false,
+            )],
+        ]
+    }
+
+    fn bulk_loaded_preview_parent() -> (
+        tempfile::TempDir,
+        EthrexDbHybridBackend,
+        ethrex_common::H256,
+        ethrex_common::H256,
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let backend =
+            EthrexDbHybridBackend::open(dir.path(), 32 * 1024 * 1024).expect("open hybrid");
+        let (accts, slot_opener, _) = sample_bulk_accounts();
+        let parent_hash = ethrex_common::H256::from([0x10; 32]);
+        let parent_root = backend
+            .bulk_load_inline_merkle_v2(
+                50,
+                parent_hash,
+                None,
+                true,
+                Box::new(accts.iter().cloned().map(Ok)),
+                &slot_opener,
+            )
+            .expect("bulk load parent");
+        (dir, backend, parent_hash, parent_root)
+    }
+
+    /// Runs [`preview_branch_blocks`] on a branch of the held block `(number, hash, root)` and
+    /// checks the root after every block against the one-shot preview of all the changes so far
+    /// applied to that block at once; returns the branch's overlay estimate.
+    fn assert_branch_chain_matches_the_one_shot_preview(
+        backend: &dyn StorageBackend,
+        number: u64,
+        hash: ethrex_common::H256,
+        root: ethrex_common::H256,
+    ) -> usize {
+        let blocks = preview_branch_blocks();
+        let changing_blocks = blocks.iter().filter(|block| !block.is_empty()).count();
+        let mut branch = backend
+            .begin_flat_v2_preview_branch(number, hash, root, changing_blocks, 64 * 1024 * 1024)
+            .expect("open branch")
+            .expect("parent is held");
+        assert_eq!(branch.state_root(), root);
+
+        let mut cumulative: Vec<AccountUpdate> = Vec::new();
+        let mut previous_root = root;
+        for (index, block) in blocks.into_iter().enumerate() {
+            let tip = branch.apply_block(&block).expect("apply block");
+            cumulative.extend(block.iter().cloned());
+            let expected = backend
+                .preview_flat_v2_state_root(number, hash, root, &cumulative)
+                .expect("one-shot preview")
+                .expect("parent is held");
+            assert_eq!(tip, expected, "block {index} on {number}");
+            assert_eq!(branch.state_root(), tip, "block {index} on {number}");
+            if block.is_empty() {
+                assert_eq!(
+                    tip, previous_root,
+                    "block {index} on {number} changes nothing"
+                );
+            }
+            previous_root = tip;
+        }
+        assert_ne!(previous_root, root, "the chain on {number} changes state");
+        branch.estimated_overlay_bytes()
+    }
+
+    /// A branch taking one block's changes at a time SHALL give, after every block, the root
+    /// the one-shot preview gives for all the changes so far applied to the parent at once;
+    /// a block without changes SHALL keep the root without using up depth; and nothing SHALL
+    /// reach the canonical head or state.
+    #[test]
+    fn preview_branch_chained_roots_match_the_one_shot_preview_of_every_prefix() {
+        let (_dir, backend, parent_hash, parent_root) = bulk_loaded_preview_parent();
+        let overlay_bytes = assert_branch_chain_matches_the_one_shot_preview(
+            &backend,
+            50,
+            parent_hash,
+            parent_root,
+        );
+        assert!(overlay_bytes > 0);
+
+        assert_eq!(
+            backend.inline_merkle_v2_head_block(),
+            Some((50, parent_hash, parent_root))
+        );
+        let new_account = hash_address(&[0xC1; 20]);
+        assert!(
+            backend
+                .get_flat_account_typed(&new_account.0.0)
+                .expect("typed read supported")
+                .expect("read ok")
+                .is_none(),
+            "an account created on the branch must never reach the canonical state"
+        );
+    }
+
+    /// A branch opened on a canonical block that is itself an unsealed overlay, the head or
+    /// an ancestor below it, SHALL give the one-shot preview's roots on that block too, and
+    /// leave the canonical head where it was.
+    #[test]
+    fn preview_branch_on_unsealed_canonical_blocks_matches_the_one_shot_preview() {
+        let (_dir, backend, parent_hash, parent_root) = bulk_loaded_preview_parent();
+        let blocks = preview_branch_blocks();
+        let hash_51 = ethrex_common::H256::from([0x51; 32]);
+        let hash_52 = ethrex_common::H256::from([0x52; 32]);
+        let (root_51, _, _) = backend
+            .commit_flat_v2_block(50, parent_hash, parent_root, 51, hash_51, None, &blocks[2])
+            .expect("commit block 51, resetting storage");
+        let (root_52, _, _) = backend
+            .commit_flat_v2_block(51, hash_51, root_51, 52, hash_52, None, &blocks[5])
+            .expect("commit block 52, destroying an account");
+        let head = Some((52, hash_52, root_52));
+        assert_eq!(backend.inline_merkle_v2_head_block(), head);
+
+        assert_branch_chain_matches_the_one_shot_preview(&backend, 52, hash_52, root_52);
+        assert_branch_chain_matches_the_one_shot_preview(&backend, 51, hash_51, root_51);
+        let base_held = backend
+            .preview_flat_v2_state_root(50, parent_hash, parent_root, &[])
+            .expect("one-shot preview on block 50")
+            .is_some();
+        if base_held {
+            assert_branch_chain_matches_the_one_shot_preview(
+                &backend,
+                50,
+                parent_hash,
+                parent_root,
+            );
+        } else {
+            assert!(
+                backend
+                    .begin_flat_v2_preview_branch(50, parent_hash, parent_root, 1, 1 << 20)
+                    .expect("open on block 50")
+                    .is_none()
+            );
+        }
+        assert_eq!(backend.inline_merkle_v2_head_block(), head);
+    }
+
+    /// A branch SHALL refuse a block past its depth or its overlay budget with an error and
+    /// keep its tip, so the caller can report the refusal without a half-applied block.
+    #[test]
+    fn preview_branch_refuses_past_its_depth_and_budget_and_keeps_its_tip() {
+        let (_dir, backend, parent_hash, parent_root) = bulk_loaded_preview_parent();
+        let blocks = preview_branch_blocks();
+
+        let mut shallow = backend
+            .begin_flat_v2_preview_branch(50, parent_hash, parent_root, 1, 64 * 1024 * 1024)
+            .expect("open branch")
+            .expect("parent is held");
+        let first = shallow.apply_block(&blocks[0]).expect("first block fits");
+        let err = shallow
+            .apply_block(&blocks[1])
+            .expect_err("second block is past the depth");
+        assert!(err.to_string().contains("depth"), "{err}");
+        assert_eq!(shallow.state_root(), first);
+
+        let mut starved = backend
+            .begin_flat_v2_preview_branch(50, parent_hash, parent_root, blocks.len(), 1)
+            .expect("open branch")
+            .expect("parent is held");
+        let err = starved
+            .apply_block(&blocks[0])
+            .expect_err("no block fits a one-byte budget");
+        assert!(
+            matches!(err, StoreError::PreviewOverlayBudgetExceeded { limit: 1 }),
+            "{err}"
+        );
+        assert_eq!(starved.state_root(), parent_root);
+        assert_eq!(starved.estimated_overlay_bytes(), 0);
+        assert_eq!(
+            backend.inline_merkle_v2_head_block(),
+            Some((50, parent_hash, parent_root))
+        );
+    }
+
+    /// A branch SHALL charge each of its layers a fixed cost on top of the overlay estimate,
+    /// and SHALL refuse a block past its budget with `PreviewOverlayBudgetExceeded`, its tip
+    /// unchanged: one whose rows alone overflow the budget, refused before any Merkle work, one
+    /// whose overlay estimate does, and one that fits only without the fixed cost.
+    #[test]
+    fn preview_branch_charges_fixed_layer_costs_and_refuses_with_a_typed_error() {
+        let (_dir, backend, parent_hash, parent_root) = bulk_loaded_preview_parent();
+        let blocks = preview_branch_blocks();
+        let open_with_depth = |max_depth: usize, budget: usize| {
+            backend
+                .begin_flat_v2_preview_branch(50, parent_hash, parent_root, max_depth, budget)
+                .expect("open branch")
+                .expect("parent is held")
+        };
+        let open = |budget: usize| open_with_depth(4, budget);
+        let assert_refused = |branch: &mut Box<dyn InlineMerkleV2PreviewBranch>,
+                              block: &[AccountUpdate],
+                              budget| {
+            let err = branch.apply_block(block).expect_err("past the budget");
+            assert!(
+                matches!(err, StoreError::PreviewOverlayBudgetExceeded { limit } if limit == budget),
+                "{err}"
+            );
+            assert_eq!(branch.state_root(), parent_root);
+            assert_eq!(branch.estimated_overlay_bytes(), 0);
+        };
+
+        let mut roomy = open(64 * 1024 * 1024);
+        let root = roomy.apply_block(&blocks[0]).expect("fits");
+        let charged = roomy.estimated_overlay_bytes();
+        assert!(
+            charged >= PREVIEW_LAYER_FIXED_BYTES + preview_least_overlay_bytes(&blocks[0]),
+            "{charged}"
+        );
+        assert_eq!(
+            open(charged).apply_block(&blocks[0]).expect("fits exactly"),
+            root
+        );
+        assert_refused(&mut open(charged - 1), &blocks[0], charged - 1);
+        assert_refused(
+            &mut open(PREVIEW_LAYER_FIXED_BYTES),
+            &blocks[0],
+            PREVIEW_LAYER_FIXED_BYTES,
+        );
+
+        let wide_slots: Vec<(ethrex_common::H256, CommonU256)> = (1..=4_000u64)
+            .map(|n| (ethrex_common::H256::from_low_u64_be(n), CommonU256::from(n)))
+            .collect();
+        let wide = vec![make_update(
+            Address::from_slice(&[0x01; 20]),
+            preview_info(1, 1),
+            &wide_slots,
+            false,
+        )];
+        let least = PREVIEW_LAYER_FIXED_BYTES + preview_least_overlay_bytes(&wide);
+        // A branch without depth left would refuse any block it applies, so only a refusal
+        // ahead of applying it reports the budget.
+        assert_refused(&mut open_with_depth(0, least - 1), &wide, least - 1);
+        assert_refused(&mut open(least), &wide, least);
+
+        // The same bound, from the row counts alone, before any update is built: on top of
+        // what the branch already charges.
+        let (accounts, slots) = (wide.len(), wide_slots.len());
+        let assert_rows_refused = |branch: &dyn InlineMerkleV2PreviewBranch, budget| {
+            let err = branch
+                .ensure_rows_fit(accounts, slots)
+                .expect_err("rows past the budget");
+            assert!(
+                matches!(err, StoreError::PreviewOverlayBudgetExceeded { limit } if limit == budget),
+                "{err}"
+            );
+        };
+        assert_rows_refused(&*open(least - 1), least - 1);
+        open(least)
+            .ensure_rows_fit(accounts, slots)
+            .expect("rows that fit an empty branch");
+        let mut layered = open(charged + least);
+        layered.apply_block(&blocks[0]).expect("fits");
+        assert_eq!(layered.estimated_overlay_bytes(), charged);
+        layered
+            .ensure_rows_fit(accounts, slots)
+            .expect("rows that fit after the first layer");
+        let mut layered = open(charged + least - 1);
+        layered.apply_block(&blocks[0]).expect("fits");
+        assert_rows_refused(&*layered, charged + least - 1);
+    }
+
+    /// A removed account's update SHALL be charged its tombstone alone, the slots it carries
+    /// being dropped with it: a branch whose budget fits the bare removal SHALL take the
+    /// removal carrying slots, at the same root.
+    #[test]
+    fn preview_branch_charges_a_removal_only_its_tombstone() {
+        let (_dir, backend, parent_hash, parent_root) = bulk_loaded_preview_parent();
+        let open = |budget: usize| {
+            backend
+                .begin_flat_v2_preview_branch(50, parent_hash, parent_root, 1, budget)
+                .expect("open branch")
+                .expect("parent is held")
+        };
+        let address = Address::from_slice(&[0x01; 20]);
+        let bare = vec![AccountUpdate::removed(address)];
+        let carried_slots: Vec<(ethrex_common::H256, CommonU256)> = (1..=4_000u64)
+            .map(|n| (ethrex_common::H256::from_low_u64_be(n), CommonU256::from(n)))
+            .collect();
+        let mut carrying = make_update(address, preview_info(1, 1), &carried_slots, false);
+        carrying.removed = true;
+        let carrying = vec![carrying];
+        assert_eq!(
+            preview_least_overlay_bytes(&carrying),
+            preview_least_overlay_bytes(&bare)
+        );
+
+        let mut reference = open(64 * 1024 * 1024);
+        let root = reference.apply_block(&bare).expect("bare removal");
+        assert_ne!(root, parent_root);
+        let charged = reference.estimated_overlay_bytes();
+        assert_eq!(
+            open(charged)
+                .apply_block(&carrying)
+                .expect("the carried slots are dropped"),
+            root
+        );
+    }
+
+    /// A branch SHALL keep giving the roots of the parent it pinned while canonical blocks land
+    /// past that parent and a checkpoint writes them out, moving the durable base beyond it:
+    /// the roots it computes before and after equal those of a branch that ran with the
+    /// canonical state left alone.
+    #[test]
+    fn preview_branch_keeps_its_roots_after_checkpoints_beyond_its_parent() {
+        let (_dir, backend, parent_hash, parent_root) = bulk_loaded_preview_parent();
+        let blocks = preview_branch_blocks();
+        let open = || {
+            backend
+                .begin_flat_v2_preview_branch(50, parent_hash, parent_root, blocks.len(), 1 << 26)
+                .expect("open branch")
+                .expect("parent is held")
+        };
+        let mut reference = open();
+        let expected: Vec<ethrex_common::H256> = blocks
+            .iter()
+            .map(|block| reference.apply_block(block).expect("reference block"))
+            .collect();
+
+        let mut branch = open();
+        let (before, after) = blocks.split_at(blocks.len() / 2);
+        let mut roots: Vec<ethrex_common::H256> = before
+            .iter()
+            .map(|block| branch.apply_block(block).expect("block before the advance"))
+            .collect();
+        let mut head = (50, parent_hash, parent_root);
+        for (number, block) in [(51u64, &blocks[2]), (52, &blocks[5]), (53, &blocks[0])] {
+            let hash = ethrex_common::H256::from([number as u8; 32]);
+            let (root, _, _) = backend
+                .commit_flat_v2_block(head.0, head.1, head.2, number, hash, None, block)
+                .expect("canonical block");
+            head = (number, hash, root);
+        }
+        // Straight to the database: the backend's own checkpoint also wants the blocks in
+        // the chain history, which this backend-only test does not write.
+        let store = backend.state_store();
+        store
+            .database()
+            .checkpoint_through(H256(head.1.0))
+            .expect("checkpoint past the parent");
+        assert!(
+            backend
+                .inline_merkle_v2_durable_head_block()
+                .is_some_and(|(number, _, _)| number > 50),
+            "the durable base must move past the parent"
+        );
+        roots.extend(
+            after
+                .iter()
+                .map(|block| branch.apply_block(block).expect("block after the advance")),
+        );
+        assert_eq!(roots, expected);
+        assert_eq!(backend.inline_merkle_v2_head_block(), Some(head));
+    }
+
+    /// A parent the backend does not hold SHALL open no branch, while a fresh database's
+    /// empty block 0, still under the zero hash, SHALL open one under any hash the caller
+    /// gives it.
+    #[test]
+    fn preview_branch_opens_only_on_a_held_parent() {
+        let (_dir, backend, parent_hash, parent_root) = bulk_loaded_preview_parent();
+        assert!(
+            backend
+                .begin_flat_v2_preview_branch(
+                    50,
+                    ethrex_common::H256::from([0xFE; 32]),
+                    parent_root,
+                    1,
+                    1 << 20
+                )
+                .expect("unknown hash")
+                .is_none()
+        );
+        assert!(
+            backend
+                .begin_flat_v2_preview_branch(
+                    50,
+                    parent_hash,
+                    ethrex_common::H256::from([0xFE; 32]),
+                    1,
+                    1 << 20
+                )
+                .expect("unknown root")
+                .is_none()
+        );
+
+        let fresh_dir = tempfile::tempdir().expect("tempdir");
+        let fresh =
+            EthrexDbHybridBackend::open(fresh_dir.path(), 32 * 1024 * 1024).expect("open fresh");
+        let (number, hash, empty_root) = fresh.inline_merkle_v2_head_block().expect("format v2");
+        assert_eq!((number, hash), (0, ethrex_common::H256::zero()));
+        let genesis_hash = ethrex_common::H256::from([0x42; 32]);
+        let mut branch = fresh
+            .begin_flat_v2_preview_branch(0, genesis_hash, empty_root, 1, 1 << 20)
+            .expect("open on the fresh block 0")
+            .expect("block 0 is held under the zero hash");
+        let block = preview_branch_blocks().swap_remove(6);
+        let expected = fresh
+            .preview_flat_v2_state_root(0, genesis_hash, empty_root, &block)
+            .expect("one-shot preview")
+            .expect("block 0 is held");
+        assert_eq!(branch.apply_block(&block).expect("apply"), expected);
+    }
+
+    /// An open branch SHALL hold no share of the publication fence, and SHALL keep computing
+    /// from the state it pinned after a canonical block lands on its parent.
+    #[test]
+    fn preview_branch_holds_no_fence_and_keeps_its_pinned_parent() {
+        let (_dir, backend, parent_hash, parent_root) = bulk_loaded_preview_parent();
+        let blocks = preview_branch_blocks();
+        let mut branch = backend
+            .begin_flat_v2_preview_branch(50, parent_hash, parent_root, blocks.len(), 1 << 26)
+            .expect("open branch")
+            .expect("parent is held");
+        assert_eq!(
+            backend
+                .pub_fence
+                .state
+                .lock()
+                .expect("fence state")
+                .active_shared,
+            0,
+            "the branch must not keep the publication fence shared"
+        );
+
+        let canonical_hash = ethrex_common::H256::from([0x51; 32]);
+        let (canonical_root, _, _) = backend
+            .commit_flat_v2_block(
+                50,
+                parent_hash,
+                parent_root,
+                51,
+                canonical_hash,
+                None,
+                &blocks[2],
+            )
+            .expect("commit a canonical block on the parent");
+        assert_eq!(
+            backend.inline_merkle_v2_head_block(),
+            Some((51, canonical_hash, canonical_root))
+        );
+
+        let root = branch
+            .apply_block(&blocks[0])
+            .expect("apply on the pinned parent");
+        let expected = backend
+            .preview_flat_v2_state_root(50, parent_hash, parent_root, &blocks[0])
+            .expect("one-shot preview on the parent")
+            .expect("parent is still held");
+        assert_eq!(root, expected);
+        assert_eq!(
+            backend.inline_merkle_v2_head_block(),
+            Some((51, canonical_hash, canonical_root))
         );
     }
 
@@ -11965,6 +14229,8 @@ mod tests {
     /// and supports injecting a `sync_wal` failure to verify barrier ordering.
     #[derive(Debug)]
     struct SidecarTableCounters {
+        /// Reads of the chain history tables, such as headers, bodies and receipts.
+        chain_history_reads: AtomicU64,
         account_code_metadata_reads: AtomicU64,
         account_code_metadata_writes: AtomicU64,
         state_history_ops: AtomicU64,
@@ -11974,6 +14240,7 @@ mod tests {
     impl SidecarTableCounters {
         fn new() -> Self {
             Self {
+                chain_history_reads: AtomicU64::new(0),
                 account_code_metadata_reads: AtomicU64::new(0),
                 account_code_metadata_writes: AtomicU64::new(0),
                 state_history_ops: AtomicU64::new(0),
@@ -11982,6 +14249,9 @@ mod tests {
         }
 
         fn record_read(&self, table: &'static str) {
+            if crate::backend::chain_history::CHAIN_HISTORY_TABLES.contains(&table) {
+                self.chain_history_reads.fetch_add(1, Ordering::SeqCst);
+            }
             if table == ACCOUNT_CODE_METADATA {
                 self.account_code_metadata_reads
                     .fetch_add(1, Ordering::SeqCst);
@@ -12903,6 +15173,247 @@ mod tests {
             0,
             "is_inline_merkle_v2() must generate zero STATE_HISTORY sidecar traffic"
         );
+    }
+
+    /// The store's reads of headers, canonical hashes, bodies, receipts, logs, block numbers
+    /// and transaction locations SHALL be served by the chain history sidecar without opening
+    /// a single EthrexDB state snapshot, and answer what the store holds.
+    #[tokio::test]
+    async fn history_only_store_reads_open_no_state_snapshot() {
+        use crate::Store;
+        use ethrex_common::types::{
+            Block, BlockBody, BlockHeader, Genesis, LegacyTransaction, Log, Receipt, Transaction,
+            TxType,
+        };
+        use ethrex_common::{Address, H256 as CommonH256};
+        use ethrex_crypto::NativeCrypto;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let history = Arc::new(RecordingInMemoryChainHistory::new());
+        let backend = Arc::new(
+            EthrexDbHybridBackend::open_with_owned_history_and_code_slab_env(
+                dir.path(),
+                Arc::clone(&history),
+                0,
+                Some("1".to_string()),
+                None,
+                &crate::store::EthrexDbConfig::default(),
+            )
+            .expect("open v2 hybrid backend"),
+        );
+        let mut store =
+            Store::from_backend_for_test(backend.clone(), dir.path()).expect("Store from backend");
+        let genesis = Genesis::default();
+        store
+            .add_initial_state(genesis.clone())
+            .await
+            .expect("add_initial_state");
+
+        // Block 1: one transaction whose receipt logs once, its state committed on EthrexDB.
+        let genesis_header = genesis.get_block().header;
+        let genesis_hash = genesis_header.hash();
+        let genesis_root = backend
+            .inline_merkle_v2_head_root()
+            .expect("genesis v2 head root");
+        let transaction = Transaction::LegacyTransaction(LegacyTransaction {
+            nonce: 7,
+            ..Default::default()
+        });
+        let tx_hash = transaction.hash(&NativeCrypto);
+        let log = Log {
+            address: Address::from_low_u64_be(0xA1),
+            topics: vec![CommonH256::from_low_u64_be(0xB2)],
+            data: Default::default(),
+        };
+        let b1_header = BlockHeader {
+            parent_hash: genesis_hash,
+            number: 1,
+            state_root: genesis_root,
+            gas_limit: genesis_header.gas_limit,
+            timestamp: genesis_header.timestamp + 12,
+            ..Default::default()
+        };
+        let b1_hash = b1_header.hash();
+        backend
+            .commit_flat_v2_block(0, genesis_hash, genesis_root, 1, b1_hash, None, &[])
+            .expect("commit block 1 v2");
+        store
+            .add_block(Block::new(
+                b1_header,
+                BlockBody {
+                    transactions: vec![transaction],
+                    ommers: Default::default(),
+                    withdrawals: Default::default(),
+                },
+            ))
+            .await
+            .expect("add block 1");
+        store
+            .add_receipts(
+                b1_hash,
+                vec![Receipt::new(
+                    TxType::Legacy,
+                    true,
+                    21_000,
+                    vec![log.clone()],
+                )],
+            )
+            .await
+            .expect("add receipts");
+        store
+            .forkchoice_update(vec![(1, b1_hash)], 1, b1_hash, None, None)
+            .await
+            .expect("forkchoice_update to block 1");
+
+        let opened_before = backend.state_snapshots_opened();
+        let history_reads_before = history
+            .table_counters
+            .chain_history_reads
+            .load(Ordering::SeqCst);
+
+        let (headers, missing) = store
+            .get_block_headers_sync(0, 1, |_| true)
+            .expect("headers");
+        assert_eq!(missing, None);
+        assert_eq!(
+            headers.iter().map(BlockHeader::hash).collect::<Vec<_>>(),
+            vec![genesis_hash, b1_hash]
+        );
+        let bodies = store.get_block_bodies(0, 1).await.expect("bodies");
+        assert_eq!(bodies.len(), 2);
+        assert_eq!(
+            bodies[1].as_ref().map(|body| body.transactions.len()),
+            Some(1)
+        );
+        let by_hash = store
+            .get_block_bodies_by_hash(vec![b1_hash])
+            .await
+            .expect("bodies by hash");
+        assert_eq!(by_hash[0].transactions.len(), 1);
+        let body = store
+            .get_block_body_by_hash_sync(b1_hash)
+            .expect("body sync")
+            .expect("body sync present");
+        assert_eq!(body.transactions.len(), 1);
+        let body = store
+            .get_block_body_by_hash(b1_hash)
+            .await
+            .expect("body async")
+            .expect("body async present");
+        assert_eq!(body.transactions.len(), 1);
+        let (tx_count, at) = store
+            .get_block_transactions_at_sync(b1_hash, &[0])
+            .expect("transactions at sync")
+            .expect("transactions at sync present");
+        assert_eq!(
+            (tx_count, at[0].as_ref().map(|tx| tx.hash(&NativeCrypto))),
+            (1, Some(tx_hash))
+        );
+        let (tx_count, _) = store
+            .get_block_transactions_at(b1_hash, vec![0])
+            .await
+            .expect("transactions at")
+            .expect("transactions at present");
+        assert_eq!(tx_count, 1);
+        let receipts = store
+            .get_receipts_for_block_sync(&b1_hash)
+            .expect("receipts sync");
+        assert_eq!(receipts.len(), 1);
+        let receipts = store
+            .get_receipts_for_block_from_index(&b1_hash, 0, Some(1))
+            .await
+            .expect("receipts async");
+        assert_eq!(receipts.len(), 1);
+        let receipt = store.get_receipt(1, 0).await.expect("receipt");
+        assert_eq!(receipt.map(|receipt| receipt.logs), Some(vec![log.clone()]));
+        let (receipt_count, matched) = store
+            .scan_block_logs_sync(&b1_hash, |_, _| true)
+            .expect("scan logs");
+        assert_eq!(receipt_count, 1);
+        assert_eq!(matched, vec![(0, 0, log)]);
+        assert_eq!(
+            store.get_block_number_sync(b1_hash).expect("block number"),
+            Some(1)
+        );
+        assert_eq!(
+            store
+                .get_block_number(b1_hash)
+                .await
+                .expect("block number async"),
+            Some(1)
+        );
+        assert_eq!(
+            store
+                .get_transaction_by_location_sync(b1_hash, 0)
+                .expect("transaction sync")
+                .map(|tx| tx.hash(&NativeCrypto)),
+            Some(tx_hash)
+        );
+        assert_eq!(
+            store
+                .get_transaction_by_location(b1_hash, 0)
+                .await
+                .expect("transaction")
+                .map(|tx| tx.hash(&NativeCrypto)),
+            Some(tx_hash)
+        );
+        assert_eq!(
+            store.get_block_access_list(b1_hash).expect("access list"),
+            None
+        );
+        assert_eq!(
+            store
+                .read_persisted_witness_json(1, b1_hash)
+                .expect("witness"),
+            None
+        );
+        assert!(
+            store
+                .is_transaction_indexed_in(tx_hash, b1_hash)
+                .await
+                .expect("tx indexed")
+        );
+        assert_eq!(
+            store
+                .get_transaction_location_sync(tx_hash)
+                .expect("tx location sync"),
+            Some((1, b1_hash, 0))
+        );
+        assert_eq!(
+            store
+                .get_transaction_location(tx_hash)
+                .await
+                .expect("tx location"),
+            Some((1, b1_hash, 0))
+        );
+        // The chain's metadata, read from the database: the forkchoice update above named
+        // no safe or finalized block.
+        store.get_earliest_block_number().await.expect("earliest");
+        store.get_safe_block_number().await.expect("safe");
+        store.get_finalized_block_number().await.expect("finalized");
+        store.get_pending_block_number().await.expect("pending");
+        store.get_tx_index_floor().await.expect("tx index floor");
+        store
+            .history_bounds_reconciled()
+            .await
+            .expect("history bounds");
+
+        assert_eq!(
+            backend.state_snapshots_opened(),
+            opened_before,
+            "history-only reads must not open an EthrexDB state snapshot"
+        );
+        assert!(
+            history
+                .table_counters
+                .chain_history_reads
+                .load(Ordering::SeqCst)
+                > history_reads_before + 10,
+            "the reads above must have been served by the chain history sidecar"
+        );
+        // The counter does count the views that pin the state.
+        let _view = backend.begin_read().expect("begin_read");
+        assert_eq!(backend.state_snapshots_opened(), opened_before + 1);
     }
 
     #[tokio::test]
@@ -14129,5 +16640,681 @@ mod tests {
             .expect("EthrexDB returns Some");
         assert_eq!((admitted, already, stopped_early), (0, 0, true));
         assert_eq!(shutdown_calls, 0);
+    }
+
+    /// The block a test block builds on.
+    #[derive(Clone, Copy)]
+    struct ParentId {
+        number: u64,
+        hash: ethrex_common::H256,
+        state_root: ethrex_common::H256,
+        timestamp: u64,
+    }
+
+    impl ParentId {
+        /// The genesis EthrexDB starts from: block 0 with a zero hash and the empty root.
+        fn empty_genesis() -> Self {
+            Self {
+                number: 0,
+                hash: ethrex_common::H256::zero(),
+                state_root: *ethrex_common::constants::EMPTY_TRIE_HASH,
+                timestamp: 0,
+            }
+        }
+    }
+
+    impl From<&ethrex_common::types::BlockHeader> for ParentId {
+        fn from(header: &ethrex_common::types::BlockHeader) -> Self {
+            Self {
+                number: header.number,
+                hash: header.hash(),
+                state_root: header.state_root,
+                timestamp: header.timestamp,
+            }
+        }
+    }
+
+    /// Commits a child of `parent` to EthrexDB and records it as the canonical head in the
+    /// history store, as block import followed by a forkchoice update does.
+    fn commit_canonical_block<H: ChainHistoryStore>(
+        backend: &EthrexDbHybridBackend<H>,
+        parent: ParentId,
+        accounts: u64,
+    ) -> Result<ethrex_common::types::BlockHeader, StoreError> {
+        let number = parent.number + 1;
+        let updates: Vec<AccountUpdate> = (0..accounts.max(1))
+            .map(|i| {
+                let mut update = AccountUpdate::new(Address::from_low_u64_be(1 + i));
+                update.info = Some(AccountInfo {
+                    balance: CommonU256::from(number * 1_000 + i),
+                    ..Default::default()
+                });
+                update
+            })
+            .collect();
+        let root = backend
+            .preview_flat_v2_state_root(parent.number, parent.hash, parent.state_root, &updates)?
+            .expect("parent state is held");
+        let header = ethrex_common::types::BlockHeader {
+            parent_hash: parent.hash,
+            number,
+            state_root: root,
+            timestamp: parent.timestamp + 12,
+            ..Default::default()
+        };
+        backend.commit_flat_v2_block(
+            parent.number,
+            parent.hash,
+            parent.state_root,
+            number,
+            header.hash(),
+            None,
+            &updates,
+        )?;
+        let mut tx = backend.begin_write()?;
+        tx.put(
+            HEADERS,
+            &header.hash().encode_to_vec(),
+            &header.encode_to_vec(),
+        )?;
+        tx.put(
+            CANONICAL_BLOCK_HASHES,
+            &number.to_le_bytes(),
+            &header.hash().encode_to_vec(),
+        )?;
+        tx.put(
+            CHAIN_DATA,
+            &chain_data_key(ChainDataIndex::LatestBlockNumber),
+            &number.to_le_bytes(),
+        )?;
+        tx.commit()?;
+        Ok(header)
+    }
+
+    fn canonical_chain<H: ChainHistoryStore>(
+        backend: &EthrexDbHybridBackend<H>,
+        blocks: u64,
+    ) -> Vec<ethrex_common::types::BlockHeader> {
+        // Index 0 stands for EthrexDB's genesis, whose id has a zero hash.
+        let mut headers = vec![ethrex_common::types::BlockHeader::default()];
+        let mut parent = ParentId::empty_genesis();
+        for _ in 0..blocks {
+            let header = commit_canonical_block(backend, parent, 1).expect("commit block");
+            parent = ParentId::from(&header);
+            headers.push(header);
+        }
+        headers
+    }
+
+    fn below_canonical_tip(retain: u64) -> CanonicalCheckpointRequest<'static> {
+        CanonicalCheckpointRequest {
+            retain,
+            relieve_capacity: false,
+            extended_blocks: &|blocks| blocks(&[]),
+            caller_block: None,
+            admit: &|| Ok(true),
+            defer_pivot_recovery: false,
+        }
+    }
+
+    fn durable_number<H: ChainHistoryStore>(backend: &EthrexDbHybridBackend<H>) -> u64 {
+        backend.inline_merkle_v2_durable_head_block().unwrap().0
+    }
+
+    /// The target SHALL be the canonical block `retain` below the canonical head as the history
+    /// store has it when the target is reserved, so after the head is lowered no checkpoint
+    /// seals past the lowered head's window.
+    #[test]
+    fn canonical_checkpoint_target_follows_the_canonical_head_when_reserved() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let backend = EthrexDbHybridBackend::open(dir.path(), 16 * 1024 * 1024).unwrap();
+        let headers = canonical_chain(&backend, 10);
+
+        let outcome = backend
+            .checkpoint_inline_merkle_v2_canonical(&below_canonical_tip(3))
+            .unwrap();
+        let CanonicalCheckpointOutcome::Advanced(advance) = outcome else {
+            panic!("expected a checkpoint, got {outcome:?}");
+        };
+        assert_eq!(
+            (advance.block_number, advance.block_hash),
+            (7, headers[7].hash())
+        );
+        assert_eq!((advance.previous_durable, advance.canonical_head), (0, 10));
+        assert_eq!(durable_number(&backend), 7);
+        assert_eq!(backend.inline_merkle_v2_in_flight_checkpoint_target(), None);
+
+        // A reorg lowers the canonical head to 8.
+        let mut tx = backend.begin_write().unwrap();
+        tx.put(
+            CHAIN_DATA,
+            &chain_data_key(ChainDataIndex::LatestBlockNumber),
+            &8u64.to_le_bytes(),
+        )
+        .unwrap();
+        tx.delete(CANONICAL_BLOCK_HASHES, &9u64.to_le_bytes())
+            .unwrap();
+        tx.delete(CANONICAL_BLOCK_HASHES, &10u64.to_le_bytes())
+            .unwrap();
+        tx.commit().unwrap();
+        assert_eq!(
+            backend
+                .checkpoint_inline_merkle_v2_canonical(&below_canonical_tip(3))
+                .unwrap(),
+            CanonicalCheckpointOutcome::NothingEligible
+        );
+        assert_eq!(durable_number(&backend), 7);
+    }
+
+    /// A canonical block whose stored header does not hash to it, whose state EthrexDB does not
+    /// hold, or that was only stashed SHALL never be sealed, and a refused admission SHALL leave
+    /// no reservation behind and SHALL be reported as such, also with nothing left to seal.
+    #[test]
+    fn canonical_checkpoint_skips_blocks_it_cannot_prove() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let backend = EthrexDbHybridBackend::open(dir.path(), 16 * 1024 * 1024).unwrap();
+        let headers = canonical_chain(&backend, 4);
+
+        // Block 4's canonical hash points at a header with another state root.
+        let forged = ethrex_common::types::BlockHeader {
+            state_root: ethrex_common::H256::repeat_byte(0xee),
+            ..headers[4].clone()
+        };
+        let mut tx = backend.begin_write().unwrap();
+        tx.put(
+            HEADERS,
+            &forged.hash().encode_to_vec(),
+            &forged.encode_to_vec(),
+        )
+        .unwrap();
+        tx.put(
+            CANONICAL_BLOCK_HASHES,
+            &4u64.to_le_bytes(),
+            &forged.hash().encode_to_vec(),
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        assert_eq!(
+            backend
+                .checkpoint_inline_merkle_v2_canonical(&below_canonical_tip(0))
+                .unwrap(),
+            CanonicalCheckpointOutcome::NothingEligible
+        );
+
+        // Block 3 was only stashed.
+        let mut tx = backend.begin_write().unwrap();
+        tx.put(
+            MISC_VALUES,
+            &crate::store::stashed_accepted_key(headers[3].hash()),
+            &[1],
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        assert_eq!(
+            backend
+                .checkpoint_inline_merkle_v2_canonical(&below_canonical_tip(1))
+                .unwrap(),
+            CanonicalCheckpointOutcome::NothingEligible
+        );
+        let refused_with_nothing_to_seal = CanonicalCheckpointRequest {
+            admit: &|| Ok(false),
+            ..below_canonical_tip(1)
+        };
+        assert_eq!(
+            backend
+                .checkpoint_inline_merkle_v2_canonical(&refused_with_nothing_to_seal)
+                .unwrap(),
+            CanonicalCheckpointOutcome::NotAdmitted
+        );
+
+        let refused = CanonicalCheckpointRequest {
+            retain: 2,
+            relieve_capacity: false,
+            extended_blocks: &|blocks| blocks(&[]),
+            caller_block: None,
+            admit: &|| Ok(false),
+            defer_pivot_recovery: false,
+        };
+        assert_eq!(
+            backend
+                .checkpoint_inline_merkle_v2_canonical(&refused)
+                .unwrap(),
+            CanonicalCheckpointOutcome::NotAdmitted
+        );
+        assert_eq!(backend.inline_merkle_v2_in_flight_checkpoint_target(), None);
+        assert_eq!(backend.inline_merkle_v2_rollback_floor(), Some(0));
+        assert_eq!(durable_number(&backend), 0);
+    }
+
+    /// A WAL sync failure SHALL stop the checkpoint before EthrexDB's durable head advances,
+    /// and SHALL leave the rollback floors where they were.
+    #[test]
+    fn canonical_checkpoint_never_seals_ahead_of_a_failed_wal_sync() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let history = Arc::new(RecordingInMemoryChainHistory::new());
+        let backend = EthrexDbHybridBackend::open_with_owned_history_and_code_slab_env(
+            dir.path(),
+            Arc::clone(&history),
+            0,
+            None,
+            None,
+            &crate::store::EthrexDbConfig::default(),
+        )
+        .unwrap();
+        canonical_chain(&backend, 6);
+
+        history.fail_next_sync_wal.store(true, Ordering::SeqCst);
+        let err = backend
+            .checkpoint_inline_merkle_v2_canonical(&below_canonical_tip(2))
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("injected sync_wal failure"),
+            "{err}"
+        );
+        assert_eq!(durable_number(&backend), 0);
+        assert_eq!(backend.inline_merkle_v2_rollback_floor(), Some(0));
+        assert_eq!(backend.inline_merkle_v2_in_flight_checkpoint_target(), None);
+
+        backend
+            .checkpoint_inline_merkle_v2_canonical(&below_canonical_tip(2))
+            .unwrap();
+        assert_eq!(durable_number(&backend), 4);
+    }
+
+    /// A checkpoint that fails once it may have sealed SHALL raise the rollback floor to its
+    /// target, and a later failure SHALL never lower it.
+    #[test]
+    fn failed_canonical_checkpoints_latch_the_sealed_floor() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let backend = EthrexDbHybridBackend::open(dir.path(), 16 * 1024 * 1024).unwrap();
+        canonical_chain(&backend, 10);
+        backend.state_store().database().shutdown().unwrap();
+
+        backend
+            .checkpoint_inline_merkle_v2_canonical(&below_canonical_tip(3))
+            .unwrap_err();
+        assert_eq!(backend.sealed_rollback_floor.load(Ordering::Acquire), 7);
+        assert_eq!(backend.inline_merkle_v2_rollback_floor(), Some(7));
+        assert_eq!(backend.inline_merkle_v2_in_flight_checkpoint_target(), None);
+
+        backend
+            .checkpoint_inline_merkle_v2_canonical(&below_canonical_tip(6))
+            .unwrap_err();
+        assert_eq!(backend.sealed_rollback_floor.load(Ordering::Acquire), 7);
+    }
+
+    /// While a checkpoint has reserved its target, rolling back below it or discarding it SHALL
+    /// be refused, and rolling back to a block above it SHALL go through.
+    #[test]
+    fn rollbacks_across_a_reserved_checkpoint_target_are_refused() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let backend = Arc::new(EthrexDbHybridBackend::open(dir.path(), 16 * 1024 * 1024).unwrap());
+        let headers = canonical_chain(&backend, 5);
+        let id = |n: usize| (headers[n].number, headers[n].hash(), headers[n].state_root);
+
+        let outcomes = Arc::new(Mutex::new(Vec::new()));
+        let weak = Arc::downgrade(&backend);
+        let recorded = Arc::clone(&outcomes);
+        let (two, four, five) = (id(2), id(4), id(5));
+        backend.set_checkpoint_reserved_hook(Some(Arc::new(move || {
+            let Some(backend) = weak.upgrade() else {
+                return;
+            };
+            let mut outcomes = recorded.lock().unwrap();
+            outcomes.push(
+                backend
+                    .rollback_inline_merkle_v2_to_block(two.0, two.1, two.2)
+                    .is_err(),
+            );
+            outcomes.push(
+                backend
+                    .rollback_inline_merkle_v2_if_head(five.0, five.1, five.2)
+                    .is_ok_and(|rolled| rolled),
+            );
+            outcomes.push(
+                backend
+                    .rollback_inline_merkle_v2_if_head(four.0, four.1, four.2)
+                    .is_err(),
+            );
+        })));
+
+        // Target block 4: rolling back to 2 would discard it, rolling 5 back is fine, and
+        // then rolling 4 back would discard the target itself.
+        let outcome = backend
+            .checkpoint_inline_merkle_v2_canonical(&below_canonical_tip(1))
+            .unwrap();
+        backend.set_checkpoint_reserved_hook(None);
+        assert!(matches!(
+            outcome,
+            CanonicalCheckpointOutcome::Advanced(CanonicalCheckpointAdvance {
+                block_number: 4,
+                ..
+            })
+        ));
+        assert_eq!(*outcomes.lock().unwrap(), vec![true, true, true]);
+        assert_eq!(durable_number(&backend), 4);
+        assert_eq!(backend.inline_merkle_v2_head_block(), Some(id(4)));
+    }
+
+    /// A checkpoint that panics as it reads the blocks being extended, once it has published the
+    /// block it reserves, SHALL withdraw that reservation as it unwinds, whichever way it picked
+    /// the block.
+    #[test]
+    fn a_panic_once_a_checkpoint_target_is_published_withdraws_it() {
+        type Source<'a> = &'a dyn Fn(&mut ExtendedBlocksVisitor<'_>);
+        type Checkpoint = fn(
+            &EthrexDbHybridBackend,
+            ethrex_common::H256,
+            &Path,
+            Source<'_>,
+        ) -> Option<StoreError>;
+        let checkpoints: [(&str, Checkpoint); 4] = [
+            ("a copy", |backend, _, copy, _| {
+                backend.create_checkpoint(copy).err()
+            }),
+            ("through a block", |backend, tip, _, _| {
+                backend.checkpoint_inline_merkle_v2_through(tip).err()
+            }),
+            ("the tip", |backend, _, _, _| backend.flush().err()),
+            ("below the tip", |backend, _, _, extended_blocks| {
+                backend
+                    .checkpoint_inline_merkle_v2_canonical(&CanonicalCheckpointRequest {
+                        extended_blocks,
+                        ..below_canonical_tip(0)
+                    })
+                    .err()
+            }),
+        ];
+        for (name, checkpoint) in checkpoints {
+            let dir = tempfile::TempDir::new().unwrap();
+            let backend =
+                Arc::new(EthrexDbHybridBackend::open(dir.path(), 16 * 1024 * 1024).unwrap());
+            let tip = canonical_chain(&backend, 3)[3].hash();
+            let published_floor = Arc::new(AtomicU64::new(0));
+            // The first read picks the target; the second publishes it, then panics.
+            let source: ExtendedBlocksSource = Arc::new({
+                let backend = Arc::downgrade(&backend);
+                let published_floor = Arc::clone(&published_floor);
+                let reads = AtomicU64::new(0);
+                move |visitor: &mut ExtendedBlocksVisitor<'_>| {
+                    visitor(&[]);
+                    if reads.fetch_add(1, Ordering::SeqCst) == 1 {
+                        let floor = backend
+                            .upgrade()
+                            .and_then(|backend| backend.inline_merkle_v2_rollback_floor());
+                        published_floor.store(floor.unwrap_or(0), Ordering::SeqCst);
+                        panic!("injected panic after the target is published");
+                    }
+                }
+            });
+            backend.set_inline_merkle_v2_extended_blocks(Arc::clone(&source));
+
+            let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                checkpoint(&backend, tip, &dir.path().join("copy"), &*source)
+            }));
+            assert!(unwound.is_err(), "{name}: {unwound:?}");
+            assert_eq!(published_floor.load(Ordering::SeqCst), 3, "{name}");
+            assert_eq!(
+                backend.in_flight_ckpt_floor.load(Ordering::Acquire),
+                0,
+                "{name}"
+            );
+            assert_eq!(
+                backend.inline_merkle_v2_in_flight_checkpoint_target(),
+                None,
+                "{name}"
+            );
+            // The panic poisoned the target's lock, which alone would read as no target.
+            let target = *backend
+                .in_flight_ckpt_target
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert_eq!(target, None, "{name}");
+            assert_eq!(backend.inline_merkle_v2_rollback_floor(), Some(0), "{name}");
+            assert_eq!(durable_number(&backend), 0, "{name}");
+        }
+    }
+
+    /// A commit refused for exceeding the overlay budget SHALL fail with a typed error and mark
+    /// the budget exhausted, and relieving capacity SHALL seal enough canonical blocks for the
+    /// same block to commit.
+    #[test]
+    fn overlay_budget_exhaustion_is_typed_and_relieved_by_sealing() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let backend =
+            EthrexDbHybridBackend::open_with_unsealed_limits_for_test(dir.path(), 256, 512 * 1024)
+                .unwrap();
+        let mut parent = ParentId::empty_genesis();
+        let mut committed = 0;
+        let err = loop {
+            match commit_canonical_block(&backend, parent, 64) {
+                Ok(header) => {
+                    committed += 1;
+                    assert!(committed < 200, "the budget never ran out");
+                    parent = ParentId::from(&header);
+                }
+                Err(err) => break err,
+            }
+        };
+        assert!(committed >= 2, "{committed} blocks fit");
+        assert!(
+            matches!(err, StoreError::OverlayBudgetExceeded { .. }),
+            "{err:?}"
+        );
+        assert!(err.is_unsealed_capacity_exhausted());
+        assert!(backend.inline_merkle_v2_overlay_budget_exhausted());
+        assert_eq!(backend.inline_merkle_v2_head_block().unwrap().0, committed);
+
+        let relieve = CanonicalCheckpointRequest {
+            retain: 128,
+            relieve_capacity: true,
+            extended_blocks: &|blocks| blocks(&[]),
+            caller_block: None,
+            admit: &|| Ok(true),
+            defer_pivot_recovery: false,
+        };
+        let outcome = backend
+            .checkpoint_inline_merkle_v2_canonical(&relieve)
+            .unwrap();
+        assert!(
+            matches!(outcome, CanonicalCheckpointOutcome::Advanced(advance) if advance.block_number == committed.div_ceil(2)),
+            "{outcome:?}"
+        );
+        assert!(!backend.inline_merkle_v2_overlay_budget_exhausted());
+        commit_canonical_block(&backend, parent, 64).unwrap();
+    }
+
+    /// A chain history read view SHALL answer every chain history table and `CHAIN_DATA`
+    /// from the sidecar, and SHALL fail every read of state or code, by table or typed, even
+    /// where the sidecar keeps a column family for the table and the full read view finds
+    /// the row.
+    #[test]
+    fn history_read_view_fails_reads_of_state_and_code() {
+        use crate::api::tables::{
+            BLOCK_ACCESS_LISTS, BODIES, EXECUTION_WITNESSES, RECEIPTS_V2, TRANSACTION_LOCATIONS,
+        };
+        let dir = tempfile::TempDir::new().unwrap();
+        let backend = EthrexDbHybridBackend::open(dir.path(), 16 * 1024 * 1024).unwrap();
+        let address = ethrex_common::Address::from_low_u64_be(0xA1);
+        let update = AccountUpdate {
+            address,
+            removed: false,
+            info: Some(AccountInfo {
+                nonce: 3,
+                balance: CommonU256::from(1_000),
+                code_hash: *ethrex_common::constants::EMPTY_KECCAK_HASH,
+            }),
+            code: None,
+            added_storage: Default::default(),
+            removed_storage: false,
+        };
+        let genesis_root = backend.inline_merkle_v2_head_root().unwrap();
+        backend
+            .commit_flat_v2_block(
+                0,
+                ethrex_common::H256::zero(),
+                genesis_root,
+                1,
+                ethrex_common::H256::from_low_u64_be(1),
+                None,
+                &[update],
+            )
+            .unwrap();
+        let hashed_address: [u8; 32] = crate::hash_address(&address).try_into().unwrap();
+
+        let history_tables: Vec<&'static str> = CHAIN_HISTORY_TABLES
+            .iter()
+            .copied()
+            .chain([CHAIN_DATA])
+            .collect();
+        assert_eq!(history_tables.len(), 9);
+        for table in [
+            HEADERS,
+            BODIES,
+            RECEIPTS_V2,
+            CANONICAL_BLOCK_HASHES,
+            BLOCK_ACCESS_LISTS,
+            EXECUTION_WITNESSES,
+            TRANSACTION_LOCATIONS,
+        ] {
+            assert!(history_tables.contains(&table), "{table}");
+        }
+        let mut write = backend.begin_write().unwrap();
+        for table in &history_tables {
+            write.put(table, b"key", table.as_bytes()).unwrap();
+        }
+        // A row the sidecar holds in a column family the history view does not answer.
+        write.put(MISC_VALUES, b"key", b"misc").unwrap();
+        write.commit().unwrap();
+
+        let history = backend.begin_history_read().unwrap();
+        for table in &history_tables {
+            let expected = Some(table.as_bytes().to_vec());
+            assert_eq!(history.get(table, b"key").unwrap(), expected, "{table}");
+            let mut pinned = None;
+            assert!(
+                history
+                    .get_pinned_with(table, b"key", &mut |bytes| pinned = Some(bytes.to_vec()))
+                    .unwrap(),
+                "{table}"
+            );
+            assert_eq!(pinned, expected, "{table}");
+            let mut uncached = None;
+            history
+                .get_pinned_no_cache_with(table, b"key", &mut |bytes| {
+                    uncached = Some(bytes.to_vec())
+                })
+                .unwrap();
+            assert_eq!(uncached, expected, "{table}");
+            let batch = history.multi_get(table, &[b"key".as_slice(), b"other".as_slice()]);
+            assert_eq!(batch[0].as_ref().unwrap(), &expected, "{table}");
+            assert_eq!(batch[1].as_ref().unwrap(), &None, "{table}");
+            let first = history.prefix_iterator(table, b"key").unwrap().next();
+            assert_eq!(
+                first.map(|row| row.unwrap().1.to_vec()),
+                expected,
+                "{table}"
+            );
+            assert_eq!(
+                history.first_key(table).unwrap(),
+                Some(b"key".to_vec()),
+                "{table}"
+            );
+        }
+
+        // The full read view finds the account and the sidecar row.
+        let full = backend.begin_read().unwrap();
+        assert!(matches!(
+            full.get_flat_account_typed(&hashed_address),
+            Some(Ok(Some(_)))
+        ));
+        assert_eq!(
+            full.get(MISC_VALUES, b"key").unwrap(),
+            Some(b"misc".to_vec())
+        );
+        for table in [
+            ACCOUNT_FLATKEYVALUE,
+            STORAGE_FLATKEYVALUE,
+            ACCOUNT_TRIE_NODES,
+            STORAGE_TRIE_NODES,
+            ACCOUNT_CODES,
+            ACCOUNT_CODE_METADATA,
+            MISC_VALUES,
+        ] {
+            assert!(history.get(table, &hashed_address).is_err(), "{table}");
+            assert!(
+                history
+                    .get_pinned_with(table, &hashed_address, &mut |_| {})
+                    .is_err(),
+                "{table}"
+            );
+            assert!(
+                history
+                    .get_pinned_no_cache_with(table, &hashed_address, &mut |_| {})
+                    .is_err(),
+                "{table}"
+            );
+            assert!(
+                history
+                    .multi_get(table, &[hashed_address.as_slice()])
+                    .iter()
+                    .all(Result::is_err),
+                "{table}"
+            );
+            let mut delivered = 0;
+            history.multi_get_pinned_with(table, &[hashed_address.as_slice()], &mut |_, result| {
+                assert!(result.is_err(), "{table}");
+                delivered += 1;
+            });
+            assert_eq!(delivered, 1, "{table}");
+            assert!(history.prefix_iterator(table, &[]).is_err(), "{table}");
+            assert!(history.first_key(table).is_err(), "{table}");
+            assert!(history.last_key(table).is_err(), "{table}");
+            assert!(
+                !history
+                    .warm_multi_get_checked(table, &[hashed_address.as_slice()])
+                    .1,
+                "{table}"
+            );
+        }
+        assert!(matches!(
+            history.get_flat_account_typed(&hashed_address),
+            Some(Err(_))
+        ));
+        assert!(matches!(
+            history.get_flat_storage_typed(&hashed_address, &[0; 32]),
+            Some(Err(_))
+        ));
+        assert!(
+            history
+                .multi_get_flat_accounts_typed(&[hashed_address])
+                .is_some_and(|results| results.iter().all(Result::is_err))
+        );
+        assert!(
+            history
+                .multi_get_flat_storage_typed(&[(hashed_address, [0; 32])])
+                .is_some_and(|results| results.iter().all(Result::is_err))
+        );
+        assert!(matches!(history.get_raw_code_typed(&[0; 32]), Some(Err(_))));
+        assert!(
+            history
+                .get_raw_codes_batch_typed(&[[0; 32]])
+                .is_some_and(|results| results.iter().all(Result::is_err))
+        );
+        assert!(matches!(
+            history.multi_get_flat_mixed_typed(&[hashed_address], &[], None),
+            Some(Err(_))
+        ));
+        let head_root = backend.inline_merkle_v2_head_root().unwrap();
+        let account_hash = ethrex_common::H256(hashed_address);
+        assert!(
+            full.inline_merkle_v2_hashed_proof(head_root, account_hash, &[])
+                .is_ok()
+        );
+        assert!(
+            history
+                .inline_merkle_v2_hashed_proof(head_root, account_hash, &[])
+                .is_err()
+        );
     }
 }

@@ -65,6 +65,17 @@ pub enum WitnessSlot {
     Build(WitnessPublisher),
 }
 
+/// What the cache holds for a witness, found without registering a build.
+#[derive(Debug)]
+pub enum WitnessLookup {
+    /// The witness, kept.
+    Ready(Bytes),
+    /// The witness is being built; wait for it.
+    Pending(WitnessWaiter),
+    /// Nothing kept or in flight.
+    Miss,
+}
+
 /// Waits for a witness another build is producing.
 #[derive(Debug)]
 pub struct WitnessWaiter {
@@ -172,6 +183,24 @@ impl WitnessCache {
             });
         }
         WitnessSlot::Build(self.register_locked(&mut state, block_hash))
+    }
+
+    /// The kept witness of `block_hash`, or a wait on its build, under one lock: a build
+    /// publishing meanwhile is found either in flight or kept.
+    pub fn lookup(&self, block_hash: &BlockHash) -> WitnessLookup {
+        let mut state = self.lock();
+        state.clock += 1;
+        let clock = state.clock;
+        if let Some(entry) = state.entries.get_mut(block_hash) {
+            entry.last_used = clock;
+            return WitnessLookup::Ready(entry.json.clone());
+        }
+        match state.in_flight.get(block_hash) {
+            Some(in_flight) => WitnessLookup::Pending(WitnessWaiter {
+                receiver: in_flight.receiver.clone(),
+            }),
+            None => WitnessLookup::Miss,
+        }
     }
 
     /// A guard to build the witness of `block_hash` with, unless it is already kept or being
@@ -356,6 +385,25 @@ mod tests {
         assert!(!cache.is_in_flight(&hash(1)));
         // The next request builds it again.
         assert!(matches!(cache.slot(hash(1)), WitnessSlot::Build(_)));
+    }
+
+    /// A lookup SHALL find a witness kept or being built, and register no build of its own.
+    #[tokio::test]
+    async fn a_lookup_finds_a_kept_or_pending_witness_and_registers_nothing() {
+        let cache = Arc::new(WitnessCache::new(1000));
+        assert!(matches!(cache.lookup(&hash(1)), WitnessLookup::Miss));
+        assert!(!cache.is_in_flight(&hash(1)), "a miss registers no build");
+
+        let publisher = cache.begin(hash(1)).expect("nothing kept or in flight");
+        let WitnessLookup::Pending(waiter) = cache.lookup(&hash(1)) else {
+            panic!("expected to wait for the build");
+        };
+        let waiting = tokio::spawn(waiter.wait());
+        publisher.publish(json(10, 7));
+        assert_eq!(waiting.await.unwrap(), Some(json(10, 7)));
+        assert!(
+            matches!(cache.lookup(&hash(1)), WitnessLookup::Ready(kept) if kept == json(10, 7))
+        );
     }
 
     #[test]

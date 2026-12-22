@@ -549,6 +549,7 @@ fn simulation_error_to_rpc(error: SimulationError) -> RpcErr {
         SimulationError::BlockGasLimitReached { .. } => -38015,
         SimulationError::InvalidTx(validation_error) => validation_error_code(validation_error),
         SimulationError::InvalidParams(_) => -32602,
+        SimulationError::ClientLimit(_) => -38026,
         SimulationError::Internal(_) => -32603,
     };
     RpcErr::MethodError {
@@ -756,6 +757,12 @@ mod tests {
     fn simulate_error_codes_map_to_spec() {
         assert_eq!(
             error_code(simulation_error_to_rpc(SimulationError::TooManyBlocks)),
+            -38026
+        );
+        assert_eq!(
+            error_code(simulation_error_to_rpc(SimulationError::ClientLimit(
+                "preview branch overlay budget of 1 bytes exceeded".to_string()
+            ))),
             -38026
         );
         assert_eq!(

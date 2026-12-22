@@ -522,7 +522,7 @@ async fn depth_commit_suppression_guard_survives_async_cancellation_with_detache
     );
     let pipeline_task = tokio::spawn(run_blocks_pipeline(
         blockchain,
-        vec![dummy_block],
+        vec![Arc::new(dummy_block)],
         vec![None],
         cancel_token.clone(),
         store.clone(),
@@ -1386,4 +1386,177 @@ async fn recovery_ancestry_walks_again_from_a_target_that_moved_during_the_walk(
         .expect("acquire the FCU lock for recovery")
         .expect("the newer target extends the cycle's head");
     assert_eq!(rev, 3);
+}
+
+/// A chunk with a block EthrexDB refuses for lack of room above its durable checkpoint SHALL run
+/// again with half as many blocks, down to one; a refused single block, and any other failure,
+/// SHALL end the batch instead.
+#[test]
+fn a_chunk_refused_for_unsealed_capacity_runs_again_halved() {
+    use ethrex_storage::error::StoreError;
+
+    let over_budget =
+        || ChainError::StoreError(StoreError::OverlayBudgetExceeded { used: 2, budget: 1 });
+    let window_full = ChainError::StoreError(StoreError::RollbackWindowFull {
+        block_number: 9,
+        durable_number: 1,
+        window: 7,
+    });
+    assert_eq!(shrunk_chunk_limit(64, &over_budget()), Some(32));
+    assert_eq!(shrunk_chunk_limit(3, &over_budget()), Some(1));
+    assert_eq!(shrunk_chunk_limit(2, &window_full), Some(1));
+    assert_eq!(shrunk_chunk_limit(1, &over_budget()), None);
+    assert_eq!(
+        shrunk_chunk_limit(64, &ChainError::ParentStateNotFound),
+        None
+    );
+    assert_eq!(
+        shrunk_chunk_limit(
+            64,
+            &ChainError::StoreError(StoreError::Custom("io".to_string()))
+        ),
+        None
+    );
+}
+
+/// Materializing a chunk's head SHALL run again each time EthrexDB refuses it for lack of room
+/// and sealing frees some, SHALL stop with the refusal once sealing frees nothing, and SHALL
+/// report a sealing failure as such rather than as the refusal.
+#[test]
+fn a_refused_chunk_head_runs_again_while_sealing_frees_room() {
+    use ethrex_storage::error::StoreError;
+
+    let over_budget =
+        || ChainError::StoreError(StoreError::OverlayBudgetExceeded { used: 2, budget: 1 });
+
+    let (mut attempts, mut reliefs) = (0, 0);
+    let outcome = retry_after_relief(
+        || {
+            attempts += 1;
+            if attempts < 3 {
+                Err(over_budget())
+            } else {
+                Ok(())
+            }
+        },
+        || {
+            reliefs += 1;
+            Ok(true)
+        },
+    );
+    assert!(outcome.is_ok(), "{outcome:?}");
+    assert_eq!((attempts, reliefs), (3, 2));
+
+    let mut attempts = 0;
+    let outcome = retry_after_relief(
+        || {
+            attempts += 1;
+            Err(over_budget())
+        },
+        || Ok(false),
+    );
+    assert!(
+        matches!(
+            outcome,
+            Err(ChainError::StoreError(
+                StoreError::OverlayBudgetExceeded { .. }
+            ))
+        ),
+        "{outcome:?}"
+    );
+    assert_eq!(attempts, 1);
+
+    let outcome = retry_after_relief(
+        || Err(over_budget()),
+        || Err(StoreError::Custom("fsync failed".to_string())),
+    );
+    assert!(
+        matches!(&outcome, Err(ChainError::StoreError(StoreError::Custom(msg))) if msg == "fsync failed"),
+        "{outcome:?}"
+    );
+
+    let mut reliefs = 0;
+    let outcome = retry_after_relief(
+        || Err(ChainError::ParentStateNotFound),
+        || {
+            reliefs += 1;
+            Ok(true)
+        },
+    );
+    assert!(
+        matches!(outcome, Err(ChainError::ParentStateNotFound)),
+        "{outcome:?}"
+    );
+    assert_eq!(reliefs, 0);
+}
+
+/// When EthrexDB has no room for the next chunk, only a chain with no canonical block left to
+/// seal below the chunk's fork point SHALL end the batch as unrecoverable, which hands over to
+/// snap sync. Checkpoints paused exclusively, as while the database is copied or rewound
+/// deeply, a batch superseded while room was being made, and blocks held by other imports
+/// that alone leave nothing to seal, SHALL end it as stale, for the next sync cycle to take
+/// up; room made SHALL let the chunk run.
+#[test]
+fn only_a_chain_with_nothing_left_to_seal_ends_a_batch_as_unrecoverable() {
+    assert!(batch_end_without_room(CapacityReliefOutcome::Advanced).is_none());
+    for outcome in [
+        CapacityReliefOutcome::DeferredByPause,
+        CapacityReliefOutcome::Withdrawn,
+        CapacityReliefOutcome::DeferredByContention,
+    ] {
+        assert!(
+            matches!(
+                batch_end_without_room(outcome),
+                Some(Ok(BatchPublishOutcome::Stale))
+            ),
+            "{outcome:?}"
+        );
+    }
+    assert!(matches!(
+        batch_end_without_room(CapacityReliefOutcome::NoSealableBlocks),
+        Some(Err(SyncError::StateUnrecoverable))
+    ));
+}
+
+/// A block EthrexDB refuses for lack of room while sealing older canonical blocks to make room
+/// was deferred, by an exclusive pause, a batch superseded meanwhile, or blocks held by other
+/// imports, SHALL run again in a halved chunk while its chunk has more than one block, and SHALL
+/// then end the batch as stale, never as a failed import. Any other failure SHALL not.
+#[test]
+fn a_single_block_refused_while_sealing_is_deferred_ends_the_batch_as_stale() {
+    use ethrex_storage::error::StoreError;
+
+    let deferred = |outcome| {
+        ChainError::StoreError(StoreError::UnsealedCapacityReliefDeferred {
+            refused: Box::new(StoreError::OverlayBudgetExceeded { used: 2, budget: 1 }),
+            outcome,
+        })
+    };
+    for outcome in [
+        CapacityReliefOutcome::DeferredByPause,
+        CapacityReliefOutcome::Withdrawn,
+        CapacityReliefOutcome::DeferredByContention,
+    ] {
+        assert_eq!(
+            shrunk_chunk_limit(8, &deferred(outcome)),
+            Some(4),
+            "{outcome:?}"
+        );
+        assert_eq!(
+            shrunk_chunk_limit(1, &deferred(outcome)),
+            None,
+            "{outcome:?}"
+        );
+        assert!(
+            matches!(
+                batch_end_after_deferred_relief(&deferred(outcome)),
+                Some(Ok(BatchPublishOutcome::Stale))
+            ),
+            "{outcome:?}"
+        );
+    }
+    let over_budget =
+        ChainError::StoreError(StoreError::OverlayBudgetExceeded { used: 2, budget: 1 });
+    assert!(batch_end_after_deferred_relief(&over_budget).is_none());
+    assert!(batch_end_after_deferred_relief(&ChainError::ParentStateNotFound).is_none());
 }

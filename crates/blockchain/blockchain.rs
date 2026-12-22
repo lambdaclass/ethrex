@@ -81,7 +81,7 @@ use ethrex_common::types::EIP4844Transaction;
 use ethrex_common::types::MAX_BLOB_TX_SIZE;
 use ethrex_common::types::MAX_TX_SIZE;
 use ethrex_common::types::block_access_list::BlockAccessList;
-use ethrex_common::types::block_execution_witness::{ExecutionWitness, RpcExecutionWitness};
+use ethrex_common::types::block_execution_witness::ExecutionWitness;
 use ethrex_common::types::fee_config::FeeConfig;
 use ethrex_common::types::{
     AccountInfo, AccountState, AccountUpdate, BalSynthesisBatch, Block, BlockHash, BlockHeader,
@@ -109,8 +109,8 @@ use ethrex_rlp::constants::RLP_NULL;
 use ethrex_rlp::decode::RLPDecode;
 use ethrex_rlp::encode::RLPEncode;
 use ethrex_storage::{
-    AccountUpdatesList, DB_COMMIT_THRESHOLD, Store, TrieReadContext, UpdateBatch,
-    error::StoreError, hash_address, hash_key,
+    AccountUpdatesList, CapacityReliefOutcome, DB_COMMIT_THRESHOLD, InlineMerkleV2CapacityRelief,
+    Store, TrieReadContext, UpdateBatch, error::StoreError, hash_address, hash_key,
 };
 use ethrex_trie::node::{BranchNode, ExtensionNode, LeafNode};
 use ethrex_trie::{Nibbles, Node, NodeRef, Trie, TrieError, TrieLogger, TrieNode};
@@ -4910,10 +4910,7 @@ impl Blockchain {
         };
         let flat_state_budget = store.flat_state_cache_budget();
         init_block_telemetry(&store, blockchain_opts.perf_logs_enabled);
-        // EthrexDB keeps no trie nodes for the witness thread to replay against, so its
-        // witnesses are built while importing and it starts no witness thread.
-        let witness_worker = if blockchain_opts.precompute_witnesses && !store.is_inline_merkle_v2()
-        {
+        let witness_worker = if blockchain_opts.precompute_witnesses {
             witness::WitnessWorker::spawn(store.clone())
                 .inspect_err(|error| {
                     warn!(%error, "Failed to start the witness thread; witnesses are built while importing");
@@ -7650,6 +7647,22 @@ impl Blockchain {
             .await
     }
 
+    /// [`Self::generate_witness_for_blocks`], stopped once `should_stop` holds when it is asked,
+    /// before each block runs and, on EthrexDB, before each batch of proofs, each account's
+    /// replay of its storage and each block's replay: the build then fails with
+    /// [`ChainError::WitnessGeneration`], building nothing more. Blocks it already stored stay
+    /// stored.
+    pub async fn generate_witness_for_blocks_until(
+        &self,
+        blocks: &[Block],
+        should_stop: &(dyn Fn() -> bool + Sync),
+    ) -> Result<ExecutionWitness, ChainError> {
+        let (witness, _bals) = self
+            .generate_witness_and_bal_until(blocks, None, should_stop)
+            .await?;
+        Ok(witness)
+    }
+
     pub async fn generate_witness_for_blocks_with_fee_configs(
         &self,
         blocks: &[Block],
@@ -7709,9 +7722,22 @@ impl Blockchain {
         blocks: &[Block],
         fee_configs: Option<&[FeeConfig]>,
     ) -> Result<(ExecutionWitness, Vec<Option<BlockAccessList>>), ChainError> {
+        self.generate_witness_and_bal_until(blocks, fee_configs, &|| false)
+            .await
+    }
+
+    async fn generate_witness_and_bal_until(
+        &self,
+        blocks: &[Block],
+        fee_configs: Option<&[FeeConfig]>,
+        should_stop: witness::ShouldStop<'_>,
+    ) -> Result<(ExecutionWitness, Vec<Option<BlockAccessList>>), ChainError> {
         if self.storage.is_inline_merkle_v2() {
-            return self
-                .generate_v2_witness_and_bal_for_blocks_with_fee_configs(blocks, fee_configs);
+            return self.generate_v2_witness_and_bal_for_blocks_with_fee_configs(
+                blocks,
+                fee_configs,
+                should_stop,
+            );
         }
         let first_block_header = &blocks
             .first()
@@ -7772,6 +7798,9 @@ impl Blockchain {
         let mut block_access_lists: Vec<Option<BlockAccessList>> = Vec::with_capacity(blocks.len());
 
         for (i, block) in blocks.iter().enumerate() {
+            if should_stop() {
+                return Err(witness::stopped());
+            }
             let trie = next_trie.take().ok_or(ChainError::ParentStateNotFound)?;
             let parent_hash = block.header.parent_hash;
             let parent_header = self
@@ -8045,6 +8074,8 @@ impl Blockchain {
             Trie::new_temp()
         };
         let mut storage_trie_roots = BTreeMap::new();
+        // Accounts sharing a storage root share its embedded trie, which is built once.
+        let mut embedded: FxHashMap<H256, Node> = FxHashMap::default();
         for address in touched_account_storage_slots.keys() {
             let hashed_address = hash_address(address);
             let hashed_address_h256 = H256::from_slice(&hashed_address);
@@ -8058,13 +8089,20 @@ impl Blockchain {
             if !nodes.contains_key(&storage_root_hash) {
                 continue; // storage trie isn't relevant to this execution
             }
-            let node = Trie::get_embedded_root(&nodes, storage_root_hash)?;
-            let NodeRef::Node(node, _) = node else {
-                return Err(ChainError::Custom(
-                    "execution witness does not contain non-empty storage trie".to_string(),
-                ));
+            let node = match embedded.entry(storage_root_hash) {
+                Entry::Occupied(entry) => entry.get().clone(),
+                Entry::Vacant(entry) => {
+                    let NodeRef::Node(node, _) =
+                        Trie::get_embedded_root(&nodes, storage_root_hash)?
+                    else {
+                        return Err(ChainError::Custom(
+                            "execution witness does not contain non-empty storage trie".to_string(),
+                        ));
+                    };
+                    entry.insert((*node).clone()).clone()
+                }
             };
-            storage_trie_roots.insert(hashed_address_h256, (*node).clone());
+            storage_trie_roots.insert(hashed_address_h256, node);
         }
 
         Ok((
@@ -8080,20 +8118,39 @@ impl Blockchain {
         ))
     }
 
-    /// Generates an [`ExecutionWitness`] (and BALs) directly from EthrexDB Format v6 inline-Merkle
-    /// snapshots using native on-demand Yellow Paper MPT proof synthesis (`get_proof_v6`) plus
-    /// branch-collapse sibling resolution for deletions.
+    /// Generates an [`ExecutionWitness`] (and BALs) on EthrexDB, which keeps no trie nodes to
+    /// replay against: the blocks are re-executed (see [`Self::replay_blocks_for_proofs`]) and
+    /// their reads and updates replayed on tries of the first block's parent state backed by
+    /// proofs of it. Each block's post-state root is hashed on those tries and checked against
+    /// its header.
     fn generate_v2_witness_and_bal_for_blocks_with_fee_configs(
         &self,
         blocks: &[Block],
         fee_configs: Option<&[FeeConfig]>,
+        should_stop: witness::ShouldStop<'_>,
     ) -> Result<(ExecutionWitness, Vec<Option<BlockAccessList>>), ChainError> {
+        let replay = self.replay_blocks_for_proofs(blocks, fee_configs, should_stop)?;
+        let parts = self.collect_replayed_proofs(&replay, should_stop)?;
+        let ProofReplay { access_lists, .. } = replay;
+        Ok((
+            parts.into_execution_witness(self.storage.get_chain_config())?,
+            access_lists,
+        ))
+    }
+
+    /// Re-executes `blocks` on EthrexDB for their witness, each on its parent's state, pinned
+    /// for it and read through the caches block import reads through, beneath the log of
+    /// what execution reads, so a read a cache answers is logged too. The flat state cache is
+    /// left out: it holds the state after the last block imported, which the parent of a
+    /// stored block rarely is, and attaching to it can clear it or fill it.
+    fn replay_blocks_for_proofs(
+        &self,
+        blocks: &[Block],
+        fee_configs: Option<&[FeeConfig]>,
+        should_stop: witness::ShouldStop<'_>,
+    ) -> Result<ProofReplay, ChainError> {
         let first_block_header = &blocks
             .first()
-            .ok_or_else(|| ChainError::WitnessGeneration("Empty block batch".to_string()))?
-            .header;
-        let last_block_header = &blocks
-            .last()
             .ok_or_else(|| ChainError::WitnessGeneration("Empty block batch".to_string()))?
             .header;
         let first_parent_header = self
@@ -8108,34 +8165,52 @@ impl Blockchain {
         {
             return Err(ChainError::ParentStateNotFound);
         }
-        let initial_state_root = first_parent_header.state_root;
+        // Pinned before the blocks run, so the state the witness proves stays readable
+        // however the database moves meanwhile.
+        let reader = self
+            .storage
+            .open_inline_merkle_v2_proof_reader(first_parent_header.state_root)?
+            .ok_or(ChainError::ParentStateNotFound)?;
 
-        let mut touched_accounts: BTreeMap<Address, Vec<H256>> = BTreeMap::new();
-        let mut deleted_accounts: HashSet<H256> = HashSet::new();
-        let mut deleted_storage_slots: HashMap<H256, HashSet<H256>> = HashMap::new();
-        let mut blockhash_opcode_references: HashMap<BlockNumber, H256> = HashMap::new();
-        let mut seen_code_hashes: HashSet<H256> = HashSet::new();
-        let mut codes: Vec<Vec<u8>> = Vec::new();
-        let mut block_access_lists: Vec<Option<BlockAccessList>> = Vec::with_capacity(blocks.len());
-
+        let mut inputs = Vec::with_capacity(blocks.len());
+        let mut access_lists = Vec::with_capacity(blocks.len());
         for (i, block) in blocks.iter().enumerate() {
-            let parent_hash = block.header.parent_hash;
-            let parent_header = self
-                .storage
-                .get_block_header_by_hash(parent_hash)
-                .map_err(ChainError::StoreError)?
-                .ok_or(ChainError::ParentNotFound)?;
-            if !self
-                .storage
-                .has_block_state(&parent_header)
-                .map_err(ChainError::StoreError)?
-            {
-                return Err(ChainError::ParentStateNotFound);
+            if should_stop() {
+                return Err(witness::stopped());
             }
-
-            let vm_db: DynVmDatabase =
-                Box::new(StoreVmDatabase::new(self.storage.clone(), parent_header)?);
-            let logger = Arc::new(DatabaseLogger::new(Arc::new(vm_db)));
+            let parent_header = if i == 0 {
+                first_parent_header.clone()
+            } else {
+                let parent_header = self
+                    .storage
+                    .get_block_header_by_hash(block.header.parent_hash)
+                    .map_err(ChainError::StoreError)?
+                    .ok_or(ChainError::ParentNotFound)?;
+                if !self
+                    .storage
+                    .has_block_state(&parent_header)
+                    .map_err(ChainError::StoreError)?
+                {
+                    return Err(ChainError::ParentStateNotFound);
+                }
+                parent_header
+            };
+            let parent_state = Arc::new(
+                self.storage
+                    .unshared_state_view(parent_header.state_root)?
+                    .ok_or(ChainError::ParentStateNotFound)?,
+            );
+            let vm_db: DynVmDatabase = Box::new(StoreVmDatabase::from_state_view(
+                self.storage.clone(),
+                parent_header,
+                parent_state,
+            ));
+            let vm_db: Arc<dyn ethrex_vm::backends::LevmDatabase> = Arc::new(vm_db);
+            let cache = Arc::new(CachingDatabase::new(
+                vm_db,
+                self.options.precompile_cache_enabled,
+            ));
+            let logger = Arc::new(DatabaseLogger::new(Arc::new(cache.direct_flat_view())));
             let mut vm = match self.options.r#type {
                 BlockchainType::L1 => {
                     Evm::new_from_db_for_l1(logger.clone(), ethrex_crypto::native_crypto_arc())
@@ -8163,431 +8238,120 @@ impl Blockchain {
             attach_stateless_validator(&mut vm);
 
             let (_execution_result, bal) = vm.execute_block(block)?;
-            block_access_lists.push(bal);
             let account_updates = vm.get_state_transitions()?;
             drop(vm);
             let reads = logger
                 .log()
                 .take()
                 .map_err(|e| ChainError::WitnessGeneration(e.to_string()))?;
-
-            self.record_v2_witness_accesses(
-                block,
-                &account_updates,
-                &reads,
-                &mut touched_accounts,
-                &mut deleted_accounts,
-                &mut deleted_storage_slots,
-                &mut blockhash_opcode_references,
-                &mut seen_code_hashes,
-                &mut codes,
-            )?;
+            access_lists.push(bal);
+            inputs.push(witness::WitnessInputs::new(block, account_updates, reads));
         }
-
-        let witness = self.assemble_v2_execution_witness(
-            initial_state_root,
-            first_block_header,
-            last_block_header,
-            &touched_accounts,
-            &deleted_accounts,
-            &deleted_storage_slots,
-            codes,
-            &blockhash_opcode_references,
-        )?;
-        Ok((witness, block_access_lists))
+        Ok(ProofReplay {
+            reader,
+            inputs,
+            access_lists,
+        })
     }
 
-    fn generate_v2_witness_from_account_updates(
+    /// The witness parts of `replay`'s blocks, each block's post-state root hashed on the
+    /// tries its updates were replayed on and checked against its header. Every node is read
+    /// through the reader `replay` pinned, so the database moving on meanwhile, past the
+    /// blocks' parents too, changes nothing.
+    fn collect_replayed_proofs(
         &self,
-        account_updates: &[AccountUpdate],
-        block: &Block,
-        parent_header: &BlockHeader,
-        reads: &WitnessReads,
-    ) -> Result<ExecutionWitness, ChainError> {
-        let mut touched_accounts: BTreeMap<Address, Vec<H256>> = BTreeMap::new();
-        let mut deleted_accounts: HashSet<H256> = HashSet::new();
-        let mut deleted_storage_slots: HashMap<H256, HashSet<H256>> = HashMap::new();
-        let mut blockhash_opcode_references: HashMap<BlockNumber, H256> = HashMap::new();
-        let mut seen_code_hashes: HashSet<H256> = HashSet::new();
-        let mut codes: Vec<Vec<u8>> = Vec::new();
-
-        self.record_v2_witness_accesses(
-            block,
-            account_updates,
-            reads,
-            &mut touched_accounts,
-            &mut deleted_accounts,
-            &mut deleted_storage_slots,
-            &mut blockhash_opcode_references,
-            &mut seen_code_hashes,
-            &mut codes,
-        )?;
-
-        self.assemble_v2_execution_witness(
-            parent_header.state_root,
-            &block.header,
-            &block.header,
-            &touched_accounts,
-            &deleted_accounts,
-            &deleted_storage_slots,
-            codes,
-            &blockhash_opcode_references,
+        replay: &ProofReplay,
+        should_stop: witness::ShouldStop<'_>,
+    ) -> Result<witness::WitnessParts, ChainError> {
+        witness::collect_proof_witness_parts(
+            &self.storage,
+            &replay.reader,
+            &replay.inputs,
+            witness::PostState::Hash,
+            should_stop,
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn record_v2_witness_accesses(
+    /// The witness of `block` on EthrexDB from the updates it made and the reads its execution
+    /// logged, proved in its parent's state. Callers check the state the updates lead to.
+    fn generate_v2_witness_from_account_updates(
         &self,
+        account_updates: Vec<AccountUpdate>,
         block: &Block,
-        account_updates: &[AccountUpdate],
-        reads: &WitnessReads,
-        touched_accounts: &mut BTreeMap<Address, Vec<H256>>,
-        deleted_accounts: &mut HashSet<H256>,
-        deleted_storage_slots: &mut HashMap<H256, HashSet<H256>>,
-        blockhash_opcode_references: &mut HashMap<BlockNumber, H256>,
-        seen_code_hashes: &mut HashSet<H256>,
-        codes: &mut Vec<Vec<u8>>,
-    ) -> Result<(), ChainError> {
-        for (addr, keys) in &reads.state {
-            touched_accounts
-                .entry(*addr)
-                .or_default()
-                .extend(keys.iter().copied());
-        }
-        if let Some(withdrawals) = block.body.withdrawals.as_ref() {
-            for withdrawal in withdrawals {
-                touched_accounts.entry(withdrawal.address).or_default();
-            }
-        }
-        touched_accounts.entry(block.header.coinbase).or_default();
-
-        for update in account_updates {
-            let entry = touched_accounts.entry(update.address).or_default();
-            entry.extend(update.added_storage.keys().copied());
-            let hashed_addr = H256::from_slice(&hash_address(&update.address));
-            let becomes_empty = update.removed
-                || update.info.as_ref().is_some_and(|info| {
-                    info.nonce == 0
-                        && info.balance.is_zero()
-                        && info.code_hash == *ethrex_common::constants::EMPTY_KECCAK_HASH
-                });
-            if becomes_empty {
-                deleted_accounts.insert(hashed_addr);
-            }
-            for (&slot, &val) in &update.added_storage {
-                if val.is_zero() || update.removed_storage || update.removed {
-                    deleted_storage_slots
-                        .entry(hashed_addr)
-                        .or_default()
-                        .insert(H256::from_slice(&hash_key(&slot)));
-                }
-            }
-        }
-
-        blockhash_opcode_references.extend(reads.block_hashes.iter().map(|(n, h)| (*n, *h)));
-
-        let accessed_codes = unique_code_hashes(&reads.codes);
-        for code_hash in accessed_codes {
-            if seen_code_hashes.insert(code_hash) {
-                let code = self
-                    .storage
-                    .get_account_code(code_hash)
-                    .map_err(|_| {
-                        ChainError::WitnessGeneration("Failed to get account code".to_string())
-                    })?
-                    .ok_or_else(|| {
-                        ChainError::WitnessGeneration("Failed to get account code".to_string())
-                    })?;
-                codes.push(code.code().to_vec());
-            }
-        }
-        Ok(())
+        parent_header: &BlockHeader,
+        reads: WitnessReads,
+    ) -> Result<ExecutionWitness, ChainError> {
+        let reader = self
+            .storage
+            .open_inline_merkle_v2_proof_reader(parent_header.state_root)?
+            .ok_or(ChainError::ParentStateNotFound)?;
+        let inputs = witness::WitnessInputs::new(block, account_updates, reads);
+        witness::collect_proof_witness_parts(
+            &self.storage,
+            &reader,
+            std::slice::from_ref(&inputs),
+            witness::PostState::Skip,
+            &|| false,
+        )?
+        .into_execution_witness(self.storage.get_chain_config())
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn assemble_v2_execution_witness(
+    /// The parent state a witness built on the witness thread is built against, pinned now,
+    /// while the import still holds it: the parent's trie nodes or, on EthrexDB, which keeps
+    /// none, a reader proving the parent's state. `None` when EthrexDB cannot pin it, which
+    /// leaves the witness to be built when it is asked for.
+    fn witness_parent(
         &self,
-        initial_state_root: H256,
-        first_block_header: &BlockHeader,
-        last_block_header: &BlockHeader,
-        touched_accounts: &BTreeMap<Address, Vec<H256>>,
-        deleted_accounts: &HashSet<H256>,
-        deleted_storage_slots: &HashMap<H256, HashSet<H256>>,
-        codes: Vec<Vec<u8>>,
-        blockhash_opcode_references: &HashMap<BlockNumber, H256>,
-    ) -> Result<ExecutionWitness, ChainError> {
-        fn insert_rlp_nodes(
-            nodes: &mut BTreeMap<H256, Node>,
-            rlps: &[Vec<u8>],
-        ) -> Result<(), ChainError> {
-            for rlp in rlps {
-                let node = Node::decode(rlp).map_err(|e| {
-                    ChainError::WitnessGeneration(format!(
-                        "Failed to decode EthrexDB v6 MPT proof node: {e}"
-                    ))
-                })?;
-                let hash = node.compute_hash(&NativeCrypto).finalize(&NativeCrypto);
-                nodes.entry(hash).or_insert(node);
-            }
-            Ok(())
+        trie_ctx: TrieReadContext,
+        parent_state_root: H256,
+    ) -> Option<witness::WitnessParent> {
+        if !self.storage.is_inline_merkle_v2() {
+            return Some(witness::WitnessParent::Trie(Box::new(trie_ctx)));
         }
-
-        fn nibbles_to_probe_h256(prefix: &[u8], next_nibble: u8) -> H256 {
-            let mut out = [0u8; 32];
-            for (idx, nib) in prefix
-                .iter()
-                .copied()
-                .chain(std::iter::once(next_nibble))
-                .enumerate()
-            {
-                if idx >= 64 {
-                    break;
-                }
-                if idx % 2 == 0 {
-                    out[idx / 2] |= (nib & 0x0f) << 4;
-                } else {
-                    out[idx / 2] |= nib & 0x0f;
-                }
-            }
-            H256::from(out)
-        }
-
-        fn resolve_branch_collapse_siblings<F>(
-            nodes: &mut BTreeMap<H256, Node>,
-            root_hash: H256,
-            deleted_keys: &HashSet<H256>,
-            mut query_proof: F,
-        ) -> Result<(), ChainError>
-        where
-            F: FnMut(H256) -> Result<Vec<Vec<u8>>, ChainError>,
+        drop(trie_ctx);
+        match self
+            .storage
+            .open_inline_merkle_v2_proof_reader(parent_state_root)
         {
-            if deleted_keys.is_empty() || root_hash == *EMPTY_TRIE_HASH {
-                return Ok(());
+            Ok(Some(reader)) => Some(witness::WitnessParent::Proofs(reader)),
+            Ok(None) => {
+                warn!(%parent_state_root, "Parent state of an execution witness to build is gone");
+                None
             }
-            let max_collapsible_children = deleted_keys.len().saturating_add(1);
-            for deleted_key in deleted_keys {
-                let mut key_nibbles = Vec::with_capacity(64);
-                for &b in deleted_key.as_bytes() {
-                    key_nibbles.push(b >> 4);
-                    key_nibbles.push(b & 0x0f);
-                }
-                let mut prefix: Vec<u8> = Vec::with_capacity(64);
-                let mut current_node = match nodes.get(&root_hash) {
-                    Some(node) => node.clone(),
-                    None => continue,
-                };
-                loop {
-                    match current_node {
-                        Node::Branch(branch) => {
-                            let valid_choices: Vec<(u8, NodeRef)> = branch
-                                .choices
-                                .iter()
-                                .enumerate()
-                                .filter(|(_, child)| child.is_valid())
-                                .map(|(idx, child)| (idx as u8, child.clone()))
-                                .collect();
-                            if valid_choices.len() <= max_collapsible_children {
-                                for (nib, child) in &valid_choices {
-                                    if let NodeRef::Hash(ethrex_trie::NodeHash::Hashed(ch)) = child
-                                        && !nodes.contains_key(ch)
-                                    {
-                                        let probe = nibbles_to_probe_h256(&prefix, *nib);
-                                        let rlps = query_proof(probe)?;
-                                        insert_rlp_nodes(nodes, &rlps)?;
-                                    }
-                                }
-                            }
-                            if prefix.len() >= key_nibbles.len() {
-                                break;
-                            }
-                            let next_nib = key_nibbles[prefix.len()];
-                            let next_ref = branch.choices[next_nib as usize].clone();
-                            prefix.push(next_nib);
-                            match next_ref {
-                                NodeRef::Node(arc_node, _) => current_node = (*arc_node).clone(),
-                                NodeRef::Hash(ethrex_trie::NodeHash::Hashed(h)) => {
-                                    match nodes.get(&h) {
-                                        Some(node) => current_node = node.clone(),
-                                        None => break,
-                                    }
-                                }
-                                NodeRef::Hash(ethrex_trie::NodeHash::Inline((buf, len))) => {
-                                    if len == 0 {
-                                        break;
-                                    }
-                                    match Node::decode(&buf[..len as usize]) {
-                                        Ok(node) => current_node = node,
-                                        Err(_) => break,
-                                    }
-                                }
-                            }
-                        }
-                        Node::Extension(ext) => {
-                            let ext_nibs = ext.prefix.as_ref();
-                            if prefix.len() + ext_nibs.len() > key_nibbles.len()
-                                || &key_nibbles[prefix.len()..prefix.len() + ext_nibs.len()]
-                                    != ext_nibs
-                            {
-                                break;
-                            }
-                            prefix.extend_from_slice(ext_nibs);
-                            match ext.child {
-                                NodeRef::Node(arc_node, _) => current_node = (*arc_node).clone(),
-                                NodeRef::Hash(ethrex_trie::NodeHash::Hashed(h)) => {
-                                    match nodes.get(&h) {
-                                        Some(node) => current_node = node.clone(),
-                                        None => break,
-                                    }
-                                }
-                                NodeRef::Hash(ethrex_trie::NodeHash::Inline((buf, len))) => {
-                                    if len == 0 {
-                                        break;
-                                    }
-                                    match Node::decode(&buf[..len as usize]) {
-                                        Ok(node) => current_node = node,
-                                        Err(_) => break,
-                                    }
-                                }
-                            }
-                        }
-                        Node::Leaf(_) => break,
-                    }
-                }
-            }
-            Ok(())
-        }
-
-        let mut state_nodes: BTreeMap<H256, Node> = BTreeMap::new();
-        let mut storage_nodes_by_acct: BTreeMap<H256, (H256, BTreeMap<H256, Node>)> =
-            BTreeMap::new();
-
-        if initial_state_root != *EMPTY_TRIE_HASH {
-            if touched_accounts.is_empty() {
-                let dummy = H256::zero();
-                let proof = self
-                    .storage
-                    .get_inline_merkle_v2_hashed_proof(initial_state_root, dummy, &[])
-                    .map_err(ChainError::StoreError)?
-                    .ok_or(ChainError::ParentStateNotFound)?;
-                insert_rlp_nodes(&mut state_nodes, &proof.account_proof)?;
-            } else {
-                for (addr, raw_slots) in touched_accounts {
-                    let hashed_addr = H256::from_slice(&hash_address(addr));
-                    let mut hashed_slots: Vec<H256> = Vec::with_capacity(raw_slots.len());
-                    let mut seen_slots: HashSet<H256> = HashSet::with_capacity(raw_slots.len());
-                    for slot in raw_slots {
-                        let hs = H256::from_slice(&hash_key(slot));
-                        if seen_slots.insert(hs) {
-                            hashed_slots.push(hs);
-                        }
-                    }
-                    let proof = self
-                        .storage
-                        .get_inline_merkle_v2_hashed_proof(
-                            initial_state_root,
-                            hashed_addr,
-                            &hashed_slots,
-                        )
-                        .map_err(ChainError::StoreError)?
-                        .ok_or(ChainError::ParentStateNotFound)?;
-                    insert_rlp_nodes(&mut state_nodes, &proof.account_proof)?;
-
-                    if let Some(acct) = proof.account
-                        && acct.storage_root != *EMPTY_TRIE_HASH
-                        && !proof.storage_proofs.is_empty()
-                    {
-                        let entry = storage_nodes_by_acct
-                            .entry(hashed_addr)
-                            .or_insert_with(|| (acct.storage_root, BTreeMap::new()));
-                        for (_slot_hash, _val, slot_rlps) in &proof.storage_proofs {
-                            insert_rlp_nodes(&mut entry.1, slot_rlps)?;
-                        }
-                    }
-                }
-            }
-
-            resolve_branch_collapse_siblings(
-                &mut state_nodes,
-                initial_state_root,
-                deleted_accounts,
-                |probe| {
-                    let proof = self
-                        .storage
-                        .get_inline_merkle_v2_hashed_proof(initial_state_root, probe, &[])
-                        .map_err(ChainError::StoreError)?
-                        .ok_or(ChainError::ParentStateNotFound)?;
-                    Ok(proof.account_proof)
-                },
-            )?;
-
-            for (hashed_addr, (storage_root, acct_storage_nodes)) in &mut storage_nodes_by_acct {
-                if let Some(deleted_slots) = deleted_storage_slots.get(hashed_addr) {
-                    resolve_branch_collapse_siblings(
-                        acct_storage_nodes,
-                        *storage_root,
-                        deleted_slots,
-                        |probe_slot| {
-                            let proof = self
-                                .storage
-                                .get_inline_merkle_v2_hashed_proof(
-                                    initial_state_root,
-                                    *hashed_addr,
-                                    &[probe_slot],
-                                )
-                                .map_err(ChainError::StoreError)?
-                                .ok_or(ChainError::ParentStateNotFound)?;
-                            Ok(proof
-                                .storage_proofs
-                                .into_iter()
-                                .next()
-                                .map(|(_, _, rlps)| rlps)
-                                .unwrap_or_default())
-                        },
-                    )?;
-                }
+            Err(error) => {
+                warn!(%error, "Failed to pin the parent state of an execution witness");
+                None
             }
         }
+    }
 
-        // Collect ancestor headers back to the oldest BLOCKHASH opcode reference (or parent).
-        let block_headers_bytes = witness::collect_block_headers(
-            &self.storage,
-            first_block_header,
-            last_block_header,
-            blockhash_opcode_references,
-        )?;
-
-        let state_trie_root = if initial_state_root == *EMPTY_TRIE_HASH {
-            None
-        } else if let NodeRef::Node(root, _) =
-            Trie::get_embedded_root(&state_nodes, initial_state_root)?
-        {
-            Some((*root).clone())
-        } else {
-            None
-        };
-
-        let mut storage_trie_roots = BTreeMap::new();
-        for (hashed_addr, (storage_root, acct_storage_nodes)) in storage_nodes_by_acct {
-            if storage_root == *EMPTY_TRIE_HASH || !acct_storage_nodes.contains_key(&storage_root) {
-                continue;
-            }
-            let embedded = Trie::get_embedded_root(&acct_storage_nodes, storage_root)?;
-            let NodeRef::Node(node, _) = embedded else {
-                return Err(ChainError::Custom(
-                    "execution witness does not contain non-empty storage trie".to_string(),
-                ));
-            };
-            storage_trie_roots.insert(hashed_addr, (*node).clone());
-        }
-
-        Ok(ExecutionWitness {
-            codes,
-            block_headers_bytes,
-            first_block_number: first_block_header.number,
-            chain_config: self.storage.get_chain_config(),
-            state_trie_root,
-            storage_trie_roots,
-        })
+    /// [`Self::build_block_witness_json`] on EthrexDB: the block re-executed, and its witness
+    /// made of proofs of its parent's state, written straight as JSON once its post-state root
+    /// checks out.
+    fn build_block_witness_json_from_proofs(&self, block: &Block) -> Result<Bytes, ChainError> {
+        let started = Instant::now();
+        let blocks = std::slice::from_ref(block);
+        let replay = self.replay_blocks_for_proofs(blocks, None, &|| false)?;
+        let executed = Instant::now();
+        let parts = self.collect_replayed_proofs(&replay, &|| false)?;
+        // Every node is read: release the parent state before serializing.
+        drop(replay);
+        let collected = Instant::now();
+        let collect_stats = parts.stats();
+        let (json, json_stats) = parts.rpc_json_with_stats()?;
+        let ms =
+            |from: Instant, to: Instant| to.saturating_duration_since(from).as_secs_f64() * 1e3;
+        info!(
+            block = block.header.number,
+            size_mb = format!("{:.2}", json.len() as f64 / (1024.0 * 1024.0)),
+            exec_ms = format!("{:.1}", ms(started, executed)),
+            collect_ms = format!("{:.1}", ms(executed, collected)),
+            json_ms = format!("{:.1}", ms(collected, Instant::now())),
+            phases = %collect_stats,
+            json_phases = %json_stats,
+            "Execution witness built on demand"
+        );
+        Ok(json.into())
     }
 
     pub fn generate_witness_from_account_updates(
@@ -8619,10 +8383,10 @@ impl Blockchain {
     ) -> Result<ExecutionWitness, ChainError> {
         if self.storage.is_inline_merkle_v2() {
             return self.generate_v2_witness_from_account_updates(
-                &account_updates,
+                account_updates,
                 block,
                 parent_header,
-                &reads,
+                reads,
             );
         }
         let opened;
@@ -8656,7 +8420,8 @@ impl Blockchain {
     ///
     /// Re-executes the block on its parent's state, logging what it reads, and replays the
     /// reads and the block's updates against that state, without writing anything. On
-    /// EthrexDB the witness is assembled from proofs of the parent's state instead.
+    /// EthrexDB the witness is made of proofs of the parent's state instead (see
+    /// [`Self::build_block_witness_json_from_proofs`]).
     pub fn build_block_witness_json(&self, block_hash: BlockHash) -> Result<Bytes, ChainError> {
         if let BlockchainType::L2(_) = self.options.r#type {
             return Err(ChainError::WitnessGeneration(
@@ -8668,13 +8433,7 @@ impl Blockchain {
             .get_block_by_hash_sync(block_hash)?
             .ok_or_else(|| ChainError::WitnessGeneration("Block not found".to_string()))?;
         if self.storage.is_inline_merkle_v2() {
-            let (witness, _) = self.generate_v2_witness_and_bal_for_blocks_with_fee_configs(
-                std::slice::from_ref(&block),
-                None,
-            )?;
-            let witness = RpcExecutionWitness::try_from(witness)
-                .map_err(|e| ChainError::WitnessGeneration(e.to_string()))?;
-            return Ok(witness.to_json_bytes().into());
+            return self.build_block_witness_json_from_proofs(&block);
         }
         let parent_header = self
             .storage
@@ -8828,8 +8587,10 @@ impl Blockchain {
                             && hash == H256::zero()
                             && root == parent_state_root)
                 });
+        // Never rolls back: the thread that waits for this one may hold the branch lock, so a
+        // head that moved since the check above fails the session rather than wait for it.
         let mut v2_session = if head_matches_parent {
-            let session = storage.begin_inline_merkle_v2_session(
+            let session = storage.begin_inline_merkle_v2_session_extending_head(
                 parent_block_number,
                 parent_block_hash,
                 parent_state_root,
@@ -9130,12 +8891,45 @@ impl Blockchain {
     /// storage under the Format v2 branch-mutation lock. If validation or staging fails, any
     /// speculative Format v2 commit or implicit rollback to the parent is unwound and the
     /// previous head is restored before releasing the lock.
+    ///
+    /// On EthrexDB, a block refused for lack of room above the durable checkpoint is tried again
+    /// for as long as sealing older canonical blocks frees some.
     pub fn apply_and_store_block(
+        &self,
+        mut block: Block,
+        account_updates: &[AccountUpdate],
+        mut execution_result: BlockExecutionResult,
+    ) -> Result<(), ChainError> {
+        let mut relief = self.storage.is_inline_merkle_v2().then(|| {
+            self.storage.inline_merkle_v2_capacity_relief(
+                block.header.number.saturating_sub(1),
+                block.header.parent_hash,
+            )
+        });
+        loop {
+            let refused =
+                match self.apply_and_store_block_once(block, account_updates, execution_result)? {
+                    None => return Ok(()),
+                    Some(refused) => refused,
+                };
+            let Some(relief) = relief.as_mut() else {
+                return Err(refused.error.into());
+            };
+            relieve_unsealed_capacity(relief, refused.error, &|| true)?;
+            block = refused.block;
+            execution_result = refused.execution_result;
+        }
+    }
+
+    /// One attempt at [`Self::apply_and_store_block`]. A block EthrexDB refuses for lack of
+    /// unsealed capacity is handed back, with every EthrexDB lock and guard of the attempt
+    /// released, to be tried again.
+    fn apply_and_store_block_once(
         &self,
         block: Block,
         account_updates: &[AccountUpdate],
         execution_result: BlockExecutionResult,
-    ) -> Result<(), ChainError> {
+    ) -> Result<Option<RefusedBlock>, ChainError> {
         let _v2_branch_guard = self.storage.lock_v2_branch_mutation()?;
         let v2_gen_before = self.storage.inline_merkle_v2_generation();
         let prev_v2_head = if self.storage.is_inline_merkle_v2() {
@@ -9329,7 +9123,7 @@ impl Blockchain {
             committed: None,
             disarmed: false,
         };
-        let account_updates_list = self
+        let applied = self
             .storage
             .apply_account_updates_for_block_with_generation(
                 parent_hash,
@@ -9337,8 +9131,20 @@ impl Blockchain {
                 block_hash,
                 self.storage.is_inline_merkle_v2().then_some(v2_gen_before),
                 account_updates,
-            )?
-            .ok_or(ChainError::ParentStateNotFound)?;
+            );
+        let account_updates_list = match applied {
+            Err(error) if error.is_unsealed_capacity_exhausted() => {
+                // Unwind this attempt and release the branch lock: sealing takes it.
+                drop(guard);
+                drop(_v2_branch_guard);
+                return Ok(Some(RefusedBlock {
+                    error,
+                    block,
+                    execution_result,
+                }));
+            }
+            applied => applied?.ok_or(ChainError::ParentStateNotFound)?,
+        };
         guard.committed = Some((
             block_number,
             block_hash,
@@ -9357,7 +9163,7 @@ impl Blockchain {
         }
         self.store_block(block, account_updates_list, execution_result)?;
         guard.disarmed = true;
-        Ok(())
+        Ok(None)
     }
 
     /// Reconcile Format v2 inline-Merkle (`EthrexDB`) to a previously validated `target_header`
@@ -9627,15 +9433,17 @@ impl Blockchain {
         block: Block,
         bal: Option<Arc<BlockAccessList>>,
     ) -> Result<(), ChainError> {
-        let (_, _, result, deferred_logs, post_valid_cleanup) = self.add_block_pipeline_inner(
-            SizedBlock::new(block),
-            bal,
-            false,
-            None,
-            None,
-            BodyCheck::Verify,
-            PayloadTelemetry::default(),
-        )?;
+        let (_, _, result, deferred_logs, post_valid_cleanup) = self
+            .add_block_pipeline_with_capacity_retry(
+                SizedBlock::new(block),
+                bal,
+                false,
+                None,
+                None,
+                BodyCheck::Verify,
+                PayloadTelemetry::default(),
+                &|| true,
+            )?;
         post_valid_cleanup.finish();
         if let Some(logs) = deferred_logs {
             logs.emit();
@@ -9657,7 +9465,32 @@ impl Blockchain {
         bal: Option<Arc<BlockAccessList>>,
         commit_depth: usize,
     ) -> Result<Option<BlockAccessList>, ChainError> {
-        self.add_block_pipeline_bounded_with_body_check(block, bal, commit_depth, BodyCheck::Verify)
+        self.add_block_pipeline_bounded_with_body_check(
+            Arc::new(block),
+            bal,
+            commit_depth,
+            BodyCheck::Verify,
+            &|| true,
+        )
+    }
+
+    /// [`Self::add_block_pipeline_bounded`] for a block the caller keeps a handle to. On
+    /// EthrexDB, older canonical blocks are sealed to make room for the block only while
+    /// `current` holds right before they are reserved; `current` must take no lock.
+    pub fn add_block_arc_pipeline_bounded(
+        &self,
+        block: Arc<Block>,
+        bal: Option<Arc<BlockAccessList>>,
+        commit_depth: usize,
+        current: &dyn Fn() -> bool,
+    ) -> Result<Option<BlockAccessList>, ChainError> {
+        self.add_block_pipeline_bounded_with_body_check(
+            block,
+            bal,
+            commit_depth,
+            BodyCheck::Verify,
+            current,
+        )
     }
 
     /// Same as [`add_block_pipeline_bounded`] for callers that have already verified
@@ -9671,24 +9504,26 @@ impl Blockchain {
         commit_depth: usize,
     ) -> Result<Option<BlockAccessList>, ChainError> {
         self.add_block_pipeline_bounded_with_body_check(
-            block,
+            Arc::new(block),
             bal,
             commit_depth,
             BodyCheck::DerivedFromBody,
+            &|| true,
         )
     }
 
     fn add_block_pipeline_bounded_with_body_check(
         &self,
-        block: Block,
+        block: Arc<Block>,
         bal: Option<Arc<BlockAccessList>>,
         commit_depth: usize,
         body_check: BodyCheck,
+        current: &dyn Fn() -> bool,
     ) -> Result<Option<BlockAccessList>, ChainError> {
-        let sized_block = SizedBlock::new(block);
+        let sized_block = SizedBlock::from_arc(block);
         let fallback_block = bal.as_ref().map(|_| sized_block.clone());
         let (produced_bal, _, result, deferred_logs, post_valid_cleanup) = match self
-            .add_block_pipeline_inner(
+            .add_block_pipeline_with_capacity_retry(
                 sized_block,
                 bal,
                 false,
@@ -9696,11 +9531,12 @@ impl Blockchain {
                 None,
                 body_check,
                 PayloadTelemetry::default(),
+                current,
             ) {
             Ok(outcome) => outcome,
             Err(ChainError::EvmError(EvmError::Custom(_))) if fallback_block.is_some() => {
                 let (produced_bal, _, result, deferred_logs, post_valid_cleanup) = self
-                    .add_block_pipeline_inner(
+                    .add_block_pipeline_with_capacity_retry(
                         fallback_block.expect("fallback block was checked above"),
                         None,
                         false,
@@ -9708,6 +9544,7 @@ impl Blockchain {
                         None,
                         body_check,
                         PayloadTelemetry::default(),
+                        current,
                     )?;
                 post_valid_cleanup.finish();
                 if let Some(logs) = deferred_logs {
@@ -9738,7 +9575,7 @@ impl Blockchain {
         bal: Option<Arc<BlockAccessList>>,
     ) -> Result<Option<BlockAccessList>, ChainError> {
         let (produced_bal, _, result, deferred_logs, post_valid_cleanup) = self
-            .add_block_pipeline_inner(
+            .add_block_pipeline_with_capacity_retry(
                 SizedBlock::new(block),
                 bal,
                 false,
@@ -9746,6 +9583,7 @@ impl Blockchain {
                 None,
                 BodyCheck::Verify,
                 PayloadTelemetry::default(),
+                &|| true,
             )?;
         post_valid_cleanup.finish();
         if let Some(logs) = deferred_logs {
@@ -9869,7 +9707,7 @@ impl Blockchain {
         let fg_guard = self.enter_foreground_activity();
         telemetry.is_payload = true;
         let (_, witness, result, deferred_logs, mut post_valid_cleanup) = match self
-            .add_block_pipeline_inner(
+            .add_block_pipeline_with_capacity_retry(
                 sized_block,
                 bal,
                 collect_witness,
@@ -9877,6 +9715,7 @@ impl Blockchain {
                 parent_header,
                 BodyCheck::DerivedFromBody,
                 telemetry,
+                &|| true,
             ) {
             Ok(outcome) => outcome,
             Err(err) => return (Err(err), None, None),
@@ -9903,7 +9742,7 @@ impl Blockchain {
         bal: Option<Arc<BlockAccessList>>,
     ) -> Result<ExecutionWitness, ChainError> {
         let (_, witness, result, deferred_logs, post_valid_cleanup) = self
-            .add_block_pipeline_inner(
+            .add_block_pipeline_with_capacity_retry(
                 SizedBlock::new(block),
                 bal,
                 true,
@@ -9911,6 +9750,7 @@ impl Blockchain {
                 None,
                 BodyCheck::Verify,
                 PayloadTelemetry::default(),
+                &|| true,
             )?;
         post_valid_cleanup.finish();
         if let Some(logs) = deferred_logs {
@@ -9922,6 +9762,59 @@ impl Blockchain {
                 "forced witness collection completed without producing a witness".to_string(),
             )
         })
+    }
+
+    /// [`Self::add_block_pipeline_inner`], tried again when EthrexDB refuses the block for lack
+    /// of room above its durable checkpoint, for as long as sealing older canonical blocks frees
+    /// some. The block is not at fault in that case, and failing it would wedge the import.
+    /// Older blocks are sealed only while `current` holds right before they are reserved.
+    #[allow(clippy::too_many_arguments)]
+    fn add_block_pipeline_with_capacity_retry(
+        &self,
+        sized_block: SizedBlock,
+        bal: Option<Arc<BlockAccessList>>,
+        force_witness: bool,
+        commit_depth: Option<usize>,
+        parent_header: Option<BlockHeader>,
+        body_check: BodyCheck,
+        payload_telemetry: PayloadTelemetry,
+        current: &dyn Fn() -> bool,
+    ) -> Result<AddBlockPipelineInnerResult, ChainError> {
+        if !self.storage.is_inline_merkle_v2() {
+            return self.add_block_pipeline_inner(
+                sized_block,
+                bal,
+                force_witness,
+                commit_depth,
+                parent_header,
+                body_check,
+                payload_telemetry,
+            );
+        }
+        let header = &sized_block.block().header;
+        // Held from before the first attempt: a checkpoint the refused attempt itself asks for
+        // must not seal past the parent's fork point before the retry.
+        let mut relief = self
+            .storage
+            .inline_merkle_v2_capacity_relief(header.number.saturating_sub(1), header.parent_hash);
+        let mut parent_header = parent_header;
+        loop {
+            let retry_block = sized_block.clone();
+            let retry_bal = bal.clone();
+            let refused = match self.add_block_pipeline_inner(
+                retry_block,
+                retry_bal,
+                force_witness,
+                commit_depth,
+                parent_header.take(),
+                body_check,
+                payload_telemetry,
+            ) {
+                Err(ChainError::StoreError(err)) if err.is_unsealed_capacity_exhausted() => err,
+                outcome => return outcome,
+            };
+            relieve_unsealed_capacity(&mut relief, refused, current)?;
+        }
     }
 
     /// Runs the full block pipeline (execute + merkleize + store).
@@ -10004,12 +9897,9 @@ impl Blockchain {
         let should_store_witness = self.options.precompute_witnesses && self.is_synced();
         let collect_witness = should_store_witness || force_witness;
         // A witness only stored for later requests is built on the witness thread once the
-        // block is imported; one the caller gets back is built here, as is one on EthrexDB,
-        // which keeps no trie nodes for the witness thread to replay against.
-        let background_witness = should_store_witness
-            && !force_witness
-            && self.witness_worker.is_some()
-            && !self.storage.is_inline_merkle_v2();
+        // block is imported; one the caller gets back is built here.
+        let background_witness =
+            should_store_witness && !force_witness && self.witness_worker.is_some();
         // Execution logs its reads here, above the block's caches (see `execute_block_pipeline`).
         let witness_log = collect_witness.then(WitnessReadLog::default);
 
@@ -10439,7 +10329,9 @@ impl Blockchain {
                 .map_err(|e| ChainError::WitnessGeneration(e.to_string()))?;
             if background_witness {
                 let inputs = witness::WitnessInputs::new(block, account_updates, reads);
-                background_witness_job = Some((trie_ctx, inputs));
+                background_witness_job = self
+                    .witness_parent(trie_ctx, parent_state_root)
+                    .map(|parent| (parent, inputs));
             } else {
                 let generated_witness = self.witness_from_reads(
                     account_updates,
@@ -10628,16 +10520,18 @@ impl Blockchain {
             }),
         };
         // Hand the witness to its thread only for a stored block, registering its build first:
-        // a request for it from the moment the payload is answered waits for that build.
+        // a request for it from the moment the payload is answered waits for that build. The
+        // job holds its own pin of the parent state, so the branch lock is released first.
         if result.is_ok()
-            && let Some((trie_ctx, inputs)) = background_witness_job
+            && let Some((parent, inputs)) = background_witness_job
             && let Some(worker) = &self.witness_worker
             && let Some(publisher) = self.storage.witness_cache().begin(block_hash)
         {
+            drop(_v2_branch_guard);
             worker.submit(witness::WitnessJob {
                 publisher,
                 block_number,
-                trie_ctx,
+                parent,
                 inputs,
                 queued_at: Instant::now(),
             });
@@ -11012,7 +10906,24 @@ impl Blockchain {
         bals: &[Option<BlockAccessList>],
         cancellation_token: CancellationToken,
     ) -> Result<(), (ChainError, Option<BatchBlockProcessingFailure>)> {
-        self.add_blocks_in_batch_inner(blocks, bals, cancellation_token, BodyCheck::Verify)
+        let blocks = blocks.into_iter().map(Arc::new).collect();
+        self.add_blocks_in_batch_inner(blocks, bals, cancellation_token, BodyCheck::Verify, &|| {
+            true
+        })
+        .await
+    }
+
+    /// [`Self::add_blocks_in_batch`] for blocks and lists the caller keeps handles to. On
+    /// EthrexDB, older canonical blocks are sealed to make room for a block only while `current`
+    /// holds right before they are reserved; `current` must take no lock.
+    pub async fn add_block_arcs_in_batch(
+        &self,
+        blocks: Vec<Arc<Block>>,
+        bals: &[Option<Arc<BlockAccessList>>],
+        cancellation_token: CancellationToken,
+        current: &(dyn Fn() -> bool + Sync),
+    ) -> Result<(), (ChainError, Option<BatchBlockProcessingFailure>)> {
+        self.add_blocks_in_batch_inner(blocks, bals, cancellation_token, BodyCheck::Verify, current)
             .await
     }
 
@@ -11024,17 +10935,28 @@ impl Blockchain {
         bals: &[Option<BlockAccessList>],
         cancellation_token: CancellationToken,
     ) -> Result<(), (ChainError, Option<BatchBlockProcessingFailure>)> {
-        self.add_blocks_in_batch_inner(blocks, bals, cancellation_token, BodyCheck::DerivedFromBody)
-            .await
+        let blocks = blocks.into_iter().map(Arc::new).collect();
+        self.add_blocks_in_batch_inner(
+            blocks,
+            bals,
+            cancellation_token,
+            BodyCheck::DerivedFromBody,
+            &|| true,
+        )
+        .await
     }
 
-    async fn add_blocks_in_batch_inner(
+    async fn add_blocks_in_batch_inner<Bal>(
         &self,
-        blocks: Vec<Block>,
-        bals: &[Option<BlockAccessList>],
+        blocks: Vec<Arc<Block>>,
+        bals: &[Option<Bal>],
         cancellation_token: CancellationToken,
         body_check: BodyCheck,
-    ) -> Result<(), (ChainError, Option<BatchBlockProcessingFailure>)> {
+        current: &(dyn Fn() -> bool + Sync),
+    ) -> Result<(), (ChainError, Option<BatchBlockProcessingFailure>)>
+    where
+        Bal: std::borrow::Borrow<BlockAccessList> + Clone + Into<Arc<BlockAccessList>> + Sync,
+    {
         debug_assert!(
             bals.is_empty() || bals.len() == blocks.len(),
             "bals must be empty or aligned with blocks (bals={}, blocks={})",
@@ -11074,14 +10996,14 @@ impl Blockchain {
                 .and_then(|bal| bal.as_ref())
                 .filter(|bal| {
                     validate_supplied_block_access_list(
-                        bal,
+                        std::borrow::Borrow::<BlockAccessList>::borrow(*bal),
                         block.header.block_access_list_hash,
                         &NativeCrypto,
                     )
                     .is_ok()
                 })
                 .cloned()
-                .map(Arc::new);
+                .map(Into::into);
 
             // Single canonical chain: commit trie layers by depth so the in-memory backlog
             // stays bounded (~DB_COMMIT_THRESHOLD) instead of growing with the sync range.
@@ -11092,6 +11014,7 @@ impl Blockchain {
                 bal,
                 DB_COMMIT_THRESHOLD,
                 body_check,
+                current,
             ) {
                 return Err((
                     err,
@@ -17791,6 +17714,16 @@ fn new_evm_pooled<D: VmDatabase + 'static>(
     Ok(evm)
 }
 
+/// Blocks re-executed on EthrexDB for their witness (see
+/// [`Blockchain::replay_blocks_for_proofs`]).
+struct ProofReplay {
+    /// Pins the first block's parent state, which the witness proves every block's reads in.
+    reader: witness::ProofReader,
+    /// What each block read and changed.
+    inputs: Vec<witness::WitnessInputs>,
+    access_lists: Vec<Option<BlockAccessList>>,
+}
+
 /// The code hashes in `accessed`, each once, in the order they were first read. The logger
 /// records one entry per read, and a contract read for both its bytecode and its length is
 /// recorded twice; a repeated hash would put the same (up to 24KB) bytecode in a witness more
@@ -17818,6 +17751,51 @@ fn attach_stateless_validator(evm: &mut Evm) {
     evm.stateless_validator = Some(Arc::new(stateless::StatelessExecutor {
         crypto: ethrex_crypto::native_crypto_arc(),
     }));
+}
+
+/// A block that EthrexDB refused for lack of room above its durable checkpoint, handed back to
+/// be tried again.
+struct RefusedBlock {
+    error: StoreError,
+    block: Block,
+    execution_result: BlockExecutionResult,
+}
+
+/// Seals older canonical blocks after EthrexDB `refused` a block for lack of unsealed capacity,
+/// provided `current` holds right before the blocks to seal are reserved. Returns `Ok(())` when
+/// the durable head advanced, which makes the block worth trying again. Otherwise fails with
+/// `refused` when no canonical block was left to seal, with
+/// [`StoreError::UnsealedCapacityReliefDeferred`] when sealing stopped for a reason that may
+/// pass, so callers can tell a block that may fit later from one that cannot, and with the
+/// sealing error when sealing fails.
+///
+/// Must run with every EthrexDB branch lock and guard of the refused attempt released.
+fn relieve_unsealed_capacity(
+    relief: &mut InlineMerkleV2CapacityRelief<'_>,
+    refused: StoreError,
+    current: &dyn Fn() -> bool,
+) -> Result<(), StoreError> {
+    let durable_before = relief.durable_head();
+    let outcome = relief.relieve_while(current)?;
+    warn!(
+        refused = %refused,
+        ?durable_before,
+        durable_after = ?relief.durable_head(),
+        ?outcome,
+        "EthrexDB ran out of room for unsealed blocks; sealed older canonical blocks"
+    );
+    match outcome {
+        CapacityReliefOutcome::Advanced => Ok(()),
+        CapacityReliefOutcome::NoSealableBlocks => Err(refused),
+        CapacityReliefOutcome::DeferredByPause
+        | CapacityReliefOutcome::Withdrawn
+        | CapacityReliefOutcome::DeferredByContention => {
+            Err(StoreError::UnsealedCapacityReliefDeferred {
+                refused: Box::new(refused),
+                outcome,
+            })
+        }
+    }
 }
 
 /// Performs post-execution checks
@@ -18208,7 +18186,7 @@ mod tests {
         .expect("imported block witness must support stateless validation");
     }
 
-    /// P0 Block Production (`build_payload` / `P1-11` non-publishing `StateBranch`) + Witness
+    /// Block Production (`build_payload` / non-publishing `StateBranch`) + Witness
     /// Generation + Stateless Proving Parity on EthrexDB Format v6:
     /// 1. Competing `build_payload` candidates on the same parent leave ZERO leaked state
     ///    mutations in EthrexDB when discarded.
@@ -18516,7 +18494,7 @@ mod tests {
         .expect("2-block batch witness on EthrexDB v6 must pass stateless validation");
 
         // --- 4. Verify state-changing `eth_simulateV1` computes exact Format v6 state_root
-        // natively via `preview_account_updates_state_root` without mutating EthrexDB (P1-11) ---
+        // natively via a private preview branch without mutating EthrexDB ---
         let head_before_sim = store.inline_merkle_v2_head_block();
         let mut sim_calldata = vec![0u8; 64];
         sim_calldata[31] = 0x00;
@@ -19258,12 +19236,14 @@ mod tests {
         );
     }
 
-    /// Imports, with its witness asked for, an Amsterdam block whose state root checks out
-    /// into `store`, after closing the store to new blocks so storing the block fails, and
-    /// checks the import fails there and leaves neither the block's witness, in memory or in
-    /// the database, nor its access list behind.
+    /// Imports an Amsterdam block whose state root checks out into `store`, with its witness
+    /// asked for or, when `witness_asked_for` is false, left to the witness thread, after
+    /// closing the store to new blocks so storing the block fails, and checks the import fails
+    /// there and leaves neither the block's witness, in memory, in the database or being
+    /// built, nor its access list behind.
     async fn assert_a_block_refused_by_its_store_leaves_no_witness_or_access_list(
         mut store: Store,
+        witness_asked_for: bool,
     ) {
         let genesis_path = Path::new(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -19308,13 +19288,25 @@ mod tests {
         let hash = block.hash();
 
         store.shutdown().await.expect("store closes");
-        match blockchain.add_block_pipeline_with_witness(block, None) {
+        let imported = if witness_asked_for {
+            blockchain
+                .add_block_pipeline_with_witness(block, None)
+                .map(|_| ())
+        } else {
+            blockchain.add_block_pipeline(block, None)
+        };
+        match imported {
             Err(ChainError::StoreError(StoreError::Custom(message)))
                 if message == "store persist worker is shutting down" => {}
             Err(other) => panic!("expected the store to refuse the block, got {other:?}"),
             Ok(_) => panic!("a store closed to new blocks refuses the block"),
         }
+        blockchain.shutdown_witness_worker();
         assert!(store.witness_cache().get(&hash).is_none(), "kept in memory");
+        assert!(
+            store.witness_cache().begin(hash).is_some(),
+            "no build registered"
+        );
         assert!(
             store
                 .read_persisted_witness_json(1, hash)
@@ -19337,31 +19329,73 @@ mod tests {
     #[tokio::test]
     async fn a_block_refused_by_its_store_leaves_no_witness_or_access_list() {
         let store = Store::new("store.db", EngineType::InMemory).expect("Failed to build store");
-        assert_a_block_refused_by_its_store_leaves_no_witness_or_access_list(store).await;
+        assert_a_block_refused_by_its_store_leaves_no_witness_or_access_list(store, true).await;
     }
 
-    /// On EthrexDB, whose witnesses are built while importing, with no witness thread
-    /// started, a block whose state root checks out but which its store then refuses SHALL
-    /// leave neither its witness nor its access list behind.
+    /// On EthrexDB, which starts a witness thread too, a block whose state root checks out
+    /// but which its store then refuses SHALL leave neither its witness nor its access list
+    /// behind, whether its witness is asked for or left to the witness thread.
     #[cfg(feature = "ethrexdb")]
     #[tokio::test]
     async fn on_ethrexdb_a_block_refused_by_its_store_leaves_no_witness_or_access_list() {
+        for witness_asked_for in [true, false] {
+            let dir = tempfile::tempdir().expect("tempdir for ethrexdb store");
+            let store =
+                Store::new(dir.path(), EngineType::EthrexDbHybrid).expect("open ethrexdb store");
+            let blockchain = Blockchain::new(
+                store.clone(),
+                BlockchainOptions {
+                    precompute_witnesses: true,
+                    ..Default::default()
+                },
+            );
+            assert!(
+                blockchain.witness_worker.is_some(),
+                "EthrexDB starts a witness thread"
+            );
+            drop(blockchain);
+            assert_a_block_refused_by_its_store_leaves_no_witness_or_access_list(
+                store,
+                witness_asked_for,
+            )
+            .await;
+        }
+    }
+
+    /// A block EthrexDB refuses for lack of room, whose batch is superseded while room is
+    /// made, SHALL fail as deferred by the withdrawal, which ends a sync batch as stale, even
+    /// when nothing above the durable head is left to seal. Only a batch still current SHALL
+    /// get the refusal back, which ends it as beyond recovery.
+    #[cfg(feature = "ethrexdb")]
+    #[tokio::test]
+    async fn a_refused_block_of_a_superseded_batch_fails_as_withdrawn() {
         let dir = tempfile::tempdir().expect("tempdir for ethrexdb store");
-        let store =
+        let mut store =
             Store::new(dir.path(), EngineType::EthrexDbHybrid).expect("open ethrexdb store");
-        let blockchain = Blockchain::new(
-            store.clone(),
-            BlockchainOptions {
-                precompute_witnesses: true,
-                ..Default::default()
-            },
-        );
+        store
+            .add_initial_state(Genesis::default())
+            .await
+            .expect("init genesis");
+        let genesis = store.get_block_header(0).unwrap().expect("genesis header");
+        let refused = || StoreError::OverlayBudgetExceeded { used: 2, budget: 1 };
+
+        let mut relief = store.inline_merkle_v2_capacity_relief(genesis.number, genesis.hash());
+        let err = relieve_unsealed_capacity(&mut relief, refused(), &|| false).unwrap_err();
         assert!(
-            blockchain.witness_worker.is_none(),
-            "EthrexDB starts no witness thread"
+            matches!(
+                err,
+                StoreError::UnsealedCapacityReliefDeferred {
+                    outcome: CapacityReliefOutcome::Withdrawn,
+                    ..
+                }
+            ),
+            "{err:?}"
         );
-        drop(blockchain);
-        assert_a_block_refused_by_its_store_leaves_no_witness_or_access_list(store).await;
+        let err = relieve_unsealed_capacity(&mut relief, refused(), &|| true).unwrap_err();
+        assert!(
+            matches!(err, StoreError::OverlayBudgetExceeded { .. }),
+            "{err:?}"
+        );
     }
 
     /// A block imported with witnesses precomputed gets its witness built on the witness
@@ -31401,6 +31435,80 @@ mod fcu_pool_maintenance_tests {
         blockchain.warm_up_for_execution();
         assert!(blockchain.merkle_pool_initialized());
         assert!(blockchain.merkle_coord.get().is_some());
+    }
+
+    /// A block that EthrexDB refuses because its rollback window is full SHALL still be
+    /// imported: the import seals the older half of the canonical blocks and runs it again.
+    #[cfg(feature = "ethrexdb")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_block_refused_by_a_full_ethrexdb_window_is_imported_after_sealing() {
+        use crate::payload::{BuildPayloadArgs, create_payload};
+        use ethrex_common::types::Genesis;
+        use ethrex_storage::backend::ethrexdb_hybrid::EthrexDbHybridBackend;
+        use std::path::Path;
+
+        let dir = tempfile::tempdir().unwrap();
+        // A window of 7 unsealed blocks.
+        let backend = Arc::new(
+            EthrexDbHybridBackend::open_with_unsealed_limits_for_test(dir.path(), 8, 1 << 30)
+                .unwrap(),
+        );
+        let mut store = Store::from_backend_for_test(backend, dir.path()).unwrap();
+        let genesis = Genesis::try_from(Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/genesis/l1.json"
+        )))
+        .unwrap();
+        store.add_initial_state(genesis).await.unwrap();
+        let blockchain = Blockchain::default_with_store(store.clone());
+        // No checkpoint may free the window on its own, so only the import can.
+        let pause = store
+            .pause_inline_merkle_v2_checkpoint_thread_for_test()
+            .await
+            .unwrap();
+
+        let mut parent = store.get_block_header(0).unwrap().unwrap();
+        for number in 1..=8u64 {
+            let args = BuildPayloadArgs {
+                parent: parent.hash(),
+                timestamp: parent.timestamp + 12,
+                fee_recipient: Address::repeat_byte(0xfe),
+                random: H256::repeat_byte(0x42),
+                withdrawals: Some(Vec::new()),
+                beacon_root: Some(H256::zero()),
+                slot_number: None,
+                version: 3,
+                elasticity_multiplier: 2,
+                gas_ceil: parent.gas_limit,
+            };
+            let template = create_payload(&args, &store, Bytes::new()).unwrap();
+            let block = blockchain
+                .build_payload_with_transactions(template, Vec::new())
+                .unwrap()
+                .payload;
+            blockchain
+                .add_block_pipeline(block.clone(), None)
+                .unwrap_or_else(|err| panic!("import block {number}: {err}"));
+            store
+                .forkchoice_update(
+                    vec![(number, block.hash())],
+                    number,
+                    block.hash(),
+                    None,
+                    None,
+                )
+                .await
+                .unwrap();
+            parent = block.header;
+        }
+
+        assert_eq!(
+            store.inline_merkle_v2_durable_head_block().unwrap().0,
+            4,
+            "half of the 7 unsealed canonical blocks, rounded up"
+        );
+        assert!(store.has_block_state(&parent).unwrap());
+        drop(pause);
     }
 
     #[cfg(feature = "ethrexdb")]

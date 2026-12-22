@@ -916,7 +916,7 @@ pub(crate) async fn run_scan<T: Send + 'static>(
 /// ends, and gives its result. Dropping the returned future does not stop `work`, which
 /// keeps its permit until it ends: a dropped request cannot let more work run than the
 /// permits allow.
-async fn on_blocking_thread<T: Send + 'static>(
+pub(crate) async fn on_blocking_thread<T: Send + 'static>(
     permit: OwnedSemaphorePermit,
     work: impl FnOnce() -> Result<T, RpcErr> + Send + 'static,
 ) -> Result<T, RpcErr> {

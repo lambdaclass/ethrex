@@ -134,6 +134,17 @@ where
     .map_err(|err| RpcErr::Internal(err.to_string()))?
 }
 
+/// Raises its flag when dropped: held by the future awaiting a blocking operation, it tells
+/// the operation to stop once no one waits for it, as when its request is abandoned. Once
+/// the operation has ended nothing reads the flag.
+pub(crate) struct CancelOnDrop(pub(crate) Arc<AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
 /// Runs a CPU-heavy public RPC operation with a cooperative cancellation flag and bounded
 /// remaining timeout using an already-acquired [`RpcEvmPermit`]. The flag is also raised
 /// when the returned future is dropped before the operation ends, as when its request is
@@ -148,15 +159,6 @@ where
     F: FnOnce(Arc<AtomicBool>) -> Result<T, RpcErr> + Send + 'static,
     T: Send + 'static,
 {
-    /// Raises the flag when dropped; once the operation has ended nothing reads it.
-    struct CancelOnDrop(Arc<AtomicBool>);
-
-    impl Drop for CancelOnDrop {
-        fn drop(&mut self) {
-            self.0.store(true, Ordering::Release);
-        }
-    }
-
     let cancelled = Arc::new(AtomicBool::new(false));
     let _cancel_on_drop = CancelOnDrop(Arc::clone(&cancelled));
     let worker_cancelled = Arc::clone(&cancelled);
