@@ -894,7 +894,11 @@ mod tests {
             // One byte short of what its prefix announces.
             let mut cut_short = wide_integer(width + 1).encode_to_vec();
             cut_short.pop();
-            let unread = (read < width).then(|| wide_integer(read + 1).encode_to_vec());
+            // The narrowest and the widest that fit the type and not what ethrex reads.
+            let unread = [read + 1, width]
+                .into_iter()
+                .filter(|_| read < width)
+                .map(|len| wide_integer(len).encode_to_vec());
             for (fee, is_wide) in [
                 (wide_integer(width + 1).encode_to_vec(), true),
                 (wide_integer(33).encode_to_vec(), true),
