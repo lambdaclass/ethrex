@@ -10,7 +10,7 @@ use std::{collections::BTreeMap, fs::File, io::BufReader, path::PathBuf, str::Fr
 use bytes::Bytes;
 use ethrex_blockchain::{
     Blockchain,
-    payload::{BuildPayloadArgs, create_payload},
+    payload::{BuildPayloadArgs, PayloadBuildContext, TransactionQueue, create_payload},
 };
 use ethrex_common::{
     Address, H160, H256, U256,
@@ -162,6 +162,27 @@ impl Chain {
             .expect("pool the transaction")
     }
 
+    /// The hashes of the plain and of the blob transactions the pool hands the builder of
+    /// `payload`, before any of them is executed.
+    fn suitable(&self, payload: &Block) -> (Vec<H256>, Vec<H256>) {
+        let kind = &self.blockchain.options.r#type;
+        let mut context = PayloadBuildContext::new(payload.clone(), &self.store, kind).unwrap();
+        let (plain, blob) = self
+            .blockchain
+            .fetch_mempool_transactions(&mut context)
+            .expect("filter the pool");
+        // Each signer has a single transaction, the head of its queue.
+        let hashes = |mut queue: TransactionQueue| {
+            let mut hashes = Vec::new();
+            while let Some(head) = queue.peek() {
+                hashes.push(head.tx.hash(&NativeCrypto));
+                queue.pop();
+            }
+            hashes
+        };
+        (hashes(plain), hashes(blob))
+    }
+
     /// Fills `payload` from the pool, checks that another node validates and executes the
     /// block, one transaction after another and through the pipeline, and returns the hashes
     /// of the transactions it includes.
@@ -202,6 +223,11 @@ async fn a_payload_past_a_64_bit_blob_base_fee_is_filled_from_the_pool() {
             .await;
         let covering = chain.pool_blob_tx(&signers[1], fee).await;
         let below = chain.pool_blob_tx(&signers[2], fee - 1).await;
+        assert_eq!(
+            chain.suitable(&payload),
+            (vec![plain], vec![covering]),
+            "{genesis_file}"
+        );
 
         let (block, included) = chain.build_and_import(payload).await;
         assert!(included.contains(&plain), "{genesis_file}: plain");
