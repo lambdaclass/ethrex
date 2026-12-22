@@ -45,7 +45,7 @@ help:
 	@echo "  vopr-sweep        Run parallel deterministic multi-seed VOPR sweep (VOPR_SEEDS, VOPR_START_SEED, VOPR_THREADS, VOPR_STEPS, VOPR_CORPUS_DIR, VOPR_RELEASE=0|1)"
 	@echo "  vopr-sim          Run spawned 0.9.2 --cfg spawned_sim deterministic L2<->L1 actor simulation tests"
 	@echo "  vopr-soak         Run 200-seed release ethrex-vopr soak + planted-bug + determinism verification"
-	@echo "  planted           Run isolated planted-bug mutation checks proving tests kill 40 injected Rust regressions (plus 3 TLC mutants; set REQUIRE_TLC=1)"
+	@echo "  planted           Run isolated planted-bug mutation checks proving tests kill 41 injected Rust regressions (plus 3 TLC mutants; set REQUIRE_TLC=1)"
 	@echo "  clippy            Run clippy -D warnings across all soundness targets"
 	@echo "  unsafe-inventory  Verify .github/unsafe-inventory.txt matches crates/"
 	@echo "  miri              Run repo Miri suite (.github/scripts/miri.sh)"

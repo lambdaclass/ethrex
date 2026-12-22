@@ -1532,7 +1532,7 @@ touch "$PLANTED_TARGET_DIR/.mutated-ethrex-storage"
 assert_cargo_killed \
     "Mutant 5g (Missing frame SHA-256 check in HistoryFileReader)" \
     "history_file::tests::history_file_v1_rejects_bitflip_and_truncation_fail_closed" \
-    "assertion" \
+    "expected frame SHA-256 mismatch" \
     "" \
     cargo test --locked --manifest-path "$M5G/Cargo.toml" \
         -p ethrex-storage --lib \
