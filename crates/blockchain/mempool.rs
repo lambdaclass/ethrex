@@ -1898,14 +1898,9 @@ impl Mempool {
                     // EIP-8141: one `max_fee` budget pays for the blob gas too, so it
                     // must cover the worst case at both base fees.
                     Transaction::FrameTransaction(frame_tx) => frame_tx
-                        .fee_budget(
-                            U256::from(filter.base_fee.unwrap_or_default()),
-                            U256::from(blob_fee),
-                        )
+                        .fee_budget(U256::from(filter.base_fee.unwrap_or_default()), blob_fee)
                         .is_some(),
-                    _ => tx
-                        .max_fee_per_blob_gas()
-                        .is_some_and(|fee| fee >= blob_fee.into()),
+                    _ => tx.max_fee_per_blob_gas().is_some_and(|fee| fee >= blob_fee),
                 };
                 if !covers_blob_fee {
                     return false;
@@ -3089,7 +3084,7 @@ pub struct PendingTxFilter {
     /// admission check — see `crates/common/types/constants.rs::MIN_GAS_TIP`.
     pub min_tip: Option<u64>,
     pub base_fee: Option<u64>,
-    pub blob_fee: Option<u64>,
+    pub blob_fee: Option<U256>,
     pub only_plain_txs: bool,
     pub only_blob_txs: bool,
 }

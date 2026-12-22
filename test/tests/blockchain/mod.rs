@@ -8,6 +8,7 @@ mod bal_reverted_twin_code_tests;
 mod bal_system_phase_under_declaration;
 mod bal_validate_tx_execution_tests;
 mod batch_tests;
+mod blob_base_fee_range_tests;
 mod builder_amsterdam_min_gas_tests;
 mod burned_fees_tests;
 mod canonical_commit_gate_tests;
