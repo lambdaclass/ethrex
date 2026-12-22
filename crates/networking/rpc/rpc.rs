@@ -1232,9 +1232,9 @@ pub(crate) trait RawRpcHandler: RpcHandler {
 
 /// Records the duration and outcome of `call` in the RPC metrics, as
 /// [`RpcHandler::call`] does.
-pub(crate) async fn record_rpc_call<F>(req: &RpcRequest, call: F) -> Result<RpcOutput, RpcErr>
+pub(crate) async fn record_rpc_call<T, F>(req: &RpcRequest, call: F) -> Result<T, RpcErr>
 where
-    F: std::future::Future<Output = Result<RpcOutput, RpcErr>>,
+    F: std::future::Future<Output = Result<T, RpcErr>>,
 {
     let namespace = match req.namespace() {
         Ok(RpcNamespace::Engine) => "engine",
@@ -5559,8 +5559,8 @@ mod tests {
             sign(Transaction::EIP1559Transaction(EIP1559Transaction {
                 chain_id: 1,
                 nonce: 0,
-                max_priority_fee_per_gas: 1,
-                max_fee_per_gas: 2,
+                max_priority_fee_per_gas: U256::from(1u64),
+                max_fee_per_gas: U256::from(2u64),
                 gas_limit: 21_000,
                 value: U256::from(3),
                 ..Default::default()
@@ -5568,8 +5568,8 @@ mod tests {
             sign(Transaction::EIP4844Transaction(EIP4844Transaction {
                 chain_id: 1,
                 nonce: 1,
-                max_priority_fee_per_gas: 1,
-                max_fee_per_gas: 2,
+                max_priority_fee_per_gas: U256::from(1u64),
+                max_fee_per_gas: U256::from(2u64),
                 gas: 21_000,
                 max_fee_per_blob_gas: U256::from(4),
                 blob_versioned_hashes: vec![H256::repeat_byte(1)],

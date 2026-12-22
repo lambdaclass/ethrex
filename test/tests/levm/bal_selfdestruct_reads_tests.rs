@@ -175,8 +175,8 @@ fn selfdestruct_does_not_record_warm_unread_slots_as_bal_reads() {
         value: U256::zero(),
         data: Bytes::new(),
         gas_limit: GAS_LIMIT,
-        max_fee_per_gas: 1000,
-        max_priority_fee_per_gas: 1,
+        max_fee_per_gas: U256::from(1000u64),
+        max_priority_fee_per_gas: U256::from(1u64),
         access_list: vec![(contract, vec![H256::from_low_u64_be(WARM_SLOT)])],
         ..Default::default()
     });

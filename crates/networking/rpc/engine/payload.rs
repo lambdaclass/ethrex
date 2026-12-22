@@ -4361,35 +4361,43 @@ mod tests {
 
     /// `count` signed value transfers from [`funded_key`]'s account, nonces from zero.
     fn signed_transfers(count: u64, chain_id: u64) -> Vec<ethrex_common::types::Transaction> {
-        use ethrex_common::types::{EIP1559Transaction, Transaction, TxKind};
+        use ethrex_common::types::{EIP1559Transaction, TxKind};
 
         (0..count)
             .map(|nonce| {
-                let mut tx = Transaction::EIP1559Transaction(EIP1559Transaction {
+                signed_by_funded_key(EIP1559Transaction {
                     chain_id,
                     nonce,
-                    max_priority_fee_per_gas: 1_000_000_000,
-                    max_fee_per_gas: 100_000_000_000,
+                    max_priority_fee_per_gas: U256::from(1_000_000_000u64),
+                    max_fee_per_gas: U256::from(100_000_000_000u64),
                     gas_limit: 100_000,
                     to: TxKind::Call(ethrex_common::Address::repeat_byte(0x42)),
                     // No value, so the recipient is never created.
                     value: U256::zero(),
                     ..Default::default()
-                });
-                let (payload, _) = tx.signing_payload().unwrap().unwrap();
-                let message =
-                    secp256k1::Message::from_digest(ethrex_common::utils::keccak(&payload).0);
-                let (recovery_id, signature) = secp256k1::SECP256K1
-                    .sign_ecdsa_recoverable(&message, &funded_key())
-                    .serialize_compact();
-                if let Transaction::EIP1559Transaction(inner) = &mut tx {
-                    inner.signature_r = U256::from_big_endian(&signature[..32]);
-                    inner.signature_s = U256::from_big_endian(&signature[32..]);
-                    inner.signature_y_parity = U256::from(u8::from(i32::from(recovery_id) != 0));
-                }
-                tx
+                })
             })
             .collect()
+    }
+
+    /// `tx` signed with [`funded_key`].
+    fn signed_by_funded_key(
+        tx: ethrex_common::types::EIP1559Transaction,
+    ) -> ethrex_common::types::Transaction {
+        use ethrex_common::types::Transaction;
+
+        let mut tx = Transaction::EIP1559Transaction(tx);
+        let (payload, _) = tx.signing_payload().unwrap().unwrap();
+        let message = secp256k1::Message::from_digest(ethrex_common::utils::keccak(&payload).0);
+        let (recovery_id, signature) = secp256k1::SECP256K1
+            .sign_ecdsa_recoverable(&message, &funded_key())
+            .serialize_compact();
+        if let Transaction::EIP1559Transaction(inner) = &mut tx {
+            inner.signature_r = U256::from_big_endian(&signature[..32]);
+            inner.signature_s = U256::from_big_endian(&signature[32..]);
+            inner.signature_y_parity = U256::from(u8::from(i32::from(recovery_id) != 0));
+        }
+        tx
     }
 
     /// An Amsterdam block holding `tx_count` transfers, built (not stored) on
@@ -4421,13 +4429,29 @@ mod tests {
         tx_count: u64,
         beacon_root: H256,
     ) -> (Block, Option<BlockAccessList>, Vec<EncodedRequests>) {
+        block_with(
+            fork,
+            |chain_id| signed_transfers(tx_count, chain_id),
+            beacon_root,
+        )
+        .await
+    }
+
+    /// [`fork_block`] holding the transactions `transactions` returns for the chain id.
+    async fn block_with(
+        fork: GenesisFork,
+        transactions: impl FnOnce(u64) -> Vec<ethrex_common::types::Transaction>,
+        beacon_root: H256,
+    ) -> (Block, Option<BlockAccessList>, Vec<EncodedRequests>) {
         use ethrex_blockchain::payload::{BuildPayloadArgs, create_payload};
         use ethrex_common::types::{DEFAULT_BUILDER_GAS_CEIL, ELASTICITY_MULTIPLIER};
 
         let store = fork.store().await;
         let blockchain = Blockchain::for_test_harness(store.clone());
         let chain_id = store.get_chain_config().chain_id;
-        for tx in signed_transfers(tx_count, chain_id) {
+        let transactions = transactions(chain_id);
+        let tx_count = transactions.len();
+        for tx in transactions {
             blockchain.add_transaction_to_pool(tx).await.unwrap();
         }
         let genesis_header = store.get_block_header(0).unwrap().unwrap();
@@ -4445,7 +4469,7 @@ mod tests {
         };
         let template = create_payload(&args, &store, Bytes::new()).unwrap();
         let built = blockchain.build_payload(template).unwrap();
-        assert_eq!(built.payload.body.transactions.len() as u64, tx_count);
+        assert_eq!(built.payload.body.transactions.len(), tx_count);
         // The engine API leaves out requests with no data, as `engine_getPayload` does.
         let requests = built
             .requests
@@ -4575,26 +4599,30 @@ mod tests {
         serde_json::from_slice(&standard).unwrap()
     }
 
-    /// `block` passed every check made before execution, its hash among them, so its
-    /// transactions root, requests hash and block access list hash were all rebuilt right,
-    /// and was executed. Whether it then executes VALID depends on the build: the access
-    /// list executor needs the `rayon` feature, which a test build of this crate alone
-    /// leaves off, and without it execution fails the same way on both paths.
-    fn assert_executed(response: &Value, block: &Block) {
-        let result = &response["result"];
-        if result["status"] == "VALID" {
-            assert_eq!(
-                result["latestValidHash"],
-                serde_json::json!(block.hash()),
-                "{response}"
-            );
-        } else {
-            assert_eq!(result["status"], "INVALID", "{response}");
-            assert_eq!(
-                result["latestValidHash"],
-                serde_json::json!(block.header.parent_hash),
-                "{response}"
-            );
+    /// A block whose transaction offers 2^64 wei per gas is executed by every
+    /// `engine_newPayload` version, from the fast path and from the standard handler.
+    #[tokio::test]
+    async fn new_payload_executes_a_transaction_with_fees_above_u64() {
+        use ethrex_common::types::{EIP1559Transaction, TxKind};
+
+        let two_pow_64 = U256::from(u64::MAX) + 1;
+        for version in [Version::V3, Version::V4, Version::V5] {
+            let wide_fee_tx = |chain_id| {
+                vec![signed_by_funded_key(EIP1559Transaction {
+                    chain_id,
+                    max_priority_fee_per_gas: two_pow_64,
+                    max_fee_per_gas: two_pow_64,
+                    gas_limit: 50_000,
+                    to: TxKind::Call(ethrex_common::Address::repeat_byte(0x42)),
+                    ..Default::default()
+                })]
+            };
+            let (block, bal, requests) =
+                block_with(version.genesis(), wide_fee_tx, H256::zero()).await;
+            let payload = serde_json::json!(ExecutionPayload::from_block(block.clone(), bal));
+            let params = version.params(payload, &requests);
+            let response = fast_slow_parity(version, "fees of 2^64", params).await;
+            assert_valid(&response, &block);
         }
     }
 
@@ -4616,7 +4644,7 @@ mod tests {
         let error_message = |response: &Value| response["error"]["message"].clone();
 
         let response = v5_parity(&valid, &requests, true, true).await;
-        assert_executed(&response, &block);
+        assert_valid(&response, &block);
 
         let mut missing = valid.clone();
         missing.as_object_mut().unwrap().remove("blockAccessList");
@@ -4723,7 +4751,7 @@ mod tests {
         let (block, bal, requests) = amsterdam_block(2).await;
         let valid = serde_json::json!(ExecutionPayload::from_block(block.clone(), Some(bal)));
         let response = v5_parity(&valid, &requests, true, true).await;
-        assert_executed(&response, &block);
+        assert_valid(&response, &block);
     }
 
     /// Stores the header of a block like `block` whose state is missing, as a block
@@ -5376,8 +5404,8 @@ mod tests {
                     ethrex_common::types::EIP1559Transaction {
                         chain_id: 1,
                         nonce: i as u64,
-                        max_priority_fee_per_gas: 1,
-                        max_fee_per_gas: 10,
+                        max_priority_fee_per_gas: U256::from(1u64),
+                        max_fee_per_gas: U256::from(10u64),
                         gas_limit: 21_000,
                         ..Default::default()
                     },
@@ -5766,8 +5794,8 @@ mod tests {
                 ethrex_common::types::EIP4844Transaction {
                     chain_id: 1,
                     nonce: 100,
-                    max_priority_fee_per_gas: 1,
-                    max_fee_per_gas: 10,
+                    max_priority_fee_per_gas: U256::from(1u64),
+                    max_fee_per_gas: U256::from(10u64),
                     gas: 21_000,
                     blob_versioned_hashes: blob_hashes.clone(),
                     ..Default::default()
@@ -5928,8 +5956,8 @@ mod tests {
             let mut tx = Transaction::EIP1559Transaction(EIP1559Transaction {
                 chain_id: 1,
                 nonce,
-                max_priority_fee_per_gas: 1,
-                max_fee_per_gas: 100,
+                max_priority_fee_per_gas: U256::from(1u64),
+                max_fee_per_gas: U256::from(100u64),
                 gas_limit: 21_000,
                 to: TxKind::Call(ethrex_common::Address::repeat_byte(0x99)),
                 value: U256::from(nonce),
@@ -6300,8 +6328,8 @@ mod tests {
             Transaction::EIP1559Transaction(EIP1559Transaction {
                 chain_id: 1,
                 nonce: 3,
-                max_priority_fee_per_gas: 1,
-                max_fee_per_gas: 300,
+                max_priority_fee_per_gas: U256::from(1u64),
+                max_fee_per_gas: U256::from(300u64),
                 gas_limit: 100_000,
                 to: TxKind::Create,
                 data: Bytes::from(vec![0xcc; 256]),
@@ -6780,7 +6808,7 @@ mod tests {
 
             let response =
                 fast_slow_parity(version, "valid", version.params(object.clone(), &requests)).await;
-            assert_executed(&response, &block);
+            assert_valid(&response, &block);
 
             let response = fast_slow_parity_retried(
                 version,
@@ -7110,9 +7138,7 @@ mod tests {
             .to_owned()
     }
 
-    /// `response` is VALID with `block` as the latest valid hash. Unlike
-    /// [`assert_executed`] this does not allow an execution failure, which only an
-    /// Amsterdam block in a build without `rayon` has.
+    /// `response` is VALID with `block` as the latest valid hash.
     fn assert_valid(response: &Value, block: &Block) {
         assert_eq!(response["result"]["status"], "VALID", "{response}");
         assert_eq!(

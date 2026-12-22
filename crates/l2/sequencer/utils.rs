@@ -57,13 +57,7 @@ pub async fn send_verify_tx(
     on_chain_proposer_address: Address,
     l1_signer: &Signer,
 ) -> Result<H256, EthClientError> {
-    let gas_price = eth_client
-        .get_gas_price_with_extra(20)
-        .await?
-        .try_into()
-        .map_err(|_| {
-            EthClientError::InternalError("Failed to convert gas_price to a u64".to_owned())
-        })?;
+    let gas_price = eth_client.get_gas_price_with_extra(20).await?;
 
     let verify_tx = build_generic_tx(
         eth_client,

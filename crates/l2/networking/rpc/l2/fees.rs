@@ -1,11 +1,32 @@
+use std::sync::Arc;
+
+use ethrex_rpc::OperatorFeeLookup;
 use ethrex_rpc::types::block_identifier::BlockIdentifier;
+use ethrex_storage_rollup::StoreRollup;
 use serde_json::{Value, value::RawValue};
+use tokio::runtime::Handle;
 use tracing::debug;
 
 use crate::{
     rpc::{RpcApiContext, RpcHandler},
     utils::RpcErr,
 };
+
+/// The operator fee per gas each block was executed with, from the fee configs in
+/// `rollup_store`: `0` for a block whose config sets none. Call from an async context.
+pub fn operator_fee_lookup(rollup_store: StoreRollup) -> OperatorFeeLookup {
+    let runtime = Handle::current();
+    Arc::new(move |block_number| {
+        let fee_config = runtime
+            .block_on(rollup_store.get_fee_config_by_block(block_number))
+            .map_err(|error| ethrex_rpc::RpcErr::Internal(error.to_string()))?;
+        Ok(fee_config.map(|config| {
+            config
+                .operator_fee_config
+                .map_or(0, |operator_fee| operator_fee.operator_fee_per_gas)
+        }))
+    })
+}
 
 pub struct GetBaseFeeVaultAddress {
     pub block: BlockIdentifier,

@@ -5,6 +5,7 @@ use std::{
 };
 
 use crate::error::RollupStoreError;
+use crate::prover_input;
 use ethrex_common::{
     H256,
     types::{
@@ -433,15 +434,25 @@ impl StoreEngineRollup for Store {
         prover_version: &str,
         prover_input: ProverInputData,
     ) -> Result<(), RollupStoreError> {
-        let witness_bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&prover_input)
-            .map_err(|e| RollupStoreError::Custom(format!("Failed to serialize witness: {}", e)))?
-            .to_vec();
+        let witness_bytes = prover_input::encode(&prover_input)
+            .map_err(|e| RollupStoreError::Custom(format!("Failed to serialize witness: {}", e)))?;
 
         self.inner()?
             .batch_prover_input
             .insert((batch_number, prover_version.to_string()), witness_bytes);
 
         Ok(())
+    }
+
+    async fn contains_prover_input_by_batch_and_version(
+        &self,
+        batch_number: u64,
+        prover_version: &str,
+    ) -> Result<bool, RollupStoreError> {
+        Ok(self
+            .inner()?
+            .batch_prover_input
+            .contains_key(&(batch_number, prover_version.to_string())))
     }
 
     async fn get_prover_input_by_batch_and_version(
@@ -458,12 +469,11 @@ impl StoreEngineRollup for Store {
             return Ok(None);
         };
 
-        let prover_input = rkyv::from_bytes::<ProverInputData, rkyv::rancor::Error>(&witness_bytes)
-            .map_err(|e| {
-                RollupStoreError::Custom(format!(
-                    "Failed to deserialize prover input for batch {batch_number} and version {prover_version}: {e}",
-                ))
-            })?;
+        let prover_input = prover_input::decode(&witness_bytes).map_err(|e| {
+            RollupStoreError::Custom(format!(
+                "Failed to deserialize prover input for batch {batch_number} and version {prover_version}: {e}",
+            ))
+        })?;
 
         Ok(Some(prover_input))
     }

@@ -98,7 +98,7 @@ fn test_header(block_num: u64) -> BlockHeader {
     }
 }
 
-async fn add_blocks_with_transactions(
+pub async fn add_blocks_with_transactions(
     storage: &Store,
     block_count: u64,
     txs_per_block: Vec<Transaction>,
@@ -146,11 +146,11 @@ fn eip1559_tx_for_test(nonce: u64) -> Transaction {
     Transaction::EIP1559Transaction(EIP1559Transaction {
         chain_id: 1,
         nonce,
-        max_fee_per_gas: nonce * BASE_PRICE_IN_WEI,
+        max_fee_per_gas: U256::from(nonce * BASE_PRICE_IN_WEI),
         // This is less than gas_price in legacy txs because we should add base_fee to it
         // base_fee is 10^9, so (nonce - 1) * 10^9 + base_fee equals the legacy gas_price
         // for the same nonce. For consistency, we use the same value here.
-        max_priority_fee_per_gas: (nonce - 1) * BASE_PRICE_IN_WEI,
+        max_priority_fee_per_gas: U256::from((nonce - 1) * BASE_PRICE_IN_WEI),
         gas_limit: 10000,
         to: TxKind::Create,
         value: 100.into(),
@@ -159,6 +159,15 @@ fn eip1559_tx_for_test(nonce: u64) -> Transaction {
         signature_y_parity: 1u8.into(),
         signature_r: U256::default(),
         signature_s: U256::default(),
+        ..Default::default()
+    })
+}
+
+/// An EIP-1559 transaction that offers `tip` and any fee cap.
+pub fn tx_with_tip(tip: U256) -> Transaction {
+    Transaction::EIP1559Transaction(EIP1559Transaction {
+        max_priority_fee_per_gas: tip,
+        max_fee_per_gas: U256::MAX,
         ..Default::default()
     })
 }
@@ -739,6 +748,29 @@ pub async fn spawn_authrpc_server_with_timeouts(
         .unwrap()
     });
     AuthRpcTestServer { addr, stop, task }
+}
+
+/// Starts a JSON-RPC server that answers each of the methods in `results` with the result it
+/// is paired with, and no other. Returns its URL.
+pub async fn spawn_fixed_result_server(results: &[(&'static str, Value)]) -> reqwest::Url {
+    let results: std::collections::HashMap<_, _> = results.iter().cloned().collect();
+    let answer = move |axum::Json(request): axum::Json<Value>| async move {
+        let method = request["method"].as_str().unwrap();
+        let answer = match results.get(method) {
+            Some(result) => serde_json::json!({"id": 1, "jsonrpc": "2.0", "result": result}),
+            None => serde_json::json!({
+                "id": 1,
+                "jsonrpc": "2.0",
+                "error": {"code": -32601, "message": format!("{method} is not served")},
+            }),
+        };
+        axum::Json(answer)
+    };
+    let router = axum::Router::new().route("/", axum::routing::post(answer));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    format!("http://{addr}").parse().unwrap()
 }
 
 /// POST `body` to an Auth-RPC server, returning the HTTP status and the response text.

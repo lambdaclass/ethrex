@@ -401,8 +401,8 @@ impl NativeBlockProducer {
             let inner = EIP1559Transaction {
                 chain_id: self.config.chain_id,
                 nonce,
-                max_priority_fee_per_gas: max_priority_fee,
-                max_fee_per_gas: max_fee,
+                max_priority_fee_per_gas: U256::from(max_priority_fee),
+                max_fee_per_gas: U256::from(max_fee),
                 // processL1Message runs its own body (nonce check, Merkle-proof
                 // verification, event) AND forwards `msg.gas_limit` to the recipient
                 // subcall. The 63/64 call-gas rule means the tx must carry more than

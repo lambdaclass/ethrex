@@ -569,8 +569,8 @@ fn sign_eip1559_custom(
     let mut tx = Transaction::EIP1559Transaction(EIP1559Transaction {
         chain_id,
         nonce,
-        max_priority_fee_per_gas,
-        max_fee_per_gas,
+        max_priority_fee_per_gas: U256::from(max_priority_fee_per_gas),
+        max_fee_per_gas: U256::from(max_fee_per_gas),
         gas_limit,
         to,
         value,
@@ -600,8 +600,8 @@ fn sign_eip7702_empty_auth_tx(
     let mut tx = Transaction::EIP7702Transaction(EIP7702Transaction {
         chain_id,
         nonce,
-        max_priority_fee_per_gas: 2_000_000_000,
-        max_fee_per_gas: 100_000_000_000,
+        max_priority_fee_per_gas: U256::from(2_000_000_000u64),
+        max_fee_per_gas: U256::from(100_000_000_000u64),
         gas_limit: 100_000,
         to,
         value: U256::zero(),
@@ -1890,14 +1890,18 @@ fn tx_to_revm_env(tx_idx: usize, tx: &Transaction) -> Result<TxEnv, RevmBlockErr
             tx_type: 2,
             caller: to_raddr(caller),
             gas_limit: t.gas_limit,
-            gas_price: u128::from(t.max_fee_per_gas),
+            gas_price: u128::try_from(t.max_fee_per_gas).map_err(|_| {
+                RevmBlockError::Internal("EIP-1559 max_fee_per_gas overflows u128".into())
+            })?,
             kind: to_rkind(&t.to),
             value: to_ru256(t.value),
             data: RBytes::copy_from_slice(t.data.as_ref()),
             nonce: t.nonce,
             chain_id: Some(t.chain_id),
             access_list: to_access_list(&t.access_list),
-            gas_priority_fee: Some(u128::from(t.max_priority_fee_per_gas)),
+            gas_priority_fee: Some(u128::try_from(t.max_priority_fee_per_gas).map_err(|_| {
+                RevmBlockError::Internal("EIP-1559 max_priority_fee_per_gas overflows u128".into())
+            })?),
             blob_hashes: Vec::new(),
             max_fee_per_blob_gas: 0,
             authorization_list: Vec::new(),
@@ -1923,14 +1927,22 @@ fn tx_to_revm_env(tx_idx: usize, tx: &Transaction) -> Result<TxEnv, RevmBlockErr
                 tx_type: 4,
                 caller: to_raddr(caller),
                 gas_limit: t.gas_limit,
-                gas_price: u128::from(t.max_fee_per_gas),
+                gas_price: u128::try_from(t.max_fee_per_gas).map_err(|_| {
+                    RevmBlockError::Internal("EIP-7702 max_fee_per_gas overflows u128".into())
+                })?,
                 kind: RTxKind::Call(to_raddr(t.to)),
                 value: to_ru256(t.value),
                 data: RBytes::copy_from_slice(t.data.as_ref()),
                 nonce: t.nonce,
                 chain_id: Some(t.chain_id),
                 access_list: to_access_list(&t.access_list),
-                gas_priority_fee: Some(u128::from(t.max_priority_fee_per_gas)),
+                gas_priority_fee: Some(u128::try_from(t.max_priority_fee_per_gas).map_err(
+                    |_| {
+                        RevmBlockError::Internal(
+                            "EIP-7702 max_priority_fee_per_gas overflows u128".into(),
+                        )
+                    },
+                )?),
                 blob_hashes: Vec::new(),
                 max_fee_per_blob_gas: 0,
                 authorization_list: auth_list,
@@ -4297,7 +4309,7 @@ fn assert_revm_tx_error_matches(
             let max_fee = tx
                 .max_fee_per_gas()
                 .unwrap_or_else(|| panic!("{case_name}: missing max_fee_per_gas"));
-            let expected_fee = U256::from(tx.gas_limit()) * U256::from(max_fee) + tx.value();
+            let expected_fee = U256::from(tx.gas_limit()) * max_fee + tx.value();
             let expected_balance = prefix_out
                 .accounts
                 .get(&keccak(sender.as_bytes()))

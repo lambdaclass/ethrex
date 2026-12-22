@@ -37,7 +37,7 @@ When a prover sends a `BatchRequest`, the coordinator decides what to respond ba
    - If the batch **does not exist** and the prover's code version matches the coordinator's, the prover is simply ahead of the proposer. The coordinator responds with an empty `BatchResponse`.
    - If the batch **does not exist** and the versions **differ**, the prover is stale: future batches will be created with the coordinator's version. The coordinator responds with `VersionMismatch`.
 
-5. **Version match**: the batch exists, so its public input must also exist (they are stored atomically). The coordinator looks up the input for the prover's code version. If not found, the batch was created with a different version — the coordinator responds with `VersionMismatch`.
+5. **Version match**: the batch exists, so its public input must also exist (they are stored atomically). The coordinator looks up the input for the prover's code version. If not found, the batch was created with a different version — the coordinator responds with `VersionMismatch`. The coordinator checks this before it assigns the batch, so a prover of another version never holds it back.
 
 6. **Happy path**: the batch exists, has no proof for this type yet, and has input matching the prover's version. The coordinator responds with a full `BatchResponse` containing the batch number, input data, and proof format.
 

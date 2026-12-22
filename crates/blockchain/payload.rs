@@ -3757,6 +3757,13 @@ pub fn apply_plain_transaction(
         )
         .into());
     }
+    // The block value if this tx spends its whole gas limit. Checked before execution
+    // because the L1 builder cannot roll back an executed tx: failing here leaves the
+    // VM state and every counter untouched.
+    U256::from(head.tx.gas_limit())
+        .checked_mul(head.tip)
+        .and_then(|max_tx_value| context.block_value.checked_add(max_tx_value))
+        .ok_or_else(|| EvmError::Custom("block value does not fit in 256 bits".to_string()))?;
     let (receipt, report) = context.vm.execute_tx(
         &head.tx,
         &context.payload.header,
@@ -3841,8 +3848,11 @@ pub fn apply_plain_transaction(
         context.remaining_gas = context.remaining_gas.saturating_sub(report.gas_used);
     }
 
-    // Block value uses gas_spent (what the user actually pays) for tip calculation
-    context.block_value += U256::from(report.gas_spent) * head.tip;
+    // Block value uses gas_spent (what the user actually pays) for tip calculation.
+    // It cannot saturate: `gas_spent` is at most the gas limit checked above.
+    context.block_value = context
+        .block_value
+        .saturating_add(U256::from(report.gas_spent).saturating_mul(head.tip));
     Ok(receipt)
 }
 
@@ -4386,8 +4396,8 @@ mod payload_lifecycle_tests {
         let tx = Transaction::EIP1559Transaction(EIP1559Transaction {
             chain_id,
             nonce,
-            max_priority_fee_per_gas: tip,
-            max_fee_per_gas: 1_000_000_000_000 + tip,
+            max_priority_fee_per_gas: U256::from(tip),
+            max_fee_per_gas: U256::from(1_000_000_000_000 + tip),
             gas_limit,
             to: TxKind::Call(Address::from_low_u64_be(0xdead)),
             value: U256::from(1u64),
@@ -6848,8 +6858,8 @@ mod payload_lifecycle_tests {
                 let tx = Transaction::EIP1559Transaction(EIP1559Transaction {
                     chain_id,
                     nonce,
-                    max_priority_fee_per_gas: tip,
-                    max_fee_per_gas: 1_000_000_000_000 + tip,
+                    max_priority_fee_per_gas: U256::from(tip),
+                    max_fee_per_gas: U256::from(1_000_000_000_000 + tip),
                     gas_limit: 16_500_000,
                     to: TxKind::Call(Address::from_low_u64_be(0xdead)),
                     value: U256::zero(),
@@ -6869,8 +6879,8 @@ mod payload_lifecycle_tests {
                 let tx = Transaction::EIP7702Transaction(EIP7702Transaction {
                     chain_id,
                     nonce,
-                    max_priority_fee_per_gas: tip,
-                    max_fee_per_gas: 1_000_000_000_000 + tip,
+                    max_priority_fee_per_gas: U256::from(tip),
+                    max_fee_per_gas: U256::from(1_000_000_000_000 + tip),
                     gas_limit: 500_000,
                     to: Address::from_low_u64_be(0xdead),
                     value: U256::zero(),
@@ -7153,8 +7163,8 @@ mod payload_lifecycle_tests {
             let tx = Transaction::EIP1559Transaction(EIP1559Transaction {
                 chain_id,
                 nonce,
-                max_priority_fee_per_gas: tip,
-                max_fee_per_gas: 1_000_000_000_000 + tip,
+                max_priority_fee_per_gas: U256::from(tip),
+                max_fee_per_gas: U256::from(1_000_000_000_000 + tip),
                 gas_limit,
                 to: TxKind::Call(Address::from_low_u64_be(0xdead)),
                 value: U256::from(1u64),
@@ -7279,8 +7289,8 @@ mod payload_lifecycle_tests {
         let tx_v1 = Transaction::EIP4844Transaction(EIP4844Transaction {
             chain_id,
             nonce: 0,
-            max_priority_fee_per_gas: 20,
-            max_fee_per_gas: 1_000_000_000_000,
+            max_priority_fee_per_gas: U256::from(20u64),
+            max_fee_per_gas: U256::from(1_000_000_000_000u64),
             gas: 21_000,
             to: Address::from_low_u64_be(0xdead),
             value: U256::zero(),
@@ -7298,8 +7308,8 @@ mod payload_lifecycle_tests {
         let tx_v0 = Transaction::EIP4844Transaction(EIP4844Transaction {
             chain_id,
             nonce: 0,
-            max_priority_fee_per_gas: 10,
-            max_fee_per_gas: 1_000_000_000_000,
+            max_priority_fee_per_gas: U256::from(10u64),
+            max_fee_per_gas: U256::from(1_000_000_000_000u64),
             gas: 21_000,
             to: Address::from_low_u64_be(0xdead),
             value: U256::zero(),
@@ -7389,8 +7399,8 @@ mod payload_lifecycle_tests {
         let tx = Transaction::EIP4844Transaction(EIP4844Transaction {
             chain_id,
             nonce: 0,
-            max_priority_fee_per_gas: 20,
-            max_fee_per_gas: 1_000_000_000_000,
+            max_priority_fee_per_gas: U256::from(20u64),
+            max_fee_per_gas: U256::from(1_000_000_000_000u64),
             gas: 21_000,
             to: Address::from_low_u64_be(0xdead),
             value: U256::zero(),
@@ -7448,8 +7458,8 @@ mod payload_lifecycle_tests {
         let tx_full = Transaction::EIP4844Transaction(EIP4844Transaction {
             chain_id,
             nonce: 0,
-            max_priority_fee_per_gas: 20,
-            max_fee_per_gas: 1_000_000_000_000,
+            max_priority_fee_per_gas: U256::from(20u64),
+            max_fee_per_gas: U256::from(1_000_000_000_000u64),
             gas: 21_000,
             to: Address::from_low_u64_be(0xdead),
             value: U256::zero(),
@@ -7467,8 +7477,8 @@ mod payload_lifecycle_tests {
         let tx_elided = Transaction::EIP4844Transaction(EIP4844Transaction {
             chain_id,
             nonce: 0,
-            max_priority_fee_per_gas: 20,
-            max_fee_per_gas: 1_000_000_000_000,
+            max_priority_fee_per_gas: U256::from(20u64),
+            max_fee_per_gas: U256::from(1_000_000_000_000u64),
             gas: 21_000,
             to: Address::from_low_u64_be(0xdead),
             value: U256::zero(),
@@ -7549,6 +7559,111 @@ mod payload_lifecycle_tests {
         assert!(blockchain.mempool.contains_tx(elided_hash).unwrap());
     }
 
+    /// [`signed_eip1559_tx`] with a tip that need not fit in a `u64`.
+    fn signed_wide_tip_tx(chain_id: u64, gas_limit: u64, tip: U256) -> (Transaction, Address) {
+        let tx = Transaction::EIP1559Transaction(EIP1559Transaction {
+            chain_id,
+            max_priority_fee_per_gas: tip,
+            max_fee_per_gas: tip + 1_000_000_000_000u64,
+            gas_limit,
+            to: TxKind::Call(Address::from_low_u64_be(0xdead)),
+            signature_r: U256::from(1u64),
+            signature_s: U256::from(1u64),
+            ..Default::default()
+        });
+        let sender = tx.sender(&NativeCrypto).expect("recover the sender");
+        (tx, sender)
+    }
+
+    #[tokio::test]
+    async fn builder_orders_and_values_tips_above_u64() {
+        let genesis = load_execution_api_genesis(false, false);
+        let chain_id = genesis.config.chain_id;
+        let two_pow_64 = U256::from(u64::MAX) + 1;
+        // Added from the lowest tip to the highest. Truncated to their low 64 bits these
+        // are 1000, 7 and 5, and saturated the last two tie, both of which reorder them.
+        let tips = [U256::from(1000), two_pow_64 + 7, two_pow_64 * 2 + 5];
+        let txs = tips.map(|tip| signed_wide_tip_tx(chain_id, 21_000, tip));
+        let funded: Vec<_> = txs
+            .iter()
+            .map(|(_, sender)| (*sender, U256::from(10).pow(U256::from(30))))
+            .collect();
+        let (blockchain, store, genesis_header) = setup_blockchain(genesis, &funded).await;
+        for (tx, sender) in txs.clone() {
+            add_pool_tx(&blockchain, tx, sender);
+        }
+
+        let template = make_template(&store, genesis_header.hash(), 12, None, Some(vec![]));
+        let built = blockchain.build_payload(template).expect("build payload");
+
+        let hash = |tx: &Transaction| tx.hash(&NativeCrypto);
+        let included: Vec<_> = built.payload.body.transactions.iter().map(hash).collect();
+        let by_tip: Vec<_> = txs.iter().rev().map(|(tx, _)| hash(tx)).collect();
+        assert_eq!(included, by_tip);
+        let total_tip = two_pow_64 * 3 + 1012;
+        assert_eq!(built.block_value, U256::from(21_000) * total_tip);
+    }
+
+    #[tokio::test]
+    async fn block_value_overflow_skips_the_tx_and_leaves_the_context_unchanged() {
+        let genesis = load_execution_api_genesis(false, false);
+        let chain_id = genesis.config.chain_id;
+        // The gas limit is above the 21,000 gas spent: the bound holds for all of it.
+        let (high, high_sender) = signed_wide_tip_tx(chain_id, 30_000, U256::from(100));
+        let (low, low_sender) = signed_wide_tip_tx(chain_id, 21_000, U256::from(1));
+        let balance = U256::from(10).pow(U256::from(20));
+        let (blockchain, store, genesis_header) =
+            setup_blockchain(genesis, &[(high_sender, balance), (low_sender, balance)]).await;
+        let template = make_template(&store, genesis_header.hash(), 12, None, Some(vec![]));
+        let mut context =
+            PayloadBuildContext::new(template, &store, &blockchain.options.r#type).unwrap();
+        blockchain.apply_system_operations(&mut context).unwrap();
+
+        // Room for one wei less than the tx could add.
+        context.block_value = U256::MAX - U256::from(30_000 * 100 - 1);
+        let before = (
+            context.block_value,
+            context.remaining_gas,
+            context.cumulative_gas_spent,
+            context.block_regular_gas_used,
+        );
+        let head = HeadTransaction {
+            tx: MempoolTransaction::new(high.clone(), high_sender),
+            tip: U256::from(100),
+        };
+        let error = blockchain
+            .apply_tx_to_payload(head.clone(), &mut context)
+            .unwrap_err();
+        assert!(error.to_string().contains("block value"), "got {error}");
+        let after = (
+            context.block_value,
+            context.remaining_gas,
+            context.cumulative_gas_spent,
+            context.block_regular_gas_used,
+        );
+        assert_eq!(after, before);
+        assert!(!context.is_vm_poisoned());
+        assert!(context.payload.body.transactions.is_empty());
+        assert!(context.receipts.is_empty());
+
+        // The build goes on without it: a tx whose tip fits is still selected.
+        add_pool_tx(&blockchain, high.clone(), high_sender);
+        add_pool_tx(&blockchain, low.clone(), low_sender);
+        context.block_value = U256::MAX - U256::from(21_000);
+        blockchain.fill_transactions(&mut context).unwrap();
+        assert_eq!(context.payload.body.transactions, vec![low]);
+        assert_eq!(context.block_value, U256::MAX);
+
+        // With room for all of its gas the same tx is applied, from its untouched nonce.
+        context.block_value = U256::MAX - U256::from(30_000 * 100);
+        blockchain.apply_tx_to_payload(head, &mut context).unwrap();
+        assert_eq!(context.payload.body.transactions.last(), Some(&high));
+        assert_eq!(
+            context.block_value,
+            U256::MAX - U256::from((30_000 - 21_000) * 100)
+        );
+    }
+
     #[tokio::test]
     async fn amsterdam_failed_undo_last_tx_poisons_context_and_aborts_build() {
         let mut genesis = load_execution_api_genesis(true, false);
@@ -7559,8 +7674,8 @@ mod payload_lifecycle_tests {
         let tx2 = Transaction::EIP1559Transaction(EIP1559Transaction {
             chain_id,
             nonce: 0,
-            max_priority_fee_per_gas: 50,
-            max_fee_per_gas: 1_000_000_000_050,
+            max_priority_fee_per_gas: U256::from(50u64),
+            max_fee_per_gas: U256::from(1_000_000_000_050u64),
             gas_limit: 21_000,
             to: TxKind::Call(Address::from_low_u64_be(0xbeef)),
             value: U256::from(1u64),
@@ -8037,8 +8152,8 @@ mod payload_lifecycle_tests {
             let tx = Transaction::EIP1559Transaction(EIP1559Transaction {
                 chain_id,
                 nonce: 0,
-                max_priority_fee_per_gas: 1_000_000_000,
-                max_fee_per_gas: 100_000_000_000,
+                max_priority_fee_per_gas: U256::from(1_000_000_000u64),
+                max_fee_per_gas: U256::from(100_000_000_000u64),
                 gas_limit: 100_000,
                 to: TxKind::Call(if is_contract {
                     contract_addr
@@ -8407,8 +8522,8 @@ mod payload_lifecycle_tests {
             let tx = Transaction::EIP1559Transaction(EIP1559Transaction {
                 chain_id,
                 nonce: 0,
-                max_priority_fee_per_gas: 1_000_000_000,
-                max_fee_per_gas: 100_000_000_000,
+                max_priority_fee_per_gas: U256::from(1_000_000_000u64),
+                max_fee_per_gas: U256::from(100_000_000_000u64),
                 gas_limit: 500_000,
                 to: TxKind::Call(if is_contract {
                     contract_addr

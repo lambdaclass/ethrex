@@ -2708,8 +2708,8 @@ mod test {
                         _ => Transaction::EIP1559Transaction(crate::types::EIP1559Transaction {
                             chain_id: 1,
                             nonce: i as u64,
-                            max_priority_fee_per_gas: 1_000,
-                            max_fee_per_gas: 3_000_000_000 + i as u64,
+                            max_priority_fee_per_gas: U256::from(1_000u64),
+                            max_fee_per_gas: U256::from(3_000_000_000 + i as u64),
                             gas_limit: 100_000,
                             to: crate::types::TxKind::Call(Address::from_low_u64_be(
                                 (i as u64) + 0x200,

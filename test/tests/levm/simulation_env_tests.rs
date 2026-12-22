@@ -515,7 +515,7 @@ fn simulation_rejects_fields_before_their_block_scheduled_fork() {
     let with_priority_fee = GenericTransaction {
         from: SENDER,
         to: TxKind::Call(GASLIMIT_READER),
-        max_priority_fee_per_gas: Some(0),
+        max_priority_fee_per_gas: Some(U256::zero()),
         ..Default::default()
     };
     assert_simulation_rejects(
@@ -526,7 +526,7 @@ fn simulation_rejects_fields_before_their_block_scheduled_fork() {
     let with_max_fee = GenericTransaction {
         from: SENDER,
         to: TxKind::Call(GASLIMIT_READER),
-        max_fee_per_gas: Some(0),
+        max_fee_per_gas: Some(U256::zero()),
         ..Default::default()
     };
     assert_simulation_rejects(pre_fork, with_max_fee, TxValidationError::Type2TxPreFork);
@@ -744,15 +744,15 @@ fn simulation_rejects_a_blob_call_without_blob_hashes_at_every_fork() {
     }
 }
 
-/// The priority fee of a call object is any `u64`, so it can be too large to add the base fee
-/// to. The price is then the fee cap, as for any sum above it.
+/// The priority fee of a call object can be too large to add the base fee to in a `u64`. The
+/// price is then the fee cap, if that fits a `u64`, as for any sum above it.
 #[test]
 fn simulated_gas_price_is_the_fee_cap_when_the_fees_do_not_add_up_in_a_u64() {
     const BASE_FEE: u64 = 1_000_000_000;
-    let price = |max_priority_fee_per_gas, max_fee_per_gas| {
+    let price = |max_priority_fee_per_gas: Option<u64>, max_fee_per_gas: Option<u64>| {
         let tx = GenericTransaction {
-            max_priority_fee_per_gas,
-            max_fee_per_gas,
+            max_priority_fee_per_gas: max_priority_fee_per_gas.map(U256::from),
+            max_fee_per_gas: max_fee_per_gas.map(U256::from),
             ..Default::default()
         };
         calculate_gas_price_for_generic(&tx, BASE_FEE)
@@ -769,4 +769,26 @@ fn simulated_gas_price_is_the_fee_cap_when_the_fees_do_not_add_up_in_a_u64() {
         U256::from(u64::MAX)
     );
     assert_eq!(price(Some(2), Some(u64::MAX)), U256::from(BASE_FEE + 2));
+}
+
+/// A sum above a `u64` is the price when the fee cap allows it. One that does not fit in a
+/// `U256` either is above any fee cap, so the price is the fee cap.
+#[test]
+fn simulated_gas_price_is_the_fee_cap_when_the_fees_do_not_add_up_in_a_u256() {
+    const BASE_FEE: u64 = 1_000_000_000;
+    let price = |max_priority_fee_per_gas: U256, max_fee_per_gas: U256| {
+        let tx = GenericTransaction {
+            max_priority_fee_per_gas: Some(max_priority_fee_per_gas),
+            max_fee_per_gas: Some(max_fee_per_gas),
+            ..Default::default()
+        };
+        calculate_gas_price_for_generic(&tx, BASE_FEE)
+    };
+    assert_eq!(
+        price(U256::from(u64::MAX), U256::MAX),
+        U256::from(u64::MAX) + U256::from(BASE_FEE)
+    );
+    for cap in [U256::one(), U256::from(u64::MAX) + 1, U256::MAX] {
+        assert_eq!(price(U256::MAX, cap), cap);
+    }
 }

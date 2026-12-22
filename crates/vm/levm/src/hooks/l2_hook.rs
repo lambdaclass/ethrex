@@ -853,8 +853,8 @@ fn simulate_common_bridge_call(
             VMError::from(InternalError::Custom("chain_id overflows u64".to_string()))
         })?,
         nonce,
-        max_priority_fee_per_gas: SIMULATION_MAX_FEE,
-        max_fee_per_gas: SIMULATION_MAX_FEE,
+        max_priority_fee_per_gas: U256::from(SIMULATION_MAX_FEE),
+        max_fee_per_gas: U256::from(SIMULATION_MAX_FEE),
         gas_limit: SIMULATION_GAS_LIMIT,
         to: TxKind::Call(to),
         value: U256::zero(),

@@ -132,6 +132,9 @@ jobs:
       - name: Run native rollup unit tests
         run: cargo test -p ethrex-l2 --lib native_rollup
 
+      - name: Run proof coordinator unit tests
+        run: cargo test -p ethrex-l2 --lib proof_coordinator
+
       - name: Run native rollup integration tests (merkle + ssz)
         run: |
           cargo test -p ethrex-test --features l2 --test ethrex_tests l2::native_rollup_l1_messages_root

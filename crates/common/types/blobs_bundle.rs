@@ -521,8 +521,8 @@ mod tests {
 
         let tx = crate::types::transaction::EIP4844Transaction {
             nonce: 3,
-            max_priority_fee_per_gas: 0,
-            max_fee_per_gas: 0,
+            max_priority_fee_per_gas: 0.into(),
+            max_fee_per_gas: 0.into(),
             max_fee_per_blob_gas: 0.into(),
             gas: 15_000_000,
             to: crate::Address::from_low_u64_be(1), // Normal tx
@@ -557,8 +557,8 @@ mod tests {
 
         let tx = crate::types::transaction::EIP4844Transaction {
             nonce: 3,
-            max_priority_fee_per_gas: 0,
-            max_fee_per_gas: 0,
+            max_priority_fee_per_gas: 0.into(),
+            max_fee_per_gas: 0.into(),
             max_fee_per_blob_gas: 0.into(),
             gas: 15_000_000,
             to: crate::Address::from_low_u64_be(1), // Normal tx
@@ -596,8 +596,8 @@ mod tests {
 
         let tx = crate::types::transaction::EIP4844Transaction {
             nonce: 3,
-            max_priority_fee_per_gas: 0,
-            max_fee_per_gas: 0,
+            max_priority_fee_per_gas: 0.into(),
+            max_fee_per_gas: 0.into(),
             max_fee_per_blob_gas: 0.into(),
             gas: 15_000_000,
             to: crate::Address::from_low_u64_be(1), // Normal tx
@@ -632,8 +632,8 @@ mod tests {
 
         let tx = crate::types::transaction::EIP4844Transaction {
             nonce: 3,
-            max_priority_fee_per_gas: 0,
-            max_fee_per_gas: 0,
+            max_priority_fee_per_gas: 0.into(),
+            max_fee_per_gas: 0.into(),
             max_fee_per_blob_gas: 0.into(),
             gas: 15_000_000,
             to: crate::Address::from_low_u64_be(1), // Normal tx
@@ -675,8 +675,8 @@ mod tests {
 
         let tx = crate::types::transaction::EIP4844Transaction {
             nonce: 3,
-            max_priority_fee_per_gas: 0,
-            max_fee_per_gas: 0,
+            max_priority_fee_per_gas: 0.into(),
+            max_fee_per_gas: 0.into(),
             max_fee_per_blob_gas: 0.into(),
             gas: 15_000_000,
             to: crate::Address::from_low_u64_be(1), // Normal tx
@@ -727,8 +727,8 @@ mod tests {
 
         let tx = crate::types::transaction::EIP4844Transaction {
             nonce: 3,
-            max_priority_fee_per_gas: 0,
-            max_fee_per_gas: 0,
+            max_priority_fee_per_gas: 0.into(),
+            max_fee_per_gas: 0.into(),
             max_fee_per_blob_gas: 0.into(),
             gas: 15_000_000,
             to: crate::Address::from_low_u64_be(1), // Normal tx
@@ -769,8 +769,8 @@ mod tests {
 
         let tx = crate::types::transaction::EIP4844Transaction {
             nonce: 3,
-            max_priority_fee_per_gas: 0,
-            max_fee_per_gas: 0,
+            max_priority_fee_per_gas: 0.into(),
+            max_fee_per_gas: 0.into(),
             max_fee_per_blob_gas: 0.into(),
             gas: 15_000_000,
             to: crate::Address::from_low_u64_be(1), // Normal tx
@@ -807,8 +807,8 @@ mod tests {
 
         let tx = crate::types::transaction::EIP4844Transaction {
             nonce: 3,
-            max_priority_fee_per_gas: 0,
-            max_fee_per_gas: 0,
+            max_priority_fee_per_gas: 0.into(),
+            max_fee_per_gas: 0.into(),
             max_fee_per_blob_gas: 0.into(),
             gas: 15_000_000,
             to: crate::Address::from_low_u64_be(1), // Normal tx

@@ -192,6 +192,13 @@ pub trait StoreEngineRollup: Debug + Send + Sync {
         prover_input: ProverInputData,
     ) -> Result<(), RollupStoreError>;
 
+    /// Whether an input for `batch_number` was stored by `prover_version`, without decoding it.
+    async fn contains_prover_input_by_batch_and_version(
+        &self,
+        batch_number: u64,
+        prover_version: &str,
+    ) -> Result<bool, RollupStoreError>;
+
     async fn get_prover_input_by_batch_and_version(
         &self,
         batch_number: u64,

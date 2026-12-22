@@ -178,7 +178,7 @@ pub async fn dispatch(request: &RpcRequest, node: &Node) -> Result<Value, RpcErr
                         history
                             .reward
                             .iter()
-                            .map(|block| block.iter().map(|r| hex_u64(*r)).collect::<Vec<_>>())
+                            .map(|block| block.iter().map(|r| hex_u256(*r)).collect::<Vec<_>>())
                             .collect::<Vec<_>>()
                     ),
                 );

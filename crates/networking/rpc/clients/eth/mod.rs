@@ -14,7 +14,7 @@ use crate::{
 use bytes::Bytes;
 use errors::{EthClientError, RpcRequestError};
 use ethrex_common::{
-    Address, H256, U256,
+    Address, H256, U256, U512,
     types::{
         AuthorizationTupleEntry, BlobsBundle, Block, GenericTransaction, TxKind,
         block_execution_witness::RpcExecutionWitness,
@@ -48,8 +48,8 @@ pub struct Overrides {
     pub nonce: Option<u64>,
     pub chain_id: Option<u64>,
     pub gas_limit: Option<u64>,
-    pub max_fee_per_gas: Option<u64>,
-    pub max_priority_fee_per_gas: Option<u64>,
+    pub max_fee_per_gas: Option<U256>,
+    pub max_priority_fee_per_gas: Option<U256>,
     pub access_list: Vec<(Address, Vec<H256>)>,
     pub fee_token: Option<Address>,
     pub gas_price_per_blob: Option<U256>,
@@ -136,7 +136,9 @@ pub fn estimate_gas_call_object(transaction: GenericTransaction) -> Result<Value
     // Send the one that gives a non-zero price. The server computes
     // min(tip + basefee, max_fee_per_gas), so a zero or missing cap means zero whatever
     // the tip is, and gas_price is the better choice then.
-    let has_fee_cap = transaction.max_fee_per_gas.is_some_and(|cap| cap != 0);
+    let has_fee_cap = transaction
+        .max_fee_per_gas
+        .is_some_and(|cap| !cap.is_zero());
     if let Value::Object(ref mut map) = data {
         if !has_fee_cap && !transaction.gas_price.is_zero() {
             map.insert(
@@ -386,7 +388,7 @@ impl EthClient {
             value: overrides.value.unwrap_or_default(),
             from: overrides.from.unwrap_or_default(),
             gas: overrides.gas_limit,
-            gas_price: U256::from(overrides.max_fee_per_gas.unwrap_or_default()),
+            gas_price: overrides.max_fee_per_gas.unwrap_or_default(),
             ..Default::default()
         };
         let mut tx_json = json!({
@@ -423,13 +425,22 @@ impl EthClient {
         self.send_request_parsed(request).await
     }
 
+    /// The node's gas price raised by `bump_percent`. An error if that does not fit in 256
+    /// bits.
     pub async fn get_gas_price_with_extra(
         &self,
         bump_percent: u64,
     ) -> Result<U256, EthClientError> {
         let gas_price = self.get_gas_price().await?;
 
-        Ok((gas_price * (100 + bump_percent)) / 100)
+        // In 512 bits, since the product can overflow 256 when the raised price does not.
+        let raised =
+            U512::from(gas_price) * (U512::from(100) + U512::from(bump_percent)) / U512::from(100);
+        U256::try_from(raised).map_err(|_| {
+            EthClientError::Custom(format!(
+                "gas price {gas_price} raised by {bump_percent}% overflows 256 bits"
+            ))
+        })
     }
 
     pub async fn get_nonce(
@@ -708,6 +719,61 @@ impl EthClient {
 }
 
 #[cfg(test)]
+mod gas_price_tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    use crate::test_utils::spawn_fixed_result_server;
+
+    /// The largest gas price that a 20% raise keeps within 256 bits.
+    fn highest_raisable_by_20_percent() -> U256 {
+        U256::try_from((U512::from(U256::MAX) * 5 + 4) / 6).unwrap()
+    }
+
+    async fn raised(gas_price: U256, bump_percent: u64) -> Result<U256, EthClientError> {
+        let url =
+            spawn_fixed_result_server(&[("eth_gasPrice", json!(format!("{gas_price:#x}")))]).await;
+        EthClient::new(url)
+            .unwrap()
+            .get_gas_price_with_extra(bump_percent)
+            .await
+    }
+
+    #[tokio::test]
+    async fn a_raised_gas_price_that_fits_in_256_bits_is_exact() {
+        let highest = highest_raisable_by_20_percent();
+        for (gas_price, bump_percent, expected) in [
+            (U256::from(1_000_000_000), 20, U256::from(1_200_000_000)),
+            // 1.2 wei, rounded down.
+            (U256::one(), 20, U256::one()),
+            // Multiplying these by 120 before dividing by 100 takes more than 256 bits.
+            (U256::one() << 255, 20, (U256::one() << 255) / 5 * 6 + 3),
+            (highest, 20, U256::MAX),
+            (U256::MAX, 0, U256::MAX),
+            // Nor does the percentage overflow.
+            (U256::from(100), u64::MAX, U256::from(u64::MAX) + 100),
+        ] {
+            assert_eq!(
+                raised(gas_price, bump_percent).await.unwrap(),
+                expected,
+                "{gas_price} + {bump_percent}%"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_raised_gas_price_above_256_bits_is_an_error() {
+        let highest = highest_raisable_by_20_percent();
+        for (gas_price, bump_percent) in [(highest + 1, 20), (U256::MAX, 20), (U256::MAX, 1)] {
+            let result = raised(gas_price, bump_percent).await;
+            assert!(
+                matches!(&result, Err(EthClientError::Custom(message)) if message.contains("overflows 256 bits")),
+                "{gas_price} + {bump_percent}%: {result:?}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
 mod estimate_gas_call_object_tests {
     //! The call object `eth_estimateGas` is asked about must carry the fees the
     //! transaction will actually pay.
@@ -724,8 +790,8 @@ mod estimate_gas_call_object_tests {
         GenericTransaction {
             to: TxKind::Create,
             from: Address::repeat_byte(0xaa),
-            max_fee_per_gas: Some(2_000_000_000),
-            max_priority_fee_per_gas: Some(1_000_000_000),
+            max_fee_per_gas: Some(U256::from(2_000_000_000u64)),
+            max_priority_fee_per_gas: Some(U256::from(1_000_000_000u64)),
             ..Default::default()
         }
     }
@@ -816,8 +882,8 @@ mod estimate_gas_call_object_tests {
             for tip in [None, Some(0), Some(1_000_000_000)] {
                 for gas_price in [U256::zero(), U256::from(7u64)] {
                     let data = estimate_gas_call_object(GenericTransaction {
-                        max_fee_per_gas: cap,
-                        max_priority_fee_per_gas: tip,
+                        max_fee_per_gas: cap.map(U256::from),
+                        max_priority_fee_per_gas: tip.map(U256::from),
                         gas_price,
                         ..eip1559_tx()
                     })
@@ -840,7 +906,7 @@ mod estimate_gas_call_object_tests {
     #[test]
     fn an_unusable_cap_yields_to_a_usable_gas_price() {
         let zero_cap = GenericTransaction {
-            max_fee_per_gas: Some(0),
+            max_fee_per_gas: Some(U256::zero()),
             gas_price: U256::from(7u64),
             ..eip1559_tx()
         };

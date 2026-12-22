@@ -167,16 +167,38 @@ pub mod u256 {
             Option::<String>::serialize(&value.map(|v| format!("{v:#x}")), serializer)
         }
 
+        /// Accepts a hex string and a JSON integer, and takes `null` and an empty string as
+        /// absent, as [`u64::hex_str_opt`](super::super::u64::hex_str_opt) does, so a field
+        /// can be widened without rejecting requests it used to take. A boolean, an array or
+        /// an object is an error, not an absent value.
         pub fn deserialize<'de, D>(d: D) -> Result<Option<U256>, D::Error>
         where
             D: Deserializer<'de>,
         {
-            let value = Option::<String>::deserialize(d)?;
-            match value {
-                Some(s) if !s.is_empty() => U256::from_str_radix(s.trim_start_matches("0x"), 16)
-                    .map_err(|_| D::Error::custom("Failed to deserialize U256 value"))
-                    .map(Some),
-                _ => Ok(None),
+            let invalid = || D::Error::custom("Failed to deserialize U256 value");
+            match Option::<serde_json::Value>::deserialize(d)? {
+                None | Some(serde_json::Value::Null) => Ok(None),
+                Some(serde_json::Value::String(s)) if s.is_empty() => Ok(None),
+                Some(serde_json::Value::String(s)) => {
+                    let digits = s.trim_start_matches("0x");
+                    if digits.is_empty() {
+                        return Err(invalid());
+                    }
+                    U256::from_str_radix(digits, 16)
+                        .map(Some)
+                        .map_err(|_| invalid())
+                }
+                // Integers above `u64::MAX` reach here as floats, which are not exact.
+                Some(serde_json::Value::Number(n)) => {
+                    n.as_u64().map(|n| Some(n.into())).ok_or_else(invalid)
+                }
+                Some(
+                    serde_json::Value::Bool(_)
+                    | serde_json::Value::Array(_)
+                    | serde_json::Value::Object(_),
+                ) => Err(D::Error::custom(
+                    "Expected a hex string or an integer for a U256 value",
+                )),
             }
         }
     }
