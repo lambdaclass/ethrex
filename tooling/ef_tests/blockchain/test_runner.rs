@@ -446,7 +446,7 @@ pub async fn run_ef_test(
                 return Ok(());
             }
         }
-        if witnesses_regenerable(test, &store, options.store_mode) {
+        if witnesses_regenerable(test, &store, options.store_mode)? {
             re_run_stateless(blockchain, test, test_key).await?;
         }
     };
@@ -544,23 +544,25 @@ async fn run(
     for (index, block_fixture) in test.blocks.iter().enumerate() {
         let expects_exception = block_fixture.expect_exception.is_some();
 
-        // A block that does not decode is rejected before import, and has no hash.
-        if let Err(error) = CoreBlock::decode(block_fixture.rlp.as_ref()) {
-            rejections.push(Rejection {
-                index,
-                hash: None,
-                error: error.to_string(),
-            });
-            if !expects_exception {
-                return Err(format!(
-                    "Block {index} unexpectedly failed to decode on test: {test_key}, with error {error:?}",
-                ));
+        // The block imported is the one `rlp` encodes; the decoded fields beside it are
+        // informational. A block that does not decode is rejected before import, and has
+        // no hash.
+        let block = match CoreBlock::decode(block_fixture.rlp.as_ref()) {
+            Ok(block) => block,
+            Err(error) => {
+                rejections.push(Rejection {
+                    index,
+                    hash: None,
+                    error: error.to_string(),
+                });
+                if !expects_exception {
+                    return Err(format!(
+                        "Block {index} unexpectedly failed to decode on test: {test_key}, with error {error:?}",
+                    ));
+                }
+                continue;
             }
-            continue;
-        }
-
-        // Won't panic because test has been validated
-        let block: CoreBlock = block_fixture.block().unwrap().clone().into();
+        };
         let hash = block.hash();
         let bal = if options.withhold_access_lists {
             if block_fixture
@@ -739,18 +741,24 @@ async fn assert_committed_below_head(test_key: &str, store: &Store, mode: StoreM
 /// [`StoreMode::FlatCommit`] may have committed past; the other modes keep every
 /// fixture state. A flat-commit fixture whose parent states are all still there (a
 /// single block on its genesis, say) runs the checks as in any mode.
-fn witnesses_regenerable(test: &TestUnit, store: &Store, mode: StoreMode) -> bool {
+///
+/// A block's parent is the one its `rlp` names, as for the import. A block the fixture
+/// expects to be rejected needs no witness and may not decode, so it is passed over; any
+/// other block that does not decode is an error, not a reason to skip the checks.
+fn witnesses_regenerable(test: &TestUnit, store: &Store, mode: StoreMode) -> Result<bool, String> {
     if mode != StoreMode::FlatCommit {
-        return true;
+        return Ok(true);
     }
-    test.blocks
-        .iter()
-        .filter(|block_fixture| block_fixture.expect_exception.is_none())
-        .filter_map(|block_fixture| block_fixture.block())
-        .all(|block| {
-            parent_state_available(store, block.block_header.parent_hash)
-                .expect("Failed to read a parent state")
-        })
+    for block_fixture in &test.blocks {
+        if block_fixture.expect_exception.is_some() {
+            continue;
+        }
+        let block = block_fixture.decoded_block()?;
+        if !parent_state_available(store, block.header.parent_hash)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Whether the store still holds the state of the block `parent_hash`.
@@ -926,7 +934,7 @@ async fn run_two_pass_parallel(
             return Ok(());
         }
 
-        let block: CoreBlock = block_fixture.block().unwrap().clone().into();
+        let block = block_fixture.decoded_block()?;
         let hash = block.hash();
 
         let tip_before = flat_state_cache_tip(&blockchain1, options);
@@ -954,7 +962,7 @@ async fn run_two_pass_parallel(
     let blockchain2 = fixture_blockchain(store2.clone(), options);
 
     for (index, (block_fixture, bal)) in test.blocks.iter().zip(bals.iter()).enumerate() {
-        let block: CoreBlock = block_fixture.block().unwrap().clone().into();
+        let block = block_fixture.decoded_block()?;
         let hash = block.hash();
 
         let tip_before = flat_state_cache_tip(&blockchain2, options);
@@ -1328,10 +1336,7 @@ pub async fn blocks_and_witness_for_test(
                     .to_string(),
             );
         }
-        let block_data = block_fixture
-            .block()
-            .ok_or_else(|| "block fixture has no decodable block (RLP-only test)".to_string())?;
-        let block: CoreBlock = block_data.clone().into();
+        let block = block_fixture.decoded_block()?;
         let hash = block.hash();
 
         blockchain
@@ -1532,26 +1537,25 @@ async fn re_run_stateless(
     test: &TestUnit,
     test_key: &str,
 ) -> Result<(), String> {
+    if test.blocks.iter().any(|t| t.expect_exception.is_some()) {
+        // The normal run() already verified this test fails correctly, a block that does
+        // not decode included, so its blocks are not decoded again here.
+        // The stateless prover proves valid block execution, not invalid block rejection.
+        return Ok(());
+    }
+
     let blocks = test
         .blocks
         .iter()
-        .map(|block_fixture| block_fixture.block().unwrap().clone().into())
-        .collect::<Vec<CoreBlock>>();
+        .map(|block_fixture| block_fixture.decoded_block())
+        .collect::<Result<Vec<CoreBlock>, String>>()?;
 
-    let test_should_fail = test.blocks.iter().any(|t| t.expect_exception.is_some());
-
-    let witness = blockchain.generate_witness_for_blocks(&blocks).await;
-    if test_should_fail {
-        // The normal run() already verified this test fails correctly.
-        // The stateless prover proves valid block execution, not invalid block rejection.
-        return Ok(());
-    } else if let Err(err) = witness {
-        return Err(format!(
-            "Failed to create witness for a test that should not fail: {err}"
-        ));
-    }
-    // At this point witness is guaranteed to be Ok
-    let execution_witness = witness.unwrap();
+    let execution_witness = blockchain
+        .generate_witness_for_blocks(&blocks)
+        .await
+        .map_err(|err| {
+            format!("Failed to create witness for a test that should not fail: {err}")
+        })?;
 
     // A generated witness has no spec wire bytes, so this cannot go through the
     // byte entrypoint; `ExecBackend` was also the only backend able to run an
@@ -1563,13 +1567,9 @@ async fn re_run_stateless(
     );
 
     if let Err(e) = execute_result {
-        if !test_should_fail {
-            return Err(format!(
-                "Expected test: {test_key} to succeed but failed with {e}"
-            ));
-        }
-    } else if test_should_fail {
-        return Err(format!("Expected test: {test_key} to fail but succeeded"));
+        return Err(format!(
+            "Expected test: {test_key} to succeed but failed with {e}"
+        ));
     }
     Ok(())
 }
@@ -1595,7 +1595,7 @@ async fn run_stateless_from_fixture(test: &TestUnit, test_key: &str) -> Result<(
             continue;
         };
 
-        let block: CoreBlock = block_data.clone().into();
+        let block = block_fixture.decoded_block()?;
         let block_number = block.header.number;
 
         // Absent bytes means "expected to succeed"; malformed bytes are a hard error.
@@ -1719,7 +1719,7 @@ async fn check_witness_generation_against_fixture(
         let expected: RpcExecutionWitness = serde_json::from_value(witness_json.clone())
             .map_err(|e| format!("executionWitness parse failed for {test_key}: {e}"))?;
 
-        let block: CoreBlock = block_data.clone().into();
+        let block = block_fixture.decoded_block()?;
         let block_number = block.header.number;
         // flat-commit may have committed past this block's parent (see
         // `witnesses_regenerable`); the other blocks are still checked.
@@ -1981,16 +1981,19 @@ mod tests {
         types::{DEFAULT_BUILDER_GAS_CEIL, ELASTICITY_MULTIPLIER, Genesis},
     };
 
-    async fn amsterdam_store() -> Store {
+    fn amsterdam_genesis() -> Genesis {
         let genesis_path = Path::new(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../../../fixtures/genesis/l1-bal.json"
         ));
-        let genesis = Genesis::try_from(genesis_path).expect("Failed to load genesis");
+        Genesis::try_from(genesis_path).expect("Failed to load genesis")
+    }
+
+    async fn amsterdam_store() -> Store {
         let mut store =
             Store::new("store.db", EngineType::InMemory).expect("Failed to build store");
         store
-            .add_initial_state(genesis)
+            .add_initial_state(amsterdam_genesis())
             .await
             .expect("Failed to add genesis");
         store
@@ -2140,6 +2143,216 @@ mod tests {
                 "parallel={parallel}: a block committing to a misordered list must be rejected"
             );
         }
+    }
+
+    /// `header` in a fixture's JSON header encoding.
+    fn fixture_header(header: &CoreBlockHeader) -> serde_json::Value {
+        let quantity = |value: u64| ethrex_common::U256::from(value);
+        serde_json::json!({
+            "bloom": header.logs_bloom,
+            "coinbase": header.coinbase,
+            "difficulty": header.difficulty,
+            "extraData": format!("0x{}", hex::encode(&header.extra_data)),
+            "gasLimit": quantity(header.gas_limit),
+            "gasUsed": quantity(header.gas_used),
+            "hash": header.hash(),
+            "mixHash": header.prev_randao,
+            "nonce": ethrex_common::H64::from_low_u64_be(header.nonce),
+            "number": quantity(header.number),
+            "parentHash": header.parent_hash,
+            "receiptTrie": header.receipts_root,
+            "stateRoot": header.state_root,
+            "timestamp": quantity(header.timestamp),
+            "transactionsTrie": header.transactions_root,
+            "uncleHash": header.ommers_hash,
+            "baseFeePerGas": header.base_fee_per_gas.map(quantity),
+            "withdrawalsRoot": header.withdrawals_root,
+            "blobGasUsed": header.blob_gas_used.map(quantity),
+            "excessBlobGas": header.excess_blob_gas.map(quantity),
+            "parentBeaconBlockRoot": header.parent_beacon_block_root,
+            "requestsHash": header.requests_hash,
+            "blockAccessListHash": header.block_access_list_hash,
+            "slotNumber": header.slot_number.map(quantity),
+        })
+    }
+
+    /// A fixture with `blocks` on the Amsterdam genesis, whose head is `last_block_hash`.
+    fn fixture(blocks: serde_json::Value, last_block_hash: H256) -> TestUnit {
+        let genesis = amsterdam_genesis();
+        let genesis_block = genesis.get_block();
+        serde_json::from_value(serde_json::json!({
+            "blocks": blocks,
+            "genesisBlockHeader": fixture_header(&genesis_block.header),
+            "genesisRLP": format!("0x{}", hex::encode(genesis_block.encode_to_vec())),
+            "lastblockhash": last_block_hash,
+            "network": "Amsterdam",
+            "pre": genesis.alloc,
+            "sealEngine": "NoProof",
+        }))
+        .expect("the fixture parses")
+    }
+
+    /// `block`, which has no transactions, as a fixture block whose JSON header names
+    /// `json_parent` as its parent whatever its RLP names.
+    fn fixture_block(block: &CoreBlock, json_parent: H256) -> serde_json::Value {
+        let mut header = fixture_header(&block.header);
+        header["parentHash"] = serde_json::json!(json_parent);
+        serde_json::json!({
+            "rlp": format!("0x{}", hex::encode(block.encode_to_vec())),
+            "blockHeader": header,
+            "transactions": [],
+            "withdrawals": [],
+        })
+    }
+
+    /// The block a fixture's `rlp` encodes is the one imported; the decoded fields beside
+    /// it are informational. Here the block's JSON lists a transaction that its RLP body
+    /// does not hold, so the fixture passes only if the runner imports the RLP block: the
+    /// JSON block's transactions do not match its header, and it is rejected.
+    #[tokio::test]
+    async fn the_runner_imports_the_block_its_rlp_encodes_not_its_json() {
+        let (block, _) = amsterdam_block().await;
+        assert!(block.body.transactions.is_empty());
+        let transaction = serde_json::json!({
+            "type": "0x00",
+            "nonce": "0x00",
+            "gasPrice": "0x0a",
+            "gasLimit": "0x5208",
+            "to": "0x00000000000000000000000000000000000000aa",
+            "value": "0x01",
+            "data": "0x",
+            "v": "0x1b",
+            "r": "0x01",
+            "s": "0x01",
+        });
+        let test = fixture(
+            serde_json::json!([{
+                "rlp": format!("0x{}", hex::encode(block.encode_to_vec())),
+                "blockHeader": fixture_header(&block.header),
+                "transactions": [transaction],
+                "withdrawals": [],
+            }]),
+            block.hash(),
+        );
+
+        let block_fixture = &test.blocks[0];
+        let json_block: CoreBlock = block_fixture
+            .block()
+            .expect("the block's JSON parses")
+            .clone()
+            .into();
+        assert_eq!(json_block.body.transactions.len(), 1);
+        assert_eq!(block_fixture.decoded_block(), Ok(block.clone()));
+        assert!(
+            import(&json_block, None, false).await.is_err(),
+            "the JSON block must be invalid, or this test cannot tell the two apart"
+        );
+
+        let options = RunOptions::default();
+        let store = amsterdam_store().await;
+        let blockchain = fixture_blockchain(store.clone(), &options);
+        let mut rejections = Vec::new();
+        let result = run(
+            "rlp_body",
+            &test,
+            &blockchain,
+            &store,
+            &options,
+            &mut rejections,
+        )
+        .await;
+        assert_eq!(result, Ok(()), "rejections: {rejections:?}");
+        assert!(rejections.is_empty(), "{rejections:?}");
+    }
+
+    /// The stateless re-run leaves a fixture that expects a block to be rejected to the
+    /// stateful run, before decoding any block: a block that is expected not to decode is
+    /// no error of the fixture.
+    #[tokio::test]
+    async fn the_stateless_rerun_skips_a_fixture_expecting_a_block_not_to_decode() {
+        let test = fixture(
+            serde_json::json!([{
+                "rlp": "0xdeadbeef",
+                "expectException": "BlockException.RLP_STRUCTURES_ENCODING",
+            }]),
+            H256::zero(),
+        );
+        assert!(test.blocks[0].decoded_block().is_err());
+
+        let blockchain =
+            Blockchain::for_test_harness_with_pool(amsterdam_store().await, merkle_pool());
+        assert_eq!(
+            re_run_stateless(blockchain, &test, "undecodable_block").await,
+            Ok(())
+        );
+    }
+
+    /// Whether a flat-commit run can regenerate its witnesses depends on the parents the
+    /// blocks' RLP names. Here the JSON names one the store does not have, and going by it
+    /// would skip the stateless re-run. A block expected to be rejected is passed over
+    /// without decoding it, while one expected to import that does not decode is an error.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_flat_commit_run_looks_up_the_parent_the_rlp_names_not_the_json() {
+        let (block, _) = amsterdam_block().await;
+        let mut test = fixture(
+            serde_json::json!([
+                fixture_block(&block, H256::repeat_byte(0xab)),
+                {
+                    "rlp": "0xdeadbeef",
+                    "expectException": "BlockException.RLP_STRUCTURES_ENCODING",
+                },
+            ]),
+            block.hash(),
+        );
+        let mode = StoreMode::FlatCommit;
+        let store = build_store_for_test_with_mode(&test, mode).await;
+
+        let json_header = &test.blocks[0].block().unwrap().block_header;
+        assert_eq!(
+            parent_state_available(&store, json_header.parent_hash),
+            Ok(false),
+            "the JSON parent must be unknown, or this test cannot tell the two apart"
+        );
+        assert_eq!(witnesses_regenerable(&test, &store, mode), Ok(true));
+
+        test.blocks[1].expect_exception = None;
+        assert!(witnesses_regenerable(&test, &store, mode).is_err());
+    }
+
+    /// A flat-commit run whose JSON names an unknown parent still re-runs its blocks
+    /// statelessly. Two blocks on the same parent show it: each of them imports, so the
+    /// stateful run passes, but one does not follow the other, so the re-run fails. A run
+    /// that skipped the re-run would pass both fixtures.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_flat_commit_run_reruns_statelessly_whatever_parent_the_json_names() {
+        let (block, _) = amsterdam_block().await;
+        let mut sibling = block.clone();
+        sibling.header.extra_data = Bytes::from_static(b"sibling");
+        // The clone also holds the hash cached for `block`.
+        sibling.header.hash = Default::default();
+        assert_ne!(sibling.hash(), block.hash());
+
+        let options = RunOptions {
+            store_mode: StoreMode::FlatCommit,
+            ..RunOptions::default()
+        };
+        let unknown_parent = H256::repeat_byte(0xab);
+        let run_blocks = async |blocks: &[&CoreBlock]| {
+            let json: Vec<_> = blocks
+                .iter()
+                .map(|block| fixture_block(block, unknown_parent))
+                .collect();
+            let head = blocks.last().unwrap().hash();
+            let test = fixture(serde_json::json!(json), head);
+            run_ef_test("unknown_parent", &test, true, &options, &mut Vec::new()).await
+        };
+
+        assert_eq!(run_blocks(&[&block]).await, Ok(()));
+        let error = run_blocks(&[&block, &sibling]).await.unwrap_err();
+        assert!(
+            error.starts_with("Expected test: unknown_parent to succeed but failed with"),
+            "the error must come from the stateless re-run, got: {error}"
+        );
     }
 
     /// A genesis with `n` accounts, each with code and a few storage slots, so the
