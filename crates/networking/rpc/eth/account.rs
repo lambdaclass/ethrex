@@ -694,9 +694,15 @@ impl TypedRpcHandler for GetTransactionCountRequest {
             self.address, self.block
         );
 
-        // Resolve the nonce for the requested block first. For the `Pending` tag
-        // this resolves to the latest block.
-        let target = resolve_state_root(context, &self.block).await?;
+        // Resolve the nonce for the requested block first. `Pending` counts from the latest
+        // block: the stored pending height can lag behind the head, and its state would give
+        // a nonce that a canonical transaction already used.
+        let is_pending = self.block == BlockTag::Pending;
+        let target = if is_pending {
+            ResolvedStateTarget::Latest(context.storage.try_get_latest_block_header()?)
+        } else {
+            resolve_state_root(context, &self.block).await?
+        };
         let Some(account) = context
             .storage
             .pinned_account_state(target.state_root(), self.address)?
@@ -705,14 +711,16 @@ impl TypedRpcHandler for GetTransactionCountRequest {
         };
         let account_nonce = account.map(|acc| acc.nonce).unwrap_or_default();
 
-        // For `Pending`, the mempool may advance the nonce past the on-chain
-        // value, but it must never report a value below it. Stale txs left in
-        // the pool can otherwise yield a pending nonce lower than `latest`.
-        let nonce = if self.block == BlockTag::Pending {
-            match context.blockchain.mempool.get_nonce(&self.address)? {
-                Some(mempool_nonce) => mempool_nonce.max(account_nonce),
-                None => account_nonce,
-            }
+        // For `Pending`, the mempool advances the nonce past the on-chain value
+        // by the sender's transactions with consecutive nonces from it. Stale
+        // txs below it and txs after a nonce gap do not count: a pending block
+        // could not include them.
+        let nonce = if is_pending {
+            context
+                .blockchain
+                .mempool
+                .get_nonce(&self.address, account_nonce)?
+                .unwrap_or(account_nonce)
         } else {
             account_nonce
         };
@@ -2358,6 +2366,104 @@ mod tests {
             .unwrap();
 
         assert_eq!(pending, json!("0x5a"));
+    }
+
+    /// A pending tx after a nonce gap cannot be in the pending block, so `pending` stops at
+    /// the gap, and moves past it once the gap is filled.
+    #[tokio::test]
+    async fn pending_nonce_stops_at_a_nonce_gap() {
+        let address = Address::from_low_u64_be(0xabcd);
+        let context = context_with_account_nonce(address, 0x59).await;
+        for (nonce, expected) in [
+            (0x5b, "0x59"),
+            (0x59, "0x5a"),
+            (0x5d, "0x5a"),
+            (0x5a, "0x5c"),
+        ] {
+            stale_mempool_tx(address, nonce, &context);
+            let pending = nonce_request(address, BlockTag::Pending)
+                .handle(context.clone())
+                .await
+                .unwrap();
+            assert_eq!(pending, json!(expected), "after adding nonce {nonce:#x}");
+        }
+    }
+
+    /// Makes canonical a block on top of `context`'s head whose state gives `address` the
+    /// nonce `nonce`.
+    async fn add_block_with_account_nonce(context: &RpcApiContext, address: Address, nonce: u64) {
+        use ethrex_common::types::{AccountInfo, AccountUpdate, Block, BlockBody};
+        use ethrex_storage::UpdateBatch;
+
+        let storage = &context.storage;
+        let parent = storage.get_latest_block_header();
+        let update = AccountUpdate {
+            address,
+            info: Some(AccountInfo {
+                nonce,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let state = storage
+            .apply_account_updates_batch(parent.hash(), &[update])
+            .unwrap()
+            .unwrap();
+        let header = BlockHeader {
+            parent_hash: parent.hash(),
+            number: parent.number + 1,
+            state_root: state.state_trie_hash,
+            timestamp: parent.timestamp + 12,
+            ..Default::default()
+        };
+        let block = Block::new(header, BlockBody::default());
+        let (number, hash) = (block.header.number, block.hash());
+        storage
+            .store_block_updates(UpdateBatch {
+                account_updates: state.state_updates,
+                storage_updates: state.storage_updates,
+                wiped_storages: state.wiped_storages,
+                receipts: vec![(hash, vec![])],
+                blocks: vec![block],
+                code_updates: state.code_updates,
+                commit_depth: Some(0),
+                wait_for_flush: true,
+            })
+            .unwrap();
+        storage
+            .forkchoice_update(vec![(number, hash)], number, hash, None, None)
+            .await
+            .unwrap();
+    }
+
+    /// A stored pending height that lags behind the head does not take `pending` back to that
+    /// block's nonce: it counts from the latest block, and still moves past it with the pool.
+    #[tokio::test]
+    async fn pending_nonce_counts_from_latest_behind_a_stale_pending_height() {
+        let address = Address::from_low_u64_be(0xabcd);
+        let context = context_with_account_nonce(address, 5).await;
+        add_block_with_account_nonce(&context, address, 7).await;
+        context
+            .storage
+            .update_pending_block_number(0)
+            .await
+            .unwrap();
+        let count = async |tag| {
+            nonce_request(address, tag)
+                .handle(context.clone())
+                .await
+                .unwrap()
+        };
+        assert_eq!(count(BlockTag::Earliest).await, json!("0x5"));
+        assert_eq!(count(BlockTag::Latest).await, json!("0x7"));
+        assert_eq!(count(BlockTag::Pending).await, json!("0x7"));
+
+        // 5 is already in the chain and 10 is after a gap.
+        for nonce in [5, 7, 8, 10] {
+            stale_mempool_tx(address, nonce, &context);
+        }
+        assert_eq!(count(BlockTag::Pending).await, json!("0x9"));
+        assert_eq!(count(BlockTag::Latest).await, json!("0x7"));
     }
 
     fn proof_params(keys: Value) -> Option<Vec<Box<RawValue>>> {
