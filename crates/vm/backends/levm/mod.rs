@@ -3367,6 +3367,7 @@ impl WarmedTx {
         }
         if self.coinbase_credit.is_zero() {
             if db.empty_account_rule != EmptyAccountRule::NoneLeft {
+                #[cfg_attr(not(feature = "rayon"), allow(unused_variables))]
                 let account = db.get_account_mut(coinbase)?;
                 #[cfg(feature = "rayon")]
                 if let Some(buf) = overlay_state.as_mut() {
