@@ -1939,6 +1939,9 @@ pub enum SyncError {
     PeerTableError(#[from] ActorError),
     #[error("Missing fullsync batch")]
     MissingFullsyncBatch,
+    /// A downloaded header or the chain above it claims a height no block can follow.
+    #[error("No block can follow block number {0}")]
+    BlockNumberOverflow(u64),
     #[error("Snap error: {0}")]
     Snap(#[from] crate::snap::SnapError),
     /// The state root produced by BAL replay differs from the block header's state root.
@@ -2035,6 +2038,7 @@ impl SyncError {
             | SyncError::JoinHandle(_)
             | SyncError::CorruptDB
             | SyncError::InvalidRangeReceived
+            | SyncError::BlockNumberOverflow(_)
             | SyncError::BlockNumber(_)
             | SyncError::NoBlocks
             | SyncError::NoBlockHeaders => true,

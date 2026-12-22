@@ -10,8 +10,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ethrex_blockchain::{BatchBlockProcessingFailure, Blockchain, error::ChainError};
 use ethrex_common::{
-    H256,
-    types::{Block, BlockHeader, block_access_list::BlockAccessList},
+    H256, InvalidBlockError,
+    types::{Block, BlockHeader, InvalidBlockHeaderError, block_access_list::BlockAccessList},
 };
 use ethrex_storage::{DB_COMMIT_THRESHOLD, Store};
 use tokio::sync::RwLock;
@@ -128,13 +128,120 @@ struct DownloadedBatch {
     /// Whether `blocks` reaches the newest downloaded header.
     final_batch: bool,
     invalid: Option<InvalidSuffix>,
+    /// The numbers of the headers the store holds for the batches after this one. Empty when
+    /// the headers were kept in memory.
+    later_batches: Range<u64>,
 }
 
-/// The rest of a batch from a block whose body proves it invalid.
+/// The rest of a run of the chain from a block that its header or its body proves invalid.
 struct InvalidSuffix {
-    body: InvalidCommittedBody,
-    /// The hashes of that block and of the batch's later blocks, which build on it.
+    /// Why that block is invalid.
+    error: SyncError,
+    /// The parent of that block.
+    parent_hash: H256,
+    /// The hashes of that block and of the later ones, which build on it, in chain order.
     hashes: Vec<H256>,
+}
+
+impl InvalidSuffix {
+    fn from_body(body: InvalidCommittedBody, hashes: Vec<H256>) -> Self {
+        Self {
+            parent_hash: body.header.parent_hash,
+            error: body.into(),
+            hashes,
+        }
+    }
+}
+
+/// The number of the block after block `number`.
+fn next_block_number(number: u64) -> Result<u64, SyncError> {
+    number
+        .checked_add(1)
+        .ok_or(SyncError::BlockNumberOverflow(number))
+}
+
+/// Where the numbers of `headers`, a run of the chain from newest to oldest, stop being
+/// consecutive: the position of the oldest header whose child does not have the next number,
+/// or `headers.len()` if that is the last one's parent. `child` and `parent` are the numbers
+/// of the first one's child and the last one's parent, if known.
+///
+/// Nothing a peer's headers are checked against speaks of their numbers. Such a child is
+/// invalid, whoever served it, and so is every block on top of it.
+fn number_gap(headers: &[BlockHeader], child: Option<u64>, parent: Option<u64>) -> Option<usize> {
+    let numbers = || headers.iter().map(|header| Some(header.number));
+    let children = std::iter::once(child).chain(numbers());
+    let parents = numbers().chain(std::iter::once(parent));
+    parents
+        .zip(children)
+        .enumerate()
+        .filter(|(_, numbers)| match numbers {
+            (Some(parent), Some(child)) => parent.checked_add(1) != Some(*child),
+            _ => false,
+        })
+        .map(|(position, _)| position)
+        .last()
+}
+
+/// The hashes of the stored headers of the blocks `numbers`, a run of the chain. The first
+/// one's parent SHALL be `parent_hash`, which becomes the last one's hash.
+///
+/// Fails if a header is missing or is not the child of the one before it, such as one that
+/// another sync left.
+async fn staged_hashes(
+    store: &Store,
+    numbers: Range<u64>,
+    parent_hash: &mut H256,
+) -> Result<Vec<H256>, SyncError> {
+    let count = numbers.end.saturating_sub(numbers.start);
+    let headers = store.read_fullsync_batch(numbers.start, count).await?;
+    headers
+        .into_iter()
+        .zip(numbers)
+        .map(|(header, number)| {
+            let header = header
+                .filter(|header| header.number == number && header.parent_hash == *parent_hash)
+                .ok_or(SyncError::MissingFullsyncBatch)?;
+            *parent_hash = header.hash();
+            Ok(*parent_hash)
+        })
+        .collect()
+}
+
+/// Splits `numbers` into runs of at most [`EXECUTE_BATCH_SIZE`].
+fn batches(numbers: Range<u64>) -> impl Iterator<Item = Range<u64>> {
+    let size = u64::try_from(*EXECUTE_BATCH_SIZE).unwrap_or(u64::MAX);
+    let end = numbers.end;
+    numbers
+        .step_by(*EXECUTE_BATCH_SIZE)
+        .map(move |start| start..start.saturating_add(size).min(end))
+}
+
+/// The blocks above block `parent_hash`, from a child whose number does not follow it up to the
+/// sync head: `above`, headers from newest to oldest, the stored headers of the blocks
+/// `staged`, `pending_blocks`, and `later`.
+async fn suffix_above_gap(
+    store: &Store,
+    parent_hash: H256,
+    above: &[BlockHeader],
+    staged: Range<u64>,
+    pending_blocks: Vec<Block>,
+    later: Option<InvalidSuffix>,
+) -> Result<InvalidSuffix, SyncError> {
+    let mut hashes: Vec<H256> = above.iter().rev().map(BlockHeader::hash).collect();
+    let mut previous = hashes.last().copied().unwrap_or(parent_hash);
+    for batch in batches(staged) {
+        hashes.extend(staged_hashes(store, batch, &mut previous).await?);
+    }
+    hashes.extend(pending_blocks.iter().map(Block::hash));
+    hashes.extend(later.into_iter().flat_map(|later| later.hashes));
+    Ok(InvalidSuffix {
+        error: ChainError::InvalidBlock(InvalidBlockError::InvalidHeader(
+            InvalidBlockHeaderError::BlockNumberNotOneGreater,
+        ))
+        .into(),
+        parent_hash,
+        hashes,
+    })
 }
 
 /// Downloads the bodies of `headers`, a run of the chain in ascending order.
@@ -143,16 +250,19 @@ struct InvalidSuffix {
 /// still are, even those the answering peer skipped: a block can only be reported invalid
 /// together with its latest valid ancestor, which takes executing every block before it.
 ///
+/// `invalid` holds the blocks after `headers` if their headers already prove them invalid.
+///
 /// `Ok(None)` when cancelled, or when no peer served some body after all retries.
 #[allow(clippy::indexing_slicing)]
 async fn download_batch(
     peers: &mut PeerHandler,
     mut headers: Vec<BlockHeader>,
+    mut invalid: Option<InvalidSuffix>,
     final_batch: bool,
+    later_batches: Range<u64>,
     cancel_token: &CancellationToken,
 ) -> Result<Option<DownloadedBatch>, SyncError> {
     let mut blocks = Vec::with_capacity(headers.len());
-    let mut invalid: Option<InvalidSuffix> = None;
     while !headers.is_empty() {
         let end = min(MAX_BLOCK_BODIES_TO_REQUEST, headers.len());
         let bodies = match request_bodies_with_retry(peers, &headers[..end], cancel_token).await? {
@@ -173,7 +283,7 @@ async fn download_batch(
                 if let Some(later) = invalid.take() {
                     hashes.extend(later.hashes);
                 }
-                invalid = Some(InvalidSuffix { body, hashes });
+                invalid = Some(InvalidSuffix::from_body(body, hashes));
                 valid_prefix
             }
             None => {
@@ -202,6 +312,7 @@ async fn download_batch(
         blocks,
         final_batch: final_batch && invalid.is_none(),
         invalid,
+        later_batches,
     }))
 }
 
@@ -1423,31 +1534,46 @@ pub(crate) async fn sync_cycle_full_with_target(
     // header-fetch abort below returns without executing `pending_blocks`, each retry runs
     // against a head that has moved further ahead, and the node trails the chain
     // indefinitely, never reporting synced and answering every newPayload with SYNCING.
-    if !pending_blocks.is_empty() && store.is_canonical_sync(sync_head)? {
-        let parent_has_state = match store.get_block_header_by_hash(sync_head)? {
-            Some(parent) => has_executable_block_state(&store, &parent)?,
-            None => false,
-        };
-        if parent_has_state {
-            info!(
-                "Executing {} pending blocks for full sync (gap fully covered by blocks from the consensus client, no peer download needed). First block hash: {:#?} Last block hash: {:#?}",
-                pending_blocks.len(),
-                pending_blocks.first().ok_or(SyncError::NoBlocks)?.hash(),
-                pending_blocks.last().ok_or(SyncError::NoBlocks)?.hash()
-            );
-            add_blocks_in_batch(
-                blockchain.clone(),
-                cancel_token.clone(),
-                pending_blocks,
-                true,
-                store.clone(),
-                peers,
-                &target,
+    if let Some(first_pending) = pending_blocks.first()
+        && store.is_canonical_sync(sync_head)?
+        && let Some(parent) = store.get_block_header_by_hash(sync_head)?
+        && has_executable_block_state(&store, &parent)?
+    {
+        // A batch whose first number is wrong does not extend the canonical chain, so it
+        // would be dropped as outdated. The block is invalid.
+        if next_block_number(parent.number)? != first_pending.header.number {
+            let suffix =
+                suffix_above_gap(&store, sync_head, &[], 0..0, pending_blocks, None).await?;
+            record_invalid_chain(
+                &store,
+                sync_head,
+                suffix.hashes,
+                0..0,
+                &[],
+                fcu_head_hash,
+                &cancel_token,
             )
             .await?;
-            store.clear_fullsync_headers().await?;
-            return Ok(());
+            return Err(suffix.error);
         }
+        info!(
+            "Executing {} pending blocks for full sync (gap fully covered by blocks from the consensus client, no peer download needed). First block hash: {:#?} Last block hash: {:#?}",
+            pending_blocks.len(),
+            pending_blocks.first().ok_or(SyncError::NoBlocks)?.hash(),
+            pending_blocks.last().ok_or(SyncError::NoBlocks)?.hash()
+        );
+        add_blocks_in_batch(
+            blockchain.clone(),
+            cancel_token.clone(),
+            pending_blocks,
+            true,
+            store.clone(),
+            peers,
+            &target,
+        )
+        .await?;
+        store.clear_fullsync_headers().await?;
+        return Ok(());
     }
 
     // The consensus-provided forkchoice head, captured before `sync_head` is rewound
@@ -1464,6 +1590,11 @@ pub(crate) async fn sync_cycle_full_with_target(
     let mut end_block_number = 0;
     let mut headers = vec![];
     let mut single_batch = true;
+    // The number of the oldest header in the store so far, the child of the next one.
+    let mut oldest_staged: Option<u64> = None;
+    // The blocks from one whose number does not follow its parent's up to the sync head. The
+    // cycle then syncs up to that parent, so the headers below have consecutive numbers.
+    let mut invalid_suffix: Option<InvalidSuffix> = None;
 
     let mut attempts = 0;
 
@@ -1571,6 +1702,50 @@ pub(crate) async fn sync_cycle_full_with_target(
         // Reset failure counter on success so it tracks consecutive failures
         attempts = 0;
 
+        // We can only resume execution from a block whose post-state is actually on disk.
+        // `is_canonical_sync` alone is insufficient: an FCU can canonicalize a head before
+        // its state is computed (`apply_fork_choice` gates only on the branch link block),
+        // so the canonical chain can extend past the executed-state head. Anchoring on such
+        // a canonical-but-stateless block makes execution fail forever with `state root
+        // missing`. A block is a valid resume point only if it is canonical AND stateful;
+        // canonical-but-stateless blocks are kept and re-executed to backfill their state.
+        let oldest_parent = block_headers.last().ok_or(SyncError::NoBlocks)?.parent_hash;
+        let resume_parent = match store.get_block_header_by_hash(oldest_parent)? {
+            Some(parent) if is_resume_point(&store, &parent)? => Some(parent),
+            _ => None,
+        };
+        let parent_is_resume_point = resume_parent.is_some();
+
+        let first_pending = pending_blocks.first().map(|block| block.header.number);
+        let child_number = oldest_staged.or(first_pending);
+        let resume_number = resume_parent.as_ref().map(|parent| parent.number);
+        if let Some(gap) = number_gap(&block_headers, child_number, resume_number) {
+            // Sync up to the parent of the invalid block, then record the ones above it.
+            let above: Vec<BlockHeader> = block_headers.drain(..gap).collect();
+            if block_headers.is_empty() {
+                block_headers.extend(resume_parent);
+            }
+            let parent_hash = block_headers.first().ok_or(SyncError::NoBlocks)?.hash();
+            let staged = match oldest_staged.take() {
+                Some(oldest) => oldest..next_block_number(end_block_number)?,
+                None => 0..0,
+            };
+            invalid_suffix = Some(
+                suffix_above_gap(
+                    &store,
+                    parent_hash,
+                    &above,
+                    staged,
+                    std::mem::take(&mut pending_blocks),
+                    invalid_suffix.take(),
+                )
+                .await?,
+            );
+            store.clear_fullsync_headers().await?;
+            end_block_number = 0;
+            single_batch = true;
+        }
+
         let first_header = block_headers.first().ok_or(SyncError::NoBlocks)?;
         let last_header = block_headers.last().ok_or(SyncError::NoBlocks)?;
 
@@ -1615,17 +1790,7 @@ pub(crate) async fn sync_cycle_full_with_target(
         let batch_newest_number = first_header.number;
 
         sync_head = last_header.parent_hash;
-        // We can only resume execution from a block whose post-state is actually on disk.
-        // `is_canonical_sync` alone is insufficient: an FCU can canonicalize a head before
-        // its state is computed (`apply_fork_choice` gates only on the branch link block),
-        // so the canonical chain can extend past the executed-state head. Anchoring on such
-        // a canonical-but-stateless block makes execution fail forever with `state root
-        // missing`. A block is a valid resume point only if it is canonical AND stateful;
-        // canonical-but-stateless blocks are kept and re-executed to backfill their state.
-        let parent_is_resume_point = match store.get_block_header_by_hash(sync_head)? {
-            Some(parent) => is_resume_point(&store, &parent)?,
-            None => false,
-        };
+        let batch_oldest_number = last_header.number;
         // The batch may itself straddle our executed/state head — the walk has reached down
         // into the region we have state for. Checking only `parent_is_resume_point` (the parent
         // of the batch's OLDEST header) misses this: when our stateful head sits in the MIDDLE of
@@ -1678,6 +1843,12 @@ pub(crate) async fn sync_cycle_full_with_target(
                 Some(parent) => has_executable_block_state(&store, &parent)?,
                 None => false,
             };
+            if !resume_parent_has_state && let Some(suffix) = invalid_suffix {
+                // The sync head is invalid, so it is no reason to rebuild the state. Which block
+                // is its latest valid ancestor stays unknown.
+                store.clear_fullsync_headers().await?;
+                return Err(suffix.error);
+            }
             if !resume_parent_has_state {
                 // Verify OUTSIDE `fcu_lock` that the current sync target is still `fcu_head_hash`
                 // or positively extends it (so advancing consensus slots during a long reverse
@@ -1871,6 +2042,7 @@ pub(crate) async fn sync_cycle_full_with_target(
             break;
         }
         store.add_fullsync_batch(block_headers).await?;
+        oldest_staged = Some(batch_oldest_number);
         single_batch = false;
     }
     // Last chance before paying for body downloads and execution: the head having
@@ -1895,7 +2067,7 @@ pub(crate) async fn sync_cycle_full_with_target(
         store.clear_fullsync_headers().await?;
         return Ok(());
     }
-    end_block_number += 1;
+    end_block_number = next_block_number(end_block_number)?;
     start_block_number = start_block_number.max(1);
 
     // Pipeline: download block bodies in a background task while the main loop executes.
@@ -1923,25 +2095,31 @@ pub(crate) async fn sync_cycle_full_with_target(
     let download_task = tokio::spawn(async move {
         // If single_batch, we already have headers in memory — send them as the one and only batch.
         if single_batch {
-            if let Some(batch) = download_batch(&mut download_peers, headers, true, &task_cancel)
-                .await
-                .transpose()
-            {
+            let batch = download_batch(
+                &mut download_peers,
+                headers,
+                invalid_suffix,
+                true,
+                0..0,
+                &task_cancel,
+            )
+            .await;
+            if let Some(batch) = batch.transpose() {
                 let _ = body_tx.send(batch).await;
             }
             return;
         }
 
         // Multi-batch path: iterate through all batches, download bodies, and send them.
-        for start in (start_block_number..end_block_number).step_by(*EXECUTE_BATCH_SIZE) {
+        for batch in batches(start_block_number..end_block_number) {
             if task_cancel.is_cancelled() {
                 return;
             }
-            let batch_size = EXECUTE_BATCH_SIZE.min((end_block_number - start) as usize);
-            let final_batch = end_block_number == start + batch_size as u64;
+            let later_batches = batch.end..end_block_number;
+            let final_batch = later_batches.is_empty();
 
             let batch_headers = match download_store
-                .read_fullsync_batch(start, batch_size as u64)
+                .read_fullsync_batch(batch.start, batch.end - batch.start)
                 .await
             {
                 Ok(h) => h,
@@ -1965,7 +2143,9 @@ pub(crate) async fn sync_cycle_full_with_target(
             let batch = match download_batch(
                 &mut download_peers,
                 batch_headers,
+                invalid_suffix.take_if(|_| final_batch),
                 final_batch,
+                later_batches,
                 &task_cancel,
             )
             .await
@@ -2014,15 +2194,18 @@ pub(crate) async fn sync_cycle_full_with_target(
             blocks,
             final_batch,
             invalid,
+            later_batches,
         } = result?;
+        if blocks.is_empty() && invalid.is_none() {
+            continue;
+        }
         let (invalid, invalid_hashes) = match invalid {
-            Some(InvalidSuffix { body, hashes }) => (Some(body), hashes),
+            Some(InvalidSuffix {
+                error,
+                parent_hash,
+                hashes,
+            }) => (Some((parent_hash, error)), hashes),
             None => (None, vec![]),
-        };
-        let blocks_end = match (blocks.last(), &invalid) {
-            (Some(last), _) => last.header.number + 1,
-            (None, Some(invalid)) => invalid.header.number,
-            (None, None) => continue,
         };
 
         // The latest valid ancestor of a block of the batch proven invalid, and the error.
@@ -2057,18 +2240,17 @@ pub(crate) async fn sync_cycle_full_with_target(
                 },
             }
         }
-        // The parent of a block with an invalid body is its latest valid ancestor only once
-        // executed. Execution can have stopped short of it, when a forkchoice update superseded
-        // this cycle: a later cycle then reports the block.
+        // The parent of a block that its header or body proves invalid is its latest valid
+        // ancestor only once executed. Execution can have stopped short of it, when a
+        // forkchoice update superseded this cycle: a later cycle then reports the block.
         if verdict.is_none()
-            && let Some(invalid) = invalid
-            && sync_head_executed_verified(&store, invalid.header.parent_hash)?
+            && let Some((parent_hash, error)) = invalid
+            && sync_head_executed_verified(&store, parent_hash)?
         {
-            warn!("Full sync found an invalid block: {invalid}");
-            verdict = Some((invalid.header.parent_hash, invalid.into()));
+            warn!("Full sync found an invalid block on top of {parent_hash:#x}: {error}");
+            verdict = Some((parent_hash, error));
         }
         if let Some((last_valid_hash, error)) = verdict {
-            let later_batches = blocks_end + invalid_hashes.len() as u64..end_block_number;
             record_invalid_chain(
                 &store,
                 last_valid_hash,

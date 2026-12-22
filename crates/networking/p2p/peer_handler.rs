@@ -1452,6 +1452,9 @@ impl PeerHandler {
 
 /// Validates the block headers received from a peer by checking that the parent hash of each header
 /// matches the hash of the previous one, i.e. the headers are chained
+///
+/// Their numbers are not checked: a wrong one makes the block invalid, not the peer that serves
+/// it, and whoever needs consecutive numbers has to tell the two apart.
 #[allow(clippy::indexing_slicing)]
 fn are_block_headers_chained(block_headers: &[BlockHeader], order: &BlockRequestOrder) -> bool {
     block_headers.windows(2).all(|headers| match order {

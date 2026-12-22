@@ -1,6 +1,7 @@
-//! Full sync of a chain with a block whose header commits to a transaction that does not
-//! decode. The block is invalid, and so is every block on top of it: the cycle SHALL record
-//! that up to the sync head, with the block's parent as latest valid ancestor, and end at once.
+//! Full sync of a chain with a block that its body or its header proves invalid: the header
+//! commits to a transaction that does not decode, or its number does not follow its parent's.
+//! Every block on top of it is invalid too: the cycle SHALL record that up to the sync head,
+//! with the block's parent as latest valid ancestor, and end at once.
 
 use super::*;
 use crate::{
@@ -85,6 +86,11 @@ impl Chain {
     /// Appends a block that decodes but fails validation.
     fn push_failing(&mut self) -> H256 {
         self.push_with(&[], |header| header.receipts_root = H256::repeat_byte(0xba))
+    }
+
+    /// Appends a block that is valid but for its number.
+    fn push_numbered(&mut self, number: u64) -> H256 {
+        self.push_with(&[], |header| header.number = number)
     }
 
     /// Moves the last `count` blocks from what the peer serves to the blocks received from the
@@ -270,6 +276,179 @@ async fn an_undecodable_block_invalidates_the_batches_after_its_own() {
             .await;
         for hash in valid {
             assert_eq!(chain.latest_valid_ancestor(*hash).await, None);
+        }
+    }
+}
+
+/// A header's hash says nothing about its number. A block whose number does not follow its
+/// parent's is invalid, and SHALL be recorded with the blocks after it whatever numbers those
+/// have, without asking for their bodies.
+#[tokio::test]
+async fn blocks_from_a_number_gap_on_are_invalid_and_blocks_before_it_execute() {
+    for number in [0, 1, 2, 4, 1000, u64::MAX - 2, u64::MAX - 1, u64::MAX] {
+        for received in [0, 1, 2] {
+            let mut chain = Chain::new().await;
+            let valid = [chain.push(&[]), chain.push(&[])];
+            let mut invalid = vec![chain.push_numbered(number)];
+            if number < u64::MAX - 1 {
+                invalid.extend([chain.push(&[]), chain.push(&unknown_type())]);
+            }
+            let head = invalid[invalid.len() - 1];
+            chain.receive_last(received.min(invalid.len()));
+            let mut peers = handler(&chain.store);
+            let answers = chain.connect(&peers, 1, &[]).await;
+            let result = chain.sync(&mut peers, head).await;
+            chain.assert_recorded(result, valid[1], &invalid).await;
+            assert_eq!(answers.get(), [[1, 2]], "number {number}");
+            assert_eq!(chain.store.get_latest_block_number().unwrap(), 2);
+        }
+    }
+}
+
+/// The same holds for the first block after the local head, which leaves nothing to execute,
+/// whether peers or the consensus client sent it.
+#[tokio::test]
+async fn a_number_gap_right_after_the_local_head_invalidates_the_chain() {
+    for number in [0, 2, 7, u64::MAX - 1] {
+        for received in [0, 1, 2] {
+            let mut chain = Chain::new().await;
+            let invalid = [chain.push_numbered(number), chain.push(&[])];
+            chain.receive_last(received);
+            let mut peers = handler(&chain.store);
+            let answers = chain.connect(&peers, 1, &[]).await;
+            let result = chain.sync(&mut peers, invalid[1]).await;
+            chain
+                .assert_recorded(result, chain.genesis.hash(), &invalid)
+                .await;
+            assert!(answers.get().is_empty(), "number {number}");
+        }
+    }
+}
+
+/// An undecodable block below a number gap is the first invalid one. The blocks above the gap
+/// SHALL be recorded with it, and those another sync left in the store SHALL NOT, whatever
+/// their numbers.
+#[tokio::test]
+async fn an_undecodable_block_below_a_number_gap_invalidates_the_blocks_above_it() {
+    let mut other = Chain::new().await;
+    for number in 0..9 {
+        other.push_with(&[], |header| header.extra_data = vec![number].into());
+    }
+
+    let mut chain = Chain::new().await;
+    let staged = other.headers.clone();
+    chain.store.add_fullsync_batch(staged).await.unwrap();
+    let valid = chain.push(&[]);
+    let invalid = [
+        chain.push(&unknown_type()),
+        chain.push(&[]),
+        chain.push_numbered(8),
+        chain.push(&[]),
+    ];
+    let mut peers = handler(&chain.store);
+    chain.connect(&peers, 1, &[]).await;
+    let result = chain.sync(&mut peers, invalid[3]).await;
+    chain.assert_recorded(result, valid, &invalid).await;
+    for header in &other.headers {
+        assert_eq!(chain.latest_valid_ancestor(header.hash()).await, None);
+    }
+}
+
+/// Headers past one batch are stored by number, so blocks above a gap can claim the numbers of
+/// blocks below it. Wherever the gap is in the answers of the peer, 1024 headers each, no block
+/// SHALL be left out.
+#[tokio::test]
+async fn a_number_gap_in_a_chain_of_many_batches_invalidates_every_block_above_it() {
+    for (first_invalid, number) in [
+        (1, 900),
+        (53, 52),
+        (53, 54),
+        (1077, 1000),
+        (1500, 3000),
+        (2100, 1),
+    ] {
+        let mut chain = Chain::new().await;
+        let mut hashes = vec![chain.genesis.hash()];
+        for position in 1..=2100 {
+            hashes.push(if position == first_invalid {
+                chain.push_numbered(number)
+            } else {
+                chain.push(&[])
+            });
+        }
+        let (valid, invalid) = hashes.split_at(first_invalid);
+        let mut peers = handler(&chain.store);
+        chain.connect(&peers, 1, &[]).await;
+        let result = chain.sync(&mut peers, hashes[2100]).await;
+        chain
+            .assert_recorded(result, valid[valid.len() - 1], invalid)
+            .await;
+        for hash in valid {
+            assert_eq!(chain.latest_valid_ancestor(*hash).await, None);
+        }
+        let head = chain.store.get_latest_block_number().unwrap();
+        assert_eq!(head, first_invalid as u64 - 1);
+    }
+}
+
+#[test]
+fn number_gaps_are_found_without_overflowing() {
+    let headers = |numbers: &[u64]| -> Vec<BlockHeader> {
+        let header = |number: &u64| BlockHeader {
+            number: *number,
+            ..Default::default()
+        };
+        numbers.iter().map(header).collect()
+    };
+    const MAX: u64 = u64::MAX;
+    for (numbers, child, parent, gap) in [
+        (&[3, 2, 1][..], None, None, None),
+        (&[3, 2, 1], Some(4), Some(0), None),
+        (&[3, 2, 1], Some(5), Some(0), Some(0)),
+        (&[3, 2, 1], Some(4), Some(1), Some(3)),
+        (&[3, 1, 0], Some(4), None, Some(1)),
+        // The oldest of two.
+        (&[5, 3, 2, 0], Some(9), None, Some(3)),
+        (&[MAX, MAX - 1], None, Some(MAX - 2), None),
+        // No number follows the largest one, not even zero.
+        (&[MAX], Some(0), None, Some(0)),
+        (&[0, MAX], None, None, Some(1)),
+        (&[0], None, Some(MAX), Some(1)),
+    ] {
+        assert_eq!(
+            number_gap(&headers(numbers), child, parent),
+            gap,
+            "{numbers:?} between {child:?} and {parent:?}"
+        );
+    }
+}
+
+#[test]
+fn a_block_number_no_block_can_follow_is_a_recoverable_error() {
+    assert!(matches!(next_block_number(7), Ok(8)));
+    assert!(matches!(next_block_number(u64::MAX - 1), Ok(u64::MAX)));
+    let error = next_block_number(u64::MAX).expect_err("the largest number");
+    assert!(
+        matches!(error, SyncError::BlockNumberOverflow(u64::MAX)),
+        "{error:?}"
+    );
+    // The number came from a peer: it SHALL NOT end the process.
+    assert!(error.is_recoverable());
+}
+
+#[test]
+fn batches_cover_their_range_once_up_to_the_largest_number() {
+    let size = *EXECUTE_BATCH_SIZE as u64;
+    for start in [0, 1, u64::MAX - 2 * size - 1] {
+        for len in [0, 1, size - 1, size, size + 1, 2 * size + 1] {
+            let runs: Vec<Range<u64>> = batches(start..start + len).collect();
+            let mut next = start;
+            for run in &runs {
+                assert_eq!(run.start, next);
+                assert!(!run.is_empty() && run.end - run.start <= size);
+                next = run.end;
+            }
+            assert_eq!(next, start + len, "{runs:?}");
         }
     }
 }
