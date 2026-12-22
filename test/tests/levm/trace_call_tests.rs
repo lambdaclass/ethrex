@@ -979,3 +979,81 @@ fn trace_call_calls_amsterdam_subframe_omits_eip8037_fields() {
         );
     }
 }
+
+/// `CREATE(value=1, offset=0, size=0); POP; STOP` run by `CONTRACT`, whose balance is
+/// zero, so the CREATE fails its balance check before any init code runs.
+fn create_without_balance_bytecode() -> Vec<u8> {
+    vec![
+        0x60, 0x00, // PUSH1 0  size
+        0x60, 0x00, // PUSH1 0  offset
+        0x60, 0x01, // PUSH1 1  value
+        0xf0, // CREATE
+        0x50, // POP
+        0x00, // STOP
+    ]
+}
+
+/// Before Amsterdam a CREATE that fails its balance check is reported as a sub-frame
+/// with zero gas used and the insufficient balance error.
+#[test]
+fn trace_call_calls_pre_amsterdam_reports_create_failing_balance_check() {
+    let mut db = db_with_contract(create_without_balance_bytecode());
+    let header = default_header();
+    let tx = call_tx();
+
+    let trace = LEVM::trace_call_calls(
+        &mut db,
+        &header,
+        &tx,
+        false,
+        false,
+        0,
+        VMType::L1,
+        &NativeCrypto,
+    )
+    .expect("trace_call_calls should succeed");
+
+    let top = &trace[0];
+    assert!(
+        top.error.is_none(),
+        "top call must succeed: {:?}",
+        top.error
+    );
+    assert_eq!(top.calls.len(), 1, "the failed CREATE is reported");
+    let create = &top.calls[0];
+    assert_eq!(create.gas_used, 0);
+    assert_eq!(
+        create.error.as_deref(),
+        Some("insufficient balance for transfer")
+    );
+}
+
+/// Since Amsterdam (EIP-8037) the CREATE opcode makes the balance check itself, so a
+/// CREATE that fails it is not reported as a frame.
+#[test]
+fn trace_call_calls_amsterdam_omits_create_failing_balance_check() {
+    let mut db = amsterdam_db_for_gas_breakdown(create_without_balance_bytecode(), &[]);
+    let header = amsterdam_header();
+    let tx = call_tx();
+
+    let trace = LEVM::trace_call_calls(
+        &mut db,
+        &header,
+        &tx,
+        false,
+        false,
+        0,
+        VMType::L1,
+        &NativeCrypto,
+    )
+    .expect("trace_call_calls should succeed");
+
+    assert_eq!(trace.len(), 1, "only the top frame is returned");
+    let top = &trace[0];
+    assert!(
+        top.error.is_none(),
+        "top call must succeed: {:?}",
+        top.error
+    );
+    assert!(top.calls.is_empty(), "the failed CREATE reports no frame");
+}
