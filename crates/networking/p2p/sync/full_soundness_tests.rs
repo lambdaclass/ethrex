@@ -1052,7 +1052,7 @@ async fn full_sync_download_hint_cannot_replace_canonical_head() {
     .await
     .expect("publish_synced_batch on hint");
 
-    assert_eq!(outcome, BatchPublishOutcome::Stale);
+    assert_eq!(outcome, BatchPublishOutcome::Unpublished);
     assert_eq!(
         store.get_latest_canonical_block_hash().await.unwrap(),
         Some(a1_hash),

@@ -8,10 +8,16 @@ use crate::{
     peer_table::PeerTableServerProtocol as _,
     scripted_peer::{connect, decodable, encoded_body, handler, transactions_root, undecodable},
 };
+use ethrex_blockchain::payload::{BuildPayloadArgs, create_payload};
 use ethrex_common::{
+    Address,
     constants::{DEFAULT_OMMERS_HASH, EMPTY_TRIE_HASH, EMPTY_WITHDRAWALS_HASH},
-    types::{BlockBody, ChainConfig, ELASTICITY_MULTIPLIER, Genesis, calculate_base_fee_per_gas},
+    types::{
+        BlockBody, ChainConfig, ELASTICITY_MULTIPLIER, Genesis, Withdrawal,
+        calculate_base_fee_per_gas,
+    },
 };
+use ethrex_rlp::{decode::RLPDecode as _, encode::RLPEncode as _};
 use ethrex_storage::EngineType;
 use std::{collections::HashMap, sync::Mutex};
 
@@ -81,6 +87,54 @@ impl Chain {
         self.headers.push(header);
         self.bodies.insert(hash, encoded_body(transactions));
         hash
+    }
+
+    /// Appends `count` valid blocks, each with a withdrawal, so that no two have the same state.
+    /// There SHALL be no other blocks yet.
+    async fn push_withdrawals(&mut self, count: usize) {
+        let builder = Blockchain::default_with_store(Chain::new().await.store);
+        let mut parent = self.genesis.clone();
+        for index in 1..=count as u64 {
+            let args = BuildPayloadArgs {
+                parent: parent.hash(),
+                timestamp: parent.timestamp + 12,
+                fee_recipient: Default::default(),
+                random: H256::zero(),
+                withdrawals: Some(vec![Withdrawal {
+                    index,
+                    validator_index: 0,
+                    address: Address::from_low_u64_be(0x1000 + index),
+                    amount: 1,
+                }]),
+                beacon_root: None,
+                slot_number: None,
+                version: 2,
+                elasticity_multiplier: ELASTICITY_MULTIPLIER,
+                gas_ceil: parent.gas_limit,
+            };
+            let payload = create_payload(&args, builder.store(), Default::default()).unwrap();
+            let block = builder.build_payload(payload).unwrap().payload;
+            builder.add_block(block.clone()).expect("a valid block");
+            self.bodies.insert(block.hash(), block.body.encode_to_vec());
+            self.headers.push(block.header.clone());
+            parent = block.header;
+        }
+    }
+
+    /// The block of `header`, one [`Self::push_withdrawals`] appended.
+    fn block(&self, header: &BlockHeader) -> Block {
+        let body = BlockBody::decode(&self.bodies[&header.hash()]).unwrap();
+        Block::new(header.clone(), body)
+    }
+
+    /// Checks that exactly the first `count` blocks are canonical.
+    fn assert_canonical(&self, count: usize) {
+        assert_eq!(self.store.get_latest_block_number().unwrap(), count as u64);
+        for (position, header) in self.headers.iter().enumerate() {
+            let canonical = self.store.get_canonical_block_hash_sync(header.number);
+            let expected = (position < count).then(|| header.hash());
+            assert_eq!(canonical.unwrap(), expected, "block {}", header.number);
+        }
     }
 
     /// Appends a block that decodes but fails validation.
@@ -558,23 +612,129 @@ async fn a_download_hint_records_an_undecodable_block() {
     assert_eq!(chain.store.get_latest_block_number().unwrap(), 0);
 }
 
-/// Such a sync stops after a bounded number of blocks. If that is before the undecodable
-/// block's parent, the parent may be invalid itself, so nothing SHALL be recorded.
+/// Such a sync executes the blocks before the undecodable one however many chunks they take,
+/// each on the state of the ones before it, none of which is canonical.
 #[tokio::test]
-async fn nothing_is_recorded_when_execution_stops_before_the_undecodable_block() {
-    let mut chain = Chain::new().await;
-    for _ in 0..DB_COMMIT_THRESHOLD + 1 {
-        chain.push(&[]);
+async fn a_download_hint_records_an_undecodable_block_many_chunks_ahead() {
+    for count in [DB_COMMIT_THRESHOLD + 1, MAX_UNPUBLISHED_BLOCKS] {
+        let mut chain = Chain::new().await;
+        chain.push_withdrawals(count).await;
+        let valid = chain.headers.clone();
+        let invalid = [chain.push(&unknown_type()), chain.push(&[])];
+        let mut peers = handler(&chain.store);
+        chain.connect(&peers, 1, &[]).await;
+        let hint = chain.hint(invalid[1]);
+        let result = chain.sync_to_target(&mut peers, hint).await;
+        chain
+            .assert_recorded(result, valid[count - 1].hash(), &invalid)
+            .await;
+        chain.assert_canonical(0);
+        for header in &valid {
+            assert_eq!(chain.latest_valid_ancestor(header.hash()).await, None);
+        }
     }
+}
+
+/// The state of those blocks stays in memory, so such a sync stops at a bound. If that is
+/// before the undecodable block's parent, the parent may be invalid itself, so nothing SHALL be
+/// recorded. A forkchoice update lifts the bound.
+#[tokio::test]
+async fn nothing_is_recorded_when_a_download_hint_stops_before_the_undecodable_block() {
+    let mut chain = Chain::new().await;
+    chain.push_withdrawals(MAX_UNPUBLISHED_BLOCKS + 1).await;
+    let valid = chain.headers.clone();
     let undecodable = chain.push(&unknown_type());
     let mut peers = handler(&chain.store);
     chain.connect(&peers, 1, &[]).await;
+    for _ in 0..2 {
+        let hint = chain.hint(undecodable);
+        chain
+            .sync_to_target(&mut peers, hint)
+            .await
+            .expect("the sync stops early");
+        chain.assert_canonical(0);
+        for header in &chain.headers {
+            assert_eq!(chain.latest_valid_ancestor(header.hash()).await, None);
+        }
+    }
+
+    let result = chain.sync(&mut peers, undecodable).await;
+    let last_valid = valid[MAX_UNPUBLISHED_BLOCKS].hash();
     chain
-        .sync_to_target(&mut peers, chain.hint(undecodable))
+        .assert_recorded(result, last_valid, &[undecodable])
+        .await;
+    chain.assert_canonical(valid.len());
+}
+
+/// The blocks a download hint executed SHALL be ready for the forkchoice update that chooses
+/// them, which makes every one of them canonical.
+#[tokio::test]
+async fn a_forkchoice_update_applies_on_the_blocks_of_a_download_hint() {
+    use ethrex_blockchain::fork_choice::apply_fork_choice;
+
+    let mut chain = Chain::new().await;
+    let count = DB_COMMIT_THRESHOLD + 2;
+    chain.push_withdrawals(count).await;
+    let head = chain.headers[count - 1].hash();
+    let mut peers = handler(&chain.store);
+    chain.connect(&peers, 1, &[]).await;
+    let hint = chain.hint(head);
+    chain
+        .sync_to_target(&mut peers, hint)
         .await
-        .expect("the sync stops early");
-    for header in &chain.headers {
-        assert_eq!(chain.latest_valid_ancestor(header.hash()).await, None);
+        .expect("the chain is valid");
+    chain.assert_canonical(0);
+
+    apply_fork_choice(&chain.store, head, H256::zero(), H256::zero(), None)
+        .await
+        .expect("the head was executed");
+    chain.assert_canonical(count);
+}
+
+/// A forkchoice update can take over the target of a running sync. The blocks executed before
+/// it did SHALL become canonical with the next ones, or the canonical chain would miss them.
+#[tokio::test]
+async fn a_forkchoice_update_publishes_the_blocks_executed_before_it() {
+    let mut chain = Chain::new().await;
+    let count = DB_COMMIT_THRESHOLD + 2;
+    chain.push_withdrawals(count + 3).await;
+    let blocks: Vec<Block> = chain.headers.iter().map(|h| chain.block(h)).collect();
+    let (before, after) = blocks.split_at(count);
+    let head = chain.headers[count + 2].hash();
+    let epoch = chain.store.fcu_epoch();
+    let state = |rev, is_explicit_fcu| crate::sync_manager::SyncTargetState {
+        rev,
+        epoch,
+        head,
+        is_explicit_fcu,
+    };
+    let shared = Arc::new(arc_swap::ArcSwap::from_pointee(state(1, false)));
+    let target = SyncTargetGuard::with_shared_target(epoch, 1, head, false, shared.clone());
+    let blockchain = Arc::new(Blockchain::default_with_store(chain.store.clone()));
+    let mut peers = handler(&chain.store);
+    let mut unpublished = UnpublishedBlocks::default();
+    for (blocks, is_explicit_fcu, outcome, canonical) in [
+        (before, false, BatchPublishOutcome::Unpublished, 0),
+        (after, true, BatchPublishOutcome::Published, count + 3),
+    ] {
+        if is_explicit_fcu {
+            shared.store(Arc::new(state(2, true)));
+        }
+        let added = add_blocks_in_batch(
+            blockchain.clone(),
+            CancellationToken::new(),
+            blocks.to_vec(),
+            false,
+            chain.store.clone(),
+            &mut peers,
+            &target,
+            &mut unpublished,
+        )
+        .await;
+        assert_eq!(added.expect("the blocks are valid"), outcome);
+        chain.assert_canonical(canonical);
+        let left = if is_explicit_fcu { 0 } else { blocks.len() };
+        assert_eq!(unpublished.blocks.len(), left);
     }
 }
 

@@ -50,6 +50,11 @@ const FULL_SYNC_SUPERSEDED_MSG: &str = "full sync batch superseded";
 /// one extra request per walk.
 const MAX_ANCESTRY_PEER_ATTEMPTS: usize = 2;
 
+/// The most blocks a cycle that `engine_newPayload` started executes on top of the canonical
+/// chain. Without a forkchoice update they stay out of it, and their state stays in memory: only
+/// canonical state goes to disk. This bounds that memory.
+const MAX_UNPUBLISHED_BLOCKS: usize = 4 * DB_COMMIT_THRESHOLD;
+
 /// Wait between two peers asked for the same ancestry header, so the head can propagate.
 const ANCESTRY_PEER_RETRY_DELAY: Duration = Duration::from_millis(250);
 
@@ -1583,6 +1588,7 @@ pub(crate) async fn sync_cycle_full_with_target(
             store.clone(),
             peers,
             &target,
+            &mut UnpublishedBlocks::default(),
         )
         .await?;
         store.clear_fullsync_headers().await?;
@@ -2184,6 +2190,7 @@ pub(crate) async fn sync_cycle_full_with_target(
     let mut reached_target = false;
     let mut superseded_by_fcu = false;
     let mut failure = None;
+    let mut unpublished = UnpublishedBlocks::default();
     loop {
         if store.fcu_epoch() != expected_fcu_epoch {
             superseded_by_fcu = true;
@@ -2241,6 +2248,7 @@ pub(crate) async fn sync_cycle_full_with_target(
                 store.clone(),
                 peers,
                 &target,
+                &mut unpublished,
             )
             .await
             {
@@ -2258,7 +2266,8 @@ pub(crate) async fn sync_cycle_full_with_target(
         }
         // The parent of a block that its header or body proves invalid is its latest valid
         // ancestor only once executed. Execution can have stopped short of it, when a
-        // forkchoice update superseded this cycle: a later cycle then reports the block.
+        // forkchoice update superseded this cycle or none came to make the blocks before it
+        // canonical: a later cycle then reports the block.
         if verdict.is_none()
             && let Some((parent_hash, error)) = invalid
             && sync_head_executed_verified(&store, parent_hash)?
@@ -2344,9 +2353,10 @@ pub(crate) async fn sync_cycle_full_with_target(
                 store.clone(),
                 peers,
                 &target,
+                &mut unpublished,
             )
             .await?;
-            if outcome == BatchPublishOutcome::Published {
+            if outcome != BatchPublishOutcome::Stale {
                 reached_target = true;
             }
         }
@@ -2357,7 +2367,13 @@ pub(crate) async fn sync_cycle_full_with_target(
     // if body downloads gave up early we say so instead of falsely reporting success.
     if started_behind {
         let local_head = store.get_latest_block_number()?;
-        if reached_target {
+        if reached_target && !unpublished.blocks.is_empty() {
+            info!(
+                local_head,
+                "Executed {} blocks up to the payload that started the sync. Waiting for a forkchoice update to make them canonical.",
+                unpublished.blocks.len()
+            );
+        } else if reached_target {
             info!(
                 "Reached consensus-provided head at block {local_head}. Waiting for the next forkchoice update from the consensus client."
             );
@@ -2376,7 +2392,35 @@ pub(crate) async fn sync_cycle_full_with_target(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BatchPublishOutcome {
     Published,
+    /// The blocks are valid, but the target came from `engine_newPayload`: only a forkchoice
+    /// update can make them canonical.
+    Unpublished,
     Stale,
+}
+
+/// The blocks a cycle executed on top of the canonical chain that are not part of it yet
+/// ([`BatchPublishOutcome::Unpublished`]).
+///
+/// The blocks after them are checked and published together with them, as one run whose parent
+/// is canonical. So if a forkchoice update takes over the target, no block of the run is left
+/// out of the canonical chain.
+#[derive(Debug, Clone, Default)]
+struct UnpublishedBlocks {
+    /// The canonical parent of the first block.
+    parent_hash: H256,
+    blocks: Vec<(u64, H256)>,
+}
+
+impl UnpublishedBlocks {
+    /// These blocks followed by `blocks`, whose parent is `parent_hash`.
+    fn followed_by(&self, parent_hash: H256, blocks: &[(u64, H256)]) -> Self {
+        let mut run = self.clone();
+        if run.blocks.is_empty() {
+            run.parent_hash = parent_hash;
+        }
+        run.blocks.extend_from_slice(blocks);
+        run
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2695,7 +2739,7 @@ async fn publish_synced_batch(
             last_block_hash = %format!("{last_block_hash:#x}"),
             "Skipping canonical forkchoice_update for non-explicit download hint; executed blocks remain stored for subsequent FCU"
         );
-        return Ok(BatchPublishOutcome::Stale);
+        return Ok(BatchPublishOutcome::Unpublished);
     }
 
     store
@@ -2711,7 +2755,13 @@ async fn publish_synced_batch(
     Ok(BatchPublishOutcome::Published)
 }
 
-#[allow(clippy::as_conversions, clippy::indexing_slicing)]
+/// Executes `blocks` and makes them canonical, together with the `unpublished` ones they are on
+/// top of, unless only a forkchoice update may: then `unpublished` gets them.
+#[allow(
+    clippy::as_conversions,
+    clippy::indexing_slicing,
+    clippy::too_many_arguments
+)]
 async fn add_blocks_in_batch(
     blockchain: Arc<Blockchain>,
     cancel_token: CancellationToken,
@@ -2720,6 +2770,7 @@ async fn add_blocks_in_batch(
     store: Store,
     peers: &mut PeerHandler,
     target: &SyncTargetGuard,
+    unpublished: &mut UnpublishedBlocks,
 ) -> Result<BatchPublishOutcome, SyncError> {
     let execution_start = Instant::now();
     let blocks_len = blocks.len();
@@ -2849,6 +2900,14 @@ async fn add_blocks_in_batch(
     let mut bals_iter = bals.into_iter();
     let mut offset = 0usize;
     while blocks_iter.len() > 0 {
+        if unpublished.blocks.len() >= MAX_UNPUBLISHED_BLOCKS {
+            info!(
+                blocks = unpublished.blocks.len(),
+                "Pausing full sync: a forkchoice update has to make the executed blocks canonical before more are executed"
+            );
+            drop(watcher);
+            return Ok(BatchPublishOutcome::Stale);
+        }
         let take = if store.is_inline_merkle_v2() {
             let rollback_window = store.inline_merkle_v2_rollback_window();
             let mut available =
@@ -2951,10 +3010,6 @@ async fn add_blocks_in_batch(
             .iter()
             .map(|b| (b.header.number, b.hash()))
             .collect::<Vec<_>>();
-        let (chunk_first_number, _) = chunk_numbers_and_hashes
-            .first()
-            .cloned()
-            .ok_or(SyncError::InvalidRangeReceived)?;
         let (chunk_last_number, chunk_last_hash) = chunk_numbers_and_hashes
             .last()
             .cloned()
@@ -2969,6 +3024,12 @@ async fn add_blocks_in_batch(
             .ok_or(SyncError::InvalidRangeReceived)?
             .header
             .state_root;
+        let run = unpublished.followed_by(chunk_first_parent_hash, &chunk_numbers_and_hashes);
+        let (run_first_number, _) = run
+            .blocks
+            .first()
+            .copied()
+            .ok_or(SyncError::InvalidRangeReceived)?;
 
         // Pre-validate eligibility: resolve any replacement-target ancestry OUTSIDE `fcu_lock`,
         // then perform O(1) epoch/rev/canonical/reorg checks under `Store::lock_fcu` before
@@ -2978,9 +3039,9 @@ async fn add_blocks_in_batch(
                 &store,
                 Some(peers),
                 &batch_target,
-                chunk_first_number,
-                chunk_first_parent_hash,
-                &chunk_numbers_and_hashes,
+                run_first_number,
+                run.parent_hash,
+                &run.blocks,
                 chunk_last_number,
                 chunk_last_hash,
                 blockchain.options.max_reorg_depth,
@@ -3132,9 +3193,9 @@ async fn add_blocks_in_batch(
             &store,
             Some(peers),
             &batch_target,
-            chunk_first_number,
-            chunk_first_parent_hash,
-            chunk_numbers_and_hashes.clone(),
+            run_first_number,
+            run.parent_hash,
+            run.blocks.clone(),
             chunk_last_number,
             chunk_last_hash,
             chunk_last_state_root,
@@ -3144,8 +3205,14 @@ async fn add_blocks_in_batch(
         match publish_res {
             Ok(BatchPublishOutcome::Published) => {
                 offset = offset.saturating_add(take);
+                *unpublished = UnpublishedBlocks::default();
             }
-            Ok(BatchPublishOutcome::Stale) => {
+            // EthrexDB holds one branch at a time, and only within its rollback window: there
+            // the canonical head's state goes back in and the cycle ends.
+            Ok(BatchPublishOutcome::Unpublished) if !store.is_inline_merkle_v2() => {
+                *unpublished = run;
+            }
+            Ok(BatchPublishOutcome::Unpublished | BatchPublishOutcome::Stale) => {
                 restore_fullsync_chunk_v2_head(
                     &store,
                     &blockchain,
@@ -3205,7 +3272,11 @@ async fn add_blocks_in_batch(
         last_block_number,
         last_block_hash
     );
-    Ok(BatchPublishOutcome::Published)
+    Ok(if unpublished.blocks.is_empty() {
+        BatchPublishOutcome::Published
+    } else {
+        BatchPublishOutcome::Unpublished
+    })
 }
 
 /// Safely restores EthrexDB's active head after a failed FullSync chunk while strictly respecting
