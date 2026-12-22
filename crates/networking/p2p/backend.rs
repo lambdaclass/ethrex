@@ -37,6 +37,12 @@ pub fn validate_status<ST: StatusMessage>(
             "Invalid Fork Id".to_string(),
         ));
     }
+    // Check the block range advertised by eth/69+, as BlockRangeUpdate does
+    if let Some(block_range) = msg_data.get_block_range() {
+        block_range
+            .validate()
+            .map_err(|_| PeerConnectionError::HandshakeError("Invalid block range".to_string()))?;
+    }
     Ok(())
 }
 
@@ -63,4 +69,66 @@ pub fn is_fork_id_valid(storage: &Store, remote_fork_id: &ForkId) -> Result<bool
         chain_config,
         genesis_header,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rlpx::eth::status::{StatusMessage68, StatusMessage69, StatusMessage70};
+    use ethrex_common::{H256, types::Genesis};
+    use ethrex_storage::EngineType;
+
+    async fn store() -> Store {
+        let mut store = Store::new("", EngineType::InMemory).expect("in-memory store");
+        store
+            .add_initial_state(Genesis::default())
+            .await
+            .expect("load genesis");
+        store
+    }
+
+    fn assert_rejected(result: Result<(), PeerConnectionError>) {
+        assert!(
+            matches!(result, Err(PeerConnectionError::HandshakeError(_))),
+            "expected a handshake error, got {result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn eth69_status_with_valid_range_passes() {
+        let store = store().await;
+        let status = StatusMessage69::new(&store).await.expect("status");
+        validate_status(status, &store, &Capability::eth(69)).expect("valid status");
+    }
+
+    #[tokio::test]
+    async fn eth69_status_with_earliest_above_latest_is_rejected() {
+        let store = store().await;
+        let mut status = StatusMessage69::new(&store).await.expect("status");
+        status.0.earliest_block = status.0.latest_block + 1;
+        assert_rejected(validate_status(status, &store, &Capability::eth(69)));
+    }
+
+    #[tokio::test]
+    async fn eth69_status_with_zero_latest_hash_is_rejected() {
+        let store = store().await;
+        let mut status = StatusMessage69::new(&store).await.expect("status");
+        status.0.latest_block_hash = H256::zero();
+        assert_rejected(validate_status(status, &store, &Capability::eth(69)));
+    }
+
+    #[tokio::test]
+    async fn eth70_status_with_earliest_above_latest_is_rejected() {
+        let store = store().await;
+        let mut status = StatusMessage70::new(&store).await.expect("status");
+        status.earliest_block = status.latest_block + 1;
+        assert_rejected(validate_status(status, &store, &Capability::eth(70)));
+    }
+
+    #[tokio::test]
+    async fn eth68_status_has_no_range_to_check() {
+        let store = store().await;
+        let status = StatusMessage68::new(&store).expect("status");
+        validate_status(status, &store, &Capability::eth(68)).expect("valid status");
+    }
 }
