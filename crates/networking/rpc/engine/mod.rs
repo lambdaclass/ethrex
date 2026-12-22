@@ -16,7 +16,7 @@ pub type ExchangeCapabilitiesRequest = Vec<String>;
 
 /// List of capabilities that the execution layer client supports. Add new capabilities here.
 /// More info: https://github.com/ethereum/execution-apis/blob/main/src/engine/common.md#engine_exchangecapabilities
-pub const CAPABILITIES: [&str; 26] = [
+pub const CAPABILITIES: [&str; 27] = [
     "engine_forkchoiceUpdatedV1",
     "engine_forkchoiceUpdatedV2",
     "engine_forkchoiceUpdatedV3",
@@ -42,6 +42,7 @@ pub const CAPABILITIES: [&str; 26] = [
     "engine_getBlobsV1",
     "engine_getBlobsV2",
     "engine_getBlobsV3",
+    "engine_getBlobsV4",
     "engine_getClientVersionV1",
 ];
 
@@ -73,11 +74,50 @@ impl RpcHandler for ExchangeCapabilitiesRequest {
 
 #[cfg(test)]
 mod tests {
-    use super::CAPABILITIES;
+    use super::{CAPABILITIES, ExchangeCapabilitiesRequest};
+    use crate::{
+        rpc::map_engine_requests,
+        test_utils::{default_context_with_storage, setup_store},
+        utils::RpcErr,
+    };
 
     #[test]
     fn capabilities_include_new_payload_with_witness_v4_and_v5() {
         assert!(CAPABILITIES.contains(&"engine_newPayloadWithWitnessV4"));
         assert!(CAPABILITIES.contains(&"engine_newPayloadWithWitnessV5"));
+    }
+
+    /// `engine_exchangeCapabilities` answers with every version of `engine_getBlobs` the node
+    /// serves, and not with itself, which the spec keeps out of the list.
+    #[tokio::test]
+    async fn capabilities_response_lists_every_get_blobs_version_served() {
+        let context = default_context_with_storage(setup_store().await).await;
+        let request = ExchangeCapabilitiesRequest::new().into();
+        let response = map_engine_requests(&request, context.clone())
+            .await
+            .expect("capabilities are answered");
+        let listed: Vec<String> =
+            serde_json::from_value(response).expect("an array of method names");
+        assert!(
+            !listed
+                .iter()
+                .any(|method| method == "engine_exchangeCapabilities")
+        );
+
+        for version in 1..=5 {
+            let mut request = request.clone();
+            request.method = format!("engine_getBlobsV{version}");
+            let served = !matches!(
+                map_engine_requests(&request, context.clone()).await,
+                Err(RpcErr::MethodNotFound(_))
+            );
+            assert_eq!(served, version <= 4, "{}", request.method);
+            assert_eq!(
+                listed.contains(&request.method),
+                served,
+                "{}",
+                request.method
+            );
+        }
     }
 }

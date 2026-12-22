@@ -1201,8 +1201,8 @@ pub(crate) trait TypedRpcHandler: RpcHandler {
 }
 
 /// An [`RpcHandler`] that produces its result already serialized, for methods whose results
-/// are kept serialized in [`crate::RpcResultCache`]. Its [`RpcHandler::handle`] must answer
-/// with the same result.
+/// are kept serialized in [`crate::RpcResultCache`] or must be serialized by a deadline. Its
+/// [`RpcHandler::handle`] must answer with the same result.
 pub(crate) trait RawRpcHandler: RpcHandler {
     /// Computes the method's result, serialized.
     async fn handle_raw(&self, context: &RpcApiContext) -> Result<RpcOutput, RpcErr>;
@@ -3676,7 +3676,7 @@ pub(crate) async fn handle_authrpc_request(
             let count = usize::from(is_new_payload_method(req.method.as_str()));
             let res =
                 dispatch_authrpc_request_with_ingress(&req, service_context, ingress_at).await;
-            (response_bytes(&req.id, res), count)
+            (response_parts(&req.id, res), count)
         }
         // Engine calls in one batch keep their order: a `forkchoiceUpdated` may name the
         // block a `newPayload` before it carries.
@@ -3693,12 +3693,12 @@ pub(crate) async fn handle_authrpc_request(
                     ingress_at,
                 )
                 .await;
-                responses.push(response_bytes(&req.id, res).into());
+                responses.push(response_parts(&req.id, res));
             }
-            (write_batch(responses), count)
+            (write_batch_vectored(responses), count)
         }
     };
-    let response = json_http_response(StatusCode::OK, body);
+    let response = json_http_response_bytes(StatusCode::OK, body);
     if ethrex_blockchain::BLOCK_METRICS_ENABLED
         && new_payload_count > 0
         && let (Some(at), Some(window)) = (ingress_at, ingress_window)
@@ -4371,8 +4371,8 @@ async fn map_public_namespace(
 }
 
 /// [`map_authrpc_requests`] for the authenticated endpoint, answering the
-/// `engine_forkchoiceUpdated` versions with their results serialized directly, with no
-/// JSON tree in between, byte for byte as the tree is written.
+/// `engine_forkchoiceUpdated` versions and `engine_getBlobsV4` with their results serialized
+/// directly, with no JSON tree in between, byte for byte as the tree is written.
 #[cfg(test)]
 pub(crate) async fn dispatch_authrpc_request(
     req: &RpcRequest,
@@ -4395,6 +4395,7 @@ async fn dispatch_authrpc_request_with_ingress(
         "engine_forkchoiceUpdatedV2" => ForkChoiceUpdatedV2::call_direct(req, &context).await,
         "engine_forkchoiceUpdatedV3" => ForkChoiceUpdatedV3::call_direct(req, &context).await,
         "engine_forkchoiceUpdatedV4" => ForkChoiceUpdatedV4::call_direct(req, &context).await,
+        "engine_getBlobsV4" => BlobsV4Request::call_raw(req, &context).await,
         _ => map_authrpc_requests_with_ingress(req, context, ingress_at)
             .await
             .map(RpcOutput::Value),
