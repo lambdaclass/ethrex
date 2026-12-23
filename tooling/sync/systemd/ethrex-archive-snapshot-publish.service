@@ -19,6 +19,14 @@ EnvironmentFile=/etc/ethrex/archive-snapshot-publish.env
 # Without a reference RPC nothing checks that the block to publish is finalized. Checked before
 # the node is stopped.
 ExecStartPre=/bin/sh -c 'test -n "$$ARCHIVE_REFERENCE_RPC" || { echo "ARCHIVE_REFERENCE_RPC is not set" >&2; exit 1; }'
+# Checks that the disks have room for the publish below, also before the node is stopped. It
+# only reads the live manifest and file sizes, and takes the same options.
+ExecStartPre=/usr/bin/python3 /opt/ethrex/tooling/sync/publish_archive_snapshot.py \
+    --preflight --mode full --anchor-next \
+    --ethrex-bin ${ETHREX_BIN} \
+    --network ${ARCHIVE_NETWORK} \
+    --datadir ${ARCHIVE_DATADIR} \
+    --work-dir ${ARCHIVE_PUBLISH_WORK_DIR}
 ExecStartPre=+/usr/bin/systemctl stop ethrex-archive.service
 ExecStart=/usr/bin/python3 /opt/ethrex/tooling/sync/publish_archive_snapshot.py \
     --mode full --anchor-next --gc --gc-grace-hours 24 \
@@ -31,6 +39,10 @@ ExecStart=/usr/bin/python3 /opt/ethrex/tooling/sync/publish_archive_snapshot.py 
 # this unit can leave the node stopped.
 ExecStopPost=+/usr/bin/systemctl start --no-block ethrex-archive.service
 
-# Exports and uploads take hours.
-TimeoutStartSec=infinity
+# Exports and uploads take hours. A command that hangs is stopped after this long, so that
+# ExecStopPost= always gets to start the node again.
+TimeoutStartSec=12h
+# When it is stopped, the publisher first finishes replacing the manifest and the node's archive
+# if it has begun to. It is killed if that takes longer than this.
+TimeoutStopSec=10min
 NoNewPrivileges=true

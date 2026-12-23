@@ -367,43 +367,46 @@ multisync-loop-auto: ## Continuous loop with auto-update: pull latest, build, an
 # Usage examples:
 #   make archive-multisync-selftest
 #   make archive-multisync-validate SNAPSHOT_MANIFEST_URL=https://snapshots.ethrex.io/mainnet/v1/manifest.json
-#   make archive-multisync-run ETHREX_BIN=/path/to/ethrex SNAPSHOT_MANIFEST_URL=... ARCHIVE_DATADIR=... JWT_SECRET=...
-#   make archive-multisync-loop ETHREX_BIN=/path/to/ethrex SNAPSHOT_MANIFEST_URL=... ARCHIVE_DATADIR=... JWT_SECRET=...
+#   make archive-multisync-run ETHREX_BIN=/path/to/ethrex SNAPSHOT_MANIFEST_URL=... MULTISYNC_DATADIR=... JWT_SECRET=...
+#   make archive-multisync-loop ETHREX_BIN=/path/to/ethrex SNAPSHOT_MANIFEST_URL=... MULTISYNC_DATADIR=... JWT_SECRET=...
 
 ETHREX_BIN ?= ethrex
 ARCHIVE_NETWORK ?= mainnet
-ARCHIVE_DATADIR ?= ./archive_multisync_data/el
+# Deleted and filled again in every cycle. ARCHIVE_DATADIR below is the publisher's node, and
+# never stands in for this one.
+MULTISYNC_DATADIR ?= ./archive_multisync_data/el
 SNAPSHOT_MANIFEST_URL ?=
 SNAPSHOT_MANIFEST_SHA256 ?=
 JWT_SECRET ?= ./jwt.hex
 ARCHIVE_TIP_SOAK_SECONDS ?= 1800
 ARCHIVE_HTTP_PORT ?= 8545
 ARCHIVE_AUTHRPC_PORT ?= 8551
-ARCHIVE_REFERENCE_RPC ?=
+# The URL can hold an API key, and make prints the recipes it runs, so no recipe expands it: the
+# scripts read it from the environment. Set it there too, as `make ARCHIVE_REFERENCE_RPC=...`
+# works but shows in the process list.
+export ARCHIVE_REFERENCE_RPC
 ARCHIVE_OFFLINE_VERIFY_SAMPLE ?= 0
 
 ARCHIVE_MULTISYNC_COMMON_ARGS = \
 	--ethrex-bin "$(ETHREX_BIN)" \
 	--network "$(ARCHIVE_NETWORK)" \
-	--datadir "$(ARCHIVE_DATADIR)" \
+	--datadir "$(MULTISYNC_DATADIR)" \
 	--manifest-url "$(SNAPSHOT_MANIFEST_URL)" \
 	--jwt-secret "$(JWT_SECRET)" \
 	--http-port "$(ARCHIVE_HTTP_PORT)" \
 	--authrpc-port "$(ARCHIVE_AUTHRPC_PORT)" \
 	--tip-soak-seconds "$(ARCHIVE_TIP_SOAK_SECONDS)" \
 	--offline-verify-sample "$(ARCHIVE_OFFLINE_VERIFY_SAMPLE)" \
-	$(if $(SNAPSHOT_MANIFEST_SHA256),--manifest-sha256 "$(SNAPSHOT_MANIFEST_SHA256)") \
-	$(if $(ARCHIVE_REFERENCE_RPC),--reference-rpc "$(ARCHIVE_REFERENCE_RPC)")
+	$(if $(SNAPSHOT_MANIFEST_SHA256),--manifest-sha256 "$(SNAPSHOT_MANIFEST_SHA256)")
 
-archive-multisync-selftest: ## Run built-in pure-Python Keccak-256, RLP, MPT, and planner self-tests.
+archive-multisync-selftest: ## Run the archive multisync script's offline self-tests.
 	python3 archive_snapshot_multisync.py --self-test
 
 archive-multisync-validate: ## Run the end-to-end archive validation gate against an already-running node.
 	python3 archive_snapshot_multisync.py --validate-only \
 		--network "$(ARCHIVE_NETWORK)" \
 		--manifest-url "$(SNAPSHOT_MANIFEST_URL)" \
-		--http-port "$(ARCHIVE_HTTP_PORT)" \
-		$(if $(ARCHIVE_REFERENCE_RPC),--reference-rpc "$(ARCHIVE_REFERENCE_RPC)")
+		--http-port "$(ARCHIVE_HTTP_PORT)"
 
 archive-multisync-run: ## Run a single archive snapshot-sync from zero + 30m tip soak + end-to-end validation.
 	python3 archive_snapshot_multisync.py $(ARCHIVE_MULTISYNC_COMMON_ARGS) --once
@@ -426,6 +429,7 @@ archive-multisync-history: ## View archive snapshot multisync run history.
 #   make archive-snapshot-publish-dry-run ARCHIVE_PUBLISH_MODE=history-only TARGET_BLOCK=26700000
 #   make archive-snapshot-publish-dry-run ETHREX_BIN=/path/to/ethrex ARCHIVE_DATADIR=... R2_ENV=... GC=1
 
+ARCHIVE_DATADIR ?= ./archive-data
 ARCHIVE_PUBLISH_MODE ?= full
 TARGET_BLOCK ?=
 R2_ENV ?=
@@ -441,6 +445,5 @@ archive-snapshot-publish-dry-run: ## Show what an incremental snapshot publish w
 		--network "$(ARCHIVE_NETWORK)" \
 		--datadir "$(ARCHIVE_DATADIR)" \
 		$(if $(TARGET_BLOCK),--target-block "$(TARGET_BLOCK)") \
-		$(if $(ARCHIVE_REFERENCE_RPC),--rpc-url "$(ARCHIVE_REFERENCE_RPC)") \
 		$(if $(R2_ENV),--r2-env "$(R2_ENV)") \
 		$(if $(GC),--gc)

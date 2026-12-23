@@ -255,6 +255,25 @@ Notifications include:
 - Per-network status with sync time and blocks processed
 - Link to the commit on GitHub
 
+## Archive Snapshot Multisync
+
+`archive_snapshot_multisync.py` restores an archive node from a published snapshot, follows the chain with it, checks what it serves, and starts over. `make archive-multisync-run` does one cycle, `make archive-multisync-loop` repeats it, and `make archive-multisync-validate` only checks a node that is already running.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `MULTISYNC_DATADIR` | `./archive_multisync_data/el` | Datadir of the node under test. **Everything in it is deleted at the start of every cycle** |
+| `SNAPSHOT_MANIFEST_URL` | none, required | `manifest.json` of the snapshot |
+| `ARCHIVE_REFERENCE_RPC` | none | Independent archive RPC to compare with |
+
+Because the datadir is wiped, the script is strict about which directory it takes:
+
+- It wipes only a directory that holds a `.ethrex_multisync_disposable` file. It creates that file itself, but only in a directory that is new or empty, and never deletes it. A directory with anything else in it and no such file is refused and left as it is. To hand over a datadir of an earlier version of the script, check that everything in it can go, and create the file: `touch <datadir>/.ethrex_multisync_disposable`.
+- `/`, the home directory, directories close to the root, and symlinks are refused.
+- One loop at a time can use a directory, and a directory is not wiped while a node runs on it, such as one that a failed cycle left running for inspection. Either ends the loop. With `--continue-on-failure`, no node is left running.
+- `ARCHIVE_DATADIR`, the publisher's node, is never used for it.
+
+`make archive-multisync-selftest` runs offline.
+
 ## Archive Snapshot Publisher
 
 `publish_archive_snapshot.py` extends the catalog that `ethrex archive snapshot-sync` restores from (`<network>/v1/manifest.json`) to a newer block. It exports only what is missing, and it never changes an object that is already published.
@@ -270,16 +289,25 @@ Notifications include:
 - An `ethrex` binary with archive support and EthrexDB: a standard Linux L1 release binary, or a build with `--features archive,ethrexdb`.
 - For `full` mode, a node that runs with `code_slab = true` under `[storage.ethrexdb]` in `ethrex.toml`, and an archive that starts at the block where the last published segment ends (see step 5).
 - `R2_ENDPOINT_URL`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY` and `R2_BUCKET`, in the environment or in a file passed with `--r2-env`.
-- Free space in `--work-dir` for the compressed exports.
+- Free space in `--work-dir` for the compressed exports. `--preflight` checks it.
 
 ### Publishing
 
-1. Stop the node. The publisher takes its datadir lock and refuses to run while the node holds it.
+Set `ARCHIVE_REFERENCE_RPC` whenever possible: `export ARCHIVE_REFERENCE_RPC=https://...`. It is the only check that the target block is finalized, and published history cannot be changed later. The URL often holds an API key, so leave it in the environment: `--rpc-url` and `make ARCHIVE_REFERENCE_RPC=...` work too, but show it in the process list.
+
+1. Check that the disks have room, and stop the node. The publisher takes its datadir lock and refuses to run while the node holds it. The check changes nothing and works while the node is running:
+
+   ```bash
+   python3 publish_archive_snapshot.py --preflight --anchor-next --ethrex-bin /path/to/ethrex \
+       --datadir /data --r2-env /path/to/r2.env
+   ```
+
+   It counts the state, the bytecode and the archive at the size they have on disk, since nobody knows beforehand how well they compress, and estimates the rest from the last publish.
 2. Check the plan:
 
    ```bash
    make archive-snapshot-publish-dry-run ETHREX_BIN=/path/to/ethrex ARCHIVE_DATADIR=/data \
-       ARCHIVE_REFERENCE_RPC=https://... R2_ENV=/path/to/r2.env
+       R2_ENV=/path/to/r2.env
    ```
 
    ```text
@@ -294,15 +322,19 @@ Notifications include:
 
    ```bash
    python3 publish_archive_snapshot.py --ethrex-bin /path/to/ethrex --datadir /data \
-       --rpc-url https://... --r2-env /path/to/r2.env --gc
+       --r2-env /path/to/r2.env --gc
    ```
 
-4. If a run fails, run the same command again. It reuses the exports in `--work-dir` that were already complete.
-5. After a `full` publish, the next archive segment must start before the node does. Add `--anchor-next` to the command in step 3 to do it in the same run: it builds and checks an archive that starts at the published block, puts it in place of `<datadir>/<network>/archive`, and keeps the current one as `archive.published-<block>`. To do it by hand, move the archive away and run `ethrex archive anchor-pivot`. Without this step, the next `full` publish is refused.
+4. If a run fails, run the same command again before you start the node. It reuses the exports in `--work-dir` that were already complete.
+5. After a `full` publish, the next archive segment must start before the node does. Add `--anchor-next` to the command in step 3 to do it in the same run: it builds and checks an archive that starts at the published block, puts it in place of `<datadir>/<network>/archive` as soon as the new manifest is in the bucket, and keeps the current one as `archive.published-<block>`. To do it by hand, move the archive away and run `ethrex archive anchor-pivot`. Without this step, the next `full` publish is refused.
 
-After `--anchor-next`, the node serves historical state only from the published block on, so publish from a node dedicated to it. Delete `archive.published-<block>` yourself once a restore of the new catalog has been checked; until then it takes up disk space.
+After `--anchor-next`, the node serves historical state only from the published block on, so publish from a node dedicated to it.
 
-Pass `--rpc-url`, or set `ARCHIVE_REFERENCE_RPC`, whenever possible. It is the only check that the target block is finalized, and published history cannot be changed later.
+### What stays on disk
+
+- `archive.published-<block>` is the local copy of the last archive segment that was published. The next publish with `--anchor-next` deletes it once its own archive has taken over. It deletes only directories with exactly such a name, and only if a segment in the live manifest ends at that block.
+- `archive.next` is the next archive before it is put in place. What a failed run leaves is built again.
+- `--work-dir` holds the exports of the block being published. A `full` run first deletes what earlier runs left for blocks that no later run can publish. `--keep-work` keeps the exports of its run for good.
 
 ### Publish order
 
@@ -310,9 +342,15 @@ Pass `--rpc-url`, or set `ARCHIVE_REFERENCE_RPC`, whenever possible. It is the o
 |------|------------------------------|
 | Validate the live manifest, export, check ranges, seams, sizes and digests | Nothing was uploaded |
 | Upload the new objects, then check each one through `--public-base-url` | Unreferenced objects stay in the bucket; the next run reuses them |
+| With `--anchor-next`, build the next archive beside the current one | The catalog and the node's archive are unchanged |
 | Copy the live manifest to `<network>/v1/manifests/` | The catalog is unchanged |
-| Replace `manifest.json` with a single PUT and read it back | The new catalog is live |
-| With `--anchor-next`, start the next archive | The new catalog is live, and the node keeps its current archive |
+| Replace `manifest.json` with a single PUT and read it back from the bucket | The new catalog is live, and the node keeps its current archive |
+| With `--anchor-next`, put the next archive in place of the current one | The new catalog is live, and the next publish can follow |
+| Delete local files, read `manifest.json` through `--public-base-url`, collect garbage | The same |
+
+A failure in the last row still fails the run, but nothing depends on it: the next publish works as usual. If the upload of `manifest.json` reports an error, the bucket decides whether it counts. If the bucket cannot be read either, the run fails with `cannot tell whether manifest.json WAS replaced`.
+
+A run that stops after the manifest was replaced and before the next archive is in place has to be finished before the node starts, because the node moves on to new blocks and its archive then no longer ends where the catalog does. Run the same command again, with `--mode full --anchor-next`: if the node is still at the published block, and its hash, its state root and the blocks in the archive are the ones in the live manifest, the run puts the next archive in place, repeats the last row, and stops there, since the node has nothing newer to publish. Anything else is refused and nothing is changed. If the node has already moved on, restore it from the catalog into an empty datadir with `ethrex archive snapshot-sync --state-only`; its archive then starts at the published block.
 
 To roll back, copy the manifest from `<network>/v1/manifests/` over `manifest.json`. This works while the objects it lists still exist.
 
@@ -322,13 +360,13 @@ To roll back, copy the manifest from `<network>/v1/manifests/` over `manifest.js
 
 ### Slack
 
-Set `SLACK_WEBHOOK_URL`, or pass `--slack-webhook`, to get a message when a run ends: the network, the published block, the bytes uploaded and the time taken, or the reason it failed. Prefer the variable, because options show in the process list. Credentials, the webhook and the RPC URL are removed from everything the publisher prints or posts. A message that cannot be posted is only logged: it changes neither the published catalog nor the exit code.
+Set `SLACK_WEBHOOK_URL`, or pass `--slack-webhook`, to get a message when a run ends: the network, the published block, the bytes uploaded and the time taken, or the reason it failed. Prefer the variable, because options show in the process list. A run that is ended by `SIGTERM`, as at the service's time limit, is reported too. Credentials, the webhook and the RPC URL are removed from everything the publisher prints or posts. A message that cannot be posted is only logged: it changes neither the published catalog nor the exit code.
 
 ### Weekly publishing
 
-`systemd/` holds a timer for Sundays at 03:00 UTC and the service it starts. The service stops `ethrex-archive.service`, runs a `full` publish with `--anchor-next` and `--gc`, and starts the node again however the publish ends.
+`systemd/` holds a timer for Sundays at 03:00 UTC and the service it starts. The service checks the disk space with `--preflight`, stops `ethrex-archive.service`, runs a `full` publish with `--anchor-next` and `--gc`, and starts the node again however the publish ends. If there is not enough space, the node keeps running and nothing is published.
 
-1. Have the node run as `ethrex-archive.service`, with its own `Restart=` policy and enabled at boot. The templates expect its user to be `ethrex` and this repository in `/opt/ethrex`; edit `User=` and `ExecStart=` if yours differ.
+1. Have the node run as `ethrex-archive.service`, with its own `Restart=` policy and enabled at boot. The templates expect its user to be `ethrex` and this repository in `/opt/ethrex`; edit `User=`, `ExecStartPre=` and `ExecStart=` if yours differ.
 2. Publish once by hand with `--anchor-next`, so that the node's archive starts where the catalog ends.
 3. Install the settings, readable by root only, and fill them in:
 
@@ -347,9 +385,9 @@ Set `SLACK_WEBHOOK_URL`, or pass `--slack-webhook`, to get a message when a run 
    sudo systemctl enable --now ethrex-archive-snapshot-publish.timer
    ```
 
-`systemctl list-timers ethrex-archive-snapshot-publish.timer` shows the next run. `sudo systemctl start ethrex-archive-snapshot-publish.service` publishes now, and `journalctl -u ethrex-archive-snapshot-publish.service` shows the log. The node is down for the whole run.
+`systemctl list-timers ethrex-archive-snapshot-publish.timer` shows the next run. `sudo systemctl start ethrex-archive-snapshot-publish.service` publishes now, and `journalctl -u ethrex-archive-snapshot-publish.service` shows the log. The node is down for the whole run, which is ended after 12 hours (`TimeoutStartSec=`). When the publisher is told to stop while it replaces the manifest and the archive, it finishes that first, for which it has 10 minutes (`TimeoutStopSec=`). If it is killed right then all the same, the node starts with its old archive and moves on; [Publish order](#publish-order) says what to do.
 
-If the host goes down in the instant when the archives are swapped, `<datadir>/<network>/archive` is missing and `archive.next` is there. Stop the node and rename it to `archive`.
+If the host goes down in the instant when the archives are swapped, `<datadir>/<network>/archive` is missing and `archive.next` is there, and the node does not start. Start `ethrex-archive-snapshot-publish.service`, which finishes the swap. If the node tried to start before that, the empty archive it created is moved to `archive.unused-<block>`, which can be deleted.
 
 ### Tests
 

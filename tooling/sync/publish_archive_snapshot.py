@@ -12,17 +12,23 @@ it already lists:
      last published one.
   3. Check every export locally: ranges, seams, sizes, SHA-256 digests, ``zstd -t``.
   4. Upload the new immutable objects, then check each one through the public URL.
-  5. Store a rollback copy of the live manifest, replace ``manifest.json`` with one PUT, and
-     read it back through the public URL.
-  6. With ``--anchor-next``, start the archive that the next full publish exports at the block
-     just published, and keep the current one beside it.
-  7. With ``--gc``, delete the objects that neither the live manifest nor any manifest
+  5. With ``--anchor-next``, build the archive that the next full publish exports, which starts
+     at the block being published, beside the node's current one.
+  6. Store a rollback copy of the live manifest, replace ``manifest.json`` with one PUT, and
+     read it back from the bucket. Then put the new archive in place of the current one, which
+     is kept beside it.
+  7. Read the manifest back through the public URL, and delete the local files that are no
+     longer needed.
+  8. With ``--gc``, delete the objects that neither the live manifest nor any manifest
      replaced within the grace period lists.
 
 The manifest is the only mutable object, and it changes only after everything it lists is
-readable by clients. A run that stops at any earlier point leaves the catalog as it was.
+readable by clients. A run that stops at any earlier point leaves the catalog as it was. One
+that stops between replacing the manifest and the archive is finished by the next run, as long
+as the node was not started in between.
 
 The node that owns ``--datadir`` must be stopped: exports take its exclusive datadir lock.
+``--preflight``, which only checks the disk space a run needs, works while the node is running.
 
 Uses the Python standard library plus the ``rclone``, ``zstd`` and ``ethrex`` binaries.
 ``--self-test`` needs none of them and no network.
@@ -41,6 +47,8 @@ import json
 import os
 import re
 import shutil
+import signal
+import stat
 import subprocess
 import sys
 import tarfile
@@ -52,10 +60,11 @@ import unittest.mock
 import urllib.error
 import urllib.parse
 import urllib.request
+import weakref
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable, Iterable, Iterator, Optional
+from typing import Any, Callable, Iterable, Iterator, NoReturn, Optional
 
 SCHEMA_VERSION = 1
 HISTORY_FORMAT = "ethrex-history-v1"
@@ -72,6 +81,11 @@ DEFAULT_TRIE_STRIDE = 4096
 # the start, so an object must outlive the manifest that listed it by more than that.
 MIN_GC_GRACE_HOURS = 6.0
 
+# Room for an archive that was just anchored: the summary of one state, and no block.
+NEXT_ARCHIVE_BYTES = 1024**3
+# In a staging directory that --keep-work asked to keep.
+KEPT_MARKER = "kept"
+
 IMMUTABLE_CACHE = "public, max-age=31536000, immutable"
 MANIFEST_CACHE = "public, max-age=60"
 ARTIFACT_SUFFIXES = (".bodies", ".receipts", ".bals", ".zst")
@@ -80,6 +94,8 @@ SIDECAR_SUFFIX = ".sha256"
 R2_VARIABLES = ("R2_ENDPOINT_URL", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY", "R2_BUCKET")
 SLACK_VARIABLE = "SLACK_WEBHOOK_URL"
 RPC_VARIABLE = "ARCHIVE_REFERENCE_RPC"
+# `make NAME=value` passes the assignment on to every process it starts in these.
+MAKE_VARIABLES = ("MAKEFLAGS", "MAKEOVERRIDES", "MFLAGS")
 
 # What `urllib` raises when a request fails or its response is cut short.
 HTTP_FAILURES = (OSError, http.client.HTTPException)
@@ -90,6 +106,10 @@ Log = Callable[[str], None]
 
 class PublishError(Exception):
     """A check failed. The live manifest is unchanged unless the message says otherwise."""
+
+
+class Terminated(BaseException):
+    """SIGTERM arrived, which is how systemd ends a run at its time limit."""
 
 
 def require(condition: bool, message: str) -> None:
@@ -245,8 +265,17 @@ def load_r2_env(path: Optional[Path], environ: dict[str, str]) -> R2Settings:
 
 def scrubbed_environ() -> dict[str, str]:
     """This process's environment without the secrets child processes have no use for."""
-    hidden = (*R2_VARIABLES, SLACK_VARIABLE, RPC_VARIABLE)
-    return {k: v for k, v in os.environ.items() if k not in hidden}
+    hidden = (*R2_VARIABLES, RPC_VARIABLE, *MAKE_VARIABLES)
+    return {
+        k: v for k, v in os.environ.items() if k not in hidden and not k.startswith(SLACK_VARIABLE)
+    }
+
+
+class RedactingParser(argparse.ArgumentParser):
+    """Keeps URLs out of its error messages, which quote what is on the command line."""
+
+    def error(self, message: str) -> NoReturn:
+        super().error(re.sub(r"[^\s'\"]*://\S*", "<redacted>", message))
 
 
 # ---------------------------------------------------------------------------
@@ -828,6 +857,7 @@ _ROCKSDB_SKIPPED = re.compile(r"LOCK|LOG|LOG\.old\.\d+|\d+\.dbtmp|OPTIONS-\d+\.d
 # Entries of a writable archive that a mounted segment never reads: older mounted segments,
 # bulk-ingest scratch, and the records that undo a commit the main database did not finish.
 _ARCHIVE_SKIPPED = re.compile(r"segments|segments\.json|\.ingest_tmp|pending_rollback\..+")
+_CODE_FILES = ("ethrexdb.code", "ethrexdb.code.cidx")
 
 
 def rocksdb_members(
@@ -868,6 +898,53 @@ class Artifact:
 
     def sidecar_bytes(self) -> bytes:
         return f"{self.sha256}  {self.key.rsplit('/', 1)[-1]}\n".encode()
+
+
+def staging_dir(work_dir: Path, network: str, block: int, block_hash: str) -> Path:
+    # Keyed by hash, so files left by an earlier run are never reused for another chain.
+    return work_dir / f"{network}-{block}-{block_hash[2:14]}"
+
+
+def abandoned_staging(work_dir: Path, network: str, history_block: int) -> dict[Path, int]:
+    """Staging directories, with their blocks, that are of no use to a full publish of a later
+    block or to any run after it.
+
+    A full publish targets the node's durable block, which only moves forward, so what an
+    earlier one packed is never asked for again. History alone can still be published at any
+    block past the published history, so exports of nothing else count only up to there.
+    """
+    name = re.compile(re.escape(network) + r"-(0|[1-9][0-9]*)-[0-9a-f]{12}")
+    found = {}
+    for path in sorted(work_dir.iterdir()) if work_dir.is_dir() else ():
+        match = name.fullmatch(path.name)
+        if match is None or not _is_real_dir(path):
+            continue
+        block = int(match.group(1))
+        # The bootstrap is the first thing that only a full publish exports.
+        if block <= history_block or any(path.glob("bootstrap*")):
+            if not (path / KEPT_MARKER).exists():
+                found[path] = block
+    return found
+
+
+def remove_abandoned_staging(
+    args: argparse.Namespace, target: int, history_block: int, current: Path, log: Log
+) -> None:
+    for path, block in abandoned_staging(args.work_dir, args.network, history_block).items():
+        if block <= target and path != current:
+            log(f"deleting {path}, left by an earlier run")
+            shutil.rmtree(path)
+
+
+def used_bytes(path: Path) -> int:
+    """Bytes ``path`` takes up, with everything in it if it is a directory. Holes in a file do
+    not count, and neither does a file that a running node deletes meanwhile."""
+    with contextlib.suppress(FileNotFoundError):
+        info = path.lstat()
+        if stat.S_ISDIR(info.st_mode):
+            return sum(used_bytes(child) for child in path.iterdir())
+        return min(info.st_size, info.st_blocks * 512)
+    return 0
 
 
 class Staging:
@@ -931,12 +1008,14 @@ def parse_stats(text: str) -> ArchiveStats:
     require(mode is not None, "cannot read the archive mode from `ethrex archive stats`")
     stride = find(r"^trie stride +(\d+) blocks$")
     blocks = find(r"^archived blocks +(\d+)\.\.=(\d+)$")
+    empty = find(r"^archived blocks +none yet; serves from block (\d+)$")
+    lowest = blocks or empty
     pivot = find(r"^pivot base +(\d+) \((0x[0-9a-f]{64}), state (0x[0-9a-f]{64})\)$")
     durable = find(r"^disk edge block +(\d+)$")
     return ArchiveStats(
         mode=mode.group(1),
         trie_stride=int(stride.group(1)) if stride else None,
-        lowest=int(blocks.group(1)) if blocks else None,
+        lowest=int(lowest.group(1)) if lowest else None,
         highest=int(blocks.group(2)) if blocks else None,
         pivot_block=int(pivot.group(1)) if pivot else None,
         pivot_hash=pivot.group(2) if pivot else None,
@@ -946,8 +1025,9 @@ def parse_stats(text: str) -> ArchiveStats:
     )
 
 
-def check_archive_delta(stats: ArchiveStats, tip: dict[str, Any], target: int) -> None:
-    """Check that the archive covers exactly ``tip['to_block']..=target``.
+def check_archive_delta(stats: ArchiveStats, tip: dict[str, Any], target: Optional[int]) -> None:
+    """Check that the archive covers exactly ``tip['to_block']..=target``, or that it starts at
+    ``tip['to_block']`` and holds no block yet if ``target`` is ``None``.
 
     A client mounts the segment only if the database itself starts at the block the previous
     segment ends at, with the same hash and state root, and ends at the target.
@@ -965,14 +1045,21 @@ def check_archive_delta(stats: ArchiveStats, tip: dict[str, Any], target: int) -
         start == stats.pivot_block == tip["to_block"],
         f"the archive starts at block {start} (pivot {stats.pivot_block}), but the published "
         f"segments end at {tip['to_block']}. Anchor a new archive with `ethrex archive "
-        "anchor-pivot` after each full publish, or pass one with --archive-delta-dir",
+        "anchor-pivot` after each full publish, or pass one with --archive-delta-dir. A node that "
+        "has moved on without one has to be restored from the catalog, in an empty data directory, "
+        "with `ethrex archive snapshot-sync --state-only`",
     )
     require(
         (stats.pivot_hash, stats.pivot_root)
         == (tip["block_hash"].lower(), tip["state_root"].lower()),
         f"the archive is anchored to a different block {tip['to_block']} than the catalog's",
     )
-    require(stats.highest == target, f"the archive ends at block {stats.highest}, not {target}")
+    require(
+        stats.highest == target,
+        f"the archive ends at block {stats.highest}, not {target}"
+        if target is not None
+        else f"the archive already holds blocks up to {stats.highest}",
+    )
 
 
 @contextlib.contextmanager
@@ -1009,6 +1096,10 @@ def check_state_files(datadir: Path) -> None:
         f"part of the durable state is outside ethrexdb.dat ({', '.join(pending[:3])}); "
         "restart the node with ETHREXDB_MAX_DELTA_RUNS=0 until those files are gone",
     )
+
+
+def _is_real_dir(path: Path) -> bool:
+    return path.is_dir() and not path.is_symlink()
 
 
 class EthrexNode:
@@ -1095,8 +1186,7 @@ class EthrexNode:
 
     def pack_code(self, target: Path) -> None:
         check_state_files(self._datadir)
-        names = ("ethrexdb.code", "ethrexdb.code.cidx")
-        files = [self._datadir / name for name in names if (self._datadir / name).is_file()]
+        files = [self._datadir / name for name in _CODE_FILES if (self._datadir / name).is_file()]
         compress_tar(files, target, self._level)
         check_zstd(target)
 
@@ -1105,52 +1195,115 @@ class EthrexNode:
         compress_tar(members, target, self._level)
         check_zstd(target)
 
-    def next_archive_paths(self, block: int) -> tuple[Path, Path]:
-        """Where the archive that starts at ``block`` is built, and where the current one goes."""
-        name = self._archive.name
-        paths = (
-            self._archive.with_name(f"{name}.next"),
-            self._archive.with_name(f"{name}.published-{block}"),
+    def export_size(self) -> int:
+        """Bytes taken up by the files a full publish packs. The node can be running."""
+        for name in ("ethrexdb.dat", "ethrexdb.code"):
+            require((self._datadir / name).is_file(), f"{self._datadir} has no {name}")
+        files = [self._datadir / name for name in ("ethrexdb.dat", *_CODE_FILES)]
+        if self._archive.is_dir():
+            files += [p for p in self._archive.iterdir() if not _ARCHIVE_SKIPPED.fullmatch(p.name)]
+        else:
+            # A swap that stopped halfway leaves none, and needs no space to be finished.
+            require(_is_real_dir(self._sibling("next")), f"there is no archive at {self._archive}")
+        return sum(map(used_bytes, files))
+
+    @property
+    def archive_parent(self) -> Path:
+        """The directory that holds the archive, the next one and the replaced ones."""
+        return self._archive.parent
+
+    def _sibling(self, suffix: str) -> Path:
+        return self._archive.with_name(f"{self._archive.name}.{suffix}")
+
+    def check_next_paths(self, block: int) -> None:
+        """Check that the names a swap at ``block`` uses are free. ``archive.next`` may be left
+        from a run that stopped before its swap: it is built again."""
+        following, kept = self._sibling("next"), self._sibling(f"published-{block}")
+        require(not os.path.lexists(kept), f"{kept} already exists; move it away")
+        require(
+            not os.path.lexists(following) or _is_real_dir(following),
+            f"{following} is not a directory; move it away",
         )
-        for path in paths:
-            require(not path.exists(), f"{path} already exists; move it away")
-        return paths
 
-    def anchor_next(self, block: int, block_hash: str, stats: ArchiveStats) -> Path:
-        """Replace the node's archive with one that starts at ``block``, the durable block.
-
-        The new archive is built and checked beside the current one, which stays in place until
-        then and is kept under the returned path afterwards.
-        """
-        following, kept = self.next_archive_paths(block)
-        layout = ["--archive", "--archive.mode", stats.mode, "--archive.datadir", str(following)]
-        if stats.trie_stride is not None:
-            layout += ["--archive.trie-stride", str(stats.trie_stride)]
+    def build_next(self, entry: dict[str, Any]) -> None:
+        """Build an archive that starts where the archive segment ``entry`` ends, which has to
+        be the durable block. The current archive stays in place."""
+        following = self._sibling("next")
+        self.check_next_paths(entry["to_block"])
+        mode, stride = archive_layout(entry)
+        layout = ["--archive", "--archive.mode", mode, "--archive.datadir", str(following)]
+        if mode == "sparse":
+            layout += ["--archive.trie-stride", str(stride)]
         try:
+            if following.exists():
+                shutil.rmtree(following)
             self._run("anchor-pivot", *layout)
-            anchored = parse_stats(
-                self._run("stats", "--archive", "--archive.datadir", str(following))
-            )
-            require(
-                (anchored.mode, anchored.trie_stride, anchored.pivot_block, anchored.pivot_hash)
-                == (stats.mode, stats.trie_stride, block, block_hash),
-                f"the new archive is not anchored to block {block} ({block_hash})",
-            )
+            self.check_next(entry)
         except PublishError:
             shutil.rmtree(following, ignore_errors=True)
             raise
+
+    def check_next(self, entry: dict[str, Any]) -> None:
+        """Check that ``archive.next`` starts at the end of ``entry`` and holds no block, and
+        that the node's state is at the same block."""
+        following, block = self._sibling("next"), entry["to_block"]
+        stats = parse_stats(self._run("stats", "--archive", "--archive.datadir", str(following)))
         try:
-            self._archive.rename(kept)
+            check_archive_delta(stats, entry, None)
+            require(
+                stats.durable_block == block, f"the node's state is at block {stats.durable_block}"
+            )
+        except PublishError as exc:
+            raise PublishError(f"{following} is not an archive for block {block}: {exc}") from None
+
+    def is_half_swapped(self, block: int) -> bool:
+        """Whether a run can have stopped after moving the archive published at ``block`` away
+        and before replacing it. Only means something while the archive cannot be read: a copy
+        of a finished publish and a leftover ``archive.next`` can also be there together."""
+        return _is_real_dir(self._sibling(f"published-{block}")) and _is_real_dir(
+            self._sibling("next")
+        )
+
+    def install_next(self, block: int) -> Path:
+        """Put ``archive.next`` in place of the archive published at ``block`` and return where
+        that one is kept. Also finishes a swap that stopped halfway."""
+        following, kept = self._sibling("next"), self._sibling(f"published-{block}")
+        aside = kept
+        if os.path.lexists(kept):
+            # A node started without its archive creates an empty one, and then does not run.
+            aside = self._sibling(f"unused-{block}")
+        replaced = os.path.lexists(self._archive)
+        try:
+            if replaced:
+                require(not os.path.lexists(aside), f"{aside} already exists; move it away")
+                self._archive.rename(aside)
             try:
                 following.rename(self._archive)
             except OSError:
-                kept.rename(self._archive)
+                if replaced:
+                    aside.rename(self._archive)
                 raise
         except OSError as exc:
-            if self._archive.exists():
-                shutil.rmtree(following, ignore_errors=True)
             raise PublishError(f"cannot replace {self._archive}: {exc.strerror}") from None
         return kept
+
+    def prune_published(self, segments: list[dict[str, Any]]) -> list[Path]:
+        """Delete the archives that earlier publishes replaced, except the newest one.
+
+        Each is the local copy of the segment that ends at the block in its name. One without
+        such a segment in ``segments`` is not covered by the catalog and is left alone.
+        """
+        name = re.compile(re.escape(self._archive.name) + r"\.published-(0|[1-9][0-9]*)")
+        ends = {segment["to_block"] for segment in segments}
+        copies = {}
+        for path in self.archive_parent.iterdir():
+            match = name.fullmatch(path.name)
+            if match and int(match.group(1)) in ends and _is_real_dir(path):
+                copies[int(match.group(1))] = path
+        old = [copies[block] for block in sorted(copies)[:-1]]
+        for path in old:
+            shutil.rmtree(path)
+        return old
 
 
 # ---------------------------------------------------------------------------
@@ -1161,15 +1314,15 @@ class EthrexNode:
 def rpc_block(url: str, tag: str) -> tuple[int, str]:
     """Number and hash of a block. Errors never show ``url``, which can hold an API key."""
     payload = {"jsonrpc": "2.0", "id": 1, "method": "eth_getBlockByNumber", "params": [tag, False]}
-    request = urllib.request.Request(
-        url,
-        data=json.dumps(payload).encode(),
-        headers={
-            "Content-Type": "application/json",
-            "User-Agent": "ethrex-snapshot-publisher/1.0",
-        },
-    )
     try:
+        request = urllib.request.Request(
+            url,
+            data=json.dumps(payload).encode(),
+            headers={
+                "Content-Type": "application/json",
+                "User-Agent": "ethrex-snapshot-publisher/1.0",
+            },
+        )
         with urllib.request.urlopen(request, timeout=60) as response:
             block = json.loads(response.read()).get("result")
         return int(block["number"], 16), _hash(block, "hash", f"RPC block {tag}")
@@ -1191,6 +1344,10 @@ def resolve_object_key(key: str, prefix: str) -> Optional[str]:
     if trimmed.startswith(prefix) or trimmed.startswith(root + "/"):
         return trimmed
     return f"{prefix}/{trimmed}"
+
+
+def manifest_bytes(manifest: Manifest) -> bytes:
+    return (json.dumps(manifest, indent=2) + "\n").encode()
 
 
 def listed_objects(node: Any) -> Iterator[dict[str, Any]]:
@@ -1308,8 +1465,11 @@ class Publisher:
     def swap_manifest(
         self, base_raw: bytes, base: Catalog, following: Catalog, now: datetime, workdir: Path
     ) -> str:
-        """Replace the live manifest and return the key of the rollback copy."""
-        body = (json.dumps(following.manifest, indent=2) + "\n").encode()
+        """Replace the live manifest and return the key of the rollback copy.
+
+        Returns only once the bucket itself is seen to have the new manifest.
+        """
+        body = manifest_bytes(following.manifest)
         validate_manifest(parse_manifest(body), self.network)
 
         stamp = now.strftime("%Y%m%dT%H%M%SZ")
@@ -1325,16 +1485,50 @@ class Publisher:
             self.store.get(self.manifest_key) == base_raw,
             "the live manifest changed during this run; another publisher is active",
         )
-        self.store.put(replacement, self.manifest_key, MANIFEST_CACHE, "application/json")
-        self._log(f"replaced {self.manifest_key}; rollback copy: {backup_key}")
+        failure = None
         try:
-            self.verify_manifest(body)
+            self.store.put(replacement, self.manifest_key, MANIFEST_CACHE, "application/json")
         except PublishError as exc:
-            raise PublishError(
-                f"manifest.json WAS replaced, but its public check failed: {exc}. "
-                f"The previous manifest is {backup_key}"
-            ) from None
+            # The upload can have reached the bucket all the same, so the bucket decides.
+            failure = exc
+        self._confirm_swap(base_raw, body, failure, backup_key)
+        self._log(f"replaced {self.manifest_key}; rollback copy: {backup_key}")
         return backup_key
+
+    def _confirm_swap(
+        self,
+        base_raw: bytes,
+        body: bytes,
+        failure: Optional[PublishError],
+        backup_key: str,
+        attempts: int = 6,
+    ) -> None:
+        """Return if the bucket has ``body``. Raise ``failure``, what the upload raised, if it
+        still has ``base_raw``."""
+        problem = ""
+        for attempt in range(1, attempts + 1):
+            if attempt > 1:
+                self._sleep(2.0**attempt)
+            try:
+                live = self.store.get(self.manifest_key)
+            except PublishError as exc:
+                problem = str(exc)
+                continue
+            if live == body:
+                return
+            require(
+                live == base_raw,
+                "manifest.json is neither the one this run uploaded nor the one before it; "
+                f"another publisher is active. The previous manifest is {backup_key}",
+            )
+            if failure is not None:
+                raise failure
+            problem = "the bucket still has the previous manifest"
+        raise PublishError(
+            "cannot tell whether manifest.json WAS replaced"
+            f"{f' (the upload failed: {failure})' if failure else ''}: {problem}. Compare it with "
+            f"the previous manifest, {backup_key}"
+        )
 
     def verify_manifest(self, body: bytes, attempts: int = 31, delay: float = 10.0) -> Catalog:
         """Wait until the public URL serves exactly ``body``, then validate what it serves.
@@ -1453,20 +1647,22 @@ class Outcome:
     uploaded_bytes: int = 0
     backup_key: Optional[str] = None
     deleted: list[str] = field(default_factory=list)
+    # Only finished what an earlier run left undone after replacing the manifest.
+    resumed: bool = False
+    # Steps that failed after the manifest was replaced.
+    failures: list[str] = field(default_factory=list)
 
 
 def resolve_target(
-    args: argparse.Namespace, base: Catalog, node: Any, log: Log
-) -> tuple[int, Optional[str], Optional[ArchiveStats]]:
-    """Choose the target block: its number, its hash per ``--rpc-url``, and the node's stats.
+    args: argparse.Namespace, base: Catalog, node: Any, stats: Optional[ArchiveStats], log: Log
+) -> tuple[int, Optional[str]]:
+    """Choose the target block: its number, and its hash per ``--rpc-url``.
 
     A full publish can only target the node's durable block, which is the one its state files
     hold.
     """
-    stats = None
     target = args.target_block
-    if args.mode == "full" and (target is None or not args.dry_run):
-        stats = node.stats()
+    if stats is not None:
         require(stats.durable_block is not None, "the node has no durable state")
         require(
             target in (None, stats.durable_block),
@@ -1502,7 +1698,7 @@ def resolve_target(
             target > base.history_block,
             f"target block {target} does not advance the published history ({base.history_block})",
         )
-    return target, expected_hash, stats
+    return target, expected_hash
 
 
 def read_history_export(
@@ -1672,6 +1868,183 @@ def work_dir_lock(directory: Path) -> Iterator[None]:
         yield
 
 
+def nearest_dir(path: Path) -> Path:
+    """``path``, or its closest parent that exists."""
+    path = path.absolute()
+    while not path.is_dir():
+        path = path.parent
+    return path
+
+
+def device_of(path: Path) -> int:
+    return path.stat().st_dev
+
+
+def check_space(args: argparse.Namespace, node: Any, store: Any, log: Log) -> None:
+    """Check that the disk has room for a publish. Changes nothing, and reads only the live
+    manifest and file sizes, so the node can be running.
+
+    How well the exports compress is unknown beforehand, so each counts as much as the files it
+    is made from. What cannot be sized from the node's files is estimated from what the last
+    publish needed.
+    """
+    raw = store.get(f"{args.r2_prefix}/manifest.json")
+    base = validate_manifest(parse_manifest(raw), args.network)
+    work = 0
+    if args.rpc_url and base.history_tip:
+        blocks = max(0, rpc_block(args.rpc_url, "finalized")[0] - base.history_block)
+        size = sum(entry["size_bytes"] for entry in listed_objects(base.history_tip))
+        work += size * blocks // base.history_tip["block_count"]
+    else:
+        log("WARNING: without --rpc-url, the estimate leaves out the chain history")
+    reclaimed = 0
+    if args.mode == "full":
+        work += node.export_size()
+        # Exported to a directory first, and packed from there.
+        work += 2 * sum(
+            entry["size_bytes"]
+            for entry in base.manifest["bootstraps"]
+            if entry["to_block"] == base.state_block
+        )
+        # The run reuses these or deletes them before it exports anything.
+        reclaimed = sum(
+            map(used_bytes, abandoned_staging(args.work_dir, args.network, base.history_block))
+        )
+    # The node writes until it is stopped, and the estimate is no better than its inputs.
+    work += work // 10
+
+    needs = [(nearest_dir(args.work_dir), max(0, work - reclaimed))]
+    if args.anchor_next:
+        needs.append((node.archive_parent, NEXT_ARCHIVE_BYTES))
+    by_device: dict[int, list[tuple[Path, int]]] = {}
+    for path, size in needs:
+        by_device.setdefault(device_of(path), []).append((path, size))
+    for entries in by_device.values():
+        paths = " and ".join(str(path) for path, _ in entries)
+        need, free = sum(size for _, size in entries), shutil.disk_usage(entries[0][0]).free
+        log(f"preflight: {paths}: needs about {human_bytes(need)}, {human_bytes(free)} free")
+        require(
+            need <= free,
+            f"not enough disk space at {paths}: a publish needs about {human_bytes(need)}, and "
+            f"{human_bytes(free)} is free",
+        )
+
+
+@contextlib.contextmanager
+def signals_held() -> Iterator[None]:
+    """Make requests to stop wait until the body is done."""
+    held = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT, signal.SIGTERM})
+    try:
+        yield
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, held)
+
+
+@contextlib.contextmanager
+def noting(failures: list[str], step: str) -> Iterator[None]:
+    """Run a step that follows the replacement of the manifest. The publish is done by then, so
+    a failure is only noted, and the other steps still run."""
+    try:
+        yield
+    except (PublishError, OSError) as exc:
+        failures.append(f"{step} failed: {exc}")
+
+
+def start_next_archive(
+    args: argparse.Namespace, base: Catalog, node: Any, stats: Optional[ArchiveStats], log: Log
+) -> None:
+    """Start the next archive for a run that stopped after publishing the node's durable block.
+
+    ``stats`` is ``None`` if that run stopped halfway through swapping the archives. Unless the
+    catalog and the node agree on the block, its hash, its state root and the blocks of the
+    archive, nothing is changed.
+    """
+    tip = base.archive_tip
+    block = tip["to_block"]
+    require(
+        args.target_block in (None, block),
+        f"--target-block is {args.target_block}, but the node's state is at block {block}",
+    )
+    if stats is not None and stats.pivot_block == block:
+        check_archive_delta(stats, tip, None)
+        log(f"block {block} is already published, and the next archive starts at it")
+        return
+    log(f"plan: block {block} is already published; start the next archive at it")
+    if stats is not None:
+        previous = [
+            segment
+            for segment in base.manifest["archive_segments"]
+            if segment["to_block"] == tip["from_block"]
+        ]
+        try:
+            require(bool(previous), "it is the first archive segment")
+            check_archive_delta(stats, previous[0], block)
+            node.check_next_paths(block)
+        except PublishError as exc:
+            raise PublishError(
+                f"block {block} is already published, and the next archive cannot be started "
+                f"from the node's: {exc}"
+            ) from None
+    if args.dry_run:
+        return
+    if stats is not None:
+        found = canonical_hash(node, block, args.work_dir)
+        require(
+            found == tip["block_hash"].lower(),
+            f"the node's block {block} is {found}, but the published one is {tip['block_hash']}",
+        )
+        node.build_next(tip)
+    else:
+        node.check_next(tip)
+    with node.locked(), signals_held():
+        kept = node.install_next(block)
+    log(f"next archive starts at block {block}; the published one is kept at {kept}")
+
+
+def finish_publish(
+    args: argparse.Namespace,
+    publisher: Publisher,
+    node: Any,
+    published: Catalog,
+    body: bytes,
+    staging: Path,
+    outcome: Outcome,
+    clock: Callable[[], datetime],
+    log: Log,
+) -> None:
+    """Check and clean up after ``body`` became the live manifest and the next archive started.
+
+    No later run depends on any of this, so every step runs even if another one failed.
+    """
+    failures = outcome.failures
+    if args.anchor_next and not failures:
+        with noting(failures, "deleting the replaced archives"):
+            for path in node.prune_published(published.manifest["archive_segments"]):
+                log(f"deleted {path}, whose blocks are published")
+    with noting(failures, "deleting the exports"):
+        if args.keep_work and staging.is_dir():
+            (staging / KEPT_MARKER).touch()
+        elif _is_real_dir(staging):
+            shutil.rmtree(staging)
+        remove_abandoned_staging(args, outcome.target, published.history_block, staging, log)
+    served = False
+    with noting(failures, "the public check of manifest.json"):
+        publisher.verify_manifest(body)
+        served = True
+    if args.gc and served:
+        with noting(failures, "gc"):
+            grace = timedelta(hours=args.gc_grace_hours)
+            outcome.deleted = collect_garbage(publisher, clock(), grace, False, log)
+    elif args.gc:
+        log("gc: skipped, clients may still get the previous manifest")
+    backup = f". The previous manifest is {outcome.backup_key}" if outcome.backup_key else ""
+    require(
+        not failures,
+        f"block {outcome.target} was published and manifest.json WAS replaced, but "
+        f"{'; '.join(failures)}{backup}",
+    )
+
+
 def run_publish(
     args: argparse.Namespace,
     node: Any,
@@ -1689,7 +2062,27 @@ def run_publish(
     base = validate_manifest(parse_manifest(base_raw), args.network)
     log(f"live catalog: state at {base.state_block}, history to {base.history_block}")
 
-    target, rpc_hash, stats = resolve_target(args, base, node, log)
+    stats = None
+    if args.mode == "full" and (args.target_block is None or not args.dry_run):
+        try:
+            stats = node.stats()
+        except PublishError:
+            # The archive cannot be read halfway through a swap, and there is no other excuse.
+            if not args.anchor_next or not node.is_half_swapped(base.state_block):
+                raise
+        if stats is None or (args.anchor_next and stats.durable_block == base.state_block):
+            # The node has nothing newer than the catalog, so this is all there is to do.
+            outcome = Outcome(target=base.state_block, resumed=True)
+            start_next_archive(args, base, node, stats, log)
+            if args.dry_run:
+                log("dry run: nothing was changed")
+            else:
+                block_hash = base.state["block_hash"].lower()
+                staged = staging_dir(args.work_dir, args.network, outcome.target, block_hash)
+                finish_publish(args, publisher, node, base, base_raw, staged, outcome, clock, log)
+            return outcome
+
+    target, rpc_hash = resolve_target(args, base, node, stats, log)
     if stats is not None:
         check_archive_delta(stats, base.archive_tip, target)
     ranges = []
@@ -1704,7 +2097,7 @@ def run_publish(
     if args.mode == "full":
         log(f"plan: archive segment {base.archive_tip['to_block']}..={target}, state, bootstrap")
     if args.anchor_next:
-        node.next_archive_paths(target)
+        node.check_next_paths(target)
         log(f"plan: start the next archive at block {target}")
     grace = timedelta(hours=args.gc_grace_hours)
     if args.dry_run:
@@ -1720,8 +2113,9 @@ def run_publish(
         rpc_hash in (None, block_hash),
         f"the node's block {target} is {block_hash}, but --rpc-url has {rpc_hash}",
     )
-    # Keyed by hash, so files left by an earlier run are never reused for another chain.
-    staging = Staging(args.work_dir / f"{args.network}-{target}-{block_hash[2:14]}", log)
+    staging = Staging(staging_dir(args.work_dir, args.network, target, block_hash), log)
+    if args.mode == "full":
+        remove_abandoned_staging(args, target, base.history_block, staging.directory, log)
 
     segments, artifacts = export_history(
         base,
@@ -1756,28 +2150,25 @@ def run_publish(
     outcome.uploaded, outcome.uploaded_bytes = publisher.upload(artifacts, staging.directory)
     publisher.verify_objects(artifacts)
     publisher.verify_references(following.manifest)
-    outcome.backup_key = publisher.swap_manifest(
-        base_raw, base, following, clock(), staging.directory
-    )
+    if args.anchor_next:
+        # Built before the manifest is replaced, so that little can go wrong or be interrupted
+        # between that and the swap of the archives. If the node were to move on with an
+        # archive that starts below the published block, it could never publish again.
+        node.build_next(state.archive)
+    with node.locked() if args.anchor_next else contextlib.nullcontext(), signals_held():
+        outcome.backup_key = publisher.swap_manifest(
+            base_raw, base, following, clock(), staging.directory
+        )
+        if args.anchor_next:
+            with noting(outcome.failures, "starting the next archive"):
+                kept = node.install_next(target)
+                log(f"next archive starts at block {target}; the published one is kept at {kept}")
     log(
         f"published: state at {following.state_block}, history to {following.history_block}, "
         f"{len(following.manifest['archive_segments'])} archive segments"
     )
-    if not args.keep_work:
-        shutil.rmtree(staging.directory)
-    if args.anchor_next:
-        try:
-            kept = node.anchor_next(target, block_hash, stats)
-        except PublishError as exc:
-            raise PublishError(
-                f"block {target} was published, but the next archive was not started: {exc}"
-            ) from None
-        log(f"next archive starts at block {target}; the published one is kept at {kept}")
-    if args.gc:
-        try:
-            outcome.deleted = collect_garbage(publisher, clock(), grace, False, log)
-        except PublishError as exc:
-            raise PublishError(f"block {target} was published, but gc failed: {exc}") from None
+    body = manifest_bytes(following.manifest)
+    finish_publish(args, publisher, node, following, body, staging.directory, outcome, clock, log)
     return outcome
 
 
@@ -1800,6 +2191,13 @@ class Report:
 
 
 def success_report(label: str, outcome: Outcome, elapsed: float) -> Report:
+    if outcome.resumed:
+        lines = [
+            f"*Block:* `{outcome.target}`",
+            f"*Elapsed:* {human_duration(elapsed)}",
+            "Nothing newer was published: the node's state is at this block.",
+        ]
+        return Report(f"✅ {label}: finished the publish of an earlier run", lines)
     lines = [
         f"*Block:* `{outcome.target}`",
         f"*Uploaded:* {human_bytes(outcome.uploaded_bytes)} in {outcome.uploaded} objects",
@@ -1845,6 +2243,8 @@ def notify_slack(webhook: Optional[str], report: Report, log: Log) -> None:
 
 _TEST_NOW = datetime(2030, 1, 10, 12, 0, tzinfo=timezone.utc)
 _TEST_PREFIX = "mainnet/v1"
+_UNIT = Path(__file__).with_name("systemd") / "ethrex-archive-snapshot-publish.service"
+_MAKEFILE = Path(__file__).with_name("Makefile")
 
 
 def _test_hash(label: Any) -> str:
@@ -1990,36 +2390,81 @@ class _TestPublic:
         return self.stale_reads.pop(0) if self.stale_reads else self.store.get(key)
 
 
-class _TestNode:
-    """Stopped node whose durable block is ``durable``."""
+class _Crash(BaseException):
+    """The process dies here: nothing in the publisher may catch this."""
 
-    def __init__(self, durable: int, archive_start: int = 200) -> None:
+
+class _TestNode(EthrexNode):
+    """A stopped node on disk whose durable block is ``durable``, with this class in place of the
+    ``ethrex`` binary. An archive is a directory whose ``CURRENT`` holds the block it starts at."""
+
+    def __init__(self, durable: int, archive_start: Optional[int] = 200) -> None:
+        root = Path(tempfile.mkdtemp())
+        weakref.finalize(self, shutil.rmtree, root, ignore_errors=True)
+        super().__init__(parse_args(["--datadir", str(root)]), lambda _line: None)
+        self.home = root / "mainnet"
+        self.archive = self.home / "archive"
+        self.home.mkdir()
+        for name in ("ethrexdb.dat", "ethrexdb.code"):
+            (self.home / name).write_bytes(b"x" * 1000)
+        self.write_archive("archive", archive_start)
         self.durable = durable
-        self.archive_start = archive_start
+        # The last block of the archives the node wrote to, where it is not the durable one.
+        self.archive_end: Optional[int] = None
+        self.commands: list[str] = []
         self.exports: list[str] = []
         self.corrupt_history = False
         self.advance_while_packing = False
-        self.is_locked = False
         self.chain_id = 1
         # Reads of the target's hash, by position, that see another chain.
         self.reorged_reads: set[int] = set()
         self.hash_reads = 0
-        self.anchor_error: Optional[str] = None
-        self.path_error: Optional[str] = None
+        self.anchor_error: Optional[BaseException] = None
+        # Replacements in what `ethrex archive stats` prints.
+        self.stats_edits: list[tuple[str, str]] = []
 
-    def stats(self) -> ArchiveStats:
-        start = self.archive_start
-        return ArchiveStats(
-            mode="sparse",
-            trie_stride=4096,
-            lowest=start,
-            highest=self.durable,
-            pivot_block=start,
-            pivot_hash=_test_hash(start),
-            pivot_root=_test_hash(f"root {start}"),
-            has_mounted_segments=False,
-            durable_block=self.durable,
+    def write_archive(self, name: str, start: Optional[int]) -> Path:
+        path = self.home / name
+        path.mkdir()
+        (path / "CURRENT").write_text("" if start is None else str(start))
+        return path
+
+    def archives(self) -> dict[str, str]:
+        """The start of every archive, by directory name."""
+        found = sorted(self.home.glob("archive*/CURRENT"))
+        return {path.parent.name: path.read_text() for path in found}
+
+    def _run(self, command: str, *args: str) -> str:
+        self.commands.append(command)
+        with self.locked():
+            if command == "stats":
+                return self._print_stats(Path(args[args.index("--archive.datadir") + 1]))
+            if command == "anchor-pivot":
+                target = Path(args[args.index("--archive.datadir") + 1])
+                require(not target.exists(), f"{target} is not empty")
+                self.write_archive(target.name, None)
+                if self.anchor_error is not None:
+                    raise self.anchor_error
+                (target / "CURRENT").write_text(str(self.durable))
+                return ""
+        raise AssertionError(f"unexpected command {command}")
+
+    def _print_stats(self, archive: Path) -> str:
+        require(archive.is_dir(), f"no archive at {archive}")
+        text = (archive / "CURRENT").read_text()
+        require(bool(text), "a new archive can only be attached at genesis")
+        start, end = int(text), self.archive_end or self.durable
+        blocks = f"{start}..={end}" if end > start else f"none yet; serves from block {start}"
+        printed = (
+            "mode             sparse\n"
+            "trie stride      4096 blocks\n"
+            f"archived blocks  {blocks}\n"
+            f"pivot base       {start} ({_test_hash(start)}, state {_test_hash(f'root {start}')})\n"
+            f"disk edge block  {self.durable}\n"
         )
+        for old, new in self.stats_edits:
+            printed = printed.replace(old, new)
+        return printed
 
     def export_history(
         self, start: int, end: int, output: Path, manifest_out: Path, prefix: str, _fork: str
@@ -2037,12 +2482,6 @@ class _TestNode:
         manifest_out.write_text(json.dumps([segment]))
         if prefix != "probe":
             self.exports.append(f"history {start} {end}")
-
-    @contextlib.contextmanager
-    def locked(self) -> Iterator[None]:
-        self.is_locked = True
-        yield
-        self.is_locked = False
 
     def pack_bootstrap(self, block: int, block_hash: str, target: Path) -> None:
         self._pack("bootstrap", target)
@@ -2064,7 +2503,9 @@ class _TestNode:
         target.write_bytes(f"{name} build {len(self.exports)}".encode())
 
     def _pack_locked(self, name: str, target: Path) -> None:
-        require(self.is_locked, f"{name} was packed without the datadir lock")
+        with contextlib.suppress(PublishError):
+            with self.locked():
+                raise AssertionError(f"{name} was packed without the datadir lock")
         self._pack(name, target)
 
     def pack_state(self, target: Path) -> None:
@@ -2078,15 +2519,44 @@ class _TestNode:
         if self.advance_while_packing:
             self.durable += 1
 
-    def next_archive_paths(self, block: int) -> tuple[Path, Path]:
-        require(self.path_error is None, str(self.path_error))
-        return Path("archive.next"), Path(f"archive.published-{block}")
 
-    def anchor_next(self, block: int, block_hash: str, stats: ArchiveStats) -> Path:
-        require(self.anchor_error is None, str(self.anchor_error))
-        require((block, block_hash) == (stats.highest, _test_hash(block)), "wrong anchor")
-        self.archive_start = block
-        return self.next_archive_paths(block)[1]
+def make_with_reference_rpc(target: str, url: str, as_option: bool) -> tuple[str, str, str]:
+    """Run a target of the Makefile with ``url`` as the reference RPC, given on the command line
+    of make or in its environment, and with a script in place of ``python3``.
+
+    Returns everything make printed, also with ``-n``, the script's command line, and the URL
+    it found in its environment.
+    """
+    with tempfile.TemporaryDirectory() as tmp:
+        script = Path(tmp) / "python3"
+        script.write_text(
+            f'#!/bin/sh\necho "$*" > {tmp}/arguments\nprintf %s "${RPC_VARIABLE}" > {tmp}/url\n'
+        )
+        script.chmod(0o755)
+        # Without what a make that runs this test passes on.
+        environ = {k: v for k, v in scrubbed_environ().items() if k != "MAKELEVEL"}
+        environ["PATH"] = f"{tmp}{os.pathsep}{environ['PATH']}"
+        command = ["make", "-C", str(_MAKEFILE.parent), target]
+        if as_option:
+            command.append(f"{RPC_VARIABLE}={url}")
+        else:
+            environ[RPC_VARIABLE] = url
+        printed = ""
+        for extra in (["-n"], []):
+            done = subprocess.run(
+                [*command, *extra],
+                env=environ,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                check=True,
+            )
+            printed += done.stdout.decode()
+        return printed, (Path(tmp) / "arguments").read_text(), (Path(tmp) / "url").read_text()
+
+
+NEEDS_MAKE = unittest.skipUnless(
+    shutil.which("make") and _MAKEFILE.is_file(), "needs make and the Makefile"
+)
 
 
 class ManifestTest(unittest.TestCase):
@@ -2260,6 +2730,61 @@ class SecretsTest(unittest.TestCase):
         with self.assertRaises(PublishError) as caught:
             rpc_block("unsupported://rpc.example/v3/api-key-value", "finalized")
         self.assertEqual(str(caught.exception), "--rpc-url returned no block finalized: URLError")
+        for url in ("api-key-value", "http://rpc.example/api-key-value x", "http://[api-key-value"):
+            with self.assertRaises(PublishError) as caught:
+                rpc_block(url, "finalized")
+            self.assertNotIn("api-key", str(caught.exception))
+
+    def test_command_line_errors_do_not_show_urls(self) -> None:
+        url = "https://rpc.example/v3/api-key-value"
+        for flags in (["--rcp-url", url], ["--mode", url], [f"--target-block={url}"], [url]):
+            output = io.StringIO()
+            with contextlib.redirect_stderr(output), self.assertRaises(SystemExit):
+                parse_args(flags)
+            self.assertIn("error: ", output.getvalue())
+            self.assertIn("<redacted>", output.getvalue())
+            self.assertNotIn("api-key-value", output.getvalue())
+            self.assertNotIn("rpc.example", output.getvalue())
+
+    def test_secrets_are_not_on_the_command_line_of_a_child_process(self) -> None:
+        url = "https://rpc.example/v3/api-key-value"
+        ambient = {**self.VALUES, RPC_VARIABLE: url, "MAKEFLAGS": f" -- {RPC_VARIABLE}={url}"}
+        ambient |= {SLACK_VARIABLE: url, f"{SLACK_VARIABLE}_FAILED": url}
+        started = []
+
+        def run(command: list[str], **options: Any) -> Any:
+            started.append((command, options["env"]))
+            return subprocess.CompletedProcess(command, 0, b"mode sparse", b"")
+
+        with tempfile.TemporaryDirectory() as tmp, unittest.mock.patch.dict(os.environ, ambient):
+            with unittest.mock.patch.object(subprocess, "run", run):
+                node = EthrexNode(parse_args(["--datadir", tmp]), lambda _line: None)
+                node.stats()
+                node.export_history(1, 2, Path("out"), Path("seg"), "prefix", "osaka")
+                compress_file(Path(__file__), Path("target"), 3)
+                store = RcloneStore(load_r2_env(None, self.VALUES), "rclone")
+                store.get("mainnet/v1/manifest.json")
+                store.put(Path("source"), "key", "cache", "type")
+        self.assertEqual(len(started), 5)
+        secrets = [url, *(self.VALUES[name] for name in R2_VARIABLES if name != "R2_BUCKET")]
+        for command, environ in started:
+            for secret in secrets:
+                self.assertNotIn(secret, " ".join(command))
+            self.assertNotIn(url, str(environ))
+            if command[0] != "rclone":
+                self.assertNotIn(self.VALUES["R2_SECRET_ACCESS_KEY"], str(environ))
+
+    @NEEDS_MAKE
+    def test_make_passes_the_rpc_on_without_showing_it(self) -> None:
+        url = "https://rpc.example/v3/api-key-value"
+        for as_option in (True, False):
+            printed, arguments, found = make_with_reference_rpc(
+                "archive-snapshot-publish-dry-run", url, as_option
+            )
+            self.assertIn("publish_archive_snapshot.py --dry-run", printed)
+            self.assertIn("--dry-run", arguments)
+            self.assertNotIn("api-key-value", printed + arguments)
+            self.assertEqual(found, url)
 
     def test_rclone_failures_are_redacted(self) -> None:
         settings = load_r2_env(None, self.VALUES)
@@ -2341,7 +2866,9 @@ class GarbageCollectionTest(unittest.TestCase):
         self.assertEqual(self.store.events, [])
 
 
-class PublishTest(unittest.TestCase):
+class PublishCase(unittest.TestCase):
+    """A bucket with the catalog of ``_test_manifest``, and a work dir."""
+
     def setUp(self) -> None:
         scratch = tempfile.TemporaryDirectory()
         self.addCleanup(scratch.cleanup)
@@ -2385,6 +2912,8 @@ class PublishTest(unittest.TestCase):
         self.assertEqual(self.store.get(self.manifest_key), self.base)
         self.assertNotIn(self.manifest_key, self.store.writes())
 
+
+class PublishTest(PublishCase):
     def test_full_publish_uploads_and_checks_objects_before_the_manifest(self) -> None:
         outcome = self.publish(_TestNode(300), "--mode", "full")
 
@@ -2570,7 +3099,7 @@ class PublishTest(unittest.TestCase):
 
         node = _TestNode(400, archive_start=300)
         self.publish(node, "--mode", "full", "--anchor-next")
-        self.assertEqual(node.archive_start, 400)
+        self.assertEqual(node.archives()["archive"], "400")
         node.durable = 500
         self.publish(node, "--mode", "full", "--anchor-next")
         self.assertEqual(
@@ -2578,18 +3107,21 @@ class PublishTest(unittest.TestCase):
             [(200, 300), (300, 400), (400, 500)],
         )
 
-    def test_a_failed_anchor_is_reported_after_the_publish(self) -> None:
+    def test_a_next_archive_that_cannot_be_built_stops_the_publish(self) -> None:
         node = _TestNode(300)
-        node.anchor_error = "no space left"
-        with self.assertRaisesRegex(PublishError, "300 was published, but .* no space left"):
-            self.publish(node, "--mode", "full", "--anchor-next")
-        self.assertEqual(self.live()["archive_segments"][-1]["to_block"], 300)
+        node.anchor_error = PublishError("no space left")
+        self.assert_not_published("no space left", node, "--anchor-next")
+        self.assertEqual(node.archives(), {"archive": "200"})
+        node.anchor_error = None
+        self.publish(node, "--anchor-next")
+        self.assertEqual(node.archives()["archive"], "300")
 
-    def test_leftovers_of_an_earlier_anchor_stop_the_run_before_it_exports(self) -> None:
+    def test_a_taken_name_for_the_replaced_archive_stops_the_run_before_it_exports(self) -> None:
         node = _TestNode(300)
-        node.path_error = "archive.next already exists"
-        self.assert_not_published("already exists", node, "--mode", "full", "--anchor-next")
+        node.write_archive("archive.published-300", 7)
+        self.assert_not_published("published-300 already exists", node, "--anchor-next")
         self.assertEqual((node.exports, self.store.writes()), ([], []))
+        self.assertEqual(node.archives()["archive.published-300"], "7")
 
     def test_gc_after_a_publish_keeps_the_replaced_state(self) -> None:
         orphan = f"{_TEST_PREFIX}/state/orphan.dat.zst"
@@ -2598,6 +3130,559 @@ class PublishTest(unittest.TestCase):
         self.assertEqual(outcome.deleted, [orphan])
         for entry in listed_objects(_test_manifest()):
             self.assertTrue((self.store.root / entry["key"]).is_file(), entry["key"])
+
+
+class AfterTheSwapTest(PublishCase):
+    """What happens to the node once the manifest was replaced, and to the runs after that."""
+
+    ANCHORED = {"archive": "300", "archive.published-300": "200"}
+    FLAGS = ("--mode", "full", "--anchor-next")
+
+    def assert_the_next_publish_works(self, node: _TestNode) -> None:
+        node.durable = 400
+        self.publish(node, *self.FLAGS)
+        self.assertEqual(self.live()["archive_segments"][-1]["from_block"], 300)
+        self.assertEqual(self.live()["state_snapshots"][0]["to_block"], 400)
+        self.assertEqual(node.archives()["archive"], "400")
+
+    def crash(self, node: _TestNode, *patch: Any) -> None:
+        """Publish at block 300, and die where ``patch``, an object and the name and the
+        replacement of one of its functions, says so."""
+        with unittest.mock.patch.object(*patch), self.assertRaises(_Crash):
+            self.publish(node, *self.FLAGS)
+
+    def test_a_failed_public_check_does_not_keep_the_next_archive_from_starting(self) -> None:
+        node = _TestNode(300)
+        orphan = f"{_TEST_PREFIX}/state/orphan.dat.zst"
+        self.store.seed(orphan, b"x")
+        archives_at_check = []
+
+        def stale(_key: str) -> bytes:
+            archives_at_check.append(node.archives())
+            return self.base
+
+        with unittest.mock.patch.object(self.public, "get", stale):
+            with self.assertRaisesRegex(
+                PublishError,
+                "300 was published and manifest.json WAS replaced, but the public check .* failed: "
+                ".*previous manifest is mainnet/v1/manifests/manifest-200-",
+            ):
+                self.publish(node, *self.FLAGS, "--gc")
+        self.assertEqual(archives_at_check[0], self.ANCHORED)
+        self.assertEqual(node.archives(), self.ANCHORED)
+        self.assertEqual(os.listdir(self.root / "work"), [], "the exports must still be deleted")
+        self.assertTrue((self.store.root / orphan).is_file(), "clients may use the old manifest")
+        self.assert_the_next_publish_works(node)
+
+    def test_a_failed_cleanup_or_gc_is_reported_after_the_next_archive_started(self) -> None:
+        rmtree = shutil.rmtree
+
+        def failing(path: Path, *args: Any, **kwargs: Any) -> None:
+            if Path(path).name.startswith("mainnet-300-"):
+                raise OSError(5, "Input/output error")
+            rmtree(path, *args, **kwargs)
+
+        def delete(_key: str) -> None:
+            raise PublishError("access denied")
+
+        self.store.seed(f"{_TEST_PREFIX}/state/orphan.dat.zst", b"x")
+        node = _TestNode(300)
+        with (
+            unittest.mock.patch.object(shutil, "rmtree", failing),
+            unittest.mock.patch.object(self.store, "delete", delete),
+            self.assertRaisesRegex(
+                PublishError, "exports failed: .*Input/output error; gc failed: access denied"
+            ),
+        ):
+            self.publish(node, *self.FLAGS, "--gc")
+        self.assertEqual(node.archives(), self.ANCHORED)
+        self.assert_the_next_publish_works(node)
+        self.assertEqual(os.listdir(self.root / "work"), [])
+
+    def failing_put(self, lands: bool, then_get: Any = None) -> Any:
+        """The upload of the manifest raises, whether it ``lands`` or not. ``then_get`` replaces
+        reads from the bucket after that."""
+        put = self.store.put
+
+        def replacement(source: Path, key: str, *headers: str) -> None:
+            if key != self.manifest_key:
+                return put(source, key, *headers)
+            if lands:
+                put(source, key, *headers)
+            if then_get is not None:
+                self.store.get = then_get
+            raise PublishError("connection reset")
+
+        return unittest.mock.patch.object(self.store, "put", replacement)
+
+    def test_an_upload_that_fails_after_it_landed_counts(self) -> None:
+        node = _TestNode(300)
+        with self.failing_put(lands=True):
+            self.publish(node, *self.FLAGS)
+        self.assertEqual(self.live()["archive_segments"][-1]["to_block"], 300)
+        self.assertEqual(node.archives(), self.ANCHORED)
+
+    def test_an_upload_that_did_not_land_changes_nothing(self) -> None:
+        node = _TestNode(300)
+        with self.failing_put(lands=False):
+            self.assert_not_published("^connection reset$", node, *self.FLAGS)
+        self.assertEqual(node.archives(), {"archive": "200", "archive.next": "300"})
+        # The node moves on, and what is left of the failed run is built again.
+        node.durable = 350
+        self.publish(node, *self.FLAGS)
+        self.assertEqual(node.archives(), {"archive": "350", "archive.published-350": "200"})
+
+    def test_the_bucket_is_read_again_until_it_answers(self) -> None:
+        get, answers = self.store.get, [PublishError("timeout"), PublishError("timeout")]
+
+        def flaky(key: str) -> bytes:
+            if answers:
+                raise answers.pop()
+            return get(key)
+
+        node = _TestNode(300)
+        with self.failing_put(lands=True, then_get=flaky):
+            self.publish(node, *self.FLAGS)
+        self.assertEqual((node.archives(), answers), (self.ANCHORED, []))
+
+    def test_an_upload_with_an_unknown_result_is_reported_as_such(self) -> None:
+        def down(_key: str) -> bytes:
+            raise PublishError("no route to host")
+
+        get = self.store.get
+        node = _TestNode(300)
+        message = (
+            "cannot tell whether manifest.json WAS replaced .*connection reset.*: "
+            "no route to host.*manifests/manifest-200-"
+        )
+        with self.failing_put(lands=True, then_get=down):
+            with self.assertRaisesRegex(PublishError, message):
+                self.publish(node, *self.FLAGS)
+        self.assertEqual(node.archives()["archive"], "200")
+        # It had landed, and the next run finds out.
+        self.store.get = get
+        self.assertTrue(self.publish(node, *self.FLAGS).resumed)
+        self.assertEqual(node.archives(), self.ANCHORED)
+
+    def test_a_manifest_replaced_by_someone_else_is_detected(self) -> None:
+        other = json.dumps({**_test_manifest(), "updated_at": "2030-01-09T00:00:00Z"}).encode()
+        node = _TestNode(300)
+        with self.failing_put(lands=False, then_get=lambda _key: other):
+            with self.assertRaisesRegex(PublishError, "another publisher is active"):
+                self.publish(node, *self.FLAGS)
+        self.assertEqual(node.archives()["archive"], "200")
+
+    def test_a_run_that_died_after_the_swap_is_finished_by_the_next_one(self) -> None:
+        rename = Path.rename
+
+        def die_after_the_manifest(
+            store: _TestStore, source: Path, key: str, *headers: str
+        ) -> None:
+            put(store, source, key, *headers)
+            if key == self.manifest_key:
+                raise _Crash
+
+        put = _TestStore.put
+
+        def die_before(name: str) -> Callable[[Path, Path], Path]:
+            def replacement(path: Path, target: Path) -> Path:
+                if path.name == name:
+                    raise _Crash
+                return rename(path, target)
+
+            return replacement
+
+        def die(*_args: Any) -> None:
+            raise _Crash
+
+        old = {"archive": "200", "archive.next": "300"}
+        half = {"archive.next": "300", "archive.published-300": "200"}
+        for patch, left in (
+            ((_TestStore, "put", die_after_the_manifest), old),
+            ((Path, "rename", die_before("archive")), old),
+            ((Path, "rename", die_before("archive.next")), half),
+            ((_TestPublic, "get", die), self.ANCHORED),
+        ):
+            with self.subTest(left=left):
+                self.setUp()
+                node = _TestNode(300)
+                self.crash(node, *patch)
+                self.assertEqual(node.archives(), left)
+                published, writes = self.store.get(self.manifest_key), self.store.writes()
+                self.assertNotEqual(published, self.base)
+
+                self.assertTrue(self.publish(node, *self.FLAGS, "--dry-run").resumed)
+                self.assertEqual(node.archives(), left, "a dry run must not change anything")
+                for _ in range(2):
+                    outcome = self.publish(node, *self.FLAGS)
+                    self.assertEqual((outcome.resumed, outcome.target), (True, 300))
+                    self.assertEqual(node.archives(), self.ANCHORED)
+                self.assertEqual(os.listdir(self.root / "work"), [])
+                self.assertEqual(self.store.get(self.manifest_key), published)
+                self.assertEqual(self.store.writes(), writes)
+                self.assert_the_next_publish_works(node)
+
+    def test_a_run_that_died_while_building_the_next_archive_is_repeated(self) -> None:
+        node = _TestNode(300)
+        node.anchor_error = _Crash()
+        with self.assertRaises(_Crash):
+            self.publish(node, *self.FLAGS)
+        self.assertEqual(node.archives(), {"archive": "200", "archive.next": ""})
+        self.assertEqual(self.store.get(self.manifest_key), self.base)
+        node.anchor_error = None
+        self.assertFalse(self.publish(node, *self.FLAGS).resumed)
+        self.assertEqual(node.archives(), self.ANCHORED)
+
+    def test_a_copy_of_an_earlier_publish_is_not_taken_for_half_a_swap(self) -> None:
+        node = _TestNode(300)
+        self.publish(node, *self.FLAGS)
+        node.durable, node.anchor_error = 400, _Crash()
+        with self.assertRaises(_Crash):
+            self.publish(node, *self.FLAGS)
+        self.assertEqual(node.archives(), {**self.ANCHORED, "archive.next": ""})
+        node.anchor_error = None
+        self.assert_the_next_publish_works(node)
+
+    def test_half_a_swap_is_finished_after_the_node_tried_to_start(self) -> None:
+        node = _TestNode(300)
+        self.publish(node, *self.FLAGS)
+        node.archive.rename(node.home / "archive.next")
+        # The node creates an empty archive in place of the missing one, and then fails.
+        node.write_archive("archive", None)
+        self.assertTrue(self.publish(node, *self.FLAGS).resumed)
+        self.assertEqual(node.archives(), {**self.ANCHORED, "archive.unused-300": ""})
+        self.assert_the_next_publish_works(node)
+
+    def test_nothing_is_finished_unless_the_node_matches_the_catalog(self) -> None:
+        def stats_edit(old: str, new: str) -> Callable[[_TestNode], None]:
+            return lambda node: node.stats_edits.append((old, new))
+
+        def moved_on(node: _TestNode) -> None:
+            node.durable = 350
+
+        def behind(node: _TestNode) -> None:
+            node.archive_end = 299
+
+        def reorged(node: _TestNode) -> None:
+            node.reorged_reads = {node.hash_reads + 1}
+
+        def other_start(node: _TestNode) -> None:
+            (node.archive / "CURRENT").write_text("150")
+
+        def ahead(node: _TestNode) -> None:
+            # The next archive is in place, but the node already wrote to it.
+            node.archive_end = 301
+            (node.archive / "CURRENT").write_text("300")
+
+        next_root = _test_hash("root 300")
+        for change, message in (
+            (moved_on, "published segments end at 300.*snapshot-sync --state-only"),
+            (behind, "archive ends at block 299, not 300"),
+            (ahead, "already holds blocks up to 301"),
+            (reorged, "block 300 is 0x.*but the published one is"),
+            (other_start, "archive starts at block 150"),
+            (stats_edit(_test_hash(200), _test_hash("x")), "different block 200"),
+            (stats_edit(_test_hash("root 200"), _test_hash("x")), "different block 200"),
+            (stats_edit(next_root, _test_hash("x")), "different block 300"),
+            (stats_edit("4096", "8192"), "trie stride"),
+            (stats_edit("sparse", "plain"), "archive mode"),
+        ):
+            with self.subTest(message=message):
+                self.setUp()
+                node = _TestNode(300)
+                self.publish(node, "--mode", "full")
+                published = self.store.get(self.manifest_key)
+                change(node)
+                before = node.archives()
+                with self.assertRaisesRegex(PublishError, message):
+                    self.publish(node, *self.FLAGS)
+                self.assertEqual(node.archives(), before)
+                self.assertEqual(self.store.get(self.manifest_key), published)
+
+    def test_an_earlier_run_is_only_finished_for_the_block_that_was_asked_for(self) -> None:
+        node = _TestNode(300)
+        self.publish(node, "--mode", "full")
+        for block in ("299", "301"):
+            with self.assertRaisesRegex(PublishError, f"is {block}, but .* state is at block 300"):
+                self.publish(node, *self.FLAGS, "--target-block", block)
+        self.assertEqual(node.archives(), {"archive": "200"})
+        self.assertTrue(self.publish(node, *self.FLAGS, "--target-block", "300").resumed)
+        self.assertEqual(node.archives(), self.ANCHORED)
+
+    def test_half_a_swap_is_not_finished_with_another_archive(self) -> None:
+        node = _TestNode(300)
+        self.publish(node, *self.FLAGS)
+        shutil.rmtree(node.archive)
+        node.write_archive("archive.next", 290)
+        before = node.archives()
+        with self.assertRaisesRegex(PublishError, "not an archive for block 300"):
+            self.publish(node, *self.FLAGS)
+        self.assertEqual(node.archives(), before)
+
+    def test_a_node_that_was_started_meanwhile_stops_the_swap(self) -> None:
+        node = _TestNode(300)
+        build_next = node.build_next
+        with contextlib.ExitStack() as running:
+
+            def build(entry: dict[str, Any]) -> None:
+                build_next(entry)
+                running.enter_context(datadir_lock(node.home))
+
+            with unittest.mock.patch.object(node, "build_next", build):
+                self.assert_not_published("in use by an ethrex process", node, *self.FLAGS)
+        self.assertEqual(node.archives()["archive"], "200")
+
+    def test_a_request_to_stop_waits_until_the_next_archive_started(self) -> None:
+        put, node = self.store.put, _TestNode(300)
+
+        def stop(source: Path, key: str, *headers: str) -> None:
+            if key == self.manifest_key:
+                os.kill(os.getpid(), signal.SIGTERM)
+            put(source, key, *headers)
+
+        def terminate(_signal: int, _frame: Any) -> None:
+            raise Terminated
+
+        self.addCleanup(signal.signal, signal.SIGTERM, signal.signal(signal.SIGTERM, terminate))
+        with unittest.mock.patch.object(self.store, "put", stop):
+            with self.assertRaises(Terminated):
+                self.publish(node, *self.FLAGS)
+        self.assertNotEqual(self.store.get(self.manifest_key), self.base)
+        self.assertEqual(node.archives(), self.ANCHORED)
+
+    def test_only_the_newest_replaced_archive_is_kept(self) -> None:
+        node = _TestNode(300)
+        elsewhere = node.home / "elsewhere"
+        elsewhere.mkdir()
+        (elsewhere / "CURRENT").write_text("precious")
+        node.write_archive("archive.published-120", 0)
+        (node.home / "archive.published-200").symlink_to(elsewhere)
+        untouched = [
+            # Published nowhere, so the only copy.
+            "archive.published-130",
+            "archive.published-999",
+            "archive.published-0120",
+            "archive.published-120.bak",
+            "archive.published-120-old",
+            "archive.published-",
+            "archive.published-x120",
+            "archive2.published-120",
+            "archive-published-120",
+        ]
+        for name in untouched:
+            node.write_archive(name, 1)
+        self.publish(node, *self.FLAGS)
+        kept = {"archive", "archive.published-300", "archive.published-200", *untouched}
+        self.assertEqual(set(node.archives()), kept)
+        self.assertEqual((elsewhere / "CURRENT").read_text(), "precious")
+
+        (node.home / "archive.published-200").unlink()
+        node.durable = 400
+        self.publish(node, *self.FLAGS)
+        kept = {"archive", "archive.published-400", *untouched}
+        self.assertEqual(set(node.archives()), kept)
+
+    def test_replaced_archives_are_kept_unless_the_next_one_started(self) -> None:
+        rename = Path.rename
+
+        def failing(path: Path, target: Path) -> Path:
+            if path.name == "archive.next":
+                raise OSError(5, "Input/output error")
+            return rename(path, target)
+
+        node = _TestNode(300)
+        for block in (120, 200):
+            node.write_archive(f"archive.published-{block}", 0)
+        with unittest.mock.patch.object(Path, "rename", failing):
+            with self.assertRaisesRegex(PublishError, "starting the next archive failed: cannot"):
+                self.publish(node, *self.FLAGS)
+        left = {"archive", "archive.next", "archive.published-120", "archive.published-200"}
+        self.assertEqual(set(node.archives()), left)
+        self.publish(node, "--mode", "full", "--anchor-next")
+        self.assertEqual(node.archives(), self.ANCHORED)
+
+    def test_exports_of_abandoned_runs_are_deleted_before_new_ones_are_made(self) -> None:
+        work = self.root / "work"
+        work.mkdir()
+        elsewhere = self.root / "elsewhere"
+        elsewhere.mkdir()
+        (elsewhere / "bootstrap.tar.zst").write_bytes(b"precious")
+        (work / "mainnet-251-0123456789ab").symlink_to(elsewhere)
+
+        def leave(name: str, *files: str) -> str:
+            (work / name).mkdir()
+            for file in files:
+                (work / name / file).write_bytes(b"x")
+            return name
+
+        leave("mainnet-250-0123456789ab", "bootstrap-mainnet-00000000-250.tar.zst")
+        leave("mainnet-300-0123456789ab", ".partial-x", "bootstrap_meta.json")
+        leave("mainnet-190-0123456789ab", "seg_100_190.json")
+        history = leave("mainnet-260-0123456789ab", "seg_201_260.json")
+        untouched = {
+            "mainnet-251-0123456789ab",
+            leave("mainnet-252-0123456789ab", "bootstrap.tar.zst", KEPT_MARKER),
+            leave("mainnet-301-0123456789ab", "bootstrap.tar.zst"),
+            leave("mainnet-250-0123456789a", "bootstrap.tar.zst"),
+            leave("mainnet-253-0123456789AB", "bootstrap.tar.zst"),
+            leave("mainnet-0250-0123456789ab", "bootstrap.tar.zst"),
+            leave("mainnet-250-0123456789ab.bak", "bootstrap.tar.zst"),
+            leave("sepolia-250-0123456789ab", "bootstrap.tar.zst"),
+            leave("notes", "bootstrap.tar.zst"),
+        }
+        node = _TestNode(300)
+        node.corrupt_history = True
+        with self.assertRaisesRegex(PublishError, "does not match its SHA-256"):
+            self.publish(node, *self.FLAGS)
+        own = f"mainnet-300-{_test_hash(300)[2:14]}"
+        # History alone could still be published at block 260.
+        self.assertEqual(set(os.listdir(work)), {*untouched, history, own})
+
+        node.corrupt_history = False
+        self.publish(node, *self.FLAGS)
+        self.assertEqual(set(os.listdir(work)), untouched)
+        self.assertEqual((elsewhere / "bootstrap.tar.zst").read_bytes(), b"precious")
+
+    def test_exports_that_were_asked_for_are_kept(self) -> None:
+        node = _TestNode(300)
+        self.publish(node, *self.FLAGS, "--keep-work")
+        node.durable = 400
+        self.publish(node, *self.FLAGS)
+        name = f"mainnet-300-{_test_hash(300)[2:14]}"
+        self.assertEqual(os.listdir(self.root / "work"), [name])
+        self.assertIn("state-v6-300-ethrexdb.dat.zst", os.listdir(self.root / "work" / name))
+
+
+class SpaceTest(PublishCase):
+    """The preflight check, with small files and a small ``NEXT_ARCHIVE_BYTES``."""
+
+    NEXT = 5000
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.work = self.root / "not" / "created" / "yet"
+        self.node = _TestNode(300)
+        module = sys.modules[__name__]
+        for name, value in (
+            ("NEXT_ARCHIVE_BYTES", self.NEXT),
+            ("rpc_block", lambda _url, tag: (300, _test_hash(300)) if tag == "finalized" else None),
+        ):
+            patch = unittest.mock.patch.object(module, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+        # 100 blocks of history as big as the last segment's, the state, the code, the archive,
+        # and the bootstrap twice.
+        history = sum(entry["size_bytes"] for entry in listed_objects(_test_segment(100, 200)[0]))
+        self.history = history * 100 // 101
+        archive = len("200")
+        bootstrap = _test_manifest()["bootstraps"][0]["size_bytes"]
+        self.need = self.history + 1000 + 1000 + archive + 2 * bootstrap
+        self.need += self.need // 10
+
+    def check(self, work: int, datadir: int, *flags: str, shared: bool = False) -> None:
+        """Run the check with so many bytes free for the work dir and the datadir, which are on
+        one filesystem if ``shared``."""
+        existing = self.work if self.work.is_dir() else self.root
+        free = {existing: work, self.node.home: datadir}
+        devices = {existing: 1, self.node.home: 1 if shared else 2}
+        args = parse_args(
+            ["--work-dir", str(self.work), "--rpc-url", "https://rpc.example", *flags]
+        )
+        with (
+            unittest.mock.patch.object(
+                shutil, "disk_usage", lambda path: unittest.mock.Mock(free=free[path])
+            ),
+            unittest.mock.patch.object(
+                sys.modules[__name__], "device_of", lambda path: devices[path]
+            ),
+        ):
+            check_space(args, self.node, self.store, lambda _line: None)
+
+    def files(self) -> dict[Path, tuple[int, int, int]]:
+        found = [*self.root.rglob("*"), *self.node.home.parent.rglob("*")]
+        return {path: _fingerprint(path) for path in found}
+
+    def test_too_little_space_is_refused_and_nothing_is_changed(self) -> None:
+        self.node.write_archive("archive.published-120", 0)
+        with datadir_lock(self.node.home):
+            before = self.files()
+            self.check(self.need, self.NEXT, "--anchor-next")
+            with self.assertRaisesRegex(
+                PublishError, f"not enough disk space at {re.escape(str(self.root))}: "
+            ):
+                self.check(self.need - 1, 10**9, "--anchor-next")
+            with self.assertRaisesRegex(
+                PublishError, f"not enough disk space at {re.escape(str(self.node.home))}: "
+            ):
+                self.check(10**9, self.NEXT - 1, "--anchor-next")
+            self.assertEqual(self.files(), before)
+        self.assertEqual((self.node.commands, self.node.exports), ([], []))
+        self.assertEqual(self.store.events, [])
+
+    def test_directories_on_one_filesystem_share_its_space(self) -> None:
+        both = self.need + self.NEXT
+        self.check(both, both, "--anchor-next", shared=True)
+        with self.assertRaisesRegex(
+            PublishError, f"{re.escape(str(self.root))} and {re.escape(str(self.node.home))}"
+        ):
+            self.check(both - 1, both - 1, "--anchor-next", shared=True)
+
+    def test_space_that_the_run_frees_or_reuses_counts_as_free(self) -> None:
+        abandoned = self.work / "mainnet-250-0123456789ab"
+        abandoned.mkdir(parents=True)
+        (abandoned / "bootstrap.tar.zst").write_bytes(b"x" * 700)
+        other = self.work / "mainnet-250-0123456789ab.bak"
+        other.mkdir()
+        (other / "bootstrap.tar.zst").write_bytes(b"x" * 700)
+        self.check(self.need - 700, 0)
+        with self.assertRaisesRegex(PublishError, "not enough disk space"):
+            self.check(self.need - 701, 0)
+
+    def test_history_alone_needs_space_for_nothing_else(self) -> None:
+        shutil.rmtree(self.node.home)
+        need = self.history + self.history // 10
+        self.check(need, 0, "--mode", "history-only")
+        with self.assertRaisesRegex(PublishError, "not enough disk space"):
+            self.check(need - 1, 0, "--mode", "history-only")
+
+    def test_a_node_without_the_files_to_publish_is_refused(self) -> None:
+        (self.node.home / "ethrexdb.code").rename(self.node.home / "moved")
+        with self.assertRaisesRegex(PublishError, "has no ethrexdb.code"):
+            self.check(10**9, 10**9)
+        (self.node.home / "moved").rename(self.node.home / "ethrexdb.code")
+        self.node.archive.rename(self.node.home / "archive.next")
+        self.check(10**9, 10**9)
+        (self.node.home / "archive.next").rename(self.node.home / "moved")
+        with self.assertRaisesRegex(PublishError, "there is no archive"):
+            self.check(10**9, 10**9)
+
+    def test_holes_in_files_take_no_space(self) -> None:
+        path = self.root / "sparse"
+        with path.open("wb") as handle:
+            handle.truncate(1024**3)
+        self.assertLess(used_bytes(path), 1024**2)
+        self.assertEqual(used_bytes(self.root / "missing"), 0)
+
+    @unittest.skipUnless(_UNIT.is_file(), f"needs {_UNIT.name}")
+    def test_the_service_checks_the_space_before_it_stops_the_node(self) -> None:
+        text = _UNIT.read_text(encoding="utf-8").replace("\\\n", " ")
+        settings = [
+            line.partition("=")[::2] for line in text.splitlines() if re.match(r"[A-Z]\w+=", line)
+        ]
+        before = [value for name, value in settings if name == "ExecStartPre"]
+        preflight = next(i for i, value in enumerate(before) if " --preflight " in value)
+        stop = next(i for i, value in enumerate(before) if "systemctl stop" in value)
+        self.assertLess(preflight, stop)
+        # Both commands get the same options, so that the check is for what the run does.
+        command = dict(settings)["ExecStart"].split()
+        checked = before[preflight].split()
+        checked.remove("--preflight")
+        self.assertEqual(
+            [word for word in command if word not in checked], ["--gc", "--gc-grace-hours", "24"]
+        )
+        self.assertEqual([word for word in checked if word not in command], [])
+        for name in ("TimeoutStartSec", "TimeoutStopSec"):
+            self.assertRegex(dict(settings)[name], r"^[0-9]+(h|min)$")
 
 
 class LocalFilesTest(unittest.TestCase):
@@ -2726,10 +3811,11 @@ class ReportTest(unittest.TestCase):
     R2 = SecretsTest.VALUES
 
     def run_main(
-        self, *flags: str, result: Any = None, post: Any = None
+        self, *flags: str, result: Any = None, post: Any = None, run: Any = None
     ) -> tuple[int, str, list[urllib.request.Request]]:
-        """``main`` with ``run_publish`` giving or raising ``result`` and the webhook ``post``:
-        the exit code, everything printed, and the requests the webhook got."""
+        """``main`` with ``run`` in place of ``run_publish``, or with that giving or raising
+        ``result``, and the webhook raising ``post``: the exit code, everything printed, and the
+        requests the webhook got."""
         requests: list[urllib.request.Request] = []
 
         def urlopen(request: urllib.request.Request, timeout: float) -> Any:
@@ -2745,7 +3831,9 @@ class ReportTest(unittest.TestCase):
             unittest.mock.patch.dict(os.environ, {**self.R2, "SLACK_WEBHOOK_URL": self.WEBHOOK}),
             unittest.mock.patch.object(urllib.request, "urlopen", urlopen),
             unittest.mock.patch.object(shutil, "which", return_value="/bin/true"),
-            unittest.mock.patch.object(sys.modules[__name__], "run_publish", side_effect=[result]),
+            unittest.mock.patch.object(
+                sys.modules[__name__], "run_publish", side_effect=run or [result]
+            ),
             contextlib.redirect_stdout(output),
             contextlib.redirect_stderr(output),
         ):
@@ -2848,6 +3936,46 @@ class ReportTest(unittest.TestCase):
         section = report.payload()["blocks"][1]["text"]["text"]
         self.assertTrue(section.endswith("*Elapsed:* 1s"))
 
+    def test_a_finished_earlier_run_is_reported_as_such(self) -> None:
+        outcome = Outcome(target=26703112, resumed=True)
+        code, _, requests = self.run_main(result=outcome)
+        self.assertEqual((code, len(requests)), (0, 1))
+        text = self.text_of(requests[0])
+        self.assertIn("finished the publish of an earlier run", text)
+        self.assertIn("*Block:* `26703112`", text)
+        self.assertNotIn("Rollback", text)
+
+    def test_a_run_ended_by_sigterm_is_reported(self) -> None:
+        self.addCleanup(signal.signal, signal.SIGTERM, signal.getsignal(signal.SIGTERM))
+
+        def hang(*_args: Any) -> None:
+            os.kill(os.getpid(), signal.SIGTERM)
+            time.sleep(30)
+
+        code, output, requests = self.run_main(run=hang)
+        self.assertEqual((code, len(requests)), (143, 1))
+        self.assertIn("stopped by SIGTERM", output)
+        self.assertIn("stopped by SIGTERM", self.text_of(requests[0]))
+
+    def test_the_preflight_check_only_reports_a_failure(self) -> None:
+        def published(*_args: Any) -> None:
+            self.fail("--preflight must not publish")
+
+        checked = []
+        for failure in (None, PublishError("not enough disk space: 1 B free")):
+
+            def check(*args: Any) -> None:
+                checked.append(args)
+                if failure is not None:
+                    raise failure
+
+            with unittest.mock.patch.object(sys.modules[__name__], "check_space", check):
+                code, output, requests = self.run_main("--preflight", run=published)
+            self.assertEqual((code, len(requests)), (0, 0) if failure is None else (1, 1))
+        self.assertEqual(len(checked), 2)
+        self.assertIn("ERROR: not enough disk space", output)
+        self.assertIn("not enough disk space", self.text_of(requests[0]))
+
     def test_a_dry_run_or_no_webhook_posts_nothing(self) -> None:
         for flags in (["--dry-run"], ["--slack-webhook", ""]):
             code, _, requests = self.run_main(*flags, result=self.outcome())
@@ -2863,7 +3991,7 @@ class ReportTest(unittest.TestCase):
 class NextArchiveTest(unittest.TestCase):
     """The archive swap, with a script in place of ``ethrex``."""
 
-    STATS = ArchiveStats("sparse", 4096, 200, 300, 200, _test_hash(200), None, False, 300)
+    ENTRY = _test_file("archive/archive-sparse-4096-200-300.tar.zst", 300, from_block=200)
 
     def setUp(self) -> None:
         scratch = tempfile.TemporaryDirectory()
@@ -2884,7 +4012,9 @@ class NextArchiveTest(unittest.TestCase):
             f'  mkdir "$2" && echo next > "$2/CURRENT"; exit {anchor_code}\n'
             "fi\n"
             "echo 'mode               sparse'\necho 'trie stride        4096 blocks'\n"
+            "echo 'archived blocks    none yet; serves from block 300'\n"
             f"echo 'pivot base         300 ({anchored}, state {_test_hash('root 300')})'\n"
+            "echo 'disk edge block    300'\n"
         )
         script.chmod(0o755)
         args = parse_args(["--datadir", str(self.root), "--ethrex-bin", str(script)])
@@ -2895,7 +4025,10 @@ class NextArchiveTest(unittest.TestCase):
         return {path.name: (path / "CURRENT").read_text().strip() for path in found}
 
     def test_the_new_archive_takes_the_place_of_the_published_one(self) -> None:
-        kept = self.node().anchor_next(300, _test_hash(300), self.STATS)
+        node = self.node()
+        node.build_next(self.ENTRY)
+        self.assertEqual(self.files(), {"archive": "published", "archive.next": "next"})
+        kept = node.install_next(300)
         self.assertEqual(kept.name, "archive.published-300")
         self.assertEqual(self.files(), {"archive": "next", "archive.published-300": "published"})
         anchor = self.calls.read_text().splitlines()[0]
@@ -2905,7 +4038,7 @@ class NextArchiveTest(unittest.TestCase):
     def test_a_failed_or_wrong_anchor_leaves_the_archive_in_place(self) -> None:
         for node in (self.node(anchor_code=1), self.node(anchored=_test_hash("other"))):
             with self.assertRaises(PublishError):
-                node.anchor_next(300, _test_hash(300), self.STATS)
+                node.build_next(self.ENTRY)
             self.assertEqual(self.files(), {"archive": "published"})
 
     def test_a_failed_swap_is_undone(self) -> None:
@@ -2916,21 +4049,29 @@ class NextArchiveTest(unittest.TestCase):
                 raise OSError(5, "Input/output error")
             return rename(path, target)
 
+        node = self.node()
+        node.build_next(self.ENTRY)
         with unittest.mock.patch.object(Path, "rename", failing):
             with self.assertRaisesRegex(PublishError, "Input/output error"):
-                self.node().anchor_next(300, _test_hash(300), self.STATS)
-        self.assertEqual(self.files(), {"archive": "published"})
+                node.install_next(300)
+        self.assertEqual(self.files(), {"archive": "published", "archive.next": "next"})
 
-    def test_existing_directories_are_never_replaced(self) -> None:
-        for name in ("archive.next", "archive.published-300"):
-            path = self.archive.with_name(name)
-            path.mkdir()
-            (path / "CURRENT").write_text("older")
-            before = self.files()
-            with self.assertRaisesRegex(PublishError, "already exists"):
-                self.node().anchor_next(300, _test_hash(300), self.STATS)
-            self.assertEqual(self.files(), before)
-            shutil.rmtree(path)
+    def test_only_a_directory_of_an_unfinished_run_is_replaced(self) -> None:
+        kept, following = (
+            self.archive.with_name(name) for name in ("archive.published-300", "archive.next")
+        )
+        following.mkdir()
+        (following / "CURRENT").write_text("unfinished")
+        self.node().build_next(self.ENTRY)
+        self.assertEqual(self.files()["archive.next"], "next")
+        shutil.rmtree(following)
+
+        for path, message in ((kept, "already exists"), (following, "is not a directory")):
+            path.symlink_to(self.archive)
+            with self.assertRaisesRegex(PublishError, message):
+                self.node().build_next(self.ENTRY)
+            self.assertEqual(self.files(), {"archive": "published", path.name: "published"})
+            path.unlink()
 
 
 def run_self_test() -> int:
@@ -2940,6 +4081,8 @@ def run_self_test() -> int:
         SecretsTest,
         GarbageCollectionTest,
         PublishTest,
+        AfterTheSwapTest,
+        SpaceTest,
         LocalFilesTest,
         ReportTest,
         NextArchiveTest,
@@ -2958,12 +4101,18 @@ def run_self_test() -> int:
 
 
 def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(
+    parser = RedactingParser(
         description="Extend a published archive snapshot catalog to a newer block"
     )
     add = parser.add_argument
     add("--self-test", action="store_true", help="run the offline self-tests and exit")
     add("--dry-run", action="store_true", help="show the plan; export, upload and delete nothing")
+    add(
+        "--preflight",
+        action="store_true",
+        help="only check that the disk has room for a publish with these options; the node can "
+        "be running",
+    )
     add(
         "--mode",
         choices=("full", "history-only"),
@@ -2978,7 +4127,7 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     add(
         "--datadir",
         type=Path,
-        default=Path("./archive_multisync_data/el"),
+        default=Path("./archive-data"),
         help="the --datadir the node runs with (its database is in <datadir>/<network>)",
     )
     add(
@@ -2997,7 +4146,7 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         "--rpc-url",
         default=os.environ.get(RPC_VARIABLE) or None,
         help="independent RPC to check finality and the target's hash against "
-        f"(default: {RPC_VARIABLE})",
+        f"(default: {RPC_VARIABLE}, which unlike this option does not show in the process list)",
     )
     add("--history-segment-blocks", type=int, default=DEFAULT_HISTORY_SEGMENT_BLOCKS)
     add("--fork-label", help="label of new history segments (default: newest active fork)")
@@ -3013,7 +4162,8 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         "--anchor-next",
         action="store_true",
         help="after a full publish, replace the node's archive with one that starts at the "
-        "published block, as the next full publish needs; the current one is kept beside it",
+        "published block, as the next full publish needs; the current one is kept beside it, and "
+        "those that earlier publishes replaced are deleted",
     )
 
     target = parser.add_argument_group("destination")
@@ -3047,6 +4197,8 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         parser.error("--r2-prefix must be a plain path such as mainnet/v1")
     if args.anchor_next and (args.mode != "full" or args.archive_delta_dir is not None):
         parser.error("--anchor-next needs --mode full and the node's own archive")
+    if args.preflight and args.dry_run:
+        parser.error("--preflight and --dry-run exclude each other")
     if args.history_segment_blocks < 1:
         parser.error("--history-segment-blocks must be positive")
     if not args.gc_grace_hours >= MIN_GC_GRACE_HOURS:
@@ -3080,6 +4232,12 @@ def main(argv: Optional[list[str]] = None) -> int:
         elapsed = time.monotonic() - started
         notify_slack(webhook, failure_report(label, reason, elapsed, secrets), log)
 
+    def terminate(_signal: int, _frame: Any) -> NoReturn:
+        # Another one must not cut the report short.
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        raise Terminated
+
+    signal.signal(signal.SIGTERM, terminate)
     try:
         store = open_store(args)
         if store is not None:
@@ -3091,6 +4249,9 @@ def main(argv: Optional[list[str]] = None) -> int:
             return 0
         for tool in ("zstd", args.ethrex_bin):
             require(shutil.which(tool) is not None, f"{tool} not found")
+        if args.preflight:
+            check_space(args, node, store, log)
+            return 0
         with work_dir_lock(args.work_dir):
             outcome = run_publish(args, node, store, public, log)
     except PublishError as exc:
@@ -3099,6 +4260,9 @@ def main(argv: Optional[list[str]] = None) -> int:
     except KeyboardInterrupt:
         print("interrupted", file=sys.stderr)
         return 130
+    except Terminated:
+        failed("stopped by SIGTERM before it was done")
+        return 143
     except Exception as exc:
         print(redact(traceback.format_exc(), secrets), file=sys.stderr)
         failed(f"{type(exc).__name__}: {exc}")

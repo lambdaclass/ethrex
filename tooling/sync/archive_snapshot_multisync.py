@@ -4,7 +4,8 @@
 Mirrors the operational workflow of ``tooling/sync/docker_monitor.py`` (multisync),
 adapted for bare-metal or containerized ``ethrex archive snapshot-sync`` nodes:
 
-  1. Wipe the EL datadir cleanly (starting from zero).
+  1. Wipe the EL datadir cleanly (starting from zero). Only a directory that holds the marker
+     file this script creates in an empty one is ever wiped.
   2. Restore the full archive from a snapshot ``manifest.json`` via
      ``ethrex archive snapshot-sync`` while recording RSS/CPU/disk telemetry.
   3. Boot the live archive node connected to an Engine API consensus client and
@@ -32,22 +33,40 @@ adapted for bare-metal or containerized ``ethrex archive snapshot-sync`` nodes:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import dataclasses
+import fcntl
+import io
 import json
 import os
 import re
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
+import tempfile
 import time
+import traceback
+import unittest
+import unittest.mock
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Iterator, Optional
+
+from publish_archive_snapshot import (
+    NEEDS_MAKE,
+    RPC_VARIABLE,
+    RedactingParser,
+    make_with_reference_rpc,
+    redact,
+    scrubbed_environ,
+    url_secrets,
+)
 
 # ---------------------------------------------------------------------------
 # Pure-Python Keccak-256 (Ethereum original 0x01 padding, NOT NIST SHA3-256)
@@ -487,7 +506,7 @@ def fetch_header_via_rpc(url: str, block_num: int, timeout: int = 30) -> dict[st
         return res
     res = rpc_call(url, "eth_getBlockByNumber", [bhex, False], timeout=timeout)
     if not isinstance(res, dict) or not res.get("stateRoot"):
-        raise RuntimeError(f"missing header for block {block_num} on {url}")
+        raise RuntimeError(f"missing header for block {block_num}")
     return res
 
 
@@ -1022,7 +1041,11 @@ def run_live_validation_gate(
     if reference_rpc:
         for b in sorted({from_block, durable_block, live_tip}):
             h_loc = fetch_header_via_rpc(rpc_url, b, timeout=rpc_timeout)
-            h_ref = fetch_header_via_rpc(reference_rpc, b, timeout=rpc_timeout)
+            try:
+                h_ref = fetch_header_via_rpc(reference_rpc, b, timeout=rpc_timeout)
+            except Exception as exc:
+                rep.failures.append(f"reference RPC header {b}: {exc}")
+                continue
             if h_loc["hash"].lower() != h_ref["hash"].lower() or h_loc["stateRoot"].lower() != h_ref["stateRoot"].lower():
                 rep.failures.append(f"block {b} header mismatch vs reference RPC")
             else:
@@ -1183,6 +1206,8 @@ def run_live_validation_gate(
         rep.timings_sec["chain_history"] = round(time.monotonic() - t4, 3)
 
     rep.timings_sec["total_live_validation"] = round(time.monotonic() - t_total, 3)
+    # These are printed, logged and posted, and errors can quote the URL, which can hold a key.
+    rep.failures = [redact(failure, url_secrets(reference_rpc)) for failure in rep.failures]
     rep.passed = len(rep.failures) == 0
     return rep
 
@@ -1191,15 +1216,112 @@ def run_live_validation_gate(
 # Managed Node Lifecycle & Loop Runner
 # ---------------------------------------------------------------------------
 
-def safe_wipe_datadir(datadir: Path) -> None:
-    """Fail-closed wipe of an EL datadir (refuses root, home, or shallow system paths)."""
-    resolved = datadir.resolve()
-    home = Path.home().resolve()
-    if resolved in (Path("/"), home) or len(resolved.parts) < 3:
-        raise ValueError(f"refusing to wipe unsafe datadir path: {resolved}")
-    if resolved.exists():
-        shutil.rmtree(resolved)
-    resolved.mkdir(parents=True, exist_ok=True)
+MARKER_NAME = ".ethrex_multisync_disposable"
+NODE_LOCK_NAME = ".ethrex_datadir.lock"
+MARKER_TEXT = """\
+Everything else in this directory is deleted at the start of every cycle of
+archive_snapshot_multisync.py. It wipes no directory without this file.
+"""
+
+
+class WipeRefused(Exception):
+    """The datadir may hold something that is not this loop's. Nothing in it was changed."""
+
+
+class DisposableDatadir:
+    """The datadir of the loop, which is wiped at the start of every cycle.
+
+    Only a directory with a marker file in it is wiped, and only an empty or new directory gets
+    one, so the data of another node is never deleted by mistake. The marker outlives every
+    wipe. It is also what the loop holds a lock on, so that two of them never share a datadir.
+    """
+
+    def __init__(self, datadir: str) -> None:
+        self.path = Path(datadir)
+        self._marker = self.path / MARKER_NAME
+        self._handle: Optional[int] = None
+
+    def __enter__(self) -> DisposableDatadir:
+        self._check_path()
+        if not self.path.exists() or not any(self.path.iterdir()):
+            self.path.mkdir(parents=True, exist_ok=True)
+            # Another loop can have created it since.
+            with contextlib.suppress(FileExistsError), self._marker.open("x") as fh:
+                fh.write(MARKER_TEXT)
+        self._check_marker()
+        handle = os.open(self._marker, os.O_RDWR | os.O_NOFOLLOW)
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            os.close(handle)
+            raise WipeRefused(f"another multisync loop is using {self.path}") from None
+        self._handle = handle
+        return self
+
+    def __exit__(self, *_exc: Any) -> None:
+        os.close(self._handle)
+        self._handle = None
+
+    def _check_path(self) -> None:
+        """Refuse root, the home directory, what contains it, and shallow system paths."""
+        resolved, home = self.path.resolve(), Path.home().resolve()
+        if resolved in (home, *home.parents) or len(resolved.parts) < 3:
+            raise WipeRefused(f"refusing to wipe unsafe datadir path: {resolved}")
+        if self.path.is_symlink():
+            raise WipeRefused(f"refusing to wipe {self.path}: it is a symlink")
+        if self.path.exists() and not self.path.is_dir():
+            raise WipeRefused(f"refusing to wipe {self.path}: it is not a directory")
+
+    def _check_marker(self) -> None:
+        try:
+            marked = stat.S_ISREG(self._marker.lstat().st_mode)
+        except FileNotFoundError:
+            marked = False
+        if not marked:
+            raise WipeRefused(
+                f"refusing to wipe {self.path}: it is not empty and has no {MARKER_NAME} file, so "
+                "it may belong to a node. Use an empty or new directory, or create that file if "
+                "everything in there can be deleted"
+            )
+
+    def wipe(self) -> None:
+        """Delete everything but the marker."""
+        self._check_path()
+        self._check_marker()
+        if not os.path.samestat(os.fstat(self._handle), self._marker.lstat()):
+            raise WipeRefused(f"{self._marker} was replaced since this loop locked it")
+        with self._node_locks():
+            for entry in list(os.scandir(self.path)):
+                if entry.name == MARKER_NAME:
+                    continue
+                if entry.is_dir(follow_symlinks=False):
+                    shutil.rmtree(entry.path)
+                else:
+                    os.unlink(entry.path)
+
+    @contextlib.contextmanager
+    def _node_locks(self) -> Iterator[None]:
+        """Hold the lock of every node that has its files here, so that none is running.
+
+        A node locks the directory with its files: the datadir itself or, for a public network,
+        the subdirectory with the name of the network.
+        """
+        handles = []
+        try:
+            for lock in (self.path / NODE_LOCK_NAME, *self.path.glob(f"*/{NODE_LOCK_NAME}")):
+                try:
+                    handles.append(os.open(lock, os.O_RDWR))
+                    fcntl.flock(handles[-1], fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except FileNotFoundError:
+                    continue
+                except BlockingIOError:
+                    raise WipeRefused(
+                        f"refusing to wipe {self.path}: a running node holds {lock}"
+                    ) from None
+            yield
+        finally:
+            for handle in handles:
+                os.close(handle)
 
 
 def stop_process_gracefully(proc: subprocess.Popen[Any], timeout_sec: int = 90) -> int:
@@ -1253,7 +1375,37 @@ def build_live_ethrex_cmd(args: argparse.Namespace) -> list[str]:
     return cmd
 
 
-def run_single_cycle(args: argparse.Namespace, run_count: int, run_id: str) -> dict[str, Any]:
+def build_snapshot_sync_cmd(args: argparse.Namespace) -> list[str]:
+    cmd = [
+        str(args.ethrex_bin),
+        "archive",
+        "snapshot-sync",
+        "--manifest-url", args.manifest_url,
+        "--network", args.network,
+        "--datadir", str(args.datadir),
+        "--storage-backend", "ethrexdb",
+        "--archive",
+        "--archive.mode", args.archive_mode,
+        "--archive.trie-stride", str(args.trie_stride),
+        "--concurrency", str(args.concurrency),
+        "--chunk-mib", str(args.chunk_mib),
+    ]
+    if args.manifest_sha256:
+        cmd += ["--manifest-sha256", args.manifest_sha256]
+    if args.from_fork:
+        cmd += ["--from-fork", args.from_fork]
+    elif args.from_block is not None:
+        cmd += ["--from-block", str(args.from_block)]
+    if args.state_only:
+        cmd += ["--state-only"]
+    if getattr(args, "history", "none").lower() not in ("none", "off", ""):
+        cmd += ["--history", args.history]
+    return cmd
+
+
+def run_single_cycle(
+    args: argparse.Namespace, disposable: DisposableDatadir, run_count: int, run_id: str
+) -> dict[str, Any]:
     run_dir = Path(args.logs_dir) / f"run_{run_id}"
     run_dir.mkdir(parents=True, exist_ok=True)
     telemetry_path = run_dir / "telemetry.jsonl"
@@ -1309,7 +1461,13 @@ def run_single_cycle(args: argparse.Namespace, run_count: int, run_id: str) -> d
     summary["blocks"]["durable_snapshot_block"] = durable_block
 
     datadir = Path(args.datadir)
-    safe_wipe_datadir(datadir)
+    try:
+        disposable.wipe()
+    except WipeRefused as exc:
+        summary["error"] = str(exc)
+        # The next cycle would be refused as well.
+        summary["fatal"] = True
+        return summary
     avail_gib = free_disk_gib(datadir)
     if avail_gib < args.min_free_gib:
         summary["error"] = f"insufficient disk space: {avail_gib:.1f} GiB free < {args.min_free_gib:.1f} GiB required"
@@ -1319,35 +1477,14 @@ def run_single_cycle(args: argparse.Namespace, run_count: int, run_id: str) -> d
     # Stage 1: Snapshot Sync from zero
     # ------------------------------------------------------------------
     print(f"[{utc_now_iso()}] Run #{run_count} ({run_id}) Stage 1/4: archive snapshot-sync from zero -> #{durable_block}", flush=True)
-    snap_cmd = [
-        str(ethrex_bin),
-        "archive",
-        "snapshot-sync",
-        "--manifest-url", args.manifest_url,
-        "--network", args.network,
-        "--datadir", str(datadir),
-        "--storage-backend", "ethrexdb",
-        "--archive",
-        "--archive.mode", args.archive_mode,
-        "--archive.trie-stride", str(args.trie_stride),
-        "--concurrency", str(args.concurrency),
-        "--chunk-mib", str(args.chunk_mib),
-    ]
-    if args.manifest_sha256:
-        snap_cmd += ["--manifest-sha256", args.manifest_sha256]
-    if args.from_fork:
-        snap_cmd += ["--from-fork", args.from_fork]
-    elif args.from_block is not None:
-        snap_cmd += ["--from-block", str(args.from_block)]
-    if args.state_only:
-        snap_cmd += ["--state-only"]
-    if getattr(args, "history", "none").lower() not in ("none", "off", ""):
-        snap_cmd += ["--history", args.history]
+    snap_cmd = build_snapshot_sync_cmd(args)
+    # The nodes have no use for the reference RPC and the webhooks.
+    node_env = scrubbed_environ()
 
     t_snap_start = time.monotonic()
     snap_log = run_dir / "snapshot_sync.log"
     with snap_log.open("w", encoding="utf-8") as lf:
-        snap_proc = subprocess.Popen(snap_cmd, stdout=lf, stderr=subprocess.STDOUT)
+        snap_proc = subprocess.Popen(snap_cmd, stdout=lf, stderr=subprocess.STDOUT, env=node_env)
         snap_deadline = t_snap_start + args.sync_timeout_min * 60
         while snap_proc.poll() is None:
             record_telemetry("snapshot_sync", snap_proc.pid)
@@ -1370,7 +1507,7 @@ def run_single_cycle(args: argparse.Namespace, run_count: int, run_id: str) -> d
     # ------------------------------------------------------------------
     print(f"[{utc_now_iso()}] Stage 2/4: booting live archive node & catching up to tip", flush=True)
     live_cmd = build_live_ethrex_cmd(args)
-    live_env = os.environ.copy()
+    live_env = dict(node_env)
     if args.ethrexdb_cache_bytes:
         live_env["ETHREXDB_CACHE_BYTES"] = str(args.ethrexdb_cache_bytes)
 
@@ -1546,6 +1683,7 @@ def run_single_cycle(args: argparse.Namespace, run_count: int, run_id: str) -> d
                 ],
                 stderr=subprocess.STDOUT,
                 timeout=60,
+                env=node_env,
             ).decode(errors="replace")
             (run_dir / "archive_stats.txt").write_text(stats_out, encoding="utf-8")
             val.archive_stats_summary = " | ".join(
@@ -1579,6 +1717,7 @@ def run_single_cycle(args: argparse.Namespace, run_count: int, run_id: str) -> d
                 stderr=subprocess.STDOUT,
                 text=True,
                 timeout=1800,
+                env=node_env,
             )
             verify_log.write_text(v_proc.stdout, encoding="utf-8")
             val.timings_sec["offline_verify"] = round(time.monotonic() - t_off, 3)
@@ -1651,7 +1790,9 @@ def run_single_cycle(args: argparse.Namespace, run_count: int, run_id: str) -> d
         )
         return summary
     finally:
-        if not keep_running_on_error and live_proc.poll() is None:
+        # A node left running for inspection would keep the next cycle from wiping its datadir.
+        keep_running = keep_running_on_error and not args.continue_on_failure
+        if not keep_running and live_proc.poll() is None:
             stop_process_gracefully(live_proc, timeout_sec=90)
         live_fh.close()
         (run_dir / "summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
@@ -1692,10 +1833,10 @@ def next_run_count(logs_dir: Path) -> int:
 
 
 # ---------------------------------------------------------------------------
-# Built-in Cryptographic & Planner Self-Tests
+# Built-in Self-Tests: offline, on temporary directories
 # ---------------------------------------------------------------------------
 
-def run_self_test() -> None:
+def check_crypto_and_planner() -> None:
     # 1. Keccak-256 test vectors
     assert keccak256(b"").hex() == "c5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470"
     assert keccak256(b"abc").hex() == "4e03657aea45a94fc7d47ba826c8d667c0d1e6e33a64a036ec44f58fa12d6c45"
@@ -1747,23 +1888,390 @@ def run_self_test() -> None:
     for req in (0, 23_928_888, 26_675_588, 26_675_589, 26_676_500):
         assert req in flat_h and req in proof_h, f"missing required height {req}"
     assert len(proof_h) <= 16
-    print("SELF-TEST PASS: Keccak-256, RLP, MPT inclusion/exclusion/tamper, height planner OK")
+
+
+class CryptoAndPlannerTest(unittest.TestCase):
+    def test_keccak_rlp_mpt_bloom_and_height_planner(self) -> None:
+        check_crypto_and_planner()
+
+
+class DatadirTest(unittest.TestCase):
+    def setUp(self) -> None:
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.root = Path(scratch.name).resolve()
+        self.datadir = self.root / "data" / "el"
+        self.marker = self.datadir / MARKER_NAME
+
+    def fill(self) -> None:
+        """Put the files of a node into the datadir, which need not exist."""
+        for name in (
+            "mainnet/archive/000012.sst",
+            "mainnet/ethrexdb.dat",
+            "mainnet/.snapshot_sync/journal.json",
+            ".snapshot_sync/journal.json",
+            "node.key",
+        ):
+            path = self.datadir / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(name)
+
+    def tree(self) -> dict[str, Any]:
+        found = {}
+        for path in sorted(self.root.rglob("*")):
+            info = path.lstat()
+            found[str(path)] = (info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns)
+        return found
+
+    def wipe(self) -> None:
+        with DisposableDatadir(str(self.datadir)) as disposable:
+            disposable.wipe()
+
+    def assert_refused(self, message: str) -> None:
+        before = self.tree()
+        with self.assertRaisesRegex(WipeRefused, message):
+            self.wipe()
+        self.assertEqual(self.tree(), before, "a refusal must not change anything")
+
+    def test_a_directory_with_unknown_contents_is_refused(self) -> None:
+        self.fill()
+        self.assert_refused(f"not empty and has no {MARKER_NAME} file")
+
+        # Saying that everything can be deleted makes it a directory of the loop.
+        self.marker.touch()
+        self.wipe()
+        self.assertEqual(os.listdir(self.datadir), [MARKER_NAME])
+
+    def test_a_new_or_empty_directory_is_marked_and_the_marker_survives(self) -> None:
+        for exists in (False, True):
+            if exists:
+                self.datadir.mkdir(parents=True)
+            for _ in range(2):
+                self.wipe()
+                self.assertEqual(os.listdir(self.datadir), [MARKER_NAME])
+                self.fill()
+                (self.datadir / "link").symlink_to(self.root)
+            shutil.rmtree(self.datadir)
+
+    def test_an_interrupted_wipe_leaves_the_directory_marked(self) -> None:
+        self.wipe()
+        self.fill()
+
+        def interrupted(_path: str) -> None:
+            raise KeyboardInterrupt
+
+        with unittest.mock.patch.object(shutil, "rmtree", interrupted):
+            with self.assertRaises(KeyboardInterrupt):
+                self.wipe()
+        self.assertTrue((self.datadir / "mainnet").is_dir())
+        self.assertTrue(self.marker.is_file())
+        self.wipe()
+        self.assertEqual(os.listdir(self.datadir), [MARKER_NAME])
+
+    def test_symlinks_are_refused_and_never_followed(self) -> None:
+        elsewhere = self.root / "elsewhere"
+        elsewhere.mkdir()
+        self.datadir.parent.mkdir()
+        self.datadir.symlink_to(elsewhere)
+        self.assert_refused("it is a symlink")
+        (elsewhere / MARKER_NAME).touch()
+        self.assert_refused("it is a symlink")
+        self.datadir.unlink()
+
+        self.datadir.mkdir()
+        self.marker.symlink_to(elsewhere / MARKER_NAME)
+        self.assert_refused("has no .* file")
+        self.marker.unlink()
+
+        (elsewhere / "ethrexdb.dat").write_text("precious")
+        self.wipe()
+        (self.datadir / "mainnet").symlink_to(elsewhere)
+        self.wipe()
+        self.assertEqual(os.listdir(self.datadir), [MARKER_NAME])
+        self.assertEqual((elsewhere / "ethrexdb.dat").read_text(), "precious")
+
+    def test_unsafe_paths_are_refused(self) -> None:
+        home = self.root / "home" / "user"
+        home.mkdir(parents=True)
+        with unittest.mock.patch.object(Path, "home", return_value=home):
+            for path in ("/", "/usr", str(home), str(home.parent), f"{home}/x/.."):
+                with self.subTest(path=path):
+                    self.datadir = Path(parse_args(["--datadir", path]).datadir)
+                    with unittest.mock.patch.object(Path, "mkdir", side_effect=AssertionError):
+                        with self.assertRaisesRegex(WipeRefused, "unsafe datadir path"):
+                            self.wipe()
+        self.datadir = self.root / "file"
+        self.datadir.write_text("x")
+        self.assert_refused("it is not a directory")
+
+    def test_two_loops_cannot_share_a_datadir(self) -> None:
+        with DisposableDatadir(str(self.datadir)) as first:
+            self.fill()
+            self.assert_refused("another multisync loop is using")
+            first.wipe()
+            self.assert_refused("another multisync loop is using")
+            # The lock says nothing about a marker that took the place of the locked one.
+            self.marker.unlink()
+            self.marker.touch()
+            self.fill()
+            before = self.tree()
+            with self.assertRaisesRegex(WipeRefused, "was replaced since"):
+                first.wipe()
+            self.assertEqual(self.tree(), before)
+        self.wipe()
+
+    def test_the_datadir_of_a_running_node_is_not_wiped(self) -> None:
+        self.wipe()
+        self.fill()
+        (self.datadir / "hoodi").mkdir()
+        for directory in (self.datadir, self.datadir / "mainnet", self.datadir / "hoodi"):
+            lock = directory / NODE_LOCK_NAME
+            with self.subTest(lock=lock), lock.open("w") as handle:
+                fcntl.flock(handle, fcntl.LOCK_EX)
+                self.assert_refused(f"a running node holds {re.escape(str(lock))}")
+        self.wipe()
+        self.assertEqual(os.listdir(self.datadir), [MARKER_NAME])
+
+
+class LoopTest(unittest.TestCase):
+    """Whole runs of the script, with a script in place of ``ethrex``."""
+
+    URL = "https://rpc.example.com/v3/0123456789abcdef-key"
+    HASH = "0x" + "11" * 32
+
+    def setUp(self) -> None:
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.root = Path(scratch.name).resolve()
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(self.root)
+        (self.root / "jwt.hex").write_text("00")
+        state = {"to_block": 5, "block_hash": self.HASH, "state_root": self.HASH}
+        (self.root / "manifest.json").write_text(json.dumps({"state_snapshots": [state]}))
+        self.script("exit 3")
+
+    def script(self, *lines: str) -> None:
+        script = self.root / "ethrex"
+        started = self.root / "started"
+        script.write_text("\n".join(["#!/bin/sh", f'(echo "$*"; env) >> {started}', *lines, ""]))
+        script.chmod(0o755)
+
+    def run_main(self, *flags: str, cycles: int = 1, **environ: str) -> tuple[int, str]:
+        """``main`` until it returns, or fails for starting more than so many ``cycles``."""
+        output = io.StringIO()
+        wipe, wipes = DisposableDatadir.wipe, []
+
+        def counted(disposable: DisposableDatadir) -> None:
+            wipes.append(disposable)
+            if len(wipes) > cycles:
+                raise RuntimeError("the loop goes on")
+            wipe(disposable)
+
+        inherited = {
+            name: value
+            for name, value in os.environ.items()
+            if name not in (RPC_VARIABLE, "ARCHIVE_DATADIR", "MULTISYNC_DATADIR")
+            and not name.startswith("SLACK_")
+        }
+        with (
+            unittest.mock.patch.dict(os.environ, {**inherited, **environ}, clear=True),
+            unittest.mock.patch.object(DisposableDatadir, "wipe", counted),
+            contextlib.redirect_stdout(output),
+            contextlib.redirect_stderr(output),
+        ):
+            code = main(
+                [
+                    "--ethrex-bin", str(self.root / "ethrex"),
+                    "--manifest-url", (self.root / "manifest.json").as_uri(),
+                    "--telemetry-interval", "0",
+                    "--min-free-gib", "0",
+                    *flags,
+                ]
+            )
+        return code, output.getvalue()
+
+    def test_a_cycle_wipes_the_datadir_and_shows_no_secret(self) -> None:
+        datadir = self.root / "el"
+        datadir.mkdir()
+        (datadir / MARKER_NAME).touch()
+        (datadir / "old").touch()
+        hook = "http://127.0.0.1:1/services/webhook-token"
+        code, output = self.run_main(
+            ARCHIVE_REFERENCE_RPC=self.URL,
+            MULTISYNC_DATADIR="el",
+            SLACK_WEBHOOK_URL_FAILED=hook,
+            MAKEFLAGS=f" -- ARCHIVE_REFERENCE_RPC={self.URL}",
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("snapshot-sync failed with exit code 3", output)
+        self.assertEqual(os.listdir(datadir), [MARKER_NAME])
+        started = (self.root / "started").read_text()
+        self.assertIn(f"archive snapshot-sync --manifest-url file://{self.root}", started)
+        self.assertIn(f"--datadir {datadir} ", started)
+        logs = [p.read_text() for p in (self.root / "archive_multisync_logs").rglob("*") if p.is_file()]
+        self.assertGreater(len(logs), 1)
+        for text in (output, started, *logs):
+            self.assertNotIn("0123456789abcdef-key", text)
+            self.assertNotIn("webhook-token", text)
+
+    def test_the_live_command_does_not_hold_the_reference_rpc(self) -> None:
+        with unittest.mock.patch.dict(os.environ, {RPC_VARIABLE: self.URL}):
+            args = parse_args([])
+        self.assertEqual(args.reference_rpc, self.URL)
+        self.assertNotIn(self.URL, " ".join(build_live_ethrex_cmd(args)))
+        self.assertNotIn(self.URL, " ".join(build_snapshot_sync_cmd(args)))
+
+    def test_the_datadir_of_the_publisher_is_never_used(self) -> None:
+        live = self.root / "live"
+        live.mkdir()
+        code, _ = self.run_main(ARCHIVE_DATADIR=str(live))
+        self.assertEqual((code, os.listdir(live)), (1, []))
+        default = self.root / "archive_multisync_data" / "el"
+        self.assertEqual(os.listdir(default), [MARKER_NAME])
+        command = (self.root / "started").read_text().splitlines()[0]
+        self.assertIn(f"--datadir {default} ", command)
+
+    def test_a_refused_wipe_ends_the_loop_before_anything_is_started(self) -> None:
+        datadir = self.root / "el"
+        datadir.mkdir()
+        (datadir / "ethrexdb.dat").write_text("precious")
+        code, output = self.run_main("--datadir", "el", "--continue-on-failure")
+        self.assertEqual(code, 1)
+        self.assertIn("refusing to wipe", output)
+        self.assertEqual((datadir / "ethrexdb.dat").read_text(), "precious")
+
+        (datadir / MARKER_NAME).touch()
+        with (datadir / NODE_LOCK_NAME).open("w") as handle:
+            fcntl.flock(handle, fcntl.LOCK_EX)
+            code, output = self.run_main("--datadir", "el", "--continue-on-failure")
+        self.assertEqual((code, output.count("FAILED")), (1, 1))
+        self.assertIn("a running node holds", output)
+        self.assertNotIn("the loop goes on", output)
+        self.assertEqual((datadir / "ethrexdb.dat").read_text(), "precious")
+        self.assertFalse((self.root / "started").exists())
+
+    def test_a_node_is_left_running_only_if_the_loop_ends(self) -> None:
+        # Restores at once, and never answers as a node.
+        pid = self.root / "pid"
+        self.script('[ "$2" = snapshot-sync ] && exit 0', f"echo $$ > {pid}", "exec sleep 60")
+        flags = ("--catchup-timeout-min", "0", "--check-interval", "0", "--http-port", "1")
+        nodes = []
+
+        def stop(node: subprocess.Popen[Any], timeout_sec: int) -> None:
+            node.kill()
+            node.wait()
+            nodes.append(node)
+
+        with unittest.mock.patch.object(sys.modules[__name__], "stop_process_gracefully", stop):
+            code, output = self.run_main(*flags, "--continue-on-failure")
+            self.assertEqual((code, output.count("FAILED"), len(nodes)), (1, 1, 1))
+            self.assertIn("catch-up to tip timed out", output)
+            self.assertIn("the loop goes on", output)
+
+            pid.unlink(missing_ok=True)
+            code, output = self.run_main(*flags)
+        self.assertEqual((code, output.count("FAILED"), len(nodes)), (1, 1, 1))
+        deadline = time.monotonic() + 10
+        while not (pid.is_file() and pid.read_text()) and time.monotonic() < deadline:
+            time.sleep(0.01)
+        os.kill(int(pid.read_text()), signal.SIGKILL)
+
+    def test_errors_of_the_reference_rpc_do_not_show_its_url(self) -> None:
+        header = {"hash": self.HASH, "stateRoot": self.HASH, "timestamp": "0x1"}
+        answers = {"eth_blockNumber": "0x6", "eth_syncing": False, "eth_getHeaderByNumber": header}
+
+        def rpc(answer: Any) -> Any:
+            def urlopen(request: Any, timeout: int) -> Any:
+                url = request.full_url
+                if url.startswith("file:"):
+                    return (self.root / "manifest.json").open("rb")
+                if url == self.URL:
+                    if isinstance(answer, Exception):
+                        raise answer
+                    return io.BytesIO(json.dumps(answer).encode())
+                method = json.loads(request.data)["method"]
+                return io.BytesIO(json.dumps({"result": answers.get(method)}).encode())
+
+            return unittest.mock.patch.object(urllib.request, "urlopen", urlopen)
+
+        flags = ("--validate-only",)
+        for answer in (
+            {"result": None},
+            {"error": {"message": f"quota of {self.URL} exceeded"}},
+            ValueError(f"unknown url type: {self.URL!r}"),
+            urllib.error.URLError(f"cannot reach {self.URL}"),
+        ):
+            with self.subTest(answer=answer), rpc(answer):
+                code, output = self.run_main(*flags, ARCHIVE_REFERENCE_RPC=self.URL)
+                self.assertEqual(code, 1)
+                self.assertIn("reference RPC header 5: ", output)
+                self.assertNotIn("0123456789abcdef-key", output)
+
+        def broken(**_options: Any) -> None:
+            raise RuntimeError(f"cannot reach {self.URL}")
+
+        with (
+            rpc({"result": None}),
+            unittest.mock.patch.object(sys.modules[__name__], "run_live_validation_gate", broken),
+        ):
+            code, output = self.run_main(*flags, ARCHIVE_REFERENCE_RPC=self.URL)
+        self.assertEqual(code, 1)
+        self.assertIn("RuntimeError: cannot reach <redacted>", output)
+        self.assertNotIn("0123456789abcdef-key", output)
+
+    def test_command_line_errors_do_not_show_urls(self) -> None:
+        for flags in (["--reference-rcp", self.URL], [f"--http-port={self.URL}"], ["--datadir", ""]):
+            output = io.StringIO()
+            with contextlib.redirect_stderr(output), self.assertRaises(SystemExit):
+                parse_args(flags)
+            self.assertIn("error: ", output.getvalue())
+            self.assertNotIn("0123456789abcdef-key", output.getvalue())
+
+    @NEEDS_MAKE
+    def test_make_passes_the_rpc_on_without_showing_it(self) -> None:
+        for target in ("run", "loop", "validate"):
+            for as_option in (True, False):
+                printed, arguments, found = make_with_reference_rpc(
+                    f"archive-multisync-{target}", self.URL, as_option
+                )
+                self.assertIn("archive_snapshot_multisync.py", printed)
+                self.assertIn("archive_snapshot_multisync.py", arguments)
+                self.assertNotIn("0123456789abcdef-key", printed + arguments)
+                self.assertEqual(found, self.URL)
+
+    @NEEDS_MAKE
+    def test_make_never_passes_the_datadir_of_the_publisher(self) -> None:
+        with unittest.mock.patch.dict(os.environ, {"ARCHIVE_DATADIR": "/srv/live"}):
+            _, arguments, _ = make_with_reference_rpc("archive-multisync-loop", "", False)
+        self.assertIn("--datadir ./archive_multisync_data/el ", arguments)
+        self.assertNotIn("/srv/live", arguments)
+
+
+def run_self_test() -> int:
+    suite = unittest.TestSuite()
+    for case in (CryptoAndPlannerTest, DatadirTest, LoopTest):
+        suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(case))
+    result = unittest.TextTestRunner(verbosity=1).run(suite)
+    for test, reason in result.skipped:
+        print(f"SKIPPED {test.id()}: {reason}", file=sys.stderr)
+    print(f"SELF-TEST {'PASS' if result.wasSuccessful() else 'FAIL'}: {result.testsRun} tests")
+    return 0 if result.wasSuccessful() else 1
 
 
 # ---------------------------------------------------------------------------
 # CLI Entrypoint
 # ---------------------------------------------------------------------------
 
-def parse_args() -> argparse.Namespace:
-    p = argparse.ArgumentParser(
+def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
+    p = RedactingParser(
         description="Archive Snapshot Sync continuous loop runner & end-to-end validator"
     )
-    p.add_argument("--self-test", action="store_true", help="Run built-in crypto & planner self-tests and exit")
+    p.add_argument("--self-test", action="store_true", help="Run the offline self-tests and exit")
     p.add_argument("--validate-only", action="store_true", help="Validate an already-running archive node without wiping or restarting it")
 
     p.add_argument("--ethrex-bin", default=os.environ.get("ETHREX_BIN", "ethrex"), help="Path to ethrex binary")
     p.add_argument("--network", default=os.environ.get("ARCHIVE_NETWORK", "mainnet"), help="Network name (mainnet, sepolia, hoodi)")
-    p.add_argument("--datadir", default=os.environ.get("ARCHIVE_DATADIR", "./archive_multisync_data/el"), help="EL datadir (wiped at start of every loop cycle)")
+    p.add_argument("--datadir", default=os.environ.get("MULTISYNC_DATADIR") or "./archive_multisync_data/el", help=f"EL datadir, wiped at start of every loop cycle; has to be empty, new, or marked with a {MARKER_NAME} file (default: MULTISYNC_DATADIR)")
     p.add_argument("--manifest-url", default=os.environ.get("SNAPSHOT_MANIFEST_URL", ""), help="Snapshot manifest.json HTTP(S) or file:// URL")
     p.add_argument("--manifest-sha256", default=os.environ.get("SNAPSHOT_MANIFEST_SHA256", ""), help="Optional pinned SHA-256 of manifest.json")
     p.add_argument("--jwt-secret", default=os.environ.get("JWT_SECRET", "./jwt.hex"), help="Engine API JWT secret file")
@@ -1800,7 +2308,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--telemetry-interval", type=int, default=15, help="Telemetry sampling interval in seconds (default: 15)")
     p.add_argument("--min-free-gib", type=float, default=650.0, help="Fail-closed minimum free disk GiB before starting (default: 650)")
 
-    p.add_argument("--reference-rpc", default=None, help="Optional independent archive RPC URL for cross-checking headers & state")
+    p.add_argument("--reference-rpc", default=os.environ.get(RPC_VARIABLE) or None, help=f"Optional independent archive RPC URL for cross-checking headers & state (default: {RPC_VARIABLE}, which unlike this option does not show in the process list)")
     p.add_argument("--rpc-timeout", type=int, default=120, help="Per-call RPC timeout in seconds during validation")
     p.add_argument("--max-proof-heights", type=int, default=16, help="Maximum heights for EIP-1186 proof checks (default: 16)")
     p.add_argument("--offline-verify-sample", type=int, default=0, help="If >0, run `ethrex archive verify --state-only --sample N` during shutdown gate")
@@ -1809,15 +2317,33 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--once", action="store_true", help="Run a single full cycle and exit instead of looping")
     p.add_argument("--continue-on-failure", action="store_true", help="Continue looping even after a failed run (default: stop and preserve DB)")
     p.add_argument("--no-slack", action="store_true", help="Disable Slack webhook notifications")
-    return p.parse_args()
+    args = p.parse_args(argv)
+    if not args.datadir:
+        p.error("--datadir must not be empty")
+    # What is checked before a wipe and what ethrex gets must be the same directory.
+    args.datadir = os.path.abspath(args.datadir)
+    return args
 
 
-def main() -> int:
-    args = parse_args()
+def main(argv: Optional[list[str]] = None) -> int:
+    args = parse_args(argv)
     if args.self_test:
-        run_self_test()
-        return 0
+        return run_self_test()
+    try:
+        return run(args)
+    except KeyboardInterrupt:
+        print("\nInterrupted by user", file=sys.stderr)
+        return 130
+    except WipeRefused as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    except Exception:
+        # Errors can quote the URL of the reference RPC, which can hold a key.
+        print(redact(traceback.format_exc(), url_secrets(args.reference_rpc)), file=sys.stderr)
+        return 1
 
+
+def run(args: argparse.Namespace) -> int:
     if not args.manifest_url:
         print("Error: --manifest-url (or SNAPSHOT_MANIFEST_URL) is required", file=sys.stderr)
         return 2
@@ -1854,58 +2380,59 @@ def main() -> int:
         print(json.dumps(dataclasses.asdict(rep), indent=2))
         return 0 if rep.passed else 1
 
+    with DisposableDatadir(args.datadir) as disposable:
+        return run_loop(args, disposable)
+
+
+def run_loop(args: argparse.Namespace, disposable: DisposableDatadir) -> int:
     logs_dir = Path(args.logs_dir)
     logs_dir.mkdir(parents=True, exist_ok=True)
     run_count = next_run_count(logs_dir)
 
-    try:
-        while True:
-            run_id = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
-            summary = run_single_cycle(args, run_count, run_id)
-            append_run_history(logs_dir, summary)
+    while True:
+        run_id = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+        summary = run_single_cycle(args, disposable, run_count, run_id)
+        append_run_history(logs_dir, summary)
 
-            if not args.no_slack:
-                ok = summary["status"] == "success"
-                webhook = os.environ.get("SLACK_WEBHOOK_URL_SUCCESS" if ok else "SLACK_WEBHOOK_URL_FAILED")
-                t = summary.get("timings_sec", {})
-                v = summary.get("validation") or {}
-                icon = "✅" if ok else "❌"
-                send_slack(
-                    webhook,
-                    f"{icon} Archive Snapshot Multisync Run #{run_count} ({args.network})",
-                    [
-                        ("Host", f"`{summary['hostname']}`"),
-                        ("Binary", f"`{Path(args.ethrex_bin).name}`"),
-                        ("Run ID", f"`{run_id}`"),
-                        ("Snapshot Sync", f"`{fmt_duration(t.get('snapshot_sync', 0))}`"),
-                        ("Catch-up / Total to Tip", f"`{fmt_duration(t.get('catchup', 0))}` / `{fmt_duration(t.get('total_to_tip', 0))}`"),
-                        ("Tip Soak", f"`{fmt_duration(t.get('tip_soak', 0))}` (+{summary.get('blocks', {}).get('soak_blocks_advanced', 0)} blocks to `#{summary.get('blocks', {}).get('post_soak_block', '-')}`)"),
-                        ("EL Disk / Peak RSS", f"`{summary.get('telemetry', {}).get('el_disk_gib', 0)} GiB` / `{summary.get('telemetry', {}).get('max_rss_mib', 0)} MiB`"),
-                        ("End-to-End Validation", f"`anchors={v.get('anchor_checks', 0)} flat={v.get('flat_state_checks', 0)} proofs={v.get('proof_checks', 0)} iso={v.get('temporal_isolation_passed')} restart={v.get('restart_recovery_sec')}s post_restart={v.get('post_restart_checks', 0)}`"),
-                        ("Logs", f"`{logs_dir / ('run_' + run_id)}`"),
-                        ("Result", f"`{summary['status'].upper()}`" + (f" — {summary['error']}" if summary.get("error") else "")),
-                    ],
-                )
+        if not args.no_slack:
+            ok = summary["status"] == "success"
+            webhook = os.environ.get("SLACK_WEBHOOK_URL_SUCCESS" if ok else "SLACK_WEBHOOK_URL_FAILED")
+            t = summary.get("timings_sec", {})
+            v = summary.get("validation") or {}
+            icon = "✅" if ok else "❌"
+            send_slack(
+                webhook,
+                f"{icon} Archive Snapshot Multisync Run #{run_count} ({args.network})",
+                [
+                    ("Host", f"`{summary['hostname']}`"),
+                    ("Binary", f"`{Path(args.ethrex_bin).name}`"),
+                    ("Run ID", f"`{run_id}`"),
+                    ("Snapshot Sync", f"`{fmt_duration(t.get('snapshot_sync', 0))}`"),
+                    ("Catch-up / Total to Tip", f"`{fmt_duration(t.get('catchup', 0))}` / `{fmt_duration(t.get('total_to_tip', 0))}`"),
+                    ("Tip Soak", f"`{fmt_duration(t.get('tip_soak', 0))}` (+{summary.get('blocks', {}).get('soak_blocks_advanced', 0)} blocks to `#{summary.get('blocks', {}).get('post_soak_block', '-')}`)"),
+                    ("EL Disk / Peak RSS", f"`{summary.get('telemetry', {}).get('el_disk_gib', 0)} GiB` / `{summary.get('telemetry', {}).get('max_rss_mib', 0)} MiB`"),
+                    ("End-to-End Validation", f"`anchors={v.get('anchor_checks', 0)} flat={v.get('flat_state_checks', 0)} proofs={v.get('proof_checks', 0)} iso={v.get('temporal_isolation_passed')} restart={v.get('restart_recovery_sec')}s post_restart={v.get('post_restart_checks', 0)}`"),
+                    ("Logs", f"`{logs_dir / ('run_' + run_id)}`"),
+                    ("Result", f"`{summary['status'].upper()}`" + (f" — {summary['error']}" if summary.get("error") else "")),
+                ],
+            )
 
-            if summary["status"] == "success":
-                print(f"[{utc_now_iso()}] Run #{run_count} COMPLETE — PASS", flush=True)
-                if args.once:
-                    return 0
-                run_count += 1
-            else:
-                print(
-                    f"[{utc_now_iso()}] Run #{run_count} FAILED: {summary['error']}\n"
-                    f"Datadir preserved for inspection: {args.datadir}\n"
-                    f"Run logs: {logs_dir / ('run_' + run_id)}",
-                    file=sys.stderr,
-                    flush=True,
-                )
-                if not args.continue_on_failure:
-                    return 1
-                run_count += 1
-    except KeyboardInterrupt:
-        print("\nInterrupted by user", file=sys.stderr)
-        return 130
+        if summary["status"] == "success":
+            print(f"[{utc_now_iso()}] Run #{run_count} COMPLETE — PASS", flush=True)
+            if args.once:
+                return 0
+            run_count += 1
+        else:
+            print(
+                f"[{utc_now_iso()}] Run #{run_count} FAILED: {summary['error']}\n"
+                f"Datadir preserved for inspection: {args.datadir}\n"
+                f"Run logs: {logs_dir / ('run_' + run_id)}",
+                file=sys.stderr,
+                flush=True,
+            )
+            if summary.get("fatal") or not args.continue_on_failure:
+                return 1
+            run_count += 1
 
 
 if __name__ == "__main__":
