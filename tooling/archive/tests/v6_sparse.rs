@@ -12,6 +12,11 @@ use ethrex_archive::{
         MERKLE_BLOCK_ROOT, MERKLE_CHECKPOINTS, MERKLE_DIRTY_PREFIXES, MERKLE_STATE_HISTORY,
         state_shard_key,
     },
+    snapshot_sync::{
+        DownloadConfig, ExpectedTip, RestoredTip, SnapshotArchiveSegment, SnapshotBootstrapEntry,
+        SnapshotFileEntry, SnapshotManifest, SnapshotRestore, export_bootstrap_sidecar,
+        fetch_manifest, resolve_snapshot_plan, snapshot_http_client,
+    },
 };
 use ethrex_blockchain::{
     Blockchain,
@@ -28,10 +33,10 @@ use ethrex_common::{
     utils::keccak,
 };
 use ethrex_crypto::NativeCrypto;
-use ethrex_rlp::decode::RLPDecode;
+use ethrex_rlp::{decode::RLPDecode, encode::RLPEncode};
 use ethrex_storage::{
-    EngineType, IntermediateStateRoots, Store, StoreConfig, archive::ArchiveBackend,
-    store::AccountProof,
+    DatadirLock, EngineType, IntermediateStateRoots, SNAPSHOT_SYNC_DIR, Store, StoreConfig,
+    archive::ArchiveBackend, error::StoreError, store::AccountProof,
 };
 use ethrex_trie::{Node, Trie};
 use ethrex_vm::Evm;
@@ -4630,22 +4635,120 @@ async fn v6_sparse_segment_router_off_stride_three_segments_and_fail_closed() {
     );
 }
 
-/// End-to-end Snapshot Sync test: exports bootstrap sidecar + packages state, code, and 2 archive
-/// segments into a local `file://` snapshot manifest, restores into a fresh datadir via streaming
-/// SHA-256 verification + zero-merge `SegmentRouter`, executes new live blocks on top, and passes
-/// full-trie verification across `0..=12`.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn v6_sparse_export_bootstrap_and_snapshot_sync_end_to_end() {
-    use ethrex_archive::snapshot_sync::{
-        ArtifactSink, DownloadConfig, SnapshotArchiveSegment, SnapshotBootstrapEntry,
-        SnapshotFileEntry, SnapshotManifest, build_segments_manifest, export_bootstrap_sidecar,
-        fetch_manifest, resolve_artifact_url, resolve_snapshot_plan, stream_verified_artifact,
-    };
-    use sha2::{Digest, Sha256};
+/// A snapshot of blocks `0..=10` in a local `file://` repository, with an archive in two
+/// segments, `0..=5` and `5..=10`.
+struct PublishedSnapshot {
+    /// What the snapshot was made from: the node's database, its archive, and the bootstrap
+    /// database before it was packed.
+    src_dir: tempfile::TempDir,
+    repo_dir: tempfile::TempDir,
+    manifest: SnapshotManifest,
+    genesis: Genesis,
+    /// Of blocks `0..=10`.
+    headers: Vec<BlockHeader>,
+    /// Next nonce of the account that sends every transaction.
+    nonce: u64,
+}
 
-    let src_dir = tempfile::TempDir::new().unwrap();
-    let repo_dir = tempfile::TempDir::new().unwrap();
-    let dst_dir = tempfile::TempDir::new().unwrap();
+/// Packs a file, or the files of a directory, as the publisher does.
+fn pack(source: &std::path::Path, out: &std::path::Path) -> (u64, String) {
+    use sha2::{Digest, Sha256};
+    let command = if source.is_dir() {
+        "tar -C \"$1\" -cf - . | zstd -q -1 -f -o \"$2\""
+    } else {
+        "zstd -q -1 -f -o \"$2\" \"$1\""
+    };
+    let status = std::process::Command::new("sh")
+        .args(["-c", command, "--"])
+        .arg(source)
+        .arg(out)
+        .status()
+        .expect("pack");
+    assert!(status.success(), "packing {} failed", source.display());
+    let bytes = std::fs::read(out).expect("read");
+    (bytes.len() as u64, hex::encode(Sha256::digest(&bytes)))
+}
+
+impl PublishedSnapshot {
+    /// Writes `manifest` and returns its URL.
+    fn publish(&self, manifest: &SnapshotManifest) -> String {
+        let path = self.repo_dir.path().join("manifest.json");
+        std::fs::write(
+            &path,
+            serde_json::to_vec_pretty(manifest).expect("serialize"),
+        )
+        .expect("write");
+        format!("file://{}", path.display())
+    }
+
+    /// Restores `manifest` into `dir/db` and `dir/archive`, in steps up to `until`.
+    async fn restore(
+        &self,
+        manifest: &SnapshotManifest,
+        dir: &std::path::Path,
+        until: Step,
+    ) -> Result<RestoredTip, StoreError> {
+        let mode = ArchiveMode::Sparse;
+        self.restore_as(manifest, dir, until, mode, ExpectedTip::default())
+            .await
+    }
+
+    async fn restore_as(
+        &self,
+        manifest: &SnapshotManifest,
+        dir: &std::path::Path,
+        until: Step,
+        mode: ArchiveMode,
+        expected: ExpectedTip,
+    ) -> Result<RestoredTip, StoreError> {
+        let manifest_url = self.publish(manifest);
+        let client = snapshot_http_client(2)?;
+        let fetched = fetch_manifest(&client, &manifest_url, None).await?;
+        let with_archive = mode == ArchiveMode::Sparse;
+        let plan = resolve_snapshot_plan(&fetched, None, 0, mode, 4, with_archive)?;
+        let (datadir, archive_dir) = (dir.join("db"), dir.join("archive"));
+        let restore = SnapshotRestore {
+            client: &client,
+            manifest_url: &manifest_url,
+            plan: &plan,
+            history: None,
+            expected,
+            download: DownloadConfig::default(),
+            datadir: &datadir,
+            archive_dir: &archive_dir,
+        };
+        let lock = DatadirLock::try_acquire(&datadir)?;
+        let mut journal = restore.begin(&lock)?;
+        restore.download(&mut journal).await?;
+        let mut store =
+            Store::new_with_config(&datadir, EngineType::EthrexDbHybrid, StoreConfig::default())?;
+        store.set_chain_config(&self.genesis.config).await?;
+        store.load_initial_state().await?;
+        let stride = (mode == ArchiveMode::Sparse).then_some(4);
+        let tip =
+            RocksDbArchiveStore::open_with_options(&archive_dir, mode, 16 * 1024 * 1024, stride)?;
+        let genesis_hash = self.headers[0].hash();
+        let restored = restore.anchor(&store, tip, 1, genesis_hash).await;
+        store.shutdown().await?;
+        let restored = restored?;
+        if until == Step::Finished {
+            restore.finish()?;
+        }
+        Ok(restored)
+    }
+}
+
+/// How far a restore goes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Step {
+    /// Stops when all is in place, before the restore is recorded as done.
+    Anchored,
+    Finished,
+}
+
+async fn publish_snapshot() -> PublishedSnapshot {
+    let src_dir = tempfile::TempDir::new().expect("temp dir");
+    let repo_dir = tempfile::TempDir::new().expect("temp dir");
 
     let sender = addr_for(10);
     let eoa = Address::from_low_u64_be(0x9991);
@@ -4682,41 +4785,43 @@ async fn v6_sparse_export_bootstrap_and_snapshot_sync_end_to_end() {
         nonce += 1;
         let blk = build_executed_block(&store, &parent, vec![tx], Address::zero());
         let hash = blk.hash();
-        bc.add_block_pipeline(blk.clone(), None).unwrap();
+        bc.add_block_pipeline(blk.clone(), None).expect("import");
         store
             .forkchoice_update(vec![], n, hash, None, None)
             .await
-            .unwrap();
+            .expect("forkchoice");
         headers.push(blk.header.clone());
         parent = blk.header;
     }
-    store.commit_through_head().await.unwrap();
-    store.shutdown().await.unwrap();
+    store.commit_through_head().await.expect("commit");
+    store.shutdown().await.expect("shut down");
     drop(bc);
     drop(store);
     drop(archive1);
 
     let seg1_src = src_dir.path().join("seg1");
-    std::fs::rename(src_dir.path().join("archive"), &seg1_src).unwrap();
+    std::fs::rename(src_dir.path().join("archive"), &seg1_src).expect("move");
     {
         let mut s = Store::new_with_config(
             src_dir.path().join("db"),
             EngineType::EthrexDbHybrid,
             StoreConfig::default(),
         )
-        .unwrap();
-        s.set_chain_config(&genesis.config).await.unwrap();
-        s.load_initial_state().await.unwrap();
+        .expect("open store");
+        s.set_chain_config(&genesis.config)
+            .await
+            .expect("chain config");
+        s.load_initial_state().await.expect("load state");
         let a = RocksDbArchiveStore::open_with_options(
             src_dir.path().join("archive"),
             ArchiveMode::Sparse,
             16 * 1024 * 1024,
             Some(4),
         )
-        .unwrap();
-        s.anchor_archive_at_current_head(&a).unwrap();
+        .expect("open archive");
+        s.anchor_archive_at_current_head(&a).expect("anchor");
         drop(a);
-        s.shutdown().await.unwrap();
+        s.shutdown().await.expect("shut down");
     }
 
     let (store2, archive2) = new_v6_sparse_node(src_dir.path(), genesis.clone(), 4, false).await;
@@ -4736,16 +4841,16 @@ async fn v6_sparse_export_bootstrap_and_snapshot_sync_end_to_end() {
         nonce += 1;
         let blk = build_executed_block(&store2, &parent, vec![tx], Address::zero());
         let hash = blk.hash();
-        bc2.add_block_pipeline(blk.clone(), None).unwrap();
+        bc2.add_block_pipeline(blk.clone(), None).expect("import");
         store2
             .forkchoice_update(vec![], n, hash, None, None)
             .await
-            .unwrap();
+            .expect("forkchoice");
         headers.push(blk.header.clone());
         parent = blk.header;
     }
-    store2.commit_through_head().await.unwrap();
-    store2.shutdown().await.unwrap();
+    store2.commit_through_head().await.expect("commit");
+    store2.shutdown().await.expect("shut down");
     drop(bc2);
     drop(store2);
     drop(archive2);
@@ -4767,54 +4872,29 @@ async fn v6_sparse_export_bootstrap_and_snapshot_sync_end_to_end() {
     assert_eq!(bmeta.block_hash, headers[10].hash());
 
     // 3. Compress artifacts with system `tar` + `zstd` into `repo_dir`.
-    let pack_dir = |dir: &std::path::Path, out: &std::path::Path| -> (u64, String) {
-        let status = std::process::Command::new("sh")
-            .arg("-c")
-            .arg("tar -C \"$1\" -cf - . | zstd -q -1 -o \"$2\"")
-            .arg("--")
-            .arg(dir)
-            .arg(out)
-            .status()
-            .expect("pack tar.zst");
-        assert!(status.success(), "tar | zstd failed for {}", dir.display());
-        let bytes = std::fs::read(out).unwrap();
-        (bytes.len() as u64, hex::encode(Sha256::digest(&bytes)))
-    };
-    let pack_file = |file: &std::path::Path, out: &std::path::Path| -> (u64, String) {
-        let status = std::process::Command::new("zstd")
-            .args(["-q", "-1", "-o"])
-            .arg(out)
-            .arg(file)
-            .status()
-            .expect("zstd file");
-        assert!(status.success());
-        let bytes = std::fs::read(out).unwrap();
-        (bytes.len() as u64, hex::encode(Sha256::digest(&bytes)))
-    };
-
-    let (boot_sz, boot_sha) = pack_dir(
+    let (boot_sz, boot_sha) = pack(
         &bootstrap_dir,
         &repo_dir.path().join("bootstrap-10.tar.zst"),
     );
-    let (dat_sz, dat_sha) = pack_file(
+    let (dat_sz, dat_sha) = pack(
         &src_dir.path().join("db").join("ethrexdb.dat"),
         &repo_dir.path().join("state-10-ethrexdb.dat.zst"),
     );
     // Package ethrexdb.code (create empty file if chain had no contract deployments).
     let code_stage = src_dir.path().join("code_pack");
-    std::fs::create_dir_all(&code_stage).unwrap();
+    std::fs::create_dir_all(&code_stage).expect("create dir");
     for fname in ["ethrexdb.code", "ethrexdb.code.cidx"] {
         let p = src_dir.path().join("db").join(fname);
         if p.is_file() {
-            std::fs::copy(&p, code_stage.join(fname)).unwrap();
+            std::fs::copy(&p, code_stage.join(fname)).expect("copy");
         }
     }
-    let (code_sz, code_sha) = pack_dir(
+    let (code_sz, code_sha) = pack(
         &code_stage,
         &repo_dir.path().join("state-10-ethrexdb-code.tar.zst"),
     );
-    let (seg1_sz, seg1_sha) = pack_dir(&seg1_src, &repo_dir.path().join("seg-0-5.tar.zst"));
-    let (seg2_sz, seg2_sha) = pack_dir(
+    let (seg1_sz, seg1_sha) = pack(&seg1_src, &repo_dir.path().join("seg-0-5.tar.zst"));
+    let (seg2_sz, seg2_sha) = pack(
         &src_dir.path().join("archive"),
         &repo_dir.path().join("seg-5-10.tar.zst"),
     );
@@ -4895,107 +4975,84 @@ async fn v6_sparse_export_bootstrap_and_snapshot_sync_end_to_end() {
         }],
         checkpoints: vec![],
     };
-    let manifest_path = repo_dir.path().join("manifest.json");
-    std::fs::write(
-        &manifest_path,
-        serde_json::to_vec_pretty(&manifest).unwrap(),
-    )
-    .unwrap();
-    let manifest_url = format!("file://{}", manifest_path.display());
-
-    // 4. Restore into brand-new `dst_dir` using the streaming Snapshot Sync pipeline!
-    let client = reqwest::Client::new();
-    let fetched = fetch_manifest(&client, &manifest_url, None).await.unwrap();
-    let plan = resolve_snapshot_plan(&fetched, None, 0, ArchiveMode::Sparse, 4, true).unwrap();
-    let dst_db = dst_dir.path().join("db");
-    let dst_arch = dst_dir.path().join("archive");
-    std::fs::create_dir_all(&dst_db).unwrap();
-
-    // Bootstrap
-    stream_verified_artifact(
-        &client,
-        &resolve_artifact_url(&manifest_url, &plan.bootstrap.key).unwrap(),
-        plan.bootstrap.size_bytes,
-        &plan.bootstrap.sha256,
-        ArtifactSink::TarZstdDir(dst_db.clone()),
-        DownloadConfig::default(),
-    )
-    .await
-    .unwrap();
-    // ethrexdb.dat
-    stream_verified_artifact(
-        &client,
-        &resolve_artifact_url(&manifest_url, &plan.state_dat.key).unwrap(),
-        plan.state_dat.size_bytes,
-        &plan.state_dat.sha256,
-        ArtifactSink::ZstdSingleFile(dst_db.join("ethrexdb.dat")),
-        DownloadConfig::default(),
-    )
-    .await
-    .unwrap();
-    // Segments
-    let segs_root = dst_arch.join("segments");
-    std::fs::create_dir_all(&segs_root).unwrap();
-    for seg in &plan.archive_segments {
-        let id = format!("seg-{:08}-{:08}", seg.from_block, seg.to_block);
-        stream_verified_artifact(
-            &client,
-            &resolve_artifact_url(&manifest_url, &seg.key).unwrap(),
-            seg.size_bytes,
-            &seg.sha256,
-            ArtifactSink::TarZstdDir(segs_root.join(id)),
-            DownloadConfig::default(),
-        )
-        .await
-        .unwrap();
+    PublishedSnapshot {
+        src_dir,
+        repo_dir,
+        manifest,
+        genesis,
+        headers,
+        nonce,
     }
+}
 
-    // Fail-closed SHA-256 tamper check: wrong digest must fail!
-    assert!(
-        stream_verified_artifact(
-            &client,
-            &resolve_artifact_url(&manifest_url, &plan.state_dat.key).unwrap(),
-            plan.state_dat.size_bytes,
-            &"0".repeat(64),
-            ArtifactSink::ZstdSingleFile(dst_db.join("bad_tamper.dat")),
-            DownloadConfig::default(),
-        )
+/// The files under `dir` with their contents, to tell that nothing changed.
+fn contents(dir: &std::path::Path) -> BTreeMap<std::path::PathBuf, Vec<u8>> {
+    let mut files = BTreeMap::new();
+    let mut dirs = vec![dir.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(&dir).expect("read dir") {
+            let path = entry.expect("entry").path();
+            if path.is_dir() {
+                files.insert(path.clone(), Vec::new());
+                dirs.push(path);
+            } else {
+                files.insert(path.clone(), std::fs::read(&path).expect("read"));
+            }
+        }
+    }
+    files
+}
+
+/// End-to-end Snapshot Sync test: restores a published snapshot into a fresh datadir via streaming
+/// SHA-256 verification + zero-merge `SegmentRouter`, executes new live blocks on top, and passes
+/// full-trie verification across `0..=12`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v6_sparse_export_bootstrap_and_snapshot_sync_end_to_end() {
+    let snapshot = publish_snapshot().await;
+    let dst_dir = tempfile::TempDir::new().unwrap();
+    let datadir = dst_dir.path().join("db");
+    // What a new node is set up with does not stand in the way, and stays.
+    std::fs::create_dir_all(&datadir).unwrap();
+    std::fs::write(datadir.join("node.key"), b"key").unwrap();
+    std::fs::write(datadir.join("jwt.hex"), b"secret").unwrap();
+
+    let restored = snapshot
+        .restore(&snapshot.manifest, dst_dir.path(), Step::Finished)
         .await
-        .is_err(),
-        "tampered SHA-256 must fail closed"
+        .expect("restore");
+
+    assert_eq!(
+        restored,
+        RestoredTip {
+            block_number: 10,
+            block_hash: snapshot.headers[10].hash(),
+            state_root: snapshot.headers[10].state_root,
+            state_root_recomputed: true,
+        }
+    );
+    assert_eq!(std::fs::read(datadir.join("node.key")).unwrap(), b"key");
+    assert_eq!(std::fs::read(datadir.join("jwt.hex")).unwrap(), b"secret");
+    assert!(
+        !datadir.join(SNAPSHOT_SYNC_DIR).exists(),
+        "left its journal"
     );
 
-    // Anchor fresh writable tip at 10 + publish segments.json.
-    {
-        let mut s =
-            Store::new_with_config(&dst_db, EngineType::EthrexDbHybrid, StoreConfig::default())
-                .unwrap();
-        s.set_chain_config(&genesis.config).await.unwrap();
-        s.load_initial_state().await.unwrap();
-        let a = RocksDbArchiveStore::open_with_options(
-            &dst_arch,
-            ArchiveMode::Sparse,
-            16 * 1024 * 1024,
-            Some(4),
-        )
-        .unwrap();
-        let (bn, bh, sr) = s.anchor_archive_at_current_head(&a).unwrap();
-        assert_eq!(
-            (bn, bh, sr),
-            (10, headers[10].hash(), headers[10].state_root)
-        );
-        let schema_v = a.schema().version();
-        drop(a);
-        s.shutdown().await.unwrap();
-        build_segments_manifest(&plan, ArchiveMode::Sparse, schema_v, 4)
-            .write_atomic(&dst_arch)
-            .unwrap();
-    }
+    let PublishedSnapshot {
+        genesis,
+        mut headers,
+        mut nonce,
+        ..
+    } = snapshot;
+    let mut parent = headers[10].clone();
+    let eoa = Address::from_low_u64_be(0x9991);
 
     // 5. Boot the restored node, execute 2 new live blocks (11, 12), and verify ALL 0..=12!
     let (rstore, rarchive) = new_v6_sparse_node(dst_dir.path(), genesis.clone(), 4, false).await;
     assert_eq!(rarchive.mounted_segments().len(), 2);
     assert_eq!(rarchive.oldest_archived_block().unwrap(), Some(0));
+    // The genesis block is whole, though the bodies start further up.
+    let genesis_body = rstore.get_block_body(0).await.unwrap().expect("body");
+    assert!(genesis_body.transactions.is_empty());
     let rbc = Blockchain::new(
         rstore.clone(),
         ethrex_blockchain::BlockchainOptions::default(),
@@ -5040,4 +5097,313 @@ async fn v6_sparse_export_bootstrap_and_snapshot_sync_end_to_end() {
         vreport.failures
     );
     rstore.shutdown().await.unwrap();
+}
+
+/// A restore SHALL refuse a destination that holds a database, or any part of one, and leave
+/// every file as it was. A database in use is refused by its lock before that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v6_snapshot_restore_never_touches_an_existing_database() {
+    let snapshot = publish_snapshot().await;
+    let restore = async |dir: &std::path::Path| {
+        snapshot
+            .restore(&snapshot.manifest, dir, Step::Finished)
+            .await
+            .expect_err("restored over a database")
+            .to_string()
+    };
+
+    // A node's own database, stopped and running.
+    let node = snapshot.src_dir.path();
+    let before = contents(node);
+    let error = restore(node).await;
+    assert!(error.contains("over an existing database"), "{error}");
+    assert_eq!(contents(node).len(), before.len());
+    assert!(contents(node) == before, "the node's files changed");
+    let running = Store::new_with_config(
+        node.join("db"),
+        EngineType::EthrexDbHybrid,
+        StoreConfig::default(),
+    )
+    .unwrap();
+    let error = restore(node).await;
+    assert!(error.contains("exclusively locked"), "{error}");
+    running.shutdown().await.unwrap();
+    drop(running);
+
+    // Any single file or directory of one.
+    for name in [
+        "db/CURRENT",
+        "db/MANIFEST-000005",
+        "db/000012.sst",
+        "db/metadata.json",
+        "db/ethrexdb.dat",
+        "db/chain_history/CURRENT",
+        "archive/CURRENT",
+        "archive/segments/seg-00000000-00000005/CURRENT",
+    ] {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"precious").unwrap();
+        // The lock file is the one thing a refused restore may add.
+        std::fs::create_dir_all(dir.path().join("db")).unwrap();
+        drop(DatadirLock::try_acquire(&dir.path().join("db")).unwrap());
+        let before = contents(dir.path());
+        let error = restore(dir.path()).await;
+        assert!(
+            error.contains("over an existing database"),
+            "{name}: {error}"
+        );
+        assert!(contents(dir.path()) == before, "{name}: files changed");
+    }
+
+    // A database this very restore put there is one too, once it is done.
+    let dir = tempfile::TempDir::new().unwrap();
+    snapshot
+        .restore(&snapshot.manifest, dir.path(), Step::Finished)
+        .await
+        .expect("first restore");
+    let before = contents(dir.path());
+    let error = restore(dir.path()).await;
+    assert!(error.contains("over an existing database"), "{error}");
+    assert!(contents(dir.path()) == before, "the restored files changed");
+}
+
+/// A restore that stopped SHALL go on where it was, download nothing twice, and yield to no other
+/// restore meanwhile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v6_snapshot_restore_resumes_only_itself() {
+    let snapshot = publish_snapshot().await;
+    let dir = tempfile::TempDir::new().unwrap();
+    let artifact = |name: &str| snapshot.repo_dir.path().join(name);
+    let hide = |name: &str| std::fs::rename(artifact(name), artifact(&format!("{name}.away")));
+    let show = |name: &str| std::fs::rename(artifact(&format!("{name}.away")), artifact(name));
+
+    // Stops at the code slab, with the database and the state in place.
+    hide("state-10-ethrexdb-code.tar.zst").unwrap();
+    snapshot
+        .restore(&snapshot.manifest, dir.path(), Step::Finished)
+        .await
+        .expect_err("an artifact is missing");
+    let datadir = dir.path().join("db");
+    assert!(datadir.join("CURRENT").is_file());
+    assert!(datadir.join("ethrexdb.dat").is_file());
+
+    // One of another block finds a database that is not its own.
+    let mut other = snapshot.manifest.clone();
+    let hash = H256::repeat_byte(7);
+    for entry in &mut other.state_snapshots {
+        entry.block_hash = hash;
+    }
+    other.bootstraps[0].block_hash = hash;
+    other.archive_segments[1].block_hash = hash;
+    let before = contents(dir.path());
+    let error = snapshot
+        .restore(&other, dir.path(), Step::Finished)
+        .await
+        .expect_err("a different restore")
+        .to_string();
+    assert!(error.contains("unfinished restore of block 10"), "{error}");
+    assert!(contents(dir.path()) == before, "files changed");
+
+    // So does one that puts the archive somewhere else, where there may be another one.
+    let elsewhere = tempfile::TempDir::new().unwrap();
+    std::os::unix::fs::symlink(&datadir, elsewhere.path().join("db")).unwrap();
+    let error = snapshot
+        .restore(&snapshot.manifest, elsewhere.path(), Step::Finished)
+        .await
+        .expect_err("another archive directory")
+        .to_string();
+    assert!(error.contains("unfinished restore of block 10"), "{error}");
+    assert!(!elsewhere.path().join("archive").exists());
+
+    // The same one needs only what is missing. Stopped again right before its end, with all in
+    // place, it still ends well.
+    show("state-10-ethrexdb-code.tar.zst").unwrap();
+    hide("bootstrap-10.tar.zst").unwrap();
+    hide("state-10-ethrexdb.dat.zst").unwrap();
+    for step in [Step::Anchored, Step::Finished] {
+        let restored = snapshot
+            .restore(&snapshot.manifest, dir.path(), step)
+            .await
+            .expect("resumed");
+        assert_eq!(restored.block_hash, snapshot.headers[10].hash());
+        assert!(dir.path().join("archive/segments.json").is_file());
+        assert_eq!(
+            datadir.join(SNAPSHOT_SYNC_DIR).exists(),
+            step == Step::Anchored
+        );
+    }
+}
+
+/// What a snapshot holds SHALL be checked, not only that it arrived whole: the headers down to
+/// genesis, whatever else is asked for, and the block it is of. Nothing that fails SHALL leave an
+/// archive that looks finished.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v6_snapshot_restore_checks_the_headers_and_the_block() {
+    let snapshot = publish_snapshot().await;
+    let fails = async |manifest: &SnapshotManifest, expected: ExpectedTip| {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mode = ArchiveMode::Sparse;
+        let error = snapshot
+            .restore_as(manifest, dir.path(), Step::Finished, mode, expected)
+            .await
+            .expect_err("restored")
+            .to_string();
+        assert!(
+            !dir.path().join("archive/segments.json").exists(),
+            "looks finished after: {error}"
+        );
+        (error, dir)
+    };
+
+    // Another block than the operator expects is refused before a byte is downloaded.
+    for expected in [
+        ExpectedTip {
+            block_hash: Some(H256::repeat_byte(1)),
+            state_root: None,
+        },
+        ExpectedTip {
+            block_hash: None,
+            state_root: Some(H256::repeat_byte(1)),
+        },
+    ] {
+        let (error, dir) = fails(&snapshot.manifest, expected).await;
+        assert!(error.contains("expected 0x0101"), "{error}");
+        assert!(!dir.path().join("db/CURRENT").exists());
+    }
+
+    // The manifest names a block that the databases are not of.
+    let mut manifest = snapshot.manifest.clone();
+    let claimed = H256::repeat_byte(2);
+    for entry in &mut manifest.state_snapshots {
+        entry.block_hash = claimed;
+    }
+    manifest.bootstraps[0].block_hash = claimed;
+    manifest.archive_segments[1].block_hash = claimed;
+    let expected = ExpectedTip {
+        block_hash: Some(claimed),
+        state_root: None,
+    };
+    let (error, _) = fails(&manifest, expected).await;
+    assert!(error.contains("canonical hash"), "{error}");
+
+    // One header far below the restored block is not the one its hash is of.
+    let bootstrap = snapshot.src_dir.path().join("bootstrap_10");
+    {
+        use ethrex_storage::api::tables::HEADERS;
+        let names = rocksdb::DB::list_cf(&rocksdb::Options::default(), &bootstrap).unwrap();
+        let db = rocksdb::DB::open_cf(&rocksdb::Options::default(), &bootstrap, names).unwrap();
+        let mut forged = snapshot.headers[3].clone();
+        forged.gas_used += 1;
+        db.put_cf(
+            db.cf_handle(HEADERS).unwrap(),
+            snapshot.headers[3].hash().encode_to_vec(),
+            forged.encode_to_vec(),
+        )
+        .unwrap();
+        db.flush_wal(true).unwrap();
+    }
+    let mut manifest = snapshot.manifest.clone();
+    let packed = pack(&bootstrap, &snapshot.repo_dir.path().join("forged.tar.zst"));
+    manifest.bootstraps[0].key = "forged.tar.zst".to_string();
+    (
+        manifest.bootstraps[0].size_bytes,
+        manifest.bootstraps[0].sha256,
+    ) = packed;
+    let (error, _) = fails(&manifest, ExpectedTip::default()).await;
+    assert!(error.contains("block 3"), "{error}");
+}
+
+/// An archive without trie nodes has no use for the state's commitments, so its restore SHALL
+/// say that the state root was not computed again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v6_plain_snapshot_restore_does_not_claim_to_check_the_state_root() {
+    let snapshot = publish_snapshot().await;
+    let dir = tempfile::TempDir::new().unwrap();
+    let restored = snapshot
+        .restore_as(
+            &snapshot.manifest,
+            dir.path(),
+            Step::Finished,
+            ArchiveMode::Plain,
+            ExpectedTip::default(),
+        )
+        .await
+        .expect("restore");
+    assert_eq!(restored.block_number, 10);
+    assert!(!restored.state_root_recomputed);
+}
+
+/// A bootstrap holds the bodies and receipts of its last blocks only, each kind from a block of
+/// its own, and SHALL say from which. The genesis block SHALL be whole all the same, even if the
+/// database it is made from has lost its body.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bootstrap_brings_the_genesis_body_and_says_where_history_starts() {
+    use ethrex_storage::{api::tables::BODIES, store::has_valid_db};
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let source = dir.path().join("source");
+    let genesis = load_genesis();
+    let genesis_block = genesis.get_block();
+    let mut headers = vec![genesis_block.header.clone()];
+    for number in 1..=300 {
+        headers.push(BlockHeader {
+            parent_hash: headers.last().unwrap().hash(),
+            number,
+            ..genesis_block.header.clone()
+        });
+    }
+    let last = headers.last().unwrap().clone();
+    {
+        let mut store = Store::new(&source, EngineType::RocksDB).unwrap();
+        store.add_initial_state(genesis.clone()).await.unwrap();
+        store
+            .add_block_headers(headers[1..].to_vec())
+            .await
+            .unwrap();
+        let canonical = headers[1..].iter().map(|h| (h.number, h.hash())).collect();
+        store
+            .forkchoice_update(canonical, 300, last.hash(), None, None)
+            .await
+            .unwrap();
+        store.shutdown().await.unwrap();
+    }
+
+    for body_lost in [false, true] {
+        if body_lost {
+            let names = DB::list_cf(&Options::default(), &source).unwrap();
+            let db = DB::open_cf(&Options::default(), &source, names).unwrap();
+            let bodies = db.cf_handle(BODIES).unwrap();
+            db.delete_cf(bodies, genesis_block.hash().encode_to_vec())
+                .unwrap();
+            db.flush_wal(true).unwrap();
+        }
+        let bootstrap = dir.path().join(format!("bootstrap-{body_lost}"));
+        export_bootstrap_sidecar(
+            &source,
+            &bootstrap,
+            "test",
+            &genesis.config,
+            genesis_block.hash(),
+            300,
+            Some(last.hash()),
+            Some(last.state_root),
+        )
+        .expect("export");
+
+        assert!(has_valid_db(&bootstrap));
+        let store = Store::new(&bootstrap, EngineType::RocksDB).unwrap();
+        assert_eq!(
+            store
+                .get_block_body_by_hash(genesis_block.hash())
+                .await
+                .unwrap(),
+            Some(genesis_block.body.clone()),
+            "body lost: {body_lost}"
+        );
+        assert_eq!(store.get_earliest_block_number().await.unwrap(), 300 - 255);
+        assert_eq!(store.get_body_floor().await.unwrap(), Some(300 - 255));
+        assert_eq!(store.get_receipt_floor().await.unwrap(), Some(300 - 63));
+    }
 }

@@ -1787,6 +1787,9 @@ fn is_wipeable_db_dir(name: &str) -> bool {
             | "state_trie_leaves_snapshots"
             | "temp_acc_dir"
             | "temp_storage_dir"
+            // The blocks in them belong to the database: the next one would serve them as its own.
+            | ethrex_storage::history_router::CHAIN_HISTORY_DIR
+            | ethrex_storage::SNAPSHOT_SYNC_DIR
     ) || ethrex_p2p::sync::is_retired_staging_trash_name(name)
 }
 
@@ -5880,6 +5883,38 @@ mod tests {
         assert!(!dev_policy.auto_reset_on_mismatch);
         assert!(!dev_policy.auto_reset_on_corrupt);
 
+        drop(lock);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The mounted chain history is the deleted database's: the next one in the datadir would
+    /// open it and serve its blocks. So is what a snapshot restore left unfinished.
+    #[test]
+    fn removedb_leaves_no_history_for_the_next_database() {
+        let dir = temp_datadir("removedb_history");
+        let lock = DatadirLock::try_acquire(&dir).unwrap();
+        let removed = [
+            "chain_history/CURRENT",
+            "chain_history/generations/000001/history.json",
+            "chain_history/objects/ab.bodies",
+            ".snapshot_sync/journal.json",
+            ".snapshot_sync/unpacked/000012.sst",
+        ];
+        let kept = ["node.key", "jwt.hex", "chain_history.backup/CURRENT"];
+        for name in removed.iter().chain(&kept) {
+            let path = dir.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, b"x").unwrap();
+        }
+
+        wipe_db_state_for_explicit_removedb(&lock).unwrap();
+
+        for name in ["chain_history", ".snapshot_sync"] {
+            assert!(!dir.join(name).exists(), "{name} was left behind");
+        }
+        for name in kept {
+            assert!(dir.join(name).exists(), "{name} was deleted");
+        }
         drop(lock);
         let _ = fs::remove_dir_all(&dir);
     }

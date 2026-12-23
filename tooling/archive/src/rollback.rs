@@ -34,7 +34,7 @@ use sha3::{Digest, Keccak256};
 const FILE_NAME: &str = "pending_rollback.bin";
 /// Prefix and suffix for non-overwriting versioned rollback files:
 /// `pending_rollback.<first>_<last>_<digest_hex64>.bin`.
-const VERSIONED_PREFIX: &str = "pending_rollback.";
+pub(crate) const VERSIONED_PREFIX: &str = "pending_rollback.";
 const VERSIONED_SUFFIX: &str = ".bin";
 /// Legacy fixed temp name and unique exclusive temp prefix (`pending_rollback.bin.tmp.<pid>.<nonce>`).
 const TEMP_NAME: &str = "pending_rollback.bin.tmp";

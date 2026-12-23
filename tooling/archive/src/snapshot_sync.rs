@@ -1,29 +1,37 @@
 //! Streaming Snapshot Sync engine: fork-aware manifest resolution, parallel HTTP Range streaming
 //! with incremental SHA-256 verification, zero-double-copy Zstd/tar extraction, durable resume
 //! journaling, and read-only RocksDB bootstrap sidecar export.
+//!
+//! [`SnapshotRestore`] is the whole restore: it refuses a destination that holds anything it did
+//! not put there itself, makes every file durable before the journal counts on it, and lets only
+//! a checked and anchored database look finished.
 
 use std::{
     collections::{BTreeMap, HashMap},
-    fs::{self, File, OpenOptions},
-    io::{self, BufReader, BufWriter, Read, Write},
+    fs::{self, File},
+    io::{self, BufReader, Read, Write},
     path::{Component, Path, PathBuf},
-    process::{Command, Stdio},
     sync::Arc,
     time::{Duration, Instant},
 };
 
 use ethrex_common::{
     H256,
-    types::{BlockHeader, BlockNumber, ChainConfig},
+    constants::{DEFAULT_OMMERS_HASH, EMPTY_TRIE_HASH},
+    types::{BlockBody, BlockHeader, BlockNumber, ChainConfig},
 };
 use ethrex_rlp::{decode::RLPDecode, encode::RLPEncode};
 use ethrex_storage::{
+    ArchiveBackend, DatadirLock, ETHREXDB_CODE_FILENAME, ETHREXDB_STATE_FILENAME,
+    SNAPSHOT_SYNC_DIR, STORE_METADATA_FILENAME, Store,
     api::tables::{
         ACCOUNT_CODE_METADATA, ACCOUNT_CODES, BLOCK_NUMBERS, BODIES, BODIES_V2,
         CANONICAL_BLOCK_HASHES, CHAIN_DATA, HEADERS, MISC_VALUES, PACKED_CHUNK_BLOCKS, RECEIPTS_V3,
         RECEIPTS_V4,
     },
     error::StoreError,
+    history_router::{CHAIN_HISTORY_DIR, objects_dir},
+    is_ethrexdb_presence_filename,
     utils::ChainDataIndex,
 };
 use reqwest::header::{CONTENT_LENGTH, CONTENT_RANGE, RANGE};
@@ -34,8 +42,12 @@ use tokio::sync::mpsc;
 use tracing::{info, warn};
 
 use crate::{
+    history_sync::{
+        ResolvedHistoryPlan, verify_canonical_header_chain, verify_index_and_publish_history,
+    },
+    rollback,
     segments::{SEGMENTS_MANIFEST_VERSION, SegmentDescriptor, SegmentsManifest},
-    store::{ArchiveMode, rocksdb_error},
+    store::{ArchiveMode, RocksDbArchiveStore, rocksdb_error},
 };
 
 /// Default HTTP Range chunk size (16 MiB) balancing parallelism and low per-request overhead.
@@ -58,8 +70,22 @@ const GENESIS_STORAGE_SLOTS_KEY: &[u8] = b"v6_genesis_storage_slots_v1";
 fn chain_data_key(index: ChainDataIndex) -> Vec<u8> {
     (index as u8).encode_to_vec()
 }
-/// Resume journal filename written inside the target datadir.
-pub const SYNC_JOURNAL_FILE: &str = ".snapshot_sync_state.json";
+/// Resume journal filename inside [`SNAPSHOT_SYNC_DIR`].
+pub const SYNC_JOURNAL_FILE: &str = "journal.json";
+/// Longest wait for a connection to the snapshot server.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+/// Longest wait for the next bytes of a response. A chunk that hits it is asked again.
+const READ_TIMEOUT: Duration = Duration::from_secs(60);
+/// Bytes any artifact may expand to, whatever its compressed size. A database of a small network
+/// is mostly zeros and compresses about a hundred times.
+pub const DEFAULT_EXPANSION_ALLOWANCE: u64 = 4 * 1024 * 1024 * 1024;
+/// Times its compressed size an artifact may expand to on top of the allowance. Large ones hold
+/// hashes and compress about two times.
+const MAX_EXPANSION_RATIO: u64 = 20;
+/// Buffer files are copied with.
+const COPY_BUFFER_BYTES: usize = 1024 * 1024;
+/// Index of the EthrexDB code slab, beside [`ETHREXDB_CODE_FILENAME`].
+const CODE_INDEX_FILE: &str = "ethrexdb.code.cidx";
 /// Bootstrap metadata filename written inside the exported bootstrap directory.
 pub const BOOTSTRAP_META_FILE: &str = "bootstrap_meta.json";
 
@@ -177,70 +203,484 @@ pub struct BootstrapMeta {
     pub legacy_codes_exported: u64,
 }
 
-/// Durable resume journal written atomically inside `<datadir>/.snapshot_sync_state.json`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Durable resume journal of a restore that is not done, in [`SNAPSHOT_SYNC_DIR`]. Written before
+/// the restore puts anything in the datadir and deleted once it is complete, so a datadir with a
+/// database and no journal is never the restore's to change.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SnapshotSyncJournal {
     pub manifest_url: String,
     pub target_block: BlockNumber,
     pub target_hash: H256,
     pub target_state_root: H256,
+    pub archive_dir: PathBuf,
+    /// SHA-256 of each artifact installed and durable, by its key.
     pub completed: BTreeMap<String, String>,
 }
 
 impl SnapshotSyncJournal {
     pub fn load_if_present(datadir: &Path) -> Result<Option<Self>, StoreError> {
-        let path = datadir.join(SYNC_JOURNAL_FILE);
-        if !path.is_file() {
-            return Ok(None);
-        }
-        let bytes = fs::read(&path).map_err(|e| {
-            StoreError::Custom(format!(
-                "failed to read snapshot sync journal {}: {e}",
-                path.display()
-            ))
-        })?;
-        let journal: Self = serde_json::from_slice(&bytes).map_err(|e| {
+        let path = datadir.join(SNAPSHOT_SYNC_DIR).join(SYNC_JOURNAL_FILE);
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(io_error("read", &path, e)),
+        };
+        serde_json::from_slice(&bytes).map(Some).map_err(|e| {
             StoreError::Custom(format!(
                 "malformed snapshot sync journal {}: {e}",
                 path.display()
             ))
-        })?;
-        Ok(Some(journal))
+        })
     }
 
-    pub fn save_atomic(&self, datadir: &Path) -> Result<(), StoreError> {
-        let target = datadir.join(SYNC_JOURNAL_FILE);
-        let tmp = datadir.join(format!(".{SYNC_JOURNAL_FILE}.tmp.{}", std::process::id()));
+    fn save_atomic(&self, datadir: &Path) -> Result<(), StoreError> {
+        let dir = datadir.join(SNAPSHOT_SYNC_DIR);
+        let target = dir.join(SYNC_JOURNAL_FILE);
+        let tmp = dir.join(format!("{SYNC_JOURNAL_FILE}.tmp"));
         let json = serde_json::to_vec_pretty(self)
             .map_err(|e| StoreError::Custom(format!("failed to serialize sync journal: {e}")))?;
-        let mut f = File::create(&tmp).map_err(|e| {
-            StoreError::Custom(format!(
-                "failed to create temp sync journal {}: {e}",
-                tmp.display()
-            ))
-        })?;
-        f.write_all(&json).map_err(|e| {
-            StoreError::Custom(format!(
-                "failed to write temp sync journal {}: {e}",
-                tmp.display()
-            ))
-        })?;
-        f.sync_data().map_err(|e| {
-            StoreError::Custom(format!(
-                "failed to fsync temp sync journal {}: {e}",
-                tmp.display()
-            ))
-        })?;
-        drop(f);
-        fs::rename(&tmp, &target).map_err(|e| {
-            let _ = fs::remove_file(&tmp);
-            StoreError::Custom(format!(
-                "failed to publish sync journal {}: {e}",
-                target.display()
-            ))
-        })?;
+        write_synced(&mut json.as_slice(), &tmp)?;
+        fs::rename(&tmp, &target).map_err(|e| io_error("replace", &target, e))?;
+        sync_dir(&dir)
+    }
+
+    fn has(&self, key: &str, sha256: &str) -> bool {
+        self.completed.get(key).is_some_and(|done| done == sha256)
+    }
+}
+
+/// Where a restored database was found to stand.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RestoredTip {
+    pub block_number: BlockNumber,
+    pub block_hash: H256,
+    pub state_root: H256,
+    /// Whether the state root was computed again from the subtree commitments in the restored
+    /// database. An archive without trie nodes has no use for them, and then the root is only
+    /// what the database says it is, as the publisher's checksum covers it.
+    pub state_root_recomputed: bool,
+}
+
+/// What the operator says the restored block has to be, whatever the manifest says.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ExpectedTip {
+    pub block_hash: Option<H256>,
+    pub state_root: Option<H256>,
+}
+
+impl ExpectedTip {
+    fn check(&self, block_hash: H256, state_root: H256, holder: &str) -> Result<(), StoreError> {
+        for (name, expected, found) in [
+            ("block hash", self.block_hash, block_hash),
+            ("state root", self.state_root, state_root),
+        ] {
+            if let Some(expected) = expected
+                && expected != found
+            {
+                return Err(StoreError::Custom(format!(
+                    "{holder} has {name} {found:#x}, expected {expected:#x}"
+                )));
+            }
+        }
         Ok(())
     }
+}
+
+/// A snapshot to restore, and where to.
+pub struct SnapshotRestore<'a> {
+    pub client: &'a reqwest::Client,
+    pub manifest_url: &'a str,
+    pub plan: &'a ResolvedSnapshotPlan,
+    pub history: Option<&'a ResolvedHistoryPlan>,
+    pub expected: ExpectedTip,
+    pub download: DownloadConfig,
+    pub datadir: &'a Path,
+    pub archive_dir: &'a Path,
+}
+
+impl SnapshotRestore<'_> {
+    /// Records that the restore starts, or finds the journal of the one to go on with.
+    ///
+    /// Refuses, with nothing changed, a destination that holds a database, unless this same
+    /// restore put it there and did not finish. `lock` is the lock on the datadir, which the
+    /// caller must keep until [`Self::finish`]: a node that runs on it holds that lock.
+    pub fn begin(&self, lock: &DatadirLock) -> Result<SnapshotSyncJournal, StoreError> {
+        if lock.datadir() != self.datadir {
+            return Err(StoreError::Custom(format!(
+                "the lock held is on {}, not on {}",
+                lock.datadir().display(),
+                self.datadir.display()
+            )));
+        }
+        let plan = self.plan;
+        self.expected.check(
+            plan.target_hash,
+            plan.target_state_root,
+            &format!("block {} in the manifest", plan.target_block),
+        )?;
+        let journal = SnapshotSyncJournal {
+            manifest_url: self.manifest_url.to_string(),
+            target_block: plan.target_block,
+            target_hash: plan.target_hash,
+            target_state_root: plan.target_state_root,
+            archive_dir: self.archive_dir.to_path_buf(),
+            completed: BTreeMap::new(),
+        };
+        let unfinished = SnapshotSyncJournal::load_if_present(self.datadir)?;
+        if let Some(unfinished) = &unfinished
+            && journal
+                == (SnapshotSyncJournal {
+                    completed: BTreeMap::new(),
+                    ..unfinished.clone()
+                })
+        {
+            return Ok(unfinished.clone());
+        }
+        if let Some(found) = find_database(self.datadir, self.archive_dir)? {
+            return Err(StoreError::Custom(match unfinished {
+                Some(other) => format!(
+                    "{} holds an unfinished restore of block {} ({:#x}) from {}, with its archive \
+                     in {}: finish that one with --target-block {}, or start over after `ethrex \
+                     removedb` and deleting its archive",
+                    self.datadir.display(),
+                    other.target_block,
+                    other.target_hash,
+                    other.manifest_url,
+                    other.archive_dir.display(),
+                    other.target_block
+                ),
+                None => format!(
+                    "refusing to restore a snapshot over an existing database: found {}",
+                    found.display()
+                ),
+            }));
+        }
+        create_dir_all(&self.datadir.join(SNAPSHOT_SYNC_DIR))?;
+        journal.save_atomic(self.datadir)?;
+        sync_dir(self.datadir)?;
+        Ok(journal)
+    }
+
+    /// Downloads, checks and installs every artifact `journal` does not have yet.
+    pub async fn download(&self, journal: &mut SnapshotSyncJournal) -> Result<(), StoreError> {
+        let plan = self.plan;
+        // Headers `0..=D`, canonical maps, tail bodies and metadata: the RocksDB database.
+        self.install_files(
+            journal,
+            &plan.bootstrap.key,
+            &plan.bootstrap.sha256,
+            plan.bootstrap.size_bytes,
+            TarContents::Bootstrap,
+            "CURRENT",
+        )
+        .await?;
+        let state = self.datadir.join(ETHREXDB_STATE_FILENAME);
+        self.fetch(
+            journal,
+            &plan.state_dat.key,
+            &plan.state_dat.sha256,
+            plan.state_dat.size_bytes,
+            ArtifactSink::ZstdSingleFile(state.clone()),
+            state.is_file(),
+        )
+        .await?;
+        self.install_files(
+            journal,
+            &plan.code_tar.key,
+            &plan.code_tar.sha256,
+            plan.code_tar.size_bytes,
+            TarContents::CodeSlab,
+            ETHREXDB_CODE_FILENAME,
+        )
+        .await?;
+
+        // Immutable archive segments, newest first, each mounted as it is: nothing is merged.
+        for segment in plan.archive_segments.iter().rev() {
+            let dir = self
+                .archive_dir
+                .join(segment_path(segment.from_block, segment.to_block));
+            let present = dir.join("CURRENT").is_file();
+            self.fetch(
+                journal,
+                &segment.key,
+                &segment.sha256,
+                segment.size_bytes,
+                ArtifactSink::TarZstdDir(dir, TarContents::Archive),
+                present,
+            )
+            .await?;
+        }
+
+        // Immutable `HistoryFileV1` objects: bodies, receipts and optional access lists.
+        let objects = objects_dir(self.datadir);
+        for segment in self
+            .history
+            .iter()
+            .flat_map(|plan| plan.segments.iter().rev())
+        {
+            let files = [
+                Some(("bodies", &segment.bodies)),
+                Some(("receipts", &segment.receipts)),
+                segment.bals.as_ref().map(|bals| ("bals", bals)),
+            ];
+            for (extension, object) in files.into_iter().flatten() {
+                let file = objects.join(format!(
+                    "{}.{extension}",
+                    object.sha256.to_ascii_lowercase()
+                ));
+                let present = file.is_file();
+                self.fetch(
+                    journal,
+                    &object.key,
+                    &object.sha256,
+                    object.size_bytes,
+                    ArtifactSink::RawFile(file),
+                    present,
+                )
+                .await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Checks the restored database in `store`, opened on the datadir, and makes it an archive
+    /// that starts at the restored block, with `tip` as its writable part.
+    ///
+    /// The checks come first and `segments.json`, which is what makes the archive reach below the
+    /// restored block, comes last: a restore that stops in between never looks finished, and is
+    /// done again from here.
+    pub async fn anchor(
+        &self,
+        store: &Store,
+        tip: RocksDbArchiveStore,
+        chain_id: u64,
+        genesis_hash: H256,
+    ) -> Result<RestoredTip, StoreError> {
+        let plan = self.plan;
+        let target = (plan.target_block, plan.target_hash, plan.target_state_root);
+        // Every header from genesis to the restored block, by hash and by parent.
+        verify_canonical_header_chain(store, genesis_hash, plan.target_block, plan.target_hash)?;
+        let held = store.inline_merkle_v2_head_block().ok_or_else(|| {
+            StoreError::Custom("the restored database holds no state".to_string())
+        })?;
+        if held != target {
+            return Err(StoreError::Custom(format!(
+                "the restored state is of block {} ({:#x}, state root {:#x}), the manifest says \
+                 {} ({:#x}, state root {:#x})",
+                held.0, held.1, held.2, target.0, target.1, target.2
+            )));
+        }
+        let (block_number, block_hash, state_root) = store.anchor_archive_at_current_head(&tip)?;
+        self.expected
+            .check(block_hash, state_root, "the restored database")?;
+        // Snapshots published before the genesis body was part of them.
+        if store.get_block_body(0).await?.is_none() {
+            let genesis = store
+                .get_block_header(0)?
+                .ok_or_else(|| StoreError::Custom("missing genesis header".to_string()))?;
+            store
+                .add_block_body(genesis_hash, empty_body_of(&genesis)?)
+                .await?;
+        }
+
+        if let Some(history) = self.history {
+            verify_index_and_publish_history(self.datadir, store, chain_id, genesis_hash, history)
+                .await?;
+        }
+        if !plan.archive_segments.is_empty() {
+            build_segments_manifest(
+                plan,
+                tip.mode(),
+                tip.schema().version(),
+                tip.trie_stride()
+                    .unwrap_or(crate::DEFAULT_TRIE_CHECKPOINT_STRIDE),
+            )
+            .write_atomic(self.archive_dir)?;
+        }
+        Ok(RestoredTip {
+            block_number,
+            block_hash,
+            state_root,
+            state_root_recomputed: tip.supports_proofs(),
+        })
+    }
+
+    /// Ends the restore: from here on the datadir is an ordinary one, which no restore touches.
+    pub fn finish(&self) -> Result<(), StoreError> {
+        let dir = self.datadir.join(SNAPSHOT_SYNC_DIR);
+        let journal = dir.join(SYNC_JOURNAL_FILE);
+        fs::remove_file(&journal).map_err(|e| io_error("delete", &journal, e))?;
+        sync_dir(&dir)?;
+        fs::remove_dir_all(&dir).map_err(|e| io_error("delete", &dir, e))
+    }
+
+    /// Streams one artifact into `sink` and records it, unless `journal` has it and it is
+    /// `present`.
+    async fn fetch(
+        &self,
+        journal: &mut SnapshotSyncJournal,
+        key: &str,
+        sha256: &str,
+        size_bytes: u64,
+        sink: ArtifactSink,
+        present: bool,
+    ) -> Result<(), StoreError> {
+        if present && journal.has(key, sha256) {
+            info!(artifact = key, "already restored");
+            return Ok(());
+        }
+        let url = resolve_artifact_url(self.manifest_url, key)?;
+        let elapsed =
+            stream_verified_artifact(self.client, &url, size_bytes, sha256, sink, self.download)
+                .await?;
+        self.record(journal, key, sha256)?;
+        info!(artifact = key, ?elapsed, "restored");
+        Ok(())
+    }
+
+    /// Like [`Self::fetch`] for a tar whose files, `main_file` among them, go into the datadir
+    /// itself, beside what else is there.
+    async fn install_files(
+        &self,
+        journal: &mut SnapshotSyncJournal,
+        key: &str,
+        sha256: &str,
+        size_bytes: u64,
+        contents: TarContents,
+        main_file: &str,
+    ) -> Result<(), StoreError> {
+        if journal.has(key, sha256) && self.datadir.join(main_file).is_file() {
+            info!(artifact = key, "already restored");
+            return Ok(());
+        }
+        let url = resolve_artifact_url(self.manifest_url, key)?;
+        let unpacked = self.datadir.join(SNAPSHOT_SYNC_DIR).join("unpacked");
+        let sink = ArtifactSink::TarZstdDir(unpacked.clone(), contents);
+        let elapsed =
+            stream_verified_artifact(self.client, &url, size_bytes, sha256, sink, self.download)
+                .await?;
+        for entry in fs::read_dir(&unpacked).map_err(|e| io_error("list", &unpacked, e))? {
+            let entry = entry.map_err(|e| io_error("list", &unpacked, e))?;
+            let path = entry.path();
+            let is_file = entry
+                .file_type()
+                .map_err(|e| io_error("stat", &path, e))?
+                .is_file();
+            if !is_file || !contents.allows(Path::new(&entry.file_name())) {
+                return Err(StoreError::Custom(format!(
+                    "refusing to install {} from {key}",
+                    path.display()
+                )));
+            }
+            let target = self.datadir.join(entry.file_name());
+            fs::rename(&path, &target).map_err(|e| io_error("install", &target, e))?;
+        }
+        sync_dir(self.datadir)?;
+        self.record(journal, key, sha256)?;
+        info!(artifact = key, ?elapsed, "restored");
+        Ok(())
+    }
+
+    fn record(
+        &self,
+        journal: &mut SnapshotSyncJournal,
+        key: &str,
+        sha256: &str,
+    ) -> Result<(), StoreError> {
+        journal
+            .completed
+            .insert(key.to_string(), sha256.to_string());
+        journal.save_atomic(self.datadir)
+    }
+}
+
+/// The first thing found in `datadir` or `archive_dir` that a restore would write over or mix
+/// its files with. Files a new node is set up with, such as its keys, are not.
+fn find_database(datadir: &Path, archive_dir: &Path) -> Result<Option<PathBuf>, StoreError> {
+    let entries = |dir: &Path| match fs::read_dir(dir) {
+        Ok(entries) => entries
+            .map(|entry| entry.map(|entry| entry.path()))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| io_error("list", dir, e)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(io_error("list", dir, e)),
+    };
+    let is_database = |path: &PathBuf| {
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| {
+                name == STORE_METADATA_FILENAME
+                    || name == CHAIN_HISTORY_DIR
+                    || is_ethrexdb_presence_filename(name)
+                    || (is_rocksdb_filename(name) && !is_rocksdb_side_filename(name))
+            })
+    };
+    Ok(entries(datadir)?
+        .into_iter()
+        .find(is_database)
+        .or(entries(archive_dir)?.into_iter().next()))
+}
+
+/// Whether RocksDB gives a file of a database directory this name.
+fn is_rocksdb_filename(name: &str) -> bool {
+    let is_number = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
+    matches!(name, "CURRENT" | "IDENTITY")
+        || is_rocksdb_side_filename(name)
+        || ["MANIFEST-", "OPTIONS-"]
+            .iter()
+            .any(|prefix| name.strip_prefix(prefix).is_some_and(is_number))
+        || [".sst", ".log", ".blob"]
+            .iter()
+            .any(|suffix| name.strip_suffix(suffix).is_some_and(is_number))
+}
+
+/// Whether this is one of the files RocksDB keeps beside its data: its lock and its logs.
+fn is_rocksdb_side_filename(name: &str) -> bool {
+    matches!(name, "LOCK" | "LOG")
+        || name
+            .strip_prefix("LOG.old.")
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Where the archive segment of these blocks lies inside the archive directory.
+fn segment_path(from_block: BlockNumber, to_block: BlockNumber) -> String {
+    format!("segments/seg-{from_block:08}-{to_block:08}")
+}
+
+fn io_error(action: &str, path: &Path, error: io::Error) -> StoreError {
+    StoreError::Custom(format!("failed to {action} {}: {error}", path.display()))
+}
+
+fn create_dir_all(dir: &Path) -> Result<(), StoreError> {
+    fs::create_dir_all(dir).map_err(|e| io_error("create", dir, e))
+}
+
+/// Makes the entries of `dir` durable.
+fn sync_dir(dir: &Path) -> Result<(), StoreError> {
+    #[cfg(unix)]
+    File::open(dir)
+        .and_then(|dir| dir.sync_all())
+        .map_err(|e| io_error("sync", dir, e))?;
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
+}
+
+/// Writes all of `source` to the file at `path` and makes it durable.
+fn write_synced(source: &mut impl Read, path: &Path) -> Result<(), StoreError> {
+    let mut file = File::create(path).map_err(|e| io_error("create", path, e))?;
+    let mut buffer = vec![0u8; COPY_BUFFER_BYTES];
+    loop {
+        let read = match source.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(io_error("fill", path, e)),
+        };
+        file.write_all(&buffer[..read])
+            .map_err(|e| io_error("write", path, e))?;
+    }
+    file.sync_all().map_err(|e| io_error("sync", path, e))
 }
 
 /// Resolves a logical fork name (e.g. `genesis`, `merge`, `shanghai`, `cancun`, `pectra`, `osaka`)
@@ -501,10 +941,10 @@ pub fn build_segments_manifest(
         .archive_segments
         .iter()
         .map(|seg| {
-            let id = format!("seg-{:08}-{:08}", seg.from_block, seg.to_block);
+            let path = segment_path(seg.from_block, seg.to_block);
             SegmentDescriptor {
-                path: format!("segments/{id}"),
-                id,
+                id: path.trim_start_matches("segments/").to_string(),
+                path,
                 start_block: seg.from_block,
                 end_block: seg.to_block,
                 start_hash: seg.start_hash,
@@ -566,14 +1006,29 @@ pub fn resolve_artifact_url(manifest_url: &str, object_key: &str) -> Result<Stri
     }
 }
 
+/// The HTTP client to restore a snapshot with. A server that stops answering fails a request
+/// instead of holding it forever.
+pub fn snapshot_http_client(concurrency: usize) -> Result<reqwest::Client, StoreError> {
+    http_client(concurrency, CONNECT_TIMEOUT, READ_TIMEOUT)
+}
+
+fn http_client(
+    concurrency: usize,
+    connect_timeout: Duration,
+    read_timeout: Duration,
+) -> Result<reqwest::Client, StoreError> {
+    reqwest::Client::builder()
+        .pool_max_idle_per_host(concurrency.clamp(2, 32))
+        .connect_timeout(connect_timeout)
+        .read_timeout(read_timeout)
+        .build()
+        .map_err(|e| StoreError::Custom(format!("failed to build HTTP client: {e}")))
+}
+
 /// Fetches and parses a [`SnapshotManifest`] from `http://`, `https://`, or `file://`.
 /// Convenience wrapper around [`fetch_manifest`] using a default HTTP client.
 pub async fn fetch_manifest_default(manifest_url: &str) -> Result<SnapshotManifest, StoreError> {
-    let client = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(30))
-        .build()
-        .map_err(|e| StoreError::Custom(format!("failed to build HTTP client: {e}")))?;
-    fetch_manifest(&client, manifest_url, None).await
+    fetch_manifest(&snapshot_http_client(1)?, manifest_url, None).await
 }
 
 pub async fn fetch_manifest(
@@ -612,10 +1067,46 @@ pub async fn fetch_manifest(
 pub enum ArtifactSink {
     /// Decompress single `.zst` stream directly to `dest_file` via atomic staging rename.
     ZstdSingleFile(PathBuf),
-    /// Decompress `.tar.zst` stream directly into `dest_dir` via safe streaming tar extractor.
-    TarZstdDir(PathBuf),
+    /// Decompress `.tar.zst` stream directly into `dest_dir` via safe streaming tar extractor,
+    /// which refuses any file the contents do not allow.
+    TarZstdDir(PathBuf, TarContents),
     /// Write raw uncompressed bytes directly to `dest_file`.
     RawFile(PathBuf),
+}
+
+/// What a `.tar.zst` artifact is supposed to hold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TarContents {
+    /// The RocksDB database of a node, with its metadata.
+    Bootstrap,
+    /// The code slab of EthrexDB and its index.
+    CodeSlab,
+    /// The RocksDB database of an archive segment.
+    Archive,
+}
+
+impl TarContents {
+    /// Whether a file at `path` belongs in such an artifact: one of the known names, at the top
+    /// or in the one directory a packer may have wrapped everything in.
+    fn allows(self, path: &Path) -> bool {
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            return false;
+        };
+        path.components().count() <= 2
+            && match self {
+                Self::Bootstrap => {
+                    is_rocksdb_filename(name)
+                        || name == STORE_METADATA_FILENAME
+                        || name == BOOTSTRAP_META_FILE
+                }
+                Self::CodeSlab => name == ETHREXDB_CODE_FILENAME || name == CODE_INDEX_FILE,
+                // The file that undoes the last commit is of no use in a segment, but it lies
+                // beside the database that a segment is packed from.
+                Self::Archive => {
+                    is_rocksdb_filename(name) || name.starts_with(rollback::VERSIONED_PREFIX)
+                }
+            }
+    }
 }
 
 /// Parameters controlling parallel HTTP Range streaming.
@@ -623,6 +1114,8 @@ pub enum ArtifactSink {
 pub struct DownloadConfig {
     pub concurrency: usize,
     pub chunk_bytes: u64,
+    /// Bytes any artifact may expand to, on top of a multiple of its compressed size.
+    pub expansion_allowance: u64,
 }
 
 impl Default for DownloadConfig {
@@ -630,13 +1123,94 @@ impl Default for DownloadConfig {
         Self {
             concurrency: DEFAULT_DOWNLOAD_CONCURRENCY,
             chunk_bytes: DEFAULT_RANGE_CHUNK_BYTES,
+            expansion_allowance: DEFAULT_EXPANSION_ALLOWANCE,
+        }
+    }
+}
+
+/// Reads the chunks a channel gives as one stream.
+struct ChunkReader {
+    chunks: std::sync::mpsc::Receiver<Vec<u8>>,
+    chunk: io::Cursor<Vec<u8>>,
+}
+
+impl Read for ChunkReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        loop {
+            let read = self.chunk.read(buf)?;
+            if read > 0 || buf.is_empty() {
+                return Ok(read);
+            }
+            match self.chunks.recv() {
+                Ok(chunk) => self.chunk = io::Cursor::new(chunk),
+                Err(_) => return Ok(0),
+            }
+        }
+    }
+}
+
+/// Fails once more than `cap` bytes are read, where a plain `take` would end the stream.
+struct Capped<R> {
+    inner: R,
+    left: u64,
+    cap: u64,
+}
+
+impl<R: Read> Read for Capped<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let read = self.inner.read(buf)?;
+        self.left = self.left.checked_sub(read as u64).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("expands to more than the {} bytes allowed", self.cap),
+            )
+        })?;
+        Ok(read)
+    }
+}
+
+/// Writes the artifact whose bytes `wire` gives to `staging`, expanded to at most `cap` bytes,
+/// and makes it durable. Reads `wire` to its end.
+fn unpack(
+    wire: ChunkReader,
+    sink: &ArtifactSink,
+    staging: &Path,
+    cap: u64,
+) -> Result<(), StoreError> {
+    let expand = |wire| {
+        let inner = zstd::stream::read::Decoder::new(wire)
+            .map_err(|e| StoreError::Custom(format!("failed to start zstd: {e}")))?;
+        Ok::<_, StoreError>(Capped {
+            inner,
+            left: cap,
+            cap,
+        })
+    };
+    match sink {
+        ArtifactSink::RawFile(_) => write_synced(&mut { wire }, staging),
+        ArtifactSink::ZstdSingleFile(_) => write_synced(&mut expand(wire)?, staging),
+        ArtifactSink::TarZstdDir(_, contents) => {
+            let mut tar = BufReader::with_capacity(COPY_BUFFER_BYTES, expand(wire)?);
+            let stats = extract_tar_stream_safe(&mut tar, staging, *contents)?;
+            // The padding after the last entry is part of the bytes the checksum covers.
+            io::copy(&mut tar, &mut io::sink())
+                .map_err(|e| StoreError::Custom(format!("tar read error: {e}")))?;
+            info!(
+                files = stats.files_extracted,
+                extracted_bytes = stats.bytes_extracted,
+                "extracted tar.zst stream"
+            );
+            Ok(())
         }
     }
 }
 
 /// Streams a remote (`http://`/`https://` via parallel HTTP Range) or local (`file://`) artifact
 /// directly into `sink` while computing SHA-256 on the exact wire byte stream. Fails closed on
-/// byte-count mismatch, SHA-256 mismatch, Zstd error, or unsafe tar entry.
+/// byte-count mismatch, SHA-256 mismatch, Zstd error, more expanded bytes than allowed, or unsafe
+/// tar entry. The destination is durable when this returns, and untouched when it fails.
+///
+/// Two streams into one destination at once are not supported.
 pub async fn stream_verified_artifact(
     client: &reqwest::Client,
     url: &str,
@@ -652,223 +1226,66 @@ pub async fn stream_verified_artifact(
             "invalid expected SHA-256 digest {expected_sha256:?}"
         )));
     }
-
-    // Prepare staging paths and spawn consumer thread (sync I/O + optional zstd + tar).
-    let (staging_path, final_path, is_dir_sink) = match &sink {
-        ArtifactSink::ZstdSingleFile(p) | ArtifactSink::RawFile(p) => {
-            if let Some(parent) = p.parent() {
-                fs::create_dir_all(parent).map_err(|e| {
-                    StoreError::Custom(format!("failed to create {}: {e}", parent.display()))
-                })?;
-            }
-            let staging = p.with_extension(format!("staging.{}", std::process::id()));
-            let _ = fs::remove_file(&staging);
-            (staging, p.clone(), false)
-        }
-        ArtifactSink::TarZstdDir(d) => {
-            if let Some(parent) = d.parent() {
-                fs::create_dir_all(parent).map_err(|e| {
-                    StoreError::Custom(format!("failed to create {}: {e}", parent.display()))
-                })?;
-            }
-            let name = d.file_name().and_then(|s| s.to_str()).unwrap_or("snapshot");
-            let staging = d.with_file_name(format!(".{name}.staging.{}", std::process::id()));
-            if staging.exists() {
-                let _ = fs::remove_dir_all(&staging);
-            }
-            fs::create_dir_all(&staging).map_err(|e| {
-                StoreError::Custom(format!("failed to create {}: {e}", staging.display()))
-            })?;
-            (staging, d.clone(), true)
-        }
+    let (final_path, is_dir_sink) = match &sink {
+        ArtifactSink::ZstdSingleFile(path) | ArtifactSink::RawFile(path) => (path.clone(), false),
+        ArtifactSink::TarZstdDir(path, _) => (path.clone(), true),
     };
+    let (Some(parent), Some(name)) = (final_path.parent(), final_path.file_name()) else {
+        return Err(StoreError::Custom(format!(
+            "cannot write an artifact to {}",
+            final_path.display()
+        )));
+    };
+    create_dir_all(parent)?;
+    // The same name each time, so that one a crash left behind is replaced and not kept.
+    let staging_path = parent.join(format!(".{}.staging", name.to_string_lossy()));
+    remove_if_present(&staging_path)?;
+    if is_dir_sink {
+        create_dir_all(&staging_path)?;
+    }
 
     let (chunk_tx, mut chunk_rx) =
         mpsc::channel::<Vec<u8>>(cfg.concurrency.clamp(1, 32).saturating_mul(2));
-
-    let sink_mode = match sink {
-        ArtifactSink::ZstdSingleFile(_) => 0u8,
-        ArtifactSink::TarZstdDir(_) => 1u8,
-        ArtifactSink::RawFile(_) => 2u8,
-    };
     let staging_for_thread = staging_path.clone();
     let expected_sha_for_thread = expected_sha.clone();
     let url_label = url.to_string();
+    let expanded_cap = expected_size
+        .saturating_mul(MAX_EXPANSION_RATIO)
+        .saturating_add(cfg.expansion_allowance);
 
+    // Hashes the bytes as they arrive, while another thread expands and writes them.
     let consumer = tokio::task::spawn_blocking(move || -> Result<(), StoreError> {
         let mut hasher = Sha256::new();
         let mut total_wire: u64 = 0;
         let mut last_log = Instant::now();
-
-        match sink_mode {
-            2 => {
-                // Raw uncompressed file.
-                let file = File::create(&staging_for_thread).map_err(|e| {
-                    StoreError::Custom(format!(
-                        "failed to create {}: {e}",
-                        staging_for_thread.display()
-                    ))
-                })?;
-                let mut writer = BufWriter::with_capacity(4 * 1024 * 1024, file);
-                while let Some(chunk) = chunk_rx.blocking_recv() {
-                    hasher.update(&chunk);
-                    total_wire = total_wire.saturating_add(chunk.len() as u64);
-                    writer.write_all(&chunk).map_err(|e| {
-                        StoreError::Custom(format!(
-                            "write failed on {}: {e}",
-                            staging_for_thread.display()
-                        ))
-                    })?;
-                    log_progress(
-                        &url_label,
-                        total_wire,
-                        expected_size,
-                        started,
-                        &mut last_log,
-                    );
+        let (forward, chunks) = std::sync::mpsc::sync_channel::<Vec<u8>>(2);
+        let wire = ChunkReader {
+            chunks,
+            chunk: io::Cursor::default(),
+        };
+        std::thread::scope(|scope| {
+            let unpacked = scope.spawn(|| unpack(wire, &sink, &staging_for_thread, expanded_cap));
+            while let Some(chunk) = chunk_rx.blocking_recv() {
+                hasher.update(&chunk);
+                total_wire = total_wire.saturating_add(chunk.len() as u64);
+                if forward.send(chunk).is_err() {
+                    // It failed, and says why below.
+                    break;
                 }
-                writer
-                    .flush()
-                    .map_err(|e| StoreError::Custom(format!("flush failed: {e}")))?;
-                writer
-                    .get_ref()
-                    .sync_data()
-                    .map_err(|e| StoreError::Custom(format!("fsync failed: {e}")))?;
-            }
-            0 => {
-                // Single-file Zstd streaming decode via system `zstd -T0 -dc`.
-                let out_file = File::create(&staging_for_thread).map_err(|e| {
-                    StoreError::Custom(format!(
-                        "failed to create {}: {e}",
-                        staging_for_thread.display()
-                    ))
-                })?;
-                let mut child = Command::new("zstd")
-                    .args(["-T0", "-dc"])
-                    .stdin(Stdio::piped())
-                    .stdout(Stdio::from(out_file))
-                    .stderr(Stdio::piped())
-                    .spawn()
-                    .map_err(|e| {
-                        StoreError::Custom(format!("failed to spawn `zstd -T0 -dc`: {e}"))
-                    })?;
-                let mut stdin = child
-                    .stdin
-                    .take()
-                    .ok_or_else(|| StoreError::Custom("zstd stdin unavailable".into()))?;
-                let mut write_err: Option<io::Error> = None;
-                while let Some(chunk) = chunk_rx.blocking_recv() {
-                    hasher.update(&chunk);
-                    total_wire = total_wire.saturating_add(chunk.len() as u64);
-                    if write_err.is_none()
-                        && let Err(e) = stdin.write_all(&chunk)
-                    {
-                        write_err = Some(e);
-                    }
-                    log_progress(
-                        &url_label,
-                        total_wire,
-                        expected_size,
-                        started,
-                        &mut last_log,
-                    );
-                }
-                drop(stdin);
-                let output = child.wait_with_output().map_err(|e| {
-                    StoreError::Custom(format!("failed waiting on zstd process: {e}"))
-                })?;
-                if let Some(e) = write_err {
-                    return Err(StoreError::Custom(format!(
-                        "zstd pipe write error: {e} (stderr: {})",
-                        String::from_utf8_lossy(&output.stderr)
-                    )));
-                }
-                if !output.status.success() {
-                    return Err(StoreError::Custom(format!(
-                        "zstd decompression failed ({}): {}",
-                        output.status,
-                        String::from_utf8_lossy(&output.stderr)
-                    )));
-                }
-                if let Ok(f) = OpenOptions::new().read(true).open(&staging_for_thread) {
-                    let _ = f.sync_data();
-                }
-            }
-            1 => {
-                // `.tar.zst` -> `zstd -T0 -dc` -> pure-Rust safe streaming tar extractor.
-                let mut child = Command::new("zstd")
-                    .args(["-T0", "-dc"])
-                    .stdin(Stdio::piped())
-                    .stdout(Stdio::piped())
-                    .stderr(Stdio::piped())
-                    .spawn()
-                    .map_err(|e| {
-                        StoreError::Custom(format!("failed to spawn `zstd -T0 -dc`: {e}"))
-                    })?;
-                let mut stdin = child
-                    .stdin
-                    .take()
-                    .ok_or_else(|| StoreError::Custom("zstd stdin unavailable".into()))?;
-                let stdout = child
-                    .stdout
-                    .take()
-                    .ok_or_else(|| StoreError::Custom("zstd stdout unavailable".into()))?;
-                let extract_dir = staging_for_thread.clone();
-                let tar_handle = std::thread::spawn(move || {
-                    extract_tar_stream_safe(
-                        BufReader::with_capacity(4 * 1024 * 1024, stdout),
-                        &extract_dir,
-                    )
-                });
-
-                let mut write_err: Option<io::Error> = None;
-                while let Some(chunk) = chunk_rx.blocking_recv() {
-                    hasher.update(&chunk);
-                    total_wire = total_wire.saturating_add(chunk.len() as u64);
-                    if write_err.is_none()
-                        && let Err(e) = stdin.write_all(&chunk)
-                    {
-                        write_err = Some(e);
-                    }
-                    log_progress(
-                        &url_label,
-                        total_wire,
-                        expected_size,
-                        started,
-                        &mut last_log,
-                    );
-                }
-                drop(stdin);
-
-                let tar_res = tar_handle
-                    .join()
-                    .map_err(|_| StoreError::Custom("tar extractor thread panicked".into()))?;
-                let output = child.wait_with_output().map_err(|e| {
-                    StoreError::Custom(format!("failed waiting on zstd process: {e}"))
-                })?;
-                if let Some(e) = write_err {
-                    return Err(StoreError::Custom(format!(
-                        "zstd pipe write error: {e} (stderr: {})",
-                        String::from_utf8_lossy(&output.stderr)
-                    )));
-                }
-                if !output.status.success() {
-                    return Err(StoreError::Custom(format!(
-                        "zstd decompression failed ({}): {}",
-                        output.status,
-                        String::from_utf8_lossy(&output.stderr)
-                    )));
-                }
-                let stats = tar_res?;
-                info!(
-                    url = %url_label,
-                    files = stats.files_extracted,
-                    extracted_bytes = stats.bytes_extracted,
-                    "extracted verified tar.zst stream"
+                log_progress(
+                    &url_label,
+                    total_wire,
+                    expected_size,
+                    started,
+                    &mut last_log,
                 );
             }
-            _ => unreachable!(),
-        }
+            drop(forward);
+            unpacked
+                .join()
+                .map_err(|_| StoreError::Custom("artifact writer thread panicked".into()))?
+        })
+        .map_err(|e| StoreError::Custom(format!("artifact {url_label}: {e}")))?;
 
         if total_wire != expected_size {
             return Err(StoreError::Custom(format!(
@@ -895,12 +1312,9 @@ pub async fn stream_verified_artifact(
         .await
         .map_err(|e| StoreError::Custom(format!("consumer task join failed: {e}")))?;
 
+    // When the producer failed, the consumer only saw a stream cut short.
     if let Err(err) = prod_res.and(cons_res) {
-        if is_dir_sink {
-            let _ = fs::remove_dir_all(&staging_path);
-        } else {
-            let _ = fs::remove_file(&staging_path);
-        }
+        let _ = remove_if_present(&staging_path);
         return Err(err);
     }
 
@@ -915,38 +1329,25 @@ pub async fn stream_verified_artifact(
 
     // Atomic publication from verified staging path to final destination.
     if is_dir_sink {
-        if final_path.exists() {
-            fs::remove_dir_all(&final_path).map_err(|e| {
-                StoreError::Custom(format!(
-                    "failed to clear previous destination {}: {e}",
-                    final_path.display()
-                ))
-            })?;
-        }
-    } else if final_path.exists() {
-        fs::remove_file(&final_path).map_err(|e| {
-            StoreError::Custom(format!(
-                "failed to replace destination {}: {e}",
-                final_path.display()
-            ))
-        })?;
+        remove_if_present(&final_path)?;
     }
-    fs::rename(&publish_source, &final_path).map_err(|e| {
-        StoreError::Custom(format!(
-            "failed to atomically publish {} -> {}: {e}",
-            publish_source.display(),
-            final_path.display()
-        ))
-    })?;
+    fs::rename(&publish_source, &final_path).map_err(|e| io_error("publish", &final_path, e))?;
     if publish_source != staging_path {
-        let _ = fs::remove_dir_all(&staging_path);
+        remove_if_present(&staging_path)?;
     }
-    if let Some(parent) = final_path.parent()
-        && let Ok(dir) = File::open(parent)
-    {
-        let _ = dir.sync_all();
-    }
+    sync_dir(parent)?;
     Ok(started.elapsed())
+}
+
+/// Deletes the file or directory at `path`, if there is one.
+fn remove_if_present(path: &Path) -> Result<(), StoreError> {
+    let removed = match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() => fs::remove_dir_all(path),
+        Ok(_) => fs::remove_file(path),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    };
+    removed.map_err(|e| io_error("delete", path, e))
 }
 
 fn resolve_unwrapped_rocksdb_dir(staging_dir: &Path) -> Result<PathBuf, StoreError> {
@@ -1043,9 +1444,8 @@ async fn produce_local_file_chunks(
             }
             buf.truncate(filled);
             if tx.blocking_send(buf).is_err() {
-                return Err(StoreError::Custom(
-                    "snapshot consumer channel closed early".into(),
-                ));
+                // The consumer failed, and its error is the one to report.
+                return Ok(());
             }
         }
         Ok(())
@@ -1149,11 +1549,10 @@ async fn produce_http_range_chunks(
         reorder.insert(idx, (bytes, window_permit));
         while let Some((ready, permit)) = reorder.remove(&next_idx) {
             if tx.send(ready).await.is_err() {
+                // The consumer failed, and its error is the one to report.
                 drop(permit);
                 scheduler.abort();
-                return Err(StoreError::Custom(
-                    "snapshot consumer stopped before stream finished".into(),
-                ));
+                return Ok(());
             }
             drop(permit);
             next_idx += 1;
@@ -1283,10 +1682,12 @@ pub struct TarExtractStats {
 /// Pure-Rust, fail-closed streaming POSIX ustar / GNU-longname / PAX tar extractor.
 ///
 /// Rejects path traversal (`..`, absolute paths, prefixes, backslashes, NULs), symlinks,
-/// hardlinks, device nodes, FIFOs, and truncated archives.
+/// hardlinks, device nodes, FIFOs, truncated archives, any file `contents` does not allow, and
+/// files that are not all in one directory. Every file written, and every directory with one, is durable when this returns.
 pub fn extract_tar_stream_safe<R: Read>(
     mut reader: R,
     dest_dir: &Path,
+    contents: TarContents,
 ) -> Result<TarExtractStats, StoreError> {
     let mut header = [0u8; 512];
     let mut zero_blocks = 0u8;
@@ -1294,7 +1695,7 @@ pub fn extract_tar_stream_safe<R: Read>(
     let mut pending_pax_path: Option<String> = None;
     let mut pending_pax_size: Option<u64> = None;
     let mut stats = TarExtractStats::default();
-    let mut copy_buf = vec![0u8; 256 * 1024];
+    let mut files_dir: Option<PathBuf> = None;
 
     loop {
         if !read_exact_or_eof(&mut reader, &mut header)? {
@@ -1364,12 +1765,8 @@ pub fn extract_tar_stream_safe<R: Read>(
 
         match typeflag {
             b'5' => {
-                // Directory.
-                if let Some(rel) = sanitize_tar_entry_path(&raw_name, true)? {
-                    fs::create_dir_all(dest_dir.join(rel)).map_err(|e| {
-                        StoreError::Custom(format!("failed to create tar dir {raw_name:?}: {e}"))
-                    })?;
-                }
+                // Directory. Made once a file goes in it.
+                sanitize_tar_entry_path(&raw_name, true)?;
                 skip_tar_bytes(&mut reader, size)?;
                 skip_tar_padding(&mut reader, size)?;
             }
@@ -1378,28 +1775,33 @@ pub fn extract_tar_stream_safe<R: Read>(
                 let rel = sanitize_tar_entry_path(&raw_name, false)?.ok_or_else(|| {
                     StoreError::Custom(format!("tar regular file has empty path {raw_name:?}"))
                 })?;
-                let out_path = dest_dir.join(&rel);
-                if let Some(parent) = out_path.parent() {
-                    fs::create_dir_all(parent).map_err(|e| {
-                        StoreError::Custom(format!(
-                            "failed to create parent dir {}: {e}",
-                            parent.display()
-                        ))
-                    })?;
+                if !contents.allows(&rel) {
+                    return Err(StoreError::Custom(format!(
+                        "refusing tar entry {raw_name:?}, which does not belong in a {contents:?} \
+                         artifact"
+                    )));
                 }
-                let mut file = File::create(&out_path).map_err(|e| {
-                    StoreError::Custom(format!("failed to create {}: {e}", out_path.display()))
-                })?;
-                let mut remaining = size;
-                while remaining > 0 {
-                    let want = (remaining as usize).min(copy_buf.len());
-                    reader.read_exact(&mut copy_buf[..want]).map_err(|e| {
-                        StoreError::Custom(format!("truncated tar entry {raw_name:?}: {e}"))
-                    })?;
-                    file.write_all(&copy_buf[..want]).map_err(|e| {
-                        StoreError::Custom(format!("write error on {}: {e}", out_path.display()))
-                    })?;
-                    remaining -= want as u64;
+                let out_path = dest_dir.join(&rel);
+                let parent = out_path.parent().unwrap_or(dest_dir);
+                match &files_dir {
+                    None => {
+                        create_dir_all(parent)?;
+                        files_dir = Some(parent.to_path_buf());
+                    }
+                    Some(files_dir) if files_dir != parent => {
+                        return Err(StoreError::Custom(format!(
+                            "refusing tar entry {raw_name:?}, which is not beside the others"
+                        )));
+                    }
+                    Some(_) => {}
+                }
+                let mut entry = (&mut reader).take(size);
+                write_synced(&mut entry, &out_path)?;
+                if entry.limit() > 0 {
+                    return Err(StoreError::Custom(format!(
+                        "truncated tar entry {raw_name:?}: {} bytes missing",
+                        entry.limit()
+                    )));
                 }
                 skip_tar_padding(&mut reader, size)?;
                 stats.files_extracted += 1;
@@ -1414,6 +1816,10 @@ pub fn extract_tar_stream_safe<R: Read>(
         }
     }
 
+    if let Some(files_dir) = &files_dir {
+        sync_dir(files_dir)?;
+    }
+    sync_dir(dest_dir)?;
     Ok(stats)
 }
 
@@ -1470,7 +1876,7 @@ fn parse_tar_size(field: &[u8]) -> Result<u64, StoreError> {
         for (i, &b) in field.iter().enumerate() {
             let byte = if i == 0 { b & 0x7f } else { b };
             val = val
-                .checked_shl(8)
+                .checked_mul(256)
                 .ok_or_else(|| StoreError::Custom("tar base-256 size overflow".into()))?
                 | u64::from(byte);
         }
@@ -1604,8 +2010,8 @@ fn skip_tar_padding<R: Read>(reader: &mut R, size: u64) -> Result<(), StoreError
 }
 
 /// Exports a compact, consistent RocksDB bootstrap sidecar (`HEADERS` `0..=target_block`,
-/// `CANONICAL_BLOCK_HASHES`, `BLOCK_NUMBERS`, tail `BODIES`/`RECEIPTS_V3`, legacy `ACCOUNT_CODES`,
-/// and exact `CHAIN_DATA`/`MISC_VALUES`) from `source_datadir` (opened strictly read-only) into
+/// `CANONICAL_BLOCK_HASHES`, `BLOCK_NUMBERS`, genesis and tail `BODIES`, tail `RECEIPTS_V3`,
+/// legacy `ACCOUNT_CODES`, and exact `CHAIN_DATA`/`MISC_VALUES`) from `source_datadir` (opened strictly read-only) into
 /// `output_dir`.
 ///
 /// Verifies:
@@ -1731,6 +2137,12 @@ pub fn export_bootstrap_sidecar(
                     gen_hdr.hash()
                 )));
             }
+            // The genesis block is served whatever else is pruned.
+            let body = match read_body_from_source(&src, 0, expected_genesis_hash, &hash_rlp)? {
+                Some(body) => body,
+                None => empty_body_of(&gen_hdr)?.encode_to_vec(),
+            };
+            batch.put_cf(dst_cf(BODIES)?, &hash_rlp, &body);
         }
         if block_num >= body_tail_start {
             let hdr = BlockHeader::decode(&header_rlp)?;
@@ -1894,6 +2306,17 @@ pub fn export_bootstrap_sidecar(
         chain_data_key(ChainDataIndex::EarliestBlockNumber),
         body_tail_start.to_le_bytes(),
     );
+    // The receipts start higher than the bodies, and readers have to know.
+    batch.put_cf(
+        dst_chain,
+        chain_data_key(ChainDataIndex::BodyFloor),
+        body_tail_start.to_le_bytes(),
+    );
+    batch.put_cf(
+        dst_chain,
+        chain_data_key(ChainDataIndex::ReceiptFloor),
+        receipt_tail_start.to_le_bytes(),
+    );
     batch.put_cf(
         dst_chain,
         chain_data_key(ChainDataIndex::FinalizedBlockNumber),
@@ -1976,6 +2399,26 @@ pub fn export_bootstrap_sidecar(
     fs::write(&meta_path, meta_json)
         .map_err(|e| StoreError::Custom(format!("failed to write {}: {e}", meta_path.display())))?;
     Ok(meta)
+}
+
+/// The body of a block whose header says that it holds nothing, as a genesis block does.
+fn empty_body_of(header: &BlockHeader) -> Result<BlockBody, StoreError> {
+    if header.transactions_root != *EMPTY_TRIE_HASH
+        || header.ommers_hash != *DEFAULT_OMMERS_HASH
+        || header
+            .withdrawals_root
+            .is_some_and(|root| root != *EMPTY_TRIE_HASH)
+    {
+        return Err(StoreError::Custom(format!(
+            "source DB has no body for block {}, which is not empty",
+            header.number
+        )));
+    }
+    Ok(BlockBody {
+        transactions: Vec::new(),
+        ommers: Vec::new(),
+        withdrawals: header.withdrawals_root.map(|_| Vec::new()),
+    })
 }
 
 fn read_body_from_source(
@@ -2071,6 +2514,8 @@ fn unpack_chunk_entry(packed: &[u8], target_hash: H256) -> Result<Option<Vec<u8>
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use super::*;
 
     #[test]
@@ -2085,6 +2530,248 @@ mod tests {
             Some(PathBuf::from("000001.sst"))
         );
         assert_eq!(sanitize_tar_entry_path("./", true).expect("root dir"), None);
+    }
+
+    /// A tar of these files, whose name may be anything.
+    fn tar_of(files: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut tar = Vec::new();
+        for (name, content) in files {
+            let mut header = [0u8; 512];
+            header[..name.len()].copy_from_slice(name.as_bytes());
+            header[100..108].copy_from_slice(b"0000644\0");
+            header[124..136].copy_from_slice(format!("{:011o}\0", content.len()).as_bytes());
+            header[148..156].fill(b' ');
+            header[156] = b'0';
+            let sum: u64 = header.iter().map(|b| u64::from(*b)).sum();
+            header[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+            tar.extend_from_slice(&header);
+            tar.extend_from_slice(content);
+            tar.resize(tar.len().next_multiple_of(512), 0);
+        }
+        // Two blocks of zeros end it, and packers pad further.
+        tar.resize((tar.len() + 1024).next_multiple_of(10 * 1024), 0);
+        tar
+    }
+
+    /// Streams `raw`, compressed, into `sink` as a published artifact is.
+    async fn stream(
+        dir: &Path,
+        raw: &[u8],
+        sink: ArtifactSink,
+        expansion_allowance: u64,
+    ) -> Result<Duration, StoreError> {
+        let packed = zstd::bulk::compress(raw, 3).expect("compress");
+        let artifact = dir.join("artifact.zst");
+        fs::write(&artifact, &packed).expect("write");
+        stream_verified_artifact(
+            &reqwest::Client::new(),
+            &format!("file://{}", artifact.display()),
+            packed.len() as u64,
+            &hex::encode(Sha256::digest(&packed)),
+            sink,
+            DownloadConfig {
+                expansion_allowance,
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
+    /// The names under `dir`, hidden ones too.
+    fn names(dir: &Path) -> BTreeSet<String> {
+        fs::read_dir(dir)
+            .expect("read dir")
+            .map(|entry| {
+                entry
+                    .expect("entry")
+                    .file_name()
+                    .into_string()
+                    .expect("name")
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_tar_with_a_file_that_does_not_belong_in_it_is_refused() {
+        let database: [(&str, &[u8]); 3] = [
+            ("CURRENT", b"MANIFEST-000005\n"),
+            ("MANIFEST-000005", b"manifest"),
+            ("000012.sst", b"table"),
+        ];
+        let foreign = [
+            "node.key",
+            "jwt.hex",
+            "node_config.json",
+            "chain_history/CURRENT",
+            "db/chain_history/CURRENT",
+            "ethrexdb.dat",
+            ".ethrex_datadir.lock",
+            "peers.json",
+            "notes.sst",
+            "../CURRENT",
+            "/etc/CURRENT",
+        ];
+        let everywhere = [
+            TarContents::Bootstrap,
+            TarContents::CodeSlab,
+            TarContents::Archive,
+        ];
+        for contents in everywhere {
+            for name in foreign {
+                let dir = tempfile::tempdir().expect("tempdir");
+                let target = dir.path().join("unpacked");
+                let mut files = match contents {
+                    TarContents::CodeSlab => vec![("ethrexdb.code", b"code".as_slice())],
+                    _ => database.to_vec(),
+                };
+                files.push((name, b"planted"));
+                let sink = ArtifactSink::TarZstdDir(target.clone(), contents);
+                let error = stream(dir.path(), &tar_of(&files), sink, 1 << 20)
+                    .await
+                    .expect_err("accepted");
+                assert!(error.to_string().contains("refusing"), "{name}: {error}");
+                assert_eq!(
+                    names(dir.path()),
+                    BTreeSet::from(["artifact.zst".to_string()]),
+                    "{contents:?} with {name} left files"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_tar_of_a_database_is_unpacked_wherever_the_packer_put_it() {
+        let files: [(&str, &[u8]); 5] = [
+            ("CURRENT", b"MANIFEST-000005\n"),
+            ("MANIFEST-000005", b"manifest"),
+            ("OPTIONS-000007", b"options"),
+            ("000012.sst", b"table"),
+            ("000013.log", b""),
+        ];
+        for prefix in ["", "./", "archive/", "./archive/"] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let target = dir.path().join("segment");
+            let named: Vec<(String, &[u8])> = files
+                .iter()
+                .map(|(name, content)| (format!("{prefix}{name}"), *content))
+                .collect();
+            let named: Vec<(&str, &[u8])> = named.iter().map(|(n, c)| (n.as_str(), *c)).collect();
+            let sink = ArtifactSink::TarZstdDir(target.clone(), TarContents::Archive);
+            stream(dir.path(), &tar_of(&named), sink, 1 << 20)
+                .await
+                .unwrap_or_else(|error| panic!("{prefix:?}: {error}"));
+            assert_eq!(names(&target).len(), files.len(), "{prefix:?}");
+            for (name, content) in files {
+                assert_eq!(
+                    fs::read(target.join(name)).expect("read"),
+                    content,
+                    "{name}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_artifact_that_expands_too_much_is_refused() {
+        let zeros = vec![0u8; 8 << 20];
+        let bomb_tar = tar_of(&[("000012.sst", zeros.as_slice())]);
+        type MakeSink = fn(PathBuf) -> ArtifactSink;
+        let sinks: [(&[u8], MakeSink); 2] = [
+            (&zeros, ArtifactSink::ZstdSingleFile),
+            (&bomb_tar, |path| {
+                ArtifactSink::TarZstdDir(path, TarContents::Archive)
+            }),
+        ];
+        for (raw, sink) in sinks {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let target = dir.path().join("target");
+            let error = stream(dir.path(), raw, sink(target.clone()), 1 << 20)
+                .await
+                .expect_err("accepted");
+            assert!(
+                error.to_string().contains("expands to more than"),
+                "{error}"
+            );
+            assert_eq!(
+                names(dir.path()),
+                BTreeSet::from(["artifact.zst".to_string()]),
+                "left files"
+            );
+            // The very same bytes are fine for one that may be this large.
+            stream(dir.path(), raw, sink(target.clone()), 16 << 20)
+                .await
+                .expect("allowed");
+            assert!(target.exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_replaced_file_is_whole_and_a_wrong_one_replaces_nothing() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target = dir.path().join("ethrexdb.dat");
+        // What a run that was killed left behind.
+        fs::write(dir.path().join(".ethrexdb.dat.staging"), b"partial").expect("write");
+        let content: Vec<u8> = (0..3_000_000u32).flat_map(u32::to_le_bytes).collect();
+        let sink = || ArtifactSink::ZstdSingleFile(target.clone());
+        stream(dir.path(), &content, sink(), 1 << 30)
+            .await
+            .expect("stream");
+        assert!(fs::read(&target).expect("read") == content);
+
+        let artifact = dir.path().join("artifact.zst");
+        let packed = fs::read(&artifact).expect("read");
+        let error = stream_verified_artifact(
+            &reqwest::Client::new(),
+            &format!("file://{}", artifact.display()),
+            packed.len() as u64,
+            &"0".repeat(64),
+            sink(),
+            DownloadConfig::default(),
+        )
+        .await
+        .expect_err("wrong digest");
+        assert!(error.to_string().contains("SHA-256 mismatch"), "{error}");
+        assert!(fs::read(&target).expect("read") == content);
+        assert_eq!(
+            names(dir.path()),
+            BTreeSet::from(["artifact.zst".to_string(), "ethrexdb.dat".to_string()])
+        );
+    }
+
+    /// A server that takes the connection and never answers, or stops midway, SHALL fail the
+    /// request rather than hold it.
+    #[tokio::test]
+    async fn a_server_that_stops_answering_fails_the_request() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let replies: [&[u8]; 2] = [
+            b"",
+            b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n{\"schema",
+        ];
+        for reply in replies {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind");
+            let url = format!(
+                "http://{}/manifest.json",
+                listener.local_addr().expect("addr")
+            );
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.expect("accept");
+                let mut request = [0u8; 1024];
+                let _ = socket.read(&mut request).await;
+                let _ = socket.write_all(reply).await;
+                // Keeps the connection open for as long as the test runs.
+                std::future::pending::<()>().await;
+            });
+            let patience = Duration::from_millis(200);
+            let client = http_client(1, patience, patience).expect("client");
+            tokio::time::timeout(Duration::from_secs(20), fetch_manifest(&client, &url, None))
+                .await
+                .expect("held forever")
+                .expect_err("no manifest");
+            server.abort();
+        }
     }
 
     #[test]

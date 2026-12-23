@@ -339,6 +339,24 @@ The gas-balanced run's `--verify-sample 128` checked **128 blocks and 1,802 proo
 
 These timings separate execution and merge from verification. The gas-balanced run took less time before verification, but its **72.09 min** total with verification exceeded the serial baseline's **67.16 min** without verification. Compare equivalent verification work when estimating time to service. Budget checkpoint preparation and history downloads separately. These fixed-range disk measurements do not size an archive at the current network head.
 
+### Strategy D: restore a published snapshot
+
+`ethrex archive snapshot-sync` downloads a published archive, the state at its last block and, with `--history`, block bodies and receipts, instead of executing them:
+
+```sh
+./target/release/ethrex archive snapshot-sync \
+  --network mainnet --storage-backend ethrexdb --datadir ./data \
+  --manifest-url https://<host>/mainnet/v1/manifest.json
+```
+
+- **Destination.** It needs a data directory without a database. It stops, changing nothing, when a node is running on the directory or when it finds any part of a database there, its archive or its `chain_history/`. Keys and the JWT secret may already be there.
+- **Interruptions.** Run the same command again to go on. It keeps to the block it started with, even if a newer snapshot was published meanwhile. The directory `.snapshot_sync/` exists for as long as the restore is not complete. To give up on one, run `ethrex removedb` and delete the archive directory.
+- **What is checked.** Every artifact against its SHA-256, every header from genesis to the restored block by hash and parent, and the state root against the header. With `--archive.mode plain`, which keeps no trie, the state root is not computed again, and the command says so. Pass `--expected-hash` to pin the block to one you got elsewhere. Accounts and storage slots are not hashed one by one: `ethrex archive verify --full-trie` does that.
+
+`ethrex archive prune-history` deletes the restored bodies and receipts below a retention window, one file at a time. Try it with `--dry-run` first, which reports exactly what would be deleted. Requests for the deleted blocks then fail with error `4444`; the genesis block is always kept.
+
+Decompressed bodies and receipts read from these files are cached in memory, up to 256 MiB for all of them together. Set `ETHREX_HISTORY_FRAME_CACHE_BYTES` to change that, or to `0` to cache none.
+
 ### Trust model and tradeoffs
 
 | Strategy | Trust model | Advantages | Costs and reasons to choose another strategy |
