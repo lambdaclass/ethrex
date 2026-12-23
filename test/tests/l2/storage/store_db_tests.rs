@@ -1,7 +1,10 @@
 use anyhow::Result;
 use ethrex_common::{
-    H256, Signature, U256,
-    types::{BYTES_PER_BLOB, BlobsBundle, Fork, balance_diff::BalanceDiff, batch::Batch},
+    Address, H256, Signature, U256,
+    types::{
+        BYTES_PER_BLOB, BlobsBundle, Fork, balance_diff::BalanceDiff, batch::Batch,
+        fee_config::FeeConfig,
+    },
 };
 use ethrex_l2_common::prover::{ProofBytes, ProverInputData, ProverOutput, ProverType};
 use ethrex_storage_rollup::{EngineTypeRollup, RollupStoreError, SQLStore, StoreRollup};
@@ -1531,6 +1534,295 @@ async fn execute_inputs_are_kept_until_they_are_pruned() -> Result<()> {
                 assert_eq!(input, expected, "{engine:?}, block {block_hash:#x}");
             }
         }
+    }
+    Ok(())
+}
+
+fn batch(number: u64, first_block: u64, last_block: u64) -> Batch {
+    Batch {
+        number,
+        first_block,
+        last_block,
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn only_the_batch_after_the_last_sealed_one_is_sealed_next() -> Result<()> {
+    let [by_leader, by_former_leader] = [Signature::repeat_byte(1), Signature::repeat_byte(2)];
+    let dir = tempfile::tempdir()?;
+    for (engine, file) in [
+        (EngineTypeRollup::InMemory, "memory"),
+        (EngineTypeRollup::SQL, "rollup.db"),
+    ] {
+        let store = StoreRollup::new(&dir.path().join(file), engine)?;
+        assert!(!store.seal_next_batch(batch(0, 0, 0), by_leader).await?);
+        assert!(!store.contains_batch(&0).await?);
+        store.init().await?;
+
+        // The second one leaves block 1 out.
+        for batch in [batch(2, 1, 2), batch(1, 2, 2), batch(0, 1, 1)] {
+            let number = batch.number;
+            assert!(!store.seal_next_batch(batch, by_leader).await?);
+            assert_eq!(store.get_batch_number().await?, Some(0));
+            assert_eq!(store.get_signature_by_batch(number).await?, None);
+        }
+        assert!(store.seal_next_batch(batch(1, 1, 2), by_leader).await?);
+
+        // Already sealed.
+        let again = store.seal_next_batch(batch(1, 1, 3), by_former_leader);
+        assert!(!again.await?);
+        let blocks = store.get_block_numbers_by_batch(1).await?;
+        assert_eq!(blocks, Some(vec![1, 2]));
+        assert_eq!(store.get_signature_by_batch(1).await?, Some(by_leader));
+
+        // Has a block of the first one.
+        assert!(!store.seal_next_batch(batch(2, 2, 3), by_leader).await?);
+        assert!(store.seal_next_batch(batch(2, 3, 3), by_leader).await?);
+        assert_eq!(store.get_batch_number().await?, Some(2));
+    }
+    Ok(())
+}
+
+/// Batches are also synced from L1.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_batch_is_not_sealed_over_one_sealed_meanwhile() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("rollup.db");
+    let store = StoreRollup::new(&path, EngineTypeRollup::SQL)?;
+    store.init().await?;
+    let other = SQLStore::new(&path)?;
+    other.query("BEGIN IMMEDIATE", ()).await?;
+
+    let sealing = tokio::spawn({
+        let store = store.clone();
+        async move {
+            store
+                .seal_next_batch(batch(1, 1, 1), Signature::repeat_byte(1))
+                .await
+        }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    for statement in [
+        "INSERT INTO blocks VALUES (1, 1), (2, 1)",
+        "INSERT INTO state_roots VALUES (1, zeroblob(32))",
+        "COMMIT",
+    ] {
+        other.query(statement, ()).await?;
+    }
+
+    assert!(!sealing.await??);
+    let blocks = store.get_block_numbers_by_batch(1).await?;
+    assert_eq!(blocks, Some(vec![1, 2]));
+    assert_eq!(store.get_signature_by_batch(1).await?, None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_stored_signature_with_another_length_is_an_error() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("rollup.db");
+    let store = StoreRollup::new(&path, EngineTypeRollup::SQL)?;
+    let (block, signature) = (H256::repeat_byte(1), Signature::repeat_byte(2));
+    store.init().await?;
+    store.store_signature_by_block(block, signature).await?;
+    let batch = Batch {
+        number: 1,
+        first_block: 1,
+        last_block: 1,
+        ..Default::default()
+    };
+    assert!(store.seal_next_batch(batch, signature).await?);
+    assert_eq!(store.get_signature_by_block(block).await?, Some(signature));
+    assert_eq!(store.get_signature_by_batch(1).await?, Some(signature));
+
+    let database = SQLStore::new(&path)?;
+    for length in [0, 64, 66] {
+        for table in ["block_signatures", "batch_signatures"] {
+            let update = format!("UPDATE {table} SET signature = zeroblob({length})");
+            database.query(&update, ()).await?;
+        }
+        assert!(store.get_signature_by_block(block).await.is_err());
+        assert!(store.get_signature_by_batch(1).await.is_err());
+    }
+    Ok(())
+}
+
+fn fee_config(byte: u8) -> FeeConfig {
+    FeeConfig {
+        base_fee_vault: Some(Address::repeat_byte(byte)),
+        ..Default::default()
+    }
+}
+
+/// Which of the ones of [`fee_config`] a block has.
+async fn stored_fee_config(store: &StoreRollup, hash: H256) -> Result<Option<u8>> {
+    let fee_config = store.get_fee_config_by_block(hash).await?;
+    Ok(fee_config.map(|fee_config| fee_config.base_fee_vault.expect("a vault").0[0]))
+}
+
+/// It is stored before the block is canonical, and there can be another one at its height.
+#[tokio::test]
+async fn the_fee_config_of_a_block_is_not_the_one_of_another_at_its_height() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let [canonical, other, missing] = [1, 2, 3].map(H256::repeat_byte);
+    for engine in [EngineTypeRollup::InMemory, EngineTypeRollup::SQL] {
+        let path = dir.path().join("rollup.db");
+        let mut store = StoreRollup::new(&path, engine)?;
+        for (block, byte) in [(canonical, 1), (other, 2)] {
+            store
+                .store_fee_config_by_block(block, fee_config(byte))
+                .await?;
+        }
+
+        if engine == EngineTypeRollup::SQL {
+            store = StoreRollup::new(&path, engine)?;
+        }
+
+        assert_eq!(stored_fee_config(&store, canonical).await?, Some(1));
+        assert_eq!(stored_fee_config(&store, other).await?, Some(2));
+        assert_eq!(stored_fee_config(&store, missing).await?, None);
+        // The last one that is stored for a block is the one that stays.
+        store
+            .store_fee_config_by_block(other, fee_config(3))
+            .await?;
+        assert_eq!(stored_fee_config(&store, canonical).await?, Some(1));
+        assert_eq!(stored_fee_config(&store, other).await?, Some(3));
+    }
+    Ok(())
+}
+
+/// Stores a fee config as older versions did, by the number of the block.
+async fn store_by_number(store: &StoreRollup, path: &Path, number: u64, byte: u8) -> Result<()> {
+    let database = SQLStore::new(path)?;
+    store
+        .store_fee_config_by_block(H256::zero(), fee_config(byte))
+        .await?;
+    for statement in [
+        format!("INSERT INTO fee_config SELECT {number}, fee_config FROM fee_configs_by_hash"),
+        "DELETE FROM fee_configs_by_hash".to_owned(),
+    ] {
+        database.query(&statement, ()).await?;
+    }
+    Ok(())
+}
+
+async fn count(database: &SQLStore, table: &str) -> Result<i64> {
+    let query = format!("SELECT COUNT(*) FROM {table}");
+    let row = database.query(&query, ()).await?.next().await?;
+    Ok(row.expect("a count").get(0)?)
+}
+
+/// Older versions only stored it by number. Another block can replace the one that it was of, and L1
+/// doesn't have the fee config of the new one.
+#[tokio::test]
+async fn the_fee_configs_of_an_older_version_are_only_of_the_blocks_canonical_at_the_upgrade()
+-> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("rollup.db");
+    let store = StoreRollup::new(&path, EngineTypeRollup::SQL)?;
+    let database = SQLStore::new(&path)?;
+    for number in [4, 5, 6, 7] {
+        store_by_number(&store, &path, number, number as u8).await?;
+    }
+    let [four, five, six, replacement] = [4, 5, 6, 8].map(H256::repeat_byte);
+    // It has its own already.
+    store.store_fee_config_by_block(four, fee_config(1)).await?;
+
+    // The node stopped before it made block 7 canonical.
+    let canonical = |number| {
+        Ok(match number {
+            4 => Some(four),
+            5 => Some(five),
+            6 => Some(six),
+            _ => None,
+        })
+    };
+    assert_eq!(stored_fee_config(&store, five).await?, None);
+    assert_eq!(store.move_fee_configs_by_number(canonical).await?, 3);
+
+    for is_restarted in [false, true] {
+        let store = StoreRollup::new(&path, EngineTypeRollup::SQL)?;
+        if is_restarted {
+            // The blocks are other ones since.
+            let replaced = |_| Ok(Some(replacement));
+            assert_eq!(store.move_fee_configs_by_number(replaced).await?, 0);
+        }
+        for (block, byte) in [
+            (four, Some(1)),
+            (five, Some(5)),
+            (six, Some(6)),
+            (replacement, None),
+        ] {
+            assert_eq!(stored_fee_config(&store, block).await?, byte);
+        }
+        assert_eq!(count(&database, "fee_config").await?, 0);
+        assert_eq!(count(&database, "fee_configs_by_hash").await?, 3);
+    }
+    Ok(())
+}
+
+/// There can be too many for a single transaction, and what one of them moved stays.
+#[tokio::test]
+async fn moving_the_fee_configs_of_an_older_version_goes_on_where_it_stopped() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("rollup.db");
+    let store = StoreRollup::new(&path, EngineTypeRollup::SQL)?;
+    let database = SQLStore::new(&path)?;
+    let blocks = 25_000_u64;
+    store_by_number(&store, &path, 1, 3).await?;
+    let insert = format!(
+        "WITH RECURSIVE numbers(number) AS (
+             SELECT 2 UNION ALL SELECT number + 1 FROM numbers WHERE number < {blocks}
+         )
+         INSERT INTO fee_config SELECT number, (SELECT fee_config FROM fee_config) FROM numbers"
+    );
+    database.query(&insert, ()).await?;
+    assert_eq!(count(&database, "fee_config").await?, blocks as i64);
+
+    let stopped = store
+        .move_fee_configs_by_number(|number| match number {
+            15_000 => Err(RollupStoreError::Custom("stopped".to_owned())),
+            _ => Ok(Some(H256::from_low_u64_be(number))),
+        })
+        .await;
+    assert!(stopped.is_err());
+    let left = count(&database, "fee_config").await?;
+    assert!(0 < left && left < blocks as i64, "{left}");
+    let moved = count(&database, "fee_configs_by_hash").await?;
+    assert_eq!(moved + left, blocks as i64);
+
+    let canonical = |number| Ok(Some(H256::from_low_u64_be(number)));
+    assert_eq!(
+        store.move_fee_configs_by_number(canonical).await?,
+        left as u64
+    );
+    assert_eq!(count(&database, "fee_config").await?, 0);
+    for number in [1, 10_000, 10_001, 15_000, blocks] {
+        let block = H256::from_low_u64_be(number);
+        assert_eq!(stored_fee_config(&store, block).await?, Some(3));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_state_root_with_a_wrong_length_is_an_error() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("rollup.db");
+    let store = StoreRollup::new(&path, EngineTypeRollup::SQL)?;
+    store.init().await?;
+    assert_eq!(store.get_state_root_by_batch(0).await?, Some(H256::zero()));
+    let database = SQLStore::new(&path)?;
+    for length in [0, 31, 33] {
+        let update = format!("UPDATE state_roots SET state_root = zeroblob({length})");
+        database.query(&update, ()).await?;
+
+        let state_root = store.get_state_root_by_batch(0).await;
+
+        assert!(
+            matches!(state_root, Err(RollupStoreError::Custom(_))),
+            "{length} bytes: {state_root:?}"
+        );
     }
     Ok(())
 }

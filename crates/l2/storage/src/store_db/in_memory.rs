@@ -15,7 +15,7 @@ use ethrex_common::{
 };
 use ethrex_l2_common::prover::{ProverInputData, ProverOutput, ProverType};
 
-use crate::api::StoreEngineRollup;
+use crate::api::{CanonicalHash, StoreEngineRollup};
 use crate::store_db::next_seal_generation;
 
 #[derive(Default, Clone)]
@@ -66,8 +66,8 @@ struct StoreInner {
     verify_txs: HashMap<u64, H256>,
     /// Map of batch number to serialized prover input data by prover version
     batch_prover_input: HashMap<u64, HashMap<String, Vec<u8>>>,
-    /// Map of block number to FeeConfig
-    fee_config_by_block: HashMap<BlockNumber, FeeConfig>,
+    /// Map of block hash to FeeConfig
+    fee_config_by_block: HashMap<H256, FeeConfig>,
     /// Map of block hash to the number and the EXECUTE input of a native rollup block
     execute_inputs: HashMap<H256, (BlockNumber, Vec<u8>)>,
 }
@@ -641,24 +641,28 @@ impl StoreEngineRollup for Store {
 
     async fn store_fee_config_by_block(
         &self,
-        block_number: BlockNumber,
+        block_hash: H256,
         fee_config: FeeConfig,
     ) -> Result<(), RollupStoreError> {
         self.inner()?
             .fee_config_by_block
-            .insert(block_number, fee_config);
+            .insert(block_hash, fee_config);
         Ok(())
     }
 
     async fn get_fee_config_by_block(
         &self,
-        block_number: BlockNumber,
+        block_hash: H256,
     ) -> Result<Option<FeeConfig>, RollupStoreError> {
-        Ok(self
-            .inner()?
-            .fee_config_by_block
-            .get(&block_number)
-            .cloned())
+        Ok(self.inner()?.fee_config_by_block.get(&block_hash).cloned())
+    }
+
+    async fn move_fee_configs_by_number(
+        &self,
+        _canonical_hash: &CanonicalHash<'_>,
+    ) -> Result<u64, RollupStoreError> {
+        // Nothing here is from an older version.
+        Ok(0)
     }
 
     async fn store_execute_input(

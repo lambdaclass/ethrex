@@ -13,6 +13,10 @@ use ethrex_l2_common::prover::{ProverInputData, ProverOutput, ProverType};
 
 use crate::error::RollupStoreError;
 
+/// Returns the hash of the canonical block with a number.
+pub type CanonicalHash<'a> =
+    dyn Fn(BlockNumber) -> Result<Option<H256>, RollupStoreError> + Send + Sync + 'a;
+
 // We need async_trait because the stabilized feature lacks support for object safety
 // (i.e. dyn StoreEngine)
 #[async_trait::async_trait]
@@ -245,15 +249,17 @@ pub trait StoreEngineRollup: Debug + Send + Sync {
         prover_version: &str,
     ) -> Result<Option<ProverInputData>, RollupStoreError>;
 
+    /// Stores the fee config that a block was produced with.
     async fn store_fee_config_by_block(
         &self,
-        block_number: BlockNumber,
+        block_hash: H256,
         fee_config: FeeConfig,
     ) -> Result<(), RollupStoreError>;
 
+    /// Returns the fee config that a block was produced with.
     async fn get_fee_config_by_block(
         &self,
-        block_number: BlockNumber,
+        block_hash: H256,
     ) -> Result<Option<FeeConfig>, RollupStoreError>;
 
     /// Stores the EXECUTE precompile input that settles a native rollup block.
@@ -276,4 +282,12 @@ pub trait StoreEngineRollup: Debug + Send + Sync {
     /// Removes the EXECUTE precompile inputs of the blocks up to `block_number`, included.
     async fn prune_execute_inputs(&self, block_number: BlockNumber)
     -> Result<(), RollupStoreError>;
+
+    /// Moves the fee configs that an older version stored by block number to the hashes that
+    /// `canonical_hash` returns for them, and removes the ones of the numbers without a hash.
+    /// Returns how many have a hash.
+    async fn move_fee_configs_by_number(
+        &self,
+        canonical_hash: &CanonicalHash<'_>,
+    ) -> Result<u64, RollupStoreError>;
 }

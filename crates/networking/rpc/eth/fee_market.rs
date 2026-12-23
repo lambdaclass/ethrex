@@ -42,9 +42,9 @@ const MAX_IN_PLACE_REWARDS: u64 = 2048;
 /// Fewest blocks missing from the cache for which their entries are built in parallel.
 const PARALLEL_FILL_MIN_BLOCKS: usize = 16;
 
-/// Gives the operator fee per gas an L2 charged in a block, or `None` while the block's fee
-/// config is not stored. Called from blocking threads only, so it may block.
-pub type OperatorFeeLookup = Arc<dyn Fn(BlockNumber) -> Result<Option<u64>, RpcErr> + Send + Sync>;
+/// Gives the operator fee per gas an L2 charged in the block with a hash, or `None` while the
+/// block's fee config is not stored. Called from blocking threads only, so it may block.
+pub type OperatorFeeLookup = Arc<dyn Fn(BlockHash) -> Result<Option<u64>, RpcErr> + Send + Sync>;
 
 #[derive(Clone, Debug)]
 pub struct FeeHistoryRequest {
@@ -395,8 +395,8 @@ fn block_receipts(
 /// its header and, when `need_rewards`, from its body and receipts, with its hash and whether
 /// it is final; or the block's number when its body is needed and not stored.
 ///
-/// The operator fee is taken as `0` for a block whose fee config is not stored. A node can
-/// store the config just after the block becomes canonical, so that entry is not final.
+/// The operator fee is taken as `0` for a block whose fee config is not stored, such as one
+/// synced from L1. The config can still be stored later, so that entry is not final.
 fn fee_history_entry(
     storage: &Store,
     config: &ChainConfig,
@@ -427,7 +427,7 @@ fn fee_history_entry(
         let receipts = block_receipts(storage, block_number, hash, body.transactions.len())?;
         let operator_fee_per_gas = match operator_fee {
             Some(operator_fee) if !body.transactions.is_empty() => {
-                let stored = operator_fee(block_number)?;
+                let stored = operator_fee(hash)?;
                 is_final = stored.is_some();
                 stored.unwrap_or_default()
             }

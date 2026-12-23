@@ -9479,6 +9479,7 @@ impl Blockchain {
                 None,
                 BodyCheck::Verify,
                 PayloadTelemetry::default(),
+                None,
                 &|| true,
             )?;
         post_valid_cleanup.finish();
@@ -9530,6 +9531,39 @@ impl Blockchain {
         )
     }
 
+    /// Same as [`add_block_pipeline_bounded`] for a block of an L2 that another node produced:
+    /// executes it with the fee config it was produced with, which this node's current one may
+    /// not match.
+    pub fn add_l2_block_pipeline_bounded(
+        &self,
+        block: Block,
+        fee_config: FeeConfig,
+        commit_depth: usize,
+    ) -> Result<(), ChainError> {
+        if !matches!(self.options.r#type, BlockchainType::L2(_)) {
+            return Err(ChainError::Custom(
+                "Got a block of an L2, but this isn't one".to_string(),
+            ));
+        }
+        let (_, _, result, deferred_logs, post_valid_cleanup) = self
+            .add_block_pipeline_with_capacity_retry(
+                SizedBlock::new(block),
+                None,
+                false,
+                Some(commit_depth),
+                None,
+                BodyCheck::Verify,
+                PayloadTelemetry::default(),
+                Some(fee_config),
+                &|| true,
+            )?;
+        post_valid_cleanup.finish();
+        if let Some(logs) = deferred_logs {
+            logs.emit();
+        }
+        result
+    }
+
     /// Same as [`add_block_pipeline_bounded`] for callers that have already verified
     /// `validate_block_body(&block.header, &block.body, &NativeCrypto)` (such as
     /// `ethrex import` / `import-bench`), avoiding a second full transaction/withdrawal
@@ -9568,6 +9602,7 @@ impl Blockchain {
                 None,
                 body_check,
                 PayloadTelemetry::default(),
+                None,
                 current,
             ) {
             Ok(outcome) => outcome,
@@ -9581,6 +9616,7 @@ impl Blockchain {
                         None,
                         body_check,
                         PayloadTelemetry::default(),
+                        None,
                         current,
                     )?;
                 post_valid_cleanup.finish();
@@ -9620,6 +9656,7 @@ impl Blockchain {
                 None,
                 BodyCheck::Verify,
                 PayloadTelemetry::default(),
+                None,
                 &|| true,
             )?;
         post_valid_cleanup.finish();
@@ -9752,6 +9789,7 @@ impl Blockchain {
                 parent_header,
                 BodyCheck::DerivedFromBody,
                 telemetry,
+                None,
                 &|| true,
             ) {
             Ok(outcome) => outcome,
@@ -9787,6 +9825,7 @@ impl Blockchain {
                 None,
                 BodyCheck::Verify,
                 PayloadTelemetry::default(),
+                None,
                 &|| true,
             )?;
         post_valid_cleanup.finish();
@@ -9815,6 +9854,7 @@ impl Blockchain {
         parent_header: Option<BlockHeader>,
         body_check: BodyCheck,
         payload_telemetry: PayloadTelemetry,
+        fee_config: Option<FeeConfig>,
         current: &dyn Fn() -> bool,
     ) -> Result<AddBlockPipelineInnerResult, ChainError> {
         if !self.storage.is_inline_merkle_v2() {
@@ -9826,6 +9866,7 @@ impl Blockchain {
                 parent_header,
                 body_check,
                 payload_telemetry,
+                fee_config,
             );
         }
         let header = &sized_block.block().header;
@@ -9846,6 +9887,7 @@ impl Blockchain {
                 parent_header.take(),
                 body_check,
                 payload_telemetry,
+                fee_config,
             ) {
                 Err(ChainError::StoreError(err)) if err.is_unsealed_capacity_exhausted() => err,
                 outcome => return outcome,
@@ -9872,6 +9914,7 @@ impl Blockchain {
         parent_header: Option<BlockHeader>,
         body_check: BodyCheck,
         payload_telemetry: PayloadTelemetry,
+        fee_config: Option<FeeConfig>,
     ) -> Result<AddBlockPipelineInnerResult, ChainError> {
         let block = sized_block.block();
         // Capture setup clock, thread-local trie-wait baseline, and persist backlog before
@@ -10283,14 +10326,14 @@ impl Blockchain {
             // as `vm.db.store` before execution begins; skip constructing a throwaway
             // `StoreVmDatabase` + `BTreeMap` + locks on Core 0.
             drop(parent_state_view);
-            self.new_evm_pooled(PrewarmPlaceholderVmDb)?
+            self.new_evm_pooled(PrewarmPlaceholderVmDb, fee_config)?
         } else {
             let vm_db = StoreVmDatabase::from_state_view(
                 self.storage.clone(),
                 parent_header.clone(),
                 parent_state_view,
             );
-            self.new_evm_pooled(vm_db)?
+            self.new_evm_pooled(vm_db, fee_config)?
         };
 
         // Keep a copy of the input BAL Arc for the post-execution BAL store call below.
@@ -12639,8 +12682,18 @@ impl Blockchain {
         new_evm(&self.options.r#type, vm_db)
     }
 
-    fn new_evm_pooled<D: VmDatabase + 'static>(&self, vm_db: D) -> Result<Evm, EvmError> {
-        new_evm_pooled(&self.options.r#type, vm_db)
+    /// `fee_config` is the one an L2 block was produced with, if it isn't this node's current one.
+    fn new_evm_pooled<D: VmDatabase + 'static>(
+        &self,
+        vm_db: D,
+        fee_config: Option<FeeConfig>,
+    ) -> Result<Evm, EvmError> {
+        let Some(fee_config) = fee_config else {
+            return new_evm_pooled(&self.options.r#type, vm_db);
+        };
+        let mut evm = Evm::new_for_l2(vm_db, fee_config, ethrex_crypto::native_crypto_arc())?;
+        attach_stateless_validator(&mut evm);
+        Ok(evm)
     }
 
     /// The [`VMType`] this chain executes with. Exposed so the RPC layer can answer
@@ -18835,7 +18888,7 @@ mod tests {
             .expect("parent trie ctx");
         let vm_db =
             StoreVmDatabase::new(check_store.clone(), genesis_header.clone()).expect("vm db");
-        let vm = check_chain.new_evm_pooled(vm_db).expect("vm");
+        let vm = check_chain.new_evm_pooled(vm_db, None).expect("vm");
         let sized = SizedBlock::new(block.clone());
         let (_, account_updates_list, accumulated_updates, _, _, _, _, _, _, _, _) = check_chain
             .execute_block_pipeline(

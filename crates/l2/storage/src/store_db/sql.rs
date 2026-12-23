@@ -2,7 +2,10 @@ use std::{fmt::Debug, path::Path, sync::Arc, time::Duration};
 use tokio::sync::Mutex;
 
 use crate::{
-    RollupStoreError, api::StoreEngineRollup, prover_input, store_db::next_seal_generation,
+    RollupStoreError,
+    api::{CanonicalHash, StoreEngineRollup},
+    prover_input,
+    store_db::next_seal_generation,
 };
 use ethereum_types::U256;
 use ethrex_common::{
@@ -59,7 +62,7 @@ const BATCH_TABLES: [&str; 14] = [
 const IS_SEALED: &str = "batch = ?1
     AND COALESCE((SELECT generation FROM seal_generations WHERE batch = ?1), 0) = ?2";
 
-const DB_SCHEMA: [&str; 27] = [
+const DB_SCHEMA: [&str; 28] = [
     "CREATE TABLE IF NOT EXISTS blocks (block_number INT PRIMARY KEY, batch INT)",
     "CREATE INDEX IF NOT EXISTS idx_blocks_batch ON blocks (batch)",
     "CREATE TABLE IF NOT EXISTS l1_messages (batch INT, idx INT, message_hash BLOB, PRIMARY KEY (batch, idx))",
@@ -83,7 +86,9 @@ const DB_SCHEMA: [&str; 27] = [
     "CREATE TABLE IF NOT EXISTS block_signatures (block_hash BLOB PRIMARY KEY, signature BLOB)",
     "CREATE TABLE IF NOT EXISTS batch_signatures (batch INT PRIMARY KEY, signature BLOB)",
     "CREATE TABLE IF NOT EXISTS batch_prover_input (batch INT, prover_version TEXT, prover_input BLOB, PRIMARY KEY (batch, prover_version))",
+    // Only read, for the blocks that older versions stored.
     "CREATE TABLE IF NOT EXISTS fee_config (block_number INT PRIMARY KEY, fee_config BLOB)",
+    "CREATE TABLE IF NOT EXISTS fee_configs_by_hash (block_hash BLOB PRIMARY KEY, fee_config BLOB)",
     "CREATE TABLE IF NOT EXISTS latest_sent_to_aligned (_id INT PRIMARY KEY, batch INT, sent_at INT)",
     "INSERT INTO latest_sent_to_aligned VALUES (0, 0, 0) ON CONFLICT(_id) DO NOTHING",
     "CREATE TABLE IF NOT EXISTS execute_inputs (block_hash BLOB PRIMARY KEY, block_number INT, input BLOB)",
@@ -1319,36 +1324,29 @@ impl StoreEngineRollup for SQLStore {
 
     async fn store_fee_config_by_block(
         &self,
-        block_number: BlockNumber,
+        block_hash: H256,
         fee_config: FeeConfig,
     ) -> Result<(), RollupStoreError> {
         let serialized = bincode::serialize(&fee_config)?;
-        let queries = vec![
-            (
-                "DELETE FROM fee_config WHERE block_number = ?1",
-                vec![block_number].into_params()?,
-            ),
-            (
-                "INSERT INTO fee_config VALUES (?1, ?2)",
-                (block_number, serialized).into_params()?,
-            ),
-        ];
-        self.execute_in_tx(queries, None).await
+        self.execute(
+            "INSERT OR REPLACE INTO fee_configs_by_hash VALUES (?1, ?2)",
+            (Vec::from(block_hash.to_fixed_bytes()), serialized),
+        )
+        .await
     }
 
     async fn get_fee_config_by_block(
         &self,
-        block_number: BlockNumber,
+        block_hash: H256,
     ) -> Result<Option<FeeConfig>, RollupStoreError> {
         let mut rows = self
             .query(
-                "SELECT * FROM fee_config WHERE block_number = ?1",
-                vec![block_number],
+                "SELECT fee_config FROM fee_configs_by_hash WHERE block_hash = ?1",
+                vec![Vec::from(block_hash.to_fixed_bytes())],
             )
             .await?;
-
         if let Some(row) = rows.next().await? {
-            let vec = read_from_row_blob(&row, 1)?;
+            let vec = read_from_row_blob(&row, 0)?;
             return Ok(Some(bincode::deserialize(&vec)?));
         }
         Ok(None)
@@ -1400,6 +1398,54 @@ impl StoreEngineRollup for SQLStore {
             vec![block_number],
         )
         .await
+    }
+
+    async fn move_fee_configs_by_number(
+        &self,
+        canonical_hash: &CanonicalHash<'_>,
+    ) -> Result<u64, RollupStoreError> {
+        let conn = self.write_conn.lock().await;
+        let mut moved = 0;
+        // Each transaction leaves the ones that it moved or removed out of the next, also if the node
+        // stops in between.
+        loop {
+            let transaction = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .await?;
+            let mut rows = transaction
+                .query(
+                    "SELECT block_number, fee_config FROM fee_config ORDER BY block_number LIMIT 10000",
+                    (),
+                )
+                .await?;
+            let mut fee_configs = Vec::new();
+            while let Some(row) = rows.next().await? {
+                fee_configs.push((read_from_row_int(&row, 0)?, read_from_row_blob(&row, 1)?));
+            }
+            drop(rows);
+            let Some(last_block) = fee_configs.last().map(|(number, _)| *number) else {
+                return Ok(moved);
+            };
+            for (block_number, fee_config) in fee_configs {
+                let Some(block_hash) = canonical_hash(block_number)? else {
+                    continue;
+                };
+                transaction
+                    .execute(
+                        "INSERT OR IGNORE INTO fee_configs_by_hash VALUES (?1, ?2)",
+                        (Vec::from(block_hash.to_fixed_bytes()), fee_config),
+                    )
+                    .await?;
+                moved += 1;
+            }
+            transaction
+                .execute(
+                    "DELETE FROM fee_config WHERE block_number <= ?1",
+                    [last_block],
+                )
+                .await?;
+            transaction.commit().await?;
+        }
     }
 }
 

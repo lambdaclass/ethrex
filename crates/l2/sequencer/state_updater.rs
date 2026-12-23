@@ -1,4 +1,7 @@
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use ethrex_blockchain::Blockchain;
 use ethrex_common::{Address, U256, types::Block};
@@ -14,10 +17,20 @@ use spawned_concurrency::{
     protocol,
     tasks::{Actor, ActorRef, ActorStart as _, Context, Handler, Response, send_after},
 };
+use tokio::time::sleep;
 use tracing::{debug, error, info, warn};
 
 use crate::{SequencerConfig, sequencer::utils::node_is_up_to_date, utils::parse::hash_to_address};
-use ethrex_l2_common::sequencer_state::{SequencerState, SequencerStatus};
+use ethrex_l2_common::sequencer_state::{SequencerState, SequencerStatus, TrustedSequencer};
+
+const PEER_WORK_CHECK_INTERVAL: Duration = Duration::from_millis(10);
+
+/// The least time the leader sequencer stays trusted after a check on L1, so that a short outage
+/// of the L1 RPC doesn't make the node drop its blocks.
+const MIN_LEADER_TTL: Duration = Duration::from_secs(30);
+
+/// The least number of check intervals the leader sequencer stays trusted for.
+const MIN_LEADER_TTL_CHECKS: u32 = 4;
 
 #[derive(Debug, thiserror::Error)]
 pub enum StateUpdaterError {
@@ -54,7 +67,10 @@ pub struct StateUpdater {
     store: Store,
     rollup_store: StoreRollup,
     check_interval_ms: u64,
+    /// How long the leader sequencer is trusted after a check on L1.
+    leader_ttl: Duration,
     sequencer_state: SequencerState,
+    trusted_sequencer: TrustedSequencer,
     blockchain: Arc<Blockchain>,
     stop_at: Option<u64>,
     start_at: u64,
@@ -66,6 +82,7 @@ impl StateUpdater {
     pub fn new(
         sequencer_cfg: SequencerConfig,
         sequencer_state: SequencerState,
+        trusted_sequencer: TrustedSequencer,
         blockchain: Arc<Blockchain>,
         store: Store,
         rollup_store: StoreRollup,
@@ -80,7 +97,9 @@ impl StateUpdater {
             store,
             rollup_store,
             check_interval_ms: sequencer_cfg.state_updater.check_interval_ms,
+            leader_ttl: leader_ttl(sequencer_cfg.state_updater.check_interval_ms),
             sequencer_state,
+            trusted_sequencer,
             blockchain,
             stop_at: None,
             start_at: sequencer_cfg.state_updater.start_at,
@@ -98,6 +117,7 @@ impl StateUpdater {
     pub async fn spawn(
         sequencer_cfg: SequencerConfig,
         sequencer_state: SequencerState,
+        trusted_sequencer: TrustedSequencer,
         blockchain: Arc<Blockchain>,
         store: Store,
         rollup_store: StoreRollup,
@@ -105,6 +125,7 @@ impl StateUpdater {
         let state_updater = Self::new(
             sequencer_cfg,
             sequencer_state,
+            trusted_sequencer,
             blockchain,
             store,
             rollup_store,
@@ -177,7 +198,13 @@ impl StateUpdater {
 
             if current_state != new_state {
                 if new_state == SequencerStatus::Sequencing {
-                    self.unseal_batches_without_last_block_hash().await?;
+                    // First, so that no peer seals another batch while they are unsealed.
+                    finish_peer_work(&self.sequencer_state).await;
+                    if let Err(err) = self.unseal_batches_without_last_block_hash().await {
+                        // The status doesn't change, so nothing else lets peer work begin again.
+                        self.sequencer_state.new_status(current_state);
+                        return Err(err);
+                    }
                 }
                 self.sequencer_state.new_status(new_state);
                 info!("The sequencer is now {new_state}");
@@ -186,21 +213,7 @@ impl StateUpdater {
             return Ok(());
         }
 
-        let lead_sequencer = hash_to_address(
-            self.eth_client
-                .call(
-                    self.sequencer_registry_address,
-                    encode_calldata("leaderSequencer()", &[])?.into(),
-                    Overrides::default(),
-                )
-                .await?
-                .parse()
-                .map_err(|err| {
-                    StateUpdaterError::CalldataParsingError(format!(
-                        "Failed to parse leaderSequencer() return data: {err}"
-                    ))
-                })?,
-        );
+        let lead_sequencer = self.update_trusted_sequencer().await?;
 
         let node_is_up_to_date = node_is_up_to_date::<StateUpdaterError>(
             &self.eth_client,
@@ -225,6 +238,7 @@ impl StateUpdater {
 
             if new_status == SequencerStatus::Sequencing {
                 info!("Starting sequencing as lead sequencer.");
+                finish_peer_work(&self.sequencer_state).await;
                 self.revert_uncommitted_state().await?;
             }
 
@@ -248,6 +262,33 @@ impl StateUpdater {
         self.sequencer_state.new_status(new_status);
 
         Ok(())
+    }
+
+    /// Trusts the leader sequencer L1 returns, for [`Self::leader_ttl`]. If it can't be read, the
+    /// last one is only trusted for what is left of that time: it may not be the leader any more.
+    async fn update_trusted_sequencer(&self) -> Result<Address, StateUpdaterError> {
+        let checked_at = Instant::now();
+        let lead_sequencer = hash_to_address(
+            self.eth_client
+                .call(
+                    self.sequencer_registry_address,
+                    encode_calldata("leaderSequencer()", &[])?.into(),
+                    Overrides::default(),
+                )
+                .await?
+                .parse()
+                .map_err(|err| {
+                    StateUpdaterError::CalldataParsingError(format!(
+                        "Failed to parse leaderSequencer() return data: {err}"
+                    ))
+                })?,
+        );
+        // If the deadline can't be represented, the leader isn't trusted.
+        let valid_until = checked_at
+            .checked_add(self.leader_ttl)
+            .unwrap_or(checked_at);
+        change_trusted_sequencer(&self.trusted_sequencer, lead_sequencer, valid_until).await;
+        Ok(lead_sequencer)
     }
 
     /// Removes the first uncommitted batch that was sealed without the hash of its last block, as
@@ -350,6 +391,32 @@ impl StateUpdater {
 
         Ok(())
     }
+}
+
+/// Waits for the blocks and batches from peers being applied, so none of them changes the chain
+/// once the node is sequencing.
+async fn finish_peer_work(sequencer_state: &SequencerState) {
+    while !sequencer_state.stop_peer_work() {
+        sleep(PEER_WORK_CHECK_INTERVAL).await;
+    }
+}
+
+/// Waits for the block and batch of the former leader being published, so none of them becomes
+/// part of the chain once the new one is known.
+async fn change_trusted_sequencer(
+    trusted_sequencer: &TrustedSequencer,
+    leader: Address,
+    valid_until: Instant,
+) {
+    while !trusted_sequencer.try_set(leader, Some(valid_until)) {
+        sleep(PEER_WORK_CHECK_INTERVAL).await;
+    }
+}
+
+fn leader_ttl(check_interval_ms: u64) -> Duration {
+    Duration::from_millis(check_interval_ms)
+        .saturating_mul(MIN_LEADER_TTL_CHECKS)
+        .max(MIN_LEADER_TTL)
 }
 
 fn determine_new_status(
@@ -515,7 +582,9 @@ mod tests {
             store: store.clone(),
             rollup_store,
             check_interval_ms: 0,
+            leader_ttl: MIN_LEADER_TTL,
             sequencer_state: SequencerStatus::Following.into(),
+            trusted_sequencer: TrustedSequencer::default(),
             blockchain: Arc::new(Blockchain::default_with_store(store)),
             stop_at: None,
             start_at: head.number,
@@ -603,6 +672,63 @@ mod tests {
         assert_eq!(sealed_batches(&updater).await, sealed);
     }
 
+    /// Otherwise it would go on following, but without taking the blocks that it follows.
+    #[tokio::test]
+    async fn standby_takes_peer_work_again_if_it_cannot_unseal() {
+        let l1 = Arc::new(Mutex::new(CommittedOnL1::Unavailable));
+        let mut updater = standby(&[Peer], l1.clone()).await;
+
+        for (status, failure) in [
+            (SequencerStatus::Following, CommittedOnL1::Unavailable),
+            (SequencerStatus::Syncing, CommittedOnL1::NoContract),
+        ] {
+            *l1.lock().unwrap() = failure;
+            updater.sequencer_state.new_status(status);
+            updater.update_state().await.unwrap_err();
+            assert_eq!(updater.sequencer_state.status(), status);
+            assert!(updater.sequencer_state.begin_peer_work().is_some());
+        }
+
+        *l1.lock().unwrap() = CommittedOnL1::Batch(0);
+        updater.update_state().await.unwrap();
+        assert_eq!(
+            updater.sequencer_state.status(),
+            SequencerStatus::Sequencing
+        );
+        assert!(updater.sequencer_state.begin_peer_work().is_none());
+    }
+
+    #[tokio::test]
+    async fn standby_unseals_the_batch_that_a_peer_was_still_sealing() {
+        let l1 = Arc::new(Mutex::new(CommittedOnL1::Batch(0)));
+        let mut updater = standby(&[Itself], l1).await;
+        let expected = sealed_batches(&updater).await;
+        let state = updater.sequencer_state.clone();
+        let rollup_store = updater.rollup_store.clone();
+
+        let peer_work = state.begin_peer_work().unwrap();
+        let update = tokio::spawn(async move {
+            updater.update_state().await.unwrap();
+            updater
+        });
+        while state.accepts_peer_work() {
+            sleep(PEER_WORK_CHECK_INTERVAL).await;
+        }
+        let batch = Batch {
+            number: 2,
+            first_block: 2,
+            last_block: 2,
+            ..Default::default()
+        };
+        let sealed = rollup_store.seal_next_batch(batch, Default::default());
+        assert!(sealed.await.unwrap());
+        drop(peer_work);
+
+        let updater = update.await.unwrap();
+        assert_eq!(state.status(), SequencerStatus::Sequencing);
+        assert_eq!(sealed_batches(&updater).await, expected);
+    }
+
     /// It goes on following until its first block is reached, and keeps what peers send.
     #[tokio::test]
     async fn standby_keeps_the_batches_from_peers_while_it_follows() {
@@ -616,5 +742,150 @@ mod tests {
 
         assert_eq!(updater.sequencer_state.status(), SequencerStatus::Following);
         assert_eq!(sealed_batches(&updater).await, sealed);
+    }
+
+    const LEADER: Address = Address::repeat_byte(1);
+    const REGISTRY: Address = Address::repeat_byte(2);
+
+    #[tokio::test]
+    async fn sequencing_waits_for_the_blocks_from_peers() {
+        let state = SequencerState::from(SequencerStatus::Following);
+        let peer_work = state.begin_peer_work().unwrap();
+        let waiting = {
+            let state = state.clone();
+            tokio::spawn(async move { finish_peer_work(&state).await })
+        };
+        sleep(PEER_WORK_CHECK_INTERVAL * 5).await;
+        assert!(!waiting.is_finished());
+
+        drop(peer_work);
+        waiting.await.unwrap();
+        assert!(state.begin_peer_work().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_new_leader_waits_for_what_the_former_one_is_publishing() {
+        let new_leader = Address::repeat_byte(3);
+        let trusted = TrustedSequencer::new(Some(LEADER));
+        let publication = trusted.begin_publication(LEADER).unwrap();
+        let waiting = {
+            let trusted = trusted.clone();
+            let valid_until = Instant::now() + Duration::from_secs(3600);
+            tokio::spawn(async move {
+                change_trusted_sequencer(&trusted, new_leader, valid_until).await
+            })
+        };
+        sleep(PEER_WORK_CHECK_INTERVAL * 5).await;
+        assert!(!waiting.is_finished());
+        assert_eq!(trusted.address(), None);
+
+        drop(publication);
+        waiting.await.unwrap();
+        assert_eq!(trusted.address(), Some(new_leader));
+    }
+
+    /// What the L1 RPC of [`fake_l1`] answers when it is asked for the leader: `result` or
+    /// `error`, and its value.
+    type LeaderAnswer = (&'static str, serde_json::Value);
+
+    fn leader_answer() -> LeaderAnswer {
+        ("result", word(H256::from(LEADER)))
+    }
+
+    fn word(word: H256) -> serde_json::Value {
+        format!("{word:#x}").into()
+    }
+
+    /// An L1 without any batch committed.
+    async fn fake_l1(answer: Arc<Mutex<LeaderAnswer>>) -> reqwest::Url {
+        let app = axum::Router::new().fallback(move |body: String| async move {
+            let request: serde_json::Value = serde_json::from_str(&body).unwrap();
+            let to = request.pointer("/params/0/to").and_then(|to| to.as_str());
+            let (kind, value) = if to == Some(format!("{REGISTRY:#x}").as_str()) {
+                answer.lock().unwrap().clone()
+            } else {
+                ("result", word(H256::zero()))
+            };
+            let id = request.get("id");
+            serde_json::json!({ "jsonrpc": "2.0", "id": id, kind: value }).to_string()
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        format!("http://{address}/").parse().unwrap()
+    }
+
+    async fn follower(l1: reqwest::Url, leader_ttl: Duration) -> StateUpdater {
+        let store = Store::new("", EngineType::InMemory).unwrap();
+        let rollup_store = StoreRollup::default();
+        rollup_store.init().await.unwrap();
+        StateUpdater {
+            on_chain_proposer_address: Address::repeat_byte(4),
+            sequencer_registry_address: REGISTRY,
+            sequencer_address: Address::repeat_byte(5),
+            eth_client: Arc::new(EthClient::new(l1).unwrap()),
+            l2_client: None,
+            store: store.clone(),
+            rollup_store,
+            check_interval_ms: 1000,
+            leader_ttl,
+            sequencer_state: SequencerState::from(SequencerStatus::Following),
+            trusted_sequencer: TrustedSequencer::new(None),
+            blockchain: Arc::new(Blockchain::default_with_store(store)),
+            stop_at: None,
+            start_at: 0,
+            based: true,
+        }
+    }
+
+    #[tokio::test]
+    async fn the_leader_is_not_trusted_for_long_if_l1_does_not_confirm_it() {
+        let failures = [
+            (
+                "error",
+                serde_json::json!({ "code": -32000, "message": "unavailable" }),
+            ),
+            // Not an address.
+            ("result", "0x".into()),
+        ];
+        for failure in failures {
+            let answer = Arc::new(Mutex::new(leader_answer()));
+            let l1 = fake_l1(answer.clone()).await;
+            let mut updater = follower(l1, Duration::from_secs(3600)).await;
+            updater.update_state().await.unwrap();
+            assert_eq!(updater.trusted_sequencer.address(), Some(LEADER));
+
+            // A failed check doesn't change the leader.
+            *answer.lock().unwrap() = failure.clone();
+            updater.update_state().await.unwrap_err();
+            assert_eq!(updater.trusted_sequencer.address(), Some(LEADER));
+
+            *answer.lock().unwrap() = leader_answer();
+            updater.leader_ttl = Duration::from_millis(500);
+            updater.update_state().await.unwrap();
+            *answer.lock().unwrap() = failure;
+            let expired = async {
+                while updater.trusted_sequencer.address().is_some() {
+                    updater.update_state().await.unwrap_err();
+                    sleep(PEER_WORK_CHECK_INTERVAL).await;
+                }
+            };
+            let expired = tokio::time::timeout(Duration::from_secs(30), expired).await;
+            assert!(expired.is_ok(), "the leader is still trusted");
+            updater.update_state().await.unwrap_err();
+            assert_eq!(updater.trusted_sequencer.address(), None);
+
+            *answer.lock().unwrap() = leader_answer();
+            updater.leader_ttl = Duration::from_secs(3600);
+            updater.update_state().await.unwrap();
+            assert_eq!(updater.trusted_sequencer.address(), Some(LEADER));
+        }
+    }
+
+    #[test]
+    fn the_leader_is_trusted_for_several_checks() {
+        assert_eq!(leader_ttl(1000), MIN_LEADER_TTL);
+        assert_eq!(leader_ttl(60_000), Duration::from_secs(240));
+        assert!(leader_ttl(u64::MAX) > Duration::from_millis(u64::MAX));
     }
 }

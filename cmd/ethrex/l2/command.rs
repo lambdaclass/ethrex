@@ -93,15 +93,16 @@ impl L2Command {
             ));
         }
 
-        // The same goes for a native rollup that would lose its rollup store in a restart. The L2 of
-        // dev mode has the datadir of its default options, and not the one of the arguments.
-        if l2_options.sequencer_opts.native_rollups {
-            let datadir = if l2_options.node_opts.dev {
-                crate::cli::Options::default_l2().datadir
-            } else {
-                l2_options.node_opts.datadir.clone()
-            };
-            check_rollup_store_outlives_a_restart(&datadir, ROLLUP_STORE_ENGINE)?;
+        // The same goes for an L2 that would lose its rollup store in a restart. The node checks this
+        // too, but dev mode removes databases and starts an L1 before that. Its L2 has the datadir of
+        // its default options, and not the one of the arguments.
+        if l2_options.node_opts.dev {
+            let datadir = crate::cli::Options::default_l2().datadir;
+            check_rollup_store_outlives_a_restart(&datadir, ROLLUP_STORE_ENGINE)
+                .wrap_err("Dev mode always stores the L2 chain on disk")?;
+        } else {
+            let datadir = &l2_options.node_opts.datadir;
+            check_rollup_store_outlives_a_restart(datadir, ROLLUP_STORE_ENGINE)?;
         }
 
         // Keep any embedded L1 handle (including its `DatadirLock`) alive for the entire L2
@@ -494,7 +495,11 @@ impl Command {
                     let blob = std::fs::read(file.path())?;
 
                     if blob.len() != BYTES_PER_BLOB {
-                        panic!("Invalid blob size");
+                        eyre::bail!(
+                            "{} has {} bytes, and a blob has {BYTES_PER_BLOB}",
+                            file.path().display(),
+                            blob.len()
+                        );
                     }
 
                     let blob = bytes_from_blob(blob.into());
@@ -559,7 +564,7 @@ impl Command {
 
                         // Add fee config to rollup store
                         rollup_store
-                            .store_fee_config_by_block(block.header.number, fee_config)
+                            .store_fee_config_by_block(block.hash(), fee_config)
                             .await?;
 
                         info!(

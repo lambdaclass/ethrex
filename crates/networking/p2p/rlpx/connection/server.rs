@@ -1243,7 +1243,7 @@ impl PeerConnectionServer {
                 match msg.msg {
                     L2Cast::BatchBroadcast => {
                         let res = l2_connection::send_sealed_batch(established_state).await;
-                        res.and(l2_connection::process_batches_on_queue(established_state).await)
+                        res.and(l2_connection::process_queued_batches(established_state).await)
                     }
                     L2Cast::BlockBroadcast => {
                         l2_connection::send_new_block(established_state).await
@@ -1566,6 +1566,11 @@ where
                 )));
             }
         };
+        #[cfg(feature = "l2")]
+        let status = state
+            .l2_state
+            .advertise_complete_head(&state.storage, status)
+            .await?;
         trace!(peer=%state.node, "Sending status");
         send(state, status).await?;
         // The next immediate message in the ETH protocol is the
@@ -1614,7 +1619,10 @@ where
     Ok(())
 }
 
-async fn send_disconnect_message(state: &mut Established, reason: Option<DisconnectReason>) {
+pub(crate) async fn send_disconnect_message(
+    state: &mut Established,
+    reason: Option<DisconnectReason>,
+) {
     let (flushed_tx, flushed_rx) = tokio::sync::oneshot::channel();
     if send_with_ack(
         state,
@@ -1772,7 +1780,10 @@ where
                         negotiated_snap_version = cap.version;
                     }
                     #[cfg(feature = "l2")]
-                    "based" if state.l2_state.is_supported() => {
+                    "based"
+                        if state.l2_state.is_supported()
+                            && crate::rlpx::l2::SUPPORTED_BASED_CAPABILITIES.contains(cap) =>
+                    {
                         state.l2_state.set_established()?;
                     }
                     _ => {}
@@ -2328,6 +2339,12 @@ async fn handle_incoming_message(
     let peer_supports_eth = state.negotiated_eth_capability.is_some();
     #[cfg(feature = "l2")]
     let peer_supports_l2 = state.l2_state.connection_state().is_ok();
+    #[cfg(feature = "l2")]
+    if peer_supports_l2 {
+        // While a node catches up on blocks, the pings and pongs between both peers wait behind
+        // the blocks it hasn't read yet, so take any message as a sign that the peer is alive.
+        state.missed_pongs = 0;
+    }
     match message {
         Message::Disconnect(msg_data) => {
             let reason = msg_data.reason();
@@ -4639,6 +4656,877 @@ pub(crate) mod tx_announcement_tests {
             missed_pongs: 0,
         };
         (state, outbound_rx)
+    }
+
+    #[cfg(feature = "l2")]
+    mod l2 {
+        use super::*;
+        use crate::rlpx::l2::{
+            block_importer::L2BlockImporter,
+            l2_connection::{
+                BatchQueue, P2PBasedContext, handle_based_capability_message, handle_batch_sealed,
+                handle_new_block, process_batches_on_queue, process_queued_batches, send_new_block,
+                send_sealed_batch,
+            },
+            messages::{
+                BatchSealed, ChainIdentity, L2Message, NewBlock, batch_hash, new_block_hash,
+            },
+            signed_queue::{Admission, QueueLimits},
+            signer::{L2P2pSignFuture, L2P2pSigner},
+        };
+        use ethrex_common::types::{
+            Block, BlockHeader, batch::Batch, compute_transactions_root, fee_config::FeeConfig,
+        };
+        use ethrex_common::{Address, Signature};
+        use ethrex_crypto::{Crypto as _, NativeCrypto};
+        use ethrex_l2_common::sequencer_state::{
+            SequencerState, SequencerStatus, TrustedSequencer,
+        };
+        use ethrex_storage_rollup::StoreRollup;
+
+        const CHAIN: ChainIdentity = ChainIdentity {
+            chain_id: 1,
+            genesis_hash: H256([1; 32]),
+        };
+
+        /// Any address but the trusted one: these sessions only relay.
+        #[derive(Debug)]
+        struct Follower;
+
+        impl L2P2pSigner for Follower {
+            fn address(&self) -> Address {
+                Address::repeat_byte(1)
+            }
+
+            fn sign(&self, _data: bytes::Bytes) -> L2P2pSignFuture<'_> {
+                Box::pin(async { Err("a follower doesn't sign".to_owned()) })
+            }
+        }
+
+        fn sign(key: u8, digest: H256) -> (Signature, Address) {
+            let key = SecretKey::from_slice(&[key; 32]).expect("signing key");
+            let message = secp256k1::Message::from_digest(digest.0);
+            let (recovery_id, bytes) = secp256k1::SECP256K1
+                .sign_ecdsa_recoverable(&message, &key)
+                .serialize_compact();
+            let mut signature = [0; 65];
+            signature[..64].copy_from_slice(&bytes);
+            signature[64] = i32::from(recovery_id) as u8;
+            let signer = NativeCrypto
+                .recover_signer(&signature, &digest.0)
+                .expect("signer");
+            (Signature::from(signature), signer)
+        }
+
+        fn batch(number: u64) -> Batch {
+            Batch {
+                number,
+                first_block: number,
+                last_block: number,
+                ..Default::default()
+            }
+        }
+
+        fn signed_by(key: u8, batch: Batch) -> BatchSealed {
+            let (signature, _) = sign(key, batch_hash(&CHAIN, &batch));
+            BatchSealed::new(batch, signature)
+        }
+
+        const LEADER: u8 = 3;
+        const FORMER_LEADER: u8 = 4;
+
+        /// A session with an L2 peer of a node that follows `LEADER`.
+        async fn l2_session() -> (Established, mpsc::Receiver<OutboundItem>, StoreRollup) {
+            let (mut state, outbound, rollup) = l2_session_before_hello().await;
+            state.l2_state.set_established().expect("connected");
+            (state, outbound, rollup)
+        }
+
+        async fn l2_session_before_hello()
+        -> (Established, mpsc::Receiver<OutboundItem>, StoreRollup) {
+            let (mut state, outbound) = session(69);
+            state
+                .storage
+                .add_initial_state(ethrex_common::types::Genesis::default())
+                .await
+                .expect("genesis");
+            let (_, leader) = sign(LEADER, H256::zero());
+            let rollup = StoreRollup::default();
+            rollup.init().await.expect("rollup store");
+            state.l2_state = L2ConnState::Disconnected(P2PBasedContext {
+                store_rollup: rollup.clone(),
+                signer: Arc::new(Follower),
+                chain: CHAIN,
+                block_importer: L2BlockImporter::new(
+                    SequencerState::from(SequencerStatus::Following),
+                    TrustedSequencer::new(Some(leader)),
+                ),
+                batch_queue: BatchQueue::default(),
+            });
+            (state, outbound, rollup)
+        }
+
+        /// Exchanges hello messages with a peer that has these capabilities. Returns the ones it
+        /// was sent.
+        async fn say_hello(
+            state: &mut Established,
+            outbound: &mut mpsc::Receiver<OutboundItem>,
+            capabilities: Vec<Capability>,
+        ) -> Vec<Capability> {
+            let peer_key = SecretKey::from_slice(&[9; 32]).expect("peer key");
+            let hello = p2p::HelloMessage::new(
+                capabilities,
+                PublicKey::from_secret_key(secp256k1::SECP256K1, &peer_key),
+                "peer".to_owned(),
+            );
+            let mut stream = futures::stream::iter([Ok(Message::Hello(hello))]);
+            exchange_hello_messages(state, &mut stream)
+                .await
+                .expect("hello");
+            let sent = outbound.try_recv().expect("hello");
+            let Message::Hello(hello) = sent.message else {
+                panic!("unexpected message {}", sent.message);
+            };
+            hello.capabilities
+        }
+
+        #[tokio::test]
+        async fn only_the_supported_based_version_is_negotiated() {
+            let based = |version| vec![Capability::eth(69), Capability::based(version)];
+            for (capabilities, negotiated) in [
+                (vec![Capability::eth(69)], false),
+                (based(1), false),
+                (based(3), false),
+                (based(2), true),
+                ([based(1), based(2)].concat(), true),
+            ] {
+                let (mut state, mut outbound, _) = l2_session_before_hello().await;
+                let offered = say_hello(&mut state, &mut outbound, capabilities.clone()).await;
+                let offered: Vec<_> = offered
+                    .into_iter()
+                    .filter(|capability| capability.protocol() == "based")
+                    .collect();
+                assert_eq!(offered, [Capability::based(2)]);
+                assert_eq!(
+                    state.l2_state.connection_state().is_ok(),
+                    negotiated,
+                    "{capabilities:?}"
+                );
+            }
+        }
+
+        /// A peer can advertise any head.
+        #[tokio::test]
+        async fn nothing_is_sent_to_a_peer_at_the_last_block_number() {
+            let (mut state, mut outbound, _) = l2_session().await;
+            let mut status = StatusMessage69::new(&state.storage).await.expect("status");
+            status.0.latest_block = u64::MAX;
+            state
+                .l2_state
+                .set_peer_head(&state.storage, &Message::Status69(status));
+            let l2_state = state.l2_state.connection_state_mut().expect("connected");
+            assert_eq!(l2_state.latest_block_sent, u64::MAX);
+            l2_state.latest_batch_sent = u64::MAX;
+
+            send_new_block(&mut state).await.expect("send");
+            send_sealed_batch(&mut state).await.expect("send");
+            assert!(outbound.try_recv().is_err());
+            let l2_state = state.l2_state.connection_state().expect("connected");
+            assert_eq!(l2_state.latest_block_sent, u64::MAX);
+            assert_eq!(l2_state.latest_batch_sent, u64::MAX);
+        }
+
+        /// While a peer streams blocks, its pongs wait behind them.
+        #[tokio::test]
+        async fn any_message_from_an_l2_peer_counts_as_a_pong() {
+            let (mut state, _outbound, _) = l2_session().await;
+            state.missed_pongs = MAX_MISSED_PONGS;
+            handle_incoming_message(&mut state, Message::Ping(PingMessage {}))
+                .await
+                .expect("ping");
+            assert_eq!(state.missed_pongs, 0);
+
+            state.l2_state = L2ConnState::Unsupported;
+            state.missed_pongs = MAX_MISSED_PONGS;
+            handle_incoming_message(&mut state, Message::Ping(PingMessage {}))
+                .await
+                .expect("ping");
+            assert_eq!(state.missed_pongs, MAX_MISSED_PONGS);
+        }
+
+        #[tokio::test]
+        async fn batches_of_a_former_leader_do_not_hold_back_the_new_ones() {
+            let (mut state, mut outbound, rollup) = l2_session().await;
+            // The second one was synced from L1, so it has no signature.
+            for (number, key) in [(1, Some(FORMER_LEADER)), (2, None), (3, Some(LEADER))] {
+                let Some(key) = key else {
+                    rollup.seal_batch(batch(number)).await.expect("seal");
+                    continue;
+                };
+                let signature = signed_by(key, batch(number)).signature;
+                let sealed = rollup.seal_next_batch(batch(number), signature).await;
+                assert!(sealed.expect("seal"));
+            }
+            state
+                .l2_state
+                .connection_state_mut()
+                .expect("connected")
+                .latest_block_sent = 3;
+
+            send_sealed_batch(&mut state).await.expect("send");
+            let sent = outbound.try_recv().expect("the third batch");
+            let Message::L2(L2Message::BatchSealed(msg)) = &sent.message else {
+                panic!("unexpected message {}", sent.message);
+            };
+            assert_eq!(msg.batch().number, 3);
+            assert!(outbound.try_recv().is_err());
+            let l2_state = state.l2_state.connection_state().expect("connected");
+            assert_eq!(l2_state.latest_batch_sent, 3);
+        }
+
+        /// Every connection gets the messages that one of them broadcasts.
+        #[tokio::test]
+        async fn broadcasts_are_only_relayed_to_peers_with_the_based_capability() {
+            let block = NewBlock {
+                block: Arc::new(Block::default()),
+                signature: Signature::default(),
+                fee_config: Default::default(),
+            };
+            let messages = [
+                L2Message::NewBlock(block),
+                L2Message::BatchSealed(signed_by(LEADER, batch(1))),
+            ];
+            let eth = || vec![Capability::eth(69)];
+            let based = |version| [eth(), vec![Capability::based(version)]].concat();
+            for (capabilities, relayed) in [(eth(), false), (based(1), false), (based(2), true)] {
+                let (mut state, mut outbound, _) = l2_session_before_hello().await;
+                say_hello(&mut state, &mut outbound, capabilities.clone()).await;
+                let other_connection = tokio::spawn(async {}).id();
+                for message in &messages {
+                    let broadcast = Arc::new(Message::L2(message.clone()));
+                    // As the task of a connection, which has an id of its own.
+                    let relay = tokio::spawn(async move {
+                        let result =
+                            handle_broadcast(&mut state, (other_connection, broadcast)).await;
+                        (state, result)
+                    });
+                    let result;
+                    (state, result) = relay.await.expect("relay");
+                    result.expect("the connection goes on");
+                    assert_eq!(outbound.try_recv().is_ok(), relayed, "{capabilities:?}");
+                }
+            }
+        }
+
+        /// L1 can't be read for a while, so nobody is trusted. The peer won't send again what it
+        /// sent in the meantime.
+        #[tokio::test]
+        async fn a_connection_starts_over_once_the_leader_is_trusted_again() {
+            let (leader_signature, leader) = sign(LEADER, batch_hash(&CHAIN, &batch(1)));
+            let (mut state, mut outbound, _) = l2_session().await;
+            let l2_state = state.l2_state.connection_state().expect("connected");
+            let trusted = l2_state.trusted_sequencer().clone();
+            send_new_block(&mut state)
+                .await
+                .expect("nothing was dropped");
+
+            assert!(trusted.try_set(leader, Some(std::time::Instant::now())));
+            let dropped = L2Message::BatchSealed(BatchSealed::new(batch(1), leader_signature));
+            handle_based_capability_message(&mut state, dropped)
+                .await
+                .expect("dropped");
+            send_new_block(&mut state)
+                .await
+                .expect("it would be dropped again");
+            assert!(outbound.try_recv().is_err());
+
+            assert!(trusted.try_set(leader, None));
+            let result = send_new_block(&mut state).await;
+            assert!(matches!(
+                result,
+                Err(PeerConnectionError::DisconnectSent(_))
+            ));
+            let sent = outbound.try_recv().expect("disconnect");
+            assert!(matches!(sent.message, Message::Disconnect(_)));
+        }
+
+        /// Three blocks without transactions, on top of the genesis.
+        fn chain(genesis: H256, extra_data: &'static [u8]) -> [Block; 3] {
+            let mut parent_hash = genesis;
+            [1, 2, 3].map(|number| {
+                let header = BlockHeader {
+                    number,
+                    parent_hash,
+                    transactions_root: compute_transactions_root(&[], &NativeCrypto),
+                    extra_data: Bytes::from_static(extra_data),
+                    ..Default::default()
+                };
+                parent_hash = header.hash();
+                Block::new(header, Default::default())
+            })
+        }
+
+        async fn make_canonical(store: &Store, blocks: &[Block]) {
+            let head = blocks.last().expect("head");
+            let numbers_and_hashes = blocks
+                .iter()
+                .map(|block| (block.header.number, block.hash()))
+                .collect();
+            store
+                .forkchoice_update(
+                    numbers_and_hashes,
+                    head.header.number,
+                    head.hash(),
+                    None,
+                    None,
+                )
+                .await
+                .expect("head");
+        }
+
+        /// Makes these blocks canonical, without storing the body of the second one.
+        async fn make_canonical_without_a_body(store: &Store, blocks: &[Block; 3]) {
+            for block in blocks {
+                let stored = if block.header.number == 2 {
+                    let header = block.header.clone();
+                    store.add_block_header(block.hash(), header).await
+                } else {
+                    store.add_block(block.clone()).await
+                };
+                stored.expect("block");
+            }
+            make_canonical(store, blocks).await;
+        }
+
+        /// Handles a message from the peer in a task, as connections do.
+        async fn receive(mut state: Established, msg: L2Message) -> Established {
+            let _other_connection = state.connection_broadcast_send.subscribe();
+            let received = tokio::spawn(async move {
+                handle_based_capability_message(&mut state, msg)
+                    .await
+                    .expect("message");
+                state
+            });
+            received.await.expect("the connection goes on")
+        }
+
+        /// Whether the connection starts over the next time it processes the queued batches.
+        async fn starts_over(
+            state: &mut Established,
+            outbound: &mut mpsc::Receiver<OutboundItem>,
+        ) -> bool {
+            process_queued_batches(state).await.expect("batches");
+            match send_new_block(state).await {
+                Ok(()) => false,
+                Err(PeerConnectionError::DisconnectSent(_)) => {
+                    let sent = outbound.try_recv().expect("disconnect");
+                    assert!(matches!(sent.message, Message::Disconnect(_)));
+                    true
+                }
+                Err(e) => panic!("unexpected error {e}"),
+            }
+        }
+
+        /// Starts a new connection with a peer that has this `Status`. Returns ours.
+        async fn connect(
+            state: &mut Established,
+            outbound: &mut mpsc::Receiver<OutboundItem>,
+            peer_status: Message,
+        ) -> Message {
+            let l2_state = state.l2_state.connection_state().expect("connected");
+            state.l2_state = L2ConnState::Disconnected(P2PBasedContext {
+                store_rollup: l2_state.store_rollup.clone(),
+                signer: l2_state.signer.clone(),
+                chain: l2_state.chain,
+                block_importer: l2_state.block_importer.clone(),
+                batch_queue: l2_state.batch_queue.clone(),
+            });
+            state.l2_state.set_established().expect("connected");
+            init_capabilities(state, &mut futures::stream::iter([Ok(peer_status)]))
+                .await
+                .expect("status");
+            outbound.try_recv().expect("status").message
+        }
+
+        async fn status(store: &Store, eth_version: u8) -> Message {
+            match eth_version {
+                68 => StatusMessage68::new(store).map(Message::Status68),
+                69 => StatusMessage69::new(store).await.map(Message::Status69),
+                70 => StatusMessage70::new(store).await.map(Message::Status70),
+                71 => StatusMessage71::new(store).await.map(Message::Status71),
+                _ => panic!("unexpected version {eth_version}"),
+            }
+            .expect("status")
+        }
+
+        /// The earliest and latest blocks in a `Status`, and the hash of the latest one.
+        fn advertised(status: &Message) -> (Option<(u64, u64)>, H256) {
+            let data = match status {
+                Message::Status68(msg) => return (None, msg.block_hash),
+                Message::Status69(msg) => &msg.0,
+                Message::Status70(msg) => {
+                    let range = (msg.earliest_block, msg.latest_block);
+                    return (Some(range), msg.latest_block_hash);
+                }
+                Message::Status71(msg) => &msg.0,
+                _ => panic!("unexpected message {status}"),
+            };
+            let range = (data.earliest_block, data.latest_block);
+            (Some(range), data.latest_block_hash)
+        }
+
+        /// A block can be canonical without its body. The peer that sent it before thinks that we
+        /// have it, and so does a new connection if it is told our head.
+        #[tokio::test]
+        async fn a_block_without_its_body_is_repaired_by_a_new_connection() {
+            for (eth_version, sent_after_the_handshake) in [
+                (68, false),
+                (68, true),
+                (69, false),
+                (69, true),
+                (70, false),
+                (71, false),
+            ] {
+                let (mut leader, mut from_leader, leader_rollup) = l2_session().await;
+                let (mut follower, mut from_follower, rollup) = l2_session().await;
+                for state in [&mut leader, &mut follower] {
+                    state.negotiated_eth_capability = Some(Capability::eth(eth_version));
+                }
+                let genesis = follower.storage.get_block_header(0).expect("genesis");
+                let genesis = genesis.expect("genesis").hash();
+                let blocks = chain(genesis, b"leader's");
+                let [first, incomplete, head] = &blocks;
+                let next = Batch {
+                    first_block: 1,
+                    last_block: 3,
+                    state_root: head.header.state_root,
+                    ..batch(1)
+                };
+                let batch_msg = signed_by(LEADER, next.clone());
+                for block in &blocks {
+                    leader
+                        .storage
+                        .add_block(block.clone())
+                        .await
+                        .expect("block");
+                    let fee_config = FeeConfig::default();
+                    leader_rollup
+                        .store_fee_config_by_block(block.hash(), fee_config)
+                        .await
+                        .expect("fee config");
+                    let digest = new_block_hash(&CHAIN, &block.header, &fee_config);
+                    let (signature, _) = sign(LEADER, digest);
+                    leader_rollup
+                        .store_signature_by_block(block.hash(), signature)
+                        .await
+                        .expect("signature");
+                }
+                make_canonical(&leader.storage, &blocks).await;
+                leader_rollup
+                    .seal_next_batch(next, batch_msg.signature)
+                    .await
+                    .expect("seal");
+
+                let others = chain(genesis, b"other");
+                for block in &others {
+                    let stored = follower.storage.add_block(block.clone()).await;
+                    stored.expect("block");
+                }
+                let leader_status = status(&leader.storage, eth_version).await;
+                if sent_after_the_handshake {
+                    // The peer sends it every block, but it has others at those heights by then.
+                    let ours =
+                        connect(&mut follower, &mut from_follower, leader_status.clone()).await;
+                    let range = (eth_version > 68).then_some((0, 0));
+                    assert_eq!(advertised(&ours), (range, genesis));
+                    make_canonical(&follower.storage, &others).await;
+                    connect(&mut leader, &mut from_leader, ours).await;
+                    send_new_block(&mut leader).await.expect("blocks");
+                    for block in &blocks {
+                        let sent = from_leader.try_recv().expect("block").message;
+                        let Message::L2(L2Message::NewBlock(msg)) = sent else {
+                            panic!("unexpected message {sent}");
+                        };
+                        assert_eq!(msg.block.hash(), block.hash());
+                        follower = receive(follower, L2Message::NewBlock(msg)).await;
+                    }
+                } else {
+                    // It has every block when it connects, so the peer doesn't send it any.
+                    make_canonical(&follower.storage, &others).await;
+                    let ours =
+                        connect(&mut follower, &mut from_follower, leader_status.clone()).await;
+                    let range = (eth_version > 68).then_some((0, 3));
+                    assert_eq!(advertised(&ours), (range, others[2].hash()));
+                }
+
+                make_canonical_without_a_body(&follower.storage, &blocks).await;
+                let l2_state = follower.l2_state.connection_state().expect("connected");
+                handle_batch_sealed(&follower.storage, true, l2_state, &batch_msg)
+                    .await
+                    .expect("batch");
+                assert!(!rollup.contains_batch(&1).await.expect("batch"));
+                assert!(starts_over(&mut follower, &mut from_follower).await);
+
+                // As after a snap sync, which only gets the headers of older blocks.
+                let earliest = follower.storage.update_earliest_block_number(3).await;
+                earliest.expect("earliest block");
+                let ours = connect(&mut follower, &mut from_follower, leader_status).await;
+                let range = (eth_version > 68).then_some((1, 1));
+                assert_eq!(advertised(&ours), (range, first.hash()));
+                // Until the peer sends the block, if it ever does, this connection goes on.
+                assert!(!starts_over(&mut follower, &mut from_follower).await);
+
+                connect(&mut leader, &mut from_leader, ours).await;
+                send_new_block(&mut leader).await.expect("blocks");
+                send_sealed_batch(&mut leader).await.expect("batches");
+                let l2_state = follower.l2_state.connection_state().expect("connected");
+                let mut blocks_sent = vec![];
+                while let Ok(sent) = from_leader.try_recv() {
+                    match sent.message {
+                        Message::L2(L2Message::NewBlock(msg)) => {
+                            blocks_sent.push(msg.block.header.number);
+                            handle_new_block(&follower.storage, true, l2_state, &msg)
+                                .await
+                                .expect("block");
+                        }
+                        Message::L2(L2Message::BatchSealed(msg)) => {
+                            handle_batch_sealed(&follower.storage, true, l2_state, &msg)
+                                .await
+                                .expect("batch");
+                        }
+                        message => panic!("unexpected message {message}"),
+                    }
+                }
+                assert_eq!(blocks_sent, [2, 3]);
+                let body = follower.storage.get_block_body(2).await.expect("body");
+                assert_eq!(body.as_ref(), Some(&incomplete.body));
+                process_queued_batches(&follower).await.expect("batches");
+                assert!(rollup.contains_batch(&1).await.expect("batch"));
+                send_new_block(&mut follower).await.expect("goes on");
+            }
+        }
+
+        /// The peer may still have to send the block, and it may not have it at all.
+        #[tokio::test]
+        async fn a_connection_starts_over_once_for_each_block_the_peer_does_not_send_again() {
+            for (eth_version, batch_is_from_another_peer) in
+                [(68, true), (68, false), (69, true), (69, false)]
+            {
+                let (mut state, mut outbound, _) = l2_session().await;
+                state.negotiated_eth_capability = Some(Capability::eth(eth_version));
+                let genesis = state.storage.get_block_header(0).expect("genesis");
+                let genesis = genesis.expect("genesis").hash();
+                let ours = chain(genesis, b"ours");
+                let theirs = chain(genesis, b"theirs").map(|block| {
+                    let digest = new_block_hash(&CHAIN, &block.header, &FeeConfig::default());
+                    L2Message::NewBlock(NewBlock {
+                        block: Arc::new(block),
+                        signature: sign(LEADER, digest).0,
+                        fee_config: FeeConfig::default(),
+                    })
+                });
+                let next = Batch {
+                    first_block: 1,
+                    last_block: 3,
+                    state_root: ours[2].header.state_root,
+                    ..batch(1)
+                };
+                let next = signed_by(LEADER, next);
+                let peer_status = status(&state.storage, eth_version).await;
+                let send_no_blocks = |state: &mut Established| {
+                    let l2_state = state.l2_state.connection_state_mut().expect("connected");
+                    l2_state.latest_block_sent = u64::MAX;
+                };
+                connect(&mut state, &mut outbound, peer_status.clone()).await;
+                send_no_blocks(&mut state);
+                make_canonical_without_a_body(&state.storage, &ours).await;
+
+                if batch_is_from_another_peer {
+                    let (_, leader) = sign(LEADER, H256::zero());
+                    let l2_state = state.l2_state.connection_state().expect("connected");
+                    let admission = l2_state.batch_queue.lock().insert(0, next, leader);
+                    assert_eq!(admission, Admission::Queued);
+                    assert!(!starts_over(&mut state, &mut outbound).await);
+                    state = receive(state, theirs[0].clone()).await;
+                    assert!(!starts_over(&mut state, &mut outbound).await);
+                    state = receive(state, theirs[1].clone()).await;
+                    // One that was relayed before.
+                    state = receive(state, theirs[0].clone()).await;
+                } else {
+                    // Peers send a batch after its blocks.
+                    state = receive(state, L2Message::BatchSealed(next)).await;
+                }
+                assert!(starts_over(&mut state, &mut outbound).await);
+
+                let status = connect(&mut state, &mut outbound, peer_status).await;
+                send_no_blocks(&mut state);
+                let range = (eth_version > 68).then_some((0, 1));
+                assert_eq!(advertised(&status), (range, ours[0].hash()));
+                for block in &theirs[1..] {
+                    state = receive(state, block.clone()).await;
+                    assert!(!starts_over(&mut state, &mut outbound).await);
+                }
+
+                // The peer doesn't go back for this one either.
+                let others = chain(genesis, b"others");
+                make_canonical_without_a_body(&state.storage, &others).await;
+                assert!(starts_over(&mut state, &mut outbound).await);
+            }
+        }
+
+        /// Every connection seals the queued batches.
+        #[tokio::test]
+        async fn one_connection_at_a_time_seals_queued_batches() {
+            let (state, _outbound, rollup) = l2_session().await;
+            let block = Block {
+                header: BlockHeader {
+                    number: 1,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let hash = block.hash();
+            let next = Batch {
+                state_root: block.header.state_root,
+                ..batch(1)
+            };
+            state.storage.add_block(block).await.expect("block");
+            state
+                .storage
+                .forkchoice_update(vec![(1, hash)], 1, hash, None, None)
+                .await
+                .expect("head");
+            let l2_state = state.l2_state.connection_state().expect("connected");
+            let (_, leader) = sign(LEADER, H256::zero());
+            let admission = l2_state
+                .batch_queue
+                .lock()
+                .insert(0, signed_by(LEADER, next), leader);
+            assert_eq!(admission, Admission::Queued);
+
+            let other_connection = l2_state.batch_queue.sealing.lock().await;
+            let mut sealing = std::pin::pin!(process_queued_batches(&state));
+            assert!(futures::poll!(&mut sealing).is_pending());
+            assert!(!rollup.contains_batch(&1).await.expect("batch"));
+            drop(other_connection);
+            sealing.await.expect("seal");
+            assert!(rollup.contains_batch(&1).await.expect("batch"));
+        }
+
+        fn trusted(state: &Established) -> TrustedSequencer {
+            let l2_state = state.l2_state.connection_state().expect("connected");
+            l2_state.trusted_sequencer().clone()
+        }
+
+        /// Starts a new connection, on which the peer sends these batches. Returns whether it has to
+        /// start over because one of them doesn't fit.
+        async fn send_on_a_new_connection(
+            state: &mut Established,
+            outbound: &mut mpsc::Receiver<OutboundItem>,
+            batches: &[&BatchSealed],
+        ) -> bool {
+            let peer_status = status(&state.storage, 69).await;
+            connect(state, outbound, peer_status).await;
+            let l2_state = state.l2_state.connection_state().expect("connected");
+            for msg in batches {
+                match handle_batch_sealed(&state.storage, true, l2_state, msg).await {
+                    Ok(_) => {}
+                    Err(PeerConnectionError::L2QueueFull) => return true,
+                    Err(e) => panic!("unexpected error {e}"),
+                }
+            }
+            false
+        }
+
+        /// A peer that doesn't have what the queue waits for sends the same on every connection.
+        #[tokio::test]
+        async fn connections_start_over_once_for_a_full_queue_until_what_it_waits_for_changes() {
+            let (mut state, mut outbound, rollup) = l2_session().await;
+            state.negotiated_eth_capability = Some(Capability::eth(69));
+            let genesis = state.storage.get_block_header(0).expect("genesis");
+            let genesis = genesis.expect("genesis").hash();
+            let first = Batch {
+                last_block: 3,
+                ..batch(1)
+            };
+            let first = signed_by(LEADER, first);
+            let lookahead = QueueLimits::default().lookahead;
+            let [last, too_far, even_farther] =
+                [0, 1, 2].map(|n| signed_by(LEADER, batch(lookahead + n)));
+            let sent = [&first, &last, &too_far];
+
+            // The second block is missing, and then another one is at its height.
+            for extra_data in [b"some".as_slice(), b"others"] {
+                let blocks = chain(genesis, extra_data);
+                make_canonical_without_a_body(&state.storage, &blocks).await;
+                assert!(send_on_a_new_connection(&mut state, &mut outbound, &sent).await);
+                for _ in 0..3 {
+                    assert!(!send_on_a_new_connection(&mut state, &mut outbound, &sent).await);
+                    assert!(!starts_over(&mut state, &mut outbound).await);
+                }
+            }
+
+            // The first batch can be sealed, which makes room for the one that didn't fit.
+            let [_, missing, _] = chain(genesis, b"others");
+            state.storage.add_block(missing).await.expect("block");
+            assert!(starts_over(&mut state, &mut outbound).await);
+            assert!(rollup.contains_batch(&1).await.expect("batch"));
+            let sent = [&first, &last, &too_far, &even_farther];
+            for _ in 0..3 {
+                // It is only because of the one after that, so it isn't done again.
+                assert!(!send_on_a_new_connection(&mut state, &mut outbound, &sent).await);
+                assert!(!starts_over(&mut state, &mut outbound).await);
+                let l2_state = state.l2_state.connection_state().expect("connected");
+                let queue = &l2_state.batch_queue;
+                assert!(queue.is_queued(lookahead + 1, &trusted(&state)));
+            }
+        }
+
+        /// The batch that the queue waits for may be one that was dropped with the former leader.
+        #[tokio::test]
+        async fn a_new_leader_is_a_reason_to_start_over_for_a_full_queue_again() {
+            let (mut state, mut outbound, _) = l2_session().await;
+            state.negotiated_eth_capability = Some(Capability::eth(69));
+            let lookahead = QueueLimits::default().lookahead;
+            for leader in [LEADER, FORMER_LEADER] {
+                let (_, address) = sign(leader, H256::zero());
+                assert!(trusted(&state).try_set(address, None));
+                let [last, too_far] = [0, 1].map(|n| signed_by(leader, batch(lookahead + n)));
+                let sent = [&last, &too_far];
+                assert!(send_on_a_new_connection(&mut state, &mut outbound, &sent).await);
+                assert!(!send_on_a_new_connection(&mut state, &mut outbound, &sent).await);
+            }
+        }
+
+        /// Another connection queues a batch of the new leader as soon as it is trusted.
+        #[tokio::test]
+        async fn a_batch_of_a_new_leader_is_not_dropped_as_if_the_former_one_was_trusted() {
+            let (state, _outbound, _) = l2_session().await;
+            let trusted = trusted(&state);
+            let (_, new_leader) = sign(FORMER_LEADER, H256::zero());
+            let l2_state = state.l2_state.connection_state().expect("connected");
+            let (storage, l2_state) = (state.storage.clone(), l2_state.clone());
+            std::thread::scope(|scope| {
+                let mut queue = l2_state.batch_queue.lock();
+                let sealing = scope.spawn(|| {
+                    futures::executor::block_on(process_batches_on_queue(&storage, &l2_state))
+                });
+                // For it to do whatever it does before it needs the queue.
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                assert!(trusted.try_set(new_leader, None));
+                // It waits for the ones before it.
+                let admission = queue.insert(0, signed_by(FORMER_LEADER, batch(5)), new_leader);
+                assert_eq!(admission, Admission::Queued);
+                drop(queue);
+                sealing.join().expect("it ends").expect("nothing to seal");
+            });
+            assert!(l2_state.batch_queue.is_queued(5, &trusted));
+        }
+
+        #[tokio::test]
+        async fn a_batch_is_not_queued_if_the_leader_changes_after_its_signer_is_checked() {
+            let (state, _outbound, _) = l2_session().await;
+            let trusted = trusted(&state);
+            let [(_, leader), (_, new_leader)] =
+                [LEADER, FORMER_LEADER].map(|key| sign(key, H256::zero()));
+            let l2_state = state.l2_state.connection_state().expect("connected");
+            let msg = signed_by(LEADER, batch(5));
+
+            let other_connection = l2_state.batch_queue.sealing.lock().await;
+            let mut handling =
+                std::pin::pin!(handle_batch_sealed(&state.storage, true, l2_state, &msg));
+            assert!(futures::poll!(&mut handling).is_pending());
+            assert!(trusted.try_set(new_leader, None));
+            drop(other_connection);
+
+            assert!(!handling.await.expect("batch"));
+            assert!(l2_state.batch_queue.lock().is_empty());
+            assert!(!l2_state.has_missed_messages(true));
+            // The peer won't send it again if it was the leader's after all.
+            assert!(trusted.try_set(leader, None));
+            assert!(l2_state.has_missed_messages(true));
+        }
+
+        /// The leader's batches are only sent once, so the connection has to know that it lost one.
+        #[tokio::test]
+        async fn a_batch_is_missed_if_the_node_starts_sequencing_after_checking_it() {
+            for is_sequencing_already in [false, true] {
+                let (state, _outbound, _) = l2_session().await;
+                let l2_state = state.l2_state.connection_state().expect("connected");
+                let sequencer_state = l2_state.sequencer_state();
+                let msg = signed_by(LEADER, batch(5));
+
+                let other_connection = l2_state.batch_queue.sealing.lock().await;
+                let mut handling =
+                    std::pin::pin!(handle_batch_sealed(&state.storage, true, l2_state, &msg));
+                assert!(futures::poll!(&mut handling).is_pending());
+                // From here on it is about to start.
+                assert!(sequencer_state.stop_peer_work());
+                if is_sequencing_already {
+                    sequencer_state.new_status(SequencerStatus::Sequencing);
+                }
+                drop(other_connection);
+
+                assert!(!handling.await.expect("batch"));
+                assert!(l2_state.batch_queue.lock().is_empty());
+                assert!(
+                    !l2_state.has_missed_messages(true),
+                    "it would lose it again"
+                );
+                sequencer_state.new_status(SequencerStatus::Following);
+                assert!(l2_state.has_missed_messages(true));
+            }
+        }
+
+        /// A connection can queue a batch as soon as the node stops sequencing.
+        #[tokio::test]
+        async fn a_batch_queued_once_the_node_stops_sequencing_is_kept() {
+            let (state, _outbound, _) = l2_session().await;
+            let (_, leader) = sign(LEADER, H256::zero());
+            let l2_state = state.l2_state.connection_state().expect("connected");
+            let (storage, l2_state) = (state.storage.clone(), l2_state.clone());
+            l2_state
+                .sequencer_state()
+                .new_status(SequencerStatus::Sequencing);
+            std::thread::scope(|scope| {
+                let mut queue = l2_state.batch_queue.lock();
+                let sealing = scope.spawn(|| {
+                    futures::executor::block_on(process_batches_on_queue(&storage, &l2_state))
+                });
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                l2_state
+                    .sequencer_state()
+                    .new_status(SequencerStatus::Following);
+                let admission = queue.insert(0, signed_by(LEADER, batch(5)), leader);
+                assert_eq!(admission, Admission::Queued);
+                drop(queue);
+                sealing.join().expect("it ends").expect("nothing to seal");
+            });
+            assert!(l2_state.batch_queue.is_queued(5, &trusted(&state)));
+        }
+
+        /// The peer won't send the batch again on this connection, so it has to start a new one.
+        #[tokio::test]
+        async fn a_peer_whose_next_batch_does_not_fit_is_disconnected() {
+            let (mut state, mut outbound, _) = l2_session().await;
+            let lookahead = QueueLimits::default().lookahead;
+            let (_, leader) = sign(LEADER, H256::zero());
+            let queued = signed_by(LEADER, batch(lookahead));
+            let l2_state = state.l2_state.connection_state().expect("connected");
+            assert_eq!(
+                l2_state.batch_queue.lock().insert(0, queued, leader),
+                Admission::Queued
+            );
+
+            let next = L2Message::BatchSealed(signed_by(LEADER, batch(lookahead + 1)));
+            let result = handle_based_capability_message(&mut state, next).await;
+            assert!(matches!(
+                result,
+                Err(PeerConnectionError::DisconnectSent(_))
+            ));
+            let sent = outbound.try_recv().expect("disconnect");
+            assert!(matches!(sent.message, Message::Disconnect(_)));
+        }
     }
 
     /// Distinct well-formed transactions. They are never admitted (unsigned), which is fine:

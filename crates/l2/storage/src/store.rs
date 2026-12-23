@@ -569,20 +569,42 @@ impl Store {
             .await
     }
 
+    /// Stores the fee config that a block was produced with.
+    ///
+    /// It is stored before the block is canonical, and the block may never be, so it doesn't change
+    /// the one of any other block with the same number.
     pub async fn store_fee_config_by_block(
         &self,
-        block_number: BlockNumber,
+        block_hash: H256,
         fee_config: FeeConfig,
     ) -> Result<(), RollupStoreError> {
         self.engine
-            .store_fee_config_by_block(block_number, fee_config)
+            .store_fee_config_by_block(block_hash, fee_config)
             .await
     }
+
+    /// Returns the fee config that a block was produced with.
     pub async fn get_fee_config_by_block(
         &self,
-        block_number: BlockNumber,
+        block_hash: H256,
     ) -> Result<Option<FeeConfig>, RollupStoreError> {
-        self.engine.get_fee_config_by_block(block_number).await
+        self.engine.get_fee_config_by_block(block_hash).await
+    }
+
+    /// Stores by hash the fee configs that an older version stored by block number, and returns how
+    /// many there were. Until then, the blocks of that version have none.
+    ///
+    /// They are the ones of the canonical blocks, whose hashes `canonical_hash` returns. This has to
+    /// be done before any of those blocks can be replaced: the new one would get the fee config of the
+    /// other, and it would be sent to peers as its own. The ones without a canonical block are removed
+    /// for the same reason.
+    pub async fn move_fee_configs_by_number(
+        &self,
+        canonical_hash: impl Fn(BlockNumber) -> Result<Option<H256>, RollupStoreError> + Send + Sync,
+    ) -> Result<u64, RollupStoreError> {
+        self.engine
+            .move_fee_configs_by_number(&canonical_hash)
+            .await
     }
 
     /// Stores the EXECUTE precompile input that settles a native rollup block, by the hash of

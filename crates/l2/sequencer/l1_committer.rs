@@ -19,8 +19,11 @@ use ethrex_common::{
     Address, H256, NativeCrypto, U256,
     types::{
         BLOB_BASE_FEE_UPDATE_FRACTION, BlobsBundle, Block, BlockHeader, BlockNumber, Fork, Genesis,
-        MIN_BASE_FEE_PER_BLOB_GAS, Receipt, TxType, batch::Batch, blobs_bundle, fake_exponential,
-        fee_config::FeeConfig, normalize_legacy_withdrawals,
+        MIN_BASE_FEE_PER_BLOB_GAS, Receipt, TxType,
+        batch::{Batch, MAX_BLOCKS_PER_BATCH},
+        blobs_bundle, fake_exponential,
+        fee_config::FeeConfig,
+        normalize_legacy_withdrawals,
     },
 };
 use ethrex_l2_common::sequencer_state::{SequencerState, SequencerStatus};
@@ -1119,14 +1122,24 @@ impl L1Committer {
                 )));
             }
 
-            let current_block_gas_used = potential_batch_block.header.gas_used;
+            let gas_used_with_block =
+                acc_gas_used.saturating_add(potential_batch_block.header.gas_used);
 
             // Check if adding this block would exceed the batch gas limit
-            if self.batch_gas_limit.is_some_and(|batch_gas_limit| {
-                acc_gas_used + current_block_gas_used > batch_gas_limit
-            }) {
+            if self
+                .batch_gas_limit
+                .is_some_and(|batch_gas_limit| gas_used_with_block > batch_gas_limit)
+            {
                 debug!(
                     "Batch gas limit reached. Any remaining blocks will be processed in the next batch"
+                );
+                break;
+            }
+
+            // L2 peers don't accept larger batches.
+            if block_to_commit_number - first_block_of_batch >= MAX_BLOCKS_PER_BATCH {
+                debug!(
+                    "Batch block limit reached. Any remaining blocks will be processed in the next batch"
                 );
                 break;
             }
@@ -1176,7 +1189,7 @@ impl L1Committer {
                 // Update blockchain with the block's fee config
                 let fee_config = self
                     .rollup_store
-                    .get_fee_config_by_block(block_to_commit_number)
+                    .get_fee_config_by_block(potential_batch_block.hash())
                     .await?
                     .ok_or(CommitterError::FailedToGetInformationFromStorage(
                         "Failed to get fee config for re-execution".to_owned(),
@@ -1220,7 +1233,7 @@ impl L1Committer {
                 // Prepare blob
                 let fee_config = self
                     .rollup_store
-                    .get_fee_config_by_block(block_to_commit_number)
+                    .get_fee_config_by_block(potential_batch_block.hash())
                     .await?
                     .ok_or(CommitterError::FailedToGetInformationFromStorage(
                         "Failed to get fee config for re-execution".to_owned(),
@@ -1263,7 +1276,7 @@ impl L1Committer {
             batch_last_timestamp = Some(potential_batch_block.header.timestamp);
             metrics!(
                 blob_size = latest_blob_size;
-                batch_gas_used += potential_batch_block.header.gas_used;
+                batch_gas_used = gas_used_with_block;
             );
 
             l1_in_message_hashes.extend(
@@ -1302,7 +1315,7 @@ impl L1Committer {
 
             last_added_block_number += 1;
             last_added_block_hash = potential_batch_block_hash;
-            acc_gas_used += current_block_gas_used;
+            acc_gas_used = gas_used_with_block;
             acc_blocks.push((last_added_block_number, last_added_block_hash));
         } // end loop
 
@@ -2281,7 +2294,7 @@ pub async fn regenerate_state(
         // omitted-withdrawals body shape, which block validation now rejects.
         normalize_legacy_withdrawals(&block.header, &mut block.body);
 
-        let Some(fee_config) = rollup_store.get_fee_config_by_block(block_number).await? else {
+        let Some(fee_config) = rollup_store.get_fee_config_by_block(block.hash()).await? else {
             return Err(CommitterError::FailedToCreateCheckpoint(format!(
                 "Fee config for block {block_number} not found"
             )));
@@ -2550,6 +2563,7 @@ mod tests {
             )
             .await
             .unwrap()
+            .0
             .payload;
             assert_eq!(block.body.transactions.len(), 1);
             assert_ne!(
@@ -2561,7 +2575,7 @@ mod tests {
             let hash = block.hash();
             self.committer
                 .rollup_store
-                .store_fee_config_by_block(number, FeeConfig::default())
+                .store_fee_config_by_block(hash, FeeConfig::default())
                 .await
                 .unwrap();
             self.builder
@@ -3173,6 +3187,11 @@ mod tests {
                 self.store().add_block(block).await.unwrap();
                 self.store()
                     .add_receipts(head.hash(), receipts)
+                    .await
+                    .unwrap();
+                self.committer
+                    .rollup_store
+                    .store_fee_config_by_block(head.hash(), FeeConfig::default())
                     .await
                     .unwrap();
                 self.make_canonical(&head).await;

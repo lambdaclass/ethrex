@@ -32,7 +32,7 @@ To keep the system simple and avoid intricate inter-process communication, the S
 
 The **State Updater** is a new component tasked with maintaining and updating the Sequencer State. It interacts with the **Sequencer Registry** contract on L1 to determine the current lead Sequencer and adjusts the node’s state based on this information and local conditions. Its responsibilities include:
 
-- **Periodic Monitoring**: The State Updater runs at regular intervals, querying the `SequencerRegistry` contract to identify the current lead Sequencer.
+- **Periodic Monitoring**: The State Updater runs at regular intervals, querying the `SequencerRegistry` contract to identify the current lead Sequencer. If it can't read the contract for a while (30 seconds, or four intervals if that is longer), the node stops accepting blocks and batches from peers until it can, since the last lead Sequencer it knows of may have been replaced. Peers send each block and batch once per connection, so it then connects again to the ones whose blocks or batches it dropped.
 - **State Transitions**: It manages transitions between `Sequencing` and `Following` states based on these rules:
   - If the node is designated as the lead Sequencer, it enters the `Sequencing` state.
   - If the node is not the lead Sequencer, it enters the `Following` state.
