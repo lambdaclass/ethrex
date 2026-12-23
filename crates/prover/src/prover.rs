@@ -22,6 +22,8 @@ struct ProverData {
     id: u64,
     input: ProgramInput,
     format: ProofFormat,
+    /// Sent back along with the proof, see [`ProofData::InputResponse`].
+    seal_generation: u64,
 }
 
 /// The result of polling a proof coordinator for work.
@@ -131,7 +133,12 @@ where
             };
 
             let _ = self
-                .submit_proof(endpoint, prover_data.id, prover_output)
+                .submit_proof(
+                    endpoint,
+                    prover_data.id,
+                    prover_output,
+                    prover_data.seal_generation,
+                )
                 .await
                 .inspect_err(|e|
                 // TODO: Retry?
@@ -146,8 +153,13 @@ where
             .await
             .map_err(|e| format!("Failed to get Response: {e}"))?;
 
-        let (id, input, format) = match response {
-            ProofData::InputResponse { id, input, format } => (id, input, format),
+        let (id, input, format, seal_generation) = match response {
+            ProofData::InputResponse {
+                id,
+                input,
+                format,
+                seal_generation,
+            } => (id, input, format, seal_generation),
             ProofData::VersionMismatch => {
                 warn!(
                     "Version mismatch: the next payload to prove was built with a different code \
@@ -175,6 +187,7 @@ where
             id,
             input,
             format,
+            seal_generation,
         })))
     }
 
@@ -183,8 +196,9 @@ where
         endpoint: &Url,
         id: u64,
         prover_output: ProverOutput,
+        seal_generation: u64,
     ) -> Result<(), String> {
-        let submit: ProofData<I> = ProofData::proof_submit(id, prover_output);
+        let submit: ProofData<I> = ProofData::proof_submit(id, prover_output, seal_generation);
 
         let ProofData::ProofSubmitACK { id } = connect_to_prover_server_wr(endpoint, &submit)
             .await
@@ -296,4 +310,102 @@ async fn connect_to_prover_server_wr<I: Serialize + DeserializeOwned>(
 
     let response: Result<ProofData<I>, _> = serde_json::from_slice(&buffer);
     Ok(response?)
+}
+
+// The coordinator is the one of an L2.
+#[cfg(all(test, feature = "l2"))]
+#[allow(clippy::unwrap_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use crate::backend::BackendError;
+    use ethrex_common::types::prover::ProofBytes;
+    use serde::Deserialize;
+    use tokio::net::TcpListener;
+
+    #[derive(Serialize, Deserialize)]
+    struct Input {}
+
+    impl From<Input> for ProgramInput {
+        fn from(_: Input) -> Self {
+            Self::default()
+        }
+    }
+
+    /// Proves anything with an empty proof.
+    struct EmptyProofs;
+
+    impl ProverBackend for EmptyProofs {
+        type ProofOutput = ();
+        type SerializedInput = ();
+
+        fn prover_type(&self) -> ProverType {
+            ProverType::Exec
+        }
+
+        fn serialize_input(&self, _: &ProgramInput) -> Result<(), BackendError> {
+            Ok(())
+        }
+
+        fn execute(&self, _: ProgramInput) -> Result<(), BackendError> {
+            Ok(())
+        }
+
+        fn prove(&self, _: ProgramInput, _: ProofFormat) -> Result<(), BackendError> {
+            Ok(())
+        }
+
+        fn verify(&self, _: &()) -> Result<(), BackendError> {
+            Ok(())
+        }
+
+        fn to_proof_bytes(&self, _: (), _: ProofFormat) -> Result<ProverOutput, BackendError> {
+            Ok(ProverOutput::Proof(ProofBytes {
+                prover_type: self.prover_type(),
+                proof: Vec::new(),
+            }))
+        }
+    }
+
+    /// Reads the message of the next connection, and answers it with `response`.
+    async fn answer(listener: &TcpListener, response: ProofData<Input>) -> ProofData<Input> {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut message = Vec::new();
+        stream.read_to_end(&mut message).await.unwrap();
+        let response = serde_json::to_vec(&response).unwrap();
+        stream.write_all(&response).await.unwrap();
+        serde_json::from_slice(&message).unwrap()
+    }
+
+    /// Without it, the coordinator can't tell which of the batches with that number was proven.
+    #[tokio::test]
+    async fn the_generation_of_the_input_is_sent_back_with_the_proof() {
+        for timed in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let endpoint = format!("http://{}", listener.local_addr().unwrap());
+            let config = ProverPullConfig {
+                proof_coordinator_endpoints: vec![endpoint.parse().unwrap()],
+                proving_time_ms: 0,
+                timed,
+                commit_hash: String::new(),
+            };
+            let prover = Prover::<_, Input>::new(EmptyProofs, config);
+
+            let (_, submitted) = tokio::join!(prover.poll_endpoints(), async {
+                let work = ProofData::input_response(5, Input {}, ProofFormat::Groth16, 7);
+                answer(&listener, work).await;
+                let submitted = answer(&listener, ProofData::proof_submit_ack(5));
+                tokio::time::timeout(Duration::from_secs(60), submitted).await
+            });
+
+            let ProofData::ProofSubmit {
+                id,
+                seal_generation,
+                ..
+            } = submitted.unwrap()
+            else {
+                panic!("not a proof");
+            };
+            assert_eq!((id, seal_generation), (5, 7));
+        }
+    }
 }

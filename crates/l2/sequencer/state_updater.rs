@@ -2,7 +2,9 @@ use std::{sync::Arc, time::Duration};
 
 use ethrex_blockchain::Blockchain;
 use ethrex_common::{Address, U256, types::Block};
-use ethrex_l2_sdk::{calldata::encode_calldata, get_last_committed_batch};
+use ethrex_l2_sdk::{
+    calldata::encode_calldata, get_last_committed_batch, get_last_committed_batch_commitment,
+};
 use ethrex_rpc::{EthClient, clients::Overrides};
 use ethrex_storage::Store;
 use ethrex_storage_rollup::{RollupStoreError, StoreRollup};
@@ -174,6 +176,9 @@ impl StateUpdater {
             }
 
             if current_state != new_state {
+                if new_state == SequencerStatus::Sequencing {
+                    self.unseal_batches_without_last_block_hash().await?;
+                }
                 self.sequencer_state.new_status(new_state);
                 info!("The sequencer is now {new_state}");
             }
@@ -242,6 +247,41 @@ impl StateUpdater {
         // Update the state
         self.sequencer_state.new_status(new_status);
 
+        Ok(())
+    }
+
+    /// Removes the first uncommitted batch that was sealed without the hash of its last block, as
+    /// the ones from peers are, and the batches after it. The L2 blocks stay.
+    ///
+    /// The committer never submits a batch without that hash. Once it is removed, it seals the same
+    /// blocks again.
+    async fn unseal_batches_without_last_block_hash(&self) -> Result<(), StateUpdaterError> {
+        // `get_last_committed_batch` returns 0 if L1 has no contract at the address, which would
+        // remove batches that are committed. This one fails.
+        let last_committed_batch =
+            get_last_committed_batch_commitment(&self.eth_client, self.on_chain_proposer_address)
+                .await?
+                .number;
+        let last_sealed_batch = self
+            .rollup_store
+            .get_batch_number()
+            .await?
+            .unwrap_or_default();
+
+        for last_kept_batch in last_committed_batch..last_sealed_batch {
+            let batch = last_kept_batch + 1;
+            let last_block_hash = self.rollup_store.get_last_block_hash_by_batch(batch);
+            if last_block_hash.await?.is_none() {
+                self.rollup_store.revert_to_batch(last_kept_batch).await?;
+                info!(
+                    first_unsealed_batch = batch,
+                    last_unsealed_batch = last_sealed_batch,
+                    last_committed_batch,
+                    "Unsealed the uncommitted batches from the first one with no record of its last block hash, as the ones from peers. The L2 blocks are kept, and the committer will seal them again"
+                );
+                break;
+            }
+        }
         Ok(())
     }
 
@@ -338,5 +378,243 @@ fn determine_new_status(
             }
             SequencerStatus::Syncing
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use ethrex_common::{
+        H256,
+        types::{BlockBody, BlockHeader, Fork, batch::Batch},
+    };
+    use ethrex_rpc::types::block::RpcBlock;
+    use ethrex_storage::EngineType;
+    use serde_json::{Value as JsonValue, json};
+    use std::sync::Mutex;
+
+    /// What L1 answers to `lastCommittedBatch()`.
+    #[derive(Clone, Copy)]
+    enum CommittedOnL1 {
+        Batch(u64),
+        /// A call to an address without code succeeds, and returns nothing.
+        NoContract,
+        Unavailable,
+    }
+
+    /// The RPC of an L1 node, and of the L2 node that says which the last block is.
+    async fn rpc_node(l1: Arc<Mutex<CommittedOnL1>>, last_l2_block: u64) -> reqwest::Url {
+        let committed_batch_call = format!(
+            "0x{}",
+            hex::encode(encode_calldata("lastCommittedBatch()", &[]).unwrap())
+        );
+        let answer = move |body: String| async move {
+            let request: JsonValue = serde_json::from_str(&body).unwrap();
+            let words = |words: &[u64]| {
+                let words = words.iter().map(|word| format!("{word:064x}"));
+                json!(format!("0x{}", words.collect::<String>()))
+            };
+            let method = request.pointer("/method").unwrap().as_str().unwrap();
+            let result = match (method, *l1.lock().unwrap()) {
+                ("eth_blockNumber", _) => Ok(json!(format!("{last_l2_block:#x}"))),
+                (_, CommittedOnL1::Unavailable) => Err("unavailable"),
+                ("eth_getBlockByNumber", _) => {
+                    let header = BlockHeader::default();
+                    let hash = header.hash();
+                    Ok(json!(
+                        RpcBlock::build(header, BlockBody::empty(), hash, false).unwrap()
+                    ))
+                }
+                ("eth_call", CommittedOnL1::NoContract) => Ok(json!("0x")),
+                ("eth_call", CommittedOnL1::Batch(number)) => {
+                    let input = request.pointer("/params/0/input").unwrap();
+                    Ok(if *input == json!(committed_batch_call) {
+                        words(&[number])
+                    } else {
+                        // The commitment of the batch.
+                        words(&[0; 7])
+                    })
+                }
+                (method, _) => unreachable!("unexpected request: {method}"),
+            };
+            let id = request.get("id");
+            match result {
+                Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
+                Err(message) => {
+                    let error = json!({"code": -32000, "message": message});
+                    json!({"jsonrpc": "2.0", "id": id, "error": error})
+                }
+            }
+            .to_string()
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let router = axum::Router::new().route("/", axum::routing::post(answer));
+        tokio::spawn(async move { axum::serve(listener, router).await });
+        url.parse().unwrap()
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum SealedBy {
+        Peer,
+        Itself,
+    }
+    use SealedBy::{Itself, Peer};
+
+    /// A node that isn't based and follows another one, up to date with it. It has a batch of one
+    /// block for each item of `batches`.
+    async fn standby(batches: &[SealedBy], l1: Arc<Mutex<CommittedOnL1>>) -> StateUpdater {
+        let store = Store::new("", EngineType::InMemory).unwrap();
+        let rollup_store = StoreRollup::default();
+        rollup_store.init().await.unwrap();
+
+        let mut blocks = vec![Block::default()];
+        for (number, sealed_by) in (1..).zip(batches) {
+            let header = BlockHeader {
+                number,
+                parent_hash: blocks.last().unwrap().hash(),
+                state_root: H256::from_low_u64_be(number),
+                ..Default::default()
+            };
+            let batch = Batch {
+                number,
+                first_block: number,
+                last_block: number,
+                last_block_hash: (*sealed_by == Itself).then(|| header.hash()),
+                state_root: header.state_root,
+                ..Default::default()
+            };
+            match sealed_by {
+                Peer => {
+                    let sealed = rollup_store.seal_next_batch(batch, Default::default());
+                    assert!(sealed.await.unwrap());
+                }
+                Itself => rollup_store.seal_batch(batch).await.unwrap(),
+            }
+            blocks.push(Block::new(header, BlockBody::empty()));
+        }
+        let head = blocks.last().unwrap().header.clone();
+        let canonical = blocks
+            .iter()
+            .map(|block| (block.header.number, block.hash()));
+        let canonical = canonical.collect();
+        store.add_blocks(blocks).await.unwrap();
+        store
+            .forkchoice_update(canonical, head.number, head.hash(), None, None)
+            .await
+            .unwrap();
+
+        let rpc = Arc::new(EthClient::new(rpc_node(l1, head.number).await).unwrap());
+        StateUpdater {
+            on_chain_proposer_address: Address::repeat_byte(1),
+            sequencer_registry_address: Address::zero(),
+            sequencer_address: Address::zero(),
+            eth_client: rpc.clone(),
+            l2_client: Some(rpc),
+            store: store.clone(),
+            rollup_store,
+            check_interval_ms: 0,
+            sequencer_state: SequencerStatus::Following.into(),
+            blockchain: Arc::new(Blockchain::default_with_store(store)),
+            stop_at: None,
+            start_at: head.number,
+            based: false,
+        }
+    }
+
+    /// Everything stored for each batch, its generation and signature too.
+    async fn sealed_batches(updater: &StateUpdater) -> Vec<String> {
+        let mut batches = Vec::new();
+        let last_batch = updater.rollup_store.get_batch_number().await.unwrap();
+        for number in 0..=last_batch.unwrap() {
+            let batch = updater
+                .rollup_store
+                .get_batch_with_signature(number, Fork::Osaka);
+            batches.push(format!("{:?}", batch.await.unwrap().unwrap()));
+        }
+        batches
+    }
+
+    async fn canonical_blocks(updater: &StateUpdater) -> Vec<Block> {
+        let mut blocks = Vec::new();
+        for number in 0..=updater.store.get_latest_block_number().unwrap() {
+            let block = updater.store.get_block_by_number(number).await.unwrap();
+            blocks.push(block.unwrap());
+        }
+        blocks
+    }
+
+    /// The committer never submits a batch without the hash of its last block, so it would stop at
+    /// the first one from a peer.
+    #[tokio::test]
+    async fn standby_unseals_the_uncommitted_batches_from_peers_before_sequencing() {
+        for (batches, committed, kept) in [
+            // The committed one is from a peer too.
+            (vec![Peer, Itself, Peer, Peer], 1, 2),
+            (vec![Peer, Peer], 1, 1),
+            (vec![Peer, Peer], 0, 0),
+            // Nothing to unseal.
+            (vec![Peer, Itself, Itself], 1, 3),
+            (vec![Peer, Peer], 2, 2),
+            // L1 has batches that the node doesn't have yet.
+            (vec![Peer, Peer], 3, 2),
+        ] {
+            let l1 = Arc::new(Mutex::new(CommittedOnL1::Batch(committed)));
+            let mut updater = standby(&batches, l1).await;
+            let blocks = canonical_blocks(&updater).await;
+            assert_eq!(blocks.len(), batches.len() + 1);
+            let mut expected = sealed_batches(&updater).await;
+            assert_eq!(expected.len(), batches.len() + 1);
+            expected.truncate(kept + 1);
+
+            updater.update_state().await.unwrap();
+
+            assert_eq!(
+                updater.sequencer_state.status(),
+                SequencerStatus::Sequencing
+            );
+            assert_eq!(sealed_batches(&updater).await, expected);
+            assert_eq!(canonical_blocks(&updater).await, blocks);
+        }
+    }
+
+    #[tokio::test]
+    async fn standby_does_not_sequence_until_l1_says_which_batches_are_committed() {
+        let l1 = Arc::new(Mutex::new(CommittedOnL1::Unavailable));
+        let mut updater = standby(&[Peer, Peer], l1.clone()).await;
+        let mut sealed = sealed_batches(&updater).await;
+
+        for failure in [CommittedOnL1::Unavailable, CommittedOnL1::NoContract] {
+            *l1.lock().unwrap() = failure;
+            updater.update_state().await.unwrap_err();
+            assert_eq!(updater.sequencer_state.status(), SequencerStatus::Following);
+            assert_eq!(sealed_batches(&updater).await, sealed);
+        }
+
+        *l1.lock().unwrap() = CommittedOnL1::Batch(1);
+        updater.update_state().await.unwrap();
+        assert_eq!(
+            updater.sequencer_state.status(),
+            SequencerStatus::Sequencing
+        );
+        // The genesis one and the committed one.
+        sealed.truncate(2);
+        assert_eq!(sealed_batches(&updater).await, sealed);
+    }
+
+    /// It goes on following until its first block is reached, and keeps what peers send.
+    #[tokio::test]
+    async fn standby_keeps_the_batches_from_peers_while_it_follows() {
+        let l1 = Arc::new(Mutex::new(CommittedOnL1::Batch(0)));
+        let mut updater = standby(&[Peer, Peer], l1).await;
+        updater.start_at += 1;
+        updater.sequencer_state.new_status(SequencerStatus::Syncing);
+        let sealed = sealed_batches(&updater).await;
+
+        updater.update_state().await.unwrap();
+
+        assert_eq!(updater.sequencer_state.status(), SequencerStatus::Following);
+        assert_eq!(sealed_batches(&updater).await, sealed);
     }
 }

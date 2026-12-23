@@ -9,6 +9,10 @@ pub struct Batch {
     pub number: u64,
     pub first_block: u64,
     pub last_block: u64,
+    /// Hash of the batch's last block, which tells its blocks apart from others with the same
+    /// numbers. `None` if it isn't known: peers don't send it, and older versions didn't store it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_block_hash: Option<H256>,
     pub state_root: H256,
     pub l1_in_messages_rolling_hash: H256,
     pub l2_in_message_rolling_hashes: Vec<(u64, H256)>,

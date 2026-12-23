@@ -37,6 +37,7 @@ jobs:
             run_tests:
               - "crates/l2/**"
               - "test/tests/l2/**"
+              - "cmd/ethrex/tests/l2_revert_batch.rs"
               - "fixtures/keys/**"
               - "fixtures/genesis/l1.json"
               - "fixtures/genesis/l2.json"
@@ -131,6 +132,15 @@ jobs:
 
       - name: Install solc
         uses: $/.github/actions/install-solc
+
+      - name: Run ethrex-l2 unit tests
+        run: |
+          cargo test -p ethrex-l2 --lib
+          cargo test -p ethrex-l2 --lib --features rocksdb
+          cargo test -p ethrex-storage-rollup --lib
+
+      - name: Run L2 command tests
+        run: cargo test -p ethrex --features l2,l2-sql --test l2_revert_batch
 
       - name: Run native rollup unit tests
         run: |

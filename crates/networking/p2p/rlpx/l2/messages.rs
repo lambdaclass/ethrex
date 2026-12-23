@@ -159,6 +159,8 @@ impl RLPxMessage for BatchSealed {
             number: batch_number,
             first_block,
             last_block,
+            // The message doesn't have it, and our own block at that height can be another one.
+            last_block_hash: None,
             state_root,
             l1_in_messages_rolling_hash,
             l2_in_message_rolling_hashes,

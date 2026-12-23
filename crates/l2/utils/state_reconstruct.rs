@@ -5,7 +5,7 @@ use ethrex_common::types::BlobsBundle;
 use ethrex_common::types::balance_diff::BalanceDiff;
 use ethrex_common::{
     U256,
-    types::{Block, BlockNumber, PrivilegedL2Transaction, batch::Batch},
+    types::{Block, PrivilegedL2Transaction, batch::Batch},
 };
 
 use ethrex_l2_common::messages::{L2Message, get_balance_diffs, get_block_l2_out_messages};
@@ -21,6 +21,7 @@ use std::collections::BTreeMap;
 
 use crate::utils::error::UtilsError;
 
+/// Makes the batch with the given blocks, which must have been executed on `store`.
 pub async fn get_batch(
     store: &Store,
     batch: &[Block],
@@ -92,6 +93,7 @@ pub async fn get_batch(
             .map_err(|_| UtilsError::RetrievalError("batch_number overflows u64".to_owned()))?,
         first_block: first_block.header.number,
         last_block: last_block.header.number,
+        last_block_hash: Some(last_block.hash()),
         state_root: new_state_root,
         l1_in_messages_rolling_hash,
         l2_in_message_rolling_hashes,
@@ -114,7 +116,7 @@ async fn get_batch_message_hashes_and_balance_diffs(
 
     for block in batch {
         let (l1_block_messages, l2_block_messages) =
-            extract_block_messages(store, block.header.number, chain_id).await?;
+            extract_block_messages(store, block, chain_id).await?;
 
         for l1_msg in l1_block_messages.iter() {
             l1_message_hashes.push(get_l1_message_hash(l1_msg));
@@ -130,34 +132,118 @@ async fn get_batch_message_hashes_and_balance_diffs(
     Ok((l1_message_hashes, balance_diffs))
 }
 
+/// Reads the receipts by the block's hash: another block can become the one at its height at any
+/// time.
 async fn extract_block_messages(
     store: &Store,
-    block_number: BlockNumber,
+    block: &Block,
     chain_id: u64,
 ) -> Result<(Vec<L1Message>, Vec<L2Message>), UtilsError> {
-    let Some(block_body) = store.get_block_body(block_number).await? else {
-        return Err(UtilsError::InconsistentStorage(format!(
-            "Block {block_number} is supposed to be in store at this point"
-        )));
-    };
-
-    let mut receipts = vec![];
-    for index in 0..block_body.transactions.len() {
-        let receipt = store
-            .get_receipt(
-                block_number,
-                index.try_into().map_err(|_| {
-                    UtilsError::ConversionError("Failed to convert index to u64".to_owned())
-                })?,
-            )
-            .await?
-            .ok_or(UtilsError::RetrievalError(
-                "Transactions in a block should have a receipt".to_owned(),
-            ))?;
-        receipts.push(receipt);
+    let receipts = store.get_receipts_for_block(&block.hash()).await?;
+    if receipts.len() != block.body.transactions.len() {
+        return Err(UtilsError::RetrievalError(
+            "Transactions in a block should have a receipt".to_owned(),
+        ));
     }
     Ok((
         get_block_l1_messages(&receipts),
         get_block_l2_out_messages(&receipts, chain_id),
     ))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use bytes::Bytes;
+    use ethrex_common::types::{
+        BlockBody, BlockHeader, EIP1559Transaction, Genesis, Log, Receipt, Transaction, TxType,
+    };
+    use ethrex_l2_common::messages::{L1MESSAGE_EVENT_SELECTOR, MESSENGER_ADDRESS};
+    use ethrex_storage::EngineType;
+
+    /// The receipt of a transaction that sends a message to L1, and the message's hash.
+    fn message_receipt(id: u8) -> (Receipt, H256) {
+        let log = Log {
+            address: MESSENGER_ADDRESS,
+            topics: vec![
+                *L1MESSAGE_EVENT_SELECTOR,
+                H256::zero(),
+                H256::repeat_byte(id),
+                H256::from_low_u64_be(id.into()),
+            ],
+            data: Bytes::new(),
+        };
+        let receipt = Receipt::new(TxType::EIP1559, true, 21_000, vec![log]);
+        let messages = get_block_l1_messages(std::slice::from_ref(&receipt));
+        (receipt, get_l1_message_hash(messages.first().unwrap()))
+    }
+
+    /// Another block can become the canonical one at any time, with other transactions or with
+    /// other receipts for as many of them.
+    #[tokio::test]
+    async fn a_batch_has_the_transactions_and_messages_of_its_own_blocks() {
+        let mut store = Store::new("", EngineType::InMemory).unwrap();
+        store.add_initial_state(Genesis::default()).await.unwrap();
+        let state_root = store.get_block_header(0).unwrap().unwrap().state_root;
+        let block = |extra_data, transactions| Block {
+            header: BlockHeader {
+                number: 1,
+                state_root,
+                extra_data: Bytes::from_static(extra_data),
+                ..Default::default()
+            },
+            body: BlockBody {
+                transactions: vec![
+                    Transaction::EIP1559Transaction(EIP1559Transaction::default());
+                    transactions
+                ],
+                ..BlockBody::empty()
+            },
+        };
+        let make_canonical = async |hash| {
+            store
+                .forkchoice_update(vec![(1, hash)], 1, hash, None, None)
+                .await
+                .unwrap();
+        };
+        let [first, second, third] = [1, 2, 3].map(message_receipt);
+        let batch_of = async |block: &Block| {
+            let blocks = std::slice::from_ref(block);
+            let blobs_bundle = BlobsBundle::default();
+            get_batch(&store, blocks, U256::one(), None, blobs_bundle, 1).await
+        };
+        let fetched = block(b"fetched", 2);
+        store.add_block(fetched.clone()).await.unwrap();
+        make_canonical(fetched.hash()).await;
+
+        // Without its receipts, there is no batch.
+        assert!(matches!(
+            batch_of(&fetched).await,
+            Err(UtilsError::RetrievalError(_))
+        ));
+        store
+            .add_receipts(fetched.hash(), vec![first.0, second.0])
+            .await
+            .unwrap();
+
+        for (extra_data, other_receipts) in [
+            (b"other".as_slice(), vec![third.0; 2]),
+            (b"empty".as_slice(), vec![]),
+        ] {
+            let other = block(extra_data, other_receipts.len());
+            store.add_block(other.clone()).await.unwrap();
+            store
+                .add_receipts(other.hash(), other_receipts)
+                .await
+                .unwrap();
+            make_canonical(other.hash()).await;
+
+            let batch = batch_of(&fetched).await.unwrap();
+
+            assert_eq!(batch.last_block_hash, Some(fetched.hash()));
+            assert_eq!(batch.non_privileged_transactions, 2);
+            assert_eq!(batch.l1_out_message_hashes, [first.1, second.1]);
+        }
+    }
 }

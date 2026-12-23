@@ -22,7 +22,7 @@ use ethrex_l2_sdk::{
     send_tx_bump_gas_exponential_backoff,
 };
 use ethrex_rpc::clients::Overrides;
-use ethrex_rpc::clients::eth::EthClient;
+use ethrex_rpc::clients::eth::{EthClient, errors::EthClientError};
 use ethrex_storage::Store;
 use ethrex_storage_rollup::{RollupStoreError, StoreRollup};
 use spawned_concurrency::{
@@ -239,33 +239,19 @@ impl NativeL1Advancer {
         .await
         .map_err(NativeL1AdvancerError::EthClient)?;
 
-        let tx_hash = send_tx_bump_gas_exponential_backoff(&self.eth_client, tx, &self.signer)
+        // A reverted advance() (bad witness, root/chain_id mismatch, "Not enough L1 messages",
+        // …) is included as well. It must not be reported as a success: the caller would log
+        // "advanced block N" while the chain stayed put.
+        send_tx_bump_gas_exponential_backoff(&self.eth_client, tx, &self.signer)
             .await
-            .map_err(NativeL1AdvancerError::EthClient)?;
-
-        // `send_tx_bump_gas_exponential_backoff` returns as soon as a receipt EXISTS; it
-        // never inspects `receipt.status`. A reverted advance() (bad witness, root/chain_id
-        // mismatch, "Not enough L1 messages", …) has a valid receipt with status=false, so
-        // without this check it would be reported as success — the caller would log
-        // "advanced block N" while the chain stayed put and re-execute + resubmit the same
-        // doomed tx every interval (silent L1 gas drain). Surface it as an error instead.
-        let receipt = self
-            .eth_client
-            .get_transaction_receipt(tx_hash)
-            .await
-            .map_err(NativeL1AdvancerError::EthClient)?
-            .ok_or_else(|| {
-                NativeL1AdvancerError::RevertedAdvance(format!(
-                    "advance() tx {tx_hash:#x} has no receipt"
-                ))
-            })?;
-        if !receipt.receipt.status {
-            return Err(NativeL1AdvancerError::RevertedAdvance(format!(
-                "advance() tx {tx_hash:#x} reverted on L1"
-            )));
-        }
-
-        Ok(tx_hash)
+            .map_err(|e| match e {
+                EthClientError::TransactionReverted(tx_hash) => {
+                    NativeL1AdvancerError::RevertedAdvance(format!(
+                        "advance() tx {tx_hash:#x} reverted on L1"
+                    ))
+                }
+                e => NativeL1AdvancerError::EthClient(e),
+            })
     }
 }
 

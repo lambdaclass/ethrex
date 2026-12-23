@@ -5,7 +5,7 @@ use crate::{
     mempool::MempoolContent,
     types::{
         block::RpcBlock,
-        block_identifier::BlockIdentifier,
+        block_identifier::{BlockIdentifier, BlockIdentifierOrHash},
         receipt::{RpcLog, RpcReceipt},
         transaction::RpcTransaction,
     },
@@ -53,7 +53,7 @@ pub struct Overrides {
     pub access_list: Vec<(Address, Vec<H256>)>,
     pub fee_token: Option<Address>,
     pub gas_price_per_blob: Option<U256>,
-    pub block: Option<BlockIdentifier>,
+    pub block: Option<BlockIdentifierOrHash>,
     pub blobs_bundle: Option<BlobsBundle>,
     pub authorization_list: Option<Vec<AuthorizationTupleEntry>>,
     pub wrapper_version: Option<u8>,

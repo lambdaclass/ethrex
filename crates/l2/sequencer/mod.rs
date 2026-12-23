@@ -28,6 +28,7 @@ use utils::get_needed_proof_types;
 
 mod admin_server;
 pub mod block_producer;
+mod checkpoint_generations;
 pub mod l1_committer;
 pub mod l1_proof_sender;
 pub mod l1_proof_verifier;
