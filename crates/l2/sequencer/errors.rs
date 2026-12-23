@@ -296,6 +296,8 @@ pub enum CommitterError {
     MissingBlob(u64),
     #[error("Failed to create checkpoint: {0}")]
     FailedToCreateCheckpoint(String),
+    #[error("Invalid batch: {0}")]
+    InvalidBatch(String),
     #[error("Failed to process blobs: {0}")]
     ChainError(#[from] ChainError),
     #[error("Failed due to invalid fork choice: {0}")]

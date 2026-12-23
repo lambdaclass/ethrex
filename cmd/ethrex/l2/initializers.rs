@@ -844,6 +844,34 @@ mod tests {
         PeerHandler::new(peer_table, RLPxInitiator::spawn(context))
     }
 
+    /// A database can have lost a part of batch 0. The node reports it and stops as with any other
+    /// error.
+    #[cfg(feature = "l2-sql")]
+    #[tokio::test]
+    async fn a_rollup_store_without_a_complete_first_batch_is_an_error() {
+        use ethrex_storage_rollup::{RollupStoreError, SQLStore};
+
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let path = dir.path().join("rollup_store");
+        let rollup_store = init_rollup_store(&path).await.expect("a new store");
+        assert!(rollup_store.contains_batch(&0).await.expect("batch"));
+        SQLStore::new(&path)
+            .expect("database")
+            .query("DELETE FROM privileged_transactions WHERE batch = 0", ())
+            .await
+            .expect("delete");
+
+        let error = init_rollup_store(&path).await.expect_err("incomplete");
+
+        assert!(
+            matches!(
+                error.downcast_ref(),
+                Some(RollupStoreError::MissingGenesisBatch)
+            ),
+            "{error:?}"
+        );
+    }
+
     /// A native rollup can keep its rollup store in memory only if its chain is in memory too.
     #[test]
     fn rollup_store_of_a_native_rollup_lasts_as_long_as_its_chain() {

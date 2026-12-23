@@ -75,10 +75,13 @@ impl StorageBackend for InMemoryBackend {
         Ok(Box::new(InMemoryLocked { table }))
     }
 
-    fn create_checkpoint(&self, _path: &Path) -> Result<(), StoreError> {
-        // Checkpoints are not supported for the InMemory DB
-        // Silently ignoring the request to create a checkpoint is harmless
-        Ok(())
+    fn create_checkpoint(&self, path: &Path) -> Result<(), StoreError> {
+        // Nothing here is ever written to disk. Whoever opens the checkpoint would find an
+        // empty database and start again from genesis, so don't report success.
+        Err(StoreError::Custom(format!(
+            "can't create a checkpoint at {}: in-memory databases don't support them",
+            path.display()
+        )))
     }
 }
 
@@ -581,6 +584,18 @@ mod tests {
         for (table, rows) in before.iter().filter(|(table, _)| **table != RECEIPTS_V2) {
             assert!(Arc::ptr_eq(rows, &after[table]), "{table} was copied");
         }
+    }
+
+    /// An in-memory database can't be reopened from a path, so checkpointing one fails and
+    /// leaves nothing at the path that could be taken for a checkpoint.
+    #[test]
+    fn creating_a_checkpoint_fails_and_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("checkpoint");
+        let store = crate::Store::new("", crate::EngineType::InMemory).unwrap();
+
+        assert!(store.create_checkpoint(&path).is_err());
+        assert!(!path.exists());
     }
 
     /// A batch is applied at commit and all at once, as a RocksDB `WriteBatch` is: a

@@ -20,7 +20,7 @@ use ethrex_l2_rpc::{
 };
 use ethrex_rlp::encode::RLPEncode;
 use ethrex_rpc::clients::eth::{EthClient, Overrides, errors::EthClientError};
-use ethrex_rpc::types::block_identifier::{BlockIdentifier, BlockTag};
+use ethrex_rpc::types::block_identifier::{BlockIdentifier, BlockIdentifierOrHash, BlockTag};
 use ethrex_rpc::types::receipt::RpcReceipt;
 use secp256k1::SecretKey;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -865,6 +865,9 @@ pub async fn send_generic_transaction(
     client.send_raw_transaction(encoded_tx.as_slice()).await
 }
 
+/// Sends a transaction and waits for it to be included, raising its fees if it takes long.
+///
+/// Fails with [`EthClientError::TransactionReverted`] if it was included but reverted.
 pub async fn send_tx_bump_gas_exponential_backoff(
     client: &EthClient,
     mut tx: GenericTransaction,
@@ -953,12 +956,12 @@ pub async fn send_tx_bump_gas_exponential_backoff(
                 // we were resending. Report success in that case rather than an
                 // error for a transaction that is on chain.
                 if let Some(hash) = last_accepted_hash
-                    && let Ok(Some(_)) = client.get_transaction_receipt(hash).await
+                    && let Ok(Some(receipt)) = client.get_transaction_receipt(hash).await
                 {
                     warn!(
                         "Transaction {hash:#x} was already included; the last send failed because its nonce {tx_nonce} is now below the account nonce {account_nonce}"
                     );
-                    return Ok(hash);
+                    return hash_if_succeeded(hash, &receipt);
                 }
                 warn!(
                     "Transaction nonce {tx_nonce} is below the account nonce {account_nonce}; giving up instead of retrying"
@@ -980,8 +983,6 @@ pub async fn send_tx_bump_gas_exponential_backoff(
             );
         }
 
-        let mut receipt = client.get_transaction_receipt(tx_hash).await?;
-
         let mut attempt = 1;
 
         #[allow(clippy::as_conversions)]
@@ -989,7 +990,11 @@ pub async fn send_tx_bump_gas_exponential_backoff(
             .backoff_factor
             .pow(number_of_retries as u32)
             .clamp(client.min_retry_delay, client.max_retry_delay);
-        while receipt.is_none() {
+        let receipt = loop {
+            if let Some(receipt) = client.get_transaction_receipt(tx_hash).await? {
+                break receipt;
+            }
+
             if attempt >= (attempts_to_wait_in_seconds / WAIT_TIME_FOR_RECEIPT_SECONDS) {
                 // We waited long enough for the receipt but did not find it, bump gas
                 // and go to the next one.
@@ -1005,14 +1010,20 @@ pub async fn send_tx_bump_gas_exponential_backoff(
                 WAIT_TIME_FOR_RECEIPT_SECONDS,
             ))
             .await;
+        };
 
-            receipt = client.get_transaction_receipt(tx_hash).await?;
-        }
-
-        return Ok(tx_hash);
+        return hash_if_succeeded(tx_hash, &receipt);
     }
 
     Err(EthClientError::TimeoutError)
+}
+
+/// A transaction that reverts is included too, and has a receipt that says so.
+fn hash_if_succeeded(tx_hash: H256, receipt: &RpcReceipt) -> Result<H256, EthClientError> {
+    if !receipt.receipt.status {
+        return Err(EthClientError::TransactionReverted(tx_hash));
+    }
+    Ok(tx_hash)
 }
 
 /// Raises every fee dimension of `tx` so that a resend can replace whatever is
@@ -1246,6 +1257,54 @@ pub async fn get_last_committed_batch(
     _call_u64_variable(client, b"lastCommittedBatch()", on_chain_proposer_address).await
 }
 
+/// The last batch committed on L1, as the OnChainProposer has it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LastCommittedBatch {
+    pub number: u64,
+    pub state_root: H256,
+    /// Hash of the batch's last block. The contract has zero for batch 0, the genesis state.
+    pub last_block_hash: H256,
+}
+
+/// Gets the last committed batch along with what was committed for it.
+///
+/// Both are read at the same L1 block: batches can be reverted, and committed again with
+/// other blocks, in between two reads of the latest one. The block is given by its hash, because
+/// the one with its number can change too, or be another one on another node.
+pub async fn get_last_committed_batch_commitment(
+    client: &EthClient,
+    on_chain_proposer_address: Address,
+) -> Result<LastCommittedBatch, EthClientError> {
+    let latest_block = client
+        .get_block_by_number(BlockIdentifier::Tag(BlockTag::Latest), false)
+        .await?;
+    let block = BlockIdentifierOrHash::Hash(latest_block.hash);
+
+    let number = client
+        .call(
+            on_chain_proposer_address,
+            encode_calldata("lastCommittedBatch()", &[])?.into(),
+            Overrides {
+                block: Some(block.clone()),
+                ..Default::default()
+            },
+        )
+        .await?;
+    let number = U256::from_str_radix(number.trim_start_matches("0x"), 16)?
+        .try_into()
+        .map_err(|_| {
+            EthClientError::Custom(format!("Last committed batch {number} is not a u64"))
+        })?;
+
+    let commitment =
+        call_batch_commitments(client, on_chain_proposer_address, number, Some(block)).await?;
+    Ok(LastCommittedBatch {
+        number,
+        state_root: H256(batch_commitment_field(&commitment, 0)?),
+        last_block_hash: H256(batch_commitment_field(&commitment, 4)?),
+    })
+}
+
 pub async fn get_native_rollup_block_number(
     client: &EthClient,
     contract_address: Address,
@@ -1349,40 +1408,57 @@ pub async fn get_batch_commit_hash(
     on_chain_proposer_address: Address,
     batch_number: u64,
 ) -> Result<[u8; 32], EthClientError> {
-    // batchCommitments(uint256) returns the BatchCommitmentInfo struct
-    // The auto-generated getter returns: (newStateRoot, blobKZGVersionedHash,
-    // processedPrivilegedTransactionsRollingHash, withdrawalsLogsMerkleRoot, lastBlockHash,
-    // nonPrivilegedTransactions, commitHash) - arrays are not included
+    let commitment =
+        call_batch_commitments(client, on_chain_proposer_address, batch_number, None).await?;
+    batch_commitment_field(&commitment, 6)
+}
+
+/// Calls the getter of the batchCommitments mapping, at the latest L1 block if none is given.
+///
+/// It returns the fields of the BatchCommitmentInfo struct that aren't arrays: (newStateRoot,
+/// blobKZGVersionedHash, processedPrivilegedTransactionsRollingHash, withdrawalsLogsMerkleRoot,
+/// lastBlockHash, nonPrivilegedTransactions, commitHash).
+async fn call_batch_commitments(
+    client: &EthClient,
+    on_chain_proposer_address: Address,
+    batch_number: u64,
+    block: Option<BlockIdentifierOrHash>,
+) -> Result<String, EthClientError> {
     let values = vec![Value::Uint(U256::from(batch_number))];
     let calldata = encode_calldata("batchCommitments(uint256)", &values)?;
 
-    let response = client
+    client
         .call(
             on_chain_proposer_address,
             calldata.into(),
-            Default::default(),
+            Overrides {
+                block,
+                ..Default::default()
+            },
         )
-        .await?;
+        .await
+}
 
-    // The response contains multiple 32-byte values. commitHash is at index 6 (7th value).
-    // Each value is 32 bytes (64 hex chars), so commitHash starts at offset 6*64 = 384
-    let hex = response.strip_prefix("0x").ok_or(EthClientError::Custom(
-        "Couldn't strip '0x' prefix from response".to_owned(),
-    ))?;
+/// Decodes the field at the given index, 32 bytes long as all of them, from what
+/// [`call_batch_commitments`] returns.
+fn batch_commitment_field(commitment: &str, index: usize) -> Result<[u8; 32], EthClientError> {
+    const FIELD_HEX_LEN: usize = 64;
 
-    // commitHash is the 7th field (index 6), at offset 6*64 = 384, length 64
-    let commit_hash_hex = hex.get(384..448).ok_or(EthClientError::Custom(
-        "Response too short to contain commitHash".to_owned(),
-    ))?;
-
-    let bytes = hex::decode(commit_hash_hex)
-        .map_err(|e| EthClientError::Custom(format!("Failed to decode commit hash hex: {e}")))?;
-
-    let arr: [u8; 32] = bytes.try_into().map_err(|_| {
-        EthClientError::Custom("Failed to convert commit hash bytes to [u8; 32]".to_owned())
+    let field = commitment
+        .strip_prefix("0x")
+        .and_then(|fields| fields.get(index * FIELD_HEX_LEN..(index + 1) * FIELD_HEX_LEN))
+        .ok_or_else(|| {
+            EthClientError::Custom(format!(
+                "Batch commitment without field {index}: {commitment}"
+            ))
+        })?;
+    let mut bytes = [0; 32];
+    hex::decode_to_slice(field, &mut bytes).map_err(|e| {
+        EthClientError::Custom(format!(
+            "Failed to decode batch commitment field {index}: {e}"
+        ))
     })?;
-
-    Ok(arr)
+    Ok(bytes)
 }
 
 /// Gets the verification key from the verificationKeys(commitHash, verifierId) mapping.
@@ -1514,7 +1590,7 @@ async fn _generic_call_at(
             contract_address,
             selector.into(),
             Overrides {
-                block: Some(block),
+                block: Some(BlockIdentifierOrHash::Identifier(block)),
                 ..Default::default()
             },
         )

@@ -10,7 +10,8 @@ use ethrex_l2_common::prover::{ProofData, ProverInputData, ProverOutput, ProverT
 const SERVER_URL: &str = "172.17.0.1:3900";
 const SERVER_URL_DEV: &str = "localhost:3900";
 
-pub async fn get_batch(commit_hash: String) -> Result<(u64, ProgramInput), String> {
+/// Returns the number of the next batch to prove, its seal generation, and its input.
+pub async fn get_batch(commit_hash: String) -> Result<(u64, u64, ProgramInput), String> {
     let batch = connect_to_prover_server_wr(&ProofData::<ProverInputData>::input_request(
         commit_hash.clone(),
         ProverType::TDX,
@@ -21,6 +22,7 @@ pub async fn get_batch(commit_hash: String) -> Result<(u64, ProgramInput), Strin
         ProofData::InputResponse {
             id: batch_number,
             input,
+            seal_generation,
             ..
         } => match (batch_number, input) {
             (Some(batch_number), Some(input)) => {
@@ -38,7 +40,7 @@ pub async fn get_batch(commit_hash: String) -> Result<(u64, ProgramInput), Strin
                     blocks: input.blocks,
                     execution_witness: input.execution_witness,
                 };
-                Ok((batch_number, input))
+                Ok((batch_number, seal_generation, input))
             }
             _ => Err("No blocks to prove.".to_owned()),
         },
@@ -50,8 +52,12 @@ pub async fn get_batch(commit_hash: String) -> Result<(u64, ProgramInput), Strin
     }
 }
 
-pub async fn submit_proof(batch_number: u64, proof_bytes: ProverOutput) -> Result<u64, String> {
-    let submit = ProofData::proof_submit(batch_number, proof_bytes);
+pub async fn submit_proof(
+    batch_number: u64,
+    seal_generation: u64,
+    proof_bytes: ProverOutput,
+) -> Result<u64, String> {
+    let submit = ProofData::proof_submit(batch_number, proof_bytes, seal_generation);
 
     let submit_ack = connect_to_prover_server_wr(&submit)
         .await

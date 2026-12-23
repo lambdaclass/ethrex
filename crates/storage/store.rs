@@ -5921,31 +5921,68 @@ impl Store {
             return Ok(());
         };
 
-        let backend = self.backend.clone();
-        let canonical = self.canonical.clone();
-        let recent_headers = self.recent_headers.clone();
-        let recent_body_hashes = self.recent_body_hashes.clone();
-        tokio::task::spawn_blocking(move || {
-            let hash_key = hash.encode_to_vec();
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || store.remove_stored_block(block_number, hash))
+            .await
+            .map_err(|e| StoreError::Custom(format!("Task panicked: {}", e)))?
+    }
 
-            let mut txn = backend.begin_write()?;
-            txn.delete(
-                CANONICAL_BLOCK_HASHES,
-                block_number.to_le_bytes().as_slice(),
-            )?;
-            txn.delete(BODIES, &hash_key)?;
-            txn.delete(HEADERS, &hash_key)?;
-            txn.delete(BLOCK_NUMBERS, &hash_key)?;
-            let committed = txn.commit();
-            // Forgotten whether or not the write committed, and the head committed last is
-            // no longer known to be the table's.
-            canonical.invalidate([block_number]);
-            recent_headers.remove(block_number, &hash);
-            recent_body_hashes.remove(hash);
-            committed
+    /// Remove every stored block above `last_kept_block`, the highest ones first.
+    ///
+    /// The canonical chain can't tell which ones they are: a fork choice update to a lower head
+    /// forgets the blocks above it. They are found by the numbers stored for their hashes, so
+    /// the ones that aren't canonical are removed too, and so are the ones that an interrupted
+    /// call left.
+    pub async fn remove_blocks_after(
+        &self,
+        last_kept_block: BlockNumber,
+    ) -> Result<(), StoreError> {
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut blocks = Vec::new();
+            for entry in store
+                .backend
+                .begin_read()?
+                .prefix_iterator(BLOCK_NUMBERS, &[])?
+            {
+                let (hash_key, number) = entry?;
+                let number = decode_block_number(number.into_vec())?;
+                if number > last_kept_block {
+                    blocks.push((number, BlockHash::decode(&hash_key)?));
+                }
+            }
+            blocks.sort_unstable_by(|(a, _), (b, _)| b.cmp(a));
+            for (number, hash) in blocks {
+                store.remove_stored_block(number, hash)?;
+            }
+            Ok(())
         })
         .await
         .map_err(|e| StoreError::Custom(format!("Task panicked: {}", e)))?
+    }
+
+    fn remove_stored_block(
+        &self,
+        block_number: BlockNumber,
+        hash: BlockHash,
+    ) -> Result<(), StoreError> {
+        let hash_key = hash.encode_to_vec();
+
+        let mut txn = self.backend.begin_write()?;
+        txn.delete(
+            CANONICAL_BLOCK_HASHES,
+            block_number.to_le_bytes().as_slice(),
+        )?;
+        txn.delete(BODIES, &hash_key)?;
+        txn.delete(HEADERS, &hash_key)?;
+        txn.delete(BLOCK_NUMBERS, &hash_key)?;
+        let committed = txn.commit();
+        // Forgotten whether or not the write committed, and the head committed last is
+        // no longer known to be the table's.
+        self.canonical.invalidate([block_number]);
+        self.recent_headers.remove(block_number, &hash);
+        self.recent_body_hashes.remove(hash);
+        committed
     }
 
     /// Obtain canonical block bodies in from..=to
@@ -40167,6 +40204,89 @@ mod canonical_cache_tests {
         assert_eq!(store.get_canonical_block_hash_sync(2).unwrap(), None);
         assert!(store.recent_headers.get(2, &hash).is_none());
         assert_eq!(store.get_block_header_by_hash(hash).unwrap(), None);
+    }
+
+    /// Removing the blocks above one SHALL remove them all, also the ones that the fork choice
+    /// forgot. If it fails, the ones left SHALL be the lowest ones, and doing it again SHALL
+    /// remove them.
+    #[tokio::test]
+    async fn removing_the_blocks_after_one_goes_on_where_it_stopped() {
+        use crate::api::StorageLockedView;
+
+        #[derive(Debug)]
+        struct FailingBackend {
+            inner: InMemoryBackend,
+            writes_left: Arc<AtomicUsize>,
+        }
+
+        impl StorageBackend for FailingBackend {
+            fn clear_table(&self, table: &'static str) -> Result<(), StoreError> {
+                self.inner.clear_table(table)
+            }
+            fn begin_read(&self) -> Result<Arc<dyn StorageReadView>, StoreError> {
+                self.inner.begin_read()
+            }
+            fn begin_write(&self) -> Result<Box<dyn StorageWriteBatch + 'static>, StoreError> {
+                self.writes_left
+                    .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                        left.checked_sub(1)
+                    })
+                    .map_err(|_| StoreError::Custom("no writes left".to_string()))?;
+                self.inner.begin_write()
+            }
+            fn begin_locked(
+                &self,
+                table_name: &'static str,
+            ) -> Result<Box<dyn StorageLockedView + 'static>, StoreError> {
+                self.inner.begin_locked(table_name)
+            }
+            fn create_checkpoint(&self, path: &Path) -> Result<(), StoreError> {
+                self.inner.create_checkpoint(path)
+            }
+        }
+
+        let writes_left = Arc::new(AtomicUsize::new(usize::MAX));
+        let backend = Arc::new(FailingBackend {
+            inner: InMemoryBackend::open().unwrap(),
+            writes_left: writes_left.clone(),
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::from_backend_for_test(backend, dir.path()).unwrap();
+        let headers = chain(H256::zero(), 1, 7, 0xa);
+        let side = chain(headers[2].hash(), 4, 5, 0xb);
+        for headers in [&headers, &side] {
+            store.add_block_headers(headers.clone()).await.unwrap();
+        }
+        for (canonical, head) in [(numbered(&headers), &headers[6]), (vec![], &headers[2])] {
+            store
+                .forkchoice_update(canonical, head.number, head.hash(), None, None)
+                .await
+                .unwrap();
+        }
+        let stored = async || {
+            let mut stored = Vec::new();
+            for header in headers.iter().chain(&side) {
+                let number = store.get_block_number(header.hash()).await.unwrap();
+                stored.extend(number);
+            }
+            stored.sort_unstable();
+            stored
+        };
+        assert_eq!(stored().await, [1, 2, 3, 4, 4, 5, 5, 6, 7]);
+
+        writes_left.store(3, Ordering::SeqCst);
+        assert!(store.remove_blocks_after(3).await.is_err());
+        assert_eq!(stored().await, [1, 2, 3, 4, 4, 5]);
+
+        writes_left.store(usize::MAX, Ordering::SeqCst);
+        store.remove_blocks_after(3).await.unwrap();
+        assert_eq!(stored().await, [1, 2, 3]);
+        for header in headers.iter().chain(&side) {
+            let stored = store.get_block_header_by_hash(header.hash()).unwrap();
+            assert_eq!(stored.is_some(), header.number <= 3);
+        }
+        store.remove_blocks_after(3).await.unwrap();
+        assert_eq!(stored().await, [1, 2, 3]);
     }
 
     fn delete_header(store: &Store, hash: BlockHash) {

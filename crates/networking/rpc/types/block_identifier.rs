@@ -351,6 +351,17 @@ impl From<BlockIdentifier> for Value {
     }
 }
 
+impl From<BlockIdentifierOrHash> for Value {
+    fn from(value: BlockIdentifierOrHash) -> Self {
+        match value {
+            // The object form of EIP-1898: methods that only take a number or a tag as a string
+            // would take a hash for a number.
+            BlockIdentifierOrHash::Hash(hash) => json!({"blockHash": format!("{hash:#x}")}),
+            BlockIdentifierOrHash::Identifier(id) => id.into(),
+        }
+    }
+}
+
 impl Display for BlockIdentifier {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -402,6 +413,22 @@ impl PartialEq<BlockTag> for BlockIdentifierOrHash {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn identifiers_are_parsed_back_from_what_is_sent() {
+        let hash = BlockHash::repeat_byte(0x42);
+        let sent = Value::from(BlockIdentifierOrHash::Hash(hash));
+        assert_eq!(sent, json!({"blockHash": format!("{hash:#x}")}));
+        assert!(matches!(
+            BlockIdentifierOrHash::parse(sent, 0),
+            Ok(BlockIdentifierOrHash::Hash(parsed)) if parsed == hash
+        ));
+
+        let sent = Value::from(BlockIdentifierOrHash::Identifier(BlockIdentifier::Number(
+            26,
+        )));
+        assert_eq!(sent, json!("0x1a"));
+    }
 
     /// Params read in place give what the `Value`-based parser gives, errors included.
     #[test]

@@ -15,9 +15,9 @@ use ethrex_blockchain::{
     Blockchain, BlockchainOptions, BlockchainType, L2Config, fork_choice::apply_fork_choice,
 };
 use ethrex_common::{
-    Address, U256,
+    Address, H256, U256,
     types::{
-        BYTES_PER_BLOB, Block, blobs_bundle, bytes_from_blob, fee_config::FeeConfig,
+        BYTES_PER_BLOB, Block, BlockHeader, blobs_bundle, bytes_from_blob, fee_config::FeeConfig,
         normalize_legacy_withdrawals,
     },
 };
@@ -32,7 +32,7 @@ use ethrex_rpc::{
 };
 use ethrex_storage::{EngineType, Store};
 use ethrex_storage_rollup::StoreRollup;
-use eyre::OptionExt;
+use eyre::{OptionExt, WrapErr as _};
 use itertools::Itertools;
 use reqwest::Url;
 use secp256k1::{PublicKey, SecretKey};
@@ -41,7 +41,7 @@ use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
-use tracing::{debug, info};
+use tracing::info;
 
 // Compile-time check to ensure that at least one of the database features is enabled.
 #[cfg(not(feature = "rocksdb"))]
@@ -205,8 +205,17 @@ pub enum Command {
     },
     #[command(about = "Reverts unverified batches.")]
     RevertBatch {
-        #[arg(help = "ID of the batch to revert. This and all following batches will be removed.")]
+        #[arg(
+            help = "ID of a batch of the rollup store. The ones after it are removed from there, and it is kept. If a sequencer signer is given, it and all the following ones are reverted on L1."
+        )]
         batch: u64,
+        #[arg(
+            long = "local-only",
+            default_value_t = false,
+            help = "Only revert the databases of this node. Nothing is sent to L1, even if there is a signer in the options or in the environment.",
+            conflicts_with = "pause_contracts"
+        )]
+        local_only: bool,
         #[arg(
             long = "datadir",
             value_name = "DATABASE_DIRECTORY",
@@ -229,8 +238,11 @@ pub enum Command {
             help = "URL of the L1 RPC"
         )]
         rpc_url: Url,
-        #[arg(help = "The address of the OnChainProposer contract")]
-        contract_address: Address,
+        #[arg(
+            help = "The address of the OnChainProposer contract",
+            required_unless_present = "local_only"
+        )]
+        contract_address: Option<Address>,
         #[arg(
             long,
             value_parser = parse_private_key,
@@ -293,7 +305,7 @@ pub enum Command {
         sequencer_remote_signer_public_key: Option<PublicKey>,
         #[arg(
             default_value_t = false,
-            help = "If enabled the command will also delete the blocks from the Blockchain database",
+            help = "If enabled the command will also delete the blocks after the batch from the Blockchain database. The rollup store has to have the hash of the last block of the batch, which it doesn't for the batches that came from peers or were sealed by old releases. If the command is interrupted, run it again: with --local-only if the batches were already reverted on L1.",
             long = "delete-blocks",
             requires = "network"
         )]
@@ -469,8 +481,7 @@ impl Command {
                 rollup_store
                     .init()
                     .await
-                    .map_err(|e| format!("Failed to init rollup store: {e}"))
-                    .unwrap();
+                    .wrap_err("Failed to init rollup store")?;
 
                 // Iterate over each blob
                 let files: Vec<std::fs::DirEntry> = read_dir(blobs_dir)?.try_collect()?;
@@ -606,6 +617,7 @@ impl Command {
             }
             Command::RevertBatch {
                 batch,
+                local_only,
                 datadir,
                 network,
                 contract_address,
@@ -626,30 +638,51 @@ impl Command {
                     } else {
                         None
                     };
-                let rollup_store_dir = datadir.join("rollup_store");
-                let owner_contract_options = ContractCallOptions {
-                    contract_address,
-                    private_key: owner_private_key,
-                    remote_signer_public_key: owner_remote_signer_public_key,
-                    remote_signer_url: owner_remote_signer_url,
-                    rpc_url: rpc_url.clone(),
+                // Everything that can be wrong is found out before changing anything, here or on L1.
+                let rollup_store = l2::init_rollup_store(&datadir.join("rollup_store")).await?;
+                let last_kept_block = last_block_of_batch(&rollup_store, batch).await?;
+                let store = if delete_blocks {
+                    let sealed_hash = rollup_store.get_last_block_hash_by_batch(batch).await?;
+                    if sealed_hash.is_none() && batch != 0 {
+                        return Err(eyre::eyre!(
+                            "There is no record of the hash of block {last_kept_block}, the last one of batch {batch}, so the blocks after it can't be told from the ones of another chain. The command works without `--delete-blocks`. Nothing was changed"
+                        ));
+                    }
+                    Some(
+                        open_store_with_block(&datadir, network, last_kept_block, sealed_hash)
+                            .await?,
+                    )
+                } else {
+                    None
                 };
-                let sequencer_contract_options = if sequencer_private_key.is_some()
-                    || sequencer_remote_signer_public_key.is_some()
-                {
-                    Some(ContractCallOptions {
+                // Without a contract there is nothing to call, whatever signers there are: they can
+                // come from the environment without the user knowing.
+                let contract_address = contract_address.filter(|_| !local_only);
+                let owner_contract_options =
+                    contract_address
+                        .filter(|_| pause_contracts)
+                        .map(|contract_address| ContractCallOptions {
+                            contract_address,
+                            private_key: owner_private_key,
+                            remote_signer_public_key: owner_remote_signer_public_key,
+                            remote_signer_url: owner_remote_signer_url,
+                            rpc_url: rpc_url.clone(),
+                        });
+                let sequencer_contract_options = contract_address
+                    .filter(|_| {
+                        sequencer_private_key.is_some()
+                            || sequencer_remote_signer_public_key.is_some()
+                    })
+                    .map(|contract_address| ContractCallOptions {
                         contract_address,
                         private_key: sequencer_private_key,
                         remote_signer_public_key: sequencer_remote_signer_public_key,
                         remote_signer_url: sequencer_remote_signer_url,
                         rpc_url,
-                    })
-                } else {
-                    None
-                };
-                if pause_contracts {
+                    });
+                if let Some(contract_opts) = owner_contract_options.as_ref() {
                     info!("Pausing OnChainProposer contract");
-                    owner_contract_options
+                    contract_opts
                         .call_contract(PAUSE_CONTRACT_SELECTOR, vec![])
                         .await?;
                     info!("Paused OnChainProposer contract");
@@ -660,20 +693,23 @@ impl Command {
                         .call_contract(REVERT_BATCH_SELECTOR, vec![Value::Uint(batch.into())])
                         .await?;
                     info!("Reverted batch {batch} on OnChainProposer")
+                } else if local_only {
+                    info!("Only reverting this node's databases, not updating contract.");
                 } else {
                     info!("Private key not given, not updating contract.");
                 }
 
-                let last_kept_block =
-                    delete_batch_from_rollup_store(batch, &rollup_store_dir).await?;
+                info!("Deleting the batches after {batch} from rollup store...");
+                rollup_store.revert_to_batch(batch).await?;
+                info!("Succesfully deleted the batches after {batch} from rollup store");
 
-                if delete_blocks {
-                    delete_blocks_from_batch(&datadir, network, last_kept_block).await?;
+                if let Some((store, last_kept_header)) = store {
+                    delete_blocks_after(&store, &last_kept_header).await?;
                 }
 
-                if pause_contracts {
+                if let Some(contract_opts) = owner_contract_options {
                     info!("Unpausing OnChainProposer contract");
-                    owner_contract_options
+                    contract_opts
                         .call_contract(UNPAUSE_CONTRACT_SELECTOR, vec![])
                         .await?;
                     info!("Unpaused OnChainProposer contract");
@@ -755,47 +791,62 @@ impl ContractCallOptions {
     }
 }
 
-async fn delete_batch_from_rollup_store(batch: u64, rollup_store_dir: &Path) -> eyre::Result<u64> {
-    info!("Deleting batch from rollup store...");
-    let rollup_store = l2::init_rollup_store(rollup_store_dir).await?;
-    let last_kept_block = rollup_store
-        .get_block_numbers_by_batch(batch)
-        .await?
-        .and_then(|kept_blocks| kept_blocks.iter().max().cloned())
-        .unwrap_or(0);
-    rollup_store.revert_to_batch(batch).await?;
-    info!("Succesfully deleted batch from rollup store");
-    Ok(last_kept_block)
+/// Returns the last block of a batch. Without it there is no telling which blocks come after the
+/// batch, so it is an error if the batch or its blocks aren't in the rollup store.
+async fn last_block_of_batch(rollup_store: &StoreRollup, batch: u64) -> eyre::Result<u64> {
+    let is_sealed = rollup_store.get_state_root_by_batch(batch).await?.is_some();
+    let blocks = rollup_store.get_block_numbers_by_batch(batch).await?;
+    let last_block = blocks.and_then(|blocks| blocks.last().copied());
+    match last_block {
+        Some(last_block) if is_sealed => Ok(last_block),
+        _ => {
+            let last_batch = rollup_store.get_batch_number().await?.unwrap_or_default();
+            Err(eyre::eyre!(
+                "Batch {batch} isn't in the rollup store with its blocks, and the last one there is {last_batch}. Nothing was changed"
+            ))
+        }
+    }
 }
 
-async fn delete_blocks_from_batch(
+/// Opens the blockchain store, and returns it along with the header of this block, the last one to
+/// keep. It is an error if the store doesn't have the block, or if the batch was sealed with another
+/// one, whose hash is `sealed_hash`.
+///
+/// Batch 0 has no hash. Its block is the genesis one, which the store is opened with.
+async fn open_store_with_block(
     datadir: &Path,
     network: Option<Network>,
-    last_kept_block: u64,
-) -> eyre::Result<()> {
-    info!("Deleting blocks from blockchain store...");
+    block_number: u64,
+    sealed_hash: Option<H256>,
+) -> eyre::Result<(Store, BlockHeader)> {
     let Some(network) = network else {
         return Err(eyre::eyre!("Network not provided"));
     };
-    let genesis = network.get_genesis()?;
-
-    let mut block_to_delete = last_kept_block + 1;
-    let store = init_store(datadir, genesis).await?;
-
-    while store
-        .get_canonical_block_hash(block_to_delete)
-        .await?
-        .is_some()
+    let store = init_store(datadir, network.get_genesis()?).await?;
+    let Some(header) = store.get_block_header(block_number)? else {
+        return Err(eyre::eyre!(
+            "Block {block_number}, the last one of the batch, isn't in the blockchain store. Nothing was changed"
+        ));
+    };
+    let hash = header.hash();
+    if let Some(sealed_hash) = sealed_hash
+        && sealed_hash != hash
     {
-        debug!("Deleting block {block_to_delete}");
-        store.remove_block(block_to_delete).await?;
-        block_to_delete += 1;
+        return Err(eyre::eyre!(
+            "Block {block_number} is {hash:#x} in the blockchain store, and the batch was sealed with {sealed_hash:#x}. Nothing was changed"
+        ));
     }
-    let last_kept_header = store
-        .get_block_header(last_kept_block)?
-        .ok_or_else(|| eyre::eyre!("Block number {} not found", last_kept_block))?;
+    Ok((store, header))
+}
+
+/// Makes `last_kept` the head and then deletes the blocks after it.
+///
+/// If it is interrupted, the head is a block that is there, and doing it again deletes the rest.
+async fn delete_blocks_after(store: &Store, last_kept: &BlockHeader) -> eyre::Result<()> {
+    info!("Deleting blocks from blockchain store...");
     store
-        .forkchoice_update(vec![], last_kept_block, last_kept_header.hash(), None, None)
+        .forkchoice_update(vec![], last_kept.number, last_kept.hash(), None, None)
         .await?;
+    store.remove_blocks_after(last_kept.number).await?;
     Ok(())
 }

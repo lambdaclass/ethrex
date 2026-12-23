@@ -4,6 +4,8 @@
 
 Each committed batch stores the git commit hash of the sequencer build that produced it. The OnChainProposer uses that commit hash to look up the verifier key in its `verificationKeys` mapping. When the sequencer is upgraded, all batches committed before the upgrade must be proved with the prover matching the old version, and all batches committed after the upgrade must be proved with a prover built from the new version.
 
+Keep the old prover running after the upgrade, connected to the new sequencer, until the batches sealed by the old version are verified. If the old version didn't send a [seal generation](../architecture/prover.md#batches-replaced-while-they-are-proven) to the provers, the proof that a prover was working on when the sequencer was upgraded is dropped, since the batch may have been replaced before the upgrade, and the prover makes it again.
+
 ## Registering a new verification key
 
 This is not optional on an upgrade. `commitBatch` rejects a commit hash it holds
@@ -47,6 +49,28 @@ rex l2 call <ON_CHAIN_PROPOSER_ADDRESS> \
   <KECCAK_GIT_COMMIT> \
   <PROVER_ID>
 ```
+
+## Batches sealed before the upgrade
+
+The committer only submits a batch if the rollup store has the hash of the last block it was sealed with. Releases that didn't store that hash leave the batches they sealed without it. The ones already committed on L1 are fine, but the first one that isn't stops the committer, which reports `there is no record of the blocks batch <N> was sealed with` on every try.
+
+Before stopping a sequencer of such a release, wait until it commits the batches that it has sealed. Otherwise, stop the new one and revert its rollup store to the last committed batch, for the later ones to be sealed again from the same blocks:
+
+```
+ethrex l2 revert-batch --local-only <N - 1> --datadir <L2 datadir>
+```
+
+It keeps the batch it is given and removes the ones after it. Without `--delete-blocks` the L2 blocks stay. Batches of such a release can't be given to the command with `--delete-blocks`, nor can the ones that a node got from its peers: without the hash of their last block, the command can't check that the blocks in the database are the ones of the batch, so it changes nothing. Batch 0 is the exception, because its block is the genesis one.
+
+If the command is interrupted, run it again with the same options, and it goes on with what was left. If `revertBatch` had already been called on L1, a second call fails, so add `--local-only` then. If the contract was paused with `--pause`, unpause it with `ethrex l2 unpause`.
+
+Don't leave `--local-only` out. Without it, the command also calls `revertBatch` on the `OnChainProposer` if it has a sequencer signer, which it takes from `SEQUENCER_PRIVATE_KEY` or `SEQUENCER_REMOTE_SIGNER_URL` too, and on L1 that removes the batch it is given as well: `N - 1`, which is committed already. With `--local-only` nothing is sent to L1, whatever signer there is.
+
+The rollup store also needs a complete batch 0. Without it the node doesn't start, and reports `the rollup store has data of batches but no complete batch 0`. Releases before v9 didn't store all of it. If one of those was the last to use the datadir, start v34 on it once, which completes it, and then the new release.
+
+## Rolling back to an earlier release
+
+Each `checkpoint_batch_N` directory in the L2 datadir has its database in `generation_K/store`. Earlier releases don't know that layout: they look for the database in `checkpoint_batch_N` itself, find none, and go on with an empty one as if it were the state of the batch. So stop the node and delete the `checkpoint_batch_*` directories before starting an earlier release on the same datadir. It creates again the ones it needs.
 
 ## Replacing the SP1 verifier
 
@@ -158,11 +182,19 @@ export $(cat cmd/.env | xargs); export COMPILE_CONTRACTS=true;
     --admin.l2-head-check-rpc-url http://localhost:1729
 ```
 
-6. Finally, stop the first sequencer at the same number:
+6. Stop the first sequencer's committer and wait until its last in-flight commitment lands on L1 (so no commitment from the first sequencer lands after the second sequencer unseals uncommitted peer batches on handover):
+
+```bash
+curl -X GET http://localhost:5555/committer/stop
+```
+
+7. Finally, stop the first sequencer at the same number:
 
 ```bash
 curl -X POST http://localhost:5555/state-updater/stop-at/10
 ```
+
+If a handover runs while a commitment from the first sequencer is still in flight and lands after the second sequencer unseals that batch, reconnect or restart the second sequencer while the first is still running so the first replays its committed batches, or sync the missing batch from L1.
 
 ### Handing over to a new version
 

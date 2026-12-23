@@ -1,6 +1,6 @@
 // Storage API for L2
 
-use std::fmt::Debug;
+use std::{fmt::Debug, sync::Arc};
 
 use ethrex_common::{
     H256,
@@ -61,6 +61,11 @@ pub trait StoreEngineRollup: Debug + Send + Sync {
         batch_number: u64,
     ) -> Result<Option<H256>, RollupStoreError>;
 
+    async fn get_last_block_hash_by_batch(
+        &self,
+        batch_number: u64,
+    ) -> Result<Option<H256>, RollupStoreError>;
+
     async fn get_blob_bundle_by_batch_number(
         &self,
         batch_number: u64,
@@ -77,6 +82,26 @@ pub trait StoreEngineRollup: Debug + Send + Sync {
         commit_tx: H256,
     ) -> Result<(), RollupStoreError>;
 
+    /// Returns a store to read a batch, its generation and its signature from, all as they are now,
+    /// even if the batch is replaced in between. It isn't for anything else.
+    async fn snapshot_of_batch(
+        &self,
+        batch_number: u64,
+    ) -> Result<Arc<dyn StoreEngineRollup>, RollupStoreError>;
+
+    /// Seals `genesis`, the batch 0, if nothing is stored for any batch. If it is sealed already,
+    /// and everything that reading it needs is there, does nothing. Otherwise returns an error,
+    /// without changing anything.
+    async fn seal_genesis_batch(&self, genesis: Batch) -> Result<(), RollupStoreError>;
+
+    /// Returns the generation of the batch that is sealed with this number, or `None` if there
+    /// isn't any. Each batch sealed with a number has a higher one than all those sealed with it
+    /// before, also if they were removed in between, so it tells the batch from the ones it
+    /// replaced. It is 0 if the batch was sealed by a version that didn't store it.
+    async fn get_seal_generation(&self, batch_number: u64)
+    -> Result<Option<u64>, RollupStoreError>;
+
+    /// Seals `batch`, after removing everything that is stored for its number and the later ones.
     async fn seal_batch(&self, batch: Batch) -> Result<(), RollupStoreError>;
 
     async fn seal_batch_with_prover_input(
@@ -85,6 +110,15 @@ pub trait StoreEngineRollup: Debug + Send + Sync {
         prover_version: &str,
         prover_input_data: ProverInputData,
     ) -> Result<(), RollupStoreError>;
+
+    /// Seals `batch` as [`Self::seal_batch`] does, along with the sequencer's signature of it, or
+    /// stores neither. Returns `false`, without storing or deleting anything, if it has no blocks or
+    /// doesn't follow the last sealed batch.
+    async fn seal_next_batch(
+        &self,
+        batch: Batch,
+        signature: ethereum_types::Signature,
+    ) -> Result<bool, RollupStoreError>;
 
     async fn get_last_batch_number(&self) -> Result<Option<u64>, RollupStoreError>;
 
@@ -124,12 +158,14 @@ pub trait StoreEngineRollup: Debug + Send + Sync {
         block_hash: H256,
     ) -> Result<Option<ethereum_types::Signature>, RollupStoreError>;
 
-    /// Stores the sequencer signature for a given batch number.
+    /// Stores the sequencer signature of a batch. Returns `false`, without storing it, if the one
+    /// that is sealed with its number has another generation, or there is none.
     async fn store_signature_by_batch(
         &self,
         batch_number: u64,
+        seal_generation: u64,
         signature: ethereum_types::Signature,
-    ) -> Result<(), RollupStoreError>;
+    ) -> Result<bool, RollupStoreError>;
 
     /// Retrieves the sequencer signature for a given batch number.
     async fn get_signature_by_batch(
@@ -164,12 +200,15 @@ pub trait StoreEngineRollup: Debug + Send + Sync {
         account_updates: Vec<AccountUpdate>,
     ) -> Result<(), RollupStoreError>;
 
+    /// Stores a proof of a batch. Returns `false`, without storing it, if the one that is sealed with
+    /// its number has another generation, or there is none.
     async fn store_proof_by_batch_and_type(
         &self,
         batch_number: u64,
+        seal_generation: u64,
         proof_type: ProverType,
         proof: ProverOutput,
-    ) -> Result<(), RollupStoreError>;
+    ) -> Result<bool, RollupStoreError>;
 
     async fn get_proof_by_batch_and_type(
         &self,
@@ -183,6 +222,7 @@ pub trait StoreEngineRollup: Debug + Send + Sync {
         proof_type: ProverType,
     ) -> Result<(), RollupStoreError>;
 
+    /// Removes every batch after `batch_number`, and everything stored for them.
     async fn revert_to_batch(&self, batch_number: u64) -> Result<(), RollupStoreError>;
 
     async fn store_prover_input_by_batch_and_version(
