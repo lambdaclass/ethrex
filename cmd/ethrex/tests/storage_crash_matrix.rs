@@ -65,7 +65,7 @@ use ethrex_storage::{
         StorageBackend as _,
         tables::{
             ACCOUNT_FLATKEYVALUE, ACCOUNT_TRIE_NODES, BODIES, CANONICAL_BLOCK_HASHES, CHAIN_DATA,
-            HEADERS, MISC_VALUES, RECEIPTS_V2, STATE_HISTORY, STORAGE_FLATKEYVALUE, TABLES,
+            HEADERS, MISC_VALUES, RECEIPTS_V3, STATE_HISTORY, STORAGE_FLATKEYVALUE, TABLES,
             TRANSACTION_LOCATIONS,
         },
     },
@@ -970,14 +970,17 @@ impl Snapshot {
             "{name}: block {} {hash:#x} has no header or body on disk",
             block.header.number
         );
+        // One row holds them all: a version byte, their count, and each one.
+        let receipts = self.get(RECEIPTS_V3, hash.as_bytes()).map_or(0, |row| {
+            u32::from_be_bytes(row[1..5].try_into().unwrap()) as usize
+        });
+        assert_eq!(
+            receipts,
+            block.body.transactions.len(),
+            "{name}: receipts of block {} on disk",
+            block.header.number
+        );
         for (index, tx) in block.body.transactions.iter().enumerate() {
-            let mut receipt = hash.as_bytes().to_vec();
-            receipt.extend_from_slice(&(index as u64).to_be_bytes());
-            assert!(
-                self.get(RECEIPTS_V2, &receipt).is_some(),
-                "{name}: block {} has no receipt {index} on disk",
-                block.header.number
-            );
             assert!(
                 self.get(TRANSACTION_LOCATIONS, tx.hash(&NativeCrypto).as_bytes())
                     .is_some(),
