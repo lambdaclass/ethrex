@@ -4793,6 +4793,98 @@ fn archive_protocol_ordering_and_safety_anchors() {
         ],
     );
 
+    //    It expands artifacts in this process: the runtime image has no `zstd` program to run.
+    let snapshot_sync =
+        std::fs::read_to_string(repo_root().join("tooling/archive/src/snapshot_sync.rs"))
+            .expect("read snapshot_sync.rs");
+    assert!(
+        !snapshot_sync.contains("process::") && !snapshot_sync.contains("Command::new"),
+        "DRIFT DETECTED: snapshot_sync.rs runs another program!"
+    );
+
+    // 7b. A restore MUST look for a database at its destination before it writes its journal,
+    //     MUST make files durable before the journal counts on them, and MUST publish
+    //     `segments.json`, which makes the archive look finished, only after the headers and the
+    //     block are checked and the archive is anchored. The command MUST hold the datadir lock
+    //     before any of it, and end the restore after everything.
+    const RESTORE: &str = "tooling/archive/src/snapshot_sync.rs";
+    const RESTORE_TYPE: Option<&str> = Some("SnapshotRestore");
+    assert_token_order(
+        RESTORE,
+        RESTORE_TYPE,
+        "begin",
+        &[
+            "find_database(self.datadir, self.archive_dir)?",
+            "return Err(",
+            "journal.save_atomic(self.datadir)?;",
+        ],
+    );
+    assert_token_order(
+        RESTORE,
+        RESTORE_TYPE,
+        "install_files",
+        &[
+            "stream_verified_artifact(",
+            "contents.allows(",
+            "fs::rename(&path, &target)",
+            "sync_dir(self.datadir)?;",
+            "self.record(journal, key, sha256)?;",
+        ],
+    );
+    assert_token_order(
+        RESTORE,
+        RESTORE_TYPE,
+        "anchor",
+        &[
+            "verify_canonical_header_chain(store, genesis_hash, plan.target_block, plan.target_hash)?;",
+            "if held != target",
+            "store.anchor_archive_at_current_head(&tip)?;",
+            ".check(block_hash, state_root,",
+            ".write_atomic(self.archive_dir)?;",
+        ],
+    );
+    assert_token_order(
+        "cmd/ethrex/archive/mod.rs",
+        Some("SnapshotSyncCommand"),
+        "run",
+        &[
+            "DatadirLock::try_acquire(&datadir)?;",
+            "restore.begin(&lock)?;",
+            "restore.download(&mut journal).await?;",
+            ".anchor(",
+            "open_for_inspection(opts).await?;",
+            "restore.finish()?;",
+        ],
+    );
+
+    // 7c. A deep reorg MUST be durable in the main database before the archive applies it, which
+    //     deletes the abandoned chain's history.
+    assert_token_order(
+        "crates/storage/store.rs",
+        None,
+        "settle_archive_reorg",
+        &[
+            "backend.sync_wal()?;",
+            "archive.on_after_commit(reorg_heights)",
+        ],
+    );
+
+    // 7d. Pruning mounted history MUST open the generation it leaves before a dry run returns,
+    //     and raise the floors, then switch to it, before any file is deleted.
+    assert_token_order(
+        "crates/storage/history_router.rs",
+        None,
+        "prune_mounted_segments_below",
+        &[
+            "HistorySegmentRouter::open(",
+            "if dry_run {",
+            "stage_history_generation(datadir, &next_manifest, false)?;",
+            "raise_floors(floor)?;",
+            "activate_history_generation(datadir, next_manifest.generation)?;",
+            "retire_superseded_generations(datadir, &next_manifest)?;",
+        ],
+    );
+
     // 8. HyperSync Instant Virtual Archive (`verify_historical_witness`) MUST cryptographically
     //    prove account inclusion/exclusion against `expected_state_root` BEFORE verifying
     //    `keccak(code) == account.code_hash` and proving storage slots against `account.storage_root`.

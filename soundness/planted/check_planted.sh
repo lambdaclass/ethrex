@@ -4,7 +4,7 @@ set -euo pipefail
 # Planted-bug mutation gate ("tests that test the tests").
 #
 # Runs 9 passing controls in an isolated temporary workspace first (verifying exact
-# executed test names, counts, and anchored TLC state counts!), then injects 45
+# executed test names, counts, and anchored TLC state counts!), then injects 55
 # controlled regressions inside fresh isolated temporary copies (NEVER modifying
 # the real working tree, symlinking `.git`, or touching an inherited caller
 # `CARGO_TARGET_DIR` root) and asserts that every mutant is KILLED by the exact
@@ -28,7 +28,7 @@ set -euo pipefail
 #     Control 9: guest_stateless_and_consensus_math arithmetic oracle + witness attacks +
 #                blob base fee past 256 bits (exact 3 named tests passed)
 #
-#   Mutants (45 total: 42 Rust + 3 TLC):
+#   Mutants (55 total: 52 Rust + 3 TLC):
 #     Mutant 1a (drift_guard ordering): Swap `set_latest_valid_ancestor` /
 #         `add_bad_block` inside `classify_execution`'s `InvalidBlock` arm.
 #     Mutant 1b (drift_guard control-flow): Wrap `pending_trie_roots.clear` inside
@@ -109,6 +109,20 @@ set -euo pipefail
 #     Mutant 5n (archive commit failure): Ignore an archive commit error in
 #         `v6_archive.rs::before_superblock_seal`, so a background checkpoint seals blocks
 #         the archive does not hold.
+#     Mutant 5o (store schema): Leave the schema version at 4, so an older binary opens the
+#         database and drops the receipts and bodies in the new tables.
+#     Mutant 5p (archive reorg failure): Go on committing after the archive could not apply a
+#         deep reorg.
+#     Mutant 5q (archive reorg durability): Let the archive apply a deep reorg before the commit
+#         that made it is synced.
+#     Mutant 5r (history pruning): Unlink pruned segments before the floors are raised.
+#     Mutant 5s (history pruning): Leave the floor at genesis when only its segment is left.
+#     Mutant 5t (HistoryFileV1): Never evict decompressed frames from their cache.
+#     Mutant 5u (history pruning): Drop the transaction locator of the retained segments.
+#     Mutant 5v (snapshot sync): Restore over an existing database.
+#     Mutant 5w (snapshot sync): Unpack files that do not belong in a snapshot.
+#     Mutant 5x (EthrexDB store schema): Leave the version of EthrexDB datadirs at 5, so v35 opens
+#         them and drops the receipts and bodies in the new tables.
 #     Mutant 7  (EIP-7843 SLOTNUM in system calls): Set the slot number of the system-call
 #         `Environment` in `crates/vm/backends/levm/mod.rs` to zero -> SLOTNUM inside a
 #         system contract reads 0 (`SLOTNUM in a system call must read the block header's slot number`).
@@ -234,6 +248,8 @@ setup_isolated_repo() {
     rm -rf \
         "$PLANTED_TARGET_DIR/debug/.fingerprint/ethrex-soundness-"* \
         "$PLANTED_TARGET_DIR/debug/.fingerprint/ethrex-blockchain-"* \
+        "$PLANTED_TARGET_DIR/debug/build/ethrex-soundness" \
+        "$PLANTED_TARGET_DIR/debug/build/ethrex-blockchain" \
         "$PLANTED_TARGET_DIR/debug/build/ethrex-soundness-"* \
         "$PLANTED_TARGET_DIR/debug/build/ethrex-blockchain-"* \
         "$PLANTED_TARGET_DIR/debug/deps/libethrex_soundness_"* \
@@ -292,6 +308,25 @@ materialize_repo_file() {
 
 materialize_crate_file() {
     materialize_repo_file "$1" "crates" "$2"
+}
+
+# A second file to change in a directory that materialize_repo_file already made.
+materialize_sibling_file() {
+    rm "$1/$2"
+    cp "$REPO_ROOT/$2" "$1/$2"
+}
+
+# Has the next build compile these packages again, whatever an earlier mutant left behind.
+# Cargo keeps a package's builds in `build/<package>/` or, before that layout, in the others.
+forget_builds_of() {
+    local package
+    for package in "$@"; do
+        rm -rf \
+            "$PLANTED_TARGET_DIR/debug/.fingerprint/$package-"* \
+            "$PLANTED_TARGET_DIR/debug/build/$package" \
+            "$PLANTED_TARGET_DIR/debug/build/$package-"* \
+            "$PLANTED_TARGET_DIR/debug/deps/lib${package//-/_}"*
+    done
 }
 
 # Runs ethrex-common unit tests of the isolated repo `$1`, in the root workspace and a target
@@ -364,7 +399,11 @@ assert_cargo_killed() {
     local log_file="$TMP_ROOT/mutant.log"
     echo "--- Running $name ---"
     if "$@" >"$log_file" 2>&1; then
-        echo "FAIL: $name SURVIVED (command unexpectedly succeeded!)"
+        if grep -Fq "test ${expected_test} ... ok" "$log_file"; then
+            echo "FAIL: $name SURVIVED (command unexpectedly succeeded!)"
+        else
+            echo "FAIL: $name was not checked: the command ran no test named ${expected_test}"
+        fi
         tail -n 40 "$log_file"
         exit 1
     fi
@@ -1438,6 +1477,7 @@ assert_cargo_killed \
 # ---------------------------------------------------------------------------
 M5D="$TMP_ROOT/m5d"
 setup_isolated_repo "$M5D"
+forget_builds_of ethrex-archive
 materialize_repo_file "$M5D" "tooling" "archive/src/snapshot_sync.rs"
 
 python3 - "$M5D/tooling/archive/src/snapshot_sync.rs" <<'PY'
@@ -1453,12 +1493,12 @@ PY
 touch "$PLANTED_TARGET_DIR/.mutated-ethrex-archive"
 assert_cargo_killed \
     "Mutant 5d (Missing SHA-256 verification before atomic publish in snapshot_sync.rs)" \
-    "archive_protocol_ordering_and_safety_anchors" \
-    "DRIFT DETECTED (MISSING ANCHOR)" \
-    "actual_sha != expected_sha_for_thread" \
-    cargo test --locked --manifest-path "$M5D/soundness/Cargo.toml" \
-        -p ethrex-soundness-drift-guard --test drift_guard \
-        -- --exact archive_protocol_ordering_and_safety_anchors
+    "snapshot_sync::tests::a_replaced_file_is_whole_and_a_wrong_one_replaces_nothing" \
+    "wrong digest" \
+    "" \
+    cargo test --locked --manifest-path "$M5D/Cargo.toml" \
+        -p ethrex-archive --lib \
+        -- --exact snapshot_sync::tests::a_replaced_file_is_whole_and_a_wrong_one_replaces_nothing
 
 # ---------------------------------------------------------------------------
 # Mutant 5e: Skip bytecode Keccak check in HyperSync witness verifier
@@ -1611,7 +1651,7 @@ touch "$PLANTED_TARGET_DIR/.mutated-ethrex-storage"
 assert_cargo_killed \
     "Mutant 5i (Missing parent_hash seam check in HistorySegmentRouter)" \
     "history_router::tests::router_rejects_swapped_or_gapped_segments_fail_closed" \
-    "assertion" \
+    "assertion failed: publish_history_generation(dir.path(), &broken, false).is_err()" \
     "" \
     cargo test --locked --manifest-path "$M5I/Cargo.toml" \
         -p ethrex-storage --lib \
@@ -1642,8 +1682,8 @@ touch "$PLANTED_TARGET_DIR/.mutated-ethrex-storage"
 assert_cargo_killed \
     "Mutant 5j (Missing genesis #0 preservation guard in prune_mounted_segments_below)" \
     "history_router::tests::router_mounts_disjoint_segments_and_prunes_with_o1_unlink_preserving_genesis" \
-    "assertion" \
-    "" \
+    'left: ["seg0", "seg1"]' \
+    'right: ["seg1"]' \
     cargo test --locked --manifest-path "$M5J/Cargo.toml" \
         -p ethrex-storage --lib \
         -- --exact history_router::tests::router_mounts_disjoint_segments_and_prunes_with_o1_unlink_preserving_genesis
@@ -1787,6 +1827,325 @@ assert_cargo_killed \
     cargo test --locked --manifest-path "$M5N/Cargo.toml" \
         -p ethrex-archive --test async_checkpoint \
         -- --exact a_failed_archive_commit_never_advances_the_durable_head
+
+# ---------------------------------------------------------------------------
+# Mutant 5o: The store schema version stays at 4 (crates/storage/lib.rs, migrations.rs)
+# ---------------------------------------------------------------------------
+M5O="$TMP_ROOT/m5o"
+setup_isolated_repo "$M5O"
+forget_builds_of ethrex-storage
+materialize_repo_file "$M5O" "crates" "storage/lib.rs"
+materialize_sibling_file "$M5O" "crates/storage/migrations.rs"
+
+python3 - "$M5O/crates/storage/lib.rs" <<'PY'
+import sys
+p = sys.argv[1]
+src = open(p).read()
+old = """pub const STORE_SCHEMA_VERSION: u64 = 5;"""
+new = """pub const STORE_SCHEMA_VERSION: u64 = 4; // planted bug: older binaries open the new format"""
+assert src.count(old) == 1, f"expected unique anchor in lib.rs, found {src.count(old)}"
+open(p, "w").write(src.replace(old, new, 1))
+PY
+
+python3 - "$M5O/crates/storage/migrations.rs" <<'PY'
+import sys
+p = sys.argv[1]
+src = open(p).read()
+old = """    migrate_3_to_4,
+    migrate_4_to_5,
+"""
+new = """    migrate_3_to_4,
+"""
+assert src.count(old) == 1, f"expected unique anchor in migrations.rs, found {src.count(old)}"
+open(p, "w").write(src.replace(old, new, 1))
+PY
+
+touch "$PLANTED_TARGET_DIR/.mutated-ethrex-storage"
+assert_cargo_killed \
+    "Mutant 5o (Store schema version not raised for the new tables)" \
+    "store::schema_version_guard_tests::a_v4_rocksdb_database_reopens_as_v5_with_its_receipts" \
+    "a new database" \
+    "right: 5" \
+    cargo test --locked --manifest-path "$M5O/Cargo.toml" \
+        -p ethrex-storage --features rocksdb --lib \
+        -- --exact store::schema_version_guard_tests::a_v4_rocksdb_database_reopens_as_v5_with_its_receipts
+
+# ---------------------------------------------------------------------------
+# Mutant 5p: Go on committing after the archive failed to apply a reorg (crates/storage/store.rs)
+# ---------------------------------------------------------------------------
+M5P="$TMP_ROOT/m5p"
+setup_isolated_repo "$M5P"
+forget_builds_of ethrex-storage ethrex-archive
+materialize_repo_file "$M5P" "crates" "storage/store.rs"
+
+python3 - "$M5P/crates/storage/store.rs" <<'PY'
+import sys
+p = sys.argv[1]
+src = open(p).read()
+old = """                    if result.is_err() {
+                        commits.mark_indeterminate();
+                    }
+                }
+                drop(_outcome_guard);"""
+new = """                    // planted bug: later commits are let through
+                }
+                drop(_outcome_guard);"""
+assert src.count(old) == 1, f"expected unique anchor in store.rs, found {src.count(old)}"
+open(p, "w").write(src.replace(old, new, 1))
+PY
+
+touch "$PLANTED_TARGET_DIR/.mutated-ethrex-storage"
+assert_cargo_killed \
+    "Mutant 5p (Trie commits not fenced after a deep reorg the archive could not apply)" \
+    "nothing_is_committed_after_the_archive_failed_to_apply_a_reorg" \
+    "commits reached the archive after it failed to apply the reorg" \
+    "" \
+    cargo test --locked --manifest-path "$M5P/Cargo.toml" \
+        -p ethrex-archive --test deep_reorg \
+        -- --exact nothing_is_committed_after_the_archive_failed_to_apply_a_reorg
+
+# ---------------------------------------------------------------------------
+# Mutant 5q: Apply a reorg to the archive before its commit is durable (crates/storage/store.rs)
+# ---------------------------------------------------------------------------
+M5Q="$TMP_ROOT/m5q"
+setup_isolated_repo "$M5Q"
+forget_builds_of ethrex-storage
+materialize_repo_file "$M5Q" "crates" "storage/store.rs"
+
+python3 - "$M5Q/crates/storage/store.rs" <<'PY'
+import sys
+p = sys.argv[1]
+src = open(p).read()
+old = """    if reorg_heights.is_some() {
+        backend.sync_wal()?;
+    }
+    archive.on_after_commit(reorg_heights)"""
+new = """    let _ = backend; // planted bug: the commit may still be lost
+    archive.on_after_commit(reorg_heights)"""
+assert src.count(old) == 1, f"expected unique anchor in store.rs, found {src.count(old)}"
+open(p, "w").write(src.replace(old, new, 1))
+PY
+
+touch "$PLANTED_TARGET_DIR/.mutated-ethrex-storage"
+assert_cargo_killed \
+    "Mutant 5q (Archive applies a deep reorg before the commit is synced)" \
+    "store::reorg_known_bugs_tests::a_deep_reorg_is_durable_before_the_archive_applies_it" \
+    ": a reorg" \
+    "" \
+    cargo test --locked --manifest-path "$M5Q/Cargo.toml" \
+        -p ethrex-storage --lib \
+        -- --exact store::reorg_known_bugs_tests::a_deep_reorg_is_durable_before_the_archive_applies_it
+
+# ---------------------------------------------------------------------------
+# Mutant 5r: Delete pruned history before the floors are raised (crates/storage/history_router.rs)
+# ---------------------------------------------------------------------------
+M5R="$TMP_ROOT/m5r"
+setup_isolated_repo "$M5R"
+forget_builds_of ethrex-storage
+materialize_repo_file "$M5R" "crates" "storage/history_router.rs"
+
+python3 - "$M5R/crates/storage/history_router.rs" <<'PY'
+import sys
+p = sys.argv[1]
+src = open(p).read()
+old = """    raise_floors(floor)?;
+    activate_history_generation(datadir, next_manifest.generation)?;
+    retire_superseded_generations(datadir, &next_manifest)?;
+"""
+new = """    // planted bug: pruned blocks are gone while they are still advertised
+    activate_history_generation(datadir, next_manifest.generation)?;
+    retire_superseded_generations(datadir, &next_manifest)?;
+    raise_floors(floor)?;
+"""
+assert src.count(old) == 1, f"expected unique anchor in history_router.rs, found {src.count(old)}"
+open(p, "w").write(src.replace(old, new, 1))
+PY
+
+touch "$PLANTED_TARGET_DIR/.mutated-ethrex-storage"
+assert_cargo_killed \
+    "Mutant 5r (Pruned history unlinked before the retention floors are raised)" \
+    "history_router::tests::nothing_is_unlinked_before_the_floors_are_raised" \
+    "assertion failed: objects.join" \
+    "seg-10.bodies" \
+    cargo test --locked --manifest-path "$M5R/Cargo.toml" \
+        -p ethrex-storage --lib \
+        -- --exact history_router::tests::nothing_is_unlinked_before_the_floors_are_raised
+
+# ---------------------------------------------------------------------------
+# Mutant 5s: Keep the floor at genesis when only its segment is left (crates/storage/history_router.rs)
+# ---------------------------------------------------------------------------
+M5S="$TMP_ROOT/m5s"
+setup_isolated_repo "$M5S"
+forget_builds_of ethrex-storage
+materialize_repo_file "$M5S" "crates" "storage/history_router.rs"
+
+python3 - "$M5S/crates/storage/history_router.rs" <<'PY'
+import sys
+p = sys.argv[1]
+src = open(p).read()
+old = """    raise_floors(floor)?;
+"""
+new = """    // planted bug: pruned blocks read as unknown, not as pruned
+    raise_floors(if next_manifest.segments.is_empty() { 0 } else { floor })?;
+"""
+assert src.count(old) == 1, f"expected unique anchor in history_router.rs, found {src.count(old)}"
+open(p, "w").write(src.replace(old, new, 1))
+PY
+
+touch "$PLANTED_TARGET_DIR/.mutated-ethrex-storage"
+assert_cargo_killed \
+    "Mutant 5s (Retention floor left at genesis when every other segment is pruned)" \
+    "history_router::tests::pruning_all_but_the_genesis_segment_raises_the_floor_above_what_is_gone" \
+    "left: [0]" \
+    "right: [20]" \
+    cargo test --locked --manifest-path "$M5S/Cargo.toml" \
+        -p ethrex-storage --lib \
+        -- --exact history_router::tests::pruning_all_but_the_genesis_segment_raises_the_floor_above_what_is_gone
+
+# ---------------------------------------------------------------------------
+# Mutant 5t: Never evict from the history frame cache (crates/storage/history_file.rs)
+# ---------------------------------------------------------------------------
+M5T="$TMP_ROOT/m5t"
+setup_isolated_repo "$M5T"
+forget_builds_of ethrex-storage
+materialize_repo_file "$M5T" "crates" "storage/history_file.rs"
+
+python3 - "$M5T/crates/storage/history_file.rs" <<'PY'
+import sys
+p = sys.argv[1]
+src = open(p).read()
+old = """        while frames.bytes.saturating_add(frame.len()) > self.max_bytes {"""
+new = """        while false { // planted bug: decompressed frames pile up"""
+assert src.count(old) == 1, f"expected unique anchor in history_file.rs, found {src.count(old)}"
+open(p, "w").write(src.replace(old, new, 1))
+PY
+
+touch "$PLANTED_TARGET_DIR/.mutated-ethrex-storage"
+assert_cargo_killed \
+    "Mutant 5t (Unbounded cache of decompressed history frames)" \
+    "history_file::tests::frames_of_all_files_together_stay_within_the_cache_size" \
+    "bytes cached, over" \
+    "" \
+    cargo test --locked --manifest-path "$M5T/Cargo.toml" \
+        -p ethrex-storage --lib \
+        -- --exact history_file::tests::frames_of_all_files_together_stay_within_the_cache_size
+
+# ---------------------------------------------------------------------------
+# Mutant 5u: Drop the transaction locator when pruning (crates/storage/history_router.rs)
+# ---------------------------------------------------------------------------
+M5U="$TMP_ROOT/m5u"
+setup_isolated_repo "$M5U"
+forget_builds_of ethrex-storage
+materialize_repo_file "$M5U" "crates" "storage/history_router.rs"
+
+python3 - "$M5U/crates/storage/history_router.rs" <<'PY'
+import sys
+p = sys.argv[1]
+src = open(p).read()
+old = """    let has_locator = !retained.is_empty() && manifest.locator_dir.is_some();"""
+new = """    let has_locator = false; // planted bug: retained transactions are no longer found by hash"""
+assert src.count(old) == 1, f"expected unique anchor in history_router.rs, found {src.count(old)}"
+open(p, "w").write(src.replace(old, new, 1))
+PY
+
+touch "$PLANTED_TARGET_DIR/.mutated-ethrex-storage"
+assert_cargo_killed \
+    "Mutant 5u (Transaction locator not carried over to the pruned generation)" \
+    "mounted_history_serves_bodies_receipts_txs_bals_and_survives_restart" \
+    "transaction 0 of block 6" \
+    "" \
+    cargo test --locked --manifest-path "$M5U/Cargo.toml" \
+        -p ethrex-storage --features rocksdb --test mounted_history_integration \
+        -- --exact mounted_history_serves_bodies_receipts_txs_bals_and_survives_restart
+
+# ---------------------------------------------------------------------------
+# Mutant 5v: Restore a snapshot over an existing database (tooling/archive/src/snapshot_sync.rs)
+# ---------------------------------------------------------------------------
+M5V="$TMP_ROOT/m5v"
+setup_isolated_repo "$M5V"
+forget_builds_of ethrex-archive
+materialize_repo_file "$M5V" "tooling" "archive/src/snapshot_sync.rs"
+
+python3 - "$M5V/tooling/archive/src/snapshot_sync.rs" <<'PY'
+import sys
+p = sys.argv[1]
+src = open(p).read()
+old = """        if let Some(found) = find_database(self.datadir, self.archive_dir)? {"""
+new = """        if let Some(found) = find_database(self.datadir, self.archive_dir)?.filter(|_| false) { // planted bug"""
+assert src.count(old) == 1, f"expected unique anchor in snapshot_sync.rs, found {src.count(old)}"
+open(p, "w").write(src.replace(old, new, 1))
+PY
+
+touch "$PLANTED_TARGET_DIR/.mutated-ethrex-archive"
+assert_cargo_killed \
+    "Mutant 5v (Snapshot restored over an existing database)" \
+    "v6_snapshot_restore_never_touches_an_existing_database" \
+    "archive already holds blocks up to Some(10)" \
+    "" \
+    cargo test --locked --manifest-path "$M5V/Cargo.toml" \
+        -p ethrex-archive --test v6_sparse \
+        -- --exact v6_snapshot_restore_never_touches_an_existing_database
+
+# ---------------------------------------------------------------------------
+# Mutant 5w: Unpack any file a snapshot tar holds (tooling/archive/src/snapshot_sync.rs)
+# ---------------------------------------------------------------------------
+M5W="$TMP_ROOT/m5w"
+setup_isolated_repo "$M5W"
+forget_builds_of ethrex-archive
+materialize_repo_file "$M5W" "tooling" "archive/src/snapshot_sync.rs"
+
+python3 - "$M5W/tooling/archive/src/snapshot_sync.rs" <<'PY'
+import sys
+p = sys.argv[1]
+src = open(p).read()
+old = """                if !contents.allows(&rel) {"""
+new = """                if false { // planted bug: a snapshot can plant node.key or chain_history/"""
+assert src.count(old) == 1, f"expected unique anchor in snapshot_sync.rs, found {src.count(old)}"
+open(p, "w").write(src.replace(old, new, 1))
+PY
+
+touch "$PLANTED_TARGET_DIR/.mutated-ethrex-archive"
+assert_cargo_killed \
+    "Mutant 5w (Snapshot tar entries not checked against the expected file names)" \
+    "snapshot_sync::tests::a_tar_with_a_file_that_does_not_belong_in_it_is_refused" \
+    "accepted" \
+    "" \
+    cargo test --locked --manifest-path "$M5W/Cargo.toml" \
+        -p ethrex-archive --lib \
+        -- --exact snapshot_sync::tests::a_tar_with_a_file_that_does_not_belong_in_it_is_refused
+
+# ---------------------------------------------------------------------------
+# Mutant 5x: EthrexDB datadirs stay at the version v35 opens (crates/storage/lib.rs)
+# ---------------------------------------------------------------------------
+M5X="$TMP_ROOT/m5x"
+setup_isolated_repo "$M5X"
+forget_builds_of ethrex-storage
+materialize_repo_file "$M5X" "crates" "storage/lib.rs"
+
+python3 - "$M5X/crates/storage/lib.rs" <<'PY'
+import sys
+p = sys.argv[1]
+src = open(p).read()
+for old, new in [
+    ("pub const STORE_SCHEMA_VERSION: u64 = 5;", None),
+    ("pub const ETHREXDB_STORE_SCHEMA_VERSION: u64 = 6;", "pub const ETHREXDB_STORE_SCHEMA_VERSION: u64 = 5; // planted bug: v35 opens the new format"),
+    ("    ETHREXDB_STORE_SCHEMA_VERSION > STORE_SCHEMA_VERSION,", "    ETHREXDB_STORE_SCHEMA_VERSION >= STORE_SCHEMA_VERSION,"),
+    ("    ETHREXDB_STORE_SCHEMA_VERSION == 6,", "    ETHREXDB_STORE_SCHEMA_VERSION == 5,"),
+]:
+    assert src.count(old) == 1, f"expected unique anchor in lib.rs, found {src.count(old)}: {old}"
+    src = src.replace(old, new or old, 1)
+open(p, "w").write(src)
+PY
+
+touch "$PLANTED_TARGET_DIR/.mutated-ethrex-storage"
+assert_cargo_killed \
+    "Mutant 5x (EthrexDB schema version not raised for the new tables)" \
+    "store::schema_version_guard_tests::an_ethrexdb_database_of_v35_reopens_as_v6_with_its_receipts" \
+    "a new database" \
+    "right: 6" \
+    cargo test --locked --manifest-path "$M5X/Cargo.toml" \
+        -p ethrex-storage --features rocksdb,ethrexdb --lib \
+        -- --exact store::schema_version_guard_tests::an_ethrexdb_database_of_v35_reopens_as_v6_with_its_receipts
 
 # ---------------------------------------------------------------------------
 # Mutant 7: System-call Environment without the header slot number (EIP-7843). Only the
@@ -2005,7 +2364,7 @@ assert_cargo_killed \
         -- --exact "$BLOB_BASE_FEE_TEST"
 
 if [[ "$TLC_MUTANTS_RUN" == "1" ]]; then
-    echo "=== ALL 45 PLANTED MUTANTS KILLED (incl. EIP-6110 deposit word bounds, replayed-chain finality, system-call SLOTNUM, gas limit bounds, access list item count, guest witness headers, EIP-7918 reserve price, blob base fee past 256 bits, Chain History HistoryFileV1/TxLocatorV2/Router/Genesis/ReceiptsRoot/CL-Window, Snapshot Sync SHA-256 & HTTP Range OOM gates, HyperSync witness & tx-locator collision defense, archive 3-DB ordering & commit-failure fencing, packed-history prefix isolation, RLPx pruned stop, closure control-flow, precedence, epoch/saturation fills, split overlays, recovery head + watermark rewrite, real upstream bugs, TLC safety & isolated fairness)! Working tree untouched. ==="
+    echo "=== ALL 55 PLANTED MUTANTS KILLED (incl. EIP-6110 deposit word bounds, replayed-chain finality, system-call SLOTNUM, gas limit bounds, access list item count, guest witness headers, EIP-7918 reserve price, blob base fee past 256 bits, Chain History HistoryFileV1/TxLocatorV2/Router/Genesis/ReceiptsRoot/CL-Window, Snapshot Sync SHA-256 & HTTP Range OOM gates, HyperSync witness & tx-locator collision defense, archive 3-DB ordering & commit-failure fencing, packed-history prefix isolation, RLPx pruned stop, closure control-flow, precedence, epoch/saturation fills, split overlays, recovery head + watermark rewrite, real upstream bugs, TLC safety & isolated fairness)! Working tree untouched. ==="
 else
-    echo "=== 42/42 RUST PLANTED MUTANTS KILLED (3 TLC mutants skipped; set REQUIRE_TLC=1 to require TLC). Working tree untouched. ==="
+    echo "=== 52/52 RUST PLANTED MUTANTS KILLED (3 TLC mutants skipped; set REQUIRE_TLC=1 to require TLC). Working tree untouched. ==="
 fi

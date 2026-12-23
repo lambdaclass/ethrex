@@ -8,6 +8,15 @@ For the living roadmap and invariant registry see [ROADMAP.md](./ROADMAP.md); fo
 
 ## Unreleased
 
+### Archive restore, pruning and rollback guarantees
+- **Snapshot restore (`tooling/archive/src/snapshot_sync.rs`):** a restore holds the datadir lock, refuses a destination with any part of a database, counts on a file only once it is durable, always checks headers `0..=D` and the block the databases are of, and publishes `segments.json` last. Tar entries are matched against the names each artifact may hold, and expansion is bounded. Drift anchors 7, 7b; Mutants 5d (now killed by behavior), 5v, 5w.
+- **History pruning (`crates/storage/history_router.rs`):** the genesis segment is kept apart from the contiguous range, the locator is carried over, the floors are raised and the new generation is live before any file is unlinked, and a dry run opens the same generation. Drift anchor 7d; Mutants 5r, 5s, 5u.
+- **Decompressed history frames (`crates/storage/history_file.rs`):** one cache of bounded size for all files. Mutant 5t.
+- **Deep reorgs on RocksDB with an archive (`crates/storage/store.rs`):** the commit is synced before the archive applies the reorg, and trie commits stop until a restart when either step fails. Drift anchor 7c; Mutants 5p, 5q.
+- **Store schema versions 5 (RocksDB) and 6 (EthrexDB):** a binary that would drop the tables added since refuses the database with the engine that wrote it. Mutants 5o and 5x.
+- **Forks before the Merge:** the blockchain EF tests run them, 70,000 fixtures from Frontier to London, as an oracle independent of the archive's own tests.
+- Not covered: no test cuts power between a sync and the write after it; the order is held by the drift anchors and by injected errors.
+
 ### `P1.G2` — Deterministic VOPR Seed-Sweep Runner, Auto-Shrinking Regression Corpus & Control-Plane Fault-Injection Coverage (`soundness/p1-g2-vopr-sweep-and-shrinker`)
 - Strictly inside `soundness/` (`#![forbid(unsafe_code)]`, zero production runtime changes, zero new `unsafe`, zero new production env vars, zero root `Cargo.toml` leakage):
   1. **5-Phase Delta-Minimization Shrinker & Deterministic JSON Regression Corpus (`soundness/vopr/src/shrink.rs`, `soundness/corpus/vopr/`):**
