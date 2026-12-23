@@ -9,15 +9,17 @@
 //! libtest's failure report with it, so the logs show `FAILED` tests with no
 //! explanation.
 //!
-//! The two tests below pin the invariants of the *context*: it spawns no prewarmer,
+//! The tests below pin the invariants of the *context*: it spawns no prewarmer,
 //! and it builds no merkleization pool on a read-only path. Dropping it is
-//! synchronous too -- the executor is joined before the drop returns. The
-//! constructor-level invariants live in `tests/blockchain/merkle_pool_tests.rs`.
+//! synchronous too -- the executor is joined before the drop returns -- and stops the
+//! tasks of its sync manager and peer handlers. The constructor-level invariants live
+//! in `tests/blockchain/merkle_pool_tests.rs`.
 //!
 //! What remains at peak is almost entirely `tokio-rt-worker` threads from the
 //! per-test runtimes' blocking pools, so further headroom has to come from there.
 use ethrex_rpc::test_utils::{call_http, default_context_with_storage, setup_store};
 use std::sync::Arc;
+use std::time::Duration;
 
 /// Dropping the context must release the `Blockchain`. That is only observable once
 /// the `block_executor` thread has finished, because it holds the only other strong
@@ -45,6 +47,42 @@ async fn dropping_the_test_context_releases_its_blockchain() {
         "a thread spawned by the context still holds the Blockchain after the \
          context was dropped: teardown is asynchronous, so the context's merkle \
          pool leaks into the rest of the run"
+    );
+}
+
+/// Dropping the context must end every task of its sync manager and peer handlers. No
+/// handle being left does not end an actor, and each one left running holds its stores
+/// and message buffers until the runtime ends: a test that built a context per request
+/// grew to gigabytes that way.
+#[tokio::test]
+async fn dropping_the_test_context_ends_its_p2p_tasks() {
+    let alive_tasks = || {
+        tokio::runtime::Handle::current()
+            .metrics()
+            .num_alive_tasks()
+    };
+    let storage = setup_store().await;
+    let before = alive_tasks();
+    let context = default_context_with_storage(storage).await;
+    // Let the actors start, so their timers are running too.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(
+        alive_tasks() > before,
+        "sanity check: the context should run P2P tasks while alive"
+    );
+
+    drop(context);
+
+    let ended = tokio::time::timeout(Duration::from_secs(10), async {
+        while alive_tasks() > before {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await;
+    assert!(
+        ended.is_ok(),
+        "{} tasks of the context outlived it",
+        alive_tasks() - before
     );
 }
 
