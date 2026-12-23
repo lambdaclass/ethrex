@@ -2075,3 +2075,122 @@ async fn sync_reorg_with_unspecified_safe_finalized_clamps_to_preserved_ancestor
         "finalized at preserved ancestor A1 remains intact"
     );
 }
+
+/// Settling a deep reorg in the archive deletes the abandoned chain's history for good, so the
+/// commit that left that chain has to be on disk first. The backend and the archive note what is
+/// asked of them, in order, and the sync fails when told to.
+#[test]
+fn a_deep_reorg_is_durable_before_the_archive_applies_it() {
+    #[derive(Debug)]
+    struct Steps {
+        inner: InMemoryBackend,
+        steps: Mutex<Vec<&'static str>>,
+        sync_fails: bool,
+    }
+
+    impl StorageBackend for Steps {
+        fn clear_table(&self, table: &'static str) -> Result<(), StoreError> {
+            self.inner.clear_table(table)
+        }
+        fn begin_read(&self) -> Result<Arc<dyn StorageReadView>, StoreError> {
+            self.inner.begin_read()
+        }
+        fn begin_write(&self) -> Result<Box<dyn StorageWriteBatch>, StoreError> {
+            self.inner.begin_write()
+        }
+        fn begin_locked(
+            &self,
+            table: &'static str,
+        ) -> Result<Box<dyn crate::api::StorageLockedView>, StoreError> {
+            self.inner.begin_locked(table)
+        }
+        fn create_checkpoint(&self, path: &std::path::Path) -> Result<(), StoreError> {
+            self.inner.create_checkpoint(path)
+        }
+        fn sync_wal(&self) -> Result<(), StoreError> {
+            self.steps.lock().unwrap().push("sync");
+            if self.sync_fails {
+                return Err(StoreError::Custom("simulated sync error".into()));
+            }
+            Ok(())
+        }
+    }
+
+    impl crate::archive::ArchiveBackend for Steps {
+        fn on_before_commit(
+            &self,
+            _reorg_heights: Option<(BlockNumber, BlockNumber)>,
+            _layers: &[crate::archive::ArchiveCommitLayer],
+            _disk_edge_block: Option<BlockNumber>,
+            _irreversible_upto: Option<BlockNumber>,
+        ) -> Result<(), StoreError> {
+            unreachable!("only settles")
+        }
+        fn on_after_commit(
+            &self,
+            _reorg_heights: Option<(BlockNumber, BlockNumber)>,
+        ) -> Result<(), StoreError> {
+            self.steps.lock().unwrap().push("apply");
+            Ok(())
+        }
+        fn reconcile_to(
+            &self,
+            _disk_edge_block: BlockNumber,
+            _disk_edge_hash: Option<H256>,
+        ) -> Result<(), StoreError> {
+            unreachable!("only settles")
+        }
+        fn oldest_archived_block(&self) -> Result<Option<BlockNumber>, StoreError> {
+            Ok(None)
+        }
+        fn highest_archived_block(&self) -> Result<Option<BlockNumber>, StoreError> {
+            Ok(None)
+        }
+        fn supports_proofs(&self) -> bool {
+            false
+        }
+        fn has_historical_state(
+            &self,
+            _block_number: BlockNumber,
+            _state_root: H256,
+            _disk_edge_block: BlockNumber,
+            _disk_edge_hash: Option<H256>,
+            _live_snapshot: &dyn StorageReadView,
+        ) -> Result<bool, StoreError> {
+            Ok(false)
+        }
+        fn state_view(
+            &self,
+            _block_number: BlockNumber,
+            _state_root: H256,
+            _disk_edge_block: BlockNumber,
+            _disk_edge_hash: Option<H256>,
+            _live_snapshot: Arc<dyn StorageReadView>,
+        ) -> Result<Option<Box<dyn crate::archive::HistoricalStateView>>, StoreError> {
+            Ok(None)
+        }
+    }
+
+    let settle = |reorg_heights, sync_fails| {
+        let both = Steps {
+            inner: InMemoryBackend::open().unwrap(),
+            steps: Mutex::default(),
+            sync_fails,
+        };
+        let settled = settle_archive_reorg(&both, &both, reorg_heights).is_ok();
+        (settled, both.steps.into_inner().unwrap())
+    };
+
+    assert_eq!(
+        settle(Some((3, 5)), false),
+        (true, vec!["sync", "apply"]),
+        "a reorg"
+    );
+    assert_eq!(
+        settle(Some((3, 5)), true),
+        (false, vec!["sync"]),
+        "a reorg that could not be made durable"
+    );
+    // A commit that only extends the chain is not worth a sync of its own.
+    assert_eq!(settle(None, true), (true, vec!["apply"]), "no reorg");
+}

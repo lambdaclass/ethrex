@@ -222,17 +222,24 @@ const DEAD: &str = "the node died after the main commit of a deep reorg";
 /// its last one. Without that, a later commit pass (the replayed blocks' own flushes can reach
 /// the persist worker after the reorg's forkchoice update has moved the safe-commit root)
 /// would archive on top of a reorg that was never applied: a state no crash can produce.
+///
+/// With `reports` set, the process lives on instead, and is told that applying the reorg failed.
+/// What it commits after that is refused all the same, but counted: there must be none.
 #[derive(Debug)]
 struct DiesAfterMainCommit {
     archive: std::sync::Arc<ethrex_archive::RocksDbArchiveStore>,
     dead: std::sync::atomic::AtomicBool,
+    reports: bool,
+    commits_after: std::sync::atomic::AtomicU64,
 }
 
 impl DiesAfterMainCommit {
-    fn new(archive: std::sync::Arc<ethrex_archive::RocksDbArchiveStore>) -> Self {
+    fn new(archive: std::sync::Arc<ethrex_archive::RocksDbArchiveStore>, reports: bool) -> Self {
         Self {
             archive,
             dead: std::sync::atomic::AtomicBool::new(false),
+            reports,
+            commits_after: std::sync::atomic::AtomicU64::new(0),
         }
     }
 }
@@ -246,6 +253,8 @@ impl ArchiveBackend for DiesAfterMainCommit {
         irreversible_upto: Option<u64>,
     ) -> Result<(), ethrex_storage::error::StoreError> {
         if self.dead.load(std::sync::atomic::Ordering::Acquire) {
+            self.commits_after
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
             return Err(ethrex_storage::error::StoreError::Custom(DEAD.to_string()));
         }
         self.archive
@@ -258,6 +267,9 @@ impl ArchiveBackend for DiesAfterMainCommit {
     ) -> Result<(), ethrex_storage::error::StoreError> {
         if reorg_heights.is_some() {
             self.dead.store(true, std::sync::atomic::Ordering::Release);
+            if self.reports {
+                return Err(ethrex_storage::error::StoreError::Custom(DEAD.to_string()));
+            }
             return Ok(());
         }
         self.archive.on_after_commit(reorg_heights)
@@ -325,15 +337,27 @@ impl ArchiveBackend for DiesAfterMainCommit {
 /// it. On restart the archive sees the disk holds the new chain and applies the staged reorg.
 #[tokio::test(flavor = "multi_thread")]
 async fn crash_after_the_reorg_commit_is_recovered_on_restart() {
+    reorg_the_archive_does_not_apply_is_recovered_on_restart(false).await;
+}
+
+/// The archive cannot apply a deep reorg that the main database committed, and the node goes on.
+/// The layers it committed are still in its cache, and the values on disk are the ones after
+/// them: committing them again would archive those as the values before. So nothing is committed
+/// any more, and the restart recovers as after a crash.
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_is_committed_after_the_archive_failed_to_apply_a_reorg() {
+    reorg_the_archive_does_not_apply_is_recovered_on_restart(true).await;
+}
+
+async fn reorg_the_archive_does_not_apply_is_recovered_on_restart(reports: bool) {
     let dir = tempfile::tempdir().expect("temp dir");
     let archive = std::sync::Arc::new(
         ethrex_archive::RocksDbArchiveStore::open(dir.path().join("archive"), ArchiveMode::Full)
             .expect("open archive"),
     );
+    let dying = std::sync::Arc::new(DiesAfterMainCommit::new(archive.clone(), reports));
     let config = ethrex_storage::StoreConfig {
-        archive: Some(std::sync::Arc::new(DiesAfterMainCommit::new(
-            archive.clone(),
-        ))),
+        archive: Some(dying.clone()),
         ..ethrex_storage::StoreConfig::with_rocksdb_block_cache_size(64 * 1024 * 1024)
     };
     let mut store = Store::new_with_config(
@@ -374,12 +398,39 @@ async fn crash_after_the_reorg_commit_is_recovered_on_restart() {
     let a_edge = store.disk_edge_block().expect("edge").expect("committed");
 
     let head_b = chain_b.last().expect("chain B").header.clone();
-    apply_fork_choice_with_deep_reorg(&blockchain, head_b.hash(), H256::zero(), H256::zero())
-        .await
-        .expect("deep reorg onto chain B");
+    let reorg =
+        apply_fork_choice_with_deep_reorg(&blockchain, head_b.hash(), H256::zero(), H256::zero())
+            .await;
+    // What the node says of the commits it refuses once the archive failed.
+    let is_refusal = |error: &str| {
+        error.contains(DEAD)
+            || (reports && error.contains("trie persistence state is indeterminate"))
+    };
+    if let Err(error) = reorg {
+        assert!(reports && is_refusal(&error.to_string()), "reorg: {error}");
+    }
     // A replayed block flushed after the death reports its refused commit here.
     if let Err(error) = store.wait_for_persistence_idle().await {
-        assert!(error.to_string().contains(DEAD), "flush: {error}");
+        assert!(is_refusal(&error.to_string()), "flush: {error}");
+    }
+    if reports {
+        assert!(
+            dying.dead.load(std::sync::atomic::Ordering::Acquire),
+            "the archive never got to apply the reorg"
+        );
+        // Asked for outright, a commit is refused before it reaches the archive.
+        let error = store
+            .commit_through_head()
+            .await
+            .expect_err("a commit after the failure");
+        assert!(is_refusal(&error.to_string()), "commit: {error}");
+        assert_eq!(
+            dying
+                .commits_after
+                .load(std::sync::atomic::Ordering::Acquire),
+            0,
+            "commits reached the archive after it failed to apply the reorg"
+        );
     }
     assert_eq!(
         store.disk_edge_block().expect("edge"),
@@ -392,9 +443,15 @@ async fn crash_after_the_reorg_commit_is_recovered_on_restart() {
         Some(a_edge)
     );
 
-    store.shutdown().await.expect("shut down");
+    if let Err(error) = store.shutdown().await {
+        assert!(
+            reports && is_refusal(&error.to_string()),
+            "shut down: {error}"
+        );
+    }
     drop(blockchain);
     drop(store);
+    drop(dying);
     drop(archive);
 
     let (store, archive) = common::open_store(dir.path(), ArchiveMode::Full);

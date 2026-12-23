@@ -30162,7 +30162,6 @@ fn commit_to_disk_inner(
             }
             drop(replay_prune_guard);
             if result.is_ok() {
-                drop(_outcome_guard);
                 crash_point!(TrieAfterWrite, top, detail);
                 if deleted_deep_reorg_marker && let Some(trust) = fkv_trust {
                     trust
@@ -30170,8 +30169,16 @@ fn commit_to_disk_inner(
                         .store(false, Ordering::SeqCst);
                 }
                 if let Some(archive) = archive {
-                    result = archive.on_after_commit(reorg_heights);
+                    result = settle_archive_reorg(backend, archive, reorg_heights);
+                    // The archive no longer follows the database, and the layers just committed
+                    // are still in the cache: committing them again would read the state after
+                    // them as the state before. Nothing more is committed until a restart
+                    // reconciles the two.
+                    if result.is_err() {
+                        commits.mark_indeterminate();
+                    }
                 }
+                drop(_outcome_guard);
             } else {
                 // An ambiguous commit error may have durably landed on disk; permanently fence
                 // subsequent trie commits until restart so a retry never overwrites reverse journals
@@ -30228,6 +30235,21 @@ fn commit_to_disk_inner(
     });
     committing.finish(committed_disk_root);
     Ok(())
+}
+
+/// Has the archive apply the deep reorg over `reorg_heights` that the write batch just committed
+/// left behind, if there is one. That durably deletes the history of the abandoned chain, so the
+/// commit is made durable first: after a power loss that undid it, the database would be back on
+/// that chain with its history gone.
+fn settle_archive_reorg(
+    backend: &dyn StorageBackend,
+    archive: &dyn crate::archive::ArchiveBackend,
+    reorg_heights: Option<(BlockNumber, BlockNumber)>,
+) -> Result<(), StoreError> {
+    if reorg_heights.is_some() {
+        backend.sync_wal()?;
+    }
+    archive.on_after_commit(reorg_heights)
 }
 
 /// Highest block number whose layer [`commit_to_disk`] may commit without a journal
