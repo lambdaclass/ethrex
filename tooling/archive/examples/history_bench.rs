@@ -192,8 +192,8 @@ fn bench_repack_config(
 
     // Open both readers and run full parallel frame SHA-256 + Zstd verification.
     let tv = Instant::now();
-    let br = HistoryFileReader::open_with_cache(&bodies_path, 32).map_err(|e| e.to_string())?;
-    let rr = HistoryFileReader::open_with_cache(&rcpts_path, 32).map_err(|e| e.to_string())?;
+    let br = HistoryFileReader::open(&bodies_path).map_err(|e| e.to_string())?;
+    let rr = HistoryFileReader::open(&rcpts_path).map_err(|e| e.to_string())?;
     let vb = br.verify_all_frames().map_err(|e| e.to_string())?;
     let vr = rr.verify_all_frames().map_err(|e| e.to_string())?;
     if vb != epoch.blocks.len() as u64 || vr != epoch.blocks.len() as u64 {

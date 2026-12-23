@@ -6008,11 +6008,7 @@ impl Store {
                     }
                 }
             }
-            txn.put(
-                CHAIN_DATA,
-                &chain_data_key(ChainDataIndex::EarliestBlockNumber),
-                &new_earliest.to_le_bytes(),
-            )?;
+            stage_history_frontier(read.as_ref(), txn.as_mut(), new_earliest)?;
             if let Some(floor) = tx_index_floor {
                 txn.put(
                     CHAIN_DATA,
@@ -8030,14 +8026,21 @@ impl Store {
         Ok(())
     }
 
-    /// Update earliest block number (allows lowering during reverse-time backfill).
+    /// Records `block_number` as the lowest block from which the body and receipts of every
+    /// block are kept (allows lowering during reverse-time backfill).
     pub async fn update_earliest_block_number(
         &self,
         block_number: BlockNumber,
     ) -> Result<(), StoreError> {
-        let key = chain_data_key(ChainDataIndex::EarliestBlockNumber);
-        let value = block_number.to_le_bytes().to_vec();
-        self.write_async(CHAIN_DATA, key, value).await
+        let backend = self.backend.clone();
+        tokio::task::spawn_blocking(move || {
+            let read = backend.begin_read()?;
+            let mut txn = backend.begin_write()?;
+            stage_history_frontier(read.as_ref(), txn.as_mut(), block_number)?;
+            txn.commit()
+        })
+        .await
+        .map_err(|e| StoreError::Custom(format!("update earliest block task panicked: {e}")))?
     }
 
     /// Explicit alias for [`Self::update_earliest_block_number`] used by reverse-time history
@@ -8047,39 +8050,6 @@ impl Store {
         block_number: BlockNumber,
     ) -> Result<(), StoreError> {
         self.update_earliest_block_number(block_number).await
-    }
-
-    /// Monotonically advances `EarliestBlockNumber` upward (for EIP-4444 rolling pruning).
-    /// Never lowers an already-higher persisted floor.
-    pub async fn advance_earliest_block_number(
-        &self,
-        block_number: BlockNumber,
-    ) -> Result<BlockNumber, StoreError> {
-        let backend = self.backend.clone();
-        tokio::task::spawn_blocking(move || {
-            let current = backend
-                .begin_read()?
-                .get(
-                    CHAIN_DATA,
-                    &chain_data_key(ChainDataIndex::EarliestBlockNumber),
-                )?
-                .map(decode_block_number)
-                .transpose()?
-                .unwrap_or(0);
-            let next = current.max(block_number);
-            if next != current || current == 0 && block_number == 0 {
-                let mut txn = backend.begin_write()?;
-                txn.put(
-                    CHAIN_DATA,
-                    &chain_data_key(ChainDataIndex::EarliestBlockNumber),
-                    &next.to_le_bytes(),
-                )?;
-                txn.commit()?;
-            }
-            Ok(next)
-        })
-        .await
-        .map_err(|e| StoreError::Custom(format!("advance earliest block task panicked: {e}")))?
     }
 
     /// Atomically publishes verified history coverage bounds after mounting an immutable
@@ -8138,6 +8108,42 @@ impl Store {
         })
         .await
         .map_err(|e| StoreError::Custom(format!("mounted history bounds task panicked: {e}")))?
+    }
+
+    /// Deletes the mounted history segments under `datadir` that end below `barrier_block`, once
+    /// every reader is told that what they held is gone. See
+    /// [`crate::history_router::prune_mounted_segments_below`].
+    pub async fn prune_mounted_history(
+        &self,
+        datadir: &Path,
+        barrier_block: BlockNumber,
+        dry_run: bool,
+    ) -> Result<Option<crate::history_router::HistoryPruneReport>, StoreError> {
+        let backend = self.backend.clone();
+        let datadir = datadir.to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            let report = crate::history_router::prune_mounted_segments_below(
+                &datadir,
+                barrier_block,
+                dry_run,
+                |floor| raise_history_floors(backend.as_ref(), floor),
+            )?;
+            if let Some(generation) = report.as_ref().and_then(|report| report.new_generation) {
+                let router =
+                    crate::history_router::HistorySegmentRouter::open_active(&datadir, None, None)?;
+                backend.set_mounted_history(router.map(|router| router as _))?;
+                let mut txn = backend.begin_write()?;
+                txn.put(
+                    CHAIN_DATA,
+                    &chain_data_key(ChainDataIndex::ActiveHistoryGeneration),
+                    &generation.to_le_bytes(),
+                )?;
+                txn.commit()?;
+            }
+            Ok(report)
+        })
+        .await
+        .map_err(|e| StoreError::Custom(format!("history prune task panicked: {e}")))?
     }
 
     /// Returns the currently mounted immutable chain-history router, if any.
@@ -8382,12 +8388,9 @@ impl Store {
     ) -> Result<(), StoreError> {
         let backend = self.backend.clone();
         tokio::task::spawn_blocking(move || {
+            let read = backend.begin_read()?;
             let mut txn = backend.begin_write()?;
-            txn.put(
-                CHAIN_DATA,
-                &chain_data_key(ChainDataIndex::EarliestBlockNumber),
-                &earliest_block.to_le_bytes(),
-            )?;
+            stage_history_frontier(read.as_ref(), txn.as_mut(), earliest_block)?;
             txn.put(
                 CHAIN_DATA,
                 &chain_data_key(ChainDataIndex::TxIndexFloor),
@@ -24638,6 +24641,57 @@ enum PersistMessage {
     },
 }
 
+/// Stages `block_number` as the lowest block from which the body and receipts of every block are
+/// kept. The body and receipt floors are recorded only where they once differed from it, in a
+/// database that mounted history files or was restored from a snapshot. Readers go by the
+/// highest of the three, so a recorded floor has to move along or the blocks below it, just
+/// filled in, would still read as pruned.
+fn stage_history_frontier(
+    read: &dyn StorageReadView,
+    txn: &mut dyn StorageWriteBatch,
+    block_number: BlockNumber,
+) -> Result<(), StoreError> {
+    let value = block_number.to_le_bytes();
+    txn.put(
+        CHAIN_DATA,
+        &chain_data_key(ChainDataIndex::EarliestBlockNumber),
+        &value,
+    )?;
+    for floor in [ChainDataIndex::BodyFloor, ChainDataIndex::ReceiptFloor] {
+        let key = chain_data_key(floor);
+        if read.get(CHAIN_DATA, &key)?.is_some() {
+            txn.put(CHAIN_DATA, &key, &value)?;
+        }
+    }
+    Ok(())
+}
+
+/// Durably records that no body, receipt or transaction location below `floor` is served, the
+/// genesis block aside. A floor already above it stays.
+fn raise_history_floors(
+    backend: &dyn StorageBackend,
+    floor: BlockNumber,
+) -> Result<(), StoreError> {
+    let read = backend.begin_read()?;
+    let mut txn = backend.begin_write()?;
+    for index in [
+        ChainDataIndex::EarliestBlockNumber,
+        ChainDataIndex::BodyFloor,
+        ChainDataIndex::ReceiptFloor,
+        ChainDataIndex::TxIndexFloor,
+    ] {
+        let key = chain_data_key(index);
+        let current = read
+            .get(CHAIN_DATA, &key)?
+            .map(decode_block_number)
+            .transpose()?;
+        let raised = current.map_or(floor, |current| current.max(floor));
+        txn.put(CHAIN_DATA, &key, &raised.to_le_bytes())?;
+    }
+    txn.commit()?;
+    backend.sync_wal()
+}
+
 /// Write one block's header, body, number, and tx locations into an open batch.
 /// Shared by [`Store::add_blocks`] (sync import) and [`flush_block_data`]
 /// (deferred flush) so the on-disk encoding stays in lockstep. Receipts and codes
@@ -36815,7 +36869,21 @@ mod backfill_write_tests {
     /// is then locatable for its (canonical) block.
     #[tokio::test]
     async fn writes_data_indexes_txs_and_lowers_frontier() {
+        for floors_recorded in [false, true] {
+            writes_data_and_lowers_every_floor(floors_recorded).await;
+        }
+    }
+
+    /// The body and receipt floors are recorded in a database that mounted history files or was
+    /// restored from a snapshot, and only there.
+    async fn writes_data_and_lowers_every_floor(floors_recorded: bool) {
         let store = Store::new("", EngineType::InMemory).expect("in-memory store");
+        if floors_recorded {
+            store
+                .publish_mounted_history_bounds(100, 100, None, 100, 1)
+                .await
+                .unwrap();
+        }
         store.update_earliest_block_number(100).await.unwrap();
 
         let header = test_header(99);
@@ -36853,6 +36921,9 @@ mod backfill_write_tests {
             99,
             "frontier must be lowered atomically with the data write"
         );
+        let lowered = floors_recorded.then_some(99);
+        assert_eq!(store.get_body_floor().await.unwrap(), lowered);
+        assert_eq!(store.get_receipt_floor().await.unwrap(), lowered);
         assert!(
             store.get_block_body_by_hash(hash).await.unwrap().is_some(),
             "body must be stored"

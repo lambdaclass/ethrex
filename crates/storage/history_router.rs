@@ -23,9 +23,9 @@
 //! - Safe single-component filenames under `objects/` (no traversal, no symlinks).
 //! - Crash-atomic generation switching: new `generations/<gen>/history.json` is written,
 //!   fsynced, and verified by reopening before `CURRENT` is atomically renamed into place.
-//! - O(1) `unlink()` pruning: only objects unreferenced by the newly durable `CURRENT`
-//!   generation are unlinked; genesis block `#0` is never pruned (`LOWEST_PRUNABLE_BLOCK = 1`);
-//!   `dry_run = true` performs zero mutations.
+//! - O(1) `unlink()` pruning: the retention floors are raised and the new generation is live,
+//!   both durably, before any object only older generations list is unlinked; genesis block `#0`
+//!   is never pruned (`LOWEST_PRUNABLE_BLOCK = 1`); `dry_run = true` performs zero mutations.
 
 use std::{
     collections::HashSet,
@@ -44,7 +44,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     error::StoreError,
-    history_file::{HistoryComponent, HistoryFileReader},
+    history_file::{HistoryComponent, HistoryFileReader, HistoryFrameCache},
     tx_locator_v2::{CompactTxLocatorV2, TxLocatorCandidate},
 };
 
@@ -132,6 +132,8 @@ pub struct HistoryGenerationManifest {
     pub generation: u64,
     pub chain_id: u64,
     pub genesis_hash: H256,
+    /// The range `segments` covers. `last_block` is the block before `first_block` when every
+    /// segment has been pruned.
     pub first_block: BlockNumber,
     pub last_block: BlockNumber,
     pub body_floor: BlockNumber,
@@ -139,9 +141,38 @@ pub struct HistoryGenerationManifest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tx_index_floor: Option<BlockNumber>,
     pub verified_through: BlockNumber,
+    /// The segment of the genesis block, once pruning removed the ones right above it and it no
+    /// longer joins `segments`. Only the genesis block is read from it: the rest of its blocks
+    /// are below the retention floor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub genesis_segment: Option<MountedHistorySegmentDescriptor>,
+    /// Contiguous, ascending.
     pub segments: Vec<MountedHistorySegmentDescriptor>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub locator_dir: Option<String>,
+}
+
+impl MountedHistorySegmentDescriptor {
+    /// File names under `objects/` this segment is made of.
+    fn objects(&self) -> impl Iterator<Item = &str> {
+        [
+            Some(self.bodies_object.as_str()),
+            Some(self.receipts_object.as_str()),
+            self.bals_object.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+    }
+}
+
+impl HistoryGenerationManifest {
+    /// File names under `objects/` this generation needs.
+    fn objects(&self) -> impl Iterator<Item = &str> {
+        self.genesis_segment
+            .iter()
+            .chain(&self.segments)
+            .flat_map(MountedHistorySegmentDescriptor::objects)
+    }
 }
 
 /// Dry-run or executed report for O(1) `unlink()` segment pruning.
@@ -153,7 +184,8 @@ pub struct HistoryPruneReport {
     pub new_generation: Option<u64>,
     pub pruned_segments: Vec<String>,
     pub reclaimed_bytes: u64,
-    pub retained_first_block: Option<BlockNumber>,
+    /// The lowest block whose history is kept, the genesis block aside.
+    pub retained_first_block: BlockNumber,
 }
 
 fn validate_safe_filename(name: &str, label: &str) -> Result<(), StoreError> {
@@ -196,10 +228,38 @@ struct MountedSegment {
     bals: Option<HistoryFileReader>,
 }
 
+impl MountedSegment {
+    fn open(
+        objects: &Path,
+        manifest: &HistoryGenerationManifest,
+        descriptor: &MountedHistorySegmentDescriptor,
+        frame_cache: &Arc<HistoryFrameCache>,
+    ) -> Result<Self, StoreError> {
+        let open = |object: &str, component: HistoryComponent| {
+            validate_safe_filename(object, "history object")?;
+            let reader =
+                HistoryFileReader::open_with_cache(&objects.join(object), Arc::clone(frame_cache))?;
+            verify_reader_matches_descriptor(&reader, component, manifest, descriptor)?;
+            Ok::<_, StoreError>(reader)
+        };
+        Ok(Self {
+            bodies: open(&descriptor.bodies_object, HistoryComponent::Bodies)?,
+            receipts: open(&descriptor.receipts_object, HistoryComponent::Receipts)?,
+            bals: descriptor
+                .bals_object
+                .as_deref()
+                .map(|object| open(object, HistoryComponent::BlockAccessLists))
+                .transpose()?,
+            descriptor: descriptor.clone(),
+        })
+    }
+}
+
 /// Immutable multi-segment router over verified [`HistoryFileReader`]s and an optional
 /// [`CompactTxLocatorV2`].
 pub struct HistorySegmentRouter {
     manifest: HistoryGenerationManifest,
+    genesis_segment: Option<MountedSegment>,
     segments: Vec<MountedSegment>,
     locator: Option<CompactTxLocatorV2>,
     has_bals: bool,
@@ -272,78 +332,70 @@ impl HistorySegmentRouter {
         verify_full_locator_sha256: bool,
     ) -> Result<Self, StoreError> {
         let gen_dir = generation_dir(datadir, generation);
-        let manifest_path = gen_dir.join(HISTORY_GENERATION_MANIFEST_FILE);
-        let meta = fs::symlink_metadata(&manifest_path)
-            .map_err(|e| StoreError::Custom(format!("stat {}: {e}", manifest_path.display())))?;
-        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        let manifest = read_generation_manifest(&gen_dir)?;
+        if manifest.generation != generation {
             return Err(StoreError::Custom(format!(
-                "refusing symlinked or non-file {}",
-                manifest_path.display()
+                "history generation mismatch: manifest claims {}, dir is {generation}",
+                manifest.generation
             )));
         }
-        let raw = fs::read(&manifest_path)
-            .map_err(|e| StoreError::Custom(format!("read {}: {e}", manifest_path.display())))?;
-        let manifest: HistoryGenerationManifest = serde_json::from_slice(&raw).map_err(|e| {
-            StoreError::Custom(format!("malformed {}: {e}", manifest_path.display()))
-        })?;
-        validate_generation_manifest(
-            &manifest,
-            generation,
-            expected_chain_id,
-            expected_genesis_hash,
-        )?;
-
-        let objs = objects_dir(datadir);
-        let mut segments = Vec::with_capacity(manifest.segments.len());
-        let mut all_have_bals = !manifest.segments.is_empty();
-        for desc in &manifest.segments {
-            validate_safe_filename(&desc.bodies_object, "bodies_object")?;
-            validate_safe_filename(&desc.receipts_object, "receipts_object")?;
-            let bodies_path = objs.join(&desc.bodies_object);
-            let receipts_path = objs.join(&desc.receipts_object);
-
-            let bodies = HistoryFileReader::open(&bodies_path)?;
-            verify_reader_matches_descriptor(&bodies, HistoryComponent::Bodies, &manifest, desc)?;
-
-            let receipts = HistoryFileReader::open(&receipts_path)?;
-            verify_reader_matches_descriptor(
-                &receipts,
-                HistoryComponent::Receipts,
-                &manifest,
-                desc,
-            )?;
-
-            let bals = match &desc.bals_object {
-                Some(bals_name) => {
-                    validate_safe_filename(bals_name, "bals_object")?;
-                    let bals_reader = HistoryFileReader::open(&objs.join(bals_name))?;
-                    verify_reader_matches_descriptor(
-                        &bals_reader,
-                        HistoryComponent::BlockAccessLists,
-                        &manifest,
-                        desc,
-                    )?;
-                    Some(bals_reader)
-                }
-                None => {
-                    all_have_bals = false;
-                    None
-                }
-            };
-
-            segments.push(MountedSegment {
-                descriptor: desc.clone(),
-                bodies,
-                receipts,
-                bals,
-            });
+        if let Some(cid) = expected_chain_id
+            && manifest.chain_id != cid
+        {
+            return Err(StoreError::Custom(format!(
+                "history generation chain_id {} != expected {cid}",
+                manifest.chain_id
+            )));
         }
+        if let Some(gen_hash) = expected_genesis_hash
+            && manifest.genesis_hash != gen_hash
+        {
+            return Err(StoreError::Custom(format!(
+                "history generation genesis_hash {:#x} != expected {gen_hash:#x}",
+                manifest.genesis_hash
+            )));
+        }
+        Self::open(
+            datadir,
+            manifest,
+            &gen_dir,
+            verify_full_locator_sha256,
+            &HistoryFrameCache::shared(),
+        )
+    }
+
+    /// Checks `manifest` and opens every file it lists, with its locator read from
+    /// `locator_parent`. Every segment keeps the frames read from it in `frame_cache`.
+    fn open(
+        datadir: &Path,
+        manifest: HistoryGenerationManifest,
+        locator_parent: &Path,
+        verify_full_locator_sha256: bool,
+        frame_cache: &Arc<HistoryFrameCache>,
+    ) -> Result<Self, StoreError> {
+        validate_generation_manifest(&manifest)?;
+        let objects = objects_dir(datadir);
+        let open_segment =
+            |descriptor| MountedSegment::open(&objects, &manifest, descriptor, frame_cache);
+        let genesis_segment = manifest
+            .genesis_segment
+            .as_ref()
+            .map(open_segment)
+            .transpose()?;
+        let segments = manifest
+            .segments
+            .iter()
+            .map(open_segment)
+            .collect::<Result<Vec<_>, _>>()?;
+        let has_bals = !segments.is_empty() && segments.iter().all(|seg| seg.bals.is_some());
 
         let locator = match &manifest.locator_dir {
             Some(rel_dir) => {
                 validate_safe_filename(rel_dir, "locator_dir")?;
-                let loc =
-                    CompactTxLocatorV2::open(&gen_dir.join(rel_dir), verify_full_locator_sha256)?;
+                let loc = CompactTxLocatorV2::open(
+                    &locator_parent.join(rel_dir),
+                    verify_full_locator_sha256,
+                )?;
                 if let Some(floor) = manifest.tx_index_floor
                     && (loc.first_block() > floor || loc.last_block() < manifest.verified_through)
                 {
@@ -370,9 +422,10 @@ impl HistorySegmentRouter {
 
         Ok(Self {
             manifest,
+            genesis_segment,
             segments,
             locator,
-            has_bals: all_have_bals,
+            has_bals,
         })
     }
 
@@ -381,6 +434,9 @@ impl HistorySegmentRouter {
     }
 
     fn locate_segment(&self, number: BlockNumber) -> Option<&MountedSegment> {
+        if number == 0 && self.genesis_segment.is_some() {
+            return self.genesis_segment.as_ref();
+        }
         if self.segments.is_empty()
             || number < self.manifest.first_block
             || number > self.manifest.last_block
@@ -434,10 +490,13 @@ impl MountedHistory for HistorySegmentRouter {
     }
 
     fn transaction_candidates(&self, tx_hash: H256) -> Result<Vec<TxLocatorCandidate>, StoreError> {
-        match &self.locator {
-            Some(loc) => loc.lookup_candidates(tx_hash),
-            None => Ok(Vec::new()),
-        }
+        let Some(locator) = &self.locator else {
+            return Ok(Vec::new());
+        };
+        // The locator still names the transactions of the segments pruned since it was built.
+        let mut candidates = locator.lookup_candidates(tx_hash)?;
+        candidates.retain(|candidate| self.locate_segment(candidate.block_number).is_some());
+        Ok(candidates)
     }
 
     fn coverage(&self) -> MountedHistoryCoverage {
@@ -455,38 +514,38 @@ impl MountedHistory for HistorySegmentRouter {
     }
 }
 
-fn validate_generation_manifest(
-    manifest: &HistoryGenerationManifest,
-    expected_generation: u64,
-    expected_chain_id: Option<u64>,
-    expected_genesis_hash: Option<H256>,
-) -> Result<(), StoreError> {
+fn read_generation_manifest(gen_dir: &Path) -> Result<HistoryGenerationManifest, StoreError> {
+    let manifest_path = gen_dir.join(HISTORY_GENERATION_MANIFEST_FILE);
+    let meta = fs::symlink_metadata(&manifest_path)
+        .map_err(|e| StoreError::Custom(format!("stat {}: {e}", manifest_path.display())))?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(StoreError::Custom(format!(
+            "refusing symlinked or non-file {}",
+            manifest_path.display()
+        )));
+    }
+    let raw = fs::read(&manifest_path)
+        .map_err(|e| StoreError::Custom(format!("read {}: {e}", manifest_path.display())))?;
+    serde_json::from_slice(&raw)
+        .map_err(|e| StoreError::Custom(format!("malformed {}: {e}", manifest_path.display())))
+}
+
+fn validate_generation_manifest(manifest: &HistoryGenerationManifest) -> Result<(), StoreError> {
     if manifest.schema_version != HISTORY_GENERATION_SCHEMA_VERSION {
         return Err(StoreError::Custom(format!(
             "unsupported history generation schema_version {}",
             manifest.schema_version
         )));
     }
-    if manifest.generation != expected_generation {
-        return Err(StoreError::Custom(format!(
-            "history generation mismatch: manifest claims {}, dir is {expected_generation}",
-            manifest.generation
-        )));
-    }
-    if let Some(cid) = expected_chain_id
-        && manifest.chain_id != cid
+    if let Some(seg) = &manifest.genesis_segment
+        && (seg.first_block != 0
+            || seg.first_hash != manifest.genesis_hash
+            || seg.last_block >= manifest.first_block)
     {
         return Err(StoreError::Custom(format!(
-            "history generation chain_id {} != expected {cid}",
-            manifest.chain_id
-        )));
-    }
-    if let Some(gen_hash) = expected_genesis_hash
-        && manifest.genesis_hash != gen_hash
-    {
-        return Err(StoreError::Custom(format!(
-            "history generation genesis_hash {:#x} != expected {gen_hash:#x}",
-            manifest.genesis_hash
+            "genesis history segment '{}' ({}..={}, first hash {:#x}) does not start at the \
+             genesis block or reaches the retained blocks from {}",
+            seg.id, seg.first_block, seg.last_block, seg.first_hash, manifest.first_block
         )));
     }
     if manifest.segments.is_empty() {
@@ -597,80 +656,192 @@ pub fn publish_history_generation(
     manifest: &HistoryGenerationManifest,
     verify_full_locator_sha256: bool,
 ) -> Result<Arc<HistorySegmentRouter>, StoreError> {
-    let root = chain_history_root(datadir);
-    let gen_dir = generation_dir(datadir, manifest.generation);
-    fs::create_dir_all(&gen_dir)
-        .map_err(|e| StoreError::Custom(format!("create {}: {e}", gen_dir.display())))?;
-    fs::create_dir_all(objects_dir(datadir))
-        .map_err(|e| StoreError::Custom(format!("create objects dir: {e}")))?;
+    // Opened BEFORE flipping CURRENT so an invalid generation can NEVER go live.
+    let router = stage_history_generation(datadir, manifest, verify_full_locator_sha256)?;
+    activate_history_generation(datadir, manifest.generation)?;
+    Ok(Arc::new(router))
+}
 
+/// Durably writes the manifest of a generation that is not live, and opens it.
+fn stage_history_generation(
+    datadir: &Path,
+    manifest: &HistoryGenerationManifest,
+    verify_full_locator_sha256: bool,
+) -> Result<HistorySegmentRouter, StoreError> {
+    let gen_dir = generation_dir(datadir, manifest.generation);
+    create_dir_all(&gen_dir)?;
+    create_dir_all(&objects_dir(datadir))?;
     let json = serde_json::to_vec_pretty(manifest)
         .map_err(|e| StoreError::Custom(format!("serialize history generation manifest: {e}")))?;
-    let manifest_path = gen_dir.join(HISTORY_GENERATION_MANIFEST_FILE);
-    let tmp_manifest = gen_dir.join(format!(
-        ".{HISTORY_GENERATION_MANIFEST_FILE}.tmp.{}",
-        std::process::id()
-    ));
-    let mut f = File::create(&tmp_manifest)
-        .map_err(|e| StoreError::Custom(format!("create {}: {e}", tmp_manifest.display())))?;
-    f.write_all(&json)
-        .map_err(|e| StoreError::Custom(format!("write {}: {e}", tmp_manifest.display())))?;
-    f.sync_data()
-        .map_err(|e| StoreError::Custom(format!("fsync {}: {e}", tmp_manifest.display())))?;
-    drop(f);
-    fs::rename(&tmp_manifest, &manifest_path).map_err(|e| {
-        let _ = fs::remove_file(&tmp_manifest);
-        StoreError::Custom(format!("rename {}: {e}", manifest_path.display()))
-    })?;
-    if let Ok(d) = File::open(&gen_dir) {
-        let _ = d.sync_all();
+    write_file_atomic(&gen_dir, HISTORY_GENERATION_MANIFEST_FILE, &json)?;
+    let root = chain_history_root(datadir);
+    for dir in [&root.join(CHAIN_HISTORY_GENERATIONS_DIR), &root, datadir] {
+        sync_dir(dir)?;
     }
-
-    // Reopen and validate BEFORE flipping CURRENT so an invalid generation can NEVER go live.
-    let router = HistorySegmentRouter::open_generation(
+    HistorySegmentRouter::open_generation(
         datadir,
         manifest.generation,
         Some(manifest.chain_id),
         Some(manifest.genesis_hash),
         verify_full_locator_sha256,
-    )?;
+    )
+}
 
-    let current_path = root.join(CHAIN_HISTORY_CURRENT_FILE);
-    let tmp_current = root.join(format!(
-        ".{CHAIN_HISTORY_CURRENT_FILE}.tmp.{}",
-        std::process::id()
-    ));
-    let mut cf = File::create(&tmp_current)
-        .map_err(|e| StoreError::Custom(format!("create {}: {e}", tmp_current.display())))?;
-    writeln!(cf, "{}", generation_dir_name(manifest.generation))
-        .map_err(|e| StoreError::Custom(format!("write {}: {e}", tmp_current.display())))?;
-    cf.sync_data()
-        .map_err(|e| StoreError::Custom(format!("fsync {}: {e}", tmp_current.display())))?;
-    drop(cf);
-    fs::rename(&tmp_current, &current_path).map_err(|e| {
-        let _ = fs::remove_file(&tmp_current);
-        StoreError::Custom(format!("publish {}: {e}", current_path.display()))
-    })?;
-    if let Ok(d) = File::open(&root) {
-        let _ = d.sync_all();
+/// Durably makes `generation` the one [`HistorySegmentRouter::open_active`] opens.
+fn activate_history_generation(datadir: &Path, generation: u64) -> Result<(), StoreError> {
+    write_file_atomic(
+        &chain_history_root(datadir),
+        CHAIN_HISTORY_CURRENT_FILE,
+        format!("{}\n", generation_dir_name(generation)).as_bytes(),
+    )
+}
+
+fn create_dir_all(dir: &Path) -> Result<(), StoreError> {
+    fs::create_dir_all(dir)
+        .map_err(|e| StoreError::Custom(format!("create {}: {e}", dir.display())))
+}
+
+/// Replaces `dir/name` with `contents`: once this returns, a crash leaves the new file, and
+/// before, the old one.
+fn write_file_atomic(dir: &Path, name: &str, contents: &[u8]) -> Result<(), StoreError> {
+    let path = dir.join(name);
+    let tmp = dir.join(format!(".{name}.tmp.{}", std::process::id()));
+    let written = File::create(&tmp).and_then(|mut file| {
+        file.write_all(contents)?;
+        file.sync_all()?;
+        fs::rename(&tmp, &path)
+    });
+    if let Err(e) = written {
+        let _ = fs::remove_file(&tmp);
+        return Err(StoreError::Custom(format!("write {}: {e}", path.display())));
     }
+    sync_dir(dir)
+}
 
-    Ok(Arc::new(router))
+/// Makes the entries of `dir` durable.
+fn sync_dir(dir: &Path) -> Result<(), StoreError> {
+    #[cfg(unix)]
+    File::open(dir)
+        .and_then(|dir| dir.sync_all())
+        .map_err(|e| StoreError::Custom(format!("fsync {}: {e}", dir.display())))?;
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
+}
+
+/// The generations written under `datadir`, live or not.
+fn generation_numbers(datadir: &Path) -> Result<Vec<u64>, StoreError> {
+    let dir = chain_history_root(datadir).join(CHAIN_HISTORY_GENERATIONS_DIR);
+    let failed = |e: std::io::Error| StoreError::Custom(format!("list {}: {e}", dir.display()));
+    let entries = match fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(failed(e)),
+    };
+    let mut generations = Vec::new();
+    for entry in entries {
+        let name = entry.map_err(failed)?.file_name();
+        if let Some(generation) = name.to_str().and_then(|name| name.parse().ok()) {
+            generations.push(generation);
+        }
+    }
+    Ok(generations)
+}
+
+/// A number no generation under `datadir` has, so that writing it changes none of them.
+pub fn next_history_generation(datadir: &Path) -> Result<u64, StoreError> {
+    generation_numbers(datadir)?
+        .into_iter()
+        .max()
+        .unwrap_or(0)
+        .checked_add(1)
+        .ok_or_else(|| StoreError::Custom("history generation counter overflow".into()))
+}
+
+/// Deletes every generation other than `live`, which must be the durable `CURRENT` one, along
+/// with the objects that only they list. Also finishes the work of a run that stopped midway.
+pub fn retire_superseded_generations(
+    datadir: &Path,
+    live: &HistoryGenerationManifest,
+) -> Result<(), StoreError> {
+    let in_use: HashSet<&str> = live.objects().collect();
+    let objects = objects_dir(datadir);
+    for generation in generation_numbers(datadir)? {
+        if generation == live.generation {
+            continue;
+        }
+        let gen_dir = generation_dir(datadir, generation);
+        // A generation that stopped before its manifest was written lists nothing.
+        if gen_dir.join(HISTORY_GENERATION_MANIFEST_FILE).exists() {
+            for object in read_generation_manifest(&gen_dir)?.objects() {
+                validate_safe_filename(object, "history object")?;
+                if in_use.contains(object) {
+                    continue;
+                }
+                let path = objects.join(object);
+                match fs::remove_file(&path) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => {
+                        return Err(StoreError::Custom(format!(
+                            "delete {}: {e}",
+                            path.display()
+                        )));
+                    }
+                }
+            }
+            // The manifest goes last: it is what names the objects still to delete.
+            sync_dir(&objects)?;
+        }
+        fs::remove_dir_all(&gen_dir)
+            .map_err(|e| StoreError::Custom(format!("delete {}: {e}", gen_dir.display())))?;
+    }
+    Ok(())
+}
+
+/// Makes the files of `from`, which are never written again, appear in the new directory `to`.
+fn link_files(from: &Path, to: &Path) -> Result<(), StoreError> {
+    create_dir_all(to)?;
+    let failed = |e: std::io::Error| {
+        StoreError::Custom(format!(
+            "link {} into {}: {e}",
+            from.display(),
+            to.display()
+        ))
+    };
+    for entry in fs::read_dir(from).map_err(failed)? {
+        let entry = entry.map_err(failed)?;
+        let target = to.join(entry.file_name());
+        // Not every filesystem has hard links.
+        if fs::hard_link(entry.path(), &target).is_err() {
+            fs::copy(entry.path(), &target).map_err(failed)?;
+            File::open(&target)
+                .and_then(|file| file.sync_all())
+                .map_err(failed)?;
+        }
+    }
+    sync_dir(to)
 }
 
 /// Computes and optionally executes O(1) `unlink()` pruning of mounted immutable segments whose
 /// entire block range lies strictly below `barrier_block`.
 ///
+/// `raise_floors` is given the lowest block kept, the genesis block aside, and must durably
+/// record that no history below it is served.
+///
 /// # Safety invariants (EIP-4444 retention parity)
 /// - Genesis block `#0` is NEVER pruned (`LOWEST_PRUNABLE_BLOCK = 1`): any segment holding
 ///   block `0` is preserved intact.
-/// - When `dry_run == true`, performs ZERO filesystem writes or unlinks.
-/// - When `dry_run == false`, publishes generation `current + 1` and durably swaps `CURRENT`
-///   BEFORE unlinking any obsolete object files, so a crash at any point leaves a valid generation.
+/// - The resulting generation is opened in full first, so `dry_run == true`, which performs ZERO
+///   filesystem writes or unlinks, fails wherever the real run would.
+/// - Otherwise the floors are raised BEFORE the new generation goes live, and both are durable
+///   BEFORE any object is unlinked. A crash at any point leaves a valid generation, and no block
+///   that is gone but still advertised; running this again finishes the job.
 pub fn prune_mounted_segments_below(
     datadir: &Path,
     barrier_block: BlockNumber,
     dry_run: bool,
+    raise_floors: impl FnOnce(BlockNumber) -> Result<(), StoreError>,
 ) -> Result<Option<HistoryPruneReport>, StoreError> {
     let Some(active) = HistorySegmentRouter::open_active(datadir, None, None)? else {
         return Ok(None);
@@ -689,117 +860,86 @@ pub fn prune_mounted_segments_below(
         }
     }
 
-    if pruned.is_empty() {
-        return Ok(Some(HistoryPruneReport {
-            dry_run,
-            barrier_block: effective_barrier,
-            previous_generation: manifest.generation,
-            new_generation: None,
-            pruned_segments: Vec::new(),
-            reclaimed_bytes: 0,
-            retained_first_block: retained.first().map(|s| s.first_block),
-        }));
-    }
-
-    let retained_objects: HashSet<&str> = retained
-        .iter()
-        .flat_map(|s| {
-            [
-                Some(s.bodies_object.as_str()),
-                Some(s.receipts_object.as_str()),
-                s.bals_object.as_deref(),
-            ]
-            .into_iter()
-            .flatten()
-        })
-        .collect();
-
-    let objs = objects_dir(datadir);
-    let mut unreferenced_files = Vec::new();
-    let mut reclaimed_bytes = 0u64;
-    for seg in &pruned {
-        for obj in [
-            Some(seg.bodies_object.as_str()),
-            Some(seg.receipts_object.as_str()),
-            seg.bals_object.as_deref(),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            if !retained_objects.contains(obj) {
-                let p = objs.join(obj);
-                if let Ok(m) = fs::symlink_metadata(&p) {
-                    reclaimed_bytes = reclaimed_bytes.saturating_add(m.len());
-                }
-                unreferenced_files.push(p);
-            }
-        }
-    }
-
-    let pruned_ids: Vec<String> = pruned.iter().map(|s| s.id.clone()).collect();
-    let retained_first_block = retained.first().map(|s| s.first_block);
-
-    if dry_run {
-        return Ok(Some(HistoryPruneReport {
-            dry_run: true,
-            barrier_block: effective_barrier,
-            previous_generation: manifest.generation,
-            new_generation: None,
-            pruned_segments: pruned_ids,
-            reclaimed_bytes,
-            retained_first_block,
-        }));
-    }
-
-    let next_gen = manifest
-        .generation
-        .checked_add(1)
-        .ok_or_else(|| StoreError::Custom("history generation counter overflow".into()))?;
-    let (new_first, new_last, new_body_floor, new_receipt_floor) =
-        match (retained.first(), retained.last()) {
-            (Some(f), Some(l)) => (
-                f.first_block,
-                l.last_block,
-                manifest.body_floor.max(f.first_block),
-                manifest.receipt_floor.max(f.first_block),
-            ),
-            _ => (0, 0, effective_barrier, effective_barrier),
-        };
-    let next_manifest = HistoryGenerationManifest {
-        schema_version: HISTORY_GENERATION_SCHEMA_VERSION,
-        generation: next_gen,
-        chain_id: manifest.chain_id,
-        genesis_hash: manifest.genesis_hash,
-        first_block: new_first,
-        last_block: new_last,
-        body_floor: new_body_floor,
-        receipt_floor: new_receipt_floor,
-        // Existing locator remains outside new generation unless explicitly rebuilt/linked.
-        tx_index_floor: None,
-        verified_through: manifest.verified_through.min(new_last),
-        segments: retained,
-        locator_dir: None,
-    };
-
-    // Publish and durably swap CURRENT BEFORE unlinking obsolete objects!
-    let _ = publish_history_generation(datadir, &next_manifest, false)?;
-
-    for path in unreferenced_files {
-        let _ = fs::remove_file(&path);
-    }
-    if let Ok(d) = File::open(&objs) {
-        let _ = d.sync_all();
-    }
-
-    Ok(Some(HistoryPruneReport {
-        dry_run: false,
+    let mut report = HistoryPruneReport {
+        dry_run,
         barrier_block: effective_barrier,
         previous_generation: manifest.generation,
-        new_generation: Some(next_gen),
-        pruned_segments: pruned_ids,
-        reclaimed_bytes,
-        retained_first_block,
-    }))
+        new_generation: None,
+        pruned_segments: pruned.iter().map(|seg| seg.id.clone()).collect(),
+        reclaimed_bytes: 0,
+        retained_first_block: manifest.first_block,
+    };
+    let Some(last_pruned) = pruned.last() else {
+        if !dry_run {
+            retire_superseded_generations(datadir, manifest)?;
+        }
+        return Ok(Some(report));
+    };
+    let floor = last_pruned
+        .last_block
+        .checked_add(1)
+        .ok_or_else(|| StoreError::Custom("history retention floor overflow".into()))?;
+    report.retained_first_block = floor;
+
+    // What is pruned cuts the genesis segment off from the rest.
+    let genesis_segment = if retained.first().is_some_and(|seg| seg.first_block == 0) {
+        Some(retained.remove(0))
+    } else {
+        manifest.genesis_segment.clone()
+    };
+    let has_locator = !retained.is_empty() && manifest.locator_dir.is_some();
+    let next_manifest = HistoryGenerationManifest {
+        schema_version: HISTORY_GENERATION_SCHEMA_VERSION,
+        generation: next_history_generation(datadir)?,
+        chain_id: manifest.chain_id,
+        genesis_hash: manifest.genesis_hash,
+        first_block: floor,
+        last_block: manifest.last_block,
+        body_floor: manifest.body_floor.max(floor),
+        receipt_floor: manifest.receipt_floor.max(floor),
+        tx_index_floor: manifest
+            .tx_index_floor
+            .filter(|_| has_locator)
+            .map(|tx_floor| tx_floor.max(floor)),
+        verified_through: manifest.verified_through,
+        genesis_segment,
+        segments: retained,
+        locator_dir: manifest.locator_dir.clone().filter(|_| has_locator),
+    };
+    let previous_dir = generation_dir(datadir, manifest.generation);
+    HistorySegmentRouter::open(
+        datadir,
+        next_manifest.clone(),
+        &previous_dir,
+        false,
+        &HistoryFrameCache::shared(),
+    )?;
+
+    let kept: HashSet<&str> = next_manifest.objects().collect();
+    let objects = objects_dir(datadir);
+    report.reclaimed_bytes = pruned
+        .iter()
+        .flat_map(MountedHistorySegmentDescriptor::objects)
+        .filter(|object| !kept.contains(object))
+        .filter_map(|object| fs::symlink_metadata(objects.join(object)).ok())
+        .fold(0, |total, meta| total.saturating_add(meta.len()));
+    if dry_run {
+        return Ok(Some(report));
+    }
+
+    if let Some(locator) = &next_manifest.locator_dir {
+        link_files(
+            &previous_dir.join(locator),
+            &generation_dir(datadir, next_manifest.generation).join(locator),
+        )?;
+    }
+    stage_history_generation(datadir, &next_manifest, false)?;
+    raise_floors(floor)?;
+    activate_history_generation(datadir, next_manifest.generation)?;
+    retire_superseded_generations(datadir, &next_manifest)?;
+
+    report.new_generation = Some(next_manifest.generation);
+    Ok(Some(report))
 }
 
 #[cfg(test)]
@@ -887,6 +1027,7 @@ mod tests {
             receipt_floor: 0,
             tx_index_floor: None,
             verified_through: 29,
+            genesis_segment: None,
             segments: vec![seg0, seg1.clone(), seg2],
             locator_dir: None,
         };
@@ -908,7 +1049,7 @@ mod tests {
 
         // Dry run below barrier 20 must propose pruning seg1 ONLY (preserving genesis seg0!) and
         // leave disk untouched.
-        let dry = prune_mounted_segments_below(dir.path(), 20, true)
+        let dry = prune_mounted_segments_below(dir.path(), 20, true, |_| Ok(()))
             .expect("dry")
             .expect("some");
         assert!(dry.dry_run);
@@ -931,11 +1072,12 @@ mod tests {
             receipt_floor: 10,
             tx_index_floor: None,
             verified_through: 29,
+            genesis_segment: None,
             segments: vec![s1.clone(), s2.clone()],
             locator_dir: None,
         };
         publish_history_generation(dir2.path(), &m2, false).expect("pub2");
-        let real = prune_mounted_segments_below(dir2.path(), 20, false)
+        let real = prune_mounted_segments_below(dir2.path(), 20, false, |_| Ok(()))
             .expect("prune")
             .expect("some");
         assert!(!real.dry_run);
@@ -956,6 +1098,232 @@ mod tests {
         );
     }
 
+    /// Publishes a first generation of contiguous segments of ten blocks each, from `first` on.
+    fn publish_segments(datadir: &Path, first: u64, count: u64) -> HistoryGenerationManifest {
+        let segments: Vec<_> = (0..count)
+            .map(|i| {
+                let start = first + 10 * i;
+                write_segment(datadir, &format!("seg-{start}"), start, start + 9)
+            })
+            .collect();
+        let manifest = HistoryGenerationManifest {
+            schema_version: HISTORY_GENERATION_SCHEMA_VERSION,
+            generation: 1,
+            chain_id: 1,
+            genesis_hash: hash_of(0),
+            first_block: first,
+            last_block: first + 10 * count - 1,
+            body_floor: first,
+            receipt_floor: first,
+            tx_index_floor: None,
+            verified_through: first + 10 * count - 1,
+            genesis_segment: None,
+            segments,
+            locator_dir: None,
+        };
+        publish_history_generation(datadir, &manifest, false).expect("publish");
+        manifest
+    }
+
+    fn open(datadir: &Path) -> Arc<HistorySegmentRouter> {
+        HistorySegmentRouter::open_active(datadir, Some(1), Some(hash_of(0)))
+            .expect("open")
+            .expect("active")
+    }
+
+    /// The blocks up to `last` that `router` gives the body and receipts of.
+    fn served(router: &HistorySegmentRouter, last: u64) -> Vec<u64> {
+        (0..=last)
+            .filter(|&block| {
+                let body = router.body(block, hash_of(block)).expect("body");
+                let receipts = router.receipts(block, hash_of(block)).expect("receipts");
+                assert_eq!(body.is_some(), receipts.is_some(), "block {block}");
+                body.is_some()
+            })
+            .collect()
+    }
+
+    fn files(datadir: &Path) -> Vec<PathBuf> {
+        fn walk(dir: &Path, into: &mut Vec<PathBuf>) {
+            for entry in fs::read_dir(dir).expect("read dir") {
+                let path = entry.expect("entry").path();
+                if path.is_dir() {
+                    walk(&path, into);
+                }
+                into.push(path);
+            }
+        }
+        let mut files = Vec::new();
+        walk(datadir, &mut files);
+        files.sort();
+        files
+    }
+
+    #[test]
+    fn pruning_the_middle_keeps_the_genesis_block_apart_from_the_retained_range() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        publish_segments(dir.path(), 0, 4);
+
+        let mut raised = Vec::new();
+        let report = prune_mounted_segments_below(dir.path(), 25, false, |floor| {
+            raised.push(floor);
+            Ok(())
+        })
+        .expect("prune")
+        .expect("report");
+
+        assert_eq!(report.pruned_segments, ["seg-10"]);
+        assert_eq!(report.retained_first_block, 20);
+        assert_eq!(raised, [20]);
+        let router = open(dir.path());
+        let coverage = router.coverage();
+        assert_eq!((coverage.first_block, coverage.last_block), (20, 39));
+        assert_eq!((coverage.body_floor, coverage.receipt_floor), (20, 20));
+        // Blocks 1 to 9 share the genesis segment, but they are below the floor.
+        let expected: Vec<u64> = std::iter::once(0).chain(20..=39).collect();
+        assert_eq!(served(&router, 45), expected);
+
+        // Pruning goes on from there.
+        let report = prune_mounted_segments_below(dir.path(), 30, false, |_| Ok(()))
+            .expect("prune again")
+            .expect("report");
+        assert_eq!(report.pruned_segments, ["seg-20"]);
+        let expected: Vec<u64> = std::iter::once(0).chain(30..=39).collect();
+        assert_eq!(served(&open(dir.path()), 45), expected);
+    }
+
+    #[test]
+    fn pruning_all_but_the_genesis_segment_raises_the_floor_above_what_is_gone() {
+        for barrier in [20, 1_000] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            publish_segments(dir.path(), 0, 2);
+
+            let mut raised = Vec::new();
+            let report = prune_mounted_segments_below(dir.path(), barrier, false, |floor| {
+                raised.push(floor);
+                Ok(())
+            })
+            .expect("prune")
+            .expect("report");
+
+            // Block 20 is the first one the files never held: pruning takes nothing from there on,
+            // however high the barrier is.
+            assert_eq!(report.retained_first_block, 20);
+            assert_eq!(raised, [20]);
+            let router = open(dir.path());
+            assert_eq!(router.coverage().body_floor, 20);
+            assert_eq!(router.coverage().receipt_floor, 20);
+            assert_eq!(router.coverage().segment_count, 0);
+            assert_eq!(served(&router, 25), [0]);
+        }
+    }
+
+    #[test]
+    fn nothing_is_unlinked_before_the_floors_are_raised() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        publish_segments(dir.path(), 0, 3);
+        let objects = objects_dir(dir.path());
+
+        // As if the process stopped, or the write failed, right there.
+        let error = prune_mounted_segments_below(dir.path(), 20, false, |_| {
+            assert!(objects.join("seg-10.bodies").exists());
+            assert!(objects.join("seg-10.receipts").exists());
+            assert_eq!(open(dir.path()).coverage().generation, 1, "live too early");
+            Err(StoreError::Custom("floors not raised".into()))
+        })
+        .expect_err("the failure is reported");
+
+        assert!(error.to_string().contains("floors not raised"));
+        assert_eq!(open(dir.path()).coverage().generation, 1);
+        assert_eq!(served(&open(dir.path()), 29), (0..=29).collect::<Vec<_>>());
+
+        // Running it again completes it, and leaves nothing of the first attempt.
+        prune_mounted_segments_below(dir.path(), 20, false, |_| Ok(())).expect("second run");
+        let live = open(dir.path()).coverage().generation;
+        assert_eq!(generation_numbers(dir.path()).expect("list"), [live]);
+        assert!(!objects.join("seg-10.bodies").exists());
+    }
+
+    #[test]
+    fn a_prune_stopped_before_unlinking_is_finished_by_the_next_one() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let first = publish_segments(dir.path(), 10, 2);
+        let next = HistoryGenerationManifest {
+            generation: 2,
+            first_block: 20,
+            body_floor: 20,
+            receipt_floor: 20,
+            segments: first.segments[1..].to_vec(),
+            ..first
+        };
+        publish_history_generation(dir.path(), &next, false).expect("publish");
+        let left = objects_dir(dir.path()).join("seg-10.bodies");
+
+        prune_mounted_segments_below(dir.path(), 20, true, |_| Ok(())).expect("dry run");
+        assert!(left.exists(), "a dry run deleted a file");
+        let report = prune_mounted_segments_below(dir.path(), 20, false, |_| Ok(()))
+            .expect("prune")
+            .expect("report");
+
+        assert_eq!(report.new_generation, None);
+        assert!(!left.exists());
+        assert_eq!(served(&open(dir.path()), 29), (20..=29).collect::<Vec<_>>());
+        assert_eq!(generation_numbers(dir.path()).expect("list"), [2]);
+    }
+
+    #[test]
+    fn a_dry_run_writes_nothing_and_announces_what_the_real_one_does() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        publish_segments(dir.path(), 0, 3);
+        let before = files(dir.path());
+
+        let dry_run = prune_mounted_segments_below(dir.path(), 20, true, |_| {
+            panic!("a dry run raised the floors")
+        })
+        .expect("dry run")
+        .expect("report");
+        assert_eq!(files(dir.path()), before);
+
+        let real = prune_mounted_segments_below(dir.path(), 20, false, |_| Ok(()))
+            .expect("prune")
+            .expect("report");
+        assert_eq!(
+            HistoryPruneReport {
+                dry_run: false,
+                new_generation: Some(2),
+                ..dry_run
+            },
+            real
+        );
+    }
+
+    #[test]
+    fn every_segment_keeps_its_frames_in_the_cache_of_the_process() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let manifest = publish_segments(dir.path(), 0, 12);
+        // One block of the 24 files takes far more than this.
+        let cache = Arc::new(HistoryFrameCache::new(1_024));
+        let router = HistorySegmentRouter::open(
+            dir.path(),
+            manifest,
+            &generation_dir(dir.path(), 1),
+            false,
+            &cache,
+        )
+        .expect("open");
+        for block in 0..120 {
+            assert!(router.body(block, hash_of(block)).expect("body").is_some());
+            assert!(
+                router
+                    .receipts(block, hash_of(block))
+                    .expect("receipts")
+                    .is_some()
+            );
+            assert!(cache.cached_bytes() > 0, "read past the cache");
+            assert!(cache.cached_bytes() <= 1_024);
+        }
+    }
+
     #[test]
     fn router_rejects_swapped_or_gapped_segments_fail_closed() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -974,6 +1342,7 @@ mod tests {
             receipt_floor: 10,
             tx_index_floor: None,
             verified_through: 29,
+            genesis_segment: None,
             segments: vec![s1, s2],
             locator_dir: None,
         };

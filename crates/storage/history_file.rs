@@ -63,9 +63,8 @@
 use std::{
     fs::{self, File},
     io::{Read, Write},
-    num::NonZeroUsize,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, PoisonError},
+    sync::{Arc, LazyLock, Mutex, PoisonError},
 };
 
 use ethrex_common::{
@@ -75,6 +74,7 @@ use ethrex_common::{
 use lru::LruCache;
 use rayon::prelude::*;
 use sha2::{Digest, Sha256};
+use tracing::warn;
 
 use crate::error::StoreError;
 
@@ -94,8 +94,10 @@ pub const MAX_FRAME_COMPRESSED_BYTES: usize = 128 * 1024 * 1024;
 pub const MAX_FRAME_RAW_BYTES: usize = 256 * 1024 * 1024;
 /// Maximum accepted chunk directory size (64 MiB -> >1,000,000 chunks).
 pub const MAX_DIRECTORY_BYTES: u64 = 64 * 1024 * 1024;
-/// Default number of decompressed frames retained per reader's bounded LRU cache.
-pub const DEFAULT_READER_FRAME_CACHE_CAPACITY: usize = 32;
+/// Default size of the decompressed frames kept in memory, for all open files together.
+pub const DEFAULT_HISTORY_FRAME_CACHE_BYTES: usize = 256 * 1024 * 1024;
+/// Environment variable that overrides [`DEFAULT_HISTORY_FRAME_CACHE_BYTES`]. Zero keeps none.
+pub const HISTORY_FRAME_CACHE_BYTES_ENV: &str = "ETHREX_HISTORY_FRAME_CACHE_BYTES";
 
 const PACKED_FRAME_VERSION: u8 = 1;
 const PACKED_FRAME_ENTRY_LEN: usize = 32 + 4;
@@ -911,13 +913,104 @@ fn read_exact_at(file: &File, offset: u64, buf: &mut [u8]) -> Result<(), StoreEr
         .map_err(|e| StoreError::Custom(format!("read at offset {offset}: {e}")))
 }
 
+/// The most recently read decompressed frames, up to a total size in bytes.
+///
+/// One cache serves every open file. A mounted history is thousands of files, and block body
+/// requests of peers reach all of them, so a limit per file would bound nothing.
+pub struct HistoryFrameCache {
+    max_bytes: usize,
+    frames: Mutex<CachedFrames>,
+}
+
+/// A frame is named by the SHA-256 of the chunk directory of its file, which commits to the
+/// contents of every frame of it, and its index there.
+type FrameKey = ([u8; 32], usize);
+
+struct CachedFrames {
+    by_key: LruCache<FrameKey, Arc<Vec<u8>>>,
+    /// Sum of the lengths of the frames in `by_key`.
+    bytes: usize,
+}
+
+impl HistoryFrameCache {
+    pub fn new(max_bytes: usize) -> Self {
+        Self {
+            max_bytes,
+            frames: Mutex::new(CachedFrames {
+                by_key: LruCache::unbounded(),
+                bytes: 0,
+            }),
+        }
+    }
+
+    /// The cache of this process, of [`HISTORY_FRAME_CACHE_BYTES_ENV`] bytes.
+    pub fn shared() -> Arc<Self> {
+        static SHARED: LazyLock<Arc<HistoryFrameCache>> = LazyLock::new(|| {
+            let raw = std::env::var(HISTORY_FRAME_CACHE_BYTES_ENV).ok();
+            let max_bytes = parse_frame_cache_bytes(raw.as_deref()).unwrap_or_else(|bad| {
+                warn!(
+                    value = bad,
+                    default = DEFAULT_HISTORY_FRAME_CACHE_BYTES,
+                    "Ignoring invalid {HISTORY_FRAME_CACHE_BYTES_ENV} (expected a number of bytes)"
+                );
+                DEFAULT_HISTORY_FRAME_CACHE_BYTES
+            });
+            Arc::new(HistoryFrameCache::new(max_bytes))
+        });
+        Arc::clone(&SHARED)
+    }
+
+    /// Size of the frames held now, never above the maximum.
+    pub fn cached_bytes(&self) -> usize {
+        self.frames().bytes
+    }
+
+    fn frames(&self) -> std::sync::MutexGuard<'_, CachedFrames> {
+        self.frames.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn get(&self, key: &FrameKey) -> Option<Arc<Vec<u8>>> {
+        self.frames().by_key.get(key).cloned()
+    }
+
+    /// Keeps `frame`, dropping the least recently used ones to make room first. One larger than
+    /// the whole cache is not kept, and drops nothing.
+    fn insert(&self, key: FrameKey, frame: &Arc<Vec<u8>>) {
+        if frame.len() > self.max_bytes {
+            return;
+        }
+        let mut frames = self.frames();
+        if let Some(replaced) = frames.by_key.pop(&key) {
+            frames.bytes = frames.bytes.saturating_sub(replaced.len());
+        }
+        while frames.bytes.saturating_add(frame.len()) > self.max_bytes {
+            let Some((_, evicted)) = frames.by_key.pop_lru() else {
+                break;
+            };
+            frames.bytes = frames.bytes.saturating_sub(evicted.len());
+        }
+        frames.bytes = frames.bytes.saturating_add(frame.len());
+        frames.by_key.put(key, Arc::clone(frame));
+    }
+}
+
+/// The cache size `raw`, a value of [`HISTORY_FRAME_CACHE_BYTES_ENV`], asks for, or `raw` back
+/// when it is not a number of bytes.
+fn parse_frame_cache_bytes(raw: Option<&str>) -> Result<usize, &str> {
+    match raw.map(str::trim) {
+        None | Some("") => Ok(DEFAULT_HISTORY_FRAME_CACHE_BYTES),
+        Some(raw) => raw.parse().map_err(|_| raw),
+    }
+}
+
 /// Thread-safe, immutable random-access reader for a verified [`HistoryFileV1`].
 pub struct HistoryFileReader {
     path: PathBuf,
     file: Arc<File>,
     header: HistoryFileHeader,
     directory: Vec<HistoryChunkDirEntry>,
-    frame_cache: Mutex<LruCache<usize, Arc<Vec<u8>>>>,
+    directory_sha256: [u8; 32],
+    frame_cache: Arc<HistoryFrameCache>,
 }
 
 impl std::fmt::Debug for HistoryFileReader {
@@ -933,11 +1026,16 @@ impl std::fmt::Debug for HistoryFileReader {
 }
 
 impl HistoryFileReader {
+    /// Opens the file at `path`, keeping the frames read in the cache of the process.
     pub fn open(path: &Path) -> Result<Self, StoreError> {
-        Self::open_with_cache(path, DEFAULT_READER_FRAME_CACHE_CAPACITY)
+        Self::open_with_cache(path, HistoryFrameCache::shared())
     }
 
-    pub fn open_with_cache(path: &Path, cache_capacity: usize) -> Result<Self, StoreError> {
+    /// Like [`Self::open`], keeping the frames read in `frame_cache`.
+    pub fn open_with_cache(
+        path: &Path,
+        frame_cache: Arc<HistoryFrameCache>,
+    ) -> Result<Self, StoreError> {
         let meta = fs::symlink_metadata(path)
             .map_err(|e| StoreError::Custom(format!("stat {}: {e}", path.display())))?;
         if meta.file_type().is_symlink() || !meta.file_type().is_file() {
@@ -1072,13 +1170,13 @@ impl HistoryFileReader {
             )));
         }
 
-        let cap = NonZeroUsize::new(cache_capacity.max(1)).unwrap_or(NonZeroUsize::MIN);
         Ok(Self {
             path: path.to_path_buf(),
             file: Arc::new(file),
             header,
             directory,
-            frame_cache: Mutex::new(LruCache::new(cap)),
+            directory_sha256: actual_dir_sha.into(),
+            frame_cache,
         })
     }
 
@@ -1116,27 +1214,17 @@ impl HistoryFileReader {
     }
 
     fn read_and_decode_chunk(&self, chunk_idx: usize) -> Result<Arc<Vec<u8>>, StoreError> {
-        {
-            let mut cache = self
-                .frame_cache
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            if let Some(hit) = cache.get(&chunk_idx) {
-                return Ok(Arc::clone(hit));
-            }
+        let key = (self.directory_sha256, chunk_idx);
+        if let Some(hit) = self.frame_cache.get(&key) {
+            return Ok(hit);
         }
         let entry = self
             .directory
             .get(chunk_idx)
             .ok_or_else(|| StoreError::Custom(format!("chunk index {chunk_idx} out of range")))?;
-        let raw = self.decompress_and_verify_entry(entry)?;
-        let arc = Arc::new(raw);
-        let mut cache = self
-            .frame_cache
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        cache.put(chunk_idx, Arc::clone(&arc));
-        Ok(arc)
+        let frame = Arc::new(self.decompress_and_verify_entry(entry)?);
+        self.frame_cache.insert(key, &frame);
+        Ok(frame)
     }
 
     fn decompress_and_verify_entry(
@@ -1247,6 +1335,129 @@ mod tests {
         let mut b = [0u8; 32];
         b[24..32].copy_from_slice(&n.to_be_bytes());
         H256::from(b)
+    }
+
+    /// Writes `count` files of `frames` frames of one block each, whose bodies are all
+    /// `body_len` bytes, and returns their paths.
+    fn write_files(dir: &Path, count: u64, frames: u64, body_len: usize) -> Vec<PathBuf> {
+        (0..count)
+            .map(|file| {
+                let path = dir.join(format!("segment-{file}.bodies"));
+                let mut writer = HistoryFileWriter::create(
+                    &path,
+                    HistoryComponent::Bodies,
+                    1,
+                    test_hash(0),
+                    1,
+                    1,
+                )
+                .expect("create writer");
+                for block in file * frames..(file + 1) * frames {
+                    writer
+                        .push_block(block, test_hash(block), body_of(block, body_len))
+                        .expect("push");
+                }
+                writer.finish().expect("finish");
+                path
+            })
+            .collect()
+    }
+
+    fn body_of(block: u64, len: usize) -> Vec<u8> {
+        vec![u8::try_from(block % 251).expect("below 251"); len]
+    }
+
+    #[test]
+    fn frames_of_all_files_together_stay_within_the_cache_size() {
+        const FILES: u64 = 40;
+        const FRAMES: u64 = 4;
+        const BODY: usize = 1_000;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths = write_files(dir.path(), FILES, FRAMES, BODY);
+        // Room for ten frames, out of the 160 there are.
+        let frame_len = BODY + 3 + PACKED_FRAME_ENTRY_LEN;
+        let max_bytes = 10 * frame_len + frame_len / 2;
+        let cache = Arc::new(HistoryFrameCache::new(max_bytes));
+        let readers: Vec<HistoryFileReader> = paths
+            .iter()
+            .map(|path| HistoryFileReader::open_with_cache(path, Arc::clone(&cache)).expect("open"))
+            .collect();
+
+        let mut peak = 0;
+        for _ in 0..2 {
+            for (file, reader) in (0u64..).zip(&readers) {
+                for block in file * FRAMES..(file + 1) * FRAMES {
+                    assert_eq!(
+                        reader.get_payload(block, test_hash(block)).expect("read"),
+                        Some(body_of(block, BODY))
+                    );
+                    let held = cache.cached_bytes();
+                    assert!(held <= max_bytes, "{held} bytes cached, over {max_bytes}");
+                    assert_eq!(
+                        held,
+                        cache
+                            .frames()
+                            .by_key
+                            .iter()
+                            .map(|(_, f)| f.len())
+                            .sum::<usize>()
+                    );
+                    peak = peak.max(held);
+                }
+            }
+        }
+        // Full, not merely small: the limit is what stopped it.
+        assert_eq!(peak, 10 * frame_len);
+        // The last frame read is still there.
+        let last = readers.last().expect("reader");
+        assert!(
+            cache
+                .get(&(
+                    last.directory_sha256,
+                    usize::try_from(FRAMES).expect("fits") - 1
+                ))
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn a_frame_larger_than_the_cache_is_read_but_not_kept() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let small = write_files(dir.path(), 1, 2, 100);
+        let large_dir = tempfile::tempdir().expect("tempdir");
+        let large = write_files(large_dir.path(), 1, 1, 5_000);
+        let cache = Arc::new(HistoryFrameCache::new(1_000));
+        let open = |path: &Path| {
+            HistoryFileReader::open_with_cache(path, Arc::clone(&cache)).expect("open")
+        };
+        open(&small[0]).get_payload(0, test_hash(0)).expect("read");
+        let held = cache.cached_bytes();
+        assert!(held > 0);
+
+        let body = open(&large[0]).get_payload(0, test_hash(0)).expect("read");
+
+        assert_eq!(body, Some(body_of(0, 5_000)));
+        assert_eq!(
+            cache.cached_bytes(),
+            held,
+            "the small frame was dropped for nothing"
+        );
+    }
+
+    #[test]
+    fn frame_cache_size_is_read_from_a_number_of_bytes() {
+        assert_eq!(
+            parse_frame_cache_bytes(None),
+            Ok(DEFAULT_HISTORY_FRAME_CACHE_BYTES)
+        );
+        assert_eq!(
+            parse_frame_cache_bytes(Some(" ")),
+            Ok(DEFAULT_HISTORY_FRAME_CACHE_BYTES)
+        );
+        assert_eq!(parse_frame_cache_bytes(Some(" 1048576 ")), Ok(1_048_576));
+        assert_eq!(parse_frame_cache_bytes(Some("0")), Ok(0));
+        assert_eq!(parse_frame_cache_bytes(Some("256MiB")), Err("256MiB"));
+        assert_eq!(parse_frame_cache_bytes(Some("-1")), Err("-1"));
     }
 
     #[test]

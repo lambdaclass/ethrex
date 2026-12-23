@@ -1662,6 +1662,140 @@ mod tests {
         }
     }
 
+    /// Once every mounted segment above the genesis one is pruned, the blocks they held SHALL read
+    /// as pruned and not as unknown, and so SHALL those that shared the genesis block's own.
+    #[tokio::test]
+    async fn blocks_pruned_from_mounted_history_are_pruned_history() {
+        use ethrex_rlp::encode::RLPEncode;
+        use ethrex_storage::{
+            history_file::{HistoryComponent, HistoryFileWriter},
+            history_router::{
+                HISTORY_GENERATION_SCHEMA_VERSION, HistoryGenerationManifest,
+                MountedHistorySegmentDescriptor, objects_dir, publish_history_generation,
+            },
+        };
+
+        let store = setup_store().await;
+        let genesis = store.get_block_header(0).unwrap().unwrap();
+        let mut headers = vec![genesis.clone()];
+        for number in 1..=5 {
+            headers.push(BlockHeader {
+                parent_hash: headers.last().unwrap().hash(),
+                number,
+                gas_limit: 30_000_000,
+                base_fee_per_gas: Some(1_000_000_000),
+                ..Default::default()
+            });
+        }
+        let body = BlockBody {
+            transactions: vec![],
+            ommers: vec![],
+            withdrawals: None,
+        };
+        // Blocks 0 to 3 are in history files, two to a file; 4 and 5 are in the database.
+        store
+            .add_block_headers(headers[1..4].to_vec())
+            .await
+            .unwrap();
+        for header in &headers[4..] {
+            let block = Block::new(header.clone(), body.clone());
+            store.add_block(block).await.unwrap();
+        }
+        let canonical = headers[1..5].iter().map(|h| (h.number, h.hash())).collect();
+        store
+            .forkchoice_update(canonical, 5, headers[5].hash(), None, None)
+            .await
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(objects_dir(dir.path())).unwrap();
+        let segment = |first: usize| {
+            let last = first + 1;
+            let write = |name: &str, component, payload: Vec<u8>| {
+                let object = format!("{first}.{name}");
+                let path = objects_dir(dir.path()).join(&object);
+                let mut writer =
+                    HistoryFileWriter::create(&path, component, 1, genesis.hash(), 64, 1).unwrap();
+                for header in &headers[first..=last] {
+                    writer
+                        .push_block(header.number, header.hash(), payload.clone())
+                        .unwrap();
+                }
+                writer.finish().unwrap();
+                object
+            };
+            MountedHistorySegmentDescriptor {
+                id: format!("blocks-{first}-{last}"),
+                first_block: headers[first].number,
+                last_block: headers[last].number,
+                parent_hash: headers[first].parent_hash,
+                first_hash: headers[first].hash(),
+                last_hash: headers[last].hash(),
+                bodies_object: write("bodies", HistoryComponent::Bodies, body.encode_to_vec()),
+                bodies_sha256: String::new(),
+                receipts_object: write("receipts", HistoryComponent::Receipts, vec![]),
+                receipts_sha256: String::new(),
+                bals_object: None,
+                bals_sha256: None,
+            }
+        };
+        let manifest = HistoryGenerationManifest {
+            schema_version: HISTORY_GENERATION_SCHEMA_VERSION,
+            generation: 1,
+            chain_id: 1,
+            genesis_hash: genesis.hash(),
+            first_block: 0,
+            last_block: 3,
+            body_floor: 0,
+            receipt_floor: 0,
+            tx_index_floor: None,
+            verified_through: 3,
+            genesis_segment: None,
+            segments: vec![segment(0), segment(2)],
+            locator_dir: None,
+        };
+        let router = publish_history_generation(dir.path(), &manifest, false).unwrap();
+        store.set_mounted_history(Some(router)).unwrap();
+        store
+            .publish_mounted_history_bounds(0, 0, None, 3, 1)
+            .await
+            .unwrap();
+        let context = crate::test_utils::context_without_p2p(store.clone());
+        let read = async |method: &str, number: u64| {
+            let params = match method {
+                "eth_getBlockByNumber" => serde_json::json!([format!("{number:#x}"), true]),
+                _ => serde_json::json!([format!("{number:#x}")]),
+            };
+            dispatch(&context, method, params).await
+        };
+        let methods = ["eth_getBlockByNumber", "eth_getBlockReceipts"];
+        for method in methods {
+            for number in 0..=5 {
+                let result = read(method, number).await.unwrap();
+                assert!(!result.is_null(), "{method} {number} before pruning");
+            }
+        }
+
+        store
+            .prune_mounted_history(dir.path(), 4, false)
+            .await
+            .unwrap()
+            .expect("mounted history");
+
+        for method in methods {
+            for number in 0..=5 {
+                let result = read(method, number).await;
+                if (1..4).contains(&number) {
+                    assert!(
+                        matches!(result, Err(RpcErr::PrunedHistoryUnavailable(_))),
+                        "{method} {number} gave {result:?}"
+                    );
+                } else {
+                    assert!(!result.unwrap().is_null(), "{method} {number}");
+                }
+            }
+        }
+    }
+
     /// Earliest 1 is the snap pivot: its body is stored, its receipts are not.
     #[tokio::test]
     async fn missing_receipts_are_pruned_history_up_to_the_earliest_block() {

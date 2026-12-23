@@ -2482,7 +2482,6 @@ impl SnapshotSyncCommand {
                     genesis.config.chain_id,
                     genesis_hash,
                     hplan,
-                    1,
                 )
                 .await;
                 if let Err(err) = hist_res {
@@ -3200,7 +3199,6 @@ pub struct PruneHistoryCommand {
 impl PruneHistoryCommand {
     pub async fn run(self) -> eyre::Result<()> {
         use ethrex_archive::history_sync::{HistoryRetentionProfile, resolve_prune_barrier};
-        use ethrex_storage::history_router::prune_mounted_segments_below;
         let (_filter, _guard) = init_tracing(&self.opts);
         let network = get_network(&self.opts);
         let genesis = network.get_genesis()?;
@@ -3224,8 +3222,10 @@ impl PruneHistoryCommand {
             println!("retention policy `all` keeps all history; nothing to prune");
             return Ok(());
         };
-        let report = prune_mounted_segments_below(&datadir, barrier, self.dry_run)?;
-        match report {
+        let report = store
+            .prune_mounted_history(&datadir, barrier, self.dry_run)
+            .await;
+        match with_shutdown(&store, report.map_err(eyre::Error::from)).await? {
             None => {
                 println!(
                     "no mounted chain_history generation found under {}",
@@ -3233,13 +3233,8 @@ impl PruneHistoryCommand {
                 );
             }
             Some(rep) => {
-                if !self.dry_run
-                    && let Some(new_floor) = rep.retained_first_block
-                {
-                    let _ = store.advance_earliest_block_number(new_floor).await?;
-                }
                 println!(
-                    "prune-history (dry_run={}): barrier={}, pruned_segments={}, reclaimed={}, new_gen={:?}, retained_first={:?}",
+                    "prune-history (dry_run={}): barrier={}, pruned_segments={}, reclaimed={}, new_gen={:?}, retained_first={}",
                     rep.dry_run,
                     rep.barrier_block,
                     rep.pruned_segments.len(),
@@ -3249,7 +3244,6 @@ impl PruneHistoryCommand {
                 );
             }
         }
-        store.shutdown().await?;
         Ok(())
     }
 }

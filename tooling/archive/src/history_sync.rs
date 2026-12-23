@@ -28,8 +28,9 @@ use ethrex_storage::{
     },
     history_router::{
         HISTORY_GENERATION_SCHEMA_VERSION, HistoryGenerationManifest, HistorySegmentRouter,
-        LOWEST_PRUNABLE_BLOCK, MountedHistorySegmentDescriptor, generation_dir, objects_dir,
-        publish_history_generation,
+        LOWEST_PRUNABLE_BLOCK, MountedHistorySegmentDescriptor, generation_dir,
+        next_history_generation, objects_dir, publish_history_generation,
+        retire_superseded_generations,
     },
     packed_history::{decode_block_receipts, encode_block_receipts},
     tx_locator_v2::CompactTxLocatorV2Builder,
@@ -420,26 +421,25 @@ pub fn verify_canonical_header_chain(
 /// Cryptographically verifies every downloaded `HistoryFileV1` segment against the canonical
 /// headers in `store` (`transactions_root`, `ommers_hash`, `withdrawals_root`, `receipts_root`,
 /// `logs_bloom`), builds `CompactTxLocatorV2` in bounded RAM (`< 2 GiB`), atomically publishes
-/// generation `generation`, mounts it into `store`, and persists exact coverage bounds.
+/// them as a new generation, mounts it into `store`, persists exact coverage bounds, and deletes
+/// the generations it replaces.
 pub async fn verify_index_and_publish_history(
     datadir: &Path,
     store: &Store,
     chain_id: u64,
     genesis_hash: H256,
     plan: &ResolvedHistoryPlan,
-    generation: u64,
 ) -> Result<Arc<HistorySegmentRouter>, StoreError> {
     let started = Instant::now();
+    let generation = next_history_generation(datadir)?;
     // 1. Always verify full canonical header chain 0..=D first!
     verify_canonical_header_chain(store, genesis_hash, plan.target_block, plan.target_hash)?;
 
     let objs = objects_dir(datadir);
     let gen_dir = generation_dir(datadir, generation);
     let locator_dir = gen_dir.join("locator");
-    let spill_dir = datadir.join(format!(
-        ".tx_locator_v2_spill_gen{generation}_{}",
-        std::process::id()
-    ));
+    // Goes away with the generation if this stops midway.
+    let spill_dir = gen_dir.join("locator_spill");
 
     let mut locator_builder = CompactTxLocatorV2Builder::new(&spill_dir)?;
     let mut mounted_descriptors = Vec::with_capacity(plan.segments.len());
@@ -554,6 +554,7 @@ pub async fn verify_index_and_publish_history(
         receipt_floor: plan.actual_first_block,
         tx_index_floor: Some(loc_manifest.first_block),
         verified_through: plan.target_block,
+        genesis_segment: None,
         segments: mounted_descriptors,
         locator_dir: Some("locator".to_string()),
     };
@@ -569,6 +570,7 @@ pub async fn verify_index_and_publish_history(
             generation,
         )
         .await?;
+    retire_superseded_generations(datadir, &gen_manifest)?;
 
     info!(
         generation,

@@ -19,9 +19,8 @@ use ethrex_storage::{
     EngineType, Store,
     history_file::{HistoryComponent, HistoryFileWriter},
     history_router::{
-        HISTORY_GENERATION_SCHEMA_VERSION, HistoryGenerationManifest, HistorySegmentRouter,
-        MountedHistory, MountedHistorySegmentDescriptor, objects_dir, prune_mounted_segments_below,
-        publish_history_generation,
+        HISTORY_GENERATION_SCHEMA_VERSION, HistoryGenerationManifest, HistoryPruneReport,
+        MountedHistorySegmentDescriptor, objects_dir, publish_history_generation,
     },
     packed_history::encode_block_receipts,
     tx_locator_v2::CompactTxLocatorV2Builder,
@@ -233,6 +232,7 @@ async fn mounted_history_serves_bodies_receipts_txs_bals_and_survives_restart() 
             receipt_floor: 1,
             tx_index_floor: Some(1),
             verified_through: 9,
+            genesis_segment: None,
             segments: vec![seg1, seg2],
             locator_dir: Some("locator".to_string()),
         };
@@ -278,21 +278,6 @@ async fn mounted_history_serves_bodies_receipts_txs_bals_and_survives_restart() 
                     .is_some()
             );
         }
-
-        // Verify monotone-up advance_earliest_block_number vs backfill-down set_earliest_block_number.
-        assert_eq!(
-            store.advance_earliest_block_number(6).await.expect("adv 6"),
-            6
-        );
-        assert_eq!(
-            store.advance_earliest_block_number(3).await.expect("adv 3"),
-            6
-        );
-        store.set_earliest_block_number(1).await.expect("set 1");
-        assert_eq!(
-            store.get_earliest_block_number().await.expect("earliest"),
-            1
-        );
     }
 
     // 3. Reopen RocksDB Store fresh from disk: MUST auto-discover and auto-mount generation 1!
@@ -350,17 +335,104 @@ async fn mounted_history_serves_bodies_receipts_txs_bals_and_survives_restart() 
     }
 
     // 4. O(1) unlink pruning below barrier 6: removes seg-1-5, retains seg-6-9!
-    let report = prune_mounted_segments_below(db_dir, 6, false)
-        .expect("prune")
-        .expect("report");
-    assert_eq!(report.pruned_segments, vec!["seg-1-5".to_string()]);
-    assert_eq!(report.new_generation, Some(2));
-    assert!(!objects_dir(db_dir).join("seg-1-5.bodies").exists());
-    assert!(objects_dir(db_dir).join("seg-6-9.bodies").exists());
+    let floors = async |store: &Store| {
+        [
+            Some(store.get_earliest_block_number().await.expect("earliest")),
+            store.get_body_floor().await.expect("body floor"),
+            store.get_receipt_floor().await.expect("receipt floor"),
+            store.get_tx_index_floor().await.expect("tx index floor"),
+        ]
+    };
+    {
+        let store = Store::new(db_dir, EngineType::RocksDB).expect("open to prune");
+        let dry_run = store
+            .prune_mounted_history(db_dir, 6, true)
+            .await
+            .expect("dry run")
+            .expect("report");
+        assert_eq!(
+            floors(&store).await,
+            [Some(1); 4],
+            "a dry run moved a floor"
+        );
+        assert!(objects_dir(db_dir).join("seg-1-5.bodies").exists());
 
-    let after_prune = HistorySegmentRouter::open_active(db_dir, Some(1), Some(genesis_hash))
-        .expect("open gen 2")
-        .expect("active");
-    assert_eq!(after_prune.coverage().generation, 2);
-    assert_eq!(after_prune.coverage().first_block, 6);
+        let report = store
+            .prune_mounted_history(db_dir, 6, false)
+            .await
+            .expect("prune")
+            .expect("report");
+        assert_eq!(report.pruned_segments, vec!["seg-1-5".to_string()]);
+        assert_eq!(report.new_generation, Some(2));
+        assert_eq!(report.retained_first_block, 6);
+        assert_eq!(
+            HistoryPruneReport {
+                dry_run: false,
+                new_generation: Some(2),
+                ..dry_run
+            },
+            report,
+            "the dry run announced something else"
+        );
+        for object in ["bodies", "receipts", "bals"] {
+            assert!(
+                !objects_dir(db_dir)
+                    .join(format!("seg-1-5.{object}"))
+                    .exists()
+            );
+            assert!(
+                objects_dir(db_dir)
+                    .join(format!("seg-6-9.{object}"))
+                    .exists()
+            );
+        }
+        store.shutdown().await.expect("shutdown");
+    }
+
+    // 5. After a restart, the retained blocks are served whole, by number and by transaction.
+    let store = Store::new(db_dir, EngineType::RocksDB).expect("reopen after pruning");
+    let coverage = store.mounted_history().expect("mounted").coverage();
+    assert_eq!(coverage.generation, 2);
+    assert_eq!((coverage.first_block, coverage.last_block), (6, 9));
+    assert_eq!(floors(&store).await, [Some(6); 4]);
+    assert_eq!(
+        store.get_active_history_generation().await.expect("active"),
+        Some(2)
+    );
+    for blk in 1..=9usize {
+        let kept = blk >= 6;
+        let hash = headers[blk].hash();
+        let body = store.get_block_body(blk as u64).await.expect("get body");
+        assert_eq!(body.is_some(), kept, "body of block {blk}");
+        for (idx, &tx_hash) in tx_hashes_per_block[blk].iter().enumerate() {
+            assert_eq!(
+                store
+                    .get_transaction_location(tx_hash)
+                    .await
+                    .expect("get location"),
+                kept.then_some((blk as u64, hash, idx as u64)),
+                "transaction {idx} of block {blk}"
+            );
+            assert_eq!(
+                store
+                    .is_transaction_indexed_in(tx_hash, hash)
+                    .await
+                    .expect("indexed"),
+                kept
+            );
+        }
+        if kept {
+            let receipts = store.get_receipts_for_block(&hash).await.expect("receipts");
+            assert_eq!(receipts.len(), 2, "receipts of block {blk}");
+        }
+    }
+
+    // 6. Filling the blocks below back in lowers the floors with the frontier.
+    store
+        .publish_backfill_history_bounds(4, 5)
+        .await
+        .expect("backfill join");
+    assert_eq!(floors(&store).await, [Some(4), Some(4), Some(4), Some(5)]);
+    store.update_earliest_block_number(2).await.expect("update");
+    assert_eq!(floors(&store).await, [Some(2), Some(2), Some(2), Some(5)]);
 }
