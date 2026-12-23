@@ -231,6 +231,16 @@ Unlike transient storage, vouch storage persists between frames of a frame trans
 
 Each address is the EIP-7997 `CREATE2` deployment of its runtime. The two queues are system contracts called by the block and reported by `eth_config`; the verifier is an ordinary contract called by the queues. `fixtures/genesis/l1-hegota.json` allocates all three. Both registration queues start with empty initial storage in genesis, replacing devnet-0's non-zero slot-0 sentinel.
 
+### Closing the registration queues
+
+`pqRegistrationCutoffTime` in the genesis `config` is the timestamp from which the two queues are closed. It is unset by default, which never closes them. It is meant to be set to the start of a slot when the consensus layer schedules Izar, the fork that consumes the registrations, so that the set of registered validators is final before it.
+
+From the first block at or after that timestamp, the system call that ends each block carries one byte of calldata (`PQ_REGISTRATION_CLOSE_CALLDATA`). The contracts already handle it, so neither their code nor their addresses change: they dequeue as usual, then set the inhibitor slot, which makes every registration, consolidation and fee getter call revert.
+
+- The first block at or after the cutoff is the last one whose transactions can register, since it closes the queues as it ends.
+- Requests queued by then are still dequeued, 1,024 per queue and block. A long queue reaches the consensus layer some blocks after the cutoff, so the cutoff needs room for that as well as for finality.
+- Every execution client of the network needs the same value: it changes state roots from that block on. It therefore counts as a fork timestamp in the fork ID (EIP-2124).
+
 From Hegota, both block access list validators accept up to `gas_limit / 2,000 + BAL_SYSTEM_ITEMS` items, with `BAL_SYSTEM_ITEMS = 12,000`. This allowance ensures that items from full registration dequeues, which pay no block gas, always fit. Before Hegota, the cap remains `gas_limit / 2,000`.
 
 ## Soundness Harness

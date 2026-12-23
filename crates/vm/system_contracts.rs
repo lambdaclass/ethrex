@@ -131,6 +131,13 @@ pub const HEGOTA_REQUEST_PREDEPLOYS: [SystemContract; 2] = [
     BUILDER_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS,
 ];
 
+/// Calldata of the system call that closes an EIP-8483 registration contract. The
+/// contract only looks at whether there is any: after dequeuing as usual, a call
+/// with calldata sets its inhibitor slot, which makes every request and the fee
+/// getter revert, and a call without clears it. So a closed contract stays closed
+/// only while every later block's call carries it too.
+pub const PQ_REGISTRATION_CLOSE_CALLDATA: [u8; 1] = [0x01];
+
 /// EIP-8483's standalone leanXMSS verifier, which both registration predeploys
 /// `STATICCALL` to check a registration's proof of possession. It is the
 /// EIP-7997 factory's address for the verifier's initialization code with salt
