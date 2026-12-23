@@ -30,7 +30,12 @@ pub type MigrationFn = fn(backend: &dyn StorageBackend) -> Result<(), StoreError
 ///
 /// **Invariant**: `MIGRATIONS.len() == (STORE_SCHEMA_VERSION - 1) as usize`
 /// (empty when `STORE_SCHEMA_VERSION == 1`, one entry when it's 2, etc.)
-pub const MIGRATIONS: &[MigrationFn] = &[migrate_1_to_2, migrate_2_to_3, migrate_3_to_4];
+pub const MIGRATIONS: &[MigrationFn] = &[
+    migrate_1_to_2,
+    migrate_2_to_3,
+    migrate_3_to_4,
+    migrate_4_to_5,
+];
 
 // Compile-time check: the number of migration functions must match the number
 // of version gaps (i.e. STORE_SCHEMA_VERSION - 1).
@@ -54,6 +59,21 @@ fn migration_for_version(version: u64) -> MigrationFn {
 /// store refuses to open a v4 database (`IncompatibleDBVersion`) instead of letting it
 /// fail on the first code read.
 fn migrate_3_to_4(_backend: &dyn StorageBackend) -> Result<(), StoreError> {
+    Ok(())
+}
+
+/// v4 → v5: no data change.
+///
+/// Receipts go to `RECEIPTS_V3` and `RECEIPTS_V4`, bodies to `BODIES_V2` as well as `BODIES`,
+/// and `TRANSACTION_LOCATIONS` takes compact merge operands. Every earlier form is still read,
+/// so a v4 database needs no rewriting and this migration only moves the version marker.
+///
+/// The bump exists for the other direction: a v4 binary drops the column families it does not
+/// know when it opens a database, which would delete the receipts and bodies in the new ones
+/// for good. The store refuses to open a v5 database there (`IncompatibleDBVersion`).
+///
+/// EthrexDB datadirs do not run migrations: see `ETHREXDB_UPGRADABLE_SCHEMA_VERSIONS`.
+fn migrate_4_to_5(_backend: &dyn StorageBackend) -> Result<(), StoreError> {
     Ok(())
 }
 
@@ -126,7 +146,8 @@ pub fn run_pending_migrations(
     Ok(())
 }
 
-/// Marks the datadir at `db_path` as an EthrexDB hybrid one, so RocksDB-only binaries refuse it.
+/// Marks the datadir at `db_path` as an EthrexDB hybrid one of this version, so RocksDB-only binaries
+/// and earlier EthrexDB ones refuse it.
 ///
 /// Call it only once the hybrid backend is open: a refused open must leave a RocksDB datadir at
 /// the version RocksDB binaries accept. A crash before the write leaves the old version, and the
@@ -404,6 +425,19 @@ mod tests {
             std::fs::read_to_string(temp_dir.path().join(STORE_METADATA_FILENAME)).unwrap();
         let metadata: StoreMetadata = serde_json::from_str(&contents).unwrap();
         assert_eq!(metadata.schema_version, newer);
+    }
+
+    #[test]
+    fn a_v4_database_is_moved_to_v5() {
+        let backend = crate::backend::in_memory::InMemoryBackend::open().unwrap();
+        let temp_dir = tempfile::tempdir().unwrap();
+        write_metadata_version(temp_dir.path(), 4).unwrap();
+
+        run_pending_migrations(&backend, temp_dir.path(), 4).unwrap();
+
+        // Not `STORE_SCHEMA_VERSION`: what keeps a v4 binary out is a number above 4.
+        let recorded = crate::store::read_store_schema_version(temp_dir.path()).unwrap();
+        assert_eq!(recorded, Some(5));
     }
 
     #[test]

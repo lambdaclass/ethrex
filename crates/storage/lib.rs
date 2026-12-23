@@ -724,7 +724,7 @@ pub fn read_batches_on_this_thread() -> bool {
 ///
 /// This is the version of RocksDB datadirs. EthrexDB hybrid datadirs carry
 /// [`ETHREXDB_STORE_SCHEMA_VERSION`] instead.
-pub const STORE_SCHEMA_VERSION: u64 = 4;
+pub const STORE_SCHEMA_VERSION: u64 = 5;
 
 /// Schema version of EthrexDB hybrid datadirs, and the newest version this binary knows.
 ///
@@ -735,21 +735,31 @@ pub const STORE_SCHEMA_VERSION: u64 = 4;
 ///
 /// # Raising it
 ///
-/// The hybrid backend opens this version and [`ETHREXDB_RC_LEGACY_SCHEMA_VERSION`], nothing else.
+/// The hybrid backend opens this version and [`ETHREXDB_UPGRADABLE_SCHEMA_VERSIONS`], nothing else.
 /// Raising this constant alone makes it refuse the datadirs of the previous version: nothing
 /// migrates them, and nothing stamps the new version on data in the old format. Raise it when:
-/// - the hybrid format changes. Migrate the previous version and the release-candidate one, which
-///   holds the same data, before the new version is stamped.
+/// - the hybrid format changes. Migrate the earlier versions before the new one is stamped, or add
+///   the previous one to the list if this format reads its data as it is.
 /// - `STORE_SCHEMA_VERSION` reaches it. The two are separate sequences that share `metadata.json`,
-///   so a number means a different format in each. Code that accepts a version must know the
-///   backend first: a RocksDB datadir is only valid up to `STORE_SCHEMA_VERSION`.
-pub const ETHREXDB_STORE_SCHEMA_VERSION: u64 = 5;
+///   so a number means a different format in each: 5 is an EthrexDB datadir of v35, and a RocksDB
+///   one of v36. Code that accepts a version must know the backend first: a RocksDB datadir is
+///   only valid up to `STORE_SCHEMA_VERSION`.
+pub const ETHREXDB_STORE_SCHEMA_VERSION: u64 = 6;
 
 /// Version the v35.0.0 release candidates stamped on hybrid datadirs, which was the RocksDB one.
 ///
-/// The data is the same as in version 5, so opening such a datadir only stamps version 5 on it.
-/// A literal, because it does not follow `STORE_SCHEMA_VERSION`.
+/// The oldest version an EthrexDB datadir can have: one of an earlier version holds its state in
+/// RocksDB, which no migration moves into EthrexDB. A literal, because it does not follow
+/// `STORE_SCHEMA_VERSION`.
 pub const ETHREXDB_RC_LEGACY_SCHEMA_VERSION: u64 = 4;
+
+/// Earlier versions of EthrexDB datadirs that open as they are: the one of the release candidates
+/// and the one of v35, which hold the same data.
+///
+/// Version 6 adds the tables of the packed bodies and receipts and still reads the earlier ones, so
+/// there is nothing to rewrite: opening such a datadir only stamps version 6 on it. The stamp keeps
+/// v35 out, which drops the tables it does not know when it opens a database.
+pub const ETHREXDB_UPGRADABLE_SCHEMA_VERSIONS: &[u64] = &[ETHREXDB_RC_LEGACY_SCHEMA_VERSION, 5];
 
 const _: () = assert!(
     ETHREXDB_STORE_SCHEMA_VERSION > STORE_SCHEMA_VERSION,
@@ -757,8 +767,8 @@ const _: () = assert!(
 );
 
 const _: () = assert!(
-    ETHREXDB_STORE_SCHEMA_VERSION == 5,
-    "release-candidate datadirs hold version 5 data: migrate them and version 5 before stamping a newer version"
+    ETHREXDB_STORE_SCHEMA_VERSION == 6,
+    "version 6 reads the data of ETHREXDB_UPGRADABLE_SCHEMA_VERSIONS as it is: check that a newer version does, or migrate them and version 6 before stamping it"
 );
 
 /// Name of the file storing the metadata about the database.

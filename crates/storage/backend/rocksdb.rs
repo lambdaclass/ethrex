@@ -3718,6 +3718,11 @@ impl RocksDBBackend {
         })
     }
 
+    /// Whether the database has `table`. One opened read-only may be from before it existed.
+    pub(crate) fn has_table(&self, table: &str) -> bool {
+        self.db.cf_handle_fast(table).is_some()
+    }
+
     /// Drops column families that exist on disk but are no longer listed in
     /// `TABLES`. Must be called **after** migrations so that migration code
     /// can still read from legacy CFs (e.g. `receipts` during v1→v2).

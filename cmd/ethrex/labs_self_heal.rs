@@ -3509,7 +3509,9 @@ mod tests {
 
     /// A real RocksDB datadir as v34.0.0 leaves it: schema 4 and no storage metadata.
     async fn v34_rocksdb_datadir(tag: &str) -> PathBuf {
-        genesis_datadir(tag, ethrex_storage::EngineType::RocksDB).await
+        let dir = genesis_datadir(tag, ethrex_storage::EngineType::RocksDB).await;
+        set_schema_version(&dir, 4);
+        dir
     }
 
     /// [`v34_rocksdb_datadir`] with canonical blocks 1 and 2, which only have the bodies in
@@ -3549,6 +3551,7 @@ mod tests {
         store.advance_flushed_upto(2).unwrap();
         store.shutdown().await.unwrap();
         drop(store);
+        set_schema_version(&dir, 4);
         assert_eq!(
             ethrex_storage::has_canonical_block_1_body_read_only(&dir).unwrap(),
             bodies.contains(&1)
@@ -4394,8 +4397,8 @@ mod tests {
     /// corruption, which snap-sync nodes on EthrexDB reset by default.
     #[test]
     fn an_older_ethrexdb_schema_version_is_not_resettable_corruption() {
-        for (found, current) in [(3, 5), (5, 6)] {
-            let err = ethrex_storage::store::check_ethrexdb_schema_version(found, current, 4)
+        for (found, current) in [(3, 6), (6, 7)] {
+            let err = ethrex_storage::store::check_ethrexdb_schema_version(found, current, &[4, 5])
                 .unwrap_err();
             assert!(!is_auto_resettable_open_error(&err), "{err}");
         }
@@ -5878,6 +5881,55 @@ mod tests {
         assert!(!dev_policy.auto_reset_on_corrupt);
 
         drop(lock);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// An EthrexDB datadir written before the current schema version migrates in place, so it is
+    /// neither refused nor resynced.
+    #[cfg(feature = "ethrexdb")]
+    #[test]
+    fn an_ethrexdb_datadir_of_an_earlier_schema_is_kept() {
+        use ethrex_storage::{
+            ETHREXDB_RC_LEGACY_SCHEMA_VERSION, ETHREXDB_STORE_SCHEMA_VERSION, EngineType, Store,
+        };
+
+        let dir = temp_datadir("ethrexdb_earlier_schema");
+        drop(Store::new(&dir, EngineType::EthrexDbHybrid).unwrap());
+        let policy = L1StoragePolicy {
+            backend: "ethrexdb",
+            is_default_backend: false,
+            auto_detected_existing_backend: true,
+            keeps_existing_rocksdb: false,
+            explicit_mismatch_opt_in: false,
+            data_epoch: None,
+            auto_reset_on_mismatch: false,
+            auto_reset_on_corrupt: false,
+            max_boot_failures: DEFAULT_MAX_BOOT_FAILURES,
+        };
+        let assess = |schema: u64| {
+            fs::write(
+                dir.join(ethrex_storage::STORE_METADATA_FILENAME),
+                format!("{{\"schema_version\":{schema}}}"),
+            )
+            .unwrap();
+            assess_datadir_transition_readonly(&dir, &policy, None, false).unwrap()
+        };
+
+        for schema in ETHREXDB_RC_LEGACY_SCHEMA_VERSION..=ETHREXDB_STORE_SCHEMA_VERSION {
+            assert!(
+                matches!(assess(schema), DatadirTransitionAssessment::Ready),
+                "schema {schema}"
+            );
+        }
+        for schema in [
+            ETHREXDB_RC_LEGACY_SCHEMA_VERSION - 1,
+            ETHREXDB_STORE_SCHEMA_VERSION + 1,
+        ] {
+            assert!(
+                matches!(assess(schema), DatadirTransitionAssessment::Refused { .. }),
+                "schema {schema}"
+            );
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -8,7 +8,8 @@
 //!   nothing deleted; an explicit `--storage-backend ethrexdb` is refused.
 //! - The same datadir with `ETHREX_AUTO_RESET_ON_MISMATCH=1` -> reset onto `ethrexdb`, preserving
 //!   `jwt.hex` and `node.key`.
-//! - Release-candidate EthrexDB datadir (schema version 4) -> opened in place and moved to 5.
+//! - EthrexDB datadir of v35 or of a release candidate (schema versions 5 and 4) -> opened in place
+//!   and moved to 6.
 //! - Interrupted mid-wipe recovery (`.ethrex_transition_in_progress` present with partial DB files).
 //! - Corrupt `ethrexdb.dat` (both roots zeroed) auto-healing zero-SSH on default `--syncmode snap`,
 //!   and failing closed when `ETHREX_AUTO_RESET_ON_CORRUPT=0` is set.
@@ -440,8 +441,8 @@ async fn subprocess_new_and_release_candidate_datadirs_use_ethrexdb_in_place() {
     assert_eq!(schema_version(&dir), Some(ETHREXDB_STORE_SCHEMA_VERSION));
     let state = inode(&dir.join("ethrexdb.dat"));
 
-    // The release candidates left version 4: opened in place and moved to 5. The epoch is absent
-    // when the datadir was created with an explicit `--storage-backend ethrexdb`.
+    // v35 left version 5 and its release candidates 4: opened in place and moved to 6. The epoch is
+    // absent when the datadir was created with an explicit `--storage-backend ethrexdb`.
     let meta_path = dir.join(STORAGE_META_FILENAME);
     let tagged = fs::read(&meta_path).unwrap();
     let untagged = {
@@ -450,9 +451,13 @@ async fn subprocess_new_and_release_candidate_datadirs_use_ethrexdb_in_place() {
         meta.data_epoch = None;
         serde_json::to_vec(&meta).unwrap()
     };
-    for meta in [tagged, untagged] {
+    for (meta, earlier) in [(&tagged, 4), (&tagged, 5), (&untagged, 4), (&untagged, 5)] {
         fs::write(&meta_path, meta).unwrap();
-        fs::write(dir.join(STORE_METADATA_FILENAME), "{\"schema_version\":4}").unwrap();
+        fs::write(
+            dir.join(STORE_METADATA_FILENAME),
+            format!("{{\"schema_version\":{earlier}}}"),
+        )
+        .unwrap();
         let logs = boot(&base_dir, &jwt, &[], &[]);
         assert_backend(&logs, "ethrexdb");
         assert!(
@@ -472,8 +477,8 @@ async fn subprocess_new_and_release_candidate_datadirs_use_ethrexdb_in_place() {
     assert!(matches!(
         Store::new(&dir, EngineType::RocksDB),
         Err(StoreError::IncompatibleDBVersion {
-            found: 5,
-            expected: 4
+            found: 6,
+            expected: 5
         })
     ));
     assert_eq!(

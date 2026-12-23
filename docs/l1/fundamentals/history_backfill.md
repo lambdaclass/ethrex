@@ -71,9 +71,9 @@ command is needed.
 
 **An already-synced node does not need to resync.** Add `--history.chain` and
 restart: backfill starts from the history the node already has and fills
-downward. There is no migration and no reindex — the feature writes to existing
-column families and does not change the store schema version, so an existing
-database opens unchanged.
+downward. There is no reindex, and the only migration (schema version 5, or 6 on
+EthrexDB) moves the version marker without rewriting any data. A binary from before it refuses the
+database afterwards; see [Databases](./databases.md).
 
 On the first startup after the upgrade, a one-time reconciliation corrects
 `earliest_block_number`, which on a node synced before this feature existed was

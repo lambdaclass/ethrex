@@ -6,12 +6,16 @@ EthrexDB datadirs have their own version, `ETHREXDB_STORE_SCHEMA_VERSION`, alway
 
 | Backend | Schema version | Opened by |
 | --- | --- | --- |
-| RocksDB | 4 | v34.0.0 and later |
-| EthrexDB v6 | 5 | v35.0.0 and later, built with `--features ethrexdb` |
+| RocksDB | 5 | v36.0.0 and later |
+| EthrexDB v6 | 6 | v36.0.0 and later, built with `--features ethrexdb` |
 
-An EthrexDB datadir also contains a RocksDB database, with the chain data but without the state. The higher version makes a binary that only knows RocksDB, such as v34.0.0, refuse the datadir instead of opening it without its state. A new EthrexDB datadir gets version 5 before its state file is created. One written by a v35.0.0 release candidate has version 4, and changes to 5 once EthrexDB has opened it.
+An EthrexDB datadir also contains a RocksDB database, with the chain data but without the state. The higher version makes a binary that only knows RocksDB, such as v34.0.0, refuse the datadir instead of opening it without its state. A new EthrexDB datadir gets version 6 before its state file is created. One written by v35 has version 5, or 4 if a v35.0.0 release candidate wrote it, and changes to 6 once EthrexDB has opened it.
 
-The two versions are separate sequences: the same number means a different format in each backend. EthrexDB opens version 5 and the release-candidate version 4, and refuses any other. A RocksDB datadir with version 5 or higher comes from a later release, so v35 neither opens nor resets it.
+v36.0.0 raised both versions because it keeps receipts and bodies in new tables. Earlier releases do not know them and drop every table they do not know when they open a database, so they have to refuse it. The upgrade only changes the version: no data is rewritten and no resync is needed.
+
+> **Not covered:** v35 accepts version 5 when it is told to use EthrexDB, because that is the version of its own EthrexDB datadirs. Do not run v35 with `--storage-backend ethrexdb` (or `ETHREX_STORAGE_BACKEND=ethrexdb`) on a RocksDB datadir of v36. The node and `ethrex import` refuse it, but `ethrex export` drops the new tables, and the receipts and bodies in them, before it fails.
+
+The two versions are separate sequences: the same number means a different format in each backend. Version 5 is an EthrexDB datadir of v35, or a RocksDB one of v36. EthrexDB opens versions 4 to 6 and refuses any other. A RocksDB datadir with version 6 or higher comes from a later release, so v36 neither opens nor resets it.
 
 ## Schema version checks at startup
 
@@ -20,6 +24,7 @@ The version is stored in `metadata.json` inside the datadir and compared with th
 - **Same version**: the node starts normally.
 - **RocksDB database older than the binary**: the pending migrations run automatically, one version at a time, and `metadata.json` is updated after each step. Migrations are forward-only, and only go from RocksDB to RocksDB: they never convert a RocksDB datadir to EthrexDB, which needs a [new sync](../running/configuration.md#upgrading-from-v34).
 - **Database newer than the binary**: the node refuses to start with an `Incompatible DB Version` error and leaves the database untouched. There is no downgrade path, but nothing needs to be erased: start an ethrex build that supports the database's schema version (the one that wrote it, or newer) and the node resumes where it left off. `ethrex removedb` is only needed if you intend to abandon the database and resync from scratch.
+- **EthrexDB datadir older than the binary**: versions 4 and 5 open in place. An earlier one keeps its state in RocksDB and is refused when opened with the EthrexDB backend.
 - **No version file next to an existing database**: the database predates versioning and cannot be migrated; a resync (`ethrex removedb`) is required.
 
 The newer-database case is easy to reach when the same datadir is shared by binaries built from different branches (for example, an image built from `main` and one built from a devnet branch): the first newer binary that opens the datadir stamps its own version, and the older one then refuses to open it.
