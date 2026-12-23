@@ -122,7 +122,7 @@ pub fn fuzzed_tx_type(tx_type: TxType) -> Result<u8, &'static str> {
         TxType::EIP1559 => Ok(2),
         TxType::EIP4844 => Ok(3),
         TxType::EIP7702 => Ok(4),
-        TxType::Frame => Err("EIP-8141 frame transactions activate at Hegota, after Amsterdam"),
+        TxType::Frame => Err("EIP-8141 frame transactions are active on no fork"),
         TxType::FeeToken | TxType::Privileged => Err("L2 only: an L1 block with one is invalid"),
     }
 }
@@ -996,23 +996,12 @@ pub fn instructions(fork: Fork) -> BTreeSet<u8> {
         .collect()
 }
 
-/// The instructions LEVM has that the fuzzer does not run, each with why: the forks they come
-/// in are past the last one the guest's EVM and the pinned spec implement. The coverage test
-/// requires this to be exactly what LEVM's latest fork enables beyond the covered ones, so an
-/// instruction LEVM adds fails it until the generator runs it or it is listed here, and an
-/// entry LEVM drops fails it too.
-pub const NOT_FUZZED: [(u8, &str); 6] = [
-    (0xaa, HEGOTA_FRAMES),
-    (0xb0, HEGOTA_FRAMES),
-    (0xb1, HEGOTA_FRAMES),
-    (0xb2, HEGOTA_FRAMES),
-    (0xb3, HEGOTA_FRAMES),
-    (0xb4, HEGOTA_FRAMES),
-];
-
-const HEGOTA_FRAMES: &str = "EIP-8141 frame transaction instruction (APPROVE, TXPARAM, \
-    FRAMEDATALOAD, FRAMEDATACOPY, FRAMEPARAM, SIGPARAM): Hegota, after Amsterdam, where the \
-    guest's EVM and the pinned spec (tests-zkevm@v21.0.7) stop";
+/// The instructions LEVM has that the fuzzer does not run, each with why: none, as Hegota and
+/// LStar, past the last fork the guest's EVM and the pinned spec implement, add none. The
+/// coverage test requires this to be exactly what LEVM's latest fork enables beyond the
+/// covered ones, so an instruction LEVM adds fails it until the generator runs it or it is
+/// listed here, and an entry LEVM drops fails it too.
+pub const NOT_FUZZED: [(u8, &str); 0] = [];
 
 #[cfg(test)]
 mod tests {

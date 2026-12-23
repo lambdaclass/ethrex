@@ -3186,16 +3186,16 @@ impl Blockchain {
                 continue;
             }
 
-            // EIP-8141 fork gating: drop frame transactions that reached the payload
-            // builder before Hegota has activated. These must never be included in a
-            // block until the fork is live.
-            if head_tx.tx_type() == TxType::Frame
-                && !chain_config.is_hegota_activated(context.payload.header.timestamp)
-            {
+            // No fork activates EIP-8141: drop frame transactions that reached the payload
+            // builder. These must never be included in a block.
+            if head_tx.tx_type() == TxType::Frame {
                 if should_stop() {
                     return Ok(FillTransactionsOutcome::Cancelled);
                 }
-                debug!("Skipping frame transaction before Hegota fork: {}", tx_hash);
+                debug!(
+                    "Skipping frame transaction, not active on any fork: {}",
+                    tx_hash
+                );
                 txs.pop();
                 if evict_from_mempool {
                     self.remove_transaction_from_pool(&tx_hash)?;

@@ -12,8 +12,8 @@ use super::{
 use crate::system_contracts::{
     AMSTERDAM_REQUEST_PREDEPLOYS, BEACON_ROOTS_ADDRESS, BUILDER_DEPOSIT_CONTRACT_ADDRESS,
     BUILDER_EXIT_CONTRACT_ADDRESS, CONSOLIDATION_REQUEST_PREDEPLOY_ADDRESS,
-    EXPIRY_VERIFIER_PREDEPLOY, EXPIRY_VERIFIER_RUNTIME_BYTECODE, HISTORY_STORAGE_ADDRESS,
-    PRAGUE_SYSTEM_CONTRACTS, SYSTEM_ADDRESS, WITHDRAWAL_REQUEST_PREDEPLOY_ADDRESS,
+    HISTORY_STORAGE_ADDRESS, PRAGUE_SYSTEM_CONTRACTS, SYSTEM_ADDRESS,
+    WITHDRAWAL_REQUEST_PREDEPLOY_ADDRESS,
 };
 use crate::{EvmError, ExecutionResult, SimulationTxError};
 use bytes::Bytes;
@@ -24080,43 +24080,6 @@ impl LEVM {
         Ok(())
     }
 
-    /// Install the canonical EIP-8141 expiry verifier runtime code at
-    /// EXPIRY_VERIFIER on Hegota activation (EIP-8141: "At
-    /// activation, clients must install..."). Idempotent: writes only when
-    /// the existing code differs, so exactly one account update is produced
-    /// (at the first Hegota block) and none afterwards.
-    pub fn install_expiry_verifier_code(
-        db: &mut GeneralizedDatabase,
-        crypto: &dyn Crypto,
-    ) -> Result<(), EvmError> {
-        // Predeploy convention (matches the genesis predeploys 4788/2935/7002/7251).
-        const PREDEPLOY_NONCE: u64 = 1;
-
-        let current = db.get_account_code(EXPIRY_VERIFIER_PREDEPLOY.address)?;
-        if current.code() == EXPIRY_VERIFIER_RUNTIME_BYTECODE.as_slice() {
-            return Ok(());
-        }
-        let code = Code::from_bytecode(
-            Bytes::from_static(&EXPIRY_VERIFIER_RUNTIME_BYTECODE),
-            crypto,
-        );
-        let code_hash = code.hash;
-        // Record BAL code/nonce changes if recording is active, so a BAL
-        // reconstructor reproduces the same post-state (it takes nonce from
-        // prestate otherwise).
-        if let Some(recorder) = db.bal_recorder_mut() {
-            recorder.record_code_change(EXPIRY_VERIFIER_PREDEPLOY.address, code.code_bytes());
-            recorder.record_nonce_change(EXPIRY_VERIFIER_PREDEPLOY.address, PREDEPLOY_NONCE);
-        }
-        let acc = db
-            .get_account_mut(EXPIRY_VERIFIER_PREDEPLOY.address)
-            .map_err(EvmError::from)?;
-        acc.info.code_hash = code_hash;
-        acc.info.nonce = PREDEPLOY_NONCE;
-        db.codes.entry(code_hash).or_insert(code);
-        Ok(())
-    }
-
     pub(crate) fn read_withdrawal_requests(
         block_header: &BlockHeader,
         db: &mut GeneralizedDatabase,
@@ -24310,13 +24273,6 @@ impl LEVM {
         // TODO: I don't like deciding the behavior based on the VMType here.
         if let VMType::L2(_) = vm_type {
             return Ok(());
-        }
-
-        // EIP-8141: the expiry verifier predeploy must exist from Hegota
-        // activation onward. Idempotent install; also
-        // hooked in apply_system_calls for the payload-build path.
-        if fork >= Fork::Hegota {
-            Self::install_expiry_verifier_code(db, crypto)?;
         }
 
         if block_header.parent_beacon_block_root.is_some() && fork >= Fork::Cancun {

@@ -585,60 +585,40 @@ async fn setup_hegota_store() -> Store {
     store
 }
 
-/// After the install, the EIP-8141 probe loads its predeploy without recording it, so a
-/// bare entry for it must stay on the unaccessed checklist.
+/// No Hegota block installs or reads the EIP-8141 expiry verifier, so a bare entry for it
+/// must stay on the unaccessed checklist.
 #[tokio::test]
-async fn parallel_path_rejects_a_bare_bal_entry_for_an_unrecorded_probe() {
+async fn parallel_path_rejects_a_bare_bal_entry_for_the_expiry_verifier() {
     let address = EXPIRY_VERIFIER_PREDEPLOY.address;
     let build_store = setup_hegota_store().await;
-
-    // Block 1 records the install; only block 2 reaches the unrecorded probe.
-    let (block1, bal1) = build_valid_amsterdam_block(&build_store).await;
-    let installer = bal1.accounts().iter().find(|a| a.address == address);
+    let (mut block, bal) = build_valid_amsterdam_block(&build_store).await;
+    assert!(!bal.accounts().iter().any(|a| a.address == address));
+    let import = async |block: Block, bal: BlockAccessList| {
+        Blockchain::new(
+            setup_hegota_store().await,
+            BlockchainOptions {
+                bal_parallel_exec_enabled: true,
+                ..Default::default()
+            },
+        )
+        .add_block_pipeline_bal(block, Some(Arc::new(bal)))
+    };
+    let control = import(block.clone(), bal.clone()).await;
     assert!(
-        installer.is_some_and(|a| !a.code_changes.is_empty()),
-        "block 1 must record the expiry-verifier install, else this test is not \
-         exercising the already-installed path"
-    );
-    let bc = Blockchain::new(
-        build_store.clone(),
-        BlockchainOptions {
-            bal_parallel_exec_enabled: true,
-            ..Default::default()
-        },
-    );
-    bc.add_block_pipeline_bal(block1.clone(), Some(Arc::new(bal1)))
-        .expect("block 1 must import");
-
-    let (mut block, bal) = build_block_on(&build_store, &block1.header, Vec::new(), 2).await;
-    assert!(
-        !bal.accounts().iter().any(|a| a.address == address),
-        "the canonical BAL of block 2 must NOT mention the predeploy, else the probe \
-         is being recorded and there is nothing to over-declare"
+        control.is_ok(),
+        "parallel path must accept the unmodified block, got: {control:?}"
     );
 
     let mut kept = bal.accounts().to_vec();
     kept.push(ethrex_common::types::block_access_list::AccountChanges::new(address));
     // Canonical ordering is by address.
     kept.sort_by_key(|a| a.address);
-    let forged = Arc::new(BlockAccessList::from_accounts(kept));
+    let forged = BlockAccessList::from_accounts(kept);
     block.header.block_access_list_hash = Some(forged.compute_hash(&NativeCrypto));
 
-    let par_bc = Blockchain::new(
-        setup_hegota_store().await,
-        BlockchainOptions {
-            bal_parallel_exec_enabled: true,
-            ..Default::default()
-        },
-    );
-    par_bc
-        .add_block_pipeline_bal(block1, None)
-        .expect("block 1 must import into the victim store");
-    let par = par_bc.add_block_pipeline_bal(block, Some(forged));
-    let err = par.expect_err(&format!(
-        "parallel path accepted a bare BAL entry for {address:?}, which the phase \
-         never recorded"
-    ));
+    let err = import(block, forged)
+        .await
+        .expect_err("parallel path accepted a bare BAL entry for an account no phase reads");
     let msg = err.to_string();
     assert!(
         msg.contains("BAL validation failed"),

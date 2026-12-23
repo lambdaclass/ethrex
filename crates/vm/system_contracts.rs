@@ -104,6 +104,8 @@ pub const AMSTERDAM_REQUEST_PREDEPLOYS: [SystemContract; 2] = [
     BUILDER_EXIT_CONTRACT_ADDRESS,
 ];
 
+/// The EIP-8141 expiry verifier. No fork activates EIP-8141, so no block installs it and
+/// it is not in `SYSTEM_CONTRACTS`.
 pub const EXPIRY_VERIFIER_PREDEPLOY: SystemContract = SystemContract {
     address: H160([
         0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,

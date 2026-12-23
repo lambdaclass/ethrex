@@ -20,6 +20,8 @@ network_params:
   seconds_per_slot: 6
   # Activate Osaka from genesis.
   fulu_fork_epoch: 0
+  # NOTE: ethrex activates EIP-8141 on no fork, so it rejects frame transactions on this
+  # network and leaves the frame opcodes undefined.
   # Schedule Hegota (heze) so the EIP-8141 frame-tx opcodes are enabled.
   # The EIP-8141 opcodes (APPROVE 0xAA, TXPARAM 0xB0, FRAMEDATALOAD 0xB1,
   # FRAMEDATACOPY 0xB2, FRAMEPARAM 0xB3, SIGPARAM 0xB4) are gated on Hegota,

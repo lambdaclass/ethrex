@@ -286,9 +286,9 @@ and the transaction types from LEVM's `TxType`. On every fork the fuzzer runs, e
 must be executed, as LEVM's opcode tracer (`Evm::trace_block_opcodes`) sees it, in a generated
 transaction the node accepts, and each type the fuzzer runs must be accepted. Code that is never
 reached, and rejected transactions, count for nothing. On every fork LEVM has, the latest
-included, what the table enables beyond that must be exactly `levm::NOT_FUZZED`: today the six
-EIP-8141 frame instructions of Hegota, past where the guest's EVM and the pinned spec stop. The
-frame transaction type is turned away by `fuzzed_tx_type` with the same reason. The adapter maps
+included, what the table enables beyond that must be exactly `levm::NOT_FUZZED`: today nothing, as
+Hegota and LStar, past where the guest's EVM and the pinned spec stop, add no instruction. The
+EIP-8141 frame transaction type, active on no fork, is turned away by `fuzzed_tx_type`. The adapter maps
 LEVM's `Fork`, `TxType`, halts and errors with `match`es that have no wildcard arm. A new
 instruction, transaction type, fork or error variant in LEVM therefore fails this crate's tests
 or build until the fuzzer covers it or says why not.

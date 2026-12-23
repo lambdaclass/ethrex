@@ -12062,10 +12062,9 @@ impl Blockchain {
         // rejects.
         let fork = config.fork(header.timestamp);
 
-        // EIP-8141 fork gating: reject frame transactions before Hegota activates.
-        // Prevents FrameTransaction (type 0x06) from entering the mempool or being
-        // forwarded over P2P on chains where EIP-8141 has not yet activated.
-        if is_frame_tx && fork < Fork::Hegota {
+        // No fork activates EIP-8141: a FrameTransaction (type 0x06) never enters the
+        // mempool and is never forwarded over P2P.
+        if is_frame_tx {
             return Err(MempoolError::FrameTxPreFork);
         }
 

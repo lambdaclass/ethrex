@@ -1052,12 +1052,6 @@ fn cases(fork: Fork, op: u8) -> Vec<Case> {
         0xF0 => vec![unchecked("CREATE", &[0, 0, 0])],
         0xF5 => vec![unchecked("CREATE2", &[0, 0, 0, 0])],
         0xFF => vec![unchecked("SELFDESTRUCT", &[cold])],
-        // EIP-8141 frame-transaction opcodes (APPROVE, TXPARAM, FRAMEDATALOAD,
-        // FRAMEDATACOPY, FRAMEPARAM, SIGPARAM) need a frame transaction context.
-        0xAA | 0xB0..=0xB4 => vec![unchecked(
-            &format!("frame opcode 0x{op:02x}"),
-            &[0, 0, 0, 0],
-        )],
         _ => panic!("0x{op:02x} is an instruction on {fork:?} but has no case in this test"),
     }
 }
@@ -1181,7 +1175,6 @@ fn introduced_in(op: u8) -> Option<Fork> {
         0x49 | 0x4A | 0x5C | 0x5D | 0x5E => Some(Fork::Cancun),
         0x1E => Some(Fork::Osaka),
         0x4B | 0xE6 | 0xE7 | 0xE8 => Some(Fork::Amsterdam),
-        0xAA | 0xB0..=0xB4 => Some(Fork::Hegota),
         _ => None,
     }
 }
@@ -1197,6 +1190,10 @@ fn opcode_availability_matches_the_forks_that_introduced_them() {
                     "0x{op:02x} availability on {fork:?}"
                 );
             }
+        }
+        // EIP-8141 frame-transaction opcodes: no fork activates them.
+        for op in [0xAA, 0xB0, 0xB1, 0xB2, 0xB3, 0xB4] {
+            assert!(!is_instruction(fork, op), "0x{op:02x} on {fork:?}");
         }
     }
 }

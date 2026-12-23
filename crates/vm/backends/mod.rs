@@ -371,13 +371,6 @@ impl Evm {
         let chain_config = self.db.store.get_chain_config()?;
         let fork = chain_config.fork(block_header.timestamp);
 
-        // EIP-8141: the expiry verifier predeploy must exist from Hegota
-        // activation onward. Idempotent install for the
-        // payload-build path; the block-import path is hooked in prepare_block.
-        if fork >= Fork::Hegota && matches!(self.vm_type, VMType::L1) {
-            LEVM::install_expiry_verifier_code(&mut self.db, self.crypto.as_ref())?;
-        }
-
         if block_header.parent_beacon_block_root.is_some() && fork >= Fork::Cancun {
             LEVM::beacon_root_contract_call(
                 block_header,

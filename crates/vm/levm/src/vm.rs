@@ -855,6 +855,10 @@ pub fn frame_value_exceeds_balance(sender_balance: U256, frame_value: U256) -> b
     sender_balance < frame_value
 }
 
+/// Whether frame transactions (EIP-8141) execute. No fork activates them, so every entry
+/// point rejects them with `FrameTxPreFork` before reading or writing any state.
+const FRAME_TRANSACTIONS_ACTIVE: bool = false;
+
 /// Context for frame transaction (EIP-8141) execution.
 /// This is set when executing a frame transaction and is used by
 /// APPROVE, TXPARAM, FRAMEDATALOAD, and FRAMEDATACOPY opcodes.
@@ -2979,9 +2983,9 @@ impl<'a> VM<'a> {
     /// Execute a frame transaction (EIP-8141).
     /// This bypasses the normal prepare/finalize hooks and orchestrates per-frame execution.
     fn execute_frame_tx(&mut self) -> Result<ExecutionReport, VMError> {
-        // EIP-8141 fork gating: reject frame transactions observed in a block or
-        // submitted to any non-mempool entry point before Hegota activates.
-        if self.env.config.fork < Fork::Hegota {
+        // Reject frame transactions observed in a block or submitted to any
+        // non-mempool entry point.
+        if !FRAME_TRANSACTIONS_ACTIVE {
             return Err(VMError::from(
                 crate::errors::TxValidationError::FrameTxPreFork,
             ));
@@ -3970,7 +3974,7 @@ impl<'a> VM<'a> {
     ) -> Result<PrefixSimResult, VMError> {
         use crate::validation_observer::ValidationObserver;
 
-        if self.env.config.fork < Fork::Hegota {
+        if !FRAME_TRANSACTIONS_ACTIVE {
             return Err(VMError::from(
                 crate::errors::TxValidationError::FrameTxPreFork,
             ));

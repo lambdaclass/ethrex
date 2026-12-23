@@ -2,7 +2,7 @@ use crate::{
     errors::{OpcodeResult, VMError},
     opcode_handlers::{
         OpInvalidHandler, OpStopHandler, OpcodeHandler, arithmetic::*, bitwise_comparison::*,
-        block::*, dup::*, environment::*, exchange::*, frame_tx::*, keccak::*, logging::*, push::*,
+        block::*, dup::*, environment::*, exchange::*, keccak::*, logging::*, push::*,
         stack_memory_storage_flow::*, system::*,
     },
     vm::VM,
@@ -440,16 +440,14 @@ impl<'a> VM<'a> {
     pub(crate) fn build_opcode_table(fork: Fork) -> &'static [OpCodeFn; 256] {
         // Built once at compile time; immutable, so sharing across all VMs is trivially safe.
         // Instantiated with `'static` so the initializers don't reference the impl's `'a`.
-        static HEGOTA: [OpCodeFn; 256] = VM::<'static>::build_opcode_table_hegota();
         static AMSTERDAM: [OpCodeFn; 256] = VM::<'static>::build_opcode_table_amsterdam();
         static OSAKA: [OpCodeFn; 256] = VM::<'static>::build_opcode_table_osaka();
         static PRE_OSAKA: [OpCodeFn; 256] = VM::<'static>::build_opcode_table_pre_osaka();
         static PRE_CANCUN: [OpCodeFn; 256] = VM::<'static>::build_opcode_table_pre_cancun();
         static PRE_SHANGHAI: [OpCodeFn; 256] = VM::<'static>::build_opcode_table_pre_shanghai();
 
-        if fork >= Fork::Hegota {
-            &HEGOTA
-        } else if fork >= Fork::Amsterdam {
+        // Hegota and LStar add no opcode: no fork enables the EIP-8141 ones.
+        if fork >= Fork::Amsterdam {
             &AMSTERDAM
         } else if fork >= Fork::Osaka {
             &OSAKA
@@ -668,21 +666,6 @@ impl<'a> VM<'a> {
         opcode_table[Opcode::SLOTNUM as usize] = OpCodeFn::new::<OpSlotNumHandler>();
         opcode_table
     }
-
-    #[expect(clippy::as_conversions, clippy::indexing_slicing)]
-    const fn build_opcode_table_hegota() -> [OpCodeFn; 256] {
-        let mut opcode_table: [OpCodeFn; 256] = Self::build_opcode_table_amsterdam();
-
-        // EIP-8141 Frame Transaction opcodes (Hegota)
-        opcode_table[Opcode::APPROVE as usize] = OpCodeFn::new::<OpApproveHandler>();
-        opcode_table[Opcode::TXPARAM as usize] = OpCodeFn::new::<OpTxParamHandler>();
-        opcode_table[Opcode::FRAMEDATALOAD as usize] = OpCodeFn::new::<OpFrameDataLoadHandler>();
-        opcode_table[Opcode::FRAMEDATACOPY as usize] = OpCodeFn::new::<OpFrameDataCopyHandler>();
-        opcode_table[Opcode::FRAMEPARAM as usize] = OpCodeFn::new::<OpFrameParamHandler>();
-        opcode_table[Opcode::SIGPARAM as usize] = OpCodeFn::new::<OpSigParamHandler>();
-
-        opcode_table
-    }
 }
 
 #[cfg(test)]
@@ -694,14 +677,14 @@ mod tests {
         clippy::indexing_slicing,
         reason = "fixed 256-entry table indexed by u8"
     )]
-    fn frame_opcodes_not_installed_before_hegota() {
+    fn frame_opcodes_are_invalid_on_every_fork() {
         fn same_handler(a: OpCodeFn, b: OpCodeFn) -> bool {
             // Compare handler identity by fn-pointer address without an `as`
             // cast (the workspace denies clippy::as_conversions).
             std::ptr::fn_addr_eq(a.0, b.0)
         }
         // 0xEF is never assigned in any table -> it holds the invalid handler.
-        for fork in [Fork::Osaka, Fork::Amsterdam] {
+        for fork in [Fork::Osaka, Fork::Amsterdam, Fork::Hegota, Fork::LStar] {
             let table = VM::build_opcode_table(fork);
             for byte in [0xAAusize, 0xB0, 0xB1, 0xB2, 0xB3, 0xB4] {
                 assert!(
@@ -710,8 +693,20 @@ mod tests {
                 );
             }
         }
-        let hegota = VM::build_opcode_table(Fork::Hegota);
-        assert!(!same_handler(hegota[0xAA], hegota[0xEF]));
+    }
+
+    /// Hegota and LStar run exactly Amsterdam's instructions.
+    #[test]
+    fn hegota_and_lstar_have_the_amsterdam_instructions() {
+        for fork in [Fork::Hegota, Fork::LStar] {
+            for byte in 0..=u8::MAX {
+                assert_eq!(
+                    is_instruction(fork, byte),
+                    is_instruction(Fork::Amsterdam, byte),
+                    "{byte:#04x} at {fork:?}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -720,8 +715,7 @@ mod tests {
         assert!(!is_instruction(Fork::Prague, 0x1e));
         assert!(is_instruction(Fork::Amsterdam, 0xe6)); // DUPN
         assert!(!is_instruction(Fork::Osaka, 0xe6));
-        assert!(is_instruction(Fork::Hegota, 0xaa)); // APPROVE
-        assert!(!is_instruction(Fork::Amsterdam, 0xaa));
+        assert!(is_instruction(Fork::Hegota, 0xe6)); // DUPN
         assert!(!is_instruction(Fork::Hegota, 0xfe)); // INVALID
         assert!(!is_instruction(Fork::Hegota, 0xef));
     }
