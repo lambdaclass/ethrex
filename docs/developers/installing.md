@@ -53,14 +53,15 @@ docker build -t ethrex .
 Build arguments:
 - `PROFILE`: Cargo profile to use (default: `release`). Example: `release-with-debug-assertions`
 - `BUILD_FLAGS`: Additional cargo flags (features, etc.)
+- `ARCHIVE_FLAGS`: Cargo flags for archive support, on by default. L2 images leave it empty.
 
 ```
 # Custom profile
 docker build -t ethrex --build-arg PROFILE="release-with-debug-assertions" .
 
 # With features
-docker build -t ethrex --build-arg BUILD_FLAGS="--features l2" .
+docker build -t ethrex --build-arg BUILD_FLAGS="--features l2" --build-arg ARCHIVE_FLAGS="" .
 
 # Both
-docker build -t ethrex --build-arg PROFILE="release-with-debug-assertions" --build-arg BUILD_FLAGS="--features l2" .
+docker build -t ethrex --build-arg PROFILE="release-with-debug-assertions" --build-arg BUILD_FLAGS="--features l2" --build-arg ARCHIVE_FLAGS="" .
 ```

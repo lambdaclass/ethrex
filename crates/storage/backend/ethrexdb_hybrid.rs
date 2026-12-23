@@ -12432,6 +12432,7 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
         &self,
         codes: &[(ethrex_common::H256, &[u8])],
     ) -> Result<bool, StoreError> {
+        self.ensure_writable("put_raw_codes_to_code_slab")?;
         let store = self.state_store();
         let Some(slab) = store.code_slab() else {
             return Ok(false);

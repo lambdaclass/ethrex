@@ -551,7 +551,7 @@ including `a_view_is_not_torn_by_a_reorg_applied_underneath_it` and
   Peak disk usage is therefore not bounded by the completed database size.
 - Per-worker caches do not bound aggregate RSS. Post-merge verification adds time beyond
   the ready-to-serve figures.
-- Do not enable `rocksdb-io-uring` or disable LZ4 compression on archive levels.
+- Do not disable LZ4 compression on archive levels.
 
 ## Where things are
 

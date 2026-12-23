@@ -15476,22 +15476,29 @@ impl Store {
                     }
                     Ok(PersistMessage::Ping(ack)) => {
                         // Drain any deferred FullSync block-data tail so `wait_for_persistence_idle()`
-                        // always observes all previously queued blocks persisted on disk.
-                        if persist_buffer
-                            .read()
-                            .map(|b| b.unflushed_len() > 0)
-                            .unwrap_or(true)
-                            && let Err(err) = flush_block_data(
-                                persist_backend.as_ref(),
-                                &persist_buffer,
-                                &persist_recent_headers,
-                                &persist_recent_body_hashes,
-                                &persist_packed_bodies_cache,
-                                &persist_packed_receipts_cache,
-                            )
+                        // always observes all previously queued blocks persisted on disk. Under
+                        // `persist_gate`, as every flush, so that none writes blocks that
+                        // `restore_execution_records` is taking out of the buffer.
                         {
-                            error!("flush_block_data on Ping failed: {err}");
-                            record_flush_error(&persist_last_flush_error, err);
+                            let _persist_guard = persist_gate
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            if persist_buffer
+                                .read()
+                                .map(|b| b.unflushed_len() > 0)
+                                .unwrap_or(true)
+                                && let Err(err) = flush_block_data(
+                                    persist_backend.as_ref(),
+                                    &persist_buffer,
+                                    &persist_recent_headers,
+                                    &persist_recent_body_hashes,
+                                    &persist_packed_bodies_cache,
+                                    &persist_packed_receipts_cache,
+                                )
+                            {
+                                error!("flush_block_data on Ping failed: {err}");
+                                record_flush_error(&persist_last_flush_error, err);
+                            }
                         }
                         // Drain any coalesced `safe_commit_pending` before acking `Ping` so
                         // `wait_for_persistence_idle()` observes restored/backfill safe commits
@@ -36705,31 +36712,36 @@ mod execution_record_tests {
     }
 
     /// A flush that read the buffer before a restore emptied it would write after it, so every
-    /// flush SHALL wait for the lock a restore holds: on request and at shutdown too.
+    /// flush SHALL wait for the lock a restore holds: on request, when waiting for the worker to
+    /// be idle, and at shutdown too.
     #[test]
     fn a_requested_flush_and_a_shutdown_wait_for_a_restore() {
-        for shutdown in [false, true] {
+        type Flush = fn(&Store, &tokio::runtime::Runtime) -> Result<(), StoreError>;
+        let flushes: [(&str, Flush); 3] = [
+            ("request", |store, _| store.drain_persist_worker_sync()),
+            ("idle", |store, runtime| {
+                runtime.block_on(store.wait_for_persistence_idle())
+            }),
+            ("shutdown", |store, runtime| {
+                runtime.block_on(store.shutdown())
+            }),
+        ];
+        for (name, flush) in flushes {
             let setup = Setup::new();
             setup.execute();
             let header = (HEADERS, setup.block.hash().encode_to_vec().into());
 
             let restoring = setup.store.persist_gate.lock().unwrap();
             let store = setup.store.clone();
-            let flush = std::thread::spawn(move || {
-                if shutdown {
-                    let runtime = tokio::runtime::Runtime::new().unwrap();
-                    runtime.block_on(store.shutdown())
-                } else {
-                    store.drain_persist_worker_sync()
-                }
-            });
+            let flushing =
+                std::thread::spawn(move || flush(&store, &tokio::runtime::Runtime::new().unwrap()));
             // Long enough for a flush that does not wait.
             std::thread::sleep(Duration::from_millis(300));
-            assert!(!setup.rows().contains_key(&header), "shutdown: {shutdown}");
+            assert!(!setup.rows().contains_key(&header), "{name}");
             drop(restoring);
 
-            flush.join().unwrap().unwrap();
-            assert!(setup.rows().contains_key(&header), "shutdown: {shutdown}");
+            flushing.join().unwrap().unwrap();
+            assert!(setup.rows().contains_key(&header), "{name}");
         }
     }
 }
