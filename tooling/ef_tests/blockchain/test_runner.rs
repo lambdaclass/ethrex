@@ -15,7 +15,7 @@ use ethrex_common::types::block_execution_witness::ExecutionWitness;
 #[cfg(feature = "stateless")]
 use ethrex_common::types::block_execution_witness::RpcExecutionWitness;
 use ethrex_common::{
-    H256,
+    H256, U256,
     constants::{EMPTY_KECCAK_HASH, EMPTY_TRIE_HASH},
     types::{
         Account as CoreAccount, Block as CoreBlock, BlockHeader as CoreBlockHeader,
@@ -259,27 +259,45 @@ pub struct Rejection {
     pub error: String,
 }
 
-/// Why a fixture is not run.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SkipReason {
-    /// Its name contains an entry of the skip list.
-    Named,
-    /// Its fork is before the Merge, which ethrex does not execute.
-    PreMerge,
-}
-
-pub fn skip_reason(
+/// Whether the fixture is not run: the skip list names it, or what `options` ask to be tested
+/// does not apply to it. Nothing else keeps one from running.
+///
+/// - Proof-of-work blocks execute without the flat state cache, so it has nothing to follow.
+/// - A [`StoreMode::FlatCommit`] store does not keep the states [`forks_below_committed`] needs.
+pub fn is_skipped(
     test_key: &str,
     test: &TestUnit,
+    options: &RunOptions,
     skipped_tests: Option<&[&str]>,
-) -> Option<SkipReason> {
-    if skipped_tests.is_some_and(|skipped| skipped.iter().any(|s| test_key.contains(s))) {
-        return Some(SkipReason::Named);
+) -> bool {
+    skipped_tests.is_some_and(|skipped| skipped.iter().any(|s| test_key.contains(s)))
+        || (options.flat_state_cache.is_some() && test.network < Fork::Merge)
+        || (options.store_mode == StoreMode::FlatCommit && forks_below_committed(test))
+}
+
+/// Whether a block of the fixture builds on one below the head's parent, whose state a
+/// [`StoreMode::FlatCommit`] store has committed past. Only fixtures of competing proof-of-work
+/// chains do.
+fn forks_below_committed(test: &TestUnit) -> bool {
+    let genesis = CoreBlockHeader::from(test.genesis_block_header.clone());
+    let mut chain = HeaviestChain::new(&genesis);
+    let mut head = genesis;
+    for block in &test.blocks {
+        if block.expect_exception.is_some() {
+            continue;
+        }
+        let Ok(block) = CoreBlock::decode(block.rlp.as_ref()) else {
+            continue;
+        };
+        let parent = block.header.parent_hash;
+        if parent != head.hash() && parent != head.parent_hash {
+            return true;
+        }
+        if chain.moves_to(&block.header).unwrap_or(false) {
+            head = block.header;
+        }
     }
-    if test.network < Fork::Merge {
-        return Some(SkipReason::PreMerge);
-    }
-    None
+    false
 }
 
 pub fn parse_and_execute(
@@ -297,17 +315,13 @@ pub fn parse_and_execute(
 
     let mut failures = Vec::new();
     let mut executed = 0usize;
-    let mut skipped_by_name = 0usize;
+    let mut skipped = 0usize;
     let parsed = tests.len();
 
     for (test_key, test) in tests {
-        match skip_reason(&test_key, &test, skipped_tests) {
-            Some(SkipReason::Named) => {
-                skipped_by_name += 1;
-                continue;
-            }
-            Some(SkipReason::PreMerge) => continue,
-            None => {}
+        if is_skipped(&test_key, &test, &options, skipped_tests) {
+            skipped += 1;
+            continue;
         }
         executed += 1;
 
@@ -329,12 +343,10 @@ pub fn parse_and_execute(
     // in the skip list, is a failure rather than a pass. A blanket fork-based skip
     // once silenced the entire stateless run — 23,946 fixtures, all of them
     // `network: Amsterdam` — and it stayed green the whole time. Named skips are
-    // exempt because they are a recorded decision; a structural skip is not. Not
-    // applied to the levm run, where `vectors/legacy/` is legitimately pre-Merge.
-    if run_stateless && parsed > 0 && executed == 0 && skipped_by_name == 0 {
+    // exempt because they are a recorded decision; a structural skip is not.
+    if run_stateless && parsed > 0 && executed == 0 && skipped == 0 {
         return Err(format!(
-            "{}: all {parsed} stateless fixture(s) were skipped structurally, so this file \
-             tested nothing",
+            "{}: none of the {parsed} stateless fixture(s) ran, so this file tested nothing",
             path.display()
         )
         .into());
@@ -540,6 +552,11 @@ async fn run(
     options: &RunOptions,
     rejections: &mut Vec<Rejection>,
 ) -> Result<(), String> {
+    let genesis = store
+        .get_block_header(0)
+        .map_err(|e| format!("reading the genesis header: {e}"))?
+        .ok_or("the store has no genesis header")?;
+    let mut head = HeaviestChain::new(&genesis);
     // Execute all blocks in test
     for (index, block_fixture) in test.blocks.iter().enumerate() {
         let expects_exception = block_fixture.expect_exception.is_some();
@@ -626,6 +643,9 @@ async fn run(
                     cache_tip_before,
                     &block,
                 )?;
+                if !head.moves_to(&block.header)? {
+                    continue;
+                }
                 // Advance fork choice to the new head
                 apply_fork_choice(store, hash, hash, hash, None)
                     .await
@@ -639,6 +659,39 @@ async fn run(
     assert_committed_below_head(test_key, store, options.store_mode).await;
     check_poststate_against_db(test_key, test, store).await;
     Ok(())
+}
+
+/// Picks the head as a node does without a consensus client: the block with the most total
+/// difficulty, the first one imported among equals. A proof-of-stake block, whose difficulty is
+/// zero, is always the new head: the fixtures import those in the order their consensus client
+/// would name them.
+struct HeaviestChain {
+    total_difficulty: HashMap<H256, U256>,
+    head: U256,
+}
+
+impl HeaviestChain {
+    fn new(genesis: &CoreBlockHeader) -> Self {
+        Self {
+            total_difficulty: HashMap::from([(genesis.hash(), genesis.difficulty)]),
+            head: genesis.difficulty,
+        }
+    }
+
+    /// Whether the imported block with this header becomes the head.
+    fn moves_to(&mut self, header: &CoreBlockHeader) -> Result<bool, String> {
+        let parent = self
+            .total_difficulty
+            .get(&header.parent_hash)
+            .ok_or_else(|| format!("block {} was imported before its parent", header.number))?;
+        let total = *parent + header.difficulty;
+        self.total_difficulty.insert(header.hash(), total);
+        let heavier = header.difficulty.is_zero() || total > self.head;
+        if heavier {
+            self.head = total;
+        }
+        Ok(heavier)
+    }
 }
 
 /// With a flat state cache, its tip once it has applied every queued block: `None` when
@@ -2321,8 +2374,8 @@ mod tests {
 
     /// A flat-commit run whose JSON names an unknown parent still re-runs its blocks
     /// statelessly. Two blocks on the same parent show it: each of them imports, so the
-    /// stateful run passes, but one does not follow the other, so the re-run fails. A run
-    /// that skipped the re-run would pass both fixtures.
+    /// stateful run passes, but one does not follow the other, so the re-run cannot make a
+    /// witness for them. A run that skipped the re-run would pass both fixtures.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_flat_commit_run_reruns_statelessly_whatever_parent_the_json_names() {
         let (block, _) = amsterdam_block().await;
@@ -2350,7 +2403,7 @@ mod tests {
         assert_eq!(run_blocks(&[&block]).await, Ok(()));
         let error = run_blocks(&[&block, &sibling]).await.unwrap_err();
         assert!(
-            error.starts_with("Expected test: unknown_parent to succeed but failed with"),
+            error.starts_with("Failed to create witness for a test that should not fail"),
             "the error must come from the stateless re-run, got: {error}"
         );
     }

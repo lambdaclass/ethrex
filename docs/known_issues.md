@@ -14,13 +14,13 @@ the corpus is pinned to execution-apis `d08382ae` (2025-02-10), whose recordings
 field — it entered the schema in execution-apis#639 and the fixtures in #846 (2026-07-22).
 So the extra key cannot match, and this is a property of the pin rather than of the response.
 
-**The pin cannot move, and this is not temporary.** The pin sits one commit before
+**Moving the pin.** The pin sits one commit before
 execution-apis#627, which moved the test chain to a pre-merge genesis: the current corpus has
-~36 proof-of-work blocks before its terminal total difficulty. ethrex does not support
-pre-merge chains and will not, so importing that `chain.rlp` fails at block 1 —
-`validate_block_header` has no pre-London base-fee path. Every revision carrying
-`blockTimestamp` in its fixtures also carries that chain, so there is no revision that
-satisfies both. Nor can the corpus be patched locally: rpc-compat's Dockerfile clones
+~36 proof-of-work blocks before its terminal total difficulty. When the pin was set, ethrex
+could not execute those, so importing that `chain.rlp` failed at block 1. It executes them
+now (the blockchain EF tests run every pre-merge fork), but that `chain.rlp` has not been
+imported with the newer corpus yet. Every revision carrying `blockTimestamp` in its fixtures
+also carries that chain. Nor can the corpus be patched locally: rpc-compat's Dockerfile clones
 `ethereum/execution-apis` by hard-coded URL, so the `branch` buildarg cannot point at a fork.
 
 **Coverage:** the field itself is pinned by
@@ -28,7 +28,7 @@ satisfies both. Nor can the corpus be patched locally: rpc-compat's Dockerfile c
 `crates/networking/rpc/types/receipt.rs`, which asserts it is present on each log and absent
 from the receipt level.
 
-**Removal:** delete the entries if ethrex ever gains pre-merge chain import, or if upstream
+**Removal:** delete the entries once the newer corpus imports and passes, or if upstream
 marks these cases `speconly` so they are type-checked instead of compared byte-for-byte.
 
 ---

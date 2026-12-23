@@ -74,6 +74,8 @@ EF_TESTS_STORE_MODE=flat-commit cargo test --profile release-fast --test all
 make test-store-modes   # flat-partial and flat-commit, after test-levm
 ```
 
+Fixtures of every fork since Frontier run in every mode, with two exceptions. `flat-commit` keeps no state older than the head's parent, so it leaves out the fixtures of competing proof-of-work chains that fork further back. Runs with the flat state cache (`make test-flat-state-cache`) leave out the forks before the Merge, whose blocks execute without that cache.
+
 The store is set up with the node's own generator and commit path; the runner only stops the generator early (`flat-partial`) or lowers the commit threshold to one block (`flat-commit`). The runner panics if a mode does not leave the flat tables as the table says, and a unit test in `test_runner.rs` checks each mode's setup and that `flat` is the default.
 
 ### Standalone runners

@@ -8,7 +8,7 @@ use std::time::Instant;
 
 use clap::Parser;
 use ef_tests_blockchain::test_runner::{
-    RunOptions, SKIPPED_TESTS, StoreMode, flat_state_cache_from_env, run_ef_test, skip_reason,
+    RunOptions, SKIPPED_TESTS, StoreMode, flat_state_cache_from_env, is_skipped, run_ef_test,
 };
 use ef_tests_blockchain::types::TestUnit;
 use ef_tests_runners::{
@@ -81,7 +81,7 @@ fn run_file(
     Ok(tests
         .into_iter()
         .filter(|(name, test)| {
-            args.selects(name) && skip_reason(name, test, Some(SKIPPED_TESTS)).is_none()
+            args.selects(name) && !is_skipped(name, test, options, Some(SKIPPED_TESTS))
         })
         .map(|(name, test)| {
             let mut rejections = Vec::new();

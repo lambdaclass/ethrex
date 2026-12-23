@@ -92,7 +92,8 @@ where
                 "TransactionException.INVALID_SIGNATURE_VRS" => {
                     BlockChainExpectedException::InvalidSignature
                 }
-                "BlockException.RLP_STRUCTURES_ENCODING" => {
+                // The second is a transaction field too large for its type, in the legacy tests.
+                "BlockException.RLP_STRUCTURES_ENCODING" | "TR_RLP_WRONGVALUE" => {
                     BlockChainExpectedException::RLPException
                 }
                 "BlockException.INCORRECT_BLOB_GAS_USED" => {

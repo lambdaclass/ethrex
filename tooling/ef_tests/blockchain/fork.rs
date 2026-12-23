@@ -5,6 +5,81 @@ use std::str::FromStr;
 
 // Chain config for different forks as defined on https://ethereum.github.io/execution-spec-tests/v3.0.0/consuming_tests/common_types/#fork
 lazy_static! {
+    // The forks before the Merge, each on from genesis. None has a terminal total difficulty,
+    // so every block of theirs is a proof-of-work block.
+    pub static ref FRONTIER_CONFIG: ChainConfig = ChainConfig {
+        chain_id: 1_u64,
+        ..Default::default()
+    };
+    pub static ref HOMESTEAD_CONFIG: ChainConfig = ChainConfig {
+        homestead_block: Some(0),
+        ..*FRONTIER_CONFIG
+    };
+    pub static ref EIP150_CONFIG: ChainConfig = ChainConfig {
+        eip150_block: Some(0),
+        ..*HOMESTEAD_CONFIG
+    };
+    pub static ref EIP158_CONFIG: ChainConfig = ChainConfig {
+        eip155_block: Some(0),
+        eip158_block: Some(0),
+        ..*EIP150_CONFIG
+    };
+    pub static ref BYZANTIUM_CONFIG: ChainConfig = ChainConfig {
+        byzantium_block: Some(0),
+        ..*EIP158_CONFIG
+    };
+    pub static ref CONSTANTINOPLE_CONFIG: ChainConfig = ChainConfig {
+        constantinople_block: Some(0),
+        ..*BYZANTIUM_CONFIG
+    };
+    pub static ref CONSTANTINOPLE_FIX_CONFIG: ChainConfig = ChainConfig {
+        petersburg_block: Some(0),
+        ..*CONSTANTINOPLE_CONFIG
+    };
+    pub static ref ISTANBUL_CONFIG: ChainConfig = ChainConfig {
+        istanbul_block: Some(0),
+        ..*CONSTANTINOPLE_FIX_CONFIG
+    };
+    pub static ref BERLIN_CONFIG: ChainConfig = ChainConfig {
+        muir_glacier_block: Some(0),
+        berlin_block: Some(0),
+        ..*ISTANBUL_CONFIG
+    };
+    pub static ref LONDON_CONFIG: ChainConfig = ChainConfig {
+        london_block: Some(0),
+        ..*BERLIN_CONFIG
+    };
+    pub static ref FRONTIER_TO_HOMESTEAD_AT_5_CONFIG: ChainConfig = ChainConfig {
+        homestead_block: Some(5),
+        ..*FRONTIER_CONFIG
+    };
+    pub static ref HOMESTEAD_TO_DAO_AT_5_CONFIG: ChainConfig = ChainConfig {
+        dao_fork_block: Some(5),
+        dao_fork_support: true,
+        ..*HOMESTEAD_CONFIG
+    };
+    pub static ref HOMESTEAD_TO_EIP150_AT_5_CONFIG: ChainConfig = ChainConfig {
+        eip150_block: Some(5),
+        ..*HOMESTEAD_CONFIG
+    };
+    pub static ref EIP158_TO_BYZANTIUM_AT_5_CONFIG: ChainConfig = ChainConfig {
+        byzantium_block: Some(5),
+        ..*EIP158_CONFIG
+    };
+    pub static ref BYZANTIUM_TO_CONSTANTINOPLE_FIX_AT_5_CONFIG: ChainConfig = ChainConfig {
+        constantinople_block: Some(5),
+        petersburg_block: Some(5),
+        ..*BYZANTIUM_CONFIG
+    };
+    pub static ref BERLIN_TO_LONDON_AT_5_CONFIG: ChainConfig = ChainConfig {
+        london_block: Some(5),
+        ..*BERLIN_CONFIG
+    };
+    pub static ref ARROW_GLACIER_TO_PARIS_AT_DIFF_C0000_CONFIG: ChainConfig = ChainConfig {
+        arrow_glacier_block: Some(0),
+        terminal_total_difficulty: Some(U256::from(0xC0000)),
+        ..*LONDON_CONFIG
+    };
     pub static ref MERGE_CONFIG: ChainConfig = ChainConfig {
         chain_id: 1_u64,
         homestead_block: Some(0),
@@ -128,8 +203,8 @@ lazy_static! {
 
 }
 
-/// Most of the fork variants are just for parsing the tests
-/// It's important for the pre-merge forks to be before Paris because we make a comparison for executing post-merge forks only.
+/// The forks a fixture can run on. Those before the Merge come first, as code that treats
+/// proof-of-work chains apart compares against [`Fork::Merge`].
 #[derive(Debug, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Fork {
     Constantinople,
@@ -180,6 +255,23 @@ pub enum Fork {
 impl Fork {
     pub fn chain_config(&self) -> &ChainConfig {
         match self {
+            Fork::Frontier => &FRONTIER_CONFIG,
+            Fork::FrontierToHomesteadAt5 => &FRONTIER_TO_HOMESTEAD_AT_5_CONFIG,
+            Fork::Homestead => &HOMESTEAD_CONFIG,
+            Fork::HomesteadToDaoAt5 => &HOMESTEAD_TO_DAO_AT_5_CONFIG,
+            Fork::HomesteadToEIP150At5 => &HOMESTEAD_TO_EIP150_AT_5_CONFIG,
+            Fork::EIP150 => &EIP150_CONFIG,
+            Fork::EIP158 => &EIP158_CONFIG,
+            Fork::EIP158ToByzantiumAt5 => &EIP158_TO_BYZANTIUM_AT_5_CONFIG,
+            Fork::Byzantium => &BYZANTIUM_CONFIG,
+            Fork::ByzantiumToConstantinopleFixAt5 => &BYZANTIUM_TO_CONSTANTINOPLE_FIX_AT_5_CONFIG,
+            Fork::Constantinople => &CONSTANTINOPLE_CONFIG,
+            Fork::ConstantinopleFix => &CONSTANTINOPLE_FIX_CONFIG,
+            Fork::Istanbul => &ISTANBUL_CONFIG,
+            Fork::Berlin => &BERLIN_CONFIG,
+            Fork::BerlinToLondonAt5 => &BERLIN_TO_LONDON_AT_5_CONFIG,
+            Fork::London => &LONDON_CONFIG,
+            Fork::ArrowGlacierToParisAtDiffC0000 => &ARROW_GLACIER_TO_PARIS_AT_DIFF_C0000_CONFIG,
             Fork::Merge => &MERGE_CONFIG,
             Fork::MergeToShanghaiAtTime15k => &MERGE_TO_SHANGHAI_AT_15K_CONFIG,
             Fork::Shanghai => &SHANGHAI_CONFIG,
@@ -202,9 +294,6 @@ impl Fork {
                 &AMSTERDAM_TO_BPO_AT_15K_CONFIG
             }
             Fork::AmsterdamBPOIncrease | Fork::AmsterdamBPODecrease => &AMSTERDAM_BPO_CONFIG,
-            _ => {
-                panic!("Ethrex doesn't support pre-Merge forks: {self:?}")
-            }
         }
     }
 }
