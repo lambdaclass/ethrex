@@ -178,7 +178,7 @@ fn make_env(gas_limit: u64) -> Environment {
         slot_number: U256::zero(),
         chain_id: U256::from(1),
         base_fee_per_gas: U256::from(GAS_PRICE),
-        base_blob_fee_per_gas: U256::from(1),
+        base_blob_fee_per_gas: Some(U256::from(1)),
         gas_price: U256::from(GAS_PRICE),
         block_excess_blob_gas: None,
         block_blob_gas_used: None,

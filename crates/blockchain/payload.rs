@@ -20,11 +20,10 @@ use ethrex_common::{
     types::{
         AccountUpdate, BlobsBundle, Block, BlockBody, BlockHash, BlockHeader, BlockNumber,
         ChainConfig, Fork, INITIAL_BASE_FEE, InvalidBlockHeaderError, MempoolTransaction, Receipt,
-        Transaction, TxType, Withdrawal,
+        Transaction, TxType, Withdrawal, blob_base_fee,
         block_access_list::BlockAccessList,
-        bloom_from_logs, calc_excess_blob_gas, calculate_base_fee_per_blob_gas,
-        calculate_base_fee_per_gas, child_gas_limits, compute_receipts_root,
-        compute_transactions_root, compute_withdrawals_root,
+        bloom_from_logs, calc_excess_blob_gas, calculate_base_fee_per_gas, child_gas_limits,
+        compute_receipts_root, compute_transactions_root, compute_withdrawals_root,
         requests::{EncodedRequests, compute_requests_hash},
     },
 };
@@ -775,7 +774,8 @@ pub struct PayloadBuildContext {
     pub receipts: Vec<Receipt>,
     pub requests: Option<Vec<EncodedRequests>>,
     pub block_value: U256,
-    base_fee_per_blob_gas: U256,
+    /// `None` if the blob base fee is past `U256::MAX`, which no transaction can pay.
+    base_fee_per_blob_gas: Option<U256>,
     pub blobs_bundle: BlobsBundle,
     pub store: Store,
     pub vm: Evm,
@@ -857,13 +857,7 @@ impl PayloadBuildContext {
         block_hash_cache: BTreeMap<BlockNumber, BlockHash>,
     ) -> Result<Self, EvmError> {
         let config = storage.get_chain_config();
-        let base_fee_per_blob_gas = calculate_base_fee_per_blob_gas(
-            payload.header.excess_blob_gas.unwrap_or_default(),
-            config
-                .get_fork_blob_schedule(payload.header.timestamp)
-                .map(|schedule| schedule.base_fee_update_fraction)
-                .unwrap_or_default(),
-        );
+        let base_fee_per_blob_gas = blob_base_fee(&payload.header, &config);
 
         let parent_header = storage
             .get_block_header_by_hash(payload.header.parent_hash)
@@ -2994,13 +2988,10 @@ impl Blockchain {
         &self,
         context: &mut PayloadBuildContext,
     ) -> Result<(TransactionQueue, TransactionQueue), ChainError> {
-        let blob_fee: u64 = context.base_fee_per_blob_gas.try_into().map_err(|_| {
-            ChainError::Custom("base_fee_per_blob_gas does not fit in u64".to_owned())
-        })?;
         let tx_filter = PendingTxFilter {
             /*TODO(https://github.com/lambdaclass/ethrex/issues/680): add tip filter */
             base_fee: context.base_fee_per_gas(),
-            blob_fee: Some(blob_fee),
+            blob_fee: context.base_fee_per_blob_gas,
             ..Default::default()
         };
         let plain_tx_filter = PendingTxFilter {
@@ -3011,6 +3002,12 @@ impl Blockchain {
             only_blob_txs: true,
             ..tx_filter
         };
+        // The filter does not check a blob base fee it is not given.
+        let blob_txs = if context.base_fee_per_blob_gas.is_some() {
+            self.mempool.filter_transactions(&blob_tx_filter)?
+        } else {
+            Default::default()
+        };
         Ok((
             // Plain txs
             TransactionQueue::new(
@@ -3018,10 +3015,7 @@ impl Blockchain {
                 context.base_fee_per_gas(),
             )?,
             // Blob txs
-            TransactionQueue::new(
-                self.mempool.filter_transactions(&blob_tx_filter)?,
-                context.base_fee_per_gas(),
-            )?,
+            TransactionQueue::new(blob_txs, context.base_fee_per_gas())?,
         ))
     }
 
@@ -3715,7 +3709,10 @@ impl Blockchain {
                 .last()
                 .map(|r| r.cumulative_gas_used)
                 .unwrap_or(0);
-            let blob_base_fee: u64 = context.base_fee_per_blob_gas.try_into().unwrap_or(u64::MAX);
+            let blob_base_fee = context
+                .base_fee_per_blob_gas
+                .and_then(|fee| u64::try_from(fee).ok())
+                .unwrap_or(u64::MAX);
             let blob_gas_used = context.payload.header.blob_gas_used.unwrap_or(0);
             // RLP trailing-optional contiguity: slot_number and burned_fees are adjacent
             // positional optionals decoded greedily.  A block with slot_number=None but
@@ -4193,15 +4190,9 @@ mod burned_fees_payload_tests {
 
         // Compute expected using the same helper + same-basis inputs as finalize_payload.
         // Empty block: no receipts → gas_spent = 0; no blobs → blob_gas_used = 0.
-        let blob_base_fee: u64 = calculate_base_fee_per_blob_gas(
-            header.excess_blob_gas.unwrap_or(0),
-            config
-                .get_fork_blob_schedule(header.timestamp)
-                .map(|s| s.base_fee_update_fraction)
-                .unwrap_or(0),
-        )
-        .try_into()
-        .unwrap_or(u64::MAX);
+        let blob_base_fee = blob_base_fee(header, &config)
+            .and_then(|fee| u64::try_from(fee).ok())
+            .unwrap_or(u64::MAX);
 
         let expected = compute_burned_fees(
             header.base_fee_per_gas.unwrap_or(0),
@@ -4867,6 +4858,86 @@ mod payload_lifecycle_tests {
             create(7, u64::MAX, 1).await,
             Err(ExcessBlobGasIncorrect.to_string())
         );
+    }
+
+    /// A blob base fee past 64 bits, or past 256, leaves out the blob transactions that cannot
+    /// pay it, and not the others.
+    #[tokio::test]
+    async fn extreme_blob_base_fee_only_leaves_out_blob_transactions() {
+        use ethrex_common::types::EIP4844Transaction;
+        let mut genesis = load_execution_api_genesis(false, false);
+        genesis.config.osaka_time = Some(0);
+        let chain_id = genesis.config.chain_id;
+        let (plain, plain_sender) = signed_eip1559_tx(chain_id, 0, 21_000, 1);
+        let (blockchain, store, parent) = setup_blockchain(
+            genesis,
+            &[(plain_sender, U256::from(10_000_000_000_000_000_000u128))],
+        )
+        .await;
+        let blob = |max_fee_per_blob_gas, signature_s| {
+            Transaction::EIP4844Transaction(EIP4844Transaction {
+                chain_id,
+                max_priority_fee_per_gas: U256::one(),
+                max_fee_per_gas: U256::from(1_000_000_000_000u64),
+                max_fee_per_blob_gas,
+                gas: 21_000,
+                blob_versioned_hashes: vec![H256::zero()],
+                signature_r: U256::one(),
+                signature_s: U256::from(signature_s),
+                ..Default::default()
+            })
+        };
+        let (cheap, rich) = (blob(U256::from(u64::MAX), 2), blob(U256::MAX, 3));
+        for tx in [&plain, &cheap, &rich] {
+            let sender = tx.sender(&NativeCrypto).expect("sender");
+            let pooled = MempoolTransaction::new(tx.clone(), sender);
+            let hash = tx.hash(&NativeCrypto);
+            blockchain
+                .mempool
+                .add_transaction(hash, sender, pooled, None, None)
+                .expect("pool");
+        }
+
+        // The excess blob gas, and the blob transactions that can pay its base fee.
+        for (excess_blob_gas, payable) in [
+            (0, vec![&cheap, &rich]),
+            // e^59.9, about 2^86.
+            (300_000_000, vec![&rich]),
+            // e^399.4, past 2^256.
+            (2_000_000_000, vec![]),
+        ] {
+            let mut template = make_template(&store, parent.hash(), 12, None, Some(vec![]));
+            template.header.excess_blob_gas = Some(excess_blob_gas);
+            let mut context =
+                PayloadBuildContext::new(template, &store, &blockchain.options.r#type)
+                    .expect("context");
+            let (mut plain_txs, mut blob_txs) = blockchain
+                .fetch_mempool_transactions(&mut context)
+                .expect("transactions");
+            assert_eq!(
+                plain_txs.peek().map(|head| head.tx.transaction().clone()),
+                Some(plain.clone()),
+                "excess {excess_blob_gas}"
+            );
+            plain_txs.pop();
+            assert!(plain_txs.is_empty());
+            let mut found = Vec::new();
+            while let Some(head) = blob_txs.peek() {
+                found.push(head.tx.transaction().clone());
+                blob_txs.pop();
+            }
+            assert_eq!(found.len(), payable.len(), "excess {excess_blob_gas}");
+            assert!(payable.into_iter().all(|tx| found.contains(tx)));
+        }
+
+        // The blocks have the plain transaction.
+        for excess_blob_gas in [300_000_000, 2_000_000_000] {
+            let mut template = make_template(&store, parent.hash(), 12, None, Some(vec![]));
+            template.header.excess_blob_gas = Some(excess_blob_gas);
+            let payload = blockchain.build_payload(template).expect("build").payload;
+            let transactions = payload.body.transactions;
+            assert_eq!(transactions, std::slice::from_ref(&plain));
+        }
     }
 
     /// A transaction taken back leaves the payload as it was: the block with it taken back

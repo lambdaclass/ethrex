@@ -8,7 +8,7 @@ use ethrex_common::{
     constants::GAS_PER_BLOB,
     types::{
         BlockHash, BlockHeader, BlockNumber, ChainConfig, ELASTICITY_MULTIPLIER, Fork,
-        ForkBlobSchedule, Receipt, Transaction, calc_excess_blob_gas,
+        ForkBlobSchedule, Receipt, Transaction, blob_base_fee, calc_excess_blob_gas,
         calculate_base_fee_per_blob_gas, calculate_base_fee_per_gas,
     },
 };
@@ -19,7 +19,7 @@ use tracing::debug;
 use crate::{
     cache::{FeeHistoryBlockEntry, RpcResultCache, map_each_in_order},
     eth::{
-        block::{get_block_body, pruned_history, run_scan},
+        block::{get_block_body, no_blob_base_fee, pruned_history, run_scan},
         capabilities::oldest_block_with_receipts,
     },
     response::RpcOutput,
@@ -418,7 +418,6 @@ fn fee_history_entry(
         (Some(blob_gas_used), Some(max_blob_gas)) => blob_gas_used as f64 / max_blob_gas as f64,
         _ => 0.0,
     };
-    let blob_schedule = blob_schedule_opt.unwrap_or_default();
     let base_fee_per_gas = header.base_fee_per_gas.unwrap_or_default();
     let mut is_final = true;
     let sorted_priority_fees = if need_rewards {
@@ -448,10 +447,7 @@ fn fee_history_entry(
         hash,
         FeeHistoryBlockEntry {
             base_fee_per_gas,
-            base_fee_per_blob_gas: calculate_base_fee_per_blob_gas(
-                header.excess_blob_gas.unwrap_or_default(),
-                blob_schedule.base_fee_update_fraction,
-            ),
+            base_fee_per_blob_gas: blob_base_fee(&header, config).ok_or_else(no_blob_base_fee)?,
             gas_used_ratio: header.gas_used as f64 / header.gas_limit as f64,
             blob_gas_used_ratio,
             sorted_priority_fees,
@@ -621,14 +617,9 @@ impl FeeHistoryScan {
                 _ => 0.0,
             };
 
-            let blob_schedule = blob_schedule_opt.unwrap_or_default();
-
             let fork = config.get_fork(header.timestamp);
 
-            let blob_base_fee = calculate_base_fee_per_blob_gas(
-                header.excess_blob_gas.unwrap_or_default(),
-                blob_schedule.base_fee_update_fraction,
-            );
+            let blob_base_fee = blob_base_fee(&header, &config).ok_or_else(no_blob_base_fee)?;
 
             base_fee_per_gas[idx] = header.base_fee_per_gas.unwrap_or_default();
             base_fee_per_blob_gas[idx] = blob_base_fee;
@@ -704,6 +695,7 @@ fn project_next_block_base_fee_values(
                     RpcErr::Internal("the next block has no valid excess blob gas".to_owned())
                 })?;
             calculate_base_fee_per_blob_gas(excess_blob_gas, schedule.base_fee_update_fraction)
+                .ok_or_else(no_blob_base_fee)?
         }
         None => U256::zero(),
     };

@@ -10,7 +10,7 @@ use axum::http::StatusCode;
 use axum::routing::post;
 use axum::{Json, Router};
 use bytes::Bytes;
-use ethrex_common::types::{BlockBody, GenericTransaction};
+use ethrex_common::types::{BlockBody, GenericTransaction, blob_base_fee};
 use ethrex_common::{Address, H256, U256};
 use ethrex_rpc::types::block::RpcBlock;
 use ethrex_rpc::types::block_identifier::{BlockIdentifier, BlockIdentifierOrHash, BlockTag};
@@ -395,7 +395,7 @@ fn receipt(node: &Node, hash: H256) -> Result<Value, RpcErr> {
         return Ok(Value::Null);
     };
     let base_fee = header.header().base_fee_per_gas;
-    let blob_gas_price = crate::node::next_base_fee(header.header(), &node.chain_config());
+    let blob_gas_price = blob_base_fee(header.header(), &node.chain_config());
     let tx_info = RpcReceiptTxInfo::from_transaction(
         located.tx.clone(),
         receipt.index(),

@@ -137,6 +137,7 @@ fn main() {
             EVMConfig::canonical_values(runner_input.fork),
         ),
         coinbase: COINBASE,
+        base_blob_fee_per_gas: Some(U256::zero()),
         ..Default::default()
     };
 

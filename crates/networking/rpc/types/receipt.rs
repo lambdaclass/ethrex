@@ -13,6 +13,7 @@ use ethrex_crypto::NativeCrypto;
 use serde::{Deserialize, Serialize, Serializer, ser::SerializeMap};
 
 use crate::{
+    eth::block::no_blob_base_fee,
     types::flat::{FlatFields, HexU64},
     utils::RpcErr,
 };
@@ -283,10 +284,10 @@ pub struct RpcReceiptTxInfo {
     pub effective_gas_price: U256,
     #[serde(
         skip_serializing_if = "Option::is_none",
-        with = "serde_utils::u64::hex_str_opt",
+        deserialize_with = "serde_utils::u256::deser_hex_str_opt",
         default = "Option::default"
     )]
-    pub blob_gas_price: Option<u64>,
+    pub blob_gas_price: Option<U256>,
     #[serde(
         skip_serializing_if = "Option::is_none",
         with = "serde_utils::u64::hex_str_opt",
@@ -296,11 +297,13 @@ pub struct RpcReceiptTxInfo {
 }
 
 impl RpcReceiptTxInfo {
+    /// `block_blob_gas_price` is the blob base fee of the transaction's block, `None` if it is
+    /// past 256 bits. Only a transaction with blobs reports it, and no such block has one.
     pub fn from_transaction(
         transaction: Transaction,
         index: u64,
         gas_used: u64,
-        block_blob_gas_price: u64,
+        block_blob_gas_price: Option<U256>,
         base_fee_per_gas: Option<u64>,
     ) -> Result<Self, RpcErr> {
         let transaction_hash = transaction.hash(&NativeCrypto);
@@ -321,7 +324,7 @@ impl RpcReceiptTxInfo {
         transaction_hash: H256,
         index: u64,
         gas_used: u64,
-        block_blob_gas_price: u64,
+        block_blob_gas_price: Option<U256>,
         base_fee_per_gas: Option<u64>,
     ) -> Result<Self, RpcErr> {
         let nonce = transaction.nonce();
@@ -333,12 +336,20 @@ impl RpcReceiptTxInfo {
                     "Could not get effective gas price from tx".into(),
                 ))?;
         let transaction_index = index;
-        let (blob_gas_price, blob_gas_used) = match &transaction {
-            Transaction::EIP4844Transaction(tx) => (
-                Some(block_blob_gas_price),
-                Some(tx.blob_versioned_hashes.len() as u64 * GAS_PER_BLOB as u64),
+        // An EIP-4844 transaction always has blobs. An EIP-8141 one can have them.
+        let blobs = match &transaction {
+            Transaction::EIP4844Transaction(tx) => Some(tx.blob_versioned_hashes.len()),
+            Transaction::FrameTransaction(tx) if !tx.blob_versioned_hashes.is_empty() => {
+                Some(tx.blob_versioned_hashes.len())
+            }
+            _ => None,
+        };
+        let (blob_gas_price, blob_gas_used) = match blobs {
+            Some(blobs) => (
+                Some(block_blob_gas_price.ok_or_else(no_blob_base_fee)?),
+                Some(blobs as u64 * GAS_PER_BLOB as u64),
             ),
-            _ => (None, None),
+            None => (None, None),
         };
         let (contract_address, to) = match transaction.to() {
             TxKind::Create => (Some(calculate_create_address(from, nonce)), None),
@@ -589,7 +600,7 @@ mod tests {
                             contract_address: creates.then(|| Address::repeat_byte(0x44)),
                             gas_used: 21_000,
                             effective_gas_price: U256::from(1_000_000_007u64),
-                            blob_gas_price: is_blob.then_some(3),
+                            blob_gas_price: is_blob.then_some(U256::from(3)),
                             blob_gas_used: is_blob.then_some(131_072),
                         },
                         RpcReceiptBlockInfo {
@@ -650,7 +661,7 @@ mod tests {
         )
         .unwrap();
         let tx = Transaction::decode_canonical(&encoded).unwrap();
-        let info = RpcReceiptTxInfo::from_transaction(tx, 0, 21_000, 0, Some(1)).unwrap();
+        let info = RpcReceiptTxInfo::from_transaction(tx, 0, 21_000, None, Some(1)).unwrap();
         // Expected outcome: the price is min(2^64, 1 + 2^64) = 2^64, in full.
         assert_eq!(info.effective_gas_price, U256::from(u64::MAX) + 1);
         assert_eq!(

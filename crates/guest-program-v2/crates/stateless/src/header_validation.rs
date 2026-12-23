@@ -12,6 +12,10 @@
 //! `check_gas_limit` also refuses a gas limit past `MAX_GAS_LIMIT`, 2^63 - 1, which the spec
 //! does not bound: a deliberate divergence that keeps this validator in agreement with the
 //! node's (`crates/common/types/block.rs`), whose gas limits fit a signed 64-bit integer.
+//!
+//! `calculate_base_fee_per_gas` also refuses a base fee past `MAX_BASE_FEE_PER_GAS`, 2^64 - 1,
+//! the parent's or the child's, which the spec does not bound either: the node's headers hold
+//! the base fee in 64 bits, so it has no block with a higher one, and no child of one.
 
 use evm::fork::Fork;
 use primitives::U256;
@@ -28,6 +32,8 @@ const LIMIT_ADJUSTMENT_FACTOR: u64 = 1024;
 const LIMIT_MINIMUM: u64 = 5000;
 /// The highest gas limit the node allows a block: 2^63 - 1.
 const MAX_GAS_LIMIT: u64 = (1 << 63) - 1;
+/// The highest base fee a header of the node can have.
+const MAX_BASE_FEE_PER_GAS: u64 = u64::MAX;
 const MAX_EXTRA_DATA_BYTES: usize = 32;
 
 const BLOB_BASE_COST: u64 = 1 << 13;
@@ -113,7 +119,7 @@ pub fn check_gas_limit(gas_limit: u64, parent_gas_limit: U256) -> bool {
 }
 
 /// `calculate_base_fee_per_gas`, or `None` where the spec raises (a gas limit out of
-/// bounds). The result can exceed 256 bits, which then matches no payload's base fee.
+/// bounds) or the parent's base fee or the result is past `MAX_BASE_FEE_PER_GAS`.
 pub fn calculate_base_fee_per_gas(
     gas_limit: u64,
     parent_gas_limit: U256,
@@ -124,6 +130,9 @@ pub fn calculate_base_fee_per_gas(
         .div_rem(U256::from_u64(ELASTICITY_MULTIPLIER))
         .0;
     if !check_gas_limit(gas_limit, parent_gas_limit) {
+        return None;
+    }
+    if parent_base_fee_per_gas > U256::from_u64(MAX_BASE_FEE_PER_GAS) {
         return None;
     }
     let base_fee = Wide::from_u256(parent_base_fee_per_gas);
@@ -141,7 +150,9 @@ pub fn calculate_base_fee_per_gas(
         .checked_div(parent_gas_target)?
         .checked_div_u64(BASE_FEE_MAX_CHANGE_DENOMINATOR)?;
     if increase {
-        base_fee.checked_add(base_fee_per_gas_delta.max(Wide::from_u64(1)))
+        base_fee
+            .checked_add(base_fee_per_gas_delta.max(Wide::from_u64(1)))
+            .filter(|fee| *fee <= Wide::from_u64(MAX_BASE_FEE_PER_GAS))
     } else {
         // The delta is at most an eighth of the base fee.
         base_fee.checked_sub(base_fee_per_gas_delta)

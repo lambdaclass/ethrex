@@ -19,7 +19,9 @@ use ethrex_common::types::Log;
 use ethrex_common::{
     Address, H256, U256,
     evm::calculate_create_address,
-    types::{Account, Code, Fork, Transaction, fake_exponential, tx_fields::*},
+    types::{
+        Account, Code, FakeExponentialError, Fork, Transaction, fake_exponential, tx_fields::*,
+    },
     utils::{keccak, u256_to_big_endian},
 };
 use ethrex_common::{types::TxKind, utils::u256_from_big_endian_const};
@@ -138,19 +140,27 @@ pub fn restore_cache_state(
 }
 
 // ================= Blob hash related functions =====================
+/// The blob base fee of a block with `block_excess_blob_gas`, or `None` if it is past 256 bits:
+/// see [`Environment::base_blob_fee_per_gas`](crate::Environment::base_blob_fee_per_gas). An
+/// error if the blob schedule gives none.
 pub fn get_base_fee_per_blob_gas(
     block_excess_blob_gas: Option<u64>,
     evm_config: &EVMConfig,
-) -> Result<U256, VMError> {
+) -> Result<Option<U256>, VMError> {
     let base_fee_update_fraction = evm_config.blob_schedule.base_fee_update_fraction;
     let excess_blob_gas = block_excess_blob_gas.unwrap_or_default();
 
-    fake_exponential(
+    match fake_exponential(
         MIN_BASE_FEE_PER_BLOB_GAS.into(),
         excess_blob_gas.into(),
         base_fee_update_fraction,
-    )
-    .map_err(|err| VMError::from(InternalError::FakeExponentialError(err)))
+    ) {
+        Ok(fee) => Ok(Some(fee)),
+        Err(err @ FakeExponentialError::DenominatorIsZero) => {
+            Err(InternalError::FakeExponentialError(err).into())
+        }
+        Err(_) => Ok(None),
+    }
 }
 
 /// Gets the max blob gas cost for a transaction that a user is
@@ -179,11 +189,12 @@ pub fn get_max_blob_gas_price(
 
     Ok(max_blob_gas_cost)
 }
-/// Calculate the actual blob gas cost.
+/// Calculate the actual blob gas cost, which blobs have none of without a blob base fee
+/// (see [`get_base_fee_per_blob_gas`]).
 #[inline]
 pub fn calculate_blob_gas_cost(
     tx_blob_hashes: &[H256],
-    base_blob_fee_per_gas: U256,
+    base_blob_fee_per_gas: Option<U256>,
 ) -> Result<U256, VMError> {
     if tx_blob_hashes.is_empty() {
         return Ok(U256::zero());
@@ -198,8 +209,8 @@ pub fn calculate_blob_gas_cost(
         .unwrap_or_default();
 
     let blob_gas_used: U256 = blob_gas_used.into();
-    let blob_fee: U256 = blob_gas_used
-        .checked_mul(base_blob_fee_per_gas)
+    let blob_fee: U256 = base_blob_fee_per_gas
+        .and_then(|fee| blob_gas_used.checked_mul(fee))
         .ok_or(InternalError::Overflow)?;
 
     Ok(blob_fee)

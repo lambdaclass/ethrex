@@ -1998,8 +1998,11 @@ extern "rust-preserve-none" fn op_blobbasefee(
     if sp_bytes > -STACK_BYTES {
         let new_sp = sp_bytes - WORD_BYTES;
         unsafe {
+            let Some(fee) = *addr_of!((*vm).env.base_blob_fee_per_gas) else {
+                bail_cold!(vm, code_ptr, ip, gas_rem, sp_bytes, stack_end, table)
+            };
             (*slot_ptr(stack_end, new_sp).cast::<core::mem::MaybeUninit<AlignedWord>>())
-                .write(AlignedWord(*addr_of!((*vm).env.base_blob_fee_per_gas)));
+                .write(AlignedWord(fee));
             dispatch_next!(vm, code_ptr, ip, gas_rem - 2, new_sp, stack_end, table)
         }
     } else {
@@ -5434,6 +5437,7 @@ mod tests {
                 block_number: 22_000_123,
                 chain_id: U256::from(1),
                 base_fee_per_gas: U256::from(15_000_000_000u64),
+                base_blob_fee_per_gas: Some(U256::from(3u64)),
                 tx_max_fee_per_gas: Some(U256::from(20_000_000_000u64)),
                 gas_price: U256::from(17_000_000_000u64),
                 ..Default::default()

@@ -75,9 +75,14 @@ where
         wrapped_db.initialize_block_header_hashes(blocks)
     })?;
 
-    // Validate execution witness' block hashes
+    // Validate execution witness' block hashes (fail closed on any error such as
+    // `NoncontiguousBlockHeaders` or `NoBlockHeaders` so an adversarial prover cannot
+    // skip header-chain verification by supplying a non-contiguous header list).
     report_cycles("get_first_invalid_block_hash", || {
-        if let Ok(Some(invalid_block_header)) = wrapped_db.get_first_invalid_block_hash() {
+        if let Some(invalid_block_header) = wrapped_db
+            .get_first_invalid_block_hash()
+            .map_err(ExecutionError::GuestProgramState)?
+        {
             return Err(ExecutionError::InvalidBlockHash(invalid_block_header));
         }
         Ok(())
@@ -220,4 +225,65 @@ where
         burned_fees: acc_burned_fees,
         bals: acc_bals,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::crypto::NativeCrypto;
+    use ethrex_common::constants::EMPTY_TRIE_HASH;
+    use ethrex_common::types::{BlockBody, BlockHeader, ChainConfig};
+    use ethrex_rlp::encode::RLPEncode;
+
+    /// Regression guard: `execute_blocks` must propagate `NoncontiguousBlockHeaders` from
+    /// `get_first_invalid_block_hash()` instead of swallowing `Err(...)` and executing with
+    /// unverified ancestor headers for `BLOCKHASH`.
+    #[test]
+    fn execute_blocks_rejects_noncontiguous_witness_headers() {
+        let forged_h0 = BlockHeader {
+            number: 0,
+            state_root: *EMPTY_TRIE_HASH,
+            extra_data: bytes::Bytes::from_static(b"forged-0"),
+            ..Default::default()
+        };
+        let parent_h2 = BlockHeader {
+            number: 2,
+            state_root: *EMPTY_TRIE_HASH,
+            ..Default::default()
+        };
+        let block3 = Block::new(
+            BlockHeader {
+                number: 3,
+                parent_hash: parent_h2.compute_block_hash(&NativeCrypto),
+                ..Default::default()
+            },
+            BlockBody::default(),
+        );
+        let witness = ExecutionWitness {
+            codes: vec![],
+            block_headers_bytes: vec![forged_h0.encode_to_vec(), parent_h2.encode_to_vec()],
+            first_block_number: 3,
+            chain_config: ChainConfig::default(),
+            state_trie_root: None,
+            storage_trie_roots: Default::default(),
+        };
+        let err = execute_blocks(
+            &[block3],
+            witness,
+            2,
+            |db, _| Ok(Evm::new_for_l1(db.clone(), Arc::new(NativeCrypto))),
+            Arc::new(NativeCrypto),
+        )
+        .err()
+        .expect("noncontiguous witness block_headers MUST fail closed");
+        assert!(
+            matches!(
+                err,
+                ExecutionError::GuestProgramState(
+                    ethrex_common::types::block_execution_witness::GuestProgramStateError::NoncontiguousBlockHeaders
+                )
+            ),
+            "expected NoncontiguousBlockHeaders, got {err:?}"
+        );
+    }
 }

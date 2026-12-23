@@ -1142,7 +1142,7 @@ fn frame_tx_below_base_blob_fee_is_rejected() {
     let mut db = seeded_db(&[(FUNDED_SENDER, AUTO_SEED_SENDER_BALANCE, 0, Bytes::new())]);
     let mut env = frame_tx_env(&tx);
     // base blob fee strictly above the tx's max_fee_per_blob_gas (0).
-    env.base_blob_fee_per_gas = U256::from(1u64);
+    env.base_blob_fee_per_gas = Some(U256::from(1u64));
     let transaction = Transaction::FrameTransaction(tx);
 
     let mut vm = VM::new(

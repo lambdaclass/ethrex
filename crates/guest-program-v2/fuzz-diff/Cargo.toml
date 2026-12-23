@@ -38,4 +38,5 @@ revm = { version = "=43.0.1", default-features = false, features = ["std", "secp
 
 # The guest's header rules, which `tests/header_parity.rs` compares with the node's.
 [target.'cfg(not(target_os = "zkvm"))'.dev-dependencies]
+ssz = { path = "../crates/ssz" }
 stateless = { path = "../crates/stateless" }

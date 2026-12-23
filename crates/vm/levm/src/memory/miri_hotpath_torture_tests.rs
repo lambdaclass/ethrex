@@ -183,6 +183,7 @@ fn make_env(fork: Fork, gas_limit: u64, nonce: u64) -> Environment {
         gas_limit,
         block_gas_limit: 30_000_000,
         chain_id: U256::from(1),
+        base_blob_fee_per_gas: Some(U256::from(3u64)),
         tx_nonce: nonce,
         ..Default::default()
     };

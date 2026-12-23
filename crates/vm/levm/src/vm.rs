@@ -16,7 +16,7 @@ use crate::{
         cost_per_state_byte as compute_cost_per_state_byte,
     },
     hooks::{
-        default_hook::DefaultHook,
+        default_hook::{DefaultHook, validate_max_fee_per_blob_gas_fields},
         hook::{Hook, VmHooks},
     },
     memory::{CallData, Memory, ReturnData},
@@ -3042,15 +3042,11 @@ impl<'a> VM<'a> {
         // the blob fee at the base rate unconditionally, so without this a frame tx
         // below the base blob fee would execute and silently overpay rather than be
         // rejected — a divergence from a conformant client that rejects it.
-        if !frame_tx.blob_versioned_hashes.is_empty()
-            && frame_tx.max_fee_per_blob_gas < self.env.base_blob_fee_per_gas
-        {
-            return Err(VMError::from(
-                crate::errors::TxValidationError::InsufficientMaxFeePerBlobGas {
-                    base_fee_per_blob_gas: self.env.base_blob_fee_per_gas,
-                    tx_max_fee_per_blob_gas: frame_tx.max_fee_per_blob_gas,
-                },
-            ));
+        if !frame_tx.blob_versioned_hashes.is_empty() {
+            validate_max_fee_per_blob_gas_fields(
+                self.env.base_blob_fee_per_gas,
+                frame_tx.max_fee_per_blob_gas,
+            )?;
         }
 
         // EIP-8141: every outer signature must validate before installing `FrameTxContext` or
@@ -3079,7 +3075,9 @@ impl<'a> VM<'a> {
             tx: frame_tx.clone(),
             approve_called_in_current_frame: false,
             max_gas,
-            blob_base_fee: self.env.base_blob_fee_per_gas,
+            // Past 256 bits, the highest fee stands in: the cost of any blob at it overflows, and
+            // that of none is 0.
+            blob_base_fee: self.env.base_blob_fee_per_gas.unwrap_or(U256::MAX),
         });
 
         // Tx-level rollback accumulator: if the tx is later declared invalid
@@ -4029,7 +4027,9 @@ impl<'a> VM<'a> {
             tx: frame_tx.clone(),
             approve_called_in_current_frame: false,
             max_gas,
-            blob_base_fee: self.env.base_blob_fee_per_gas,
+            // Past 256 bits, the highest fee stands in: the cost of any blob at it overflows, and
+            // that of none is 0.
+            blob_base_fee: self.env.base_blob_fee_per_gas.unwrap_or(U256::MAX),
         });
 
         if !validate_frame_signatures(

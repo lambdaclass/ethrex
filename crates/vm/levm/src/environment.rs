@@ -424,7 +424,10 @@ pub struct Environment {
     pub slot_number: U256,
     pub chain_id: U256,
     pub base_fee_per_gas: U256,
-    pub base_blob_fee_per_gas: U256,
+    /// The block's blob base fee, or `None` if it is past 256 bits. No transaction can pay such
+    /// a fee for blobs, and `BLOBBASEFEE` cannot push it, which makes the block invalid; the
+    /// other transactions run as in any block.
+    pub base_blob_fee_per_gas: Option<U256>,
     pub gas_price: U256, // Effective gas price
     pub block_excess_blob_gas: Option<u64>,
     pub block_blob_gas_used: Option<u64>,

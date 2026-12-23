@@ -259,6 +259,7 @@ fn run(fork: Fork, bytecode: &[u8], path: Path) -> Run {
         block_number: 22_000_123,
         coinbase: Address::from_low_u64_be(0xC0C0),
         chain_id: U256::from(1),
+        base_blob_fee_per_gas: Some(U256::from(3u64)),
         gas_price: U256::from(1u64),
         ..Default::default()
     };

@@ -849,13 +849,14 @@ pub fn validate_max_fee_per_blob_gas(
 }
 
 #[inline]
-fn validate_max_fee_per_blob_gas_fields(
-    base_fee_per_blob_gas: U256,
+pub(crate) fn validate_max_fee_per_blob_gas_fields(
+    base_fee_per_blob_gas: Option<U256>,
     tx_max_fee_per_blob_gas: U256,
 ) -> Result<(), VMError> {
-    if tx_max_fee_per_blob_gas < base_fee_per_blob_gas {
+    // No transaction can pay a fee past 256 bits, whatever its maximum.
+    if base_fee_per_blob_gas.is_none_or(|fee| tx_max_fee_per_blob_gas < fee) {
         return Err(TxValidationError::InsufficientMaxFeePerBlobGas {
-            base_fee_per_blob_gas,
+            base_fee_per_blob_gas: base_fee_per_blob_gas.unwrap_or(U256::MAX),
             tx_max_fee_per_blob_gas,
         }
         .into());
