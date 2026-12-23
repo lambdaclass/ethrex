@@ -34,7 +34,7 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-f7c24919.js";
+            window.path_to_searchindex_js = "../../searchindex-dba0cea8.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../../toc-df19f004.js"></script>
@@ -306,15 +306,12 @@ timelock $(cast calldata 'upgradeSP1VerificationKey(bytes32,bytes32)' $COMMIT_HA
 </code></pre>
 </li>
 <li>
-<p>Case 2, with downtime: stop the old sequencer, revert its rollup store, and restart on the new release with the same data directory. <code>ethrex l2 revert-batch</code> keeps the batch it is given and deletes the later ones, so pass the last verified batch. It also leaves behind the committer’s state snapshots of the reverted batches, which the new committer would take as its own, so delete them too.</p>
-<pre><code class="language-bash">ethrex l2 revert-batch $V $OCP --datadir &lt;L2 datadir&gt;
-find &lt;L2 datadir&gt; -maxdepth 1 -type d \( -name 'checkpoint_batch_*' -o -name 'temp_checkpoint_batch_*' \) | while read -r d; do
-  n=$(basename "$d" | sed -E 's/^(temp_)?checkpoint_batch_([0-9]+).*/\2/'); [ "$n" -gt "$V" ] &amp;&amp; rm -rf "$d"
-done
+<p>Case 2, with downtime: stop the old sequencer, revert its rollup store locally (<code>--local-only</code> avoids calling <code>revertBatch</code> on L1 again), and restart on the new release with the same data directory. <code>ethrex l2 revert-batch --local-only</code> keeps the batch it is given and deletes the later ones, so pass the last verified batch. Stale checkpoints are verified by header hash on open and rebuilt automatically when needed.</p>
+<pre><code class="language-bash">ethrex l2 revert-batch --local-only $V --datadir &lt;L2 datadir&gt;
 </code></pre>
 </li>
 <li>
-<p>Case 3, without downtime: leave the old sequencer running and follow <a href="#handover-without-downtime">the handover</a>. The new sequencer receives the batches the old one sealed and commits them again, generating its own prover input for each.</p>
+<p>Case 3, without downtime: leave the old sequencer running (with its committer stopped as in step 1 above) and follow <a href="#handover-without-downtime">the handover</a>. When the new sequencer takes over, it unseals any uncommitted peer batches without a recorded last block hash while keeping the L2 blocks, then reseals and commits them with its own prover input.</p>
 </li>
 </ol>
 <p>Expected: the first re-committed batch is proven with SP1 6 and verified through the gateway’s <code>v6.1.0</code> route, <code>SP1_VERIFIER_ADDRESS()</code> still being <code>$GW</code>, and the <a href="#checks">checks</a> pass.</p>

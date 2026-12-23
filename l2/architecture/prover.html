@@ -34,7 +34,7 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-f7c24919.js";
+            window.path_to_searchindex_js = "../../searchindex-dba0cea8.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../../toc-df19f004.js"></script>
@@ -188,10 +188,10 @@
     participant Prover
     participant ProofCoordinator
     Prover-&gt;&gt;+ProofCoordinator: BatchRequest(commit_hash, prover_type)
-    ProofCoordinator--&gt;&gt;-Prover: BatchResponse(batch_number, inputs, format)
+    ProofCoordinator--&gt;&gt;-Prover: BatchResponse(batch_number, inputs, format, seal_generation)
     Prover-&gt;&gt;+zkVM: Prove(inputs)
     zkVM--&gt;&gt;-Prover: generates zk proof
-    Prover-&gt;&gt;+ProofCoordinator: ProofSubmit(batch_number, proof)
+    Prover-&gt;&gt;+ProofCoordinator: ProofSubmit(batch_number, proof, seal_generation)
     ProofCoordinator--&gt;&gt;-Prover: ProofSubmitACK(batch_number)
 </pre>
 
@@ -221,6 +221,9 @@
 <p><strong>Happy path</strong>: the batch exists, has no proof for this type yet, and has input matching the prover’s version. The coordinator responds with a full <code>BatchResponse</code> containing the batch number, input data, and proof format.</p>
 </li>
 </ol>
+<h3 id="batches-replaced-while-they-are-proven"><a class="header" href="#batches-replaced-while-they-are-proven">Batches replaced while they are proven</a></h3>
+<p>A batch that isn’t committed yet can be replaced by another one with the same number while a prover works on it. Each batch sealed with a number has a higher <code>seal_generation</code> than the ones before it. The coordinator sends it with the input, and the prover sends it back with the proof. If the batch in the database has another one by then, the coordinator acknowledges the proof but doesn’t store it, and the new batch is assigned as any other. The first generation of each number is random, so a proof made for a store that was lost, such as one in memory when the node restarts, isn’t taken for one of the next store.</p>
+<p>Batches sealed by a release without generations have generation 0, and are proven by provers of that release, which send back the batch number but no generation. The coordinator sends them the number plus 2^63 instead, and only stores a proof without a generation if it comes with such a number. The proof of a batch that was assigned before the upgrade doesn’t, and it is dropped: another batch could have been sealed with that number since. The prover then gets the batch again.</p>
 <h3 id="prover-side-handling"><a class="header" href="#prover-side-handling">Prover-side handling</a></h3>
 <div class="table-wrapper">
 <table>
