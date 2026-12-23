@@ -101,6 +101,7 @@ fn init_vm<'a>(
         tx_nonce: nonce,
         gas_limit: (i64::MAX - 1) as u64,
         block_gas_limit: (i64::MAX - 1) as u64,
+        base_blob_fee_per_gas: Some(U256::zero()),
         ..Default::default()
     };
 

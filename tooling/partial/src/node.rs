@@ -9,8 +9,8 @@ use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
 use ethrex_common::types::{
-    BlockHeader, ChainConfig, GenericTransaction, Transaction, calculate_base_fee_per_blob_gas,
-    calculate_base_fee_per_gas,
+    BlockHeader, ChainConfig, GenericTransaction, Transaction, blob_base_fee, calc_excess_blob_gas,
+    calculate_base_fee_per_blob_gas, calculate_base_fee_per_gas,
 };
 use ethrex_common::{Address, H256, U256};
 use ethrex_crypto::NativeCrypto;
@@ -678,7 +678,9 @@ impl Node {
             history
                 .base_fee_per_gas
                 .push(h.base_fee_per_gas.unwrap_or_default());
-            history.base_fee_per_blob_gas.push(blob_base_fee(h, config));
+            history
+                .base_fee_per_blob_gas
+                .push(blob_base_fee(h, config).ok_or_else(no_blob_base_fee)?);
             history.gas_used_ratio.push(ratio(h.gas_used, h.gas_limit));
             let max_blob_gas = config.get_fork_blob_schedule(h.timestamp).map_or(0, |s| {
                 u64::from(s.max).saturating_mul(u64::from(ethrex_common::constants::GAS_PER_BLOB))
@@ -788,14 +790,10 @@ pub fn next_base_fee(header: &BlockHeader, _config: &ChainConfig) -> u64 {
     .unwrap_or(parent_base_fee)
 }
 
-fn blob_base_fee(header: &BlockHeader, config: &ChainConfig) -> U256 {
-    let Some(schedule) = config.get_fork_blob_schedule(header.timestamp) else {
-        return U256::zero();
-    };
-    calculate_base_fee_per_blob_gas(
-        header.excess_blob_gas.unwrap_or_default(),
-        schedule.base_fee_update_fraction,
-    )
+fn no_blob_base_fee() -> NodeError {
+    NodeError::Unsupported {
+        what: "a blob base fee past 256 bits".into(),
+    }
 }
 
 fn next_blob_base_fee(header: &BlockHeader, config: &ChainConfig) -> Result<U256, NodeError> {
@@ -804,13 +802,9 @@ fn next_blob_base_fee(header: &BlockHeader, config: &ChainConfig) -> Result<U256
     };
     let fork = config.fork(header.timestamp);
     let excess =
-        ethrex_common::types::calc_excess_blob_gas(header, schedule, fork).ok_or_else(|| {
-            NodeError::Unsupported {
-                what: "a head without a valid excess blob gas for its child".into(),
-            }
+        calc_excess_blob_gas(header, schedule, fork).ok_or_else(|| NodeError::Unsupported {
+            what: "the next block has no valid excess blob gas".into(),
         })?;
-    Ok(calculate_base_fee_per_blob_gas(
-        excess,
-        schedule.base_fee_update_fraction,
-    ))
+    calculate_base_fee_per_blob_gas(excess, schedule.base_fee_update_fraction)
+        .ok_or_else(no_blob_base_fee)
 }

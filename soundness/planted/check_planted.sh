@@ -3,8 +3,8 @@ set -euo pipefail
 
 # Planted-bug mutation gate ("tests that test the tests").
 #
-# Runs 8 passing controls in an isolated temporary workspace first (verifying exact
-# executed test names, counts, and anchored TLC state counts!), then injects 26
+# Runs 9 passing controls in an isolated temporary workspace first (verifying exact
+# executed test names, counts, and anchored TLC state counts!), then injects 31
 # controlled regressions inside fresh isolated temporary copies (NEVER modifying
 # the real working tree, symlinking `.git`, or touching an inherited caller
 # `CARGO_TARGET_DIR` root) and asserts that every mutant is KILLED by the exact
@@ -25,7 +25,10 @@ set -euo pipefail
 #     Control 8: ethrex-common gas limit bounds + access list item count (exact 2
 #                named tests passed)
 #
-#   Mutants (26 total: 23 Rust + 3 TLC):
+#     Control 9: guest_stateless_and_consensus_math arithmetic oracle + witness attacks +
+#                blob base fee past 256 bits (exact 3 named tests passed)
+#
+#   Mutants (31 total: 28 Rust + 3 TLC):
 #     Mutant 1a (drift_guard ordering): Swap `set_latest_valid_ancestor` /
 #         `add_bad_block` inside `classify_execution`'s `InvalidBlock` arm.
 #     Mutant 1b (drift_guard control-flow): Wrap `pending_trie_roots.clear` inside
@@ -98,6 +101,21 @@ set -euo pipefail
 #     Mutant 8b (ethrex-common access list item count): Count a slot that is read and then
 #         written twice in `BlockAccessListRecorder::record_storage_write` -> killed by the
 #         comparison of the count with the list built, on random accesses.
+#     Mutant 9a (guest witness headers): Drop the header chain check from
+#         `GuestProgramState::from_witness` in `crates/common/types/block_execution_witness.rs`
+#         -> killed by the witness attacks on the stateless guest.
+#     Mutant 9b (EIP-7918 reserve price): Apply the reserve price when the blob price is past
+#         `U256::MAX` in `calc_excess_blob_gas` in `crates/common/types/block.rs` -> killed by
+#         the arbitrary-precision oracle.
+#     Mutant 9c (LEVM blob base fee past 256 bits): Refuse every transaction of a block with
+#         one in `get_base_fee_per_blob_gas` in `crates/vm/levm/src/utils.rs` -> killed by the
+#         block with an ordinary transaction, which both guests accept.
+#     Mutant 9d (LEVM `BLOBBASEFEE`): Push 0 for a fee past 256 bits in
+#         `crates/vm/levm/src/opcode_handlers/block.rs` -> killed by the block with a
+#         transaction that runs it, which both guests refuse.
+#     Mutant 9e (LEVM system call blob base fee): Give system calls a blob base fee of 0 in
+#         `generic_system_contract_levm` in `crates/vm/backends/levm/mod.rs` -> killed by the
+#         block whose EIP-7002 contract runs `BLOBBASEFEE`, by the fee it keeps.
 
 PLANTED_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 SOUNDNESS_DIR="$(cd "$PLANTED_DIR/.." && pwd -P)"
@@ -205,6 +223,14 @@ setup_isolated_repo() {
         "$PLANTED_TARGET_DIR/debug/deps/ethrex_soundness_"* \
         "$PLANTED_TARGET_DIR/debug/deps/libethrex_blockchain"*
     purge_crate_builds "$PLANTED_TARGET_DIR" ethrex-blockchain
+    # An isolated repo with a mutated crate leaves a marker that names it, also when
+    # interrupted: the next one, whose sources are older than that build, must not reuse it.
+    local marker
+    for marker in "$PLANTED_TARGET_DIR"/.mutated-*; do
+        [[ -e "$marker" ]] || continue
+        purge_crate_builds "$PLANTED_TARGET_DIR" "${marker##*/.mutated-}"
+        rm -f "$marker"
+    done
     ln -s "$REPO_ROOT/crates" "$dst/crates"
 }
 
@@ -464,6 +490,20 @@ assert_cargo_passes \
     "Control 8 (ethrex-common gas limit bounds + access list item count)" 2 \
     "$GAS_LIMIT_TEST,$ITEM_COUNT_TEST" \
     run_common_unit_tests "$CTRL" "$GAS_LIMIT_TEST" "$ITEM_COUNT_TEST"
+
+# ---------------------------------------------------------------------------
+# Control 9: consensus arithmetic, witness attacks and blob base fee past 256 bits, compared
+# between the node and both stateless guests
+# ---------------------------------------------------------------------------
+BLOB_BASE_FEE_TEST="blob_base_fee_past_256_bits_is_one_rule_for_the_node_and_both_guests"
+assert_cargo_passes \
+    "Control 9 (guest_stateless_and_consensus_math arithmetic oracle + witness attacks + blob base fee past 256 bits)" 3 \
+    "p0c6_consensus_arithmetic_exhaustive_boundary_and_fuzz_oracle,p0c6_full_stack_prague_and_osaka_ethrex_guest_revm_parity_and_witness_attacks,$BLOB_BASE_FEE_TEST" \
+    cargo test --locked --manifest-path "$CTRL/soundness/Cargo.toml" \
+        -p ethrex-soundness-backend-equiv --test guest_stateless_and_consensus_math \
+        -- --exact p0c6_consensus_arithmetic_exhaustive_boundary_and_fuzz_oracle \
+        p0c6_full_stack_prague_and_osaka_ethrex_guest_revm_parity_and_witness_attacks \
+        "$BLOB_BASE_FEE_TEST"
 
 # ---------------------------------------------------------------------------
 # Mutant 1a: Protocol-ordering regression in classify_execution InvalidBlock arm
@@ -1227,6 +1267,7 @@ assert src.count(old) == 1, f"expected unique offset/size word check in requests
 open(p, "w").write(src.replace(old, new, 1))
 PY
 
+touch "$PLANTED_TARGET_DIR/.mutated-ethrex-common"
 assert_cargo_killed \
     "Mutant 5 (EIP-6110 deposit offset/size words compared on their low 4 bytes only)" \
     "types::requests::tests::deposit_event_with_any_bit_flipped_in_an_offset_or_size_word_is_rejected" \
@@ -1290,6 +1331,7 @@ assert count == 1, f"expected one system-call slot_number in levm/mod.rs, found 
 open(p, "w").write(src[:start] + body + src[end:])
 PY
 
+touch "$PLANTED_TARGET_DIR/.mutated-ethrex-vm"
 assert_cargo_killed \
     "Mutant 7 (System-call Environment without the header slot number)" \
     "backends::levm::system_call_environment_tests::system_call_slotnum_reads_header_slot_number" \
@@ -1347,8 +1389,142 @@ assert_cargo_killed \
     "" \
     run_common_unit_tests "$M8B" "$ITEM_COUNT_TEST"
 
+# ---------------------------------------------------------------------------
+# Mutant 9a: Unchecked witness headers in crates/common/types/block_execution_witness.rs
+# ---------------------------------------------------------------------------
+M9A="$TMP_ROOT/m9a"
+setup_isolated_repo "$M9A"
+materialize_crate_file "$M9A" "common/types/block_execution_witness.rs"
+
+python3 - "$M9A/crates/common/types/block_execution_witness.rs" <<'PY'
+import sys
+p = sys.argv[1]
+src = open(p).read()
+old = "        validate_witness_headers_chain(&block_headers, crypto)?;\n"
+assert src.count(old) == 1, f"expected unique from_witness header check, found {src.count(old)}"
+open(p, "w").write(src.replace(old, "", 1))
+PY
+
+touch "$PLANTED_TARGET_DIR/.mutated-ethrex-common"
+assert_cargo_killed \
+    "Mutant 9a (unchecked witness headers in crates/common/types/block_execution_witness.rs)" \
+    "p0c6_full_stack_prague_and_osaka_ethrex_guest_revm_parity_and_witness_attacks" \
+    "Attack 2: expected NoncontiguousBlockHeaders, got InvalidBlockHash(1)" \
+    "" \
+    cargo test --locked --manifest-path "$M9A/soundness/Cargo.toml" \
+        -p ethrex-soundness-backend-equiv --test guest_stateless_and_consensus_math \
+        -- --exact p0c6_full_stack_prague_and_osaka_ethrex_guest_revm_parity_and_witness_attacks
+
+# ---------------------------------------------------------------------------
+# Mutant 9b: EIP-7918 reserve price past U256::MAX in crates/common/types/block.rs
+# ---------------------------------------------------------------------------
+M9B="$TMP_ROOT/m9b"
+setup_isolated_repo "$M9B"
+materialize_crate_file "$M9B" "common/types/block.rs"
+
+python3 - "$M9B/crates/common/types/block.rs" <<'PY'
+import sys
+p = sys.argv[1]
+src = open(p).read()
+old = "        .is_some_and(|blob_price| execution_price > blob_price);"
+new = "        .is_none_or(|blob_price| execution_price > blob_price);"
+assert src.count(old) == 1, f"expected unique EIP-7918 comparison in block.rs, found {src.count(old)}"
+open(p, "w").write(src.replace(old, new, 1))
+PY
+
+touch "$PLANTED_TARGET_DIR/.mutated-ethrex-common"
+assert_cargo_killed \
+    "Mutant 9b (EIP-7918 reserve price past U256::MAX in crates/common/types/block.rs)" \
+    "p0c6_consensus_arithmetic_exhaustive_boundary_and_fuzz_oracle" \
+    "excess_blob_gas boundary mismatch: fork=Osaka" \
+    "" \
+    cargo test --locked --manifest-path "$M9B/soundness/Cargo.toml" \
+        -p ethrex-soundness-backend-equiv --test guest_stateless_and_consensus_math \
+        -- --exact p0c6_consensus_arithmetic_exhaustive_boundary_and_fuzz_oracle
+
+# ---------------------------------------------------------------------------
+# Mutant 9c: No transactions past a 256-bit blob base fee in crates/vm/levm/src/utils.rs
+# ---------------------------------------------------------------------------
+M9C="$TMP_ROOT/m9c"
+setup_isolated_repo "$M9C"
+materialize_crate_file "$M9C" "vm/levm/src/utils.rs"
+
+python3 - "$M9C/crates/vm/levm/src/utils.rs" <<'PY'
+import sys
+p = sys.argv[1]
+src = open(p).read()
+old = "        Err(_) => Ok(None),\n"
+new = "        Err(err) => Err(InternalError::FakeExponentialError(err).into()),\n"
+assert src.count(old) == 1, f"expected unique fee past 256 bits in utils.rs, found {src.count(old)}"
+open(p, "w").write(src.replace(old, new, 1))
+PY
+
+touch "$PLANTED_TARGET_DIR/.mutated-ethrex-levm"
+assert_cargo_killed \
+    "Mutant 9c (no transactions past a 256-bit blob base fee in crates/vm/levm/src/utils.rs)" \
+    "$BLOB_BASE_FEE_TEST" \
+    "ordinary block: " \
+    "FakeExponentialError" \
+    cargo test --locked --manifest-path "$M9C/soundness/Cargo.toml" \
+        -p ethrex-soundness-backend-equiv --test guest_stateless_and_consensus_math \
+        -- --exact "$BLOB_BASE_FEE_TEST"
+
+# ---------------------------------------------------------------------------
+# Mutant 9d: BLOBBASEFEE of a fee past 256 bits in crates/vm/levm/src/opcode_handlers/block.rs
+# ---------------------------------------------------------------------------
+M9D="$TMP_ROOT/m9d"
+setup_isolated_repo "$M9D"
+materialize_crate_file "$M9D" "vm/levm/src/opcode_handlers/block.rs"
+
+python3 - "$M9D/crates/vm/levm/src/opcode_handlers/block.rs" <<'PY'
+import sys
+p = sys.argv[1]
+src = open(p).read()
+old = "            .ok_or(InternalError::Overflow)?;\n        vm.current_call_frame.stack.push(fee)?;"
+new = "            .unwrap_or_default();\n        vm.current_call_frame.stack.push(fee)?;"
+assert src.count(old) == 1, f"expected unique BLOBBASEFEE check in block.rs, found {src.count(old)}"
+open(p, "w").write(src.replace(old, new, 1))
+PY
+
+touch "$PLANTED_TARGET_DIR/.mutated-ethrex-levm"
+assert_cargo_killed \
+    "Mutant 9d (BLOBBASEFEE of a fee past 256 bits in crates/vm/levm/src/opcode_handlers/block.rs)" \
+    "$BLOB_BASE_FEE_TEST" \
+    "builder: BLOBBASEFEE, excess blob gas" \
+    "" \
+    cargo test --locked --manifest-path "$M9D/soundness/Cargo.toml" \
+        -p ethrex-soundness-backend-equiv --test guest_stateless_and_consensus_math \
+        -- --exact "$BLOB_BASE_FEE_TEST"
+
+# ---------------------------------------------------------------------------
+# Mutant 9e: Blob base fee of system calls in crates/vm/backends/levm/mod.rs
+# ---------------------------------------------------------------------------
+M9E="$TMP_ROOT/m9e"
+setup_isolated_repo "$M9E"
+materialize_crate_file "$M9E" "vm/backends/levm/mod.rs"
+
+python3 - "$M9E/crates/vm/backends/levm/mod.rs" <<'PY'
+import sys
+p = sys.argv[1]
+src = open(p).read()
+old = "        base_blob_fee_per_gas,\n        gas_price: base_fee_per_gas,\n"
+new = "        base_blob_fee_per_gas: base_blob_fee_per_gas.and(Some(U256::zero())),\n        gas_price: base_fee_per_gas,\n"
+assert src.count(old) == 1, f"expected unique system call blob base fee in mod.rs, found {src.count(old)}"
+open(p, "w").write(src.replace(old, new, 1))
+PY
+
+touch "$PLANTED_TARGET_DIR/.mutated-ethrex-vm"
+assert_cargo_killed \
+    "Mutant 9e (blob base fee of system calls in crates/vm/backends/levm/mod.rs)" \
+    "$BLOB_BASE_FEE_TEST" \
+    "BLOBBASEFEE in a system call, excess blob gas 0" \
+    "" \
+    cargo test --locked --manifest-path "$M9E/soundness/Cargo.toml" \
+        -p ethrex-soundness-backend-equiv --test guest_stateless_and_consensus_math \
+        -- --exact "$BLOB_BASE_FEE_TEST"
+
 if [[ "$TLC_MUTANTS_RUN" == "1" ]]; then
-    echo "=== ALL 26 PLANTED MUTANTS KILLED (incl. closure control-flow, precedence, epoch-only + saturation-only fills, split overlays, recovery head + watermark rewrite, real upstream bugs P0.C6/P0.C7/P0.C8/P0.C9/P0.C10, EIP-6110 deposit word bounds, replayed-chain finality, system-call SLOTNUM, gas limit bounds, access list item count, TLC safety & isolated fairness)! Working tree untouched. ==="
+    echo "=== ALL 31 PLANTED MUTANTS KILLED (incl. closure control-flow, precedence, epoch-only + saturation-only fills, split overlays, recovery head + watermark rewrite, real upstream bugs P0.C6/P0.C7/P0.C8/P0.C9/P0.C10, EIP-6110 deposit word bounds, replayed-chain finality, system-call SLOTNUM, gas limit bounds, access list item count, guest witness headers, EIP-7918 reserve price, blob base fee past 256 bits, TLC safety & isolated fairness)! Working tree untouched. ==="
 else
-    echo "=== 23/23 RUST PLANTED MUTANTS KILLED (3 TLC mutants skipped; set REQUIRE_TLC=1 to require TLC). Working tree untouched. ==="
+    echo "=== 28/28 RUST PLANTED MUTANTS KILLED (3 TLC mutants skipped; set REQUIRE_TLC=1 to require TLC). Working tree untouched. ==="
 fi

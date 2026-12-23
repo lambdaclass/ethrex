@@ -82,7 +82,7 @@ fn bal_addresses(
         prev_randao: Some(H256::zero()),
         chain_id: U256::from(1),
         base_fee_per_gas: U256::from(gas_price),
-        base_blob_fee_per_gas: U256::from(1),
+        base_blob_fee_per_gas: Some(U256::from(1)),
         gas_price: U256::from(gas_price),
         tx_max_priority_fee_per_gas: Some(U256::zero()),
         tx_max_fee_per_gas: Some(U256::from(gas_price)),

@@ -17,7 +17,7 @@ use std::mem;
 
 use crate::{
     constants::LAST_AVAILABLE_BLOCK_LIMIT,
-    errors::{OpcodeResult, VMError},
+    errors::{InternalError, OpcodeResult, VMError},
     gas_cost,
     opcode_handlers::OpcodeHandler,
     utils::*,
@@ -245,9 +245,13 @@ impl OpcodeHandler for OpBlobBaseFeeHandler {
         vm.current_call_frame
             .increase_consumed_gas(gas_cost::BLOBBASEFEE)?;
 
-        vm.current_call_frame
-            .stack
-            .push(vm.env.base_blob_fee_per_gas)?;
+        // A fee past 256 bits is no exceptional halt: it ends the block, as in the spec, where
+        // its conversion to a word raises. That is before the push, so on a full stack too.
+        let fee = vm
+            .env
+            .base_blob_fee_per_gas
+            .ok_or(InternalError::Overflow)?;
+        vm.current_call_frame.stack.push(fee)?;
 
         Ok(OpcodeResult::Continue)
     }

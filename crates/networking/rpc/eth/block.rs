@@ -17,10 +17,9 @@ use crate::{
     utils::RpcErr,
 };
 use ethrex_common::{
-    H256,
+    H256, U256,
     types::{
-        Block, BlockBody, BlockHash, BlockHeader, BlockNumber, Receipt, Transaction,
-        calculate_base_fee_per_blob_gas,
+        Block, BlockBody, BlockHash, BlockHeader, BlockNumber, Receipt, Transaction, blob_base_fee,
     },
 };
 use ethrex_crypto::NativeCrypto;
@@ -571,13 +570,7 @@ impl TypedRpcHandler for GetBlobBaseFee {
         debug!("Requested blob gas price");
         let header = context.storage.try_get_latest_block_header()?;
         let config = context.storage.chain_config_ref();
-        let blob_base_fee = calculate_base_fee_per_blob_gas(
-            header.excess_blob_gas.unwrap_or_default(),
-            config
-                .get_fork_blob_schedule(header.timestamp)
-                .map(|schedule| schedule.base_fee_update_fraction)
-                .unwrap_or_default(),
-        );
+        let blob_base_fee = blob_base_fee(&header, config).ok_or_else(no_blob_base_fee)?;
 
         Ok(format!("{blob_base_fee:#x}"))
     }
@@ -847,7 +840,7 @@ fn block_receipts_json(storage: &Store, hash: BlockHash) -> Result<BlockReceipts
         return BlockReceiptsJson::serialize::<RpcReceipt>(&[])
             .map(|json| BlockReceiptsRead::Built(Arc::new(json)));
     }
-    let blob_base_fee = receipt_blob_base_fee(&header, storage)?;
+    let blob_base_fee = blob_base_fee(&header, storage.chain_config_ref());
     let mut receipts = receipts?;
     let expected = body.transactions.len();
     // Only as many receipts count as the block has transactions, as when they were read up
@@ -936,19 +929,9 @@ pub(crate) fn serialize_result<T: serde::Serialize>(value: &T) -> Result<Bytes, 
     Ok(Bytes::from(json))
 }
 
-/// The blob base fee of `header`'s block, as its receipts report it.
-fn receipt_blob_base_fee(header: &BlockHeader, storage: &Store) -> Result<u64, RpcErr> {
-    let config = storage.get_chain_config();
-    let blob_base_fee = calculate_base_fee_per_blob_gas(
-        header.excess_blob_gas.unwrap_or_default(),
-        config
-            .get_fork_blob_schedule(header.timestamp)
-            .map(|schedule| schedule.base_fee_update_fraction)
-            .unwrap_or_default(),
-    );
-    blob_base_fee
-        .try_into()
-        .map_err(|_| RpcErr::Internal("blob_base_fee does not fit in u64".to_owned()))
+/// The error for a block whose blob base fee is past `U256::MAX`, which has no value to report.
+pub(crate) fn no_blob_base_fee() -> RpcErr {
+    RpcErr::Internal("the blob base fee does not fit in 256 bits".to_owned())
 }
 
 /// Fetches the RPC receipts of every transaction in a block (for `eth_getBlockReceipts`).
@@ -973,17 +956,18 @@ pub async fn get_all_block_rpc_receipts(
 }
 
 /// The receipts of `header`'s block, checked against its `tx_count` transactions, and the
-/// blob base fee they report. `None` for the genesis block, which has no receipts.
+/// blob base fee those of blob transactions report. `None` for the genesis block, which has
+/// no receipts.
 async fn block_receipts_of(
     header: &BlockHeader,
     tx_count: usize,
     storage: &Store,
-) -> Result<Option<(Vec<Receipt>, u64)>, RpcErr> {
+) -> Result<Option<(Vec<Receipt>, Option<U256>)>, RpcErr> {
     // Check if this is the genesis block
     if header.parent_hash.is_zero() {
         return Ok(None);
     }
-    let blob_base_fee = receipt_blob_base_fee(header, storage)?;
+    let blob_base_fee = blob_base_fee(header, storage.chain_config_ref());
     let receipts = storage
         .get_receipts_for_block_from_index(&header.hash(), 0, Some(tx_count))
         .await?;
@@ -1008,7 +992,7 @@ fn build_block_rpc_receipts<T: Send>(
     header: BlockHeader,
     transactions: Vec<Transaction>,
     receipts: Vec<Receipt>,
-    blob_base_fee: u64,
+    blob_base_fee: Option<U256>,
     in_parallel: bool,
     finish: impl Fn(RpcReceipt) -> Result<T, RpcErr> + Send + Sync,
 ) -> Result<Vec<T>, RpcErr> {
@@ -1113,7 +1097,7 @@ async fn rpc_receipt_of(
     if header.parent_hash.is_zero() {
         return Ok(None);
     }
-    let blob_base_fee_u64 = receipt_blob_base_fee(&header, storage)?;
+    let blob_base_fee = blob_base_fee(&header, storage.chain_config_ref());
     let base_fee_per_gas = header.base_fee_per_gas;
     let block_number = header.number;
     let block_hash = header.hash();
@@ -1153,7 +1137,7 @@ async fn rpc_receipt_of(
         tx_hash,
         index,
         gas_used,
-        blob_base_fee_u64,
+        blob_base_fee,
         base_fee_per_gas,
     )?;
     Ok(Some(RpcReceipt::new(
@@ -1309,6 +1293,109 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    /// The blob base fee of a block can be past 64 bits, and past 256. A receipt reports it in
+    /// full, with the blob gas used, for a transaction with blobs, an EIP-4844 or an EIP-8141
+    /// one. It does not need it for the others, which every block can have.
+    #[tokio::test]
+    async fn blob_gas_is_only_in_the_receipts_of_transactions_with_blobs() {
+        use ethrex_common::types::{EIP4844Transaction, FrameTransaction};
+        let store = setup_store().await;
+        let secret = secp256k1::SecretKey::from_byte_array(&[0x11; 32]).unwrap();
+        let plain = signed_tx(&secret, 0);
+        let blob = Transaction::EIP4844Transaction(EIP4844Transaction {
+            max_fee_per_gas: U256::from(2_000_000_000u64),
+            max_fee_per_blob_gas: U256::MAX,
+            blob_versioned_hashes: vec![H256::zero(); 2],
+            signature_r: U256::one(),
+            signature_s: U256::one(),
+            ..Default::default()
+        });
+        let frame = |blobs| {
+            Transaction::FrameTransaction(FrameTransaction {
+                sender: Address::repeat_byte(0x81),
+                max_fee_per_gas: 2_000_000_000,
+                max_fee_per_blob_gas: U256::MAX,
+                blob_versioned_hashes: vec![H256::zero(); blobs],
+                ..Default::default()
+            })
+        };
+        // Each transaction, and the blob gas it uses.
+        let without_blobs = [(plain, None), (frame(0), None)];
+        let with_blobs = [(blob, Some("0x40000")), (frame(3), Some("0x60000"))];
+        for (number, excess_blob_gas) in [(1, 0), (2, 300_000_000), (3, u64::MAX)] {
+            let header = BlockHeader {
+                parent_hash: H256::repeat_byte(1),
+                number,
+                base_fee_per_gas: Some(1_000_000_000),
+                excess_blob_gas: Some(excess_blob_gas),
+                blob_gas_used: Some(0),
+                timestamp: 1000,
+                gas_limit: 30_000_000,
+                ..Default::default()
+            };
+            let fee = blob_base_fee(&header, store.chain_config_ref());
+            assert_eq!(fee.is_none(), number == 3);
+            assert_eq!(fee.is_some_and(|fee| fee > u64::MAX.into()), number == 2);
+            for has_blobs in [false, true] {
+                let mut block_txs = without_blobs.to_vec();
+                if has_blobs {
+                    block_txs.extend(with_blobs.clone());
+                }
+                let (transactions, blob_gas): (Vec<_>, Vec<_>) = block_txs.into_iter().unzip();
+                let receipts: Vec<_> = (1..)
+                    .zip(&transactions)
+                    .map(|(count, tx)| Receipt::new(tx.tx_type(), true, 21_000 * count, vec![]))
+                    .collect();
+                let body = BlockBody {
+                    transactions,
+                    ommers: vec![],
+                    withdrawals: None,
+                };
+                let header = BlockHeader {
+                    extra_data: vec![u8::from(has_blobs)].into(),
+                    ..header.clone()
+                };
+                let hash = header.hash();
+                let block = Block::new(header.clone(), body.clone());
+                store.add_block(block).await.unwrap();
+                store.add_receipts(hash, receipts).await.unwrap();
+
+                let whole_block =
+                    get_all_block_rpc_receipts(header.clone(), body.clone(), &store).await;
+                let serialized = block_receipts_json(&store, hash);
+                if has_blobs && fee.is_none() {
+                    assert!(whole_block.is_err() && serialized.is_err());
+                } else {
+                    let whole_block = serde_json::to_value(whole_block.unwrap()).unwrap();
+                    let BlockReceiptsRead::Built(serialized) = serialized.unwrap() else {
+                        panic!("the block's receipts are stored");
+                    };
+                    let serialized: Value = serde_json::from_slice(&serialized.all()).unwrap();
+                    assert_eq!(serialized, whole_block);
+                    let fee = fee.map(|fee| format!("{fee:#x}"));
+                    for (receipt, blob_gas) in whole_block.as_array().unwrap().iter().zip(&blob_gas)
+                    {
+                        let field = |name| receipt.get(name).and_then(Value::as_str);
+                        assert_eq!(field("blobGasUsed"), *blob_gas);
+                        assert_eq!(field("blobGasPrice"), blob_gas.and(fee.as_deref()));
+                    }
+                }
+                for (index, blob_gas) in (0..).zip(&blob_gas) {
+                    let receipt =
+                        get_block_rpc_receipt(header.clone(), body.clone(), &store, index).await;
+                    if blob_gas.is_some() && fee.is_none() {
+                        assert!(receipt.is_err());
+                        continue;
+                    }
+                    let tx_info = receipt.unwrap().unwrap().tx_info;
+                    let used = tx_info.blob_gas_used.map(|used| format!("{used:#x}"));
+                    assert_eq!(used.as_deref(), *blob_gas);
+                    assert_eq!(tx_info.blob_gas_price, blob_gas.and(fee));
+                }
+            }
+        }
     }
 
     async fn dispatch(

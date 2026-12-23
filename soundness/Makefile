@@ -44,7 +44,7 @@ help:
 	@echo "  vopr-sweep        Run parallel deterministic multi-seed VOPR sweep (VOPR_SEEDS, VOPR_START_SEED, VOPR_THREADS, VOPR_STEPS, VOPR_CORPUS_DIR, VOPR_RELEASE=0|1)"
 	@echo "  vopr-sim          Run spawned 0.9.2 --cfg spawned_sim deterministic L2<->L1 actor simulation tests"
 	@echo "  vopr-soak         Run 200-seed release ethrex-vopr soak + planted-bug + determinism verification"
-	@echo "  planted           Run isolated planted-bug mutation checks proving tests kill 26 injected regressions (incl. 3 TLC mutants; set REQUIRE_TLC=1)"
+	@echo "  planted           Run isolated planted-bug mutation checks proving tests kill 31 injected regressions (incl. 3 TLC mutants; set REQUIRE_TLC=1)"
 	@echo "  clippy            Run clippy -D warnings across all soundness targets"
 	@echo "  unsafe-inventory  Verify .github/unsafe-inventory.txt matches crates/"
 	@echo "  miri              Run repo Miri suite (.github/scripts/miri.sh)"
@@ -232,6 +232,16 @@ backend-equiv:
 		p0c2_consensus_invalid_block_mutation_matrix_and_recovery \
 		p0c2_non_canonical_rlp_and_eip2718_decoder_rejection_matrix; do \
 		grep -Fxq "test $$t ... ok" "$$log" || { echo "ERROR: required consensus_metamorphic_invalid_matrix test did not pass: $$t" >&2; exit 1; }; \
+	done; \
+	$(ETHREXDB_PATH_SANITIZE) env -u ETHREX_STORAGE_BACKEND ETHREXDB_CODE_SLAB=1 ETHREXDB_LIDX=1 cargo test --locked --manifest-path "$(MANIFEST)" -p ethrex-soundness-backend-equiv --test guest_stateless_and_consensus_math -- --test-threads=1 | tee "$$log"; \
+	grep -Fq "test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;" "$$log" || { echo "ERROR: guest_stateless_and_consensus_math did not run all 5 expected tests!" >&2; exit 1; }; \
+	for t in \
+		p0c6_consensus_arithmetic_exhaustive_boundary_and_fuzz_oracle \
+		p0c6_full_stack_prague_and_osaka_ethrex_guest_revm_parity_and_witness_attacks \
+		p0c6_amsterdam_bal_four_way_parity_and_negative_tampering \
+		blob_base_fee_past_256_bits_is_one_rule_for_the_node_and_both_guests \
+		system_calls_read_the_environment_of_their_block_in_the_node_and_both_guests; do \
+		grep -Fxq "test $$t ... ok" "$$log" || { echo "ERROR: required guest_stateless_and_consensus_math test did not pass: $$t" >&2; exit 1; }; \
 	done; \
 	env -u SKIP_START_SNAP_SYNC -u SNAP_LIMIT -u SECONDS_PER_BLOCK -u EXECUTE_BATCH_SIZE cargo test --locked --manifest-path "$(MANIFEST)" -p ethrex-soundness-backend-equiv --test control_plane_fault_injection -- --test-threads=1 | tee "$$log"; \
 	grep -Fq "test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;" "$$log" || { echo "ERROR: control_plane_fault_injection did not run all 3 expected tests!" >&2; exit 1; }; \

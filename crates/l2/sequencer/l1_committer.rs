@@ -1613,6 +1613,21 @@ async fn estimate_blob_gas(
     let blob_gas_used = latest_block.header.blob_gas_used.unwrap_or(0);
     let excess_blob_gas = latest_block.header.excess_blob_gas.unwrap_or(0);
 
+    Ok(blob_gas_price_with_headroom(
+        excess_blob_gas,
+        blob_gas_used,
+        arbitrary_base_blob_gas_price,
+        headroom,
+    )?)
+}
+
+/// The formula of [`estimate_blob_gas`], or an error if a step of it doesn't fit.
+fn blob_gas_price_with_headroom(
+    excess_blob_gas: u64,
+    blob_gas_used: u64,
+    arbitrary_base_blob_gas_price: u64,
+    headroom: u64,
+) -> Result<U256, BlobEstimationError> {
     // Using the formula from the EIP-4844
     // https://eips.ethereum.org/EIPS/eip-4844
     // def get_base_fee_per_blob_gas(header: Header) -> int:
@@ -1639,7 +1654,13 @@ async fn estimate_blob_gas(
     )
     .map_err(BlobEstimationError::FakeExponentialError)?;
 
-    let gas_with_headroom = (blob_gas * (100 + headroom)) / 100;
+    let factor = 100u64
+        .checked_add(headroom)
+        .ok_or(BlobEstimationError::OverflowError)?;
+    let gas_with_headroom = blob_gas
+        .checked_mul(U256::from(factor))
+        .ok_or(BlobEstimationError::OverflowError)?
+        / 100;
 
     let blob_gas = U256::from(arbitrary_base_blob_gas_price)
         .checked_add(gas_with_headroom)
@@ -1767,4 +1788,30 @@ pub async fn find_last_known_state_root(
     let last_state_number = current_last_header.number;
 
     Ok(last_state_number)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The blob base fee fits in 256 bits up to an excess blob gas of 592_398_315, but with a
+    /// headroom of 20% only up to 576_415_384.
+    #[test]
+    fn blob_gas_price_past_256_bits_with_headroom_is_an_overflow_error() {
+        assert!(blob_gas_price_with_headroom(576_415_384, 0, 0, 20).is_ok());
+        for excess_blob_gas in [580_000_000, 576_415_385, 592_398_315] {
+            assert!(matches!(
+                blob_gas_price_with_headroom(excess_blob_gas, 0, 0, 20),
+                Err(BlobEstimationError::OverflowError)
+            ));
+        }
+    }
+
+    #[test]
+    fn blob_gas_headroom_past_64_bits_is_an_overflow_error() {
+        assert!(matches!(
+            blob_gas_price_with_headroom(0, 0, 0, u64::MAX),
+            Err(BlobEstimationError::OverflowError)
+        ));
+    }
 }

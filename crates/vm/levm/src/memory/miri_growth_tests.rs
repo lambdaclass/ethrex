@@ -407,6 +407,7 @@ fn run(entry: &[u8], dispatch: Dispatch) -> (bool, Vec<u8>) {
         gas_limit,
         block_gas_limit: 30_000_000,
         chain_id: U256::from(1),
+        base_blob_fee_per_gas: Some(U256::from(3u64)),
         ..Default::default()
     };
     // Prague: has MCOPY, and is >= Shanghai, so `VM::execute` takes the TCO loop.

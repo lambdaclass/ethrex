@@ -571,7 +571,8 @@ fn find_parent_state_root(
 /// intentionally unanchored here; the parent end is bound by the post-execution
 /// state-root check in `execute_blocks`.
 ///
-/// Call before any sort/dedup, since reordering hides violations.
+/// Call before any dedup, and before any sort where the order is part of the format, since
+/// they hide violations.
 pub fn validate_witness_headers_chain(
     headers: &[BlockHeader],
     crypto: &dyn Crypto,
@@ -694,14 +695,13 @@ impl GuestProgramState {
         value: ExecutionWitness,
         crypto: &dyn Crypto,
     ) -> Result<Self, GuestProgramStateError> {
-        let block_headers: BTreeMap<u64, BlockHeader> = value
-            .block_headers_bytes
-            .into_iter()
-            .map(|bytes| BlockHeader::decode(bytes.as_ref()))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| {
-                GuestProgramStateError::Custom(format!("Failed to decode block headers: {}", e))
-            })?
+        let mut block_headers = decode_witness_headers(&value.block_headers_bytes)?;
+        // An `ExecutionWitness` lists its headers in no set order: the host collects them newest
+        // first. Sorted, two headers of one height are next to each other and break the chain,
+        // where the map below would keep one of them unseen.
+        block_headers.sort_by_key(|header| header.number);
+        validate_witness_headers_chain(&block_headers, crypto)?;
+        let block_headers: BTreeMap<u64, BlockHeader> = block_headers
             .into_iter()
             .map(|header| (header.number, header))
             .collect();
@@ -1952,6 +1952,98 @@ mod block_hash_tests {
             assert_eq!(state.get_block_hash(7, &crypto).unwrap(), expected);
         }
         assert_eq!(crypto.0.load(Ordering::Relaxed), 1);
+    }
+}
+
+#[cfg(test)]
+mod witness_header_tests {
+    use super::*;
+    use ethrex_crypto::NativeCrypto;
+
+    /// Linked headers from number 0 on.
+    fn chain<const N: usize>() -> [BlockHeader; N] {
+        let mut parent_hash = H256::zero();
+        std::array::from_fn(|number| {
+            let header = BlockHeader {
+                number: number as u64,
+                parent_hash,
+                ..Default::default()
+            };
+            parent_hash = header.compute_block_hash(&NativeCrypto);
+            header
+        })
+    }
+
+    /// The state for the block after the headers of [`chain`], from a witness with `headers`.
+    fn state(headers: &[&BlockHeader]) -> Result<GuestProgramState, GuestProgramStateError> {
+        let witness = ExecutionWitness {
+            block_headers_bytes: headers.iter().map(|h| h.encode_to_vec()).collect(),
+            first_block_number: 3,
+            ..Default::default()
+        };
+        GuestProgramState::from_witness(witness, &NativeCrypto)
+    }
+
+    #[test]
+    fn linked_headers_are_accepted_in_any_order() {
+        let [first, second, parent] = &chain::<3>();
+        for headers in [
+            vec![parent],
+            vec![parent, second, first],
+            vec![first, second, parent],
+        ] {
+            let state = state(&headers).expect("a chain");
+            assert_eq!(state.block_headers.len(), headers.len());
+            assert_eq!(state.parent_block_header.number, 2);
+        }
+    }
+
+    /// The map of headers holds one per height, the last. A second one, the same or another,
+    /// is refused wherever it is, and not only when the one kept breaks the chain.
+    #[test]
+    fn second_header_of_a_height_is_refused() {
+        let [first, second, parent] = &chain::<3>();
+        let other = &BlockHeader {
+            extra_data: Bytes::from_static(b"another"),
+            ..second.clone()
+        };
+        for headers in [
+            [first, second, second, parent],
+            [first, other, second, parent],
+            [first, second, other, parent],
+            [other, parent, second, first],
+            [parent, second, first, other],
+        ] {
+            assert!(matches!(
+                state(&headers),
+                Err(GuestProgramStateError::NoncontiguousBlockHeaders)
+            ));
+        }
+        let other_parent = &BlockHeader {
+            state_root: H256::repeat_byte(1),
+            ..parent.clone()
+        };
+        for headers in [[parent, other_parent], [other_parent, parent]] {
+            assert!(matches!(
+                state(&headers),
+                Err(GuestProgramStateError::NoncontiguousBlockHeaders)
+            ));
+        }
+    }
+
+    #[test]
+    fn headers_that_do_not_link_are_refused() {
+        let [first, second, parent] = &chain::<3>();
+        let unlinked = &BlockHeader {
+            extra_data: Bytes::from_static(b"another"),
+            ..second.clone()
+        };
+        for headers in [vec![first, parent], vec![first, unlinked, parent]] {
+            assert!(matches!(
+                state(&headers),
+                Err(GuestProgramStateError::NoncontiguousBlockHeaders)
+            ));
+        }
     }
 }
 
