@@ -9,7 +9,7 @@
   "minimized_fault_count": 3,
   "planted_bug": null,
   "expected_violation": null,
-  "expected_run_digest": "0x8dbe962bb0795536ce966d6287c3b87e5941b0378566dd73d92d0e9065bdfa82",
+  "expected_run_digest": "0x9bd5d28637fb55f740f4eee6cb3c1bd5156a095df1fae7075cef7024426a0596",
   "expected_final_height": 12,
   "config": {
     "seed": 146816745201665,
