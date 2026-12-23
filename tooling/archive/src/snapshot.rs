@@ -51,11 +51,21 @@ impl SingleDbSnapshot {
         options: ReadOptions,
         read: impl FnOnce(&mut DBRawIterator<'_>) -> Result<R, StoreError>,
     ) -> Result<R, StoreError> {
-        let handle = column_family(self.db(), cf)?;
-        let mut iterator = self.snapshot.raw_iterator_cf_opt(handle, options);
+        let mut iterator = self.raw_iterator(cf, options)?;
         let result = read(&mut iterator)?;
         iterator.status().map_err(rocksdb_error)?;
         Ok(result)
+    }
+
+    /// A raw iterator over column family `cf`. Whoever finds it no longer valid has to check its
+    /// status.
+    fn raw_iterator(
+        &self,
+        cf: &str,
+        options: ReadOptions,
+    ) -> Result<DBRawIterator<'_>, StoreError> {
+        let handle = column_family(self.db(), cf)?;
+        Ok(self.snapshot.raw_iterator_cf_opt(handle, options))
     }
 }
 
@@ -197,9 +207,28 @@ impl ArchiveSnapshot {
         self.tip.with_iterator(cf, options, read)
     }
 
-    /// Visits every DB snapshot whose block range can contain changes in `(after_block,
+    /// Every DB snapshot whose block range can contain changes in `(after_block,
     /// disk_edge_block]`, in **strict ascending chronological order** (oldest relevant immutable
-    /// segment first, writable tip last). Stops early if `visit` returns `Ok(false)`.
+    /// segment first, writable tip last).
+    fn dbs_after(
+        &self,
+        after_block: BlockNumber,
+        disk_edge_block: BlockNumber,
+    ) -> impl Iterator<Item = &SingleDbSnapshot> {
+        let segments = self
+            .segments
+            .iter()
+            .filter(move |seg| seg.end_block > after_block && seg.start_block <= disk_edge_block)
+            .map(|seg| seg.snapshot.as_ref());
+        let tip = self
+            .tip_lowest
+            .is_none_or(|low| low <= disk_edge_block)
+            .then_some(self.tip.as_ref());
+        segments.chain(tip)
+    }
+
+    /// Visits the DB snapshots [`Self::dbs_after`] gives. Stops early if `visit` returns
+    /// `Ok(false)`.
     pub(crate) fn for_each_db_after<F>(
         &self,
         after_block: BlockNumber,
@@ -209,21 +238,26 @@ impl ArchiveSnapshot {
     where
         F: FnMut(&SingleDbSnapshot) -> Result<bool, StoreError>,
     {
-        for seg in self.segments.iter() {
-            if seg.end_block <= after_block {
-                continue;
-            }
-            if seg.start_block > disk_edge_block {
+        for db in self.dbs_after(after_block, disk_edge_block) {
+            if !visit(db)? {
                 break;
             }
-            if !visit(&seg.snapshot)? {
-                return Ok(());
-            }
-        }
-        if self.tip_lowest.is_none_or(|low| low <= disk_edge_block) {
-            let _ = visit(&self.tip)?;
         }
         Ok(())
+    }
+
+    /// Raw iterators over column family `cf` of the DB snapshots [`Self::dbs_after`] gives, in
+    /// that order. Whoever finds one no longer valid has to check its status.
+    pub(crate) fn iterators_after(
+        &self,
+        after_block: BlockNumber,
+        disk_edge_block: BlockNumber,
+        cf: &str,
+        options: impl Fn() -> ReadOptions,
+    ) -> Result<Vec<DBRawIterator<'_>>, StoreError> {
+        self.dbs_after(after_block, disk_edge_block)
+            .map(|db| db.raw_iterator(cf, options()))
+            .collect()
     }
 
     /// Visits every DB snapshot (all immutable segments in ascending order, then writable tip).

@@ -8,6 +8,7 @@ use std::{collections::BTreeMap, path::Path, sync::Arc};
 use bytes::Bytes;
 use ethrex_archive::{
     ArchiveMode, RocksDbArchiveStore,
+    era_parallel::{bootstrap_era_from_checkpoint, export_checkpoint_with_archive},
     native_merkle::{
         MERKLE_BLOCK_ROOT, MERKLE_CHECKPOINTS, MERKLE_DIRTY_PREFIXES, MERKLE_STATE_HISTORY,
         state_shard_key,
@@ -5096,6 +5097,22 @@ async fn v6_sparse_export_bootstrap_and_snapshot_sync_end_to_end() {
         "expected clean full-trie verify across restored snapshot + live catch-up 0..=12, got {:?}",
         vreport.failures
     );
+
+    // A checkpoint of any block, whichever segment it is in, holds that block's state: installing
+    // it builds the tries again and compares their root with the header's.
+    for header in &headers[1..] {
+        let number = header.number;
+        let out = tempfile::TempDir::new().unwrap();
+        let checkpoint = out.path().join("checkpoint");
+        export_checkpoint_with_archive(&rstore, Some(&rarchive), number, &checkpoint)
+            .unwrap_or_else(|error| panic!("export block {number}: {error}"));
+        let mut era = Store::new(out.path().join("era"), EngineType::RocksDB).unwrap();
+        era.set_chain_config(&genesis.config).await.unwrap();
+        bootstrap_era_from_checkpoint(&era, &checkpoint, header)
+            .await
+            .unwrap_or_else(|error| panic!("install block {number}: {error}"));
+        era.shutdown().await.unwrap();
+    }
     rstore.shutdown().await.unwrap();
 }
 

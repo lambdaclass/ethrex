@@ -549,49 +549,39 @@ fn export_flat_shard(
             ),
             Some(reader) => {
                 let (start, end) = flat_history_shard(reader.schema, nibble);
-                reader.archive.with_iterator(
-                    history_cf_name(HistoryCf::AccountFlat),
-                    history_scan_options(&start, end.as_deref()),
-                    |accounts| {
-                        reader.archive.with_iterator(
-                            history_cf_name(HistoryCf::StorageFlat),
-                            history_scan_options(&start, end.as_deref()),
-                            |slots| {
-                                write_flat_state(
-                                    store,
-                                    header,
-                                    FlatAtBlock::with_live_iter(
-                                        acct_live,
-                                        ACCOUNT_FLATKEYVALUE,
-                                        ACCOUNT_LEAF_KEY_LEN,
-                                        Some(FlatHistory {
-                                            iterator: accounts,
-                                            start: start.as_slice(),
-                                            cf: HistoryCf::AccountFlat,
-                                            schema: reader.schema,
-                                            target: header.number,
-                                        }),
-                                        disk_edge,
-                                    ),
-                                    FlatAtBlock::with_live_iter(
-                                        slot_live,
-                                        STORAGE_FLATKEYVALUE,
-                                        STORAGE_LEAF_KEY_LEN,
-                                        Some(FlatHistory {
-                                            iterator: slots,
-                                            start: start.as_slice(),
-                                            cf: HistoryCf::StorageFlat,
-                                            schema: reader.schema,
-                                            target: header.number,
-                                        }),
-                                        disk_edge,
-                                    ),
-                                    files,
-                                    stop,
-                                )
-                            },
-                        )
-                    },
+                let history = |cf| {
+                    Ok::<_, StoreError>(FlatHistory {
+                        iterators: reader.archive.iterators_after(
+                            header.number,
+                            disk_edge,
+                            history_cf_name(cf),
+                            || history_scan_options(&start, end.as_deref()),
+                        )?,
+                        start: start.as_slice(),
+                        cf,
+                        schema: reader.schema,
+                        target: header.number,
+                    })
+                };
+                write_flat_state(
+                    store,
+                    header,
+                    FlatAtBlock::with_live_iter(
+                        acct_live,
+                        ACCOUNT_FLATKEYVALUE,
+                        ACCOUNT_LEAF_KEY_LEN,
+                        Some(history(HistoryCf::AccountFlat)?),
+                        disk_edge,
+                    ),
+                    FlatAtBlock::with_live_iter(
+                        slot_live,
+                        STORAGE_FLATKEYVALUE,
+                        STORAGE_LEAF_KEY_LEN,
+                        Some(history(HistoryCf::StorageFlat)?),
+                        disk_edge,
+                    ),
+                    files,
+                    stop,
                 )
             }
         }
@@ -729,8 +719,8 @@ fn flat_declined(
 fn write_flat_state(
     store: &Store,
     header: &BlockHeader,
-    mut accounts: FlatAtBlock<'_, '_, '_>,
-    mut slots: FlatAtBlock<'_, '_, '_>,
+    mut accounts: FlatAtBlock<'_, '_>,
+    mut slots: FlatAtBlock<'_, '_>,
     writer: &mut StateFiles,
     stop: &AtomicBool,
 ) -> Result<BTreeSet<H256>, StoreError> {
@@ -807,9 +797,7 @@ fn write_flat_state(
 }
 
 /// The next slot `slots` gives: hashed address, hashed slot and value.
-fn read_slot(
-    slots: &mut FlatAtBlock<'_, '_, '_>,
-) -> Result<Option<(H256, H256, Vec<u8>)>, StoreError> {
+fn read_slot(slots: &mut FlatAtBlock<'_, '_>) -> Result<Option<(H256, H256, Vec<u8>)>, StoreError> {
     let Some((key, value)) = slots.next_entry()? else {
         return Ok(None);
     };
@@ -942,12 +930,12 @@ impl HistoryGroup {
     }
 }
 
-/// A flat history column family read for a target block: its iterator, bounded to the range
-/// read, the key that range starts at, which column family it is and how its keys are laid
-/// out.
-struct FlatHistory<'history, 'db> {
-    iterator: &'history mut DBRawIterator<'db>,
-    start: &'history [u8],
+/// A flat history column family read for a target block: its iterators, one for each database of
+/// the archive that may hold a change after the block, the oldest first, all bounded to the range
+/// read; the key that range starts at, which column family it is and how its keys are laid out.
+struct FlatHistory<'range, 'db> {
+    iterators: Vec<DBRawIterator<'db>>,
+    start: &'range [u8],
     cf: HistoryCf,
     schema: HistorySchema,
     target: BlockNumber,
@@ -964,63 +952,78 @@ type FlatEntry = (Vec<u8>, Vec<u8>);
 /// [`crate::lookup::HistoryReader`] reads one key. Every key of the table and every on-disk
 /// key of its history is `key_len` bytes long, and both layouts of history keys order their
 /// on-disk keys as the table does (see `crate::keys`), so both sources come in one order.
-struct FlatAtBlock<'live, 'history, 'db> {
+struct FlatAtBlock<'live, 'db> {
     table: &'static str,
     key_len: usize,
     live: std::iter::Fuse<Box<dyn Iterator<Item = PrefixResult> + 'live>>,
-    history: Option<&'history mut DBRawIterator<'db>>,
-    /// The history's column family and layout, when a history is given.
-    layout: Option<(HistoryCf, HistorySchema)>,
+    /// The databases of the history, the oldest first; none when no history is given.
+    history: Vec<HistorySource<'db>>,
     target: BlockNumber,
     disk_edge: BlockNumber,
     next_live: Option<LiveEntry>,
     next_history: Option<HistoryGroup>,
     /// The last key taken from either source, to check each comes after it.
     last: Option<Vec<u8>>,
+}
+
+/// One database of a flat history, scanned in key order.
+struct HistorySource<'db> {
+    iterator: DBRawIterator<'db>,
+    cf: HistoryCf,
+    schema: HistorySchema,
+    /// The entries of its next key, once read.
+    next: Option<HistoryGroup>,
     /// The identity buffer of the last history group taken, reused by the next one.
     spare_identity: Vec<u8>,
     /// Where a history scan seeks to skip the rest of one key's entries.
     seek_key: Vec<u8>,
 }
 
-impl<'live, 'history, 'db> FlatAtBlock<'live, 'history, 'db> {
+impl<'live, 'db> FlatAtBlock<'live, 'db> {
     fn with_live_iter(
         live: Box<dyn Iterator<Item = PrefixResult> + 'live>,
         table: &'static str,
         key_len: usize,
-        history: Option<FlatHistory<'history, 'db>>,
+        history: Option<FlatHistory<'_, 'db>>,
         disk_edge: BlockNumber,
     ) -> Self {
-        let (history, layout, target) = match history {
+        let (history, target) = match history {
             Some(FlatHistory {
-                iterator,
+                iterators,
                 start,
                 cf,
                 schema,
                 target,
             }) => {
-                if start.is_empty() {
-                    iterator.seek_to_first();
-                } else {
-                    iterator.seek(start);
-                }
-                (Some(iterator), Some((cf, schema)), target)
+                let source = |mut iterator: DBRawIterator<'db>| {
+                    if start.is_empty() {
+                        iterator.seek_to_first();
+                    } else {
+                        iterator.seek(start);
+                    }
+                    HistorySource {
+                        iterator,
+                        cf,
+                        schema,
+                        next: None,
+                        spare_identity: Vec::new(),
+                        seek_key: Vec::new(),
+                    }
+                };
+                (iterators.into_iter().map(source).collect(), target)
             }
-            None => (None, None, disk_edge),
+            None => (Vec::new(), disk_edge),
         };
         Self {
             table,
             key_len,
             live: live.fuse(),
             history,
-            layout,
             target,
             disk_edge,
             next_live: None,
             next_history: None,
             last: None,
-            spare_identity: Vec::new(),
-            seek_key: Vec::new(),
         }
     }
 
@@ -1032,7 +1035,7 @@ impl<'live, 'history, 'db> FlatAtBlock<'live, 'history, 'db> {
         live: &'live dyn StorageReadView,
         table: &'static str,
         key_len: usize,
-        history: Option<FlatHistory<'history, 'db>>,
+        history: Option<FlatHistory<'_, 'db>>,
         disk_edge: BlockNumber,
         nibble: u8,
     ) -> Result<Self, StoreError> {
@@ -1088,7 +1091,9 @@ impl<'live, 'history, 'db> FlatAtBlock<'live, 'history, 'db> {
             let at_target = match group {
                 Some(group) => {
                     // Its identity's buffer holds the next group's.
-                    self.spare_identity = group.identity;
+                    if let Some(source) = self.history.first_mut() {
+                        source.spare_identity = group.identity;
+                    }
                     group.at_target
                 }
                 None => None,
@@ -1105,14 +1110,54 @@ impl<'live, 'history, 'db> FlatAtBlock<'live, 'history, 'db> {
         }
     }
 
-    /// The entries of the history's next key. Once one entry decides what the key held at the
-    /// target block, the rest cannot change it: past [`HISTORY_TAIL_STEPS`] of them, the scan
-    /// seeks over all the others, which a key written in every block has many of.
+    /// The next key of the history, over all its databases, and what it held at the target block:
+    /// the first change after the block says, which is in the oldest database that has one.
     fn read_history_group(&mut self) -> Result<Option<HistoryGroup>, StoreError> {
-        let (target, disk_edge, key_len) = (self.target, self.disk_edge, self.key_len);
-        let (Some(history), Some((cf, schema))) = (self.history.as_deref_mut(), self.layout) else {
+        // The usual archive, not made of segments.
+        if let [source] = self.history.as_mut_slice() {
+            return source.read_group(self.table, self.key_len, self.target, self.disk_edge);
+        }
+        let mut key: Option<Vec<u8>> = None;
+        for source in &mut self.history {
+            if source.next.is_none() {
+                source.next =
+                    source.read_group(self.table, self.key_len, self.target, self.disk_edge)?;
+            }
+            if let Some(next) = &source.next
+                && key.as_ref().is_none_or(|key| next.key < *key)
+            {
+                key = Some(next.key.clone());
+            }
+        }
+        let Some(key) = key else {
             return Ok(None);
         };
+        let mut merged: Option<HistoryGroup> = None;
+        for source in &mut self.history {
+            let Some(group) = source.next.take_if(|next| next.key == key) else {
+                continue;
+            };
+            if merged.as_ref().is_none_or(|merged| !merged.decided) {
+                merged = Some(group);
+            }
+        }
+        Ok(merged)
+    }
+}
+
+impl HistorySource<'_> {
+    /// The entries of the next key. Once one entry decides what the key held at the target
+    /// block, the rest cannot change it: past [`HISTORY_TAIL_STEPS`] of them, the scan seeks over
+    /// all the others, which a key written in every block has many of.
+    fn read_group(
+        &mut self,
+        table: &str,
+        key_len: usize,
+        target: BlockNumber,
+        disk_edge: BlockNumber,
+    ) -> Result<Option<HistoryGroup>, StoreError> {
+        let (cf, schema) = (self.cf, self.schema);
+        let history = &mut self.iterator;
         let mut group: Option<HistoryGroup> = None;
         // Entries of the group stepped over since the one that decided it.
         let mut tail = 0usize;
@@ -1123,14 +1168,12 @@ impl<'live, 'history, 'db> FlatAtBlock<'live, 'history, 'db> {
             }
             let (Some(key), Some(value)) = (history.key(), history.value()) else {
                 return Err(StoreError::Custom(format!(
-                    "the archive history of {} has an entry it cannot read",
-                    self.table
+                    "the archive history of {table} has an entry it cannot read"
                 )));
             };
             let malformed = || {
                 StoreError::Custom(format!(
-                    "the archive history of {} holds a malformed key",
-                    self.table
+                    "the archive history of {table} holds a malformed key"
                 ))
             };
             let Some((identity, block)) = schema.split_key(cf, key) else {
@@ -1156,7 +1199,7 @@ impl<'live, 'history, 'db> FlatAtBlock<'live, 'history, 'db> {
                         return Err(malformed());
                     };
                     if on_disk_key.len() != key_len {
-                        return Err(malformed_flat_key(self.table, &on_disk_key));
+                        return Err(malformed_flat_key(table, &on_disk_key));
                     }
                     let mut identity_buffer = std::mem::take(&mut self.spare_identity);
                     identity_buffer.clear();
