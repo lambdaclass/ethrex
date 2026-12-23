@@ -75,7 +75,28 @@ pub const BUILDER_EXIT_CONTRACT_ADDRESS: SystemContract = SystemContract {
     active_since_fork: Amsterdam,
 };
 
-pub const SYSTEM_CONTRACTS: [SystemContract; 7] = [
+// EIP-8483 post-quantum registration request predeploys, at the addresses at
+// which the EIP-7997 factory deploys their initialization code with the salts
+// the EIP sets (20016546 for validators, 11116990 for builders).
+pub const VALIDATOR_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS: SystemContract = SystemContract {
+    address: H160([
+        0x88, 0x74, 0xC9, 0x3C, 0x00, 0x29, 0x41, 0x37, 0xFC, 0x7F, 0x76, 0x08, 0x90, 0x58, 0xD1,
+        0xCD, 0xF4, 0x0A, 0x84, 0x83,
+    ]),
+    name: "VALIDATOR_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS",
+    active_since_fork: Hegota,
+};
+
+pub const BUILDER_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS: SystemContract = SystemContract {
+    address: H160([
+        0xB0, 0x2E, 0x5E, 0x35, 0x2E, 0x1A, 0xBB, 0xD1, 0x4E, 0xBB, 0x69, 0x68, 0x11, 0x0C, 0xAC,
+        0x90, 0x27, 0x0B, 0x84, 0x83,
+    ]),
+    name: "BUILDER_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS",
+    active_since_fork: Hegota,
+};
+
+pub const SYSTEM_CONTRACTS: [SystemContract; 9] = [
     BEACON_ROOTS_ADDRESS,
     HISTORY_STORAGE_ADDRESS,
     DEPOSIT_CONTRACT_ADDRESS,
@@ -83,6 +104,8 @@ pub const SYSTEM_CONTRACTS: [SystemContract; 7] = [
     CONSOLIDATION_REQUEST_PREDEPLOY_ADDRESS,
     BUILDER_DEPOSIT_CONTRACT_ADDRESS,
     BUILDER_EXIT_CONTRACT_ADDRESS,
+    VALIDATOR_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS,
+    BUILDER_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS,
 ];
 
 pub fn system_contracts_for_fork(fork: Fork) -> impl Iterator<Item = SystemContract> {
@@ -103,6 +126,24 @@ pub const AMSTERDAM_REQUEST_PREDEPLOYS: [SystemContract; 2] = [
     BUILDER_DEPOSIT_CONTRACT_ADDRESS,
     BUILDER_EXIT_CONTRACT_ADDRESS,
 ];
+
+// EIP-8483 request predeploys, active from Hegota, under the same rule: empty
+// code at either address on a Hegota+ block invalidates the block.
+pub const HEGOTA_REQUEST_PREDEPLOYS: [SystemContract; 2] = [
+    VALIDATOR_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS,
+    BUILDER_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS,
+];
+
+/// EIP-8483's standalone leanXMSS verifier, which both registration predeploys
+/// `STATICCALL` to check a registration's proof of possession. It is the
+/// EIP-7997 factory's address for the verifier's initialization code with salt
+/// 5845599. The execution layer makes no system call to it, so it is not a
+/// system contract: missing code there does not invalidate a block, it makes
+/// every registration revert.
+pub const LEANXMSS_VERIFIER_ADDRESS: H160 = H160([
+    0x04, 0x35, 0xCD, 0xB9, 0xD0, 0x78, 0xC1, 0x0D, 0xD7, 0xBF, 0x49, 0x83, 0x8F, 0x91, 0x6C, 0x1A,
+    0x26, 0x0C, 0x84, 0x83,
+]);
 
 /// The EIP-8141 expiry verifier. No fork activates EIP-8141, so no block installs it and
 /// it is not in `SYSTEM_CONTRACTS`.
@@ -138,5 +179,44 @@ mod tests {
         assert!(names(Shanghai).is_empty());
         assert_eq!(names(Cancun), vec!["BEACON_ROOTS_ADDRESS"]);
         assert!(names(Prague).contains(&"BEACON_ROOTS_ADDRESS"));
+    }
+
+    #[test]
+    fn hegota_adds_the_pq_registration_predeploys_to_the_system_contracts() {
+        let address = |hex: &str| hex.parse::<H160>().expect("an address");
+        assert_eq!(system_contracts_for_fork(Fork::Amsterdam).count(), 7);
+        let hegota: Vec<SystemContract> = system_contracts_for_fork(Fork::Hegota).collect();
+        assert_eq!(hegota.len(), 9);
+        assert!(hegota.iter().any(|contract| {
+            contract.name == "VALIDATOR_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS"
+                && contract.address == address("8874C93c00294137fc7f76089058d1cdf40A8483")
+        }));
+        assert!(hegota.iter().any(|contract| {
+            contract.name == "BUILDER_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS"
+                && contract.address == address("B02e5E352e1aBbD14eBB6968110CAc90270b8483")
+        }));
+    }
+
+    /// The leanXMSS verifier is neither a system contract nor a request predeploy:
+    /// no system call reaches it, so its code is not checked at block level.
+    #[test]
+    fn the_leanxmss_verifier_is_not_a_system_contract() {
+        assert_eq!(
+            LEANXMSS_VERIFIER_ADDRESS,
+            "0435CdB9d078c10dD7bf49838f916C1A260c8483"
+                .parse::<H160>()
+                .expect("an address")
+        );
+        for fork in [Fork::Hegota, Fork::LStar] {
+            assert!(
+                system_contracts_for_fork(fork)
+                    .all(|contract| contract.address != LEANXMSS_VERIFIER_ADDRESS)
+            );
+        }
+        assert!(
+            HEGOTA_REQUEST_PREDEPLOYS
+                .iter()
+                .all(|contract| contract.address != LEANXMSS_VERIFIER_ADDRESS)
+        );
     }
 }

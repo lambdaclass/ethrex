@@ -14,8 +14,8 @@ use std::{
 use ethrex_common::{
     Address, Bloom, Bytes, H256, U256,
     constants::{
-        BAL_ITEM_COST, DEFAULT_OMMERS_HASH, DEFAULT_REQUESTS_HASH, GAS_PER_BLOB,
-        MAX_RLP_BLOCK_SIZE, TX_MAX_GAS_LIMIT_AMSTERDAM,
+        DEFAULT_OMMERS_HASH, DEFAULT_REQUESTS_HASH, GAS_PER_BLOB, MAX_RLP_BLOCK_SIZE,
+        TX_MAX_GAS_LIMIT_AMSTERDAM,
     },
     types::{
         AccountUpdate, BlobsBundle, Block, BlockBody, BlockHash, BlockHeader, BlockNumber,
@@ -30,7 +30,7 @@ use ethrex_common::{
 };
 
 use ethrex_common::seeded_hash::SeededHashMap;
-use ethrex_common::validate_block_access_list_size;
+use ethrex_common::{max_bal_items, validate_block_access_list_size};
 use ethrex_crypto::NativeCrypto;
 use ethrex_crypto::keccak::Keccak256;
 use ethrex_vm::{Evm, EvmError, check_2d_gas_allowance, compute_burned_fees};
@@ -972,16 +972,17 @@ impl PayloadBuildContext {
         }
     }
 
-    /// Whether the block access list recorded so far has more items than EIP-7928 allows in
-    /// the block. `finalize_payload` fails on one that does.
+    /// Whether the block access list recorded so far has more items than [`max_bal_items`]
+    /// allows in the block. `finalize_payload` fails on one that does.
     pub fn exceeds_block_access_list_limit(&self) -> bool {
         self.exceeds_block_access_list_limit_with(0)
     }
 
     /// Same as [`Self::exceeds_block_access_list_limit`], once the list has `items` more.
     pub fn exceeds_block_access_list_limit_with(&self, items: u64) -> bool {
-        let max_items = self.payload.header.gas_limit / BAL_ITEM_COST;
-        self.is_amsterdam && self.block_access_list_items().saturating_add(items) > max_items
+        self.is_amsterdam
+            && self.block_access_list_items().saturating_add(items)
+                > max_bal_items(&self.payload.header, &self.chain_config())
     }
 
     /// The items of the block access list recorded so far, none before Amsterdam.
@@ -2828,7 +2829,7 @@ impl Blockchain {
             context.set_post_transaction_bal_index();
         }
         // A failing request-producing system contract — reverting, or absent
-        // where the fork requires it (EIP-7002/7251/8282) — invalidates the
+        // where the fork requires it (EIP-7002/7251/8282/8483) — invalidates the
         // block. The t8n still emits a full result, with the empty requests
         // set matching EELS, and reports the failure as a block exception.
         let mut block_exception = None;
@@ -3759,7 +3760,7 @@ impl Blockchain {
             ));
         }
 
-        // EIP-7928 allows one access list item per 2000 gas of the gas limit. An executed
+        // The access list may hold at most `max_bal_items` items (EIP-7928). An executed
         // transaction cannot be taken back on L1, so a list past that fails the build, and the
         // payload keeps its previous candidate, at first the block without transactions.
         if let Some(bal) = &context.block_access_list {
@@ -4127,6 +4128,22 @@ mod burned_fees_payload_tests {
     use ethrex_vm::compute_burned_fees;
     use std::path::Path;
 
+    /// LStar comes after Hegota, whose blocks call the EIP-8483 registration
+    /// predeploys: give them code, which the execution-api genesis lacks.
+    pub(super) fn allocate_hegota_request_predeploys(genesis: &mut Genesis) {
+        for predeploy in ethrex_vm::system_contracts::HEGOTA_REQUEST_PREDEPLOYS {
+            genesis.alloc.insert(
+                predeploy.address,
+                ethrex_common::types::GenesisAccount {
+                    code: Bytes::from_static(&[0x00]),
+                    storage: Default::default(),
+                    balance: Default::default(),
+                    nonce: 1,
+                },
+            );
+        }
+    }
+
     /// Load the execution-api genesis (has all Prague system contracts deployed) and
     /// override the chain config to add Amsterdam / LStar activation timestamps.
     fn load_genesis_with_forks(amsterdam: bool, lstar: bool) -> Genesis {
@@ -4141,6 +4158,9 @@ mod burned_fees_payload_tests {
         // Amsterdam/LStar require slot_number in the genesis header; set it here.
         if amsterdam || lstar {
             genesis.slot_number = Some(0);
+        }
+        if lstar {
+            allocate_hegota_request_predeploys(&mut genesis);
         }
         genesis
     }
@@ -4511,6 +4531,9 @@ mod payload_lifecycle_tests {
         genesis.config.lstar_time = lstar.then_some(0);
         if amsterdam || lstar {
             genesis.slot_number = Some(0);
+        }
+        if lstar {
+            super::burned_fees_payload_tests::allocate_hegota_request_predeploys(&mut genesis);
         }
         genesis
     }
@@ -5129,6 +5152,44 @@ mod payload_lifecycle_tests {
         validate_block_access_list_size(&built.payload.header, &store.get_chain_config(), bal)
             .expect_err("past the limit");
         assert!(exception.is_none());
+    }
+
+    /// At 60,000 gas the access list of an Amsterdam block may have 30 items. EIP-8483 allows
+    /// 12,000 more from Hegota on, so also on LStar.
+    #[tokio::test]
+    async fn the_access_list_limit_has_the_system_items_from_hegota_on() {
+        for (hegota_time, lstar, max_items) in [
+            (None, false, 30),
+            (Some(13), false, 30),
+            (Some(12), false, 12_030),
+            (None, true, 12_030),
+        ] {
+            let mut genesis = load_execution_api_genesis(true, lstar);
+            genesis.config.hegota_time = hegota_time;
+            let (_, store, parent) = setup_blockchain(genesis, &[]).await;
+            let mut template = make_template(&store, parent.hash(), 12, Some(1), Some(vec![]));
+            template.header.gas_limit = 60_000;
+            let mut context =
+                PayloadBuildContext::new(template, &store, &BlockchainType::L1).expect("context");
+            let case = format!("Hegota at {hegota_time:?}, LStar: {lstar}");
+            assert!(
+                !context.exceeds_block_access_list_limit_with(max_items),
+                "{case}"
+            );
+            assert!(
+                context.exceeds_block_access_list_limit_with(max_items + 1),
+                "{case}"
+            );
+
+            // The same limit holds for the items the list has.
+            let mut touch = |items: std::ops::RangeInclusive<u64>| {
+                let recorder = context.vm.db.bal_recorder_mut().expect("recorder");
+                recorder.extend_touched_addresses(items.map(Address::from_low_u64_be));
+                context.exceeds_block_access_list_limit()
+            };
+            assert!(!touch(1..=max_items), "{case}");
+            assert!(touch(max_items + 1..=max_items + 1), "{case}");
+        }
     }
 
     fn add_pool_tx(blockchain: &Blockchain, tx: Transaction, sender: Address) {

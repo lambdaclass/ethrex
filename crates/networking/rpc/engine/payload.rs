@@ -3622,6 +3622,21 @@ mod tests {
         }
     }
 
+    /// EIP-8483's request types come after those of EIP-8282, and only when they have
+    /// requests.
+    #[test]
+    fn execution_requests_take_the_pq_registration_types() {
+        let requests = |entries: &[&[u8]]| -> Vec<EncodedRequests> {
+            let entries = entries.iter().map(|entry| entry.to_vec().into());
+            entries.map(EncodedRequests).collect()
+        };
+        let accepted = requests(&[&[0x04, 1], &[0x05, 1], &[0x06, 1]]);
+        assert!(validate_execution_requests(&accepted).is_ok());
+        for rejected in [&[&[0x06, 1][..], &[0x05, 1]][..], &[&[0x05]]] {
+            assert!(validate_execution_requests(&requests(rejected)).is_err());
+        }
+    }
+
     #[test]
     fn new_payload_with_witness_v4_parses_like_v4() {
         let params = Some(vec![

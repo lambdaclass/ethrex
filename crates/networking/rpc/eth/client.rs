@@ -465,6 +465,52 @@ mod tests {
         (context, forkchoice_head)
     }
 
+    /// On a Hegota chain `eth_config` lists exactly the seven system contracts of Amsterdam
+    /// and EIP-8483's two registration predeploys: not the leanXMSS verifier they call, and
+    /// not the EIP-8141 expiry verifier. The precompiles are those of Amsterdam.
+    #[tokio::test]
+    async fn eth_config_lists_the_hegota_system_contracts() {
+        let eth_config = async |hegota_time| {
+            let mut genesis: ethrex_common::types::Genesis =
+                serde_json::from_str(include_str!("../../../../fixtures/genesis/l1-hegota.json"))
+                    .expect("parse the Hegota genesis");
+            assert_eq!(genesis.config.hegota_time, Some(0));
+            genesis.config.hegota_time = hegota_time;
+            let mut storage = ethrex_storage::Store::new("", ethrex_storage::EngineType::InMemory)
+                .expect("in-memory store");
+            storage
+                .add_initial_state(genesis)
+                .await
+                .expect("add the genesis state");
+            let context = context_without_p2p(storage);
+            Config.handle((*context).clone()).await.expect("eth_config")["current"].take()
+        };
+        let mut expected = serde_json::json!({
+            "BEACON_ROOTS_ADDRESS": "0x000f3df6d732807ef1319fb7b8bb8522d0beac02",
+            "BUILDER_DEPOSIT_CONTRACT_ADDRESS": "0x0000bff46984e3725691fa540a8c7589300d8282",
+            "BUILDER_EXIT_CONTRACT_ADDRESS": "0x000064d678505ad48f8ccb093bc65613800e8282",
+            "CONSOLIDATION_REQUEST_PREDEPLOY_ADDRESS":
+                "0x0000bbddc7ce488642fb579f8b00f3a590007251",
+            "DEPOSIT_CONTRACT_ADDRESS": "0x00000000219ab540356cbb839cbe05303d7705fa",
+            "HISTORY_STORAGE_ADDRESS": "0x0000f90827f1c53a10cb7a02335b175320002935",
+            "WITHDRAWAL_REQUEST_PREDEPLOY_ADDRESS": "0x00000961ef480eb55e80d19ad83579a64c007002"
+        });
+        let amsterdam = eth_config(None).await;
+        assert_eq!(amsterdam["systemContracts"], expected);
+
+        let hegota = eth_config(Some(0)).await;
+        expected["VALIDATOR_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS"] =
+            "0x8874c93c00294137fc7f76089058d1cdf40a8483".into();
+        expected["BUILDER_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS"] =
+            "0xb02e5e352e1abbd14ebb6968110cac90270b8483".into();
+        assert_eq!(
+            expected.as_object().map(|contracts| contracts.len()),
+            Some(9)
+        );
+        assert_eq!(hegota["systemContracts"], expected);
+        assert_eq!(hegota["precompiles"], amsterdam["precompiles"]);
+    }
+
     /// The snap-sync pivot reads the forkchoice head under a lock; `eth_syncing` must
     /// answer while it is held instead of failing to read the head.
     #[tokio::test]

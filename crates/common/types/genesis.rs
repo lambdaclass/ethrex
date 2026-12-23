@@ -1745,6 +1745,8 @@ mod tests {
             let cfg: ChainConfig = serde_json::from_str(&json)
                 .unwrap_or_else(|e| panic!("alias {key} must deserialize: {e}"));
             assert_eq!(cfg.hegota_time, Some(1_700_000_000), "alias {key}");
+            assert_eq!(cfg.fork(1_700_000_000), Fork::Hegota, "alias {key}");
+            assert!(cfg.fork(1_699_999_999) < Fork::Hegota, "alias {key}");
         }
     }
 

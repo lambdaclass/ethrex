@@ -568,15 +568,10 @@ async fn parallel_path_rejects_bal_with_duplicate_pre_block_changes() {
 
 /// As `setup_store`, with Hegota active from genesis.
 async fn setup_hegota_store() -> Store {
-    let file = File::open(workspace_root().join("fixtures/genesis/l1-bal.json"))
-        .expect("open l1-bal genesis");
-    let mut raw: serde_json::Value =
-        serde_json::from_reader(BufReader::new(file)).expect("parse l1-bal genesis");
-    raw.get_mut("config")
-        .and_then(|c| c.as_object_mut())
-        .expect("genesis must have a config")
-        .insert("hegotaTime".to_string(), serde_json::json!(0));
-    let genesis: Genesis = serde_json::from_value(raw).expect("re-parse patched genesis");
+    let file = File::open(workspace_root().join("fixtures/genesis/l1-hegota.json"))
+        .expect("open l1-hegota genesis");
+    let genesis: Genesis =
+        serde_json::from_reader(BufReader::new(file)).expect("parse l1-hegota genesis");
     let mut store = Store::new("store.db", EngineType::InMemory).expect("build in-memory store");
     store
         .add_initial_state(genesis)

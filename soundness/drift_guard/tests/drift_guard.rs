@@ -45,7 +45,7 @@ use bytes::Bytes;
 use ethrex_blockchain::DEFAULT_GAP_ADMIT_OCCUPANCY_THRESHOLD;
 use ethrex_blockchain::error::{ChainError, ForkChoiceElement, InvalidForkChoice};
 use ethrex_common::constants::{
-    AMSTERDAM_MAX_CODE_SIZE, BAL_ITEM_COST, BLOB_BASE_COST, DEFAULT_OMMERS_HASH,
+    AMSTERDAM_MAX_CODE_SIZE, BAL_ITEM_COST, BAL_SYSTEM_ITEMS, BLOB_BASE_COST, DEFAULT_OMMERS_HASH,
     DEFAULT_REQUESTS_HASH, EMPTY_BLOCK_ACCESS_LIST_HASH, EMPTY_KECCAK_HASH, EMPTY_TRIE_HASH,
     EMPTY_WITHDRAWALS_HASH, GAS_PER_BLOB, MAINNET_DEPOSIT_CONTRACT_ADDRESS, MAX_BLOCK_SIZE,
     MAX_RLP_BLOCK_SIZE, MIN_BASE_FEE_PER_BLOB_GAS, POST_OSAKA_GAS_LIMIT_CAP,
@@ -787,6 +787,7 @@ fn protocol_constants_and_fingerprint_lock() {
     assert_eq!(AMSTERDAM_MAX_CODE_SIZE, 0x10000);
     assert_eq!(TX_MAX_TOTAL_GAS_LIMIT_AMSTERDAM, u64::from(u32::MAX));
     assert_eq!(BAL_ITEM_COST, 2_000);
+    assert_eq!(BAL_SYSTEM_ITEMS, 12_000);
     assert_eq!(GAS_LIMIT_ADJUSTMENT_FACTOR, 1_024);
     assert_eq!(GAS_LIMIT_MINIMUM, 5_000);
     assert_eq!(MAX_BLOB_COUNT, 6);
@@ -874,6 +875,7 @@ fn protocol_constants_and_fingerprint_lock() {
             TX_MAX_TOTAL_GAS_LIMIT_AMSTERDAM,
         ),
         ("BAL_ITEM_COST", BAL_ITEM_COST),
+        ("BAL_SYSTEM_ITEMS", BAL_SYSTEM_ITEMS),
         ("GAS_LIMIT_ADJUSTMENT_FACTOR", GAS_LIMIT_ADJUSTMENT_FACTOR),
         ("GAS_LIMIT_MINIMUM", GAS_LIMIT_MINIMUM),
         ("MAX_BLOB_COUNT", MAX_BLOB_COUNT as u64),
@@ -920,6 +922,7 @@ fn protocol_constants_and_fingerprint_lock() {
         ("AMSTERDAM_MAX_CODE_SIZE", 65_536),
         ("TX_MAX_TOTAL_GAS_LIMIT_AMSTERDAM", 4_294_967_295),
         ("BAL_ITEM_COST", 2_000),
+        ("BAL_SYSTEM_ITEMS", 12_000),
         ("GAS_LIMIT_ADJUSTMENT_FACTOR", 1_024),
         ("GAS_LIMIT_MINIMUM", 5_000),
         ("MAX_BLOB_COUNT", 6),

@@ -595,9 +595,25 @@ pub fn validate_bal_code_sizes(
     Ok(())
 }
 
+/// The most items (addresses plus unique storage keys) `header`'s block access list may
+/// hold: `gas_limit / BAL_ITEM_COST` per EIP-7928, plus `BAL_SYSTEM_ITEMS` from the fork
+/// that activates EIP-8483, whose system calls add items that pay no block gas.
+pub fn max_bal_items(header: &BlockHeader, chain_config: &ChainConfig) -> u64 {
+    use crate::constants::{BAL_ITEM_COST, BAL_SYSTEM_ITEMS};
+    use crate::types::Fork;
+
+    let paid_items = header.gas_limit / BAL_ITEM_COST;
+    // The same fork gate as the EIP-8483 dequeue system calls.
+    if chain_config.fork(header.timestamp) >= Fork::Hegota {
+        paid_items.saturating_add(BAL_SYSTEM_ITEMS)
+    } else {
+        paid_items
+    }
+}
+
 /// Validates that the block access list hash matches the block header (Amsterdam+).
 /// Also validates that all BlockAccessIndex values are within valid bounds per EIP-7928,
-/// and that the BAL size does not exceed the gas-derived limit.
+/// and that the BAL size does not exceed [`max_bal_items`].
 pub fn validate_block_access_list_hash(
     header: &BlockHeader,
     chain_config: &ChainConfig,
@@ -605,8 +621,6 @@ pub fn validate_block_access_list_hash(
     transaction_count: usize,
     crypto: &dyn Crypto,
 ) -> Result<(), InvalidBlockError> {
-    use crate::constants::BAL_ITEM_COST;
-
     // BAL validation only applies to Amsterdam+ forks
     if !chain_config.is_amsterdam_activated(header.timestamp) {
         return Ok(());
@@ -651,8 +665,8 @@ pub fn validate_block_access_list_hash(
         )?;
     }
 
-    // EIP-7928 size cap: bal_items <= gas_limit / GAS_BLOCK_ACCESS_LIST_ITEM
-    let max_items = header.gas_limit / BAL_ITEM_COST;
+    // EIP-7928 size cap, with EIP-8483's allowance for system call items.
+    let max_items = max_bal_items(header, chain_config);
     if bal_items > max_items {
         return Err(InvalidBlockError::BlockAccessListSizeExceeded {
             items: bal_items,
@@ -674,7 +688,7 @@ pub fn validate_block_access_list_hash(
 }
 
 /// Validates that the block access list does not exceed the maximum allowed size (Amsterdam+).
-/// Per EIP-7928: bal_items <= block_gas_limit // GAS_BLOCK_ACCESS_LIST_ITEM
+/// Per EIP-7928, with EIP-8483's allowance: bal_items <= [`max_bal_items`].
 ///
 /// Prefer using [`validate_block_access_list_hash`] when both hash and size validation are needed,
 /// as it performs both checks in a single pass over the BAL.
@@ -683,14 +697,12 @@ pub fn validate_block_access_list_size(
     chain_config: &ChainConfig,
     computed_bal: &crate::types::block_access_list::BlockAccessList,
 ) -> Result<(), InvalidBlockError> {
-    use crate::constants::BAL_ITEM_COST;
-
     if !chain_config.is_amsterdam_activated(header.timestamp) {
         return Ok(());
     }
 
     let bal_items = computed_bal.item_count();
-    let max_items = header.gas_limit / BAL_ITEM_COST;
+    let max_items = max_bal_items(header, chain_config);
 
     if bal_items > max_items {
         return Err(InvalidBlockError::BlockAccessListSizeExceeded {
@@ -1230,5 +1242,98 @@ mod tests {
             verify_blob_gas_usage(&over, &config),
             Err(InvalidBlockError::ExceededMaxBlobGasPerBlock)
         ));
+    }
+
+    /// A block access list of exactly `items` items: one account with two storage changes
+    /// and three storage reads (six items), then bare addresses.
+    fn bal_with_items(items: u64) -> BlockAccessList {
+        use crate::types::block_access_list::{AccountChanges, SlotChange, StorageChange};
+
+        let change = |slot: u64| {
+            SlotChange::with_changes(
+                crate::U256::from(slot),
+                vec![StorageChange::new(0, crate::U256::from(slot))],
+            )
+        };
+        let mut accounts = vec![
+            AccountChanges::new(crate::Address::from_low_u64_be(1))
+                .with_storage_changes(vec![change(1), change(2)])
+                .with_storage_reads((3u64..=5).map(crate::U256::from).collect()),
+        ];
+        let mut count = 6;
+        while count < items {
+            count += 1;
+            accounts.push(AccountChanges::new(crate::Address::from_low_u64_be(count)));
+        }
+        let bal = BlockAccessList::from_accounts(accounts);
+        assert_eq!(bal.item_count(), items);
+        bal
+    }
+
+    fn bal_config(hegota_time: Option<u64>, lstar_time: Option<u64>) -> ChainConfig {
+        ChainConfig {
+            amsterdam_time: Some(0),
+            hegota_time,
+            lstar_time,
+            ..Default::default()
+        }
+    }
+
+    /// EIP-8483 adds `BAL_SYSTEM_ITEMS` to the EIP-7928 cap from Hegota on, and LStar,
+    /// which keeps Hegota's system calls, keeps the allowance.
+    #[test]
+    fn max_bal_items_adds_the_system_items_allowance_from_hegota_on() {
+        use crate::constants::{BAL_ITEM_COST, BAL_SYSTEM_ITEMS};
+
+        let header = BlockHeader {
+            gas_limit: 60_000,
+            ..Default::default()
+        };
+        assert_eq!(60_000 / BAL_ITEM_COST + BAL_SYSTEM_ITEMS, 12_030);
+        assert_eq!(max_bal_items(&header, &bal_config(None, None)), 30);
+        assert_eq!(max_bal_items(&header, &bal_config(Some(0), None)), 12_030);
+        assert_eq!(max_bal_items(&header, &bal_config(Some(1), None)), 30);
+        assert_eq!(max_bal_items(&header, &bal_config(None, Some(0))), 12_030);
+    }
+
+    /// At 60,000 gas a Hegota block access list may hold 12,030 items and an Amsterdam one
+    /// 30. The hash and the size validators agree at both sides of both caps.
+    #[test]
+    fn both_bal_validators_apply_the_hegota_item_cap() {
+        let amsterdam = bal_config(None, None);
+        let hegota = bal_config(Some(0), None);
+        for (config, items, max_items) in [
+            (&hegota, 12_030, None),
+            (&hegota, 12_031, Some(12_030)),
+            (&amsterdam, 12_030, Some(30)),
+            (&amsterdam, 30, None),
+            (&amsterdam, 31, Some(30)),
+        ] {
+            let bal = bal_with_items(items);
+            let header = BlockHeader {
+                gas_limit: 60_000,
+                block_access_list_hash: Some(bal.compute_hash(&NativeCrypto)),
+                ..Default::default()
+            };
+            let results = [
+                validate_block_access_list_size(&header, config, &bal),
+                validate_block_access_list_hash(&header, config, &bal, 0, &NativeCrypto),
+            ];
+            for result in results {
+                match max_items {
+                    None => assert!(result.is_ok(), "{items} items: {result:?}"),
+                    Some(max) => assert!(
+                        matches!(
+                            result,
+                            Err(InvalidBlockError::BlockAccessListSizeExceeded {
+                                items: got,
+                                max_items,
+                            }) if got == items && max_items == max
+                        ),
+                        "{items} items: {result:?}"
+                    ),
+                }
+            }
+        }
     }
 }
