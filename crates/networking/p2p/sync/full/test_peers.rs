@@ -230,6 +230,8 @@ pub(super) struct HeaderRequest {
 struct NetworkState {
     peers: Vec<TestPeerSpec>,
     next: usize,
+    /// The first peer ranks best, and so on, instead of all the same.
+    ranked: bool,
     in_flight: HashMap<H256, usize>,
     peak_in_flight: HashMap<H256, usize>,
     header_requests: Vec<HeaderRequest>,
@@ -279,6 +281,13 @@ impl TestPeers {
                 .map(|index| TestPeerSpec::honest(index, chain.clone()))
                 .collect(),
         )
+    }
+
+    /// Has every request go to the first of the peers that may be asked, in the order they were
+    /// given, as when that is the order of their scores.
+    pub(super) fn ranked(self) -> Self {
+        self.state().ranked = true;
+        self
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, NetworkState> {
@@ -347,7 +356,13 @@ impl SyncPeers for TestPeers {
         let mut state = self.state();
         let count = state.peers.len();
         let picked = (0..count)
-            .map(|offset| (state.next + offset) % count.max(1))
+            .map(|offset| {
+                if state.ranked {
+                    offset
+                } else {
+                    (state.next + offset) % count.max(1)
+                }
+            })
             .find(|index| !excluded.contains(&state.peers[*index].id));
         let reserved = picked.map(|index| {
             state.next = index + 1;

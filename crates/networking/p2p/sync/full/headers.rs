@@ -490,8 +490,54 @@ struct Descent {
     /// Fetch by hash down to this block: the window there could not be fetched in
     /// parallel.
     by_hash_down_to: Option<BlockNumber>,
-    /// Peers that answered with another chain this cycle.
-    forked: HashSet<H256>,
+    /// Peers not to ask, or not first, this cycle.
+    avoided: AvoidedPeers,
+}
+
+/// Peers that full sync learned not to download headers from, or not first.
+#[derive(Debug, Default)]
+pub(super) struct AvoidedPeers {
+    /// Answered with another chain: never asked again.
+    pub forked: HashSet<H256>,
+    /// Sent fewer headers than asked. Allowed, as peers limit their replies, so it does not
+    /// count against them, but one that sends a header at a time would hold the download to its
+    /// pace were it still the first to be asked: only asked when no other peer is free.
+    pub short: HashSet<H256>,
+}
+
+impl AvoidedPeers {
+    /// Reserves the best peer outside `skip` that may be asked, one that has answered in full
+    /// if there is any.
+    async fn reserve<P: SyncPeers>(
+        &self,
+        peers: &P,
+        skip: Vec<H256>,
+    ) -> Result<Option<P::Peer>, SyncError> {
+        let skip: Vec<H256> = self.forked.iter().copied().chain(skip).collect();
+        if !self.short.is_empty() {
+            let full_only = skip.iter().chain(&self.short).copied().collect();
+            if let Some(peer) = peers.reserve_peer(full_only).await? {
+                return Ok(Some(peer));
+            }
+        }
+        Ok(peers.reserve_peer(skip).await?)
+    }
+
+    /// Notes that `peer` sent `got` usable headers of the `asked`.
+    fn record_reply<P: SyncPeers>(
+        &mut self,
+        peers: &P,
+        peer: H256,
+        got: usize,
+        asked: u64,
+    ) -> Result<(), SyncError> {
+        if u64::try_from(got).unwrap_or(u64::MAX) < asked {
+            self.short.insert(peer);
+        } else {
+            peers.record_success(peer)?;
+        }
+        Ok(())
+    }
 }
 
 impl Descent {
@@ -641,7 +687,7 @@ async fn descend<P: SyncPeers>(
         cache,
         unverified_top,
         by_hash_down_to: None,
-        forked: HashSet::new(),
+        avoided: AvoidedPeers::default(),
     };
     let first_run: Vec<BlockHeader> = first_batch.into_iter().rev().collect();
     if !is_run_of(&first_run, descent.expected) {
@@ -731,8 +777,8 @@ async fn descend<P: SyncPeers>(
             let limit = config
                 .chunk
                 .min(height.saturating_sub(floor).saturating_add(1));
-            match fetch_by_hash(peers, hash, height, limit, &descent.forked, cancel, config).await?
-            {
+            let avoided = &mut descent.avoided;
+            match fetch_by_hash(peers, hash, height, limit, avoided, cancel, config).await? {
                 Some((run, _)) => run,
                 None => {
                     if !cancel.is_cancelled() {
@@ -751,7 +797,7 @@ async fn descend<P: SyncPeers>(
                 low,
                 height,
                 hash,
-                &mut descent.forked,
+                &mut descent.avoided,
                 cancel,
                 config,
             )
@@ -1052,7 +1098,7 @@ fn highest_shared_block(
 }
 
 /// Fetches up to `limit` headers down from the one with `hash` at block `height`, from a
-/// peer outside `excluded`, trying [`HeaderDownloadConfig::attempts`] peers. Returns them
+/// peer `avoided` allows, trying [`HeaderDownloadConfig::attempts`] peers. Returns them
 /// ascending, with the peer that served them, or `None` when no peer did: the reply must
 /// start with that header and walk down one block at a time, each header the parent of
 /// the one before.
@@ -1061,7 +1107,7 @@ pub(super) async fn fetch_by_hash<P: SyncPeers>(
     hash: H256,
     height: BlockNumber,
     limit: u64,
-    excluded: &HashSet<H256>,
+    avoided: &mut AvoidedPeers,
     cancel: &CancellationToken,
     config: &HeaderDownloadConfig,
 ) -> Result<Option<(Vec<BlockHeader>, H256)>, SyncError> {
@@ -1072,8 +1118,7 @@ pub(super) async fn fetch_by_hash<P: SyncPeers>(
         if cancel.is_cancelled() {
             return Ok(None);
         }
-        let skip: Vec<H256> = excluded.iter().chain(&failed).copied().collect();
-        let Some(peer) = peers.reserve_peer(skip).await? else {
+        let Some(peer) = avoided.reserve(peers, failed.clone()).await? else {
             if !failed.is_empty() {
                 // Every peer left has failed this request once: let them try again.
                 failed.clear();
@@ -1091,7 +1136,7 @@ pub(super) async fn fetch_by_hash<P: SyncPeers>(
             .await;
         match reply.and_then(|headers| chain_down_from(headers, hash, height, limit)) {
             Some(run) => {
-                peers.record_success(peer_id)?;
+                avoided.record_reply(peers, peer_id, run.len(), limit)?;
                 return Ok(Some((run, peer_id)));
             }
             None => {
@@ -1166,17 +1211,17 @@ struct Chunk {
 /// [`HeaderDownloadConfig::chunk`] asked of different peers at once: up to
 /// [`MAX_HEADER_REQUESTS_PER_PEER`] per peer and that many times the peers overall, within
 /// [`MIN_CONCURRENT_HEADER_REQUESTS`] and [`MAX_CONCURRENT_HEADER_REQUESTS`]. Peers are
-/// picked best first, outside `excluded`.
+/// picked best first, among those `avoided` allows.
 ///
 /// Each reply is checked on its own: it starts at the chunk's first block, holds no more
 /// than asked, and is one chain of consecutive blocks. A shorter one is kept and the rest
-/// of its chunk asked again. Whether the replies form the right chain is for the caller
+/// of its chunk asked again, of a peer that has not answered short if one is free. Whether the replies form the right chain is for the caller
 /// to check against a known hash ([`fetch_verified_window`]).
 pub(super) async fn download_headers_window<P: SyncPeers>(
     peers: &P,
     low: BlockNumber,
     high: BlockNumber,
-    excluded: &HashSet<H256>,
+    avoided: &mut AvoidedPeers,
     cancel: &CancellationToken,
     config: &HeaderDownloadConfig,
 ) -> Result<WindowFetch, SyncError> {
@@ -1216,9 +1261,9 @@ pub(super) async fn download_headers_window<P: SyncPeers>(
             let Some(mut chunk) = queue.pop_front() else {
                 break;
             };
-            let skip: Vec<H256> = excluded
+            let skip: Vec<H256> = chunk
+                .failed
                 .iter()
-                .chain(&chunk.failed)
                 .copied()
                 .chain(
                     per_peer
@@ -1227,7 +1272,7 @@ pub(super) async fn download_headers_window<P: SyncPeers>(
                         .map(|(peer, _)| *peer),
                 )
                 .collect();
-            let Some(peer) = peers.reserve_peer(skip).await? else {
+            let Some(peer) = avoided.reserve(peers, skip).await? else {
                 if in_flight.is_empty() && !chunk.failed.is_empty() {
                     // No peer left that has not failed this chunk: let them try again.
                     chunk.failed.clear();
@@ -1283,7 +1328,7 @@ pub(super) async fn download_headers_window<P: SyncPeers>(
         match reply {
             Some(headers) => {
                 waits = 0;
-                peers.record_success(peer_id)?;
+                avoided.record_reply(peers, peer_id, headers.len(), chunk.len)?;
                 let got = u64::try_from(headers.len()).unwrap_or(u64::MAX);
                 if got < chunk.len {
                     queue.push_front(Chunk {
@@ -1362,7 +1407,7 @@ struct Stretch {
 /// to the parent hash of the one above.
 ///
 /// A header that does not came in a reply from a peer on another chain. That peer is
-/// charged and added to `forked`, and the rest of its reply, from that header down, is
+/// charged and avoided from then on, and the rest of its reply, from that header down, is
 /// fetched by hash from another peer and checked again. Once more than
 /// [`MAX_FORKED_PEERS_PER_WINDOW`] peers turn out to be on another chain, or when no peer
 /// serves the refetch, the verified top is returned as [`VerifiedWindow::Suffix`].
@@ -1371,11 +1416,11 @@ pub(super) async fn fetch_verified_window<P: SyncPeers>(
     low: BlockNumber,
     high: BlockNumber,
     top_hash: H256,
-    forked: &mut HashSet<H256>,
+    avoided: &mut AvoidedPeers,
     cancel: &CancellationToken,
     config: &HeaderDownloadConfig,
 ) -> Result<VerifiedWindow, SyncError> {
-    let replies = match download_headers_window(peers, low, high, forked, cancel, config).await? {
+    let replies = match download_headers_window(peers, low, high, avoided, cancel, config).await? {
         WindowFetch::Complete(replies) => replies,
         WindowFetch::Cancelled => return Ok(VerifiedWindow::Cancelled),
         WindowFetch::Failed => return Ok(VerifiedWindow::Suffix(Vec::new())),
@@ -1434,7 +1479,7 @@ pub(super) async fn fetch_verified_window<P: SyncPeers>(
                 "Header reply is from another chain; fetching it again by hash"
             );
             peers.record_failure(stretch.peer)?;
-            forked.insert(stretch.peer);
+            avoided.forked.insert(stretch.peer);
         }
         if forked_here.len() > MAX_FORKED_PEERS_PER_WINDOW {
             return Ok(VerifiedWindow::Suffix(headers.split_off(verified)));
@@ -1442,7 +1487,7 @@ pub(super) async fn fetch_verified_window<P: SyncPeers>(
         let want = u64::try_from(index.saturating_sub(stretch.start).saturating_add(1))
             .map_err(|_| SyncError::InvalidRangeReceived)?;
         let Some((repaired, peer)) =
-            fetch_by_hash(peers, expected, block_number, want, forked, cancel, config).await?
+            fetch_by_hash(peers, expected, block_number, want, avoided, cancel, config).await?
         else {
             return Ok(if cancel.is_cancelled() {
                 VerifiedWindow::Cancelled
@@ -1964,13 +2009,13 @@ mod tests {
     async fn replies_from_a_peer_on_another_chain_are_refetched_by_hash() {
         let chain = Arc::new(TestChain::new(200, 12));
         let (peers, forked_ids) = peers_with_forked(&chain, 1, 2);
-        let mut forked = HashSet::new();
+        let mut avoided = AvoidedPeers::default();
         let window = fetch_verified_window(
             &peers,
             1,
             128,
             chain.hash(128),
-            &mut forked,
+            &mut avoided,
             &CancellationToken::new(),
             &CONFIG,
         )
@@ -1982,7 +2027,7 @@ mod tests {
         let hashes: Vec<H256> = headers.iter().map(BlockHeader::hash).collect();
         assert_eq!(hashes, (1..=128).map(|n| chain.hash(n)).collect::<Vec<_>>());
         let forker = forked_ids[0];
-        assert_eq!(forked, HashSet::from([forker]));
+        assert_eq!(avoided.forked, HashSet::from([forker]));
         assert_eq!(peers.failures(forker), 1, "charged once for the window");
         // Its stretches were fetched again by hash from the others.
         let refetches: Vec<_> = peers
@@ -2008,13 +2053,13 @@ mod tests {
         // from the top: the honest 113..=128 holds, 97..=112 and 81..=96 are refetched, and
         // the third forked peer's 65..=80 ends the window.
         let (peers, _) = peers_with_forked(&chain, 3, 1);
-        let mut forked = HashSet::new();
+        let mut avoided = AvoidedPeers::default();
         let window = fetch_verified_window(
             &peers,
             1,
             128,
             chain.hash(128),
-            &mut forked,
+            &mut avoided,
             &CancellationToken::new(),
             &CONFIG,
         )
@@ -2025,7 +2070,7 @@ mod tests {
         };
         assert_eq!(headers.first().map(|header| header.number), Some(81));
         assert_eq!(headers.last().map(|header| header.number), Some(128));
-        assert_eq!(forked.len(), 3);
+        assert_eq!(avoided.forked.len(), 3);
 
         let (peers, forked_ids) = peers_with_forked(&chain, 3, 1);
         let store = store();
@@ -2161,7 +2206,7 @@ mod tests {
             chain.hash(80),
             80,
             16,
-            &HashSet::new(),
+            &mut AvoidedPeers::default(),
             &CancellationToken::new(),
             &CONFIG,
         )
@@ -2255,7 +2300,7 @@ mod tests {
             1,
             64,
             chain.hash(64),
-            &mut HashSet::new(),
+            &mut AvoidedPeers::default(),
             &CancellationToken::new(),
             &CONFIG,
         )
@@ -2268,6 +2313,80 @@ mod tests {
                 .iter()
                 .any(|request| request.start == HashOrNumber::Number(6))
         );
+    }
+
+    /// A peer that ranks best and sends one header at a time, and three that send all.
+    fn slow_peer_first(chain: &Arc<TestChain>) -> (TestPeers, H256) {
+        let mut specs: Vec<TestPeerSpec> = (1..=4)
+            .map(|index| TestPeerSpec::honest(index, chain.clone()))
+            .collect();
+        specs[0].max_headers = 1;
+        let slow = specs[0].id;
+        (TestPeers::new(specs).ranked(), slow)
+    }
+
+    /// A peer that answers short SHALL not be the one asked for the rest while another is free,
+    /// however well it ranks: one header at a time would set the pace of the whole download.
+    #[tokio::test]
+    async fn a_peer_that_answers_short_does_not_set_the_pace() {
+        let chain = Arc::new(TestChain::new(200, 14));
+        let asked = |peers: &TestPeers, slow: H256| {
+            let requests = peers.header_requests();
+            let to_slow = requests.iter().filter(|request| request.peer == slow);
+            (to_slow.count(), requests.len())
+        };
+
+        // By number: the four chunks of the window go to it at once, then their rests to others.
+        let (peers, slow) = slow_peer_first(&chain);
+        let window = fetch_verified_window(
+            &peers,
+            1,
+            64,
+            chain.hash(64),
+            &mut AvoidedPeers::default(),
+            &CancellationToken::new(),
+            &CONFIG,
+        )
+        .await
+        .expect("window");
+        assert!(matches!(window, VerifiedWindow::Whole(ref headers) if headers.len() == 64));
+        assert_eq!(asked(&peers, slow), (4, 8));
+        assert_eq!(peers.failures(slow), 0, "answering short is allowed");
+
+        // By hash, a request after the other: the first goes to it, the rest to others.
+        let (peers, slow) = slow_peer_first(&chain);
+        let store = store();
+        let outcome = download(&peers, &store, &chain, state_head(&chain, 160), &CONFIG).await;
+        assert_eq!(
+            outcome,
+            HeaderChain::Ready {
+                start: 161,
+                target: 200
+            }
+        );
+        assert_holds(&store, &chain, 161..=200).await;
+        let (to_slow, requests) = asked(&peers, slow);
+        assert!(to_slow <= 1, "{to_slow} of {requests} requests");
+    }
+
+    /// Peers that all answer short SHALL still serve the whole chain.
+    #[tokio::test]
+    async fn peers_that_answer_short_are_enough_on_their_own() {
+        let chain = Arc::new(TestChain::new(100, 14));
+        let peers = TestPeers::new(vec![TestPeerSpec {
+            max_headers: 1,
+            ..TestPeerSpec::honest(1, chain.clone())
+        }]);
+        let store = store();
+        let outcome = download(&peers, &store, &chain, state_head(&chain, 0), &CONFIG).await;
+        assert_eq!(
+            outcome,
+            HeaderChain::Ready {
+                start: 1,
+                target: 100
+            }
+        );
+        assert_holds(&store, &chain, 1..=100).await;
     }
 
     /// A sync head whose chain does not run through the state head SHALL hand over to the

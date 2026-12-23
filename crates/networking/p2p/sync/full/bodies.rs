@@ -110,6 +110,9 @@ struct BodyRequest {
     headers: Vec<BlockHeader>,
     /// Peers that failed it, not asked for it again.
     failed: Vec<H256>,
+    /// The peer that sent the bodies right before these and stopped there. Peers limit their
+    /// replies, so it may be asked again, but only when no other one is free.
+    stopped: Option<H256>,
     attempts: usize,
 }
 
@@ -302,6 +305,7 @@ impl<P: SyncPeers> BodyDownloader<P> {
                         .filter_map(|position| headers.get(*position).cloned())
                         .collect(),
                     failed: Vec::new(),
+                    stopped: None,
                     attempts: 0,
                 }
             }));
@@ -369,7 +373,15 @@ impl<P: SyncPeers> BodyDownloader<P> {
                             .map(|(peer, _)| *peer),
                     )
                     .collect();
-                let Some(peer) = self.peers.reserve_peer(skip).await? else {
+                let mut reserved = None;
+                if let Some(stopped) = request.stopped.take() {
+                    let others = skip.iter().copied().chain([stopped]).collect();
+                    reserved = self.peers.reserve_peer(others).await?;
+                }
+                if reserved.is_none() {
+                    reserved = self.peers.reserve_peer(skip).await?;
+                }
+                let Some(peer) = reserved else {
                     if window.in_flight.is_empty() && !request.failed.is_empty() {
                         // No peer left that has not failed this request: let them try again.
                         request.failed.clear();
@@ -491,6 +503,7 @@ impl<P: SyncPeers> BodyDownloader<P> {
                             positions: request.positions.split_off(usable),
                             headers: request.headers.split_off(usable),
                             failed: Vec::new(),
+                            stopped: Some(peer_id),
                             attempts: 0,
                         },
                         true,
@@ -633,6 +646,43 @@ mod tests {
                 .peak_in_flight()
                 .values()
                 .all(|peak| *peak <= MAX_INFLIGHT_PER_PEER)
+        );
+    }
+
+    /// The rest of a request a peer answered in part SHALL go to another peer while one is free,
+    /// however well the first one ranks.
+    #[tokio::test]
+    async fn the_rest_of_a_short_reply_is_asked_of_another_peer() {
+        // Eight requests of eight bodies.
+        let chain = Arc::new(TestChain::with_bodies(64, 1, 1, 0));
+        let mut specs: Vec<TestPeerSpec> = (1..=3)
+            .map(|index| TestPeerSpec::honest(index, chain.clone()))
+            .collect();
+        specs[0].max_bodies = 1;
+        let slow = specs[0].id;
+        let peers = TestPeers::new(specs).ranked();
+        let mut downloader = BodyDownloader::new(peers.clone(), CONFIG);
+        let BodyFetch::Blocks(blocks) = downloader
+            .fetch_blocks(chain.headers(1..=64), &CancellationToken::new())
+            .await
+            .expect("fetch")
+        else {
+            panic!("bodies unavailable");
+        };
+        assert_eq!(blocks.len(), 64);
+        let to_slow: Vec<BlockNumber> = peers
+            .body_requests()
+            .into_iter()
+            .filter(|(peer, _)| *peer == slow)
+            .filter_map(|(_, numbers)| numbers.first().copied())
+            .collect();
+        assert!(
+            !to_slow.is_empty(),
+            "the peer that ranks best was never asked"
+        );
+        assert!(
+            to_slow.iter().all(|first| first % 8 == 1),
+            "asked again for what it had left out: requests from {to_slow:?}"
         );
     }
 

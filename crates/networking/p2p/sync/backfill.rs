@@ -130,6 +130,30 @@ async fn resolve_floor(
     }))
 }
 
+/// The block that shows that history is missing at `number`, or `None` when it is stored there.
+/// An empty block does not tell whether receipts are kept where it is, as it has none either way,
+/// so the blocks above it are asked, up to `complete`, whose history is known to be stored.
+async fn missing_history(
+    store: &Store,
+    number: BlockNumber,
+    complete: BlockNumber,
+    require_receipts: bool,
+) -> Result<Option<BlockNumber>, SyncError> {
+    for block in number..complete {
+        let Some(body) = store.get_block_body(block).await? else {
+            return Ok(Some(block));
+        };
+        if !require_receipts {
+            return Ok(None);
+        }
+        if !body.transactions.is_empty() {
+            let kept = store.get_receipt(block, 0).await?.is_some();
+            return Ok((!kept).then_some(block));
+        }
+    }
+    Ok(None)
+}
+
 /// Recompute the true backfill frontier: the lowest block in the head-contiguous
 /// run of stored bodies. That is the snap pivot on a snap-synced node (everything
 /// below it is headers-only), or genesis on a full-synced node.
@@ -138,23 +162,9 @@ async fn resolve_floor(
 /// genesis, which would make backfill think it is already complete. Bodies are
 /// present exactly on `[pivot, head]` (plus, possibly, genesis in isolation), so
 /// over `[1, head]` the "has a body" predicate is monotonic and we bisect for the
-/// pivot.
+/// pivot. So are the receipts, but for the empty blocks, which have none to miss.
 ///
 /// Also used by snap sync to record the true frontier at the end of each cycle.
-async fn block_has_history(
-    store: &Store,
-    number: BlockNumber,
-    require_receipts: bool,
-) -> Result<bool, SyncError> {
-    let Some(body) = store.get_block_body(number).await? else {
-        return Ok(false);
-    };
-    if !require_receipts || body.transactions.is_empty() {
-        return Ok(true);
-    }
-    Ok(store.get_receipt(number, 0).await?.is_some())
-}
-
 #[allow(clippy::arithmetic_side_effects)]
 pub(crate) async fn reconcile_frontier(store: &Store) -> Result<BlockNumber, SyncError> {
     if let Some((pivot_number, pivot_hash, _)) = store.pending_backfill_join()? {
@@ -178,20 +188,18 @@ pub(crate) async fn reconcile_frontier(store: &Store) -> Result<BlockNumber, Syn
     // pivots below live head) are never treated as complete history.
     let require_receipts =
         head_body.transactions.is_empty() || store.get_receipt(head, 0).await?.is_some();
-    // Complete history at block 1 ⇒ full history is present from genesis.
-    if block_has_history(store, 1, require_receipts).await? {
-        return Ok(0);
-    }
     let (mut lo, mut hi) = (1u64, head);
+    // A node that has it all, the common case, is told by its first block.
+    let mut mid = 1;
     while lo < hi {
-        let mid = lo + (hi - lo) / 2;
-        if block_has_history(store, mid, require_receipts).await? {
-            hi = mid;
-        } else {
-            lo = mid + 1;
+        match missing_history(store, mid, hi, require_receipts).await? {
+            None => hi = mid,
+            Some(missing) => lo = missing + 1,
         }
+        mid = lo + (hi - lo) / 2;
     }
-    Ok(lo)
+    // Complete history at block 1 ⇒ full history is present from genesis.
+    Ok(if lo == 1 { 0 } else { lo })
 }
 
 /// One-time correction of the stored history bounds for nodes that synced or
@@ -1030,60 +1038,73 @@ mod tests {
         assert_eq!(reconcile_frontier(&store).await.unwrap(), 50);
     }
 
+    /// Bodies are stored from block 10 on and receipts from block 15 on, as a restored snapshot
+    /// has them. The frontier is where both start. The blocks picked by `empty` have no
+    /// transactions, so no receipts either way: whether they count as complete is up to the
+    /// blocks above them, wherever the search happens to land.
     #[tokio::test]
     async fn reconcile_frontier_treats_non_empty_body_without_receipts_as_incomplete() {
-        let store = Store::new("", EngineType::InMemory).expect("in-memory store");
-        let non_empty_tx_root = ethrex_common::H256::from_low_u64_be(0xdeadbeef);
-        let headers: Vec<BlockHeader> = (0..=20)
-            .map(|number| BlockHeader {
-                number,
-                transactions_root: if number >= 10 {
-                    non_empty_tx_root
-                } else {
-                    *ethrex_common::constants::EMPTY_TRIE_HASH
-                },
-                ..Default::default()
-            })
-            .collect();
-        store.add_block_headers(headers.clone()).await.unwrap();
-        let canonical: Vec<_> = headers.iter().map(|h| (h.number, h.hash())).collect();
-        store
-            .forkchoice_update(canonical, 20, headers[20].hash(), None, None)
-            .await
-            .unwrap();
-        // Blocks 10..=20 have a non-empty transaction body, but only 15..=20 have receipts.
-        let dummy_tx = ethrex_common::types::Transaction::LegacyTransaction(
+        let transaction = ethrex_common::types::Transaction::LegacyTransaction(
             ethrex_common::types::LegacyTransaction::default(),
         );
-        for number in 10..=20u64 {
+        let receipt = ethrex_common::types::Receipt::new(
+            ethrex_common::types::TxType::Legacy,
+            true,
+            21_000,
+            vec![],
+        );
+        let empty_blocks = (0u32..1 << 5)
+            .map(|picked| {
+                (10..15u64)
+                    .filter(|n| picked & (1 << (n - 10)) != 0)
+                    .collect()
+            })
+            .chain([vec![15], vec![14, 15, 16], vec![20], (15..=20).collect()]);
+        for empty in empty_blocks {
+            let empty: Vec<u64> = empty;
+            let store = Store::new("", EngineType::InMemory).expect("in-memory store");
+            let headers: Vec<BlockHeader> = (0..=20)
+                .map(|number| BlockHeader {
+                    number,
+                    ..Default::default()
+                })
+                .collect();
+            store.add_block_headers(headers.clone()).await.unwrap();
+            let canonical: Vec<_> = headers.iter().map(|h| (h.number, h.hash())).collect();
             store
-                .add_block_body(
-                    headers[number as usize].hash(),
-                    BlockBody {
-                        transactions: vec![dummy_tx.clone()],
-                        ommers: vec![],
-                        withdrawals: Some(vec![]),
-                    },
-                )
+                .forkchoice_update(canonical, 20, headers[20].hash(), None, None)
                 .await
                 .unwrap();
+            for header in &headers[10..] {
+                let transactions = if empty.contains(&header.number) {
+                    vec![]
+                } else {
+                    vec![transaction.clone()]
+                };
+                if header.number >= 15 && !transactions.is_empty() {
+                    store
+                        .add_receipts(header.hash(), vec![receipt.clone()])
+                        .await
+                        .unwrap();
+                }
+                let body = BlockBody {
+                    transactions,
+                    ommers: vec![],
+                    withdrawals: Some(vec![]),
+                };
+                store.add_block_body(header.hash(), body).await.unwrap();
+            }
+            // Right above the highest block that misses its receipts.
+            let expected = (10..15)
+                .rev()
+                .find(|number| !empty.contains(number))
+                .map_or(10, |missing| missing + 1);
+            assert_eq!(
+                reconcile_frontier(&store).await.unwrap(),
+                expected,
+                "empty blocks {empty:?}"
+            );
         }
-        for number in 15..=20u64 {
-            store
-                .add_receipts(
-                    headers[number as usize].hash(),
-                    vec![ethrex_common::types::Receipt::new(
-                        ethrex_common::types::TxType::Legacy,
-                        true,
-                        21_000,
-                        vec![],
-                    )],
-                )
-                .await
-                .unwrap();
-        }
-        // Frontier must land at 15 (first block with BOTH body and receipts), NOT 10.
-        assert_eq!(reconcile_frontier(&store).await.unwrap(), 15);
     }
 
     /// On a full-synced node (bodies from block 1), the frontier is genesis.
@@ -1192,6 +1213,72 @@ mod tests {
         }
         store.update_earliest_block_number(earliest).await.unwrap();
         store
+    }
+
+    /// A restored snapshot has the receipts of fewer blocks than bodies, each with a floor of its
+    /// own. Whatever backfill does to the floors, every block they advertise SHALL be there.
+    #[tokio::test]
+    async fn floors_that_start_apart_never_advertise_a_missing_receipt() {
+        let (bodies_from, receipts_from, head) = (10, 60, 100);
+        let store = store_with_tx_index(bodies_from, head, &[], |_| true).await;
+        let receipt = ethrex_common::types::Receipt::new(
+            ethrex_common::types::TxType::Legacy,
+            true,
+            21_000,
+            vec![],
+        );
+        for number in receipts_from..=head {
+            let hash = store.get_block_header(number).unwrap().unwrap().hash();
+            store
+                .add_receipts(hash, vec![receipt.clone()])
+                .await
+                .unwrap();
+        }
+        store
+            .publish_mounted_history_bounds(bodies_from, receipts_from, None, 0, 1)
+            .await
+            .unwrap();
+        let assert_floors_hold = async |step: &str| {
+            let body_floor = store.get_body_floor().await.unwrap().unwrap();
+            let receipt_floor = store.get_receipt_floor().await.unwrap().unwrap();
+            for number in body_floor..=head {
+                let body = store.get_block_body(number).await.unwrap();
+                assert!(body.is_some(), "{step}: body of {number}");
+            }
+            for number in receipt_floor..=head {
+                let receipt = store.get_receipt(number, 0).await.unwrap();
+                assert!(receipt.is_some(), "{step}: receipt of {number}");
+            }
+            (body_floor, receipt_floor)
+        };
+        assert_eq!(
+            assert_floors_hold("restored").await,
+            (bodies_from, receipts_from)
+        );
+
+        assert!(
+            reconcile_history_bounds(&store, true, &CancellationToken::new())
+                .await
+                .unwrap()
+        );
+        assert_floors_hold("reconciled").await;
+
+        // The first batch goes down from the frontier, as `backfill_step` has it.
+        let frontier = store.get_earliest_block_number().await.unwrap();
+        let mut batch = Vec::new();
+        for number in (frontier - 5..=frontier).rev() {
+            batch.push(BackfilledBlock {
+                header: store.get_block_header(number).unwrap().unwrap(),
+                body: store.get_block_body(number).await.unwrap().unwrap(),
+                receipts: vec![receipt.clone()],
+                index_transactions: true,
+            });
+        }
+        store
+            .add_backfilled_blocks(batch, frontier - 5)
+            .await
+            .unwrap();
+        assert_eq!(assert_floors_hold("backfilled").await, (55, 55));
     }
 
     /// Independent of the current horizon: a node restarted without

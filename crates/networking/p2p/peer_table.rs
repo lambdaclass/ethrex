@@ -1921,7 +1921,8 @@ impl PeerTableServer {
         self.do_get_best_peer_excluding(capabilities, &[])
     }
 
-    /// Like `do_get_best_peer`, but excludes specific peers from selection.
+    /// Like `do_get_best_peer`, but excludes specific peers from selection. Peers that rank the
+    /// same take turns at random: the order of the table would always give the same one.
     /// Rank borrowed handles, then clone only the winning actor reference.
     /// Used by `update_pivot` to rotate through peers on repeated failures.
     fn do_get_best_peer_excluding(
@@ -1944,7 +1945,9 @@ impl PeerTableServer {
                     Some((id, peer_data.score, peer_data.requests, connection))
                 }
             })
-            .max_by_key(|(_, score, reqs, _)| self.weight_peer(score, reqs))
+            .max_by_key(|(_, score, reqs, _)| {
+                (self.weight_peer(score, reqs), rand::random::<u32>())
+            })
             .map(|(id, _, _, conn)| (*id, conn.clone()))
     }
 
@@ -2858,6 +2861,35 @@ mod tests {
 
     fn table_with(filter: impl PeerFilter + 'static) -> PeerTableServer {
         PeerTableServer::new(H256::zero(), 10, Box::new(filter))
+    }
+
+    /// Peers that rank the same SHALL all get requests, whatever their place in the table.
+    #[tokio::test]
+    async fn peers_that_rank_the_same_take_turns() {
+        let mut table = table_with(FixedAnswer(true));
+        let caps = [Capability::snap(1)];
+        let mut add = |seed, score| {
+            let (id, contact) = dummy_contact(seed);
+            let mut peer = PeerData::new(
+                contact.node,
+                None,
+                Some(PeerConnection::unestablished()),
+                caps.to_vec(),
+                None,
+            );
+            peer.negotiated_capabilities = caps.to_vec();
+            peer.score = score;
+            table.peers.insert(id, peer);
+            id
+        };
+        let best = [add(1, 10), add(2, 10), add(3, 10)];
+        add(4, 9);
+        // Missing one of three in 200 picks has a chance below 1 in 10^34.
+        let picked: std::collections::HashSet<H256> = (0..200)
+            .filter_map(|_| table.do_get_best_peer(&caps))
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(picked, std::collections::HashSet::from(best));
     }
 
     #[tokio::test]
