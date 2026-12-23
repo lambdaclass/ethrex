@@ -1574,9 +1574,17 @@ mod tests {
         header
     }
 
-    /// A store whose block 1 transfers, writes, reads, reverts and creates, and whose
-    /// block 2 is one transaction that loops until its gas runs out.
+    /// [`store_with_loop_gas`] with a loop long enough for the deadline checks. A request
+    /// whose time is already up only fails if its trace is still running when the timer
+    /// fires, up to a couple of milliseconds later, so the loop has to outlast that in an
+    /// optimized build too.
     async fn store() -> (Store, BlockHeader) {
+        store_with_loop_gas(16_000_000).await
+    }
+
+    /// A store whose block 1 transfers, writes, reads, reverts and creates, and whose
+    /// block 2 is one transaction that loops until its `loop_gas` runs out.
+    async fn store_with_loop_gas(loop_gas: u64) -> (Store, BlockHeader) {
         let mut genesis: Genesis = serde_json::from_str(TEST_GENESIS).unwrap();
         genesis.alloc.insert(
             sender(),
@@ -1634,7 +1642,7 @@ mod tests {
         add_block(
             &store,
             &first,
-            vec![signed(5, TxKind::Call(LOOP), 0, vec![], 16_000_000)],
+            vec![signed(5, TxKind::Call(LOOP), 0, vec![], loop_gas)],
         )
         .await;
         (store, first)
@@ -2022,7 +2030,10 @@ mod tests {
     /// configuration SHALL give the same error.
     #[tokio::test]
     async fn transaction_traces_match_the_tree_path() {
-        let (store, first) = store().await;
+        // The opcode trace logs every step of the loop, and comparing the two paths holds
+        // the serialized answer and two JSON trees of it at once: about 8 GiB for the 16M
+        // gas of `store`. This gas still runs out, after some 57k steps instead of 4M.
+        let (store, first) = store_with_loop_gas(250_000).await;
         let second = store.get_block_header(2).unwrap().unwrap();
         let mut hashes = Vec::new();
         for header in [&first, &second] {
@@ -2037,10 +2048,9 @@ mod tests {
         let context = context_without_p2p(store);
         let mut answered = 0;
         for config in tracer_configs() {
-            // The fixture's looping transaction spends 16M gas, and its opcode trace with
-            // memory takes longer than the default 5 s to build and serialize in a debug
-            // build. This test compares the two paths' answers, not their speed (the
-            // deadline has its own test), so neither path is allowed to time out.
+            // This test compares the two paths' answers, not their speed (the deadline has
+            // its own test), so neither path is left to the default 5 s, which a debug
+            // build on a loaded machine could exceed.
             let config = with(&config, json!({"timeout": "10m"}));
             for hash in &hashes {
                 let req = request(

@@ -36,6 +36,7 @@ use ethrex_p2p::{
     rlpx::initiator::RLPxInitiator,
     sync::{BackfillConfig, HistoryChain, SyncMode},
     sync_manager::SyncManager,
+    tx_broadcaster::TxBroadcaster,
     types::{LocalNode, NetworkConfig, Node, NodeRecord, SharedLocalNode},
 };
 use ethrex_storage::{EngineType, Store};
@@ -343,11 +344,37 @@ pub struct TestContext {
     /// `Option` so `Drop` can release the context strictly before joining.
     context: Option<RpcApiContext>,
     executor: Option<std::thread::JoinHandle<()>>,
+    /// `None` for a context without P2P.
+    p2p: Option<P2pTasks>,
+}
+
+/// The tasks behind a context's dummy sync manager and peer handlers.
+///
+/// Dropping the handles to an actor does not end it, because its own task keeps its mailbox
+/// open. Unless stopped, the actors keep their stores and their P2P contexts' broadcast
+/// buffers (megabytes each) until the test's runtime ends, which adds up in a test that
+/// builds a context per request.
+struct P2pTasks {
+    sync_cancel: CancellationToken,
+    /// The sync manager's peers and the context's own.
+    peers: [(PeerHandler, ActorRef<TxBroadcaster>); 2],
+}
+
+impl P2pTasks {
+    /// Tells every task to stop, without waiting: each ends when the runtime next polls it.
+    fn stop(&self) {
+        self.sync_cancel.cancel();
+        for (peer_handler, tx_broadcaster) in &self.peers {
+            peer_handler.initiator.child_handle().stop();
+            tx_broadcaster.child_handle().stop();
+            peer_handler.peer_table.child_handle().stop();
+        }
+    }
 }
 
 impl TestContext {
     /// Consume the guard and return the inner context, leaving the
-    /// `block_executor` thread detached.
+    /// `block_executor` thread detached and the P2P tasks running.
     ///
     /// For the rare test that must *own* an [`RpcApiContext`] by value — e.g. to
     /// embed it in another struct — where holding the guard alongside it would
@@ -356,6 +383,8 @@ impl TestContext {
     pub fn into_detached(mut self) -> RpcApiContext {
         // Dropping the handle detaches the thread; `Drop` then has nothing to join.
         self.executor = None;
+        // The returned context still uses these tasks, so `Drop` must not stop them.
+        self.p2p = None;
         self.context
             .take()
             .expect("TestContext is only taken apart in Drop")
@@ -391,6 +420,9 @@ pub const TEARDOWN_JOIN_TIMEOUT: std::time::Duration = std::time::Duration::from
 
 impl Drop for TestContext {
     fn drop(&mut self) {
+        if let Some(p2p) = self.p2p.take() {
+            p2p.stop();
+        }
         // Order matters: the executor loop ends when its last sender goes away, so
         // the context has to be released before the join can return.
         drop(self.context.take());
@@ -429,9 +461,30 @@ impl Drop for TestContext {
 }
 
 pub async fn default_context_with_storage(storage: Store) -> TestContext {
-    let syncer = Some(Arc::new(dummy_sync_manager().await));
-    let peer_handler = Some(dummy_peer_handler(storage.clone()).await);
-    context_with(storage, syncer, peer_handler, None)
+    context_with_p2p(storage, None).await
+}
+
+/// A context with a dummy sync manager and peer handler, whose tasks stop when it drops.
+async fn context_with_p2p(
+    storage: Store,
+    dequeue_gate: Option<Arc<ExecutorDequeueGateState>>,
+) -> TestContext {
+    let sync_store = Store::new("", EngineType::InMemory).expect("Failed to start Store Engine");
+    let sync_peers = dummy_peers(sync_store).await;
+    let sync_cancel = CancellationToken::new();
+    let syncer = dummy_sync_manager_with(sync_peers.0.clone(), sync_cancel.clone()).await;
+    let peers = dummy_peers(storage.clone()).await;
+    let mut context = context_with(
+        storage,
+        Some(Arc::new(syncer)),
+        Some(peers.0.clone()),
+        dequeue_gate,
+    );
+    context.p2p = Some(P2pTasks {
+        sync_cancel,
+        peers: [sync_peers, peers],
+    });
+    context
 }
 
 /// Test-only handle that pauses `block_executor` *before* calling `blocking_recv()` on the
@@ -494,14 +547,12 @@ impl Drop for ExecutorGate {
 /// Like [`default_context_with_storage`], returning an [`ExecutorGate`] to deterministically
 /// pause `block_executor` before `blocking_recv()`.
 pub async fn default_context_with_gated_executor(storage: Store) -> (TestContext, ExecutorGate) {
-    let syncer = Some(Arc::new(dummy_sync_manager().await));
-    let peer_handler = Some(dummy_peer_handler(storage.clone()).await);
     let gate_state = Arc::new(ExecutorDequeueGateState {
         paused: std::sync::Mutex::new((false, false, false)),
         condvar: std::sync::Condvar::new(),
         entered_notify: tokio::sync::Notify::new(),
     });
-    let ctx = context_with(storage, syncer, peer_handler, Some(Arc::clone(&gate_state)));
+    let ctx = context_with_p2p(storage, Some(Arc::clone(&gate_state))).await;
     (ctx, ExecutorGate { state: gate_state })
 }
 
@@ -554,6 +605,7 @@ fn context_with(
     TestContext {
         context: Some(context),
         executor: Some(executor),
+        p2p: None,
     }
 }
 
@@ -594,6 +646,16 @@ pub async fn dummy_sync_manager_with(
 pub async fn dummy_peer_handler(store: Store) -> PeerHandler {
     let peer_table = PeerTableServer::spawn(H256::random(), TARGET_PEERS, store);
     PeerHandler::new(peer_table.clone(), dummy_actor(peer_table).await)
+}
+
+/// [`dummy_peer_handler`] and the transaction broadcaster its P2P context spawns, which the
+/// handler gives no access to, for a caller that stops them.
+async fn dummy_peers(store: Store) -> (PeerHandler, ActorRef<TxBroadcaster>) {
+    let peer_table = PeerTableServer::spawn(H256::random(), TARGET_PEERS, store);
+    let p2p_context = dummy_p2p_context(peer_table.clone()).await;
+    let tx_broadcaster = p2p_context.tx_broadcaster.clone();
+    let peer_handler = PeerHandler::new(peer_table, RLPxInitiator::spawn(p2p_context));
+    (peer_handler, tx_broadcaster)
 }
 
 /// Creates a dummy RLPx initiator actor for tests
