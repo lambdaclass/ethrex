@@ -2220,6 +2220,15 @@ fn verify_ethrexdb_head_identity(
     allow_corrupt_rocksdb: bool,
     allow_marker_remnants: bool,
 ) -> Result<(), StoreError> {
+    // `ethrex_storage` refuses this too, unless another crate of the same build has turned its
+    // `ethrexdb` feature on. What counts is whether this binary could open the database.
+    let state_path = datadir.join(ethrex_storage::ETHREXDB_STATE_FILENAME);
+    if cfg!(not(feature = "ethrexdb")) && path_exists_checked(&state_path)? {
+        return Err(StoreError::Custom(format!(
+            "cannot verify the identity of existing {} in a binary compiled without the `ethrexdb` feature; refusing automatic reset",
+            state_path.display()
+        )));
+    }
     if let Some((_pivot_or_genesis, d_num, d_hash, d_root)) =
         ethrex_storage::inspect_ethrexdb_head_read_only(datadir)?
     {
