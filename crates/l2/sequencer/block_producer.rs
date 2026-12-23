@@ -6,7 +6,7 @@ use std::{
 
 use bytes::Bytes;
 use ethrex_blockchain::{
-    Blockchain, BlockchainType,
+    Blockchain,
     fork_choice::apply_fork_choice,
     payload::{BuildPayloadArgs, create_payload},
     validate_block_pre_execution,
@@ -183,7 +183,7 @@ impl BlockProducer {
         // nonces advance on a copy, and the transactions stay in the pool, until the block
         // is canonical: a block that fails before it leaves both as they were.
         let mut block_privileged_nonces = self.privileged_nonces.clone();
-        let payload_build_result = build_payload(
+        let (payload_build_result, fee_config) = build_payload(
             self.blockchain.clone(),
             payload,
             &self.store,
@@ -232,7 +232,9 @@ impl BlockProducer {
         let block_state_root = block_header.state_root;
         // Persist fee config BEFORE publishing the EthrexDB/trie commit so an async failure or
         // cancellation during this await never leaves a speculative commit active.
-        self.store_fee_config_by_block(block_number).await?;
+        self.rollup_store
+            .store_fee_config_by_block(block_hash, fee_config)
+            .await?;
         let v2_gen_before = self.store.inline_merkle_v2_generation();
         self.blockchain
             .apply_and_store_block(block, &account_updates, execution_result)?;
@@ -333,22 +335,6 @@ impl BlockProducer {
             }
         );
 
-        Ok(())
-    }
-    async fn store_fee_config_by_block(&self, block_number: u64) -> Result<(), BlockProducerError> {
-        let BlockchainType::L2(l2_config) = &self.blockchain.options.r#type else {
-            error!("Invalid blockchain type. Expected L2.");
-            return Err(BlockProducerError::Custom("Invalid blockchain type".into()));
-        };
-
-        let fee_config = *l2_config
-            .fee_config
-            .read()
-            .map_err(|_| BlockProducerError::Custom("Fee config lock was poisoned".to_string()))?;
-
-        self.rollup_store
-            .store_fee_config_by_block(block_number, fee_config)
-            .await?;
         Ok(())
     }
 

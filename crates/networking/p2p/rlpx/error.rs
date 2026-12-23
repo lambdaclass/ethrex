@@ -89,6 +89,8 @@ pub enum PeerConnectionError {
     InvalidBlockRange,
     #[error("An L2 functionality was used but it was not previously negotiated")]
     L2CapabilityNotNegotiated,
+    #[error("No room to queue the next block or batch from an L2 peer")]
+    L2QueueFull,
     #[error("Received invalid block range update")]
     InvalidBlockRangeUpdate,
     #[error(transparent)]

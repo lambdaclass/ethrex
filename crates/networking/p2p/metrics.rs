@@ -579,6 +579,12 @@ impl Metrics {
                     .and_modify(|e| *e += 1)
                     .or_insert(1);
             }
+            PeerConnectionError::L2QueueFull => {
+                failures_grouped_by_reason
+                    .entry("L2QueueFull".to_owned())
+                    .and_modify(|e| *e += 1)
+                    .or_insert(1);
+            }
             PeerConnectionError::InvalidBlockRangeUpdate => {
                 failures_grouped_by_reason
                     .entry("InvalidBlockRangeUpdate".to_owned())

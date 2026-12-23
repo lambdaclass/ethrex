@@ -51,6 +51,8 @@ jobs:
               - "crates/networking/rpc/debug/execution_witness.rs"
               - ".github/workflows/pr-main_l2.yaml"
               - "cmd/ethrex/l2/**"
+              - "cmd/ethrex/tests/l2_startup.rs"
+              - "crates/networking/p2p/rlpx/l2/**"
             # The rollup store's persisted rows (rkyv prover inputs) must stay
             # readable across storage, type and dependency changes; see
             # test/tests/l2/storage/prover_input_compat_tests.rs.
@@ -164,8 +166,19 @@ jobs:
           # Runs NativeRollup.sol, compiled with solc, against what the block producer does.
           cargo test -p ethrex-test --features l2 --test ethrex_tests l2::native_rollup_contract
 
-      - name: Run L2 P2P block sync tests
-        run: cargo test -p ethrex-test --features l2 --test ethrex_tests l2::p2p_block_import
+      - name: Run L2 P2P block sync and peer validation tests
+        run: |
+          cargo test -p ethrex-test --features l2 --test ethrex_tests l2::p2p_block_import
+          cargo test -p ethrex-test --features l2 --test ethrex_tests l2::p2p_peer_validation
+          cargo test -p ethrex-test --features l2 --test ethrex_tests l2::block_producer
+          cargo test -p ethrex-p2p --features l2 --lib l2::
+          cargo test -p ethrex-common --lib fee_config
+          cargo test -p ethrex-l2-rpc --lib
+          cargo test -p ethrex-l2-common --lib
+
+      - name: Run L2 startup tests
+        # Without l2-sql, the only build where a node can refuse to start for it.
+        run: cargo test -p ethrex --features l2 --test l2_startup
 
       - name: Run cargo fmt
         run: |

@@ -48,15 +48,16 @@ pub async fn handle_execution_witness(
             .storage
             .get_block_header(block_number)?
             .ok_or(RpcErr::Internal("Could not get block header".to_string()))?;
+        let block_hash = header.hash();
         let block = context
             .l1_ctx
             .storage
-            .get_block_by_hash(header.hash())
+            .get_block_by_hash(block_hash)
             .await?
             .ok_or(RpcErr::Internal("Could not get block body".to_string()))?;
         let fee_config = context
             .rollup_store
-            .get_fee_config_by_block(block_number)
+            .get_fee_config_by_block(block_hash)
             .await
             .map_err(|e| RpcErr::Internal(format!("Failed to get fee config {e}")))?
             .ok_or(RpcErr::Internal(format!(

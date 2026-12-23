@@ -1,17 +1,17 @@
+use super::signed_queue::SignedItem;
 use crate::rlpx::{
-    error::PeerConnectionError,
     message::{Message, RLPxMessage},
     utils::{snappy_compress, snappy_decompress},
 };
-use bytes::BufMut;
+use bytes::{BufMut, Bytes};
 use ethrex_common::utils::keccak;
 use ethrex_common::{
     H256, Signature,
-    types::{Block, batch::Batch, fee_config::FeeConfig},
+    types::{Block, BlockHeader, batch::Batch, blobs_bundle::BlobsBundle, fee_config::FeeConfig},
 };
+use ethrex_rlp::encode::RLPEncode as _;
 use ethrex_rlp::error::{RLPDecodeError, RLPEncodeError};
 use ethrex_rlp::structs::{Decoder, Encoder};
-use secp256k1::{Message as SecpMessage, SecretKey};
 use std::{ops::Deref as _, sync::Arc};
 
 #[derive(Debug, Clone)]
@@ -49,7 +49,7 @@ impl RLPxMessage for NewBlock {
         let (signature, decoder) = decoder.decode_field("signature")?;
         let (fee_config_bytes, decoder): (Vec<u8>, _) = decoder.decode_field("fee_config")?;
         decoder.finish()?;
-        let (_, fee_config) = FeeConfig::decode(&fee_config_bytes)
+        let fee_config = FeeConfig::decode_exact(&fee_config_bytes)
             .map_err(|e| RLPDecodeError::Custom(format!("fee_config decode: {e}")))?;
         Ok(NewBlock {
             block: Arc::new(block),
@@ -59,50 +59,122 @@ impl RLPxMessage for NewBlock {
     }
 }
 
+impl SignedItem for NewBlock {
+    fn number(&self) -> u64 {
+        self.block.header.number
+    }
+
+    fn size(&self) -> usize {
+        self.block.length()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct BatchSealed {
-    pub batch: Arc<Batch>,
+    batch: Arc<Batch>,
     pub signature: Signature,
 }
 
 impl BatchSealed {
-    pub fn from_batch_and_key(
-        batch: Batch,
-        secret_key: &SecretKey,
-    ) -> Result<Self, PeerConnectionError> {
-        let hash = batch_hash(&batch);
-        let (recovery_id, signature) = secp256k1::SECP256K1
-            .sign_ecdsa_recoverable(&SecpMessage::from_digest(hash.into()), secret_key)
-            .serialize_compact();
-        let recovery_id: u8 = Into::<i32>::into(recovery_id).try_into().map_err(|e| {
-            PeerConnectionError::InternalError(format!(
-                "Failed to convert recovery id to u8: {e}. This is a bug."
-            ))
-        })?;
-        let mut sig = [0u8; 65];
-        sig[..64].copy_from_slice(&signature);
-        sig[64] = recovery_id;
-        let signature = Signature::from_slice(&sig);
-        Ok(Self {
-            batch: Arc::new(batch),
-            signature,
-        })
-    }
+    /// Leaves out what the signature doesn't cover, because any peer relaying the batch could set
+    /// it: the L1 transactions, which each node gets from L1, and the blob commitments and proofs,
+    /// which it rebuilds from the blobs.
     pub fn new(batch: Batch, signature: Signature) -> Self {
         Self {
-            batch: Arc::new(batch),
+            batch: Arc::new(Batch {
+                commit_tx: None,
+                verify_tx: None,
+                blobs_bundle: BlobsBundle {
+                    blobs: batch.blobs_bundle.blobs,
+                    ..Default::default()
+                },
+                ..batch
+            }),
             signature,
         }
     }
+
+    pub fn batch(&self) -> &Arc<Batch> {
+        &self.batch
+    }
 }
 
-pub fn batch_hash(sealed_batch: &Batch) -> H256 {
-    let input = [
-        sealed_batch.first_block.to_be_bytes(),
-        sealed_batch.last_block.to_be_bytes(),
-        sealed_batch.number.to_be_bytes(),
-    ];
-    keccak(input.as_flattened())
+impl SignedItem for BatchSealed {
+    fn number(&self) -> u64 {
+        self.batch.number
+    }
+
+    fn size(&self) -> usize {
+        let batch = &self.batch;
+        [
+            batch.blobs_bundle.blobs.length(),
+            batch.l2_in_message_rolling_hashes.length(),
+            batch.l1_out_message_hashes.length(),
+            batch.balance_diffs.length(),
+        ]
+        .into_iter()
+        .fold(size_of::<Batch>(), usize::saturating_add)
+    }
+}
+
+/// The chain a message is signed for. Deployments can share a sequencer key, so a signature that
+/// didn't commit to its chain would be valid on every one of them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChainIdentity {
+    pub chain_id: u64,
+    pub genesis_hash: H256,
+}
+
+impl ChainIdentity {
+    fn start_preimage(&self, domain: &[u8]) -> Vec<u8> {
+        let mut preimage = domain.to_vec();
+        preimage.extend_from_slice(&self.chain_id.to_be_bytes());
+        preimage.extend_from_slice(self.genesis_hash.as_bytes());
+        preimage
+    }
+}
+
+/// The leading `0x19` keeps these preimages from ever being a valid Ethereum transaction, which
+/// the same committer key also signs.
+const NEW_BLOCK_DOMAIN: &[u8] = b"\x19ethrex-l2-new-block-v1";
+const BATCH_SEALED_DOMAIN: &[u8] = b"\x19ethrex-l2-batch-sealed-v1";
+
+pub fn new_block_signing_preimage(
+    chain: &ChainIdentity,
+    header: &BlockHeader,
+    fee_config: &FeeConfig,
+) -> Bytes {
+    let mut preimage = chain.start_preimage(NEW_BLOCK_DOMAIN);
+    preimage.extend_from_slice(header.hash().as_bytes());
+    preimage.extend_from_slice(&fee_config.to_vec());
+    preimage.into()
+}
+
+pub fn new_block_hash(chain: &ChainIdentity, header: &BlockHeader, fee_config: &FeeConfig) -> H256 {
+    keccak(new_block_signing_preimage(chain, header, fee_config))
+}
+
+/// Commits to large fields by hash, so a remote signer never receives blobs. Leaves out
+/// `commit_tx` and `verify_tx`, set after the batch is sealed, and the blob commitments and
+/// proofs, which the rollup store doesn't keep but rebuilds from the blobs for the current fork.
+pub fn batch_signing_preimage(chain: &ChainIdentity, batch: &Batch) -> Bytes {
+    let mut preimage = chain.start_preimage(BATCH_SEALED_DOMAIN);
+    preimage.extend_from_slice(&batch.number.to_be_bytes());
+    preimage.extend_from_slice(&batch.first_block.to_be_bytes());
+    preimage.extend_from_slice(&batch.last_block.to_be_bytes());
+    preimage.extend_from_slice(batch.state_root.as_bytes());
+    preimage.extend_from_slice(batch.l1_in_messages_rolling_hash.as_bytes());
+    preimage
+        .extend_from_slice(keccak(batch.l2_in_message_rolling_hashes.encode_to_vec()).as_bytes());
+    preimage.extend_from_slice(&batch.non_privileged_transactions.to_be_bytes());
+    preimage.extend_from_slice(keccak(batch.l1_out_message_hashes.encode_to_vec()).as_bytes());
+    preimage.extend_from_slice(keccak(batch.blobs_bundle.blobs.encode_to_vec()).as_bytes());
+    preimage.extend_from_slice(keccak(batch.balance_diffs.encode_to_vec()).as_bytes());
+    preimage.into()
+}
+
+pub fn batch_hash(chain: &ChainIdentity, batch: &Batch) -> H256 {
+    keccak(batch_signing_preimage(chain, batch))
 }
 
 impl RLPxMessage for BatchSealed {
@@ -122,8 +194,6 @@ impl RLPxMessage for BatchSealed {
             .encode_field(&self.batch.blobs_bundle.blobs)
             .encode_field(&self.batch.blobs_bundle.commitments)
             .encode_field(&self.batch.blobs_bundle.proofs)
-            .encode_optional_field(&self.batch.commit_tx)
-            .encode_optional_field(&self.batch.verify_tx)
             .encode_field(&self.signature)
             .encode_field(&self.batch.balance_diffs)
             .finish();
@@ -149,8 +219,9 @@ impl RLPxMessage for BatchSealed {
         let (blobs, decoder) = decoder.decode_field("blobs")?;
         let (commitments, decoder) = decoder.decode_field("commitments")?;
         let (proofs, decoder) = decoder.decode_field("proofs")?;
-        let (commit_tx, decoder) = decoder.decode_optional_field();
-        let (verify_tx, decoder) = decoder.decode_optional_field();
+        // The L1 transactions other releases send here, see [`BatchSealed::new`].
+        let (_commit_tx, decoder) = decoder.decode_optional_field::<H256>();
+        let (_verify_tx, decoder) = decoder.decode_optional_field::<H256>();
         let (signature, decoder) = decoder.decode_field("signature")?;
         let (balance_diffs, decoder) = decoder.decode_field("balance_diffs")?;
         decoder.finish()?;
@@ -166,14 +237,14 @@ impl RLPxMessage for BatchSealed {
             l2_in_message_rolling_hashes,
             l1_out_message_hashes,
             non_privileged_transactions,
-            blobs_bundle: ethrex_common::types::blobs_bundle::BlobsBundle {
+            blobs_bundle: BlobsBundle {
                 blobs,
                 commitments,
                 proofs,
                 version: 0,
             },
-            commit_tx,
-            verify_tx,
+            commit_tx: None,
+            verify_tx: None,
             balance_diffs,
         };
         Ok(BatchSealed::new(batch, signature))
@@ -204,5 +275,67 @@ impl From<NewBlock> for crate::rlpx::message::Message {
 impl From<L2Message> for crate::rlpx::message::Message {
     fn from(value: L2Message) -> Self {
         Message::L2(value)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ethrex_common::types::{BYTES_PER_BLOB, BlockBody, LegacyTransaction, Transaction};
+
+    fn batch_with_blob() -> Batch {
+        Batch {
+            blobs_bundle: BlobsBundle {
+                blobs: vec![[0; BYTES_PER_BLOB]],
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    /// Otherwise a relay could fill the queue of its peers with batches it made larger.
+    #[test]
+    fn unsigned_blob_data_is_not_kept() {
+        let honest = BatchSealed::new(batch_with_blob(), Signature::default());
+        let mut batch = batch_with_blob();
+        batch.blobs_bundle.commitments = vec![[1; 48]; 1000];
+        batch.blobs_bundle.proofs = vec![[1; 48]; 1000];
+        // As a peer sends it, without going through `BatchSealed::new`.
+        let inflated = BatchSealed {
+            batch: Arc::new(batch),
+            signature: Signature::default(),
+        };
+        let mut encoded = vec![];
+        inflated.encode(&mut encoded).unwrap();
+
+        let received = BatchSealed::decode(&encoded).unwrap();
+        assert!(received.batch.blobs_bundle.commitments.is_empty());
+        assert!(received.batch.blobs_bundle.proofs.is_empty());
+        assert_eq!(
+            received.batch.blobs_bundle.blobs,
+            honest.batch.blobs_bundle.blobs
+        );
+        assert_eq!(received.size(), honest.size());
+    }
+
+    #[test]
+    fn the_size_of_a_message_grows_with_its_contents() {
+        let msg = BatchSealed::new(batch_with_blob(), Signature::default());
+        assert!(msg.size() > BYTES_PER_BLOB);
+
+        let transaction = Transaction::LegacyTransaction(LegacyTransaction {
+            data: vec![1; 1000].into(),
+            ..Default::default()
+        });
+        let body = BlockBody {
+            transactions: vec![transaction],
+            ..Default::default()
+        };
+        let msg = NewBlock {
+            block: Arc::new(Block::new(BlockHeader::default(), body)),
+            signature: Signature::default(),
+            fee_config: FeeConfig::default(),
+        };
+        assert!(msg.size() > 1000);
     }
 }

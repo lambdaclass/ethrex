@@ -4,6 +4,11 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 
+/// The most blocks a batch can have. Storing a batch takes a row per block, so without a limit a
+/// single one from a peer could ask for any amount of work. With a block per second, a sequencer
+/// only gets to it after 36 hours without committing a batch.
+pub const MAX_BLOCKS_PER_BATCH: u64 = 1 << 17;
+
 #[derive(Clone, Serialize, Deserialize, Debug, Default)]
 pub struct Batch {
     pub number: u64,

@@ -292,7 +292,7 @@ where
         ))?;
 
     let fee_config = rollup_store
-        .get_fee_config_by_block(block.header.number)
+        .get_fee_config_by_block(block_hash)
         .await?
         .ok_or(RollupStoreError::Custom("Fee config not found".to_string()))?;
 

@@ -527,6 +527,91 @@ mod tests {
         }
     }
 
+    /// The fee config of a block that may replace the canonical one is stored before that.
+    #[tokio::test]
+    async fn fees_are_the_ones_of_the_canonical_block() {
+        use ethrex_common::types::{
+            Block, BlockHeader,
+            fee_config::{FeeConfig, L1FeeConfig, OperatorFeeConfig},
+        };
+
+        let context = test_context(true).await;
+        let storage = context.l1_ctx.storage.clone();
+        let mut hashes = Vec::new();
+        for byte in [1, 2] {
+            let header = BlockHeader {
+                number: 1,
+                extra_data: vec![byte].into(),
+                ..Default::default()
+            };
+            let block = Block::new(header, Default::default());
+            let vault = Address::repeat_byte(byte);
+            let fee_config = FeeConfig {
+                base_fee_vault: Some(vault),
+                operator_fee_config: Some(OperatorFeeConfig {
+                    operator_fee_vault: vault,
+                    operator_fee_per_gas: byte.into(),
+                }),
+                l1_fee_config: Some(L1FeeConfig {
+                    l1_fee_vault: vault,
+                    l1_fee_per_blob_gas: byte.into(),
+                }),
+            };
+            hashes.push(block.hash());
+            context
+                .rollup_store
+                .store_fee_config_by_block(block.hash(), fee_config)
+                .await
+                .unwrap();
+            storage.add_block(block).await.unwrap();
+        }
+        let vault = |byte| Value::String(format!("{:#x}", Address::repeat_byte(byte)));
+        let fees = async |block: &str| {
+            let mut fees = Vec::new();
+            for method in [
+                "ethrex_getBaseFeeVaultAddress",
+                "ethrex_getOperatorFeeVaultAddress",
+                "ethrex_getL1FeeVaultAddress",
+                "ethrex_getOperatorFee",
+                "ethrex_getL1BlobBaseFee",
+            ] {
+                let request = serde_json::json!({
+                    "jsonrpc": "2.0", "id": 1, "method": method, "params": [block],
+                });
+                let request = serde_json::from_value(request).unwrap();
+                fees.push(map_http_requests(&request, context.clone()).await.unwrap());
+            }
+            fees
+        };
+
+        for (byte, hash) in [(1_u8, hashes[0]), (2, hashes[1]), (1, hashes[0])] {
+            storage
+                .forkchoice_update(vec![(1, hash)], 1, hash, None, None)
+                .await
+                .unwrap();
+            let expected = [
+                vault(byte),
+                vault(byte),
+                vault(byte),
+                Value::String(format!("{byte:#x}")),
+                byte.into(),
+            ];
+            for block in ["0x1", "latest"] {
+                assert_eq!(fees(block).await, expected, "{block}");
+            }
+        }
+
+        // A block that isn't there yet doesn't have any.
+        let none = [
+            Value::Null,
+            Value::Null,
+            Value::Null,
+            Value::String("0x0".to_owned()),
+            0.into(),
+        ];
+        assert_eq!(fees("0x2").await, none);
+    }
+
     /// Batches larger than `MAX_BATCH_SIZE` (1000) are parsed only up to their first
     /// 1001 requests, so the L2 HTTP handler must reject them whole rather than serve
     /// the parsed prefix.
@@ -590,9 +675,11 @@ mod tests {
             }),
             ..Default::default()
         };
+        let storage = &context.l1_ctx.storage;
+        let block_hash = storage.get_canonical_block_hash(number).await.unwrap();
         context
             .rollup_store
-            .store_fee_config_by_block(number, fee_config)
+            .store_fee_config_by_block(block_hash.unwrap(), fee_config)
             .await
             .unwrap();
     }
@@ -654,8 +741,8 @@ mod tests {
         );
     }
 
-    /// A block can be canonical before its fee config is stored. A fee history asked for in
-    /// between takes its operator fee as 0, and must not keep that answer.
+    /// A canonical block can have no fee config stored, such as one synced from L1. A fee history
+    /// takes its operator fee as 0 until there is one, and must not keep that answer.
     #[tokio::test]
     async fn fee_history_picks_up_a_fee_config_stored_after_the_block() {
         let context = context_with_blocks(vec![eip1559_tx(5, 15)]).await;

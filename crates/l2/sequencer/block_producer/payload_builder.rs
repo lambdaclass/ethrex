@@ -10,7 +10,10 @@ use ethrex_blockchain::{
 use ethrex_common::NativeCrypto;
 use ethrex_common::{
     U256,
-    types::{Block, EIP1559_DEFAULT_SERIALIZED_LENGTH, SAFE_BYTES_PER_BLOB, Transaction},
+    types::{
+        Block, EIP1559_DEFAULT_SERIALIZED_LENGTH, SAFE_BYTES_PER_BLOB, Transaction,
+        fee_config::FeeConfig,
+    },
 };
 use ethrex_l2_common::{
     messages::get_block_l2_out_messages, privileged_transactions::PRIVILEGED_TX_BUDGET,
@@ -40,6 +43,9 @@ use tracing::debug;
 /// The transactions of the block stay in the pool, and `privileged_nonces` advances past its
 /// privileged transactions: the caller removes the first and keeps the second only once the
 /// block is canonical, so a block that fails before that leaves both as they were.
+///
+/// Also returns the fee config that the transactions were executed with. The one of `blockchain` can
+/// have changed since: the L1 watcher updates it at any time.
 pub async fn build_payload(
     blockchain: Arc<Blockchain>,
     payload: Block,
@@ -47,7 +53,7 @@ pub async fn build_payload(
     privileged_nonces: &mut HashMap<u64, Option<u64>>,
     block_gas_limit: u64,
     registered_chains: Vec<U256>,
-) -> Result<PayloadBuildResult, BlockProducerError> {
+) -> Result<(PayloadBuildResult, FeeConfig), BlockProducerError> {
     let since = Instant::now();
     let gas_limit = payload.header.gas_limit;
 
@@ -98,7 +104,10 @@ pub async fn build_payload(
             .inspect_err(|e| tracing::error!("Failed to set metrics for: blob tx mempool size {}", e.to_string()));
     );
 
-    Ok(context.into())
+    let VMType::L2(fee_config) = context.vm.vm_type else {
+        return Err(BlockProducerError::Custom("invalid VM type".to_string()));
+    };
+    Ok((context.into(), fee_config))
 }
 
 /// Bytes the committer adds around a block in the batch blob that the running
