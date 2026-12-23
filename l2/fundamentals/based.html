@@ -34,7 +34,7 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-dba0cea8.js";
+            window.path_to_searchindex_js = "../../searchindex-3dc7407a.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../../toc-df19f004.js"></script>
@@ -205,7 +205,7 @@
 <h3 id="state-updater"><a class="header" href="#state-updater">State Updater</a></h3>
 <p>The <strong>State Updater</strong> is a new component tasked with maintaining and updating the Sequencer State. It interacts with the <strong>Sequencer Registry</strong> contract on L1 to determine the current lead Sequencer and adjusts the node’s state based on this information and local conditions. Its responsibilities include:</p>
 <ul>
-<li><strong>Periodic Monitoring</strong>: The State Updater runs at regular intervals, querying the <code>SequencerRegistry</code> contract to identify the current lead Sequencer.</li>
+<li><strong>Periodic Monitoring</strong>: The State Updater runs at regular intervals, querying the <code>SequencerRegistry</code> contract to identify the current lead Sequencer. If it can’t read the contract for a while (30 seconds, or four intervals if that is longer), the node stops accepting blocks and batches from peers until it can, since the last lead Sequencer it knows of may have been replaced. Peers send each block and batch once per connection, so it then connects again to the ones whose blocks or batches it dropped.</li>
 <li><strong>State Transitions</strong>: It manages transitions between <code>Sequencing</code> and <code>Following</code> states based on these rules:
 <ul>
 <li>If the node is designated as the lead Sequencer, it enters the <code>Sequencing</code> state.</li>
