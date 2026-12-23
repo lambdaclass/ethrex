@@ -31,9 +31,10 @@ contract L2Bridge {
     uint256 public l1MessageNonce;
     uint256 public withdrawalNonce;
     mapping(bytes32 => bool) public sentMessages;
-    /// I6: ETH from L1 messages whose L2 subcall failed. Credited to the
-    /// intended recipient (`to`) so it is recoverable via `claimRecoverable`
-    /// instead of being stranded in the bridge with the nonce already consumed.
+    /// I6: ETH from L1 messages whose L2 subcall failed or was not made. Credited to the
+    /// beneficiary that the sender of the message chose (`refundTo`), so it is recoverable
+    /// via `claimRecoverable` instead of being stranded in the bridge with the nonce already
+    /// consumed. The recipient (`to`) may be a contract that cannot call it.
     mapping(address => uint256) public recoverableBalance;
 
     /// @dev EIP-4788 BEACON_ROOTS system contract address.
@@ -47,7 +48,8 @@ contract L2Bridge {
         uint256 value,
         uint256 gasLimit,
         bytes32 dataHash,
-        uint256 indexed nonce
+        uint256 indexed nonce,
+        bytes32 messageHash
     );
 
     event WithdrawalInitiated(
@@ -57,19 +59,20 @@ contract L2Bridge {
         uint256 indexed messageId
     );
 
-    /// Emitted when an L1 message's L2 subcall fails and its `value` is parked
-    /// in `recoverableBalance[to]` for later `claimRecoverable`.
-    event L1MessageRecoverable(address indexed to, uint256 value, uint256 indexed nonce);
+    /// Emitted when an L1 message's L2 subcall fails or is not made and its `value` is parked
+    /// in `recoverableBalance[refundTo]` for later `claimRecoverable`.
+    event L1MessageRecoverable(address indexed refundTo, uint256 value, uint256 indexed nonce);
 
     event RelayerChanged(address indexed oldRelayer, address indexed newRelayer);
 
     /// @notice Process a single L1 message: verify Merkle proof, execute subcall, emit event.
     /// @dev If the subcall fails, the nonce is still incremented (so L1/L2 nonces
     ///      stay in sync) but the message's `value` is credited to
-    ///      `recoverableBalance[to]` (I6) so the intended recipient can reclaim
+    ///      `recoverableBalance[refundTo]` (I6) so the beneficiary can reclaim
     ///      it via `claimRecoverable` instead of losing it in the bridge.
     /// @param from        Original L1 sender (msg.sender on L1).
     /// @param to          Target address on L2.
+    /// @param refundTo    Who can reclaim `value` on L2 if the subcall fails.
     /// @param value       Amount of ETH to send.
     /// @param gasLimit    Maximum gas for the L2 subcall.
     /// @param data        Calldata to execute on L2 (can be empty for simple ETH transfers).
@@ -80,20 +83,81 @@ contract L2Bridge {
     function processL1Message(
         address from,
         address to,
+        address refundTo,
         uint256 value,
         uint256 gasLimit,
         bytes calldata data,
         uint256 nonce,
         bytes32[] calldata merkleProof
     ) external {
+        bytes32 dataHash = keccak256(data);
+        bytes32 messageHash =
+            _takeL1Message(from, to, refundTo, value, gasLimit, dataHash, nonce, merkleProof);
+
+        // Execute the L2 subcall. Don't revert on failure — the nonce must stay
+        // in sync with L1. On failure, park `value` in the recoverable ledger
+        // (I6) so it is not stranded.
+        // Its return data is not copied, as `to.call(data)` would: the recipient chooses how
+        // much there is, and the copy costs the bridge's own gas. A recipient could make
+        // every relayer tx of its message run out of gas, and no later message could be
+        // processed.
+        bytes memory callData = data;
+        bool ok;
+        // solhint-disable-next-line no-inline-assembly
+        assembly ("memory-safe") {
+            ok := call(gasLimit, to, value, add(callData, 0x20), mload(callData), 0, 0)
+        }
+        if (!ok) {
+            _keepForRefund(refundTo, value, nonce);
+        }
+
+        emit L1MessageProcessed(from, to, value, gasLimit, dataHash, nonce, messageHash);
+    }
+
+    /// @notice Process a single L1 message as one whose subcall fails, without making it:
+    /// `refundTo` can reclaim its `value` via `claimRecoverable`.
+    /// @dev For a message whose subcall no block can make if `NativeRollup.advance()` has to
+    ///      settle it: it makes an EIP-7685 execution request, which the EXECUTE precompile
+    ///      rejects, or reads more state than fits in the precompile's input. Messages are
+    ///      processed in order, so without this it would hold up every later one for good.
+    ///      Takes the hash of the message's data, so the size of the data does not matter.
+    ///      The other parameters are those of `processL1Message`.
+    /// @param dataHash    keccak256 of the message's calldata.
+    function processL1MessageWithoutCall(
+        address from,
+        address to,
+        address refundTo,
+        uint256 value,
+        uint256 gasLimit,
+        bytes32 dataHash,
+        uint256 nonce,
+        bytes32[] calldata merkleProof
+    ) external {
+        bytes32 messageHash =
+            _takeL1Message(from, to, refundTo, value, gasLimit, dataHash, nonce, merkleProof);
+        _keepForRefund(refundTo, value, nonce);
+        emit L1MessageProcessed(from, to, value, gasLimit, dataHash, nonce, messageHash);
+    }
+
+    /// @dev Take the next L1 message: check that the relayer sends it, that it is the one after
+    ///      the last processed, and its Merkle proof. Returns the hash of the message.
+    function _takeL1Message(
+        address from,
+        address to,
+        address refundTo,
+        uint256 value,
+        uint256 gasLimit,
+        bytes32 dataHash,
+        uint256 nonce,
+        bytes32[] calldata merkleProof
+    ) internal returns (bytes32 messageHash) {
         require(msg.sender == relayer, "L2Bridge: not relayer");
         require(nonce == l1MessageNonce, "L2Bridge: nonce mismatch");
+        l1MessageNonce = nonce + 1;
 
-        uint256 currentNonce = l1MessageNonce;
-        l1MessageNonce = currentNonce + 1;
-
-        // Compute message hash (same 168-byte preimage as L1's _recordL1Message)
-        bytes32 messageHash = keccak256(abi.encodePacked(from, to, value, gasLimit, keccak256(data), currentNonce));
+        // Compute message hash (same 188-byte preimage as L1's _recordL1Message)
+        messageHash =
+            keccak256(abi.encodePacked(from, to, refundTo, value, gasLimit, dataHash, nonce));
 
         // Verify Merkle proof against the L1 messages root.
         // The root is stored by the EIP-4788 system contract via parent_beacon_block_root.
@@ -101,21 +165,18 @@ contract L2Bridge {
         bytes32 root = _getBeaconRoot(block.timestamp);
         require(root != bytes32(0), "L2Bridge: no L1 anchor");
         require(MerkleProof.verify(merkleProof, root, messageHash), "L2Bridge: invalid proof");
+    }
 
-        // Execute the L2 subcall. Don't revert on failure — the nonce must stay
-        // in sync with L1. On failure, park `value` in the recoverable ledger
-        // (I6) so it is not stranded.
-        (bool ok, ) = to.call{value: value, gas: gasLimit}(data);
-        if (!ok && value > 0) {
-            recoverableBalance[to] += value;
-            emit L1MessageRecoverable(to, value, currentNonce);
+    /// @dev Keep the `value` of a message whose subcall failed or was not made for `refundTo` (I6).
+    function _keepForRefund(address refundTo, uint256 value, uint256 nonce) internal {
+        if (value > 0) {
+            recoverableBalance[refundTo] += value;
+            emit L1MessageRecoverable(refundTo, value, nonce);
         }
-
-        emit L1MessageProcessed(from, to, value, gasLimit, keccak256(data), currentNonce);
     }
 
     /// @notice Withdraw ETH parked by a failed L1 message subcall. Callable by
-    /// the intended recipient (`to`) of the failed message.
+    /// the beneficiary (`refundTo`) of the failed message.
     function claimRecoverable() external {
         uint256 amount = recoverableBalance[msg.sender];
         require(amount > 0, "L2Bridge: nothing to recover");

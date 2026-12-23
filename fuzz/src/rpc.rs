@@ -298,8 +298,8 @@ impl RpcHarness {
                 }),
                 Transaction::EIP1559Transaction(EIP1559Transaction {
                     chain_id,
-                    max_priority_fee_per_gas: 1_000_000_000,
-                    max_fee_per_gas: 10_000_000_000,
+                    max_priority_fee_per_gas: U256::from(1_000_000_000u64),
+                    max_fee_per_gas: U256::from(10_000_000_000u64),
                     gas_limit: 21_000,
                     to,
                     value: U256::from(number),
@@ -307,8 +307,8 @@ impl RpcHarness {
                 }),
                 Transaction::EIP1559Transaction(EIP1559Transaction {
                     chain_id,
-                    max_priority_fee_per_gas: 1_000_000_000,
-                    max_fee_per_gas: 10_000_000_000,
+                    max_priority_fee_per_gas: U256::from(1_000_000_000u64),
+                    max_fee_per_gas: U256::from(10_000_000_000u64),
                     gas_limit: 100_000,
                     to: TxKind::Create,
                     data: Bytes::from_static(LOG_INIT_CODE),

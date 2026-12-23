@@ -1019,18 +1019,18 @@ impl ForkEngine {
                     validate_simulation_gas(call.gas, header.gas_limit.saturating_sub(cum_gas))?;
                 let max_fee = call
                     .max_fee_per_gas
-                    .or_else(|| {
-                        (!call.gas_price.is_zero())
-                            .then(|| u64::try_from(call.gas_price).unwrap_or(u64::MAX))
-                    })
+                    .or_else(|| (!call.gas_price.is_zero()).then_some(call.gas_price))
                     .unwrap_or_else(|| {
                         if validation {
-                            header.base_fee_per_gas.unwrap_or(0)
+                            U256::from(header.base_fee_per_gas.unwrap_or(0))
                         } else {
-                            0
+                            U256::zero()
                         }
                     });
-                let max_prio = call.max_priority_fee_per_gas.unwrap_or(0).min(max_fee);
+                let max_prio = call
+                    .max_priority_fee_per_gas
+                    .unwrap_or_default()
+                    .min(max_fee);
                 let access_list: AccessList = call
                     .access_list
                     .into_iter()
@@ -1215,13 +1215,13 @@ impl ForkEngine {
             est.saturating_add(est / 5).min(gas_limit_cap).max(21_000)
         };
 
-        let max_priority_fee = req.max_priority_fee_per_gas.unwrap_or(1_000_000_000);
+        let max_priority_fee = req
+            .max_priority_fee_per_gas
+            .unwrap_or(U256::from(1_000_000_000u64));
         let max_fee = req
             .max_fee_per_gas
-            .or_else(|| {
-                (!req.gas_price.is_zero()).then(|| u64::try_from(req.gas_price).unwrap_or(u64::MAX))
-            })
-            .unwrap_or(base_fee.saturating_mul(2).saturating_add(max_priority_fee));
+            .or_else(|| (!req.gas_price.is_zero()).then_some(req.gas_price))
+            .unwrap_or(U256::from(base_fee.saturating_mul(2)).saturating_add(max_priority_fee));
 
         let access_list: AccessList = req
             .access_list
@@ -2894,12 +2894,12 @@ fn mine_one_block_locked(
     };
 
     let excess_blob_gas = if fork >= Fork::Cancun {
-        let schedule = chain_cfg.get_fork_blob_schedule(next_timestamp);
-        Some(
-            schedule
-                .map(|s| calc_excess_blob_gas(&parent, s, fork))
-                .unwrap_or(0),
-        )
+        match chain_cfg.get_fork_blob_schedule(next_timestamp) {
+            Some(schedule) => Some(calc_excess_blob_gas(&parent, schedule, fork).ok_or_else(
+                || ForkError::Internal("the parent has no valid excess blob gas".into()),
+            )?),
+            None => Some(0),
+        }
     } else {
         None
     };

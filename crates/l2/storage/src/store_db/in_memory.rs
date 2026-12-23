@@ -5,6 +5,7 @@ use std::{
 };
 
 use crate::error::RollupStoreError;
+use crate::prover_input;
 use ethrex_common::{
     H256,
     types::{
@@ -61,6 +62,8 @@ struct StoreInner {
     batch_prover_input: HashMap<(u64, String), Vec<u8>>,
     /// Map of block number to FeeConfig
     fee_config_by_block: HashMap<BlockNumber, FeeConfig>,
+    /// Map of block hash to the number and the EXECUTE input of a native rollup block
+    execute_inputs: HashMap<H256, (BlockNumber, Vec<u8>)>,
 }
 
 impl Store {
@@ -433,15 +436,25 @@ impl StoreEngineRollup for Store {
         prover_version: &str,
         prover_input: ProverInputData,
     ) -> Result<(), RollupStoreError> {
-        let witness_bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&prover_input)
-            .map_err(|e| RollupStoreError::Custom(format!("Failed to serialize witness: {}", e)))?
-            .to_vec();
+        let witness_bytes = prover_input::encode(&prover_input)
+            .map_err(|e| RollupStoreError::Custom(format!("Failed to serialize witness: {}", e)))?;
 
         self.inner()?
             .batch_prover_input
             .insert((batch_number, prover_version.to_string()), witness_bytes);
 
         Ok(())
+    }
+
+    async fn contains_prover_input_by_batch_and_version(
+        &self,
+        batch_number: u64,
+        prover_version: &str,
+    ) -> Result<bool, RollupStoreError> {
+        Ok(self
+            .inner()?
+            .batch_prover_input
+            .contains_key(&(batch_number, prover_version.to_string())))
     }
 
     async fn get_prover_input_by_batch_and_version(
@@ -458,12 +471,11 @@ impl StoreEngineRollup for Store {
             return Ok(None);
         };
 
-        let prover_input = rkyv::from_bytes::<ProverInputData, rkyv::rancor::Error>(&witness_bytes)
-            .map_err(|e| {
-                RollupStoreError::Custom(format!(
-                    "Failed to deserialize prover input for batch {batch_number} and version {prover_version}: {e}",
-                ))
-            })?;
+        let prover_input = prover_input::decode(&witness_bytes).map_err(|e| {
+            RollupStoreError::Custom(format!(
+                "Failed to deserialize prover input for batch {batch_number} and version {prover_version}: {e}",
+            ))
+        })?;
 
         Ok(Some(prover_input))
     }
@@ -488,6 +500,44 @@ impl StoreEngineRollup for Store {
             .fee_config_by_block
             .get(&block_number)
             .cloned())
+    }
+
+    async fn store_execute_input(
+        &self,
+        block_number: BlockNumber,
+        block_hash: H256,
+        input: Vec<u8>,
+    ) -> Result<(), RollupStoreError> {
+        self.inner()?
+            .execute_inputs
+            .insert(block_hash, (block_number, input));
+        Ok(())
+    }
+
+    async fn get_execute_input(
+        &self,
+        block_hash: H256,
+    ) -> Result<Option<Vec<u8>>, RollupStoreError> {
+        Ok(self
+            .inner()?
+            .execute_inputs
+            .get(&block_hash)
+            .map(|(_, input)| input.clone()))
+    }
+
+    async fn remove_execute_input(&self, block_hash: H256) -> Result<(), RollupStoreError> {
+        self.inner()?.execute_inputs.remove(&block_hash);
+        Ok(())
+    }
+
+    async fn prune_execute_inputs(
+        &self,
+        block_number: BlockNumber,
+    ) -> Result<(), RollupStoreError> {
+        self.inner()?
+            .execute_inputs
+            .retain(|_, (number, _)| *number > block_number);
+        Ok(())
     }
 }
 

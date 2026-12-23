@@ -2100,8 +2100,11 @@ fn execute_single_block_in_revm(
         let (tx_type, gas_price, max_priority_fee, auth_list) = match tx {
             Transaction::EIP1559Transaction(inner) => (
                 2u8,
-                u128::from(inner.max_fee_per_gas),
-                Some(u128::from(inner.max_priority_fee_per_gas)),
+                u128::try_from(inner.max_fee_per_gas).expect("test fee caps are below 2^128"),
+                Some(
+                    u128::try_from(inner.max_priority_fee_per_gas)
+                        .expect("test fee caps are below 2^128"),
+                ),
                 Vec::new(),
             ),
             Transaction::EIP7702Transaction(inner) => {
@@ -2131,8 +2134,11 @@ fn execute_single_block_in_revm(
                     .collect();
                 (
                     4u8,
-                    u128::from(inner.max_fee_per_gas),
-                    Some(u128::from(inner.max_priority_fee_per_gas)),
+                    u128::try_from(inner.max_fee_per_gas).expect("test fee caps are below 2^128"),
+                    Some(
+                        u128::try_from(inner.max_priority_fee_per_gas)
+                            .expect("test fee caps are below 2^128"),
+                    ),
                     auths,
                 )
             }

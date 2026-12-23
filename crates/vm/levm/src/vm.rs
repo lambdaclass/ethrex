@@ -2108,8 +2108,12 @@ impl<'a> VM<'a> {
         // keeps the flag correct if hook wiring ever changes (e.g. a future `vm_type` that adds
         // `BackupHook`, or L2 dropping it), and `add_hook` keeps it in sync for the `BackupHook`
         // that `stateless_execute` installs after construction. L1 block execution installs no
-        // `BackupHook` (see `l1_hooks`), so the backup is dead once the cache is restored.
-        let hooks = VmHooks::from_vm_type(&vm_type);
+        // `BackupHook` (see `l1_hooks`) unless a block builder asked for backups, so the backup
+        // is dead once the cache is restored.
+        let mut hooks = VmHooks::from_vm_type(&vm_type);
+        if db.keep_tx_backup {
+            hooks.enable_backup();
+        }
         let preserve_top_level_backup = hooks.reads_top_level_backup();
 
         let tx_epoch = db.begin_tx();
@@ -9441,8 +9445,8 @@ mod tx_entry_warmth_and_call_frame_pool_tests {
             let tx = Transaction::EIP1559Transaction(EIP1559Transaction {
                 chain_id: 1,
                 nonce: 0,
-                max_priority_fee_per_gas: 1,
-                max_fee_per_gas: 10,
+                max_priority_fee_per_gas: U256::from(1u64),
+                max_fee_per_gas: U256::from(10u64),
                 gas_limit: 21_000,
                 to: TxKind::Call(recipient),
                 value: U256::from(1u64),
@@ -9499,8 +9503,8 @@ mod tx_entry_warmth_and_call_frame_pool_tests {
             let tx = Transaction::EIP1559Transaction(EIP1559Transaction {
                 chain_id: 1,
                 nonce: 0,
-                max_priority_fee_per_gas: 1,
-                max_fee_per_gas: 10,
+                max_priority_fee_per_gas: U256::from(1u64),
+                max_fee_per_gas: U256::from(10u64),
                 gas_limit: 1_000, // below 21_000 intrinsic gas
                 to: TxKind::Call(recipient),
                 value: U256::zero(),
@@ -9552,8 +9556,8 @@ mod tx_entry_warmth_and_call_frame_pool_tests {
             let tx = Transaction::EIP1559Transaction(EIP1559Transaction {
                 chain_id: 1,
                 nonce: 0,
-                max_priority_fee_per_gas: 1,
-                max_fee_per_gas: 10,
+                max_priority_fee_per_gas: U256::from(1u64),
+                max_fee_per_gas: U256::from(10u64),
                 gas_limit: 21_000,
                 to: TxKind::Call(recipient),
                 value: U256::zero(),
@@ -9611,8 +9615,8 @@ mod tx_entry_warmth_and_call_frame_pool_tests {
             let tx = Transaction::EIP1559Transaction(EIP1559Transaction {
                 chain_id: 1,
                 nonce: 0,
-                max_priority_fee_per_gas: 1,
-                max_fee_per_gas: 5,
+                max_priority_fee_per_gas: U256::from(1u64),
+                max_fee_per_gas: U256::from(5u64),
                 gas_limit: 21_000,
                 to: TxKind::Call(recipient),
                 value: U256::from(1u64),
@@ -9685,8 +9689,8 @@ mod tx_entry_warmth_and_call_frame_pool_tests {
             let tx = Transaction::EIP1559Transaction(EIP1559Transaction {
                 chain_id: 1,
                 nonce: 7,
-                max_priority_fee_per_gas: 1,
-                max_fee_per_gas: 20, // distinct from effective gas_price (10)
+                max_priority_fee_per_gas: U256::from(1u64),
+                max_fee_per_gas: U256::from(20u64), // distinct from effective gas_price (10)
                 gas_limit: 100_000,
                 to: TxKind::Call(recipient),
                 value: U256::from(500u64),
@@ -9911,8 +9915,8 @@ mod tx_entry_warmth_and_call_frame_pool_tests {
         let deploy_tx = Transaction::EIP1559Transaction(EIP1559Transaction {
             chain_id: 1,
             nonce: 0,
-            max_fee_per_gas: 1,
-            max_priority_fee_per_gas: 0,
+            max_fee_per_gas: U256::from(1u64),
+            max_priority_fee_per_gas: U256::from(0u64),
             gas_limit: 10_000_000,
             to: TxKind::Call(factory_addr),
             data: Bytes::from(initcode),
@@ -9949,8 +9953,8 @@ mod tx_entry_warmth_and_call_frame_pool_tests {
         let call_valid_tx = Transaction::EIP1559Transaction(EIP1559Transaction {
             chain_id: 1,
             nonce: 1,
-            max_fee_per_gas: 1,
-            max_priority_fee_per_gas: 0,
+            max_fee_per_gas: U256::from(1u64),
+            max_priority_fee_per_gas: U256::from(0u64),
             gas_limit: 500_000,
             to: TxKind::Call(deployed_addr),
             data: Bytes::copy_from_slice(&valid_calldata),
@@ -9986,8 +9990,8 @@ mod tx_entry_warmth_and_call_frame_pool_tests {
         let call_invalid_tx = Transaction::EIP1559Transaction(EIP1559Transaction {
             chain_id: 1,
             nonce: 2,
-            max_fee_per_gas: 1,
-            max_priority_fee_per_gas: 0,
+            max_fee_per_gas: U256::from(1u64),
+            max_priority_fee_per_gas: U256::from(0u64),
             gas_limit: 500_000,
             to: TxKind::Call(deployed_addr),
             data: Bytes::copy_from_slice(&invalid_calldata),

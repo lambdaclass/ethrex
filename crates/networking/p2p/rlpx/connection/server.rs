@@ -3176,6 +3176,47 @@ async fn handle_incoming_message(
                     verify_failed = true;
                 }
             }
+            // The commitments and proofs of each answered transaction, read once, so the row
+            // check below and KZG verification judge a row against the same commitments. They
+            // are held for the whole response, so the blobs, which verification does not read,
+            // are left in the pool.
+            #[cfg(feature = "c-kzg")]
+            let mut sidecars = Vec::new();
+            // With the blob count known, a row must hold exactly the cell of every blob at
+            // every column of the mask: a short row leaves out cells the mask claims, and
+            // the surplus of a long one goes unchecked. The check needs no KZG, so a build
+            // without c-kzg, which still negotiates eth/72 when sampling is on, makes it too.
+            // Such a build verifies no cell, so it reads the count the pool keeps for the
+            // transaction instead of a copy of its proofs.
+            if let Message::Cells(cells_msg) = message
+                && !verify_failed
+            {
+                let columns = cells_msg.cell_mask.count_ones() as usize;
+                for (tx_idx, tx_hash) in cells_msg.transaction_hashes.iter().enumerate() {
+                    #[cfg(feature = "c-kzg")]
+                    let sidecar = state
+                        .blockchain
+                        .mempool
+                        .get_sidecar_proofs(*tx_hash)
+                        .unwrap_or(None);
+                    #[cfg(feature = "c-kzg")]
+                    let blob_count = sidecar.as_ref().map(|sidecar| sidecar.commitments.len());
+                    #[cfg(not(feature = "c-kzg"))]
+                    let blob_count = match state.blockchain.mempool.blob_count(*tx_hash) {
+                        0 => None,
+                        count => Some(count),
+                    };
+                    if let Some(blob_count) = blob_count {
+                        let row_len = cells_msg.cells.get(tx_idx).map_or(0, Vec::len);
+                        if row_len != blob_count.saturating_mul(columns) {
+                            verify_failed = true;
+                            break;
+                        }
+                    }
+                    #[cfg(feature = "c-kzg")]
+                    sidecars.push(sidecar);
+                }
+            }
             // Skip the KZG pass when the response already failed the framing checks:
             // nothing from an unrequested response should reach the cell store.
             #[cfg(feature = "c-kzg")]
@@ -3191,14 +3232,19 @@ async fn handle_incoming_message(
                     .collect();
 
                 let mut retry_from_idx: Option<usize> = None;
-                'txs: for (tx_idx, tx_hash) in cells_msg.transaction_hashes.iter().enumerate() {
-                    let Some(bundle) = mempool.get_blobs_bundle(*tx_hash).unwrap_or(None) else {
+                'txs: for (tx_idx, (tx_hash, sidecar)) in cells_msg
+                    .transaction_hashes
+                    .iter()
+                    .zip(sidecars)
+                    .enumerate()
+                {
+                    let Some(sidecar) = sidecar else {
                         continue;
                     };
-                    // Cells are packed index-major per devp2p `caps/eth.md`:
-                    // [col0 over blobs, col1 over blobs, ...].
+                    // Cells are packed blob-major per the eth/72 spec of `Cells`: every
+                    // column of blob 0, then every column of blob 1, ...
                     let tx_cells = cells_msg.cells.get(tx_idx).cloned().unwrap_or_default();
-                    let blob_count = bundle.commitments.len();
+                    let blob_count = sidecar.commitments.len();
 
                     let mut to_store: Vec<(usize, usize, Box<[u8; BYTES_PER_CELL]>)> = Vec::new();
                     let mut v_commitments: Vec<Commitment> = Vec::new();
@@ -3208,15 +3254,15 @@ async fn handle_incoming_message(
 
                     for blob_idx in 0..blob_count {
                         for (col_pos, &col) in cols.iter().enumerate() {
-                            let cell_pos = col_pos * blob_count + blob_idx;
+                            let cell_pos = blob_idx * cols.len() + col_pos;
                             let Some(&cell) = tx_cells.get(cell_pos) else {
                                 continue;
                             };
                             // Sidecar cell proof for (blob_idx, col).
                             let proof_idx = blob_idx * CELLS_PER_EXT_BLOB + col as usize;
                             match (
-                                bundle.proofs.get(proof_idx),
-                                bundle.commitments.get(blob_idx),
+                                sidecar.proofs.get(proof_idx),
+                                sidecar.commitments.get(blob_idx),
                             ) {
                                 (Some(&proof), Some(&commitment)) => {
                                     v_commitments.push(commitment);
@@ -5983,23 +6029,6 @@ pub(crate) mod tx_announcement_tests {
             .expect("valid partial Cells response");
         assert_eq!(state.pending_cell_requests, vec![(vec![h2], req_mask)]);
 
-        // Partial Cells response with an empty cell row (zero cells delivered) must NOT
-        // trigger follow-up requests.
-        state.pending_cell_requests.clear();
-        state
-            .requested_cells
-            .insert(44, (vec![h1, h2], req_mask, Instant::now()));
-        let zero_cells = Message::Cells(crate::rlpx::eth::cells::Cells::new(
-            44,
-            vec![h1],
-            vec![vec![]],
-            req_mask,
-        ));
-        handle_incoming_message(&mut state, zero_cells)
-            .await
-            .expect("zero-cell Cells response");
-        assert!(state.pending_cell_requests.is_empty());
-
         // Empty Cells response (no progress) must NOT re-queue to avoid spinning on a peer
         // that does not hold the cells.
         state.pending_cell_requests.clear();
@@ -6011,6 +6040,223 @@ pub(crate) mod tx_announcement_tests {
             .await
             .expect("empty Cells response");
         assert!(state.pending_cell_requests.is_empty());
+
+        // A Cells response with an empty cell row under a mask with columns is invalid: a
+        // peer holding no cells of a transaction leaves it out. The peer is disconnected
+        // and nothing is re-queued.
+        state
+            .requested_cells
+            .insert(44, (vec![h1, h2], req_mask, Instant::now()));
+        let zero_cells = Message::Cells(crate::rlpx::eth::cells::Cells::new(
+            44,
+            vec![h1],
+            vec![vec![]],
+            req_mask,
+        ));
+        let error = handle_incoming_message(&mut state, zero_cells)
+            .await
+            .expect_err("zero-cell Cells response");
+        assert!(
+            matches!(
+                error,
+                PeerConnectionError::DisconnectSent(DisconnectReason::SubprotocolError)
+            ),
+            "{error:?}"
+        );
+        assert!(state.pending_cell_requests.is_empty());
+    }
+
+    /// Two blobs at two columns are four cells, both columns of the first blob and then both
+    /// of the second. With valid cells and proofs, the exact row is stored in that order; the
+    /// same cells listed column by column, a short row (two cells, a whole number of the
+    /// columns) or a long one (six cells, the first four valid) disconnect the peer and store
+    /// nothing.
+    #[cfg(feature = "c-kzg")]
+    #[tokio::test]
+    async fn cell_rows_off_the_wire_order_or_the_blob_count_disconnect_the_peer() {
+        use crate::rlpx::eth::cells::{Cell, Cells};
+        use ethrex_common::types::{BYTES_PER_BLOB, BYTES_PER_CELL};
+
+        let blob = |seed: u8| {
+            let mut blob = [0u8; BYTES_PER_BLOB];
+            for (i, element) in blob.as_chunks_mut::<32>().0.iter_mut().enumerate() {
+                element[30] = (i % 251) as u8;
+                element[31] = seed;
+            }
+            blob
+        };
+        let bundle = BlobsBundle::create_from_blobs(&vec![blob(1), blob(2)], Some(1))
+            .expect("bundle with cell proofs");
+        let mask = (1u128 << 3) | (1u128 << 70);
+        // Blob-major, as on the wire: blob 0 at columns 3 and 70, then blob 1 at both.
+        let by_blob = bundle.cells_for_columns(mask).expect("cells");
+        let row: Vec<Cell> = by_blob.concat();
+        assert_eq!(row.len(), 4);
+        let by_column = vec![row[0], row[2], row[1], row[3]];
+        assert!(row[1] != row[2], "the two orders differ");
+        let short = row[..2].to_vec();
+        let long = [row.clone(), vec![[0u8; BYTES_PER_CELL]; 2]].concat();
+
+        let hash = H256::from_low_u64_be(0x401);
+        let receive = |cells: Vec<Cell>| {
+            let bundle = bundle.clone();
+            async move {
+                let (mut state, _outbound) = session(72);
+                // The sidecar without its blobs, as an eth/72 announcement delivers it.
+                state
+                    .blockchain
+                    .mempool
+                    .add_blobs_bundle(
+                        hash,
+                        BlobsBundle {
+                            blobs: Vec::new(),
+                            ..bundle
+                        },
+                    )
+                    .expect("add sidecar");
+                state
+                    .requested_cells
+                    .insert(50, (vec![hash], mask, Instant::now()));
+                let response = Message::Cells(Cells::new(50, vec![hash], vec![cells], mask));
+                let outcome = handle_incoming_message(&mut state, response).await;
+                let stored = state.blockchain.mempool.get_tx_cells_for_mask(hash, mask);
+                (outcome, stored)
+            }
+        };
+
+        let (outcome, stored) = receive(row.clone()).await;
+        assert!(outcome.is_ok(), "{outcome:?}");
+        assert!(stored == row, "the cells are stored where they belong");
+
+        for cells in [by_column, short, long] {
+            let len = cells.len();
+            let (outcome, stored) = receive(cells).await;
+            assert!(
+                matches!(
+                    outcome,
+                    Err(PeerConnectionError::DisconnectSent(
+                        DisconnectReason::SubprotocolError
+                    ))
+                ),
+                "{len} cells: {outcome:?}"
+            );
+            assert!(stored.is_empty(), "{len} cells: {} stored", stored.len());
+        }
+    }
+
+    /// One answer over two transactions, one pooled with its blobs and one without. Each row is
+    /// verified against the sidecar of its own transaction: the cells of both are stored, and a
+    /// row under the other's commitment disconnects the peer.
+    #[cfg(feature = "c-kzg")]
+    #[tokio::test]
+    async fn cell_rows_are_verified_against_the_sidecar_of_their_transaction() {
+        use crate::rlpx::eth::cells::{Cell, Cells};
+        use ethrex_common::types::BYTES_PER_BLOB;
+
+        let mask = (1u128 << 5) | (1u128 << 90);
+        let [full, elided] = [1u8, 2].map(|seed| {
+            let mut blob = [0u8; BYTES_PER_BLOB];
+            blob[31] = seed;
+            BlobsBundle::create_from_blobs(&vec![blob], Some(1)).expect("bundle with cell proofs")
+        });
+        let row = |bundle: &BlobsBundle| -> Vec<Cell> {
+            bundle.cells_for_columns(mask).expect("cells").concat()
+        };
+        let hashes = [0x501, 0x502].map(H256::from_low_u64_be);
+        let receive = |rows: Vec<Vec<Cell>>| {
+            let bundles = [
+                full.clone(),
+                BlobsBundle {
+                    blobs: Vec::new(),
+                    ..elided.clone()
+                },
+            ];
+            async move {
+                let (mut state, _outbound) = session(72);
+                for (hash, bundle) in hashes.into_iter().zip(bundles) {
+                    state
+                        .blockchain
+                        .mempool
+                        .add_blobs_bundle(hash, bundle)
+                        .expect("add bundle");
+                }
+                state
+                    .requested_cells
+                    .insert(52, (hashes.to_vec(), mask, Instant::now()));
+                let response = Message::Cells(Cells::new(52, hashes.to_vec(), rows, mask));
+                let outcome = handle_incoming_message(&mut state, response).await;
+                let stored = hashes.map(|hash| {
+                    state
+                        .blockchain
+                        .mempool
+                        .get_tx_cells_for_mask(hash, mask)
+                        .len()
+                });
+                (outcome, stored)
+            }
+        };
+
+        let (outcome, stored) = receive(vec![row(&full), row(&elided)]).await;
+        assert!(outcome.is_ok(), "{outcome:?}");
+        assert_eq!(stored, [2, 2]);
+
+        let (outcome, stored) = receive(vec![row(&full), row(&full)]).await;
+        assert!(
+            matches!(
+                outcome,
+                Err(PeerConnectionError::DisconnectSent(
+                    DisconnectReason::SubprotocolError
+                ))
+            ),
+            "{outcome:?}"
+        );
+        assert_eq!(stored[1], 0);
+    }
+
+    /// The row length is checked before any KZG work, so a build without c-kzg refuses a
+    /// row off the blob count too. Two blobs at two columns are four cells: a row of two (a
+    /// whole number of the columns) or of six disconnects the peer and stores nothing.
+    /// Only the number of commitments counts before KZG, so placeholders stand for them.
+    #[tokio::test]
+    async fn cell_rows_off_the_blob_count_disconnect_the_peer_before_kzg() {
+        use crate::rlpx::eth::cells::Cells;
+        use ethrex_common::types::BYTES_PER_CELL;
+
+        let hash = H256::from_low_u64_be(0x402);
+        let mask = (1u128 << 3) | (1u128 << 70);
+        for len in [2, 6] {
+            let (mut state, _outbound) = session(72);
+            state
+                .blockchain
+                .mempool
+                .add_blobs_bundle(
+                    hash,
+                    BlobsBundle {
+                        blobs: Vec::new(),
+                        commitments: vec![[0u8; 48]; 2],
+                        proofs: Vec::new(),
+                        version: 1,
+                    },
+                )
+                .expect("add sidecar");
+            state
+                .requested_cells
+                .insert(51, (vec![hash], mask, Instant::now()));
+            let cells = vec![[0u8; BYTES_PER_CELL]; len];
+            let response = Message::Cells(Cells::new(51, vec![hash], vec![cells], mask));
+            let outcome = handle_incoming_message(&mut state, response).await;
+            assert!(
+                matches!(
+                    outcome,
+                    Err(PeerConnectionError::DisconnectSent(
+                        DisconnectReason::SubprotocolError
+                    ))
+                ),
+                "{len} cells: {outcome:?}"
+            );
+            let stored = state.blockchain.mempool.get_tx_cells_for_mask(hash, mask);
+            assert!(stored.is_empty(), "{len} cells: {} stored", stored.len());
+        }
     }
 
     #[tokio::test]
@@ -6056,7 +6302,7 @@ pub(crate) mod tx_announcement_tests {
         let large_blob_tx = EIP4844Transaction {
             nonce: 0,
             gas: 10_000_000,
-            max_fee_per_gas: 10,
+            max_fee_per_gas: 10u64.into(),
             data: Bytes::from(vec![0xaa; 300 * 1024]),
             blob_versioned_hashes: vec![H256::from_low_u64_be(1), H256::from_low_u64_be(2)],
             ..Default::default()
@@ -6105,7 +6351,7 @@ pub(crate) mod tx_announcement_tests {
                 ethrex_common::types::EIP1559Transaction {
                     nonce: i,
                     gas_limit: 5_000_000,
-                    max_fee_per_gas: 10,
+                    max_fee_per_gas: 10u64.into(),
                     data: Bytes::from(vec![0xbb; 100 * 1024]),
                     ..Default::default()
                 },

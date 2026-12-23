@@ -781,8 +781,8 @@ fn rpc_seeds(root: &Path, harness: &RpcHarness) {
     let mut tx = Transaction::EIP1559Transaction(EIP1559Transaction {
         chain_id: harness.chain_id,
         nonce: 3 * HARNESS_CHAIN_LEN,
-        max_priority_fee_per_gas: 1_000_000_000,
-        max_fee_per_gas: 10_000_000_000,
+        max_priority_fee_per_gas: U256::from(1_000_000_000u64),
+        max_fee_per_gas: U256::from(10_000_000_000u64),
         gas_limit: 21_000,
         to: TxKind::Call(Address::repeat_byte(0xbe)),
         value: U256::one(),
@@ -883,8 +883,8 @@ fn raw_transaction_seeds(root: &Path, harness: &RpcHarness) {
     };
     let eip1559 = EIP1559Transaction {
         chain_id,
-        max_priority_fee_per_gas: 1_000_000_000,
-        max_fee_per_gas: 10_000_000_000,
+        max_priority_fee_per_gas: U256::from(1_000_000_000u64),
+        max_fee_per_gas: U256::from(10_000_000_000u64),
         gas_limit: 30_000,
         to: to.clone(),
         value: U256::one(),
@@ -893,8 +893,8 @@ fn raw_transaction_seeds(root: &Path, harness: &RpcHarness) {
     };
     let eip4844 = EIP4844Transaction {
         chain_id,
-        max_priority_fee_per_gas: 1_000_000_000,
-        max_fee_per_gas: 10_000_000_000,
+        max_priority_fee_per_gas: U256::from(1_000_000_000u64),
+        max_fee_per_gas: U256::from(10_000_000_000u64),
         max_fee_per_blob_gas: U256::from(10_000_000_000u64),
         gas: 30_000,
         to: Address::repeat_byte(0xbe),
@@ -903,8 +903,8 @@ fn raw_transaction_seeds(root: &Path, harness: &RpcHarness) {
     };
     let eip7702 = EIP7702Transaction {
         chain_id,
-        max_priority_fee_per_gas: 1_000_000_000,
-        max_fee_per_gas: 10_000_000_000,
+        max_priority_fee_per_gas: U256::from(1_000_000_000u64),
+        max_fee_per_gas: U256::from(10_000_000_000u64),
         gas_limit: 60_000,
         to: Address::repeat_byte(0xbe),
         authorization_list: vec![AuthorizationTuple {

@@ -237,8 +237,8 @@ fn execute_call(
         value,
         data: Bytes::new(),
         gas_limit: GAS_LIMIT,
-        max_fee_per_gas: 1000,
-        max_priority_fee_per_gas: 1,
+        max_fee_per_gas: U256::from(1000u64),
+        max_priority_fee_per_gas: U256::from(1u64),
         ..Default::default()
     });
 

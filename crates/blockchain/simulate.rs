@@ -270,7 +270,7 @@ fn make_sim_header(
     sanitized: &SanitizedBlock,
     chain_config: &ChainConfig,
     validation: bool,
-) -> BlockHeader {
+) -> Result<BlockHeader, SimulationError> {
     let overrides = &sanitized.spec.overrides;
     let number = sanitized.number;
     let timestamp = sanitized.timestamp;
@@ -298,21 +298,23 @@ fn make_sim_header(
     };
 
     let excess_blob_gas = if chain_config.is_cancun_activated(timestamp) {
-        Some(overrides.excess_blob_gas.unwrap_or_else(|| {
-            if parent.excess_blob_gas.is_some() {
-                chain_config
-                    .get_fork_blob_schedule(timestamp)
-                    .map(|schedule| calc_excess_blob_gas(parent, schedule, fork))
-                    .unwrap_or_default()
-            } else {
-                0
+        let schedule = chain_config.get_fork_blob_schedule(timestamp);
+        Some(match (overrides.excess_blob_gas, schedule) {
+            (Some(excess_blob_gas), _) => excess_blob_gas,
+            (None, Some(schedule)) if parent.excess_blob_gas.is_some() => {
+                calc_excess_blob_gas(parent, schedule, fork).ok_or_else(|| {
+                    SimulationError::InvalidParams(format!(
+                        "block {number} has no valid excess blob gas after its parent"
+                    ))
+                })?
             }
-        }))
+            _ => 0,
+        })
     } else {
         None
     };
 
-    BlockHeader {
+    Ok(BlockHeader {
         parent_hash: parent.hash(),
         ommers_hash: *DEFAULT_OMMERS_HASH,
         coinbase: overrides.coinbase.unwrap_or(parent.coinbase),
@@ -342,7 +344,7 @@ fn make_sim_header(
             .then_some(*DEFAULT_REQUESTS_HASH),
         slot_number: parent.slot_number.map(|slot| slot + 1),
         ..Default::default()
-    }
+    })
 }
 
 /// Materialize a user state override as an [`AccountUpdate`], reading the
@@ -946,7 +948,7 @@ impl Blockchain {
         for sanitized in blocks {
             check_cancelled()?;
             let mut header =
-                make_sim_header(&parent, &sanitized, &chain_config, request.validation);
+                make_sim_header(&parent, &sanitized, &chain_config, request.validation)?;
             let fork = chain_config.fork(header.timestamp);
 
             // State overrides are applied prior to execution of the block and
@@ -1378,7 +1380,7 @@ mod tests {
             number: 101,
             timestamp: 1012,
         };
-        let header = make_sim_header(&parent, &sanitized, &chain_config, false);
+        let header = make_sim_header(&parent, &sanitized, &chain_config, false).unwrap();
         assert_eq!(header.coinbase, parent.coinbase);
         assert_eq!(header.gas_limit, parent.gas_limit);
         assert_eq!(header.base_fee_per_gas, Some(0));
@@ -1386,7 +1388,7 @@ mod tests {
         assert_eq!(header.timestamp, 1012);
         assert_eq!(header.parent_hash, parent.hash());
 
-        let validated = make_sim_header(&parent, &sanitized, &chain_config, true);
+        let validated = make_sim_header(&parent, &sanitized, &chain_config, true).unwrap();
         // Parent used exactly its gas target (0 used of 30M) so the base fee
         // decreases; what matters here is that it is EIP-1559-derived, not 0.
         assert!(validated.base_fee_per_gas.unwrap() > 0);
@@ -1410,7 +1412,7 @@ mod tests {
             number: 101,
             timestamp: 1012,
         };
-        let header = make_sim_header(&parent, &sanitized, &chain_config, false);
+        let header = make_sim_header(&parent, &sanitized, &chain_config, false).unwrap();
         assert_eq!(header.gas_limit, 10_000_000);
         assert_eq!(header.coinbase, Address::repeat_byte(0x01));
         assert_eq!(header.base_fee_per_gas, Some(7));
@@ -1988,8 +1990,8 @@ mod inline_merkle_simulation_tests {
             to: TxKind::Call(to),
             gas: Some(200_000),
             input: Bytes::from(input),
-            max_fee_per_gas: validation.then_some(100_000_000_000),
-            max_priority_fee_per_gas: validation.then_some(1),
+            max_fee_per_gas: validation.then_some(U256::from(100_000_000_000u64)),
+            max_priority_fee_per_gas: validation.then_some(U256::from(1u64)),
             ..Default::default()
         }
     }
@@ -2001,8 +2003,8 @@ mod inline_merkle_simulation_tests {
             gas: Some(200_000),
             value: word(value),
             input,
-            max_fee_per_gas: validation.then_some(100_000_000_000),
-            max_priority_fee_per_gas: validation.then_some(1),
+            max_fee_per_gas: validation.then_some(U256::from(100_000_000_000u64)),
+            max_priority_fee_per_gas: validation.then_some(U256::from(1u64)),
             ..Default::default()
         }
     }

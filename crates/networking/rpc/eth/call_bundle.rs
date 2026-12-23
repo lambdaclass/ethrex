@@ -475,7 +475,10 @@ impl CallBundleRequest {
             difficulty: fields.difficulty,
             base_fee: fields.base_fee,
         };
-        let mut header = call_bundle_next_header(&parent, &env, &chain_config);
+        let mut header =
+            call_bundle_next_header(&parent, &env, &chain_config).ok_or_else(|| {
+                RpcErr::Internal("the state block has no valid excess blob gas".to_owned())
+            })?;
         if let Some(overrides) = &self.block_overrides {
             apply_header_overrides(overrides, &mut header, &chain_config);
         }
@@ -1130,8 +1133,8 @@ mod tests {
                 Transaction::EIP1559Transaction(EIP1559Transaction {
                     chain_id: self.chain_id,
                     nonce: self.nonce,
-                    max_priority_fee_per_gas: self.priority_fee,
-                    max_fee_per_gas: self.max_fee,
+                    max_priority_fee_per_gas: U256::from(self.priority_fee),
+                    max_fee_per_gas: U256::from(self.max_fee),
                     gas_limit: self.gas,
                     to: self.to,
                     value: U256::from(self.value),

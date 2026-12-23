@@ -10,7 +10,7 @@ use crate::{
         connection::server::PeerConnection,
         error::PeerConnectionError,
         eth::{
-            block_access_lists::{BlockAccessLists, GetBlockAccessLists},
+            block_access_lists::{BLOCK_ACCESS_LIST_LIMIT, BlockAccessLists, GetBlockAccessLists},
             blocks::{
                 BLOCK_HEADER_LIMIT, BlockBodies, BlockHeaders, GetBlockBodies, GetBlockHeaders,
                 HashOrNumber,
@@ -1145,11 +1145,17 @@ impl PeerHandler {
         Ok(None)
     }
 
-    /// Requests block access lists for the given block headers from a peer that supports eth/71.
-    /// Returns a vector of optional BALs (aligned with the leading `block_headers`) or None if:
+    /// Requests block access lists for the given block headers from peers that support eth/71,
+    /// in requests of at most [`BLOCK_ACCESS_LIST_LIMIT`] hashes, the most a
+    /// `BlockAccessLists` answer may carry. Returns a vector of optional BALs (aligned with
+    /// the leading `block_headers`) or None if the first request fails:
     /// - There are no available eth/71 peers
     /// - The peer did not respond in time
     /// - The peer returned more entries than were requested
+    ///
+    /// A later request that fails, even with a recoverable error such as a peer table
+    /// timeout, or an answer shorter than its request, ends the vector there. An error on
+    /// the first request, or one that is not recoverable, is returned.
     ///
     /// Every returned BAL matches its header's `block_access_list_hash`, as EIP-8159 requires
     /// of a receiver. A peer that sends one that does not is penalized, and that entry comes
@@ -1158,11 +1164,18 @@ impl PeerHandler {
         &mut self,
         block_headers: &[BlockHeader],
     ) -> Result<Option<Vec<Option<BlockAccessList>>>, PeerHandlerError> {
-        let request_id = rand::random();
-        let request = RLPxMessage::GetBlockAccessLists(GetBlockAccessLists {
-            id: request_id,
-            block_hashes: block_headers.iter().map(|header| header.hash()).collect(),
-        });
+        block_access_lists_in_requests(self, block_headers).await
+    }
+
+    /// Sends `request`, which names the hashes of `block_headers`, to one eth/71 peer, and
+    /// returns its answer as [`Self::request_block_access_lists`] does.
+    async fn request_block_access_lists_once(
+        &mut self,
+        request: GetBlockAccessLists,
+        block_headers: &[BlockHeader],
+    ) -> Result<Option<Vec<Option<BlockAccessList>>>, PeerHandlerError> {
+        let request_id = request.id;
+        let request = RLPxMessage::GetBlockAccessLists(request);
         match self.get_random_peer(&[Capability::eth(71)]).await? {
             None => Ok(None),
             Some((peer_id, mut connection, permit, _caps)) => {
@@ -1421,6 +1434,68 @@ fn truncate_to_single_chain(block_headers: &mut Vec<BlockHeader>) -> usize {
     let dropped = block_headers.len() - break_at - 1;
     block_headers.truncate(break_at + 1);
     dropped
+}
+
+/// One `GetBlockAccessLists` request and its answer.
+trait BlockAccessListRequests {
+    /// Sends `request`, which names the hashes of `block_headers`, and returns the lists
+    /// answered, aligned with the leading `block_headers`, or `None` when no peer answered.
+    async fn request_block_access_lists_once(
+        &mut self,
+        request: GetBlockAccessLists,
+        block_headers: &[BlockHeader],
+    ) -> Result<Option<Vec<Option<BlockAccessList>>>, PeerHandlerError>;
+}
+
+impl BlockAccessListRequests for PeerHandler {
+    async fn request_block_access_lists_once(
+        &mut self,
+        request: GetBlockAccessLists,
+        block_headers: &[BlockHeader],
+    ) -> Result<Option<Vec<Option<BlockAccessList>>>, PeerHandlerError> {
+        PeerHandler::request_block_access_lists_once(self, request, block_headers).await
+    }
+}
+
+/// The block access lists of `block_headers`, asked for in `GetBlockAccessLists` requests of
+/// at most [`BLOCK_ACCESS_LIST_LIMIT`] hashes, in order. The answers are joined, so the
+/// result stays aligned with the leading headers. A request answered with `None` ends the
+/// fetch with what the earlier ones returned, or with `None` when it is the first; an answer
+/// shorter than its request ends it after that answer. A recoverable error (see
+/// [`PeerHandlerError::is_recoverable`]) on a later request ends the fetch as `None` does,
+/// keeping the lists already verified; an error on the first request, or one that is not
+/// recoverable, is returned.
+async fn block_access_lists_in_requests(
+    peers: &mut impl BlockAccessListRequests,
+    block_headers: &[BlockHeader],
+) -> Result<Option<Vec<Option<BlockAccessList>>>, PeerHandlerError> {
+    let mut block_access_lists: Option<Vec<Option<BlockAccessList>>> = None;
+    for headers in block_headers.chunks(BLOCK_ACCESS_LIST_LIMIT) {
+        let request = GetBlockAccessLists {
+            id: rand::random(),
+            block_hashes: headers.iter().map(BlockHeader::hash).collect(),
+        };
+        let answer = match peers
+            .request_block_access_lists_once(request, headers)
+            .await
+        {
+            Ok(Some(answer)) => answer,
+            Ok(None) => break,
+            Err(error) if block_access_lists.is_some() && error.is_recoverable() => {
+                debug!("Block access list request failed, keeping the lists before it: {error}");
+                break;
+            }
+            Err(error) => return Err(error),
+        };
+        let complete = answer.len() == headers.len();
+        block_access_lists
+            .get_or_insert_with(Vec::new)
+            .extend(answer);
+        if !complete {
+            break;
+        }
+    }
+    Ok(block_access_lists)
 }
 
 /// Replaces with `None` every block access list that is not the one the header at the same
@@ -2611,5 +2686,169 @@ mod tests {
             Some(vec![receipts(0..2), receipts(0..3)])
         );
         assert_eq!(source.requests, vec![(blocks[1].hash(), 1)]);
+    }
+
+    /// The list a peer answers for the block with `hash`, told apart from every other's.
+    fn block_access_list_for(hash: &H256) -> Option<BlockAccessList> {
+        use ethrex_common::{H160, types::block_access_list::AccountChanges};
+        let account = AccountChanges::new(H160::from_slice(&hash.as_bytes()[..20]));
+        Some(BlockAccessList::from_accounts(vec![account]))
+    }
+
+    /// The answer to a scripted request, or its error.
+    type ScriptedAnswer = Result<Option<Vec<Option<BlockAccessList>>>, PeerHandlerError>;
+
+    /// Peers answering the `n`-th request with `answer(n, hashes it names)`, which may be an
+    /// error, keeping the hashes of each request.
+    struct ScriptedPeers<F> {
+        answer: F,
+        sent: Vec<Vec<H256>>,
+    }
+
+    impl<F> BlockAccessListRequests for ScriptedPeers<F>
+    where
+        F: Fn(usize, &[H256]) -> ScriptedAnswer,
+    {
+        async fn request_block_access_lists_once(
+            &mut self,
+            request: GetBlockAccessLists,
+            block_headers: &[BlockHeader],
+        ) -> Result<Option<Vec<Option<BlockAccessList>>>, PeerHandlerError> {
+            let named: Vec<H256> = block_headers.iter().map(BlockHeader::hash).collect();
+            assert_eq!(request.block_hashes, named);
+            let reply = (self.answer)(self.sent.len(), &request.block_hashes);
+            self.sent.push(request.block_hashes);
+            reply
+        }
+    }
+
+    /// Runs a block access list fetch over `headers` whose `n`-th request is answered with
+    /// `answer(n, hashes it names)`, and returns its result and the hashes of each request.
+    async fn try_fetch_block_access_lists(
+        headers: &[BlockHeader],
+        answer: impl Fn(usize, &[H256]) -> ScriptedAnswer,
+    ) -> (ScriptedAnswer, Vec<Vec<H256>>) {
+        let mut peers = ScriptedPeers {
+            answer,
+            sent: Vec::new(),
+        };
+        let lists = block_access_lists_in_requests(&mut peers, headers).await;
+        (lists, peers.sent)
+    }
+
+    /// [`try_fetch_block_access_lists`] with requests that never end in an error.
+    async fn fetch_block_access_lists(
+        headers: &[BlockHeader],
+        answer: impl Fn(usize, &[H256]) -> Option<Vec<Option<BlockAccessList>>>,
+    ) -> (Option<Vec<Option<BlockAccessList>>>, Vec<Vec<H256>>) {
+        let (lists, sent) =
+            try_fetch_block_access_lists(headers, |n, named| Ok(answer(n, named))).await;
+        (lists.unwrap(), sent)
+    }
+
+    /// More headers than one `BlockAccessLists` answer may carry are asked for in
+    /// `GetBlockAccessLists` requests of at most `BLOCK_ACCESS_LIST_LIMIT` hashes, in header
+    /// order, and the lists stay aligned with the headers. An answer shorter than its request
+    /// ends the fetch after it; a failed request ends it before, with nothing if it is the
+    /// first.
+    #[tokio::test]
+    async fn block_access_lists_are_requested_in_runs_an_answer_can_carry() {
+        let headers = chain(H256::zero(), 1, 2 * BLOCK_ACCESS_LIST_LIMIT + 5, 0);
+        let hashes: Vec<H256> = headers.iter().map(BlockHeader::hash).collect();
+        let lists: Vec<Option<BlockAccessList>> =
+            hashes.iter().map(block_access_list_for).collect();
+        let full = |hashes: &[H256]| -> Option<Vec<Option<BlockAccessList>>> {
+            Some(hashes.iter().map(block_access_list_for).collect())
+        };
+
+        let (fetched, sent) = fetch_block_access_lists(&headers, |_, named| full(named)).await;
+        assert_eq!(
+            sent.iter().map(Vec::len).collect::<Vec<_>>(),
+            [BLOCK_ACCESS_LIST_LIMIT, BLOCK_ACCESS_LIST_LIMIT, 5]
+        );
+        assert_eq!(sent.concat(), hashes);
+        assert_eq!(fetched, Some(lists.clone()));
+
+        let (fetched, sent) = fetch_block_access_lists(&headers, |n, named| {
+            full(if n == 1 { &named[..10] } else { named })
+        })
+        .await;
+        assert_eq!(sent.len(), 2);
+        assert_eq!(
+            fetched,
+            Some(lists[..BLOCK_ACCESS_LIST_LIMIT + 10].to_vec())
+        );
+
+        let (fetched, sent) =
+            fetch_block_access_lists(&headers, |n, named| full(named).filter(|_| n == 0)).await;
+        assert_eq!(sent.len(), 2);
+        assert_eq!(fetched, Some(lists[..BLOCK_ACCESS_LIST_LIMIT].to_vec()));
+
+        let (fetched, sent) = fetch_block_access_lists(&headers, |_, _| None).await;
+        assert_eq!(sent.len(), 1);
+        assert_eq!(fetched, None);
+    }
+
+    /// A recoverable error, here a peer table timeout, on a request after the first ends the
+    /// fetch with the lists the earlier requests returned. The same error on the first
+    /// request is returned, and so is an error that is not recoverable, here a stopped peer
+    /// table, on a later request.
+    #[tokio::test]
+    async fn block_access_list_fetch_keeps_earlier_lists_after_a_recoverable_error() {
+        let headers = chain(H256::zero(), 1, 2 * BLOCK_ACCESS_LIST_LIMIT + 5, 0);
+        let lists: Vec<Option<BlockAccessList>> = headers
+            .iter()
+            .map(|header| block_access_list_for(&header.hash()))
+            .collect();
+        let full = |hashes: &[H256]| -> Option<Vec<Option<BlockAccessList>>> {
+            Some(hashes.iter().map(block_access_list_for).collect())
+        };
+        let timeout = || PeerHandlerError::PeerTableError(ActorError::RequestTimeout);
+        let stopped = || PeerHandlerError::PeerTableError(ActorError::NoProc);
+        assert!(timeout().is_recoverable());
+        assert!(!stopped().is_recoverable());
+
+        for failing in [1, 2] {
+            let (fetched, sent) = try_fetch_block_access_lists(&headers, |n, named| {
+                if n == failing {
+                    Err(timeout())
+                } else {
+                    Ok(full(named))
+                }
+            })
+            .await;
+            assert_eq!(sent.len(), failing + 1);
+            assert_eq!(
+                fetched.unwrap(),
+                Some(lists[..failing * BLOCK_ACCESS_LIST_LIMIT].to_vec())
+            );
+        }
+
+        let (fetched, sent) = try_fetch_block_access_lists(&headers, |_, _| Err(timeout())).await;
+        assert_eq!(sent.len(), 1);
+        assert!(
+            matches!(
+                fetched,
+                Err(PeerHandlerError::PeerTableError(ActorError::RequestTimeout))
+            ),
+            "{fetched:?}"
+        );
+
+        let (fetched, sent) = try_fetch_block_access_lists(&headers, |n, named| {
+            if n == 1 {
+                Err(stopped())
+            } else {
+                Ok(full(named))
+            }
+        })
+        .await;
+        assert_eq!(sent.len(), 2);
+        assert!(
+            matches!(
+                fetched,
+                Err(PeerHandlerError::PeerTableError(ActorError::NoProc))
+            ),
+            "{fetched:?}"
+        );
     }
 }

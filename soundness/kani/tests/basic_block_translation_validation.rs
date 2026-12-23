@@ -196,8 +196,8 @@ fn run_levm(
     let tx = Transaction::EIP1559Transaction(EIP1559Transaction {
         chain_id: 1,
         nonce: 0,
-        max_priority_fee_per_gas: 2,
-        max_fee_per_gas: BASE_FEE + 2,
+        max_priority_fee_per_gas: U256::from(2u64),
+        max_fee_per_gas: U256::from(BASE_FEE + 2),
         gas_limit,
         to: TxKind::Call(contract),
         value,

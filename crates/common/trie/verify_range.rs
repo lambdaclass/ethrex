@@ -573,6 +573,10 @@ mod complete_tests {
     /// on the edges, a range SHALL verify exactly when it holds every key from the left
     /// bound through the last key, and SHALL say whether keys follow.
     #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "verifies thousands of ranges: too slow under Miri, and verify_range.rs is all safe code"
+    )]
     fn verify_range_accepts_exactly_the_keys_from_the_left_bound() {
         let mut keys: Vec<H256> = (0u8..24)
             .map(|seed| H256(keccak_hash([seed])))

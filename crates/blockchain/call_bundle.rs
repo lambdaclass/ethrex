@@ -78,24 +78,25 @@ pub fn call_bundle_header(parent: &BlockHeader, env: &CallBundleBlockEnv) -> Blo
 /// [`call_bundle_header`] for a block built on the state block: `excess_blob_gas` is the
 /// one such a block carries, derived from the state block's blob usage under the fork and
 /// blob schedule active at the bundle block's timestamp, so `BLOBBASEFEE` and blob fees are
-/// the next block's rather than the state block's.
+/// the next block's rather than the state block's. `None` if the state block has no valid
+/// child: see [`calc_excess_blob_gas`].
 pub fn call_bundle_next_header(
     parent: &BlockHeader,
     env: &CallBundleBlockEnv,
     chain_config: &ChainConfig,
-) -> BlockHeader {
+) -> Option<BlockHeader> {
     let mut header = call_bundle_header(parent, env);
     if parent.excess_blob_gas.is_some() {
-        header.excess_blob_gas = Some(
-            chain_config
-                .get_fork_blob_schedule(header.timestamp)
-                .map(|schedule| {
-                    calc_excess_blob_gas(parent, schedule, chain_config.fork(header.timestamp))
-                })
-                .unwrap_or_default(),
-        );
+        header.excess_blob_gas = match chain_config.get_fork_blob_schedule(header.timestamp) {
+            Some(schedule) => Some(calc_excess_blob_gas(
+                parent,
+                schedule,
+                chain_config.fork(header.timestamp),
+            )?),
+            None => Some(0),
+        };
     }
-    header
+    Some(header)
 }
 
 #[derive(Clone, Debug)]
@@ -580,12 +581,12 @@ mod tests {
             blob_gas_used: Some(4 * 131_072),
             ..parent()
         };
-        let header = call_bundle_next_header(&parent, &next_env(), &chain_config);
+        let header = call_bundle_next_header(&parent, &next_env(), &chain_config).unwrap();
         let schedule = chain_config
             .get_fork_blob_schedule(header.timestamp)
             .unwrap();
         let expected = calc_excess_blob_gas(&parent, schedule, chain_config.fork(header.timestamp));
-        assert_eq!(header.excess_blob_gas, Some(expected));
+        assert_eq!(header.excess_blob_gas, expected);
         assert_ne!(header.excess_blob_gas, parent.excess_blob_gas);
         let pre_cancun = BlockHeader {
             excess_blob_gas: None,
@@ -593,7 +594,9 @@ mod tests {
             ..parent
         };
         assert_eq!(
-            call_bundle_next_header(&pre_cancun, &next_env(), &chain_config).excess_blob_gas,
+            call_bundle_next_header(&pre_cancun, &next_env(), &chain_config)
+                .unwrap()
+                .excess_blob_gas,
             None
         );
     }
@@ -693,8 +696,8 @@ mod tests {
     fn looping_tx(chain_id: u64) -> Transaction {
         Transaction::EIP1559Transaction(ethrex_common::types::EIP1559Transaction {
             chain_id,
-            max_fee_per_gas: 10_000_000_000,
-            max_priority_fee_per_gas: 1,
+            max_fee_per_gas: U256::from(10_000_000_000u64),
+            max_priority_fee_per_gas: U256::from(1u64),
             gas_limit: 1_000_000,
             to: TxKind::Call(LOOPER),
             ..Default::default()
@@ -797,8 +800,8 @@ mod tests {
         let state_block = headers[1].clone();
         let transfer = Transaction::EIP1559Transaction(ethrex_common::types::EIP1559Transaction {
             chain_id,
-            max_fee_per_gas: 10_000_000_000,
-            max_priority_fee_per_gas: 1,
+            max_fee_per_gas: U256::from(10_000_000_000u64),
+            max_priority_fee_per_gas: U256::from(1u64),
             gas_limit: 21_000,
             to: TxKind::Call(Address::repeat_byte(0x77)),
             value: U256::one(),

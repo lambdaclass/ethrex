@@ -2,7 +2,7 @@ use crate::cli::Options as L1Options;
 use crate::initializers::{
     self, get_authrpc_socket_addr, get_http_socket_addr, get_local_node_record, get_local_p2p_node,
     get_network, get_signer, get_ws_socket_addr, init_blockchain, init_network, init_store,
-    init_store_with_config,
+    init_store_with_config, regenerate_head_state,
 };
 use crate::l2::{L2Options, SequencerOptions};
 use crate::utils::{
@@ -15,6 +15,8 @@ use ethrex_common::fd_limit::raise_fd_limit;
 use ethrex_common::types::fee_config::{FeeConfig, L1FeeConfig, OperatorFeeConfig};
 use ethrex_l2::sequencer::block_producer::{self, block_producer_protocol};
 use ethrex_l2::sequencer::l1_committer::{self, l1_committer_protocol, regenerate_state};
+use ethrex_l2::sequencer::native_rollup::settlement::check_l2_rules;
+use ethrex_l2_sdk::get_native_rollup_chain_id;
 use ethrex_p2p::{
     network::P2PContext,
     peer_handler::PeerHandler,
@@ -27,10 +29,10 @@ use ethrex_p2p::{
     sync_manager::SyncManager,
     types::{LocalNode, SharedLocalNode},
 };
-use ethrex_rpc::{SubscriptionManager, WebSocketConfig};
+use ethrex_rpc::{EthClient, SubscriptionManager, WebSocketConfig};
 use ethrex_storage::{Store, StoreConfig};
 use ethrex_storage_rollup::{EngineTypeRollup, StoreRollup};
-use eyre::OptionExt;
+use eyre::{OptionExt, WrapErr};
 use secp256k1::SecretKey;
 
 use spawned_concurrency::tasks::ActorRef;
@@ -123,18 +125,22 @@ fn get_valid_delegation_addresses(l2_opts: &L2Options) -> Vec<Address> {
     addresses
 }
 
-pub async fn init_rollup_store(datadir: &Path) -> StoreRollup {
-    #[cfg(feature = "l2-sql")]
-    let engine_type = EngineTypeRollup::SQL;
-    #[cfg(not(feature = "l2-sql"))]
-    let engine_type = EngineTypeRollup::InMemory;
-    let rollup_store =
-        StoreRollup::new(datadir, engine_type).expect("Failed to create StoreRollup");
-    rollup_store
-        .init()
-        .await
-        .expect("Failed to init rollup store");
-    rollup_store
+/// The engine that this build has for the rollup store.
+#[cfg(feature = "l2-sql")]
+pub(super) const ROLLUP_STORE_ENGINE: EngineTypeRollup = EngineTypeRollup::SQL;
+#[cfg(not(feature = "l2-sql"))]
+pub(super) const ROLLUP_STORE_ENGINE: EngineTypeRollup = EngineTypeRollup::InMemory;
+
+pub async fn init_rollup_store(datadir: &Path) -> eyre::Result<StoreRollup> {
+    let rollup_store = StoreRollup::new(datadir, ROLLUP_STORE_ENGINE)
+        .wrap_err_with(|| format!("failed to open the rollup store {}", datadir.display()))?;
+    rollup_store.init().await.wrap_err_with(|| {
+        format!(
+            "failed to initialize the rollup store {}",
+            datadir.display()
+        )
+    })?;
+    Ok(rollup_store)
 }
 
 fn init_metrics(opts: &L1Options, network: &str, tracker: TaskTracker) {
@@ -253,7 +259,7 @@ pub async fn init_l2(
             "EthrexDB hybrid backend is currently supported for L1 nodes only; L2 requires MPT state trie storage for prover witness generation"
         ));
     }
-    let rollup_store = init_rollup_store(&rollup_store_dir).await;
+    let rollup_store = init_rollup_store(&rollup_store_dir).await?;
 
     let operator_fee_config = get_operator_fee_config(&opts.sequencer_opts)?;
     let l1_fee_config = get_l1_fee_config(&opts.sequencer_opts);
@@ -527,6 +533,47 @@ pub async fn init_l2(
     Ok(())
 }
 
+/// Fails if a restart would keep the chain of a native rollup and lose its rollup store, which has
+/// the EXECUTE inputs of the blocks that are not settled yet. An input can be made again only from
+/// the state of the parent of its block, which the node keeps for the last blocks: without the
+/// others, the rollup could never settle again.
+pub(super) fn check_rollup_store_outlives_a_restart(
+    datadir: &Path,
+    rollup_store_engine: EngineTypeRollup,
+) -> eyre::Result<()> {
+    let chain_is_on_disk = !crate::utils::is_memory_datadir(datadir);
+    if chain_is_on_disk && rollup_store_engine == EngineTypeRollup::InMemory {
+        return Err(eyre::eyre!(
+            "a native rollup with its chain on disk ({}) needs its rollup store on disk too, and \
+             this build only has one in memory: a restart would lose the EXECUTE inputs of the \
+             blocks that are not settled yet. Build with the `l2-sql` feature, or use `--datadir \
+             memory` for a chain that a restart also loses",
+            datadir.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Fails if the rollup contract settles the blocks of another chain id than `chain_id`, the one of the
+/// L2: every `advance()` would revert, from block 1 on.
+async fn check_l2_chain_id(
+    l1_rpc_urls: &[Url],
+    contract_address: Address,
+    chain_id: u64,
+) -> eyre::Result<()> {
+    let l1_client = EthClient::new_with_multiple_urls(l1_rpc_urls.to_vec())?;
+    let settled_chain_id = get_native_rollup_chain_id(&l1_client, contract_address)
+        .await
+        .wrap_err("failed to get the chain id of the native rollup contract")?;
+    if settled_chain_id != chain_id {
+        return Err(eyre::eyre!(
+            "the L2 genesis has the chain id {chain_id}, and the native rollup contract at \
+             {contract_address:#x} settles only blocks of the chain id {settled_chain_id}"
+        ));
+    }
+    Ok(())
+}
+
 pub async fn init_native_rollup_l2(
     opts: L2Options,
     log_filter_handler: Option<reload::Handle<EnvFilter, Registry>>,
@@ -546,6 +593,7 @@ pub async fn init_native_rollup_l2(
             "EthrexDB hybrid backend (`--storage-backend ethrexdb`) is currently supported for L1 nodes only; native rollup requires MPT state trie storage for prover witness generation"
         ));
     }
+    check_rollup_store_outlives_a_restart(&datadir, ROLLUP_STORE_ENGINE)?;
     init_datadir(&opts.node_opts.datadir);
     let _datadir_lock = if cfg!(feature = "l2-sql") || !crate::utils::is_memory_datadir(&datadir) {
         Some(crate::labs_self_heal::DatadirLock::try_acquire(&datadir)?)
@@ -555,6 +603,17 @@ pub async fn init_native_rollup_l2(
 
     let network = get_network(&opts.node_opts);
     let genesis = network.get_genesis()?;
+    // The deployer checks this too, but the hash of the genesis block, which the contract has, does
+    // not cover the chain config: the node can get another one with the same genesis block.
+    check_l2_rules(&genesis).map_err(|e| eyre::eyre!(e))?;
+    let native_opts = &opts.sequencer_opts.native_rollup_opts;
+    let contract_address = native_opts
+        .contract_address
+        .ok_or_else(|| eyre::eyre!("--native-rollups.contract-address is required"))?;
+    let l1_rpc_urls = opts.sequencer_opts.eth_opts.rpc_url.clone();
+    // The hash of the genesis block does not cover the chain id either. This is before the store is
+    // opened, as opening it writes the chain config of the genesis to it.
+    check_l2_chain_id(&l1_rpc_urls, contract_address, genesis.config.chain_id).await?;
     let store = init_store(&datadir, genesis).await?;
     if store.is_inline_merkle_v2() {
         return Err(eyre::eyre!(
@@ -590,6 +649,9 @@ pub async fn init_native_rollup_l2(
     };
 
     let blockchain = init_blockchain(store.clone(), blockchain_opts);
+    // The state of the last blocks is only in memory, and a restart loses it. Without it, no
+    // block could be produced on the head, nor settled.
+    regenerate_head_state(&store, &blockchain).await?;
     blockchain.set_synced();
 
     let signer = get_signer(&datadir);
@@ -604,16 +666,10 @@ pub async fn init_native_rollup_l2(
 
     let tracker = TaskTracker::new();
 
-    // Init a minimal rollup store (needed for RPC)
+    // Init the rollup store: the EXECUTE inputs of the blocks that are not settled yet are
+    // in it, and the RPC needs it.
     let rollup_store_dir = datadir.join("rollup_store");
-    let rollup_store = init_rollup_store(&rollup_store_dir).await;
-
-    let native_opts = &opts.sequencer_opts.native_rollup_opts;
-    let contract_address = native_opts
-        .contract_address
-        .ok_or_else(|| eyre::eyre!("--native-rollups.contract-address is required"))?;
-
-    let l1_rpc_urls = opts.sequencer_opts.eth_opts.rpc_url.clone();
+    let rollup_store = init_rollup_store(&rollup_store_dir).await?;
 
     let block_gas_limit =
         ethrex_l2::sequencer::utils::get_l2_gas_limit(l1_rpc_urls.clone(), contract_address)
@@ -638,7 +694,7 @@ pub async fn init_native_rollup_l2(
         blockchain.clone(),
         None, // no syncer
         tracker,
-        rollup_store,
+        rollup_store.clone(),
         log_filter_handler,
         block_gas_limit,
         None, // no websocket for the native rollup devnet RPC
@@ -671,7 +727,7 @@ pub async fn init_native_rollup_l2(
     };
 
     let (_watcher_handle, _producer_handle, _advancer_handle) =
-        ethrex_l2::start_native_rollup_l2(store, blockchain, config)
+        ethrex_l2::start_native_rollup_l2(store, rollup_store, blockchain, config)
             .map_err(|e| eyre::eyre!("Failed to start native rollup L2: {e}"))?;
 
     info!("Native Rollup L2 started, press Ctrl+C to stop");
@@ -754,8 +810,12 @@ pub fn get_operator_fee_config(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::{Json, Router, routing::post};
+    use ethrex_common::{genesis_utils::write_genesis_as_json, types::Genesis, utils::keccak};
+    use ethrex_config::networks::Network;
     use ethrex_p2p::{peer_table::TARGET_PEERS, sync::SnapVersion, types::NetworkConfig};
     use ethrex_storage::EngineType;
+    use serde_json::{Value, json};
 
     /// A peer handler whose peer table never gains a peer.
     fn peerless_handler(store: &Store, blockchain: Arc<Blockchain>) -> PeerHandler {
@@ -782,6 +842,156 @@ mod tests {
         )
         .expect("p2p context");
         PeerHandler::new(peer_table, RLPxInitiator::spawn(context))
+    }
+
+    /// A native rollup can keep its rollup store in memory only if its chain is in memory too.
+    #[test]
+    fn rollup_store_of_a_native_rollup_lasts_as_long_as_its_chain() {
+        let [on_disk, in_memory] = ["/data/native_l2", "memory"].map(Path::new);
+        let check = check_rollup_store_outlives_a_restart;
+        let error = check(on_disk, EngineTypeRollup::InMemory).expect_err("inputs would be lost");
+        assert!(error.to_string().contains("/data/native_l2"), "{error}");
+        check(in_memory, EngineTypeRollup::InMemory).expect("nothing outlives a restart");
+        #[cfg(feature = "l2-sql")]
+        for datadir in [on_disk, in_memory] {
+            check(datadir, EngineTypeRollup::SQL).expect("the inputs are on disk");
+        }
+    }
+
+    /// A rollup store that cannot be opened, or that is no database, is an error and not a panic.
+    #[cfg(feature = "l2-sql")]
+    #[tokio::test]
+    async fn rollup_store_that_cannot_be_opened_is_an_error() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let no_database = dir.path().join("rollup_store");
+        std::fs::write(&no_database, "no database".repeat(1_000)).expect("a file");
+        for path in [dir.path().join("missing/rollup_store"), no_database] {
+            let error = init_rollup_store(&path).await.expect_err("no rollup store");
+            let error = format!("{error:#}");
+            assert!(error.contains(&path.display().to_string()), "{error}");
+        }
+        let store = init_rollup_store(&dir.path().join("new")).await;
+        store.expect("a new rollup store");
+    }
+
+    /// The node stops before it makes the chain that its rollup store would not outlive.
+    #[cfg(not(feature = "l2-sql"))]
+    #[tokio::test]
+    async fn native_rollup_on_disk_does_not_start_with_its_rollup_store_in_memory() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let datadir = dir.path().join("native_l2");
+        let opts = L2Options {
+            node_opts: L1Options {
+                datadir: datadir.clone(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let error = init_native_rollup_l2(opts, None)
+            .await
+            .expect_err("a rollup store in memory");
+        assert!(error.to_string().contains("`l2-sql`"), "{error}");
+        assert!(!datadir.exists());
+    }
+
+    /// The node does not start with blocks to come that advance() would refuse, even if the genesis
+    /// block is the one that the contract has.
+    #[tokio::test]
+    async fn native_rollup_does_not_start_with_other_rules_than_advance() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/genesis/native_l2.json"
+        );
+        let mut genesis = Genesis::try_from(Path::new(path)).expect("the genesis of the fixture");
+        let genesis_hash = genesis.get_block().hash();
+        genesis.config.lstar_time = Some(u64::MAX);
+        assert_eq!(genesis.get_block().hash(), genesis_hash);
+        let dir = tempfile::tempdir().expect("a directory");
+        let genesis_path = dir.path().join("genesis.json");
+        write_genesis_as_json(genesis, &genesis_path).expect("a genesis file");
+        let opts = L2Options {
+            node_opts: L1Options {
+                datadir: dir.path().join("memory"),
+                network: Some(Network::GenesisPath(genesis_path)),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let error = init_native_rollup_l2(opts, None)
+            .await
+            .expect_err("a fork that EXECUTE does not have");
+        assert!(
+            error.to_string().contains("cannot schedule LStar"),
+            "{error}"
+        );
+    }
+
+    /// An L1 node on which every call returns `chain_id` if it is for `chainId()`, and nothing
+    /// otherwise.
+    async fn l1_with_chain_id(chain_id: String) -> Url {
+        let answer = move |Json(request): Json<Value>| {
+            let input = request["params"][0]["input"].as_str().expect("a call");
+            let selector = hex::encode(&keccak("chainId()")[..4]);
+            let result = if input.ends_with(&selector) {
+                chain_id.clone()
+            } else {
+                "0x".to_string()
+            };
+            async move { Json(json!({ "jsonrpc": "2.0", "id": request["id"], "result": result })) }
+        };
+        let router = Router::new().route("/", post(answer));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("a port");
+        let address = listener.local_addr().expect("an address");
+        tokio::spawn(async move { axum::serve(listener, router).await });
+        Url::parse(&format!("http://{address}")).expect("a URL")
+    }
+
+    /// The node starts only with the chain id that the contract settles blocks of. Another one in the
+    /// genesis leaves the genesis block, and its hash, as they are.
+    #[tokio::test]
+    async fn native_rollup_does_not_start_with_another_chain_id_than_the_contract() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/genesis/native_l2.json"
+        );
+        let genesis_path = Path::new(path);
+        let chain_id = Genesis::try_from(genesis_path)
+            .expect("the genesis of the fixture")
+            .config
+            .chain_id;
+        let other = format!("settles only blocks of the chain id {}", chain_id + 1);
+        for (returned, reason) in [
+            (format!("0x{:064x}", chain_id + 1), other.as_str()),
+            // The right number, in less than a word, and past 64 bits.
+            (format!("0x{chain_id:x}"), "a 32-byte word"),
+            (format!("0x01{chain_id:062x}"), "over 64 bits"),
+            ("0x".to_string(), "no native rollup contract at"),
+            // It goes on with the same one, and stops as `l2GasLimit()` returns nothing.
+            (format!("0x{chain_id:064x}"), "L2 gas limit"),
+        ] {
+            let dir = tempfile::tempdir().expect("a directory");
+            let mut opts = L2Options {
+                node_opts: L1Options {
+                    datadir: dir.path().join("memory"),
+                    network: Some(Network::GenesisPath(genesis_path.to_path_buf())),
+                    p2p_addr: Some("127.0.0.1".to_string()),
+                    ..L1Options::default_l2()
+                },
+                ..Default::default()
+            };
+            opts.sequencer_opts.eth_opts.rpc_url = vec![l1_with_chain_id(returned.clone()).await];
+            opts.sequencer_opts.native_rollup_opts.contract_address =
+                Some(Address::repeat_byte(0xc0));
+            let error = init_native_rollup_l2(opts, None)
+                .await
+                .expect_err("an L1 without the contract of the L2");
+            assert!(
+                format!("{error:#}").contains(reason),
+                "{returned}: {error:#}"
+            );
+        }
     }
 
     /// The L2 sync manager SHALL use the `--snap-version` the node was started

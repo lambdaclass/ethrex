@@ -4,6 +4,8 @@ mod integration_tests;
 #[cfg(feature = "l2")]
 mod native_rollup;
 #[cfg(feature = "l2")]
+mod native_rollup_contract;
+#[cfg(feature = "l2")]
 mod native_rollup_l1_messages_root;
 #[cfg(feature = "l2")]
 mod native_rollup_sol_offsets;

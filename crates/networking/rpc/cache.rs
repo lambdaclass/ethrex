@@ -670,18 +670,18 @@ impl LogFingerprint {
     }
 }
 
-/// What `eth_feeHistory` reports of one block, all of it fixed by the block's hash. The
-/// fields projected for the block after the range depend on the node's gas ceiling too,
-/// so they are not kept here.
+/// What `eth_feeHistory` reports of one block, all of it fixed by the block's hash and, on
+/// an L2, by the operator fee it was executed with. The fields projected for the block after
+/// the range depend on the node's gas ceiling too, so they are not kept here.
 #[derive(Debug, Clone)]
 pub(crate) struct FeeHistoryBlockEntry {
     pub(crate) base_fee_per_gas: u64,
     pub(crate) base_fee_per_blob_gas: U256,
     pub(crate) gas_used_ratio: f64,
     pub(crate) blob_gas_used_ratio: f64,
-    /// The effective priority fees of the block's transactions, sorted, once a fee history
-    /// with rewards has read the block's body.
-    pub(crate) sorted_priority_fees: Option<Arc<[u64]>>,
+    /// The block's [`sorted_priority_fees`](crate::sorted_priority_fees), once a fee history
+    /// with rewards has read the block's body and receipts.
+    pub(crate) sorted_priority_fees: Option<Arc<[(U256, u64)]>>,
 }
 
 impl FeeHistoryBlockEntry {
@@ -689,7 +689,7 @@ impl FeeHistoryBlockEntry {
         std::mem::size_of::<Self>().saturating_add(
             self.sorted_priority_fees
                 .as_ref()
-                .map_or(0, |fees| fees.len() * std::mem::size_of::<u64>()),
+                .map_or(0, |fees| std::mem::size_of_val(fees.as_ref())),
         )
     }
 }
@@ -1807,7 +1807,7 @@ mod tests {
         assert_eq!(cache.cached_transaction(&b, 0).unwrap(), "b0");
         assert!(cache.cached_transaction(&b, 1).is_none());
 
-        let entry = |base_fee_per_gas, fees: Option<Vec<u64>>| {
+        let entry = |base_fee_per_gas, fees: Option<Vec<(U256, u64)>>| {
             Arc::new(FeeHistoryBlockEntry {
                 base_fee_per_gas,
                 base_fee_per_blob_gas: U256::from(base_fee_per_gas),
@@ -1817,7 +1817,10 @@ mod tests {
             })
         };
         cache.insert_fee_history(a, entry(1, None));
-        cache.insert_fee_history(b, entry(2, Some(vec![1, 2, 3])));
+        cache.insert_fee_history(
+            b,
+            entry(2, Some(vec![(1.into(), 21_000), (2.into(), 42_000)])),
+        );
         assert!(
             cache
                 .cached_fee_history(&a)
@@ -1825,14 +1828,17 @@ mod tests {
                 .sorted_priority_fees
                 .is_none()
         );
-        cache.insert_fee_history(a, entry(1, Some(vec![4])));
+        cache.insert_fee_history(a, entry(1, Some(vec![(4.into(), 21_000)])));
         let upgraded = cache.cached_fee_history(&a).unwrap();
-        assert_eq!(upgraded.sorted_priority_fees.as_deref(), Some(&[4][..]));
+        assert_eq!(
+            upgraded.sorted_priority_fees.as_deref(),
+            Some(&[(U256::from(4), 21_000)][..])
+        );
         assert_eq!(cache.cached_fee_history(&b).unwrap().base_fee_per_gas, 2);
         // An entry is charged for its fees.
         assert_eq!(
-            entry(0, Some(vec![0; 10])).weight(),
-            entry(0, None).weight() + 10 * std::mem::size_of::<u64>()
+            entry(0, Some(vec![(U256::zero(), 0); 10])).weight(),
+            entry(0, None).weight() + 10 * std::mem::size_of::<(U256, u64)>()
         );
     }
 

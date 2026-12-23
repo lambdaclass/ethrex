@@ -66,8 +66,8 @@ pub fn migrate_transaction(tx: LibmdbxTransaction) -> Transaction {
             Transaction::EIP1559Transaction(EIP1559Transaction {
                 chain_id: tx.chain_id,
                 nonce: tx.nonce,
-                max_priority_fee_per_gas: tx.max_priority_fee_per_gas,
-                max_fee_per_gas: tx.max_fee_per_gas,
+                max_priority_fee_per_gas: tx.max_priority_fee_per_gas.into(),
+                max_fee_per_gas: tx.max_fee_per_gas.into(),
                 gas_limit: tx.gas_limit,
                 to: match tx.to {
                     LibmdbxTxKind::Create => TxKind::Create,
@@ -130,8 +130,8 @@ pub fn migrate_transaction(tx: LibmdbxTransaction) -> Transaction {
             Transaction::EIP4844Transaction(EIP4844Transaction {
                 chain_id: tx.chain_id,
                 nonce: tx.nonce,
-                max_priority_fee_per_gas: tx.max_priority_fee_per_gas,
-                max_fee_per_gas: tx.max_fee_per_gas,
+                max_priority_fee_per_gas: tx.max_priority_fee_per_gas.into(),
+                max_fee_per_gas: tx.max_fee_per_gas.into(),
                 gas: tx.gas,
                 to: tx.to,
                 value: tx.value,
@@ -152,8 +152,8 @@ pub fn migrate_transaction(tx: LibmdbxTransaction) -> Transaction {
             Transaction::EIP7702Transaction(EIP7702Transaction {
                 chain_id: tx.chain_id,
                 nonce: tx.nonce,
-                max_priority_fee_per_gas: tx.max_priority_fee_per_gas,
-                max_fee_per_gas: tx.max_fee_per_gas,
+                max_priority_fee_per_gas: tx.max_priority_fee_per_gas.into(),
+                max_fee_per_gas: tx.max_fee_per_gas.into(),
                 gas_limit: tx.gas_limit,
                 to: tx.to,
                 value: tx.value,

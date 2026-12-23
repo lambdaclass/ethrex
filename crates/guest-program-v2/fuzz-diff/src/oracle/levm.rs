@@ -392,7 +392,7 @@ fn parent(env: &Env, config: &ChainConfig) -> Option<BlockHeader> {
                     blob_gas_used: Some(blob_gas),
                     ..BlockHeader::default()
                 };
-                if calc_excess_blob_gas(&parent, schedule, fork) == excess {
+                if calc_excess_blob_gas(&parent, schedule, fork) == Some(excess) {
                     return Some(parent);
                 }
             }

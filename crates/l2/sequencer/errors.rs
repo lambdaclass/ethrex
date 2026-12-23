@@ -286,8 +286,6 @@ pub enum CommitterError {
     InternalError(#[from] ActorError),
     #[error("Retrieval Error: {0}")]
     RetrievalError(String),
-    #[error("Conversion Error: {0}")]
-    ConversionError(String),
     #[error("Unexpected Error: {0}")]
     UnexpectedError(String),
     #[error("Unreachable code reached: {0}")]

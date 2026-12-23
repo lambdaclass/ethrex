@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tracing::error;
 
-use super::{Bytes48, Receipt};
+use super::{Bytes48, Log, Receipt};
 use crate::constants::DEPOSIT_TOPIC;
 use crate::serde_utils;
 
@@ -34,9 +34,7 @@ impl<'de> Deserialize<'de> for EncodedRequests {
     where
         D: serde::Deserializer<'de>,
     {
-        Ok(EncodedRequests(serde_utils::bytes::deserialize(
-            deserializer,
-        )?))
+        serde_utils::data::deserialize(deserializer).map(EncodedRequests)
     }
 }
 
@@ -60,6 +58,11 @@ impl RLPDecode for EncodedRequests {
         let (bytes, rest) = RLPDecode::decode_unfinished(rlp)?;
         Ok((EncodedRequests(bytes), rest))
     }
+}
+
+/// Whether `log` makes an EIP-6110 deposit request: the deposit contract can emit other events.
+pub fn is_deposit_event(log: &Log, deposit_contract_address: Address) -> bool {
+    log.address == deposit_contract_address && log.topics.first() == Some(&*DEPOSIT_TOPIC)
 }
 
 #[derive(Clone, Debug)]
@@ -104,12 +107,7 @@ impl Requests {
 
         for r in receipts {
             for log in &r.logs {
-                if log.address == deposit_contract_address
-                    && log
-                        .topics
-                        .first()
-                        .is_some_and(|topic| topic == &*DEPOSIT_TOPIC)
-                {
+                if is_deposit_event(log, deposit_contract_address) {
                     deposits.push(Deposit::from_abi_byte_array(&log.data)?);
                 }
             }

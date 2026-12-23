@@ -16,10 +16,24 @@
 
 #![allow(clippy::unwrap_used)]
 
+use bytes::Bytes;
+use ethrex_common::constants::TX_MAX_GAS_LIMIT_AMSTERDAM;
 use ethrex_common::types::stateless_ssz::{
     Bytes20, ExecutionPayload, ExecutionRequests, NewPayloadRequest, SszExecutionWitness,
     SszStatelessInput, SszStatelessValidationResult,
 };
+use ethrex_common::types::{BlockHeader, ChainConfig, MAX_TX_SIZE};
+use ethrex_common::utils::keccak;
+use ethrex_common::{Address, U256};
+use ethrex_l2::sequencer::native_rollup::block_producer::{
+    RELAYER_GAS_BODY_ALLOWANCE, relayer_tx_gas_limit,
+};
+use ethrex_l2::sequencer::native_rollup::settlement::{
+    ADVANCE_BASE_GAS, ADVANCE_GAS_PER_INPUT_BYTE, ADVANCE_GAS_PER_L1_MESSAGE,
+    ADVANCE_TX_OVERHEAD_BYTES, BLOCK_INPUT_RESERVE, MIN_L2_GAS_LIMIT,
+};
+use ethrex_l2::sequencer::native_rollup::types::L1Message;
+use ethrex_levm::execute_precompile::EXECUTE_GAS_PER_WITNESS_BYTE;
 use libssz::SszEncode;
 
 /// Path to the contract, relative to this test crate's manifest dir (`<repo>/test`).
@@ -275,37 +289,107 @@ fn sol_result_offsets_match_encoding() {
     );
 }
 
-/// Drift guard for the relayer-gas overhead constant, which is duplicated in
-/// Solidity (`NativeRollup.sol`) and Rust (`block_producer.rs`). `sendL1Message`'s
-/// includability cap and the producer's relayer-tx sizing both use it and MUST
-/// agree — a silent drift wedges the bridge (Rust > Sol) or makes a valid message
-/// un-includable (Sol > Rust). This pins the `.sol` value to the Rust source of
-/// truth, the same way `sol_ep_offsets_match_encoding` pins the SSZ offsets.
+/// Drift guard for the relayer-gas constants, which `sendL1Message`'s includability cap and the
+/// producer's relayer-tx sizing (`relayer_tx_gas_limit` in `block_producer.rs`) both use. A
+/// silent drift wedges the bridge (Rust > Sol) or refuses a valid message (Sol > Rust). For
+/// messages of several data sizes, at the lowest and the highest gas limit `sendL1Message`
+/// accepts, the producer's gas limit is what the contract takes it to be, and fits in a block.
 #[test]
-fn sol_relayer_gas_allowance_matches_rust() {
+fn sol_relayer_gas_matches_rust() {
     let src = read_contract();
-    let sol = sol_uint_const(&src, "RELAYER_GAS_BODY_ALLOWANCE") as u64;
+    let sol = |name| sol_uint_const(&src, name) as u64;
     assert_eq!(
-        sol,
-        ethrex_l2::sequencer::native_rollup::block_producer::RELAYER_GAS_BODY_ALLOWANCE,
+        sol("RELAYER_GAS_BODY_ALLOWANCE"),
+        RELAYER_GAS_BODY_ALLOWANCE,
         "RELAYER_GAS_BODY_ALLOWANCE drifted between NativeRollup.sol and block_producer.rs"
     );
+    // The constructor takes an `l2GasLimit` that leaves 1 gas to forward, which is 63/64 of what is
+    // over the relayer tx's own gas, rounded down.
+    let overhead_without_data = sol("RELAYER_GAS_BODY_ALLOWANCE")
+        + sol("RELAYER_TX_BASE_GAS")
+        + sol("RELAYER_CALLDATA_GAS_PER_BYTE") * sol("RELAYER_CALLDATA_FIXED_BYTES");
+    assert_eq!(MIN_L2_GAS_LIMIT, overhead_without_data + 2);
+    let chain_config = ChainConfig {
+        amsterdam_time: Some(0),
+        ..Default::default()
+    };
+    for l2_gas_limit in [1_000_000, 15_000_000, sol("L1_TX_REGULAR_GAS_CAP")] {
+        let header = BlockHeader {
+            gas_limit: l2_gas_limit,
+            ..Default::default()
+        };
+        let mut accepted = 0;
+        for (data_len, byte) in [
+            (0_u64, 0),
+            (1, 0),
+            (32, 0xff),
+            (33, 0xff),
+            (5_000, 0),
+            (5_000, 0xff),
+            (200_000, 0),
+            (200_000, 0xff),
+        ] {
+            // `_relayerTxOverhead` and `sendL1Message` in the contract.
+            let overhead = sol("RELAYER_GAS_BODY_ALLOWANCE")
+                + sol("RELAYER_TX_BASE_GAS")
+                + sol("RELAYER_CALLDATA_GAS_PER_BYTE")
+                    * (sol("RELAYER_CALLDATA_FIXED_BYTES") + data_len.div_ceil(32) * 32);
+            let relayer_gas = |gas_limit| {
+                let data = Bytes::from(vec![byte; data_len as usize]);
+                let message = L1Message {
+                    sender: Address::repeat_byte(0x11),
+                    to: Address::repeat_byte(0x22),
+                    refund_to: Address::repeat_byte(0x33),
+                    nonce: U256::MAX,
+                    value: U256::MAX,
+                    gas_limit,
+                    data_hash: keccak(&data),
+                    data,
+                };
+                relayer_tx_gas_limit(&message, &header, &chain_config)
+            };
+            let case = format!("{data_len} bytes of {byte:#x}, l2GasLimit {l2_gas_limit}");
+            if overhead >= l2_gas_limit {
+                assert_eq!(relayer_gas(1), None, "{case}");
+                continue;
+            }
+            accepted += 1;
+            assert_eq!(relayer_gas(1), Some(overhead + 1), "{case}");
+            let highest = (l2_gas_limit - overhead) * 63 / 64;
+            let highest_gas = overhead + highest * 64 / 63;
+            assert!(highest_gas <= l2_gas_limit, "{case}");
+            assert_eq!(relayer_gas(highest), Some(highest_gas), "{case}");
+        }
+        assert!(accepted >= 4, "l2GasLimit {l2_gas_limit}");
+    }
 }
 
-/// Drift guard for the `l2GasLimit` upper bound. `advance()` re-executes the L2
-/// block inside a single L1 transaction, so the contract's `MAX_L2_GAS_LIMIT` must
-/// equal the L1 per-transaction gas cap (EIP-7825, `TX_MAX_GAS_LIMIT_AMSTERDAM`).
-/// If the Rust constant changes, this pins the `.sol` copy to it so the two can't
-/// silently drift and let a too-large (unadvanceable) `l2GasLimit` be deployed.
+/// Drift guard for what settling a block costs, which bounds `l2GasLimit` and the data of a
+/// message in the contract, and what the producer puts in a block. If they drift, the contract
+/// takes an `l2GasLimit` or a message whose blocks no `advance()` can settle, or the producer
+/// makes such a block.
 #[test]
-fn sol_max_l2_gas_limit_matches_rust() {
+fn sol_settlement_gas_matches_rust() {
     let src = read_contract();
-    let sol = sol_uint_const(&src, "MAX_L2_GAS_LIMIT") as u64;
-    assert_eq!(
-        sol,
-        ethrex_common::constants::TX_MAX_GAS_LIMIT_AMSTERDAM,
-        "MAX_L2_GAS_LIMIT in NativeRollup.sol drifted from TX_MAX_GAS_LIMIT_AMSTERDAM"
-    );
+    for (name, rust) in [
+        ("L1_TX_REGULAR_GAS_CAP", TX_MAX_GAS_LIMIT_AMSTERDAM),
+        ("ADVANCE_BASE_GAS", ADVANCE_BASE_GAS),
+        ("ADVANCE_GAS_PER_INPUT_BYTE", ADVANCE_GAS_PER_INPUT_BYTE),
+        ("ADVANCE_GAS_PER_L1_MESSAGE", ADVANCE_GAS_PER_L1_MESSAGE),
+        ("EXECUTE_GAS_PER_INPUT_BYTE", EXECUTE_GAS_PER_WITNESS_BYTE),
+        ("BLOCK_INPUT_RESERVE", BLOCK_INPUT_RESERVE as u64),
+        ("L1_TX_MAX_SIZE", MAX_TX_SIZE as u64),
+        (
+            "ADVANCE_TX_OVERHEAD_BYTES",
+            ADVANCE_TX_OVERHEAD_BYTES as u64,
+        ),
+    ] {
+        let sol = sol_uint_const(&src, name) as u64;
+        assert_eq!(
+            sol, rust,
+            "{name} drifted between NativeRollup.sol and Rust"
+        );
+    }
 }
 
 /// The deployed contract rejects any proof whose schema id is not its own compiled-in

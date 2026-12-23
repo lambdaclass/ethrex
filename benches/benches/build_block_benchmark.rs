@@ -165,8 +165,8 @@ async fn fill_mempool(b: &Blockchain, accounts: Vec<SecretKey>) {
                 nonce: n,
                 value: 1_u64.into(),
                 gas_limit: 250000_u64,
-                max_fee_per_gas: u64::MAX,
-                max_priority_fee_per_gas: 10_u64,
+                max_fee_per_gas: u64::MAX.into(),
+                max_priority_fee_per_gas: 10_u64.into(),
                 chain_id: 9,
                 to: TxKind::Call(H160::random()),
                 ..Default::default()

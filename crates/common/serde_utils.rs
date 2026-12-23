@@ -16,9 +16,68 @@ fn hex_or_dec_digits(value: &str) -> Option<(&str, u32)> {
     (!digits.is_empty() && digits.chars().all(|c| c.is_digit(radix))).then_some((digits, radix))
 }
 
+/// Reads a string with `parse`. The error names the form `expected` and does not quote the
+/// string, which can be as long as the request it came in.
+fn deserialize_text<'de, D, T>(
+    d: D,
+    expected: &'static str,
+    parse: fn(&str) -> Option<T>,
+) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct TextVisitor<T> {
+        expected: &'static str,
+        parse: fn(&str) -> Option<T>,
+    }
+
+    impl<T> serde::de::Visitor<'_> for TextVisitor<T> {
+        type Value = T;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+            formatter.write_str(self.expected)
+        }
+
+        fn visit_str<E: Error>(self, text: &str) -> Result<T, E> {
+            (self.parse)(text).ok_or_else(|| E::custom(format!("expected {}", self.expected)))
+        }
+    }
+
+    d.deserialize_str(TextVisitor { expected, parse })
+}
+
+/// The hex digits of an Engine API `QUANTITY`: exactly one `0x`, then hex digits of either
+/// case with no leading zero, and `0x0` for zero (execution-apis common.md, "Encoding").
+fn quantity_digits(text: &str) -> Option<&str> {
+    let digits = text.strip_prefix("0x")?;
+    let canonical = digits == "0" || !(digits.is_empty() || digits.starts_with('0'));
+    (canonical && digits.bytes().all(|digit| digit.is_ascii_hexdigit())).then_some(digits)
+}
+
 pub mod u256 {
     use super::*;
     use ethereum_types::U256;
+
+    /// A 256-bit Engine API `QUANTITY`, read strictly.
+    pub mod quantity {
+        use super::*;
+
+        pub fn deserialize<'de, D>(d: D) -> Result<U256, D::Error>
+        where
+            D: Deserializer<'de>,
+        {
+            deserialize_text(d, "a 0x-prefixed 256-bit quantity", |text| {
+                U256::from_str_radix(quantity_digits(text)?, 16).ok()
+            })
+        }
+
+        pub fn serialize<S>(value: &U256, serializer: S) -> Result<S::Ok, S::Error>
+        where
+            S: Serializer,
+        {
+            serializer.serialize_str(&format!("{value:#x}"))
+        }
+    }
 
     pub mod dec_str {
         use super::*;
@@ -167,16 +226,38 @@ pub mod u256 {
             Option::<String>::serialize(&value.map(|v| format!("{v:#x}")), serializer)
         }
 
+        /// Accepts a hex string and a JSON integer, and takes `null` and an empty string as
+        /// absent, as [`u64::hex_str_opt`](super::super::u64::hex_str_opt) does, so a field
+        /// can be widened without rejecting requests it used to take. A boolean, an array or
+        /// an object is an error, not an absent value.
         pub fn deserialize<'de, D>(d: D) -> Result<Option<U256>, D::Error>
         where
             D: Deserializer<'de>,
         {
-            let value = Option::<String>::deserialize(d)?;
-            match value {
-                Some(s) if !s.is_empty() => U256::from_str_radix(s.trim_start_matches("0x"), 16)
-                    .map_err(|_| D::Error::custom("Failed to deserialize U256 value"))
-                    .map(Some),
-                _ => Ok(None),
+            let invalid = || D::Error::custom("Failed to deserialize U256 value");
+            match Option::<serde_json::Value>::deserialize(d)? {
+                None | Some(serde_json::Value::Null) => Ok(None),
+                Some(serde_json::Value::String(s)) if s.is_empty() => Ok(None),
+                Some(serde_json::Value::String(s)) => {
+                    let digits = s.trim_start_matches("0x");
+                    if digits.is_empty() {
+                        return Err(invalid());
+                    }
+                    U256::from_str_radix(digits, 16)
+                        .map(Some)
+                        .map_err(|_| invalid())
+                }
+                // Integers above `u64::MAX` reach here as floats, which are not exact.
+                Some(serde_json::Value::Number(n)) => {
+                    n.as_u64().map(|n| Some(n.into())).ok_or_else(invalid)
+                }
+                Some(
+                    serde_json::Value::Bool(_)
+                    | serde_json::Value::Array(_)
+                    | serde_json::Value::Object(_),
+                ) => Err(D::Error::custom(
+                    "Expected a hex string or an integer for a U256 value",
+                )),
             }
         }
     }
@@ -288,6 +369,45 @@ pub mod u64 {
 
     use super::*;
 
+    /// A 64-bit `QUANTITY` of the Engine API (execution-apis common.md, encoding): a
+    /// `0x`-prefixed hex string with the fewest digits, so zero is `0x0` and no other value
+    /// starts with a zero digit. Nothing else is read as one, unlike with [`hex_str`], which
+    /// also reads one without its `0x`, with the prefix repeated, or with leading zeros.
+    pub mod quantity {
+        use super::*;
+
+        pub use super::hex_str::serialize;
+
+        pub fn deserialize<'de, D>(d: D) -> Result<u64, D::Error>
+        where
+            D: Deserializer<'de>,
+        {
+            deserialize_text(d, "a 0x-prefixed 64-bit quantity", |text| {
+                u64::from_str_radix(quantity_digits(text)?, 16).ok()
+            })
+        }
+    }
+
+    /// [`quantity`] for an optional field: a missing one or `null` is `None`, and anything
+    /// else, a JSON number or an empty string included, must be a quantity.
+    pub mod quantity_opt {
+        use serde::Deserialize;
+
+        use super::*;
+
+        pub use super::hex_str_opt::serialize;
+
+        #[derive(Deserialize)]
+        struct Quantity(#[serde(with = "super::quantity")] u64);
+
+        pub fn deserialize<'de, D>(d: D) -> Result<Option<u64>, D::Error>
+        where
+            D: Deserializer<'de>,
+        {
+            Ok(Option::<Quantity>::deserialize(d)?.map(|Quantity(value)| value))
+        }
+    }
+
     pub mod hex_str {
         use super::*;
 
@@ -350,35 +470,6 @@ pub mod u64 {
             let text = std::str::from_utf8(&buf[start..])
                 .map_err(<S::Error as serde::ser::Error>::custom)?;
             serializer.serialize_str(text)
-        }
-    }
-    /// A `QUANTITY` of the Engine API (execution-apis common.md, encoding): a `0x`-prefixed
-    /// hex string with the fewest digits, so zero is `0x0` and no other value starts with a
-    /// zero digit. Nothing else is read as one, unlike with [`hex_str`].
-    pub mod quantity {
-        use super::*;
-
-        pub fn deserialize<'de, D>(d: D) -> Result<u64, D::Error>
-        where
-            D: Deserializer<'de>,
-        {
-            let value = String::deserialize(d)?;
-            value
-                .strip_prefix("0x")
-                .filter(|digits| {
-                    // `from_str_radix` takes a sign.
-                    digits.bytes().all(|digit| digit.is_ascii_hexdigit())
-                        && (*digits == "0" || !digits.starts_with('0'))
-                })
-                .and_then(|digits| u64::from_str_radix(digits, 16).ok())
-                .ok_or_else(|| D::Error::custom(format!("{value:?} is not a u64 quantity")))
-        }
-
-        pub fn serialize<S>(value: &u64, serializer: S) -> Result<S::Ok, S::Error>
-        where
-            S: Serializer,
-        {
-            super::hex_str::serialize(value, serializer)
         }
     }
 
@@ -652,6 +743,53 @@ pub mod vec_u8 {
         S: Serializer,
     {
         serializer.serialize_str(&format!("0x{:x}", Bytes::copy_from_slice(value)))
+    }
+}
+
+/// Whether `text` is Engine API `DATA`: exactly one `0x`, then an even number of hex digits
+/// of either case and nothing else (execution-apis common.md, "Encoding").
+pub fn is_data(text: &str) -> bool {
+    text.strip_prefix("0x")
+        .is_some_and(|digits| digits.len() % 2 == 0 && hex_simd::check(digits.as_bytes()).is_ok())
+}
+
+/// Engine API `DATA`, read strictly, as [`is_data`] tells it: [`bytes`] also reads a string
+/// without its `0x` or with the prefix repeated.
+pub mod data {
+    use ::bytes::Bytes;
+
+    use super::*;
+
+    pub use super::bytes::serialize;
+
+    pub fn deserialize<'de, D>(d: D) -> Result<Bytes, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserialize_text(d, "0x-prefixed hex data", |text| {
+            hex_simd::decode_to_vec(text.strip_prefix("0x")?)
+                .ok()
+                .map(Bytes::from)
+        })
+    }
+
+    /// `DATA` of a fixed width, such as a hash or an address: exactly one `0x`, then as many
+    /// digits as fill `T`. The deserializers of the hash types also read it without its `0x`.
+    pub fn deserialize_fixed<'de, D, T>(d: D) -> Result<T, D::Error>
+    where
+        D: Deserializer<'de>,
+        T: Default + AsMut<[u8]>,
+    {
+        deserialize_text(d, "0x-prefixed hex data of a fixed width", |text| {
+            let digits = text.strip_prefix("0x")?;
+            let mut value = T::default();
+            let bytes = value.as_mut();
+            if digits.len() != 2 * bytes.len() {
+                return None;
+            }
+            hex_simd::decode(digits.as_bytes(), hex_simd::Out::from_slice(bytes)).ok()?;
+            Some(value)
+        })
     }
 }
 
@@ -1124,6 +1262,155 @@ pub mod block_access_list {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn data_is_one_0x_prefix_and_pairs_of_hex_digits() {
+        let read = |text: &str| {
+            let json = serde_json::to_string(text).unwrap();
+            data::deserialize(&mut serde_json::Deserializer::from_str(&json))
+        };
+        for (text, bytes) in [
+            ("0x", &[][..]),
+            ("0x02", &[0x02]),
+            ("0xAbcD", &[0xab, 0xcd]),
+            (
+                "0x0123456789abcdefABCDEF",
+                &[
+                    1, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0xab, 0xcd, 0xef,
+                ],
+            ),
+        ] {
+            assert!(is_data(text), "{text}");
+            assert_eq!(read(text).unwrap().as_ref(), bytes, "{text}");
+        }
+        for text in [
+            "", "02", "0x0x02", "0x0x", "0x2", "0X02", "0xzz", " 0x02", "0x02 ", "0x 02",
+        ] {
+            assert!(!is_data(text), "{text:?}");
+            assert!(read(text).is_err(), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn fixed_width_data_is_one_0x_prefix_and_exactly_the_digits_of_its_width() {
+        fn check<T>(width: usize)
+        where
+            T: Default + AsMut<[u8]> + AsRef<[u8]>,
+        {
+            let read = |text: String| {
+                let json = serde_json::to_string(&text).unwrap();
+                data::deserialize_fixed::<_, T>(&mut serde_json::Deserializer::from_str(&json)).ok()
+            };
+            let digits = "aB".repeat(width);
+            let value = read(format!("0x{digits}")).unwrap();
+            assert_eq!(value.as_ref(), vec![0xab; width]);
+
+            let short = &digits[2..];
+            for text in [
+                String::new(),
+                "0x".to_string(),
+                digits.clone(),
+                format!("0X{digits}"),
+                format!("0x0x{digits}"),
+                format!("0x0x{short}"),
+                format!("0x{short}"),
+                format!("0x{}", &digits[1..]),
+                format!("0x{digits}a"),
+                format!("0x{digits}ab"),
+                format!("0x{short}zz"),
+                format!(" 0x{digits}"),
+            ] {
+                assert!(read(text.clone()).is_none(), "{width} bytes: {text:?}");
+            }
+            for json in ["null", "0", "[]", "{}"] {
+                let mut json = serde_json::Deserializer::from_str(json);
+                assert!(data::deserialize_fixed::<_, T>(&mut json).is_err());
+            }
+        }
+        check::<ethereum_types::Address>(20);
+        check::<ethereum_types::H256>(32);
+        check::<ethereum_types::Bloom>(256);
+    }
+
+    #[test]
+    fn quantities_are_one_0x_prefix_and_hex_digits_without_a_leading_zero() {
+        fn read<T>(
+            json: &str,
+            deserialize: impl FnOnce(
+                &mut serde_json::Deserializer<serde_json::de::StrRead<'_>>,
+            ) -> Result<T, serde_json::Error>,
+        ) -> Option<T> {
+            deserialize(&mut serde_json::Deserializer::from_str(json)).ok()
+        }
+        for (json, value) in [
+            (r#""0x0""#, 0),
+            (r#""0x1f""#, 0x1f),
+            (r#""0xAbC""#, 0xabc),
+            (r#""0xffffffffffffffff""#, core::primitive::u64::MAX),
+        ] {
+            assert_eq!(read(json, |d| u64::quantity::deserialize(d)), Some(value));
+            assert_eq!(
+                read(json, |d| u64::quantity_opt::deserialize(d)),
+                Some(Some(value))
+            );
+            assert_eq!(
+                read(json, |d| u256::quantity::deserialize(d)),
+                Some(value.into())
+            );
+        }
+        for json in [
+            r#""""#,
+            r#""0x""#,
+            r#""0x00""#,
+            r#""0x01""#,
+            r#""1""#,
+            r#""0x0x1""#,
+            r#""0X1""#,
+            r#""0xg""#,
+            r#""0x+1""#,
+            r#""-0x1""#,
+            r#"" 0x1""#,
+            "0",
+            "1",
+            "true",
+            "[]",
+            "{}",
+        ] {
+            assert_eq!(
+                read(json, |d| u64::quantity::deserialize(d)),
+                None,
+                "{json}"
+            );
+            assert_eq!(
+                read(json, |d| u64::quantity_opt::deserialize(d)),
+                None,
+                "{json}"
+            );
+            assert_eq!(
+                read(json, |d| u256::quantity::deserialize(d)),
+                None,
+                "{json}"
+            );
+        }
+        assert_eq!(
+            read("null", |d| u64::quantity_opt::deserialize(d)),
+            Some(None)
+        );
+
+        let above_u64 = r#""0x10000000000000000""#;
+        assert_eq!(read(above_u64, |d| u64::quantity::deserialize(d)), None);
+        assert_eq!(
+            read(above_u64, |d| u256::quantity::deserialize(d)),
+            Some(ethereum_types::U256::one() << 64)
+        );
+        let max = format!(r#""0x{}""#, "f".repeat(64));
+        assert_eq!(
+            read(&max, |d| u256::quantity::deserialize(d)),
+            Some(ethereum_types::U256::MAX)
+        );
+        let above_u256 = format!(r#""0x1{}""#, "0".repeat(64));
+        assert_eq!(read(&above_u256, |d| u256::quantity::deserialize(d)), None);
+    }
 
     #[test]
     fn decode_hex_into_reuses_buffer_and_rejects_invalid_inputs() {

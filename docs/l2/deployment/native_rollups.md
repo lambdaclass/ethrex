@@ -25,18 +25,20 @@ This guide covers how to deploy a native rollup L2 using ethrex. Native rollups 
 │         L2 (ethrex native)       │
 │                                  │
 │  NativeL1Watcher                 │
-│    └─ polls L1 for new messages  │
+│    └─ polls finalized L1 blocks  │
+│       for new messages           │
 │                                  │
 │  NativeBlockProducer             │
 │    ├─ builds relayer txs for     │
 │    │  L1 messages                │
 │    ├─ sets parent_beacon_block   │
 │    │  _root = Merkle root        │
-│    └─ produces L2 blocks         │
+│    ├─ produces L2 blocks         │
+│    └─ stores each block's SSZ    │
+│       StatelessInput             │
 │                                  │
 │  NativeL1Advancer               │
-│    ├─ generates execution witness│
-│    ├─ encodes SSZ StatelessInput │
+│    ├─ reads StatelessInput       │
 │    └─ calls advance() on L1      │
 │                                  │
 │  Predeploys:                     │
@@ -46,11 +48,11 @@ This guide covers how to deploy a native rollup L2 using ethrex. Native rollups 
 
 The three L2 GenServer actors run as concurrent tasks:
 
-- **NativeL1Watcher** — Polls the L1 NativeRollup.sol contract at regular intervals for `L1MessageRecorded` events and forwards them to the NativeBlockProducer via `EnqueueL1Messages` actor messages (there is no shared queue; the producer owns a private message queue). It scans L1 logs in configurable block ranges and parses the event data (sender, recipient, value, gas limit, calldata, nonce).
+- **NativeL1Watcher** — Polls the L1 NativeRollup.sol contract at regular intervals for `L1MessageRecorded` events and forwards them to the NativeBlockProducer via `EnqueueL1Messages` actor messages (there is no shared queue; the producer owns a private message queue). It scans L1 logs in configurable block ranges, from the block that has the contract, and parses the event data (sender, recipient, beneficiary, value, gas limit, calldata, nonce). It takes that block from the finalized L1 chain too, as a reorg can move the deployment to an earlier one, so it reads nothing until the deployment is finalized. It reads only finalized L1 blocks: an L2 block commits to the messages it processes, so one from an L1 block that a reorg replaces could never be settled. On a public L1, a message reaches the L2 after its block is finalized; an L1 started with `--dev` finalizes every block at once.
 
-- **NativeBlockProducer** — Produces L2 blocks every `block_time_ms` milliseconds. It first consumes pending L1 messages from its own queue, builds signed relayer transactions to execute those messages via the L2Bridge contract, then fills remaining block gas with regular mempool transactions. It sets `parent_beacon_block_root` in the block header to the L1 messages Merkle root, which the EIP-4788 system contract stores at `BEACON_ROOTS_ADDRESS` during block processing.
+- **NativeBlockProducer** — Produces L2 blocks every `block_time_ms` milliseconds. It first consumes pending L1 messages from its own queue, builds signed relayer transactions to execute those messages via the L2Bridge contract, then fills remaining block gas with regular mempool transactions. It sets `parent_beacon_block_root` in the block header to the L1 messages Merkle root, which the EIP-4788 system contract stores at `BEACON_ROOTS_ADDRESS` during block processing. For each block it generates the execution witness, encodes it as SSZ `StatelessInput`, and stores it in the rollup store before the block is canonical. If the block then cannot be made canonical, it tries again with the same block at each tick, and makes no other in its place; if it could not store the block, it removes the input before it makes another. If the L2 has processed another message than the one the L1 has for the same nonce, it stops with an error, as no later block could be settled.
 
-- **NativeL1Advancer** — Reads produced L2 blocks from the Store, generates an execution witness, encodes it as SSZ `StatelessInput`, and submits it to NativeRollup.sol via `advance()`. The contract forwards the SSZ to the EXECUTE precompile which calls `verify_stateless_new_payload`.
+- **NativeL1Advancer** — Reads produced L2 blocks from the Store and their `StatelessInput`s from the rollup store, and submits them to NativeRollup.sol via `advance()`. An input is kept until its block is settled in a finalized L1 block, so the L2 can be any number of blocks ahead of the L1, and can restart. That needs a build with `l2-sql`, which keeps the rollup store on disk: without it, the node starts only with its chain in memory too (`--datadir memory`), and never with `--dev`, whose chain is always on disk. The contract forwards the SSZ to the EXECUTE precompile which calls `verify_stateless_new_payload`.
 
 ## Prerequisites
 
@@ -126,8 +128,24 @@ Deploy `NativeRollup.sol` to L1 and generate the L2 genesis:
 > **`--l2-gas-limit`**: `advance()` re-executes the whole L2 block inside a single
 > L1 transaction, so this value must stay under the L1 per-transaction gas cap
 > (EIP-7825, 16,777,216) with headroom for the precompile's witness/bookkeeping
-> gas. `15000000` is the tested value; the deployer rejects anything above the cap
-> and the immutable contract enforces the same bound in its constructor.
+> gas. `15000000` is the tested value; the deployer rejects anything above 15,339,072,
+> or below 418,506, with which no block could deliver an L1 message, and the immutable
+> contract enforces the same bounds in its constructor.
+> What the value leaves under the cap pays for the block's transactions and witness:
+> about 43 KB with `15000000`. With `12000000` or less, it is the 130,816 bytes that one
+> L1 transaction can carry (see
+> [What a block can have](../../vm/levm/native_rollups.md#what-a-block-can-have)).
+> It must also be the `gasLimit` of the L2 genesis, as in `native_l2.json`: `advance()`
+> settles only blocks with this gas limit. The deployer stops with an error if block 1
+> cannot have it, and so does the block producer while the parent's is too far from it.
+> The genesis has to activate every fork up to Amsterdam from its own block on, and schedule no
+> later one, as the EXECUTE precompile checks all blocks by Amsterdam's rules, whatever the chain
+> config of the L2. Osaka and the blob forks BPO1 and BPO2 can be left out, if the blob schedule in
+> force is BPO2's. The deposit contract has to be the zero address, for none, or mainnet's
+> `0x00000000219ab540356cBB839Cbe05303d7705Fa`, which is the one that the precompile has. The
+> deployer stops with an error otherwise, and so does the L2 node when it starts. The node also stops
+> if the chain id of the genesis is not the `chainId()` of the contract, which settles the blocks of no
+> other.
 >
 > **`--native-rollups.finality-delay 0`**: instant finality, **local demo only**.
 > The value is baked immutably into the contract, has no default, and a production
@@ -210,11 +228,12 @@ DEPOSIT_TO=0x6f4c950442e1af093bcff730381e63ae9171b87a
 # Check L2 balance is 0
 rex balance $DEPOSIT_TO --rpc-url http://localhost:1729
 
-# Deposit 1 ETH via sendL1Message(to, gasLimit, data)
+# Deposit 1 ETH via sendL1Message(to, refundTo, gasLimit, data)
+# refundTo can reclaim the ETH on L2 if the call to `to` fails (see Step 4)
 # Note: --value is in wei (1 ETH = 1000000000000000000)
 rex send $ETHREX_NATIVE_ROLLUP_CONTRACT_ADDRESS \
-  "sendL1Message(address,uint256,bytes)" \
-  $DEPOSIT_TO 105000 "" \
+  "sendL1Message(address,address,uint256,bytes)" \
+  $DEPOSIT_TO $DEPOSIT_TO 105000 "" \
   --value 1000000000000000000 \
   --rpc-url http://localhost:8545 \
   -k 0xbcdf20249abf0ed6d944c0288fad489e33f66b3960d9e6229c1cd214ed3bbe31
@@ -247,8 +266,8 @@ rex call $COUNTER "count()" --rpc-url http://localhost:1729
 # Send an L1 message that calls increment() on the counter
 # increment() selector = 0xd09de08a (pass without 0x prefix as bytes arg)
 rex send $ETHREX_NATIVE_ROLLUP_CONTRACT_ADDRESS \
-  "sendL1Message(address,uint256,bytes)" \
-  $COUNTER 105000 d09de08a \
+  "sendL1Message(address,address,uint256,bytes)" \
+  $COUNTER $DEPOSIT_TO 300000 d09de08a \
   --value 0 \
   --rpc-url http://localhost:8545 \
   -k 0xbcdf20249abf0ed6d944c0288fad489e33f66b3960d9e6229c1cd214ed3bbe31
@@ -256,6 +275,19 @@ rex send $ETHREX_NATIVE_ROLLUP_CONTRACT_ADDRESS \
 # Wait ~10 seconds for the L2 to process the L1 message, then check:
 rex call $COUNTER "count()" --rpc-url http://localhost:1729
 # Should return 1
+```
+
+If the call of a message fails on L2, the bridge keeps its ETH for the `refundTo` of the message, and not for the contract that was called, which may have no way to ask for it. `refundTo` reclaims it on L2:
+
+```shell
+# What the bridge keeps for the beneficiary
+rex call 0x000000000000000000000000000000000000fffd \
+  "recoverableBalance(address)" $DEPOSIT_TO --rpc-url http://localhost:1729
+
+# Reclaim it (reverts if there is nothing)
+rex send 0x000000000000000000000000000000000000fffd "claimRecoverable()" \
+  --rpc-url http://localhost:1729 \
+  -k 0x0000000000000000000000000000000000000000000000000000000000000042
 ```
 
 ### Step 5: Withdraw ETH (L2 → L1)

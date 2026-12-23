@@ -72,6 +72,7 @@ use crate::testing::BuildBlockV1Request;
 use crate::tracing::{
     TraceBlockByHashRequest, TraceBlockByNumberRequest, TraceCallRequest, TraceTransactionRequest,
 };
+use crate::types::payload::{ExpectedBlobVersionedHashes, ParentBeaconBlockRoot};
 use crate::types::transaction::SendRawTransactionRequest;
 use crate::utils::{
     BorrowedRpcRequest, CappedSeqVisitor, RpcErr, RpcErrorMetadata, RpcErrorResponse, RpcNamespace,
@@ -391,12 +392,12 @@ impl<'de> DeserializeSeed<'de> for PreparsedNewPayloadParamsSeed<'_> {
                         > = seq
                             .next_element()?
                             .ok_or_else(|| serde::de::Error::invalid_length(0, &self))?;
-                        let expected_blob_versioned_hashes: Vec<ethrex_common::H256> = seq
+                        let ExpectedBlobVersionedHashes(expected_blob_versioned_hashes) = seq
                             .next_element()?
                             .ok_or_else(|| serde::de::Error::invalid_length(1, &self))?;
-                        let parent_beacon_block_root: ethrex_common::H256 = seq
-                            .next_element()?
-                            .ok_or_else(|| serde::de::Error::invalid_length(2, &self))?;
+                        let ParentBeaconBlockRoot(parent_beacon_block_root) =
+                            seq.next_element()?
+                                .ok_or_else(|| serde::de::Error::invalid_length(2, &self))?;
                         let execution_requests = if self.is_v4 {
                             let reqs: Vec<ethrex_common::types::requests::EncodedRequests> = seq
                                 .next_element()?
@@ -1232,9 +1233,9 @@ pub(crate) trait RawRpcHandler: RpcHandler {
 
 /// Records the duration and outcome of `call` in the RPC metrics, as
 /// [`RpcHandler::call`] does.
-pub(crate) async fn record_rpc_call<F>(req: &RpcRequest, call: F) -> Result<RpcOutput, RpcErr>
+pub(crate) async fn record_rpc_call<T, F>(req: &RpcRequest, call: F) -> Result<T, RpcErr>
 where
-    F: std::future::Future<Output = Result<RpcOutput, RpcErr>>,
+    F: std::future::Future<Output = Result<T, RpcErr>>,
 {
     let namespace = match req.namespace() {
         Ok(RpcNamespace::Engine) => "engine",
@@ -5559,8 +5560,8 @@ mod tests {
             sign(Transaction::EIP1559Transaction(EIP1559Transaction {
                 chain_id: 1,
                 nonce: 0,
-                max_priority_fee_per_gas: 1,
-                max_fee_per_gas: 2,
+                max_priority_fee_per_gas: U256::from(1u64),
+                max_fee_per_gas: U256::from(2u64),
                 gas_limit: 21_000,
                 value: U256::from(3),
                 ..Default::default()
@@ -5568,8 +5569,8 @@ mod tests {
             sign(Transaction::EIP4844Transaction(EIP4844Transaction {
                 chain_id: 1,
                 nonce: 1,
-                max_priority_fee_per_gas: 1,
-                max_fee_per_gas: 2,
+                max_priority_fee_per_gas: U256::from(1u64),
+                max_fee_per_gas: U256::from(2u64),
                 gas: 21_000,
                 max_fee_per_blob_gas: U256::from(4),
                 blob_versioned_hashes: vec![H256::repeat_byte(1)],

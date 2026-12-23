@@ -1216,8 +1216,8 @@ mod tests {
         let mut tx = EIP1559Transaction {
             chain_id: 1,
             nonce,
-            max_priority_fee_per_gas: 1,
-            max_fee_per_gas: 2_000_000_000,
+            max_priority_fee_per_gas: U256::from(1u64),
+            max_fee_per_gas: U256::from(2_000_000_000u64),
             gas_limit: 21_000,
             to: TxKind::Call(Address::repeat_byte(0xaa)),
             value: U256::one(),
@@ -1564,6 +1564,7 @@ mod tests {
                 "eth_getLogs",
                 serde_json::json!([{"blockHash": format!("{block_one:#x}")}]),
             ),
+            ("eth_feeHistory", serde_json::json!(["0x1", "0x1", [50.0]])),
         ];
 
         for earliest in [2, 1] {
@@ -1575,6 +1576,16 @@ mod tests {
                     "earliest {earliest}: {method} {params} gave {result:?}"
                 );
             }
+            // Rewards of a longer range start at the first block with receipts.
+            let rewards = dispatch(
+                &context,
+                "eth_feeHistory",
+                serde_json::json!(["0x2", "0x2", [50.0]]),
+            )
+            .await
+            .unwrap();
+            assert_eq!(rewards["oldestBlock"], "0x2", "earliest {earliest}");
+            assert_eq!(rewards["reward"], serde_json::json!([["0x1"]]));
         }
         let Err(RpcErr::PrunedHistoryUnavailable(message)) =
             dispatch(&context, "eth_getBlockReceipts", serde_json::json!(["0x1"])).await

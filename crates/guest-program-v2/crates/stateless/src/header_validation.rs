@@ -8,6 +8,10 @@
 //! the payload invalid, a deliberate divergence from the spec's unbounded integers: only a
 //! prover-chosen parent can hold such a field. Within 256 bits every formula is computed
 //! exactly, in 512 bits where the spec's unbounded intermediates need them.
+//!
+//! `check_gas_limit` also refuses a gas limit past `MAX_GAS_LIMIT`, 2^63 - 1, which the spec
+//! does not bound: a deliberate divergence that keeps this validator in agreement with the
+//! node's (`crates/common/types/block.rs`), whose gas limits fit a signed 64-bit integer.
 
 use evm::fork::Fork;
 use primitives::U256;
@@ -22,6 +26,8 @@ const ELASTICITY_MULTIPLIER: u64 = 2;
 const BASE_FEE_MAX_CHANGE_DENOMINATOR: u64 = 8;
 const LIMIT_ADJUSTMENT_FACTOR: u64 = 1024;
 const LIMIT_MINIMUM: u64 = 5000;
+/// The highest gas limit the node allows a block: 2^63 - 1.
+const MAX_GAS_LIMIT: u64 = (1 << 63) - 1;
 const MAX_EXTRA_DATA_BYTES: usize = 32;
 
 const BLOB_BASE_COST: u64 = 1 << 13;
@@ -87,8 +93,11 @@ pub fn validate_header<F: Fork>(parent: &Parent, payload: &ExecutionPayload<'_>)
     payload.extra_data.len() <= MAX_EXTRA_DATA_BYTES
 }
 
-/// `check_gas_limit(gas_limit, parent_gas_limit)`.
+/// `check_gas_limit(gas_limit, parent_gas_limit)`, and a gas limit of at most `MAX_GAS_LIMIT`.
 pub fn check_gas_limit(gas_limit: u64, parent_gas_limit: U256) -> bool {
+    if gas_limit > MAX_GAS_LIMIT {
+        return false;
+    }
     let gas_limit = U256::from_u64(gas_limit);
     let max_adjustment_delta = parent_gas_limit
         .div_rem(U256::from_u64(LIMIT_ADJUSTMENT_FACTOR))
@@ -213,5 +222,46 @@ mod tests {
             calculate_excess_blob_gas::<Osaka>(&parent(0, 9 << 17, 7)),
             Some(3 << 17)
         );
+    }
+
+    /// The node's gas limit bounds, `check_gas_limit` in `crates/common/types/block.rs`, on the
+    /// same pairs as its test: never past 2^63 - 1, and where the parent's gas limit plus or
+    /// minus its delta is out of range.
+    #[test]
+    fn gas_limit_bounds_match_the_node() {
+        let max = MAX_GAS_LIMIT;
+        let max_delta = max / LIMIT_ADJUSTMENT_FACTOR;
+        // The highest parent with a valid child: `highest - (highest / 1024 - 1)` is `max`.
+        let highest = 9_232_388_040_800_870_406;
+        for (gas_limit, parent_gas_limit, valid) in [
+            (max, max, true),
+            (max - max_delta + 1, max, true),
+            (max - max_delta, max, false),
+            (max, max - 1, true),
+            (max + 1, max, false),
+            (u64::MAX, max, false),
+            (u64::MAX, u64::MAX, false),
+            (max, highest, true),
+            (max - 1, highest, false),
+            (max, highest + 1, false),
+            (max, u64::MAX, false),
+            (0, max, false),
+            (max, 0, false),
+            (0, 0, false),
+            (1_023, 1_023, false),
+            (5_000, 1_023, false),
+            (5_000, 4_996, false),
+            (5_000, 4_997, true),
+            (4_999, 5_000, false),
+            (5_000, 5_000, true),
+        ] {
+            assert_eq!(
+                check_gas_limit(gas_limit, U256::from_u64(parent_gas_limit)),
+                valid,
+                "limit {gas_limit}, parent {parent_gas_limit}"
+            );
+        }
+        // A parent past 64 bits has no child with a 64-bit gas limit.
+        assert!(!check_gas_limit(max, U256::MAX));
     }
 }

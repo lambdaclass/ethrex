@@ -134,7 +134,7 @@ fn calc_excess_blob_gas_does_not_overflow_on_large_base_fee() {
 
     // LHS (8192 * u64::MAX) dwarfs the RHS, so the reserve-price branch fires:
     // excess_blob_gas + blob_gas_used * (max - target) / max = target_blob_gas.
-    assert_eq!(result, target_blob_gas);
+    assert_eq!(result, Some(target_blob_gas));
 }
 
 #[test]
@@ -165,7 +165,7 @@ fn calc_excess_blob_gas_large_base_fee_matches_u256_math() {
     let expected = target_blob_gas
         + (GAS_PER_BLOB as u64) * (schedule.max as u64 - schedule.target as u64)
             / schedule.max as u64;
-    assert_eq!(result, expected);
+    assert_eq!(result, Some(expected));
 }
 
 // ==================== EIP-8079: burned_fees presence ====================

@@ -39,14 +39,15 @@ impl TypedRpcHandler for MaxPriorityFee {
 mod tests {
     use super::*;
     use crate::test_utils::{
-        BASE_PRICE_IN_WEI, TestContext, add_eip1559_tx_blocks, add_legacy_tx_blocks,
-        add_mixed_tx_blocks, default_context_with_storage, setup_store,
+        BASE_PRICE_IN_WEI, TestContext, add_blocks_with_transactions, add_eip1559_tx_blocks,
+        add_legacy_tx_blocks, add_mixed_tx_blocks, default_context_with_storage, setup_store,
+        tx_with_tip,
     };
     use crate::{
         rpc::{RpcHandler, map_http_requests},
         utils::{RpcRequest, parse_json_hex, value_to_raw},
     };
-    use ethrex_common::types::MIN_GAS_TIP;
+    use ethrex_common::{U256, types::MIN_GAS_TIP};
     use serde_json::json;
 
     async fn default_context() -> TestContext {
@@ -110,6 +111,15 @@ mod tests {
         let response = gas_price.handle(context.clone()).await.unwrap();
         let parsed_result = parse_json_hex(&value_to_raw(&response)).unwrap();
         assert_eq!(parsed_result, MIN_GAS_TIP);
+    }
+
+    #[tokio::test]
+    async fn a_median_tip_above_u64_is_returned_in_full() {
+        let context = default_context().await;
+        let tip = U256::from(u64::MAX) + 6;
+        add_blocks_with_transactions(&context.storage, 1, vec![tx_with_tip(tip)]).await;
+        let response = MaxPriorityFee {}.handle(context.clone()).await.unwrap();
+        assert_eq!(response, json!("0x10000000000000005"));
     }
 
     #[tokio::test]

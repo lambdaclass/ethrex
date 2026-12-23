@@ -155,8 +155,8 @@ async fn parallel_path_accepts_a_block_deploying_code_of_the_maximum_size() {
     let mut tx = Transaction::EIP1559Transaction(EIP1559Transaction {
         chain_id,
         nonce: 0,
-        max_priority_fee_per_gas: 0,
-        max_fee_per_gas: MAX_FEE_PER_GAS,
+        max_priority_fee_per_gas: U256::from(0u64),
+        max_fee_per_gas: U256::from(MAX_FEE_PER_GAS),
         gas_limit: DEPLOY_GAS_LIMIT,
         to: TxKind::Create,
         value: U256::zero(),

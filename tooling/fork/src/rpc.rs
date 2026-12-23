@@ -1736,10 +1736,10 @@ fn parse_generic_tx(v: &Value) -> Result<GenericTransaction, ForkError> {
         tx.gas_price = parse_u256_or_hex(gp)?;
     }
     if let Some(mf) = map.get("maxFeePerGas").filter(|x| !x.is_null()) {
-        tx.max_fee_per_gas = Some(parse_u64_or_hex(mf)?);
+        tx.max_fee_per_gas = Some(parse_u256_or_hex(mf)?);
     }
     if let Some(mpf) = map.get("maxPriorityFeePerGas").filter(|x| !x.is_null()) {
-        tx.max_priority_fee_per_gas = Some(parse_u64_or_hex(mpf)?);
+        tx.max_priority_fee_per_gas = Some(parse_u256_or_hex(mpf)?);
     }
     if let Some(val) = map.get("value").filter(|x| !x.is_null()) {
         tx.value = parse_u256_or_hex(val)?;
@@ -2064,8 +2064,8 @@ fn format_rpc_tx(
         "value": format!("{:#x}", tx.value()),
         "gas": format!("0x{:x}", tx.gas_limit()),
         "gasPrice": format!("0x{:x}", tx.gas_price()),
-        "maxFeePerGas": format!("0x{:x}", tx.max_fee_per_gas().map(U256::from).unwrap_or_else(|| tx.gas_price())),
-        "maxPriorityFeePerGas": format!("0x{:x}", tx.max_priority_fee().unwrap_or(0)),
+        "maxFeePerGas": format!("0x{:x}", tx.max_fee_per_gas().unwrap_or_else(|| tx.gas_price())),
+        "maxPriorityFeePerGas": format!("0x{:x}", tx.max_priority_fee().unwrap_or_default()),
         "input": format!("0x{}", hex::encode(tx.data())),
         "type": format!("0x{:x}", tx.tx_type() as u8),
         "chainId": tx.chain_id().map(|c| format!("0x{c:x}")),

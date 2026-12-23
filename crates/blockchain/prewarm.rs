@@ -639,7 +639,14 @@ fn run_pass(blockchain: &Blockchain, max_workers: usize, req: PrewarmRequest) {
     header.gas_used = 0;
     if let Some(schedule) = config.get_fork_blob_schedule(header.timestamp) {
         let fork = config.fork(header.timestamp);
-        header.excess_blob_gas = Some(calc_excess_blob_gas(parent, schedule, fork));
+        let Some(excess_blob_gas) = calc_excess_blob_gas(parent, schedule, fork) else {
+            debug!(
+                "Prewarm pass for child of block {} skipped: no valid excess blob gas",
+                parent.number
+            );
+            return;
+        };
+        header.excess_blob_gas = Some(excess_blob_gas);
         header.blob_gas_used = Some(0);
     }
 
@@ -2101,8 +2108,8 @@ mod tests {
         let tx = Transaction::EIP1559Transaction(EIP1559Transaction {
             nonce,
             gas_limit,
-            max_fee_per_gas: max_fee,
-            max_priority_fee_per_gas: tip,
+            max_fee_per_gas: U256::from(max_fee),
+            max_priority_fee_per_gas: U256::from(tip),
             ..Default::default()
         });
         (sender, MempoolTransaction::new(tx, sender))
@@ -3007,8 +3014,8 @@ mod tests {
             let tx = Transaction::EIP1559Transaction(EIP1559Transaction {
                 nonce,
                 gas_limit: 21_000,
-                max_fee_per_gas: 100,
-                max_priority_fee_per_gas: 50,
+                max_fee_per_gas: U256::from(100u64),
+                max_priority_fee_per_gas: U256::from(50u64),
                 ..Default::default()
             });
             MempoolTransaction::new(tx, sender)
@@ -3257,8 +3264,8 @@ mod tests {
             let tx = Transaction::EIP1559Transaction(EIP1559Transaction {
                 nonce: 0,
                 gas_limit: 21_000,
-                max_fee_per_gas: 100,
-                max_priority_fee_per_gas: 50,
+                max_fee_per_gas: U256::from(100u64),
+                max_priority_fee_per_gas: U256::from(50u64),
                 ..Default::default()
             });
             txs.insert(sender, vec![MempoolTransaction::new(tx, sender)]);

@@ -590,7 +590,12 @@ mod tests {
 
     #[test]
     fn simd_root_matches_scalar_crypto_across_sizes() {
-        for count in [0usize, 1, 2, 15, 16, 17, 50, 127, 128, 129, 300, 1185] {
+        #[cfg(not(miri))]
+        let counts = [0usize, 1, 2, 15, 16, 17, 50, 127, 128, 129, 300, 1185];
+        // Miri interprets tiny-keccak too slowly for 300 and 1185; 130 (extension) and 257 (3-byte key) keep every path of this safe code.
+        #[cfg(miri)]
+        let counts = [0usize, 1, 2, 15, 16, 17, 50, 127, 128, 129, 130, 257];
+        for count in counts {
             let values: Vec<Vec<u8>> = (0..count)
                 .map(|i| vec![(i % 251) as u8; 1 + (i * 53) % 600])
                 .collect();
