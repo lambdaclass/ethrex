@@ -11,7 +11,7 @@ use ethrex_common::types::{
     AccessList, AccountUpdate, Block, BlockHeader, CompactAccountUpdateBatch, Fork,
     GenericTransaction, Receipt, Transaction, Withdrawal,
 };
-use ethrex_common::{Address, U256, types::fee_config::FeeConfig};
+use ethrex_common::{Address, H256, U256, types::fee_config::FeeConfig};
 use ethrex_crypto::Crypto;
 pub use ethrex_levm::StatelessValidator;
 pub use ethrex_levm::call_frame::CallFrameBackup;
@@ -64,6 +64,17 @@ pub enum ExecutionGasCap {
     Lifted,
 }
 
+/// What a block's EIP-2935 system call does (see [`Evm::parent_hash_write`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ParentHashWrite {
+    /// The block makes no such call.
+    NotDue,
+    /// It stores the hash of the block's parent at this slot of this account, and nothing else.
+    Slot(Address, H256),
+    /// Only running it tells.
+    Opaque,
+}
+
 impl core::fmt::Debug for Evm {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(f, "LEVM",)
@@ -77,6 +88,14 @@ impl Evm {
     /// precompile dispatch bit-identical to the static table.
     pub fn set_precompile_moves(&mut self, moves: PrecompileMoves) {
         self.db.precompile_moves = (!moves.is_empty()).then(|| Arc::new(moves));
+    }
+
+    /// Lets this EVM's system calls apply what the canonical system contracts do without
+    /// interpreting their code (see [`GeneralizedDatabase::native_system_contracts`]).
+    ///
+    /// RPC simulation paths only.
+    pub fn enable_native_system_contracts(&mut self) {
+        self.db.native_system_contracts = true;
     }
 
     /// Drops the backing database handles, crypto provider, and stateless validator
@@ -365,9 +384,12 @@ impl Evm {
         LEVM::undo_last_tx(&mut self.db)
     }
 
-    /// Wraps [LEVM::beacon_root_contract_call], [LEVM::process_block_hash_history].
-    /// This function is used to run/apply all the system contracts to the state.
-    pub fn apply_system_calls(&mut self, block_header: &BlockHeader) -> Result<(), EvmError> {
+    /// [`Self::apply_system_calls`] without the last one, which stores the parent's hash (see
+    /// [`Self::parent_hash_write`]).
+    pub fn apply_system_calls_but_parent_hash(
+        &mut self,
+        block_header: &BlockHeader,
+    ) -> Result<(), EvmError> {
         let chain_config = self.db.store.get_chain_config()?;
         let fork = chain_config.fork(block_header.timestamp);
 
@@ -386,7 +408,36 @@ impl Evm {
                 self.crypto.as_ref(),
             )?;
         }
+        Ok(())
+    }
 
+    /// What the last of the block's system calls, the one that stores its parent's hash
+    /// (EIP-2935), does to the state it is made on.
+    pub fn parent_hash_write(
+        &mut self,
+        block_header: &BlockHeader,
+    ) -> Result<ParentHashWrite, EvmError> {
+        let fork = self
+            .db
+            .store
+            .get_chain_config()?
+            .fork(block_header.timestamp);
+        if fork < Fork::Prague {
+            return Ok(ParentHashWrite::NotDue);
+        }
+        levm::native_system_contracts::parent_hash_write(block_header, &mut self.db, self.vm_type)
+    }
+
+    /// Wraps [LEVM::beacon_root_contract_call], [LEVM::process_block_hash_history].
+    /// This function is used to run/apply all the system contracts to the state.
+    pub fn apply_system_calls(&mut self, block_header: &BlockHeader) -> Result<(), EvmError> {
+        self.apply_system_calls_but_parent_hash(block_header)?;
+
+        let fork = self
+            .db
+            .store
+            .get_chain_config()?
+            .fork(block_header.timestamp);
         if fork >= Fork::Prague {
             LEVM::process_block_hash_history(
                 block_header,
@@ -403,6 +454,14 @@ impl Evm {
     /// The output is `Vec<AccountUpdate>`.
     pub fn get_state_transitions(&mut self) -> Result<Vec<AccountUpdate>, EvmError> {
         LEVM::get_state_transitions(&mut self.db)
+    }
+
+    /// [`Self::get_state_transitions`] since the last call of this method, keeping what this EVM
+    /// has cached so that it can execute the next block. The caller puts the changes in the
+    /// database under this EVM and then brings the cache in line with it, through
+    /// [`GeneralizedDatabase::sync_account`] and [`GeneralizedDatabase::forget_account`].
+    pub fn flush_state_transitions(&mut self) -> Result<Vec<AccountUpdate>, EvmError> {
+        Ok(self.db.get_state_transitions_tx()?)
     }
 
     /// Wraps [LEVM::process_withdrawals].

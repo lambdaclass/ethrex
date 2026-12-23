@@ -10,11 +10,14 @@ use ethrex_common::{
 };
 use ethrex_crypto::keccak::keccak_hash;
 use ethrex_storage::{StateView, Store};
-use ethrex_vm::{EvmError, PrecompileMoves, VmDatabase};
+use ethrex_vm::{EvmError, PrecompileMoves, VmDatabase, system_contracts::HISTORY_STORAGE_ADDRESS};
 use std::{
     cmp::Ordering,
     collections::BTreeMap,
-    sync::{Arc, Mutex, RwLock},
+    sync::{
+        Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard,
+        atomic::{self, AtomicBool},
+    },
 };
 use tracing::instrument;
 
@@ -55,6 +58,18 @@ impl StateOverride {
     pub fn writes_storage(&self) -> bool {
         matches!(self.storage_mode, StorageMode::Replace(_))
             || matches!(&self.storage_mode, StorageMode::Diff(slots) if !slots.is_empty())
+    }
+
+    /// True if only the account's storage trie can tell whether this override leaves it any
+    /// storage: a `stateDiff` that sets slots to zero and none to anything else, which may
+    /// delete the last ones. A `state` leaves exactly its non-zero slots and a `stateDiff`
+    /// with a non-zero slot leaves at least that one, so [`storage_root_after`] is exact in
+    /// emptiness for both.
+    pub fn might_empty_storage(&self) -> bool {
+        matches!(
+            &self.storage_mode,
+            StorageMode::Diff(slots) if !slots.is_empty() && slots.values().all(U256::is_zero)
+        )
     }
 }
 
@@ -521,8 +536,9 @@ pub fn synthetic_code(bytecode: Bytes) -> (H256, Code) {
 /// `updates_vec()` onto the base block's trie).
 #[derive(Clone, Debug, Default)]
 pub struct SimulationOverlay {
-    /// Cumulative per-address changes, merged with [`Self::merge_update`].
-    updates: BTreeMap<Address, AccountUpdate>,
+    /// Cumulative per-address changes, merged with [`Self::merge_update`]. Seeded: the
+    /// simulated calls choose these addresses.
+    updates: SeededHashMap<Address, AccountUpdate>,
     /// Bytecode for overridden and simulation-deployed accounts, by code hash.
     codes: SeededHashMap<H256, Code>,
     /// Hashes of previously simulated blocks, for `BLOCKHASH`.
@@ -531,8 +547,10 @@ pub struct SimulationOverlay {
     base_block_number: BlockNumber,
     /// The storage root each account whose storage the simulation changed has at the
     /// overlay's current state, the empty-trie root for a destroyed one, as recorded by
-    /// [`Self::record_storage_root`] after each state-root computation.
-    storage_roots: BTreeMap<Address, H256>,
+    /// [`Self::record_storage_root`] after each state-root computation. An update that
+    /// changes the account's storage drops its root, stale from then on, until the next
+    /// computation records the new one.
+    storage_roots: SeededHashMap<Address, H256>,
 }
 
 impl SimulationOverlay {
@@ -556,6 +574,9 @@ impl SimulationOverlay {
         if let (Some(info), Some(code)) = (&update.info, &update.code) {
             self.codes.insert(info.code_hash, code.clone());
         }
+        if update.removed || update.removed_storage || !update.added_storage.is_empty() {
+            self.storage_roots.remove(&update.address);
+        }
         let entry = self
             .updates
             .entry(update.address)
@@ -563,8 +584,8 @@ impl SimulationOverlay {
         merge_cumulative_update(entry, update)
     }
 
-    /// Snapshot of the cumulative updates, for state-root computation against
-    /// the base block's trie.
+    /// Snapshot of the cumulative updates, one per address in no particular order, for
+    /// state-root computation against the base block's trie.
     pub fn updates_vec(&self) -> Vec<AccountUpdate> {
         self.updates.values().cloned().collect()
     }
@@ -584,7 +605,7 @@ impl SimulationOverlay {
     }
 
     /// Records `storage_root`, computed from the state the merged updates give, as the
-    /// storage root of `address` from now on, until the next record for it.
+    /// storage root of `address` from now on, until an update changes its storage.
     pub fn record_storage_root(&mut self, address: Address, storage_root: H256) {
         self.storage_roots.insert(address, storage_root);
     }
@@ -641,6 +662,54 @@ fn merge_cumulative_update(entry: &mut AccountUpdate, update: AccountUpdate) -> 
     cleared
 }
 
+/// A [`SimulationOverlay`] that a simulation changes between blocks while the databases built
+/// over it, and the EVMs over those, stay alive.
+///
+/// It also notes reads whose answer depends on the hash of a simulated block that is not known
+/// yet. A simulation may run a block before it has its parent's hash, and has to run it again
+/// if the block looked.
+#[derive(Debug, Default)]
+pub struct SharedSimulationOverlay {
+    overlay: RwLock<SimulationOverlay>,
+    unknown_hash_read: AtomicBool,
+}
+
+impl From<SimulationOverlay> for SharedSimulationOverlay {
+    fn from(overlay: SimulationOverlay) -> Self {
+        Self {
+            overlay: RwLock::new(overlay),
+            unknown_hash_read: AtomicBool::new(false),
+        }
+    }
+}
+
+impl SharedSimulationOverlay {
+    pub fn read(&self) -> Result<RwLockReadGuard<'_, SimulationOverlay>, EvmError> {
+        self.overlay
+            .read()
+            .map_err(|_| EvmError::Internal("Simulation overlay lock was poisoned".to_string()))
+    }
+
+    pub fn write(&self) -> Result<RwLockWriteGuard<'_, SimulationOverlay>, EvmError> {
+        self.overlay
+            .write()
+            .map_err(|_| EvmError::Internal("Simulation overlay lock was poisoned".to_string()))
+    }
+
+    /// Whether, since the last call, a database over this overlay was asked for the hash of a
+    /// simulated block it does not have, through `BLOCKHASH`, or for any slot of the EIP-2935
+    /// contract, which is where such a hash would be.
+    pub fn take_unknown_hash_read(&self) -> bool {
+        self.unknown_hash_read
+            .swap(false, atomic::Ordering::Relaxed)
+    }
+
+    fn note_unknown_hash_read(&self) {
+        self.unknown_hash_read
+            .store(true, atomic::Ordering::Relaxed);
+    }
+}
+
 /// `VmDatabase` for `eth_simulateV1` block chains: reads go through the
 /// cumulative [`SimulationOverlay`] first and fall back to the inner database,
 /// which is opened at the base (real) block. This is how simulated block N+1
@@ -648,18 +717,41 @@ fn merge_cumulative_update(entry: &mut AccountUpdate, update: AccountUpdate) -> 
 #[derive(Clone)]
 pub struct SimulationVmDatabase<Inner> {
     inner: Inner,
-    overlay: Arc<SimulationOverlay>,
+    overlay: Arc<SharedSimulationOverlay>,
 }
 
 impl<Inner> SimulationVmDatabase<Inner> {
-    pub fn new(inner: Inner, overlay: Arc<SimulationOverlay>) -> Self {
+    pub fn new(inner: Inner, overlay: Arc<SharedSimulationOverlay>) -> Self {
         Self { inner, overlay }
+    }
+}
+
+impl<Inner: VmDatabase + Clone> SimulationVmDatabase<Inner> {
+    /// Whether the storage root this database gives `address` is empty exactly when its
+    /// storage is. It is not when there is no root recorded for it and the only slots written
+    /// to storage it had in the base state were set to zero (see [`storage_root_after`]).
+    pub fn knows_whether_storage_is_empty(&self, address: Address) -> Result<bool, EvmError> {
+        let overlay = self.overlay.read()?;
+        let Some(update) = overlay.get_update(&address) else {
+            return Ok(true);
+        };
+        if overlay.storage_root(&address).is_some()
+            || update.removed
+            || update.removed_storage
+            || update.added_storage.is_empty()
+            || update.added_storage.values().any(|value| !value.is_zero())
+        {
+            return Ok(true);
+        }
+        let base = self.inner.get_account_state(address)?;
+        Ok(base.is_none_or(|state| state.storage_root == *EMPTY_TRIE_HASH))
     }
 }
 
 impl<Inner: VmDatabase + Clone> VmDatabase for SimulationVmDatabase<Inner> {
     fn get_account_state(&self, address: Address) -> Result<Option<AccountState>, EvmError> {
-        let Some(update) = self.overlay.get_update(&address) else {
+        let overlay = self.overlay.read()?;
+        let Some(update) = overlay.get_update(&address) else {
             return self.inner.get_account_state(address);
         };
         if update.removed {
@@ -668,11 +760,14 @@ impl<Inner: VmDatabase + Clone> VmDatabase for SimulationVmDatabase<Inner> {
         let base = self.inner.get_account_state(address)?;
         // No slot read goes through `storage_root`, but LEVM turns it into
         // `LevmAccount::has_storage`, which the EIP-7610 create-collision check reads, and
-        // into `LevmAccount::exists`. So it has to be the root at the simulated state: the
-        // one recorded after the last state-root computation that changed the account's
-        // storage, or, with none recorded, the base root after the cumulative update.
+        // into `LevmAccount::exists`. So it has to be empty exactly when the storage at the
+        // simulated state is: the root recorded by the last state-root computation, or, when
+        // none is or an override changed the storage since, the base root after the
+        // cumulative update. The latter is not exact for storage emptied slot by slot, so an
+        // override that may do that takes a root step of its own before any read (see
+        // [`StateOverride::might_empty_storage`]).
         let storage_root = |base_root: H256| {
-            self.overlay
+            overlay
                 .storage_root(&address)
                 .unwrap_or_else(|| storage_root_after(base_root, update))
         };
@@ -705,7 +800,11 @@ impl<Inner: VmDatabase + Clone> VmDatabase for SimulationVmDatabase<Inner> {
     }
 
     fn get_storage_slot(&self, address: Address, key: H256) -> Result<Option<U256>, EvmError> {
-        let Some(update) = self.overlay.get_update(&address) else {
+        if address == HISTORY_STORAGE_ADDRESS.address {
+            self.overlay.note_unknown_hash_read();
+        }
+        let overlay = self.overlay.read()?;
+        let Some(update) = overlay.get_update(&address) else {
             return self.inner.get_storage_slot(address, key);
         };
         if let Some(value) = update.added_storage.get(&key) {
@@ -719,14 +818,17 @@ impl<Inner: VmDatabase + Clone> VmDatabase for SimulationVmDatabase<Inner> {
     }
 
     fn get_block_hash(&self, block_number: u64) -> Result<H256, EvmError> {
-        if let Some(hash) = self.overlay.block_hash(block_number) {
+        let overlay = self.overlay.read()?;
+        if let Some(hash) = overlay.block_hash(block_number) {
             return Ok(hash);
         }
-        if block_number <= self.overlay.base_block_number {
+        if block_number <= overlay.base_block_number {
             return self.inner.get_block_hash(block_number);
         }
         // Past the head and not simulated (e.g. a gap the caller didn't fill):
-        // zero, mirroring OverlaidVmDatabase.
+        // zero, mirroring OverlaidVmDatabase. A simulated block whose hash is not
+        // known yet reads zero as well, and has to be noted.
+        self.overlay.note_unknown_hash_read();
         Ok(H256::zero())
     }
 
@@ -738,7 +840,7 @@ impl<Inner: VmDatabase + Clone> VmDatabase for SimulationVmDatabase<Inner> {
         if code_hash == *EMPTY_KECCAK_HASH {
             return Ok(Code::default());
         }
-        if let Some(code) = self.overlay.codes.get(&code_hash) {
+        if let Some(code) = self.overlay.read()?.codes.get(&code_hash) {
             return Ok(code.clone());
         }
         self.inner.get_account_code(code_hash)
@@ -748,7 +850,7 @@ impl<Inner: VmDatabase + Clone> VmDatabase for SimulationVmDatabase<Inner> {
         if code_hash == *EMPTY_KECCAK_HASH {
             return Ok(CodeMetadata { length: 0 });
         }
-        if let Some(code) = self.overlay.codes.get(&code_hash) {
+        if let Some(code) = self.overlay.read()?.codes.get(&code_hash) {
             return Ok(CodeMetadata {
                 length: code.len() as u64,
             });
@@ -1829,7 +1931,7 @@ mod simulation_db_tests {
         );
         let mut overlay = SimulationOverlay::new(0);
         overlay.merge_update(update_with_info(addr(1), 999, 8));
-        let db = SimulationVmDatabase::new(mock, Arc::new(overlay));
+        let db = SimulationVmDatabase::new(mock, Arc::new(overlay.into()));
         let state = db.get_account_state(addr(1)).unwrap().unwrap();
         assert_eq!(state.balance, U256::from(999));
         assert_eq!(state.nonce, 8);
@@ -1855,7 +1957,7 @@ mod simulation_db_tests {
             added_storage: [(slot(2), U256::from(22))].into_iter().collect(),
             ..Default::default()
         });
-        let db = SimulationVmDatabase::new(mock, Arc::new(overlay));
+        let db = SimulationVmDatabase::new(mock, Arc::new(overlay.into()));
         assert_eq!(db.get_account_state(addr(1)).unwrap().unwrap().nonce, 3);
         // Overlaid slot hits the overlay; untouched slot falls through.
         assert_eq!(
@@ -1888,7 +1990,7 @@ mod simulation_db_tests {
             ..Default::default()
         });
         overlay.merge_update(AccountUpdate::removed(addr(1)));
-        let db = SimulationVmDatabase::new(mock, Arc::new(overlay.clone()));
+        let db = SimulationVmDatabase::new(mock, Arc::new(overlay.clone().into()));
         assert!(db.get_account_state(addr(1)).unwrap().is_none());
         assert_eq!(
             db.get_storage_slot(addr(1), slot(1)).unwrap(),
@@ -1917,7 +2019,7 @@ mod simulation_db_tests {
         // short-circuits on it and would drop the new info.
         let update = overlay.get_update(&addr(1)).unwrap();
         assert!(!update.removed && update.removed_storage);
-        let db = SimulationVmDatabase::new(mock, Arc::new(overlay));
+        let db = SimulationVmDatabase::new(mock, Arc::new(overlay.into()));
         let state = db.get_account_state(addr(1)).unwrap().unwrap();
         assert_eq!(state.balance, U256::from(100));
         // Pre-destruction storage stays cleared.
@@ -1944,7 +2046,7 @@ mod simulation_db_tests {
         let update = overlay.get_update(&addr(1)).unwrap();
         assert!(update.removed && update.info.is_none() && update.code.is_none());
         assert!(update.added_storage.is_empty());
-        let db = SimulationVmDatabase::new(MockDb::default(), Arc::new(overlay));
+        let db = SimulationVmDatabase::new(MockDb::default(), Arc::new(overlay.into()));
         assert!(db.get_account_state(addr(1)).unwrap().is_none());
         assert_eq!(
             db.get_storage_slot(addr(1), slot(2)).unwrap(),
@@ -1999,7 +2101,7 @@ mod simulation_db_tests {
             });
             overlay.record_storage_root(addr(at), root);
         }
-        let db = SimulationVmDatabase::new(mock, Arc::new(overlay));
+        let db = SimulationVmDatabase::new(mock, Arc::new(overlay.into()));
 
         let state = db.get_account_state(addr(1)).unwrap().unwrap();
         assert_eq!(state.storage_root, *EMPTY_TRIE_HASH);
@@ -2038,7 +2140,7 @@ mod simulation_db_tests {
             added_storage: [(slot(1), U256::from(1))].into_iter().collect(),
             ..update_with_info(addr(2), 0, 0)
         });
-        let db = SimulationVmDatabase::new(mock, Arc::new(overlay));
+        let db = SimulationVmDatabase::new(mock, Arc::new(overlay.into()));
         assert_eq!(
             db.get_account_state(addr(1)).unwrap().unwrap().storage_root,
             *EMPTY_TRIE_HASH
@@ -2047,6 +2149,187 @@ mod simulation_db_tests {
             db.get_account_state(addr(2)).unwrap().unwrap().storage_root,
             *EMPTY_TRIE_HASH
         );
+    }
+
+    /// An update that changes an account's storage SHALL drop the root recorded for it, which
+    /// would otherwise answer for storage that is gone: a reset reads as empty although the
+    /// recorded root was not, and a non-zero write reads as non-empty although it was. One
+    /// that leaves the storage alone SHALL keep the root.
+    #[test]
+    fn a_storage_change_drops_the_recorded_root() {
+        let recorded = H256::repeat_byte(0xcd);
+        let write = |value: u64| AccountUpdate {
+            added_storage: [(slot(1), U256::from(value))].into_iter().collect(),
+            ..update_with_info(addr(1), 0, 1)
+        };
+        let reset = AccountUpdate {
+            removed_storage: true,
+            ..update_with_info(addr(1), 0, 1)
+        };
+        let root_after = |root: H256, updates: Vec<AccountUpdate>| {
+            let mut overlay = SimulationOverlay::new(0);
+            overlay.merge_update(write(1));
+            overlay.record_storage_root(addr(1), root);
+            for update in updates {
+                overlay.merge_update(update);
+            }
+            let kept = overlay.storage_root(&addr(1));
+            let db = SimulationVmDatabase::new(MockDb::default(), Arc::new(overlay.into()));
+            let state = db.get_account_state(addr(1)).unwrap();
+            (kept, state.map(|state| state.storage_root))
+        };
+
+        assert_eq!(
+            root_after(recorded, vec![update_with_info(addr(1), 9, 2)]),
+            (Some(recorded), Some(recorded))
+        );
+        assert_eq!(
+            root_after(recorded, vec![reset.clone()]),
+            (None, Some(*EMPTY_TRIE_HASH))
+        );
+        assert_eq!(
+            root_after(*EMPTY_TRIE_HASH, vec![write(2)]),
+            (None, Some(UNMATERIALISED_STORAGE_ROOT))
+        );
+        assert_eq!(
+            root_after(recorded, vec![reset, write(2)]),
+            (None, Some(UNMATERIALISED_STORAGE_ROOT))
+        );
+        assert_eq!(
+            root_after(recorded, vec![AccountUpdate::removed(addr(1))]),
+            (None, None)
+        );
+        assert_eq!(
+            root_after(
+                recorded,
+                vec![
+                    AccountUpdate::removed(addr(1)),
+                    update_with_info(addr(1), 1, 0)
+                ]
+            ),
+            (None, Some(*EMPTY_TRIE_HASH))
+        );
+    }
+
+    /// Only a `stateDiff` that sets slots to zero and none to anything else SHALL count as one
+    /// that may empty the storage: for every other override the updates alone tell.
+    #[test]
+    fn only_an_all_zero_state_diff_might_empty_the_storage() {
+        let slots = |entries: &[(u8, u64)]| -> BTreeMap<H256, U256> {
+            entries
+                .iter()
+                .map(|(key, value)| (slot(*key), U256::from(*value)))
+                .collect()
+        };
+        for (storage_mode, expected) in [
+            (StorageMode::None, false),
+            (StorageMode::Replace(slots(&[])), false),
+            (StorageMode::Replace(slots(&[(1, 0)])), false),
+            (StorageMode::Replace(slots(&[(1, 1)])), false),
+            (StorageMode::Diff(slots(&[])), false),
+            (StorageMode::Diff(slots(&[(1, 1)])), false),
+            (StorageMode::Diff(slots(&[(1, 0), (2, 1)])), false),
+            (StorageMode::Diff(slots(&[(1, 0)])), true),
+            (StorageMode::Diff(slots(&[(1, 0), (2, 0)])), true),
+        ] {
+            let override_ = StateOverride {
+                balance: Some(U256::one()),
+                storage_mode,
+                ..Default::default()
+            };
+            assert_eq!(override_.might_empty_storage(), expected, "{override_:?}");
+        }
+    }
+
+    /// Only a read that depends on a hash the simulation does not have SHALL be noted, once:
+    /// `BLOCKHASH` of a block past the base whose hash is not recorded, and any slot of the
+    /// EIP-2935 contract, whether the overlay or the base answers.
+    #[test]
+    fn reads_of_unknown_hashes_are_noted() {
+        let mut overlay = SimulationOverlay::new(100);
+        overlay.insert_block_hash(101, H256::repeat_byte(0xbb));
+        let shared: Arc<SharedSimulationOverlay> = Arc::new(overlay.into());
+        let mock = MockDb::default();
+        let real = H256::repeat_byte(0xaa);
+        mock.block_hashes.lock().unwrap().insert(90, real);
+        let db = SimulationVmDatabase::new(mock, shared.clone());
+        let history = HISTORY_STORAGE_ADDRESS.address;
+
+        db.get_block_hash(90).unwrap();
+        db.get_block_hash(101).unwrap();
+        db.get_account_state(history).unwrap();
+        db.get_storage_slot(addr(1), slot(1)).unwrap();
+        assert!(!shared.take_unknown_hash_read());
+
+        db.get_block_hash(102).unwrap();
+        assert!(shared.take_unknown_hash_read());
+        assert!(!shared.take_unknown_hash_read(), "noted once");
+
+        db.get_storage_slot(history, slot(1)).unwrap();
+        assert!(shared.take_unknown_hash_read());
+        shared.write().unwrap().merge_update(AccountUpdate {
+            added_storage: [(slot(1), U256::one())].into_iter().collect(),
+            ..AccountUpdate::new(history)
+        });
+        let clone = db.clone();
+        for db in [db, clone] {
+            db.get_storage_slot(history, slot(1)).unwrap();
+            assert!(shared.take_unknown_hash_read());
+        }
+    }
+
+    /// Whether an account is left without storage SHALL count as known exactly when the root
+    /// given for it is empty for no storage and not for some: not once the slots written to
+    /// storage it had in the base are all zero, unless its root was computed since.
+    #[test]
+    fn storage_emptiness_is_unknown_only_after_zeroing_base_storage() {
+        let mock = MockDb::default();
+        mock.accounts.lock().unwrap().insert(
+            addr(1),
+            AccountState {
+                storage_root: H256::repeat_byte(0xab),
+                ..Default::default()
+            },
+        );
+        let write = |at: u8, slots: &[(u8, u64)]| AccountUpdate {
+            added_storage: slots
+                .iter()
+                .map(|(key, value)| (slot(*key), U256::from(*value)))
+                .collect(),
+            ..update_with_info(addr(at), 0, 1)
+        };
+        let reset = AccountUpdate {
+            removed_storage: true,
+            ..write(1, &[(1, 0)])
+        };
+        for (updates, known) in [
+            (vec![], true),
+            (vec![write(1, &[])], true),
+            (vec![write(1, &[(1, 1)])], true),
+            (vec![write(1, &[(1, 0)])], false),
+            (vec![write(1, &[(1, 0), (2, 1)])], true),
+            (vec![write(1, &[(2, 1)]), write(1, &[(2, 0)])], false),
+            (vec![reset], true),
+            (vec![AccountUpdate::removed(addr(1))], true),
+            (vec![write(2, &[(1, 0)])], true),
+        ] {
+            let address = updates.first().map_or(addr(1), |update| update.address);
+            let mut overlay = SimulationOverlay::new(0);
+            for update in &updates {
+                overlay.merge_update(update.clone());
+            }
+            let shared: Arc<SharedSimulationOverlay> = Arc::new(overlay.into());
+            let db = SimulationVmDatabase::new(mock.clone(), shared.clone());
+            assert_eq!(
+                db.knows_whether_storage_is_empty(address).unwrap(),
+                known,
+                "{updates:?}"
+            );
+            let mut overlay = shared.write().unwrap();
+            overlay.record_storage_root(address, *EMPTY_TRIE_HASH);
+            drop(overlay);
+            assert!(db.knows_whether_storage_is_empty(address).unwrap());
+        }
     }
 
     #[test]
@@ -2063,7 +2346,7 @@ mod simulation_db_tests {
             added_storage: [(slot(2), U256::from(22))].into_iter().collect(),
             ..Default::default()
         });
-        let db = SimulationVmDatabase::new(MockDb::default(), Arc::new(overlay));
+        let db = SimulationVmDatabase::new(MockDb::default(), Arc::new(overlay.into()));
         assert_eq!(
             db.get_storage_slot(addr(1), slot(1)).unwrap(),
             Some(U256::zero())
@@ -2082,7 +2365,7 @@ mod simulation_db_tests {
         let mut overlay = SimulationOverlay::new(100);
         let simulated = H256::repeat_byte(0xbb);
         overlay.insert_block_hash(101, simulated);
-        let db = SimulationVmDatabase::new(mock, Arc::new(overlay));
+        let db = SimulationVmDatabase::new(mock, Arc::new(overlay.into()));
         assert_eq!(db.get_block_hash(90).unwrap(), real);
         assert_eq!(db.get_block_hash(101).unwrap(), simulated);
         assert_eq!(db.get_block_hash(102).unwrap(), H256::zero());
@@ -2098,7 +2381,7 @@ mod simulation_db_tests {
             code: Some(code.clone()),
             ..Default::default()
         });
-        let db = SimulationVmDatabase::new(MockDb::default(), Arc::new(overlay));
+        let db = SimulationVmDatabase::new(MockDb::default(), Arc::new(overlay.into()));
         assert_eq!(
             db.get_account_code(hash).unwrap().code_bytes(),
             code.code_bytes()
@@ -2113,7 +2396,10 @@ mod simulation_db_tests {
     /// backend reporting zero to stop warming.
     #[test]
     fn code_cache_budget_is_the_inner_backend_s() {
-        let db = SimulationVmDatabase::new(MockDb::default(), Arc::new(SimulationOverlay::new(0)));
+        let db = SimulationVmDatabase::new(
+            MockDb::default(),
+            Arc::new(SimulationOverlay::new(0).into()),
+        );
         assert_eq!(db.code_cache_budget_bytes(), MOCK_CODE_CACHE_BUDGET);
         // Without the forward this would be the trait default instead.
         assert_ne!(db.code_cache_budget_bytes(), 64 * 1024 * 1024);

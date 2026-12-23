@@ -33,7 +33,31 @@ pub struct RpcTransaction {
 
 impl Serialize for RpcTransaction {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let RpcTransaction {
+        RpcTransactionRef {
+            tx: &self.tx,
+            block_number: self.block_number,
+            block_hash: self.block_hash,
+            from: self.from,
+            hash: self.hash,
+            transaction_index: self.transaction_index,
+        }
+        .serialize(serializer)
+    }
+}
+
+/// What an [`RpcTransaction`] serializes as, borrowing the transaction.
+pub(crate) struct RpcTransactionRef<'a> {
+    pub(crate) tx: &'a Transaction,
+    pub(crate) block_number: Option<BlockNumber>,
+    pub(crate) block_hash: Option<BlockHash>,
+    pub(crate) from: Address,
+    pub(crate) hash: H256,
+    pub(crate) transaction_index: Option<u64>,
+}
+
+impl Serialize for RpcTransactionRef<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let RpcTransactionRef {
             tx,
             block_number,
             block_hash,

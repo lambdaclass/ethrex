@@ -79,6 +79,51 @@ pub type V2CommitOutput = (
     usize,
 );
 
+/// What one block applied to an [`InlineMerkleV2PreviewBranch`] gives: the new tip's state root,
+/// and the storage root there of the account of each of the block's updates, in their order.
+pub type V2PreviewBlockRoots = (
+    ethrex_common::H256,
+    Vec<(ethrex_common::Address, ethrex_common::H256)>,
+);
+
+/// A block of a chain applied at once to an [`InlineMerkleV2PreviewBranch`].
+#[derive(Debug, Default)]
+pub struct PreviewChainBlock {
+    /// The block's changes, at most one update per address, except for the write below.
+    pub updates: Vec<ethrex_common::types::AccountUpdate>,
+    /// The account and slot the block stores its parent's hash in before anything else
+    /// (EIP-2935), if it does. That hash comes from the state root of the block before, so it
+    /// is not known when the chain is handed over.
+    pub parent_hash_slot: Option<(ethrex_common::Address, ethrex_common::H256)>,
+}
+
+impl PreviewChainBlock {
+    /// All of the block's changes, its parent's hash being `parent_hash`: a write the block
+    /// made later to the same slot, or clearing the account's storage, prevails.
+    pub fn into_updates(
+        self,
+        parent_hash: ethrex_common::H256,
+    ) -> Vec<ethrex_common::types::AccountUpdate> {
+        let mut updates = self.updates;
+        let Some((address, slot)) = self.parent_hash_slot else {
+            return updates;
+        };
+        let value = ethrex_common::U256::from_big_endian(parent_hash.as_bytes());
+        match updates.iter_mut().find(|update| update.address == address) {
+            Some(update) if update.removed || update.removed_storage => {}
+            Some(update) => {
+                update.added_storage.entry(slot).or_insert(value);
+            }
+            None => {
+                let mut update = ethrex_common::types::AccountUpdate::new(address);
+                update.added_storage.insert(slot, value);
+                updates.push(update);
+            }
+        }
+        updates
+    }
+}
+
 /// The Format v2 branch-mutation lock (see [`StorageBackend::lock_v2_branch_mutation`]), which
 /// records the thread holding it. An operation that must run under the lock can then take it
 /// when its caller does not hold it, and go ahead when the caller does, instead of deadlocking.
@@ -375,9 +420,9 @@ pub trait InlineMerkleV2PreviewBranch: Send {
 
     /// Applies one block's `updates`, at most one per address, on top of the branch tip and
     /// returns the new tip's state root. Empty `updates` change nothing and return the current
-    /// root. On error the tip stays where it was; an exhausted overlay budget is
-    /// [`StoreError::PreviewOverlayBudgetExceeded`], raised before any Merkle work when the
-    /// block's rows alone cannot fit.
+    /// root. On error the tip stays where it was, but the branch may refuse everything from then
+    /// on; an exhausted overlay budget is [`StoreError::PreviewOverlayBudgetExceeded`], raised
+    /// before any Merkle work when the block's rows alone cannot fit.
     fn apply_block(
         &mut self,
         updates: &[ethrex_common::types::AccountUpdate],
@@ -390,14 +435,65 @@ pub trait InlineMerkleV2PreviewBranch: Send {
         address: ethrex_common::Address,
     ) -> Result<Option<ethrex_common::H256>, StoreError>;
 
-    /// The estimated bytes of the private overlays applied so far, fixed per-layer costs
-    /// included, charged against the budget the branch was opened with.
+    /// [`Self::apply_block`], also returning the storage root each account of `updates` has at
+    /// the new tip, the empty-trie root for one that does not exist there. This default reads
+    /// the roots back once the block is applied, so an error reading one leaves the tip at the
+    /// new block.
+    fn apply_block_with_storage_roots(
+        &mut self,
+        updates: &[ethrex_common::types::AccountUpdate],
+    ) -> Result<V2PreviewBlockRoots, StoreError> {
+        let state_root = self.apply_block(updates)?;
+        let storage_roots = updates
+            .iter()
+            .map(|update| {
+                let storage_root = self
+                    .account_storage_root(update.address)?
+                    .unwrap_or(*ethrex_common::constants::EMPTY_TRIE_HASH);
+                Ok((update.address, storage_root))
+            })
+            .collect::<Result<_, StoreError>>()?;
+        Ok((state_root, storage_roots))
+    }
+
+    /// Applies `blocks` in order, as [`Self::apply_block_with_storage_roots`] applies each, and
+    /// returns what each gives. `parent_hash` is the hash of the block before the first;
+    /// `block_hash` is called once per block, in order, with its index in `blocks` and its state
+    /// root, and gives the block's hash, which the next block stores (see
+    /// [`PreviewChainBlock::parent_hash_slot`]), or an error to stop there. On error the tip is
+    /// at some block of the chain, or before it.
+    ///
+    /// This default computes one root after the other. All that ties a block to the root before
+    /// it is one slot, so an implementation can work on the rest of every block at once.
+    fn apply_block_chain(
+        &mut self,
+        parent_hash: ethrex_common::H256,
+        blocks: Vec<PreviewChainBlock>,
+        block_hash: &mut dyn FnMut(
+            usize,
+            ethrex_common::H256,
+        ) -> Result<ethrex_common::H256, StoreError>,
+    ) -> Result<Vec<V2PreviewBlockRoots>, StoreError> {
+        let mut parent_hash = parent_hash;
+        let mut roots = Vec::with_capacity(blocks.len());
+        for (index, block) in blocks.into_iter().enumerate() {
+            let applied = self.apply_block_with_storage_roots(&block.into_updates(parent_hash))?;
+            parent_hash = block_hash(index, applied.0)?;
+            roots.push(applied);
+        }
+        Ok(roots)
+    }
+
+    /// The estimated bytes the branch holds for the blocks applied to it, charged against the
+    /// budget it was opened with. After a block failed part way they include what the branch
+    /// still holds of it.
     fn estimated_overlay_bytes(&self) -> usize;
 
     /// Fails with [`StoreError::PreviewOverlayBudgetExceeded`] when a block changing `accounts`
     /// accounts and writing `slots` storage slots cannot fit what is left of the overlay
-    /// budget: the bound [`Self::apply_block`] checks before any work, for a caller to check
-    /// before it builds such a block's updates.
+    /// budget, for a caller to check before it builds such a block's updates. The counts do not
+    /// tell which of them the branch holds already, so all are taken as new: close to the
+    /// budget this can refuse a block that [`Self::apply_block`] would take.
     fn ensure_rows_fit(&self, accounts: usize, slots: usize) -> Result<(), StoreError>;
 }
 

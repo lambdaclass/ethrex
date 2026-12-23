@@ -11,6 +11,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -33,10 +34,10 @@ use crate::api::{
     BulkAccountIter, CanonicalCheckpointAdvance, CanonicalCheckpointOutcome,
     CanonicalCheckpointRequest, ExtendedBlocksSource, ExtendedBlocksVisitor, FlatStateSlotOpener,
     InlineMerkleV2PrefetchHandle, InlineMerkleV2PreviewBranch, InlineMerkleV2Session,
-    PinnedSliceResult, PrefixResult, RocksDbStats, SaveHotPagesOutcome, ShardedBulkLoadSession,
-    ShardedFlatStateSource, SpeculativeBatchResult, SstFilterProbe, StagedInlineMerkleV2Pivot,
-    StorageBackend, StorageLockedView, StorageReadView, StorageWriteBatch, V2BranchGuard,
-    V2BranchLock, V2CommitOutput,
+    PinnedSliceResult, PrefixResult, PreviewChainBlock, RocksDbStats, SaveHotPagesOutcome,
+    ShardedBulkLoadSession, ShardedFlatStateSource, SpeculativeBatchResult, SstFilterProbe,
+    StagedInlineMerkleV2Pivot, StorageBackend, StorageLockedView, StorageReadView,
+    StorageWriteBatch, V2BranchGuard, V2BranchLock, V2CommitOutput, V2PreviewBlockRoots,
 };
 use crate::backend::chain_history::{CHAIN_HISTORY_TABLES, ChainHistoryStore, RocksDbChainHistory};
 use crate::backend::ira_arena::{
@@ -54,7 +55,8 @@ use ethrexdb::{
     AccountHash, AccountState, At, BlockId, BranchError, BranchLimits, BulkConfig, BulkError,
     CodeSlab, Config, Database, EMPTY_TRIE_HASH, EthrexSessionPrefetchHandle, EthrexStateStore,
     FlatBlockUpdate, H256, IoError, KeyTag, LeafDirStats, NibblePath, NodeKey, PageStore,
-    PathUpdate, PosixFileStore, ReadSnapshot, RingError, SlotHash, StateBranch, StateDiff,
+    PathUpdate, PosixFileStore, ReadSnapshot, RingError, SimArenaLimits, SimChainError,
+    SimChainStep, SimStepRoots, SimulationMerkleArena, SlotHash, StateBranch, StateDiff,
     StorageFilterStats, TranslatedEthrexKey, U256 as DbU256, V2BlockCommitSession,
     V6ShardedBulkSession, default_lidx_path, hash_address, hash_slot, keccak256,
     translate_ethrex_key,
@@ -1841,6 +1843,20 @@ fn collapse_account_updates_to_flat(
     Vec<(AccountHash, Vec<(SlotHash, Option<DbU256>)>)>,
     Vec<AccountHash>,
 ) {
+    collapse_account_updates_to_flat_with(updates, |address| hash_address(&address.0))
+}
+
+/// [`collapse_account_updates_to_flat`], hashing the address of each update, once and in their
+/// order, with `hash_account`, so a caller that needs the hashes too can keep them.
+#[allow(clippy::type_complexity)]
+fn collapse_account_updates_to_flat_with(
+    updates: &[ethrex_common::types::AccountUpdate],
+    mut hash_account: impl FnMut(&ethrex_common::Address) -> AccountHash,
+) -> (
+    Vec<(AccountHash, Option<AccountState>)>,
+    Vec<(AccountHash, Vec<(SlotHash, Option<DbU256>)>)>,
+    Vec<AccountHash>,
+) {
     #[derive(Default)]
     struct WorkingDelta {
         removed: bool,
@@ -1855,7 +1871,7 @@ fn collapse_account_updates_to_flat(
     let mut order: Vec<AccountHash> = Vec::with_capacity(updates.len());
 
     for upd in updates {
-        let acct_hash = hash_address(&upd.address.0);
+        let acct_hash = hash_account(&upd.address);
         let delta = per_acct.entry(acct_hash).or_insert_with(|| {
             order.push(acct_hash);
             WorkingDelta::default()
@@ -1964,148 +1980,409 @@ fn begin_held_block_branch(
     }
 }
 
-/// Bytes each private layer of a preview branch holds that [`StateBranch`]'s overlay estimate
-/// leaves out: its boxed bloom filter, about 27 KiB, plus some slack. Charged against the
-/// branch's budget on top of the estimate, which itself still excludes temporary work and
-/// Merkle caches.
-const PREVIEW_LAYER_FIXED_BYTES: usize = 32 * 1024;
-/// The least the overlay estimate charges for an account a block changes and for a storage
-/// slot it writes, zero included: their flat rows alone, before any Merkle node.
+/// Opens a private simulation arena on the held block `(parent_block_number, parent_block_hash,
+/// parent_state_root)`, or `None` when that exact block is not in the readable window.
+fn begin_held_block_sim_arena(
+    db: &Database,
+    parent_block_number: u64,
+    parent_block_hash: ethrex_common::H256,
+    parent_state_root: ethrex_common::H256,
+    limits: SimArenaLimits,
+) -> Result<Option<SimulationMerkleArena>, StoreError> {
+    let expected_parent = BlockId {
+        number: parent_block_number,
+        hash: H256(parent_block_hash.0),
+        state_root: H256(parent_state_root.0),
+    };
+    match db.begin_sim_arena(At::BlockHash(expected_parent.hash), limits) {
+        Ok(a) if a.block() == expected_parent => Ok(Some(a)),
+        Ok(_) | Err(ethrexdb::DbError::StateUnavailable) => {
+            // Freshly initialized empty block-0 DBs before genesis hash binding use
+            // `H256::ZERO` as their initial block hash.
+            let head = db.head_block();
+            if parent_block_number == 0
+                && head.number == 0
+                && head.hash == H256::ZERO
+                && head.state_root == expected_parent.state_root
+            {
+                match db.begin_sim_arena(At::Head, limits) {
+                    Ok(a) if a.block() == head => Ok(Some(a)),
+                    Ok(_) | Err(ethrexdb::DbError::StateUnavailable) => Ok(None),
+                    Err(e) => Err(map_db_err(e)),
+                }
+            } else {
+                Ok(None)
+            }
+        }
+        Err(e) => Err(map_db_err(e)),
+    }
+}
+
+/// The least a [`SimulationMerkleArena`] charges for an account new to it, and for a storage row
+/// it holds. What it really charges, twice the size of its table entry and of its row, is private
+/// to `ethrexdb` and larger. Neither is charged again when a later block changes the same account
+/// or slot, and an applied block has no fixed cost of its own.
 const PREVIEW_MIN_ACCOUNT_BYTES: usize = 128;
 const PREVIEW_MIN_SLOT_BYTES: usize = 160;
 
-/// [`InlineMerkleV2PreviewBranch`] over an owned [`StateBranch`]. Every block with state
-/// changes becomes the next private height after the tip, whatever number the caller's block
-/// has: [`StateBranch::apply`] only takes consecutive heights, and the numbers of the caller's
-/// blocks may skip the ones that changed nothing.
+/// [`InlineMerkleV2PreviewBranch`] over an owned [`SimulationMerkleArena`]. Every block with
+/// state changes becomes the next private height after the tip, whatever number the caller's
+/// block has: the arena only takes consecutive heights, and the numbers of the caller's blocks
+/// may skip the ones that changed nothing.
 struct EthrexDbPreviewBranch {
-    branch: StateBranch,
-    /// The budget for the overlay estimate plus [`PREVIEW_LAYER_FIXED_BYTES`] per layer.
-    max_overlay_bytes: usize,
-    // Declared LAST so `branch` drops BEFORE releasing `.ethrex_datadir.lock`.
+    arena: SimulationMerkleArena,
+    /// The arena's own limit, which it checks its estimate against.
+    max_arena_bytes: usize,
+    /// Whether the arena refused a block it may have applied in part. Its tip is still the last
+    /// whole block, but nothing can be applied to it any more.
+    poisoned: bool,
+    // Declared LAST so `arena` drops BEFORE releasing `.ethrex_datadir.lock`.
     _datadir_lock: Option<Arc<dyn std::any::Any + Send + Sync>>,
 }
 
-/// The bytes `branch` charges against its budget: its overlay estimate and the fixed cost of
-/// each of its layers.
-fn preview_charged_bytes(branch: &StateBranch) -> usize {
-    branch
-        .estimated_overlay_bytes()
-        .saturating_add(branch.depth().saturating_mul(PREVIEW_LAYER_FIXED_BYTES))
-}
-
-/// A lower bound on the overlay estimate of a block changing `accounts` accounts and writing
-/// `slots` storage slots: their flat rows alone.
+/// The least bytes an arena charges for `accounts` accounts and `slots` storage rows it does not
+/// hold yet.
 fn preview_least_rows_bytes(accounts: usize, slots: usize) -> usize {
     accounts
         .saturating_mul(PREVIEW_MIN_ACCOUNT_BYTES)
         .saturating_add(slots.saturating_mul(PREVIEW_MIN_SLOT_BYTES))
 }
 
-/// A lower bound on the overlay estimate of a block with `updates`, one per address: the
-/// flat rows of the accounts they change and of the slots they write. A removed account is
-/// charged its tombstone alone, since [`collapse_account_updates_to_flat`] drops the slots
-/// its update carries.
+/// Whether `update` changes its account at all, as [`collapse_account_updates_to_flat`] sees it.
+fn preview_changes_account(update: &ethrex_common::types::AccountUpdate) -> bool {
+    update.removed
+        || update.removed_storage
+        || update.info.is_some()
+        || !update.added_storage.is_empty()
+}
+
+/// A lower bound on the estimate of any arena that holds a block with `updates`, one per
+/// address, whatever it held before: the accounts they change and the storage rows they leave. A
+/// slot set to zero leaves none, and neither does a removed account, since
+/// [`collapse_account_updates_to_flat`] drops the slots its update carries.
 fn preview_least_overlay_bytes(updates: &[ethrex_common::types::AccountUpdate]) -> usize {
-    let (accounts, slots) = updates
-        .iter()
-        .fold((0usize, 0usize), |(accounts, slots), update| {
-            let changes_account = update.removed
-                || update.removed_storage
-                || update.info.is_some()
-                || !update.added_storage.is_empty();
-            let written = if update.removed {
-                0
-            } else {
-                update.added_storage.len()
-            };
-            (
-                accounts.saturating_add(usize::from(changes_account)),
-                slots.saturating_add(written),
-            )
-        });
+    let changed = updates.iter().filter(|u| preview_changes_account(u));
+    let (accounts, slots) = changed.fold((0usize, 0usize), |(accounts, slots), update| {
+        let written = if update.removed {
+            0
+        } else {
+            let values = update.added_storage.values();
+            values.filter(|value| !value.is_zero()).count()
+        };
+        (accounts.saturating_add(1), slots.saturating_add(written))
+    });
     preview_least_rows_bytes(accounts, slots)
 }
 
+/// Where `block` stores its parent's hash, or `None` if it does not, or if one of its own updates
+/// prevails over that write, which comes first: see [`PreviewChainBlock::into_updates`].
+fn preview_parent_hash_write(
+    block: &PreviewChainBlock,
+) -> Option<(ethrex_common::Address, ethrex_common::H256)> {
+    block.parent_hash_slot.filter(|(address, slot)| {
+        !block.updates.iter().any(|update| {
+            update.address == *address
+                && (update.removed
+                    || update.removed_storage
+                    || update.added_storage.contains_key(slot))
+        })
+    })
+}
+
+/// A storage root an arena gave for an account, the empty-trie root for one that does not exist.
+fn preview_storage_root(storage_root: Option<H256>) -> ethrex_common::H256 {
+    storage_root.map_or(*ethrex_common::constants::EMPTY_TRIE_HASH, |root| {
+        ethrex_common::H256::from(root.0)
+    })
+}
+
+/// The storage root of `account` in what an arena returns for a step, or `None` if the step did
+/// not touch it.
+fn preview_touched_root(
+    touched: &[(AccountHash, Option<H256>)],
+    account: &AccountHash,
+) -> Option<Option<H256>> {
+    let index = touched
+        .binary_search_by_key(account, |(hash, _)| *hash)
+        .ok()?;
+    touched.get(index).map(|(_, storage_root)| *storage_root)
+}
+
+/// `error` of an arena whose estimate may be at most `limit` bytes.
+fn map_preview_error(error: BranchError, limit: usize) -> StoreError {
+    match error {
+        BranchError::OverlayLimit { .. } => StoreError::PreviewOverlayBudgetExceeded { limit },
+        other => StoreError::Custom(format!("ethrexdb preview branch error: {other}")),
+    }
+}
+
 impl EthrexDbPreviewBranch {
-    /// Refuses a next layer whose overlay estimate is at least `least_overlay_bytes` when the
-    /// branch's charge, that layer's fixed cost and those bytes overflow the budget.
-    fn ensure_next_layer_fits(&self, least_overlay_bytes: usize) -> Result<(), StoreError> {
-        let least_bytes = preview_charged_bytes(&self.branch)
-            .saturating_add(PREVIEW_LAYER_FIXED_BYTES)
-            .saturating_add(least_overlay_bytes);
-        if least_bytes > self.max_overlay_bytes {
-            return Err(StoreError::PreviewOverlayBudgetExceeded {
-                limit: self.max_overlay_bytes,
-            });
+    /// Refuses everything once the arena is poisoned, also what would not have reached it.
+    fn ensure_usable(&self) -> Result<(), StoreError> {
+        if self.poisoned {
+            return Err(StoreError::Custom(
+                "ethrexdb preview branch error: an earlier block failed part way".to_string(),
+            ));
         }
         Ok(())
     }
+
+    /// Refuses a block with `updates` whose rows alone overflow the budget, before the work the
+    /// budget is there to bound. Rows the arena already holds cost nothing more, so what it holds
+    /// is not added: only the arena can tell whether a smaller block fits.
+    fn ensure_block_fits(
+        &self,
+        updates: &[ethrex_common::types::AccountUpdate],
+    ) -> Result<(), StoreError> {
+        let limit = self.max_arena_bytes;
+        if preview_least_overlay_bytes(updates) > limit {
+            return Err(StoreError::PreviewOverlayBudgetExceeded { limit });
+        }
+        Ok(())
+    }
+
+    /// The error for a block the arena refused, which ends the branch unless it was for its
+    /// depth, checked before anything changes.
+    fn refused(&mut self, error: BranchError) -> StoreError {
+        self.poisoned |= !matches!(error, BranchError::DepthLimit { .. });
+        map_preview_error(error, self.max_arena_bytes)
+    }
+
+    /// Applies one block of `updates`, not empty, on top of the tip, and also returns the hash of
+    /// each update's address, in their order.
+    fn apply_updates(
+        &mut self,
+        updates: &[ethrex_common::types::AccountUpdate],
+    ) -> Result<(SimStepRoots, Vec<AccountHash>), StoreError> {
+        self.ensure_block_fits(updates)?;
+        let parent = self.arena.block();
+        let block_number = next_preview_number(parent.number)?;
+        let mut account_hashes = Vec::with_capacity(updates.len());
+        let (accounts, storage, wiped_storages) =
+            collapse_account_updates_to_flat_with(updates, |address| {
+                let account_hash = hash_address(&address.0);
+                account_hashes.push(account_hash);
+                account_hash
+            });
+        let applied = self.arena.apply_step(&FlatBlockUpdate {
+            parent,
+            block_number,
+            block_hash: H256::ZERO,
+            accounts,
+            storage,
+            wiped_storages,
+        });
+        let roots = applied.map_err(|e| self.refused(e))?;
+        Ok((roots, account_hashes))
+    }
+
+    /// [`InlineMerkleV2PreviewBranch::apply_block_chain`] for `blocks` that all change something,
+    /// as one chain of the arena.
+    fn apply_run(
+        &mut self,
+        parent_hash: ethrex_common::H256,
+        blocks: &[PreviewChainBlock],
+        mut block_hash: impl FnMut(
+            usize,
+            ethrex_common::H256,
+        ) -> Result<ethrex_common::H256, StoreError>,
+    ) -> Result<Vec<V2PreviewBlockRoots>, StoreError> {
+        let mut number = self.arena.block().number;
+        let mut steps = Vec::with_capacity(blocks.len());
+        // The accounts whose storage roots each block gives.
+        let mut named = Vec::with_capacity(blocks.len());
+        // The storage roots, before the block being looked at, of the accounts some update names
+        // without changing them. The arena leaves those out of what it returns, and once the
+        // chain is applied it only knows their last roots.
+        let mut unchanged: FxHashMap<AccountHash, Option<H256>> = FxHashMap::default();
+        for block in blocks {
+            number = next_preview_number(number)?;
+            let mut accounts_of_block = Vec::with_capacity(block.updates.len() + 1);
+            let (accounts, storage, wiped_storages) =
+                collapse_account_updates_to_flat_with(&block.updates, |address| {
+                    let account_hash = hash_address(&address.0);
+                    accounts_of_block.push((*address, account_hash));
+                    account_hash
+                });
+            for (update, (_, account_hash)) in block.updates.iter().zip(&accounts_of_block) {
+                if !preview_changes_account(update)
+                    && let Entry::Vacant(entry) = unchanged.entry(*account_hash)
+                {
+                    let storage_root = self.arena.account_storage_root(*account_hash);
+                    entry.insert(storage_root.map_err(map_db_err)?);
+                }
+            }
+            let parent_hash_slot = preview_parent_hash_write(block).map(|(address, slot)| {
+                let account_hash = hash_address(&address.0);
+                if !accounts_of_block.contains(&(address, account_hash)) {
+                    accounts_of_block.push((address, account_hash));
+                }
+                (account_hash, hash_slot(&slot.0))
+            });
+            named.push(accounts_of_block);
+            steps.push(SimChainStep {
+                block_number: number,
+                block_hash: H256::ZERO,
+                accounts,
+                storage,
+                wiped_storages,
+                parent_hash_slot,
+            });
+        }
+
+        let applied = self
+            .arena
+            .apply_chain(H256(parent_hash.0), steps, |index, state_root| {
+                let hash = block_hash(index, ethrex_common::H256::from(state_root.0))?;
+                Ok(H256(hash.0))
+            })
+            .map_err(|e| match e {
+                SimChainError::Branch(e) => self.refused(e),
+                SimChainError::Callback(e) => e,
+            })?;
+
+        let mut roots = Vec::with_capacity(applied.len());
+        for (accounts_of_block, (state_root, touched)) in named.into_iter().zip(applied) {
+            if !unchanged.is_empty() {
+                for (account_hash, storage_root) in &touched {
+                    if let Some(known) = unchanged.get_mut(account_hash) {
+                        *known = *storage_root;
+                    }
+                }
+            }
+            let storage_roots = accounts_of_block
+                .into_iter()
+                .map(|(address, account_hash)| {
+                    let storage_root = preview_touched_root(&touched, &account_hash)
+                        .or_else(|| unchanged.get(&account_hash).copied())
+                        .ok_or_else(|| {
+                            StoreError::Custom(format!(
+                                "ethrexdb preview branch gave no storage root for {address:?}"
+                            ))
+                        })?;
+                    Ok((address, preview_storage_root(storage_root)))
+                })
+                .collect::<Result<_, StoreError>>()?;
+            roots.push((ethrex_common::H256::from(state_root.0), storage_roots));
+        }
+        Ok(roots)
+    }
+}
+
+/// The private height after `number`.
+fn next_preview_number(number: u64) -> Result<u64, StoreError> {
+    number
+        .checked_add(1)
+        .ok_or_else(|| StoreError::Custom("ethrexdb preview block number overflow".to_string()))
 }
 
 impl InlineMerkleV2PreviewBranch for EthrexDbPreviewBranch {
     fn state_root(&self) -> ethrex_common::H256 {
-        ethrex_common::H256::from(self.branch.state_root().0)
+        ethrex_common::H256::from(self.arena.state_root().0)
     }
 
     fn apply_block(
         &mut self,
         updates: &[ethrex_common::types::AccountUpdate],
     ) -> Result<ethrex_common::H256, StoreError> {
-        if updates.is_empty() {
-            return Ok(self.state_root());
+        self.ensure_usable()?;
+        if !updates.is_empty() {
+            self.apply_updates(updates)?;
         }
-        let limit = self.max_overlay_bytes;
-        let over_budget = || StoreError::PreviewOverlayBudgetExceeded { limit };
-        // A block whose rows alone cannot fit is refused before it is collapsed and its Merkle
-        // overlay built, the work the budget is there to bound.
-        self.ensure_next_layer_fits(preview_least_overlay_bytes(updates))?;
-        let parent = self.branch.block();
-        let Some(block_number) = parent.number.checked_add(1) else {
-            return Err(StoreError::Custom(
-                "ethrexdb preview block number overflow".to_string(),
-            ));
-        };
-        let (accounts, storage, wiped_storages) = collapse_account_updates_to_flat(updates);
-        let child = self
-            .branch
-            .apply(&FlatBlockUpdate {
-                parent,
-                block_number,
-                block_hash: H256::ZERO,
-                accounts,
-                storage,
-                wiped_storages,
-            })
-            .map_err(|e| match e {
-                BranchError::OverlayLimit { .. } => over_budget(),
-                other => StoreError::Custom(format!("ethrexdb preview branch error: {other}")),
-            })?;
-        if preview_charged_bytes(&child) > limit {
-            return Err(over_budget());
-        }
-        self.branch = child;
         Ok(self.state_root())
+    }
+
+    fn apply_block_with_storage_roots(
+        &mut self,
+        updates: &[ethrex_common::types::AccountUpdate],
+    ) -> Result<V2PreviewBlockRoots, StoreError> {
+        self.ensure_usable()?;
+        if updates.is_empty() {
+            return Ok((self.state_root(), Vec::new()));
+        }
+        let ((state_root, touched), account_hashes) = self.apply_updates(updates)?;
+        let storage_roots = updates
+            .iter()
+            .zip(account_hashes)
+            .map(|(update, account_hash)| {
+                let storage_root = match preview_touched_root(&touched, &account_hash) {
+                    Some(storage_root) => storage_root,
+                    // An update that changes nothing.
+                    None => self
+                        .arena
+                        .account_storage_root(account_hash)
+                        .map_err(map_db_err)?,
+                };
+                Ok((update.address, preview_storage_root(storage_root)))
+            })
+            .collect::<Result<_, StoreError>>()?;
+        Ok((ethrex_common::H256::from(state_root.0), storage_roots))
+    }
+
+    /// Each run of blocks that change something is one chain of the arena, which takes the hash
+    /// each block stores from `block_hash` as it goes. The others only have a hash.
+    fn apply_block_chain(
+        &mut self,
+        mut parent_hash: ethrex_common::H256,
+        blocks: Vec<PreviewChainBlock>,
+        block_hash: &mut dyn FnMut(
+            usize,
+            ethrex_common::H256,
+        ) -> Result<ethrex_common::H256, StoreError>,
+    ) -> Result<Vec<V2PreviewBlockRoots>, StoreError> {
+        self.ensure_usable()?;
+        for block in &blocks {
+            self.ensure_block_fits(&block.updates)?;
+        }
+        let is_empty = |block: &PreviewChainBlock| {
+            block.updates.is_empty() && block.parent_hash_slot.is_none()
+        };
+        let mut roots = Vec::with_capacity(blocks.len());
+        for run in blocks.chunk_by(|a, b| is_empty(a) == is_empty(b)) {
+            let first = roots.len();
+            if run.first().is_some_and(is_empty) {
+                let state_root = self.state_root();
+                for index in first..first + run.len() {
+                    parent_hash = block_hash(index, state_root)?;
+                    roots.push((state_root, Vec::new()));
+                }
+                continue;
+            }
+            // A run of blocks without changes comes before the next one, and gives its parent hash.
+            let applied = self.apply_run(parent_hash, run, |index, state_root| {
+                block_hash(first + index, state_root)
+            })?;
+            roots.extend(applied);
+        }
+        Ok(roots)
     }
 
     fn account_storage_root(
         &self,
         address: ethrex_common::Address,
     ) -> Result<Option<ethrex_common::H256>, StoreError> {
-        Ok(self
-            .branch
-            .snapshot()
-            .account(hash_address(&address.0))
-            .map_err(map_db_err)?
-            .map(|account| ethrex_common::H256::from(account.storage_root.0)))
+        let storage_root = self
+            .arena
+            .account_storage_root(hash_address(&address.0))
+            .map_err(map_db_err)?;
+        Ok(storage_root.map(|root| ethrex_common::H256::from(root.0)))
     }
 
     fn estimated_overlay_bytes(&self) -> usize {
-        preview_charged_bytes(&self.branch)
+        self.arena.estimated_bytes()
     }
 
     fn ensure_rows_fit(&self, accounts: usize, slots: usize) -> Result<(), StoreError> {
-        self.ensure_next_layer_fits(preview_least_rows_bytes(accounts, slots))
+        self.ensure_usable()?;
+        let limit = self.max_arena_bytes;
+        let least_bytes = self
+            .arena
+            .estimated_bytes()
+            .saturating_add(preview_least_rows_bytes(accounts, slots));
+        if least_bytes > limit {
+            return Err(StoreError::PreviewOverlayBudgetExceeded { limit });
+        }
+        Ok(())
     }
 }
 
@@ -10272,24 +10549,24 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
     ) -> Result<Option<Box<dyn InlineMerkleV2PreviewBranch>>, StoreError> {
         // A zero canonical budget means "unbounded" to ethrexdb, so it never lowers the cap.
         let canonical_budget = self.base_cfg.overlay_budget_bytes;
-        let limits = BranchLimits {
+        let limits = SimArenaLimits {
             max_depth,
-            max_overlay_bytes: if canonical_budget == 0 {
+            max_arena_bytes: if canonical_budget == 0 {
                 max_overlay_bytes
             } else {
                 max_overlay_bytes.min(canonical_budget)
             },
         };
-        // The fence is held only while the branch pins its snapshot: the branch owns that
+        // The fence is held only while the arena pins its snapshot: the arena owns that
         // snapshot afterwards, so a long-lived branch never delays an exclusive publication.
-        let branch = {
+        let arena = {
             let _fence = self.pub_fence.acquire_shared()?;
             let store = self.state_store();
             let db = store.database();
             if !db.is_format_v2() {
                 return Ok(None);
             }
-            begin_held_block_branch(
+            begin_held_block_sim_arena(
                 db,
                 parent_block_number,
                 parent_block_hash,
@@ -10297,10 +10574,11 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
                 limits,
             )?
         };
-        Ok(branch.map(|branch| {
+        Ok(arena.map(|arena| {
             Box::new(EthrexDbPreviewBranch {
-                branch,
-                max_overlay_bytes: limits.max_overlay_bytes,
+                arena,
+                max_arena_bytes: limits.max_arena_bytes,
+                poisoned: false,
                 _datadir_lock: self._datadir_lock.clone(),
             }) as Box<dyn InlineMerkleV2PreviewBranch>
         }))
@@ -12211,6 +12489,716 @@ mod tests {
         );
     }
 
+    /// A preview branch that keeps the trait's own [`V2PreviewBlockRoots`] read-back.
+    struct DefaultRootsBranch(Box<dyn InlineMerkleV2PreviewBranch>);
+
+    impl InlineMerkleV2PreviewBranch for DefaultRootsBranch {
+        fn state_root(&self) -> ethrex_common::H256 {
+            self.0.state_root()
+        }
+
+        fn apply_block(
+            &mut self,
+            updates: &[AccountUpdate],
+        ) -> Result<ethrex_common::H256, StoreError> {
+            self.0.apply_block(updates)
+        }
+
+        fn account_storage_root(
+            &self,
+            address: Address,
+        ) -> Result<Option<ethrex_common::H256>, StoreError> {
+            self.0.account_storage_root(address)
+        }
+
+        fn estimated_overlay_bytes(&self) -> usize {
+            self.0.estimated_overlay_bytes()
+        }
+
+        fn ensure_rows_fit(&self, accounts: usize, slots: usize) -> Result<(), StoreError> {
+            self.0.ensure_rows_fit(accounts, slots)
+        }
+    }
+
+    /// Applying a block and asking for its storage roots at once SHALL give what applying it
+    /// and then reading each updated account's root gives, in the updates' order, with the
+    /// empty root for an account destroyed, absent or left without slots; a refused block
+    /// SHALL leave the tip where it was.
+    #[test]
+    fn preview_branch_block_storage_roots_match_the_ones_read_back() {
+        let (_dir, backend, parent_hash, parent_root) = bulk_loaded_preview_parent();
+        let a = Address::from_slice(&[0x01; 20]);
+        let absent = Address::from_slice(&[0xD1; 20]);
+        let mut blocks = preview_branch_blocks();
+        blocks.extend([
+            // Every slot replaced by one set to zero, and a reset of an account not there.
+            vec![
+                make_update(absent, None, &[], true),
+                make_update(
+                    a,
+                    preview_info(12, 2),
+                    &[(preview_slot(0xA1), CommonU256::from(0u64))],
+                    true,
+                ),
+            ],
+            vec![AccountUpdate::removed(absent), AccountUpdate::removed(a)],
+        ]);
+        let depth = blocks.iter().filter(|block| !block.is_empty()).count();
+        let open = || {
+            backend
+                .begin_flat_v2_preview_branch(50, parent_hash, parent_root, depth, 64 << 20)
+                .expect("open branch")
+                .expect("parent is held")
+        };
+        let (mut read_back, mut returned) = (open(), open());
+        let mut default_roots = DefaultRootsBranch(open());
+        let empty = *ethrex_common::constants::EMPTY_TRIE_HASH;
+        let (mut empties, mut non_empties) = (0, 0);
+        let mut one_by_one = Vec::new();
+        for (index, block) in blocks.iter().enumerate() {
+            let state_root = read_back.apply_block(block).expect("apply block");
+            let expected: Vec<_> = block
+                .iter()
+                .map(|update| {
+                    let storage_root = read_back
+                        .account_storage_root(update.address)
+                        .expect("read storage root")
+                        .unwrap_or(empty);
+                    (update.address, storage_root)
+                })
+                .collect();
+            for (_, storage_root) in &expected {
+                *(if *storage_root == empty {
+                    &mut empties
+                } else {
+                    &mut non_empties
+                }) += 1;
+            }
+            let expected = (state_root, expected);
+            for branch in [&mut *returned, &mut default_roots] {
+                assert_eq!(
+                    branch
+                        .apply_block_with_storage_roots(block)
+                        .expect("apply block"),
+                    expected,
+                    "block {index}"
+                );
+            }
+            assert_eq!(returned.state_root(), state_root, "block {index}");
+            one_by_one.push(expected);
+        }
+        let last = &blocks[blocks.len() - 2];
+        assert_eq!(
+            (
+                last[0].address,
+                last[1].address,
+                empties >= 5,
+                non_empties >= 5
+            ),
+            (absent, a, true, true)
+        );
+
+        // The same blocks handed over as one chain, with no parent hash to store.
+        let mut chained = open();
+        let chain = blocks.iter().map(|block| PreviewChainBlock {
+            updates: block.clone(),
+            parent_hash_slot: None,
+        });
+        let mut roots = Vec::new();
+        let applied = chained
+            .apply_block_chain(parent_hash, chain.collect(), &mut |index, root| {
+                assert_eq!(index, roots.len());
+                roots.push(root);
+                Ok(ethrex_common::H256::zero())
+            })
+            .expect("apply chain");
+        assert_eq!(applied, one_by_one);
+        assert!(applied.iter().map(|(root, _)| root).eq(&roots));
+        assert_eq!(chained.state_root(), returned.state_root());
+
+        let tip = returned.state_root();
+        let err = returned
+            .apply_block_with_storage_roots(&blocks[0])
+            .expect_err("the block is past the depth");
+        assert!(err.to_string().contains("depth"), "{err}");
+        assert_eq!(returned.state_root(), tip);
+    }
+
+    /// A chain of blocks that store their parents' hashes SHALL give what applying them one by
+    /// one with those hashes written gives, each hash being the one the caller makes of the
+    /// state root before; and SHALL stop at the block whose hash the caller refuses.
+    #[test]
+    fn preview_branch_chain_stores_the_hashes_made_of_its_own_roots() {
+        let (_dir, backend, parent_hash, parent_root) = bulk_loaded_preview_parent();
+        let history = Address::from_slice(&[0x29; 20]);
+        let blocks = preview_branch_blocks();
+        let hash_of = |index: usize, root: ethrex_common::H256| {
+            ethrex_common::utils::keccak([&[index as u8], root.as_bytes()].concat())
+        };
+        let open = || {
+            backend
+                .begin_flat_v2_preview_branch(50, parent_hash, parent_root, 32, 64 << 20)
+                .expect("open branch")
+                .expect("parent is held")
+        };
+        let chain = || {
+            let blocks = blocks.iter().enumerate();
+            let blocks = blocks.map(|(index, updates)| PreviewChainBlock {
+                updates: updates.clone(),
+                parent_hash_slot: Some((history, preview_slot(index as u8))),
+            });
+            blocks.collect::<Vec<_>>()
+        };
+
+        let mut one_by_one = open();
+        let mut expected = Vec::new();
+        let mut hash = parent_hash;
+        for (index, block) in blocks.iter().enumerate() {
+            let mut updates = block.clone();
+            let value = CommonU256::from_big_endian(hash.as_bytes());
+            updates.push(make_update(
+                history,
+                None,
+                &[(preview_slot(index as u8), value)],
+                false,
+            ));
+            let applied = one_by_one
+                .apply_block_with_storage_roots(&updates)
+                .expect("apply block");
+            hash = hash_of(index, applied.0);
+            expected.push(applied);
+        }
+        let mut chained = open();
+        assert_eq!(
+            chained
+                .apply_block_chain(parent_hash, chain(), &mut |index, root| {
+                    Ok(hash_of(index, root))
+                })
+                .expect("apply chain"),
+            expected
+        );
+        assert_eq!(chained.state_root(), one_by_one.state_root());
+
+        let mut stopped = open();
+        let err = stopped
+            .apply_block_chain(parent_hash, chain(), &mut |index, root| match index {
+                2 => Err(StoreError::Custom("stop".to_string())),
+                _ => Ok(hash_of(index, root)),
+            })
+            .expect_err("the caller refused a hash");
+        assert!(err.to_string().contains("stop"), "{err}");
+        assert_eq!(stopped.state_root(), expected[2].0);
+    }
+
+    /// The updates of a block and the slot it stores its parent's hash in.
+    type ChainBlock = (Vec<AccountUpdate>, Option<(Address, ethrex_common::H256)>);
+
+    fn chain_of(blocks: &[ChainBlock]) -> Vec<PreviewChainBlock> {
+        let blocks = blocks.iter().cloned();
+        let blocks = blocks.map(|(updates, parent_hash_slot)| PreviewChainBlock {
+            updates,
+            parent_hash_slot,
+        });
+        blocks.collect()
+    }
+
+    /// The hash a test gives block `index` with `state_root`.
+    fn chain_hash(index: usize, state_root: ethrex_common::H256) -> ethrex_common::H256 {
+        ethrex_common::utils::keccak([&[index as u8], state_root.as_bytes()].concat())
+    }
+
+    /// How many of `blocks` change something, which is the depth they need.
+    fn chain_depth(blocks: &[ChainBlock]) -> usize {
+        let changing = blocks
+            .iter()
+            .filter(|(updates, slot)| !updates.is_empty() || slot.is_some());
+        changing.count()
+    }
+
+    /// Applies `blocks` as one chain to a branch with exactly the depth they need, and checks
+    /// the state root and every storage root of each block, in order, against applying what
+    /// [`PreviewChainBlock::into_updates`] gives one block at a time, with the storage roots
+    /// read back, and against committing that to the canonical state.
+    fn assert_chain_matches_the_commits(blocks: &[ChainBlock]) -> Vec<V2PreviewBlockRoots> {
+        let (_dir, backend, parent_hash, parent_root) = bulk_loaded_preview_parent();
+        let open = |depth| {
+            backend
+                .begin_flat_v2_preview_branch(50, parent_hash, parent_root, depth, 64 << 20)
+                .expect("open branch")
+                .expect("parent is held")
+        };
+        let mut chained = open(chain_depth(blocks));
+        let mut hashed = 0;
+        let applied = chained
+            .apply_block_chain(parent_hash, chain_of(blocks), &mut |index, root| {
+                assert_eq!(index, hashed, "one call per block, in order");
+                hashed += 1;
+                Ok(chain_hash(index, root))
+            })
+            .expect("apply chain");
+        assert_eq!((applied.len(), hashed), (blocks.len(), blocks.len()));
+
+        let mut one_by_one = DefaultRootsBranch(open(blocks.len()));
+        let mut head = (50, parent_hash, parent_root);
+        for (index, block) in chain_of(blocks).into_iter().enumerate() {
+            let updates = block.into_updates(head.1);
+            let expected = one_by_one
+                .apply_block_with_storage_roots(&updates)
+                .expect("apply block");
+            assert_eq!(applied[index], expected, "block {index}");
+
+            let hash = chain_hash(index, expected.0);
+            let number = head.0 + 1;
+            let (root, _, _) = backend
+                .commit_flat_v2_block(head.0, head.1, head.2, number, hash, None, &updates)
+                .expect("commit block");
+            head = (number, hash, root);
+            assert_eq!(applied[index].0, root, "block {index}");
+            assert!(
+                applied[index]
+                    .1
+                    .iter()
+                    .map(|(address, _)| *address)
+                    .eq(updates.iter().map(|update| update.address)),
+                "block {index}"
+            );
+            for (address, storage_root) in &applied[index].1 {
+                let committed = backend
+                    .get_flat_account_typed(&hash_address(&address.0).0.0)
+                    .expect("typed read supported")
+                    .expect("read ok")
+                    .map_or(*ethrex_common::constants::EMPTY_TRIE_HASH, |account| {
+                        account.storage_root
+                    });
+                assert_eq!(*storage_root, committed, "block {index}, {address:?}");
+            }
+        }
+        assert_eq!(chained.state_root(), head.2);
+        applied
+    }
+
+    /// A chain of blocks that store their parents' hashes SHALL give the state root and the
+    /// storage roots that applying and committing its blocks one by one gives, those of the
+    /// account holding the hashes included, whether or not the block changes it otherwise.
+    #[test]
+    fn preview_branch_chain_matches_blocks_applied_and_committed_one_by_one() {
+        let history = Address::from_slice(&[0x29; 20]);
+        let mut blocks: Vec<ChainBlock> = preview_branch_blocks()
+            .into_iter()
+            .enumerate()
+            .map(|(index, updates)| (updates, Some((history, preview_slot(index as u8)))))
+            .collect();
+        // The account also changed by the block itself, ahead of its other updates.
+        blocks[4].0.insert(
+            0,
+            make_update(
+                history,
+                preview_info(3, 1),
+                &[(preview_slot(0xE0), CommonU256::from(5u64))],
+                false,
+            ),
+        );
+        let applied = assert_chain_matches_the_commits(&blocks);
+        let position = |index: usize| {
+            let (_, storage_roots) = &applied[index];
+            storage_roots.iter().position(|(a, _)| *a == history)
+        };
+        assert_eq!(position(3), Some(0), "the only account of block 3");
+        assert_eq!(position(4), Some(0));
+        assert_eq!(position(5), Some(2), "after the block's own updates");
+    }
+
+    /// The block's own updates SHALL prevail over the write of its parent's hash exactly when
+    /// they remove the account, reset its storage or write the same slot, also to zero, and in
+    /// any of several updates of the account: the block then gives the roots it gives without
+    /// that write, and other roots in every other case.
+    #[test]
+    fn preview_branch_chain_lets_the_updates_of_a_block_prevail_over_its_parent_hash() {
+        // An account with slots in the parent state, which a reset or removal drops.
+        let history = Address::from_slice(&[0x01; 20]);
+        let (at, other) = (preview_slot(1), preview_slot(2));
+        let seven = CommonU256::from(7u64);
+        let change = |slots: &[_], reset| make_update(history, preview_info(1, 1), slots, reset);
+        let removed = AccountUpdate::removed(history);
+        let mut removed_with_slots = change(&[(at, seven)], false);
+        removed_with_slots.removed = true;
+        let cases = [
+            ("nothing else", vec![], false),
+            (
+                "an update without changes",
+                vec![AccountUpdate::new(history)],
+                false,
+            ),
+            ("a new balance", vec![change(&[], false)], false),
+            (
+                "another slot",
+                vec![change(&[(other, seven)], false)],
+                false,
+            ),
+            ("the same slot", vec![change(&[(at, seven)], false)], true),
+            (
+                "the same slot zeroed",
+                vec![change(&[(at, CommonU256::zero())], false)],
+                true,
+            ),
+            ("a reset", vec![change(&[], true)], true),
+            (
+                "a reset and another slot",
+                vec![change(&[(other, seven)], true)],
+                true,
+            ),
+            ("a removal", vec![removed.clone()], true),
+            ("a removal with slots", vec![removed_with_slots], true),
+            (
+                "a later reset",
+                vec![change(&[], false), change(&[(other, seven)], true)],
+                true,
+            ),
+            (
+                "a later removal",
+                vec![change(&[], false), removed.clone()],
+                true,
+            ),
+            (
+                "a removal undone",
+                vec![removed, change(&[(other, seven)], false)],
+                true,
+            ),
+            (
+                "a later write to the slot",
+                vec![
+                    change(&[(other, seven)], false),
+                    change(&[(at, seven)], false),
+                ],
+                true,
+            ),
+        ];
+        let (_dir, backend, parent_hash, parent_root) = bulk_loaded_preview_parent();
+        for (case, updates, prevails) in cases {
+            // The blocks around it store their parents' hashes too, so the block starts from a
+            // slot already written, and the next one from whatever it left.
+            let chain = |slot: Option<(Address, ethrex_common::H256)>| {
+                let around = (vec![], Some((history, at)));
+                [around.clone(), (updates.clone(), slot), around]
+            };
+            let applied = assert_chain_matches_the_commits(&chain(Some((history, at))));
+            let without = backend
+                .begin_flat_v2_preview_branch(50, parent_hash, parent_root, 3, 64 << 20)
+                .expect("open branch")
+                .expect("parent is held")
+                .apply_block_chain(parent_hash, chain_of(&chain(None)), &mut |index, root| {
+                    Ok(chain_hash(index, root))
+                })
+                .expect("apply chain");
+            assert_eq!(applied[0], without[0], "{case}");
+            assert_eq!(applied[1] == without[1], prevails, "{case}");
+        }
+    }
+
+    /// Blocks that change nothing SHALL not use up depth, SHALL give the root before them and no
+    /// storage roots, and SHALL still have a hash, the one the next block stores; a chain past
+    /// the depth SHALL be refused without ending the branch.
+    #[test]
+    fn preview_branch_chain_takes_blocks_without_changes_for_free() {
+        let history = Address::from_slice(&[0x29; 20]);
+        let stores = |byte: u8| Some((history, preview_slot(byte)));
+        let changes = preview_branch_blocks();
+        let empty: ChainBlock = (vec![], None);
+        let blocks = [
+            empty.clone(),
+            (vec![], stores(1)),
+            empty.clone(),
+            empty.clone(),
+            (changes[0].clone(), stores(2)),
+            (changes[1].clone(), None),
+            empty.clone(),
+            (vec![], stores(3)),
+            empty,
+        ];
+        assert_eq!(chain_depth(&blocks), 4);
+        let applied = assert_chain_matches_the_commits(&blocks);
+        for index in [2, 3, 6, 8] {
+            assert_eq!(applied[index], (applied[index - 1].0, vec![]));
+        }
+
+        let (_dir, backend, parent_hash, parent_root) = bulk_loaded_preview_parent();
+        assert_eq!(applied[0], (parent_root, vec![]));
+        let open = |depth| {
+            backend
+                .begin_flat_v2_preview_branch(50, parent_hash, parent_root, depth, 64 << 20)
+                .expect("open branch")
+                .expect("parent is held")
+        };
+        // What the second block stores is the hash given for the first, which changes nothing.
+        let first_hash = CommonU256::from_big_endian(chain_hash(0, parent_root).as_bytes());
+        let stored = make_update(history, None, &[(preview_slot(1), first_hash)], false);
+        assert_eq!(
+            open(1).apply_block(&[stored]).expect("apply block"),
+            applied[1].0
+        );
+
+        let mut shallow = open(3);
+        let err = shallow
+            .apply_block_chain(parent_hash, chain_of(&blocks), &mut |index, root| {
+                Ok(chain_hash(index, root))
+            })
+            .expect_err("the last change is past the depth");
+        assert!(err.to_string().contains("depth"), "{err}");
+        assert_eq!(shallow.state_root(), applied[6].0);
+        assert_eq!(shallow.apply_block(&[]).expect("no depth"), applied[6].0);
+    }
+
+    /// Each block of a chain SHALL give the storage root an account it names without changing
+    /// has at that block, not the one it has once the whole chain is applied.
+    #[test]
+    fn preview_branch_chain_gives_unchanged_accounts_their_roots_at_each_block() {
+        let a = Address::from_slice(&[0x01; 20]);
+        let absent = Address::from_slice(&[0xD1; 20]);
+        let named = || vec![AccountUpdate::new(a), AccountUpdate::new(absent)];
+        let writes = |address, value: u64| {
+            let slots = [(preview_slot(1), CommonU256::from(value))];
+            vec![make_update(address, None, &slots, false)]
+        };
+        let blocks = [
+            named(),
+            writes(a, 1),
+            named(),
+            writes(absent, 1),
+            named(),
+            vec![AccountUpdate::removed(a)],
+            named(),
+            writes(a, 2),
+        ]
+        .map(|updates| (updates, None));
+        let applied = assert_chain_matches_the_commits(&blocks);
+        let roots_of = |index: usize| {
+            let (_, storage_roots): &V2PreviewBlockRoots = &applied[index];
+            (storage_roots[0].1, storage_roots[1].1)
+        };
+        let empty = *ethrex_common::constants::EMPTY_TRIE_HASH;
+        let (base, _) = roots_of(0);
+        let (written, created) = (applied[1].1[0].1, applied[3].1[0].1);
+        assert!(base != written && ![base, written, created].contains(&empty));
+        assert_eq!(roots_of(0), (base, empty));
+        assert_eq!(roots_of(2), (written, empty));
+        assert_eq!(roots_of(4), (written, created));
+        assert_eq!(roots_of(6), (empty, created));
+    }
+
+    /// A caller that refuses a block's hash SHALL get its own error back, with the branch at that
+    /// block and able to go on from there to the roots of the uninterrupted chain.
+    #[test]
+    fn preview_branch_chain_goes_on_after_the_caller_stopped_it() {
+        let (_dir, backend, parent_hash, parent_root) = bulk_loaded_preview_parent();
+        let history = Address::from_slice(&[0x29; 20]);
+        let blocks: Vec<ChainBlock> = preview_branch_blocks()
+            .into_iter()
+            .enumerate()
+            .map(|(index, updates)| {
+                let stores = (!updates.is_empty()).then_some((history, preview_slot(index as u8)));
+                (updates, stores)
+            })
+            .collect();
+        let empty = blocks
+            .iter()
+            .position(|(updates, _)| updates.is_empty())
+            .expect("a block without changes");
+        let open = || {
+            backend
+                .begin_flat_v2_preview_branch(
+                    50,
+                    parent_hash,
+                    parent_root,
+                    chain_depth(&blocks),
+                    64 << 20,
+                )
+                .expect("open branch")
+                .expect("parent is held")
+        };
+        let expected = open()
+            .apply_block_chain(parent_hash, chain_of(&blocks), &mut |index, root| {
+                Ok(chain_hash(index, root))
+            })
+            .expect("apply chain");
+        for stop in [0, 2, empty, blocks.len() - 1] {
+            let mut branch = open();
+            let err = branch
+                .apply_block_chain(parent_hash, chain_of(&blocks), &mut |index, root| {
+                    if index == stop {
+                        return Err(StoreError::Custom("the caller stopped".to_string()));
+                    }
+                    Ok(chain_hash(index, root))
+                })
+                .expect_err("the caller refused a hash");
+            assert!(
+                matches!(&err, StoreError::Custom(message) if message == "the caller stopped"),
+                "{err}"
+            );
+            assert_eq!(branch.state_root(), expected[stop].0, "stopped at {stop}");
+            let rest = branch
+                .apply_block_chain(
+                    chain_hash(stop, expected[stop].0),
+                    chain_of(&blocks[stop + 1..]),
+                    &mut |index, root| Ok(chain_hash(stop + 1 + index, root)),
+                )
+                .expect("the rest of the chain");
+            assert_eq!(rest, expected[stop + 1..], "stopped at {stop}");
+        }
+    }
+
+    /// A chain past the budget SHALL be refused with `PreviewOverlayBudgetExceeded`: before any
+    /// of it is applied when the rows of one block alone overflow the budget, and otherwise at
+    /// the block that does not fit, the tip staying at the one before. The branch SHALL then
+    /// refuse everything, blocks without changes and empty chains included.
+    #[test]
+    fn preview_branch_chain_past_the_budget_is_refused_and_ends_the_branch() {
+        let (_dir, backend, parent_hash, parent_root) = bulk_loaded_preview_parent();
+        let open = |budget: usize| {
+            backend
+                .begin_flat_v2_preview_branch(50, parent_hash, parent_root, 8, budget)
+                .expect("open branch")
+                .expect("parent is held")
+        };
+        let history = Address::from_slice(&[0x29; 20]);
+        let small = preview_branch_blocks().swap_remove(6);
+        let wide = wide_block(400, |n| n);
+        let blocks = [
+            (small.clone(), Some((history, preview_slot(1)))),
+            (wide.clone(), Some((history, preview_slot(2)))),
+        ];
+        let assert_over_budget = |err: StoreError, budget: usize| {
+            assert!(
+                matches!(err, StoreError::PreviewOverlayBudgetExceeded { limit } if limit == budget),
+                "{err}"
+            );
+        };
+
+        let mut roomy = open(64 << 20);
+        let mut charged = Vec::new();
+        let mut hash = parent_hash;
+        let mut roots = Vec::new();
+        for (index, block) in chain_of(&blocks).into_iter().enumerate() {
+            let root = roomy.apply_block(&block.into_updates(hash)).expect("fits");
+            hash = chain_hash(index, root);
+            roots.push(root);
+            charged.push(roomy.estimated_overlay_bytes());
+        }
+
+        let budget = preview_least_overlay_bytes(&wide) - 1;
+        assert!(budget > charged[0], "the first block would fit");
+        let mut untouched = open(budget);
+        let err = untouched
+            .apply_block_chain(parent_hash, chain_of(&blocks), &mut |_, _| {
+                panic!("refused before any block is applied")
+            })
+            .expect_err("the second block cannot fit");
+        assert_over_budget(err, budget);
+        assert_eq!(untouched.state_root(), parent_root);
+        assert_eq!(untouched.estimated_overlay_bytes(), 0);
+        untouched.apply_block(&small).expect("still usable");
+
+        // From no room at all for the second block to one byte short of it.
+        let mut half_applied = 0;
+        for budget in [budget + 1, (budget + charged[1]) / 2, charged[1] - 1] {
+            let mut branch = open(budget);
+            let mut hashed = Vec::new();
+            let err = branch
+                .apply_block_chain(parent_hash, chain_of(&blocks), &mut |index, root| {
+                    hashed.push(root);
+                    Ok(chain_hash(index, root))
+                })
+                .expect_err("the second block does not fit");
+            assert_over_budget(err, budget);
+            assert_eq!(hashed, roots[..1]);
+            assert_eq!(branch.state_root(), roots[0]);
+            assert!(branch.estimated_overlay_bytes() <= budget);
+            // Only an arena that applied a block in part refuses this.
+            half_applied += usize::from(branch.account_storage_root(history).is_err());
+
+            let refusals = [
+                branch.apply_block(&[]).err(),
+                branch.apply_block(&small).err(),
+                branch.apply_block_with_storage_roots(&[]).err(),
+                branch.apply_block_with_storage_roots(&small).err(),
+                branch
+                    .apply_block_chain(parent_hash, vec![], &mut |_, _| panic!("no blocks"))
+                    .err(),
+                branch
+                    .apply_block_chain(
+                        parent_hash,
+                        chain_of(&[(vec![], None), blocks[0].clone()]),
+                        &mut |_, _| panic!("no block of it is applied"),
+                    )
+                    .err(),
+                branch.ensure_rows_fit(0, 0).err(),
+            ];
+            for (call, refusal) in refusals.into_iter().enumerate() {
+                let refusal = refusal.unwrap_or_else(|| panic!("call {call} went through"));
+                assert!(
+                    refusal.to_string().contains("part way"),
+                    "{call}: {refusal}"
+                );
+            }
+            assert_eq!(branch.state_root(), roots[0]);
+        }
+        assert!(half_applied > 0);
+        assert_eq!(
+            open(charged[1])
+                .apply_block_chain(parent_hash, chain_of(&blocks), &mut |index, root| {
+                    Ok(chain_hash(index, root))
+                })
+                .expect("fits exactly")
+                .last()
+                .map(|(root, _)| *root),
+            Some(roots[1])
+        );
+        assert_eq!(
+            backend.inline_merkle_v2_head_block(),
+            Some((50, parent_hash, parent_root))
+        );
+    }
+
+    /// The write of a parent's hash SHALL come before the block's own: a later write to the slot
+    /// or a storage reset prevails, and other changes of the account stay with it.
+    #[test]
+    fn preview_chain_block_stores_its_parent_hash_first() {
+        let history = Address::from_slice(&[0x29; 20]);
+        let hash = ethrex_common::H256::repeat_byte(0x11);
+        let value = CommonU256::from_big_endian(hash.as_bytes());
+        let seven = CommonU256::from(7u64);
+        let (at, other) = (preview_slot(1), preview_slot(2));
+        let change = |slots: &[_], reset| make_update(history, preview_info(1, 1), slots, reset);
+        for (update, expected) in [
+            (None, make_update(history, None, &[(at, value)], false)),
+            (Some(change(&[], false)), change(&[(at, value)], false)),
+            (
+                Some(change(&[(other, seven)], false)),
+                change(&[(other, seven), (at, value)], false),
+            ),
+            (
+                Some(change(&[(at, seven)], false)),
+                change(&[(at, seven)], false),
+            ),
+            (Some(change(&[], true)), change(&[], true)),
+            (
+                Some(AccountUpdate::removed(history)),
+                AccountUpdate::removed(history),
+            ),
+        ] {
+            let block = PreviewChainBlock {
+                updates: update.into_iter().collect(),
+                parent_hash_slot: Some((history, at)),
+            };
+            assert_eq!(block.into_updates(hash), [expected]);
+        }
+        let updates = vec![AccountUpdate::removed(history)];
+        let without = PreviewChainBlock {
+            updates: updates.clone(),
+            parent_hash_slot: None,
+        };
+        assert_eq!(without.into_updates(hash), updates);
+    }
+
     /// A branch opened on a canonical block that is itself an unsealed overlay, the head or
     /// an ancestor below it, SHALL give the one-shot preview's roots on that block too, and
     /// leave the canonical head where it was.
@@ -12290,12 +13278,26 @@ mod tests {
         );
     }
 
-    /// A branch SHALL charge each of its layers a fixed cost on top of the overlay estimate,
-    /// and SHALL refuse a block past its budget with `PreviewOverlayBudgetExceeded`, its tip
-    /// unchanged: one whose rows alone overflow the budget, refused before any Merkle work, one
-    /// whose overlay estimate does, and one that fits only without the fixed cost.
+    /// Writes slots `1..=count` of sample account 1, each set to `value` of its number.
+    fn wide_block(count: u64, value: impl Fn(u64) -> u64) -> Vec<AccountUpdate> {
+        let slots: Vec<_> = (1..=count)
+            .map(|n| {
+                (
+                    ethrex_common::H256::from_low_u64_be(n),
+                    CommonU256::from(value(n)),
+                )
+            })
+            .collect();
+        let address = Address::from_slice(&[0x01; 20]);
+        vec![make_update(address, preview_info(1, 1), &slots, false)]
+    }
+
+    /// A branch SHALL charge a block at least its rows and SHALL refuse one past its budget with
+    /// `PreviewOverlayBudgetExceeded`, its tip unchanged: ahead of any work when the rows alone
+    /// overflow the budget, holding nothing of the block then. Rows it already holds SHALL cost
+    /// nothing more, and slots set to zero SHALL not count as rows, so neither is refused.
     #[test]
-    fn preview_branch_charges_fixed_layer_costs_and_refuses_with_a_typed_error() {
+    fn preview_branch_charges_the_rows_it_holds_and_refuses_with_a_typed_error() {
         let (_dir, backend, parent_hash, parent_root) = bulk_loaded_preview_parent();
         let blocks = preview_branch_blocks();
         let open_with_depth = |max_depth: usize, budget: usize| {
@@ -12305,64 +13307,79 @@ mod tests {
                 .expect("parent is held")
         };
         let open = |budget: usize| open_with_depth(4, budget);
-        let assert_refused = |branch: &mut Box<dyn InlineMerkleV2PreviewBranch>,
-                              block: &[AccountUpdate],
-                              budget| {
-            let err = branch.apply_block(block).expect_err("past the budget");
+        let assert_over_budget = |err: StoreError, budget: usize| {
             assert!(
                 matches!(err, StoreError::PreviewOverlayBudgetExceeded { limit } if limit == budget),
                 "{err}"
             );
-            assert_eq!(branch.state_root(), parent_root);
-            assert_eq!(branch.estimated_overlay_bytes(), 0);
         };
+        // Returns what the branch still holds of the block.
+        let refused =
+            |mut branch: Box<dyn InlineMerkleV2PreviewBranch>, block: &[AccountUpdate], budget| {
+                let err = branch.apply_block(block).expect_err("past the budget");
+                assert_over_budget(err, budget);
+                assert_eq!(branch.state_root(), parent_root);
+                assert!(branch.estimated_overlay_bytes() <= budget);
+                branch.estimated_overlay_bytes()
+            };
 
         let mut roomy = open(64 * 1024 * 1024);
         let root = roomy.apply_block(&blocks[0]).expect("fits");
         let charged = roomy.estimated_overlay_bytes();
         assert!(
-            charged >= PREVIEW_LAYER_FIXED_BYTES + preview_least_overlay_bytes(&blocks[0]),
+            charged >= preview_least_overlay_bytes(&blocks[0]),
             "{charged}"
         );
         assert_eq!(
             open(charged).apply_block(&blocks[0]).expect("fits exactly"),
             root
         );
-        assert_refused(&mut open(charged - 1), &blocks[0], charged - 1);
-        assert_refused(
-            &mut open(PREVIEW_LAYER_FIXED_BYTES),
-            &blocks[0],
-            PREVIEW_LAYER_FIXED_BYTES,
-        );
+        assert!(refused(open(charged - 1), &blocks[0], charged - 1) > 0);
 
-        let wide_slots: Vec<(ethrex_common::H256, CommonU256)> = (1..=4_000u64)
-            .map(|n| (ethrex_common::H256::from_low_u64_be(n), CommonU256::from(n)))
-            .collect();
-        let wide = vec![make_update(
-            Address::from_slice(&[0x01; 20]),
-            preview_info(1, 1),
-            &wide_slots,
-            false,
-        )];
-        let least = PREVIEW_LAYER_FIXED_BYTES + preview_least_overlay_bytes(&wide);
+        let wide = wide_block(4_000, |n| n);
+        let least = preview_least_overlay_bytes(&wide);
+        assert_eq!(least, preview_least_rows_bytes(1, 4_000));
         // A branch without depth left would refuse any block it applies, so only a refusal
         // ahead of applying it reports the budget.
-        assert_refused(&mut open_with_depth(0, least - 1), &wide, least - 1);
-        assert_refused(&mut open(least), &wide, least);
+        assert_eq!(refused(open_with_depth(0, least - 1), &wide, least - 1), 0);
+        assert!(refused(open(least), &wide, least) > 0);
 
-        // The same bound, from the row counts alone, before any update is built: on top of
-        // what the branch already charges.
-        let (accounts, slots) = (wide.len(), wide_slots.len());
-        let assert_rows_refused = |branch: &dyn InlineMerkleV2PreviewBranch, budget| {
+        // Other values for the slots the branch holds: it has no room left for any new row, and
+        // needs none.
+        let mut full = open(64 * 1024 * 1024);
+        full.apply_block(&wide).expect("fits");
+        let wide_charge = full.estimated_overlay_bytes();
+        assert!(wide_charge > least);
+        let mut full = open(wide_charge);
+        full.apply_block(&wide).expect("fits exactly");
+        let rewrite = wide_block(4_000, |n| n + 1);
+        assert_eq!(preview_least_overlay_bytes(&rewrite), least);
+        let rewritten = full.apply_block(&rewrite).expect("no new rows");
+        assert_eq!(
+            open(64 * 1024 * 1024).apply_block(&rewrite).expect("fits"),
+            rewritten
+        );
+        assert_eq!(full.estimated_overlay_bytes(), wide_charge);
+        // Zeros for slots that were never set, which leave no rows.
+        let zeros = wide_block(4_000, |_| 0);
+        let mut small = open(least / 2);
+        assert_eq!(
+            small.apply_block(&zeros).expect("no rows"),
+            open(64 * 1024 * 1024)
+                .apply_block(&wide_block(0, |_| 0))
+                .expect("the account alone")
+        );
+
+        // The bound for a caller that only has the row counts takes them all as new, on top of
+        // what the branch already holds.
+        let (accounts, slots) = (1, 4_000);
+        let rows_refused = |branch: &dyn InlineMerkleV2PreviewBranch, budget| {
             let err = branch
                 .ensure_rows_fit(accounts, slots)
                 .expect_err("rows past the budget");
-            assert!(
-                matches!(err, StoreError::PreviewOverlayBudgetExceeded { limit } if limit == budget),
-                "{err}"
-            );
+            assert_over_budget(err, budget);
         };
-        assert_rows_refused(&*open(least - 1), least - 1);
+        rows_refused(&*open(least - 1), least - 1);
         open(least)
             .ensure_rows_fit(accounts, slots)
             .expect("rows that fit an empty branch");
@@ -12371,15 +13388,15 @@ mod tests {
         assert_eq!(layered.estimated_overlay_bytes(), charged);
         layered
             .ensure_rows_fit(accounts, slots)
-            .expect("rows that fit after the first layer");
+            .expect("rows that fit after the first block");
         let mut layered = open(charged + least - 1);
         layered.apply_block(&blocks[0]).expect("fits");
-        assert_rows_refused(&*layered, charged + least - 1);
+        rows_refused(&*layered, charged + least - 1);
     }
 
     /// A removed account's update SHALL be charged its tombstone alone, the slots it carries
-    /// being dropped with it: a branch whose budget fits the bare removal SHALL take the
-    /// removal carrying slots, at the same root.
+    /// being dropped with it: the least budget that fits the bare removal SHALL also be the
+    /// least that fits the removal carrying slots, at the same root.
     #[test]
     fn preview_branch_charges_a_removal_only_its_tombstone() {
         let (_dir, backend, parent_hash, parent_root) = bulk_loaded_preview_parent();
@@ -12405,12 +13422,29 @@ mod tests {
         let mut reference = open(64 * 1024 * 1024);
         let root = reference.apply_block(&bare).expect("bare removal");
         assert_ne!(root, parent_root);
-        let charged = reference.estimated_overlay_bytes();
+        // More than the branch holds in the end: the row of the account is loaded to be removed.
+        let (mut refused, mut needed) = (0usize, 64 * 1024 * 1024);
+        while refused + 1 < needed {
+            let budget = refused.midpoint(needed);
+            match open(budget).apply_block(&bare) {
+                Ok(_) => needed = budget,
+                Err(_) => refused = budget,
+            }
+        }
+        assert!(needed >= reference.estimated_overlay_bytes());
+        assert!(needed < preview_least_rows_bytes(1, carried_slots.len()));
         assert_eq!(
-            open(charged)
+            open(needed)
                 .apply_block(&carrying)
                 .expect("the carried slots are dropped"),
             root
+        );
+        let err = open(needed - 1)
+            .apply_block(&carrying)
+            .expect_err("no room for the removal itself");
+        assert!(
+            matches!(err, StoreError::PreviewOverlayBudgetExceeded { limit } if limit == needed - 1),
+            "{err}"
         );
     }
 

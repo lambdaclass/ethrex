@@ -6,6 +6,8 @@
 //! formats and skipped fields its own `Serialize` gives them. So the inlined fields come
 //! out byte for byte as the struct writes them, and stay so when its fields change.
 
+use std::fmt;
+
 use ethrex_common::{serde_utils, types::BlockHeader};
 use serde::{
     Serialize, Serializer,
@@ -40,6 +42,39 @@ pub(crate) struct HexU64Opt(pub(crate) Option<u64>);
 impl Serialize for HexU64Opt {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serde_utils::u64::hex_str_opt::serialize(&self.0, serializer)
+    }
+}
+
+/// Bytes written as `serde_utils::bytes` writes them, `0x` and lowercase hex, encoded piece by
+/// piece on the stack rather than into a string of their own.
+pub(crate) struct HexBytes<'a>(pub(crate) &'a [u8]);
+
+impl fmt::Display for HexBytes<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        const PIECE: usize = 128;
+        f.write_str("0x")?;
+        let mut buf = [0u8; 2 * PIECE];
+        for piece in self.0.chunks(PIECE) {
+            let hex = buf.get_mut(..2 * piece.len()).ok_or(fmt::Error)?;
+            hex::encode_to_slice(piece, hex).map_err(|_| fmt::Error)?;
+            f.write_str(std::str::from_utf8(hex).map_err(|_| fmt::Error)?)?;
+        }
+        Ok(())
+    }
+}
+
+impl Serialize for HexBytes<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
+/// What an iterator yields, written as a list without collecting it first.
+pub(crate) struct ListOf<I>(pub(crate) I);
+
+impl<I: Iterator<Item: Serialize> + Clone> Serialize for ListOf<I> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.0.clone())
     }
 }
 
