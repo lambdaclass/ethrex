@@ -34,7 +34,7 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-326f840e.js";
+            window.path_to_searchindex_js = "../../searchindex-f7c24919.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../../toc-df19f004.js"></script>
@@ -265,16 +265,30 @@ prefix is the sole carrier of the fork.</p>
 <pre><code>charge = gas_limit + calldata_len · EXECUTE_GAS_PER_WITNESS_BYTE
 </code></pre>
 <p>where <code>gas_limit</code> is from <code>ExecutionPayload.gas_limit</code> and <code>calldata_len</code> is the length of the raw <code>_sszStatelessInput</code> bytes. The precompile <strong>fails closed</strong> (CALL-level <code>ExceptionalHalt</code>) if the input is invalid or the charge cannot be applied — the <code>advance()</code> call reverts rather than committing an unvalidated state.</p>
+<h3 id="what-a-block-can-have"><a class="header" href="#what-a-block-can-have">What a block can have</a></h3>
+<p><code>advance()</code> settles an L2 block inside one L1 transaction, and from Amsterdam on a transaction uses at most 16,777,216 regular gas, whatever its gas limit (EIP-7825, EIP-8037). Settling a block costs:</p>
+<pre><code>execute = l2GasLimit + 16 · input_len
+advance = 100,000 + 17 · input_len + 5,000 · l1_messages + execute · 64/63
+</code></pre>
+<p><code>input_len</code> is the length of <code>_sszStatelessInput</code>: 16 gas per byte go to EXECUTE, 16 to calldata and less than 1 to memory. EXECUTE gets at most 63/64 of the gas left. L1 nodes also take no transaction over 131,072 bytes in their mempools. The one that calls <code>advance()</code> has the input, padded to 32 bytes, and at most 244 bytes more, so <code>input_len</code> is at most 130,816. That is what bounds it with an <code>l2GasLimit</code> of 12,000,000 or less. The same two bounds decide what is accepted at each step, in <code>NativeRollup.sol</code> and in <code>crates/l2/sequencer/native_rollup/settlement.rs</code>:</p>
+<ul>
+<li>The <strong>constructor</strong> and the <strong>deployer</strong> accept an <code>l2GasLimit</code> of at most 15,339,072, which leaves 32,768 bytes of input for what every block has: its header, its access list and the witness of the system contracts and the L2 bridge. They accept one of at least 418,506, the lowest with which a block can deliver an L1 message.</li>
+<li><strong><code>sendL1Message</code></strong> accepts a message only if its data fits in the input on top of that: 10,358 bytes with an <code>l2GasLimit</code> of 15,000,000, and 98,048 with 12,000,000.</li>
+<li>The <strong>block producer</strong> makes the EXECUTE input of each block before it stores it. If the block costs more, it takes the most mempool transactions with which it does not, and drops from the pool one that costs more by itself.</li>
+</ul>
+<p>The producer also makes no block with EIP-7685 requests canonical, as EXECUTE rejects them. It drops a mempool transaction that makes one.</p>
+<p>An L1 message whose call makes a request, or reads more state than fits in the input, cannot be left out: the L2 bridge takes messages in order, and it would hold up every later one. The producer has the bridge process it without its call (<code>processL1MessageWithoutCall</code>), as if the call had failed: the beneficiary of the message, <code>refundTo</code>, can reclaim the value with <code>claimRecoverable()</code>. The recipient may be a contract that cannot, as a system contract.</p>
+<p>The producer also checks the header of each block against its parent by the rules of the precompile, for which every fork up to Amsterdam is active from the genesis on, whatever the chain config of the L2 has. It makes no block while the clock, in seconds, is not past the timestamp of the last one.</p>
 <h2 id="l1-anchoring"><a class="header" href="#l1-anchoring">L1 Anchoring</a></h2>
 <p>L1 messages are anchored via <strong><code>parent_beacon_block_root</code></strong> in the block header. The NativeBlockProducer on L2 sets this field to the Merkle root of consumed L1 messages. During L2 block processing, the EIP-4788 BEACON_ROOTS system contract stores this root at <code>0x000F3df6D732807Ef1319fB7B8bB8522d0Beac02</code>, making it available to L2 contracts.</p>
 <h2 id="l1-to-l2-messaging"><a class="header" href="#l1-to-l2-messaging">L1 to L2 Messaging</a></h2>
 <p>The L1→L2 message flow uses a relayer, a prefunded L2 bridge contract, and Merkle proof verification against the anchored L1 messages root:</p>
 <ol>
-<li>Users call <code>NativeRollup.sendL1Message(to, gasLimit, data)</code> on L1 with ETH value — this records <code>keccak256(abi.encodePacked(from, to, value, gasLimit, keccak256(data), nonce))</code> as an L1 message hash in the contract’s <code>pendingL1Messages</code> array</li>
-<li>When <code>advance()</code> is called with <code>_l1MessagesCount</code>, the L2 advancer computes a <strong>Merkle root</strong> over the consumed L1 message hashes (commutative Keccak256)</li>
+<li>Users call <code>NativeRollup.sendL1Message(to, refundTo, gasLimit, data)</code> on L1 with ETH value — this records <code>keccak256(abi.encodePacked(from, to, refundTo, value, gasLimit, keccak256(data), nonce))</code> as an L1 message hash in the contract’s <code>pendingL1Messages</code> array</li>
+<li>When <code>advance()</code> is called with <code>_l1MessagesCount</code> (one for each <code>L1MessageProcessed</code> event of the L2 bridge in the block), the L2 advancer computes a <strong>Merkle root</strong> over the consumed L1 message hashes (commutative Keccak256)</li>
 <li>The Merkle root is embedded in the <code>parent_beacon_block_root</code> field of the SSZ <code>NewPayloadRequest</code></li>
 <li>During L2 block processing, the EIP-4788 system contract stores this root at <code>BEACON_ROOTS_ADDRESS</code></li>
-<li>On L2, a relayer sends transactions calling <code>L2Bridge.processL1Message(from, to, value, gasLimit, data, nonce, merkleProof)</code>, which reads the root from BEACON_ROOTS, verifies the Merkle inclusion proof, then executes <code>to.call{value: value, gas: gasLimit}(data)</code></li>
+<li>On L2, a relayer sends transactions calling <code>L2Bridge.processL1Message(from, to, refundTo, value, gasLimit, data, nonce, merkleProof)</code>, which reads the root from BEACON_ROOTS, verifies the Merkle inclusion proof, then executes <code>to.call{value: value, gas: gasLimit}(data)</code>. If the call fails, the bridge keeps the value for <code>refundTo</code></li>
 <li>The <strong>state root check</strong> at the end of execution implicitly guarantees correct message processing</li>
 </ol>
 <p><strong>Block builder constraint:</strong> The relayer chooses how many L1 messages to consume (<code>_l1MessagesCount</code> can be 0). The Merkle root is encoded in <code>parent_beacon_block_root</code> <em>before</em> the block transactions execute. The block builder must include the matching <code>processL1Message()</code> transactions — if they don’t match, the state root will differ and the EXECUTE precompile will return <code>successful_validation = false</code>.</p>
@@ -355,16 +369,18 @@ neither can enforce a different set of checks than the other.</p>
 <p>Constructor: <code>constructor(bytes32 _initialStateRoot, bytes32 _initialBlockHash, uint256 _blockGasLimit, uint256 _chainId, address _advancer, uint256 _finalityDelay)</code>.</p>
 <p>Functions:</p>
 <ul>
-<li><strong><code>sendL1Message(address _to, uint256 _gasLimit, bytes _data)</code></strong> — payable; records <code>keccak256(abi.encodePacked(from, to, value, gasLimit, keccak256(data), nonce))</code> as an L1 message hash, burns <code>_gasLimit</code> gas on L1</li>
+<li><strong><code>sendL1Message(address _to, address _refundTo, uint256 _gasLimit, bytes _data)</code></strong> — payable; records <code>keccak256(abi.encodePacked(from, to, refundTo, value, gasLimit, keccak256(data), nonce))</code> as an L1 message hash, burns <code>_gasLimit</code> gas on L1. <code>_refundTo</code>, who can reclaim the value on L2 if the call to <code>_to</code> fails, cannot be the zero address, and has no default: the sender may be a contract that does not exist on L2</li>
 <li><strong><code>receive()</code></strong> — payable fallback; accepts ETH without recording an L1 message (used to fund the contract)</li>
 <li><strong><code>advance(uint16 _l1MessagesCount, bytes _sszStatelessInput)</code></strong> — calls the EXECUTE precompile, decodes the block-level fields and the L1 messages Merkle root (<code>parent_beacon_block_root</code>) from the SSZ input, recomputes the root over <code>pendingL1Messages[l1MessageIndex .. +count]</code> and reverts on mismatch, then commits the new L2 state. Mirrors <code>OnChainProposer.commitBatch</code>’s <code>processedPrivilegedTransactionsRollingHash</code> check.</li>
 <li><strong><code>claimWithdrawal(address, address, uint256, uint256, uint256, bytes[], bytes[])</code></strong> — verifies MPT account + storage proofs against <code>stateRootHistory[blockNumber]</code>, enforces finality delay, transfers ETH</li>
 <li><strong><code>getPendingL1MessagesRoot(uint16 number)</code></strong> — view; recomputes the Merkle root over the next <code>number</code> unconsumed L1 messages, mirroring <code>CommonBridge.getPendingTransactionsVersionedHash</code></li>
 </ul>
 <h3 id="l2bridgesol"><a class="header" href="#l2bridgesol">L2Bridge.sol</a></h3>
-<p>L2 predeploy at <code>0x00...fffd</code> handling both L1 message processing and withdrawals. Storage: slot 0 = relayer, slot 1 = l1MessageNonce, slot 2 = withdrawalNonce, slot 3 = <code>sentMessages</code> mapping.</p>
+<p>L2 predeploy at <code>0x00...fffd</code> handling both L1 message processing and withdrawals. Storage: slot 0 = relayer, slot 1 = l1MessageNonce, slot 2 = withdrawalNonce, slot 3 = <code>sentMessages</code> mapping, slot 4 = <code>recoverableBalance</code> mapping.</p>
 <ul>
-<li><strong><code>processL1Message(..., bytes32[] merkleProof)</code></strong> — verifies Merkle inclusion proof against the L1 messages root read from the EIP-4788 BEACON_ROOTS contract at <code>0x000F3df6D732807Ef1319fB7B8bB8522d0Beac02</code>, executes <code>to.call{value, gas}(data)</code></li>
+<li><strong><code>processL1MessageWithoutCall(..., bytes32 dataHash, ..., bytes32[] merkleProof)</code></strong> — verifies the proof as <code>processL1Message</code> does, and keeps the value for <code>refundTo</code> without making the call</li>
+<li><strong><code>processL1Message(..., bytes32[] merkleProof)</code></strong> — verifies Merkle inclusion proof against the L1 messages root read from the EIP-4788 BEACON_ROOTS contract at <code>0x000F3df6D732807Ef1319fB7B8bB8522d0Beac02</code>, executes <code>to.call{value, gas}(data)</code>, and keeps the value for <code>refundTo</code> if it fails</li>
+<li><strong><code>claimRecoverable()</code></strong> — sends the caller what the bridge keeps for it from the messages that have it as <code>refundTo</code></li>
 <li><strong><code>withdraw(address receiver)</code></strong> — payable; writes <code>sentMessages[hash] = true</code> for MPT proving on L1</li>
 </ul>
 <h3 id="mptproofsol"><a class="header" href="#mptproofsol">MPTProof.sol</a></h3>

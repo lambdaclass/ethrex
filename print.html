@@ -35,7 +35,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-326f840e.js";
+            window.path_to_searchindex_js = "searchindex-f7c24919.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-df19f004.js"></script>
@@ -5588,18 +5588,20 @@ COMPILE_CONTRACTS=true cargo install --locked --path cmd/ethrex --bin ethrex --f
 │         L2 (ethrex native)       │
 │                                  │
 │  NativeL1Watcher                 │
-│    └─ polls L1 for new messages  │
+│    └─ polls finalized L1 blocks  │
+│       for new messages           │
 │                                  │
 │  NativeBlockProducer             │
 │    ├─ builds relayer txs for     │
 │    │  L1 messages                │
 │    ├─ sets parent_beacon_block   │
 │    │  _root = Merkle root        │
-│    └─ produces L2 blocks         │
+│    ├─ produces L2 blocks         │
+│    └─ stores each block's SSZ    │
+│       StatelessInput             │
 │                                  │
 │  NativeL1Advancer               │
-│    ├─ generates execution witness│
-│    ├─ encodes SSZ StatelessInput │
+│    ├─ reads StatelessInput       │
 │    └─ calls advance() on L1      │
 │                                  │
 │  Predeploys:                     │
@@ -5609,13 +5611,13 @@ COMPILE_CONTRACTS=true cargo install --locked --path cmd/ethrex --bin ethrex --f
 <p>The three L2 GenServer actors run as concurrent tasks:</p>
 <ul>
 <li>
-<p><strong>NativeL1Watcher</strong> — Polls the L1 NativeRollup.sol contract at regular intervals for <code>L1MessageRecorded</code> events and forwards them to the NativeBlockProducer via <code>EnqueueL1Messages</code> actor messages (there is no shared queue; the producer owns a private message queue). It scans L1 logs in configurable block ranges and parses the event data (sender, recipient, value, gas limit, calldata, nonce).</p>
+<p><strong>NativeL1Watcher</strong> — Polls the L1 NativeRollup.sol contract at regular intervals for <code>L1MessageRecorded</code> events and forwards them to the NativeBlockProducer via <code>EnqueueL1Messages</code> actor messages (there is no shared queue; the producer owns a private message queue). It scans L1 logs in configurable block ranges, from the block that has the contract, and parses the event data (sender, recipient, beneficiary, value, gas limit, calldata, nonce). It takes that block from the finalized L1 chain too, as a reorg can move the deployment to an earlier one, so it reads nothing until the deployment is finalized. It reads only finalized L1 blocks: an L2 block commits to the messages it processes, so one from an L1 block that a reorg replaces could never be settled. On a public L1, a message reaches the L2 after its block is finalized; an L1 started with <code>--dev</code> finalizes every block at once.</p>
 </li>
 <li>
-<p><strong>NativeBlockProducer</strong> — Produces L2 blocks every <code>block_time_ms</code> milliseconds. It first consumes pending L1 messages from its own queue, builds signed relayer transactions to execute those messages via the L2Bridge contract, then fills remaining block gas with regular mempool transactions. It sets <code>parent_beacon_block_root</code> in the block header to the L1 messages Merkle root, which the EIP-4788 system contract stores at <code>BEACON_ROOTS_ADDRESS</code> during block processing.</p>
+<p><strong>NativeBlockProducer</strong> — Produces L2 blocks every <code>block_time_ms</code> milliseconds. It first consumes pending L1 messages from its own queue, builds signed relayer transactions to execute those messages via the L2Bridge contract, then fills remaining block gas with regular mempool transactions. It sets <code>parent_beacon_block_root</code> in the block header to the L1 messages Merkle root, which the EIP-4788 system contract stores at <code>BEACON_ROOTS_ADDRESS</code> during block processing. For each block it generates the execution witness, encodes it as SSZ <code>StatelessInput</code>, and stores it in the rollup store before the block is canonical. If the block then cannot be made canonical, it tries again with the same block at each tick, and makes no other in its place; if it could not store the block, it removes the input before it makes another. If the L2 has processed another message than the one the L1 has for the same nonce, it stops with an error, as no later block could be settled.</p>
 </li>
 <li>
-<p><strong>NativeL1Advancer</strong> — Reads produced L2 blocks from the Store, generates an execution witness, encodes it as SSZ <code>StatelessInput</code>, and submits it to NativeRollup.sol via <code>advance()</code>. The contract forwards the SSZ to the EXECUTE precompile which calls <code>verify_stateless_new_payload</code>.</p>
+<p><strong>NativeL1Advancer</strong> — Reads produced L2 blocks from the Store and their <code>StatelessInput</code>s from the rollup store, and submits them to NativeRollup.sol via <code>advance()</code>. An input is kept until its block is settled in a finalized L1 block, so the L2 can be any number of blocks ahead of the L1, and can restart. That needs a build with <code>l2-sql</code>, which keeps the rollup store on disk: without it, the node starts only with its chain in memory too (<code>--datadir memory</code>), and never with <code>--dev</code>, whose chain is always on disk. The contract forwards the SSZ to the EXECUTE precompile which calls <code>verify_stateless_new_payload</code>.</p>
 </li>
 </ul>
 <h2 id="prerequisites-6"><a class="header" href="#prerequisites-6">Prerequisites</a></h2>
@@ -5675,8 +5677,24 @@ what turns address <code>0x0101</code> into the <code>EXECUTE</code> precompile:
 <p><strong><code>--l2-gas-limit</code></strong>: <code>advance()</code> re-executes the whole L2 block inside a single
 L1 transaction, so this value must stay under the L1 per-transaction gas cap
 (EIP-7825, 16,777,216) with headroom for the precompile’s witness/bookkeeping
-gas. <code>15000000</code> is the tested value; the deployer rejects anything above the cap
-and the immutable contract enforces the same bound in its constructor.</p>
+gas. <code>15000000</code> is the tested value; the deployer rejects anything above 15,339,072,
+or below 418,506, with which no block could deliver an L1 message, and the immutable
+contract enforces the same bounds in its constructor.
+What the value leaves under the cap pays for the block’s transactions and witness:
+about 43 KB with <code>15000000</code>. With <code>12000000</code> or less, it is the 130,816 bytes that one
+L1 transaction can carry (see
+<a href="#what-a-block-can-have">What a block can have</a>).
+It must also be the <code>gasLimit</code> of the L2 genesis, as in <code>native_l2.json</code>: <code>advance()</code>
+settles only blocks with this gas limit. The deployer stops with an error if block 1
+cannot have it, and so does the block producer while the parent’s is too far from it.
+The genesis has to activate every fork up to Amsterdam from its own block on, and schedule no
+later one, as the EXECUTE precompile checks all blocks by Amsterdam’s rules, whatever the chain
+config of the L2. Osaka and the blob forks BPO1 and BPO2 can be left out, if the blob schedule in
+force is BPO2’s. The deposit contract has to be the zero address, for none, or mainnet’s
+<code>0x00000000219ab540356cBB839Cbe05303d7705Fa</code>, which is the one that the precompile has. The
+deployer stops with an error otherwise, and so does the L2 node when it starts. The node also stops
+if the chain id of the genesis is not the <code>chainId()</code> of the contract, which settles the blocks of no
+other.</p>
 <p><strong><code>--native-rollups.finality-delay 0</code></strong>: instant finality, <strong>local demo only</strong>.
 The value is baked immutably into the contract, has no default, and a production
 deployment must pass a reorg-safe delay in seconds.</p>
@@ -5737,11 +5755,12 @@ DEPOSIT_TO=0x6f4c950442e1af093bcff730381e63ae9171b87a
 # Check L2 balance is 0
 rex balance $DEPOSIT_TO --rpc-url http://localhost:1729
 
-# Deposit 1 ETH via sendL1Message(to, gasLimit, data)
+# Deposit 1 ETH via sendL1Message(to, refundTo, gasLimit, data)
+# refundTo can reclaim the ETH on L2 if the call to `to` fails (see Step 4)
 # Note: --value is in wei (1 ETH = 1000000000000000000)
 rex send $ETHREX_NATIVE_ROLLUP_CONTRACT_ADDRESS \
-  "sendL1Message(address,uint256,bytes)" \
-  $DEPOSIT_TO 105000 "" \
+  "sendL1Message(address,address,uint256,bytes)" \
+  $DEPOSIT_TO $DEPOSIT_TO 105000 "" \
   --value 1000000000000000000 \
   --rpc-url http://localhost:8545 \
   -k 0xbcdf20249abf0ed6d944c0288fad489e33f66b3960d9e6229c1cd214ed3bbe31
@@ -5770,8 +5789,8 @@ rex call $COUNTER "count()" --rpc-url http://localhost:1729
 # Send an L1 message that calls increment() on the counter
 # increment() selector = 0xd09de08a (pass without 0x prefix as bytes arg)
 rex send $ETHREX_NATIVE_ROLLUP_CONTRACT_ADDRESS \
-  "sendL1Message(address,uint256,bytes)" \
-  $COUNTER 105000 d09de08a \
+  "sendL1Message(address,address,uint256,bytes)" \
+  $COUNTER $DEPOSIT_TO 300000 d09de08a \
   --value 0 \
   --rpc-url http://localhost:8545 \
   -k 0xbcdf20249abf0ed6d944c0288fad489e33f66b3960d9e6229c1cd214ed3bbe31
@@ -5779,6 +5798,16 @@ rex send $ETHREX_NATIVE_ROLLUP_CONTRACT_ADDRESS \
 # Wait ~10 seconds for the L2 to process the L1 message, then check:
 rex call $COUNTER "count()" --rpc-url http://localhost:1729
 # Should return 1
+</code></pre>
+<p>If the call of a message fails on L2, the bridge keeps its ETH for the <code>refundTo</code> of the message, and not for the contract that was called, which may have no way to ask for it. <code>refundTo</code> reclaims it on L2:</p>
+<pre><code class="language-shell"># What the bridge keeps for the beneficiary
+rex call 0x000000000000000000000000000000000000fffd \
+  "recoverableBalance(address)" $DEPOSIT_TO --rpc-url http://localhost:1729
+
+# Reclaim it (reverts if there is nothing)
+rex send 0x000000000000000000000000000000000000fffd "claimRecoverable()" \
+  --rpc-url http://localhost:1729 \
+  -k 0x0000000000000000000000000000000000000000000000000000000000000042
 </code></pre>
 <h3 id="step-5-withdraw-eth-l2--l1"><a class="header" href="#step-5-withdraw-eth-l2--l1">Step 5: Withdraw ETH (L2 → L1)</a></h3>
 <p>Send ETH from L2 back to an L1 address.</p>
@@ -7778,7 +7807,7 @@ In this section we talk a bit about them, first going through the more specific 
 </ul>
 </li>
 <li>
-<p><strong>Version match</strong>: the batch exists, so its public input must also exist (they are stored atomically). The coordinator looks up the input for the prover’s code version. If not found, the batch was created with a different version — the coordinator responds with <code>VersionMismatch</code>.</p>
+<p><strong>Version match</strong>: the batch exists, so its public input must also exist (they are stored atomically). The coordinator looks up the input for the prover’s code version. If not found, the batch was created with a different version — the coordinator responds with <code>VersionMismatch</code>. The coordinator checks this before it assigns the batch, so a prover of another version never holds it back.</p>
 </li>
 <li>
 <p><strong>Happy path</strong>: the batch exists, has no proof for this type yet, and has input matching the prover’s version. The coordinator responds with a full <code>BatchResponse</code> containing the batch number, input data, and proof format.</p>
@@ -14665,16 +14694,30 @@ prefix is the sole carrier of the fork.</p>
 <pre><code>charge = gas_limit + calldata_len · EXECUTE_GAS_PER_WITNESS_BYTE
 </code></pre>
 <p>where <code>gas_limit</code> is from <code>ExecutionPayload.gas_limit</code> and <code>calldata_len</code> is the length of the raw <code>_sszStatelessInput</code> bytes. The precompile <strong>fails closed</strong> (CALL-level <code>ExceptionalHalt</code>) if the input is invalid or the charge cannot be applied — the <code>advance()</code> call reverts rather than committing an unvalidated state.</p>
+<h3 id="what-a-block-can-have"><a class="header" href="#what-a-block-can-have">What a block can have</a></h3>
+<p><code>advance()</code> settles an L2 block inside one L1 transaction, and from Amsterdam on a transaction uses at most 16,777,216 regular gas, whatever its gas limit (EIP-7825, EIP-8037). Settling a block costs:</p>
+<pre><code>execute = l2GasLimit + 16 · input_len
+advance = 100,000 + 17 · input_len + 5,000 · l1_messages + execute · 64/63
+</code></pre>
+<p><code>input_len</code> is the length of <code>_sszStatelessInput</code>: 16 gas per byte go to EXECUTE, 16 to calldata and less than 1 to memory. EXECUTE gets at most 63/64 of the gas left. L1 nodes also take no transaction over 131,072 bytes in their mempools. The one that calls <code>advance()</code> has the input, padded to 32 bytes, and at most 244 bytes more, so <code>input_len</code> is at most 130,816. That is what bounds it with an <code>l2GasLimit</code> of 12,000,000 or less. The same two bounds decide what is accepted at each step, in <code>NativeRollup.sol</code> and in <code>crates/l2/sequencer/native_rollup/settlement.rs</code>:</p>
+<ul>
+<li>The <strong>constructor</strong> and the <strong>deployer</strong> accept an <code>l2GasLimit</code> of at most 15,339,072, which leaves 32,768 bytes of input for what every block has: its header, its access list and the witness of the system contracts and the L2 bridge. They accept one of at least 418,506, the lowest with which a block can deliver an L1 message.</li>
+<li><strong><code>sendL1Message</code></strong> accepts a message only if its data fits in the input on top of that: 10,358 bytes with an <code>l2GasLimit</code> of 15,000,000, and 98,048 with 12,000,000.</li>
+<li>The <strong>block producer</strong> makes the EXECUTE input of each block before it stores it. If the block costs more, it takes the most mempool transactions with which it does not, and drops from the pool one that costs more by itself.</li>
+</ul>
+<p>The producer also makes no block with EIP-7685 requests canonical, as EXECUTE rejects them. It drops a mempool transaction that makes one.</p>
+<p>An L1 message whose call makes a request, or reads more state than fits in the input, cannot be left out: the L2 bridge takes messages in order, and it would hold up every later one. The producer has the bridge process it without its call (<code>processL1MessageWithoutCall</code>), as if the call had failed: the beneficiary of the message, <code>refundTo</code>, can reclaim the value with <code>claimRecoverable()</code>. The recipient may be a contract that cannot, as a system contract.</p>
+<p>The producer also checks the header of each block against its parent by the rules of the precompile, for which every fork up to Amsterdam is active from the genesis on, whatever the chain config of the L2 has. It makes no block while the clock, in seconds, is not past the timestamp of the last one.</p>
 <h2 id="l1-anchoring"><a class="header" href="#l1-anchoring">L1 Anchoring</a></h2>
 <p>L1 messages are anchored via <strong><code>parent_beacon_block_root</code></strong> in the block header. The NativeBlockProducer on L2 sets this field to the Merkle root of consumed L1 messages. During L2 block processing, the EIP-4788 BEACON_ROOTS system contract stores this root at <code>0x000F3df6D732807Ef1319fB7B8bB8522d0Beac02</code>, making it available to L2 contracts.</p>
 <h2 id="l1-to-l2-messaging"><a class="header" href="#l1-to-l2-messaging">L1 to L2 Messaging</a></h2>
 <p>The L1→L2 message flow uses a relayer, a prefunded L2 bridge contract, and Merkle proof verification against the anchored L1 messages root:</p>
 <ol>
-<li>Users call <code>NativeRollup.sendL1Message(to, gasLimit, data)</code> on L1 with ETH value — this records <code>keccak256(abi.encodePacked(from, to, value, gasLimit, keccak256(data), nonce))</code> as an L1 message hash in the contract’s <code>pendingL1Messages</code> array</li>
-<li>When <code>advance()</code> is called with <code>_l1MessagesCount</code>, the L2 advancer computes a <strong>Merkle root</strong> over the consumed L1 message hashes (commutative Keccak256)</li>
+<li>Users call <code>NativeRollup.sendL1Message(to, refundTo, gasLimit, data)</code> on L1 with ETH value — this records <code>keccak256(abi.encodePacked(from, to, refundTo, value, gasLimit, keccak256(data), nonce))</code> as an L1 message hash in the contract’s <code>pendingL1Messages</code> array</li>
+<li>When <code>advance()</code> is called with <code>_l1MessagesCount</code> (one for each <code>L1MessageProcessed</code> event of the L2 bridge in the block), the L2 advancer computes a <strong>Merkle root</strong> over the consumed L1 message hashes (commutative Keccak256)</li>
 <li>The Merkle root is embedded in the <code>parent_beacon_block_root</code> field of the SSZ <code>NewPayloadRequest</code></li>
 <li>During L2 block processing, the EIP-4788 system contract stores this root at <code>BEACON_ROOTS_ADDRESS</code></li>
-<li>On L2, a relayer sends transactions calling <code>L2Bridge.processL1Message(from, to, value, gasLimit, data, nonce, merkleProof)</code>, which reads the root from BEACON_ROOTS, verifies the Merkle inclusion proof, then executes <code>to.call{value: value, gas: gasLimit}(data)</code></li>
+<li>On L2, a relayer sends transactions calling <code>L2Bridge.processL1Message(from, to, refundTo, value, gasLimit, data, nonce, merkleProof)</code>, which reads the root from BEACON_ROOTS, verifies the Merkle inclusion proof, then executes <code>to.call{value: value, gas: gasLimit}(data)</code>. If the call fails, the bridge keeps the value for <code>refundTo</code></li>
 <li>The <strong>state root check</strong> at the end of execution implicitly guarantees correct message processing</li>
 </ol>
 <p><strong>Block builder constraint:</strong> The relayer chooses how many L1 messages to consume (<code>_l1MessagesCount</code> can be 0). The Merkle root is encoded in <code>parent_beacon_block_root</code> <em>before</em> the block transactions execute. The block builder must include the matching <code>processL1Message()</code> transactions — if they don’t match, the state root will differ and the EXECUTE precompile will return <code>successful_validation = false</code>.</p>
@@ -14755,16 +14798,18 @@ neither can enforce a different set of checks than the other.</p>
 <p>Constructor: <code>constructor(bytes32 _initialStateRoot, bytes32 _initialBlockHash, uint256 _blockGasLimit, uint256 _chainId, address _advancer, uint256 _finalityDelay)</code>.</p>
 <p>Functions:</p>
 <ul>
-<li><strong><code>sendL1Message(address _to, uint256 _gasLimit, bytes _data)</code></strong> — payable; records <code>keccak256(abi.encodePacked(from, to, value, gasLimit, keccak256(data), nonce))</code> as an L1 message hash, burns <code>_gasLimit</code> gas on L1</li>
+<li><strong><code>sendL1Message(address _to, address _refundTo, uint256 _gasLimit, bytes _data)</code></strong> — payable; records <code>keccak256(abi.encodePacked(from, to, refundTo, value, gasLimit, keccak256(data), nonce))</code> as an L1 message hash, burns <code>_gasLimit</code> gas on L1. <code>_refundTo</code>, who can reclaim the value on L2 if the call to <code>_to</code> fails, cannot be the zero address, and has no default: the sender may be a contract that does not exist on L2</li>
 <li><strong><code>receive()</code></strong> — payable fallback; accepts ETH without recording an L1 message (used to fund the contract)</li>
 <li><strong><code>advance(uint16 _l1MessagesCount, bytes _sszStatelessInput)</code></strong> — calls the EXECUTE precompile, decodes the block-level fields and the L1 messages Merkle root (<code>parent_beacon_block_root</code>) from the SSZ input, recomputes the root over <code>pendingL1Messages[l1MessageIndex .. +count]</code> and reverts on mismatch, then commits the new L2 state. Mirrors <code>OnChainProposer.commitBatch</code>’s <code>processedPrivilegedTransactionsRollingHash</code> check.</li>
 <li><strong><code>claimWithdrawal(address, address, uint256, uint256, uint256, bytes[], bytes[])</code></strong> — verifies MPT account + storage proofs against <code>stateRootHistory[blockNumber]</code>, enforces finality delay, transfers ETH</li>
 <li><strong><code>getPendingL1MessagesRoot(uint16 number)</code></strong> — view; recomputes the Merkle root over the next <code>number</code> unconsumed L1 messages, mirroring <code>CommonBridge.getPendingTransactionsVersionedHash</code></li>
 </ul>
 <h3 id="l2bridgesol"><a class="header" href="#l2bridgesol">L2Bridge.sol</a></h3>
-<p>L2 predeploy at <code>0x00...fffd</code> handling both L1 message processing and withdrawals. Storage: slot 0 = relayer, slot 1 = l1MessageNonce, slot 2 = withdrawalNonce, slot 3 = <code>sentMessages</code> mapping.</p>
+<p>L2 predeploy at <code>0x00...fffd</code> handling both L1 message processing and withdrawals. Storage: slot 0 = relayer, slot 1 = l1MessageNonce, slot 2 = withdrawalNonce, slot 3 = <code>sentMessages</code> mapping, slot 4 = <code>recoverableBalance</code> mapping.</p>
 <ul>
-<li><strong><code>processL1Message(..., bytes32[] merkleProof)</code></strong> — verifies Merkle inclusion proof against the L1 messages root read from the EIP-4788 BEACON_ROOTS contract at <code>0x000F3df6D732807Ef1319fB7B8bB8522d0Beac02</code>, executes <code>to.call{value, gas}(data)</code></li>
+<li><strong><code>processL1MessageWithoutCall(..., bytes32 dataHash, ..., bytes32[] merkleProof)</code></strong> — verifies the proof as <code>processL1Message</code> does, and keeps the value for <code>refundTo</code> without making the call</li>
+<li><strong><code>processL1Message(..., bytes32[] merkleProof)</code></strong> — verifies Merkle inclusion proof against the L1 messages root read from the EIP-4788 BEACON_ROOTS contract at <code>0x000F3df6D732807Ef1319fB7B8bB8522d0Beac02</code>, executes <code>to.call{value, gas}(data)</code>, and keeps the value for <code>refundTo</code> if it fails</li>
+<li><strong><code>claimRecoverable()</code></strong> — sends the caller what the bridge keeps for it from the messages that have it as <code>refundTo</code></li>
 <li><strong><code>withdraw(address receiver)</code></strong> — payable; writes <code>sentMessages[hash] = true</code> for MPT proving on L1</li>
 </ul>
 <h3 id="mptproofsol"><a class="header" href="#mptproofsol">MPTProof.sol</a></h3>

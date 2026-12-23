@@ -34,7 +34,7 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-326f840e.js";
+            window.path_to_searchindex_js = "../../searchindex-f7c24919.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../../toc-df19f004.js"></script>
@@ -215,7 +215,7 @@
 </ul>
 </li>
 <li>
-<p><strong>Version match</strong>: the batch exists, so its public input must also exist (they are stored atomically). The coordinator looks up the input for the prover’s code version. If not found, the batch was created with a different version — the coordinator responds with <code>VersionMismatch</code>.</p>
+<p><strong>Version match</strong>: the batch exists, so its public input must also exist (they are stored atomically). The coordinator looks up the input for the prover’s code version. If not found, the batch was created with a different version — the coordinator responds with <code>VersionMismatch</code>. The coordinator checks this before it assigns the batch, so a prover of another version never holds it back.</p>
 </li>
 <li>
 <p><strong>Happy path</strong>: the batch exists, has no proof for this type yet, and has input matching the prover’s version. The coordinator responds with a full <code>BatchResponse</code> containing the batch number, input data, and proof format.</p>
