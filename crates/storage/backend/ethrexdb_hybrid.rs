@@ -287,6 +287,21 @@ fn remove_file_if_exists(path: &Path) -> Result<(), StoreError> {
     }
 }
 
+/// Removes the recovery files of a pivot installation that needs them no more, the manifest
+/// first and durably so, calling `manifest_removed` in between. A manifest left without the backup
+/// it names could not be told from a backup lost, while a backup left without a manifest is
+/// removed at the next startup.
+fn remove_pivot_recovery_files(
+    dir: &Path,
+    manifest_removed: impl FnOnce(),
+) -> Result<(), StoreError> {
+    remove_file_if_exists(&pivot_manifest_path(dir))?;
+    manifest_removed();
+    fsync_dir(dir)?;
+    remove_file_if_exists(&prev_state_path(dir))?;
+    fsync_dir(dir)
+}
+
 fn read_history_durable_canonical_head<H: ChainHistoryStore>(
     history: &H,
 ) -> Result<Option<(u64, ethrex_common::H256)>, StoreError> {
@@ -371,6 +386,15 @@ fn validate_ethrexdb_file_head(
     path: &Path,
     expected: BlockId,
 ) -> Result<EthrexDbHeadCheck, StoreError> {
+    Ok(match read_ethrexdb_file_head(path)? {
+        Ok(actual) if actual == expected => EthrexDbHeadCheck::Matches,
+        Ok(_) => EthrexDbHeadCheck::Mismatch,
+        Err(corrupt) => EthrexDbHeadCheck::Corrupt(corrupt),
+    })
+}
+
+/// The block the state file at `path` opens at, or, as the inner error, why it is corrupt.
+fn read_ethrexdb_file_head(path: &Path) -> Result<Result<BlockId, StoreError>, StoreError> {
     let store = Arc::new(
         retry_on_transient_flock(|| PosixFileStore::open(path)).map_err(|e| {
             StoreError::Custom(format!("open {} for validation: {e}", path.display()))
@@ -386,15 +410,11 @@ fn validate_ethrexdb_file_head(
     let db = match Database::open(store, cfg) {
         Ok(db) => db,
         Err(err) if is_ethrexdb_operational_io_error(&err) => return Err(map_db_err(err)),
-        Err(err) => return Ok(EthrexDbHeadCheck::Corrupt(map_db_err(err))),
+        Err(err) => return Ok(Err(map_db_err(err))),
     };
-    let actual = db.head_block();
+    let head = db.head_block();
     db.shutdown().map_err(map_db_err)?;
-    if actual == expected {
-        Ok(EthrexDbHeadCheck::Matches)
-    } else {
-        Ok(EthrexDbHeadCheck::Mismatch)
-    }
+    Ok(Ok(head))
 }
 
 /// Returns `true` iff `(block_number, block_hash)` is currently canonical in the sidecar's
@@ -420,6 +440,36 @@ fn is_block_canonical_in_history<H: ChainHistoryStore>(
     Ok(canon == Some(block_hash))
 }
 
+impl PivotInstallManifest {
+    fn target(&self) -> BlockId {
+        BlockId {
+            number: self.target_block_number,
+            hash: H256(self.target_block_hash),
+            state_root: H256(self.target_state_root),
+        }
+    }
+}
+
+/// Returns `true` iff a state file durable at `live` holds the pivot that `manifest` installed:
+/// its target, or a canonical block above it, which checkpoints made since moved it to. Only means
+/// anything once [`is_pivot_manifest_committed`] holds, without which a canonical block above the
+/// target may be from before the installation.
+fn is_durable_past_pivot<H: ChainHistoryStore>(
+    history: &H,
+    manifest: &PivotInstallManifest,
+    live: BlockId,
+) -> Result<bool, StoreError> {
+    if live == manifest.target() {
+        return Ok(true);
+    }
+    Ok(live.number > manifest.target_block_number
+        && is_block_canonical_in_history(
+            history,
+            live.number,
+            ethrex_common::H256::from(live.hash.0),
+        )?)
+}
+
 /// Returns `true` iff the live in-memory `state_store` genuinely holds `manifest`'s target block
 /// or a canonical descendant of it — preventing an abandoned competing pivot from ever
 /// masquerading as a committed installation when the sidecar already holds the target block.
@@ -431,26 +481,13 @@ fn live_state_matches_committed_manifest<H: ChainHistoryStore>(
     begin_snapshot: impl FnOnce(&Database, At) -> ethrexdb::Result<ReadSnapshot>,
 ) -> Result<bool, StoreError> {
     let db = state_store.database();
-    let target = BlockId {
-        number: manifest.target_block_number,
-        hash: H256(manifest.target_block_hash),
-        state_root: H256(manifest.target_state_root),
-    };
-    let live_durable = db.durable_head().block;
-    if live_durable == target || db.head_block() == target {
+    let target = manifest.target();
+    if db.head_block() == target
+        || begin_snapshot(db, At::BlockHash(target.hash)).is_ok_and(|snap| snap.block() == target)
+    {
         return Ok(true);
     }
-    if begin_snapshot(db, At::BlockHash(target.hash)).is_ok_and(|snap| snap.block() == target) {
-        return Ok(true);
-    }
-    if live_durable.number > target.number {
-        return is_block_canonical_in_history(
-            history,
-            live_durable.number,
-            ethrex_common::H256::from(live_durable.hash.0),
-        );
-    }
-    Ok(false)
+    is_durable_past_pivot(history, manifest, db.durable_head().block)
 }
 
 /// Returns `true` iff the pivot installation described by `manifest` has already been durably
@@ -546,7 +583,6 @@ fn try_reconcile_committed_pivot_manifest<H: ChainHistoryStore>(
     {
         return Ok(false);
     }
-    let prev_path = prev_state_path(dir);
     // Fsync the sidecar WAL containing the canonical FCU and `flushed_upto` marker BEFORE removing
     // either recovery file so power loss can never lose canonical commit metadata while leaving
     // neither manifest nor `.prev` available.
@@ -556,9 +592,7 @@ fn try_reconcile_committed_pivot_manifest<H: ChainHistoryStore>(
         target_hash = %ethrex_common::H256::from(manifest.target_block_hash),
         "Reconciling stranded completed pivot installation manifest before checkpointing"
     );
-    remove_file_if_exists(&prev_path)?;
-    remove_file_if_exists(&manifest_path)?;
-    fsync_dir(dir)?;
+    remove_pivot_recovery_files(dir, || {})?;
     Ok(true)
 }
 
@@ -616,29 +650,22 @@ fn recover_incomplete_pivot_installation<H: ChainHistoryStore>(
     let history_head = read_history_durable_canonical_head(history)?;
     let target_hash = ethrex_common::H256::from(manifest.target_block_hash);
     let history_reached_target = is_pivot_manifest_committed(history, &manifest)?;
-    let target_block = BlockId {
-        number: manifest.target_block_number,
-        hash: H256(manifest.target_block_hash),
-        state_root: H256(manifest.target_state_root),
-    };
     // P0-1: Never accept a manifest as committed solely because the sidecar already names the
     // target block (e.g., after an abandoned competing pivot A left a pending manifest and a retry
     // staged already-canonical target B and crashed before rename). Positively verify that the live
-    // `ethrexdb.dat` file itself actually holds `target_block`.
-    let live_matches_target = if history_reached_target
+    // `ethrexdb.dat` file itself actually holds the target, or a canonical block above it that
+    // later checkpoints moved it to, which the older `.prev` must never replace.
+    let live_holds_pivot = history_reached_target
         && path_try_exists(
             &live_path,
             "stat live ethrexdb during completed pivot verification",
-        )? {
-        matches!(
-            validate_ethrexdb_file_head(&live_path, target_block)?,
-            EthrexDbHeadCheck::Matches
-        )
-    } else {
-        false
-    };
+        )?
+        && match read_ethrexdb_file_head(&live_path)? {
+            Ok(live) => is_durable_past_pivot(history, &manifest, live)?,
+            Err(_) => false,
+        };
 
-    if history_reached_target && live_matches_target {
+    if live_holds_pivot {
         history.sync_wal()?;
         info!(
             target_block = manifest.target_block_number,
@@ -646,10 +673,7 @@ fn recover_incomplete_pivot_installation<H: ChainHistoryStore>(
             phase = %manifest.phase,
             "Recovering completed pivot installation: RocksDB and live ethrexdb.dat reached target; keeping new ethrexdb.dat"
         );
-        remove_file_if_exists(&prev_path)?;
-        remove_file_if_exists(&manifest_path)?;
-        fsync_dir(dir)?;
-        return Ok(());
+        return remove_pivot_recovery_files(dir, || {});
     }
 
     warn!(
@@ -709,7 +733,6 @@ fn recover_incomplete_pivot_installation<H: ChainHistoryStore>(
                             prev_path = %prev_path.display(),
                             "Discarding invalid/truncated backup; live ethrexdb.dat already matches previous generation"
                         );
-                        remove_file_if_exists(&prev_path)?;
                     }
                     Some(EthrexDbHeadCheck::Corrupt(live_err)) => return Err(live_err),
                     Some(EthrexDbHeadCheck::Mismatch) | None => {
@@ -742,9 +765,7 @@ fn recover_incomplete_pivot_installation<H: ChainHistoryStore>(
             }
         }
     }
-    remove_file_if_exists(&manifest_path)?;
-    fsync_dir(dir)?;
-    Ok(())
+    remove_pivot_recovery_files(dir, || {})
 }
 
 fn encode_raw_code_for_legacy_read(code_hash: [u8; 32], raw: &[u8]) -> Vec<u8> {
@@ -3700,10 +3721,8 @@ pub(crate) fn inspect_ethrexdb_head_read_only(
     )))
 }
 
-fn is_pivot_manifest_committed_readonly(
-    datadir: &Path,
-    manifest: &PivotInstallManifest,
-) -> Result<bool, StoreError> {
+/// The chain history in `datadir`, opened read-only, or `None` when there is none.
+fn open_history_readonly(datadir: &Path) -> Result<Option<RocksDbChainHistory>, StoreError> {
     let has_current = datadir.join("CURRENT").try_exists().map_err(|e| {
         StoreError::Custom(format!(
             "failed to stat {}/CURRENT during pivot manifest check: {e}",
@@ -3711,10 +3730,9 @@ fn is_pivot_manifest_committed_readonly(
         ))
     })?;
     if !has_current {
-        return Ok(false);
+        return Ok(None);
     }
-    let rocks = RocksDbChainHistory::open_read_only(datadir)?;
-    is_pivot_manifest_committed(&rocks, manifest)
+    RocksDbChainHistory::open_read_only(datadir).map(Some)
 }
 
 /// Strictly read-only file-integrity validation of a single EthrexDB state file (`ethrexdb.dat`
@@ -4110,18 +4128,22 @@ pub(crate) fn validate_ethrexdb_state_file_readonly(
                     };
                 }
             };
-            let history_reached_target =
-                match is_pivot_manifest_committed_readonly(datadir, &manifest) {
-                    Ok(reached) => reached,
-                    Err(e) => {
-                        return EthrexDbStateIntegrity::HardError {
-                            reason: format!(
-                                "failed to evaluate pivot manifest commit state in {}: {e}",
-                                datadir.display()
-                            ),
-                        };
-                    }
+            let commit_state_error = |e: StoreError| EthrexDbStateIntegrity::HardError {
+                reason: format!(
+                    "failed to evaluate pivot manifest commit state in {}: {e}",
+                    datadir.display()
+                ),
+            };
+            // The history, if it reached the target.
+            let committed_history = match open_history_readonly(datadir).and_then(|history| {
+                let Some(history) = history else {
+                    return Ok(None);
                 };
+                Ok(is_pivot_manifest_committed(&history, &manifest)?.then_some(history))
+            }) {
+                Ok(history) => history,
+                Err(e) => return commit_state_error(e),
+            };
 
             let mut live_verdict_cache: Option<EthrexDbStateIntegrity> = None;
             let mut get_live_verdict = || -> EthrexDbStateIntegrity {
@@ -4130,7 +4152,7 @@ pub(crate) fn validate_ethrexdb_state_file_readonly(
                     .clone()
             };
 
-            if history_reached_target {
+            if let Some(history) = committed_history {
                 let live_exists = match live_path.try_exists() {
                     Ok(e) => e,
                     Err(e) => {
@@ -4146,16 +4168,20 @@ pub(crate) fn validate_ethrexdb_state_file_readonly(
                     let live_verdict = get_live_verdict();
                     match &live_verdict {
                         EthrexDbStateIntegrity::HardError { .. } => return live_verdict,
-                        EthrexDbStateIntegrity::Ok { head }
-                            if head_matches(
-                                *head,
-                                manifest.target_block_number,
-                                manifest.target_block_hash,
-                                manifest.target_state_root,
-                            ) =>
-                        {
-                            // Completed pivot installation: startup keeps `ethrexdb.dat`.
-                            return live_verdict;
+                        EthrexDbStateIntegrity::Ok {
+                            head: Some((_, number, hash, state_root)),
+                        } => {
+                            let live = BlockId {
+                                number: *number,
+                                hash: H256(hash.0),
+                                state_root: H256(state_root.0),
+                            };
+                            match is_durable_past_pivot(&history, &manifest, live) {
+                                // Completed pivot installation: startup keeps `ethrexdb.dat`.
+                                Ok(true) => return live_verdict,
+                                Ok(false) => {}
+                                Err(e) => return commit_state_error(e),
+                            }
                         }
                         _ => {}
                     }
@@ -6217,6 +6243,12 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
         }
     }
 
+    fn clear_pending_prev_store(&self) {
+        if let Ok(mut prev_slot) = self.pending_prev_store.lock() {
+            *prev_slot = None;
+        }
+    }
+
     /// Picks and reserves the canonical tip as the block a checkpoint seals, with canonical
     /// updates locked out by the caller, as [`CheckpointTarget::CanonicalTip`] picks it. While
     /// children are being committed on blocks the store gave (see
@@ -7361,14 +7393,9 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
                 )?;
             if existing_committed {
                 self.history.sync_wal()?;
-                remove_file_if_exists(&manifest_path)?;
                 // Clear any retained handle immediately once the prior manifest is removed so a
                 // subsequent `.prev` unlink or `fsync_dir` failure can never strand a stale handle.
-                if let Ok(mut prev_slot) = self.pending_prev_store.lock() {
-                    *prev_slot = None;
-                }
-                remove_file_if_exists(&prev_path)?;
-                fsync_dir(&self.dir)?;
+                remove_pivot_recovery_files(&self.dir, || self.clear_pending_prev_store())?;
             } else {
                 if existing.has_prev
                     && !path_try_exists(
@@ -7484,9 +7511,7 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
 
         if let Err(e) = std::fs::rename(&staged.staging_path, &live_path) {
             if !had_pending_manifest {
-                let _ = remove_file_if_exists(&prev_path);
-                let _ = remove_file_if_exists(&manifest_path);
-                let _ = fsync_dir(&self.dir);
+                let _ = remove_pivot_recovery_files(&self.dir, || {});
             }
             return Err(StoreError::Custom(format!(
                 "atomic rename {} -> {}: {e}",
@@ -7634,9 +7659,7 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
             }
             drop(old_store);
             self.history.sync_wal()?;
-            remove_file_if_exists(&pivot_manifest_path(&self.dir))?;
-            remove_file_if_exists(&prev_path)?;
-            fsync_dir(&self.dir)?;
+            remove_pivot_recovery_files(&self.dir, || {})?;
         }
         // Release the exclusive publication fence before moving pre-staged sidecars into place
         // (pure rename under `_swap_guard`: zero `checkpoint_lock` contention with live FCU!).
@@ -10359,15 +10382,9 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
         // unlinking either recovery file so power loss during this window can never lose the
         // canonical sidecar commit while removing the manifest and `.prev` backup.
         self.history.sync_wal()?;
-        remove_file_if_exists(&manifest_path)?;
         // Clear `pending_prev_store` immediately once the manifest is removed so a subsequent
         // `.prev` unlink or `fsync_dir` error can never strand a stale retained handle.
-        if let Ok(mut prev_slot) = self.pending_prev_store.lock() {
-            *prev_slot = None;
-        }
-        remove_file_if_exists(&prev_state_path(&self.dir))?;
-        fsync_dir(&self.dir)?;
-        Ok(())
+        remove_pivot_recovery_files(&self.dir, || self.clear_pending_prev_store())
     }
 
     fn visit_inline_merkle_v2_accounts(
@@ -17793,6 +17810,123 @@ mod tests {
 
     fn durable_number<H: ChainHistoryStore>(backend: &EthrexDbHybridBackend<H>) -> u64 {
         backend.inline_merkle_v2_durable_head_block().unwrap().0
+    }
+
+    /// A chain of 10 canonical blocks whose state is durable at the tip, in a datadir closed with
+    /// the state file as it was at block 2 beside it, as the backup of a pivot installation.
+    fn closed_chain_with_an_old_backup(dir: &Path) -> Vec<ethrex_common::types::BlockHeader> {
+        let backend = EthrexDbHybridBackend::open(dir, 16 * 1024 * 1024).unwrap();
+        let headers = canonical_chain(&backend, 10);
+        for durable in [2, 10] {
+            backend
+                .checkpoint_inline_merkle_v2_canonical(&below_canonical_tip(10 - durable))
+                .unwrap();
+            assert_eq!(durable_number(&backend), durable);
+            if durable == 2 {
+                std::fs::copy(dir.join(ETHREXDB_STATE_FILENAME), prev_state_path(dir)).unwrap();
+            }
+        }
+        headers
+    }
+
+    /// The manifest of a pivot installation at block 5 of `headers` over block 2.
+    fn manifest_at_block_5(headers: &[ethrex_common::types::BlockHeader]) -> PivotInstallManifest {
+        PivotInstallManifest {
+            phase: "activated".to_string(),
+            target_block_number: 5,
+            target_block_hash: headers[5].hash().0,
+            target_state_root: headers[5].state_root.0,
+            prev_block_number: 2,
+            prev_block_hash: headers[2].hash().0,
+            prev_state_root: headers[2].state_root.0,
+            has_prev: true,
+            pre_install_rocks_head: None,
+        }
+    }
+
+    /// What `ethrex doctor` says startup will open `dir` at.
+    fn doctor_head(dir: &Path) -> Option<u64> {
+        match validate_ethrexdb_state_file_readonly(dir) {
+            crate::EthrexDbStateIntegrity::Ok { head } => head.map(|(_, number, _, _)| number),
+            _ => None,
+        }
+    }
+
+    /// A state file that later checkpoints moved above the pivot, on the canonical chain, SHALL be
+    /// what startup opens when the manifest of the installation is still there, whether or not its
+    /// backup is, and both files SHALL be gone after.
+    #[test]
+    fn a_state_past_the_pivot_survives_a_stranded_manifest() {
+        for backup_left in [true, false] {
+            let dir = tempfile::TempDir::new().unwrap();
+            let headers = closed_chain_with_an_old_backup(dir.path());
+            if !backup_left {
+                std::fs::remove_file(prev_state_path(dir.path())).unwrap();
+            }
+            write_pivot_manifest_atomic(dir.path(), &manifest_at_block_5(&headers)).unwrap();
+
+            assert_eq!(doctor_head(dir.path()), Some(10), "backup {backup_left}");
+            let backend = EthrexDbHybridBackend::open(dir.path(), 16 * 1024 * 1024)
+                .unwrap_or_else(|e| panic!("backup {backup_left}: {e}"));
+            assert_eq!(
+                backend.inline_merkle_v2_durable_head_block(),
+                Some((10, headers[10].hash(), headers[10].state_root)),
+                "backup {backup_left}"
+            );
+            assert!(!pivot_manifest_path(dir.path()).exists());
+            assert!(!prev_state_path(dir.path()).exists());
+        }
+    }
+
+    /// A state file above the pivot that is not on the canonical chain SHALL not pass for the
+    /// installed pivot: startup goes back to the backup.
+    #[test]
+    fn a_state_past_the_pivot_off_the_canonical_chain_gives_way_to_the_backup() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let headers = closed_chain_with_an_old_backup(dir.path());
+        write_pivot_manifest_atomic(dir.path(), &manifest_at_block_5(&headers)).unwrap();
+        {
+            let rocks = RocksDBBackend::open(dir.path(), 8 * 1024 * 1024).unwrap();
+            let mut tx = rocks.begin_write().unwrap();
+            tx.put(
+                CANONICAL_BLOCK_HASHES,
+                &10u64.to_le_bytes(),
+                &ethrex_common::H256::repeat_byte(0xAB).encode_to_vec(),
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+
+        assert_eq!(doctor_head(dir.path()), Some(2));
+        let backend = EthrexDbHybridBackend::open(dir.path(), 16 * 1024 * 1024).unwrap();
+        assert_eq!(durable_number(&backend), 2);
+        assert!(!pivot_manifest_path(dir.path()).exists());
+        assert!(!prev_state_path(dir.path()).exists());
+    }
+
+    /// The manifest of a completed installation SHALL be removed before the backup it names, so
+    /// that stopping between the two leaves no manifest whose backup is missing. Here the backup
+    /// cannot be removed, being a directory.
+    #[test]
+    fn a_completed_pivot_loses_its_manifest_before_its_backup() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let headers = closed_chain_with_an_old_backup(dir.path());
+        std::fs::remove_file(prev_state_path(dir.path())).unwrap();
+        std::fs::create_dir(prev_state_path(dir.path())).unwrap();
+        let manifest = manifest_at_block_5(&headers);
+        let rocks = RocksDBBackend::open(dir.path(), 8 * 1024 * 1024).unwrap();
+
+        type Finalize = fn(&Path, &RocksDBBackend) -> Result<(), StoreError>;
+        let finalizers: [Finalize; 2] = [
+            |dir, rocks| recover_incomplete_pivot_installation(dir, rocks),
+            |dir, rocks| try_reconcile_committed_pivot_manifest(dir, rocks, None).map(|_| ()),
+        ];
+        for finalize in finalizers {
+            write_pivot_manifest_atomic(dir.path(), &manifest).unwrap();
+            finalize(dir.path(), &rocks).expect_err("the backup stays");
+            assert!(prev_state_path(dir.path()).exists());
+            assert!(!pivot_manifest_path(dir.path()).exists());
+        }
     }
 
     /// The target SHALL be the canonical block `retain` below the canonical head as the history
