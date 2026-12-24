@@ -33,10 +33,10 @@ use ethrex_common::{
     Address, Bloom, BloomInput, H256,
     types::{BlockHeader, Log},
 };
-pub use ethrex_quote::Route;
 use ethrex_quote::{
     AnyPool, Edge, FluidPool, SampledPool, StablePool, V2Pool, V3Pool, resting_prices, route,
 };
+pub use ethrex_quote::{Leg, Route};
 use ethrex_storage::{StateView, Store, error::StoreError};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -44,6 +44,7 @@ use std::{
 };
 use swap::Bench;
 pub use swap::{Lacks, Order, Swap, SwapError, router};
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
@@ -475,6 +476,7 @@ pub struct QuoteEngine {
     store: Store,
     pairs: Vec<(Address, Address)>,
     current: ArcSwapOption<Snapshot>,
+    changes: watch::Sender<()>,
     /// Pools found so far. Held while updating, so two updates cannot publish out of order.
     known: Mutex<Known>,
     /// Where tokens keep what test transactions need, by token and question.
@@ -506,6 +508,7 @@ impl QuoteEngine {
             store,
             pairs,
             current: ArcSwapOption::empty(),
+            changes: watch::Sender::default(),
             known: Mutex::default(),
             slots: Mutex::default(),
         }
@@ -515,6 +518,17 @@ impl QuoteEngine {
     /// and while the node lacks the head's state.
     pub fn snapshot(&self) -> Option<Arc<Snapshot>> {
         self.current.load_full()
+    }
+
+    /// Tells when there is a new snapshot. A block can bring two: first with the pools that are
+    /// quick to follow, then with all.
+    pub fn changes(&self) -> watch::Receiver<()> {
+        self.changes.subscribe()
+    }
+
+    fn publish(&self, snapshot: &Arc<Snapshot>) {
+        self.current.store(Some(Arc::clone(snapshot)));
+        self.changes.send_replace(());
     }
 
     /// Brings the snapshot to the canonical head. On error the old snapshot stays; it still
@@ -535,7 +549,7 @@ impl QuoteEngine {
             let snapshot = load_all(&self.store, &self.pairs, &head, &mut known)?;
             let loaded = snapshot.pools.len();
             let snapshot = Arc::new(snapshot);
-            self.current.store(Some(Arc::clone(&snapshot)));
+            self.publish(&snapshot);
             let depth = if old.is_none() {
                 FIRST_SEARCH
             } else {
@@ -611,7 +625,7 @@ impl QuoteEngine {
         done.moved += fluid.len();
         pools.extend(fluid);
         let snapshot = Arc::new(Snapshot::new(head.number, hash, pools));
-        self.current.store(Some(Arc::clone(&snapshot)));
+        self.publish(&snapshot);
         // Only now, so that looking for new pools never holds back the known ones.
         (done.found, done.sampled) = self.discover(&snapshot, &blocks, &mut known)?;
         Ok(done)
@@ -759,7 +773,7 @@ impl QuoteEngine {
             let mut pools = snapshot.pools.clone();
             pools.extend(found);
             let snapshot = Snapshot::new(snapshot.number, snapshot.hash, pools);
-            self.current.store(Some(Arc::new(snapshot)));
+            self.publish(&Arc::new(snapshot));
         }
         Ok((count, sampled))
     }

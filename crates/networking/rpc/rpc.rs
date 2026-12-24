@@ -4488,8 +4488,8 @@ pub(crate) fn ws_error_response(id: Option<RpcRequestId>, code: i32, message: &s
 
 /// Handle `eth_subscribe`.
 ///
-/// Supports `"newHeads"`, `"newPendingTransactions"` (hashes only), `"logs"` and
-/// `"syncing"`. Registers this connection with the `SubscriptionManager` actor and returns the
+/// Supports `"newHeads"`, `"newPendingTransactions"` (hashes only), `"logs"`, `"syncing"`
+/// and `"quoteRoute"`. Registers this connection with the `SubscriptionManager` actor and returns the
 /// subscription ID.
 pub async fn handle_eth_subscribe<S: NotificationSinks + ?Sized>(
     req: &crate::utils::RpcRequest,
@@ -4549,6 +4549,17 @@ pub async fn handle_eth_subscribe<S: NotificationSinks + ?Sized>(
             ws.subscription_manager
                 .subscribe_logs(out_tx.others().clone(), filter)
                 .await
+        }
+        "quoteRoute" => {
+            if !context.allowed_namespaces.contains(&RpcNamespace::Quote) {
+                return Err(namespace_not_enabled("quoteRoute", RpcNamespace::Quote));
+            }
+            crate::quote::subscribe_route(
+                params.get(1).map(|v| &**v),
+                context,
+                out_tx.others().clone(),
+            )
+            .await?
         }
         other => {
             return Err(RpcErr::BadParams(format!(

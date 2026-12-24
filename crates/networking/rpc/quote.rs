@@ -1,11 +1,14 @@
 //! `quote_*`: swap quotes from the node's own pool engine (`--quote.pairs`).
 
+use crate::subscription_manager::{SubscriptionManagerProtocol, subscription_notification};
 use crate::{RpcApiContext, RpcErr, RpcHandler};
 use ethrex_common::{Address, U256};
 use ethrex_quote_engine::{Exchange, Kind, Order, Pool, Route, Snapshot, State, SwapError};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json, value::RawValue};
+use spawned_concurrency::error::ActorError;
 use std::sync::Arc;
+use tokio::sync::mpsc::Sender;
 
 /// What a swap in one more pool usually costs.
 const LEG_GAS: u128 = 120_000;
@@ -176,22 +179,133 @@ impl RpcHandler for RouteRequest {
     }
 
     async fn handle(&self, context: RpcApiContext) -> Result<Value, RpcErr> {
+        let snapshot = snapshot(&context)?;
+        let route = self
+            .find(&snapshot)?
+            .ok_or_else(|| RpcErr::ServerError("no route can fill this swap".to_string()))?;
+        Ok(describe_route(&snapshot, &route))
+    }
+}
+
+impl RouteRequest {
+    fn find(&self, snapshot: &Snapshot) -> Result<Option<Route>, RpcErr> {
         let amount = in_128_bits(self.amount_in, "amountIn")?;
         if amount == 0 {
             return Err(RpcErr::BadParams("amountIn is zero".to_owned()));
         }
-        let snapshot = snapshot(&context)?;
-        let leg_cost = leg_cost(&snapshot, self.token_out, self.leg_cost, self.gas_price)?;
-        let route = snapshot
-            .route(self.token_in, self.token_out, amount, leg_cost)
-            .ok_or_else(|| RpcErr::ServerError("no route can fill this swap".to_string()))?;
-        Ok(json!({
-            "blockNumber": format!("{:#x}", snapshot.number),
-            "blockHash": snapshot.hash,
-            "amountOut": format!("{:#x}", route.amount_out),
-            "legs": describe_legs(&snapshot, &route),
-        }))
+        let leg_cost = leg_cost(snapshot, self.token_out, self.leg_cost, self.gas_price)?;
+        Ok(snapshot.route(self.token_in, self.token_out, amount, leg_cost))
     }
+}
+
+fn describe_route(snapshot: &Snapshot, route: &Route) -> Value {
+    json!({
+        "blockNumber": format!("{:#x}", snapshot.number),
+        "blockHash": snapshot.hash,
+        "amountOut": format!("{:#x}", route.amount_out),
+        "legs": describe_legs(snapshot, route),
+    })
+}
+
+/// `eth_subscribe` to `quoteRoute`: the answer of `quote_route` now, and again whenever it
+/// changes. Nothing is sent for blocks that leave it as it was.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RouteSubscription {
+    token_in: Address,
+    token_out: Address,
+    amount_in: U256,
+    leg_cost: Option<U256>,
+    gas_price: Option<U256>,
+    /// Smallest change of `amountOut` to tell of, in 1e-4 of the amount told last. With zero,
+    /// also tells when only the way there changes.
+    #[serde(default)]
+    min_change_bps: u32,
+}
+
+pub(crate) async fn subscribe_route(
+    param: Option<&RawValue>,
+    context: &RpcApiContext,
+    sender: Sender<String>,
+) -> Result<Result<Option<String>, ActorError>, RpcErr> {
+    let param = param.map(|param| vec![param.to_owned()]);
+    let request: RouteSubscription = parse_one(&param)?;
+    let min_change = request.min_change_bps;
+    let request = RouteRequest {
+        token_in: request.token_in,
+        token_out: request.token_out,
+        amount_in: request.amount_in,
+        leg_cost: request.leg_cost,
+        gas_price: request.gas_price,
+    };
+    // Bad requests fail here rather than in silence later.
+    request.find(&*snapshot(context)?)?;
+    let (Some(engine), Some(ws)) = (context.quotes.clone(), context.ws.as_ref()) else {
+        return Err(RpcErr::Internal("quotes are off".to_owned()));
+    };
+    let subscribed = ws.subscription_manager.subscribe_task(sender.clone());
+    let (id, stop) = match subscribed.await {
+        Ok(Some(subscribed)) => subscribed,
+        Ok(None) => return Ok(Ok(None)),
+        Err(error) => return Ok(Err(error)),
+    };
+    let mut changes = engine.changes();
+    // Tell the current route at once.
+    changes.mark_changed();
+    let subscription = id.clone();
+    tokio::spawn(async move {
+        let mut told: Option<Option<Route>> = None;
+        loop {
+            tokio::select! {
+                () = stop.cancelled() => return,
+                () = sender.closed() => return,
+                changed = changes.changed() => if changed.is_err() { return },
+            }
+            let Some(snapshot) = engine.snapshot() else {
+                continue;
+            };
+            // Tenths of a millisecond: not worth another thread.
+            let Ok(route) = request.find(&snapshot) else {
+                continue;
+            };
+            if told
+                .as_ref()
+                .is_some_and(|told| !differs(told.as_ref(), route.as_ref(), min_change))
+            {
+                continue;
+            }
+            let answer = match &route {
+                Some(route) => describe_route(&snapshot, route),
+                None => json!({
+                    "blockNumber": format!("{:#x}", snapshot.number),
+                    "blockHash": snapshot.hash,
+                    "amountOut": null,
+                    "legs": [],
+                }),
+            };
+            // A client that is behind gets the next change instead, whatever it is.
+            let notification = subscription_notification(&subscription, &answer.to_string());
+            told = sender.try_send(notification).is_ok().then_some(route);
+        }
+    });
+    Ok(Ok(Some(id)))
+}
+
+/// Whether a route is worth telling of after another.
+fn differs(old: Option<&Route>, new: Option<&Route>, min_change: u32) -> bool {
+    let (Some(old), Some(new)) = (old, new) else {
+        return old.is_some() != new.is_some();
+    };
+    if min_change == 0 {
+        // By amounts, as a pool's place in the list is not fixed.
+        let amounts = |route: &Route| -> Vec<_> {
+            let legs = route.legs.iter();
+            legs.map(|leg| (leg.amount_in, leg.amount_out)).collect()
+        };
+        return amounts(old) != amounts(new);
+    }
+    let change = U256::from(old.amount_out.abs_diff(new.amount_out)) * U256::from(10_000);
+    change >= U256::from(old.amount_out) * U256::from(min_change)
 }
 
 /// `quote_swap`: the best route as a transaction to send. The node has run it on the state of
@@ -306,11 +420,31 @@ impl RpcHandler for PoolsRequest {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ethrex_quote_engine::Leg;
 
     fn parse<T: RpcHandler>(request: Value) -> Result<T, RpcErr> {
         T::parse(&Some(vec![
             RawValue::from_string(request.to_string()).unwrap(),
         ]))
+    }
+
+    #[test]
+    fn tells_only_of_changes_that_matter() {
+        let route = |amount_out| Route {
+            legs: vec![Leg {
+                pool: 0,
+                zero_for_one: true,
+                amount_in: 5,
+                amount_out,
+                borrowed: false,
+            }],
+            amount_out,
+        };
+        let (a, b) = (route(10_000), route(10_004));
+        assert!(differs(None, Some(&a), 50) && differs(Some(&a), None, 50));
+        assert!(!differs(None, None, 0) && !differs(Some(&a), Some(&a), 0));
+        assert!(differs(Some(&a), Some(&b), 0) && differs(Some(&a), Some(&b), 4));
+        assert!(!differs(Some(&a), Some(&b), 5));
     }
 
     #[test]
