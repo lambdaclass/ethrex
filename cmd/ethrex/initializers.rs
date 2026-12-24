@@ -1896,21 +1896,6 @@ pub async fn init_l1(
         },
     };
 
-    if storage_policy.keeps_existing_rocksdb {
-        warn!(
-            "{}",
-            crate::labs_self_heal::existing_rocksdb_kept_notice(&datadir)
-        );
-    } else if storage_policy.auto_detected_existing_backend {
-        info!(
-            datadir = %datadir.display(),
-            storage_backend = requested_backend,
-            syncmode = ?opts.syncmode,
-            dev = opts.dev,
-            "Auto-detected existing datadir storage backend without explicit --storage-backend; opening safely without reset"
-        );
-    }
-
     if let Some(cache_size) = opts.rocksdb_block_cache_size {
         ethrex_storage::validate_rocksdb_block_cache_size(cache_size)?;
     }
@@ -2089,6 +2074,24 @@ pub async fn init_l1(
         crate::labs_self_heal::DatadirPrepareOutcome::Ready
     };
 
+    // Only for an accepted datadir: a refused one does not open, and a reset one is not kept.
+    if prepare_outcome == crate::labs_self_heal::DatadirPrepareOutcome::Ready {
+        if storage_policy.keeps_existing_rocksdb {
+            warn!(
+                "{}",
+                crate::labs_self_heal::existing_rocksdb_kept_notice(&datadir)
+            );
+        } else if storage_policy.auto_detected_existing_backend {
+            info!(
+                datadir = %datadir.display(),
+                storage_backend = requested_backend,
+                syncmode = ?opts.syncmode,
+                dev = opts.dev,
+                "Auto-detected existing datadir storage backend without explicit --storage-backend; opening safely without reset"
+            );
+        }
+    }
+
     // Verify sidecar persisted chain ID before opening the store; authoritative RocksDB persisted
     // `ChainConfig.chain_id` enforcement runs inside `Store::add_initial_state_inner()` prior to
     // `set_chain_config()` without swallowing operational errors.
@@ -2197,6 +2200,13 @@ pub async fn init_l1(
         .unwrap_or(expected_identity.genesis_hash);
     let validated_identity = crate::labs_self_heal::ExpectedDbIdentity {
         genesis_hash: actual_genesis_hash,
+        sync_mode: crate::labs_self_heal::sync_mode_to_record(
+            &store,
+            &datadir,
+            requested_backend,
+            expected_identity.sync_mode,
+        )
+        .await?,
         ..expected_identity
     };
     if let Some(ref lock) = datadir_lock {

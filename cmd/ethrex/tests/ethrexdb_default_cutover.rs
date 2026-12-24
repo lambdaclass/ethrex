@@ -16,6 +16,9 @@
 //!   files wiped and ZERO boot-failure increments.
 //! - `--syncmode full` on an existing RocksDB datadir never wiping, not even with
 //!   `ETHREX_AUTO_RESET_ON_MISMATCH=1`.
+//! - A v34 full-sync datadir, which has no recorded sync mode, never wiping when a snap node opts
+//!   in to the reset, on its first v35 boot or on a later one.
+//! - The way out that a refusal prints opening the datadir in place.
 
 #![cfg(all(unix, target_os = "linux", feature = "ethrexdb", not(feature = "l2")))]
 
@@ -23,6 +26,7 @@ use ethrex::labs_self_heal::{
     BOOT_FAILURES_FILENAME, COMPILED_DATA_EPOCH, DatadirLock, STORAGE_META_FILENAME,
     TRANSITION_MARKER_FILENAME, read_boot_failure_state, read_storage_meta,
 };
+use ethrex_common::types::{Block, BlockBody, BlockHeader};
 use ethrex_config::networks::Network;
 use ethrex_storage::{
     ETHREXDB_STORE_SCHEMA_VERSION, EngineType, STORE_METADATA_FILENAME, STORE_SCHEMA_VERSION,
@@ -190,6 +194,8 @@ fn temp_test_dir(tag: &str) -> tempfile::TempDir {
 const OPT_IN: (&str, &str) = ("ETHREX_AUTO_RESET_ON_MISMATCH", "1");
 /// Part of the startup warning for a datadir kept on RocksDB.
 const KEPT_ROCKSDB: &str = "is kept and opened in place";
+/// Part of the startup log for a datadir whose backend was detected.
+const OPENS_DETECTED: &str = "opening safely without reset";
 
 /// Boots a mainnet node until it is up, stops it cleanly and returns its log.
 fn boot(base_dir: &Path, jwt: &Path, args: &[&str], env: &[(&str, &str)]) -> String {
@@ -276,6 +282,15 @@ async fn subprocess_existing_rocksdb_upgrades_in_place_and_ethrexdb_needs_the_op
     assert_untouched();
     assert!(!dir.join(STORAGE_META_FILENAME).exists());
 
+    // So is a data epoch, without saying that the datadir opens.
+    let logs = boot_refused(&base_dir, &jwt, &[], &[("ETHREX_DATA_EPOCH", "e2")]);
+    assert!(logs.contains("ETHREX_DATA_EPOCH changed"), "{logs}");
+    for unexpected in [KEPT_ROCKSDB, OPENS_DETECTED] {
+        assert!(!logs.contains(unexpected), "{unexpected:?} in:\n{logs}");
+    }
+    assert_untouched();
+    assert!(!dir.join(STORAGE_META_FILENAME).exists());
+
     // Without flags the node keeps RocksDB and says so, on the first boot (no storage metadata)
     // and on later ones (metadata present).
     for env in [&[][..], &[], &[("ETHREX_AUTO_RESET_ON_MISMATCH", "0")]] {
@@ -299,6 +314,115 @@ async fn subprocess_existing_rocksdb_upgrades_in_place_and_ethrexdb_needs_the_op
     assert_eq!(schema_version(&dir), Some(ETHREXDB_STORE_SCHEMA_VERSION));
     assert!(dir.join("ethrexdb.dat").exists());
     assert_eq!(fs::read(&jwt).unwrap(), jwt_bytes);
+}
+
+/// Adds canonical blocks 1 and 2 with their bodies, as full sync does.
+async fn add_full_sync_blocks(datadir: &Path) {
+    let store = Store::new(datadir, EngineType::RocksDB).unwrap();
+    store.load_initial_state().await.unwrap();
+    let genesis = store.get_block_header(0).unwrap().unwrap();
+    let mut canonical = vec![];
+    let mut parent_hash = genesis.hash();
+    for number in 1..=2 {
+        let header = BlockHeader {
+            number,
+            parent_hash,
+            state_root: genesis.state_root,
+            timestamp: genesis.timestamp + number,
+            gas_limit: genesis.gas_limit,
+            ..Default::default()
+        };
+        parent_hash = header.hash();
+        canonical.push((number, parent_hash));
+        store
+            .add_block(Block::new(header, BlockBody::default()))
+            .await
+            .unwrap();
+    }
+    store
+        .forkchoice_update(canonical, 2, parent_hash, None, None)
+        .await
+        .unwrap();
+    // The next open rewinds to the last block recorded as durable.
+    store.advance_flushed_upto(2).unwrap();
+    store.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn subprocess_v34_full_sync_datadir_is_never_reset() {
+    // The opt-in on the first v35 boot, and after a boot that recorded a sync mode.
+    for boots_first in [false, true] {
+        let tmp = temp_test_dir("v34_full");
+        let base_dir = tmp.path().join("data");
+        let dir = base_dir.join("mainnet");
+        fs::create_dir_all(&dir).unwrap();
+        let jwt = dir.join("jwt.hex");
+        write_test_jwt(&jwt);
+        seed_rocksdb(&dir).await;
+        add_full_sync_blocks(&dir).await;
+        assert!(!dir.join(STORAGE_META_FILENAME).exists());
+        let identity = fs::read(dir.join("IDENTITY")).unwrap();
+
+        let refusal = if boots_first {
+            let logs = boot(&base_dir, &jwt, &[], &[]);
+            assert_backend(&logs, "rocksdb");
+            let meta = read_storage_meta(&dir).expect("storage metadata");
+            assert_eq!(meta.sync_mode.as_deref(), Some("full"));
+            "initialized in 'full' mode"
+        } else {
+            "stores the body of block 1"
+        };
+        for env in [
+            &[OPT_IN][..],
+            &[OPT_IN, ("ETHREX_STORAGE_BACKEND", "ethrexdb")],
+        ] {
+            let logs = boot_refused(&base_dir, &jwt, &[], env);
+            assert!(logs.contains(refusal), "missing {refusal:?} in:\n{logs}");
+        }
+        assert_eq!(fs::read(dir.join("IDENTITY")).unwrap(), identity);
+        assert!(!dir.join("ethrexdb.dat").exists());
+        assert!(!dir.join(TRANSITION_MARKER_FILENAME).exists());
+
+        // The way out in the error, with the opt-in still set.
+        let logs = boot(
+            &base_dir,
+            &jwt,
+            &["--storage-backend", "rocksdb"],
+            &[OPT_IN],
+        );
+        assert_backend(&logs, "rocksdb");
+        assert!(logs.contains("canonical_head=2"), "blocks lost in:\n{logs}");
+        assert_eq!(fs::read(dir.join("IDENTITY")).unwrap(), identity);
+    }
+}
+
+#[tokio::test]
+async fn subprocess_the_remedy_of_an_ethrexdb_epoch_mismatch_keeps_the_datadir() {
+    let tmp = temp_test_dir("remedy");
+    let base_dir = tmp.path().join("data");
+    let dir = base_dir.join("mainnet");
+    let jwt = tmp.path().join("jwt.hex");
+    write_test_jwt(&jwt);
+
+    boot(&base_dir, &jwt, &[], &[("ETHREX_DATA_EPOCH", "custom")]);
+    let state = inode(&dir.join("ethrexdb.dat"));
+    let epoch = || read_storage_meta(&dir).and_then(|meta| meta.data_epoch);
+    assert_eq!(epoch().as_deref(), Some("custom"));
+
+    let logs = boot_refused(
+        &base_dir,
+        &jwt,
+        &["--storage-backend", "ethrexdb"],
+        &[("ETHREX_DATA_EPOCH", "other")],
+    );
+    assert!(
+        logs.contains("start with --storage-backend ethrexdb and ETHREX_DATA_EPOCH unset"),
+        "{logs}"
+    );
+    let logs = boot(&base_dir, &jwt, &["--storage-backend", "ethrexdb"], &[]);
+    assert_backend(&logs, "ethrexdb");
+    assert_eq!(inode(&dir.join("ethrexdb.dat")), state, "state replaced");
+    assert_eq!(epoch().as_deref(), Some("custom"));
 }
 
 #[tokio::test]
