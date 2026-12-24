@@ -1,4 +1,4 @@
-# `soundness/sim/` — `spawned 0.9.2` Deterministic Actor Simulation (Wave 2)
+# `soundness/sim/` — `spawned 0.9.2` Deterministic Actor Simulation (Milestone 2)
 
 Planned deterministic concurrency simulations built on `spawned 0.9.2` (`--cfg spawned_sim`) with `spawned-test` linearizability checking, `sometimes()` coverage assertions (failing CI on vacuous passes), and coverage-guided schedule/fault RNG:
 

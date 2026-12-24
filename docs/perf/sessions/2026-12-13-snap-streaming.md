@@ -1,4 +1,4 @@
-# Streaming snap/1 storage ranges on fede
+# Streaming snap/1 storage ranges
 
 The comparison uses the local main branch at `edb5c7a5`. Both builds have
 the same ignored benchmark and test-only peer selection counter. The

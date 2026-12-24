@@ -3119,7 +3119,7 @@ mod tests {
         }
     }
 
-    /// Regression test for Codex audit P2-2: a corrupt intermediate parent traversed during
+    /// Regression test: a corrupt intermediate parent traversed during
     /// journal adoption (with no separate journal entry of its own) must still be reported
     /// as `ProblemKind::CorruptHeader` even when the durable head shares the disk state root.
     #[tokio::test]

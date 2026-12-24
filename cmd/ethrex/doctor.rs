@@ -667,12 +667,12 @@ fn evaluate_deprecated_env_vars(report: &DeprecatedEnvReport) -> DoctorCheck {
 
     let summary = if report.migration_toml_snippet.is_some() {
         format!(
-            "{} deprecated environment variable(s) set; migrate to ethrex.toml before v35.0.0",
+            "{} deprecated environment variable(s) set; migrate to ethrex.toml; legacy environment variables will be removed in a future release",
             report.active.len()
         )
     } else {
         format!(
-            "{} deprecated legacy RocksDB environment variable(s) set (scheduled for Wave A removal)",
+            "{} legacy RocksDB tuning environment variable(s) set (scheduled for removal when RocksDB support is retired)",
             report.active.len()
         )
     };
@@ -1944,7 +1944,7 @@ Max open files            1024                 1048576              files     \n
     }
 
     #[test]
-    fn doctor_round3_regressions_clap_json_epoch_l2_marker_and_rpc_collision() {
+    fn doctor_regressions_clap_json_epoch_l2_marker_and_rpc_collision() {
         // 1) `ethrex doctor --datadir --json` must NOT swallow `--json` as the `--datadir` value:
         let (cli_missing_val, rt_missing) = crate::cli::CLI::try_parse_from_with_config([
             "ethrex",

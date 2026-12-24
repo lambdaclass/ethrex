@@ -49,7 +49,7 @@ The dashboard (`index.html`) should include:
   </table>
   <details>
     <summary>Environment</summary>
-    <pre>Machine: ethrex-office-2
+    <pre>Machine: bench-host-1
 CPU: AMD Ryzen 9 5950X
 Memory: 64GB
 Commit: abc123</pre>
@@ -252,7 +252,7 @@ Improvement: -6.5%
 Status: KEEP
 ---
 Progress: 3/12 experiments
-Dashboard: http://ethrex-office-2:8080/
+Dashboard: http://bench-host-1:8080/
 ```
 
 ---
@@ -267,7 +267,7 @@ Structure for dashboard data:
     "date": "2026-01-16",
     "status": "running",
     "commit": "abc123",
-    "machine": "ethrex-office-2"
+    "machine": "bench-host-1"
   },
   "baseline": {
     "time_ms": 12.68,

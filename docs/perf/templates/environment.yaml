@@ -4,7 +4,7 @@
 
 # Machine specifications
 machine:
-  hostname: ""          # e.g., ethrex-office-2
+  hostname: ""          # e.g., bench-host-1
   cpu: ""               # e.g., AMD Ryzen 9 5950X
   cores: null           # e.g., 16
   gpu: ""               # e.g., NVIDIA RTX 3090 (if applicable)

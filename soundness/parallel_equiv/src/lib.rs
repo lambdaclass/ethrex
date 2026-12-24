@@ -7,7 +7,7 @@
 //! multi-block / RocksDB reorgs.
 //!
 //! Note: `Blockchain::default_with_store` keeps mempool prewarming disabled,
-//! and the Wave 1 deterministic corpus exercises small-block execution below
+//! and the deterministic corpus exercises small-block execution below
 //! the 32-slot storage-sharding promotion threshold (mempool prewarm handoff,
 //! threshold-crossing sharding stress, and separate TCO vs non-TCO release
 //! binary comparisons are tracked under `P0.B1`).

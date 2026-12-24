@@ -4979,7 +4979,7 @@ mod tests {
 
     #[test]
     fn marker_recovery_rejects_operational_io_errors_and_intact_foreign_db_without_schema_file() {
-        // P0-1: Operational / hardware I/O errors and unknown errors MUST NEVER be whitelisted as
+        // Operational / hardware I/O errors and unknown errors MUST NEVER be whitelisted as
         // interrupted-wipe remnants, and MUST be protected from incrementing crash-loop failures.
         for rejected in [
             StoreError::Custom(
@@ -5042,7 +5042,7 @@ mod tests {
             );
         }
 
-        // P0-2: An intact Sepolia RocksDB database whose `metadata.json` was removed + no storage
+        // An intact Sepolia RocksDB database whose `metadata.json` was removed + no storage
         // sidecar + a valid Mainnet transition marker MUST still fail closed with
         // `IncompatibleChainConfig` instead of wiping Sepolia!
         let dir = temp_datadir("p0_2_missing_schema_foreign_db");
@@ -5095,7 +5095,7 @@ mod tests {
         );
         assert!(dir.join("CURRENT").exists());
 
-        // P1-5 / P1-7: Unknown or blank persisted backend in `ethrex_storage_meta.json` MUST fail
+        // Unknown or blank persisted backend in `ethrex_storage_meta.json` MUST fail
         // closed instead of authorizing an automatic mismatch wipe!
         let typo_meta_dir = temp_datadir("p1_5_unknown_persisted_backend");
         fs::write(typo_meta_dir.join("CURRENT"), b"MANIFEST-000001\n").unwrap();
@@ -5112,7 +5112,7 @@ mod tests {
         .unwrap();
         assert!(read_storage_meta_checked(&typo_meta_dir).is_err());
 
-        // P1-5: Non-destructive preparation allows L2 rollup artifacts ONLY when
+        // Non-destructive preparation allows L2 rollup artifacts ONLY when
         // `allow_l2_artifacts` is true (e.g. `import --l2` / `import-bench --l2`).
         let l2_dir = temp_datadir("p1_5_l2_non_destructive");
         fs::create_dir_all(l2_dir.join("rollup_store")).unwrap();
@@ -5128,8 +5128,8 @@ mod tests {
     }
 
     #[test]
-    fn round15_symlink_traversal_marker_safety_and_corruption_classifier_regressions() {
-        // P2-2: Genuine RocksDB Corruption diagnostics naming a datadir with `ethrex_` in its
+    fn symlink_traversal_marker_safety_and_corruption_classifier_regressions() {
+        // Genuine RocksDB Corruption diagnostics naming a datadir with `ethrex_` in its
         // path MUST still be recognized as auto-resettable corruption, while operational I/O and
         // config errors remain excluded.
         assert!(is_auto_resettable_open_error(&StoreError::Custom(
@@ -5148,7 +5148,7 @@ mod tests {
             "invalid ETHREXDB_IO_BACKEND=bogus".to_string(),
         )));
 
-        // P2-1: Shared filename-aware structural-remnant classifier rejects unrelated missing
+        // Shared filename-aware structural-remnant classifier rejects unrelated missing
         // files even under valid RocksDB wrappers.
         assert!(!ethrex_storage::is_rocksdb_structural_remnant_error(
             &StoreError::Custom(
@@ -5157,7 +5157,7 @@ mod tests {
             ),
         ));
 
-        // Round 16/17 P1-1, P1-2, P2-5: Exact numeric EthrexDB staging/pivot-temp/sidecar
+        // Exact numeric EthrexDB staging/pivot-temp/sidecar
         // predicates reject unrelated files (`ethrexdb.staging-notes`,
         // `ethrexdb.dat.staging.2026.12.15`, `ethrexdb.pivot_manifest.tmp.operator`) while
         // recognizing exact staging files and their `.lidx`/`.sflt`/`.sflt.tmp` sidecars.
@@ -5200,7 +5200,7 @@ mod tests {
         assert!(ethrex_storage::is_ethrexdb_staging_or_sidecar_filename(
             ".ethrexdb.dat.staging.1234.999.lidx.tmp.550e8400-e29b-41d4-a716-446655440000"
         ));
-        // Round 18 P1-3: Unrelated operator backups sharing prefixes must NEVER be wiped.
+        // Unrelated operator backups sharing prefixes must NEVER be wiped.
         for operator_backup in [
             "ethrexdb.code.backup",
             "code.slab.archive",
@@ -5218,7 +5218,7 @@ mod tests {
         }
         assert!(is_wipeable_db_file("LOG.old.1734200000123456"));
         assert!(is_wipeable_db_file("metadata.json.tmp.1234.567890"));
-        // Round 18 P2-6: Paths like `/data/lock files/MANIFEST-000001` must NOT trigger lock
+        // Paths like `/data/lock files/MANIFEST-000001` must NOT trigger lock
         // status exclusions while genuine lock-file status segments still stay protected.
         assert!(ethrex_storage::is_rocksdb_structural_remnant_error(
             &StoreError::Custom(
@@ -5230,7 +5230,7 @@ mod tests {
             "Failed to get from chain_data: Corruption: bad block in /data/lock files/000123.sst"
                 .to_string(),
         )));
-        // Round 20 P1: EthrexDB operational I/O failures (`I/O error:` / `OS I/O error:`) MUST be
+        // EthrexDB operational I/O failures (`I/O error:` / `OS I/O error:`) MUST be
         // protected during startup recovery so transient disk/NFS timeouts cannot increment the
         // crash-loop counter, while structural page validation & page-truncation EOF stay
         // auto-resettable.
@@ -5247,7 +5247,7 @@ mod tests {
         assert!(is_auto_resettable_open_error(&StoreError::Custom(
             "ethrexdb: I/O error: unexpected EOF reading page 42".to_string(),
         )));
-        let staging_dir = temp_datadir("round16_p1_1_unrelated_staging");
+        let staging_dir = temp_datadir("unrelated_staging");
         fs::write(staging_dir.join("CURRENT"), b"MANIFEST-000001\n").unwrap();
         fs::write(staging_dir.join("ethrexdb.staging-notes"), b"notes").unwrap();
         fs::write(
@@ -5261,7 +5261,7 @@ mod tests {
         assert!(detect_existing_datadir_state(&staging_dir).is_err());
         let _ = fs::remove_dir_all(&staging_dir);
 
-        // Round 16/17 P2-2 & P2-7: Lock path matching must NOT suppress genuine corruption or
+        // Lock path matching must NOT suppress genuine corruption or
         // remnants under `/data/locked_volume/` OR `/data/lock backup/`, while still protecting
         // actual `/data/db/LOCK` errors (including datadirs containing spaces).
         assert!(is_auto_resettable_open_error(&StoreError::Custom(
@@ -5284,11 +5284,11 @@ mod tests {
             ),
         ));
 
-        // Round 17 P2-6: Full-sync auto-detection with an interrupted EthrexDB transition marker
+        // Full-sync auto-detection with an interrupted EthrexDB transition marker
         // MUST resolve back to the marker's target backend (`ethrexdb`), not silently switch to
         // `rocksdb`.
         {
-            let full_marker_dir = temp_datadir("round17_p2_6_full_marker_target");
+            let full_marker_dir = temp_datadir("full_marker_target");
             fs::write(
                 full_marker_dir.join(TRANSITION_MARKER_FILENAME),
                 "{\"version\":1,\"reset_kind\":\"mismatch\",\"target_backend\":\"ethrexdb\",\"target_chain_id\":1,\"target_genesis_hash\":\"0x0000000000000000000000000000000000000000000000000000000000000001\",\"target_sync_mode\":\"full\",\"reason\":\"epoch\",\"started_unix\":1}",
@@ -5314,10 +5314,10 @@ mod tests {
             let _ = fs::remove_dir_all(&full_marker_dir);
         }
 
-        // Round 16 P1-4: Corruption reset MUST refuse protected modes (`full`/`dev`) BEFORE
+        // Corruption reset MUST refuse protected modes (`full`/`dev`) BEFORE
         // publishing any marker, matching marker recovery authorization.
         {
-            let full_corrupt_dir = temp_datadir("round16_p1_4_full_corrupt");
+            let full_corrupt_dir = temp_datadir("full_corrupt");
             let rt = tokio::runtime::Runtime::new().unwrap();
             let mainnet_genesis = ethrex_config::networks::Network::mainnet()
                 .get_genesis()
@@ -5366,7 +5366,7 @@ mod tests {
             let _ = fs::remove_dir_all(&full_corrupt_dir);
         }
 
-        // P1-2 & P1-3: Intermediate directory symlinks traversing wipeable datadir dirs
+        // Intermediate directory symlinks traversing wipeable datadir dirs
         // (`nodekey -> alias/key`, `alias -> snap1_trie_scratch/secrets`,
         // `snap1_trie_scratch/secrets -> external_dir`) MUST be rejected BEFORE any transition
         // marker is written and BEFORE `removedb` deletes anything.
@@ -5374,8 +5374,8 @@ mod tests {
         {
             use std::os::unix::fs::symlink;
 
-            let dir = temp_datadir("round15_p1_2_3_intermediate_symlink");
-            let ext = temp_datadir("round15_p1_2_3_external");
+            let dir = temp_datadir("intermediate_symlink");
+            let ext = temp_datadir("external_target");
             fs::write(ext.join("key"), b"operator-secret-key").unwrap();
             fs::create_dir_all(dir.join("snap1_trie_scratch")).unwrap();
             symlink(&ext, dir.join("snap1_trie_scratch/secrets")).unwrap();
@@ -5421,7 +5421,7 @@ mod tests {
                 err.to_string().contains("traverses wipeable datadir path"),
                 "expected wipeable-traversal refusal, got: {err}"
             );
-            // P1-3: Transition marker MUST NOT have been left armed on disk!
+            // Transition marker MUST NOT have been left armed on disk!
             assert!(
                 !dir.join(TRANSITION_MARKER_FILENAME).exists(),
                 "refused identity check must never leave an armed transition marker behind"
@@ -5429,7 +5429,7 @@ mod tests {
             assert!(dir.join("CURRENT").exists());
             assert!(dir.join("snap1_trie_scratch/secrets").exists());
 
-            // P1-2: Explicit `removedb` must also refuse and preserve `snap1_trie_scratch/secrets`.
+            // Explicit `removedb` must also refuse and preserve `snap1_trie_scratch/secrets`.
             let err = wipe_db_state_for_explicit_removedb(&lock).unwrap_err();
             assert!(
                 err.to_string().contains("traverses wipeable datadir path"),

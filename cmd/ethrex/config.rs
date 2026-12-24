@@ -1207,7 +1207,7 @@ fn validate_non_empty_str(field: &str, value: Option<&str>) -> eyre::Result<()> 
     Ok(())
 }
 
-/// Grouping of deprecated legacy environment variables tracked in Wave C Step 3.
+/// Grouping of deprecated legacy environment variables.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DeprecatedEnvCategory {
@@ -1215,7 +1215,7 @@ pub enum DeprecatedEnvCategory {
     EthrexDb,
     /// Migrated to `[storage.self_heal]` in `ethrex.toml`.
     SelfHeal,
-    /// Legacy RocksDB tuning scheduled for Wave A removal alongside RocksDB.
+    /// Legacy RocksDB tuning scheduled for removal when RocksDB support is retired.
     LegacyRocksDb,
 }
 
@@ -1261,7 +1261,7 @@ pub struct DeprecatedEnvVarSpec {
 /// emergency/diagnostic escape hatches (`RUST_LOG`, `ETHREX_DISABLE_CPU_AFFINITY`,
 /// `ETHREX_STARTUP_REWIND_TO_DURABLE`, etc.) are intentionally NOT in this list.
 pub const DEPRECATED_ENV_VARS: &[DeprecatedEnvVarSpec] = &[
-    // --- [storage.ethrexdb] (13 vars migrated in Wave C Step 2) ---
+    // --- [storage.ethrexdb] (13 vars migrated) ---
     DeprecatedEnvVarSpec {
         env_var: "ETHREXDB_CACHE_BYTES",
         category: DeprecatedEnvCategory::EthrexDb,
@@ -1385,7 +1385,7 @@ pub const DEPRECATED_ENV_VARS: &[DeprecatedEnvVarSpec] = &[
         value_kind: DeprecatedTomlValueKind::BoolStrictCase,
         note: "set `ira_arena` under `[storage.ethrexdb]` in ethrex.toml",
     },
-    // --- [storage.self_heal] (4 vars migrated in Wave C Step 2) ---
+    // --- [storage.self_heal] (4 vars migrated) ---
     DeprecatedEnvVarSpec {
         env_var: "ETHREX_AUTO_RESET_ON_MISMATCH",
         category: DeprecatedEnvCategory::SelfHeal,
@@ -1422,7 +1422,7 @@ pub const DEPRECATED_ENV_VARS: &[DeprecatedEnvVarSpec] = &[
         value_kind: DeprecatedTomlValueKind::NonEmptyTrimmedString,
         note: "set `data_epoch` under `[storage.self_heal]` in ethrex.toml",
     },
-    // --- Legacy RocksDB tuning (5 vars scheduled for Wave A removal alongside RocksDB) ---
+    // --- Legacy RocksDB tuning (5 vars, removed when RocksDB support is retired) ---
     DeprecatedEnvVarSpec {
         env_var: "ETHREX_ROCKSDB_LOW_COMPACTION_PRIORITY",
         category: DeprecatedEnvCategory::LegacyRocksDb,
@@ -1430,7 +1430,7 @@ pub const DEPRECATED_ENV_VARS: &[DeprecatedEnvVarSpec] = &[
         toml_key: None,
         cli_flag: None,
         value_kind: DeprecatedTomlValueKind::None,
-        note: "legacy RocksDB tuning scheduled for removal with RocksDB (Wave A); switching an existing datadir to `[storage] backend = \"ethrexdb\"` requires a fresh sync or an authorized reset",
+        note: "legacy RocksDB tuning scheduled for removal when RocksDB support is retired; switching an existing datadir to `[storage] backend = \"ethrexdb\"` requires a fresh sync or an authorized reset",
     },
     DeprecatedEnvVarSpec {
         env_var: "ETHREX_ROCKSDB_DIRECT_COMPACTION",
@@ -1439,7 +1439,7 @@ pub const DEPRECATED_ENV_VARS: &[DeprecatedEnvVarSpec] = &[
         toml_key: None,
         cli_flag: None,
         value_kind: DeprecatedTomlValueKind::None,
-        note: "legacy RocksDB tuning scheduled for removal with RocksDB (Wave A); switching an existing datadir to `[storage] backend = \"ethrexdb\"` requires a fresh sync or an authorized reset",
+        note: "legacy RocksDB tuning scheduled for removal when RocksDB support is retired; switching an existing datadir to `[storage] backend = \"ethrexdb\"` requires a fresh sync or an authorized reset",
     },
     DeprecatedEnvVarSpec {
         env_var: "ETHREX_ROCKSDB_STATISTICS",
@@ -1448,7 +1448,7 @@ pub const DEPRECATED_ENV_VARS: &[DeprecatedEnvVarSpec] = &[
         toml_key: None,
         cli_flag: None,
         value_kind: DeprecatedTomlValueKind::None,
-        note: "legacy RocksDB tuning scheduled for removal with RocksDB (Wave A); switching an existing datadir to `[storage] backend = \"ethrexdb\"` requires a fresh sync or an authorized reset",
+        note: "legacy RocksDB tuning scheduled for removal when RocksDB support is retired; switching an existing datadir to `[storage] backend = \"ethrexdb\"` requires a fresh sync or an authorized reset",
     },
     DeprecatedEnvVarSpec {
         env_var: "ETHREX_ROCKSDB_BLOCK_CACHE_ENTRY_CHARGE",
@@ -1457,7 +1457,7 @@ pub const DEPRECATED_ENV_VARS: &[DeprecatedEnvVarSpec] = &[
         toml_key: None,
         cli_flag: None,
         value_kind: DeprecatedTomlValueKind::None,
-        note: "legacy RocksDB tuning scheduled for removal with RocksDB (Wave A); switching an existing datadir to `[storage] backend = \"ethrexdb\"` requires a fresh sync or an authorized reset",
+        note: "legacy RocksDB tuning scheduled for removal when RocksDB support is retired; switching an existing datadir to `[storage] backend = \"ethrexdb\"` requires a fresh sync or an authorized reset",
     },
     DeprecatedEnvVarSpec {
         env_var: "ETHREX_ROCKSDB_RIBBON_FILTER",
@@ -1466,7 +1466,7 @@ pub const DEPRECATED_ENV_VARS: &[DeprecatedEnvVarSpec] = &[
         toml_key: None,
         cli_flag: None,
         value_kind: DeprecatedTomlValueKind::None,
-        note: "legacy RocksDB tuning scheduled for removal with RocksDB (Wave A); switching an existing datadir to `[storage] backend = \"ethrexdb\"` requires a fresh sync or an authorized reset",
+        note: "legacy RocksDB tuning scheduled for removal when RocksDB support is retired; switching an existing datadir to `[storage] backend = \"ethrexdb\"` requires a fresh sync or an authorized reset",
     },
 ];
 
@@ -1746,7 +1746,7 @@ pub fn emit_deprecated_env_warnings(report: &DeprecatedEnvReport) {
                     toml_section = section,
                     toml_key = key,
                     cli_flag = entry.cli_flag.unwrap_or(""),
-                    "Deprecated environment variable `{}` is set; migrate to `[{section}].{key}` in ethrex.toml before v35.0.0 ({})",
+                    "Deprecated environment variable `{}` is set; migrate to `[{section}].{key}` in ethrex.toml; legacy environment variables will be removed in a future release ({})",
                     entry.env_var,
                     entry.note,
                 );
@@ -1754,7 +1754,7 @@ pub fn emit_deprecated_env_warnings(report: &DeprecatedEnvReport) {
             _ => {
                 tracing::warn!(
                     env_var = entry.env_var,
-                    "Deprecated environment variable `{}` is set; {} before v35.0.0",
+                    "Deprecated environment variable `{}` is set; {}",
                     entry.env_var,
                     entry.note,
                 );
