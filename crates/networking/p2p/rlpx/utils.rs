@@ -1,7 +1,4 @@
-use ethrex_common::{
-    H256, H512,
-    types::{Receipt, Transaction},
-};
+use ethrex_common::{H256, H512, types::Receipt};
 use ethrex_rlp::{
     error::{RLPDecodeError, RLPEncodeError},
     structs::Decoder,
@@ -110,20 +107,12 @@ pub fn snappy_decompress(msg_data: &[u8]) -> Result<Vec<u8>, RLPDecodeError> {
     snappy_decompress_bounded(msg_data, MAX_SNAPPY_DECOMPRESSED_LEN)
 }
 
-/// Most memory the transactions, or the receipts, of one message may take once decoded, besides
-/// what they hold in lists of their own. A transaction may be encoded in 10 bytes and takes 480,
-/// and a receipt in 5 and takes 80, so a 16 MiB message of either would take hundreds of MiB.
-const MAX_DECODED_ITEMS_MEMORY: usize = 64 * 1024 * 1024;
-
-/// Most transactions accepted in one message, over 130,000. With its signature a transaction
-/// takes over 100 bytes, so a block at the EIP-7934 size limit has fewer, also together with the
-/// 2 MiB of other blocks a response may put before it.
-pub const MAX_MESSAGE_TRANSACTIONS: usize = MAX_DECODED_ITEMS_MEMORY / size_of::<Transaction>();
-const _: () = assert!(MAX_MESSAGE_TRANSACTIONS > (10 + 2) * 1024 * 1024 / 100);
-
 /// Most receipts accepted in one message, over 800,000: as many as 256 blocks, the most a
-/// response has, of 60 million gas spent on plain transfers have.
-pub const MAX_MESSAGE_RECEIPTS: usize = MAX_DECODED_ITEMS_MEMORY / size_of::<Receipt>();
+/// response has, of 60 million gas spent on plain transfers have. A receipt may be encoded in 5
+/// bytes and takes 80, so without a limit a 16 MiB message of them would take 256 MiB. These take
+/// 64 MiB, besides their logs and frame receipts: a log takes 80 bytes from 24, and the 64 frame
+/// receipts a receipt may have take 40 each from 4, so all of them take up to 174 MiB.
+pub const MAX_MESSAGE_RECEIPTS: usize = 64 * 1024 * 1024 / size_of::<Receipt>();
 const _: () = assert!(MAX_MESSAGE_RECEIPTS > 256 * (60_000_000 / 21_000));
 
 /// Finishes decoding a message whose list has a fixed set of fields: an item left in the

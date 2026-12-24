@@ -1,5 +1,6 @@
 use super::signed_queue::SignedItem;
 use crate::rlpx::{
+    eth::decoded_memory::{MAX_BLOCK_TRANSACTIONS_MEMORY, check_transactions_memory},
     message::{Message, RLPxMessage},
     utils::{snappy_compress, snappy_decompress},
 };
@@ -9,6 +10,7 @@ use ethrex_common::{
     H256, Signature,
     types::{Block, BlockHeader, batch::Batch, blobs_bundle::BlobsBundle, fee_config::FeeConfig},
 };
+use ethrex_rlp::decode::RLPDecode as _;
 use ethrex_rlp::encode::RLPEncode as _;
 use ethrex_rlp::error::{RLPDecodeError, RLPEncodeError};
 use ethrex_rlp::structs::{Decoder, Encoder};
@@ -45,7 +47,11 @@ impl RLPxMessage for NewBlock {
     fn decode(msg_data: &[u8]) -> Result<Self, RLPDecodeError> {
         let decompressed_data = snappy_decompress(msg_data)?;
         let decoder = Decoder::new(&decompressed_data)?;
-        let (block, decoder) = decoder.decode_field("block")?;
+        let (block, decoder) = decoder.get_encoded_item_ref()?;
+        let (_header, body) = Decoder::new(block)?.get_encoded_item_ref()?;
+        let (transactions, _) = body.get_encoded_item_ref()?;
+        check_transactions_memory(transactions, MAX_BLOCK_TRANSACTIONS_MEMORY)?;
+        let block = Block::decode(block)?;
         let (signature, decoder) = decoder.decode_field("signature")?;
         let (fee_config_bytes, decoder): (Vec<u8>, _) = decoder.decode_field("fee_config")?;
         decoder.finish()?;
@@ -281,7 +287,9 @@ impl From<L2Message> for crate::rlpx::message::Message {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ethrex_common::types::{BYTES_PER_BLOB, BlockBody, LegacyTransaction, Transaction};
+    use ethrex_common::types::{
+        BYTES_PER_BLOB, BlockBody, FrameSignature, FrameTransaction, LegacyTransaction, Transaction,
+    };
 
     fn batch_with_blob() -> Batch {
         Batch {
@@ -291,6 +299,35 @@ mod tests {
             },
             ..Default::default()
         }
+    }
+
+    /// The transactions of a block are measured before they are decoded, so also before its
+    /// signature is checked.
+    #[test]
+    fn a_block_that_takes_too_much_memory_is_refused() {
+        let message = |signatures| {
+            let transaction = Transaction::FrameTransaction(FrameTransaction {
+                signatures: vec![FrameSignature::default(); signatures],
+                ..Default::default()
+            });
+            let body = BlockBody {
+                transactions: vec![transaction],
+                ..Default::default()
+            };
+            let mut encoded = vec![];
+            NewBlock {
+                block: Arc::new(Block::new(BlockHeader::default(), body)),
+                signature: Signature::default(),
+                fee_config: FeeConfig::default(),
+            }
+            .encode(&mut encoded)
+            .unwrap();
+            encoded
+        };
+        let accepted = NewBlock::decode(&message(1_000)).unwrap();
+        assert_eq!(accepted.block.body.transactions.len(), 1);
+        let error = NewBlock::decode(&message(2_000_000)).unwrap_err();
+        assert!(error.to_string().contains("over the maximum"), "{error}");
     }
 
     /// Otherwise a relay could fill the queue of its peers with batches it made larger.

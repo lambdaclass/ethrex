@@ -125,6 +125,59 @@ impl<'a> Decoder<'a> {
     }
 }
 
+/// Counts the items of `list` without decoding them. A list of more than `max_items` is an error.
+pub fn count_bounded_rlp_items(
+    list: &[u8],
+    field_name: &str,
+    max_items: usize,
+) -> Result<usize, RLPDecodeError> {
+    let mut items = Decoder::new(list)?;
+    let mut count = 0usize;
+    while !items.is_done() {
+        if count >= max_items {
+            return Err(RLPDecodeError::Custom(format!(
+                "field '{field_name}' exceeded maximum {max_items} elements"
+            )));
+        }
+        (_, items) = items.get_encoded_item_ref()?;
+        count = count.saturating_add(1);
+    }
+    items.finish()?;
+    Ok(count)
+}
+
+/// Decodes `list`, of at most `max_items` items. They are counted before any is decoded, so a
+/// longer list is refused without allocating for its items, and a list that is accepted has no
+/// room for more than it holds, where decoding it as a `Vec` may leave room for twice as many.
+pub fn decode_bounded_items<T: RLPDecode>(
+    list: &[u8],
+    field_name: &str,
+    max_items: usize,
+) -> Result<Vec<T>, RLPDecodeError> {
+    let count = count_bounded_rlp_items(list, field_name, max_items)?;
+    let mut out = Vec::new();
+    out.reserve_exact(count);
+    let mut items = Decoder::new(list)?;
+    while !items.is_done() {
+        let (item, rest) = items.decode_field::<T>(field_name)?;
+        out.push(item);
+        items = rest;
+    }
+    items.finish()?;
+    Ok(out)
+}
+
+/// Decodes the next field as a list with [`decode_bounded_items`].
+pub fn decode_bounded_list<'a, T: RLPDecode>(
+    decoder: Decoder<'a>,
+    field_name: &str,
+    max_items: usize,
+) -> Result<(Vec<T>, Decoder<'a>), RLPDecodeError> {
+    let (list, rest) = decoder.get_encoded_item_ref()?;
+    let items = decode_bounded_items(list, field_name, max_items)?;
+    Ok((items, rest))
+}
+
 fn field_decode_error<T>(field_name: &str, err: RLPDecodeError) -> RLPDecodeError {
     let typ = core::any::type_name::<T>();
     let err_msg = format!("Error decoding field '{field_name}' of type {typ}: {err}");
