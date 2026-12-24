@@ -2,7 +2,7 @@
 
 use crate::{RpcApiContext, RpcErr, RpcHandler};
 use ethrex_common::{Address, U256};
-use ethrex_quote_engine::{Kind, Pool, Snapshot};
+use ethrex_quote_engine::{Kind, Pool, Snapshot, State};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json, value::RawValue};
 use std::sync::Arc;
@@ -33,6 +33,7 @@ fn describe(pool: &Pool) -> Value {
         Kind::V2 => ("uniswap_v2", 3_000),
         Kind::V3 { fee, .. } => ("uniswap_v3", fee),
         Kind::V4 { fee, .. } => ("uniswap_v4", fee),
+        Kind::Curve { .. } => ("curve_stableswap", 0),
     };
     let mut described = json!({
         "address": pool.address,
@@ -49,6 +50,16 @@ fn describe(pool: &Pool) -> Value {
         described["id"] = json!(id);
         described["tickSpacing"] = json!(spacing);
         described["hooks"] = json!(hooks);
+    }
+    if let (Kind::Curve { tokens }, State::Stable(stable)) = (pool.kind, &pool.state) {
+        let state = stable.state();
+        // In units of 1e-10. Some pools charge more as they leave balance, up to this many times.
+        described["feePpm"] = json!(state.fee as f64 / 1e4);
+        if state.offpeg > 0 {
+            described["maxFeeMultiplier"] = json!(state.offpeg as f64 / 1e10);
+        }
+        // What `exchange` takes for token0 and token1.
+        described["tokenIndexes"] = json!(tokens);
     }
     described
 }

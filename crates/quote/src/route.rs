@@ -15,10 +15,13 @@
 //! The search uses floating point. The amounts it returns are then quoted exactly, so rounding
 //! can cost a sliver of the optimum but never gives a wrong output.
 
-use crate::{V2Pool, V3Pool};
+use crate::{StablePool, V2Pool, V3Pool};
 
 /// Largest value left over in a token, relative to the trade. The loss grows with its square.
 const TOLERANCE: f64 = 1e-12;
+/// Leftovers this small are as good as none if they no longer shrink: rounding in pools much
+/// larger than the trade.
+const NOISE: f64 = 1e-9;
 /// Relative price change below which rounding decides the result. A trade tiny next to its pools
 /// ends here.
 const FINEST: f64 = 1e-14;
@@ -34,6 +37,13 @@ const MAX_ROUNDS: usize = 100;
 pub enum AnyPool<'a> {
     V2(&'a V2Pool),
     V3(&'a V3Pool),
+    /// Two tokens of a pool, by position. Edges that share a pool must share the reference, so
+    /// that a route swaps in it only once: the first swap moves the price of every pair.
+    Stable {
+        pool: &'a StablePool,
+        token0: usize,
+        token1: usize,
+    },
 }
 
 /// What a pool trades to reach a rate. `slope` is how fast `input` grows as the log of the rate
@@ -50,6 +60,14 @@ impl AnyPool<'_> {
         match self {
             Self::V2(p) => p.quote(amount_in, zero_for_one),
             Self::V3(p) => p.quote(amount_in, zero_for_one),
+            Self::Stable {
+                pool,
+                token0,
+                token1,
+            } => {
+                let (from, to) = turned(*token0, *token1, zero_for_one);
+                pool.quote(amount_in, from, to)
+            }
         }
     }
 
@@ -58,6 +76,14 @@ impl AnyPool<'_> {
         match self {
             Self::V2(p) => p.rate(zero_for_one),
             Self::V3(p) => p.rate(zero_for_one),
+            Self::Stable {
+                pool,
+                token0,
+                token1,
+            } => {
+                let (from, to) = turned(*token0, *token1, zero_for_one);
+                pool.rate(from, to)
+            }
         }
     }
 
@@ -65,7 +91,27 @@ impl AnyPool<'_> {
         match self {
             Self::V2(p) => p.trade_to(rate, zero_for_one),
             Self::V3(p) => p.trade_to(rate, zero_for_one),
+            Self::Stable {
+                pool,
+                token0,
+                token1,
+            } => {
+                let (from, to) = turned(*token0, *token1, zero_for_one);
+                pool.trade_to(rate, from, to)
+            }
         }
+    }
+}
+
+fn turned<T>(a: T, b: T, zero_for_one: bool) -> (T, T) {
+    if zero_for_one { (a, b) } else { (b, a) }
+}
+
+/// Whether two edges are the same pool, seen through other tokens.
+fn shared(a: &AnyPool, b: &AnyPool) -> bool {
+    match (a, b) {
+        (AnyPool::Stable { pool: a, .. }, AnyPool::Stable { pool: b, .. }) => std::ptr::eq(*a, *b),
+        _ => false,
     }
 }
 
@@ -202,7 +248,9 @@ fn best_path(
                 };
                 // A pool can only be quoted once: the first swap moves it.
                 if next[to].is_none_or(|(o, _)| out > o)
-                    && !way(&most, from).iter().any(|leg| leg.pool == pool)
+                    && !way(&most, from)
+                        .iter()
+                        .any(|leg| leg.pool == pool || shared(&edges[leg.pool].pool, &edge.pool))
                 {
                     let leg = Leg {
                         pool,
@@ -231,11 +279,7 @@ fn best_path(
 
 /// The token sold and the token bought.
 fn ends(edge: &Edge, zero_for_one: bool) -> (usize, usize) {
-    if zero_for_one {
-        (edge.token0, edge.token1)
-    } else {
-        (edge.token1, edge.token0)
-    }
+    turned(edge.token0, edge.token1, zero_for_one)
 }
 
 /// A pool with what the search asks about it over and over.
@@ -291,24 +335,31 @@ impl<'a> Search<'a> {
             .collect();
         let tokens = edges.iter().map(|e| e.token0.max(e.token1) + 1);
         let tokens = tokens.max().unwrap_or(0).max(token_in.max(token_out) + 1);
-        // Start from what the first unit of each token would fetch on its best path.
+        // Start from the price in the deepest pool that links each token to one with a price.
+        // Going by the best rate instead would trust nearly empty pools, whose rates can be
+        // absurd.
         let mut price = vec![0.0; tokens];
         price[token_out] = 1.0;
-        for _ in 1..tokens {
-            let mut changed = false;
-            for side in &sides {
-                for (from, to) in [(0, 1), (1, 0)] {
-                    let through = side.rate[from] * price[side.tokens[to]];
-                    let from = side.tokens[from];
-                    if from != token_out && through > price[from] {
-                        price[from] = through;
-                        changed = true;
-                    }
-                }
-            }
-            if !changed {
+        loop {
+            let links = sides.iter().flat_map(|side| [(side, 0, 1), (side, 1, 0)]);
+            let deepest = links
+                .filter(|(side, from, to)| {
+                    let known = |i: &usize| price[side.tokens[*i]] > 0.0;
+                    !known(from) && known(to) && side.rate[*from] > 0.0
+                })
+                .map(|(side, from, to)| {
+                    let depth = price[side.tokens[to]] * side.slope[to];
+                    (
+                        depth,
+                        side.tokens[from],
+                        side.rate[from] * price[side.tokens[to]],
+                    )
+                })
+                .max_by(|a, b| a.0.total_cmp(&b.0));
+            let Some((_, token, value)) = deepest else {
                 break;
-            }
+            };
+            price[token] = value;
         }
         if token_in == token_out || (price[token_in] == 0.0 && amount_in > 0) {
             return None;
@@ -333,6 +384,11 @@ impl<'a> Search<'a> {
     fn run(&mut self) -> Option<(Route, Vec<(usize, f64)>)> {
         loop {
             let plans = self.solve()?;
+            let extra = self.doubled(&plans);
+            if !extra.is_empty() {
+                self.open.retain(|p| !extra.contains(p));
+                continue;
+            }
             if let Some((route, used)) = self.settle(&plans) {
                 let surplus = plans
                     .iter()
@@ -348,6 +404,19 @@ impl<'a> Search<'a> {
                 .pool;
             self.open.retain(|p| *p != least);
         }
+    }
+
+    /// Edges to do without, so that no pool is swapped in twice: all but the most useful one of
+    /// each pool.
+    fn doubled(&self, plans: &[Plan]) -> Vec<usize> {
+        let beaten = |p: &&Plan| {
+            plans.iter().any(|q| {
+                let same = || shared(&self.sides[p.pool].pool, &self.sides[q.pool].pool);
+                let rank = |p: &Plan| (self.surplus(p), p.pool);
+                p.pool != q.pool && same() && rank(q) > rank(p)
+            })
+        };
+        plans.iter().filter(beaten).map(|p| p.pool).collect()
     }
 
     fn surplus(&self, p: &Plan) -> f64 {
@@ -389,6 +458,7 @@ impl<'a> Search<'a> {
         let mut price = std::mem::take(&mut self.price);
         self.trades(&price, &mut plans, &mut left);
         let mut solved = false;
+        let (mut least, mut stuck) = (f64::INFINITY, 0);
         for _ in 0..MAX_ROUNDS {
             #[cfg(test)]
             ROUNDS.with(|r| r.set(r.get() + 1));
@@ -397,7 +467,9 @@ impl<'a> Search<'a> {
             let worst = (0..n)
                 .filter(|t| *t != self.token_out)
                 .fold(0.0, |m: f64, t| m.max(price[t] * left[t].abs()));
-            if worst <= scale * TOLERANCE {
+            stuck = if worst < 0.5 * least { 0 } else { stuck + 1 };
+            least = worst.min(least);
+            if worst <= scale * TOLERANCE || (stuck > 2 && worst <= scale * NOISE) {
                 solved = true;
                 break;
             }
@@ -414,7 +486,7 @@ impl<'a> Search<'a> {
                 link(p.from, p.to, price[p.from] * p.trade.slope);
             }
             // Pools about to trade count too, or the search would stop short of them. At first
-            // these are the best paths. The other idle pools count enough to keep a step from
+            // these link every token to the output. The other idle pools count enough to keep a step from
             // running far past them, which matters for tokens that no trade links to the rest.
             // That fades as the search closes in.
             for pool in self.open.iter().copied() {
@@ -848,5 +920,105 @@ mod tests {
         }
         println!("same as the best subset {same}/300, worst loss {worst:.2e}");
         assert!(worst < 1e-3 && same > 250);
+    }
+
+    /// A pool of three tokens beside pools of two. The route may use it once, its amounts must
+    /// hold when replayed, and it must pay at least as much as any single pool.
+    #[test]
+    fn routes_through_a_pool_of_three_tokens() {
+        let stable = crate::StablePool::new(crate::stable::StableState {
+            balances: vec![30_000_000 * E18, 25_000_000 * E18, 110_000_000 * E18],
+            rates: vec![ruint::aliases::U256::from(E18); 3],
+            amp: 4_000,
+            fee: 1_500_000,
+            offpeg: 0,
+            admin_fee: 5_000_000_000,
+            legacy: true,
+        })
+        .unwrap();
+        let v2 = [
+            pool(3_000 * E18, 9_000_000 * E18),
+            pool(2_000 * E18, 6_010_000 * E18),
+            pool(1_000 * E18, 2_990_000 * E18),
+        ];
+        // Tokens: 0 to 2 in the stable pool, 3 is ether.
+        let mut edges = graph(&v2, &[(3, 0), (3, 1), (3, 2)]);
+        for (token0, token1) in [(0, 1), (0, 2), (1, 2)] {
+            let pool = AnyPool::Stable {
+                pool: &stable,
+                token0,
+                token1,
+            };
+            edges.push(Edge {
+                pool,
+                token0,
+                token1,
+            });
+        }
+        let mut through = 0;
+        for amount in [E18 / 100, E18, 50 * E18, 700 * E18, 5_000 * E18] {
+            for (from, to) in [(3, 0), (3, 1), (3, 2), (0, 3), (1, 2), (2, 0)] {
+                for cost in [0, E18 / 1000] {
+                    let found = route(&edges, from, to, amount, cost).unwrap();
+                    let inside: Vec<_> = found.legs.iter().filter(|l| l.pool >= 3).collect();
+                    assert!(inside.len() <= 1, "{:?}", found.legs);
+                    through += inside.len();
+                    let mut held = [0i128; 4];
+                    held[from] = amount as i128;
+                    for leg in &found.legs {
+                        let edge = &edges[leg.pool];
+                        let out = edge.pool.quote(leg.amount_in, leg.zero_for_one);
+                        assert_eq!(out, Some(leg.amount_out));
+                        let (a, b) = ends(edge, leg.zero_for_one);
+                        held[a] -= leg.amount_in as i128;
+                        held[b] += leg.amount_out as i128;
+                        assert!(leg.borrowed || held[a] >= 0);
+                    }
+                    assert_eq!(held[to], found.amount_out as i128);
+                    let single = edges
+                        .iter()
+                        .filter_map(|e| match (e.token0, e.token1) {
+                            ends if ends == (from, to) => e.pool.quote(amount, true),
+                            ends if ends == (to, from) => e.pool.quote(amount, false),
+                            _ => None,
+                        })
+                        .max();
+                    let net = found.amount_out as i128 - (cost * found.legs.len() as u128) as i128;
+                    assert!(net >= single.unwrap_or(0) as i128 - cost as i128 - 1000);
+                }
+            }
+        }
+        assert!(through > 30, "the stable pool was hardly used: {through}");
+    }
+
+    /// Nearly empty pools with absurd prices, in a loop. Prices that follow the best rate
+    /// around it grow without end.
+    #[test]
+    fn starts_from_deep_pools_not_from_absurd_ones() {
+        let deep = 1_000_000 * E18;
+        let pools = [
+            pool(deep, deep),
+            pool(deep, 2 * deep),
+            pool(deep / 2, deep),
+            pool(1_000, E18),
+            pool(1_000, E18),
+            pool(1_000, E18),
+            pool(E18, 1_000),
+        ];
+        let ends = [(0, 1), (1, 2), (0, 2), (0, 1), (1, 2), (2, 0), (2, 3)];
+        let edges = graph(&pools, &ends);
+        for (from, to) in [(0, 2), (2, 0), (1, 0), (1, 2)] {
+            let amount = 10_000 * E18;
+            let mut search = Search::new(&edges, from, to, amount).unwrap();
+            ROUNDS.with(|r| r.set(0));
+            let (found, _) = search.run().unwrap();
+            let rounds = ROUNDS.with(|r| r.get());
+            assert!(rounds < 40, "{from}->{to}: {rounds} rounds");
+            let bound = search.bound();
+            assert!(
+                found.amount_out as f64 >= bound * (1.0 - 1e-9),
+                "{from}->{to}"
+            );
+        }
     }
 }

@@ -4,9 +4,11 @@
 
 pub mod math;
 pub mod route;
+pub mod stable;
 pub mod v2;
 pub mod v3;
 
 pub use route::{AnyPool, Edge, Leg, Route, route};
+pub use stable::StablePool;
 pub use v2::V2Pool;
 pub use v3::V3Pool;

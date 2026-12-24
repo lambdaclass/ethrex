@@ -10,7 +10,11 @@
 //! V2 and V3 pools are found in their factories. V4 has none, and a pool's id is a hash of its
 //! settings. So the engine tries the usual settings, and then learns ids from the events of
 //! recent and new blocks. The V4 position manager remembers the settings behind an id.
+//!
+//! Curve pools come from the list its factory keeps for each token pair, which is read again
+//! now and then, and from a short list of older pools.
 
+mod curve;
 mod load;
 mod v4;
 
@@ -19,7 +23,7 @@ use ethrex_common::{
     Address, Bloom, BloomInput, H256,
     types::{BlockHeader, Log},
 };
-use ethrex_quote::{AnyPool, Edge, Route, V2Pool, V3Pool, route};
+use ethrex_quote::{AnyPool, Edge, Route, StablePool, V2Pool, V3Pool, route};
 use ethrex_storage::{StateView, Store, error::StoreError};
 use std::{
     collections::{BTreeMap, HashSet},
@@ -32,6 +36,8 @@ use tracing::{debug, warn};
 const MAX_CATCH_UP: usize = 32;
 /// Blocks searched for V4 pools at the start. Pools that trade less often turn up when they do.
 const FIRST_SEARCH: usize = 300;
+/// Blocks between looks at Curve's factory for new pools: about an hour.
+const CURVE_SEARCH: u64 = 300;
 
 /// `keccak("Mint(address,address,int24,int24,uint128,uint256,uint256)")`
 const MINT: H256 = H256(hex(
@@ -93,6 +99,11 @@ pub enum Kind {
         spacing: i32,
         hooks: Address,
     },
+    /// A Curve pool of tokens of about equal value, seen through two of its tokens. `tokens`
+    /// says which, as its `exchange` counts them.
+    Curve {
+        tokens: [usize; 2],
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -100,6 +111,8 @@ pub enum State {
     V2(V2Pool),
     /// V3 or V4: without hooks they swap the same way.
     V3(V3Pool),
+    /// Shared by every pair of the pool.
+    Stable(Arc<StablePool>),
 }
 
 #[derive(Clone, Debug)]
@@ -135,6 +148,18 @@ impl Pool {
         match &self.state {
             State::V2(pool) => pool.quote(amount_in, zero_for_one),
             State::V3(pool) => pool.quote(amount_in, zero_for_one),
+            State::Stable(pool) => {
+                let (from, to) = self.turned(zero_for_one)?;
+                pool.quote(amount_in, from, to)
+            }
+        }
+    }
+
+    /// Which tokens of a Curve pool a swap sells and buys.
+    fn turned(&self, zero_for_one: bool) -> Option<(usize, usize)> {
+        match self.kind {
+            Kind::Curve { tokens: [a, b] } => Some(if zero_for_one { (a, b) } else { (b, a) }),
+            _ => None,
         }
     }
 
@@ -148,6 +173,11 @@ impl Pool {
             State::V3(pool) => {
                 let (out, pool) = pool.swap(amount_in, zero_for_one)?;
                 (out, State::V3(pool))
+            }
+            State::Stable(pool) => {
+                let (from, to) = self.turned(zero_for_one)?;
+                let (out, pool) = pool.swap(amount_in, from, to)?;
+                (out, State::Stable(Arc::new(pool)))
             }
         };
         Some((
@@ -212,15 +242,26 @@ impl Snapshot {
         let edges: Vec<Edge> = self
             .pools
             .iter()
-            .map(|pool| Edge {
-                pool: match &pool.state {
+            .map(|pool| {
+                let any = match &pool.state {
                     State::V2(pool) => AnyPool::V2(pool),
                     State::V3(pool) => AnyPool::V3(pool),
-                },
-                token0: number(pool.token0),
-                token1: number(pool.token1),
+                    State::Stable(stable) => {
+                        let (token0, token1) = pool.turned(true)?;
+                        AnyPool::Stable {
+                            pool: stable,
+                            token0,
+                            token1,
+                        }
+                    }
+                };
+                Some(Edge {
+                    pool: any,
+                    token0: number(pool.token0),
+                    token1: number(pool.token1),
+                })
             })
-            .collect();
+            .collect::<Option<_>>()?;
         if token_in == token_out {
             return None;
         }
@@ -235,7 +276,7 @@ pub struct Update {
     pub moved: usize,
     /// Pools loaded from scratch.
     pub loaded: usize,
-    /// V4 pools seen for the first time.
+    /// V4 and Curve pools seen for the first time.
     pub found: usize,
 }
 
@@ -243,12 +284,18 @@ pub struct QuoteEngine {
     store: Store,
     pairs: Vec<(Address, Address)>,
     current: ArcSwapOption<Snapshot>,
-    /// V4 pools seen so far. Held while updating, so two updates cannot publish out of order.
-    known: Mutex<v4::Known>,
+    /// Pools found so far. Held while updating, so two updates cannot publish out of order.
+    known: Mutex<Known>,
+}
+
+#[derive(Default)]
+struct Known {
+    v4: v4::Known,
+    curve: curve::Known,
 }
 
 impl QuoteEngine {
-    /// An engine for the Uniswap V2, V3 and V4 pools of each token pair. It has no snapshot until the first successful [`Self::update`].
+    /// An engine for the Uniswap V2, V3 and V4 and Curve pools of each token pair. It has no snapshot until the first successful [`Self::update`].
     pub fn new(store: Store, pairs: &[(Address, Address)]) -> Self {
         let mut pairs: Vec<_> = pairs
             .iter()
@@ -311,6 +358,8 @@ impl QuoteEngine {
                 continue;
             }
             pool.state = match &pool.state {
+                // Below, once for all pairs of a pool.
+                State::Stable(_) => continue,
                 State::V3(v3) => {
                     let place = load::Place::new(pool.address, pool.kind);
                     let now = load::price(&view, &place)?;
@@ -332,6 +381,25 @@ impl QuoteEngine {
                     State::V2(load::v2(&view, pool.address)?)
                 }
             };
+        }
+        for source in &mut known.curve.sources {
+            let named = |block: &Block| names(&block.bloom, source.address.as_bytes());
+            if !source.restless() && !blocks.iter().any(named) {
+                continue;
+            }
+            let Some(stable) = source.load(&view, head.timestamp)?.map(Arc::new) else {
+                pools.retain(|pool| pool.address != source.address);
+                continue;
+            };
+            done.moved += 1;
+            let mut followed = false;
+            for pool in pools.iter_mut().filter(|p| p.address == source.address) {
+                pool.state = State::Stable(Arc::clone(&stable));
+                followed = true;
+            }
+            if !followed {
+                pools.extend(source.pools(&self.pairs, &stable));
+            }
         }
         let snapshot = Arc::new(Snapshot {
             number: head.number,
@@ -408,23 +476,38 @@ impl QuoteEngine {
         Ok(blocks)
     }
 
-    /// Looks in `blocks` for V4 pools not seen before, and adds those of our pairs to the
-    /// snapshot. Returns how many.
+    /// Looks in `blocks` for V4 pools not seen before, and now and then in Curve's factory. Adds
+    /// those of our pairs to the snapshot. Returns how many.
     fn discover(
         &self,
         snapshot: &Snapshot,
         blocks: &[Block],
-        known: &mut v4::Known,
+        known: &mut Known,
     ) -> Result<usize, QuoteError> {
         let mut found = Vec::new();
         let mut view = None;
+        let since = |searched: u64| snapshot.number.abs_diff(searched);
+        if known
+            .curve
+            .searched
+            .is_none_or(|n| since(n) >= CURVE_SEARCH)
+        {
+            let header = self.store.get_block_header_by_hash(snapshot.hash)?;
+            let header = header.ok_or(QuoteError::StateUnavailable(snapshot.number))?;
+            let view = view.insert(view_at(&self.store, &header)?);
+            let time = header.timestamp;
+            found = known
+                .curve
+                .search(view, time, &self.pairs, &snapshot.pools)?;
+            known.curve.searched = Some(snapshot.number);
+        }
         for block in blocks {
             if !names(&block.bloom, V4_MANAGER.as_bytes()) {
                 continue;
             }
             let receipts = self.store.get_receipts_for_block_sync(&block.hash)?;
             for log in receipts.iter().flat_map(|receipt| &receipt.logs) {
-                let Some(id) = known.new_id(log) else {
+                let Some(id) = known.v4.new_id(log) else {
                     continue;
                 };
                 let view = match &view {
@@ -442,7 +525,7 @@ impl QuoteEngine {
                 if let Some(key) = key.filter(|key| key.wanted(&self.pairs) && key.id() == id)
                     && let Some(pool) = key.load(view)?
                 {
-                    known.pools.insert(id, key);
+                    known.v4.pools.insert(id, key);
                     found.push(pool);
                 }
             }
@@ -513,7 +596,7 @@ fn load_all(
     store: &Store,
     pairs: &[(Address, Address)],
     head: &BlockHeader,
-    known: &mut v4::Known,
+    known: &mut Known,
 ) -> Result<Snapshot, QuoteError> {
     let view = view_at(store, head)?;
     let mut pools = Vec::new();
@@ -553,12 +636,17 @@ fn load_all(
     }
     let usual = pairs.iter().flat_map(v4::Key::usual);
     let mut keys: BTreeMap<H256, v4::Key> = usual.map(|key| (key.id(), key)).collect();
-    keys.extend(known.pools.iter().map(|(id, key)| (*id, *key)));
+    keys.extend(known.v4.pools.iter().map(|(id, key)| (*id, *key)));
     for (id, key) in keys {
         if let Some(pool) = key.load(&view)? {
             pools.push(pool);
-            known.seen.insert(id);
-            known.pools.insert(id, key);
+            known.v4.seen.insert(id);
+            known.v4.pools.insert(id, key);
+        }
+    }
+    for source in &mut known.curve.sources {
+        if let Some(pool) = source.load(&view, head.timestamp)? {
+            pools.extend(source.pools(pairs, &Arc::new(pool)));
         }
     }
     Ok(Snapshot {

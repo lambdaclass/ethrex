@@ -1,17 +1,18 @@
-//! Routes trades over real mainnet pools of five tokens, compares them with simpler choices and
+//! Routes trades over real mainnet pools of six tokens, compares them with simpler choices and
 //! times them. With a path as argument, writes every leg there as JSON, to be checked against
 //! the contracts.
 //!
 //! `cargo run --release -p ethrex-fork --example route_bench`
 
 use ethrex_quote::{
-    AnyPool, Edge, V2Pool, V3Pool, route,
+    AnyPool, Edge, StablePool, V2Pool, V3Pool, route,
+    stable::StableState,
     v3::{V3State, v4_fees},
 };
 use serde_json::{Value, json};
 use std::{hint::black_box, time::Instant};
 
-const DATA: &str = include_str!("../testdata/uniswap-market.json");
+const DATA: &str = include_str!("../testdata/market.json");
 
 fn number<T: std::str::FromStr>(v: &Value) -> T {
     let text = v.as_str().map_or_else(|| v.to_string(), str::to_owned);
@@ -21,14 +22,29 @@ fn number<T: std::str::FromStr>(v: &Value) -> T {
 enum Pool {
     V2(V2Pool),
     V3(V3Pool),
+    Stable(StablePool),
 }
 
-fn pool(p: &Value) -> Pool {
+/// `None` for a pool so uneven that its contract always reverts.
+fn pool(p: &Value) -> Option<Pool> {
     if let Some(r) = p.get("reserves") {
-        return Pool::V2(V2Pool {
+        return Some(Pool::V2(V2Pool {
             reserve0: number(&r[0]),
             reserve1: number(&r[1]),
-        });
+        }));
+    }
+    if p["stable"] == true {
+        let list = |name: &str| p[name].as_array().expect("list").clone();
+        let state = StableState {
+            balances: list("balances").iter().map(number).collect(),
+            rates: list("rates").iter().map(number).collect(),
+            amp: number(&p["amp"]),
+            fee: number(&p["fee"]),
+            offpeg: number(&p["offpeg"]),
+            admin_fee: number(&p["admin_fee"]),
+            legacy: p["legacy"] == true,
+        };
+        return StablePool::new(state).map(Pool::Stable);
     }
     let ticks = p["ticks"].as_array().expect("ticks");
     let state = V3State {
@@ -47,7 +63,41 @@ fn pool(p: &Value) -> Pool {
             .map(|t| (number(&t[0]), number(&t[1])))
             .collect(),
     };
-    Pool::V3(V3Pool::new(&state).expect("pool"))
+    Some(Pool::V3(V3Pool::new(&state).expect("pool")))
+}
+
+/// The pairs of tokens a pool trades.
+fn edges_of<'a>(pool: &'a Pool, p: &Value) -> Vec<Edge<'a>> {
+    let one = |any| {
+        vec![Edge {
+            pool: any,
+            token0: number(&p["token0"]),
+            token1: number(&p["token1"]),
+        }]
+    };
+    match pool {
+        Pool::V2(p) => one(AnyPool::V2(p)),
+        Pool::V3(p) => one(AnyPool::V3(p)),
+        Pool::Stable(stable) => {
+            let coins = p["coins"].as_array().expect("coins").iter().enumerate();
+            let ours: Vec<(usize, usize)> = coins
+                .filter_map(|(at, token)| Some((at, token.as_u64()? as usize)))
+                .collect();
+            let pairs = ours.iter().enumerate();
+            pairs
+                .flat_map(|(i, a)| ours[i + 1..].iter().map(move |b| (*a, *b)))
+                .map(|(a, b)| Edge {
+                    pool: AnyPool::Stable {
+                        pool: stable,
+                        token0: a.0,
+                        token1: b.0,
+                    },
+                    token0: a.1,
+                    token1: b.1,
+                })
+                .collect()
+        }
+    }
 }
 
 /// The most any single path of up to `hops` pools gives for the whole amount, after `cost` for
@@ -86,19 +136,28 @@ fn main() {
         .iter()
         .map(|t| t["name"].as_str().expect("name"))
         .collect();
-    let listed = data["pools"].as_array().expect("pools");
-    let pools: Vec<Pool> = listed.iter().map(pool).collect();
-    let edges: Vec<Edge> = pools
+    let (pools, listed): (Vec<Pool>, Vec<&Value>) = data["pools"]
+        .as_array()
+        .expect("pools")
         .iter()
-        .zip(listed)
-        .map(|(pool, p)| Edge {
-            pool: match pool {
-                Pool::V2(p) => AnyPool::V2(p),
-                Pool::V3(p) => AnyPool::V3(p),
-            },
-            token0: number(&p["token0"]),
-            token1: number(&p["token1"]),
+        .filter_map(|p| Some((pool(p)?, p)))
+        // The node leaves nearly empty Curve pools out too.
+        .filter(|(pool, _)| match pool {
+            Pool::Stable(stable) => f64::from(stable.size()) > 1e4 * 1e18,
+            _ => true,
         })
+        .unzip();
+    // Which pool each edge came from.
+    let (from_pool, edges): (Vec<usize>, Vec<Edge>) = pools
+        .iter()
+        .zip(&listed)
+        .enumerate()
+        .flat_map(|(i, (pool, p))| edges_of(pool, p).into_iter().map(move |e| (i, e)))
+        .unzip();
+    let uniswap: Vec<Edge> = edges
+        .iter()
+        .copied()
+        .filter(|e| !matches!(e.pool, AnyPool::Stable { .. }))
         .collect();
     let decimals = |t: usize| match names[t] {
         "USDC" | "USDT" => 6,
@@ -112,13 +171,13 @@ fn main() {
     };
     println!(
         "{} pools of {} tokens at block {}, 1 WETH = {eth_price:.2} USDC",
-        edges.len(),
+        pools.len(),
         names.len(),
         data["block"]
     );
     println!("gain over the best single pool and the best single path of up to 3 pools, in bps");
     println!(
-        "{:<18}{:>12} {:>10} {:>10} {:>5} {:>9}  after gas: {:>10} {:>5} {:>9}",
+        "{:<18}{:>12} {:>10} {:>10} {:>5} {:>9}  after gas: {:>10} {:>5} {:>9}  Curve adds",
         "trade", "amount", "vs pool", "vs path", "legs", "us", "vs path", "legs", "us"
     );
     let mut legs = Vec::new();
@@ -134,10 +193,18 @@ fn main() {
         ("DAI", "WETH", 3e6),
         ("USDT", "DAI", 1e6),
         ("WBTC", "DAI", 1e6),
+        ("USDC", "USDT", 1e4),
+        ("USDC", "USDT", 1e7),
+        ("USDT", "DAI", 1e7),
+        ("DAI", "USDC", 1e6),
+        ("WETH", "USDT", 3e6),
+        ("WETH", "DAI", 3e6),
+        ("USDC", "crvUSD", 1e6),
+        ("WETH", "crvUSD", 1e6),
     ] {
         let (a, b) = (find(from), find(to));
         let dollars_of = |t: usize| match names[t] {
-            "USDC" | "USDT" | "DAI" => 1.0,
+            "USDC" | "USDT" | "DAI" | "crvUSD" => 1.0,
             _ => {
                 let one = best_path(&edges, t, find("USDC"), 10u128.pow(decimals(t)), 1, 0);
                 one as f64 / 1e6
@@ -169,8 +236,12 @@ fn main() {
             net >= paid_path as f64 * (1.0 - 1e-9),
             "{from} {to} {dollars} after gas"
         );
+        // After gas, the same trade without Curve.
+        let without = route(&uniswap, a, b, amount, leg_cost).map_or(0.0, |r| {
+            r.amount_out as f64 - leg_cost as f64 * r.legs.len() as f64
+        });
         println!(
-            "{:<18}{:>12.4} {:>10.2} {:>10.2} {:>5} {:>9.1}             {:>10.2} {:>5} {:>9.1}",
+            "{:<18}{:>12.4} {:>10.2} {:>10.2} {:>5} {:>9.1}             {:>10.2} {:>5} {:>9.1} {:>11.2}",
             format!("{from}->{to}"),
             amount as f64 / 10f64.powi(decimals(a) as i32),
             bps(free.amount_out as f64, single),
@@ -180,10 +251,11 @@ fn main() {
             bps(net, paid_path),
             paid.legs.len(),
             paid_time,
+            (net / without - 1.0) * 1e4,
         );
         for leg in free.legs.iter().chain(&paid.legs) {
             legs.push(json!({
-                "pool": listed[leg.pool],
+                "pool": listed[from_pool[leg.pool]],
                 "zero_for_one": leg.zero_for_one,
                 "amount_in": leg.amount_in.to_string(),
                 "amount_out": leg.amount_out.to_string(),
@@ -193,12 +265,14 @@ fn main() {
     }
     if let Some(path) = std::env::args().nth(1) {
         // And every pool on its own, both ways, from tiny to nearly all it can take.
-        for (pool, p) in pools.iter().zip(listed) {
+        for (pool, p) in pools.iter().zip(&listed) {
             for zero_for_one in [true, false] {
                 let (most, any) = match pool {
                     Pool::V2(v2) if zero_for_one => (v2.reserve0, AnyPool::V2(v2)),
                     Pool::V2(v2) => (v2.reserve1, AnyPool::V2(v2)),
                     Pool::V3(v3) => (v3.max_in(zero_for_one), AnyPool::V3(v3)),
+                    // `stable_replay` covers these.
+                    Pool::Stable(_) => continue,
                 };
                 for i in 4..=12 {
                     let amount = ((most as f64).powf(f64::from(i) / 12.0) as u128).min(most);
