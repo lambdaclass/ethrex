@@ -4809,6 +4809,10 @@ fn note_commit_result<T>(overlay_budget_exhausted: &AtomicBool, result: &Result<
 #[cfg(test)]
 pub(crate) type CheckpointReservedHook = Arc<dyn Fn() + Send + Sync>;
 
+/// See [`EthrexDbHybridBackend::set_proof_snapshot_hook`].
+#[cfg(test)]
+type ProofSnapshotHook = Arc<dyn Fn() + Send + Sync>;
+
 #[cfg(any(test, feature = "testing"))]
 pub type SnapshotOpenHook = Arc<dyn Fn(ethrex_common::H256) + Send + Sync>;
 
@@ -4864,6 +4868,10 @@ pub struct EthrexDbHybridBackend<H: ChainHistoryStore = RocksDbChainHistory> {
     /// database, which holds it and the publication fence throughout.
     #[cfg(test)]
     checkpoint_reserved_hook: Mutex<Option<CheckpointReservedHook>>,
+    /// Runs between the snapshot of a one-shot proof and the proof itself, so tests can tell what
+    /// is still locked while a proof is built.
+    #[cfg(test)]
+    proof_snapshot_hook: Mutex<Option<ProofSnapshotHook>>,
     /// Runs with the state root each time a snapshot of a given state is about to open, so
     /// tests can seal that state away in between.
     #[cfg(any(test, feature = "testing"))]
@@ -5335,6 +5343,8 @@ impl EthrexDbHybridBackend<RocksDbChainHistory> {
             overlay_budget_exhausted: Arc::new(AtomicBool::new(false)),
             #[cfg(test)]
             checkpoint_reserved_hook: Mutex::new(None),
+            #[cfg(test)]
+            proof_snapshot_hook: Mutex::new(None),
             #[cfg(any(test, feature = "testing"))]
             snapshot_open_hook: Mutex::new(None),
             pending_prev_store: Mutex::new(None),
@@ -5890,6 +5900,8 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
             overlay_budget_exhausted: Arc::new(AtomicBool::new(false)),
             #[cfg(test)]
             checkpoint_reserved_hook: Mutex::new(None),
+            #[cfg(test)]
+            proof_snapshot_hook: Mutex::new(None),
             #[cfg(any(test, feature = "testing"))]
             snapshot_open_hook: Mutex::new(None),
             pending_prev_store: Mutex::new(None),
@@ -6094,6 +6106,27 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
             .checkpoint_reserved_hook
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = hook;
+    }
+
+    /// Runs `hook` each time a one-shot proof has its snapshot and is about to be built.
+    #[cfg(test)]
+    fn set_proof_snapshot_hook(&self, hook: Option<ProofSnapshotHook>) {
+        *self
+            .proof_snapshot_hook
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = hook;
+    }
+
+    #[cfg(test)]
+    fn run_proof_snapshot_hook(&self) {
+        let hook = self
+            .proof_snapshot_hook
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(hook) = hook {
+            hook();
+        }
     }
 
     /// Runs `hook` with the state root each time a snapshot of a given state is about to open.
@@ -9838,20 +9871,26 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
         account_hash: ethrex_common::H256,
         slot_hashes: &[ethrex_common::H256],
     ) -> Result<Option<crate::api::InlineMerkleV2Proof>, StoreError> {
-        let _fence = self.pub_fence.acquire_shared()?;
-        let store = self.state_store();
-        let db = store.database();
-        if !db.is_format_v2() {
-            return Ok(None);
-        }
-        if state_root == *ethrex_common::constants::EMPTY_TRIE_HASH {
-            return Ok(Some(empty_state_proof(slot_hashes)));
-        }
-        let snap = match self.begin_state_snapshot(db, At::StateRoot(H256(state_root.0))) {
-            Ok(snap) => snap,
-            Err(ethrexdb::DbError::StateUnavailable) => return Ok(None),
-            Err(err) => return Err(map_db_err(err)),
+        // The fence is held only while the snapshot is taken, as for a proof reader: the snapshot
+        // keeps its state afterwards, so building the proof never delays an exclusive publication.
+        let snap = {
+            let _fence = self.pub_fence.acquire_shared()?;
+            let store = self.state_store();
+            let db = store.database();
+            if !db.is_format_v2() {
+                return Ok(None);
+            }
+            if state_root == *ethrex_common::constants::EMPTY_TRIE_HASH {
+                return Ok(Some(empty_state_proof(slot_hashes)));
+            }
+            match self.begin_state_snapshot(db, At::StateRoot(H256(state_root.0))) {
+                Ok(snap) => snap,
+                Err(ethrexdb::DbError::StateUnavailable) => return Ok(None),
+                Err(err) => return Err(map_db_err(err)),
+            }
         };
+        #[cfg(test)]
+        self.run_proof_snapshot_hook();
         let proof = snap
             .get_proof_v6(
                 AccountHash(H256(account_hash.0)),
@@ -12130,6 +12169,54 @@ mod tests {
                     .expect("the empty state is always held")
             )
         );
+    }
+
+    /// A one-shot proof SHALL hold the publication fence only while it takes its snapshot: an
+    /// exclusive publication SHALL get the fence while the proof is being built, and the proof
+    /// SHALL still be the one of the state it was asked for.
+    #[test]
+    fn a_one_shot_proof_lets_exclusive_publications_through_while_it_is_built() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let backend =
+            EthrexDbHybridBackend::open(dir.path(), 32 * 1024 * 1024).expect("open hybrid");
+        let (accts, slot_opener, samples) = sample_bulk_accounts();
+        let root = backend
+            .bulk_load_inline_merkle_v2(
+                50,
+                ethrex_common::H256::from([0x10; 32]),
+                None,
+                true,
+                Box::new(accts.iter().cloned().map(Ok)),
+                &slot_opener,
+            )
+            .expect("bulk load");
+        let account = samples[0].1;
+        let slots = [ethrex_common::H256::from(hash_slot(&samples[0].2.0).0.0)];
+        let prove = || {
+            backend
+                .get_inline_merkle_v2_hashed_proof(root, account, &slots)
+                .expect("proof")
+                .expect("state held")
+        };
+        let expected = proof_parts(prove());
+
+        let published = Arc::new(Mutex::new(Vec::new()));
+        backend.set_proof_snapshot_hook(Some(Arc::new({
+            let published = Arc::clone(&published);
+            let fence = Arc::clone(&backend.pub_fence);
+            move || {
+                let (acquired_tx, acquired_rx) = std::sync::mpsc::channel();
+                let fence = Arc::clone(&fence);
+                std::thread::spawn(move || {
+                    let _ = acquired_tx.send(fence.acquire_exclusive().is_ok());
+                });
+                let acquired = acquired_rx.recv_timeout(std::time::Duration::from_secs(5));
+                published.lock().unwrap().push(acquired == Ok(true));
+            }
+        })));
+        assert_eq!(proof_parts(prove()), expected);
+        backend.set_proof_snapshot_hook(None);
+        assert_eq!(*published.lock().unwrap(), [true]);
     }
 
     #[test]

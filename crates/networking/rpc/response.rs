@@ -29,6 +29,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use bytes::Bytes;
+use ethrex_common::{U256, serde_utils};
 use hyper::body::{Body, Frame, SizeHint};
 use serde::Serialize;
 use serde_json::Value;
@@ -416,6 +417,48 @@ impl<T: std::fmt::LowerHex> Serialize for HexQuantity<T> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.collect_str(&format_args!("{:#x}", self.0))
     }
+}
+
+/// Appends `bytes` to `out` as a `0x`-prefixed lowercase hex JSON string.
+pub(crate) fn write_hex_json(out: &mut Vec<u8>, bytes: &[u8]) {
+    out.push(b'"');
+    serde_utils::push_hex_prefixed(out, bytes);
+    out.push(b'"');
+}
+
+/// Appends `value` to `out` as [`HexQuantity`] serializes it: a `0x`-prefixed hex JSON string
+/// without leading zeros, `"0x0"` for zero.
+pub(crate) fn write_quantity_json(out: &mut Vec<u8>, value: U256) {
+    let mut text = [0u8; 66];
+    serde_utils::write_hex_prefixed(&mut text, &value.to_big_endian());
+    let digits = &text[2..];
+    let zeros = digits.iter().take_while(|&&digit| digit == b'0').count();
+    out.extend_from_slice(b"\"0x");
+    // Zero keeps its last digit.
+    out.extend_from_slice(&digits[zeros.min(digits.len() - 1)..]);
+    out.push(b'"');
+}
+
+/// Appends `text` to `out` as a JSON string, as `serde_json` writes it.
+pub(crate) fn write_str_json(out: &mut Vec<u8>, text: &str) -> serde_json::Result<()> {
+    serde_json::to_writer(out, text)
+}
+
+/// Appends `items` to `out` as a JSON array, each written by `write`.
+pub(crate) fn write_json_array<T>(
+    out: &mut Vec<u8>,
+    items: &[T],
+    mut write: impl FnMut(&mut Vec<u8>, &T) -> serde_json::Result<()>,
+) -> serde_json::Result<()> {
+    out.push(b'[');
+    for (index, item) in items.iter().enumerate() {
+        if index > 0 {
+            out.push(b',');
+        }
+        write(out, item)?;
+    }
+    out.push(b']');
+    Ok(())
 }
 
 #[cfg(test)]

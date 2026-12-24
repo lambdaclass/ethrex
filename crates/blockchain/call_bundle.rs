@@ -19,6 +19,7 @@ use ethrex_storage::StateView;
 use ethrex_vm::{
     Evm, SimTxConfig, SimulationTxError, TxResult, TxValidationError, VMError,
     backends::errors::ExceptionalHalt,
+    system_contracts::{BEACON_ROOTS_ADDRESS, HISTORY_STORAGE_ADDRESS},
 };
 use thiserror::Error;
 
@@ -151,6 +152,15 @@ pub enum CallBundleError {
     Internal(String),
 }
 
+/// The first block number `BLOCKHASH` answers zero for. The bundle block sits right after the
+/// state block whatever its `number` says, so block hashes resolve up to and including the state
+/// block and are zero past it, as they are for `eth_call` and `eth_simulateV1`. A bare
+/// `StoreVmDatabase` would instead fail the request on a canonical block number that is not
+/// mined yet.
+fn bundle_base_number(parent: &BlockHeader) -> u64 {
+    parent.number.saturating_add(1)
+}
+
 fn internal(err: impl std::fmt::Display) -> CallBundleError {
     CallBundleError::Internal(err.to_string())
 }
@@ -221,6 +231,19 @@ fn failure_reason(error: &VMError) -> String {
     reason.to_string()
 }
 
+/// Whether the pre-execution system calls of a bundle may apply what the canonical EIP-4788 and
+/// EIP-2935 contracts do without interpreting them (see [`Evm::enable_native_system_contracts`]):
+/// on L1, unless the State Override Set names either contract, in whatever way.
+fn allows_native_system_contracts(
+    blockchain_type: &BlockchainType,
+    overrides: &BTreeMap<Address, StateOverride>,
+) -> bool {
+    matches!(blockchain_type, BlockchainType::L1)
+        && ![BEACON_ROOTS_ADDRESS, HISTORY_STORAGE_ADDRESS]
+            .iter()
+            .any(|contract| overrides.contains_key(&contract.address))
+}
+
 impl Blockchain {
     /// Runs `txs` in order in `header` on top of `parent`'s state, committing nothing.
     /// [`Self::call_bundle_with_options`] with no overrides, replay or cancellation.
@@ -274,36 +297,17 @@ impl Blockchain {
                 .map_err(internal)?,
         };
         let overrides = options.state_overrides.unwrap_or_default();
-        // The bundle block sits right after the state block whatever `number` says, so
-        // BLOCKHASH resolves up to and including the state block and is zero past it,
-        // as it is for `eth_call` and `eth_simulateV1`. A bare `StoreVmDatabase` would
-        // instead fail the request on a canonical block number that is not mined yet.
-        let base_block_number = parent.number.saturating_add(1);
+        let native = allows_native_system_contracts(&self.options.r#type, &overrides);
         let evm = match options.replay {
-            None => {
-                let mut evm = self
-                    .new_overlaid_evm(store_db, overrides, base_block_number)
-                    .map_err(internal)?;
-                if matches!(self.options.r#type, BlockchainType::L1) {
-                    evm.apply_system_calls(header).map_err(internal)?;
-                }
-                evm
-            }
+            None => self.evm_before_bundle(store_db, overrides, parent, header, native)?,
             Some(replay) => {
                 replay.check_fits(parent)?;
-                let mut replay_evm = self.new_evm(store_db.clone()).map_err(internal)?;
                 // Gives up between the replayed transactions once the deadline passes.
-                if let Err(error) = replay_evm.rerun_block_with_cancel(
-                    &replay.block,
-                    Some(replay.transaction_count),
-                    cancel_check,
-                ) {
-                    return Err(if is_cancelled() {
-                        CallBundleError::Cancelled
-                    } else {
-                        internal(error)
-                    });
-                }
+                let mut replay_evm =
+                    match self.evm_after_replay(store_db.clone(), &replay, native, cancel_check) {
+                        Err(_) if is_cancelled() => return Err(CallBundleError::Cancelled),
+                        replayed => replayed?,
+                    };
                 if is_cancelled() {
                     return Err(CallBundleError::Cancelled);
                 }
@@ -311,11 +315,51 @@ impl Blockchain {
                     store_db,
                     replay_evm.get_state_transitions().map_err(internal)?,
                 );
-                self.new_overlaid_evm(replayed, overrides, base_block_number)
+                self.new_overlaid_evm(replayed, overrides, bundle_base_number(parent))
                     .map_err(internal)?
             }
         };
         self.execute_bundle(evm, parent, header, txs, cancel_check)
+    }
+
+    /// The EVM the bundle runs in, over `store_db` with `overrides` on top, once the bundle
+    /// block's own system calls ran on it. `native` lets them skip the interpreter.
+    fn evm_before_bundle(
+        &self,
+        store_db: StoreVmDatabase,
+        overrides: Arc<BTreeMap<Address, StateOverride>>,
+        parent: &BlockHeader,
+        header: &BlockHeader,
+        native: bool,
+    ) -> Result<Evm, CallBundleError> {
+        let mut evm = self
+            .new_overlaid_evm(store_db, overrides, bundle_base_number(parent))
+            .map_err(internal)?;
+        if native {
+            evm.enable_native_system_contracts();
+        }
+        if matches!(self.options.r#type, BlockchainType::L1) {
+            evm.apply_system_calls(header).map_err(internal)?;
+        }
+        Ok(evm)
+    }
+
+    /// An EVM over `store_db` that ran the system calls of the replayed block and the
+    /// transactions `replay` asks for. `native` lets the system calls skip the interpreter.
+    fn evm_after_replay(
+        &self,
+        store_db: StoreVmDatabase,
+        replay: &CallBundleReplay,
+        native: bool,
+        cancel_check: Option<&(dyn Fn() -> bool + Sync)>,
+    ) -> Result<Evm, CallBundleError> {
+        let mut evm = self.new_evm(store_db).map_err(internal)?;
+        if native {
+            evm.enable_native_system_contracts();
+        }
+        evm.rerun_block_with_cancel(&replay.block, Some(replay.transaction_count), cancel_check)
+            .map_err(internal)?;
+        Ok(evm)
     }
 
     /// The bundle loop: each transaction validated, run and accounted for in turn.
@@ -844,6 +888,156 @@ mod tests {
             .unwrap();
         assert!(result.results[0].success);
         assert_eq!(result.results[0].gas_used, 21_000);
+    }
+
+    fn overriding(address: Address, override_: StateOverride) -> BTreeMap<Address, StateOverride> {
+        BTreeMap::from([(address, override_)])
+    }
+
+    /// Native system contracts SHALL be allowed on L1 only, and never when the State Override
+    /// Set names the EIP-4788 or the EIP-2935 contract, even to change nothing.
+    #[test]
+    fn overriding_a_system_contract_rules_out_the_native_ones() {
+        let l1 = BlockchainType::L1;
+        assert!(allows_native_system_contracts(&l1, &BTreeMap::new()));
+        assert!(allows_native_system_contracts(
+            &l1,
+            &overriding(LOOPER, StateOverride::default())
+        ));
+        assert!(!allows_native_system_contracts(
+            &BlockchainType::L2(Default::default()),
+            &BTreeMap::new()
+        ));
+        let storage = |value: u64| {
+            crate::vm::StorageMode::Diff(BTreeMap::from([(H256::zero(), U256::from(value))]))
+        };
+        for contract in [BEACON_ROOTS_ADDRESS, HISTORY_STORAGE_ADDRESS] {
+            for override_ in [
+                StateOverride::default(),
+                StateOverride {
+                    balance: Some(U256::one()),
+                    ..Default::default()
+                },
+                StateOverride {
+                    code: Some(crate::vm::synthetic_code(Bytes::from_static(&[0x00]))),
+                    ..Default::default()
+                },
+                StateOverride {
+                    storage_mode: storage(1),
+                    ..Default::default()
+                },
+            ] {
+                let mut overrides = overriding(contract.address, override_);
+                assert!(!allows_native_system_contracts(&l1, &overrides));
+                overrides.insert(LOOPER, StateOverride::default());
+                assert!(!allows_native_system_contracts(&l1, &overrides));
+            }
+        }
+    }
+
+    /// What the system calls of `evm` left: its changes by address, and whether it loaded the
+    /// code of each system contract, as only the interpreter does.
+    fn system_call_outcome(mut evm: Evm, codes: [H256; 2]) -> (Vec<String>, [bool; 2]) {
+        let loaded = codes.map(|hash| evm.db.codes.contains_key(&hash));
+        let mut changes: Vec<String> = evm
+            .get_state_transitions()
+            .unwrap()
+            .into_iter()
+            .map(|update| {
+                let slots: BTreeMap<_, _> = update.added_storage.iter().collect();
+                format!("{:?} {:?} {slots:?}", update.address, update.info)
+            })
+            .collect();
+        changes.sort_unstable();
+        (changes, loaded)
+    }
+
+    /// The system calls before a bundle, and those of a replayed block, SHALL leave the state
+    /// interpreting the contracts leaves, without loading their code when they are native.
+    #[tokio::test]
+    async fn native_system_calls_leave_the_interpreted_state() {
+        let (blockchain, genesis) = chain().await;
+        let header = BlockHeader {
+            parent_beacon_block_root: Some(H256::repeat_byte(0x4b)),
+            ..bundle_header(&genesis)
+        };
+        let db = || {
+            StoreVmDatabase::new_with_state_view(blockchain.storage.clone(), genesis.clone())
+                .unwrap()
+        };
+        let codes = [BEACON_ROOTS_ADDRESS, HISTORY_STORAGE_ADDRESS].map(|contract| {
+            let account = db().state_view().unwrap().account_state(contract.address);
+            account.unwrap().expect("deployed at genesis").code_hash
+        });
+        let before_bundle = |native| {
+            let evm = blockchain
+                .evm_before_bundle(db(), Default::default(), &genesis, &header, native)
+                .unwrap();
+            system_call_outcome(evm, codes)
+        };
+        let replay = CallBundleReplay {
+            block: Block::new(header.clone(), Default::default()),
+            transaction_count: 0,
+        };
+        let after_replay = |native| {
+            let evm = blockchain.evm_after_replay(db(), &replay, native, None);
+            system_call_outcome(evm.unwrap(), codes)
+        };
+        let (changes, loaded) = before_bundle(false);
+        assert_eq!(loaded, [true, true], "the interpreter loads the code");
+        assert_eq!(changes.len(), 2, "both contracts changed: {changes:?}");
+        assert_eq!(before_bundle(true), (changes.clone(), [false, false]));
+        assert_eq!(after_replay(false), (changes.clone(), [true, true]));
+        assert_eq!(after_replay(true), (changes, [false, false]));
+    }
+
+    /// A bundle whose State Override Set replaces the code of a system contract SHALL run that
+    /// code in the block's system call, not what the canonical contract does.
+    #[tokio::test]
+    async fn an_overridden_system_contract_runs_its_own_code() {
+        let (blockchain, genesis) = chain().await;
+        let chain_id = blockchain.storage.get_chain_config().chain_id;
+        let header = BlockHeader {
+            parent_beacon_block_root: Some(H256::repeat_byte(0x4b)),
+            ..bundle_header(&genesis)
+        };
+        // Called with data, stores 7 in slot 0; called without, returns slot 0.
+        // `CALLDATASIZE PUSH1 12 JUMPI PUSH0 SLOAD PUSH0 MSTORE PUSH1 32 PUSH0 RETURN
+        // JUMPDEST PUSH1 7 PUSH0 SSTORE STOP`
+        let code = Bytes::from_static(&[
+            0x36, 0x60, 0x0c, 0x57, 0x5f, 0x54, 0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3, 0x5b, 0x60,
+            0x07, 0x5f, 0x55, 0x00,
+        ]);
+        for contract in [BEACON_ROOTS_ADDRESS, HISTORY_STORAGE_ADDRESS] {
+            let read = Transaction::EIP1559Transaction(ethrex_common::types::EIP1559Transaction {
+                chain_id,
+                max_fee_per_gas: U256::from(10_000_000_000u64),
+                max_priority_fee_per_gas: U256::one(),
+                gas_limit: 100_000,
+                to: TxKind::Call(contract.address),
+                ..Default::default()
+            });
+            let options = CallBundleOptions {
+                state_overrides: Some(Arc::new(overriding(
+                    contract.address,
+                    StateOverride {
+                        code: Some(crate::vm::synthetic_code(code.clone())),
+                        ..Default::default()
+                    },
+                ))),
+                ..Default::default()
+            };
+            let result = blockchain
+                .call_bundle_with_options(&genesis, &header, &[(read, SENDER)], options)
+                .unwrap();
+            assert!(result.results[0].success, "{:?}", result.results[0].error);
+            assert_eq!(
+                U256::from_big_endian(&result.results[0].output),
+                U256::from(7),
+                "{}",
+                contract.name
+            );
+        }
     }
 
     /// A flag raised before the bundle starts SHALL stop it before anything runs.
