@@ -8,7 +8,7 @@
 //! 2. Coinbase-reading txs (`BALANCE(coinbase)` / direct `CALL` to coinbase)
 //! 3. `SELFDESTRUCT` (EIP-6780 ephemeral + pre-existing) & reverted tx read-sets
 //! 4. EIP-7702 delegation install, call, re-delegation, and revocation conflicts
-//! 5. 100%-conflict hostile serial chain verifying Codex 6.3 circuit breaker trips cleanly
+//! 5. 100%-conflict hostile serial chain verifying the circuit breaker trips cleanly
 //! 6. Deterministic PRNG randomized multi-tx blocks
 //! 7. EIP-7928 BAL Whole-Block Planner (`BlockExecutionPlan`) & Amsterdam parallel BAL replay
 //! 8. Cross-feature Block-STM speculative reuse + LEVM Compiled BB-IR / TCO 7-fusion parity
@@ -893,7 +893,7 @@ async fn block_stm_hostile_100pct_conflict_circuit_breaker_and_equiv() {
         Some(U256::from(N_TXS as u64))
     );
 
-    // 2. Direct Codex 6.3 anti-DoS circuit breaker verification:
+    // 2. Direct anti-DoS circuit breaker verification:
     //    Pre-warm the entire hostile block in parallel against parent state (so all 80 txs capture
     //    stale slot[0] == 0), then run `execute_block` with that `WarmedTxs` and assert that the
     //    Level-2 full-block conflict circuit breaker (`is_conflict_circuit_tripped()`) trips!
@@ -968,7 +968,7 @@ async fn block_stm_hostile_100pct_conflict_circuit_breaker_and_equiv() {
     assert_eq!(exec_res.block_gas_used, opt_snap.cumulative_receipt_gas);
     assert!(
         warmed.is_conflict_circuit_tripped(),
-        "Codex 6.3 anti-DoS circuit breaker MUST trip on an 80-tx 100%-conflict chain!"
+        "anti-DoS circuit breaker MUST trip on an 80-tx 100%-conflict chain!"
     );
 }
 

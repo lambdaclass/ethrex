@@ -2360,7 +2360,7 @@ mod healed_overflow_tests {
         assert_ne!(fy & FLAG_DELTA_HEAL_ELIGIBLE, 0);
         assert_eq!(deferred4, 3);
 
-        // P2-1 + P1-1: Verify Codex's 4-record `A, B, A, B` RAM-cap boundary sequence NEVER splits
+        // Verify a 4-record `A, B, A, B` RAM-cap boundary sequence NEVER splits
         // B across disk and RAM when `ram_cap = 1` and `deferred_cap` is saturated!
         let tmp5 = tempfile::tempdir().expect("tempdir");
         let mut ov5 = HealedAccountsOverflow::default();

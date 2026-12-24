@@ -1,4 +1,4 @@
-//! Wave 1.5 hot-path Miri UB audit & consensus torture suite (`#7919`–`#7926`).
+//! Hot-path Miri UB audit & consensus torture suite (`#7919`–`#7926`).
 //!
 //! Covers every hot-path optimization landed in `#7919`, `#7920`, `#7921`, `#7925`, and `#7926`
 //! under Miri (both Stacked Borrows and Tree Borrows, strict provenance) while asserting exact

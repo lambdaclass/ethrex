@@ -2724,7 +2724,7 @@ fn sanitizer_and_tla_parser_self_tests() {
         }),
         "returning `Ok(())` instead of `result` in `add_block_pipeline_inner` MUST fail terminal return anchor!"
     );
-    // P1-6 / Round-13 P1-2: Intervening shadowing (`let result = Ok(());`, raw `let r#result = Ok(());`),
+    // Intervening shadowing (`let result = Ok(());`, raw `let r#result = Ok(());`),
     // OR conditional early `return` between storage call and terminal return MUST ALL be caught!
     let store_stmt_neg = "let result = self.store_block_with_depth_and_parent_root(block, account_updates_list, res, commit_depth, Some(parent_state_root),);";
     for (label, body) in [
@@ -2966,7 +2966,7 @@ fn sanitizer_and_tla_parser_self_tests() {
         }),
         "retaining `else if let Err(err) = flushed` while removing `record_flush_error` MUST fail body check!"
     );
-    // Round-13 P2-5: Typed shadowing `let flushed: Result<(), ()> = Ok(());` MUST be rejected!
+    // Typed shadowing `let flushed: Result<(), ()> = Ok(());` MUST be rejected!
     let typed_shadow_flushed_src = r#"
         impl Store {
             fn from_backend_inner_with_options() {

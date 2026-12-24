@@ -125,7 +125,7 @@ pub fn init_tracing(
     tracing::subscriber::set_global_default(subscriber).expect("setting default subscriber failed");
 
     // Emit once-per-process deprecation warnings for any legacy `ETHREX_*` / `ETHREXDB_*` env vars
-    // that have been migrated to `ethrex.toml` (or scheduled for Wave A removal).
+    // that have been migrated to `ethrex.toml` (or that go away with RocksDB support).
     crate::config::emit_deprecated_env_warnings_once();
 
     (filter_handle, guard)
@@ -3606,7 +3606,7 @@ mod tests {
     }
 
     #[test]
-    fn round15_jwt_terminal_dot_and_ephemeral_dual_stack_regressions() {
+    fn jwt_terminal_dot_and_ephemeral_dual_stack_regressions() {
         let dir = tempfile::tempdir().unwrap();
         // P1-4: Directory-form JWT paths including terminal `/.` and `/..` must fail preflight.
         for bad_jwt in [

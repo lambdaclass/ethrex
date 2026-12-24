@@ -1507,7 +1507,7 @@ async fn ethrexdb_v6_execution_soundness_forks_bookkeeping_reads_and_checkpoint(
         Some((3, block3a.hash(), block3a.header.state_root))
     );
 
-    // Codex Round 1 Finding #14: Batch state reads bind retained historical v6 roots accurately
+    // Batch state reads bind retained historical v6 roots accurately
     // (must NOT leak head balance from block3a or falsely reject via legacy trie-layer checks).
     let batch_b1 = store
         .get_account_states_batch_by_root(block1.header.state_root, &[recipient_a])
@@ -1571,7 +1571,7 @@ async fn ethrexdb_v6_execution_soundness_forks_bookkeeping_reads_and_checkpoint(
     );
 }
 
-/// Regression test for Codex Round 1 Findings #1, #2, #11:
+/// Regression test for pivot-manifest retry, checkpoint and recovery safety:
 /// - `create_checkpoint` refuses to run while a pivot manifest is pending.
 /// - Retrying `bulk_load_inline_merkle_v2_staged_pivot` after a failed RocksDB finalization
 ///   preserves the original `.prev` generation (never overwriting it with an uncommitted pivot).
@@ -1659,14 +1659,14 @@ async fn pivot_manifest_retry_checkpoint_guard_and_corrupt_prev_safety() {
         )
         .expect("staged pivot P1");
 
-    // Finding #11: create_checkpoint must refuse while pivot manifest is active!
+    // create_checkpoint must refuse while pivot manifest is active!
     let ckpt_dir = dir.path().join("blocked_ckpt");
     assert!(
         store.create_checkpoint(&ckpt_dir).is_err(),
-        "Finding #11: create_checkpoint must reject while pivot installation is in progress"
+        "create_checkpoint must reject while pivot installation is in progress"
     );
 
-    // Finding #2: Attempt 2 retries staged pivot swap to P2 over the pending manifest!
+    // Attempt 2 retries staged pivot swap to P2 over the pending manifest!
     // Must preserve original genesis `.prev`, NOT overwrite it with uncommitted P1.
     let p2_acct = vec![Ok((
         keccak(p2_addr.as_bytes()),
@@ -1694,11 +1694,11 @@ async fn pivot_manifest_retry_checkpoint_guard_and_corrupt_prev_safety() {
     assert_eq!(
         reopened.inline_merkle_v2_head_root(),
         Some(genesis_root),
-        "Finding #2: crash after retried staged pivot must restore original genesis generation"
+        "crash after retried staged pivot must restore original genesis generation"
     );
     drop(reopened);
 
-    // Finding #1: Simulate truncated `.prev` alongside a pending manifest while live
+    // Simulate truncated `.prev` alongside a pending manifest while live
     // `ethrexdb.dat` is still intact genesis -> recovery must discard truncated `.prev` and
     // preserve intact `ethrexdb.dat`!
     std::fs::write(dir.path().join("ethrexdb.dat.prev"), b"truncated").expect("write bad prev");
@@ -1714,7 +1714,7 @@ async fn pivot_manifest_retry_checkpoint_guard_and_corrupt_prev_safety() {
     assert_eq!(
         recovered.inline_merkle_v2_head_root(),
         Some(genesis_root),
-        "Finding #1: truncated .prev must never clobber intact live ethrexdb.dat"
+        "truncated .prev must never clobber intact live ethrexdb.dat"
     );
     assert!(
         !dir.path().join("ethrexdb.dat.prev").exists(),
@@ -4283,7 +4283,7 @@ async fn clean_multi_interval_bulk_storage_skips_rescan_while_dirty_partial_stil
             .upsert_account(clean_hash, clean_acct)
             .expect("upsert clean acct");
         // Seed & then tombstone several target slots in the in-memory overlay (WITHOUT flushing
-        // overlays!) to prove Codex P1 #1 is permanently fixed: `write_storage_batch` MUST flush
+        // overlays!) to prove that `write_storage_batch` MUST flush
         // prior overlay tombstones with a strictly lower `seq` before writing bulk runs so old
         // healing tombstones can NEVER shadow newly downloaded storage values!
         for k in 1u64..=8 {

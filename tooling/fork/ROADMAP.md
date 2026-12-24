@@ -2,7 +2,7 @@
 
 > See [`SOUNDNESS.md`](./SOUNDNESS.md) for the formal threat model, safety invariant registry (`I-1`–`I-19`), hard resource cap ledger, adversarial attack-kill matrix, and single-command verification gates.
 
-This roadmap tracks the completed MVP foundation, immediate follow-ups to reach 100% ecosystem parity and upstream merge readiness, and post-Wave-A moonshots.
+This roadmap tracks the completed MVP foundation, immediate follow-ups to reach 100% ecosystem parity and upstream merge readiness, and moonshots after RocksDB removal.
 
 ---
 
@@ -54,9 +54,9 @@ This roadmap tracks the completed MVP foundation, immediate follow-ups to reach 
 
 ---
 
-## Post-Wave-A Moonshots (Connecting Idea 1 + Idea 2 + Idea 3)
+## Moonshots After RocksDB Removal (Connecting Idea 1 + Idea 2 + Idea 3)
 
-Once Wave A (RocksDB removal) makes `ethrexdb.dat` the sole state store:
+Once RocksDB removal makes `ethrexdb.dat` the sole state store:
 
 1. **`ethrex fork --instant` (Zero-Sync, Zero-API-Key, Trustless Mainnet Fork in ~5 Seconds):**
    - Plugs **Idea 1 (Content-Addressed P2P Demand-Paged Sparse `ethrexdb.dat`)** directly into `ForkBaseState`!
@@ -67,7 +67,7 @@ Once Wave A (RocksDB removal) makes `ethrexdb.dat` the sole state store:
 
 ---
 
-## Important Paths & Continuation Notes on `ethrex-office-2`
+## Important Paths & Build Notes
 
 - **Main `ethrex` fork repo:** `<repo-root>` (branch `feat/ethrex-fork`, base `596d1b7fc`)
 - **Companion `ethrexdb` repo:** `lambdaclass/ethrexdb (merged PR #19, rev f218a824)` (branch `feat/read-only-shared-lock`, base `4b852e2`, commit `87a21c8`)
@@ -97,7 +97,7 @@ Once Wave A (RocksDB removal) makes `ethrexdb.dat` the sole state store:
 - [x] Unix Domain Socket `--ipc <PATH>` (`0600` owner-only, streaming JSON framing verified with Foundry `cast --rpc-url <ipc>`)
 - [x] Inline O(1) RPC fast-path, `TCP_NODELAY`, `Arc`-wrapped `ForkWorldState` history, shared `Arc<dyn Crypto>`, pooled LEVM, lock-free `ForkVmDb`, keep-alive `reqwest`
 
-### Measured Benchmarks & Verification (V2 — 2026-12-17, `ethrex-office-2` Debian 13 x86_64)
+### Measured Benchmarks & Verification (V2 — 2026-12-17, Debian 13 x86_64)
 
 #### Head-to-Head vs. Foundry `anvil 1.5.1-stable` (`maxperf` build)
 Run via `python3 tooling/fork/bench/bench_vs_anvil.py` against `target/release/ethrex fork` (`--features ethrexdb`):

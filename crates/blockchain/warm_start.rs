@@ -6340,7 +6340,7 @@ mod tests {
         drop(guard3);
     }
 
-    /// Regression test for Round-2 P2 #2: when all selected accounts are hot, transitioning
+    /// Regression test: when all selected accounts are hot, transitioning
     /// from `Hot` to `WarmSlotsOfHotAccounts` MUST warm every warm-tier slot instead of
     /// skipping them with `acct_cursor == hot_accounts_len`.
     #[tokio::test]
@@ -6397,7 +6397,7 @@ mod tests {
         );
     }
 
-    /// Regression test for Round-2 P2 #3: interleaving hot-slot owners with standalone hot
+    /// Regression test: interleaving hot-slot owners with standalone hot
     /// accounts and capping slots per owner turn ensures a short first window warms slots from
     /// multiple owners instead of starving behind standalone accounts or one mega-contract.
     #[tokio::test]
@@ -6487,7 +6487,7 @@ mod tests {
         );
     }
 
-    /// Regression test for Round-2 P1 #6: dropping `Arc<Blockchain>` both normally AND after
+    /// Regression test: dropping `Arc<Blockchain>` both normally AND after
     /// `begin_warm_start_shutdown()` (without requesting a shutdown checkpoint) MUST exit the
     /// worker thread cleanly with zero deadlock and zero retained `Blockchain`/`Store` references.
     #[tokio::test]
@@ -6596,7 +6596,7 @@ mod tests {
         assert!(session.is_done());
     }
 
-    /// Regression test for Round-2 P2 #4: a slot-only cache reset (`reset_slots_locked`)
+    /// Regression test: a slot-only cache reset (`reset_slots_locked`)
     /// advances `slot_generation` without advancing `generation`; resuming `WarmStartSession`
     /// MUST detect the slot reset and re-warm discarded slots.
     #[tokio::test]
@@ -6676,7 +6676,7 @@ mod tests {
         assert!(view2.account(a2).is_some());
     }
 
-    /// Regression test for Round-2 P2 #10 & #12 and Round-4 P2 #6: an expired deadline,
+    /// Regression test: an expired deadline,
     /// mid-write abort flag, or cancelled [`ShutdownCommitState`] aborts cleanly before
     /// `renameat`, preserving any existing checkpoint and leaving zero temp files behind.
     #[cfg(unix)]
@@ -6763,7 +6763,7 @@ mod tests {
         assert_eq!(entries, vec![WARM_START_KEYS_FILENAME.to_string()]);
     }
 
-    /// Regression test for Round-3 P2 #6 & #7: `CheckpointPublisher` validates any existing
+    /// Regression test: `CheckpointPublisher` validates any existing
     /// checkpoint with full CRC32+schema on the same directory fd, repairs corrupt files cleanly,
     /// and still refuses to replace a valid larger checkpoint with a severely shrunk sample.
     #[cfg(unix)]
@@ -6841,7 +6841,7 @@ mod tests {
         assert_eq!(preserved.accounts.len(), 100);
     }
 
-    /// Regression test for Round-3 P2 #2: hot-slot owners overflowing `MAX_SLOTS_PER_OWNER_TURN`
+    /// Regression test: hot-slot owners overflowing `MAX_SLOTS_PER_OWNER_TURN`
     /// are interleaved during `RefillPhase::Hot` rather than waiting behind all standalone hot
     /// accounts.
     #[tokio::test]
@@ -6909,7 +6909,7 @@ mod tests {
         );
     }
 
-    /// Regression test for Round-4 P2 #1: repeated short slices (`max_window_ops = 10` per
+    /// Regression test: repeated short slices (`max_window_ops = 10` per
     /// slice) preserve `accounts_in_microbatch` across windows so overflow hot slots still
     /// interleave before trailing standalone accounts.
     #[tokio::test]
@@ -6979,7 +6979,7 @@ mod tests {
         );
     }
 
-    /// Regression test for Round-3 P1 #2: when an earlier buffered layer writes `slot_old = 555`
+    /// Regression test: when an earlier buffered layer writes `slot_old = 555`
     /// and a later layer in the SAME journal-free multi-layer disk flush wipes `addr` and writes
     /// `slot_new = 999`, `commit_to_disk` MUST NOT persist `slot_old = 555` to `STORAGE_FLATKEYVALUE`.
     #[tokio::test]
