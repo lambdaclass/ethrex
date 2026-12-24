@@ -578,14 +578,26 @@ pub struct StateJournalCheckpoint {
     pub displaced_storage_len: u32,
     pub codes_len: u32,
     /// `StateJournal::bal_checkpoints.len()` at checkpoint creation (used to truncate nested
-    /// descendant BAL checkpoints on rollback).
+    /// descendant BAL checkpoints on rollback), and the index of this checkpoint's own BAL
+    /// checkpoint when [`Self::has_bal_checkpoint`].
     pub bal_checkpoints_len: u32,
-    /// `0` when no BAL checkpoint was captured; `idx + 1` indexes into `StateJournal::bal_checkpoints`.
-    pub bal_checkpoint_idx: u32,
+    pub has_bal_checkpoint: bool,
+    /// `StateJournal::frame_approvals.len()` at checkpoint creation.
+    pub frame_approvals_len: u8,
 }
 
 #[cfg(target_pointer_width = "64")]
 const _: () = assert!(std::mem::size_of::<StateJournalCheckpoint>() == 32);
+
+/// EIP-8141 approval context of a frame transaction: what its `APPROVE`s have granted so far.
+#[derive(Debug, Clone, Copy, Default, Eq, PartialEq)]
+pub struct FrameApprovals {
+    /// `sender_approved`: later frames may run in `SENDER` mode.
+    pub sender_approved: bool,
+    /// `payer`: the account that approved payment and was charged the maximum cost. `None`
+    /// until payment is approved.
+    pub payer: Option<Address>,
+}
 
 /// Flat chronological undo journal owned by [`VM`].
 ///
@@ -606,6 +618,11 @@ pub struct StateJournal {
     pub inserted_code_hashes: Vec<H256>,
     /// Side stack of EIP-7928 BAL checkpoints pushed only when `bal_recorder.is_some()`.
     bal_checkpoints: Vec<BlockAccessListCheckpoint>,
+    /// The EIP-8141 approval context after each `APPROVE` still in effect, the current one last.
+    /// Kept here so that whatever rolls back an `APPROVE`'s nonce increment and payer debit, a
+    /// call, a frame, an atomic batch or the transaction, rolls back the approval with them. An
+    /// approval already granted cannot be granted again, so it never holds more than two.
+    frame_approvals: Vec<FrameApprovals>,
     /// Minimum index past which duplicate writes to the same key may be elided
     /// without crossing any live checkpoint.
     dedup_floor_accounts: usize,
@@ -721,19 +738,16 @@ impl StateJournal {
         self.dedup_floor_slots = self.slots.len();
         self.bump_epoch();
         let bal_checkpoints_len = u32::try_from(self.bal_checkpoints.len()).unwrap_or(u32::MAX);
-        let bal_checkpoint_idx = if let Some(bal_cp) = bal_checkpoint {
-            self.bal_checkpoints.push(bal_cp);
-            u32::try_from(self.bal_checkpoints.len()).unwrap_or(0)
-        } else {
-            0
-        };
+        let has_bal_checkpoint = bal_checkpoint.is_some();
+        self.bal_checkpoints.extend(bal_checkpoint);
         StateJournalCheckpoint {
             accounts_len: self.accounts.len(),
             slots_len: self.slots.len(),
             displaced_storage_len: u32::try_from(self.displaced_storage.len()).unwrap_or(u32::MAX),
             codes_len: u32::try_from(self.inserted_code_hashes.len()).unwrap_or(u32::MAX),
             bal_checkpoints_len,
-            bal_checkpoint_idx,
+            has_bal_checkpoint,
+            frame_approvals_len: u8::try_from(self.frame_approvals.len()).unwrap_or(u8::MAX),
         }
     }
 
@@ -743,8 +757,24 @@ impl StateJournal {
         &self,
         cp: &StateJournalCheckpoint,
     ) -> Option<&BlockAccessListCheckpoint> {
-        let idx = cp.bal_checkpoint_idx.checked_sub(1)?;
-        self.bal_checkpoints.get(usize::try_from(idx).ok()?)
+        if !cp.has_bal_checkpoint {
+            return None;
+        }
+        self.bal_checkpoints
+            .get(usize::try_from(cp.bal_checkpoints_len).ok()?)
+    }
+
+    /// The EIP-8141 approval context in effect.
+    #[inline]
+    pub fn frame_approvals(&self) -> FrameApprovals {
+        self.frame_approvals.last().copied().unwrap_or_default()
+    }
+
+    /// Makes `approvals` the approval context in effect, until a rollback to an earlier
+    /// checkpoint.
+    #[inline]
+    pub fn record_frame_approvals(&mut self, approvals: FrameApprovals) {
+        self.frame_approvals.push(approvals);
     }
 
     /// Releases any BAL checkpoints captured at or after `checkpoint` once the associated frame
@@ -881,6 +911,7 @@ impl StateJournal {
         self.displaced_storage.clear();
         self.inserted_code_hashes.clear();
         self.bal_checkpoints.clear();
+        self.frame_approvals.clear();
         self.dedup_floor_accounts = 0;
         self.dedup_floor_slots = 0;
         // Advance `dedup_epoch` rather than resetting to `1` so a logical `clear()` inside an
@@ -920,6 +951,8 @@ impl StateJournal {
         db: &mut GeneralizedDatabase,
         consume_bal_checkpoint: bool,
     ) -> Result<(), VMError> {
+        self.frame_approvals
+            .truncate(usize::from(checkpoint.frame_approvals_len));
         // Fast path: empty rollback (read-only / static / early-reverting sub-call with no
         // state writes and no active BAL checkpoints).
         if self.accounts.len() == checkpoint.accounts_len
@@ -930,7 +963,7 @@ impl StateJournal {
                 == usize::try_from(checkpoint.codes_len).unwrap_or(usize::MAX)
             && self.bal_checkpoints.len()
                 == usize::try_from(checkpoint.bal_checkpoints_len).unwrap_or(usize::MAX)
-            && checkpoint.bal_checkpoint_idx == 0
+            && !checkpoint.has_bal_checkpoint
         {
             self.dedup_floor_accounts = self.dedup_floor_accounts.min(checkpoint.accounts_len);
             self.dedup_floor_slots = self.dedup_floor_slots.min(checkpoint.slots_len);
@@ -996,19 +1029,15 @@ impl StateJournal {
         self.dedup_floor_accounts = self.dedup_floor_accounts.min(checkpoint.accounts_len);
         self.dedup_floor_slots = self.dedup_floor_slots.min(checkpoint.slots_len);
         self.bump_epoch();
-        if let Some(bal_idx) = checkpoint
-            .bal_checkpoint_idx
-            .checked_sub(1)
-            .and_then(|i| usize::try_from(i).ok())
-        {
-            if let Some(bal_cp) = self.bal_checkpoints.get(bal_idx).cloned() {
+        if checkpoint.has_bal_checkpoint {
+            if let Some(bal_cp) = self.bal_checkpoints.get(bal_checkpoints_len).cloned() {
                 if let Some(recorder) = db.bal_recorder.as_mut() {
                     recorder.restore(bal_cp);
                 }
                 let truncate_len = if consume_bal_checkpoint {
                     bal_checkpoints_len
                 } else {
-                    bal_idx.saturating_add(1)
+                    bal_checkpoints_len.saturating_add(1)
                 };
                 self.bal_checkpoints.truncate(truncate_len);
             }
