@@ -1,4 +1,4 @@
-# `soundness/chaos/` — Real-Hardware Power-Cut, Resource & Multi-CL Chaos Rig (Wave 4)
+# `soundness/chaos/` — Real-Hardware Power-Cut, Resource & Multi-CL Chaos Rig (Milestone 4)
 
 Planned institutional staker readiness harness running external to production binaries:
 

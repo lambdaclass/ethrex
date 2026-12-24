@@ -650,7 +650,7 @@ async fn both_paths_reject_corrupted_state_root() {
 /// projected transition trace anchored to explicit `wait_for_persistence_idle()`
 /// and FCU checkpoints and cross-checks production state against the TLA+ state
 /// machine (`EngineApiAndReorgCoherence.tla`) at every step (full RPC-level
-/// trace capture is tracked in Wave 2 `soundness/sim/`).
+/// trace capture is tracked in `soundness/sim/`).
 #[tokio::test]
 async fn live_one_block_reorg_matches_clean_serial_chain_with_zero_stale_state() {
     let accounts = [

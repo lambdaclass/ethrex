@@ -6,7 +6,7 @@ a fresh run on a machine with space for the live state and temporary files.
 
 ## What a full sync spends time on
 
-A historical mainnet run on concrete-ci2 reported **1 h 40 min 21 s** on
+A historical mainnet run reported **1 h 40 min 21 s** on
 2026-12-02. The ethrex log identified the build as v33.0.0 local-all12,
 14b7aef5. This is a separate run from the reported 120-minute baseline.
 The following estimates use times between logged phase transitions, sampled
@@ -46,7 +46,7 @@ It excludes gains from streaming complete storage tries during download.
   write borrowed keys and values directly to the backend transaction. Report
   failed background and final flushes before accepting the computed root.
 
-## Experiments on fede
+## Experiments on the benchmark host
 
 Use the [original six-peer benchmark](2026-12-13-snap-loopback.md) with
 the same release flags, fresh RocksDB client and post-timing validation.

@@ -58,7 +58,7 @@ All notable changes to `ethrex fork` and its companion read-only storage primiti
 - **Branch State Diffing:** `ethrex_diffBranch(branchA, branchB)` returning structured account/balance/nonce/code/storage diffs across any two named branches.
 - **Additional Anvil/Foundry Parity:** `eth_sendUnsignedTransaction`, `anvil_mineDetailed`, `anvil_removePoolTransactions`, `anvil_setLoggingEnabled`, concise live tx terminal logs (`Tx 0x... | Block #N | Gas: ... | Status: OK/REVERT`), actionable `--no-verify-rpc` & retained-head hints, and graceful `SIGINT`/`SIGTERM` shutdown with automatic IPC socket cleanup.
 
-### Benchmarks (V2 Release vs `anvil 1.5.1 maxperf`, 2026-12-17, `ethrex-office-2` Debian 13 x86_64)
+### Benchmarks (V2 Release vs `anvil 1.5.1 maxperf`, 2026-12-17, Debian 13 x86_64)
 
 | Benchmark | `anvil 1.5.1 (maxperf)` | `ethrex fork V1` | `ethrex fork V2` | V2 vs Anvil |
 |---|---:|---:|---:|---:|
@@ -119,7 +119,7 @@ All notable changes to `ethrex fork` and its companion read-only storage primiti
 
 #### Phase 5: Testing & Benchmarks
 - Added unit tests (`accounts`, `verify`, `security`) and end-to-end integration + EthrexDB proof + security torture tests (`tooling/fork/tests/fork_e2e_and_security.rs`).
-### Measured Benchmarks & Verification (2026-12-17, `ethrex-office-2` Debian 13 x86_64)
+### Measured Benchmarks & Verification (2026-12-17, Debian 13 x86_64)
 
 #### Head-to-Head vs. Foundry `anvil 1.5.1-stable` (`maxperf` build)
 Run via `python3 tooling/fork/bench/bench_vs_anvil.py` against `target/release/ethrex fork` (`--features ethrexdb`):

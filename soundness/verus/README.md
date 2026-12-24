@@ -1,4 +1,4 @@
-# `soundness/verus/` — Verus Linear-Type SMT Systems Proofs (Wave 2)
+# `soundness/verus/` — Verus Linear-Type SMT Systems Proofs (Milestone 2)
 
 Planned Verus verification crate targeting crash-safety and resource-coherence invariants on ethrex's live storage & concurrency primitives (`../../crates/storage/` and `../../crates/blockchain/`):
 

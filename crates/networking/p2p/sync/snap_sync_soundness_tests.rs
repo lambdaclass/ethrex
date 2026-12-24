@@ -196,7 +196,7 @@ async fn refreshed_pivot_above_target_and_inconclusive_and_mixed_branch_and_reco
     store.set_snap_sync_active(true);
 
     let epoch = store.fcu_epoch();
-    // Finding #1 (A -> B -> refreshed pivot P above A -> FCU back to A):
+    // A -> B -> refreshed pivot P above A -> FCU back to A:
     // Cycle started with `target_head = a1` (`rev = 1`), advanced to `b3` (`rev = 2`),
     // refreshed pivot to `p2` (height 2, ABOVE `a1`!), then FCU returned to `a1` (`rev = 3`).
     let shared = Arc::new(arc_swap::ArcSwap::from_pointee(SyncTargetState {
@@ -250,7 +250,7 @@ async fn refreshed_pivot_above_target_and_inconclusive_and_mixed_branch_and_reco
         "proven above-target pivot must clear incompatible checkpoint"
     );
 
-    // Finding #4 (Inconclusive ancestry check — unknown/unpropagated target):
+    // Inconclusive ancestry check (unknown/unpropagated target):
     // Must NOT publish AND must PRESERVE the valid Snap checkpoint!
     store
         .set_header_download_checkpoint(p2.hash())
@@ -283,7 +283,7 @@ async fn refreshed_pivot_above_target_and_inconclusive_and_mixed_branch_and_reco
         "inconclusive ancestry check must preserve Snap checkpoint"
     );
 
-    // Finding #2 (Mixed-branch prefix `[(2, c2), (1, a1)]` where `c2.parent == c1 != a1`):
+    // Mixed-branch prefix `[(2, c2), (1, a1)]` where `c2.parent == c1 != a1`:
     // Must detect discontinuity, rebuild contiguous `[(2, c2), (1, c1)]`, and publish ONLY c1 -> c2!
     shared.store(Arc::new(SyncTargetState {
         rev: 5,
@@ -317,7 +317,7 @@ async fn refreshed_pivot_above_target_and_inconclusive_and_mixed_branch_and_reco
         Some(c2.hash())
     );
 
-    // Finding #2 (max_reorg_depth = Some(0) enforcement during Snap publication):
+    // `max_reorg_depth = Some(0)` enforcement during Snap publication:
     // With canonical head at `c2` (height 2), publishing competing branch `p2` (reorg depth
     // 2 > 0) MUST be blocked while `max_reorg_depth = Some(0)`.
     shared.store(Arc::new(SyncTargetState {
@@ -349,9 +349,9 @@ async fn refreshed_pivot_above_target_and_inconclusive_and_mixed_branch_and_reco
         Some(c2.hash())
     );
 
-    // Finding #3 (State-recovery Snap suppresses FullSync fallback even when the old
+    // State-recovery Snap suppresses FullSync fallback even when the old
     // canonical tip is still extendable, because the requested branch may diverge below
-    // retained state).
+    // retained state.
     assert!(
         !should_fallback_to_full_sync(&store, true, 2, true).unwrap(),
         "state-recovery Snap must stay in recovery until publication succeeds"
@@ -361,7 +361,7 @@ async fn refreshed_pivot_above_target_and_inconclusive_and_mixed_branch_and_reco
     assert!(should_fallback_to_full_sync(&store, true, 2, false).unwrap());
     assert!(!should_fallback_to_full_sync(&store, false, 2, false).unwrap());
 
-    // Finding #4 (Single-pivot seeding when recovery target equals checkpoint/head height):
+    // Single-pivot seeding when recovery target equals checkpoint/head height:
     let mut seeded_state = SnapBlockSyncState::new(store.clone());
     seeded_state.seed_single_pivot(&c2);
     assert_eq!(seeded_state.block_hashes, vec![c2.hash()]);

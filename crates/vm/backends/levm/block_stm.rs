@@ -27,7 +27,7 @@ pub(crate) const REEXEC_BREAKER_MIN_SAMPLES: usize = 48;
 pub(crate) const REEXEC_BREAKER_MIN_GAS: u64 = 10_000_000;
 
 /// Minimum total validated captures before Level-2 full-block fallback (`circuit_tripped`) can
-/// also halt Wave-1 speculative warming on hostile conflict DoS blocks (Codex `6.3`
+/// also halt first-wave speculative warming on hostile conflict DoS blocks (an
 /// anti-DoS guardrail). Requiring `>= 97%` conflict rate by tx count OR by gas (over
 /// `>= CIRCUIT_BREAKER_MIN_GAS`) is designed so typical mixed Mainnet blocks (30–78% reuse)
 /// preserve independent Wave-1 hits while preventing trivial-transfer padding bypasses.

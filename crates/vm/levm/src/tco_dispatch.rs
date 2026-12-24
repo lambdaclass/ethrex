@@ -10791,7 +10791,7 @@ mod tests {
             vm.execute().unwrap()
         };
 
-        // 1. All 15 new Wave-16 superinstructions: normal path, taken/untaken branches, high-limb
+        // 1. All 15 fused superinstructions: normal path, taken/untaken branches, high-limb
         //    mismatch on ABI selector, full 4-limb carry wraparound on PUSH1+ADD, all bitwidths on
         //    Solidity 0.8+ 6-op mask (`PUSH1 1; PUSH1 1; PUSH1 k; SHL; SUB; AND`), valid & invalid
         //    dynamic jump targets, and arbitrary 20-byte PUSH20+AND masks.

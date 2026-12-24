@@ -659,7 +659,7 @@ async fn publish_synced_batch_rejects_superseded_competing_sync_target_under_zer
     assert_eq!(out_a1, BatchPublishOutcome::Stale);
     assert_eq!(store.get_latest_block_number().unwrap(), 0);
 
-    // Also verify Finding #5: `is_replaced_under_fcu_lock` blocks snap escalation when a
+    // Also verify that `is_replaced_under_fcu_lock` blocks snap escalation when a
     // replacement SYNCING target arrived at the same `fcu_epoch`.
     {
         let fcu_guard = store.lock_fcu().await;
@@ -751,7 +751,7 @@ async fn publish_synced_batch_rejects_superseded_competing_sync_target_under_zer
     assert_eq!(out_diverged_b2, BatchPublishOutcome::Stale);
     assert_eq!(store.get_latest_block_number().unwrap(), 1);
 
-    // Also verify Finding #2: replacement target stored ONLY in `PENDING_BLOCKS` extending
+    // Also verify that a replacement target stored ONLY in `PENDING_BLOCKS` extending
     // B2 (and an unpropagated advancing target when `max_reorg_depth = None`) both retain
     // progress without discarding downloaded work.
     let b3_header = BlockHeader {
@@ -886,9 +886,9 @@ async fn publish_synced_batch_rejects_superseded_competing_sync_target_under_zer
     assert_eq!(out_b3_long_ext, BatchPublishOutcome::Published);
     assert_eq!(store.get_latest_block_number().unwrap(), 3);
 
-    // Verify Finding #3: `acquire_fcu_if_extending` retains a completed unrecoverable-state
+    // Verify that `acquire_fcu_if_extending` retains a completed unrecoverable-state
     // walk across advancing descendant slots (preventing Snap recovery starvation), while
-    // continuing to reject competing branches and cancelled tokens (Finding #5).
+    // continuing to reject competing branches and cancelled tokens.
     let recovery_ext = target_b3
         .acquire_fcu_if_extending(&store, None, b3_stored.hash(), 3)
         .await

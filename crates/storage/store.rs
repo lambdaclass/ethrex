@@ -40982,7 +40982,7 @@ mod canonical_cache_tests {
         assert!(store2.peek_account_code(code_a.hash).is_none());
     }
 
-    /// Regression test for Round-3 P1 #3: a legacy DB upgraded from an older ethrex build has
+    /// Regression test: a legacy DB upgraded from an older ethrex build has
     /// `last_written = [0xff]` WITHOUT `fkv_wipe_clean_version = 1` (and could contain stale
     /// pre-wipe `STORAGE_FLATKEYVALUE` rows). Opening it MUST report
     /// `storage_flat_reads_wipe_safe() == false` so cold-vs-warm reads never trust stale rows,
@@ -42020,7 +42020,7 @@ mod canonical_cache_tests {
         );
     }
 
-    /// Regression test for Round-3 P1 #1: during deep-reorg reconciliation at pivot `T`, when
+    /// Regression test: during deep-reorg reconciliation at pivot `T`, when
     /// `pivot_overlay` contains a pre-wipe `STORAGE_FLATKEYVALUE` row (`slot_old = 555`) and the
     /// new chain wipes `addr` and writes `slot_new = 999`, `commit_to_disk` MUST NOT resurrect
     /// `slot_old = 555` onto disk AND MUST record `slot_old -> Some(555)` in the rollback journal
@@ -42298,7 +42298,7 @@ mod canonical_cache_tests {
         );
     }
 
-    /// Regression test for Round-4 P1 #3: `verified_storage_slot_no_cache` MUST verify
+    /// Regression test: `verified_storage_slot_no_cache` MUST verify
     /// `keccak(rlp) == expected_hash` on both the storage root node and every hashed child
     /// node, returning `Err` (never `Present` or `Absent`) when a decodable stale trie row
     /// sits at the path.
@@ -42397,7 +42397,7 @@ mod canonical_cache_tests {
         );
     }
 
-    /// Regression test for Round-4 P1 #2: when deep-reorg reconciliation unwinds to a block
+    /// Regression test: when deep-reorg reconciliation unwinds to a block
     /// `T <= FKV_COMPLETE_AT_HEIGHT_KEY` (crossing blocks that may have had incomplete flat-KV
     /// journaling), `commit_to_disk_with_fkv_trust` MUST atomically invalidate flat-KV trust on
     /// disk AND in memory so un-journaled old-chain flat rows are never exposed after clearing
@@ -42640,7 +42640,7 @@ mod canonical_cache_tests {
         );
     }
 
-    /// Regression test for Round-5 P1 #3: `verified_account_state_no_cache` cryptographically
+    /// Regression test: `verified_account_state_no_cache` cryptographically
     /// verifies `keccak(rlp) == expected_hash` on the state trie root and every hashed child node
     /// so a stale or corrupted account flat row or state trie node can NEVER supply an
     /// unauthenticated `AccountState` or `storage_root` to warm-start.

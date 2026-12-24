@@ -1,4 +1,4 @@
-# Snap/1 state sync on fede
+# Snap/1 state sync over loopback
 
 Median elapsed time fell from 2,471 ms to 2,166 ms across five interleaved
 pairs on 2026-12-13. That saves 12.3% of elapsed time on this fixture. All
