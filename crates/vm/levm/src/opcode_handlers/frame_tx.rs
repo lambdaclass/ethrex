@@ -12,6 +12,7 @@
 //!     (EIP-8141 §"Default code").
 
 use crate::{
+    call_frame::FrameApprovals,
     errors::{ExceptionalHalt, InternalError, OpcodeResult, VMError},
     gas_cost,
     memory::{ReturnData, calculate_memory_size},
@@ -65,11 +66,16 @@ pub(crate) fn compute_tx_max_cost(ctx: &crate::vm::FrameTxContext) -> Result<U25
 
 /// Apply APPROVE side effects for the given scope.
 /// This is shared between OpApproveHandler and (future) default code.
+///
+/// The approval is recorded in the state journal next to the nonce increment and the payer debit
+/// that come with it, so all of them are rolled back together when the call that approved, or
+/// anything around it, reverts.
 pub fn apply_approve(
     vm: &mut VM<'_>,
     scope: u64,
     frame_target: ethrex_common::Address,
 ) -> Result<(), VMError> {
+    let approvals = vm.state_journal.frame_approvals();
     match scope {
         0x1 => {
             // APPROVE_PAYMENT: increment nonce, deduct max cost, record payer.
@@ -80,14 +86,14 @@ pub fn apply_approve(
                 .frame_tx_context
                 .as_ref()
                 .ok_or(ExceptionalHalt::InvalidOpcode)?;
-            if ctx.payer_address.is_some() {
+            if approvals.payer.is_some() {
                 return Err(ExceptionalHalt::InvalidOpcode.into());
             }
             // EIP-8141: payment approval must not precede the sender's execution
             // approval. Per the spec's APPROVE_PAYMENT rules, revert the frame
             // while sender_approved == false (the sender authorizes execution
             // first; only then may a payer be bound and the max cost collected).
-            if !ctx.sender_approved {
+            if !approvals.sender_approved {
                 return Err(VMError::RevertOpcode);
             }
             let tx_cost = compute_tx_max_cost(ctx)?;
@@ -103,11 +109,10 @@ pub fn apply_approve(
                 Err(e) => return Err(VMError::from(e)),
             }
 
-            let ctx = vm
-                .frame_tx_context
-                .as_mut()
-                .ok_or(ExceptionalHalt::InvalidOpcode)?;
-            ctx.payer_address = Some(frame_target);
+            vm.state_journal.record_frame_approvals(FrameApprovals {
+                payer: Some(frame_target),
+                ..approvals
+            });
         }
         0x2 => {
             // APPROVE_EXECUTION: set sender_approved (requires frame_target == tx.sender)
@@ -115,17 +120,16 @@ pub fn apply_approve(
                 .frame_tx_context
                 .as_ref()
                 .ok_or(ExceptionalHalt::InvalidOpcode)?;
-            if ctx.sender_approved {
+            if approvals.sender_approved {
                 return Err(ExceptionalHalt::InvalidOpcode.into());
             }
             if frame_target != ctx.tx.sender {
                 return Err(VMError::RevertOpcode);
             }
-            let ctx = vm
-                .frame_tx_context
-                .as_mut()
-                .ok_or(ExceptionalHalt::InvalidOpcode)?;
-            ctx.sender_approved = true;
+            vm.state_journal.record_frame_approvals(FrameApprovals {
+                sender_approved: true,
+                ..approvals
+            });
         }
         0x3 => {
             // APPROVE_EXECUTION_AND_PAYMENT: both, in one atomic step.
@@ -133,7 +137,7 @@ pub fn apply_approve(
                 .frame_tx_context
                 .as_ref()
                 .ok_or(ExceptionalHalt::InvalidOpcode)?;
-            if ctx.sender_approved || ctx.payer_address.is_some() {
+            if approvals.sender_approved || approvals.payer.is_some() {
                 return Err(ExceptionalHalt::InvalidOpcode.into());
             }
             if frame_target != ctx.tx.sender {
@@ -150,12 +154,10 @@ pub fn apply_approve(
                 Err(e) => return Err(VMError::from(e)),
             }
 
-            let ctx = vm
-                .frame_tx_context
-                .as_mut()
-                .ok_or(ExceptionalHalt::InvalidOpcode)?;
-            ctx.sender_approved = true;
-            ctx.payer_address = Some(frame_target);
+            vm.state_journal.record_frame_approvals(FrameApprovals {
+                sender_approved: true,
+                payer: Some(frame_target),
+            });
         }
         _ => {
             // scope 0 and any other value are invalid
@@ -178,6 +180,13 @@ pub fn apply_approve(
 /// (APPROVE_SCOPE_NONE) no approval may be granted in the frame at all, so APPROVE
 /// halts (consistent with `execute_default_verify`).
 ///
+/// APPROVE exits the call frame it runs in, not the whole frame. That may be a nested one:
+/// `DELEGATECALL` keeps `ADDRESS`, so a proxied account approves from the code it delegates to.
+/// The approval lasts only if every call around it does (see [`apply_approve`]).
+///
+/// It writes state, so in a static context it halts, except in a `VERIFY` frame, which is static
+/// throughout and where APPROVE is the one write allowed.
+///
 /// On success, copies memory[offset..offset+length] to output and halts the frame.
 pub struct OpApproveHandler;
 impl OpcodeHandler for OpApproveHandler {
@@ -198,6 +207,9 @@ impl OpcodeHandler for OpApproveHandler {
             .frames
             .get(ctx.current_frame_index)
             .ok_or(ExceptionalHalt::InvalidOpcode)?;
+        if vm.current_call_frame.is_static && current_frame.execution_mode() != FrameMode::Verify {
+            return Err(ExceptionalHalt::OpcodeNotAllowedInStaticContext.into());
+        }
         let frame_target = current_frame.target.unwrap_or(ctx.tx.sender);
         if vm.current_call_frame.to != frame_target {
             return Err(VMError::RevertOpcode);
@@ -684,8 +696,6 @@ mod max_cost_tests {
             ..Default::default()
         };
         FrameTxContext {
-            sender_approved: false,
-            payer_address: None,
             frame_results: Vec::new(),
             current_frame_index: 0,
             sig_hash: H256::zero(),

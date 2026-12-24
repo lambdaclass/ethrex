@@ -857,17 +857,11 @@ pub fn frame_value_exceeds_balance(sender_balance: U256, frame_value: U256) -> b
 
 /// Context for frame transaction (EIP-8141) execution.
 /// This is set when executing a frame transaction and is used by
-/// APPROVE, TXPARAM, FRAMEDATALOAD, and FRAMEDATACOPY opcodes.
+/// APPROVE, TXPARAM, FRAMEDATALOAD, and FRAMEDATACOPY opcodes. What APPROVE granted is
+/// not here but in the state journal ([`crate::call_frame::StateJournal::frame_approvals`]),
+/// since it is rolled back with state.
 #[derive(Debug, Clone)]
 pub struct FrameTxContext {
-    /// Whether the sender has approved (APPROVE scope `APPROVE_EXECUTION` or
-    /// `APPROVE_EXECUTION_AND_PAYMENT`).
-    pub sender_approved: bool,
-    /// The address that approved payment, set by `APPROVE_PAYMENT` or
-    /// `APPROVE_EXECUTION_AND_PAYMENT`. Per the latest EIP-8141 spec this is the
-    /// single source of truth for whether payment has been approved: when this
-    /// is `Some(_)`, the transaction has a `payer`; when `None`, it does not.
-    pub payer_address: Option<Address>,
     /// Per-frame execution results (status, gas_used, logs).
     /// `status` is a `FRAME_RECEIPT_STATUS_*` code (0 = failure, 1 = success,
     /// 3 = skipped due to failed atomic batch).
@@ -889,26 +883,6 @@ pub struct FrameTxContext {
     /// (EIP-8141 §Gas accounting), and `load_tx_param` has no `Environment`
     /// handle to read it from.
     pub blob_base_fee: U256,
-}
-
-impl FrameTxContext {
-    /// Capture the approval state at atomic-batch entry. A batch revert rolls
-    /// back the payer's balance deduction and the sender nonce increment, so
-    /// approvals granted inside the batch must be rolled back with it —
-    /// otherwise a reverted APPROVE would leave the transaction authorized
-    /// by a frame whose effects no longer exist.
-    pub fn approval_snapshot(&self) -> (bool, Option<Address>) {
-        (self.sender_approved, self.payer_address)
-    }
-
-    /// Restore the approval state captured by `approval_snapshot` when the
-    /// enclosing atomic batch reverts. Approvals granted before the batch
-    /// are unaffected (the snapshot includes them).
-    pub fn restore_approvals(&mut self, snapshot: (bool, Option<Address>)) {
-        let (sender_approved, payer_address) = snapshot;
-        self.sender_approved = sender_approved;
-        self.payer_address = payer_address;
-    }
 }
 
 /// Checkpoint into [`StateJournal`] taken by [`VM::enter_prepare_region`] at the start of the
@@ -3067,8 +3041,6 @@ impl<'a> VM<'a> {
         // Initialize FrameTxContext
         let max_gas = frame_tx.max_gas();
         self.frame_tx_context = Some(FrameTxContext {
-            sender_approved: false,
-            payer_address: None,
             frame_results: Vec::new(),
             current_frame_index: 0,
             sig_hash,
@@ -3115,7 +3087,7 @@ impl<'a> VM<'a> {
                 let rollback_res = if let Some(mut cp) = self.tx_level_checkpoint.take() {
                     // Use `tx_restore` below rather than call-level `restore` so a rejected or
                     // aborted frame tx leaves no touched addresses or storage reads in BAL.
-                    cp.bal_checkpoint_idx = 0;
+                    cp.has_bal_checkpoint = false;
                     self.vm.state_journal.rollback(cp, self.vm.db)
                 } else {
                     Ok(())
@@ -3244,7 +3216,6 @@ impl<'a> VM<'a> {
         let mut in_atomic_batch = false;
         let mut batch_start_idx: usize = 0;
         let mut batch_logs_start: usize = 0;
-        let mut batch_approval_snapshot: (bool, Option<Address>) = (false, None);
         let mut batch_bal_checkpoint: Option<BlockAccessListCheckpoint> = None;
         let mut batch_tracer_checkpoint: Option<CallTracerCheckpoint> = None;
         // EIP-8037: snapshot the shared `state_gas_used` at batch entry so a batch
@@ -3329,14 +3300,6 @@ impl<'a> VM<'a> {
                 batch_start_idx = frame_idx;
                 batch_logs_start = all_logs.len();
                 state_gas_used_at_batch_entry = self.state_gas_used;
-                // Snapshot approvals at batch entry: a batch revert must also
-                // roll back approvals granted inside the batch (their balance
-                // and nonce effects are reverted with the substate).
-                batch_approval_snapshot = self
-                    .frame_tx_context
-                    .as_ref()
-                    .map(|c| c.approval_snapshot())
-                    .unwrap_or((false, None));
             }
 
             let ctx = self.frame_tx_context.as_mut().ok_or_else(|| {
@@ -3355,12 +3318,7 @@ impl<'a> VM<'a> {
                 FrameMode::Verify => (entry_point, true),
                 FrameMode::Sender => {
                     // SENDER mode requires sender_approved
-                    let ctx = self.frame_tx_context.as_ref().ok_or_else(|| {
-                        VMError::from(InternalError::Custom(
-                            "missing frame tx context".to_string(),
-                        ))
-                    })?;
-                    if !ctx.sender_approved {
+                    if !self.state_journal.frame_approvals().sender_approved {
                         tx_invalid = true;
                         break;
                     }
@@ -3713,8 +3671,6 @@ impl<'a> VM<'a> {
                 {
                     result.2 = Vec::new();
                 }
-                // Roll back approvals granted inside the reverted batch.
-                ctx.restore_approvals(batch_approval_snapshot);
                 // Remove only logs from the batch, preserving pre-batch logs
                 all_logs.truncate(batch_logs_start);
 
@@ -3764,20 +3720,14 @@ impl<'a> VM<'a> {
         // Post-execution, per EIP-8141: "verify that `payer` has been set
         // (i.e. `payer != None`). If `payer` is set, refund any unpaid gas to
         // the payer. If it is not, the whole transaction is invalid."
-        let ctx = self.frame_tx_context.as_ref().ok_or_else(|| {
-            VMError::from(InternalError::Custom(
-                "missing frame tx context".to_string(),
-            ))
-        })?;
-        if ctx.payer_address.is_none() {
-            tx_invalid = true;
-        }
-
-        if tx_invalid {
-            return Err(VMError::from(
-                crate::errors::TxValidationError::InvalidFrameTransaction,
-            ));
-        }
+        let payer = match self.state_journal.frame_approvals().payer {
+            Some(payer) if !tx_invalid => payer,
+            _ => {
+                return Err(VMError::from(
+                    crate::errors::TxValidationError::InvalidFrameTransaction,
+                ));
+            }
+        };
 
         // Take ownership of frame context
         let ctx = self.frame_tx_context.take().ok_or_else(|| {
@@ -3785,7 +3735,6 @@ impl<'a> VM<'a> {
                 "missing frame tx context".to_string(),
             ))
         })?;
-        let payer = ctx.payer_address.unwrap_or(sender);
 
         // EIP-8141 gas finalization. EIP-3529 storage refunds accumulate into a
         // single transaction-scoped counter across frames — `substate.refunded_gas`,
@@ -3941,7 +3890,7 @@ impl<'a> VM<'a> {
             state_gas_used,
             output: Bytes::new(),
             logs: all_logs,
-            payer_address: ctx.payer_address,
+            payer_address: Some(payer),
             frame_results: Some(ctx.frame_results),
         };
 
@@ -4019,8 +3968,6 @@ impl<'a> VM<'a> {
         let sig_hash = frame_tx.compute_sig_hash();
         let max_gas = frame_tx.max_gas();
         self.frame_tx_context = Some(FrameTxContext {
-            sender_approved: false,
-            payer_address: None,
             frame_results: Vec::new(),
             current_frame_index: 0,
             sig_hash,
@@ -4267,26 +4214,16 @@ impl<'a> VM<'a> {
             self.substate.clear_transient_storage();
 
             // Stop as soon as the payer has been set (the prefix is complete).
-            if self
-                .frame_tx_context
-                .as_ref()
-                .and_then(|c| c.payer_address)
-                .is_some()
-            {
+            if self.state_journal.frame_approvals().payer.is_some() {
                 break;
             }
         }
 
-        let ctx = self.frame_tx_context.as_ref().ok_or_else(|| {
-            VMError::from(InternalError::Custom(
-                "missing frame tx context".to_string(),
-            ))
-        })?;
-
+        let approvals = self.state_journal.frame_approvals();
         Ok(PrefixSimResult {
             any_revert,
-            payer_address: ctx.payer_address,
-            sender_approved: ctx.sender_approved,
+            payer_address: approvals.payer,
+            sender_approved: approvals.sender_approved,
             total_gas_used,
         })
     }
