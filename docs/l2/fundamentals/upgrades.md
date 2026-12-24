@@ -74,6 +74,8 @@ Releases that store the fee config of each block by the hash of the block, in `f
 
 An earlier release can use the same datadir only if going back doesn't cross that change: either it also uses `fee_configs_by_hash`, or no release that uses it has ever started on the datadir. The checkpoints may still have to be deleted. Each `checkpoint_batch_N` directory in the L2 datadir has its database in `generation_K/store`. Releases before that layout look for the database in `checkpoint_batch_N` itself, find none, and go on with an empty one as if it were the state of the batch. So stop the node and delete the `checkpoint_batch_*` directories before starting one of those releases. It creates again the ones it needs.
 
+A sequencer that follows another one keeps the checkpoint of the last batch committed on L1, to go on from it when it takes over, and deletes the ones before the last verified batch. If it doesn't have it by then, because it wasn't running for example, it executes again the blocks after the last checkpoint that it has, or all of them if it has none. That can take long.
+
 ## Replacing the SP1 verifier
 
 A new verification key is enough while the prover stays on the same SP1 version. A new SP1 version can also change the Groth16 circuit its proofs are wrapped in, and an `SP1VerifierGroth16` contract only accepts proofs from its own circuit: it checks the first four bytes of the proof against its `VERIFIER_HASH` and reverts with `WrongVerifierSelector` otherwise. Moving from SP1 5 to SP1 6 is such a change.
