@@ -18,7 +18,7 @@ use ethrex_common::{
     utils::keccak,
 };
 use ethrex_crypto::{Crypto, NativeCrypto};
-use ethrex_quote_engine::{Exchange, Kind, QuoteEngine, State, Update};
+use ethrex_quote_engine::{Exchange, Kind, Lacks, Order, QuoteEngine, State, Update, router};
 use ethrex_storage::{EngineType, Store};
 use ethrex_vm::{Evm, ExecutionResult, backends::ExecutionGasCap};
 use secp256k1::{Message, PublicKey, SECP256K1, SecretKey};
@@ -748,6 +748,13 @@ async fn quotes_follow_the_chain() {
         }
     }
     waits.sort_unstable();
+    let trades = [
+        (USDC, WETH, 3_000 * 1_000_000_000),
+        (WETH, USDC, 2_000 * E18),
+        (ETH, USDC, 500 * E18),
+        (USDC, ETH, 300_000_000_000),
+    ];
+    println!("{:?}", check_swaps(&engine, &trades));
     println!(
         "commit to snapshot, 2 pools moved: median {:?}, worst {:?}",
         waits[waits.len() / 2],
@@ -1108,6 +1115,13 @@ async fn curve_quotes_follow_the_chain() {
     chain.commit(&side).await;
     assert_eq!(engine.update().unwrap().loaded, 5);
     compared += check_curve(&chain, &engine, &side);
+    let trades = [
+        (USDC, USDT, 9_000 * 1_000_000_000),
+        (USDT, DAI, 9_000 * 1_000_000_000),
+        (DAI, USDC, 900_000 * E18),
+        (CRVUSD, USDC, 900_000 * E18),
+    ];
+    println!("{:?}", check_swaps(&engine, &trades));
     println!("Curve quotes compared with real swaps: {compared}, all equal");
 }
 
@@ -1286,10 +1300,60 @@ async fn quotes_of_other_exchanges_follow_the_chain() {
         compared += more;
         fees.push(fee);
     }
+    let trades = [
+        (USDC, WETH, 3_000 * 1_000_000_000),
+        (WETH, USDC, 2_000 * E18),
+        (ETH, USDC, 30 * E18),
+        (USDC, ETH, 30_000_000_000),
+    ];
+    println!("{:?}", check_swaps(&engine, &trades));
     println!("quotes of other exchanges compared with real swaps: {compared}, all equal");
     println!("Slipstream fee by block: {fees:?}, updates {times:?}");
     fees.dedup();
     assert!(fees.len() > 2, "the fee never moved");
+}
+
+/// Builds transactions for trades of these tokens, small to huge and both ways. On the exchanges'
+/// own contracts, each must give exactly what the route promises. Returns the kinds of pool
+/// that took part, with how many swaps there were in each.
+fn check_swaps(engine: &QuoteEngine, trades: &[(&str, &str, u128)]) -> BTreeMap<String, usize> {
+    let mut kinds = BTreeMap::new();
+    for (token_in, token_out, most) in trades {
+        for share in [1, 40, 1_000, 30_000] {
+            let order = Order {
+                token_in: address(token_in),
+                token_out: address(token_out),
+                amount_in: most / share,
+                leg_cost: 0,
+                sender: None,
+                recipient: None,
+                slippage: 0,
+                deadline: None,
+            };
+            let t = Instant::now();
+            let swap = engine
+                .swap(&order)
+                .unwrap_or_else(|e| panic!("{order:?}: {e}"));
+            let took = t.elapsed();
+            let legs = &swap.route.legs;
+            let used: Vec<String> = legs
+                .iter()
+                .map(|leg| {
+                    let kind = format!("{:?}", swap.snapshot.pools[leg.pool].kind);
+                    let loan = if leg.borrowed { " borrowed" } else { "" };
+                    format!("{}{loan}", kind.split(" {").next().unwrap())
+                })
+                .collect();
+            assert_eq!(swap.amount_out, swap.route.amount_out, "{order:?} {used:?}");
+            if share == 1 {
+                println!("swap of {} legs, {} gas, {took:?}", legs.len(), swap.gas);
+            }
+            for kind in used {
+                *kinds.entry(kind).or_default() += 1;
+            }
+        }
+    }
+    kinds
 }
 
 const FLUID_STABLE: &str = "667701e51b4d1ca244f17c78f7ab8744b4c99f9b";
@@ -1336,6 +1400,15 @@ fn fluid_genesis() -> Genesis {
         .unwrap()
         .balance = number(&file["lender_ether"]);
     genesis.alloc.get_mut(&address(EXECUTOR)).unwrap().balance = U256::one() << 100;
+    let deployed = GenesisAccount {
+        code: hex::decode(include_str!("../contracts/Router.hex").trim())
+            .unwrap()
+            .into(),
+        storage: BTreeMap::new(),
+        balance: U256::zero(),
+        nonce: 1,
+    };
+    genesis.alloc.insert(router(), deployed);
     let funds = U256::one() << 100;
     let executor = H256::from(address(EXECUTOR));
     for (token, balances, allowances) in [(USDC, 9, 10), (USDT, 2, 5)] {
@@ -1344,7 +1417,8 @@ fn fluid_genesis() -> Genesis {
             slots.extend(words(&file["usdc"]));
         }
         slots.insert(slot_of(executor, balances), funds);
-        for pool in [FLUID_STABLE, FLUID_ETHER, FLUID_SMALL] {
+        let router = hex::encode(router());
+        for pool in [FLUID_STABLE, FLUID_ETHER, FLUID_SMALL, &router] {
             let by_spender = H256(slot_of(executor, allowances).to_big_endian());
             let slot = keccak([H256::from(address(pool)).0, by_spender.0].concat());
             slots.insert(U256::from_big_endian(&slot.0), funds);
@@ -1460,6 +1534,55 @@ async fn fluid_quotes_follow_the_chain() {
         let (more, less) = check_fluid(&chain, &engine, &head);
         (equal, refused) = (equal + more, refused + less);
     }
+    let trades = [
+        (USDC, USDT, 9_000 * 1_000_000_000),
+        (USDT, USDC, 5_000 * 1_000_000_000),
+        (USDC, ETH, 100_000_000_000),
+        (USDC, WETH, 100_000_000_000),
+        (ETH, USDT, 40 * E18),
+        (WETH, USDC, 40 * E18),
+    ];
+    println!("{:?}", check_swaps(&engine, &trades));
+    // Then for real, in a block.
+    let executor = address(EXECUTOR);
+    let recipient = Address::repeat_byte(0x55);
+    let order = Order {
+        token_in: address(USDC),
+        token_out: address(USDT),
+        amount_in: 2_000_000_000_000,
+        leg_cost: 0,
+        sender: Some(executor),
+        recipient: Some(recipient),
+        slippage: 10,
+        deadline: None,
+    };
+    let swap = engine.swap(&order).unwrap();
+    assert!(!swap.undeployed);
+    let ready = Lacks {
+        balance: false,
+        approval: false,
+    };
+    assert_eq!(swap.lacks, Some(ready));
+    let target: &'static str = hex::encode(swap.to).leak();
+    head = chain
+        .block(&head, &[(target, hex::encode(&swap.data))])
+        .await;
+    chain.commit(&head).await;
+    let view = chain.store.state_view(head.state_root).unwrap().unwrap();
+    let slot = H256(slot_of(recipient.into(), 2).to_big_endian());
+    let got = view.storage_at(address(USDT), slot).unwrap();
+    assert_eq!(got, Some(swap.amount_out.into()));
+    engine.update().unwrap();
+    let stranger = Order {
+        sender: Some(Address::repeat_byte(0x66)),
+        ..order
+    };
+    let swap = engine.swap(&stranger).unwrap();
+    let nothing = Lacks {
+        balance: true,
+        approval: true,
+    };
+    assert_eq!(swap.lacks, Some(nothing));
     println!("Fluid quotes compared with real swaps: {equal} equal, {refused} refused by both");
     println!("updates {times:?}");
 }

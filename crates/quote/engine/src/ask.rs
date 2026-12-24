@@ -25,6 +25,16 @@ const GAS: u64 = 5_000_000;
 /// Seconds between blocks.
 const SLOT: u64 = 12;
 
+/// What is known of the block after `head`.
+pub(crate) fn next_header(head: &BlockHeader) -> BlockHeader {
+    BlockHeader {
+        number: head.number + 1,
+        timestamp: head.timestamp + SLOT,
+        parent_hash: head.hash(),
+        ..head.clone()
+    }
+}
+
 pub(crate) struct NextBlock {
     vm: Evm,
     header: BlockHeader,
@@ -36,12 +46,7 @@ impl NextBlock {
             .map_err(|_| QuoteError::StateUnavailable(head.number))?;
         Ok(Self {
             vm: Evm::new_for_l1(db, Arc::new(NativeCrypto)),
-            header: BlockHeader {
-                number: head.number + 1,
-                timestamp: head.timestamp + SLOT,
-                parent_hash: head.hash(),
-                ..head.clone()
-            },
+            header: next_header(head),
         })
     }
 

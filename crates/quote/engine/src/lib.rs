@@ -19,10 +19,12 @@ mod ask;
 mod curve;
 mod fluid;
 mod load;
+mod swap;
 mod v4;
 
 use arc_swap::ArcSwapOption;
 use ask::NextBlock;
+use bytes::Bytes;
 use ethrex_common::{
     Address, Bloom, BloomInput, H256,
     types::{BlockHeader, Log},
@@ -32,9 +34,10 @@ use ethrex_quote::{
 };
 use ethrex_storage::{StateView, Store, error::StoreError};
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     sync::{Arc, Mutex},
 };
+pub use swap::{Lacks, Order, Swap, SwapError, router};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
@@ -368,6 +371,18 @@ impl Snapshot {
         amount_in: u128,
         leg_cost: u128,
     ) -> Option<Route> {
+        self.route_without(token_in, token_out, amount_in, leg_cost, &[])
+    }
+
+    /// As [`Self::route`], without some of the pools.
+    pub fn route_without(
+        &self,
+        token_in: Address,
+        token_out: Address,
+        amount_in: u128,
+        leg_cost: u128,
+        left_out: &[usize],
+    ) -> Option<Route> {
         let number = |token| {
             let token = as_erc20(token);
             self.tokens.iter().position(|t| *t == token)
@@ -376,15 +391,17 @@ impl Snapshot {
         if token_in == token_out {
             return None;
         }
-        let edges = edges(&self.pools, &self.ends)?;
-        route(
-            &edges,
-            token_in,
-            token_out,
-            amount_in,
-            leg_cost,
-            &self.resting,
-        )
+        let mut edges = edges(&self.pools, &self.ends)?;
+        let kept: Vec<usize> = (0..edges.len()).filter(|i| !left_out.contains(i)).collect();
+        if !left_out.is_empty() {
+            edges = kept.iter().map(|i| edges[*i]).collect();
+        }
+        let resting = &self.resting;
+        let mut route = route(&edges, token_in, token_out, amount_in, leg_cost, resting)?;
+        for leg in &mut route.legs {
+            leg.pool = kept[leg.pool];
+        }
+        Some(route)
     }
 }
 
@@ -430,6 +447,8 @@ pub struct QuoteEngine {
     current: ArcSwapOption<Snapshot>,
     /// Pools found so far. Held while updating, so two updates cannot publish out of order.
     known: Mutex<Known>,
+    /// Where tokens keep what test transactions need, by token and question.
+    slots: Mutex<HashMap<(Address, Bytes), H256>>,
 }
 
 #[derive(Default)]
@@ -457,6 +476,7 @@ impl QuoteEngine {
             pairs,
             current: ArcSwapOption::empty(),
             known: Mutex::default(),
+            slots: Mutex::default(),
         }
     }
 

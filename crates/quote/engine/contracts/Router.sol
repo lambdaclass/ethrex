@@ -1,0 +1,287 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+pragma solidity 0.8.33;
+
+interface IERC20 {
+    function balanceOf(address owner) external view returns (uint256);
+    function allowance(address owner, address spender) external view returns (uint256);
+}
+
+interface IWETH {
+    function deposit() external payable;
+    function withdraw(uint256 amount) external;
+}
+
+interface IV2Pair {
+    function getReserves() external view returns (uint112, uint112, uint32);
+    function swap(uint256 out0, uint256 out1, address to, bytes calldata data) external;
+}
+
+interface IV3Pool {
+    function swap(address to, bool zeroForOne, int256 amount, uint160 limit, bytes calldata data)
+        external
+        returns (int256, int256);
+}
+
+interface ICurvePool {
+    function exchange(int128 i, int128 j, uint256 amount, uint256 minOut) external;
+}
+
+interface IFluidPool {
+    function swapIn(bool zeroForOne, uint256 amount, uint256 minOut, address to)
+        external
+        payable
+        returns (uint256);
+}
+
+struct PoolKey {
+    address currency0;
+    address currency1;
+    uint24 fee;
+    int24 tickSpacing;
+    address hooks;
+}
+
+struct SwapParams {
+    bool zeroForOne;
+    int256 amount;
+    uint160 limit;
+}
+
+interface IV4Manager {
+    function unlock(bytes calldata data) external returns (bytes memory);
+    function swap(PoolKey calldata key, SwapParams calldata params, bytes calldata hookData)
+        external
+        returns (int256);
+    function sync(address currency) external;
+    function settle() external payable returns (uint256);
+    function take(address currency, address to, uint256 amount) external;
+}
+
+/// Runs the routes that `quote_swap` answers with.
+///
+/// The contract has no owner and keeps no tokens between transactions. Whatever is left here, by
+/// mistake or by rounding, goes to whoever asks for it next. It only ever takes tokens from its
+/// caller, so approving it does not let others spend them.
+///
+/// `legs` starts with a byte that tells whether to run inside the Uniswap V4 manager's lock,
+/// which V4 pools and loans need. Then come the swaps, `LEG` bytes each:
+///
+///     0    1   kind, plus FORWARD to sell the pool's first token, plus LOAN if it is not in hand yet
+///     1   20   pool
+///    21   20   token sold, zero if the pool takes ETH itself
+///    41   20   token bought, zero if the pool pays ETH itself
+///    61   16   amount to sell
+///    77   16   what the plan had in hand of that token
+///    93    3   V4: fee; Curve: position of the token sold
+///    96    3   V4: tick spacing; Curve: position of the token bought
+///    99   20   V4: hooks
+///
+/// Earlier swaps can give a little more or less than planned. So a leg sells the planned share of
+/// what is in hand, which is the planned amount if all went as planned. ETH waits as WETH.
+contract Router {
+    address constant WETH = 0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2;
+    IV4Manager constant V4 = IV4Manager(0x000000000004444c5dc75cB358380D2e3dE08A90);
+
+    uint256 constant LEG = 119;
+    uint8 constant FORWARD = 0x80;
+    uint8 constant LOAN = 0x40;
+
+    uint160 constant LOWEST = 4295128740;
+    uint160 constant HIGHEST = 1461446703485210103287273052203988822378723970341;
+
+    /// Transient slots: whether a swap is running, and the V3 pool that may ask to be paid. What
+    /// is owed of a token is kept at the token's own address.
+    uint256 constant BUSY = 0;
+    uint256 constant PAYEE = 1;
+
+    error Late();
+    error Busy();
+    error TooLittle(uint256 out);
+    error NotAllowed();
+    error TokenFailed(address token);
+
+    receive() external payable {}
+
+    /// Sells `amountIn` for at least `minOut`. Address zero stands for ETH, which is sent along.
+    function swap(
+        address tokenIn,
+        uint256 amountIn,
+        address tokenOut,
+        uint256 minOut,
+        address to,
+        uint256 deadline,
+        bytes calldata legs
+    ) external payable returns (uint256 out) {
+        if (block.timestamp > deadline) revert Late();
+        if (load(BUSY) != 0) revert Busy();
+        store(BUSY, 1);
+        if (tokenIn == address(0)) {
+            if (msg.value != amountIn) revert NotAllowed();
+            IWETH(WETH).deposit{value: amountIn}();
+        } else {
+            if (msg.value != 0) revert NotAllowed();
+            callToken(tokenIn, abi.encodeWithSelector(0x23b872dd, msg.sender, address(this), amountIn));
+        }
+        if (legs[0] == 0) run(legs[1:]);
+        else V4.unlock(legs[1:]);
+
+        address held = tokenOut == address(0) ? WETH : tokenOut;
+        out = IERC20(held).balanceOf(address(this));
+        if (out < minOut) revert TooLittle(out);
+        if (tokenOut == address(0)) {
+            IWETH(WETH).withdraw(out);
+            (bool ok,) = to.call{value: out}("");
+            if (!ok) revert TokenFailed(address(0));
+        } else {
+            pay(tokenOut, to, out);
+        }
+        store(BUSY, 0);
+    }
+
+    function unlockCallback(bytes calldata legs) external returns (bytes memory) {
+        if (msg.sender != address(V4) || load(BUSY) == 0) revert NotAllowed();
+        run(legs);
+        for (uint256 at = 0; at < legs.length; at += LEG) {
+            if (uint8(legs[at]) & LOAN == 0) continue;
+            address token = asWeth(address(bytes20(legs[at + 21:])));
+            uint256 owed = load(uint160(token));
+            if (owed == 0) continue;
+            store(uint160(token), 0);
+            settle(token, owed);
+        }
+        return "";
+    }
+
+    function uniswapV3SwapCallback(int256 delta0, int256 delta1, bytes calldata data) external {
+        payPool(delta0, delta1, data);
+    }
+
+    function pancakeV3SwapCallback(int256 delta0, int256 delta1, bytes calldata data) external {
+        payPool(delta0, delta1, data);
+    }
+
+    function payPool(int256 delta0, int256 delta1, bytes calldata data) private {
+        if (load(PAYEE) != uint160(msg.sender)) revert NotAllowed();
+        pay(address(bytes20(data)), msg.sender, uint256(delta0 > 0 ? delta0 : delta1));
+    }
+
+    function run(bytes calldata legs) private {
+        for (uint256 at = 0; at < legs.length; at += LEG) {
+            step(legs[at:at + LEG]);
+        }
+    }
+
+    function step(bytes calldata leg) private {
+        uint8 kind = uint8(leg[0]);
+        address sold = address(bytes20(leg[21:]));
+        uint256 amount = uint128(bytes16(leg[61:]));
+        address token = asWeth(sold);
+        if (kind & LOAN != 0) {
+            store(uint160(token), load(uint160(token)) + amount);
+            V4.take(token, address(this), amount);
+        } else {
+            uint256 planned = uint128(bytes16(leg[77:]));
+            uint256 held = IERC20(token).balanceOf(address(this)) - load(uint160(token));
+            if (held != planned) amount = amount == planned ? held : amount * held / planned;
+        }
+        trade(kind & 0x3f, kind & FORWARD != 0, leg, sold, amount);
+    }
+
+    function trade(uint8 kind, bool forward, bytes calldata leg, address sold, uint256 amount) private {
+        address pool = address(bytes20(leg[1:]));
+        if (kind == 0) {
+            pay(sold, pool, amount);
+            (uint256 from, uint256 to,) = IV2Pair(pool).getReserves();
+            if (!forward) (from, to) = (to, from);
+            uint256 out = amount * 997 * to / (from * 1000 + amount * 997);
+            IV2Pair(pool).swap(forward ? 0 : out, forward ? out : 0, address(this), "");
+        } else if (kind == 1) {
+            store(PAYEE, uint160(pool));
+            IV3Pool(pool).swap(
+                address(this), forward, int256(amount), forward ? LOWEST : HIGHEST, abi.encodePacked(sold)
+            );
+            store(PAYEE, 0);
+        } else if (kind == 2) {
+            tradeV4(forward, leg, sold, amount);
+        } else if (kind == 3) {
+            allow(sold, pool, amount);
+            int128 i = int128(uint128(uint24(bytes3(leg[93:]))));
+            int128 j = int128(uint128(uint24(bytes3(leg[96:]))));
+            ICurvePool(pool).exchange(i, j, amount, 0);
+        } else if (kind == 4) {
+            uint256 value = 0;
+            if (sold == address(0)) {
+                IWETH(WETH).withdraw(amount);
+                value = amount;
+            } else {
+                allow(sold, pool, amount);
+            }
+            uint256 out = IFluidPool(pool).swapIn{value: value}(forward, amount, 0, address(this));
+            if (address(bytes20(leg[41:])) == address(0)) IWETH(WETH).deposit{value: out}();
+        } else {
+            revert NotAllowed();
+        }
+    }
+
+    function tradeV4(bool forward, bytes calldata leg, address sold, uint256 amount) private {
+        address bought = address(bytes20(leg[41:]));
+        PoolKey memory key = PoolKey({
+            currency0: forward ? sold : bought,
+            currency1: forward ? bought : sold,
+            fee: uint24(bytes3(leg[93:])),
+            tickSpacing: int24(uint24(bytes3(leg[96:]))),
+            hooks: address(bytes20(leg[99:]))
+        });
+        int256 delta = V4.swap(key, SwapParams(forward, -int256(amount), forward ? LOWEST : HIGHEST), "");
+        (int256 paid, int256 got) = (delta >> 128, int256(int128(delta)));
+        if (!forward) (paid, got) = (got, paid);
+        settle(sold, uint256(-paid));
+        V4.take(bought, address(this), uint256(got));
+        if (bought == address(0)) IWETH(WETH).deposit{value: uint256(got)}();
+    }
+
+    /// Pays the V4 manager.
+    function settle(address token, uint256 amount) private {
+        if (token == address(0)) {
+            IWETH(WETH).withdraw(amount);
+            V4.settle{value: amount}();
+        } else {
+            V4.sync(token);
+            pay(token, address(V4), amount);
+            V4.settle();
+        }
+    }
+
+    function asWeth(address token) private pure returns (address) {
+        return token == address(0) ? WETH : token;
+    }
+
+    function pay(address token, address to, uint256 amount) private {
+        callToken(token, abi.encodeWithSelector(0xa9059cbb, to, amount));
+    }
+
+    /// Lets a pool take a token from here. There is nothing to take but during a swap.
+    function allow(address token, address pool, uint256 amount) private {
+        if (IERC20(token).allowance(address(this), pool) < amount) {
+            callToken(token, abi.encodeWithSelector(0x095ea7b3, pool, type(uint256).max));
+        }
+    }
+
+    /// Some tokens return nothing where others return true.
+    function callToken(address token, bytes memory data) private {
+        (bool ok, bytes memory answer) = token.call(data);
+        if (!ok || (answer.length != 0 && !abi.decode(answer, (bool)))) revert TokenFailed(token);
+    }
+
+    function load(uint256 slot) private view returns (uint256 value) {
+        assembly ("memory-safe") {
+            value := tload(slot)
+        }
+    }
+
+    function store(uint256 slot, uint256 value) private {
+        assembly ("memory-safe") {
+            tstore(slot, value)
+        }
+    }
+}
