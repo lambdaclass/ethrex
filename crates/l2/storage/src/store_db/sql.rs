@@ -999,12 +999,37 @@ impl StoreEngineRollup for SQLStore {
             .await
     }
 
+    async fn delete_account_updates_by_block_number(
+        &self,
+        block_number: BlockNumber,
+    ) -> Result<(), RollupStoreError> {
+        self.execute(
+            "DELETE FROM account_updates WHERE block_number = ?1",
+            [block_number],
+        )
+        .await
+    }
+
     async fn revert_to_batch(&self, batch_number: u64) -> Result<(), RollupStoreError> {
         // No batch is stored with a number that doesn't fit in an integer of the database.
-        if i64::try_from(batch_number).is_err() {
-            return Ok(());
-        }
-        self.delete_batches_in_tx(">", batch_number, None).await
+        let batch_number = batch_number.min(i64::MAX.unsigned_abs());
+        let conn = self.write_conn.lock().await;
+        let transaction = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .await?;
+        self.delete_batches_in_tx(">", batch_number, Some(&transaction))
+            .await?;
+        // Only the blocks of the batches that are kept are left. A maximum without rows is NULL,
+        // which no number is greater than.
+        transaction
+            .execute(
+                "DELETE FROM account_updates
+                 WHERE block_number > (SELECT COALESCE(MAX(block_number), 0) FROM blocks)",
+                (),
+            )
+            .await?;
+        transaction.commit().await?;
+        Ok(())
     }
 
     async fn store_proof_by_batch_and_type(

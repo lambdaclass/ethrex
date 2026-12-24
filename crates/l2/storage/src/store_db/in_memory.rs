@@ -463,6 +463,16 @@ impl StoreEngineRollup for Store {
         Ok(())
     }
 
+    async fn delete_account_updates_by_block_number(
+        &self,
+        block_number: BlockNumber,
+    ) -> Result<(), RollupStoreError> {
+        self.inner()?
+            .account_updates_by_block_number
+            .remove(&block_number);
+        Ok(())
+    }
+
     async fn store_proof_by_batch_and_type(
         &self,
         batch_number: u64,
@@ -502,9 +512,15 @@ impl StoreEngineRollup for Store {
     }
 
     async fn revert_to_batch(&self, batch_number: u64) -> Result<(), RollupStoreError> {
+        let mut inner = self.inner()?;
         if let Some(first_reverted) = batch_number.checked_add(1) {
-            self.inner()?.delete_batches_from(first_reverted);
+            inner.delete_batches_from(first_reverted);
         }
+        let last_kept_block = inner.batches_by_block.keys().max().copied();
+        let last_kept_block = last_kept_block.unwrap_or_default();
+        inner
+            .account_updates_by_block_number
+            .retain(|block_number, _| *block_number <= last_kept_block);
         Ok(())
     }
 

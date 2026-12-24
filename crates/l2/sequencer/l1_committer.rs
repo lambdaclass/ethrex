@@ -12,7 +12,8 @@ use crate::{
 };
 use bytes::Bytes;
 use ethrex_blockchain::{
-    Blockchain, BlockchainOptions, BlockchainType, L2Config, error::ChainError,
+    Blockchain, BlockchainOptions, BlockchainType, L2Config,
+    error::{ChainError, InvalidBlockError},
 };
 use ethrex_common::utils::keccak;
 use ethrex_common::{
@@ -1253,16 +1254,17 @@ impl L1Committer {
                 get_block_l2_in_messages(&txs, self.store.get_chain_config().chain_id);
 
             // Get block account updates.
-            if let Some(account_updates) = self
+            let account_updates = self
                 .rollup_store
                 .get_account_updates_by_block_number(block_to_commit_number)
-                .await?
-            {
+                .await?;
+            let are_stored = account_updates.is_some();
+            let is_applied = if let Some(account_updates) = account_updates {
                 // The checkpoint store's state corresponds to the parent state of
                 // the first block of the batch. Therefore, we need to apply the
                 // account updates of each block as we go, to be able to continue
                 // re-executing the next blocks in the batch.
-                checkpoint_blockchain.apply_and_store_block(
+                match checkpoint_blockchain.apply_and_store_block(
                     potential_batch_block.clone(),
                     &account_updates,
                     BlockExecutionResult {
@@ -1274,13 +1276,27 @@ impl L1Committer {
                         tx_gas_breakdowns: Vec::new(),
                         precomputed_receipts_root_and_bloom: None,
                     },
-                )?;
+                ) {
+                    Ok(()) => true,
+                    // They are stored by the number of the block, so they can be the ones of another
+                    // block that was at its height. The state root is checked before anything is
+                    // stored, so the checkpoint still has the parent's state.
+                    Err(ChainError::InvalidBlock(InvalidBlockError::StateRootMismatch)) => {
+                        warn!(
+                            "The account updates stored for block {block_to_commit_number} don't lead to the state root of {potential_batch_block_hash:#x}, falling back to re-execution"
+                        );
+                        false
+                    }
+                    Err(e) => return Err(e.into()),
+                }
             } else {
                 warn!(
                     "Could not find execution cache result for block {}, falling back to re-execution",
                     last_added_block_number + 1
                 );
-
+                false
+            };
+            if !is_applied {
                 // Update blockchain with the block's fee config
                 let fee_config = self
                     .rollup_store
@@ -1307,8 +1323,14 @@ impl L1Committer {
                     *fee_config_guard = fee_config;
                 }
 
-                checkpoint_blockchain.add_block_pipeline(potential_batch_block.clone(), None)?
-            };
+                checkpoint_blockchain.add_block_pipeline(potential_batch_block.clone(), None)?;
+
+                if are_stored {
+                    self.rollup_store
+                        .delete_account_updates_by_block_number(block_to_commit_number)
+                        .await?;
+                }
+            }
 
             // Accumulate block data with the rest of the batch.
             acc_l1_in_messages.extend(l1_in_messages.clone());
@@ -3267,7 +3289,9 @@ pub(crate) mod tests {
     mod on_disk {
         use super::*;
         use crate::sequencer::utils::read_trusted_block_by_hash;
-        use ethrex_common::types::{compute_transactions_root, validate_block_body};
+        use ethrex_common::types::{
+            AccountInfo, AccountUpdate, compute_transactions_root, validate_block_body,
+        };
         use ethrex_storage_rollup::SQLStore;
         use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -4393,6 +4417,58 @@ pub(crate) mod tests {
             done.store(true, Ordering::Relaxed);
             reorgs.await.unwrap();
             assert_eq!(blocks_seen.len(), 2);
+        }
+
+        /// They are stored by the number of the block, and another one can have been at its height.
+        #[tokio::test]
+        async fn account_updates_of_another_block_are_not_used() {
+            let mut h = harness().await;
+            h.build_blocks(3).await;
+            let updates_of_another = AccountUpdate {
+                address: RECIPIENT,
+                info: Some(AccountInfo {
+                    balance: 100.into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            for number in [2, 3] {
+                h.rollup_store()
+                    .store_account_updates_by_block_number(number, vec![updates_of_another.clone()])
+                    .await
+                    .unwrap();
+            }
+            let updates = async |h: &Harness, number| {
+                let updates = h.rollup_store().get_account_updates_by_block_number(number);
+                updates.await.unwrap()
+            };
+
+            // Nothing leads to this state root.
+            let head = h.header(3);
+            let mut block = h.block(3).await;
+            let receipts = h.committer.block_receipts(&block).await.unwrap();
+            block.header.state_root = H256::repeat_byte(1);
+            h.replace_block_with(block, receipts).await;
+            let result = h.committer.produce_batch(1, &h.header(0)).await;
+            assert!(matches!(
+                result,
+                Err(CommitterError::ChainError(ChainError::InvalidBlock(
+                    InvalidBlockError::StateRootMismatch
+                )))
+            ));
+            assert!(!h.rollup_store().contains_batch(&1).await.unwrap());
+            assert!(updates(&h, 3).await.is_some());
+
+            h.make_canonical(&head).await;
+            let produced = h.committer.produce_batch(1, &h.header(0)).await.unwrap();
+
+            let (batch, batch_head) = produced.unwrap();
+            assert_eq!(batch_head, head);
+            for number in [2, 3] {
+                assert_eq!(updates(&h, number).await, None);
+            }
+            let reopened = h.reopen_current_checkpoint().await;
+            h.assert_holds_batch(&reopened, &batch).await;
         }
 
         /// Its parent can have been replaced after it was added to the batch.
