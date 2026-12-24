@@ -41,8 +41,8 @@ use ethrex_storage::{
 };
 use ethrex_trie::Trie;
 use ethrex_vm::{
-    Evm, ParentHashWrite, SimTxConfig, SimulationTxError, TRACE_TRANSFER_ADDRESS, TxResult,
-    TxValidationError, VmDatabase,
+    Evm, ExecutionReport, ParentHashWrite, SimTxConfig, SimulationTxError, TRACE_TRANSFER_ADDRESS,
+    TxResult, TxValidationError, VmDatabase,
     backends::levm::{get_max_allowed_gas_limit, validate_blob_hash_list},
     system_contracts::HISTORY_STORAGE_ADDRESS,
 };
@@ -62,10 +62,18 @@ use crate::{
 pub const MAX_SIMULATE_BLOCKS: u64 = 256;
 /// Timestamp increment for blocks without an explicit `time` override.
 const SIMULATED_BLOCK_TIME: u64 = 12;
-/// Most bytes the private overlays of one simulation's inline-Merkle branch may take (see
-/// [`ethrex_storage::Store::begin_flat_v2_preview_branch`]), so that a request cannot grow
-/// the node's memory without bound; a request past it fails.
-const SIMULATION_BRANCH_OVERLAY_BYTES: usize = 64 * 1024 * 1024;
+/// Most bytes one simulation may take to compute its state roots, in the private overlays of an
+/// inline-Merkle branch (see [`ethrex_storage::Store::begin_flat_v2_preview_branch`]) or in the
+/// tries it changes in memory, so that a request cannot grow the node's memory without bound; a
+/// request past it fails.
+const SIMULATION_OVERLAY_BYTES: usize = 64 * 1024 * 1024;
+/// The least bytes an account, and a storage slot, written by a simulation takes in the tries it
+/// changes in memory: a leaf of its own.
+const MIN_TRIE_ACCOUNT_BYTES: usize = 128;
+const MIN_TRIE_SLOT_BYTES: usize = 160;
+/// Most bytes the return data, revert data and logs of all the calls of one simulation may take;
+/// a request past it fails.
+const SIMULATION_RESULT_BYTES: usize = 64 * 1024 * 1024;
 
 /// One entry of `blockStateCalls`, with overrides already converted to
 /// engine-level types by the RPC layer.
@@ -482,25 +490,89 @@ struct SimulatedStateRoots {
     /// Each open storage trie with its root, kept so a block that changes an account
     /// but none of its slots reuses the root instead of hashing the trie again.
     storage_tries: rustc_hash::FxHashMap<Address, (Trie, H256)>,
+    /// Most bytes the nodes of the tries held in memory may take.
+    max_bytes: usize,
+    /// The bytes they took when last measured.
+    measured_bytes: usize,
+    /// The least bytes what was written since takes.
+    unmeasured_bytes: usize,
+}
+
+/// The least bytes `accounts` accounts and `slots` storage slots written take in tries.
+fn least_trie_bytes(accounts: usize, slots: usize) -> usize {
+    accounts
+        .saturating_mul(MIN_TRIE_ACCOUNT_BYTES)
+        .saturating_add(slots.saturating_mul(MIN_TRIE_SLOT_BYTES))
+}
+
+/// The error for a simulation that needs more than `limit` bytes for its state roots.
+fn overlay_budget_exceeded(limit: usize) -> SimulationError {
+    store_error(StoreError::PreviewOverlayBudgetExceeded { limit })
 }
 
 impl SimulatedStateRoots {
     /// The tries of state `base_root`, or `None` when the node does not hold it.
-    fn open(store: &Store, base_root: H256) -> Result<Option<Self>, SimulationError> {
+    fn open(
+        store: &Store,
+        base_root: H256,
+        max_bytes: usize,
+    ) -> Result<Option<Self>, SimulationError> {
         let Some(base) = store.state_view(base_root).map_err(internal)? else {
             return Ok(None);
         };
-        Self::over(Arc::new(base)).map(Some)
+        Self::over(Arc::new(base), max_bytes).map(Some)
     }
 
-    /// The tries of the state `base` reads.
-    fn over(base: Arc<StateView>) -> Result<Self, SimulationError> {
+    /// The tries of the state `base` reads, held to `max_bytes` in memory.
+    fn over(base: Arc<StateView>, max_bytes: usize) -> Result<Self, SimulationError> {
         let state_trie = base.open_working_state_trie().map_err(internal)?;
         Ok(Self {
             base,
             state_trie,
             storage_tries: Default::default(),
+            max_bytes,
+            measured_bytes: 0,
+            unmeasured_bytes: 0,
         })
+    }
+
+    /// Fails when `accounts` more accounts and `slots` more storage slots cannot fit, taking the
+    /// least they may.
+    fn ensure_rows_fit(&self, accounts: usize, slots: usize) -> Result<(), SimulationError> {
+        let least = self
+            .measured_bytes
+            .saturating_add(self.unmeasured_bytes)
+            .saturating_add(least_trie_bytes(accounts, slots));
+        if least > self.max_bytes {
+            return Err(overlay_budget_exceeded(self.max_bytes));
+        }
+        Ok(())
+    }
+
+    /// Notes an account and `slots` of its storage slots as written, and measures the tries
+    /// again, failing if they take too much, once enough was written since they last were: each
+    /// write may bring in many times its own size in nodes. Measuring walks every node in memory,
+    /// so it is not done at every write.
+    fn note_written(&mut self, slots: usize) -> Result<(), SimulationError> {
+        self.unmeasured_bytes = self
+            .unmeasured_bytes
+            .saturating_add(least_trie_bytes(1, slots));
+        if self.unmeasured_bytes < self.max_bytes / 512 {
+            return Ok(());
+        }
+        let tries = std::iter::once(&self.state_trie)
+            .chain(self.storage_tries.values().map(|(trie, _)| trie));
+        let mut bytes = 0usize;
+        for trie in tries {
+            bytes = trie
+                .root
+                .estimated_in_memory_bytes_bounded(self.max_bytes.saturating_sub(bytes))
+                .map(|trie_bytes| bytes.saturating_add(trie_bytes))
+                .ok_or_else(|| overlay_budget_exceeded(self.max_bytes))?;
+        }
+        self.measured_bytes = bytes;
+        self.unmeasured_bytes = 0;
+        Ok(())
     }
 
     /// The root after applying `changes`, one block's, whose cumulative result `overlay`
@@ -514,6 +586,11 @@ impl SimulatedStateRoots {
     ) -> Result<H256, SimulationError> {
         if changes.0.is_empty() {
             return Ok(parent_root);
+        }
+        // Rows the tries already hold cost nothing more, so what they hold is not added.
+        let slots = changes.0.values().map(|touched| touched.written.len());
+        if least_trie_bytes(changes.0.len(), slots.sum()) > self.max_bytes {
+            return Err(overlay_budget_exceeded(self.max_bytes));
         }
         let mut storage_roots = Vec::with_capacity(changes.0.len());
         for (&address, touched) in &changes.0 {
@@ -579,6 +656,7 @@ impl SimulatedStateRoots {
             self.state_trie
                 .insert(hashed_address, account.encode_to_vec())
                 .map_err(internal)?;
+            self.note_written(touched.written.len())?;
         }
         for (address, storage_root) in storage_roots {
             overlay.record_storage_root(address, storage_root);
@@ -598,8 +676,9 @@ enum StateRootSource {
     /// chain.
     Branch(Box<dyn InlineMerkleV2PreviewBranch>),
     /// The cumulative changes applied to the base block's trie, when no snapshot of the base
-    /// state opens. Records no storage roots, so reads fall back to the conservative ones.
-    Cumulative { base_hash: H256 },
+    /// state opens. Records no storage roots, so reads fall back to the conservative ones. All
+    /// that a simulation wrote takes at most `max_bytes`, taking the least it may.
+    Cumulative { base_hash: H256, max_bytes: usize },
     /// Inline-Merkle storage that does not hold the base block: only a step that changes
     /// nothing has a root.
     Unavailable,
@@ -607,12 +686,18 @@ enum StateRootSource {
 
 impl StateRootSource {
     /// Fails with a client limit when state overrides changing `accounts` accounts and writing
-    /// `slots` storage slots cannot fit what is left of the branch's overlay budget, checked
-    /// before their updates are built; the other sources keep no budget.
+    /// `slots` storage slots cannot fit what is left of the memory allowed, checked before their
+    /// updates are built.
     fn ensure_overrides_fit(&self, accounts: usize, slots: usize) -> Result<(), SimulationError> {
         match self {
             Self::Branch(branch) => branch.ensure_rows_fit(accounts, slots).map_err(store_error),
-            Self::Tries(_) | Self::Cumulative { .. } | Self::Unavailable => Ok(()),
+            Self::Tries(tries) => tries.ensure_rows_fit(accounts, slots),
+            Self::Cumulative { max_bytes, .. }
+                if least_trie_bytes(accounts, slots) > *max_bytes =>
+            {
+                Err(overlay_budget_exceeded(*max_bytes))
+            }
+            Self::Cumulative { .. } | Self::Unavailable => Ok(()),
         }
     }
 
@@ -640,16 +725,41 @@ impl StateRootSource {
                 }
                 Ok(root)
             }
-            Self::Cumulative { base_hash } => Ok(store
-                .apply_account_updates_batch(*base_hash, &overlay.updates_vec())
-                .map_err(store_error)?
-                .ok_or_else(|| SimulationError::Internal("base block state not found".to_string()))?
-                .state_trie_hash),
+            Self::Cumulative {
+                base_hash,
+                max_bytes,
+            } => {
+                let updates = overlay.updates_vec();
+                let slots = updates
+                    .iter()
+                    .map(|update| update.added_storage.len())
+                    .sum();
+                if least_trie_bytes(updates.len(), slots) > *max_bytes {
+                    return Err(overlay_budget_exceeded(*max_bytes));
+                }
+                Ok(store
+                    .apply_account_updates_batch(*base_hash, &updates)
+                    .map_err(store_error)?
+                    .ok_or_else(|| {
+                        SimulationError::Internal("base block state not found".to_string())
+                    })?
+                    .state_trie_hash)
+            }
             Self::Unavailable => Err(SimulationError::Internal(
                 "base block state not found".to_string(),
             )),
         }
     }
+}
+
+/// The bytes the output and the logs of a call take while its simulation goes on.
+fn result_bytes(report: &ExecutionReport) -> usize {
+    let logs = report.logs.iter().map(|log| {
+        size_of::<Log>()
+            .saturating_add(log.topics.len().saturating_mul(size_of::<H256>()))
+            .saturating_add(log.data.len())
+    });
+    logs.fold(report.output.len(), usize::saturating_add)
 }
 
 /// Writes `value` to slot `key` of `trie`, a zero removing it.
@@ -955,6 +1065,7 @@ struct BlockRun {
     calls: Vec<SimulatedCallResult>,
     updates: Vec<AccountUpdate>,
     budget_remaining: u64,
+    result_bytes_left: usize,
 }
 
 /// A block that ran and whose state root, and so its hash and its child's `parentHash`, are
@@ -988,6 +1099,8 @@ struct Simulation<'a> {
     cancellation: Cancellation,
     /// What is left of the request's gas allowance.
     budget_remaining: u64,
+    /// What is left of [`SIMULATION_RESULT_BYTES`].
+    result_bytes_left: usize,
     /// The state after the blocks run so far: `overlay` over the base state.
     db: SimulationVmDatabase<StoreVmDatabase>,
     overlay: Arc<SharedSimulationOverlay>,
@@ -1081,6 +1194,7 @@ impl Simulation<'_> {
         pre_execution_root: H256,
     ) -> Result<(), SimulationError> {
         self.budget_remaining = run.budget_remaining;
+        self.result_bytes_left = run.result_bytes_left;
         let mut overlay = self.overlay.write().map_err(internal)?;
         for update in run.updates {
             changes.merge(&mut overlay, update);
@@ -1319,6 +1433,7 @@ impl Simulation<'_> {
             ..Default::default()
         };
         let mut budget_remaining = self.budget_remaining;
+        let mut result_bytes_left = self.result_bytes_left;
         let mut blob_gas_used: u64 = 0;
         let mut cumulative_gas_spent: u64 = 0;
 
@@ -1357,6 +1472,13 @@ impl Simulation<'_> {
                 Err(SimulationTxError::Evm(evm_error)) => return Err(internal(evm_error)),
             };
 
+            result_bytes_left = result_bytes_left
+                .checked_sub(result_bytes(&report))
+                .ok_or_else(|| {
+                    SimulationError::ClientLimit(format!(
+                        "call results exceed {SIMULATION_RESULT_BYTES} bytes"
+                    ))
+                })?;
             gas_tally.add(report.gas_used, report.state_gas_used);
             budget_remaining = budget_remaining.saturating_sub(report.gas_used);
             blob_gas_used += (tx.blob_versioned_hashes().len() * GAS_PER_BLOB as usize) as u64;
@@ -1468,6 +1590,7 @@ impl Simulation<'_> {
             calls,
             updates,
             budget_remaining,
+            result_bytes_left,
         })
     }
 
@@ -1615,18 +1738,18 @@ impl Blockchain {
         self.simulate_v1_with(
             request,
             Strategy::of(&self.options.r#type),
-            SIMULATION_BRANCH_OVERLAY_BYTES,
+            SIMULATION_OVERLAY_BYTES,
         )
         .map(|(blocks, _)| blocks)
     }
 
-    /// [`Self::simulate_v1`] run as `strategy` says, with at most `branch_overlay_bytes` for the
-    /// overlays of its branch on inline-Merkle storage.
+    /// [`Self::simulate_v1`] run as `strategy` says, with at most `overlay_bytes` to compute its
+    /// state roots (see [`SIMULATION_OVERLAY_BYTES`]).
     fn simulate_v1_with(
         &self,
         request: SimulationRequest,
         strategy: Strategy,
-        branch_overlay_bytes: usize,
+        overlay_bytes: usize,
     ) -> Result<(Vec<SimulatedBlock>, RunStats), SimulationError> {
         let base = request.base;
         let base_hash = base.hash();
@@ -1658,7 +1781,7 @@ impl Blockchain {
                     base_hash,
                     base.state_root,
                     max_depth.max(1),
-                    branch_overlay_bytes,
+                    overlay_bytes,
                 )
                 .map_err(store_error)?
             {
@@ -1667,11 +1790,19 @@ impl Blockchain {
             }
         } else {
             match store_db.state_view() {
-                Some(view) => StateRootSource::Tries(SimulatedStateRoots::over(view.clone())?),
-                None => match SimulatedStateRoots::open(&self.storage, base.state_root)? {
-                    Some(tries) => StateRootSource::Tries(tries),
-                    None => StateRootSource::Cumulative { base_hash },
-                },
+                Some(view) => {
+                    StateRootSource::Tries(SimulatedStateRoots::over(view.clone(), overlay_bytes)?)
+                }
+                None => {
+                    match SimulatedStateRoots::open(&self.storage, base.state_root, overlay_bytes)?
+                    {
+                        Some(tries) => StateRootSource::Tries(tries),
+                        None => StateRootSource::Cumulative {
+                            base_hash,
+                            max_bytes: overlay_bytes,
+                        },
+                    }
+                }
             }
         };
         // Changed between blocks under the databases and EVMs that read through it.
@@ -1693,6 +1824,7 @@ impl Blockchain {
             } else {
                 request.gas_cap
             },
+            result_bytes_left: SIMULATION_RESULT_BYTES,
             db: SimulationVmDatabase::new(store_db, overlay.clone()),
             overlay,
             evm: None,
@@ -2052,9 +2184,10 @@ mod state_root_tests {
     async fn incremental_roots_match_the_cumulative_application() {
         let (store, genesis) = store_at_genesis().await;
         let blocks = root_test_blocks();
-        let mut roots = SimulatedStateRoots::open(&store, genesis.state_root)
-            .unwrap()
-            .unwrap();
+        let mut roots =
+            SimulatedStateRoots::open(&store, genesis.state_root, SIMULATION_OVERLAY_BYTES)
+                .unwrap()
+                .unwrap();
         let mut overlay = SimulationOverlay::new(genesis.number);
         let mut applied = Vec::new();
         let mut parent_root = genesis.state_root;
@@ -2119,6 +2252,77 @@ mod state_root_tests {
         ]
     }
 
+    /// Applies blocks that each write `slots` new slots of one account to `source` until it
+    /// refuses one, which it has to do for lack of room before `most_slots` are written, and
+    /// returns the slots written by then.
+    fn slots_until_refused(
+        store: &Store,
+        mut source: StateRootSource,
+        base_root: H256,
+        slots: u64,
+        most_slots: usize,
+    ) -> usize {
+        let mut overlay = SimulationOverlay::new(0);
+        let mut root = base_root;
+        for block in 0..=most_slots as u64 / slots {
+            let mut changes = BlockChanges::default();
+            let written: Vec<_> = (0..slots).map(|slot| (block * slots + slot, 1)).collect();
+            changes.merge(&mut overlay, update(0xc, None, &written, false));
+            match source.apply(store, &mut overlay, &changes, root) {
+                Ok(next) => root = next,
+                Err(SimulationError::ClientLimit(message)) => {
+                    assert!(message.contains("overlay"), "{message}");
+                    return (block * slots) as usize;
+                }
+                Err(other) => panic!("{other:?}"),
+            }
+        }
+        panic!("never refused");
+    }
+
+    /// A simulation's tries SHALL be held to their budget by the memory their nodes take, which
+    /// is several times what the slots written take at the least, and so SHALL state overrides
+    /// before any is applied. Where there are no tries to measure, the changes themselves SHALL be
+    /// held to it.
+    #[tokio::test]
+    async fn tries_and_cumulative_changes_are_held_to_the_overlay_budget() {
+        const BUDGET: usize = 1024 * 1024;
+        let (store, genesis) = store_at_genesis().await;
+        let tries = || {
+            StateRootSource::Tries(
+                SimulatedStateRoots::open(&store, genesis.state_root, BUDGET)
+                    .unwrap()
+                    .unwrap(),
+            )
+        };
+        let cumulative = || StateRootSource::Cumulative {
+            base_hash: genesis.hash(),
+            max_bytes: BUDGET,
+        };
+        let most_slots = BUDGET / MIN_TRIE_SLOT_BYTES;
+        for source in [tries(), cumulative()] {
+            assert!(source.ensure_overrides_fit(1, most_slots - 1).is_ok());
+            assert!(matches!(
+                source.ensure_overrides_fit(1, most_slots),
+                Err(SimulationError::ClientLimit(_))
+            ));
+        }
+
+        let in_tries = slots_until_refused(&store, tries(), genesis.state_root, 100, most_slots);
+        assert!(
+            (500..most_slots / 2).contains(&in_tries),
+            "{in_tries} of {most_slots}"
+        );
+        // One step is refused too, before it is applied when its rows alone are too many.
+        for slots in [most_slots as u64 / 2, most_slots as u64 + 1] {
+            let in_one = slots_until_refused(&store, tries(), genesis.state_root, slots, 0);
+            assert_eq!(in_one, 0, "{slots}");
+        }
+        let in_changes =
+            slots_until_refused(&store, cumulative(), genesis.state_root, 1_000, most_slots);
+        assert_eq!(in_changes, most_slots / 1_000 * 1_000);
+    }
+
     /// On inline-Merkle storage, each block's root from a branch that takes only that block's
     /// changes SHALL equal the root the commit path previews applying every update of every
     /// block so far, in order, to the base state, and the root the base state's tries give in
@@ -2149,13 +2353,13 @@ mod state_root_tests {
                     genesis.hash(),
                     genesis.state_root,
                     blocks.len(),
-                    SIMULATION_BRANCH_OVERLAY_BYTES,
+                    SIMULATION_OVERLAY_BYTES,
                 )
                 .unwrap()
                 .unwrap(),
         );
         let mut tries = StateRootSource::Tries(
-            SimulatedStateRoots::open(&tries_store, genesis.state_root)
+            SimulatedStateRoots::open(&tries_store, genesis.state_root, SIMULATION_OVERLAY_BYTES)
                 .unwrap()
                 .unwrap(),
         );
@@ -2225,14 +2429,14 @@ mod state_root_tests {
                         genesis.hash(),
                         genesis.state_root,
                         steps.len(),
-                        SIMULATION_BRANCH_OVERLAY_BYTES,
+                        SIMULATION_OVERLAY_BYTES,
                     )
                     .unwrap()
                     .unwrap(),
             )
         } else {
             StateRootSource::Tries(
-                SimulatedStateRoots::open(store, genesis.state_root)
+                SimulatedStateRoots::open(store, genesis.state_root, SIMULATION_OVERLAY_BYTES)
                     .unwrap()
                     .unwrap(),
             )
@@ -2354,9 +2558,10 @@ mod state_root_tests {
     #[tokio::test]
     async fn unchanged_and_reverted_blocks_keep_their_roots() {
         let (store, genesis) = store_at_genesis().await;
-        let mut roots = SimulatedStateRoots::open(&store, genesis.state_root)
-            .unwrap()
-            .unwrap();
+        let mut roots =
+            SimulatedStateRoots::open(&store, genesis.state_root, SIMULATION_OVERLAY_BYTES)
+                .unwrap()
+                .unwrap();
         let mut overlay = SimulationOverlay::new(genesis.number);
         let sentinel = H256::repeat_byte(0x77);
         assert_eq!(
@@ -2391,7 +2596,7 @@ mod state_root_tests {
     async fn a_missing_base_state_opens_no_tries() {
         let (store, _) = store_at_genesis().await;
         assert!(
-            SimulatedStateRoots::open(&store, H256::repeat_byte(0x42))
+            SimulatedStateRoots::open(&store, H256::repeat_byte(0x42), SIMULATION_OVERLAY_BYTES)
                 .unwrap()
                 .is_none()
         );
@@ -2462,7 +2667,7 @@ mod state_root_tests {
 mod inline_merkle_simulation_tests {
     use super::*;
     use crate::vm::synthetic_code;
-    use ethrex_common::types::{Genesis, GenesisAccount};
+    use ethrex_common::types::{Code, Genesis, GenesisAccount};
     use ethrex_storage::{EngineType, StoreConfig};
     use ethrex_vm::system_contracts::{
         BEACON_ROOTS_ADDRESS, CONSOLIDATION_REQUEST_PREDEPLOY_ADDRESS, SYSTEM_ADDRESS,
@@ -2843,7 +3048,7 @@ mod inline_merkle_simulation_tests {
         let run = |blockchain: &Blockchain, strategy| match blockchain.simulate_v1_with(
             request.clone(),
             strategy,
-            SIMULATION_BRANCH_OVERLAY_BYTES,
+            SIMULATION_OVERLAY_BYTES,
         ) {
             Ok((blocks, stats)) => (Ok(blocks), stats),
             Err(error) => (Err(format!("{error:?}")), RunStats::default()),
@@ -4088,13 +4293,14 @@ mod inline_merkle_simulation_tests {
         assert_untouched(&store, head, &base);
     }
 
-    /// A request whose changes outgrow the branch's overlay budget SHALL fail with a client
-    /// limit, refused before the branch builds anything since the rows alone are too many, and
-    /// one cancelled before it starts SHALL stop, both leaving the canonical state untouched.
+    /// A request whose changes outgrow the overlay budget SHALL fail with a client limit, on a
+    /// branch and on tries, refused before either builds anything since the rows alone are too
+    /// many, and one cancelled before it starts SHALL stop, both leaving the canonical state
+    /// untouched.
     #[tokio::test]
     async fn an_oversized_or_cancelled_simulation_fails_without_touching_the_state() {
         let dir = tempfile::tempdir().unwrap();
-        let (_, inline, store, base) = stores(l1_genesis(false), dir.path()).await;
+        let (memory, inline, store, base) = stores(l1_genesis(false), dir.path()).await;
         let head = store.inline_merkle_v2_head_block();
 
         let replacement: BTreeMap<H256, U256> = (1..=450_000u64)
@@ -4110,13 +4316,15 @@ mod inline_merkle_simulation_tests {
                 },
             )],
         );
-        let err = inline
-            .simulate_v1(request(&base, vec![oversized], false))
-            .unwrap_err();
-        assert!(
-            matches!(&err, SimulationError::ClientLimit(message) if message.contains("overlay")),
-            "{err:?}"
-        );
+        for blockchain in [&memory, &inline] {
+            let err = blockchain
+                .simulate_v1(request(&base, vec![oversized.clone()], false))
+                .unwrap_err();
+            assert!(
+                matches!(&err, SimulationError::ClientLimit(message) if message.contains("overlay")),
+                "{err:?}"
+            );
+        }
         assert_untouched(&store, head, &base);
 
         let cancelled = Arc::new(AtomicBool::new(true));
@@ -4128,6 +4336,45 @@ mod inline_merkle_simulation_tests {
             "{err:?}"
         );
         assert_untouched(&store, head, &base);
+    }
+
+    /// The output of all the calls of a request together, whether they return or revert it and in
+    /// one block or several, SHALL not take more than [`SIMULATION_RESULT_BYTES`].
+    #[tokio::test]
+    async fn results_past_their_budget_fail_the_request() {
+        const MIB: usize = 1024 * 1024;
+        let dir = tempfile::tempdir().unwrap();
+        let (memory, _, _, base) = stores(l1_genesis(false), dir.path()).await;
+        for exit in [0xf3, 0xfd] {
+            // RETURN or REVERT with the first MiB of memory.
+            let code = Code::from_bytecode(
+                Bytes::from(vec![0x62, 0x10, 0x00, 0x00, 0x60, 0x00, exit]),
+                &NativeCrypto,
+            );
+            let run = |blocks: usize, calls: usize| {
+                let mut call = store_call(STORE_CONTRACT, 0, 0, false);
+                call.gas = Some(3_000_000);
+                let mut block = with_overrides(
+                    spec(vec![call; calls]),
+                    [(
+                        STORE_CONTRACT,
+                        StateOverride {
+                            code: Some((code.hash, code.clone())),
+                            ..Default::default()
+                        },
+                    )],
+                );
+                block.overrides.gas_limit = Some(1_000_000_000);
+                memory.simulate_v1(request(&base, vec![block; blocks], false))
+            };
+            assert_eq!(run(2, 1).unwrap().len(), 2);
+            let calls = SIMULATION_RESULT_BYTES / MIB / 4 + 1;
+            let err = run(4, calls).unwrap_err();
+            assert!(
+                matches!(&err, SimulationError::ClientLimit(message) if message.contains("results")),
+                "{err:?}"
+            );
+        }
     }
 
     /// Tells `reached` when the first span named `name` opens on a thread it is the default
