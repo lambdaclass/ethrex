@@ -3,12 +3,11 @@ use std::sync::Arc;
 
 use crate::rlpx::{
     eth::transactions::{
-        BroadcastTxView, MAX_POOLED_TRANSACTIONS_BYTES, MAX_POOLED_TX_LOOKUPS,
-        POOLED_TX_SIZE_TOLERANCE, PooledHandleOutcome, decode_announced_txs, filter_announced,
+        BroadcastTxView, MAX_POOLED_TRANSACTIONS_BYTES, POOLED_TX_SIZE_TOLERANCE,
+        PooledHandleOutcome, decode_announced_txs, decode_pooled_transactions, filter_announced,
         handle_pooled_transactions_bounded,
     },
     message::RLPxMessage,
-    snap::decode_bounded_list,
     tx_admission::TxAdmissionLimiter,
     utils::{snappy_compress, snappy_decompress, snappy_decompress_bounded},
 };
@@ -520,9 +519,7 @@ impl RLPxMessage for PooledTransactions72 {
         let decompressed_data = snappy_decompress_bounded(msg_data, MAX_POOLED_TRANSACTIONS_BYTES)?;
         let decoder = Decoder::new(&decompressed_data)?;
         let (id, decoder): (u64, _) = decoder.decode_field("request-id")?;
-        // As many as the longest request sent names.
-        let (pooled_transactions, _) =
-            decode_bounded_list(decoder, "pooledTransactions", MAX_POOLED_TX_LOOKUPS)?;
+        let pooled_transactions = decode_pooled_transactions(decoder)?;
 
         Ok(Self::new(id, pooled_transactions))
     }
@@ -535,6 +532,7 @@ mod tests {
     /// A response has no more transactions than a request asks for.
     #[test]
     fn pooled_transactions_with_too_many_transactions_are_refused() {
+        use crate::rlpx::eth::transactions::MAX_POOLED_TX_LOOKUPS;
         use crate::rlpx::utils::test_rlp::{list_of, message};
         let transaction = Transaction::LegacyTransaction(Default::default()).encode_to_vec();
         let decode =

@@ -63,49 +63,6 @@ const _: () = assert!(
 /// peer, where [`decode_leading_hashes`] can just drop what goes unanswered.
 pub(crate) const CODEC_MAX_TRIE_NODE_PATHS: usize = 8 * MAX_SERVE_LOOKUPS;
 
-/// Zero-allocation pre-scan counting RLP list elements up to `max_items`.
-pub(crate) fn count_bounded_rlp_items(
-    list_rlp: &[u8],
-    field_name: &str,
-    max_items: usize,
-) -> Result<usize, RLPDecodeError> {
-    let mut sub = Decoder::new(list_rlp)?;
-    let mut count = 0usize;
-    while !sub.is_done() {
-        if count >= max_items {
-            return Err(RLPDecodeError::Custom(format!(
-                "field '{field_name}' exceeded maximum {max_items} elements"
-            )));
-        }
-        let (_, next_sub) = sub.get_encoded_item_ref()?;
-        count = count.saturating_add(1);
-        sub = next_sub;
-    }
-    sub.finish()?;
-    Ok(count)
-}
-
-/// Decodes the next field as a list of at most `max_items` items. They are counted before any is
-/// decoded, so a longer list is refused without allocating for its items.
-pub(crate) fn decode_bounded_list<'a, T: RLPDecode>(
-    decoder: Decoder<'a>,
-    field_name: &str,
-    max_items: usize,
-) -> Result<(Vec<T>, Decoder<'a>), RLPDecodeError> {
-    let (list_rlp, rest_decoder) = decoder.get_encoded_item_ref()?;
-    let exact_count = count_bounded_rlp_items(list_rlp, field_name, max_items)?;
-    let mut out = Vec::new();
-    out.reserve_exact(exact_count);
-    let mut sub = Decoder::new(list_rlp)?;
-    while !sub.is_done() {
-        let (item, next_sub) = sub.decode_field::<T>(field_name)?;
-        out.push(item);
-        sub = next_sub;
-    }
-    sub.finish()?;
-    Ok((out, rest_decoder))
-}
-
 /// Decodes the next field as a list of at most `max_lists` lists with at most `max_items` items
 /// in all of them together. Both are counted before any item is decoded, as
 /// [`decode_bounded_list`] does.
@@ -245,7 +202,7 @@ use ethrex_rlp::{
     decode::RLPDecode,
     encode::RLPEncode,
     error::{RLPDecodeError, RLPEncodeError},
-    structs::{Decoder, Encoder},
+    structs::{Decoder, Encoder, count_bounded_rlp_items, decode_bounded_list},
 };
 
 // =============================================================================

@@ -1,6 +1,5 @@
 use crate::rlpx::{
     message::RLPxMessage,
-    snap::count_bounded_rlp_items,
     utils::{decode_leading_hashes, snappy_compress, snappy_decompress},
 };
 use bytes::BufMut;
@@ -9,7 +8,7 @@ use ethrex_common::types::block_access_list::{BalDecodeBudget, BlockAccessList};
 use ethrex_rlp::{
     encode::RLPEncode,
     error::{RLPDecodeError, RLPEncodeError},
-    structs::{Decoder, Encoder},
+    structs::{Decoder, Encoder, count_bounded_rlp_items},
 };
 
 /// Maximum number of BALs to serve per request (same as block bodies limit in geth).

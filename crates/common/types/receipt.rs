@@ -5,11 +5,11 @@ use ethrex_rlp::{
     decode::{RLPDecode, decode_bytes, decode_rlp_item, is_encoded_as_bytes},
     encode::RLPEncode,
     error::RLPDecodeError,
-    structs::Decoder,
+    structs::{Decoder, decode_bounded_list},
 };
 use serde::{Deserialize, Serialize};
 
-use crate::types::TxType;
+use crate::types::{FRAME_TX_MAX_FRAMES, TxType};
 pub type Index = u64;
 
 /// Frame receipt status codes (EIP-8141).
@@ -46,7 +46,9 @@ impl RLPDecode for FrameReceipt {
         let decoder = Decoder::new(rlp)?;
         let (status, decoder) = decoder.decode_field("status")?;
         let (gas_used, decoder) = decoder.decode_field("gas_used")?;
-        let (logs, decoder) = decoder.decode_field("logs")?;
+        // Counted before they are decoded, here and in the receipts below: a list that grows as
+        // it is decoded has room for four logs from the first one.
+        let (logs, decoder) = decode_bounded_list(decoder, "logs", usize::MAX)?;
         Ok((
             FrameReceipt {
                 status,
@@ -382,7 +384,7 @@ impl Receipt {
             let (cumulative_gas_used, decoder) = decoder.decode_field("cumulative_gas_used")?;
             let (payer, decoder): (Address, _) = decoder.decode_field("payer")?;
             let (frame_receipts, decoder): (Vec<FrameReceipt>, _) =
-                decoder.decode_field("frame_receipts")?;
+                decode_bounded_list(decoder, "frame_receipts", FRAME_TX_MAX_FRAMES)?;
             // `finish`: extra fields after the known ones are a malformed receipt.
             let remaining = decoder.finish()?;
             let payer = if payer == Address::zero() {
@@ -413,7 +415,7 @@ impl Receipt {
             // Decode and discard the bloom: it is derivable from the logs and is
             // not stored on `Receipt`.
             let (_bloom, decoder): (Bloom, _) = decoder.decode_field("bloom")?;
-            let (logs, decoder) = decoder.decode_field("logs")?;
+            let (logs, decoder) = decode_bounded_list(decoder, "logs", usize::MAX)?;
             let remaining = decoder.finish()?;
             Ok((
                 Receipt {
@@ -536,7 +538,7 @@ impl RLPDecode for Receipt {
             let (cumulative_gas_used, decoder) = decoder.decode_field("cumulative_gas_used")?;
             let (payer, decoder): (Address, _) = decoder.decode_field("payer")?;
             let (frame_receipts, decoder): (Vec<FrameReceipt>, _) =
-                decoder.decode_field("frame_receipts")?;
+                decode_bounded_list(decoder, "frame_receipts", FRAME_TX_MAX_FRAMES)?;
             let payer = if payer == Address::zero() {
                 None
             } else {
@@ -561,7 +563,7 @@ impl RLPDecode for Receipt {
         } else {
             let (succeeded, decoder) = decoder.decode_field("succeeded")?;
             let (cumulative_gas_used, decoder) = decoder.decode_field("cumulative_gas_used")?;
-            let (logs, decoder) = decoder.decode_field("logs")?;
+            let (logs, decoder) = decode_bounded_list(decoder, "logs", usize::MAX)?;
             Ok((
                 Receipt {
                     tx_type,
@@ -1058,6 +1060,42 @@ mod test {
         assert!(decoded.succeeded); // derived: all frame receipts succeeded
         assert!(decoded.logs.is_empty()); // top-level logs not encoded for frame txs
         assert_eq!(decoded.frame_receipts, receipt.frame_receipts);
+    }
+
+    /// A receipt has no more frame receipts than its transaction may have frames, in the encoding
+    /// of every eth version.
+    #[test]
+    fn receipt_with_too_many_frame_receipts_does_not_decode() {
+        let receipt = |count| {
+            let frame_receipt = FrameReceipt {
+                status: FRAME_RECEIPT_STATUS_SUCCESS,
+                gas_used: 1,
+                logs: vec![],
+            };
+            Receipt {
+                payer: Some(Address::repeat_byte(1)),
+                frame_receipts: Some(vec![frame_receipt; count]),
+                ..Receipt::new(TxType::Frame, true, 1, vec![])
+            }
+        };
+        let accepted = receipt(FRAME_TX_MAX_FRAMES);
+        let eth69 = accepted.encode_inner();
+        let eth68 = accepted.encode_inner_with_bloom(&ethrex_crypto::NativeCrypto);
+        assert_eq!(Receipt::decode(&eth69).unwrap(), accepted);
+        assert_eq!(
+            Receipt::decode_inner_with_bloom(&eth68).unwrap().0,
+            accepted
+        );
+
+        let refused = receipt(FRAME_TX_MAX_FRAMES + 1);
+        let eth69 = refused.encode_inner();
+        let eth68 = refused.encode_inner_with_bloom(&ethrex_crypto::NativeCrypto);
+        for error in [
+            Receipt::decode(&eth69).unwrap_err(),
+            Receipt::decode_inner_with_bloom(&eth68).unwrap_err(),
+        ] {
+            assert!(error.to_string().contains("exceeded maximum 64"), "{error}");
+        }
     }
 
     #[test]

@@ -1,6 +1,5 @@
 use crate::rlpx::{
     message::RLPxMessage,
-    snap::decode_bounded_list,
     utils::{snappy_compress, snappy_decompress_bounded},
 };
 use bytes::BufMut;
@@ -11,7 +10,7 @@ use ethrex_common::{
 };
 use ethrex_rlp::{
     error::{RLPDecodeError, RLPEncodeError},
-    structs::{Decoder, Encoder},
+    structs::{Decoder, Encoder, decode_bounded_list},
 };
 use rustc_hash::FxHashSet;
 use tokio_util::sync::CancellationToken;
