@@ -204,6 +204,11 @@ pub trait StoreEngineRollup: Debug + Send + Sync {
         account_updates: Vec<AccountUpdate>,
     ) -> Result<(), RollupStoreError>;
 
+    async fn delete_account_updates_by_block_number(
+        &self,
+        block_number: BlockNumber,
+    ) -> Result<(), RollupStoreError>;
+
     /// Stores a proof of a batch. Returns `false`, without storing it, if the one that is sealed with
     /// its number has another generation, or there is none.
     async fn store_proof_by_batch_and_type(
@@ -226,7 +231,9 @@ pub trait StoreEngineRollup: Debug + Send + Sync {
         proof_type: ProverType,
     ) -> Result<(), RollupStoreError>;
 
-    /// Removes every batch after `batch_number`, and everything stored for them.
+    /// Removes every batch after `batch_number`, and everything stored for them. The account updates
+    /// of all the blocks after the last one that is kept are removed too, also if no batch has them:
+    /// they are stored by the number of the block, and another one can take its place.
     async fn revert_to_batch(&self, batch_number: u64) -> Result<(), RollupStoreError>;
 
     async fn store_prover_input_by_batch_and_version(
