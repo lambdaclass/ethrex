@@ -11,12 +11,14 @@ EthrexDB datadirs have their own version, `ETHREXDB_STORE_SCHEMA_VERSION`, alway
 
 An EthrexDB datadir also contains a RocksDB database, with the chain data but without the state. The higher version makes a binary that only knows RocksDB, such as v34.0.0, refuse the datadir instead of opening it without its state. A new EthrexDB datadir gets version 5 before its state file is created. One written by a v35.0.0 release candidate has version 4, and changes to 5 once EthrexDB has opened it.
 
+The two versions are separate sequences: the same number means a different format in each backend. EthrexDB opens version 5 and the release-candidate version 4, and refuses any other. A RocksDB datadir with version 5 or higher comes from a later release, so v35 neither opens nor resets it.
+
 ## Schema version checks at startup
 
 The version is stored in `metadata.json` inside the datadir and compared with the version of the selected backend before the database is opened:
 
 - **Same version**: the node starts normally.
-- **Database older than the binary**: the pending migrations run automatically, one version at a time, and `metadata.json` is updated after each step. Migrations are forward-only.
+- **RocksDB database older than the binary**: the pending migrations run automatically, one version at a time, and `metadata.json` is updated after each step. Migrations are forward-only, and only go from RocksDB to RocksDB: they never convert a RocksDB datadir to EthrexDB, which needs a [new sync](../running/configuration.md#upgrading-from-v34).
 - **Database newer than the binary**: the node refuses to start with an `Incompatible DB Version` error and leaves the database untouched. There is no downgrade path, but nothing needs to be erased: start an ethrex build that supports the database's schema version (the one that wrote it, or newer) and the node resumes where it left off. `ethrex removedb` is only needed if you intend to abandon the database and resync from scratch.
 - **No version file next to an existing database**: the database predates versioning and cannot be migrated; a resync (`ethrex removedb`) is required.
 

@@ -83,7 +83,14 @@ Moving to EthrexDB v6 is optional and always means a new snap sync, because the 
 
 `--storage-backend ethrexdb` over a RocksDB datadir, without that setting, is refused with an error and changes nothing.
 
-Full-sync datadirs, archive nodes included, are never reset automatically, not even with `ETHREX_AUTO_RESET_ON_MISMATCH=1`: neither when starting with `--syncmode full`, nor when starting with `--syncmode snap` on a datadir that v35 or later has opened in full mode. v34 did not record the sync mode, so do not start a v34 full-sync datadir with `--syncmode snap` and that setting. To migrate one, use an empty `--datadir` or run `ethrex removedb`.
+Full-sync datadirs, archive nodes included, are never reset automatically, not even with `ETHREX_AUTO_RESET_ON_MISMATCH=1`. This applies when starting with `--syncmode full`, and when starting with `--syncmode snap` on a datadir that is known to be a full-sync one:
+
+- v35 or later has opened it with `--syncmode full`, which records the mode in the datadir.
+- It has no recorded mode, as v34 leaves it, and it stores the body of block 1. Full sync downloads every block body from block 1, and snap sync only those from its pivot block on. A snap-synced datadir has it too once the [history backfill](../fundamentals/history_backfill.md) has reached block 1, so it is also protected.
+
+To migrate a protected datadir, use an empty `--datadir` or run `ethrex removedb`.
+
+> **Not detected:** a v34 datadir that started with a snap sync, did not backfill block 1, and later ran with `--syncmode full`. On mainnet this is every v34 full-mode datadir, because full sync cannot start from genesis there and the backfill stops at the Byzantium block. On Sepolia it is every one without a complete backfill. Start v35 once with `--syncmode full` to record the mode, and do not combine `--syncmode snap` with `ETHREX_AUTO_RESET_ON_MISMATCH=1` before that.
 
 ### Rolling back to v34
 
@@ -103,6 +110,12 @@ These settings only act on a mismatch or on corruption. A datadir that matches i
 | `ETHREX_AUTO_RESET_ON_CORRUPT` / `auto_reset_on_corrupt` | On for snap-sync nodes on EthrexDB that omit `--storage-backend`, off otherwise. | `1`: delete a corrupt database and resync. `0`: refuse to start. |
 
 The Docker images set none of them.
+
+### When startup refuses a datadir
+
+The error says how to keep the database: start with `--storage-backend` set to the backend that the datadir already uses, and without `ETHREX_DATA_EPOCH` or `data_epoch`. An explicit backend keeps the epoch of the datadir and turns the default resets off. Do not drop `--storage-backend` instead: a snap-sync node on Linux would then ask for the epoch built into the binary and reset an EthrexDB datadir that has another one.
+
+A build without `--features ethrexdb` cannot open an EthrexDB datadir. Use one that has it, such as the Linux L1 release binary or the Docker image, with `--storage-backend ethrexdb`.
 
 ## File Locations
 
