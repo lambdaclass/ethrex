@@ -29,9 +29,8 @@ use ethrex_common::{
     Address, Bloom, BloomInput, H256,
     types::{BlockHeader, Log},
 };
-use ethrex_quote::{
-    AnyPool, Edge, FluidPool, Route, StablePool, V2Pool, V3Pool, resting_prices, route,
-};
+pub use ethrex_quote::Route;
+use ethrex_quote::{AnyPool, Edge, FluidPool, StablePool, V2Pool, V3Pool, resting_prices, route};
 use ethrex_storage::{StateView, Store, error::StoreError};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -372,6 +371,16 @@ impl Snapshot {
         leg_cost: u128,
     ) -> Option<Route> {
         self.route_without(token_in, token_out, amount_in, leg_cost, &[])
+    }
+
+    /// What some ETH, in wei, is worth in another token at the prices the pools rest at. `None`
+    /// if no pool links the two.
+    pub fn worth_of_ether(&self, token: Address, wei: u128) -> Option<u128> {
+        let price = |token| {
+            let at = self.tokens.iter().position(|t| *t == as_erc20(token))?;
+            self.resting.get(at).copied().filter(|price| *price > 0.0)
+        };
+        Some((wei as f64 * price(WETH)? / price(token)?) as u128)
     }
 
     /// As [`Self::route`], without some of the pools.

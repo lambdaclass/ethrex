@@ -2,10 +2,13 @@
 
 use crate::{RpcApiContext, RpcErr, RpcHandler};
 use ethrex_common::{Address, U256};
-use ethrex_quote_engine::{Exchange, Kind, Pool, Snapshot, State};
+use ethrex_quote_engine::{Exchange, Kind, Order, Pool, Route, Snapshot, State, SwapError};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json, value::RawValue};
 use std::sync::Arc;
+
+/// What a swap in one more pool usually costs.
+const LEG_GAS: u128 = 120_000;
 
 fn snapshot(context: &RpcApiContext) -> Result<Arc<Snapshot>, RpcErr> {
     let engine = context.quotes.as_ref().ok_or_else(|| {
@@ -113,10 +116,53 @@ pub struct RouteRequest {
     token_in: Address,
     token_out: Address,
     amount_in: U256,
-    /// What one swap costs in `tokenOut`, so pools that do not earn their gas are left out.
+    /// What one swap costs in `tokenOut`, so that pools that do not earn their gas are left out.
     /// `amountOut` is before this cost.
-    #[serde(default)]
-    leg_cost: U256,
+    leg_cost: Option<U256>,
+    /// Or the gas price in wei, from which the node works that out.
+    gas_price: Option<U256>,
+}
+
+/// What each swap costs in `tokenOut`, from whichever of the two was given.
+fn leg_cost(
+    snapshot: &Snapshot,
+    token_out: Address,
+    leg_cost: Option<U256>,
+    gas_price: Option<U256>,
+) -> Result<u128, RpcErr> {
+    match (leg_cost, gas_price) {
+        (None, None) => Ok(0),
+        (Some(cost), None) => in_128_bits(cost, "legCost"),
+        (None, Some(price)) => {
+            let wei = in_128_bits(price, "gasPrice")?.saturating_mul(LEG_GAS);
+            snapshot.worth_of_ether(token_out, wei).ok_or_else(|| {
+                RpcErr::ServerError("no pool links tokenOut to ETH; use legCost".to_string())
+            })
+        }
+        (Some(_), Some(_)) => Err(RpcErr::BadParams(
+            "give legCost or gasPrice, not both".to_owned(),
+        )),
+    }
+}
+
+fn describe_legs(snapshot: &Snapshot, route: &Route) -> Vec<Value> {
+    let legs = route.legs.iter().filter_map(|leg| {
+        let pool = snapshot.pools.get(leg.pool)?;
+        let (token_in, token_out) = if leg.zero_for_one {
+            (pool.token0, pool.token1)
+        } else {
+            (pool.token1, pool.token0)
+        };
+        Some(json!({
+            "pool": describe(pool),
+            "tokenIn": token_in,
+            "tokenOut": token_out,
+            "amountIn": format!("{:#x}", leg.amount_in),
+            "amountOut": format!("{:#x}", leg.amount_out),
+            "borrowed": leg.borrowed,
+        }))
+    });
+    legs.collect()
 }
 
 impl RpcHandler for RouteRequest {
@@ -126,36 +172,110 @@ impl RpcHandler for RouteRequest {
 
     async fn handle(&self, context: RpcApiContext) -> Result<Value, RpcErr> {
         let amount = in_128_bits(self.amount_in, "amountIn")?;
-        let leg_cost = in_128_bits(self.leg_cost, "legCost")?;
         if amount == 0 {
             return Err(RpcErr::BadParams("amountIn is zero".to_owned()));
         }
         let snapshot = snapshot(&context)?;
+        let leg_cost = leg_cost(&snapshot, self.token_out, self.leg_cost, self.gas_price)?;
         let route = snapshot
             .route(self.token_in, self.token_out, amount, leg_cost)
             .ok_or_else(|| RpcErr::ServerError("no route can fill this swap".to_string()))?;
-        let legs = route.legs.iter().filter_map(|leg| {
-            let pool = snapshot.pools.get(leg.pool)?;
-            let (token_in, token_out) = if leg.zero_for_one {
-                (pool.token0, pool.token1)
-            } else {
-                (pool.token1, pool.token0)
-            };
-            Some(json!({
-                "pool": describe(pool),
-                "tokenIn": token_in,
-                "tokenOut": token_out,
-                "amountIn": format!("{:#x}", leg.amount_in),
-                "amountOut": format!("{:#x}", leg.amount_out),
-                "borrowed": leg.borrowed,
-            }))
-        });
         Ok(json!({
             "blockNumber": format!("{:#x}", snapshot.number),
             "blockHash": snapshot.hash,
             "amountOut": format!("{:#x}", route.amount_out),
-            "legs": legs.collect::<Vec<_>>(),
+            "legs": describe_legs(&snapshot, &route),
         }))
+    }
+}
+
+/// `quote_swap`: the best route as a transaction to send. The node has run it on the state of
+/// the block in the answer: `amountOut` is what came out, and `gasUsed` what it took.
+///
+/// The transaction calls the router at `to`, which takes `tokenIn` from the sender. With a
+/// `sender`, `lacksBalance` and `lacksApproval` say what is still missing before it can be
+/// sent. Pools that fail in the run are left out of the route.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SwapRequest {
+    /// Address zero for ETH itself, as for `token_out`.
+    token_in: Address,
+    token_out: Address,
+    amount_in: U256,
+    leg_cost: Option<U256>,
+    gas_price: Option<U256>,
+    sender: Option<Address>,
+    /// Who gets the output: the sender if not given.
+    recipient: Option<Address>,
+    /// How much less than quoted to accept, in 1e-4.
+    #[serde(default = "usual_slippage")]
+    slippage_bps: u32,
+    /// Unix time. 20 minutes if not given.
+    deadline: Option<u64>,
+}
+
+fn usual_slippage() -> u32 {
+    50
+}
+
+impl RpcHandler for SwapRequest {
+    fn parse(params: &Option<Vec<Box<RawValue>>>) -> Result<Self, RpcErr> {
+        let request: Self = parse_one(params)?;
+        if request.sender.is_none() && request.recipient.is_none() {
+            return Err(RpcErr::BadParams("give a sender or a recipient".to_owned()));
+        }
+        if request.slippage_bps > 10_000 {
+            return Err(RpcErr::BadParams("slippageBps is over 10000".to_owned()));
+        }
+        Ok(request)
+    }
+
+    async fn handle(&self, context: RpcApiContext) -> Result<Value, RpcErr> {
+        let amount_in = in_128_bits(self.amount_in, "amountIn")?;
+        if amount_in == 0 {
+            return Err(RpcErr::BadParams("amountIn is zero".to_owned()));
+        }
+        let current = snapshot(&context)?;
+        let leg_cost = leg_cost(&current, self.token_out, self.leg_cost, self.gas_price)?;
+        let order = Order {
+            token_in: self.token_in,
+            token_out: self.token_out,
+            amount_in,
+            leg_cost,
+            sender: self.sender,
+            recipient: self.recipient,
+            slippage: self.slippage_bps,
+            deadline: self.deadline,
+        };
+        let engine = context
+            .quotes
+            .clone()
+            .ok_or_else(|| RpcErr::Internal("quotes are off".to_owned()))?;
+        // It runs transactions, which is too long for an async thread.
+        let swap = tokio::task::spawn_blocking(move || engine.swap(&order))
+            .await
+            .map_err(|e| RpcErr::Internal(e.to_string()))?
+            .map_err(|e| match e {
+                SwapError::Quote(e) => RpcErr::Internal(e.to_string()),
+                e => RpcErr::ServerError(e.to_string()),
+            })?;
+        let mut answer = json!({
+            "blockNumber": format!("{:#x}", swap.snapshot.number),
+            "blockHash": swap.snapshot.hash,
+            "amountOut": format!("{:#x}", swap.amount_out),
+            "minAmountOut": format!("{:#x}", swap.min_out),
+            "gasUsed": format!("{:#x}", swap.gas),
+            "to": swap.to,
+            "value": format!("{:#x}", swap.value),
+            "data": format!("0x{}", hex::encode(&swap.data)),
+            "routerDeployed": !swap.undeployed,
+            "legs": describe_legs(&swap.snapshot, &swap.route),
+        });
+        if let Some(lacks) = swap.lacks {
+            answer["lacksBalance"] = json!(lacks.balance);
+            answer["lacksApproval"] = json!(lacks.approval);
+        }
+        Ok(answer)
     }
 }
 
@@ -175,5 +295,36 @@ impl RpcHandler for PoolsRequest {
             "blockHash": snapshot.hash,
             "pools": snapshot.pools.iter().map(describe).collect::<Vec<_>>(),
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse<T: RpcHandler>(request: Value) -> Result<T, RpcErr> {
+        T::parse(&Some(vec![
+            RawValue::from_string(request.to_string()).unwrap(),
+        ]))
+    }
+
+    #[test]
+    fn swaps_need_someone_to_pay_and_sane_numbers() {
+        let one = Address::repeat_byte(1);
+        let base = json!({"tokenIn": one, "tokenOut": Address::zero(), "amountIn": "0x5"});
+        assert!(parse::<RouteRequest>(base.clone()).is_ok());
+        assert!(parse::<SwapRequest>(base.clone()).is_err());
+        let with = |field: &str, value: Value| {
+            let mut request = base.clone();
+            request["sender"] = json!(one);
+            request[field] = value;
+            parse::<SwapRequest>(request)
+        };
+        assert_eq!(
+            with("gasPrice", json!("0x3b9aca00")).unwrap().slippage_bps,
+            50
+        );
+        assert!(with("slippageBps", json!(10_001)).is_err());
+        assert!(with("slippage", json!(1)).is_err());
     }
 }
