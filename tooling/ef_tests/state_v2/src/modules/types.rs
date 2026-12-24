@@ -27,13 +27,15 @@ use std::{
     path::PathBuf,
 };
 
-const DEFAULT_FORKS: [&str; 6] = [
+/// The forks whose cases run, by ethrex's own names: `Hegota` is the fixtures' `Heze`.
+const DEFAULT_FORKS: [&str; 7] = [
     "Paris",
     "Shanghai",
     "Cancun",
     "Prague",
     "Osaka",
     "Amsterdam",
+    "Hegota",
 ];
 
 /// `Tests` structure is the result of parsing a whole `.json` file from the EF tests. This file includes at
@@ -316,6 +318,9 @@ pub fn get_chain_config_from_fork(fork: &Fork) -> ChainConfig {
     }
     if *fork >= Fork::Amsterdam {
         basic_chain_config.amsterdam_time = Some(0);
+    }
+    if *fork >= Fork::Hegota {
+        basic_chain_config.hegota_time = Some(0);
     }
 
     basic_chain_config
@@ -626,7 +631,7 @@ mod tests {
     use super::*;
 
     /// Each test fork runs with the blob schedule EEST and geth give it:
-    /// Prague's for Prague and Osaka, BPO2's for Amsterdam (EIP-7892: a named
+    /// Prague's for Prague and Osaka, BPO2's for Amsterdam and Heze (EIP-7892: a named
     /// fork inherits the latest BPO entry). Prague's schedule under Amsterdam
     /// made BLOBBASEFEE 2 instead of 1 at an excess blob gas of 5,000,000.
     #[test]
@@ -636,6 +641,7 @@ mod tests {
         assert_eq!(at(Fork::Prague), Some(schedule.prague));
         assert_eq!(at(Fork::Osaka), Some(schedule.osaka));
         assert_eq!(at(Fork::Amsterdam), Some(schedule.bpo2));
+        assert_eq!(at(Fork::Hegota), Some(schedule.bpo2));
     }
 
     /// Minimal fixture body — Tests::deserialize parses every test object as a
@@ -684,6 +690,16 @@ mod tests {
                 }}
             }}"#
         )
+    }
+
+    #[test]
+    fn heze_cases_run_on_hegota() {
+        let json = fixture_json(false).replace("\"Prague\"", "\"Heze\"");
+        let tests: Tests = serde_json::from_str(&json).expect("a Heze fixture parses");
+        let forks: Vec<Fork> = tests.0[0].test_cases.iter().map(|case| case.fork).collect();
+        assert_eq!(forks, [Fork::Hegota]);
+        let config = get_chain_config_from_fork(&Fork::Hegota);
+        assert_eq!(config.fork(0), Fork::Hegota);
     }
 
     #[test]

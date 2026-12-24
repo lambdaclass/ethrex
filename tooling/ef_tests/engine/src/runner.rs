@@ -1,9 +1,11 @@
 use std::fmt;
 
-use ethrex_common::H256;
+use ethrex_common::{H256, types::Genesis};
 use serde_json::Value;
 
-use crate::fixture::{EngineFixture, FixturePayload, ValidationError, is_pre_paris};
+use crate::fixture::{
+    EngineFixture, EngineXFixture, FixturePayload, PreAllocGroup, ValidationError, is_pre_paris,
+};
 use crate::harness::{Backend, EngineApiHarness};
 
 // ─── Public types ─────────────────────────────────────────────────────────────
@@ -255,24 +257,99 @@ pub async fn run_fixture(
     }
 
     // 2. Build harness
-    let genesis = fix
-        .build_genesis()
-        .map_err(|e| FixtureFailure::FixtureParse(e.to_string()))?;
-    let harness = Box::pin(EngineApiHarness::from_genesis(genesis, opts))
-        .await
-        .map_err(|e| FixtureFailure::HarnessSetup(e.to_string()))?;
+    let harness = start_client(fix.build_genesis(), opts).await?;
 
-    // 3. Initial FCU to genesis (mirrors test_via_engine.py:80–105)
-    let first = fix
-        .engine_new_payloads
-        .first()
-        .ok_or(FixtureFailure::EmptyPayloads)?;
-    let resp = Box::pin(harness.fcu(
-        first.forkchoice_updated_version,
+    // 3-5. Deliver the payloads
+    run_payloads(
+        &harness,
         fix.genesis_block_header.block_hash,
-    ))
-    .await
-    .map_err(|e| FixtureFailure::InitialFcu(e.to_string()))?;
+        name,
+        &fix.engine_new_payloads,
+        opts,
+        rejections,
+    )
+    .await?;
+
+    // 6. The head the payloads and forkchoice updates left must be `lastblockhash`.
+    check_block(&harness, "latest", fix.lastblockhash).await
+}
+
+/// Start the client that the fixtures of `group` run on, with `config`, which is theirs.
+pub async fn start_group_client(
+    group: &PreAllocGroup,
+    config: &Value,
+    opts: &RunOptions,
+) -> Result<EngineApiHarness, FixtureFailure> {
+    start_client(group.build_genesis(config), opts).await
+}
+
+/// Run one `blockchain_test_engine_x` fixture on `client`, which has the genesis of `group`,
+/// the fixture's, and may have run other fixtures of the group.
+pub async fn run_engine_x_fixture(
+    client: &EngineApiHarness,
+    group: &PreAllocGroup,
+    name: &str,
+    fix: &EngineXFixture,
+    opts: &RunOptions,
+    rejections: &mut Vec<Rejection>,
+) -> Result<(), FixtureFailure> {
+    if fix.network != group.network {
+        return Err(FixtureFailure::FixtureParse(format!(
+            "the fixture runs on {} and its group on {}",
+            fix.network, group.network
+        )));
+    }
+    run_payloads(
+        client,
+        group.genesis_block_header.block_hash,
+        name,
+        &fix.engine_new_payloads,
+        opts,
+        rejections,
+    )
+    .await?;
+    // A client may skip a forkchoice update to an ancestor of its head, so this one can still
+    // be at a descendant of the fixture's last block that an earlier fixture delivered.
+    // Either way that block is canonical. It is genesis when no payload is valid.
+    let last_number = fix
+        .engine_new_payloads
+        .iter()
+        .find(|payload| {
+            payload
+                .head_block_hash()
+                .is_ok_and(|h| h == fix.lastblockhash)
+        })
+        .and_then(|payload| payload.params[0]["blockNumber"].as_str())
+        .unwrap_or("0x0");
+    check_block(client, last_number, fix.lastblockhash).await
+}
+
+// ─── Private helpers ──────────────────────────────────────────────────────────
+
+async fn start_client(
+    genesis: anyhow::Result<Genesis>,
+    opts: &RunOptions,
+) -> Result<EngineApiHarness, FixtureFailure> {
+    let genesis = genesis.map_err(|e| FixtureFailure::FixtureParse(e.to_string()))?;
+    Box::pin(EngineApiHarness::from_genesis(genesis, opts))
+        .await
+        .map_err(|e| FixtureFailure::HarnessSetup(e.to_string()))
+}
+
+/// Set the head to genesis, check it is `genesis_hash`, and deliver `payloads`.
+async fn run_payloads(
+    harness: &EngineApiHarness,
+    genesis_hash: H256,
+    name: &str,
+    payloads: &[FixturePayload],
+    opts: &RunOptions,
+    rejections: &mut Vec<Rejection>,
+) -> Result<(), FixtureFailure> {
+    // 3. Initial FCU to genesis (mirrors test_via_engine.py:80–105)
+    let first = payloads.first().ok_or(FixtureFailure::EmptyPayloads)?;
+    let resp = Box::pin(harness.fcu(first.forkchoice_updated_version, genesis_hash))
+        .await
+        .map_err(|e| FixtureFailure::InitialFcu(e.to_string()))?;
     assert_fcu_valid(&resp).map_err(FixtureFailure::InitialFcu)?;
 
     // 4. Genesis hash check (mirrors test_via_engine.py:107–122)
@@ -280,15 +357,15 @@ pub async fn run_fixture(
         .await
         .map_err(|e| FixtureFailure::GenesisRpc(e.to_string()))?;
     let got_hash = parse_block_hash(&block).map_err(FixtureFailure::GenesisRpc)?;
-    if got_hash != fix.genesis_block_header.block_hash {
+    if got_hash != genesis_hash {
         return Err(FixtureFailure::GenesisMismatch {
-            expected: fix.genesis_block_header.block_hash,
+            expected: genesis_hash,
             got: got_hash,
         });
     }
 
     // 5. Per-payload loop (mirrors test_via_engine.py:124–240)
-    for (i, payload) in fix.engine_new_payloads.iter().enumerate() {
+    for (i, payload) in payloads.iter().enumerate() {
         // zkevm fixtures carry an expected witness per payload: route those
         // through `engine_newPayloadWithWitnessV{4,5}` (same params, same status
         // semantics as the plain call) so the engine-side witness generation is
@@ -341,22 +418,28 @@ pub async fn run_fixture(
         }
     }
 
-    // 6. The head the payloads and forkchoice updates left must be `lastblockhash`.
-    let block = Box::pin(harness.get_latest_block())
+    Ok(())
+}
+
+/// Check that the canonical block at `number`, which may be a tag, is `expected`.
+async fn check_block(
+    harness: &EngineApiHarness,
+    number: &str,
+    expected: H256,
+) -> Result<(), FixtureFailure> {
+    let block = Box::pin(harness.get_block_by_number(number))
         .await
         .map_err(|e| FixtureFailure::HeadRpc(e.to_string()))?;
     let head = parse_block_hash(&block).map_err(FixtureFailure::HeadRpc)?;
-    if head != fix.lastblockhash {
+    if head != expected {
         return Err(FixtureFailure::LastBlockHashMismatch {
-            expected: fix.lastblockhash,
+            expected,
             got: head,
         });
     }
 
     Ok(())
 }
-
-// ─── Private helpers ──────────────────────────────────────────────────────────
 
 /// Verify the witness returned by `engine_newPayloadWithWitnessV{4,5}` against the
 /// fixture's expected `executionWitness`. The endpoint returns geth's

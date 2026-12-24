@@ -4252,14 +4252,16 @@ fn ef_eest_hive_skip_inventory_lock() {
         );
     }
 
-    // 3. Ensure BOTH primary `ef_tests-state` AND `ef_tests-statev2` keep all 6 post-Merge forks
+    // 3. Ensure BOTH primary `ef_tests-state` AND `ef_tests-statev2` keep all 7 post-Merge forks
     //    enabled by default, and `state_v2`'s `run_tests` loops have ZERO conditional skips.
+    //    `ef_tests-state` names the last one as the fixtures do, `Heze`, and `ef_tests-statev2` as
+    //    ethrex does, `Hegota`: with the other name neither would run its fixtures.
     let state_runner_src =
         std::fs::read_to_string(root.join("tooling/ef_tests/state/runner/mod.rs"))
             .unwrap_or_else(|e| panic!("read tooling/ef_tests/state/runner/mod.rs: {e}"));
     assert!(
         state_runner_src
-            .contains(r#"default_value = "Paris,Shanghai,Cancun,Prague,Osaka,Amsterdam""#),
+            .contains(r#"default_value = "Paris,Shanghai,Cancun,Prague,Osaka,Amsterdam,Heze""#),
         "DRIFT DETECTED: primary EF state runner (`tooling/ef_tests/state/runner/mod.rs`) modified default fork list!"
     );
 
@@ -4278,6 +4280,7 @@ fn ef_eest_hive_skip_inventory_lock() {
         "Prague",
         "Osaka",
         "Amsterdam",
+        "Hegota",
     ] {
         assert!(
             default_forks.contains(required_fork),

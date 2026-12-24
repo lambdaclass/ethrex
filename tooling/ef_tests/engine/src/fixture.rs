@@ -5,6 +5,7 @@ use ethrex_common::{H256, U256, types::Genesis};
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 
 /// One JSON file holds many fixtures keyed by test name.
 pub type EngineFixtureFile = BTreeMap<String, EngineFixture>;
@@ -19,6 +20,48 @@ pub struct EngineFixture {
     #[serde(rename = "engineNewPayloads")]
     pub engine_new_payloads: Vec<FixturePayload>,
     pub lastblockhash: H256,
+}
+
+/// One JSON file of `blockchain_test_engine_x` fixtures, keyed by test name.
+pub type EngineXFixtureFile = BTreeMap<String, EngineXFixture>;
+
+/// A `blockchain_test_engine_x` fixture. Its genesis is that of its [`PreAllocGroup`], whose
+/// fixtures all run on one client.
+#[derive(Debug, Deserialize)]
+pub struct EngineXFixture {
+    pub network: String,
+    #[serde(rename = "preHash")]
+    pub pre_hash: String,
+    pub config: Value,
+    #[serde(rename = "engineNewPayloads")]
+    pub engine_new_payloads: Vec<FixturePayload>,
+    pub lastblockhash: H256,
+}
+
+/// The genesis that `blockchain_test_engine_x` fixtures share, in the file
+/// `pre_alloc/<preHash>.json` at the root of their format's directory.
+#[derive(Debug, Deserialize)]
+pub struct PreAllocGroup {
+    pub network: String,
+    #[serde(rename = "genesis")]
+    pub genesis_block_header: FixtureHeader,
+    pub pre: Value,
+}
+
+impl PreAllocGroup {
+    /// Build the group's `Genesis` with `config`, which is that of its fixtures.
+    pub fn build_genesis(&self, config: &Value) -> anyhow::Result<Genesis> {
+        build_genesis(&self.network, config, &self.genesis_block_header, &self.pre)
+    }
+}
+
+/// The `pre_alloc` directory that holds the groups of the fixtures in `file`. There is none
+/// for a `blockchain_test_engine` file.
+pub fn pre_alloc_dir(file: &Path) -> Option<PathBuf> {
+    file.ancestors()
+        .skip(1)
+        .map(|dir| dir.join("pre_alloc"))
+        .find(|dir| dir.is_dir())
 }
 
 /// Genesis block header as represented in EEST engine fixtures.
@@ -128,29 +171,41 @@ impl EngineFixture {
     }
 
     /// Build a `Genesis` value from the fixture's `pre` + `config` + `genesisBlockHeader`.
-    ///
-    /// Mirrors what `hive/clients/ethrex/mapper.jq` does: assembles a Geth-style genesis
-    /// JSON (alloc, config with fork activations, header fields) and deserializes it.
     pub fn build_genesis(&self) -> anyhow::Result<Genesis> {
-        let chain_id = parse_chain_id(&self.config)?;
-        let (genesis_fork, transition) = self.schedule()?;
-        let mut config_json = build_chain_config_json(genesis_fork, transition, chain_id);
-        // EEST fixtures carry their own per-fork blobSchedule (Cancun/Prague/Osaka/BPO*/Amsterdam)
-        // with fork-name keys and hex-string values. Convert and inject; otherwise post-Cancun
-        // payloads that rely on non-default blob params get rejected.
-        if let Some(eest_schedule) = self.config.get("blobSchedule") {
-            let converted = convert_blob_schedule(eest_schedule);
-            config_json
-                .as_object_mut()
-                .expect("config_json is an object")
-                .insert("blobSchedule".into(), converted);
-        }
-        let genesis_json = build_genesis_json(&self.genesis_block_header, &self.pre, config_json);
-        serde_json::from_value::<Genesis>(genesis_json).context("Failed to deserialize Genesis")
+        build_genesis(
+            &self.network,
+            &self.config,
+            &self.genesis_block_header,
+            &self.pre,
+        )
     }
 }
 
 // ─── Private helpers ──────────────────────────────────────────────────────────
+
+/// Mirrors what `hive/clients/ethrex/mapper.jq` does: assembles a Geth-style genesis
+/// JSON (alloc, config with fork activations, header fields) and deserializes it.
+fn build_genesis(
+    network: &str,
+    config: &Value,
+    header: &FixtureHeader,
+    pre: &Value,
+) -> anyhow::Result<Genesis> {
+    let chain_id = parse_chain_id(config)?;
+    let mut config_json = build_chain_config_json(network, chain_id)?;
+    // EEST fixtures carry their own per-fork blobSchedule (Cancun/Prague/Osaka/BPO*/Amsterdam)
+    // with fork-name keys and hex-string values. Convert and inject; otherwise post-Cancun
+    // payloads that rely on non-default blob params get rejected.
+    if let Some(eest_schedule) = config.get("blobSchedule") {
+        let converted = convert_blob_schedule(eest_schedule);
+        config_json
+            .as_object_mut()
+            .expect("config_json is an object")
+            .insert("blobSchedule".into(), converted);
+    }
+    let genesis_json = build_genesis_json(header, pre, config_json);
+    serde_json::from_value::<Genesis>(genesis_json).context("Failed to deserialize Genesis")
+}
 
 /// Deserialize a `u8` from either a JSON number or a string (e.g. `"1"`).
 /// EEST fixtures encode version fields as strings.
@@ -271,27 +326,30 @@ fn single_fork(s: &str) -> anyhow::Result<ethrex_common::types::Fork> {
         "BPO4" => Fork::BPO4,
         "BPO5" => Fork::BPO5,
         "Amsterdam" => Fork::Amsterdam,
-        // The test-only BPO forks after Amsterdam (tests@v21.0.2) take the next free BPO
-        // slot, BPO3. Transitions name them without the prefix, as in
+        // The fixtures' `Heze` is ethrex's Hegota.
+        "Heze" => Fork::Hegota,
+        // The test-only BPO forks after Amsterdam (tests@v21.0.2) and after Heze take the
+        // next free BPO slot, BPO3. Transitions name them without the prefix, as in
         // `AmsterdamToBPOIncreaseAtTime15k`.
-        "AmsterdamBPOIncrease" | "AmsterdamBPODecrease" | "BPOIncrease" | "BPODecrease" => {
-            Fork::BPO3
-        }
+        "AmsterdamBPOIncrease"
+        | "AmsterdamBPODecrease"
+        | "HezeBPOIncrease"
+        | "HezeBPODecrease"
+        | "BPOIncrease"
+        | "BPODecrease" => Fork::BPO3,
         other => anyhow::bail!("Unknown network: {other}"),
     };
     Ok(f)
 }
 
-/// Build a Geth-style chain config. All pre-Paris block-numbered forks activate at block 0.
-/// Time-based forks activate at 0 for everything up to the target fork in activation order,
-/// except the transition target (when set) which activates at `transition.1`. Later forks
-/// are not set.
-fn build_chain_config_json(
-    genesis_fork: ethrex_common::types::Fork,
-    transition: Option<(ethrex_common::types::Fork, u64)>,
-    chain_id: u64,
-) -> Value {
+/// Build the Geth-style chain config of `network`. All pre-Paris block-numbered forks
+/// activate at block 0. Time-based forks activate at 0 for everything up to the target fork
+/// in activation order, except the transition target (when there is one) which activates at
+/// its own time. Later forks are not set.
+fn build_chain_config_json(network: &str, chain_id: u64) -> anyhow::Result<Value> {
     use ethrex_common::types::Fork;
+
+    let (genesis_fork, transition) = parse_network(network)?;
 
     let mut cfg = serde_json::json!({
         "chainId": chain_id,
@@ -330,16 +388,22 @@ fn build_chain_config_json(
         (Fork::BPO1, "bpo1Time"),
         (Fork::BPO2, "bpo2Time"),
         (Fork::Amsterdam, "amsterdamTime"),
+        (Fork::Hegota, "hegotaTime"),
         (Fork::BPO3, "bpo3Time"),
         (Fork::BPO4, "bpo4Time"),
         (Fork::BPO5, "bpo5Time"),
     ];
     // Pre-Shanghai targets are not in the list and set no time-based fork.
     let last = TIME_FORKS.iter().position(|&(fork, _)| fork == target_fork);
+    // BPO3 comes after Amsterdam on some networks and after Heze on others.
+    let has_hegota = network.contains("Heze");
 
     for (position, &(fork, field)) in TIME_FORKS.iter().enumerate() {
         if last.is_none_or(|last| position > last) {
             break;
+        }
+        if fork == Fork::Hegota && !has_hegota {
+            continue;
         }
         let time = match transition {
             Some((to, t)) if to == fork => t,
@@ -348,11 +412,12 @@ fn build_chain_config_json(
         obj.insert(field.into(), time.into());
     }
 
-    cfg
+    Ok(cfg)
 }
 
 /// Convert EEST's blob-schedule shape (fork-name keys, hex-string values) into ethrex's
-/// `ChainConfig::blob_schedule` shape (camelCase keys, numeric values).
+/// `ChainConfig::blob_schedule` shape (camelCase keys, numeric values). `ChainConfig` has no
+/// `heze` entry: that fork keeps the blob parameters in force before it.
 fn convert_blob_schedule(eest: &Value) -> Value {
     let mut out = serde_json::Map::new();
     let Some(obj) = eest.as_object() else {
@@ -361,7 +426,10 @@ fn convert_blob_schedule(eest: &Value) -> Value {
     for (k, v) in obj {
         let key = match k.as_str() {
             // See `single_fork`: these run in the BPO3 slot.
-            "AmsterdamBPOIncrease" | "AmsterdamBPODecrease" => "bpo3".to_string(),
+            "AmsterdamBPOIncrease"
+            | "AmsterdamBPODecrease"
+            | "HezeBPOIncrease"
+            | "HezeBPODecrease" => "bpo3".to_string(),
             _ => k.to_lowercase(),
         };
         out.insert(key, convert_blob_entry(v));
@@ -470,8 +538,7 @@ mod tests {
     }
 
     fn time_forks(network: &str) -> Vec<(String, u64)> {
-        let (genesis_fork, transition) = parse_network(network).expect("known network");
-        let config = build_chain_config_json(genesis_fork, transition, 1);
+        let config = build_chain_config_json(network, 1).expect("known network");
         config
             .as_object()
             .unwrap()
@@ -515,6 +582,57 @@ mod tests {
             sorted(time_forks("AmsterdamToBPODecreaseAtTime15k")),
             at(&through_amsterdam, Some(("bpo3Time", 15_000)))
         );
+    }
+
+    fn blobs(max: &str) -> Value {
+        serde_json::json!({"target": "0x01", "max": max, "baseFeeUpdateFraction": "0x01"})
+    }
+
+    /// The rules and the blob maximum at `timestamp` of the chain a fixture of `network`
+    /// runs on, with the blob schedule such a fixture carries.
+    fn rules_and_max_blobs(network: &str, timestamp: u64) -> (ethrex_common::types::Fork, u32) {
+        let mut schedule = serde_json::json!({
+            "BPO2": blobs("0x15"), "Amsterdam": blobs("0x15"), "Heze": blobs("0x15"),
+        });
+        if network.contains("BPOIncrease") {
+            schedule["HezeBPOIncrease"] = blobs("0x20");
+        } else if network.contains("BPODecrease") {
+            schedule["HezeBPODecrease"] = blobs("0x0e");
+        }
+        let mut config = build_chain_config_json(network, 1).expect("known network");
+        config["blobSchedule"] = convert_blob_schedule(&schedule);
+        let config: ethrex_common::types::ChainConfig =
+            serde_json::from_value(config).expect("a chain config");
+        let blobs = config.get_fork_blob_schedule(timestamp).expect("has blobs");
+        (config.fork(timestamp), blobs.max)
+    }
+
+    #[test]
+    fn heze_networks_run_hegota_rules_with_their_blob_schedule() {
+        use ethrex_common::types::Fork::{Amsterdam, Hegota};
+        for (network, before, from_15k) in [
+            ("Heze", (Hegota, 21), (Hegota, 21)),
+            ("AmsterdamToHezeAtTime15k", (Amsterdam, 21), (Hegota, 21)),
+            ("HezeBPOIncrease", (Hegota, 32), (Hegota, 32)),
+            ("HezeBPODecrease", (Hegota, 14), (Hegota, 14)),
+            ("HezeToBPOIncreaseAtTime15k", (Hegota, 21), (Hegota, 32)),
+            ("HezeToBPODecreaseAtTime15k", (Hegota, 21), (Hegota, 14)),
+        ] {
+            assert_eq!(rules_and_max_blobs(network, 0), before, "{network}");
+            assert_eq!(rules_and_max_blobs(network, 14_999), before, "{network}");
+            assert_eq!(rules_and_max_blobs(network, 15_000), from_15k, "{network}");
+        }
+    }
+
+    /// Only the files under a directory with a `pre_alloc` one are of the `engine_x` format.
+    #[test]
+    fn pre_alloc_dir_is_found_from_a_fixture_file() {
+        let root = tempfile::tempdir().unwrap();
+        let groups = root.path().join("engine_x/pre_alloc");
+        std::fs::create_dir_all(&groups).unwrap();
+        let file = |format: &str| root.path().join(format).join("for_heze/a/b.json");
+        assert_eq!(pre_alloc_dir(&file("engine_x")), Some(groups));
+        assert_eq!(pre_alloc_dir(&file("engine")), None);
     }
 
     #[test]

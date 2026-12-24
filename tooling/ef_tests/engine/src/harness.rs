@@ -157,22 +157,24 @@ impl EngineApiHarness {
         .await
     }
 
-    /// Call `eth_getBlockByNumber("0x0", false)` and return the raw JSON response.
-    pub async fn get_block_by_number_zero(&self) -> anyhow::Result<Value> {
+    /// Call `eth_getBlockByNumber(number, false)`, where `number` may be a tag, and return
+    /// the raw JSON response.
+    pub async fn get_block_by_number(&self, number: &str) -> anyhow::Result<Value> {
         self.call(
             "eth_getBlockByNumber",
-            vec![Value::String("0x0".to_string()), Value::Bool(false)],
+            vec![Value::String(number.to_string()), Value::Bool(false)],
         )
         .await
     }
 
+    /// Call `eth_getBlockByNumber("0x0", false)` and return the raw JSON response.
+    pub async fn get_block_by_number_zero(&self) -> anyhow::Result<Value> {
+        self.get_block_by_number("0x0").await
+    }
+
     /// Call `eth_getBlockByNumber("latest", false)` and return the raw JSON response.
     pub async fn get_latest_block(&self) -> anyhow::Result<Value> {
-        self.call(
-            "eth_getBlockByNumber",
-            vec![Value::String("latest".to_string()), Value::Bool(false)],
-        )
-        .await
+        self.get_block_by_number("latest").await
     }
 }
 

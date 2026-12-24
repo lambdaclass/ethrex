@@ -170,6 +170,7 @@ where
             "BPO4" => Fork::BPO4,
             "BPO5" => Fork::BPO5,
             "Amsterdam" => Fork::Amsterdam,
+            "Heze" => Fork::Hegota,
             other => {
                 return Err(serde::de::Error::custom(format!(
                     "Unknown fork name: {other}",

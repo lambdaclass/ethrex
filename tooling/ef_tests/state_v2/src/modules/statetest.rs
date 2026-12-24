@@ -181,10 +181,11 @@ fn check_tx_bytes(test_case: &TestCase) -> Result<(), String> {
     Ok(())
 }
 
-/// The fork's name as state-test fixtures spell it (`Merge` for Paris).
+/// The fork's name as state-test fixtures spell it (`Merge` for Paris, `Heze` for Hegota).
 pub fn fork_name(fork: Fork) -> String {
     match fork {
         Fork::Paris => "Merge".to_string(),
+        Fork::Hegota => "Heze".to_string(),
         other => format!("{other:?}"),
     }
 }

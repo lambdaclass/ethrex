@@ -126,10 +126,32 @@ lazy_static! {
         ..*AMSTERDAM_CONFIG
     };
 
+    // The fixtures' `Heze` is ethrex's Hegota.
+    pub static ref AMSTERDAM_TO_HEZE_AT_15K_CONFIG: ChainConfig = ChainConfig {
+        hegota_time: Some(0x3a98),
+        ..*AMSTERDAM_CONFIG
+    };
+
+    pub static ref HEZE_CONFIG: ChainConfig = ChainConfig {
+        hegota_time: Some(0),
+        ..*AMSTERDAM_CONFIG
+    };
+
+    // The test-only BPO forks after Heze take the BPO3 slot too, as those after Amsterdam.
+    pub static ref HEZE_TO_BPO_AT_15K_CONFIG: ChainConfig = ChainConfig {
+        bpo3_time: Some(0x3a98),
+        ..*HEZE_CONFIG
+    };
+
+    pub static ref HEZE_BPO_CONFIG: ChainConfig = ChainConfig {
+        bpo3_time: Some(0),
+        ..*HEZE_CONFIG
+    };
 }
 
 /// Most of the fork variants are just for parsing the tests
 /// It's important for the pre-merge forks to be before Paris because we make a comparison for executing post-merge forks only.
+/// Likewise, the networks that start at Amsterdam or later are the ones from `Amsterdam` on: all their blocks have an access list.
 #[derive(Debug, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Fork {
     Constantinople,
@@ -175,6 +197,12 @@ pub enum Fork {
     AmsterdamToBPODecreaseAtTime15k,
     AmsterdamBPOIncrease,
     AmsterdamBPODecrease,
+    AmsterdamToHezeAtTime15k,
+    Heze,
+    HezeToBPOIncreaseAtTime15k,
+    HezeToBPODecreaseAtTime15k,
+    HezeBPOIncrease,
+    HezeBPODecrease,
 }
 
 impl Fork {
@@ -202,9 +230,84 @@ impl Fork {
                 &AMSTERDAM_TO_BPO_AT_15K_CONFIG
             }
             Fork::AmsterdamBPOIncrease | Fork::AmsterdamBPODecrease => &AMSTERDAM_BPO_CONFIG,
+            Fork::AmsterdamToHezeAtTime15k => &AMSTERDAM_TO_HEZE_AT_15K_CONFIG,
+            Fork::Heze => &HEZE_CONFIG,
+            Fork::HezeToBPOIncreaseAtTime15k | Fork::HezeToBPODecreaseAtTime15k => {
+                &HEZE_TO_BPO_AT_15K_CONFIG
+            }
+            Fork::HezeBPOIncrease | Fork::HezeBPODecrease => &HEZE_BPO_CONFIG,
             _ => {
                 panic!("Ethrex doesn't support pre-Merge forks: {self:?}")
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::BlobSchedule;
+    use ethrex_common::types::Fork as CoreFork;
+
+    fn blobs(max: &str) -> serde_json::Value {
+        serde_json::json!({"target": "0x01", "max": max, "baseFeeUpdateFraction": "0x01"})
+    }
+
+    /// The rules and the blob maximum at `timestamp` of the chain a fixture of `network`
+    /// runs on, with the blob schedule such a fixture carries.
+    fn rules_and_max_blobs(network: &str, timestamp: u64) -> (CoreFork, u32) {
+        let fork: Fork = serde_json::from_value(network.into()).expect("a known network");
+        assert!(fork >= Fork::Amsterdam, "{network} has access lists");
+        let mut schedule = serde_json::json!({
+            "BPO2": blobs("0x15"), "Amsterdam": blobs("0x15"), "Heze": blobs("0x15"),
+        });
+        if network.contains("BPOIncrease") {
+            schedule["HezeBPOIncrease"] = blobs("0x20");
+        } else if network.contains("BPODecrease") {
+            schedule["HezeBPODecrease"] = blobs("0x0e");
+        }
+        let schedule: BlobSchedule = serde_json::from_value(schedule).expect("a blob schedule");
+        let config = ChainConfig {
+            blob_schedule: schedule.into(),
+            ..*fork.chain_config()
+        };
+        let blobs = config.get_fork_blob_schedule(timestamp).expect("has blobs");
+        (config.fork(timestamp), blobs.max)
+    }
+
+    #[test]
+    fn heze_networks_run_hegota_rules_with_their_blob_schedule() {
+        for (network, before, from_15k) in [
+            ("Heze", (CoreFork::Hegota, 21), (CoreFork::Hegota, 21)),
+            (
+                "AmsterdamToHezeAtTime15k",
+                (CoreFork::Amsterdam, 21),
+                (CoreFork::Hegota, 21),
+            ),
+            (
+                "HezeBPOIncrease",
+                (CoreFork::Hegota, 32),
+                (CoreFork::Hegota, 32),
+            ),
+            (
+                "HezeBPODecrease",
+                (CoreFork::Hegota, 14),
+                (CoreFork::Hegota, 14),
+            ),
+            (
+                "HezeToBPOIncreaseAtTime15k",
+                (CoreFork::Hegota, 21),
+                (CoreFork::Hegota, 32),
+            ),
+            (
+                "HezeToBPODecreaseAtTime15k",
+                (CoreFork::Hegota, 21),
+                (CoreFork::Hegota, 14),
+            ),
+        ] {
+            assert_eq!(rules_and_max_blobs(network, 0), before, "{network}");
+            assert_eq!(rules_and_max_blobs(network, 14_999), before, "{network}");
+            assert_eq!(rules_and_max_blobs(network, 15_000), from_15k, "{network}");
         }
     }
 }

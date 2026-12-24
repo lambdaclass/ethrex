@@ -320,6 +320,7 @@ where
             "Prague" => Fork::Prague,
             "Osaka" => Fork::Osaka,
             "Amsterdam" => Fork::Amsterdam,
+            "Heze" => Fork::Hegota,
             "Byzantium" => Fork::Byzantium,
             "EIP158" | "SpuriousDragon" => Fork::SpuriousDragon,
             "EIP150" | "TangerineWhistle" => Fork::Tangerine,

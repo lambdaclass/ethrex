@@ -400,7 +400,7 @@ pub async fn run_ef_test(
         check_flat_state_cache(test_key, test, &blockchain, &store)?;
     }
 
-    // For Amsterdam tests, exercise the parallel BAL execution path as a correctness check.
+    // From Amsterdam on, exercise the parallel BAL execution path as a correctness check.
     // Two-pass approach: pass 1 collects the BAL produced by sequential execution, pass 2
     // re-executes using that BAL to drive parallel (BAL-warmed) execution and verifies the
     // same final state is reached.
@@ -412,7 +412,7 @@ pub async fn run_ef_test(
     // already executed every block in parallel on the fixture's own lists. Skipped
     // when parallel execution is off, since pass 2 would run it anyway.
     #[cfg(not(feature = "stateless"))]
-    if test.network == Fork::Amsterdam && options.bal_parallel_exec && !delivers_access_lists(test)
+    if test.network >= Fork::Amsterdam && options.bal_parallel_exec && !delivers_access_lists(test)
     {
         run_two_pass_parallel(test_key, test, options).await?;
     }
@@ -909,7 +909,7 @@ fn delivers_access_lists(test: &TestUnit) -> bool {
     })
 }
 
-/// Two-pass parallel execution check for Amsterdam tests.
+/// Two-pass parallel execution check for tests from Amsterdam on.
 ///
 /// Pass 1 (sequential): runs every block with `add_block_pipeline_bal` to collect the
 /// BAL that each block produces.  Pass 2 (parallel): creates a fresh chain and re-runs every
