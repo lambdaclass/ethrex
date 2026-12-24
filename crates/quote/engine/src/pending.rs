@@ -1,0 +1,260 @@
+//! Quotes for what the pools will be once transactions that wait in the mempool have run.
+//!
+//! A swap sent now runs after those that pay more. So the node runs them first, on the state
+//! of the head, and moves the pools by their logs, as it does with a new block. The real block
+//! can still differ: builders see transactions that never reach the mempool, and order as they
+//! like.
+
+use crate::{
+    Block, QuoteEngine, QuoteError, Snapshot,
+    ask::{NextBlock, next_header},
+    view_with,
+};
+use ethrex_blockchain::{
+    mempool::{Mempool, PendingTxFilter},
+    vm::{ReplayedVmDatabase, StoreVmDatabase},
+};
+use ethrex_common::{
+    Bloom, BloomInput, H256, U256,
+    types::{
+        AccountUpdate, BlockHeader, ELASTICITY_MULTIPLIER, MempoolTransaction,
+        calculate_base_fee_per_gas,
+    },
+};
+use ethrex_crypto::NativeCrypto;
+use ethrex_vm::Evm;
+use std::{
+    collections::{BinaryHeap, HashSet},
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+/// A look at the mempool serves everybody who asks within this time.
+const FRESH: Duration = Duration::from_millis(250);
+/// Most time to spend running transactions. Those that pay most have run by then.
+const PATIENCE: Duration = Duration::from_millis(300);
+
+/// The pools after some transactions that are in no block yet.
+pub struct Ahead {
+    /// Has the number and the hash of the block the transactions ran on.
+    pub snapshot: Arc<Snapshot>,
+    /// How many ran.
+    pub transactions: usize,
+    pub(crate) changes: Vec<AccountUpdate>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum AheadError {
+    #[error(transparent)]
+    Quote(#[from] QuoteError),
+    #[error("no quotes yet")]
+    NotReady,
+    #[error("transaction {0:#x} cannot run now: {1}")]
+    CannotRun(H256, String),
+}
+
+impl QuoteEngine {
+    /// After the transactions of the mempool that fit in the next block, the best paid first.
+    pub fn after_mempool(&self, mempool: &Mempool) -> Result<Arc<Ahead>, AheadError> {
+        // Held meanwhile, so that everybody waits for one run instead of starting others.
+        let mut last = self.ahead.lock().unwrap_or_else(|e| e.into_inner());
+        let head = self.snapshot().ok_or(AheadError::NotReady)?;
+        if let Some((at, ahead)) = &*last
+            && at.elapsed() < FRESH
+            && ahead.snapshot.hash == head.hash
+        {
+            return Ok(Arc::clone(ahead));
+        }
+        let header = self.header(&head)?;
+        let base_fee = next_with_fee(&header).base_fee_per_gas;
+        let filter = PendingTxFilter {
+            base_fee,
+            only_plain_txs: true,
+            ..PendingTxFilter::default()
+        };
+        let waiting = mempool
+            .filter_transactions(&filter)
+            .map_err(QuoteError::from)?;
+        let ordered = Ordered::new(waiting.into_values(), base_fee);
+        let ahead = Arc::new(self.run_ahead(ordered, false)?);
+        *last = Some((Instant::now(), Arc::clone(&ahead)));
+        Ok(ahead)
+    }
+
+    /// After these transactions, in this order. Fails if one of them cannot run. One that runs
+    /// and reverts is fine.
+    pub fn after(&self, transactions: Vec<MempoolTransaction>) -> Result<Ahead, AheadError> {
+        self.run_ahead(transactions.into_iter(), true)
+    }
+
+    fn run_ahead(
+        &self,
+        transactions: impl Iterator<Item = MempoolTransaction>,
+        all: bool,
+    ) -> Result<Ahead, AheadError> {
+        let started = Instant::now();
+        // Keeps the pools that are known in step with the snapshot.
+        let mut known = self.known.lock().unwrap_or_else(|e| e.into_inner());
+        let old = self.snapshot().ok_or(AheadError::NotReady)?;
+        let head = self.header(&old)?;
+        let next = next_with_fee(&head);
+        let state = StoreVmDatabase::new(self.store.clone(), head.clone())
+            .map_err(|_| QuoteError::StateUnavailable(head.number))?;
+        let mut vm = Evm::new_for_l1(state.clone(), Arc::new(NativeCrypto));
+        let mut logs = Vec::new();
+        let mut gas = 0;
+        let mut ran = 0;
+        let mut stuck = HashSet::new();
+        for pending in transactions {
+            let (transaction, sender) = (pending.transaction(), pending.sender());
+            let full = gas + transaction.gas_limit() > next.gas_limit;
+            if !all {
+                if started.elapsed() > PATIENCE {
+                    break;
+                }
+                // What follows from the same sender needs this one first.
+                if full || stuck.contains(&sender) {
+                    stuck.insert(sender);
+                    continue;
+                }
+            } else if full {
+                let reason = "the block is full".to_owned();
+                return Err(AheadError::CannotRun(
+                    transaction.hash(&NativeCrypto),
+                    reason,
+                ));
+            }
+            match vm.execute_tx(transaction, &next, &mut gas, sender) {
+                Ok((receipt, _)) => {
+                    logs.extend(receipt.logs);
+                    ran += 1;
+                }
+                Err(error) if all => {
+                    let reason = error.to_string();
+                    return Err(AheadError::CannotRun(
+                        transaction.hash(&NativeCrypto),
+                        reason,
+                    ));
+                }
+                Err(_) => {
+                    stuck.insert(sender);
+                }
+            }
+        }
+        let changes = vm
+            .get_state_transitions()
+            .map_err(|error| QuoteError::Vm(error.to_string()))?;
+        let mut bloom = Bloom::zero();
+        for log in &logs {
+            bloom.accrue(BloomInput::Raw(log.address.as_bytes()));
+            for topic in &log.topics {
+                bloom.accrue(BloomInput::Raw(&topic.0));
+            }
+        }
+        let blocks = [Block {
+            hash: old.hash,
+            bloom,
+            logs: Some(logs),
+        }];
+        let view = view_with(&self.store, &head, &changes)?;
+        let state = ReplayedVmDatabase::new(state, changes.clone());
+        let mut asked = NextBlock::over(state, &head);
+        let followed = self.follow(&old.pools, &blocks, &view, &mut asked, &mut known);
+        let (pools, _) = followed?;
+        Ok(Ahead {
+            snapshot: Arc::new(Snapshot::new(old.number, old.hash, pools)),
+            transactions: ran,
+            changes,
+        })
+    }
+}
+
+fn next_with_fee(head: &BlockHeader) -> BlockHeader {
+    let base_fee = calculate_base_fee_per_gas(
+        head.gas_limit,
+        head.gas_limit,
+        head.gas_used,
+        head.base_fee_per_gas.unwrap_or_default(),
+        ELASTICITY_MULTIPLIER,
+    );
+    BlockHeader {
+        base_fee_per_gas: base_fee,
+        ..next_header(head)
+    }
+}
+
+/// Transactions by what they pay on top of the base fee, those of one sender in their order.
+struct Ordered {
+    /// What the next transaction of each sender pays, and the sender's place in `senders`.
+    /// Equal pay goes to whoever came first.
+    heads: BinaryHeap<(U256, std::cmp::Reverse<u128>, usize)>,
+    senders: Vec<std::vec::IntoIter<MempoolTransaction>>,
+    base_fee: Option<u64>,
+}
+
+impl Ordered {
+    fn new(senders: impl Iterator<Item = Vec<MempoolTransaction>>, base_fee: Option<u64>) -> Self {
+        let mut ordered = Self {
+            heads: BinaryHeap::new(),
+            senders: senders.map(Vec::into_iter).collect(),
+            base_fee,
+        };
+        for sender in 0..ordered.senders.len() {
+            ordered.queue(sender);
+        }
+        ordered
+    }
+
+    fn queue(&mut self, sender: usize) {
+        let first = self.senders.get(sender).and_then(|s| s.as_slice().first());
+        if let Some(first) = first
+            && let Some(tip) = first.transaction().effective_gas_tip(self.base_fee)
+        {
+            let time = std::cmp::Reverse(first.time());
+            self.heads.push((tip, time, sender));
+        }
+    }
+}
+
+impl Iterator for Ordered {
+    type Item = MempoolTransaction;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let (_, _, sender) = self.heads.pop()?;
+        let transaction = self.senders.get_mut(sender)?.next();
+        self.queue(sender);
+        transaction
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ethrex_common::{
+        Address,
+        types::{EIP1559Transaction, Transaction},
+    };
+
+    #[test]
+    fn the_best_paid_go_first_but_each_sender_in_order() {
+        let transaction = |sender: u8, nonce, tip| {
+            let transaction = EIP1559Transaction {
+                nonce,
+                max_priority_fee_per_gas: tip,
+                max_fee_per_gas: 100,
+                ..Default::default()
+            };
+            let sender = Address::repeat_byte(sender);
+            MempoolTransaction::new(Transaction::EIP1559Transaction(transaction), sender)
+        };
+        let senders = vec![
+            vec![transaction(1, 0, 5), transaction(1, 1, 50)],
+            vec![transaction(2, 7, 20), transaction(2, 8, 1)],
+            vec![],
+        ];
+        let order: Vec<_> = Ordered::new(senders.into_iter(), Some(10))
+            .map(|t| (t.sender().0[0], t.transaction().nonce()))
+            .collect();
+        assert_eq!(order, [(2, 7), (1, 0), (1, 1), (2, 8)]);
+    }
+}

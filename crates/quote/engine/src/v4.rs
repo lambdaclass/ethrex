@@ -1,8 +1,7 @@
 //! Finding Uniswap V4 pools.
 
-use crate::{Kind, Pool, QuoteError, State, TIERS, V4_MANAGER, WETH, hex, load};
+use crate::{Kind, Pool, QuoteError, State, TIERS, V4_MANAGER, WETH, hex, load, load::View};
 use ethrex_common::{Address, H160, H256, U256, types::Log, utils::keccak};
-use ethrex_storage::StateView;
 use std::collections::{BTreeMap, HashSet};
 
 /// `keccak("Initialize(bytes32,address,address,uint24,int24,address,uint160,int24)")`
@@ -84,7 +83,7 @@ impl Key {
     }
 
     /// `None` if the position manager never held a position in the pool.
-    pub fn from_position_manager(view: &StateView, id: H256) -> Result<Option<Self>, QuoteError> {
+    pub fn from_position_manager(view: &View, id: H256) -> Result<Option<Self>, QuoteError> {
         // The mapping is by the first 25 bytes of the id.
         let mut short = [0; 32];
         short[..25].copy_from_slice(&id.0[..25]);
@@ -138,7 +137,7 @@ impl Key {
     }
 
     /// The pool as it stands. `None` if it has no price yet.
-    pub fn load(&self, view: &StateView) -> Result<Option<Pool>, QuoteError> {
+    pub fn load(&self, view: &View) -> Result<Option<Pool>, QuoteError> {
         let (_, _, kind) = self.describe();
         let place = load::Place::new(V4_MANAGER, kind);
         if load::price(view, &place)?.sqrt_price.is_zero() {

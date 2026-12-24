@@ -15,7 +15,7 @@ use ethrex_common::{
 };
 use ethrex_crypto::NativeCrypto;
 use ethrex_storage::Store;
-use ethrex_vm::{Evm, ExecutionResult, backends::ExecutionGasCap};
+use ethrex_vm::{Evm, ExecutionResult, VmDatabase, backends::ExecutionGasCap};
 use std::sync::Arc;
 
 /// Selector of `fee()`.
@@ -44,10 +44,15 @@ impl NextBlock {
     pub fn after(store: &Store, head: &BlockHeader) -> Result<Self, QuoteError> {
         let db = StoreVmDatabase::new(store.clone(), head.clone())
             .map_err(|_| QuoteError::StateUnavailable(head.number))?;
-        Ok(Self {
-            vm: Evm::new_for_l1(db, Arc::new(NativeCrypto)),
+        Ok(Self::over(db, head))
+    }
+
+    /// As [`Self::after`], on a state of the block's that may have changes on top.
+    pub fn over(state: impl VmDatabase + 'static, head: &BlockHeader) -> Self {
+        Self {
+            vm: Evm::new_for_l1(state, Arc::new(NativeCrypto)),
             header: next_header(head),
-        })
+        }
     }
 
     pub fn time(&self) -> u64 {

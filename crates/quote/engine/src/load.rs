@@ -1,12 +1,13 @@
 //! Reads the state of Uniswap pools and their relatives straight from contract storage.
 
 use crate::{Exchange, Kind, QuoteError};
-use ethrex_common::{Address, H256, U256, utils::keccak};
+use ethrex_common::{Address, H256, U256, types::AccountUpdate, utils::keccak};
 use ethrex_quote::{
     V2Pool, V3Pool,
     v3::{Fees, V3State, v4_fees},
 };
 use ethrex_storage::StateView;
+use std::collections::HashMap;
 
 const MAX_TICK: i32 = 887_272;
 /// Ticks loaded on each side of the price, rounded out to whole bitmap words. 5000 ticks is a
@@ -40,15 +41,37 @@ fn signed(n: i32) -> H256 {
     H256(bytes)
 }
 
-pub(crate) fn read(view: &StateView, address: Address, slot: H256) -> Result<U256, QuoteError> {
-    Ok(view.storage_at(address, slot)?.unwrap_or_default())
+/// The state of a block, with the changes of transactions run on top.
+pub(crate) struct View {
+    state: StateView,
+    changes: HashMap<(Address, H256), U256>,
+}
+
+impl View {
+    pub fn new(state: StateView, changes: &[AccountUpdate]) -> Self {
+        let changes = changes.iter().flat_map(|account| {
+            let slots = account.added_storage.iter();
+            slots.map(|(slot, value)| ((account.address, *slot), *value))
+        });
+        Self {
+            state,
+            changes: changes.collect(),
+        }
+    }
+}
+
+pub(crate) fn read(view: &View, address: Address, slot: H256) -> Result<U256, QuoteError> {
+    if let Some(value) = view.changes.get(&(address, slot)) {
+        return Ok(*value);
+    }
+    Ok(view.state.storage_at(address, slot)?.unwrap_or_default())
 }
 
 pub(crate) fn low(value: U256, bits: usize) -> U256 {
     value & ((U256::one() << bits) - 1)
 }
 
-pub(crate) fn v2(view: &StateView, address: Address) -> Result<V2Pool, QuoteError> {
+pub(crate) fn v2(view: &View, address: Address) -> Result<V2Pool, QuoteError> {
     let word = read(view, address, index(RESERVES))?;
     Ok(V2Pool {
         reserve0: low(word, 112).low_u128(),
@@ -113,7 +136,7 @@ pub(crate) struct Price {
     pub fees: Fees,
 }
 
-pub(crate) fn price(view: &StateView, at: &Place) -> Result<Price, QuoteError> {
+pub(crate) fn price(view: &View, at: &Place) -> Result<Price, QuoteError> {
     let slot0 = read(view, at.address, at.slot0)?;
     // An `int24`: move its sign bit to the top, then shift back.
     let tick = ((low(slot0 >> 160, 24).low_u32() << 8) as i32) >> 8;
@@ -134,7 +157,7 @@ pub(crate) fn price(view: &StateView, at: &Place) -> Result<Price, QuoteError> {
 }
 
 /// A V3 or V4 pool. Both swap by the same rules.
-pub(crate) fn v3(view: &StateView, at: &Place) -> Result<V3Pool, QuoteError> {
+pub(crate) fn v3(view: &View, at: &Place) -> Result<V3Pool, QuoteError> {
     let (Kind::V3 { spacing, .. } | Kind::V4 { spacing, .. }) = at.kind else {
         return Err(QuoteError::Inconsistent(at.address));
     };

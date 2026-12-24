@@ -22,25 +22,29 @@ mod ask;
 mod curve;
 mod fluid;
 mod load;
+mod pending;
 mod probe;
 mod swap;
 mod v4;
 
 use arc_swap::ArcSwapOption;
-use ask::NextBlock;
+use ask::{NextBlock, next_header};
 use bytes::Bytes;
 use ethrex_common::{
     Address, Bloom, BloomInput, H256,
-    types::{BlockHeader, Log},
+    types::{AccountUpdate, BlockHeader, Log},
 };
 use ethrex_quote::{
     AnyPool, Edge, FluidPool, SampledPool, StablePool, V2Pool, V3Pool, resting_prices, route,
 };
 pub use ethrex_quote::{Leg, Route};
-use ethrex_storage::{StateView, Store, error::StoreError};
+use ethrex_storage::{Store, error::StoreError};
+use load::View;
+pub use pending::{Ahead, AheadError};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     sync::{Arc, Mutex},
+    time::Instant,
 };
 use swap::Bench;
 pub use swap::{Lacks, Order, Swap, SwapError, router};
@@ -133,7 +137,7 @@ impl Factory {
     /// The pool of two tokens, in order. `tier` tells apart V3 pools of the same tokens.
     fn pool(
         &self,
-        view: &StateView,
+        view: &View,
         [token0, token1]: [Address; 2],
         tier: Option<u64>,
     ) -> Result<Option<Address>, QuoteError> {
@@ -192,6 +196,8 @@ pub enum QuoteError {
     Inconsistent(Address),
     #[error("a thread that samples pools panicked")]
     Panicked,
+    #[error("cannot run transactions: {0}")]
+    Vm(String),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -481,6 +487,8 @@ pub struct QuoteEngine {
     known: Mutex<Known>,
     /// Where tokens keep what test transactions need, by token and question.
     slots: Mutex<HashMap<(Address, Bytes), H256>>,
+    /// The last look at the mempool.
+    ahead: Mutex<Option<(Instant, Arc<Ahead>)>>,
 }
 
 #[derive(Default)]
@@ -511,6 +519,7 @@ impl QuoteEngine {
             changes: watch::Sender::default(),
             known: Mutex::default(),
             slots: Mutex::default(),
+            ahead: Mutex::default(),
         }
     }
 
@@ -524,6 +533,13 @@ impl QuoteEngine {
     /// quick to follow, then with all.
     pub fn changes(&self) -> watch::Receiver<()> {
         self.changes.subscribe()
+    }
+
+    /// The header of a snapshot's block.
+    fn header(&self, snapshot: &Snapshot) -> Result<BlockHeader, QuoteError> {
+        self.store
+            .get_block_header_by_hash(snapshot.hash)?
+            .ok_or(QuoteError::StateUnavailable(snapshot.number))
     }
 
     fn publish(&self, snapshot: &Arc<Snapshot>) {
@@ -565,9 +581,28 @@ impl QuoteEngine {
             });
         };
         let view = view_at(&self.store, &head)?;
+        let mut next = NextBlock::after(&self.store, &head)?;
+        let (pools, mut done) = self.follow(&old.pools, &blocks, &view, &mut next, &mut known)?;
+        let snapshot = Arc::new(Snapshot::new(head.number, hash, pools));
+        self.publish(&snapshot);
+        // Only now, so that looking for new pools never holds back the known ones.
+        (done.found, done.sampled) = self.discover(&snapshot, &blocks, &mut known)?;
+        Ok(done)
+    }
+
+    /// The pools after some blocks, or some transactions, from what they were before. `view` is
+    /// the state then, and `next` answers on top of it.
+    fn follow(
+        &self,
+        old: &[Pool],
+        blocks: &[Block],
+        view: &View,
+        next: &mut NextBlock,
+        known: &mut Known,
+    ) -> Result<(Vec<Pool>, Update), QuoteError> {
         let mut done = Update::default();
-        let mut pools = old.pools.clone();
-        let resized = self.resized(&blocks, &pools)?;
+        let mut pools = old.to_vec();
+        let resized = self.resized(blocks, &pools)?;
         for (i, pool) in pools.iter_mut().enumerate() {
             if !blocks.iter().any(|block| pool.named_in(&block.bloom)) {
                 continue;
@@ -578,7 +613,7 @@ impl QuoteEngine {
                 State::Stable(_) | State::Fluid(_) | State::Sampled(_) | State::Unknown => continue,
                 State::V3(v3) => {
                     let place = load::Place::new(pool.address, pool.kind);
-                    let now = load::price(&view, &place)?;
+                    let now = load::price(view, &place)?;
                     let moved = (!resized.contains(&i) && now.fees == v3.fees())
                         .then(|| v3.moved_to(now.sqrt_price, now.tick, now.liquidity))
                         .flatten();
@@ -589,12 +624,12 @@ impl QuoteEngine {
                     }
                     State::V3(match moved {
                         Some(v3) => v3,
-                        None => load::v3(&view, &place)?,
+                        None => load::v3(view, &place)?,
                     })
                 }
                 State::V2(_) => {
                     done.moved += 1;
-                    State::V2(load::v2(&view, pool.address)?)
+                    State::V2(load::v2(view, pool.address)?)
                 }
             };
         }
@@ -603,7 +638,7 @@ impl QuoteEngine {
             if !source.restless() && !blocks.iter().any(named) {
                 continue;
             }
-            let Some(stable) = source.load(&view, head.timestamp)?.map(Arc::new) else {
+            let Some(stable) = source.load(view, next.time())?.map(Arc::new) else {
                 pools.retain(|pool| pool.address != source.address);
                 continue;
             };
@@ -617,18 +652,14 @@ impl QuoteEngine {
                 pools.extend(source.pools(&self.pairs, &stable));
             }
         }
-        let mut next = NextBlock::after(&self.store, &head)?;
-        set_fees(&mut next, &mut pools);
+        set_fees(next, &mut pools);
         pools.retain(|pool| !matches!(pool.state, State::Fluid(_) | State::Sampled(_)));
-        pools.extend(known.probed.settled(&view)?);
-        let fluid = known.fluid.load(&mut next, &view)?;
+        let same_block = blocks.iter().all(|block| block.logs.is_some());
+        pools.extend(known.probed.settled(view, same_block)?);
+        let fluid = known.fluid.load(next, view)?;
         done.moved += fluid.len();
         pools.extend(fluid);
-        let snapshot = Arc::new(Snapshot::new(head.number, hash, pools));
-        self.publish(&snapshot);
-        // Only now, so that looking for new pools never holds back the known ones.
-        (done.found, done.sampled) = self.discover(&snapshot, &blocks, &mut known)?;
-        Ok(done)
+        Ok((pools, done))
     }
 
     /// The blocks after `old` up to `head`, or `None` if `head` does not descend from it closely
@@ -667,16 +698,21 @@ impl QuoteEngine {
             if touched.is_empty() || !kinds.iter().any(|kind| names(&block.bloom, &kind.0)) {
                 continue;
             }
-            let receipts = self.store.get_receipts_for_block_sync(&block.hash)?;
+            let receipts = match block.logs {
+                Some(_) => Vec::new(),
+                None => self.store.get_receipts_for_block_sync(&block.hash)?,
+            };
+            let unknown = receipts.is_empty() && block.logs.is_none();
             let changes: Vec<&Log> = receipts
                 .iter()
                 .flat_map(|receipt| &receipt.logs)
+                .chain(block.logs.iter().flatten())
                 .filter(|log| log.topics.first().is_some_and(|t| kinds.contains(t)))
                 .collect();
             resized.extend(
-                touched.into_iter().filter(|i| {
-                    receipts.is_empty() || changes.iter().any(|log| pools[*i].wrote(log))
-                }),
+                touched
+                    .into_iter()
+                    .filter(|i| unknown || changes.iter().any(|log| pools[*i].wrote(log))),
             );
         }
         Ok(resized)
@@ -708,10 +744,9 @@ impl QuoteEngine {
         let mut view = None;
         let since = |searched: u64| snapshot.number.abs_diff(searched);
         if known.searched.is_none_or(|n| since(n) >= NEXT_SEARCH) {
-            let header = self.store.get_block_header_by_hash(snapshot.hash)?;
-            let header = header.ok_or(QuoteError::StateUnavailable(snapshot.number))?;
+            let header = self.header(snapshot)?;
             let view = view.insert(view_at(&self.store, &header)?);
-            let time = header.timestamp;
+            let time = next_header(&header).timestamp;
             found = known
                 .curve
                 .search(view, time, &self.pairs, &snapshot.pools)?;
@@ -732,8 +767,7 @@ impl QuoteEngine {
                 let view = match &view {
                     Some(view) => view,
                     None => {
-                        let header = self.store.get_block_header_by_hash(snapshot.hash)?;
-                        let header = header.ok_or(QuoteError::StateUnavailable(snapshot.number))?;
+                        let header = self.header(snapshot)?;
                         view.insert(view_at(&self.store, &header)?)
                     }
                 };
@@ -756,8 +790,7 @@ impl QuoteEngine {
         let count = found.len();
         let mut sampled = 0;
         if known.probed.waiting() {
-            let header = self.store.get_block_header_by_hash(snapshot.hash)?;
-            let header = header.ok_or(QuoteError::StateUnavailable(snapshot.number))?;
+            let header = self.header(snapshot)?;
             let view = match &view {
                 Some(view) => view,
                 None => view.insert(view_at(&self.store, &header)?),
@@ -804,6 +837,8 @@ impl QuoteEngine {
 struct Block {
     hash: H256,
     bloom: Bloom,
+    /// For transactions not in a block yet. A block has them in its receipts.
+    logs: Option<Vec<Log>>,
 }
 
 impl From<&BlockHeader> for Block {
@@ -811,6 +846,7 @@ impl From<&BlockHeader> for Block {
         Self {
             hash: header.hash(),
             bloom: header.logs_bloom,
+            logs: None,
         }
     }
 }
@@ -825,9 +861,19 @@ fn names(bloom: &Bloom, item: &[u8]) -> bool {
     bloom.contains_input(BloomInput::Raw(item))
 }
 
-fn view_at(store: &Store, header: &BlockHeader) -> Result<StateView, QuoteError> {
+fn view_at(store: &Store, header: &BlockHeader) -> Result<View, QuoteError> {
+    view_with(store, header, &[])
+}
+
+/// The state of a block with changes on top.
+fn view_with(
+    store: &Store,
+    header: &BlockHeader,
+    changes: &[AccountUpdate],
+) -> Result<View, QuoteError> {
     store
         .state_view(header.state_root)?
+        .map(|state| View::new(state, changes))
         .ok_or(QuoteError::StateUnavailable(header.number))
 }
 
@@ -915,11 +961,11 @@ fn load_all(
         }
     }
     for source in &mut known.curve.sources {
-        if let Some(pool) = source.load(&view, head.timestamp)? {
+        if let Some(pool) = source.load(&view, next_header(head).timestamp)? {
             pools.extend(source.pools(pairs, &Arc::new(pool)));
         }
     }
     pools.extend(known.fluid.load(&mut next, &view)?);
-    pools.extend(known.probed.settled(&view)?);
+    pools.extend(known.probed.settled(&view, false)?);
     Ok(Snapshot::new(head.number, head.hash(), pools))
 }

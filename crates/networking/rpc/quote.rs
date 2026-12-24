@@ -2,8 +2,11 @@
 
 use crate::subscription_manager::{SubscriptionManagerProtocol, subscription_notification};
 use crate::{RpcApiContext, RpcErr, RpcHandler};
-use ethrex_common::{Address, U256};
-use ethrex_quote_engine::{Exchange, Kind, Order, Pool, Route, Snapshot, State, SwapError};
+use ethrex_common::{Address, H256, U256, types::MempoolTransaction};
+use ethrex_crypto::NativeCrypto;
+use ethrex_quote_engine::{
+    Ahead, Exchange, Kind, Order, Pool, QuoteEngine, Route, Snapshot, State, SwapError,
+};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json, value::RawValue};
 use spawned_concurrency::error::ActorError;
@@ -14,10 +17,7 @@ use tokio::sync::mpsc::Sender;
 const LEG_GAS: u128 = 120_000;
 
 fn snapshot(context: &RpcApiContext) -> Result<Arc<Snapshot>, RpcErr> {
-    let engine = context.quotes.as_ref().ok_or_else(|| {
-        RpcErr::ServerError("quotes are off; start the node with --quote.pairs".to_string())
-    })?;
-    engine.snapshot().ok_or_else(|| {
+    engine(context)?.snapshot().ok_or_else(|| {
         RpcErr::ServerError("no quotes yet; the node has no state for its head".to_string())
     })
 }
@@ -129,6 +129,7 @@ pub struct RouteRequest {
     leg_cost: Option<U256>,
     /// Or the gas price in wei, from which the node works that out.
     gas_price: Option<U256>,
+    after: Option<After>,
 }
 
 /// What each swap costs in `tokenOut`, from whichever of the two was given.
@@ -151,6 +152,64 @@ fn leg_cost(
             "give legCost or gasPrice, not both".to_owned(),
         )),
     }
+}
+
+/// Quote for the state after transactions that wait in the mempool, rather than the head's.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(untagged)]
+enum After {
+    /// All that fit in the next block, the best paid first.
+    Pending(Pending),
+    /// These, in this order.
+    These(Vec<H256>),
+}
+
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum Pending {
+    Pending,
+}
+
+impl After {
+    /// Runs the transactions, which can take some hundred milliseconds.
+    async fn run(&self, context: &RpcApiContext) -> Result<Arc<Ahead>, RpcErr> {
+        let engine = engine(context)?;
+        let blockchain = Arc::clone(&context.blockchain);
+        let after = self.clone();
+        let run = move || match after {
+            Self::Pending(_) => engine
+                .after_mempool(&blockchain.mempool)
+                .map_err(|e| RpcErr::ServerError(e.to_string())),
+            Self::These(hashes) => {
+                let mut transactions = Vec::with_capacity(hashes.len());
+                for hash in hashes {
+                    let transaction = blockchain
+                        .mempool
+                        .get_transaction_by_hash(hash)?
+                        .ok_or_else(|| {
+                            RpcErr::ServerError(format!("no transaction {hash:#x} in the mempool"))
+                        })?;
+                    let sender = transaction
+                        .sender(&NativeCrypto)
+                        .map_err(|e| RpcErr::Internal(e.to_string()))?;
+                    transactions.push(MempoolTransaction::new(transaction, sender));
+                }
+                let ahead = engine.after(transactions);
+                ahead
+                    .map(Arc::new)
+                    .map_err(|e| RpcErr::ServerError(e.to_string()))
+            }
+        };
+        tokio::task::spawn_blocking(run)
+            .await
+            .map_err(|e| RpcErr::Internal(e.to_string()))?
+    }
+}
+
+fn engine(context: &RpcApiContext) -> Result<Arc<QuoteEngine>, RpcErr> {
+    context.quotes.clone().ok_or_else(|| {
+        RpcErr::ServerError("quotes are off; start the node with --quote.pairs".to_string())
+    })
 }
 
 fn describe_legs(snapshot: &Snapshot, route: &Route) -> Vec<Value> {
@@ -179,11 +238,22 @@ impl RpcHandler for RouteRequest {
     }
 
     async fn handle(&self, context: RpcApiContext) -> Result<Value, RpcErr> {
-        let snapshot = snapshot(&context)?;
+        let ahead = match &self.after {
+            Some(after) => Some(after.run(&context).await?),
+            None => None,
+        };
+        let snapshot = match &ahead {
+            Some(ahead) => Arc::clone(&ahead.snapshot),
+            None => snapshot(&context)?,
+        };
         let route = self
             .find(&snapshot)?
             .ok_or_else(|| RpcErr::ServerError("no route can fill this swap".to_string()))?;
-        Ok(describe_route(&snapshot, &route))
+        let mut answer = describe_route(&snapshot, &route);
+        if let Some(ahead) = ahead {
+            answer["transactionsAhead"] = json!(ahead.transactions);
+        }
+        Ok(answer)
     }
 }
 
@@ -237,6 +307,7 @@ pub(crate) async fn subscribe_route(
         amount_in: request.amount_in,
         leg_cost: request.leg_cost,
         gas_price: request.gas_price,
+        after: None,
     };
     // Bad requests fail here rather than in silence later.
     request.find(&*snapshot(context)?)?;
@@ -323,6 +394,7 @@ pub struct SwapRequest {
     amount_in: U256,
     leg_cost: Option<U256>,
     gas_price: Option<U256>,
+    after: Option<After>,
     sender: Option<Address>,
     /// Who gets the output: the sender if not given.
     recipient: Option<Address>,
@@ -354,7 +426,14 @@ impl RpcHandler for SwapRequest {
         if amount_in == 0 {
             return Err(RpcErr::BadParams("amountIn is zero".to_owned()));
         }
-        let current = snapshot(&context)?;
+        let ahead = match &self.after {
+            Some(after) => Some(after.run(&context).await?),
+            None => None,
+        };
+        let current = match &ahead {
+            Some(ahead) => Arc::clone(&ahead.snapshot),
+            None => snapshot(&context)?,
+        };
         let leg_cost = leg_cost(&current, self.token_out, self.leg_cost, self.gas_price)?;
         let order = Order {
             token_in: self.token_in,
@@ -366,18 +445,19 @@ impl RpcHandler for SwapRequest {
             slippage: self.slippage_bps,
             deadline: self.deadline,
         };
-        let engine = context
-            .quotes
-            .clone()
-            .ok_or_else(|| RpcErr::Internal("quotes are off".to_owned()))?;
+        let engine = engine(&context)?;
+        let transactions = ahead.as_ref().map(|ahead| ahead.transactions);
         // It runs transactions, which is too long for an async thread.
-        let swap = tokio::task::spawn_blocking(move || engine.swap(&order))
-            .await
-            .map_err(|e| RpcErr::Internal(e.to_string()))?
-            .map_err(|e| match e {
-                SwapError::Quote(e) => RpcErr::Internal(e.to_string()),
-                e => RpcErr::ServerError(e.to_string()),
-            })?;
+        let swap = tokio::task::spawn_blocking(move || match ahead {
+            Some(ahead) => engine.swap_after(&order, &ahead),
+            None => engine.swap(&order),
+        })
+        .await
+        .map_err(|e| RpcErr::Internal(e.to_string()))?
+        .map_err(|e| match e {
+            SwapError::Quote(e) => RpcErr::Internal(e.to_string()),
+            e => RpcErr::ServerError(e.to_string()),
+        })?;
         let mut answer = json!({
             "blockNumber": format!("{:#x}", swap.snapshot.number),
             "blockHash": swap.snapshot.hash,
@@ -390,6 +470,9 @@ impl RpcHandler for SwapRequest {
             "routerDeployed": !swap.undeployed,
             "legs": describe_legs(&swap.snapshot, &swap.route),
         });
+        if let Some(transactions) = transactions {
+            answer["transactionsAhead"] = json!(transactions);
+        }
         if let Some(lacks) = swap.lacks {
             answer["lacksBalance"] = json!(lacks.balance);
             answer["lacksApproval"] = json!(lacks.approval);
@@ -465,5 +548,8 @@ mod tests {
         );
         assert!(with("slippageBps", json!(10_001)).is_err());
         assert!(with("slippage", json!(1)).is_err());
+        assert!(with("after", json!("pending")).is_ok());
+        assert!(with("after", json!([H256::zero()])).is_ok());
+        assert!(with("after", json!("latest")).is_err());
     }
 }

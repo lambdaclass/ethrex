@@ -4,10 +4,14 @@
 //! token into shares and back, another. A few swaps each way give a curve to search with. The
 //! storage those swaps read is watched, and only when some of it changes are they run again.
 
-use crate::{Kind, Pool, QuoteError, State, ask::NextBlock, load::read, swap::Bench};
+use crate::{
+    Kind, Pool, QuoteError, State,
+    ask::NextBlock,
+    load::{View, read},
+    swap::Bench,
+};
 use ethrex_common::{Address, H256, U256};
 use ethrex_quote::SampledPool;
-use ethrex_storage::StateView;
 use std::{
     collections::{BTreeMap, VecDeque},
     sync::Arc,
@@ -91,11 +95,12 @@ impl Known {
         }
     }
 
-    /// The pools whose curves still hold.
-    pub fn settled(&self, view: &StateView) -> Result<Vec<Pool>, QuoteError> {
+    /// The pools whose curves still hold. Time alone moves some, unless this is the block they
+    /// were sampled in.
+    pub fn settled(&self, view: &View, same_block: bool) -> Result<Vec<Pool>, QuoteError> {
         let mut pools = Vec::new();
         for source in &self.sources {
-            if source.works && !source.restless && source.unchanged(view)? {
+            if source.works && (same_block || !source.restless) && source.unchanged(view)? {
                 pools.push(source.pool.clone());
             }
         }
@@ -107,7 +112,7 @@ impl Known {
         &mut self,
         bench: &Bench,
         next: &mut NextBlock,
-        view: &StateView,
+        view: &View,
         number: u64,
     ) -> Result<Vec<Pool>, QuoteError> {
         let mut stale = Vec::new();
@@ -153,7 +158,7 @@ impl Known {
 }
 
 impl Source {
-    fn unchanged(&self, view: &StateView) -> Result<bool, QuoteError> {
+    fn unchanged(&self, view: &View) -> Result<bool, QuoteError> {
         for ((address, slot), value) in &self.watched {
             if read(view, *address, *slot)? != *value {
                 return Ok(false);
@@ -162,7 +167,7 @@ impl Source {
         Ok(true)
     }
 
-    fn sample(&mut self, bench: &Bench, view: &StateView) -> Result<(), QuoteError> {
+    fn sample(&mut self, bench: &Bench, view: &View) -> Result<(), QuoteError> {
         let mut restless = false;
         let samples = [true, false].map(|zero_for_one| {
             let decimals = self.decimals.unwrap_or([18; 2])[usize::from(!zero_for_one)];

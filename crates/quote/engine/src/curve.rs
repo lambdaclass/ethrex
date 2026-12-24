@@ -8,11 +8,10 @@
 
 use crate::{
     Kind, Pool, QuoteError, State, hex,
-    load::{after, index, low, read},
+    load::{View, after, index, low, read},
 };
 use ethrex_common::{Address, H160, H256, U256, utils::keccak};
 use ethrex_quote::{StablePool, stable::StableState};
-use ethrex_storage::StateView;
 use std::{
     collections::{BTreeSet, HashMap, hash_map::Entry},
     sync::Arc,
@@ -95,7 +94,7 @@ impl Source {
     }
 
     /// The pool as of a block at `time`. `None` if it is empty.
-    pub fn load(&mut self, view: &StateView, time: u64) -> Result<Option<StablePool>, QuoteError> {
+    pub fn load(&mut self, view: &View, time: u64) -> Result<Option<StablePool>, QuoteError> {
         let slot = |n: u64| read(view, self.address, index(n));
         let n = self.tokens.len() as u64;
         let mut balances = Vec::with_capacity(self.tokens.len());
@@ -170,7 +169,7 @@ impl Source {
     }
 
     /// A pool of the current factory. `None` if we cannot follow it exactly.
-    fn from_factory(view: &StateView, address: Address) -> Result<Option<Self>, QuoteError> {
+    fn from_factory(view: &View, address: Address) -> Result<Option<Self>, QuoteError> {
         let data = vyper_mapping(POOL_DATA, H256::from(address));
         let word = |n| read(view, FACTORY, after(data, n));
         let n = word(21)?;
@@ -216,7 +215,7 @@ impl Known {
     /// Pools of the factory not followed yet that are large enough to matter for one of `pairs`.
     pub fn search(
         &mut self,
-        view: &StateView,
+        view: &View,
         time: u64,
         pairs: &[(Address, Address)],
         followed: &[Pool],

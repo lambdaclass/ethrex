@@ -5,14 +5,17 @@
 //! the test. So the output and the gas are what the transaction gets if it is the first in the
 //! next block and the sender holds and has approved the tokens.
 
-use crate::{Kind, Pool, QuoteEngine, QuoteError, Snapshot, as_erc20, ask::next_header, hex};
+use crate::{
+    Ahead, Kind, Pool, QuoteEngine, QuoteError, Snapshot, as_erc20, ask::next_header, hex,
+};
 use bytes::Bytes;
 use ethrex_blockchain::vm::{
-    OverlaidVmDatabase, StateOverride, StorageMode, StoreVmDatabase, synthetic_code,
+    OverlaidVmDatabase, ReplayedVmDatabase, StateOverride, StorageMode, StoreVmDatabase,
+    synthetic_code,
 };
 use ethrex_common::{
     Address, H160, H256, U256,
-    types::{BlockHeader, Code, GenericTransaction, TxKind},
+    types::{AccountUpdate, BlockHeader, Code, GenericTransaction, TxKind},
     utils::keccak,
 };
 use ethrex_crypto::NativeCrypto;
@@ -128,12 +131,22 @@ impl QuoteEngine {
     /// and the search goes on.
     pub fn swap(&self, order: &Order) -> Result<Swap, SwapError> {
         let snapshot = self.snapshot().ok_or(SwapError::NotReady)?;
-        let header = self
-            .store
-            .get_block_header_by_hash(snapshot.hash)
-            .map_err(QuoteError::from)?
-            .ok_or(QuoteError::StateUnavailable(snapshot.number))?;
-        let bench = Bench::new(self, &header)?;
+        self.swap_from(order, snapshot, Vec::new())
+    }
+
+    /// As [`Self::swap`], after the transactions that `ahead` has run.
+    pub fn swap_after(&self, order: &Order, ahead: &Ahead) -> Result<Swap, SwapError> {
+        self.swap_from(order, Arc::clone(&ahead.snapshot), ahead.changes.clone())
+    }
+
+    fn swap_from(
+        &self,
+        order: &Order,
+        snapshot: Arc<Snapshot>,
+        changes: Vec<AccountUpdate>,
+    ) -> Result<Swap, SwapError> {
+        let header = self.header(&snapshot)?;
+        let bench = Bench::after(self, &header, changes)?;
         let sender = order.sender.unwrap_or(SOMEONE);
         let deadline = order.deadline.unwrap_or(header.timestamp + PATIENCE);
         let mut left_out = Vec::new();
@@ -147,6 +160,8 @@ impl QuoteEngine {
                     order.leg_cost,
                     &left_out,
                 )
+                // Dust can be worth nothing.
+                .filter(|route| route.amount_out > 0)
                 .ok_or(if left_out.is_empty() {
                     SwapError::NoRoute
                 } else {
@@ -324,7 +339,7 @@ fn selector(signature: &str) -> [u8; 4] {
 /// Where transactions are tried: the state of a block, with what is missing added.
 pub(crate) struct Bench<'a> {
     engine: &'a QuoteEngine,
-    state: StoreVmDatabase,
+    state: ReplayedVmDatabase<StoreVmDatabase>,
     head: u64,
     next: BlockHeader,
 }
@@ -333,10 +348,20 @@ type Overrides = BTreeMap<Address, StateOverride>;
 
 impl<'a> Bench<'a> {
     pub fn new(engine: &'a QuoteEngine, head: &BlockHeader) -> Result<Self, QuoteError> {
-        let gone = |_| QuoteError::StateUnavailable(head.number);
+        Self::after(engine, head, Vec::new())
+    }
+
+    /// On the state of `head` with changes on top.
+    pub fn after(
+        engine: &'a QuoteEngine,
+        head: &BlockHeader,
+        changes: Vec<AccountUpdate>,
+    ) -> Result<Self, QuoteError> {
+        let state = StoreVmDatabase::new(engine.store.clone(), head.clone())
+            .map_err(|_| QuoteError::StateUnavailable(head.number))?;
         Ok(Self {
             engine,
-            state: StoreVmDatabase::new(engine.store.clone(), head.clone()).map_err(gone)?,
+            state: ReplayedVmDatabase::new(state, changes),
             head: head.number,
             next: next_header(head),
         })

@@ -6,6 +6,7 @@ use bytes::Bytes;
 use ethrex_blockchain::{
     Blockchain,
     fork_choice::apply_fork_choice_with_deep_reorg,
+    mempool::Mempool,
     payload::{BuildPayloadArgs, create_payload},
     vm::StoreVmDatabase,
 };
@@ -13,12 +14,15 @@ use ethrex_common::{
     Address, H256, U256,
     types::{
         Block, BlockHeader, EIP1559Transaction, GenericTransaction, Genesis, GenesisAccount, Log,
-        Transaction, TxKind,
+        MempoolTransaction, Transaction, TxKind,
     },
     utils::keccak,
 };
 use ethrex_crypto::{Crypto, NativeCrypto};
-use ethrex_quote_engine::{Exchange, Kind, Lacks, Order, QuoteEngine, State, Update, router};
+use ethrex_quote_engine::{
+    Ahead, AheadError, Exchange, Kind, Lacks, Order, Pool, QuoteEngine, Snapshot, State, Update,
+    router,
+};
 use ethrex_storage::{EngineType, Store};
 use ethrex_vm::{Evm, ExecutionResult, backends::ExecutionGasCap};
 use secp256k1::{Message, PublicKey, SECP256K1, SecretKey};
@@ -692,11 +696,13 @@ async fn quotes_follow_the_chain() {
         ),
     ];
     for (name, calls, expected) in steps {
+        let ahead = ahead_of(&chain, &engine, &head, &calls);
         head = chain.block(&head, &calls).await;
         chain.commit(&head).await;
         let t = Instant::now();
         let update = engine.update().unwrap();
         println!("{name}: {update:?} in {:?}", t.elapsed());
+        same_pools(&engine, &ahead);
         assert_eq!(update, expected, "{name}");
         compared += chain.check(&engine, &head, 5);
     }
@@ -753,6 +759,7 @@ async fn quotes_follow_the_chain() {
                 ),
             ),
         ];
+        let ahead = ahead_of(&chain, &engine, &head, &calls);
         head = chain.block(&head, &calls).await;
         chain.commit(&head).await;
         let t = Instant::now();
@@ -764,6 +771,7 @@ async fn quotes_follow_the_chain() {
             std::hint::spin_loop();
         }
         waits.push(t.elapsed());
+        same_pools(&engine, &ahead);
         if i % 10 == 0 {
             compared += chain.check(&engine, &head, 6);
         }
@@ -885,11 +893,13 @@ async fn v4_steps(chain: &Chain, engine: &QuoteEngine, head: &mut BlockHeader) -
                 6,
             ),
         };
+        let ahead = ahead_of(chain, engine, head, &calls);
         *head = chain.block(head, &calls).await;
         chain.commit(head).await;
         let t = Instant::now();
         let update = engine.update().unwrap();
         println!("{name}: {update:?} in {:?}", t.elapsed());
+        same_pools(engine, &ahead);
         assert_eq!(update, expected, "{name}");
         compared += chain.check(engine, head, pools);
     }
@@ -965,7 +975,7 @@ fn curve_genesis() -> Genesis {
         storage.insert(address(pool), slots);
     }
     // From one amplification to another, ending a few blocks in.
-    let end = genesis.timestamp + 40;
+    let end = genesis.timestamp + 52;
     for (pool, slot, from) in [(THREE_POOL, 6, 1_000), (NEW_POOL, 12, 90_000)] {
         let slots = storage.get_mut(&address(pool)).unwrap();
         slots.insert(slot.into(), from.into());
@@ -1026,6 +1036,9 @@ fn check_curve(chain: &Chain, engine: &QuoteEngine, header: &BlockHeader) -> usi
     assert_eq!(snapshot.hash, header.hash());
     // 3pool serves three pairs, the others one each.
     assert_eq!(snapshot.pools.len(), 5);
+    // Quotes are for the next block, and some pools move with time.
+    let mut next = header.clone();
+    next.timestamp += 12;
     let mut compared = 0;
     for pool in &snapshot.pools {
         let (Kind::Curve { tokens: [a, b] }, State::Stable(stable)) = (pool.kind, &pool.state)
@@ -1039,7 +1052,7 @@ fn check_curve(chain: &Chain, engine: &QuoteEngine, header: &BlockHeader) -> usi
                 let target = format!("{:x}", pool.address);
                 let data = exchange(from, to, amount);
                 let swapper = address(EXECUTOR);
-                let (_, logs) = chain.simulate(header, swapper, &target, &data);
+                let (_, logs) = chain.simulate(&next, swapper, &target, &data);
                 let log = logs.iter().find(|log| log.topics[0] == sold).unwrap();
                 let paid = U256::from_big_endian(&log.data[96..128]).low_u128();
                 assert_eq!(
@@ -1117,11 +1130,13 @@ async fn curve_quotes_follow_the_chain() {
     ];
     let mut compared = 0;
     for (name, calls, read) in steps {
+        let ahead = ahead_of(&chain, &engine, &head, &calls);
         head = chain.block(&head, &calls).await;
         chain.commit(&head).await;
         let t = Instant::now();
         let update = engine.update().unwrap();
         println!("{name}: {update:?} in {:?}", t.elapsed());
+        same_pools(&engine, &ahead);
         assert_eq!(
             (update.moved, update.loaded, update.found),
             (read, 0, 0),
@@ -1312,11 +1327,13 @@ async fn quotes_of_other_exchanges_follow_the_chain() {
     ];
     let mut times = Vec::new();
     for calls in steps {
+        let ahead = ahead_of(&chain, &engine, &head, &calls);
         head = chain.block(&head, &calls).await;
         chain.commit(&head).await;
         let t = Instant::now();
         engine.update().unwrap();
         times.push(t.elapsed());
+        same_pools(&engine, &ahead);
         let (more, fee) = check_relatives(&chain, &engine, &head);
         compared += more;
         fees.push(fee);
@@ -1375,6 +1392,87 @@ fn check_swaps(engine: &QuoteEngine, trades: &[(&str, &str, u128)]) -> BTreeMap<
         }
     }
     kinds
+}
+
+/// What the engine expects of these calls while they wait in the mempool.
+fn ahead_of(
+    chain: &Chain,
+    engine: &QuoteEngine,
+    head: &BlockHeader,
+    calls: &[(&str, String)],
+) -> Arc<Ahead> {
+    let view = chain.store.state_view(head.state_root).unwrap().unwrap();
+    let first = view.account_state(sender()).unwrap().unwrap().nonce;
+    let mempool = Mempool::new(100);
+    let mut waiting = Vec::new();
+    for ((to, data), nonce) in calls.iter().zip(first..) {
+        let transaction = MempoolTransaction::new(chain.sign(nonce, to, data), sender());
+        let hash = transaction.transaction().hash(&NativeCrypto);
+        waiting.push(transaction.clone());
+        mempool
+            .add_transaction(hash, sender(), transaction, None, None)
+            .unwrap();
+    }
+    let ahead = engine.after_mempool(&mempool).unwrap();
+    assert_eq!(ahead.transactions, calls.len());
+    let given = engine.after(waiting.clone()).unwrap();
+    assert_eq!(pools(&given.snapshot, true), pools(&ahead.snapshot, true));
+    // A route has to work right after them.
+    let deep = ahead.snapshot.pools.iter().find(|pool| {
+        matches!(
+            pool.kind,
+            Kind::V3 { .. } | Kind::Curve { .. } | Kind::Fluid { .. }
+        )
+    });
+    if let Some(pool) = deep {
+        let order = Order {
+            token_in: pool.token0,
+            token_out: pool.token1,
+            amount_in: if pool.token0 == address(USDC) {
+                50_000_000
+            } else {
+                E18
+            },
+            leg_cost: 0,
+            sender: None,
+            recipient: None,
+            slippage: 0,
+            deadline: None,
+        };
+        let swap = engine.swap_after(&order, &ahead).unwrap();
+        assert_eq!(swap.amount_out, swap.route.amount_out);
+    }
+    if waiting.len() > 1 {
+        waiting.remove(0);
+        assert!(matches!(
+            engine.after(waiting),
+            Err(AheadError::CannotRun(..))
+        ));
+    }
+    ahead
+}
+
+/// The pools of a snapshot. Without `all`, only those that time alone does not move.
+fn pools(snapshot: &Snapshot, all: bool) -> BTreeMap<String, String> {
+    let slipstream = Exchange::Slipstream;
+    let pools = snapshot.pools.iter().filter(|pool| match pool.kind {
+        Kind::V2 { .. } | Kind::V4 { .. } => !matches!(pool.state, State::Sampled(_)),
+        Kind::V3 { exchange, .. } => all || exchange != slipstream,
+        _ => all,
+    });
+    let name = |pool: &Pool| format!("{:?} {} {}", pool.kind, pool.address, pool.token0);
+    pools
+        .map(|pool| (name(pool), format!("{:?}", pool.state)))
+        .collect()
+}
+
+/// The block has to leave the pools as expected before it.
+fn same_pools(engine: &QuoteEngine, ahead: &Ahead) {
+    let mut real = pools(&engine.snapshot().unwrap(), false);
+    let expected = pools(&ahead.snapshot, false);
+    // Those that the block brought to light are new.
+    real.retain(|name, _| expected.contains_key(name));
+    assert!(real == expected);
 }
 
 const FLUID_STABLE: &str = "667701e51b4d1ca244f17c78f7ab8744b4c99f9b";
@@ -1547,11 +1645,13 @@ async fn fluid_quotes_follow_the_chain() {
     ];
     let mut times = Vec::new();
     for calls in steps {
+        let ahead = ahead_of(&chain, &engine, &head, &calls);
         head = chain.block(&head, &calls).await;
         chain.commit(&head).await;
         let t = Instant::now();
         engine.update().unwrap();
         times.push(t.elapsed());
+        same_pools(&engine, &ahead);
         let (more, less) = check_fluid(&chain, &engine, &head);
         (equal, refused) = (equal + more, refused + less);
     }
@@ -1821,11 +1921,13 @@ async fn pools_with_rules_of_their_own_are_followed_by_trying_them() {
     ];
     let mut all = 0;
     for calls in steps {
+        let ahead = ahead_of(&chain, &engine, &head, &calls);
         head = chain.block(&head, &calls).await;
         chain.commit(&head).await;
         let t = Instant::now();
         let update = engine.update().unwrap();
         let took = t.elapsed();
+        same_pools(&engine, &ahead);
         assert_eq!(engine.snapshot().unwrap().pools.len(), 4);
         let (swaps, under, over) = check_probed(&chain, &file, &engine, &head);
         println!(

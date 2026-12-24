@@ -8,14 +8,13 @@ use crate::{
     Kind, Pool, QuoteError, State,
     ask::NextBlock,
     hex,
-    load::{index, low, mapping, read},
+    load::{View, index, low, mapping, read},
 };
 use ethrex_common::{Address, H160, H256, U256};
 use ethrex_quote::{
     FluidPool,
     fluid::{FluidState, Limits, Reserves},
 };
-use ethrex_storage::StateView;
 use std::sync::Arc;
 
 const FACTORY: Address = H160(hex(b"91716c4eda1fb55e84bf8b4c7085f84285c19085"));
@@ -73,7 +72,7 @@ impl Known {
     pub fn search(
         &mut self,
         next: &mut NextBlock,
-        view: &StateView,
+        view: &View,
         pairs: &[(Address, Address)],
     ) -> Result<Vec<Pool>, QuoteError> {
         let count = ask(next, FACTORY, COUNT, &[]).and_then(|words| words.first().copied());
@@ -94,7 +93,7 @@ impl Known {
     }
 
     /// The pools as of the head, without those that cannot trade.
-    pub fn load(&self, next: &mut NextBlock, view: &StateView) -> Result<Vec<Pool>, QuoteError> {
+    pub fn load(&self, next: &mut NextBlock, view: &View) -> Result<Vec<Pool>, QuoteError> {
         let mut pools = Vec::with_capacity(self.sources.len());
         for source in &self.sources {
             pools.extend(source.load(next, view)?);
@@ -130,7 +129,7 @@ impl Source {
     }
 
     /// `None` if the pool cannot trade now.
-    fn load(&self, next: &mut NextBlock, view: &StateView) -> Result<Option<Pool>, QuoteError> {
+    fn load(&self, next: &mut NextBlock, view: &View) -> Result<Option<Pool>, QuoteError> {
         let settings = read(view, self.address, index(1))?;
         let (deposits, debts) = (settings.bit(0), settings.bit(1));
         let hook = !low(settings >> 142, 30).is_zero();
@@ -208,7 +207,7 @@ impl Source {
     /// so that no swap is quoted that could be refused.
     fn limits(
         &self,
-        view: &StateView,
+        view: &View,
         i: usize,
         time: u64,
         interest: [U256; 2],
