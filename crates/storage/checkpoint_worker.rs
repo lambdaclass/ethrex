@@ -914,10 +914,10 @@ mod tests {
         assert!(chain.store.has_block_state(chain.header(100)).unwrap());
     }
 
-    /// Shutting the store down while a checkpoint is in flight SHALL wait for it, then seal up
-    /// to the canonical tip.
+    /// Shutting the store down while a checkpoint is in flight SHALL wait for it, then seal no
+    /// further than checkpoints do.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn shutdown_waits_for_the_checkpoint_in_flight_and_seals_the_tip() {
+    async fn shutdown_waits_for_the_checkpoint_in_flight_and_keeps_the_window() {
         let mut chain = Chain::open(None).await;
         chain.extend_canonical(128).await;
         chain.wait_idle().await;
@@ -935,7 +935,7 @@ mod tests {
             .expect("shutdown finishes")
             .unwrap()
             .unwrap();
-        assert_eq!(chain.durable(), 129);
+        assert_eq!(chain.durable(), 129 - 128);
         assert!(!chain.worker().has_thread());
     }
 

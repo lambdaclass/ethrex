@@ -15,7 +15,8 @@
 //!      pre-anchoring RocksDB durability (`read_flushed_upto_opt() == Some(9)`, `B9` present,
 //!      interrupted `B10` absent), verifies Two-DB head reconciliation (`ReplayableLag` + `Rewound`),
 //!      `verify_inline_merkle_v2()`, full `0..=12` header/body/hash-index verification (including
-//!      genesis body), post-shutdown cold-reopen `InSync`, and bit-identical convergence at `B12`.
+//!      genesis body), post-shutdown cold-reopen `ReplayableLag` replay, and bit-identical
+//!      convergence at `B12`.
 //!   2. Real `SIGKILL` staged-branch AND deterministic in-progress canonical `A -> B` FCU reorg
 //!      crashes (`ForkchoiceBeforeWrite` on Prague & Amsterdam + `ForkchoiceAfterWrite` on Prague)
 //!      across BOTH Prague (`C1 -> A2..A4` -> `C1 -> B2..B5`, with `SSTORE`, `CREATE2` + EIP-6780
@@ -2006,6 +2007,11 @@ async fn p0g4_sigkill_child_worker() {
                 "AutoSfltCoordinator must attach a Ribbon filter (got {attached_stats:?})"
             );
             drop(bc);
+            // Shutdown itself seals no further than running checkpoints do, 128 blocks below the
+            // tip, and binds the sidecar to whatever is durable: here B34.
+            store
+                .checkpoint_inline_merkle_v2_through(blocks[33].hash())
+                .unwrap_or_else(|e| panic!("sflt checkpoint B34: {e}"));
             store
                 .shutdown()
                 .await
@@ -2051,7 +2057,7 @@ async fn p0g4_sigkill_child_worker() {
 /// `BlockDataBeforeWrite` mid-commit kill-restart storm (3 kill/restart cycles on the SAME
 /// on-disk `EthrexDbHybrid` datadir), verifying Two-DB head reconciliation (`ReplayableLag` +
 /// `Rewound`), `verify_inline_merkle_v2()`, full `0..=12` canonical header/body/hash-index rows,
-/// independent Prague semantic assertions, post-shutdown cold-reopen `InSync`, and 100%
+/// independent Prague semantic assertions, post-shutdown cold-reopen replay, and 100%
 /// bit-identical convergence at `B12` vs an unkilled `RocksDB` reference store.
 #[tokio::test]
 async fn hybrid_sigkill_mid_commit_and_repeated_kill_restart_storm() {
@@ -2377,8 +2383,10 @@ async fn hybrid_sigkill_mid_commit_and_repeated_kill_restart_storm() {
             .unwrap_or_else(|e| panic!("cycle3 shutdown: {e}"));
     }
 
-    // Final cold-reopen verification after the 3-cycle crash storm + clean shutdown:
-    // verify `InSync`, full `verify_inline_merkle_v2()`, ALL 0..=12 canonical rows, and B12 snapshot!
+    // Final cold-reopen verification after the 3-cycle crash storm + clean shutdown, which leaves
+    // B7..B12 canonical but unsealed so that they can still be reorged: verify `ReplayableLag`, the
+    // replay of those blocks from disk, full `verify_inline_merkle_v2()`, ALL 0..=12 canonical
+    // rows, and B12 snapshot!
     {
         let mut reopened = Store::new_with_config(
             edb_dir.path(),
@@ -2394,11 +2402,26 @@ async fn hybrid_sigkill_mid_commit_and_repeated_kill_restart_storm() {
             reopened
                 .reconcile_v2_head_on_startup(false)
                 .unwrap_or_else(|e| panic!("post-storm reopen reconcile: {e}")),
-            V2StartupReconcileOutcome::InSync {
-                block_number: 12,
-                block_hash: blocks[11].hash(),
+            V2StartupReconcileOutcome::ReplayableLag {
+                durable_number: 6,
+                rocks_latest: 12,
             }
         );
+        let bc = Blockchain::default_with_store(reopened.clone());
+        for number in 7..=12 {
+            let block = reopened
+                .get_block_by_number(number)
+                .await
+                .unwrap_or_else(|e| panic!("post-storm read B{number}: {e}"))
+                .unwrap_or_else(|| panic!("post-storm missing B{number}"));
+            bc.add_block_pipeline(block, None)
+                .unwrap_or_else(|e| panic!("post-storm replay B{number}: {e}"));
+        }
+        assert_eq!(reopened.inline_merkle_v2_rollback_floor(), Some(6));
+        drop(bc);
+        reopened
+            .checkpoint_inline_merkle_v2_through(blocks[11].hash())
+            .unwrap_or_else(|e| panic!("post-storm checkpoint B12: {e}"));
         assert_ethrexdb_full_merkle_root(
             "post-storm cold reopen B12",
             &reopened,
@@ -3012,7 +3035,7 @@ async fn hybrid_sigkill_auto_sflt_and_corrupt_sidecars_fail_closed_recovery() {
                 block_number: 34,
                 block_hash: blocks[33].hash(),
             },
-            "clean shutdown (`flush_for_shutdown`) MUST leave 0-block lag at B34"
+            "clean shutdown after a checkpoint at B34 MUST leave 0-block lag at B34"
         );
         assert!(
             backend.storage_filter_stats().is_some(),
@@ -3268,6 +3291,9 @@ async fn hybrid_sigkill_auto_sflt_and_corrupt_sidecars_fail_closed_recovery() {
         assert_eq!(store.ira_pin_counts(), (0, 0));
 
         drop(bc);
+        store
+            .checkpoint_inline_merkle_v2_through(blocks[39].hash())
+            .unwrap_or_else(|e| panic!("3b-iii checkpoint B40: {e}"));
         store
             .shutdown()
             .await
