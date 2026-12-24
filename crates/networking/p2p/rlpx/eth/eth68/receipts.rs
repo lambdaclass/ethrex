@@ -1,8 +1,8 @@
 use crate::rlpx::{
     eth::receipts::MAX_RECEIPTS_BLOCK_LISTS,
     message::RLPxMessage,
-    snap::decode_bounded_list,
-    utils::{finish_exact, snappy_compress, snappy_decompress},
+    snap::decode_bounded_lists,
+    utils::{MAX_MESSAGE_RECEIPTS, finish_exact, snappy_compress, snappy_decompress},
 };
 use bytes::{BufMut, Bytes};
 use ethrex_common::types::{Receipt, TxType};
@@ -125,10 +125,11 @@ impl RLPxMessage for Receipts68 {
         let decompressed_data = snappy_decompress(msg_data)?;
         let decoder = Decoder::new(&decompressed_data)?;
         let (id, decoder): (u64, _) = decoder.decode_field("request-id")?;
-        let (wire_receipts, decoder) = decode_bounded_list::<Vec<ReceiptItem68>>(
+        let (wire_receipts, decoder) = decode_bounded_lists::<ReceiptItem68>(
             decoder,
             "receipts",
             MAX_RECEIPTS_BLOCK_LISTS,
+            MAX_MESSAGE_RECEIPTS,
         )?;
         finish_exact(decoder)?;
         let receipts = wire_receipts

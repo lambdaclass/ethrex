@@ -7,10 +7,14 @@ use std::sync::{
 use crate::rlpx::{
     eth::eth72::transactions::elided_canonical_len,
     message::RLPxMessage,
+    snap::decode_bounded_list,
     tx_admission::{
         MAX_TXS_PER_ADMISSION_QUANTUM, TxAdmissionError, TxAdmissionLimiter, estimated_p2p_tx_bytes,
     },
-    utils::{snappy_compress, snappy_decompress, snappy_decompress_bounded},
+    utils::{
+        MAX_MESSAGE_TRANSACTIONS, decode_leading_hashes, snappy_compress, snappy_decompress,
+        snappy_decompress_bounded,
+    },
 };
 use crate::types::Node;
 use bytes::BufMut;
@@ -96,6 +100,11 @@ impl RLPxMessage for Transactions {
         // or so it seems.
         while let Ok((tx, updated_decoder)) = decoder.decode_field::<Transaction>("p2p transaction")
         {
+            if transactions.len() >= MAX_MESSAGE_TRANSACTIONS {
+                return Err(RLPDecodeError::Custom(format!(
+                    "exceeded maximum {MAX_MESSAGE_TRANSACTIONS} transactions"
+                )));
+            }
             decoder = updated_decoder;
             transactions.push(tx);
         }
@@ -479,7 +488,9 @@ impl RLPxMessage for GetPooledTransactions {
         let decompressed_data = snappy_decompress(msg_data)?;
         let decoder = Decoder::new(&decompressed_data)?;
         let (id, decoder): (u64, _) = decoder.decode_field("request-id")?;
-        let (transaction_hashes, _): (Vec<H256>, _) = decoder.decode_field("transactionHashes")?;
+        // A request may name more transactions than one answer serves; the rest go unanswered.
+        let (transaction_hashes, _) =
+            decode_leading_hashes(decoder, "transactionHashes", MAX_POOLED_TX_LOOKUPS)?;
 
         Ok(Self::new(id, transaction_hashes))
     }
@@ -920,8 +931,9 @@ impl RLPxMessage for PooledTransactions {
         let decompressed_data = snappy_decompress_bounded(msg_data, MAX_POOLED_TRANSACTIONS_BYTES)?;
         let decoder = Decoder::new(&decompressed_data)?;
         let (id, decoder): (u64, _) = decoder.decode_field("request-id")?;
-        let (pooled_transactions, _): (Vec<P2PTransaction>, _) =
-            decoder.decode_field("pooledTransactions")?;
+        // As many as the longest request sent names.
+        let (pooled_transactions, _) =
+            decode_bounded_list(decoder, "pooledTransactions", MAX_POOLED_TX_LOOKUPS)?;
 
         Ok(Self::new(id, pooled_transactions))
     }
@@ -930,6 +942,45 @@ impl RLPxMessage for PooledTransactions {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Asserts that `result` is the refusal of a list for how many items it has.
+    fn assert_too_many<T: std::fmt::Debug>(result: Result<T, RLPDecodeError>) {
+        let error = result.expect_err("too many").to_string();
+        assert!(error.contains("exceeded maximum"), "{error}");
+    }
+
+    /// A transaction may take 10 bytes in a message and 480 once decoded: a broadcast with more
+    /// than any valid one has, and a response with more than a request asks for, are refused.
+    #[test]
+    fn messages_with_too_many_transactions_are_refused() {
+        use crate::rlpx::utils::test_rlp::{list_of, message};
+        use ethrex_rlp::encode::RLPEncode;
+        let transaction = Transaction::LegacyTransaction(Default::default()).encode_to_vec();
+
+        let broadcast =
+            |count| Transactions::decode(&snappy_compress(list_of(count, &transaction)).unwrap());
+        assert_eq!(broadcast(5_000).unwrap().transactions.len(), 5_000);
+        assert_too_many(broadcast(MAX_MESSAGE_TRANSACTIONS + 1));
+
+        let pooled = |count| PooledTransactions::decode(&message(&[&list_of(count, &transaction)]));
+        let accepted = pooled(MAX_POOLED_TX_LOOKUPS).unwrap();
+        assert_eq!(accepted.pooled_transactions.len(), MAX_POOLED_TX_LOOKUPS);
+        assert_too_many(pooled(MAX_POOLED_TX_LOOKUPS + 1));
+    }
+
+    /// A request that names more transactions than it is served is accepted for the first ones.
+    #[test]
+    fn a_long_pooled_transactions_request_keeps_the_hashes_served() {
+        let hashes: Vec<_> = (0..MAX_POOLED_TX_LOOKUPS as u64 + 10)
+            .map(H256::from_low_u64_be)
+            .collect();
+        let mut encoded = Vec::new();
+        GetPooledTransactions::new(1, hashes.clone())
+            .encode(&mut encoded)
+            .unwrap();
+        let decoded = GetPooledTransactions::decode(&encoded).unwrap();
+        assert_eq!(decoded.transaction_hashes, hashes[..MAX_POOLED_TX_LOOKUPS]);
+    }
     use crate::rlpx::eth::eth72::transactions::NewPooledTransactionHashes72;
     use ethrex_common::types::EIP1559Transaction;
 
