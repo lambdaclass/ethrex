@@ -2370,6 +2370,12 @@ async fn opt_indep_cold_warm_and_partially_populated_caches() {
                 assert_eq!(store.ira_pin_counts(), (0, 0), "{label}: Ira pin leak");
             }
             drop(bc);
+            if cold_reopen_before_b2 {
+                // A shutdown leaves the last 128 blocks unsealed, for them to be replayed.
+                store
+                    .checkpoint_inline_merkle_v2_through(corpus.b1.hash())
+                    .unwrap_or_else(|e| panic!("{label} checkpoint B1: {e}"));
+            }
             store
                 .shutdown()
                 .await
@@ -2387,6 +2393,15 @@ async fn opt_indep_cold_warm_and_partially_populated_caches() {
                 .add_initial_state(corpus.genesis.clone())
                 .await
                 .unwrap_or_else(|e| panic!("{label} reopen init: {e}"));
+            assert_eq!(
+                reopened.inline_merkle_v2_durable_head_block(),
+                Some((
+                    corpus.b1.header.number,
+                    corpus.b1.hash(),
+                    corpus.b1.header.state_root
+                )),
+                "{label}: B2 must read the state of B1 from disk"
+            );
             reopened.set_ira_arena_override(Some(ira_on), Some(ira_on));
             assert_ethrexdb_code_slab_attached(label, dir.path(), &reopened);
 
