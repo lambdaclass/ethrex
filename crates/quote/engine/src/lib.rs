@@ -13,19 +13,23 @@
 //! recent and new blocks. The V4 position manager remembers the settings behind an id.
 //!
 //! Curve pools come from the list its factory keeps for each token pair, which is read again
-//! now and then, and from a short list of older pools.
+//! now and then, and from a short list of older pools. Fluid's factory numbers its pools.
 
+mod ask;
 mod curve;
-mod fee;
+mod fluid;
 mod load;
 mod v4;
 
 use arc_swap::ArcSwapOption;
+use ask::NextBlock;
 use ethrex_common::{
     Address, Bloom, BloomInput, H256,
     types::{BlockHeader, Log},
 };
-use ethrex_quote::{AnyPool, Edge, Route, StablePool, V2Pool, V3Pool, resting_prices, route};
+use ethrex_quote::{
+    AnyPool, Edge, FluidPool, Route, StablePool, V2Pool, V3Pool, resting_prices, route,
+};
 use ethrex_storage::{StateView, Store, error::StoreError};
 use std::{
     collections::{BTreeMap, HashSet},
@@ -38,8 +42,8 @@ use tracing::{debug, warn};
 const MAX_CATCH_UP: usize = 32;
 /// Blocks searched for V4 pools at the start. Pools that trade less often turn up when they do.
 const FIRST_SEARCH: usize = 300;
-/// Blocks between looks at Curve's factory for new pools: about an hour.
-const CURVE_SEARCH: u64 = 300;
+/// Blocks between looks at the factories of Curve and Fluid for new pools: about an hour.
+const NEXT_SEARCH: u64 = 300;
 
 /// `keccak("Mint(address,address,int24,int24,uint128,uint256,uint256)")`
 const MINT: H256 = H256(hex(
@@ -201,6 +205,9 @@ pub enum Kind {
     Curve {
         tokens: [usize; 2],
     },
+    Fluid {
+        fee: u32,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -210,6 +217,7 @@ pub enum State {
     V3(V3Pool),
     /// Shared by every pair of the pool.
     Stable(Arc<StablePool>),
+    Fluid(Arc<FluidPool>),
 }
 
 #[derive(Clone, Debug)]
@@ -245,6 +253,7 @@ impl Pool {
         match &self.state {
             State::V2(pool) => pool.quote(amount_in, zero_for_one),
             State::V3(pool) => pool.quote(amount_in, zero_for_one),
+            State::Fluid(pool) => pool.quote(amount_in, zero_for_one),
             State::Stable(pool) => {
                 let (from, to) = self.turned(zero_for_one)?;
                 pool.quote(amount_in, from, to)
@@ -260,7 +269,8 @@ impl Pool {
         }
     }
 
-    /// Output for an exact input, and this pool after that swap.
+    /// Output for an exact input, and this pool after that swap. Never for Fluid, whose lending
+    /// contract rounds balances in ways not followed here.
     pub fn swap(&self, amount_in: u128, zero_for_one: bool) -> Option<(u128, Self)> {
         let (out, state) = match &self.state {
             State::V2(pool) => {
@@ -276,6 +286,7 @@ impl Pool {
                 let (out, pool) = pool.swap(amount_in, from, to)?;
                 (out, State::Stable(Arc::new(pool)))
             }
+            State::Fluid(_) => return None,
         };
         Some((
             out,
@@ -383,6 +394,7 @@ fn edges<'a>(pools: &'a [Pool], ends: &[[usize; 2]]) -> Option<Vec<Edge<'a>>> {
         let any = match &pool.state {
             State::V2(pool) => AnyPool::V2(pool),
             State::V3(pool) => AnyPool::V3(pool),
+            State::Fluid(pool) => AnyPool::Fluid(pool),
             State::Stable(stable) => {
                 let (token0, token1) = pool.turned(true)?;
                 AnyPool::Stable {
@@ -408,7 +420,7 @@ pub struct Update {
     pub moved: usize,
     /// Pools loaded from scratch.
     pub loaded: usize,
-    /// V4 and Curve pools seen for the first time.
+    /// V4, Curve and Fluid pools seen for the first time.
     pub found: usize,
 }
 
@@ -424,6 +436,9 @@ pub struct QuoteEngine {
 struct Known {
     v4: v4::Known,
     curve: curve::Known,
+    fluid: fluid::Known,
+    /// Block of the last look at the factories of Curve and Fluid.
+    searched: Option<u64>,
 }
 
 impl QuoteEngine {
@@ -491,8 +506,8 @@ impl QuoteEngine {
                 continue;
             }
             pool.state = match &pool.state {
-                // Below, once for all pairs of a pool.
-                State::Stable(_) => continue,
+                // Below: Curve once for all pairs of a pool, and Fluid every block.
+                State::Stable(_) | State::Fluid(_) => continue,
                 State::V3(v3) => {
                     let place = load::Place::new(pool.address, pool.kind);
                     let now = load::price(&view, &place)?;
@@ -534,7 +549,12 @@ impl QuoteEngine {
                 pools.extend(source.pools(&self.pairs, &stable));
             }
         }
-        set_fees(&self.store, &head, &mut pools)?;
+        let mut next = NextBlock::after(&self.store, &head)?;
+        set_fees(&mut next, &mut pools);
+        pools.retain(|pool| !matches!(pool.kind, Kind::Fluid { .. }));
+        let fluid = known.fluid.load(&mut next, &view)?;
+        done.moved += fluid.len();
+        pools.extend(fluid);
         let snapshot = Arc::new(Snapshot::new(head.number, hash, pools));
         self.current.store(Some(Arc::clone(&snapshot)));
         // Only now, so that looking for new pools never holds back the known ones.
@@ -606,8 +626,8 @@ impl QuoteEngine {
         Ok(blocks)
     }
 
-    /// Looks in `blocks` for V4 pools not seen before, and now and then in Curve's factory. Adds
-    /// those of our pairs to the snapshot. Returns how many.
+    /// Looks in `blocks` for V4 pools not seen before, and now and then in the
+    /// factories of Curve and Fluid. Adds those of our pairs to the snapshot. Returns how many.
     fn discover(
         &self,
         snapshot: &Snapshot,
@@ -617,11 +637,7 @@ impl QuoteEngine {
         let mut found = Vec::new();
         let mut view = None;
         let since = |searched: u64| snapshot.number.abs_diff(searched);
-        if known
-            .curve
-            .searched
-            .is_none_or(|n| since(n) >= CURVE_SEARCH)
-        {
+        if known.searched.is_none_or(|n| since(n) >= NEXT_SEARCH) {
             let header = self.store.get_block_header_by_hash(snapshot.hash)?;
             let header = header.ok_or(QuoteError::StateUnavailable(snapshot.number))?;
             let view = view.insert(view_at(&self.store, &header)?);
@@ -629,7 +645,9 @@ impl QuoteEngine {
             found = known
                 .curve
                 .search(view, time, &self.pairs, &snapshot.pools)?;
-            known.curve.searched = Some(snapshot.number);
+            let mut next = NextBlock::after(&self.store, &header)?;
+            found.extend(known.fluid.search(&mut next, view, &self.pairs)?);
+            known.searched = Some(snapshot.number);
         }
         for block in blocks {
             if !names(&block.bloom, V4_MANAGER.as_bytes()) {
@@ -725,7 +743,7 @@ fn view_at(store: &Store, header: &BlockHeader) -> Result<StateView, QuoteError>
 
 /// Gives the pools with moving fees the ones of the next block. A pool that does not tell its
 /// fee cannot be quoted, and is dropped.
-fn set_fees(store: &Store, head: &BlockHeader, pools: &mut Vec<Pool>) -> Result<(), QuoteError> {
+fn set_fees(next: &mut NextBlock, pools: &mut Vec<Pool>) {
     let moving = |pool: &Pool| {
         matches!(
             pool.kind,
@@ -735,18 +753,12 @@ fn set_fees(store: &Store, head: &BlockHeader, pools: &mut Vec<Pool>) -> Result<
             }
         )
     };
-    let asked: Vec<Address> = pools
-        .iter()
-        .filter(|p| moving(p))
-        .map(|p| p.address)
-        .collect();
-    let mut fees = fee::next(store, head, &asked)?.into_iter();
     pools.retain_mut(|pool| {
         if !moving(pool) {
             return true;
         }
-        let (Some(Some(now)), Kind::V3 { fee, .. }, State::V3(v3)) =
-            (fees.next(), &mut pool.kind, &mut pool.state)
+        let (Some(now), Kind::V3 { fee, .. }, State::V3(v3)) =
+            (next.fee(pool.address), &mut pool.kind, &mut pool.state)
         else {
             warn!(pool = ?pool.address, "Pool left out: it does not tell its fee");
             return false;
@@ -760,7 +772,6 @@ fn set_fees(store: &Store, head: &BlockHeader, pools: &mut Vec<Pool>) -> Result<
         }
         true
     });
-    Ok(())
 }
 
 fn load_all(
@@ -801,7 +812,8 @@ fn load_all(
             }
         }
     }
-    set_fees(store, head, &mut pools)?;
+    let mut next = NextBlock::after(store, head)?;
+    set_fees(&mut next, &mut pools);
     let usual = pairs.iter().flat_map(v4::Key::usual);
     let mut keys: BTreeMap<H256, v4::Key> = usual.map(|key| (key.id(), key)).collect();
     keys.extend(known.v4.pools.iter().map(|(id, key)| (*id, *key)));
@@ -817,5 +829,6 @@ fn load_all(
             pools.extend(source.pools(pairs, &Arc::new(pool)));
         }
     }
+    pools.extend(known.fluid.load(&mut next, &view)?);
     Ok(Snapshot::new(head.number, head.hash(), pools))
 }

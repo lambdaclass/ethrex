@@ -202,15 +202,12 @@ impl Source {
 #[derive(Debug)]
 pub(crate) struct Known {
     pub sources: Vec<Source>,
-    /// Block of the last look at the factory.
-    pub searched: Option<u64>,
 }
 
 impl Default for Known {
     fn default() -> Self {
         Self {
             sources: Source::fixed(),
-            searched: None,
         }
     }
 }

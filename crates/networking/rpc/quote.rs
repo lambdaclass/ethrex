@@ -42,6 +42,7 @@ fn describe(pool: &Pool) -> Value {
         },
         Kind::V4 { fee, .. } => ("uniswap_v4", fee),
         Kind::Curve { .. } => ("curve_stableswap", 0),
+        Kind::Fluid { fee } => ("fluid_dex", fee),
     };
     let mut described = json!({
         "address": pool.address,
@@ -105,7 +106,7 @@ impl RpcHandler for ExactInputRequest {
 /// `quote_route`: the best way to spend an exact input over all the pools, split between them
 /// and through other tokens where that pays. Legs come in an order that can be executed. A
 /// `borrowed` leg spends a token before it is in hand, so it takes a flash loan or flash swap.
-/// ETH (address zero, in V4 pools) and WETH count as one token, so a leg may need wrapping first.
+/// ETH (address zero, in V4 and Fluid pools) and WETH count as one token, so a leg may need wrapping first.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RouteRequest {

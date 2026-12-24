@@ -398,7 +398,7 @@ impl Chain {
                 ),
                 0,
             ),
-            Kind::Curve { .. } => unreachable!("not in this test"),
+            Kind::Curve { .. } | Kind::Fluid { .. } => unreachable!("not in this test"),
         };
         let (output, _) = self.simulate(header, Address::repeat_byte(0x11), to, &data);
         U256::from_big_endian(&output[at..at + 32]).low_u128()
@@ -450,7 +450,7 @@ impl Chain {
                         }
                     }
                     State::V3(v3) => v3.max_in(zero_for_one),
-                    State::Stable(_) => unreachable!("not in this test"),
+                    State::Stable(_) | State::Fluid(_) => unreachable!("not in this test"),
                 };
                 for i in 1..=40 {
                     let amount = ((max as f64).powf(f64::from(i) / 40.0) as u128).clamp(1, max);
@@ -1290,4 +1290,176 @@ async fn quotes_of_other_exchanges_follow_the_chain() {
     println!("Slipstream fee by block: {fees:?}, updates {times:?}");
     fees.dedup();
     assert!(fees.len() > 2, "the fee never moved");
+}
+
+const FLUID_STABLE: &str = "667701e51b4d1ca244f17c78f7ab8744b4c99f9b";
+const FLUID_ETHER: &str = "836951eb21f3df98273517b7249dceff270d34bf";
+/// Nearly empty.
+const FLUID_SMALL: &str = "ea734b615888c669667038d11950f44b177f15c0";
+const FLUID_LENDER: &str = "52aa899454998be5b000ad077a46bbe360f4e497";
+
+/// Fluid's factory, lending contract and USDC pools, on a local chain.
+fn fluid_genesis() -> Genesis {
+    let mut genesis = genesis();
+    let file: Value =
+        serde_json::from_slice(&std::fs::read(format!("{DATA}fluid.json")).unwrap()).unwrap();
+    genesis.timestamp = file["timestamp"].as_u64().unwrap();
+    // No pools but Fluid's.
+    for factory in [
+        "5c69bee701ef814a2b6a3edd4b1652cb9cc5aa6f",
+        "1f98431c8ad98523631ae4a59f267346ea31f984",
+        V4_MANAGER,
+        V4_POSITIONS,
+    ] {
+        let account = genesis.alloc.get_mut(&address(factory)).unwrap();
+        account.storage.clear();
+    }
+    let words = |storage: &Value| -> BTreeMap<U256, U256> {
+        let word = |s: &str| U256::from_str_radix(s.trim_start_matches("0x"), 16).unwrap();
+        let storage = storage.as_object().unwrap().iter();
+        storage
+            .map(|(slot, value)| (word(slot), word(value.as_str().unwrap())))
+            .collect()
+    };
+    for a in file["accounts"].as_array().unwrap() {
+        let account = GenesisAccount {
+            code: hex::decode(unhex(&a["code"])).unwrap().into(),
+            storage: words(&a["storage"]),
+            balance: U256::zero(),
+            nonce: 1,
+        };
+        genesis.alloc.insert(address(unhex(&a["address"])), account);
+    }
+    genesis
+        .alloc
+        .get_mut(&address(FLUID_LENDER))
+        .unwrap()
+        .balance = number(&file["lender_ether"]);
+    genesis.alloc.get_mut(&address(EXECUTOR)).unwrap().balance = U256::one() << 100;
+    let funds = U256::one() << 100;
+    let executor = H256::from(address(EXECUTOR));
+    for (token, balances, allowances) in [(USDC, 9, 10), (USDT, 2, 5)] {
+        let slots = &mut genesis.alloc.get_mut(&address(token)).unwrap().storage;
+        if token == USDC {
+            slots.extend(words(&file["usdc"]));
+        }
+        slots.insert(slot_of(executor, balances), funds);
+        for pool in [FLUID_STABLE, FLUID_ETHER, FLUID_SMALL] {
+            let by_spender = H256(slot_of(executor, allowances).to_big_endian());
+            let slot = keccak([H256::from(address(pool)).0, by_spender.0].concat());
+            slots.insert(U256::from_big_endian(&slot.0), funds);
+        }
+    }
+    genesis
+}
+
+fn fluid_swap(zero_for_one: bool, amount: u128) -> String {
+    let to = U256::from_big_endian(&[0x77; 20]);
+    format!(
+        "2668dfaa{:064x}{amount:064x}{:064x}{to:064x}",
+        u8::from(zero_for_one),
+        0
+    )
+}
+
+/// Compares quotes with real swaps in the block after `header`, from the smallest to several
+/// times the largest that fits. Returns how many were equal, and how many both refused.
+fn check_fluid(chain: &Chain, engine: &QuoteEngine, header: &BlockHeader) -> (usize, usize) {
+    let snapshot = engine.snapshot().unwrap();
+    assert_eq!(snapshot.hash, header.hash());
+    let next = BlockHeader {
+        number: header.number + 1,
+        timestamp: header.timestamp + 12,
+        ..header.clone()
+    };
+    let (mut equal, mut refused) = (0, 0);
+    for pool in &snapshot.pools {
+        let State::Fluid(fluid) = &pool.state else {
+            panic!("{pool:?}")
+        };
+        for zero_for_one in [true, false] {
+            let ether = !zero_for_one && pool.token1.is_zero();
+            let max = fluid.max_in(zero_for_one).max(1_000_000_000) as f64;
+            let least = if ether { 1e11 } else { 10.0 };
+            for i in 0..=60 {
+                let share = f64::from(i) / 50.0;
+                let amount = (least * (max / least).powf(share)) as u128;
+                let tx = GenericTransaction {
+                    from: address(EXECUTOR),
+                    to: TxKind::Call(pool.address),
+                    gas: Some(30_000_000),
+                    input: hex::decode(fluid_swap(zero_for_one, amount))
+                        .unwrap()
+                        .into(),
+                    value: if ether { amount.into() } else { U256::zero() },
+                    ..Default::default()
+                };
+                let db = StoreVmDatabase::new_with_state_view(chain.store.clone(), header.clone())
+                    .unwrap();
+                let mut evm = Evm::new_for_l1_pooled(db, Arc::clone(&chain.crypto));
+                let done = evm
+                    .simulate_tx_from_generic(&tx, &next, ExecutionGasCap::Lifted)
+                    .unwrap();
+                let theirs = match &done {
+                    ExecutionResult::Success { output, .. } => {
+                        Some(U256::from_big_endian(output).low_u128())
+                    }
+                    _ => None,
+                };
+                let ours = pool.quote(amount, zero_for_one);
+                // The nearly empty pool has less debt than the engine leaves in place.
+                let left_out = address(FLUID_SMALL) == pool.address && !zero_for_one;
+                assert!(
+                    ours == theirs || (left_out && ours.is_none()),
+                    "{:#x} {amount} {zero_for_one} max {max} block {}: {ours:?} {done:?}",
+                    pool.address,
+                    header.number
+                );
+                match ours {
+                    Some(_) => equal += 1,
+                    None => refused += 1,
+                }
+            }
+        }
+    }
+    (equal, refused)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn fluid_quotes_follow_the_chain() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = Chain::new(dir.path(), fluid_genesis()).await;
+    let mut head = chain.store.get_block_header(0).unwrap().unwrap();
+    let pairs = [(USDC, USDT), (USDC, WETH)].map(|(a, b)| (address(a), address(b)));
+    let engine = QuoteEngine::new(chain.store.clone(), &pairs);
+    let t = Instant::now();
+    println!("found {:?} in {:?}", engine.update().unwrap(), t.elapsed());
+    let (mut equal, mut refused) = check_fluid(&chain, &engine, &head);
+    let million = 1_000_000_000_000;
+    let steps: Vec<Vec<Call>> = vec![
+        vec![(FLUID_STABLE, fluid_swap(true, million))],
+        vec![],
+        vec![(FLUID_STABLE, fluid_swap(false, 3 * million + 7))],
+        vec![(FLUID_ETHER, fluid_swap(true, 9_000_000_001))],
+        vec![
+            (FLUID_STABLE, fluid_swap(true, 9 * million)),
+            (FLUID_ETHER, fluid_swap(true, 1_000_000)),
+        ],
+        vec![],
+        vec![(FLUID_STABLE, fluid_swap(true, 6 * million))],
+        vec![(FLUID_STABLE, fluid_swap(false, 20 * million))],
+        vec![],
+    ];
+    let mut times = Vec::new();
+    for calls in steps {
+        head = chain.block(&head, &calls).await;
+        chain.commit(&head).await;
+        let t = Instant::now();
+        engine.update().unwrap();
+        times.push(t.elapsed());
+        let (more, less) = check_fluid(&chain, &engine, &head);
+        (equal, refused) = (equal + more, refused + less);
+    }
+    println!("Fluid quotes compared with real swaps: {equal} equal, {refused} refused by both");
+    println!("updates {times:?}");
 }

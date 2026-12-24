@@ -84,7 +84,7 @@ impl Place {
                 (slot0, rest)
             }
             // These have no price of this sort.
-            Kind::V2 { .. } | Kind::Curve { .. } => (index(0), [index(0); 3]),
+            Kind::V2 { .. } | Kind::Curve { .. } | Kind::Fluid { .. } => (index(0), [index(0); 3]),
         };
         Self {
             address,
@@ -116,7 +116,7 @@ pub(crate) fn price(view: &StateView, at: &Place) -> Result<Price, QuoteError> {
     // An `int24`: move its sign bit to the top, then shift back.
     let tick = ((low(slot0 >> 160, 24).low_u32() << 8) as i32) >> 8;
     let fees = match at.kind {
-        Kind::V2 { .. } | Kind::Curve { .. } => [3_000; 2],
+        Kind::V2 { .. } | Kind::Curve { .. } | Kind::Fluid { .. } => [3_000; 2],
         Kind::V3 { fee, .. } => [fee; 2],
         Kind::V4 { .. } => v4_fees(
             low(slot0 >> 208, 24).low_u32(),
