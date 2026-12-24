@@ -57,6 +57,18 @@ impl RpcOutput {
             .map(|raw| RpcOutput::Raw(raw.into()))
             .map_err(|error| RpcErr::Internal(error.to_string()))
     }
+
+    /// [`Self::serialize`] into a buffer allocated at `capacity` bytes, which never grows when
+    /// the result takes no more than that.
+    pub(crate) fn serialize_with_capacity<T: Serialize + ?Sized>(
+        result: &T,
+        capacity: usize,
+    ) -> Result<Self, RpcErr> {
+        let mut raw = Vec::with_capacity(capacity);
+        serde_json::to_writer(&mut raw, result)
+            .map_err(|error| RpcErr::Internal(error.to_string()))?;
+        Ok(RpcOutput::Raw(raw.into()))
+    }
 }
 
 /// Appends the response to the request `id` with `result` to `buf`.

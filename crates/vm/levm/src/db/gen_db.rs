@@ -5,6 +5,7 @@ use ethrex_common::H256;
 use ethrex_common::U256;
 use ethrex_common::types::Account;
 use ethrex_common::types::AccountInfo;
+use ethrex_common::types::AccountState;
 use ethrex_common::types::Code;
 use ethrex_common::types::CodeMetadata;
 #[cfg(feature = "rayon")]
@@ -616,6 +617,10 @@ pub struct GeneralizedDatabase {
     /// Simulation-only precompile relocations (`movePrecompileToAddress`).
     /// `None` on every consensus path, where dispatch is unchanged.
     pub precompile_moves: Option<Arc<PrecompileMoves>>,
+    /// Simulation-only: lets the block's system calls apply what the canonical system contracts
+    /// do without interpreting their code. Off on every consensus path: the interpreter reads
+    /// the contracts' code from the store, and an execution witness records those reads.
+    pub native_system_contracts: bool,
     /// High-water marks of capacities recorded before `.remove()` calls on tables that delete
     /// entries, so hashbrown tombstones never understate allocated bucket tables on drop.
     current_accounts_peak_cap: usize,
@@ -1020,6 +1025,7 @@ impl GeneralizedDatabase {
             parent_storage_meta,
             parent_storage_meta_store,
             precompile_moves,
+            native_system_contracts: _,
             current_accounts_peak_cap,
             codes_peak_cap,
             parent_storage_meta_peak_cap,
@@ -1083,6 +1089,7 @@ impl GeneralizedDatabase {
             parent_storage_meta: Default::default(),
             parent_storage_meta_store: None,
             precompile_moves: None,
+            native_system_contracts: false,
             current_accounts_peak_cap: 0,
             codes_peak_cap: 0,
             parent_storage_meta_peak_cap: 0,
@@ -1163,6 +1170,7 @@ impl GeneralizedDatabase {
             parent_storage_meta,
             parent_storage_meta_store: None,
             precompile_moves: None,
+            native_system_contracts: false,
             current_accounts_peak_cap,
             codes_peak_cap,
             parent_storage_meta_peak_cap,
@@ -1211,6 +1219,7 @@ impl GeneralizedDatabase {
             parent_storage_meta: Default::default(),
             parent_storage_meta_store: None,
             precompile_moves: None,
+            native_system_contracts: false,
             current_accounts_peak_cap: 0,
             codes_peak_cap: 0,
             parent_storage_meta_peak_cap: 0,
@@ -1293,6 +1302,7 @@ impl GeneralizedDatabase {
             parent_storage_meta: Default::default(),
             parent_storage_meta_store: None,
             precompile_moves: None,
+            native_system_contracts: false,
             current_accounts_peak_cap: 0,
             codes_peak_cap: 0,
             parent_storage_meta_peak_cap: 0,
@@ -1832,6 +1842,63 @@ impl GeneralizedDatabase {
             .pending_dirty_slots
             .saturating_sub(old_dirty)
             .saturating_add(new_dirty);
+    }
+
+    /// Drops what is cached of `address`, which is loaded from the store again when next used.
+    ///
+    /// For a database that outlives a block whose changes were flushed with
+    /// [`Self::get_state_transitions_tx`] and are in the store: an account the block destroyed,
+    /// or whose storage it cleared, may have left flags and slots of its old self here, and a
+    /// database opened on the store would have none.
+    pub fn forget_account(&mut self, address: Address) {
+        self.current_accounts_peak_cap = self
+            .current_accounts_peak_cap
+            .max(self.current_accounts_state.capacity());
+        self.parent_storage_meta_peak_cap = self
+            .parent_storage_meta_peak_cap
+            .max(self.parent_storage_meta.capacity());
+        self.current_accounts_state.remove(&address);
+        self.initial_accounts_state.remove(&address);
+        self.parent_storage_meta.remove(&address);
+    }
+
+    /// Makes what is cached of `address`, if anything, what loading it from the store gives now
+    /// that it holds `state` there and `slots` among its storage, keeping its other slots.
+    ///
+    /// For a database that outlives a block, as [`Self::forget_account`]: whether an account
+    /// exists and has storage is only found out when it is loaded, and a block may change both.
+    /// The changes made here must have been flushed.
+    pub fn sync_account(
+        &mut self,
+        address: Address,
+        state: AccountState,
+        slots: impl Iterator<Item = (H256, U256)> + Clone,
+    ) {
+        debug_assert!(!self.dirty_accounts.contains(&address));
+        let LevmAccount {
+            info,
+            storage: _,
+            has_storage,
+            status,
+            exists,
+        } = LevmAccount::from(state);
+        for cache in [
+            &mut self.current_accounts_state,
+            &mut self.initial_accounts_state,
+        ] {
+            let Some(account) = cache.get_mut(&address) else {
+                continue;
+            };
+            account.info = info.clone();
+            account.has_storage = has_storage;
+            account.status = status.clone();
+            account.exists = exists;
+            for (key, value) in slots.clone() {
+                if let Some(entry) = account.storage.entries.get_mut(&key) {
+                    *entry = SlotEntry::new(value);
+                }
+            }
+        }
     }
 
     /// Gets reference of an account
@@ -3167,6 +3234,72 @@ mod tx_reads_tests {
         assert_eq!(reads.accounts[&holder()].info.balance, U256::from(10));
         assert_eq!(reads.slots[&(holder(), key)], U256::from(5));
         assert!(!reads.accounts.contains_key(&Address::repeat_byte(2)));
+    }
+
+    /// A database that outlives a flush SHALL answer, after an account is synced with the state
+    /// the store now holds, as one opened on it: its header, whether it exists and has storage,
+    /// and the slots written, wherever it is cached; and SHALL keep the slots it had read. One
+    /// that is cached nowhere stays so.
+    #[test]
+    fn a_synced_account_is_as_loaded_from_the_store() {
+        let mut db = GeneralizedDatabase::new(Arc::new(OneAccount));
+        let [read, written, unread] = [1, 2, 3].map(H256::from_low_u64_be);
+        db.get_account(holder()).unwrap();
+        db.storage_value(holder(), read).unwrap();
+        db.storage_value(holder(), written).unwrap();
+        assert!(!db.current_accounts_state[&holder()].has_storage);
+
+        let state = AccountState {
+            nonce: 7,
+            balance: U256::from(70),
+            storage_root: H256::repeat_byte(0xab),
+            ..Default::default()
+        };
+        let slots = [(written, U256::from(9)), (unread, U256::from(9))];
+        db.sync_account(holder(), state, slots.into_iter());
+        for cache in [&db.current_accounts_state, &db.initial_accounts_state] {
+            let account = &cache[&holder()];
+            let loaded = LevmAccount::from(state);
+            assert_eq!(account.info, loaded.info);
+            assert!(account.has_storage && account.exists && account.is_unmodified());
+        }
+        let account = &db.current_accounts_state[&holder()];
+        assert_eq!(account.storage.get(&read), Some(&U256::from(5)));
+        assert_eq!(account.storage.get(&written), Some(&U256::from(9)));
+        assert_eq!(account.storage.get(&unread), None, "left to the store");
+        assert!(db.get_state_transitions_tx().unwrap().is_empty());
+
+        db.sync_account(holder(), AccountState::default(), [].into_iter());
+        let account = &db.current_accounts_state[&holder()];
+        assert!(!account.has_storage && !account.exists);
+
+        let other = Address::repeat_byte(2);
+        db.sync_account(other, state, [].into_iter());
+        assert!(!db.current_accounts_state.contains_key(&other));
+        assert!(!db.initial_accounts_state.contains_key(&other));
+    }
+
+    /// An account destroyed and flushed SHALL leave nothing behind once forgotten: the baseline
+    /// the flush keeps for it says it still exists.
+    #[test]
+    fn a_forgotten_account_is_loaded_from_the_store_again() {
+        let mut db = GeneralizedDatabase::new(Arc::new(OneAccount));
+        db.get_account(holder()).unwrap();
+        db.storage_value(holder(), H256::zero()).unwrap();
+        db.get_account_mut(holder()).unwrap().info = AccountInfo::default();
+        let updates = db.get_state_transitions_tx().unwrap();
+        assert!(updates[0].removed);
+        assert!(!db.current_accounts_state.contains_key(&holder()));
+        let emptied = db.get_account(holder()).unwrap();
+        assert!(emptied.is_empty() && emptied.exists, "the flushed baseline");
+
+        db.forget_account(holder());
+        assert!(!db.current_accounts_state.contains_key(&holder()));
+        assert!(!db.initial_accounts_state.contains_key(&holder()));
+        assert!(!db.parent_storage_meta.contains_key(&holder()));
+        let loaded = db.get_account(holder()).unwrap();
+        assert_eq!(loaded.info.nonce, 1);
+        assert!(loaded.storage.is_empty());
     }
 
     #[test]

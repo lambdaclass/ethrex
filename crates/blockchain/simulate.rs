@@ -21,11 +21,12 @@ use ethrex_common::{
         DEFAULT_OMMERS_HASH, DEFAULT_REQUESTS_HASH, EMPTY_TRIE_HASH, GAS_PER_BLOB,
         TX_MAX_GAS_LIMIT_AMSTERDAM,
     },
+    seeded_hash::SeededHashMap,
     types::{
         AccountInfo, AccountUpdate, Block, BlockBody, BlockHeader, ChainConfig, EIP1559Transaction,
         EIP2930Transaction, EIP4844Transaction, EIP7702Transaction, ELASTICITY_MULTIPLIER, Fork,
         GenericTransaction, LegacyTransaction, Log, Receipt, Transaction, TxKind, Withdrawal,
-        bloom_from_logs, calc_excess_blob_gas, calculate_base_fee_per_gas, compute_receipts_root,
+        calc_excess_blob_gas, calculate_base_fee_per_gas, compute_receipts_root_and_logs_bloom,
         compute_transactions_root, compute_withdrawals_root, requests::compute_requests_hash,
         tx_fields::AuthorizationTuple,
     },
@@ -33,20 +34,25 @@ use ethrex_common::{
 use ethrex_crypto::NativeCrypto;
 use ethrex_rlp::encode::RLPEncode;
 use ethrex_storage::{
-    StateView, Store, api::InlineMerkleV2PreviewBranch, error::StoreError, hash_address, hash_key,
+    StateView, Store,
+    api::{InlineMerkleV2PreviewBranch, PreviewChainBlock},
+    error::StoreError,
+    hash_address, hash_key,
 };
 use ethrex_trie::Trie;
 use ethrex_vm::{
-    SimTxConfig, SimulationTxError, TRACE_TRANSFER_ADDRESS, TxResult, TxValidationError,
+    Evm, ParentHashWrite, SimTxConfig, SimulationTxError, TRACE_TRANSFER_ADDRESS, TxResult,
+    TxValidationError, VmDatabase,
     backends::levm::{get_max_allowed_gas_limit, validate_blob_hash_list},
+    system_contracts::HISTORY_STORAGE_ADDRESS,
 };
 use thiserror::Error;
 
 use crate::{
     Blockchain, BlockchainType,
     vm::{
-        SimulationOverlay, SimulationVmDatabase, StateOverride, StorageMode, StoreVmDatabase,
-        precompile_moves,
+        SharedSimulationOverlay, SimulationOverlay, SimulationVmDatabase, StateOverride,
+        StorageMode, StoreVmDatabase, precompile_moves,
     },
 };
 
@@ -109,6 +115,8 @@ pub struct SimulationRequest {
 #[derive(Clone, Debug)]
 pub struct SimulatedBlock {
     pub block: Block,
+    /// The hash of `block`'s header.
+    pub block_hash: H256,
     /// Receipts with trace-transfer logs already filtered out.
     pub receipts: Vec<Receipt>,
     pub calls: Vec<SimulatedCallResult>,
@@ -256,7 +264,8 @@ fn sanitize_blocks(
     Ok(out)
 }
 
-/// Build a simulated block header from its (possibly simulated) parent.
+/// Build a simulated block header from its (possibly simulated) parent, whose hash is
+/// `parent_hash`.
 ///
 /// Defaults mirror geth's `makeHeaders`/`processBlock`: coinbase and gas limit are
 /// inherited from the parent, prevRandao defaults to zero, the base fee is computed
@@ -267,6 +276,7 @@ fn sanitize_blocks(
 /// active, and every chain this engine can simulate is post-merge.
 fn make_sim_header(
     parent: &BlockHeader,
+    parent_hash: H256,
     sanitized: &SanitizedBlock,
     chain_config: &ChainConfig,
     validation: bool,
@@ -315,14 +325,14 @@ fn make_sim_header(
     };
 
     Ok(BlockHeader {
-        parent_hash: parent.hash(),
+        parent_hash,
         ommers_hash: *DEFAULT_OMMERS_HASH,
         coinbase: overrides.coinbase.unwrap_or(parent.coinbase),
         // state/transactions/receipts roots, bloom and gas_used are filled in
         // after execution.
         state_root: parent.state_root,
-        transactions_root: compute_transactions_root(&[], &NativeCrypto),
-        receipts_root: compute_receipts_root(&[], &NativeCrypto),
+        transactions_root: *EMPTY_TRIE_HASH,
+        receipts_root: *EMPTY_TRIE_HASH,
         difficulty: overrides.difficulty.unwrap_or_default(),
         number,
         gas_limit,
@@ -331,9 +341,13 @@ fn make_sim_header(
         prev_randao: overrides.prev_randao.unwrap_or_default(),
         nonce: 0,
         base_fee_per_gas,
-        withdrawals_root: chain_config
-            .is_shanghai_activated(timestamp)
-            .then(|| compute_withdrawals_root(&overrides.withdrawals, &NativeCrypto)),
+        withdrawals_root: chain_config.is_shanghai_activated(timestamp).then(|| {
+            if overrides.withdrawals.is_empty() {
+                *EMPTY_TRIE_HASH
+            } else {
+                compute_withdrawals_root(&overrides.withdrawals, &NativeCrypto)
+            }
+        }),
         blob_gas_used: chain_config.is_cancun_activated(timestamp).then_some(0),
         excess_blob_gas,
         parent_beacon_block_root: chain_config
@@ -354,10 +368,9 @@ fn make_sim_header(
 /// (see [`StateOverride::has_state_write`]) is materialized.
 fn state_override_to_update(
     address: Address,
-    override_: StateOverride,
+    override_: &StateOverride,
     pre_db: &SimulationVmDatabase<StoreVmDatabase>,
 ) -> Result<AccountUpdate, SimulationError> {
-    use ethrex_vm::VmDatabase;
     let current = pre_db
         .get_account_state(address)
         .map_err(internal)?
@@ -373,15 +386,15 @@ fn state_override_to_update(
         nonce: override_.nonce.unwrap_or(current.nonce),
         code_hash,
     });
-    update.code = override_.code.map(|(_, code)| code);
-    match override_.storage_mode {
+    update.code = override_.code.as_ref().map(|(_, code)| code.clone());
+    match &override_.storage_mode {
         StorageMode::None => {}
         StorageMode::Replace(map) => {
             update.removed_storage = true;
-            update.added_storage = map.into_iter().collect();
+            update.added_storage = map.iter().map(|(key, value)| (*key, *value)).collect();
         }
         StorageMode::Diff(map) => {
-            update.added_storage = map.into_iter().collect();
+            update.added_storage = map.iter().map(|(key, value)| (*key, *value)).collect();
         }
     }
     Ok(update)
@@ -396,9 +409,10 @@ struct TouchedAccount {
     written: Vec<H256>,
 }
 
-/// The accounts one simulated block changed, merged into the overlay as they come.
+/// The accounts one simulated block changed, merged into the overlay as they come. Seeded: the
+/// simulated calls choose these addresses.
 #[derive(Debug, Default)]
-struct BlockChanges(BTreeMap<Address, TouchedAccount>);
+struct BlockChanges(SeededHashMap<Address, TouchedAccount>);
 
 impl BlockChanges {
     /// Merges `update` into `overlay`, noting what it changed.
@@ -412,11 +426,18 @@ impl BlockChanges {
         touched.written.extend(written);
     }
 
+    /// Whether the block wrote or cleared storage of `address`.
+    fn changes_storage(&self, address: &Address) -> bool {
+        let touched = self.0.get(address);
+        touched.is_some_and(|touched| touched.cleared || !touched.written.is_empty())
+    }
+
     /// The block's changes as updates of its parent's state, for roots computed one block at a
     /// time: each account the block changed at its final state in `overlay`, its storage
     /// cleared only if this block cleared it, and the slots this block wrote since, at their
     /// final values (zero deleting them). A clear from an earlier block is already part of the
-    /// parent's state; repeating it would erase the slots written after it.
+    /// parent's state; repeating it would erase the slots written after it. One update per
+    /// account, in no particular order.
     fn block_updates(&self, overlay: &SimulationOverlay) -> Vec<AccountUpdate> {
         let mut updates = Vec::with_capacity(self.0.len());
         for (address, touched) in &self.0 {
@@ -488,14 +509,14 @@ impl SimulatedStateRoots {
     fn apply(
         &mut self,
         overlay: &mut SimulationOverlay,
-        changes: BlockChanges,
+        changes: &BlockChanges,
         parent_root: H256,
     ) -> Result<H256, SimulationError> {
         if changes.0.is_empty() {
             return Ok(parent_root);
         }
         let mut storage_roots = Vec::with_capacity(changes.0.len());
-        for (address, touched) in changes.0 {
+        for (&address, touched) in &changes.0 {
             let Some(change) = overlay.get_update(&address) else {
                 continue;
             };
@@ -567,7 +588,8 @@ impl SimulatedStateRoots {
 }
 
 /// Where a simulation's state roots come from, one root step at a time: each block's, and,
-/// ahead of it, one for its state overrides when they write storage.
+/// ahead of it, one for its state overrides when one of them may empty an account's storage
+/// (see [`StateOverride::might_empty_storage`]).
 enum StateRootSource {
     /// The base state's tries, changed in memory step by step.
     Tries(SimulatedStateRoots),
@@ -601,7 +623,7 @@ impl StateRootSource {
         &mut self,
         store: &Store,
         overlay: &mut SimulationOverlay,
-        changes: BlockChanges,
+        changes: &BlockChanges,
         parent_root: H256,
     ) -> Result<H256, SimulationError> {
         if changes.0.is_empty() {
@@ -610,15 +632,11 @@ impl StateRootSource {
         match self {
             Self::Tries(tries) => tries.apply(overlay, changes, parent_root),
             Self::Branch(branch) => {
-                let root = branch
-                    .apply_block(&changes.block_updates(overlay))
+                let (root, storage_roots) = branch
+                    .apply_block_with_storage_roots(&changes.block_updates(overlay))
                     .map_err(store_error)?;
-                for address in changes.0.keys() {
-                    let storage_root = branch
-                        .account_storage_root(*address)
-                        .map_err(store_error)?
-                        .unwrap_or(*EMPTY_TRIE_HASH);
-                    overlay.record_storage_root(*address, storage_root);
+                for (address, storage_root) in storage_roots {
+                    overlay.record_storage_root(address, storage_root);
                 }
                 Ok(root)
             }
@@ -855,6 +873,737 @@ fn build_sim_transaction(
     Ok((tx, sender, gas_capped))
 }
 
+/// How a simulation runs its blocks. Every strategy gives the same answer:
+/// [`Self::BLOCK_BY_BLOCK`] is the plain one, which the others are tested against and an L2,
+/// whose fees and hooks they do not account for, always takes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Strategy {
+    /// One EVM runs every block, keeping what it has cached of the state, rather than a new
+    /// one for each.
+    keeps_evm: bool,
+    /// System calls to canonical contracts do not go through the interpreter.
+    native_system_contracts: bool,
+    /// On inline-Merkle storage, a block runs before the state roots of the ones before it are
+    /// computed, for the branch to compute the roots of many blocks at once. Needs
+    /// [`Self::native_system_contracts`], which foretell where a block stores its parent's
+    /// hash.
+    runs_ahead: bool,
+}
+
+impl Strategy {
+    const BLOCK_BY_BLOCK: Self = Self {
+        keeps_evm: false,
+        native_system_contracts: false,
+        runs_ahead: false,
+    };
+    const FASTEST: Self = Self {
+        keeps_evm: true,
+        native_system_contracts: true,
+        runs_ahead: true,
+    };
+
+    fn of(blockchain_type: &BlockchainType) -> Self {
+        match blockchain_type {
+            BlockchainType::L1 => Self::FASTEST,
+            BlockchainType::L2(_) => Self::BLOCK_BY_BLOCK,
+        }
+    }
+}
+
+/// What a simulation did to run its blocks.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct RunStats {
+    /// EVMs created.
+    evms: usize,
+    /// Blocks run, for good, before their parents' hashes were known.
+    blocks_ahead: usize,
+    /// Blocks run again because they looked for a hash that was not known.
+    reruns: usize,
+}
+
+/// The flag that cancels a request, if it has one.
+#[derive(Clone, Debug, Default)]
+struct Cancellation(Option<Arc<AtomicBool>>);
+
+impl Cancellation {
+    fn is_set(&self) -> bool {
+        self.0
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Relaxed))
+    }
+
+    fn check(&self) -> Result<(), SimulationError> {
+        if self.is_set() {
+            return Err(timed_out());
+        }
+        Ok(())
+    }
+}
+
+fn timed_out() -> SimulationError {
+    SimulationError::Internal("eth_simulateV1 timeout".to_string())
+}
+
+/// What running one block gave, before any of it is part of the simulation.
+struct BlockRun {
+    /// Complete but for the state root, the roots and bloom of the transactions and receipts,
+    /// and, for a block run ahead of it, the parent's hash.
+    header: BlockHeader,
+    transactions: Vec<Transaction>,
+    senders: Vec<Address>,
+    receipts: Vec<Receipt>,
+    calls: Vec<SimulatedCallResult>,
+    updates: Vec<AccountUpdate>,
+    budget_remaining: u64,
+}
+
+/// A block that ran and whose state root, and so its hash and its child's `parentHash`, are
+/// still to be computed. Its header must not be hashed before.
+struct UnsealedBlock {
+    block: Block,
+    receipts: Vec<Receipt>,
+    calls: Vec<SimulatedCallResult>,
+    senders: Vec<Address>,
+    /// The block's own changes (see [`BlockChanges::block_updates`]), except for the write of
+    /// its parent's hash at `parent_hash_slot` when it ran ahead of it.
+    updates: Vec<AccountUpdate>,
+    parent_hash_slot: Option<(Address, H256)>,
+}
+
+/// An `eth_simulateV1` request being run.
+///
+/// Each block goes through [`Self::add_block`], and those left without a state root through
+/// [`Self::seal`]. On inline-Merkle storage a block may run ahead: its parent ran, but has no
+/// state root yet and so no hash. Execution can only tell in two ways, `BLOCKHASH` and the
+/// EIP-2935 contract, whose slot for the parent is left unwritten. A block that uses either is
+/// noticed ([`SharedSimulationOverlay::take_unknown_hash_read`]), thrown away, and run again
+/// once the blocks before it are sealed.
+struct Simulation<'a> {
+    blockchain: &'a Blockchain,
+    strategy: Strategy,
+    stats: RunStats,
+    chain_config: ChainConfig,
+    is_l1: bool,
+    sim_config: SimTxConfig,
+    cancellation: Cancellation,
+    /// What is left of the request's gas allowance.
+    budget_remaining: u64,
+    /// The state after the blocks run so far: `overlay` over the base state.
+    db: SimulationVmDatabase<StoreVmDatabase>,
+    overlay: Arc<SharedSimulationOverlay>,
+    /// The EVM kept from one block to the next, whose cache agrees with `db` between them.
+    evm: Option<Evm>,
+    state_roots: StateRootSource,
+    base: BlockHeader,
+    base_hash: H256,
+    sealed: Vec<SimulatedBlock>,
+    /// The blocks after `sealed`, only on inline-Merkle storage.
+    unsealed: Vec<UnsealedBlock>,
+    /// The accounts `unsealed` changes and the slots it writes.
+    unsealed_rows: (usize, usize),
+}
+
+impl Simulation<'_> {
+    /// Runs `block` on top of the ones before it and makes it part of the simulation.
+    fn add_block(&mut self, block: SanitizedBlock) -> Result<(), SimulationError> {
+        self.cancellation.check()?;
+        let parent = match (self.unsealed.last(), self.sealed.last()) {
+            (Some(parent), _) => &parent.block.header,
+            (None, Some(parent)) => &parent.block.header,
+            (None, None) => &self.base,
+        };
+        let mut header = make_sim_header(
+            parent,
+            self.last_known_hash(),
+            &block,
+            &self.chain_config,
+            self.sim_config.validate,
+        )?;
+        let parent_hash_write = self.can_run_ahead(&header, &block.spec)?;
+        if parent_hash_write.is_none() {
+            self.seal(&BlockChanges::default())?;
+            header.parent_hash = self.last_known_hash();
+        }
+
+        let (changes, pre_execution_root) = self.apply_overrides(&block.spec, header.state_root)?;
+        // The overrides' merge and root step can take long on a large override set; a
+        // request cancelled meanwhile stops before the block's system calls.
+        self.cancellation.check()?;
+
+        let run = match parent_hash_write {
+            None => self.run_block(header, &block.spec, None)?,
+            Some(write) => {
+                self.overlay.take_unknown_hash_read();
+                let run = self.run_block(header.clone(), &block.spec, Some(write));
+                if self.overlay.take_unknown_hash_read() {
+                    // Whatever came of it, an error included, came of a wrong hash. The next
+                    // blocks likely look for hashes too, so none runs ahead any more.
+                    self.cancellation.check()?;
+                    self.evm = None;
+                    self.strategy.runs_ahead = false;
+                    self.stats.reruns += 1;
+                    self.seal(&changes)?;
+                    header.parent_hash = self.last_known_hash();
+                    self.run_block(header, &block.spec, None)?
+                } else {
+                    let run = run?;
+                    self.stats.blocks_ahead += 1;
+                    run
+                }
+            }
+        };
+
+        // A block run again was run with its parent's hash.
+        let parent_hash_slot = match parent_hash_write {
+            Some(ParentHashWrite::Slot(address, slot)) if self.strategy.runs_ahead => {
+                Some((address, slot))
+            }
+            _ => None,
+        };
+        let withdrawals = block.spec.overrides.withdrawals;
+        self.accept(
+            run,
+            withdrawals,
+            parent_hash_slot,
+            changes,
+            pre_execution_root,
+        )
+    }
+
+    /// Makes `run` the last block of the simulation, on top of the overrides' `changes` not in
+    /// `pre_execution_root`.
+    fn accept(
+        &mut self,
+        run: BlockRun,
+        withdrawals: Vec<Withdrawal>,
+        parent_hash_slot: Option<(Address, H256)>,
+        mut changes: BlockChanges,
+        pre_execution_root: H256,
+    ) -> Result<(), SimulationError> {
+        self.budget_remaining = run.budget_remaining;
+        let mut overlay = self.overlay.write().map_err(internal)?;
+        for update in run.updates {
+            changes.merge(&mut overlay, update);
+        }
+        self.cancellation.check()?;
+
+        let mut header = run.header;
+        // A block without transactions, such as one filling a gap in the requested
+        // numbers, keeps the empty roots and bloom it was built with. A failed call has no
+        // logs, so the bloom of every receipt is the bloom of the successful ones.
+        if !run.transactions.is_empty() {
+            header.transactions_root = compute_transactions_root(&run.transactions, &NativeCrypto);
+            (header.receipts_root, header.logs_bloom) =
+                compute_receipts_root_and_logs_bloom(&run.receipts, &NativeCrypto);
+        }
+        let withdrawals = self
+            .chain_config
+            .is_shanghai_activated(header.timestamp)
+            .then_some(withdrawals);
+        let mut block = Block::new(
+            header,
+            BlockBody {
+                transactions: run.transactions,
+                ommers: Vec::new(),
+                withdrawals,
+            },
+        );
+        if matches!(self.state_roots, StateRootSource::Branch(_)) {
+            let updates = changes.block_updates(&overlay);
+            drop(overlay);
+            self.unsealed_rows.0 += updates.len();
+            self.unsealed_rows.1 += updates
+                .iter()
+                .map(|update| update.added_storage.len())
+                .sum::<usize>();
+            self.unsealed.push(UnsealedBlock {
+                block,
+                receipts: run.receipts,
+                calls: run.calls,
+                senders: run.senders,
+                updates,
+                parent_hash_slot,
+            });
+            // The next block has to see whether each account has storage.
+            if !self.strategy.runs_ahead || !self.knows_which_storage_is_empty(&changes)? {
+                self.seal(&BlockChanges::default())?;
+            }
+        } else {
+            block.header.state_root = self.state_roots.apply(
+                &self.blockchain.storage,
+                &mut overlay,
+                &changes,
+                pre_execution_root,
+            )?;
+            self.cancellation.check()?;
+            let block_hash = block.header.hash();
+            overlay.insert_block_hash(block.header.number, block_hash);
+            drop(overlay);
+            self.sealed.push(SimulatedBlock {
+                block,
+                block_hash,
+                receipts: run.receipts,
+                calls: run.calls,
+                senders: run.senders,
+            });
+        }
+        self.sync_evm(&changes)
+    }
+
+    /// The hash of the last block that has one.
+    fn last_known_hash(&self) -> H256 {
+        let last = self.sealed.last();
+        last.map_or(self.base_hash, |block| block.block_hash)
+    }
+
+    /// Whether the block of `header`, with its `parentHash` still to come, can run before the
+    /// ones before it are sealed, and if so what it would do with that hash. It cannot when:
+    /// - Only running its EIP-2935 system call tells what it does, or an override changes that
+    ///   contract. From Amsterdam on that is always the case, as the block's access list, and so
+    ///   its header, holds what the call writes.
+    /// - An override may empty an account's storage: telling takes a root step on top of the
+    ///   blocks before it.
+    /// - What is left of the branch's budget cannot hold the blocks waiting and its overrides.
+    fn can_run_ahead(
+        &mut self,
+        header: &BlockHeader,
+        spec: &SimulationBlockSpec,
+    ) -> Result<Option<ParentHashWrite>, SimulationError> {
+        let overrides = &spec.state_overrides;
+        let (accounts, slots) = override_rows(spec);
+        if self.unsealed.is_empty()
+            || !self.strategy.runs_ahead
+            || overrides.contains_key(&HISTORY_STORAGE_ADDRESS.address)
+            || overrides.values().any(StateOverride::might_empty_storage)
+            || self
+                .state_roots
+                .ensure_overrides_fit(
+                    self.unsealed_rows.0.saturating_add(accounts),
+                    self.unsealed_rows.1.saturating_add(slots),
+                )
+                .is_err()
+        {
+            return Ok(None);
+        }
+        let mut evm = self.take_evm(spec)?;
+        // A slot of the contract found in the cache would be read without anyone noticing.
+        evm.db.forget_account(HISTORY_STORAGE_ADDRESS.address);
+        let write = evm.parent_hash_write(header).map_err(internal)?;
+        self.evm = Some(evm);
+        Ok((write != ParentHashWrite::Opaque).then_some(write))
+    }
+
+    /// Applies a block's state overrides, prior to its execution, as part of its changes and
+    /// thus of its state root. Returns the changes no root step has taken yet, and the state
+    /// root before those, `parent_root` being the root before the block.
+    fn apply_overrides(
+        &mut self,
+        spec: &SimulationBlockSpec,
+        parent_root: H256,
+    ) -> Result<(BlockChanges, H256), SimulationError> {
+        let mut changes = BlockChanges::default();
+        let (accounts, slots) = override_rows(spec);
+        if accounts == 0 {
+            return Ok((changes, parent_root));
+        }
+        // Overrides whose rows, all taken as new, overflow what is left of the branch's budget
+        // fail the request before any of them is copied or its slots collected.
+        self.state_roots.ensure_overrides_fit(accounts, slots)?;
+        // Every override reads the state from before any of them.
+        let mut updates = Vec::with_capacity(accounts);
+        for (address, override_) in &spec.state_overrides {
+            if override_.has_state_write() {
+                self.cancellation.check()?;
+                updates.push(state_override_to_update(*address, override_, &self.db)?);
+            }
+        }
+        let mut overlay = self.overlay.write().map_err(internal)?;
+        for update in updates {
+            changes.merge(&mut overlay, update);
+        }
+        // The calls read whether each account has storage (`has_storage`, for the
+        // EIP-7610 create-collision check). The overlay tells it from the updates alone
+        // unless an override may have deleted an account's last slots: those get their
+        // roots first, from a root step of their own ahead of the block's.
+        let needs_roots = spec
+            .state_overrides
+            .values()
+            .any(StateOverride::might_empty_storage);
+        let mut root = parent_root;
+        if needs_roots {
+            self.cancellation.check()?;
+            root = self.state_roots.apply(
+                &self.blockchain.storage,
+                &mut overlay,
+                &changes,
+                parent_root,
+            )?;
+        }
+        drop(overlay);
+        self.sync_evm(&changes)?;
+        if needs_roots {
+            changes = BlockChanges::default();
+        }
+        Ok((changes, root))
+    }
+
+    /// The EVM to run a block of `spec` with, taken out of `self` or created.
+    fn take_evm(&mut self, spec: &SimulationBlockSpec) -> Result<Evm, SimulationError> {
+        let mut evm = match self.evm.take() {
+            Some(evm) => evm,
+            None => {
+                self.stats.evms += 1;
+                let mut evm = self.blockchain.new_evm(self.db.clone()).map_err(internal)?;
+                if self.strategy.native_system_contracts {
+                    evm.enable_native_system_contracts();
+                }
+                evm
+            }
+        };
+        // The other half of a State Override Set: the account overlay feeds
+        // reads, while `movePrecompileToAddress` changes precompile *dispatch*, which
+        // is EVM configuration rather than state. Installed per block: each simulated
+        // block derives a fresh active-precompile set instead of carrying relocations
+        // forward.
+        evm.set_precompile_moves(precompile_moves(&spec.state_overrides));
+        Ok(evm)
+    }
+
+    /// Runs the block of `header` on the state after the blocks before it and its overrides,
+    /// changing nothing of the simulation. A block that runs ahead of its parent's hash is given
+    /// what it would do with it, and does not do it.
+    fn run_block(
+        &mut self,
+        mut header: BlockHeader,
+        spec: &SimulationBlockSpec,
+        ahead: Option<ParentHashWrite>,
+    ) -> Result<BlockRun, SimulationError> {
+        let mut evm = self.take_evm(spec)?;
+        let fork = self.chain_config.fork(header.timestamp);
+        let is_cancelled = || self.cancellation.is_set();
+        // Stops a call inside the interpreter too. Without a flag there is nothing to check,
+        // and the interpreter runs exactly as it does without one.
+        let cancel_check: Option<&(dyn Fn() -> bool + Sync)> =
+            self.cancellation.0.is_some().then_some(&is_cancelled);
+
+        // EIP-7928: an Amsterdam block commits to its Block Access List, so a
+        // simulated one has to record it. Enabled *before* the pre-execution system
+        // calls, as the payload builder does, so the EIP-4788/2935 writes land in the
+        // BAL: index 0 is the pre-execution phase, transaction i takes i + 1, and the
+        // post-execution phase takes call_count + 1. Recorded per block: each simulated
+        // block builds a fresh BAL.
+        let records_bal = self.is_l1 && fork >= Fork::Amsterdam;
+        if records_bal {
+            evm.enable_bal_recording();
+            evm.set_bal_index(0);
+        }
+
+        // Pre-execution system calls (EIP-4788 beacon root, EIP-2935 block
+        // hash history) run for every simulated block, gap-filled ones
+        // included; the history writes are what make BLOCKHASH work.
+        if self.is_l1 {
+            match ahead {
+                None => evm.apply_system_calls(&header),
+                Some(_) => evm.apply_system_calls_but_parent_hash(&header),
+            }
+            .map_err(internal)?;
+        }
+
+        let call_count = spec.calls.len();
+        let mut transactions = Vec::with_capacity(call_count);
+        let mut senders = Vec::with_capacity(call_count);
+        let mut receipts = Vec::with_capacity(call_count);
+        let mut calls = Vec::with_capacity(call_count);
+        let mut gas_tally = BlockGasTally {
+            validation: self.sim_config.validate,
+            ..Default::default()
+        };
+        let mut budget_remaining = self.budget_remaining;
+        let mut blob_gas_used: u64 = 0;
+        let mut cumulative_gas_spent: u64 = 0;
+
+        for (call_index, call) in spec.calls.iter().enumerate() {
+            self.cancellation.check()?;
+            // Set before the transaction is built, so the nonce read below is
+            // attributed to this transaction rather than to the previous one.
+            if records_bal {
+                evm.set_bal_index(u32::try_from(call_index + 1).unwrap_or(u32::MAX));
+            }
+            let (tx, sender, gas_capped) = build_sim_transaction(
+                call,
+                &header,
+                self.chain_config.chain_id,
+                fork,
+                &gas_tally,
+                budget_remaining,
+                &mut evm,
+            )?;
+            let mut report = match evm.execute_tx_simulate_with_cancel(
+                &tx,
+                &header,
+                &mut cumulative_gas_spent,
+                sender,
+                &self.sim_config,
+                cancel_check,
+            ) {
+                Ok(result) => result,
+                // Validation failures abort the whole request; reverts and
+                // halts below are per-call results with the tx included.
+                Err(SimulationTxError::Validation(validation_error)) => {
+                    return Err(SimulationError::InvalidTx(validation_error));
+                }
+                // A call stopped by the cancellation comes back as an EVM error.
+                Err(SimulationTxError::Evm(_)) if is_cancelled() => return Err(timed_out()),
+                Err(SimulationTxError::Evm(evm_error)) => return Err(internal(evm_error)),
+            };
+
+            gas_tally.add(report.gas_used, report.state_gas_used);
+            budget_remaining = budget_remaining.saturating_sub(report.gas_used);
+            blob_gas_used += (tx.blob_versioned_hashes().len() * GAS_PER_BLOB as usize) as u64;
+
+            // Trace-transfer logs go to the per-call results but must stay
+            // out of receipts, the logs bloom and request extraction.
+            let receipt_logs: Vec<Log> = if self.sim_config.trace_transfers {
+                report
+                    .logs
+                    .iter()
+                    .filter(|log| log.address != TRACE_TRANSFER_ADDRESS)
+                    .cloned()
+                    .collect()
+            } else if report.is_success() {
+                report.logs.clone()
+            } else {
+                std::mem::take(&mut report.logs)
+            };
+            let receipt = Receipt::new(
+                tx.tx_type(),
+                report.is_success(),
+                cumulative_gas_spent,
+                receipt_logs,
+            );
+
+            // Pre-EIP-7778 `gas_used` is already post-refund, so the
+            // pre-refund figure is reconstructed from the refund counter.
+            let max_used_gas = if fork >= Fork::Amsterdam {
+                report.gas_used
+            } else {
+                report.gas_spent + report.gas_refunded
+            };
+            let call_result = match report.result {
+                TxResult::Success => SimulatedCallResult {
+                    success: true,
+                    return_data: report.output,
+                    gas_used: report.gas_spent,
+                    max_used_gas,
+                    logs: report.logs,
+                    error: None,
+                },
+                TxResult::Revert(vm_error) => {
+                    let error = if vm_error.is_revert_opcode() {
+                        SimulatedCallError::Revert {
+                            output: report.output,
+                        }
+                    } else {
+                        let mut reason = vm_error.to_string();
+                        if gas_capped {
+                            reason += " (gas limit was capped by the RPC server's global gas cap)";
+                        }
+                        SimulatedCallError::Halt { reason }
+                    };
+                    SimulatedCallResult {
+                        success: false,
+                        return_data: Bytes::new(),
+                        gas_used: report.gas_spent,
+                        max_used_gas,
+                        logs: Vec::new(),
+                        error: Some(error),
+                    }
+                }
+            };
+
+            transactions.push(tx);
+            senders.push(sender);
+            receipts.push(receipt);
+            calls.push(call_result);
+        }
+
+        header.gas_used = gas_tally.block_gas_used(fork);
+        if header.blob_gas_used.is_some() {
+            header.blob_gas_used = Some(blob_gas_used);
+        }
+
+        // Post-execution phase (withdrawals, EIP-7685 request system calls).
+        if records_bal {
+            evm.set_bal_index(u32::try_from(call_count + 1).unwrap_or(u32::MAX));
+        }
+
+        if !spec.overrides.withdrawals.is_empty() {
+            evm.process_withdrawals(&spec.overrides.withdrawals)
+                .map_err(internal)?;
+        }
+
+        // EIP-7685 request system calls (withdrawal/consolidation queues).
+        if self.is_l1 && self.chain_config.is_prague_activated(header.timestamp) {
+            let requests = evm.extract_requests(&receipts, &header).map_err(internal)?;
+            let encoded: Vec<_> = requests.iter().map(|request| request.encode()).collect();
+            header.requests_hash = Some(compute_requests_hash(&encoded));
+        }
+
+        // Taken once every phase has been recorded; `None` before Amsterdam, which
+        // leaves the header field unset as a pre-fork block requires.
+        header.block_access_list_hash = evm.take_bal().map(|bal| bal.compute_hash(&NativeCrypto));
+
+        let updates = if self.strategy.keeps_evm {
+            let updates = evm.flush_state_transitions().map_err(internal)?;
+            self.evm = Some(evm);
+            updates
+        } else {
+            evm.get_state_transitions().map_err(internal)?
+        };
+        Ok(BlockRun {
+            header,
+            transactions,
+            senders,
+            receipts,
+            calls,
+            updates,
+            budget_remaining,
+        })
+    }
+
+    /// Whether the overlay tells, without a root step, which of the accounts whose storage
+    /// `changes` wrote are left without any.
+    fn knows_which_storage_is_empty(
+        &self,
+        changes: &BlockChanges,
+    ) -> Result<bool, SimulationError> {
+        for (address, touched) in &changes.0 {
+            if !touched.written.is_empty()
+                && !self
+                    .db
+                    .knows_whether_storage_is_empty(*address)
+                    .map_err(internal)?
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Brings the cache of the EVM kept between blocks in line with the state after `changes`,
+    /// which the overlay holds and the EVM no longer has pending, as if it had been created on
+    /// that state.
+    fn sync_evm(&mut self, changes: &BlockChanges) -> Result<(), SimulationError> {
+        let Some(evm) = &mut self.evm else {
+            return Ok(());
+        };
+        for (address, touched) in &changes.0 {
+            if touched.cleared {
+                evm.db.forget_account(*address);
+                continue;
+            }
+            let state = self.db.get_account_state(*address).map_err(internal)?;
+            let overlay = self.overlay.read().map_err(internal)?;
+            let slots = overlay.get_update(address).into_iter().flat_map(|update| {
+                let written = touched.written.iter();
+                written.filter_map(|key| Some((*key, *update.added_storage.get(key)?)))
+            });
+            evm.db
+                .sync_account(*address, state.unwrap_or_default(), slots);
+        }
+        Ok(())
+    }
+
+    /// Computes the state roots of the unsealed blocks, and with them their hashes, each the
+    /// `parentHash` of the next. `later` are the changes the overlay already has from after
+    /// those blocks.
+    fn seal(&mut self, later: &BlockChanges) -> Result<(), SimulationError> {
+        let parent_hash = self.last_known_hash();
+        let StateRootSource::Branch(branch) = &mut self.state_roots else {
+            // Blocks get their roots as they run.
+            return Ok(());
+        };
+        if self.unsealed.is_empty() {
+            return Ok(());
+        }
+        self.cancellation.check()?;
+        self.unsealed_rows = (0, 0);
+        let mut blocks = std::mem::take(&mut self.unsealed);
+        let chain = blocks
+            .iter_mut()
+            .map(|block| PreviewChainBlock {
+                updates: std::mem::take(&mut block.updates),
+                parent_hash_slot: block.parent_hash_slot,
+            })
+            .collect();
+        let mut hashes = Vec::with_capacity(blocks.len());
+        let cancellation = &self.cancellation;
+        let roots = branch.apply_block_chain(parent_hash, chain, &mut |index, state_root| {
+            if cancellation.is_set() {
+                return Err(StoreError::Custom("simulation cancelled".to_string()));
+            }
+            let block = blocks.get_mut(index).ok_or_else(|| {
+                StoreError::Custom(format!("no simulated block {index} to compute a root of"))
+            })?;
+            let header = &mut block.block.header;
+            header.parent_hash = hashes.last().copied().unwrap_or(parent_hash);
+            header.state_root = state_root;
+            hashes.push(header.hash());
+            Ok(header.hash())
+        });
+        self.cancellation.check()?;
+        let roots = roots.map_err(store_error)?;
+        if roots.len() != blocks.len() || hashes.len() != blocks.len() {
+            return Err(internal("a simulated block was left without a state root"));
+        }
+
+        let mut overlay = self.overlay.write().map_err(internal)?;
+        for ((block, block_hash), (_, storage_roots)) in blocks.into_iter().zip(hashes).zip(roots) {
+            if let Some((address, slot)) = block.parent_hash_slot {
+                let parent_hash = block.block.header.parent_hash;
+                let mut update = AccountUpdate::new(address);
+                update
+                    .added_storage
+                    .insert(slot, U256::from_big_endian(parent_hash.as_bytes()));
+                overlay.merge_update(update);
+                if let Some(evm) = &mut self.evm {
+                    evm.db.forget_account(address);
+                }
+            }
+            for (address, storage_root) in storage_roots {
+                // Storage changed since has another root by now.
+                if !later.changes_storage(&address) {
+                    overlay.record_storage_root(address, storage_root);
+                }
+            }
+            overlay.insert_block_hash(block.block.header.number, block_hash);
+            self.sealed.push(SimulatedBlock {
+                block: block.block,
+                block_hash,
+                receipts: block.receipts,
+                calls: block.calls,
+                senders: block.senders,
+            });
+        }
+        Ok(())
+    }
+}
+
+/// The accounts the state overrides of `spec` write and the storage slots they set.
+fn override_rows(spec: &SimulationBlockSpec) -> (usize, usize) {
+    let writes = spec
+        .state_overrides
+        .values()
+        .filter(|override_| override_.has_state_write());
+    writes.fold((0, 0), |(accounts, slots), override_| {
+        let written = match &override_.storage_mode {
+            StorageMode::None => 0,
+            StorageMode::Replace(map) | StorageMode::Diff(map) => map.len(),
+        };
+        (accounts + 1, slots.saturating_add(written))
+    })
+}
+
 impl Blockchain {
     /// Execute an `eth_simulateV1` request: simulate a chain of blocks on top
     /// of `request.base`, chaining state across blocks, without committing
@@ -863,46 +1612,34 @@ impl Blockchain {
         &self,
         request: SimulationRequest,
     ) -> Result<Vec<SimulatedBlock>, SimulationError> {
+        self.simulate_v1_with(
+            request,
+            Strategy::of(&self.options.r#type),
+            SIMULATION_BRANCH_OVERLAY_BYTES,
+        )
+        .map(|(blocks, _)| blocks)
+    }
+
+    /// [`Self::simulate_v1`] run as `strategy` says, with at most `branch_overlay_bytes` for the
+    /// overlays of its branch on inline-Merkle storage.
+    fn simulate_v1_with(
+        &self,
+        request: SimulationRequest,
+        strategy: Strategy,
+        branch_overlay_bytes: usize,
+    ) -> Result<(Vec<SimulatedBlock>, RunStats), SimulationError> {
         let base = request.base;
         let base_hash = base.hash();
-        let chain_config = self.storage.get_chain_config();
-        let is_l1 = matches!(self.options.r#type, BlockchainType::L1);
-        let sim_config = SimTxConfig {
-            validate: request.validation,
-            trace_transfers: request.trace_transfers,
-        };
-
         let blocks = sanitize_blocks(&base, request.blocks)?;
-
-        let cancelled = request.cancelled;
-        let is_cancelled = || {
-            cancelled
-                .as_ref()
-                .is_some_and(|flag| flag.load(Ordering::Relaxed))
-        };
-        let timed_out = || SimulationError::Internal("eth_simulateV1 timeout".to_string());
-        let check_cancelled = || -> Result<(), SimulationError> {
-            if is_cancelled() {
-                return Err(timed_out());
-            }
-            Ok(())
-        };
-        // Stops a call inside the interpreter too. Without a flag there is nothing to check,
-        // and the interpreter runs exactly as it does without one.
-        let cancel_check: Option<&(dyn Fn() -> bool + Sync)> =
-            cancelled.is_some().then_some(&is_cancelled);
-        check_cancelled()?;
+        let cancellation = Cancellation(request.cancelled);
+        cancellation.check()?;
 
         let store_db = StoreVmDatabase::new_with_state_view(self.storage.clone(), base.clone())
             .map_err(internal)?;
-        // Shared with each block's `SimulationVmDatabase` instead of deep-copied into it:
-        // `Arc::make_mut` then pays for at most one copy per block, and only while a
-        // database built from the previous contents is still alive.
-        let mut overlay = Arc::new(SimulationOverlay::new(base.number));
         // Format v2/v6 inline-Merkle storage (`EthrexDB`) stores no tries: a private branch of
         // the base block takes each root step's changes instead. One step per block, and one
-        // more ahead of each block whose overrides write storage.
-        let mut state_roots = if self.storage.is_inline_merkle_v2() {
+        // more ahead of each block with an override that may empty an account's storage.
+        let state_roots = if self.storage.is_inline_merkle_v2() {
             let max_depth = blocks.len()
                 + blocks
                     .iter()
@@ -911,7 +1648,7 @@ impl Blockchain {
                             .spec
                             .state_overrides
                             .values()
-                            .any(StateOverride::writes_storage)
+                            .any(StateOverride::might_empty_storage)
                     })
                     .count();
             match self
@@ -921,7 +1658,7 @@ impl Blockchain {
                     base_hash,
                     base.state_root,
                     max_depth.max(1),
-                    SIMULATION_BRANCH_OVERLAY_BYTES,
+                    branch_overlay_bytes,
                 )
                 .map_err(store_error)?
             {
@@ -937,305 +1674,47 @@ impl Blockchain {
                 },
             }
         };
-        let mut budget_remaining = if request.gas_cap == 0 {
-            u64::MAX
-        } else {
-            request.gas_cap
+        // Changed between blocks under the databases and EVMs that read through it.
+        let overlay: Arc<SharedSimulationOverlay> =
+            Arc::new(SimulationOverlay::new(base.number).into());
+        let mut simulation = Simulation {
+            blockchain: self,
+            strategy,
+            stats: RunStats::default(),
+            chain_config: self.storage.get_chain_config(),
+            is_l1: matches!(self.options.r#type, BlockchainType::L1),
+            sim_config: SimTxConfig {
+                validate: request.validation,
+                trace_transfers: request.trace_transfers,
+            },
+            cancellation,
+            budget_remaining: if request.gas_cap == 0 {
+                u64::MAX
+            } else {
+                request.gas_cap
+            },
+            db: SimulationVmDatabase::new(store_db, overlay.clone()),
+            overlay,
+            evm: None,
+            state_roots,
+            base,
+            base_hash,
+            sealed: Vec::with_capacity(blocks.len()),
+            unsealed: Vec::new(),
+            unsealed_rows: (0, 0),
         };
-        let mut parent = base;
-        let mut results = Vec::with_capacity(blocks.len());
-
-        for sanitized in blocks {
-            check_cancelled()?;
-            let mut header =
-                make_sim_header(&parent, &sanitized, &chain_config, request.validation)?;
-            let fork = chain_config.fork(header.timestamp);
-
-            // State overrides are applied prior to execution of the block and
-            // become part of the overlay (and thus the state root).
-            let mut changes = BlockChanges::default();
-            let mut pre_execution_root = parent.state_root;
-            let state_writes: Vec<(&Address, &StateOverride)> = sanitized
-                .spec
-                .state_overrides
-                .iter()
-                .filter(|(_, override_)| override_.has_state_write())
-                .collect();
-            if !state_writes.is_empty() {
-                // Overrides whose rows alone overflow the branch's budget fail the request
-                // anyway, so they fail before any of them is copied or its slots collected.
-                let override_slots = state_writes.iter().fold(0usize, |slots, (_, override_)| {
-                    slots.saturating_add(match &override_.storage_mode {
-                        StorageMode::None => 0,
-                        StorageMode::Replace(map) | StorageMode::Diff(map) => map.len(),
-                    })
-                });
-                state_roots.ensure_overrides_fit(state_writes.len(), override_slots)?;
-                // Every override reads the state from before any of them, and the reading
-                // database is dropped before the merge, so the overlay is changed in place
-                // rather than copied.
-                let pre_db = SimulationVmDatabase::new(store_db.clone(), overlay.clone());
-                let mut override_updates = Vec::with_capacity(state_writes.len());
-                for (address, override_) in state_writes {
-                    check_cancelled()?;
-                    override_updates.push(state_override_to_update(
-                        *address,
-                        override_.clone(),
-                        &pre_db,
-                    )?);
+        for block in blocks {
+            if let Err(error) = simulation.add_block(block) {
+                // Block by block, the roots of the blocks before this one came first, and
+                // if they cannot be computed that is the request's error.
+                if !simulation.cancellation.is_set() {
+                    simulation.seal(&BlockChanges::default())?;
                 }
-                drop(pre_db);
-                let overlay_mut = Arc::make_mut(&mut overlay);
-                for update in override_updates {
-                    changes.merge(overlay_mut, update);
-                }
-                // The calls read each account's storage root (`has_storage`, for the EIP-7610
-                // create-collision check), so storage an override writes gets its root first,
-                // from a root step of its own ahead of the block's.
-                if sanitized
-                    .spec
-                    .state_overrides
-                    .values()
-                    .any(StateOverride::writes_storage)
-                {
-                    check_cancelled()?;
-                    pre_execution_root = state_roots.apply(
-                        &self.storage,
-                        overlay_mut,
-                        std::mem::take(&mut changes),
-                        pre_execution_root,
-                    )?;
-                }
+                return Err(error);
             }
-            // The overrides' merge and root step can take long on a large override set; a
-            // request cancelled meanwhile stops before the block's system calls.
-            check_cancelled()?;
-
-            let sim_db = SimulationVmDatabase::new(store_db.clone(), overlay.clone());
-            let mut evm = self.new_evm(sim_db).map_err(internal)?;
-            // The other half of a State Override Set: the account overlay above feeds
-            // reads, while `movePrecompileToAddress` changes precompile *dispatch*, which
-            // is EVM configuration rather than state. Installed per block: each simulated
-            // block derives a fresh active-precompile set instead of carrying relocations
-            // forward.
-            evm.set_precompile_moves(precompile_moves(&sanitized.spec.state_overrides));
-
-            // EIP-7928: an Amsterdam block commits to its Block Access List, so a
-            // simulated one has to record it. Enabled *before* the pre-execution system
-            // calls, as the payload builder does, so the EIP-4788/2935 writes land in the
-            // BAL: index 0 is the pre-execution phase, transaction i takes i + 1, and the
-            // post-execution phase takes call_count + 1. Recorded per block: each simulated
-            // block builds a fresh BAL.
-            let records_bal = is_l1 && fork >= Fork::Amsterdam;
-            if records_bal {
-                evm.enable_bal_recording();
-                evm.set_bal_index(0);
-            }
-
-            // Pre-execution system calls (EIP-4788 beacon root, EIP-2935 block
-            // hash history) run for every simulated block, gap-filled ones
-            // included; the history writes are what make BLOCKHASH work.
-            if is_l1 {
-                evm.apply_system_calls(&header).map_err(internal)?;
-            }
-
-            let call_count = sanitized.spec.calls.len();
-            let mut transactions = Vec::with_capacity(call_count);
-            let mut senders = Vec::with_capacity(call_count);
-            let mut receipts = Vec::with_capacity(call_count);
-            let mut calls = Vec::with_capacity(call_count);
-            let mut block_logs: Vec<Log> = Vec::new();
-            let mut gas_tally = BlockGasTally {
-                validation: request.validation,
-                ..Default::default()
-            };
-            let mut blob_gas_used: u64 = 0;
-            let mut cumulative_gas_spent: u64 = 0;
-
-            for (call_index, call) in sanitized.spec.calls.iter().enumerate() {
-                check_cancelled()?;
-                // Set before the transaction is built, so the nonce read below is
-                // attributed to this transaction rather than to the previous one.
-                if records_bal {
-                    evm.set_bal_index(u32::try_from(call_index + 1).unwrap_or(u32::MAX));
-                }
-                let (tx, sender, gas_capped) = build_sim_transaction(
-                    call,
-                    &header,
-                    chain_config.chain_id,
-                    fork,
-                    &gas_tally,
-                    budget_remaining,
-                    &mut evm,
-                )?;
-                let report = match evm.execute_tx_simulate_with_cancel(
-                    &tx,
-                    &header,
-                    &mut cumulative_gas_spent,
-                    sender,
-                    &sim_config,
-                    cancel_check,
-                ) {
-                    Ok(result) => result,
-                    // Validation failures abort the whole request; reverts and
-                    // halts below are per-call results with the tx included.
-                    Err(SimulationTxError::Validation(validation_error)) => {
-                        return Err(SimulationError::InvalidTx(validation_error));
-                    }
-                    // A call stopped by the cancellation comes back as an EVM error.
-                    Err(SimulationTxError::Evm(_)) if is_cancelled() => return Err(timed_out()),
-                    Err(SimulationTxError::Evm(evm_error)) => return Err(internal(evm_error)),
-                };
-
-                gas_tally.add(report.gas_used, report.state_gas_used);
-                budget_remaining = budget_remaining.saturating_sub(report.gas_used);
-                blob_gas_used += (tx.blob_versioned_hashes().len() * GAS_PER_BLOB as usize) as u64;
-
-                // Trace-transfer logs go to the per-call results but must stay
-                // out of receipts, the logs bloom and request extraction.
-                let real_logs: Vec<Log> = if request.trace_transfers {
-                    report
-                        .logs
-                        .iter()
-                        .filter(|log| log.address != TRACE_TRANSFER_ADDRESS)
-                        .cloned()
-                        .collect()
-                } else {
-                    report.logs.clone()
-                };
-                let receipt = Receipt::new(
-                    tx.tx_type(),
-                    report.is_success(),
-                    cumulative_gas_spent,
-                    real_logs.clone(),
-                );
-
-                // Pre-EIP-7778 `gas_used` is already post-refund, so the
-                // pre-refund figure is reconstructed from the refund counter.
-                let max_used_gas = if fork >= Fork::Amsterdam {
-                    report.gas_used
-                } else {
-                    report.gas_spent + report.gas_refunded
-                };
-                let call_result = match &report.result {
-                    TxResult::Success => SimulatedCallResult {
-                        success: true,
-                        return_data: report.output.clone(),
-                        gas_used: report.gas_spent,
-                        max_used_gas,
-                        logs: report.logs.clone(),
-                        error: None,
-                    },
-                    TxResult::Revert(vm_error) => {
-                        let error = if vm_error.is_revert_opcode() {
-                            SimulatedCallError::Revert {
-                                output: report.output.clone(),
-                            }
-                        } else {
-                            let mut reason = vm_error.to_string();
-                            if gas_capped {
-                                reason +=
-                                    " (gas limit was capped by the RPC server's global gas cap)";
-                            }
-                            SimulatedCallError::Halt { reason }
-                        };
-                        SimulatedCallResult {
-                            success: false,
-                            return_data: Bytes::new(),
-                            gas_used: report.gas_spent,
-                            max_used_gas,
-                            logs: Vec::new(),
-                            error: Some(error),
-                        }
-                    }
-                };
-
-                if call_result.success {
-                    block_logs.extend(real_logs);
-                }
-                transactions.push(tx);
-                senders.push(sender);
-                receipts.push(receipt);
-                calls.push(call_result);
-            }
-
-            header.gas_used = gas_tally.block_gas_used(fork);
-            if header.blob_gas_used.is_some() {
-                header.blob_gas_used = Some(blob_gas_used);
-            }
-
-            // Post-execution phase (withdrawals, EIP-7685 request system calls).
-            if records_bal {
-                evm.set_bal_index(u32::try_from(call_count + 1).unwrap_or(u32::MAX));
-            }
-
-            if !sanitized.spec.overrides.withdrawals.is_empty() {
-                evm.process_withdrawals(&sanitized.spec.overrides.withdrawals)
-                    .map_err(internal)?;
-            }
-
-            // EIP-7685 request system calls (withdrawal/consolidation queues).
-            if is_l1 && chain_config.is_prague_activated(header.timestamp) {
-                let requests = evm.extract_requests(&receipts, &header).map_err(internal)?;
-                let encoded: Vec<_> = requests.iter().map(|request| request.encode()).collect();
-                header.requests_hash = Some(compute_requests_hash(&encoded));
-            }
-
-            // Taken once every phase has been recorded; `None` before Amsterdam, which
-            // leaves the header field unset as a pre-fork block requires.
-            header.block_access_list_hash =
-                evm.take_bal().map(|bal| bal.compute_hash(&NativeCrypto));
-
-            // Dropping the EVM releases its handle on the overlay, so the writes below
-            // land in place rather than on a copy.
-            let updates = evm.get_state_transitions().map_err(internal)?;
-            drop(evm);
-            let overlay_mut = Arc::make_mut(&mut overlay);
-            for update in updates {
-                changes.merge(overlay_mut, update);
-            }
-
-            check_cancelled()?;
-            header.state_root =
-                state_roots.apply(&self.storage, overlay_mut, changes, pre_execution_root)?;
-            check_cancelled()?;
-            // A block without transactions, such as one filling a gap in the requested
-            // numbers, has the empty roots and bloom; nothing needs building for them.
-            header.transactions_root = if transactions.is_empty() {
-                *EMPTY_TRIE_HASH
-            } else {
-                compute_transactions_root(&transactions, &NativeCrypto)
-            };
-            header.receipts_root = if receipts.is_empty() {
-                *EMPTY_TRIE_HASH
-            } else {
-                compute_receipts_root(&receipts, &NativeCrypto)
-            };
-            header.logs_bloom = if block_logs.is_empty() {
-                Default::default()
-            } else {
-                bloom_from_logs(&block_logs, &NativeCrypto)
-            };
-
-            let body = BlockBody {
-                transactions,
-                ommers: Vec::new(),
-                withdrawals: chain_config
-                    .is_shanghai_activated(header.timestamp)
-                    .then(|| sanitized.spec.overrides.withdrawals.clone()),
-            };
-            let block = Block::new(header, body);
-            let block_hash = block.header.hash();
-            Arc::make_mut(&mut overlay).insert_block_hash(block.header.number, block_hash);
-            parent = block.header.clone();
-            results.push(SimulatedBlock {
-                block,
-                receipts,
-                calls,
-                senders,
-            });
         }
-        Ok(results)
+        simulation.seal(&BlockChanges::default())?;
+        Ok((simulation.sealed, simulation.stats))
     }
 }
 
@@ -1261,6 +1740,15 @@ mod tests {
             },
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn an_l2_runs_block_by_block() {
+        assert_eq!(Strategy::of(&BlockchainType::L1), Strategy::FASTEST);
+        assert_eq!(
+            Strategy::of(&BlockchainType::L2(Default::default())),
+            Strategy::BLOCK_BY_BLOCK
+        );
     }
 
     #[test]
@@ -1380,7 +1868,8 @@ mod tests {
             number: 101,
             timestamp: 1012,
         };
-        let header = make_sim_header(&parent, &sanitized, &chain_config, false).unwrap();
+        let header =
+            make_sim_header(&parent, parent.hash(), &sanitized, &chain_config, false).unwrap();
         assert_eq!(header.coinbase, parent.coinbase);
         assert_eq!(header.gas_limit, parent.gas_limit);
         assert_eq!(header.base_fee_per_gas, Some(0));
@@ -1388,7 +1877,8 @@ mod tests {
         assert_eq!(header.timestamp, 1012);
         assert_eq!(header.parent_hash, parent.hash());
 
-        let validated = make_sim_header(&parent, &sanitized, &chain_config, true).unwrap();
+        let validated =
+            make_sim_header(&parent, parent.hash(), &sanitized, &chain_config, true).unwrap();
         // Parent used exactly its gas target (0 used of 30M) so the base fee
         // decreases; what matters here is that it is EIP-1559-derived, not 0.
         assert!(validated.base_fee_per_gas.unwrap() > 0);
@@ -1412,7 +1902,8 @@ mod tests {
             number: 101,
             timestamp: 1012,
         };
-        let header = make_sim_header(&parent, &sanitized, &chain_config, false).unwrap();
+        let header =
+            make_sim_header(&parent, parent.hash(), &sanitized, &chain_config, false).unwrap();
         assert_eq!(header.gas_limit, 10_000_000);
         assert_eq!(header.coinbase, Address::repeat_byte(0x01));
         assert_eq!(header.base_fee_per_gas, Some(7));
@@ -1544,10 +2035,13 @@ mod state_root_tests {
             compute_transactions_root(&[], &NativeCrypto),
             *EMPTY_TRIE_HASH
         );
-        assert_eq!(compute_receipts_root(&[], &NativeCrypto), *EMPTY_TRIE_HASH);
         assert_eq!(
-            bloom_from_logs(&[], &NativeCrypto),
-            ethrex_common::Bloom::default()
+            compute_receipts_root_and_logs_bloom(&[], &NativeCrypto),
+            (*EMPTY_TRIE_HASH, ethrex_common::Bloom::default())
+        );
+        assert_eq!(
+            compute_withdrawals_root(&[], &NativeCrypto),
+            *EMPTY_TRIE_HASH
         );
     }
 
@@ -1570,7 +2064,7 @@ mod state_root_tests {
             for update in block {
                 changes.merge(&mut overlay, update);
             }
-            let root = roots.apply(&mut overlay, changes, parent_root).unwrap();
+            let root = roots.apply(&mut overlay, &changes, parent_root).unwrap();
             let expected = store
                 .apply_account_updates_batch(genesis.hash(), &applied)
                 .unwrap()
@@ -1679,7 +2173,7 @@ mod state_root_tests {
             }
             let touched: Vec<Address> = branch_changes.0.keys().copied().collect();
             let root = branch
-                .apply(&store, &mut branch_overlay, branch_changes, parent_root)
+                .apply(&store, &mut branch_overlay, &branch_changes, parent_root)
                 .unwrap();
             let one_shot = store
                 .preview_account_updates_state_root(genesis.hash(), &applied)
@@ -1689,7 +2183,12 @@ mod state_root_tests {
             assert_eq!(
                 root,
                 tries
-                    .apply(&tries_store, &mut tries_overlay, tries_changes, parent_root)
+                    .apply(
+                        &tries_store,
+                        &mut tries_overlay,
+                        &tries_changes,
+                        parent_root
+                    )
                     .unwrap(),
                 "block {number}"
             );
@@ -1710,6 +2209,146 @@ mod state_root_tests {
         );
     }
 
+    /// The state root after `steps`, each a root step of its own on top of the one before, on
+    /// `store` at its genesis, and the storage root recorded for `account` by then.
+    fn roots_after(
+        store: &Store,
+        genesis: &BlockHeader,
+        steps: Vec<Vec<AccountUpdate>>,
+        account: Address,
+    ) -> (H256, Option<H256>) {
+        let mut source = if store.is_inline_merkle_v2() {
+            StateRootSource::Branch(
+                store
+                    .begin_flat_v2_preview_branch(
+                        genesis.number,
+                        genesis.hash(),
+                        genesis.state_root,
+                        steps.len(),
+                        SIMULATION_BRANCH_OVERLAY_BYTES,
+                    )
+                    .unwrap()
+                    .unwrap(),
+            )
+        } else {
+            StateRootSource::Tries(
+                SimulatedStateRoots::open(store, genesis.state_root)
+                    .unwrap()
+                    .unwrap(),
+            )
+        };
+        let mut overlay = SimulationOverlay::new(genesis.number);
+        let mut root = genesis.state_root;
+        for step in steps {
+            let mut changes = BlockChanges::default();
+            for update in step {
+                changes.merge(&mut overlay, update);
+            }
+            root = source.apply(store, &mut overlay, &changes, root).unwrap();
+        }
+        (root, overlay.storage_root(&account))
+    }
+
+    /// The changes of a state override and those of the calls after it SHALL give, applied in
+    /// one root step, the state root and the storage root they give in a step each, and the
+    /// state root the commit path gives them in order; and the storage root SHALL be the empty
+    /// one exactly when no slot is left, whatever the override and the calls wrote to it.
+    #[tokio::test]
+    async fn override_and_call_changes_give_the_same_roots_in_one_step_as_in_two() {
+        #[cfg_attr(not(feature = "ethrexdb"), allow(unused_mut))]
+        let mut stores = vec![store_at_genesis().await];
+        #[cfg(feature = "ethrexdb")]
+        let dir = tempfile::tempdir().unwrap();
+        #[cfg(feature = "ethrexdb")]
+        {
+            let mut store = Store::new(dir.path(), EngineType::EthrexDbHybrid).unwrap();
+            store.add_initial_state(root_test_genesis()).await.unwrap();
+            assert!(store.is_inline_merkle_v2());
+            let genesis = store.get_block_header(0).unwrap().unwrap();
+            stores.push((store, genesis));
+        }
+        // `a` holds slots 1 and 2 in the base state; `d` does not exist there.
+        let cases = [
+            (
+                "a replaced slot zeroed by a call",
+                update(0xa, Some(info(1, 0)), &[(4, 1)], true),
+                update(0xa, None, &[(4, 0)], false),
+                true,
+            ),
+            (
+                "a replaced slot of an absent account zeroed by a call",
+                update(0xd, Some(info(0, 0)), &[(4, 1)], true),
+                update(0xd, None, &[(4, 0)], false),
+                true,
+            ),
+            (
+                "one of two replaced slots zeroed by a call",
+                update(0xa, Some(info(1, 0)), &[(4, 1), (5, 1)], true),
+                update(0xa, None, &[(4, 0)], false),
+                false,
+            ),
+            (
+                "a replacement with zero slots only",
+                update(0xa, Some(info(1, 0)), &[(1, 0), (4, 0)], true),
+                update(0xa, Some(info(3, 1)), &[], false),
+                true,
+            ),
+            (
+                "emptied storage written by a call",
+                update(0xa, Some(info(1, 0)), &[], true),
+                update(0xa, None, &[(1, 3)], false),
+                false,
+            ),
+            (
+                "an added slot zeroed by a call",
+                update(0xa, Some(info(1, 0)), &[(7, 1)], false),
+                update(0xa, None, &[(7, 0)], false),
+                false,
+            ),
+            (
+                "every slot zeroed by the override and the call together",
+                update(0xa, Some(info(1, 0)), &[(1, 0), (7, 1)], false),
+                update(0xa, None, &[(2, 0), (7, 0)], false),
+                true,
+            ),
+            (
+                "every slot zeroed by the override and one written by a call",
+                update(0xa, Some(info(1, 0)), &[(1, 0), (2, 0)], false),
+                update(0xa, None, &[(1, 3)], false),
+                false,
+            ),
+            (
+                "a replaced account destroyed by a call",
+                update(0xa, Some(info(1, 0)), &[(4, 1)], true),
+                destroyed(0xa),
+                true,
+            ),
+        ];
+        for (store, genesis) in &stores {
+            for (name, override_, call, empties) in &cases {
+                let (override_, call) = (override_.clone(), call.clone());
+                let account = override_.address;
+                let in_two = vec![vec![override_.clone()], vec![call.clone()]];
+                let in_one = vec![vec![override_.clone(), call.clone()]];
+                let (root, storage_root) = roots_after(store, genesis, in_one, account);
+                assert_eq!(
+                    (root, storage_root),
+                    roots_after(store, genesis, in_two, account),
+                    "{name}"
+                );
+                assert_eq!(
+                    root,
+                    store
+                        .preview_account_updates_state_root(genesis.hash(), &[override_, call])
+                        .unwrap()
+                        .unwrap(),
+                    "{name}"
+                );
+                assert_eq!(storage_root == Some(*EMPTY_TRIE_HASH), *empties, "{name}");
+            }
+        }
+    }
+
     /// A block that changes nothing SHALL keep its parent's root without touching the
     /// tries, and a block that undoes every change SHALL give back the base root.
     #[tokio::test]
@@ -1722,7 +2361,7 @@ mod state_root_tests {
         let sentinel = H256::repeat_byte(0x77);
         assert_eq!(
             roots
-                .apply(&mut overlay, BlockChanges::default(), sentinel)
+                .apply(&mut overlay, &BlockChanges::default(), sentinel)
                 .unwrap(),
             sentinel
         );
@@ -1732,7 +2371,7 @@ mod state_root_tests {
             update(0xa, Some(info(99, 9)), &[(1, 0)], false),
         );
         let changed = roots
-            .apply(&mut overlay, changes, genesis.state_root)
+            .apply(&mut overlay, &changes, genesis.state_root)
             .unwrap();
         assert_ne!(changed, genesis.state_root);
         let mut changes = BlockChanges::default();
@@ -1741,7 +2380,7 @@ mod state_root_tests {
             update(0xa, Some(info(1, 0)), &[(1, 5)], false),
         );
         assert_eq!(
-            roots.apply(&mut overlay, changes, changed).unwrap(),
+            roots.apply(&mut overlay, &changes, changed).unwrap(),
             genesis.state_root
         );
     }
@@ -1825,6 +2464,10 @@ mod inline_merkle_simulation_tests {
     use crate::vm::synthetic_code;
     use ethrex_common::types::{Genesis, GenesisAccount};
     use ethrex_storage::{EngineType, StoreConfig};
+    use ethrex_vm::system_contracts::{
+        BEACON_ROOTS_ADDRESS, CONSOLIDATION_REQUEST_PREDEPLOY_ADDRESS, SYSTEM_ADDRESS,
+        WITHDRAWAL_REQUEST_PREDEPLOY_ADDRESS,
+    };
     use std::path::Path;
 
     const SENDER: u64 = 0x5e5d;
@@ -1930,7 +2573,7 @@ mod inline_merkle_simulation_tests {
             arrow_glacier_block: Some(0),
             gray_glacier_block: Some(0),
             merge_netsplit_block: Some(0),
-            terminal_total_difficulty: Some(0),
+            terminal_total_difficulty: Some(U256::zero()),
             terminal_total_difficulty_passed: true,
             shanghai_time: Some(0),
             ..Default::default()
@@ -2177,6 +2820,64 @@ mod inline_merkle_simulation_tests {
         }
     }
 
+    /// Every way to run blocks other than [`Strategy::BLOCK_BY_BLOCK`].
+    fn other_strategies() -> impl Iterator<Item = Strategy> {
+        (1..8)
+            .map(|bits| Strategy {
+                keeps_evm: bits & 1 != 0,
+                native_system_contracts: bits & 2 != 0,
+                runs_ahead: bits & 4 != 0,
+            })
+            // Running ahead takes native system contracts.
+            .filter(|strategy| strategy.native_system_contracts || !strategy.runs_ahead)
+    }
+
+    /// The answer to `request` block by block on tries, the plainest way there is, after
+    /// checking that every other strategy, on both storages, gives the same, an error included,
+    /// and what the fastest one did on inline-Merkle storage.
+    fn simulate_every_way(
+        memory: &Blockchain,
+        inline: &Blockchain,
+        request: &SimulationRequest,
+    ) -> (Result<Vec<SimulatedBlock>, String>, RunStats) {
+        let run = |blockchain: &Blockchain, strategy| match blockchain.simulate_v1_with(
+            request.clone(),
+            strategy,
+            SIMULATION_BRANCH_OVERLAY_BYTES,
+        ) {
+            Ok((blocks, stats)) => (Ok(blocks), stats),
+            Err(error) => (Err(format!("{error:?}")), RunStats::default()),
+        };
+        let (reference, stats) = run(memory, Strategy::BLOCK_BY_BLOCK);
+        if let Ok(blocks) = &reference {
+            assert_eq!(
+                stats,
+                RunStats {
+                    evms: blocks.len(),
+                    ..Default::default()
+                }
+            );
+        }
+        let mut fastest = RunStats::default();
+        for (blockchain, storage) in [(memory, "tries"), (inline, "branch")] {
+            for strategy in std::iter::once(Strategy::BLOCK_BY_BLOCK).chain(other_strategies()) {
+                let (answer, stats) = run(blockchain, strategy);
+                match (&reference, &answer) {
+                    (Ok(expected), Ok(simulated)) => assert_same_blocks(expected, simulated),
+                    _ => assert_eq!(
+                        format!("{reference:?}"),
+                        format!("{answer:?}"),
+                        "{storage} {strategy:?}"
+                    ),
+                }
+                if storage == "branch" && strategy == Strategy::FASTEST {
+                    fastest = stats;
+                }
+            }
+        }
+        (reference, fastest)
+    }
+
     /// The canonical state SHALL be exactly as before the simulation.
     fn assert_untouched(store: &Store, head: Option<(u64, H256, H256)>, base: &BlockHeader) {
         assert_eq!(store.inline_merkle_v2_head_block(), head);
@@ -2188,14 +2889,9 @@ mod inline_merkle_simulation_tests {
         let (memory, inline, store, base) = stores(l1_genesis(amsterdam), dir.path()).await;
         let head = store.inline_merkle_v2_head_block();
         let blocks = mutating_chain(&base, validation);
-        let expected = memory
-            .simulate_v1(request(&base, blocks.clone(), validation))
-            .unwrap();
-        let simulated = inline
-            .simulate_v1(request(&base, blocks, validation))
-            .unwrap();
+        let request = request(&base, blocks, validation);
+        let simulated = simulate_every_way(&memory, &inline, &request).0.unwrap();
         assert_eq!(simulated.len(), 12);
-        assert_same_blocks(&expected, &simulated);
         for (index, block) in simulated.iter().enumerate() {
             assert!(
                 block.calls.iter().all(|call| call.success),
@@ -2247,6 +2943,1076 @@ mod inline_merkle_simulation_tests {
         assert_mutating_chain_agrees(true, true).await;
     }
 
+    const LOGGING_CONTRACT: u64 = 0x5700;
+    const REVERTING_CONTRACT: u64 = 0x5800;
+    const BLOCK_HASH_CONTRACT: u64 = 0x5900;
+
+    /// `LOG2` of no data with the caller and the value sent as topics.
+    const LOG_VALUE: [u8; 8] = [
+        0x34, 0x33, // CALLVALUE CALLER
+        0x60, 0x00, 0x60, 0x00, 0xa2, // PUSH1 0x00 PUSH1 0x00 LOG2
+        0x00, // STOP
+    ];
+    /// `LOG1` with topic `0x77`, then `REVERT` with 32 zero bytes.
+    const LOG_AND_REVERT: [u8; 12] = [
+        0x60, 0x77, 0x60, 0x00, 0x60, 0x00, 0xa1, // PUSH1 0x77 PUSH1 0x00 PUSH1 0x00 LOG1
+        0x60, 0x20, 0x60, 0x00, 0xfd, // PUSH1 0x20 PUSH1 0x00 REVERT
+    ];
+    /// Returns `BLOCKHASH(calldata[0..32])`.
+    const RETURN_BLOCK_HASH: [u8; 12] = [
+        0x60, 0x00, 0x35, 0x40, // PUSH1 0x00 CALLDATALOAD BLOCKHASH
+        0x60, 0x00, 0x52, // PUSH1 0x00 MSTORE
+        0x60, 0x20, 0x60, 0x00, 0xf3, // PUSH1 0x20 PUSH1 0x00 RETURN
+    ];
+
+    /// Eight chained blocks, each overriding the storage of [`STORE_CONTRACT`] in another way
+    /// and then writing `(slot, value)` to it, followed by a logging value transfer, a call
+    /// that logs and reverts, and a read of the parent's hash.
+    fn overriding_chain(base: &BlockHeader, validation: bool) -> Vec<SimulationBlockSpec> {
+        [
+            (StorageMode::Replace(slots(&[(5, 5)])), (6, 6)),
+            (StorageMode::Diff(slots(&[(7, 7)])), (5, 0)),
+            (StorageMode::Diff(slots(&[(6, 0), (8, 8)])), (1, 1)),
+            (StorageMode::Diff(slots(&[(8, 0)])), (7, 0)),
+            (StorageMode::Replace(slots(&[])), (2, 2)),
+            (StorageMode::Diff(slots(&[(2, 0), (3, 0)])), (2, 3)),
+            (StorageMode::Replace(slots(&[(8, 8)])), (8, 0)),
+            (StorageMode::None, (9, 9)),
+        ]
+        .into_iter()
+        .zip(base.number..)
+        .map(|((storage_mode, (slot, value)), parent)| {
+            let parent = Bytes::copy_from_slice(H256::from_low_u64_be(parent).as_bytes());
+            with_overrides(
+                spec(vec![
+                    store_call(STORE_CONTRACT, slot, value, validation),
+                    plain_call(LOGGING_CONTRACT, 3, Bytes::new(), validation),
+                    plain_call(REVERTING_CONTRACT, 0, Bytes::new(), validation),
+                    plain_call(BLOCK_HASH_CONTRACT, 0, parent, validation),
+                ]),
+                [
+                    (STORE_CONTRACT, storage_override(storage_mode)),
+                    (
+                        FRESH_ACCOUNT,
+                        StateOverride {
+                            balance: Some(word(slot)),
+                            ..Default::default()
+                        },
+                    ),
+                ],
+            )
+        })
+        .collect()
+    }
+
+    /// Eight blocks of storage overrides, writes, logs, reverts and `BLOCKHASH` reads SHALL
+    /// simulate the same on both storages, with and without validation and transfer tracing,
+    /// before and after Amsterdam. In each, the header's bloom and receipts root SHALL be
+    /// those of the logs the successful calls left without the traced transfers, a reverted
+    /// call SHALL leave no logs, and `BLOCKHASH` SHALL give the parent's hash, which is the
+    /// one the parent is returned with.
+    #[tokio::test]
+    async fn overriding_chain_matches_the_tries_and_its_own_logs_and_hashes() {
+        for amsterdam in [false, true] {
+            let mut genesis = l1_genesis(amsterdam);
+            for (at, code) in [
+                (LOGGING_CONTRACT, LOG_VALUE.as_slice()),
+                (REVERTING_CONTRACT, LOG_AND_REVERT.as_slice()),
+                (BLOCK_HASH_CONTRACT, RETURN_BLOCK_HASH.as_slice()),
+            ] {
+                genesis
+                    .alloc
+                    .insert(address(at), contract(Bytes::copy_from_slice(code), &[]));
+            }
+            let dir = tempfile::tempdir().unwrap();
+            let (memory, inline, store, base) = stores(genesis, dir.path()).await;
+            let head = store.inline_merkle_v2_head_block();
+            for (validation, trace_transfers) in
+                [(false, false), (false, true), (true, false), (true, true)]
+            {
+                let request = SimulationRequest {
+                    trace_transfers,
+                    ..request(&base, overriding_chain(&base, validation), validation)
+                };
+                let simulated = simulate_every_way(&memory, &inline, &request).0.unwrap();
+                assert_eq!(simulated.len(), 8);
+
+                let mut parent_hash = base.hash();
+                for simulated in &simulated {
+                    let header = &simulated.block.header;
+                    assert_eq!(
+                        simulated.block_hash,
+                        header.compute_block_hash(&NativeCrypto)
+                    );
+                    assert_eq!(header.parent_hash, parent_hash);
+                    let [stored, logged, reverted, hash] = simulated.calls.as_slice() else {
+                        panic!("{:?}", simulated.calls);
+                    };
+                    assert!(stored.success && logged.success && hash.success);
+                    assert_eq!(hash.return_data.as_ref(), parent_hash.as_bytes());
+                    assert!(!reverted.success && reverted.logs.is_empty());
+                    assert!(
+                        matches!(
+                            &reverted.error,
+                            Some(SimulatedCallError::Revert { output }) if output.len() == 32
+                        ),
+                        "{reverted:?}"
+                    );
+                    assert_eq!(
+                        logged
+                            .logs
+                            .iter()
+                            .any(|log| log.address == TRACE_TRANSFER_ADDRESS),
+                        trace_transfers
+                    );
+
+                    let kept = |call: &SimulatedCallResult| -> Vec<Log> {
+                        let logs = call.logs.iter();
+                        logs.filter(|log| log.address != TRACE_TRANSFER_ADDRESS)
+                            .cloned()
+                            .collect()
+                    };
+                    let block_logs: Vec<Log> = simulated.calls.iter().flat_map(kept).collect();
+                    assert!(block_logs.len() >= 2);
+                    assert_eq!(
+                        header.logs_bloom,
+                        ethrex_common::types::bloom_from_logs(&block_logs, &NativeCrypto)
+                    );
+                    assert_eq!(
+                        header.receipts_root,
+                        ethrex_common::types::compute_receipts_root(
+                            &simulated.receipts,
+                            &NativeCrypto
+                        )
+                    );
+                    for (receipt, call) in simulated.receipts.iter().zip(&simulated.calls) {
+                        assert_eq!(receipt.succeeded, call.success);
+                        assert_eq!(receipt.logs, kept(call));
+                    }
+                    parent_hash = simulated.block_hash;
+                }
+            }
+            assert_untouched(&store, head, &base);
+        }
+    }
+
+    /// Code that stores `BLOCKHASH(calldata[0..32])` in slot 1 and returns it.
+    const STORE_BLOCK_HASH: [u8; 17] = [
+        0x60, 0x00, 0x35, 0x40, // PUSH1 0x00 CALLDATALOAD BLOCKHASH
+        0x80, 0x60, 0x01, 0x55, // DUP1 PUSH1 0x01 SSTORE
+        0x60, 0x00, 0x52, // PUSH1 0x00 MSTORE
+        0x60, 0x20, 0x60, 0x00, 0xf3, // PUSH1 0x20 PUSH1 0x00 RETURN
+        0x00,
+    ];
+
+    /// Code that asks the EIP-2935 contract for the hash of block `calldata[0..32]`, stores it in
+    /// slot 1 and returns it.
+    fn store_history_code() -> Bytes {
+        let mut code = vec![
+            0x60, 0x20, 0x60, 0x00, 0x60, 0x00, 0x37, // CALLDATACOPY(0, 0, 32)
+            0x60, 0x20, 0x60, 0x00, 0x60, 0x20, 0x60, 0x00, // out (0, 32), in (0, 32)
+            0x73, // PUSH20
+        ];
+        code.extend_from_slice(HISTORY_STORAGE_ADDRESS.address.as_bytes());
+        code.extend_from_slice(&[
+            0x5a, 0xfa, 0x50, // GAS STATICCALL POP
+            0x60, 0x00, 0x51, 0x60, 0x01, 0x55, // SSTORE(1, MLOAD(0))
+            0x60, 0x20, 0x60, 0x00, 0xf3, // RETURN(0, 32)
+        ]);
+        code.into()
+    }
+
+    const HASH_READER: u64 = 0x5a00;
+
+    fn block_word(number: u64) -> Bytes {
+        Bytes::copy_from_slice(H256::from_low_u64_be(number).as_bytes())
+    }
+
+    /// An L1 genesis with `code` at [`HASH_READER`].
+    fn genesis_with_reader(amsterdam: bool, code: Bytes) -> Genesis {
+        let mut genesis = l1_genesis(amsterdam);
+        genesis
+            .alloc
+            .insert(address(HASH_READER), contract(code, &[]));
+        genesis
+    }
+
+    /// A block that looks for the hash of a simulated block before it, through `BLOCKHASH` or
+    /// the EIP-2935 contract, SHALL get exactly the hash that block is returned with, and store
+    /// it, however the blocks are run: on a branch the first one to look is run again after the
+    /// roots of the blocks before it, and none runs ahead after it. One that only looks for the
+    /// hash of a real block SHALL not be run again when it uses `BLOCKHASH`.
+    #[tokio::test]
+    async fn a_block_that_looks_for_a_simulated_hash_gets_the_real_one() {
+        for (name, code) in [
+            ("BLOCKHASH", Bytes::from_static(&STORE_BLOCK_HASH)),
+            ("EIP-2935", store_history_code()),
+        ] {
+            for validation in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let (memory, inline, store, base) =
+                    stores(genesis_with_reader(false, code.clone()), dir.path()).await;
+                let head = store.inline_merkle_v2_head_block();
+                let write = |n: u64| store_call(STORE_CONTRACT, n, n, validation);
+                let read = |n: u64| plain_call(HASH_READER, 0, block_word(n), validation);
+                let blocks = vec![
+                    spec(vec![write(1)]),
+                    spec(vec![write(2), read(1), write(3)]),
+                    spec(vec![write(4)]),
+                    spec(vec![read(3), read(2), read(1)]),
+                    spec(vec![write(5)]),
+                ];
+                let (answer, stats) =
+                    simulate_every_way(&memory, &inline, &request(&base, blocks, validation));
+                let blocks = answer.unwrap();
+                let hash = |number: usize| blocks[number - 1].block_hash;
+                assert_eq!(blocks[1].calls[1].return_data.as_ref(), hash(1).as_bytes());
+                for (call, number) in blocks[3].calls.iter().zip([3, 2, 1]) {
+                    assert_eq!(call.return_data.as_ref(), hash(number).as_bytes(), "{name}");
+                }
+                assert_eq!(
+                    stats,
+                    RunStats {
+                        evms: 2,
+                        blocks_ahead: 0,
+                        reruns: 1
+                    },
+                    "{name}"
+                );
+
+                // The hash of the base block is known all along.
+                let blocks = vec![
+                    spec(vec![write(1)]),
+                    spec(vec![read(base.number)]),
+                    spec(vec![write(2)]),
+                ];
+                let (answer, stats) =
+                    simulate_every_way(&memory, &inline, &request(&base, blocks, validation));
+                let blocks = answer.unwrap();
+                assert_eq!(
+                    blocks[1].calls[0].return_data.as_ref(),
+                    base.hash().as_bytes()
+                );
+                assert_eq!(stats.reruns, usize::from(name != "BLOCKHASH"));
+                assert_untouched(&store, head, &base);
+            }
+        }
+    }
+
+    /// The EIP-2935 slot of a block's parent SHALL hold its hash after the simulation of blocks
+    /// run ahead, for later calls to read: a call in the last of many blocks, all but it
+    /// looking for nothing, SHALL find the hash of each of them there.
+    #[tokio::test]
+    async fn hashes_of_blocks_run_ahead_reach_the_history_contract() {
+        let dir = tempfile::tempdir().unwrap();
+        let (memory, inline, _, base) =
+            stores(genesis_with_reader(false, store_history_code()), dir.path()).await;
+        let mut blocks: Vec<_> = (1..8)
+            .map(|n| spec(vec![store_call(STORE_CONTRACT, n, n, false)]))
+            .collect();
+        blocks.push(spec(
+            (0..8)
+                .map(|n| plain_call(HASH_READER, 0, block_word(n), false))
+                .collect(),
+        ));
+        blocks.push(spec(vec![store_call(STORE_CONTRACT, 9, 9, false)]));
+        let (answer, stats) = simulate_every_way(&memory, &inline, &request(&base, blocks, false));
+        let blocks = answer.unwrap();
+        for (number, call) in blocks[7].calls.iter().enumerate() {
+            let expected = match number {
+                0 => base.hash(),
+                _ => blocks[number - 1].block_hash,
+            };
+            assert_eq!(call.return_data.as_ref(), expected.as_bytes(), "{number}");
+        }
+        assert_eq!(
+            stats,
+            RunStats {
+                evms: 2,
+                blocks_ahead: 6,
+                reruns: 1
+            }
+        );
+    }
+
+    /// A call from the system address to the EIP-2935 contract stores its input where the block's
+    /// system call stored the parent's hash. In a block run ahead that hash is not there yet, so
+    /// the block SHALL be run again, and later reads SHALL find the input in place of the hash.
+    #[tokio::test]
+    async fn a_history_write_from_the_system_address_is_made_over_the_parent_hash() {
+        let dir = tempfile::tempdir().unwrap();
+        let (memory, inline, store, base) =
+            stores(genesis_with_reader(false, store_history_code()), dir.path()).await;
+        let head = store.inline_merkle_v2_head_block();
+        let written = H256::repeat_byte(0x5a);
+        let write = |n: u64| spec(vec![store_call(STORE_CONTRACT, n, n, false)]);
+        let blocks = vec![
+            write(1),
+            write(2),
+            write(3),
+            spec(vec![GenericTransaction {
+                from: SYSTEM_ADDRESS,
+                to: TxKind::Call(HISTORY_STORAGE_ADDRESS.address),
+                ..plain_call(0, 0, Bytes::copy_from_slice(written.as_bytes()), false)
+            }]),
+            write(4),
+            spec(
+                (1..6)
+                    .map(|n| plain_call(HASH_READER, 0, block_word(n), false))
+                    .collect(),
+            ),
+        ];
+        let (answer, stats) = simulate_every_way(&memory, &inline, &request(&base, blocks, false));
+        let blocks = answer.unwrap();
+        assert!(blocks[3].calls[0].success);
+        for (index, call) in blocks[5].calls.iter().enumerate() {
+            // The fourth block's parent is the third one.
+            let expected = if index == 2 {
+                written
+            } else {
+                blocks[index].block_hash
+            };
+            assert_eq!(call.return_data.as_ref(), expected.as_bytes(), "{index}");
+        }
+        assert_eq!(
+            stats,
+            RunStats {
+                evms: 2,
+                blocks_ahead: 2,
+                reruns: 1
+            }
+        );
+        assert_untouched(&store, head, &base);
+    }
+
+    /// Eight mutating blocks that look for no hash SHALL all run on one EVM, every one but the
+    /// first ahead of its parent's hash where the fork lets it, with the answer block by block.
+    #[tokio::test]
+    async fn blocks_that_look_for_no_hash_run_ahead_on_one_evm() {
+        for amsterdam in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (memory, inline, store, base) = stores(l1_genesis(amsterdam), dir.path()).await;
+            let head = store.inline_merkle_v2_head_block();
+            for validation in [false, true] {
+                let blocks: Vec<_> = (0..8)
+                    .map(|n| {
+                        with_overrides(
+                            spec(vec![
+                                store_call(STORE_CONTRACT, n, n + 1, validation),
+                                store_call(STORE_CONTRACT, 100, n + 1, validation),
+                                plain_call(FRESH_ACCOUNT, n, Bytes::new(), validation),
+                            ]),
+                            [(
+                                STORE_CONTRACT,
+                                storage_override(StorageMode::Diff(slots(&[(50 + n, 1)]))),
+                            )],
+                        )
+                    })
+                    .collect();
+                let (answer, stats) =
+                    simulate_every_way(&memory, &inline, &request(&base, blocks, validation));
+                assert_eq!(answer.unwrap().len(), 8);
+                assert_eq!(
+                    stats,
+                    RunStats {
+                        evms: 1,
+                        // An Amsterdam block's access list holds its parent's hash.
+                        blocks_ahead: if amsterdam { 0 } else { 7 },
+                        reruns: 0
+                    }
+                );
+            }
+            assert_untouched(&store, head, &base);
+        }
+    }
+
+    /// Runs `blocks` every way, expecting them to succeed, and returns the answer.
+    async fn answer_every_way(
+        genesis: Genesis,
+        blocks: impl FnOnce(&BlockHeader) -> Vec<SimulationBlockSpec>,
+    ) -> (Vec<SimulatedBlock>, RunStats) {
+        let dir = tempfile::tempdir().unwrap();
+        let (memory, inline, _, base) = stores(genesis, dir.path()).await;
+        let request = request(&base, blocks(&base), false);
+        let (answer, stats) = simulate_every_way(&memory, &inline, &request);
+        (answer.unwrap(), stats)
+    }
+
+    /// An account destroyed in one block SHALL be gone in the next: without code, storage,
+    /// balance or existence, not as it was in the base state; and one re-created there SHALL
+    /// have none of its old storage, through later blocks too.
+    #[tokio::test]
+    async fn a_destroyed_account_stays_destroyed_in_the_next_block() {
+        const INSPECTOR: u64 = 0x5b00;
+        // Returns EXTCODEHASH, EXTCODESIZE and BALANCE of calldata[0..32].
+        let inspect = Bytes::from_static(&[
+            0x60, 0x00, 0x35, 0x3f, 0x60, 0x00, 0x52, // MSTORE(0, EXTCODEHASH(a))
+            0x60, 0x00, 0x35, 0x3b, 0x60, 0x20, 0x52, // MSTORE(32, EXTCODESIZE(a))
+            0x60, 0x00, 0x35, 0x31, 0x60, 0x40, 0x52, // MSTORE(64, BALANCE(a))
+            0x60, 0x60, 0x60, 0x00, 0xf3, // RETURN(0, 96)
+        ]);
+        let inspected = || plain_call(INSPECTOR, 0, block_word(DESTRUCTIBLE_CONTRACT), false);
+        let destroy = || plain_call(DESTRUCTIBLE_CONTRACT, 0, Bytes::new(), false);
+        let mut genesis = pre_cancun_genesis();
+        genesis
+            .alloc
+            .insert(address(INSPECTOR), contract(inspect, &[]));
+        genesis
+            .alloc
+            .get_mut(&address(DESTRUCTIBLE_CONTRACT))
+            .unwrap()
+            .balance = word(1_000);
+        let (hash, code) = synthetic_code(destructible_code());
+        let recreated = StateOverride {
+            code: Some((hash, code)),
+            ..Default::default()
+        };
+        let (blocks, stats) = answer_every_way(genesis, |_| {
+            vec![
+                spec(vec![inspected(), destroy()]),
+                spec(vec![inspected()]),
+                // It has no code now, so this sends it nothing and changes nothing.
+                spec(vec![destroy(), inspected()]),
+                with_overrides(
+                    spec(vec![
+                        inspected(),
+                        store_call(DESTRUCTIBLE_CONTRACT, 3, 3, false),
+                    ]),
+                    [(DESTRUCTIBLE_CONTRACT, recreated)],
+                ),
+                spec(vec![store_call(DESTRUCTIBLE_CONTRACT, 1, 0, false)]),
+                spec(vec![destroy(), inspected()]),
+                spec(vec![inspected()]),
+            ]
+        })
+        .await;
+        let seen = |block: usize, call: usize| {
+            let data = &blocks[block].calls[call].return_data;
+            [0, 32, 64].map(|at| U256::from_big_endian(&data[at..at + 32]))
+        };
+        let code_hash = U256::from_big_endian(hash.as_bytes());
+        let length = U256::from(destructible_code().len());
+        let gone = [U256::zero(); 3];
+        assert_eq!(seen(0, 0), [code_hash, length, word(1_000)]);
+        assert_eq!(seen(1, 0), gone);
+        assert_eq!(seen(2, 1), gone);
+        assert_eq!(seen(3, 0), [code_hash, length, U256::zero()]);
+        assert_eq!(seen(6, 0), gone);
+        assert_eq!((stats.evms, stats.reruns), (1, 0));
+        // Destroyed again, the account leaves the state it left the first time but for the
+        // sender's nonce and balance; the storage written in between is gone.
+        assert_ne!(
+            blocks[3].block.header.state_root,
+            blocks[5].block.header.state_root
+        );
+    }
+
+    /// An authorization delegating to `contract` and the account that signed it. Any valid
+    /// signature is that of some account, so this takes the first there is.
+    fn delegation_to(contract: Address) -> (AuthorizationTuple, Address) {
+        (1u64..)
+            .find_map(|r| {
+                let authorization = AuthorizationTuple {
+                    chain_id: U256::zero(),
+                    address: contract,
+                    nonce: 0,
+                    y_parity: U256::zero(),
+                    r_signature: word(r),
+                    s_signature: word(1),
+                };
+                let signer =
+                    ethrex_levm::utils::eip7702_recover_address(&authorization, &NativeCrypto);
+                Some((authorization, signer.unwrap()?))
+            })
+            .unwrap()
+    }
+
+    /// Delegating an account that exists refunds gas (EIP-7702), so whether one does in a block
+    /// shows in the gas of a call that delegates it. An account the block before created, or
+    /// an override emptied, after it was already read there, SHALL exist or not as it does to
+    /// a new EVM.
+    #[tokio::test]
+    async fn accounts_exist_in_the_next_block_as_the_state_has_them() {
+        let (authorization, authority) = delegation_to(address(STORE_CONTRACT));
+        let delegate = || GenericTransaction {
+            authorization_list: Some(vec![(&authorization).into()]),
+            ..plain_call(FRESH_ACCOUNT, 0, Bytes::new(), false)
+        };
+        let send = |value| GenericTransaction {
+            to: TxKind::Call(authority),
+            ..plain_call(0, value, Bytes::new(), false)
+        };
+        let with_balance = |balance| StateOverride {
+            balance: Some(word(balance)),
+            ..Default::default()
+        };
+        let mut gas = Vec::new();
+        for (balance, blocks) in [
+            // Absent, read or not.
+            (0, vec![spec(vec![]), spec(vec![delegate()])]),
+            (0, vec![spec(vec![send(0)]), spec(vec![delegate()])]),
+            // Emptied by an override, after a block that read it.
+            (
+                5,
+                vec![
+                    spec(vec![send(0)]),
+                    with_overrides_at(spec(vec![delegate()]), [(authority, with_balance(0))]),
+                ],
+            ),
+            // There all along, and created in the block before after being read as absent.
+            (5, vec![spec(vec![]), spec(vec![delegate()])]),
+            (
+                0,
+                vec![spec(vec![send(0), send(1)]), spec(vec![delegate()])],
+            ),
+        ] {
+            let mut genesis = l1_genesis(false);
+            if balance > 0 {
+                genesis.alloc.insert(
+                    authority,
+                    GenesisAccount {
+                        balance: word(balance),
+                        ..funded()
+                    },
+                );
+            }
+            let (answer, _) = answer_every_way(genesis, |_| blocks).await;
+            assert!(answer[1].calls[0].success);
+            gas.push(answer[1].calls[0].gas_used);
+        }
+        assert_eq!((gas[1], gas[2], gas[4]), (gas[0], gas[0], gas[3]));
+        assert!(gas[3] < gas[0], "{gas:?}");
+    }
+
+    /// Whatever keeps a block from running ahead SHALL only make the ones before it get their
+    /// roots first: overrides of the EIP-2935 contract, of its code or its storage, a
+    /// precompile moved to it, an override that may empty an account's storage, and a block
+    /// that zeroes the last slots known of one.
+    #[tokio::test]
+    async fn blocks_that_cannot_run_ahead_wait_for_the_ones_before() {
+        let history = HISTORY_STORAGE_ADDRESS.address;
+        let write = |n: u64| spec(vec![store_call(STORE_CONTRACT, n, n, false)]);
+        let at_history = |override_| with_overrides_at(write(9), [(history, override_)]);
+        let moved = StateOverride {
+            move_precompile_to: Some(history),
+            ..Default::default()
+        };
+        let cases = [
+            // The code stays for the blocks after, which cannot run ahead either.
+            (at_history(code_override(&STORE_AND_LOG)), 2),
+            (
+                at_history(storage_override(StorageMode::Diff(slots(&[(1, 7)])))),
+                4,
+            ),
+            (
+                at_history(storage_override(StorageMode::Replace(slots(&[])))),
+                4,
+            ),
+            (
+                at_history(StateOverride {
+                    balance: Some(word(3)),
+                    ..Default::default()
+                }),
+                4,
+            ),
+            (with_overrides(write(9), [(2, moved)]), 4),
+            (
+                with_overrides(
+                    write(9),
+                    [(
+                        STORE_CONTRACT,
+                        storage_override(StorageMode::Diff(slots(&[(1, 0)]))),
+                    )],
+                ),
+                4,
+            ),
+            (write(9), 5),
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        let (memory, inline, _, base) = stores(l1_genesis(false), dir.path()).await;
+        for (index, (block, ahead)) in cases.into_iter().enumerate() {
+            let blocks = vec![write(3), write(4), write(5), block, write(6), write(7)];
+            let (answer, stats) =
+                simulate_every_way(&memory, &inline, &request(&base, blocks, false));
+            assert_eq!(answer.unwrap().len(), 6);
+            assert_eq!(
+                stats,
+                RunStats {
+                    evms: 1,
+                    blocks_ahead: ahead,
+                    reruns: 0
+                },
+                "case {index}"
+            );
+        }
+
+        // Slots 1 and 2 are all the contract holds: after the second block only its trie tells
+        // that it has none left.
+        let zero = |n: u64| spec(vec![store_call(STORE_CONTRACT, n, 0, false)]);
+        let blocks = vec![zero(1), zero(2), write(3), write(4)];
+        let (_, stats) = simulate_every_way(&memory, &inline, &request(&base, blocks, false));
+        assert_eq!((stats.blocks_ahead, stats.reruns), (1, 0));
+    }
+
+    /// A system contract overridden after the first block SHALL do from then on what the
+    /// override makes it do, although the one EVM that runs every block has the canonical one
+    /// cached from the system calls before: other code runs at each system call, and a request
+    /// queue that is no longer idle hands over its requests.
+    #[tokio::test]
+    async fn system_contracts_overridden_in_a_later_block_are_interpreted_on_the_kept_evm() {
+        // Adds one to slot 0xffff, which no canonical contract uses, and returns it.
+        const COUNTER: [u8; 18] = [
+            0x61, 0xff, 0xff, 0x54, // PUSH2 0xffff SLOAD
+            0x60, 0x01, 0x01, 0x80, // PUSH1 0x01 ADD DUP1
+            0x61, 0xff, 0xff, 0x55, // PUSH2 0xffff SSTORE
+            0x5f, 0x52, // PUSH0 MSTORE
+            0x60, 0x20, 0x5f, 0xf3, // PUSH1 0x20 PUSH0 RETURN
+        ];
+        let withdrawal = WITHDRAWAL_REQUEST_PREDEPLOY_ADDRESS.address;
+        let consolidation = CONSOLIDATION_REQUEST_PREDEPLOY_ADDRESS.address;
+        let dir = tempfile::tempdir().unwrap();
+        let (memory, inline, store, base) = stores(l1_genesis(false), dir.path()).await;
+        let head = store.inline_merkle_v2_head_block();
+        let write = |n: u64| spec(vec![store_call(STORE_CONTRACT, n, n, false)]);
+        let run = |contract, override_, blocks: [SimulationBlockSpec; 2], blocks_ahead| {
+            let [overridden, last] = blocks;
+            let blocks = vec![
+                write(1),
+                with_overrides_at(overridden, [(contract, override_)]),
+                last,
+            ];
+            let (answer, stats) =
+                simulate_every_way(&memory, &inline, &request(&base, blocks, false));
+            assert_eq!(
+                stats,
+                RunStats {
+                    evms: 1,
+                    blocks_ahead,
+                    reruns: 0
+                },
+                "{contract}"
+            );
+            answer.unwrap()
+        };
+
+        // The system call counts once a block, before its call or after it.
+        for (contract, counts, blocks_ahead) in [
+            (BEACON_ROOTS_ADDRESS.address, [2, 4], 2),
+            (HISTORY_STORAGE_ADDRESS.address, [2, 4], 0),
+            (withdrawal, [1, 3], 2),
+            (consolidation, [1, 3], 2),
+        ] {
+            let count = || {
+                spec(vec![GenericTransaction {
+                    to: TxKind::Call(contract),
+                    ..plain_call(0, 0, Bytes::new(), false)
+                }])
+            };
+            let blocks = run(
+                contract,
+                code_override(&COUNTER),
+                [count(), count()],
+                blocks_ahead,
+            );
+            let counted =
+                [1, 2].map(|block| U256::from_big_endian(&blocks[block].calls[0].return_data));
+            assert_eq!(counted, counts.map(word), "{contract}");
+        }
+
+        // One request queued: a count and a tail of one, and what it holds from slot 4 on.
+        let queue = slots(&[(1, 1), (3, 1), (4, 4), (5, 5), (6, 6), (7, 7)]);
+        for contract in [withdrawal, consolidation] {
+            for storage_mode in [
+                StorageMode::Diff(queue.clone()),
+                StorageMode::Replace(queue.clone()),
+            ] {
+                let blocks = run(
+                    contract,
+                    storage_override(storage_mode),
+                    [write(2), write(3)],
+                    2,
+                );
+                let requested = blocks
+                    .iter()
+                    .map(|block| block.block.header.requests_hash != Some(*DEFAULT_REQUESTS_HASH));
+                assert_eq!(
+                    requested.collect::<Vec<_>>(),
+                    [false, true, false],
+                    "{contract}"
+                );
+            }
+        }
+        assert_untouched(&store, head, &base);
+    }
+
+    /// A request SHALL fail with the error it fails with block by block: a call refused in a
+    /// block run ahead, also one refused only because of a hash the block looked for, does not
+    /// hide or take the place of anything.
+    #[tokio::test]
+    async fn errors_are_those_of_running_block_by_block() {
+        // Sends its whole balance to the sender only if BLOCKHASH(1) is zero.
+        let drain_on_zero = Bytes::from_static(&[
+            0x60, 0x01, 0x40, 0x60, 0x16, 0x57, // JUMPI(0x16, BLOCKHASH(1))
+            0x60, 0x00, 0x60, 0x00, 0x60, 0x00, 0x60, 0x00, // out and in
+            0x47, 0x33, 0x5a, 0xf1, 0x50, 0x00, 0x00, 0x00, // CALL(GAS, CALLER, SELFBALANCE)
+            0x5b, 0x00, // JUMPDEST STOP
+        ]);
+        let mut genesis = genesis_with_reader(false, drain_on_zero);
+        genesis
+            .alloc
+            .get_mut(&address(HASH_READER))
+            .unwrap()
+            .balance = word(500);
+        let dir = tempfile::tempdir().unwrap();
+        let (memory, inline, _, base) = stores(genesis, dir.path()).await;
+        let write = |n: u64| spec(vec![store_call(STORE_CONTRACT, n, n, false)]);
+        let look = || plain_call(HASH_READER, 0, Bytes::new(), false);
+        let pays = |from: Address, value: u64| GenericTransaction {
+            from,
+            ..plain_call(FRESH_ACCOUNT, value, Bytes::new(), false)
+        };
+        let refused = |blocks| {
+            simulate_every_way(&memory, &inline, &request(&base, blocks, false))
+                .0
+                .unwrap_err()
+        };
+        let broke = address(0x77);
+        let error = refused(vec![write(1), write(2), spec(vec![pays(broke, 1)])]);
+        assert!(error.contains("InsufficientAccountFunds"), "{error}");
+
+        // The reader keeps its balance when it sees the real hash, so its call after that is
+        // paid for; on the wrong one it would be refused, and the request with it.
+        let blocks = vec![
+            write(1),
+            spec(vec![look(), pays(address(HASH_READER), 500)]),
+        ];
+        let (answer, stats) = simulate_every_way(&memory, &inline, &request(&base, blocks, false));
+        assert_eq!(answer.unwrap()[1].calls.len(), 2);
+        assert_eq!(stats.reruns, 1);
+    }
+
+    /// A withdrawal that takes a balance past 256 bits SHALL fail the request, and one that
+    /// takes it to the largest one SHALL leave exactly that, in the first block or a later one.
+    #[tokio::test]
+    async fn a_withdrawal_past_the_largest_balance_fails_the_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let (memory, inline, store, base) = stores(l1_genesis(false), dir.path()).await;
+        let head = store.inline_merkle_v2_head_block();
+        let gwei = word(1_000_000_000);
+        for writes in [0, 2] {
+            let run = |balance: U256, withdrawals: Vec<Withdrawal>| {
+                let mut blocks: Vec<_> = (0..writes)
+                    .map(|n| spec(vec![store_call(STORE_CONTRACT, n, 9, false)]))
+                    .collect();
+                let mut last = with_overrides(
+                    spec(vec![]),
+                    [(
+                        FRESH_ACCOUNT,
+                        StateOverride {
+                            balance: Some(balance),
+                            ..Default::default()
+                        },
+                    )],
+                );
+                last.overrides.withdrawals = withdrawals;
+                blocks.push(last);
+                simulate_every_way(&memory, &inline, &request(&base, blocks, false)).0
+            };
+            let one_gwei = vec![Withdrawal {
+                index: 0,
+                validator_index: 1,
+                address: address(FRESH_ACCOUNT),
+                amount: 1,
+            }];
+            for balance in [U256::MAX, U256::MAX - gwei + 1] {
+                let error = run(balance, one_gwei.clone()).unwrap_err();
+                assert!(error.contains("Withdrawal balance overflow"), "{error}");
+            }
+            let [credited, given] = [run(U256::MAX - gwei, one_gwei), run(U256::MAX, Vec::new())]
+                .map(|answer| answer.unwrap().pop().unwrap().block.header.state_root);
+            assert_eq!(credited, given);
+        }
+        assert_untouched(&store, head, &base);
+    }
+
+    /// Blocks that do not fit the branch's budget SHALL fail the request also when a later
+    /// block, run before their roots were computed, is refused for something else.
+    #[tokio::test]
+    async fn a_budget_overrun_comes_before_the_errors_of_later_blocks() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_, inline, store, base) = stores(l1_genesis(false), dir.path()).await;
+        let head = store.inline_merkle_v2_head_block();
+        let mut blocks: Vec<_> = (1..6)
+            .map(|n| spec(vec![store_call(STORE_CONTRACT, n, n, false)]))
+            .collect();
+        blocks.push(spec(vec![GenericTransaction {
+            from: address(0x77),
+            ..plain_call(FRESH_ACCOUNT, 1, Bytes::new(), false)
+        }]));
+        let request = request(&base, blocks, false);
+        let (mut over_budget, mut refused) = (0, 0);
+        for budget in (1..=24).map(|step| step * 2 * 1024) {
+            let run = |strategy| {
+                let answer = inline.simulate_v1_with(request.clone(), strategy, budget);
+                answer.unwrap_err()
+            };
+            let error = run(Strategy::BLOCK_BY_BLOCK);
+            assert_eq!(
+                format!("{error:?}"),
+                format!("{:?}", run(Strategy::FASTEST)),
+                "budget {budget}"
+            );
+            match error {
+                SimulationError::ClientLimit(_) => over_budget += 1,
+                SimulationError::InvalidTx(_) => refused += 1,
+                other => panic!("{other:?}"),
+            }
+        }
+        assert!(over_budget >= 5 && refused >= 5, "{over_budget} {refused}");
+        assert_untouched(&store, head, &base);
+    }
+
+    /// A slot of the EIP-2935 contract read before it held a hash SHALL not be taken for it
+    /// later: here other code, given to the contract by an override and taken back, reads the
+    /// slot of a block to come.
+    #[tokio::test]
+    async fn a_history_slot_read_early_is_read_again_once_it_holds_a_hash() {
+        let history = HISTORY_STORAGE_ADDRESS.address;
+        let genesis = genesis_with_reader(false, store_history_code());
+        let canonical = genesis.alloc[&history].code.clone();
+        // Returns SLOAD(calldata[0..32]).
+        let slot_reader = &[
+            0x60, 0x00, 0x35, 0x54, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3,
+        ];
+        let restored = StateOverride {
+            code: Some(synthetic_code(canonical)),
+            ..Default::default()
+        };
+        let write = |n: u64| spec(vec![store_call(STORE_CONTRACT, n, n, false)]);
+        let (blocks, stats) = answer_every_way(genesis, |_| {
+            vec![
+                with_overrides_at(
+                    spec(vec![GenericTransaction {
+                        to: TxKind::Call(history),
+                        ..plain_call(0, 0, block_word(3), false)
+                    }]),
+                    [(history, code_override(slot_reader))],
+                ),
+                with_overrides_at(write(2), [(history, restored)]),
+                write(3),
+                write(4),
+                spec(vec![plain_call(HASH_READER, 0, block_word(3), false)]),
+            ]
+        })
+        .await;
+        assert_eq!(blocks[0].calls[0].return_data.as_ref(), [0; 32]);
+        assert_eq!(
+            blocks[4].calls[0].return_data.as_ref(),
+            blocks[2].block_hash.as_bytes()
+        );
+        assert_eq!((stats.blocks_ahead, stats.reruns), (2, 1));
+    }
+
+    /// A block run again SHALL still be on top of its own overrides: the roots of the blocks
+    /// before it, computed after they were applied, do not bring back the storage they took.
+    #[tokio::test]
+    async fn a_block_run_again_keeps_what_its_overrides_did() {
+        let create = Creation::Create2 { salt: 9 };
+        let mut genesis = genesis_with_reader(false, Bytes::from_static(&STORE_BLOCK_HASH));
+        genesis.alloc.insert(
+            address(FACTORY),
+            contract(Bytes::from_static(&CREATE2_FACTORY), &[]),
+        );
+        let give_storage = storage_override(StorageMode::Diff(slots(&[(1, 1)])));
+        let take_storage = storage_override(StorageMode::Replace(slots(&[])));
+        let write = |n: u64| store_call(STORE_CONTRACT, n, n, false);
+        let look = || plain_call(HASH_READER, 0, block_word(1), false);
+        for (last, created) in [(Some(take_storage), true), (None, false)] {
+            let (blocks, stats) = answer_every_way(genesis.clone(), |_| {
+                vec![
+                    spec(vec![write(1)]),
+                    with_overrides_at(
+                        spec(vec![write(2)]),
+                        [(create.target(), give_storage.clone())],
+                    ),
+                    with_overrides_at(
+                        spec(vec![look(), create.call()]),
+                        last.map(|override_| (create.target(), override_)),
+                    ),
+                ]
+            })
+            .await;
+            assert_eq!(create.created(&blocks[2].calls[1]), created);
+            assert_eq!((stats.blocks_ahead, stats.reruns), (1, 1));
+        }
+    }
+
+    /// A linear congruential generator, enough to vary requests and the same on every run.
+    struct Dice(u64);
+
+    impl Dice {
+        fn roll(&mut self, sides: u64) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (self.0 >> 33) % sides
+        }
+    }
+
+    /// Requests of random blocks SHALL be answered the same every way, on both storages: their
+    /// calls write and clear slots, move value, create at addresses that may hold storage,
+    /// destroy and re-create contracts, delegate accounts and take it back, look for hashes
+    /// both ways, log, revert and run out of gas, under overrides of every kind and with
+    /// withdrawals, on the same few accounts and the EIP-2935 contract.
+    #[tokio::test]
+    async fn random_requests_are_answered_the_same_every_way() {
+        let mut ahead = 0;
+        let mut reruns = 0;
+        for (genesis_index, mut genesis) in
+            [pre_cancun_genesis(), l1_genesis(false), l1_genesis(true)]
+                .into_iter()
+                .enumerate()
+        {
+            let creations = [
+                Creation::Create2 { salt: 1 },
+                Creation::Create2 { salt: 2 },
+                Creation::Create { creator: 0xc0de },
+            ];
+            for (at, code, storage) in [
+                (
+                    DESTRUCTIBLE_CONTRACT,
+                    destructible_code(),
+                    &[(1, 1), (2, 2)][..],
+                ),
+                (FACTORY, Bytes::from_static(&CREATE2_FACTORY), &[]),
+                (HASH_READER, Bytes::from_static(&STORE_BLOCK_HASH), &[]),
+                (HASH_READER + 1, store_history_code(), &[]),
+                (LOGGING_CONTRACT, Bytes::from_static(&LOG_VALUE), &[]),
+                (REVERTING_CONTRACT, Bytes::from_static(&LOG_AND_REVERT), &[]),
+            ] {
+                genesis.alloc.insert(address(at), contract(code, storage));
+            }
+            genesis.alloc.insert(
+                creations[0].target(),
+                GenesisAccount {
+                    nonce: 0,
+                    ..contract(Bytes::new(), &[(1, 1)])
+                },
+            );
+            // Before Prague a call cannot delegate anything.
+            let delegations = [address(STORE_CONTRACT), Address::zero()].map(delegation_to);
+            let delegates = genesis.config.prague_time.is_some();
+            let accounts: Vec<Address> = [STORE_CONTRACT, DESTRUCTIBLE_CONTRACT, FRESH_ACCOUNT]
+                .map(address)
+                .into_iter()
+                .chain(creations.map(Creation::target))
+                .chain(delegations.iter().map(|(_, signer)| *signer))
+                .collect();
+            let dir = tempfile::tempdir().unwrap();
+            let (memory, inline, store, base) = stores(genesis, dir.path()).await;
+            let head = store.inline_merkle_v2_head_block();
+            for seed in 0..60u64 {
+                let mut dice =
+                    Dice((seed * 3 + genesis_index as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+                let looks_for_hashes = seed % 3 == 0;
+                // Most of a request is about one account, for what one block does to it to meet
+                // what another does.
+                let focus = accounts[dice.roll(accounts.len() as u64) as usize];
+                let pick = |dice: &mut Dice| match dice.roll(4) {
+                    0 => accounts[dice.roll(accounts.len() as u64) as usize],
+                    _ => focus,
+                };
+                let create = |dice: &mut Dice| {
+                    let wanted = pick(dice);
+                    let mut creations = creations.iter();
+                    let creation = creations.find(|creation| creation.target() == wanted);
+                    creation.unwrap_or(&Creation::Create2 { salt: 1 }).call()
+                };
+                let blocks: Vec<_> = (0..2 + dice.roll(6))
+                    .map(|number| {
+                        let calls = (0..dice.roll(5))
+                            .map(|_| {
+                                let at = pick(&mut dice);
+                                let to_low = |at, value, input| plain_call(at, value, input, false);
+                                let kind = dice.roll(12);
+                                if looks_for_hashes && kind >= 9 {
+                                    let block = block_word(dice.roll(number + 2));
+                                    return to_low(HASH_READER + dice.roll(2), 0, block);
+                                }
+                                if delegates && dice.roll(8) == 0 {
+                                    let (delegation, _) = &delegations[dice.roll(2) as usize];
+                                    return GenericTransaction {
+                                        authorization_list: Some(vec![delegation.into()]),
+                                        ..to_low(FRESH_ACCOUNT, dice.roll(2), Bytes::new())
+                                    };
+                                }
+                                match kind {
+                                    0..=3 => {
+                                        store_call_at(at, 1 + dice.roll(3), dice.roll(2), false)
+                                    }
+                                    4 => to_low(DESTRUCTIBLE_CONTRACT, 0, Bytes::new()),
+                                    5 | 6 => create(&mut dice),
+                                    7 => to_low(LOGGING_CONTRACT, dice.roll(3), Bytes::new()),
+                                    8 => to_low(REVERTING_CONTRACT, 0, Bytes::new()),
+                                    9 => GenericTransaction {
+                                        gas: Some(22_000),
+                                        ..store_call(STORE_CONTRACT, 7, 7, false)
+                                    },
+                                    _ => GenericTransaction {
+                                        to: TxKind::Call(at),
+                                        ..to_low(0, dice.roll(2), Bytes::new())
+                                    },
+                                }
+                            })
+                            .collect();
+                        let mut overrides: BTreeMap<Address, StateOverride> = BTreeMap::new();
+                        for _ in 0..dice.roll(3) {
+                            let at = pick(&mut dice);
+                            let some_slots: Vec<(u64, u64)> = (0..dice.roll(3))
+                                .map(|_| (1 + dice.roll(3), dice.roll(2)))
+                                .collect();
+                            let override_ = match dice.roll(6) {
+                                0 => storage_override(StorageMode::Replace(slots(&some_slots))),
+                                1 | 2 => storage_override(StorageMode::Diff(slots(&some_slots))),
+                                3 => code_override(&STORE_AND_LOG),
+                                4 => code_override(&[]),
+                                _ => StateOverride {
+                                    balance: Some(word(dice.roll(2) * 1_000)),
+                                    nonce: Some(dice.roll(2)),
+                                    ..Default::default()
+                                },
+                            };
+                            overrides.insert(at, override_);
+                        }
+                        let mut block = with_overrides_at(spec(calls), overrides);
+                        if dice.roll(4) == 0 {
+                            let history = HISTORY_STORAGE_ADDRESS.address;
+                            block.overrides.withdrawals = [history, accounts[0]]
+                                .map(|address| Withdrawal {
+                                    index: number,
+                                    validator_index: 0,
+                                    address,
+                                    amount: 1 + dice.roll(2),
+                                })
+                                .into();
+                        }
+                        block
+                    })
+                    .collect();
+                let request = SimulationRequest {
+                    trace_transfers: dice.roll(2) == 0,
+                    ..request(&base, blocks, false)
+                };
+                let (_, stats) = simulate_every_way(&memory, &inline, &request);
+                ahead += stats.blocks_ahead;
+                reruns += stats.reruns;
+            }
+            assert_untouched(&store, head, &base);
+        }
+        assert!(ahead > 200 && reruns > 10, "{ahead} ahead, {reruns} reruns");
+    }
+
     /// A contract destroyed in one block and re-created by an override two blocks later SHALL
     /// come back without any of its old storage, through a block that changes nothing, with
     /// the same roots as the tries give.
@@ -2283,11 +4049,8 @@ mod inline_merkle_simulation_tests {
                 false,
             )]),
         ];
-        let expected = memory
-            .simulate_v1(request(&base, blocks.clone(), false))
-            .unwrap();
-        let simulated = inline.simulate_v1(request(&base, blocks, false)).unwrap();
-        assert_same_blocks(&expected, &simulated);
+        let request = request(&base, blocks, false);
+        let simulated = simulate_every_way(&memory, &inline, &request).0.unwrap();
         for (index, block) in simulated.iter().enumerate() {
             assert!(
                 block.calls.iter().all(|call| call.success),
@@ -2528,11 +4291,8 @@ mod inline_merkle_simulation_tests {
             Bytes::new(),
             false,
         )])];
-        let expected = memory
-            .simulate_v1(request(&base, blocks.clone(), false))
-            .unwrap();
-        let simulated = inline.simulate_v1(request(&base, blocks, false)).unwrap();
-        assert_same_blocks(&expected, &simulated);
+        let request = request(&base, blocks, false);
+        let simulated = simulate_every_way(&memory, &inline, &request).0.unwrap();
         assert!(simulated[0].calls[0].success);
         for blockchain in [&memory, &inline] {
             let (root, transitions) = canonical_root(blockchain, &base, &simulated[0]);
@@ -2575,11 +4335,8 @@ mod inline_merkle_simulation_tests {
             ]),
             spec(vec![store_call(DESTRUCTIBLE_CONTRACT, 3, 3, false)]),
         ];
-        let expected = memory
-            .simulate_v1(request(&base, blocks.clone(), false))
-            .unwrap();
-        let simulated = inline.simulate_v1(request(&base, blocks, false)).unwrap();
-        assert_same_blocks(&expected, &simulated);
+        let request = request(&base, blocks, false);
+        let simulated = simulate_every_way(&memory, &inline, &request).0.unwrap();
         for (index, block) in simulated.iter().enumerate() {
             assert!(
                 block.calls.iter().all(|call| call.success),
@@ -2622,18 +4379,16 @@ mod inline_merkle_simulation_tests {
                 },
             )],
         )];
-        let expected = memory
-            .simulate_v1(request(&base, blocks.clone(), false))
-            .unwrap();
-        let simulated = inline.simulate_v1(request(&base, blocks, false)).unwrap();
-        assert_same_blocks(&expected, &simulated);
+        let request = request(&base, blocks, false);
+        let simulated = simulate_every_way(&memory, &inline, &request).0.unwrap();
         assert_eq!(simulated[0].block.header.state_root, base.state_root);
     }
 
     /// An empty `stateDiff` SHALL write nothing: on an absent account in a block that changes
     /// nothing else, no account appears and the block keeps the base root. It is neither
-    /// materialized nor a storage write, the two conditions under which an override takes a
-    /// branch layer, so the branch takes none. An empty `state` still wipes the storage.
+    /// materialized nor one that might empty the storage, the two conditions under which an
+    /// override takes a branch layer, so the branch takes none. An empty `state` still wipes
+    /// the storage.
     #[tokio::test]
     async fn an_empty_state_diff_writes_no_state() {
         let empty_diff = StateOverride {
@@ -2642,6 +4397,7 @@ mod inline_merkle_simulation_tests {
         };
         assert!(!empty_diff.has_state_write());
         assert!(!empty_diff.writes_storage());
+        assert!(!empty_diff.might_empty_storage());
         assert!(
             StateOverride {
                 storage_mode: StorageMode::Replace(BTreeMap::new()),
@@ -2654,11 +4410,8 @@ mod inline_merkle_simulation_tests {
         let (memory, inline, store, base) = stores(pre_cancun_genesis(), dir.path()).await;
         let head = store.inline_merkle_v2_head_block();
         let blocks = vec![with_overrides(spec(vec![]), [(FRESH_ACCOUNT, empty_diff)])];
-        let expected = memory
-            .simulate_v1(request(&base, blocks.clone(), false))
-            .unwrap();
-        let simulated = inline.simulate_v1(request(&base, blocks, false)).unwrap();
-        assert_same_blocks(&expected, &simulated);
+        let request = request(&base, blocks, false);
+        let simulated = simulate_every_way(&memory, &inline, &request).0.unwrap();
         assert_eq!(simulated[0].block.header.state_root, base.state_root);
         assert_untouched(&store, head, &base);
     }
@@ -2859,6 +4612,168 @@ mod inline_merkle_simulation_tests {
                 collides: false,
             },
             CollisionCase {
+                name: "a replacing override empties the storage a block before",
+                base_storage: &[(1, 1)],
+                blocks: |target, create| {
+                    vec![
+                        with_overrides_at(
+                            spec(vec![]),
+                            [(target, storage_override(StorageMode::Replace(slots(&[]))))],
+                        ),
+                        spec(vec![create]),
+                    ]
+                },
+                collides: false,
+            },
+            CollisionCase {
+                name: "a replacing override empties storage an override gave a block before",
+                base_storage: &[],
+                blocks: |target, create| {
+                    vec![
+                        with_overrides_at(
+                            spec(vec![]),
+                            [(
+                                target,
+                                storage_override(StorageMode::Diff(slots(&[(1, 1)]))),
+                            )],
+                        ),
+                        with_overrides_at(
+                            spec(vec![create]),
+                            [(target, storage_override(StorageMode::Replace(slots(&[]))))],
+                        ),
+                    ]
+                },
+                collides: false,
+            },
+            CollisionCase {
+                name: "a replacing override empties storage a call gave blocks before",
+                base_storage: &[],
+                blocks: |target, create| {
+                    let mut blocks = call_writes(target, 1, 1).to_vec();
+                    blocks.push(with_overrides_at(
+                        spec(vec![create]),
+                        [(target, storage_override(StorageMode::Replace(slots(&[]))))],
+                    ));
+                    blocks
+                },
+                collides: false,
+            },
+            CollisionCase {
+                name: "a replacing override sets only zero slots",
+                base_storage: &[(1, 1)],
+                blocks: |target, create| {
+                    vec![with_overrides_at(
+                        spec(vec![create]),
+                        [(
+                            target,
+                            storage_override(StorageMode::Replace(slots(&[(1, 0), (2, 0)]))),
+                        )],
+                    )]
+                },
+                collides: false,
+            },
+            CollisionCase {
+                name: "a replacing override sets another slot",
+                base_storage: &[(1, 1)],
+                blocks: |target, create| {
+                    vec![with_overrides_at(
+                        spec(vec![create]),
+                        [(
+                            target,
+                            storage_override(StorageMode::Replace(slots(&[(2, 1)]))),
+                        )],
+                    )]
+                },
+                collides: true,
+            },
+            CollisionCase {
+                name: "a call zeroes the only slot a replacing override left",
+                base_storage: &[(2, 2)],
+                blocks: |target, create| {
+                    let mut blocks = call_writes(target, 1, 0).to_vec();
+                    for override_ in blocks[0].state_overrides.values_mut() {
+                        override_.storage_mode = StorageMode::Replace(slots(&[(1, 1)]));
+                    }
+                    blocks.push(spec(vec![create]));
+                    blocks
+                },
+                collides: false,
+            },
+            CollisionCase {
+                name: "an override zeroes the slot an override gave a block before",
+                base_storage: &[],
+                blocks: |target, create| {
+                    vec![
+                        with_overrides_at(
+                            spec(vec![]),
+                            [(
+                                target,
+                                storage_override(StorageMode::Diff(slots(&[(1, 1)]))),
+                            )],
+                        ),
+                        with_overrides_at(
+                            spec(vec![create]),
+                            [(
+                                target,
+                                storage_override(StorageMode::Diff(slots(&[(1, 0)]))),
+                            )],
+                        ),
+                    ]
+                },
+                collides: false,
+            },
+            CollisionCase {
+                name: "an override writes a slot after another override emptied the storage",
+                base_storage: &[(1, 1)],
+                blocks: |target, create| {
+                    vec![
+                        with_overrides_at(
+                            spec(vec![]),
+                            [(
+                                target,
+                                storage_override(StorageMode::Diff(slots(&[(1, 0)]))),
+                            )],
+                        ),
+                        with_overrides_at(
+                            spec(vec![create]),
+                            [(
+                                target,
+                                storage_override(StorageMode::Diff(slots(&[(2, 1)]))),
+                            )],
+                        ),
+                    ]
+                },
+                collides: true,
+            },
+            CollisionCase {
+                name: "an override adds a slot to the storage",
+                base_storage: &[(1, 1)],
+                blocks: |target, create| {
+                    vec![with_overrides_at(
+                        spec(vec![create]),
+                        [(
+                            target,
+                            storage_override(StorageMode::Diff(slots(&[(2, 1)]))),
+                        )],
+                    )]
+                },
+                collides: true,
+            },
+            CollisionCase {
+                name: "an override zeroes the last slot and writes another",
+                base_storage: &[(1, 1)],
+                blocks: |target, create| {
+                    vec![with_overrides_at(
+                        spec(vec![create]),
+                        [(
+                            target,
+                            storage_override(StorageMode::Diff(slots(&[(1, 0), (2, 1)]))),
+                        )],
+                    )]
+                },
+                collides: true,
+            },
+            CollisionCase {
                 name: "an override zeroes one of two slots",
                 base_storage: &[(1, 1), (2, 2)],
                 blocks: |target, create| {
@@ -2912,14 +4827,12 @@ mod inline_merkle_simulation_tests {
         let dir = tempfile::tempdir().unwrap();
         let (memory, inline, store, base) = stores(genesis, dir.path()).await;
         let head = store.inline_merkle_v2_head_block();
+        let mut wrong = Vec::new();
         for (index, case) in cases.iter().enumerate() {
             for creation in creations(index) {
                 let blocks = (case.blocks)(creation.target(), creation.call());
-                let expected = memory
-                    .simulate_v1(request(&base, blocks.clone(), false))
-                    .unwrap();
-                let simulated = inline.simulate_v1(request(&base, blocks, false)).unwrap();
-                assert_same_blocks(&expected, &simulated);
+                let request = request(&base, blocks, false);
+                let simulated = simulate_every_way(&memory, &inline, &request).0.unwrap();
                 let (last, earlier) = simulated.split_last().unwrap();
                 for block in earlier {
                     assert!(
@@ -2929,14 +4842,15 @@ mod inline_merkle_simulation_tests {
                         block.calls
                     );
                 }
-                assert_eq!(
-                    creation.created(last.calls.last().unwrap()),
-                    !case.collides,
-                    "{}: {creation:?}",
-                    case.name
-                );
+                if creation.created(last.calls.last().unwrap()) == case.collides {
+                    wrong.push((case.name, creation));
+                }
             }
         }
+        assert!(
+            wrong.is_empty(),
+            "created on a collision, or collided on empty storage: {wrong:#?}"
+        );
         assert_untouched(&store, head, &base);
     }
 }

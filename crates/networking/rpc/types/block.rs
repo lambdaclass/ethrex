@@ -78,14 +78,14 @@ impl Serialize for HydratedBlockJson<'_> {
 /// Most bytes a block's hash, its size and its header's fields of fixed length take written
 /// with their keys, and the keys and brackets of its transactions, uncles and withdrawals:
 /// about 1.9 KB for a header with every field of the latest fork, with room for more.
-const BLOCK_FIXED_JSON_LEN_BOUND: usize = 4 * 1024;
+pub(crate) const BLOCK_FIXED_JSON_LEN_BOUND: usize = 4 * 1024;
 
 /// Most bytes an uncle's hash takes written in a block, with the comma before it.
 const UNCLE_JSON_LEN_BOUND: usize = 69;
 
 /// Most bytes a withdrawal takes written in a block, with the comma before it: its keys,
 /// two hex quantities and an address come to some 150.
-const WITHDRAWAL_JSON_LEN_BOUND: usize = 192;
+pub(crate) const WITHDRAWAL_JSON_LEN_BOUND: usize = 192;
 
 impl HydratedBlockJson<'_> {
     /// At least the length of the block serialized, so a buffer this large holds it
@@ -266,7 +266,7 @@ impl FullBlockBody {
     }
 }
 #[cfg(test)]
-mod test {
+pub(crate) mod test {
 
     use bytes::Bytes;
     use ethrex_common::{
@@ -390,7 +390,7 @@ mod test {
 
     /// A transaction of each type, by `index`, with its sender already known: the fixture
     /// carries no signature to recover it from.
-    fn transaction_of_each_type(index: u64) -> Transaction {
+    pub(crate) fn transaction_of_each_type(index: u64) -> Transaction {
         use ethrex_common::types::{
             AuthorizationTuple, EIP2930Transaction, EIP4844Transaction, EIP7702Transaction,
             LegacyTransaction,
@@ -623,7 +623,7 @@ mod test {
 
     /// A header of each shape the forks give it: before London, London, Shanghai, Cancun,
     /// Prague, Amsterdam, and with the burned fees field.
-    fn headers_of_each_fork() -> Vec<BlockHeader> {
+    pub(crate) fn headers_of_each_fork() -> Vec<BlockHeader> {
         let before_london = BlockHeader {
             parent_hash: H256::repeat_byte(1),
             ommers_hash: H256::repeat_byte(2),

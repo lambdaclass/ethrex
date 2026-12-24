@@ -15,8 +15,8 @@ pub use backends::levm::{
     set_ethrexdb_tight_stream_default, set_persistent_worker_start_hook, warm_up_execution_runtime,
 };
 pub use backends::{
-    BlockExecutionResult, Evm, SimTxConfig, TxGasBreakdown, TxStatus, compute_burned_fees,
-    log_gas_used_mismatch,
+    BlockExecutionResult, Evm, ParentHashWrite, SimTxConfig, TxGasBreakdown, TxStatus,
+    compute_burned_fees, log_gas_used_mismatch,
 };
 pub use db::{DynVmDatabase, VmAccountStateWithRootHint, VmDatabase, VmStorageRootHint};
 pub use errors::{EvmError, SimulationTxError};

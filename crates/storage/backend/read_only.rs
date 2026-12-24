@@ -9,9 +9,10 @@ use std::{any::Any, path::Path, sync::Arc};
 use crate::api::{
     BulkAccountIter, FlatStateSlotOpener, InlineMerkleV2PreviewBranch, InlineMerkleV2Proof,
     InlineMerkleV2ProofReader, InlineMerkleV2Session, PinnedSliceResult, PrefixResult,
-    RocksDbStats, SaveHotPagesOutcome, ShardedBulkLoadSession, ShardedFlatStateSource,
-    SpeculativeBatchResult, SstFilterProbe, StagedInlineMerkleV2Pivot, StorageBackend,
-    StorageLockedView, StorageReadView, StorageWriteBatch, V2BranchGuard, V2CommitOutput,
+    PreviewChainBlock, RocksDbStats, SaveHotPagesOutcome, ShardedBulkLoadSession,
+    ShardedFlatStateSource, SpeculativeBatchResult, SstFilterProbe, StagedInlineMerkleV2Pivot,
+    StorageBackend, StorageLockedView, StorageReadView, StorageWriteBatch, V2BranchGuard,
+    V2CommitOutput, V2PreviewBlockRoots,
 };
 use crate::error::StoreError;
 
@@ -300,6 +301,26 @@ impl InlineMerkleV2PreviewBranch for ReadOnlyPreviewBranch {
         address: ethrex_common::Address,
     ) -> Result<Option<ethrex_common::H256>, StoreError> {
         self.inner.account_storage_root(address)
+    }
+
+    fn apply_block_with_storage_roots(
+        &mut self,
+        updates: &[ethrex_common::types::AccountUpdate],
+    ) -> Result<V2PreviewBlockRoots, StoreError> {
+        self.inner.apply_block_with_storage_roots(updates)
+    }
+
+    fn apply_block_chain(
+        &mut self,
+        parent_hash: ethrex_common::H256,
+        blocks: Vec<PreviewChainBlock>,
+        block_hash: &mut dyn FnMut(
+            usize,
+            ethrex_common::H256,
+        ) -> Result<ethrex_common::H256, StoreError>,
+    ) -> Result<Vec<V2PreviewBlockRoots>, StoreError> {
+        self.inner
+            .apply_block_chain(parent_hash, blocks, block_hash)
     }
 
     fn estimated_overlay_bytes(&self) -> usize {
@@ -1330,6 +1351,70 @@ mod tests {
         assert!(
             dropped.load(Ordering::SeqCst),
             "lock guard must drop once the history read view drops"
+        );
+    }
+
+    /// The wrapper's preview branch SHALL take a block's storage roots, and those of a chain,
+    /// from the inner branch's own implementation, not from the trait's defaults.
+    #[test]
+    fn preview_branch_forwards_the_block_storage_roots() {
+        use ethrex_common::{Address, H256, types::AccountUpdate};
+
+        struct StorageRootsOnly;
+        impl InlineMerkleV2PreviewBranch for StorageRootsOnly {
+            fn state_root(&self) -> H256 {
+                H256::zero()
+            }
+            fn apply_block(&mut self, _: &[AccountUpdate]) -> Result<H256, StoreError> {
+                Err(StoreError::Custom("read-back".to_string()))
+            }
+            fn apply_block_with_storage_roots(
+                &mut self,
+                updates: &[AccountUpdate],
+            ) -> Result<V2PreviewBlockRoots, StoreError> {
+                let roots = updates.iter().map(|update| (update.address, H256::zero()));
+                Ok((H256::repeat_byte(0x51), roots.collect()))
+            }
+            fn apply_block_chain(
+                &mut self,
+                parent_hash: H256,
+                blocks: Vec<PreviewChainBlock>,
+                block_hash: &mut dyn FnMut(usize, H256) -> Result<H256, StoreError>,
+            ) -> Result<Vec<V2PreviewBlockRoots>, StoreError> {
+                Ok(vec![(block_hash(blocks.len(), parent_hash)?, Vec::new())])
+            }
+            fn account_storage_root(&self, _: Address) -> Result<Option<H256>, StoreError> {
+                Err(StoreError::Custom("read-back".to_string()))
+            }
+            fn estimated_overlay_bytes(&self) -> usize {
+                0
+            }
+            fn ensure_rows_fit(&self, _: usize, _: usize) -> Result<(), StoreError> {
+                Ok(())
+            }
+        }
+
+        let mut branch = ReadOnlyPreviewBranch {
+            inner: Box::new(StorageRootsOnly),
+            _datadir_lock: None,
+        };
+        let address = Address::repeat_byte(7);
+        assert_eq!(
+            branch
+                .apply_block_with_storage_roots(&[AccountUpdate::new(address)])
+                .expect("forwarded"),
+            (H256::repeat_byte(0x51), vec![(address, H256::zero())])
+        );
+        let chain = vec![PreviewChainBlock::default()];
+        let parent_hash = H256::repeat_byte(0x52);
+        assert_eq!(
+            branch
+                .apply_block_chain(parent_hash, chain, &mut |blocks, hash| {
+                    assert_eq!((blocks, hash), (1, parent_hash));
+                    Ok(H256::repeat_byte(0x53))
+                })
+                .expect("forwarded"),
+            vec![(H256::repeat_byte(0x53), Vec::new())]
         );
     }
 

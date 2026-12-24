@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize, Serializer, ser::SerializeMap};
 
 use crate::{
     eth::block::no_blob_base_fee,
-    types::flat::{FlatFields, HexU64},
+    types::flat::{FlatFields, HexBytes, HexU64},
     utils::RpcErr,
 };
 
@@ -158,8 +158,8 @@ impl From<Receipt> for RpcReceiptInfo {
     }
 }
 
-/// Serialized by hand, with the fields of its [`RpcLogInfo`] written inline as it writes
-/// them (see [`FlatFields`]); deserialized with them flattened.
+/// Serialized by hand, with the fields of its [`RpcLogInfo`] written inline as it names and
+/// formats them (see [`RpcLogRef`]); deserialized with them flattened.
 #[derive(Debug, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct RpcLog {
@@ -190,8 +190,42 @@ pub struct RpcLog {
 
 impl Serialize for RpcLog {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let RpcLog {
-            log,
+        RpcLogRef {
+            address: self.log.address,
+            topics: &self.log.topics,
+            data: &self.log.data,
+            log_index: self.log_index,
+            removed: self.removed,
+            transaction_hash: self.transaction_hash,
+            transaction_index: self.transaction_index,
+            block_hash: self.block_hash,
+            block_number: self.block_number,
+            block_timestamp: self.block_timestamp,
+        }
+        .serialize(serializer)
+    }
+}
+
+/// What an [`RpcLog`] serializes as, borrowing the log.
+pub(crate) struct RpcLogRef<'a> {
+    pub(crate) address: Address,
+    pub(crate) topics: &'a [H256],
+    pub(crate) data: &'a [u8],
+    pub(crate) log_index: u64,
+    pub(crate) removed: bool,
+    pub(crate) transaction_hash: H256,
+    pub(crate) transaction_index: u64,
+    pub(crate) block_hash: BlockHash,
+    pub(crate) block_number: BlockNumber,
+    pub(crate) block_timestamp: u64,
+}
+
+impl Serialize for RpcLogRef<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let RpcLogRef {
+            address,
+            topics,
+            data,
             log_index,
             removed,
             transaction_hash,
@@ -202,7 +236,9 @@ impl Serialize for RpcLog {
         } = self;
         // address, topics, data, then the seven fields of the log's place in the chain.
         let mut map = serializer.serialize_map(Some(10))?;
-        log.serialize(FlatFields(&mut map))?;
+        map.serialize_entry("address", address)?;
+        map.serialize_entry("topics", topics)?;
+        map.serialize_entry("data", &HexBytes(data))?;
         map.serialize_entry("logIndex", &HexU64(*log_index))?;
         map.serialize_entry("removed", removed)?;
         map.serialize_entry("transactionHash", transaction_hash)?;

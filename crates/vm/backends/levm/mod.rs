@@ -1,5 +1,6 @@
 pub mod block_stm;
 pub mod db;
+pub(crate) mod native_system_contracts;
 mod tracing;
 
 #[cfg(feature = "rayon")]
@@ -8194,7 +8195,7 @@ pub struct WarmedTxs {
     /// cross-sender forwarding between warmer workers.
     #[cfg(feature = "rayon")]
     spec_index: Arc<SpeculativeSlotIndex>,
-    /// Lock-free per-block conflict circuit breaker (Codex `6.3` anti-DoS guardrail) shared
+    /// Lock-free per-block conflict circuit breaker (anti-DoS guardrail) shared
     /// across Core 0, Wave 1, Wave 2, and `SpeculativeSlotIndex`.
     #[cfg(feature = "rayon")]
     circuit_breaker: ConflictCircuitBreaker,
@@ -24022,8 +24023,15 @@ impl LEVM {
             })?;
 
             let initial_balance = account.info.balance;
-            account.info.balance += increment.into();
-            let new_balance = account.info.balance;
+            let new_balance = initial_balance
+                .checked_add(increment.into())
+                .ok_or_else(|| {
+                    EvmError::from_internal_with_context(
+                        format_args!("Withdrawal balance overflow for account {address}"),
+                        InternalError::Overflow,
+                    )
+                })?;
+            account.info.balance = new_balance;
 
             // Record balance change for BAL (EIP-7928)
             if let Some(recorder) = db.bal_recorder_mut() {
@@ -24051,6 +24059,9 @@ impl LEVM {
             EvmError::Header("parent_beacon_block_root field is missing".to_string())
         })?;
 
+        if native_system_contracts::store_beacon_root(block_header, beacon_root, db, vm_type)? {
+            return Ok(());
+        }
         generic_system_contract_levm(
             block_header,
             Bytes::copy_from_slice(beacon_root.as_bytes()),
@@ -24075,6 +24086,9 @@ impl LEVM {
             ));
         }
 
+        if native_system_contracts::store_parent_hash(block_header, db, vm_type)? {
+            return Ok(());
+        }
         generic_system_contract_levm(
             block_header,
             Bytes::copy_from_slice(block_header.parent_hash.as_bytes()),
@@ -24516,13 +24530,22 @@ fn extract_system_requests_levm(
     if fork < Fork::Prague {
         return Ok(None);
     }
-    let withdrawals_data: Vec<u8> = LEVM::read_withdrawal_requests(header, db, vm_type, crypto)?
-        .output
-        .into();
+    let withdrawals_data: Vec<u8> =
+        if native_system_contracts::has_no_withdrawal_requests(header, db, vm_type)? {
+            Vec::new()
+        } else {
+            LEVM::read_withdrawal_requests(header, db, vm_type, crypto)?
+                .output
+                .into()
+        };
     let consolidation_data: Vec<u8> =
-        LEVM::dequeue_consolidation_requests(header, db, vm_type, crypto)?
-            .output
-            .into();
+        if native_system_contracts::has_no_consolidation_requests(header, db, vm_type)? {
+            Vec::new()
+        } else {
+            LEVM::dequeue_consolidation_requests(header, db, vm_type, crypto)?
+                .output
+                .into()
+        };
     let amsterdam_builder_data = if fork >= Fork::Amsterdam {
         let builder_deposit_data: Vec<u8> =
             LEVM::read_builder_deposit_requests(header, db, vm_type, crypto)?
