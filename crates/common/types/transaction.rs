@@ -359,7 +359,9 @@ use ethrex_rlp::{
     decode::{RLPDecode, decode_bytes, decode_rlp_item},
     encode::{PayloadRLPEncode, RLPEncode, list_length},
     error::RLPDecodeError,
-    structs::{Decoder, Encoder},
+    structs::{
+        Decoder, Encoder, count_bounded_rlp_items, decode_bounded_items, decode_bounded_list,
+    },
 };
 
 #[cfg(all(feature = "zisk", target_os = "zkvm", target_vendor = "zisk"))]
@@ -3503,6 +3505,9 @@ pub const FRAME_TX_PER_FRAME_COST: u64 = 475;
 pub const FRAME_TX_ENTRY_POINT_U64: u64 = 0xaa;
 /// Maximum number of frames allowed per EIP-8141 frame transaction.
 pub const FRAME_TX_MAX_FRAMES: usize = 64;
+fn frame_count_error() -> String {
+    format!("Frame count must be between 1 and {FRAME_TX_MAX_FRAMES}")
+}
 /// EIP-7623 `STANDARD_TOKEN_COST`, and the EIP-7976 floor per token. Frame
 /// transactions exist only from Hegota onward, which is after Amsterdam, so the
 /// raised EIP-7976 floor always applies and neither needs a fork parameter.
@@ -3698,9 +3703,7 @@ impl FrameTransaction {
             return Err("tx.sender must not be zero address".to_string());
         }
         if self.frames.is_empty() || self.frames.len() > FRAME_TX_MAX_FRAMES {
-            return Err(format!(
-                "Frame count must be between 1 and {FRAME_TX_MAX_FRAMES}"
-            ));
+            return Err(frame_count_error());
         }
         // Per EIP-8141, every versioned hash must carry the EIP-4844 KZG version
         // byte, and a transaction carrying no blobs must not name a blob fee.
@@ -4128,8 +4131,15 @@ impl RLPDecode for FrameTransaction {
         let (chain_id, decoder) = decoder.decode_field("chain_id")?;
         let (nonce, decoder) = decode_nonce_field(decoder)?;
         let (sender, decoder) = decoder.decode_field("sender")?;
-        let (frames, decoder) = decoder.decode_field("frames")?;
-        let (signatures, decoder) = decoder.decode_field("signatures")?;
+        let (frames, decoder) = decoder.get_encoded_item_ref()?;
+        // Counted before they are decoded: a frame may be encoded in 7 bytes and takes 96.
+        if count_bounded_rlp_items(frames, "frames", usize::MAX)? > FRAME_TX_MAX_FRAMES {
+            return Err(RLPDecodeError::Custom(frame_count_error()));
+        }
+        let frames = decode_bounded_items(frames, "frames", FRAME_TX_MAX_FRAMES)?;
+        // EIP-8141 sets no limit to the signatures. They may take 17 times what they do encoded,
+        // so what decodes a peer's transactions has to bound them before.
+        let (signatures, decoder) = decode_bounded_list(decoder, "signatures", usize::MAX)?;
         let (max_priority_fee_per_gas, decoder) =
             decoder.decode_field("max_priority_fee_per_gas")?;
         let (max_fee_per_gas, decoder) = decoder.decode_field("max_fee_per_gas")?;
@@ -7531,6 +7541,42 @@ mod tests {
         assert_eq!(decoded.signatures, tx.signatures);
         assert_eq!(decoded.frames, tx.frames);
         assert_eq!(decoded.nonce, tx.nonce);
+    }
+
+    /// A list of more frames than a transaction may have is refused before any is decoded, here
+    /// before the one that is not a frame. An empty one is for the static validation to refuse.
+    #[test]
+    fn frame_transaction_with_too_many_frames_does_not_decode() {
+        let with_frames = |frames: Vec<u8>| {
+            let mut buf = Vec::new();
+            Encoder::new(&mut buf)
+                .encode_field(&1u64)
+                .encode_field(&0u64)
+                .encode_field(&Address::repeat_byte(1))
+                .encode_raw(&frames)
+                .encode_field(&Vec::<FrameSignature>::new())
+                .encode_field(&0u64)
+                .encode_field(&0u64)
+                .encode_field(&U256::zero())
+                .encode_field(&Vec::<H256>::new())
+                .finish();
+            FrameTransaction::decode(&buf)
+        };
+        let frame = Frame::default();
+        for count in [0, 1, FRAME_TX_MAX_FRAMES] {
+            let decoded = with_frames(vec![frame.clone(); count].encode_to_vec()).unwrap();
+            assert_eq!(decoded.frames.len(), count);
+        }
+        let mut frames = Vec::new();
+        let mut encoder = Encoder::new(&mut frames);
+        for _ in 0..FRAME_TX_MAX_FRAMES {
+            encoder = encoder.encode_field(&frame);
+        }
+        encoder.encode_field(&1u64).finish();
+        assert_eq!(
+            with_frames(frames).unwrap_err().to_string(),
+            "Frame count must be between 1 and 64"
+        );
     }
 
     #[test]

@@ -5,16 +5,15 @@ use std::sync::{
 };
 
 use crate::rlpx::{
-    eth::eth72::transactions::elided_canonical_len,
+    eth::{
+        decoded_memory::{MAX_TRANSACTIONS_MEMORY, check_transactions_memory},
+        eth72::transactions::elided_canonical_len,
+    },
     message::RLPxMessage,
-    snap::decode_bounded_list,
     tx_admission::{
         MAX_TXS_PER_ADMISSION_QUANTUM, TxAdmissionError, TxAdmissionLimiter, estimated_p2p_tx_bytes,
     },
-    utils::{
-        MAX_MESSAGE_TRANSACTIONS, decode_leading_hashes, snappy_compress, snappy_decompress,
-        snappy_decompress_bounded,
-    },
+    utils::{decode_leading_hashes, snappy_compress, snappy_decompress, snappy_decompress_bounded},
 };
 use crate::types::Node;
 use bytes::BufMut;
@@ -29,7 +28,7 @@ use ethrex_crypto::NativeCrypto;
 use ethrex_rlp::{
     decode::{RLPDecode, decode_rlp_item, get_item_with_prefix},
     error::{RLPDecodeError, RLPEncodeError},
-    structs::{Decoder, Encoder},
+    structs::{Decoder, Encoder, decode_bounded_items},
 };
 use ethrex_storage::error::StoreError;
 use tokio_util::sync::CancellationToken;
@@ -93,6 +92,7 @@ impl RLPxMessage for Transactions {
 
     fn decode(msg_data: &[u8]) -> Result<Self, RLPDecodeError> {
         let decompressed_data = snappy_decompress(msg_data)?;
+        check_transactions_memory(&decompressed_data, MAX_TRANSACTIONS_MEMORY)?;
         let mut decoder = Decoder::new(&decompressed_data)?;
         let mut transactions: Vec<Transaction> = vec![];
         // This is done like this because the blanket Vec<T> implementation
@@ -100,11 +100,6 @@ impl RLPxMessage for Transactions {
         // or so it seems.
         while let Ok((tx, updated_decoder)) = decoder.decode_field::<Transaction>("p2p transaction")
         {
-            if transactions.len() >= MAX_MESSAGE_TRANSACTIONS {
-                return Err(RLPDecodeError::Custom(format!(
-                    "exceeded maximum {MAX_MESSAGE_TRANSACTIONS} transactions"
-                )));
-            }
             decoder = updated_decoder;
             transactions.push(tx);
         }
@@ -931,12 +926,20 @@ impl RLPxMessage for PooledTransactions {
         let decompressed_data = snappy_decompress_bounded(msg_data, MAX_POOLED_TRANSACTIONS_BYTES)?;
         let decoder = Decoder::new(&decompressed_data)?;
         let (id, decoder): (u64, _) = decoder.decode_field("request-id")?;
-        // As many as the longest request sent names.
-        let (pooled_transactions, _) =
-            decode_bounded_list(decoder, "pooledTransactions", MAX_POOLED_TX_LOOKUPS)?;
+        let pooled_transactions = decode_pooled_transactions(decoder)?;
 
         Ok(Self::new(id, pooled_transactions))
     }
+}
+
+/// Decodes the next field as the transactions of a response to `GetPooledTransactions`, as many
+/// as the longest request sent names and [`MAX_TRANSACTIONS_MEMORY`] at most.
+pub(crate) fn decode_pooled_transactions(
+    decoder: Decoder<'_>,
+) -> Result<Vec<P2PTransaction>, RLPDecodeError> {
+    let (list, _) = decoder.get_encoded_item_ref()?;
+    check_transactions_memory(list, MAX_TRANSACTIONS_MEMORY)?;
+    decode_bounded_items(list, "pooledTransactions", MAX_POOLED_TX_LOOKUPS)
 }
 
 #[cfg(test)]
@@ -949,19 +952,12 @@ mod tests {
         assert!(error.contains("exceeded maximum"), "{error}");
     }
 
-    /// A transaction may take 10 bytes in a message and 480 once decoded: a broadcast with more
-    /// than any valid one has, and a response with more than a request asks for, are refused.
+    /// A response has no more transactions than a request asks for.
     #[test]
-    fn messages_with_too_many_transactions_are_refused() {
+    fn pooled_transactions_with_too_many_transactions_are_refused() {
         use crate::rlpx::utils::test_rlp::{list_of, message};
         use ethrex_rlp::encode::RLPEncode;
         let transaction = Transaction::LegacyTransaction(Default::default()).encode_to_vec();
-
-        let broadcast =
-            |count| Transactions::decode(&snappy_compress(list_of(count, &transaction)).unwrap());
-        assert_eq!(broadcast(5_000).unwrap().transactions.len(), 5_000);
-        assert_too_many(broadcast(MAX_MESSAGE_TRANSACTIONS + 1));
-
         let pooled = |count| PooledTransactions::decode(&message(&[&list_of(count, &transaction)]));
         let accepted = pooled(MAX_POOLED_TX_LOOKUPS).unwrap();
         assert_eq!(accepted.pooled_transactions.len(), MAX_POOLED_TX_LOOKUPS);

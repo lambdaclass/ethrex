@@ -1,10 +1,10 @@
 use crate::rlpx::{
-    message::RLPxMessage,
-    snap::{count_bounded_rlp_items, decode_bounded_list},
-    utils::{
-        MAX_MESSAGE_TRANSACTIONS, decode_leading_hashes, finish_exact, snappy_compress,
-        snappy_decompress,
+    eth::decoded_memory::{
+        MAX_BLOCK_TRANSACTIONS_MEMORY, MAX_TRANSACTIONS_MEMORY, check_transactions_memory,
+        transactions_memory,
     },
+    message::RLPxMessage,
+    utils::{decode_leading_hashes, finish_exact, snappy_compress, snappy_decompress},
 };
 use bytes::BufMut;
 use ethrex_common::types::{BlockBody, BlockHash, BlockHeader, BlockNumber};
@@ -12,7 +12,7 @@ use ethrex_rlp::{
     decode::RLPDecode,
     encode::{RLPEncode, list_length},
     error::{RLPDecodeError, RLPEncodeError},
-    structs::{Decoder, Encoder},
+    structs::{Decoder, Encoder, count_bounded_rlp_items, decode_bounded_list},
 };
 use ethrex_storage::{Store, error::StoreError};
 use tokio_util::sync::CancellationToken;
@@ -499,29 +499,31 @@ impl BlockBodies {
     }
 }
 
-/// Decodes the next field as the bodies of a response, at most [`BLOCK_BODY_LIMIT`] of them with
-/// at most [`MAX_MESSAGE_TRANSACTIONS`] transactions all together. Both are counted before any
-/// body is decoded. Ommers and withdrawals take little more memory than they do in the message.
+/// Decodes the next field as the bodies of a response, at most [`BLOCK_BODY_LIMIT`] of them. The
+/// transactions of each are measured before they are decoded, and the bodies left once those take
+/// [`MAX_TRANSACTIONS_MEMORY`] are dropped: a response may have fewer bodies than were requested,
+/// and the rest are requested again. The first body may take what a valid block does. Ommers and
+/// withdrawals take at most a few times what they do in the message.
 fn decode_block_bodies(
     decoder: Decoder<'_>,
 ) -> Result<(Vec<BlockBody>, Decoder<'_>), RLPDecodeError> {
     let (list, rest) = decoder.get_encoded_item_ref()?;
-    let count = count_bounded_rlp_items(list, "blockBodies", BLOCK_BODY_LIMIT)?;
+    count_bounded_rlp_items(list, "blockBodies", BLOCK_BODY_LIMIT)?;
     let mut bodies = Decoder::new(list)?;
-    let mut transactions_left = MAX_MESSAGE_TRANSACTIONS;
+    let mut block_bodies = Vec::new();
+    let mut memory = 0usize;
     while !bodies.is_done() {
         let (body, next) = bodies.get_encoded_item_ref()?;
         let (transactions, _) = Decoder::new(body)?.get_encoded_item_ref()?;
-        let transactions =
-            count_bounded_rlp_items(transactions, "transactions", transactions_left)?;
-        transactions_left = transactions_left.saturating_sub(transactions);
-        bodies = next;
-    }
-    let mut block_bodies = Vec::with_capacity(count);
-    let mut bodies = Decoder::new(list)?;
-    while !bodies.is_done() {
-        let (body, next) = bodies.decode_field("blockBodies")?;
-        block_bodies.push(body);
+        if block_bodies.is_empty() {
+            memory = check_transactions_memory(transactions, MAX_BLOCK_TRANSACTIONS_MEMORY)?;
+        } else {
+            memory = memory.saturating_add(transactions_memory(transactions));
+            if memory > MAX_TRANSACTIONS_MEMORY {
+                break;
+            }
+        }
+        block_bodies.push(BlockBody::decode(body)?);
         bodies = next;
     }
     Ok((block_bodies, rest))
@@ -700,11 +702,10 @@ mod decode_tests {
         assert!(error.contains("exceeded maximum"), "{case}: {error}");
     }
 
-    /// An empty body takes 3 bytes in a message and 72 once decoded, and a transaction may take 10
-    /// and 480: a response with more bodies than a request is served, or with more transactions in
-    /// all of its bodies than any valid one has, is refused by their number.
+    /// An empty body takes 3 bytes in a message and 72 once decoded: a response with more bodies
+    /// than a request is served is refused by their number.
     #[test]
-    fn block_bodies_with_too_many_bodies_or_transactions_are_refused() {
+    fn block_bodies_with_too_many_bodies_are_refused() {
         let decode = |bodies: &[u8]| BlockBodies::decode(&message(&[bodies]));
         let empty = list(&[&[0xc0], &[0xc0]]);
         let accepted = decode(&list_of(BLOCK_BODY_LIMIT, &empty)).unwrap();
@@ -717,8 +718,6 @@ mod decode_tests {
         let accepted = decode(&list(&[&body(1_000), &body(0), &body(2_000)])).unwrap();
         let counts = accepted.block_bodies.iter().map(|b| b.transactions.len());
         assert_eq!(counts.collect::<Vec<_>>(), [1_000, 0, 2_000]);
-        let half = MAX_MESSAGE_TRANSACTIONS / 2 + 1;
-        assert_too_many(decode(&list_of(2, &body(half))), "transactions");
     }
 
     /// A response has no more headers than a request is served.
