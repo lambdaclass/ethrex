@@ -2,7 +2,7 @@
 
 use crate::{RpcApiContext, RpcErr, RpcHandler};
 use ethrex_common::{Address, U256};
-use ethrex_quote_engine::{Kind, Pool, Snapshot, State};
+use ethrex_quote_engine::{Exchange, Kind, Pool, Snapshot, State};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json, value::RawValue};
 use std::sync::Arc;
@@ -30,8 +30,16 @@ fn in_128_bits(amount: U256, name: &str) -> Result<u128, RpcErr> {
 
 fn describe(pool: &Pool) -> Value {
     let (protocol, fee) = match pool.kind {
-        Kind::V2 => ("uniswap_v2", 3_000),
-        Kind::V3 { fee, .. } => ("uniswap_v3", fee),
+        Kind::V2 { exchange } => match exchange {
+            Exchange::Sushi => ("sushiswap_v2", 3_000),
+            _ => ("uniswap_v2", 3_000),
+        },
+        Kind::V3 { exchange, fee, .. } => match exchange {
+            Exchange::Uniswap => ("uniswap_v3", fee),
+            Exchange::Sushi => ("sushiswap_v3", fee),
+            Exchange::Pancake => ("pancakeswap_v3", fee),
+            Exchange::Slipstream => ("slipstream", fee),
+        },
         Kind::V4 { fee, .. } => ("uniswap_v4", fee),
         Kind::Curve { .. } => ("curve_stableswap", 0),
     };

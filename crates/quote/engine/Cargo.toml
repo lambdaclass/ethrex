@@ -8,10 +8,14 @@ license.workspace = true
 description = "Keeps native swap quotes current with the node's canonical head"
 
 [dependencies]
+ethrex-blockchain.workspace = true
 ethrex-common = { workspace = true, default-features = false }
+ethrex-crypto.workspace = true
 ethrex-quote.workspace = true
 ethrex-storage.workspace = true
+ethrex-vm.workspace = true
 arc-swap.workspace = true
+bytes.workspace = true
 ruint = { version = "1.20", default-features = false, features = ["std"] }
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt", "sync", "macros"] }
@@ -19,10 +23,6 @@ tokio-util.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
-ethrex-blockchain.workspace = true
-ethrex-crypto.workspace = true
-ethrex-vm.workspace = true
-bytes.workspace = true
 hex.workspace = true
 secp256k1.workspace = true
 serde_json.workspace = true

@@ -16,7 +16,7 @@
 //! can cost a sliver of the optimum but never gives a wrong output.
 
 use crate::{StablePool, V2Pool, V3Pool, v3::Stretch};
-use std::cell::Cell;
+use std::{cell::Cell, ops::Range};
 
 /// Largest value left over in a token, relative to the trade. The loss grows with its square.
 const TOLERANCE: f64 = 1e-12;
@@ -33,8 +33,12 @@ const IDLE: f64 = 0.1;
 /// Longest single path tried on its own.
 const HOPS: usize = 3;
 const MAX_ROUNDS: usize = 100;
+/// Weak pools are dropped in groups while there are this many.
+const MANY: usize = 8;
 /// When a search is judged by how many legs it uses, it may still lose this many.
 const SLACK: f64 = 2.0;
+/// Pools tried again after others were dropped, each time.
+const MAX_ADDS: usize = 4;
 /// Room for rounding in a rate used as a limit.
 const ROUNDING: f64 = 1.0 + 1e-9;
 
@@ -81,6 +85,15 @@ impl AnyPool<'_> {
                 let (from, to) = turned(*token0, *token1, zero_for_one);
                 pool.quote(amount_in, from, to)
             }
+        }
+    }
+
+    /// Whether it cannot trade at all. Factories hold many pools without liquidity.
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::V2(p) => p.reserve0 == 0 || p.reserve1 == 0,
+            Self::V3(p) => p.max_in(true) == 0 && p.max_in(false) == 0,
+            Self::Stable { .. } => false,
         }
     }
 
@@ -173,56 +186,30 @@ pub fn route(
     start: &[f64],
 ) -> Option<Route> {
     let mut search = Search::new(edges, token_in, token_out, amount_in, start)?;
-    let tokens = search.price.len();
-    let rates: Vec<[f64; 2]> = search.sides.iter().map(|side| side.rate).collect();
-    let path = || {
-        best_path(
-            edges, &rates, tokens, token_in, token_out, amount_in, leg_cost,
-        )
-    };
-    let (mut best, mut surplus) = match search.run(None) {
-        Some(found) if leg_cost == 0 => return Some(found.0),
-        Some(found) => found,
-        None => return path(),
-    };
-    let cost = leg_cost as f64;
-    let net = |r: &Route| r.amount_out as f64 - cost * r.legs.len() as f64;
-    // Drop the pools that add least, as long as that helps: a quarter of the weak ones at
-    // once while there are many, then one by one. Doing without a pool loses at least its
-    // surplus, and saves its own gas and that of the few legs that may go with it.
-    let mut group = usize::MAX;
-    loop {
-        surplus.sort_unstable_by(|(_, a), (_, b)| a.total_cmp(b));
-        search.open.retain(|p| surplus.iter().any(|(q, _)| q == p));
-        let before = (search.open.clone(), search.price.clone());
-        let mut without = |drop: &[(usize, f64)]| {
-            search.open.clone_from(&before.0);
-            search.price.clone_from(&before.1);
-            search.open.retain(|p| drop.iter().all(|(q, _)| q != p));
-            let found = search.run(Some((net(&best), cost)));
-            found.filter(|(r, _)| net(r) > net(&best))
-        };
-        let weak = surplus.partition_point(|(_, gain)| *gain < cost);
-        group = group.min(weak / 4);
-        let better = if group > 1 {
-            without(&surplus[..group])
-        } else {
-            let most = cost * (best.legs.len().saturating_sub(1) as f64).min(1.0 + SLACK);
-            surplus
-                .chunks(1)
-                .take_while(|one| one[0].1 < most || amount_in == 0)
-                .find_map(without)
-        };
-        match better {
-            Some(found) => (best, surplus) = found,
-            None if group > 1 => group /= 2,
-            None => break,
+    let first = search.run(None);
+    if leg_cost == 0
+        && let Some((route, _)) = first
+    {
+        return Some(route);
+    }
+    let split = first.map(|found| search.trimmed(found, leg_cost));
+    let path = search.best_path(edges, leg_cost);
+    let net = |r: &Route| r.amount_out as f64 - leg_cost as f64 * r.legs.len() as f64;
+    let Some(path) = path else { return split };
+    if split.as_ref().is_some_and(|split| net(split) >= net(&path)) {
+        return split;
+    }
+    // Build on the path, unless splitting is out of the question.
+    if split.is_some() && leg_cost > 0 {
+        search.open = path.legs.iter().map(|leg| leg.pool).collect();
+        if let Some(found) = search.run(None) {
+            let better = search.trimmed(found, leg_cost);
+            if net(&better) > net(&path) {
+                return Some(better);
+            }
         }
     }
-    match path() {
-        Some(path) if net(&path) > net(&best) => Some(path),
-        _ => Some(best),
-    }
+    Some(path)
 }
 
 /// What each token is worth when no pool has anything left to arbitrage, in some common unit.
@@ -245,87 +232,6 @@ pub fn resting_prices(edges: &[Edge]) -> Vec<f64> {
     };
     search.solve(None);
     search.price
-}
-
-/// The single path of at most [`HOPS`] pools that gives the most for the whole amount, after
-/// `leg_cost` for each. Small trades often want just this, and dropping pools one at a time
-/// can miss it. `rates` are those of the first unit, each way.
-fn best_path(
-    edges: &[Edge],
-    rates: &[[f64; 2]],
-    tokens: usize,
-    token_in: usize,
-    token_out: usize,
-    amount_in: u128,
-    leg_cost: u128,
-) -> Option<Route> {
-    // The most of each token in hand after each number of swaps, and the swap that gave it.
-    let mut most: Vec<Vec<Option<(u128, Leg)>>> = Vec::with_capacity(HOPS);
-    let way = |most: &[Vec<Option<(u128, Leg)>>], mut token: usize| {
-        let mut legs = Vec::with_capacity(HOPS);
-        for step in most.iter().rev() {
-            let Some((_, leg)) = step[token] else { break };
-            legs.push(leg);
-            token = ends(&edges[leg.pool], leg.zero_for_one).0;
-        }
-        legs.reverse();
-        legs
-    };
-    let mut best: Option<Route> = None;
-    let net = |r: &Route| {
-        let cost = leg_cost.saturating_mul(r.legs.len() as u128);
-        r.amount_out.saturating_sub(cost)
-    };
-    for hop in 1..=HOPS {
-        let mut next: Vec<Option<(u128, Leg)>> = vec![None; tokens];
-        for (pool, edge) in edges.iter().enumerate() {
-            for zero_for_one in [true, false] {
-                let (from, to) = ends(edge, zero_for_one);
-                let have = match most.last() {
-                    None => (from == token_in).then_some(amount_in),
-                    Some(last) => last[from].map(|(amount, _)| amount),
-                };
-                let apart = from != to && from != token_out && to != token_in;
-                let Some(have) = have.filter(|_| apart && (hop < HOPS || to == token_out)) else {
-                    continue;
-                };
-                // No swap beats the rate of its first unit. Most pools end here, unquoted.
-                let most_out = have as f64 * rates[pool][usize::from(!zero_for_one)] * ROUNDING;
-                if next[to].is_some_and(|(out, _)| out as f64 >= most_out) {
-                    continue;
-                }
-                let Some(out) = edge.pool.quote(have, zero_for_one) else {
-                    continue;
-                };
-                // A pool can only be quoted once: the first swap moves it.
-                if next[to].is_none_or(|(o, _)| out > o)
-                    && !way(&most, from)
-                        .iter()
-                        .any(|leg| leg.pool == pool || shared(&edges[leg.pool].pool, &edge.pool))
-                {
-                    let leg = Leg {
-                        pool,
-                        zero_for_one,
-                        amount_in: have,
-                        amount_out: out,
-                        borrowed: false,
-                    };
-                    next[to] = Some((out, leg));
-                }
-            }
-        }
-        most.push(next);
-        if let Some((amount_out, _)) = most.last().and_then(|last| last[token_out]) {
-            let route = Route {
-                legs: way(&most, token_out),
-                amount_out,
-            };
-            if best.as_ref().is_none_or(|b| net(&route) > net(b)) {
-                best = Some(route);
-            }
-        }
-    }
-    best
 }
 
 /// The token sold and the token bought.
@@ -353,9 +259,16 @@ struct Plan {
     trade: Trade,
 }
 
+/// What a swap adds at `price`.
+fn surplus(p: &Plan, price: &[f64]) -> f64 {
+    price[p.to] * p.trade.output - price[p.from] * p.trade.input
+}
+
 struct Search<'a> {
     sides: Vec<Side<'a>>,
-    /// Pools still allowed.
+    /// Pools that can trade and have a way to the output token.
+    usable: Vec<usize>,
+    /// Those still allowed.
     open: Vec<usize>,
     token_in: usize,
     token_out: usize,
@@ -432,13 +345,15 @@ impl<'a> Search<'a> {
         }
         // Tokens with no way to the output token have no price and play no part. Nor does a
         // pool of one token with itself, such as ETH and WETH counted as one.
-        let open = (0..sides.len())
+        let usable: Vec<usize> = (0..sides.len())
             .filter(|i| sides[*i].tokens.iter().all(|t| price[*t] > 0.0))
             .filter(|i| sides[*i].tokens[0] != sides[*i].tokens[1])
+            .filter(|i| !edges[*i].pool.is_empty())
             .collect();
         Some(Self {
             sides,
-            open,
+            open: usable.clone(),
+            usable,
             token_in,
             token_out,
             amount_in,
@@ -474,6 +389,148 @@ impl<'a> Search<'a> {
         }
     }
 
+    /// The route after dropping pools that do not earn `leg_cost`, and taking back those that
+    /// turn out to. `found` is what the open pools give.
+    fn trimmed(&mut self, found: (Route, Vec<(usize, f64)>), leg_cost: u128) -> Route {
+        let (mut best, mut surplus) = found;
+        let cost = leg_cost as f64;
+        let net = |r: &Route| r.amount_out as f64 - cost * r.legs.len() as f64;
+        let mut group = usize::MAX;
+        loop {
+            surplus.sort_unstable_by(|(_, a), (_, b)| a.total_cmp(b));
+            let open: Vec<usize> = surplus.iter().map(|(pool, _)| *pool).collect();
+            let price = self.price.clone();
+            let beat = net(&best);
+            // `open` is sorted by surplus, so dropping starts at the front.
+            let attempt = |search: &mut Self, drop: Range<usize>, add: Option<usize>| {
+                search.price.clone_from(&price);
+                search.open.clear();
+                search.open.extend(&open[..drop.start]);
+                search.open.extend(&open[drop.end..]);
+                search.open.extend(add);
+                let found = search.run(Some((beat, cost)));
+                found.filter(|(route, _)| net(route) > beat)
+            };
+            // Drop the pools that add least, as long as that helps: half of the weak ones at
+            // once while there are many, then one by one. Doing without a pool loses at least
+            // its surplus, and saves its own gas and that of the few legs that may go with it.
+            let weak = surplus.partition_point(|(_, gain)| *gain < cost);
+            group = if weak < MANY { 0 } else { group.min(weak / 2) };
+            if group > 1 {
+                match attempt(self, 0..group, None) {
+                    Some(found) => (best, surplus) = found,
+                    None => group /= 2,
+                }
+                continue;
+            }
+            let saved = (best.legs.len().saturating_sub(1) as f64).min(1.0 + SLACK);
+            let weak = surplus.partition_point(|(_, gain)| *gain < cost * saved);
+            let mut better = (0..weak).find_map(|i| attempt(self, i..i + 1, None));
+            if better.is_none() {
+                let add = self.worth_adding(&open, &price, cost);
+                better = add
+                    .into_iter()
+                    .find_map(|pool| attempt(self, 0..0, Some(pool)));
+            }
+            match better {
+                Some(found) => (best, surplus) = found,
+                None => return best,
+            }
+        }
+    }
+
+    /// Usable pools not in `open` that may earn `cost`, best first. At prices found without a
+    /// pool, its surplus is the most it can add.
+    fn worth_adding(&self, open: &[usize], price: &[f64], cost: f64) -> Vec<usize> {
+        let closed = self.usable.iter().copied().filter(|p| !open.contains(p));
+        let mut worth: Vec<(f64, usize)> = closed
+            .filter_map(|pool| Some((surplus(&self.plan(pool, price)?, price), pool)))
+            .filter(|(gain, _)| *gain > cost)
+            .collect();
+        worth.sort_unstable_by(|(a, _), (b, _)| b.total_cmp(a));
+        worth
+            .into_iter()
+            .take(MAX_ADDS)
+            .map(|(_, pool)| pool)
+            .collect()
+    }
+
+    /// The single path of at most [`HOPS`] pools that gives the most for the whole amount, after
+    /// `leg_cost` for each. Small trades often want just this, and dropping pools one at a time
+    /// can miss it.
+    fn best_path(&self, edges: &[Edge], leg_cost: u128) -> Option<Route> {
+        let (token_in, token_out) = (self.token_in, self.token_out);
+        // The most of each token in hand after each number of swaps, and the swap that gave it.
+        let mut most: Vec<Vec<Option<(u128, Leg)>>> = Vec::with_capacity(HOPS);
+        let way = |most: &[Vec<Option<(u128, Leg)>>], mut token: usize| {
+            let mut legs = Vec::with_capacity(HOPS);
+            for step in most.iter().rev() {
+                let Some((_, leg)) = step[token] else { break };
+                legs.push(leg);
+                token = ends(&edges[leg.pool], leg.zero_for_one).0;
+            }
+            legs.reverse();
+            legs
+        };
+        let mut best: Option<Route> = None;
+        let net = |r: &Route| {
+            let cost = leg_cost.saturating_mul(r.legs.len() as u128);
+            r.amount_out.saturating_sub(cost)
+        };
+        for hop in 1..=HOPS {
+            let mut next: Vec<Option<(u128, Leg)>> = vec![None; self.price.len()];
+            for (pool, edge) in edges.iter().enumerate() {
+                for zero_for_one in [true, false] {
+                    let (from, to) = ends(edge, zero_for_one);
+                    let have = match most.last() {
+                        None => (from == token_in).then_some(self.amount_in),
+                        Some(last) => last[from].map(|(amount, _)| amount),
+                    };
+                    let apart = from != to && from != token_out && to != token_in;
+                    let Some(have) = have.filter(|_| apart && (hop < HOPS || to == token_out))
+                    else {
+                        continue;
+                    };
+                    // No swap beats the rate of its first unit. Most pools end here, unquoted.
+                    let most_out =
+                        have as f64 * self.sides[pool].rate[usize::from(!zero_for_one)] * ROUNDING;
+                    if next[to].is_some_and(|(out, _)| out as f64 >= most_out) {
+                        continue;
+                    }
+                    let Some(out) = edge.pool.quote(have, zero_for_one) else {
+                        continue;
+                    };
+                    // A pool can only be quoted once: the first swap moves it.
+                    if next[to].is_none_or(|(o, _)| out > o)
+                        && !way(&most, from).iter().any(|leg| {
+                            leg.pool == pool || shared(&edges[leg.pool].pool, &edge.pool)
+                        })
+                    {
+                        let leg = Leg {
+                            pool,
+                            zero_for_one,
+                            amount_in: have,
+                            amount_out: out,
+                            borrowed: false,
+                        };
+                        next[to] = Some((out, leg));
+                    }
+                }
+            }
+            most.push(next);
+            if let Some((amount_out, _)) = most.last().and_then(|last| last[token_out]) {
+                let route = Route {
+                    legs: way(&most, token_out),
+                    amount_out,
+                };
+                if best.as_ref().is_none_or(|b| net(&route) > net(b)) {
+                    best = Some(route);
+                }
+            }
+        }
+        best
+    }
+
     /// Edges to do without, so that no pool is swapped in twice: all but the most useful one of
     /// each pool.
     fn doubled(&self, plans: &[Plan]) -> Vec<usize> {
@@ -488,7 +545,7 @@ impl<'a> Search<'a> {
     }
 
     fn surplus(&self, p: &Plan) -> f64 {
-        self.price[p.to] * p.trade.output - self.price[p.from] * p.trade.input
+        surplus(p, &self.price)
     }
 
     /// What each pool trades at `price`, and what that leaves over in each token.
@@ -497,24 +554,28 @@ impl<'a> Search<'a> {
         left.fill(0.0);
         left[self.token_in] = self.amount_in as f64;
         for pool in self.open.iter().copied() {
-            let side = &self.sides[pool];
-            for (i, zero_for_one) in [(0, true), (1, false)] {
-                let (from, to) = (side.tokens[i], side.tokens[1 - i]);
-                let rate = price[from] / price[to];
-                if side.rate[i] > rate {
-                    let trade = side.pool.trade_to(rate, zero_for_one, &side.near[i]);
-                    left[from] -= trade.input;
-                    left[to] += trade.output;
-                    plans.push(Plan {
-                        pool,
-                        from,
-                        to,
-                        trade,
-                    });
-                    break;
-                }
+            if let Some(plan) = self.plan(pool, price) {
+                left[plan.from] -= plan.trade.input;
+                left[plan.to] += plan.trade.output;
+                plans.push(plan);
             }
         }
+    }
+
+    /// What a pool trades at `price`, if anything.
+    fn plan(&self, pool: usize, price: &[f64]) -> Option<Plan> {
+        let side = &self.sides[pool];
+        let one_way = |i: usize| {
+            let (from, to) = (side.tokens[i], side.tokens[1 - i]);
+            let rate = price[from] / price[to];
+            (side.rate[i] > rate).then(|| Plan {
+                pool,
+                from,
+                to,
+                trade: side.pool.trade_to(rate, i == 0, &side.near[i]),
+            })
+        };
+        one_way(0).or_else(|| one_way(1))
     }
 
     /// Moves the prices until nothing is left over but output token.
@@ -626,8 +687,8 @@ impl<'a> Search<'a> {
     /// Most output token any route could pay, by weak duality. Holds at any prices. `plans` are
     /// the trades at those prices.
     fn bound(&self, price: &[f64], plans: &[Plan]) -> f64 {
-        let gain = |p: &Plan| price[p.to] * p.trade.output - price[p.from] * p.trade.input;
-        price[self.token_in] * self.amount_in as f64 + plans.iter().map(gain).sum::<f64>()
+        let gain: f64 = plans.iter().map(|p| surplus(p, price)).sum();
+        price[self.token_in] * self.amount_in as f64 + gain
     }
 
     /// Whole amounts for the plans, quoted exactly, in an order that can be executed. Also the

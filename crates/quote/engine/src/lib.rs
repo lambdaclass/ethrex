@@ -7,7 +7,8 @@
 //! A new block only touches the pools its logs bloom names. A swap costs two storage reads,
 //! because the pool keeps its tables. Only a pool whose liquidity changed is loaded again.
 //!
-//! V2 and V3 pools are found in their factories. V4 has none, and a pool's id is a hash of its
+//! V2 and V3 pools are found in their factories, and so are those of exchanges that run the same
+//! code or swap by the same rules. V4 has none, and a pool's id is a hash of its
 //! settings. So the engine tries the usual settings, and then learns ids from the events of
 //! recent and new blocks. The V4 position manager remembers the settings behind an id.
 //!
@@ -15,6 +16,7 @@
 //! now and then, and from a short list of older pools.
 
 mod curve;
+mod fee;
 mod load;
 mod v4;
 
@@ -51,15 +53,106 @@ const BURN: H256 = H256(hex(
 /// V4 uses address zero for ETH itself. Quotes count it as WETH, one for one.
 pub const WETH: Address = ethrex_common::H160(hex(b"c02aaa39b223fe8d0a0e5c4f27ead9083c756cc2"));
 
-const V2_FACTORY: Address = ethrex_common::H160(hex(b"5c69bee701ef814a2b6a3edd4b1652cb9cc5aa6f"));
-const V3_FACTORY: Address = ethrex_common::H160(hex(b"1f98431c8ad98523631ae4a59f267346ea31f984"));
 /// The contract that holds every V4 pool.
 const V4_MANAGER: Address = ethrex_common::H160(hex(b"000000000004444c5dc75cb358380d2e3de08a90"));
-/// `getPair` in the V2 factory and `getPool` in the V3 factory.
-const GET_PAIR: u64 = 2;
-const GET_POOL: u64 = 5;
-/// V3 fee tiers with their tick spacing.
+
+/// Who runs a pool, where several exchanges share its design.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Exchange {
+    Uniswap,
+    Sushi,
+    Pancake,
+    /// V3 with fees that change every block, by the makers of Aerodrome and Velodrome.
+    Slipstream,
+}
+
+/// A contract that lists pools by their two tokens, in the mapping at `slot`.
+struct Factory {
+    exchange: Exchange,
+    address: Address,
+    slot: u64,
+}
+
+const V2_FACTORIES: [Factory; 2] = [
+    Factory {
+        exchange: Exchange::Uniswap,
+        address: ethrex_common::H160(hex(b"5c69bee701ef814a2b6a3edd4b1652cb9cc5aa6f")),
+        slot: 2,
+    },
+    Factory {
+        exchange: Exchange::Sushi,
+        address: ethrex_common::H160(hex(b"c0aee478e3658e2610c5f7a4a2e1777ce9e4f2ac")),
+        slot: 3,
+    },
+];
+
+/// The fees each V3 exchange offers, with their tick spacing. Pools are listed by fee.
 const TIERS: [(u32, i32); 4] = [(100, 1), (500, 10), (3_000, 60), (10_000, 200)];
+const PANCAKE_TIERS: [(u32, i32); 4] = [(100, 1), (500, 10), (2_500, 50), (10_000, 200)];
+/// Slipstream lists its pools by tick spacing, whatever their fee.
+const SLIPSTREAM_SPACINGS: [i32; 7] = [1, 10, 50, 100, 150, 200, 250];
+
+const V3_FACTORIES: [Factory; 4] = [
+    Factory {
+        exchange: Exchange::Uniswap,
+        address: ethrex_common::H160(hex(b"1f98431c8ad98523631ae4a59f267346ea31f984")),
+        slot: 5,
+    },
+    Factory {
+        exchange: Exchange::Sushi,
+        address: ethrex_common::H160(hex(b"baceb8ec6b9355dfc0269c18bac9d6e2bdc29c4f")),
+        slot: 5,
+    },
+    Factory {
+        exchange: Exchange::Pancake,
+        address: ethrex_common::H160(hex(b"0bfbcf9fa4f9c56b0f40a671ad40e0805a091865")),
+        slot: 2,
+    },
+    Factory {
+        exchange: Exchange::Slipstream,
+        address: ethrex_common::H160(hex(b"f4fd2e6c5b60c5b365cd1b96dd6245e6d60414c2")),
+        slot: 19,
+    },
+];
+
+impl Factory {
+    /// The pool of two tokens, in order. `tier` tells apart V3 pools of the same tokens.
+    fn pool(
+        &self,
+        view: &StateView,
+        [token0, token1]: [Address; 2],
+        tier: Option<u64>,
+    ) -> Result<Option<Address>, QuoteError> {
+        let mut key = load::mapping(token0.into(), load::index(self.slot));
+        key = load::mapping(token1.into(), key);
+        if let Some(tier) = tier {
+            key = load::mapping(load::index(tier), key);
+        }
+        let word = load::read(view, self.address, key)?;
+        let address = Address::from(H256(word.to_big_endian()));
+        Ok(Some(address).filter(|address| !address.is_zero()))
+    }
+
+    /// The settings a V3 pool can have here, each with the key it is listed by.
+    fn tiers(&self) -> Vec<(u64, Kind)> {
+        let kind = |fee, spacing| Kind::V3 {
+            exchange: self.exchange,
+            fee,
+            spacing,
+        };
+        let by_fee = |tiers: [(u32, i32); 4]| {
+            tiers.map(|(fee, spacing)| (u64::from(fee), kind(fee, spacing)))
+        };
+        match self.exchange {
+            Exchange::Uniswap | Exchange::Sushi => by_fee(TIERS).to_vec(),
+            Exchange::Pancake => by_fee(PANCAKE_TIERS).to_vec(),
+            // The fee is asked for later.
+            Exchange::Slipstream => SLIPSTREAM_SPACINGS
+                .map(|spacing| (u64::from(spacing.unsigned_abs()), kind(0, spacing)))
+                .to_vec(),
+        }
+    }
+}
 
 const fn hex<const N: usize>(s: &[u8]) -> [u8; N] {
     const fn digit(c: u8) -> u8 {
@@ -87,8 +180,12 @@ pub enum QuoteError {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
-    V2,
+    V2 {
+        exchange: Exchange,
+    },
+    /// `fee` is what a swap in the next block pays.
     V3 {
+        exchange: Exchange,
         fee: u32,
         spacing: i32,
     },
@@ -330,7 +427,8 @@ struct Known {
 }
 
 impl QuoteEngine {
-    /// An engine for the Uniswap V2, V3 and V4 and Curve pools of each token pair. It has no snapshot until the first successful [`Self::update`].
+    /// An engine for the pools of each token pair. It has no snapshot until the first
+    /// successful [`Self::update`].
     pub fn new(store: Store, pairs: &[(Address, Address)]) -> Self {
         let mut pairs: Vec<_> = pairs
             .iter()
@@ -436,6 +534,7 @@ impl QuoteEngine {
                 pools.extend(source.pools(&self.pairs, &stable));
             }
         }
+        set_fees(&self.store, &head, &mut pools)?;
         let snapshot = Arc::new(Snapshot::new(head.number, hash, pools));
         self.current.store(Some(Arc::clone(&snapshot)));
         // Only now, so that looking for new pools never holds back the known ones.
@@ -624,6 +723,46 @@ fn view_at(store: &Store, header: &BlockHeader) -> Result<StateView, QuoteError>
         .ok_or(QuoteError::StateUnavailable(header.number))
 }
 
+/// Gives the pools with moving fees the ones of the next block. A pool that does not tell its
+/// fee cannot be quoted, and is dropped.
+fn set_fees(store: &Store, head: &BlockHeader, pools: &mut Vec<Pool>) -> Result<(), QuoteError> {
+    let moving = |pool: &Pool| {
+        matches!(
+            pool.kind,
+            Kind::V3 {
+                exchange: Exchange::Slipstream,
+                ..
+            }
+        )
+    };
+    let asked: Vec<Address> = pools
+        .iter()
+        .filter(|p| moving(p))
+        .map(|p| p.address)
+        .collect();
+    let mut fees = fee::next(store, head, &asked)?.into_iter();
+    pools.retain_mut(|pool| {
+        if !moving(pool) {
+            return true;
+        }
+        let (Some(Some(now)), Kind::V3 { fee, .. }, State::V3(v3)) =
+            (fees.next(), &mut pool.kind, &mut pool.state)
+        else {
+            warn!(pool = ?pool.address, "Pool left out: it does not tell its fee");
+            return false;
+        };
+        if v3.fees() != [now; 2] {
+            let Some(changed) = v3.with_fees([now; 2]) else {
+                warn!(pool = ?pool.address, fee = now, "Pool left out: fee out of range");
+                return false;
+            };
+            (*fee, *v3) = (now, changed);
+        }
+        true
+    });
+    Ok(())
+}
+
 fn load_all(
     store: &Store,
     pairs: &[(Address, Address)],
@@ -633,15 +772,6 @@ fn load_all(
     let view = view_at(store, head)?;
     let mut pools = Vec::new();
     for (token0, token1) in pairs.iter().copied() {
-        let entry = |factory: Address, slot: u64, fee: Option<u32>| {
-            let mut key = load::mapping(token0.into(), load::index(slot));
-            key = load::mapping(token1.into(), key);
-            if let Some(fee) = fee {
-                key = load::mapping(load::index(fee.into()), key);
-            }
-            let word = load::read(&view, factory, key)?;
-            Ok::<_, QuoteError>(Address::from(H256(word.to_big_endian())))
-        };
         let mut add = |address, kind, state| {
             pools.push(Pool {
                 address,
@@ -651,21 +781,27 @@ fn load_all(
                 state,
             });
         };
-        let address = entry(V2_FACTORY, GET_PAIR, None)?;
-        if !address.is_zero() {
-            add(address, Kind::V2, State::V2(load::v2(&view, address)?));
-        }
-        for (fee, spacing) in TIERS {
-            let address = entry(V3_FACTORY, GET_POOL, Some(fee))?;
-            let kind = Kind::V3 { fee, spacing };
-            let place = load::Place::new(address, kind);
-            // A pool can exist without a price.
-            if address.is_zero() || load::price(&view, &place)?.sqrt_price.is_zero() {
-                continue;
+        for factory in &V2_FACTORIES {
+            if let Some(address) = factory.pool(&view, [token0, token1], None)? {
+                let exchange = factory.exchange;
+                let state = State::V2(load::v2(&view, address)?);
+                add(address, Kind::V2 { exchange }, state);
             }
-            add(address, kind, State::V3(load::v3(&view, &place)?));
+        }
+        for factory in &V3_FACTORIES {
+            for (tier, kind) in factory.tiers() {
+                let Some(address) = factory.pool(&view, [token0, token1], Some(tier))? else {
+                    continue;
+                };
+                let place = load::Place::new(address, kind);
+                // A pool can exist without a price.
+                if !load::price(&view, &place)?.sqrt_price.is_zero() {
+                    add(address, kind, State::V3(load::v3(&view, &place)?));
+                }
+            }
         }
     }
+    set_fees(store, head, &mut pools)?;
     let usual = pairs.iter().flat_map(v4::Key::usual);
     let mut keys: BTreeMap<H256, v4::Key> = usual.map(|key| (key.id(), key)).collect();
     keys.extend(known.v4.pools.iter().map(|(id, key)| (*id, *key)));

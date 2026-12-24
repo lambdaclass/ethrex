@@ -18,7 +18,7 @@ use ethrex_common::{
     utils::keccak,
 };
 use ethrex_crypto::{Crypto, NativeCrypto};
-use ethrex_quote_engine::{Kind, QuoteEngine, State, Update};
+use ethrex_quote_engine::{Exchange, Kind, QuoteEngine, State, Update};
 use ethrex_storage::{EngineType, Store};
 use ethrex_vm::{Evm, ExecutionResult, backends::ExecutionGasCap};
 use secp256k1::{Message, PublicKey, SECP256K1, SecretKey};
@@ -376,7 +376,7 @@ impl Chain {
             (WETH, USDC)
         };
         let (to, data, at) = match kind {
-            Kind::V2 => (
+            Kind::V2 { .. } => (
                 V2_ROUTER,
                 format!("d06ca61f{amount:064x}{:064x}{:064x}{a:0>64}{b:0>64}", 64, 2),
                 96,
@@ -620,7 +620,7 @@ async fn quotes_follow_the_chain() {
         .unwrap()
         .pools
         .iter()
-        .find(|p| p.kind == Kind::V2)
+        .find(|p| matches!(p.kind, Kind::V2 { .. }))
         .unwrap()
         .quote(20 * E18, false)
         .unwrap();
@@ -1109,4 +1109,185 @@ async fn curve_quotes_follow_the_chain() {
     assert_eq!(engine.update().unwrap().loaded, 5);
     compared += check_curve(&chain, &engine, &side);
     println!("Curve quotes compared with real swaps: {compared}, all equal");
+}
+
+/// Like [`EXECUTOR`], for pools that call back by PancakeSwap's name.
+const PANCAKE_EXECUTOR: &str = "4444444444444444444444444444444444444444";
+
+/// One USDC/WETH pool of each exchange that shares Uniswap's design, with the contracts that
+/// set Slipstream's fee. The clock starts at the block they were read at.
+fn relatives_genesis() -> (Genesis, BTreeMap<String, String>) {
+    let mut genesis = genesis();
+    let file: Value =
+        serde_json::from_slice(&std::fs::read(format!("{DATA}uniswap-relatives.json")).unwrap())
+            .unwrap();
+    genesis.timestamp = file["timestamp"].as_u64().unwrap();
+    // Only these exchanges' pools.
+    for factory in [
+        "5c69bee701ef814a2b6a3edd4b1652cb9cc5aa6f",
+        "1f98431c8ad98523631ae4a59f267346ea31f984",
+        V4_MANAGER,
+        V4_POSITIONS,
+    ] {
+        genesis
+            .alloc
+            .get_mut(&address(factory))
+            .unwrap()
+            .storage
+            .clear();
+    }
+    for a in file["accounts"].as_array().unwrap() {
+        let storage = a["storage"].as_object().unwrap().iter();
+        let account = GenesisAccount {
+            code: hex::decode(unhex(&a["code"])).unwrap().into(),
+            storage: storage
+                .map(|(slot, value)| {
+                    let slot = U256::from_str_radix(slot.trim_start_matches("0x"), 16).unwrap();
+                    (slot, number(value))
+                })
+                .collect(),
+            balance: U256::zero(),
+            nonce: 1,
+        };
+        genesis.alloc.insert(address(unhex(&a["address"])), account);
+    }
+    let pancake = GenesisAccount {
+        code: hex::decode(EXECUTOR_CODE.trim().replace("fa461e33", "23a69e75"))
+            .unwrap()
+            .into(),
+        nonce: 1,
+        ..genesis.alloc[&address(EXECUTOR)].clone()
+    };
+    genesis.alloc.insert(address(PANCAKE_EXECUTOR), pancake);
+    let pools: BTreeMap<String, String> = file["pools"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .map(|(name, pool)| (name.clone(), unhex(pool).to_owned()))
+        .collect();
+    let pair = &genesis.alloc[&address(&pools["sushi2"])];
+    let reserves = pair.storage[&U256::from(8)];
+    let low = (U256::one() << 112) - 1;
+    for (token, balances, held) in [
+        (USDC, 9, reserves & low),
+        (WETH, 3, (reserves >> 112) & low),
+    ] {
+        let slots = &mut genesis.alloc.get_mut(&address(token)).unwrap().storage;
+        for holder in [
+            &pools["sushi3"],
+            &pools["cake3"],
+            &pools["slip"],
+            PANCAKE_EXECUTOR,
+        ] {
+            slots.insert(
+                slot_of(address(holder).into(), balances),
+                U256::one() << 100,
+            );
+        }
+        slots.insert(slot_of(address(&pools["sushi2"]).into(), balances), held);
+    }
+    (genesis, pools)
+}
+
+/// Compares every V3 pool with the swap itself, made in the block after `header`. Returns how
+/// many quotes were compared, and Slipstream's fee.
+fn check_relatives(chain: &Chain, engine: &QuoteEngine, header: &BlockHeader) -> (usize, u32) {
+    let snapshot = engine.snapshot().unwrap();
+    assert_eq!(snapshot.hash, header.hash());
+    assert_eq!(snapshot.pools.len(), 4);
+    let next = BlockHeader {
+        number: header.number + 1,
+        timestamp: header.timestamp + 12,
+        ..header.clone()
+    };
+    let (mut compared, mut moving_fee) = (0, 0);
+    for pool in &snapshot.pools {
+        let (Kind::V3 { exchange, fee, .. }, State::V3(v3)) = (pool.kind, &pool.state) else {
+            continue;
+        };
+        let executor = match exchange {
+            Exchange::Pancake => PANCAKE_EXECUTOR,
+            _ => EXECUTOR,
+        };
+        if exchange == Exchange::Slipstream {
+            moving_fee = fee;
+        }
+        for zero_for_one in [true, false] {
+            let max = v3.max_in(zero_for_one);
+            for i in 1..=40 {
+                let amount = ((max as f64).powf(f64::from(i) / 40.0) as u128).clamp(1, max);
+                let call = swap(zero_for_one, amount);
+                let data = format!("{:0>24}{:x}{call}", "", pool.address);
+                let (_, logs) = chain.simulate(&next, sender(), executor, &data);
+                let log = logs
+                    .iter()
+                    .rfind(|log| log.address == pool.address)
+                    .unwrap();
+                let amounts = [0, 32].map(|at| U256::from_big_endian(&log.data[at..at + 32]));
+                let [paid, out] = if zero_for_one {
+                    amounts
+                } else {
+                    [amounts[1], amounts[0]]
+                };
+                let out = (!out).overflowing_add(U256::one()).0.low_u128();
+                assert_eq!(paid, U256::from(amount));
+                assert_eq!(
+                    pool.quote(amount, zero_for_one),
+                    Some(out),
+                    "{:?} {amount} {zero_for_one} block {}",
+                    pool.kind,
+                    header.number
+                );
+                compared += 1;
+            }
+        }
+    }
+    (compared, moving_fee)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn quotes_of_other_exchanges_follow_the_chain() {
+    let dir = tempfile::tempdir().unwrap();
+    let (genesis, pools) = relatives_genesis();
+    let chain = Chain::new(dir.path(), genesis).await;
+    let mut head = chain.store.get_block_header(0).unwrap().unwrap();
+    let engine = QuoteEngine::new(chain.store.clone(), &[(address(WETH), address(USDC))]);
+    engine.update().unwrap();
+    let (mut compared, first) = check_relatives(&chain, &engine, &head);
+    let mut fees = vec![first];
+    let slip: &'static str = pools["slip"].clone().leak();
+    let sushi: &'static str = pools["sushi3"].clone().leak();
+    let pair: &'static str = pools["sushi2"].clone().leak();
+    let sale = engine.snapshot().unwrap().pools[0]
+        .quote(5 * E18, false)
+        .unwrap();
+    let pay = format!("a9059cbb{pair:0>64}{:064x}", 5 * E18);
+    let [_, (_, take)] = v2_sale(0, sale);
+    let steps: Vec<Vec<Call>> = vec![
+        vec![(slip, swap(false, 20 * E18))],
+        vec![],
+        vec![(slip, swap(false, 60 * E18)), (sushi, swap(false, 5 * E18))],
+        vec![(WETH, pay), (pair, take)],
+        vec![],
+        vec![(slip, swap(true, 200_000_000_000))],
+        vec![(slip, swap(true, 10_000_000)), (slip, swap(false, E18))],
+        vec![],
+        vec![],
+        vec![(slip, swap(false, 10 * E18))],
+    ];
+    let mut times = Vec::new();
+    for calls in steps {
+        head = chain.block(&head, &calls).await;
+        chain.commit(&head).await;
+        let t = Instant::now();
+        engine.update().unwrap();
+        times.push(t.elapsed());
+        let (more, fee) = check_relatives(&chain, &engine, &head);
+        compared += more;
+        fees.push(fee);
+    }
+    println!("quotes of other exchanges compared with real swaps: {compared}, all equal");
+    println!("Slipstream fee by block: {fees:?}, updates {times:?}");
+    fees.dedup();
+    assert!(fees.len() > 2, "the fee never moved");
 }

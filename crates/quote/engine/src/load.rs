@@ -1,6 +1,6 @@
-//! Reads Uniswap pool state straight from contract storage.
+//! Reads the state of Uniswap pools and their relatives straight from contract storage.
 
-use crate::{Kind, QuoteError};
+use crate::{Exchange, Kind, QuoteError};
 use ethrex_common::{Address, H256, U256, utils::keccak};
 use ethrex_quote::{
     V2Pool, V3Pool,
@@ -13,11 +13,12 @@ const MAX_TICK: i32 = 887_272;
 /// price change of about 65%.
 const REACH: i32 = 5_000;
 
-/// Storage slots of the V3 pool contract.
-const SLOT0: u64 = 0;
-const LIQUIDITY: u64 = 4;
-const TICKS: u64 = 5;
-const TICK_BITMAP: u64 = 6;
+/// Storage slots of the V3 pool contract: price, liquidity, ticks and tick bitmap.
+const V3_SLOTS: [u64; 4] = [0, 4, 5, 6];
+/// PancakeSwap keeps a wider protocol fee, which takes a slot of its own.
+const PANCAKE_SLOTS: [u64; 4] = [0, 5, 6, 7];
+/// These pools are proxies, so what V3 has in its code comes first.
+const SLIPSTREAM_SLOTS: [u64; 4] = [6, 13, 14, 15];
 /// Storage slot of the V2 pair holding both reserves.
 const RESERVES: u64 = 8;
 /// Storage slot of the V4 pool manager's mapping of pools.
@@ -73,7 +74,17 @@ impl Place {
                 let base = mapping(id, index(V4_POOLS));
                 (base, [3, 4, 5].map(|n| after(base, n)))
             }
-            _ => (index(SLOT0), [LIQUIDITY, TICKS, TICK_BITMAP].map(index)),
+            Kind::V3 { exchange, .. } => {
+                let [slot0, rest @ ..] = match exchange {
+                    Exchange::Uniswap | Exchange::Sushi => V3_SLOTS,
+                    Exchange::Pancake => PANCAKE_SLOTS,
+                    Exchange::Slipstream => SLIPSTREAM_SLOTS,
+                }
+                .map(index);
+                (slot0, rest)
+            }
+            // These have no price of this sort.
+            Kind::V2 { .. } | Kind::Curve { .. } => (index(0), [index(0); 3]),
         };
         Self {
             address,
@@ -105,7 +116,7 @@ pub(crate) fn price(view: &StateView, at: &Place) -> Result<Price, QuoteError> {
     // An `int24`: move its sign bit to the top, then shift back.
     let tick = ((low(slot0 >> 160, 24).low_u32() << 8) as i32) >> 8;
     let fees = match at.kind {
-        Kind::V2 | Kind::Curve { .. } => [3_000; 2],
+        Kind::V2 { .. } | Kind::Curve { .. } => [3_000; 2],
         Kind::V3 { fee, .. } => [fee; 2],
         Kind::V4 { .. } => v4_fees(
             low(slot0 >> 208, 24).low_u32(),

@@ -172,6 +172,25 @@ impl V3Pool {
         (agrees(&self.tables.down, down) && agrees(&self.tables.up, up)).then(|| pool.prepared())
     }
 
+    /// The same pool charging other fees. Costs a step per tick, but no reads. `None` if that
+    /// takes the amounts beyond 128 bits: the pool has to be loaded again.
+    pub fn with_fees(&self, fees: Fees) -> Option<Self> {
+        if fees.iter().any(|fee| *fee >= FEE_UNIT) {
+            return None;
+        }
+        let pool = Self {
+            tables: Arc::new(Tables {
+                fees,
+                down: self.tables.down.with_fee(fees[0], true)?,
+                up: self.tables.up.with_fee(fees[1], false)?,
+            }),
+            sqrt_price: self.sqrt_price,
+            down: Next::new(self.down.index),
+            up: Next::new(self.up.index),
+        };
+        Some(pool.prepared())
+    }
+
     fn side(&self, zero_for_one: bool) -> (&Table, usize, Step) {
         let (t, next) = if zero_for_one {
             (&self.tables.down, self.down)
@@ -506,6 +525,21 @@ impl Table {
         }
         let index = index.unwrap_or(t.end.len());
         Some((t, index))
+    }
+
+    fn with_fee(&self, fee: u32, down: bool) -> Option<Self> {
+        let mut cost = vec![0u128; self.cost.len().min(2)];
+        for (ends, liquidity) in self.end.windows(2).zip(self.liquidity.get(1..)?) {
+            let (step, _) = full_step(ends[0], ends[1], *liquidity, fee, down)?;
+            cost.push(cost.last()?.checked_add(step)?);
+        }
+        Some(Self {
+            end: self.end.clone(),
+            root: self.root.clone(),
+            liquidity: self.liquidity.clone(),
+            cost,
+            out: self.out.clone(),
+        })
     }
 }
 

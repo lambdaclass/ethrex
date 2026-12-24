@@ -154,11 +154,26 @@ fn main() {
         .enumerate()
         .flat_map(|(i, (pool, p))| edges_of(pool, p).into_iter().map(move |e| (i, e)))
         .unzip();
-    let uniswap: Vec<Edge> = edges
-        .iter()
-        .copied()
-        .filter(|e| !matches!(e.pool, AnyPool::Stable { .. }))
-        .collect();
+    // The same pools without some of the exchanges.
+    let venue = |i: usize| match listed[i].get("venue") {
+        Some(name) => name.as_str().expect("venue"),
+        None if listed[i]["stable"] == true => "curve",
+        None => "uni",
+    };
+    let without = |names: &[&str]| -> Vec<Edge> {
+        let kept = from_pool.iter().zip(&edges);
+        kept.filter(|(i, _)| !names.contains(&venue(**i)))
+            .map(|(_, e)| *e)
+            .collect()
+    };
+    const GROUPS: [&[&str]; 5] = [
+        &["curve"],
+        &["sushi"],
+        &["cake"],
+        &["slip"],
+        &["sushi", "cake", "slip"],
+    ];
+    let others = GROUPS.map(without);
     let decimals = |t: usize| match names[t] {
         "USDC" | "USDT" => 6,
         "WBTC" => 8,
@@ -178,7 +193,7 @@ fn main() {
     );
     println!("gain over the best single pool and the best single path of up to 3 pools, in bps");
     println!(
-        "{:<18}{:>12} {:>10} {:>10} {:>5} {:>9}  after gas: {:>10} {:>5} {:>9}  Curve adds",
+        "{:<18}{:>12} {:>10} {:>10} {:>5} {:>9}  after gas: {:>10} {:>5} {:>9}  added by Curve, Sushi, Pancake, Aerodrome, last three",
         "trade", "amount", "vs pool", "vs path", "legs", "us", "vs path", "legs", "us"
     );
     let mut legs = Vec::new();
@@ -238,12 +253,15 @@ fn main() {
             net >= paid_path as f64 * (1.0 - 1e-9),
             "{from} {to} {dollars} after gas"
         );
-        // After gas, the same trade without Curve.
-        let without = route(&uniswap, a, b, amount, leg_cost, &[]).map_or(0.0, |r| {
-            r.amount_out as f64 - leg_cost as f64 * r.legs.len() as f64
+        // What an exchange adds, after gas.
+        let adds = others.each_ref().map(|edges| {
+            let less = route(edges, a, b, amount, leg_cost, &[]).map_or(0.0, |r| {
+                r.amount_out as f64 - leg_cost as f64 * r.legs.len() as f64
+            });
+            format!("{:>9.2}", (net / less - 1.0) * 1e4)
         });
         println!(
-            "{:<18}{:>12.4} {:>10.2} {:>10.2} {:>5} {:>9.1}             {:>10.2} {:>5} {:>9.1} {:>11.2}",
+            "{:<18}{:>12.4} {:>10.2} {:>10.2} {:>5} {:>9.1}             {:>10.2} {:>5} {:>9.1} {}",
             format!("{from}->{to}"),
             amount as f64 / 10f64.powi(decimals(a) as i32),
             bps(free.amount_out as f64, single),
@@ -253,7 +271,7 @@ fn main() {
             bps(net, paid_path),
             paid.legs.len(),
             paid_time,
-            (net / without - 1.0) * 1e4,
+            adds.join(""),
         );
         logs[0] += time.ln();
         logs[1] += paid_time.ln();
