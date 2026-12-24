@@ -26,6 +26,8 @@ use std::time::{Duration, Instant};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
+    sync::Semaphore,
+    time::timeout,
 };
 use tracing::{debug, error, info, warn};
 
@@ -88,6 +90,29 @@ struct BatchToProve {
     input: ProverInputData,
 }
 
+/// Bounds what a client can make the coordinator hold, because anybody who reaches its port can be
+/// one: up to `max_bytes` for each of the `slots`, for as long as `timeout`.
+#[derive(Clone)]
+struct RequestLimits {
+    /// The largest message there can be. The largest valid ones are proofs of a few MiB, which take
+    /// up to four times as much in JSON.
+    max_bytes: u64,
+    /// How long a client has to get a slot and send all of its message.
+    timeout: Duration,
+    /// How many messages can be read at the same time. A slot is taken until the message is parsed.
+    slots: Arc<Semaphore>,
+}
+
+impl Default for RequestLimits {
+    fn default() -> Self {
+        Self {
+            max_bytes: 64 * 1024 * 1024,
+            timeout: Duration::from_secs(60),
+            slots: Arc::new(Semaphore::new(16)),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct ProofCoordinator {
     eth_client: EthClient,
@@ -102,6 +127,7 @@ pub struct ProofCoordinator {
     assignments: Arc<std::sync::Mutex<Assignments>>,
     next_claim_id: Arc<AtomicU64>,
     prover_timeout: Duration,
+    request_limits: RequestLimits,
 }
 
 #[actor(protocol = ProofCoordinatorProtocol, allow_shared_state)]
@@ -144,6 +170,7 @@ impl ProofCoordinator {
             assignments: Arc::new(std::sync::Mutex::new(HashMap::new())),
             next_claim_id: Arc::default(),
             prover_timeout: Duration::from_millis(config.proof_coordinator.prover_timeout_ms),
+            request_limits: RequestLimits::default(),
         })
     }
 
@@ -378,7 +405,7 @@ impl ProofCoordinator {
         if !self.needed_proof_types.contains(&prover_type) {
             info!("{prover_type} proof is not needed, rejecting prover");
             let response = ProofData::ProverTypeNotNeeded { prover_type };
-            send_response(stream, &response).await?;
+            self.send_response(stream, &response).await?;
             return Ok(());
         }
 
@@ -388,10 +415,12 @@ impl ProofCoordinator {
             // Distinguish "wrong version" from "no work available" so the
             // prover client knows whether its binary is outdated.
             if commit_hash != self.git_commit_hash {
-                send_response(stream, &ProofData::version_mismatch()).await?;
+                self.send_response(stream, &ProofData::version_mismatch())
+                    .await?;
                 info!("VersionMismatch sent");
             } else {
-                send_response(stream, &ProofData::empty_input_response()).await?;
+                self.send_response(stream, &ProofData::empty_input_response())
+                    .await?;
                 info!("Empty InputResponse sent (no work available)");
             }
             return Ok(());
@@ -409,7 +438,7 @@ impl ProofCoordinator {
             format,
             batch_to_prove.seal_generation,
         );
-        send_response(stream, &response).await?;
+        self.send_response(stream, &response).await?;
         info!("InputResponse sent for batch number: {batch_number}");
 
         Ok(())
@@ -435,7 +464,8 @@ impl ProofCoordinator {
             );
         }
 
-        send_response(stream, &ProofData::proof_submit_ack(id)).await?;
+        self.send_response(stream, &ProofData::proof_submit_ack(id))
+            .await?;
         info!("ProofSubmit ACK sent");
         Ok(())
     }
@@ -542,9 +572,51 @@ impl ProofCoordinator {
 
         let response = ProofData::prover_setup_ack();
 
-        send_response(stream, &response).await?;
+        self.send_response(stream, &response).await?;
         info!("ProverSetupACK sent");
         Ok(())
+    }
+
+    /// Reads and parses the message of a client. An error if it goes past any of the limits.
+    async fn read_request(
+        &self,
+        stream: &mut TcpStream,
+    ) -> Result<serde_json::Result<ProofData<ProverInputData>>, ProofCoordinatorError> {
+        let limits = &self.request_limits;
+        let request = async {
+            let _slot = limits
+                .slots
+                .acquire()
+                .await
+                .map_err(|e| ProofCoordinatorError::InternalError(e.to_string()))?;
+            let mut buffer = Vec::new();
+            // One more, to tell a message that ends at the limit from one that goes on.
+            let read = stream
+                .take(limits.max_bytes.saturating_add(1))
+                .read_to_end(&mut buffer)
+                .await?;
+            if u64::try_from(read).map_or(true, |read| read > limits.max_bytes) {
+                return Err(ProofCoordinatorError::RequestTooLarge(limits.max_bytes));
+            }
+            Ok(serde_json::from_slice(&buffer))
+        };
+        timeout(limits.timeout, request)
+            .await
+            .map_err(|_| ProofCoordinatorError::RequestTimeout(limits.timeout))?
+    }
+
+    /// Gives up after the time that a prover has for a batch: from then on another one can take the
+    /// batch that the response is about.
+    async fn send_response(
+        &self,
+        stream: &mut TcpStream,
+        response: &ProofData<ProverInputData>,
+    ) -> Result<(), ProofCoordinatorError> {
+        let buffer = serde_json::to_vec(response)?;
+        timeout(self.prover_timeout, stream.write_all(&buffer))
+            .await
+            .map_err(|_| ProofCoordinatorError::ResponseTimeout(self.prover_timeout))?
+            .map_err(ProofCoordinatorError::ConnectionError)
     }
 }
 
@@ -594,14 +666,10 @@ impl ConnectionHandler {
         &mut self,
         stream: Arc<TcpStream>,
     ) -> Result<(), ProofCoordinatorError> {
-        let mut buffer = Vec::new();
         // TODO: This should be fixed in https://github.com/lambdaclass/ethrex/issues/3316
         // (stream should not be wrapped in an Arc)
         if let Some(mut stream) = Arc::into_inner(stream) {
-            stream.read_to_end(&mut buffer).await?;
-
-            let data: Result<ProofData<ProverInputData>, _> = serde_json::from_slice(&buffer);
-            match data {
+            match self.proof_coordinator.read_request(&mut stream).await? {
                 Ok(ProofData::InputRequest {
                     commit_hash,
                     prover_type,
@@ -654,23 +722,11 @@ impl ConnectionHandler {
     }
 }
 
-async fn send_response(
-    stream: &mut TcpStream,
-    response: &ProofData<ProverInputData>,
-) -> Result<(), ProofCoordinatorError> {
-    let buffer = serde_json::to_vec(response)?;
-    stream
-        .write_all(&buffer)
-        .await
-        .map_err(ProofCoordinatorError::ConnectionError)?;
-    Ok(())
-}
-
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::panic)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
-    use ethrex_common::types::batch::Batch;
+    use ethrex_common::types::{batch::Batch, block_execution_witness::ExecutionWitness};
     use ethrex_l2_common::prover::ProofBytes;
     use ethrex_storage_rollup::{EngineTypeRollup, SQLStore};
 
@@ -698,6 +754,7 @@ mod tests {
             assignments: Default::default(),
             next_claim_id: Default::default(),
             prover_timeout: Duration::from_secs(3600),
+            request_limits: RequestLimits::default(),
         }
     }
 
@@ -743,19 +800,34 @@ mod tests {
         Some(proof.proof)
     }
 
+    /// The two ends of a connection, the one of the client first.
+    async fn connect() -> (TcpStream, Arc<TcpStream>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (stream, _) = listener.accept().await.unwrap();
+        (client, Arc::new(stream))
+    }
+
+    async fn handle(
+        coordinator: &ProofCoordinator,
+        stream: Arc<TcpStream>,
+    ) -> Result<(), ProofCoordinatorError> {
+        let mut handler = ConnectionHandler::new(coordinator.clone());
+        let handled = handler.handle_connection(stream);
+        // No limit of these tests is close to this.
+        timeout(Duration::from_secs(60), handled)
+            .await
+            .expect("the connection is still being handled")
+    }
+
     /// Sends `message` to the coordinator as a prover does, and returns the response.
     async fn send(coordinator: &ProofCoordinator, message: &[u8]) -> ProofData<ProverInputData> {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let mut prover = TcpStream::connect(listener.local_addr().unwrap())
-            .await
-            .unwrap();
+        let (mut prover, stream) = connect().await;
         prover.write_all(message).await.unwrap();
         prover.shutdown().await.unwrap();
-        let (stream, _) = listener.accept().await.unwrap();
-        ConnectionHandler::new(coordinator.clone())
-            .handle_connection(Arc::new(stream))
-            .await
-            .unwrap();
+        handle(coordinator, stream).await.unwrap();
         let mut response = Vec::new();
         prover.read_to_end(&mut response).await.unwrap();
         serde_json::from_slice(&response).unwrap()
@@ -782,6 +854,121 @@ mod tests {
         let response = send(coordinator, &serde_json::to_vec(&proof).unwrap()).await;
         // Otherwise the prover would take it for an error.
         assert!(matches!(response, ProofData::ProofSubmitACK { id } if id == number));
+    }
+
+    /// The client doesn't close the connection, so the coordinator has to stop reading by itself.
+    #[tokio::test]
+    async fn a_request_past_the_size_limit_is_rejected_without_reading_the_rest() {
+        let mut coordinator = coordinator().await;
+        let request = ProofData::<ProverInputData>::input_request(VERSION.to_owned(), PROVER);
+        let request = serde_json::to_vec(&request).unwrap();
+        let size = u64::try_from(request.len()).unwrap();
+
+        coordinator.request_limits.max_bytes = size;
+        let response = send(&coordinator, &request).await;
+        assert!(matches!(response, ProofData::InputResponse { .. }));
+
+        coordinator.request_limits.max_bytes = size - 1;
+        let (mut client, stream) = connect().await;
+        client.write_all(&request).await.unwrap();
+        let result = handle(&coordinator, stream).await;
+        assert!(
+            matches!(result, Err(ProofCoordinatorError::RequestTooLarge(max)) if max == size - 1),
+            "{result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_client_that_does_not_end_its_request_is_disconnected() {
+        let mut coordinator = coordinator().await;
+        coordinator.request_limits.timeout = Duration::from_millis(100);
+        for start in [b"".as_slice(), b"{"] {
+            let (mut client, stream) = connect().await;
+            client.write_all(start).await.unwrap();
+            let result = handle(&coordinator, stream).await;
+            assert!(
+                matches!(result, Err(ProofCoordinatorError::RequestTimeout(_))),
+                "{result:?}"
+            );
+            let mut response = Vec::new();
+            client.read_to_end(&mut response).await.unwrap();
+            assert_eq!(response, b"");
+        }
+    }
+
+    /// With a limit for each request but not for how many there are, there is no limit.
+    #[tokio::test]
+    async fn requests_wait_for_the_ones_being_read() {
+        let mut coordinator = coordinator().await;
+        coordinator.request_limits.slots = Arc::new(Semaphore::new(1));
+        let slots = coordinator.request_limits.slots.clone();
+        let request = ProofData::<ProverInputData>::input_request(VERSION.to_owned(), PROVER);
+        let request = serde_json::to_vec(&request).unwrap();
+
+        let (mut first, stream) = connect().await;
+        let first_handled = tokio::spawn({
+            let coordinator = coordinator.clone();
+            async move { handle(&coordinator, stream).await }
+        });
+        let is_taken = async {
+            while slots.available_permits() > 0 {
+                tokio::task::yield_now().await;
+            }
+        };
+        let is_taken = timeout(Duration::from_secs(30), is_taken).await;
+        is_taken.expect("the request being read has no slot");
+
+        let mut impatient = coordinator.clone();
+        impatient.request_limits.timeout = Duration::from_millis(100);
+        let (mut second, stream) = connect().await;
+        second.write_all(&request).await.unwrap();
+        second.shutdown().await.unwrap();
+        let result = handle(&impatient, stream).await;
+        assert!(
+            matches!(result, Err(ProofCoordinatorError::RequestTimeout(_))),
+            "{result:?}"
+        );
+
+        first.write_all(&request).await.unwrap();
+        first.shutdown().await.unwrap();
+        first_handled.await.unwrap().unwrap();
+        let response = send(&coordinator, &request).await;
+        assert!(matches!(response, ProofData::InputResponse { .. }));
+    }
+
+    /// The batch goes to another prover once the time for it runs out, so nobody needs the rest.
+    #[tokio::test]
+    async fn a_client_that_does_not_read_its_response_is_disconnected() {
+        let mut coordinator = coordinator().await;
+        coordinator.prover_timeout = Duration::from_millis(100);
+        // More than what the buffers of a connection take.
+        let input = ProofData::input_response(
+            1,
+            ProverInputData {
+                blocks: Vec::new(),
+                execution_witness: ExecutionWitness {
+                    codes: vec![vec![0; 32 * 1024 * 1024]],
+                    ..Default::default()
+                },
+                elasticity_multiplier: 0,
+                blob_commitment: [0; 48],
+                blob_proof: [0; 48],
+                fee_configs: Vec::new(),
+            },
+            ProofFormat::Groth16,
+            1,
+        );
+        let (_client, stream) = connect().await;
+        let mut stream = Arc::into_inner(stream).unwrap();
+
+        let sent = coordinator.send_response(&mut stream, &input);
+        let result = timeout(Duration::from_secs(30), sent).await;
+
+        let result = result.expect("the response is still being sent");
+        assert!(
+            matches!(result, Err(ProofCoordinatorError::ResponseTimeout(_))),
+            "{result:?}"
+        );
     }
 
     /// Stored for the new batch, the proof would keep every prover from proving it.
@@ -1065,6 +1252,7 @@ mod tests {
             assignments: Arc::default(),
             next_claim_id: Arc::default(),
             prover_timeout: Duration::from_secs(600),
+            request_limits: RequestLimits::default(),
         }
     }
 
