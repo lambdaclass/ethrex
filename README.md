@@ -77,34 +77,11 @@ We built **[EthrexDB](https://github.com/lambdaclass/ethrexdb)** in pure Rust sp
 
 If you build an indexer, MEV bot, or wallet backend, you normally face a bad choice: poll slow JSON-RPC endpoints (and fight reorg edge cases), or embed custom Rust code directly inside your node (like Reth ExEx, where a plugin bug can crash the node).
 
-**Ethrex Streams** gives you the best of both worlds. Turn on `--stream.enabled` and ethrex opens a local Unix socket streaming every new canonical block — including **headers, receipts, logs, exact account/storage state diffs, and explicit reorg events**:
+**Ethrex Streams** is designed to avoid both. It is in development ([#8029](https://github.com/lambdaclass/ethrex/pull/8029)) and not part of a release yet. ethrex will open a local Unix socket that streams every new canonical block — including **headers, receipts, logs, exact account/storage state diffs, and explicit reorg events**:
 
 - **Write consumers in any language** (Python, Go, TypeScript, Rust) and restart them independently with zero node recompilation.
 - **Built-in reorg & replay support:** Clear `chain_committed` and `chain_reorged` events, plus `from_block` replay from an in-memory buffer.
 - **Zero risk to block validation:** Zero overhead when disabled, and slow or hung consumers are cleanly disconnected instead of stalling your node.
-
-```bash
-# Start ethrex with the local event stream enabled
-ethrex --network mainnet --stream.enabled
-```
-
-```python
-# Subscribe to live blocks, state diffs, and reorgs in 10 lines of standard Python
-import json, socket
-
-sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-sock.connect("/path/to/datadir/ethrex-stream.sock")
-sock.sendall((json.dumps({
-    "includeReceipts": True, "includeLogs": True, "includeStateDiffs": True
-}) + "\n").encode())
-
-for line in sock.makefile("r"):
-    event = json.loads(line)
-    if event["type"] == "chain_committed":
-        print(f"Block #{event['block']['number']} — {len(event.get('stateDiffs') or [])} accounts updated")
-    elif event["type"] == "chain_reorged":
-        print(f"Reorg: reverted {len(event['reverted'])}, applied {len(event['applied'])}")
-```
 
 ---
 
@@ -156,7 +133,7 @@ Long-established clients accumulate complexity over time. Our philosophy is root
 
 - Effortless setup and clean configuration (`ethrex.toml`, `ethrex doctor`, pure-Rust storage).
 - Vertically integrated with minimal external dependencies.
-- Structured so rollups, VMs, and developer tools (`ethrex fork`, `ethrex --stream.enabled`) build cleanly on top.
+- Structured so rollups, VMs, and developer tools (`ethrex fork`) build cleanly on top.
 - Simple types, readable code, and concurrency only where it genuinely matters.
 
 <img width="100%" alt="Lines of Code comparison chart for Ethereum clients" src="https://github.com/user-attachments/assets/ebf83d67-7150-44ba-a8d8-f0e657d4a19d" />
