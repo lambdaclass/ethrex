@@ -367,7 +367,7 @@ For this we'll divide nodes into two different states:
 - **Following nodes**: These will keep up-to-date via the based P2P.
 - **Syncing nodes**: These will sync via 2 different mechanisms:
   - **P2P Syncing:** This is the same as full-sync and snap-sync on L1, but with some changes.
-  - **L1 Syncing:** Also used by provers to download batches from the L1.
+  - **L1 Syncing:** Also used by provers to download batches from the L1. The blocks come from the calldata of `commitBatch`, which doesn't have their fee configs: those are only in the blobs. So the node executes the blocks with its own fee config, and can't sync the ones that were produced with another one if it changes what their execution leads to.
   - In practice, these methods will compete to sync the node.
 
 ## Downsides
