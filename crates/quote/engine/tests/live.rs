@@ -398,10 +398,31 @@ impl Chain {
                 ),
                 0,
             ),
-            Kind::Curve { .. } | Kind::Fluid { .. } => unreachable!("not in this test"),
+            Kind::Curve { .. } | Kind::Fluid { .. } | Kind::Vault => {
+                unreachable!("not in this test")
+            }
         };
         let (output, _) = self.simulate(header, Address::repeat_byte(0x11), to, &data);
         U256::from_big_endian(&output[at..at + 32]).low_u128()
+    }
+
+    /// What a call gives on `header`'s state, if it succeeds.
+    fn try_call(&self, header: &BlockHeader, from: Address, to: &str, data: &str) -> Option<Bytes> {
+        let tx = GenericTransaction {
+            from,
+            to: TxKind::Call(address(to)),
+            gas: Some(30_000_000),
+            input: hex::decode(data).unwrap().into(),
+            ..Default::default()
+        };
+        let state = self.store.state_view(header.state_root).unwrap();
+        assert!(state.is_some());
+        let db = StoreVmDatabase::new_with_state_view(self.store.clone(), header.clone()).unwrap();
+        let mut evm = Evm::new_for_l1_pooled(db, Arc::clone(&self.crypto));
+        match evm.simulate_tx_from_generic(&tx, header, ExecutionGasCap::Lifted) {
+            Ok(ExecutionResult::Success { output, .. }) => Some(output),
+            _ => None,
+        }
     }
 
     /// What a call gives on `header`'s state: its output and logs.
@@ -450,7 +471,7 @@ impl Chain {
                         }
                     }
                     State::V3(v3) => v3.max_in(zero_for_one),
-                    State::Stable(_) | State::Fluid(_) => unreachable!("not in this test"),
+                    _ => unreachable!("not in this test"),
                 };
                 for i in 1..=40 {
                     let amount = ((max as f64).powf(f64::from(i) / 40.0) as u128).clamp(1, max);
@@ -1585,4 +1606,260 @@ async fn fluid_quotes_follow_the_chain() {
     assert_eq!(swap.lacks, Some(nothing));
     println!("Fluid quotes compared with real swaps: {equal} equal, {refused} refused by both");
     println!("updates {times:?}");
+}
+
+const SDAI: &str = "83f20f44975d03b1b09e64809b757c47f942beea";
+
+fn probe_file() -> Value {
+    serde_json::from_slice(&std::fs::read(format!("{DATA}probe.json")).unwrap()).unwrap()
+}
+
+/// Mainnet's four busiest V4 pools of these tokens whose hooks change swaps, and Sky's savings
+/// vault. As in the file, with the router in place and an executor that has all the tokens.
+fn probe_genesis(file: &Value) -> Genesis {
+    let mut genesis = genesis();
+    genesis.timestamp = file["timestamp"].as_u64().unwrap();
+    for factory in [
+        "5c69bee701ef814a2b6a3edd4b1652cb9cc5aa6f",
+        "1f98431c8ad98523631ae4a59f267346ea31f984",
+    ] {
+        let account = genesis.alloc.get_mut(&address(factory)).unwrap();
+        account.storage.clear();
+    }
+    for a in file["accounts"].as_array().unwrap() {
+        let storage = a["storage"].as_object().unwrap().iter();
+        let word = |s: &str| U256::from_str_radix(s.trim_start_matches("0x"), 16).unwrap();
+        let account = GenesisAccount {
+            code: hex::decode(unhex(&a["code"])).unwrap().into(),
+            storage: storage
+                .map(|(slot, value)| (word(slot), word(value.as_str().unwrap())))
+                .collect(),
+            balance: word(a["balance"].as_str().unwrap()),
+            nonce: 1,
+        };
+        genesis.alloc.insert(address(unhex(&a["address"])), account);
+    }
+    let code = include_str!("../contracts/Router.hex").trim();
+    let deployed = GenesisAccount {
+        code: hex::decode(code).unwrap().into(),
+        storage: BTreeMap::new(),
+        balance: U256::zero(),
+        nonce: 1,
+    };
+    genesis.alloc.insert(router(), deployed);
+    let funds = U256::one() << 100;
+    let executor = H256::from(address(EXECUTOR));
+    for (token, balances, allowances) in [
+        (USDC, 9, 10),
+        (USDT, 2, 5),
+        (WETH, 3, 4),
+        (DAI, 2, 3),
+        (SDAI, 1, 2),
+    ] {
+        let storage = &mut genesis.alloc.get_mut(&address(token)).unwrap().storage;
+        storage.insert(slot_of(executor, balances), funds);
+        let of_executor = H256(slot_of(executor, allowances).to_big_endian());
+        let slot = keccak([H256::from(router()).0, of_executor.0].concat());
+        storage.insert(U256::from_big_endian(&slot.0), funds);
+    }
+    // What the position manager knows of the pools.
+    let positions = genesis.alloc.get_mut(&address(V4_POSITIONS)).unwrap();
+    for pool in file["pools"].as_array().unwrap() {
+        let mut short = [0; 32];
+        short[..25].copy_from_slice(&hex::decode(unhex(&pool["id"])).unwrap()[..25]);
+        let base = slot_of(H256(short), 10);
+        let word = |name: &str| U256::from_big_endian(address(unhex(&pool[name])).as_bytes());
+        let number = |name: &str| U256::from(pool[name].as_u64().unwrap());
+        let middle = word("token1") | number("fee") << 160 | number("spacing") << 184;
+        positions.storage.insert(base, word("token0"));
+        positions.storage.insert(base + 1, middle);
+        positions.storage.insert(base + 2, word("hooks"));
+    }
+    genesis
+}
+
+/// A call to the router for one swap in one pool of the file, or in the vault.
+fn probe_call(file: &Value, name: &str, token_in: &str, amount: u128) -> String {
+    let as_token = |t: &str| if t == ETH { WETH } else { t }.to_owned();
+    let pools = file["pools"].as_array().unwrap();
+    let pool = pools
+        .iter()
+        .find(|pool| pool["id"].as_str().unwrap().starts_with(name));
+    let (lock, kind, at, tokens, tail) = match pool {
+        Some(pool) => (
+            1,
+            2,
+            V4_MANAGER,
+            [unhex(&pool["token0"]), unhex(&pool["token1"])],
+            format!(
+                "{:06x}{:06x}{}",
+                pool["fee"].as_u64().unwrap(),
+                pool["spacing"].as_u64().unwrap(),
+                unhex(&pool["hooks"])
+            ),
+        ),
+        None => (0, 5, SDAI, [DAI, SDAI], "0".repeat(52)),
+    };
+    let forward = as_token(tokens[0]) == token_in;
+    let (sold, bought) = if forward {
+        (tokens[0], tokens[1])
+    } else {
+        (tokens[1], tokens[0])
+    };
+    let kind = kind | if forward { 0x80 } else { 0 };
+    let legs = format!("{lock:02x}{kind:02x}{at}{sold}{bought}{amount:032x}{amount:032x}{tail}");
+    format!(
+        "d475bd3b{token_in:0>64}{amount:064x}{:0>64}{:064x}{:0>64}{:064x}{:064x}{:064x}{legs:0<256}",
+        as_token(bought),
+        1,
+        "55".repeat(20),
+        u64::MAX,
+        224,
+        legs.len() / 2
+    )
+}
+
+/// Compares the curves with real swaps, between the samples too. Returns the number of swaps
+/// and the largest shares by which a curve was under and over.
+fn check_probed(
+    chain: &Chain,
+    file: &Value,
+    engine: &QuoteEngine,
+    header: &BlockHeader,
+) -> (usize, f64, f64) {
+    let snapshot = engine.snapshot().unwrap();
+    let mut next = header.clone();
+    next.timestamp += 12;
+    next.number += 1;
+    let (mut swaps, mut under, mut over) = (0, 0.0f64, 0.0f64);
+    for pool in &snapshot.pools {
+        let State::Sampled(curve) = &pool.state else {
+            panic!("{pool:?}");
+        };
+        let name = match pool.kind {
+            Kind::V4 { id, .. } => format!("{id:#x}"),
+            _ => "vault".to_owned(),
+        };
+        for zero_for_one in [true, false] {
+            let sold = if zero_for_one {
+                pool.token0
+            } else {
+                pool.token1
+            };
+            let sold = if sold.is_zero() { address(WETH) } else { sold };
+            let max = curve.max_in(zero_for_one);
+            assert!(max > 0, "{pool:?} {zero_for_one}");
+            for i in 12..=40 {
+                let amount = (max as f64).powf(f64::from(i) / 40.0) as u128;
+                let data = probe_call(file, &name, &hex::encode(sold), amount.min(max));
+                let target = hex::encode(router());
+                let real = chain.try_call(&next, address(EXECUTOR), &target, &data);
+                let ours = pool.quote(amount.min(max), zero_for_one);
+                // Dust gives nothing on either side.
+                let (Some(real), Some(ours)) = (real, ours) else {
+                    continue;
+                };
+                let real = U256::from_big_endian(&real).low_u128();
+                // Below that, one unit of rounding is a large share.
+                if real.min(amount) > 1_000_000 {
+                    let share = ours as f64 / real as f64 - 1.0;
+                    if share.abs() > 1e-4 {
+                        println!("{name} {zero_for_one} {amount} of {max}: {share:.1e}");
+                    }
+                    (under, over) = (under.max(-share), over.max(share));
+                }
+                swaps += 1;
+            }
+        }
+    }
+    (swaps, under, over)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pools_with_rules_of_their_own_are_followed_by_trying_them() {
+    let file = probe_file();
+    let dir = tempfile::tempdir().unwrap();
+    let chain = Chain::new(dir.path(), probe_genesis(&file)).await;
+    let mut head = chain.store.get_block_header(0).unwrap().unwrap();
+    // The router on this chain gives what mainnet answered. One pool only trades in blocks where
+    // its owner has set a price, so this has to be the same block.
+    let mut then = head.clone();
+    then.number = file["block"].as_u64().unwrap();
+    let target: &'static str = hex::encode(router()).leak();
+    let answers = file["answers"].as_array().unwrap();
+    for answer in answers {
+        let text = |i: usize| answer[i].as_str().unwrap();
+        let amount = text(2).parse().unwrap();
+        let data = probe_call(&file, text(0), text(1).trim_start_matches("0x"), amount);
+        let (output, _) = chain.simulate(&then, address(EXECUTOR), target, &data);
+        assert_eq!(
+            U256::from_big_endian(&output).to_string(),
+            text(3),
+            "{answer}"
+        );
+    }
+    println!("{} answers of mainnet, all equal", answers.len());
+
+    let pairs = [(USDC, WETH), (USDC, USDT), (DAI, SDAI)].map(|(a, b)| (address(a), address(b)));
+    let engine = QuoteEngine::new(chain.store.clone(), &pairs);
+    let t = Instant::now();
+    println!("vault: {:?} in {:?}", engine.update().unwrap(), t.elapsed());
+    assert_eq!(engine.snapshot().unwrap().pools.len(), 1);
+    // A swap in each other pool gives it away.
+    let pools = file["pools"].as_array().unwrap();
+    let id = |i: usize| pools[i]["id"].as_str().unwrap();
+    let sale = |i: usize, token, amount| (target, probe_call(&file, id(i), token, amount));
+    let usdc = 1_000_000;
+    let steps = [
+        (1..4).map(|i| sale(i, USDC, 100 * usdc)).collect(),
+        vec![],
+        vec![sale(1, USDC, 30_000 * usdc), sale(3, USDC, 40_000 * usdc)],
+        vec![sale(1, WETH, 20 * E18)],
+        vec![],
+        vec![(target, probe_call(&file, "vault", DAI, 1_000_000 * E18))],
+        vec![sale(2, USDC, 5_000 * usdc), sale(1, WETH, 5 * E18)],
+    ];
+    let mut all = 0;
+    for calls in steps {
+        head = chain.block(&head, &calls).await;
+        chain.commit(&head).await;
+        let t = Instant::now();
+        let update = engine.update().unwrap();
+        let took = t.elapsed();
+        assert_eq!(engine.snapshot().unwrap().pools.len(), 4);
+        let (swaps, under, over) = check_probed(&chain, &file, &engine, &head);
+        println!(
+            "{} calls: {update:?} in {took:?}, at most {under:.1e} under and {over:.1e} over",
+            calls.len()
+        );
+        assert!(under < 1e-4 && over < 1e-4);
+        all += swaps;
+    }
+    println!("sampled quotes compared with real swaps: {all}");
+    for (token_in, token_out, amount) in [
+        (USDC, WETH, 200_000 * usdc),
+        (ETH, USDC, 50 * E18),
+        (USDC, USDT, 100_000 * usdc),
+        (DAI, SDAI, 100_000 * E18),
+        (SDAI, DAI, 77 * E18),
+    ] {
+        let order = Order {
+            token_in: address(token_in),
+            token_out: address(token_out),
+            amount_in: amount,
+            leg_cost: 0,
+            sender: None,
+            recipient: None,
+            slippage: 1,
+            deadline: None,
+        };
+        let t = Instant::now();
+        let swap = engine.swap(&order).unwrap();
+        println!(
+            "swap of {} legs in {:?}",
+            swap.route.legs.len(),
+            t.elapsed()
+        );
+        assert!(swap.amount_out + 9 >= swap.route.amount_out, "{swap:?}");
+    }
 }

@@ -46,6 +46,7 @@ fn describe(pool: &Pool) -> Value {
         Kind::V4 { fee, .. } => ("uniswap_v4", fee),
         Kind::Curve { .. } => ("curve_stableswap", 0),
         Kind::Fluid { fee } => ("fluid_dex", fee),
+        Kind::Vault => ("erc4626", 0),
     };
     let mut described = json!({
         "address": pool.address,
@@ -54,6 +55,10 @@ fn describe(pool: &Pool) -> Value {
         "token0": pool.token0,
         "token1": pool.token1,
     });
+    if matches!(pool.state, State::Sampled(_)) {
+        // Known by trying swaps in it, so amounts from it are close but not exact.
+        described["sampled"] = json!(true);
+    }
     if let Kind::V4 {
         id, spacing, hooks, ..
     } = pool.kind

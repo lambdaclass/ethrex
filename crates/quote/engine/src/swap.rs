@@ -16,8 +16,9 @@ use ethrex_common::{
     utils::keccak,
 };
 use ethrex_crypto::NativeCrypto;
-use ethrex_quote::Route;
-use ethrex_vm::{Evm, ExecutionResult, VmDatabase, backends::ExecutionGasCap};
+use ethrex_levm::db::CachingDatabase;
+use ethrex_quote::{Leg, Route};
+use ethrex_vm::{DynVmDatabase, Evm, ExecutionResult, VmDatabase, backends::ExecutionGasCap};
 use std::{
     collections::{BTreeMap, HashMap},
     sync::{Arc, LazyLock},
@@ -36,6 +37,7 @@ const V3: u8 = 1;
 const V4: u8 = 2;
 const CURVE: u8 = 3;
 const FLUID: u8 = 4;
+const VAULT: u8 = 5;
 const FORWARD: u8 = 0x80;
 const LOAN: u8 = 0x40;
 
@@ -151,7 +153,7 @@ impl QuoteEngine {
                     SwapError::Failed(reason.clone())
                 })?;
             let min_out = keep(route.amount_out, order.slippage);
-            let legs = encode(&snapshot, &route, order.token_in, order.amount_in)
+            let legs = encode(&snapshot.pools, &route, order.token_in, order.amount_in)
                 .ok_or(SwapError::NoRoute)?;
             let data = call(
                 order,
@@ -190,13 +192,13 @@ impl QuoteEngine {
                 let (sold, bought) = sides(pool, leg.zero_for_one);
                 let (sold, bought) = (as_erc20(sold), as_erc20(bought));
                 let alone = Route {
-                    legs: vec![ethrex_quote::Leg {
+                    legs: vec![Leg {
                         borrowed: false,
                         ..*leg
                     }],
                     amount_out: leg.amount_out,
                 };
-                let legs = encode(&snapshot, &alone, sold, leg.amount_in);
+                let legs = encode(&snapshot.pools, &alone, sold, leg.amount_in);
                 let legs = legs.ok_or(SwapError::NoRoute)?;
                 let part = Order {
                     token_in: sold,
@@ -244,18 +246,13 @@ fn sides(pool: &Pool, zero_for_one: bool) -> (Address, Address) {
 }
 
 /// The route in the router's own format, which `Router.sol` describes.
-fn encode(
-    snapshot: &Snapshot,
-    route: &Route,
-    token_in: Address,
-    amount_in: u128,
-) -> Option<Vec<u8>> {
+fn encode(pools: &[Pool], route: &Route, token_in: Address, amount_in: u128) -> Option<Vec<u8>> {
     let mut held: HashMap<Address, u128> = HashMap::from([(as_erc20(token_in), amount_in)]);
     let mut owed: HashMap<Address, u128> = HashMap::new();
     let mut in_lock = false;
     let mut legs = vec![0];
     for leg in &route.legs {
-        let pool = snapshot.pools.get(leg.pool)?;
+        let pool = pools.get(leg.pool)?;
         let (sold, bought) = sides(pool, leg.zero_for_one);
         let token = as_erc20(sold);
         let small = |n: u32| -> [u8; 3] { [(n >> 16) as u8, (n >> 8) as u8, n as u8] };
@@ -273,6 +270,7 @@ fn encode(
                 (CURVE, from as u32, to as u32, Address::zero())
             }
             Kind::Fluid { .. } => (FLUID, 0, 0, Address::zero()),
+            Kind::Vault => (VAULT, 0, 0, Address::zero()),
         };
         let has = held.entry(token).or_default();
         let planned = if leg.borrowed {
@@ -324,7 +322,7 @@ fn selector(signature: &str) -> [u8; 4] {
 }
 
 /// Where transactions are tried: the state of a block, with what is missing added.
-struct Bench<'a> {
+pub(crate) struct Bench<'a> {
     engine: &'a QuoteEngine,
     state: StoreVmDatabase,
     head: u64,
@@ -334,7 +332,7 @@ struct Bench<'a> {
 type Overrides = BTreeMap<Address, StateOverride>;
 
 impl<'a> Bench<'a> {
-    fn new(engine: &'a QuoteEngine, head: &BlockHeader) -> Result<Self, QuoteError> {
+    pub fn new(engine: &'a QuoteEngine, head: &BlockHeader) -> Result<Self, QuoteError> {
         let gone = |_| QuoteError::StateUnavailable(head.number);
         Ok(Self {
             engine,
@@ -358,6 +356,31 @@ impl<'a> Bench<'a> {
         sender: Address,
         data: Bytes,
     ) -> Result<Result<(u128, u64), String>, SwapError> {
+        let (overrides, tx) = self.prepare(token, amount, sender, data)?;
+        let done =
+            self.vm(overrides)
+                .simulate_tx_from_generic(&tx, &self.next, ExecutionGasCap::Lifted);
+        Ok(match done {
+            Ok(ExecutionResult::Success {
+                output, gas_used, ..
+            }) if output.len() == 32 => Ok((U256::from_big_endian(&output).low_u128(), gas_used)),
+            Ok(ExecutionResult::Success { .. }) => Err("no answer".to_owned()),
+            Ok(ExecutionResult::Revert { output, .. }) => {
+                Err(format!("reverted with 0x{}", hex::encode(output)))
+            }
+            Ok(ExecutionResult::Halt { reason, .. }) => Err(reason),
+            Err(error) => Err(error.to_string()),
+        })
+    }
+
+    /// What a run needs: the router and the sender's tokens in place, and the call.
+    fn prepare(
+        &self,
+        token: Address,
+        amount: u128,
+        sender: Address,
+        data: Bytes,
+    ) -> Result<(Overrides, GenericTransaction), SwapError> {
         let (router, code) = &*ROUTER;
         let mut overrides = Overrides::new();
         overrides.entry(*router).or_default().code = Some(code.clone());
@@ -381,20 +404,55 @@ impl<'a> Bench<'a> {
             gas: Some(GAS),
             ..Default::default()
         };
-        let done =
-            self.vm(overrides)
-                .simulate_tx_from_generic(&tx, &self.next, ExecutionGasCap::Lifted);
-        Ok(match done {
-            Ok(ExecutionResult::Success {
-                output, gas_used, ..
-            }) if output.len() == 32 => Ok((U256::from_big_endian(&output).low_u128(), gas_used)),
-            Ok(ExecutionResult::Success { .. }) => Err("no answer".to_owned()),
-            Ok(ExecutionResult::Revert { output, .. }) => {
-                Err(format!("reverted with 0x{}", hex::encode(output)))
-            }
-            Ok(ExecutionResult::Halt { reason, .. }) => Err(reason),
-            Err(error) => Err(error.to_string()),
+        Ok((overrides, tx))
+    }
+
+    /// The test of a swap in one pool.
+    fn alone(
+        &self,
+        pool: &Pool,
+        zero_for_one: bool,
+        amount: u128,
+    ) -> Result<(Overrides, GenericTransaction), SwapError> {
+        let (sold, data) = swap_alone(pool, zero_for_one, amount).ok_or(SwapError::NoRoute)?;
+        self.prepare(sold, amount, SOMEONE, data)
+    }
+
+    /// Tries swaps in one pool. `None` if one of the tokens is too odd for that.
+    pub fn sampler(&self, pool: &Pool, zero_for_one: bool) -> Option<Sampler> {
+        let (overrides, tx) = self.alone(pool, zero_for_one, MOST).ok()?;
+        let state = OverlaidVmDatabase::new(self.state.clone(), Arc::new(overrides), self.head);
+        let state: DynVmDatabase = Box::new(state);
+        Some(Sampler {
+            state: Arc::new(CachingDatabase::new(Arc::new(state), true)),
+            tx,
+            next: self.next.clone(),
+            later: next_header(&self.next),
+            pool: pool.clone(),
+            zero_for_one,
         })
+    }
+
+    /// The storage that a swap in one pool goes by, whether or not it succeeds, without what
+    /// only the test needs.
+    pub fn reads(&self, pool: &Pool, zero_for_one: bool, amount: u128) -> Vec<(Address, H256)> {
+        let Ok((overrides, tx)) = self.alone(pool, zero_for_one, amount) else {
+            return Vec::new();
+        };
+        let lent = overrides.clone();
+        let Ok((_, list, _)) = self.vm(overrides).create_access_list(&tx, &self.next) else {
+            return Vec::new();
+        };
+        let is_lent = |address: &Address, slot: &H256| {
+            matches!(
+                lent.get(address).map(|o| &o.storage_mode),
+                Some(StorageMode::Diff(slots)) if slots.contains_key(slot)
+            )
+        };
+        list.into_iter()
+            .flat_map(|(address, slots)| slots.into_iter().map(move |slot| (address, slot)))
+            .filter(|(address, slot)| *address != router() && !is_lent(address, slot))
+            .collect()
     }
 
     /// The storage slot of a token that decides its answer to a question. Tokens differ in where
@@ -474,6 +532,72 @@ impl<'a> Bench<'a> {
         let account = self.state.get_account_state(router()).ok().flatten();
         account.is_none_or(|account| account.code_hash != ROUTER.1.0)
     }
+}
+
+/// More than any sample sells.
+const MOST: u128 = u128::MAX >> 1;
+
+/// One pool, one way, for as many swaps as needed. Each starts from the same state, and what
+/// they read stays in memory.
+pub(crate) struct Sampler {
+    state: Arc<CachingDatabase>,
+    tx: GenericTransaction,
+    next: BlockHeader,
+    later: BlockHeader,
+    pool: Pool,
+    zero_for_one: bool,
+}
+
+impl Sampler {
+    /// What the pool gives for an input. `None` if it refuses.
+    pub fn give(&mut self, amount: u128) -> Option<u128> {
+        self.run(amount, false)
+    }
+
+    /// The same one block later.
+    pub fn give_later(&mut self, amount: u128) -> Option<u128> {
+        self.run(amount, true)
+    }
+
+    fn run(&mut self, amount: u128, later: bool) -> Option<u128> {
+        self.tx.input = swap_alone(&self.pool, self.zero_for_one, amount)?.1;
+        let header = if later { &self.later } else { &self.next };
+        let mut vm = Evm::new_from_db_for_l1(Arc::clone(&self.state), Arc::new(NativeCrypto));
+        match vm.simulate_tx_from_generic(&self.tx, header, ExecutionGasCap::Lifted) {
+            Ok(ExecutionResult::Success { output, .. }) if output.len() == 32 => {
+                u128::try_from(U256::from_big_endian(&output)).ok()
+            }
+            _ => None,
+        }
+    }
+}
+
+/// The token sold and the call for a swap in one pool.
+fn swap_alone(pool: &Pool, zero_for_one: bool, amount: u128) -> Option<(Address, Bytes)> {
+    let (sold, bought) = sides(pool, zero_for_one);
+    let (sold, bought) = (as_erc20(sold), as_erc20(bought));
+    let route = Route {
+        legs: vec![Leg {
+            pool: 0,
+            zero_for_one,
+            amount_in: amount,
+            amount_out: 0,
+            borrowed: false,
+        }],
+        amount_out: 0,
+    };
+    let legs = encode(std::slice::from_ref(pool), &route, sold, amount)?;
+    let order = Order {
+        token_in: sold,
+        token_out: bought,
+        amount_in: amount,
+        leg_cost: 0,
+        sender: None,
+        recipient: None,
+        slippage: 0,
+        deadline: None,
+    };
+    Some((sold, call(&order, 1, SOMEONE, u64::MAX, &legs)))
 }
 
 /// Answers remembered about where tokens keep balances.

@@ -4331,6 +4331,7 @@ dependencies = [
  "ethrex-blockchain",
  "ethrex-common",
  "ethrex-crypto",
+ "ethrex-levm",
  "ethrex-quote",
  "ethrex-storage",
  "ethrex-vm",

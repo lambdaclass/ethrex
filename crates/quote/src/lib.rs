@@ -5,12 +5,14 @@
 pub mod fluid;
 pub mod math;
 pub mod route;
+pub mod sampled;
 pub mod stable;
 pub mod v2;
 pub mod v3;
 
 pub use fluid::FluidPool;
 pub use route::{AnyPool, Edge, Leg, Route, resting_prices, route};
+pub use sampled::SampledPool;
 pub use stable::StablePool;
 pub use v2::V2Pool;
 pub use v3::V3Pool;

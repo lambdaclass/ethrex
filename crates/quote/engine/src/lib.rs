@@ -14,11 +14,15 @@
 //!
 //! Curve pools come from the list its factory keeps for each token pair, which is read again
 //! now and then, and from a short list of older pools. Fluid's factory numbers its pools.
+//!
+//! Pools with rules of their own, such as V4 pools whose hooks change swaps, are followed by
+//! trying swaps in them.
 
 mod ask;
 mod curve;
 mod fluid;
 mod load;
+mod probe;
 mod swap;
 mod v4;
 
@@ -30,12 +34,15 @@ use ethrex_common::{
     types::{BlockHeader, Log},
 };
 pub use ethrex_quote::Route;
-use ethrex_quote::{AnyPool, Edge, FluidPool, StablePool, V2Pool, V3Pool, resting_prices, route};
+use ethrex_quote::{
+    AnyPool, Edge, FluidPool, SampledPool, StablePool, V2Pool, V3Pool, resting_prices, route,
+};
 use ethrex_storage::{StateView, Store, error::StoreError};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     sync::{Arc, Mutex},
 };
+use swap::Bench;
 pub use swap::{Lacks, Order, Swap, SwapError, router};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
@@ -182,6 +189,8 @@ pub enum QuoteError {
     StateUnavailable(u64),
     #[error("pool {0:#x} has inconsistent storage")]
     Inconsistent(Address),
+    #[error("a thread that samples pools panicked")]
+    Panicked,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -210,6 +219,8 @@ pub enum Kind {
     Fluid {
         fee: u32,
     },
+    /// A contract that turns token0 into its own shares, token1, and back (ERC-4626).
+    Vault,
 }
 
 #[derive(Clone, Debug)]
@@ -220,6 +231,10 @@ pub enum State {
     /// Shared by every pair of the pool.
     Stable(Arc<StablePool>),
     Fluid(Arc<FluidPool>),
+    /// Known by what it gave for some inputs. Quotes are close, and exact only at those.
+    Sampled(Arc<SampledPool>),
+    /// Not known yet. Snapshots hold no such pool.
+    Unknown,
 }
 
 #[derive(Clone, Debug)]
@@ -256,6 +271,8 @@ impl Pool {
             State::V2(pool) => pool.quote(amount_in, zero_for_one),
             State::V3(pool) => pool.quote(amount_in, zero_for_one),
             State::Fluid(pool) => pool.quote(amount_in, zero_for_one),
+            State::Sampled(pool) => pool.quote(amount_in, zero_for_one),
+            State::Unknown => None,
             State::Stable(pool) => {
                 let (from, to) = self.turned(zero_for_one)?;
                 pool.quote(amount_in, from, to)
@@ -288,7 +305,7 @@ impl Pool {
                 let (out, pool) = pool.swap(amount_in, from, to)?;
                 (out, State::Stable(Arc::new(pool)))
             }
-            State::Fluid(_) => return None,
+            State::Fluid(_) | State::Sampled(_) | State::Unknown => return None,
         };
         Some((
             out,
@@ -421,6 +438,8 @@ fn edges<'a>(pools: &'a [Pool], ends: &[[usize; 2]]) -> Option<Vec<Edge<'a>>> {
             State::V2(pool) => AnyPool::V2(pool),
             State::V3(pool) => AnyPool::V3(pool),
             State::Fluid(pool) => AnyPool::Fluid(pool),
+            State::Sampled(pool) => AnyPool::Sampled(pool),
+            State::Unknown => return None,
             State::Stable(stable) => {
                 let (token0, token1) = pool.turned(true)?;
                 AnyPool::Stable {
@@ -448,6 +467,8 @@ pub struct Update {
     pub loaded: usize,
     /// V4, Curve and Fluid pools seen for the first time.
     pub found: usize,
+    /// Pools with rules of their own whose curves were taken again.
+    pub sampled: usize,
 }
 
 pub struct QuoteEngine {
@@ -465,6 +486,7 @@ struct Known {
     v4: v4::Known,
     curve: curve::Known,
     fluid: fluid::Known,
+    probed: probe::Known,
     /// Block of the last look at the factories of Curve and Fluid.
     searched: Option<u64>,
 }
@@ -519,10 +541,12 @@ impl QuoteEngine {
             } else {
                 MAX_CATCH_UP
             };
-            let found = self.discover(&snapshot, &self.last_blocks(&head, depth)?, &mut known)?;
+            let (found, sampled) =
+                self.discover(&snapshot, &self.last_blocks(&head, depth)?, &mut known)?;
             return Ok(Update {
                 loaded,
                 found,
+                sampled,
                 ..Update::default()
             });
         };
@@ -535,8 +559,9 @@ impl QuoteEngine {
                 continue;
             }
             pool.state = match &pool.state {
-                // Below: Curve once for all pairs of a pool, and Fluid every block.
-                State::Stable(_) | State::Fluid(_) => continue,
+                // Below: Curve once for all pairs of a pool, Fluid every block, and sampled pools
+                // where something changed.
+                State::Stable(_) | State::Fluid(_) | State::Sampled(_) | State::Unknown => continue,
                 State::V3(v3) => {
                     let place = load::Place::new(pool.address, pool.kind);
                     let now = load::price(&view, &place)?;
@@ -580,14 +605,15 @@ impl QuoteEngine {
         }
         let mut next = NextBlock::after(&self.store, &head)?;
         set_fees(&mut next, &mut pools);
-        pools.retain(|pool| !matches!(pool.kind, Kind::Fluid { .. }));
+        pools.retain(|pool| !matches!(pool.state, State::Fluid(_) | State::Sampled(_)));
+        pools.extend(known.probed.settled(&view)?);
         let fluid = known.fluid.load(&mut next, &view)?;
         done.moved += fluid.len();
         pools.extend(fluid);
         let snapshot = Arc::new(Snapshot::new(head.number, hash, pools));
         self.current.store(Some(Arc::clone(&snapshot)));
         // Only now, so that looking for new pools never holds back the known ones.
-        done.found = self.discover(&snapshot, &blocks, &mut known)?;
+        (done.found, done.sampled) = self.discover(&snapshot, &blocks, &mut known)?;
         Ok(done)
     }
 
@@ -656,13 +682,14 @@ impl QuoteEngine {
     }
 
     /// Looks in `blocks` for V4 pools not seen before, and now and then in the
-    /// factories of Curve and Fluid. Adds those of our pairs to the snapshot. Returns how many.
+    /// factories of Curve and Fluid. Adds those of our pairs to the snapshot. Then samples
+    /// the pools with rules of their own that need it. Returns how many of each.
     fn discover(
         &self,
         snapshot: &Snapshot,
         blocks: &[Block],
         known: &mut Known,
-    ) -> Result<usize, QuoteError> {
+    ) -> Result<(usize, usize), QuoteError> {
         let mut found = Vec::new();
         let mut view = None;
         let since = |searched: u64| snapshot.number.abs_diff(searched);
@@ -676,6 +703,7 @@ impl QuoteEngine {
                 .search(view, time, &self.pairs, &snapshot.pools)?;
             let mut next = NextBlock::after(&self.store, &header)?;
             found.extend(known.fluid.search(&mut next, view, &self.pairs)?);
+            known.probed.find_vaults(&mut next, &self.pairs);
             known.searched = Some(snapshot.number);
         }
         for block in blocks {
@@ -699,22 +727,41 @@ impl QuoteEngine {
                     Some(key) => Some(key),
                     None => v4::Key::from_position_manager(view, id)?,
                 };
-                if let Some(key) = key.filter(|key| key.wanted(&self.pairs) && key.id() == id)
-                    && let Some(pool) = key.load(view)?
-                {
+                let Some(key) = key.filter(|key| key.wanted(&self.pairs) && key.id() == id) else {
+                    continue;
+                };
+                if !key.plain() {
+                    let (address, tokens, kind) = key.describe();
+                    known.probed.add(address, tokens, kind);
+                } else if let Some(pool) = key.load(view)? {
                     known.v4.pools.insert(id, key);
                     found.push(pool);
                 }
             }
         }
         let count = found.len();
-        if count > 0 {
+        let mut sampled = 0;
+        if known.probed.waiting() {
+            let header = self.store.get_block_header_by_hash(snapshot.hash)?;
+            let header = header.ok_or(QuoteError::StateUnavailable(snapshot.number))?;
+            let view = match &view {
+                Some(view) => view,
+                None => view.insert(view_at(&self.store, &header)?),
+            };
+            let bench = Bench::new(self, &header)?;
+            let mut next = NextBlock::after(&self.store, &header)?;
+            let probed = &mut known.probed;
+            let fresh = probed.refresh(&bench, &mut next, view, snapshot.number)?;
+            sampled = fresh.len();
+            found.extend(fresh);
+        }
+        if !found.is_empty() {
             let mut pools = snapshot.pools.clone();
             pools.extend(found);
             let snapshot = Snapshot::new(snapshot.number, snapshot.hash, pools);
             self.current.store(Some(Arc::new(snapshot)));
         }
-        Ok(count)
+        Ok((count, sampled))
     }
 
     /// Follows the canonical head until cancelled.
@@ -859,5 +906,6 @@ fn load_all(
         }
     }
     pools.extend(known.fluid.load(&mut next, &view)?);
+    pools.extend(known.probed.settled(&view)?);
     Ok(Snapshot::new(head.number, head.hash(), pools))
 }

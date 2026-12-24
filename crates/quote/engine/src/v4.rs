@@ -115,22 +115,31 @@ impl Key {
         )
     }
 
-    /// Whether the pool trades one of our pairs in a way we can follow exactly.
+    /// Whether the pool trades one of our pairs.
     pub fn wanted(&self, pairs: &[(Address, Address)]) -> bool {
         let (a, b) = (crate::as_erc20(self.token0), crate::as_erc20(self.token1));
-        self.hooks.0[19] & SWAP_HOOKS == 0
-            && self.fee < FEE_LIMIT
-            && pairs.contains(&(a.min(b), a.max(b)))
+        pairs.contains(&(a.min(b), a.max(b)))
     }
 
-    /// The pool as it stands. `None` if it has no price yet.
-    pub fn load(&self, view: &StateView) -> Result<Option<Pool>, QuoteError> {
+    /// Whether swaps follow V4's own rules only.
+    pub fn plain(&self) -> bool {
+        self.hooks.0[19] & SWAP_HOOKS == 0 && self.fee < FEE_LIMIT
+    }
+
+    /// The pool without its state.
+    pub fn describe(&self) -> (Address, [Address; 2], Kind) {
         let kind = Kind::V4 {
             id: self.id(),
             fee: self.fee,
             spacing: self.spacing,
             hooks: self.hooks,
         };
+        (V4_MANAGER, [self.token0, self.token1], kind)
+    }
+
+    /// The pool as it stands. `None` if it has no price yet.
+    pub fn load(&self, view: &StateView) -> Result<Option<Pool>, QuoteError> {
+        let (_, _, kind) = self.describe();
         let place = load::Place::new(V4_MANAGER, kind);
         if load::price(view, &place)?.sqrt_price.is_zero() {
             return Ok(None);

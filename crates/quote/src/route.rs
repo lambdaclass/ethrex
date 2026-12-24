@@ -15,7 +15,7 @@
 //! The search uses floating point. The amounts it returns are then quoted exactly, so rounding
 //! can cost a sliver of the optimum but never gives a wrong output.
 
-use crate::{FluidPool, StablePool, V2Pool, V3Pool, v3::Stretch};
+use crate::{FluidPool, SampledPool, StablePool, V2Pool, V3Pool, v3::Stretch};
 use std::{cell::Cell, ops::Range};
 
 /// Largest value left over in a token, relative to the trade. The loss grows with its square.
@@ -47,6 +47,7 @@ pub enum AnyPool<'a> {
     V2(&'a V2Pool),
     V3(&'a V3Pool),
     Fluid(&'a FluidPool),
+    Sampled(&'a SampledPool),
     /// Two tokens of a pool, by position. Edges that share a pool must share the reference, so
     /// that a route swaps in it only once: the first swap moves the price of every pair.
     Stable {
@@ -79,6 +80,7 @@ impl AnyPool<'_> {
             Self::V2(p) => p.quote(amount_in, zero_for_one),
             Self::V3(p) => p.quote(amount_in, zero_for_one),
             Self::Fluid(p) => p.quote(amount_in, zero_for_one),
+            Self::Sampled(p) => p.quote(amount_in, zero_for_one),
             Self::Stable {
                 pool,
                 token0,
@@ -96,6 +98,7 @@ impl AnyPool<'_> {
             Self::V2(p) => p.reserve0 == 0 || p.reserve1 == 0,
             Self::V3(p) => p.max_in(true) == 0 && p.max_in(false) == 0,
             Self::Fluid(p) => p.max_in(true) == 0 && p.max_in(false) == 0,
+            Self::Sampled(p) => p.max_in(true) == 0 && p.max_in(false) == 0,
             Self::Stable { .. } => false,
         }
     }
@@ -114,6 +117,7 @@ impl AnyPool<'_> {
             Self::V2(p) => p.rate(zero_for_one),
             Self::V3(p) => p.rate(zero_for_one),
             Self::Fluid(p) => p.rate(zero_for_one),
+            Self::Sampled(p) => p.rate(zero_for_one),
             Self::Stable {
                 pool,
                 token0,
@@ -130,6 +134,7 @@ impl AnyPool<'_> {
             Self::V2(p) => p.trade_to(rate, zero_for_one),
             Self::V3(p) => p.trade_to(rate, zero_for_one, &near.stretch),
             Self::Fluid(p) => p.trade_to(rate, zero_for_one),
+            Self::Sampled(p) => p.trade_to(rate, zero_for_one),
             Self::Stable {
                 pool,
                 token0,

@@ -26,6 +26,11 @@ interface ICurvePool {
     function exchange(int128 i, int128 j, uint256 amount, uint256 minOut) external;
 }
 
+interface IVault {
+    function deposit(uint256 assets, address to) external returns (uint256);
+    function redeem(uint256 shares, address to, address owner) external returns (uint256);
+}
+
 interface IFluidPool {
     function swapIn(bool zeroForOne, uint256 amount, uint256 minOut, address to)
         external
@@ -218,6 +223,14 @@ contract Router {
             }
             uint256 out = IFluidPool(pool).swapIn{value: value}(forward, amount, 0, address(this));
             if (address(bytes20(leg[41:])) == address(0)) IWETH(WETH).deposit{value: out}();
+        } else if (kind == 5) {
+            // The first token is what the vault holds, the second its shares.
+            if (forward) {
+                allow(sold, pool, amount);
+                IVault(pool).deposit(amount, address(this));
+            } else {
+                IVault(pool).redeem(amount, address(this), address(this));
+            }
         } else {
             revert NotAllowed();
         }
