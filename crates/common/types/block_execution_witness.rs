@@ -1872,6 +1872,20 @@ mod secured_trie_path_tests {
         assert_malformed(rebuild(root, nodes), "extension child is not a branch");
     }
 
+    /// 64 branches, each with the next one in all 16 slots, are 65 witness entries
+    /// that stand for 16^64 accounts.
+    #[test]
+    fn rejects_exponential_node_sharing() {
+        let mut nodes = BTreeSet::new();
+        let mut node = account_leaf(0);
+        for _ in 0..64 {
+            let child = add(&mut nodes, node);
+            node = branch((0..16).map(|i| (i, child.clone())).collect(), vec![]);
+        }
+        let root = add_root(&mut nodes, node);
+        assert_malformed(rebuild(root, nodes), "node is shared between key positions");
+    }
+
     #[test]
     fn does_not_resolve_a_hash_reference_to_a_short_node() {
         // A branch 60 nibbles down holds two 3-nibble leaves, each shorter than a

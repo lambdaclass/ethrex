@@ -1158,6 +1158,15 @@ impl Trie {
     /// allows a guest to check every node up front: a real state has no
     /// malformed nodes, so the two only disagree on a parent state built by hand.
     ///
+    /// Embedding fails after visiting twice as many nodes as `all_nodes` holds.
+    /// Without a limit, 64 branches that each reference the next one from all 16
+    /// slots would embed as 16^64 nodes. A real trie needs one visit per node: a
+    /// node fixes the rest of every key below it, so two positions of a trie of
+    /// hashed keys never share one. The second visit leaves room for a small
+    /// parent state built by hand that does share one, which the spec accepts.
+    /// Embedding a shared node once and reusing it would not be enough, because
+    /// callers walk the embedded trie position by position.
+    ///
     /// `all_nodes` must not hold nodes whose encoding is shorter than 32 bytes:
     /// such a node is embedded in its parent, so a hash reference to it is
     /// malformed, and leaving it out makes that reference fail like any other
@@ -1275,8 +1284,15 @@ impl Trie {
             all_nodes: &FxHashMap<H256, Node>,
             cur_node: &Node,
             remaining: usize,
+            visits_left: &mut usize,
             crypto: &(impl Crypto + ?Sized),
         ) -> Result<Node, TrieError> {
+            if *visits_left == 0 {
+                return Err(TrieError::MalformedNode(
+                    "node is shared between key positions",
+                ));
+            }
+            *visits_left -= 1;
             Ok(match cur_node.clone() {
                 Node::Branch(mut node) => {
                     check_branch(&node, remaining)?;
@@ -1292,6 +1308,7 @@ impl Trie {
                                         all_nodes,
                                         node,
                                         remaining - 1,
+                                        visits_left,
                                         crypto,
                                     )?,
                                     hash,
@@ -1322,7 +1339,13 @@ impl Trie {
                                 return Err(EXTENSION_CHILD_NOT_BRANCH);
                             }
                             node_with_hash(
-                                get_embedded_node_committed(all_nodes, child, remaining, crypto)?,
+                                get_embedded_node_committed(
+                                    all_nodes,
+                                    child,
+                                    remaining,
+                                    visits_left,
+                                    crypto,
+                                )?,
                                 hash,
                             )
                         }
@@ -1347,7 +1370,14 @@ impl Trie {
             })
         }
 
-        let root = get_embedded_node_committed(all_nodes, root_rlp, key_nibbles, crypto)?;
+        let mut visits_left = all_nodes.len().saturating_mul(2);
+        let root = get_embedded_node_committed(
+            all_nodes,
+            root_rlp,
+            key_nibbles,
+            &mut visits_left,
+            crypto,
+        )?;
         Ok(node_with_hash(root, NodeHash::Hashed(root_hash)))
     }
 
@@ -2430,6 +2460,55 @@ mod tests {
             // An inline branch holding an inline leaf.
             assert!(embed(&branch_over(&branch_over(&leaf(2, 1))), &[], 4).is_ok());
             assert!(embed(&branch_over(&branch_over(&leaf(3, 1))), &[], 4).is_err());
+        }
+
+        /// 64 branches, each with the next one in all 16 slots, are 65 nodes
+        /// that stand for a trie with 16^64 leaves.
+        #[test]
+        fn exponential_node_sharing_is_rejected() {
+            let mut nodes = vec![leaf(0, 32)];
+            for _ in 0..64 {
+                let child = nodes[nodes.len() - 1].compute_hash(&NativeCrypto);
+                let choices = core::array::from_fn(|_| child.into());
+                let value = vec![];
+                nodes.push(BranchNode { choices, value }.into());
+            }
+            let (root, rest) = nodes.split_last().expect("has nodes");
+            let rest: Vec<&Node> = rest.iter().collect();
+            assert!(matches!(
+                embed(root, &rest, 64),
+                Err(TrieError::MalformedNode(
+                    "node is shared between key positions"
+                ))
+            ));
+        }
+
+        /// A real trie shares no nodes, so its full witness embeds whole.
+        #[test]
+        fn complete_witness_is_embedded() {
+            let mut trie = Trie::new_temp();
+            for i in 0u32..500 {
+                let key = keccak_hash(i.to_be_bytes());
+                trie.insert(key.to_vec(), vec![1; 40]).expect("insert");
+            }
+            let root = trie.get_root_node(Nibbles::default()).expect("root");
+            let mut encoded = vec![];
+            root.encode_subtrie(&mut encoded).expect("encode");
+            let nodes: Vec<Node> = encoded
+                .iter()
+                .map(|node| Node::decode(node).expect("node decodes"))
+                .collect();
+            // `encode_subtrie` puts the root last.
+            let (root, rest) = nodes.split_last().expect("has nodes");
+            let rest: Vec<&Node> = rest.iter().collect();
+
+            let embedded = embed(root, &rest, 64).expect("a real trie is embedded");
+            let NodeRef::Node(embedded, _) = embedded else {
+                panic!("root was not embedded");
+            };
+            let mut reencoded = vec![];
+            embedded.encode_subtrie(&mut reencoded).expect("encode");
+            assert_eq!(reencoded, encoded);
         }
     }
 
