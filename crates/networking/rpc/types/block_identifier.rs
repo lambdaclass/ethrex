@@ -1,4 +1,4 @@
-use std::{fmt::Display, str::FromStr};
+use std::{fmt::Display, str::FromStr, sync::Arc};
 
 use ethrex_common::types::{BlockHash, BlockHeader, BlockNumber};
 use ethrex_storage::{Store, error::StoreError};
@@ -35,19 +35,19 @@ fn plain_json_string(param: &RawValue) -> Option<&str> {
     (!contents.contains('\\')).then_some(contents)
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum BlockIdentifier {
     Number(BlockNumber),
     Tag(BlockTag),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum BlockIdentifierOrHash {
     Hash(BlockHash),
     Identifier(BlockIdentifier),
 }
 
-#[derive(Deserialize, Default, Clone, Debug, PartialEq)]
+#[derive(Deserialize, Default, Clone, Debug, PartialEq, Eq, Hash)]
 #[serde(rename_all = "camelCase")]
 pub enum BlockTag {
     Earliest,
@@ -59,6 +59,18 @@ pub enum BlockTag {
 }
 
 impl BlockIdentifier {
+    /// Like [`Self::resolve_block_header`], returning a shared `Arc<BlockHeader>` without
+    /// cloning the 550+ byte header on the `"latest"` fast path.
+    pub async fn resolve_block_header_arc(
+        &self,
+        storage: &Store,
+    ) -> Result<Option<Arc<BlockHeader>>, StoreError> {
+        if matches!(self, BlockIdentifier::Tag(BlockTag::Latest)) {
+            return Ok(Some(storage.try_get_latest_block_header()?));
+        }
+        Ok(self.resolve_block_header(storage).await?.map(Arc::new))
+    }
+
     pub async fn resolve_block_number(
         &self,
         storage: &Store,
@@ -80,6 +92,26 @@ impl BlockIdentifier {
                         Ok(Some(storage.get_latest_block_number()?))
                     }
                 }
+            },
+        }
+    }
+
+    /// [`Self::resolve_block_number`], read on the calling thread.
+    fn resolve_block_number_sync(
+        &self,
+        storage: &Store,
+    ) -> Result<Option<BlockNumber>, StoreError> {
+        match self {
+            BlockIdentifier::Number(num) => Ok(Some(*num)),
+            BlockIdentifier::Tag(tag) => match tag {
+                BlockTag::Earliest => storage.get_earliest_block_number_sync().map(Some),
+                BlockTag::Finalized => storage.get_finalized_block_number_sync(),
+                BlockTag::Safe => storage.get_safe_block_number_sync(),
+                BlockTag::Latest => storage.get_latest_block_number().map(Some),
+                BlockTag::Pending => match storage.get_pending_block_number_sync()? {
+                    Some(number) => Ok(Some(number)),
+                    None => storage.get_latest_block_number().map(Some),
+                },
             },
         }
     }
@@ -173,6 +205,47 @@ impl BlockIdentifierOrHash {
             }
             BlockIdentifierOrHash::Identifier(id) => id.resolve_block_header(storage).await,
         }
+    }
+
+    /// Like [`Self::resolve_block_header`], returning a shared `Arc<BlockHeader>` without
+    /// cloning the 550+ byte header on the `"latest"` fast path.
+    pub async fn resolve_block_header_arc(
+        &self,
+        storage: &Store,
+    ) -> Result<Option<Arc<BlockHeader>>, StoreError> {
+        if matches!(
+            self,
+            BlockIdentifierOrHash::Identifier(BlockIdentifier::Tag(BlockTag::Latest))
+        ) {
+            return Ok(Some(storage.try_get_latest_block_header()?));
+        }
+        Ok(self.resolve_block_header(storage).await?.map(Arc::new))
+    }
+
+    /// [`Self::resolve_block_header_arc`], read on the calling thread, which may wait for the
+    /// database or for a forkchoice update being committed. The number a tag stands for and the
+    /// header at that number are read as of one forkchoice update, so a reorg between the two
+    /// cannot give a block the tag never stood for.
+    pub fn resolve_block_header_sync(
+        &self,
+        storage: &Store,
+    ) -> Result<Option<Arc<BlockHeader>>, StoreError> {
+        let header = match self {
+            BlockIdentifierOrHash::Hash(hash) => storage.get_block_header_by_hash(*hash)?,
+            BlockIdentifierOrHash::Identifier(BlockIdentifier::Tag(BlockTag::Latest)) => {
+                return Ok(Some(storage.try_get_latest_block_header()?));
+            }
+            BlockIdentifierOrHash::Identifier(BlockIdentifier::Number(number)) => {
+                storage.get_block_header(*number)?
+            }
+            BlockIdentifierOrHash::Identifier(tag) => {
+                storage.read_canonical_sync(|| match tag.resolve_block_number_sync(storage)? {
+                    Some(number) => storage.get_block_header(number),
+                    None => Ok(None),
+                })?
+            }
+        };
+        Ok(header.map(Arc::new))
     }
 
     pub async fn resolve_block_number(
@@ -278,6 +351,17 @@ impl From<BlockIdentifier> for Value {
     }
 }
 
+impl From<BlockIdentifierOrHash> for Value {
+    fn from(value: BlockIdentifierOrHash) -> Self {
+        match value {
+            // The object form of EIP-1898: methods that only take a number or a tag as a string
+            // would take a hash for a number.
+            BlockIdentifierOrHash::Hash(hash) => json!({"blockHash": format!("{hash:#x}")}),
+            BlockIdentifierOrHash::Identifier(id) => id.into(),
+        }
+    }
+}
+
 impl Display for BlockIdentifier {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -329,6 +413,22 @@ impl PartialEq<BlockTag> for BlockIdentifierOrHash {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn identifiers_are_parsed_back_from_what_is_sent() {
+        let hash = BlockHash::repeat_byte(0x42);
+        let sent = Value::from(BlockIdentifierOrHash::Hash(hash));
+        assert_eq!(sent, json!({"blockHash": format!("{hash:#x}")}));
+        assert!(matches!(
+            BlockIdentifierOrHash::parse(sent, 0),
+            Ok(BlockIdentifierOrHash::Hash(parsed)) if parsed == hash
+        ));
+
+        let sent = Value::from(BlockIdentifierOrHash::Identifier(BlockIdentifier::Number(
+            26,
+        )));
+        assert_eq!(sent, json!("0x1a"));
+    }
 
     /// Params read in place give what the `Value`-based parser gives, errors included.
     #[test]

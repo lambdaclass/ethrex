@@ -371,42 +371,50 @@ pub async fn process_trie_nodes_request_bounded(
             if cancel.is_cancelled() {
                 return Err(SnapError::Cancelled);
             }
-            // Every entry in a pathset is a separate trie lookup. Truncate the pathset to the
-            // remaining lookup budget (partial responses are protocol-legal) so the count cap
-            // bounds the work actually done — otherwise a peer could pack many all-miss paths
-            // into a single pathset and probe them all in one call.
-            let paths: Vec<_> = paths
-                .into_iter()
-                .take(remaining_lookups)
-                .map(|bytes| bytes.to_vec())
-                .collect();
-            remaining_lookups -= paths.len();
-            if paths.is_empty() {
-                break;
-            }
-            let account_path = &paths[0];
-            if paths.len() == 1 {
-                let node = state_trie.get_node(account_path)?;
+            // Empty pathsets were refused above.
+            let Some((account_path, storage_paths)) = paths.split_first() else {
+                continue;
+            };
+            // The path of a trie node is compact-encoded, whatever its length. Only the account
+            // that a pathset takes storage nodes from is named by its hashed address. The first
+            // path is one or the other by the pathset as it was sent, not by how much of it the
+            // lookups left cover.
+            if storage_paths.is_empty() {
+                remaining_lookups -= 1;
+                let node = state_trie.get_node_by_compact_path(account_path)?;
                 byte_budget = byte_budget.saturating_sub(node.len() as u64);
                 nodes.push(Bytes::from(node));
-            } else if let Some(account_state) = state_trie
-                .get(account_path)?
-                .map(|ref rlp| AccountState::decode(rlp))
-                .transpose()?
-                && let Ok(hashed_address) = account_path.clone().try_into().map(H256)
-            {
-                let storage_trie =
-                    trie_ctx.open_storage_trie(hashed_address, account_state.storage_root)?;
-                for path in paths.iter().skip(1) {
-                    if cancel.is_cancelled() {
-                        return Err(SnapError::Cancelled);
+            } else {
+                // The account takes a lookup too, so a single one left reaches no storage node.
+                if remaining_lookups < 2 {
+                    break;
+                }
+                remaining_lookups -= 1;
+                // Every entry in a pathset is a separate trie lookup. Truncate the pathset to the
+                // remaining lookup budget (partial responses are protocol-legal) so the count cap
+                // bounds the work actually done — otherwise a peer could pack many all-miss paths
+                // into a single pathset and probe them all in one call.
+                let storage_paths = &storage_paths[..storage_paths.len().min(remaining_lookups)];
+                remaining_lookups -= storage_paths.len();
+                if let Ok(hashed_address) = <[u8; 32]>::try_from(account_path.as_ref()).map(H256)
+                    && let Some(account_state) = state_trie
+                        .get(account_path)?
+                        .map(|ref rlp| AccountState::decode(rlp))
+                        .transpose()?
+                {
+                    let storage_trie =
+                        trie_ctx.open_storage_trie(hashed_address, account_state.storage_root)?;
+                    for path in storage_paths {
+                        if cancel.is_cancelled() {
+                            return Err(SnapError::Cancelled);
+                        }
+                        if byte_budget == 0 {
+                            break;
+                        }
+                        let node = storage_trie.get_node_by_compact_path(path)?;
+                        byte_budget = byte_budget.saturating_sub(node.len() as u64);
+                        nodes.push(Bytes::from(node));
                     }
-                    if byte_budget == 0 {
-                        break;
-                    }
-                    let node = storage_trie.get_node(path)?;
-                    byte_budget = byte_budget.saturating_sub(node.len() as u64);
-                    nodes.push(Bytes::from(node));
                 }
             }
             if byte_budget == 0 || remaining_lookups == 0 {

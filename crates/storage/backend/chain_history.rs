@@ -70,10 +70,10 @@ pub const ETHREXDB_STATE_TABLES: [&str; 4] = [
 pub const CODE_TABLES_WITH_LEGACY_FALLBACK: [&str; 2] = [ACCOUNT_CODES, ACCOUNT_CODE_METADATA];
 
 /// Category 3 — Legacy state-journal table present in [`crate::api::tables::TABLES`] for
-/// standalone RocksDB compatibility. Normal per-block journal writes are skipped on
-/// `is_inline_merkle_v2()` (EthrexDB v6 uses its own unsealed rollback ring), **but**
-/// finality advancement and Snap recovery still issue cleanup scans/range-deletes against
-/// `STATE_HISTORY` through hybrid routing until gated upstream in Stage 2.
+/// standalone RocksDB compatibility. Normal per-block journal writes, finality pruning,
+/// Snap recovery invalidation, journal readers, `refresh_journal_length_metric`, and
+/// integrity checks (`Store::check_integrity` and `integrity::check_view`) are all skipped
+/// on `is_inline_merkle_v2()` (EthrexDB v6 uses its own unsealed rollback ring).
 pub const LEGACY_JOURNAL_TABLES: [&str; 1] = [STATE_HISTORY];
 
 /// Persistence & lifecycle contract for the archival chain-history and metadata sidecar
@@ -95,12 +95,6 @@ pub trait ChainHistoryStore: StorageBackend + 'static {
     fn open_archival_sidecar(dir: &Path, block_cache_size: usize) -> Result<Self, StoreError>
     where
         Self: Sized;
-
-    /// Synchronously fsyncs the sidecar's write-ahead log (canonical metadata + legacy code)
-    /// BEFORE EthrexDB advances its durable base or removes `ethrexdb.pivot_manifest` /
-    /// `ethrexdb.dat.prev` recovery files, preventing power loss from leaving EthrexDB ahead
-    /// of canonical metadata.
-    fn sync_wal(&self) -> Result<(), StoreError>;
 
     /// Drops obsolete legacy column families (such as pre-v2 `receipts`) on startup.
     /// Pure-Rust implementations with no legacy column families use this default no-op.
@@ -132,6 +126,11 @@ pub trait ChainHistoryStore: StorageBackend + 'static {
         table: &'static str,
         key: &[u8],
     ) -> Result<Option<Vec<u8>>, StoreError>;
+
+    /// Attaches a lifetime-scoped exclusive datadir lock guard to the underlying sidecar handle
+    /// so escaping read views or transactions cannot release `.ethrex_datadir.lock` (`LOCK_EX`)
+    /// before the sidecar fully closes.
+    fn set_exclusive_datadir_lock(&self, _lock: std::sync::Arc<dyn std::any::Any + Send + Sync>) {}
 }
 
 /// Default production [`ChainHistoryStore`] implementation backed by `RocksDBBackend`
@@ -145,13 +144,12 @@ impl ChainHistoryStore for RocksDBBackend {
         RocksDBBackend::open_archival_sidecar(dir, block_cache_size)
     }
 
-    #[inline]
-    fn sync_wal(&self) -> Result<(), StoreError> {
-        RocksDBBackend::sync_wal(self)
-    }
-
     fn drop_obsolete_cfs(&self, dir: &Path) {
         RocksDBBackend::drop_obsolete_cfs(self, dir);
+    }
+
+    fn set_exclusive_datadir_lock(&self, lock: std::sync::Arc<dyn std::any::Any + Send + Sync>) {
+        RocksDBBackend::set_exclusive_datadir_lock(self, lock);
     }
 
     fn rebind_checkpoint_metadata(

@@ -34,13 +34,11 @@ fn hex_wide(text: &str) -> Wide {
 }
 
 const TWO_255: &str = "8000000000000000000000000000000000000000000000000000000000000000";
-const MAX: &str = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
 
 #[test]
 fn base_fee_matches_the_spec() {
     let u = U256::from_u64;
-    let two_64 = hex_u256("10000000000000000");
-    let cases: [(u64, U256, U256, U256, &str); 8] = [
+    let cases: [(u64, U256, U256, U256, &str); 6] = [
         (30_000_000, u(30_000_000), u(15_000_000), u(7), "7"),
         (
             30_000_000,
@@ -58,34 +56,20 @@ fn base_fee_matches_the_spec() {
         ),
         // Below target: max(delta, 1) lifts a zero base fee to 1.
         (30_000_000, u(30_000_000), u(20_000_000), u(0), "1"),
+        // The highest base fee: 2^64 - 1.
         (
-            u64::MAX,
-            two_64,
-            two_64,
-            hex_u256(TWO_255),
-            "9000000000000000000000000000000000000000000000000000000000000000",
-        ),
-        // Past 2^256: no payload base fee can equal it.
-        (
-            u64::MAX,
-            two_64,
-            two_64,
-            hex_u256(MAX),
-            "11ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffe",
+            30_000_000,
+            u(30_000_000),
+            u(15_000_000),
+            u(u64::MAX),
+            "ffffffffffffffff",
         ),
         (
             30_000_000,
             u(30_000_000),
-            hex_u256(TWO_255),
-            hex_u256("100000000000000000000000000000000000000000000000000"),
-            "11e54c672874dae505198c09d5b36cf10bb80bbc3d7a25a7a10aeeb82194f3030910918f50b210d079714cbb0b4afe72a8db9d91bd73",
-        ),
-        (
-            30_000_000,
             u(30_000_000),
-            hex_u256(MAX),
-            hex_u256(MAX),
-            "23ca98ce50e9b5ca0a331813ab66d9e2177017787af44b4f4215dd704249e605ca8bf181ff90b60cde7c694ebfc8492122d70c3284ff1f770561b065d4",
+            u(16_397_105_843_297_379_214),
+            "ffffffffffffffff",
         ),
     ];
     for (gas_limit, parent_gas_limit, parent_gas_used, parent_base_fee, expected) in cases {
@@ -103,6 +87,28 @@ fn base_fee_matches_the_spec() {
     // A gas limit at the upper bound raises in the spec.
     assert_eq!(
         calculate_base_fee_per_gas(30_029_296, u(30_000_000), u(0), u(7)),
+        None
+    );
+    // Past 2^64 - 1, which no header of the node can hold: the child's base fee by the spec's
+    // formula, and then the parent's.
+    let two_64 = hex_u256("10000000000000000");
+    for (parent_gas_used, parent_base_fee) in [
+        (u(15_000_001), u(u64::MAX)),
+        (u(30_000_000), u(16_397_105_843_297_379_215)),
+        (U256::MAX, u(1_000_000_000)),
+        (u(15_000_000), two_64),
+        (u(0), two_64),
+        (u(0), U256::MAX),
+    ] {
+        assert_eq!(
+            calculate_base_fee_per_gas(30_000_000, u(30_000_000), parent_gas_used, parent_base_fee),
+            None,
+            "{parent_gas_used:?} {parent_base_fee:?}"
+        );
+    }
+    // A gas limit past 2^63 - 1, which `check_gas_limit` refuses, as the node does.
+    assert_eq!(
+        calculate_base_fee_per_gas(u64::MAX, two_64, two_64, u(7)),
         None
     );
 }

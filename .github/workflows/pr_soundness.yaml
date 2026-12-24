@@ -119,7 +119,7 @@ jobs:
     needs: detect-changes
     if: ${{ needs.detect-changes.outputs.run_soundness == 'true' }}
     runs-on: ubuntu-26.04
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - name: Checkout sources
         uses: actions/checkout@v6.1.0
@@ -272,7 +272,7 @@ jobs:
     name: Soundness (planted & soak)
     if: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
     runs-on: ubuntu-26.04
-    timeout-minutes: 45
+    timeout-minutes: 75
     steps:
       - name: Checkout sources
         uses: actions/checkout@v6.1.0

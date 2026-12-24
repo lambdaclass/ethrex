@@ -1,6 +1,6 @@
 //! `eth_capabilities` (execution-apis #755).
 
-use ethrex_common::{H256, constants::EMPTY_TRIE_HASH, types::BlockHeader};
+use ethrex_common::{constants::EMPTY_TRIE_HASH, types::BlockHeader};
 use ethrex_storage::{Store, error::StoreError};
 use serde_json::{Value, json, value::RawValue};
 use tracing::debug;
@@ -53,7 +53,8 @@ impl RpcHandler for CapabilitiesRequest {
             (disabled(), disabled(), disabled(), disabled())
         };
 
-        // A block count: forkchoice keeps the state of the blocks down to `head - retention`.
+        // A block count: forkchoice keeps the state of the blocks down to `head - retention`
+        // (on EthrexDB, durable checkpoints leave that many blocks unsealed).
         let retention = storage.reorg_retention()?;
         let state_storage = storage.clone();
         let oldest_state = tokio::task::spawn_blocking(move || {
@@ -92,7 +93,10 @@ fn available_from(oldest_block: u64, head: u64) -> Value {
 
 /// A snap pivot's body is stored but its receipts only arrive with history backfill.
 /// Every other block from `earliest` up was executed or backfilled, which stores receipts.
-async fn oldest_block_with_receipts(storage: &Store, earliest: u64) -> Result<u64, RpcErr> {
+pub(crate) async fn oldest_block_with_receipts(
+    storage: &Store,
+    earliest: u64,
+) -> Result<u64, RpcErr> {
     if storage.get_receipt(earliest, 0).await?.is_some() {
         return Ok(earliest);
     }
@@ -104,18 +108,20 @@ async fn oldest_block_with_receipts(storage: &Store, earliest: u64) -> Result<u6
     }
 }
 
-/// Lowest block, at most `retention` below the head, whose state is held; `None` while syncing.
+/// Lowest block whose state is held, at most `retention` below the head, or on EthrexDB down
+/// to its durable head; `None` while syncing.
 fn oldest_block_with_state(
     storage: &Store,
     head: &BlockHeader,
     retention: u64,
 ) -> Result<Option<u64>, RpcErr> {
-    if !holds_state(storage, head.state_root)? {
+    if !holds_state(storage, head)? {
         return Ok(None);
     }
+    let depth = state_depth(storage, head, retention);
     // Follow parent hashes so a concurrent reorg cannot move the walk to another fork.
     let mut oldest = head.clone();
-    while oldest.number > 0 && head.number - oldest.number < retention {
+    while oldest.number > 0 && head.number - oldest.number < depth {
         let Some(parent) = storage.get_block_header_by_hash(oldest.parent_hash)? else {
             break;
         };
@@ -123,7 +129,7 @@ fn oldest_block_with_state(
         if parent.number.checked_add(1) != Some(oldest.number) {
             break;
         }
-        if !holds_state(storage, parent.state_root)? {
+        if !holds_state(storage, &parent)? {
             break;
         }
         oldest = parent;
@@ -131,15 +137,35 @@ fn oldest_block_with_state(
     Ok(Some(oldest.number))
 }
 
-/// Recent states are layer-cache hits, which spares opening a trie for each.
-fn holds_state(storage: &Store, state_root: H256) -> Result<bool, StoreError> {
-    Ok(storage.is_state_in_layer_cache(state_root)? || storage.has_state_root(state_root)?)
+/// How far below the head state may be held. EthrexDB holds every block's state down to its
+/// durable head, which falls further behind than the checkpoint lag while checkpoints catch up
+/// or are paused, and never further than its rollback window.
+fn state_depth(storage: &Store, head: &BlockHeader, retention: u64) -> u64 {
+    if !storage.is_inline_merkle_v2() {
+        return retention;
+    }
+    let durable = storage
+        .inline_merkle_v2_durable_head_block()
+        .map_or(0, |(number, _, _)| number);
+    let window = u64::try_from(storage.inline_merkle_v2_rollback_window()).unwrap_or(u64::MAX);
+    head.number.saturating_sub(durable).min(window)
+}
+
+/// Recent states are layer-cache hits, which spares opening a trie for each. EthrexDB holds a
+/// block's state only above its durable checkpoint, and is asked for that exact block.
+fn holds_state(storage: &Store, header: &BlockHeader) -> Result<bool, StoreError> {
+    if storage.is_inline_merkle_v2() {
+        return storage.has_block_state(header);
+    }
+    Ok(storage.is_state_in_layer_cache(header.state_root)?
+        || storage.has_state_root(header.state_root)?)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::test_utils::{add_legacy_tx_blocks, context_without_p2p, setup_store};
+    use ethrex_common::H256;
     use ethrex_common::types::{Block, BlockBody, Receipt, TxType};
     use ethrex_storage::{BackfilledBlock, EngineType};
 
@@ -365,6 +391,87 @@ mod tests {
         assert_eq!(result["logs"], json!({"disabled": true}));
         assert_eq!(result["tx"]["oldestBlock"], "0x1");
         assert_eq!(result["blocks"]["oldestBlock"], "0x1");
+    }
+
+    /// On EthrexDB the state window SHALL be what durable checkpoints leave unsealed: 128 blocks
+    /// behind the head, and only the head once everything is sealed.
+    #[cfg(feature = "ethrexdb")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn ethrexdb_state_window_follows_its_durable_checkpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let genesis: ethrex_common::types::Genesis =
+            serde_json::from_str(include_str!("../../../../fixtures/genesis/l1.json")).unwrap();
+        let mut storage = Store::new(dir.path(), EngineType::EthrexDbHybrid).unwrap();
+        storage.add_initial_state(genesis).await.unwrap();
+        let mut head = storage.get_block_header(0).unwrap().unwrap();
+        for _ in 0..130 {
+            head = crate::test_utils::add_ethrexdb_block(&storage, &head).await;
+        }
+        assert_eq!(
+            storage
+                .wait_for_inline_merkle_v2_checkpoints_for_test()
+                .await,
+            None
+        );
+        let context = context_without_p2p(storage.clone());
+
+        let window = |oldest: &str| {
+            json!({
+                "disabled": false,
+                "oldestBlock": oldest,
+                "deleteStrategy": {"type": "window", "retentionBlocks": "0x80"},
+            })
+        };
+        let result = capabilities(&context).await;
+        assert_eq!(result["head"]["number"], "0x82");
+        assert_eq!(result["state"], window("0x2"));
+        assert_eq!(result["stateproofs"], window("0x2"));
+
+        // Sealing up to the canonical tip leaves only the head's state.
+        storage.flush_all_cfs().unwrap();
+        let result = capabilities(&context).await;
+        assert_eq!(result["state"], window("0x82"));
+    }
+
+    /// On EthrexDB the oldest block with state SHALL be the durable head, even when paused
+    /// checkpoints leave it more than the checkpoint lag behind the head.
+    #[cfg(feature = "ethrexdb")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn ethrexdb_state_window_reaches_a_lagging_durable_head() {
+        let dir = tempfile::tempdir().unwrap();
+        let genesis: ethrex_common::types::Genesis =
+            serde_json::from_str(include_str!("../../../../fixtures/genesis/l1.json")).unwrap();
+        let mut storage = Store::new(dir.path(), EngineType::EthrexDbHybrid).unwrap();
+        storage.add_initial_state(genesis).await.unwrap();
+        let mut head = storage.get_block_header(0).unwrap().unwrap();
+        for _ in 0..130 {
+            head = crate::test_utils::add_ethrexdb_block(&storage, &head).await;
+        }
+        assert_eq!(
+            storage
+                .wait_for_inline_merkle_v2_checkpoints_for_test()
+                .await,
+            None
+        );
+        assert_eq!(storage.inline_merkle_v2_durable_head_block().unwrap().0, 2);
+        let pause = storage.pause_inline_merkle_v2_checkpoints().await.unwrap();
+        for _ in 0..20 {
+            head = crate::test_utils::add_ethrexdb_block(&storage, &head).await;
+        }
+        assert_eq!(storage.inline_merkle_v2_durable_head_block().unwrap().0, 2);
+        let context = context_without_p2p(storage.clone());
+
+        let result = capabilities(&context).await;
+        assert_eq!(result["head"]["number"], "0x96");
+        assert_eq!(
+            result["state"],
+            json!({
+                "disabled": false,
+                "oldestBlock": "0x2",
+                "deleteStrategy": {"type": "window", "retentionBlocks": "0x80"},
+            })
+        );
+        drop(pause);
     }
 
     #[tokio::test]

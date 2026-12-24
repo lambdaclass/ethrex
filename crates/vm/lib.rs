@@ -12,11 +12,11 @@ pub use backends::levm::check_2d_gas_allowance;
 /// Bounds the parallel Amsterdam path uses to reject an over-limit block early.
 pub use backends::levm::{
     CompletedGas, EarliestBalError, block_work_budget, check_minimum_block_work,
-    set_persistent_worker_start_hook, warm_up_execution_runtime,
+    set_ethrexdb_tight_stream_default, set_persistent_worker_start_hook, warm_up_execution_runtime,
 };
 pub use backends::{
-    BlockExecutionResult, Evm, SimTxConfig, TxGasBreakdown, TxStatus, compute_burned_fees,
-    log_gas_used_mismatch,
+    BlockExecutionResult, Evm, ParentHashWrite, SimTxConfig, TxGasBreakdown, TxStatus,
+    compute_burned_fees, log_gas_used_mismatch,
 };
 pub use db::{DynVmDatabase, VmAccountStateWithRootHint, VmDatabase, VmStorageRootHint};
 pub use errors::{EvmError, SimulationTxError};
@@ -46,7 +46,7 @@ pub use ethrex_levm::errors::TxValidationError;
 pub use ethrex_levm::errors::{ExecutionReport, TxResult};
 pub use ethrex_levm::errors::{InternalError, PrecompileError, VMError};
 pub use ethrex_levm::precompiles::{
-    PrecompileCache, PrecompileMoves, is_precompile, precompiles_for_fork,
+    EXECUTE, PRECOMPILES, PrecompileCache, PrecompileMoves, is_precompile, precompiles_for_fork,
 };
 /// EIP-8037 intrinsic gas split `(regular, state)` for a transaction.
 /// Re-exported for mempool / payload-builder use.

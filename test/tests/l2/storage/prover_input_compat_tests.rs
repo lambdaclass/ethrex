@@ -1,6 +1,7 @@
 //! The rollup store persists `ProverInputData` as rkyv bytes in the
 //! `batch_prover_input` table and reads them back after a restart, so an rkyv
-//! bump in `Cargo.lock` must keep old rows readable.
+//! bump in `Cargo.lock`, or a change to a type the archive holds, must keep old
+//! rows readable.
 //!
 //! `fixtures/rollup_store/prover_inputs_rkyv_0_8_15.sqlite` is a rollup store
 //! written by rkyv 0.8.15 (the version before the cargo-deny bump to 0.8.18)
@@ -17,6 +18,12 @@
 //! rows changes. To regenerate the archive for a future rkyv version, check
 //! out the old lockfile and run the ignored `write_prover_input_archive` test
 //! with `ETHREX_WRITE_PROVER_INPUT_ARCHIVE=<path>`.
+//!
+//! That archive also predates the 256-bit fee caps of type 2, 3 and 4 transactions, so it
+//! holds the layout with `u64` ones. `prover_inputs_u256_fee_caps.sqlite` holds the same two
+//! batches in the layout that replaced it, with a fee cap above 2^64 in the L2 batch. When
+//! the layout changes again, add an archive for the new one and keep these: a node serves
+//! the rows its previous version wrote to that version's prover.
 
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -39,7 +46,9 @@ use ethrex_storage_rollup::{EngineTypeRollup, StoreRollup};
 use ethrex_trie::Trie;
 
 const ARCHIVE: &str = "fixtures/rollup_store/prover_inputs_rkyv_0_8_15.sqlite";
+const U256_FEE_CAPS_ARCHIVE: &str = "fixtures/rollup_store/prover_inputs_u256_fee_caps.sqlite";
 const PROVER_VERSION: &str = "rkyv-0.8.15";
+const U256_FEE_CAPS_VERSION: &str = "u256-fee-caps";
 const HOODI_BATCH: u64 = 1;
 const L2_BATCH: u64 = 2;
 
@@ -53,6 +62,10 @@ const HOODI_CODE_COUNT: usize = 22;
 const HOODI_STORAGE_TRIE_COUNT: usize = 26;
 
 const L2_CHAIN_ID: u64 = 1729;
+/// The fee cap of the EIP-1559 transaction in the archive with `u64` fee caps.
+const U64_FEE_CAP: U256 = U256([20, 0, 0, 0]);
+/// The same in the archive with 256-bit ones: 2^64 + 0x1234, so its high limbs are not all zero.
+const WIDE_FEE_CAP: U256 = U256([0x1234, 1, 0, 0]);
 
 fn workspace_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..")
@@ -122,8 +135,9 @@ fn hoodi_input() -> ProverInputData {
 
 /// An L2 batch built in code: one block holding a deposit and every other L2
 /// transaction type, with a small state witness (embedded trie nodes, a
-/// storage trie, contract code and the parent header).
-fn l2_deposit_batch() -> ProverInputData {
+/// storage trie, contract code and the parent header). `fee_cap` is the EIP-1559
+/// transaction's.
+fn l2_deposit_batch(fee_cap: U256) -> ProverInputData {
     let alice = H160::repeat_byte(0xa1);
     let bob = H160::repeat_byte(0xb0);
     let bridge = Address::from_str("0x000000000000000000000000000000000000ffff").unwrap();
@@ -167,8 +181,8 @@ fn l2_deposit_batch() -> ProverInputData {
     let eip1559 = Transaction::EIP1559Transaction(EIP1559Transaction {
         chain_id: L2_CHAIN_ID,
         nonce: 3,
-        max_priority_fee_per_gas: 1,
-        max_fee_per_gas: 20,
+        max_priority_fee_per_gas: U256::from(1u64),
+        max_fee_per_gas: fee_cap,
         gas_limit: 100_000,
         to: TxKind::Create,
         value: U256::zero(),
@@ -183,8 +197,8 @@ fn l2_deposit_batch() -> ProverInputData {
     let eip7702 = Transaction::EIP7702Transaction(EIP7702Transaction {
         chain_id: L2_CHAIN_ID,
         nonce: 4,
-        max_priority_fee_per_gas: 1,
-        max_fee_per_gas: 20,
+        max_priority_fee_per_gas: U256::from(1u64),
+        max_fee_per_gas: U256::from(20u64),
         gas_limit: 80_000,
         to: alice,
         value: U256::zero(),
@@ -343,6 +357,17 @@ fn assert_hoodi(input: &ProverInputData) {
     let witness = &input.execution_witness;
     assert_eq!(witness.first_block_number, HOODI_BLOCK_NUMBER);
     assert_eq!(witness.chain_config.chain_id, HOODI_CHAIN_ID);
+    // Written as an `Option<u128>`, so a change to the field's archived size would misread
+    // it and the fields after it.
+    assert_eq!(
+        witness.chain_config.terminal_total_difficulty,
+        Some(U256::zero())
+    );
+    assert!(witness.chain_config.terminal_total_difficulty_passed);
+    assert_eq!(
+        witness.chain_config.deposit_contract_address,
+        Address::from_str("0x00000000219ab540356cbb839cbe05303d7705fa").unwrap()
+    );
     let headers = decode_witness_headers(&witness.block_headers_bytes).unwrap();
     let parent = headers
         .iter()
@@ -369,9 +394,9 @@ fn assert_hoodi(input: &ProverInputData) {
     assert_fee_configs(&input.fee_configs);
 }
 
-/// Checks a decoded L2 row field by field against `l2_deposit_batch()`.
-fn assert_l2_batch(input: &ProverInputData) {
-    let want = l2_deposit_batch();
+/// Checks a decoded L2 row field by field against `l2_deposit_batch(fee_cap)`.
+fn assert_l2_batch(input: &ProverInputData, fee_cap: U256) {
+    let want = l2_deposit_batch(fee_cap);
     assert_eq!(input.blocks, want.blocks);
     let deposit = input.blocks[0].body.transactions.first().unwrap();
     let Transaction::PrivilegedL2Transaction(deposit) = deposit else {
@@ -401,26 +426,63 @@ fn open(path: &Path) -> StoreRollup {
     StoreRollup::new(path, EngineTypeRollup::SQL).expect("open the SQL rollup store")
 }
 
-async fn read(store: &StoreRollup, batch: u64) -> ProverInputData {
+async fn read(store: &StoreRollup, version: &str, batch: u64) -> ProverInputData {
     store
-        .get_prover_input_by_batch_and_version(batch, PROVER_VERSION)
+        .get_prover_input_by_batch_and_version(batch, version)
         .await
         .expect("read the prover input")
         .unwrap_or_else(|| panic!("batch {batch} should be stored"))
+}
+
+/// Opens a copy of an archive: opening the store may write to the file.
+fn open_archive(archive: &str, tmp: &tempfile::TempDir) -> StoreRollup {
+    let path = tmp.path().join("rollup.db");
+    std::fs::copy(workspace_root().join(archive), &path).expect("copy the archive");
+    open(&path)
 }
 
 /// Rows written by rkyv 0.8.15 decode, through the SQL store, to what was
 /// written.
 #[tokio::test]
 async fn prover_inputs_written_by_rkyv_0_8_15_still_decode() {
-    // Open a copy: opening the store may write to the file.
     let tmp = tempfile::tempdir().unwrap();
-    let path = tmp.path().join("rollup.db");
-    std::fs::copy(workspace_root().join(ARCHIVE), &path).expect("copy the archive");
+    let store = open_archive(ARCHIVE, &tmp);
+    assert_hoodi(&read(&store, PROVER_VERSION, HOODI_BATCH).await);
+    assert_l2_batch(&read(&store, PROVER_VERSION, L2_BATCH).await, U64_FEE_CAP);
+}
 
-    let store = open(&path);
-    assert_hoodi(&read(&store, HOODI_BATCH).await);
-    assert_l2_batch(&read(&store, L2_BATCH).await);
+/// Rows with 256-bit fee caps decode, through the SQL store, to what was written.
+#[tokio::test]
+async fn prover_inputs_with_u256_fee_caps_still_decode() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = open_archive(U256_FEE_CAPS_ARCHIVE, &tmp);
+    assert_hoodi(&read(&store, U256_FEE_CAPS_VERSION, HOODI_BATCH).await);
+    assert_l2_batch(
+        &read(&store, U256_FEE_CAPS_VERSION, L2_BATCH).await,
+        WIDE_FEE_CAP,
+    );
+}
+
+/// The coordinator sends inputs as JSON, and the prover that needs a row with `u64` fee
+/// caps parses them as `u64`: they must be sent as the quantities that version sent.
+#[tokio::test]
+async fn prover_inputs_with_u64_fee_caps_are_sent_as_u64_quantities() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = open_archive(ARCHIVE, &tmp);
+    let sent = serde_json::to_value(read(&store, PROVER_VERSION, L2_BATCH).await).unwrap();
+    let txs = sent["blocks"][0]["body"]["transactions"]
+        .as_array()
+        .expect("the batch's transactions");
+    let fee_caps = |r#type: &str| {
+        let tx = txs.iter().find(|tx| tx["type"] == r#type).unwrap();
+        (
+            tx["maxPriorityFeePerGas"].clone(),
+            tx["maxFeePerGas"].clone(),
+        )
+    };
+    let expected = (serde_json::json!("0x1"), serde_json::json!("0x14"));
+    assert_eq!(fee_caps("0x2"), expected);
+    assert_eq!(fee_caps("0x4"), expected);
 }
 
 /// Rows written by the current build survive a store restart.
@@ -432,24 +494,31 @@ async fn prover_inputs_survive_a_store_restart() {
 
     // Reopen, as a node does after a restart.
     let store = open(&path);
-    assert_hoodi(&read(&store, HOODI_BATCH).await);
-    assert_l2_batch(&read(&store, L2_BATCH).await);
+    assert_hoodi(&read(&store, U256_FEE_CAPS_VERSION, HOODI_BATCH).await);
+    assert_l2_batch(
+        &read(&store, U256_FEE_CAPS_VERSION, L2_BATCH).await,
+        WIDE_FEE_CAP,
+    );
 }
 
 async fn write_rows(path: &Path) {
     let store = open(path);
     store
-        .store_prover_input_by_batch_and_version(HOODI_BATCH, PROVER_VERSION, hoodi_input())
+        .store_prover_input_by_batch_and_version(HOODI_BATCH, U256_FEE_CAPS_VERSION, hoodi_input())
         .await
         .unwrap();
     store
-        .store_prover_input_by_batch_and_version(L2_BATCH, PROVER_VERSION, l2_deposit_batch())
+        .store_prover_input_by_batch_and_version(
+            L2_BATCH,
+            U256_FEE_CAPS_VERSION,
+            l2_deposit_batch(WIDE_FEE_CAP),
+        )
         .await
         .unwrap();
 }
 
-/// Writes the archive `prover_inputs_rkyv_0_8_15_still_decode` reads. Run it
-/// on the lockfile whose rkyv the archive should capture.
+/// Writes an archive in the current layout, as `prover_inputs_with_u256_fee_caps_still_decode`
+/// reads. Run it on the lockfile whose rkyv the archive should capture.
 #[tokio::test]
 #[ignore = "writes the fixture archive; see the module docs"]
 async fn write_prover_input_archive() {

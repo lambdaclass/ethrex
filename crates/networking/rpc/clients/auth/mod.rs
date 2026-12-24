@@ -101,6 +101,7 @@ impl EngineClient {
         let request = RpcRequest::from(ForkChoiceUpdatedV3 {
             fork_choice_state: state,
             payload_attributes,
+            payload_attributes_error: None,
         });
 
         match self.send_request(request).await? {
@@ -126,6 +127,7 @@ impl EngineClient {
         let request = RpcRequest::from(ForkChoiceUpdatedV4 {
             fork_choice_state: state,
             payload_attributes,
+            payload_attributes_error: None,
             // This client is not a custody-providing consensus node, so the
             // third parameter is null (EIP-8070, engine_forkchoiceUpdatedV4).
             custody_columns: None,
@@ -219,7 +221,7 @@ impl EngineClient {
 
     /// Amsterdam (EIP-7928) variant. The Block Access List travels inside
     /// `execution_payload.block_access_list`; the server derives its hash from
-    /// the raw payload bytes, so no separate BAL argument is needed here.
+    /// the bytes it receives, so no separate BAL argument is needed here.
     pub async fn engine_new_payload_v5(
         &self,
         execution_payload: ExecutionPayload,
@@ -234,8 +236,7 @@ impl EngineClient {
             // so blocks driven through this client carry no execution requests; this
             // matches the V4 path and is not suitable for deposit-bearing Amsterdam tests.
             execution_requests: vec![],
-            raw_bal_hash: None,
-            undecodable_bal: false,
+            raw_block_access_list: None,
         }
         .into();
 

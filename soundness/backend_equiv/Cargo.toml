@@ -23,6 +23,12 @@ secp256k1.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
+# The stateless guest that is a workspace of its own, beside `ethrex-guest-program`. Its host
+# crypto stays off: it pins versions of crates that the node has others of.
+guest-v2-crypto = { package = "crypto", path = "../../crates/guest-program-v2/crates/crypto" }
+guest-v2-primitives = { package = "primitives", path = "../../crates/guest-program-v2/crates/primitives" }
+guest-v2-ssz = { package = "ssz", path = "../../crates/guest-program-v2/crates/ssz" }
+guest-v2-stateless = { package = "stateless", path = "../../crates/guest-program-v2/crates/stateless" }
 ethrex-p2p = { path = "../../crates/networking/p2p", features = ["rocksdb", "sync-test"] }
 revm = { version = "43.0.3", default-features = false, features = ["std", "secp256k1", "portable", "blst"] }
 tempfile.workspace = true

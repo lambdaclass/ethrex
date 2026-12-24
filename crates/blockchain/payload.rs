@@ -1,5 +1,5 @@
 use std::{
-    cmp::{Ordering, max},
+    cmp::Ordering,
     collections::BTreeMap,
     future::Future,
     ops::Div,
@@ -14,21 +14,22 @@ use std::{
 use ethrex_common::{
     Address, Bloom, Bytes, H256, U256,
     constants::{
-        DEFAULT_OMMERS_HASH, DEFAULT_REQUESTS_HASH, GAS_PER_BLOB, MAX_RLP_BLOCK_SIZE,
-        TX_MAX_GAS_LIMIT_AMSTERDAM,
+        BAL_ITEM_COST, DEFAULT_OMMERS_HASH, DEFAULT_REQUESTS_HASH, GAS_PER_BLOB,
+        MAX_RLP_BLOCK_SIZE, TX_MAX_GAS_LIMIT_AMSTERDAM,
     },
     types::{
         AccountUpdate, BlobsBundle, Block, BlockBody, BlockHash, BlockHeader, BlockNumber,
-        ChainConfig, Fork, MempoolTransaction, Receipt, Transaction, TxType, Withdrawal,
+        ChainConfig, Fork, INITIAL_BASE_FEE, InvalidBlockHeaderError, MempoolTransaction, Receipt,
+        Transaction, TxType, Withdrawal, blob_base_fee,
         block_access_list::BlockAccessList,
-        bloom_from_logs, calc_excess_blob_gas, calculate_base_fee_per_blob_gas,
-        calculate_base_fee_per_gas, compute_receipts_root, compute_transactions_root,
-        compute_withdrawals_root,
+        bloom_from_logs, calc_excess_blob_gas, calculate_base_fee_per_gas, child_gas_limits,
+        compute_receipts_root, compute_transactions_root, compute_withdrawals_root,
         requests::{EncodedRequests, compute_requests_hash},
     },
 };
 
 use ethrex_common::seeded_hash::SeededHashMap;
+use ethrex_common::validate_block_access_list_size;
 use ethrex_crypto::NativeCrypto;
 use ethrex_crypto::keccak::Keccak256;
 use ethrex_vm::{Evm, EvmError, check_2d_gas_allowance, compute_burned_fees};
@@ -47,7 +48,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     Blockchain, BlockchainType, MAX_PAYLOADS,
-    constants::{GAS_LIMIT_BOUND_DIVISOR, MIN_GAS_LIMIT, TX_GAS_COST},
+    constants::TX_GAS_COST,
     error::{ChainError, InvalidBlockError},
     mempool::PendingTxFilter,
     new_evm,
@@ -634,10 +635,65 @@ pub fn create_payload(
         .ok_or_else(|| ChainError::ParentNotFound)?;
     let chain_config = storage.get_chain_config();
     let fork = chain_config.fork(args.timestamp);
-    let gas_limit = calc_gas_limit(parent_block.gas_limit, args.gas_ceil);
+    let number = parent_block.number.checked_add(1).ok_or_else(|| {
+        ChainError::from(InvalidBlockError::InvalidHeader(
+            InvalidBlockHeaderError::BlockNumberNotOneGreater,
+        ))
+    })?;
+    // The block built here has a base fee, which a block before London cannot have.
+    if !chain_config.is_london_activated(number) {
+        return Err(InvalidBlockError::InvalidHeader(
+            InvalidBlockHeaderError::BaseFeePerGasPresent,
+        )
+        .into());
+    }
+    // The parent has no valid child when its gas limit leaves none, when its base fee would
+    // rise past `u64::MAX`, or when the elasticity multiplier leaves it without a gas target.
+    let no_valid_child = || {
+        ChainError::from(InvalidBlockError::InvalidHeader(
+            InvalidBlockHeaderError::GasLimitTooFarFromParent,
+        ))
+    };
+    // EIP-1559: the block that activates London has the initial base fee, whatever its parent
+    // has, and its gas limit is bounded by the parent's times the elasticity multiplier.
+    let is_first_london = chain_config.london_block == Some(number);
+    let gas_limit_multiplier = if is_first_london {
+        args.elasticity_multiplier
+    } else {
+        1
+    };
+    let gas_limits = child_gas_limits(parent_block.gas_limit, gas_limit_multiplier)
+        .ok_or_else(no_valid_child)?;
+    let gas_limit = args.gas_ceil.clamp(*gas_limits.start(), *gas_limits.end());
+    let base_fee_per_gas = if is_first_london {
+        INITIAL_BASE_FEE
+    } else {
+        // The parent is from London on too, so it has a base fee. Without it, there is no base
+        // fee the block could have.
+        let parent_base_fee = parent_block.base_fee_per_gas.ok_or_else(|| {
+            ChainError::from(InvalidBlockError::InvalidHeader(
+                InvalidBlockHeaderError::BaseFeePerGasIncorrect,
+            ))
+        })?;
+        calculate_base_fee_per_gas(
+            gas_limit,
+            parent_block.gas_limit,
+            parent_block.gas_used,
+            parent_base_fee,
+            args.elasticity_multiplier,
+        )
+        .ok_or_else(no_valid_child)?
+    };
     let excess_blob_gas = chain_config
         .get_fork_blob_schedule(args.timestamp)
-        .map(|schedule| calc_excess_blob_gas(&parent_block, schedule, fork));
+        .map(|schedule| {
+            calc_excess_blob_gas(&parent_block, schedule, fork).ok_or_else(|| {
+                ChainError::from(InvalidBlockError::InvalidHeader(
+                    InvalidBlockHeaderError::ExcessBlobGasIncorrect,
+                ))
+            })
+        })
+        .transpose()?;
 
     let header = BlockHeader {
         parent_hash: args.parent,
@@ -648,20 +704,14 @@ pub fn create_payload(
         receipts_root: compute_receipts_root(&[], &NativeCrypto),
         logs_bloom: Bloom::default(),
         difficulty: U256::zero(),
-        number: parent_block.number.saturating_add(1),
+        number,
         gas_limit,
         gas_used: 0,
         timestamp: args.timestamp,
         extra_data,
         prev_randao: args.random,
         nonce: 0,
-        base_fee_per_gas: calculate_base_fee_per_gas(
-            gas_limit,
-            parent_block.gas_limit,
-            parent_block.gas_used,
-            parent_block.base_fee_per_gas.unwrap_or_default(),
-            args.elasticity_multiplier,
-        ),
+        base_fee_per_gas: Some(base_fee_per_gas),
         withdrawals_root: chain_config
             .is_shanghai_activated(args.timestamp)
             .then_some(compute_withdrawals_root(
@@ -698,24 +748,14 @@ pub fn create_payload(
     Ok(Block::new(header, body))
 }
 
+/// The gas limit closest to `builder_gas_ceil` that a child of a block with `parent_gas_limit`
+/// can have, the first London block aside; see [`child_gas_limits`]. For a parent without a
+/// valid child, which no gas limit suits, it is the parent's.
 pub fn calc_gas_limit(parent_gas_limit: u64, builder_gas_ceil: u64) -> u64 {
-    let delta = parent_gas_limit / GAS_LIMIT_BOUND_DIVISOR - 1;
-    let mut limit = parent_gas_limit;
-    let desired_limit = max(builder_gas_ceil, MIN_GAS_LIMIT);
-    if limit < desired_limit {
-        limit = parent_gas_limit + delta;
-        if limit > desired_limit {
-            limit = desired_limit
-        }
-        return limit;
+    match child_gas_limits(parent_gas_limit, 1) {
+        Some(limits) => builder_gas_ceil.clamp(*limits.start(), *limits.end()),
+        None => parent_gas_limit,
     }
-    if limit > desired_limit {
-        limit = parent_gas_limit - delta;
-        if limit < desired_limit {
-            limit = desired_limit
-        }
-    }
-    limit
 }
 
 #[derive(Clone)]
@@ -734,7 +774,8 @@ pub struct PayloadBuildContext {
     pub receipts: Vec<Receipt>,
     pub requests: Option<Vec<EncodedRequests>>,
     pub block_value: U256,
-    base_fee_per_blob_gas: U256,
+    /// `None` if the blob base fee is past `U256::MAX`, which no transaction can pay.
+    base_fee_per_blob_gas: Option<U256>,
     pub blobs_bundle: BlobsBundle,
     pub store: Store,
     pub vm: Evm,
@@ -816,13 +857,7 @@ impl PayloadBuildContext {
         block_hash_cache: BTreeMap<BlockNumber, BlockHash>,
     ) -> Result<Self, EvmError> {
         let config = storage.get_chain_config();
-        let base_fee_per_blob_gas = calculate_base_fee_per_blob_gas(
-            payload.header.excess_blob_gas.unwrap_or_default(),
-            config
-                .get_fork_blob_schedule(payload.header.timestamp)
-                .map(|schedule| schedule.base_fee_update_fraction)
-                .unwrap_or_default(),
-        );
+        let base_fee_per_blob_gas = blob_base_fee(&payload.header, &config);
 
         let parent_header = storage
             .get_block_header_by_hash(payload.header.parent_hash)
@@ -911,6 +946,42 @@ impl PayloadBuildContext {
             .saturating_add(txs_list_len)
             .saturating_add(self.body_fixed_rlp_len);
         ethrex_rlp::encode::list_length(block_payload_len) as u64
+    }
+
+    /// EIP-7928: the withdrawals and the request system calls that end the block take the
+    /// access list index after its last transaction, n + 1, and the list has every withdrawal
+    /// recipient, as on block import. A builder calls this after the transactions, before
+    /// `apply_withdrawals` and `extract_requests`, in that order.
+    pub fn set_post_transaction_bal_index(&mut self) {
+        if !self.is_amsterdam {
+            return;
+        }
+        let post_tx_index =
+            u32::try_from(self.payload.body.transactions.len() + 1).unwrap_or(u32::MAX);
+        self.vm.set_bal_index(post_tx_index);
+        if let Some(recorder) = self.vm.db.bal_recorder_mut()
+            && let Some(withdrawals) = &self.payload.body.withdrawals
+        {
+            recorder.extend_touched_addresses(withdrawals.iter().map(|w| w.address));
+        }
+    }
+
+    /// Whether the block access list recorded so far has more items than EIP-7928 allows in
+    /// the block. `finalize_payload` fails on one that does.
+    pub fn exceeds_block_access_list_limit(&self) -> bool {
+        self.exceeds_block_access_list_limit_with(0)
+    }
+
+    /// Same as [`Self::exceeds_block_access_list_limit`], once the list has `items` more.
+    pub fn exceeds_block_access_list_limit_with(&self, items: u64) -> bool {
+        let max_items = self.payload.header.gas_limit / BAL_ITEM_COST;
+        self.is_amsterdam && self.block_access_list_items().saturating_add(items) > max_items
+    }
+
+    /// The items of the block access list recorded so far, none before Amsterdam.
+    pub fn block_access_list_items(&self) -> u64 {
+        let recorder = self.vm.db.bal_recorder.as_ref();
+        recorder.map_or(0, |recorder| recorder.item_count())
     }
 
     /// Returns `true` if a post-execution VM rollback failed on this context.
@@ -2747,20 +2818,8 @@ impl Blockchain {
         // EIP-7928: Post-tx phase uses index n+1 for both withdrawals and requests.
         // Withdrawals precede the request system calls, as on block import; see the
         // ordering note in `LEVM::execute_block`.
-        if !state_test
-            && context
-                .chain_config()
-                .is_amsterdam_activated(context.payload.header.timestamp)
-        {
-            let post_tx_index =
-                u32::try_from(context.payload.body.transactions.len() + 1).unwrap_or(u32::MAX);
-            context.vm.set_bal_index(post_tx_index);
-            // Record withdrawal recipients as touched addresses per EIP-7928
-            if let Some(recorder) = context.vm.db.bal_recorder_mut()
-                && let Some(withdrawals) = &context.payload.body.withdrawals
-            {
-                recorder.extend_touched_addresses(withdrawals.iter().map(|w| w.address));
-            }
+        if !state_test {
+            context.set_post_transaction_bal_index();
         }
         // A failing request-producing system contract — reverting, or absent
         // where the fork requires it (EIP-7002/7251/8282) — invalidates the
@@ -2777,7 +2836,19 @@ impl Blockchain {
                     .then_some(Vec::new());
             }
         }
-        self.finalize_payload(&mut context)?;
+        match self.finalize_payload(&mut context) {
+            // An oversized block access list invalidates the block like a failing system
+            // contract does, and the t8n still reports the block in full. State tests omit
+            // block-level exceptions.
+            Err(ChainError::InvalidBlock(
+                error @ InvalidBlockError::BlockAccessListSizeExceeded { .. },
+            )) => {
+                if !state_test {
+                    block_exception.get_or_insert(error.to_string());
+                }
+            }
+            result => result?,
+        }
 
         Ok((context.into(), rejected, block_exception))
     }
@@ -2851,20 +2922,7 @@ impl Blockchain {
         // EIP-7928: Post-tx phase uses index n+1 for both withdrawals and requests.
         // Withdrawals precede the request system calls, as on block import; see the
         // ordering note in `LEVM::execute_block`.
-        if context
-            .chain_config()
-            .is_amsterdam_activated(context.payload.header.timestamp)
-        {
-            let post_tx_index =
-                u32::try_from(context.payload.body.transactions.len() + 1).unwrap_or(u32::MAX);
-            context.vm.set_bal_index(post_tx_index);
-            // Record withdrawal recipients as touched addresses per EIP-7928
-            if let Some(recorder) = context.vm.db.bal_recorder_mut()
-                && let Some(withdrawals) = &context.payload.body.withdrawals
-            {
-                recorder.extend_touched_addresses(withdrawals.iter().map(|w| w.address));
-            }
-        }
+        context.set_post_transaction_bal_index();
         self.apply_withdrawals(&mut context)?;
         self.extract_requests(&mut context)?;
         if should_stop() {
@@ -2930,13 +2988,10 @@ impl Blockchain {
         &self,
         context: &mut PayloadBuildContext,
     ) -> Result<(TransactionQueue, TransactionQueue), ChainError> {
-        let blob_fee: u64 = context.base_fee_per_blob_gas.try_into().map_err(|_| {
-            ChainError::Custom("base_fee_per_blob_gas does not fit in u64".to_owned())
-        })?;
         let tx_filter = PendingTxFilter {
             /*TODO(https://github.com/lambdaclass/ethrex/issues/680): add tip filter */
             base_fee: context.base_fee_per_gas(),
-            blob_fee: Some(blob_fee),
+            blob_fee: context.base_fee_per_blob_gas,
             ..Default::default()
         };
         let plain_tx_filter = PendingTxFilter {
@@ -2947,6 +3002,12 @@ impl Blockchain {
             only_blob_txs: true,
             ..tx_filter
         };
+        // The filter does not check a blob base fee it is not given.
+        let blob_txs = if context.base_fee_per_blob_gas.is_some() {
+            self.mempool.filter_transactions(&blob_tx_filter)?
+        } else {
+            Default::default()
+        };
         Ok((
             // Plain txs
             TransactionQueue::new(
@@ -2954,10 +3015,7 @@ impl Blockchain {
                 context.base_fee_per_gas(),
             )?,
             // Blob txs
-            TransactionQueue::new(
-                self.mempool.filter_transactions(&blob_tx_filter)?,
-                context.base_fee_per_gas(),
-            )?,
+            TransactionQueue::new(blob_txs, context.base_fee_per_gas())?,
         ))
     }
 
@@ -3261,6 +3319,58 @@ impl Blockchain {
         context: &mut PayloadBuildContext,
     ) -> Result<(), ChainError> {
         self.apply_tx_to_payload_inner(head, context, true)
+    }
+
+    /// Applies a transaction without blobs as [`Self::apply_tx_to_payload`] does, and takes it
+    /// back if `keep` refuses the payload it leaves. Returns whether the payload has it.
+    ///
+    /// The context's VM has to keep transaction backups: see
+    /// `GeneralizedDatabase::keep_tx_backup`.
+    pub fn apply_tx_to_payload_if(
+        &self,
+        head: HeadTransaction,
+        context: &mut PayloadBuildContext,
+        keep: impl FnOnce(&PayloadBuildContext) -> bool,
+    ) -> Result<bool, ChainError> {
+        // The index has to be set before the checkpoint, and applying the transaction then
+        // leaves it as it is.
+        let tx_index =
+            u32::try_from(context.payload.body.transactions.len() + 1).unwrap_or(u32::MAX);
+        context.vm.set_bal_index(tx_index);
+        let recorder = context.vm.db.bal_recorder.as_ref();
+        let bal_checkpoint = recorder.map(|recorder| recorder.tx_checkpoint());
+        let remaining_gas = context.remaining_gas;
+        let cumulative_gas_spent = context.cumulative_gas_spent;
+        let block_regular_gas_used = context.block_regular_gas_used;
+        let block_state_gas_used = context.block_state_gas_used;
+        let block_value = context.block_value;
+        let txs_rlp_payload_len = context.txs_rlp_payload_len;
+        let payload_size = context.payload_size;
+
+        self.apply_tx_to_payload(head, context)?;
+        if keep(context) {
+            return Ok(true);
+        }
+
+        if let Err(error) = context.vm.undo_last_tx() {
+            context.vm_poisoned = true;
+            return Err(error.into());
+        }
+        if let (Some(recorder), Some(checkpoint)) =
+            (context.vm.db.bal_recorder_mut(), bal_checkpoint)
+        {
+            recorder.tx_restore(checkpoint);
+        }
+        context.payload.body.transactions.pop();
+        context.receipts.pop();
+        context.remaining_gas = remaining_gas;
+        context.cumulative_gas_spent = cumulative_gas_spent;
+        context.block_regular_gas_used = block_regular_gas_used;
+        context.block_state_gas_used = block_state_gas_used;
+        context.block_value = block_value;
+        context.txs_rlp_payload_len = txs_rlp_payload_len;
+        context.payload_size = payload_size;
+        Ok(false)
     }
 
     fn apply_tx_to_payload_inner(
@@ -3599,7 +3709,10 @@ impl Blockchain {
                 .last()
                 .map(|r| r.cumulative_gas_used)
                 .unwrap_or(0);
-            let blob_base_fee: u64 = context.base_fee_per_blob_gas.try_into().unwrap_or(u64::MAX);
+            let blob_base_fee = context
+                .base_fee_per_blob_gas
+                .and_then(|fee| u64::try_from(fee).ok())
+                .unwrap_or(u64::MAX);
             let blob_gas_used = context.payload.header.blob_gas_used.unwrap_or(0);
             // RLP trailing-optional contiguity: slot_number and burned_fees are adjacent
             // positional optionals decoded greedily.  A block with slot_number=None but
@@ -3625,6 +3738,8 @@ impl Blockchain {
         }
 
         context.payload.header.logs_bloom = bloom_from_logs(&logs, &NativeCrypto);
+        // The header is final from here on: drop a hash cached while it was a draft.
+        context.payload.header.hash.take();
         let finalized_rlp_size = context.payload.length();
         context.payload_size = finalized_rlp_size as u64;
         if context
@@ -3639,6 +3754,13 @@ impl Blockchain {
                     finalized_rlp_size as u64,
                 ),
             ));
+        }
+
+        // EIP-7928 allows one access list item per 2000 gas of the gas limit. An executed
+        // transaction cannot be taken back on L1, so a list past that fails the build, and the
+        // payload keeps its previous candidate, at first the block without transactions.
+        if let Some(bal) = &context.block_access_list {
+            validate_block_access_list_size(&context.payload.header, &context.chain_config(), bal)?;
         }
         Ok(())
     }
@@ -3757,6 +3879,13 @@ pub fn apply_plain_transaction(
         )
         .into());
     }
+    // The block value if this tx spends its whole gas limit. Checked before execution
+    // because the L1 builder cannot roll back an executed tx: failing here leaves the
+    // VM state and every counter untouched.
+    U256::from(head.tx.gas_limit())
+        .checked_mul(head.tip)
+        .and_then(|max_tx_value| context.block_value.checked_add(max_tx_value))
+        .ok_or_else(|| EvmError::Custom("block value does not fit in 256 bits".to_string()))?;
     let (receipt, report) = context.vm.execute_tx(
         &head.tx,
         &context.payload.header,
@@ -3841,8 +3970,11 @@ pub fn apply_plain_transaction(
         context.remaining_gas = context.remaining_gas.saturating_sub(report.gas_used);
     }
 
-    // Block value uses gas_spent (what the user actually pays) for tip calculation
-    context.block_value += U256::from(report.gas_spent) * head.tip;
+    // Block value uses gas_spent (what the user actually pays) for tip calculation.
+    // It cannot saturate: `gas_spent` is at most the gas limit checked above.
+    context.block_value = context
+        .block_value
+        .saturating_add(U256::from(report.gas_spent).saturating_mul(head.tip));
     Ok(receipt)
 }
 
@@ -4058,15 +4190,9 @@ mod burned_fees_payload_tests {
 
         // Compute expected using the same helper + same-basis inputs as finalize_payload.
         // Empty block: no receipts → gas_spent = 0; no blobs → blob_gas_used = 0.
-        let blob_base_fee: u64 = calculate_base_fee_per_blob_gas(
-            header.excess_blob_gas.unwrap_or(0),
-            config
-                .get_fork_blob_schedule(header.timestamp)
-                .map(|s| s.base_fee_update_fraction)
-                .unwrap_or(0),
-        )
-        .try_into()
-        .unwrap_or(u64::MAX);
+        let blob_base_fee = blob_base_fee(header, &config)
+            .and_then(|fee| u64::try_from(fee).ok())
+            .unwrap_or(u64::MAX);
 
         let expected = compute_burned_fees(
             header.base_fee_per_gas.unwrap_or(0),
@@ -4111,6 +4237,7 @@ mod tests {
             .expect("in-memory store");
         store
             .set_chain_config(&ChainConfig {
+                london_block: Some(1),
                 shanghai_time: Some(0),
                 ..Default::default()
             })
@@ -4302,8 +4429,10 @@ mod payload_lifecycle_tests {
     use super::*;
     use ethrex_common::types::{
         DEFAULT_BUILDER_GAS_CEIL, EIP1559Transaction, ELASTICITY_MULTIPLIER, Genesis,
-        GenesisAccount, TxKind, Withdrawal,
+        GenesisAccount, MAX_GAS_LIMIT, TxKind, Withdrawal,
     };
+    use ethrex_common::validate_block_pre_execution;
+    use ethrex_crypto::keccak::keccak_hash;
     use ethrex_storage::EngineType;
     use std::path::Path;
     use std::sync::{
@@ -4386,8 +4515,8 @@ mod payload_lifecycle_tests {
         let tx = Transaction::EIP1559Transaction(EIP1559Transaction {
             chain_id,
             nonce,
-            max_priority_fee_per_gas: tip,
-            max_fee_per_gas: 1_000_000_000_000 + tip,
+            max_priority_fee_per_gas: U256::from(tip),
+            max_fee_per_gas: U256::from(1_000_000_000_000 + tip),
             gas_limit,
             to: TxKind::Call(Address::from_low_u64_be(0xdead)),
             value: U256::from(1u64),
@@ -4450,6 +4579,627 @@ mod payload_lifecycle_tests {
             gas_ceil: DEFAULT_BUILDER_GAS_CEIL,
         };
         create_payload(&args, store, Bytes::new()).expect("create_payload")
+    }
+
+    #[test]
+    fn calc_gas_limit_takes_the_closest_allowed_limit_to_the_ceiling() {
+        let max = MAX_GAS_LIMIT;
+        for (parent, ceiling, expected) in [
+            // Toward the ceiling by the most allowed, and no further than the ceiling.
+            (30_000_000, 60_000_000, 30_029_295),
+            (60_000_000, 30_000_000, 59_941_408),
+            (30_000_000, 30_000_100, 30_000_100),
+            (30_000_000, 29_999_900, 29_999_900),
+            (30_000_000, 30_000_000, 30_000_000),
+            // Never under the minimum gas limit.
+            (5_001, 0, 5_000),
+            // Parents under the divisor, which allow no change.
+            (0, 60_000_000, 0),
+            (1_000, 60_000_000, 1_000),
+            (1_023, 0, 1_023),
+            // Never over the maximum gas limit, 2^63 - 1.
+            (max, max, max),
+            (max, 1 << 63, max),
+            (max, u64::MAX, max),
+            (max - 5, u64::MAX, max),
+            (max, 0, max - (max / 1024 - 1)),
+            // Parents too far over the maximum to come down to it, which have no valid child.
+            (u64::MAX, u64::MAX, u64::MAX),
+            (u64::MAX, 0, u64::MAX),
+        ] {
+            assert_eq!(
+                calc_gas_limit(parent, ceiling),
+                expected,
+                "parent {parent}, ceiling {ceiling}"
+            );
+        }
+    }
+
+    /// EIP-1559: the block that activates London, block 1 here, has the initial base fee
+    /// whatever its parent used, and a gas limit bounded by twice the parent's, and block
+    /// validation accepts it. A custom genesis can set a base fee before London: block 1 still
+    /// has the initial base fee, not the one the genesis's would give.
+    #[tokio::test]
+    async fn first_london_payload_is_valid() {
+        for genesis_base_fee in [None, Some(7), Some(INITIAL_BASE_FEE)] {
+            let mut genesis = load_execution_api_genesis(false, false);
+            genesis.config.london_block = Some(1);
+            genesis.base_fee_per_gas = genesis_base_fee;
+            let (_, store, empty_parent) = setup_blockchain(genesis, &[]).await;
+            assert_eq!(empty_parent.base_fee_per_gas, genesis_base_fee);
+            let mut full_parent = empty_parent.clone();
+            full_parent.gas_used = full_parent.gas_limit;
+            full_parent.hash = Default::default();
+            store
+                .add_block_header(full_parent.hash(), full_parent.clone())
+                .await
+                .expect("store the full parent");
+
+            for parent in [empty_parent, full_parent] {
+                let case = format!(
+                    "genesis base fee {genesis_base_fee:?}, used {}",
+                    parent.gas_used
+                );
+                let block = make_template(&store, parent.hash(), 12, None, Some(vec![]));
+                let header = &block.header;
+                assert_eq!(header.base_fee_per_gas, Some(INITIAL_BASE_FEE), "{case}");
+                let doubled = parent.gas_limit * 2;
+                assert_eq!(
+                    header.gas_limit,
+                    calc_gas_limit(doubled, DEFAULT_BUILDER_GAS_CEIL),
+                    "{case}"
+                );
+                assert!(header.gas_limit.abs_diff(doubled) < doubled / 1024);
+                assert!(header.gas_limit.abs_diff(parent.gas_limit) >= parent.gas_limit / 1024);
+                let config = store.get_chain_config();
+                validate_block_pre_execution(&block, &parent, &config, ELASTICITY_MULTIPLIER)
+                    .expect(&case);
+            }
+        }
+    }
+
+    /// A payload has a base fee, so there is none for a block before London, also where the
+    /// parent has a base fee.
+    #[tokio::test]
+    async fn there_is_no_payload_before_london() {
+        for london_block in [None, Some(2)] {
+            for parent_base_fee in [None, Some(1_000_000_000)] {
+                let mut genesis = load_execution_api_genesis(false, false);
+                genesis.config.london_block = london_block;
+                genesis.base_fee_per_gas = parent_base_fee;
+                let (_, store, parent) = setup_blockchain(genesis, &[]).await;
+                assert_eq!(parent.base_fee_per_gas, parent_base_fee);
+                assert!(matches!(
+                    create_payload(&payload_args(&parent), &store, Bytes::new()),
+                    Err(ChainError::InvalidBlock(InvalidBlockError::InvalidHeader(
+                        InvalidBlockHeaderError::BaseFeePerGasPresent
+                    )))
+                ));
+            }
+        }
+    }
+
+    /// An elasticity multiplier of 0, or one that leaves the parent without a gas target, has
+    /// no payload, on the block that activates London or on a later one.
+    #[tokio::test]
+    async fn there_is_no_payload_without_a_gas_target() {
+        for after_london in [true, false] {
+            let mut genesis = load_execution_api_genesis(false, false);
+            if !after_london {
+                genesis.config.london_block = Some(1);
+                genesis.base_fee_per_gas = None;
+            }
+            let (_, store, parent) = setup_blockchain(genesis, &[]).await;
+            for elasticity_multiplier in [0, u64::MAX] {
+                let mut args = payload_args(&parent);
+                args.elasticity_multiplier = elasticity_multiplier;
+                assert!(
+                    is_gas_limit_error(&create_payload(&args, &store, Bytes::new())),
+                    "London {after_london}, multiplier {elasticity_multiplier}"
+                );
+            }
+        }
+    }
+
+    /// EIP-1559 takes the parent's gas limit as its gas target on the block that activates
+    /// London, so a multiplier past the parent's gas limit is valid there: on a parent with
+    /// 5_000 gas, a multiplier of 5_001 gives the gas limits around 25_005_000. After London
+    /// the same parent has a gas target of 0, and no child.
+    #[tokio::test]
+    async fn multiplier_past_the_parent_gas_limit_is_valid_only_where_london_starts() {
+        for after_london in [true, false] {
+            let mut genesis = load_execution_api_genesis(false, false);
+            genesis.gas_limit = 5_000;
+            if !after_london {
+                genesis.config.london_block = Some(1);
+                genesis.base_fee_per_gas = None;
+            }
+            let (_, store, parent) = setup_blockchain(genesis, &[]).await;
+            for gas_ceil in [0, 25_005_000, u64::MAX] {
+                let mut args = payload_args(&parent);
+                args.elasticity_multiplier = 5_001;
+                args.gas_ceil = gas_ceil;
+                let payload = create_payload(&args, &store, Bytes::new());
+                let case = format!("London {after_london}, ceiling {gas_ceil}");
+                if after_london {
+                    assert!(is_gas_limit_error(&payload), "{case}");
+                    continue;
+                }
+                let block = payload.expect(&case);
+                assert_eq!(block.header.base_fee_per_gas, Some(INITIAL_BASE_FEE));
+                let expected = gas_ceil.clamp(24_980_583, 25_029_417);
+                assert_eq!(block.header.gas_limit, expected, "{case}");
+                let config = store.get_chain_config();
+                validate_block_pre_execution(&block, &parent, &config, 5_001).expect(&case);
+            }
+        }
+    }
+
+    fn payload_args(parent: &BlockHeader) -> BuildPayloadArgs {
+        BuildPayloadArgs {
+            parent: parent.hash(),
+            timestamp: 12,
+            fee_recipient: Address::from_low_u64_be(0xfeed),
+            random: H256::zero(),
+            withdrawals: Some(vec![]),
+            beacon_root: Some(H256::zero()),
+            slot_number: None,
+            version: 3,
+            elasticity_multiplier: ELASTICITY_MULTIPLIER,
+            gas_ceil: DEFAULT_BUILDER_GAS_CEIL,
+        }
+    }
+
+    fn is_gas_limit_error<T>(result: &Result<T, ChainError>) -> bool {
+        matches!(
+            result,
+            Err(ChainError::InvalidBlock(InvalidBlockError::InvalidHeader(
+                InvalidBlockHeaderError::GasLimitTooFarFromParent
+            )))
+        )
+    }
+
+    /// A parent's gas limit can be any value. One under the bound divisor, or too far from the
+    /// minimum or the maximum gas limit to reach it, has no valid child. The first London block
+    /// takes twice its parent's gas limit, so it is valid on lower parents, and not on as high
+    /// ones.
+    #[tokio::test]
+    async fn payload_gas_limit_at_the_extremes() {
+        let max = MAX_GAS_LIMIT;
+        // The highest gas limits whose range reaches down to the maximum: `limit - (limit /
+        // 1024 - 1)` is 2^63 - 1 for the first, and twice the second has the same range.
+        let highest = 9_232_388_040_800_870_406;
+        let highest_first = highest / 2;
+        // The parent's gas limit, whether a later block is valid on it, and whether the first
+        // London block is.
+        let cases = [
+            (0, false, false),
+            (511, false, false),
+            (1_000, false, false),
+            (1_023, false, false),
+            (2_498, false, false),
+            (2_499, false, true),
+            (4_996, false, true),
+            (4_997, true, true),
+            (5_000, true, true),
+            (max / 2, true, true),
+            (highest_first, true, true),
+            (highest_first + 1, true, false),
+            (max, true, false),
+            (highest, true, false),
+            (highest + 1, false, false),
+            (u64::MAX, false, false),
+        ];
+        let cases = cases
+            .into_iter()
+            .flat_map(|(limit, later, first)| [(limit, true, later), (limit, false, first)]);
+        for (parent_gas_limit, after_london, has_a_child) in cases {
+            let mut genesis = load_execution_api_genesis(false, false);
+            genesis.gas_limit = parent_gas_limit;
+            if !after_london {
+                genesis.config.london_block = Some(1);
+                genesis.base_fee_per_gas = None;
+            }
+            let (_, store, parent) = setup_blockchain(genesis, &[]).await;
+            let case = format!("parent {parent_gas_limit}, London {after_london}");
+            for gas_ceil in [0, DEFAULT_BUILDER_GAS_CEIL, 1 << 63, u64::MAX] {
+                let mut args = payload_args(&parent);
+                args.gas_ceil = gas_ceil;
+                let payload = create_payload(&args, &store, Bytes::new());
+                if !has_a_child {
+                    assert!(is_gas_limit_error(&payload), "{case}");
+                    continue;
+                }
+                let block = payload.expect(&case);
+                let gas_limit = block.header.gas_limit;
+                assert!((5_000..=max).contains(&gas_limit), "{case}");
+                if parent_gas_limit == max && gas_ceil > max {
+                    assert_eq!(gas_limit, max);
+                }
+                let config = store.get_chain_config();
+                validate_block_pre_execution(&block, &parent, &config, ELASTICITY_MULTIPLIER)
+                    .expect(&case);
+            }
+        }
+    }
+
+    /// A payload on the last block number, or on a parent whose blob gas is past 64 bits, is
+    /// refused, as its import would be: neither the number nor the excess blob gas saturates.
+    #[tokio::test]
+    async fn there_is_no_payload_on_a_parent_without_a_successor() {
+        use InvalidBlockHeaderError::{BlockNumberNotOneGreater, ExcessBlobGasIncorrect};
+        let genesis = load_execution_api_genesis(false, false);
+        let (_, store, genesis_header) = setup_blockchain(genesis, &[]).await;
+        let create = async |number, excess_blob_gas, blob_gas_used| {
+            let mut parent = genesis_header.clone();
+            parent.hash = Default::default();
+            parent.number = number;
+            parent.excess_blob_gas = Some(excess_blob_gas);
+            parent.blob_gas_used = Some(blob_gas_used);
+            store
+                .add_block_header(parent.hash(), parent.clone())
+                .await
+                .expect("store the parent");
+            match create_payload(&payload_args(&parent), &store, Bytes::new()) {
+                Ok(block) => Ok(block.header.number),
+                Err(ChainError::InvalidBlock(InvalidBlockError::InvalidHeader(error))) => {
+                    Err(error.to_string())
+                }
+                Err(error) => panic!("{error}"),
+            }
+        };
+        assert_eq!(create(u64::MAX - 1, 0, 0).await, Ok(u64::MAX));
+        assert_eq!(
+            create(u64::MAX, 0, 0).await,
+            Err(BlockNumberNotOneGreater.to_string())
+        );
+        assert_eq!(create(7, u64::MAX, 0).await, Ok(8));
+        assert_eq!(
+            create(7, u64::MAX, 1).await,
+            Err(ExcessBlobGasIncorrect.to_string())
+        );
+    }
+
+    /// A blob base fee past 64 bits, or past 256, leaves out the blob transactions that cannot
+    /// pay it, and not the others.
+    #[tokio::test]
+    async fn extreme_blob_base_fee_only_leaves_out_blob_transactions() {
+        use ethrex_common::types::EIP4844Transaction;
+        let mut genesis = load_execution_api_genesis(false, false);
+        genesis.config.osaka_time = Some(0);
+        let chain_id = genesis.config.chain_id;
+        let (plain, plain_sender) = signed_eip1559_tx(chain_id, 0, 21_000, 1);
+        let (blockchain, store, parent) = setup_blockchain(
+            genesis,
+            &[(plain_sender, U256::from(10_000_000_000_000_000_000u128))],
+        )
+        .await;
+        let blob = |max_fee_per_blob_gas, signature_s| {
+            Transaction::EIP4844Transaction(EIP4844Transaction {
+                chain_id,
+                max_priority_fee_per_gas: U256::one(),
+                max_fee_per_gas: U256::from(1_000_000_000_000u64),
+                max_fee_per_blob_gas,
+                gas: 21_000,
+                blob_versioned_hashes: vec![H256::zero()],
+                signature_r: U256::one(),
+                signature_s: U256::from(signature_s),
+                ..Default::default()
+            })
+        };
+        let (cheap, rich) = (blob(U256::from(u64::MAX), 2), blob(U256::MAX, 3));
+        for tx in [&plain, &cheap, &rich] {
+            let sender = tx.sender(&NativeCrypto).expect("sender");
+            let pooled = MempoolTransaction::new(tx.clone(), sender);
+            let hash = tx.hash(&NativeCrypto);
+            blockchain
+                .mempool
+                .add_transaction(hash, sender, pooled, None, None)
+                .expect("pool");
+        }
+
+        // The excess blob gas, and the blob transactions that can pay its base fee.
+        for (excess_blob_gas, payable) in [
+            (0, vec![&cheap, &rich]),
+            // e^59.9, about 2^86.
+            (300_000_000, vec![&rich]),
+            // e^399.4, past 2^256.
+            (2_000_000_000, vec![]),
+        ] {
+            let mut template = make_template(&store, parent.hash(), 12, None, Some(vec![]));
+            template.header.excess_blob_gas = Some(excess_blob_gas);
+            let mut context =
+                PayloadBuildContext::new(template, &store, &blockchain.options.r#type)
+                    .expect("context");
+            let (mut plain_txs, mut blob_txs) = blockchain
+                .fetch_mempool_transactions(&mut context)
+                .expect("transactions");
+            assert_eq!(
+                plain_txs.peek().map(|head| head.tx.transaction().clone()),
+                Some(plain.clone()),
+                "excess {excess_blob_gas}"
+            );
+            plain_txs.pop();
+            assert!(plain_txs.is_empty());
+            let mut found = Vec::new();
+            while let Some(head) = blob_txs.peek() {
+                found.push(head.tx.transaction().clone());
+                blob_txs.pop();
+            }
+            assert_eq!(found.len(), payable.len(), "excess {excess_blob_gas}");
+            assert!(payable.into_iter().all(|tx| found.contains(tx)));
+        }
+
+        // The blocks have the plain transaction.
+        for excess_blob_gas in [300_000_000, 2_000_000_000] {
+            let mut template = make_template(&store, parent.hash(), 12, None, Some(vec![]));
+            template.header.excess_blob_gas = Some(excess_blob_gas);
+            let payload = blockchain.build_payload(template).expect("build").payload;
+            let transactions = payload.body.transactions;
+            assert_eq!(transactions, std::slice::from_ref(&plain));
+        }
+    }
+
+    /// A transaction taken back leaves the payload as it was: the block with it taken back
+    /// between two others is the one without it. It writes and reads storage, creates an
+    /// account and moves value.
+    #[tokio::test]
+    async fn transaction_taken_back_leaves_no_trace() {
+        let mut genesis = load_execution_api_genesis(true, false);
+        genesis.config.osaka_time = Some(0);
+        let chain_id = genesis.config.chain_id;
+        let contract = Address::repeat_byte(0xc0);
+        genesis.alloc.insert(
+            contract,
+            GenesisAccount {
+                // PUSH1 7 PUSH1 1 SSTORE, PUSH1 2 SLOAD POP, CREATE of no code with value 1
+                code: Bytes::from(vec![
+                    0x60, 0x07, 0x60, 0x01, 0x55, 0x60, 0x02, 0x54, 0x50, 0x60, 0x00, 0x60, 0x00,
+                    0x60, 0x01, 0xf0, 0x50, 0x00,
+                ]),
+                storage: BTreeMap::from([(U256::from(2), U256::from(9))]),
+                balance: U256::from(5),
+                nonce: 1,
+            },
+        );
+        let tx = |to, tip: u64, gas_limit, signature_s: u64| {
+            let tx = Transaction::EIP1559Transaction(EIP1559Transaction {
+                chain_id,
+                max_priority_fee_per_gas: U256::from(tip),
+                max_fee_per_gas: U256::from(1_000_000_000_000 + tip),
+                gas_limit,
+                to: TxKind::Call(to),
+                value: U256::one(),
+                signature_r: U256::one(),
+                signature_s: U256::from(signature_s),
+                ..Default::default()
+            });
+            let sender = tx.sender(&NativeCrypto).expect("sender");
+            HeadTransaction {
+                tx: MempoolTransaction::new(tx, sender),
+                tip: U256::from(tip),
+            }
+        };
+        // The recipients exist, so that the transfers cost the same with and without it.
+        let recipient = Address::repeat_byte(0xaa);
+        let first = tx(recipient, 3, 21_000, 1);
+        let taken_back = tx(contract, 2, 1_000_000, 2);
+        let last = tx(recipient, 1, 21_000, 3);
+        let funds = U256::from(10_000_000_000_000_000_000u128);
+        let funded = [&first, &taken_back, &last].map(|head| (head.tx.sender(), funds));
+        let funded = [funded.as_slice(), &[(recipient, U256::one())]].concat();
+        let (blockchain, store, parent) = setup_blockchain(genesis, &funded).await;
+
+        let build = |with_taken_back: bool| {
+            let template = make_template(&store, parent.hash(), 12, Some(1), Some(vec![]));
+            let mut context =
+                PayloadBuildContext::new(template, &store, &blockchain.options.r#type)
+                    .expect("context");
+            context.vm.db.keep_tx_backup = with_taken_back;
+            blockchain
+                .apply_system_operations(&mut context)
+                .expect("system operations");
+            let mut apply = |head: &HeadTransaction, keep: bool| {
+                let items = context.block_access_list_items();
+                let kept = blockchain
+                    .apply_tx_to_payload_if(head.clone(), &mut context, |context| {
+                        assert!(context.block_access_list_items() > items);
+                        keep
+                    })
+                    .expect("the transaction is valid");
+                assert_eq!(kept, keep);
+                if !keep {
+                    assert_eq!(context.block_access_list_items(), items);
+                }
+            };
+            apply(&first, true);
+            if with_taken_back {
+                apply(&taken_back, false);
+            }
+            apply(&last, true);
+            context.set_post_transaction_bal_index();
+            blockchain
+                .apply_withdrawals(&mut context)
+                .expect("withdrawals");
+            blockchain.extract_requests(&mut context).expect("requests");
+            blockchain.finalize_payload(&mut context).expect("finalize");
+            PayloadBuildResult::from(context)
+        };
+        let (without, with) = (build(false), build(true));
+        assert_eq!(without.payload.body.transactions.len(), 2);
+        assert_eq!(with.payload, without.payload);
+        assert_eq!(with.block_value, without.block_value);
+        assert_eq!(with.block_access_list, without.block_access_list);
+        blockchain.add_block(with.payload).expect("valid block");
+    }
+
+    /// A header caches its hash when first hashed, and building a payload changes it after.
+    #[tokio::test]
+    async fn finalized_payload_has_the_hash_of_its_final_header() {
+        let genesis = load_execution_api_genesis(false, false);
+        let (blockchain, store, parent) = setup_blockchain(genesis, &[]).await;
+        let draft = make_template(&store, parent.hash(), 12, None, Some(vec![]));
+        let draft_hash = draft.hash();
+
+        let payload = blockchain.build_payload(draft).expect("build").payload;
+        let final_hash = H256(keccak_hash(payload.header.encode_to_vec()));
+        assert_ne!(final_hash, draft_hash);
+        assert_eq!(payload.hash(), final_hash);
+    }
+
+    /// A transaction that reads 460 slots, on a chain whose gas limit allows 500 access list
+    /// items: the items of the transaction and of the system calls fit, and those of 40
+    /// withdrawal recipients more do not.
+    async fn chain_near_the_access_list_limit() -> (Arc<Blockchain>, Store, BlockHeader, Transaction)
+    {
+        // Reads the slots from 460 down to 1.
+        let code = [
+            0x61, 0x01, 0xcc, // PUSH2 460
+            0x5b, // JUMPDEST
+            0x80, 0x54, 0x50, // DUP1 SLOAD POP
+            0x60, 0x01, 0x90, 0x03, // PUSH1 1 SWAP1 SUB
+            0x80, 0x60, 0x03, 0x57, // DUP1 PUSH1 3 JUMPI
+            0x00, // STOP
+        ];
+        chain_with_a_call(1_000_000, &code).await
+    }
+
+    /// A transaction that reads the balance of every precompile, on a chain whose gas limit,
+    /// 30_000, allows 15 access list items. Precompiles are warm, so the 18 reads cost 100 gas
+    /// each: the transaction alone goes past the limit.
+    async fn chain_past_the_access_list_limit() -> (Arc<Blockchain>, Store, BlockHeader, Transaction)
+    {
+        let mut code = Vec::new();
+        for precompile in (0x01..=0x11).chain([0x100u16]) {
+            let [high, low] = precompile.to_be_bytes();
+            // PUSH2 precompile BALANCE POP
+            code.extend([0x61, high, low, 0x31, 0x50]);
+        }
+        code.push(0x00); // STOP
+        chain_with_a_call(30_000, &code).await
+    }
+
+    /// An Osaka and Amsterdam chain whose gas limit is `gas_limit`, with a contract that runs
+    /// `code`, and in the pool a transaction that calls it with that much gas.
+    async fn chain_with_a_call(
+        gas_limit: u64,
+        code: &[u8],
+    ) -> (Arc<Blockchain>, Store, BlockHeader, Transaction) {
+        let mut genesis = load_execution_api_genesis(true, false);
+        genesis.config.osaka_time = Some(0);
+        genesis.gas_limit = gas_limit;
+        let contract = Address::from_low_u64_be(0xbead);
+        genesis.alloc.insert(
+            contract,
+            GenesisAccount {
+                code: Bytes::copy_from_slice(code),
+                storage: BTreeMap::new(),
+                balance: U256::zero(),
+                nonce: 1,
+            },
+        );
+        let tx = Transaction::EIP1559Transaction(EIP1559Transaction {
+            chain_id: genesis.config.chain_id,
+            max_priority_fee_per_gas: U256::from(1u64),
+            max_fee_per_gas: U256::from(1_000_000_000_001u64),
+            gas_limit,
+            to: TxKind::Call(contract),
+            signature_r: U256::from(1u64),
+            signature_s: U256::from(1u64),
+            ..Default::default()
+        });
+        let sender = tx.sender(&NativeCrypto).expect("sender");
+        let funded = [(sender, U256::from(10_000_000_000_000_000_000u128))];
+        let (blockchain, store, parent) = setup_blockchain(genesis, &funded).await;
+        add_pool_tx(&blockchain, tx.clone(), sender);
+        (blockchain, store, parent, tx)
+    }
+
+    fn withdrawals_to_new_accounts(count: u64) -> Vec<Withdrawal> {
+        (0..count)
+            .map(|index| Withdrawal {
+                index,
+                validator_index: index,
+                address: Address::from_low_u64_be(0x1_0000 + index),
+                amount: 1,
+            })
+            .collect()
+    }
+
+    fn is_access_list_limit_error<T>(result: &Result<T, ChainError>) -> bool {
+        matches!(
+            result,
+            Err(ChainError::InvalidBlock(
+                InvalidBlockError::BlockAccessListSizeExceeded { .. }
+            ))
+        )
+    }
+
+    /// EIP-7928: a block whose access list has more items than its gas limit allows is
+    /// invalid, so the payload keeps the block without transactions.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn payload_past_the_access_list_limit_is_the_block_without_transactions() {
+        let (blockchain, store, parent, tx) = chain_near_the_access_list_limit().await;
+        let template = |withdrawals| {
+            let withdrawals = Some(withdrawals_to_new_accounts(withdrawals));
+            make_template(&store, parent.hash(), 12, Some(1), withdrawals)
+        };
+        let config = store.get_chain_config();
+
+        // Within the limit, the transaction is included.
+        let built = blockchain.build_payload(template(0)).expect("build");
+        assert_eq!(built.payload.body.transactions, std::slice::from_ref(&tx));
+        let bal = built.block_access_list.expect("access list");
+        assert!(bal.item_count() > 460);
+        validate_block_access_list_size(&built.payload.header, &config, &bal).expect("in limit");
+
+        let build = blockchain.build_payload(template(40));
+        assert!(is_access_list_limit_error(&build.map(|_| ())));
+        let build = blockchain.build_payload_with_transactions(template(40), vec![tx]);
+        assert!(is_access_list_limit_error(&build.map(|_| ())));
+
+        blockchain
+            .clone()
+            .initiate_payload_build(template(40), 1)
+            .await
+            .expect("payload job");
+        let built = blockchain.get_payload(1).await.expect("payload");
+        assert!(built.payload.body.transactions.is_empty());
+        let bal = built.block_access_list.expect("access list");
+        validate_block_access_list_size(&built.payload.header, &config, &bal).expect("in limit");
+    }
+
+    /// The t8n reports a block past the access list limit in full, with the error of the
+    /// access list validation as its exception. A state test reports no exception.
+    #[tokio::test]
+    async fn t8n_reports_a_block_past_the_access_list_limit() {
+        let (blockchain, store, parent, tx) = chain_near_the_access_list_limit().await;
+        let withdrawals = Some(withdrawals_to_new_accounts(40));
+        let template = make_template(&store, parent.hash(), 12, Some(1), withdrawals);
+        let (built, rejected, exception) = blockchain
+            .build_payload_t8n(template, vec![tx], BTreeMap::new(), false)
+            .expect("t8n result");
+        assert!(rejected.is_empty());
+        assert_eq!(built.payload.body.transactions.len(), 1);
+        let bal = built.block_access_list.as_ref().expect("access list");
+        let error =
+            validate_block_access_list_size(&built.payload.header, &store.get_chain_config(), bal)
+                .expect_err("past the limit");
+        assert_eq!(exception, Some(error.to_string()));
+
+        // A state test runs no withdrawals and no system calls, so here the transaction
+        // goes past the limit alone.
+        let (blockchain, store, parent, tx) = chain_past_the_access_list_limit().await;
+        let template = make_template(&store, parent.hash(), 12, Some(1), Some(vec![]));
+        let (built, rejected, exception) = blockchain
+            .build_payload_t8n(template, vec![tx], BTreeMap::new(), true)
+            .expect("t8n result");
+        assert!(rejected.is_empty());
+        assert_eq!(built.payload.body.transactions.len(), 1);
+        let bal = built.block_access_list.as_ref().expect("access list");
+        validate_block_access_list_size(&built.payload.header, &store.get_chain_config(), bal)
+            .expect_err("past the limit");
+        assert!(exception.is_none());
     }
 
     fn add_pool_tx(blockchain: &Blockchain, tx: Transaction, sender: Address) {
@@ -6848,8 +7598,8 @@ mod payload_lifecycle_tests {
                 let tx = Transaction::EIP1559Transaction(EIP1559Transaction {
                     chain_id,
                     nonce,
-                    max_priority_fee_per_gas: tip,
-                    max_fee_per_gas: 1_000_000_000_000 + tip,
+                    max_priority_fee_per_gas: U256::from(tip),
+                    max_fee_per_gas: U256::from(1_000_000_000_000 + tip),
                     gas_limit: 16_500_000,
                     to: TxKind::Call(Address::from_low_u64_be(0xdead)),
                     value: U256::zero(),
@@ -6869,8 +7619,8 @@ mod payload_lifecycle_tests {
                 let tx = Transaction::EIP7702Transaction(EIP7702Transaction {
                     chain_id,
                     nonce,
-                    max_priority_fee_per_gas: tip,
-                    max_fee_per_gas: 1_000_000_000_000 + tip,
+                    max_priority_fee_per_gas: U256::from(tip),
+                    max_fee_per_gas: U256::from(1_000_000_000_000 + tip),
                     gas_limit: 500_000,
                     to: Address::from_low_u64_be(0xdead),
                     value: U256::zero(),
@@ -7153,8 +7903,8 @@ mod payload_lifecycle_tests {
             let tx = Transaction::EIP1559Transaction(EIP1559Transaction {
                 chain_id,
                 nonce,
-                max_priority_fee_per_gas: tip,
-                max_fee_per_gas: 1_000_000_000_000 + tip,
+                max_priority_fee_per_gas: U256::from(tip),
+                max_fee_per_gas: U256::from(1_000_000_000_000 + tip),
                 gas_limit,
                 to: TxKind::Call(Address::from_low_u64_be(0xdead)),
                 value: U256::from(1u64),
@@ -7279,8 +8029,8 @@ mod payload_lifecycle_tests {
         let tx_v1 = Transaction::EIP4844Transaction(EIP4844Transaction {
             chain_id,
             nonce: 0,
-            max_priority_fee_per_gas: 20,
-            max_fee_per_gas: 1_000_000_000_000,
+            max_priority_fee_per_gas: U256::from(20u64),
+            max_fee_per_gas: U256::from(1_000_000_000_000u64),
             gas: 21_000,
             to: Address::from_low_u64_be(0xdead),
             value: U256::zero(),
@@ -7298,8 +8048,8 @@ mod payload_lifecycle_tests {
         let tx_v0 = Transaction::EIP4844Transaction(EIP4844Transaction {
             chain_id,
             nonce: 0,
-            max_priority_fee_per_gas: 10,
-            max_fee_per_gas: 1_000_000_000_000,
+            max_priority_fee_per_gas: U256::from(10u64),
+            max_fee_per_gas: U256::from(1_000_000_000_000u64),
             gas: 21_000,
             to: Address::from_low_u64_be(0xdead),
             value: U256::zero(),
@@ -7389,8 +8139,8 @@ mod payload_lifecycle_tests {
         let tx = Transaction::EIP4844Transaction(EIP4844Transaction {
             chain_id,
             nonce: 0,
-            max_priority_fee_per_gas: 20,
-            max_fee_per_gas: 1_000_000_000_000,
+            max_priority_fee_per_gas: U256::from(20u64),
+            max_fee_per_gas: U256::from(1_000_000_000_000u64),
             gas: 21_000,
             to: Address::from_low_u64_be(0xdead),
             value: U256::zero(),
@@ -7448,8 +8198,8 @@ mod payload_lifecycle_tests {
         let tx_full = Transaction::EIP4844Transaction(EIP4844Transaction {
             chain_id,
             nonce: 0,
-            max_priority_fee_per_gas: 20,
-            max_fee_per_gas: 1_000_000_000_000,
+            max_priority_fee_per_gas: U256::from(20u64),
+            max_fee_per_gas: U256::from(1_000_000_000_000u64),
             gas: 21_000,
             to: Address::from_low_u64_be(0xdead),
             value: U256::zero(),
@@ -7467,8 +8217,8 @@ mod payload_lifecycle_tests {
         let tx_elided = Transaction::EIP4844Transaction(EIP4844Transaction {
             chain_id,
             nonce: 0,
-            max_priority_fee_per_gas: 20,
-            max_fee_per_gas: 1_000_000_000_000,
+            max_priority_fee_per_gas: U256::from(20u64),
+            max_fee_per_gas: U256::from(1_000_000_000_000u64),
             gas: 21_000,
             to: Address::from_low_u64_be(0xdead),
             value: U256::zero(),
@@ -7549,6 +8299,111 @@ mod payload_lifecycle_tests {
         assert!(blockchain.mempool.contains_tx(elided_hash).unwrap());
     }
 
+    /// [`signed_eip1559_tx`] with a tip that need not fit in a `u64`.
+    fn signed_wide_tip_tx(chain_id: u64, gas_limit: u64, tip: U256) -> (Transaction, Address) {
+        let tx = Transaction::EIP1559Transaction(EIP1559Transaction {
+            chain_id,
+            max_priority_fee_per_gas: tip,
+            max_fee_per_gas: tip + 1_000_000_000_000u64,
+            gas_limit,
+            to: TxKind::Call(Address::from_low_u64_be(0xdead)),
+            signature_r: U256::from(1u64),
+            signature_s: U256::from(1u64),
+            ..Default::default()
+        });
+        let sender = tx.sender(&NativeCrypto).expect("recover the sender");
+        (tx, sender)
+    }
+
+    #[tokio::test]
+    async fn builder_orders_and_values_tips_above_u64() {
+        let genesis = load_execution_api_genesis(false, false);
+        let chain_id = genesis.config.chain_id;
+        let two_pow_64 = U256::from(u64::MAX) + 1;
+        // Added from the lowest tip to the highest. Truncated to their low 64 bits these
+        // are 1000, 7 and 5, and saturated the last two tie, both of which reorder them.
+        let tips = [U256::from(1000), two_pow_64 + 7, two_pow_64 * 2 + 5];
+        let txs = tips.map(|tip| signed_wide_tip_tx(chain_id, 21_000, tip));
+        let funded: Vec<_> = txs
+            .iter()
+            .map(|(_, sender)| (*sender, U256::from(10).pow(U256::from(30))))
+            .collect();
+        let (blockchain, store, genesis_header) = setup_blockchain(genesis, &funded).await;
+        for (tx, sender) in txs.clone() {
+            add_pool_tx(&blockchain, tx, sender);
+        }
+
+        let template = make_template(&store, genesis_header.hash(), 12, None, Some(vec![]));
+        let built = blockchain.build_payload(template).expect("build payload");
+
+        let hash = |tx: &Transaction| tx.hash(&NativeCrypto);
+        let included: Vec<_> = built.payload.body.transactions.iter().map(hash).collect();
+        let by_tip: Vec<_> = txs.iter().rev().map(|(tx, _)| hash(tx)).collect();
+        assert_eq!(included, by_tip);
+        let total_tip = two_pow_64 * 3 + 1012;
+        assert_eq!(built.block_value, U256::from(21_000) * total_tip);
+    }
+
+    #[tokio::test]
+    async fn block_value_overflow_skips_the_tx_and_leaves_the_context_unchanged() {
+        let genesis = load_execution_api_genesis(false, false);
+        let chain_id = genesis.config.chain_id;
+        // The gas limit is above the 21,000 gas spent: the bound holds for all of it.
+        let (high, high_sender) = signed_wide_tip_tx(chain_id, 30_000, U256::from(100));
+        let (low, low_sender) = signed_wide_tip_tx(chain_id, 21_000, U256::from(1));
+        let balance = U256::from(10).pow(U256::from(20));
+        let (blockchain, store, genesis_header) =
+            setup_blockchain(genesis, &[(high_sender, balance), (low_sender, balance)]).await;
+        let template = make_template(&store, genesis_header.hash(), 12, None, Some(vec![]));
+        let mut context =
+            PayloadBuildContext::new(template, &store, &blockchain.options.r#type).unwrap();
+        blockchain.apply_system_operations(&mut context).unwrap();
+
+        // Room for one wei less than the tx could add.
+        context.block_value = U256::MAX - U256::from(30_000 * 100 - 1);
+        let before = (
+            context.block_value,
+            context.remaining_gas,
+            context.cumulative_gas_spent,
+            context.block_regular_gas_used,
+        );
+        let head = HeadTransaction {
+            tx: MempoolTransaction::new(high.clone(), high_sender),
+            tip: U256::from(100),
+        };
+        let error = blockchain
+            .apply_tx_to_payload(head.clone(), &mut context)
+            .unwrap_err();
+        assert!(error.to_string().contains("block value"), "got {error}");
+        let after = (
+            context.block_value,
+            context.remaining_gas,
+            context.cumulative_gas_spent,
+            context.block_regular_gas_used,
+        );
+        assert_eq!(after, before);
+        assert!(!context.is_vm_poisoned());
+        assert!(context.payload.body.transactions.is_empty());
+        assert!(context.receipts.is_empty());
+
+        // The build goes on without it: a tx whose tip fits is still selected.
+        add_pool_tx(&blockchain, high.clone(), high_sender);
+        add_pool_tx(&blockchain, low.clone(), low_sender);
+        context.block_value = U256::MAX - U256::from(21_000);
+        blockchain.fill_transactions(&mut context).unwrap();
+        assert_eq!(context.payload.body.transactions, vec![low]);
+        assert_eq!(context.block_value, U256::MAX);
+
+        // With room for all of its gas the same tx is applied, from its untouched nonce.
+        context.block_value = U256::MAX - U256::from(30_000 * 100);
+        blockchain.apply_tx_to_payload(head, &mut context).unwrap();
+        assert_eq!(context.payload.body.transactions.last(), Some(&high));
+        assert_eq!(
+            context.block_value,
+            U256::MAX - U256::from((30_000 - 21_000) * 100)
+        );
+    }
+
     #[tokio::test]
     async fn amsterdam_failed_undo_last_tx_poisons_context_and_aborts_build() {
         let mut genesis = load_execution_api_genesis(true, false);
@@ -7559,8 +8414,8 @@ mod payload_lifecycle_tests {
         let tx2 = Transaction::EIP1559Transaction(EIP1559Transaction {
             chain_id,
             nonce: 0,
-            max_priority_fee_per_gas: 50,
-            max_fee_per_gas: 1_000_000_000_050,
+            max_priority_fee_per_gas: U256::from(50u64),
+            max_fee_per_gas: U256::from(1_000_000_000_050u64),
             gas_limit: 21_000,
             to: TxKind::Call(Address::from_low_u64_be(0xbeef)),
             value: U256::from(1u64),
@@ -8037,8 +8892,8 @@ mod payload_lifecycle_tests {
             let tx = Transaction::EIP1559Transaction(EIP1559Transaction {
                 chain_id,
                 nonce: 0,
-                max_priority_fee_per_gas: 1_000_000_000,
-                max_fee_per_gas: 100_000_000_000,
+                max_priority_fee_per_gas: U256::from(1_000_000_000u64),
+                max_fee_per_gas: U256::from(100_000_000_000u64),
                 gas_limit: 100_000,
                 to: TxKind::Call(if is_contract {
                     contract_addr
@@ -8082,8 +8937,9 @@ mod payload_lifecycle_tests {
             rocksdb_block_cache_size: 32 * 1024 * 1024,
             ..Default::default()
         };
-        let mut store_off = Store::new_with_config(dir_off.path(), EngineType::EthrexDbHybrid, cfg)
-            .expect("open store_off");
+        let mut store_off =
+            Store::new_with_config(dir_off.path(), EngineType::EthrexDbHybrid, cfg.clone())
+                .expect("open store_off");
         let mut store_on = Store::new_with_config(dir_on.path(), EngineType::EthrexDbHybrid, cfg)
             .expect("open store_on");
         store_off
@@ -8406,8 +9262,8 @@ mod payload_lifecycle_tests {
             let tx = Transaction::EIP1559Transaction(EIP1559Transaction {
                 chain_id,
                 nonce: 0,
-                max_priority_fee_per_gas: 1_000_000_000,
-                max_fee_per_gas: 100_000_000_000,
+                max_priority_fee_per_gas: U256::from(1_000_000_000u64),
+                max_fee_per_gas: U256::from(100_000_000_000u64),
                 gas_limit: 500_000,
                 to: TxKind::Call(if is_contract {
                     contract_addr
@@ -8447,8 +9303,9 @@ mod payload_lifecycle_tests {
             rocksdb_block_cache_size: 32 * 1024 * 1024,
             ..Default::default()
         };
-        let mut store_off = Store::new_with_config(dir_off.path(), EngineType::EthrexDbHybrid, cfg)
-            .expect("open store_off");
+        let mut store_off =
+            Store::new_with_config(dir_off.path(), EngineType::EthrexDbHybrid, cfg.clone())
+                .expect("open store_off");
         let mut store_on = Store::new_with_config(dir_on.path(), EngineType::EthrexDbHybrid, cfg)
             .expect("open store_on");
         store_off

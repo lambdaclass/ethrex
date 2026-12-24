@@ -11,18 +11,21 @@
 //! Every section uses `#[serde(deny_unknown_fields)]` so typos or obsolete keys fail fast at startup.
 
 use std::{
+    ffi::OsString,
+    fmt::Write as _,
     path::{Path, PathBuf},
     str::FromStr,
+    sync::Once,
 };
 
 use clap::{ArgMatches, parser::ValueSource};
 use ethrex_config::networks::Network;
 use ethrex_p2p::{
-    sync::{HistoryChain, SyncMode},
+    sync::{HistoryChain, SnapVersion, SyncMode},
     types::Node,
 };
 use eyre::{Context, bail};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use tracing::Level;
 
 use crate::{
@@ -106,6 +109,59 @@ pub struct StorageConfig {
     pub rocksdb_block_cache_size: Option<usize>,
     /// In-memory contract bytecode cache budget in bytes.
     pub code_cache_size: Option<u64>,
+    /// EthrexDB-specific storage tuning (`[storage.ethrexdb]`).
+    /// Explicit `ETHREXDB_*` / `ETHREX_IRA_ARENA` environment variables override these values.
+    pub ethrexdb: EthrexDbTomlConfig,
+    /// Fleet storage self-healing policy (`[storage.self_heal]`).
+    /// Explicit `ETHREX_AUTO_RESET_*` / `ETHREX_MAX_BOOT_FAILURES` / `ETHREX_DATA_EPOCH`
+    /// environment variables override these values.
+    pub self_heal: SelfHealConfig,
+}
+
+/// Typed `[storage.ethrexdb]` configuration section in `ethrex.toml`.
+#[derive(Debug, Default, Clone, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct EthrexDbTomlConfig {
+    /// EthrexDB page cache size in bytes (`ETHREXDB_CACHE_BYTES`).
+    pub cache_bytes: Option<usize>,
+    /// `io_uring` worker thread count (`1..=128`, `ETHREXDB_WORKERS`).
+    pub workers: Option<usize>,
+    /// Explicit I/O backend (`"posix"`, `"uring-buffered"`, or `"uring-direct"`; `ETHREXDB_IO_BACKEND`).
+    pub io_backend: Option<String>,
+    /// Request `O_DIRECT` `io_uring` (`ETHREXDB_DIRECT_IO`).
+    pub direct_io: Option<bool>,
+    /// Enable/disable the EthrexDB bytecode slab (`ETHREXDB_CODE_SLAB`).
+    pub code_slab: Option<bool>,
+    /// External bytecode slab file path (`ETHREXDB_CODE_SLAB_PATH`).
+    pub code_slab_path: Option<PathBuf>,
+    /// Enable/disable the 1-hop `.lidx` leaf directory sidecar (`ETHREXDB_LIDX`).
+    pub lidx: Option<bool>,
+    /// Enable/disable background `.sflt` Ribbon filter auto-build (`ETHREXDB_AUTO_SFLT`).
+    pub auto_sflt: Option<bool>,
+    /// Custom `.sflt` storage slot filter sidecar path (`ETHREXDB_SFLT_PATH`).
+    pub sflt_path: Option<PathBuf>,
+    /// Pin the base snapshot in memory (`ETHREXDB_PIN_BASE_SNAPSHOT`).
+    pub pin_base_snapshot: Option<bool>,
+    /// Flat state cache budget in MiB (`0..=1_048_576`, `ETHREXDB_FLAT_CACHE_MIB`).
+    pub flat_cache_mib: Option<usize>,
+    /// Enable tight streaming flush threshold in LEVM (`ETHREXDB_TIGHT_STREAM`).
+    pub tight_stream: Option<bool>,
+    /// Enable/disable the Ira shared read arena (`ETHREX_IRA_ARENA`).
+    pub ira_arena: Option<bool>,
+}
+
+/// Typed `[storage.self_heal]` configuration section in `ethrex.toml`.
+#[derive(Debug, Default, Clone, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct SelfHealConfig {
+    /// Automatically wipe & resync when the datadir backend/epoch mismatches (`ETHREX_AUTO_RESET_ON_MISMATCH`).
+    pub auto_reset_on_mismatch: Option<bool>,
+    /// Automatically wipe & resync on fatal store corruption at boot (`ETHREX_AUTO_RESET_ON_CORRUPT`).
+    pub auto_reset_on_corrupt: Option<bool>,
+    /// Maximum consecutive boot failures before the crash-loop circuit breaker trips (`>= 1`, `ETHREX_MAX_BOOT_FAILURES`).
+    pub max_boot_failures: Option<u32>,
+    /// Operator storage data epoch tag (`ETHREX_DATA_EPOCH`).
+    pub data_epoch: Option<String>,
 }
 
 /// Typed value for `sync.history_chain`: accepts `"off"`, `"postmerge"`, `"all"`,
@@ -131,6 +187,8 @@ impl HistoryChainValue {
 pub struct SyncConfig {
     /// Sync mode (`"snap"` or `"full"`).
     pub mode: Option<String>,
+    /// Snap protocol version a snap sync uses for state (`"auto"`, `"1"`, or `"2"`).
+    pub snap_version: Option<String>,
     /// Historical chain backfill policy (`"off"`, `"postmerge"`, `"all"`, or block number).
     pub history_chain: Option<HistoryChainValue>,
     /// Blocks of backfilled history to index transactions for (`0` = entire backfilled range).
@@ -244,6 +302,10 @@ pub const MAX_EXTRA_DATA_BYTES: usize = 32;
 pub const MAX_RUNTIME_THREADS: usize = 4096;
 /// Defensible upper bound on mempool transaction capacity (prevents `max_size * 2` overflow).
 pub const MAX_MEMPOOL_SIZE: usize = 10_000_000;
+/// Defensible upper bound on EthrexDB `io_uring` worker count.
+pub const MAX_ETHREXDB_WORKERS: usize = 128;
+/// Defensible upper bound on `storage.ethrexdb.flat_cache_mib` (1 TiB in MiB).
+pub const MAX_ETHREXDB_FLAT_CACHE_MIB: usize = 1_048_576;
 
 /// Validated, parsed representation of [`EthrexConfig`] ready to apply to [`Options`].
 struct ValidatedConfig {
@@ -251,7 +313,10 @@ struct ValidatedConfig {
     log_level: Option<Level>,
     log_color: Option<LogColor>,
     storage_backend: Option<StorageBackendArg>,
+    ethrexdb: ethrex_storage::EthrexDbConfig,
+    self_heal: SelfHealConfig,
     sync_mode: Option<SyncMode>,
+    snap_version: Option<SnapVersion>,
     history_chain: Option<HistoryChain>,
     bootnodes: Option<Vec<Node>>,
     http_api: Option<Vec<ethrex_rpc::RpcNamespace>>,
@@ -297,6 +362,20 @@ impl EthrexConfig {
         for (key, value) in &raw_table {
             if !value.is_table() {
                 bail!("invalid top-level entry `{key}`: expected a TOML table section `[{key}]`");
+            }
+        }
+        // Also enforce table shape for nested `[storage.ethrexdb]` and `[storage.self_heal]`
+        // sub-tables so array-shaped entries like `ethrexdb = [...]` cannot populate fields
+        // positionally via serde's derived struct deserializer.
+        if let Some(toml::Value::Table(storage_tbl)) = raw_table.get("storage") {
+            for nested in ["ethrexdb", "self_heal"] {
+                if let Some(val) = storage_tbl.get(nested)
+                    && !val.is_table()
+                {
+                    bail!(
+                        "invalid nested entry `storage.{nested}`: expected a TOML table section `[storage.{nested}]`"
+                    );
+                }
             }
         }
         let config: Self = toml::Value::Table(raw_table)
@@ -379,6 +458,134 @@ impl EthrexConfig {
             None => None,
         };
 
+        let edb = &self.storage.ethrexdb;
+        if let Some(cache_bytes) = edb.cache_bytes
+            && cache_bytes == 0
+        {
+            bail!("invalid config value for `storage.ethrexdb.cache_bytes`: must be >= 1, got 0");
+        }
+        if let Some(workers) = edb.workers
+            && (workers == 0 || workers > MAX_ETHREXDB_WORKERS)
+        {
+            bail!(
+                "invalid config value for `storage.ethrexdb.workers`: must be in 1..={MAX_ETHREXDB_WORKERS}, got {workers}"
+            );
+        }
+        let ethrexdb_io_backend = match edb.io_backend.as_deref() {
+            Some(raw) => {
+                let trimmed = raw.trim();
+                let parsed = if trimmed.eq_ignore_ascii_case("posix") {
+                    ethrex_storage::EthrexDbIoBackend::Posix
+                } else if trimmed.eq_ignore_ascii_case("uring-buffered") {
+                    ethrex_storage::EthrexDbIoBackend::UringBuffered
+                } else if trimmed.eq_ignore_ascii_case("uring-direct") {
+                    ethrex_storage::EthrexDbIoBackend::UringDirect
+                } else {
+                    bail!(
+                        "invalid config value for `storage.ethrexdb.io_backend` ({raw:?}): expected \"posix\", \"uring-buffered\", or \"uring-direct\""
+                    );
+                };
+                #[cfg(not(target_os = "linux"))]
+                if matches!(
+                    parsed,
+                    ethrex_storage::EthrexDbIoBackend::UringBuffered
+                        | ethrex_storage::EthrexDbIoBackend::UringDirect
+                ) {
+                    bail!(
+                        "invalid config value for `storage.ethrexdb.io_backend`: {:?} is only supported on Linux",
+                        parsed.as_str()
+                    );
+                }
+                Some(parsed)
+            }
+            None => None,
+        };
+        if let Some(direct_io) = edb.direct_io {
+            #[cfg(not(target_os = "linux"))]
+            if direct_io {
+                bail!(
+                    "invalid config value for `storage.ethrexdb.direct_io`: direct io_uring is only supported on Linux"
+                );
+            }
+            match (ethrexdb_io_backend, direct_io) {
+                (Some(ethrex_storage::EthrexDbIoBackend::Posix), true) => {
+                    bail!(
+                        "conflicting config values: `storage.ethrexdb.direct_io = true` conflicts with `storage.ethrexdb.io_backend = \"posix\"`"
+                    );
+                }
+                (Some(ethrex_storage::EthrexDbIoBackend::UringBuffered), true) => {
+                    bail!(
+                        "conflicting config values: `storage.ethrexdb.direct_io = true` conflicts with `storage.ethrexdb.io_backend = \"uring-buffered\"`"
+                    );
+                }
+                (Some(ethrex_storage::EthrexDbIoBackend::UringDirect), false) => {
+                    bail!(
+                        "conflicting config values: `storage.ethrexdb.direct_io = false` conflicts with `storage.ethrexdb.io_backend = \"uring-direct\"`"
+                    );
+                }
+                _ => {}
+            }
+        }
+        if let Some(path) = &edb.code_slab_path
+            && (path.as_os_str().is_empty() || path.to_str().is_some_and(|s| s.trim().is_empty()))
+        {
+            bail!("invalid config value for `storage.ethrexdb.code_slab_path`: must not be empty");
+        }
+        if let Some(path) = &edb.sflt_path
+            && (path.as_os_str().is_empty() || path.to_str().is_some_and(|s| s.trim().is_empty()))
+        {
+            bail!("invalid config value for `storage.ethrexdb.sflt_path`: must not be empty");
+        }
+        if let Some(mib) = edb.flat_cache_mib
+            && mib > MAX_ETHREXDB_FLAT_CACHE_MIB
+        {
+            bail!(
+                "invalid config value for `storage.ethrexdb.flat_cache_mib`: must be <= {MAX_ETHREXDB_FLAT_CACHE_MIB}, got {mib}"
+            );
+        }
+        let ethrexdb = ethrex_storage::EthrexDbConfig {
+            cache_bytes: edb.cache_bytes,
+            workers: edb.workers,
+            io_backend: ethrexdb_io_backend,
+            direct_io: edb.direct_io,
+            code_slab: edb.code_slab,
+            code_slab_path: edb.code_slab_path.clone(),
+            lidx: edb.lidx,
+            auto_sflt: edb.auto_sflt,
+            sflt_path: edb.sflt_path.clone(),
+            pin_base_snapshot: edb.pin_base_snapshot,
+            flat_cache_mib: edb.flat_cache_mib,
+            tight_stream: edb.tight_stream,
+            ira_arena: edb.ira_arena,
+        };
+
+        let sh = &self.storage.self_heal;
+        if let Some(max_failures) = sh.max_boot_failures
+            && max_failures == 0
+        {
+            bail!(
+                "invalid config value for `storage.self_heal.max_boot_failures`: must be >= 1, got 0"
+            );
+        }
+        let trimmed_epoch = match sh.data_epoch.as_deref() {
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    bail!(
+                        "invalid config value for `storage.self_heal.data_epoch`: must not be empty"
+                    );
+                }
+                Some(trimmed.to_string())
+            }
+            None => None,
+        };
+        let self_heal = SelfHealConfig {
+            auto_reset_on_mismatch: sh.auto_reset_on_mismatch,
+            auto_reset_on_corrupt: sh.auto_reset_on_corrupt,
+            max_boot_failures: sh.max_boot_failures,
+            data_epoch: trimmed_epoch,
+        };
+
         let sync_mode = match self.sync.mode.as_deref() {
             Some(raw) => Some(
                 utils::parse_sync_mode(raw)
@@ -386,6 +593,14 @@ impl EthrexConfig {
             ),
             None => None,
         };
+
+        let snap_version =
+            match self.sync.snap_version.as_deref() {
+                Some(raw) => Some(utils::parse_snap_version(raw).map_err(|e| {
+                    eyre::eyre!("invalid config value for `sync.snap_version`: {e}")
+                })?),
+                None => None,
+            };
 
         let history_chain =
             match &self.sync.history_chain {
@@ -512,7 +727,10 @@ impl EthrexConfig {
             log_level,
             log_color,
             storage_backend,
+            ethrexdb,
+            self_heal,
             sync_mode,
+            snap_version,
             history_chain,
             bootnodes,
             http_api,
@@ -658,12 +876,19 @@ impl EthrexConfig {
         {
             opts.code_cache_size = Some(size);
         }
+        opts.ethrexdb_config = validated.ethrexdb;
+        opts.self_heal_config = validated.self_heal;
 
         // [sync]
         if let Some(mode) = validated.sync_mode
             && !is_explicitly_set(matches, "syncmode")
         {
             opts.syncmode = mode;
+        }
+        if let Some(snap_version) = validated.snap_version
+            && !is_explicitly_set(matches, "snap_version")
+        {
+            opts.snap_version = snap_version;
         }
         if let Some(history_chain) = validated.history_chain
             && !is_explicitly_set(matches, "history_chain")
@@ -917,6 +1142,62 @@ pub(crate) fn is_explicitly_set(matches: &ArgMatches, id: &str) -> bool {
     )
 }
 
+/// Default global Rayon worker count: bounded by the fast/P-core CPU budget (`1..=16`).
+pub fn default_rayon_threads(fast_cpus: usize) -> usize {
+    fast_cpus.clamp(1, 16)
+}
+
+/// Default Tokio multi-thread worker count: bounded to `2..=8` (`fast_cpus / 2`).
+pub fn default_tokio_threads(fast_cpus: usize) -> usize {
+    (fast_cpus / 2).clamp(2, 8)
+}
+
+/// Resolves `TOKIO_WORKER_THREADS`: uses `default` when absent, and returns an error on zero,
+/// out-of-range (`> MAX_RUNTIME_THREADS`), non-UTF-8, or unparseable values.
+pub fn resolve_tokio_thread_count_override(
+    raw: Result<String, std::env::VarError>,
+    default: usize,
+) -> eyre::Result<usize> {
+    match raw {
+        Err(std::env::VarError::NotPresent) => Ok(default),
+        Err(std::env::VarError::NotUnicode(_)) => Err(eyre::eyre!(
+            "TOKIO_WORKER_THREADS must be valid UTF-8 and a positive integer"
+        )),
+        Ok(value) => match value.parse::<usize>() {
+            Ok(n) if (1..=MAX_RUNTIME_THREADS).contains(&n) => Ok(n),
+            _ => Err(eyre::eyre!(
+                "invalid TOKIO_WORKER_THREADS={value:?}; expected an integer in 1..={MAX_RUNTIME_THREADS}"
+            )),
+        },
+    }
+}
+
+/// Resolves Rayon's thread-count override matching `rayon`'s own precedence:
+/// `RAYON_NUM_THREADS` first (with `0` explicitly requesting automatic `auto_default` sizing
+/// without consulting `RAYON_RS_NUM_CPUS`), then legacy `RAYON_RS_NUM_CPUS`, then an optional
+/// `ethrex.toml` `[runtime].rayon_threads` value, otherwise `auto_default`.
+pub fn resolve_rayon_thread_count(
+    primary: Option<&str>,
+    legacy: Option<&str>,
+    config_value: Option<usize>,
+    auto_default: usize,
+) -> eyre::Result<usize> {
+    let parse = |raw: Option<&str>| raw.and_then(|v| v.parse::<usize>().ok());
+    let resolved = if let Some(n) = parse(primary) {
+        if n == 0 { auto_default } else { n }
+    } else if let Some(n) = parse(legacy) {
+        if n == 0 { auto_default } else { n }
+    } else {
+        config_value.unwrap_or(auto_default)
+    };
+    if resolved == 0 || resolved > MAX_RUNTIME_THREADS {
+        return Err(eyre::eyre!(
+            "invalid Rayon thread count {resolved}; expected an integer in 1..={MAX_RUNTIME_THREADS}"
+        ));
+    }
+    Ok(resolved)
+}
+
 fn validate_non_empty_str(field: &str, value: Option<&str>) -> eyre::Result<()> {
     if let Some(raw) = value
         && raw.trim().is_empty()
@@ -924,6 +1205,585 @@ fn validate_non_empty_str(field: &str, value: Option<&str>) -> eyre::Result<()> 
         bail!("invalid config value for `{field}`: must not be empty");
     }
     Ok(())
+}
+
+/// Grouping of deprecated legacy environment variables tracked in Wave C Step 3.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeprecatedEnvCategory {
+    /// Migrated to `[storage.ethrexdb]` in `ethrex.toml`.
+    EthrexDb,
+    /// Migrated to `[storage.self_heal]` in `ethrex.toml`.
+    SelfHeal,
+    /// Legacy RocksDB tuning scheduled for Wave A removal alongside RocksDB.
+    LegacyRocksDb,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeprecatedTomlValueKind {
+    /// Case-insensitive `0`/`1`/`true`/`false`/`on`/`off`.
+    BoolAsciiIgnoreCase,
+    /// Case-sensitive `1`/`true`/`TRUE`/`on`/`ON` and `0`/`false`/`FALSE`/`off`/`OFF`.
+    BoolStrictCase,
+    /// Case-sensitive `1`/`true`/`TRUE`/`yes`/`YES`/`on`/`ON` and `0`/`false`/`FALSE`/`no`/`NO`/`off`/`OFF`.
+    BoolStrictWithYesNo,
+    UsizeMin1,
+    UsizeRange {
+        min: usize,
+        max: usize,
+    },
+    U32Min1,
+    IoBackend,
+    /// Non-empty string trimmed before use (e.g. `ETHREXDB_SFLT_PATH`, `ETHREX_DATA_EPOCH`).
+    NonEmptyTrimmedString,
+    /// Non-empty path string preserving significant leading/trailing whitespace
+    /// (`ETHREXDB_CODE_SLAB_PATH`).
+    NonEmptyRawPathString,
+    None,
+}
+
+/// Static specification of a deprecated legacy `ETHREX_*` / `ETHREXDB_*` environment variable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeprecatedEnvVarSpec {
+    pub env_var: &'static str,
+    pub category: DeprecatedEnvCategory,
+    pub toml_section: Option<&'static str>,
+    pub toml_key: Option<&'static str>,
+    pub cli_flag: Option<&'static str>,
+    value_kind: DeprecatedTomlValueKind,
+    pub note: &'static str,
+}
+
+/// Complete registry of deprecated env-only operational/storage tuning variables for `v35.0.0`.
+///
+/// Standard CLI-backed `ETHREX_*` overrides (such as `ETHREX_NETWORK`, `ETHREX_HTTP_PORT`,
+/// `ETHREX_DATADIR`), runtime overrides (`RAYON_NUM_THREADS`, `TOKIO_WORKER_THREADS`), and
+/// emergency/diagnostic escape hatches (`RUST_LOG`, `ETHREX_DISABLE_CPU_AFFINITY`,
+/// `ETHREX_STARTUP_REWIND_TO_DURABLE`, etc.) are intentionally NOT in this list.
+pub const DEPRECATED_ENV_VARS: &[DeprecatedEnvVarSpec] = &[
+    // --- [storage.ethrexdb] (13 vars migrated in Wave C Step 2) ---
+    DeprecatedEnvVarSpec {
+        env_var: "ETHREXDB_CACHE_BYTES",
+        category: DeprecatedEnvCategory::EthrexDb,
+        toml_section: Some("storage.ethrexdb"),
+        toml_key: Some("cache_bytes"),
+        cli_flag: None,
+        value_kind: DeprecatedTomlValueKind::UsizeMin1,
+        note: "set `cache_bytes` under `[storage.ethrexdb]` in ethrex.toml",
+    },
+    DeprecatedEnvVarSpec {
+        env_var: "ETHREXDB_WORKERS",
+        category: DeprecatedEnvCategory::EthrexDb,
+        toml_section: Some("storage.ethrexdb"),
+        toml_key: Some("workers"),
+        cli_flag: None,
+        value_kind: DeprecatedTomlValueKind::UsizeRange {
+            min: 1,
+            max: MAX_ETHREXDB_WORKERS,
+        },
+        note: "set `workers` under `[storage.ethrexdb]` in ethrex.toml",
+    },
+    DeprecatedEnvVarSpec {
+        env_var: "ETHREXDB_IO_BACKEND",
+        category: DeprecatedEnvCategory::EthrexDb,
+        toml_section: Some("storage.ethrexdb"),
+        toml_key: Some("io_backend"),
+        cli_flag: None,
+        value_kind: DeprecatedTomlValueKind::IoBackend,
+        note: "set `io_backend` under `[storage.ethrexdb]` in ethrex.toml",
+    },
+    DeprecatedEnvVarSpec {
+        env_var: "ETHREXDB_DIRECT_IO",
+        category: DeprecatedEnvCategory::EthrexDb,
+        toml_section: Some("storage.ethrexdb"),
+        toml_key: Some("direct_io"),
+        cli_flag: None,
+        value_kind: DeprecatedTomlValueKind::BoolAsciiIgnoreCase,
+        note: "set `direct_io` under `[storage.ethrexdb]` in ethrex.toml",
+    },
+    DeprecatedEnvVarSpec {
+        env_var: "ETHREXDB_CODE_SLAB",
+        category: DeprecatedEnvCategory::EthrexDb,
+        toml_section: Some("storage.ethrexdb"),
+        toml_key: Some("code_slab"),
+        cli_flag: None,
+        value_kind: DeprecatedTomlValueKind::BoolAsciiIgnoreCase,
+        note: "set `code_slab` under `[storage.ethrexdb]` in ethrex.toml",
+    },
+    DeprecatedEnvVarSpec {
+        env_var: "ETHREXDB_CODE_SLAB_PATH",
+        category: DeprecatedEnvCategory::EthrexDb,
+        toml_section: Some("storage.ethrexdb"),
+        toml_key: Some("code_slab_path"),
+        cli_flag: None,
+        value_kind: DeprecatedTomlValueKind::NonEmptyRawPathString,
+        note: "set `code_slab_path` under `[storage.ethrexdb]` in ethrex.toml",
+    },
+    DeprecatedEnvVarSpec {
+        env_var: "ETHREXDB_LIDX",
+        category: DeprecatedEnvCategory::EthrexDb,
+        toml_section: Some("storage.ethrexdb"),
+        toml_key: Some("lidx"),
+        cli_flag: None,
+        value_kind: DeprecatedTomlValueKind::BoolStrictCase,
+        note: "set `lidx` under `[storage.ethrexdb]` in ethrex.toml",
+    },
+    DeprecatedEnvVarSpec {
+        env_var: "ETHREXDB_AUTO_SFLT",
+        category: DeprecatedEnvCategory::EthrexDb,
+        toml_section: Some("storage.ethrexdb"),
+        toml_key: Some("auto_sflt"),
+        cli_flag: None,
+        value_kind: DeprecatedTomlValueKind::BoolStrictWithYesNo,
+        note: "set `auto_sflt` under `[storage.ethrexdb]` in ethrex.toml",
+    },
+    DeprecatedEnvVarSpec {
+        env_var: "ETHREXDB_SFLT_PATH",
+        category: DeprecatedEnvCategory::EthrexDb,
+        toml_section: Some("storage.ethrexdb"),
+        toml_key: Some("sflt_path"),
+        cli_flag: None,
+        value_kind: DeprecatedTomlValueKind::NonEmptyTrimmedString,
+        note: "set `sflt_path` under `[storage.ethrexdb]` in ethrex.toml",
+    },
+    DeprecatedEnvVarSpec {
+        env_var: "ETHREXDB_PIN_BASE_SNAPSHOT",
+        category: DeprecatedEnvCategory::EthrexDb,
+        toml_section: Some("storage.ethrexdb"),
+        toml_key: Some("pin_base_snapshot"),
+        cli_flag: None,
+        value_kind: DeprecatedTomlValueKind::BoolStrictCase,
+        note: "set `pin_base_snapshot` under `[storage.ethrexdb]` in ethrex.toml",
+    },
+    DeprecatedEnvVarSpec {
+        env_var: "ETHREXDB_FLAT_CACHE_MIB",
+        category: DeprecatedEnvCategory::EthrexDb,
+        toml_section: Some("storage.ethrexdb"),
+        toml_key: Some("flat_cache_mib"),
+        cli_flag: None,
+        value_kind: DeprecatedTomlValueKind::UsizeRange {
+            min: 0,
+            max: MAX_ETHREXDB_FLAT_CACHE_MIB,
+        },
+        note: "set `flat_cache_mib` under `[storage.ethrexdb]` in ethrex.toml",
+    },
+    DeprecatedEnvVarSpec {
+        env_var: "ETHREXDB_TIGHT_STREAM",
+        category: DeprecatedEnvCategory::EthrexDb,
+        toml_section: Some("storage.ethrexdb"),
+        toml_key: Some("tight_stream"),
+        cli_flag: None,
+        value_kind: DeprecatedTomlValueKind::BoolStrictCase,
+        note: "set `tight_stream` under `[storage.ethrexdb]` in ethrex.toml",
+    },
+    DeprecatedEnvVarSpec {
+        env_var: "ETHREX_IRA_ARENA",
+        category: DeprecatedEnvCategory::EthrexDb,
+        toml_section: Some("storage.ethrexdb"),
+        toml_key: Some("ira_arena"),
+        cli_flag: None,
+        value_kind: DeprecatedTomlValueKind::BoolStrictCase,
+        note: "set `ira_arena` under `[storage.ethrexdb]` in ethrex.toml",
+    },
+    // --- [storage.self_heal] (4 vars migrated in Wave C Step 2) ---
+    DeprecatedEnvVarSpec {
+        env_var: "ETHREX_AUTO_RESET_ON_MISMATCH",
+        category: DeprecatedEnvCategory::SelfHeal,
+        toml_section: Some("storage.self_heal"),
+        toml_key: Some("auto_reset_on_mismatch"),
+        cli_flag: None,
+        value_kind: DeprecatedTomlValueKind::BoolAsciiIgnoreCase,
+        note: "set `auto_reset_on_mismatch` under `[storage.self_heal]` in ethrex.toml",
+    },
+    DeprecatedEnvVarSpec {
+        env_var: "ETHREX_AUTO_RESET_ON_CORRUPT",
+        category: DeprecatedEnvCategory::SelfHeal,
+        toml_section: Some("storage.self_heal"),
+        toml_key: Some("auto_reset_on_corrupt"),
+        cli_flag: None,
+        value_kind: DeprecatedTomlValueKind::BoolAsciiIgnoreCase,
+        note: "set `auto_reset_on_corrupt` under `[storage.self_heal]` in ethrex.toml",
+    },
+    DeprecatedEnvVarSpec {
+        env_var: "ETHREX_MAX_BOOT_FAILURES",
+        category: DeprecatedEnvCategory::SelfHeal,
+        toml_section: Some("storage.self_heal"),
+        toml_key: Some("max_boot_failures"),
+        cli_flag: None,
+        value_kind: DeprecatedTomlValueKind::U32Min1,
+        note: "set `max_boot_failures` under `[storage.self_heal]` in ethrex.toml",
+    },
+    DeprecatedEnvVarSpec {
+        env_var: "ETHREX_DATA_EPOCH",
+        category: DeprecatedEnvCategory::SelfHeal,
+        toml_section: Some("storage.self_heal"),
+        toml_key: Some("data_epoch"),
+        cli_flag: None,
+        value_kind: DeprecatedTomlValueKind::NonEmptyTrimmedString,
+        note: "set `data_epoch` under `[storage.self_heal]` in ethrex.toml",
+    },
+    // --- Legacy RocksDB tuning (5 vars scheduled for Wave A removal alongside RocksDB) ---
+    DeprecatedEnvVarSpec {
+        env_var: "ETHREX_ROCKSDB_LOW_COMPACTION_PRIORITY",
+        category: DeprecatedEnvCategory::LegacyRocksDb,
+        toml_section: None,
+        toml_key: None,
+        cli_flag: None,
+        value_kind: DeprecatedTomlValueKind::None,
+        note: "legacy RocksDB tuning scheduled for removal with RocksDB (Wave A); switching an existing datadir to `[storage] backend = \"ethrexdb\"` requires a fresh sync or an authorized reset",
+    },
+    DeprecatedEnvVarSpec {
+        env_var: "ETHREX_ROCKSDB_DIRECT_COMPACTION",
+        category: DeprecatedEnvCategory::LegacyRocksDb,
+        toml_section: None,
+        toml_key: None,
+        cli_flag: None,
+        value_kind: DeprecatedTomlValueKind::None,
+        note: "legacy RocksDB tuning scheduled for removal with RocksDB (Wave A); switching an existing datadir to `[storage] backend = \"ethrexdb\"` requires a fresh sync or an authorized reset",
+    },
+    DeprecatedEnvVarSpec {
+        env_var: "ETHREX_ROCKSDB_STATISTICS",
+        category: DeprecatedEnvCategory::LegacyRocksDb,
+        toml_section: None,
+        toml_key: None,
+        cli_flag: None,
+        value_kind: DeprecatedTomlValueKind::None,
+        note: "legacy RocksDB tuning scheduled for removal with RocksDB (Wave A); switching an existing datadir to `[storage] backend = \"ethrexdb\"` requires a fresh sync or an authorized reset",
+    },
+    DeprecatedEnvVarSpec {
+        env_var: "ETHREX_ROCKSDB_BLOCK_CACHE_ENTRY_CHARGE",
+        category: DeprecatedEnvCategory::LegacyRocksDb,
+        toml_section: None,
+        toml_key: None,
+        cli_flag: None,
+        value_kind: DeprecatedTomlValueKind::None,
+        note: "legacy RocksDB tuning scheduled for removal with RocksDB (Wave A); switching an existing datadir to `[storage] backend = \"ethrexdb\"` requires a fresh sync or an authorized reset",
+    },
+    DeprecatedEnvVarSpec {
+        env_var: "ETHREX_ROCKSDB_RIBBON_FILTER",
+        category: DeprecatedEnvCategory::LegacyRocksDb,
+        toml_section: None,
+        toml_key: None,
+        cli_flag: None,
+        value_kind: DeprecatedTomlValueKind::None,
+        note: "legacy RocksDB tuning scheduled for removal with RocksDB (Wave A); switching an existing datadir to `[storage] backend = \"ethrexdb\"` requires a fresh sync or an authorized reset",
+    },
+];
+
+/// A single active deprecated environment variable detected in the current process environment.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ActiveDeprecatedEnvVar {
+    pub env_var: &'static str,
+    pub category: DeprecatedEnvCategory,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub toml_section: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub toml_key: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cli_flag: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub toml_assignment: Option<String>,
+    pub note: String,
+}
+
+/// Structured summary of active deprecated environment variables and copy-pasteable TOML snippet.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct DeprecatedEnvReport {
+    pub active: Vec<ActiveDeprecatedEnvVar>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub migration_toml_snippet: Option<String>,
+}
+
+/// Formats an arbitrary UTF-8 string as a spec-compliant single-line TOML basic string literal
+/// without relying on `toml_write`'s `u8`-counted quote heuristic (which can overflow in
+/// overflow-checked builds on 256+ consecutive quotes).
+fn format_toml_basic_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len().saturating_add(2));
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{0008}' => out.push_str("\\b"),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\u{000C}' => out.push_str("\\f"),
+            '\r' => out.push_str("\\r"),
+            c if c <= '\u{001F}' || c == '\u{007F}' => {
+                let _ = write!(out, "\\u{:04X}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn format_env_value_as_toml(spec: &DeprecatedEnvVarSpec, raw: &OsString) -> Result<String, String> {
+    let Ok(s) = raw.clone().into_string() else {
+        return Err("non-UTF-8 value".to_string());
+    };
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return Err("empty value; unset variable if unused".to_string());
+    }
+    match spec.value_kind {
+        DeprecatedTomlValueKind::BoolAsciiIgnoreCase => {
+            if trimmed == "1"
+                || trimmed.eq_ignore_ascii_case("true")
+                || trimmed.eq_ignore_ascii_case("on")
+            {
+                #[cfg(not(target_os = "linux"))]
+                if spec.env_var == "ETHREXDB_DIRECT_IO" {
+                    return Err("direct_io = true is only supported on Linux".to_string());
+                }
+                Ok("true".to_string())
+            } else if trimmed == "0"
+                || trimmed.eq_ignore_ascii_case("false")
+                || trimmed.eq_ignore_ascii_case("off")
+            {
+                Ok("false".to_string())
+            } else {
+                Err(format!(
+                    "expected boolean (0/1/true/false/on/off), got {trimmed:?}"
+                ))
+            }
+        }
+        DeprecatedTomlValueKind::BoolStrictCase => match trimmed {
+            "1" | "true" | "TRUE" | "on" | "ON" => Ok("true".to_string()),
+            "0" | "false" | "FALSE" | "off" | "OFF" => Ok("false".to_string()),
+            _ => Err(format!(
+                "non-canonical boolean token {trimmed:?} (legacy parser is case-sensitive); verify intent before migrating"
+            )),
+        },
+        DeprecatedTomlValueKind::BoolStrictWithYesNo => match trimmed {
+            "1" | "true" | "TRUE" | "yes" | "YES" | "on" | "ON" => Ok("true".to_string()),
+            "0" | "false" | "FALSE" | "no" | "NO" | "off" | "OFF" => Ok("false".to_string()),
+            _ => Err(format!(
+                "non-canonical boolean token {trimmed:?} (legacy parser is case-sensitive); verify intent before migrating"
+            )),
+        },
+        DeprecatedTomlValueKind::UsizeMin1 => match trimmed.parse::<usize>() {
+            Ok(v) if v >= 1 && v <= i64::MAX as usize => Ok(v.to_string()),
+            Ok(0) => Err("expected integer >= 1, got 0".to_string()),
+            Ok(_) => Err("value exceeds signed 64-bit TOML integer range".to_string()),
+            Err(_) => Err(format!("expected positive integer, got {trimmed:?}")),
+        },
+        DeprecatedTomlValueKind::UsizeRange { min, max } => match trimmed.parse::<usize>() {
+            Ok(v) if (min..=max).contains(&v) && v <= i64::MAX as usize => Ok(v.to_string()),
+            Ok(v) => Err(format!("expected integer in {min}..={max}, got {v}")),
+            Err(_) => Err(format!(
+                "expected integer in {min}..={max}, got {trimmed:?}"
+            )),
+        },
+        DeprecatedTomlValueKind::U32Min1 => match trimmed.parse::<u32>() {
+            Ok(0) => Err("expected integer >= 1, got 0".to_string()),
+            Ok(v) => Ok(v.to_string()),
+            Err(_) => Err(format!("expected integer >= 1, got {trimmed:?}")),
+        },
+        DeprecatedTomlValueKind::IoBackend => {
+            let canonical = if trimmed.eq_ignore_ascii_case("posix") {
+                "posix"
+            } else if trimmed.eq_ignore_ascii_case("uring-buffered")
+                || trimmed.eq_ignore_ascii_case("buffered")
+            {
+                "uring-buffered"
+            } else if trimmed.eq_ignore_ascii_case("uring-direct")
+                || trimmed.eq_ignore_ascii_case("direct")
+                || trimmed.eq_ignore_ascii_case("uring")
+            {
+                "uring-direct"
+            } else {
+                return Err(format!(
+                    "expected 'posix', 'uring-buffered', or 'uring-direct', got {trimmed:?}"
+                ));
+            };
+            #[cfg(not(target_os = "linux"))]
+            if matches!(canonical, "uring-buffered" | "uring-direct") {
+                return Err(format!("{canonical:?} is only supported on Linux"));
+            }
+            Ok(format_toml_basic_string(canonical))
+        }
+        DeprecatedTomlValueKind::NonEmptyTrimmedString => Ok(format_toml_basic_string(trimmed)),
+        DeprecatedTomlValueKind::NonEmptyRawPathString => Ok(format_toml_basic_string(&s)),
+        DeprecatedTomlValueKind::None => Err("no ethrex.toml equivalent".to_string()),
+    }
+}
+
+/// Inspects deprecated legacy environment variables via an injectable lookup function (for pure
+/// deterministic unit testing) and constructs a validated, copy-pasteable `ethrex.toml` migration
+/// snippet for all active migrated variables.
+pub fn inspect_deprecated_env_vars_with<F>(mut lookup: F) -> DeprecatedEnvReport
+where
+    F: FnMut(&str) -> Option<OsString>,
+{
+    let mut active: Vec<ActiveDeprecatedEnvVar> = Vec::new();
+    let mut ethrexdb_lines: Vec<String> = Vec::new();
+    let mut self_heal_lines: Vec<String> = Vec::new();
+
+    // Pre-inspect `ETHREXDB_IO_BACKEND` so we can detect conflicting `ETHREXDB_DIRECT_IO` pairs
+    // and avoid emitting a copy-pasteable snippet that `EthrexConfig::validate()` would reject.
+    let resolved_io_backend = DEPRECATED_ENV_VARS
+        .iter()
+        .find(|s| s.env_var == "ETHREXDB_IO_BACKEND")
+        .and_then(|spec| {
+            lookup(spec.env_var).and_then(|raw| format_env_value_as_toml(spec, &raw).ok())
+        });
+
+    for spec in DEPRECATED_ENV_VARS {
+        let Some(raw) = lookup(spec.env_var) else {
+            continue;
+        };
+
+        let (toml_assignment, snippet_line, note) = match (spec.toml_section, spec.toml_key) {
+            (Some(_section), Some(key)) => match format_env_value_as_toml(spec, &raw) {
+                Ok(rendered_val) => {
+                    // Check `io_backend` vs `direct_io` conflict before emitting both lines.
+                    let conflicts_with_io_backend = spec.env_var == "ETHREXDB_DIRECT_IO"
+                        && matches!(
+                            (resolved_io_backend.as_deref(), rendered_val.as_str()),
+                            (Some("\"posix\"" | "\"uring-buffered\""), "true")
+                                | (Some("\"uring-direct\""), "false")
+                        );
+                    if conflicts_with_io_backend {
+                        let msg = format!(
+                            "{}; omitted from snippet because `{key} = {rendered_val}` conflicts with `io_backend`",
+                            spec.note
+                        );
+                        (
+                            None,
+                            Some(format!(
+                                "# {key} = {rendered_val}  # omitted: conflicts with io_backend above"
+                            )),
+                            msg,
+                        )
+                    } else {
+                        let assign = format!("{key} = {rendered_val}");
+                        (Some(assign.clone()), Some(assign), spec.note.to_string())
+                    }
+                }
+                Err(reason) => {
+                    let msg = format!(
+                        "{} (current env value could not be auto-converted: {reason})",
+                        spec.note
+                    );
+                    (
+                        None,
+                        Some(format!(
+                            "# {key} = <manual migration required from {}: {reason}>",
+                            spec.env_var
+                        )),
+                        msg,
+                    )
+                }
+            },
+            _ => (None, None, spec.note.to_string()),
+        };
+
+        if let Some(line) = snippet_line {
+            match spec.toml_section {
+                Some("storage.ethrexdb") => ethrexdb_lines.push(line),
+                Some("storage.self_heal") => self_heal_lines.push(line),
+                _ => {}
+            }
+        }
+
+        active.push(ActiveDeprecatedEnvVar {
+            env_var: spec.env_var,
+            category: spec.category,
+            toml_section: spec.toml_section,
+            toml_key: spec.toml_key,
+            cli_flag: spec.cli_flag,
+            toml_assignment,
+            note,
+        });
+    }
+
+    let migration_toml_snippet = if ethrexdb_lines.is_empty() && self_heal_lines.is_empty() {
+        None
+    } else {
+        let mut snippet = String::new();
+        if !ethrexdb_lines.is_empty() {
+            let _ = writeln!(snippet, "[storage.ethrexdb]");
+            for line in &ethrexdb_lines {
+                let _ = writeln!(snippet, "{line}");
+            }
+        }
+        if !self_heal_lines.is_empty() {
+            if !snippet.is_empty() {
+                snippet.push('\n');
+            }
+            let _ = writeln!(snippet, "[storage.self_heal]");
+            for line in &self_heal_lines {
+                let _ = writeln!(snippet, "{line}");
+            }
+        }
+        Some(snippet)
+    };
+
+    DeprecatedEnvReport {
+        active,
+        migration_toml_snippet,
+    }
+}
+
+/// Inspects the current process environment for deprecated legacy `ETHREX_*` / `ETHREXDB_*` vars.
+pub fn inspect_deprecated_env_vars() -> DeprecatedEnvReport {
+    inspect_deprecated_env_vars_with(|name| std::env::var_os(name))
+}
+
+/// Emits structured deprecation warnings for each entry in `report` (pure helper invoked once per
+/// process by [`emit_deprecated_env_warnings_once`]).
+pub fn emit_deprecated_env_warnings(report: &DeprecatedEnvReport) {
+    if report.active.is_empty() {
+        return;
+    }
+    for entry in &report.active {
+        match (entry.toml_section, entry.toml_key) {
+            (Some(section), Some(key)) => {
+                tracing::warn!(
+                    env_var = entry.env_var,
+                    toml_section = section,
+                    toml_key = key,
+                    cli_flag = entry.cli_flag.unwrap_or(""),
+                    "Deprecated environment variable `{}` is set; migrate to `[{section}].{key}` in ethrex.toml before v35.0.0 ({})",
+                    entry.env_var,
+                    entry.note,
+                );
+            }
+            _ => {
+                tracing::warn!(
+                    env_var = entry.env_var,
+                    "Deprecated environment variable `{}` is set; {} before v35.0.0",
+                    entry.env_var,
+                    entry.note,
+                );
+            }
+        }
+    }
+    if report.migration_toml_snippet.is_some() {
+        tracing::warn!(
+            deprecated_env_count = report.active.len(),
+            "Detected {} deprecated environment variable(s); existing precedence remains active for compatibility. Run `ethrex doctor` for a copy-pasteable ethrex.toml migration snippet.",
+            report.active.len(),
+        );
+    } else {
+        tracing::warn!(
+            deprecated_env_count = report.active.len(),
+            "Detected {} deprecated environment variable(s); existing precedence remains active for compatibility. Run `ethrex doctor` to inspect active legacy variables.",
+            report.active.len(),
+        );
+    }
+}
+
+/// Emits structured deprecation warnings for any active legacy `ETHREX_*` / `ETHREXDB_*` env vars
+/// strictly once per process (never spamming hot paths). Call right after initializing tracing.
+pub fn emit_deprecated_env_warnings_once() {
+    static EMITTED: Once = Once::new();
+    EMITTED.call_once(|| {
+        let report = inspect_deprecated_env_vars();
+        emit_deprecated_env_warnings(&report);
+    });
 }
 
 #[cfg(test)]
@@ -963,6 +1823,7 @@ mod tests {
         "rocksdb_block_cache_size",
         "code_cache_size",
         "syncmode",
+        "snap_version",
         "history_chain",
         "history_transactions",
         "p2p_disabled",
@@ -1364,6 +2225,43 @@ port = 9191
     }
 
     #[test]
+    fn toml_snap_version_applies_unless_set_on_the_cli() {
+        for (raw, from_toml, cli_flag, from_cli) in [
+            ("auto", SnapVersion::Auto, "2", SnapVersion::V2),
+            ("1", SnapVersion::V1, "2", SnapVersion::V2),
+            ("2", SnapVersion::V2, "auto", SnapVersion::Auto),
+        ] {
+            let file = write_temp_config(&format!("[sync]\nsnap_version = \"{raw}\"\n"));
+            let path = file.path().to_str().unwrap();
+
+            let (cli, _) = CLI::try_parse_from_with_config(["ethrex", "--config", path]).unwrap();
+            assert_eq!(cli.opts.snap_version, from_toml, "snap_version = {raw:?}");
+
+            let (cli, _) = CLI::try_parse_from_with_config([
+                "ethrex",
+                "--config",
+                path,
+                "--snap-version",
+                cli_flag,
+            ])
+            .unwrap();
+            assert_eq!(
+                cli.opts.snap_version, from_cli,
+                "--snap-version {cli_flag} over snap_version = {raw:?}"
+            );
+        }
+
+        let bad = write_temp_config("[sync]\nsnap_version = \"snap2\"\n");
+        let Err(err) =
+            CLI::try_parse_from_with_config(["ethrex", "--config", bad.path().to_str().unwrap()])
+        else {
+            panic!("an unknown snap version must be rejected");
+        };
+        let msg = format!("{err:#}");
+        assert!(msg.contains("sync.snap_version"), "{msg}");
+    }
+
+    #[test]
     fn toml_ws_enabled_allows_cli_ws_addr_and_port() {
         let toml = r#"
 [rpc]
@@ -1464,6 +2362,7 @@ ws_enabled = true
             ),
             ("bad storage backend", "[storage]\nbackend = \"sqlite\"\n"),
             ("bad sync mode", "[sync]\nmode = \"warp\"\n"),
+            ("bad snap version", "[sync]\nsnap_version = \"3\"\n"),
             ("bad history chain", "[sync]\nhistory_chain = \"ancient\"\n"),
             ("bad bootnode", "[p2p]\nbootnodes = [\"not-an-enode\"]\n"),
             (
@@ -1665,6 +2564,188 @@ enabled = true
         );
     }
 
+    #[test]
+    fn storage_ethrexdb_and_self_heal_sections_parse_and_validate() {
+        let toml = r#"
+[storage]
+backend = "ethrexdb"
+
+[storage.ethrexdb]
+cache_bytes = 4294967296
+workers = 8
+io_backend = "posix"
+direct_io = false
+code_slab = true
+code_slab_path = "/var/lib/ethrex-code/code.slab"
+lidx = true
+auto_sflt = false
+sflt_path = "/var/lib/ethrex-sflt/custom.sflt"
+pin_base_snapshot = true
+flat_cache_mib = 1024
+tight_stream = true
+ira_arena = false
+
+[storage.self_heal]
+auto_reset_on_mismatch = true
+auto_reset_on_corrupt = false
+max_boot_failures = 5
+data_epoch = "v2-2026"
+"#;
+        let file = write_temp_config(toml);
+        let (cli, _) =
+            CLI::try_parse_from_with_config(["ethrex", "--config", file.path().to_str().unwrap()])
+                .unwrap();
+
+        let edb = &cli.opts.ethrexdb_config;
+        assert_eq!(edb.cache_bytes, Some(4_294_967_296));
+        assert_eq!(edb.workers, Some(8));
+        assert_eq!(
+            edb.io_backend,
+            Some(ethrex_storage::EthrexDbIoBackend::Posix)
+        );
+        assert_eq!(edb.direct_io, Some(false));
+        assert_eq!(edb.code_slab, Some(true));
+        assert_eq!(
+            edb.code_slab_path,
+            Some(PathBuf::from("/var/lib/ethrex-code/code.slab"))
+        );
+        assert_eq!(edb.lidx, Some(true));
+        assert_eq!(edb.auto_sflt, Some(false));
+        assert_eq!(
+            edb.sflt_path,
+            Some(PathBuf::from("/var/lib/ethrex-sflt/custom.sflt"))
+        );
+        assert_eq!(edb.pin_base_snapshot, Some(true));
+        assert_eq!(edb.flat_cache_mib, Some(1024));
+        assert_eq!(edb.tight_stream, Some(true));
+        assert_eq!(edb.ira_arena, Some(false));
+
+        let sh = &cli.opts.self_heal_config;
+        assert_eq!(sh.auto_reset_on_mismatch, Some(true));
+        assert_eq!(sh.auto_reset_on_corrupt, Some(false));
+        assert_eq!(sh.max_boot_failures, Some(5));
+        assert_eq!(sh.data_epoch.as_deref(), Some("v2-2026"));
+
+        // Verify self_heal_config flows into resolve_l1_storage_policy_with_config when env absent:
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let policy = crate::labs_self_heal::resolve_l1_storage_policy_with_config(
+            tmp_dir.path(),
+            false,
+            Some("ethrexdb"),
+            &SyncMode::Snap,
+            false,
+            sh,
+        )
+        .unwrap();
+        assert!(policy.auto_reset_on_mismatch);
+        assert!(!policy.auto_reset_on_corrupt);
+        assert_eq!(policy.max_boot_failures, 5);
+        assert_eq!(policy.data_epoch.as_deref(), Some("v2-2026"));
+    }
+
+    #[test]
+    fn storage_ethrexdb_and_self_heal_invalid_values_and_arrays_fail_closed() {
+        for (label, bad_toml) in [
+            ("unknown ethrexdb key", "[storage.ethrexdb]\nunknown = 1\n"),
+            (
+                "unknown self_heal key",
+                "[storage.self_heal]\nunknown = true\n",
+            ),
+            (
+                "array-shaped storage.ethrexdb",
+                "[storage]\nethrexdb = [1, 2]\n",
+            ),
+            (
+                "array-shaped storage.self_heal",
+                "[storage]\nself_heal = [true, false]\n",
+            ),
+            ("zero cache_bytes", "[storage.ethrexdb]\ncache_bytes = 0\n"),
+            ("zero workers", "[storage.ethrexdb]\nworkers = 0\n"),
+            ("excessive workers", "[storage.ethrexdb]\nworkers = 256\n"),
+            (
+                "bad io_backend",
+                "[storage.ethrexdb]\nio_backend = \"async-magic\"\n",
+            ),
+            (
+                "conflicting posix + direct_io",
+                "[storage.ethrexdb]\nio_backend = \"posix\"\ndirect_io = true\n",
+            ),
+            (
+                "conflicting uring-buffered + direct_io",
+                "[storage.ethrexdb]\nio_backend = \"uring-buffered\"\ndirect_io = true\n",
+            ),
+            (
+                "conflicting uring-direct + direct_io=false",
+                "[storage.ethrexdb]\nio_backend = \"uring-direct\"\ndirect_io = false\n",
+            ),
+            (
+                "empty code_slab_path",
+                "[storage.ethrexdb]\ncode_slab_path = \"   \"\n",
+            ),
+            ("empty sflt_path", "[storage.ethrexdb]\nsflt_path = \"\"\n"),
+            (
+                "excessive flat_cache_mib",
+                "[storage.ethrexdb]\nflat_cache_mib = 2000000\n",
+            ),
+            (
+                "zero max_boot_failures",
+                "[storage.self_heal]\nmax_boot_failures = 0\n",
+            ),
+            (
+                "empty data_epoch",
+                "[storage.self_heal]\ndata_epoch = \"   \"\n",
+            ),
+        ] {
+            assert!(
+                EthrexConfig::from_toml_str(bad_toml).is_err(),
+                "expected validation failure for {label}"
+            );
+        }
+    }
+
+    #[test]
+    fn self_heal_env_vars_override_toml_values() {
+        const CHILD_ENV: &str = "ETHREX_TEST_SELF_HEAL_ENV_OVERRIDE_CHILD";
+        if std::env::var_os(CHILD_ENV).is_some() {
+            let sh = SelfHealConfig {
+                auto_reset_on_mismatch: Some(true),
+                auto_reset_on_corrupt: Some(true),
+                max_boot_failures: Some(9),
+                data_epoch: Some("from-toml".to_string()),
+            };
+            let tmp_dir = tempfile::tempdir().unwrap();
+            let policy = crate::labs_self_heal::resolve_l1_storage_policy_with_config(
+                tmp_dir.path(),
+                false,
+                Some("ethrexdb"),
+                &SyncMode::Snap,
+                false,
+                &sh,
+            )
+            .unwrap();
+            assert!(!policy.auto_reset_on_mismatch);
+            assert!(!policy.auto_reset_on_corrupt);
+            assert_eq!(policy.max_boot_failures, 2);
+            assert_eq!(policy.data_epoch.as_deref(), Some("from-env"));
+            return;
+        }
+
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg("config::tests::self_heal_env_vars_override_toml_values")
+            .env(CHILD_ENV, "1")
+            .env("ETHREX_AUTO_RESET_ON_MISMATCH", "0")
+            .env("ETHREX_AUTO_RESET_ON_CORRUPT", "0")
+            .env("ETHREX_MAX_BOOT_FAILURES", "2")
+            .env("ETHREX_DATA_EPOCH", "from-env")
+            .status()
+            .expect("spawn child test process");
+        assert!(
+            status.success(),
+            "child self-heal env override test failed with status {status}"
+        );
+    }
+
     #[cfg(not(feature = "dev"))]
     #[test]
     fn dev_mode_rejected_when_dev_feature_disabled() {
@@ -1731,5 +2812,203 @@ enabled = true
             status.success(),
             "child psn nested override test failed with status {status}"
         );
+    }
+
+    #[test]
+    fn deprecated_env_report_empty_when_no_legacy_vars_set() {
+        let report = inspect_deprecated_env_vars_with(|_| None);
+        assert!(report.active.is_empty());
+        assert!(report.migration_toml_snippet.is_none());
+    }
+
+    #[test]
+    fn deprecated_env_report_generates_valid_round_tripping_toml_for_all_migrated_vars() {
+        use std::collections::HashMap;
+        let mut env: HashMap<&str, OsString> = HashMap::from([
+            ("ETHREXDB_CACHE_BYTES", OsString::from("4294967296")),
+            ("ETHREXDB_WORKERS", OsString::from("6")),
+            ("ETHREXDB_IO_BACKEND", OsString::from("posix")),
+            ("ETHREXDB_DIRECT_IO", OsString::from("0")),
+            ("ETHREXDB_CODE_SLAB", OsString::from("1")),
+            (
+                "ETHREXDB_CODE_SLAB_PATH",
+                // Leading/trailing whitespace is preserved by the backend and MUST NOT be trimmed!
+                OsString::from(" /var/lib/ethrex code/\"slab\"\\code.slab "),
+            ),
+            ("ETHREXDB_LIDX", OsString::from("true")),
+            ("ETHREXDB_AUTO_SFLT", OsString::from("no")),
+            (
+                "ETHREXDB_SFLT_PATH",
+                OsString::from("/var/lib/ethrex/custom.sflt"),
+            ),
+            ("ETHREXDB_PIN_BASE_SNAPSHOT", OsString::from("false")),
+            ("ETHREXDB_FLAT_CACHE_MIB", OsString::from("1024")),
+            ("ETHREXDB_TIGHT_STREAM", OsString::from("on")),
+            ("ETHREX_IRA_ARENA", OsString::from("1")),
+            ("ETHREX_AUTO_RESET_ON_MISMATCH", OsString::from("false")),
+            ("ETHREX_AUTO_RESET_ON_CORRUPT", OsString::from("1")),
+            ("ETHREX_MAX_BOOT_FAILURES", OsString::from("5")),
+            ("ETHREX_DATA_EPOCH", OsString::from("v2-mainnet")),
+            ("ETHREX_ROCKSDB_STATISTICS", OsString::from("1")),
+            // Non-deprecated standard CLI/operational vars must NOT appear in report:
+            ("ETHREX_NETWORK", OsString::from("mainnet")),
+            ("ETHREX_HTTP_PORT", OsString::from("8545")),
+            ("RUST_LOG", OsString::from("info")),
+            ("RAYON_NUM_THREADS", OsString::from("8")),
+        ]);
+
+        let report = inspect_deprecated_env_vars_with(|k| env.get(k).cloned());
+        assert_eq!(report.active.len(), 18, "expected 17 migrated + 1 RocksDB");
+        assert!(report.active.iter().all(|e| !matches!(
+            e.env_var,
+            "ETHREX_NETWORK" | "ETHREX_HTTP_PORT" | "RUST_LOG"
+        )));
+
+        let snippet = report
+            .migration_toml_snippet
+            .as_deref()
+            .expect("expected migration TOML snippet");
+        // Snippet MUST parse AND validate cleanly through `EthrexConfig::from_toml_str`!
+        let parsed = EthrexConfig::from_toml_str(snippet)
+            .unwrap_or_else(|e| panic!("snippet must parse cleanly:\n{snippet}\nerr: {e:#}"));
+        parsed
+            .validate()
+            .unwrap_or_else(|e| panic!("snippet must validate cleanly:\n{snippet}\nerr: {e:#}"));
+        assert_eq!(parsed.storage.ethrexdb.cache_bytes, Some(4_294_967_296));
+        assert_eq!(parsed.storage.ethrexdb.workers, Some(6));
+        assert_eq!(parsed.storage.ethrexdb.io_backend.as_deref(), Some("posix"));
+        assert_eq!(parsed.storage.ethrexdb.direct_io, Some(false));
+        assert_eq!(parsed.storage.ethrexdb.code_slab, Some(true));
+        assert_eq!(
+            parsed.storage.ethrexdb.code_slab_path,
+            Some(PathBuf::from(" /var/lib/ethrex code/\"slab\"\\code.slab "))
+        );
+        assert_eq!(parsed.storage.ethrexdb.lidx, Some(true));
+        assert_eq!(parsed.storage.ethrexdb.auto_sflt, Some(false));
+        assert_eq!(
+            parsed.storage.ethrexdb.sflt_path,
+            Some(PathBuf::from("/var/lib/ethrex/custom.sflt"))
+        );
+        assert_eq!(parsed.storage.ethrexdb.pin_base_snapshot, Some(false));
+        assert_eq!(parsed.storage.ethrexdb.flat_cache_mib, Some(1024));
+        assert_eq!(parsed.storage.ethrexdb.tight_stream, Some(true));
+        assert_eq!(parsed.storage.ethrexdb.ira_arena, Some(true));
+        assert_eq!(parsed.storage.self_heal.auto_reset_on_mismatch, Some(false));
+        assert_eq!(parsed.storage.self_heal.auto_reset_on_corrupt, Some(true));
+        assert_eq!(parsed.storage.self_heal.max_boot_failures, Some(5));
+        assert_eq!(
+            parsed.storage.self_heal.data_epoch.as_deref(),
+            Some("v2-mainnet")
+        );
+
+        // Conflicting `ETHREXDB_IO_BACKEND=posix` + `ETHREXDB_DIRECT_IO=1` must STILL produce a
+        // valid snippet (on Linux via conflict comment; on non-Linux via Linux-only comment):
+        env.insert("ETHREXDB_DIRECT_IO", OsString::from("1"));
+        let conflict_report = inspect_deprecated_env_vars_with(|k| env.get(k).cloned());
+        let conflict_snippet = conflict_report
+            .migration_toml_snippet
+            .as_deref()
+            .expect("conflict snippet");
+        #[cfg(target_os = "linux")]
+        assert!(conflict_snippet.contains("# direct_io = true"));
+        #[cfg(not(target_os = "linux"))]
+        assert!(conflict_snippet.contains("# direct_io = <manual migration required"));
+        let conflict_parsed = EthrexConfig::from_toml_str(conflict_snippet)
+            .expect("conflict snippet must still parse");
+        conflict_parsed
+            .validate()
+            .expect("conflict snippet must still validate");
+
+        // Case-sensitive legacy bool (`ETHREXDB_PIN_BASE_SNAPSHOT=True`) MUST NOT silently flip
+        // `false -> true`, and 300 consecutive quotes MUST NOT panic in overflow-checked builds:
+        let many_quotes = "\"".repeat(300);
+        let edge_report = inspect_deprecated_env_vars_with(|k| match k {
+            "ETHREXDB_PIN_BASE_SNAPSHOT" => Some(OsString::from("True")),
+            "ETHREXDB_AUTO_SFLT" => Some(OsString::from("YES")),
+            "ETHREX_DATA_EPOCH" => Some(OsString::from(&many_quotes)),
+            _ => None,
+        });
+        let edge_snippet = edge_report.migration_toml_snippet.as_deref().unwrap();
+        assert!(edge_snippet.contains("# pin_base_snapshot = <manual migration required"));
+        assert!(edge_snippet.contains("auto_sflt = true"));
+        let edge_parsed = EthrexConfig::from_toml_str(edge_snippet).expect("300-quote snippet");
+        edge_parsed.validate().expect("300-quote validate");
+        assert_eq!(
+            edge_parsed.storage.self_heal.data_epoch.as_deref(),
+            Some(many_quotes.as_str())
+        );
+
+        // Legacy RocksDB vars alone produce no TOML snippet:
+        let rocks_only = inspect_deprecated_env_vars_with(|k| {
+            (k == "ETHREX_ROCKSDB_RIBBON_FILTER").then(|| OsString::from("1"))
+        });
+        assert_eq!(rocks_only.active.len(), 1);
+        assert_eq!(
+            rocks_only.active[0].category,
+            DeprecatedEnvCategory::LegacyRocksDb
+        );
+        assert!(rocks_only.migration_toml_snippet.is_none());
+
+        // Invalid / empty / newline-bearing values still produce syntactically valid commented TOML
+        // (no comment-injection breakout):
+        let bad_report = inspect_deprecated_env_vars_with(|k| match k {
+            "ETHREXDB_WORKERS" => Some(OsString::from("999\n[node]\nnetwork = \"sepolia\"")),
+            "ETHREX_DATA_EPOCH" => Some(OsString::from("   ")),
+            "ETHREXDB_CACHE_BYTES" => Some(OsString::from("0")),
+            _ => None,
+        });
+        assert_eq!(bad_report.active.len(), 3);
+        let bad_snippet = bad_report.migration_toml_snippet.as_deref().unwrap();
+        assert!(bad_snippet.contains("# workers = <manual migration required"));
+        assert!(bad_snippet.contains("# cache_bytes = <manual migration required"));
+        assert!(bad_snippet.contains("# data_epoch = <manual migration required"));
+        let bad_parsed = EthrexConfig::from_toml_str(bad_snippet)
+            .expect("commented invalid snippet must still be valid TOML");
+        assert!(
+            bad_parsed.node.network.is_none(),
+            "newline inside invalid env var must never inject TOML sections"
+        );
+        bad_parsed
+            .validate()
+            .expect("commented invalid snippet must validate");
+
+        // Verify registry uniqueness and once-per-process warning helper safety:
+        let mut seen = std::collections::HashSet::new();
+        for spec in DEPRECATED_ENV_VARS {
+            assert!(
+                seen.insert(spec.env_var),
+                "duplicate deprecated env var {}",
+                spec.env_var
+            );
+        }
+        emit_deprecated_env_warnings(&report);
+        emit_deprecated_env_warnings_once();
+        emit_deprecated_env_warnings_once();
+    }
+
+    #[test]
+    fn deprecated_env_io_backend_aliases_normalize_to_canonical_toml() {
+        #[cfg(target_os = "linux")]
+        {
+            let r_direct = inspect_deprecated_env_vars_with(|k| {
+                (k == "ETHREXDB_IO_BACKEND").then(|| OsString::from("direct"))
+            });
+            let s_direct = r_direct.migration_toml_snippet.as_deref().unwrap();
+            assert!(s_direct.contains("io_backend = \"uring-direct\""));
+            EthrexConfig::from_toml_str(s_direct)
+                .unwrap()
+                .validate()
+                .unwrap();
+
+            let r_buf = inspect_deprecated_env_vars_with(|k| {
+                (k == "ETHREXDB_IO_BACKEND").then(|| OsString::from("buffered"))
+            });
+            let s_buf = r_buf.migration_toml_snippet.as_deref().unwrap();
+            assert!(s_buf.contains("io_backend = \"uring-buffered\""));
+            EthrexConfig::from_toml_str(s_buf)
+                .unwrap()
+                .validate()
+                .unwrap();
+        }
     }
 }

@@ -10,12 +10,13 @@ use crate::{
     types::{AccountState, AccountUpdate, BlockHeader, ChainConfig},
 };
 use ethereum_types::{Address, H256, U256};
-use ethrex_crypto::Crypto;
+use ethrex_crypto::{Crypto, NativeCrypto};
 use ethrex_rlp::error::RLPDecodeError;
 use ethrex_rlp::structs::{Decoder, Encoder};
 use ethrex_rlp::{decode::RLPDecode, encode::RLPEncode};
-use ethrex_trie::{EMPTY_TRIE_HASH, FxHashMap, Nibbles, Node, NodeRef, Trie, TrieError};
+use ethrex_trie::{EMPTY_TRIE_HASH, FxHashMap, Nibbles, Node, NodeHash, NodeRef, Trie, TrieError};
 use rkyv::with::{Identity, MapKV};
+use rustc_hash::FxHashSet;
 use serde::{Deserialize, Serialize};
 
 /// State produced by the guest program execution inside the zkVM. It is
@@ -118,31 +119,24 @@ impl TryFrom<ExecutionWitness> for RpcExecutionWitness {
 
     fn try_from(value: ExecutionWitness) -> Result<Self, Self::Error> {
         let mut nodes = Vec::new();
-        if let Some(state_trie_root) = value.state_trie_root {
-            state_trie_root.encode_subtrie(&mut nodes)?;
+        // Accounts sharing a storage root, and tries sharing a subtrie, embed the same nodes:
+        // each subtrie is encoded once.
+        let mut encoded = FxHashSet::default();
+        for root in value
+            .state_trie_root
+            .iter()
+            .chain(value.storage_trie_roots.values())
+        {
+            encode_subtrie_once(
+                root,
+                root.compute_hash(&NativeCrypto),
+                &mut encoded,
+                &mut nodes,
+            );
         }
-        for node in value.storage_trie_roots.values() {
-            node.encode_subtrie(&mut nodes)?;
-        }
-        // Canonical witness ordering (EIP-8025, geth `ExtWitness`): state nodes
-        // and codes sorted lexicographically and deduplicated (identical
-        // storage subtries would otherwise emit identical nodes twice); headers
-        // ascending by block number and deduplicated (the same ancestor header
-        // can be referenced by more than one block).
-        nodes.sort();
-        nodes.dedup();
         let mut codes = value.codes;
-        codes.sort();
-        codes.dedup();
         let mut headers = value.block_headers_bytes;
-        headers.sort_by_cached_key(|bytes| {
-            // Undecodable headers sort last; consumers reject them on decode anyway.
-            BlockHeader::decode(bytes)
-                .map(|header| header.number)
-                .unwrap_or(u64::MAX)
-        });
-        // Identical headers share a block number, so they are now adjacent.
-        headers.dedup();
+        sort_witness_lists(&mut nodes, &mut codes, &mut headers);
         Ok(Self {
             state: nodes.into_iter().map(Bytes::from).collect(),
             keys: Vec::new(),
@@ -150,6 +144,124 @@ impl TryFrom<ExecutionWitness> for RpcExecutionWitness {
             headers: headers.into_iter().map(Bytes::from).collect(),
         })
     }
+}
+
+/// Pushes the encoding of `node`, whose hash is `hash`, and of every node embedded beneath it,
+/// as `Node::encode_subtrie` does, unless `encoded` holds `hash`: that subtrie was pushed
+/// already. Embedding builds every subtrie from one set of nodes by hash
+/// (`Trie::get_embedded_root`), so subtries of equal hash embed the same nodes.
+fn encode_subtrie_once(
+    node: &Node,
+    hash: NodeHash,
+    encoded: &mut FxHashSet<NodeHash>,
+    nodes: &mut Vec<Vec<u8>>,
+) {
+    if !encoded.insert(hash) {
+        return;
+    }
+    let children: &[NodeRef] = match node {
+        Node::Branch(branch) => &branch.choices,
+        Node::Extension(extension) => std::slice::from_ref(&extension.child),
+        Node::Leaf(_) => &[],
+    };
+    for child in children {
+        if let NodeRef::Node(child_node, _) = child {
+            encode_subtrie_once(
+                child_node,
+                child.compute_hash(&NativeCrypto),
+                encoded,
+                nodes,
+            );
+        }
+    }
+    nodes.push(node.encode_to_vec());
+}
+
+/// Puts a witness's lists in canonical order (EIP-8025, `ExtWitness`): state nodes and
+/// codes sorted lexicographically and deduplicated (identical storage subtries would otherwise
+/// emit identical nodes twice); headers ascending by block number and deduplicated (the same
+/// ancestor header can be referenced by more than one block).
+pub fn sort_witness_lists(
+    nodes: &mut Vec<Vec<u8>>,
+    codes: &mut Vec<Vec<u8>>,
+    headers: &mut Vec<Vec<u8>>,
+) {
+    nodes.sort();
+    nodes.dedup();
+    codes.sort();
+    codes.dedup();
+    sort_witness_headers(headers);
+}
+
+/// Puts a witness's headers in canonical order, as [`sort_witness_lists`] does: ascending by
+/// block number and deduplicated.
+pub fn sort_witness_headers(headers: &mut Vec<Vec<u8>>) {
+    headers.sort_by_cached_key(|bytes| {
+        // Undecodable headers sort last; consumers reject them on decode anyway.
+        BlockHeader::decode(bytes)
+            .map(|header| header.number)
+            .unwrap_or(u64::MAX)
+    });
+    // Identical headers share a block number, so they are now adjacent.
+    headers.dedup();
+}
+
+impl RpcExecutionWitness {
+    /// The witness as JSON, byte for byte what `serde_json::to_vec` writes, built in one
+    /// buffer sized up front with each item's hex written straight into it.
+    pub fn to_json_bytes(&self) -> Vec<u8> {
+        write_witness_json(&self.state, &self.keys, &self.codes, &self.headers)
+    }
+}
+
+/// Writes `{"state":[..],"keys":[..],"codes":[..],"headers":[..]}`, each item a `0x`-prefixed
+/// lowercase hex string: an [`RpcExecutionWitness`] of these lists, serialized exactly as
+/// `serde_json::to_vec` does, without building one.
+pub fn write_witness_json<S, K, C, H>(
+    state: &[S],
+    keys: &[K],
+    codes: &[C],
+    headers: &[H],
+) -> Vec<u8>
+where
+    S: AsRef<[u8]>,
+    K: AsRef<[u8]>,
+    C: AsRef<[u8]>,
+    H: AsRef<[u8]>,
+{
+    // Each item takes its hex, the `0x` prefix, two quotes and a comma.
+    fn list_len<T: AsRef<[u8]>>(items: &[T]) -> usize {
+        2 + items
+            .iter()
+            .map(|item| 2 * item.as_ref().len() + 5)
+            .sum::<usize>()
+    }
+    fn write_list<T: AsRef<[u8]>>(out: &mut Vec<u8>, items: &[T]) {
+        out.push(b'[');
+        for (index, item) in items.iter().enumerate() {
+            if index > 0 {
+                out.push(b',');
+            }
+            out.push(b'"');
+            serde_utils::push_hex_prefixed(out, item.as_ref());
+            out.push(b'"');
+        }
+        out.push(b']');
+    }
+
+    let mut out = Vec::with_capacity(
+        40 + list_len(state) + list_len(keys) + list_len(codes) + list_len(headers),
+    );
+    out.extend_from_slice(b"{\"state\":");
+    write_list(&mut out, state);
+    out.extend_from_slice(b",\"keys\":");
+    write_list(&mut out, keys);
+    out.extend_from_slice(b",\"codes\":");
+    write_list(&mut out, codes);
+    out.extend_from_slice(b",\"headers\":");
+    write_list(&mut out, headers);
+    out.push(b'}');
+    out
 }
 
 /// Geth's `ExtWitness` wire shape, returned by
@@ -459,7 +571,8 @@ fn find_parent_state_root(
 /// intentionally unanchored here; the parent end is bound by the post-execution
 /// state-root check in `execute_blocks`.
 ///
-/// Call before any sort/dedup, since reordering hides violations.
+/// Call before any dedup, and before any sort where the order is part of the format, since
+/// they hide violations.
 pub fn validate_witness_headers_chain(
     headers: &[BlockHeader],
     crypto: &dyn Crypto,
@@ -582,14 +695,13 @@ impl GuestProgramState {
         value: ExecutionWitness,
         crypto: &dyn Crypto,
     ) -> Result<Self, GuestProgramStateError> {
-        let block_headers: BTreeMap<u64, BlockHeader> = value
-            .block_headers_bytes
-            .into_iter()
-            .map(|bytes| BlockHeader::decode(bytes.as_ref()))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| {
-                GuestProgramStateError::Custom(format!("Failed to decode block headers: {}", e))
-            })?
+        let mut block_headers = decode_witness_headers(&value.block_headers_bytes)?;
+        // An `ExecutionWitness` lists its headers in no set order: the host collects them newest
+        // first. Sorted, two headers of one height are next to each other and break the chain,
+        // where the map below would keep one of them unseen.
+        block_headers.sort_by_key(|header| header.number);
+        validate_witness_headers_chain(&block_headers, crypto)?;
+        let block_headers: BTreeMap<u64, BlockHeader> = block_headers
             .into_iter()
             .map(|header| (header.number, header))
             .collect();
@@ -1373,7 +1485,7 @@ pub fn amsterdam_chain_config(chain_id: u64) -> ChainConfig {
         istanbul_block: Some(0),
         berlin_block: Some(0),
         london_block: Some(0),
-        terminal_total_difficulty: Some(0),
+        terminal_total_difficulty: Some(U256::zero()),
         terminal_total_difficulty_passed: true,
         shanghai_time: Some(0),
         cancun_time: Some(0),
@@ -1840,5 +1952,233 @@ mod block_hash_tests {
             assert_eq!(state.get_block_hash(7, &crypto).unwrap(), expected);
         }
         assert_eq!(crypto.0.load(Ordering::Relaxed), 1);
+    }
+}
+
+#[cfg(test)]
+mod witness_header_tests {
+    use super::*;
+    use ethrex_crypto::NativeCrypto;
+
+    /// Linked headers from number 0 on.
+    fn chain<const N: usize>() -> [BlockHeader; N] {
+        let mut parent_hash = H256::zero();
+        std::array::from_fn(|number| {
+            let header = BlockHeader {
+                number: number as u64,
+                parent_hash,
+                ..Default::default()
+            };
+            parent_hash = header.compute_block_hash(&NativeCrypto);
+            header
+        })
+    }
+
+    /// The state for the block after the headers of [`chain`], from a witness with `headers`.
+    fn state(headers: &[&BlockHeader]) -> Result<GuestProgramState, GuestProgramStateError> {
+        let witness = ExecutionWitness {
+            block_headers_bytes: headers.iter().map(|h| h.encode_to_vec()).collect(),
+            first_block_number: 3,
+            ..Default::default()
+        };
+        GuestProgramState::from_witness(witness, &NativeCrypto)
+    }
+
+    #[test]
+    fn linked_headers_are_accepted_in_any_order() {
+        let [first, second, parent] = &chain::<3>();
+        for headers in [
+            vec![parent],
+            vec![parent, second, first],
+            vec![first, second, parent],
+        ] {
+            let state = state(&headers).expect("a chain");
+            assert_eq!(state.block_headers.len(), headers.len());
+            assert_eq!(state.parent_block_header.number, 2);
+        }
+    }
+
+    /// The map of headers holds one per height, the last. A second one, the same or another,
+    /// is refused wherever it is, and not only when the one kept breaks the chain.
+    #[test]
+    fn second_header_of_a_height_is_refused() {
+        let [first, second, parent] = &chain::<3>();
+        let other = &BlockHeader {
+            extra_data: Bytes::from_static(b"another"),
+            ..second.clone()
+        };
+        for headers in [
+            [first, second, second, parent],
+            [first, other, second, parent],
+            [first, second, other, parent],
+            [other, parent, second, first],
+            [parent, second, first, other],
+        ] {
+            assert!(matches!(
+                state(&headers),
+                Err(GuestProgramStateError::NoncontiguousBlockHeaders)
+            ));
+        }
+        let other_parent = &BlockHeader {
+            state_root: H256::repeat_byte(1),
+            ..parent.clone()
+        };
+        for headers in [[parent, other_parent], [other_parent, parent]] {
+            assert!(matches!(
+                state(&headers),
+                Err(GuestProgramStateError::NoncontiguousBlockHeaders)
+            ));
+        }
+    }
+
+    #[test]
+    fn headers_that_do_not_link_are_refused() {
+        let [first, second, parent] = &chain::<3>();
+        let unlinked = &BlockHeader {
+            extra_data: Bytes::from_static(b"another"),
+            ..second.clone()
+        };
+        for headers in [vec![first, parent], vec![first, unlinked, parent]] {
+            assert!(matches!(
+                state(&headers),
+                Err(GuestProgramStateError::NoncontiguousBlockHeaders)
+            ));
+        }
+    }
+}
+
+#[cfg(test)]
+mod witness_json_tests {
+    use super::*;
+
+    fn witness(
+        state: &[&[u8]],
+        keys: &[&[u8]],
+        codes: &[&[u8]],
+        headers: &[&[u8]],
+    ) -> RpcExecutionWitness {
+        let to_bytes = |items: &[&[u8]]| {
+            items
+                .iter()
+                .map(|item| Bytes::copy_from_slice(item))
+                .collect()
+        };
+        RpcExecutionWitness {
+            state: to_bytes(state),
+            keys: to_bytes(keys),
+            codes: to_bytes(codes),
+            headers: to_bytes(headers),
+        }
+    }
+
+    #[test]
+    fn direct_json_matches_serde_byte_for_byte() {
+        let large: Vec<u8> = (0..=255u8).cycle().take(70_000).collect();
+        let cases = [
+            witness(&[], &[], &[], &[]),
+            witness(&[b""], &[], &[b""], &[]),
+            witness(
+                &[&[0x00], &[0xff, 0x0a]],
+                &[&[0x22, 0x5c]],
+                &[&large],
+                &[&[0xf9, 0x02]],
+            ),
+            witness(&[&large, &[0x80]], &[], &[&[0x60, 0x00]], &[&large, &large]),
+        ];
+        for witness in cases {
+            assert_eq!(
+                witness.to_json_bytes(),
+                serde_json::to_vec(&witness).unwrap(),
+            );
+        }
+    }
+
+    #[test]
+    fn direct_json_round_trips_through_serde() {
+        let witness = witness(&[&[1, 2, 3]], &[], &[&[0x60]], &[&[0xc0]]);
+        let parsed: RpcExecutionWitness = serde_json::from_slice(&witness.to_json_bytes()).unwrap();
+        assert_eq!(parsed.state, witness.state);
+        assert_eq!(parsed.codes, witness.codes);
+        assert_eq!(parsed.headers, witness.headers);
+        assert!(parsed.keys.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod witness_state_tests {
+    use super::*;
+
+    /// The root of a trie holding `keys`, hashed, with every node of it embedded beneath.
+    fn embedded_trie(keys: impl Iterator<Item = u64>) -> Node {
+        let mut trie = Trie::new_temp();
+        for key in keys {
+            trie.insert(
+                NativeCrypto.keccak256(&key.to_be_bytes()).to_vec(),
+                U256::from(key + 1).encode_to_vec(),
+            )
+            .expect("insert");
+        }
+        Node::clone(&trie.root_node().expect("root read").expect("a root"))
+    }
+
+    /// The state nodes of `witness` as encoding each embedded trie whole, then sorting and
+    /// deduplicating, lists them.
+    fn encoded_whole(witness: &ExecutionWitness) -> Vec<Vec<u8>> {
+        let mut nodes = Vec::new();
+        for root in witness
+            .state_trie_root
+            .iter()
+            .chain(witness.storage_trie_roots.values())
+        {
+            root.encode_subtrie(&mut nodes).expect("encode");
+        }
+        nodes.sort();
+        nodes.dedup();
+        nodes
+    }
+
+    /// Storage tries that are the same trie, embedded as clones of one root and as copies
+    /// embedded apart, and tries sharing a subtrie, SHALL have each of their nodes encoded and
+    /// pushed once, and the witness SHALL list the state nodes that encoding each trie whole
+    /// lists.
+    #[test]
+    fn shared_subtries_are_encoded_once() {
+        let shared = embedded_trie(0..200);
+        let mut storage_trie_roots = BTreeMap::new();
+        for n in 0..4 {
+            storage_trie_roots.insert(H256::from_low_u64_be(n), shared.clone());
+        }
+        storage_trie_roots.insert(H256::from_low_u64_be(10), embedded_trie(0..200));
+        storage_trie_roots.insert(H256::from_low_u64_be(11), embedded_trie(0..201));
+        let witness = ExecutionWitness {
+            state_trie_root: Some(embedded_trie(1000..1100)),
+            storage_trie_roots,
+            ..Default::default()
+        };
+        let expected = encoded_whole(&witness);
+
+        let mut encoded = FxHashSet::default();
+        let mut nodes = Vec::new();
+        for root in witness
+            .state_trie_root
+            .iter()
+            .chain(witness.storage_trie_roots.values())
+        {
+            encode_subtrie_once(
+                root,
+                root.compute_hash(&NativeCrypto),
+                &mut encoded,
+                &mut nodes,
+            );
+        }
+        let pushed = nodes.len();
+        nodes.sort();
+        nodes.dedup();
+        assert_eq!(pushed, nodes.len(), "no node is pushed twice");
+        assert_eq!(nodes, expected);
+
+        let rpc = RpcExecutionWitness::try_from(witness).expect("rpc witness");
+        let state: Vec<Vec<u8>> = rpc.state.iter().map(|node| node.to_vec()).collect();
+        assert_eq!(state, expected);
     }
 }

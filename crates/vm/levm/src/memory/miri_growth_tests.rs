@@ -397,7 +397,7 @@ fn run(entry: &[u8], dispatch: Dispatch) -> (bool, Vec<u8>) {
     let gas_limit = 1_000_000;
     let tx = Transaction::EIP1559Transaction(EIP1559Transaction {
         chain_id: 1,
-        max_fee_per_gas: 1,
+        max_fee_per_gas: U256::from(1u64),
         gas_limit,
         to: TxKind::Call(Address::from_low_u64_be(ENTRY)),
         ..Default::default()
@@ -407,6 +407,7 @@ fn run(entry: &[u8], dispatch: Dispatch) -> (bool, Vec<u8>) {
         gas_limit,
         block_gas_limit: 30_000_000,
         chain_id: U256::from(1),
+        base_blob_fee_per_gas: Some(U256::from(3u64)),
         ..Default::default()
     };
     // Prague: has MCOPY, and is >= Shanghai, so `VM::execute` takes the TCO loop.

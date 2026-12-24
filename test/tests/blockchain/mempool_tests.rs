@@ -69,8 +69,8 @@ fn normal_transaction_intrinsic_gas() {
 
     let tx = EIP1559Transaction {
         nonce: 3,
-        max_priority_fee_per_gas: 0,
-        max_fee_per_gas: 0,
+        max_priority_fee_per_gas: U256::from(0u64),
+        max_fee_per_gas: U256::from(0u64),
         gas_limit: 100_000,
         to: TxKind::Call(Address::from_low_u64_be(1)), // Normal tx
         value: U256::zero(),                           // Value zero
@@ -92,8 +92,8 @@ fn create_transaction_intrinsic_gas() {
 
     let tx = EIP1559Transaction {
         nonce: 3,
-        max_priority_fee_per_gas: 0,
-        max_fee_per_gas: 0,
+        max_priority_fee_per_gas: U256::from(0u64),
+        max_fee_per_gas: U256::from(0u64),
         gas_limit: 100_000,
         to: TxKind::Create,              // Create tx
         value: U256::zero(),             // Value zero
@@ -138,8 +138,8 @@ fn amsterdam_create_intrinsic_matches_vm_dimensions() {
 
     let tx = Transaction::EIP1559Transaction(EIP1559Transaction {
         nonce: 0,
-        max_priority_fee_per_gas: 0,
-        max_fee_per_gas: 0,
+        max_priority_fee_per_gas: U256::from(0u64),
+        max_fee_per_gas: U256::from(0u64),
         gas_limit: 1_000_000,
         to: TxKind::Create,
         value: U256::zero(),
@@ -170,8 +170,8 @@ fn transaction_intrinsic_data_gas_post_istanbul() {
 
     let tx = EIP1559Transaction {
         nonce: 3,
-        max_priority_fee_per_gas: 0,
-        max_fee_per_gas: 0,
+        max_priority_fee_per_gas: U256::from(0u64),
+        max_fee_per_gas: U256::from(0u64),
         gas_limit: 100_000,
         to: TxKind::Call(Address::from_low_u64_be(1)), // Normal tx
         value: U256::zero(),                           // Value zero
@@ -197,8 +197,8 @@ fn transaction_create_intrinsic_gas_pre_shanghai() {
 
     let tx = EIP1559Transaction {
         nonce: 3,
-        max_priority_fee_per_gas: 0,
-        max_fee_per_gas: 0,
+        max_priority_fee_per_gas: U256::from(0u64),
+        max_fee_per_gas: U256::from(0u64),
         gas_limit: 100_000,
         to: TxKind::Create,                                // Create tx
         value: U256::zero(),                               // Value zero
@@ -223,8 +223,8 @@ fn transaction_create_intrinsic_gas_post_shanghai() {
 
     let tx = EIP1559Transaction {
         nonce: 3,
-        max_priority_fee_per_gas: 0,
-        max_fee_per_gas: 0,
+        max_priority_fee_per_gas: U256::from(0u64),
+        max_fee_per_gas: U256::from(0u64),
         gas_limit: 100_000,
         to: TxKind::Create,                                // Create tx
         value: U256::zero(),                               // Value zero
@@ -254,8 +254,8 @@ fn transaction_intrinsic_gas_access_list() {
 
     let tx = EIP1559Transaction {
         nonce: 3,
-        max_priority_fee_per_gas: 0,
-        max_fee_per_gas: 0,
+        max_priority_fee_per_gas: U256::from(0u64),
+        max_fee_per_gas: U256::from(0u64),
         gas_limit: 100_000,
         to: TxKind::Call(Address::from_low_u64_be(1)), // Normal tx
         value: U256::zero(),                           // Value zero
@@ -281,8 +281,8 @@ async fn transaction_with_big_init_code_in_shanghai_fails() {
 
     let tx = EIP1559Transaction {
         nonce: 3,
-        max_priority_fee_per_gas: 0,
-        max_fee_per_gas: 0,
+        max_priority_fee_per_gas: U256::from(0u64),
+        max_fee_per_gas: U256::from(0u64),
         gas_limit: 99_000_000,
         to: TxKind::Create,                                           // Create tx
         value: U256::zero(),                                          // Value zero
@@ -369,8 +369,8 @@ async fn transaction_with_amsterdam_init_code_is_admitted_without_amsterdam_time
     let tx = Transaction::EIP1559Transaction(EIP1559Transaction {
         chain_id: 0,
         nonce: 0,
-        max_priority_fee_per_gas: 1,
-        max_fee_per_gas: 1_000_000_000,
+        max_priority_fee_per_gas: U256::from(1u64),
+        max_fee_per_gas: U256::from(1_000_000_000u64),
         gas_limit: 99_000_000,
         to: TxKind::Create,
         value: U256::zero(),
@@ -404,8 +404,8 @@ async fn transaction_above_the_osaka_gas_cap_is_admitted_without_amsterdam_time(
     let tx = Transaction::EIP1559Transaction(EIP1559Transaction {
         chain_id: 0,
         nonce: 0,
-        max_priority_fee_per_gas: 1,
-        max_fee_per_gas: 1_000_000_000,
+        max_priority_fee_per_gas: U256::from(1u64),
+        max_fee_per_gas: U256::from(1_000_000_000u64),
         gas_limit,
         to: TxKind::Call(Address::from_low_u64_be(0xBEEF)),
         value: U256::zero(),
@@ -431,8 +431,8 @@ async fn transaction_with_gas_limit_higher_than_of_the_block_should_fail() {
 
     let tx = EIP1559Transaction {
         nonce: 3,
-        max_priority_fee_per_gas: 0,
-        max_fee_per_gas: 0,
+        max_priority_fee_per_gas: U256::from(0u64),
+        max_fee_per_gas: U256::from(0u64),
         gas_limit: 100_000_001,
         to: TxKind::Call(Address::from_low_u64_be(1)), // Normal tx
         value: U256::zero(),                           // Value zero
@@ -458,8 +458,8 @@ async fn transaction_with_priority_fee_higher_than_gas_fee_should_fail() {
 
     let tx = EIP1559Transaction {
         nonce: 3,
-        max_priority_fee_per_gas: 101,
-        max_fee_per_gas: 100,
+        max_priority_fee_per_gas: U256::from(101u64),
+        max_fee_per_gas: U256::from(100u64),
         gas_limit: 50_000_000,
         to: TxKind::Call(Address::from_low_u64_be(1)), // Normal tx
         value: U256::zero(),                           // Value zero
@@ -477,6 +477,76 @@ async fn transaction_with_priority_fee_higher_than_gas_fee_should_fail() {
 }
 
 #[tokio::test]
+async fn transaction_with_tip_of_2_pow_64_plus_1_above_cap_of_2_pow_64_should_fail() {
+    let (config, header) = build_basic_config_and_header(false, false);
+    let store = setup_storage(config, header).await.expect("Storage setup");
+    let blockchain = Blockchain::default_with_store(store);
+
+    // Fixture state: tip 2^64 + 1 and cap 2^64, both above u64, so only a 256-bit comparison sees tip > cap.
+    let two_pow_64 = U256::from(u64::MAX) + 1;
+    let tx = Transaction::EIP1559Transaction(EIP1559Transaction {
+        nonce: 3,
+        max_priority_fee_per_gas: two_pow_64 + 1,
+        max_fee_per_gas: two_pow_64,
+        gas_limit: 21_000,
+        to: TxKind::Call(Address::from_low_u64_be(1)),
+        ..Default::default()
+    });
+    let validation = blockchain.validate_transaction(&tx, Address::random());
+    assert!(matches!(
+        validation.await,
+        Err(MempoolError::TxTipAboveFeeCapError)
+    ));
+}
+
+#[tokio::test]
+async fn transaction_with_tip_and_cap_of_2_pow_64_is_admitted() {
+    // Fixture state: a sender with 10^24 wei, above the upfront cost 21000 * 2^64 ~ 3.9 * 10^23.
+    let sender = Address::from_low_u64_be(0xF0F0);
+    let genesis = Genesis {
+        config: ChainConfig {
+            chain_id: 0,
+            shanghai_time: Some(0),
+            ..Default::default()
+        },
+        gas_limit: 30_000_000,
+        alloc: [(
+            sender,
+            GenesisAccount {
+                code: Bytes::new(),
+                storage: BTreeMap::new(),
+                balance: U256::from(10u64).pow(U256::from(24u64)),
+                nonce: 0,
+            },
+        )]
+        .into_iter()
+        .collect(),
+        ..Default::default()
+    };
+    let mut store =
+        Store::new("fee-caps-of-2-pow-64", EngineType::InMemory).expect("Storage setup");
+    store
+        .add_initial_state(genesis)
+        .await
+        .expect("add genesis state");
+    let blockchain = Blockchain::default_with_store(store);
+
+    let two_pow_64 = U256::from(u64::MAX) + 1;
+    let tx = Transaction::EIP1559Transaction(EIP1559Transaction {
+        chain_id: 0,
+        nonce: 0,
+        max_priority_fee_per_gas: two_pow_64,
+        max_fee_per_gas: two_pow_64,
+        gas_limit: 21_000,
+        to: TxKind::Call(Address::from_low_u64_be(0xBEEF)),
+        ..Default::default()
+    });
+    // Expected outcome: tip = cap passes the fee checks, and the balance covers the cost.
+    let validation = blockchain.validate_transaction(&tx, sender).await;
+    assert!(validation.is_ok(), "got {validation:?}");
+}
+
+#[tokio::test]
 async fn transaction_with_gas_limit_lower_than_intrinsic_gas_should_fail() {
     let (config, header) = build_basic_config_and_header(false, false);
     let store = setup_storage(config, header).await.expect("Storage setup");
@@ -485,8 +555,8 @@ async fn transaction_with_gas_limit_lower_than_intrinsic_gas_should_fail() {
 
     let tx = EIP1559Transaction {
         nonce: 3,
-        max_priority_fee_per_gas: 0,
-        max_fee_per_gas: 0,
+        max_priority_fee_per_gas: U256::from(0u64),
+        max_fee_per_gas: U256::from(0u64),
         gas_limit: intrinsic_gas_cost - 1,
         to: TxKind::Call(Address::from_low_u64_be(1)), // Normal tx
         value: U256::zero(),                           // Value zero
@@ -511,8 +581,8 @@ async fn transaction_with_blob_base_fee_below_min_should_fail() {
 
     let tx = EIP4844Transaction {
         nonce: 3,
-        max_priority_fee_per_gas: 0,
-        max_fee_per_gas: 0,
+        max_priority_fee_per_gas: U256::from(0u64),
+        max_fee_per_gas: U256::from(0u64),
         max_fee_per_blob_gas: 0.into(),
         gas: 15_000_000,
         to: Address::from_low_u64_be(1), // Normal tx
@@ -1150,8 +1220,8 @@ fn blobs_bundle_insert_and_remove() {
         };
         let tx = EIP4844Transaction {
             nonce: 3,
-            max_priority_fee_per_gas: 0,
-            max_fee_per_gas: 0,
+            max_priority_fee_per_gas: U256::from(0u64),
+            max_fee_per_gas: U256::from(0u64),
             max_fee_per_blob_gas: 0.into(),
             gas: 15_000_000,
             to: Address::from_low_u64_be(1), // Normal tx
@@ -1220,8 +1290,8 @@ async fn zero_tip_eip1559_rejected_under_default_floor() {
     let blockchain = blockchain_with_min_tip(store, 1_000_000);
 
     let tx = EIP1559Transaction {
-        max_priority_fee_per_gas: 0,
-        max_fee_per_gas: 1_000_000,
+        max_priority_fee_per_gas: U256::from(0u64),
+        max_fee_per_gas: U256::from(1_000_000u64),
         gas_limit: 50_000_000,
         to: TxKind::Call(Address::from_low_u64_be(1)),
         ..Default::default()
@@ -1253,8 +1323,8 @@ async fn at_floor_eip1559_passes_tip_check() {
     let blockchain = blockchain_with_min_tip(store, 1_000_000);
 
     let tx = EIP1559Transaction {
-        max_priority_fee_per_gas: 1_000_000,
-        max_fee_per_gas: 1_000_000,
+        max_priority_fee_per_gas: U256::from(1_000_000u64),
+        max_fee_per_gas: U256::from(1_000_000u64),
         gas_limit: 50_000_000,
         to: TxKind::Call(Address::from_low_u64_be(1)),
         ..Default::default()
@@ -1296,10 +1366,10 @@ async fn floor_uses_raw_tip_cap_not_base_fee_adjusted_effective_tip() {
 
     let tx = Transaction::EIP1559Transaction(EIP1559Transaction {
         // Raw tip cap is exactly at the floor …
-        max_priority_fee_per_gas: 1_000_000,
+        max_priority_fee_per_gas: U256::from(1_000_000u64),
         // … but the fee cap leaves no room above base fee, so the effective
         // tip is 0.
-        max_fee_per_gas: 1_000_000,
+        max_fee_per_gas: U256::from(1_000_000u64),
         gas_limit: 50_000_000,
         to: TxKind::Call(Address::from_low_u64_be(1)),
         ..Default::default()
@@ -1335,8 +1405,8 @@ async fn floor_of_zero_admits_zero_tip() {
     let blockchain = blockchain_with_min_tip(store, 0);
 
     let tx = EIP1559Transaction {
-        max_priority_fee_per_gas: 0,
-        max_fee_per_gas: 0,
+        max_priority_fee_per_gas: U256::from(0u64),
+        max_fee_per_gas: U256::from(0u64),
         gas_limit: 50_000_000,
         to: TxKind::Call(Address::from_low_u64_be(1)),
         ..Default::default()
@@ -1398,8 +1468,8 @@ async fn options_field_is_used_in_validate_transaction() {
     };
 
     let tx = EIP1559Transaction {
-        max_priority_fee_per_gas: 1_000_000_000, // 1 gwei (below 5 gwei)
-        max_fee_per_gas: 5_000_000_000,
+        max_priority_fee_per_gas: U256::from(1_000_000_000u64), // 1 gwei (below 5 gwei)
+        max_fee_per_gas: U256::from(5_000_000_000u64),
         gas_limit: 50_000_000,
         to: TxKind::Call(Address::from_low_u64_be(1)),
         ..Default::default()
@@ -1427,8 +1497,8 @@ async fn shipped_default_floor_rejects_zero_tip_admits_one() {
 
     // tip = 0 → rejected
     let zero = Transaction::EIP1559Transaction(EIP1559Transaction {
-        max_priority_fee_per_gas: 0,
-        max_fee_per_gas: 1,
+        max_priority_fee_per_gas: U256::from(0u64),
+        max_fee_per_gas: U256::from(1u64),
         gas_limit: 50_000_000,
         to: TxKind::Call(Address::from_low_u64_be(1)),
         ..Default::default()
@@ -1448,8 +1518,8 @@ async fn shipped_default_floor_rejects_zero_tip_admits_one() {
     // "not TipBelowMinimum" so the test catches accidental skip of the
     // tip check in future refactors.
     let one = Transaction::EIP1559Transaction(EIP1559Transaction {
-        max_priority_fee_per_gas: 1,
-        max_fee_per_gas: 1,
+        max_priority_fee_per_gas: U256::from(1u64),
+        max_fee_per_gas: U256::from(1u64),
         gas_limit: 50_000_000,
         to: TxKind::Call(Address::from_low_u64_be(1)),
         ..Default::default()
@@ -1480,8 +1550,8 @@ async fn blob_tx_under_floor_rejected() {
     let blockchain = blockchain_with_min_tip(store, 1_000_000);
 
     let tx = Transaction::EIP4844Transaction(EIP4844Transaction {
-        max_priority_fee_per_gas: 0,
-        max_fee_per_gas: 1_000_000,
+        max_priority_fee_per_gas: U256::from(0u64),
+        max_fee_per_gas: U256::from(1_000_000u64),
         max_fee_per_blob_gas: 1.into(),
         gas: 50_000_000,
         to: Address::from_low_u64_be(1),
@@ -2110,8 +2180,8 @@ async fn mempool_frame_tx_replaces_same_nonce_non_frame_tx() {
     let regular_tx = Transaction::EIP1559Transaction(EIP1559Transaction {
         chain_id: 0,
         nonce: 0,
-        max_priority_fee_per_gas: 100_000_000,
-        max_fee_per_gas: 100_000_000,
+        max_priority_fee_per_gas: U256::from(100_000_000u64),
+        max_fee_per_gas: U256::from(100_000_000u64),
         gas_limit: 21_000,
         to: TxKind::Call(Address::from_low_u64_be(0x1234)),
         value: U256::zero(),
@@ -2703,8 +2773,8 @@ fn prague_eip7702_intrinsic_includes_auth_list_cost() {
     let tx = Transaction::EIP7702Transaction(EIP7702Transaction {
         chain_id: 0,
         nonce: 0,
-        max_priority_fee_per_gas: 0,
-        max_fee_per_gas: 0,
+        max_priority_fee_per_gas: U256::from(0u64),
+        max_fee_per_gas: U256::from(0u64),
         gas_limit: 1_000_000,
         to: Address::from_low_u64_be(1),
         value: U256::zero(),
@@ -2733,8 +2803,8 @@ fn prague_intrinsic_applies_eip7623_calldata_floor() {
 
     let tx = Transaction::EIP1559Transaction(EIP1559Transaction {
         nonce: 0,
-        max_priority_fee_per_gas: 0,
-        max_fee_per_gas: 0,
+        max_priority_fee_per_gas: U256::from(0u64),
+        max_fee_per_gas: U256::from(0u64),
         gas_limit: 1_000_000,
         to: TxKind::Call(Address::from_low_u64_be(1)),
         value: U256::zero(),
@@ -2784,7 +2854,7 @@ async fn validate_transaction_rejects_empty_auth_list() {
             berlin_block: Some(0),
             london_block: Some(0),
             merge_netsplit_block: Some(0),
-            terminal_total_difficulty: Some(0),
+            terminal_total_difficulty: Some(U256::zero()),
             terminal_total_difficulty_passed: true,
             shanghai_time: Some(0),
             cancun_time: Some(0),
@@ -2807,8 +2877,8 @@ async fn validate_transaction_rejects_empty_auth_list() {
     let tx = Transaction::EIP7702Transaction(EIP7702Transaction {
         chain_id: 1,
         nonce: 0,
-        max_priority_fee_per_gas: 0,
-        max_fee_per_gas: 0,
+        max_priority_fee_per_gas: U256::from(0u64),
+        max_fee_per_gas: U256::from(0u64),
         gas_limit: 100_000,
         to: Address::from_low_u64_be(1),
         value: U256::zero(),
@@ -2839,8 +2909,8 @@ async fn validate_transaction_empty_auth_reported_before_intrinsic() {
     let tx = Transaction::EIP7702Transaction(EIP7702Transaction {
         chain_id: 0,
         nonce: 0,
-        max_priority_fee_per_gas: 0,
-        max_fee_per_gas: 0,
+        max_priority_fee_per_gas: U256::from(0u64),
+        max_fee_per_gas: U256::from(0u64),
         gas_limit: 1_000, // below the 21000 intrinsic
         to: Address::from_low_u64_be(1),
         value: U256::zero(),
@@ -2884,8 +2954,8 @@ async fn validate_transaction_rejects_pre_prague_eip7702() {
     let tx = Transaction::EIP7702Transaction(EIP7702Transaction {
         chain_id: 0,
         nonce: 0,
-        max_priority_fee_per_gas: 0,
-        max_fee_per_gas: 0,
+        max_priority_fee_per_gas: U256::from(0u64),
+        max_fee_per_gas: U256::from(0u64),
         gas_limit: 100_000,
         to: Address::from_low_u64_be(1),
         value: U256::zero(),
@@ -2918,8 +2988,8 @@ async fn validate_transaction_admits_eip7702_without_prague_time() {
     let tx = Transaction::EIP7702Transaction(EIP7702Transaction {
         chain_id: 0,
         nonce: 0,
-        max_priority_fee_per_gas: 1,
-        max_fee_per_gas: 1_000_000_000,
+        max_priority_fee_per_gas: U256::from(1u64),
+        max_fee_per_gas: U256::from(1_000_000_000u64),
         gas_limit: 100_000,
         to: Address::from_low_u64_be(0xBEEF),
         value: U256::zero(),
@@ -2980,8 +3050,8 @@ async fn transaction_over_the_initcode_cap_is_rejected_without_shanghai_time() {
     let tx = Transaction::EIP1559Transaction(EIP1559Transaction {
         chain_id: 0,
         nonce: 0,
-        max_priority_fee_per_gas: 1,
-        max_fee_per_gas: 1_000_000_000,
+        max_priority_fee_per_gas: U256::from(1u64),
+        max_fee_per_gas: U256::from(1_000_000_000u64),
         gas_limit: 99_000_000,
         to: TxKind::Create,
         value: U256::zero(),
@@ -3050,8 +3120,8 @@ fn build_tx(chain_id: u64, nonce: u64) -> Transaction {
     Transaction::EIP1559Transaction(EIP1559Transaction {
         chain_id,
         nonce,
-        max_priority_fee_per_gas: 1,
-        max_fee_per_gas: 1_000_000_000,
+        max_priority_fee_per_gas: U256::from(1u64),
+        max_fee_per_gas: U256::from(1_000_000_000u64),
         gas_limit: 100_000,
         to: TxKind::Call(Address::from_low_u64_be(0xABBA)),
         value: U256::zero(),
@@ -3216,8 +3286,8 @@ async fn replacement_at_existing_nonce_bypasses_gap_admission() {
     let replacement_tx = Transaction::EIP1559Transaction(EIP1559Transaction {
         chain_id,
         nonce: 5,
-        max_priority_fee_per_gas: 2,
-        max_fee_per_gas: 2_000_000_000,
+        max_priority_fee_per_gas: U256::from(2u64),
+        max_fee_per_gas: U256::from(2_000_000_000u64),
         gas_limit: 100_000,
         to: TxKind::Call(Address::from_low_u64_be(0xABBA)),
         value: U256::zero(),
@@ -3332,8 +3402,8 @@ mod cumulative_balance_tests {
     fn build_tx(nonce: u64, max_fee_per_gas: u64, gas_limit: u64, value: U256) -> Transaction {
         Transaction::EIP1559Transaction(EIP1559Transaction {
             nonce,
-            max_priority_fee_per_gas: 0,
-            max_fee_per_gas,
+            max_priority_fee_per_gas: U256::from(0u64),
+            max_fee_per_gas: U256::from(max_fee_per_gas),
             gas_limit,
             to: TxKind::Call(Address::from_low_u64_be(1)),
             value,
@@ -3467,8 +3537,8 @@ fn add_transaction_no_broadcast_keeps_tx_out_of_broadcast_pool() {
     let private_decoded = Transaction::EIP1559Transaction(EIP1559Transaction {
         chain_id: 1,
         nonce: 0,
-        max_priority_fee_per_gas: 1,
-        max_fee_per_gas: 1_000_000_000,
+        max_priority_fee_per_gas: U256::from(1u64),
+        max_fee_per_gas: U256::from(1_000_000_000u64),
         gas_limit: 21_000,
         to: TxKind::Call(H160::from_low_u64_be(0xBEEF)),
         value: U256::zero(),
@@ -3533,8 +3603,8 @@ fn add_transaction_no_broadcast_marks_tx_as_private_for_p2p_filters() {
     let private_decoded = Transaction::EIP1559Transaction(EIP1559Transaction {
         chain_id: 1,
         nonce: 0,
-        max_priority_fee_per_gas: 1,
-        max_fee_per_gas: 1_000_000_000,
+        max_priority_fee_per_gas: U256::from(1u64),
+        max_fee_per_gas: U256::from(1_000_000_000u64),
         gas_limit: 21_000,
         to: TxKind::Call(H160::from_low_u64_be(0xBEEF)),
         value: U256::zero(),

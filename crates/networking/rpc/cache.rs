@@ -3,7 +3,9 @@
 //! for any request id, without reading, decoding, executing or serializing anything; each
 //! block's fee history fields, so a fee history over blocks seen before reads nothing; and
 //! what a log scan reads of each block, its header's logs bloom and its logs, so a scan
-//! over blocks seen before reads nothing either.
+//! over blocks seen before reads nothing either. Each block's logs are summarized too, in a
+//! few kilobytes, so a scan whose filter matches none of them answers it without its logs
+//! long after the logs themselves are evicted.
 //!
 //! Entries are keyed by block hash. A hash fixes the block's header and body, and with
 //! them its receipts, so a reorg changes which hash a block number resolves to but never
@@ -44,13 +46,13 @@ use std::{
 use bytes::Bytes;
 use ethereum_types::Bloom;
 use ethrex_common::{
-    H256, U256,
+    Address, H256, U256,
     types::{BlockHash, BlockHeader, BlockNumber, Log},
 };
 use lru::LruCache;
 use rayon::prelude::*;
 use serde::Serialize;
-use tokio::sync::{OnceCell, Semaphore, SemaphorePermit};
+use tokio::sync::{OnceCell, OwnedSemaphorePermit, Semaphore};
 
 use crate::utils::RpcErr;
 
@@ -90,10 +92,19 @@ const LOG_HEADER_CACHE_BYTES: usize = 4 * 1024 * 1024;
 /// Byte budget of the blocks' logs: a busy mainnet block's take a few hundred kilobytes,
 /// so this keeps those of a few hundred blocks.
 const BLOCK_LOGS_CACHE_BYTES: usize = 48 * 1024 * 1024;
+/// Byte budget of the blocks' log summaries: four bytes per address and topic a block
+/// logs, some thousands of them for a busy mainnet block, so this keeps the summaries of
+/// thousands of blocks, many times the blocks whose logs are kept.
+const LOG_SUMMARY_CACHE_BYTES: usize = 32 * 1024 * 1024;
+/// Most fingerprints a block's log summary is built from, repeats included: as many as one
+/// shard of the summaries' cache holds, past which no summary of the block is kept.
+const MAX_LOG_SUMMARY_FINGERPRINTS: usize =
+    LOG_SUMMARY_CACHE_BYTES / SHARDS / std::mem::size_of::<u32>();
 /// Bytes charged per entry beyond its result: the key, the LRU node and its table slot.
 const ENTRY_OVERHEAD: usize = 128;
 /// Fewest transactions for which a build recovers senders and builds results in parallel.
-pub(crate) const PARALLEL_BUILD_MIN_TXS: usize = 8;
+/// Below it, waking the build pool's threads costs more than the work it would share.
+pub(crate) const PARALLEL_BUILD_MIN_TXS: usize = 32;
 
 /// The serialized results of `eth_getBlockByNumber`, `eth_getBlockByHash`,
 /// `eth_getBlockReceipts`, `eth_getTransactionReceipt`, `eth_getTransactionByHash`,
@@ -120,13 +131,32 @@ pub struct RpcResultCache {
     log_headers: ByteBoundedCache<BlockHash, LogHeader>,
     /// Each block's logs, by its hash, for blocks whose receipts are all stored.
     block_logs: ByteBoundedCache<BlockHash, Arc<BlockLogs>>,
+    /// A summary of each block's logs, by its hash, for blocks whose receipts are all
+    /// stored.
+    log_summaries: ByteBoundedCache<BlockHash, Arc<BlockLogSummary>>,
+    /// Blocks a log summary ruled out, counted so tests can tell that scans used them.
+    #[cfg(test)]
+    summary_rejections: std::sync::atomic::AtomicUsize,
+    /// Run around each header run of a log scan reading through this cache, so tests can
+    /// move the chain between runs.
+    #[cfg(test)]
+    header_run_hook: std::sync::Mutex<Option<HeaderRunHook>>,
     block_builds: SingleFlight<(BlockHash, bool), Outcome<Bytes>>,
     receipt_builds: SingleFlight<BlockHash, Outcome<Arc<BlockReceiptsJson>>>,
     trace_builds: SingleFlight<TraceCacheKey, Bytes>,
     tx_trace_builds: SingleFlight<TxTraceCacheKey, Bytes>,
-    /// Bounds the builds running at once, so a scan over cold blocks cannot take more
-    /// threads than the node has cores.
-    build_permits: Semaphore,
+    /// Bounds the single-block builds running at once (a block, its receipts, a
+    /// transaction), so they cannot take more threads than the node has cores. Permits are
+    /// owned, so a build's blocking work keeps its permit until it ends, even once the
+    /// request that started it is gone.
+    build_permits: Arc<Semaphore>,
+    /// Bounds the scans over many blocks running at once (`eth_getLogs`, `eth_feeHistory`),
+    /// with permits apart from the single-block builds', so scans never wait for a permit
+    /// behind block reads nor block reads behind scans. A block read without full
+    /// transactions is built off the build pool and never waits behind a scan at all; one
+    /// with them still shares the build pool's threads with scans, which bound the cores
+    /// all RPC reads and builds take. Owned like the build permits.
+    scan_permits: Arc<Semaphore>,
 }
 
 impl std::fmt::Debug for RpcResultCache {
@@ -143,6 +173,32 @@ impl Default for RpcResultCache {
 
 impl RpcResultCache {
     fn new(block_bytes: usize, receipt_bytes: usize, trace_bytes: usize) -> Self {
+        Self::with_block_logs_bytes(
+            block_bytes,
+            receipt_bytes,
+            trace_bytes,
+            BLOCK_LOGS_CACHE_BYTES,
+        )
+    }
+
+    /// The default cache, with no room for the blocks' logs, so log scans fall back on the
+    /// log summaries alone.
+    #[cfg(test)]
+    pub(crate) fn without_block_logs() -> Self {
+        Self::with_block_logs_bytes(
+            BLOCK_CACHE_BYTES,
+            RECEIPTS_CACHE_BYTES,
+            TRACE_CACHE_BYTES,
+            0,
+        )
+    }
+
+    fn with_block_logs_bytes(
+        block_bytes: usize,
+        receipt_bytes: usize,
+        trace_bytes: usize,
+        block_logs_bytes: usize,
+    ) -> Self {
         let cores = std::thread::available_parallelism().map_or(4, |cores| cores.get());
         Self {
             blocks: ByteBoundedCache::new(block_bytes),
@@ -154,12 +210,18 @@ impl RpcResultCache {
             tx_locations: ByteBoundedCache::new(TX_LOCATION_CACHE_BYTES),
             fee_history: ByteBoundedCache::new(FEE_HISTORY_CACHE_BYTES),
             log_headers: ByteBoundedCache::new(LOG_HEADER_CACHE_BYTES),
-            block_logs: ByteBoundedCache::new(BLOCK_LOGS_CACHE_BYTES),
+            block_logs: ByteBoundedCache::new(block_logs_bytes),
+            log_summaries: ByteBoundedCache::new(LOG_SUMMARY_CACHE_BYTES),
+            #[cfg(test)]
+            summary_rejections: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            header_run_hook: std::sync::Mutex::new(None),
             block_builds: SingleFlight::default(),
             receipt_builds: SingleFlight::default(),
             trace_builds: SingleFlight::default(),
             tx_trace_builds: SingleFlight::default(),
-            build_permits: Semaphore::new(cores),
+            build_permits: Arc::new(Semaphore::new(cores)),
+            scan_permits: Arc::new(Semaphore::new(cores)),
         }
     }
 
@@ -359,12 +421,95 @@ impl RpcResultCache {
         self.block_logs.insert(hash, logs, size);
     }
 
-    /// Waits for a turn to build a result.
-    pub(crate) async fn build_permit(&self) -> Result<SemaphorePermit<'_>, RpcErr> {
-        self.build_permits
-            .acquire()
+    /// The summary of block `hash`'s logs, if kept.
+    pub(crate) fn cached_log_summary(&self, hash: &BlockHash) -> Option<Arc<BlockLogSummary>> {
+        self.log_summaries.get(hash)
+    }
+
+    /// Keeps `summary`, the summary of the logs of block `hash`, whose receipts are all
+    /// stored.
+    pub(crate) fn insert_log_summary(&self, hash: BlockHash, summary: BlockLogSummary) {
+        let size = summary.weight();
+        self.log_summaries.insert(hash, Arc::new(summary), size);
+    }
+
+    /// Counts a block a log summary ruled out.
+    #[cfg(test)]
+    pub(crate) fn note_summary_rejection(&self) {
+        self.summary_rejections
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Blocks log summaries ruled out so far.
+    #[cfg(test)]
+    pub(crate) fn summary_rejections(&self) -> usize {
+        self.summary_rejections
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Sets the hook run around each header run of the log scans reading through this
+    /// cache.
+    #[cfg(test)]
+    pub(crate) fn set_header_run_hook(&self, hook: HeaderRunHook) {
+        *self
+            .header_run_hook
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(hook);
+    }
+
+    /// The hook run around each header run, if set.
+    #[cfg(test)]
+    pub(crate) fn header_run_hook(&self) -> Option<HeaderRunHook> {
+        self.header_run_hook
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Waits for a turn to build a single-block result.
+    pub(crate) async fn build_permit(&self) -> Result<OwnedSemaphorePermit, RpcErr> {
+        Arc::clone(&self.build_permits)
+            .acquire_owned()
             .await
             .map_err(|error| RpcErr::Internal(error.to_string()))
+    }
+
+    /// Waits for a turn to scan many blocks.
+    pub(crate) async fn scan_permit(&self) -> Result<OwnedSemaphorePermit, RpcErr> {
+        Arc::clone(&self.scan_permits)
+            .acquire_owned()
+            .await
+            .map_err(|error| RpcErr::Internal(error.to_string()))
+    }
+
+    /// Build permits free now.
+    #[cfg(test)]
+    pub(crate) fn available_build_permits(&self) -> usize {
+        self.build_permits.available_permits()
+    }
+
+    /// Scan permits free now.
+    #[cfg(test)]
+    pub(crate) fn available_scan_permits(&self) -> usize {
+        self.scan_permits.available_permits()
+    }
+
+    /// Takes every build permit, as builds that never end would.
+    #[cfg(test)]
+    pub(crate) fn take_all_build_permits(&self) -> tokio::sync::SemaphorePermit<'_> {
+        let all = u32::try_from(self.build_permits.available_permits()).unwrap_or(u32::MAX);
+        self.build_permits
+            .try_acquire_many(all)
+            .expect("no build permit is taken yet")
+    }
+
+    /// Takes every scan permit, as scans that never end would.
+    #[cfg(test)]
+    pub(crate) fn take_all_scan_permits(&self) -> tokio::sync::SemaphorePermit<'_> {
+        let all = u32::try_from(self.scan_permits.available_permits()).unwrap_or(u32::MAX);
+        self.scan_permits
+            .try_acquire_many(all)
+            .expect("no scan permit is taken yet")
     }
 }
 
@@ -428,18 +573,115 @@ impl BlockLogs {
     }
 }
 
-/// What `eth_feeHistory` reports of one block, all of it fixed by the block's hash. The
-/// fields projected for the block after the range depend on the node's gas ceiling too,
-/// so they are not kept here.
+/// A hook run around a header run of a log scan, handed the run's first block and the read
+/// of the run, which it calls once.
+#[cfg(test)]
+pub(crate) type HeaderRunHook = Arc<dyn Fn(BlockNumber, &mut dyn FnMut()) + Send + Sync>;
+
+/// What a log scan needs to know of a block to rule it out: the addresses its logs come
+/// from and the topics they hold at each position, as 32-bit fingerprints, and the most
+/// topics a log holds. Built from all the logs of a block whose receipts are all stored, so
+/// a block it rules out has no log a scan of its receipts would match.
+///
+/// A fingerprint names a value at its place (the address, or the topic at its position)
+/// and nothing else, and the same value always gets the same one, so a value the block
+/// logs is always found. Two values can share one, so a block the summary does not rule
+/// out may still have no matching log: such a block is scanned in full.
+#[derive(Debug, Default)]
+pub(crate) struct BlockLogSummary {
+    /// The fingerprints of every address that logged and of every topic at its position,
+    /// sorted, without repeats.
+    fingerprints: Box<[u32]>,
+    /// The most topics a log of the block holds, `None` when the block has no log.
+    most_topics: Option<usize>,
+}
+
+impl BlockLogSummary {
+    /// The summary of a block whose logs are `logs`, each its address and topics, or `None`
+    /// for a block of more than [`MAX_LOG_SUMMARY_FINGERPRINTS`] addresses and topics, whose
+    /// summary the cache could not keep: it is not built past that many.
+    pub(crate) fn of<'a>(
+        logs: impl IntoIterator<Item = (&'a Address, &'a [H256])>,
+    ) -> Option<Self> {
+        let mut fingerprints = Vec::new();
+        let mut most_topics = None;
+        for (address, topics) in logs {
+            if fingerprints.len().saturating_add(1 + topics.len()) > MAX_LOG_SUMMARY_FINGERPRINTS {
+                return None;
+            }
+            fingerprints.push(LogFingerprint::address(address).0);
+            fingerprints.extend(
+                topics
+                    .iter()
+                    .enumerate()
+                    .map(|(position, topic)| LogFingerprint::topic(position, topic).0),
+            );
+            // `None`, no log yet, orders below any count.
+            most_topics = most_topics.max(Some(topics.len()));
+        }
+        fingerprints.sort_unstable();
+        fingerprints.dedup();
+        Some(Self {
+            fingerprints: fingerprints.into_boxed_slice(),
+            most_topics,
+        })
+    }
+
+    /// Whether some log of the block may hold at least `topics` topics.
+    pub(crate) fn may_have_log_with_topics(&self, topics: usize) -> bool {
+        self.most_topics.is_some_and(|most| topics <= most)
+    }
+
+    /// Whether the block may have logged the value of `fingerprint` at its place.
+    pub(crate) fn may_hold(&self, fingerprint: LogFingerprint) -> bool {
+        self.fingerprints.binary_search(&fingerprint.0).is_ok()
+    }
+
+    fn weight(&self) -> usize {
+        std::mem::size_of::<Self>() + std::mem::size_of_val(&*self.fingerprints)
+    }
+}
+
+/// The fingerprint of an address or topic of a log, at its place, as [`BlockLogSummary`]
+/// keeps them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LogFingerprint(u32);
+
+impl LogFingerprint {
+    /// The fingerprint of `address` as the address of a log.
+    pub(crate) fn address(address: &Address) -> Self {
+        Self::of(None, address.as_bytes())
+    }
+
+    /// The fingerprint of `topic` as the topic at `position` of a log.
+    pub(crate) fn topic(position: usize, topic: &H256) -> Self {
+        Self::of(Some(position), topic.as_bytes())
+    }
+
+    /// Hashed with keys drawn once per process, which every summary and filter shares, so
+    /// no one can choose values whose fingerprints collide.
+    fn of(position: Option<usize>, bytes: &[u8]) -> Self {
+        static KEYS: OnceLock<RandomState> = OnceLock::new();
+        let hash = KEYS
+            .get_or_init(RandomState::new)
+            .hash_one((position, bytes));
+        // The high half: the hasher's output is uniform in every bit.
+        Self((hash >> 32) as u32)
+    }
+}
+
+/// What `eth_feeHistory` reports of one block, all of it fixed by the block's hash and, on
+/// an L2, by the operator fee it was executed with. The fields projected for the block after
+/// the range depend on the node's gas ceiling too, so they are not kept here.
 #[derive(Debug, Clone)]
 pub(crate) struct FeeHistoryBlockEntry {
     pub(crate) base_fee_per_gas: u64,
     pub(crate) base_fee_per_blob_gas: U256,
     pub(crate) gas_used_ratio: f64,
     pub(crate) blob_gas_used_ratio: f64,
-    /// The effective priority fees of the block's transactions, sorted, once a fee history
-    /// with rewards has read the block's body.
-    pub(crate) sorted_priority_fees: Option<Arc<[u64]>>,
+    /// The block's [`sorted_priority_fees`](crate::sorted_priority_fees), once a fee history
+    /// with rewards has read the block's body and receipts.
+    pub(crate) sorted_priority_fees: Option<Arc<[(U256, u64)]>>,
 }
 
 impl FeeHistoryBlockEntry {
@@ -447,7 +689,7 @@ impl FeeHistoryBlockEntry {
         std::mem::size_of::<Self>().saturating_add(
             self.sorted_priority_fees
                 .as_ref()
-                .map_or(0, |fees| fees.len() * std::mem::size_of::<u64>()),
+                .map_or(0, |fees| std::mem::size_of_val(fees.as_ref())),
         )
     }
 }
@@ -554,38 +796,13 @@ pub(crate) fn join_json_array(elements: &[Vec<u8>]) -> Vec<u8> {
     array
 }
 
-/// `value` serialized as `serde_json::to_vec` serializes it, in one buffer allocated at its
-/// exact length, measured by serializing it once without writing anything: cheap next to
-/// the copies a growing buffer makes, for a value most of whose bytes are already
-/// serialized parts, such as `RawValue`s, that are measured without being copied.
-pub(crate) fn to_vec_exact<T: Serialize + ?Sized>(value: &T) -> Result<Vec<u8>, RpcErr> {
-    let mut length = ByteCount(0);
-    serde_json::to_writer(&mut length, value).map_err(internal_error)?;
-    let mut json = Vec::with_capacity(length.0);
-    serde_json::to_writer(&mut json, value).map_err(internal_error)?;
-    debug_assert_eq!(json.len(), length.0);
-    Ok(json)
-}
-
-/// A writer that only counts the bytes written to it.
-struct ByteCount(usize);
-
-impl std::io::Write for ByteCount {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0 = self.0.saturating_add(buf.len());
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-/// The pool RPC responses are built on, apart from the global one, which block execution
-/// relies on: half the cores, between two and six threads, so a cold block's body and
-/// receipts are read side by side and its receipts built in parallel while the other half
-/// stays free for block execution and the async workers. `None` when it cannot be built;
-/// callers then run on their own thread.
+/// The pool RPC responses are read and built on, apart from the global one, which block
+/// execution relies on: half the cores, between two and six threads, so a cold block's
+/// body and receipts are read side by side and its receipts built in parallel while the
+/// other half of the cores stays free for block execution and the async workers. Reads of
+/// the store run here too: served from its caches they cost as much CPU as building, and
+/// the pool's size is what bounds the cores RPC work takes from block execution. `None`
+/// when it cannot be built; callers then run on their own thread.
 fn build_pool() -> Option<&'static rayon::ThreadPool> {
     static BUILD_POOL: OnceLock<Option<rayon::ThreadPool>> = OnceLock::new();
     if let Some(pool) = BUILD_POOL.get() {
@@ -604,6 +821,24 @@ fn build_pool() -> Option<&'static rayon::ThreadPool> {
     .as_ref()
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many times this thread handed work to the build pool.
+    static POOL_DISPATCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts, in tests, a hand-off of work to the build pool from this thread.
+fn note_pool_dispatch() {
+    #[cfg(test)]
+    POOL_DISPATCHES.with(|dispatches| dispatches.set(dispatches.get() + 1));
+}
+
+/// How many times this thread handed work to the build pool.
+#[cfg(test)]
+pub(crate) fn pool_dispatches() -> usize {
+    POOL_DISPATCHES.with(std::cell::Cell::get)
+}
+
 /// Runs `f` over `items` in order. Large batches run on a small pool of their own rather
 /// than the global one, which block execution relies on. Call from a blocking context.
 pub(crate) fn map_in_order<T, U, F>(items: Vec<T>, f: F) -> Result<Vec<U>, RpcErr>
@@ -613,13 +848,16 @@ where
     F: Fn(usize, T) -> Result<U, RpcErr> + Send + Sync,
 {
     match build_pool() {
-        Some(pool) if items.len() >= PARALLEL_BUILD_MIN_TXS => pool.install(|| {
-            items
-                .into_par_iter()
-                .enumerate()
-                .map(|(index, item)| f(index, item))
-                .collect()
-        }),
+        Some(pool) if items.len() >= PARALLEL_BUILD_MIN_TXS => {
+            note_pool_dispatch();
+            pool.install(|| {
+                items
+                    .into_par_iter()
+                    .enumerate()
+                    .map(|(index, item)| f(index, item))
+                    .collect()
+            })
+        }
         _ => items
             .into_iter()
             .enumerate()
@@ -641,6 +879,7 @@ where
 {
     match build_pool() {
         Some(pool) if items.len() >= min_parallel => {
+            note_pool_dispatch();
             pool.install(|| items.par_iter().map(&f).collect())
         }
         _ => items.iter().map(f).collect(),
@@ -657,7 +896,10 @@ where
     RB: Send,
 {
     match build_pool() {
-        Some(pool) => pool.install(|| rayon::join(a, b)),
+        Some(pool) => {
+            note_pool_dispatch();
+            pool.install(|| rayon::join(a, b))
+        }
         None => (a(), b()),
     }
 }
@@ -939,6 +1181,32 @@ mod tests {
             let shard = shard.lock().unwrap();
             (bytes + shard.bytes, entries + shard.entries.len())
         })
+    }
+
+    /// A block's log summary SHALL be built from up to as many addresses and topics as one
+    /// shard of the summaries' cache holds, repeats included, and SHALL not be built at all
+    /// past that, rather than kept without some of them.
+    #[test]
+    fn log_summaries_past_a_shard_of_fingerprints_are_not_built() {
+        let address = Address::repeat_byte(1);
+        let topics = [
+            H256::repeat_byte(2),
+            H256::repeat_byte(3),
+            H256::repeat_byte(4),
+        ];
+        // An address and three topics per log.
+        let logs_fitting = MAX_LOG_SUMMARY_FINGERPRINTS / 4;
+        let logs = |count: usize| std::iter::repeat_n((&address, topics.as_slice()), count);
+        let summary = BlockLogSummary::of(logs(logs_fitting)).unwrap();
+        assert_eq!(summary.fingerprints.len(), 4);
+        assert!(summary.may_hold(LogFingerprint::address(&address)));
+        assert!(summary.weight() + ENTRY_OVERHEAD <= LOG_SUMMARY_CACHE_BYTES / SHARDS);
+        assert!(BlockLogSummary::of(logs(logs_fitting + 1)).is_none());
+        let cache = RpcResultCache::default();
+        if let Some(summary) = BlockLogSummary::of(logs(logs_fitting + 1)) {
+            cache.insert_log_summary(H256::zero(), summary);
+        }
+        assert!(cache.cached_log_summary(&H256::zero()).is_none());
     }
 
     /// Entries SHALL be found until evicted, the least recently used first, and a shard
@@ -1539,7 +1807,7 @@ mod tests {
         assert_eq!(cache.cached_transaction(&b, 0).unwrap(), "b0");
         assert!(cache.cached_transaction(&b, 1).is_none());
 
-        let entry = |base_fee_per_gas, fees: Option<Vec<u64>>| {
+        let entry = |base_fee_per_gas, fees: Option<Vec<(U256, u64)>>| {
             Arc::new(FeeHistoryBlockEntry {
                 base_fee_per_gas,
                 base_fee_per_blob_gas: U256::from(base_fee_per_gas),
@@ -1549,7 +1817,10 @@ mod tests {
             })
         };
         cache.insert_fee_history(a, entry(1, None));
-        cache.insert_fee_history(b, entry(2, Some(vec![1, 2, 3])));
+        cache.insert_fee_history(
+            b,
+            entry(2, Some(vec![(1.into(), 21_000), (2.into(), 42_000)])),
+        );
         assert!(
             cache
                 .cached_fee_history(&a)
@@ -1557,22 +1828,18 @@ mod tests {
                 .sorted_priority_fees
                 .is_none()
         );
-        cache.insert_fee_history(a, entry(1, Some(vec![4])));
+        cache.insert_fee_history(a, entry(1, Some(vec![(4.into(), 21_000)])));
         let upgraded = cache.cached_fee_history(&a).unwrap();
-        assert_eq!(upgraded.sorted_priority_fees.as_deref(), Some(&[4][..]));
+        assert_eq!(
+            upgraded.sorted_priority_fees.as_deref(),
+            Some(&[(U256::from(4), 21_000)][..])
+        );
         assert_eq!(cache.cached_fee_history(&b).unwrap().base_fee_per_gas, 2);
         // An entry is charged for its fees.
         assert_eq!(
-            entry(0, Some(vec![0; 10])).weight(),
-            entry(0, None).weight() + 10 * std::mem::size_of::<u64>()
+            entry(0, Some(vec![(U256::zero(), 0); 10])).weight(),
+            entry(0, None).weight() + 10 * std::mem::size_of::<(U256, u64)>()
         );
-    }
-
-    /// Joining two calls SHALL give each one's result, in order.
-    #[test]
-    fn joined_calls_give_both_results() {
-        let (a, b) = join_on_build_pool(|| (0..100u64).sum::<u64>(), || "b".to_string());
-        assert_eq!((a, b.as_str()), (4950, "b"));
     }
 
     /// The array SHALL be byte for byte what serializing the slice gives, and each element
@@ -1597,9 +1864,9 @@ mod tests {
         assert_eq!(empty.all(), "[]");
     }
 
-    /// An array joined from serialized elements, and a value serialized at its measured
-    /// length, SHALL be byte for byte what `serde_json::to_vec` gives, in a buffer with no
-    /// spare capacity, for no element, one, and many.
+    /// An array joined from serialized elements SHALL be byte for byte what
+    /// `serde_json::to_vec` gives, in a buffer with no spare capacity, for no element, one,
+    /// and many.
     #[test]
     fn exact_serializations_match_serde_json_without_spare_capacity() {
         let item = |index: usize| serde_json::json!({"i": index, "s": "a,]\"}", "n": null});
@@ -1610,10 +1877,9 @@ mod tests {
                 .map(|item| serde_json::to_vec(item).unwrap())
                 .collect();
             let expected = serde_json::to_vec(&items).unwrap();
-            for json in [join_json_array(&elements), to_vec_exact(&items).unwrap()] {
-                assert_eq!(json, expected, "{len} elements");
-                assert_eq!(json.len(), json.capacity(), "{len} elements");
-            }
+            let json = join_json_array(&elements);
+            assert_eq!(json, expected, "{len} elements");
+            assert_eq!(json.len(), json.capacity(), "{len} elements");
             let receipts = BlockReceiptsJson::from_serialized(&elements);
             assert_eq!(receipts.all(), expected);
             for (index, element) in elements.iter().enumerate() {
@@ -1642,5 +1908,12 @@ mod tests {
             }
         });
         assert!(failed.is_err());
+    }
+
+    /// Joining two calls SHALL give each one's result, in order.
+    #[test]
+    fn joined_calls_give_both_results() {
+        let (a, b) = join_on_build_pool(|| (0..100u64).sum::<u64>(), || "b".to_string());
+        assert_eq!((a, b.as_str()), (4950, "b"));
     }
 }

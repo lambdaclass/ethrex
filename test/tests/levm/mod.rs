@@ -1,9 +1,10 @@
-mod test_db;
+pub(crate) mod test_db;
 
 mod bal_coinbase_tests;
 mod bal_net_zero_cleanup_tests;
 mod bal_selfdestruct_reads_tests;
 mod bal_view_tests;
+mod blob_base_fee_tests;
 mod bls12_tests;
 mod buffer_pool_tests;
 mod call_args_tests;
@@ -25,6 +26,7 @@ mod eip8037_tests;
 mod eip8038_tests;
 mod eip8141_tests;
 mod eip8246_tests;
+mod fee_cap_above_u64_tests;
 mod l2_fee_token_ratio_tests;
 mod l2_fee_token_tests;
 mod l2_gas_reservation_tests;

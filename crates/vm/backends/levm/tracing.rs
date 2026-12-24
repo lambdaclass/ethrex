@@ -688,7 +688,7 @@ fn check_cancel(cancel: Option<&(dyn Fn() -> bool + Sync)>) -> Result<(), EvmErr
 fn block_trace_env_config(
     db: &GeneralizedDatabase,
     header: &BlockHeader,
-) -> Result<(EVMConfig, u64, U256), EvmError> {
+) -> Result<(EVMConfig, u64, Option<U256>), EvmError> {
     let chain_config = db.store.get_chain_config()?;
     let config = EVMConfig::new_from_chain_config(&chain_config, header);
     let base_blob_fee = get_base_fee_per_blob_gas(header.excess_blob_gas, &config)?;

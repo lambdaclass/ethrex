@@ -316,6 +316,24 @@ impl BlockDataBuffer {
         }
     }
 
+    /// Drops `hashes` without writing them, for blocks whose execution is taken back: their
+    /// headers and bodies are on disk already.
+    ///
+    /// A code is held once, for the first block that brought it, and another buffered block
+    /// may count on that one, so the codes stay for the next flush while there is any.
+    pub fn discard_blocks(&mut self, hashes: &[BlockHash]) {
+        self.evict_flushed_blocks(hashes, &[], self.flushed_upto);
+        let Some(&next_flushed) = self.by_number.keys().next() else {
+            self.codes.clear();
+            return;
+        };
+        for (_, number) in self.codes.values_mut() {
+            if !self.by_number.contains_key(number) {
+                *number = next_flushed;
+            }
+        }
+    }
+
     /// Drop all buffered data for blocks with number <= `new_flushed_upto` and
     /// advance the durable marker. Called only after the disk write committed.
     pub fn evict_flushed(&mut self, new_flushed_upto: BlockNumber) {
@@ -381,6 +399,30 @@ mod tests {
         assert!(buf.get_code(&code_a).is_none());
         assert!(buf.get_code(&code_b).is_some());
         assert_eq!(buf.get_tx_locations(&tx_hash), vec![(10, hash_b, 0)]);
+    }
+
+    #[test]
+    fn discard_blocks_keeps_every_code_while_another_block_may_need_it() {
+        let block_a = dummy_block(10, 1, vec![]);
+        let block_b = dummy_block(11, 2, vec![]);
+        let (hash_a, hash_b) = (block_a.hash(), block_b.hash());
+        // Brought by both blocks, and held for the first one only.
+        let code = H256::from_low_u64_be(0xAA);
+
+        let mut buf = BlockDataBuffer::new();
+        buf.insert(block_a, vec![], vec![(code, Code::default())]);
+        buf.insert(block_b, vec![], vec![(code, Code::default())]);
+
+        buf.discard_blocks(&[hash_a]);
+        assert!(buf.get_header(&hash_a).is_none());
+        let flushable: Vec<_> = buf.flushable().iter().map(|b| b.block.hash()).collect();
+        assert_eq!(flushable, [hash_b]);
+        assert_eq!(buf.codes_for(&flushable).len(), 1);
+
+        buf.discard_blocks(&[hash_b]);
+        assert!(buf.flushable().is_empty());
+        assert!(buf.get_code(&code).is_none());
+        assert_eq!(buf.flushed_upto(), 0);
     }
 
     #[test]

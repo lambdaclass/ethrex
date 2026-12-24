@@ -162,15 +162,33 @@ pub(crate) async fn reconcile_frontier(store: &Store) -> Result<BlockNumber, Syn
 ///
 /// `search_tx_index` is false on a kind of node that never backfills. Every block
 /// it stores is indexed, so there is no floor to look for.
-async fn reconcile_history_bounds(store: &Store, search_tx_index: bool) -> Result<(), SyncError> {
+async fn reconcile_history_bounds(
+    store: &Store,
+    search_tx_index: bool,
+    cancel_token: &CancellationToken,
+) -> Result<bool, SyncError> {
+    if cancel_token.is_cancelled() {
+        return Ok(false);
+    }
     let recorded = store.get_earliest_block_number().await?;
+    if cancel_token.is_cancelled() {
+        return Ok(false);
+    }
     let actual = reconcile_frontier(store).await?;
+    if cancel_token.is_cancelled() {
+        return Ok(false);
+    }
     if recorded != actual {
         info!(
             recorded,
             actual, "Reconciled backfill frontier to the lowest block with full chain data"
         );
+        // Once admitted, await the storage transaction to completion without dropping its
+        // `spawn_blocking` future so shutdown drain never overlaps an in-flight DB commit.
         store.update_earliest_block_number(actual).await?;
+    }
+    if cancel_token.is_cancelled() {
+        return Ok(false);
     }
     // Marked done even when nothing is recorded, so a fully indexed history is
     // not searched again on every start. Marked last, once `earliest` is correct
@@ -180,7 +198,9 @@ async fn reconcile_history_bounds(store: &Store, search_tx_index: bool) -> Resul
         let mut found = None;
         if search_tx_index && store.get_tx_index_floor().await?.is_none() {
             info!("Searching the stored history for blocks an earlier backfill left unindexed");
-            let floor = find_tx_index_floor(store).await?;
+            let Some(floor) = find_tx_index_floor(store, cancel_token).await? else {
+                return Ok(false);
+            };
             if floor > actual {
                 info!(
                     floor,
@@ -191,9 +211,12 @@ async fn reconcile_history_bounds(store: &Store, search_tx_index: bool) -> Resul
                 info!("Every stored block is in the transaction index");
             }
         }
+        if cancel_token.is_cancelled() {
+            return Ok(false);
+        }
         store.mark_history_bounds_reconciled(found).await?;
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Blocks between two progress lines of [`find_tx_index_floor`].
@@ -220,7 +243,13 @@ const TX_INDEX_SEARCH_LOG_INTERVAL: u64 = 1_000_000;
 /// moves the head below it, which happens near the head, among the first blocks
 /// checked.
 #[allow(clippy::arithmetic_side_effects)]
-async fn find_tx_index_floor(store: &Store) -> Result<BlockNumber, SyncError> {
+async fn find_tx_index_floor(
+    store: &Store,
+    cancel_token: &CancellationToken,
+) -> Result<Option<BlockNumber>, SyncError> {
+    if cancel_token.is_cancelled() {
+        return Ok(None);
+    }
     let earliest = store.get_earliest_block_number().await?;
     let head = store.get_latest_block_number()?;
     // `earliest` never passes the head. It reads as above it when a forkchoice update
@@ -229,8 +258,11 @@ async fn find_tx_index_floor(store: &Store) -> Result<BlockNumber, SyncError> {
         return Err(SyncError::CanonicalChainMoved(head));
     }
     for number in (earliest..=head).rev() {
+        if cancel_token.is_cancelled() {
+            return Ok(None);
+        }
         if is_unindexed(store, number).await? == Some(true) {
-            return Ok(number + 1);
+            return Ok(Some(number + 1));
         }
         if number != head && number.is_multiple_of(TX_INDEX_SEARCH_LOG_INTERVAL) {
             info!(
@@ -239,7 +271,7 @@ async fn find_tx_index_floor(store: &Store) -> Result<BlockNumber, SyncError> {
             );
         }
     }
-    Ok(earliest)
+    Ok(Some(earliest))
 }
 
 /// Whether the transactions of the canonical block `number` are missing from the
@@ -311,21 +343,26 @@ async fn reconcile_history_bounds_when(
     ready: impl Fn() -> bool,
 ) {
     loop {
+        if cancel_token.is_cancelled() {
+            return;
+        }
         if ready() {
-            let result = tokio::select! {
-                // Checked first, so a cancelled token always wins.
-                biased;
-                _ = cancel_token.cancelled() => return,
-                result = reconcile_history_bounds(&store, search_tx_index) => result,
-            };
-            match result {
-                Ok(()) => return,
+            // Check cancellation cooperatively inside `reconcile_history_bounds` rather than
+            // cancelling with an outer `select!`, so an already-started blocking storage write is
+            // always awaited to completion instead of being detached mid-commit on shutdown.
+            match reconcile_history_bounds(&store, search_tx_index, &cancel_token).await {
+                Ok(true) => return,
+                Ok(false) => return,
                 Err(e) => warn!("Reconciling the history bounds failed (will retry): {e}"),
+            }
+            if cancel_token.is_cancelled() {
+                return;
             }
         }
         tokio::select! {
-            _ = sleep(BACKFILL_IDLE_INTERVAL) => {}
+            biased;
             _ = cancel_token.cancelled() => return,
+            _ = sleep(BACKFILL_IDLE_INTERVAL) => {}
         }
     }
 }
@@ -432,23 +469,24 @@ pub async fn run_history_backfill(
         if cancel_token.is_cancelled() {
             return;
         }
-        // The step that reconciles the history bounds lasts as long as its search of
-        // the stored history, so cancellation does not wait for a step to end. A step
-        // dropped here leaves nothing half-written: each of its writes is a single
-        // transaction.
-        let step = tokio::select! {
-            biased;
-            _ = cancel_token.cancelled() => return,
-            step = backfill_step(
-                &mut peers,
-                &store,
-                &blockchain,
-                &config,
-                &diagnostics,
-                &mut reconciled,
-                &mut plan,
-            ) => step,
-        };
+        // Cancel peer requests and long history scans cooperatively inside `backfill_step` rather
+        // than dropping the step future via an outer `select!`, so an admitted `spawn_blocking`
+        // storage transaction (`add_backfilled_blocks` / history-bounds writes) always finishes
+        // instead of being detached mid-commit on shutdown.
+        let step = backfill_step(
+            &mut peers,
+            &store,
+            &blockchain,
+            &config,
+            &diagnostics,
+            &mut reconciled,
+            &mut plan,
+            &cancel_token,
+        )
+        .await;
+        if cancel_token.is_cancelled() {
+            return;
+        }
         let delay = match step {
             Ok(BackfillProgress::Advanced) => {
                 if idle_steps >= BACKFILL_STALL_STEPS {
@@ -490,7 +528,11 @@ pub async fn run_history_backfill(
 /// Performs one backfill step: resolve the floor, read the next batch of
 /// (already-canonical) headers just below the frontier, fetch and validate their
 /// bodies and receipts, persist them, and lower the frontier.
-#[allow(clippy::arithmetic_side_effects, clippy::as_conversions)]
+#[allow(
+    clippy::arithmetic_side_effects,
+    clippy::as_conversions,
+    clippy::too_many_arguments
+)]
 async fn backfill_step(
     peers: &mut PeerHandler,
     store: &Store,
@@ -499,7 +541,11 @@ async fn backfill_step(
     diagnostics: &Arc<tokio::sync::RwLock<SyncDiagnostics>>,
     reconciled: &mut bool,
     plan: &mut Option<BackfillPlan>,
+    cancel_token: &CancellationToken,
 ) -> Result<BackfillProgress, SyncError> {
+    if cancel_token.is_cancelled() {
+        return Ok(BackfillProgress::Waiting);
+    }
     // Only fill while the node is at the head. Gating on the snap flag alone was
     // not enough: it is clear on every restart of an already-synced node (the
     // auto-switch in `sync_manager`) and under `--syncmode full`, so backfill would
@@ -512,7 +558,9 @@ async fn backfill_step(
     // Without this, backfill would see `frontier == 0` on a node that snap-synced
     // before the frontier was tracked and conclude there is nothing to do.
     if !*reconciled {
-        reconcile_history_bounds(store, true).await?;
+        if !reconcile_history_bounds(store, true, cancel_token).await? {
+            return Ok(BackfillProgress::Waiting);
+        }
         *reconciled = true;
     }
 
@@ -589,11 +637,23 @@ async fn backfill_step(
     // Receipts are requested first because they are the likelier of the two to come
     // back short or not at all (they are far larger on the wire and fewer peers
     // retain them), and whatever the other request returned would be discarded and
-    // re-fetched next round.
-    let Some(receipts) = peers.request_receipts(&headers).await? else {
+    // re-fetched next round. Only a block whose receipts a peer splits across responses
+    // needs its body before them, and the receipts request gets that body by itself: its
+    // partial lists are checked against the block's transactions, as EIP-7975 asks.
+    let receipts_opt = tokio::select! {
+        biased;
+        _ = cancel_token.cancelled() => return Ok(BackfillProgress::Waiting),
+        res = peers.request_receipts(&headers) => res?,
+    };
+    let Some(receipts) = receipts_opt else {
         return Ok(BackfillProgress::Waiting);
     };
-    let Some(bodies) = peers.request_block_bodies(&headers).await? else {
+    let bodies_opt = tokio::select! {
+        biased;
+        _ = cancel_token.cancelled() => return Ok(BackfillProgress::Waiting),
+        res = peers.request_block_bodies(&headers) => res?,
+    };
+    let Some(bodies) = bodies_opt else {
         return Ok(BackfillProgress::Waiting);
     };
 
@@ -623,7 +683,11 @@ async fn backfill_step(
         })
         .collect();
 
-    // `filled` blocks were stored counting down from `batch_hi`.
+    if cancel_token.is_cancelled() {
+        return Ok(BackfillProgress::Waiting);
+    }
+    // `filled` blocks were stored counting down from `batch_hi`. Once admitted, await the
+    // blocking DB transaction to completion so shutdown drain cannot race with `txn.commit()`.
     let new_earliest = batch_hi + 1 - filled as u64;
     store.add_backfilled_blocks(blocks, new_earliest).await?;
     plan.first_batch = false;
@@ -790,7 +854,11 @@ mod tests {
     async fn reconcile_history_bounds_corrects_a_frontier_left_at_genesis() {
         let store = store_with_bodies_from(50, 100).await;
         store.update_earliest_block_number(0).await.unwrap();
-        reconcile_history_bounds(&store, true).await.unwrap();
+        assert!(
+            reconcile_history_bounds(&store, true, &CancellationToken::new())
+                .await
+                .unwrap()
+        );
         assert_eq!(store.get_earliest_block_number().await.unwrap(), 50);
         assert_eq!(store.get_tx_index_floor().await.unwrap(), None);
     }
@@ -858,7 +926,11 @@ mod tests {
     async fn reconcile_history_bounds_records_a_missing_tx_index_floor() {
         // 44 and 45 are empty, so the highest unindexed block with transactions is 43.
         let store = store_with_unindexed_backfill(40, 45, 100, &[44, 45]).await;
-        reconcile_history_bounds(&store, true).await.unwrap();
+        assert!(
+            reconcile_history_bounds(&store, true, &CancellationToken::new())
+                .await
+                .unwrap()
+        );
         assert_eq!(store.get_earliest_block_number().await.unwrap(), 40);
         assert_eq!(store.get_tx_index_floor().await.unwrap(), Some(44));
     }
@@ -866,7 +938,11 @@ mod tests {
     #[tokio::test]
     async fn reconcile_history_bounds_leaves_a_fully_indexed_history_alone() {
         let store = store_with_unindexed_backfill(40, 40, 100, &[41]).await;
-        reconcile_history_bounds(&store, true).await.unwrap();
+        assert!(
+            reconcile_history_bounds(&store, true, &CancellationToken::new())
+                .await
+                .unwrap()
+        );
         assert_eq!(store.get_tx_index_floor().await.unwrap(), None);
         assert!(store.history_bounds_reconciled().await.unwrap());
     }
@@ -876,7 +952,11 @@ mod tests {
     async fn reconcile_history_bounds_searches_the_tx_index_once() {
         let store = store_with_unindexed_backfill(40, 61, 100, &[41]).await;
         store.mark_history_bounds_reconciled(None).await.unwrap();
-        reconcile_history_bounds(&store, true).await.unwrap();
+        assert!(
+            reconcile_history_bounds(&store, true, &CancellationToken::new())
+                .await
+                .unwrap()
+        );
         assert_eq!(store.get_tx_index_floor().await.unwrap(), None);
     }
 
@@ -886,7 +966,10 @@ mod tests {
     async fn tx_index_floor_is_found_at_every_boundary() {
         for indexed_from in 40..=60 {
             let store = store_with_unindexed_backfill(40, indexed_from, 60, &[50, 51]).await;
-            let found = find_tx_index_floor(&store).await.unwrap();
+            let found = find_tx_index_floor(&store, &CancellationToken::new())
+                .await
+                .unwrap()
+                .unwrap();
             let expected = match indexed_from {
                 51 | 52 => 50,
                 other => other,
@@ -915,7 +998,10 @@ mod tests {
                         .rev()
                         .find(|number| !empty.contains(number))
                         .map_or(earliest, |number| number + 1);
-                    let found = find_tx_index_floor(&store).await.unwrap();
+                    let found = find_tx_index_floor(&store, &CancellationToken::new())
+                        .await
+                        .unwrap()
+                        .unwrap();
                     assert_eq!(found, expected, "unindexed {unindexed:?}, empty {empty:?}");
                 }
             }
@@ -929,7 +1015,12 @@ mod tests {
             !(12..20).contains(&number) && !(40..48).contains(&number)
         })
         .await;
-        assert_eq!(find_tx_index_floor(&store).await.unwrap(), 48);
+        assert_eq!(
+            find_tx_index_floor(&store, &CancellationToken::new())
+                .await
+                .unwrap(),
+            Some(48)
+        );
     }
 
     /// A height without a canonical block is one a forkchoice update is rewriting.
@@ -939,24 +1030,43 @@ mod tests {
     async fn tx_index_floor_is_not_taken_from_a_canonical_chain_being_rewritten() {
         let store = store_with_tx_index(10, 60, &[], |_| true).await;
         store.remove_block(55).await.unwrap();
-        let found = find_tx_index_floor(&store).await;
+        let found = find_tx_index_floor(&store, &CancellationToken::new()).await;
         assert!(
             matches!(found, Err(SyncError::CanonicalChainMoved(55))),
             "{found:?}"
         );
 
-        assert!(reconcile_history_bounds(&store, true).await.is_err());
+        assert!(
+            reconcile_history_bounds(&store, true, &CancellationToken::new())
+                .await
+                .is_err()
+        );
         assert_eq!(store.get_tx_index_floor().await.unwrap(), None);
         assert!(!store.history_bounds_reconciled().await.unwrap());
 
         // A head lowered below `earliest` between the two reads.
         let store = store_with_tx_index(10, 60, &[], |_| true).await;
         store.update_earliest_block_number(61).await.unwrap();
-        let found = find_tx_index_floor(&store).await;
+        let found = find_tx_index_floor(&store, &CancellationToken::new()).await;
         assert!(
             matches!(found, Err(SyncError::CanonicalChainMoved(60))),
             "{found:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn find_tx_index_floor_and_reconcile_honor_cancellation_cooperatively() {
+        let store = store_with_stale_history_bounds().await;
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        assert_eq!(find_tx_index_floor(&store, &cancelled).await.unwrap(), None);
+        assert!(
+            !reconcile_history_bounds(&store, true, &cancelled)
+                .await
+                .unwrap()
+        );
+        assert_eq!(store.get_earliest_block_number().await.unwrap(), 0);
+        assert!(!store.history_bounds_reconciled().await.unwrap());
     }
 
     /// Bodies from 40 with the transaction index starting at 45, and `earliest`

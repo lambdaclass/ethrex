@@ -5,6 +5,12 @@
 # (risc0 is skipped, as in `make check-cargo-lock`: its lockfile does not
 # resolve today.)
 #
+# The skipped crates/guest-program/bin/risc0/Cargo.lock still pins
+# ark-crypto-primitives 0.5.0 (RUSTSEC-2026-0664). It comes in only through
+# ark-groth16, which leaves the merkle_tree feature off, so the affected
+# MultiPath::verify is never compiled in. Bump it to 0.5.1 when that lockfile
+# resolves again.
+#
 # These locks decide the bytes of the guest ELFs, and so the verification
 # keys. A `cargo update` here is a VK change and has to ship as one, so
 # advisories against these locks are ignored below with a reason until that
@@ -48,6 +54,28 @@ ignore = [
   # the guests do not reach the affected path.
   { id = "RUSTSEC-2026-0007", reason = "bytes 1.11.0 in L2 guest locks: guests reserve only on never-split initcode buffers, sized by the initcode limit, so the split-buffer overflow path is unreachable; fix rotates VKs, ships with https://github.com/lambdaclass/ethrex/issues/7729" },
   { id = "RUSTSEC-2026-0204", reason = "crossbeam-epoch 0.9.18 in guest locks: only the fmt::Pointer impl is affected and guests never format epoch pointers; fix rotates VKs, ships with https://github.com/lambdaclass/ethrex/issues/7729" },
+  # serde_json 1.0.149 (L2 guest locks) and 1.0.151 (stateless-validator
+  # locks), pulled in only by ethrex-common, with the workspace's raw_value
+  # feature. 0650 and 0659 need serde_json to parse attacker-controlled JSON
+  # text: a nested "$serde_json::private::RawValue" entry parsed into a Value
+  # (0650) or a map with bool keys (0659). 0649 needs a RawValue deserialized
+  # from an untrusted serde_json::Map or from another Serde deserializer. The
+  # guests never run a Serde deserializer on untrusted input. The L2 guest
+  # decodes its input with rkyv (run_guest in
+  # crates/guest-program/src/l2/program.rs), the L1 and stateless-validator
+  # guests with SSZ (decode_stateless_input in
+  # crates/guest-program/src/l1/input.rs), and neither is a serde format.
+  # ethrex-common's serde_json code (genesis files, the JSON Deserialize
+  # helpers in serde_utils.rs and types/transaction.rs) is linked in but no
+  # serde deserializer runs in the guest, so no untrusted data is ever
+  # deserialized into a RawValue, and no type in the repo deserializes a map
+  # with bool keys. The fix is serde_json >= 1.0.157 in all six of these locks
+  # (L2 and stateless-validator; the v2 ZisK guest has no serde_json). That
+  # bump, which rotates the VKs, and removing these three entries are tracked
+  # in https://github.com/lambdaclass/ethrex/issues/7729.
+  { id = "RUSTSEC-2026-0649", reason = "serde_json 1.0.149/1.0.151 via ethrex-common in guest locks; needs a RawValue deserialized from an untrusted serde_json::Map or another Serde deserializer, and guests decode input with rkyv or SSZ and never run a Serde deserializer on it; bump to >= 1.0.157 in all six L2 and stateless-validator guest locks rotates VKs, tracked in https://github.com/lambdaclass/ethrex/issues/7729" },
+  { id = "RUSTSEC-2026-0650", reason = "serde_json 1.0.149/1.0.151 via ethrex-common in guest locks; guests decode input with rkyv or SSZ and never parse JSON into a Value; bump to >= 1.0.157 in all six L2 and stateless-validator guest locks rotates VKs, tracked in https://github.com/lambdaclass/ethrex/issues/7729" },
+  { id = "RUSTSEC-2026-0659", reason = "serde_json 1.0.149/1.0.151 via ethrex-common in guest locks; guests never parse JSON and no type deserializes a map with bool keys; bump to >= 1.0.157 in all six L2 and stateless-validator guest locks rotates VKs, tracked in https://github.com/lambdaclass/ethrex/issues/7729" },
   # Timing side channels do not apply inside a zkVM: execution is proven, not
   # observed, and the guest holds no secret keys (it only recovers senders).
   { id = "RUSTSEC-2026-0387", reason = "crypto-bigint timing variability; guests hold no secrets and zkVM execution has no timing side channel; fix needs RustCrypto 0.14 upstream" },

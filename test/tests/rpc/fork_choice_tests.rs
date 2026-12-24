@@ -10,14 +10,16 @@ use ethrex_common::{
     H160, H256,
     types::{Block, BlockHeader, DEFAULT_BUILDER_GAS_CEIL, ELASTICITY_MULTIPLIER, Genesis},
 };
-use ethrex_rpc::engine::fork_choice::{ForkChoiceUpdatedV3, ForkChoiceUpdatedV4};
+use ethrex_rpc::engine::fork_choice::{
+    ForkChoiceUpdatedV1, ForkChoiceUpdatedV2, ForkChoiceUpdatedV3, ForkChoiceUpdatedV4,
+};
 use ethrex_rpc::engine::payload::GetPayloadV5Request;
-use ethrex_rpc::rpc::{RpcHandler, WebSocketConfig};
+use ethrex_rpc::rpc::{RpcApiContext, RpcHandler, WebSocketConfig};
 use ethrex_rpc::subscription_manager::{
     SUBSCRIBER_CHANNEL_CAPACITY, SubscriptionManager, SubscriptionManagerProtocol,
 };
 use ethrex_rpc::test_utils::default_context_with_storage;
-use ethrex_rpc::types::fork_choice::PayloadAttributesV4;
+use ethrex_rpc::types::fork_choice::{ForkChoiceState, PayloadAttributesV3, PayloadAttributesV4};
 use ethrex_rpc::types::payload::ExecutionPayloadResponse;
 use ethrex_rpc::utils::{RpcErr, RpcErrorMetadata, RpcRequest};
 use ethrex_storage::{EngineType, Store};
@@ -518,7 +520,8 @@ async fn fcu_v4_rejects_target_gas_limit_absent() {
     );
 }
 
-// V4 attributes for a pre-Amsterdam timestamp are still rejected outright.
+// V4 attributes for a pre-Amsterdam timestamp are answered with `-38005: Unsupported
+// fork` (execution-apis amsterdam.md, engine_forkchoiceUpdatedV4, check 1.2).
 #[tokio::test]
 async fn fcu_v4_rejects_pre_amsterdam_timestamp() {
     // execution-api.json has no amsterdamTime, so the chain is pre-Amsterdam.
@@ -531,10 +534,8 @@ async fn fcu_v4_rejects_pre_amsterdam_timestamp() {
         .await
         .expect_err("FCU V4 must reject pre-Amsterdam attributes");
 
-    assert!(
-        matches!(err, RpcErr::InvalidPayloadAttributes(_)),
-        "got: {err:?}"
-    );
+    assert!(matches!(err, RpcErr::UnsupportedFork(_)), "got: {err:?}");
+    assert_eq!(RpcErrorMetadata::from(err).code, -38005);
 }
 
 // At the Amsterdam activation timestamp, engine_forkchoiceUpdatedV3 must reject
@@ -585,6 +586,553 @@ async fn forkchoice_updated_v3_rejects_amsterdam_payload_attributes() {
         .unwrap_err();
 
     assert!(matches!(err, ethrex_rpc::utils::RpcErr::UnsupportedFork(_)));
+}
+
+/// `method` with `forkchoiceState` = (`head`, zero safe, zero finalized) and
+/// `payload_attributes` as the second parameter, verbatim.
+fn fcu_request_with_attributes(
+    method: &str,
+    head: H256,
+    payload_attributes: serde_json::Value,
+) -> RpcRequest {
+    serde_json::from_value(serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": method,
+        "params": [
+            {
+                "headBlockHash": format!("{head:#x}"),
+                "safeBlockHash": format!("{:#x}", H256::zero()),
+                "finalizedBlockHash": format!("{:#x}", H256::zero()),
+            },
+            payload_attributes,
+        ],
+    }))
+    .expect("valid FCU request")
+}
+
+/// A store holding the genesis block and a block 1 built on it that is not canonical yet.
+async fn store_with_unapplied_block_1() -> (Store, Block) {
+    let store = test_store().await;
+    let genesis_header = store.get_block_header(0).unwrap().unwrap();
+    let block_1 = new_block(&store, &genesis_header).await;
+    Blockchain::default_with_store(store.clone())
+        .add_block(block_1.clone())
+        .unwrap();
+    (store, block_1)
+}
+
+// An unknown finalized block cannot belong to the chain of a VALID head, whether or not
+// the safe block hash is zero: `-38002: Invalid forkchoice state` (execution-apis
+// paris.md, engine_forkchoiceUpdatedV1, point 5).
+#[tokio::test]
+async fn fcu_with_unknown_finalized_block_and_zero_safe_block_is_invalid_forkchoice_state() {
+    let (store, block_1) = store_with_unapplied_block_1().await;
+    let context = default_context_with_storage(store.clone()).await;
+
+    let err = ForkChoiceUpdatedV3::call(
+        &fcu_v3_request(block_1.hash(), H256::zero(), H256::random()),
+        context.clone(),
+    )
+    .await
+    .expect_err("an unknown finalized block must be rejected");
+
+    assert!(
+        matches!(err, RpcErr::InvalidForkChoiceState(_)),
+        "got: {err:?}"
+    );
+    assert_eq!(RpcErrorMetadata::from(err).code, -38002);
+    assert_eq!(
+        store.get_latest_block_number().unwrap(),
+        0,
+        "an invalid forkchoice state must not be applied"
+    );
+}
+
+// Payload attributes are processed only after the forkchoice state is applied, and a
+// failure there does not roll it back (execution-apis paris.md,
+// engine_forkchoiceUpdatedV1, point 8). Attributes that do not match the structure
+// are answered with `-38003: Invalid payload attributes` (cancun.md,
+// engine_forkchoiceUpdatedV3, check 2.1), not ignored.
+#[tokio::test]
+async fn fcu_v3_with_malformed_payload_attributes_applies_the_head_then_answers_invalid_payload_attributes()
+ {
+    let (store, block_1) = store_with_unapplied_block_1().await;
+    let context = default_context_with_storage(store.clone()).await;
+    let request = fcu_request_with_attributes(
+        "engine_forkchoiceUpdatedV3",
+        block_1.hash(),
+        serde_json::json!({ "timestamp": "not a quantity" }),
+    );
+
+    let err = ForkChoiceUpdatedV3::call(&request, context.clone())
+        .await
+        .expect_err("malformed payload attributes must be rejected");
+
+    assert!(
+        matches!(err, RpcErr::InvalidPayloadAttributes(_)),
+        "got: {err:?}"
+    );
+    assert_eq!(RpcErrorMetadata::from(err).code, -38003);
+    assert_eq!(
+        store.get_latest_block_header().hash(),
+        block_1.hash(),
+        "the forkchoice state must be applied before the attributes are checked"
+    );
+}
+
+// Attributes are not checked at all unless the head is VALID: an unknown head answers
+// SYNCING whatever the attributes hold (execution-apis paris.md,
+// engine_forkchoiceUpdatedV1, point 8).
+#[tokio::test]
+async fn fcu_v4_with_malformed_payload_attributes_on_an_unknown_head_answers_syncing() {
+    let store = amsterdam_test_store().await;
+    let context = default_context_with_storage(store).await;
+    let request = fcu_request_with_attributes(
+        "engine_forkchoiceUpdatedV4",
+        H256::random(),
+        serde_json::json!({ "timestamp": "not a quantity" }),
+    );
+
+    let response = ForkChoiceUpdatedV4::call(&request, context.clone())
+        .await
+        .expect("an unknown head answers SYNCING");
+
+    assert_eq!(response["payloadStatus"]["status"], "SYNCING", "{response}");
+    assert!(response["payloadId"].is_null(), "{response}");
+}
+
+// `parentBeaconBlockRoot` does not belong to the attributes `engine_forkchoiceUpdatedV2`
+// takes, so it is answered with `-38003: Invalid payload attributes` (execution-apis
+// shanghai.md, engine_forkchoiceUpdatedV2), after the forkchoice state is applied
+// (paris.md, engine_forkchoiceUpdatedV1, point 8).
+#[tokio::test]
+async fn fcu_v2_with_parent_beacon_block_root_applies_the_head_then_answers_invalid_payload_attributes()
+ {
+    let (store, block_1) = store_with_unapplied_block_1().await;
+    let context = default_context_with_storage(store.clone()).await;
+    let request = fcu_request_with_attributes(
+        "engine_forkchoiceUpdatedV2",
+        block_1.hash(),
+        serde_json::json!({
+            "timestamp": format!("{:#x}", block_1.header.timestamp + 12),
+            "prevRandao": format!("{:#x}", H256::zero()),
+            "suggestedFeeRecipient": format!("{:#x}", H160::zero()),
+            "withdrawals": [],
+            "parentBeaconBlockRoot": format!("{:#x}", H256::zero()),
+        }),
+    );
+
+    let err = ForkChoiceUpdatedV2::call(&request, context.clone())
+        .await
+        .expect_err("a parent beacon block root must be rejected");
+
+    assert!(
+        matches!(err, RpcErr::InvalidPayloadAttributes(_)),
+        "got: {err:?}"
+    );
+    assert_eq!(RpcErrorMetadata::from(err).code, -38003);
+    assert_eq!(
+        store.get_latest_block_header().hash(),
+        block_1.hash(),
+        "the forkchoice state must be applied before the attributes are checked"
+    );
+}
+
+/// `payloadAttributes` values of a JSON type other than the object or null the parameter
+/// takes (execution-apis openrpc schema, `engine_forkchoiceUpdatedV1` to `V4`).
+fn payload_attributes_of_a_wrong_type() -> [serde_json::Value; 4] {
+    [
+        serde_json::json!(42),
+        serde_json::json!("foo"),
+        serde_json::json!(true),
+        serde_json::json!([]),
+    ]
+}
+
+/// Calls `engine_forkchoiceUpdatedV{version}` with `request`.
+async fn call_forkchoice_updated(
+    version: u8,
+    request: &RpcRequest,
+    context: RpcApiContext,
+) -> Result<serde_json::Value, RpcErr> {
+    match version {
+        1 => ForkChoiceUpdatedV1::call(request, context).await,
+        2 => ForkChoiceUpdatedV2::call(request, context).await,
+        3 => ForkChoiceUpdatedV3::call(request, context).await,
+        _ => ForkChoiceUpdatedV4::call(request, context).await,
+    }
+}
+
+// A `payloadAttributes` parameter that is neither an object nor null does not match the
+// parameter's type, so the request is `-32602: Invalid params` before the forkchoice state
+// is applied (execution-apis common.md, errors).
+#[tokio::test]
+async fn fcu_v3_with_payload_attributes_of_a_wrong_type_is_invalid_params_and_does_not_apply_the_head()
+ {
+    let (store, block_1) = store_with_unapplied_block_1().await;
+    let context = default_context_with_storage(store.clone()).await;
+    // Serde reads a struct from a JSON array by position, so this array decodes as valid
+    // attributes when the parameter's type is not checked first.
+    let positional_attributes = serde_json::json!([
+        format!("{:#x}", block_1.header.timestamp + 12),
+        format!("{:#x}", H256::zero()),
+        format!("{:#x}", H160::zero()),
+        [],
+        format!("{:#x}", H256::zero()),
+    ]);
+    assert!(
+        serde_json::from_value::<PayloadAttributesV3>(positional_attributes.clone()).is_ok(),
+        "the array must be shaped as the attributes"
+    );
+
+    for attributes in payload_attributes_of_a_wrong_type()
+        .into_iter()
+        .chain([positional_attributes])
+    {
+        let request = fcu_request_with_attributes(
+            "engine_forkchoiceUpdatedV3",
+            block_1.hash(),
+            attributes.clone(),
+        );
+
+        let err = ForkChoiceUpdatedV3::call(&request, context.clone())
+            .await
+            .expect_err("payload attributes of a wrong type must be rejected");
+
+        assert!(matches!(err, RpcErr::BadParams(_)), "{attributes}: {err:?}");
+        assert_eq!(RpcErrorMetadata::from(err).code, -32602, "{attributes}");
+        assert_eq!(
+            store.get_latest_block_number().unwrap(),
+            0,
+            "{attributes}: the forkchoice state must not be applied"
+        );
+    }
+}
+
+// The parameter's type is checked when the request is parsed, by every version, so an
+// unknown head does not turn the request into SYNCING.
+#[tokio::test]
+async fn fcu_with_payload_attributes_of_a_wrong_type_on_an_unknown_head_is_invalid_params() {
+    let context = default_context_with_storage(amsterdam_test_store().await).await;
+
+    for version in 1..=4 {
+        for attributes in payload_attributes_of_a_wrong_type() {
+            let request = fcu_request_with_attributes(
+                &format!("engine_forkchoiceUpdatedV{version}"),
+                H256::random(),
+                attributes.clone(),
+            );
+
+            let err = call_forkchoice_updated(version, &request, context.clone())
+                .await
+                .expect_err("payload attributes of a wrong type must be rejected");
+
+            assert!(
+                matches!(err, RpcErr::BadParams(_)),
+                "V{version} {attributes}: {err:?}"
+            );
+            assert_eq!(
+                RpcErrorMetadata::from(err).code,
+                -32602,
+                "V{version} {attributes}"
+            );
+        }
+    }
+}
+
+/// `payloadAttributes` objects nested past the depth `serde_json` reads into a `Value`, none
+/// of which decodes as the attributes of any version: one nested in a field the attributes
+/// have, and one in a field they do not have, which is skipped and leaves the required ones
+/// missing.
+fn deeply_nested_payload_attributes() -> [String; 2] {
+    const DEPTH: usize = 200;
+    let objects = format!("{}{{}}{}", r#"{"nested":"#.repeat(DEPTH), "}".repeat(DEPTH));
+    let arrays = format!("{}{}", "[".repeat(DEPTH), "]".repeat(DEPTH));
+    let attributes = [format!(r#"{{"withdrawals":{arrays}}}"#), objects];
+    for attributes in &attributes {
+        let error = serde_json::from_str::<serde_json::Value>(attributes)
+            .expect_err("the object must be nested past the limit of a `Value`");
+        assert!(
+            error.to_string().contains("recursion limit exceeded"),
+            "{error}"
+        );
+        assert!(serde_json::from_str::<PayloadAttributesV3>(attributes).is_err());
+        assert!(serde_json::from_str::<PayloadAttributesV4>(attributes).is_err());
+    }
+    attributes
+}
+
+/// [`fcu_request_with_attributes`] with the attributes as JSON text, for the ones a `Value`
+/// cannot hold.
+fn fcu_request_with_raw_attributes(
+    method: &str,
+    head: H256,
+    payload_attributes: &str,
+) -> RpcRequest {
+    let zero = H256::zero();
+    let body = format!(
+        r#"{{
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "{method}",
+            "params": [
+                {{
+                    "headBlockHash": "{head:#x}",
+                    "safeBlockHash": "{zero:#x}",
+                    "finalizedBlockHash": "{zero:#x}"
+                }},
+                {payload_attributes}
+            ]
+        }}"#
+    );
+    serde_json::from_str(&body).expect("valid FCU request")
+}
+
+// An object is the parameter's type however deep it is nested, so one that does not decode
+// is `-38003: Invalid payload attributes` once the forkchoice state is applied, not
+// `-32602: Invalid params` before it (execution-apis paris.md, engine_forkchoiceUpdatedV1,
+// point 8).
+#[tokio::test]
+async fn fcu_with_deeply_nested_payload_attributes_applies_the_head_then_answers_invalid_payload_attributes()
+ {
+    for version in 1..=4 {
+        for attributes in deeply_nested_payload_attributes() {
+            let (store, block_1) = store_with_unapplied_block_1().await;
+            let context = default_context_with_storage(store.clone()).await;
+            let request = fcu_request_with_raw_attributes(
+                &format!("engine_forkchoiceUpdatedV{version}"),
+                block_1.hash(),
+                &attributes,
+            );
+
+            let err = call_forkchoice_updated(version, &request, context.clone())
+                .await
+                .expect_err("payload attributes that do not decode must be rejected");
+
+            assert!(
+                matches!(err, RpcErr::InvalidPayloadAttributes(_)),
+                "V{version}: {err:?}"
+            );
+            assert_eq!(RpcErrorMetadata::from(err).code, -38003, "V{version}");
+            assert_eq!(
+                store.get_latest_block_header().hash(),
+                block_1.hash(),
+                "V{version}: the forkchoice state must be applied before the attributes are checked"
+            );
+        }
+    }
+}
+
+// Nor does the depth of the attributes turn the answer for an unknown head from SYNCING into
+// an error, since they are not checked at all unless the head is VALID.
+#[tokio::test]
+async fn fcu_with_deeply_nested_payload_attributes_on_an_unknown_head_answers_syncing() {
+    let context = default_context_with_storage(amsterdam_test_store().await).await;
+
+    for version in 1..=4 {
+        for attributes in deeply_nested_payload_attributes() {
+            let request = fcu_request_with_raw_attributes(
+                &format!("engine_forkchoiceUpdatedV{version}"),
+                H256::random(),
+                &attributes,
+            );
+
+            let response = call_forkchoice_updated(version, &request, context.clone())
+                .await
+                .expect("an unknown head answers SYNCING");
+
+            assert_eq!(
+                response["payloadStatus"]["status"], "SYNCING",
+                "V{version}: {response}"
+            );
+            assert!(response["payloadId"].is_null(), "V{version}: {response}");
+        }
+    }
+}
+
+// `forkchoiceState` is an object (execution-apis openrpc schema), so any other JSON type is
+// `-32602: Invalid params` for every version, and nothing the request carries is applied.
+#[tokio::test]
+async fn fcu_with_a_forkchoice_state_that_is_not_an_object_is_invalid_params() {
+    let (store, block_1) = store_with_unapplied_block_1().await;
+    let context = default_context_with_storage(store.clone()).await;
+    context
+        .blockchain
+        .mempool
+        .set_custody_columns(0b1010)
+        .unwrap();
+    // Serde reads a struct from a JSON array by position, so this array decodes as a valid
+    // state when the parameter's type is not checked first.
+    let positional_state = serde_json::json!([block_1.hash(), H256::zero(), H256::zero()]);
+    assert!(
+        serde_json::from_value::<ForkChoiceState>(positional_state.clone()).is_ok(),
+        "the array must be shaped as the state"
+    );
+
+    for version in 1..=4 {
+        for state in [
+            positional_state.clone(),
+            serde_json::json!([]),
+            serde_json::json!(null),
+            serde_json::json!("foo"),
+            serde_json::json!(42),
+        ] {
+            let mut params = vec![state.clone(), serde_json::json!(null)];
+            if version == 4 {
+                params.push(serde_json::json!("0xff000000000000000000000000000000"));
+            }
+            let request = serde_json::from_value(serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": format!("engine_forkchoiceUpdatedV{version}"),
+                "params": params,
+            }))
+            .expect("valid request");
+
+            let err = call_forkchoice_updated(version, &request, context.clone())
+                .await
+                .expect_err("a forkchoice state that is not an object must be rejected");
+
+            assert!(
+                matches!(err, RpcErr::BadParams(_)),
+                "V{version} {state}: {err:?}"
+            );
+            assert_eq!(
+                RpcErrorMetadata::from(err).code,
+                -32602,
+                "V{version} {state}"
+            );
+            assert_eq!(
+                store.get_latest_block_number().unwrap(),
+                0,
+                "V{version} {state}: the head must not be applied"
+            );
+            assert_eq!(
+                context.blockchain.mempool.get_custody_columns().unwrap(),
+                0b1010,
+                "V{version} {state}: the custody columns must not be applied"
+            );
+        }
+    }
+}
+
+/// Values that are not a `QUANTITY` (execution-apis common.md, encoding) but that a lenient
+/// reader takes for one, or for a number.
+fn not_quantities() -> [serde_json::Value; 10] {
+    [
+        serde_json::json!("65"),
+        serde_json::json!("0X65"),
+        serde_json::json!("0x"),
+        serde_json::json!(""),
+        serde_json::json!("0x00"),
+        serde_json::json!("0x065"),
+        serde_json::json!("0x0x65"),
+        serde_json::json!("0x+65"),
+        serde_json::json!("0x10000000000000000"),
+        serde_json::json!(101),
+    ]
+}
+
+/// Attributes that `engine_forkchoiceUpdatedV{version}` takes, for a payload on `parent`.
+fn payload_attributes(version: u8, parent: &BlockHeader) -> serde_json::Value {
+    let mut attributes = serde_json::json!({
+        "timestamp": format!("{:#x}", parent.timestamp + 12),
+        "prevRandao": H256::zero(),
+        "suggestedFeeRecipient": H160::zero(),
+        "withdrawals": [],
+    });
+    if version >= 3 {
+        attributes["parentBeaconBlockRoot"] = serde_json::json!(H256::zero());
+    }
+    if version >= 4 {
+        attributes["slotNumber"] = serde_json::json!("0x1");
+        attributes["targetGasLimit"] = serde_json::json!("0x2faf080");
+    }
+    attributes
+}
+
+// The numbers of the payload attributes are quantities. One that is not makes the
+// attributes invalid, which is `-38003: Invalid payload attributes` once the forkchoice
+// state is applied (execution-apis paris.md, engine_forkchoiceUpdatedV1, point 8), like any
+// other field that does not decode.
+#[tokio::test]
+async fn fcu_with_an_attribute_that_is_not_a_quantity_applies_the_head_then_answers_invalid_payload_attributes()
+ {
+    for version in 1..=4 {
+        let fields: &[&str] = if version == 4 {
+            &["timestamp", "slotNumber", "targetGasLimit"]
+        } else {
+            &["timestamp"]
+        };
+        for field in fields {
+            for value in not_quantities() {
+                let (store, block_1) = store_with_unapplied_block_1().await;
+                let context = default_context_with_storage(store.clone()).await;
+                let mut attributes = payload_attributes(version, &block_1.header);
+                attributes[*field] = value.clone();
+                let request = fcu_request_with_attributes(
+                    &format!("engine_forkchoiceUpdatedV{version}"),
+                    block_1.hash(),
+                    attributes,
+                );
+
+                let err = call_forkchoice_updated(version, &request, context.clone())
+                    .await
+                    .expect_err("an attribute that is not a quantity must be rejected");
+
+                // The reason names the decoding: the attributes are not refused for what
+                // they ask for (their fork or their timestamp).
+                assert!(
+                    matches!(&err, RpcErr::InvalidPayloadAttributes(reason)
+                        if reason.starts_with("invalid payload attributes: ")),
+                    "V{version} {field} {value}: {err:?}"
+                );
+                assert_eq!(
+                    RpcErrorMetadata::from(err).code,
+                    -38003,
+                    "V{version} {field} {value}"
+                );
+                assert_eq!(
+                    store.get_latest_block_header().hash(),
+                    block_1.hash(),
+                    "V{version} {field} {value}: the forkchoice state must be applied first"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn payload_attributes_take_every_quantity() {
+    let parent = BlockHeader::default();
+    for (text, value) in [
+        ("0x0", 0),
+        ("0x1", 1),
+        ("0x65", 0x65),
+        ("0x100", 0x100),
+        ("0xffffffffffffffff", u64::MAX),
+    ] {
+        let mut attributes = payload_attributes(4, &parent);
+        for field in ["timestamp", "slotNumber", "targetGasLimit"] {
+            attributes[field] = serde_json::json!(text);
+        }
+        let v3: PayloadAttributesV3 = serde_json::from_value(attributes.clone()).unwrap();
+        let v4: PayloadAttributesV4 = serde_json::from_value(attributes).unwrap();
+        assert_eq!(
+            [
+                v3.timestamp,
+                v4.timestamp,
+                v4.slot_number,
+                v4.target_gas_limit
+            ],
+            [value; 4],
+            "{text}"
+        );
+        // What is written is read back.
+        let written = serde_json::to_value(&v4).unwrap();
+        assert_eq!(written["timestamp"], text);
+    }
 }
 
 // ── eth/72 (EIP-8070) custodyColumns: parse_v4 / parse_custody_columns /
@@ -660,6 +1208,32 @@ fn parse_custody_columns_16_byte_roundtrip() {
 fn parse_custody_columns_wrong_length() {
     let err = parse_custody_columns(&json!("0xdeadbeef")).unwrap_err();
     assert_eq!(RpcErrorMetadata::from(err).code, -32602);
+}
+
+// `custodyColumns` is `DATA` of 16 bytes: a `0x` prefix, then exactly 32 hex digits.
+#[test]
+fn parse_custody_columns_takes_only_16_bytes_of_prefixed_data() {
+    let digits = "0f".repeat(16);
+    assert_eq!(
+        parse_custody_columns(&json!(format!("0x{digits}"))).unwrap(),
+        Some(u128::from_le_bytes([0x0f; 16]))
+    );
+    for value in [
+        json!(digits),
+        json!(format!("0X{digits}")),
+        json!(format!("0x0x{digits}")),
+        json!(format!("0x{}", &digits[1..])),
+        json!(format!("0x{}", &digits[2..])),
+        json!(format!("0x{digits}0f")),
+        json!(format!("0x{}zz", &digits[2..])),
+        json!("0x"),
+        json!(""),
+        json!(1),
+        json!([digits]),
+    ] {
+        let err = parse_custody_columns(&value).unwrap_err();
+        assert_eq!(RpcErrorMetadata::from(err).code, -32602, "{value}");
+    }
 }
 
 async fn fresh_context() -> TestContext {

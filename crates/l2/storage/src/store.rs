@@ -52,22 +52,33 @@ impl Store {
     }
 
     pub async fn init(&self) -> Result<(), RollupStoreError> {
-        // Stores batch 0 with block 0
-        self.seal_batch(Batch {
-            number: 0,
-            first_block: 0,
-            last_block: 0,
-            state_root: H256::zero(),
-            l1_in_messages_rolling_hash: H256::zero(),
-            l2_in_message_rolling_hashes: Vec::new(),
-            l1_out_message_hashes: Vec::new(),
-            non_privileged_transactions: 0,
-            balance_diffs: Vec::new(),
-            blobs_bundle: BlobsBundle::empty(),
-            commit_tx: None,
-            verify_tx: None,
-        })
-        .await?;
+        // Stores batch 0 with block 0, only in a new store: it would replace the ones after it.
+        self.engine
+            .seal_genesis_batch(Batch {
+                number: 0,
+                first_block: 0,
+                last_block: 0,
+                last_block_hash: None,
+                state_root: H256::zero(),
+                l1_in_messages_rolling_hash: H256::zero(),
+                l2_in_message_rolling_hashes: Vec::new(),
+                l1_out_message_hashes: Vec::new(),
+                non_privileged_transactions: 0,
+                balance_diffs: Vec::new(),
+                blobs_bundle: BlobsBundle::empty(),
+                commit_tx: None,
+                verify_tx: None,
+            })
+            .await?;
+        // An error here is better than one each time that something reads the batch.
+        if let Some((genesis, _, _)) = self.get_batch_with_signature(0, Fork::Osaka).await?
+            && (genesis.first_block, genesis.last_block) != (0, 0)
+        {
+            return Err(RollupStoreError::InvalidGenesisBatch(
+                genesis.first_block,
+                genesis.last_block,
+            ));
+        }
         // Sets the latest verified batch proof to 0
         if self.get_latest_verified_batch_proof().await.is_err() {
             self.set_latest_verified_batch_proof(0, 0).await?;
@@ -135,6 +146,15 @@ impl Store {
         self.engine
             .get_state_root_by_batch_number(batch_number)
             .await
+    }
+
+    /// Returns the hash of the last block of a batch, as it was when the batch was sealed.
+    /// `None` if the batch isn't sealed, or was sealed without it.
+    pub async fn get_last_block_hash_by_batch(
+        &self,
+        batch_number: u64,
+    ) -> Result<Option<H256>, RollupStoreError> {
+        self.engine.get_last_block_hash_by_batch(batch_number).await
     }
 
     pub async fn get_blobs_by_batch(
@@ -210,6 +230,8 @@ impl Store {
                     .to_owned(),
             ))?;
 
+        let last_block_hash = self.get_last_block_hash_by_batch(batch_number).await?;
+
         let blobs_bundle = BlobsBundle::create_from_blobs(
             // Currently validium mode doesn't generate blobs, so no one will be stored
             // TODO: If/When that behaviour change, this should throw error on None
@@ -264,6 +286,7 @@ impl Store {
             number: batch_number,
             first_block,
             last_block,
+            last_block_hash,
             state_root,
             blobs_bundle,
             l1_out_message_hashes,
@@ -276,6 +299,49 @@ impl Store {
         }))
     }
 
+    /// Returns a batch, its generation and the sequencer's signature of it, if it is stored. They are
+    /// read at once, so they are of this batch even if another one is replacing it.
+    ///
+    /// See [`Self::get_seal_generation`]. [`Self::store_signature_by_batch`] needs it.
+    pub async fn get_batch_with_signature(
+        &self,
+        batch_number: u64,
+        fork: Fork,
+    ) -> Result<Option<(Batch, u64, Option<ethereum_types::Signature>)>, RollupStoreError> {
+        let snapshot = Self {
+            engine: self.engine.snapshot_of_batch(batch_number).await?,
+        };
+        let Some(batch) = snapshot.get_batch(batch_number, fork).await? else {
+            return Ok(None);
+        };
+        let Some(seal_generation) = snapshot.get_seal_generation(batch_number).await? else {
+            return Ok(None);
+        };
+        let signature = snapshot.get_signature_by_batch(batch_number).await?;
+        Ok(Some((batch, seal_generation, signature)))
+    }
+
+    /// Returns the generation of the batch that is sealed with this number, or `None` if there isn't
+    /// any.
+    ///
+    /// Signing and proving a batch take time, and another one can be sealed in place of it
+    /// meanwhile. Each batch sealed with a number has a higher generation than the ones before, even
+    /// if both only differ in something as small as an L1 message, so what was made for one is never
+    /// stored for another. The first one is random, for the batches of a store that was lost not to be
+    /// taken for the ones of the next. It is 0 if the batch was sealed by a version that didn't store
+    /// it.
+    pub async fn get_seal_generation(
+        &self,
+        batch_number: u64,
+    ) -> Result<Option<u64>, RollupStoreError> {
+        self.engine.get_seal_generation(batch_number).await
+    }
+
+    /// Seals a batch, in place of the one with its number if there is one.
+    ///
+    /// Everything stored for the replaced one is removed in the same atomic operation: its proofs,
+    /// prover inputs, L1 transactions and signature aren't of the new one. The batches after it
+    /// start where it ended, so they are removed too.
     pub async fn seal_batch(&self, batch: Batch) -> Result<(), RollupStoreError> {
         self.engine.seal_batch(batch).await
     }
@@ -290,6 +356,22 @@ impl Store {
         self.engine
             .seal_batch_with_prover_input(batch, prover_version, prover_input)
             .await
+    }
+
+    /// Seals a batch received from a peer, as [`Self::seal_batch`] does, along with the sequencer's
+    /// signature of it, in one atomic operation: peers don't get a sealed batch again, so a
+    /// signature lost in between could not be recovered.
+    ///
+    /// Returns `false`, leaving every batch, signature and prover input as they are, if the batch
+    /// has no blocks, or it and its first block don't come right after the last sealed batch. The
+    /// check is part of the operation, so it holds even if another batch is being sealed at the
+    /// same time, by this node or from L1.
+    pub async fn seal_next_batch(
+        &self,
+        batch: Batch,
+        signature: ethereum_types::Signature,
+    ) -> Result<bool, RollupStoreError> {
+        self.engine.seal_next_batch(batch, signature).await
     }
 
     pub async fn update_operations_count(
@@ -335,17 +417,21 @@ impl Store {
         self.engine.get_signature_by_block(block_hash).await
     }
 
-    /// Stores the sequencer signature for a given batch number.
+    /// Stores the sequencer signature of a batch.
     /// When the lead sequencer sends a batch by P2P, it
     /// should also sign it, this will map a batch number
     /// to the batch's signature.
+    ///
+    /// Returns `false`, without storing it, if the batch that is sealed with this number has another
+    /// generation: it replaced the one that was signed since it was read.
     pub async fn store_signature_by_batch(
         &self,
         batch_number: u64,
+        seal_generation: u64,
         signature: ethereum_types::Signature,
-    ) -> Result<(), RollupStoreError> {
+    ) -> Result<bool, RollupStoreError> {
         self.engine
-            .store_signature_by_batch(batch_number, signature)
+            .store_signature_by_batch(batch_number, seal_generation, signature)
             .await
     }
 
@@ -409,14 +495,20 @@ impl Store {
             .await
     }
 
+    /// Stores a proof of a batch.
+    ///
+    /// Returns `false`, without storing it, if the batch that is sealed with this number has another
+    /// generation: it replaced the one that was proven, and with this proof there nobody would prove
+    /// the new one.
     pub async fn store_proof_by_batch_and_type(
         &self,
         batch_number: u64,
+        seal_generation: u64,
         proof_type: ProverType,
         proof: ProverOutput,
-    ) -> Result<(), RollupStoreError> {
+    ) -> Result<bool, RollupStoreError> {
         self.engine
-            .store_proof_by_batch_and_type(batch_number, proof_type, proof)
+            .store_proof_by_batch_and_type(batch_number, seal_generation, proof_type, proof)
             .await
     }
 
@@ -456,6 +548,17 @@ impl Store {
             .await
     }
 
+    /// Whether an input for `batch_number` was stored by `prover_version`, without decoding it.
+    pub async fn contains_prover_input_by_batch_and_version(
+        &self,
+        batch_number: u64,
+        prover_version: &str,
+    ) -> Result<bool, RollupStoreError> {
+        self.engine
+            .contains_prover_input_by_batch_and_version(batch_number, prover_version)
+            .await
+    }
+
     pub async fn get_prover_input_by_batch_and_version(
         &self,
         batch_number: u64,
@@ -466,19 +569,75 @@ impl Store {
             .await
     }
 
+    /// Stores the fee config that a block was produced with.
+    ///
+    /// It is stored before the block is canonical, and the block may never be, so it doesn't change
+    /// the one of any other block with the same number.
     pub async fn store_fee_config_by_block(
         &self,
-        block_number: BlockNumber,
+        block_hash: H256,
         fee_config: FeeConfig,
     ) -> Result<(), RollupStoreError> {
         self.engine
-            .store_fee_config_by_block(block_number, fee_config)
+            .store_fee_config_by_block(block_hash, fee_config)
             .await
     }
+
+    /// Returns the fee config that a block was produced with.
     pub async fn get_fee_config_by_block(
         &self,
-        block_number: BlockNumber,
+        block_hash: H256,
     ) -> Result<Option<FeeConfig>, RollupStoreError> {
-        self.engine.get_fee_config_by_block(block_number).await
+        self.engine.get_fee_config_by_block(block_hash).await
+    }
+
+    /// Stores by hash the fee configs that an older version stored by block number, and returns how
+    /// many there were. Until then, the blocks of that version have none.
+    ///
+    /// They are the ones of the canonical blocks, whose hashes `canonical_hash` returns. This has to
+    /// be done before any of those blocks can be replaced: the new one would get the fee config of the
+    /// other, and it would be sent to peers as its own. The ones without a canonical block are removed
+    /// for the same reason.
+    pub async fn move_fee_configs_by_number(
+        &self,
+        canonical_hash: impl Fn(BlockNumber) -> Result<Option<H256>, RollupStoreError> + Send + Sync,
+    ) -> Result<u64, RollupStoreError> {
+        self.engine
+            .move_fee_configs_by_number(&canonical_hash)
+            .await
+    }
+
+    /// Stores the EXECUTE precompile input that settles a native rollup block, by the hash of
+    /// the block.
+    pub async fn store_execute_input(
+        &self,
+        block_number: BlockNumber,
+        block_hash: H256,
+        input: Vec<u8>,
+    ) -> Result<(), RollupStoreError> {
+        self.engine
+            .store_execute_input(block_number, block_hash, input)
+            .await
+    }
+
+    /// Returns the EXECUTE precompile input of a native rollup block.
+    pub async fn get_execute_input(
+        &self,
+        block_hash: H256,
+    ) -> Result<Option<Vec<u8>>, RollupStoreError> {
+        self.engine.get_execute_input(block_hash).await
+    }
+
+    /// Removes the EXECUTE precompile input of a native rollup block.
+    pub async fn remove_execute_input(&self, block_hash: H256) -> Result<(), RollupStoreError> {
+        self.engine.remove_execute_input(block_hash).await
+    }
+
+    /// Removes the EXECUTE precompile inputs of the blocks up to `block_number`, included.
+    pub async fn prune_execute_inputs(
+        &self,
+        block_number: BlockNumber,
+    ) -> Result<(), RollupStoreError> {
+        self.engine.prune_execute_inputs(block_number).await
     }
 }

@@ -47,14 +47,14 @@ pub(crate) fn parse_custody_columns(value: &RawValue) -> Result<Option<u128>, Rp
     else {
         return Ok(None);
     };
-    let stripped = hex_str.strip_prefix("0x").unwrap_or(&hex_str);
-    let bytes = hex::decode(stripped).map_err(|_| RpcErr::WrongParam("custodyColumns".into()))?;
-    if bytes.len() != 16 {
-        return Err(RpcErr::WrongParam("custodyColumns".into()));
-    }
-    let mut arr = [0u8; 16];
-    arr.copy_from_slice(&bytes);
-    Ok(Some(u128::from_le_bytes(arr)))
+    let mut mask = [0u8; 16];
+    // The width is checked first, so a value of any other length is not decoded.
+    hex_str
+        .strip_prefix("0x")
+        .filter(|digits| digits.len() == 2 * mask.len())
+        .and_then(|digits| hex::decode_to_slice(digits, &mut mask).ok())
+        .ok_or_else(|| RpcErr::WrongParam("custodyColumns".into()))?;
+    Ok(Some(u128::from_le_bytes(mask)))
 }
 
 /// Apply a custody column update received via `engine_forkchoiceUpdatedV4`.
@@ -124,19 +124,26 @@ pub(crate) fn apply_custody_update(context: &RpcApiContext, custody_columns: Opt
 pub struct ForkChoiceUpdatedV1 {
     pub fork_choice_state: ForkChoiceState,
     pub payload_attributes: Option<PayloadAttributesV3>,
+    /// Why the `payloadAttributes` parameter was rejected, when it was an object that did not
+    /// decode. Answered with `-38003: Invalid payload attributes` once the forkchoice state
+    /// has been applied (see [`reject_undecoded_payload_attributes`]).
+    pub payload_attributes_error: Option<String>,
 }
 
 impl RpcHandler for ForkChoiceUpdatedV1 {
     fn parse(params: &Option<Vec<Box<RawValue>>>) -> Result<Self, RpcErr> {
-        let (fork_choice_state, payload_attributes) = parse(params, false)?;
+        let (fork_choice_state, payload_attributes) = parse(params)?;
+        let (payload_attributes, payload_attributes_error) =
+            split_payload_attributes(payload_attributes);
         Ok(ForkChoiceUpdatedV1 {
             fork_choice_state,
             payload_attributes,
+            payload_attributes_error,
         })
     }
 
     async fn handle(&self, context: RpcApiContext) -> Result<Value, RpcErr> {
-        response_value(self.handle_typed(context).await?)
+        response_value(self.handle_typed(&context).await?)
     }
 }
 
@@ -145,7 +152,7 @@ impl TypedRpcHandler for ForkChoiceUpdatedV1 {
 
     async fn handle_typed(
         &self,
-        context: RpcApiContext,
+        context: &RpcApiContext,
     ) -> Result<ForkChoiceResponseSortedKeys, RpcErr> {
         let (new_head, mut response) = handle_forkchoice(
             &self.fork_choice_state,
@@ -154,9 +161,11 @@ impl TypedRpcHandler for ForkChoiceUpdatedV1 {
             self.payload_attributes.is_some(),
         )
         .await?;
+        reject_undecoded_payload_attributes(&new_head, &self.payload_attributes_error)?;
         if let (Some((head_block, fcu_guard, wait_deadline)), Some(attributes)) =
             (new_head, &self.payload_attributes)
         {
+            reject_parent_beacon_block_root(attributes)?;
             let chain_config = context.storage.get_chain_config();
             if chain_config.is_cancun_activated(attributes.timestamp) {
                 return Err(RpcErr::UnsupportedFork(
@@ -173,7 +182,7 @@ impl TypedRpcHandler for ForkChoiceUpdatedV1 {
                 .min(wait_deadline);
             let payload_id = build_payload(
                 attributes,
-                context,
+                context.clone(),
                 &self.fork_choice_state,
                 1,
                 fcu_guard,
@@ -190,19 +199,26 @@ impl TypedRpcHandler for ForkChoiceUpdatedV1 {
 pub struct ForkChoiceUpdatedV2 {
     pub fork_choice_state: ForkChoiceState,
     pub payload_attributes: Option<PayloadAttributesV3>,
+    /// Why the `payloadAttributes` parameter was rejected, when it was an object that did not
+    /// decode. Answered with `-38003: Invalid payload attributes` once the forkchoice state
+    /// has been applied (see [`reject_undecoded_payload_attributes`]).
+    pub payload_attributes_error: Option<String>,
 }
 
 impl RpcHandler for ForkChoiceUpdatedV2 {
     fn parse(params: &Option<Vec<Box<RawValue>>>) -> Result<Self, RpcErr> {
-        let (fork_choice_state, payload_attributes) = parse(params, false)?;
+        let (fork_choice_state, payload_attributes) = parse(params)?;
+        let (payload_attributes, payload_attributes_error) =
+            split_payload_attributes(payload_attributes);
         Ok(ForkChoiceUpdatedV2 {
             fork_choice_state,
             payload_attributes,
+            payload_attributes_error,
         })
     }
 
     async fn handle(&self, context: RpcApiContext) -> Result<Value, RpcErr> {
-        response_value(self.handle_typed(context).await?)
+        response_value(self.handle_typed(&context).await?)
     }
 }
 
@@ -211,7 +227,7 @@ impl TypedRpcHandler for ForkChoiceUpdatedV2 {
 
     async fn handle_typed(
         &self,
-        context: RpcApiContext,
+        context: &RpcApiContext,
     ) -> Result<ForkChoiceResponseSortedKeys, RpcErr> {
         let (new_head, mut response) = handle_forkchoice(
             &self.fork_choice_state,
@@ -220,9 +236,11 @@ impl TypedRpcHandler for ForkChoiceUpdatedV2 {
             self.payload_attributes.is_some(),
         )
         .await?;
+        reject_undecoded_payload_attributes(&new_head, &self.payload_attributes_error)?;
         if let (Some((head_block, fcu_guard, wait_deadline)), Some(attributes)) =
             (new_head, &self.payload_attributes)
         {
+            reject_parent_beacon_block_root(attributes)?;
             let chain_config = context.storage.get_chain_config();
             if chain_config.is_cancun_activated(attributes.timestamp) {
                 return Err(RpcErr::UnsupportedFork(
@@ -238,7 +256,7 @@ impl TypedRpcHandler for ForkChoiceUpdatedV2 {
                 .min(wait_deadline);
             let payload_id = build_payload(
                 attributes,
-                context,
+                context.clone(),
                 &self.fork_choice_state,
                 2,
                 fcu_guard,
@@ -255,6 +273,10 @@ impl TypedRpcHandler for ForkChoiceUpdatedV2 {
 pub struct ForkChoiceUpdatedV3 {
     pub fork_choice_state: ForkChoiceState,
     pub payload_attributes: Option<PayloadAttributesV3>,
+    /// Why the `payloadAttributes` parameter was rejected, when it was an object that did not
+    /// decode. Answered with `-38003: Invalid payload attributes` once the forkchoice state
+    /// has been applied (see [`reject_undecoded_payload_attributes`]).
+    pub payload_attributes_error: Option<String>,
 }
 
 impl From<ForkChoiceUpdatedV3> for RpcRequest {
@@ -271,15 +293,18 @@ impl From<ForkChoiceUpdatedV3> for RpcRequest {
 
 impl RpcHandler for ForkChoiceUpdatedV3 {
     fn parse(params: &Option<Vec<Box<RawValue>>>) -> Result<Self, RpcErr> {
-        let (fork_choice_state, payload_attributes) = parse(params, true)?;
+        let (fork_choice_state, payload_attributes) = parse(params)?;
+        let (payload_attributes, payload_attributes_error) =
+            split_payload_attributes(payload_attributes);
         Ok(ForkChoiceUpdatedV3 {
             fork_choice_state,
             payload_attributes,
+            payload_attributes_error,
         })
     }
 
     async fn handle(&self, context: RpcApiContext) -> Result<Value, RpcErr> {
-        response_value(self.handle_typed(context).await?)
+        response_value(self.handle_typed(&context).await?)
     }
 }
 
@@ -288,7 +313,7 @@ impl TypedRpcHandler for ForkChoiceUpdatedV3 {
 
     async fn handle_typed(
         &self,
-        context: RpcApiContext,
+        context: &RpcApiContext,
     ) -> Result<ForkChoiceResponseSortedKeys, RpcErr> {
         let (new_head, mut response) = handle_forkchoice(
             &self.fork_choice_state,
@@ -297,16 +322,17 @@ impl TypedRpcHandler for ForkChoiceUpdatedV3 {
             self.payload_attributes.is_some(),
         )
         .await?;
+        reject_undecoded_payload_attributes(&new_head, &self.payload_attributes_error)?;
         if let (Some((head_block, fcu_guard, wait_deadline)), Some(attributes)) =
             (new_head, &self.payload_attributes)
         {
-            validate_attributes_v3(attributes, &head_block, &context)?;
+            validate_attributes_v3(attributes, &head_block, context)?;
             let baseline_deadline = (Instant::now()
                 + ethrex_blockchain::payload::INITIAL_BASELINE_BUILD_TIMEOUT)
                 .min(wait_deadline);
             let payload_id = build_payload(
                 attributes,
-                context,
+                context.clone(),
                 &self.fork_choice_state,
                 3,
                 fcu_guard,
@@ -323,6 +349,10 @@ impl TypedRpcHandler for ForkChoiceUpdatedV3 {
 pub struct ForkChoiceUpdatedV4 {
     pub fork_choice_state: ForkChoiceState,
     pub payload_attributes: Option<PayloadAttributesV4>,
+    /// Why the `payloadAttributes` parameter was rejected, when it was an object that did not
+    /// decode. Answered with `-38003: Invalid payload attributes` once the forkchoice state
+    /// has been applied (see [`reject_undecoded_payload_attributes`]).
+    pub payload_attributes_error: Option<String>,
     /// Optional custody column bitmask from the 3rd Engine API parameter.
     /// `None` means the param was absent or null; `Some(mask)` triggers a
     /// custody column update in the mempool.
@@ -350,15 +380,18 @@ impl From<ForkChoiceUpdatedV4> for RpcRequest {
 impl RpcHandler for ForkChoiceUpdatedV4 {
     fn parse(params: &Option<Vec<Box<RawValue>>>) -> Result<Self, RpcErr> {
         let (fork_choice_state, payload_attributes, custody_columns) = parse_v4(params)?;
+        let (payload_attributes, payload_attributes_error) =
+            split_payload_attributes(payload_attributes);
         Ok(ForkChoiceUpdatedV4 {
             fork_choice_state,
             payload_attributes,
+            payload_attributes_error,
             custody_columns,
         })
     }
 
     async fn handle(&self, context: RpcApiContext) -> Result<Value, RpcErr> {
-        response_value(self.handle_typed(context).await?)
+        response_value(self.handle_typed(&context).await?)
     }
 }
 
@@ -367,12 +400,12 @@ impl TypedRpcHandler for ForkChoiceUpdatedV4 {
 
     async fn handle_typed(
         &self,
-        context: RpcApiContext,
+        context: &RpcApiContext,
     ) -> Result<ForkChoiceResponseSortedKeys, RpcErr> {
         // The custody set update runs independently of the fork choice update
         // (execution-apis amsterdam.md, engine_forkchoiceUpdatedV4 §3.4), so it is
         // applied before any early return from the forkchoice flow.
-        apply_custody_update(&context, self.custody_columns);
+        apply_custody_update(context, self.custody_columns);
         let (new_head, mut response) = handle_forkchoice(
             &self.fork_choice_state,
             context.clone(),
@@ -380,16 +413,17 @@ impl TypedRpcHandler for ForkChoiceUpdatedV4 {
             self.payload_attributes.is_some(),
         )
         .await?;
+        reject_undecoded_payload_attributes(&new_head, &self.payload_attributes_error)?;
         if let (Some((head_block, fcu_guard, wait_deadline)), Some(attributes)) =
             (new_head, &self.payload_attributes)
         {
-            validate_attributes_v4(attributes, &head_block, &context)?;
+            validate_attributes_v4(attributes, &head_block, context)?;
             let baseline_deadline = (Instant::now()
                 + ethrex_blockchain::payload::INITIAL_BASELINE_BUILD_TIMEOUT)
                 .min(wait_deadline);
             let payload_id = build_payload_v4(
                 attributes,
-                context,
+                context.clone(),
                 &self.fork_choice_state,
                 fcu_guard,
                 baseline_deadline,
@@ -406,10 +440,18 @@ fn response_value(response: ForkChoiceResponseSortedKeys) -> Result<Value, RpcEr
     serde_json::to_value(response.0).map_err(|error| RpcErr::Internal(error.to_string()))
 }
 
+/// The `payloadAttributes` parameter as read by [`parse_payload_attributes`].
+pub type ParsedPayloadAttributes<T> = Result<Option<T>, String>;
+
 fn parse(
     params: &Option<Vec<Box<RawValue>>>,
-    is_v3: bool,
-) -> Result<(ForkChoiceState, Option<PayloadAttributesV3>), RpcErr> {
+) -> Result<
+    (
+        ForkChoiceState,
+        ParsedPayloadAttributes<PayloadAttributesV3>,
+    ),
+    RpcErr,
+> {
     let params = params
         .as_ref()
         .ok_or(RpcErr::BadParams("No params provided".to_owned()))?;
@@ -418,29 +460,94 @@ fn parse(
         return Err(RpcErr::BadParams("Expected 2 or 1 params".to_owned()));
     }
 
-    let forkchoice_state: ForkChoiceState = serde_json::from_str(params[0].get())?;
-    let mut payload_attributes: Option<PayloadAttributesV3> = None;
-    if params.len() == 2 {
-        // if there is an error when parsing (or the parameter is missing), set to None
-        payload_attributes =
-            match serde_json::from_str::<Option<PayloadAttributesV3>>(params[1].get()) {
-                Ok(attributes) => attributes,
-                Err(error) => {
-                    warn!("Could not parse payload attributes {}", error);
-                    None
-                }
-            };
-    }
+    let forkchoice_state = parse_forkchoice_state(&params[0])?;
+    let payload_attributes = parse_payload_attributes(params.get(1).map(Box::as_ref))?;
+    Ok((forkchoice_state, payload_attributes))
+}
 
-    if payload_attributes
-        .as_ref()
-        .is_some_and(|attr| !is_v3 && attr.parent_beacon_block_root.is_some())
-    {
+/// Reads the `forkchoiceState` parameter, which is an object (execution-apis openrpc
+/// schema). Any other JSON type is `-32602: Invalid params`.
+fn parse_forkchoice_state(param: &RawValue) -> Result<ForkChoiceState, RpcErr> {
+    // An array has to be told apart here: a struct decodes from one by position.
+    if !param.get().trim_ascii_start().starts_with('{') {
+        return Err(RpcErr::BadParams(
+            "forkchoiceState must be an object".to_owned(),
+        ));
+    }
+    Ok(serde_json::from_str(param.get())?)
+}
+
+/// Reads the optional `payloadAttributes` parameter, which is an object or null
+/// (execution-apis openrpc schema): `Ok(None)` when it is absent or null, and the reason it
+/// was rejected when it is an object that does not decode. Any other JSON type does not
+/// match the parameter at all, so it is `-32602: Invalid params` (common.md, errors) before
+/// the forkchoice state is looked at.
+///
+/// The reason is not an error of the request: payload attributes are processed only after
+/// the forkchoice state is applied, and only if its head is VALID (execution-apis
+/// paris.md, engine_forkchoiceUpdatedV1, point 8), where a structure mismatch is
+/// `-38003: Invalid payload attributes` (cancun.md and amsterdam.md, the first
+/// `payloadAttributes` check). See [`reject_undecoded_payload_attributes`].
+fn parse_payload_attributes<T: serde::de::DeserializeOwned>(
+    param: Option<&RawValue>,
+) -> Result<ParsedPayloadAttributes<T>, RpcErr> {
+    let Some(param) = param else {
+        return Ok(Ok(None));
+    };
+    // The text is known to be valid JSON, so its first byte tells its type. Building a
+    // `Value` to find out would fail on an object nested past `serde_json`'s recursion limit,
+    // and reject it before the forkchoice state is applied.
+    let json = param.get().trim_ascii();
+    if json == "null" {
+        return Ok(Ok(None));
+    }
+    // Not an array either: a struct decodes from one by position.
+    if !json.starts_with('{') {
+        return Err(RpcErr::BadParams(
+            "payloadAttributes must be an object or null".to_owned(),
+        ));
+    }
+    Ok(serde_json::from_str::<T>(json)
+        .map(Some)
+        .map_err(|error| format!("invalid payload attributes: {error}")))
+}
+
+/// Splits [`parse_payload_attributes`]'s result into the attributes and the reason they
+/// were rejected.
+fn split_payload_attributes<T>(
+    attributes: ParsedPayloadAttributes<T>,
+) -> (Option<T>, Option<String>) {
+    match attributes {
+        Ok(attributes) => (attributes, None),
+        Err(error) => (None, Some(error)),
+    }
+}
+
+/// Answers a `payloadAttributes` parameter that did not decode with `-38003: Invalid
+/// payload attributes`, once the forkchoice update has applied a VALID head (`new_head`).
+/// The forkchoice state is not rolled back (execution-apis paris.md,
+/// engine_forkchoiceUpdatedV1, point 8). An update that answered anything else, such as
+/// SYNCING, is left as it is.
+fn reject_undecoded_payload_attributes(
+    new_head: &Option<NewHead>,
+    payload_attributes_error: &Option<String>,
+) -> Result<(), RpcErr> {
+    match (new_head, payload_attributes_error) {
+        (Some(_), Some(error)) => Err(RpcErr::InvalidPayloadAttributes(error.clone())),
+        _ => Ok(()),
+    }
+}
+
+/// `parentBeaconBlockRoot` is not a field of the payload attributes
+/// `engine_forkchoiceUpdatedV1` and `V2` take (execution-apis paris.md and shanghai.md),
+/// so attributes carrying it are `-38003: Invalid payload attributes`.
+fn reject_parent_beacon_block_root(attributes: &PayloadAttributesV3) -> Result<(), RpcErr> {
+    if attributes.parent_beacon_block_root.is_some() {
         return Err(RpcErr::InvalidPayloadAttributes(
             "Attribute parent_beacon_block_root is non-null".to_string(),
         ));
     }
-    Ok((forkchoice_state, payload_attributes))
+    Ok(())
 }
 
 /// How long a forkchoice update may wait before it applies: first for the updates that
@@ -621,6 +728,7 @@ enum InvalidAncestorsCheck {
 /// records the head as invalid too. For any other head, hands back the header it read.
 async fn check_invalid_ancestors(
     storage: &Store,
+    block_worker_channel: Option<&crate::rpc::BlockWorkerChannel>,
     head_hash: H256,
 ) -> Result<InvalidAncestorsCheck, RpcErr> {
     let head_block = storage.get_block_header_by_hash(head_hash)?;
@@ -644,10 +752,32 @@ async fn check_invalid_ancestors(
     if let Some(head_block) = &head_block
         && let Some(latest_valid_hash) = parent_invalid
     {
-        // Invalidate the child too
-        storage
-            .set_latest_valid_ancestor(head_block.hash(), latest_valid_hash)
-            .await?;
+        // Invalidate the child too, gated by the Auth-RPC shutdown tracker in a
+        // cancellation-independent task so an HTTP disconnect cannot detach an untracked DB write
+        // past `AuthRpcClassifierGate::close_and_drain()`.
+        match block_worker_channel {
+            Some(channel) => {
+                if let Some(write_token) = channel.try_reserve_executor_job() {
+                    let child_hash = head_block.hash();
+                    let write_storage = storage.clone();
+                    tokio::spawn(async move {
+                        let _write_token = write_token;
+                        write_storage
+                            .set_latest_valid_ancestor(child_hash, latest_valid_hash)
+                            .await
+                    })
+                    .await
+                    .map_err(|e| {
+                        RpcErr::Internal(format!("invalid ancestor record task failed: {e}"))
+                    })??;
+                }
+            }
+            None => {
+                storage
+                    .set_latest_valid_ancestor(head_block.hash(), latest_valid_hash)
+                    .await?;
+            }
+        }
         return Ok(InvalidAncestorsCheck::Invalid(invalid_ancestor_response(
             storage,
             latest_valid_hash,
@@ -704,8 +834,12 @@ pub(crate) async fn handle_forkchoice_with_wait_timeout(
     // to be invalid, as in the normal flow, and `SYNCING` otherwise. No sync is started, as
     // it would compete with the reorg, which is rewriting the state.
     if context.blockchain.is_reorg_in_progress() {
-        if let InvalidAncestorsCheck::Invalid(invalid) =
-            check_invalid_ancestors(&context.storage, fork_choice_state.head_block_hash).await?
+        if let InvalidAncestorsCheck::Invalid(invalid) = check_invalid_ancestors(
+            &context.storage,
+            Some(&context.block_worker_channel),
+            fork_choice_state.head_block_hash,
+        )
+        .await?
         {
             return Ok((None, invalid));
         }
@@ -729,8 +863,12 @@ pub(crate) async fn handle_forkchoice_with_wait_timeout(
             ?wait_timeout,
             "Timed out waiting for earlier forkchoice updates",
         );
-        if let InvalidAncestorsCheck::Invalid(invalid) =
-            check_invalid_ancestors(&context.storage, fork_choice_state.head_block_hash).await?
+        if let InvalidAncestorsCheck::Invalid(invalid) = check_invalid_ancestors(
+            &context.storage,
+            Some(&context.block_worker_channel),
+            fork_choice_state.head_block_hash,
+        )
+        .await?
         {
             return Ok((None, invalid));
         }
@@ -751,11 +889,16 @@ pub(crate) async fn handle_forkchoice_with_wait_timeout(
         .await;
     }
 
-    let head_block =
-        match check_invalid_ancestors(&context.storage, fork_choice_state.head_block_hash).await? {
-            InvalidAncestorsCheck::Clear(head_block) => head_block,
-            InvalidAncestorsCheck::Invalid(invalid) => return Ok((None, invalid)),
-        };
+    let head_block = match check_invalid_ancestors(
+        &context.storage,
+        Some(&context.block_worker_channel),
+        fork_choice_state.head_block_hash,
+    )
+    .await?
+    {
+        InvalidAncestorsCheck::Clear(head_block) => head_block,
+        InvalidAncestorsCheck::Invalid(invalid) => return Ok((None, invalid)),
+    };
 
     // Ignore any FCU during snap-sync.
     // Processing the FCU while snap-syncing can result in reading inconsistent data
@@ -784,99 +927,126 @@ pub(crate) async fn handle_forkchoice_with_wait_timeout(
     // only moves the safe or finalized block, or repeats the last one) does not notify it
     // again. A reorg always changes the head's hash, even at the same height.
     let previous_head_hash = context.storage.get_latest_block_header().hash();
-    let (fcu_result, fcu_guard) =
-        match apply_fork_choice_with_deep_reorg_given_head_arc_with_deadline(
-            context.blockchain.clone(),
-            fcu_guard,
-            fork_choice_state.head_block_hash,
-            head_block,
-            fork_choice_state.safe_block_hash,
-            fork_choice_state.finalized_block_hash,
-            Some(wait_deadline),
-        )
-        .await
-        {
-            Ok(pair) => pair,
-            Err(join_err) => {
-                return Err(RpcErr::Internal(format!(
-                    "Forkchoice update failed internally: {join_err}"
-                )));
-            }
-        };
-    match fcu_result {
-        Ok(head) => {
-            // Fork Choice was succesful, the node is up to date with the current chain.
+    // Track canonical forkchoice commits (including `spawn_blocking` storage commits, deep
+    // reorgs, and essential post-commit head/newHeads/warm-start publication) in the Auth-RPC
+    // shutdown tracker so even if the HTTP handler future is dropped or cancelled mid-FCU,
+    // `close_and_drain()` waits for the mutation to finish and post-commit notifications are
+    // never lost.
+    let Some(fcu_write_token) = context.block_worker_channel.try_reserve_executor_job() else {
+        return Err(RpcErr::Internal(
+            "Auth-RPC server is shutting down; refusing forkchoice update".to_string(),
+        ));
+    };
+    let fcu_blockchain = context.blockchain.clone();
+    let fcu_storage = context.storage.clone();
+    let fcu_syncer = Arc::clone(syncer);
+    let fcu_ws = context.ws.clone();
+    let head_hash = fork_choice_state.head_block_hash;
+    let safe_hash = fork_choice_state.safe_block_hash;
+    let finalized_hash = fork_choice_state.finalized_block_hash;
+    let (fcu_result, fcu_guard, pool_cleanup_res) = match tokio::spawn(async move {
+        let _fcu_write_token = fcu_write_token;
+        let (fcu_result, fcu_guard) =
+            apply_fork_choice_with_deep_reorg_given_head_arc_with_deadline(
+                fcu_blockchain.clone(),
+                fcu_guard,
+                head_hash,
+                head_block,
+                safe_hash,
+                finalized_hash,
+                Some(wait_deadline),
+            )
+            .await?;
+        let mut pool_cleanup_res: Result<(), RpcErr> = Ok(());
+        if let Ok(ref head) = fcu_result {
+            // Fork Choice was successful, the node is up to date with the current chain.
             // Marked before newHeads goes out, so a subscriber that asks eth_syncing as soon
             // as it hears of the first head already finds the node synced.
-            syncer.clear_superseded_sync_target();
-            context.blockchain.set_synced();
+            fcu_syncer.clear_superseded_sync_target();
+            fcu_blockchain.set_synced();
             // Always publish a monotonically versioned canonical-head snapshot to warm-start
             // (including on repeated FCU for the already-canonical head) so any out-of-order
             // sync notification is superseded immediately.
-            let (head_version, canonical_head) = context.storage.canonical_head_snapshot();
-            context
-                .blockchain
-                .notify_canonical_head_advanced(head_version, canonical_head);
+            let (head_version, canonical_head) = fcu_storage.canonical_head_snapshot();
+            fcu_blockchain.notify_canonical_head_advanced(head_version, canonical_head);
             // Notify all eth_subscribe("newHeads") subscribers as soon as a new head is
-            // canonical, before any subsequent `.await` so dropping a cancelled FCU cannot
-            // suppress `newHeads` or background pool maintenance.
+            // canonical, inside this cancellation-independent task so dropping a cancelled
+            // HTTP request cannot suppress `newHeads`, superseded payload cancellation, or
+            // background pool maintenance.
             if head.hash() != previous_head_hash
-                && let Some(ws) = &context.ws
+                && let Some(ws) = &fcu_ws
             {
                 let _ = ws.subscription_manager.new_head(head.clone());
             }
-            // Capture the post-transition generation (invalidating again in case a concurrent
-            // FCU raced) before scheduling background mempool housekeeping for this head.
-            let fcu_generation = context.blockchain.invalidate_fcu_pool_maintenance();
-            // Without a payload to build on this head, reading its block and removing its
-            // transactions from the pool are left to the background housekeeping too, so
-            // the response waits for neither. A failure there is logged, not answered.
+            let fcu_generation = fcu_blockchain.invalidate_fcu_pool_maintenance();
+            // Reconcile active speculative payload-building loops against the committed
+            // canonical snapshot inside the `payloads` registry mutex (covering extensions,
+            // equal-height reorgs, and repeated FCUs after a sync-driven head advance).
+            // Lock order remains `fcu_lock` → `payloads` registry.
+            fcu_blockchain.cancel_superseded_payload_builds().await;
             if !has_payload_attributes {
-                context
-                    .blockchain
-                    .enqueue_fcu_pool_maintenance_by_hash(fcu_generation, head.hash());
-                // Reconcile active speculative payload-building loops against the committed
-                // canonical snapshot inside the `payloads` registry mutex (covering extensions,
-                // equal-height reorgs, and repeated FCUs after a sync-driven head advance).
-                // Lock order remains `fcu_lock` → `payloads` registry.
-                context.blockchain.cancel_superseded_payload_builds().await;
-                return Ok((
-                    Some((head, fcu_guard, wait_deadline)),
-                    ForkChoiceResponse::from(PayloadStatus::valid_with_hash(
-                        fork_choice_state.head_block_hash,
-                    )),
-                ));
+                // Without a payload to build on this head, reading its block and removing its
+                // transactions from the pool are left to the background housekeeping too, so
+                // the response waits for neither. A failure there is logged, not answered.
+                fcu_blockchain.enqueue_fcu_pool_maintenance_by_hash(fcu_generation, head.hash());
+            } else {
+                // Remove included transactions from the mempool after we accept the fork choice
+                // TODO(#797): The remove of transactions from the mempool could be incomplete (i.e. REORGS)
+                match fcu_storage.get_block_by_hash(head.hash()).await {
+                    Ok(Some(block)) => {
+                        // Remove executed transactions from mempool under a single write lock.
+                        if let Err(err) = fcu_blockchain.remove_block_transactions_from_pool(&block)
+                        {
+                            pool_cleanup_res = Err(err.into());
+                        } else {
+                            // Run full-pool stale-nonce pruning and EIP-8141 frame-tx revalidation
+                            // on a single bounded latest-head background worker (generation-guarded
+                            // against reorgs) so FCU responds immediately without awaiting full-pool
+                            // RocksDB batch reads or EVM frame re-simulations.
+                            fcu_blockchain.enqueue_fcu_pool_maintenance(fcu_generation, block);
+                        }
+                    }
+                    Ok(None) => {
+                        warn!(
+                            "Couldn't get block by hash to remove transactions from the mempool. This is expected in a reconstruted network"
+                        )
+                    }
+                    Err(_) => {
+                        pool_cleanup_res = Err(RpcErr::Internal(
+                            "Failed to get block by hash to remove transactions from the mempool"
+                                .to_string(),
+                        ));
+                    }
+                }
             }
-            context.blockchain.cancel_superseded_payload_builds().await;
-            // Remove included transactions from the mempool after we accept the fork choice
-            // TODO(#797): The remove of transactions from the mempool could be incomplete (i.e. REORGS)
-            match context.storage.get_block_by_hash(head.hash()).await {
-                Ok(Some(block)) => {
-                    // Remove executed transactions from mempool under a single write lock.
-                    context
-                        .blockchain
-                        .remove_block_transactions_from_pool(&block)?;
-                    // Run full-pool stale-nonce pruning and EIP-8141 frame-tx revalidation
-                    // on a single bounded latest-head background worker (generation-guarded
-                    // against reorgs) so FCU responds immediately without awaiting full-pool
-                    // RocksDB batch reads or EVM frame re-simulations.
-                    context
-                        .blockchain
-                        .enqueue_fcu_pool_maintenance(fcu_generation, block);
-                }
-                Ok(None) => {
-                    warn!(
-                        "Couldn't get block by hash to remove transactions from the mempool. This is expected in a reconstruted network"
-                    )
-                }
-                Err(_) => {
-                    return Err(RpcErr::Internal(
-                        "Failed to get block by hash to remove transactions from the mempool"
-                            .to_string(),
-                    ));
-                }
-            };
-
+        } else if matches!(fcu_result, Err(InvalidForkChoice::NewHeadAlreadyCanonical)) {
+            // `apply_fork_choice_with_hook` already bumped `fcu_epoch` under `fcu_lock` for
+            // this authoritative VALID ancestor outcome; publish sync-target cleanup, synced
+            // status, and canonical-head snapshot inside the cancellation-independent task too.
+            fcu_syncer.clear_superseded_sync_target();
+            fcu_blockchain.set_synced();
+            let (head_ver, head_hdr) = fcu_storage.canonical_head_snapshot();
+            fcu_blockchain.notify_canonical_head_advanced(head_ver, head_hdr);
+        }
+        Ok::<_, InvalidForkChoice>((fcu_result, fcu_guard, pool_cleanup_res))
+    })
+    .await
+    {
+        Ok(Ok(triple)) => triple,
+        Ok(Err(err)) => {
+            return Err(RpcErr::Internal(format!(
+                "Forkchoice update failed internally: {err}"
+            )));
+        }
+        Err(join_err) => {
+            return Err(RpcErr::Internal(format!(
+                "Forkchoice update task failed internally: {join_err}"
+            )));
+        }
+    };
+    match fcu_result {
+        Ok(head) => {
+            pool_cleanup_res?;
             Ok((
                 Some((head, fcu_guard, wait_deadline)),
                 ForkChoiceResponse::from(PayloadStatus::valid_with_hash(
@@ -891,14 +1061,9 @@ pub(crate) async fn handle_forkchoice_with_wait_timeout(
                     // the latest known finalized block, return VALID + null payloadId
                     // and MUST NOT begin a payload build process. We return `None` for
                     // the head header so the V3/V4 dispatch short-circuits the
-                    // build_payload call. (`fcu_epoch` was already bumped under `fcu_lock`
-                    // inside `apply_fork_choice_with_hook`.)
-                    syncer.clear_superseded_sync_target();
-                    context.blockchain.set_synced();
-                    let (head_ver, head_hdr) = context.storage.canonical_head_snapshot();
-                    context
-                        .blockchain
-                        .notify_canonical_head_advanced(head_ver, head_hdr);
+                    // build_payload call. (`fcu_epoch`, sync-target cleanup, `set_synced`,
+                    // and `notify_canonical_head_advanced` were already published inside the
+                    // cancellation-independent FCU task above.)
                     Ok((
                         None,
                         ForkChoiceResponse::from(PayloadStatus::valid_with_hash(
@@ -928,7 +1093,15 @@ pub(crate) async fn handle_forkchoice_with_wait_timeout(
                     Ok((None, ForkChoiceResponse::from(PayloadStatus::syncing())))
                 }
                 ForkChoiceErrorAction::FetchBodies(hashes) => {
-                    syncer.fetch_block_bodies(hashes, fork_choice_state.head_block_hash);
+                    if let Some(fetch_token) =
+                        context.block_worker_channel.try_reserve_executor_job()
+                    {
+                        syncer.fetch_block_bodies_with_guard(
+                            hashes,
+                            fork_choice_state.head_block_hash,
+                            fetch_token,
+                        );
+                    }
                     Ok((None, ForkChoiceResponse::from(PayloadStatus::syncing())))
                 }
                 ForkChoiceErrorAction::Respond(forkchoice_response) => {
@@ -1212,7 +1385,14 @@ async fn build_payload(
 
 pub(crate) fn parse_v4(
     params: &Option<Vec<Box<RawValue>>>,
-) -> Result<(ForkChoiceState, Option<PayloadAttributesV4>, Option<u128>), RpcErr> {
+) -> Result<
+    (
+        ForkChoiceState,
+        ParsedPayloadAttributes<PayloadAttributesV4>,
+        Option<u128>,
+    ),
+    RpcErr,
+> {
     let params = params
         .as_ref()
         .ok_or(RpcErr::BadParams("No params provided".to_owned()))?;
@@ -1221,18 +1401,13 @@ pub(crate) fn parse_v4(
         return Err(RpcErr::BadParams("Expected 1, 2, or 3 params".to_owned()));
     }
 
-    let forkchoice_state: ForkChoiceState = serde_json::from_str(params[0].get())?;
+    let forkchoice_state = parse_forkchoice_state(&params[0])?;
 
     // execution-apis#796: V4 attributes are validated strictly. A present but
     // malformed object (e.g. missing the required targetGasLimit) is rejected
-    // rather than silently ignored; an absent/null object yields no attributes.
-    let payload_attributes = if params.len() >= 2 {
-        serde_json::from_str::<Option<PayloadAttributesV4>>(params[1].get()).map_err(|error| {
-            RpcErr::InvalidPayloadAttributes(format!("invalid V4 payload attributes: {error}"))
-        })?
-    } else {
-        None
-    };
+    // after the forkchoice update rather than silently ignored; an absent/null
+    // object yields no attributes, and any other JSON type is rejected here.
+    let payload_attributes = parse_payload_attributes(params.get(1).map(Box::as_ref))?;
 
     let custody_columns = if params.len() == 3 {
         parse_custody_columns(&params[2])?
@@ -1248,13 +1423,9 @@ fn validate_attributes_v4(
     head_block: &BlockHeader,
     context: &RpcApiContext,
 ) -> Result<(), RpcErr> {
-    // Similar validation to V3
+    // Same order as V3: the structure (-38003), then the fork (-38005), as
+    // execution-apis amsterdam.md (engine_forkchoiceUpdatedV4, checks 1.1 and 1.2) lists them.
     let chain_config = context.storage.get_chain_config();
-    if !chain_config.is_amsterdam_activated(attributes.timestamp) {
-        return Err(RpcErr::InvalidPayloadAttributes(
-            "V4 payload attributes used for pre-Amsterdam timestamp".to_string(),
-        ));
-    }
     if attributes.withdrawals.is_none() {
         return Err(RpcErr::InvalidPayloadAttributes(
             "V4 payload attributes missing withdrawals".to_string(),
@@ -1263,6 +1434,11 @@ fn validate_attributes_v4(
     if attributes.parent_beacon_block_root.is_none() {
         return Err(RpcErr::InvalidPayloadAttributes(
             "V4 payload attributes missing parent_beacon_block_root".to_string(),
+        ));
+    }
+    if !chain_config.is_amsterdam_activated(attributes.timestamp) {
+        return Err(RpcErr::UnsupportedFork(
+            "forkChoiceV4 used to build pre-Amsterdam payload".to_string(),
         ));
     }
     // execution-apis#796: target_gas_limit is required on V4 and enforced at
@@ -2146,7 +2322,7 @@ mod tests {
         let transaction = Transaction::EIP1559Transaction(EIP1559Transaction {
             chain_id: 1,
             nonce: 0,
-            max_fee_per_gas: 10,
+            max_fee_per_gas: 10u64.into(),
             gas_limit: 21_000,
             to: TxKind::Call(Address::repeat_byte(1)),
             ..Default::default()

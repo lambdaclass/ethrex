@@ -3,14 +3,15 @@ use crate::snap::telemetry::SNAP_TELEMETRY;
 use crate::snap::{
     async_fs,
     constants::{BYTECODE_CHUNK_SIZE, CODE_HASH_WRITE_BUFFER_SIZE},
-    request_bytecodes, request_bytecodes_speculative, request_bytecodes_streaming,
+    request_bytecodes_speculative_streaming, request_bytecodes_streaming,
 };
 use crate::sync::SyncError;
 use crate::sync::flat_staging::VerifiedCodeSet;
 use crate::utils::{dump_to_file, get_code_hashes_snapshot_file};
-use ethrex_common::{H256, types::Code};
+use ethrex_common::H256;
 use ethrex_rlp::{decode::RLPDecode, encode::RLPEncode};
 use ethrex_storage::Store;
+use rustc_hash::FxHashSet;
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -18,7 +19,7 @@ use std::time::Instant;
 use tokio::sync::mpsc;
 use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, error};
+use tracing::error;
 
 /// Bounded channel capacity for speculative background bytecode hints.
 const BG_CODE_CHANNEL_CAPACITY: usize = 64;
@@ -27,13 +28,26 @@ const BG_CODE_CHANNEL_CAPACITY: usize = 64;
 /// Prevents obsolete/abandoned-fork bytecode hashes from stalling sync.
 const SPECULATIVE_BYTECODE_MAX_RETRIES: u8 = 3;
 
-/// Cap the in-memory dedup set inside the background worker so memory remains strictly bounded.
-const BG_SEEN_CAP: usize = 256_000;
+/// Batches of pending code hashes buffered between the spill-file reader and the bytecode
+/// downloader, so reading the spill files never runs far ahead of the network.
+const PENDING_CODE_CHANNEL_CAPACITY: usize = 4;
 
-/// Flush speculative background bytecodes to storage every 4,096 hashes (instead of waiting
-/// for a full 50,000-hash batch) so cancellation at the end of healing preserves almost all
-/// downloaded codes and minimizes final bytecode reconciliation work.
-const SPECULATIVE_BYTECODE_BATCH_SIZE: usize = 4_096;
+/// Cap the in-memory dedup set inside the background producer so memory remains strictly bounded.
+const BG_SEEN_CAP: usize = 512_000;
+
+/// Number of candidate hashes checked per off-runtime `spawn_blocking` `store.has_account_code`
+/// batch before slicing into 100-hash wire chunks.
+const BG_FILTER_BATCH_SIZE: usize = 1_024;
+
+/// Wire request chunk size for continuous speculative `GetByteCodes` requests.
+const BG_WIRE_CHUNK_SIZE: usize = 100;
+
+/// Bounded channel between the streaming producer and network workers (`32 × 100 = 3,200` hashes).
+const BG_STREAM_CHUNK_CHANNEL_CAP: usize = 32;
+
+/// Minimum eligible snap peer slots reserved for primary sync traffic (`BulkStorage` / `AccountRange`)
+/// so continuous background bytecode downloads never starve storage or account ranges.
+const BG_BYTECODE_STORAGE_RESERVE: usize = 24;
 
 /// Manages code hash collection and async file writing
 pub struct CodeHashCollector {
@@ -77,41 +91,68 @@ impl CodeHashCollector {
         Ok(())
     }
 
-    /// Drain known hashes, skipping any bytecode already persisted in `store`.
-    /// Healing can register more code after this pass.
+    /// Download every collected code hash, skipping any bytecode already persisted in
+    /// `store`.
+    ///
+    /// Every hash collected here is required, so the download runs until each is stored. It
+    /// is the bounded streaming downloader that does it: a code hash no peer serves fails the
+    /// call once the download stops making progress, instead of being re-requested forever.
+    ///
+    /// This takes the collector: the hashes leave its buffer and dedup set as they are
+    /// handed to the downloader, before they are stored, so a collector that saw the
+    /// download fail could not retry it without skipping them. The spill files stay on
+    /// failure, and a later sync collects again.
     pub async fn download_pending(
-        &mut self,
+        self,
         peers: &mut PeerHandler,
         store: &Store,
     ) -> Result<(), SyncError> {
+        self.download_pending_via(|first_batch, rx| {
+            download_required_codes_stream(peers, store, first_batch, rx, true)
+        })
+        .await
+    }
+
+    /// [`Self::download_pending`] with the downloader injected. It is handed the hashes not
+    /// seen before, in batches, and is expected to skip those already in the store.
+    async fn download_pending_via<F, Fut>(mut self, download: F) -> Result<(), SyncError>
+    where
+        F: FnOnce(Vec<H256>, mpsc::Receiver<Vec<H256>>) -> Fut,
+        Fut: std::future::Future<Output = Result<u64, SyncError>>,
+    {
         while !self.disk_tasks.is_empty() {
             self.check_previous_task().await?;
         }
         let files = async_fs::read_dir_paths(&self.snapshots_dir).await?;
-        // The last partial buffer is already in memory. Drain it before
-        // reading the spill files, keeping one network batch across files.
-        let mut pending = std::mem::take(&mut self.buffer)
-            .into_iter()
-            .collect::<Vec<_>>();
-        let mut paths = files.iter();
-        let mut batch = Vec::with_capacity(BYTECODE_CHUNK_SIZE);
-        loop {
-            for hash in pending {
-                if self.seen.insert(hash) && !store.has_account_code(hash)? {
-                    batch.push(hash);
-                    if batch.len() == BYTECODE_CHUNK_SIZE {
-                        download_batch(peers, store, &mut batch).await?;
+        // The last partial buffer is already in memory. It goes first, then the spill files
+        // one at a time, so at most one file is decoded in memory at once.
+        let buffered: Vec<H256> = std::mem::take(&mut self.buffer).into_iter().collect();
+        let (tx, rx) = mpsc::channel::<Vec<H256>>(PENDING_CODE_CHANNEL_CAPACITY);
+        let seen = &mut self.seen;
+        let paths = &files;
+        let feed = async move {
+            let mut pending = buffered;
+            let mut paths = paths.iter();
+            loop {
+                let unseen: Vec<H256> = pending
+                    .into_iter()
+                    .filter(|hash| seen.insert(*hash))
+                    .collect();
+                for batch in unseen.chunks(BYTECODE_CHUNK_SIZE) {
+                    // A closed receiver means the download already ended; its result says why.
+                    if tx.send(batch.to_vec()).await.is_err() {
+                        return Ok::<(), SyncError>(());
                     }
                 }
+                let Some(path) = paths.next() else {
+                    return Ok::<(), SyncError>(());
+                };
+                let contents = async_fs::read_file(path).await?;
+                pending = RLPDecode::decode(&contents)
+                    .map_err(|_| SyncError::CodeHashesSnapshotDecodeError(path.clone()))?;
             }
-            let Some(path) = paths.next() else { break };
-            let contents = async_fs::read_file(path).await?;
-            pending = RLPDecode::decode(&contents)
-                .map_err(|_| SyncError::CodeHashesSnapshotDecodeError(path.clone()))?;
-        }
-        if !batch.is_empty() {
-            download_batch(peers, store, &mut batch).await?;
-        }
+        };
+        tokio::try_join!(feed, download(Vec::new(), rx))?;
         for path in files {
             async_fs::remove_file(&path).await?;
         }
@@ -231,82 +272,75 @@ pub(crate) async fn download_required_codes_stream(
     request_bytecodes_streaming(peers, store, first_batch, rx, check_store_presence).await
 }
 
-async fn download_batch(
-    peers: &mut PeerHandler,
-    store: &Store,
-    hashes: &mut Vec<H256>,
-) -> Result<(), SyncError> {
-    let bytecodes = request_bytecodes(peers, hashes)
-        .await?
-        .ok_or(SyncError::BytecodesNotFound)?;
-    let write_start = Instant::now();
-    store
-        .write_account_code_batch(
-            hashes
-                .drain(..)
-                .zip(bytecodes)
-                // The download worker verified each hash.
-                .map(|(hash, code)| (hash, Code::from_bytecode_unchecked(code, hash)))
-                .collect(),
-        )
-        .await?;
-    SNAP_TELEMETRY.record_disk_write(write_start.elapsed());
-    Ok(())
+/// Abort-on-drop guard ensuring an externally aborted `BackgroundCodeDownloader` also aborts
+/// its inner producer task immediately.
+struct AbortProducerOnDrop {
+    handle: Option<JoinHandle<Result<(), SyncError>>>,
 }
 
-async fn download_speculative_batch(
-    peers: &mut PeerHandler,
+impl AbortProducerOnDrop {
+    fn new(handle: JoinHandle<Result<(), SyncError>>) -> Self {
+        Self {
+            handle: Some(handle),
+        }
+    }
+
+    async fn join(&mut self) -> Option<Result<Result<(), SyncError>, tokio::task::JoinError>> {
+        let handle = self.handle.as_mut()?;
+        let res = handle.await;
+        self.handle = None;
+        Some(res)
+    }
+}
+
+impl Drop for AbortProducerOnDrop {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            handle.abort();
+        }
+    }
+}
+
+async fn flush_bg_candidate_batch(
     store: &Store,
-    hashes: &mut Vec<H256>,
+    candidates: &mut Vec<H256>,
+    chunk_tx: &mpsc::Sender<Vec<H256>>,
     cancel: &CancellationToken,
-    verified_codes: &VerifiedCodeSet,
-) -> Result<u64, SyncError> {
-    if hashes.is_empty() || cancel.is_cancelled() {
-        hashes.clear();
-        return Ok(0);
+) -> Result<bool, SyncError> {
+    if candidates.is_empty() || cancel.is_cancelled() {
+        candidates.clear();
+        return Ok(false);
     }
-    let verified = match request_bytecodes_speculative(
-        peers,
-        hashes,
-        SPECULATIVE_BYTECODE_MAX_RETRIES,
-        cancel,
+    let to_check = std::mem::take(candidates);
+    let store_bg = store.clone();
+    let missing = tokio::task::spawn_blocking(
+        move || -> Result<Vec<H256>, ethrex_storage::error::StoreError> {
+            let mut missing = Vec::with_capacity(to_check.len());
+            for hash in to_check {
+                if !store_bg.has_account_code(hash)? {
+                    missing.push(hash);
+                }
+            }
+            Ok(missing)
+        },
     )
-    .await
-    {
-        Ok(v) => v,
-        Err(err) => {
-            debug!(error = %err, "Speculative bytecode batch failed; will reconcile after healing");
-            hashes.clear();
-            return Ok(0);
+    .await?
+    .map_err(SyncError::Store)?;
+
+    for chunk in missing.chunks(BG_WIRE_CHUNK_SIZE) {
+        if cancel.is_cancelled() {
+            return Ok(false);
         }
-    };
-    hashes.clear();
-    if verified.is_empty() {
-        return Ok(0);
-    }
-    // Construct each `Code` with full inline `keccak256` verification + fresh `JUMPDEST` bitmap
-    // so once `write_account_code_batch` succeeds, every persisted hash can be recorded directly
-    // in `verified_codes` without re-reading and re-hashing 3M+ bytecodes during final reconciliation!
-    let mut batch_to_write = Vec::with_capacity(verified.len());
-    let mut written_hashes = Vec::with_capacity(verified.len());
-    for (hash, raw) in verified {
-        let code = Code::from_bytecode(raw, &ethrex_crypto::NativeCrypto);
-        if code.hash == hash {
-            written_hashes.push(hash);
-            batch_to_write.push((hash, code));
+        let sent = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => false,
+            res = chunk_tx.send(chunk.to_vec()) => res.is_ok(),
+        };
+        if !sent {
+            return Ok(false);
         }
     }
-    if batch_to_write.is_empty() {
-        return Ok(0);
-    }
-    let count = u64::try_from(batch_to_write.len()).unwrap_or(u64::MAX);
-    let write_start = Instant::now();
-    store.write_account_code_batch(batch_to_write).await?;
-    for hash in written_hashes {
-        verified_codes.insert(hash);
-    }
-    SNAP_TELEMETRY.record_disk_write(write_start.elapsed());
-    Ok(count)
+    Ok(true)
 }
 
 /// Bounded, cancellable, speculative background bytecode downloader that runs concurrently
@@ -355,148 +389,176 @@ impl BackgroundCodeDownloader {
                     }
                 }
             }
-            let mut total_downloaded = 0u64;
-            let mut batch = Vec::with_capacity(SPECULATIVE_BYTECODE_BATCH_SIZE);
-            let mut seen = HashSet::new();
+            if worker_cancel.is_cancelled() {
+                return Ok(0);
+            }
 
-            let push_hash = |hash: H256,
-                             seen: &mut HashSet<H256>,
-                             batch: &mut Vec<H256>|
-             -> Result<bool, SyncError> {
-                if seen.len() >= BG_SEEN_CAP {
-                    seen.clear();
+            let (chunk_tx, chunk_rx) = mpsc::channel::<Vec<H256>>(BG_STREAM_CHUNK_CHANNEL_CAP);
+            let producer_store = store.clone();
+            let producer_cancel = worker_cancel.clone();
+            let producer_verified = Arc::clone(&worker_verified);
+            let mut producer_guard = AbortProducerOnDrop::new(tokio::spawn(async move {
+                let mut seen: FxHashSet<H256> = FxHashSet::default();
+                let mut candidates: Vec<H256> = Vec::with_capacity(BG_FILTER_BATCH_SIZE);
+
+                let push_candidate =
+                    |hash: H256, seen: &mut FxHashSet<H256>, candidates: &mut Vec<H256>| -> bool {
+                        if producer_verified.contains(&hash) {
+                            return false;
+                        }
+                        if seen.len() >= BG_SEEN_CAP {
+                            seen.clear();
+                        }
+                        if seen.insert(hash) {
+                            candidates.push(hash);
+                            return candidates.len() >= BG_FILTER_BATCH_SIZE;
+                        }
+                        false
+                    };
+
+                // 1. Stream initial in-memory buffer.
+                for hash in initial_buf {
+                    if producer_cancel.is_cancelled() {
+                        return Ok(());
+                    }
+                    if push_candidate(hash, &mut seen, &mut candidates)
+                        && !flush_bg_candidate_batch(
+                            &producer_store,
+                            &mut candidates,
+                            &chunk_tx,
+                            &producer_cancel,
+                        )
+                        .await?
+                    {
+                        return Ok(());
+                    }
                 }
-                if seen.insert(hash) && !store.has_account_code(hash)? {
-                    batch.push(hash);
-                    return Ok(batch.len() >= SPECULATIVE_BYTECODE_BATCH_SIZE);
+
+                // 2. Stream spill files incrementally one by one (bounded memory).
+                for path in spill_files {
+                    if producer_cancel.is_cancelled() {
+                        return Ok(());
+                    }
+                    let Ok(contents) = async_fs::read_file(&path).await else {
+                        continue;
+                    };
+                    let Ok(hashes) = Vec::<H256>::decode(&contents) else {
+                        continue;
+                    };
+                    for hash in hashes {
+                        if producer_cancel.is_cancelled() {
+                            return Ok(());
+                        }
+                        if push_candidate(hash, &mut seen, &mut candidates)
+                            && !flush_bg_candidate_batch(
+                                &producer_store,
+                                &mut candidates,
+                                &chunk_tx,
+                                &producer_cancel,
+                            )
+                            .await?
+                        {
+                            return Ok(());
+                        }
+                    }
+                    if delete_spilled_after_read {
+                        let _ = async_fs::remove_file(&path).await;
+                    }
                 }
-                Ok(false)
+
+                if !candidates.is_empty()
+                    && !flush_bg_candidate_batch(
+                        &producer_store,
+                        &mut candidates,
+                        &chunk_tx,
+                        &producer_cancel,
+                    )
+                    .await?
+                {
+                    return Ok(());
+                }
+
+                // 3. Process bounded live hints from healing until cancelled or channel closed.
+                loop {
+                    let maybe_more = tokio::select! {
+                        biased;
+                        _ = producer_cancel.cancelled() => break,
+                        msg = rx.recv() => msg,
+                    };
+                    let Some(more) = maybe_more else {
+                        break;
+                    };
+                    for hash in more {
+                        if producer_cancel.is_cancelled() {
+                            return Ok(());
+                        }
+                        if push_candidate(hash, &mut seen, &mut candidates)
+                            && !flush_bg_candidate_batch(
+                                &producer_store,
+                                &mut candidates,
+                                &chunk_tx,
+                                &producer_cancel,
+                            )
+                            .await?
+                        {
+                            return Ok(());
+                        }
+                    }
+                    while let Ok(more2) = rx.try_recv() {
+                        for hash in more2 {
+                            if producer_cancel.is_cancelled() {
+                                return Ok(());
+                            }
+                            if push_candidate(hash, &mut seen, &mut candidates)
+                                && !flush_bg_candidate_batch(
+                                    &producer_store,
+                                    &mut candidates,
+                                    &chunk_tx,
+                                    &producer_cancel,
+                                )
+                                .await?
+                            {
+                                return Ok(());
+                            }
+                        }
+                    }
+                    if !candidates.is_empty()
+                        && !flush_bg_candidate_batch(
+                            &producer_store,
+                            &mut candidates,
+                            &chunk_tx,
+                            &producer_cancel,
+                        )
+                        .await?
+                    {
+                        return Ok(());
+                    }
+                }
+                Ok(())
+            }));
+
+            let stream_res = request_bytecodes_speculative_streaming(
+                &mut peers,
+                &store,
+                chunk_rx,
+                SPECULATIVE_BYTECODE_MAX_RETRIES,
+                BG_BYTECODE_STORAGE_RESERVE,
+                &worker_cancel,
+                &worker_verified,
+            )
+            .await;
+
+            // Cancel & join producer while retaining `producer_guard` ownership across the `.await`
+            // so external cancellation still aborts the producer task immediately.
+            worker_cancel.cancel();
+            let producer_res = match producer_guard.join().await {
+                Some(Ok(res)) => res,
+                Some(Err(join_err)) => Err(SyncError::from(join_err)),
+                None => Ok(()),
             };
 
-            // 1. Stream initial in-memory buffer.
-            for hash in initial_buf {
-                if worker_cancel.is_cancelled() {
-                    return Ok(total_downloaded);
-                }
-                if push_hash(hash, &mut seen, &mut batch)? {
-                    total_downloaded = total_downloaded.saturating_add(
-                        download_speculative_batch(
-                            &mut peers,
-                            &store,
-                            &mut batch,
-                            &worker_cancel,
-                            &worker_verified,
-                        )
-                        .await?,
-                    );
-                }
-            }
-
-            // 2. Stream spill files incrementally one by one (bounded memory).
-            for path in spill_files {
-                if worker_cancel.is_cancelled() {
-                    return Ok(total_downloaded);
-                }
-                let Ok(contents) = async_fs::read_file(&path).await else {
-                    continue;
-                };
-                let Ok(hashes) = Vec::<H256>::decode(&contents) else {
-                    continue;
-                };
-                for hash in hashes {
-                    if worker_cancel.is_cancelled() {
-                        return Ok(total_downloaded);
-                    }
-                    if push_hash(hash, &mut seen, &mut batch)? {
-                        total_downloaded = total_downloaded.saturating_add(
-                            download_speculative_batch(
-                                &mut peers,
-                                &store,
-                                &mut batch,
-                                &worker_cancel,
-                                &worker_verified,
-                            )
-                            .await?,
-                        );
-                    }
-                }
-                if delete_spilled_after_read {
-                    let _ = async_fs::remove_file(&path).await;
-                }
-            }
-
-            if !batch.is_empty() && !worker_cancel.is_cancelled() {
-                total_downloaded = total_downloaded.saturating_add(
-                    download_speculative_batch(
-                        &mut peers,
-                        &store,
-                        &mut batch,
-                        &worker_cancel,
-                        &worker_verified,
-                    )
-                    .await?,
-                );
-            }
-
-            // 3. Process bounded live hints from healing until cancelled or channel closed.
-            loop {
-                let maybe_more = tokio::select! {
-                    _ = worker_cancel.cancelled() => break,
-                    msg = rx.recv() => msg,
-                };
-                let Some(more) = maybe_more else {
-                    break;
-                };
-                for hash in more {
-                    if worker_cancel.is_cancelled() {
-                        return Ok(total_downloaded);
-                    }
-                    if push_hash(hash, &mut seen, &mut batch)? {
-                        total_downloaded = total_downloaded.saturating_add(
-                            download_speculative_batch(
-                                &mut peers,
-                                &store,
-                                &mut batch,
-                                &worker_cancel,
-                                &worker_verified,
-                            )
-                            .await?,
-                        );
-                    }
-                }
-                while let Ok(more2) = rx.try_recv() {
-                    for hash in more2 {
-                        if worker_cancel.is_cancelled() {
-                            return Ok(total_downloaded);
-                        }
-                        if push_hash(hash, &mut seen, &mut batch)? {
-                            total_downloaded = total_downloaded.saturating_add(
-                                download_speculative_batch(
-                                    &mut peers,
-                                    &store,
-                                    &mut batch,
-                                    &worker_cancel,
-                                    &worker_verified,
-                                )
-                                .await?,
-                            );
-                        }
-                    }
-                }
-                if !batch.is_empty() && !worker_cancel.is_cancelled() {
-                    total_downloaded = total_downloaded.saturating_add(
-                        download_speculative_batch(
-                            &mut peers,
-                            &store,
-                            &mut batch,
-                            &worker_cancel,
-                            &worker_verified,
-                        )
-                        .await?,
-                    );
-                }
-            }
-
+            let total_downloaded = stream_res?;
+            producer_res?;
             Ok(total_downloaded)
         });
 
@@ -527,12 +589,17 @@ impl BackgroundCodeDownloader {
 
     /// Cancel any in-flight speculative bytecode fetches (including obsolete/abandoned-fork
     /// hashes) and wait cleanly for the worker to exit so no store writes outlive it.
+    /// Keeps `self.handle` in place across the `.await` so external cancellation still triggers
+    /// `Drop::drop` and aborts the background task immediately.
     pub async fn cancel_and_drain(mut self) -> Result<u64, SyncError> {
         self.cancel.cancel();
         let _ = self.tx.take();
-        match self.handle.take() {
-            Some(handle) => handle.await?,
-            None => Ok(0),
+        if let Some(handle) = self.handle.as_mut() {
+            let res = handle.await;
+            self.handle = None;
+            res?
+        } else {
+            Ok(0)
         }
     }
 
@@ -543,5 +610,253 @@ impl BackgroundCodeDownloader {
         if let Some(handle) = self.handle.take() {
             handle.abort();
         }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::peer_table::PeerTableServer;
+    use crate::snap::client::request_bytecodes_streaming_with_limits;
+    use bytes::Bytes;
+    use ethrex_common::types::Code;
+    use ethrex_storage::EngineType;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn streaming_background_code_downloader_respects_gate_dedup_and_clean_cancel() {
+        let store = Store::new("", EngineType::InMemory).expect("in-memory store");
+        let existing_code = Code::from_bytecode(
+            bytes::Bytes::from_static(&[0x60, 0x00, 0x60, 0x00, 0xf3]),
+            &ethrex_crypto::NativeCrypto,
+        );
+        let existing_hash = existing_code.hash;
+        store
+            .write_account_code_batch(vec![(existing_hash, existing_code)])
+            .await
+            .expect("seed existing code");
+
+        let signer = secp256k1::SecretKey::new(&mut rand::rngs::OsRng);
+        let node = crate::types::Node::new(
+            std::net::Ipv4Addr::LOCALHOST.into(),
+            30303,
+            30303,
+            crate::utils::public_key_from_signing_key(&signer),
+        );
+        let table = PeerTableServer::spawn(node.node_id(), 16, store.clone());
+        let blockchain = Arc::new(ethrex_blockchain::Blockchain::default_with_store(
+            store.clone(),
+        ));
+        let ctx = crate::network::P2PContext::new(
+            node.clone(),
+            crate::types::NetworkConfig::from_node(&node),
+            tokio_util::task::TaskTracker::new(),
+            signer,
+            table.clone(),
+            store.clone(),
+            blockchain,
+            "ethrex/bg-code-test".into(),
+            None,
+            1000,
+            100.0,
+        )
+        .expect("ctx");
+        let initiator = crate::rlpx::initiator::RLPxInitiator::spawn(ctx);
+        let peers = PeerHandler::new(table, initiator);
+
+        // 1. Gated downloader stays dormant until gate fires and exits cleanly on cancel.
+        let (gate_tx, gate_rx) = tokio::sync::oneshot::channel();
+        let gated = BackgroundCodeDownloader::spawn_gated(
+            peers.clone(),
+            store.clone(),
+            vec![existing_hash, H256::from_low_u64_be(99)],
+            Vec::new(),
+            true,
+            Some(gate_rx),
+        );
+        assert_eq!(
+            gated.cancel_and_drain().await.expect("cancel while gated"),
+            0
+        );
+        drop(gate_tx);
+
+        // 2. Ungated downloader with already-stored hashes filters them out off-runtime without
+        //    requiring any peers and exits cleanly on `cancel_and_drain()`.
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let spill_path = tmp.path().join("spill_0");
+        let spill_bytes = vec![existing_hash, existing_hash].encode_to_vec();
+        std::fs::write(&spill_path, spill_bytes).expect("write spill");
+
+        let bg = BackgroundCodeDownloader::spawn_gated(
+            peers,
+            store,
+            vec![existing_hash, existing_hash],
+            vec![spill_path.clone()],
+            true,
+            None,
+        );
+        bg.try_push(vec![existing_hash]);
+        // Poll deterministically until the producer removes the processed spill file.
+        for _ in 0..200 {
+            if !spill_path.exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(
+            !spill_path.exists(),
+            "spill file must be removed when delete_spilled_after_read == true"
+        );
+        assert_eq!(bg.cancel_and_drain().await.expect("clean drain"), 0);
+    }
+
+    /// A peer handler whose peer table never gains a peer.
+    pub(crate) fn peerless_handler(store: &Store) -> PeerHandler {
+        let signer = secp256k1::SecretKey::new(&mut rand::rngs::OsRng);
+        let node = crate::types::Node::new(
+            std::net::Ipv4Addr::LOCALHOST.into(),
+            30303,
+            30303,
+            crate::utils::public_key_from_signing_key(&signer),
+        );
+        let peer_table = crate::peer_table::PeerTableServer::spawn(
+            node.node_id(),
+            crate::peer_table::TARGET_PEERS,
+            store.clone(),
+        );
+        let blockchain = Arc::new(ethrex_blockchain::Blockchain::default_with_store(
+            store.clone(),
+        ));
+        let ctx = crate::network::P2PContext::new(
+            node.clone(),
+            crate::types::NetworkConfig::from_node(&node),
+            tokio_util::task::TaskTracker::new(),
+            signer,
+            peer_table.clone(),
+            store.clone(),
+            blockchain,
+            "ethrex/pending-code-test".into(),
+            None,
+            1000,
+            100.0,
+        )
+        .expect("ctx");
+        let initiator = crate::rlpx::initiator::RLPxInitiator::spawn(ctx);
+        PeerHandler::new(peer_table, initiator)
+    }
+
+    async fn stored_code(store: &Store) -> H256 {
+        let code = Bytes::from_static(&[0x60, 0x00, 0x60, 0x00, 0xf3]);
+        let code_hash = ethrex_common::utils::keccak(&code);
+        store
+            .write_account_code_batch(vec![(
+                code_hash,
+                Code::from_bytecode_unchecked(code, code_hash),
+            )])
+            .await
+            .expect("seed code");
+        code_hash
+    }
+
+    /// A required code hash that no peer can serve SHALL end the download with a
+    /// recoverable error once it stops making progress, instead of being re-requested
+    /// forever. The spill files stay, since their hashes were not all stored.
+    #[tokio::test]
+    async fn unavailable_code_ends_the_download_instead_of_retrying_forever() {
+        let store = Store::new("", EngineType::InMemory).expect("store");
+        let present = stored_code(&store).await;
+        let missing = H256::repeat_byte(0x42);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut collector = CodeHashCollector::new(dir.path().to_path_buf());
+        collector.add(present);
+        collector.add(missing);
+        let spilled = std::mem::take(&mut collector.buffer);
+        collector.flush_buffer(spilled).await;
+        collector.add(missing);
+        let mut peers = peerless_handler(&store);
+
+        let err = tokio::time::timeout(
+            Duration::from_secs(30),
+            collector.download_pending_via(|first_batch, rx| {
+                request_bytecodes_streaming_with_limits(
+                    &mut peers,
+                    &store,
+                    first_batch,
+                    rx,
+                    true,
+                    4,
+                    Duration::from_millis(50),
+                )
+            }),
+        )
+        .await
+        .expect("the download must give up instead of retrying forever")
+        .expect_err("a code hash no peer serves cannot complete the download");
+        assert!(err.is_recoverable(), "{err:?}");
+        assert!(
+            !async_fs::read_dir_paths(dir.path())
+                .await
+                .expect("read dir")
+                .is_empty(),
+            "spill files are kept when the download fails"
+        );
+    }
+
+    /// Hashes whose code is already stored need no peer: the download completes and
+    /// removes the spill files.
+    #[tokio::test]
+    async fn stored_codes_complete_without_peers() {
+        let store = Store::new("", EngineType::InMemory).expect("store");
+        let present = stored_code(&store).await;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut collector = CodeHashCollector::new(dir.path().to_path_buf());
+        collector.add(present);
+        let spilled = std::mem::take(&mut collector.buffer);
+        collector.flush_buffer(spilled).await;
+        collector.add(present);
+        let mut peers = peerless_handler(&store);
+
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            collector.download_pending(&mut peers, &store),
+        )
+        .await
+        .expect("stored codes need no peer")
+        .expect("download completes");
+        assert!(
+            async_fs::read_dir_paths(dir.path())
+                .await
+                .expect("read dir")
+                .is_empty(),
+            "spill files are removed once every hash is stored"
+        );
+    }
+
+    /// A hash both in the buffer and in a spill file is handed to the downloader once.
+    #[tokio::test]
+    async fn a_hash_buffered_and_spilled_is_requested_once() {
+        let hash = H256::repeat_byte(0x42);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut collector = CodeHashCollector::new(dir.path().to_path_buf());
+        collector.add(hash);
+        let spilled = std::mem::take(&mut collector.buffer);
+        collector.flush_buffer(spilled).await;
+        collector.add(hash);
+
+        let handed = std::sync::Mutex::new(Vec::new());
+        collector
+            .download_pending_via(|first_batch, mut rx| {
+                let handed = &handed;
+                async move {
+                    handed.lock().expect("handed").extend(first_batch);
+                    while let Some(batch) = rx.recv().await {
+                        handed.lock().expect("handed").extend(batch);
+                    }
+                    Ok(0)
+                }
+            })
+            .await
+            .expect("download completes");
+        assert_eq!(handed.into_inner().expect("handed"), vec![hash]);
     }
 }

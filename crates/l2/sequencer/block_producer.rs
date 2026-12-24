@@ -6,13 +6,13 @@ use std::{
 
 use bytes::Bytes;
 use ethrex_blockchain::{
-    Blockchain, BlockchainType,
+    Blockchain,
     fork_choice::apply_fork_choice,
     payload::{BuildPayloadArgs, create_payload},
     validate_block_pre_execution,
 };
 use ethrex_common::H256;
-use ethrex_common::{Address, U256};
+use ethrex_common::{Address, NativeCrypto, U256};
 use ethrex_l2_sdk::calldata::encode_calldata;
 use ethrex_rpc::{
     EthClient, SubscriptionManager, SubscriptionManagerProtocol,
@@ -156,14 +156,21 @@ impl BlockProducer {
         debug!("Head block hash: {head_hash:#x}");
 
         // Proposer creates a new payload
+        let timestamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+        let chain_config = self.store.get_chain_config();
         let args = BuildPayloadArgs {
             parent: head_hash,
-            timestamp: SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
+            timestamp,
             fee_recipient: self.coinbase_address,
             random: H256::zero(),
             withdrawals: Default::default(),
             beacon_root: Some(head_beacon_block_root),
-            slot_number: None,
+            // EIP-7843: an Amsterdam header has a slot number, and an earlier one does not.
+            // The L2 has no consensus layer, so it takes the block number, as the native
+            // rollup producer does.
+            slot_number: chain_config
+                .is_amsterdam_activated(timestamp)
+                .then_some(head_header.number.saturating_add(1)),
             version,
             elasticity_multiplier: self.elasticity_multiplier,
             gas_ceil: self.block_gas_limit,
@@ -172,12 +179,15 @@ impl BlockProducer {
 
         let registered_chains = self.get_registered_l2_chain_ids().await?;
 
-        // Blockchain builds the payload from mempool txs and executes them
-        let payload_build_result = build_payload(
+        // Blockchain builds the payload from mempool txs and executes them. The privileged
+        // nonces advance on a copy, and the transactions stay in the pool, until the block
+        // is canonical: a block that fails before it leaves both as they were.
+        let mut block_privileged_nonces = self.privileged_nonces.clone();
+        let (payload_build_result, fee_config) = build_payload(
             self.blockchain.clone(),
             payload,
             &self.store,
-            &mut self.privileged_nonces,
+            &mut block_privileged_nonces,
             self.block_gas_limit,
             registered_chains,
         )
@@ -189,7 +199,6 @@ impl BlockProducer {
 
         // Blockchain stores block
         let block = payload_build_result.payload;
-        let chain_config = self.store.get_chain_config();
         validate_block_pre_execution(
             &block,
             &head_header,
@@ -212,12 +221,20 @@ impl BlockProducer {
         let block_number = block.header.number;
         let block_hash = block.hash();
         let transactions_count = block.body.transactions.len();
+        let transaction_hashes: Vec<H256> = block
+            .body
+            .transactions
+            .iter()
+            .map(|tx| tx.hash(&NativeCrypto))
+            .collect();
         // Save the header for newHeads notifications before block is moved into store_block.
         let block_header = block.header.clone();
         let block_state_root = block_header.state_root;
         // Persist fee config BEFORE publishing the EthrexDB/trie commit so an async failure or
         // cancellation during this await never leaves a speculative commit active.
-        self.store_fee_config_by_block(block_number).await?;
+        self.rollup_store
+            .store_fee_config_by_block(block_hash, fee_config)
+            .await?;
         let v2_gen_before = self.store.inline_merkle_v2_generation();
         self.blockchain
             .apply_and_store_block(block, &account_updates, execution_result)?;
@@ -298,6 +315,14 @@ impl BlockProducer {
         apply_fork_choice(&self.store, block_hash, block_hash, block_hash, None).await?;
         v2_publish_guard.disarmed = true;
 
+        // The block is canonical: its privileged transactions advance the nonces, and its
+        // transactions leave the pool. The nonces go first, so that a failure to remove a
+        // transaction cannot leave them behind the chain.
+        self.privileged_nonces = block_privileged_nonces;
+        for tx_hash in &transaction_hashes {
+            self.blockchain.remove_transaction_from_pool(tx_hash)?;
+        }
+
         // Notify all eth_subscribe("newHeads") subscribers.
         if let Some(ref manager) = self.subscription_manager {
             let _ = manager.new_head(block_header);
@@ -310,22 +335,6 @@ impl BlockProducer {
             }
         );
 
-        Ok(())
-    }
-    async fn store_fee_config_by_block(&self, block_number: u64) -> Result<(), BlockProducerError> {
-        let BlockchainType::L2(l2_config) = &self.blockchain.options.r#type else {
-            error!("Invalid blockchain type. Expected L2.");
-            return Err(BlockProducerError::Custom("Invalid blockchain type".into()));
-        };
-
-        let fee_config = *l2_config
-            .fee_config
-            .read()
-            .map_err(|_| BlockProducerError::Custom("Fee config lock was poisoned".to_string()))?;
-
-        self.rollup_store
-            .store_fee_config_by_block(block_number, fee_config)
-            .await?;
         Ok(())
     }
 

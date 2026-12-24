@@ -55,6 +55,7 @@ use crate::{
     opcode_handlers::{
         arithmetic::{sign_extend, wrapping_mul, wrapping_pow},
         bitwise_comparison::{shift_left, shift_right},
+        environment::return_data_slice_in_bounds,
     },
     utils::{size_offset_to_usize, u256_to_usize, word_to_address},
     vm::{SubstateJournalEntry, TcoSlotCache, VM},
@@ -1997,8 +1998,11 @@ extern "rust-preserve-none" fn op_blobbasefee(
     if sp_bytes > -STACK_BYTES {
         let new_sp = sp_bytes - WORD_BYTES;
         unsafe {
+            let Some(fee) = *addr_of!((*vm).env.base_blob_fee_per_gas) else {
+                bail_cold!(vm, code_ptr, ip, gas_rem, sp_bytes, stack_end, table)
+            };
             (*slot_ptr(stack_end, new_sp).cast::<core::mem::MaybeUninit<AlignedWord>>())
-                .write(AlignedWord(*addr_of!((*vm).env.base_blob_fee_per_gas)));
+                .write(AlignedWord(fee));
             dispatch_next!(vm, code_ptr, ip, gas_rem - 2, new_sp, stack_end, table)
         }
     } else {
@@ -2531,10 +2535,7 @@ extern "rust-preserve-none" fn op_returndatacopy(
                 && let Ok(src_offset) = u256_to_usize(src_u256)
             {
                 let ret_data = &*addr_of!((*vm).current_call_frame.sub_return_data);
-                if src_offset
-                    .checked_add(len)
-                    .is_some_and(|e| e <= ret_data.len())
-                {
+                if return_data_slice_in_bounds(src_offset, len, ret_data.len()) {
                     if len == 0 {
                         let new_gas = gas_rem - 3;
                         if new_gas >= 0 {
@@ -5402,8 +5403,8 @@ mod tests {
         let tx = Transaction::EIP1559Transaction(EIP1559Transaction {
             chain_id: 1,
             nonce: 0,
-            max_priority_fee_per_gas: 0,
-            max_fee_per_gas: 1,
+            max_priority_fee_per_gas: U256::from(0u64),
+            max_fee_per_gas: U256::from(1u64),
             gas_limit,
             to: TxKind::Call(target),
             value: U256::from(42),
@@ -5436,6 +5437,7 @@ mod tests {
                 block_number: 22_000_123,
                 chain_id: U256::from(1),
                 base_fee_per_gas: U256::from(15_000_000_000u64),
+                base_blob_fee_per_gas: Some(U256::from(3u64)),
                 tx_max_fee_per_gas: Some(U256::from(20_000_000_000u64)),
                 gas_price: U256::from(17_000_000_000u64),
                 ..Default::default()
@@ -5756,8 +5758,8 @@ mod tests {
         let tx = Transaction::EIP1559Transaction(EIP1559Transaction {
             chain_id: 1,
             nonce: 0,
-            max_priority_fee_per_gas: 0,
-            max_fee_per_gas: 1,
+            max_priority_fee_per_gas: U256::from(0u64),
+            max_fee_per_gas: U256::from(1u64),
             gas_limit: 10_000_000,
             to: TxKind::Call(target),
             ..Default::default()
@@ -5824,8 +5826,8 @@ mod tests {
                 let tx = Transaction::EIP1559Transaction(EIP1559Transaction {
                     chain_id: 1,
                     nonce: 0,
-                    max_priority_fee_per_gas: 0,
-                    max_fee_per_gas: 1,
+                    max_priority_fee_per_gas: U256::from(0u64),
+                    max_fee_per_gas: U256::from(1u64),
                     gas_limit,
                     to: TxKind::Call(target),
                     ..Default::default()
@@ -5945,8 +5947,8 @@ mod tests {
             let tx = Transaction::EIP1559Transaction(EIP1559Transaction {
                 chain_id: 1,
                 nonce: 0,
-                max_priority_fee_per_gas: 0,
-                max_fee_per_gas: 1,
+                max_priority_fee_per_gas: U256::from(0u64),
+                max_fee_per_gas: U256::from(1u64),
                 gas_limit: 100_000,
                 to: TxKind::Call(target),
                 ..Default::default()
@@ -6287,8 +6289,8 @@ mod tests {
                 let tx = Transaction::EIP1559Transaction(EIP1559Transaction {
                     chain_id: 1,
                     nonce: 0,
-                    max_priority_fee_per_gas: 0,
-                    max_fee_per_gas: 1,
+                    max_priority_fee_per_gas: U256::from(0u64),
+                    max_fee_per_gas: U256::from(1u64),
                     gas_limit: 100_000,
                     to: TxKind::Call(target),
                     ..Default::default()
@@ -6534,8 +6536,8 @@ mod tests {
             let tx = Transaction::EIP1559Transaction(EIP1559Transaction {
                 chain_id: 1,
                 nonce: 0,
-                max_priority_fee_per_gas: 0,
-                max_fee_per_gas: 1,
+                max_priority_fee_per_gas: U256::from(0u64),
+                max_fee_per_gas: U256::from(1u64),
                 gas_limit,
                 to: TxKind::Call(target),
                 ..Default::default()
@@ -6709,8 +6711,8 @@ mod tests {
             let tx = Transaction::EIP1559Transaction(EIP1559Transaction {
                 chain_id: 1,
                 nonce: 0,
-                max_priority_fee_per_gas: 0,
-                max_fee_per_gas: 1,
+                max_priority_fee_per_gas: U256::from(0u64),
+                max_fee_per_gas: U256::from(1u64),
                 gas_limit,
                 to: TxKind::Call(target),
                 ..Default::default()
@@ -6875,8 +6877,8 @@ mod tests {
         let tx = Transaction::EIP1559Transaction(EIP1559Transaction {
             chain_id: 1,
             nonce: 0,
-            max_priority_fee_per_gas: 0,
-            max_fee_per_gas: 1,
+            max_priority_fee_per_gas: U256::from(0u64),
+            max_fee_per_gas: U256::from(1u64),
             gas_limit: 200_000,
             to: TxKind::Call(target),
             ..Default::default()
@@ -7370,8 +7372,8 @@ mod tests {
         let tx = Transaction::EIP1559Transaction(EIP1559Transaction {
             chain_id: 1,
             nonce: 0,
-            max_priority_fee_per_gas: 0,
-            max_fee_per_gas: 1,
+            max_priority_fee_per_gas: U256::from(0u64),
+            max_fee_per_gas: U256::from(1u64),
             gas_limit: 2_000_000,
             to: TxKind::Call(parent_addr),
             access_list: vec![(parent_addr, vec![H256::from_low_u64_be(5)])],
@@ -7627,8 +7629,8 @@ mod tests {
             let destroyed_tx = Transaction::EIP1559Transaction(EIP1559Transaction {
                 chain_id: 1,
                 nonce: 0,
-                max_priority_fee_per_gas: 0,
-                max_fee_per_gas: 1,
+                max_priority_fee_per_gas: U256::from(0u64),
+                max_fee_per_gas: U256::from(1u64),
                 gas_limit: 500_000,
                 to: TxKind::Call(parent_addr),
                 ..Default::default()
@@ -7714,8 +7716,8 @@ mod tests {
                     let tx_oog = Transaction::EIP1559Transaction(EIP1559Transaction {
                         chain_id: 1,
                         nonce: 0,
-                        max_priority_fee_per_gas: 0,
-                        max_fee_per_gas: 1,
+                        max_priority_fee_per_gas: U256::from(0u64),
+                        max_fee_per_gas: U256::from(1u64),
                         gas_limit,
                         to: TxKind::Call(parent_addr),
                         access_list,
@@ -7894,8 +7896,8 @@ mod tests {
             let env_tx = Transaction::EIP1559Transaction(EIP1559Transaction {
                 chain_id: 1,
                 nonce: 0,
-                max_priority_fee_per_gas: 0,
-                max_fee_per_gas: 1,
+                max_priority_fee_per_gas: U256::from(0u64),
+                max_fee_per_gas: U256::from(1u64),
                 gas_limit: 500_000,
                 to: TxKind::Call(parent_addr),
                 ..Default::default()
@@ -8254,8 +8256,8 @@ mod tests {
         let tx = Transaction::EIP1559Transaction(EIP1559Transaction {
             chain_id: 1,
             nonce: 0,
-            max_priority_fee_per_gas: 0,
-            max_fee_per_gas: 1,
+            max_priority_fee_per_gas: U256::from(0u64),
+            max_fee_per_gas: U256::from(1u64),
             gas_limit: 500_000,
             to: TxKind::Call(target),
             ..Default::default()
@@ -8570,8 +8572,8 @@ mod tests {
         let tx = Transaction::EIP1559Transaction(EIP1559Transaction {
             chain_id: 1,
             nonce: 0,
-            max_priority_fee_per_gas: 0,
-            max_fee_per_gas: 1,
+            max_priority_fee_per_gas: U256::from(0u64),
+            max_fee_per_gas: U256::from(1u64),
             gas_limit: 500_000,
             to: TxKind::Call(target),
             ..Default::default()
@@ -8746,8 +8748,8 @@ mod tests {
             let tx = Transaction::EIP1559Transaction(EIP1559Transaction {
                 chain_id: 1,
                 nonce: 0,
-                max_priority_fee_per_gas: 0,
-                max_fee_per_gas: 1,
+                max_priority_fee_per_gas: U256::from(0u64),
+                max_fee_per_gas: U256::from(1u64),
                 gas_limit: 200_000,
                 to: TxKind::Call(target),
                 ..Default::default()
@@ -8922,8 +8924,8 @@ mod tests {
             let nested_tx = Transaction::EIP1559Transaction(EIP1559Transaction {
                 chain_id: 1,
                 nonce: 0,
-                max_priority_fee_per_gas: 0,
-                max_fee_per_gas: 1,
+                max_priority_fee_per_gas: U256::from(0u64),
+                max_fee_per_gas: U256::from(1u64),
                 gas_limit: 200_000,
                 to: TxKind::Call(target),
                 ..Default::default()
@@ -9058,8 +9060,8 @@ mod tests {
             let trunc_tx = Transaction::EIP1559Transaction(EIP1559Transaction {
                 chain_id: 1,
                 nonce: 0,
-                max_priority_fee_per_gas: 0,
-                max_fee_per_gas: 1,
+                max_priority_fee_per_gas: U256::from(0u64),
+                max_fee_per_gas: U256::from(1u64),
                 gas_limit: 200_000,
                 to: TxKind::Call(target),
                 ..Default::default()
@@ -9171,8 +9173,8 @@ mod tests {
             let panic_call_tx = Transaction::EIP1559Transaction(EIP1559Transaction {
                 chain_id: 1,
                 nonce: 0,
-                max_priority_fee_per_gas: 0,
-                max_fee_per_gas: 1,
+                max_priority_fee_per_gas: U256::from(0u64),
+                max_fee_per_gas: U256::from(1u64),
                 gas_limit: 200_000,
                 to: TxKind::Call(target),
                 ..Default::default()
@@ -9283,8 +9285,8 @@ mod tests {
             let tx = Transaction::EIP1559Transaction(EIP1559Transaction {
                 chain_id: 1,
                 nonce: 0,
-                max_priority_fee_per_gas: 0,
-                max_fee_per_gas: 1,
+                max_priority_fee_per_gas: U256::from(0u64),
+                max_fee_per_gas: U256::from(1u64),
                 gas_limit: 200_000,
                 to: TxKind::Call(target),
                 ..Default::default()
@@ -9446,8 +9448,8 @@ mod tests {
             let call_tx = Transaction::EIP1559Transaction(EIP1559Transaction {
                 chain_id: 1,
                 nonce: 0,
-                max_priority_fee_per_gas: 0,
-                max_fee_per_gas: 1,
+                max_priority_fee_per_gas: U256::from(0u64),
+                max_fee_per_gas: U256::from(1u64),
                 gas_limit: 200_000,
                 to: TxKind::Call(target),
                 ..Default::default()
@@ -9525,8 +9527,8 @@ mod tests {
         let tx = Transaction::EIP1559Transaction(EIP1559Transaction {
             chain_id: 1,
             nonce: 0,
-            max_priority_fee_per_gas: 0,
-            max_fee_per_gas: 1,
+            max_priority_fee_per_gas: U256::from(0u64),
+            max_fee_per_gas: U256::from(1u64),
             gas_limit,
             to: TxKind::Call(target),
             data: Bytes::copy_from_slice(calldata),
@@ -10060,8 +10062,8 @@ mod tests {
             Transaction::EIP1559Transaction(EIP1559Transaction {
                 chain_id: 1,
                 nonce: 0,
-                max_priority_fee_per_gas: 0,
-                max_fee_per_gas: 1,
+                max_priority_fee_per_gas: U256::from(0u64),
+                max_fee_per_gas: U256::from(1u64),
                 gas_limit,
                 to: TxKind::Call(target),
                 ..Default::default()
@@ -10688,8 +10690,8 @@ mod tests {
             let tx = Transaction::EIP1559Transaction(EIP1559Transaction {
                 chain_id: 1,
                 nonce: 0,
-                max_priority_fee_per_gas: 0,
-                max_fee_per_gas: 1,
+                max_priority_fee_per_gas: U256::from(0u64),
+                max_fee_per_gas: U256::from(1u64),
                 gas_limit: 500_000,
                 to: TxKind::Call(target),
                 value: U256::zero(),
@@ -10748,8 +10750,8 @@ mod tests {
             let tx = Transaction::EIP1559Transaction(EIP1559Transaction {
                 chain_id: 1,
                 nonce: 0,
-                max_priority_fee_per_gas: 0,
-                max_fee_per_gas: 1,
+                max_priority_fee_per_gas: U256::from(0u64),
+                max_fee_per_gas: U256::from(1u64),
                 gas_limit,
                 to: TxKind::Call(target),
                 value: U256::zero(),
@@ -11159,8 +11161,8 @@ mod tests {
                 Transaction::EIP1559Transaction(EIP1559Transaction {
                     chain_id: 1,
                     nonce: 0,
-                    max_priority_fee_per_gas: 0,
-                    max_fee_per_gas: 1,
+                    max_priority_fee_per_gas: U256::from(0u64),
+                    max_fee_per_gas: U256::from(1u64),
                     gas_limit: 100_000,
                     to: TxKind::Call(target),
                     value: U256::zero(),
@@ -11450,8 +11452,8 @@ mod tests {
                 let tx = Transaction::EIP1559Transaction(EIP1559Transaction {
                     chain_id: 1,
                     nonce: 0,
-                    max_priority_fee_per_gas: 0,
-                    max_fee_per_gas: 1,
+                    max_priority_fee_per_gas: U256::from(0u64),
+                    max_fee_per_gas: U256::from(1u64),
                     gas_limit: 100_000,
                     to: TxKind::Call(target),
                     ..Default::default()
@@ -11919,8 +11921,8 @@ mod tests {
                 Transaction::EIP1559Transaction(EIP1559Transaction {
                     chain_id: 1,
                     nonce: 0,
-                    max_priority_fee_per_gas: 0,
-                    max_fee_per_gas: 1,
+                    max_priority_fee_per_gas: U256::from(0u64),
+                    max_fee_per_gas: U256::from(1u64),
                     gas_limit: 100_000,
                     to: TxKind::Call(target),
                     ..Default::default()
@@ -12372,8 +12374,8 @@ mod tests {
             let tx = Transaction::EIP1559Transaction(EIP1559Transaction {
                 chain_id: 1,
                 nonce: 0,
-                max_priority_fee_per_gas: 0,
-                max_fee_per_gas: 1,
+                max_priority_fee_per_gas: U256::from(0u64),
+                max_fee_per_gas: U256::from(1u64),
                 gas_limit,
                 to: TxKind::Call(target),
                 value: U256::from(7),
@@ -12591,8 +12593,8 @@ mod tests {
         let tx = Transaction::EIP1559Transaction(EIP1559Transaction {
             chain_id: 1,
             nonce: 0,
-            max_priority_fee_per_gas: 0,
-            max_fee_per_gas: 1,
+            max_priority_fee_per_gas: U256::from(0u64),
+            max_fee_per_gas: U256::from(1u64),
             gas_limit,
             to: TxKind::Call(target),
             value: U256::from(123),
@@ -12921,8 +12923,8 @@ mod tests {
                 let tx = Transaction::EIP1559Transaction(EIP1559Transaction {
                     chain_id: 1,
                     nonce: 0,
-                    max_priority_fee_per_gas: 0,
-                    max_fee_per_gas: 1,
+                    max_priority_fee_per_gas: U256::from(0u64),
+                    max_fee_per_gas: U256::from(1u64),
                     gas_limit: 50_000,
                     to: TxKind::Call(target),
                     value: U256::zero(),
@@ -13003,6 +13005,238 @@ mod tests {
                         "expected success at {exec_gas} for {fork:?}"
                     );
                 }
+            }
+        }
+    }
+
+    /// This loop answers `BALANCE`, `EXTCODESIZE` and `EXTCODEHASH` of a warm account already
+    /// loaded without the handlers that record accesses. An execution that keeps its accesses
+    /// for an access list must have them all the same: a precompile-range address that a state
+    /// override made an ordinary account, and the coinbase. The list must be the one the traced
+    /// dispatch builds, and the gas the one this loop charges.
+    #[test]
+    fn kept_accesses_hold_warm_account_queries_of_resident_accounts() {
+        let target = Address::from_low_u64_be(0x3001);
+        let sender = Address::from_low_u64_be(0x1001);
+        let coinbase = Address::from_low_u64_be(0xc01b);
+        let overridden = Address::from_low_u64_be(0x02);
+        let precompile = Address::from_low_u64_be(0x03);
+
+        for query in [0x31, 0x3B, 0x3F] {
+            let code = make_code(&[
+                0x60, 0x02, query, 0x50, // query(0x02), overridden
+                0x60, 0x03, query, 0x50, // query(0x03), still a precompile
+                0x41, query, 0x50, // query(COINBASE)
+                0x30, query, 0x50, // query(ADDRESS)
+                0x00,
+            ]);
+            let accounts: BTreeMap<_, RichAccountEntry> = [
+                (target, (1, U256::from(5), Some(code), BTreeMap::new())),
+                (overridden, (0, U256::one(), None, BTreeMap::new())),
+                (precompile, (0, U256::one(), None, BTreeMap::new())),
+                (coinbase, (0, U256::one(), None, BTreeMap::new())),
+            ]
+            .into_iter()
+            .collect();
+            let tx = Transaction::EIP1559Transaction(EIP1559Transaction {
+                chain_id: 1,
+                max_fee_per_gas: U256::from(1u64),
+                gas_limit: 100_000,
+                to: TxKind::Call(target),
+                ..Default::default()
+            });
+
+            for fork in [Fork::Shanghai, Fork::Osaka, Fork::Amsterdam] {
+                let run = |keep: bool, traced: bool| {
+                    let mut db = GeneralizedDatabase::new(Arc::new(RichEnvDb {
+                        sender,
+                        accounts: accounts.clone(),
+                    }));
+                    db.precompile_moves = Some(Arc::new(
+                        crate::precompiles::PrecompileMoves::from_parts([], [overridden]),
+                    ));
+                    for address in [overridden, precompile, coinbase] {
+                        db.get_account(address).unwrap();
+                    }
+                    let mut env = Environment {
+                        origin: sender,
+                        coinbase,
+                        gas_limit: 100_000,
+                        block_gas_limit: 30_000_000,
+                        chain_id: U256::from(1),
+                        base_fee_per_gas: U256::from(1),
+                        tx_max_fee_per_gas: Some(U256::from(1)),
+                        gas_price: U256::from(1),
+                        ..Default::default()
+                    };
+                    env.config.fork = fork;
+                    let mut vm = VM::new(
+                        env,
+                        &mut db,
+                        &tx,
+                        crate::tracing::LevmCallTracer::disabled(),
+                        VMType::L1,
+                        ethrex_crypto::native_crypto(),
+                        None,
+                    )
+                    .unwrap();
+                    if keep {
+                        vm.keep_accesses_for_access_list();
+                    }
+                    vm.opcode_tracer.active = traced;
+                    vm.opcode_tracer.cfg.disable_storage = traced;
+                    let report = vm.execute().unwrap();
+                    assert!(matches!(report.result, crate::errors::TxResult::Success));
+                    let listed: Vec<Address> = vm
+                        .make_access_list()
+                        .into_iter()
+                        .map(|entry| {
+                            assert!(entry.storage_keys.is_empty());
+                            entry.address
+                        })
+                        .collect();
+                    (listed, report.gas_used)
+                };
+
+                let (listed, gas_used) = run(true, false);
+                assert_eq!(listed, [overridden, coinbase], "{fork:?} {query:#x}");
+                assert_eq!(
+                    (listed, gas_used),
+                    run(true, true),
+                    "traced {fork:?} {query:#x}"
+                );
+                assert_eq!(
+                    (Vec::new(), gas_used),
+                    run(false, false),
+                    "not kept {fork:?} {query:#x}"
+                );
+            }
+        }
+    }
+
+    /// An opcode one gas short of its cold access fails before the access. Its account or slot
+    /// is in the list of an execution that keeps its accesses, and nothing else about that
+    /// execution differs from one that does not: the result and the gas, the block access list,
+    /// and which accounts and slots are warm.
+    #[test]
+    fn kept_accesses_hold_a_cold_access_that_runs_out_of_gas_and_change_nothing_else() {
+        use ethrex_common::types::{AccessListEntry, block_access_list::BlockAccessListRecorder};
+
+        const COLD: u8 = 0x77;
+        let target = Address::from_low_u64_be(0x3001);
+        let sender = Address::from_low_u64_be(0x1001);
+        let cold_account = Address::repeat_byte(COLD);
+        let cold_slot = H256::from_low_u64_be(COLD.into());
+        // PUSH20 cold_account
+        let push_account = [&[0x73][..], cold_account.as_bytes()].concat();
+        let account_query = |opcode: u8| [push_account.as_slice(), &[opcode]].concat();
+        // The return and argument areas (and for CALL and CALLCODE the value) are zero, and no
+        // gas is requested.
+        let call = |opcode: u8, zeros: usize| {
+            [
+                [0x5f].repeat(zeros).as_slice(),
+                push_account.as_slice(),
+                &[0x5f, opcode],
+            ]
+            .concat()
+        };
+        let account = AccessListEntry {
+            address: cold_account,
+            storage_keys: Vec::new(),
+        };
+        let slot = AccessListEntry {
+            address: target,
+            storage_keys: vec![cold_slot],
+        };
+        let programs = [
+            ("SLOAD", vec![0x60, COLD, 0x54], &slot),
+            ("SSTORE", vec![0x5f, 0x60, COLD, 0x55], &slot),
+            ("BALANCE", account_query(0x31), &account),
+            ("EXTCODESIZE", account_query(0x3b), &account),
+            (
+                "EXTCODECOPY",
+                [&[0x5f, 0x5f, 0x5f][..], &account_query(0x3c)].concat(),
+                &account,
+            ),
+            ("EXTCODEHASH", account_query(0x3f), &account),
+            ("CALL", call(0xf1, 5), &account),
+            ("CALLCODE", call(0xf2, 5), &account),
+            ("DELEGATECALL", call(0xf4, 4), &account),
+            ("STATICCALL", call(0xfa, 4), &account),
+            ("SELFDESTRUCT", account_query(0xff), &account),
+        ];
+
+        for (name, program, listed) in programs {
+            let accounts: BTreeMap<_, RichAccountEntry> = [(
+                target,
+                (1, U256::zero(), Some(make_code(&program)), BTreeMap::new()),
+            )]
+            .into_iter()
+            .collect();
+            for fork in [Fork::Shanghai, Fork::Osaka, Fork::Amsterdam] {
+                let run = |gas_limit: u64, keep: bool| {
+                    let tx = Transaction::EIP1559Transaction(EIP1559Transaction {
+                        chain_id: 1,
+                        max_fee_per_gas: U256::from(1u64),
+                        gas_limit,
+                        to: TxKind::Call(target),
+                        ..Default::default()
+                    });
+                    let mut db = GeneralizedDatabase::new(Arc::new(RichEnvDb {
+                        sender,
+                        accounts: accounts.clone(),
+                    }));
+                    db.bal_recorder = Some(BlockAccessListRecorder::new());
+                    let mut env = Environment {
+                        origin: sender,
+                        gas_limit,
+                        block_gas_limit: 30_000_000,
+                        chain_id: U256::from(1),
+                        base_fee_per_gas: U256::from(1),
+                        tx_max_fee_per_gas: Some(U256::from(1)),
+                        gas_price: U256::from(1),
+                        ..Default::default()
+                    };
+                    env.config.fork = fork;
+                    let mut vm = VM::new(
+                        env,
+                        &mut db,
+                        &tx,
+                        crate::tracing::LevmCallTracer::disabled(),
+                        VMType::L1,
+                        ethrex_crypto::native_crypto(),
+                        None,
+                    )
+                    .unwrap();
+                    if keep {
+                        vm.keep_accesses_for_access_list();
+                    }
+                    let report = vm.execute().unwrap();
+                    let warm = (
+                        vm.substate.is_address_accessed(&cold_account),
+                        vm.is_storage_slot_accessed(&target, &cold_slot),
+                    );
+                    let list = vm.make_access_list();
+                    let block_access_list = db.bal_recorder.take().unwrap().build();
+                    ((report, warm, block_access_list), list)
+                };
+                let case = format!("{name} on {fork:?}");
+
+                // The access is the last thing the program pays for.
+                let (enough, list) = run(1_000_000, true);
+                assert!(enough.0.is_success(), "{case}: {:?}", enough.0);
+                assert_eq!(enough, run(1_000_000, false).0, "{case}");
+                assert_eq!(list, std::slice::from_ref(listed), "{case}");
+
+                let one_short = enough.0.gas_used - 1;
+                let (short, list) = run(one_short, true);
+                assert_eq!(
+                    short.0.result,
+                    crate::errors::TxResult::Revert(ExceptionalHalt::OutOfGas.into()),
+                    "{case}"
+                );
+                assert_eq!(short, run(one_short, false).0, "{case}");
+                assert_eq!(list, std::slice::from_ref(listed), "{case}");
             }
         }
     }
@@ -13396,8 +13630,8 @@ mod tests {
             let tx = Transaction::EIP1559Transaction(EIP1559Transaction {
                 chain_id: 1,
                 nonce: 0,
-                max_priority_fee_per_gas: 0,
-                max_fee_per_gas: 1,
+                max_priority_fee_per_gas: U256::from(0u64),
+                max_fee_per_gas: U256::from(1u64),
                 gas_limit,
                 to: TxKind::Call(target),
                 value: U256::from(7),

@@ -522,7 +522,7 @@ async fn depth_commit_suppression_guard_survives_async_cancellation_with_detache
     );
     let pipeline_task = tokio::spawn(run_blocks_pipeline(
         blockchain,
-        vec![dummy_block],
+        vec![Arc::new(dummy_block)],
         vec![None],
         cancel_token.clone(),
         store.clone(),
@@ -1228,4 +1228,335 @@ async fn acquire_fcu_for_snap_pivot_retries_transient_inconclusive_and_honors_ca
         "fcu_epoch advance must abort the 250ms Inconclusive retry backoff promptly (elapsed={:?})",
         t_epoch.elapsed()
     );
+}
+
+fn shared_snap_target(epoch: u64, rev: u64, head: H256) -> crate::sync_manager::SharedSyncTarget {
+    Arc::new(arc_swap::ArcSwap::from_pointee(
+        crate::sync_manager::SyncTargetState {
+            rev,
+            epoch,
+            head,
+            is_explicit_fcu: true,
+        },
+    ))
+}
+
+fn move_snap_target(
+    target: &crate::sync_manager::SharedSyncTarget,
+    epoch: u64,
+    rev: u64,
+    head: H256,
+) {
+    target.store(Arc::new(crate::sync_manager::SyncTargetState {
+        rev,
+        epoch,
+        head,
+        is_explicit_fcu: true,
+    }));
+}
+
+/// A newer target that ends the pivot's ancestry walk, while the walk waits to ask another peer
+/// for a head nobody serves, is walked right away, and the pivot is approved on it.
+#[tokio::test(start_paused = true)]
+async fn snap_pivot_ancestry_walks_again_from_a_target_that_moved_during_the_walk() {
+    let (store, genesis) = setup_store_with_genesis().await;
+    let pivot = store_header(&store, &genesis, 0x01).await;
+    let child = store_header(&store, &pivot, 0x02).await;
+    let epoch = store.fcu_epoch();
+    // The consensus client announced a head that neither the store nor any peer has.
+    let shared_target = shared_snap_target(epoch, 2, H256::repeat_byte(0xee));
+    let target =
+        SyncTargetGuard::with_shared_target(epoch, 1, pivot.hash(), true, shared_target.clone());
+    let mut peers = crate::sync::code_collector::tests::peerless_handler(&store);
+
+    let started = Instant::now();
+    let (outcome, ()) = tokio::join!(
+        target.acquire_fcu_for_snap_pivot(&store, Some(&mut peers), pivot.hash(), pivot.number),
+        async {
+            tokio::time::sleep(ANCESTRY_PEER_RETRY_DELAY / 2).await;
+            move_snap_target(&shared_target, epoch, 3, child.hash());
+        }
+    );
+
+    match outcome.expect("acquire the FCU lock for the pivot") {
+        SnapPivotLockOutcome::Approved(_fcu_guard, rev) => assert_eq!(rev, 3),
+        SnapPivotLockOutcome::CompetingBranch(_) => panic!("the newer target extends the pivot"),
+        SnapPivotLockOutcome::Inconclusive => panic!("the newer target must be walked again"),
+    }
+    // The first walk ends after one per-peer wait; a backoff before the second would add more.
+    assert!(
+        started.elapsed() < ANCESTRY_PEER_RETRY_DELAY * 2,
+        "the walk from the newer target must start without waiting"
+    );
+}
+
+/// A target proven to be on another branch is reported at once, without walking again.
+#[tokio::test(start_paused = true)]
+async fn snap_pivot_ancestry_reports_a_competing_branch_without_waiting() {
+    let (store, genesis) = setup_store_with_genesis().await;
+    let pivot = store_header(&store, &genesis, 0x01).await;
+    let fork = store_header(&store, &genesis, 0xf1).await;
+    let fork_head = store_header(&store, &fork, 0xf2).await;
+    let epoch = store.fcu_epoch();
+    let shared_target = shared_snap_target(epoch, 2, fork_head.hash());
+    let target = SyncTargetGuard::with_shared_target(epoch, 1, pivot.hash(), true, shared_target);
+
+    let started = Instant::now();
+    let outcome = target
+        .acquire_fcu_for_snap_pivot(&store, None, pivot.hash(), pivot.number)
+        .await
+        .expect("acquire the FCU lock for the pivot");
+
+    assert!(matches!(outcome, SnapPivotLockOutcome::CompetingBranch(_)));
+    assert_eq!(started.elapsed(), Duration::ZERO);
+}
+
+/// Cancellation, an authoritative FCU and a cleared target each end the pivot's ancestry check
+/// at once, even though the target's head is available nowhere.
+#[tokio::test(start_paused = true)]
+async fn snap_pivot_ancestry_gives_up_at_once_when_cancelled_superseded_or_cleared() {
+    let (store, genesis) = setup_store_with_genesis().await;
+    let pivot = store_header(&store, &genesis, 0x01).await;
+    let epoch = store.fcu_epoch();
+    let shared_target = shared_snap_target(epoch, 2, H256::repeat_byte(0xee));
+    let target =
+        SyncTargetGuard::with_shared_target(epoch, 1, pivot.hash(), true, shared_target.clone());
+    let started = Instant::now();
+
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    let cancelled = target
+        .clone()
+        .with_cancel_token(cancel)
+        .acquire_fcu_for_snap_pivot(&store, None, pivot.hash(), pivot.number)
+        .await
+        .expect("cancelled check");
+    assert!(matches!(cancelled, SnapPivotLockOutcome::Inconclusive));
+
+    move_snap_target(&shared_target, epoch, 3, H256::zero());
+    let cleared = target
+        .acquire_fcu_for_snap_pivot(&store, None, pivot.hash(), pivot.number)
+        .await
+        .expect("cleared target check");
+    assert!(matches!(cleared, SnapPivotLockOutcome::Inconclusive));
+
+    move_snap_target(&shared_target, epoch, 4, H256::repeat_byte(0xee));
+    store.bump_fcu_epoch();
+    let superseded = target
+        .acquire_fcu_for_snap_pivot(&store, None, pivot.hash(), pivot.number)
+        .await
+        .expect("superseded check");
+    assert!(matches!(superseded, SnapPivotLockOutcome::Inconclusive));
+
+    assert_eq!(started.elapsed(), Duration::ZERO);
+}
+
+/// Recovery's ancestry check also walks again from a newer target that ended its walk, instead
+/// of reporting that the target does not extend the cycle's head.
+#[tokio::test(start_paused = true)]
+async fn recovery_ancestry_walks_again_from_a_target_that_moved_during_the_walk() {
+    let (store, genesis) = setup_store_with_genesis().await;
+    let cycle_head = store_header(&store, &genesis, 0x01).await;
+    let child = store_header(&store, &cycle_head, 0x02).await;
+    let epoch = store.fcu_epoch();
+    let shared_target = shared_snap_target(epoch, 2, H256::repeat_byte(0xee));
+    let target = SyncTargetGuard::with_shared_target(
+        epoch,
+        1,
+        cycle_head.hash(),
+        true,
+        shared_target.clone(),
+    );
+    let mut peers = crate::sync::code_collector::tests::peerless_handler(&store);
+
+    let (outcome, ()) = tokio::join!(
+        target.acquire_fcu_if_extending_with_rev(
+            &store,
+            Some(&mut peers),
+            cycle_head.hash(),
+            cycle_head.number
+        ),
+        async {
+            tokio::time::sleep(ANCESTRY_PEER_RETRY_DELAY / 2).await;
+            move_snap_target(&shared_target, epoch, 3, child.hash());
+        }
+    );
+
+    let (_fcu_guard, rev) = outcome
+        .expect("acquire the FCU lock for recovery")
+        .expect("the newer target extends the cycle's head");
+    assert_eq!(rev, 3);
+}
+
+/// A chunk with a block EthrexDB refuses for lack of room above its durable checkpoint SHALL run
+/// again with half as many blocks, down to one; a refused single block, and any other failure,
+/// SHALL end the batch instead.
+#[test]
+fn a_chunk_refused_for_unsealed_capacity_runs_again_halved() {
+    use ethrex_storage::error::StoreError;
+
+    let over_budget =
+        || ChainError::StoreError(StoreError::OverlayBudgetExceeded { used: 2, budget: 1 });
+    let window_full = ChainError::StoreError(StoreError::RollbackWindowFull {
+        block_number: 9,
+        durable_number: 1,
+        window: 7,
+    });
+    assert_eq!(shrunk_chunk_limit(64, &over_budget()), Some(32));
+    assert_eq!(shrunk_chunk_limit(3, &over_budget()), Some(1));
+    assert_eq!(shrunk_chunk_limit(2, &window_full), Some(1));
+    assert_eq!(shrunk_chunk_limit(1, &over_budget()), None);
+    assert_eq!(
+        shrunk_chunk_limit(64, &ChainError::ParentStateNotFound),
+        None
+    );
+    assert_eq!(
+        shrunk_chunk_limit(
+            64,
+            &ChainError::StoreError(StoreError::Custom("io".to_string()))
+        ),
+        None
+    );
+}
+
+/// Materializing a chunk's head SHALL run again each time EthrexDB refuses it for lack of room
+/// and sealing frees some, SHALL stop with the refusal once sealing frees nothing, and SHALL
+/// report a sealing failure as such rather than as the refusal.
+#[test]
+fn a_refused_chunk_head_runs_again_while_sealing_frees_room() {
+    use ethrex_storage::error::StoreError;
+
+    let over_budget =
+        || ChainError::StoreError(StoreError::OverlayBudgetExceeded { used: 2, budget: 1 });
+
+    let (mut attempts, mut reliefs) = (0, 0);
+    let outcome = retry_after_relief(
+        || {
+            attempts += 1;
+            if attempts < 3 {
+                Err(over_budget())
+            } else {
+                Ok(())
+            }
+        },
+        || {
+            reliefs += 1;
+            Ok(true)
+        },
+    );
+    assert!(outcome.is_ok(), "{outcome:?}");
+    assert_eq!((attempts, reliefs), (3, 2));
+
+    let mut attempts = 0;
+    let outcome = retry_after_relief(
+        || {
+            attempts += 1;
+            Err(over_budget())
+        },
+        || Ok(false),
+    );
+    assert!(
+        matches!(
+            outcome,
+            Err(ChainError::StoreError(
+                StoreError::OverlayBudgetExceeded { .. }
+            ))
+        ),
+        "{outcome:?}"
+    );
+    assert_eq!(attempts, 1);
+
+    let outcome = retry_after_relief(
+        || Err(over_budget()),
+        || Err(StoreError::Custom("fsync failed".to_string())),
+    );
+    assert!(
+        matches!(&outcome, Err(ChainError::StoreError(StoreError::Custom(msg))) if msg == "fsync failed"),
+        "{outcome:?}"
+    );
+
+    let mut reliefs = 0;
+    let outcome = retry_after_relief(
+        || Err(ChainError::ParentStateNotFound),
+        || {
+            reliefs += 1;
+            Ok(true)
+        },
+    );
+    assert!(
+        matches!(outcome, Err(ChainError::ParentStateNotFound)),
+        "{outcome:?}"
+    );
+    assert_eq!(reliefs, 0);
+}
+
+/// When EthrexDB has no room for the next chunk, only a chain with no canonical block left to
+/// seal below the chunk's fork point SHALL end the batch as unrecoverable, which hands over to
+/// snap sync. Checkpoints paused exclusively, as while the database is copied or rewound
+/// deeply, a batch superseded while room was being made, and blocks held by other imports
+/// that alone leave nothing to seal, SHALL end it as stale, for the next sync cycle to take
+/// up; room made SHALL let the chunk run.
+#[test]
+fn only_a_chain_with_nothing_left_to_seal_ends_a_batch_as_unrecoverable() {
+    assert!(batch_end_without_room(CapacityReliefOutcome::Advanced).is_none());
+    for outcome in [
+        CapacityReliefOutcome::DeferredByPause,
+        CapacityReliefOutcome::Withdrawn,
+        CapacityReliefOutcome::DeferredByContention,
+    ] {
+        assert!(
+            matches!(
+                batch_end_without_room(outcome),
+                Some(Ok(BatchPublishOutcome::Stale))
+            ),
+            "{outcome:?}"
+        );
+    }
+    assert!(matches!(
+        batch_end_without_room(CapacityReliefOutcome::NoSealableBlocks),
+        Some(Err(SyncError::StateUnrecoverable))
+    ));
+}
+
+/// A block EthrexDB refuses for lack of room while sealing older canonical blocks to make room
+/// was deferred, by an exclusive pause, a batch superseded meanwhile, or blocks held by other
+/// imports, SHALL run again in a halved chunk while its chunk has more than one block, and SHALL
+/// then end the batch as stale, never as a failed import. Any other failure SHALL not.
+#[test]
+fn a_single_block_refused_while_sealing_is_deferred_ends_the_batch_as_stale() {
+    use ethrex_storage::error::StoreError;
+
+    let deferred = |outcome| {
+        ChainError::StoreError(StoreError::UnsealedCapacityReliefDeferred {
+            refused: Box::new(StoreError::OverlayBudgetExceeded { used: 2, budget: 1 }),
+            outcome,
+        })
+    };
+    for outcome in [
+        CapacityReliefOutcome::DeferredByPause,
+        CapacityReliefOutcome::Withdrawn,
+        CapacityReliefOutcome::DeferredByContention,
+    ] {
+        assert_eq!(
+            shrunk_chunk_limit(8, &deferred(outcome)),
+            Some(4),
+            "{outcome:?}"
+        );
+        assert_eq!(
+            shrunk_chunk_limit(1, &deferred(outcome)),
+            None,
+            "{outcome:?}"
+        );
+        assert!(
+            matches!(
+                batch_end_after_deferred_relief(&deferred(outcome)),
+                Some(Ok(BatchPublishOutcome::Stale))
+            ),
+            "{outcome:?}"
+        );
+    }
+    let over_budget =
+        ChainError::StoreError(StoreError::OverlayBudgetExceeded { used: 2, budget: 1 });
+    assert!(batch_end_after_deferred_relief(&over_budget).is_none());
+    assert!(batch_end_after_deferred_relief(&ChainError::ParentStateNotFound).is_none());
 }

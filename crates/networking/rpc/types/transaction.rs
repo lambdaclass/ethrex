@@ -33,7 +33,31 @@ pub struct RpcTransaction {
 
 impl Serialize for RpcTransaction {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let RpcTransaction {
+        RpcTransactionRef {
+            tx: &self.tx,
+            block_number: self.block_number,
+            block_hash: self.block_hash,
+            from: self.from,
+            hash: self.hash,
+            transaction_index: self.transaction_index,
+        }
+        .serialize(serializer)
+    }
+}
+
+/// What an [`RpcTransaction`] serializes as, borrowing the transaction.
+pub(crate) struct RpcTransactionRef<'a> {
+    pub(crate) tx: &'a Transaction,
+    pub(crate) block_number: Option<BlockNumber>,
+    pub(crate) block_hash: Option<BlockHash>,
+    pub(crate) from: Address,
+    pub(crate) hash: H256,
+    pub(crate) transaction_index: Option<u64>,
+}
+
+impl Serialize for RpcTransactionRef<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let RpcTransactionRef {
             tx,
             block_number,
             block_hash,
@@ -266,8 +290,8 @@ mod tests {
             Transaction::EIP1559Transaction(EIP1559Transaction {
                 chain_id: 17_000,
                 nonce: 3,
-                max_priority_fee_per_gas: 2,
-                max_fee_per_gas: 100,
+                max_priority_fee_per_gas: U256::from(2u64),
+                max_fee_per_gas: U256::from(100u64),
                 gas_limit: 40_000,
                 to: TxKind::Create,
                 value: U256::zero(),
@@ -278,8 +302,8 @@ mod tests {
             Transaction::EIP4844Transaction(EIP4844Transaction {
                 chain_id: 1,
                 nonce: 4,
-                max_priority_fee_per_gas: 1,
-                max_fee_per_gas: 50,
+                max_priority_fee_per_gas: U256::from(1u64),
+                max_fee_per_gas: U256::from(50u64),
                 gas: 21_000,
                 to: Address::repeat_byte(0x0d),
                 max_fee_per_blob_gas: U256::from(9),
@@ -290,8 +314,8 @@ mod tests {
             Transaction::EIP7702Transaction(EIP7702Transaction {
                 chain_id: 1,
                 nonce: 5,
-                max_priority_fee_per_gas: 1,
-                max_fee_per_gas: 50,
+                max_priority_fee_per_gas: U256::from(1u64),
+                max_fee_per_gas: U256::from(50u64),
                 gas_limit: 60_000,
                 to: Address::repeat_byte(0x0e),
                 authorization_list: vec![AuthorizationTuple {

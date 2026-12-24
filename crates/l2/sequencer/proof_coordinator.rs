@@ -18,7 +18,10 @@ use spawned_concurrency::{
 };
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{
+    Arc, MutexGuard,
+    atomic::{AtomicU64, Ordering},
+};
 use std::time::{Duration, Instant};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -38,6 +41,53 @@ pub trait ProofCoordinatorProtocol: Send + Sync {
     ) -> Result<(), ActorError>;
 }
 
+/// Tracks batch assignments to provers: (batch_number, prover_type) -> latest claim.
+/// In-memory only; lost on restart. Keyed per proof type so that e.g. a RISC0
+/// assignment doesn't block an SP1 prover from working on the same batch.
+type Assignments = HashMap<(u64, ProverType), Claim>;
+
+/// A prover's claim on a batch. Another prover can claim the batch once this one times out,
+/// and `id` is what tells the two claims apart.
+#[derive(Clone, Copy)]
+struct Claim {
+    id: u64,
+    claimed_at: Instant,
+    /// Which one it is of the batches sealed with its number. The ones sealed in place of it later
+    /// aren't claimed.
+    seal_generation: u64,
+}
+
+/// Added to the number of a batch without a generation in the id that a prover gets for it. No batch
+/// that has one is stored with a number this large.
+///
+/// Such a batch was sealed by an older version, and is proven by a prover of that version, which
+/// sends back the id but no generation. Without the mark, the proof is of a batch that was assigned
+/// before the upgrade, and that version could have sealed another one in place of it since.
+const NO_GENERATION: u64 = 1 << 63;
+
+/// The id that a prover gets for a batch, and sends back along with the proof.
+fn assignment_id(batch_number: u64, seal_generation: u64) -> u64 {
+    match seal_generation {
+        0 => batch_number | NO_GENERATION,
+        _ => batch_number,
+    }
+}
+
+/// The number of the batch that a proof is of, or `None` if there is no telling which one it was of
+/// the batches sealed with that number.
+fn assigned_batch(id: u64, seal_generation: u64) -> Option<u64> {
+    match seal_generation {
+        0 => id.checked_sub(NO_GENERATION),
+        _ => Some(id),
+    }
+}
+
+struct BatchToProve {
+    number: u64,
+    seal_generation: u64,
+    input: ProverInputData,
+}
+
 #[derive(Clone)]
 pub struct ProofCoordinator {
     eth_client: EthClient,
@@ -49,10 +99,8 @@ pub struct ProofCoordinator {
     aligned: bool,
     git_commit_hash: String,
     qpl_tool_path: Option<String>,
-    /// Tracks batch assignments to provers: (batch_number, prover_type) -> assignment time.
-    /// In-memory only; lost on restart. Keyed per proof type so that e.g. a RISC0
-    /// assignment doesn't block an SP1 prover from working on the same batch.
-    assignments: Arc<std::sync::Mutex<HashMap<(u64, ProverType), Instant>>>,
+    assignments: Arc<std::sync::Mutex<Assignments>>,
+    next_claim_id: Arc<AtomicU64>,
     prover_timeout: Duration,
 }
 
@@ -94,6 +142,7 @@ impl ProofCoordinator {
             aligned: config.aligned.aligned_mode,
             qpl_tool_path: config.proof_coordinator.qpl_tool_path.clone(),
             assignments: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            next_claim_id: Arc::default(),
             prover_timeout: Duration::from_millis(config.proof_coordinator.prover_timeout_ms),
         })
     }
@@ -150,68 +199,168 @@ impl ProofCoordinator {
         &self,
         commit_hash: &str,
         prover_type: ProverType,
-    ) -> Result<Option<(u64, ProverInputData)>, ProofCoordinatorError> {
-        let base_batch = 1 + self.rollup_store.get_latest_verified_batch_proof().await?.0;
+    ) -> Result<Option<BatchToProve>, ProofCoordinatorError> {
+        let (last_verified, _) = self.rollup_store.get_latest_verified_batch_proof().await?;
+        self.lock_assignments()?
+            .retain(|&(batch, _), _| batch > last_verified);
 
-        loop {
-            // Lock briefly to find and claim a candidate
-            let candidate = {
-                let mut assignments = self.assignments.lock().map_err(|_| {
-                    ProofCoordinatorError::Custom("Assignment lock poisoned".to_string())
-                })?;
-
-                assignments.retain(|&(batch, _), _| batch >= base_batch);
-
-                let now = Instant::now();
-                let mut batch = base_batch;
-                // Upper bound: there can be at most assignments.len() consecutive
-                // assigned batches for this prover type.
-                let max_batch =
-                    base_batch.saturating_add(u64::try_from(assignments.len()).unwrap_or(u64::MAX));
-
-                let key = |b| (b, prover_type);
-                while batch <= max_batch {
-                    match assignments.get(&key(batch)) {
-                        None => break,
-                        Some(&assigned_at)
-                            if now.duration_since(assigned_at) > self.prover_timeout =>
-                        {
-                            break;
-                        }
-                        Some(_) => batch += 1,
-                    }
-                }
-
-                assignments.insert(key(batch), now);
-                batch
+        // There is none after the last possible number.
+        let mut next = last_verified.checked_add(1);
+        while let Some(number) = next
+            && let Some(seal_generation) = self.rollup_store.get_seal_generation(number).await?
+        {
+            let is_assigned = {
+                let assignments = self.lock_assignments()?;
+                self.is_assigned(&assignments, number, prover_type, seal_generation)
             };
-
-            // No prover input for this version — nothing left to assign
-            let Some(input) = self
-                .rollup_store
-                .get_prover_input_by_batch_and_version(candidate, commit_hash)
-                .await?
-            else {
-                if let Ok(mut assignments) = self.assignments.lock() {
-                    assignments.remove(&(candidate, prover_type));
-                }
-                return Ok(None);
-            };
-
-            // Skip batches where this proof type already exists (keep assignment
-            // so the scan advances past it on next iteration)
-            if self
-                .rollup_store
-                .get_proof_by_batch_and_type(candidate, prover_type)
-                .await?
-                .is_some()
-            {
-                debug!("Proof for {prover_type} already exists for batch {candidate}, skipping");
+            if is_assigned {
+                next = number.checked_add(1);
                 continue;
             }
 
-            return Ok(Some((candidate, input)));
+            // No prover input for this version — nothing left to assign. Checked before
+            // claiming the batch, so that a prover of a version that did not commit it
+            // never holds it back from the ones that can prove it.
+            if !self
+                .rollup_store
+                .contains_prover_input_by_batch_and_version(number, commit_hash)
+                .await?
+            {
+                return Ok(None);
+            }
+
+            // Another prover may have claimed it since it was found unassigned.
+            let Some(claim_id) = self.claim_batch(number, prover_type, seal_generation)? else {
+                continue;
+            };
+
+            let input = self.unproved_input(number, commit_hash, prover_type).await;
+            let current = self.rollup_store.get_seal_generation(number).await;
+            match (input, current) {
+                // What was read can be of the batch that was sealed in place of the claimed one.
+                (_, Ok(current)) if current != Some(seal_generation) => {}
+                (Ok(Some(input)), Ok(_)) => {
+                    return Ok(Some(BatchToProve {
+                        number,
+                        seal_generation,
+                        input,
+                    }));
+                }
+                // Skip batches where this proof type already exists (keep assignment
+                // so the next requests advance past it)
+                (Ok(None), Ok(_)) => {
+                    debug!("Proof for {prover_type} already exists for batch {number}, skipping");
+                    next = number.checked_add(1);
+                }
+                // Release it, or no prover would get the batch until the assignment expires.
+                (Err(e), _) => {
+                    self.release_claim(number, prover_type, claim_id)?;
+                    return Err(e);
+                }
+                (_, Err(e)) => {
+                    self.release_claim(number, prover_type, claim_id)?;
+                    return Err(e.into());
+                }
+            }
         }
+        Ok(None)
+    }
+
+    /// The input of `batch` for the provers of `commit_hash`, or `None` if the batch
+    /// already has a proof of this type.
+    async fn unproved_input(
+        &self,
+        batch: u64,
+        commit_hash: &str,
+        prover_type: ProverType,
+    ) -> Result<Option<ProverInputData>, ProofCoordinatorError> {
+        if self
+            .rollup_store
+            .get_proof_by_batch_and_type(batch, prover_type)
+            .await?
+            .is_some()
+        {
+            return Ok(None);
+        }
+        self.rollup_store
+            .get_prover_input_by_batch_and_version(batch, commit_hash)
+            .await?
+            .map(Some)
+            .ok_or_else(|| {
+                ProofCoordinatorError::Custom(format!(
+                    "the prover input of batch {batch} was removed while it was being assigned"
+                ))
+            })
+    }
+
+    /// Assigns `batch` to a prover of this type and returns the id of its claim, or `None` if
+    /// one is already on it.
+    fn claim_batch(
+        &self,
+        batch: u64,
+        prover_type: ProverType,
+        seal_generation: u64,
+    ) -> Result<Option<u64>, ProofCoordinatorError> {
+        let mut assignments = self.lock_assignments()?;
+        if self.is_assigned(&assignments, batch, prover_type, seal_generation) {
+            return Ok(None);
+        }
+        let id = self.next_claim_id.fetch_add(1, Ordering::Relaxed);
+        let claim = Claim {
+            id,
+            claimed_at: Instant::now(),
+            seal_generation,
+        };
+        assignments.insert((batch, prover_type), claim);
+        Ok(Some(id))
+    }
+
+    /// Unassigns `batch` if `claim_id` is still the claim on it. If that claim timed out and
+    /// another prover took the batch since, the batch stays assigned to that prover.
+    fn release_claim(
+        &self,
+        batch: u64,
+        prover_type: ProverType,
+        claim_id: u64,
+    ) -> Result<(), ProofCoordinatorError> {
+        self.lock_assignments()?
+            .retain(|key, claim| *key != (batch, prover_type) || claim.id != claim_id);
+        Ok(())
+    }
+
+    /// Removes the assignment of a batch. The one of a batch sealed in place of it stays: another
+    /// prover is working on that one.
+    fn unassign(
+        &self,
+        batch: u64,
+        prover_type: ProverType,
+        seal_generation: u64,
+    ) -> Result<(), ProofCoordinatorError> {
+        self.lock_assignments()?.retain(|key, claim| {
+            *key != (batch, prover_type) || claim.seal_generation != seal_generation
+        });
+        Ok(())
+    }
+
+    /// Whether a prover of this type took the batch sealed with this generation, or one sealed in
+    /// place of it since, and has not timed out.
+    fn is_assigned(
+        &self,
+        assignments: &Assignments,
+        batch: u64,
+        prover_type: ProverType,
+        seal_generation: u64,
+    ) -> bool {
+        assignments.get(&(batch, prover_type)).is_some_and(|claim| {
+            claim.seal_generation >= seal_generation
+                && claim.claimed_at.elapsed() <= self.prover_timeout
+        })
+    }
+
+    fn lock_assignments(&self) -> Result<MutexGuard<'_, Assignments>, ProofCoordinatorError> {
+        self.assignments
+            .lock()
+            .map_err(|_| ProofCoordinatorError::Custom("Assignment lock poisoned".to_string()))
     }
 
     async fn handle_request(
@@ -234,8 +383,7 @@ impl ProofCoordinator {
         }
 
         // Step 2: Find the next unassigned batch for this prover.
-        let Some((batch_to_prove, input)) =
-            self.next_batch_to_assign(&commit_hash, prover_type).await?
+        let Some(batch_to_prove) = self.next_batch_to_assign(&commit_hash, prover_type).await?
         else {
             // Distinguish "wrong version" from "no work available" so the
             // prover client knows whether its binary is outdated.
@@ -254,9 +402,15 @@ impl ProofCoordinator {
         } else {
             ProofFormat::Groth16
         };
-        let response = ProofData::input_response(batch_to_prove, input, format);
+        let batch_number = batch_to_prove.number;
+        let response = ProofData::input_response(
+            assignment_id(batch_number, batch_to_prove.seal_generation),
+            batch_to_prove.input,
+            format,
+            batch_to_prove.seal_generation,
+        );
         send_response(stream, &response).await?;
-        info!("InputResponse sent for batch number: {batch_to_prove}");
+        info!("InputResponse sent for batch number: {batch_number}");
 
         Ok(())
     }
@@ -264,13 +418,36 @@ impl ProofCoordinator {
     async fn handle_submit(
         &self,
         stream: &mut TcpStream,
-        batch_number: u64,
+        id: u64,
         proof_bytes: ProverOutput,
+        seal_generation: u64,
     ) -> Result<(), ProofCoordinatorError> {
-        info!("ProofSubmit received for batch number: {batch_number}");
-
-        // Check if we have a proof for this batch and prover type
         let prover_type = proof_bytes.prover_type();
+        if let Some(batch_number) = assigned_batch(id, seal_generation) {
+            info!("ProofSubmit received for batch number: {batch_number}");
+            self.store_proof(batch_number, prover_type, proof_bytes, seal_generation)
+                .await?;
+        } else {
+            warn!(
+                batch_number = id,
+                ?prover_type,
+                "Dropping a proof that was assigned by an older version: its batch may have been replaced since"
+            );
+        }
+
+        send_response(stream, &ProofData::proof_submit_ack(id)).await?;
+        info!("ProofSubmit ACK sent");
+        Ok(())
+    }
+
+    async fn store_proof(
+        &self,
+        batch_number: u64,
+        prover_type: ProverType,
+        proof_bytes: ProverOutput,
+        seal_generation: u64,
+    ) -> Result<(), ProofCoordinatorError> {
+        // Check if we have a proof for this batch and prover type
         if self
             .rollup_store
             .get_proof_by_batch_and_type(batch_number, prover_type)
@@ -284,30 +461,41 @@ impl ProofCoordinator {
             );
         } else {
             metrics!(if let Ok(assignments) = self.assignments.lock()
-                && let Some(&assigned_at) = assignments.get(&(batch_number, prover_type))
+                && let Some(claim) = assignments.get(&(batch_number, prover_type))
+                && claim.seal_generation == seal_generation
             {
                 let proving_time: i64 =
-                    assigned_at.elapsed().as_secs().try_into().map_err(|_| {
-                        ProofCoordinatorError::InternalError(
-                            "failed to convert proving time to i64".to_string(),
-                        )
-                    })?;
+                    claim
+                        .claimed_at
+                        .elapsed()
+                        .as_secs()
+                        .try_into()
+                        .map_err(|_| {
+                            ProofCoordinatorError::InternalError(
+                                "failed to convert proving time to i64".to_string(),
+                            )
+                        })?;
                 METRICS.set_batch_proving_time(batch_number, proving_time)?;
             });
-            self.rollup_store
-                .store_proof_by_batch_and_type(batch_number, prover_type, proof_bytes)
+            let is_stored = self
+                .rollup_store
+                .store_proof_by_batch_and_type(
+                    batch_number,
+                    seal_generation,
+                    prover_type,
+                    proof_bytes,
+                )
                 .await?;
+            if !is_stored {
+                warn!(
+                    ?batch_number,
+                    ?prover_type,
+                    "Dropping the proof of a batch that was replaced while it was being proven"
+                );
+            }
         }
 
-        // Remove the assignment for this (batch, prover_type)
-        if let Ok(mut assignments) = self.assignments.lock() {
-            assignments.remove(&(batch_number, prover_type));
-        }
-
-        let response = ProofData::proof_submit_ack(batch_number);
-        send_response(stream, &response).await?;
-        info!("ProofSubmit ACK sent");
-        Ok(())
+        self.unassign(batch_number, prover_type, seal_generation)
     }
 
     async fn handle_setup(
@@ -427,12 +615,13 @@ impl ConnectionHandler {
                     }
                 }
                 Ok(ProofData::ProofSubmit {
-                    id: batch_number,
+                    id,
                     proof: proof_bytes,
+                    seal_generation,
                 }) => {
                     if let Err(e) = self
                         .proof_coordinator
-                        .handle_submit(&mut stream, batch_number, proof_bytes)
+                        .handle_submit(&mut stream, id, proof_bytes, seal_generation)
                         .await
                     {
                         error!("Failed to handle ProofSubmit: {e}");
@@ -475,4 +664,532 @@ async fn send_response(
         .await
         .map_err(ProofCoordinatorError::ConnectionError)?;
     Ok(())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use ethrex_common::types::batch::Batch;
+    use ethrex_l2_common::prover::ProofBytes;
+    use ethrex_storage_rollup::{EngineTypeRollup, SQLStore};
+
+    const VERSION: &str = "version";
+    const PROVER: ProverType = ProverType::Exec;
+
+    async fn coordinator() -> ProofCoordinator {
+        coordinator_with(StoreRollup::default()).await
+    }
+
+    async fn coordinator_with(rollup_store: StoreRollup) -> ProofCoordinator {
+        rollup_store.init().await.unwrap();
+        // Nothing is asked to L1.
+        let rpc_url = "http://127.0.0.1:1";
+        ProofCoordinator {
+            eth_client: EthClient::new(rpc_url.parse().unwrap()).unwrap(),
+            on_chain_proposer_address: Address::zero(),
+            rollup_store,
+            rpc_url: rpc_url.to_owned(),
+            tdx_private_key: None,
+            needed_proof_types: vec![PROVER],
+            aligned: false,
+            git_commit_hash: VERSION.to_owned(),
+            qpl_tool_path: None,
+            assignments: Default::default(),
+            next_claim_id: Default::default(),
+            prover_timeout: Duration::from_secs(3600),
+        }
+    }
+
+    /// Seals a batch with a single block and this input, in place of the one with its number.
+    async fn seal(coordinator: &ProofCoordinator, number: u64, elasticity_multiplier: u64) {
+        let batch = Batch {
+            number,
+            first_block: number,
+            last_block: number,
+            ..Default::default()
+        };
+        let input = ProverInputData {
+            blocks: Vec::new(),
+            execution_witness: Default::default(),
+            elasticity_multiplier,
+            blob_commitment: [0; 48],
+            blob_proof: [0; 48],
+            fee_configs: Vec::new(),
+        };
+        coordinator
+            .rollup_store
+            .seal_batch_with_prover_input(batch, VERSION, input)
+            .await
+            .unwrap();
+    }
+
+    fn proof(byte: u8) -> ProverOutput {
+        ProverOutput::Proof(ProofBytes {
+            prover_type: PROVER,
+            proof: vec![byte],
+        })
+    }
+
+    async fn stored_proof(coordinator: &ProofCoordinator, number: u64) -> Option<Vec<u8>> {
+        let proof = coordinator
+            .rollup_store
+            .get_proof_by_batch_and_type(number, PROVER)
+            .await
+            .unwrap()?;
+        let ProverOutput::Proof(proof) = proof else {
+            panic!("another kind of proof");
+        };
+        Some(proof.proof)
+    }
+
+    /// Sends `message` to the coordinator as a prover does, and returns the response.
+    async fn send(coordinator: &ProofCoordinator, message: &[u8]) -> ProofData<ProverInputData> {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut prover = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        prover.write_all(message).await.unwrap();
+        prover.shutdown().await.unwrap();
+        let (stream, _) = listener.accept().await.unwrap();
+        ConnectionHandler::new(coordinator.clone())
+            .handle_connection(Arc::new(stream))
+            .await
+            .unwrap();
+        let mut response = Vec::new();
+        prover.read_to_end(&mut response).await.unwrap();
+        serde_json::from_slice(&response).unwrap()
+    }
+
+    /// The number, the generation and the input of the batch that a prover gets, if there is any.
+    async fn request(coordinator: &ProofCoordinator) -> Option<(u64, u64, u64)> {
+        let request = ProofData::<ProverInputData>::input_request(VERSION.to_owned(), PROVER);
+        let request = serde_json::to_vec(&request).unwrap();
+        let ProofData::InputResponse {
+            id,
+            input,
+            seal_generation,
+            ..
+        } = send(coordinator, &request).await
+        else {
+            panic!("not an input");
+        };
+        Some((id?, seal_generation, input?.elasticity_multiplier))
+    }
+
+    async fn submit(coordinator: &ProofCoordinator, number: u64, generation: u64, byte: u8) {
+        let proof = ProofData::<ProverInputData>::proof_submit(number, proof(byte), generation);
+        let response = send(coordinator, &serde_json::to_vec(&proof).unwrap()).await;
+        // Otherwise the prover would take it for an error.
+        assert!(matches!(response, ProofData::ProofSubmitACK { id } if id == number));
+    }
+
+    /// Stored for the new batch, the proof would keep every prover from proving it.
+    #[tokio::test]
+    async fn the_proof_of_a_replaced_batch_is_not_taken_for_the_new_one() {
+        // The new batch can be assigned to another prover before the first one ends, or after.
+        for is_reassigned_first in [true, false] {
+            let coordinator = coordinator().await;
+            seal(&coordinator, 1, 10).await;
+            let Some((1, replaced, 10)) = request(&coordinator).await else {
+                panic!("batch 1 has to be proven");
+            };
+            assert_eq!(request(&coordinator).await, None, "it is assigned");
+
+            seal(&coordinator, 1, 20).await;
+            let current = if is_reassigned_first {
+                let current = request(&coordinator).await;
+                submit(&coordinator, 1, replaced, 1).await;
+                // Its prover goes on with it.
+                assert_eq!(request(&coordinator).await, None);
+                current
+            } else {
+                submit(&coordinator, 1, replaced, 1).await;
+                request(&coordinator).await
+            };
+
+            assert_eq!(stored_proof(&coordinator, 1).await, None);
+            let Some((1, current, 20)) = current else {
+                panic!("the new batch has to be proven: {current:?}");
+            };
+            assert!(current > replaced);
+            submit(&coordinator, 1, current, 2).await;
+            assert_eq!(stored_proof(&coordinator, 1).await, Some(vec![2]));
+            // Not even now.
+            submit(&coordinator, 1, replaced, 1).await;
+            assert_eq!(stored_proof(&coordinator, 1).await, Some(vec![2]));
+            assert_eq!(request(&coordinator).await, None);
+        }
+    }
+
+    /// Nobody proves the batch that was sealed last if its number goes on being taken for proven.
+    #[tokio::test]
+    async fn a_batch_sealed_in_place_of_a_proven_one_is_assigned() {
+        let coordinator = coordinator().await;
+        for number in [1, 2] {
+            seal(&coordinator, number, 10).await;
+            let (assigned, generation, _) = request(&coordinator).await.unwrap();
+            assert_eq!(assigned, number);
+            submit(&coordinator, number, generation, 1).await;
+        }
+        // It goes through the proven ones, and remembers them.
+        assert_eq!(request(&coordinator).await, None);
+
+        seal(&coordinator, 1, 20).await;
+        let (number, generation, input) = request(&coordinator).await.unwrap();
+        assert_eq!((number, input), (1, 20));
+        submit(&coordinator, 1, generation, 2).await;
+        assert_eq!(stored_proof(&coordinator, 1).await, Some(vec![2]));
+        // It was removed along with the one it came after.
+        assert_eq!(request(&coordinator).await, None);
+        assert_eq!(stored_proof(&coordinator, 2).await, None);
+    }
+
+    #[tokio::test]
+    async fn provers_get_different_batches_until_their_time_is_over() {
+        let mut coordinator = coordinator().await;
+        for number in [1, 2] {
+            seal(&coordinator, number, number).await;
+        }
+        for number in [1, 2] {
+            let (assigned, _, input) = request(&coordinator).await.unwrap();
+            assert_eq!((assigned, input), (number, number));
+        }
+        assert_eq!(request(&coordinator).await, None);
+
+        coordinator.prover_timeout = Duration::ZERO;
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        let (assigned, _, _) = request(&coordinator).await.unwrap();
+        assert_eq!(assigned, 1);
+    }
+
+    /// L1 can reject a proof, which is deleted then.
+    #[tokio::test]
+    async fn a_batch_whose_proof_is_deleted_is_assigned_again_at_once() {
+        let coordinator = coordinator().await;
+        seal(&coordinator, 1, 10).await;
+        let (_, generation, _) = request(&coordinator).await.unwrap();
+        submit(&coordinator, 1, generation, 1).await;
+        coordinator
+            .rollup_store
+            .delete_proof_by_batch_and_type(1, PROVER)
+            .await
+            .unwrap();
+        assert_eq!(request(&coordinator).await, Some((1, generation, 10)));
+    }
+
+    /// Its input and its generation are read one after the other.
+    #[test]
+    fn a_batch_being_replaced_is_assigned_with_its_own_input() {
+        use futures::executor::block_on;
+
+        let coordinator = block_on(coordinator());
+        let seals = 20_000;
+        block_on(seal(&coordinator, 1, 0));
+        let first = block_on(coordinator.rollup_store.get_seal_generation(1));
+        let first = first.unwrap().unwrap();
+        std::thread::scope(|scope| {
+            let committer = scope.spawn(|| {
+                // The input of each batch is how many were sealed before it.
+                for input in 1..=seals {
+                    block_on(seal(&coordinator, 1, input));
+                }
+            });
+            let mut last_generation = first - 1;
+            while last_generation < first + seals {
+                let has_ended = committer.is_finished();
+                let assigned = block_on(coordinator.next_batch_to_assign(VERSION, PROVER)).unwrap();
+                let Some(assigned) = assigned else {
+                    // Every batch is assigned once.
+                    assert!(!has_ended, "the last one is {last_generation}");
+                    continue;
+                };
+                let generation = assigned.seal_generation;
+                assert_eq!(assigned.input.elasticity_multiplier, generation - first);
+                assert!(generation > last_generation);
+                last_generation = generation;
+            }
+        });
+    }
+
+    /// What the prover of an older version makes of the input that it gets, and the proof that it
+    /// sends. It knows nothing about generations.
+    async fn request_as_older_version(coordinator: &ProofCoordinator) -> Option<(u64, u64)> {
+        let (id, _, input) = request(coordinator).await?;
+        Some((id, input))
+    }
+
+    async fn submit_as_older_version(coordinator: &ProofCoordinator, id: u64, byte: u8) {
+        let submit = ProofData::<ProverInputData>::proof_submit(id, proof(byte), 0);
+        let mut submit = serde_json::to_value(&submit).unwrap();
+        let fields = submit
+            .get_mut("ProofSubmit")
+            .and_then(|v| v.as_object_mut());
+        assert!(fields.unwrap().remove("seal_generation").is_some());
+        let response = send(coordinator, &serde_json::to_vec(&submit).unwrap()).await;
+        assert!(matches!(response, ProofData::ProofSubmitACK { id: sent } if sent == id));
+    }
+
+    /// Only the provers of the version that sealed a batch can prove it. One of them can still be
+    /// working on a batch that was replaced before the upgrade.
+    #[tokio::test]
+    async fn a_batch_of_an_older_version_is_proven_after_the_upgrade_but_not_with_an_earlier_proof()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rollup_store");
+        let store = StoreRollup::new(&path, EngineTypeRollup::SQL).unwrap();
+        seal(&coordinator_with(store).await, 1, 10).await;
+        let database = SQLStore::new(&path).unwrap();
+        let drop = "DROP TABLE seal_generations";
+        database.query(drop, ()).await.unwrap();
+        let store = StoreRollup::new(&path, EngineTypeRollup::SQL).unwrap();
+        let coordinator = coordinator_with(store).await;
+
+        // Of the batch that it had, or of another one that it was sealed in place of.
+        submit_as_older_version(&coordinator, 1, 1).await;
+        assert_eq!(stored_proof(&coordinator, 1).await, None);
+
+        let (id, 10) = request_as_older_version(&coordinator).await.unwrap() else {
+            panic!("another batch");
+        };
+        assert_eq!(request(&coordinator).await, None, "it is assigned");
+        // It doesn't free the batch for another prover either.
+        submit_as_older_version(&coordinator, 1, 1).await;
+        assert_eq!(request(&coordinator).await, None, "it is assigned");
+        assert_eq!(stored_proof(&coordinator, 1).await, None);
+        submit_as_older_version(&coordinator, id, 2).await;
+        assert_eq!(stored_proof(&coordinator, 1).await, Some(vec![2]));
+
+        // The one that is sealed in place of it now has a generation.
+        seal(&coordinator, 1, 20).await;
+        for id in [1, id] {
+            submit_as_older_version(&coordinator, id, 3).await;
+            assert_eq!(stored_proof(&coordinator, 1).await, None);
+        }
+        let (1, generation, 20) = request(&coordinator).await.unwrap() else {
+            panic!("another batch");
+        };
+        assert_ne!(generation, 0);
+        submit(&coordinator, 1, generation, 4).await;
+        assert_eq!(stored_proof(&coordinator, 1).await, Some(vec![4]));
+    }
+
+    /// The batches of the new store have the same numbers.
+    #[tokio::test]
+    async fn the_proof_of_a_batch_of_a_store_that_was_lost_is_not_taken_for_another_one() {
+        let dir = tempfile::tempdir().unwrap();
+        for engine in [EngineTypeRollup::InMemory, EngineTypeRollup::SQL] {
+            let start = async |name: &str| {
+                let store = StoreRollup::new(&dir.path().join(name), engine).unwrap();
+                let coordinator = coordinator_with(store).await;
+                seal(&coordinator, 1, 10).await;
+                coordinator
+            };
+            let (_, lost, _) = request(&start("lost").await).await.unwrap();
+
+            let coordinator = start("new").await;
+            submit(&coordinator, 1, lost, 1).await;
+
+            assert_eq!(stored_proof(&coordinator, 1).await, None);
+            let (_, generation, _) = request(&coordinator).await.unwrap();
+            submit(&coordinator, 1, generation, 2).await;
+            assert_eq!(stored_proof(&coordinator, 1).await, Some(vec![2]));
+        }
+    }
+
+    #[tokio::test]
+    async fn there_is_no_batch_to_prove_after_the_last_number() {
+        for is_proven in [false, true] {
+            let coordinator = coordinator().await;
+            seal(&coordinator, u64::MAX, 10).await;
+            let verified = async |number| {
+                let store = &coordinator.rollup_store;
+                let stored = store.set_latest_verified_batch_proof(number, 0);
+                stored.await.unwrap();
+            };
+            verified(u64::MAX - 1).await;
+            let (u64::MAX, generation, 10) = request(&coordinator).await.unwrap() else {
+                panic!("another batch");
+            };
+            if is_proven {
+                submit(&coordinator, u64::MAX, generation, 1).await;
+            }
+            // The first request goes through the proven one, and the next through the assigned one.
+            for _ in 0..2 {
+                assert_eq!(request(&coordinator).await, None);
+            }
+
+            verified(u64::MAX).await;
+            assert_eq!(request(&coordinator).await, None);
+        }
+    }
+
+    /// The version that wrote the archive, when fee caps were `u64`.
+    const PREVIOUS_VERSION: &str = "rkyv-0.8.15";
+
+    /// A coordinator of a newer version, over a copy of a rollup store whose batches 1 and 2
+    /// were stored by [`PREVIOUS_VERSION`].
+    async fn upgraded_coordinator(dir: &tempfile::TempDir) -> ProofCoordinator {
+        let path = dir.path().join("rollup.db");
+        std::fs::copy(
+            concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../fixtures/rollup_store/prover_inputs_rkyv_0_8_15.sqlite"
+            ),
+            &path,
+        )
+        .unwrap();
+        let rollup_store = StoreRollup::new(&path, EngineTypeRollup::SQL).unwrap();
+        // The archive has only the inputs, and that version stored them for the batches it sealed.
+        SQLStore::new(&path)
+            .unwrap()
+            .query(
+                "INSERT INTO state_roots VALUES (1, zeroblob(32)), (2, zeroblob(32))",
+                (),
+            )
+            .await
+            .unwrap()
+            .next()
+            .await
+            .unwrap();
+        ProofCoordinator {
+            eth_client: EthClient::new("http://localhost:8545".parse().unwrap()).unwrap(),
+            on_chain_proposer_address: Address::zero(),
+            rollup_store,
+            rpc_url: String::new(),
+            tdx_private_key: None,
+            needed_proof_types: vec![ProverType::Exec],
+            aligned: false,
+            git_commit_hash: "upgraded".to_string(),
+            qpl_tool_path: None,
+            assignments: Arc::default(),
+            next_claim_id: Arc::default(),
+            prover_timeout: Duration::from_secs(600),
+        }
+    }
+
+    fn assigned_batches(coordinator: &ProofCoordinator) -> Vec<u64> {
+        let assignments = coordinator.assignments.lock().unwrap();
+        let mut batches: Vec<u64> = assignments.keys().map(|(batch, _)| *batch).collect();
+        batches.sort();
+        batches
+    }
+
+    /// Batches committed before an upgrade are proved by the previous version's prover,
+    /// which the upgraded coordinator serves from the rows that version stored.
+    #[tokio::test]
+    async fn the_previous_versions_prover_gets_its_batches_after_an_upgrade() {
+        let dir = tempfile::tempdir().unwrap();
+        let coordinator = upgraded_coordinator(&dir).await;
+
+        // A prover of the new version has nothing to prove and holds no batch back.
+        let assigned = coordinator
+            .next_batch_to_assign("upgraded", ProverType::Exec)
+            .await
+            .unwrap();
+        assert!(assigned.is_none());
+        assert_eq!(assigned_batches(&coordinator), Vec::<u64>::new());
+
+        for (batch, blocks) in [(1, vec![1_265_656]), (2, vec![42])] {
+            let assigned = coordinator
+                .next_batch_to_assign(PREVIOUS_VERSION, ProverType::Exec)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!((assigned.number, assigned.seal_generation), (batch, 0));
+            let blocks_to_prove = assigned.input.blocks.iter();
+            let numbers: Vec<u64> = blocks_to_prove.map(|b| b.header.number).collect();
+            assert_eq!(numbers, blocks);
+        }
+        assert_eq!(assigned_batches(&coordinator), vec![1, 2]);
+    }
+
+    /// A row that cannot be decoded fails the request, but does not leave the batch assigned
+    /// to a prover that never got it.
+    #[tokio::test]
+    async fn a_batch_whose_input_fails_to_decode_is_not_left_assigned() {
+        let dir = tempfile::tempdir().unwrap();
+        let coordinator = upgraded_coordinator(&dir).await;
+        let raw_store = SQLStore::new(dir.path().join("rollup.db")).unwrap();
+        raw_store
+            .query(
+                "UPDATE batch_prover_input SET prover_input = X'00' WHERE batch = 1",
+                (),
+            )
+            .await
+            .unwrap()
+            .next()
+            .await
+            .unwrap();
+
+        let result = coordinator
+            .next_batch_to_assign(PREVIOUS_VERSION, ProverType::Exec)
+            .await;
+        assert!(matches!(
+            result,
+            Err(ProofCoordinatorError::FailedAccessingRollupStore(_))
+        ));
+        assert_eq!(assigned_batches(&coordinator), Vec::<u64>::new());
+    }
+
+    /// A prover whose claim times out while its input is still being read, and whose read then
+    /// fails, leaves alone the claim of the prover that took the batch in the meantime.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_read_keeps_the_claim_that_replaced_an_expired_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut coordinator = upgraded_coordinator(&dir).await;
+        coordinator.prover_timeout = Duration::from_millis(1);
+        // Reading an input now takes SQLite a count to ten million, and gives a row that does
+        // not decode. Checking that there is one does not read it.
+        let raw_store = SQLStore::new(dir.path().join("rollup.db")).unwrap();
+        for statement in [
+            "ALTER TABLE batch_prover_input RENAME TO stored_prover_input",
+            "CREATE VIEW batch_prover_input AS SELECT batch, prover_version, (
+                WITH RECURSIVE counter(n) AS (
+                    SELECT 1 UNION ALL SELECT n + 1 FROM counter LIMIT 10000000
+                )
+                SELECT CASE WHEN count(*) > 0 THEN X'00' END FROM counter
+            ) AS prover_input FROM stored_prover_input",
+        ] {
+            let mut rows = raw_store.query(statement, ()).await.unwrap();
+            rows.next().await.unwrap();
+        }
+
+        let slow_request = tokio::spawn({
+            let coordinator = coordinator.clone();
+            async move {
+                coordinator
+                    .next_batch_to_assign(PREVIOUS_VERSION, ProverType::Exec)
+                    .await
+            }
+        });
+        while assigned_batches(&coordinator).is_empty() {
+            assert!(!slow_request.is_finished());
+            tokio::task::yield_now().await;
+        }
+        let newer_claim = loop {
+            if let Some(id) = coordinator.claim_batch(1, ProverType::Exec, 0).unwrap() {
+                break id;
+            }
+        };
+        assert!(!slow_request.is_finished());
+
+        assert!(matches!(
+            slow_request.await.unwrap(),
+            Err(ProofCoordinatorError::FailedAccessingRollupStore(_))
+        ));
+        let claim_id = |batch| {
+            let assignments = coordinator.assignments.lock().unwrap();
+            assignments
+                .get(&(batch, ProverType::Exec))
+                .map(|claim| claim.id)
+        };
+        assert_eq!(claim_id(1), Some(newer_claim));
+
+        // The newer claim's own failure does release the batch.
+        coordinator
+            .release_claim(1, ProverType::Exec, newer_claim)
+            .unwrap();
+        assert_eq!(claim_id(1), None);
+    }
 }

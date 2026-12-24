@@ -56,6 +56,7 @@ use ethereum_types::H256;
 use ethrex_crypto::{Crypto, NativeCrypto};
 use ethrex_rlp::constants::RLP_NULL;
 use ethrex_rlp::encode::RLPEncode;
+use ethrex_rlp::error::RLPDecodeError;
 
 #[cfg(feature = "std")]
 use rustc_hash::FxHashSet;
@@ -248,6 +249,12 @@ impl Trie {
     ///   become inconsistent.
     pub fn db(&self) -> &dyn TrieDB {
         self.db.as_ref()
+    }
+
+    /// The database the trie reads its nodes from, giving up the trie and anything it holds in
+    /// memory.
+    pub fn into_db(self) -> Box<dyn TrieDB> {
+        self.db
     }
 
     /// Drops the backing [`TrieDB`] synchronously on the caller's thread and returns only the
@@ -1052,8 +1059,14 @@ impl Trie {
 
             let mut node_path: FxHashSet<_> = Default::default();
             for path in paths {
-                let mut nodes = self.get_proof(path)?;
-                nodes.swap_remove(0);
+                let mut nodes = self.get_proof(path)?.into_iter();
+                // The root comes first, unless it left the database since it was read above:
+                // a proof without it would be incomplete.
+                if nodes.next().is_none() {
+                    return Err(TrieError::InconsistentTree(Box::new(
+                        InconsistentTreeError::RootNotFoundNoHash,
+                    )));
+                }
                 node_path.extend(nodes);
             }
 
@@ -1393,17 +1406,45 @@ impl Trie {
 
     /// Obtain the encoded node given its path.
     /// Allows usage of full paths (byte slice of 32 bytes) or compact-encoded nibble slices (with length lower than 32)
+    /// An empty slice names the root. Any other slice that is not a canonical compact encoding is an error.
+    ///
+    /// 32 bytes are always read as a full path, but they are also the length of a compact-encoded path of 62 or 63
+    /// nibbles. Use [`get_node_by_compact_path`](Self::get_node_by_compact_path) for a path known to be compact-encoded.
     pub fn get_node(&self, partial_path: &PathRLP) -> Result<Vec<u8>, TrieError> {
-        // Convert compact-encoded nibbles into a byte slice if necessary
-        let partial_path = match partial_path.len() {
-            // Compact-encoded nibbles
-            n if n < 32 => Nibbles::decode_compact(partial_path),
+        match partial_path.len() {
+            // Compact-encoded nibbles, or the root selector
+            n if n < 32 => self.get_node_by_compact_path(partial_path),
             // Full path (No conversion needed)
-            32 => Nibbles::from_bytes(partial_path),
+            32 => self.get_node_at(Nibbles::from_bytes(partial_path)),
             // We won't handle paths with length over 32
-            _ => return Ok(vec![]),
-        };
+            _ => Ok(vec![]),
+        }
+    }
 
+    /// Obtain the encoded node at a compact-encoded path, whatever its length, or an empty vector if there is none.
+    /// A `snap/1` request names its trie nodes this way, down to the 64 nibbles (33 bytes) of a leaf below a branch
+    /// on the last nibble of the key.
+    /// An empty slice names the root. Any other slice that is not a canonical compact encoding is an error, and so is
+    /// a path of more than 64 nibbles, which no key has. A peer chooses the length of a path and each of its bytes
+    /// takes two once decoded, so a path that is too long is refused before it is decoded.
+    pub fn get_node_by_compact_path(&self, compact_path: &[u8]) -> Result<Vec<u8>, TrieError> {
+        let path = match compact_path {
+            [] => Nibbles::default(),
+            [flags, pairs @ ..] => {
+                // An odd path has its first nibble next to the flags.
+                let is_odd = flags & 0x10 != 0;
+                let max_pairs = if is_odd { 31 } else { 32 };
+                if pairs.len() > max_pairs {
+                    return Err(RLPDecodeError::InvalidLength.into());
+                }
+                Nibbles::try_decode_compact(compact_path)?
+            }
+        };
+        self.get_node_at(path)
+    }
+
+    /// Obtain the encoded node at `path`, or an empty vector if there is none.
+    fn get_node_at(&self, path: Nibbles) -> Result<Vec<u8>, TrieError> {
         #[allow(clippy::as_conversions, clippy::indexing_slicing)]
         fn get_node_inner(
             db: &dyn TrieDB,
@@ -1480,12 +1521,7 @@ impl Trie {
         // Fetch node
         if self.root.is_valid() {
             let root_node = self.get_root_node(Default::default())?;
-            get_node_inner(
-                self.db.as_ref(),
-                Default::default(),
-                &root_node,
-                partial_path,
-            )
+            get_node_inner(self.db.as_ref(), Default::default(), &root_node, path)
         } else {
             Ok(Vec::new())
         }
@@ -2082,6 +2118,206 @@ impl From<Trie> for ProofTrie {
 mod tests {
     use super::*;
     use ethrex_crypto::keccak::keccak_hash;
+
+    /// A 32-byte key starting with `prefix`.
+    fn key(prefix: [u8; 2]) -> H256 {
+        let mut key = [0; 32];
+        key[..2].copy_from_slice(&prefix);
+        H256(key)
+    }
+
+    /// The answer of a hostile peer to a range from 0x15.. in a trie with the keys 0x12.. and
+    /// 0x70..: made-up `keys`. The leaf of 0x12.. hangs from nibble 1 and lies before the start,
+    /// so the proof names it by its hash at a path that the keys 0x15.. also go through.
+    fn verify_range_with_keys_through_an_external_hash(keys: &[H256]) -> Result<bool, TrieError> {
+        let start = key([0x15, 0]);
+        let mut trie = Trie::new_temp();
+        for key in [[0x12, 0], [0x70, 0]].map(key) {
+            trie.insert(key.0.to_vec(), vec![0xab; 40]).expect("insert");
+        }
+        let root = trie.hash_no_commit(&NativeCrypto);
+        let mut proof = trie.get_proof(&start.0).expect("proof");
+        proof.extend(trie.get_proof(&key([0x70, 0]).0).expect("proof"));
+        let values = vec![vec![0xab; 40]; keys.len()];
+        verify_range(root, &start, keys, &values, &proof)
+    }
+
+    /// The hash named by the proof lands inside the leaf of a key, inside the extension shared by
+    /// two keys, or on the child of a branch.
+    #[test]
+    fn range_with_keys_through_an_external_hash_is_rejected() {
+        let keys = [key([0x15, 0x34]), key([0x15, 0x35]), key([0x70, 0])];
+        for keys in [&keys[..1], &keys[..2], &keys[1..]] {
+            assert!(
+                matches!(
+                    verify_range_with_keys_through_an_external_hash(keys),
+                    Err(TrieError::Verify(_))
+                ),
+                "{keys:?}"
+            );
+        }
+        // Without them, the range is the one that the trie holds from the start on.
+        let keys = [key([0x70, 0])];
+        assert!(!verify_range_with_keys_through_an_external_hash(&keys).expect("honest range"));
+    }
+
+    /// A partial path names a node by its canonical compact encoding, and the empty slice names
+    /// the root. Any other encoding is an error, not another node.
+    #[test]
+    fn get_node_rejects_a_path_that_is_not_a_hex_prefix_encoding() {
+        let mut trie = Trie::new_temp();
+        for key in [[0x12, 0], [0x19, 0], [0x60, 0]].map(key) {
+            trie.insert(key.0.to_vec(), vec![0xab; 40]).expect("insert");
+        }
+        trie.hash_no_commit(&NativeCrypto);
+        let proof = trie.get_proof(&key([0x19, 0]).0).expect("proof");
+        // The root, the branch under nibble 1 and the leaf of 0x19..
+        assert_eq!(trie.get_node(&vec![]).expect("root"), proof[0]);
+        assert_eq!(trie.get_node(&vec![0x00]).expect("root"), proof[0]);
+        assert_eq!(trie.get_node(&vec![0x11]).expect("branch"), proof[1]);
+        assert_eq!(trie.get_node(&vec![0x00, 0x19]).expect("leaf"), proof[2]);
+        for path in [
+            // A first nibble above 3.
+            &[0x40][..],
+            &[0x51],
+            &[0xf0, 0x19],
+            // An even path whose padding nibble is not 0.
+            &[0x01],
+            &[0x0f, 0x19],
+            &[0x21, 0x19],
+        ] {
+            assert!(
+                matches!(trie.get_node(&path.to_vec()), Err(TrieError::RLPDecode(_))),
+                "{path:02x?}"
+            );
+        }
+    }
+
+    /// Nodes 62, 63 and 64 nibbles deep have compact paths of 32, 32 and 33 bytes. A lookup by
+    /// compact path finds them, while [`Trie::get_node`] reads 32 bytes as a key and handles no
+    /// more than that.
+    #[test]
+    fn get_node_by_compact_path_reaches_the_deepest_nodes() {
+        // The keys part at their last two nibbles: a branch 62 nibbles deep holds a leaf and
+        // another branch, 63 nibbles deep, whose two leaves have no nibble left.
+        let keys = [0x10, 0x11, 0x20].map(|last| {
+            let mut key = vec![0x15; 32];
+            key[31] = last;
+            key
+        });
+        let mut trie = Trie::new_temp();
+        for key in &keys {
+            trie.insert(key.clone(), vec![key[31]; 40]).expect("insert");
+        }
+        trie.hash_no_commit(&NativeCrypto);
+        // The root, the branch 62 nibbles deep, and what is below it on the way to the key.
+        let proofs = [&keys[0], &keys[1], &keys[2]].map(|key| trie.get_proof(key).expect("proof"));
+        assert_eq!(proofs.each_ref().map(Vec::len), [4, 4, 3]);
+
+        for (proof, key) in proofs.iter().zip(&keys) {
+            let nibbles = Nibbles::from_raw(key, false);
+            for (depth, node) in [0, 62, 63, 64].into_iter().zip(proof) {
+                let path = nibbles.slice(0, depth).encode_compact();
+                assert_eq!(path.len(), depth / 2 + 1);
+                let found = trie
+                    .get_node_by_compact_path(&path)
+                    .expect("canonical path");
+                assert_eq!(&found, node, "{depth} nibbles of {key:02x?}");
+                if depth > 0 {
+                    assert_ne!(&trie.get_node(&path).expect("no error"), node);
+                }
+            }
+        }
+
+        // The root again, and paths without a node: past a leaf, and off the trie.
+        assert_eq!(
+            trie.get_node_by_compact_path(&[]).expect("root"),
+            proofs[0][0]
+        );
+        for path in [
+            Nibbles::from_raw(&keys[2], false),
+            Nibbles::from_raw(&[0x15; 32], false),
+        ] {
+            let node = trie.get_node_by_compact_path(&path.encode_compact());
+            assert!(node.expect("canonical path").is_empty(), "{path:?}");
+        }
+        // 32 and 33 bytes that are no compact encoding.
+        for path in [&[0x40; 32][..], &[0x01; 32], &[0x40; 33]] {
+            assert!(
+                matches!(
+                    trie.get_node_by_compact_path(path),
+                    Err(TrieError::RLPDecode(_))
+                ),
+                "{path:02x?}"
+            );
+        }
+    }
+
+    /// A path of 64 nibbles is looked up, and one of 65 or more is refused by its length alone:
+    /// one that is no compact encoding either is refused for the same reason, so nothing of it
+    /// was decoded.
+    #[test]
+    fn get_node_by_compact_path_refuses_a_path_longer_than_a_key() {
+        let mut trie = Trie::new_temp();
+        trie.insert(vec![0x15; 32], vec![1; 40]).expect("insert");
+        let compact = |flags: u8, len: usize| {
+            let mut path = vec![0x15; len];
+            path[0] = flags;
+            path
+        };
+        // 64 nibbles, and 63.
+        for path in [compact(0x00, 33), compact(0x11, 32)] {
+            assert!(trie.get_node_by_compact_path(&path).is_ok(), "{path:02x?}");
+        }
+        // 65 nibbles, 66, and far more, with every flag and with none that exists.
+        let too_long = [(0x11, 33), (0x31, 33), (0x00, 34), (0x20, 34)]
+            .into_iter()
+            .chain([0x00, 0x11, 0x20, 0x31, 0x40, 0xff].map(|flags| (flags, 1024)));
+        for (flags, len) in too_long {
+            let result = trie.get_node_by_compact_path(&compact(flags, len));
+            assert!(
+                matches!(
+                    result,
+                    Err(TrieError::RLPDecode(RLPDecodeError::InvalidLength))
+                ),
+                "{flags:#x}, {len} bytes: {result:?}"
+            );
+        }
+    }
+
+    /// A root that leaves the database between two reads, as when it is pruned, leaves a
+    /// proof that cannot be complete.
+    #[test]
+    fn get_proofs_of_a_root_that_vanishes_is_an_error() {
+        struct RootOnce {
+            root: Vec<u8>,
+            read: core::sync::atomic::AtomicBool,
+        }
+        impl TrieDB for RootOnce {
+            fn get(&self, _key: Nibbles) -> Result<Option<Vec<u8>>, TrieError> {
+                let read = self.read.swap(true, core::sync::atomic::Ordering::Relaxed);
+                Ok((!read).then(|| self.root.clone()))
+            }
+            fn put_batch(&self, _key_values: Vec<TrieNode>) -> Result<(), TrieError> {
+                Ok(())
+            }
+        }
+        let mut trie = Trie::new_temp();
+        trie.insert(vec![0x11; 32], vec![0xab; 40]).expect("insert");
+        let root_hash = trie.hash_no_commit(&NativeCrypto);
+        let db = RootOnce {
+            root: trie
+                .get_root_node(Nibbles::default())
+                .expect("root")
+                .encode_to_vec(),
+            read: Default::default(),
+        };
+        let trie = Trie::open(Box::new(db), root_hash);
+        assert!(matches!(
+            trie.get_proofs(&[vec![0x11; 32]]),
+            Err(TrieError::InconsistentTree(_))
+        ));
+    }
 
     // Pins the hardcoded `EMPTY_TRIE_HASH` to `keccak256(RLP_NULL)` so a typo in the
     // byte literal can't silently diverge from the computed value.

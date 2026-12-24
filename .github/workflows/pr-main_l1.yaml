@@ -199,6 +199,12 @@ jobs:
             export CARGO_INCREMENTAL=0
             export CARGO_BUILD_JOBS=2
           fi
+          if [ "${{ matrix.runner }}" = "macos-15" ]; then
+            # macOS runners enforce a strict per-user thread/process limit (`ulimit -u`).
+            # Running all multi-threaded Tokio/RocksDB/RPC tests in parallel exhausts it
+            # with `EAGAIN` (`Os { code: 35, kind: WouldBlock }`).
+            export RUST_TEST_THREADS=2
+          fi
           cargo test --workspace --features rocksdb --exclude 'ethrex-l2*' --exclude ethrex-prover --exclude ethrex-guest-program
 
       - name: Run Blockchain EF tests

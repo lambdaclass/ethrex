@@ -46,7 +46,7 @@ pub(crate) async fn estimate_gas_tip(
     estimator: &tokio::sync::Mutex<GasTipEstimator>,
     storage: &Store,
     min_tip_wei: u64,
-) -> Result<u64, RpcErr> {
+) -> Result<U256, RpcErr> {
     let shared = match estimator.try_lock() {
         Ok(estimator) => estimator.shared.clone(),
         Err(_) => estimator.lock().await.shared.clone(),
@@ -59,7 +59,7 @@ struct CachedGasTip {
     block_hash: H256,
     /// The estimate before the `--mempool.min-tip` floor, so a later change of the floor
     /// is reflected without waiting for a new block.
-    tip: u64,
+    tip: U256,
 }
 
 #[derive(Debug)]
@@ -68,7 +68,7 @@ struct SampledBlocks {
     /// next one.
     blocks: VecDeque<BlockSample>,
     /// The latest estimate, used when the sampled blocks have no transactions.
-    last_tip: u64,
+    last_tip: U256,
 }
 
 #[derive(Debug)]
@@ -88,7 +88,7 @@ impl GasTipEstimator {
                 latest: ArcSwapOption::empty(),
                 samples: Mutex::new(SampledBlocks {
                     blocks: VecDeque::new(),
-                    last_tip: MIN_GAS_TIP,
+                    last_tip: U256::from(MIN_GAS_TIP),
                 }),
             }),
         }
@@ -118,17 +118,22 @@ impl GasTipEstimator {
     /// historical effective tips, which can sit below the floor on a quiet
     /// chain, right after an operator raises the floor, or via the empty-block
     /// fallback to `last_tip`.
-    pub async fn estimate_gas_tip(&self, storage: &Store, min_tip_wei: u64) -> Result<u64, RpcErr> {
+    pub async fn estimate_gas_tip(
+        &self,
+        storage: &Store,
+        min_tip_wei: u64,
+    ) -> Result<U256, RpcErr> {
         self.shared.estimate(storage, min_tip_wei).await
     }
 }
 
 impl SharedGasTip {
-    async fn estimate(&self, storage: &Store, min_tip_wei: u64) -> Result<u64, RpcErr> {
+    async fn estimate(&self, storage: &Store, min_tip_wei: u64) -> Result<U256, RpcErr> {
+        let min_tip = U256::from(min_tip_wei);
         let head = storage.try_get_latest_block_header()?;
         let head_hash = head.hash();
         if let Some(tip) = self.cached_tip(head_hash) {
-            return Ok(tip.max(min_tip_wei));
+            return Ok(tip.max(min_tip));
         }
         let mut samples = self.samples.lock().await;
         // The head may have moved while this caller waited for the lock. Refreshing for the
@@ -138,17 +143,17 @@ impl SharedGasTip {
         let head_hash = head.hash();
         // Another caller may have refreshed it while this one waited.
         if let Some(tip) = self.cached_tip(head_hash) {
-            return Ok(tip.max(min_tip_wei));
+            return Ok(tip.max(min_tip));
         }
         let tip = samples.refresh(storage, &head).await?;
         self.latest.store(Some(Arc::new(CachedGasTip {
             block_hash: head_hash,
             tip,
         })));
-        Ok(tip.max(min_tip_wei))
+        Ok(tip.max(min_tip))
     }
 
-    fn cached_tip(&self, head_hash: H256) -> Option<u64> {
+    fn cached_tip(&self, head_hash: H256) -> Option<U256> {
         self.latest
             .load()
             .as_deref()
@@ -161,7 +166,7 @@ impl SampledBlocks {
     /// Brings the samples up to `head` and returns the new estimate. Walks back from the
     /// head by parent hash until it reaches a block already sampled, so after a reorg the
     /// replaced blocks are sampled again and the ones it kept are reused.
-    async fn refresh(&mut self, storage: &Store, head: &BlockHeader) -> Result<u64, RpcErr> {
+    async fn refresh(&mut self, storage: &Store, head: &BlockHeader) -> Result<U256, RpcErr> {
         let lowest = head.number.saturating_sub(BLOCK_RANGE_LOWER_BOUND_DEC);
         let mut fresh = Vec::new();
         let mut header = head.clone();
@@ -217,7 +222,7 @@ impl SampledBlocks {
         storage: &Store,
         lowest: BlockNumber,
         latest: BlockNumber,
-    ) -> Result<u64, RpcErr> {
+    ) -> Result<U256, RpcErr> {
         let mut blocks = VecDeque::new();
         for number in lowest..=latest {
             let body = storage.get_block_body(number).await?;
@@ -241,7 +246,7 @@ impl SampledBlocks {
     }
 
     /// The median of the sampled tips, or the previous estimate when there are none.
-    fn estimate(&mut self) -> u64 {
+    fn estimate(&mut self) -> U256 {
         let mut results: Vec<U256> = self
             .blocks
             .iter()
@@ -250,12 +255,10 @@ impl SampledBlocks {
         results.sort();
 
         // If we cannot get a median sample due to blocks being empty, use the last calculated tip
-        let last_tip_u256 = U256::from(self.last_tip);
-        let estimated_tip = *results.get(results.len() / 2).unwrap_or(&last_tip_u256);
-        // Gas tips in practice always fit in u64; clamp to u64::MAX if somehow larger
-        let estimated_tip = u64::try_from(estimated_tip).unwrap_or(u64::MAX);
-        self.last_tip = estimated_tip;
-        estimated_tip
+        if let Some(median) = results.get(results.len() / 2) {
+            self.last_tip = *median;
+        }
+        self.last_tip
     }
 }
 
@@ -317,8 +320,8 @@ impl Default for GasTipEstimator {
 mod tests {
     use super::*;
     use crate::test_utils::{
-        BASE_PRICE_IN_WEI, add_eip1559_tx_blocks, add_empty_blocks, add_legacy_tx_blocks,
-        add_mixed_tx_blocks, setup_store,
+        BASE_PRICE_IN_WEI, add_blocks_with_transactions, add_eip1559_tx_blocks, add_empty_blocks,
+        add_legacy_tx_blocks, add_mixed_tx_blocks, setup_store, tx_with_tip,
     };
 
     #[tokio::test]
@@ -329,7 +332,7 @@ mod tests {
             .estimate_gas_tip(&storage, 0)
             .await
             .unwrap();
-        assert_eq!(gas_tip, BASE_PRICE_IN_WEI);
+        assert_eq!(gas_tip, U256::from(BASE_PRICE_IN_WEI));
     }
 
     #[tokio::test]
@@ -340,7 +343,7 @@ mod tests {
             .estimate_gas_tip(&storage, 0)
             .await
             .unwrap();
-        assert_eq!(gas_tip, BASE_PRICE_IN_WEI);
+        assert_eq!(gas_tip, U256::from(BASE_PRICE_IN_WEI));
     }
 
     #[tokio::test]
@@ -351,7 +354,7 @@ mod tests {
             .estimate_gas_tip(&storage, 0)
             .await
             .unwrap();
-        assert_eq!(gas_tip, BASE_PRICE_IN_WEI);
+        assert_eq!(gas_tip, U256::from(BASE_PRICE_IN_WEI));
     }
 
     #[tokio::test]
@@ -361,7 +364,7 @@ mod tests {
             .estimate_gas_tip(&storage, 0)
             .await
             .unwrap();
-        assert_eq!(gas_tip, MIN_GAS_TIP);
+        assert_eq!(gas_tip, U256::from(MIN_GAS_TIP));
     }
 
     #[tokio::test]
@@ -377,7 +380,7 @@ mod tests {
         let estimator = GasTipEstimator::new();
         let floored = estimator.estimate_gas_tip(&storage, FLOOR).await.unwrap();
         assert!(
-            floored >= FLOOR,
+            floored >= U256::from(FLOOR),
             "estimate {floored} must not be below the configured floor {FLOOR}"
         );
 
@@ -385,9 +388,27 @@ mod tests {
         // later call returns the unfloored estimate rather than a stale clamp.
         let unfloored = estimator.estimate_gas_tip(&storage, 0).await.unwrap();
         assert_eq!(
-            unfloored, MIN_GAS_TIP,
+            unfloored,
+            U256::from(MIN_GAS_TIP),
             "cache must hold the raw estimate, not the previously floored value"
         );
+    }
+
+    #[tokio::test]
+    async fn a_median_tip_above_u64_is_kept_in_full() {
+        let storage = setup_store().await;
+        let two_pow_64 = U256::from(u64::MAX) + 1;
+        let tips = [1, 5, 9].map(|low| tx_with_tip(two_pow_64 + low));
+        add_blocks_with_transactions(&storage, 1, tips.to_vec()).await;
+        let estimator = GasTipEstimator::new();
+        for call in ["computed", "cached"] {
+            let tip = estimator.estimate_gas_tip(&storage, 0).await.unwrap();
+            assert_eq!(tip, two_pow_64 + 5, "{call}");
+        }
+        // Once the sampled range has no transactions, the last estimate stands, in full.
+        add_empty_blocks(&storage, BLOCK_RANGE_LOWER_BOUND_DEC + 2).await;
+        let tip = estimator.estimate_gas_tip(&storage, 0).await.unwrap();
+        assert_eq!(tip, two_pow_64 + 5);
     }
 
     #[tokio::test]
@@ -398,7 +419,7 @@ mod tests {
             .estimate_gas_tip(&storage, 0)
             .await
             .unwrap();
-        assert_eq!(gas_tip, MIN_GAS_TIP);
+        assert_eq!(gas_tip, U256::from(MIN_GAS_TIP));
     }
 
     /// A block on top of `parent` whose transactions pay `tips` over its base fee.
@@ -496,7 +517,7 @@ mod tests {
             tokio::spawn(async move { estimator.estimate_gas_tip(&storage, 0).await.unwrap() })
         });
         for tip in futures::future::join_all(calls).await {
-            assert_eq!(tip.unwrap(), BASE_PRICE_IN_WEI);
+            assert_eq!(tip.unwrap(), U256::from(BASE_PRICE_IN_WEI));
         }
     }
 
@@ -517,7 +538,7 @@ mod tests {
         tokio::task::yield_now().await;
         let second = extend_chain(&storage, &first, &[20], 0).await;
         drop(refresh_in_progress);
-        assert_eq!(waiting.await.unwrap(), 20);
+        assert_eq!(waiting.await.unwrap(), U256::from(20));
         let cached = estimator.shared.latest.load_full().unwrap();
         assert_eq!(cached.block_hash, second.hash());
     }

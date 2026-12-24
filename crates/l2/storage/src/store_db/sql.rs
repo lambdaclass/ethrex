@@ -1,7 +1,12 @@
 use std::{fmt::Debug, path::Path, sync::Arc, time::Duration};
 use tokio::sync::Mutex;
 
-use crate::{RollupStoreError, api::StoreEngineRollup};
+use crate::{
+    RollupStoreError,
+    api::{CanonicalHash, StoreEngineRollup},
+    prover_input,
+    store_db::next_seal_generation,
+};
 use ethereum_types::U256;
 use ethrex_common::{
     H256,
@@ -13,7 +18,7 @@ use ethrex_common::{
 use ethrex_l2_common::prover::{ProverInputData, ProverOutput, ProverType};
 
 use libsql::{
-    Builder, Connection, Row, Rows, Transaction, Value,
+    Builder, Connection, Database, Row, Rows, Transaction, TransactionBehavior, Value,
     params::{IntoParams, Params},
 };
 
@@ -21,7 +26,9 @@ use libsql::{
 /// - `read_conn`: a connection to the database to be used for read only statements
 /// - `write_conn`: a connection to the database to be used for writing, protected by a Mutex to enforce a maximum of 1 writer.
 ///   If writes are done using the read only connection `SQLite failure: database is locked` problems will arise
+/// - `database`: opens the connections for reads that have to be consistent with each other
 pub struct SQLStore {
+    database: Arc<Database>,
     read_conn: Connection,
     write_conn: Arc<Mutex<Connection>>,
 }
@@ -32,14 +39,41 @@ impl Debug for SQLStore {
     }
 }
 
-const DB_SCHEMA: [&str; 22] = [
+/// The tables with what is stored for each batch, which goes away with it.
+const BATCH_TABLES: [&str; 14] = [
+    "blocks",
+    "l1_messages",
+    "l2_rolling_hashes",
+    "balance_diffs",
+    "privileged_transactions",
+    "non_privileged_transactions",
+    "state_roots",
+    "last_block_hashes",
+    "blob_bundles",
+    "commit_txs",
+    "verify_txs",
+    "batch_proofs",
+    "batch_signatures",
+    "batch_prover_input",
+];
+
+/// Whether the batch with the number `?1` that is sealed is the one with the generation `?2`, as a
+/// condition for a row of `state_roots`. See [`StoreEngineRollup::get_seal_generation`].
+const IS_SEALED: &str = "batch = ?1
+    AND COALESCE((SELECT generation FROM seal_generations WHERE batch = ?1), 0) = ?2";
+
+const DB_SCHEMA: [&str; 28] = [
     "CREATE TABLE IF NOT EXISTS blocks (block_number INT PRIMARY KEY, batch INT)",
+    "CREATE INDEX IF NOT EXISTS idx_blocks_batch ON blocks (batch)",
     "CREATE TABLE IF NOT EXISTS l1_messages (batch INT, idx INT, message_hash BLOB, PRIMARY KEY (batch, idx))",
     "CREATE TABLE IF NOT EXISTS l2_rolling_hashes (batch INT PRIMARY KEY, value BLOB)",
     "CREATE TABLE IF NOT EXISTS balance_diffs (batch INT, chain_id BLOB, value BLOB, message_hashes BLOB, value_per_token BLOB, PRIMARY KEY (batch, chain_id))",
     "CREATE TABLE IF NOT EXISTS privileged_transactions (batch INT PRIMARY KEY, transactions_hash BLOB)",
     "CREATE TABLE IF NOT EXISTS non_privileged_transactions (batch INT PRIMARY KEY, transactions INT)",
     "CREATE TABLE IF NOT EXISTS state_roots (batch INT PRIMARY KEY, state_root BLOB)",
+    "CREATE TABLE IF NOT EXISTS last_block_hashes (batch INT PRIMARY KEY, last_block_hash BLOB)",
+    // Its rows stay when the batches are removed, for the next ones to have other generations.
+    "CREATE TABLE IF NOT EXISTS seal_generations (batch INT PRIMARY KEY, generation INT)",
     "CREATE TABLE IF NOT EXISTS blob_bundles (batch INT, idx INT, blob_bundle BLOB, PRIMARY KEY (batch, idx))",
     "CREATE TABLE IF NOT EXISTS account_updates (block_number INT PRIMARY KEY, updates BLOB)",
     "CREATE TABLE IF NOT EXISTS commit_txs (batch INT PRIMARY KEY, commit_tx BLOB)",
@@ -52,9 +86,13 @@ const DB_SCHEMA: [&str; 22] = [
     "CREATE TABLE IF NOT EXISTS block_signatures (block_hash BLOB PRIMARY KEY, signature BLOB)",
     "CREATE TABLE IF NOT EXISTS batch_signatures (batch INT PRIMARY KEY, signature BLOB)",
     "CREATE TABLE IF NOT EXISTS batch_prover_input (batch INT, prover_version TEXT, prover_input BLOB, PRIMARY KEY (batch, prover_version))",
+    // Only read, for the blocks that older versions stored.
     "CREATE TABLE IF NOT EXISTS fee_config (block_number INT PRIMARY KEY, fee_config BLOB)",
+    "CREATE TABLE IF NOT EXISTS fee_configs_by_hash (block_hash BLOB PRIMARY KEY, fee_config BLOB)",
     "CREATE TABLE IF NOT EXISTS latest_sent_to_aligned (_id INT PRIMARY KEY, batch INT, sent_at INT)",
     "INSERT INTO latest_sent_to_aligned VALUES (0, 0, 0) ON CONFLICT(_id) DO NOTHING",
+    "CREATE TABLE IF NOT EXISTS execute_inputs (block_hash BLOB PRIMARY KEY, block_number INT, input BLOB)",
+    "CREATE INDEX IF NOT EXISTS execute_inputs_block_number ON execute_inputs (block_number)",
 ];
 
 impl SQLStore {
@@ -69,6 +107,7 @@ impl SQLStore {
             let store = SQLStore {
                 read_conn: db.connect()?,
                 write_conn: Arc::new(Mutex::new(write_conn)),
+                database: Arc::new(db),
             };
             store.init_db().await?;
             Ok(store)
@@ -291,6 +330,19 @@ impl SQLStore {
         self.execute_in_tx(queries, db_tx).await
     }
 
+    async fn store_last_block_hash_by_batch_in_tx(
+        &self,
+        batch_number: u64,
+        last_block_hash: H256,
+        db_tx: Option<&Transaction>,
+    ) -> Result<(), RollupStoreError> {
+        let queries = vec![(
+            "INSERT OR REPLACE INTO last_block_hashes VALUES (?1, ?2)",
+            (batch_number, Vec::from(last_block_hash.to_fixed_bytes())).into_params()?,
+        )];
+        self.execute_in_tx(queries, db_tx).await
+    }
+
     async fn store_blob_bundle_by_batch_number_in_tx(
         &self,
         batch_number: u64,
@@ -378,11 +430,9 @@ impl SQLStore {
         prover_input: ProverInputData,
         db_tx: Option<&Transaction>,
     ) -> Result<(), RollupStoreError> {
-        let prover_input_bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&prover_input)
-            .map_err(|e| {
-                RollupStoreError::Custom(format!("Failed to serialize prover input: {e}"))
-            })?
-            .to_vec();
+        let prover_input_bytes = prover_input::encode(&prover_input).map_err(|e| {
+            RollupStoreError::Custom(format!("Failed to serialize prover input: {e}"))
+        })?;
 
         let queries = vec![(
             "INSERT OR REPLACE INTO batch_prover_input VALUES (?1, ?2, ?3)",
@@ -392,11 +442,74 @@ impl SQLStore {
         self.execute_in_tx(queries, db_tx).await
     }
 
+    /// Deletes everything that is stored for the batches whose number compares like this with `?1`,
+    /// which is `batch_number`.
+    async fn delete_batches_in_tx(
+        &self,
+        comparison: &str,
+        batch_number: u64,
+        db_tx: Option<&Transaction>,
+    ) -> Result<(), RollupStoreError> {
+        let queries =
+            BATCH_TABLES.map(|table| format!("DELETE FROM {table} WHERE batch {comparison} ?1"));
+        let queries = queries
+            .iter()
+            .map(|query| Ok((query.as_str(), [batch_number].into_params()?)))
+            .collect::<Result<_, RollupStoreError>>()?;
+        self.execute_in_tx(queries, db_tx).await
+    }
+
+    /// Whether everything that reading batch 0 needs is stored. Returns an error if any of it can't
+    /// be read.
+    async fn has_genesis_batch(&self) -> Result<bool, RollupStoreError> {
+        Ok(self.get_block_numbers_by_batch(0).await?.is_some()
+            && self.get_state_root_by_batch_number(0).await?.is_some()
+            && self
+                .get_l1_in_messages_rolling_hash_by_batch_number(0)
+                .await?
+                .is_some()
+            && self
+                .get_non_privileged_transactions_by_batch(0)
+                .await?
+                .is_some()
+            && self
+                .get_l2_in_message_rolling_hashes_by_batch(0)
+                .await?
+                .is_some())
+    }
+
+    /// The same store, but what it reads comes from this connection.
+    fn reading_from(&self, read_conn: Connection) -> Self {
+        Self {
+            database: self.database.clone(),
+            read_conn,
+            write_conn: self.write_conn.clone(),
+        }
+    }
+
     async fn seal_batch_in_tx(
         &self,
         batch: Batch,
         transaction: &Transaction,
     ) -> Result<(), RollupStoreError> {
+        // The transaction has the write lock already, so nobody else can seal a batch in between.
+        let last_generation = read_max(
+            transaction,
+            "SELECT MAX(generation) FROM seal_generations WHERE batch = ?1",
+            [batch.number],
+        )
+        .await?;
+        let seal_generation = next_seal_generation(batch.number, last_generation)?;
+        // What is stored for its number, proofs and L1 transactions too, is of the batch it
+        // replaces. The ones after that one go on from its last block, not from this one's.
+        self.delete_batches_in_tx(">=", batch.number, Some(transaction))
+            .await?;
+        transaction
+            .execute(
+                "INSERT OR REPLACE INTO seal_generations VALUES (?1, ?2)",
+                [batch.number, seal_generation],
+            )
+            .await?;
         let blocks: Vec<u64> = (batch.first_block..=batch.last_block).collect();
         for block_number in blocks.iter() {
             self.store_batch_number_by_block_in_tx(*block_number, batch.number, Some(transaction))
@@ -446,6 +559,14 @@ impl SQLStore {
             Some(transaction),
         )
         .await?;
+        if let Some(last_block_hash) = batch.last_block_hash {
+            self.store_last_block_hash_by_batch_in_tx(
+                batch.number,
+                last_block_hash,
+                Some(transaction),
+            )
+            .await?;
+        }
         if let Some(commit_tx) = batch.commit_tx {
             self.store_commit_tx_by_batch_in_tx(batch.number, commit_tx, Some(transaction))
                 .await?;
@@ -475,6 +596,33 @@ fn read_from_row_blob(row: &Row, index: i32) -> Result<Vec<u8>, RollupStoreError
         Value::Blob(vec) => Ok(vec),
         _ => Err(RollupStoreError::SQLInvalidTypeError),
     }
+}
+
+/// Reads a blob that has to be exactly 32 bytes long.
+fn read_from_row_h256(row: &Row, index: i32) -> Result<H256, RollupStoreError> {
+    h256_from_blob(&read_from_row_blob(row, index)?)
+}
+
+fn h256_from_blob(blob: &[u8]) -> Result<H256, RollupStoreError> {
+    <[u8; 32]>::try_from(blob).map(H256).map_err(|_| {
+        RollupStoreError::Custom(format!("expected a blob of 32 bytes, found {}", blob.len()))
+    })
+}
+
+fn read_from_row_signature(
+    row: &Row,
+    index: i32,
+) -> Result<ethereum_types::Signature, RollupStoreError> {
+    let signature: [u8; 65] =
+        read_from_row_blob(row, index)?
+            .try_into()
+            .map_err(|blob: Vec<u8>| {
+                RollupStoreError::Custom(format!(
+                    "stored signature has {} bytes instead of 65",
+                    blob.len()
+                ))
+            })?;
+    Ok(signature.into())
 }
 
 #[async_trait::async_trait]
@@ -508,8 +656,7 @@ impl StoreEngineRollup for SQLStore {
             )
             .await?;
         while let Some(row) = rows.next().await? {
-            let vec = read_from_row_blob(&row, 2)?;
-            hashes.push(H256::from_slice(&vec));
+            hashes.push(read_from_row_h256(&row, 2)?);
         }
         if hashes.is_empty() {
             Ok(None)
@@ -530,10 +677,12 @@ impl StoreEngineRollup for SQLStore {
             )
             .await?;
         while let Some(row) = rows.next().await? {
-            let chain_id = U256::from_big_endian(&read_from_row_blob(&row, 1)?);
-            let value = U256::from_big_endian(&read_from_row_blob(&row, 2)?);
-            let blob = read_from_row_blob(&row, 3)?;
-            let message_hashes = blob.chunks(32).map(H256::from_slice).collect::<Vec<_>>();
+            let chain_id = U256::from_big_endian(read_from_row_h256(&row, 1)?.as_bytes());
+            let value = U256::from_big_endian(read_from_row_h256(&row, 2)?.as_bytes());
+            let message_hashes = read_from_row_blob(&row, 3)?
+                .chunks(32)
+                .map(h256_from_blob)
+                .collect::<Result<Vec<_>, _>>()?;
             let value_per_token: Vec<AssetDiff> =
                 bincode::deserialize(&read_from_row_blob(&row, 4)?).map_err(|e| {
                     RollupStoreError::Custom(format!(
@@ -562,7 +711,10 @@ impl StoreEngineRollup for SQLStore {
     ) -> Result<Option<Vec<BlockNumber>>, RollupStoreError> {
         let mut blocks = Vec::new();
         let mut rows = self
-            .query("SELECT * from blocks WHERE batch = ?1", vec![batch_number])
+            .query(
+                "SELECT * from blocks WHERE batch = ?1 ORDER BY block_number ASC",
+                vec![batch_number],
+            )
             .await?;
         while let Some(row) = rows.next().await? {
             let val = read_from_row_int(&row, 0)?;
@@ -606,8 +758,7 @@ impl StoreEngineRollup for SQLStore {
             )
             .await?;
         if let Some(row) = rows.next().await? {
-            let vec = read_from_row_blob(&row, 1)?;
-            return Ok(Some(H256::from_slice(&vec)));
+            return Ok(Some(read_from_row_h256(&row, 1)?));
         }
         Ok(None)
     }
@@ -640,8 +791,23 @@ impl StoreEngineRollup for SQLStore {
             )
             .await?;
         if let Some(row) = rows.next().await? {
-            let vec = read_from_row_blob(&row, 1)?;
-            return Ok(Some(H256::from_slice(&vec)));
+            return Ok(Some(read_from_row_h256(&row, 1)?));
+        }
+        Ok(None)
+    }
+
+    async fn get_last_block_hash_by_batch(
+        &self,
+        batch_number: u64,
+    ) -> Result<Option<H256>, RollupStoreError> {
+        let mut rows = self
+            .query(
+                "SELECT last_block_hash FROM last_block_hashes WHERE batch = ?1",
+                vec![batch_number],
+            )
+            .await?;
+        if let Some(row) = rows.next().await? {
+            return Ok(Some(read_from_row_h256(&row, 0)?));
         }
         Ok(None)
     }
@@ -693,8 +859,7 @@ impl StoreEngineRollup for SQLStore {
             )
             .await?;
         if let Some(row) = rows.next().await? {
-            let vec = read_from_row_blob(&row, 0)?;
-            return Ok(Some(H256::from_slice(&vec)));
+            return Ok(Some(read_from_row_h256(&row, 0)?));
         }
         Ok(None)
     }
@@ -719,8 +884,7 @@ impl StoreEngineRollup for SQLStore {
             )
             .await?;
         if let Some(row) = rows.next().await? {
-            let vec = read_from_row_blob(&row, 0)?;
-            return Ok(Some(H256::from_slice(&vec)));
+            return Ok(Some(read_from_row_h256(&row, 0)?));
         }
         Ok(None)
     }
@@ -836,69 +1000,34 @@ impl StoreEngineRollup for SQLStore {
     }
 
     async fn revert_to_batch(&self, batch_number: u64) -> Result<(), RollupStoreError> {
-        let queries = vec![
-            (
-                "DELETE FROM blocks WHERE batch > ?1",
-                [batch_number].into_params()?,
-            ),
-            (
-                "DELETE FROM l1_messages WHERE batch > ?1",
-                [batch_number].into_params()?,
-            ),
-            (
-                "DELETE FROM l2_rolling_hashes WHERE batch > ?1",
-                [batch_number].into_params()?,
-            ),
-            (
-                "DELETE FROM privileged_transactions WHERE batch > ?1",
-                [batch_number].into_params()?,
-            ),
-            (
-                "DELETE FROM non_privileged_transactions WHERE batch > ?1",
-                [batch_number].into_params()?,
-            ),
-            (
-                "DELETE FROM state_roots WHERE batch > ?1",
-                [batch_number].into_params()?,
-            ),
-            (
-                "DELETE FROM blob_bundles WHERE batch > ?1",
-                [batch_number].into_params()?,
-            ),
-            (
-                "DELETE FROM batch_proofs WHERE batch > ?1",
-                [batch_number].into_params()?,
-            ),
-            (
-                "DELETE FROM batch_prover_input WHERE batch > ?1",
-                [batch_number].into_params()?,
-            ),
-        ];
-        self.execute_in_tx(queries, None).await
+        // No batch is stored with a number that doesn't fit in an integer of the database.
+        if i64::try_from(batch_number).is_err() {
+            return Ok(());
+        }
+        self.delete_batches_in_tx(">", batch_number, None).await
     }
 
     async fn store_proof_by_batch_and_type(
         &self,
         batch_number: u64,
+        seal_generation: u64,
         prover_type: ProverType,
         proof: ProverOutput,
-    ) -> Result<(), RollupStoreError> {
+    ) -> Result<bool, RollupStoreError> {
         let serialized_proof = bincode::serialize(&proof)?;
         let prover_type: u32 = prover_type.into();
-        self.execute_in_tx(
-            vec![
-                (
-                    "DELETE FROM batch_proofs WHERE batch = ?1 AND prover_type = ?2",
-                    (batch_number, prover_type).into_params()?,
+        let conn = self.write_conn.lock().await;
+        // The check and the write are the same statement, so no batch is sealed in between.
+        let rows = conn
+            .execute(
+                &format!(
+                    "INSERT OR REPLACE INTO batch_proofs
+                     SELECT ?1, ?3, ?4 FROM state_roots WHERE {IS_SEALED}"
                 ),
-                (
-                    "INSERT INTO batch_proofs VALUES (?1, ?2, ?3)",
-                    (batch_number, prover_type, serialized_proof).into_params()?,
-                ),
-            ],
-            None,
-        )
-        .await
+                (batch_number, seal_generation, prover_type, serialized_proof),
+            )
+            .await?;
+        Ok(rows > 0)
     }
 
     async fn get_proof_by_batch_and_type(
@@ -921,9 +1050,58 @@ impl StoreEngineRollup for SQLStore {
         Ok(None)
     }
 
+    async fn snapshot_of_batch(
+        &self,
+        _batch_number: u64,
+    ) -> Result<Arc<dyn StoreEngineRollup>, RollupStoreError> {
+        let read_conn = self.database.connect()?;
+        // It never ends, so all that this connection reads is from the moment of its first read.
+        read_conn.execute("BEGIN DEFERRED", ()).await?;
+        Ok(Arc::new(self.reading_from(read_conn)))
+    }
+
+    async fn seal_genesis_batch(&self, genesis: Batch) -> Result<(), RollupStoreError> {
+        let conn = self.write_conn.lock().await;
+        let transaction = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .await?;
+
+        let stored = self.reading_from(Connection::clone(&transaction));
+        if stored.has_genesis_batch().await? {
+            return Ok(());
+        }
+        for table in BATCH_TABLES {
+            if has_rows(&transaction, &format!("SELECT 1 FROM {table} LIMIT 1")).await? {
+                return Err(RollupStoreError::MissingGenesisBatch);
+            }
+        }
+        self.seal_batch_in_tx(genesis, &transaction).await?;
+
+        transaction.commit().await.map_err(RollupStoreError::from)
+    }
+
+    async fn get_seal_generation(
+        &self,
+        batch_number: u64,
+    ) -> Result<Option<u64>, RollupStoreError> {
+        let mut rows = self
+            .query(
+                "SELECT COALESCE(generation, 0) FROM state_roots
+                 LEFT JOIN seal_generations USING (batch) WHERE batch = ?1",
+                [batch_number],
+            )
+            .await?;
+        rows.next()
+            .await?
+            .map(|row| read_from_row_int(&row, 0))
+            .transpose()
+    }
+
     async fn seal_batch(&self, batch: Batch) -> Result<(), RollupStoreError> {
         let conn = self.write_conn.lock().await;
-        let transaction = conn.transaction().await?;
+        let transaction = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .await?;
 
         self.seal_batch_in_tx(batch, &transaction).await?;
 
@@ -937,19 +1115,52 @@ impl StoreEngineRollup for SQLStore {
         prover_input: ProverInputData,
     ) -> Result<(), RollupStoreError> {
         let conn = self.write_conn.lock().await;
-        let transaction = conn.transaction().await?;
+        let transaction = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .await?;
+
+        // In this order: sealing the batch deletes the prover inputs of its number.
+        let batch_number = batch.number;
+        self.seal_batch_in_tx(batch, &transaction).await?;
 
         self.store_prover_input_by_batch_and_version_in_tx(
-            batch.number,
+            batch_number,
             prover_version,
             prover_input,
             Some(&transaction),
         )
         .await?;
 
-        self.seal_batch_in_tx(batch, &transaction).await?;
-
         transaction.commit().await.map_err(RollupStoreError::from)
+    }
+
+    async fn seal_next_batch(
+        &self,
+        batch: Batch,
+        signature: ethereum_types::Signature,
+    ) -> Result<bool, RollupStoreError> {
+        let conn = self.write_conn.lock().await;
+        // Takes the write lock now, so what the check reads can't change before the commit.
+        let transaction = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .await?;
+
+        if !is_next_batch(&transaction, &batch).await? {
+            transaction.rollback().await?;
+            return Ok(false);
+        }
+        // In this order: sealing the batch deletes the signature of its number.
+        let batch_number = batch.number;
+        self.seal_batch_in_tx(batch, &transaction).await?;
+        transaction
+            .execute(
+                "INSERT INTO batch_signatures VALUES (?1, ?2)",
+                (batch_number, Vec::from(signature.to_fixed_bytes())),
+            )
+            .await?;
+
+        transaction.commit().await?;
+        Ok(true)
     }
 
     async fn store_signature_by_block(
@@ -989,32 +1200,32 @@ impl StoreEngineRollup for SQLStore {
             .await?;
         rows.next()
             .await?
-            .map(|row| {
-                read_from_row_blob(&row, 0)
-                    .map(|vec| ethereum_types::Signature::from_slice(vec.as_slice()))
-            })
+            .map(|row| read_from_row_signature(&row, 0))
             .transpose()
     }
 
     async fn store_signature_by_batch(
         &self,
         batch_number: u64,
+        seal_generation: u64,
         signature: ethereum_types::Signature,
-    ) -> Result<(), RollupStoreError> {
-        self.execute_in_tx(
-            vec![
-                (
-                    "DELETE FROM batch_signatures WHERE batch = ?1",
-                    vec![batch_number].into_params()?,
+    ) -> Result<bool, RollupStoreError> {
+        let conn = self.write_conn.lock().await;
+        // The check and the write are the same statement, so no batch is sealed in between.
+        let rows = conn
+            .execute(
+                &format!(
+                    "INSERT OR REPLACE INTO batch_signatures
+                     SELECT ?1, ?3 FROM state_roots WHERE {IS_SEALED}"
                 ),
                 (
-                    "INSERT INTO batch_signatures VALUES (?1, ?2)",
-                    (batch_number, Vec::from(signature.to_fixed_bytes())).into_params()?,
+                    batch_number,
+                    seal_generation,
+                    Vec::from(signature.to_fixed_bytes()),
                 ),
-            ],
-            None,
-        )
-        .await
+            )
+            .await?;
+        Ok(rows > 0)
     }
 
     async fn get_signature_by_batch(
@@ -1029,10 +1240,7 @@ impl StoreEngineRollup for SQLStore {
             .await?;
         rows.next()
             .await?
-            .map(|row| {
-                read_from_row_blob(&row, 0)
-                    .map(|vec| ethereum_types::Signature::from_slice(vec.as_slice()))
-            })
+            .map(|row| read_from_row_signature(&row, 0))
             .transpose()
     }
 
@@ -1075,6 +1283,20 @@ impl StoreEngineRollup for SQLStore {
         .await
     }
 
+    async fn contains_prover_input_by_batch_and_version(
+        &self,
+        batch_number: u64,
+        prover_version: &str,
+    ) -> Result<bool, RollupStoreError> {
+        let mut rows = self
+            .query(
+                "SELECT 1 FROM batch_prover_input WHERE batch = ?1 AND prover_version = ?2",
+                (batch_number, prover_version),
+            )
+            .await?;
+        Ok(rows.next().await?.is_some())
+    }
+
     async fn get_prover_input_by_batch_and_version(
         &self,
         batch_number: u64,
@@ -1089,12 +1311,11 @@ impl StoreEngineRollup for SQLStore {
         if let Some(row) = rows.next().await? {
             let vec = read_from_row_blob(&row, 0)?;
 
-            let prover_input = rkyv::from_bytes::<ProverInputData, rkyv::rancor::Error>(&vec)
-                .map_err(|e| {
-                    RollupStoreError::Custom(format!(
-                        "Failed to deserialize prover input for batch {batch_number} and version {prover_version}: {e}",
-                    ))
-                })?;
+            let prover_input = prover_input::decode(&vec).map_err(|e| {
+                RollupStoreError::Custom(format!(
+                    "Failed to deserialize prover input for batch {batch_number} and version {prover_version}: {e}",
+                ))
+            })?;
 
             return Ok(Some(prover_input));
         }
@@ -1103,38 +1324,164 @@ impl StoreEngineRollup for SQLStore {
 
     async fn store_fee_config_by_block(
         &self,
-        block_number: BlockNumber,
+        block_hash: H256,
         fee_config: FeeConfig,
     ) -> Result<(), RollupStoreError> {
         let serialized = bincode::serialize(&fee_config)?;
-        let queries = vec![
-            (
-                "DELETE FROM fee_config WHERE block_number = ?1",
-                vec![block_number].into_params()?,
-            ),
-            (
-                "INSERT INTO fee_config VALUES (?1, ?2)",
-                (block_number, serialized).into_params()?,
-            ),
-        ];
-        self.execute_in_tx(queries, None).await
+        self.execute(
+            "INSERT OR REPLACE INTO fee_configs_by_hash VALUES (?1, ?2)",
+            (Vec::from(block_hash.to_fixed_bytes()), serialized),
+        )
+        .await
     }
 
     async fn get_fee_config_by_block(
         &self,
-        block_number: BlockNumber,
+        block_hash: H256,
     ) -> Result<Option<FeeConfig>, RollupStoreError> {
         let mut rows = self
             .query(
-                "SELECT * FROM fee_config WHERE block_number = ?1",
-                vec![block_number],
+                "SELECT fee_config FROM fee_configs_by_hash WHERE block_hash = ?1",
+                vec![Vec::from(block_hash.to_fixed_bytes())],
             )
             .await?;
-
         if let Some(row) = rows.next().await? {
-            let vec = read_from_row_blob(&row, 1)?;
+            let vec = read_from_row_blob(&row, 0)?;
             return Ok(Some(bincode::deserialize(&vec)?));
         }
         Ok(None)
+    }
+
+    async fn store_execute_input(
+        &self,
+        block_number: BlockNumber,
+        block_hash: H256,
+        input: Vec<u8>,
+    ) -> Result<(), RollupStoreError> {
+        self.execute(
+            "INSERT OR REPLACE INTO execute_inputs VALUES (?1, ?2, ?3)",
+            (Vec::from(block_hash.to_fixed_bytes()), block_number, input),
+        )
+        .await
+    }
+
+    async fn get_execute_input(
+        &self,
+        block_hash: H256,
+    ) -> Result<Option<Vec<u8>>, RollupStoreError> {
+        let mut rows = self
+            .query(
+                "SELECT input FROM execute_inputs WHERE block_hash = ?1",
+                vec![Vec::from(block_hash.to_fixed_bytes())],
+            )
+            .await?;
+        rows.next()
+            .await?
+            .map(|row| read_from_row_blob(&row, 0))
+            .transpose()
+    }
+
+    async fn remove_execute_input(&self, block_hash: H256) -> Result<(), RollupStoreError> {
+        self.execute(
+            "DELETE FROM execute_inputs WHERE block_hash = ?1",
+            vec![Vec::from(block_hash.to_fixed_bytes())],
+        )
+        .await
+    }
+
+    async fn prune_execute_inputs(
+        &self,
+        block_number: BlockNumber,
+    ) -> Result<(), RollupStoreError> {
+        self.execute(
+            "DELETE FROM execute_inputs WHERE block_number <= ?1",
+            vec![block_number],
+        )
+        .await
+    }
+
+    async fn move_fee_configs_by_number(
+        &self,
+        canonical_hash: &CanonicalHash<'_>,
+    ) -> Result<u64, RollupStoreError> {
+        let conn = self.write_conn.lock().await;
+        let mut moved = 0;
+        // Each transaction leaves the ones that it moved or removed out of the next, also if the node
+        // stops in between.
+        loop {
+            let transaction = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .await?;
+            let mut rows = transaction
+                .query(
+                    "SELECT block_number, fee_config FROM fee_config ORDER BY block_number LIMIT 10000",
+                    (),
+                )
+                .await?;
+            let mut fee_configs = Vec::new();
+            while let Some(row) = rows.next().await? {
+                fee_configs.push((read_from_row_int(&row, 0)?, read_from_row_blob(&row, 1)?));
+            }
+            drop(rows);
+            let Some(last_block) = fee_configs.last().map(|(number, _)| *number) else {
+                return Ok(moved);
+            };
+            for (block_number, fee_config) in fee_configs {
+                let Some(block_hash) = canonical_hash(block_number)? else {
+                    continue;
+                };
+                transaction
+                    .execute(
+                        "INSERT OR IGNORE INTO fee_configs_by_hash VALUES (?1, ?2)",
+                        (Vec::from(block_hash.to_fixed_bytes()), fee_config),
+                    )
+                    .await?;
+                moved += 1;
+            }
+            transaction
+                .execute(
+                    "DELETE FROM fee_config WHERE block_number <= ?1",
+                    [last_block],
+                )
+                .await?;
+            transaction.commit().await?;
+        }
+    }
+}
+
+async fn has_rows(transaction: &Transaction, query: &str) -> Result<bool, RollupStoreError> {
+    let mut rows = transaction.query(query, ()).await?;
+    Ok(rows.next().await?.is_some())
+}
+
+/// Whether `batch` has blocks, and it and its first block come right after the last sealed batch.
+async fn is_next_batch(transaction: &Transaction, batch: &Batch) -> Result<bool, RollupStoreError> {
+    let Some(last_batch) = read_max(transaction, "SELECT MAX(batch) FROM state_roots", ()).await?
+    else {
+        return Ok(false);
+    };
+    let last_block = read_max(
+        transaction,
+        "SELECT MAX(block_number) FROM blocks WHERE batch = ?1",
+        [last_batch],
+    )
+    .await?;
+    Ok(last_batch.checked_add(1) == Some(batch.number)
+        && last_block.and_then(|block| block.checked_add(1)) == Some(batch.first_block)
+        && batch.first_block <= batch.last_block)
+}
+
+/// Runs a query that selects a `MAX`, which is null if there are no rows.
+async fn read_max(
+    transaction: &Transaction,
+    sql: &str,
+    params: impl IntoParams,
+) -> Result<Option<u64>, RollupStoreError> {
+    let Some(row) = transaction.query(sql, params).await?.next().await? else {
+        return Ok(None);
+    };
+    match row.get_value(0)? {
+        Value::Null => Ok(None),
+        _ => read_from_row_int(&row, 0).map(Some),
     }
 }

@@ -329,7 +329,7 @@ impl RawRpcHandler for TraceTransactionRequest {
     /// the work stops between transactions or at the next jump. A request waiting for the
     /// same trace being built for another gives up when its own time is up, without
     /// stopping that build.
-    async fn handle_raw(&self, context: RpcApiContext) -> Result<RpcOutput, RpcErr> {
+    async fn handle_raw(&self, context: &RpcApiContext) -> Result<RpcOutput, RpcErr> {
         let started = Instant::now();
         let tracer = BlockTracer::from_config(&self.trace_config)?;
         let Some((_, block_hash, tx_index)) = context
@@ -356,7 +356,7 @@ impl RawRpcHandler for TraceTransactionRequest {
         // Box the inner trace future so `cache.transaction_trace` / `SingleFlight` does not
         // multiply this large debug state machine across its nested `async` frames.
         let build = Box::pin(trace_transaction(
-            context,
+            context.clone(),
             block_hash,
             tx_index as usize,
             tracer,
@@ -490,7 +490,7 @@ impl RpcHandler for TraceBlockByNumberRequest {
     }
 
     async fn handle(&self, context: RpcApiContext) -> Result<Value, RpcErr> {
-        let trace = self.handle_typed(context).await?;
+        let trace = self.handle_typed(&context).await?;
         serde_json::to_value(trace).map_err(|error| RpcErr::Internal(error.to_string()))
     }
 }
@@ -498,14 +498,14 @@ impl RpcHandler for TraceBlockByNumberRequest {
 impl TypedRpcHandler for TraceBlockByNumberRequest {
     type Output = BlockTraceOutput;
 
-    async fn handle_typed(&self, context: RpcApiContext) -> Result<BlockTraceOutput, RpcErr> {
-        let block = self.block_to_trace(&context).await?;
-        trace_block_now(block, &self.trace_config, context).await
+    async fn handle_typed(&self, context: &RpcApiContext) -> Result<BlockTraceOutput, RpcErr> {
+        let block = self.block_to_trace(context).await?;
+        trace_block_now(block, &self.trace_config, context.clone()).await
     }
 }
 
 impl RawRpcHandler for TraceBlockByNumberRequest {
-    async fn handle_raw(&self, context: RpcApiContext) -> Result<RpcOutput, RpcErr> {
+    async fn handle_raw(&self, context: &RpcApiContext) -> Result<RpcOutput, RpcErr> {
         let started = Instant::now();
         let block_number = self
             .block
@@ -516,7 +516,7 @@ impl RawRpcHandler for TraceBlockByNumberRequest {
             .storage
             .get_canonical_block_hash_sync(block_number)?
             .ok_or(RpcErr::Internal("Block not Found".to_string()))?;
-        cached_block_trace(block_hash, &self.trace_config, context, started).await
+        cached_block_trace(block_hash, &self.trace_config, context.clone(), started).await
     }
 }
 
@@ -557,7 +557,7 @@ impl RpcHandler for TraceBlockByHashRequest {
     }
 
     async fn handle(&self, context: RpcApiContext) -> Result<serde_json::Value, RpcErr> {
-        let trace = self.handle_typed(context).await?;
+        let trace = self.handle_typed(&context).await?;
         serde_json::to_value(trace).map_err(|error| RpcErr::Internal(error.to_string()))
     }
 }
@@ -565,16 +565,22 @@ impl RpcHandler for TraceBlockByHashRequest {
 impl TypedRpcHandler for TraceBlockByHashRequest {
     type Output = BlockTraceOutput;
 
-    async fn handle_typed(&self, context: RpcApiContext) -> Result<BlockTraceOutput, RpcErr> {
-        let block = self.block_to_trace(&context).await?;
-        trace_block_now(block, &self.trace_config, context).await
+    async fn handle_typed(&self, context: &RpcApiContext) -> Result<BlockTraceOutput, RpcErr> {
+        let block = self.block_to_trace(context).await?;
+        trace_block_now(block, &self.trace_config, context.clone()).await
     }
 }
 
 impl RawRpcHandler for TraceBlockByHashRequest {
-    async fn handle_raw(&self, context: RpcApiContext) -> Result<RpcOutput, RpcErr> {
+    async fn handle_raw(&self, context: &RpcApiContext) -> Result<RpcOutput, RpcErr> {
         let started = Instant::now();
-        cached_block_trace(self.block_hash, &self.trace_config, context, started).await
+        cached_block_trace(
+            self.block_hash,
+            &self.trace_config,
+            context.clone(),
+            started,
+        )
+        .await
     }
 }
 
@@ -1067,7 +1073,7 @@ impl RawRpcHandler for TraceCallRequest {
     /// is admitted as light work, like `eth_call`. Any other call re-executes blocks and is
     /// admitted as heavy work; the deadline then also bounds that re-execution, which stops
     /// between transactions once it passes.
-    async fn handle_raw(&self, context: RpcApiContext) -> Result<RpcOutput, RpcErr> {
+    async fn handle_raw(&self, context: &RpcApiContext) -> Result<RpcOutput, RpcErr> {
         let started = Instant::now();
         let storage = &context.storage;
         let not_found = || RpcErr::Internal("Block not Found".to_string());
@@ -1494,8 +1500,8 @@ mod tests {
         let mut tx = EIP1559Transaction {
             chain_id: CHAIN_ID,
             nonce,
-            max_priority_fee_per_gas: 1,
-            max_fee_per_gas: 1_000_000_000,
+            max_priority_fee_per_gas: U256::from(1u64),
+            max_fee_per_gas: U256::from(1_000_000_000u64),
             gas_limit: gas,
             to,
             value: U256::from(value),
@@ -1568,9 +1574,17 @@ mod tests {
         header
     }
 
-    /// A store whose block 1 transfers, writes, reads, reverts and creates, and whose
-    /// block 2 is one transaction that loops until its gas runs out.
+    /// [`store_with_loop_gas`] with a loop long enough for the deadline checks. A request
+    /// whose time is already up only fails if its trace is still running when the timer
+    /// fires, up to a couple of milliseconds later, so the loop has to outlast that in an
+    /// optimized build too.
     async fn store() -> (Store, BlockHeader) {
+        store_with_loop_gas(16_000_000).await
+    }
+
+    /// A store whose block 1 transfers, writes, reads, reverts and creates, and whose
+    /// block 2 is one transaction that loops until its `loop_gas` runs out.
+    async fn store_with_loop_gas(loop_gas: u64) -> (Store, BlockHeader) {
         let mut genesis: Genesis = serde_json::from_str(TEST_GENESIS).unwrap();
         genesis.alloc.insert(
             sender(),
@@ -1628,7 +1642,7 @@ mod tests {
         add_block(
             &store,
             &first,
-            vec![signed(5, TxKind::Call(LOOP), 0, vec![], 16_000_000)],
+            vec![signed(5, TxKind::Call(LOOP), 0, vec![], loop_gas)],
         )
         .await;
         (store, first)
@@ -1665,9 +1679,7 @@ mod tests {
                 ),
             ] {
                 let req = request(method, json!([block, config]));
-                let RpcOutput::Raw(raw) = dispatch_public_request(&req, context.clone())
-                    .await
-                    .unwrap()
+                let RpcOutput::Raw(raw) = dispatch_public_request(&req, &context).await.unwrap()
                 else {
                     panic!("{method} {config}: expected a serialized result");
                 };
@@ -1675,13 +1687,13 @@ mod tests {
                     "debug_traceBlockByNumber" => {
                         TraceBlockByNumberRequest::parse(&req.params)
                             .unwrap()
-                            .handle_typed(context.clone())
+                            .handle_typed(&context)
                             .await
                     }
                     _ => {
                         TraceBlockByHashRequest::parse(&req.params)
                             .unwrap()
-                            .handle_typed(context.clone())
+                            .handle_typed(&context)
                             .await
                     }
                 }
@@ -1711,7 +1723,7 @@ mod tests {
             "debug_traceBlockByNumber",
             json!(["0x2", {"timeout": "1ns"}]),
         );
-        let error = dispatch_public_request(&timeout, context.clone())
+        let error = dispatch_public_request(&timeout, &context)
             .await
             .unwrap_err();
         assert!(
@@ -1719,25 +1731,17 @@ mod tests {
             "{error:?}"
         );
         let no_reexec = request("debug_traceBlockByNumber", json!(["0x2", {"reexec": 0}]));
-        assert!(
-            dispatch_public_request(&no_reexec, context.clone())
-                .await
-                .is_err()
-        );
+        assert!(dispatch_public_request(&no_reexec, &context).await.is_err());
 
         let req = request("debug_traceBlockByNumber", json!(["0x2", {}]));
-        let RpcOutput::Raw(raw) = dispatch_public_request(&req, context.clone())
-            .await
-            .unwrap()
-        else {
+        let RpcOutput::Raw(raw) = dispatch_public_request(&req, &context).await.unwrap() else {
             panic!("expected a serialized result");
         };
         let traces: Value = serde_json::from_slice(&raw).unwrap();
         assert_eq!(traces[0]["result"]["error"], json!("out of gas"));
 
         for kept in [timeout, no_reexec] {
-            let Ok(RpcOutput::Raw(again)) = dispatch_public_request(&kept, context.clone()).await
-            else {
+            let Ok(RpcOutput::Raw(again)) = dispatch_public_request(&kept, &context).await else {
                 panic!("a kept trace must answer");
             };
             assert_eq!(again, raw);
@@ -1799,7 +1803,7 @@ mod tests {
             "debug_traceBlockByHash",
             json!([format!("{:#x}", third.hash()), {}]),
         );
-        let Ok(RpcOutput::Raw(raw)) = dispatch_public_request(&req, context.clone()).await else {
+        let Ok(RpcOutput::Raw(raw)) = dispatch_public_request(&req, &context).await else {
             panic!("expected a serialized result");
         };
         let parents = context
@@ -1856,13 +1860,12 @@ mod tests {
             json!({"tracer": "opcodeTracer", "tracerConfig": {"enableMemory": true}}),
         ] {
             let req = request("debug_traceBlockByHash", json!([hash, config]));
-            let Ok(RpcOutput::Raw(raw)) = dispatch_public_request(&req, context.clone()).await
-            else {
+            let Ok(RpcOutput::Raw(raw)) = dispatch_public_request(&req, &context).await else {
                 panic!("{config}: expected a serialized result");
             };
             let typed = TraceBlockByHashRequest::parse(&req.params)
                 .unwrap()
-                .handle_typed(context.clone())
+                .handle_typed(&context)
                 .await
                 .unwrap();
             let expected = serde_json::to_vec(&typed).unwrap();
@@ -1922,8 +1925,7 @@ mod tests {
         let mut keys = std::collections::HashSet::new();
         for config in &configs {
             let req = request("debug_traceBlockByNumber", json!(["0x1", config]));
-            let Ok(RpcOutput::Raw(raw)) = dispatch_public_request(&req, context.clone()).await
-            else {
+            let Ok(RpcOutput::Raw(raw)) = dispatch_public_request(&req, &context).await else {
                 panic!("{config}: expected a serialized result");
             };
             let trace_config: TraceConfig = serde_json::from_value(config.clone()).unwrap();
@@ -1943,13 +1945,12 @@ mod tests {
         assert_eq!(keys.len(), configs.len());
         for config in &configs {
             let req = request("debug_traceBlockByHash", json!([hash, config]));
-            let Ok(RpcOutput::Raw(kept)) = dispatch_public_request(&req, context.clone()).await
-            else {
+            let Ok(RpcOutput::Raw(kept)) = dispatch_public_request(&req, &context).await else {
                 panic!("{config}: expected a serialized result");
             };
             let fresh = TraceBlockByHashRequest::parse(&req.params)
                 .unwrap()
-                .handle_typed(context.clone())
+                .handle_typed(&context)
                 .await
                 .unwrap();
             assert_eq!(
@@ -1965,21 +1966,13 @@ mod tests {
             json!([format!("{:#x}", H256::repeat_byte(0x99)), {}]),
         );
         for _ in 0..2 {
-            assert!(
-                dispatch_public_request(&missing, context.clone())
-                    .await
-                    .is_err()
-            );
+            assert!(dispatch_public_request(&missing, &context).await.is_err());
         }
         let bad = request(
             "debug_traceBlockByHash",
             json!([hash, {"tracer": "prestateTracer", "tracerConfig": {"diffMode": true, "includeEmpty": true}}]),
         );
-        assert!(
-            dispatch_public_request(&bad, context.clone())
-                .await
-                .is_err()
-        );
+        assert!(dispatch_public_request(&bad, &context).await.is_err());
     }
 
     /// The tracer configurations the transaction and call parity checks run with, the
@@ -2010,7 +2003,7 @@ mod tests {
     /// Asserts that `req` is answered with a serialized result that parses to what the
     /// JSON-tree path answers, or with the error it answers. Returns the serialized result.
     async fn assert_matches_tree(req: &RpcRequest, context: &RpcApiContext) -> Option<Bytes> {
-        let direct = dispatch_public_request(req, context.clone()).await;
+        let direct = dispatch_public_request(req, context).await;
         let tree = map_http_requests(req, context.clone()).await;
         let label = format!("{} {:?}", req.method, req.params);
         match (direct, tree) {
@@ -2037,7 +2030,10 @@ mod tests {
     /// configuration SHALL give the same error.
     #[tokio::test]
     async fn transaction_traces_match_the_tree_path() {
-        let (store, first) = store().await;
+        // The opcode trace logs every step of the loop, and comparing the two paths holds
+        // the serialized answer and two JSON trees of it at once: about 8 GiB for the 16M
+        // gas of `store`. This gas still runs out, after some 57k steps instead of 4M.
+        let (store, first) = store_with_loop_gas(250_000).await;
         let second = store.get_block_header(2).unwrap().unwrap();
         let mut hashes = Vec::new();
         for header in [&first, &second] {
@@ -2052,10 +2048,9 @@ mod tests {
         let context = context_without_p2p(store);
         let mut answered = 0;
         for config in tracer_configs() {
-            // The fixture's looping transaction spends 16M gas, and its opcode trace with
-            // memory takes longer than the default 5 s to build and serialize in a debug
-            // build. This test compares the two paths' answers, not their speed (the
-            // deadline has its own test), so neither path is allowed to time out.
+            // This test compares the two paths' answers, not their speed (the deadline has
+            // its own test), so neither path is left to the default 5 s, which a debug
+            // build on a loaded machine could exceed.
             let config = with(&config, json!({"timeout": "10m"}));
             for hash in &hashes {
                 let req = request(
@@ -2157,9 +2152,7 @@ mod tests {
                 json!([call, "0x1", {"timeout": "1ns", "txIndex": 3}]),
             ),
         ] {
-            let error = dispatch_public_request(&req, context.clone())
-                .await
-                .unwrap_err();
+            let error = dispatch_public_request(&req, &context).await.unwrap_err();
             assert!(
                 matches!(&error, RpcErr::Internal(message) if message == TRACING_TIMEOUT),
                 "{} {error:?}",
@@ -2204,19 +2197,17 @@ mod tests {
             "data": format!("0x{}", hex::encode(word(1))),
         });
         let on = |block: &str| request("debug_traceCall", json!([read, block, {}]));
-        let Ok(RpcOutput::Raw(on_genesis)) =
-            dispatch_public_request(&on("0x0"), context.clone()).await
+        let Ok(RpcOutput::Raw(on_genesis)) = dispatch_public_request(&on("0x0"), &context).await
         else {
             panic!("expected a serialized result");
         };
-        let Ok(RpcOutput::Raw(on_third)) =
-            dispatch_public_request(&on("0x3"), context.clone()).await
+        let Ok(RpcOutput::Raw(on_third)) = dispatch_public_request(&on("0x3"), &context).await
         else {
             panic!("a call on a stored state must not need the body");
         };
         assert_eq!(on_third, on_genesis);
         let at_index = request("debug_traceCall", json!([read, "0x3", {"txIndex": 0}]));
-        let error = dispatch_public_request(&at_index, context.clone())
+        let error = dispatch_public_request(&at_index, &context)
             .await
             .unwrap_err();
         assert!(
@@ -2270,8 +2261,7 @@ mod tests {
                     "debug_traceTransaction",
                     json!([format!("{hash:#x}"), config]),
                 );
-                let Ok(RpcOutput::Raw(raw)) = dispatch_public_request(&req, context.clone()).await
-                else {
+                let Ok(RpcOutput::Raw(raw)) = dispatch_public_request(&req, &context).await else {
                     panic!("{config}: expected a serialized result");
                 };
                 let key = key_of(first.hash(), *hash, config);
@@ -2289,8 +2279,7 @@ mod tests {
                         with(config, json!({"timeout": "1ns", "reexec": 0}))
                     ]),
                 );
-                let Ok(RpcOutput::Raw(kept)) =
-                    dispatch_public_request(&limited, context.clone()).await
+                let Ok(RpcOutput::Raw(kept)) = dispatch_public_request(&limited, &context).await
                 else {
                     panic!("{config}: a kept trace must answer");
                 };
@@ -2305,11 +2294,7 @@ mod tests {
             "debug_traceTransaction",
             json!([format!("{looping:#x}"), {"timeout": "1ns"}]),
         );
-        assert!(
-            dispatch_public_request(&timed_out, context.clone())
-                .await
-                .is_err()
-        );
+        assert!(dispatch_public_request(&timed_out, &context).await.is_err());
         assert!(
             context
                 .result_cache
@@ -2320,8 +2305,7 @@ mod tests {
             "debug_traceTransaction",
             json!([format!("{looping:#x}"), {}]),
         );
-        let Ok(RpcOutput::Raw(raw)) = dispatch_public_request(&traced, context.clone()).await
-        else {
+        let Ok(RpcOutput::Raw(raw)) = dispatch_public_request(&traced, &context).await else {
             panic!("expected a serialized result");
         };
         assert_eq!(
@@ -2334,11 +2318,7 @@ mod tests {
             json!([format!("{:#x}", H256::repeat_byte(0x42)), {}]),
         );
         for _ in 0..2 {
-            assert!(
-                dispatch_public_request(&missing, context.clone())
-                    .await
-                    .is_err()
-            );
+            assert!(dispatch_public_request(&missing, &context).await.is_err());
         }
     }
 

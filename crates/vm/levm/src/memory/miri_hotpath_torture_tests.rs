@@ -168,7 +168,7 @@ fn make_tx(
     Transaction::EIP1559Transaction(EIP1559Transaction {
         chain_id: 1,
         nonce,
-        max_fee_per_gas: 1,
+        max_fee_per_gas: U256::from(1u64),
         gas_limit,
         to: TxKind::Call(to),
         data: Bytes::copy_from_slice(calldata),
@@ -183,6 +183,7 @@ fn make_env(fork: Fork, gas_limit: u64, nonce: u64) -> Environment {
         gas_limit,
         block_gas_limit: 30_000_000,
         chain_id: U256::from(1),
+        base_blob_fee_per_gas: Some(U256::from(3u64)),
         tx_nonce: nonce,
         ..Default::default()
     };

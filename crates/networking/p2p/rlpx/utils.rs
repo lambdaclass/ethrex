@@ -1,5 +1,8 @@
-use ethrex_common::H512;
-use ethrex_rlp::error::{RLPDecodeError, RLPEncodeError};
+use ethrex_common::{H256, H512};
+use ethrex_rlp::{
+    error::{RLPDecodeError, RLPEncodeError},
+    structs::Decoder,
+};
 use secp256k1::ecdh::shared_secret_point;
 use secp256k1::{PublicKey, SecretKey};
 use sha2::{Digest, Sha256};
@@ -104,6 +107,15 @@ pub fn snappy_decompress(msg_data: &[u8]) -> Result<Vec<u8>, RLPDecodeError> {
     snappy_decompress_bounded(msg_data, MAX_SNAPPY_DECOMPRESSED_LEN)
 }
 
+/// Finishes decoding a message whose list has a fixed set of fields: an item left in the
+/// list, or any byte after it, makes the message malformed.
+pub fn finish_exact(decoder: Decoder<'_>) -> Result<(), RLPDecodeError> {
+    if !decoder.finish()?.is_empty() {
+        return Err(RLPDecodeError::MalformedData);
+    }
+    Ok(())
+}
+
 /// Like [`snappy_decompress`] but rejects a declared decompressed length above `max_len` before
 /// allocating, for messages with a tighter natural bound than the global frame cap. `max_len` is
 /// clamped to `MAX_SNAPPY_DECOMPRESSED_LEN` so it can never exceed the global limit.
@@ -131,6 +143,28 @@ pub fn snappy_decompress_bounded(
     snappy_decoder
         .decompress_vec(msg_data)
         .map_err(|e| RLPDecodeError::InvalidCompression(e.to_string()))
+}
+
+/// Decodes the list of hashes at the head of `decoder` and keeps the first `max_hashes`. The rest
+/// of the list is checked to be hashes and dropped, so what a request allocates stays bounded
+/// however many hashes it names.
+pub fn decode_leading_hashes<'a>(
+    decoder: Decoder<'a>,
+    field_name: &str,
+    max_hashes: usize,
+) -> Result<(Vec<H256>, Decoder<'a>), RLPDecodeError> {
+    let (list, rest) = decoder.get_encoded_item_ref()?;
+    let mut items = Decoder::new(list)?;
+    let mut hashes = Vec::new();
+    while !items.is_done() {
+        let (hash, next) = items.decode_field::<H256>(field_name)?;
+        if hashes.len() < max_hashes {
+            hashes.push(hash);
+        }
+        items = next;
+    }
+    items.finish()?;
+    Ok((hashes, rest))
 }
 
 /// The first `len` bytes a raw snappy block decompresses to (all of it, if shorter), without
@@ -252,6 +286,48 @@ pub fn snappy_decompress_prefix(data: &[u8], len: usize) -> Result<Vec<u8>, RLPD
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Hashes past the maximum are dropped, not left unchecked, and the fields after the list
+    /// are still read.
+    #[test]
+    fn decode_leading_hashes_drops_and_checks_the_rest() {
+        let hashes: Vec<H256> = (0..5).map(H256::from_low_u64_be).collect();
+        let decode = |list: &[u8], max_hashes| {
+            let mut rlp = Vec::new();
+            ethrex_rlp::structs::Encoder::new(&mut rlp)
+                .encode_raw(list)
+                .encode_field(&9u64)
+                .finish();
+            let decoder = Decoder::new(&rlp)?;
+            let (hashes, decoder) = decode_leading_hashes(decoder, "hashes", max_hashes)?;
+            let (after, decoder): (u64, _) = decoder.decode_field("after")?;
+            assert_eq!((after, decoder.is_done()), (9, true));
+            Ok::<_, RLPDecodeError>(hashes)
+        };
+        let list = ethrex_rlp::encode::RLPEncode::encode_to_vec(&hashes);
+        for max_hashes in 0..=6 {
+            assert_eq!(
+                decode(&list, max_hashes).expect("decode"),
+                hashes[..max_hashes.min(5)]
+            );
+        }
+        assert_eq!(decode(&[0xc0], 2).expect("decode"), []);
+
+        // The last hash is one byte short, or an empty string takes its place.
+        let mut short = vec![0xf8, 33 + 32];
+        short.push(0xa0);
+        short.extend([1; 32]);
+        short.push(0x9f);
+        short.extend([2; 31]);
+        assert!(decode(&short, 1).is_err());
+        let mut empty = vec![0xc0 + 33 + 1];
+        empty.push(0xa0);
+        empty.extend([1; 32]);
+        empty.push(0x80);
+        assert!(decode(&empty, 1).is_err());
+        // No list at all.
+        assert!(decode(&[0x80], 1).is_err());
+    }
 
     /// A snappy stream begins with a varint of the decompressed length. A peer can declare a
     /// huge length (up to ~4 GiB) in a tiny frame, and `decompress_vec` allocates that buffer

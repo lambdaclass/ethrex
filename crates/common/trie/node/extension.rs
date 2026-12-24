@@ -1,5 +1,5 @@
 #[cfg(not(feature = "std"))]
-use alloc::{boxed::Box, vec::Vec};
+use alloc::{boxed::Box, string::ToString, vec::Vec};
 use ethrex_crypto::{Crypto, NativeCrypto};
 use ethrex_rlp::decode::RLPDecode;
 use ethrex_rlp::encode::RLPEncode;
@@ -30,6 +30,12 @@ use super::{BranchNode, Node, NodeRef, ValueOrHash};
 pub struct ExtensionNode {
     pub prefix: Nibbles,
     pub child: NodeRef,
+}
+
+/// An external hash at the path of the child would replace it, and one above it would hold the
+/// child as well.
+fn external_hash_over_child() -> TrieError {
+    TrieError::Verify("attempt to override proof node with external hash".to_string())
 }
 
 impl ExtensionNode {
@@ -93,6 +99,9 @@ impl ExtensionNode {
     ) -> Result<Option<Node>, TrieError> {
         let remaining = &full_path[pos..];
         let match_index = Nibbles::count_common_prefix_slices(remaining, self.prefix.as_ref());
+        if match_index == remaining.len() && matches!(value, ValueOrHash::Hash(_)) {
+            return Err(external_hash_over_child());
+        }
         if match_index == self.prefix.len() {
             let next_pos = pos + match_index;
             let Some(child_node) = self.child.get_node_mut_slice(db, &full_path[..next_pos])?
@@ -228,6 +237,9 @@ impl ExtensionNode {
             Extension { prefix, child } -> Extension { prefix[..match], Extension { path[match..] child } } (insert into new extension node)
         */
         let match_index = path.count_prefix(&self.prefix);
+        if match_index == path.len() && matches!(value, ValueOrHash::Hash(_)) {
+            return Err(external_hash_over_child());
+        }
         if match_index == self.prefix.len() {
             let path = path.offset(match_index);
             // Insert into child node
@@ -448,11 +460,40 @@ impl ExtensionNode {
 
 #[cfg(test)]
 mod test {
+    use ethereum_types::H256;
     use ethrex_crypto::NativeCrypto;
     use ethrex_rlp::{decode::RLPDecode, encode::RLPEncode};
 
     use super::*;
     use crate::{Trie, node::LeafNode, pmt_node};
+
+    /// At the path of the child, a hash would replace it. Above it, the node that the hash names
+    /// would hold the child as well.
+    #[test]
+    fn insert_hash_at_or_above_the_child_is_an_error() {
+        let trie = Trie::new_temp();
+        let child = NodeHash::Hashed(H256([0x11; 32]));
+        let extension = ExtensionNode::new(Nibbles::from_slice(&[0, 1]), child.into());
+        let hash = || ValueOrHash::Hash(NodeHash::Hashed(H256([0xcd; 32])));
+        for path in [&[][..], &[0], &[0, 1]] {
+            let mut node = extension.clone();
+            assert!(
+                matches!(
+                    node.insert(trie.db.as_ref(), Nibbles::from_slice(path), hash()),
+                    Err(TrieError::Verify(_))
+                ),
+                "path {path:?}"
+            );
+            assert!(
+                matches!(
+                    node.insert_slice(trie.db.as_ref(), path, 0, hash()),
+                    Err(TrieError::Verify(_))
+                ),
+                "path {path:?}"
+            );
+            assert_eq!(node, extension, "path {path:?}");
+        }
+    }
 
     #[test]
     fn new() {

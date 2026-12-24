@@ -11,6 +11,7 @@ pub(crate) mod code_collector;
 mod ethrexdb_snap_tests;
 pub(crate) mod flat_healing;
 pub(crate) mod flat_staging;
+pub use flat_staging::is_retired_staging_trash_name;
 mod full;
 pub(crate) use full::SyncTargetGuard;
 mod healing;
@@ -36,7 +37,7 @@ pub(crate) use full::sync_head_executed_verified;
 use crate::metrics::METRICS;
 use crate::peer_handler::{BlockRequestOrder, HeaderFetchOutcome, PeerHandler, PeerHandlerError};
 use crate::snap::constants::{EXECUTE_BATCH_SIZE_DEFAULT, MIN_FULL_BLOCKS};
-use crate::utils::delete_leaves_folder;
+use crate::utils::delete_leaves_folder_cancellable;
 use ethrex_blockchain::{Blockchain, error::ChainError};
 use ethrex_common::{
     H256,
@@ -89,6 +90,47 @@ pub enum SyncMode {
     #[default]
     Full,
     Snap,
+}
+
+/// Which snap protocol version a snap sync uses for state.
+///
+/// EIP-8189 has a node use either snap/1 or snap/2 for a state sync, not both.
+/// `Auto` picks snap/2 when the pivot is post-Amsterdam and a snap/2 peer
+/// connects, and snap/1 otherwise. The other two pin the choice, for operators
+/// who need one protocol whatever the peer set looks like.
+#[derive(Debug, PartialEq, Eq, Clone, Copy, Default)]
+pub enum SnapVersion {
+    #[default]
+    Auto,
+    /// snap/1 with trie healing, even on a post-Amsterdam chain.
+    V1,
+    /// snap/2 with block access lists, and no fallback to snap/1.
+    V2,
+}
+
+impl std::fmt::Display for SnapVersion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SnapVersion::Auto => write!(f, "auto"),
+            SnapVersion::V1 => write!(f, "1"),
+            SnapVersion::V2 => write!(f, "2"),
+        }
+    }
+}
+
+impl std::str::FromStr for SnapVersion {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "auto" => Ok(SnapVersion::Auto),
+            "1" => Ok(SnapVersion::V1),
+            "2" => Ok(SnapVersion::V2),
+            other => Err(format!(
+                "invalid snap version {other:?}, expected one of auto, 1 or 2"
+            )),
+        }
+    }
 }
 
 /// Controls optional backfill of historical chain data (block bodies + receipts)
@@ -234,6 +276,8 @@ pub struct Syncer {
     /// committed on disk) and cleared atomically inside the pivot publication commit callback.
     /// Suppresses Snap->Full short-chain fallbacks until Snap finishes publishing a pivot.
     snap_recovery_in_progress: Arc<AtomicBool>,
+    /// The snap protocol version state syncs use (`--snap-version`).
+    snap_version: SnapVersion,
     peers: PeerHandler,
     // Used for cancelling long-living tasks upon shutdown
     cancel_token: CancellationToken,
@@ -245,10 +289,12 @@ pub struct Syncer {
 }
 
 impl Syncer {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         peers: PeerHandler,
         snap_enabled: Arc<AtomicBool>,
         snap_permitted: bool,
+        snap_version: SnapVersion,
         cancel_token: CancellationToken,
         blockchain: Arc<Blockchain>,
         datadir: PathBuf,
@@ -258,12 +304,18 @@ impl Syncer {
             snap_enabled,
             snap_permitted,
             snap_recovery_in_progress: Arc::new(AtomicBool::new(false)),
+            snap_version,
             peers,
             cancel_token,
             blockchain,
             datadir,
             diagnostics,
         }
+    }
+
+    /// The snap protocol version this syncer's state syncs use.
+    pub(crate) fn snap_version(&self) -> SnapVersion {
+        self.snap_version
     }
 
     pub(crate) fn set_snap_recovery_in_progress(&self, active: bool) {
@@ -286,6 +338,14 @@ impl Syncer {
 
     pub(crate) fn is_cancelled(&self) -> bool {
         self.cancel_token.is_cancelled()
+    }
+
+    pub(crate) fn snap_recovery_flag(&self) -> Arc<AtomicBool> {
+        self.snap_recovery_in_progress.clone()
+    }
+
+    pub(crate) fn datadir(&self) -> &Path {
+        &self.datadir
     }
 
     pub(crate) fn cancel_token(&self) -> &CancellationToken {
@@ -643,15 +703,25 @@ impl Syncer {
             }
             active_guard.unwrap_or_else(|| SnapSyncActiveGuard::activate(store.clone()))
         };
-        // P1-2 / P1-3: Wait for any detached blocking builder or shard writer from a previously
-        // cancelled sync cycle on this `datadir` to exit BEFORE wiping snapshot directories!
+        // Guard against wiping Snap/2 or Snap/1 staging if a prior canonical WAL sync is still
+        // pending (normally finalized at the top of `spawn_sync_loop` independently of sync target).
+        if store.is_canonical_wal_sync_pending() {
+            return Err(SyncError::Store(StoreError::Custom(
+                "cannot start new snap cycle while canonical WAL sync is pending".to_string(),
+            )));
+        }
+        // P1-2 / P1-3 / P1-4: Hold the persistent per-datadir cycle barrier across recursive
+        // shutdown-cancellable directory cleanup so external future cancellation can never detach
+        // unguarded filesystem deletion into the next cycle's staging initialization.
         wait_for_snap_cycle_barrier(&self.datadir).await;
-        // Release `Store::lock_fcu` BEFORE recursive directory cleanup and offload it to
-        // `spawn_blocking` while retaining exclusive `Syncer` and `SnapSyncActiveGuard`
-        // ownership so FCU admission and Tokio workers are never blocked by filesystem I/O.
+        let cleanup_guard = snap_cycle_barrier(&self.datadir).read_owned().await;
         let datadir_for_cleanup = self.datadir.clone();
-        let _ =
-            tokio::task::spawn_blocking(move || delete_leaves_folder(&datadir_for_cleanup)).await;
+        let cleanup_cancel = self.cancel_token.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            let _guard = cleanup_guard;
+            delete_leaves_folder_cancellable(&datadir_for_cleanup, &cleanup_cancel);
+        })
+        .await;
         METRICS.enable().await;
         let sync_cycle_result = snap_sync::sync_cycle_snap_with_target(
             &mut self.peers,
@@ -659,6 +729,7 @@ impl Syncer {
             self.snap_enabled.clone(),
             self.snap_recovery_in_progress.clone(),
             is_escalation_attempt,
+            self.snap_version,
             self.cancel_token.clone(),
             sync_head,
             probe,
@@ -751,6 +822,37 @@ pub(crate) fn snap_cycle_barrier(datadir: &Path) -> Arc<tokio::sync::RwLock<()>>
 pub(crate) async fn wait_for_snap_cycle_barrier(datadir: &Path) {
     let barrier = snap_cycle_barrier(datadir);
     let _guard = barrier.write_owned().await;
+}
+
+/// Removes `dir` under the persistent per-datadir cycle barrier using shutdown-cancellable,
+/// no-follow directory-handle traversal so external future cancellation can never detach
+/// unguarded deletion into the next cycle and SIGTERM never blocks Tokio shutdown.
+pub(crate) async fn remove_dir_under_cycle_barrier_cancellable(
+    dir: PathBuf,
+    cancel: CancellationToken,
+) -> Result<(), SyncError> {
+    let barrier = snap_cycle_barrier(dir.parent().unwrap_or(&dir));
+    let guard = barrier.read_owned().await;
+    tokio::task::spawn_blocking(move || -> Result<(), SyncError> {
+        let _guard = guard;
+        if cancel.is_cancelled() {
+            return Err(SyncError::TargetSuperseded);
+        }
+        match ethrex_storage::remove_dir_all_cancellable_nofollow(&dir, || cancel.is_cancelled()) {
+            Ok(false) if cancel.is_cancelled() => return Err(SyncError::TargetSuperseded),
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(SyncError::Store(StoreError::Custom(format!(
+                    "remove directory {}: {err}",
+                    dir.display()
+                ))));
+            }
+        }
+        Ok(())
+    })
+    .await??;
+    Ok(())
 }
 
 static SNAP_STORAGE_RESPONSE_BUDGETS: LazyLock<
@@ -1825,6 +1927,10 @@ pub enum SyncError {
     FlatStatePoisoned,
     #[error("snap/2 catch-up stalled at block {0}: {1}")]
     Snap2CatchUpStalled(u64, String),
+    /// The snap/2 range download went too long without verified forward
+    /// progress at pivot block `.0`.
+    #[error("snap/2 state download stalled at pivot block {0}: {1}")]
+    Snap2DownloadStalled(u64, String),
     #[error("Bytecode file error")]
     BytecodeFileError,
     #[error("Error in Peer Table: {0}")]
@@ -1857,6 +1963,9 @@ pub enum SyncError {
         expected_parent: H256,
         actual_parent: H256,
     },
+    /// `--snap-version 2` pins state sync to snap/2, and this cycle cannot run it.
+    #[error("snap/2 state sync required by --snap-version 2 but unavailable: {0}")]
+    Snap2Unavailable(String),
 }
 
 impl SyncError {
@@ -1906,6 +2015,10 @@ impl SyncError {
             // synchronization". The snap/2 path discards before returning
             // these, so retrying the cycle is the restart.
             SyncError::Snap2CatchUpStalled(_, _) => true,
+            // Same remedy for a download that stopped advancing: the partial
+            // state is discarded and the next cycle starts from a fresh pivot
+            // and peer set.
+            SyncError::Snap2DownloadStalled(_, _) => true,
             SyncError::ChainReorgDetected { .. } => true,
             // A timed-out actor request is transient (mailbox pressure or a
             // slow handler — requests use spawned-concurrency's 5s default
@@ -1928,6 +2041,9 @@ impl SyncError {
             // Retry rather than exit: killing the process does not restore the missing
             // state, and the restart path refuses to boot without it.
             SyncError::StateUnrecoverable | SyncError::TargetSuperseded => true,
+            // Pinned to snap/2 with no way to run it yet: the next cycle tries
+            // again, with a newer pivot and whatever peers have connected.
+            SyncError::Snap2Unavailable(_) => true,
             // PeerHandler handled above by delegation
             SyncError::PeerHandler(_) => unreachable!(),
         }

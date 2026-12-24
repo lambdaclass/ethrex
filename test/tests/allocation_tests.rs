@@ -213,7 +213,7 @@ fn bytes_allocated_by(caller_code: Bytes) -> usize {
         slot_number: U256::zero(),
         chain_id: U256::from(1),
         base_fee_per_gas: U256::zero(),
-        base_blob_fee_per_gas: U256::from(1),
+        base_blob_fee_per_gas: Some(U256::from(1)),
         gas_price: U256::zero(),
         block_excess_blob_gas: None,
         block_blob_gas_used: None,
@@ -317,7 +317,7 @@ async fn block_of_calls(txs: u64, signer: &Signer) -> Block {
         let mut tx = Transaction::EIP1559Transaction(EIP1559Transaction {
             chain_id: 1,
             nonce,
-            max_fee_per_gas: 7,
+            max_fee_per_gas: U256::from(7u64),
             gas_limit: 1_000_000,
             to: TxKind::Call(Address::from_low_u64_be(CALLER)),
             ..Default::default()

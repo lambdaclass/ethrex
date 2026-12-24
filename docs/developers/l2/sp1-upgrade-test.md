@@ -143,16 +143,13 @@ From here the old sequencer keeps committing batches, but `lastVerifiedBatch` st
    timelock $(cast calldata 'upgradeSP1VerificationKey(bytes32,bytes32)' $COMMIT_HASH $VK)
    ```
 
-4. Case 2, with downtime: stop the old sequencer, revert its rollup store, and restart on the new release with the same data directory. `ethrex l2 revert-batch` keeps the batch it is given and deletes the later ones, so pass the last verified batch. It also leaves behind the committer's state snapshots of the reverted batches, which the new committer would take as its own, so delete them too.
+4. Case 2, with downtime: stop the old sequencer, revert its rollup store locally (`--local-only` avoids calling `revertBatch` on L1 again), and restart on the new release with the same data directory. `ethrex l2 revert-batch --local-only` keeps the batch it is given and deletes the later ones, so pass the last verified batch. Stale checkpoints are verified by header hash on open and rebuilt automatically when needed.
 
    ```bash
-   ethrex l2 revert-batch $V $OCP --datadir <L2 datadir>
-   find <L2 datadir> -maxdepth 1 -type d \( -name 'checkpoint_batch_*' -o -name 'temp_checkpoint_batch_*' \) | while read -r d; do
-     n=$(basename "$d" | sed -E 's/^(temp_)?checkpoint_batch_([0-9]+).*/\2/'); [ "$n" -gt "$V" ] && rm -rf "$d"
-   done
+   ethrex l2 revert-batch --local-only $V --datadir <L2 datadir>
    ```
 
-5. Case 3, without downtime: leave the old sequencer running and follow [the handover](#handover-without-downtime). The new sequencer receives the batches the old one sealed and commits them again, generating its own prover input for each.
+5. Case 3, without downtime: leave the old sequencer running (with its committer stopped as in step 1 above) and follow [the handover](#handover-without-downtime). When the new sequencer takes over, it unseals any uncommitted peer batches without a recorded last block hash while keeping the L2 blocks, then reseals and commits them with its own prover input.
 
 Expected: the first re-committed batch is proven with SP1 6 and verified through the gateway's `v6.1.0` route, `SP1_VERIFIER_ADDRESS()` still being `$GW`, and the [checks](#checks) pass.
 

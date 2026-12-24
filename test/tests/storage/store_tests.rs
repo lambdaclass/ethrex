@@ -465,7 +465,7 @@ fn example_chain_config() -> ChainConfig {
         shanghai_time: Some(0),
         cancun_time: Some(0),
         prague_time: Some(1718232101),
-        terminal_total_difficulty: Some(58750000000000000000000),
+        terminal_total_difficulty: Some(U256::from(58750000000000000000000u128)),
         terminal_total_difficulty_passed: true,
         deposit_contract_address: H160::from_str("0x4242424242424242424242424242424242424242")
             .unwrap(),

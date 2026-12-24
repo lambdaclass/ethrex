@@ -407,10 +407,10 @@ impl Hook for DefaultHook {
         ctx_result: &mut ContextResult,
     ) -> Result<(), VMError> {
         // System calls (EELS `process_unchecked_system_transaction`) have no
-        // sender or fee semantics: there is nothing to undo, refund, or pay
-        // (the value and gas price are zero), so skip straight to the
-        // self-destruct cleanup. Callers ignore the gas accounting fields for
-        // system calls.
+        // sender or fee semantics: the value is zero and nobody is charged for the
+        // gas, whatever `gas_price` says, so there is nothing to undo, refund, or pay.
+        // Skip straight to the self-destruct cleanup. Callers ignore the gas
+        // accounting fields for system calls.
         if vm.env.is_system_call {
             if vm.substate.has_selfdestruct() {
                 delete_self_destruct_accounts(vm)?;
@@ -849,13 +849,14 @@ pub fn validate_max_fee_per_blob_gas(
 }
 
 #[inline]
-fn validate_max_fee_per_blob_gas_fields(
-    base_fee_per_blob_gas: U256,
+pub(crate) fn validate_max_fee_per_blob_gas_fields(
+    base_fee_per_blob_gas: Option<U256>,
     tx_max_fee_per_blob_gas: U256,
 ) -> Result<(), VMError> {
-    if tx_max_fee_per_blob_gas < base_fee_per_blob_gas {
+    // No transaction can pay a fee past 256 bits, whatever its maximum.
+    if base_fee_per_blob_gas.is_none_or(|fee| tx_max_fee_per_blob_gas < fee) {
         return Err(TxValidationError::InsufficientMaxFeePerBlobGas {
-            base_fee_per_blob_gas,
+            base_fee_per_blob_gas: base_fee_per_blob_gas.unwrap_or(U256::MAX),
             tx_max_fee_per_blob_gas,
         }
         .into());

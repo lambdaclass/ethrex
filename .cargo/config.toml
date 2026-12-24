@@ -3,3 +3,8 @@ rustflags = [
     "-Ctarget-cpu=x86-64-v3",
     "-Ctarget-feature=+avx2,+sse2,+ssse3,+sse4.1,+sse4.2,+bmi1,+lzcnt,+pclmulqdq",
 ]
+
+# Build jemalloc for 64 KiB pages on aarch64 Linux so binaries built on 4 KiB-page
+# machines also run on 16 KiB and 64 KiB kernels. See #7556.
+[env]
+AARCH64_UNKNOWN_LINUX_GNU_JEMALLOC_SYS_WITH_LG_PAGE = "16"

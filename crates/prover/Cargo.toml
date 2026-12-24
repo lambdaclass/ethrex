@@ -32,6 +32,9 @@ risc0-zkvm = { version = "=3.0.3", optional = true, features = ["getrandom"] }
 
 sp1-sdk = { version = "=6.9.0", optional = true, features = ["blocking"] }
 
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt"] }
+
 [lib]
 name = "ethrex_prover"
 path = "src/lib.rs"

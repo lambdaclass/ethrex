@@ -730,8 +730,8 @@ async fn test_send(
         calldata,
         Overrides {
             value: Some(value),
-            max_fee_per_gas: Some(gas_price),
-            max_priority_fee_per_gas: Some(gas_price),
+            max_fee_per_gas: Some(gas_price.into()),
+            max_priority_fee_per_gas: Some(gas_price.into()),
             ..Default::default()
         },
     )

@@ -33,7 +33,7 @@ use crate::{
         run_connection,
     },
     response::{ResponseBytes, null_id_error_bytes},
-    rpc::{RpcApiContext, RpcRequestWrapper, dispatch_public_request, spawn_routed},
+    rpc::{RpcApiContext, RpcRequestWrapper, dispatch_public_request, spawn_public},
     utils::{RpcErr, RpcRequest},
 };
 
@@ -192,13 +192,14 @@ pub(crate) async fn serve_ipc_connection(stream: UnixStream, context: RpcApiCont
         buffer: BytesMut::with_capacity(8 * 1024),
         incomplete: false,
     };
-    let route_context = context.clone();
+    let shared_context = std::sync::Arc::new(context.clone());
+    let route_context = std::sync::Arc::clone(&shared_context);
     let route = move |request: RpcRequest| {
-        let context = route_context.clone();
-        async move { dispatch_public_request(&request, context).await }
+        let context = std::sync::Arc::clone(&route_context);
+        async move { dispatch_public_request(&request, &context).await }
     };
     run_connection(&mut transport, &context, &route, |wrapper| {
-        spawn_routed(wrapper, route.clone())
+        spawn_public(wrapper, std::sync::Arc::clone(&shared_context))
     })
     .await;
 }
@@ -507,11 +508,9 @@ mod tests {
         crate::test_utils::add_legacy_tx_blocks(&storage, 1, 60).await;
         let context = default_context_with_storage(storage).await.into_detached();
         let request = r#"{"jsonrpc":"2.0","id":"big","method":"eth_getBlockByNumber","params":["latest",true]}"#;
-        let expected = crate::rpc::serve_public_request(
-            &serde_json::from_str(request).unwrap(),
-            context.clone(),
-        )
-        .await;
+        let expected =
+            crate::rpc::serve_public_request(&serde_json::from_str(request).unwrap(), &context)
+                .await;
         assert!(matches!(expected, ResponseBytes::Spliced { .. }));
         let expected = expected.into_vec();
         let (client, server) = UnixStream::pair().unwrap();
@@ -540,12 +539,10 @@ mod tests {
         crate::test_utils::add_legacy_tx_blocks(&storage, 1, 60).await;
         let context = default_context_with_storage(storage).await.into_detached();
         let request = r#"{"jsonrpc":"2.0","id":"big","method":"eth_getBlockByNumber","params":["latest",true]}"#;
-        let single = crate::rpc::serve_public_request(
-            &serde_json::from_str(request).unwrap(),
-            context.clone(),
-        )
-        .await
-        .into_vec();
+        let single =
+            crate::rpc::serve_public_request(&serde_json::from_str(request).unwrap(), &context)
+                .await
+                .into_vec();
         // Two slices per result and one after the last, past the 1024 a write takes.
         let count = 600;
         let batch = format!("[{}]", vec![request; count].join(","));
@@ -682,7 +679,8 @@ mod tests {
     /// Requests, batches and JSON values that are neither, written back to back in one go
     /// with no separator, SHALL each get their own answer: a response per request or batch,
     /// `-32600` for a value that is not a request, an empty or oversize batch, the limit
-    /// error for a batch over the `eth_getProof` key cap, and the connection stays open.
+    /// error for a batch over the `eth_getProof` key cap, `-32602` under its own id for a
+    /// batch's one call over that cap on its own, and the connection stays open.
     #[tokio::test]
     async fn back_to_back_messages_are_told_apart_and_answered() {
         let mut client = LineClient::connect().await;
@@ -690,11 +688,17 @@ mod tests {
             "[{}]",
             vec![chain_id_request(9); crate::rpc::MAX_BATCH_SIZE + 1].join(",")
         );
-        let keys = vec![format!("\"0x{}\"", "00".repeat(32)); 1025].join(",");
-        let proof_batch = format!(
-            r#"[{{"jsonrpc":"2.0","id":3,"method":"eth_getProof","params":["0x{}",[{keys}],"latest"]}}]"#,
-            "00".repeat(20)
-        );
+        // Two calls within the key cap on their own, over it together. A call over the cap
+        // on its own is not counted: its parser answers it with -32602 under its id.
+        let proof_call = |id: u64, count: usize| {
+            let keys = vec![format!("\"0x{}\"", "00".repeat(32)); count].join(",");
+            format!(
+                r#"{{"jsonrpc":"2.0","id":{id},"method":"eth_getProof","params":["0x{}",[{keys}],"latest"]}}"#,
+                "00".repeat(20)
+            )
+        };
+        let proof_batch = format!("[{},{}]", proof_call(3, 1024), proof_call(6, 1));
+        let oversize_proof_batch = format!("[{}]", proof_call(10, 1025));
         let messages = [
             chain_id_request(1),
             r#"{"not":"a request"}"#.to_string(),
@@ -703,6 +707,7 @@ mod tests {
             format!("[{}]", chain_id_request(2)),
             oversize_batch,
             proof_batch,
+            oversize_proof_batch,
             " \n\t".to_string(),
             chain_id_request(4),
         ];
@@ -711,7 +716,7 @@ mod tests {
             .write_all(messages.concat().as_bytes())
             .await
             .unwrap();
-        let responses = client.take(8).await;
+        let responses = client.take(9).await;
         let by_id = |id: u64| {
             responses
                 .iter()
@@ -720,11 +725,24 @@ mod tests {
         };
         assert!(by_id(1)["result"].is_string(), "{responses:?}");
         assert!(by_id(4)["result"].is_string(), "{responses:?}");
-        let batch = responses
-            .iter()
-            .find(|response| response.is_array())
-            .expect("the batch is answered");
-        assert_eq!(batch[0]["id"], 2, "{batch}");
+        let batch_with_first_id = |id: u64| {
+            responses
+                .iter()
+                .find(|response| response.is_array() && response[0]["id"] == id)
+                .unwrap_or_else(|| panic!("no batch answered with id {id}: {responses:?}"))
+        };
+        let batch = batch_with_first_id(2);
+        assert_eq!(batch.as_array().map(Vec::len), Some(1), "{batch}");
+        let oversize_proof = batch_with_first_id(10);
+        assert_eq!(
+            oversize_proof.as_array().map(Vec::len),
+            Some(1),
+            "{oversize_proof}"
+        );
+        assert_eq!(
+            oversize_proof[0]["error"]["code"], -32602,
+            "{oversize_proof}"
+        );
         let limit_code =
             crate::utils::RpcErrorMetadata::from(RpcErr::LimitExceeded(String::new())).code;
         let mut expected = vec![-32600, -32600, -32600, -32600, i64::from(limit_code)];

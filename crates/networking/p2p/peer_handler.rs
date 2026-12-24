@@ -1,7 +1,7 @@
 use crate::rlpx::initiator::RLPxInitiator;
 use crate::snap::client::next_response;
 use crate::{
-    metrics::{CurrentStepValue, METRICS},
+    metrics::METRICS,
     peer_table::{
         PeerData, PeerDiagnostics, PeerTable, PeerTableServerProtocol as _, RequestPermit,
         SelectedPeer, SnapHedgeSelection, SnapPeerSelection,
@@ -10,12 +10,12 @@ use crate::{
         connection::server::PeerConnection,
         error::PeerConnectionError,
         eth::{
-            block_access_lists::{BlockAccessLists, GetBlockAccessLists},
+            block_access_lists::{BLOCK_ACCESS_LIST_LIMIT, BlockAccessLists, GetBlockAccessLists},
             blocks::{
                 BLOCK_HEADER_LIMIT, BlockBodies, BlockHeaders, GetBlockBodies, GetBlockHeaders,
                 HashOrNumber,
             },
-            receipts::{GetReceipts, GetReceipts70},
+            receipts::{GetReceipts, GetReceipts70, Receipts70},
         },
         message::Message as RLPxMessage,
         p2p::{Capability, SUPPORTED_ETH_CAPABILITIES},
@@ -26,8 +26,8 @@ use ethrex_common::validate_supplied_block_access_list;
 use ethrex_common::{
     H256,
     types::{
-        BlockBody, BlockHeader, Receipt, block_access_list::BlockAccessList, compute_receipts_root,
-        validate_block_body,
+        BlockBody, BlockHeader, Receipt, Transaction, block_access_list::BlockAccessList,
+        compute_receipts_root, validate_historical_block_body,
     },
 };
 use ethrex_crypto::NativeCrypto;
@@ -306,6 +306,9 @@ impl PeerHandler {
     /// Returns the block headers or None if:
     /// - There are no available peers (the node just started up or was rejected by all other nodes)
     /// - No peer returned a valid response in the given time and retry limits
+    ///
+    /// This does not report a sync step: a pivot refresh fetches headers in the
+    /// middle of a state download, and the caller knows which step it is in.
     #[allow(clippy::arithmetic_side_effects, clippy::as_conversions)]
     pub async fn request_block_headers(
         &mut self,
@@ -313,9 +316,6 @@ impl PeerHandler {
         sync_head: H256,
     ) -> Result<Option<Vec<BlockHeader>>, PeerHandlerError> {
         let start_time = SystemTime::now();
-        METRICS
-            .current_step
-            .set(CurrentStepValue::DownloadingHeaders);
 
         let mut sync_head_number = 0_u64;
 
@@ -914,6 +914,9 @@ impl PeerHandler {
     /// - There are no available peers (the node just started up or was rejected by all other nodes)
     /// - No peer returned a valid response in the given time and retry limits
     /// - The block bodies are invalid given the block headers
+    ///
+    /// The headers can be of any fork: backfill also asks for blocks from before the Merge, which
+    /// have ommers.
     #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
     pub async fn request_block_bodies(
         &mut self,
@@ -940,7 +943,9 @@ impl PeerHandler {
             let mut valid_upto = 0usize;
             let mut mismatch = None;
             for (idx, body) in block_bodies.iter().enumerate() {
-                if let Err(err) = validate_block_body(&block_headers[idx], body, &NativeCrypto) {
+                if let Err(err) =
+                    validate_historical_block_body(&block_headers[idx], body, &NativeCrypto)
+                {
                     mismatch = Some((idx, err));
                     break;
                 }
@@ -951,7 +956,8 @@ impl PeerHandler {
                 // Does this body belong to some later header we asked for? If so the
                 // response is compacted, not fabricated.
                 let compacted = block_headers[idx + 1..].iter().any(|header| {
-                    validate_block_body(header, &block_bodies[*idx], &NativeCrypto).is_ok()
+                    validate_historical_block_body(header, &block_bodies[*idx], &NativeCrypto)
+                        .is_ok()
                 });
                 if compacted {
                     debug!(
@@ -993,7 +999,7 @@ impl PeerHandler {
     /// version the connection negotiated).
     ///
     /// Returns the per-block receipt lists (aligned with the leading
-    /// `block_hashes`) and the responding peer id, or `None` if there is no
+    /// `block_headers`) and the responding peer id, or `None` if there is no
     /// suitable peer or the response is missing/empty/oversized.
     ///
     /// The request form depends on the version the connection negotiated, because
@@ -1002,11 +1008,16 @@ impl PeerHandler {
     /// 7975]`) builds on eth/70 rather than skipping it. Sending the eth/68 form to
     /// an eth/70+ peer would fail to decode on their side, so the version is
     /// derived from the peer's advertised capabilities.
+    ///
+    /// `split_blocks` is what earlier attempts at the same blocks left of the limits on
+    /// completing a block that a peer splits across responses.
     async fn request_receipts_inner(
         &mut self,
-        block_hashes: &[H256],
+        block_headers: &[BlockHeader],
+        split_blocks: &mut SplitBlocks,
     ) -> Result<Option<(Vec<Vec<Receipt>>, H256)>, PeerHandlerError> {
-        let block_hashes_len = block_hashes.len();
+        let block_hashes_len = block_headers.len();
+        let block_hashes: Vec<H256> = block_headers.iter().map(BlockHeader::hash).collect();
         let request_id = rand::random();
         match self.get_random_peer(&SUPPORTED_ETH_CAPABILITIES).await? {
             None => Ok(None),
@@ -1015,33 +1026,34 @@ impl PeerHandler {
                 // first block, since backfill wants whole blocks.
                 let paginated = negotiated_eth_version(&capabilities).is_some_and(|v| v >= 70);
                 let request = if paginated {
-                    RLPxMessage::GetReceipts70(GetReceipts70::new(
-                        request_id,
-                        0,
-                        block_hashes.to_vec(),
-                    ))
+                    RLPxMessage::GetReceipts70(GetReceipts70::new(request_id, 0, block_hashes))
                 } else {
-                    RLPxMessage::GetReceipts68(GetReceipts::new(request_id, block_hashes.to_vec()))
+                    RLPxMessage::GetReceipts68(GetReceipts::new(request_id, block_hashes))
                 };
                 let response = connection
                     .outgoing_request(request, PEER_REPLY_TIMEOUT)
                     .await;
-                drop(permit);
                 // The peer replies with the `Receipts` variant matching its own
                 // negotiated eth version; all of them decode to `Vec<Vec<Receipt>>`.
                 let receipts = match response {
                     Ok(RLPxMessage::Receipts68(msg)) if msg.get_id() == request_id => msg.receipts,
                     Ok(RLPxMessage::Receipts69(msg)) if msg.get_id() == request_id => msg.receipts,
                     Ok(RLPxMessage::Receipts70(msg)) if msg.id == request_id => {
-                        let mut receipts = msg.receipts;
-                        // A truncated trailing list holds only part of that block's
-                        // receipts, so its root can't be checked. Drop it and treat
-                        // the response as a shorter prefix — the caller already
-                        // handles short prefixes, so every stored block stays
-                        // root-verified without a separate validation path.
-                        if msg.last_block_incomplete {
-                            receipts.pop();
-                        }
+                        let mut source = PeerReceiptsSource {
+                            connection: &mut connection,
+                            peers: self,
+                        };
+                        let Some(receipts) =
+                            eth70_block_receipts(msg, block_headers, split_blocks, &mut source)
+                                .await
+                        else {
+                            debug!(
+                                "Received invalid eth/70 receipts from peer {peer_id}, penalizing"
+                            );
+                            self.peer_table.record_failure(peer_id)?;
+                            let _ = self.peer_table.set_disposable(peer_id);
+                            return Ok(None);
+                        };
                         receipts
                     }
                     _ => {
@@ -1051,6 +1063,7 @@ impl PeerHandler {
                         return Ok(None);
                     }
                 };
+                drop(permit);
                 // An empty response is spec-conformant for a peer that holds
                 // none of the requested range — the norm for old history after
                 // the history-expiry rollout — so it earns only a soft penalty:
@@ -1086,15 +1099,21 @@ impl PeerHandler {
     /// omitted from eth/69 onward is reconstructed as part of validation. The
     /// request form follows the peer's negotiated version (see
     /// `request_receipts_inner`).
+    ///
+    /// The caller needs no block bodies. A block whose receipts a peer splits across
+    /// responses is the exception, as EIP-7975 checks those against its transactions: its
+    /// body is requested, and validated against its header, before the rest of its receipts.
     #[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
     pub async fn request_receipts(
         &mut self,
         block_headers: &[BlockHeader],
     ) -> Result<Option<Vec<Vec<Receipt>>>, PeerHandlerError> {
-        let block_hashes: Vec<H256> = block_headers.iter().map(|h| h.hash()).collect();
-
+        // Shared by all the attempts, so that every peer in turn can't use up the limits.
+        let mut split_blocks = SplitBlocks::default();
         for _ in 0..REQUEST_RETRY_ATTEMPTS {
-            let Some((receipts, peer_id)) = self.request_receipts_inner(&block_hashes).await?
+            let Some((receipts, peer_id)) = self
+                .request_receipts_inner(block_headers, &mut split_blocks)
+                .await?
             else {
                 continue; // retry on no-peer / empty response
             };
@@ -1126,11 +1145,17 @@ impl PeerHandler {
         Ok(None)
     }
 
-    /// Requests block access lists for the given block headers from a peer that supports eth/71.
-    /// Returns a vector of optional BALs (aligned with the leading `block_headers`) or None if:
+    /// Requests block access lists for the given block headers from peers that support eth/71,
+    /// in requests of at most [`BLOCK_ACCESS_LIST_LIMIT`] hashes, the most a
+    /// `BlockAccessLists` answer may carry. Returns a vector of optional BALs (aligned with
+    /// the leading `block_headers`) or None if the first request fails:
     /// - There are no available eth/71 peers
     /// - The peer did not respond in time
     /// - The peer returned more entries than were requested
+    ///
+    /// A later request that fails, even with a recoverable error such as a peer table
+    /// timeout, or an answer shorter than its request, ends the vector there. An error on
+    /// the first request, or one that is not recoverable, is returned.
     ///
     /// Every returned BAL matches its header's `block_access_list_hash`, as EIP-8159 requires
     /// of a receiver. A peer that sends one that does not is penalized, and that entry comes
@@ -1139,11 +1164,18 @@ impl PeerHandler {
         &mut self,
         block_headers: &[BlockHeader],
     ) -> Result<Option<Vec<Option<BlockAccessList>>>, PeerHandlerError> {
-        let request_id = rand::random();
-        let request = RLPxMessage::GetBlockAccessLists(GetBlockAccessLists {
-            id: request_id,
-            block_hashes: block_headers.iter().map(|header| header.hash()).collect(),
-        });
+        block_access_lists_in_requests(self, block_headers).await
+    }
+
+    /// Sends `request`, which names the hashes of `block_headers`, to one eth/71 peer, and
+    /// returns its answer as [`Self::request_block_access_lists`] does.
+    async fn request_block_access_lists_once(
+        &mut self,
+        request: GetBlockAccessLists,
+        block_headers: &[BlockHeader],
+    ) -> Result<Option<Vec<Option<BlockAccessList>>>, PeerHandlerError> {
+        let request_id = request.id;
+        let request = RLPxMessage::GetBlockAccessLists(request);
         match self.get_random_peer(&[Capability::eth(71)]).await? {
             None => Ok(None),
             Some((peer_id, mut connection, permit, _caps)) => {
@@ -1404,6 +1436,68 @@ fn truncate_to_single_chain(block_headers: &mut Vec<BlockHeader>) -> usize {
     dropped
 }
 
+/// One `GetBlockAccessLists` request and its answer.
+trait BlockAccessListRequests {
+    /// Sends `request`, which names the hashes of `block_headers`, and returns the lists
+    /// answered, aligned with the leading `block_headers`, or `None` when no peer answered.
+    async fn request_block_access_lists_once(
+        &mut self,
+        request: GetBlockAccessLists,
+        block_headers: &[BlockHeader],
+    ) -> Result<Option<Vec<Option<BlockAccessList>>>, PeerHandlerError>;
+}
+
+impl BlockAccessListRequests for PeerHandler {
+    async fn request_block_access_lists_once(
+        &mut self,
+        request: GetBlockAccessLists,
+        block_headers: &[BlockHeader],
+    ) -> Result<Option<Vec<Option<BlockAccessList>>>, PeerHandlerError> {
+        PeerHandler::request_block_access_lists_once(self, request, block_headers).await
+    }
+}
+
+/// The block access lists of `block_headers`, asked for in `GetBlockAccessLists` requests of
+/// at most [`BLOCK_ACCESS_LIST_LIMIT`] hashes, in order. The answers are joined, so the
+/// result stays aligned with the leading headers. A request answered with `None` ends the
+/// fetch with what the earlier ones returned, or with `None` when it is the first; an answer
+/// shorter than its request ends it after that answer. A recoverable error (see
+/// [`PeerHandlerError::is_recoverable`]) on a later request ends the fetch as `None` does,
+/// keeping the lists already verified; an error on the first request, or one that is not
+/// recoverable, is returned.
+async fn block_access_lists_in_requests(
+    peers: &mut impl BlockAccessListRequests,
+    block_headers: &[BlockHeader],
+) -> Result<Option<Vec<Option<BlockAccessList>>>, PeerHandlerError> {
+    let mut block_access_lists: Option<Vec<Option<BlockAccessList>>> = None;
+    for headers in block_headers.chunks(BLOCK_ACCESS_LIST_LIMIT) {
+        let request = GetBlockAccessLists {
+            id: rand::random(),
+            block_hashes: headers.iter().map(BlockHeader::hash).collect(),
+        };
+        let answer = match peers
+            .request_block_access_lists_once(request, headers)
+            .await
+        {
+            Ok(Some(answer)) => answer,
+            Ok(None) => break,
+            Err(error) if block_access_lists.is_some() && error.is_recoverable() => {
+                debug!("Block access list request failed, keeping the lists before it: {error}");
+                break;
+            }
+            Err(error) => return Err(error),
+        };
+        let complete = answer.len() == headers.len();
+        block_access_lists
+            .get_or_insert_with(Vec::new)
+            .extend(answer);
+        if !complete {
+            break;
+        }
+    }
+    Ok(block_access_lists)
+}
+
 /// Replaces with `None` every block access list that is not the one the header at the same
 /// position commits to (see [`validate_supplied_block_access_list`]), and returns whether it
 /// replaced any. A wrong list must never reach execution: full sync runs a block with the
@@ -1485,9 +1579,305 @@ impl PeerHandlerError {
     }
 }
 
+/// Most continuation requests sent to complete the receipts of one block that
+/// eth/70 peers split across responses, to all the peers asked for it together.
+const MAX_RECEIPTS_CONTINUATIONS: usize = 16;
+
+/// A floor on the gas each transaction adds to its block's gas used, below the least
+/// it adds on any fork, refunds included. It bounds how many receipts a block holds.
+const MIN_TX_GAS: u64 = 4_500;
+
+/// A floor on the gas of its block behind each byte of a receipt, as sent from eth/69
+/// on. Log data costs 8 gas a byte, and each log and topic 375 gas, more than 8 gas a
+/// byte of their encoding, while the rest of a receipt takes far less than its
+/// transaction's gas. Before London, a refund could give back up to half of a
+/// transaction's gas, which halves that rate.
+const GAS_PER_RECEIPT_BYTE: u64 = 4;
+
+/// What the receipts of one block can add up to, given the gas its header says it used.
+///
+/// A list split across eth/70 responses can't be checked against the receipts root
+/// until it is whole, so EIP-7975 asks to bound it some other way while it builds up.
+/// This bound on the whole list needs only the header, so it holds before the block's
+/// transactions are known; then [`TransactionChecks`] bounds each receipt too.
+struct ReceiptsBudget {
+    receipts: u64,
+    bytes: u64,
+}
+
+impl ReceiptsBudget {
+    fn new(gas_used: u64) -> Self {
+        Self {
+            receipts: gas_used / MIN_TX_GAS,
+            bytes: gas_used / GAS_PER_RECEIPT_BYTE,
+        }
+    }
+
+    /// Takes a segment of the list out of the budget. Returns `false`, leaving the
+    /// budget as it was, if the segment doesn't fit in it.
+    fn spend(&mut self, segment: &[Receipt]) -> bool {
+        let Some(receipts) = u64::try_from(segment.len())
+            .ok()
+            .and_then(|count| self.receipts.checked_sub(count))
+        else {
+            return false;
+        };
+        let mut bytes = self.bytes;
+        for receipt in segment {
+            let Some(left) = u64::try_from(receipt.length())
+                .ok()
+                .and_then(|length| bytes.checked_sub(length))
+            else {
+                return false;
+            };
+            bytes = left;
+        }
+        self.receipts = receipts;
+        self.bytes = bytes;
+        true
+    }
+}
+
+/// Gas a transaction pays for each byte of log data, which bounds the size of its receipt.
+const LOG_DATA_GAS_PER_BYTE: u64 = 8;
+
+/// The checks of EIP-7975 on a receipt list split across eth/70 responses, against the
+/// transactions of its block: a receipt for each, none larger than the transaction's gas
+/// limit pays for. The gas each used, from the cumulative gas in the receipts, must be
+/// within its limit too.
+struct TransactionChecks<'a> {
+    /// The transactions whose receipts are still to come, in block order.
+    pending: std::slice::Iter<'a, Transaction>,
+    cumulative_gas_used: u64,
+}
+
+impl<'a> TransactionChecks<'a> {
+    fn new(transactions: &'a [Transaction]) -> Self {
+        Self {
+            pending: transactions.iter(),
+            cumulative_gas_used: 0,
+        }
+    }
+
+    /// Checks the next receipts of the list. Returns `false` at the first that its
+    /// transaction can't have, or that has no transaction.
+    fn accept(&mut self, segment: &[Receipt]) -> bool {
+        segment.iter().all(|receipt| {
+            let Some(gas_limit) = self.pending.next().map(Transaction::gas_limit) else {
+                return false;
+            };
+            let gas_used = receipt
+                .cumulative_gas_used
+                .checked_sub(self.cumulative_gas_used);
+            self.cumulative_gas_used = receipt.cumulative_gas_used;
+            gas_used.is_some_and(|gas_used| gas_used <= gas_limit)
+                && u64::try_from(receipt.length())
+                    .is_ok_and(|length| length <= gas_limit / LOG_DATA_GAS_PER_BYTE)
+        })
+    }
+
+    /// Whether every transaction has its receipt.
+    fn is_complete(&self) -> bool {
+        self.pending.len() == 0
+    }
+}
+
+/// What is left of the limits on completing one block that a peer split across responses.
+struct SplitBlock {
+    /// Continuation requests that can still be sent for the block.
+    continuations_left: usize,
+    /// The block's body, once a peer has sent it.
+    body: Option<BlockBody>,
+}
+
+impl Default for SplitBlock {
+    fn default() -> Self {
+        Self {
+            continuations_left: MAX_RECEIPTS_CONTINUATIONS,
+            body: None,
+        }
+    }
+}
+
+/// The blocks that peers have split across responses, by hash.
+type SplitBlocks = HashMap<H256, SplitBlock>;
+
+/// Where the rest of a block's receipts split across eth/70 responses comes from.
+trait ReceiptsContinuationSource {
+    /// Requests the body of the given block, returning it only if it matches the header.
+    async fn block_body(&mut self, block: &BlockHeader) -> Option<BlockBody>;
+
+    /// Requests the receipts of the block with the given hash from `first_index` on,
+    /// returning the matching response or `None` if the peer did not answer it.
+    async fn request_from(&mut self, block_hash: H256, first_index: u64) -> Option<Receipts70>;
+}
+
+/// Asks the peer that split a block's receipts for the rest of them, and any peer for the
+/// block's body.
+struct PeerReceiptsSource<'a> {
+    connection: &'a mut PeerConnection,
+    peers: &'a mut PeerHandler,
+}
+
+impl ReceiptsContinuationSource for PeerReceiptsSource<'_> {
+    async fn block_body(&mut self, block: &BlockHeader) -> Option<BlockBody> {
+        self.peers
+            .request_block_bodies(std::slice::from_ref(block))
+            .await
+            .inspect_err(
+                |error| debug!(%error, "Failed to request the body of a block with split receipts"),
+            )
+            .ok()
+            .flatten()?
+            .pop()
+    }
+
+    async fn request_from(&mut self, block_hash: H256, first_index: u64) -> Option<Receipts70> {
+        let request_id = rand::random();
+        let request = RLPxMessage::GetReceipts70(GetReceipts70::new(
+            request_id,
+            first_index,
+            vec![block_hash],
+        ));
+        match self
+            .connection
+            .outgoing_request(request, PEER_REPLY_TIMEOUT)
+            .await
+        {
+            Ok(RLPxMessage::Receipts70(msg)) if msg.id == request_id => Some(msg),
+            _ => None,
+        }
+    }
+}
+
+/// Turns an eth/70 `Receipts` response into the receipt lists of whole blocks,
+/// aligned with the leading `block_headers`.
+///
+/// A last list cut with `lastBlockIncomplete` holds only part of that block's
+/// receipts, so its root can't be checked yet: the rest is requested from `source`.
+/// If that fails, the list is dropped and the response is treated as a shorter
+/// prefix. The caller already handles short prefixes, so every stored block stays
+/// root-verified.
+///
+/// Returns `None` if the response breaks the protocol, with more lists than blocks
+/// requested or with no list to be incomplete. Either is caught before the rest of
+/// any block is requested.
+///
+/// `split_blocks` keeps the limits of [`complete_block_receipts`] for each block, over all
+/// the responses that split it.
+async fn eth70_block_receipts(
+    response: Receipts70,
+    block_headers: &[BlockHeader],
+    split_blocks: &mut SplitBlocks,
+    source: &mut impl ReceiptsContinuationSource,
+) -> Option<Vec<Vec<Receipt>>> {
+    let mut receipts = response.receipts;
+    if receipts.len() > block_headers.len()
+        || (response.last_block_incomplete && receipts.is_empty())
+    {
+        return None;
+    }
+    if response.last_block_incomplete {
+        let block = receipts
+            .len()
+            .checked_sub(1)
+            .and_then(|last| block_headers.get(last));
+        let completed = match (block, receipts.last_mut()) {
+            (Some(block), Some(partial)) => {
+                let limits = split_blocks.entry(block.hash()).or_default();
+                complete_block_receipts(partial, block, limits, source).await
+            }
+            _ => false,
+        };
+        if !completed {
+            receipts.pop();
+        }
+    }
+    Some(receipts)
+}
+
+/// Completes the receipts of a block whose response was cut with
+/// `lastBlockIncomplete` (EIP-7975), by requesting the rest from the first
+/// missing index until there is one for each transaction of the block.
+///
+/// Returns `false` if the block's body can't be fetched, or if the peer ends the list or a
+/// response before the block (it may not have the receipts), answers with more than that
+/// block, stops making progress, or sends receipts, or bytes of them, that the block's gas
+/// used (see [`ReceiptsBudget`]) or its transactions (see [`TransactionChecks`]) don't
+/// allow. Each part is checked before it joins the list, so the list never outgrows them.
+///
+/// `limits` comes from the earlier attempts at this block, with any peer: a block is never
+/// continued more than [`MAX_RECEIPTS_CONTINUATIONS`] times over all of them.
+async fn complete_block_receipts(
+    receipts: &mut Vec<Receipt>,
+    block: &BlockHeader,
+    limits: &mut SplitBlock,
+    source: &mut impl ReceiptsContinuationSource,
+) -> bool {
+    let mut budget = ReceiptsBudget::new(block.gas_used);
+    if !budget.spend(receipts) || limits.continuations_left == 0 {
+        return false;
+    }
+    if limits.body.is_none() {
+        limits.body = source.block_body(block).await;
+    }
+    let Some(body) = &limits.body else {
+        return false;
+    };
+    let mut checks = TransactionChecks::new(&body.transactions);
+    if !checks.accept(receipts) {
+        return false;
+    }
+    let block_hash = block.hash();
+    while !checks.is_complete() {
+        let Some(continuations_left) = limits.continuations_left.checked_sub(1) else {
+            return false;
+        };
+        limits.continuations_left = continuations_left;
+        let Ok(first_missing) = u64::try_from(receipts.len()) else {
+            return false;
+        };
+        let Some(response) = source.request_from(block_hash, first_missing).await else {
+            return false;
+        };
+        let mut lists = response.receipts.into_iter();
+        let (Some(rest), None) = (lists.next(), lists.next()) else {
+            return false;
+        };
+        if response.last_block_incomplete && rest.is_empty() {
+            return false;
+        }
+        if !budget.spend(&rest) || !checks.accept(&rest) {
+            return false;
+        }
+        receipts.extend(rest);
+        if !response.last_block_incomplete {
+            break;
+        }
+    }
+    checks.is_complete()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        network::P2PContext,
+        peer_table::PeerTableServer,
+        rlpx::connection::server::{ConnectionId, tx_announcement_tests::session},
+        types::{NetworkConfig, Node},
+        utils::public_key_from_signing_key,
+    };
+    use ethrex_blockchain::Blockchain;
+    use ethrex_common::{
+        types::{EIP1559Transaction, Log, TxType, compute_transactions_root},
+        utils::keccak,
+    };
+    use ethrex_storage::{EngineType, Store};
+    use secp256k1::SecretKey;
+    use std::{net::Ipv4Addr, sync::Mutex};
+    use tokio::sync::Semaphore;
+    use tokio_util::task::TaskTracker;
 
     fn chain(parent: H256, first_number: u64, len: usize, extra_data: u8) -> Vec<BlockHeader> {
         let mut parent_hash = parent;
@@ -1659,5 +2049,806 @@ mod tests {
         assert!(!backoff.is_cooling_down(t2));
         assert!(!backoff.record_empty_chunk(1, t2));
         assert_eq!(backoff.failures, 0);
+    }
+
+    /// The body of a block with `count` transactions of the given gas limit.
+    fn body(count: usize, gas_limit: u64) -> BlockBody {
+        let transaction = Transaction::EIP1559Transaction(EIP1559Transaction {
+            gas_limit,
+            ..Default::default()
+        });
+        BlockBody {
+            transactions: vec![transaction; count],
+            ..Default::default()
+        }
+    }
+
+    /// Serves the continuation requests of one block from a fixed list of
+    /// responses, recording the block hash and first index of each request.
+    struct ScriptedReceipts {
+        /// The block's body, if any peer has it, and the times it was requested.
+        body: Option<BlockBody>,
+        body_requests: usize,
+        responses: VecDeque<Receipts70>,
+        requests: Vec<(H256, u64)>,
+    }
+
+    impl ReceiptsContinuationSource for ScriptedReceipts {
+        async fn block_body(&mut self, _: &BlockHeader) -> Option<BlockBody> {
+            self.body_requests += 1;
+            self.body.clone()
+        }
+
+        async fn request_from(&mut self, block_hash: H256, first_index: u64) -> Option<Receipts70> {
+            self.requests.push((block_hash, first_index));
+            self.responses.pop_front()
+        }
+    }
+
+    /// A source for a block with `transactions` of ample gas limit.
+    fn scripted(
+        transactions: usize,
+        responses: Vec<(bool, Vec<Vec<Receipt>>)>,
+    ) -> ScriptedReceipts {
+        ScriptedReceipts {
+            body: Some(body(transactions, AMPLE_GAS)),
+            body_requests: 0,
+            responses: responses
+                .into_iter()
+                .map(|(incomplete, receipts)| Receipts70::new(0, incomplete, receipts))
+                .collect(),
+            requests: Vec::new(),
+        }
+    }
+
+    fn receipts(gas: std::ops::Range<u64>) -> Vec<Receipt> {
+        gas.map(|gas| Receipt::new(Default::default(), true, gas, Vec::new()))
+            .collect()
+    }
+
+    /// A receipt with one log carrying `data_len` bytes of data.
+    fn receipt_with_log_data(data_len: u64) -> Receipt {
+        let log = Log {
+            address: Default::default(),
+            topics: Vec::new(),
+            data: vec![0; data_len as usize].into(),
+        };
+        Receipt::new(Default::default(), true, 0, vec![log])
+    }
+
+    /// The header of block `number`, which used `gas_used` gas.
+    fn block(number: u64, gas_used: u64) -> BlockHeader {
+        BlockHeader {
+            number,
+            gas_used,
+            ..Default::default()
+        }
+    }
+
+    /// Gas used by a block with room for every receipt in these tests, and gas limit of a
+    /// transaction with room for any of them.
+    const AMPLE_GAS: u64 = 30_000_000;
+
+    /// [`complete_block_receipts`] at the first attempt at the block.
+    async fn complete(
+        receipts: &mut Vec<Receipt>,
+        block: &BlockHeader,
+        source: &mut impl ReceiptsContinuationSource,
+    ) -> bool {
+        complete_block_receipts(receipts, block, &mut SplitBlock::default(), source).await
+    }
+
+    /// The rest of a split block SHALL be requested from its first missing index
+    /// until there is a receipt for each transaction.
+    #[tokio::test]
+    async fn split_block_receipts_are_completed_from_the_first_missing_index() {
+        let block = block(1, AMPLE_GAS);
+        let mut partial = receipts(0..2);
+        let mut source = scripted(
+            6,
+            vec![(true, vec![receipts(2..5)]), (false, vec![receipts(5..6)])],
+        );
+        assert!(complete(&mut partial, &block, &mut source).await);
+        assert_eq!(source.body_requests, 1);
+        assert_eq!(partial, receipts(0..6));
+        assert_eq!(source.requests, vec![(block.hash(), 2), (block.hash(), 5)]);
+    }
+
+    /// A peer that ends its continuation response before the block, marks the list complete
+    /// before it is, answers with another block too, or stops making progress leaves the block
+    /// incomplete.
+    #[tokio::test]
+    async fn split_block_receipts_stay_incomplete_without_progress() {
+        for responses in [
+            vec![],
+            vec![(false, vec![])],
+            vec![(false, vec![receipts(2..3)])],
+            vec![(false, vec![receipts(2..3), receipts(0..1)])],
+            vec![(true, vec![vec![]])],
+            vec![(true, vec![receipts(2..3)]); MAX_RECEIPTS_CONTINUATIONS],
+        ] {
+            let mut partial = receipts(0..2);
+            let mut source = scripted(100, responses);
+            assert!(!complete(&mut partial, &block(1, AMPLE_GAS), &mut source).await);
+        }
+    }
+
+    /// Each receipt of a split block SHALL be checked against its transaction, as EIP-7975
+    /// asks: a receipt per transaction, of no more bytes than an eighth of its gas limit, for
+    /// no more gas than that limit. A part that fails is not kept, and nothing is requested
+    /// after it.
+    #[tokio::test]
+    async fn split_block_receipts_are_checked_against_the_transactions() {
+        /// Gas limit of each transaction, and the most bytes its receipt may take.
+        const GAS_LIMIT: u64 = 80_000;
+        const MAX_BYTES: usize = 10_000;
+        let with_gas = |cumulative_gas_used: &[u64]| -> Vec<Receipt> {
+            cumulative_gas_used
+                .iter()
+                .map(|&gas| Receipt::new(Default::default(), true, gas, Vec::new()))
+                .collect()
+        };
+        let of_length = |length: usize| {
+            let mut receipt = receipt_with_log_data(length as u64);
+            receipt.logs[0].data = vec![0; 2 * length - receipt.length()].into();
+            assert_eq!(receipt.length(), length);
+            receipt
+        };
+        let block = block(1, AMPLE_GAS);
+
+        // The parts that the list of a block with four transactions comes in, how many of them
+        // are kept, and how many are requested after the first.
+        for (case, parts, kept, requests) in [
+            (
+                "every transaction at its gas limit",
+                vec![
+                    with_gas(&[GAS_LIMIT, 2 * GAS_LIMIT]),
+                    with_gas(&[3 * GAS_LIMIT, 4 * GAS_LIMIT]),
+                ],
+                2,
+                1,
+            ),
+            (
+                "a receipt at the size limit",
+                vec![with_gas(&[0, 0, 0]), vec![of_length(MAX_BYTES)]],
+                2,
+                1,
+            ),
+            (
+                "more receipts than transactions at once",
+                vec![with_gas(&[1, 2, 3, 4, 5]), with_gas(&[6])],
+                1,
+                0,
+            ),
+            (
+                "more receipts than transactions in the end",
+                vec![with_gas(&[1, 2]), with_gas(&[3]), with_gas(&[4, 5])],
+                2,
+                2,
+            ),
+            (
+                "gas over the limit of the first transaction",
+                vec![with_gas(&[GAS_LIMIT + 1]), with_gas(&[GAS_LIMIT + 2])],
+                1,
+                0,
+            ),
+            (
+                "gas over the limit of a later transaction",
+                vec![with_gas(&[1]), with_gas(&[2, GAS_LIMIT + 3])],
+                1,
+                1,
+            ),
+            (
+                "cumulative gas that goes down",
+                vec![with_gas(&[10, 20]), with_gas(&[19, 30])],
+                1,
+                1,
+            ),
+            (
+                "a first receipt over the size limit",
+                vec![vec![of_length(MAX_BYTES + 1)], with_gas(&[1])],
+                1,
+                0,
+            ),
+            (
+                "a later receipt over the size limit",
+                vec![with_gas(&[0]), vec![of_length(MAX_BYTES + 1)]],
+                1,
+                1,
+            ),
+        ] {
+            let kept = parts[..kept].concat();
+            let mut partial = parts[0].clone();
+            let rest = parts[1..].iter().map(|part| (true, vec![part.clone()]));
+            let mut source = scripted(4, rest.collect());
+            source.body = Some(body(4, GAS_LIMIT));
+
+            let completed = complete(&mut partial, &block, &mut source).await;
+            assert_eq!(completed, kept.len() == 4, "{case}");
+            assert_eq!(partial, kept, "{case}");
+            assert_eq!(source.requests.len(), requests, "{case}");
+        }
+    }
+
+    /// The rest of a split block is not requested until its body is known, and the body is
+    /// requested once for all the attempts at the block.
+    #[tokio::test]
+    async fn split_block_receipts_wait_for_the_body() {
+        let blocks = [block(1, AMPLE_GAS)];
+        let mut split_blocks = SplitBlocks::default();
+        let split = || Receipts70::new(0, true, vec![receipts(0..2)]);
+
+        let mut no_body = scripted(3, vec![(false, vec![receipts(2..3)])]);
+        no_body.body = None;
+        let result = eth70_block_receipts(split(), &blocks, &mut split_blocks, &mut no_body).await;
+        assert_eq!(result, Some(Vec::new()));
+        assert_eq!((no_body.body_requests, no_body.requests.len()), (1, 0));
+
+        // This peer sends the body, and then only part of the receipts.
+        let mut first = scripted(3, vec![]);
+        let result = eth70_block_receipts(split(), &blocks, &mut split_blocks, &mut first).await;
+        assert_eq!(result, Some(Vec::new()));
+        assert_eq!((first.body_requests, first.requests.len()), (1, 1));
+
+        let mut second = scripted(3, vec![(false, vec![receipts(2..3)])]);
+        let result = eth70_block_receipts(split(), &blocks, &mut split_blocks, &mut second).await;
+        assert_eq!(result, Some(vec![receipts(0..3)]));
+        assert_eq!((second.body_requests, second.requests.len()), (0, 1));
+    }
+
+    /// Answers every continuation request, without end, with a response that is always
+    /// marked incomplete and adds `receipts_per_response` receipts.
+    struct EndlessReceipts {
+        receipts_per_response: u64,
+        requests: usize,
+    }
+
+    impl ReceiptsContinuationSource for EndlessReceipts {
+        async fn block_body(&mut self, _: &BlockHeader) -> Option<BlockBody> {
+            Some(body(5_000, AMPLE_GAS))
+        }
+
+        async fn request_from(&mut self, _: H256, first_index: u64) -> Option<Receipts70> {
+            self.requests += 1;
+            let part = receipts(first_index..first_index + self.receipts_per_response);
+            Some(Receipts70::new(0, true, vec![part]))
+        }
+    }
+
+    /// A peer that marks every response incomplete is asked a bounded number of times:
+    /// once if it adds nothing, up to the limit if it adds one receipt at a time, and until
+    /// the gas used of the block is spent if it adds more. Only its split block is dropped.
+    #[tokio::test]
+    async fn endless_incomplete_receipts_end_the_continuation() {
+        // The split block has room for 40 receipts, one of which the first response holds.
+        let blocks = [block(1, AMPLE_GAS), block(2, 40 * MIN_TX_GAS)];
+        for (receipts_per_response, requests) in [
+            (0, 1),
+            (1, MAX_RECEIPTS_CONTINUATIONS),
+            // The third part ends at 31 receipts, and the fourth would end at 41.
+            (10, 4),
+            (1_000, 1),
+        ] {
+            let mut source = EndlessReceipts {
+                receipts_per_response,
+                requests: 0,
+            };
+            let response = Receipts70::new(0, true, vec![receipts(0..3), receipts(0..1)]);
+            assert_eq!(
+                eth70_block_receipts(response, &blocks, &mut Default::default(), &mut source).await,
+                Some(vec![receipts(0..3)]),
+                "{receipts_per_response} receipts per response"
+            );
+            assert_eq!(
+                source.requests, requests,
+                "{receipts_per_response} receipts per response"
+            );
+        }
+
+        // With the split block first and nothing in it, the response is left empty.
+        let mut source = EndlessReceipts {
+            receipts_per_response: 0,
+            requests: 0,
+        };
+        let response = Receipts70::new(0, true, vec![Vec::new()]);
+        assert_eq!(
+            eth70_block_receipts(response, &blocks, &mut Default::default(), &mut source).await,
+            Some(Vec::new())
+        );
+        assert_eq!(source.requests, 1);
+    }
+
+    /// The limit on continuations is for a block over all the attempts at it: one peer after
+    /// another that splits it into single receipts gets what the ones before left of it, and a
+    /// peer after that none. Another block has a limit of its own.
+    #[tokio::test]
+    async fn the_continuation_limit_is_shared_by_every_peer_asked_for_a_block() {
+        let blocks = [block(1, AMPLE_GAS), block(2, AMPLE_GAS)];
+        let mut split_blocks = SplitBlocks::default();
+
+        // Each peer answers four continuations and then no more.
+        for requests in [5, 5, 5, 1, 0] {
+            let answers = (1..5).map(|index| (true, vec![receipts(index..index + 1)]));
+            let mut source = scripted(1_000, answers.collect());
+            let split = Receipts70::new(0, true, vec![receipts(0..1)]);
+            let result = eth70_block_receipts(split, &blocks, &mut split_blocks, &mut source).await;
+            assert_eq!(result, Some(Vec::new()));
+            assert_eq!(source.requests.len(), requests);
+        }
+
+        let mut source = EndlessReceipts {
+            receipts_per_response: 1,
+            requests: 0,
+        };
+        let split = Receipts70::new(0, true, vec![receipts(0..3), receipts(0..1)]);
+        let result = eth70_block_receipts(split, &blocks, &mut split_blocks, &mut source).await;
+        assert_eq!(result, Some(vec![receipts(0..3)]));
+        assert_eq!(source.requests, MAX_RECEIPTS_CONTINUATIONS);
+    }
+
+    /// A handler with `peers` eth/70 peers connected, each of which answers what it is asked
+    /// with what `answer` returns for it, if anything.
+    async fn handler_with_peers(
+        peers: u8,
+        answer: impl Fn(RLPxMessage) -> Option<RLPxMessage> + Clone + Send + Sync + 'static,
+    ) -> PeerHandler {
+        let store = Store::new("", EngineType::InMemory).expect("in-memory store");
+        let node = |key: u8| {
+            let key = SecretKey::from_slice(&[key; 32]).expect("key");
+            let public_key = public_key_from_signing_key(&key);
+            Node::new(Ipv4Addr::LOCALHOST.into(), 30303, 30303, public_key)
+        };
+        let local = node(0xee);
+        let table = PeerTableServer::spawn(local.node_id(), 100, store.clone());
+        for peer in 1..=peers {
+            let (state, mut outbound) = session(70);
+            let connection = PeerConnection::start_established_for_test(state);
+            let eth70 = Capability::eth(70);
+            table
+                .new_connected_peer(
+                    node(peer),
+                    connection.clone(),
+                    ConnectionId::next(),
+                    vec![eth70.clone()],
+                    vec![eth70.clone()],
+                    Some(eth70),
+                    false,
+                )
+                .await
+                .expect("peer table")
+                .expect("a new peer");
+            let answer = answer.clone();
+            tokio::spawn(async move {
+                let permits = Arc::new(Semaphore::new(1));
+                while let Some(item) = outbound.recv().await {
+                    if let Some(response) = answer(item.message) {
+                        let permit = Arc::clone(&permits).acquire_owned().await.expect("permit");
+                        connection
+                            .incoming_message_for_test(response, permit)
+                            .expect("a live connection");
+                    }
+                }
+            });
+        }
+        let context = P2PContext::new(
+            local.clone(),
+            NetworkConfig::from_node(&local),
+            TaskTracker::new(),
+            SecretKey::from_slice(&[0xee; 32]).expect("key"),
+            table.clone(),
+            store.clone(),
+            Arc::new(Blockchain::default_with_store(store)),
+            "ethrex/split-receipts-test".into(),
+            None,
+            1000,
+            100.0,
+        )
+        .expect("context");
+        PeerHandler::new(table, RLPxInitiator::spawn(context))
+    }
+
+    /// What peers were asked for a block: its receipts from the first on, the rest of its
+    /// receipts, and its body.
+    #[derive(Clone, Debug, Default, PartialEq)]
+    struct Asked {
+        receipts: usize,
+        continuations: usize,
+        bodies: usize,
+    }
+
+    /// Requests the receipts of a block of 100 transactions from peers that send
+    /// `receipts_per_response` of them at a time. Returns whether the request got them all, and
+    /// what the peers were asked.
+    async fn request_split_receipts(receipts_per_response: usize) -> (bool, Asked) {
+        request_split_receipts_with_ommers(receipts_per_response, &[], &[]).await
+    }
+
+    /// [`request_split_receipts`] of a block whose header commits to `ommers`, from peers that
+    /// send its body with the ommers `sent`.
+    async fn request_split_receipts_with_ommers(
+        receipts_per_response: usize,
+        ommers: &[BlockHeader],
+        sent: &[BlockHeader],
+    ) -> (bool, Asked) {
+        let body = BlockBody {
+            ommers: sent.to_vec(),
+            ..body(100, 21_000)
+        };
+        let all: Vec<Receipt> = (1..=100)
+            .map(|number| Receipt::new(TxType::EIP1559, true, number * 21_000, Vec::new()))
+            .collect();
+        let header = BlockHeader {
+            number: 1,
+            gas_used: 100 * 21_000,
+            ommers_hash: keccak(ommers.to_vec().encode_to_vec()),
+            transactions_root: compute_transactions_root(&body.transactions, &NativeCrypto),
+            receipts_root: compute_receipts_root(&all, &NativeCrypto),
+            ..Default::default()
+        };
+        let asked = Arc::new(Mutex::new(Asked::default()));
+        let mut handler = {
+            let (asked, all) = (Arc::clone(&asked), all.clone());
+            handler_with_peers(10, move |request| {
+                let mut asked = asked.lock().unwrap();
+                match request {
+                    RLPxMessage::GetBlockBodies(request) => {
+                        asked.bodies += 1;
+                        let bodies = BlockBodies::new(request.id, vec![body.clone()]);
+                        Some(RLPxMessage::BlockBodies(bodies))
+                    }
+                    RLPxMessage::GetReceipts70(request) => {
+                        let first = request.first_block_receipt_index as usize;
+                        if first == 0 {
+                            asked.receipts += 1;
+                        } else {
+                            asked.continuations += 1;
+                        }
+                        let end = all.len().min(first + receipts_per_response);
+                        let part = vec![all[first..end].to_vec()];
+                        let response = Receipts70::new(request.id, end < all.len(), part);
+                        Some(RLPxMessage::Receipts70(response))
+                    }
+                    _ => None,
+                }
+            })
+            .await
+        };
+        let received = handler
+            .request_receipts(&[header])
+            .await
+            .expect("no peer table error");
+        let asked = asked.lock().unwrap().clone();
+        assert!(received.is_none() || received == Some(vec![all]));
+        (received.is_some(), asked)
+    }
+
+    /// Ten peers, all of which send one receipt at a time: every attempt goes to one of them,
+    /// and all the attempts together continue the block no more than the limit.
+    #[tokio::test]
+    async fn retries_do_not_renew_the_continuation_limit() {
+        let (received, asked) = request_split_receipts(1).await;
+        assert!(!received);
+        let expected = Asked {
+            receipts: REQUEST_RETRY_ATTEMPTS as usize,
+            continuations: MAX_RECEIPTS_CONTINUATIONS,
+            bodies: 1,
+        };
+        assert_eq!(asked, expected);
+    }
+
+    /// A block split into four responses is completed at the first attempt, with its body
+    /// requested once, and one that comes whole needs neither.
+    #[tokio::test]
+    async fn receipts_split_by_a_peer_are_completed() {
+        let (received, asked) = request_split_receipts(30).await;
+        assert!(received);
+        let expected = Asked {
+            receipts: 1,
+            continuations: 3,
+            bodies: 1,
+        };
+        assert_eq!(asked, expected);
+
+        let (received, asked) = request_split_receipts(100).await;
+        assert!(received);
+        let expected = Asked {
+            receipts: 1,
+            ..Default::default()
+        };
+        assert_eq!(asked, expected);
+    }
+
+    /// The receipts of a split block from before the Merge, which has ommers, are completed if the
+    /// ommers of its body are those its header commits to. With any others the body is no use, and
+    /// the rest of the receipts is not requested.
+    #[tokio::test]
+    async fn split_receipts_of_a_block_with_ommers_are_completed() {
+        let ommer = |number: u64| BlockHeader {
+            number,
+            difficulty: 131_072.into(),
+            ..Default::default()
+        };
+        let (received, asked) =
+            request_split_receipts_with_ommers(30, &[ommer(8), ommer(9)], &[ommer(8), ommer(9)])
+                .await;
+        assert!(received);
+        let expected = Asked {
+            receipts: 1,
+            continuations: 3,
+            bodies: 1,
+        };
+        assert_eq!(asked, expected);
+
+        for (ommers, sent) in [
+            (&[ommer(8), ommer(9)][..], &[][..]),
+            (&[ommer(8), ommer(9)], &[ommer(8), ommer(7)]),
+            (&[], &[ommer(8)]),
+        ] {
+            let (received, asked) = request_split_receipts_with_ommers(30, ommers, sent).await;
+            assert!(!received);
+            assert_eq!(asked.continuations, 0);
+            assert!(asked.bodies > 0);
+        }
+    }
+
+    /// A split block whose first part already holds more receipts, or more bytes of
+    /// them, than its gas used allows is left incomplete without asking for the rest.
+    #[tokio::test]
+    async fn split_block_receipts_over_the_gas_budget_are_not_continued() {
+        // Room for two receipts, and for two receipts' worth of bytes
+        let gas_used = 2 * MIN_TX_GAS;
+        for mut partial in [
+            receipts(0..3),
+            vec![receipt_with_log_data(gas_used / GAS_PER_RECEIPT_BYTE + 1)],
+        ] {
+            let mut source = scripted(100, vec![(false, vec![receipts(3..4)])]);
+            assert!(!complete(&mut partial, &block(1, gas_used), &mut source).await);
+            assert!(source.requests.is_empty());
+            assert_eq!(source.body_requests, 0);
+        }
+    }
+
+    /// A continuation part that would take the block past the receipts, or the bytes
+    /// of them, that its gas used allows ends the continuation and is not kept.
+    #[tokio::test]
+    async fn split_block_receipts_stop_at_a_part_over_the_gas_budget() {
+        // Room for four receipts
+        let block = block(1, 4 * MIN_TX_GAS);
+        let mut partial = receipts(0..2);
+        let mut source = scripted(
+            100,
+            vec![(true, vec![receipts(2..4)]), (false, vec![receipts(4..5)])],
+        );
+        assert!(!complete(&mut partial, &block, &mut source).await);
+        assert_eq!(partial, receipts(0..4));
+        assert_eq!(source.requests, vec![(block.hash(), 2), (block.hash(), 4)]);
+
+        // A single receipt with all of the block's bytes, on top of the one already there
+        let mut partial = receipts(0..1);
+        let mut source = scripted(
+            2,
+            vec![(
+                false,
+                vec![vec![receipt_with_log_data(
+                    4 * MIN_TX_GAS / GAS_PER_RECEIPT_BYTE,
+                )]],
+            )],
+        );
+        assert!(!complete(&mut partial, &block, &mut source).await);
+        assert_eq!(partial, receipts(0..1));
+    }
+
+    /// An eth/70 response with more lists than blocks requested, or with no list to
+    /// be incomplete, breaks the protocol and is rejected before any continuation.
+    #[tokio::test]
+    async fn eth70_response_breaking_the_protocol_is_rejected() {
+        let blocks = [block(1, AMPLE_GAS), block(2, AMPLE_GAS)];
+        for (incomplete, lists) in [
+            (true, vec![receipts(0..1), receipts(0..1), receipts(0..1)]),
+            (false, vec![receipts(0..1), receipts(0..1), receipts(0..1)]),
+            (true, vec![]),
+        ] {
+            let response = Receipts70::new(0, incomplete, lists);
+            let mut source = scripted(2, vec![(false, vec![receipts(1..2)])]);
+            assert_eq!(
+                eth70_block_receipts(response, &blocks, &mut Default::default(), &mut source).await,
+                None
+            );
+            assert!(source.requests.is_empty());
+        }
+    }
+
+    /// When the split last block of a response is over its gas budget, only that
+    /// block is dropped, and the whole blocks before it are kept.
+    #[tokio::test]
+    async fn eth70_response_keeps_the_blocks_before_a_split_block_over_budget() {
+        // The second block has room for two receipts
+        let blocks = [block(1, AMPLE_GAS), block(2, 2 * MIN_TX_GAS)];
+        let response = Receipts70::new(0, true, vec![receipts(0..3), receipts(0..3)]);
+        let mut source = scripted(4, vec![(false, vec![receipts(3..4)])]);
+        assert_eq!(
+            eth70_block_receipts(response, &blocks, &mut Default::default(), &mut source).await,
+            Some(vec![receipts(0..3)])
+        );
+        assert!(source.requests.is_empty());
+    }
+
+    /// The split last block of a response is completed from its first missing index,
+    /// up to the exact number of receipts its gas used allows.
+    #[tokio::test]
+    async fn eth70_response_completes_its_split_last_block() {
+        // The second block has room for exactly three receipts
+        let blocks = [block(1, AMPLE_GAS), block(2, 3 * MIN_TX_GAS)];
+        let response = Receipts70::new(0, true, vec![receipts(0..2), receipts(0..1)]);
+        let mut source = scripted(3, vec![(false, vec![receipts(1..3)])]);
+        assert_eq!(
+            eth70_block_receipts(response, &blocks, &mut Default::default(), &mut source).await,
+            Some(vec![receipts(0..2), receipts(0..3)])
+        );
+        assert_eq!(source.requests, vec![(blocks[1].hash(), 1)]);
+    }
+
+    /// The list a peer answers for the block with `hash`, told apart from every other's.
+    fn block_access_list_for(hash: &H256) -> Option<BlockAccessList> {
+        use ethrex_common::{H160, types::block_access_list::AccountChanges};
+        let account = AccountChanges::new(H160::from_slice(&hash.as_bytes()[..20]));
+        Some(BlockAccessList::from_accounts(vec![account]))
+    }
+
+    /// The answer to a scripted request, or its error.
+    type ScriptedAnswer = Result<Option<Vec<Option<BlockAccessList>>>, PeerHandlerError>;
+
+    /// Peers answering the `n`-th request with `answer(n, hashes it names)`, which may be an
+    /// error, keeping the hashes of each request.
+    struct ScriptedPeers<F> {
+        answer: F,
+        sent: Vec<Vec<H256>>,
+    }
+
+    impl<F> BlockAccessListRequests for ScriptedPeers<F>
+    where
+        F: Fn(usize, &[H256]) -> ScriptedAnswer,
+    {
+        async fn request_block_access_lists_once(
+            &mut self,
+            request: GetBlockAccessLists,
+            block_headers: &[BlockHeader],
+        ) -> Result<Option<Vec<Option<BlockAccessList>>>, PeerHandlerError> {
+            let named: Vec<H256> = block_headers.iter().map(BlockHeader::hash).collect();
+            assert_eq!(request.block_hashes, named);
+            let reply = (self.answer)(self.sent.len(), &request.block_hashes);
+            self.sent.push(request.block_hashes);
+            reply
+        }
+    }
+
+    /// Runs a block access list fetch over `headers` whose `n`-th request is answered with
+    /// `answer(n, hashes it names)`, and returns its result and the hashes of each request.
+    async fn try_fetch_block_access_lists(
+        headers: &[BlockHeader],
+        answer: impl Fn(usize, &[H256]) -> ScriptedAnswer,
+    ) -> (ScriptedAnswer, Vec<Vec<H256>>) {
+        let mut peers = ScriptedPeers {
+            answer,
+            sent: Vec::new(),
+        };
+        let lists = block_access_lists_in_requests(&mut peers, headers).await;
+        (lists, peers.sent)
+    }
+
+    /// [`try_fetch_block_access_lists`] with requests that never end in an error.
+    async fn fetch_block_access_lists(
+        headers: &[BlockHeader],
+        answer: impl Fn(usize, &[H256]) -> Option<Vec<Option<BlockAccessList>>>,
+    ) -> (Option<Vec<Option<BlockAccessList>>>, Vec<Vec<H256>>) {
+        let (lists, sent) =
+            try_fetch_block_access_lists(headers, |n, named| Ok(answer(n, named))).await;
+        (lists.unwrap(), sent)
+    }
+
+    /// More headers than one `BlockAccessLists` answer may carry are asked for in
+    /// `GetBlockAccessLists` requests of at most `BLOCK_ACCESS_LIST_LIMIT` hashes, in header
+    /// order, and the lists stay aligned with the headers. An answer shorter than its request
+    /// ends the fetch after it; a failed request ends it before, with nothing if it is the
+    /// first.
+    #[tokio::test]
+    async fn block_access_lists_are_requested_in_runs_an_answer_can_carry() {
+        let headers = chain(H256::zero(), 1, 2 * BLOCK_ACCESS_LIST_LIMIT + 5, 0);
+        let hashes: Vec<H256> = headers.iter().map(BlockHeader::hash).collect();
+        let lists: Vec<Option<BlockAccessList>> =
+            hashes.iter().map(block_access_list_for).collect();
+        let full = |hashes: &[H256]| -> Option<Vec<Option<BlockAccessList>>> {
+            Some(hashes.iter().map(block_access_list_for).collect())
+        };
+
+        let (fetched, sent) = fetch_block_access_lists(&headers, |_, named| full(named)).await;
+        assert_eq!(
+            sent.iter().map(Vec::len).collect::<Vec<_>>(),
+            [BLOCK_ACCESS_LIST_LIMIT, BLOCK_ACCESS_LIST_LIMIT, 5]
+        );
+        assert_eq!(sent.concat(), hashes);
+        assert_eq!(fetched, Some(lists.clone()));
+
+        let (fetched, sent) = fetch_block_access_lists(&headers, |n, named| {
+            full(if n == 1 { &named[..10] } else { named })
+        })
+        .await;
+        assert_eq!(sent.len(), 2);
+        assert_eq!(
+            fetched,
+            Some(lists[..BLOCK_ACCESS_LIST_LIMIT + 10].to_vec())
+        );
+
+        let (fetched, sent) =
+            fetch_block_access_lists(&headers, |n, named| full(named).filter(|_| n == 0)).await;
+        assert_eq!(sent.len(), 2);
+        assert_eq!(fetched, Some(lists[..BLOCK_ACCESS_LIST_LIMIT].to_vec()));
+
+        let (fetched, sent) = fetch_block_access_lists(&headers, |_, _| None).await;
+        assert_eq!(sent.len(), 1);
+        assert_eq!(fetched, None);
+    }
+
+    /// A recoverable error, here a peer table timeout, on a request after the first ends the
+    /// fetch with the lists the earlier requests returned. The same error on the first
+    /// request is returned, and so is an error that is not recoverable, here a stopped peer
+    /// table, on a later request.
+    #[tokio::test]
+    async fn block_access_list_fetch_keeps_earlier_lists_after_a_recoverable_error() {
+        let headers = chain(H256::zero(), 1, 2 * BLOCK_ACCESS_LIST_LIMIT + 5, 0);
+        let lists: Vec<Option<BlockAccessList>> = headers
+            .iter()
+            .map(|header| block_access_list_for(&header.hash()))
+            .collect();
+        let full = |hashes: &[H256]| -> Option<Vec<Option<BlockAccessList>>> {
+            Some(hashes.iter().map(block_access_list_for).collect())
+        };
+        let timeout = || PeerHandlerError::PeerTableError(ActorError::RequestTimeout);
+        let stopped = || PeerHandlerError::PeerTableError(ActorError::NoProc);
+        assert!(timeout().is_recoverable());
+        assert!(!stopped().is_recoverable());
+
+        for failing in [1, 2] {
+            let (fetched, sent) = try_fetch_block_access_lists(&headers, |n, named| {
+                if n == failing {
+                    Err(timeout())
+                } else {
+                    Ok(full(named))
+                }
+            })
+            .await;
+            assert_eq!(sent.len(), failing + 1);
+            assert_eq!(
+                fetched.unwrap(),
+                Some(lists[..failing * BLOCK_ACCESS_LIST_LIMIT].to_vec())
+            );
+        }
+
+        let (fetched, sent) = try_fetch_block_access_lists(&headers, |_, _| Err(timeout())).await;
+        assert_eq!(sent.len(), 1);
+        assert!(
+            matches!(
+                fetched,
+                Err(PeerHandlerError::PeerTableError(ActorError::RequestTimeout))
+            ),
+            "{fetched:?}"
+        );
+
+        let (fetched, sent) = try_fetch_block_access_lists(&headers, |n, named| {
+            if n == 1 {
+                Err(stopped())
+            } else {
+                Ok(full(named))
+            }
+        })
+        .await;
+        assert_eq!(sent.len(), 2);
+        assert!(
+            matches!(
+                fetched,
+                Err(PeerHandlerError::PeerTableError(ActorError::NoProc))
+            ),
+            "{fetched:?}"
+        );
     }
 }

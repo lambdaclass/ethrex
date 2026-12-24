@@ -18,8 +18,8 @@ fn call_contract_tx(contract: Address, sender: Address, slot: H256, nonce: u64) 
     let tx = EIP1559Transaction {
         chain_id: 1,
         nonce,
-        max_priority_fee_per_gas: 1,
-        max_fee_per_gas: 10,
+        max_priority_fee_per_gas: U256::from(1u64),
+        max_fee_per_gas: U256::from(10u64),
         gas_limit: 100_000,
         to: TxKind::Call(contract),
         value: U256::zero(),
@@ -387,8 +387,8 @@ fn prestate_diff_includes_created_account() {
         let inner = EIP1559Transaction {
             chain_id: 1,
             nonce: 0,
-            max_priority_fee_per_gas: 1,
-            max_fee_per_gas: 10,
+            max_priority_fee_per_gas: U256::from(1u64),
+            max_fee_per_gas: U256::from(10u64),
             gas_limit: 500_000,
             to: TxKind::Call(factory_addr),
             value: U256::zero(),
@@ -916,8 +916,8 @@ fn prestate_diff_post_emits_only_changed_fields() {
         let inner = EIP1559Transaction {
             chain_id: 1,
             nonce: 0,
-            max_priority_fee_per_gas: 1,
-            max_fee_per_gas: 10,
+            max_priority_fee_per_gas: U256::from(1u64),
+            max_fee_per_gas: U256::from(10u64),
             gas_limit: 100_000,
             to: TxKind::Call(contract_addr),
             value: U256::one(),

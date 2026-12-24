@@ -157,7 +157,7 @@ impl RpcHandler for SponsoredTx {
                 "Gas price request has invalid format".to_string(),
             ))?;
 
-        let max_fee_per_gas = u64::from_str_radix(gas_price_request, 16).map_err(|error| {
+        let max_fee_per_gas = U256::from_str_radix(gas_price_request, 16).map_err(|error| {
             RpcErr::InvalidEthrexL2Message(format!("Gas price request has invalid size: {error}"))
         })?;
 

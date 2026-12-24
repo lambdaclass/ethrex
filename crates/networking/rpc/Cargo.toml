@@ -92,3 +92,5 @@ c-kzg = ["ethrex-common/c-kzg", "ethrex-crypto/c-kzg"]
 # Exposes the `test_utils` module (test scaffolding) to other crates' test
 # builds. Off by default so it is excluded from the published library.
 test-utils = []
+# Runs the tests that need an EthrexDB store, including those that serve requests from it.
+ethrexdb = ["ethrex-storage/ethrexdb", "ethrex-blockchain/ethrexdb"]

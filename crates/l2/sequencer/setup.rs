@@ -59,13 +59,7 @@ pub async fn register_tdx_key(
 
     let calldata = encode_calldata(TDX_REGISTER_FUNCTION_SIGNATURE, &calldata_values)?;
 
-    let gas_price = eth_client
-        .get_gas_price_with_extra(20)
-        .await?
-        .try_into()
-        .map_err(|_| {
-            ProofCoordinatorError::InternalError("Failed to convert gas_price to a u64".to_owned())
-        })?;
+    let gas_price = eth_client.get_gas_price_with_extra(20).await?;
 
     let tdx_address = get_tdx_address(eth_client, on_chain_proposer_address).await?;
     let verify_tx = build_generic_tx(

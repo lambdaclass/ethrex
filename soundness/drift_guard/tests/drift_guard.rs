@@ -69,7 +69,8 @@ use ethrex_p2p::sync::SyncMode;
 use ethrex_rlp::error::RLPDecodeError;
 use ethrex_rpc::types::payload::{PayloadStatus, PayloadValidationStatus};
 use ethrex_soundness_drift_guard::{
-    Fnv1a64, MatchArmInfo, NextActionForm, TopLevelStmt, compact_rust_tokens,
+    Fnv1a64, MatchArmInfo, NextActionForm, TopLevelStmt, assert_fn_for_loop_unconditional,
+    collect_ignored_fns_in_rust_src, compact_rust_tokens, extract_const_str_slice,
     extract_tla_operator_body, extract_tla_param_operator_body,
     extract_unique_builder_spawn_loop_stmts, extract_unique_closure_stmts_in_if,
     extract_unique_fn_method_closure_stmts, extract_unique_fn_scoped_spawn_stmts,
@@ -2157,7 +2158,7 @@ fn protocol_ordering_anchors_new_payload_persistence_and_reorg() {
             },
             TopLevelExpectation::Unconditional("blockchain.clear_flat_state_cache();"),
             TopLevelExpectation::Unconditional(
-                "let mut abort_guard = AbortReorgGuard::new(store, blockchain);",
+                "let mut abort_guard = AbortReorgGuard::new(store, blockchain, replayed.clone(), undo_error);",
             ),
             TopLevelExpectation::DirectTryCall("std::thread::scope("),
             TopLevelExpectation::Unconditional("abort_guard.disarm();"),
@@ -4014,4 +4015,506 @@ fn unsafe_inventory_exists_and_passes_verification() {
             );
         }
     }
+}
+
+// ============================================================================
+// PILLAR 6: P0.C1 ZERO-SILENT-SKIP EEST / EF-TEST / HIVE / LEVM INVENTORY LOCK
+// ============================================================================
+
+#[test]
+fn ef_eest_hive_skip_inventory_lock() {
+    let root = repo_root();
+    let inv_path = root.join(".github/ef-skip-inventory.txt");
+    let inv_src = std::fs::read_to_string(&inv_path)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", inv_path.display()));
+
+    let valid_suites: BTreeSet<&str> = [
+        "ef-blockchain:SKIPPED_TESTS",
+        "ef-blockchain:EXTRA_SKIPS",
+        "ef-engine:SKIP_PATTERNS",
+        "ef-state:IGNORED_TESTS",
+        "ef-state:SPECIFIC_IGNORED_TESTS",
+        "ef-state-v2:IGNORED_TESTS",
+        "hive-rpc-compat:KNOWN_EXCLUDED_TESTS",
+        "rust-ignore:ef-tests-and-levm",
+    ]
+    .into_iter()
+    .collect();
+
+    let valid_categories: BTreeSet<&str> = [
+        "slow-passes",
+        "legacy-unrepresentable",
+        "legacy-state-v2",
+        "stale-upstream-pin",
+        "timing-guard",
+        "eip7702-pre-9710",
+    ]
+    .into_iter()
+    .collect();
+
+    let mut expected_by_suite: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for suite in &valid_suites {
+        expected_by_suite.insert((*suite).to_string(), BTreeSet::new());
+    }
+
+    for (idx, line) in inv_src.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let line_no = idx + 1;
+        let (lhs, justification) = trimmed.split_once('|').unwrap_or_else(|| {
+            panic!("ef-skip-inventory.txt:{line_no}: missing `| <justification>`: {trimmed}")
+        });
+        assert!(
+            !justification.trim().is_empty(),
+            "ef-skip-inventory.txt:{line_no}: empty justification"
+        );
+        let mut fields = lhs.split_whitespace();
+        let suite = fields
+            .next()
+            .unwrap_or_else(|| panic!("ef-skip-inventory.txt:{line_no}: missing suite field"));
+        let category = fields
+            .next()
+            .unwrap_or_else(|| panic!("ef-skip-inventory.txt:{line_no}: missing category field"));
+        let entry = fields
+            .next()
+            .unwrap_or_else(|| panic!("ef-skip-inventory.txt:{line_no}: missing entry field"));
+        assert!(
+            fields.next().is_none(),
+            "ef-skip-inventory.txt:{line_no}: unexpected extra whitespace tokens before `|`: {lhs}"
+        );
+        assert!(
+            valid_suites.contains(suite),
+            "ef-skip-inventory.txt:{line_no}: unknown suite `{suite}`"
+        );
+        assert!(
+            valid_categories.contains(category),
+            "ef-skip-inventory.txt:{line_no}: unknown category `{category}`"
+        );
+        let set = expected_by_suite
+            .get_mut(suite)
+            .unwrap_or_else(|| panic!("missing initialized suite bucket for `{suite}`"));
+        assert!(
+            set.insert(entry.to_string()),
+            "DRIFT DETECTED: duplicate skip entry `{entry}` in suite `{suite}` at line {line_no}"
+        );
+    }
+
+    // 1. AST-extract Rust const skip arrays across all EF test crates.
+    let rust_const_checks = [
+        (
+            "ef-blockchain:SKIPPED_TESTS",
+            "tooling/ef_tests/blockchain/test_runner.rs",
+            "SKIPPED_TESTS",
+        ),
+        (
+            "ef-blockchain:EXTRA_SKIPS",
+            "tooling/ef_tests/blockchain/tests/all.rs",
+            "EXTRA_SKIPS",
+        ),
+        (
+            "ef-engine:SKIP_PATTERNS",
+            "tooling/ef_tests/engine/tests/all.rs",
+            "SKIP_PATTERNS",
+        ),
+        (
+            "ef-state:IGNORED_TESTS",
+            "tooling/ef_tests/state/parser.rs",
+            "IGNORED_TESTS",
+        ),
+        (
+            "ef-state:SPECIFIC_IGNORED_TESTS",
+            "tooling/ef_tests/state/parser.rs",
+            "SPECIFIC_IGNORED_TESTS",
+        ),
+        (
+            "ef-state-v2:IGNORED_TESTS",
+            "tooling/ef_tests/state_v2/src/modules/parser.rs",
+            "IGNORED_TESTS",
+        ),
+    ];
+
+    for (suite, rel_path, const_name) in rust_const_checks {
+        let src = std::fs::read_to_string(root.join(rel_path))
+            .unwrap_or_else(|e| panic!("failed to read `{rel_path}`: {e}"));
+        let parsed = extract_const_str_slice(&src, const_name).unwrap_or_else(|e| {
+            panic!("DRIFT DETECTED extracting `{const_name}` from `{rel_path}`: {e}")
+        });
+        let mut actual = BTreeSet::new();
+        for item in parsed {
+            assert!(
+                actual.insert(item.clone()),
+                "DRIFT DETECTED: duplicate entry `{item}` in `{rel_path}::{const_name}`"
+            );
+        }
+        let expected = &expected_by_suite[suite];
+        assert_eq!(
+            &actual, expected,
+            "DRIFT DETECTED in `{suite}` ({rel_path}::{const_name}): actual skips differ from `.github/ef-skip-inventory.txt`!\nUpdate `.github/ef-skip-inventory.txt` ONLY after auditing every added/removed skip."
+        );
+    }
+
+    // 2. Lock `ef-blockchain:EXTRA_SKIPS` and `ef-engine:SKIP_PATTERNS` strictly empty.
+    assert!(
+        expected_by_suite["ef-blockchain:EXTRA_SKIPS"].is_empty(),
+        "ef-blockchain:EXTRA_SKIPS must remain empty (0 entries)"
+    );
+    assert!(
+        expected_by_suite["ef-engine:SKIP_PATTERNS"].is_empty(),
+        "ef-engine:SKIP_PATTERNS must remain empty (0 entries)"
+    );
+
+    // 2b. Negative self-tests for the AST ignore scanner & unconditional-loop checker so silent
+    //     bypass forms (`#[cfg_attr(test, ignore)]`, nested `cfg_attr`, or `if ... { continue; }`)
+    //     cannot go undetected.
+    {
+        let probe_ignores = collect_ignored_fns_in_rust_src(
+            r#"
+            #[test]
+            fn active_test() {}
+            #[ignore]
+            #[test]
+            fn direct_ignored() {}
+            #[cfg_attr(test, ignore)]
+            #[test]
+            fn cfg_attr_ignored() {}
+            #[cfg_attr(all(test, unix), cfg_attr(feature = "x", ignore = "slow"))]
+            #[test]
+            fn nested_cfg_attr_ignored() {}
+            "#,
+        )
+        .unwrap_or_else(|e| panic!("ignore scanner self-test failed: {e}"));
+        let probe_set: BTreeSet<String> = probe_ignores.into_iter().collect();
+        let want_set: BTreeSet<String> = [
+            "direct_ignored",
+            "cfg_attr_ignored",
+            "nested_cfg_attr_ignored",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        assert_eq!(
+            probe_set, want_set,
+            "AST ignore scanner failed self-test on direct/cfg_attr/nested cfg_attr ignores"
+        );
+        assert!(
+            assert_fn_for_loop_unconditional(
+                r#"
+                pub async fn run_tests(tests: Vec<u32>) {
+                    for t in tests {
+                        if t == 0 { continue; }
+                        run_test(t).await;
+                    }
+                }
+                "#,
+                "run_tests",
+                "run_test",
+            )
+            .is_err(),
+            "unconditional-loop checker must reject `if ... {{ continue; }}` inside run_tests"
+        );
+        assert!(
+            assert_fn_for_loop_unconditional(
+                r#"
+                pub async fn run_tests(tests: Vec<u32>) {
+                    for t in tests {
+                        if allowed(t) {
+                            run_test(t).await;
+                        }
+                    }
+                }
+                "#,
+                "run_tests",
+                "run_test",
+            )
+            .is_err(),
+            "unconditional-loop checker must reject `if allowed(t) {{ run_test(t); }}`"
+        );
+        assert!(
+            assert_fn_for_loop_unconditional(
+                r#"
+                pub async fn run_tests(tests: Vec<Option<u32>>) {
+                    for t in tests {
+                        let Some(x) = t else { continue; };
+                        run_test(x).await;
+                    }
+                }
+                "#,
+                "run_tests",
+                "run_test",
+            )
+            .is_err(),
+            "unconditional-loop checker must reject `let ... else {{ continue; }}`"
+        );
+    }
+
+    // 3. Ensure BOTH primary `ef_tests-state` AND `ef_tests-statev2` keep all 6 post-Merge forks
+    //    enabled by default, and `state_v2`'s `run_tests` loops have ZERO conditional skips.
+    let state_runner_src =
+        std::fs::read_to_string(root.join("tooling/ef_tests/state/runner/mod.rs"))
+            .unwrap_or_else(|e| panic!("read tooling/ef_tests/state/runner/mod.rs: {e}"));
+    assert!(
+        state_runner_src
+            .contains(r#"default_value = "Paris,Shanghai,Cancun,Prague,Osaka,Amsterdam""#),
+        "DRIFT DETECTED: primary EF state runner (`tooling/ef_tests/state/runner/mod.rs`) modified default fork list!"
+    );
+
+    let state_v2_types_src =
+        std::fs::read_to_string(root.join("tooling/ef_tests/state_v2/src/modules/types.rs"))
+            .unwrap_or_else(|e| panic!("read state_v2 types.rs: {e}"));
+    let default_forks: BTreeSet<String> =
+        extract_const_str_slice(&state_v2_types_src, "DEFAULT_FORKS")
+            .unwrap_or_else(|e| panic!("DRIFT DETECTED extracting DEFAULT_FORKS: {e}"))
+            .into_iter()
+            .collect();
+    for required_fork in [
+        "Paris",
+        "Shanghai",
+        "Cancun",
+        "Prague",
+        "Osaka",
+        "Amsterdam",
+    ] {
+        assert!(
+            default_forks.contains(required_fork),
+            "DRIFT DETECTED: `tooling/ef_tests/state_v2/src/modules/types.rs::DEFAULT_FORKS` dropped required post-Merge fork `{required_fork}`!"
+        );
+    }
+    for rel_path in [
+        "tooling/ef_tests/state_v2/src/modules/runner.rs",
+        "tooling/ef_tests/state_v2/src/modules/block_runner.rs",
+    ] {
+        let src = std::fs::read_to_string(root.join(rel_path))
+            .unwrap_or_else(|e| panic!("read `{rel_path}`: {e}"));
+        assert_fn_for_loop_unconditional(&src, "run_tests", "run_test")
+            .unwrap_or_else(|e| panic!("DRIFT DETECTED in `{rel_path}::run_tests`: {e}"));
+    }
+
+    // 4. Parse `KNOWN_EXCLUDED_TESTS=( ... )` in `.github/scripts/check-hive-results.sh`,
+    //    rejecting inline opening-line entries or secondary `KNOWN_EXCLUDED_TESTS+=` mutations,
+    //    and verify every entry matches `.github/ef-skip-inventory.txt` AND is documented in `docs/known_issues.md`.
+    let hive_script = std::fs::read_to_string(root.join(".github/scripts/check-hive-results.sh"))
+        .unwrap_or_else(|e| panic!("read check-hive-results.sh: {e}"));
+    let mut in_known_excluded = false;
+    let mut array_open_count = 0usize;
+    let mut found_array_end = false;
+    let mut hive_actual = BTreeSet::new();
+    for (idx, line) in hive_script.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('#') {
+            continue;
+        }
+        if !in_known_excluded {
+            if trimmed.starts_with("KNOWN_EXCLUDED_TESTS+=") {
+                panic!(
+                    "DRIFT DETECTED: check-hive-results.sh:{} appends to KNOWN_EXCLUDED_TESTS outside audited block: `{trimmed}`",
+                    idx + 1
+                );
+            }
+            if let Some(rest) = trimmed.strip_prefix("KNOWN_EXCLUDED_TESTS=(") {
+                assert!(
+                    rest.trim().is_empty(),
+                    "DRIFT DETECTED: check-hive-results.sh:{} has unexpected inline content on KNOWN_EXCLUDED_TESTS=( line: `{trimmed}`",
+                    idx + 1
+                );
+                array_open_count += 1;
+                in_known_excluded = true;
+            }
+            continue;
+        }
+        if trimmed == ")" {
+            in_known_excluded = false;
+            found_array_end = true;
+            continue;
+        }
+        if trimmed.is_empty() {
+            continue;
+        }
+        let unquoted = trimmed
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .unwrap_or_else(|| {
+                panic!(
+                    "DRIFT DETECTED: unexpected non-quoted entry in KNOWN_EXCLUDED_TESTS: `{trimmed}`"
+                )
+            });
+        assert!(
+            hive_actual.insert(unquoted.to_string()),
+            "DRIFT DETECTED: duplicate `{unquoted}` in check-hive-results.sh::KNOWN_EXCLUDED_TESTS"
+        );
+    }
+    assert!(
+        array_open_count == 1 && found_array_end && !in_known_excluded,
+        "DRIFT DETECTED: expected unique KNOWN_EXCLUDED_TESTS=( ... ) block in .github/scripts/check-hive-results.sh (found {array_open_count})"
+    );
+    assert_eq!(
+        &hive_actual, &expected_by_suite["hive-rpc-compat:KNOWN_EXCLUDED_TESTS"],
+        "DRIFT DETECTED in `hive-rpc-compat:KNOWN_EXCLUDED_TESTS` (.github/scripts/check-hive-results.sh)"
+    );
+    let known_issues_doc = std::fs::read_to_string(root.join("docs/known_issues.md"))
+        .unwrap_or_else(|e| panic!("read docs/known_issues.md: {e}"));
+    for entry in &hive_actual {
+        let family = entry.split('/').next().unwrap_or(entry);
+        assert!(
+            known_issues_doc.contains(entry) || known_issues_doc.contains(family),
+            "DRIFT DETECTED: Hive exclusion `{entry}` is not documented in `docs/known_issues.md`"
+        );
+    }
+
+    // 5. Exhaustive AST scan for `#[ignore]` and `#[cfg_attr(..., ignore)]` across ALL `.rs`
+    //    files in `tooling/ef_tests/` and `crates/vm/levm/` so no test can ever be silently ignored.
+    fn scan_dir_for_ignores(
+        root: &std::path::Path,
+        dir: &std::path::Path,
+        out: &mut BTreeSet<String>,
+    ) {
+        let entries =
+            std::fs::read_dir(dir).unwrap_or_else(|e| panic!("read_dir {}: {e}", dir.display()));
+        for entry in entries {
+            let entry = entry.unwrap_or_else(|e| panic!("dir entry in {}: {e}", dir.display()));
+            let path = entry.path();
+            let file_type = entry
+                .file_type()
+                .unwrap_or_else(|e| panic!("file_type {}: {e}", path.display()));
+            if file_type.is_dir() {
+                let rel = path
+                    .strip_prefix(root)
+                    .unwrap_or(&path)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                // Only skip generated build/fixture directories at known crate roots.
+                let is_generated_dir = path.file_name().is_some_and(|n| n == "target")
+                    || matches!(
+                        rel.as_str(),
+                        "tooling/ef_tests/blockchain/vectors"
+                            | "tooling/ef_tests/blockchain/vectors_zkevm"
+                            | "tooling/ef_tests/blockchain/vectors_zkevm_engine"
+                            | "tooling/ef_tests/blockchain/vectors_zkevm_benchmark"
+                            | "tooling/ef_tests/engine/vectors"
+                            | "tooling/ef_tests/state/vectors"
+                            | "tooling/ef_tests/state_v2/vectors"
+                    );
+                if is_generated_dir {
+                    continue;
+                }
+                scan_dir_for_ignores(root, &path, out);
+            } else if file_type.is_file() && path.extension().is_some_and(|e| e == "rs") {
+                let src = std::fs::read_to_string(&path)
+                    .unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+                let ignored = collect_ignored_fns_in_rust_src(&src)
+                    .unwrap_or_else(|e| panic!("AST scan failed on {}: {e}", path.display()));
+                let rel = path
+                    .strip_prefix(root)
+                    .unwrap_or(&path)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                for fn_name in ignored {
+                    let key = format!("{rel}::{fn_name}");
+                    assert!(
+                        out.insert(key.clone()),
+                        "DRIFT DETECTED: duplicate ignored function `{key}`"
+                    );
+                }
+            }
+        }
+    }
+    let mut actual_ignores = BTreeSet::new();
+    scan_dir_for_ignores(&root, &root.join("tooling/ef_tests"), &mut actual_ignores);
+    scan_dir_for_ignores(&root, &root.join("crates/vm/levm"), &mut actual_ignores);
+    assert_eq!(
+        &actual_ignores, &expected_by_suite["rust-ignore:ef-tests-and-levm"],
+        "DRIFT DETECTED in `#[ignore]` functions under `tooling/ef_tests/` and `crates/vm/levm/`!"
+    );
+
+    // 6. Scoped verification of `.github/workflows/pr-main_l1.yaml` `run-hive:` job matrix:
+    //    lock BOTH EELS simulations, ALL post-Merge forks, ZERO `exclude:` entries, and
+    //    complementary Amsterdam-1 / Amsterdam-2 lookahead partition regexes!
+    let l1_workflow = std::fs::read_to_string(root.join(".github/workflows/pr-main_l1.yaml"))
+        .unwrap_or_else(|e| panic!("read .github/workflows/pr-main_l1.yaml: {e}"));
+    let mut in_run_hive = false;
+    let mut run_hive_lines: Vec<&str> = Vec::new();
+    for line in l1_workflow.lines() {
+        if !in_run_hive {
+            if line.trim_end() == "  run-hive:" {
+                in_run_hive = true;
+            }
+            continue;
+        }
+        if line.starts_with("  ")
+            && !line.starts_with("   ")
+            && !line.trim_start().starts_with('#')
+            && line.trim_end().ends_with(':')
+        {
+            break;
+        }
+        run_hive_lines.push(line);
+    }
+    assert!(
+        !run_hive_lines.is_empty(),
+        "DRIFT DETECTED: missing `run-hive:` job in .github/workflows/pr-main_l1.yaml"
+    );
+    // Strip commented-out YAML lines so commented regexes or matrix entries can never satisfy checks.
+    let active_run_hive_lines: Vec<&str> = run_hive_lines
+        .iter()
+        .copied()
+        .filter(|l| !l.trim_start().starts_with('#'))
+        .collect();
+    let active_run_hive_block = active_run_hive_lines.join("\n");
+    assert!(
+        !active_run_hive_lines
+            .iter()
+            .any(|l| l.trim_start().starts_with("exclude:")),
+        "DRIFT DETECTED: `run-hive:` matrix added an `exclude:` block!"
+    );
+    let sim_line = active_run_hive_lines
+        .iter()
+        .find(|l| l.trim_start().starts_with("simulation: ["))
+        .unwrap_or_else(|| panic!("DRIFT DETECTED: missing `simulation: [...]` in `run-hive:`"));
+    for required_sim in [
+        "ethereum/eels/consume-enginex",
+        "ethereum/eels/consume-wirex",
+    ] {
+        assert!(
+            sim_line.contains(required_sim),
+            "DRIFT DETECTED: `run-hive:` dropped required simulation `{required_sim}`"
+        );
+    }
+    let fork_line = active_run_hive_lines
+        .iter()
+        .find(|l| l.trim_start().starts_with("fork: ["))
+        .unwrap_or_else(|| {
+            panic!("DRIFT DETECTED: missing `fork: [...]` matrix line in `run-hive:`")
+        });
+    let fork_list_inner = fork_line
+        .split_once('[')
+        .and_then(|(_, rest)| rest.rsplit_once(']'))
+        .map(|(inner, _)| inner)
+        .unwrap_or_else(|| panic!("DRIFT DETECTED: malformed `fork:` line: `{fork_line}`"));
+    let workflow_forks: BTreeSet<&str> = fork_list_inner
+        .split(',')
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    for required_fork in [
+        "Paris",
+        "Shanghai",
+        "Cancun",
+        "Prague",
+        "Osaka",
+        "BPO",
+        "Amsterdam-1",
+        "Amsterdam-2",
+    ] {
+        assert!(
+            workflow_forks.contains(required_fork),
+            "DRIFT DETECTED: `run-hive:` matrix dropped `{required_fork}` (found {workflow_forks:?})!"
+        );
+    }
+    assert!(
+        active_run_hive_block.contains("(?=.*tests/(amsterdam|cancun|prague)/).*fork_Amsterdam.*")
+            && active_run_hive_block
+                .contains("(?!.*tests/(amsterdam|cancun|prague)/).*fork_Amsterdam.*"),
+        "DRIFT DETECTED: `run-hive:` Amsterdam-1 / Amsterdam-2 complementary lookahead partition regexes drifted!"
+    );
 }

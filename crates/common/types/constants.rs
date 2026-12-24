@@ -3,6 +3,8 @@ pub const ELASTICITY_MULTIPLIER: u64 = 2;
 pub const BASE_FEE_MAX_CHANGE_DENOMINATOR: u128 = 8;
 pub const GAS_LIMIT_ADJUSTMENT_FACTOR: u64 = 1024;
 pub const GAS_LIMIT_MINIMUM: u64 = 5000;
+/// The highest gas limit a block can have: 2^63 - 1, so that it fits a signed 64-bit integer.
+pub const MAX_GAS_LIMIT: u64 = i64::MAX as u64;
 pub const DEFAULT_BUILDER_GAS_CEIL: u64 = 60_000_000;
 pub const GWEI_TO_WEI: u64 = 1_000_000_000;
 pub const INITIAL_BASE_FEE: u64 = 1_000_000_000; //Initial base fee as defined in [EIP-1559](https://eips.ethereum.org/EIPS/eip-1559)

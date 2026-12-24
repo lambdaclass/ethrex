@@ -72,6 +72,7 @@ use crate::testing::BuildBlockV1Request;
 use crate::tracing::{
     TraceBlockByHashRequest, TraceBlockByNumberRequest, TraceCallRequest, TraceTransactionRequest,
 };
+use crate::types::payload::{ExpectedBlobVersionedHashes, ParentBeaconBlockRoot};
 use crate::types::transaction::SendRawTransactionRequest;
 use crate::utils::{
     BorrowedRpcRequest, CappedSeqVisitor, RpcErr, RpcErrorMetadata, RpcErrorResponse, RpcNamespace,
@@ -111,10 +112,13 @@ use std::{
     fmt,
     marker::PhantomData,
     net::SocketAddr,
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpSocket};
 use tokio::sync::{
     Mutex as TokioMutex, OwnedSemaphorePermit, Semaphore,
     mpsc::{UnboundedSender, error::SendError, unbounded_channel},
@@ -388,12 +392,12 @@ impl<'de> DeserializeSeed<'de> for PreparsedNewPayloadParamsSeed<'_> {
                         > = seq
                             .next_element()?
                             .ok_or_else(|| serde::de::Error::invalid_length(0, &self))?;
-                        let expected_blob_versioned_hashes: Vec<ethrex_common::H256> = seq
+                        let ExpectedBlobVersionedHashes(expected_blob_versioned_hashes) = seq
                             .next_element()?
                             .ok_or_else(|| serde::de::Error::invalid_length(1, &self))?;
-                        let parent_beacon_block_root: ethrex_common::H256 = seq
-                            .next_element()?
-                            .ok_or_else(|| serde::de::Error::invalid_length(2, &self))?;
+                        let ParentBeaconBlockRoot(parent_beacon_block_root) =
+                            seq.next_element()?
+                                .ok_or_else(|| serde::de::Error::invalid_length(2, &self))?;
                         let execution_requests = if self.is_v4 {
                             let reqs: Vec<ethrex_common::types::requests::EncodedRequests> = seq
                                 .next_element()?
@@ -641,25 +645,56 @@ type BlockWorkerMessage = (
     Duration,
 );
 
-/// Coordinates detached `engine_newPayload` classifier task admission and shutdown drain.
+/// Coordinates detached `engine_newPayload` classifier tasks, synchronous `block_executor` jobs,
+/// and Auth-RPC shutdown drain.
 ///
 /// Once [`Self::close_and_drain`] sets `closed = true`, no late connection handler (even
-/// one still alive after the HTTP drain deadline) can reserve a new token and enqueue a
-/// block or write to the store. If any classifier task is still pending when
+/// one still alive after the HTTP drain deadline) can reserve a new token, enqueue a block onto
+/// `block_executor`, or start a new store write. If any classifier task is still pending when
 /// the drain deadline expires (e.g. on the shared-runtime fallback), `force_cancel` aborts
 /// it. A task that holds an admitted store write (the ACCEPTED payload stash, or a
-/// classifier already past its cancellation check) ignores `force_cancel`, so the drain
-/// keeps waiting for it, bounded, before returning: the node flushes and closes the store
-/// once Auth-RPC reports it is done.
+/// classifier already past its cancellation check) ignores `force_cancel`, and any block already
+/// queued on the synchronous `block_executor` OS thread continues independently of classifier
+/// cancellation — so `close_and_drain` waits (bounded) for BOTH `tasks` and `executor_jobs`,
+/// and records whether every writer drained cleanly before returning so node shutdown only runs
+/// `store.shutdown()` when Auth-RPC writers are quiescent.
 #[derive(Clone, Default)]
 pub(crate) struct AuthRpcClassifierGate {
     closed: Arc<Mutex<bool>>,
     tasks: TaskTracker,
+    executor_jobs: TaskTracker,
     force_cancel: CancellationToken,
+    drained_cleanly: Arc<AtomicBool>,
     /// Fired when the drain starts waiting for admitted writes, so a test can hold a write
     /// across every earlier deadline and observe which way shutdown goes.
     #[cfg(test)]
     admitted_write_wait_hook: Arc<Mutex<Option<oneshot::Sender<()>>>>,
+}
+
+/// Shutdown completion and clean-drain status handle for the Auth-RPC server.
+#[derive(Clone, Debug)]
+pub struct AuthRpcShutdownHandle {
+    done: CancellationToken,
+    clean_drain: Arc<AtomicBool>,
+}
+
+impl AuthRpcShutdownHandle {
+    /// Future that resolves once Auth-RPC teardown finishes.
+    pub async fn wait(&self) {
+        self.done.cancelled().await;
+    }
+
+    /// Returns the raw completion cancellation token (for callers needing only teardown signaling).
+    pub fn done_token(&self) -> CancellationToken {
+        self.done.clone()
+    }
+
+    /// Returns `true` iff Auth-RPC completed teardown AND every HTTP handler, detached
+    /// `engine_newPayload` classifier, admitted store write, and synchronous `block_executor`
+    /// job drained cleanly before teardown finished.
+    pub fn drained_cleanly(&self) -> bool {
+        self.done.is_cancelled() && self.clean_drain.load(Ordering::Acquire)
+    }
 }
 
 /// Deadlines for [`AuthRpcClassifierGate::close_and_drain`].
@@ -703,54 +738,95 @@ impl AuthRpcClassifierGate {
         Some((self.tasks.token(), self.force_cancel.clone()))
     }
 
-    async fn close_and_drain(&self, timeouts: ClassifierDrainTimeouts) {
+    /// Reserves a tracked synchronous `block_executor` job token before enqueueing a block onto
+    /// the executor OS thread. Returns `None` once Auth-RPC has closed admission for shutdown.
+    pub(crate) fn try_reserve_executor_job(&self) -> Option<TaskTrackerToken> {
+        let closed = self.closed.lock().unwrap_or_else(|e| e.into_inner());
+        if *closed {
+            return None;
+        }
+        Some(self.executor_jobs.token())
+    }
+
+    pub(crate) fn drained_cleanly_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.drained_cleanly)
+    }
+
+    pub(crate) fn mark_clean_drain(&self, clean: bool) {
+        self.drained_cleanly.store(clean, Ordering::Release);
+    }
+
+    async fn close_and_drain(&self, timeouts: ClassifierDrainTimeouts) -> bool {
         {
             let mut closed = self.closed.lock().unwrap_or_else(|e| e.into_inner());
             *closed = true;
             self.tasks.close();
+            self.executor_jobs.close();
         }
-        if timeout(timeouts.drain, self.tasks.wait()).await.is_ok() {
-            return;
-        }
-        warn!(
-            remaining = self.tasks.len(),
-            timeout_secs = timeouts.drain.as_secs(),
-            "Auth-RPC classifier tasks did not finish before deadline; cancelling remaining tasks"
-        );
-        self.force_cancel.cancel();
-        if timeout(timeouts.cancel_grace, self.tasks.wait())
-            .await
-            .is_ok()
-        {
-            return;
-        }
-        // What is left holds an admitted store write that ignores cancellation. Returning
-        // now would let the node run its final store flush while that write is still in
-        // flight, and lose it if the process exits first. Keep waiting, bounded.
-        error!(
-            remaining = self.tasks.len(),
-            timeout_secs = timeouts.admitted_writes.as_secs(),
-            "Auth-RPC shutdown is waiting for admitted store writes before the final database flush"
-        );
-        #[cfg(test)]
-        if let Some(hook) = self
-            .admitted_write_wait_hook
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-        {
-            let _ = hook.send(());
-        }
-        if timeout(timeouts.admitted_writes, self.tasks.wait())
-            .await
-            .is_err()
-        {
-            error!(
+        let mut tasks_drained = timeout(timeouts.drain, self.tasks.wait()).await.is_ok();
+        let write_deadline = if tasks_drained {
+            tokio::time::Instant::now() + timeouts.admitted_writes
+        } else {
+            warn!(
                 remaining = self.tasks.len(),
-                timeout_secs = timeouts.admitted_writes.as_secs(),
-                "Auth-RPC admitted store writes did not finish before deadline; the final database flush will race them and they may be lost"
+                timeout_secs = timeouts.drain.as_secs(),
+                "Auth-RPC classifier tasks did not finish before deadline; cancelling remaining tasks"
+            );
+            self.force_cancel.cancel();
+            if timeout(timeouts.cancel_grace, self.tasks.wait())
+                .await
+                .is_ok()
+            {
+                tasks_drained = true;
+                tokio::time::Instant::now() + timeouts.admitted_writes
+            } else {
+                // What is left holds an admitted store write that ignores cancellation. Returning
+                // now would let the node run its final store flush while that write is still in
+                // flight, and lose it if the process exits first. Keep waiting, bounded.
+                error!(
+                    remaining = self.tasks.len(),
+                    timeout_secs = timeouts.admitted_writes.as_secs(),
+                    "Auth-RPC shutdown is waiting for admitted store writes before the final database flush"
+                );
+                #[cfg(test)]
+                if let Some(hook) = self
+                    .admitted_write_wait_hook
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take()
+                {
+                    let _ = hook.send(());
+                }
+                let deadline = tokio::time::Instant::now() + timeouts.admitted_writes;
+                if tokio::time::timeout_at(deadline, self.tasks.wait())
+                    .await
+                    .is_ok()
+                {
+                    tasks_drained = true;
+                } else {
+                    error!(
+                        remaining = self.tasks.len(),
+                        timeout_secs = timeouts.admitted_writes.as_secs(),
+                        "Auth-RPC admitted store writes did not finish before deadline; marking Auth-RPC drain incomplete"
+                    );
+                }
+                deadline
+            }
+        };
+
+        // Wait for any synchronous `block_executor` job that was already admitted before shutdown
+        // (even if its detached classifier future was force-cancelled above), sharing the bounded
+        // admitted-write deadline so `store.shutdown()` cannot race live block execution.
+        let executor_drained = tokio::time::timeout_at(write_deadline, self.executor_jobs.wait())
+            .await
+            .is_ok();
+        if !executor_drained {
+            error!(
+                remaining = self.executor_jobs.len(),
+                "Auth-RPC block_executor jobs did not finish before shutdown drain deadline; marking Auth-RPC drain incomplete"
             );
         }
+        tasks_drained && executor_drained
     }
 }
 
@@ -760,7 +836,7 @@ impl AuthRpcClassifierGate {
 /// of missing it.
 #[derive(Clone)]
 pub struct BlockWorkerChannel {
-    sender: UnboundedSender<BlockWorkerMessage>,
+    sender: UnboundedSender<(TaskTrackerToken, BlockWorkerMessage)>,
     in_flight: Arc<InFlightPayloads>,
     classifier_gate: AuthRpcClassifierGate,
     /// Drain handle for the off-executor block log worker so production Auth-RPC shutdown
@@ -782,7 +858,7 @@ pub struct BlockWorkerChannel {
 impl BlockWorkerChannel {
     #[cfg(any(test, feature = "test-utils"))]
     pub(crate) fn closed_for_test() -> Self {
-        let (sender, rx) = unbounded_channel::<BlockWorkerMessage>();
+        let (sender, rx) = unbounded_channel::<(TaskTrackerToken, BlockWorkerMessage)>();
         drop(rx);
         Self {
             sender,
@@ -799,8 +875,15 @@ impl BlockWorkerChannel {
         &self.log_drain
     }
 
-    /// Fails only once the block executor has stopped. The unsent message is dropped.
+    /// Fails once Auth-RPC shutdown has closed admission or the block executor has stopped.
+    /// The unsent message is dropped.
     pub(crate) fn send(&self, message: BlockWorkerMessage) -> Result<(), SendError<()>> {
+        // Reserve an executor-job token BEFORE enqueueing so `AuthRpcClassifierGate::close_and_drain`
+        // waits for `block_executor` to finish executing & cleaning up every admitted block even
+        // if its detached classifier future is force-cancelled on shutdown.
+        let Some(exec_token) = self.classifier_gate.try_reserve_executor_job() else {
+            return Err(SendError(()));
+        };
         // Coordinate enqueue, pending count, and ingress prewarm cancellation under `prewarm_gate`
         // so `block_executor` can never observe an empty queue and trigger a new prewarm pass
         // between cancellation and enqueue, nor can this cancel a pass triggered after `message`
@@ -809,7 +892,7 @@ impl BlockWorkerChannel {
         if let Some(cancel) = &self.prewarm_cancel {
             cancel.cancel_current();
         }
-        match self.sender.send(message) {
+        match self.sender.send((exec_token, message)) {
             Ok(()) => {
                 *pending = pending.saturating_add(1);
                 Ok(())
@@ -826,6 +909,13 @@ impl BlockWorkerChannel {
     /// storage. Returns `None` once Auth-RPC has closed admission for shutdown.
     pub(crate) fn try_reserve_classifier(&self) -> Option<(TaskTrackerToken, CancellationToken)> {
         self.classifier_gate.try_reserve()
+    }
+
+    /// Reserves a tracked synchronous `block_executor` job or admitted Auth-RPC store write
+    /// before enqueueing/spawning work. Returns `None` once Auth-RPC has closed admission for
+    /// shutdown.
+    pub(crate) fn try_reserve_executor_job(&self) -> Option<TaskTrackerToken> {
+        self.classifier_gate.try_reserve_executor_job()
     }
 
     pub(crate) fn classifier_gate(&self) -> &AuthRpcClassifierGate {
@@ -989,8 +1079,7 @@ pub struct NodeData {
     /// JWT secret for authenticating Engine API requests from consensus clients.
     pub jwt_secret: Bytes,
     /// Live-updated local node identity (public key, address, and ENR).
-    /// Guarded by a std RwLock; callers must clone values out and drop the guard
-    /// before any `.await` to avoid holding a !Send guard across await points.
+    /// Read it with `load()`, which returns a lock-free snapshot.
     pub shared_local_node: SharedLocalNode,
     /// Client version information.
     pub client_version: ClientVersion,
@@ -1084,11 +1173,11 @@ pub(crate) trait TypedRpcHandler: RpcHandler {
     type Output: Serialize;
 
     /// Computes the method's result.
-    async fn handle_typed(&self, context: RpcApiContext) -> Result<Self::Output, RpcErr>;
+    async fn handle_typed(&self, context: &RpcApiContext) -> Result<Self::Output, RpcErr>;
 
     /// [`RpcHandler::call`] with the result serialized directly. The handler future is
     /// boxed for the same reason as there.
-    async fn call_direct(req: &RpcRequest, context: RpcApiContext) -> Result<RpcOutput, RpcErr> {
+    async fn call_direct(req: &RpcRequest, context: &RpcApiContext) -> Result<RpcOutput, RpcErr> {
         let request = Self::parse(&req.params)?;
         record_rpc_call(
             req,
@@ -1101,7 +1190,7 @@ pub(crate) trait TypedRpcHandler: RpcHandler {
     /// polling methods answered from memory.
     async fn call_direct_unboxed(
         req: &RpcRequest,
-        context: RpcApiContext,
+        context: &RpcApiContext,
     ) -> Result<RpcOutput, RpcErr> {
         let request = Self::parse(&req.params)?;
         record_rpc_call(req, async move {
@@ -1112,14 +1201,14 @@ pub(crate) trait TypedRpcHandler: RpcHandler {
 }
 
 /// An [`RpcHandler`] that produces its result already serialized, for methods whose results
-/// are kept serialized in [`crate::RpcResultCache`]. Its [`RpcHandler::handle`] must answer
-/// with the same result.
+/// are kept serialized in [`crate::RpcResultCache`] or must be serialized by a deadline. Its
+/// [`RpcHandler::handle`] must answer with the same result.
 pub(crate) trait RawRpcHandler: RpcHandler {
     /// Computes the method's result, serialized.
-    async fn handle_raw(&self, context: RpcApiContext) -> Result<RpcOutput, RpcErr>;
+    async fn handle_raw(&self, context: &RpcApiContext) -> Result<RpcOutput, RpcErr>;
 
     /// [`RpcHandler::call`] with the serialized result. Boxed like [`TypedRpcHandler::call_direct`].
-    async fn call_raw(req: &RpcRequest, context: RpcApiContext) -> Result<RpcOutput, RpcErr> {
+    async fn call_raw(req: &RpcRequest, context: &RpcApiContext) -> Result<RpcOutput, RpcErr> {
         let request = Self::parse(&req.params)?;
         record_rpc_call(
             req,
@@ -1135,7 +1224,7 @@ pub(crate) trait RawRpcHandler: RpcHandler {
     /// dispatcher's own future does not grow.
     async fn call_raw_unboxed(
         req: &RpcRequest,
-        context: RpcApiContext,
+        context: &RpcApiContext,
     ) -> Result<RpcOutput, RpcErr> {
         let request = Self::parse(&req.params)?;
         record_rpc_call(req, async move { request.handle_raw(context).await }).await
@@ -1144,9 +1233,9 @@ pub(crate) trait RawRpcHandler: RpcHandler {
 
 /// Records the duration and outcome of `call` in the RPC metrics, as
 /// [`RpcHandler::call`] does.
-pub(crate) async fn record_rpc_call<F>(req: &RpcRequest, call: F) -> Result<RpcOutput, RpcErr>
+pub(crate) async fn record_rpc_call<T, F>(req: &RpcRequest, call: F) -> Result<T, RpcErr>
 where
-    F: std::future::Future<Output = Result<RpcOutput, RpcErr>>,
+    F: std::future::Future<Output = Result<T, RpcErr>>,
 {
     let namespace = match req.namespace() {
         Ok(RpcNamespace::Engine) => "engine",
@@ -1160,6 +1249,28 @@ where
     };
     record_rpc_outcome(namespace, method, outcome);
     result
+}
+
+/// Records `result`, the answer to `req` that took `elapsed`, in the RPC metrics, as
+/// [`record_rpc_call`] records a call it times.
+fn record_rpc_answer(
+    req: &RpcRequest,
+    elapsed: std::time::Duration,
+    result: &Result<RpcOutput, RpcErr>,
+) {
+    let namespace = match req.namespace() {
+        Ok(RpcNamespace::Engine) => "engine",
+        _ => "rpc",
+    };
+    let method = req.method.as_str();
+    ethrex_metrics::rpc::METRICS_RPC_DURATION
+        .with_label_values(&[namespace, method])
+        .observe(elapsed.as_secs_f64());
+    let outcome = match result {
+        Ok(_) => RpcOutcome::Success,
+        Err(err) => RpcOutcome::Error(get_error_kind(err)),
+    };
+    record_rpc_outcome(namespace, method, outcome);
 }
 
 fn get_error_kind(err: &RpcErr) -> &'static str {
@@ -1268,7 +1379,8 @@ fn start_block_executor_inner(
     if ethrex_blockchain::BLOCK_METRICS_ENABLED {
         let _ = &*ethrex_metrics::blocks::METRICS_BLOCKS;
     }
-    let (block_worker_channel, mut block_receiver) = unbounded_channel::<BlockWorkerMessage>();
+    let (block_worker_channel, mut block_receiver) =
+        unbounded_channel::<(TaskTrackerToken, BlockWorkerMessage)>();
     let prewarmer = ethrex_blockchain::prewarm::MempoolPrewarmer::spawn(blockchain.clone());
     let prewarm_cancel = prewarmer.as_ref().map(|h| h.cancel_handle());
     let prewarm_gate = Arc::new(std::sync::Mutex::new(0usize));
@@ -1299,15 +1411,18 @@ fn start_block_executor_inner(
                     }
                 }
                 let Some((
-                    notify,
-                    sized_block,
-                    bal,
-                    make_witness,
-                    parent_header,
-                    cancel_recovery,
-                    enqueued_at,
-                    ingress_at,
-                    pre_enqueue_trie_wait,
+                    exec_token,
+                    (
+                        notify,
+                        sized_block,
+                        bal,
+                        make_witness,
+                        parent_header,
+                        cancel_recovery,
+                        enqueued_at,
+                        ingress_at,
+                        pre_enqueue_trie_wait,
+                    ),
                 )) = block_receiver.blocking_recv()
                 else {
                     break;
@@ -1391,6 +1506,9 @@ fn start_block_executor_inner(
                 if let Some(cleanup) = post_valid_cleanup {
                     cleanup.finish();
                 }
+                // Release the tracked executor-job token strictly AFTER block execution and
+                // deferred post-VALID cleanup finish touching storage.
+                drop(exec_token);
                 // One pass per cleanly imported block, only when synced and
                 // idle (no queued blocks): warm the child of the new head.
                 // Coordinated under `prewarm_gate_exec` with `BlockWorkerChannel::send` so
@@ -1712,6 +1830,7 @@ async fn bind_api_inner(
     } else {
         post(handle_http_request)
     };
+    let shared_context = Arc::new(service_context.clone());
     let http_router = Router::new()
         .route("/debug/pprof/allocs", axum::routing::get(handle_get_heap))
         .route(
@@ -1720,7 +1839,7 @@ async fn bind_api_inner(
         )
         .route("/", root)
         .layer(cors.clone())
-        .with_state(service_context.clone());
+        .with_state(Arc::clone(&shared_context));
 
     // Consensus-liveness channel: the sender lives in the Auth-RPC handler state (so it
     // drops when the servers stop); the receiver is handed to `serve` to spawn the monitor.
@@ -1733,9 +1852,9 @@ async fn bind_api_inner(
         AUTHRPC_BODY_READ_TIMEOUT,
     );
 
-    // Bind everything up front (or reuse pre-bound listeners reserved before datadir transitions).
-    // The first failure aborts with an actionable error naming the role, address, and flag; no
-    // listener is announced unless it actually bound.
+    // Bind everything up front (or reuse pre-bound listeners reserved before destructive datadir
+    // transitions). The first failure aborts with an actionable error naming the role, address,
+    // and flag; no listener is announced unless it actually bound.
     let (http_listener, authrpc_listener, prebound_ws) = match prebound_tcp {
         Some((http_l, auth_l, ws_l)) => (http_l, auth_l, ws_l),
         None => {
@@ -1756,7 +1875,7 @@ async fn bind_api_inner(
             let ws_router = Router::new()
                 .route("/", axum::routing::any(ws_upgrade_handler))
                 .layer(cors)
-                .with_state(service_context.clone());
+                .with_state(Arc::clone(&shared_context));
             let ws_listener = match prebound_ws {
                 Some(listener) => listener,
                 None => bind_listener(RpcRole::Ws, ws_config.addr).await?,
@@ -2188,11 +2307,27 @@ pub struct BoundRpc {
 }
 
 impl BoundRpc {
+    /// Returns the actual bound local socket address of the Auth-RPC listener (useful when bound
+    /// to an ephemeral `:0` port).
+    pub fn authrpc_local_addr(&self) -> std::io::Result<SocketAddr> {
+        self.authrpc.0.local_addr()
+    }
+
     /// Returns a token cancelled once the Auth-RPC server has finished draining
     /// connections, handlers, detached payload classifiers, and dedicated runtime
     /// teardown — independent of public HTTP/WS connections.
     pub fn authrpc_done(&self) -> CancellationToken {
         self.authrpc_done.clone()
+    }
+
+    /// Returns a shutdown handle reporting both Auth-RPC teardown completion and whether all
+    /// HTTP handlers, detached classifiers, admitted store writes, and `block_executor` jobs
+    /// drained cleanly before teardown finished.
+    pub fn authrpc_shutdown_handle(&self) -> AuthRpcShutdownHandle {
+        AuthRpcShutdownHandle {
+            done: self.authrpc_done.clone(),
+            clean_drain: self.authrpc_classifier_gate.drained_cleanly_flag(),
+        }
     }
 
     /// Serves every bound listener until graceful shutdown, returning the first serve
@@ -2338,9 +2473,9 @@ enum AuthRpcStartup {
 
 /// Aborts a spawned helper task when dropped so early returns or future cancellation never
 /// leave detached tasks behind.
-struct AbortOnDrop(tokio::task::JoinHandle<()>);
+struct AbortOnDrop<T = ()>(tokio::task::JoinHandle<T>);
 
-impl Drop for AbortOnDrop {
+impl<T> Drop for AbortOnDrop<T> {
     fn drop(&mut self) {
         self.0.abort();
     }
@@ -2352,24 +2487,30 @@ async fn serve_axum_with_bounded_drain(
     shutdown: CancellationToken,
     drain_timeout: Duration,
     label: &str,
-) -> Result<(), std::io::Error> {
+) -> (Result<(), std::io::Error>, bool) {
     let force_cancel = CancellationToken::new();
     let active_requests = TaskTracker::new();
+    let layer_shutdown = shutdown.clone();
     let layer_cancel = force_cancel.clone();
     let layer_requests = active_requests.clone();
-    // Wrap the router so that if graceful draining hits `drain_timeout`, cancelling
-    // `force_cancel` immediately aborts every active request handler (including on the
-    // shared-runtime fallback) and prevents any late keep-alive request from reaching
-    // `next.run(req)` or writing to the store after shutdown returns.
+    // Wrap the router so that:
+    // 1. Once graceful `shutdown` begins, brand-new requests racing on an existing keep-alive or
+    //    HTTP/2 connection are rejected immediately with `503 Service Unavailable` instead of
+    //    starting fresh block execution during teardown, while requests ALREADY inside
+    //    `next.run(req)` continue to finish cleanly up to `drain_timeout`.
+    // 2. If graceful draining hits `drain_timeout`, cancelling `force_cancel` immediately aborts
+    //    every remaining active request handler (including on the shared-runtime fallback) and
+    //    prevents any handler from writing to the store after shutdown returns.
     let router = router.layer(middleware::from_fn(move |req: Request, next: Next| {
+        let shutdown = layer_shutdown.clone();
         let cancel = layer_cancel.clone();
         let requests = layer_requests.clone();
         async move {
-            // Acquire the request token *before* checking `cancel` so shutdown's
+            // Acquire the request token *before* checking `shutdown`/`cancel` so shutdown's
             // `cancel() -> close() -> wait()` ordering guarantees no handler can enter
             // `next.run(req)` after `active_requests.wait()` returns.
             let _req_token = requests.token();
-            if cancel.is_cancelled() {
+            if shutdown.is_cancelled() || cancel.is_cancelled() {
                 return StatusCode::SERVICE_UNAVAILABLE.into_response();
             }
             tokio::select! {
@@ -2405,16 +2546,16 @@ async fn serve_axum_with_bounded_drain(
     };
     force_cancel.cancel();
     active_requests.close();
-    if timeout(AUTHRPC_HANDLER_CANCEL_GRACE, active_requests.wait())
+    let handlers_drained = timeout(AUTHRPC_HANDLER_CANCEL_GRACE, active_requests.wait())
         .await
-        .is_err()
-    {
+        .is_ok();
+    if !handlers_drained {
         warn!(
             remaining = active_requests.len(),
             "{label} still had active request handlers after cancel grace period"
         );
     }
-    serve_res
+    (serve_res, handlers_drained)
 }
 
 #[cfg(test)]
@@ -2451,14 +2592,17 @@ async fn serve_authrpc_fallback_with_ready(
     if let Some(blockchain) = on_ready {
         blockchain.notify_rpc_ready();
     }
-    let fallback_shutdown = CancellationToken::new();
+    // Derive from `cancel_token` so root shutdown (`SIGTERM` / fatal subsystem) propagates
+    // synchronously into Auth-RPC request admission without waiting for a main-runtime task hop,
+    // while `_signal_forwarder` still forwards standalone `ctrl_c()` into this child token only.
+    let fallback_shutdown = cancel_token.child_token();
     let _shutdown_guard = fallback_shutdown.clone().drop_guard();
     let signal_shutdown = fallback_shutdown.clone();
     let _signal_forwarder = AbortOnDrop(tokio::spawn(async move {
         shutdown_signal(cancel_token).await;
         signal_shutdown.cancel();
     }));
-    let res = serve_axum_with_bounded_drain(
+    let (res, handlers_drained) = serve_axum_with_bounded_drain(
         listener,
         authrpc_router,
         fallback_shutdown,
@@ -2466,9 +2610,10 @@ async fn serve_authrpc_fallback_with_ready(
         "Auth-RPC fallback server",
     )
     .await;
-    classifier_gate
+    let writers_drained = classifier_gate
         .close_and_drain(classifier_drain_timeouts)
         .await;
+    classifier_gate.mark_clean_drain(handlers_drained && writers_drained);
     res
 }
 
@@ -2552,7 +2697,11 @@ async fn serve_authrpc_isolated_with_timeouts_and_ready(
     let std_listener = authrpc_listener.into_std()?;
     std_listener.set_nonblocking(true)?;
 
-    let authrpc_shutdown = CancellationToken::new();
+    // Derive from `cancel_token` so root shutdown (`SIGTERM` / fatal subsystem) propagates
+    // synchronously into the isolated Auth-RPC middleware even if the main Tokio runtime is
+    // saturated, while `_signal_forwarder` still forwards standalone `ctrl_c()` into this child
+    // token without cancelling the caller's `cancel_token`.
+    let authrpc_shutdown = cancel_token.child_token();
     let _shutdown_guard = authrpc_shutdown.clone().drop_guard();
 
     let payload = Arc::new(Mutex::new(Some((std_listener, authrpc_router))));
@@ -2603,12 +2752,13 @@ async fn serve_authrpc_isolated_with_timeouts_and_ready(
                 return;
             };
 
-            let serve_result = rt.block_on(async move {
+            let drain_classifiers = thread_classifiers.clone();
+            let (serve_result, drained_cleanly) = rt.block_on(async move {
                 let listener = match TcpListener::from_std(std_listener) {
                     Ok(listener) => listener,
                     Err(err) => {
                         let _ = startup_tx.send(AuthRpcStartup::Fatal(err));
-                        return Ok(());
+                        return (Ok(()), false);
                     }
                 };
                 let _ = startup_tx.send(AuthRpcStartup::Ready);
@@ -2616,7 +2766,7 @@ async fn serve_authrpc_isolated_with_timeouts_and_ready(
                 // Bound connection draining inside the dedicated runtime so a stalled
                 // client (or a dropped outer serving future) cannot keep this OS thread
                 // alive indefinitely.
-                let serve_res = serve_axum_with_bounded_drain(
+                let (serve_res, handlers_drained) = serve_axum_with_bounded_drain(
                     listener,
                     authrpc_router,
                     thread_shutdown,
@@ -2624,19 +2774,21 @@ async fn serve_authrpc_isolated_with_timeouts_and_ready(
                     "Dedicated Auth-RPC server",
                 )
                 .await;
-                // Atomically close new classifier admission and drain all in-flight
-                // `engine_newPayload` classifier tasks before tearing down the runtime so
-                // bad-block recording and sync triggers complete cleanly.
-                thread_classifiers
+                // Atomically close new classifier/executor admission and drain all in-flight
+                // `engine_newPayload` classifier tasks, admitted store writes, and synchronous
+                // `block_executor` jobs before tearing down the runtime so bad-block recording,
+                // sync triggers, and block storage writes complete cleanly.
+                let writers_drained = drain_classifiers
                     .close_and_drain(classifier_drain_timeouts)
                     .await;
-                serve_res
+                (serve_res, handlers_drained && writers_drained)
             });
             // Shut down the dedicated runtime on this non-Tokio OS thread *before*
             // signalling completion (dropping a Tokio runtime on another runtime's worker
             // thread panics, and signalling after shutdown avoids needing `spawn_blocking`
             // to join the OS thread under thread exhaustion).
             rt.shutdown_timeout(runtime_shutdown_timeout);
+            thread_classifiers.mark_clean_drain(drained_cleanly);
             let _ = result_tx.send(serve_result);
         });
 
@@ -2849,6 +3001,34 @@ impl From<RpcStartupError> for RpcErr {
     }
 }
 
+/// Fast, non-listening startup preflight check verifying that `addr` is not already occupied by
+/// an active listening socket (while permitting fast rolling restarts over lingering `TIME_WAIT`
+/// sockets on Unix via `SO_REUSEADDR`) and immediately releasing the socket without ever calling
+/// `listen()`.
+///
+/// Using this on non-destructive steady-state restarts keeps Auth-RPC completely out of
+/// `TCP_LISTEN` during DB open, `.lidx`/`.sflt` sidecar loading, and head reconciliation so
+/// consensus clients immediately receive `ECONNREFUSED` instead of queuing `engine_newPayload`
+/// in the kernel TCP backlog for seconds before `accept()` begins.
+pub fn probe_listener_available(role: RpcRole, addr: SocketAddr) -> Result<(), RpcStartupError> {
+    let map_err = |source| RpcStartupError {
+        role,
+        addr,
+        source,
+        hint: format!("Change {} to a free port.", role.flags()),
+    };
+    let socket = match addr {
+        SocketAddr::V4(_) => TcpSocket::new_v4(),
+        SocketAddr::V6(_) => TcpSocket::new_v6(),
+    }
+    .map_err(map_err)?;
+    #[cfg(unix)]
+    socket.set_reuseaddr(true).map_err(map_err)?;
+    socket.bind(addr).map_err(map_err)?;
+    drop(socket);
+    Ok(())
+}
+
 /// Binds a TCP listener for the given role, mapping any failure to an actionable
 /// [`RpcStartupError`] that names the role, the address, and the flag to change.
 pub async fn bind_listener(
@@ -2865,21 +3045,41 @@ pub async fn bind_listener(
         })
 }
 
+/// Largest message, and frame, a WebSocket client may send: the HTTP request body limit and
+/// the IPC message limit, so no transport takes a larger request than the others. Responses
+/// and notifications the node sends are not bounded by it.
+pub const WS_MAX_MESSAGE_SIZE: usize = 2 * 1024 * 1024;
+
+/// `ws` with the size limits every RPC WebSocket upgrade applies to what clients send (see
+/// [`WS_MAX_MESSAGE_SIZE`]).
+pub fn limit_websocket_messages(ws: WebSocketUpgrade) -> WebSocketUpgrade {
+    ws.max_message_size(WS_MAX_MESSAGE_SIZE)
+        .max_frame_size(WS_MAX_MESSAGE_SIZE)
+}
+
 /// WebSocket upgrade handler. Shared by the merged HTTP listener (as the `GET` route) and
 /// the standalone WebSocket listener. A `GET` without a valid upgrade is rejected by
 /// [`WebSocketUpgrade`] with a 4xx status (`400` for missing/invalid upgrade headers).
 async fn ws_upgrade_handler(
     ws: WebSocketUpgrade,
-    State(ctx): State<RpcApiContext>,
+    State(ctx): State<Arc<RpcApiContext>>,
 ) -> axum::response::Response {
-    ws.on_upgrade(|socket| async move {
-        let route_context = ctx.clone();
-        serve_websocket(socket, ctx, move |req| {
-            let context = route_context.clone();
-            async move { dispatch_public_request(&req, context).await }
-        })
-        .await;
+    limit_websocket_messages(ws).on_upgrade(|socket| serve_public_websocket(socket, ctx))
+}
+
+/// Serves a public WebSocket connection as [`serve_websocket`] does, with each request
+/// served as [`dispatch_public_request`] serves it and each message as
+/// [`serve_public_message`] does, so a batch shares its account reads as over HTTP.
+async fn serve_public_websocket(mut socket: WebSocket, context: Arc<RpcApiContext>) {
+    let route_context = Arc::clone(&context);
+    let route = move |request: RpcRequest| {
+        let context = Arc::clone(&route_context);
+        async move { dispatch_public_request(&request, &context).await }
+    };
+    run_connection(&mut WsTransport(&mut socket), &context, &route, |wrapper| {
+        spawn_public(wrapper, Arc::clone(&context))
     })
+    .await;
 }
 
 /// Graceful-shutdown future for the RPC servers: completes on SIGINT (Ctrl+C) or when
@@ -2950,11 +3150,14 @@ pub fn validate_batch(wrapper: &RpcRequestWrapper) -> Option<Value> {
 /// The error for a batch whose `eth_getProof` calls ask for more storage keys in total
 /// than one call may. Each call is held to the cap on its own, but a batch runs every
 /// call and keeps every response, so without this one batch of individually valid calls
-/// could still ask for hundreds of thousands of proofs.
+/// could still ask for hundreds of thousands of proofs. A call over the cap on its own
+/// is left out of the total: its parser refuses it with -32602 and its own id at the
+/// first key past the cap, before any trie work, so it costs the batch nothing.
 pub(crate) fn batch_proof_keys_error(requests: &[RpcRequest]) -> Option<RpcErr> {
     let keys = requests
         .iter()
         .map(eth::account::proof_storage_key_count)
+        .filter(|&keys| keys <= eth::account::MAX_PROOF_STORAGE_KEYS)
         .fold(0usize, usize::saturating_add);
     (keys > eth::account::MAX_PROOF_STORAGE_KEYS).then(|| {
         RpcErr::LimitExceeded(format!(
@@ -2973,7 +3176,7 @@ pub(crate) const PUBLIC_BODY_READ_TIMEOUT: Duration = Duration::from_secs(30);
 /// UTF-8 in place, parsed, and dropped before any method runs: the parsed requests own
 /// what they need.
 pub(crate) async fn handle_http_request(
-    State(service_context): State<RpcApiContext>,
+    State(service_context): State<Arc<RpcApiContext>>,
     request: Request,
 ) -> Response {
     let body = match timeout(PUBLIC_BODY_READ_TIMEOUT, Bytes::from_request(request, &())).await {
@@ -3022,21 +3225,77 @@ pub(crate) async fn serve_public_body(
     if let Some(err) = validate_batch(&wrapper) {
         return serde_json::to_vec(&err).unwrap_or_default().into();
     }
+    serve_public_message(wrapper, context).await
+}
+
+/// The response to a message on a public endpoint, one request or a batch, as HTTP,
+/// WebSocket and IPC serve it, each request as [`dispatch_public_request`] serves it. The
+/// `eth_getBalance` and `eth_getTransactionCount` requests of a batch share their state
+/// reads (see [`eth::account::BatchAccountReads`]).
+pub(crate) async fn serve_public_message(
+    wrapper: RpcRequestWrapper,
+    context: &RpcApiContext,
+) -> ResponseBytes {
     match wrapper {
-        RpcRequestWrapper::Single(request) => serve_public_request(&request, context.clone()).await,
+        RpcRequestWrapper::Single(request) => serve_public_request(&request, context).await,
         RpcRequestWrapper::Multiple(requests) => {
+            // A batch whose answers may depend on the order its requests run in reads no
+            // account ahead of them.
+            let shared_reads = if requests
+                .iter()
+                .any(|request| is_order_sensitive(&request.method))
+            {
+                eth::account::BatchAccountReads::default()
+            } else {
+                eth::account::BatchAccountReads::read(
+                    requests
+                        .iter()
+                        .filter(|request| public_namespace(request, context).is_ok()),
+                    context,
+                )
+                .await
+            };
+            let shared_reads = &shared_reads;
             serve_batch(requests, |request| async move {
-                serve_public_request(&request, context.clone()).await
+                if let Some(response) = serve_shared_account_read(&request, context, shared_reads) {
+                    return response;
+                }
+                serve_public_request(&request, context).await
             })
             .await
         }
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Requests this thread answered from a batch's shared account reads, counted so tests
+    /// can tell that batches share them.
+    static SHARED_ACCOUNT_READ_ANSWERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// [`serve_public_request`] for a request of a batch whose account `reads` holds: checked
+/// as on its own, answered from `reads`, and recorded as taking the time from the start of
+/// the batch's reads to its answer. `None` for any other request.
+fn serve_shared_account_read(
+    request: &RpcRequest,
+    context: &RpcApiContext,
+    reads: &eth::account::BatchAccountReads,
+) -> Option<ResponseBytes> {
+    if public_namespace(request, context).is_err() {
+        return None;
+    }
+    let (result, reads_started) = reads.answer(request)?;
+    #[cfg(test)]
+    SHARED_ACCOUNT_READ_ANSWERS.with(|answers| answers.set(answers.get() + 1));
+    record_rpc_answer(request, reads_started.elapsed(), &result);
+    Some(response_parts(&request.id, result))
+}
+
 /// The response to one request on a public endpoint.
 pub(crate) async fn serve_public_request(
     request: &RpcRequest,
-    context: RpcApiContext,
+    context: &RpcApiContext,
 ) -> ResponseBytes {
     let result = dispatch_public_request(request, context).await;
     response_parts(&request.id, result)
@@ -3506,7 +3765,7 @@ pub(crate) async fn handle_authrpc_request(
             let count = usize::from(is_new_payload_method(req.method.as_str()));
             let res =
                 dispatch_authrpc_request_with_ingress(&req, service_context, ingress_at).await;
-            (response_bytes(&req.id, res), count)
+            (response_parts(&req.id, res), count)
         }
         // Engine calls in one batch keep their order: a `forkchoiceUpdated` may name the
         // block a `newPayload` before it carries.
@@ -3523,12 +3782,12 @@ pub(crate) async fn handle_authrpc_request(
                     ingress_at,
                 )
                 .await;
-                responses.push(response_bytes(&req.id, res).into());
+                responses.push(response_parts(&req.id, res));
             }
-            (write_batch(responses), count)
+            (write_batch_vectored(responses), count)
         }
     };
-    let response = json_http_response(StatusCode::OK, body);
+    let response = json_http_response_bytes(StatusCode::OK, body);
     if ethrex_blockchain::BLOCK_METRICS_ENABLED
         && new_payload_count > 0
         && let (Some(at), Some(window)) = (ingress_at, ingress_window)
@@ -3680,7 +3939,10 @@ where
 }
 
 /// [`serve_routed`] on a task of its own. Should that task panic, every request it was
-/// serving gets an internal error rather than no answer.
+/// serving gets an internal error rather than no answer. Dropping the returned future, as
+/// closing the connection does, aborts the task (see [`AbortOnDrop`]): a request whose
+/// connection closed stops at its next await, running its handlers' cancellation, instead
+/// of running on with no one to answer.
 pub(crate) fn spawn_routed<F, Fut, O, E>(
     wrapper: RpcRequestWrapper,
     route: F,
@@ -3691,6 +3953,31 @@ where
     O: Into<RpcOutput> + Send + 'static,
     E: Into<RpcErrorMetadata> + Send + 'static,
 {
+    spawn_served(wrapper, move |wrapper| async move {
+        serve_routed(wrapper, &route).await
+    })
+}
+
+/// [`spawn_routed`] for a public connection, whose requests [`dispatch_public_request`]
+/// serves: the message is served as [`serve_public_message`] serves it.
+pub(crate) fn spawn_public(
+    wrapper: RpcRequestWrapper,
+    context: Arc<RpcApiContext>,
+) -> impl std::future::Future<Output = ResponseBytes> {
+    spawn_served(wrapper, move |wrapper| async move {
+        serve_public_message(wrapper, &context).await
+    })
+}
+
+/// Serves `wrapper` with `serve` on a task of its own, as [`spawn_routed`] does.
+fn spawn_served<S, SF>(
+    wrapper: RpcRequestWrapper,
+    serve: S,
+) -> impl std::future::Future<Output = ResponseBytes>
+where
+    S: FnOnce(RpcRequestWrapper) -> SF,
+    SF: std::future::Future<Output = ResponseBytes> + Send + 'static,
+{
     let ids: Vec<RpcRequestId> = match &wrapper {
         RpcRequestWrapper::Single(request) => vec![request.id.clone()],
         RpcRequestWrapper::Multiple(requests) => {
@@ -3698,9 +3985,9 @@ where
         }
     };
     let batch = matches!(wrapper, RpcRequestWrapper::Multiple(_));
-    let task = tokio::spawn(async move { serve_routed(wrapper, &route).await });
+    let mut task = AbortOnDrop(tokio::spawn(serve(wrapper)));
     async move {
-        match task.await {
+        match (&mut task.0).await {
             Ok(response) => response,
             Err(err) => {
                 tracing::error!("An RPC request task failed: {err}");
@@ -4089,23 +4376,24 @@ fn public_namespace(req: &RpcRequest, context: &RpcApiContext) -> Result<RpcName
 /// serialized once, straight into the response.
 pub(crate) async fn dispatch_public_request(
     req: &RpcRequest,
-    context: RpcApiContext,
+    context: &RpcApiContext,
 ) -> Result<RpcOutput, RpcErr> {
-    let namespace = public_namespace(req, &context)?;
+    let namespace = public_namespace(req, context)?;
     // Pause speculative warm-start during state-heavy public HTTP/WS execution & state reads
     // so public traffic cannot overlap refill or contend on flat/code/trie caches.
-    let _fg_guard = (runs_evm(&req.method)
-        || matches!(
-            req.method.as_str(),
-            "eth_getProof"
-                | "eth_getStorageAt"
-                | "eth_getStorageValues"
-                | "eth_getBalance"
-                | "eth_getCode"
-                | "eth_getTransactionCount"
-                | "debug_getRawBlock"
-                | "debug_getRawReceipts"
-        ))
+    let _fg_guard = (context.blockchain.has_warm_start_worker()
+        && (runs_evm(&req.method)
+            || matches!(
+                req.method.as_str(),
+                "eth_getProof"
+                    | "eth_getStorageAt"
+                    | "eth_getStorageValues"
+                    | "eth_getBalance"
+                    | "eth_getCode"
+                    | "eth_getTransactionCount"
+                    | "debug_getRawBlock"
+                    | "debug_getRawReceipts"
+            )))
     .then(|| context.blockchain.enter_foreground_activity());
     match req.method.as_str() {
         "eth_chainId" => ChainId::call_direct_unboxed(req, context).await,
@@ -4115,9 +4403,11 @@ pub(crate) async fn dispatch_public_request(
         "eth_maxPriorityFeePerGas" => {
             eth::max_priority_fee::MaxPriorityFee::call_direct(req, context).await
         }
-        "eth_getBalance" => GetBalanceRequest::call_direct(req, context).await,
-        "eth_getTransactionCount" => GetTransactionCountRequest::call_direct(req, context).await,
-        "eth_call" => CallRequest::call_direct(req, context).await,
+        "eth_getBalance" => GetBalanceRequest::call_direct_unboxed(req, context).await,
+        "eth_getTransactionCount" => {
+            GetTransactionCountRequest::call_direct_unboxed(req, context).await
+        }
+        "eth_call" => CallRequest::call_owned(req, context).await,
         "eth_callBundle" => CallBundleRequest::call_owned(req, context).await,
         "eth_simulateV1" => EthSimulateRequest::call_owned(req, context).await,
         "eth_getBlockByNumber" => GetBlockByNumberRequest::call_raw_unboxed(req, context).await,
@@ -4130,8 +4420,12 @@ pub(crate) async fn dispatch_public_request(
         "debug_traceBlockByHash" => TraceBlockByHashRequest::call_raw(req, context).await,
         "debug_traceTransaction" => TraceTransactionRequest::call_raw(req, context).await,
         "debug_traceCall" => TraceCallRequest::call_raw(req, context).await,
-        "eth_getCode" => GetCodeRequest::call_direct(req, context).await,
-        "eth_getStorageAt" => GetStorageAtRequest::call_direct(req, context).await,
+        "debug_executionWitness" => ExecutionWitnessRequest::call_raw_unboxed(req, context).await,
+        "debug_executionWitnessByBlockHash" => {
+            ExecutionWitnessByBlockHashRequest::call_raw_unboxed(req, context).await
+        }
+        "eth_getCode" => GetCodeRequest::call_raw_unboxed(req, context).await,
+        "eth_getStorageAt" => GetStorageAtRequest::call_raw_unboxed(req, context).await,
         "eth_getStorageValues" => GetStorageValuesRequest::call_direct(req, context).await,
         "eth_getProof" => GetProofRequest::call_raw(req, context).await,
         "eth_getTransactionByHash" => {
@@ -4162,7 +4456,7 @@ pub(crate) async fn dispatch_public_request(
         "eth_feeHistory" => FeeHistoryRequest::call_raw(req, context).await,
         "eth_getLogs" => LogsFilter::call_raw(req, context).await,
         "eth_sendRawTransaction" => SendRawTransactionRequest::call_direct(req, context).await,
-        _ => map_public_namespace(namespace, req, context)
+        _ => map_public_namespace(namespace, req, context.clone())
             .await
             .map(RpcOutput::Value),
     }
@@ -4189,8 +4483,8 @@ async fn map_public_namespace(
 }
 
 /// [`map_authrpc_requests`] for the authenticated endpoint, answering the
-/// `engine_forkchoiceUpdated` versions with their results serialized directly, with no
-/// JSON tree in between, byte for byte as the tree is written.
+/// `engine_forkchoiceUpdated` versions and `engine_getBlobsV4` with their results serialized
+/// directly, with no JSON tree in between, byte for byte as the tree is written.
 #[cfg(test)]
 pub(crate) async fn dispatch_authrpc_request(
     req: &RpcRequest,
@@ -4204,14 +4498,16 @@ async fn dispatch_authrpc_request_with_ingress(
     context: RpcApiContext,
     ingress_at: Option<std::time::Instant>,
 ) -> Result<RpcOutput, RpcErr> {
-    let _fg_guard = (req.method.starts_with("engine_newPayload")
-        || req.method.starts_with("engine_forkchoiceUpdated"))
+    let _fg_guard = (context.blockchain.has_warm_start_worker()
+        && (req.method.starts_with("engine_newPayload")
+            || req.method.starts_with("engine_forkchoiceUpdated")))
     .then(|| context.blockchain.enter_foreground_activity());
     match req.method.as_str() {
-        "engine_forkchoiceUpdatedV1" => ForkChoiceUpdatedV1::call_direct(req, context).await,
-        "engine_forkchoiceUpdatedV2" => ForkChoiceUpdatedV2::call_direct(req, context).await,
-        "engine_forkchoiceUpdatedV3" => ForkChoiceUpdatedV3::call_direct(req, context).await,
-        "engine_forkchoiceUpdatedV4" => ForkChoiceUpdatedV4::call_direct(req, context).await,
+        "engine_forkchoiceUpdatedV1" => ForkChoiceUpdatedV1::call_direct(req, &context).await,
+        "engine_forkchoiceUpdatedV2" => ForkChoiceUpdatedV2::call_direct(req, &context).await,
+        "engine_forkchoiceUpdatedV3" => ForkChoiceUpdatedV3::call_direct(req, &context).await,
+        "engine_forkchoiceUpdatedV4" => ForkChoiceUpdatedV4::call_direct(req, &context).await,
+        "engine_getBlobsV4" => BlobsV4Request::call_raw(req, &context).await,
         _ => map_authrpc_requests_with_ingress(req, context, ingress_at)
             .await
             .map(RpcOutput::Value),
@@ -4668,7 +4964,7 @@ mod tests {
     use crate::test_utils::default_context_with_storage;
     use ethrex_common::types::Block;
     use ethrex_common::{
-        H160, H256,
+        H160, H256, U256,
         types::{BlockHeader, ChainConfig, Genesis},
     };
     use ethrex_crypto::keccak::keccak_hash;
@@ -4919,6 +5215,42 @@ mod tests {
 
         let at_cap: RpcRequestWrapper = serde_json::from_str(&proof_batch(&[half, half])).unwrap();
         assert!(validate_batch(&at_cap).is_none());
+    }
+
+    /// A call over the per-call cap is left to its own parser, so it does not count
+    /// towards the batch total; the calls within the cap are still held to it together.
+    #[test]
+    fn batch_key_total_leaves_out_get_proofs_over_the_cap_on_their_own() {
+        use crate::eth::account::MAX_PROOF_STORAGE_KEYS;
+        let half = MAX_PROOF_STORAGE_KEYS / 2;
+        let alone: RpcRequestWrapper =
+            serde_json::from_str(&proof_batch(&[MAX_PROOF_STORAGE_KEYS + 1])).unwrap();
+        assert!(validate_batch(&alone).is_none());
+
+        let within: RpcRequestWrapper =
+            serde_json::from_str(&proof_batch(&[MAX_PROOF_STORAGE_KEYS + 1, half, half])).unwrap();
+        assert!(validate_batch(&within).is_none());
+
+        let over: RpcRequestWrapper =
+            serde_json::from_str(&proof_batch(&[MAX_PROOF_STORAGE_KEYS + 1, half + 1, half]))
+                .unwrap();
+        let error = validate_batch(&over).expect("over the cap in total");
+        assert_eq!(error["error"]["code"], -32005, "{error}");
+    }
+
+    /// A one-call batch over the per-call cap gets the same -32602 as the call on its
+    /// own, answered under the call's id.
+    #[tokio::test]
+    async fn http_batch_of_one_get_proof_over_the_key_cap_gets_invalid_params() {
+        use crate::eth::account::MAX_PROOF_STORAGE_KEYS;
+        let storage = Store::new("temp.db", EngineType::InMemory).expect("in-memory store");
+        let context = default_context_with_storage(storage).await;
+        let body = proof_batch(&[MAX_PROOF_STORAGE_KEYS + 1]);
+        let response = crate::test_utils::call_http(&context, body).await;
+        let responses = response.as_array().expect("a batch gets an array");
+        assert_eq!(responses.len(), 1, "{response}");
+        assert_eq!(responses[0]["id"], 0, "{response}");
+        assert_eq!(responses[0]["error"]["code"], -32602, "{response}");
     }
 
     #[tokio::test]
@@ -5228,8 +5560,8 @@ mod tests {
             sign(Transaction::EIP1559Transaction(EIP1559Transaction {
                 chain_id: 1,
                 nonce: 0,
-                max_priority_fee_per_gas: 1,
-                max_fee_per_gas: 2,
+                max_priority_fee_per_gas: U256::from(1u64),
+                max_fee_per_gas: U256::from(2u64),
                 gas_limit: 21_000,
                 value: U256::from(3),
                 ..Default::default()
@@ -5237,8 +5569,8 @@ mod tests {
             sign(Transaction::EIP4844Transaction(EIP4844Transaction {
                 chain_id: 1,
                 nonce: 1,
-                max_priority_fee_per_gas: 1,
-                max_fee_per_gas: 2,
+                max_priority_fee_per_gas: U256::from(1u64),
+                max_fee_per_gas: U256::from(2u64),
                 gas: 21_000,
                 max_fee_per_blob_gas: U256::from(4),
                 blob_versioned_hashes: vec![H256::repeat_byte(1)],
@@ -5581,10 +5913,8 @@ mod tests {
             .unwrap();
         let context = default_context_with_storage(storage).await;
         let (local_p2p_node, enr_url) = {
-            let guard = context.node_data.shared_local_node.read().unwrap();
-            let node = guard.node.clone();
-            let enr_url = guard.record.enr_url().unwrap();
-            (node, enr_url)
+            let local = context.node_data.shared_local_node.load();
+            (local.node.clone(), local.record.enr_url().unwrap())
         };
         let result = map_http_requests(&request, context.clone()).await;
         let rpc_response = rpc_response(request.id, result).unwrap();
@@ -5710,7 +6040,7 @@ mod tests {
             shanghai_time: Some(0),
             cancun_time: Some(0),
             prague_time: Some(1718232101),
-            terminal_total_difficulty: Some(0),
+            terminal_total_difficulty: Some(U256::zero()),
             terminal_total_difficulty_passed: true,
             deposit_contract_address: H160::from_str("0x00000000219ab540356cbb839cbe05303d7705fa")
                 .unwrap(),
@@ -5725,7 +6055,7 @@ mod tests {
     async fn admin_nodeinfo_large_terminal_total_difficulty() {
         // Mainnet's terminal_total_difficulty: 58_750_000_000_000_000_000_000
         // This exceeds u64::MAX (~1.8e19) and triggers the bug with serde_json::to_value().
-        let mainnet_ttd: u128 = 58_750_000_000_000_000_000_000;
+        let mainnet_ttd = U256::from(58_750_000_000_000_000_000_000u128);
 
         let body = r#"{"jsonrpc":"2.0", "method":"admin_nodeInfo", "params":[], "id":1}"#;
         let request: RpcRequest = serde_json::from_str(body).unwrap();
@@ -5914,6 +6244,542 @@ mod tests {
         assert_eq!(rpc_response.to_string(), expected_response.to_string())
     }
 
+    mod eth_config_tests {
+        use super::*;
+        use ethrex_blockchain::{BlockchainOptions, BlockchainType, L2Config};
+        use ethrex_common::types::{Block, BlockBody, ForkBlobSchedule, ForkId};
+
+        async fn eth_config(storage: Store) -> Value {
+            let context = default_context_with_storage(storage).await;
+            eth_config_on(context.clone()).await
+        }
+
+        async fn eth_config_on(context: RpcApiContext) -> Value {
+            let request: RpcRequest = serde_json::from_str(
+                r#"{"jsonrpc":"2.0","method":"eth_config","params":[],"id":1}"#,
+            )
+            .unwrap();
+            map_http_requests(&request, context).await.unwrap()
+        }
+
+        fn l1_genesis() -> Genesis {
+            serde_json::from_str(include_str!("../../../fixtures/genesis/l1.json")).unwrap()
+        }
+
+        /// `l1.json`'s chain (every block-number fork at genesis) with no timestamp fork
+        /// scheduled; each test schedules its own.
+        fn merged_chain_config() -> ChainConfig {
+            ChainConfig {
+                shanghai_time: None,
+                cancun_time: None,
+                prague_time: None,
+                osaka_time: None,
+                ..l1_genesis().config
+            }
+        }
+
+        /// A store on `config` with its genesis at `genesis_timestamp` and, when
+        /// `head_timestamp` is set, one canonical block on top at that time.
+        async fn store_with(
+            config: ChainConfig,
+            genesis_timestamp: u64,
+            head_timestamp: Option<u64>,
+        ) -> Store {
+            let genesis = Genesis {
+                config,
+                timestamp: genesis_timestamp,
+                ..l1_genesis()
+            };
+            let mut storage = Store::new("eth-config-test", EngineType::InMemory).unwrap();
+            storage.add_initial_state(genesis).await.unwrap();
+            if let Some(timestamp) = head_timestamp {
+                set_head(&storage, 1, timestamp).await;
+            }
+            storage
+        }
+
+        /// Makes canonical a block `number` at `timestamp`, on the state of the head it
+        /// replaces.
+        async fn set_head(storage: &Store, number: u64, timestamp: u64) {
+            let parent = storage.get_latest_block_header();
+            let header = BlockHeader {
+                number,
+                parent_hash: parent.hash(),
+                state_root: parent.state_root,
+                timestamp,
+                ..Default::default()
+            };
+            let block = Block::new(header, BlockBody::default());
+            let hash = block.hash();
+            storage.add_block(block).await.unwrap();
+            storage
+                .forkchoice_update(vec![(number, hash)], number, hash, None, None)
+                .await
+                .unwrap();
+        }
+
+        fn has_key(object: &Value, key: &str) -> bool {
+            object.as_object().unwrap().contains_key(key)
+        }
+
+        /// At Sepolia's genesis block the head is on Paris, behind the block-number
+        /// merge netsplit fork: `forkId` still folds that fork in, no configuration
+        /// before Cancun has a `systemContracts` member, and the deposit contract is
+        /// Sepolia's own.
+        #[tokio::test]
+        async fn sepolia_at_genesis() {
+            let storage = Store::new_from_genesis(
+                Path::new("temp.db"),
+                EngineType::InMemory,
+                "../../../cmd/ethrex/networks/sepolia/genesis.json",
+            )
+            .await
+            .unwrap();
+            let config = eth_config(storage).await;
+
+            let current = &config["current"];
+            assert_eq!(current["activationTime"], 0);
+            assert_eq!(current["forkId"], "0xb96cbd13");
+            assert!(!has_key(current, "systemContracts"), "{current}");
+
+            let next = &config["next"];
+            assert_eq!(next["activationTime"], 1677557088);
+            assert_eq!(next["forkId"], "0xf7f9bc08");
+            assert!(!has_key(next, "systemContracts"), "{next}");
+
+            let last = &config["last"];
+            assert_eq!(last["activationTime"], 1791294816);
+            assert_eq!(
+                last["systemContracts"]["DEPOSIT_CONTRACT_ADDRESS"],
+                "0x7f02c3e3c98b133055b8b348b2ac625669ed295d"
+            );
+            assert_eq!(
+                last["systemContracts"]["BEACON_ROOTS_ADDRESS"],
+                "0x000f3df6d732807ef1319fb7b8bb8522d0beac02"
+            );
+        }
+
+        /// `forkId` is the fork hash of the configuration in force, not of the head: at both
+        /// sides of Sepolia's merge netsplit block, its last fork by block number, it folds
+        /// that fork in. A head behind the block announces a fork id without it to its peers,
+        /// and from the block on the two agree.
+        #[tokio::test]
+        async fn sepolia_fork_id_at_the_merge_netsplit_block() {
+            let netsplit = 1_735_371;
+            let before_shanghai = 1_661_130_096;
+            for (head, announced) in [(netsplit - 1, "0xfe3366e7"), (netsplit, "0xb96cbd13")] {
+                let storage = Store::new_from_genesis(
+                    Path::new("temp.db"),
+                    EngineType::InMemory,
+                    "../../../cmd/ethrex/networks/sepolia/genesis.json",
+                )
+                .await
+                .unwrap();
+                set_head(&storage, head, before_shanghai).await;
+                let genesis = storage.get_block_header(0).unwrap().unwrap();
+                let status =
+                    ForkId::new(storage.get_chain_config(), genesis, before_shanghai, head);
+                assert_eq!(serde_json::to_value(status.fork_hash).unwrap(), announced);
+
+                let current = &eth_config(storage).await["current"];
+                assert_eq!(current["activationTime"], 0, "at block {head}");
+                assert_eq!(current["forkId"], "0xb96cbd13", "at block {head}");
+            }
+        }
+
+        /// `systemContracts` appears with Cancun, holding only the beacon roots contract, and is
+        /// absent, neither `null` nor empty, on Paris and Shanghai.
+        #[tokio::test]
+        async fn system_contracts_are_omitted_before_cancun() {
+            let config = ChainConfig {
+                shanghai_time: Some(1000),
+                cancun_time: Some(2000),
+                ..merged_chain_config()
+            };
+            let on_paris = eth_config(store_with(config, 0, None).await).await;
+            let on_shanghai = eth_config(store_with(config, 0, Some(1500)).await).await;
+            let on_cancun = eth_config(store_with(config, 0, Some(2000)).await).await;
+            for before_cancun in [
+                &on_paris["current"],
+                &on_paris["next"],
+                &on_shanghai["current"],
+            ] {
+                assert!(
+                    !has_key(before_cancun, "systemContracts"),
+                    "{before_cancun}"
+                );
+            }
+            for cancun in [
+                &on_paris["last"],
+                &on_shanghai["next"],
+                &on_cancun["current"],
+            ] {
+                assert_eq!(cancun["activationTime"], 2000);
+                assert_eq!(
+                    cancun["systemContracts"],
+                    serde_json::json!({
+                        "BEACON_ROOTS_ADDRESS": "0x000f3df6d732807ef1319fb7b8bb8522d0beac02"
+                    })
+                );
+            }
+        }
+
+        /// A fork activated before the genesis timestamp reports activation time 0, and a
+        /// block-number fork the head has not reached yet is still in `forkId`.
+        #[tokio::test]
+        async fn genesis_activated_fork_reports_time_zero() {
+            let config = ChainConfig {
+                london_block: Some(5),
+                shanghai_time: Some(500),
+                cancun_time: Some(800),
+                prague_time: Some(2000),
+                deposit_contract_address: H160::repeat_byte(0x42),
+                ..merged_chain_config()
+            };
+            let storage = store_with(config, 1000, None).await;
+            let genesis = storage.get_block_header(0).unwrap().unwrap();
+            let result = eth_config(storage).await;
+
+            let current = &result["current"];
+            assert_eq!(current["activationTime"], 0);
+            let past_london = ForkId::new(config, genesis.clone(), 1000, 5).fork_hash;
+            let before_london = ForkId::new(config, genesis, 1000, 0).fork_hash;
+            assert_ne!(past_london, before_london);
+            assert_eq!(
+                current["forkId"],
+                serde_json::to_value(past_london).unwrap()
+            );
+            assert!(has_key(&current["systemContracts"], "BEACON_ROOTS_ADDRESS"));
+            assert!(!has_key(
+                &current["systemContracts"],
+                "DEPOSIT_CONTRACT_ADDRESS"
+            ));
+
+            let next = &result["next"];
+            assert_eq!(next["activationTime"], 2000);
+            assert_eq!(
+                next["systemContracts"]["DEPOSIT_CONTRACT_ADDRESS"],
+                "0x4242424242424242424242424242424242424242"
+            );
+        }
+
+        /// Forks scheduled at the same timestamp activate together: the configuration
+        /// from then on is the later fork's.
+        #[tokio::test]
+        async fn forks_at_the_same_timestamp_report_the_later_one() {
+            let config = ChainConfig {
+                shanghai_time: Some(0),
+                cancun_time: Some(0),
+                prague_time: Some(2000),
+                osaka_time: Some(2000),
+                ..merged_chain_config()
+            };
+            let osaka_blob_schedule = config.blob_schedule.osaka;
+            let result = eth_config(store_with(config, 1000, None).await).await;
+
+            let next = &result["next"];
+            assert_eq!(next["activationTime"], 2000);
+            assert!(has_key(&next["precompiles"], "P256VERIFY"));
+            assert_eq!(
+                next["blobSchedule"],
+                serde_json::to_value(osaka_blob_schedule).unwrap()
+            );
+            assert_eq!(result["last"], *next);
+        }
+
+        /// BPO3 scheduled after Amsterdam changes only the blob parameters: it keeps
+        /// Amsterdam's precompiles and system contracts, is `next` and `last` while
+        /// pending, and is `current`, with nothing after it, once active.
+        #[tokio::test]
+        async fn bpo_fork_after_amsterdam_keeps_amsterdam_contracts() {
+            let bpo3_blob_schedule = ForkBlobSchedule {
+                target: 20,
+                max: 30,
+                base_fee_update_fraction: 12_345_678,
+            };
+            let mut config = ChainConfig {
+                shanghai_time: Some(0),
+                cancun_time: Some(0),
+                prague_time: Some(0),
+                osaka_time: Some(0),
+                amsterdam_time: Some(1000),
+                bpo3_time: Some(2000),
+                ..merged_chain_config()
+            };
+            config.blob_schedule.bpo3 = Some(bpo3_blob_schedule);
+            let bpo3_blob_schedule = serde_json::to_value(bpo3_blob_schedule).unwrap();
+
+            let result = eth_config(store_with(config, 100, Some(1500)).await).await;
+            let current = &result["current"];
+            assert_eq!(current["activationTime"], 1000);
+            assert!(has_key(
+                &current["systemContracts"],
+                "BUILDER_DEPOSIT_CONTRACT_ADDRESS"
+            ));
+            let next = &result["next"];
+            assert_eq!(next["activationTime"], 2000);
+            assert_eq!(next["blobSchedule"], bpo3_blob_schedule);
+            assert_eq!(next["precompiles"], current["precompiles"]);
+            assert_eq!(next["systemContracts"], current["systemContracts"]);
+            assert_eq!(result["last"], *next);
+
+            let result = eth_config(store_with(config, 100, Some(2500)).await).await;
+            let current = &result["current"];
+            assert_eq!(current["activationTime"], 2000);
+            assert_eq!(current["blobSchedule"], bpo3_blob_schedule);
+            assert!(has_key(
+                &current["systemContracts"],
+                "BUILDER_DEPOSIT_CONTRACT_ADDRESS"
+            ));
+            assert_eq!(result["next"], Value::Null);
+            assert_eq!(result["last"], Value::Null);
+        }
+
+        /// Whether a call runs P256VERIFY at the head of `storage`: with a valid signature the
+        /// precompile returns 1, and an account without code returns nothing.
+        async fn runs_p256verify(storage: Store) -> bool {
+            let request: RpcRequest = serde_json::from_value(serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "eth_call",
+                "params": [{
+                    "to": "0x0000000000000000000000000000000000000100",
+                    "gas": "0xf4240",
+                    "input": concat!(
+                        "0x4cee90eb86eaa050036147a12d49004b6b9c72bd725d39d4785011fe190f0b4d",
+                        "a73bd4903f0ce3b639bbbf6e8e80d16931ff4bcf5993d58468e8fb19086e8cac",
+                        "36dbcd03009df8c59286b162af3bd7fcc0450c9aa81be5d10d312af6c66b1d60",
+                        "4aebd3099c618202fcfe16ae7770b0c49ab5eadf74b754204a3bb6060e44eff3",
+                        "7618b065f9832de4ca6ca971a7a1adc826d0f7c00181a5fb2ddf79ae00b4e10e",
+                    ),
+                }, "latest"],
+            }))
+            .unwrap();
+            let context = default_context_with_storage(storage).await;
+            let output = map_http_requests(&request, context.clone()).await.unwrap();
+            match output.as_str().unwrap() {
+                "0x" => false,
+                "0x0000000000000000000000000000000000000000000000000000000000000001" => true,
+                other => panic!("unexpected output {other}"),
+            }
+        }
+
+        /// BPO3 on a chain that never schedules Osaka changes only the blob parameters:
+        /// pending or active, `eth_config` does not list Osaka's P256VERIFY, and a call to
+        /// its address at that head runs no precompile. With Osaka, both have it.
+        #[tokio::test]
+        async fn bpo_fork_without_osaka_keeps_the_precompiles_before_it() {
+            let bpo3_blob_schedule = ForkBlobSchedule {
+                target: 20,
+                max: 30,
+                base_fee_update_fraction: 12_345_678,
+            };
+            let mut config = ChainConfig {
+                shanghai_time: Some(0),
+                cancun_time: Some(0),
+                prague_time: Some(0),
+                bpo3_time: Some(2000),
+                ..merged_chain_config()
+            };
+            config.blob_schedule.bpo3 = Some(bpo3_blob_schedule);
+            let bpo3_blob_schedule = serde_json::to_value(bpo3_blob_schedule).unwrap();
+
+            let result = eth_config(store_with(config, 100, None).await).await;
+            let next = &result["next"];
+            assert_eq!(next["activationTime"], 2000);
+            assert_eq!(next["blobSchedule"], bpo3_blob_schedule);
+            assert!(!has_key(&next["precompiles"], "P256VERIFY"));
+            assert_eq!(next["precompiles"], result["current"]["precompiles"]);
+            assert_eq!(
+                next["systemContracts"],
+                result["current"]["systemContracts"]
+            );
+
+            for osaka_time in [None, Some(0)] {
+                let config = ChainConfig {
+                    osaka_time,
+                    ..config
+                };
+                let storage = store_with(config, 100, Some(2500)).await;
+                let result = eth_config(storage.clone()).await;
+                let current = &result["current"];
+                assert_eq!(current["activationTime"], 2000);
+                assert_eq!(current["blobSchedule"], bpo3_blob_schedule);
+                let listed = has_key(&current["precompiles"], "P256VERIFY");
+                assert_eq!(listed, osaka_time.is_some());
+                assert_eq!(runs_p256verify(storage).await, listed);
+            }
+        }
+
+        /// `verkleTime` changes no rule here, but peers fold it into the fork id, so
+        /// `eth_config` reports it too: a configuration of its own from that time on, with the
+        /// fork id the node announces and everything else as before it.
+        #[tokio::test]
+        async fn verkle_time_is_reported_as_the_fork_id_has_it() {
+            let config = ChainConfig {
+                shanghai_time: Some(0),
+                cancun_time: Some(0),
+                prague_time: Some(0),
+                osaka_time: Some(0),
+                verkle_time: Some(1000),
+                ..merged_chain_config()
+            };
+            let without_fork = |configuration: &Value| {
+                let mut configuration = configuration.clone();
+                let object = configuration.as_object_mut().unwrap();
+                object.remove("activationTime").unwrap();
+                object.remove("forkId").unwrap();
+                configuration
+            };
+            let storage = store_with(config, 100, None).await;
+            let genesis = storage.get_block_header(0).unwrap().unwrap();
+            let announced = |time| {
+                let fork_id = ForkId::new(config, genesis.clone(), time, 1);
+                serde_json::to_value(fork_id.fork_hash).unwrap()
+            };
+            assert_ne!(announced(999), announced(1000));
+
+            let result = eth_config(storage).await;
+            let (current, next) = (&result["current"], &result["next"]);
+            assert_eq!(current["activationTime"], 0);
+            assert_eq!(current["forkId"], announced(999));
+            assert_eq!(next["activationTime"], 1000);
+            assert_eq!(next["forkId"], announced(1000));
+            assert_eq!(without_fork(next), without_fork(current));
+            assert_eq!(result["last"], *next);
+
+            let result = eth_config(store_with(config, 100, Some(1500)).await).await;
+            assert_eq!(result["current"], *next);
+            assert_eq!(result["next"], Value::Null);
+            assert_eq!(result["last"], Value::Null);
+        }
+
+        /// `eth_config` takes no parameters (EIP-7910): `[]` and no `params` at all are the
+        /// same call, and any parameter is an error rather than ignored.
+        #[tokio::test]
+        async fn parameters_are_rejected() {
+            let context =
+                default_context_with_storage(store_with(merged_chain_config(), 0, None).await)
+                    .await;
+            let call = async |params: &str| {
+                let request: RpcRequest = serde_json::from_str(&format!(
+                    r#"{{"jsonrpc":"2.0","method":"eth_config"{params},"id":1}}"#
+                ))
+                .unwrap();
+                map_http_requests(&request, context.clone()).await
+            };
+            for params in ["", r#","params":[]"#] {
+                assert!(call(params).await.is_ok(), "{params}");
+            }
+            for params in [
+                r#","params":["latest"]"#,
+                r#","params":[null]"#,
+                r#","params":[{},1]"#,
+            ] {
+                let result = call(params).await;
+                assert!(
+                    matches!(result, Err(RpcErr::BadParams(_))),
+                    "{params}: {result:?}"
+                );
+            }
+        }
+
+        /// LStar scheduled after an Amsterdam genesis is a fork of its own in the fork
+        /// hash. The expected values are CRC32 (IEEE) checksums computed outside ethrex:
+        /// of the genesis hash, then of the genesis hash followed by LStar's timestamp as
+        /// 8 big-endian bytes.
+        #[tokio::test]
+        async fn lstar_after_amsterdam_changes_the_fork_id() {
+            let config = ChainConfig {
+                amsterdam_time: Some(0),
+                lstar_time: Some(1000),
+                ..l1_genesis().config
+            };
+            let storage = store_with(config, 100, None).await;
+            let genesis_hash = storage.get_block_header(0).unwrap().unwrap().hash();
+            assert_eq!(
+                genesis_hash,
+                H256::from_str(
+                    "0x35fab63d191641d805fb0c586214153693d466a6435f47deb12122d380c4eff6"
+                )
+                .unwrap()
+            );
+            let result = eth_config(storage).await;
+            assert_eq!(result["current"]["forkId"], "0xcf7dd8e9");
+            let next = &result["next"];
+            assert_eq!(next["activationTime"], 1000);
+            assert_eq!(next["forkId"], "0x3894f49d");
+        }
+
+        /// Precompiles are listed as the VM dispatches them on the chain served: on L1,
+        /// P256VERIFY from Osaka and EXECUTE from LStar; on an L2, P256VERIFY from genesis
+        /// and never EXECUTE.
+        #[tokio::test]
+        async fn precompiles_follow_the_chain_type() {
+            let config = ChainConfig {
+                shanghai_time: Some(0),
+                cancun_time: Some(0),
+                prague_time: Some(0),
+                lstar_time: Some(1000),
+                ..merged_chain_config()
+            };
+            let execute = "0x0000000000000000000000000000000000000101";
+            let p256verify = "0x0000000000000000000000000000000000000100";
+
+            let storage = store_with(config, 100, None).await;
+            let result = eth_config(storage.clone()).await;
+            let (current, next) = (&result["current"], &result["next"]);
+            assert!(!has_key(&current["precompiles"], "P256VERIFY"));
+            assert!(!has_key(&current["precompiles"], "EXECUTE"));
+            assert_eq!(next["precompiles"]["P256VERIFY"], p256verify);
+            assert_eq!(next["precompiles"]["EXECUTE"], execute);
+
+            let mut context = default_context_with_storage(storage.clone()).await;
+            context.blockchain = Arc::new(Blockchain::new(
+                storage,
+                BlockchainOptions {
+                    r#type: BlockchainType::L2(L2Config::default()),
+                    ..Default::default()
+                },
+            ));
+            let result = eth_config_on(context.clone()).await;
+            let (current, next) = (&result["current"], &result["next"]);
+            assert_eq!(current["precompiles"]["P256VERIFY"], p256verify);
+            assert_eq!(next["precompiles"]["P256VERIFY"], p256verify);
+            assert!(!has_key(&next["precompiles"], "EXECUTE"));
+        }
+
+        /// Only headers are read: a store holding the genesis header without its body
+        /// still answers.
+        #[tokio::test]
+        async fn genesis_without_its_body_still_answers() {
+            let config = ChainConfig {
+                shanghai_time: Some(0),
+                cancun_time: Some(0),
+                prague_time: Some(2000),
+                ..merged_chain_config()
+            };
+            let genesis = store_with(config, 1000, None)
+                .await
+                .get_block_header(0)
+                .unwrap()
+                .unwrap();
+            let genesis_hash = genesis.hash();
+            let mut storage = Store::new("eth-config-header-only", EngineType::InMemory).unwrap();
+            storage.set_chain_config(&config).await.unwrap();
+            storage.add_block_headers(vec![genesis]).await.unwrap();
+            storage
+                .forkchoice_update(vec![], 0, genesis_hash, None, None)
+                .await
+                .unwrap();
+            assert!(storage.get_block_body(0).await.unwrap().is_none());
+
+            let result = eth_config(storage).await;
+            assert_eq!(result["current"]["activationTime"], 0);
+            assert_eq!(result["next"]["activationTime"], 2000);
+        }
+    }
+
     fn web3_sha3_request(params: &str) -> RpcRequest {
         serde_json::from_str(&format!(
             r#"{{"jsonrpc":"2.0","method":"web3_sha3","params":{params},"id":1}}"#
@@ -6029,7 +6895,7 @@ mod tests {
         ];
         for (method, params) in requests {
             let request = request(method, &params, 1);
-            let direct = dispatch_public_request(&request, context.clone()).await;
+            let direct = dispatch_public_request(&request, &context).await;
             let value = map_http_requests(&request, context.clone()).await;
             match (direct, value) {
                 (Ok(RpcOutput::Raw(raw)), Ok(value)) => assert_eq!(
@@ -6245,7 +7111,7 @@ mod tests {
         let mut answered = 0;
         for (method, params) in requests {
             let request = request(method, &params, 1);
-            let direct = dispatch_public_request(&request, context.clone()).await;
+            let direct = dispatch_public_request(&request, &context).await;
             let value = map_http_requests(&request, context.clone()).await;
             match (direct, value) {
                 (Ok(RpcOutput::Raw(raw)), Ok(value)) => {
@@ -6280,14 +7146,13 @@ mod tests {
         let context = default_context_with_storage(storage).await.into_detached();
         let body =
             r#"{"jsonrpc":"2.0","id":3,"method":"eth_getBlockByNumber","params":["latest",true]}"#;
-        let expected =
-            serve_public_request(&serde_json::from_str(body).unwrap(), context.clone()).await;
+        let expected = serve_public_request(&serde_json::from_str(body).unwrap(), &context).await;
         assert!(matches!(expected, ResponseBytes::Spliced { .. }));
         let expected = expected.into_vec();
         let router = Router::new()
             .route("/", post(handle_http_request))
             .layer(CorsLayer::permissive())
-            .with_state(context);
+            .with_state(Arc::new(context));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let stop = CancellationToken::new();
@@ -6330,6 +7195,122 @@ mod tests {
         server.await.unwrap().unwrap();
     }
 
+    /// A batch of account reads sharing blocks SHALL answer with the JSON array of the
+    /// responses its requests get one by one, byte for byte, in their order and with their
+    /// ids: repeated ids, accounts and blocks, both methods for one account, blocks named by
+    /// tag, number and hash or left out, `pending`, an unknown block, bad params and other
+    /// methods in between. So SHALL such a batch holding an order-sensitive request, which
+    /// shares no read.
+    #[tokio::test]
+    async fn batches_sharing_account_reads_answer_as_their_requests_one_by_one() {
+        let storage = crate::test_utils::setup_store().await;
+        crate::test_utils::add_legacy_tx_blocks(&storage, 2, 2).await;
+        let genesis_hash = format!(
+            "{:#x}",
+            storage.get_block_header(0).unwrap().unwrap().hash()
+        );
+        let context = default_context_with_storage(storage).await;
+        let funded = r#""0x0000000000000000000000000000000000000000""#;
+        let with_nonce = r#""0x00000961ef480eb55e80d19ad83579a64c007002""#;
+        let read = |id: &str, method: &str, params: String| {
+            format!(r#"{{"jsonrpc":"2.0","id":{id},"method":"{method}","params":{params}}}"#)
+        };
+        let reads = vec![
+            read("1", "eth_getBalance", format!(r#"[{funded},"earliest"]"#)),
+            read(
+                "2",
+                "eth_getTransactionCount",
+                format!(r#"[{with_nonce},"earliest"]"#),
+            ),
+            read("3", "eth_chainId", "[]".to_string()),
+            read("4", "eth_getBalance", format!(r#"[{funded},"earliest"]"#)),
+            read(
+                "4",
+                "eth_getTransactionCount",
+                format!(r#"[{funded},"earliest"]"#),
+            ),
+            read(
+                r#""five""#,
+                "eth_getBalance",
+                format!(r#"[{with_nonce},"0x0"]"#),
+            ),
+            read("6", "eth_getBalance", format!(r#"[{funded},"0x0"]"#)),
+            read(
+                "7",
+                "eth_getBalance",
+                format!(r#"[{funded},"{genesis_hash}"]"#),
+            ),
+            read(
+                "8",
+                "eth_getTransactionCount",
+                format!(r#"[{with_nonce},{{"blockHash":"{genesis_hash}"}}]"#),
+            ),
+            read("9", "eth_getBalance", format!("[{funded}]")),
+            read(
+                "10",
+                "eth_getTransactionCount",
+                format!(r#"[{with_nonce},"latest"]"#),
+            ),
+            read(
+                "11",
+                "eth_getTransactionCount",
+                format!(r#"[{with_nonce},"pending"]"#),
+            ),
+            read(
+                "12",
+                "eth_getTransactionCount",
+                format!(r#"[{funded},"pending"]"#),
+            ),
+            read("13", "eth_getBalance", format!(r#"[{funded},"0x99"]"#)),
+            read(
+                "14",
+                "eth_getTransactionCount",
+                format!(r#"[{with_nonce},"0x99"]"#),
+            ),
+            read("15", "eth_getBalance", r#"["0x12","earliest"]"#.to_string()),
+            read("16", "eth_getBalance", "[]".to_string()),
+            read("17", "eth_getCode", format!(r#"[{funded},"earliest"]"#)),
+        ];
+        let mut with_send = reads.clone();
+        with_send.insert(
+            3,
+            read("18", "eth_sendRawTransaction", r#"["0x00"]"#.to_string()),
+        );
+        let answered = || SHARED_ACCOUNT_READ_ANSWERS.with(std::cell::Cell::get);
+        // Every request naming a block another one names, other than `pending`, is answered
+        // from the shared reads, unless the batch holds an order-sensitive request, over
+        // HTTP and over WebSocket and IPC, whose messages are served on tasks of their own.
+        for (requests, shared) in [(reads, 12), (with_send, 0)] {
+            let body = format!("[{}]", requests.join(","));
+            let mut expected = b"[".to_vec();
+            for (index, request) in requests.iter().enumerate() {
+                if index > 0 {
+                    expected.push(b',');
+                }
+                let response =
+                    serve_public_request(&serde_json::from_str(request).unwrap(), &context).await;
+                expected.extend_from_slice(&response.into_vec());
+            }
+            expected.push(b']');
+            let expected = String::from_utf8(expected).unwrap();
+            let answered_before = answered();
+            let served = serve_public_body(&context, serde_json::from_str(&body))
+                .await
+                .into_vec();
+            assert_eq!(String::from_utf8(served).unwrap(), expected);
+            assert_eq!(answered() - answered_before, shared);
+            let answered_before = answered();
+            let served = spawn_public(
+                serde_json::from_str(&body).unwrap(),
+                Arc::new(context.clone()),
+            )
+            .await
+            .into_vec();
+            assert_eq!(String::from_utf8(served).unwrap(), expected);
+            assert_eq!(answered() - answered_before, shared);
+        }
+    }
+
     /// A batch holding large results SHALL reach HTTP/1.1 and cleartext HTTP/2 clients as
     /// the JSON array of the responses its requests get one by one, byte for byte, with its
     /// exact length declared and never chunked, its large results kept as they are.
@@ -6352,8 +7333,7 @@ mod tests {
                 expected.push(b',');
             }
             let response =
-                serve_public_request(&serde_json::from_str(request).unwrap(), context.clone())
-                    .await;
+                serve_public_request(&serde_json::from_str(request).unwrap(), &context).await;
             expected.extend_from_slice(&response.into_vec());
         }
         expected.push(b']');
@@ -6368,7 +7348,7 @@ mod tests {
         let router = Router::new()
             .route("/", post(handle_http_request))
             .layer(CorsLayer::permissive())
-            .with_state(context);
+            .with_state(Arc::new(context));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let stop = CancellationToken::new();
@@ -6730,6 +7710,105 @@ mod tests {
         );
     }
 
+    /// The limits every RPC WebSocket applies SHALL refuse a client message over
+    /// [`WS_MAX_MESSAGE_SIZE`], and SHALL NOT bound the messages the node sends.
+    #[tokio::test]
+    async fn websocket_limits_bound_client_messages_but_not_what_the_node_sends() {
+        use futures::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message as ClientMessage;
+
+        let app = axum::Router::new().route(
+            "/",
+            axum::routing::get(|upgrade: WebSocketUpgrade| async move {
+                limit_websocket_messages(upgrade).on_upgrade(|mut socket| async move {
+                    // Answers each message with one larger than any client may send.
+                    while let Some(Ok(message)) = socket.recv().await {
+                        if let Message::Text(text) = message {
+                            let reply =
+                                format!("{}:{}", text.len(), "a".repeat(WS_MAX_MESSAGE_SIZE + 1));
+                            if socket.send(Message::Text(reply.into())).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                })
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}"))
+            .await
+            .unwrap();
+
+        ws.send(ClientMessage::Text("small".into())).await.unwrap();
+        let reply = tokio::time::timeout(Duration::from_secs(10), ws.next())
+            .await
+            .expect("timed out waiting for the reply")
+            .unwrap()
+            .unwrap();
+        let ClientMessage::Text(reply) = reply else {
+            panic!("expected a text reply, got {reply:?}");
+        };
+        assert!(reply.starts_with("5:"));
+        assert_eq!(reply.len(), 2 + WS_MAX_MESSAGE_SIZE + 1);
+
+        let oversized = "a".repeat(WS_MAX_MESSAGE_SIZE + 1);
+        let _ = ws.send(ClientMessage::Text(oversized.into())).await;
+        let after = tokio::time::timeout(Duration::from_secs(10), ws.next())
+            .await
+            .expect("the node closes the connection");
+        assert!(
+            !matches!(after, Some(Ok(ClientMessage::Text(_)))),
+            "an oversized message was served"
+        );
+    }
+
+    /// Dropping the future of a request served on a task of its own, as closing its
+    /// connection does, SHALL abort that task, dropping its handler.
+    #[tokio::test]
+    async fn dropping_a_routed_request_aborts_its_task() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        struct SetOnDrop(Arc<AtomicBool>);
+        impl Drop for SetOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let dropped = Arc::new(AtomicBool::new(false));
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let started_tx = Arc::new(std::sync::Mutex::new(Some(started_tx)));
+        let route = {
+            let dropped = dropped.clone();
+            move |_request: RpcRequest| {
+                let handler = SetOnDrop(dropped.clone());
+                let started = started_tx.lock().unwrap().take();
+                async move {
+                    let _handler = handler;
+                    if let Some(started) = started {
+                        let _ = started.send(());
+                    }
+                    std::future::pending::<Result<Value, RpcErr>>().await
+                }
+            }
+        };
+        let response = spawn_routed(
+            RpcRequestWrapper::Single(request("eth_chainId", "[]", 1)),
+            route,
+        );
+        started_rx.await.unwrap();
+        drop(response);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !dropped.load(Ordering::SeqCst) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the request's task kept running"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
     /// Notification entries fed to a WebSocket SHALL reach the client once flushed, one
     /// text frame per notification, in order, whether an entry holds one notification or
     /// several, one per line.
@@ -6784,7 +7863,7 @@ mod tests {
         params: &str,
     ) -> Result<bytes::Bytes, String> {
         let request = request(method, params, 1);
-        let direct = dispatch_public_request(&request, context.clone()).await;
+        let direct = dispatch_public_request(&request, context).await;
         let value = map_http_requests(&request, context.clone()).await;
         match (direct, value) {
             (Ok(RpcOutput::Raw(raw)), Ok(value)) => {
@@ -7302,6 +8381,340 @@ mod tests {
         );
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn probe_listener_available_detects_occupied_allows_time_wait_and_never_listens() {
+        // 1. Occupied listening port MUST fail immediately at probe time.
+        let occupied = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let occupied_addr = occupied.local_addr().unwrap();
+        let err = probe_listener_available(RpcRole::AuthRpc, occupied_addr)
+            .expect_err("probe_listener_available must fail on already-listening port");
+        assert_eq!(err.role, RpcRole::AuthRpc);
+        assert_eq!(err.addr, occupied_addr);
+        drop(occupied);
+
+        // 2. Probing a free port succeeds and leaves the port completely closed (immediate
+        //    `ConnectionRefused`, never `TCP_LISTEN`), so deferred `bind_listener` succeeds cleanly.
+        let probe_port = {
+            let tmp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            tmp.local_addr().unwrap()
+        };
+        probe_listener_available(RpcRole::AuthRpc, probe_port)
+            .expect("probe on free port succeeds");
+        let connect_err =
+            std::net::TcpStream::connect_timeout(&probe_port, Duration::from_millis(200))
+                .expect_err("probed port must remain closed until bind_listener runs");
+        assert_eq!(connect_err.kind(), std::io::ErrorKind::ConnectionRefused);
+
+        // 3. Fast rolling restart over a real `TIME_WAIT` socket created by a previous
+        //    `bind_listener` server: probing succeeds AND subsequent `bind_listener` succeeds.
+        let tw_srv = bind_listener(RpcRole::AuthRpc, SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .unwrap();
+        let tw_addr = tw_srv.local_addr().unwrap();
+        let tw_cli = tokio::net::TcpStream::connect(tw_addr).await.unwrap();
+        let (tw_acc, _) = tw_srv.accept().await.unwrap();
+        drop(tw_acc); // Server-side active close creates TIME_WAIT on `tw_addr`.
+        drop(tw_cli);
+        drop(tw_srv);
+
+        probe_listener_available(RpcRole::AuthRpc, tw_addr)
+            .expect("probe must succeed over lingering TIME_WAIT from prior server");
+        let rebound = bind_listener(RpcRole::AuthRpc, tw_addr)
+            .await
+            .expect("bind_listener must rebind cleanly over TIME_WAIT on rolling restart");
+        assert_eq!(rebound.local_addr().unwrap(), tw_addr);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn serve_authrpc_isolated_drains_inflight_and_rejects_new_on_shutdown() {
+        use std::io::{Read, Write};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let inflight_entered = Arc::new(AtomicBool::new(false));
+        let late_hits = Arc::new(AtomicUsize::new(0));
+        let (release_tx, release_rx) = oneshot::channel::<()>();
+        let release_rx = Arc::new(Mutex::new(Some(release_rx)));
+        let entered_clone = Arc::clone(&inflight_entered);
+        let late_clone = Arc::clone(&late_hits);
+
+        let router = Router::new()
+            .route("/ping", axum::routing::get(|| async { "ok" }))
+            .route(
+                "/inflight",
+                axum::routing::post(move || {
+                    let entered = Arc::clone(&entered_clone);
+                    let rx_slot = Arc::clone(&release_rx);
+                    async move {
+                        entered.store(true, Ordering::Release);
+                        let rx = rx_slot.lock().unwrap().take();
+                        if let Some(rx) = rx {
+                            let _ = rx.await;
+                        }
+                        "inflight-ok"
+                    }
+                }),
+            )
+            .route(
+                "/late",
+                axum::routing::post(move || {
+                    let hits = Arc::clone(&late_clone);
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        "late-ok"
+                    }
+                }),
+            );
+
+        let cancel = CancellationToken::new();
+        let classifier_gate = AuthRpcClassifierGate::new();
+        let clean_flag = classifier_gate.drained_cleanly_flag();
+        let server_task = tokio::spawn(serve_authrpc_isolated_with_timeouts(
+            listener,
+            router,
+            cancel.clone(),
+            classifier_gate,
+            Duration::from_secs(2),
+            ClassifierDrainTimeouts::with_drain(Duration::from_secs(1)),
+            Duration::from_secs(1),
+        ));
+
+        // Confirm readiness.
+        let mut ready = false;
+        for _ in 0..50 {
+            if let Ok(resp) =
+                tokio::task::spawn_blocking(move || http_get_ping(addr, Duration::from_millis(100)))
+                    .await
+                    .unwrap()
+                && resp.starts_with("HTTP/1.1 200 OK")
+            {
+                ready = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(ready, "Auth-RPC server did not become ready");
+
+        // Open an established HTTP/2 prior-knowledge connection (matching `server.rs` HTTP/2
+        // support) and start an active in-flight `/inflight` request before triggering shutdown.
+        let h2_client = reqwest::Client::builder()
+            .http2_prior_knowledge()
+            .timeout(Duration::from_secs(3))
+            .build()
+            .unwrap();
+        let inflight_client = h2_client.clone();
+        let inflight_req = tokio::spawn(async move {
+            inflight_client
+                .post(format!("http://{addr}/inflight"))
+                .send()
+                .await
+        });
+
+        // Also hold an established HTTP/1.1 keep-alive connection open to verify a late request
+        // over HTTP/1.1 cannot execute `/late` after shutdown starts.
+        let mut h1_keepalive =
+            std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(200)).unwrap();
+        h1_keepalive
+            .set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+        h1_keepalive
+            .write_all(b"GET /ping HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\n\r\n")
+            .unwrap();
+        // Drain the complete initial HTTP/1.1 response (headers + 2-byte `"ok"` body) so no
+        // trailing bytes can ever be mistaken for the subsequent post-shutdown response.
+        let mut ping_resp = Vec::new();
+        let mut ping_buf = [0u8; 512];
+        while !ping_resp.ends_with(b"\r\n\r\nok") {
+            let n = h1_keepalive.read(&mut ping_buf).unwrap();
+            assert!(
+                n > 0,
+                "unexpected EOF while reading initial keep-alive ping"
+            );
+            ping_resp.extend_from_slice(&ping_buf[..n]);
+        }
+        assert!(
+            ping_resp.starts_with(b"HTTP/1.1 200 OK"),
+            "initial keep-alive ping failed"
+        );
+
+        for _ in 0..100 {
+            if inflight_entered.load(Ordering::Acquire) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            inflight_entered.load(Ordering::Acquire),
+            "in-flight handler never entered before SIGTERM"
+        );
+
+        // Trigger root shutdown while `/inflight` is active. Because `authrpc_shutdown` is a
+        // child token of `cancel`, the isolated middleware observes shutdown synchronously!
+        cancel.cancel();
+
+        // Immediately send a brand-new `/late` request on the ALREADY-ESTABLISHED HTTP/2
+        // connection AND on the already-established HTTP/1.1 keep-alive connection.
+        // Neither may ever enter the `/late` handler (must get 503 or prompt transport closure,
+        // never a timeout/stall).
+        let late_h2 = h2_client
+            .post(format!("http://{addr}/late"))
+            .timeout(Duration::from_millis(500))
+            .send()
+            .await;
+        match late_h2 {
+            Ok(resp) => {
+                assert_eq!(
+                    resp.status(),
+                    reqwest::StatusCode::SERVICE_UNAVAILABLE,
+                    "established HTTP/2 request after root cancel must get 503"
+                );
+            }
+            Err(err) => {
+                assert!(
+                    !err.is_timeout(),
+                    "established HTTP/2 request after root cancel must not stall/time out: {err}"
+                );
+            }
+        }
+        let _ = h1_keepalive
+            .write_all(b"POST /late HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n");
+        let mut late_h1 = Vec::new();
+        let mut late_h1_buf = [0u8; 512];
+        while !late_h1.windows(2).any(|w| w == b"\r\n") {
+            match h1_keepalive.read(&mut late_h1_buf) {
+                Ok(0) => break,
+                Err(err) => {
+                    assert!(
+                        !matches!(
+                            err.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        ),
+                        "established HTTP/1.1 keep-alive request after root cancel must not stall: {err}"
+                    );
+                    break;
+                }
+                Ok(read_n) => late_h1.extend_from_slice(&late_h1_buf[..read_n]),
+            }
+        }
+        if !late_h1.is_empty() {
+            let text = String::from_utf8_lossy(&late_h1);
+            assert!(
+                text.starts_with("HTTP/1.1 503"),
+                "established HTTP/1.1 request after root cancel must get 503 or EOF, got {text:?}"
+            );
+        }
+        assert_eq!(
+            late_hits.load(Ordering::SeqCst),
+            0,
+            "late requests sent after root cancellation must NEVER invoke handler"
+        );
+
+        // Server MUST still be draining while `/inflight` runs, and MUST reject new TCP connects.
+        assert!(
+            !server_task.is_finished(),
+            "Auth-RPC must wait for in-flight engine_newPayload before completing shutdown"
+        );
+        let late_connect = std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(100));
+        assert!(
+            late_connect.is_err(),
+            "listener must stop accepting new TCP connections immediately on SIGTERM"
+        );
+
+        // Complete `/inflight` and verify it finishes cleanly with 200 OK and `clean_flag == true`.
+        let _ = release_tx.send(());
+        let resp = inflight_req
+            .await
+            .unwrap()
+            .expect("in-flight HTTP/2 request must succeed during graceful shutdown");
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        assert_eq!(resp.text().await.unwrap(), "inflight-ok");
+
+        let res = tokio::time::timeout(Duration::from_secs(2), server_task)
+            .await
+            .expect("Auth-RPC server did not exit promptly after in-flight request drained")
+            .expect("server task panicked");
+        assert!(res.is_ok());
+        assert!(
+            clean_flag.load(Ordering::Acquire),
+            "clean Auth-RPC drain must report drained_cleanly == true"
+        );
+        assert_eq!(late_hits.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn serve_authrpc_isolated_tracks_executor_jobs_and_reports_incomplete_drain() {
+        let gate = AuthRpcClassifierGate::new();
+        let exec_token = gate
+            .try_reserve_executor_job()
+            .expect("executor job reservation succeeds while gate is open");
+
+        // Closing the gate MUST wait for the tracked executor job and report `false` if it
+        // outlives the admitted-write drain deadline.
+        let gate_bg = gate.clone();
+        let drain_task = tokio::spawn(async move {
+            gate_bg
+                .close_and_drain(ClassifierDrainTimeouts {
+                    drain: Duration::from_millis(20),
+                    cancel_grace: Duration::from_millis(20),
+                    admitted_writes: Duration::from_millis(250),
+                })
+                .await
+        });
+
+        // Wait deterministically until `close_and_drain` has closed admission (avoiding fixed-sleep
+        // flakiness under loaded CI runners).
+        for _ in 0..200 {
+            if gate.try_reserve_executor_job().is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert!(
+            gate.try_reserve_executor_job().is_none(),
+            "closed gate must reject new executor jobs"
+        );
+        assert!(
+            !drain_task.is_finished(),
+            "close_and_drain must wait for active synchronous block_executor job"
+        );
+
+        // Hold `exec_token` past `admitted_writes` -> must return `false` (incomplete drain).
+        let drained = drain_task.await.unwrap();
+        assert!(
+            !drained,
+            "close_and_drain must report false when block_executor job outlives deadline"
+        );
+        drop(exec_token);
+
+        // Conversely, when an executor job finishes within `admitted_writes`, `close_and_drain`
+        // waits for it and returns `true`.
+        let gate2 = AuthRpcClassifierGate::new();
+        let exec_token2 = gate2.try_reserve_executor_job().unwrap();
+        let gate2_bg = gate2.clone();
+        let drain_task2 = tokio::spawn(async move {
+            gate2_bg
+                .close_and_drain(ClassifierDrainTimeouts {
+                    drain: Duration::from_millis(20),
+                    cancel_grace: Duration::from_millis(20),
+                    admitted_writes: Duration::from_secs(1),
+                })
+                .await
+        });
+        for _ in 0..200 {
+            if gate2.try_reserve_executor_job().is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert!(!drain_task2.is_finished());
+        drop(exec_token2);
+        assert!(
+            drain_task2.await.unwrap(),
+            "close_and_drain must report true once block_executor job finishes before deadline"
+        );
+    }
+
     /// Shared state of [`HeldWriteBackend`].
     #[derive(Default)]
     struct HeldWrite {
@@ -7633,5 +9046,187 @@ mod tests {
         ] {
             assert!(!is_new_payload_method(m), "did not expect {m} to match");
         }
+    }
+
+    /// Chain history requests SHALL open no EthrexDB state snapshot, cold or warm:
+    /// `eth_getLogs` by range and by block hash, `eth_feeHistory` with rewards,
+    /// `eth_getBlockByNumber` at numbers and at every tag but `pending`, and
+    /// `eth_getBlockReceipts`, and the same requests for blocks the store is missing or
+    /// holds without receipts. They read headers, bodies, receipts and the chain's metadata
+    /// alone, all of it kept apart from the state.
+    #[cfg(feature = "ethrexdb")]
+    #[tokio::test]
+    async fn chain_history_requests_open_no_ethrexdb_state_snapshot() {
+        use ethrex_common::types::{BlockBody, Log, Receipt, Transaction, TxType, bloom_from_logs};
+        use ethrex_crypto::NativeCrypto;
+        use ethrex_storage::api::StorageBackend;
+        use ethrex_storage::backend::ethrexdb_hybrid::EthrexDbHybridBackend;
+        use serde_json::json;
+
+        let dir = tempfile::tempdir().unwrap();
+        let backend = Arc::new(EthrexDbHybridBackend::open(dir.path(), 16 * 1024 * 1024).unwrap());
+        let mut storage = Store::from_backend_for_test(backend.clone(), dir.path()).unwrap();
+        let genesis: Genesis =
+            serde_json::from_str(include_str!("../../../fixtures/genesis/l1.json")).unwrap();
+        storage.add_initial_state(genesis).await.unwrap();
+        let genesis_header = storage.get_block_header(0).unwrap().unwrap();
+        let root = genesis_header.state_root;
+        assert_eq!(backend.inline_merkle_v2_head_root(), Some(root));
+
+        // Blocks 1 to 6, each with two signed, logging transactions; block 5's receipts are
+        // not stored.
+        let (mut parent_number, mut parent_hash) = (0, genesis_header.hash());
+        let mut canonical = Vec::new();
+        for number in 1..=6u64 {
+            let transactions: Vec<Transaction> = (1..=2)
+                .map(|nonce| crate::test_utils::legacy_tx_for_test(number * 10 + nonce))
+                .collect();
+            let receipts: Vec<Receipt> = (0..2u64)
+                .map(|index| {
+                    let log = Log {
+                        address: H160::from_low_u64_be(0xA0 + index),
+                        topics: vec![H256::from_low_u64_be(number)],
+                        data: Default::default(),
+                    };
+                    Receipt::new(TxType::Legacy, true, 21_000 * (index + 1), vec![log])
+                })
+                .collect();
+            let logs: Vec<Log> = receipts
+                .iter()
+                .flat_map(|receipt| receipt.logs.clone())
+                .collect();
+            let header = BlockHeader {
+                parent_hash,
+                number,
+                state_root: root,
+                gas_limit: genesis_header.gas_limit,
+                gas_used: 42_000,
+                base_fee_per_gas: Some(1_000_000_000),
+                timestamp: genesis_header.timestamp + 12 * number,
+                logs_bloom: bloom_from_logs(&logs, &NativeCrypto),
+                ..Default::default()
+            };
+            let hash = header.hash();
+            backend
+                .commit_flat_v2_block(parent_number, parent_hash, root, number, hash, None, &[])
+                .unwrap();
+            storage
+                .add_block(Block::new(
+                    header,
+                    BlockBody {
+                        transactions,
+                        ommers: Default::default(),
+                        withdrawals: Default::default(),
+                    },
+                ))
+                .await
+                .unwrap();
+            if number != 5 {
+                storage.add_receipts(hash, receipts).await.unwrap();
+            }
+            canonical.push((number, hash));
+            (parent_number, parent_hash) = (number, hash);
+        }
+        let hashes: Vec<String> = canonical
+            .iter()
+            .map(|(_, hash)| format!("{hash:#x}"))
+            .collect();
+        let hash_of = |number: usize| hashes[number - 1].clone();
+        let (head_number, head_hash) = canonical.pop().unwrap();
+        storage
+            .forkchoice_update(canonical.clone(), head_number, head_hash, Some(3), Some(2))
+            .await
+            .unwrap();
+        let context = default_context_with_storage(storage).await;
+
+        let requests = [
+            (
+                "eth_getLogs",
+                json!([{"fromBlock": "0x1", "toBlock": "0x4"}]),
+            ),
+            (
+                "eth_getLogs",
+                json!([{"fromBlock": "0x2", "toBlock": "0x4", "address": format!("{:#x}", H160::from_low_u64_be(0xA1))}]),
+            ),
+            (
+                "eth_getLogs",
+                json!([{"fromBlock": "earliest", "toBlock": "safe"}]),
+            ),
+            (
+                "eth_getLogs",
+                json!([{"fromBlock": "finalized", "toBlock": "latest"}]),
+            ),
+            ("eth_getLogs", json!([{"blockHash": hash_of(3)}])),
+            ("eth_getLogs", json!([{"blockHash": hash_of(5)}])),
+            (
+                "eth_getLogs",
+                json!([{"blockHash": format!("{:#x}", H256::repeat_byte(7))}]),
+            ),
+            ("eth_feeHistory", json!(["0x3", "0x4", [25, 75]])),
+            ("eth_feeHistory", json!(["0x2", "latest", [50]])),
+            ("eth_feeHistory", json!(["0x4", "safe", []])),
+            ("eth_getBlockByNumber", json!(["0x2", false])),
+            ("eth_getBlockByNumber", json!(["0x4", true])),
+            ("eth_getBlockByNumber", json!(["safe", false])),
+            ("eth_getBlockByNumber", json!(["finalized", true])),
+            ("eth_getBlockByNumber", json!(["latest", false])),
+            ("eth_getBlockByNumber", json!(["earliest", false])),
+            ("eth_getBlockByNumber", json!(["0x99", false])),
+            ("eth_getBlockReceipts", json!(["0x3"])),
+            ("eth_getBlockReceipts", json!([hash_of(4)])),
+            ("eth_getBlockReceipts", json!(["safe"])),
+            ("eth_getBlockReceipts", json!(["0x5"])),
+            ("eth_getBlockReceipts", json!(["0x99"])),
+        ];
+        let opened_before = backend.state_snapshots_opened();
+        for (method, params) in &requests {
+            let request: RpcRequest = serde_json::from_value(
+                json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}),
+            )
+            .unwrap();
+            let cold = serve_public_request(&request, &context).await.into_vec();
+            let warm = serve_public_request(&request, &context).await.into_vec();
+            let cold = String::from_utf8(cold).unwrap();
+            assert_eq!(cold, String::from_utf8(warm).unwrap(), "{method} {params}");
+            assert_eq!(
+                backend.state_snapshots_opened(),
+                opened_before,
+                "{method} {params}: {cold}"
+            );
+        }
+        // The requests above did reach the chain history, and some failed on what it lacks.
+        let served = |method: &str, params: Value| {
+            let request: RpcRequest = serde_json::from_value(
+                json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}),
+            )
+            .unwrap();
+            let context = &context;
+            async move {
+                let served = serve_public_request(&request, context).await.into_vec();
+                serde_json::from_slice::<Value>(&served).unwrap()
+            }
+        };
+        let logs = served("eth_getLogs", requests[0].1.clone()).await;
+        assert_eq!(logs["result"].as_array().map(Vec::len), Some(8), "{logs}");
+        let missing = served("eth_getLogs", requests[3].1.clone()).await;
+        assert!(missing["error"].is_object(), "{missing}");
+        let safe = served("eth_getBlockByNumber", requests[12].1.clone()).await;
+        assert_eq!(safe["result"]["number"], "0x3", "{safe}");
+        let finalized = served("eth_getBlockByNumber", requests[13].1.clone()).await;
+        assert_eq!(finalized["result"]["number"], "0x2", "{finalized}");
+        let receipts = served("eth_getBlockReceipts", requests[17].1.clone()).await;
+        assert_eq!(
+            receipts["result"].as_array().map(Vec::len),
+            Some(2),
+            "{receipts}"
+        );
+        // Reading the state does open snapshots.
+        let balance = served(
+            "eth_getBalance",
+            json!(["0x0000000000000000000000000000000000000000", "latest"]),
+        )
+        .await;
+        assert!(balance["result"].is_string(), "{balance}");
+        assert!(backend.state_snapshots_opened() > opened_before);
     }
 }

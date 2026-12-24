@@ -5,9 +5,10 @@ use crate::backend::rocksdb::RocksDBBackend;
 use crate::{
     STORE_METADATA_FILENAME, STORE_SCHEMA_VERSION,
     api::{
-        BulkAccountIter, BulkSlotIter, FlatStateSlotOpener, InlineMerkleV2Session,
-        SpeculativeBatchResult, SstFilterProbe, StorageBackend, StorageReadView, StorageWriteBatch,
-        V2CommitOutput,
+        BulkAccountIter, BulkSlotIter, CanonicalCheckpointOutcome, CanonicalCheckpointRequest,
+        FlatStateSlotOpener, InlineMerkleV2PreviewBranch, InlineMerkleV2Session,
+        SaveHotPagesOutcome, SpeculativeBatchResult, SstFilterProbe, StorageBackend,
+        StorageReadView, StorageWriteBatch, V2CommitOutput,
         tables::{
             ACCOUNT_CODE_METADATA, ACCOUNT_CODES, ACCOUNT_FLATKEYVALUE, ACCOUNT_TRIE_NODES,
             BAD_BLOCKS, BLOCK_ACCESS_LISTS, BLOCK_NUMBERS, BODIES, CANONICAL_BLOCK_HASHES,
@@ -20,6 +21,10 @@ use crate::{
     backend::in_memory::InMemoryBackend,
     block_data_buffer::BlockDataBuffer,
     canonical_cache::{CANONICAL_HASH_SLOTS, CanonicalChainCache},
+    checkpoint_worker::{
+        CheckpointPauseGuard, CheckpointWorker, CheckpointWorkerOwner, ExtendedBlockGuard,
+        fcu_checkpoint_lag, under_capacity_pressure,
+    },
     error::StoreError,
     journal::{FlatDiff, JournalEntry},
     layering::{
@@ -31,6 +36,7 @@ use crate::{
     rlp::{BlockBodyRLP, BlockHeaderRLP, BlockRLP},
     trie::{BackendTrieDB, classify_trie_key},
     utils::{ChainDataIndex, SnapStateIndex},
+    witness_cache::WitnessCache,
 };
 
 use arc_swap::{ArcSwap, ArcSwapOption};
@@ -2165,7 +2171,9 @@ pub enum V2StartupReconcileOutcome {
 ///   paired with the 4 GiB EthrexDB page cache, 512 MiB bytecode cache, `.lidx`, and `.sflt`.
 /// - `32 GiB < mem < 48 GiB`: `1.5 GiB` slots + `512 MiB` accounts (`2 GiB` total).
 /// - `>= 48 GiB` (64 GiB UTILITY k3s pods, 96 GiB hosts, and 128+ GiB bare-metal hosts):
-///   `3 GiB` slots + `1 GiB` accounts (`4 GiB` total, matching RocksDB).
+///   `6 GiB` slots + `2 GiB` accounts (`8 GiB` total), paired with the 16–24 GiB EthrexDB page
+///   cache (keeping total `ethrex` steady RSS `<= ~32 GiB` on 64 GiB pods with `24+ GiB` headroom
+///   for Prysm + OS page cache while doubling the 15 ns zero-syscall hot-slot working set!).
 pub fn ethrexdb_flat_state_cache_budget_for(memory_limit: Option<usize>) -> FlatStateCacheBudget {
     const MIB: usize = 1024 * 1024;
     match memory_limit {
@@ -2182,8 +2190,8 @@ pub fn ethrexdb_flat_state_cache_budget_for(memory_limit: Option<usize>) -> Flat
             account_bytes: 512 * MIB,
         },
         Some(_) => FlatStateCacheBudget {
-            slot_bytes: 3 * GIB,
-            account_bytes: GIB,
+            slot_bytes: 6 * GIB,
+            account_bytes: 2 * GIB,
         },
         None => FlatStateCacheBudget {
             slot_bytes: 384 * MIB,
@@ -2198,6 +2206,32 @@ pub fn code_cache_size_for(memory_limit: Option<usize>) -> u64 {
     match memory_limit {
         Some(limit) if is_constrained(limit) => CONSTRAINED_CODE_CACHE_SIZE,
         _ => CODE_CACHE_MAX_SIZE,
+    }
+}
+
+/// Host and container memory limits observed by ethrex at runtime.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HostMemoryInfo {
+    /// Physical host RAM from `/proc/meminfo` (`MemTotal`), if readable.
+    pub physical_bytes: Option<usize>,
+    /// Effective cgroup v2 (`memory.max`) or v1 (`memory.limit_in_bytes`) limit, if set.
+    pub cgroup_limit_bytes: Option<usize>,
+    /// Effective memory ceiling (`min(physical_bytes, cgroup_limit_bytes)`).
+    pub effective_limit_bytes: Option<usize>,
+}
+
+/// Detects physical host RAM, cgroup memory limit, and effective memory ceiling.
+pub fn host_memory_info() -> HostMemoryInfo {
+    let physical_bytes = physical_memory_bytes();
+    let cgroup_limit_bytes = cgroup_memory_limit_bytes();
+    let effective_limit_bytes = match (physical_bytes, cgroup_limit_bytes) {
+        (Some(phys), Some(cg)) => Some(phys.min(cg)),
+        (phys, cg) => phys.or(cg),
+    };
+    HostMemoryInfo {
+        physical_bytes,
+        cgroup_limit_bytes,
+        effective_limit_bytes,
     }
 }
 
@@ -2270,11 +2304,66 @@ fn cgroup_limit_up_to_root(mount: &Path, relative: &str, file: &str) -> Option<u
     }
 }
 
+/// Explicit I/O backend selection for EthrexDB (`[storage.ethrexdb].io_backend`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EthrexDbIoBackend {
+    /// Portable synchronous POSIX pread/pwrite I/O.
+    Posix,
+    /// Linux buffered `io_uring` (fail-closed if `io_uring_setup` is unavailable).
+    UringBuffered,
+    /// Linux `O_DIRECT` `io_uring` (fail-closed if `io_uring_setup` / `O_DIRECT` is unavailable).
+    UringDirect,
+}
+
+impl EthrexDbIoBackend {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Posix => "posix",
+            Self::UringBuffered => "uring-buffered",
+            Self::UringDirect => "uring-direct",
+        }
+    }
+}
+
+/// Typed EthrexDB operational tuning defaults (populated from `ethrex.toml` `[storage.ethrexdb]`).
+///
+/// Every field is optional; when `None`, the built-in default applies. Explicit `ETHREXDB_*` /
+/// `ETHREX_IRA_ARENA` environment variables always take precedence over values in this struct.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct EthrexDbConfig {
+    /// EthrexDB page cache size in bytes (`ETHREXDB_CACHE_BYTES`).
+    pub cache_bytes: Option<usize>,
+    /// `io_uring` worker thread count (`ETHREXDB_WORKERS`).
+    pub workers: Option<usize>,
+    /// Explicit I/O backend (`ETHREXDB_IO_BACKEND`).
+    pub io_backend: Option<EthrexDbIoBackend>,
+    /// Request `O_DIRECT` `io_uring` (`ETHREXDB_DIRECT_IO`).
+    pub direct_io: Option<bool>,
+    /// Enable/disable the EthrexDB bytecode slab (`ETHREXDB_CODE_SLAB`).
+    pub code_slab: Option<bool>,
+    /// External bytecode slab file path (`ETHREXDB_CODE_SLAB_PATH`).
+    pub code_slab_path: Option<PathBuf>,
+    /// Enable/disable the 1-hop `.lidx` leaf directory sidecar (`ETHREXDB_LIDX`).
+    pub lidx: Option<bool>,
+    /// Enable/disable background `.sflt` Ribbon filter auto-build (`ETHREXDB_AUTO_SFLT`).
+    pub auto_sflt: Option<bool>,
+    /// Custom `.sflt` storage slot filter sidecar path (`ETHREXDB_SFLT_PATH`).
+    pub sflt_path: Option<PathBuf>,
+    /// Pin the base snapshot in memory (`ETHREXDB_PIN_BASE_SNAPSHOT`).
+    pub pin_base_snapshot: Option<bool>,
+    /// Flat state cache budget in MiB (`ETHREXDB_FLAT_CACHE_MIB`).
+    pub flat_cache_mib: Option<usize>,
+    /// Enable tight streaming flush threshold in LEVM (`ETHREXDB_TIGHT_STREAM`).
+    pub tight_stream: Option<bool>,
+    /// Enable/disable the Ira shared read arena (`ETHREX_IRA_ARENA`).
+    pub ira_arena: Option<bool>,
+}
+
 /// Tunable configuration for [`Store::new_with_config`] and related constructors.
 ///
 /// Use [`StoreConfig::default()`] for production-tuned defaults; callers that
 /// don't need to override anything should keep calling [`Store::new`] directly.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct StoreConfig {
     /// Size in bytes of the RocksDB shared block cache. With
     /// `cache_index_and_filter_blocks` enabled (the ethrex default), this is
@@ -2289,6 +2378,9 @@ pub struct StoreConfig {
     /// blocks — that is the backpressure that throttles `newPayload`.
     /// Clamped to `max(1)` at construction (0 would make a rendezvous channel).
     pub persist_channel_capacity: usize,
+    /// Typed EthrexDB operational defaults loaded from `ethrex.toml` `[storage.ethrexdb]`.
+    /// Environment variables (`ETHREXDB_*`) take precedence when set.
+    pub ethrexdb: EthrexDbConfig,
 }
 
 impl StoreConfig {
@@ -2301,6 +2393,7 @@ impl StoreConfig {
             rocksdb_block_cache_size,
             code_cache_size: None,
             persist_channel_capacity: DEFAULT_PERSIST_CHANNEL_CAPACITY,
+            ethrexdb: EthrexDbConfig::default(),
         }
     }
 }
@@ -3005,11 +3098,16 @@ pub(crate) struct TrieCommits {
     /// `forkchoice_update_commit_owned` (read lock) so no forward FCU can overlap an ambiguous
     /// trie commit failure and publish a new canonical head after trie state turned indeterminate.
     commit_outcome_lock: RwLock<()>,
+    /// The canonical head, told to forget its state root found on disk and the synced answer
+    /// each time a writer ends: any write to the account trie on disk may replace the state
+    /// that root was found in. Held weakly, so the commits never keep the head, or the states
+    /// pinned for it, alive.
+    head: std::sync::Weak<LatestBlockHeader>,
 }
 
 impl Default for TrieCommits {
     fn default() -> Self {
-        Self::new(true)
+        Self::new(true, std::sync::Weak::new())
     }
 }
 
@@ -3031,8 +3129,8 @@ struct TrieCommitMarker {
 }
 
 /// A commit of trie layers (or direct `ACCOUNT_TRIE_NODES` write) in progress; ends when
-/// finished explicitly or dropped. Holds `writer_lock` through the backend write, cache swap,
-/// and marker publication.
+/// finished explicitly or dropped, either way making the head forget its state root found on
+/// disk. Holds `writer_lock` through the backend write, cache swap, and marker publication.
 pub(crate) struct TrieCommitInProgress<'a> {
     commits: &'a TrieCommits,
     _writer_guard: std::sync::MutexGuard<'a, ()>,
@@ -3040,7 +3138,7 @@ pub(crate) struct TrieCommitInProgress<'a> {
 }
 
 impl TrieCommits {
-    fn new(allow_disk_root_cache: bool) -> Self {
+    fn new(allow_disk_root_cache: bool, head: std::sync::Weak<LatestBlockHeader>) -> Self {
         Self {
             writer_lock: Mutex::new(()),
             inner: Mutex::new(TrieCommitMarker::default()),
@@ -3051,6 +3149,16 @@ impl TrieCommits {
             verified_flat_roots: VerifiedFlatRootsSeqlock::new(),
             commit_indeterminate: std::sync::atomic::AtomicBool::new(false),
             commit_outcome_lock: RwLock::new(()),
+            head,
+        }
+    }
+
+    /// Forgets the head's state root found on disk and the synced answer. Called once a
+    /// writer's write is visible and the marker lock is released, so a check that read the
+    /// disk before the write cannot be remembered after it.
+    fn forget_head_state_root(&self) {
+        if let Some(current) = self.head.upgrade() {
+            LatestBlockHeaderCache { current }.forget_state_root_on_disk();
         }
     }
 
@@ -3273,6 +3381,8 @@ impl TrieCommitInProgress<'_> {
             .generation
             .store(marker.generation, Ordering::SeqCst);
         self.commits.writer_done.notify_all();
+        drop(marker);
+        self.commits.forget_head_state_root();
     }
 }
 
@@ -3292,6 +3402,8 @@ impl Drop for TrieCommitInProgress<'_> {
             .generation
             .store(marker.generation, Ordering::SeqCst);
         self.commits.writer_done.notify_all();
+        drop(marker);
+        self.commits.forget_head_state_root();
     }
 }
 
@@ -3531,6 +3643,14 @@ impl Drop for PersistBlockGuard<'_> {
 }
 
 pub use crate::layering::OverlayError;
+
+/// What the store records of the execution of some blocks. See [`Store::execution_records`].
+pub struct ExecutionRecords {
+    /// Each block, and whether it is marked as stashed as `ACCEPTED`, not executed.
+    blocks: Vec<(BlockHash, bool)>,
+    /// The database when the records were read, for the receipts the blocks had then.
+    before: Arc<dyn StorageReadView>,
+}
 
 /// Why [`Store::install_overlay_for_reorg`] could not install a deep-reorg overlay.
 #[derive(Debug, thiserror::Error)]
@@ -3863,6 +3983,7 @@ struct FcuCommitContext {
     flatkeyvalue_control_tx: std::sync::mpsc::SyncSender<FKVGeneratorControlMessage>,
     fkv_table_gen: Arc<AtomicU64>,
     v2_validated_blocks: Arc<RwLock<V2ValidatedBlocks>>,
+    checkpoint_worker: Arc<CheckpointWorker>,
 }
 
 impl FcuCommitContext {
@@ -4355,6 +4476,7 @@ impl FcuCommitContext {
                 txn.put(CHAIN_DATA, &finalized_key, &finalized.to_le_bytes())?;
 
                 if finalized > prev_finalized
+                    && !db.is_inline_merkle_v2()
                     && !journal_pruning_paused.load(std::sync::atomic::Ordering::Acquire)
                 {
                     let read = db.begin_read()?;
@@ -4510,24 +4632,95 @@ impl FcuCommitContext {
     }
 }
 
+/// Lifetime-scoped owner of an optional background post-snap CF flush thread.
+///
+/// Declared BEFORE `Store::backend` so when the final `Store` clone drops, Rust drops
+/// `BgFlushGuard` FIRST — signaling cooperative cancellation and joining the background thread
+/// BEFORE `backend` drops and closes RocksDB (eliminating any `LOCK` contention on immediate
+/// restart or test reopen). The background thread holds ONLY a `Weak<dyn StorageBackend>` and
+/// `cancel: Arc<AtomicBool>`, never `Arc<BgFlushGuard>` or `Store`, so joining is deadlock-free.
+#[derive(Debug)]
+struct BgFlushGuard {
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+    active: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl BgFlushGuard {
+    fn new() -> Self {
+        Self {
+            cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            active: Mutex::new(None),
+        }
+    }
+
+    fn cancel_and_join(&self) {
+        self.cancel.store(true, Ordering::Release);
+        let handle = self
+            .active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(handle) = handle {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for BgFlushGuard {
+    fn drop(&mut self) {
+        self.cancel_and_join();
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Store {
     /// Path to the database directory.
-    db_path: PathBuf,
+    db_path: Arc<PathBuf>,
     /// Anchored directory file descriptor opened once when the Store initializes `db_path`,
     /// allowing subsystems (e.g. keys-only warm-start) to operate on the exact datadir opened
     /// by this Store without re-resolving `db_path` by pathname.
     #[cfg(unix)]
     datadir_fd: Option<Arc<rustix::fd::OwnedFd>>,
+    /// Must be declared BEFORE `backend` so dropping the last `Store` clone cancels and joins
+    /// any background CF flush thread before `backend` closes RocksDB.
+    bg_flush_guard: Arc<BgFlushGuard>,
+    /// Advances EthrexDB's durable checkpoint after forkchoice updates. Declared BEFORE
+    /// `backend`, `persist_tx` and `background_threads` so dropping the last `Store` clone joins
+    /// its thread, which uses all of them, before any is torn down.
+    checkpoint_worker: Arc<CheckpointWorkerOwner>,
+    /// Latched `true` whenever a post-pivot canonical RocksDB WAL synchronization fails so
+    /// subsequent sync cycles and direct fork-choice admission (`is_snap_sync_active`) cannot
+    /// bypass durability, reopen Full execution, or discard flat staging until
+    /// `confirm_canonical_wal_sync()` succeeds (or process restart recovers).
+    pending_canonical_wal_sync: Arc<AtomicBool>,
+    /// Deferred `(pivot_number, pivot_hash, pivot_state_root)` manifest completion captured when
+    /// post-commit canonical WAL sync fails, so a subsequent cycle's successful WAL retry also
+    /// finishes `complete_pivot_installation` and recovery flag teardown cleanly.
+    pending_pivot_manifest: Arc<Mutex<Option<(u64, BlockHash, H256)>>>,
+    /// Serializes deferred canonical WAL finalization across concurrent retries (e.g. if an
+    /// awaiting future is dropped mid-retry while another retry begins) so manifest reconciliation
+    /// and recovery flag teardown never race and a late failure cannot reassert the latch after
+    /// an earlier retry succeeded.
+    canonical_wal_finalize_lock: Arc<Mutex<()>>,
     /// Storage backend (InMemory or RocksDB).
     backend: Arc<dyn StorageBackend>,
     /// `true` when `backend` may use copy-on-write in-memory snapshots (`EngineType::InMemory`),
     /// where holding a live read snapshot across a synchronous write clones the entire database.
     uses_cow_snapshots: bool,
+    /// `true` when opened via [`Store::open_read_only`] / [`Store::open_read_only_with_config`].
+    /// Suppresses background writer threads (`flatkeyvalue_generator`, `persist_worker`),
+    /// opportunistic read-path write backfills, and shutdown flushes; paired with
+    /// [`crate::ReadOnlyBackend`] so all mutations fail closed.
+    read_only: bool,
     /// Chain configuration (fork schedule, chain ID, etc.).
-    chain_config: ChainConfig,
+    chain_config: Arc<ChainConfig>,
     /// Cache for trie nodes from recent blocks.
     trie_cache: Arc<RwLock<Arc<TrieLayerCache>>>,
+    /// The layer cache that the overlay of the deep reorg in progress replaced, kept until
+    /// the reorg is published or aborted. The state of the canonical head is usually held
+    /// only in its layers, on top of a disk state the reorg does not move until its overlay
+    /// is reconciled, so [`Self::abort_reorg`] puts it back.
+    displaced_trie_cache: Arc<Mutex<Option<Arc<TrieLayerCache>>>>,
     /// Commits of `trie_cache` layers to disk.
     trie_commits: Arc<TrieCommits>,
     /// Serializes every `trie_cache` writer — the persist worker's `Block`/`Commit` RCU
@@ -4728,22 +4921,304 @@ pub struct Store {
     /// canonical head, the sync target, the executed head or the synced flag.
     sync_status_changed: Arc<tokio::sync::watch::Sender<()>>,
 
+    /// Execution witnesses kept serialized, and the witness builds in flight. Shared by
+    /// every clone, so block import and the RPC see the same witnesses.
+    witness_cache: Arc<WitnessCache>,
+
     /// What the forkchoice writes, kept in memory: recent canonical hashes, the safe and
     /// finalized numbers and the head last committed (see [`CanonicalChainCache`]).
     canonical: Arc<CanonicalChainCache>,
 
     background_threads: Arc<ThreadList>,
 
-    /// Test-only fault injection: the account whose next single-account state read by
-    /// state root fails with a [`StoreError`]. See [`Store::fail_next_account_state_read`].
-    /// Not compiled into production builds.
+    /// Test-only fault injection: the account whose state reads by state root fail with a
+    /// [`StoreError`], and how many single-account reads have failed that way. See
+    /// [`Store::fail_account_state_reads`]. Not compiled into production builds.
     #[cfg(any(test, feature = "testing"))]
-    injected_account_read_failure: Arc<Mutex<Option<Address>>>,
+    injected_account_read_failure: Arc<Mutex<Option<(Address, usize)>>>,
 }
 
 #[derive(Debug, Default)]
 struct ThreadList {
     list: Vec<JoinHandle<()>>,
+}
+
+/// Filename of the OS-enforced datadir lifecycle lock shared with `cmd/ethrex/labs_self_heal.rs`.
+pub const DATADIR_LOCK_FILENAME: &str = ".ethrex_datadir.lock";
+
+#[cfg(unix)]
+type DatadirLockKey = (u64, u64);
+#[cfg(not(unix))]
+type DatadirLockKey = PathBuf;
+
+fn datadir_lock_key(file: &std::fs::File, lock_path: &Path) -> Result<DatadirLockKey, StoreError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let _ = lock_path;
+        let meta = file.metadata().map_err(|e| {
+            StoreError::Custom(format!("failed to stat datadir lock metadata: {e}"))
+        })?;
+        Ok((meta.dev(), meta.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = file;
+        Ok(std::fs::canonicalize(lock_path).unwrap_or_else(|_| lock_path.to_path_buf()))
+    }
+}
+
+/// Owned OS exclusive lock handle on `<datadir>/.ethrex_datadir.lock`.
+///
+/// Wrapped in `Arc` so CLI [`DatadirLock`] and persistent writable [`Store`] backends opened in
+/// the same process share lifetime ownership of the exact `LOCK_EX` file descriptor: dropping the
+/// CLI `DatadirLock` while a `Store` or any escaping writable handle (`Trie`, `BackendTrieDB`,
+/// background backfill task) is still alive keeps `LOCK_EX` held until the last reference drops.
+#[derive(Debug)]
+struct DatadirLockInner {
+    _file: std::fs::File,
+}
+
+/// Process-local registry of weak references to CLI [`DatadirLock`] handles currently holding
+/// `LOCK_EX` on `<datadir>/.ethrex_datadir.lock`.
+///
+/// Using `Weak::upgrade()` eliminates both premature release (the `Store` backend retains a strong
+/// `Arc<DatadirLockInner>`) and drop-before-unregister races (once the last `Arc` refcount hits 0,
+/// `upgrade()` atomically returns `None` before `DatadirLockInner::drop` closes the OS fd).
+static HELD_CLI_DATADIR_LOCKS: std::sync::LazyLock<
+    Mutex<HashMap<DatadirLockKey, std::sync::Weak<DatadirLockInner>>>,
+> = std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Lifetime-scoped exclusive OS lock on `<datadir>/.ethrex_datadir.lock`.
+///
+/// Must be acquired before any destructive datadir recovery operation and held for the entire
+/// lifetime of the node so an overlapping startup or read-only fork mount on the same datadir
+/// can never race with live writes or delete files underneath a running process.
+#[derive(Debug)]
+pub struct DatadirLock {
+    datadir: PathBuf,
+    key: DatadirLockKey,
+    inner: Option<Arc<DatadirLockInner>>,
+}
+
+impl DatadirLock {
+    pub fn try_acquire(datadir: &Path) -> Result<Self, StoreError> {
+        std::fs::create_dir_all(datadir).map_err(|e| {
+            StoreError::Custom(format!(
+                "failed to create datadir {} before acquiring lock: {e}",
+                datadir.display()
+            ))
+        })?;
+        let lock_path = datadir.join(DATADIR_LOCK_FILENAME);
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+            .map_err(|e| {
+                StoreError::Custom(format!(
+                    "failed to open datadir lock {}: {e}",
+                    lock_path.display()
+                ))
+            })?;
+        match file.try_lock() {
+            Ok(()) => {
+                let key = datadir_lock_key(&file, &lock_path)?;
+                let inner = Arc::new(DatadirLockInner { _file: file });
+                #[cfg(unix)]
+                let entry_key = key;
+                #[cfg(not(unix))]
+                let entry_key = key.clone();
+                let mut held = HELD_CLI_DATADIR_LOCKS
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                held.insert(entry_key, Arc::downgrade(&inner));
+                Ok(Self {
+                    datadir: datadir.to_path_buf(),
+                    key,
+                    inner: Some(inner),
+                })
+            }
+            Err(std::fs::TryLockError::WouldBlock) => Err(StoreError::Custom(format!(
+                "datadir {} is already exclusively locked by another running ethrex process",
+                datadir.display()
+            ))),
+            Err(std::fs::TryLockError::Error(e)) => Err(StoreError::Custom(format!(
+                "failed to lock datadir {}: {e}",
+                lock_path.display()
+            ))),
+        }
+    }
+
+    pub fn datadir(&self) -> &Path {
+        &self.datadir
+    }
+}
+
+impl Drop for DatadirLock {
+    fn drop(&mut self) {
+        let _ = self.inner.take();
+        let mut held = HELD_CLI_DATADIR_LOCKS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if held
+            .get(&self.key)
+            .is_some_and(|weak| weak.strong_count() == 0)
+        {
+            held.remove(&self.key);
+        }
+    }
+}
+
+/// Acquires an owned exclusive OS lock on `<datadir>/.ethrex_datadir.lock` for a persistent
+/// writable [`Store`] backend, or upgrades and shares the outer CLI [`DatadirLock`]'s `Arc` when
+/// this process already holds `LOCK_EX`.
+///
+/// Returns a strong `Arc` that is attached directly to the backend (`RocksDBBackend` /
+/// `EthrexDbHybridBackend`), guaranteeing `LOCK_EX` stays held until the backend and every
+/// escaping writable handle (`Trie`, `BackendTrieDB`, background tasks) have dropped.
+#[cfg(feature = "rocksdb")]
+fn acquire_or_share_exclusive_datadir_lock(
+    datadir: &Path,
+) -> Result<Arc<dyn std::any::Any + Send + Sync>, StoreError> {
+    std::fs::create_dir_all(datadir).map_err(|e| {
+        StoreError::Custom(format!(
+            "failed to create datadir {} before acquiring lock: {e}",
+            datadir.display()
+        ))
+    })?;
+    let lock_path = datadir.join(DATADIR_LOCK_FILENAME);
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+        .map_err(|e| {
+            StoreError::Custom(format!(
+                "failed to open datadir lock {}: {e}",
+                lock_path.display()
+            ))
+        })?;
+    match file.try_lock() {
+        Ok(()) => Ok(Arc::new(DatadirLockInner { _file: file })),
+        Err(std::fs::TryLockError::WouldBlock) => {
+            let key = datadir_lock_key(&file, &lock_path)?;
+            let shared_cli_lock = HELD_CLI_DATADIR_LOCKS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&key)
+                .and_then(std::sync::Weak::upgrade);
+            if let Some(shared) = shared_cli_lock {
+                Ok(shared)
+            } else {
+                Err(StoreError::Custom(format!(
+                    "datadir {} is locked by another ethrex process or read-only mount ({})",
+                    datadir.display(),
+                    DATADIR_LOCK_FILENAME
+                )))
+            }
+        }
+        Err(std::fs::TryLockError::Error(e)) => Err(StoreError::Custom(format!(
+            "failed to acquire exclusive datadir lock {}: {e}",
+            lock_path.display()
+        ))),
+    }
+}
+
+/// Lifetime-scoped shared OS lock (`flock(LOCK_SH | LOCK_NB)` on Unix, shared `LockFileEx` on
+/// Windows) on `<datadir>/.ethrex_datadir.lock`.
+///
+/// Retained inside [`crate::ReadOnlyBackend`] (and every read view it creates) for the full
+/// lifetime of a read-only mount so:
+/// 1. Mounting a datadir owned by a live writer (`DatadirLock` or direct `Store::new`, `LOCK_EX`)
+///    fails closed immediately across both EthrexDB and RocksDB datadirs.
+/// 2. Unlimited concurrent read-only mounts (`LOCK_SH`) succeed simultaneously.
+/// 3. Startup self-heal, migration, or a new live writer (`LOCK_EX`) fails closed and cannot wipe
+///    or mutate the datadir while any read-only mount or escaping read view remains active.
+#[cfg(feature = "rocksdb")]
+#[derive(Debug)]
+pub(crate) struct ReadOnlyDatadirLock {
+    _file: std::fs::File,
+}
+
+#[cfg(feature = "rocksdb")]
+impl ReadOnlyDatadirLock {
+    pub(crate) fn try_acquire_shared(datadir: &Path) -> Result<Self, StoreError> {
+        let lock_path = datadir.join(DATADIR_LOCK_FILENAME);
+        let lock_shared = |file: std::fs::File| -> Result<Self, StoreError> {
+            match file.try_lock_shared() {
+                Ok(()) => Ok(Self { _file: file }),
+                Err(std::fs::TryLockError::WouldBlock) => Err(StoreError::Custom(format!(
+                    "datadir {} is exclusively locked by another running ethrex process ({}); stop the writer or fork via --fork-url",
+                    datadir.display(),
+                    DATADIR_LOCK_FILENAME
+                ))),
+                Err(std::fs::TryLockError::Error(e)) => Err(StoreError::Custom(format!(
+                    "failed to acquire shared datadir lock {}: {e}",
+                    lock_path.display()
+                ))),
+            }
+        };
+
+        // Fast path: strictly read-only open when `.ethrex_datadir.lock` already exists
+        // (zero filesystem writes; works on read-only bind mounts and chmod-0555 directories).
+        match std::fs::OpenOptions::new().read(true).open(&lock_path) {
+            Ok(file) => return lock_shared(file),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(StoreError::Custom(format!(
+                    "failed to open datadir lock {} read-only: {err}",
+                    lock_path.display()
+                )));
+            }
+        }
+
+        // Fallback for writable legacy datadirs that predate `.ethrex_datadir.lock`: atomically
+        // create the 0-byte coordination file without touching any DB/state file, acquire LOCK_SH,
+        // and replace the creator fd with a strictly `O_RDONLY` fd holding LOCK_SH. If creation
+        // fails (including on non-writable / read-only directories lacking `.ethrex_datadir.lock`),
+        // fail closed rather than silently proceeding without mutual-exclusion protection.
+        match std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&lock_path)
+        {
+            Ok(created) => {
+                let _creator_guard = lock_shared(created)?;
+                let ro_file = std::fs::OpenOptions::new()
+                    .read(true)
+                    .open(&lock_path)
+                    .map_err(|e| {
+                        StoreError::Custom(format!(
+                            "failed to reopen datadir lock {} read-only: {e}",
+                            lock_path.display()
+                        ))
+                    })?;
+                lock_shared(ro_file)
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                let file = std::fs::OpenOptions::new()
+                    .read(true)
+                    .open(&lock_path)
+                    .map_err(|e| {
+                        StoreError::Custom(format!(
+                            "failed to open datadir lock {} read-only after race: {e}",
+                            lock_path.display()
+                        ))
+                    })?;
+                lock_shared(file)
+            }
+            Err(err) => Err(StoreError::Custom(format!(
+                "datadir {} is missing {} and cannot initialize the shared lock file ({err}); mount a writable datadir or ensure {} exists before mounting read-only",
+                datadir.display(),
+                DATADIR_LOCK_FILENAME,
+                DATADIR_LOCK_FILENAME
+            ))),
+        }
+    }
 }
 
 impl Drop for ThreadList {
@@ -4944,6 +5419,9 @@ impl Store {
     /// Concurrent-producer caveat: if another thread sends a `Block` after the
     /// `Ping` is enqueued, that block may not be flushed by the time this returns.
     pub async fn wait_for_persistence_idle(&self) -> Result<(), StoreError> {
+        if self.read_only {
+            return Ok(());
+        }
         let persist_tx = self.persist_tx.clone();
         tokio::task::spawn_blocking(move || {
             let (ack_tx, ack_rx) = sync_channel::<Result<(), StoreError>>(1);
@@ -5013,9 +5491,22 @@ impl Store {
     pub async fn shutdown(&self) -> Result<(), StoreError> {
         // A pinned state holds a database snapshot.
         self.latest_block_header.release_pinned_states(|_| true);
+        if self.read_only {
+            // Read-only mounts spawn no background writer threads and must never flush or write
+            // sidecars (e.g. `ethrexdb.hotpages` / RocksDB WAL) to the datadir on shutdown.
+            return Ok(());
+        }
+        // Signal any background post-snap CF flush immediately so it exits at the next CF
+        // boundary instead of contending with graceful shutdown.
+        self.bg_flush_guard.cancel.store(true, Ordering::Release);
+        let bg_flush_guard = self.bg_flush_guard.clone();
+        let checkpoint_worker = self.checkpoint_worker.clone();
         let persist_tx = self.persist_tx.clone();
         let backend = self.backend.clone();
         tokio::task::spawn_blocking(move || {
+            // A checkpoint in progress may be waiting for the persist worker, so let it finish
+            // before that worker exits. The flush below seals up to the canonical tip anyway.
+            checkpoint_worker.0.shutdown_and_join();
             let (ack_tx, ack_rx) = sync_channel::<Result<(), StoreError>>(1);
             {
                 // Atomically close future submissions and enqueue `Shutdown` under the
@@ -5031,6 +5522,8 @@ impl Store {
             ack_rx
                 .recv()
                 .map_err(|e| StoreError::Custom(format!("shutdown ack: {e}")))??;
+            // Reap any cancelled background CF flush before the authoritative shutdown flush.
+            bg_flush_guard.cancel_and_join();
             // Worker has flushed block data to the WAL/memtables; make canonical
             // metadata and state durable for a clean restart.
             backend.flush_for_shutdown()
@@ -5154,9 +5647,28 @@ impl Store {
         &self,
         first: BlockNumber,
         last: BlockNumber,
+        known: K,
+        keep: F,
+    ) -> Result<(Vec<BlockHeader>, Option<BlockNumber>), StoreError>
+    where
+        K: FnMut(BlockNumber, BlockHash) -> bool,
+        F: FnMut(&BlockHeader) -> bool,
+    {
+        let run = self.get_canonical_header_run_sync(first, last, known, keep)?;
+        Ok((run.headers, run.missing))
+    }
+
+    /// [`Self::get_block_headers_sync_skipping`], with the canonical hashes of block
+    /// `first - 1` and of block `last` read in the same view of the canonical chain as the
+    /// others, so that a reader of a range in runs can tell that each run follows on from
+    /// the one before it on one chain (see [`CanonicalHeaderRun`]).
+    pub fn get_canonical_header_run_sync<K, F>(
+        &self,
+        first: BlockNumber,
+        last: BlockNumber,
         mut known: K,
         mut keep: F,
-    ) -> Result<(Vec<BlockHeader>, Option<BlockNumber>), StoreError>
+    ) -> Result<CanonicalHeaderRun, StoreError>
     where
         K: FnMut(BlockNumber, BlockHash) -> bool,
         F: FnMut(&BlockHeader) -> bool,
@@ -5164,24 +5676,32 @@ impl Store {
         // Resolve the canonical height->hash mapping under the FCU commit seqlock first so
         // `known` and `keep` (which may mutate caller state, e.g. eth_getLogs caches/results)
         // are invoked at most once per height and never on retried or indeterminate views.
-        let (canonical_hashes, missing_canonical) = read_canonical_under_fcu_gen(
+        let (canonical_hashes, missing_canonical, parent_hash) = read_canonical_under_fcu_gen(
             &self.fcu_state_indeterminate,
             &self.fcu_commit_gen,
             || {
-                let txn = self.backend.begin_read()?;
+                let txn = self.backend.begin_history_read()?;
                 let latest = self.latest_block_header.get();
+                let parent_hash = match first.checked_sub(1) {
+                    Some(parent) => self.canonical_hash_in(txn.as_ref(), &latest, parent)?,
+                    None => None,
+                };
                 let mut hashes = Vec::new();
                 for block_number in first..=last {
                     let Some(block_hash) =
                         self.canonical_hash_in(txn.as_ref(), &latest, block_number)?
                     else {
-                        return Ok((hashes, Some(block_number)));
+                        return Ok((hashes, Some(block_number), parent_hash));
                     };
                     hashes.push((block_number, block_hash));
                 }
-                Ok((hashes, None))
+                Ok((hashes, None, parent_hash))
             },
         )?;
+        let last_hash = match missing_canonical {
+            None => canonical_hashes.last().map(|(_, hash)| *hash),
+            Some(_) => None,
+        };
 
         let mut kept = Vec::new();
         let mut header_txn: Option<Arc<dyn StorageReadView>> = None;
@@ -5191,7 +5711,7 @@ impl Store {
                 continue;
             }
             if header_txn.is_none() {
-                header_txn = Some(self.backend.begin_read()?);
+                header_txn = Some(self.backend.begin_history_read()?);
             }
             let Some(txn) = header_txn.as_ref() else {
                 continue;
@@ -5199,13 +5719,23 @@ impl Store {
             let Some(header) =
                 self.block_header_in(txn.as_ref(), &latest, block_number, block_hash)?
             else {
-                return Ok((kept, Some(block_number)));
+                return Ok(CanonicalHeaderRun {
+                    headers: kept,
+                    missing: Some(block_number),
+                    parent_hash,
+                    last_hash: None,
+                });
             };
             if keep(&header) {
                 kept.push(header);
             }
         }
-        Ok((kept, missing_canonical))
+        Ok(CanonicalHeaderRun {
+            headers: kept,
+            missing: missing_canonical,
+            parent_hash,
+            last_hash,
+        })
     }
 
     /// The canonical hash of `block_number`, `latest` being the latest header: from memory
@@ -5391,31 +5921,68 @@ impl Store {
             return Ok(());
         };
 
-        let backend = self.backend.clone();
-        let canonical = self.canonical.clone();
-        let recent_headers = self.recent_headers.clone();
-        let recent_body_hashes = self.recent_body_hashes.clone();
-        tokio::task::spawn_blocking(move || {
-            let hash_key = hash.encode_to_vec();
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || store.remove_stored_block(block_number, hash))
+            .await
+            .map_err(|e| StoreError::Custom(format!("Task panicked: {}", e)))?
+    }
 
-            let mut txn = backend.begin_write()?;
-            txn.delete(
-                CANONICAL_BLOCK_HASHES,
-                block_number.to_le_bytes().as_slice(),
-            )?;
-            txn.delete(BODIES, &hash_key)?;
-            txn.delete(HEADERS, &hash_key)?;
-            txn.delete(BLOCK_NUMBERS, &hash_key)?;
-            let committed = txn.commit();
-            // Forgotten whether or not the write committed, and the head committed last is
-            // no longer known to be the table's.
-            canonical.invalidate([block_number]);
-            recent_headers.remove(block_number, &hash);
-            recent_body_hashes.remove(hash);
-            committed
+    /// Remove every stored block above `last_kept_block`, the highest ones first.
+    ///
+    /// The canonical chain can't tell which ones they are: a fork choice update to a lower head
+    /// forgets the blocks above it. They are found by the numbers stored for their hashes, so
+    /// the ones that aren't canonical are removed too, and so are the ones that an interrupted
+    /// call left.
+    pub async fn remove_blocks_after(
+        &self,
+        last_kept_block: BlockNumber,
+    ) -> Result<(), StoreError> {
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut blocks = Vec::new();
+            for entry in store
+                .backend
+                .begin_read()?
+                .prefix_iterator(BLOCK_NUMBERS, &[])?
+            {
+                let (hash_key, number) = entry?;
+                let number = decode_block_number(number.into_vec())?;
+                if number > last_kept_block {
+                    blocks.push((number, BlockHash::decode(&hash_key)?));
+                }
+            }
+            blocks.sort_unstable_by(|(a, _), (b, _)| b.cmp(a));
+            for (number, hash) in blocks {
+                store.remove_stored_block(number, hash)?;
+            }
+            Ok(())
         })
         .await
         .map_err(|e| StoreError::Custom(format!("Task panicked: {}", e)))?
+    }
+
+    fn remove_stored_block(
+        &self,
+        block_number: BlockNumber,
+        hash: BlockHash,
+    ) -> Result<(), StoreError> {
+        let hash_key = hash.encode_to_vec();
+
+        let mut txn = self.backend.begin_write()?;
+        txn.delete(
+            CANONICAL_BLOCK_HASHES,
+            block_number.to_le_bytes().as_slice(),
+        )?;
+        txn.delete(BODIES, &hash_key)?;
+        txn.delete(HEADERS, &hash_key)?;
+        txn.delete(BLOCK_NUMBERS, &hash_key)?;
+        let committed = txn.commit();
+        // Forgotten whether or not the write committed, and the head committed last is
+        // no longer known to be the table's.
+        self.canonical.invalidate([block_number]);
+        self.recent_headers.remove(block_number, &hash);
+        self.recent_body_hashes.remove(hash);
+        committed
     }
 
     /// Obtain canonical block bodies in from..=to
@@ -5434,7 +6001,7 @@ impl Store {
             let (txn, hashes) =
                 read_canonical_under_fcu_gen(&fcu_state_indeterminate, &fcu_commit_gen, || {
                     let numbers: Vec<BlockNumber> = (from..=to).collect();
-                    let txn = backend.begin_read()?;
+                    let txn = backend.begin_history_read()?;
                     let mut hashes: Vec<Option<BlockHash>> = Vec::with_capacity(numbers.len());
                     for number in numbers {
                         let hash = txn
@@ -5476,10 +6043,11 @@ impl Store {
                     .map_err(StoreError::from)?;
                 if block_body_opt.is_none() {
                     // Handle the narrow window where a concurrent flush committed and evicted
-                    // the body between `txn = backend.begin_read()` and the buffer check.
+                    // the body between `txn = backend.begin_history_read()` and the buffer
+                    // check.
                     let retry_txn = match &fresh_txn {
                         Some(t) => t,
-                        None => fresh_txn.insert(backend.begin_read()?),
+                        None => fresh_txn.insert(backend.begin_history_read()?),
                     };
                     block_body_opt = retry_txn
                         .get(BODIES, &hash_key)?
@@ -5530,7 +6098,7 @@ impl Store {
                     .collect());
             }
 
-            let txn = backend.begin_read()?;
+            let txn = backend.begin_history_read()?;
             let mut block_bodies = Vec::with_capacity(hashes.len());
             for (hash, hit) in hashes.into_iter().zip(buffered_handles) {
                 if let Some(buffered) = hit {
@@ -5567,7 +6135,7 @@ impl Store {
         if let Some(b) = buffered {
             return Ok(Some(b.body().clone()));
         }
-        self.read(BODIES, block_hash.encode_to_vec())?
+        self.read_history(BODIES, block_hash.encode_to_vec())?
             .map(|bytes| BlockBodyRLP::from_bytes(bytes).to())
             .transpose()
             .map_err(StoreError::from)
@@ -5611,7 +6179,7 @@ impl Store {
         if let Some(b) = buffered {
             return Ok(Some(b.body().clone()));
         }
-        self.read_async(BODIES, block_hash.encode_to_vec())
+        self.read_history_async(BODIES, block_hash.encode_to_vec())
             .await?
             .map(|bytes| BlockBodyRLP::from_bytes(bytes).to())
             .transpose()
@@ -5709,7 +6277,7 @@ impl Store {
         if let Some(n) = self.buffer()?.get_number(&block_hash) {
             return Ok(Some(n));
         }
-        self.read_async(BLOCK_NUMBERS, block_hash.encode_to_vec())
+        self.read_history_async(BLOCK_NUMBERS, block_hash.encode_to_vec())
             .await?
             .map(decode_block_number)
             .transpose()
@@ -5732,7 +6300,7 @@ impl Store {
         // entry that has left the buffer since is on disk by now.
         let db = self.backend.clone();
         tokio::task::spawn_blocking(move || {
-            let tx = db.begin_read()?;
+            let tx = db.begin_history_read()?;
             let Some(bytes) = tx.get(TRANSACTION_LOCATIONS, transaction_hash.as_bytes())? else {
                 return Ok(false);
             };
@@ -5903,7 +6471,7 @@ impl Store {
             return Ok(Some(r));
         }
         let key = receipt_key(&block_hash, index);
-        self.read_async(RECEIPTS_V2, key)
+        self.read_history_async(RECEIPTS_V2, key)
             .await?
             .map(|bytes| Receipt::decode_storage(bytes.as_slice()))
             .transpose()
@@ -5964,6 +6532,30 @@ impl Store {
     ) -> Result<(usize, usize, bool), StoreError> {
         self.backend
             .warm_sst_probe_batch_until(table, keys, should_stop)
+    }
+
+    /// Rehydrate the backend's page cache from persisted hot-page hints (EthrexDB only),
+    /// yielding/stopping promptly when `cancel` or `on_batch_yield` indicates foreground work.
+    pub fn warm_hot_pages_cancellable(
+        &self,
+        max_bytes: usize,
+        cancel: &std::sync::atomic::AtomicBool,
+        on_batch_yield: &mut dyn FnMut() -> bool,
+    ) -> Result<Option<(usize, usize, bool)>, StoreError> {
+        self.backend
+            .warm_hot_pages_cancellable(max_bytes, cancel, on_batch_yield)
+    }
+
+    /// Atomically persist the backend's hot-page cache hints for periodic `SIGKILL`-resilient
+    /// checkpointing (EthrexDB only), yielding/cancelling cooperatively whenever `cancel` or
+    /// `on_chunk_yield` indicates foreground traffic or shutdown.
+    pub fn save_hot_pages_cancellable(
+        &self,
+        cancel: &std::sync::atomic::AtomicBool,
+        on_chunk_yield: &mut dyn FnMut() -> bool,
+    ) -> Result<SaveHotPagesOutcome, StoreError> {
+        self.backend
+            .save_hot_pages_cancellable(cancel, on_chunk_yield)
     }
 
     /// Whether the flat key-value table has been generated in full.
@@ -6230,6 +6822,42 @@ impl Store {
         self.read_account_code(code_hash, false)
     }
 
+    /// The raw bytecode for `code_hash`, for callers that return it rather than execute it
+    /// (`eth_getCode`): the same lookup order as [`Self::get_account_code`] (write buffer,
+    /// bytecode cache, native raw store such as `CodeSlab`, then `ACCOUNT_CODES`), but a disk
+    /// read computes no `JUMPDEST` bitmap, enters no cache and rewrites no legacy row.
+    /// A row whose `JUMPDEST` item is damaged fails as it does for the executable read.
+    /// The empty code hash always resolves to empty bytecode.
+    pub fn get_account_code_bytes(&self, code_hash: H256) -> Result<Option<Bytes>, StoreError> {
+        if code_hash == *ethrex_common::constants::EMPTY_KECCAK_HASH {
+            return Ok(Some(Bytes::new()));
+        }
+        if let Some(code) = self.buffer()?.get_code(&code_hash) {
+            return Ok(Some(code.code_bytes()));
+        }
+        if let Some(code) = self.account_code_cache.shard(&code_hash)?.get(&code_hash)? {
+            return Ok(Some(code.code_bytes()));
+        }
+        if let Some(raw) = self.backend.get_raw_code_typed(&code_hash.0) {
+            return raw;
+        }
+        let mut decoded: Option<Result<Bytes, StoreError>> = None;
+        self.backend
+            .get_pinned_with(ACCOUNT_CODES, code_hash.as_bytes(), &mut |bytes| {
+                decoded = Some(
+                    decode_bytes(bytes)
+                        .and_then(|(bytecode, jumpdests)| {
+                            // Only the item's envelope is checked: neither the bitmap nor a
+                            // legacy offset list is decoded.
+                            decode_rlp_item(jumpdests)?;
+                            Ok(Bytes::copy_from_slice(bytecode))
+                        })
+                        .map_err(StoreError::RLPDecode),
+                );
+            })?;
+        decoded.transpose()
+    }
+
     fn read_account_code(
         &self,
         code_hash: H256,
@@ -6303,7 +6931,8 @@ impl Store {
         // paid at most once. Fire-and-forget, and only when a Tokio runtime is
         // reachable AND the bytes cryptographically authenticate against `code_hash`
         // (so a delayed backfill can never overwrite a concurrent repair with corrupt bytes).
-        if was_legacy
+        if !self.read_only
+            && was_legacy
             && ethrex_common::utils::keccak(code.code()) == code_hash
             && let Ok(handle) = tokio::runtime::Handle::try_current()
         {
@@ -6736,7 +7365,8 @@ impl Store {
             // Only when a Tokio runtime is reachable AND `code` cryptographically authenticates
             // against `code_hash` (so a delayed backfill can never persist a corrupt length over
             // a concurrent repair).
-            if ethrex_common::utils::keccak(code.code()) == code_hash
+            if !self.read_only
+                && ethrex_common::utils::keccak(code.code()) == code_hash
                 && let Ok(handle) = tokio::runtime::Handle::try_current()
             {
                 let metadata_buf = metadata.length.to_be_bytes().to_vec();
@@ -6832,7 +7462,10 @@ impl Store {
         if let Some(transaction) = self.buffer()?.get_transaction(&block_hash, index) {
             return Ok(transaction);
         }
-        let Some(body) = self.read_async(BODIES, block_hash.encode_to_vec()).await? else {
+        let Some(body) = self
+            .read_history_async(BODIES, block_hash.encode_to_vec())
+            .await?
+        else {
             return Ok(None);
         };
         Ok(decode_body_transaction(&body, index)?)
@@ -6849,7 +7482,7 @@ impl Store {
         if let Some(transaction) = self.buffer()?.get_transaction(&block_hash, index) {
             return Ok(transaction);
         }
-        let Some(body) = self.read(BODIES, block_hash.encode_to_vec())? else {
+        let Some(body) = self.read_history(BODIES, block_hash.encode_to_vec())? else {
             return Ok(None);
         };
         Ok(decode_body_transaction(&body, index)?)
@@ -6869,7 +7502,7 @@ impl Store {
         }
         let backend = self.backend.clone();
         tokio::task::spawn_blocking(move || {
-            let txn = backend.begin_read()?;
+            let txn = backend.begin_history_read()?;
             let Some(body) = txn.get(BODIES, &block_hash.encode_to_vec())? else {
                 return Ok(None);
             };
@@ -6889,7 +7522,7 @@ impl Store {
         if let Some(selected) = self.buffered_transactions_at(&block_hash, indices)? {
             return Ok(Some(selected));
         }
-        let Some(body) = self.read(BODIES, block_hash.encode_to_vec())? else {
+        let Some(body) = self.read_history(BODIES, block_hash.encode_to_vec())? else {
             return Ok(None);
         };
         Ok(Some(decode_body_transactions_at(&body, indices)?))
@@ -6995,12 +7628,18 @@ impl Store {
     /// Stores the chain configuration values, should only be called once after reading the genesis file
     /// Ignores previously stored values if present
     pub async fn set_chain_config(&mut self, chain_config: &ChainConfig) -> Result<(), StoreError> {
-        self.chain_config = *chain_config;
+        if self.read_only {
+            return Err(StoreError::Custom(
+                "cannot set_chain_config: store opened read-only".to_string(),
+            ));
+        }
         let key = chain_data_key(ChainDataIndex::ChainConfig);
         let value = serde_json::to_string(chain_config)
             .map_err(|_| StoreError::Custom("Failed to serialize chain config".to_string()))?
             .into_bytes();
-        self.write_async(CHAIN_DATA, key, value).await
+        self.write_async(CHAIN_DATA, key, value).await?;
+        self.chain_config = Arc::new(*chain_config);
+        Ok(())
     }
 
     /// Update earliest block number
@@ -7018,16 +7657,43 @@ impl Store {
         &self,
         index: ChainDataIndex,
     ) -> Result<Option<BlockNumber>, StoreError> {
-        self.read_async(CHAIN_DATA, chain_data_key(index))
+        self.read_history_async(CHAIN_DATA, chain_data_key(index))
             .await?
             .map(decode_block_number)
             .transpose()
+    }
+
+    /// [`Self::read_chain_data_block_number`], read on the calling thread.
+    fn read_chain_data_block_number_sync(
+        &self,
+        index: ChainDataIndex,
+    ) -> Result<Option<BlockNumber>, StoreError> {
+        self.read_history(CHAIN_DATA, chain_data_key(index))?
+            .map(decode_block_number)
+            .transpose()
+    }
+
+    /// Runs `read`, which reads the canonical chain and the numbers forkchoice updates write
+    /// more than once, as of one forkchoice update: `read` runs again when an update commits
+    /// meanwhile, so what it gives never mixes two updates. Waits on the calling thread for an
+    /// update being committed.
+    pub fn read_canonical_sync<T>(
+        &self,
+        read: impl FnMut() -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
+        read_canonical_under_fcu_gen(&self.fcu_state_indeterminate, &self.fcu_commit_gen, read)
     }
 
     /// Obtain earliest block number
     pub async fn get_earliest_block_number(&self) -> Result<BlockNumber, StoreError> {
         self.read_chain_data_block_number(ChainDataIndex::EarliestBlockNumber)
             .await?
+            .ok_or(StoreError::MissingEarliestBlockNumber)
+    }
+
+    /// [`Self::get_earliest_block_number`], read on the calling thread.
+    pub fn get_earliest_block_number_sync(&self) -> Result<BlockNumber, StoreError> {
+        self.read_chain_data_block_number_sync(ChainDataIndex::EarliestBlockNumber)?
             .ok_or(StoreError::MissingEarliestBlockNumber)
     }
 
@@ -7088,7 +7754,7 @@ impl Store {
         let finalized = tokio::task::spawn_blocking(move || {
             read_canonical_under_fcu_gen(&fcu_state_indeterminate, &fcu_commit_gen, || {
                 backend
-                    .begin_read()?
+                    .begin_history_read()?
                     .get(
                         CHAIN_DATA,
                         &chain_data_key(ChainDataIndex::FinalizedBlockNumber),
@@ -7100,6 +7766,19 @@ impl Store {
         .await
         .map_err(|e| StoreError::Custom(format!("Task panicked: {}", e)))??;
         self.check_fcu_state_determinate()?;
+        self.canonical.fill_finalized(finalized);
+        Ok(finalized)
+    }
+
+    /// [`Self::get_finalized_block_number`], read on the calling thread.
+    pub fn get_finalized_block_number_sync(&self) -> Result<Option<BlockNumber>, StoreError> {
+        self.check_fcu_state_determinate()?;
+        if let Some(finalized) = self.canonical.finalized() {
+            return Ok(finalized);
+        }
+        let finalized = self.read_canonical_sync(|| {
+            self.read_chain_data_block_number_sync(ChainDataIndex::FinalizedBlockNumber)
+        })?;
         self.canonical.fill_finalized(finalized);
         Ok(finalized)
     }
@@ -7116,7 +7795,7 @@ impl Store {
         let safe = tokio::task::spawn_blocking(move || {
             read_canonical_under_fcu_gen(&fcu_state_indeterminate, &fcu_commit_gen, || {
                 backend
-                    .begin_read()?
+                    .begin_history_read()?
                     .get(CHAIN_DATA, &chain_data_key(ChainDataIndex::SafeBlockNumber))?
                     .map(decode_block_number)
                     .transpose()
@@ -7125,6 +7804,19 @@ impl Store {
         .await
         .map_err(|e| StoreError::Custom(format!("Task panicked: {}", e)))??;
         self.check_fcu_state_determinate()?;
+        self.canonical.fill_safe(safe);
+        Ok(safe)
+    }
+
+    /// [`Self::get_safe_block_number`], read on the calling thread.
+    pub fn get_safe_block_number_sync(&self) -> Result<Option<BlockNumber>, StoreError> {
+        self.check_fcu_state_determinate()?;
+        if let Some(safe) = self.canonical.safe() {
+            return Ok(safe);
+        }
+        let safe = self.read_canonical_sync(|| {
+            self.read_chain_data_block_number_sync(ChainDataIndex::SafeBlockNumber)
+        })?;
         self.canonical.fill_safe(safe);
         Ok(safe)
     }
@@ -7188,14 +7880,7 @@ impl Store {
 
     #[inline]
     fn check_fcu_state_determinate(&self) -> Result<(), StoreError> {
-        if self.fcu_state_indeterminate.load(Ordering::Acquire) {
-            return Err(StoreError::Custom(
-                "canonical forkchoice state is indeterminate after prior ambiguous commit; restart required"
-                    .to_string(),
-            ));
-        }
-        self.trie_commits.check_determinate()?;
-        self.trie_commits.check_determinate()
+        check_canonical_state_determinate(&self.fcu_state_indeterminate, &self.trie_commits)
     }
 
     pub fn fcu_epoch(&self) -> u64 {
@@ -7229,12 +7914,14 @@ impl Store {
         self.snap_sync_active.store(active, Ordering::SeqCst);
     }
 
-    /// Returns `true` when an active Snap sync / recovery cycle is running OR destructive Snap
-    /// recovery is latched on disk/in-flight (fail-closed across async cancellation).
+    /// Returns `true` when an active Snap sync / recovery cycle is running, destructive Snap
+    /// recovery is latched on disk/in-flight, OR a post-pivot canonical WAL sync failed and has
+    /// not yet been confirmed (fail-closed across async cancellation and direct fork-choice calls).
     #[inline]
     pub fn is_snap_sync_active(&self) -> bool {
         self.snap_sync_active.load(Ordering::Acquire)
             || self.snap_recovery_latched.load(Ordering::Acquire)
+            || self.pending_canonical_wal_sync.load(Ordering::Acquire)
     }
 
     /// Sets or clears the persistent recovery latch (used on startup fail-closed verification
@@ -7353,8 +8040,11 @@ impl Store {
                 tx.delete(MISC_VALUES, FKV_COMPLETE_AT_HEIGHT_KEY)?;
                 // Discard stale old-chain journal entries so startup cannot misread them via
                 // `adopt_committed_head_above` or a future deep reorg after Snap overwrites disk state.
-                tx.delete_range(STATE_HISTORY, &0u64.to_be_bytes(), &u64::MAX.to_be_bytes())?;
-                tx.delete(STATE_HISTORY, &u64::MAX.to_be_bytes())?;
+                // EthrexDB v6 (`is_inline_merkle_v2()`) never writes `STATE_HISTORY` journal rows.
+                if !store.backend.is_inline_merkle_v2() {
+                    tx.delete_range(STATE_HISTORY, &0u64.to_be_bytes(), &u64::MAX.to_be_bytes())?;
+                    tx.delete(STATE_HISTORY, &u64::MAX.to_be_bytes())?;
+                }
                 tx.commit()
             })();
 
@@ -7503,7 +8193,7 @@ impl Store {
 
     /// Returns the database directory path configured on this Store.
     pub fn db_path(&self) -> &Path {
-        &self.db_path
+        self.db_path.as_path()
     }
 
     /// The latest canonical block header, from memory.
@@ -7607,6 +8297,11 @@ impl Store {
     pub async fn get_pending_block_number(&self) -> Result<Option<BlockNumber>, StoreError> {
         self.read_chain_data_block_number(ChainDataIndex::PendingBlockNumber)
             .await
+    }
+
+    /// [`Self::get_pending_block_number`], read on the calling thread.
+    pub fn get_pending_block_number_sync(&self) -> Result<Option<BlockNumber>, StoreError> {
+        self.read_chain_data_block_number_sync(ChainDataIndex::PendingBlockNumber)
     }
 
     /// [`Self::forkchoice_update_inner_with`] without a deep-reorg marker.
@@ -7801,10 +8496,12 @@ impl Store {
         Ok(Some(b.receipts[start..end].to_vec()))
     }
 
-    /// The number of receipts [`Self::get_receipts_for_block_sync`] reads for block
-    /// `block_hash`, and the logs of its successful ones that `matches` accepts by address
-    /// and topics, in order, each with its receipt's index and its index among the logs of
-    /// the block's successful receipts. Read on the calling thread.
+    /// The number of block `block_hash`'s receipts stored at indices 0, 1, 2 and on, up to
+    /// the first index missing, and the logs of the successful ones among them that
+    /// `matches` accepts by address and topics, in order, each with its receipt's index and
+    /// its index among the logs of the block's successful receipts. A receipt stored past a
+    /// missing one is not read, so no log is paired with another transaction than its own,
+    /// and the count is where the receipts stop. Read on the calling thread.
     ///
     /// No receipt is built: a stored receipt's logs are read in place, and only the
     /// matching ones are copied out, so a block none of whose logs match costs no
@@ -7840,15 +8537,20 @@ impl Store {
         let (hash_part, index_part) = seek_key.split_at_mut(32);
         hash_part.copy_from_slice(block_hash.as_bytes());
         index_part.copy_from_slice(&0_u64.to_be_bytes());
-        let txn = self.backend.begin_read()?;
+        let txn = self.backend.begin_history_read()?;
         let mut receipt_count = 0;
         for result in txn.prefix_iterator(RECEIPTS_V2, &seek_key)? {
             let (key, value) = result?;
             if !key.starts_with(block_hash.as_bytes()) {
                 break;
             }
-            if key.len() != 40 {
+            let Ok(stored_index) = <[u8; 8]>::try_from(&key[32..]) else {
                 continue;
+            };
+            // Keys are big-endian, so in index order: a receipt stored at another index
+            // than the next one means the next one is missing.
+            if u64::from_be_bytes(stored_index) != receipt_count as u64 {
+                break;
             }
             let tx_index = receipt_count;
             let first_log_index = block_log_index;
@@ -8022,7 +8724,7 @@ impl Store {
         if let Some(n) = self.buffer()?.get_number(&block_hash) {
             return Ok(Some(n));
         }
-        let txn = self.backend.begin_read()?;
+        let txn = self.backend.begin_history_read()?;
         txn.get(BLOCK_NUMBERS, &block_hash.encode_to_vec())?
             .map(decode_block_number)
             .transpose()
@@ -8225,6 +8927,29 @@ impl Store {
         txn.get(table, &key)
     }
 
+    /// [`Self::read`] of a chain-history table, through
+    /// [`StorageBackend::begin_history_read`].
+    fn read_history(
+        &self,
+        table: &'static str,
+        key: Vec<u8>,
+    ) -> Result<Option<Vec<u8>>, StoreError> {
+        self.backend.begin_history_read()?.get(table, &key)
+    }
+
+    /// [`Self::read_async`] of a chain-history table, through
+    /// [`StorageBackend::begin_history_read`].
+    async fn read_history_async(
+        &self,
+        table: &'static str,
+        key: Vec<u8>,
+    ) -> Result<Option<Vec<u8>>, StoreError> {
+        let backend = self.backend.clone();
+        tokio::task::spawn_blocking(move || backend.begin_history_read()?.get(table, &key))
+            .await
+            .map_err(|e| StoreError::Custom(format!("Task panicked: {}", e)))?
+    }
+
     /// Helper method for batch writes
     /// Spawns blocking task to avoid blocking tokio runtime
     /// This is the most important optimization for healing performance
@@ -8417,6 +9142,28 @@ impl Store {
         )
     }
 
+    /// Opens a private chain of candidate blocks on `(parent_block_number, parent_block_hash,
+    /// parent_state_root)` in a Format v2/v6 backend, computing each block's `state_root` from
+    /// that block's changes alone, WITHOUT publishing or mutating the active canonical head/ring.
+    /// See [`StorageBackend::begin_flat_v2_preview_branch`]; `Ok(None)` when the parent is not
+    /// held.
+    pub fn begin_flat_v2_preview_branch(
+        &self,
+        parent_block_number: u64,
+        parent_block_hash: H256,
+        parent_state_root: H256,
+        max_depth: usize,
+        max_overlay_bytes: usize,
+    ) -> Result<Option<Box<dyn InlineMerkleV2PreviewBranch>>, StoreError> {
+        self.backend.begin_flat_v2_preview_branch(
+            parent_block_number,
+            parent_block_hash,
+            parent_state_root,
+            max_depth,
+            max_overlay_bytes,
+        )
+    }
+
     /// Commit flat `AccountUpdate`s directly to Format v2 Unified Inline-Merkle storage.
     #[allow(clippy::too_many_arguments)]
     pub fn commit_flat_v2_block(
@@ -8429,7 +9176,9 @@ impl Store {
         expected_generation: Option<u64>,
         updates: &[AccountUpdate],
     ) -> Result<V2CommitOutput, StoreError> {
-        self.backend.commit_flat_v2_block(
+        let rolls_back =
+            self.v2_head_is_not(parent_block_number, parent_block_hash, parent_state_root);
+        let committed = self.backend.commit_flat_v2_block(
             parent_block_number,
             parent_block_hash,
             parent_state_root,
@@ -8437,7 +9186,14 @@ impl Store {
             block_hash,
             expected_generation,
             updates,
-        )
+        );
+        // Committing on a parent below the EthrexDB head first rolls the head back to it,
+        // dropping the overlays that may hold the canonical head's state.
+        if rolls_back || committed.is_err() {
+            self.latest_block_header.forget_state_root_on_disk();
+        }
+        self.checkpoint_under_capacity_pressure();
+        committed
     }
 
     /// Begin a streaming Format v2 Unified Inline-Merkle block commit session overlapping
@@ -8451,14 +9207,64 @@ impl Store {
         block_hash: H256,
         expected_generation: Option<u64>,
     ) -> Result<Box<dyn InlineMerkleV2Session + '_>, StoreError> {
-        self.backend.begin_inline_merkle_v2_session(
+        let rolls_back =
+            self.v2_head_is_not(parent_block_number, parent_block_hash, parent_state_root);
+        let session = self.backend.begin_inline_merkle_v2_session(
             parent_block_number,
             parent_block_hash,
             parent_state_root,
             block_number,
             block_hash,
             expected_generation,
-        )
+        );
+        // Starting on a parent below the EthrexDB head first rolls the head back to it,
+        // dropping the overlays that may hold the canonical head's state.
+        if rolls_back || session.is_err() {
+            self.latest_block_header.forget_state_root_on_disk();
+        }
+        self.checkpoint_under_capacity_pressure();
+        session
+    }
+
+    /// [`Self::begin_inline_merkle_v2_session`] for a child of the EthrexDB head only. Fails at
+    /// once when the head is no longer the parent, rather than roll back to it, and so never
+    /// waits for [`Self::lock_v2_branch_mutation`]: the block pipeline begins its session on a
+    /// thread of its own while the thread that waits for it holds that lock.
+    pub fn begin_inline_merkle_v2_session_extending_head(
+        &self,
+        parent_block_number: u64,
+        parent_block_hash: H256,
+        parent_state_root: H256,
+        block_number: u64,
+        block_hash: H256,
+        expected_generation: Option<u64>,
+    ) -> Result<Box<dyn InlineMerkleV2Session + '_>, StoreError> {
+        let session = self.backend.begin_inline_merkle_v2_session_extending_head(
+            parent_block_number,
+            parent_block_hash,
+            parent_state_root,
+            block_number,
+            block_hash,
+            expected_generation,
+        );
+        self.checkpoint_under_capacity_pressure();
+        session
+    }
+
+    /// Asks for a durable checkpoint without waiting for the next forkchoice update when EthrexDB
+    /// is close to running out of room for unsealed blocks.
+    fn checkpoint_under_capacity_pressure(&self) {
+        if under_capacity_pressure(self.backend.as_ref()) {
+            self.fcu_commit_ctx.checkpoint_worker.notify();
+        }
+    }
+
+    /// Whether the Format v2 head is a block other than `(number, hash, state_root)`, so
+    /// building on that block first rolls the head back to it.
+    fn v2_head_is_not(&self, number: u64, hash: H256, state_root: H256) -> bool {
+        self.backend
+            .inline_merkle_v2_head_block()
+            .is_some_and(|head| head != (number, hash, state_root))
     }
 
     /// Current head `(block_number, block_hash, state_root)` of this Format v2 inline-Merkle backend.
@@ -8483,6 +9289,16 @@ impl Store {
     ) -> Result<Option<crate::api::InlineMerkleV2Proof>, StoreError> {
         self.backend
             .get_inline_merkle_v2_hashed_proof(state_root, account_hash, slot_hashes)
+    }
+
+    /// A reader proving accounts against the Format v2/v6 inline-Merkle state `state_root`,
+    /// which it pins until dropped, sharing the work every proof repeats among all of them.
+    /// Returns `Ok(None)` if `state_root` is unavailable or on legacy backends.
+    pub fn open_inline_merkle_v2_proof_reader(
+        &self,
+        state_root: H256,
+    ) -> Result<Option<Arc<dyn crate::api::InlineMerkleV2ProofReader>>, StoreError> {
+        self.backend.open_inline_merkle_v2_proof_reader(state_root)
     }
 
     /// Verifies that EthrexDB's durable lineage does not conflict with RocksDB's canonical genesis
@@ -8946,13 +9762,145 @@ impl Store {
         self.backend.inline_merkle_v2_unsealed_depth()
     }
 
-    /// Default FCU durable checkpoint lag (in blocks) behind `min(head, flushed_upto)`,
-    /// strictly bounded below `inline_merkle_v2_rollback_window` so FCU always advances durable
-    /// checkpoints before speculative execution can exhaust the rollback window.
+    /// Blocks that durable checkpoints leave unsealed behind `min(head, flushed_upto)`, and so
+    /// how far below the head state stays readable. Strictly below
+    /// `inline_merkle_v2_rollback_window`, so checkpoints free capacity before speculative
+    /// execution can exhaust the window.
     pub fn inline_merkle_v2_fcu_checkpoint_lag(&self) -> u64 {
-        const DEFAULT_ETHREXDB_FCU_CHECKPOINT_LAG: u64 = 16;
-        let max_fcu_lag = self.inline_merkle_v2_rollback_window().saturating_sub(1) as u64;
-        DEFAULT_ETHREXDB_FCU_CHECKPOINT_LAG.min(max_fcu_lag)
+        fcu_checkpoint_lag(self.backend.as_ref())
+    }
+
+    /// Stops the durable checkpoints that follow forkchoice updates, and those that relieve
+    /// capacity for a block being committed, until the guard drops, after waiting for the ones
+    /// in progress. Forkchoice updates made meanwhile are picked up once the guard drops.
+    ///
+    /// Must not be called while holding [`Self::lock_v2_branch_mutation`].
+    pub async fn pause_inline_merkle_v2_checkpoints(
+        &self,
+    ) -> Result<CheckpointPauseGuard, StoreError> {
+        let worker = self.fcu_commit_ctx.checkpoint_worker.clone();
+        tokio::task::spawn_blocking(move || worker.pause_and_quiesce())
+            .await
+            .map_err(|e| StoreError::Custom(format!("pause checkpoints join: {e}")))
+    }
+
+    /// Stops only the durable checkpoints that follow forkchoice updates until the guard drops,
+    /// so that tests can leave sealing to [`InlineMerkleV2CapacityRelief::relieve`].
+    #[cfg(any(test, feature = "testing"))]
+    pub async fn pause_inline_merkle_v2_checkpoint_thread_for_test(
+        &self,
+    ) -> Result<CheckpointPauseGuard, StoreError> {
+        let worker = self.fcu_commit_ctx.checkpoint_worker.clone();
+        tokio::task::spawn_blocking(move || worker.pause_thread_and_quiesce())
+            .await
+            .map_err(|e| StoreError::Custom(format!("pause checkpoints join: {e}")))
+    }
+
+    /// Prepares to commit a child of `(parent_number, parent_hash)` on EthrexDB. Call it before
+    /// the first attempt: until the returned value drops, no durable checkpoint seals past the
+    /// parent's newest canonical ancestor, so a reorg meanwhile cannot seal the parent's state
+    /// away. When EthrexDB refuses the child for lack of room above its durable checkpoint, use
+    /// [`InlineMerkleV2CapacityRelief::relieve`] before trying again.
+    pub fn inline_merkle_v2_capacity_relief(
+        &self,
+        parent_number: BlockNumber,
+        parent_hash: BlockHash,
+    ) -> InlineMerkleV2CapacityRelief<'_> {
+        InlineMerkleV2CapacityRelief {
+            store: self,
+            parent: (parent_number, parent_hash),
+            _parent_guard: self.hold_inline_merkle_v2_parent(parent_number, parent_hash),
+            pause: None,
+            durable: self.inline_merkle_v2_durable_number(),
+        }
+    }
+
+    /// Keeps durable checkpoints from sealing past the newest canonical ancestor of
+    /// `(parent_number, parent_hash)` until the guard drops, so that its children stay
+    /// committable on EthrexDB however the canonical chain moves meanwhile. That holds for
+    /// every checkpoint: those that follow forkchoice updates or relieve capacity, and those of
+    /// [`Self::flush_all_cfs`], which seals only up to that ancestor, and of
+    /// [`Self::checkpoint_inline_merkle_v2_through`] and [`Self::create_checkpoint`], which
+    /// fail with [`StoreError::CheckpointConflictsWithHeldBlock`] rather than seal past it. A
+    /// checkpoint that reserved its target before this returns may still seal past it:
+    /// [`Self::inline_merkle_v2_rollback_floor`] then covers that target already. Never waits.
+    pub fn hold_inline_merkle_v2_parent(
+        &self,
+        parent_number: BlockNumber,
+        parent_hash: BlockHash,
+    ) -> ExtendedBlockGuard {
+        self.fcu_commit_ctx
+            .checkpoint_worker
+            .hold_extended_block(parent_number, parent_hash)
+    }
+
+    fn inline_merkle_v2_durable_number(&self) -> Option<BlockNumber> {
+        self.inline_merkle_v2_durable_head_block()
+            .map(|(number, _, _)| number)
+    }
+
+    /// Seals at least the older half of the unsealed canonical blocks, never past the newest
+    /// canonical ancestor of a block held by [`Self::inline_merkle_v2_capacity_relief`], provided
+    /// `current` holds right before the target is reserved. `parent` is the block the caller
+    /// holds. Seals nothing while a pause from [`Self::pause_inline_merkle_v2_checkpoints`] or
+    /// another exclusive one is held, and such a pause waits for it. Must not be called while
+    /// holding [`Self::lock_v2_branch_mutation`].
+    fn relieve_inline_merkle_v2_capacity(
+        &self,
+        parent: (BlockNumber, BlockHash),
+        current: &dyn Fn() -> bool,
+    ) -> Result<CapacityReliefOutcome, StoreError> {
+        let worker = &self.fcu_commit_ctx.checkpoint_worker;
+        let Some(_relief) = worker.begin_relief() else {
+            return Ok(CapacityReliefOutcome::DeferredByPause);
+        };
+        self.drain_persist_worker_sync()?;
+        // Why the checkpoint was given up, if it was.
+        let refusal = std::cell::Cell::new(CapacityReliefOutcome::NoSealableBlocks);
+        let outcome =
+            self.backend
+                .checkpoint_inline_merkle_v2_canonical(&CanonicalCheckpointRequest {
+                    retain: self.inline_merkle_v2_fcu_checkpoint_lag(),
+                    relieve_capacity: true,
+                    extended_blocks: &|f| worker.with_extended_blocks(f),
+                    caller_block: Some(parent),
+                    admit: &|| {
+                        self.check_fcu_state_determinate()?;
+                        if worker.is_exclusively_paused() {
+                            refusal.set(CapacityReliefOutcome::DeferredByPause);
+                            return Ok(false);
+                        }
+                        if !current() {
+                            refusal.set(CapacityReliefOutcome::Withdrawn);
+                            return Ok(false);
+                        }
+                        Ok(true)
+                    },
+                    defer_pivot_recovery: false,
+                })?;
+        Ok(match outcome {
+            CanonicalCheckpointOutcome::Advanced(_) => CapacityReliefOutcome::Advanced,
+            CanonicalCheckpointOutcome::NothingEligible => CapacityReliefOutcome::NoSealableBlocks,
+            CanonicalCheckpointOutcome::NotAdmitted => refusal.get(),
+            CanonicalCheckpointOutcome::DeferredByContention => {
+                CapacityReliefOutcome::DeferredByContention
+            }
+        })
+    }
+
+    /// Waits until the durable checkpoints asked for so far have run, returning the error of the
+    /// last one if it failed. For tests only.
+    #[cfg(any(test, feature = "testing"))]
+    pub async fn wait_for_inline_merkle_v2_checkpoints_for_test(&self) -> Option<String> {
+        let worker = self.fcu_commit_ctx.checkpoint_worker.clone();
+        tokio::task::spawn_blocking(move || worker.wait_until_idle())
+            .await
+            .unwrap_or_else(|err| Some(format!("join: {err}")))
+    }
+
+    #[cfg(all(test, feature = "ethrexdb"))]
+    pub(crate) fn checkpoint_worker(&self) -> &Arc<CheckpointWorker> {
+        &self.checkpoint_worker.0
     }
 
     /// Acquire the exclusive Format v2 branch-mutation lock when running on inline-Merkle v2
@@ -8960,7 +9908,7 @@ impl Store {
     /// execution/commit, rollback, canonical FCU publication, and checkpoint target selection.
     pub fn lock_v2_branch_mutation(
         &self,
-    ) -> Result<Option<std::sync::MutexGuard<'_, ()>>, StoreError> {
+    ) -> Result<Option<crate::api::V2BranchGuard<'_>>, StoreError> {
         self.backend.lock_v2_branch_mutation()
     }
 
@@ -8998,26 +9946,42 @@ impl Store {
 
     /// Atomically roll back 1 block iff the current Format v2 head matches `(block_number,
     /// block_hash, state_root)` and is still unsealed.
+    ///
+    /// Runs under [`Self::lock_v2_branch_mutation`], taking it unless the calling thread already
+    /// holds it.
     pub fn rollback_inline_merkle_v2_if_head(
         &self,
         block_number: u64,
         block_hash: H256,
         state_root: H256,
     ) -> Result<bool, StoreError> {
-        self.backend
-            .rollback_inline_merkle_v2_if_head(block_number, block_hash, state_root)
+        let rolled_back =
+            self.backend
+                .rollback_inline_merkle_v2_if_head(block_number, block_hash, state_root);
+        // Rolling back drops the overlay above the new head, which may hold the head's state.
+        if !matches!(rolled_back, Ok(false)) {
+            self.latest_block_header.forget_state_root_on_disk();
+        }
+        rolled_back
     }
 
     /// Roll back the Format v2 active head to an ancestor `(block_number, block_hash, state_root)`
     /// inside the unsealed reorg window.
+    ///
+    /// Runs under [`Self::lock_v2_branch_mutation`], taking it unless the calling thread already
+    /// holds it.
     pub fn rollback_inline_merkle_v2_to_block(
         &self,
         block_number: u64,
         block_hash: H256,
         state_root: H256,
     ) -> Result<(), StoreError> {
-        self.backend
-            .rollback_inline_merkle_v2_to_block(block_number, block_hash, state_root)
+        let rolled_back =
+            self.backend
+                .rollback_inline_merkle_v2_to_block(block_number, block_hash, state_root);
+        // Rolling back drops the overlays above the new head, which may hold the head's state.
+        self.latest_block_header.forget_state_root_on_disk();
+        rolled_back
     }
 
     /// Returns `true` iff `header` is a validated block whose ancestor chain reaches an
@@ -9133,7 +10097,15 @@ impl Store {
     }
 
     /// Advance Format v2 durable checkpoint through a validated, durable canonical `block_hash`.
+    /// Fails with [`StoreError::CheckpointConflictsWithHeldBlock`], sealing nothing, while that
+    /// would seal past the newest canonical ancestor of a block held with
+    /// [`Self::hold_inline_merkle_v2_parent`].
+    ///
+    /// Drains the persist worker first: a forkchoice update returns before the worker has
+    /// written its blocks, and a checkpoint seals only blocks already flushed, so one taken
+    /// right after the update would otherwise seal nothing.
     pub fn checkpoint_inline_merkle_v2_through(&self, block_hash: H256) -> Result<(), StoreError> {
+        self.drain_persist_worker_sync()?;
         self.backend.checkpoint_inline_merkle_v2_through(block_hash)
     }
 
@@ -9257,7 +10229,11 @@ impl Store {
             verify_merkle_after_load,
             accounts,
             slot_opener,
-        )?;
+        );
+        // The live database may have been replaced, even by a load that failed, so the head's
+        // state may no longer be held.
+        self.latest_block_header.forget_state_root_on_disk();
+        let root = root?;
         if let Ok(mut guard) = self.v2_validated_blocks.write() {
             guard.clear();
         }
@@ -9283,7 +10259,11 @@ impl Store {
             verify_merkle_after_load,
             accounts,
             slot_opener,
-        )?;
+        );
+        // The live database may have been replaced, even by a load that failed, so the head's
+        // state may no longer be held.
+        self.latest_block_header.forget_state_root_on_disk();
+        let root = root?;
         if let Ok(mut guard) = self.v2_validated_blocks.write() {
             guard.clear();
         }
@@ -9309,7 +10289,11 @@ impl Store {
                 expected_state_root,
                 verify_merkle_after_load,
                 source,
-            )?;
+            );
+        // The live database may have been replaced, even by a load that failed, so the head's
+        // state may no longer be held.
+        self.latest_block_header.forget_state_root_on_disk();
+        let root = root?;
         if let Ok(mut guard) = self.v2_validated_blocks.write() {
             guard.clear();
         }
@@ -9356,16 +10340,58 @@ impl Store {
         )
     }
 
+    /// Open an incremental, thread-safe Format v6 sharded bulk-load session backed by a private
+    /// temporary staging file.
+    pub fn open_inline_merkle_v2_sharded_bulk_session(
+        &self,
+        shard_ranges: &[(u8, u8)],
+    ) -> Result<Box<dyn crate::api::ShardedBulkLoadSession>, StoreError> {
+        self.backend
+            .open_inline_merkle_v2_sharded_bulk_session(shard_ranges)
+    }
+
+    /// Finalize an incremental sharded bulk-load session into an off-line verified staged pivot
+    /// handle ready for [`Self::activate_staged_inline_merkle_v2_pivot`].
+    pub fn finish_inline_merkle_v2_sharded_bulk_session(
+        &self,
+        session: Box<dyn crate::api::ShardedBulkLoadSession>,
+        block_number: u64,
+        block_hash: H256,
+        expected_state_root: Option<H256>,
+    ) -> Result<Box<dyn crate::api::StagedInlineMerkleV2Pivot>, StoreError> {
+        self.backend.finish_inline_merkle_v2_sharded_bulk_session(
+            session,
+            block_number,
+            block_hash,
+            expected_state_root,
+        )
+    }
+
+    /// Opaque per-instance ownership token for this store's backing [`StorageBackend`].
+    pub fn backend_instance_token(&self) -> Option<Arc<()>> {
+        self.backend.backend_instance_token()
+    }
+
+    /// Flush and cryptographically verify every persisted `CodeSlab` record directly from disk
+    /// (bypassing the in-memory SIEVE cache). No-op on backends without `CodeSlab`.
+    pub fn scrub_code_slab_on_disk(&self) -> Result<(), StoreError> {
+        self.backend.scrub_code_slab_on_disk()
+    }
+
     /// Atomically activate a staged inline-Merkle v2 pivot handle into the live database (keeping
     /// the durable pivot manifest and `.prev` backup until [`Self::complete_pivot_installation`]).
     pub fn activate_staged_inline_merkle_v2_pivot(
         &self,
         staged: Box<dyn crate::api::StagedInlineMerkleV2Pivot>,
     ) -> Result<H256, StoreError> {
+        let _checkpoint_pause = self.fcu_commit_ctx.checkpoint_worker.pause_and_quiesce();
         let _gen_guard = FkvTableGenGuard::enter(&self.fkv_table_gen);
         let root = self
             .backend
-            .activate_staged_inline_merkle_v2_pivot(staged, true)?;
+            .activate_staged_inline_merkle_v2_pivot(staged, true);
+        // The live database was replaced, so the head's state may no longer be held.
+        self.latest_block_header.forget_state_root_on_disk();
+        let root = root?;
         if let Ok(mut guard) = self.v2_validated_blocks.write() {
             guard.clear();
         }
@@ -9375,8 +10401,12 @@ impl Store {
     /// Restore the live inline-Merkle v2 database from its pending `.prev` backup after a
     /// confirmed-not-landed RocksDB canonical publication failure.
     pub fn rollback_pending_pivot_installation(&self) -> Result<(), StoreError> {
+        let _checkpoint_pause = self.fcu_commit_ctx.checkpoint_worker.pause_and_quiesce();
         let _gen_guard = FkvTableGenGuard::enter(&self.fkv_table_gen);
-        self.backend.rollback_pending_pivot_installation()?;
+        let restored = self.backend.rollback_pending_pivot_installation();
+        // The live database was replaced, so the head's state may no longer be held.
+        self.latest_block_header.forget_state_root_on_disk();
+        restored?;
         if let Ok(mut guard) = self.v2_validated_blocks.write() {
             guard.clear();
         }
@@ -9563,6 +10593,11 @@ impl Store {
         commit_depth: Option<usize>,
         wait_for_flush: bool,
     ) -> Result<(), StoreError> {
+        if self.read_only {
+            return Err(StoreError::Custom(
+                "cannot persist block updates: store opened read-only".to_string(),
+            ));
+        }
         self.trie_commits.check_determinate()?;
         if !wait_for_flush {
             // Surface any deferred failure from the prior async flush before staging new data.
@@ -9747,6 +10782,310 @@ impl Store {
     ///
     /// Production callers that need to override storage tunables (e.g. the RocksDB
     /// block cache size from a CLI option) should use [`Store::new_with_config`].
+    /// Opens an existing persistent datadir strictly read-only with zero writes to disk.
+    ///
+    /// Automatically detects EthrexDB Hybrid (`ethrexdb.dat` present, mounted with `O_RDONLY` +
+    /// `flock(LOCK_SH | LOCK_NB)`) vs. legacy RocksDB (`RocksDBBackend::open_read_only`).
+    #[cfg(feature = "rocksdb")]
+    pub fn open_read_only(path: impl AsRef<Path>) -> Result<Self, StoreError> {
+        Self::open_read_only_with_config(path, StoreConfig::default())
+    }
+
+    /// Opens an existing persistent datadir strictly read-only using the supplied [`StoreConfig`].
+    #[cfg(feature = "rocksdb")]
+    pub fn open_read_only_with_config(
+        path: impl AsRef<Path>,
+        config: StoreConfig,
+    ) -> Result<Self, StoreError> {
+        let db_path = path.as_ref().to_path_buf();
+        // Pre-check before acquiring the lock so passing a nonexistent or non-DB directory fails
+        // immediately without creating `.ethrex_datadir.lock` in an unrelated directory.
+        let pre_ethrexdb = db_path
+            .join(crate::ETHREXDB_STATE_FILENAME)
+            .try_exists()
+            .map_err(|e| {
+                StoreError::Custom(format!(
+                    "failed to stat {}/{}: {e}",
+                    db_path.display(),
+                    crate::ETHREXDB_STATE_FILENAME
+                ))
+            })?;
+        let pre_rocksdb = db_path.join("CURRENT").try_exists().map_err(|e| {
+            StoreError::Custom(format!("failed to stat {}/CURRENT: {e}", db_path.display()))
+        })?;
+        if !pre_ethrexdb && !pre_rocksdb {
+            return Err(StoreError::Custom(format!(
+                "datadir {} does not contain an EthrexDB ({}) or RocksDB (CURRENT) database",
+                db_path.display(),
+                crate::ETHREXDB_STATE_FILENAME
+            )));
+        }
+
+        // Acquire a shared OS lock on `.ethrex_datadir.lock` BEFORE authoritative layout
+        // detection and database opening so live writers (`DatadirLock` / `Store::new` `LOCK_EX`),
+        // legacy RocksDB datadirs, and startup self-heal/migration are strictly coordinated.
+        let read_only_datadir_lock: Arc<dyn std::any::Any + Send + Sync> =
+            Arc::new(ReadOnlyDatadirLock::try_acquire_shared(&db_path)?);
+
+        // Re-detect the backend authoritatively under the held shared lock using `try_exists` and
+        // reject incomplete/ambiguous EthrexDB layouts.
+        let has_ethrexdb = db_path
+            .join(crate::ETHREXDB_STATE_FILENAME)
+            .try_exists()
+            .map_err(|e| {
+                StoreError::Custom(format!(
+                    "failed to stat {}/{}: {e}",
+                    db_path.display(),
+                    crate::ETHREXDB_STATE_FILENAME
+                ))
+            })?;
+        let has_rocksdb = db_path.join("CURRENT").try_exists().map_err(|e| {
+            StoreError::Custom(format!("failed to stat {}/CURRENT: {e}", db_path.display()))
+        })?;
+        let mut has_any_ethrexdb_artifact = has_ethrexdb;
+        if !has_ethrexdb {
+            let entries = std::fs::read_dir(&db_path).map_err(|e| {
+                StoreError::Custom(format!("failed to read datadir {}: {e}", db_path.display()))
+            })?;
+            for entry in entries {
+                let entry = entry.map_err(|e| {
+                    StoreError::Custom(format!(
+                        "failed to inspect entry in datadir {}: {e}",
+                        db_path.display()
+                    ))
+                })?;
+                if entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(crate::is_ethrexdb_presence_filename)
+                {
+                    has_any_ethrexdb_artifact = true;
+                    break;
+                }
+            }
+        }
+        if !has_ethrexdb && has_any_ethrexdb_artifact {
+            return Err(StoreError::Custom(format!(
+                "datadir {} contains incomplete EthrexDB artifacts without {}; refusing to mount as RocksDB",
+                db_path.display(),
+                crate::ETHREXDB_STATE_FILENAME
+            )));
+        }
+        if !has_ethrexdb && !has_rocksdb {
+            return Err(StoreError::Custom(format!(
+                "datadir {} does not contain an EthrexDB ({}) or RocksDB (CURRENT) database",
+                db_path.display(),
+                crate::ETHREXDB_STATE_FILENAME
+            )));
+        }
+
+        #[cfg(feature = "ethrexdb")]
+        let raw_backend: Arc<dyn StorageBackend> = if has_ethrexdb {
+            Arc::new(EthrexDbHybridBackend::open_read_only(
+                &db_path,
+                &config.ethrexdb,
+            )?)
+        } else {
+            Arc::new(RocksDBBackend::open_read_only(&db_path)?)
+        };
+
+        #[cfg(not(feature = "ethrexdb"))]
+        let raw_backend: Arc<dyn StorageBackend> = {
+            if has_ethrexdb {
+                return Err(StoreError::Custom(format!(
+                    "datadir {} contains EthrexDB state (ethrexdb.dat); rebuild with `--features ethrexdb` to mount it read-only",
+                    db_path.display()
+                )));
+            }
+            Arc::new(RocksDBBackend::open_read_only(&db_path)?)
+        };
+
+        // Tie the shared datadir lock's lifetime to `ReadOnlyBackend` (and every read view it
+        // hands out) so escaping views/tries/tasks cannot release `LOCK_SH` before all handles drop.
+        let backend: Arc<dyn StorageBackend> =
+            Arc::new(crate::backend::read_only::ReadOnlyBackend::with_lock_guard(
+                raw_backend,
+                read_only_datadir_lock,
+            ));
+
+        let mut store = Self::from_backend_inner_with_options(
+            backend,
+            db_path,
+            DB_COMMIT_THRESHOLD,
+            config.persist_channel_capacity,
+            strict_fkv_wipe_clean_enabled(),
+            true,
+            true,
+        )?;
+        store.uses_cow_snapshots = false;
+        let code_cache_size = config.code_cache_size.unwrap_or(64 * 1024 * 1024);
+        store.account_code_cache = Arc::new(ShardedCodeCache::new(code_cache_size));
+
+        // Hydrate in-memory ChainConfig strictly read-only, failing closed on missing or malformed
+        // metadata instead of silently falling back to `ChainConfig::default()`.
+        let cfg_bytes = store
+            .backend
+            .begin_read()?
+            .get(CHAIN_DATA, &chain_data_key(ChainDataIndex::ChainConfig))?
+            .ok_or_else(|| {
+                StoreError::Custom(
+                    "read-only datadir is missing persisted ChainConfig metadata".to_string(),
+                )
+            })?;
+        let cfg = serde_json::from_slice::<ChainConfig>(&cfg_bytes).map_err(|e| {
+            StoreError::Custom(format!(
+                "failed to deserialize ChainConfig from read-only datadir: {e}"
+            ))
+        })?;
+        store.chain_config = Arc::new(cfg);
+
+        // Reject datadirs left mid-Snap-recovery (partially overwritten tries cannot be safely
+        // mounted read-only).
+        if store.snap_recovery_latched.load(Ordering::Acquire) {
+            return Err(StoreError::Custom(
+                "datadir has an interrupted Snap recovery marker; start and cleanly shut down the node to complete recovery before mounting read-only".to_string(),
+            ));
+        }
+
+        // Hydrate and validate durable canonical head + state availability strictly read-only.
+        let latest = store
+            .backend
+            .begin_read()?
+            .get(
+                CHAIN_DATA,
+                &chain_data_key(ChainDataIndex::LatestBlockNumber),
+            )?
+            .map(decode_block_number)
+            .transpose()?
+            .ok_or(StoreError::MissingLatestBlockNumber)?;
+        let marker = store.read_flushed_upto_opt()?;
+        let durable_limit = match marker {
+            Some(flushed) => flushed.min(latest),
+            None => latest,
+        };
+
+        if store.backend.is_inline_merkle_v2() {
+            let (db_head_num, db_head_hash, db_head_root) =
+                store.backend.inline_merkle_v2_head_block().ok_or_else(|| {
+                    StoreError::Custom(
+                        "EthrexDB read-only mount missing inline-Merkle v2 head block".to_string(),
+                    )
+                })?;
+            // Bound canonical lookup strictly by the durable history height (`durable_limit`) so
+            // stale canonical mappings above `LatestBlockNumber` or `flushed_upto` are rejected.
+            if db_head_num > durable_limit {
+                return Err(StoreError::Custom(format!(
+                    "EthrexDB durable head #{db_head_num} exceeds durable canonical history height #{durable_limit} (latest=#{latest})"
+                )));
+            }
+            // Authenticate the canonical block-number index directly from disk (bypassing the
+            // uninitialized `latest_block_header` cache) and cryptographically recompute the
+            // header hash rather than trusting any cached header hash.
+            let canonical_hash = store
+                .load_canonical_block_hash(db_head_num)?
+                .ok_or_else(|| {
+                    StoreError::Custom(format!(
+                        "EthrexDB durable head (#{db_head_num}, {db_head_hash:#x}) has no canonical block hash mapping in history"
+                    ))
+                })?;
+            if canonical_hash != db_head_hash {
+                return Err(StoreError::Custom(format!(
+                    "EthrexDB durable head (#{db_head_num}, {db_head_hash:#x}) disagrees with canonical history mapping ({canonical_hash:#x})"
+                )));
+            }
+            let header = store
+                .load_block_header_by_hash(canonical_hash)?
+                .ok_or_else(|| {
+                    StoreError::Custom(format!(
+                        "EthrexDB durable head (#{db_head_num}, {db_head_hash:#x}) has no matching canonical header in history"
+                    ))
+                })?;
+            let computed_hash = header.compute_block_hash(&ethrex_crypto::NativeCrypto);
+            if header.number != db_head_num
+                || computed_hash != canonical_hash
+                || header.state_root != db_head_root
+            {
+                return Err(StoreError::Custom(format!(
+                    "EthrexDB durable head (#{db_head_num}, {db_head_hash:#x}, root {db_head_root:#x}) disagrees with canonical history header (#{}, {computed_hash:#x}, root {:#x})",
+                    header.number, header.state_root
+                )));
+            }
+            if db_head_num > 0 {
+                let hash_key = computed_hash.encode_to_vec();
+                let has_body = store
+                    .backend
+                    .get_pinned_with(BODIES, &hash_key, &mut |_| {})?;
+                if !has_body {
+                    return Err(StoreError::Custom(format!(
+                        "EthrexDB durable head (#{db_head_num}, {computed_hash:#x}) is missing its canonical block body in history"
+                    )));
+                }
+            }
+            store.latest_block_header.update(header.clone());
+            store.latest_block_header.commit_canonical(header);
+        } else {
+            let mut head = durable_limit;
+            let mut resolved = None;
+            loop {
+                // Read canonical mapping directly from disk so genesis (`head == 0`) bypasses
+                // the uninitialized `latest_block_header` cache (`BlockHeader::default()`).
+                if let Some(canonical_hash) = store.load_canonical_block_hash(head)?
+                    && let Some(header) = store.load_block_header_by_hash(canonical_hash)?
+                {
+                    let computed_hash = header.compute_block_hash(&ethrex_crypto::NativeCrypto);
+                    let header_ok = header.number == head && computed_hash == canonical_hash;
+                    let body_ok = if head > 0 {
+                        let hash_key = computed_hash.encode_to_vec();
+                        store
+                            .backend
+                            .get_pinned_with(BODIES, &hash_key, &mut |_| {})?
+                    } else {
+                        true
+                    };
+                    let state_ok = header_ok && store.has_state_root(header.state_root)?;
+                    if header_ok && body_ok && state_ok {
+                        resolved = Some(header);
+                        break;
+                    }
+                }
+                if head == 0 {
+                    break;
+                }
+                head -= 1;
+            }
+            let header = resolved.ok_or_else(|| {
+                StoreError::Custom(format!(
+                    "no durable block with available state root found in read-only datadir (latest={latest})"
+                ))
+            })?;
+            store.latest_block_header.update(header.clone());
+            store.latest_block_header.commit_canonical(header);
+        }
+        Ok(store)
+    }
+
+    /// Returns `true` when this [`Store`] was opened strictly read-only via
+    /// [`Store::open_read_only`] / [`Store::open_read_only_with_config`].
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
+    /// Returns the number of background writer threads owned by this [`Store`] (`0` on read-only
+    /// mounts).
+    #[doc(hidden)]
+    pub fn background_thread_count(&self) -> usize {
+        self.background_threads.list.len()
+    }
+
+    /// Returns a restricted, lock-retaining [`crate::ReadOnlyEthrexDb`] handle when this store
+    /// was opened strictly read-only on an EthrexDB hybrid datadir.
+    #[cfg(feature = "ethrexdb")]
+    pub fn read_only_ethrexdb(&self) -> Option<crate::ReadOnlyEthrexDb> {
+        self.read_only
+            .then(|| self.backend.read_only_ethrexdb())
+            .flatten()
+    }
+
     pub fn new(path: impl AsRef<Path>, engine_type: EngineType) -> Result<Self, StoreError> {
         Self::new_with_config(path, engine_type, StoreConfig::default())
     }
@@ -9783,18 +11122,24 @@ impl Store {
                 code_cache_size_for(memory_limit)
             }
         });
+        let flat_cache_mib_config = config.ethrexdb.flat_cache_mib;
         let mut store = Self::open_with_config(path, engine_type, config)?;
         // Nothing has read through the store yet, so the cache is still empty.
         store.account_code_cache = Arc::new(ShardedCodeCache::new(code_cache_size));
         info!(cache_bytes = code_cache_size, "sized bytecode cache");
         // In-memory stores serve tests and tools, which opt in to the flat state cache.
         if engine_type != EngineType::InMemory {
-            store.flat_state_cache_budget = if is_ethrexdb
-                && let Ok(mib_str) = std::env::var("ETHREXDB_FLAT_CACHE_MIB")
-                && let Ok(mib) = mib_str.trim().parse::<usize>()
-            {
+            let flat_cache_mib_override = if is_ethrexdb {
+                std::env::var("ETHREXDB_FLAT_CACHE_MIB")
+                    .ok()
+                    .and_then(|s| s.trim().parse::<usize>().ok())
+                    .or(flat_cache_mib_config)
+            } else {
+                None
+            };
+            store.flat_state_cache_budget = if let Some(mib) = flat_cache_mib_override {
                 let total = mib.saturating_mul(1024 * 1024);
-                let slot_bytes = (total * 3) / 4;
+                let slot_bytes = (total / 4).saturating_mul(3);
                 FlatStateCacheBudget {
                     slot_bytes,
                     account_bytes: total.saturating_sub(slot_bytes),
@@ -9822,32 +11167,86 @@ impl Store {
     ) -> Result<Self, StoreError> {
         let db_path = path.as_ref().to_path_buf();
 
-        // Refuse opening an existing EthrexDB hybrid datadir through the legacy RocksDB backend
-        // (even in binaries compiled without `--features ethrexdb`) so operators can never
-        // silently run legacy RocksDB recovery against hybrid metadata.
+        // Pre-check before acquiring the exclusive lock so incompatible/legacy/mismatched
+        // datadirs fail fast without creating `.ethrex_datadir.lock` in untouched directories.
         #[cfg(feature = "rocksdb")]
-        if engine_type == EngineType::RocksDB
-            && std::fs::read_dir(&db_path)
-                .ok()
-                .into_iter()
-                .flatten()
-                .flatten()
-                .any(|entry| {
-                    entry
-                        .file_name()
-                        .to_str()
-                        .is_some_and(crate::is_ethrexdb_presence_filename)
-                })
-        {
-            return Err(StoreError::Custom(format!(
-                "datadir {} contains EthrexDB hybrid state (ethrexdb.dat); refusing to open with legacy RocksDB backend (build with --features ethrexdb and set ETHREX_STORAGE_BACKEND=ethrexdb)",
-                db_path.display()
-            )));
-        }
+        let reject_ethrexdb_on_rocksdb = |dir: &Path, strict_io: bool| -> Result<(), StoreError> {
+            if engine_type != EngineType::RocksDB {
+                return Ok(());
+            }
+            let entries = match std::fs::read_dir(dir) {
+                Ok(entries) => entries,
+                Err(_err) if !strict_io => return Ok(()),
+                Err(err) => {
+                    return Err(StoreError::Custom(format!(
+                        "failed to inspect datadir {} for EthrexDB artifacts: {err}",
+                        dir.display()
+                    )));
+                }
+            };
+            for entry in entries {
+                let entry = match entry {
+                    Ok(entry) => entry,
+                    Err(_err) if !strict_io => continue,
+                    Err(err) => {
+                        return Err(StoreError::Custom(format!(
+                            "failed to read entry in datadir {}: {err}",
+                            dir.display()
+                        )));
+                    }
+                };
+                if entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(crate::is_ethrexdb_presence_filename)
+                {
+                    return Err(StoreError::Custom(format!(
+                        "datadir {} contains EthrexDB hybrid state (ethrexdb.dat); refusing to open with legacy RocksDB backend (build with --features ethrexdb and set ETHREX_STORAGE_BACKEND=ethrexdb)",
+                        dir.display()
+                    )));
+                }
+            }
+            Ok(())
+        };
+        #[cfg(feature = "rocksdb")]
+        reject_ethrexdb_on_rocksdb(&db_path, false)?;
+
+        #[cfg(feature = "rocksdb")]
+        let mut exclusive_datadir_lock: Option<Arc<dyn std::any::Any + Send + Sync>> = None;
 
         if engine_type != EngineType::InMemory {
-            let version = read_store_schema_version(&db_path)?;
+            let pre_version = read_store_schema_version(&db_path)?;
+            match pre_version {
+                None if db_path.exists() && dir_contains_legacy_db(&db_path)? => {
+                    return Err(StoreError::NotFoundDBVersion);
+                }
+                Some(v) if !(1..=STORE_SCHEMA_VERSION).contains(&v) => {
+                    return Err(StoreError::IncompatibleDBVersion {
+                        found: v,
+                        expected: STORE_SCHEMA_VERSION,
+                    });
+                }
+                #[cfg(all(feature = "rocksdb", feature = "ethrexdb"))]
+                Some(v)
+                    if v < STORE_SCHEMA_VERSION && engine_type == EngineType::EthrexDbHybrid =>
+                {
+                    return Err(StoreError::Custom(format!(
+                        "cannot migrate legacy RocksDB schema v{v} directly into EthrexDB hybrid backend; start with a fresh EthrexDB datadir"
+                    )));
+                }
+                _ => {}
+            }
 
+            // Acquire (or share via outer CLI `DatadirLock`) the exclusive OS lock BEFORE
+            // authoritative layout/schema inspection, metadata initialization, migrations, or
+            // backend opening so no two writers or a writer and a read-only mount can race.
+            #[cfg(feature = "rocksdb")]
+            let lock = acquire_or_share_exclusive_datadir_lock(&db_path)?;
+            #[cfg(feature = "rocksdb")]
+            reject_ethrexdb_on_rocksdb(&db_path, true)?;
+
+            // Authoritative re-check of schema version strictly under the exclusive lock.
+            let version = read_store_schema_version(&db_path)?;
             match version {
                 None if db_path.exists() && dir_contains_legacy_db(&db_path)? => {
                     // Pre-metadata DB — cannot migrate safely
@@ -9887,13 +11286,13 @@ impl Store {
                             "cannot migrate legacy RocksDB schema v{v} directly into EthrexDB hybrid backend; start with a fresh EthrexDB datadir"
                         )));
                     }
-                    // Open backend, run migrations, then drop obsolete CFs.
+                    // Open backend, attach the exclusive datadir lock directly to the backend,
+                    // run migrations, then drop obsolete CFs.
                     // Cleanup must happen AFTER migrations so legacy CFs (e.g.
                     // `receipts`) are still readable during the migration.
-                    let rocksdb = Arc::new(RocksDBBackend::open(
-                        &path,
-                        config.rocksdb_block_cache_size,
-                    )?);
+                    let rocksdb = RocksDBBackend::open(&path, config.rocksdb_block_cache_size)?;
+                    rocksdb.set_exclusive_datadir_lock(lock);
+                    let rocksdb = Arc::new(rocksdb);
                     crate::migrations::run_pending_migrations(rocksdb.as_ref(), &db_path, v)?;
                     rocksdb.drop_obsolete_cfs(&path);
                     let backend: Arc<dyn crate::api::StorageBackend> = rocksdb;
@@ -9913,12 +11312,19 @@ impl Store {
                     // engine type and the outer guard excludes it.
                 }
             }
+            #[cfg(feature = "rocksdb")]
+            {
+                exclusive_datadir_lock = Some(lock);
+            }
         }
 
         match engine_type {
             #[cfg(feature = "rocksdb")]
             EngineType::RocksDB => {
                 let rocksdb = RocksDBBackend::open(&path, config.rocksdb_block_cache_size)?;
+                if let Some(lock) = exclusive_datadir_lock {
+                    rocksdb.set_exclusive_datadir_lock(lock);
+                }
                 rocksdb.drop_obsolete_cfs(&path);
                 let backend: Arc<dyn StorageBackend> = Arc::new(rocksdb);
                 let mut store = Self::from_backend(
@@ -9932,7 +11338,14 @@ impl Store {
             }
             #[cfg(feature = "ethrexdb")]
             EngineType::EthrexDbHybrid => {
-                let hybrid = EthrexDbHybridBackend::open(&path, config.rocksdb_block_cache_size)?;
+                let mut hybrid = EthrexDbHybridBackend::open_with_config(
+                    &path,
+                    config.rocksdb_block_cache_size,
+                    &config.ethrexdb,
+                )?;
+                if let Some(lock) = exclusive_datadir_lock {
+                    hybrid.set_exclusive_datadir_lock(lock);
+                }
                 let backend: Arc<dyn StorageBackend> = Arc::new(hybrid);
                 let mut store = Self::from_backend(
                     backend,
@@ -9972,6 +11385,7 @@ impl Store {
             DEFAULT_PERSIST_CHANNEL_CAPACITY,
             strict_fkv_wipe_clean_enabled(),
             false,
+            false,
         )
     }
 
@@ -10004,6 +11418,7 @@ impl Store {
             persist_channel_capacity,
             strict_fkv_wipe_clean,
             true,
+            false,
         )
     }
 
@@ -10014,11 +11429,17 @@ impl Store {
         persist_channel_capacity: usize,
         strict_fkv_wipe_clean: bool,
         allow_disk_root_cache: bool,
+        read_only: bool,
     ) -> Result<Self, StoreError> {
         debug!("Initializing Store with {commit_threshold} in-memory diff-layers");
         let (fkv_tx, fkv_rx) = std::sync::mpsc::sync_channel(0);
         let persist_cap = persist_channel_capacity.max(1); // clamp: 0 would be a rendezvous channel
-        let (persist_tx, persist_rx) = std::sync::mpsc::sync_channel(persist_cap);
+        let (persist_tx_raw, persist_rx) = if read_only {
+            (None, None)
+        } else {
+            let (tx, rx) = std::sync::mpsc::sync_channel(persist_cap);
+            (Some(tx), Some(rx))
+        };
 
         let (
             last_written,
@@ -10122,7 +11543,7 @@ impl Store {
             safe_commit_root.clone(),
         ))));
         let block_data_buffer = Arc::new(RwLock::new(initial_buffer));
-        let persist_tx = Arc::new(Mutex::new(Some(persist_tx)));
+        let persist_tx = Arc::new(Mutex::new(persist_tx_raw));
         let fcu_epoch = Arc::new(AtomicU64::new(0));
         let fcu_epoch_waiters = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let fcu_epoch_tx = Arc::new(tokio::sync::watch::Sender::new(0));
@@ -10142,9 +11563,34 @@ impl Store {
             Arc::new(std::sync::atomic::AtomicBool::new(has_snap_recovery_marker));
         let fcu_state_indeterminate = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let fcu_commit_gen = Arc::new(AtomicU64::new(0));
-        let trie_commits = Arc::new(TrieCommits::new(allow_disk_root_cache));
+        let trie_commits = Arc::new(TrieCommits::new(
+            allow_disk_root_cache,
+            Arc::downgrade(&latest_block_header.current),
+        ));
         let fkv_table_gen = Arc::new(AtomicU64::new(0));
         let v2_validated_blocks = Arc::new(RwLock::new(V2ValidatedBlocks::default()));
+        let checkpoint_worker = Arc::new(CheckpointWorker::new(
+            backend.clone(),
+            {
+                let persist_tx = persist_tx.clone();
+                Box::new(move || drain_persist_worker(&persist_tx))
+            },
+            {
+                let fcu_state_indeterminate = fcu_state_indeterminate.clone();
+                let trie_commits = trie_commits.clone();
+                Box::new(move || {
+                    check_canonical_state_determinate(&fcu_state_indeterminate, &trie_commits)
+                })
+            },
+            {
+                let latest_block_header = latest_block_header.clone();
+                Box::new(move || latest_block_header.get().number)
+            },
+            read_only,
+        ));
+        // Explicit checkpoints, flushes and database copies respect the blocks held for
+        // commits too, not only the checkpoints this worker asks for.
+        backend.set_inline_merkle_v2_extended_blocks(checkpoint_worker.extended_blocks_source());
         let fcu_commit_ctx = Arc::new(FcuCommitContext {
             backend: backend.clone(),
             latest_block_header: latest_block_header.clone(),
@@ -10170,14 +11616,21 @@ impl Store {
             flatkeyvalue_control_tx: fkv_tx.clone(),
             fkv_table_gen: fkv_table_gen.clone(),
             v2_validated_blocks: v2_validated_blocks.clone(),
+            checkpoint_worker: checkpoint_worker.clone(),
         });
         let mut store = Self {
-            db_path,
+            db_path: Arc::new(db_path),
             #[cfg(unix)]
             datadir_fd,
+            bg_flush_guard: Arc::new(BgFlushGuard::new()),
+            checkpoint_worker: Arc::new(CheckpointWorkerOwner(checkpoint_worker)),
+            pending_canonical_wal_sync: Arc::new(AtomicBool::new(false)),
+            pending_pivot_manifest: Arc::new(Mutex::new(None)),
+            canonical_wal_finalize_lock: Arc::new(Mutex::new(())),
             backend,
             uses_cow_snapshots: true,
-            chain_config: Default::default(),
+            read_only,
+            chain_config: Arc::new(ChainConfig::default()),
             latest_block_header,
             recent_headers,
             recent_body_hashes,
@@ -10218,6 +11671,7 @@ impl Store {
             )),
             deep_reorg_marker_active,
             deep_reorg_marker_lock,
+            displaced_trie_cache: Arc::default(),
             #[cfg(test)]
             overlay_swap_hook: Arc::default(),
             fkv_table_gen,
@@ -10235,6 +11689,7 @@ impl Store {
             safe_commit_root,
             journal_pruning_paused,
             sync_status_changed,
+            witness_cache: Arc::default(),
             canonical,
             background_threads: Default::default(),
             #[cfg(any(test, feature = "testing"))]
@@ -10260,6 +11715,13 @@ impl Store {
                 }
             }
         }
+        let Some(persist_rx) = persist_rx else {
+            drop(fkv_rx);
+            store.background_threads = Arc::new(ThreadList {
+                list: background_threads,
+            });
+            return Ok(store);
+        };
         let backend_clone = store.backend.clone();
         let last_computed_fkv = store.last_computed_flatkeyvalue.clone();
         let fkv_complete_clone = store.fkv_complete.clone();
@@ -10327,6 +11789,7 @@ impl Store {
         let persist_deep_reorg_marker_lock = store.deep_reorg_marker_lock.clone();
         let persist_fkv_table_gen = store.fkv_table_gen.clone();
         let persist_fkv_rebuild = store.fkv_rebuild_required.clone();
+        let persist_latest_block_header = store.latest_block_header.clone();
         let persist_last_flush_error = store.last_flush_error.clone();
         let persist_stats = store.persist_stats.clone();
         background_threads.push(std::thread::spawn(move || {
@@ -10370,6 +11833,7 @@ impl Store {
                             deep_reorg_marker_lock: &persist_deep_reorg_marker_lock,
                             table_gen: &persist_fkv_table_gen,
                             rebuild_required: &persist_fkv_rebuild,
+                            latest_block_header: &persist_latest_block_header,
                         }),
                         &trie,
                         root,
@@ -10521,6 +11985,7 @@ impl Store {
                                     deep_reorg_marker_lock: &persist_deep_reorg_marker_lock,
                                     table_gen: &persist_fkv_table_gen,
                                     rebuild_required: &persist_fkv_rebuild,
+                                    latest_block_header: &persist_latest_block_header,
                                 }),
                                 bp.parent_state_root,
                                 effective_commit_depth,
@@ -10597,6 +12062,7 @@ impl Store {
                                         deep_reorg_marker_lock: &persist_deep_reorg_marker_lock,
                                         table_gen: &persist_fkv_table_gen,
                                         rebuild_required: &persist_fkv_rebuild,
+                                        latest_block_header: &persist_latest_block_header,
                                     }),
                                     &trie,
                                     root,
@@ -10629,6 +12095,11 @@ impl Store {
                     Ok(PersistMessage::FlushAndPing(ack)) => {
                         // Serialized drain + block-data flush on the single persist worker
                         // thread so `flush_block_data` never runs concurrently on two threads.
+                        // Under `persist_gate`, as every flush, so that none writes blocks that
+                        // `restore_execution_records` is taking out of the buffer.
+                        let _persist_guard = persist_gate
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
                         let flush_res = flush_block_data(
                             persist_backend.as_ref(),
                             &persist_buffer,
@@ -10758,6 +12229,9 @@ impl Store {
                         // on-disk trie is a single-version path store, so committing
                         // the non-finalized tail would make a post-restart reorg
                         // unrecoverable. Those layers re-execute on the next start.
+                        let persist_guard = persist_gate
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
                         let result = flush_block_data(
                             persist_backend.as_ref(),
                             &persist_buffer,
@@ -10774,6 +12248,7 @@ impl Store {
                             }
                             Ok(())
                         });
+                        drop(persist_guard);
                         let prior = take_last_flush_error(&persist_last_flush_error);
                         let final_res = prior.and(result);
                         for flush_ack in pending_flush_acks {
@@ -11489,7 +12964,7 @@ impl Store {
                     }
                 };
 
-                for (storage_key, storage_value) in &update.added_storage {
+                for (storage_key, storage_value) in update.added_storage_by_slot() {
                     let hashed_key = hash_key(storage_key);
 
                     if storage_value.is_zero() {
@@ -11661,27 +13136,63 @@ impl Store {
         composite_key
     }
 
-    /// Stores a pre-serialized execution witness for a block.
-    ///
-    /// The witness is converted to RPC format (RpcExecutionWitness) before storage
-    /// to avoid expensive `encode_subtrie` traversal on every read. This pre-computes
-    /// the serialization at write time instead of read time.
+    /// Stores the execution witness of a block, serialized as `debug_executionWitness`
+    /// answers with (see [`Self::store_witness_json`]).
     pub fn store_witness(
         &self,
         block_hash: BlockHash,
         block_number: u64,
         witness: ExecutionWitness,
     ) -> Result<(), StoreError> {
-        // Convert to RPC format once at storage time
         let rpc_witness = RpcExecutionWitness::try_from(witness)?;
-        let key = Self::make_witness_key(block_number, &block_hash);
-        let value = serde_json::to_vec(&rpc_witness)?;
-        self.write(EXECUTION_WITNESSES, key, value)?;
-        // Clean up old witnesses (keep only last 128)
-        self.cleanup_old_witnesses(block_number)
+        self.store_witness_json(block_hash, block_number, rpc_witness.to_json_bytes().into())
     }
 
-    fn cleanup_old_witnesses(&self, latest_block_number: u64) -> Result<(), StoreError> {
+    /// Stores the serialized witness of a block: written to the database, dropping the
+    /// witnesses more than [`MAX_WITNESSES`] blocks behind it, then kept in memory, so a
+    /// witness the database did not take is never answered with.
+    pub fn store_witness_json(
+        &self,
+        block_hash: BlockHash,
+        block_number: u64,
+        json: Bytes,
+    ) -> Result<(), StoreError> {
+        self.persist_witness_json(block_hash, block_number, &json)?;
+        self.witness_cache.insert(block_hash, json);
+        Ok(())
+    }
+
+    /// Writes the serialized witness of a block to the database, dropping the witnesses more
+    /// than [`MAX_WITNESSES`] blocks behind it. Leaves the in-memory witnesses alone.
+    pub fn persist_witness_json(
+        &self,
+        block_hash: BlockHash,
+        block_number: u64,
+        json: &[u8],
+    ) -> Result<(), StoreError> {
+        let key = Self::make_witness_key(block_number, &block_hash);
+        let mut txn = self.backend.begin_write()?;
+        // The pruning goes in first: a batch grown past the witness's megabytes copies them
+        // again.
+        self.prune_old_witnesses(txn.as_mut(), block_number)?;
+        txn.put(EXECUTION_WITNESSES, &key, json)?;
+        txn.commit()
+    }
+
+    /// The execution witnesses kept serialized in memory, and the witness builds in flight.
+    pub fn witness_cache(&self) -> &Arc<WitnessCache> {
+        &self.witness_cache
+    }
+
+    /// Drops, in `txn`, the witnesses of every block from the oldest one kept up to
+    /// [`MAX_WITNESSES`] blocks behind `latest_block_number`, every fork of each, and records
+    /// where the next pruning starts. The witnesses are dropped by key range, without reading
+    /// them: each is megabytes long.
+    fn prune_old_witnesses(
+        &self,
+        txn: &mut dyn StorageWriteBatch,
+        latest_block_number: u64,
+    ) -> Result<(), StoreError> {
         // If we have less than 128 blocks, no cleanup needed
         if latest_block_number <= MAX_WITNESSES {
             return Ok(());
@@ -11689,44 +13200,24 @@ impl Store {
 
         let threshold = latest_block_number - MAX_WITNESSES;
 
-        if let Some(oldest_block_number) = self.get_oldest_witness_number()? {
-            let prefix = oldest_block_number.to_be_bytes();
-            let mut to_delete = Vec::new();
+        // Witness keys start with the block number, big-endian, so the blocks up to the
+        // threshold, forks included, are one key range. Before the first pruning records
+        // where the next one starts, that range starts at block 0, so the witnesses written
+        // before it are pruned too.
+        let oldest_block_number = self.get_oldest_witness_number()?.unwrap_or(0);
+        if oldest_block_number <= threshold {
+            txn.delete_range(
+                EXECUTION_WITNESSES,
+                &oldest_block_number.to_be_bytes(),
+                &(threshold + 1).to_be_bytes(),
+            )?;
+        }
 
-            {
-                let read_txn = self.backend.begin_read()?;
-                let iter = read_txn.prefix_iterator(EXECUTION_WITNESSES, &prefix)?;
-
-                // We may have multiple witnesses for the same block number (forks)
-                for item in iter {
-                    let (key, _value) = item?;
-                    let mut block_number_bytes = [0u8; 8];
-                    block_number_bytes.copy_from_slice(&key[0..8]);
-                    let block_number = u64::from_be_bytes(block_number_bytes);
-                    if block_number > threshold {
-                        break;
-                    }
-                    to_delete.push(key.to_vec());
-                }
-            }
-
-            for key in to_delete {
-                self.delete(EXECUTION_WITNESSES, key)?;
-            }
-        };
-
-        self.update_oldest_witness_number(threshold + 1)?;
-
-        Ok(())
-    }
-
-    fn update_oldest_witness_number(&self, oldest_block_number: u64) -> Result<(), StoreError> {
-        self.write(
+        txn.put(
             MISC_VALUES,
-            b"oldest_witness_block_number".to_vec(),
-            oldest_block_number.to_le_bytes().to_vec(),
-        )?;
-        Ok(())
+            b"oldest_witness_block_number",
+            &(threshold + 1).to_le_bytes(),
+        )
     }
 
     fn get_oldest_witness_number(&self) -> Result<Option<u64>, StoreError> {
@@ -11740,18 +13231,34 @@ impl Store {
         Ok(Some(u64::from_le_bytes(array)))
     }
 
-    /// Returns the raw JSON bytes of a cached witness for a block.
-    ///
-    /// This is the most efficient method for the RPC handler since it avoids
-    /// deserialization and re-serialization. The bytes can be parsed directly
-    /// as a JSON Value for the RPC response.
+    /// The serialized witness of a block, as `debug_executionWitness` answers with: the one
+    /// kept in memory, else the one in the database, which is then kept in memory too.
     pub fn get_witness_json_bytes(
         &self,
         block_number: u64,
         block_hash: BlockHash,
-    ) -> Result<Option<Vec<u8>>, StoreError> {
+    ) -> Result<Option<Bytes>, StoreError> {
+        if let Some(json) = self.witness_cache.get(&block_hash) {
+            return Ok(Some(json));
+        }
+        let Some(json) = self.read_persisted_witness_json(block_number, block_hash)? else {
+            return Ok(None);
+        };
+        self.witness_cache.insert(block_hash, json.clone());
+        Ok(Some(json))
+    }
+
+    /// The serialized witness of a block written to the database, without looking at or
+    /// filling the in-memory witnesses.
+    pub fn read_persisted_witness_json(
+        &self,
+        block_number: u64,
+        block_hash: BlockHash,
+    ) -> Result<Option<Bytes>, StoreError> {
         let key = Self::make_witness_key(block_number, &block_hash);
-        self.read(EXECUTION_WITNESSES, key)
+        Ok(self
+            .read_history(EXECUTION_WITNESSES, key)?
+            .map(Bytes::from))
     }
 
     /// Returns the deserialized RpcExecutionWitness for a block.
@@ -11763,12 +13270,8 @@ impl Store {
         block_number: u64,
         block_hash: BlockHash,
     ) -> Result<Option<RpcExecutionWitness>, StoreError> {
-        let key = Self::make_witness_key(block_number, &block_hash);
-        match self.read(EXECUTION_WITNESSES, key)? {
-            Some(value) => {
-                let witness: RpcExecutionWitness = serde_json::from_slice(&value)?;
-                Ok(Some(witness))
-            }
+        match self.get_witness_json_bytes(block_number, block_hash)? {
+            Some(json) => Ok(Some(serde_json::from_slice(&json)?)),
             None => Ok(None),
         }
     }
@@ -11800,7 +13303,7 @@ impl Store {
         block_hash: BlockHash,
     ) -> Result<Option<BlockAccessList>, StoreError> {
         let key = block_hash.as_bytes().to_vec();
-        match self.read(BLOCK_ACCESS_LISTS, key)? {
+        match self.read_history(BLOCK_ACCESS_LISTS, key)? {
             Some(value) => {
                 let bal = BlockAccessList::decode(&value)
                     .map_err(|e| StoreError::Custom(format!("Failed to decode BAL: {e}")))?;
@@ -12028,6 +13531,11 @@ impl Store {
     }
 
     pub async fn load_initial_state(&self) -> Result<(), StoreError> {
+        if self.read_only {
+            return Err(StoreError::Custom(
+                "cannot run load_initial_state: store opened read-only".to_string(),
+            ));
+        }
         info!("Loading initial state from DB");
         let Some(latest) = self.load_latest_block_number().await? else {
             return Err(StoreError::MissingLatestBlockNumber);
@@ -12236,7 +13744,13 @@ impl Store {
     }
 
     pub fn get_chain_config(&self) -> ChainConfig {
-        self.chain_config
+        *self.chain_config
+    }
+
+    /// Returns a reference to the chain configuration without copying the struct.
+    #[inline]
+    pub fn chain_config_ref(&self) -> &ChainConfig {
+        &self.chain_config
     }
 
     pub async fn get_latest_canonical_block_hash(&self) -> Result<Option<BlockHash>, StoreError> {
@@ -12511,63 +14025,6 @@ impl Store {
     ///
     /// An update that would write nothing new (see [`Self::forkchoice_update_is_noop`])
     /// skips the write, only signalling the sync status as every update does.
-    /// Best-effort durable checkpoint advancement for Format v2 inline-Merkle storage behind
-    /// RocksDB's durable canonical head (`min(head_number, flushed_upto) - lag`). Never fails an
-    /// already-committed FCU: a transient checkpoint error is logged and retried on the next FCU
-    /// (including noop FCU retries) or explicit `flush_all_cfs()`.
-    async fn maybe_checkpoint_inline_merkle_v2(&self, head_number: BlockNumber) {
-        if !self.backend.is_inline_merkle_v2() {
-            return;
-        }
-        let store = self.clone();
-        match tokio::task::spawn_blocking(move || -> Result<(), StoreError> {
-            // Drain pending async persist work and flush the write buffer BEFORE reading
-            // `flushed_upto` and selecting the canonical checkpoint target so small rollback
-            // windows never stall behind an unflushed `flushed_upto`.
-            store.drain_persist_worker_sync()?;
-            let durable_num = match store.read_flushed_upto_opt()? {
-                Some(flushed) => head_number.min(flushed),
-                None => head_number,
-            };
-            let lag = store.inline_merkle_v2_fcu_checkpoint_lag();
-            let Some(ckpt_num) = durable_num.checked_sub(lag) else {
-                return Ok(());
-            };
-            let Some(ckpt_hash) = store.get_canonical_block_hash_sync(ckpt_num)? else {
-                return Ok(());
-            };
-            let view = store.backend.begin_read()?;
-            let header_key = ckpt_hash.encode_to_vec();
-            if view.get(HEADERS, &header_key)?.is_none()
-                || view
-                    .get(MISC_VALUES, &stashed_accepted_key(ckpt_hash))?
-                    .is_some()
-            {
-                return Ok(());
-            }
-            drop(view);
-            store.backend.checkpoint_inline_merkle_v2_through(ckpt_hash)
-        })
-        .await
-        {
-            Ok(Ok(())) => {}
-            Ok(Err(err)) => {
-                warn!(
-                    error = %err,
-                    head_number,
-                    "Failed to advance EthrexDB durable checkpoint after FCU; will retry on next FCU or flush"
-                );
-            }
-            Err(err) => {
-                warn!(
-                    error = %err,
-                    head_number,
-                    "EthrexDB durable checkpoint task panicked after FCU"
-                );
-            }
-        }
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub async fn forkchoice_update_locked_with_head(
         &self,
@@ -12760,6 +14217,10 @@ impl Store {
             )
         {
             if bump_engine_fcu_epoch {
+                // Under the branch-mutation lock, like a committing update, so a checkpoint
+                // admitted with canonical updates locked out never reserves its target on the
+                // epoch this update ends.
+                let _v2_branch_guard = self.backend.lock_v2_branch_mutation()?;
                 self.bump_fcu_epoch();
             }
             self.notify_sync_status_changed();
@@ -12767,7 +14228,8 @@ impl Store {
                 cb(true);
             }
             drop(guard);
-            self.maybe_checkpoint_inline_merkle_v2(head_number).await;
+            // Also retries a checkpoint that failed after an earlier update of this head.
+            self.fcu_commit_ctx.checkpoint_worker.notify();
             return Ok(());
         }
 
@@ -12777,16 +14239,25 @@ impl Store {
         // `Arc<FcuCommitContext>` clone so cancelling the awaiting future can never release
         // `fcu_lock` early, leave a newly activated pivot unrolled-back, or drop the epoch bump.
         let ctx = Arc::clone(&self.fcu_commit_ctx);
-        let commit_res = tokio::task::spawn_blocking(move || {
+        tokio::task::spawn_blocking(move || {
             let _guard = guard;
             let mut commit_indeterminate = false;
             let mut activated_pivot = false;
+            // Keep checkpoints off the database while it is replaced and until the pivot is
+            // published or rolled back. Taken before every lock below: the checkpoint in progress
+            // may need them, or need the persist worker, which does.
+            let checkpoint_pause = staged_pivot
+                .is_some()
+                .then(|| ctx.checkpoint_worker.pause_and_quiesce());
             if let Some(staged) = staged_pivot {
                 let _gen_guard = FkvTableGenGuard::enter(&ctx.fkv_table_gen);
-                if let Err(err) = ctx
+                let activated = ctx
                     .backend
-                    .activate_staged_inline_merkle_v2_pivot(staged, true)
-                {
+                    .activate_staged_inline_merkle_v2_pivot(staged, true);
+                // The live database may have been replaced, even by an activation that failed,
+                // so the head's state may no longer be held.
+                ctx.latest_block_header.forget_state_root_on_disk();
+                if let Err(err) = activated {
                     let activation_indeterminate = err
                         .to_string()
                         .contains("ethrexdb pivot activation indeterminate");
@@ -12794,6 +14265,7 @@ impl Store {
                         ctx.fcu_state_indeterminate.store(true, Ordering::SeqCst);
                     }
                     drop(_gen_guard);
+                    drop(checkpoint_pause);
                     drop(ctx);
                     if !activation_indeterminate
                         && let Some(cb) = on_commit_finished
@@ -13025,6 +14497,11 @@ impl Store {
                 ctx.latest_block_header.commit_canonical(new_head);
                 ctx.canonical
                     .set_committed_head(head_number, head_hash, epoch);
+                // Before canonical updates are unlocked, so that a checkpoint admitted with them
+                // locked out never sees the new canonical chain with the old epoch.
+                if bump_engine_fcu_epoch {
+                    ctx.bump_fcu_epoch();
+                }
                 drop(commit_gen_guard);
                 drop(_v2_branch_guard);
                 // Release `_trie_outcome_guard` immediately after protected canonical publication
@@ -13052,10 +14529,8 @@ impl Store {
                         .flatkeyvalue_control_tx
                         .send(FKVGeneratorControlMessage::Continue);
                 }
-                if bump_engine_fcu_epoch {
-                    ctx.bump_fcu_epoch();
-                }
                 ctx.notify_sync_status_changed();
+                ctx.checkpoint_worker.notify();
 
                 // Refresh the canonical safe-commit root now that the canonical tables reflect the
                 // new head. Because the canonical DB transaction above has ALREADY durably
@@ -13098,7 +14573,9 @@ impl Store {
             // can run against a potentially split disk/memory state until restart recovery runs.
             if commit_result.is_err() && activated_pivot && !commit_indeterminate {
                 let _gen_guard = FkvTableGenGuard::enter(&ctx.fkv_table_gen);
-                if let Err(rb_err) = ctx.backend.rollback_pending_pivot_installation() {
+                let restored = ctx.backend.rollback_pending_pivot_installation();
+                ctx.latest_block_header.forget_state_root_on_disk();
+                if let Err(rb_err) = restored {
                     ctx.fcu_state_indeterminate.store(true, Ordering::SeqCst);
                     commit_indeterminate = true;
                     warn!(
@@ -13110,6 +14587,7 @@ impl Store {
                     guard.clear();
                 }
             }
+            drop(checkpoint_pause);
             // Drop `ctx` (releasing worker channel senders) BEFORE invoking `on_commit_finished`
             // so a callback owning the last `Store` clone after cancellation cannot deadlock
             // `ThreadList::drop`, while still keeping `_guard` held until the callback finishes.
@@ -13122,10 +14600,7 @@ impl Store {
             commit_result
         })
         .await
-        .map_err(|e| StoreError::Custom(format!("Task panicked: {}", e)))?;
-        commit_res?;
-        self.maybe_checkpoint_inline_merkle_v2(head_number).await;
-        Ok(())
+        .map_err(|e| StoreError::Custom(format!("Task panicked: {}", e)))?
     }
 
     /// Advances the canonical safe-commit root during an FCU-ahead canonical backfill
@@ -13552,50 +15027,85 @@ impl Store {
         self.get_account_state_from_trie(&state_trie, address)
     }
 
-    /// Makes the next read of `address`'s state through
-    /// [`Store::get_account_state_by_root`] or [`StateView::account_state`] fail with a
-    /// [`StoreError`], once, as a transient database fault would. Only those
-    /// single-account reads are armed, the ones block execution makes when it loads an
-    /// account (through the pinned parent view when it has one): the batch reads the best-effort
-    /// prefetchers use never consume it. Shared by every clone of this store. For tests
-    /// only.
+    /// Makes every read of `address`'s state by state root fail with a [`StoreError`], as a
+    /// database fault would, until [`Store::clear_account_state_read_failure`] is called. It
+    /// holds at any state root, on any backend and for every clone of this store:
+    ///
+    /// - single-account reads: [`Store::get_account_state_by_root`],
+    ///   [`StateView::account_state`], [`StateView::account_state_no_cache`] and
+    ///   [`StateView::verified_account_state_no_cache`];
+    /// - batch reads that hold `address`: [`Store::get_account_states_batch_by_root`],
+    ///   [`Store::get_account_states_batch_by_root_counted`],
+    ///   [`StateView::account_states_batch`], [`StateView::mixed_state_batch`] and
+    ///   [`StateView::verified_accounts_batch`] (as an error for each of its items).
+    ///
+    /// Block execution and the prefetchers that run beside it read accounts through these
+    /// methods only, and none of them caches a failed read. However many prefetches come first,
+    /// execution finds nothing cached for `address` and its own read fails. An account cached
+    /// before the failure is armed is not evicted. For tests only.
     #[cfg(any(test, feature = "testing"))]
-    pub fn fail_next_account_state_read(&self, address: Address) {
+    pub fn fail_account_state_reads(&self, address: Address) {
         *self
             .injected_account_read_failure
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(address);
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((address, 0));
     }
 
-    /// Whether the failure armed by [`Store::fail_next_account_state_read`] has not
-    /// fired yet.
+    /// Ends the failure armed by [`Store::fail_account_state_reads`] and returns how many
+    /// single-account reads it failed, a prefetcher's as well as execution's. Batch reads are
+    /// not counted. Zero if no failure is armed.
     #[cfg(any(test, feature = "testing"))]
-    pub fn account_state_read_failure_pending(&self) -> bool {
+    pub fn clear_account_state_read_failure(&self) -> usize {
         self.injected_account_read_failure
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .is_some()
+            .take()
+            .map_or(0, |(_, hits)| hits)
     }
 
-    /// Fails if a read failure is armed for `address`, consuming it.
+    /// Fails if a read failure is armed for `address`, counting the read and leaving the
+    /// failure armed.
     #[cfg(any(test, feature = "testing"))]
     fn injected_account_read_failure(&self, address: Address) -> Result<(), StoreError> {
         let mut armed = self
             .injected_account_read_failure
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if *armed == Some(address) {
-            *armed = None;
-            return Err(StoreError::Custom(format!(
-                "injected read failure for account {address:#x}"
-            )));
+        match armed.as_mut() {
+            Some((failing, hits)) if *failing == address => {
+                *hits += 1;
+                Err(StoreError::Custom(format!(
+                    "injected read failure for account {address:#x}"
+                )))
+            }
+            _ => Ok(()),
         }
-        Ok(())
     }
 
     #[cfg(not(any(test, feature = "testing")))]
     #[inline(always)]
     fn injected_account_read_failure(&self, _address: Address) -> Result<(), StoreError> {
+        Ok(())
+    }
+
+    /// Fails if a read failure is armed for one of `addresses`, without counting the read.
+    #[cfg(any(test, feature = "testing"))]
+    fn injected_batch_read_failure(&self, addresses: &[Address]) -> Result<(), StoreError> {
+        let armed = *self
+            .injected_account_read_failure
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match armed {
+            Some((address, _)) if addresses.contains(&address) => Err(StoreError::Custom(format!(
+                "injected read failure for a batch with account {address:#x}"
+            ))),
+            _ => Ok(()),
+        }
+    }
+
+    #[cfg(not(any(test, feature = "testing")))]
+    #[inline(always)]
+    fn injected_batch_read_failure(&self, _addresses: &[Address]) -> Result<(), StoreError> {
         Ok(())
     }
 
@@ -13825,6 +15335,7 @@ impl Store {
     > {
         use ethrex_common::utils::backend_read_metrics::BatchReadCounts;
 
+        self.injected_batch_read_failure(addresses)?;
         if addresses.is_empty() || state_root == EMPTY_TRIE_HASH {
             return Ok((vec![None; addresses.len()], BatchReadCounts::ZERO));
         }
@@ -13870,6 +15381,7 @@ impl Store {
     > {
         use ethrex_common::utils::backend_read_metrics::BatchReadCounts;
 
+        self.injected_batch_read_failure(addresses)?;
         if addresses.is_empty() || state_root == EMPTY_TRIE_HASH {
             return Ok((vec![None; addresses.len()], BatchReadCounts::ZERO));
         }
@@ -15791,73 +17303,24 @@ impl Store {
                 .iter()
                 .map(|k| H256::from_slice(&hash_key(k)))
                 .collect();
-            let Some(v2_proof) =
-                self.get_inline_merkle_v2_hashed_proof(state_root, hashed_address, &hashed_slots)?
-            else {
-                return Ok(None);
-            };
-            let storage_proof = storage_keys
-                .iter()
-                .zip(v2_proof.storage_proofs)
-                .map(|(&raw_key, (_slot_hash, value, proof))| StorageSlotProof {
-                    proof,
-                    key: raw_key,
-                    value,
-                })
-                .collect();
-            return Ok(Some(AccountProof {
-                proof: v2_proof.account_proof,
-                account: v2_proof.account,
-                storage_proof,
-            }));
+            return Ok(self
+                .get_inline_merkle_v2_hashed_proof(state_root, hashed_address, &hashed_slots)?
+                .map(|v2_proof| AccountProof::from_inline_merkle_v2(v2_proof, storage_keys)));
         }
         // TODO: check state root
         // let Some(state_trie) = self.open_state_trie(state_trie)? else {
         //     return Ok(None);
         // };
         let state_trie = self.open_state_trie(state_root)?;
-        let address_path = hash_address_fixed(&address);
-        let proof = state_trie.get_proof(address_path.as_bytes())?;
-        let account_opt = state_trie
-            .get(address_path.as_bytes())?
-            .map(|encoded_state| AccountState::decode(&encoded_state))
-            .transpose()?;
-
-        let mut storage_proof = Vec::with_capacity(storage_keys.len());
-
-        if let Some(account) = &account_opt {
-            let storage_trie =
-                self.open_storage_trie(address_path, state_root, account.storage_root)?;
-
-            for key in storage_keys {
-                let hashed_key = hash_key(key);
-                let proof = storage_trie.get_proof(&hashed_key)?;
-                let value = storage_trie
-                    .get(&hashed_key)?
-                    .map(|rlp| U256::decode(&rlp).map_err(StoreError::RLPDecode))
-                    .transpose()?
-                    .unwrap_or_default();
-
-                let slot_proof = StorageSlotProof {
-                    proof,
-                    key: *key,
-                    value,
-                };
-                storage_proof.push(slot_proof);
-            }
-        } else {
-            storage_proof.extend(storage_keys.iter().map(|key| StorageSlotProof {
-                proof: Vec::new(),
-                key: *key,
-                value: U256::zero(),
-            }));
-        }
-        let account_proof = AccountProof {
-            proof,
-            account: account_opt,
-            storage_proof,
-        };
-        Ok(Some(account_proof))
+        let proof = account_proof_from_tries(
+            &state_trie,
+            |address_path, storage_root| {
+                self.open_storage_trie(address_path, state_root, storage_root)
+            },
+            address,
+            storage_keys,
+        )?;
+        Ok(Some(proof))
     }
 
     // Returns an iterator across all accounts in the state trie given by the state_root
@@ -15942,7 +17405,7 @@ impl Store {
     /// If only one hash (account) is received, then the state trie node containing the account will be returned.
     /// If more than one hash is received, then the storage trie nodes where each storage key is stored will be returned
     /// For more information check out snap capability message [`GetTrieNodes`](https://github.com/ethereum/devp2p/blob/master/caps/snap.md#gettrienodes-0x06)
-    /// The paths can be either full paths (hash) or partial paths (compact-encoded nibbles), if a partial path is given for the account this method will not return storage nodes for it
+    /// The path of a trie node is compact-encoded, whatever its length, while an account whose storage nodes are requested is named by its full path (hash): if a partial path is given for it this method will not return storage nodes for it
     pub fn get_trie_nodes(
         &self,
         state_root: H256,
@@ -15956,7 +17419,7 @@ impl Store {
         // State Trie Nodes Request
         if paths.len() == 1 {
             // Fetch state trie node
-            let node = state_trie.get_node(account_path)?;
+            let node = state_trie.get_node_by_compact_path(account_path)?;
             return Ok(vec![node]);
         }
         // Storage Trie Nodes Request
@@ -15983,7 +17446,7 @@ impl Store {
             if bytes_used >= byte_limit {
                 break;
             }
-            let node = storage_trie.get_node(path)?;
+            let node = storage_trie.get_node_by_compact_path(path)?;
             bytes_used += node.len() as u64;
             nodes.push(node);
         }
@@ -16655,15 +18118,26 @@ impl Store {
         state_root: H256,
         or_unshared: bool,
     ) -> Result<Option<StateView>, StoreError> {
+        Ok(self
+            .open_pinned_state(state_root, or_unshared)?
+            .map(|pinned| StateView {
+                store: self.clone(),
+                pinned,
+            }))
+    }
+
+    /// Opens or reuses a pinned state for `state_root` without cloning [`Store`].
+    fn open_pinned_state(
+        &self,
+        state_root: H256,
+        or_unshared: bool,
+    ) -> Result<Option<Arc<PinnedState>>, StoreError> {
         self.trie_commits.check_determinate()?;
         let head = &self.latest_block_header;
         if let Some(pinned) = head.pinned_state(state_root)
             && self.pinned_storage_flat_reads_valid(&pinned)
         {
-            return Ok(Some(StateView {
-                store: self.clone(),
-                pinned,
-            }));
+            return Ok(Some(pinned));
         }
         // One caller at a time pins a recent head's state, and only where a runtime can
         // expire the pin; the others meanwhile read through a view of their own, as every
@@ -16677,10 +18151,7 @@ impl Store {
             && let Some(pinned) = head.pinned_state(state_root)
             && self.pinned_storage_flat_reads_valid(&pinned)
         {
-            return Ok(Some(StateView {
-                store: self.clone(),
-                pinned,
-            }));
+            return Ok(Some(pinned));
         }
         if refresh.is_none() && !or_unshared {
             return Ok(None);
@@ -16701,10 +18172,186 @@ impl Store {
             }
             _ => Arc::new(pinned),
         };
-        Ok(Some(StateView {
-            store: self.clone(),
-            pinned,
-        }))
+        Ok(Some(pinned))
+    }
+
+    /// Reads a single account from the pinned state for `state_root` without cloning [`Store`].
+    /// Returns `Ok(None)` when the node does not hold `state_root`, `Ok(Some(account))` otherwise.
+    pub fn pinned_account_state(
+        &self,
+        state_root: H256,
+        address: Address,
+    ) -> Result<Option<Option<AccountState>>, StoreError> {
+        let Some(pinned) = self.open_pinned_state(state_root, true)? else {
+            return Ok(None);
+        };
+        self.account_state_with_pinned(&pinned, address).map(Some)
+    }
+
+    /// Reads a single storage slot from the pinned state for `state_root` without cloning [`Store`].
+    /// Returns `Ok(None)` when the node does not hold `state_root`, `Ok(Some(slot_value))` otherwise.
+    pub fn pinned_storage_at(
+        &self,
+        state_root: H256,
+        address: Address,
+        storage_key: H256,
+    ) -> Result<Option<Option<U256>>, StoreError> {
+        let Some(pinned) = self.open_pinned_state(state_root, true)? else {
+            return Ok(None);
+        };
+        self.storage_at_with_pinned(&pinned, address, storage_key)
+            .map(Some)
+    }
+
+    fn account_state_with_pinned(
+        &self,
+        pinned: &PinnedState,
+        address: Address,
+    ) -> Result<Option<AccountState>, StoreError> {
+        self.injected_account_read_failure(address)?;
+        if pinned.state_root == EMPTY_TRIE_HASH {
+            return Ok(None);
+        }
+        let reads = pinned.reads.as_ref();
+        if let Some(account) = reads.and_then(|reads| reads.account(&address)) {
+            return Ok(account);
+        }
+        let account = if pinned.flat_bound
+            && pinned.fkv_complete
+            && !pinned.pinned_root.overlay_serves()
+        {
+            let hashed_address = hash_address_fixed(&address);
+            if self.is_inline_merkle_v2() {
+                let io_start = ethrex_common::utils::backend_read_metrics::is_active()
+                    .then(std::time::Instant::now);
+                let decoded = pinned
+                    .read_view
+                    .get_flat_account_typed(hashed_address.as_fixed_bytes())
+                    .transpose()?
+                    .flatten();
+                if let Some(start) = io_start {
+                    ethrex_common::utils::backend_read_metrics::record_duration(start.elapsed());
+                }
+                decoded
+            } else {
+                let key = account_leaf_key(&hashed_address);
+                if let Some(decoded) = pinned.pinned_root.get_with(&key, |bytes| {
+                    if bytes.is_empty() {
+                        Ok(None)
+                    } else {
+                        AccountState::decode(bytes)
+                            .map(Some)
+                            .map_err(StoreError::RLPDecode)
+                    }
+                }) {
+                    decoded?
+                } else {
+                    let io_start = ethrex_common::utils::backend_read_metrics::is_active()
+                        .then(std::time::Instant::now);
+                    let mut io_elapsed = None;
+                    let decoded = if let Some(res) = pinned
+                        .read_view
+                        .get_flat_account_typed(hashed_address.as_fixed_bytes())
+                    {
+                        if let Some(start) = io_start {
+                            io_elapsed = Some(start.elapsed());
+                        }
+                        res
+                    } else {
+                        let mut d: Result<Option<AccountState>, StoreError> = Ok(None);
+                        let _ = pinned.read_view.get_pinned_with(
+                            ACCOUNT_FLATKEYVALUE,
+                            &key,
+                            &mut |bytes| {
+                                if let Some(start) = io_start {
+                                    io_elapsed = Some(start.elapsed());
+                                }
+                                if !bytes.is_empty() {
+                                    d = AccountState::decode(bytes)
+                                        .map(Some)
+                                        .map_err(StoreError::RLPDecode);
+                                }
+                            },
+                        )?;
+                        d
+                    };
+                    if let Some(start) = io_start {
+                        ethrex_common::utils::backend_read_metrics::record_duration(
+                            io_elapsed.unwrap_or_else(|| start.elapsed()),
+                        );
+                    }
+                    decoded?
+                }
+            }
+        } else {
+            self.get_account_state_from_trie(&pinned.state_trie, address)?
+        };
+        if let Some(reads) = reads {
+            reads.remember_account(address, account);
+        }
+        Ok(account)
+    }
+
+    fn storage_at_with_pinned(
+        &self,
+        pinned: &PinnedState,
+        address: Address,
+        storage_key: H256,
+    ) -> Result<Option<U256>, StoreError> {
+        if pinned.state_root == EMPTY_TRIE_HASH {
+            return Ok(None);
+        }
+        let reads = pinned.reads.as_ref();
+        if let Some(value) = reads.and_then(|reads| reads.slot(&(address, storage_key))) {
+            return Ok(value);
+        }
+        // Inline-Merkle flat storage is exact at the pinned root, wipes included, so it serves
+        // the slot without the account read and trie walk of the generic read.
+        let flat = if pinned.flat_bound
+            && pinned.fkv_complete
+            && pinned.storage_flat_trusted
+            && !pinned.pinned_root.overlay_serves()
+            && self.is_inline_merkle_v2()
+        {
+            // An account already read through this view settles an absent account or one
+            // with the empty storage root without a storage read.
+            if let Some(account) = reads.and_then(|reads| reads.account(&address))
+                && account.is_none_or(|account| account.storage_root == EMPTY_TRIE_HASH)
+            {
+                return Ok(None);
+            }
+            let hashed_address = hash_address_fixed(&address);
+            let hashed_key = hash_key_fixed(&storage_key);
+            let io_start = ethrex_common::utils::backend_read_metrics::is_active()
+                .then(std::time::Instant::now);
+            // A view without typed storage reads falls through to the generic read below.
+            let decoded = pinned
+                .read_view
+                .get_flat_storage_typed(hashed_address.as_fixed_bytes(), &hashed_key)
+                .transpose()?;
+            if let Some(start) = io_start {
+                ethrex_common::utils::backend_read_metrics::record_duration(start.elapsed());
+            }
+            decoded
+        } else {
+            None
+        };
+        let value = match flat {
+            Some(value) => value,
+            None => self.storage_at_with(
+                pinned.state_root,
+                address,
+                storage_key,
+                pinned.read_view.clone(),
+                pinned.cache.clone(),
+                pinned.last_written.clone(),
+                pinned.storage_flat_trusted,
+            )?,
+        };
+        if let Some(reads) = reads {
+            reads.remember_slot((address, storage_key), value);
+        }
+        Ok(value)
     }
 
     /// The database snapshot and trie layers that read `state_root`, or `None` when the
@@ -16727,13 +18374,20 @@ impl Store {
             return Ok(PinStateOutcome::Cancelled);
         }
         if self.backend.is_inline_merkle_v2() {
-            let allowed = if require_extendable {
-                self.backend.inline_merkle_v2_can_extend_root(state_root)
+            // Whether the state is held is learned by opening it: a check made first could pass
+            // for a state that a checkpoint seals away before the snapshot opens.
+            let read_view = if require_extendable
+                && !self.backend.inline_merkle_v2_can_extend_root(state_root)
+            {
+                None
             } else {
-                self.backend.inline_merkle_v2_has_root(state_root)
+                match self.backend.begin_snapshot_read_at_state_root(state_root) {
+                    Ok(read_view) => Some(read_view),
+                    Err(StoreError::StateUnavailable(_)) => None,
+                    Err(err) => return Err(err),
+                }
             };
-            if allowed {
-                let read_view = self.backend.begin_snapshot_read_at_state_root(state_root)?;
+            if let Some(read_view) = read_view {
                 let cache = self
                     .trie_cache
                     .read()
@@ -17076,6 +18730,76 @@ impl Store {
         .map_err(|e| StoreError::Custom(format!("Task panicked: {e}")))?
     }
 
+    /// What is recorded of the execution of `blocks`, whose headers and bodies the store
+    /// holds, read before a deep reorg replays them so [`Self::restore_execution_records`]
+    /// can take the replay's records back.
+    ///
+    /// A block still buffered that is not stashed is left out: it was executed before, so the
+    /// replay records nothing new of it, and only the buffer may hold its header and body.
+    pub fn execution_records(
+        &self,
+        blocks: impl IntoIterator<Item = BlockHash>,
+    ) -> Result<ExecutionRecords, StoreError> {
+        let mut recorded = Vec::new();
+        for block_hash in blocks {
+            let stashed_accepted = self.try_is_block_stashed_accepted(block_hash)?;
+            if stashed_accepted || self.buffer()?.get_buffered_block(&block_hash).is_none() {
+                recorded.push((block_hash, stashed_accepted));
+            }
+        }
+        Ok(ExecutionRecords {
+            blocks: recorded,
+            // Opened last: it holds the rows of a block flushed since it was looked up above.
+            before: self.backend.begin_snapshot_read()?,
+        })
+    }
+
+    /// Takes back what executing the blocks of `records` recorded since they were read: puts
+    /// their receipts back as they were, row by row, and marks the ones that were stashed as
+    /// `ACCEPTED` as stashed again, in one write. Call it after [`Self::abort_reorg`], which
+    /// drops the state the replay gave these blocks: with it goes the reason to count them
+    /// as executed.
+    ///
+    /// Whether or not that write succeeds, the blocks leave the buffer, where a failed flush
+    /// left them, so no later flush writes the replay's records again, and the stashed ones
+    /// are not taken for executed while this store is open.
+    pub fn restore_execution_records(&self, records: &ExecutionRecords) -> Result<(), StoreError> {
+        // The persist worker writes these rows as it flushes a block, under this lock.
+        let _persist_guard = self
+            .persist_gate
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let hashes: Vec<BlockHash> = records.blocks.iter().map(|(hash, _)| *hash).collect();
+        mutate_block_buffer(&self.block_data_buffer, |b| b.discard_blocks(&hashes))?;
+        let stashed = || {
+            let stashed_only = records.blocks.iter().filter(|(_, stashed)| *stashed);
+            stashed_only.map(|(hash, _)| *hash)
+        };
+        for hash in stashed() {
+            self.mark_block_stashed_accepted(hash);
+        }
+
+        let read = self.backend.begin_read()?;
+        let mut tx = self.backend.begin_write()?;
+        for hash in &hashes {
+            let mut replayed = receipt_rows(read.as_ref(), hash)?;
+            for (key, receipt) in receipt_rows(records.before.as_ref(), hash)? {
+                if replayed.remove(&key).as_ref() != Some(&receipt) {
+                    tx.put(RECEIPTS_V2, &key, &receipt)?;
+                }
+            }
+            for key in replayed.keys() {
+                tx.delete(RECEIPTS_V2, key)?;
+            }
+        }
+        for hash in stashed() {
+            tx.put(MISC_VALUES, &stashed_accepted_key(hash), &[1])?;
+        }
+        // The in-memory backend copies a table it writes while a view of it is open.
+        drop(read);
+        tx.commit()
+    }
+
     /// Clears any durable and in-memory `ACCEPTED` stash marker for `block_hash` (used when
     /// snap sync installs a validated pivot block whose payload was previously stashed).
     pub fn clear_stashed_accepted_block(&self, block_hash: BlockHash) -> Result<(), StoreError> {
@@ -17280,6 +19004,9 @@ impl Store {
     ///
     /// O(1) via reverse seek on the column family's last key.
     pub fn highest_state_history_block_number(&self) -> Result<Option<BlockNumber>, StoreError> {
+        if self.is_inline_merkle_v2() {
+            return Ok(None);
+        }
         let read = self.backend.begin_read()?;
         let Some(key) = read.last_key(STATE_HISTORY)? else {
             return Ok(None);
@@ -17304,6 +19031,9 @@ impl Store {
         &self,
         block_number: BlockNumber,
     ) -> Result<Option<BlockHash>, StoreError> {
+        if self.is_inline_merkle_v2() {
+            return Ok(None);
+        }
         let read = self.backend.begin_read()?;
         let Some(bytes) = read.get(STATE_HISTORY, &block_number.to_be_bytes())? else {
             return Ok(None);
@@ -17318,6 +19048,9 @@ impl Store {
     ///
     /// O(1) via forward seek on the column family's first key.
     pub fn lowest_state_history_block_number(&self) -> Result<Option<BlockNumber>, StoreError> {
+        if self.is_inline_merkle_v2() {
+            return Ok(None);
+        }
         let read = self.backend.begin_read()?;
         let Some(key) = read.first_key(STATE_HISTORY)? else {
             return Ok(None);
@@ -17335,7 +19068,13 @@ impl Store {
     /// the deepest reorg the node can serve straight from the layer cache, with no
     /// journal/overlay reconstruction. RocksDB default 128, in-memory 10000. Used by
     /// `compute_reorg_ceiling` as the physical floor when there is no finality signal.
+    ///
+    /// EthrexDB has no diff-layers: what it retains is what its durable checkpoints leave
+    /// unsealed ([`Self::inline_merkle_v2_fcu_checkpoint_lag`]).
     pub fn reorg_retention(&self) -> Result<u64, StoreError> {
+        if self.is_inline_merkle_v2() {
+            return Ok(self.inline_merkle_v2_fcu_checkpoint_lag());
+        }
         let cache = self.trie_cache.read().map_err(|_| StoreError::LockError)?;
         Ok(cache.commit_threshold() as u64)
     }
@@ -17367,6 +19106,8 @@ impl Store {
     ///   layer cache -> overlay -> disk.
     /// - The on-disk trie/flat-KV state is unchanged (still at the OLD chain's
     ///   edge `D`).
+    /// - The replaced layer cache is kept, for [`Self::abort_reorg`] to put back, until
+    ///   that or [`Self::release_displaced_layers`].
     ///
     /// Side-chain blocks `[pivot+1 .. new_head]` should now be executed in
     /// chain order through the normal `Blockchain::add_block` path; each
@@ -17502,8 +19243,11 @@ impl Store {
         self.overlay_swap_hook.run();
 
         let mut guard = self.trie_cache.write().map_err(|_| StoreError::LockError)?;
-        *guard = Arc::new(fresh);
+        let displaced = std::mem::replace(&mut *guard, Arc::new(fresh));
+        *self.lock_displaced_trie_cache() = Some(displaced);
         self.trie_commits.bump_epoch();
+        // The fresh layers may no longer hold the head's state.
+        self.latest_block_header.forget_state_root_on_disk();
         Ok(())
     }
 
@@ -17535,6 +19279,8 @@ impl Store {
             hashes.get(&n).copied()
         })
         .map_err(StoreError::from)?;
+        // The reorg is canonical already, so nothing aborts it.
+        self.release_displaced_layers();
         info!(
             pivot = marker.pivot_number,
             old_tip = marker.old_tip_number,
@@ -17605,14 +19351,19 @@ impl Store {
         updated.clear_overlay();
         *guard = Arc::new(updated);
         self.trie_commits.bump_epoch();
+        // The head's state may have been read through the dropped overlay.
+        self.latest_block_header.forget_state_root_on_disk();
         Ok(())
     }
 
-    /// Aborts an in-progress deep reorg and resets the layer cache to a fresh
-    /// empty state with the same commit threshold. Both the overlay and any
-    /// partially-built new-chain layers are discarded. On-disk state is
-    /// untouched (still at the OLD chain's `D`), so subsequent FCU evaluations
-    /// start from a clean foundation.
+    /// Aborts an in-progress deep reorg: discards the overlay and any partially-built
+    /// new-chain layers, and puts back the layer cache the overlay replaced. On-disk state
+    /// is untouched (still at the OLD chain's `D`), so the layers put back lead from it to
+    /// the canonical head again, whose state stays readable and extendable.
+    ///
+    /// With no overlay in place (none was installed, or a commit reconciled or dropped it
+    /// and moved the disk away from the replaced layers), the layer cache is reset to a
+    /// fresh empty one with the same commit threshold.
     pub fn abort_reorg(&self) -> Result<(), StoreError> {
         // Rendezvous with the persist worker and acquire `persist_gate` before swapping,
         // matching `install_overlay_for_reorg`, so no mid-flight RCU snapshot from a
@@ -17625,14 +19376,42 @@ impl Store {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut guard = self.trie_cache.write().map_err(|_| StoreError::LockError)?;
-        let threshold = guard.commit_threshold();
-        *guard = Arc::new(TrieLayerCache::new_with_safe_commit(
-            threshold,
-            self.safe_commit_root.clone(),
-        ));
+        let displaced = self.lock_displaced_trie_cache().take();
+        // Every commit that moves the disk state while an overlay is installed clears it.
+        let disk_unmoved = guard.overlay().is_some();
+        *guard = displaced.filter(|_| disk_unmoved).unwrap_or_else(|| {
+            Arc::new(TrieLayerCache::new_with_safe_commit(
+                guard.commit_threshold(),
+                self.safe_commit_root.clone(),
+            ))
+        });
         self.trie_commits.bump_epoch();
         self.latest_block_header.forget_state_root_on_disk();
         drain_result
+    }
+
+    /// Drops the layer cache kept for [`Self::abort_reorg`], once the deep reorg that
+    /// replaced it is published. Its layers can take milliseconds to free, so that is done
+    /// off the calling thread when there is a runtime.
+    pub fn release_displaced_layers(&self) {
+        let displaced = self.lock_displaced_trie_cache().take();
+        if displaced.is_some()
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            runtime.spawn_blocking(move || drop(displaced));
+        }
+    }
+
+    /// Whether a layer cache is kept for [`Self::abort_reorg`]. For testing only.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn holds_displaced_layers(&self) -> bool {
+        self.lock_displaced_trie_cache().is_some()
+    }
+
+    fn lock_displaced_trie_cache(&self) -> std::sync::MutexGuard<'_, Option<Arc<TrieLayerCache>>> {
+        self.displaced_trie_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Takes a block hash and returns an iterator to its ancestors. Block headers are returned
@@ -17664,29 +19443,194 @@ impl Store {
     }
 
     fn drain_persist_worker_sync(&self) -> Result<(), StoreError> {
-        let (ack_tx, ack_rx) = sync_channel::<Result<(), StoreError>>(1);
-        {
-            let guard = self.persist_tx.lock().map_err(|_| StoreError::LockError)?;
-            let tx = guard.as_ref().ok_or_else(|| {
-                StoreError::Custom(
-                    "drain_persist_worker_sync: persist worker is shut down".to_string(),
-                )
-            })?;
-            tx.send(PersistMessage::FlushAndPing(ack_tx))
-                .map_err(|e| StoreError::Custom(format!("drain_persist_worker_sync send: {e}")))?;
-        }
-        ack_rx
-            .recv()
-            .map_err(|e| StoreError::Custom(format!("drain_persist_worker_sync recv: {e}")))??;
-        Ok(())
+        drain_persist_worker(&self.persist_tx)
     }
 
-    /// Flushes all column families' memtables to SST files without compacting them.
+    /// Flushes all column families' memtables to SST files without compacting them. On
+    /// EthrexDB it also seals up to the canonical tip, or only up to the newest canonical
+    /// ancestor of a block held with [`Self::hold_inline_merkle_v2_parent`] while one is.
     pub fn flush_all_cfs(&self) -> Result<(), StoreError> {
         if self.backend.is_inline_merkle_v2() {
             self.drain_persist_worker_sync()?;
         }
         self.backend.flush()
+    }
+
+    /// Fsyncs the RocksDB write-ahead log (WAL) without waiting for SST materialization.
+    /// Fast (`~1 ms`) durability barrier ensuring canonical pivot commits and post-publication
+    /// metadata updates survive immediate power loss before retiring staging or starting
+    /// asynchronous background CF flushes.
+    pub fn sync_wal(&self) -> Result<(), StoreError> {
+        self.backend.sync_wal()
+    }
+
+    /// Confirms RocksDB WAL durability for a newly published canonical snap pivot, latching
+    /// [`Self::is_canonical_wal_sync_pending`] on failure so no subsequent sync cycle or direct
+    /// fork-choice call can reopen Full execution or discard flat staging until WAL
+    /// synchronization succeeds. If `deferred_manifest` is provided and WAL sync fails, records
+    /// the pivot coordinates so a later cycle's successful WAL retry can finish manifest
+    /// reconciliation too.
+    pub fn confirm_canonical_wal_sync(&self) -> Result<(), StoreError> {
+        self.confirm_canonical_wal_sync_with_manifest(None)
+    }
+
+    /// Serialized, cancellation-safe finalizer for a pending canonical pivot WAL sync.
+    ///
+    /// Acquires `canonical_wal_finalize_lock` and rechecks `pending_canonical_wal_sync` under the
+    /// lock so concurrent retries (e.g. after dropping an awaiting future) never race manifest
+    /// reconciliation or recovery flag teardown, and a late failure can never reassert the latch
+    /// after another retry already succeeded. Returns `Ok(true)` if this call performed the
+    /// finalization, `Ok(false)` if another serialized caller already finished it, or `Err`
+    /// (keeping the latch set) if `sync_wal()` failed.
+    pub fn finalize_pending_canonical_wal<F>(
+        &self,
+        deferred_manifest: Option<(u64, BlockHash, H256)>,
+        on_wal_synced: F,
+    ) -> Result<bool, StoreError>
+    where
+        F: FnOnce(),
+    {
+        let _guard = self
+            .canonical_wal_finalize_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !self.pending_canonical_wal_sync.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        if let Err(err) = self.backend.sync_wal() {
+            if let Some(coords) = deferred_manifest {
+                *self
+                    .pending_pivot_manifest
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(coords);
+            }
+            return Err(err);
+        }
+        let manifest_coords = self.take_pending_pivot_manifest().or(deferred_manifest);
+        if let Some((pivot_num, pivot_hash, pivot_state_root)) = manifest_coords
+            && let Err(err) =
+                self.complete_pivot_installation(pivot_num, pivot_hash, pivot_state_root)
+        {
+            tracing::warn!(
+                pivot = pivot_num,
+                error = %err,
+                "Deferred complete_pivot_installation failed after WAL sync retry (canonical WAL confirmed; startup/checkpoint reconciliation will clean up)"
+            );
+        }
+        on_wal_synced();
+        self.pending_canonical_wal_sync
+            .store(false, Ordering::Release);
+        Ok(true)
+    }
+
+    /// Latches `pending_canonical_wal_sync` and records any `deferred_manifest` coordinates under
+    /// `canonical_wal_finalize_lock` when an initial post-commit WAL sync fails.
+    pub fn confirm_canonical_wal_sync_with_manifest(
+        &self,
+        deferred_manifest: Option<(u64, BlockHash, H256)>,
+    ) -> Result<(), StoreError> {
+        let _guard = self
+            .canonical_wal_finalize_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match self.backend.sync_wal() {
+            Ok(()) => {
+                self.pending_canonical_wal_sync
+                    .store(false, Ordering::Release);
+                Ok(())
+            }
+            Err(err) => {
+                if let Some(coords) = deferred_manifest {
+                    *self
+                        .pending_pivot_manifest
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(coords);
+                }
+                self.pending_canonical_wal_sync
+                    .store(true, Ordering::Release);
+                Err(err)
+            }
+        }
+    }
+
+    /// Takes any deferred `(pivot_number, pivot_hash, pivot_state_root)` manifest recorded when
+    /// a prior post-commit WAL sync failed.
+    pub fn take_pending_pivot_manifest(&self) -> Option<(u64, BlockHash, H256)> {
+        self.pending_pivot_manifest
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    }
+
+    /// Returns `true` if a prior canonical pivot WAL sync failed and has not yet succeeded.
+    pub fn is_canonical_wal_sync_pending(&self) -> bool {
+        self.pending_canonical_wal_sync.load(Ordering::Acquire)
+    }
+
+    /// Spawns a single deduplicated, cooperatively cancellable background thread to flush all
+    /// column families' memtables to SST files after a snap pivot has already been durably
+    /// WAL-synced (`Store::sync_wal`) and published. Returns `Ok(true)` if a new background flush
+    /// thread was spawned, `Ok(false)` if skipped (in-memory store, shutdown already signalled,
+    /// or a background flush is already running).
+    ///
+    /// Lifecycle safety: the background thread holds ONLY `Weak<dyn StorageBackend>` and
+    /// `cancel`, and `Store::bg_flush_guard` cancels and joins the thread on both
+    /// `Store::shutdown()` and final `Store::drop` BEFORE `backend` closes RocksDB. Note that
+    /// cooperative cancellation checks `cancel` between column families; an in-flight RocksDB
+    /// `flush_cf()` for the current column family finishes before the thread exits.
+    pub fn spawn_background_flush_all_cfs(&self) -> Result<bool, StoreError> {
+        if self.read_only {
+            return Err(StoreError::Custom(
+                "cannot spawn background flush: store opened read-only".to_string(),
+            ));
+        }
+        if self.uses_cow_snapshots || self.bg_flush_guard.cancel.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        let mut active = self
+            .bg_flush_guard
+            .active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.bg_flush_guard.cancel.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        if let Some(existing) = active.as_ref() {
+            if !existing.is_finished() {
+                return Ok(false);
+            }
+            if let Some(done) = active.take() {
+                let _ = done.join();
+            }
+        }
+        let backend_weak = Arc::downgrade(&self.backend);
+        let cancel = Arc::clone(&self.bg_flush_guard.cancel);
+        let handle = std::thread::Builder::new()
+            .name("ethrex-bg-flush".to_string())
+            .spawn(move || {
+                let t0 = std::time::Instant::now();
+                let Some(backend) = backend_weak.upgrade() else {
+                    return;
+                };
+                match backend.flush_cancellable(&cancel) {
+                    Ok(()) => {
+                        tracing::info!(
+                            elapsed_ms = u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX),
+                            cancelled = cancel.load(Ordering::Acquire),
+                            "Background post-snap RocksDB CF flush finished"
+                        );
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            elapsed_ms = u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX),
+                            "Background post-snap RocksDB CF flush failed (pivot already WAL-durable): {err}"
+                        );
+                    }
+                }
+            })
+            .map_err(|e| StoreError::Custom(format!("spawn ethrex-bg-flush thread: {e}")))?;
+        *active = Some(handle);
+        Ok(true)
     }
 
     /// Flushes and compacts all column families to the bottommost level (materializing
@@ -17724,7 +19668,12 @@ impl Store {
         Ok(())
     }
 
+    /// Copies the database to `path`. On EthrexDB the copy is sealed at the canonical tip, so it
+    /// fails with [`StoreError::CheckpointConflictsWithHeldBlock`] while sealing there would
+    /// seal past the newest canonical ancestor of a block held with
+    /// [`Self::hold_inline_merkle_v2_parent`].
     pub fn create_checkpoint(&self, path: impl AsRef<Path>) -> Result<(), StoreError> {
+        let _checkpoint_pause = self.fcu_commit_ctx.checkpoint_worker.pause_and_quiesce();
         if self.backend.is_inline_merkle_v2() {
             self.drain_persist_worker_sync()?;
         }
@@ -17734,7 +19683,7 @@ impl Store {
     }
 
     pub fn get_store_directory(&self) -> Result<PathBuf, StoreError> {
-        Ok(self.db_path.clone())
+        Ok((*self.db_path).clone())
     }
 
     /// Loads the latest block number stored in the database, bypassing the latest block number cache
@@ -18809,6 +20758,141 @@ struct BlockPersist {
     /// to measure submission-to-pickup wait (including any bounded-channel backpressure).
     enqueued_at: Option<Instant>,
     ack: Option<std::sync::mpsc::SyncSender<Result<(), StoreError>>>,
+}
+
+/// Keeps a child of one block committable on EthrexDB while EthrexDB runs out of room for
+/// unsealed blocks. See [`Store::inline_merkle_v2_capacity_relief`].
+#[must_use = "the parent is released as soon as this drops"]
+pub struct InlineMerkleV2CapacityRelief<'a> {
+    store: &'a Store,
+    parent: (BlockNumber, BlockHash),
+    _parent_guard: ExtendedBlockGuard,
+    pause: Option<CheckpointPauseGuard>,
+    /// Durable head when this was created or last relieved capacity.
+    durable: Option<BlockNumber>,
+}
+
+impl InlineMerkleV2CapacityRelief<'_> {
+    /// Call after EthrexDB refused the child for lack of room above its durable checkpoint,
+    /// holding no EthrexDB branch lock. Seals at least the older half of the unsealed canonical
+    /// blocks, never past the parent's newest canonical ancestor as the canonical chain stands
+    /// when the target is reserved. From the first call until this drops, durable checkpoints
+    /// do not start on their own, so the attempts that follow see only the room freed here.
+    /// Seals nothing while [`Store::pause_inline_merkle_v2_checkpoints`] or another exclusive
+    /// pause is held.
+    ///
+    /// Returns [`CapacityReliefOutcome::Advanced`] when the durable head advanced since the
+    /// previous call, or since this was created, which is what makes another attempt at the
+    /// child worthwhile, and otherwise why nothing was sealed. Fails when the blocks could not
+    /// be sealed, such as on a storage error.
+    pub fn relieve(&mut self) -> Result<CapacityReliefOutcome, StoreError> {
+        self.relieve_while(&|| true)
+    }
+
+    /// [`Self::relieve`], sealing nothing unless `current` holds right before the target is
+    /// reserved, with canonical updates locked out meanwhile. `current` is also asked first,
+    /// returning at once without pausing checkpoints when it fails then, and once more after
+    /// the relief. Whenever it fails, returns [`CapacityReliefOutcome::Withdrawn`] rather than
+    /// a pause, contention or nothing left to seal, even if the durable head advanced since the
+    /// previous call: room freed then is for a block the caller gave up on. `current` must take
+    /// no lock.
+    pub fn relieve_while(
+        &mut self,
+        current: &dyn Fn() -> bool,
+    ) -> Result<CapacityReliefOutcome, StoreError> {
+        if !current() {
+            self.durable = self.store.inline_merkle_v2_durable_number();
+            return Ok(CapacityReliefOutcome::Withdrawn);
+        }
+        if self.pause.is_none() {
+            self.pause = Some(
+                self.store
+                    .fcu_commit_ctx
+                    .checkpoint_worker
+                    .pause_thread_and_quiesce(),
+            );
+        }
+        let outcome = self
+            .store
+            .relieve_inline_merkle_v2_capacity(self.parent, current)?;
+        let durable = self.store.inline_merkle_v2_durable_number();
+        let advanced = durable > self.durable;
+        self.durable = durable;
+        if matches!(outcome, CapacityReliefOutcome::Withdrawn) || !current() {
+            return Ok(CapacityReliefOutcome::Withdrawn);
+        }
+        Ok(match outcome {
+            _ if advanced => CapacityReliefOutcome::Advanced,
+            CapacityReliefOutcome::Advanced => CapacityReliefOutcome::NoSealableBlocks,
+            refused => refused,
+        })
+    }
+
+    /// The durable head as of creation or the last [`Self::relieve`].
+    pub fn durable_head(&self) -> Option<BlockNumber> {
+        self.durable
+    }
+}
+
+/// What [`InlineMerkleV2CapacityRelief::relieve`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CapacityReliefOutcome {
+    /// The durable head advanced, which makes another attempt at the child worthwhile.
+    Advanced,
+    /// Nothing was sealed: no canonical block below the parent's fork point was left to seal.
+    NoSealableBlocks,
+    /// Nothing was sealed because checkpoints were paused exclusively, as while the database is
+    /// copied or rewound deeply. Trying again once the pause ends may free room.
+    DeferredByPause,
+    /// The condition given to [`InlineMerkleV2CapacityRelief::relieve_while`] no longer held.
+    /// Nothing was sealed unless it still held right before the target was reserved, and any
+    /// room freed is for a block the caller gave up on.
+    Withdrawn,
+    /// Nothing was sealed because of blocks held by other imports: either they alone leave
+    /// nothing to seal below the parent's fork point, or they kept being held while the blocks
+    /// to seal were picked. Trying again once they are committed may free room.
+    DeferredByContention,
+}
+
+impl CapacityReliefOutcome {
+    /// Whether the durable head advanced, which makes another attempt at the child worthwhile.
+    pub fn advanced(self) -> bool {
+        self == Self::Advanced
+    }
+}
+
+/// Waits for the persist worker to process every block queued so far and to write the buffered
+/// block data. The wait holds no lock, but the worker may need `persist_gate`.
+fn drain_persist_worker(
+    persist_tx: &Mutex<Option<SyncSender<PersistMessage>>>,
+) -> Result<(), StoreError> {
+    let (ack_tx, ack_rx) = sync_channel::<Result<(), StoreError>>(1);
+    {
+        let guard = persist_tx.lock().map_err(|_| StoreError::LockError)?;
+        let tx = guard.as_ref().ok_or_else(|| {
+            StoreError::Custom("drain_persist_worker: persist worker is shut down".to_string())
+        })?;
+        tx.send(PersistMessage::FlushAndPing(ack_tx))
+            .map_err(|e| StoreError::Custom(format!("drain_persist_worker send: {e}")))?;
+    }
+    ack_rx
+        .recv()
+        .map_err(|e| StoreError::Custom(format!("drain_persist_worker recv: {e}")))?
+}
+
+/// Fails once an ambiguous forkchoice or trie commit has left the durable canonical state
+/// unknown.
+fn check_canonical_state_determinate(
+    fcu_state_indeterminate: &std::sync::atomic::AtomicBool,
+    trie_commits: &TrieCommits,
+) -> Result<(), StoreError> {
+    if fcu_state_indeterminate.load(Ordering::Acquire) {
+        return Err(StoreError::Custom(
+            "canonical forkchoice state is indeterminate after prior ambiguous commit; restart required"
+                .to_string(),
+        ));
+    }
+    trie_commits.check_determinate()
 }
 
 /// Messages for the persist worker. `Ping(ack)` is the idle handshake for
@@ -20266,6 +22350,58 @@ impl TrieReadContext {
     }
 }
 
+/// The proof of `address` in `state_trie`, and of each of `storage_keys` in the account's
+/// storage trie, which `open_storage` opens from the account's hashed address and storage
+/// root. An absent account proves no slot: each storage key gets an empty proof and a zero
+/// value.
+fn account_proof_from_tries(
+    state_trie: &Trie,
+    open_storage: impl FnOnce(H256, H256) -> Result<Trie, StoreError>,
+    address: Address,
+    storage_keys: &[H256],
+) -> Result<AccountProof, StoreError> {
+    let address_path = hash_address_fixed(&address);
+    let proof = state_trie.get_proof(address_path.as_bytes())?;
+    let account_opt = state_trie
+        .get(address_path.as_bytes())?
+        .map(|encoded_state| AccountState::decode(&encoded_state))
+        .transpose()?;
+
+    let mut storage_proof = Vec::with_capacity(storage_keys.len());
+
+    if let Some(account) = &account_opt {
+        let storage_trie = open_storage(address_path, account.storage_root)?;
+
+        for key in storage_keys {
+            let hashed_key = hash_key(key);
+            let proof = storage_trie.get_proof(&hashed_key)?;
+            let value = storage_trie
+                .get(&hashed_key)?
+                .map(|rlp| U256::decode(&rlp).map_err(StoreError::RLPDecode))
+                .transpose()?
+                .unwrap_or_default();
+
+            let slot_proof = StorageSlotProof {
+                proof,
+                key: *key,
+                value,
+            };
+            storage_proof.push(slot_proof);
+        }
+    } else {
+        storage_proof.extend(storage_keys.iter().map(|key| StorageSlotProof {
+            proof: Vec::new(),
+            key: *key,
+            value: U256::zero(),
+        }));
+    }
+    Ok(AccountProof {
+        proof,
+        account: account_opt,
+        storage_proof,
+    })
+}
+
 /// One block's state, read from a database snapshot and trie layer cache taken
 /// together (see [`Store::state_view`]), so that a commit that lands while it is
 /// read can neither prune it nor show newer state through it.
@@ -20584,6 +22720,47 @@ impl StateView {
         self.pinned.state_root
     }
 
+    /// [`Store::get_account_proof_sync`] at this view's state, read from the snapshot this
+    /// view pins: on EthrexDB through its proof of the pinned state, and on other backends by
+    /// walking the account and storage tries of [`Self::trie_read_context`]. The state is
+    /// therefore neither opened again nor lost to a commit or checkpoint that lands after the
+    /// view was opened. Every trie node it walks may be a database read, so call it off the
+    /// async executor.
+    pub fn account_proof(
+        &self,
+        address: Address,
+        storage_keys: &[H256],
+    ) -> Result<Option<AccountProof>, StoreError> {
+        if self.store.backend.is_inline_merkle_v2() {
+            let hashed_slots: Vec<H256> = storage_keys
+                .iter()
+                .map(|key| H256::from_slice(&hash_key(key)))
+                .collect();
+            if let Some(v2_proof) = self.pinned.read_view.inline_merkle_v2_hashed_proof(
+                self.state_root(),
+                hash_address_fixed(&address),
+                &hashed_slots,
+            )? {
+                return Ok(Some(AccountProof::from_inline_merkle_v2(
+                    v2_proof,
+                    storage_keys,
+                )));
+            }
+            return self
+                .store
+                .get_account_proof_sync(self.state_root(), address, storage_keys);
+        }
+        let context = self.trie_read_context();
+        let state_trie = context.open_state_trie()?;
+        let proof = account_proof_from_tries(
+            &state_trie,
+            |address_path, storage_root| context.open_storage_trie(address_path, storage_root),
+            address,
+            storage_keys,
+        )?;
+        Ok(Some(proof))
+    }
+
     /// Builds a [`TrieReadContext`] backed by this view's exact pinned database snapshot,
     /// trie-layer cache, flat-KV frontier, and commit generation.
     ///
@@ -20616,90 +22793,7 @@ impl StateView {
 
     /// The account at `address`, or `None` if it does not exist in this state.
     pub fn account_state(&self, address: Address) -> Result<Option<AccountState>, StoreError> {
-        self.store.injected_account_read_failure(address)?;
-        let pinned = &self.pinned;
-        if pinned.state_root == EMPTY_TRIE_HASH {
-            return Ok(None);
-        }
-        let reads = pinned.reads.as_ref();
-        if let Some(account) = reads.and_then(|reads| reads.account(&address)) {
-            return Ok(account);
-        }
-        let account = if pinned.flat_bound
-            && pinned.fkv_complete
-            && !pinned.pinned_root.overlay_serves()
-        {
-            let hashed_address = hash_address_fixed(&address);
-            if self.store.is_inline_merkle_v2() {
-                let io_start = ethrex_common::utils::backend_read_metrics::is_active()
-                    .then(std::time::Instant::now);
-                let decoded = pinned
-                    .read_view
-                    .get_flat_account_typed(hashed_address.as_fixed_bytes())
-                    .transpose()?
-                    .flatten();
-                if let Some(start) = io_start {
-                    ethrex_common::utils::backend_read_metrics::record_duration(start.elapsed());
-                }
-                decoded
-            } else {
-                let key = account_leaf_key(&hashed_address);
-                if let Some(decoded) = pinned.pinned_root.get_with(&key, |bytes| {
-                    if bytes.is_empty() {
-                        Ok(None)
-                    } else {
-                        AccountState::decode(bytes)
-                            .map(Some)
-                            .map_err(StoreError::RLPDecode)
-                    }
-                }) {
-                    decoded?
-                } else {
-                    let io_start = ethrex_common::utils::backend_read_metrics::is_active()
-                        .then(std::time::Instant::now);
-                    let mut io_elapsed = None;
-                    let decoded = if let Some(res) = pinned
-                        .read_view
-                        .get_flat_account_typed(hashed_address.as_fixed_bytes())
-                    {
-                        if let Some(start) = io_start {
-                            io_elapsed = Some(start.elapsed());
-                        }
-                        res
-                    } else {
-                        let mut d: Result<Option<AccountState>, StoreError> = Ok(None);
-                        let _ = pinned.read_view.get_pinned_with(
-                            ACCOUNT_FLATKEYVALUE,
-                            &key,
-                            &mut |bytes| {
-                                if let Some(start) = io_start {
-                                    io_elapsed = Some(start.elapsed());
-                                }
-                                if !bytes.is_empty() {
-                                    d = AccountState::decode(bytes)
-                                        .map(Some)
-                                        .map_err(StoreError::RLPDecode);
-                                }
-                            },
-                        )?;
-                        d
-                    };
-                    if let Some(start) = io_start {
-                        ethrex_common::utils::backend_read_metrics::record_duration(
-                            io_elapsed.unwrap_or_else(|| start.elapsed()),
-                        );
-                    }
-                    decoded?
-                }
-            }
-        } else {
-            self.store
-                .get_account_state_from_trie(&pinned.state_trie, address)?
-        };
-        if let Some(reads) = reads {
-            reads.remember_account(address, account);
-        }
-        Ok(account)
+        self.store.account_state_with_pinned(&self.pinned, address)
     }
 
     /// Batched account lookup served entirely from this pinned snapshot and trie cache,
@@ -20810,6 +22904,8 @@ impl StateView {
         StoreError,
     > {
         use ethrex_common::utils::backend_read_metrics::BatchReadCounts;
+
+        self.store.injected_batch_read_failure(addresses)?;
         if !self.supports_ira_read_arena() {
             return Ok(None);
         }
@@ -20865,6 +22961,7 @@ impl StateView {
         &self,
         address: Address,
     ) -> Result<Option<AccountState>, StoreError> {
+        self.store.injected_account_read_failure(address)?;
         let pinned = &self.pinned;
         if pinned.state_root == EMPTY_TRIE_HASH {
             return Ok(None);
@@ -20935,6 +23032,7 @@ impl StateView {
         address: Address,
         should_stop: &dyn Fn() -> bool,
     ) -> Result<VerifiedAccountLookup, StoreError> {
+        self.store.injected_account_read_failure(address)?;
         let pinned = &self.pinned;
         if pinned.state_root == EMPTY_TRIE_HASH {
             return Ok(VerifiedAccountLookup::Absent);
@@ -21252,6 +23350,16 @@ impl StateView {
         if should_stop() {
             return VerifiedBatchOutcome::Cancelled {
                 filled_disk_nodes: 0,
+            };
+        }
+        if let Err(err) = self.store.injected_batch_read_failure(addresses) {
+            return VerifiedBatchOutcome::Completed {
+                items: vec![VerifiedAccountBatchItem::Error(err.to_string()); addresses.len()],
+                disk_nodes_read: 0,
+                filled_disk_nodes: 0,
+                memo_hits: 0,
+                layer_hits: 0,
+                backend_errors: 1,
             };
         }
         let state_root = self.pinned.state_root;
@@ -22085,24 +24193,8 @@ impl StateView {
         address: Address,
         storage_key: H256,
     ) -> Result<Option<U256>, StoreError> {
-        let reads = self.pinned.reads.as_ref();
-        if let Some(value) = reads.and_then(|reads| reads.slot(&(address, storage_key))) {
-            return Ok(value);
-        }
-        let pinned = &self.pinned;
-        let value = self.store.storage_at_with(
-            pinned.state_root,
-            address,
-            storage_key,
-            pinned.read_view.clone(),
-            pinned.cache.clone(),
-            pinned.last_written.clone(),
-            pinned.storage_flat_trusted,
-        )?;
-        if let Some(reads) = reads {
-            reads.remember_slot((address, storage_key), value);
-        }
-        Ok(value)
+        self.store
+            .storage_at_with_pinned(&self.pinned, address, storage_key)
     }
 }
 
@@ -22496,6 +24588,9 @@ struct FkvTrustRefs<'a> {
     deep_reorg_marker_lock: &'a Mutex<()>,
     table_gen: &'a AtomicU64,
     rebuild_required: &'a std::sync::atomic::AtomicBool,
+    /// Told to forget the head's state root found on disk when a commit drops the deep-reorg
+    /// overlay, which the head's state may have been read through.
+    latest_block_header: &'a LatestBlockHeaderCache,
 }
 
 /// RAII seqlock guard for flat-KV table clears/invalidations: increments `table_gen` to odd on
@@ -23705,7 +25800,8 @@ fn commit_to_disk_with_fkv_trust(
 
     // Clear the overlay once either reconciliation succeeded OR a disk-rooted commit advanced disk
     // past the base state the unrelated overlay was built against.
-    if overlay_for_reconciliation.is_some() || drop_unrelated_overlay {
+    let clears_overlay = overlay_for_reconciliation.is_some() || drop_unrelated_overlay;
+    if clears_overlay {
         trie_mut.clear_overlay();
     }
 
@@ -23717,6 +25813,10 @@ fn commit_to_disk_with_fkv_trust(
     #[cfg(test)]
     publish_hook::run(publish_hook::Point::Publish, trie_cache, trie);
     *trie_cache.write().map_err(|_| StoreError::LockError)? = Arc::new(trie_mut);
+    // The head's state may have been read through the dropped overlay.
+    if clears_overlay && let Some(trust) = fkv_trust {
+        trust.latest_block_header.forget_state_root_on_disk();
+    }
     let committed_disk_root = last_account_root_row.and_then(|row| {
         if row.is_some_and(|bytes| bytes.len() > MAX_TRIE_NODE_RLP_BYTES) {
             None
@@ -24192,6 +26292,30 @@ pub struct StorageSlotProof {
     pub value: U256,
 }
 
+impl AccountProof {
+    /// The proof `v2_proof` gives for the account and for `storage_keys`, the raw keys whose
+    /// hashes it proved, in the same order.
+    fn from_inline_merkle_v2(
+        v2_proof: crate::api::InlineMerkleV2Proof,
+        storage_keys: &[H256],
+    ) -> Self {
+        let storage_proof = storage_keys
+            .iter()
+            .zip(v2_proof.storage_proofs)
+            .map(|(&raw_key, (_slot_hash, value, proof))| StorageSlotProof {
+                proof,
+                key: raw_key,
+                value,
+            })
+            .collect();
+        AccountProof {
+            proof: v2_proof.account_proof,
+            account: v2_proof.account,
+            storage_proof,
+        }
+    }
+}
+
 pub struct AncestorIterator {
     store: Store,
     next_hash: BlockHash,
@@ -24255,6 +26379,22 @@ pub fn receipt_key(block_hash: &BlockHash, index: u64) -> Vec<u8> {
     key.extend_from_slice(block_hash.as_bytes());
     key.extend_from_slice(&index.to_be_bytes());
     key
+}
+
+/// Encoded receipts by their key in [`RECEIPTS_V2`].
+type ReceiptRows = BTreeMap<Box<[u8]>, Box<[u8]>>;
+
+/// The receipts `read` holds of `block_hash`, whichever their indices.
+fn receipt_rows(
+    read: &dyn StorageReadView,
+    block_hash: &BlockHash,
+) -> Result<ReceiptRows, StoreError> {
+    read.prefix_iterator(RECEIPTS_V2, block_hash.as_bytes())?
+        .take_while(|row| {
+            row.as_ref()
+                .map_or(true, |(key, _)| key.starts_with(block_hash.as_bytes()))
+        })
+        .collect()
 }
 
 pub fn encode_code(code: &Code) -> Vec<u8> {
@@ -25065,6 +27205,329 @@ pub fn inspect_rocksdb_identity_components_read_only(
     }
 }
 
+/// Strictly read-only validation of RocksDB's stored genesis header, durable head recovery
+/// (`FLUSHED_UPTO_KEY` + canonical header/body walk), and forkchoice pointers (`SafeBlockNumber` /
+/// `FinalizedBlockNumber`) for `ethrex doctor` (mirrors `Store::add_initial_state_inner` +
+/// `Store::anchor_to_durable_head` without locks or writes, regardless of
+/// `--skip-genesis-validation`).
+///
+/// Returns `Ok(Some(recovered_durable_head))` when `LatestBlockNumber` is populated so callers can
+/// pass the recovered durable height directly into `validate_v2_reconcile_head_read_only`.
+pub fn validate_rocksdb_genesis_header_read_only(path: &Path) -> Result<Option<u64>, StoreError> {
+    #[cfg(feature = "rocksdb")]
+    {
+        let has_current = path.join("CURRENT").try_exists().map_err(|e| {
+            StoreError::Custom(format!(
+                "failed to stat {}/CURRENT during read-only genesis header check: {e}",
+                path.display()
+            ))
+        })?;
+        if !has_current {
+            return Ok(None);
+        }
+        let backend = RocksDBBackend::open_read_only(path)?;
+        let view = backend.begin_snapshot_read()?;
+
+        let existing_latest = match view.get(
+            CHAIN_DATA,
+            &chain_data_key(ChainDataIndex::LatestBlockNumber),
+        )? {
+            Some(bytes) => Some(decode_block_number(bytes)?),
+            None => None,
+        };
+        let canonical_zero = match view.get(CANONICAL_BLOCK_HASHES, &0u64.to_le_bytes())? {
+            Some(bytes) => Some(H256::decode(&bytes)?),
+            None => None,
+        };
+
+        let stored_genesis_header = match canonical_zero {
+            Some(hash) => match view.get(HEADERS, &encode_h256_rlp_stack(hash))? {
+                Some(bytes) => {
+                    let header = BlockHeader::decode(&bytes)?;
+                    if header.number != 0 || header.hash() != hash {
+                        return Err(StoreError::Custom(format!(
+                            "corrupt stored genesis header in {}: number={} hash={:#x} (expected number=0 hash={hash:#x})",
+                            path.display(),
+                            header.number,
+                            header.hash()
+                        )));
+                    }
+                    Some(header)
+                }
+                None => None,
+            },
+            None => None,
+        };
+
+        if stored_genesis_header.is_none() && existing_latest.is_some() {
+            return Err(StoreError::Custom(
+                "inconsistent existing database: LatestBlockNumber present without stored genesis header"
+                    .to_string(),
+            ));
+        }
+        if canonical_zero.is_some() && stored_genesis_header.is_none() {
+            return Err(StoreError::Custom(format!(
+                "inconsistent existing database {}: canonical block 0 hash exists without stored genesis header",
+                path.display()
+            )));
+        }
+
+        // Mirror `Store::anchor_to_durable_head`: validate `FLUSHED_UPTO_KEY` decoding, confirm a
+        // resolvable durable head header (and body via canonical lookup hash when marker present),
+        // and decode persisted `SafeBlockNumber` / `FinalizedBlockNumber` pointers.
+        let marker = match view.get(MISC_VALUES, FLUSHED_UPTO_KEY)? {
+            Some(bytes) => Some(decode_block_number(bytes)?),
+            None => None,
+        };
+        let recovered_head = if let Some(latest) = existing_latest {
+            let mut head = match marker {
+                Some(flushed) => flushed.min(latest),
+                None => latest,
+            };
+            loop {
+                let canonical_hash = match view.get(CANONICAL_BLOCK_HASHES, &head.to_le_bytes())? {
+                    Some(bytes) => Some(H256::decode(&bytes)?),
+                    None => None,
+                };
+                let resolved = match canonical_hash {
+                    Some(hash) => match view.get(HEADERS, &encode_h256_rlp_stack(hash))? {
+                        Some(bytes) => {
+                            let _hdr = BlockHeader::decode(&bytes)?;
+                            Some(hash)
+                        }
+                        None => None,
+                    },
+                    None => None,
+                };
+                match resolved {
+                    Some(canon_hash) => {
+                        if marker.is_some() && head > 0 {
+                            let hash_key = canon_hash.encode_to_vec();
+                            let has_body = view.get(BODIES, &hash_key)?.is_some();
+                            if !has_body {
+                                head -= 1;
+                                continue;
+                            }
+                        }
+                        break;
+                    }
+                    None if marker.is_none() || head == 0 => {
+                        return Err(StoreError::MissingLatestBlockNumber);
+                    }
+                    None => {
+                        head -= 1;
+                    }
+                }
+            }
+            // Startup unconditionally decodes both forkchoice pointers at `store.rs:18579-18593`.
+            let _ = view
+                .get(CHAIN_DATA, &chain_data_key(ChainDataIndex::SafeBlockNumber))?
+                .map(decode_block_number)
+                .transpose()?;
+            let _ = view
+                .get(
+                    CHAIN_DATA,
+                    &chain_data_key(ChainDataIndex::FinalizedBlockNumber),
+                )?
+                .map(decode_block_number)
+                .transpose()?;
+            Some(head)
+        } else {
+            None
+        };
+        Ok(recovered_head)
+    }
+    #[cfg(not(feature = "rocksdb"))]
+    {
+        let _ = path;
+        Ok(None)
+    }
+}
+
+/// Strictly read-only mirror of `Store::reconcile_v2_head_on_startup` header/root validation for
+/// `ethrex doctor` (catches missing `ethrexdb.dat` beside a populated RocksDB genesis as well as
+/// retained EthrexDB heads whose RocksDB header/state_root is missing or disagrees).
+pub fn validate_v2_reconcile_head_read_only(
+    path: &Path,
+    retained_head: Option<(u64, H256, H256)>,
+    recovered_rocks_latest: Option<u64>,
+) -> Result<(), StoreError> {
+    #[cfg(feature = "rocksdb")]
+    {
+        let has_current = path.join("CURRENT").try_exists().map_err(|e| {
+            StoreError::Custom(format!(
+                "failed to stat {}/CURRENT during read-only v2 head reconciliation check: {e}",
+                path.display()
+            ))
+        })?;
+        if !has_current {
+            return Ok(());
+        }
+        let backend = RocksDBBackend::open_read_only(path)?;
+        let view = backend.begin_snapshot_read()?;
+        let rocks_latest = match recovered_rocks_latest {
+            Some(h) => h,
+            None => {
+                let Some(latest_bytes) = view.get(
+                    CHAIN_DATA,
+                    &chain_data_key(ChainDataIndex::LatestBlockNumber),
+                )?
+                else {
+                    return Ok(());
+                };
+                decode_block_number(latest_bytes)?
+            }
+        };
+        if read_canonical_hash_bounded(view.as_ref(), rocks_latest, rocks_latest)?.is_none() {
+            return Ok(());
+        }
+        // When `ethrexdb.dat` is absent, startup creates an empty v6 state file anchored at
+        // `(0, H256::zero(), EMPTY_TRIE_HASH)`.
+        let (d_num, d_hash, d_root) =
+            retained_head.unwrap_or((0, H256::zero(), *ethrex_common::constants::EMPTY_TRIE_HASH));
+        let (target_num, target_hash, target_header) = if d_num == 0 && d_hash == H256::zero() {
+            let Some(gen_hash) = read_canonical_hash_bounded(view.as_ref(), rocks_latest, 0)?
+            else {
+                return Ok(());
+            };
+            let Some(gen_hdr_bytes) = view.get(HEADERS, &encode_h256_rlp_stack(gen_hash))? else {
+                return Err(StoreError::Custom(
+                    "reconcile_v2_head_on_startup: genesis header missing in RocksDB".to_string(),
+                ));
+            };
+            let gen_hdr = BlockHeader::decode(&gen_hdr_bytes)?;
+            let gen_computed_hash = gen_hdr.compute_block_hash(&ethrex_crypto::NativeCrypto);
+            if gen_hdr.number != 0 || gen_computed_hash != gen_hash || gen_hdr.state_root != d_root
+            {
+                return Err(StoreError::Custom(format!(
+                    "reconcile_v2_head_on_startup: empty EthrexDB root {d_root:#x} disagrees with RocksDB genesis ({}, computed={gen_computed_hash:#x}, expected={gen_hash:#x}, root={:#x})",
+                    gen_hdr.number, gen_hdr.state_root
+                )));
+            }
+            (0u64, gen_hash, gen_hdr)
+        } else {
+            let Some(hdr_bytes) = view.get(HEADERS, &encode_h256_rlp_stack(d_hash))? else {
+                return Err(StoreError::Custom(format!(
+                    "reconcile_v2_head_on_startup: EthrexDB durable head block {d_num} ({d_hash:#x}) header missing in RocksDB"
+                )));
+            };
+            let hdr = BlockHeader::decode(&hdr_bytes)?;
+            let computed_hash = hdr.compute_block_hash(&ethrex_crypto::NativeCrypto);
+            if hdr.number != d_num || hdr.state_root != d_root || computed_hash != d_hash {
+                return Err(StoreError::Custom(format!(
+                    "reconcile_v2_head_on_startup: EthrexDB durable head ({d_num}, {d_hash:#x}, {d_root:#x}) disagrees with RocksDB header ({}, {computed_hash:#x}, {:#x})",
+                    hdr.number, hdr.state_root
+                )));
+            }
+            (d_num, d_hash, hdr)
+        };
+
+        // Mirror `reconcile_v2_head_on_startup:8782-8894` fallible read-only checks (intermediate
+        // replayable-lag canonical mapping reads when `!force_rewind` + bounded 4096-step fork
+        // ancestor walk).
+        let force_rewind = std::env::var("ETHREX_STARTUP_REWIND_TO_DURABLE")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "on" | "ON"));
+        let target_is_canonical =
+            read_canonical_hash_bounded(view.as_ref(), rocks_latest, target_num)?
+                == Some(target_hash);
+        if rocks_latest > target_num && target_is_canonical && !force_rewind {
+            let flushed_ok = match view.get(MISC_VALUES, FLUSHED_UPTO_KEY)? {
+                Some(bytes) => decode_block_number(bytes)? >= rocks_latest,
+                None => true,
+            };
+            if flushed_ok {
+                let mut prev_replay_hash = target_hash;
+                for n in (target_num + 1)..=rocks_latest {
+                    let Some(h) = read_canonical_hash_bounded(view.as_ref(), rocks_latest, n)?
+                    else {
+                        break;
+                    };
+                    let key = encode_h256_rlp_stack(h);
+                    let Some(hdr_bytes) = view.get(HEADERS, &key)? else {
+                        break;
+                    };
+                    if view.get(BODIES, &key)?.is_none() {
+                        break;
+                    }
+                    let Ok(hdr) = BlockHeader::decode(&hdr_bytes) else {
+                        break;
+                    };
+                    if hdr.number != n
+                        || hdr.parent_hash != prev_replay_hash
+                        || hdr.compute_block_hash(&ethrex_crypto::NativeCrypto) != h
+                    {
+                        break;
+                    }
+                    prev_replay_hash = h;
+                }
+            }
+        }
+        if !target_is_canonical {
+            const MAX_FORK_RECONCILE_WALK: usize = 4096;
+            let mut walked = 0usize;
+            let mut cursor_num = target_header.number;
+            let mut cursor_parent = target_header.parent_hash;
+            let mut cursor_hash = target_hash;
+            loop {
+                if walked >= MAX_FORK_RECONCILE_WALK {
+                    return Err(StoreError::Custom(format!(
+                        "reconcile_v2_head_on_startup: EthrexDB durable head {target_num} ({target_hash:#x}) did not link to RocksDB canonical chain within {MAX_FORK_RECONCILE_WALK} blocks"
+                    )));
+                }
+                walked += 1;
+                if cursor_num == 0 {
+                    if let Some(existing_genesis) =
+                        read_canonical_hash_bounded(view.as_ref(), rocks_latest, 0)?
+                        && existing_genesis != cursor_hash
+                    {
+                        return Err(StoreError::IncompatibleChainConfig);
+                    }
+                    break;
+                }
+                let parent_hash = cursor_parent;
+                let parent_num = cursor_num - 1;
+                if read_canonical_hash_bounded(view.as_ref(), rocks_latest, parent_num)?
+                    == Some(parent_hash)
+                {
+                    break;
+                }
+                if parent_num == 0
+                    && let Some(existing_genesis) =
+                        read_canonical_hash_bounded(view.as_ref(), rocks_latest, 0)?
+                    && existing_genesis != parent_hash
+                {
+                    return Err(StoreError::IncompatibleChainConfig);
+                }
+                let Some(parent_bytes) = view.get(HEADERS, &encode_h256_rlp_stack(parent_hash))?
+                else {
+                    return Err(StoreError::Custom(format!(
+                        "reconcile_v2_head_on_startup: missing ancestor header {parent_num} ({parent_hash:#x}) while reconciling EthrexDB durable head"
+                    )));
+                };
+                let parent_hdr = BlockHeader::decode(&parent_bytes)?;
+                let parent_computed_hash =
+                    parent_hdr.compute_block_hash(&ethrex_crypto::NativeCrypto);
+                if parent_hdr.number != parent_num || parent_computed_hash != parent_hash {
+                    return Err(StoreError::Custom(format!(
+                        "reconcile_v2_head_on_startup: ancestor header identity mismatch: expected ({parent_num}, {parent_hash:#x}), loaded ({}, {parent_computed_hash:#x})",
+                        parent_hdr.number
+                    )));
+                }
+                cursor_num = parent_num;
+                cursor_parent = parent_hdr.parent_hash;
+                cursor_hash = parent_hash;
+            }
+        }
+        Ok(())
+    }
+    #[cfg(not(feature = "rocksdb"))]
+    {
+        let _ = (path, retained_head, recovered_rocks_latest);
+        Ok(())
+    }
+}
+
 /// Inspects readable RocksDB chain ID and canonical genesis hash strictly read-only without
 /// consulting `metadata.json`. Used both by [`inspect_db_identity_read_only`] (after schema
 /// validation) and by callers requiring both identity fields to decode cleanly.
@@ -25089,6 +27552,27 @@ pub fn verify_ethrexdb_head_ancestry_read_only(
     d_hash: H256,
     d_root: H256,
     expected_genesis_hash: H256,
+) -> Result<(), StoreError> {
+    verify_ethrexdb_head_ancestry_at_latest_read_only(
+        path,
+        d_num,
+        d_hash,
+        d_root,
+        expected_genesis_hash,
+        None,
+    )
+}
+
+/// Variant of [`verify_ethrexdb_head_ancestry_read_only`] that bounds canonical lookups to an
+/// already-recovered durable RocksDB height (`recovered_rocks_latest`), matching startup after
+/// `anchor_to_durable_head` truncates stale canonical entries above the recovered head.
+pub fn verify_ethrexdb_head_ancestry_at_latest_read_only(
+    path: &Path,
+    d_num: u64,
+    d_hash: H256,
+    d_root: H256,
+    expected_genesis_hash: H256,
+    recovered_rocks_latest: Option<u64>,
 ) -> Result<(), StoreError> {
     if d_hash.is_zero() {
         // Only a positively empty bootstrap database (block 0, zero hash, zero or empty-trie root)
@@ -25125,17 +27609,22 @@ pub fn verify_ethrexdb_head_ancestry_read_only(
         }
         let backend = RocksDBBackend::open_read_only(path)?;
         let view = backend.begin_snapshot_read()?;
-        let Some(latest_bytes) = view.get(
-            CHAIN_DATA,
-            &chain_data_key(ChainDataIndex::LatestBlockNumber),
-        )?
-        else {
-            return Err(StoreError::Custom(format!(
-                "inconclusive ethrexdb ancestry: missing LatestBlockNumber in {} for nonzero head #{d_num} ({d_hash:#x})",
-                path.display()
-            )));
+        let rocks_latest = match recovered_rocks_latest {
+            Some(h) => h,
+            None => {
+                let Some(latest_bytes) = view.get(
+                    CHAIN_DATA,
+                    &chain_data_key(ChainDataIndex::LatestBlockNumber),
+                )?
+                else {
+                    return Err(StoreError::Custom(format!(
+                        "inconclusive ethrexdb ancestry: missing LatestBlockNumber in {} for nonzero head #{d_num} ({d_hash:#x})",
+                        path.display()
+                    )));
+                };
+                decode_block_number(latest_bytes)?
+            }
         };
-        let rocks_latest = decode_block_number(latest_bytes)?;
         if read_canonical_hash_bounded(view.as_ref(), rocks_latest, d_num)? == Some(d_hash) {
             return Ok(());
         }
@@ -25178,7 +27667,13 @@ pub fn verify_ethrexdb_head_ancestry_read_only(
     }
     #[cfg(not(feature = "rocksdb"))]
     {
-        let _ = (path, d_num, d_hash, expected_genesis_hash);
+        let _ = (
+            path,
+            d_num,
+            d_hash,
+            expected_genesis_hash,
+            recovered_rocks_latest,
+        );
         Ok(())
     }
 }
@@ -25504,6 +27999,25 @@ type BlockTransactionsAt = (usize, Vec<Option<Transaction>>);
 /// among the logs of the block's successful receipts, and the log.
 type MatchedBlockLog = (usize, u64, Log);
 
+/// What [`Store::get_canonical_header_run_sync`] read of canonical blocks `first..=last`.
+///
+/// Every canonical hash of a run is read in one view of the canonical chain, so a run lies
+/// on one chain. A reader of a range in runs whose run starts with the `parent_hash` the
+/// run before it read as its `last_hash` reads that chain on: two views that agree on a
+/// block's hash agree on every block below it, as each block commits to its parent.
+#[derive(Debug, Default)]
+pub struct CanonicalHeaderRun {
+    /// The headers kept, in block order.
+    pub headers: Vec<BlockHeader>,
+    /// The first block found without a canonical hash or a header, where the read stopped.
+    pub missing: Option<BlockNumber>,
+    /// The canonical hash of block `first - 1`, `None` for a run from genesis or with no
+    /// such block.
+    pub parent_hash: Option<BlockHash>,
+    /// The canonical hash of block `last`, `None` when the read stopped before it.
+    pub last_hash: Option<BlockHash>,
+}
+
 /// The receipts stored for block `block_hash` from `start_index` on, at most `max_count` of
 /// them, read with one prefix iteration that seeks straight to the first.
 fn read_receipts_from_index(
@@ -25537,7 +28051,7 @@ fn visit_receipts_from_index<F>(
 where
     F: FnMut(Receipt) -> std::ops::ControlFlow<()>,
 {
-    let txn = backend.begin_read()?;
+    let txn = backend.begin_history_read()?;
     let prefix = block_hash.as_bytes().to_vec();
     // Seek directly to block_hash || start_index to avoid O(start_index) scan.
     // Keys are big-endian u64, so lexicographic order matches numeric order.
@@ -25616,7 +28130,7 @@ fn canonical_transaction_location(
     transaction_hash: H256,
     buffered_locations: &[(BlockNumber, BlockHash, Index)],
 ) -> Result<Option<(BlockNumber, BlockHash, Index)>, StoreError> {
-    let tx = backend.begin_read()?;
+    let tx = backend.begin_history_read()?;
     let mut locations = buffered_locations.to_vec();
     if let Some(bytes) = tx.get(TRANSACTION_LOCATIONS, transaction_hash.as_bytes())? {
         locations.extend(<Vec<(BlockNumber, BlockHash, Index)>>::decode(&bytes)?);
@@ -25925,6 +28439,179 @@ mod account_code_tests {
 
     const JUMPDEST: u8 = 0x5b;
     const PUSH1: u8 = 0x60;
+
+    /// The raw bytecode read SHALL return exactly the bytes the executable read does from the
+    /// write buffer, the bytecode cache, a current `ACCOUNT_CODES` row and a legacy one, and
+    /// nothing for a missing hash; the empty code hash SHALL give empty bytecode, as
+    /// `eth_getCode` returns for it either way; and a disk read SHALL leave the bytecode cache
+    /// as it was.
+    #[test]
+    fn raw_code_reads_match_the_executable_code_without_entering_the_cache() {
+        let store = Store::new("", EngineType::InMemory).unwrap();
+        let make_code = |tag| {
+            Code::from_bytecode(
+                bytes::Bytes::from(vec![PUSH1, tag, JUMPDEST, PUSH1]),
+                &ethrex_crypto::NativeCrypto,
+            )
+        };
+        let buffered = make_code(1);
+        let cached = make_code(2);
+        let persisted = make_code(3);
+        let legacy = make_code(4);
+        let missing = make_code(5);
+        mutate_block_buffer(&store.block_data_buffer, |buffer| {
+            assert!(
+                buffer
+                    .insert(
+                        Block {
+                            header: BlockHeader::default(),
+                            body: Default::default(),
+                        },
+                        vec![],
+                        vec![(buffered.hash, buffered.clone())],
+                    )
+                    .is_some()
+            );
+        })
+        .unwrap();
+        store
+            .account_code_cache
+            .shard(&cached.hash)
+            .unwrap()
+            .insert(&cached)
+            .unwrap();
+        let mut tx = store.backend.begin_write().unwrap();
+        tx.put(
+            ACCOUNT_CODES,
+            persisted.hash.as_bytes(),
+            &encode_code(&persisted),
+        )
+        .unwrap();
+        tx.put(
+            ACCOUNT_CODES,
+            legacy.hash.as_bytes(),
+            &encode_code_legacy(&legacy),
+        )
+        .unwrap();
+        tx.commit().unwrap();
+
+        for code in [&buffered, &cached, &persisted, &legacy] {
+            let raw = store.get_account_code_bytes(code.hash).unwrap();
+            assert_eq!(raw, Some(code.code_bytes()));
+            assert_eq!(
+                raw,
+                store
+                    .get_account_code_no_cache(code.hash)
+                    .unwrap()
+                    .map(|code| code.code_bytes())
+            );
+        }
+        for disk_only in [&persisted, &legacy] {
+            assert!(
+                store.peek_account_code(disk_only.hash).is_none(),
+                "a raw read must not enter the bytecode cache"
+            );
+        }
+        assert_eq!(store.get_account_code_bytes(missing.hash).unwrap(), None);
+        assert_eq!(store.get_account_code(missing.hash).unwrap(), None);
+
+        let empty = *ethrex_common::constants::EMPTY_KECCAK_HASH;
+        assert_eq!(
+            store.get_account_code_bytes(empty).unwrap(),
+            Some(Bytes::new())
+        );
+        assert_eq!(
+            store
+                .get_account_code(empty)
+                .unwrap()
+                .map(|code| code.code_bytes())
+                .unwrap_or_default(),
+            Bytes::new()
+        );
+    }
+
+    /// An `ACCOUNT_CODES` row whose `JUMPDEST` item is truncated or missing SHALL fail the raw
+    /// bytecode read as it fails the executable read, rather than serve its bytecode.
+    #[test]
+    fn raw_code_reads_reject_a_damaged_jumpdest_item() {
+        let store = Store::new("", EngineType::InMemory).unwrap();
+        let truncated = Code::from_bytecode(
+            bytes::Bytes::from(vec![JUMPDEST; 64]),
+            &ethrex_crypto::NativeCrypto,
+        );
+        let missing = Code::from_bytecode(
+            bytes::Bytes::from(vec![PUSH1, 9, JUMPDEST]),
+            &ethrex_crypto::NativeCrypto,
+        );
+        let mut truncated_row = encode_code(&truncated);
+        truncated_row.truncate(truncated_row.len() - 2);
+        let mut missing_row = Vec::new();
+        missing.code().encode(&mut missing_row);
+        let mut tx = store.backend.begin_write().unwrap();
+        tx.put(ACCOUNT_CODES, truncated.hash.as_bytes(), &truncated_row)
+            .unwrap();
+        tx.put(ACCOUNT_CODES, missing.hash.as_bytes(), &missing_row)
+            .unwrap();
+        tx.commit().unwrap();
+
+        for code in [&truncated, &missing] {
+            assert!(store.get_account_code_no_cache(code.hash).is_err());
+            assert!(store.get_account_code_bytes(code.hash).is_err());
+        }
+    }
+
+    /// On `EthrexDB` with `CodeSlab`, the raw bytecode read SHALL return the slab's bytes for
+    /// a code no cache holds, equal to the executable read's, and leave the bytecode cache as
+    /// it was.
+    #[cfg(feature = "ethrexdb")]
+    #[tokio::test]
+    async fn raw_code_reads_from_the_code_slab_match_the_executable_code() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new_with_config(
+            dir.path(),
+            EngineType::EthrexDbHybrid,
+            StoreConfig {
+                ethrexdb: EthrexDbConfig {
+                    code_slab: Some(true),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let code = Code::from_bytecode(
+            bytes::Bytes::from(vec![PUSH1, 7, JUMPDEST, PUSH1, 8, JUMPDEST]),
+            &ethrex_crypto::NativeCrypto,
+        );
+        store.add_account_code(code.clone()).await.unwrap();
+        store.account_code_cache.remove(&code.hash).unwrap();
+        assert!(store.peek_account_code(code.hash).is_none());
+        assert_eq!(
+            store
+                .backend
+                .get_raw_code_typed(&code.hash.0)
+                .expect("the slab serves raw bytecode")
+                .unwrap(),
+            Some(code.code_bytes())
+        );
+
+        let raw = store.get_account_code_bytes(code.hash).unwrap();
+        assert_eq!(raw, Some(code.code_bytes()));
+        assert!(
+            store.peek_account_code(code.hash).is_none(),
+            "a raw read must not enter the bytecode cache"
+        );
+        assert_eq!(
+            raw,
+            store
+                .get_account_code_no_cache(code.hash)
+                .unwrap()
+                .map(|code| code.code_bytes())
+        );
+        let missing = H256::repeat_byte(0x5c);
+        assert_eq!(store.get_account_code_bytes(missing).unwrap(), None);
+        assert_eq!(store.get_account_code(missing).unwrap(), None);
+    }
 
     #[test]
     fn no_cache_code_reads_use_resident_hits_and_leave_disk_hits_uncached() {
@@ -26634,8 +29321,8 @@ mod account_code_tests {
             account_bytes: 512 * MIB,
         };
         let full = FlatStateCacheBudget {
-            slot_bytes: 3 * GIB,
-            account_bytes: GIB,
+            slot_bytes: 6 * GIB,
+            account_bytes: 2 * GIB,
         };
         let cases = [
             (None, small),
@@ -27498,6 +30185,670 @@ mod state_history_tests {
         assert!(store.trie_cache.read().unwrap().overlay().is_none());
     }
 
+    /// Puts a state whose root node is all it holds in a trie layer on top of the empty disk,
+    /// and returns its root: a state held only while that layer is.
+    fn state_held_in_a_layer(store: &Store) -> H256 {
+        let root = Node::from(ethrex_trie::node::LeafNode::new(
+            Nibbles::from_bytes(&[0x11; 32]),
+            vec![0x01; 40],
+        ));
+        let state_root = root.compute_hash(&NativeCrypto).finalize(&NativeCrypto);
+        let mut guard = store.trie_cache.write().unwrap();
+        let mut updated = (**guard).clone();
+        updated.put_batch(
+            EMPTY_TRIE_HASH,
+            state_root,
+            1,
+            H256::repeat_byte(0x01),
+            vec![(Nibbles::default(), root.encode_to_vec())],
+        );
+        *guard = Arc::new(updated);
+        state_root
+    }
+
+    /// Swapping the trie layers (aborting a deep reorg, installing its overlay, or clearing
+    /// it) SHALL forget the head's state root found on disk and the synced answer: once the
+    /// swap drops the layer the head's state was held in, the memoized check reads it as not
+    /// held.
+    #[tokio::test]
+    async fn trie_layer_swaps_forget_the_heads_state_root_and_synced_answer() {
+        for swap in ["abort", "overlay", "clear"] {
+            let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::open().unwrap());
+            let dir = tempfile::tempdir().unwrap();
+            let store = Store::from_backend(
+                backend.clone(),
+                dir.path().to_path_buf(),
+                4,
+                DEFAULT_PERSIST_CHANNEL_CAPACITY,
+            )
+            .unwrap();
+            if swap == "clear" {
+                seed_journal_entries(&backend, &[3, 4]);
+                store.install_overlay_for_reorg(4, 3, |_| None).unwrap();
+            }
+            let root = state_held_in_a_layer(&store);
+            store.latest_block_header.update(BlockHeader {
+                number: 1,
+                state_root: root,
+                ..Default::default()
+            });
+            assert!(store.has_state_root_memoized(root).unwrap(), "{swap}");
+            assert!(store.latest_state_root_known_on_disk(root), "{swap}");
+            store.remember_synced(store.sync_inputs_epoch());
+            assert!(store.is_known_synced(), "{swap}");
+
+            match swap {
+                "abort" => store.abort_reorg().unwrap(),
+                "overlay" => {
+                    seed_journal_entries(&backend, &[3, 4]);
+                    store.install_overlay_for_reorg(4, 3, |_| None).unwrap();
+                }
+                _ => store.clear_reorg_overlay().unwrap(),
+            }
+
+            assert!(!store.is_known_synced(), "{swap}");
+            assert!(!store.latest_state_root_known_on_disk(root), "{swap}");
+            if swap != "clear" {
+                // Clearing the overlay keeps the layers, so only the other swaps drop the
+                // state.
+                assert!(!store.has_state_root_memoized(root).unwrap(), "{swap}");
+            }
+        }
+    }
+
+    /// `abort_reorg` SHALL put back the layers the overlay replaced, so a head whose state
+    /// only they hold can be read and extended again, while the disk is where they left it.
+    /// Once the overlay is gone (a commit that moves the disk clears it) or the reorg is
+    /// published, it SHALL reset the layer cache instead.
+    #[tokio::test]
+    async fn abort_reorg_puts_back_the_replaced_layers_until_the_overlay_goes_or_is_published() {
+        for before_abort in ["nothing", "overlay cleared", "published"] {
+            let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::open().unwrap());
+            let dir = tempfile::tempdir().unwrap();
+            let store = Store::from_backend(
+                backend.clone(),
+                dir.path().to_path_buf(),
+                4,
+                DEFAULT_PERSIST_CHANNEL_CAPACITY,
+            )
+            .unwrap();
+            seed_journal_entries(&backend, &[3, 4]);
+            let root = state_held_in_a_layer(&store);
+            assert!(store.can_extend_state_root(root).unwrap());
+
+            store.install_overlay_for_reorg(4, 3, |_| None).unwrap();
+            assert!(!store.can_extend_state_root(root).unwrap());
+            match before_abort {
+                "overlay cleared" => store.clear_reorg_overlay().unwrap(),
+                "published" => store.release_displaced_layers(),
+                _ => {}
+            }
+            store.abort_reorg().unwrap();
+
+            assert!(store.trie_cache.read().unwrap().overlay().is_none());
+            assert!(!store.holds_displaced_layers(), "{before_abort}");
+            assert_eq!(
+                store.can_extend_state_root(root).unwrap(),
+                before_abort == "nothing",
+                "{before_abort}"
+            );
+        }
+    }
+
+    /// A deep reorg published by rewinding to a canonical block leaves that head's state
+    /// readable only through its overlay until a commit reconciles it. Aborting another
+    /// deep reorg started meanwhile SHALL put that overlay back.
+    #[tokio::test]
+    async fn abort_reorg_puts_back_the_overlay_of_a_published_reorg() {
+        let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::open().unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::from_backend(
+            backend.clone(),
+            dir.path().to_path_buf(),
+            4,
+            DEFAULT_PERSIST_CHANNEL_CAPACITY,
+        )
+        .unwrap();
+        seed_journal_entries(&backend, &[3, 4]);
+        let overlay = || store.trie_cache.read().unwrap().overlay().cloned();
+
+        store.install_overlay_for_reorg(4, 4, |_| None).unwrap();
+        store.release_displaced_layers();
+        let published = overlay().unwrap();
+
+        store.install_overlay_for_reorg(4, 3, |_| None).unwrap();
+        assert!(!Arc::ptr_eq(&overlay().unwrap(), &published));
+        store.abort_reorg().unwrap();
+
+        assert!(overlay().is_some_and(|restored| Arc::ptr_eq(&restored, &published)));
+    }
+
+    /// Rolling EthrexDB back below the head, to an ancestor or by its head block, SHALL
+    /// forget the head's state root found on disk and the synced answer: the rollback drops
+    /// the overlay that held the head's state, so the memoized check reads it as not held.
+    #[cfg(feature = "ethrexdb")]
+    #[tokio::test]
+    async fn ethrexdb_rollbacks_forget_the_heads_state_root_and_synced_answer() {
+        for rollback in ["to_block", "if_head"] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut store = Store::new(dir.path(), EngineType::EthrexDbHybrid).unwrap();
+            store.add_initial_state(Genesis::default()).await.unwrap();
+            let genesis = store.get_block_header(0).unwrap().unwrap();
+            let genesis_hash = genesis.hash();
+
+            let mut update = AccountUpdate::new(Address::repeat_byte(0x11));
+            update.info = Some(AccountInfo {
+                balance: U256::from(1),
+                ..Default::default()
+            });
+            let updates = [update];
+            let root = store
+                .preview_flat_v2_state_root(0, genesis_hash, genesis.state_root, &updates)
+                .unwrap()
+                .expect("a Format v2 store previews the root");
+            assert_ne!(root, genesis.state_root);
+            let head = BlockHeader {
+                parent_hash: genesis_hash,
+                number: 1,
+                state_root: root,
+                timestamp: genesis.timestamp + 12,
+                ..Default::default()
+            };
+            let head_hash = head.hash();
+            store.add_block_headers(vec![head.clone()]).await.unwrap();
+            {
+                let _v2_guard = store.lock_v2_branch_mutation().unwrap();
+                store
+                    .commit_flat_v2_block(
+                        0,
+                        genesis_hash,
+                        genesis.state_root,
+                        1,
+                        head_hash,
+                        None,
+                        &updates,
+                    )
+                    .unwrap();
+            }
+            store.latest_block_header.update(head);
+            assert!(store.has_state_root_memoized(root).unwrap(), "{rollback}");
+            assert!(store.latest_state_root_known_on_disk(root), "{rollback}");
+            store.remember_synced(store.sync_inputs_epoch());
+            assert!(store.is_known_synced(), "{rollback}");
+
+            if rollback == "to_block" {
+                store
+                    .rollback_inline_merkle_v2_to_block(0, genesis_hash, genesis.state_root)
+                    .unwrap();
+            } else {
+                assert!(
+                    store
+                        .rollback_inline_merkle_v2_if_head(1, head_hash, root)
+                        .unwrap()
+                );
+            }
+
+            assert!(!store.is_known_synced(), "{rollback}");
+            assert!(!store.latest_state_root_known_on_disk(root), "{rollback}");
+            assert!(!store.has_state_root_memoized(root).unwrap(), "{rollback}");
+        }
+    }
+
+    /// On EthrexDB, one state view SHALL give, from many threads at once and again and again,
+    /// the proof proving its state by root gives, for every account asked: the part of the
+    /// state trie its proofs share is built once, by whichever proof comes first, and every
+    /// other proof waits for it or reuses it.
+    #[cfg(feature = "ethrexdb")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn ethrexdb_state_view_proves_from_many_threads_at_once() {
+        type ProofParts = (
+            Vec<NodeRLP>,
+            Option<AccountState>,
+            Vec<(Vec<NodeRLP>, H256, U256)>,
+        );
+        fn parts(proof: AccountProof) -> ProofParts {
+            (
+                proof.proof,
+                proof.account,
+                proof
+                    .storage_proof
+                    .into_iter()
+                    .map(|slot| (slot.proof, slot.key, slot.value))
+                    .collect(),
+            )
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::new(dir.path(), EngineType::EthrexDbHybrid).unwrap();
+        let addresses: Vec<Address> = (1..=40u64).map(Address::from_low_u64_be).collect();
+        let mut genesis = Genesis::default();
+        for (n, address) in (1u64..).zip(&addresses) {
+            genesis.alloc.insert(
+                *address,
+                ethrex_common::types::GenesisAccount {
+                    code: bytes::Bytes::new(),
+                    storage: (0..n % 5)
+                        .map(|slot| (U256::from(slot), U256::from(slot + n)))
+                        .collect(),
+                    balance: U256::from(n),
+                    nonce: n,
+                },
+            );
+        }
+        store.add_initial_state(genesis).await.unwrap();
+        let root = store.get_block_header(0).unwrap().unwrap().state_root;
+        let keys = [
+            H256::from_low_u64_be(0),
+            H256::from_low_u64_be(3),
+            H256::from_low_u64_be(9),
+        ];
+        let expected: Vec<ProofParts> = addresses
+            .iter()
+            .map(|address| {
+                parts(
+                    store
+                        .get_account_proof_sync(root, *address, &keys)
+                        .unwrap()
+                        .expect("proof by root"),
+                )
+            })
+            .collect();
+
+        let view = store.state_view(root).unwrap().expect("view of genesis");
+        std::thread::scope(|scope| {
+            for thread in 0..8 {
+                let (view, addresses, expected, keys) = (&view, &addresses, &expected, &keys);
+                scope.spawn(move || {
+                    for repeat in 0..3 {
+                        // Each thread starts with another account.
+                        for index in (0..addresses.len()).map(|i| (i + thread + repeat) % 40) {
+                            let proof = view
+                                .account_proof(addresses[index], keys)
+                                .unwrap()
+                                .expect("proof through the view");
+                            assert_eq!(parts(proof), expected[index], "account {index}");
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    /// On EthrexDB, a state view SHALL prove accounts from the snapshot it pins: once its state
+    /// is rolled back out of the database, it still gives the proof it gave before, which
+    /// proving that state by root no longer can.
+    #[cfg(feature = "ethrexdb")]
+    #[tokio::test]
+    async fn ethrexdb_state_view_proves_after_its_state_is_rolled_back() {
+        type ProofParts = (
+            Vec<NodeRLP>,
+            Option<AccountState>,
+            Vec<(Vec<NodeRLP>, H256, U256)>,
+        );
+        fn parts(proof: AccountProof) -> ProofParts {
+            (
+                proof.proof,
+                proof.account,
+                proof
+                    .storage_proof
+                    .into_iter()
+                    .map(|slot| (slot.proof, slot.key, slot.value))
+                    .collect(),
+            )
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::new(dir.path(), EngineType::EthrexDbHybrid).unwrap();
+        store.add_initial_state(Genesis::default()).await.unwrap();
+        let genesis = store.get_block_header(0).unwrap().unwrap();
+        let genesis_hash = genesis.hash();
+        let address = Address::repeat_byte(0x11);
+        let mut update = AccountUpdate::new(address);
+        update.info = Some(AccountInfo {
+            balance: U256::from(1),
+            ..Default::default()
+        });
+        update
+            .added_storage
+            .insert(H256::from_low_u64_be(1), U256::from(5));
+        let updates = [update];
+        let root = store
+            .preview_flat_v2_state_root(0, genesis_hash, genesis.state_root, &updates)
+            .unwrap()
+            .expect("a Format v2 store previews the root");
+        let head = BlockHeader {
+            parent_hash: genesis_hash,
+            number: 1,
+            state_root: root,
+            timestamp: genesis.timestamp + 12,
+            ..Default::default()
+        };
+        let head_hash = head.hash();
+        store.add_block_headers(vec![head]).await.unwrap();
+        {
+            let _v2_guard = store.lock_v2_branch_mutation().unwrap();
+            store
+                .commit_flat_v2_block(
+                    0,
+                    genesis_hash,
+                    genesis.state_root,
+                    1,
+                    head_hash,
+                    None,
+                    &updates,
+                )
+                .unwrap();
+        }
+
+        let view = store.state_view(root).unwrap().expect("view of block 1");
+        let keys = [
+            H256::from_low_u64_be(1),
+            H256::from_low_u64_be(2),
+            H256::from_low_u64_be(1),
+        ];
+        let before = parts(view.account_proof(address, &keys).unwrap().expect("proof"));
+        assert_eq!(before.2[0].2, U256::from(5));
+        assert_eq!(
+            before,
+            parts(
+                store
+                    .get_account_proof_sync(root, address, &keys)
+                    .unwrap()
+                    .expect("proof by root")
+            )
+        );
+
+        store
+            .rollback_inline_merkle_v2_to_block(0, genesis_hash, genesis.state_root)
+            .unwrap();
+        assert!(
+            store
+                .get_account_proof_sync(root, address, &keys)
+                .unwrap()
+                .is_none(),
+            "the rolled-back state is gone"
+        );
+        assert_eq!(
+            parts(
+                view.account_proof(address, &keys)
+                    .unwrap()
+                    .expect("the view still proves its state")
+            ),
+            before
+        );
+    }
+
+    /// A commit to disk that drops the deep-reorg overlay SHALL forget the head's state root
+    /// found on disk and the synced answer while the head stays the same: the head's state
+    /// may have been read through that overlay.
+    #[tokio::test]
+    async fn a_commit_dropping_the_reorg_overlay_forgets_the_heads_state_root_and_synced_answer() {
+        let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::open().unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::from_backend(
+            backend.clone(),
+            dir.path().to_path_buf(),
+            4,
+            DEFAULT_PERSIST_CHANNEL_CAPACITY,
+        )
+        .unwrap();
+        seed_journal_entries(&backend, &[3, 4]);
+        store.install_overlay_for_reorg(4, 3, |_| None).unwrap();
+        let root = state_held_in_a_layer(&store);
+        store.latest_block_header.update(BlockHeader {
+            number: 1,
+            state_root: root,
+            ..Default::default()
+        });
+        assert!(store.has_state_root_memoized(root).unwrap());
+        assert!(store.latest_state_root_known_on_disk(root));
+        store.remember_synced(store.sync_inputs_epoch());
+        assert!(store.is_known_synced());
+
+        // The layer does not descend from the overlay's pivot, so committing it drops the
+        // overlay.
+        let trie = store.trie_cache.read().unwrap().clone();
+        assert!(!trie.overlay_serves(root));
+        commit_to_disk_with_fkv_trust(
+            store.backend.as_ref(),
+            &store.flatkeyvalue_control_tx,
+            &store.trie_cache,
+            &store.trie_commits,
+            Some(FkvTrustRefs {
+                last_computed: &store.last_computed_flatkeyvalue,
+                complete: &store.fkv_complete,
+                wipe_clean: &store.fkv_wipe_clean,
+                legacy_allowed: &store.fkv_legacy_storage_reads_allowed,
+                deep_reorg_marker_active: &store.deep_reorg_marker_active,
+                deep_reorg_marker_lock: &store.deep_reorg_marker_lock,
+                table_gen: &store.fkv_table_gen,
+                rebuild_required: &store.fkv_rebuild_required,
+                latest_block_header: &store.latest_block_header,
+            }),
+            &trie,
+            root,
+            false,
+        )
+        .unwrap();
+
+        assert!(store.trie_cache.read().unwrap().overlay().is_none());
+        assert_eq!(store.latest_block_header.get().state_root, root);
+        assert!(!store.is_known_synced());
+        assert!(!store.latest_state_root_known_on_disk(root));
+    }
+
+    /// Each way of replacing EthrexDB's live state or rolling its head back below the
+    /// canonical head, while the canonical head stays the same, SHALL forget the head's
+    /// state root found on disk and the synced answer: committing or starting a block on a
+    /// parent below the EthrexDB head, and loading a flat state, staged or not, whether the
+    /// load succeeds or fails.
+    #[cfg(feature = "ethrexdb")]
+    #[tokio::test]
+    async fn ethrexdb_live_state_replacements_forget_the_heads_state_root_and_synced_answer() {
+        struct NoSlots;
+        impl crate::api::FlatStateSlotOpener for NoSlots {
+            fn open_slots<'a>(
+                &'a self,
+                _account_hash: H256,
+            ) -> Result<crate::api::BulkSlotIter<'a>, StoreError> {
+                Ok(Box::new(std::iter::empty()))
+            }
+        }
+        struct UnreadableShards;
+        impl crate::api::ShardedFlatStateSource for UnreadableShards {
+            fn shard_ranges(&self) -> &[(u8, u8)] {
+                &[(0, 255)]
+            }
+            fn open_shard<'a>(
+                &'a self,
+                _shard_idx: usize,
+                _bucket_lo: u8,
+                _bucket_hi: u8,
+            ) -> Result<
+                (
+                    BulkAccountIter<'a>,
+                    Box<dyn crate::api::ShardedFlatStateSlotOpener<'a> + 'a>,
+                ),
+                StoreError,
+            > {
+                Err(StoreError::Custom("shard unreadable".to_string()))
+            }
+        }
+        let one_account = || -> BulkAccountIter<'static> {
+            Box::new(std::iter::once(Ok((
+                H256::repeat_byte(0x22),
+                AccountState {
+                    nonce: 1,
+                    balance: U256::from(7),
+                    storage_root: EMPTY_TRIE_HASH,
+                    code_hash: *ethrex_common::constants::EMPTY_KECCAK_HASH,
+                },
+            ))))
+        };
+        let unreadable_accounts = || -> BulkAccountIter<'static> {
+            Box::new(std::iter::once(Err(StoreError::Custom(
+                "account unreadable".to_string(),
+            ))))
+        };
+        let updates_with_balance = |balance: u64| {
+            let mut update = AccountUpdate::new(Address::repeat_byte(0x11));
+            update.info = Some(AccountInfo {
+                balance: U256::from(balance),
+                ..Default::default()
+            });
+            [update]
+        };
+
+        for replacement in [
+            "flat_commit_on_the_parent",
+            "session_on_the_parent",
+            "load",
+            "failed_load",
+            "staged_load",
+            "failed_sharded_staged_load",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut store = Store::new(dir.path(), EngineType::EthrexDbHybrid).unwrap();
+            store.add_initial_state(Genesis::default()).await.unwrap();
+            let genesis = store.get_block_header(0).unwrap().unwrap();
+            let genesis_hash = genesis.hash();
+
+            let updates = updates_with_balance(1);
+            let root = store
+                .preview_flat_v2_state_root(0, genesis_hash, genesis.state_root, &updates)
+                .unwrap()
+                .expect("a Format v2 store previews the root");
+            let head = BlockHeader {
+                parent_hash: genesis_hash,
+                number: 1,
+                state_root: root,
+                timestamp: genesis.timestamp + 12,
+                ..Default::default()
+            };
+            let head_hash = head.hash();
+            store.add_block_headers(vec![head.clone()]).await.unwrap();
+            {
+                let _v2_guard = store.lock_v2_branch_mutation().unwrap();
+                store
+                    .commit_flat_v2_block(
+                        0,
+                        genesis_hash,
+                        genesis.state_root,
+                        1,
+                        head_hash,
+                        None,
+                        &updates,
+                    )
+                    .unwrap();
+            }
+            store.latest_block_header.update(head);
+            assert!(
+                store.has_state_root_memoized(root).unwrap(),
+                "{replacement}"
+            );
+            assert!(store.latest_state_root_known_on_disk(root), "{replacement}");
+            store.remember_synced(store.sync_inputs_epoch());
+            assert!(store.is_known_synced(), "{replacement}");
+
+            let sibling_hash = H256::repeat_byte(0x0b);
+            match replacement {
+                "flat_commit_on_the_parent" => {
+                    let _v2_guard = store.lock_v2_branch_mutation().unwrap();
+                    store
+                        .commit_flat_v2_block(
+                            0,
+                            genesis_hash,
+                            genesis.state_root,
+                            1,
+                            sibling_hash,
+                            None,
+                            &updates_with_balance(2),
+                        )
+                        .unwrap();
+                }
+                "session_on_the_parent" => {
+                    let _v2_guard = store.lock_v2_branch_mutation().unwrap();
+                    let session = store
+                        .begin_inline_merkle_v2_session(
+                            0,
+                            genesis_hash,
+                            genesis.state_root,
+                            1,
+                            sibling_hash,
+                            None,
+                        )
+                        .unwrap();
+                    drop(session);
+                }
+                "load" => {
+                    store
+                        .bulk_load_inline_merkle_v2(
+                            1,
+                            sibling_hash,
+                            None,
+                            true,
+                            one_account(),
+                            &NoSlots,
+                        )
+                        .unwrap();
+                }
+                "failed_load" => {
+                    store
+                        .bulk_load_inline_merkle_v2(
+                            1,
+                            sibling_hash,
+                            None,
+                            true,
+                            unreadable_accounts(),
+                            &NoSlots,
+                        )
+                        .unwrap_err();
+                }
+                "staged_load" => {
+                    store
+                        .bulk_load_inline_merkle_v2_staged_pivot(
+                            1,
+                            sibling_hash,
+                            None,
+                            true,
+                            one_account(),
+                            &NoSlots,
+                        )
+                        .unwrap();
+                }
+                _ => {
+                    store
+                        .bulk_load_inline_merkle_v2_sharded_staged_pivot(
+                            1,
+                            sibling_hash,
+                            None,
+                            true,
+                            &UnreadableShards,
+                        )
+                        .unwrap_err();
+                }
+            }
+
+            assert_eq!(
+                store.latest_block_header.get().hash(),
+                head_hash,
+                "{replacement}"
+            );
+            assert!(!store.is_known_synced(), "{replacement}");
+            assert!(
+                !store.latest_state_root_known_on_disk(root),
+                "{replacement}"
+            );
+            if !replacement.starts_with("failed") {
+                // Every replacement that went through no longer holds the head's state.
+                assert!(
+                    !store.has_state_root_memoized(root).unwrap(),
+                    "{replacement}"
+                );
+            }
+        }
+    }
+
     /// Regression test: journal entries written while the FKV generator
     /// was running lack flat-KV pre-images for keys past the generator frontier,
     /// and the generator's own flat-KV writes are never journaled. While an
@@ -28243,6 +31594,336 @@ mod state_history_tests {
             );
         }
         assert!(ranges.lock().unwrap().is_empty());
+    }
+}
+
+/// What a deep reorg reads of the blocks it is about to replay, and puts back if it is
+/// aborted.
+#[cfg(test)]
+mod execution_record_tests {
+    use super::*;
+    use crate::api::{StorageLockedView, tables::TABLES};
+    use ethrex_common::{
+        BigEndianHash,
+        types::{LegacyTransaction, TxType},
+    };
+
+    /// An in-memory backend that fails the next write committed once `fail_next` is set, and
+    /// nothing of that write lands.
+    #[derive(Debug)]
+    struct FailingBackend {
+        inner: InMemoryBackend,
+        fail_next: Arc<AtomicBool>,
+    }
+
+    struct FailingBatch {
+        inner: Box<dyn StorageWriteBatch>,
+        fail_next: Arc<AtomicBool>,
+    }
+
+    impl StorageWriteBatch for FailingBatch {
+        fn put_batch(
+            &mut self,
+            table: &'static str,
+            batch: Vec<(Vec<u8>, Vec<u8>)>,
+        ) -> Result<(), StoreError> {
+            self.inner.put_batch(table, batch)
+        }
+
+        fn delete(&mut self, table: &'static str, key: &[u8]) -> Result<(), StoreError> {
+            self.inner.delete(table, key)
+        }
+
+        fn delete_range(
+            &mut self,
+            table: &'static str,
+            start: &[u8],
+            end: &[u8],
+        ) -> Result<(), StoreError> {
+            self.inner.delete_range(table, start, end)
+        }
+
+        fn merge(
+            &mut self,
+            table: &'static str,
+            key: &[u8],
+            operand: &[u8],
+        ) -> Result<(), StoreError> {
+            self.inner.merge(table, key, operand)
+        }
+
+        fn commit(&mut self) -> Result<(), StoreError> {
+            if self.fail_next.swap(false, Ordering::SeqCst) {
+                return Err(StoreError::Custom("simulated write failure".to_string()));
+            }
+            self.inner.commit()
+        }
+    }
+
+    impl StorageBackend for FailingBackend {
+        fn clear_table(&self, table: &'static str) -> Result<(), StoreError> {
+            self.inner.clear_table(table)
+        }
+
+        fn begin_read(&self) -> Result<Arc<dyn StorageReadView>, StoreError> {
+            self.inner.begin_read()
+        }
+
+        fn begin_write(&self) -> Result<Box<dyn StorageWriteBatch + 'static>, StoreError> {
+            Ok(Box::new(FailingBatch {
+                inner: self.inner.begin_write()?,
+                fail_next: self.fail_next.clone(),
+            }))
+        }
+
+        fn begin_locked(
+            &self,
+            table: &'static str,
+        ) -> Result<Box<dyn StorageLockedView + 'static>, StoreError> {
+            self.inner.begin_locked(table)
+        }
+
+        fn create_checkpoint(&self, path: &Path) -> Result<(), StoreError> {
+            self.inner.create_checkpoint(path)
+        }
+    }
+
+    type Rows = BTreeMap<(&'static str, Box<[u8]>), Box<[u8]>>;
+
+    struct Setup {
+        store: Store,
+        fail_next: Arc<AtomicBool>,
+        /// A block with three transactions, not stored yet.
+        block: Block,
+        _dir: tempfile::TempDir,
+    }
+
+    impl Setup {
+        fn new() -> Self {
+            let fail_next = Arc::new(AtomicBool::new(false));
+            let backend = FailingBackend {
+                inner: InMemoryBackend::open().unwrap(),
+                fail_next: fail_next.clone(),
+            };
+            let dir = tempfile::tempdir().unwrap();
+            let store = Store::from_backend(
+                Arc::new(backend),
+                dir.path().to_path_buf(),
+                4,
+                DEFAULT_PERSIST_CHANNEL_CAPACITY,
+            )
+            .unwrap();
+            let transactions = (0..3)
+                .map(|nonce| {
+                    Transaction::LegacyTransaction(LegacyTransaction {
+                        nonce,
+                        ..Default::default()
+                    })
+                })
+                .collect();
+            let header = BlockHeader {
+                number: 1,
+                ..Default::default()
+            };
+            let body = BlockBody {
+                transactions,
+                ..Default::default()
+            };
+            Self {
+                store,
+                fail_next,
+                block: Block::new(header, body),
+                _dir: dir,
+            }
+        }
+
+        /// Stores the block without executing it, stashed as `ACCEPTED` or not.
+        async fn store_unexecuted(&self, stashed: bool) {
+            let block = self.block.clone();
+            if stashed {
+                self.store.stash_accepted_block(block).await.unwrap();
+            } else {
+                self.store.add_block(block).await.unwrap();
+            }
+        }
+
+        /// Stages the block as executed, as a replay of it does, without flushing it.
+        fn execute(&self) {
+            let receipts = (0..3).map(|index| receipt(100 + index)).collect();
+            mutate_block_buffer(&self.store.block_data_buffer, |b| {
+                b.insert(self.block.clone(), receipts, vec![]);
+            })
+            .unwrap();
+            let mut stashed = self.store.stashed_accepted_blocks.write().unwrap();
+            stashed.0.remove(&self.block.hash());
+        }
+
+        fn records(&self) -> ExecutionRecords {
+            self.store.execution_records([self.block.hash()]).unwrap()
+        }
+
+        /// Every row on disk but the mark of the highest block flushed, which no abort lowers.
+        fn rows(&self) -> Rows {
+            let read = self.store.backend.begin_read().unwrap();
+            let mut rows = Rows::new();
+            for table in TABLES {
+                for row in read.prefix_iterator(table, &[]).unwrap() {
+                    let (key, value) = row.unwrap();
+                    if key.as_ref() != FLUSHED_UPTO_KEY {
+                        rows.insert((table, key), value);
+                    }
+                }
+            }
+            rows
+        }
+    }
+
+    fn receipt(cumulative_gas_used: u64) -> Receipt {
+        Receipt::new(TxType::Legacy, true, cumulative_gas_used, vec![])
+    }
+
+    /// A replayed block whose flush fails stays in the buffer for the next flush. Restoring
+    /// its records SHALL take it out, so that neither the next flush nor the one of a clean
+    /// shutdown writes its receipts or deletes its `ACCEPTED` marker again.
+    #[tokio::test]
+    async fn no_flush_after_a_failed_one_writes_what_a_replay_recorded() {
+        for stashed in [true, false] {
+            let setup = Setup::new();
+            let store = &setup.store;
+            setup.store_unexecuted(stashed).await;
+            let before = setup.rows();
+            let records = setup.records();
+
+            setup.execute();
+            setup.fail_next.store(true, Ordering::SeqCst);
+            store.flush_block_data_for_test().unwrap_err();
+            store.restore_execution_records(&records).unwrap();
+            assert!(store.buffer().unwrap().flushable().is_empty());
+
+            store.flush_block_data_for_test().unwrap();
+            assert_eq!(setup.rows(), before, "stashed: {stashed}");
+            store.shutdown().await.unwrap();
+            assert_eq!(setup.rows(), before, "stashed: {stashed}, shut down");
+            assert_eq!(store.is_block_stashed_accepted(setup.block.hash()), stashed);
+        }
+    }
+
+    /// Restoring SHALL put back the receipts a block had, whichever their indices and
+    /// whatever they held, delete the ones the replay added, and touch no other block's.
+    #[tokio::test]
+    async fn restored_receipts_are_the_ones_the_block_had_index_by_index() {
+        for held in [&[][..], &[0], &[1], &[2], &[0, 2], &[0, 1, 2], &[1, 7]] {
+            let setup = Setup::new();
+            let store = &setup.store;
+            let hash = setup.block.hash();
+            setup.store_unexecuted(true).await;
+            for &index in held {
+                store
+                    .add_receipt(hash, index, receipt(index))
+                    .await
+                    .unwrap();
+            }
+            let mut expected = setup.rows();
+            let records = setup.records();
+
+            setup.execute();
+            store.flush_block_data_for_test().unwrap();
+            assert_ne!(setup.rows(), expected, "{held:?}: the replay is recorded");
+            // Another block's receipt, right after this one's in the table.
+            let next_hash = H256::from_uint(&(hash.into_uint() + 1));
+            store.add_receipt(next_hash, 0, receipt(1)).await.unwrap();
+            expected.insert(
+                (RECEIPTS_V2, receipt_key(&next_hash, 0).into()),
+                receipt(1).encode_storage().into(),
+            );
+            store.restore_execution_records(&records).unwrap();
+
+            assert_eq!(setup.rows(), expected, "{held:?}");
+        }
+    }
+
+    /// A block executed before the replay whose flush is still pending is recorded nowhere but
+    /// in the buffer, and the replay adds nothing to it: restoring SHALL leave it there, or
+    /// its flush on disk.
+    #[tokio::test]
+    async fn a_block_executed_before_the_replay_keeps_its_pending_records() {
+        for replay_flushes in [true, false] {
+            let setup = Setup::new();
+            let store = &setup.store;
+            setup.execute();
+            let records = setup.records();
+
+            setup.execute();
+            setup.fail_next.store(!replay_flushes, Ordering::SeqCst);
+            assert_eq!(store.flush_block_data_for_test().is_ok(), replay_flushes);
+            store.restore_execution_records(&records).unwrap();
+            store.flush_block_data_for_test().unwrap();
+
+            let hash = setup.block.hash();
+            let rows = setup.rows();
+            assert!(rows.contains_key(&(HEADERS, hash.encode_to_vec().into())));
+            assert!(rows.contains_key(&(BODIES, hash.encode_to_vec().into())));
+            for index in 0..3 {
+                assert_eq!(
+                    rows.get(&(RECEIPTS_V2, receipt_key(&hash, index).into())),
+                    Some(&receipt(100 + index).encode_storage().into()),
+                    "{index}, replay flushes: {replay_flushes}"
+                );
+            }
+        }
+    }
+
+    /// A restore that cannot write SHALL fail, and the blocks SHALL still leave the buffer
+    /// and not count as executed.
+    #[tokio::test]
+    async fn a_restore_that_cannot_write_fails_and_leaves_no_block_as_executed() {
+        for replay_flushes in [true, false] {
+            let setup = Setup::new();
+            let store = &setup.store;
+            setup.store_unexecuted(true).await;
+            let records = setup.records();
+
+            setup.execute();
+            setup.fail_next.store(!replay_flushes, Ordering::SeqCst);
+            assert_eq!(store.flush_block_data_for_test().is_ok(), replay_flushes);
+            let replayed = setup.rows();
+            setup.fail_next.store(true, Ordering::SeqCst);
+            let error = store.restore_execution_records(&records).unwrap_err();
+
+            assert!(error.to_string().contains("simulated"), "{error}");
+            assert!(store.is_block_stashed_accepted(setup.block.hash()));
+            store.flush_block_data_for_test().unwrap();
+            assert_eq!(setup.rows(), replayed, "replay flushes: {replay_flushes}");
+        }
+    }
+
+    /// A flush that read the buffer before a restore emptied it would write after it, so every
+    /// flush SHALL wait for the lock a restore holds: on request and at shutdown too.
+    #[test]
+    fn a_requested_flush_and_a_shutdown_wait_for_a_restore() {
+        for shutdown in [false, true] {
+            let setup = Setup::new();
+            setup.execute();
+            let header = (HEADERS, setup.block.hash().encode_to_vec().into());
+
+            let restoring = setup.store.persist_gate.lock().unwrap();
+            let store = setup.store.clone();
+            let flush = std::thread::spawn(move || {
+                if shutdown {
+                    let runtime = tokio::runtime::Runtime::new().unwrap();
+                    runtime.block_on(store.shutdown())
+                } else {
+                    store.drain_persist_worker_sync()
+                }
+            });
+            // Long enough for a flush that does not wait.
+            std::thread::sleep(Duration::from_millis(300));
+            assert!(!setup.rows().contains_key(&header), "shutdown: {shutdown}");
+            drop(restoring);
+
+            flush.join().unwrap().unwrap();
+            assert!(setup.rows().contains_key(&header), "shutdown: {shutdown}");
+        }
     }
 }
 
@@ -29112,9 +32793,9 @@ mod in_memory_receipts_tests {
 mod witness_pruning_tests {
     use super::*;
 
-    /// Storing a witness prunes those more than `MAX_WITNESSES` blocks behind it, in one
-    /// pass: every block from the oldest kept one up to the threshold, every fork of those
-    /// blocks, and nothing above the threshold.
+    /// Storing a witness prunes those more than `MAX_WITNESSES` blocks behind it at once:
+    /// every block from the oldest kept one (block 0 before any pruning) up to the
+    /// threshold, every fork of those blocks, and nothing above the threshold.
     #[test]
     fn storing_a_witness_prunes_every_block_below_the_window() {
         let store = Store::new("", EngineType::InMemory).expect("in-memory store");
@@ -29124,19 +32805,27 @@ mod witness_pruning_tests {
                 .store_witness(hash, number, ExecutionWitness::default())
                 .unwrap()
         };
+        // Pruning applies to the database; the witnesses kept in memory are bounded by bytes.
         let kept = |number: u64, hash: BlockHash| {
             store
-                .get_witness_json_bytes(number, hash)
+                .read_persisted_witness_json(number, hash)
                 .unwrap()
                 .is_some()
         };
 
-        for (number, hash) in [(2, fork(1)), (3, fork(1)), (3, fork(2)), (4, fork(1))] {
+        for (number, hash) in [
+            (1, fork(1)),
+            (2, fork(1)),
+            (3, fork(1)),
+            (3, fork(2)),
+            (4, fork(1)),
+        ] {
             store_at(number, hash);
         }
-        // The first cleanup past the window only records where the next one starts,
-        // block 2, without deleting anything.
+        // The first cleanup past the window, with nothing recorded yet, prunes from block 0
+        // up to the threshold, block 1, and records where the next one starts, block 2.
         store_at(MAX_WITNESSES + 1, fork(1));
+        assert!(!kept(1, fork(1)));
         assert!(kept(2, fork(1)) && kept(3, fork(1)) && kept(3, fork(2)) && kept(4, fork(1)));
 
         // The window now starts at block 4: blocks 2 and 3 go, both forks of block 3
@@ -29148,6 +32837,37 @@ mod witness_pruning_tests {
         assert!(kept(4, fork(1)));
         assert!(kept(MAX_WITNESSES + 1, fork(1)));
         assert!(kept(MAX_WITNESSES + 3, fork(1)));
+    }
+
+    /// A witness the database does not take SHALL NOT be kept in memory either, so no
+    /// request is answered with it.
+    #[test]
+    fn a_witness_the_database_refuses_is_not_kept_in_memory() {
+        let store = Store::new("", EngineType::InMemory).expect("in-memory store");
+        // An unreadable pruning start makes writing any witness past the window fail.
+        store
+            .write(
+                MISC_VALUES,
+                b"oldest_witness_block_number".to_vec(),
+                vec![0x01],
+            )
+            .expect("pruning start written");
+        let hash = BlockHash::repeat_byte(0x01);
+        let number = MAX_WITNESSES + 1;
+
+        assert!(
+            store
+                .store_witness(hash, number, ExecutionWitness::default())
+                .is_err()
+        );
+        assert!(store.witness_cache().get(&hash).is_none(), "kept in memory");
+        assert!(
+            store
+                .read_persisted_witness_json(number, hash)
+                .expect("witness read")
+                .is_none(),
+            "written to the database"
+        );
     }
 }
 
@@ -29173,23 +32893,222 @@ mod state_view_tests {
         trie.hash_no_commit(&NativeCrypto)
     }
 
+    /// Writes `address` with `nonce` and its storage slot `slot` set to `value` into the
+    /// on-disk tries at `root`, as [`write_account_nonce`] does, and returns the new root.
+    fn write_account_slot(
+        store: &Store,
+        root: H256,
+        address: Address,
+        nonce: u64,
+        slot: H256,
+        value: u64,
+    ) -> H256 {
+        let account_hash = hash_address_fixed(&address);
+        let mut state_trie = store.open_direct_state_trie(root).unwrap();
+        let storage_root = state_trie
+            .get(account_hash.as_bytes())
+            .unwrap()
+            .map_or(EMPTY_TRIE_HASH, |encoded| {
+                AccountState::decode(&encoded).unwrap().storage_root
+            });
+        let mut storage_trie = store
+            .open_direct_storage_trie(account_hash, storage_root)
+            .unwrap();
+        storage_trie
+            .insert(hash_key(&slot), U256::from(value).encode_to_vec())
+            .unwrap();
+        storage_trie.commit(&NativeCrypto).unwrap();
+        let account = AccountState {
+            nonce,
+            storage_root: storage_trie.hash_no_commit(&NativeCrypto),
+            ..Default::default()
+        };
+        state_trie
+            .insert(account_hash.as_bytes().to_vec(), account.encode_to_vec())
+            .unwrap();
+        state_trie.commit(&NativeCrypto).unwrap();
+        state_trie.hash_no_commit(&NativeCrypto)
+    }
+
+    /// A proof's nodes, account, and each slot's nodes, key and value.
+    type ProofParts = (
+        Vec<NodeRLP>,
+        Option<AccountState>,
+        Vec<(Vec<NodeRLP>, H256, U256)>,
+    );
+
+    /// The parts of a proof, which compare.
+    fn proof_parts(proof: &AccountProof) -> ProofParts {
+        (
+            proof.proof.clone(),
+            proof.account,
+            proof
+                .storage_proof
+                .iter()
+                .map(|slot| (slot.proof.clone(), slot.key, slot.value))
+                .collect(),
+        )
+    }
+
     /// A `StateView` keeps reading the state it was checked against after a commit
-    /// rewrites the disk under it, while the root itself is no longer held.
+    /// rewrites the disk under it, while the root itself is no longer held: the account,
+    /// and the proofs of the account and of a slot of its storage, which the store no longer
+    /// gives for that root.
     fn state_view_is_pinned_across_a_commit(store: Store) {
         let address = Address::from_low_u64_be(0xabcd);
+        let slot = H256::from_low_u64_be(7);
+        let keys = [slot];
+        let root = write_account_slot(&store, EMPTY_TRIE_HASH, address, 1, slot, 5);
+        let view = store
+            .state_view(root)
+            .unwrap()
+            .expect("the state was just written");
+        let expected = store
+            .get_account_proof_sync(root, address, &keys)
+            .unwrap()
+            .expect("the store proves the state it holds");
+        assert_eq!(expected.storage_proof[0].value, U256::from(5));
+        assert!(!expected.storage_proof[0].proof.is_empty());
+
+        let newer_root = write_account_slot(&store, root, address, 2, slot, 6);
+        assert_ne!(newer_root, root);
+        assert!(!store.has_state_root(root).unwrap());
+        assert!(store.state_view(root).unwrap().is_none());
+        assert!(
+            !matches!(
+                store.get_account_proof_sync(root, address, &keys),
+                Ok(Some(ref proof)) if proof_parts(proof) == proof_parts(&expected)
+            ),
+            "the store no longer proves the state it rewrote"
+        );
+        assert_eq!(view.account_state(address).unwrap().unwrap().nonce, 1);
+        let proof = view
+            .account_proof(address, &keys)
+            .unwrap()
+            .expect("the view proves the state it pins");
+        assert_eq!(proof_parts(&proof), proof_parts(&expected));
+        let newer = store.state_view(newer_root).unwrap().unwrap();
+        assert_eq!(newer.account_state(address).unwrap().unwrap().nonce, 2);
+        let newer_proof = newer
+            .account_proof(address, &keys)
+            .unwrap()
+            .expect("the newer view proves its state");
+        assert_eq!(newer_proof.storage_proof[0].value, U256::from(6));
+    }
+
+    /// An armed account read failure fails every read of the account, single or batched, as
+    /// often as it is read, until it is cleared: no read made while it is armed can put the
+    /// account in a cache. Reads of other accounts are unaffected.
+    #[test]
+    fn an_armed_account_read_failure_holds_until_cleared() {
+        type SingleRead<'a> = &'a dyn Fn(Address) -> Result<Option<u64>, StoreError>;
+        type BatchRead<'a> = &'a dyn Fn(&[Address]) -> Result<Vec<Option<u64>>, StoreError>;
+
+        const ROUNDS: usize = 3;
+
+        let store = Store::new("", EngineType::InMemory).unwrap();
+        let address = Address::from_low_u64_be(0xabcd);
+        let other = Address::from_low_u64_be(0xef01);
         let root = write_account_nonce(&store, EMPTY_TRIE_HASH, address, 1);
         let view = store
             .state_view(root)
             .unwrap()
             .expect("the state was just written");
+        let nonce = |state: Option<AccountState>| state.map(|state| state.nonce);
+        let nonces = |states: Vec<Option<AccountState>>| states.into_iter().map(nonce).collect();
 
-        let newer_root = write_account_nonce(&store, root, address, 2);
-        assert_ne!(newer_root, root);
-        assert!(!store.has_state_root(root).unwrap());
-        assert!(store.state_view(root).unwrap().is_none());
-        assert_eq!(view.account_state(address).unwrap().unwrap().nonce, 1);
-        let newer = store.state_view(newer_root).unwrap().unwrap();
-        assert_eq!(newer.account_state(address).unwrap().unwrap().nonce, 2);
+        let single_reads: [SingleRead; 4] = [
+            &|account| view.account_state(account).map(nonce),
+            &|account| store.get_account_state_by_root(root, account).map(nonce),
+            &|account| view.account_state_no_cache(account).map(nonce),
+            &|account| match view.verified_account_state_no_cache(account, &|| false)? {
+                VerifiedAccountLookup::Present(state) => Ok(Some(state.nonce)),
+                VerifiedAccountLookup::Absent => Ok(None),
+                VerifiedAccountLookup::Cancelled => panic!("nothing cancels the read"),
+            },
+        ];
+        let batch_reads: [BatchRead; 3] = [
+            &|addresses| {
+                view.account_states_batch(addresses, false)
+                    .map(|(states, _)| nonces(states))
+            },
+            &|addresses| {
+                store
+                    .get_account_states_batch_by_root(root, addresses)
+                    .map(nonces)
+            },
+            &|addresses| {
+                let mut nodes = VerifiedNodeCache::new(16, 64 * 1024);
+                match view.verified_accounts_batch(addresses, &mut nodes, &|_| false, &|| false) {
+                    VerifiedBatchOutcome::Completed { items, .. } => items
+                        .into_iter()
+                        .map(|item| match item {
+                            VerifiedAccountBatchItem::Present { state, .. } => {
+                                Ok(Some(state.nonce))
+                            }
+                            VerifiedAccountBatchItem::Absent => Ok(None),
+                            VerifiedAccountBatchItem::Error(err) => Err(StoreError::Custom(err)),
+                        })
+                        .collect(),
+                    outcome => panic!("expected Completed, got {outcome:?}"),
+                }
+            },
+        ];
+        // The two reads below answer without looking the account up, "absent" for the empty
+        // state and "unsupported" for a backend with no read arena, so they check separately.
+        let empty_state_batch = |addresses: &[Address]| {
+            store.get_account_states_batch_by_root(EMPTY_TRIE_HASH, addresses)
+        };
+        let mixed_batch =
+            |addresses: &[Address]| view.mixed_state_batch(addresses, &[], false, None);
+
+        // Armed twice: a cleared failure can be armed again, and counts from zero.
+        for _ in 0..2 {
+            store.fail_account_state_reads(address);
+            for _ in 0..ROUNDS {
+                for batch_read in batch_reads {
+                    assert!(batch_read(&[address]).is_err());
+                    assert!(batch_read(&[other, address]).is_err());
+                    assert_eq!(batch_read(&[other]).unwrap(), [None]);
+                }
+                assert!(empty_state_batch(&[other, address]).is_err());
+                assert!(empty_state_batch(&[other]).is_ok());
+                assert!(mixed_batch(&[other, address]).is_err());
+                assert!(mixed_batch(&[other]).is_ok());
+
+                for single_read in single_reads {
+                    assert!(single_read(address).is_err());
+                    assert_eq!(single_read(other).unwrap(), None);
+                }
+                assert!(
+                    store
+                        .get_account_state_by_root(EMPTY_TRIE_HASH, address)
+                        .is_err()
+                );
+            }
+            // Only the single-account reads of `address` count.
+            assert_eq!(
+                store.clear_account_state_read_failure(),
+                ROUNDS * (single_reads.len() + 1)
+            );
+            assert_eq!(store.clear_account_state_read_failure(), 0);
+
+            for single_read in single_reads {
+                assert_eq!(single_read(address).unwrap(), Some(1));
+            }
+            for batch_read in batch_reads {
+                assert_eq!(batch_read(&[other, address]).unwrap(), [None, Some(1)]);
+            }
+            assert!(empty_state_batch(&[other, address]).is_ok());
+            assert!(mixed_batch(&[other, address]).is_ok());
+        }
+
+        // Batch reads alone leave the count at zero.
+        store.fail_account_state_reads(address);
+        for batch_read in batch_reads {
+            assert!(batch_read(&[address]).is_err());
+        }
+        assert_eq!(store.clear_account_state_read_failure(), 0);
     }
 
     #[test]
@@ -30227,6 +34146,126 @@ mod trie_commit_tests {
         assert!(!store.can_extend_state_root(root_a).unwrap());
         assert!(store.can_extend_state_root(root_b).unwrap());
         assert_eq!(store.trie_commits.marker().disk_state_root, None);
+    }
+
+    /// An in-memory store whose head is block 1 with `state_root`, which the memoized check
+    /// found held, and whose last `eth_syncing` answer was synced.
+    fn store_remembering_the_heads_state_root(
+        prepare: impl FnOnce(&Store),
+        state_root: H256,
+    ) -> (Store, tempfile::TempDir) {
+        let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::open().unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::from_backend(
+            backend,
+            dir.path().to_path_buf(),
+            4,
+            DEFAULT_PERSIST_CHANNEL_CAPACITY,
+        )
+        .unwrap();
+        prepare(&store);
+        store.latest_block_header.update(BlockHeader {
+            number: 1,
+            state_root,
+            ..Default::default()
+        });
+        assert!(store.has_state_root_memoized(state_root).unwrap());
+        assert!(store.latest_state_root_known_on_disk(state_root));
+        store.remember_synced(store.sync_inputs_epoch());
+        assert!(store.is_known_synced());
+        (store, dir)
+    }
+
+    /// A direct write that replaces the state trie's root on disk, through a direct state trie
+    /// as snap healing writes or through `Store::write_batch` as BAL healing writes, SHALL
+    /// forget the head's state root found on disk and the synced answer while the head stays
+    /// the same: the memoized check then reads the head's state as not held, as the disk does.
+    #[tokio::test]
+    async fn direct_account_trie_writes_forget_the_heads_state_root_and_synced_answer() {
+        for writer in ["direct_state_trie", "write_batch"] {
+            let (root, root_node) = state_root_node(0x71);
+            let (replacement, replacement_node) = state_root_node(0x72);
+            let (store, _dir) = store_remembering_the_heads_state_root(
+                |store| {
+                    store
+                        .write_batch(ACCOUNT_TRIE_NODES, vec![(Vec::new(), root_node)])
+                        .unwrap()
+                },
+                root,
+            );
+
+            if writer == "direct_state_trie" {
+                store
+                    .open_direct_state_trie(root)
+                    .unwrap()
+                    .db()
+                    .put_batch(vec![(Nibbles::default(), replacement_node)])
+                    .unwrap();
+            } else {
+                store
+                    .write_batch(ACCOUNT_TRIE_NODES, vec![(Vec::new(), replacement_node)])
+                    .unwrap();
+            }
+
+            assert_eq!(store.get_latest_block_header().state_root, root, "{writer}");
+            assert!(!store.is_known_synced(), "{writer}");
+            assert!(!store.latest_state_root_known_on_disk(root), "{writer}");
+            assert!(!store.has_state_root(root).unwrap(), "{writer}");
+            assert!(!store.has_state_root_memoized(root).unwrap(), "{writer}");
+            assert!(store.has_state_root(replacement).unwrap(), "{writer}");
+        }
+    }
+
+    /// A commit to disk by depth that keeps no reorg overlay, as the persist worker makes, SHALL
+    /// forget the head's state root found on disk and the synced answer while the head stays the
+    /// same: committing past the head takes the head's state out of the layers and off the disk.
+    #[tokio::test]
+    async fn a_commit_by_depth_past_the_head_forgets_its_state_root_and_synced_answer() {
+        let (head_root, head_node) = state_root_node(0x73);
+        let (child_root, child_node) = state_root_node(0x74);
+        let (store, _dir) = store_remembering_the_heads_state_root(
+            |store| {
+                let mut guard = store.trie_cache.write().unwrap();
+                let mut layers = (**guard).clone();
+                layers.put_batch(
+                    EMPTY_TRIE_HASH,
+                    head_root,
+                    1,
+                    H256::repeat_byte(0x01),
+                    vec![(Nibbles::default(), head_node)],
+                );
+                layers.put_batch(
+                    head_root,
+                    child_root,
+                    2,
+                    H256::repeat_byte(0x02),
+                    vec![(Nibbles::default(), child_node)],
+                );
+                *guard = Arc::new(layers);
+            },
+            head_root,
+        );
+
+        let (fkv_tx, _fkv_rx) = sync_channel(4);
+        commit_trie_if_due(
+            store.backend.as_ref(),
+            &store.trie_cache,
+            &store.trie_commits,
+            &fkv_tx,
+            None,
+            child_root,
+            Some(1),
+            false,
+        )
+        .unwrap();
+
+        assert!(store.trie_cache.read().unwrap().overlay().is_none());
+        assert_eq!(store.get_latest_block_header().state_root, head_root);
+        assert!(!store.is_known_synced());
+        assert!(!store.latest_state_root_known_on_disk(head_root));
+        assert!(!store.has_state_root(head_root).unwrap());
+        assert!(!store.has_state_root_memoized(head_root).unwrap());
+        assert!(store.has_state_root(child_root).unwrap());
     }
 }
 
@@ -32219,6 +36258,172 @@ mod head_state_tests {
         .unwrap();
         trie.commit(&NativeCrypto).unwrap();
         trie.hash_no_commit(&NativeCrypto)
+    }
+
+    /// On `EthrexDB`, a slot read through a view SHALL give what the generic read over the
+    /// same pinned resources gives, and what the read with a known storage root gives: for
+    /// changed, deleted and untouched slots, wiped storage, a destroyed account, an absent
+    /// one and one without storage; through views of the state before the changes, opened
+    /// before and after they landed; and through a view that remembers the accounts it read.
+    #[cfg(feature = "ethrexdb")]
+    #[tokio::test]
+    async fn ethrexdb_slot_reads_match_the_generic_read() {
+        let a = Address::repeat_byte(0xa1);
+        let b = Address::repeat_byte(0xb2);
+        let c = Address::repeat_byte(0xc3);
+        let d = Address::repeat_byte(0xd4);
+        let e = Address::repeat_byte(0xe5);
+        let absent = Address::repeat_byte(0xf6);
+        let slot = H256::from_low_u64_be;
+        let genesis_account = |storage: &[(u64, u64)]| GenesisAccount {
+            code: Bytes::new(),
+            storage: storage
+                .iter()
+                .map(|(key, value)| (U256::from(*key), U256::from(*value)))
+                .collect(),
+            balance: U256::from(1),
+            nonce: 0,
+        };
+        let mut genesis = Genesis::default();
+        genesis
+            .alloc
+            .insert(a, genesis_account(&[(1, 10), (2, 20)]));
+        genesis.alloc.insert(b, genesis_account(&[(3, 30)]));
+        genesis.alloc.insert(c, genesis_account(&[]));
+        genesis.alloc.insert(e, genesis_account(&[(6, 60)]));
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::new(dir.path(), EngineType::EthrexDbHybrid).unwrap();
+        store.add_initial_state(genesis).await.unwrap();
+        let genesis = store.get_block_header(0).unwrap().unwrap();
+        let genesis_hash = genesis.hash();
+        let before = store.state_view(genesis.state_root).unwrap().unwrap();
+
+        let info = |balance: u64| {
+            Some(AccountInfo {
+                balance: U256::from(balance),
+                ..Default::default()
+            })
+        };
+        let update = |address, info, storage: &[(u64, u64)], removed_storage| {
+            let mut update = AccountUpdate::new(address);
+            update.info = info;
+            update.removed_storage = removed_storage;
+            update.added_storage = storage
+                .iter()
+                .map(|(key, value)| (slot(*key), U256::from(*value)))
+                .collect();
+            update
+        };
+        let updates = [
+            update(a, info(2), &[(1, 11), (2, 0)], false),
+            update(b, info(3), &[(4, 40)], true),
+            update(c, info(5), &[], false),
+            update(d, info(6), &[(5, 50)], false),
+            AccountUpdate::removed(e),
+        ];
+        let root = store
+            .preview_flat_v2_state_root(0, genesis_hash, genesis.state_root, &updates)
+            .unwrap()
+            .unwrap();
+        let head = BlockHeader {
+            parent_hash: genesis_hash,
+            number: 1,
+            state_root: root,
+            timestamp: genesis.timestamp + 12,
+            ..Default::default()
+        };
+        store.add_block_headers(vec![head.clone()]).await.unwrap();
+        {
+            let _v2_guard = store.lock_v2_branch_mutation().unwrap();
+            store
+                .commit_flat_v2_block(
+                    0,
+                    genesis_hash,
+                    genesis.state_root,
+                    1,
+                    head.hash(),
+                    None,
+                    &updates,
+                )
+                .unwrap();
+        }
+        let after = store.state_view(root).unwrap().unwrap();
+        // The state from before the changes, pinned afresh once they landed.
+        let reopened = store
+            .unshared_state_view(genesis.state_root)
+            .unwrap()
+            .expect("the parent state is still held");
+        let mut pin = store.pin_state(root).unwrap().unwrap();
+        pin.reads = Some(HeadStateReads::default());
+        let remembering = StateView {
+            store: store.clone(),
+            pinned: Arc::new(pin),
+        };
+
+        let before_cases = [
+            (a, 1, Some(10)),
+            (a, 2, Some(20)),
+            (a, 9, None),
+            (b, 3, Some(30)),
+            (b, 4, None),
+            (c, 1, None),
+            (d, 5, None),
+            (e, 6, Some(60)),
+            (absent, 1, None),
+        ];
+        let after_cases = [
+            (a, 1, Some(11)),
+            (a, 2, None),
+            (a, 9, None),
+            (b, 3, None),
+            (b, 4, Some(40)),
+            (c, 1, None),
+            (d, 5, Some(50)),
+            (e, 6, None),
+            (absent, 1, None),
+        ];
+        for (name, view, cases) in [
+            ("before", &before, before_cases),
+            ("reopened", &reopened, before_cases),
+            ("after", &after, after_cases),
+            ("remembering", &remembering, after_cases),
+        ] {
+            for (address, key, expected) in cases {
+                let account = view.account_state(address).unwrap();
+                let fast = view.storage_at(address, slot(key)).unwrap();
+                let pinned = &view.pinned;
+                let generic = view
+                    .store
+                    .storage_at_with(
+                        pinned.state_root,
+                        address,
+                        slot(key),
+                        pinned.read_view.clone(),
+                        pinned.cache.clone(),
+                        pinned.last_written.clone(),
+                        pinned.storage_flat_trusted,
+                    )
+                    .unwrap();
+                let with_root = match account {
+                    Some(account) => view
+                        .storage_at_with_root(
+                            address,
+                            hash_address_fixed(&address),
+                            account.storage_root,
+                            slot(key),
+                        )
+                        .unwrap(),
+                    None => None,
+                };
+                let case = format!("{name}: {address:?} slot {key}");
+                assert_eq!(fast, expected.map(U256::from), "{case}");
+                assert_eq!(fast, generic, "{case}");
+                assert_eq!(fast, with_root, "{case}");
+                // A second read answers the same, from the view's remembered reads if any.
+                assert_eq!(view.storage_at(address, slot(key)).unwrap(), fast, "{case}");
+            }
+        }
     }
 
     fn set_head(store: &Store, number: BlockNumber, state_root: H256) {
@@ -36001,6 +40206,89 @@ mod canonical_cache_tests {
         assert_eq!(store.get_block_header_by_hash(hash).unwrap(), None);
     }
 
+    /// Removing the blocks above one SHALL remove them all, also the ones that the fork choice
+    /// forgot. If it fails, the ones left SHALL be the lowest ones, and doing it again SHALL
+    /// remove them.
+    #[tokio::test]
+    async fn removing_the_blocks_after_one_goes_on_where_it_stopped() {
+        use crate::api::StorageLockedView;
+
+        #[derive(Debug)]
+        struct FailingBackend {
+            inner: InMemoryBackend,
+            writes_left: Arc<AtomicUsize>,
+        }
+
+        impl StorageBackend for FailingBackend {
+            fn clear_table(&self, table: &'static str) -> Result<(), StoreError> {
+                self.inner.clear_table(table)
+            }
+            fn begin_read(&self) -> Result<Arc<dyn StorageReadView>, StoreError> {
+                self.inner.begin_read()
+            }
+            fn begin_write(&self) -> Result<Box<dyn StorageWriteBatch + 'static>, StoreError> {
+                self.writes_left
+                    .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                        left.checked_sub(1)
+                    })
+                    .map_err(|_| StoreError::Custom("no writes left".to_string()))?;
+                self.inner.begin_write()
+            }
+            fn begin_locked(
+                &self,
+                table_name: &'static str,
+            ) -> Result<Box<dyn StorageLockedView + 'static>, StoreError> {
+                self.inner.begin_locked(table_name)
+            }
+            fn create_checkpoint(&self, path: &Path) -> Result<(), StoreError> {
+                self.inner.create_checkpoint(path)
+            }
+        }
+
+        let writes_left = Arc::new(AtomicUsize::new(usize::MAX));
+        let backend = Arc::new(FailingBackend {
+            inner: InMemoryBackend::open().unwrap(),
+            writes_left: writes_left.clone(),
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::from_backend_for_test(backend, dir.path()).unwrap();
+        let headers = chain(H256::zero(), 1, 7, 0xa);
+        let side = chain(headers[2].hash(), 4, 5, 0xb);
+        for headers in [&headers, &side] {
+            store.add_block_headers(headers.clone()).await.unwrap();
+        }
+        for (canonical, head) in [(numbered(&headers), &headers[6]), (vec![], &headers[2])] {
+            store
+                .forkchoice_update(canonical, head.number, head.hash(), None, None)
+                .await
+                .unwrap();
+        }
+        let stored = async || {
+            let mut stored = Vec::new();
+            for header in headers.iter().chain(&side) {
+                let number = store.get_block_number(header.hash()).await.unwrap();
+                stored.extend(number);
+            }
+            stored.sort_unstable();
+            stored
+        };
+        assert_eq!(stored().await, [1, 2, 3, 4, 4, 5, 5, 6, 7]);
+
+        writes_left.store(3, Ordering::SeqCst);
+        assert!(store.remove_blocks_after(3).await.is_err());
+        assert_eq!(stored().await, [1, 2, 3, 4, 4, 5]);
+
+        writes_left.store(usize::MAX, Ordering::SeqCst);
+        store.remove_blocks_after(3).await.unwrap();
+        assert_eq!(stored().await, [1, 2, 3]);
+        for header in headers.iter().chain(&side) {
+            let stored = store.get_block_header_by_hash(header.hash()).unwrap();
+            assert_eq!(stored.is_some(), header.number <= 3);
+        }
+        store.remove_blocks_after(3).await.unwrap();
+        assert_eq!(stored().await, [1, 2, 3]);
+    }
+
     fn delete_header(store: &Store, hash: BlockHash) {
         let mut txn = store.backend.begin_write().unwrap();
         txn.delete(HEADERS, &hash.encode_to_vec()).unwrap();
@@ -37108,6 +41396,7 @@ mod canonical_cache_tests {
                     deep_reorg_marker_lock: &rebuild_store.deep_reorg_marker_lock,
                     table_gen: &rebuild_store.fkv_table_gen,
                     rebuild_required: &rebuild_store.fkv_rebuild_required,
+                    latest_block_header: &rebuild_store.latest_block_header,
                 }),
                 &trie,
                 b1_old_batch.state_trie_hash,
@@ -37223,6 +41512,7 @@ mod canonical_cache_tests {
                     deep_reorg_marker_lock: &rebuild_store.deep_reorg_marker_lock,
                     table_gen: &rebuild_store.fkv_table_gen,
                     rebuild_required: &rebuild_store.fkv_rebuild_required,
+                    latest_block_header: &rebuild_store.latest_block_header,
                 }),
                 &trie,
                 b1_new_batch.state_trie_hash,
@@ -37590,6 +41880,7 @@ mod canonical_cache_tests {
                         deep_reorg_marker_lock: &store.deep_reorg_marker_lock,
                         table_gen: &store.fkv_table_gen,
                         rebuild_required: &store.fkv_rebuild_required,
+                        latest_block_header: &store.latest_block_header,
                     }),
                     &trie,
                     b1_old_batch.state_trie_hash,
@@ -37666,6 +41957,7 @@ mod canonical_cache_tests {
                         deep_reorg_marker_lock: &store.deep_reorg_marker_lock,
                         table_gen: &store.fkv_table_gen,
                         rebuild_required: &store.fkv_rebuild_required,
+                        latest_block_header: &store.latest_block_header,
                     }),
                     &trie,
                     b1_new_batch.state_trie_hash,
@@ -38203,6 +42495,7 @@ mod canonical_cache_tests {
                     deep_reorg_marker_lock: &store.deep_reorg_marker_lock,
                     table_gen: &store.fkv_table_gen,
                     rebuild_required: &store.fkv_rebuild_required,
+                    latest_block_header: &store.latest_block_header,
                 }),
                 &trie,
                 old_b1_batch.state_trie_hash,
@@ -38287,6 +42580,7 @@ mod canonical_cache_tests {
                     deep_reorg_marker_lock: &store.deep_reorg_marker_lock,
                     table_gen: &store.fkv_table_gen,
                     rebuild_required: &store.fkv_rebuild_required,
+                    latest_block_header: &store.latest_block_header,
                 }),
                 &trie,
                 new_batch.state_trie_hash,
@@ -40577,5 +44871,163 @@ mod durable_head_tests {
         assert_eq!(logs_a.0, receipts.len());
         assert_eq!(logs_a.1.len(), 3);
         assert_eq!(logs_a, logs_b);
+    }
+
+    #[test]
+    fn spawn_background_flush_all_cfs_cancels_and_joins_before_backend_drop() {
+        use std::sync::atomic::AtomicUsize;
+
+        #[derive(Debug)]
+        struct BlockingFlushBackend {
+            inner: InMemoryBackend,
+            flush_entered: Arc<std::sync::Barrier>,
+            flush_exited: Arc<std::sync::atomic::AtomicBool>,
+            flush_calls: Arc<AtomicUsize>,
+            backend_dropped_after_exit: Arc<std::sync::atomic::AtomicBool>,
+        }
+
+        impl Drop for BlockingFlushBackend {
+            fn drop(&mut self) {
+                self.backend_dropped_after_exit
+                    .store(self.flush_exited.load(Ordering::Acquire), Ordering::Release);
+            }
+        }
+
+        impl StorageBackend for BlockingFlushBackend {
+            fn clear_table(&self, table: &'static str) -> Result<(), StoreError> {
+                self.inner.clear_table(table)
+            }
+            fn begin_read(&self) -> Result<Arc<dyn StorageReadView>, StoreError> {
+                self.inner.begin_read()
+            }
+            fn begin_write(&self) -> Result<Box<dyn StorageWriteBatch + 'static>, StoreError> {
+                self.inner.begin_write()
+            }
+            fn begin_locked(
+                &self,
+                table_name: &'static str,
+            ) -> Result<Box<dyn StorageLockedView + 'static>, StoreError> {
+                self.inner.begin_locked(table_name)
+            }
+            fn create_checkpoint(&self, path: &Path) -> Result<(), StoreError> {
+                self.inner.create_checkpoint(path)
+            }
+            fn flush_cancellable(
+                &self,
+                cancel: &std::sync::atomic::AtomicBool,
+            ) -> Result<(), StoreError> {
+                self.flush_calls.fetch_add(1, Ordering::AcqRel);
+                self.flush_entered.wait();
+                while !cancel.load(Ordering::Acquire) {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                self.flush_exited.store(true, Ordering::Release);
+                Ok(())
+            }
+        }
+
+        let flush_entered = Arc::new(std::sync::Barrier::new(2));
+        let flush_exited = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flush_calls = Arc::new(AtomicUsize::new(0));
+        let backend_dropped_after_exit = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        let backend = Arc::new(BlockingFlushBackend {
+            inner: InMemoryBackend::open().unwrap(),
+            flush_entered: Arc::clone(&flush_entered),
+            flush_exited: Arc::clone(&flush_exited),
+            flush_calls: Arc::clone(&flush_calls),
+            backend_dropped_after_exit: Arc::clone(&backend_dropped_after_exit),
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::from_backend_for_test(backend, dir.path()).unwrap();
+        // Simulate persistent store (InMemory returns false immediately).
+        assert!(!store.spawn_background_flush_all_cfs().unwrap());
+        store.uses_cow_snapshots = false;
+
+        assert!(store.spawn_background_flush_all_cfs().unwrap());
+        // Wait until the background flush thread is actively inside `flush_cancellable`.
+        flush_entered.wait();
+        // Deduplication: a second call while active MUST NOT spawn another thread.
+        assert!(!store.spawn_background_flush_all_cfs().unwrap());
+        assert_eq!(flush_calls.load(Ordering::Acquire), 1);
+
+        // Dropping the last Store clone MUST signal cancel, join the flush thread, and only
+        // THEN drop the underlying backend!
+        drop(store);
+        assert!(flush_exited.load(Ordering::Acquire));
+        assert!(
+            backend_dropped_after_exit.load(Ordering::Acquire),
+            "background flush thread must exit BEFORE StorageBackend drops"
+        );
+    }
+
+    #[test]
+    fn confirm_canonical_wal_sync_latches_on_failure_and_clears_on_success() {
+        #[derive(Debug)]
+        struct FlakyWalBackend {
+            inner: InMemoryBackend,
+            fail_wal: Arc<AtomicBool>,
+        }
+
+        impl StorageBackend for FlakyWalBackend {
+            fn clear_table(&self, table: &'static str) -> Result<(), StoreError> {
+                self.inner.clear_table(table)
+            }
+            fn begin_read(&self) -> Result<Arc<dyn StorageReadView>, StoreError> {
+                self.inner.begin_read()
+            }
+            fn begin_write(&self) -> Result<Box<dyn StorageWriteBatch + 'static>, StoreError> {
+                self.inner.begin_write()
+            }
+            fn begin_locked(
+                &self,
+                table_name: &'static str,
+            ) -> Result<Box<dyn StorageLockedView + 'static>, StoreError> {
+                self.inner.begin_locked(table_name)
+            }
+            fn create_checkpoint(&self, path: &Path) -> Result<(), StoreError> {
+                self.inner.create_checkpoint(path)
+            }
+            fn sync_wal(&self) -> Result<(), StoreError> {
+                if self.fail_wal.load(Ordering::Acquire) {
+                    Err(StoreError::Custom("injected WAL sync failure".to_string()))
+                } else {
+                    Ok(())
+                }
+            }
+        }
+
+        let fail_wal = Arc::new(AtomicBool::new(true));
+        let backend = Arc::new(FlakyWalBackend {
+            inner: InMemoryBackend::open().unwrap(),
+            fail_wal: Arc::clone(&fail_wal),
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::from_backend_for_test(backend, dir.path()).unwrap();
+        let store_clone = store.clone();
+        assert!(!store.is_canonical_wal_sync_pending());
+        assert!(!store.is_snap_sync_active());
+        assert!(
+            store
+                .confirm_canonical_wal_sync_with_manifest(Some((
+                    42,
+                    H256::from_low_u64_be(1),
+                    H256::from_low_u64_be(2)
+                )))
+                .is_err()
+        );
+        // Latch is shared across Store clones AND keeps `is_snap_sync_active()` fail-closed so
+        // neither direct fork-choice calls nor subsequent sync cycles can bypass durability.
+        assert!(store_clone.is_canonical_wal_sync_pending());
+        assert!(store_clone.is_snap_sync_active());
+
+        fail_wal.store(false, Ordering::Release);
+        assert!(store_clone.confirm_canonical_wal_sync().is_ok());
+        assert!(!store.is_canonical_wal_sync_pending());
+        assert!(!store.is_snap_sync_active());
+        assert_eq!(
+            store.take_pending_pivot_manifest(),
+            Some((42, H256::from_low_u64_be(1), H256::from_low_u64_be(2)))
+        );
     }
 }

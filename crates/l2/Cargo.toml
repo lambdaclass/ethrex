@@ -55,6 +55,7 @@ ethrex-crypto.workspace = true
 rustc-hash.workspace = true
 libssz.workspace = true
 libssz-types.workspace = true
+tempfile.workspace = true
 
 ethrex-guest-program = { path = "../guest-program" }
 
@@ -63,6 +64,9 @@ vergen-git2 = { version = "9.1" }
 
 [dev-dependencies]
 anyhow = "1.0.86"
+# The tests of the native rollup restart it with its databases on disk.
+ethrex-storage = { workspace = true, features = ["rocksdb"] }
+ethrex-storage-rollup = { workspace = true, features = ["sql"] }
 
 [lib]
 path = "./l2.rs"
@@ -82,7 +86,7 @@ default = ["l2"]
 sp1 = ["dep:sp1-sdk"]
 risc0 = []
 
-rocksdb = []
+rocksdb = ["ethrex-storage/rocksdb"]
 
 metrics = ["ethrex-blockchain/metrics"]
 

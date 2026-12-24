@@ -1,5 +1,6 @@
 pub mod block_stm;
 pub mod db;
+pub(crate) mod native_system_contracts;
 mod tracing;
 
 #[cfg(feature = "rayon")]
@@ -226,8 +227,10 @@ fn lstar_burned_fees(
 ) -> u64 {
     let evm_cfg = EVMConfig::new_from_chain_config(chain_config, header);
     let blob_base_fee = get_base_fee_per_blob_gas(header.excess_blob_gas, &evm_cfg)
-        .map(|v| u64::try_from(v).unwrap_or(u64::MAX))
-        .unwrap_or(0);
+        .ok()
+        .flatten()
+        .and_then(|fee| u64::try_from(fee).ok())
+        .unwrap_or(u64::MAX);
     let blob_gas_used = header.blob_gas_used.unwrap_or(0);
     compute_burned_fees(
         header.base_fee_per_gas.unwrap_or(0),
@@ -629,12 +632,25 @@ fn two_stage_warm_mid_end(
     fast_cpus: usize,
     ira_recommended: bool,
 ) -> usize {
-    const TWO_STAGE_HEAD_MIN_TXS: usize = 192;
-    const TWO_STAGE_MID_MIN_END: usize = 96;
+    const TWO_STAGE_HEAD_MIN_TXS_LOW_CORE: usize = 192;
+    const TWO_STAGE_HEAD_MIN_TXS_HIGH_CORE: usize = 96;
+    const TWO_STAGE_MID_MIN_END_LOW_CORE: usize = 96;
+    const TWO_STAGE_MID_MIN_END_HIGH_CORE: usize = 64;
     const TWO_STAGE_MID_MAX_END: usize = 144;
-    if n_txs > TWO_STAGE_HEAD_MIN_TXS && (fast_cpus >= 8 || !ira_recommended) {
+    let (min_txs, min_end) = if fast_cpus >= 8 {
+        (
+            TWO_STAGE_HEAD_MIN_TXS_HIGH_CORE,
+            TWO_STAGE_MID_MIN_END_HIGH_CORE,
+        )
+    } else {
+        (
+            TWO_STAGE_HEAD_MIN_TXS_LOW_CORE,
+            TWO_STAGE_MID_MIN_END_LOW_CORE,
+        )
+    };
+    if n_txs > min_txs && (fast_cpus >= 8 || !ira_recommended) {
         (n_txs / 2)
-            .clamp(TWO_STAGE_MID_MIN_END, TWO_STAGE_MID_MAX_END)
+            .clamp(min_end, TWO_STAGE_MID_MAX_END)
             .min(n_txs)
             .max(head_end)
     } else {
@@ -1032,6 +1048,14 @@ const HEAVY_SENDER_GAS_FRACTION: u64 = 8;
 fn split_heavy_sender_groups(groups: Vec<WarmUnit<'_>>, workers: usize) -> Vec<WarmUnit<'_>> {
     let total_gas: u64 = groups.iter().map(WarmUnit::gas_limit).sum();
     let threshold = (total_gas / workers.max(1) as u64).max(total_gas / HEAVY_SENDER_GAS_FRACTION);
+    split_heavy_sender_groups_with_threshold(groups, threshold)
+}
+
+#[cfg(feature = "rayon")]
+fn split_heavy_sender_groups_with_threshold(
+    groups: Vec<WarmUnit<'_>>,
+    threshold: u64,
+) -> Vec<WarmUnit<'_>> {
     let mut units = Vec::with_capacity(groups.len());
     for group in groups {
         if group.txs.len() > 1 && group.gas_limit() > threshold {
@@ -1344,14 +1368,19 @@ pub struct PrewarmHeaderEnv {
     pub gas_limit: u64,
     pub base_fee_per_gas: Option<u64>,
     pub excess_blob_gas: Option<u64>,
-    /// Effective EIP-4844/7892 blob base fee computed under the active blob schedule.
-    pub base_blob_fee_per_gas: U256,
+    /// Effective EIP-4844/7892 blob base fee computed under the active blob schedule, `None` if
+    /// it is past 256 bits.
+    pub base_blob_fee_per_gas: Option<U256>,
     pub coinbase: Address,
     pub prev_randao: H256,
 }
 
 impl PrewarmHeaderEnv {
-    pub fn from_header(header: &BlockHeader, base_blob_fee_per_gas: U256, fork: Fork) -> Self {
+    pub fn from_header(
+        header: &BlockHeader,
+        base_blob_fee_per_gas: Option<U256>,
+        fork: Fork,
+    ) -> Self {
         Self {
             parent_hash: header.parent_hash,
             fork,
@@ -2120,6 +2149,12 @@ pub struct WarmedTx {
     /// intra-block writes), allowing `holds()` to skip `db.store` lookups for accounts/slots
     /// untouched by earlier txs.
     base_is_parent_store: bool,
+    /// True iff every account read and every storage read NOT listed in `spec_forwarded_slots`
+    /// came directly from the unmodified parent `store` (or canonical `OverlayDb` on top of it),
+    /// allowing `holds()` and `apply()` to skip `db.store` lookups for untouched accounts and
+    /// unforwarded slots while still verifying every key in `spec_forwarded_slots` against
+    /// `db.store`.
+    unforwarded_from_parent_store: bool,
     /// True iff this transaction observed at least one uncommitted cross-sender speculative
     /// storage write via [`SpeculativeForwardDb`]. Whenever `true`, `base_is_parent_store` MUST
     /// be `false`.
@@ -2483,6 +2518,7 @@ impl WarmedTx {
             cold_checked_addresses,
             prewarm_env,
             base_is_parent_store,
+            unforwarded_from_parent_store: base_is_parent_store,
             used_spec_forward: false,
             spec_forwarded_slots: Vec::new(),
             spec_pub_gen: 0,
@@ -2657,7 +2693,7 @@ impl WarmedTx {
     fn prewarm_env_compatible(
         &self,
         header: &BlockHeader,
-        base_blob_fee_per_gas: U256,
+        base_blob_fee_per_gas: Option<U256>,
         tx: &Transaction,
         fork: Option<Fork>,
     ) -> bool {
@@ -2708,7 +2744,7 @@ impl WarmedTx {
         db: &GeneralizedDatabase,
         tx: &Transaction,
         header: &BlockHeader,
-        base_blob_fee_per_gas: U256,
+        base_blob_fee_per_gas: Option<U256>,
         same_parent_store: bool,
     ) -> Result<bool, EvmError> {
         self.holds_inner(
@@ -2747,7 +2783,7 @@ impl WarmedTx {
         db: &GeneralizedDatabase,
         tx: &Transaction,
         header: &BlockHeader,
-        base_blob_fee_per_gas: U256,
+        base_blob_fee_per_gas: Option<U256>,
         same_parent_store: bool,
         skip_initial_on_miss: bool,
     ) -> Result<bool, EvmError> {
@@ -2811,8 +2847,12 @@ impl WarmedTx {
         // and written keys are never evicted from the initial state for the rest of the block.
         // A change that publishes non-canonical values to the overlay, or evicts written keys,
         // must capture those runs with `base_is_parent_store == false`.
-        let skip_store = same_parent_store
+        let skip_all_slot_store = same_parent_store
             && self.base_is_parent_store
+            && db.shared_base.is_none()
+            && db.lazy_bal.is_none();
+        let skip_account_store = same_parent_store
+            && (self.base_is_parent_store || self.unforwarded_from_parent_store)
             && db.shared_base.is_none()
             && db.lazy_bal.is_none();
 
@@ -2852,7 +2892,9 @@ impl WarmedTx {
                             if val != before {
                                 return Ok(false);
                             }
-                        } else if !skip_store && db.store.get_storage_value(address, key)? != before
+                        } else if !skip_all_slot_store
+                            && (!skip_account_store || self.is_spec_forwarded(address, key))
+                            && db.store.get_storage_value(address, key)? != before
                         {
                             return Ok(false);
                         }
@@ -2873,7 +2915,10 @@ impl WarmedTx {
                         if !before.is_zero() {
                             return Ok(false);
                         }
-                    } else if !skip_store && db.store.get_storage_value(address, key)? != before {
+                    } else if !skip_all_slot_store
+                        && (!skip_account_store || self.is_spec_forwarded(address, key))
+                        && db.store.get_storage_value(address, key)? != before
+                    {
                         return Ok(false);
                     }
                 }
@@ -2882,10 +2927,20 @@ impl WarmedTx {
                     check_initial || !db.initial_accounts_state.contains_key(&address),
                     "initial_accounts_state contains {address:?} while current_accounts_state missed and has_evicted_current_accounts is false"
                 );
-                if !skip_store {
-                    for &(key, before) in slots {
-                        if db.store.get_storage_value(address, key)? != before {
-                            return Ok(false);
+                if !skip_all_slot_store {
+                    if !skip_account_store {
+                        for &(key, before) in slots {
+                            if db.store.get_storage_value(address, key)? != before {
+                                return Ok(false);
+                            }
+                        }
+                    } else if self.has_spec_forwarded_for(address) {
+                        for &(key, before) in slots {
+                            if self.is_spec_forwarded(address, key)
+                                && db.store.get_storage_value(address, key)? != before
+                            {
+                                return Ok(false);
+                            }
                         }
                     }
                 }
@@ -2920,7 +2975,7 @@ impl WarmedTx {
                 ) {
                     return Ok(false);
                 }
-            } else if !skip_store {
+            } else if !skip_account_store {
                 let state = db.store.get_account_state(read.address)?;
                 let is_default = state == ethrex_common::types::AccountState::default();
                 if !read.matches_fields(
@@ -3189,6 +3244,44 @@ impl WarmedTx {
     /// Writes the transaction's changes to `db`, which [`Self::holds`] its reads, appends any
     /// modified account snapshots to `overlay.pending_accounts` and flushes to `overlay` when
     /// storage/code changed (or periodically), and returns its report and precomputed logs bloom.
+    #[inline]
+    fn is_spec_forwarded(&self, address: Address, key: H256) -> bool {
+        #[cfg(feature = "rayon")]
+        {
+            self.used_spec_forward
+                && self
+                    .spec_forwarded_slots
+                    .binary_search(&(address, key))
+                    .is_ok()
+        }
+        #[cfg(not(feature = "rayon"))]
+        {
+            let _ = (address, key);
+            false
+        }
+    }
+
+    #[inline]
+    fn has_spec_forwarded_for(&self, address: Address) -> bool {
+        #[cfg(feature = "rayon")]
+        {
+            if !self.used_spec_forward || self.spec_forwarded_slots.is_empty() {
+                return false;
+            }
+            let idx = self
+                .spec_forwarded_slots
+                .partition_point(|&(a, _)| a < address);
+            self.spec_forwarded_slots
+                .get(idx)
+                .is_some_and(|&(a, _)| a == address)
+        }
+        #[cfg(not(feature = "rayon"))]
+        {
+            let _ = address;
+            false
+        }
+    }
+
     fn apply(
         self,
         db: &mut GeneralizedDatabase,
@@ -3200,7 +3293,7 @@ impl WarmedTx {
         #[cfg(feature = "rayon")]
         let mut overlay_state = overlay;
         let skip_store = same_parent_store
-            && self.base_is_parent_store
+            && (self.base_is_parent_store || self.unforwarded_from_parent_store)
             && db.shared_base.is_none()
             && db.lazy_bal.is_none()
             && db.tx_reads.is_none();
@@ -5601,6 +5694,52 @@ pub fn set_persistent_worker_start_hook(hook: fn()) -> bool {
 #[cfg(not(feature = "rayon"))]
 pub fn set_persistent_worker_start_hook(_hook: fn()) -> bool {
     false
+}
+
+/// Process-wide typed default for EthrexDB tight streaming flush threshold
+/// (`0 = unset`, `1 = false`, `2 = true`), populated from `ethrex.toml`
+/// `[storage.ethrexdb].tight_stream`.
+static ETHREXDB_TIGHT_STREAM_CONFIG_DEFAULT: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(0);
+
+/// Sets the process-wide default for EthrexDB tight streaming flush threshold from typed
+/// configuration (`ethrex.toml` `[storage.ethrexdb].tight_stream`). Explicit
+/// `ETHREXDB_TIGHT_STREAM` environment variables always take precedence.
+pub fn set_ethrexdb_tight_stream_default(enabled: bool) {
+    ETHREXDB_TIGHT_STREAM_CONFIG_DEFAULT.store(
+        if enabled { 2 } else { 1 },
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
+#[inline]
+fn ethrexdb_tight_stream_enabled() -> bool {
+    #[cfg(feature = "ethrexdb")]
+    {
+        static ENV_TIGHT_STREAM: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+        if let Some(env_val) = *ENV_TIGHT_STREAM.get_or_init(|| {
+            std::env::var("ETHREXDB_TIGHT_STREAM")
+                .ok()
+                .map(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "on" | "ON"))
+        }) {
+            return env_val;
+        }
+        match ETHREXDB_TIGHT_STREAM_CONFIG_DEFAULT.load(std::sync::atomic::Ordering::Relaxed) {
+            1 => return false,
+            2 => return true,
+            _ => {}
+        }
+        static ENV_BACKEND_ETHREXDB: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ENV_BACKEND_ETHREXDB.get_or_init(|| {
+            std::env::var("ETHREX_STORAGE_BACKEND")
+                .ok()
+                .is_some_and(|v| v.trim().eq_ignore_ascii_case("ethrexdb"))
+        })
+    }
+    #[cfg(not(feature = "ethrexdb"))]
+    {
+        false
+    }
 }
 
 /// Eagerly initializes process-wide LEVM execution and warming runtime structures (CPU topology,
@@ -8056,7 +8195,7 @@ pub struct WarmedTxs {
     /// cross-sender forwarding between warmer workers.
     #[cfg(feature = "rayon")]
     spec_index: Arc<SpeculativeSlotIndex>,
-    /// Lock-free per-block conflict circuit breaker (Codex `6.3` anti-DoS guardrail) shared
+    /// Lock-free per-block conflict circuit breaker (anti-DoS guardrail) shared
     /// across Core 0, Wave 1, Wave 2, and `SpeculativeSlotIndex`.
     #[cfg(feature = "rayon")]
     circuit_breaker: ConflictCircuitBreaker,
@@ -11087,13 +11226,25 @@ enum PrelaunchLeadDisposition<'a> {
 /// Coordinates exclusive ownership of a multi-tx tail sender whose first tail tx is `mpos`,
 /// applying the exact same [`MAX_PRELAUNCH_CONT_TXS`] cap to both `Running` and `CompletedWithDb`
 /// states so thread completion order never changes whether a long non-split group uses Wave 1.
-#[cfg(feature = "rayon")]
+#[cfg(all(test, feature = "rayon"))]
 fn coordinate_prelaunch_lead_sender<'a>(
     unit: &WarmUnit<'a>,
     block_gas_limit: u64,
     ctrl: &TailPrelaunchControl<'a>,
 ) -> PrelaunchLeadDisposition<'a> {
-    let triggers_split = should_split_warm_sender_group(unit, block_gas_limit);
+    coordinate_prelaunch_lead_sender_with_split(
+        unit,
+        should_split_warm_sender_group(unit, block_gas_limit),
+        ctrl,
+    )
+}
+
+#[cfg(feature = "rayon")]
+fn coordinate_prelaunch_lead_sender_with_split<'a>(
+    unit: &WarmUnit<'a>,
+    triggers_split: bool,
+    ctrl: &TailPrelaunchControl<'a>,
+) -> PrelaunchLeadDisposition<'a> {
     let fits_prelaunch_cont = !triggers_split && unit.txs.len() <= 1 + MAX_PRELAUNCH_CONT_TXS;
     let mut state = ctrl.cont.lock().unwrap_or_else(PoisonError::into_inner);
     if fits_prelaunch_cont {
@@ -11159,7 +11310,7 @@ fn coordinate_prelaunch_lead_sender<'a>(
 
 /// Hard ceiling on parallel tail-monster prelaunch workers alongside head warming.
 #[cfg(feature = "rayon")]
-const MAX_TAIL_MONSTER_PRELAUNCHES: usize = 2;
+const MAX_TAIL_MONSTER_PRELAUNCHES: usize = 4;
 
 /// Maximum number of top `>= 4 Mgas` distinct-sender tail units to pre-launch alongside head
 /// warming on a host with `fast_cpus` fast CPUs and `pool_threads` Rayon worker threads.
@@ -11365,6 +11516,48 @@ impl Database for AbortableStore {
         self.inner.peek_account_code(code_hash)
     }
 
+    fn prefetch_accounts_batched(
+        &self,
+        addresses: &[Address],
+        measure_io: bool,
+    ) -> Result<
+        (
+            Vec<H256>,
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+        ),
+        ethrex_levm::errors::DatabaseError,
+    > {
+        self.check_aborted()?;
+        self.inner.prefetch_accounts_batched(addresses, measure_io)
+    }
+
+    fn prefetch_storage_batched(
+        &self,
+        keys: &[(Address, H256)],
+        measure_io: bool,
+    ) -> Result<
+        ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+        ethrex_levm::errors::DatabaseError,
+    > {
+        self.check_aborted()?;
+        self.inner.prefetch_storage_batched(keys, measure_io)
+    }
+
+    fn prefetch_codes_batched(
+        &self,
+        code_hashes: &[H256],
+        measure_io: bool,
+    ) -> Result<
+        (
+            u64,
+            ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+        ),
+        ethrex_levm::errors::DatabaseError,
+    > {
+        self.check_aborted()?;
+        self.inner.prefetch_codes_batched(code_hashes, measure_io)
+    }
+
     fn prefetch_codes_batched_bounded(
         &self,
         code_hashes: &[H256],
@@ -11538,7 +11731,7 @@ fn select_tail_monster_prelaunches<'a>(
     max_units: usize,
     crypto: &dyn Crypto,
     skip_pos: &dyn Fn(usize) -> bool,
-    should_stop: &dyn Fn() -> bool,
+    should_stop: &(dyn Fn() -> bool + Sync),
 ) -> Vec<WarmUnit<'a>> {
     if max_units == 0 || should_stop() {
         return Vec::new();
@@ -11577,16 +11770,42 @@ fn select_tail_monster_prelaunches<'a>(
         }
     }
 
+    // Recover the <= MAX_TAIL_MONSTER_SCAN_RECOVERIES candidate senders in parallel so
+    // `mid_with_sender` and tail monster workers never wait up to ~500 µs behind serial
+    // ecrecover on `warmer-coord`.
+    let recovered: Vec<(usize, &'a Transaction, Option<Address>)> = if top.len() > 1 {
+        use rayon::prelude::*;
+        top.par_iter()
+            .map(|&(_, _, pos, tx)| {
+                if should_stop() {
+                    (pos, tx, None)
+                } else {
+                    (pos, tx, tx.sender(crypto).ok())
+                }
+            })
+            .collect()
+    } else {
+        top.into_iter()
+            .map(|(_, _, pos, tx)| {
+                if should_stop() {
+                    (pos, tx, None)
+                } else {
+                    (pos, tx, tx.sender(crypto).ok())
+                }
+            })
+            .collect()
+    };
+
     // Track each distinct non-head sender in priority order (ranked by highest score candidate,
     // tie-broken by gas limit then earliest position) while choosing that sender's earliest
     // candidate position among the scanned top-K so a multi-tx monster sender starts at the head
     // of its nonce chain.
     let mut chosen: Vec<(Address, usize, &'a Transaction)> = Vec::with_capacity(max_units);
-    for (_, _, pos, tx) in top {
+    for (pos, tx, sender_opt) in recovered {
         if should_stop() {
             return Vec::new();
         }
-        let Ok(sender) = tx.sender(crypto) else {
+        let Some(sender) = sender_opt else {
             continue;
         };
         if head_senders.contains(&sender) {
@@ -11623,7 +11842,7 @@ fn select_tail_monster_prelaunch<'a>(
     tail_offset: usize,
     head_senders: &FxHashSet<Address>,
     crypto: &dyn Crypto,
-    should_stop: &dyn Fn() -> bool,
+    should_stop: &(dyn Fn() -> bool + Sync),
 ) -> Option<WarmUnit<'a>> {
     select_tail_monster_prelaunches(
         tail_txs,
@@ -14725,6 +14944,14 @@ impl MerkleizerSender {
     }
 }
 
+#[cfg(feature = "rayon")]
+type DrainPriorFn<'a> = &'a (dyn Fn(bool, &mut VmScratch, &dyn Fn() -> bool) + Sync);
+
+/// The most times [`LEVM::create_access_list`] runs a call while its access list grows. Each run
+/// is bounded by the call's gas limit, and most calls need two: one that builds the list and one
+/// that confirms it. A call that still accesses something new after this many runs gets an error.
+const MAX_ACCESS_LIST_RUNS: usize = 16;
+
 impl LEVM {
     /// Execute a block and return the execution result.
     ///
@@ -15838,24 +16065,7 @@ impl LEVM {
             }
 
             let remaining_txs = n_txs.saturating_sub(tx_idx + 1);
-            let tight_stream = {
-                #[cfg(feature = "ethrexdb")]
-                {
-                    static TIGHT_STREAM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-                    *TIGHT_STREAM.get_or_init(|| {
-                        if let Ok(v) = std::env::var("ETHREXDB_TIGHT_STREAM") {
-                            return matches!(v.trim(), "1" | "true" | "TRUE" | "on" | "ON");
-                        }
-                        std::env::var("ETHREX_STORAGE_BACKEND")
-                            .ok()
-                            .is_some_and(|v| v.trim().eq_ignore_ascii_case("ethrexdb"))
-                    })
-                }
-                #[cfg(not(feature = "ethrexdb"))]
-                {
-                    false
-                }
-            };
+            let tight_stream = ethrexdb_tight_stream_enabled();
             let flush_threshold = if tight_stream {
                 if remaining_txs <= 16 { 0 } else { 1 }
             } else if remaining_txs <= 16 {
@@ -18231,6 +18441,7 @@ impl LEVM {
         results: Option<&WarmedTxs>,
         block_chain_config: ethrex_common::types::ChainConfig,
         discovery_gas: &DiscoveryGas,
+        sampler: &BlockReadSampler<'_>,
     ) {
         let should_stop = || {
             cancelled.load(Ordering::Acquire)
@@ -18364,15 +18575,25 @@ impl LEVM {
             return;
         }
         if !static_accts.is_empty() || !static_slots.is_empty() {
-            let _ = feeder_store.prepare_ira_primary(&static_accts, &static_slots, cancelled);
+            let primary_measured =
+                match feeder_store.prepare_ira_primary(&static_accts, &static_slots, cancelled) {
+                    Ok(primary_counts) if primary_counts.disk > 0 || primary_counts.warm > 0 => {
+                        sampler.record_static_counts(primary_counts);
+                        true
+                    }
+                    _ => false,
+                };
             if !sync_cancel()
-                && let Ok((code_hashes, _)) = feeder_store.prefetch_mixed_batched(
+                && let Ok((code_hashes, counts)) = feeder_store.prefetch_mixed_batched(
                     &static_accts,
                     &static_slots,
-                    false,
+                    !primary_measured,
                     Some(cancelled),
                 )
             {
+                if !primary_measured {
+                    sampler.record_static_counts(counts);
+                }
                 let uncached_codes: Vec<H256> = code_hashes
                     .into_iter()
                     .filter(|&h| !feeder_store.has_resident_code(h))
@@ -18504,13 +18725,14 @@ impl LEVM {
                 let slots_vec: Vec<(Address, H256)> = merged_slots.into_iter().collect();
                 let mut codes_vec: Vec<H256> = merged_codes.into_iter().collect();
                 if (!accts_vec.is_empty() || !slots_vec.is_empty())
-                    && let Ok((new_codes, _)) = feeder_store.prefetch_mixed_batched(
+                    && let Ok((new_codes, counts)) = feeder_store.prefetch_mixed_batched(
                         &accts_vec,
                         &slots_vec,
-                        false,
+                        true,
                         Some(cancelled),
                     )
                 {
+                    sampler.record_batch_counts(counts);
                     for h in new_codes {
                         if !feeder_store.has_resident_code(h) {
                             codes_vec.push(h);
@@ -18579,9 +18801,12 @@ impl LEVM {
                     accounts: guaranteed_dirty_accts,
                 });
             }
-            if !sender_accts.is_empty() && !sync_cancel() {
-                let _ =
-                    feeder_store.prefetch_mixed_batched(&sender_accts, &[], false, Some(cancelled));
+            if !sender_accts.is_empty()
+                && !sync_cancel()
+                && let Ok((_, counts)) =
+                    feeder_store.prefetch_mixed_batched(&sender_accts, &[], true, Some(cancelled))
+            {
+                sampler.record_static_counts(counts);
             }
         }
         if sync_cancel() {
@@ -18626,8 +18851,34 @@ impl LEVM {
             && !cancelled.load(Ordering::Acquire)
             && !results.is_some_and(|r| r.overlay.done.load(Ordering::Acquire));
         let discovery_gas = DiscoveryGas::new(block.header.gas_limit);
+        let owned_sampler = external_sampler
+            .is_none()
+            .then(|| COLD_STORE.block_sampler(block.header.number));
+        let sampler: &BlockReadSampler<'static> = match (external_sampler, owned_sampler.as_ref()) {
+            (Some(ext), _) => &ext.0,
+            (None, Some(owned)) => owned,
+            (None, None) => {
+                unreachable!("owned_sampler is constructed when external_sampler is None")
+            }
+        };
+        let commit_sampler = |owned: Option<BlockReadSampler<'static>>, completed: bool| {
+            if completed && let Some(owned) = owned {
+                let native_results = results.filter(|_| crypto.is_native_crypto());
+                if let Some(results) = native_results {
+                    // Defer recording Core-0 execution reads and committing the classifier
+                    // transition until both warming and execution have completed
+                    // (`WarmedTxs::finish_cold_classifier`).
+                    *results
+                        .pending_sampler
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner) = Some(owned);
+                } else {
+                    owned.finish();
+                }
+            }
+        };
         if !ira_feeder_enabled {
-            return Self::warm_block_inner(
+            let completed = Self::warm_block_inner(
                 block,
                 store,
                 vm_type,
@@ -18637,9 +18888,12 @@ impl LEVM {
                 results,
                 discovery,
                 wave1_done,
-                external_sampler,
+                sampler,
                 &discovery_gas,
-            );
+                false,
+            )?;
+            commit_sampler(owned_sampler, completed);
+            return Ok(());
         }
         let block_chain_config = store.get_chain_config()?;
         let cold = store_reads_are_cold();
@@ -18656,8 +18910,8 @@ impl LEVM {
                 self.0.store(true, Ordering::Release);
             }
         }
-        std::thread::scope(|scope| {
-            let _feeder = std::thread::Builder::new()
+        let completed = std::thread::scope(|scope| {
+            let feeder_spawned = std::thread::Builder::new()
                 .name("ira-feeder".to_string())
                 .spawn_scoped(scope, || {
                     ethrex_common::utils::seed_inherited_baseline_affinity(inherited_baseline);
@@ -18674,12 +18928,14 @@ impl LEVM {
                                 feeder_results,
                                 block_chain_config,
                                 &discovery_gas,
+                                sampler,
                             );
                         }))
                     {
                         dispose_panic_payload(payload);
                     }
-                });
+                })
+                .is_ok();
             // Unwind-safe drop guard guarantees `ira_feeder_cancel` fires even if `warm_block_inner` panics.
             let _cancel_guard = FeederCancelGuard(&ira_feeder_cancel);
             Self::warm_block_inner(
@@ -18692,10 +18948,13 @@ impl LEVM {
                 results,
                 discovery,
                 wave1_done,
-                external_sampler,
+                sampler,
                 &discovery_gas,
+                feeder_spawned,
             )
-        })
+        })?;
+        commit_sampler(owned_sampler, completed);
+        Ok(())
     }
 
     #[cfg(feature = "rayon")]
@@ -18713,11 +18972,10 @@ impl LEVM {
         // Signaled as soon as Wave-1 warming completes so concurrent merkleizers can start
         // flushing storage tries immediately while spare cores run Wave-2 conflict re-warming.
         wave1_done: Option<&dyn Wave1DoneSignal>,
-        // Optional caller-owned classifier sampler shared with sequential execution when `results`
-        // is `None` (committed by the caller only after both warming and execution finish).
-        external_sampler: Option<&ColdBlockSampler>,
+        sampler: &BlockReadSampler<'static>,
         discovery_gas: &DiscoveryGas,
-    ) -> Result<(), EvmError> {
+        ira_feeder_enabled: bool,
+    ) -> Result<bool, EvmError> {
         const HEAD_PRE_RECOVER_TXS: usize = 32;
         const HEAD_HEAVY_GAS: u64 = 1_000_000;
         if !crypto.is_native_crypto()
@@ -18758,23 +19016,15 @@ impl LEVM {
             results.spec_index.set_enabled(false);
         }
         let auth_budget = AtomicUsize::new(MAX_EIP7702_PREWARM_AUTHS);
-        let owned_sampler = external_sampler
-            .is_none()
-            .then(|| COLD_STORE.block_sampler(block.header.number));
-        let sampler: &BlockReadSampler<'static> = match (external_sampler, owned_sampler.as_ref()) {
-            (Some(ext), _) => &ext.0,
-            (None, Some(owned)) => owned,
-            (None, None) => {
-                unreachable!("owned_sampler is constructed when external_sampler is None")
-            }
-        };
         let txs = &block.body.transactions;
 
-        // Warm-store fast path: recover the first 32 senders fine-grained (~50 µs across all
-        // workers) so Core 0 hits cached senders immediately, then start warming `0..32` right
-        // away while recovering senders `32..N` concurrently in parallel. Requires >= 2 Rayon
-        // threads so head warming never sits queued behind a single-thread Wave-2 join.
-        let warmed = if !cold
+        // Fast-launch path (warm stores AND cold stores backed by `ira-feeder`, which already
+        // handles Wave 0A static account/slot/code prefetching concurrently on its own thread):
+        // recover the first 32 senders fine-grained (~50 µs across all workers) so Core 0 hits
+        // cached senders immediately, then start warming `0..32` + pre-launched tail monsters
+        // right away while recovering senders `32..N` concurrently in parallel. Requires >= 2
+        // Rayon threads so head warming never sits queued behind a single-thread Wave-2 join.
+        let warmed = if (!cold || ira_feeder_enabled)
             && let Some(results) = results
             && txs.len() > HEAD_PRE_RECOVER_TXS
             && rayon::current_num_threads() >= 2
@@ -18787,13 +19037,20 @@ impl LEVM {
                 &should_stop,
             )?
             else {
-                return Ok(());
+                return Ok(false);
             };
-            let head_units = split_warm_monster_sender_groups(
-                group_by_sender(&head_with_sender),
-                block.header.gas_limit,
-                true,
-            );
+            let head_units = if cold {
+                split_heavy_sender_groups(
+                    group_by_sender(&head_with_sender),
+                    rayon::current_num_threads(),
+                )
+            } else {
+                split_warm_monster_sender_groups(
+                    group_by_sender(&head_with_sender),
+                    block.header.gas_limit,
+                    true,
+                )
+            };
             let mut head_first_split: FxHashMap<Address, usize> = FxHashMap::default();
             for unit in head_units
                 .iter()
@@ -18815,7 +19072,7 @@ impl LEVM {
             let head_upfront = |unit: &WarmUnit<'_>| {
                 unit_discovery_passes(
                     discovery,
-                    false,
+                    cold,
                     unit.txs.len() == 1 && !unit.split && !unit.shadow_prewarm,
                     unit.gas_limit(),
                     false,
@@ -18848,7 +19105,8 @@ impl LEVM {
             let chain_id = chain_config.chain_id;
             let base_blob_fee_per_gas =
                 get_base_fee_per_blob_gas(block.header.excess_blob_gas, &evm_config)?;
-            if !defer_warm_wave1_done(fast_cpus)
+            if !cold
+                && !defer_warm_wave1_done(fast_cpus)
                 && let Some(done) = wave1_done
             {
                 done.signal();
@@ -18859,6 +19117,7 @@ impl LEVM {
             let head_next = AtomicUsize::new(0);
             let head_next_heavy = AtomicUsize::new(0);
             let head_abort = AtomicBool::new(false);
+            let cancelled_early = AtomicBool::new(false);
             let head_stopped = || {
                 should_stop()
                     || head_abort.load(Ordering::Acquire)
@@ -18899,7 +19158,8 @@ impl LEVM {
                         if aborted() || results.passed(unit) {
                             return;
                         }
-                        if allow_upfront
+                        if !cold
+                            && allow_upfront
                             && fast_cpus <= LOW_CORE_WARM_LOOKAHEAD_MAX_CPUS
                             && let Some(core0_pos) = results.read_ahead.core0_progress()
                         {
@@ -18946,7 +19206,7 @@ impl LEVM {
                         }),
                         progress: None,
                     };
-                    let (mut db, mut tx_in_unit_idx, used_overlay, prelaunch_spec_db): (
+                    let (mut db, mut tx_in_unit_idx, _used_overlay, prelaunch_spec_db): (
                         GeneralizedDatabase,
                         usize,
                         bool,
@@ -19143,7 +19403,19 @@ impl LEVM {
                                             });
                                         }
                                     }
-                                    results.put(unit.first_position(), captured);
+                                    if let Some(extra_abort) = extra_abort_ref {
+                                        if let Some(guard) = results.try_begin_in_flight_checked(
+                                            unit.first_position(),
+                                            Some(extra_abort),
+                                        ) {
+                                            guard.finish_if_not_aborted(
+                                                Some(captured),
+                                                Some(extra_abort),
+                                            );
+                                        }
+                                    } else {
+                                        results.put(unit.first_position(), captured);
+                                    }
                                     return;
                                 }
                             }
@@ -19291,7 +19563,7 @@ impl LEVM {
                                     || (allow_upfront
                                         && batch_idx + 1 == batch.len()
                                         && ReadAhead::low_core_warm_cutoff_applies(
-                                            false,
+                                            cold,
                                             tx.gas_limit(),
                                             fast_cpus,
                                         ))) {
@@ -19424,8 +19696,7 @@ impl LEVM {
                                     let forwarded = prelaunch_spec_db
                                         .as_ref()
                                         .is_some_and(|sdb| sdb.forwarded_any());
-                                    let base_is_parent_store =
-                                        !used_overlay && cur_idx == 0 && !forwarded;
+                                    let base_is_parent_store = cur_idx == 0 && !forwarded;
                                     let mut captured = coinbase_before.and_then(|cb| {
                                         WarmedTx::capture(
                                             db,
@@ -19444,6 +19715,9 @@ impl LEVM {
                                         w.used_spec_forward = true;
                                         if let Some(ref sdb) = prelaunch_spec_db {
                                             w.spec_forwarded_slots = sdb.snapshot_forwarded_slots();
+                                            if cur_idx == 0 {
+                                                w.unforwarded_from_parent_store = true;
+                                            }
                                         }
                                     }
                                     if let Some(guard) = in_flight {
@@ -19516,7 +19790,7 @@ impl LEVM {
                         &mut rebase_through_tx,
                         scratch,
                     );
-                    if let Some(cont) = continuation {
+                    if !upfront && let Some(cont) = continuation {
                         let mut writes_streamed = false;
                         loop {
                             // Stream speculative writes outside `cont` mutex before attempting to
@@ -19739,7 +20013,7 @@ impl LEVM {
                                     warm_fn(
                                         &unit,
                                         true,
-                                        false,
+                                        cold && fast_cpus >= 8,
                                         Some(&ctrl.abort),
                                         Some(&ctrl.cont),
                                         None,
@@ -19775,6 +20049,7 @@ impl LEVM {
                             ) {
                                 Ok(Some(v)) => v,
                                 Ok(None) => {
+                                    cancelled_early.store(true, Ordering::Release);
                                     head_abort.store(true, Ordering::Release);
                                     return Ok(());
                                 }
@@ -19812,11 +20087,18 @@ impl LEVM {
                                     }
                                 }
                             }
-                            mid_units = split_warm_monster_sender_groups(
-                                raw_mid_units,
-                                block.header.gas_limit,
-                                true,
-                            );
+                            mid_units = if cold {
+                                split_heavy_sender_groups(
+                                    raw_mid_units,
+                                    rayon::current_num_threads(),
+                                )
+                            } else {
+                                split_warm_monster_sender_groups(
+                                    raw_mid_units,
+                                    block.header.gas_limit,
+                                    true,
+                                )
+                            };
                             for unit in mid_units.iter().filter(|unit| {
                                 unit.split && !unit.shadow_prewarm && !unit.prior_head_sender
                             }) {
@@ -19988,6 +20270,7 @@ impl LEVM {
                                     return Err(e);
                                 }
                             }) else {
+                                cancelled_early.store(true, Ordering::Release);
                                 head_abort.store(true, Ordering::Release);
                                 return Ok(());
                             };
@@ -20031,6 +20314,12 @@ impl LEVM {
                                     Option<Arc<SpeculativeForwardDb>>,
                                 )> = Vec::new();
                                 let mut forced_split_units: Vec<WarmUnit<'_>> = Vec::new();
+                                let cold_split_threshold = cold.then(|| {
+                                    let total_gas: u64 =
+                                        raw_tail_units.iter().map(WarmUnit::gas_limit).sum();
+                                    let workers = rayon::current_num_threads().max(1) as u64;
+                                    (total_gas / workers).max(total_gas / HEAVY_SENDER_GAS_FRACTION)
+                                });
                                 raw_tail_units.retain_mut(|unit| {
                                     if combined_head_senders.contains(&unit.sender) {
                                         unit.prior_head_sender = true;
@@ -20048,17 +20337,32 @@ impl LEVM {
                                             return false;
                                         }
                                         if unit.positions[0] == mpos {
-                                            match coordinate_prelaunch_lead_sender(
+                                            let triggers_split =
+                                                if let Some(threshold) = cold_split_threshold {
+                                                    unit.txs.len() > 1
+                                                        && (unit.gas_limit() > threshold
+                                                            || (fast_cpus >= 8
+                                                                && unit.txs[0].gas_limit()
+                                                                    > HEAVY_UPFRONT_DISCOVERY_GAS))
+                                                } else {
+                                                    should_split_warm_sender_group(
+                                                        unit,
+                                                        block.header.gas_limit,
+                                                    )
+                                                };
+                                            match coordinate_prelaunch_lead_sender_with_split(
                                                 unit,
-                                                block.header.gas_limit,
+                                                triggers_split,
                                                 ctrl,
                                             ) {
                                                 PrelaunchLeadDisposition::QueuedOnWorker => {
-                                                    push_warm_chain_shadows(
-                                                        &mut forced_split_units,
-                                                        unit,
-                                                        block.header.gas_limit,
-                                                    );
+                                                    if !cold {
+                                                        push_warm_chain_shadows(
+                                                            &mut forced_split_units,
+                                                            unit,
+                                                            block.header.gas_limit,
+                                                        );
+                                                    }
                                                     #[cfg(test)]
                                                     results
                                                         .test_prelaunch_cont_or_handoff
@@ -20070,11 +20374,13 @@ impl LEVM {
                                                     warm_db,
                                                     spec_db,
                                                 ) => {
-                                                    push_warm_chain_shadows(
-                                                        &mut forced_split_units,
-                                                        unit,
-                                                        block.header.gas_limit,
-                                                    );
+                                                    if !cold {
+                                                        push_warm_chain_shadows(
+                                                            &mut forced_split_units,
+                                                            unit,
+                                                            block.header.gas_limit,
+                                                        );
+                                                    }
                                                     deferred_continuations.push((
                                                         suffix_unit,
                                                         warm_db,
@@ -20212,17 +20518,121 @@ impl LEVM {
                                         }
                                     });
                                 }
-                                let mut tail_units = split_warm_monster_sender_groups(
-                                    raw_tail_units,
-                                    block.header.gas_limit,
-                                    true,
-                                );
+                                let mut tail_units = if let Some(threshold) = cold_split_threshold {
+                                    split_heavy_sender_groups_with_threshold(
+                                        raw_tail_units,
+                                        threshold,
+                                    )
+                                } else {
+                                    split_warm_monster_sender_groups(
+                                        raw_tail_units,
+                                        block.header.gas_limit,
+                                        true,
+                                    )
+                                };
                                 if !forced_split_units.is_empty() {
                                     tail_units.extend(forced_split_units);
                                     tail_units.sort_by_key(WarmUnit::first_position);
                                 }
                                 tail_units
                             };
+
+                            // Once tail sender recovery completes, let every Wave-1 worker pitch
+                            // in to drain any remaining unclaimed `head`/`mid` units BEFORE
+                            // jumping ahead to `mid_end..N` so `0..mid_end` is never starved on
+                            // `head_workers`/`mid_workers` (especially `mid_workers = 1` on 6c).
+                            let drain_prior =
+                                |heavy_only: bool,
+                                 scratch: &mut VmScratch,
+                                 wave_stopped: &dyn Fn() -> bool| {
+                                    let run_head_idx = |idx: usize, scratch: &mut VmScratch| {
+                                        if head_claimed[idx].swap(true, Ordering::Relaxed) {
+                                            return;
+                                        }
+                                        let unit = &head_units[idx];
+                                        let keep_results = !unit.shadow_prewarm
+                                            && (!unit.split
+                                                || head_first_split.get(&unit.sender)
+                                                    == Some(&unit.first_position()));
+                                        warm_prelaunch_unit(
+                                            unit,
+                                            keep_results,
+                                            true,
+                                            None,
+                                            None,
+                                            None,
+                                            &head_store,
+                                            scratch,
+                                        );
+                                    };
+                                    let run_mid_idx = |idx: usize, scratch: &mut VmScratch| {
+                                        if mid_claimed[idx].swap(true, Ordering::Relaxed) {
+                                            return;
+                                        }
+                                        let unit = &mid_units[idx];
+                                        let keep_results = !unit.shadow_prewarm
+                                            && !unit.prior_head_sender
+                                            && (!unit.split
+                                                || mid_first_split.get(&unit.sender)
+                                                    == Some(&unit.first_position()));
+                                        warm_prelaunch_unit(
+                                            unit,
+                                            keep_results,
+                                            true,
+                                            None,
+                                            None,
+                                            None,
+                                            &head_store,
+                                            scratch,
+                                        );
+                                        if unit.gas_limit() >= TAIL_MONSTER_PRELAUNCH_MIN_GAS
+                                            && let Some(writes) = writes
+                                            && !head_stopped()
+                                            && !wave_stopped()
+                                        {
+                                            writes.on_event(WarmWritesEvent::Flush);
+                                        }
+                                    };
+                                    if heavy_only {
+                                        while let Some(&idx) = head_heavy
+                                            .get(head_next_heavy.fetch_add(1, Ordering::Relaxed))
+                                        {
+                                            if head_stopped() || wave_stopped() {
+                                                return;
+                                            }
+                                            run_head_idx(idx, scratch);
+                                        }
+                                        while let Some(&idx) = mid_heavy
+                                            .get(mid_next_heavy.fetch_add(1, Ordering::Relaxed))
+                                        {
+                                            if head_stopped() || wave_stopped() {
+                                                return;
+                                            }
+                                            run_mid_idx(idx, scratch);
+                                        }
+                                    } else {
+                                        loop {
+                                            let idx = head_next.fetch_add(1, Ordering::Relaxed);
+                                            if idx >= head_units.len()
+                                                || head_stopped()
+                                                || wave_stopped()
+                                            {
+                                                break;
+                                            }
+                                            run_head_idx(idx, scratch);
+                                        }
+                                        loop {
+                                            let idx = mid_next.fetch_add(1, Ordering::Relaxed);
+                                            if idx >= mid_units.len()
+                                                || head_stopped()
+                                                || wave_stopped()
+                                            {
+                                                break;
+                                            }
+                                            run_mid_idx(idx, scratch);
+                                        }
+                                    }
+                                };
 
                             Self::warm_units_discovering(
                                 prepare_tail_units,
@@ -20235,7 +20645,7 @@ impl LEVM {
                                 writes,
                                 Some(results),
                                 discovery,
-                                false,
+                                cold,
                                 sampler,
                                 discovery_gas,
                                 wave1_done,
@@ -20248,6 +20658,8 @@ impl LEVM {
                                     prelaunch_remaining: Some(&prelaunch_remaining),
                                 }),
                                 in_place,
+                                Some(&head_abort),
+                                Some(&drain_prior),
                             )
                             .inspect_err(|_| head_abort.store(true, Ordering::Release))
                         })
@@ -20264,7 +20676,7 @@ impl LEVM {
             if let Some(payload) = head_body_panic {
                 std::panic::resume_unwind(payload);
             }
-            scope_result
+            scope_result.map(|()| !cancelled_early.load(Ordering::Acquire))
         } else {
             let txs_with_sender = if txs.len() > HEAD_PRE_RECOVER_TXS {
                 let Some(mut v) = recover_tx_slice_senders(
@@ -20275,7 +20687,7 @@ impl LEVM {
                     &should_stop,
                 )?
                 else {
-                    return Ok(());
+                    return Ok(false);
                 };
                 let Some(tail) = recover_tx_slice_senders(
                     &txs[HEAD_PRE_RECOVER_TXS..],
@@ -20285,7 +20697,7 @@ impl LEVM {
                     &should_stop,
                 )?
                 else {
-                    return Ok(());
+                    return Ok(false);
                 };
                 v.extend(tail);
                 v
@@ -20298,7 +20710,7 @@ impl LEVM {
                     &should_stop,
                 )?
                 else {
-                    return Ok(());
+                    return Ok(false);
                 };
                 v
             };
@@ -20319,7 +20731,7 @@ impl LEVM {
                 )
             };
 
-            if cold {
+            if cold && !ira_feeder_enabled {
                 // Up-front t=0 batched prefetch of statically-known block keys on a cold store
                 // (senders, recipients, EIP-2930 access-list accounts+slots, EIP-7702 delegation
                 // targets, system contracts, coinbase, withdrawals). Dedup before probing the cache
@@ -20578,6 +20990,8 @@ impl LEVM {
                                 Some(&cold_wave1_done),
                                 None,
                                 false,
+                                None,
+                                None,
                             )
                         })) {
                             Ok(res) => res,
@@ -20590,7 +21004,7 @@ impl LEVM {
                         }
                     },
                 );
-                warmed
+                warmed.map(|()| true)
             } else {
                 // Warm store: launch Wave-1 immediately on the calling thread without moving the
                 // coordinator onto global Rayon; `run_wave1` spawns a single cancellable
@@ -20621,7 +21035,10 @@ impl LEVM {
                         prelaunch_remaining: None,
                     }),
                     caller_off_global_rayon,
+                    None,
+                    None,
                 )
+                .map(|()| true)
             }
         };
         let discovery_disk_weight =
@@ -20629,18 +21046,6 @@ impl LEVM {
         let discovery_warm_weight =
             sampler.discovery_warm_weight.load(Ordering::Relaxed) / CLASSIFIER_WEIGHT_SCALE;
         let zero_miss_probes = sampler.zero_miss_probes.load(Ordering::Relaxed);
-        if let Some(owned) = owned_sampler {
-            if let Some(results) = results {
-                // Defer recording Core-0 execution reads and committing the classifier transition
-                // until both warming and execution have completed (`WarmedTxs::finish_cold_classifier`).
-                *results
-                    .pending_sampler
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner) = Some(owned);
-            } else {
-                owned.finish();
-            }
-        }
         ::tracing::debug!(
             block = block.header.number,
             cold,
@@ -20961,6 +21366,8 @@ impl LEVM {
         wave1_boundary_done: Option<&AtomicBool>,
         eip7702_helper: Option<Eip7702WarmHelper<'_>>,
         caller_off_global_rayon: bool,
+        shared_abort: Option<&AtomicBool>,
+        drain_prior: Option<DrainPriorFn<'_>>,
     ) -> Result<(), EvmError> {
         if let Some(results) = results {
             results.set_parent_store(&store);
@@ -20968,7 +21375,8 @@ impl LEVM {
         // Once execution finishes, refuse all store reads so in-flight warming and fetches stop
         // immediately rather than delaying `warm_handle.join()`.
         let store = WarmingStore::wrap(store, results);
-        let local_abort = AtomicBool::new(false);
+        let owned_abort = AtomicBool::new(false);
+        let local_abort = shared_abort.unwrap_or(&owned_abort);
         let stopped = || {
             local_abort.load(Ordering::Acquire)
                 || cancelled.load(Ordering::Relaxed)
@@ -21177,11 +21585,12 @@ impl LEVM {
                 wave1_done,
                 wave1_boundary_done,
                 eip7702_helper,
-                &local_abort,
+                local_abort,
                 evm_config,
                 chain_id,
                 base_blob_fee_per_gas,
                 caller_off_global_rayon,
+                drain_prior,
             );
         };
         // Full sender recovery is needed for chained discovery. Start the server before
@@ -21229,8 +21638,9 @@ impl LEVM {
         local_abort: &AtomicBool,
         evm_config: EVMConfig,
         chain_id: u64,
-        base_blob_fee_per_gas: U256,
+        base_blob_fee_per_gas: Option<U256>,
         caller_off_global_rayon: bool,
+        drain_prior: Option<DrainPriorFn<'_>>,
     ) {
         let stopped = || {
             local_abort.load(Ordering::Acquire)
@@ -21495,6 +21905,9 @@ impl LEVM {
                                     w.used_spec_forward = true;
                                     if let Some(sdb) = spec_db {
                                         w.spec_forwarded_slots = sdb.snapshot_forwarded_slots();
+                                        if using_parent_store && tx_in_unit_idx == 0 {
+                                            w.unforwarded_from_parent_store = true;
+                                        }
                                     }
                                 }
                                 if let Some(guard) = in_flight {
@@ -22103,7 +22516,7 @@ impl LEVM {
         let worker = |lane: usize| {
             let mut worker_scratch = BlockExecScratchGuard::take_worker();
             let scratch = worker_scratch.get_mut();
-            let mut take = |i: usize| {
+            let take = |i: usize, scratch: &mut VmScratch| {
                 if claimed[i].swap(true, Ordering::Relaxed) {
                     return;
                 }
@@ -22150,19 +22563,29 @@ impl LEVM {
                 warm_one(scratch, unit, passes, upfront, is_probe);
             };
             if lane < heavy_lane_workers {
+                if let Some(drain) = drain_prior
+                    && !stopped()
+                {
+                    drain(true, scratch, &stopped);
+                }
                 while let Some(&i) = heavy.get(next_heavy.fetch_add(1, Ordering::Relaxed)) {
                     if stopped() {
                         break;
                     }
-                    take(i);
+                    take(i, scratch);
                 }
+            }
+            if let Some(drain) = drain_prior
+                && !stopped()
+            {
+                drain(false, scratch, &stopped);
             }
             loop {
                 let i = next.fetch_add(1, Ordering::Relaxed);
                 if i >= units.len() || stopped() {
                     break;
                 }
-                take(i);
+                take(i, scratch);
             }
             // As soon as half the workers finish Wave 1, all units have been claimed and
             // spare global Rayon cores are free — flush any pending speculative trie-warm
@@ -22398,6 +22821,7 @@ impl LEVM {
                                     w.used_spec_forward = true;
                                     if let Some(ref sdb) = spec_db {
                                         w.spec_forwarded_slots = sdb.snapshot_forwarded_slots();
+                                        w.unforwarded_from_parent_store = true;
                                     }
                                 }
                             }
@@ -22930,7 +23354,7 @@ impl LEVM {
         config: EVMConfig,
         chain_id: u64,
         vm_type: VMType,
-        base_blob_fee_per_gas: U256,
+        base_blob_fee_per_gas: Option<U256>,
     ) -> Result<Environment, VMError> {
         let gas_price: U256 = calculate_gas_price_for_tx(
             tx,
@@ -22958,8 +23382,8 @@ impl LEVM {
             block_excess_blob_gas,
             block_blob_gas_used: block_header.blob_gas_used,
             tx_blob_hashes: tx.blob_versioned_hashes(),
-            tx_max_priority_fee_per_gas: tx.max_priority_fee().map(U256::from),
-            tx_max_fee_per_gas: tx.max_fee_per_gas().map(U256::from),
+            tx_max_priority_fee_per_gas: tx.max_priority_fee(),
+            tx_max_fee_per_gas: tx.max_fee_per_gas(),
             tx_max_fee_per_blob_gas: tx.max_fee_per_blob_gas(),
             tx_nonce: tx.nonce(),
             block_gas_limit: block_header.gas_limit,
@@ -23065,7 +23489,7 @@ impl LEVM {
         // With `validation: false` blob fees are zeroed unless the call prices
         // them explicitly (mirrors `adjust_disabled_base_fee`'s blob branch).
         if !validate && tx.max_fee_per_blob_gas().unwrap_or_default().is_zero() {
-            env.base_blob_fee_per_gas = U256::zero();
+            env.base_blob_fee_per_gas = Some(U256::zero());
             env.block_excess_blob_gas = None;
         }
         // No stateless validator: simulation answers a query and produces no
@@ -23098,7 +23522,7 @@ impl LEVM {
         block_header: &BlockHeader,
         db: &mut GeneralizedDatabase,
         vm_type: VMType,
-        base_blob_fee_per_gas: U256,
+        base_blob_fee_per_gas: Option<U256>,
         scratch: &mut VmScratch,
         disable_balance_check: bool,
         // Only warming sets this, for a transaction run out of order against the parent state.
@@ -23135,7 +23559,7 @@ impl LEVM {
         block_header: &BlockHeader,
         db: &mut GeneralizedDatabase,
         vm_type: VMType,
-        base_blob_fee_per_gas: U256,
+        base_blob_fee_per_gas: Option<U256>,
         scratch: &mut VmScratch,
         disable_balance_check: bool,
         disable_nonce_check: bool,
@@ -23169,7 +23593,7 @@ impl LEVM {
         block_header: &BlockHeader,
         db: &mut GeneralizedDatabase,
         vm_type: VMType,
-        base_blob_fee_per_gas: U256,
+        base_blob_fee_per_gas: Option<U256>,
         scratch: &mut VmScratch,
         disable_balance_check: bool,
         disable_nonce_check: bool,
@@ -23207,7 +23631,7 @@ impl LEVM {
         block_header: &BlockHeader,
         db: &mut GeneralizedDatabase,
         vm_type: VMType,
-        base_blob_fee_per_gas: U256,
+        base_blob_fee_per_gas: Option<U256>,
         scratch: &mut VmScratch,
         disable_balance_check: bool,
         disable_nonce_check: bool,
@@ -23251,7 +23675,7 @@ impl LEVM {
         block_header: &BlockHeader,
         db: &mut GeneralizedDatabase,
         vm_type: VMType,
-        base_blob_fee_per_gas: U256,
+        base_blob_fee_per_gas: Option<U256>,
         scratch: &mut VmScratch,
         disable_balance_check: bool,
         disable_nonce_check: bool,
@@ -23288,7 +23712,7 @@ impl LEVM {
         block_header: &BlockHeader,
         db: &mut GeneralizedDatabase,
         vm_type: VMType,
-        base_blob_fee_per_gas: U256,
+        base_blob_fee_per_gas: Option<U256>,
         scratch: &mut VmScratch,
         disable_balance_check: bool,
         disable_nonce_check: bool,
@@ -23599,8 +24023,15 @@ impl LEVM {
             })?;
 
             let initial_balance = account.info.balance;
-            account.info.balance += increment.into();
-            let new_balance = account.info.balance;
+            let new_balance = initial_balance
+                .checked_add(increment.into())
+                .ok_or_else(|| {
+                    EvmError::from_internal_with_context(
+                        format_args!("Withdrawal balance overflow for account {address}"),
+                        InternalError::Overflow,
+                    )
+                })?;
+            account.info.balance = new_balance;
 
             // Record balance change for BAL (EIP-7928)
             if let Some(recorder) = db.bal_recorder_mut() {
@@ -23628,6 +24059,9 @@ impl LEVM {
             EvmError::Header("parent_beacon_block_root field is missing".to_string())
         })?;
 
+        if native_system_contracts::store_beacon_root(block_header, beacon_root, db, vm_type)? {
+            return Ok(());
+        }
         generic_system_contract_levm(
             block_header,
             Bytes::copy_from_slice(beacon_root.as_bytes()),
@@ -23652,6 +24086,9 @@ impl LEVM {
             ));
         }
 
+        if native_system_contracts::store_parent_hash(block_header, db, vm_type)? {
+            return Ok(());
+        }
         generic_system_contract_levm(
             block_header,
             Bytes::copy_from_slice(block_header.parent_hash.as_bytes()),
@@ -23842,25 +24279,43 @@ impl LEVM {
 
         adjust_disabled_base_fee(&mut env);
 
-        let converted_tx = generic_tx_to_transaction(&tx)?;
-        let mut vm = vm_from_generic(&converted_tx, env.clone(), db, vm_type, crypto, None)?;
+        // The answer leaves out the sender, the recipient and the precompiles without a storage
+        // key, so the request's own entries for them go before the first run: their intrinsic
+        // gas could fail a call that has just enough gas for the list it gets. The list of a
+        // VM that has not run is the request's, with those left out.
+        let requested_tx = generic_tx_to_transaction(&tx)?;
+        tx.access_list = vm_from_generic(&requested_tx, env.clone(), db, vm_type, crypto, None)?
+            .make_access_list();
 
-        vm.stateless_execute()?;
-
-        // Execute the tx again, now with the created access list.
-        tx.access_list = vm.make_access_list();
-        let converted_tx = generic_tx_to_transaction(&tx)?;
-        let mut vm = vm_from_generic(&converted_tx, env, db, vm_type, crypto, None)?;
-
-        let report = vm.stateless_execute()?;
-
-        Ok((
-            report.into(),
-            tx.access_list
-                .into_iter()
-                .map(|x| (x.address, x.storage_keys))
-                .collect(),
-        ))
+        // A call can branch on the gas left, which its access list changes, so the run with a
+        // list may access more than the run that built it. A run lists what it accessed on top
+        // of the list it was given, so the list only grows, and the answer is the list that a
+        // run adds nothing to, with the gas of that run.
+        for _ in 0..MAX_ACCESS_LIST_RUNS {
+            let converted_tx = generic_tx_to_transaction(&tx)?;
+            let mut vm = vm_from_generic(&converted_tx, env.clone(), db, vm_type, crypto, None)?;
+            // What a reverted call or a failed transaction accessed is listed too, and so are
+            // the coinbase and a precompile address that a state override made an ordinary
+            // account.
+            vm.keep_accesses_for_access_list();
+            let mut report = vm.stateless_execute()?;
+            let access_list = vm.make_access_list();
+            if access_list == tx.access_list {
+                // The answer's gas is what the transaction is charged, as in its receipt. From
+                // Amsterdam on, `gas_used` is what it adds to the block's gas instead, which
+                // refunds do not lower (EIP-7778).
+                report.gas_used = report.gas_spent;
+                return Ok((
+                    report.into(),
+                    access_list
+                        .into_iter()
+                        .map(|entry| (entry.address, entry.storage_keys))
+                        .collect(),
+                ));
+            }
+            tx.access_list = access_list;
+        }
+        Err(InternalError::msg("the access list did not settle within the maximum of runs").into())
     }
 
     pub fn prepare_block(
@@ -23950,6 +24405,8 @@ pub fn generic_system_contract_levm(
 ) -> Result<ExecutionReport, EvmError> {
     let chain_config = db.store.get_chain_config()?;
     let config = EVMConfig::new_from_chain_config(&chain_config, block_header);
+    let base_fee_per_gas = U256::from(block_header.base_fee_per_gas.unwrap_or_default());
+    let base_blob_fee_per_gas = get_base_fee_per_blob_gas(block_header.excess_blob_gas, &config)?;
     let env = Environment {
         origin: system_address,
         // EIPs 2935, 4788, 7002 and 7251 dictate that the system calls have a gas
@@ -23967,8 +24424,19 @@ pub fn generic_system_contract_levm(
         coinbase: block_header.coinbase,
         timestamp: block_header.timestamp,
         prev_randao: Some(block_header.prev_randao),
-        base_fee_per_gas: U256::zero(),
-        gas_price: U256::zero(),
+        // EIP-7843: system calls share the block environment, so SLOTNUM reads the
+        // header's slot number here too, defaulted exactly as for the block's transactions.
+        slot_number: block_header
+            .slot_number
+            .map(U256::from)
+            .unwrap_or(U256::zero()),
+        // System contracts read the block's own values through CHAINID, BASEFEE, BLOBBASEFEE
+        // and GASPRICE (EELS sets a system transaction's gas price to the block's base fee).
+        // Nothing is charged at these prices: see `is_system_call` below.
+        chain_id: chain_config.chain_id.into(),
+        base_fee_per_gas,
+        base_blob_fee_per_gas,
+        gas_price: base_fee_per_gas,
         block_excess_blob_gas: block_header.excess_blob_gas,
         block_blob_gas_used: block_header.blob_gas_used,
         // Use the actual block's gas_limit so EIP-8037 cost_per_state_byte is correct.
@@ -23976,20 +24444,13 @@ pub fn generic_system_contract_levm(
         // i64::MAX here would make cpsb astronomically large and OOG any SSTORE
         // that charges state gas (e.g. EIP-2935, EIP-4788 new-slot writes).
         block_gas_limit: block_header.gas_limit,
+        // Makes the default hook skip the sender path and the fee settlement, so whatever
+        // the gas price, a system call leaves no SYSTEM_ADDRESS or fee-recipient state
+        // behind: no nonce bump, no balance change, not even a read.
         is_system_call: true,
         config,
         ..Default::default()
     };
-
-    // Invariant: with a zero gas price (and `is_system_call` making the hook
-    // skip the sender path entirely) a system call leaves no SYSTEM_ADDRESS
-    // state behind — no nonce bump, no balance change, not even a read. If
-    // this ever becomes non-zero, the hook's system-call branches must be
-    // revisited.
-    debug_assert!(
-        env.gas_price.is_zero() && env.base_fee_per_gas.is_zero(),
-        "system calls must run with a zero gas price"
-    );
 
     // This check is not necessary in practice, since contract deployment has succesfully happened in all relevant testnets and mainnet
     // However, it's necessary to pass some of the Hive tests related to system contract deployment, which is why we have it
@@ -24069,13 +24530,22 @@ fn extract_system_requests_levm(
     if fork < Fork::Prague {
         return Ok(None);
     }
-    let withdrawals_data: Vec<u8> = LEVM::read_withdrawal_requests(header, db, vm_type, crypto)?
-        .output
-        .into();
+    let withdrawals_data: Vec<u8> =
+        if native_system_contracts::has_no_withdrawal_requests(header, db, vm_type)? {
+            Vec::new()
+        } else {
+            LEVM::read_withdrawal_requests(header, db, vm_type, crypto)?
+                .output
+                .into()
+        };
     let consolidation_data: Vec<u8> =
-        LEVM::dequeue_consolidation_requests(header, db, vm_type, crypto)?
-            .output
-            .into();
+        if native_system_contracts::has_no_consolidation_requests(header, db, vm_type)? {
+            Vec::new()
+        } else {
+            LEVM::dequeue_consolidation_requests(header, db, vm_type, crypto)?
+                .output
+                .into()
+        };
     let amsterdam_builder_data = if fork >= Fork::Amsterdam {
         let builder_deposit_data: Vec<u8> =
             LEVM::read_builder_deposit_requests(header, db, vm_type, crypto)?
@@ -24143,18 +24613,21 @@ pub fn calculate_gas_price_for_generic(tx: &GenericTransaction, basefee: u64) ->
         // Legacy gas field was specified, use it
         tx.gas_price
     } else {
-        // Backfill the legacy gas price for EVM execution, (zero if max_fee_per_gas is zero)
+        // Backfill the legacy gas price for EVM execution, (zero if max_fee_per_gas is zero).
+        // The caller sets the priority fee and nothing bounds it. The cap is a `U256` too, so it
+        // is the price whenever the sum does not fit one, as it is when the sum saturates.
         min(
-            tx.max_priority_fee_per_gas.unwrap_or(0) + basefee,
-            tx.max_fee_per_gas.unwrap_or(0),
+            tx.max_priority_fee_per_gas
+                .unwrap_or_default()
+                .saturating_add(U256::from(basefee)),
+            tx.max_fee_per_gas.unwrap_or_default(),
         )
-        .into()
     }
 }
 
 pub fn calculate_gas_price_for_tx(
     tx: &Transaction,
-    mut fee_per_gas: u64,
+    base_fee_per_gas: u64,
     vm_type: &VMType,
 ) -> Result<U256, VMError> {
     let Some(max_priority_fee) = tx.max_priority_fee() else {
@@ -24166,13 +24639,42 @@ pub fn calculate_gas_price_for_tx(
         .max_fee_per_gas()
         .ok_or_else(|| VMError::from(TxValidationError::InsufficientMaxFeePerGas))?;
 
+    let mut fee_per_gas = U256::from(base_fee_per_gas);
     if let VMType::L2(fee_config) = vm_type
         && let Some(operator_fee_config) = &fee_config.operator_fee_config
     {
-        fee_per_gas += operator_fee_config.operator_fee_per_gas;
+        // Two u64 fees always fit in a U256.
+        fee_per_gas += U256::from(operator_fee_config.operator_fee_per_gas);
     }
 
-    Ok(min(max_priority_fee + fee_per_gas, max_fee_per_gas).into())
+    // The sender sets the priority fee and nothing bounds it. The cap is a `U256` too, so it is
+    // the price whenever the sum does not fit one, as it is when the sum saturates.
+    Ok(min(
+        max_priority_fee.saturating_add(fee_per_gas),
+        max_fee_per_gas,
+    ))
+}
+
+/// Rejects a call that carries a blob fee cap or blobs and no blob hash: either makes it a blob
+/// transaction, which is invalid without a blob hash (EIP-4844). An empty list of blob hashes
+/// does not make it one, as clients send `blobVersionedHashes: []` with calls that have no blob.
+///
+/// It is checked on the call because execution does not always see these fields: a transaction
+/// with an authorization list has no blob fields, and the L2 does not validate the blobs of a
+/// call that pays with a fee token.
+pub fn validate_blob_hash_list(
+    tx: &GenericTransaction,
+    fork: Fork,
+) -> Result<(), TxValidationError> {
+    let is_blob_call = tx.max_fee_per_blob_gas.is_some() || !tx.blobs.is_empty();
+    if is_blob_call && tx.blob_versioned_hashes.is_empty() {
+        return Err(if fork < Fork::Cancun {
+            TxValidationError::Type3TxPreFork
+        } else {
+            TxValidationError::Type3TxZeroBlobs
+        });
+    }
+    Ok(())
 }
 
 /// When basefee tracking is disabled  (ie. env.disable_base_fee = true; env.disable_block_gas_limit = true;)
@@ -24225,6 +24727,7 @@ pub(crate) fn env_from_generic(
     {
         return Err(TxValidationError::Type2TxPreFork.into());
     }
+    validate_blob_hash_list(tx, config.fork)?;
     // The fields decide the type: blob hashes make the call a blob transaction, with a
     // zero cap when the caller sets none, as geth does.
     let max_fee_per_blob_gas = if tx.blob_versioned_hashes.is_empty() {
@@ -24234,7 +24737,7 @@ pub(crate) fn env_from_generic(
     };
     // A zero cap zeroes the blob base fee, as geth does.
     let base_blob_fee_per_gas = if max_fee_per_blob_gas.is_some_and(|cap| cap.is_zero()) {
-        U256::zero()
+        Some(U256::zero())
     } else {
         get_base_fee_per_blob_gas(block_excess_blob_gas, &config)?
     };
@@ -24276,8 +24779,8 @@ pub(crate) fn env_from_generic(
         block_excess_blob_gas,
         block_blob_gas_used: header.blob_gas_used,
         tx_blob_hashes: tx.blob_versioned_hashes.clone(),
-        tx_max_priority_fee_per_gas: tx.max_priority_fee_per_gas.map(U256::from),
-        tx_max_fee_per_gas: tx.max_fee_per_gas.map(U256::from),
+        tx_max_priority_fee_per_gas: tx.max_priority_fee_per_gas,
+        tx_max_fee_per_gas: tx.max_fee_per_gas,
         tx_max_fee_per_blob_gas: max_fee_per_blob_gas,
         tx_nonce: tx.nonce.unwrap_or_default(),
         block_gas_limit: header.gas_limit,
@@ -24918,6 +25421,185 @@ mod system_call_coinbase_tests {
     }
 }
 
+#[cfg(test)]
+mod system_call_environment_tests {
+    //! System calls run in the block's environment. `execution-specs` (amsterdam `fork.py`)
+    //! builds one `BlockEnvironment` from the header and the chain, passes it to both the
+    //! transactions and the system transactions, and gives a system transaction the block's
+    //! base fee as its gas price, without charging anyone for the call.
+    use super::*;
+    use ethrex_common::types::{AccountState, ChainConfig, Code, CodeMetadata};
+    use ethrex_crypto::NativeCrypto;
+    use ethrex_levm::db::Database;
+    use ethrex_levm::errors::DatabaseError;
+    use std::sync::{Arc, Mutex};
+
+    const CHAIN_ID: u64 = 0xc0de;
+    const BASE_FEE: u64 = 0x3b9a_ca07;
+    const SLOT_NUMBER: u64 = 0x1234_5678;
+    const EXCESS_BLOB_GAS: u64 = 60_000_000;
+    /// `taylor_exponential(1, EXCESS_BLOB_GAS, 5007716)`, 5007716 being the update fraction
+    /// of the Prague and Osaka blob schedules.
+    const BLOB_BASE_FEE: u64 = 159_773;
+
+    /// `SLOTNUM PUSH0 MSTORE PUSH1 0x20 PUSH0 RETURN`: returns the slot number as one word.
+    const RETURN_SLOTNUM_CODE: &[u8] = &[0x4b, 0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3];
+
+    /// Returns `CHAINID`, `BASEFEE`, `GASPRICE` and `BLOBBASEFEE` as four words.
+    const RETURN_FEE_FIELDS_CODE: &[u8] = &[
+        0x46, 0x5f, 0x52, // CHAINID PUSH0 MSTORE
+        0x48, 0x60, 0x20, 0x52, // BASEFEE PUSH1 0x20 MSTORE
+        0x3a, 0x60, 0x40, 0x52, // GASPRICE PUSH1 0x40 MSTORE
+        0x4a, 0x60, 0x60, 0x52, // BLOBBASEFEE PUSH1 0x60 MSTORE
+        0x60, 0x80, 0x5f, 0xf3, // PUSH1 0x80 PUSH0 RETURN
+    ];
+
+    /// Holds `code` at the EIP-7002 predeploy and nothing else, and remembers which accounts
+    /// were read.
+    struct Store {
+        chain_config: ChainConfig,
+        code: Code,
+        accounts_read: Mutex<Vec<Address>>,
+    }
+
+    impl Database for Store {
+        fn get_account_state(&self, address: Address) -> Result<AccountState, DatabaseError> {
+            self.accounts_read.lock().unwrap().push(address);
+            if address == WITHDRAWAL_REQUEST_PREDEPLOY_ADDRESS.address {
+                return Ok(AccountState {
+                    nonce: 1,
+                    code_hash: self.code.hash,
+                    ..Default::default()
+                });
+            }
+            Ok(AccountState::default())
+        }
+        fn get_storage_value(&self, _: Address, _: H256) -> Result<U256, DatabaseError> {
+            Ok(U256::zero())
+        }
+        fn get_block_hash(&self, _: u64) -> Result<H256, DatabaseError> {
+            Ok(H256::zero())
+        }
+        fn get_chain_config(&self) -> Result<ChainConfig, DatabaseError> {
+            Ok(self.chain_config)
+        }
+        fn get_account_code(&self, code_hash: H256) -> Result<Code, DatabaseError> {
+            if code_hash == self.code.hash {
+                return Ok(self.code.clone());
+            }
+            Ok(Code::default())
+        }
+        fn get_code_metadata(&self, code_hash: H256) -> Result<CodeMetadata, DatabaseError> {
+            let length = if code_hash == self.code.hash {
+                self.code.len() as u64
+            } else {
+                0
+            };
+            Ok(CodeMetadata { length })
+        }
+    }
+
+    fn store(code: &'static [u8], amsterdam_time: Option<u64>) -> Arc<Store> {
+        Arc::new(Store {
+            chain_config: ChainConfig {
+                chain_id: CHAIN_ID,
+                shanghai_time: Some(0),
+                cancun_time: Some(0),
+                prague_time: Some(0),
+                osaka_time: Some(0),
+                amsterdam_time,
+                ..Default::default()
+            },
+            code: Code::from_bytecode(Bytes::from_static(code), &NativeCrypto),
+            accounts_read: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn header() -> BlockHeader {
+        BlockHeader {
+            number: 42,
+            timestamp: 1,
+            coinbase: Address::from_low_u64_be(0xccc),
+            gas_limit: 60_000_000,
+            base_fee_per_gas: Some(BASE_FEE),
+            excess_blob_gas: Some(EXCESS_BLOB_GAS),
+            blob_gas_used: Some(0),
+            slot_number: Some(SLOT_NUMBER),
+            ..Default::default()
+        }
+    }
+
+    /// Runs the EIP-7002 system call of [`header`] and returns the words the contract returned.
+    fn system_call_words(db: &mut GeneralizedDatabase) -> Vec<U256> {
+        let report = LEVM::read_withdrawal_requests(&header(), db, VMType::L1, &NativeCrypto)
+            .expect("the system call succeeds");
+        report
+            .output
+            .chunks(32)
+            .map(U256::from_big_endian)
+            .collect()
+    }
+
+    #[test]
+    fn system_call_slotnum_reads_header_slot_number() {
+        let mut db = GeneralizedDatabase::new(store(RETURN_SLOTNUM_CODE, Some(0)));
+        assert_eq!(
+            system_call_words(&mut db),
+            [U256::from(SLOT_NUMBER)],
+            "SLOTNUM in a system call must read the block header's slot number"
+        );
+    }
+
+    #[test]
+    fn system_call_reads_the_chain_id_and_the_fees_of_the_block() {
+        for amsterdam_time in [None, Some(0)] {
+            let mut db = GeneralizedDatabase::new(store(RETURN_FEE_FIELDS_CODE, amsterdam_time));
+            assert_eq!(
+                system_call_words(&mut db),
+                [CHAIN_ID, BASE_FEE, BASE_FEE, BLOB_BASE_FEE].map(U256::from),
+                "CHAINID, BASEFEE, GASPRICE and BLOBBASEFEE in a system call \
+                 (amsterdam_time = {amsterdam_time:?})"
+            );
+        }
+    }
+
+    /// The gas price a system contract can read is not a price anyone pays: the call neither
+    /// changes nor reads the system address or the fee recipient.
+    #[test]
+    fn system_call_charges_no_fee_at_the_gas_price_it_reports() {
+        for amsterdam_time in [None, Some(0)] {
+            let store = store(RETURN_FEE_FIELDS_CODE, amsterdam_time);
+            let mut db = GeneralizedDatabase::new(store.clone());
+            db.enable_bal_recording();
+
+            system_call_words(&mut db);
+
+            assert_eq!(
+                *store.accounts_read.lock().unwrap(),
+                [WITHDRAWAL_REQUEST_PREDEPLOY_ADDRESS.address],
+                "a system call must read its target only (amsterdam_time = {amsterdam_time:?})"
+            );
+            let updates =
+                LEVM::get_state_transitions(&mut db).expect("state transitions are generated");
+            assert!(
+                updates.is_empty(),
+                "a system call that writes nothing must leave no state behind: {updates:?}"
+            );
+            let bal = db.take_bal().expect("BAL recording was enabled");
+            let recorded: Vec<_> = bal
+                .accounts()
+                .iter()
+                .map(|account| account.address)
+                .collect();
+            assert_eq!(
+                recorded,
+                [WITHDRAWAL_REQUEST_PREDEPLOY_ADDRESS.address],
+                "accounts in the block access list (amsterdam_time = {amsterdam_time:?})"
+            );
+        }
+    }
+}
+
 /// Tests for EIP-8079 burned_fees computation in execute_block (LStar-gated).
 ///
 /// Shares the non-guest execution path's `rayon`-gated imports
@@ -24949,7 +25631,7 @@ mod burned_fees_tests {
             istanbul_block: Some(0),
             berlin_block: Some(0),
             london_block: Some(0),
-            terminal_total_difficulty: Some(0),
+            terminal_total_difficulty: Some(U256::zero()),
             terminal_total_difficulty_passed: true,
             shanghai_time: Some(0),
             cancun_time: Some(0),
@@ -24973,7 +25655,7 @@ mod burned_fees_tests {
             istanbul_block: Some(0),
             berlin_block: Some(0),
             london_block: Some(0),
-            terminal_total_difficulty: Some(0),
+            terminal_total_difficulty: Some(U256::zero()),
             terminal_total_difficulty_passed: true,
             shanghai_time: Some(0),
             cancun_time: Some(0),
@@ -25096,8 +25778,8 @@ mod burned_fees_tests {
         let tx = EIP1559Transaction {
             chain_id: 1,
             nonce,
-            max_priority_fee_per_gas: 1,
-            max_fee_per_gas: base_fee + 10,
+            max_priority_fee_per_gas: U256::from(1u64),
+            max_fee_per_gas: U256::from(base_fee + 10),
             gas_limit: 21_000,
             to: TxKind::Call(to),
             value: U256::zero(),
@@ -25192,8 +25874,8 @@ mod burned_fees_tests {
         let tx = EIP1559Transaction {
             chain_id: 1,
             nonce,
-            max_priority_fee_per_gas: 1,
-            max_fee_per_gas: base_fee + 10,
+            max_priority_fee_per_gas: U256::from(1u64),
+            max_fee_per_gas: U256::from(base_fee + 10),
             gas_limit,
             to: TxKind::Call(to),
             value: U256::zero(),
@@ -25815,8 +26497,8 @@ mod simulated_tx_encoding_tests {
         Transaction::EIP1559Transaction(EIP1559Transaction {
             chain_id: 9_999,
             nonce: 42,
-            max_priority_fee_per_gas: 1_000_000_000,
-            max_fee_per_gas: 2_000_000_000,
+            max_priority_fee_per_gas: U256::from(1_000_000_000u64),
+            max_fee_per_gas: U256::from(2_000_000_000u64),
             gas_limit,
             to: TxKind::Create,
             value: U256::from(1u64),
@@ -25836,8 +26518,8 @@ mod simulated_tx_encoding_tests {
             input: data,
             nonce: Some(42),
             gas: Some(gas_limit),
-            max_fee_per_gas: Some(2_000_000_000),
-            max_priority_fee_per_gas: Some(1_000_000_000),
+            max_fee_per_gas: Some(U256::from(2_000_000_000u64)),
+            max_priority_fee_per_gas: Some(U256::from(1_000_000_000u64)),
             chain_id: Some(9_999),
             ..Default::default()
         }
@@ -25862,6 +26544,68 @@ mod simulated_tx_encoding_tests {
                 data.len(),
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod transaction_gas_price_tests {
+    use super::*;
+    use ethrex_common::types::fee_config::OperatorFeeConfig;
+
+    fn price(
+        max_priority_fee_per_gas: impl Into<U256>,
+        max_fee_per_gas: impl Into<U256>,
+        vm_type: VMType,
+    ) -> U256 {
+        const BASE_FEE: u64 = 1;
+        let tx = Transaction::EIP1559Transaction(EIP1559Transaction {
+            max_priority_fee_per_gas: max_priority_fee_per_gas.into(),
+            max_fee_per_gas: max_fee_per_gas.into(),
+            ..Default::default()
+        });
+        calculate_gas_price_for_tx(&tx, BASE_FEE, &vm_type).expect("the transaction has a fee cap")
+    }
+
+    /// A priority fee can be too large to add the base fee to in a `u64`. The price is then the
+    /// fee cap, as for any sum above it.
+    #[test]
+    fn the_price_is_the_fee_cap_when_the_fees_do_not_add_up_in_a_u64() {
+        assert_eq!(price(u64::MAX, u64::MAX, VMType::L1), U256::from(u64::MAX));
+        assert_eq!(price(u64::MAX, 10, VMType::L1), U256::from(10));
+        // The largest priority fee whose sum still fits, and a small one.
+        assert_eq!(
+            price(u64::MAX - 1, u64::MAX, VMType::L1),
+            U256::from(u64::MAX)
+        );
+        assert_eq!(price(2, u64::MAX, VMType::L1), U256::from(3));
+    }
+
+    /// A sum above a `u64` is the price when the fee cap allows it. One that does not fit in a
+    /// `U256` either is above any fee cap, so the price is the fee cap.
+    #[test]
+    fn the_price_is_the_fee_cap_when_the_fees_do_not_add_up_in_a_u256() {
+        assert_eq!(
+            price(u64::MAX, U256::MAX, VMType::L1),
+            U256::from(u64::MAX) + 1
+        );
+        assert_eq!(price(U256::MAX, U256::MAX, VMType::L1), U256::MAX);
+        assert_eq!(price(U256::MAX, 10, VMType::L1), U256::from(10));
+    }
+
+    /// The L2 adds its operator fee to the base fee, and that sum may not fit either.
+    #[test]
+    fn the_price_is_the_fee_cap_when_the_operator_fee_does_not_add_up_in_a_u64() {
+        let l2 = |operator_fee_per_gas| {
+            VMType::L2(FeeConfig {
+                operator_fee_config: Some(OperatorFeeConfig {
+                    operator_fee_vault: Address::zero(),
+                    operator_fee_per_gas,
+                }),
+                ..Default::default()
+            })
+        };
+        assert_eq!(price(2, 10, l2(u64::MAX)), U256::from(10));
+        assert_eq!(price(2, 10, l2(3)), U256::from(6));
     }
 }
 
@@ -26314,6 +27058,7 @@ mod reuse_tests {
             cold_checked_addresses: Vec::new(),
             prewarm_env: None,
             base_is_parent_store: false,
+            unforwarded_from_parent_store: false,
             #[cfg(feature = "rayon")]
             used_spec_forward: false,
             #[cfg(feature = "rayon")]
@@ -26384,7 +27129,7 @@ mod reuse_tests {
         header: &BlockHeader,
         same_parent_store: bool,
     ) -> bool {
-        w.holds_inner(db, tx, header, U256::one(), same_parent_store, true)
+        w.holds_inner(db, tx, header, Some(U256::one()), same_parent_store, true)
             .unwrap()
     }
 
@@ -26775,6 +27520,92 @@ mod reuse_tests {
 
     #[cfg(feature = "rayon")]
     #[test]
+    fn holds_and_apply_skip_unforwarded_store_probes_while_verifying_forwarded_slots() {
+        struct CountingStore {
+            acct_reads: AtomicUsize,
+            slot_reads: AtomicUsize,
+            fwd_key: H256,
+            fwd_val: U256,
+        }
+
+        impl Database for CountingStore {
+            fn get_account_state(&self, addr: Address) -> Result<AccountState, DatabaseError> {
+                self.acct_reads.fetch_add(1, Ordering::Relaxed);
+                Store.get_account_state(addr)
+            }
+            fn get_storage_value(&self, addr: Address, k: H256) -> Result<U256, DatabaseError> {
+                self.slot_reads.fetch_add(1, Ordering::Relaxed);
+                if addr == pool() && k == self.fwd_key {
+                    return Ok(self.fwd_val);
+                }
+                Store.get_storage_value(addr, k)
+            }
+            fn get_block_hash(&self, n: u64) -> Result<H256, DatabaseError> {
+                Store.get_block_hash(n)
+            }
+            fn get_chain_config(&self) -> Result<ChainConfig, DatabaseError> {
+                Store.get_chain_config()
+            }
+            fn get_account_code(&self, h: H256) -> Result<Code, DatabaseError> {
+                Store.get_account_code(h)
+            }
+            fn get_code_metadata(&self, h: H256) -> Result<CodeMetadata, DatabaseError> {
+                Store.get_code_metadata(h)
+            }
+        }
+
+        let h = header();
+        let fwd_key = H256::from_low_u64_be(99);
+        let store = Arc::new(CountingStore {
+            acct_reads: AtomicUsize::new(0),
+            slot_reads: AtomicUsize::new(0),
+            fwd_key,
+            fwd_val: U256::from(10),
+        });
+
+        // Case 1: Forwarded slot `(pool(), fwd_key)` expected 11, but producer reverted so
+        // `parent_store` still holds 10 and `pool()` is untouched in `db`. `holds()` MUST probe
+        // ONLY `fwd_key` (1 slot read, 0 account reads) and reject.
+        let mut w_stale = warmed();
+        let mut reads = TxReads::default();
+        reads.accounts.insert(sender(), snapshot(4, 100));
+        reads.accounts.insert(pool(), snapshot(4, 100));
+        reads.slots.insert((pool(), key()), U256::from(5));
+        reads.slots.insert((pool(), fwd_key), U256::from(11));
+        let CompiledReads { slot_reads, .. } = WarmedTx::compile_reads(reads, sender());
+        w_stale.base_is_parent_store = false;
+        w_stale.unforwarded_from_parent_store = true;
+        w_stale.used_spec_forward = true;
+        w_stale.spec_forwarded_slots = vec![(pool(), fwd_key)];
+        w_stale.slot_reads = slot_reads;
+        let db_stale = GeneralizedDatabase::new(store.clone());
+        assert!(!holds_check(&w_stale, &db_stale, &tx(4), &h, true));
+        assert_eq!(store.acct_reads.load(Ordering::Relaxed), 0);
+        assert_eq!(store.slot_reads.load(Ordering::Relaxed), 1);
+
+        // Case 2: Producer committed `fwd_key = 11` in `db`; `holds()` verifies `fwd_key` from
+        // `current_accounts_state` and skips `db.store` for both unforwarded `key()` and untouched
+        // accounts (0 new slot reads, 0 account reads). `apply()` also skips `db.store` for
+        // written accounts.
+        let mut db_ok = GeneralizedDatabase::new(store.clone());
+        db_ok.get_account_mut(pool()).unwrap().storage.write_slot(
+            fwd_key,
+            U256::from(11),
+            U256::from(10),
+        );
+        let acct_before = store.acct_reads.load(Ordering::Relaxed);
+        let slot_before = store.slot_reads.load(Ordering::Relaxed);
+        assert!(holds_check(&w_stale, &db_ok, &tx(4), &h, true));
+        assert_eq!(store.acct_reads.load(Ordering::Relaxed), acct_before);
+        assert_eq!(store.slot_reads.load(Ordering::Relaxed), slot_before);
+        w_stale.apply(&mut db_ok, coinbase(), true, None).unwrap();
+        // Only coinbase (not in `account_reads` writes) may read store; sender & pool skip store.
+        assert!(store.acct_reads.load(Ordering::Relaxed) <= acct_before + 1);
+        assert_eq!(store.slot_reads.load(Ordering::Relaxed), slot_before);
+    }
+
+    #[cfg(feature = "rayon")]
+    #[test]
     fn zero_store_probe_apply_seeds_accounts_and_slots_with_exact_baselines() {
         use std::sync::atomic::AtomicUsize;
 
@@ -27043,20 +27874,27 @@ mod reuse_tests {
         hdr.parent_hash = H256::repeat_byte(0x11);
         let blob_fee = U256::one();
         let mut w = warmed();
-        w.prewarm_env = Some(PrewarmHeaderEnv::from_header(&hdr, blob_fee, Fork::Prague));
+        w.prewarm_env = Some(PrewarmHeaderEnv::from_header(
+            &hdr,
+            Some(blob_fee),
+            Fork::Prague,
+        ));
 
         // Exact parent_hash and fork pass.
-        assert!(w.prewarm_env_compatible(&hdr, blob_fee, &tx(4), Some(Fork::Prague)));
-        assert!(w.holds(&db(), &tx(4), &hdr, blob_fee, true).unwrap());
+        assert!(w.prewarm_env_compatible(&hdr, Some(blob_fee), &tx(4), Some(Fork::Prague)));
+        assert!(w.holds(&db(), &tx(4), &hdr, Some(blob_fee), true).unwrap());
 
         // Fork mismatch fails.
-        assert!(!w.prewarm_env_compatible(&hdr, blob_fee, &tx(4), Some(Fork::Osaka)));
+        assert!(!w.prewarm_env_compatible(&hdr, Some(blob_fee), &tx(4), Some(Fork::Osaka)));
 
         // Sibling parent_hash fails both `prewarm_env_compatible` and `holds`.
         let mut sibling = hdr;
         sibling.parent_hash = H256::repeat_byte(0x22);
-        assert!(!w.prewarm_env_compatible(&sibling, blob_fee, &tx(4), Some(Fork::Prague)));
-        assert!(!w.holds(&db(), &tx(4), &sibling, blob_fee, true).unwrap());
+        assert!(!w.prewarm_env_compatible(&sibling, Some(blob_fee), &tx(4), Some(Fork::Prague)));
+        assert!(
+            !w.holds(&db(), &tx(4), &sibling, Some(blob_fee), true)
+                .unwrap()
+        );
     }
 
     #[cfg(feature = "rayon")]
@@ -27236,11 +28074,13 @@ mod reuse_tests {
                 .holds(&db(), &tx(4), &diff_bf, blob_fee, false)
                 .unwrap()
         );
-        assert!(
-            !make_prewarmed(BlockEnvReads::default())
-                .holds(&db(), &tx(4), &real_header, blob_fee + U256::from(1), false)
-                .unwrap()
-        );
+        for other_fee in [blob_fee.map(|fee| fee + U256::one()), None] {
+            assert!(
+                !make_prewarmed(BlockEnvReads::default())
+                    .holds(&db(), &tx(4), &real_header, other_fee, false)
+                    .unwrap()
+            );
+        }
         let mut tiny_gl = real_header.clone();
         tiny_gl.gas_limit = 10_000;
         let big_tx = Transaction::EIP1559Transaction(EIP1559Transaction {
@@ -28290,8 +29130,8 @@ mod reuse_tests {
         let unsigned = EIP1559Transaction {
             chain_id: 1,
             nonce: 0,
-            max_priority_fee_per_gas: 1,
-            max_fee_per_gas: 10,
+            max_priority_fee_per_gas: U256::from(1u64),
+            max_fee_per_gas: U256::from(10u64),
             gas_limit: 5_000_000,
             to: TxKind::Call(to_addr),
             value: U256::from(1_000),
@@ -29100,8 +29940,8 @@ mod reuse_tests {
             Transaction::EIP1559Transaction(EIP1559Transaction {
                 chain_id: 1,
                 nonce: 0,
-                max_priority_fee_per_gas: 2,
-                max_fee_per_gas: 10,
+                max_priority_fee_per_gas: U256::from(2u64),
+                max_fee_per_gas: U256::from(10u64),
                 gas_limit: 5_000_000,
                 to: TxKind::Call(to),
                 ..Default::default()
@@ -31626,7 +32466,7 @@ mod read_ahead_retry_tests {
             istanbul_block: Some(0),
             berlin_block: Some(0),
             london_block: Some(0),
-            terminal_total_difficulty: Some(0),
+            terminal_total_difficulty: Some(U256::zero()),
             terminal_total_difficulty_passed: true,
             shanghai_time: Some(0),
             cancun_time: Some(0),
@@ -31820,8 +32660,8 @@ mod read_ahead_retry_tests {
     fn call(contract: Address, gas_limit: u64) -> Transaction {
         Transaction::EIP1559Transaction(EIP1559Transaction {
             chain_id: 1,
-            max_priority_fee_per_gas: 1,
-            max_fee_per_gas: 2_000_000_000,
+            max_priority_fee_per_gas: U256::from(1u64),
+            max_fee_per_gas: U256::from(2_000_000_000u64),
             gas_limit,
             to: TxKind::Call(contract),
             ..Default::default()
@@ -31880,7 +32720,7 @@ mod read_ahead_retry_tests {
                 &header(),
                 &mut db,
                 VMType::L1,
-                U256::zero(),
+                Some(U256::zero()),
                 &mut VmScratch::new(),
                 true,
                 true,
@@ -32291,7 +33131,7 @@ mod read_ahead_retry_tests {
             &header(),
             &mut db,
             VMType::L1,
-            U256::zero(),
+            Some(U256::zero()),
             &mut VmScratch::new(),
             true,
             true,
@@ -32344,7 +33184,7 @@ mod read_ahead_retry_tests {
             &header(),
             &mut db,
             VMType::L1,
-            U256::zero(),
+            Some(U256::zero()),
             &mut VmScratch::new(),
             true,
             true,
@@ -32548,7 +33388,7 @@ mod read_ahead_retry_tests {
                     &header(),
                     &mut GeneralizedDatabase::new(view.clone()),
                     VMType::L1,
-                    U256::zero(),
+                    Some(U256::zero()),
                     &mut VmScratch::new(),
                     true,
                     true,
@@ -33793,8 +34633,8 @@ mod read_ahead_retry_tests {
             Transaction::EIP1559Transaction(ethrex_common::types::EIP1559Transaction {
                 chain_id: 1,
                 nonce: 0,
-                max_priority_fee_per_gas: 1,
-                max_fee_per_gas: 2_000_000_000,
+                max_priority_fee_per_gas: U256::from(1u64),
+                max_fee_per_gas: U256::from(2_000_000_000u64),
                 gas_limit: 12_000_000,
                 to: TxKind::Call(to),
                 value: U256::zero(),
@@ -33836,7 +34676,7 @@ mod read_ahead_retry_tests {
                     &hdr,
                     &mut GeneralizedDatabase::new(view.clone()),
                     VMType::L1,
-                    U256::zero(),
+                    Some(U256::zero()),
                     &mut VmScratch::new(),
                     true,
                     true,
@@ -33962,7 +34802,7 @@ mod read_ahead_retry_tests {
                     &hdr,
                     &mut GeneralizedDatabase::new(view.clone()),
                     VMType::L1,
-                    U256::zero(),
+                    Some(U256::zero()),
                     &mut VmScratch::new(),
                     true,
                     true,
@@ -34084,8 +34924,8 @@ mod read_ahead_retry_tests {
         let non_priv = Transaction::EIP1559Transaction(ethrex_common::types::EIP1559Transaction {
             chain_id: 1,
             nonce: 0,
-            max_priority_fee_per_gas: 1,
-            max_fee_per_gas: 2_000_000_000,
+            max_priority_fee_per_gas: U256::from(1u64),
+            max_fee_per_gas: U256::from(2_000_000_000u64),
             gas_limit: 25_000_000,
             to: TxKind::Call(CONFIG_GUARD),
             value: U256::zero(),
@@ -34108,7 +34948,7 @@ mod read_ahead_retry_tests {
             &hdr,
             &mut GeneralizedDatabase::new(view1.clone()),
             l2_type,
-            U256::zero(),
+            Some(U256::zero()),
             &mut VmScratch::new(),
             true,
             true,
@@ -34154,7 +34994,7 @@ mod read_ahead_retry_tests {
             &hdr,
             &mut GeneralizedDatabase::new(view2.clone()),
             l2_type,
-            U256::zero(),
+            Some(U256::zero()),
             &mut VmScratch::new(),
             true,
             true,
@@ -34197,7 +35037,7 @@ mod read_ahead_retry_tests {
                 &header(),
                 &mut GeneralizedDatabase::new(view.clone()),
                 VMType::L1,
-                U256::zero(),
+                Some(U256::zero()),
                 &mut VmScratch::new(),
                 true,
                 true,
@@ -34398,7 +35238,7 @@ mod read_ahead_retry_tests {
             &header(),
             &mut GeneralizedDatabase::new(view.clone()),
             VMType::L1,
-            U256::zero(),
+            Some(U256::zero()),
             &mut VmScratch::new(),
             true,
             true,
@@ -35133,7 +35973,7 @@ mod read_ahead_retry_tests {
             &header(),
             &mut db,
             VMType::L1,
-            U256::zero(),
+            Some(U256::zero()),
             &mut VmScratch::new(),
             true,
             true,
@@ -35753,10 +36593,11 @@ mod read_ahead_retry_tests {
         })
     }
 
+    static STORE_MODE_TESTS: Mutex<()> = Mutex::new(());
+
     /// Runs `f` with the process-wide cold-store classifier in warm mode, one such test at a
     /// time, and puts the classifier back as it found it.
     fn on_a_warm_store<R>(f: impl FnOnce() -> R) -> R {
-        static WARM_STORE_TESTS: Mutex<()> = Mutex::new(());
         struct Restore(bool, u64);
         impl Drop for Restore {
             fn drop(&mut self) {
@@ -35764,7 +36605,7 @@ mod read_ahead_retry_tests {
                 COLD_STORE.disk_share_ppm.store(self.1, Ordering::Relaxed);
             }
         }
-        let _one_at_a_time = WARM_STORE_TESTS
+        let _one_at_a_time = STORE_MODE_TESTS
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let _restore = Restore(
@@ -35773,6 +36614,30 @@ mod read_ahead_retry_tests {
         );
         COLD_STORE.cold_mode.store(false, Ordering::Release);
         COLD_STORE.disk_share_ppm.store(0, Ordering::Relaxed);
+        f()
+    }
+
+    /// Runs `f` with the process-wide cold-store classifier in cold mode, one such test at a
+    /// time, and puts the classifier back as it found it.
+    fn on_a_cold_store<R>(f: impl FnOnce() -> R) -> R {
+        struct Restore(bool, u64);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                COLD_STORE.cold_mode.store(self.0, Ordering::Release);
+                COLD_STORE.disk_share_ppm.store(self.1, Ordering::Relaxed);
+            }
+        }
+        let _one_at_a_time = STORE_MODE_TESTS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let _restore = Restore(
+            COLD_STORE.cold_mode.load(Ordering::Acquire),
+            COLD_STORE.disk_share_ppm.load(Ordering::Relaxed),
+        );
+        COLD_STORE.cold_mode.store(true, Ordering::Release);
+        COLD_STORE
+            .disk_share_ppm
+            .store(1_000_000, Ordering::Relaxed);
         f()
     }
 
@@ -36114,7 +36979,7 @@ mod read_ahead_retry_tests {
             &block.header,
             &mut db,
             VMType::L1,
-            U256::zero(),
+            Some(U256::zero()),
             &mut VmScratch::new(),
             false,
             false,
@@ -36919,12 +37784,10 @@ mod read_ahead_retry_tests {
             select_tail_monster_prelaunch(&tail_txs, 32, &head_senders, &NativeCrypto, &|| true)
                 .is_none()
         );
-        let calls = std::cell::Cell::new(0usize);
+        let calls = AtomicUsize::new(0);
         assert!(
             select_tail_monster_prelaunch(&tail_txs, 32, &head_senders, &NativeCrypto, &|| {
-                let n = calls.get();
-                calls.set(n + 1);
-                n >= 2
+                calls.fetch_add(1, Ordering::Relaxed) >= 2
             })
             .is_none()
         );
@@ -36938,8 +37801,8 @@ mod read_ahead_retry_tests {
             let tx = ethrex_common::types::EIP1559Transaction {
                 chain_id: 1,
                 nonce: 0,
-                max_priority_fee_per_gas: 1,
-                max_fee_per_gas: 10,
+                max_priority_fee_per_gas: U256::from(1u64),
+                max_fee_per_gas: U256::from(10u64),
                 gas_limit,
                 to: ethrex_common::types::TxKind::Call(Address::from_low_u64_be(0xcafe)),
                 data: bytes::Bytes::from(vec![0xaau8; data_len]),
@@ -36992,8 +37855,8 @@ mod read_ahead_retry_tests {
         assert_eq!(tail_monster_prelaunch_limit(16, 3), 0);
         assert_eq!(tail_monster_prelaunch_limit(4, 4), 1);
         assert_eq!(tail_monster_prelaunch_limit(6, 6), 2);
-        assert_eq!(tail_monster_prelaunch_limit(16, 16), 2);
-        assert_eq!(tail_monster_prelaunch_limit(32, 32), 2);
+        assert_eq!(tail_monster_prelaunch_limit(16, 16), 4);
+        assert_eq!(tail_monster_prelaunch_limit(32, 32), 4);
 
         // 2. Multi-monster selection picks up to `max_units` distinct non-head senders, and when
         // one non-head sender has multiple `>= 4 Mgas` txs in the tail, picks that sender's
@@ -37004,8 +37867,8 @@ mod read_ahead_retry_tests {
             let tx = ethrex_common::types::EIP1559Transaction {
                 chain_id: 1,
                 nonce,
-                max_priority_fee_per_gas: 1,
-                max_fee_per_gas: 10,
+                max_priority_fee_per_gas: U256::from(1u64),
+                max_fee_per_gas: U256::from(10u64),
                 gas_limit,
                 to: ethrex_common::types::TxKind::Call(Address::from_low_u64_be(0xdead)),
                 ..Default::default()
@@ -37497,6 +38360,555 @@ mod read_ahead_retry_tests {
     }
 
     #[test]
+    fn cold_ira_feeder_fast_launch_warms_head_and_records_static_sampler_counts() {
+        on_a_cold_store(|| {
+            struct IraColdStore {
+                primary_calls: AtomicUsize,
+                max_account_batch_len: AtomicUsize,
+                cached_accounts: std::sync::RwLock<FxHashSet<Address>>,
+            }
+            impl IraColdStore {
+                fn account_for(address: Address) -> AccountState {
+                    if address == Address::from_low_u64_be(0xdead) {
+                        AccountState::default()
+                    } else {
+                        AccountState {
+                            nonce: 0,
+                            balance: U256::from(10_000_000_000_000_000_000u128),
+                            storage_root: *EMPTY_TRIE_HASH,
+                            code_hash: *EMPTY_KECCAK_HASH,
+                        }
+                    }
+                }
+            }
+            impl Database for IraColdStore {
+                fn get_account_state(
+                    &self,
+                    address: Address,
+                ) -> Result<AccountState, DatabaseError> {
+                    self.cached_accounts
+                        .write()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .insert(address);
+                    Ok(Self::account_for(address))
+                }
+                fn cached_account_state(&self, address: Address) -> Option<AccountState> {
+                    self.cached_accounts
+                        .read()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .contains(&address)
+                        .then(|| Self::account_for(address))
+                }
+                fn get_storage_value(&self, _: Address, _: H256) -> Result<U256, DatabaseError> {
+                    Ok(U256::zero())
+                }
+                fn get_block_hash(&self, _: u64) -> Result<H256, DatabaseError> {
+                    Ok(H256::zero())
+                }
+                fn get_chain_config(&self) -> Result<ChainConfig, DatabaseError> {
+                    Ok(chain_config())
+                }
+                fn get_account_code(&self, _: H256) -> Result<Code, DatabaseError> {
+                    Ok(Code::default())
+                }
+                fn get_code_metadata(&self, _: H256) -> Result<CodeMetadata, DatabaseError> {
+                    Ok(CodeMetadata { length: 0 })
+                }
+                fn ira_arena_recommended(&self) -> bool {
+                    true
+                }
+                fn prepare_ira_primary(
+                    &self,
+                    accounts: &[Address],
+                    slots: &[(Address, H256)],
+                    _cancel: &AtomicBool,
+                ) -> Result<
+                    ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+                    DatabaseError,
+                > {
+                    self.primary_calls.fetch_add(1, Ordering::Relaxed);
+                    {
+                        let mut cached = self
+                            .cached_accounts
+                            .write()
+                            .unwrap_or_else(PoisonError::into_inner);
+                        for &addr in accounts {
+                            cached.insert(addr);
+                        }
+                    }
+                    let n = accounts.len() + slots.len();
+                    Ok(
+                        ethrex_common::utils::backend_read_metrics::BatchReadCounts {
+                            disk: n,
+                            warm: 0,
+                        },
+                    )
+                }
+                fn prefetch_accounts_batched(
+                    &self,
+                    addresses: &[Address],
+                    _measure_io: bool,
+                ) -> Result<
+                    (
+                        Vec<H256>,
+                        ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+                    ),
+                    DatabaseError,
+                > {
+                    self.max_account_batch_len
+                        .fetch_max(addresses.len(), Ordering::Relaxed);
+                    let mut cached = self
+                        .cached_accounts
+                        .write()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    for &addr in addresses {
+                        cached.insert(addr);
+                    }
+                    Ok((
+                        Vec::new(),
+                        ethrex_common::utils::backend_read_metrics::BatchReadCounts::default(),
+                    ))
+                }
+                fn prefetch_mixed_batched(
+                    &self,
+                    addresses: &[Address],
+                    _slots: &[(Address, H256)],
+                    measure_io: bool,
+                    _cancelled: Option<&AtomicBool>,
+                ) -> Result<
+                    (
+                        Vec<H256>,
+                        ethrex_common::utils::backend_read_metrics::BatchReadCounts,
+                    ),
+                    DatabaseError,
+                > {
+                    let mut cached = self
+                        .cached_accounts
+                        .write()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    let mut new_reads = 0usize;
+                    for &addr in addresses {
+                        if cached.insert(addr) {
+                            new_reads += 1;
+                        }
+                    }
+                    let counts = if measure_io && new_reads > 0 {
+                        ethrex_common::utils::backend_read_metrics::BatchReadCounts {
+                            disk: new_reads,
+                            warm: 0,
+                        }
+                    } else {
+                        ethrex_common::utils::backend_read_metrics::BatchReadCounts::default()
+                    };
+                    Ok((Vec::new(), counts))
+                }
+            }
+
+            let txs: Vec<Transaction> = (10u8..50u8)
+                .map(|k| signed_call(k, Address::from_low_u64_be(0xdead), 21_000))
+                .collect();
+            let mut hdr = header();
+            hdr.gas_limit = 60_000_000;
+            hdr.base_fee_per_gas = Some(1);
+            let block = Block {
+                header: hdr,
+                body: ethrex_common::types::BlockBody {
+                    transactions: txs,
+                    ommers: Vec::new(),
+                    withdrawals: None,
+                },
+            };
+
+            let store = Arc::new(IraColdStore {
+                primary_calls: AtomicUsize::new(0),
+                max_account_batch_len: AtomicUsize::new(0),
+                cached_accounts: std::sync::RwLock::new(FxHashSet::default()),
+            });
+            let results = WarmedTxs::new(block.body.transactions.len());
+            let cancelled = AtomicBool::new(false);
+            let ext_sampler = ColdBlockSampler(COLD_STORE.block_sampler(block.header.number));
+
+            // Keep the warmer coordinator outside Rayon so `safe_to_spawn_feeder` stays true,
+            // wait for captures with a deadline, then call `results.finish()` before joining so
+            // `serve_read_aheads` and Wave-2 exit cleanly.
+            let mut all_ready = false;
+            std::thread::scope(|scope| {
+                let warmer = scope.spawn(|| {
+                    LEVM::warm_block(
+                        &block,
+                        store.clone(),
+                        VMType::L1,
+                        &NativeCrypto,
+                        &cancelled,
+                        None,
+                        Some(&results),
+                        true,
+                        None,
+                        Some(&ext_sampler),
+                    )
+                });
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                while std::time::Instant::now() < deadline {
+                    if (0..block.body.transactions.len()).all(|i| {
+                        results.slots[i]
+                            .slot
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .tx
+                            .is_some()
+                    }) && store.primary_calls.load(Ordering::Relaxed) >= 1
+                        && ext_sampler.0.static_disk_weight.load(Ordering::Relaxed) > 0
+                    {
+                        all_ready = true;
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                results.finish();
+                warmer.join().unwrap().unwrap();
+            });
+            assert!(
+                all_ready,
+                "timed out waiting for cold ira-feeder fast-launch captures and primary static counts"
+            );
+
+            // `run_ira_feeder` Wave 0A prepared the primary arena and recorded actual disk counts
+            // into `sampler.static_disk_weight` without double-counting already-prepared keys as
+            // warm hits or running the legacy duplicate `else`-branch static prefetch loop.
+            assert!(
+                store.primary_calls.load(Ordering::Relaxed) >= 1,
+                "expected ira-feeder to run Wave 0A prepare_ira_primary"
+            );
+            // Legacy `else`-branch static prefetch batches up to `PREFETCH_ACCOUNT_CHUNK = 64`
+            // accounts (all 40+ static block addresses) into `prefetch_accounts_batched`; on the
+            // fast-launch path `prepare_ira_primary` handles the block-wide static batch and any
+            // small per-tx discovery fallback in `fetch_misses` stays below `< 8` keys.
+            assert!(
+                store.max_account_batch_len.load(Ordering::Relaxed) < 8,
+                "cold ira-feeder fast-launch must skip duplicate legacy static prefetch batch (max batch len = {})",
+                store.max_account_batch_len.load(Ordering::Relaxed),
+            );
+            assert!(
+                ext_sampler.0.static_disk_weight.load(Ordering::Relaxed) > 0,
+                "expected ira-feeder Wave 0A prepare_ira_primary to record static disk counts"
+            );
+            assert_eq!(
+                ext_sampler.0.static_warm_weight.load(Ordering::Relaxed),
+                0,
+                "post-prepare mixed lookup must not falsely vote warm on already-prepared keys"
+            );
+
+            // Every warmed transaction must replay with bit-identical transitions vs canonical.
+            let mut db_canon = GeneralizedDatabase::new(store.clone());
+            let mut db_replay = GeneralizedDatabase::new(store);
+            let evm_cfg = EVMConfig::new_from_chain_config(&chain_config(), &block.header);
+            let blob_fee =
+                get_base_fee_per_blob_gas(block.header.excess_blob_gas, &evm_cfg).unwrap();
+            let mut reused = 0usize;
+            for (i, tx) in block.body.transactions.iter().enumerate() {
+                let s_addr = tx.sender(&NativeCrypto).unwrap();
+                let canon_rep = LEVM::execute_tx_in_block(
+                    tx,
+                    s_addr,
+                    &block.header,
+                    &mut db_canon,
+                    VMType::L1,
+                    blob_fee,
+                    &mut VmScratch::new(),
+                    false,
+                    false,
+                    &NativeCrypto,
+                    evm_cfg,
+                    1,
+                    None,
+                )
+                .unwrap();
+                if let Some(w) = results.take(i)
+                    && w.holds(&db_replay, tx, &block.header, blob_fee, true)
+                        .unwrap()
+                {
+                    let (rep, _) = w
+                        .apply(&mut db_replay, block.header.coinbase, true, None)
+                        .unwrap();
+                    assert_eq!(rep.gas_used, canon_rep.gas_used);
+                    assert_eq!(rep.result, canon_rep.result);
+                    reused += 1;
+                } else {
+                    let rep = LEVM::execute_tx_in_block(
+                        tx,
+                        s_addr,
+                        &block.header,
+                        &mut db_replay,
+                        VMType::L1,
+                        blob_fee,
+                        &mut VmScratch::new(),
+                        false,
+                        false,
+                        &NativeCrypto,
+                        evm_cfg,
+                        1,
+                        None,
+                    )
+                    .unwrap();
+                    assert_eq!(rep.gas_used, canon_rep.gas_used);
+                }
+            }
+            assert_eq!(
+                reused,
+                block.body.transactions.len(),
+                "expected all 40 cold ira-feeder fast-launch txs to capture and replay"
+            );
+            let mut u_replay = db_replay.get_state_transitions().unwrap();
+            let mut u_canon = db_canon.get_state_transitions().unwrap();
+            u_replay.sort_by_key(|u| u.address);
+            u_canon.sort_by_key(|u| u.address);
+            assert_eq!(u_replay, u_canon);
+        });
+    }
+
+    #[test]
+    fn cooperative_wave1_drain_prior_warms_mid_window_without_double_claims() {
+        on_a_warm_store(|| {
+            const N_TXS: usize = 200;
+            const RECIPIENT_BASE: u64 = 0x10_0000;
+            struct WarmMidStore {
+                warming_active: AtomicBool,
+                recipient_reads: Vec<AtomicUsize>,
+            }
+            impl WarmMidStore {
+                fn recipient_pos(address: Address) -> Option<usize> {
+                    let bytes = address.0;
+                    if bytes[..12].iter().all(|&b| b == 0) {
+                        let low = u64::from_be_bytes(bytes[12..20].try_into().unwrap());
+                        if (RECIPIENT_BASE..RECIPIENT_BASE + N_TXS as u64).contains(&low) {
+                            return Some((low - RECIPIENT_BASE) as usize);
+                        }
+                    }
+                    None
+                }
+                fn account_for(address: Address) -> AccountState {
+                    if Self::recipient_pos(address).is_some() {
+                        AccountState::default()
+                    } else {
+                        AccountState {
+                            nonce: 0,
+                            balance: U256::from(10_000_000_000_000_000_000u128),
+                            storage_root: *EMPTY_TRIE_HASH,
+                            code_hash: *EMPTY_KECCAK_HASH,
+                        }
+                    }
+                }
+            }
+            impl Database for WarmMidStore {
+                fn get_account_state(
+                    &self,
+                    address: Address,
+                ) -> Result<AccountState, DatabaseError> {
+                    if self.warming_active.load(Ordering::Acquire)
+                        && let Some(pos) = Self::recipient_pos(address)
+                    {
+                        self.recipient_reads[pos].fetch_add(1, Ordering::Relaxed);
+                    }
+                    Ok(Self::account_for(address))
+                }
+                fn cached_account_state(&self, address: Address) -> Option<AccountState> {
+                    Some(Self::account_for(address))
+                }
+                fn get_storage_value(&self, _: Address, _: H256) -> Result<U256, DatabaseError> {
+                    Ok(U256::zero())
+                }
+                fn get_block_hash(&self, _: u64) -> Result<H256, DatabaseError> {
+                    Ok(H256::zero())
+                }
+                fn get_chain_config(&self) -> Result<ChainConfig, DatabaseError> {
+                    Ok(chain_config())
+                }
+                fn get_account_code(&self, _: H256) -> Result<Code, DatabaseError> {
+                    Ok(Code::default())
+                }
+                fn get_code_metadata(&self, _: H256) -> Result<CodeMetadata, DatabaseError> {
+                    Ok(CodeMetadata { length: 0 })
+                }
+            }
+
+            // > 192 transactions triggers two-stage `mid_units` (`32..mid_end`) + `tail_units`
+            // (`mid_end..N`). Include heavy (`1.5M` gas) transactions in both `head` and `mid`
+            // windows so heavy and ascending lanes overlap across `head_workers`, `mid_workers`,
+            // and cooperative Wave-1 `drain_prior`.
+            let txs: Vec<Transaction> = (0..N_TXS)
+                .map(|pos| {
+                    let key = (pos + 1) as u8;
+                    let recipient = Address::from_low_u64_be(RECIPIENT_BASE + pos as u64);
+                    let gas = if matches!(pos, 5 | 12 | 40 | 60 | 80) {
+                        1_500_000
+                    } else {
+                        21_000
+                    };
+                    signed_call(key, recipient, gas)
+                })
+                .collect();
+            let mut hdr = header();
+            hdr.gas_limit = 60_000_000;
+            hdr.base_fee_per_gas = Some(1);
+            let block = Block {
+                header: hdr,
+                body: ethrex_common::types::BlockBody {
+                    transactions: txs,
+                    ommers: Vec::new(),
+                    withdrawals: None,
+                },
+            };
+
+            let store = Arc::new(WarmMidStore {
+                warming_active: AtomicBool::new(true),
+                recipient_reads: (0..N_TXS).map(|_| AtomicUsize::new(0)).collect(),
+            });
+            let results = WarmedTxs::new(block.body.transactions.len());
+            let cancelled = AtomicBool::new(false);
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(6)
+                .build()
+                .unwrap();
+
+            let mut all_ready = false;
+            std::thread::scope(|scope| {
+                let warmer = scope.spawn(|| {
+                    pool.install(|| {
+                        LEVM::warm_block(
+                            &block,
+                            store.clone(),
+                            VMType::L1,
+                            &NativeCrypto,
+                            &cancelled,
+                            None,
+                            Some(&results),
+                            true,
+                            None,
+                            None,
+                        )
+                    })
+                });
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                while std::time::Instant::now() < deadline {
+                    if (0..N_TXS).all(|i| {
+                        results.slots[i]
+                            .slot
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .tx
+                            .is_some()
+                    }) {
+                        all_ready = true;
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                results.finish();
+                warmer.join().unwrap().unwrap();
+            });
+            store.warming_active.store(false, Ordering::Release);
+            assert!(
+                all_ready,
+                "timed out waiting for all 200 head/mid/tail transactions to warm"
+            );
+
+            // Every `head` and `mid` unit (`0..mid_end`) must be executed exclusively once across
+            // dedicated `head_workers`/`mid_workers` and cooperative Wave-1 `drain_prior` lanes.
+            let mid_end = two_stage_warm_mid_end(
+                N_TXS,
+                32,
+                ethrex_common::utils::effective_fast_cpus(),
+                false,
+            );
+            for (pos, slot) in store.recipient_reads.iter().enumerate().take(mid_end) {
+                let count = slot.load(Ordering::Relaxed);
+                assert_eq!(
+                    count, 1,
+                    "head/mid tx at pos {pos} must be executed exactly once (got {count})"
+                );
+            }
+            for (pos, slot) in store
+                .recipient_reads
+                .iter()
+                .enumerate()
+                .take(N_TXS)
+                .skip(mid_end)
+            {
+                let count = slot.load(Ordering::Relaxed);
+                assert!(
+                    count <= 1,
+                    "tail tx at pos {pos} must not be executed more than once (got {count})"
+                );
+            }
+
+            let mut db_canon = GeneralizedDatabase::new(store.clone());
+            let mut db_replay = GeneralizedDatabase::new(store);
+            let evm_cfg = EVMConfig::new_from_chain_config(&chain_config(), &block.header);
+            let blob_fee =
+                get_base_fee_per_blob_gas(block.header.excess_blob_gas, &evm_cfg).unwrap();
+            let mut reused = 0usize;
+            for (i, tx) in block.body.transactions.iter().enumerate() {
+                let s_addr = tx.sender(&NativeCrypto).unwrap();
+                let canon_rep = LEVM::execute_tx_in_block(
+                    tx,
+                    s_addr,
+                    &block.header,
+                    &mut db_canon,
+                    VMType::L1,
+                    blob_fee,
+                    &mut VmScratch::new(),
+                    false,
+                    false,
+                    &NativeCrypto,
+                    evm_cfg,
+                    1,
+                    None,
+                )
+                .unwrap();
+                if let Some(w) = results.take(i)
+                    && w.holds(&db_replay, tx, &block.header, blob_fee, true)
+                        .unwrap()
+                {
+                    let (rep, _) = w
+                        .apply(&mut db_replay, block.header.coinbase, true, None)
+                        .unwrap();
+                    assert_eq!(rep.gas_used, canon_rep.gas_used);
+                    assert_eq!(rep.result, canon_rep.result);
+                    reused += 1;
+                } else {
+                    let rep = LEVM::execute_tx_in_block(
+                        tx,
+                        s_addr,
+                        &block.header,
+                        &mut db_replay,
+                        VMType::L1,
+                        blob_fee,
+                        &mut VmScratch::new(),
+                        false,
+                        false,
+                        &NativeCrypto,
+                        evm_cfg,
+                        1,
+                        None,
+                    )
+                    .unwrap();
+                    assert_eq!(rep.gas_used, canon_rep.gas_used);
+                }
+            }
+            assert_eq!(
+                reused,
+                block.body.transactions.len(),
+                "expected all 200 txs across head/mid/tail stages to capture and replay cleanly"
+            );
+            let mut u_replay = db_replay.get_state_transitions().unwrap();
+            let mut u_canon = db_canon.get_state_transitions().unwrap();
+            u_replay.sort_by_key(|u| u.address);
+            u_canon.sort_by_key(|u| u.address);
+            assert_eq!(u_replay, u_canon);
+        });
+    }
+
+    #[test]
     fn in_flight_finish_if_not_aborted_preserves_overlay_rewarm_marker() {
         let make_dummy_tx = || WarmedTx {
             sender: Address::zero(),
@@ -37512,6 +38924,7 @@ mod read_ahead_retry_tests {
             cold_checked_addresses: Vec::new(),
             prewarm_env: None,
             base_is_parent_store: true,
+            unforwarded_from_parent_store: true,
             #[cfg(feature = "rayon")]
             used_spec_forward: false,
             #[cfg(feature = "rayon")]
@@ -38186,7 +39599,7 @@ mod read_ahead_retry_tests {
             .unwrap()
             .storage
             .insert(slot_key, U256::from(9));
-        let prewarm_env = PrewarmHeaderEnv::from_header(&header(), U256::one(), Fork::Prague);
+        let prewarm_env = PrewarmHeaderEnv::from_header(&header(), Some(U256::one()), Fork::Prague);
         let w = WarmedTx::capture(
             &mut db2,
             ExecutionReport {
@@ -38361,12 +39774,15 @@ mod read_ahead_retry_tests {
         assert!(wave2_writes_sink_enabled(true, 7));
         assert!(wave2_writes_sink_enabled(true, 16));
         assert!(wave2_writes_sink_enabled(true, 24));
-        // Two-stage warm head window activates only on `> 192`-tx blocks, caps `mid_end` in
-        // `96..=144`, and stays disabled on constrained (`<= 7`-CPU) hosts when adaptive IRA
-        // cold-feeder admission is active.
+        // Two-stage warm head window activates on `> 96`-tx blocks on `>= 8`-CPU hosts (capping
+        // `mid_end` in `64..=144`), stays on `> 192`-tx (`96..=144`) on `< 8`-CPU hosts, and stays
+        // disabled on constrained (`<= 7`-CPU) hosts when adaptive IRA cold-feeder admission is
+        // active.
         assert_eq!(two_stage_warm_mid_end(32, 32, 6, false), 32);
         assert_eq!(two_stage_warm_mid_end(192, 32, 6, false), 32);
-        assert_eq!(two_stage_warm_mid_end(192, 32, 16, false), 32);
+        assert_eq!(two_stage_warm_mid_end(96, 32, 16, false), 32);
+        assert_eq!(two_stage_warm_mid_end(97, 32, 16, false), 64);
+        assert_eq!(two_stage_warm_mid_end(149, 32, 16, false), 74);
         assert_eq!(two_stage_warm_mid_end(193, 32, 6, false), 96);
         assert_eq!(two_stage_warm_mid_end(250, 32, 6, false), 125);
         assert_eq!(two_stage_warm_mid_end(500, 32, 6, false), 144);
@@ -39418,7 +40834,7 @@ mod cross_sender_speculative_forwarding_tests {
             header,
             &mut db,
             VMType::L1,
-            U256::zero(),
+            Some(U256::zero()),
             &mut VmScratch::new(),
             false,
             false,
@@ -39519,13 +40935,13 @@ mod cross_sender_speculative_forwarding_tests {
         let p_taken = warmed.take_now(0).unwrap();
         assert!(
             p_taken
-                .holds(&canon_db, &tx_p, &header, U256::zero(), true)
+                .holds(&canon_db, &tx_p, &header, Some(U256::zero()), true)
                 .unwrap()
         );
         let _ = p_taken.apply(&mut canon_db, coinbase, true, None).unwrap();
         assert!(
             cap_c
-                .holds(&canon_db, &tx_c, &header, U256::zero(), true)
+                .holds(&canon_db, &tx_c, &header, Some(U256::zero()), true)
                 .unwrap(),
             "forwarded capture must pass full canonical holds() once producer commits matching value"
         );
@@ -39614,7 +41030,7 @@ mod cross_sender_speculative_forwarding_tests {
         let canon_db = GeneralizedDatabase::new(parent_store.clone());
         assert!(
             !cap_c
-                .holds(&canon_db, &tx_c, &header, U256::zero(), true)
+                .holds(&canon_db, &tx_c, &header, Some(U256::zero()), true)
                 .unwrap(),
             "forwarded capture MUST fail holds() when producer reverted and left parent_store unchanged"
         );
@@ -39832,7 +41248,7 @@ mod cross_sender_speculative_forwarding_tests {
         }
         assert!(
             !cap_c
-                .holds(&canon_db, &tx_c, &header, U256::zero(), true)
+                .holds(&canon_db, &tx_c, &header, Some(U256::zero()), true)
                 .unwrap(),
             "destroyed account between producer and consumer MUST fail holds()"
         );
@@ -40142,8 +41558,8 @@ mod cross_sender_speculative_forwarding_tests {
             let tx = ethrex_common::types::EIP1559Transaction {
                 chain_id: 1,
                 nonce,
-                max_priority_fee_per_gas: 1,
-                max_fee_per_gas: 10,
+                max_priority_fee_per_gas: U256::from(1u64),
+                max_fee_per_gas: U256::from(10u64),
                 gas_limit: 100_000,
                 to: TxKind::Call(contract),
                 ..Default::default()
@@ -40249,7 +41665,7 @@ mod cross_sender_speculative_forwarding_tests {
                 &header,
                 &mut db_canon,
                 VMType::L1,
-                U256::zero(),
+                Some(U256::zero()),
                 &mut VmScratch::new(),
                 false,
                 false,
@@ -40267,7 +41683,7 @@ mod cross_sender_speculative_forwarding_tests {
                         "production warm_waves capture with used_spec_forward MUST set base_is_parent_store = false"
                     );
                 }
-                if w.holds(&db_replay, &tx, &header, U256::zero(), true)
+                if w.holds(&db_replay, &tx, &header, Some(U256::zero()), true)
                     .unwrap()
                 {
                     if was_fwd {
@@ -40284,7 +41700,7 @@ mod cross_sender_speculative_forwarding_tests {
                         &header,
                         &mut db_replay,
                         VMType::L1,
-                        U256::zero(),
+                        Some(U256::zero()),
                         &mut VmScratch::new(),
                         false,
                         false,
@@ -40303,7 +41719,7 @@ mod cross_sender_speculative_forwarding_tests {
                     &header,
                     &mut db_replay,
                     VMType::L1,
-                    U256::zero(),
+                    Some(U256::zero()),
                     &mut VmScratch::new(),
                     false,
                     false,
@@ -41175,7 +42591,7 @@ mod cross_sender_speculative_forwarding_tests {
                     berlin_block: Some(0),
                     london_block: Some(0),
                     merge_netsplit_block: Some(0),
-                    terminal_total_difficulty: Some(0),
+                    terminal_total_difficulty: Some(U256::zero()),
                     shanghai_time: Some(0),
                     ..Default::default()
                 })

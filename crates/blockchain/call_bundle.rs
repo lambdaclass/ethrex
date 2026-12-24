@@ -15,6 +15,7 @@ use ethrex_common::{
     },
 };
 use ethrex_crypto::{Crypto, NativeCrypto};
+use ethrex_storage::StateView;
 use ethrex_vm::{
     Evm, SimTxConfig, SimulationTxError, TxResult, TxValidationError, VMError,
     backends::errors::ExceptionalHalt,
@@ -77,24 +78,25 @@ pub fn call_bundle_header(parent: &BlockHeader, env: &CallBundleBlockEnv) -> Blo
 /// [`call_bundle_header`] for a block built on the state block: `excess_blob_gas` is the
 /// one such a block carries, derived from the state block's blob usage under the fork and
 /// blob schedule active at the bundle block's timestamp, so `BLOBBASEFEE` and blob fees are
-/// the next block's rather than the state block's.
+/// the next block's rather than the state block's. `None` if the state block has no valid
+/// child: see [`calc_excess_blob_gas`].
 pub fn call_bundle_next_header(
     parent: &BlockHeader,
     env: &CallBundleBlockEnv,
     chain_config: &ChainConfig,
-) -> BlockHeader {
+) -> Option<BlockHeader> {
     let mut header = call_bundle_header(parent, env);
     if parent.excess_blob_gas.is_some() {
-        header.excess_blob_gas = Some(
-            chain_config
-                .get_fork_blob_schedule(header.timestamp)
-                .map(|schedule| {
-                    calc_excess_blob_gas(parent, schedule, chain_config.fork(header.timestamp))
-                })
-                .unwrap_or_default(),
-        );
+        header.excess_blob_gas = match chain_config.get_fork_blob_schedule(header.timestamp) {
+            Some(schedule) => Some(calc_excess_blob_gas(
+                parent,
+                schedule,
+                chain_config.fork(header.timestamp),
+            )?),
+            None => Some(0),
+        };
     }
-    header
+    Some(header)
 }
 
 #[derive(Clone, Debug)]
@@ -165,7 +167,7 @@ pub struct CallBundleReplay {
 }
 
 /// What [`Blockchain::call_bundle_with_options`] does besides running the bundle.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct CallBundleOptions {
     /// State Override Set, applied on top of the state the bundle starts from, after the
     /// replayed transactions if there are any.
@@ -176,6 +178,23 @@ pub struct CallBundleOptions {
     /// between its transactions and inside their execution, at the interpreter's
     /// cancellation points.
     pub cancelled: Option<Arc<AtomicBool>>,
+    /// The state block's state, already pinned; a view of any other state is refused.
+    /// Without one it is pinned when the bundle starts.
+    pub state_view: Option<Arc<StateView>>,
+}
+
+impl std::fmt::Debug for CallBundleOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CallBundleOptions")
+            .field("state_overrides", &self.state_overrides)
+            .field("replay", &self.replay)
+            .field("cancelled", &self.cancelled)
+            .field(
+                "state_view",
+                &self.state_view.as_ref().map(|view| view.state_root()),
+            )
+            .finish()
+    }
 }
 
 /// The reason a failed transaction failed, worded as the callTracer reports it: the common
@@ -239,8 +258,21 @@ impl Blockchain {
         if is_cancelled() {
             return Err(CallBundleError::Cancelled);
         }
-        let store_db = StoreVmDatabase::new_with_state_view(self.storage.clone(), parent.clone())
-            .map_err(internal)?;
+        let store_db = match options.state_view {
+            Some(view) => {
+                if view.state_root() != parent.state_root {
+                    return Err(internal(format!(
+                        "state view of root {:#x} does not belong to block {} with state root {:#x}",
+                        view.state_root(),
+                        parent.number,
+                        parent.state_root
+                    )));
+                }
+                StoreVmDatabase::from_state_view(self.storage.clone(), parent.clone(), view)
+            }
+            None => StoreVmDatabase::new_with_state_view(self.storage.clone(), parent.clone())
+                .map_err(internal)?,
+        };
         let overrides = options.state_overrides.unwrap_or_default();
         // The bundle block sits right after the state block whatever `number` says, so
         // BLOCKHASH resolves up to and including the state block and is zero past it,
@@ -549,12 +581,12 @@ mod tests {
             blob_gas_used: Some(4 * 131_072),
             ..parent()
         };
-        let header = call_bundle_next_header(&parent, &next_env(), &chain_config);
+        let header = call_bundle_next_header(&parent, &next_env(), &chain_config).unwrap();
         let schedule = chain_config
             .get_fork_blob_schedule(header.timestamp)
             .unwrap();
         let expected = calc_excess_blob_gas(&parent, schedule, chain_config.fork(header.timestamp));
-        assert_eq!(header.excess_blob_gas, Some(expected));
+        assert_eq!(header.excess_blob_gas, expected);
         assert_ne!(header.excess_blob_gas, parent.excess_blob_gas);
         let pre_cancun = BlockHeader {
             excess_blob_gas: None,
@@ -562,7 +594,9 @@ mod tests {
             ..parent
         };
         assert_eq!(
-            call_bundle_next_header(&pre_cancun, &next_env(), &chain_config).excess_blob_gas,
+            call_bundle_next_header(&pre_cancun, &next_env(), &chain_config)
+                .unwrap()
+                .excess_blob_gas,
             None
         );
     }
@@ -662,8 +696,8 @@ mod tests {
     fn looping_tx(chain_id: u64) -> Transaction {
         Transaction::EIP1559Transaction(ethrex_common::types::EIP1559Transaction {
             chain_id,
-            max_fee_per_gas: 10_000_000_000,
-            max_priority_fee_per_gas: 1,
+            max_fee_per_gas: U256::from(10_000_000_000u64),
+            max_priority_fee_per_gas: U256::from(1u64),
             gas_limit: 1_000_000,
             to: TxKind::Call(LOOPER),
             ..Default::default()
@@ -679,6 +713,137 @@ mod tests {
                 ..Default::default()
             },
         )
+    }
+
+    /// A state pinned before a durable checkpoint seals its block SHALL still run the bundle
+    /// once EthrexDB no longer holds that block.
+    #[cfg(feature = "ethrexdb")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_pinned_state_outlives_the_checkpoint_that_seals_its_block() {
+        use ethrex_common::types::{AccountInfo, AccountUpdate, Genesis, GenesisAccount};
+        use ethrex_storage::{EngineType, Store};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut genesis = Genesis::try_from(std::path::Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/genesis/l1.json"
+        )))
+        .unwrap();
+        genesis.alloc.insert(
+            SENDER,
+            GenesisAccount {
+                code: Bytes::new(),
+                storage: Default::default(),
+                balance: U256::from(10u128.pow(21)),
+                nonce: 0,
+            },
+        );
+        let mut store = Store::new(dir.path(), EngineType::EthrexDbHybrid).unwrap();
+        store.add_initial_state(genesis).await.unwrap();
+        let blockchain = Blockchain::default_with_store(store.clone());
+        let chain_id = store.get_chain_config().chain_id;
+
+        let mut headers = vec![store.get_block_header(0).unwrap().unwrap()];
+        for number in 1..=2u64 {
+            let parent = headers.last().unwrap().clone();
+            let mut update = AccountUpdate::new(Address::repeat_byte(0xe7));
+            update.info = Some(AccountInfo {
+                balance: U256::from(number),
+                ..Default::default()
+            });
+            let updates = [update];
+            let state_root = store
+                .preview_flat_v2_state_root(
+                    parent.number,
+                    parent.hash(),
+                    parent.state_root,
+                    &updates,
+                )
+                .unwrap()
+                .unwrap();
+            let header = BlockHeader {
+                hash: Default::default(),
+                parent_hash: parent.hash(),
+                number,
+                state_root,
+                timestamp: parent.timestamp + 12,
+                ..parent.clone()
+            };
+            store.add_block_headers(vec![header.clone()]).await.unwrap();
+            {
+                let _v2_guard = store.lock_v2_branch_mutation().unwrap();
+                store
+                    .commit_flat_v2_block(
+                        parent.number,
+                        parent.hash(),
+                        parent.state_root,
+                        number,
+                        header.hash(),
+                        None,
+                        &updates,
+                    )
+                    .unwrap();
+            }
+            store.advance_flushed_upto(number).unwrap();
+            store
+                .forkchoice_update(
+                    vec![(number, header.hash())],
+                    number,
+                    header.hash(),
+                    None,
+                    None,
+                )
+                .await
+                .unwrap();
+            headers.push(header);
+        }
+        let state_block = headers[1].clone();
+        let transfer = Transaction::EIP1559Transaction(ethrex_common::types::EIP1559Transaction {
+            chain_id,
+            max_fee_per_gas: U256::from(10_000_000_000u64),
+            max_priority_fee_per_gas: U256::from(1u64),
+            gas_limit: 21_000,
+            to: TxKind::Call(Address::repeat_byte(0x77)),
+            value: U256::one(),
+            ..Default::default()
+        });
+
+        let pinned = Arc::new(store.state_view(state_block.state_root).unwrap().unwrap());
+        let other_block = Arc::new(store.state_view(headers[2].state_root).unwrap().unwrap());
+        store
+            .checkpoint_inline_merkle_v2_through(headers[2].hash())
+            .unwrap();
+        assert_eq!(store.inline_merkle_v2_durable_head_block().unwrap().0, 2);
+        assert!(!store.has_block_state(&state_block).unwrap());
+
+        // A view of another block's state is refused rather than run on.
+        let result = blockchain.call_bundle_with_options(
+            &state_block,
+            &bundle_header(&state_block),
+            &[(transfer.clone(), SENDER)],
+            CallBundleOptions {
+                state_view: Some(other_block),
+                ..Default::default()
+            },
+        );
+        assert!(
+            matches!(&result, Err(CallBundleError::Internal(msg)) if msg.contains("does not belong")),
+            "{result:?}"
+        );
+
+        let result = blockchain
+            .call_bundle_with_options(
+                &state_block,
+                &bundle_header(&state_block),
+                &[(transfer, SENDER)],
+                CallBundleOptions {
+                    state_view: Some(pinned),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(result.results[0].success);
+        assert_eq!(result.results[0].gas_used, 21_000);
     }
 
     /// A flag raised before the bundle starts SHALL stop it before anything runs.

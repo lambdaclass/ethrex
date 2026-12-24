@@ -19,7 +19,13 @@
 //!   only used during snap-sync.
 
 use crate::error::StoreError;
-use std::{fmt::Debug, path::Path, sync::Arc};
+use std::{
+    fmt::Debug,
+    path::Path,
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    thread::ThreadId,
+    time::Duration,
+};
 
 pub mod tables;
 
@@ -73,6 +79,171 @@ pub type V2CommitOutput = (
     usize,
 );
 
+/// What one block applied to an [`InlineMerkleV2PreviewBranch`] gives: the new tip's state root,
+/// and the storage root there of the account of each of the block's updates, in their order.
+pub type V2PreviewBlockRoots = (
+    ethrex_common::H256,
+    Vec<(ethrex_common::Address, ethrex_common::H256)>,
+);
+
+/// A block of a chain applied at once to an [`InlineMerkleV2PreviewBranch`].
+#[derive(Debug, Default)]
+pub struct PreviewChainBlock {
+    /// The block's changes, at most one update per address, except for the write below.
+    pub updates: Vec<ethrex_common::types::AccountUpdate>,
+    /// The account and slot the block stores its parent's hash in before anything else
+    /// (EIP-2935), if it does. That hash comes from the state root of the block before, so it
+    /// is not known when the chain is handed over.
+    pub parent_hash_slot: Option<(ethrex_common::Address, ethrex_common::H256)>,
+}
+
+impl PreviewChainBlock {
+    /// All of the block's changes, its parent's hash being `parent_hash`: a write the block
+    /// made later to the same slot, or clearing the account's storage, prevails.
+    pub fn into_updates(
+        self,
+        parent_hash: ethrex_common::H256,
+    ) -> Vec<ethrex_common::types::AccountUpdate> {
+        let mut updates = self.updates;
+        let Some((address, slot)) = self.parent_hash_slot else {
+            return updates;
+        };
+        let value = ethrex_common::U256::from_big_endian(parent_hash.as_bytes());
+        match updates.iter_mut().find(|update| update.address == address) {
+            Some(update) if update.removed || update.removed_storage => {}
+            Some(update) => {
+                update.added_storage.entry(slot).or_insert(value);
+            }
+            None => {
+                let mut update = ethrex_common::types::AccountUpdate::new(address);
+                update.added_storage.insert(slot, value);
+                updates.push(update);
+            }
+        }
+        updates
+    }
+}
+
+/// The Format v2 branch-mutation lock (see [`StorageBackend::lock_v2_branch_mutation`]), which
+/// records the thread holding it. An operation that must run under the lock can then take it
+/// when its caller does not hold it, and go ahead when the caller does, instead of deadlocking.
+#[derive(Debug, Default)]
+pub struct V2BranchLock {
+    lock: Mutex<()>,
+    holder: Mutex<Option<ThreadId>>,
+}
+
+impl V2BranchLock {
+    pub fn lock(&self) -> Result<V2BranchGuard<'_>, StoreError> {
+        let guard = self.lock.lock().map_err(|_| StoreError::LockError)?;
+        *self.lock_holder() = Some(std::thread::current().id());
+        Ok(V2BranchGuard {
+            lock: self,
+            _guard: guard,
+        })
+    }
+
+    /// Takes the lock unless the current thread already holds it, in which case there is
+    /// nothing to release and `None` is returned.
+    pub fn lock_unless_held(&self) -> Result<Option<V2BranchGuard<'_>>, StoreError> {
+        if self.is_held_by_current_thread() {
+            return Ok(None);
+        }
+        self.lock().map(Some)
+    }
+
+    /// Whether the current thread holds the lock.
+    pub fn is_held_by_current_thread(&self) -> bool {
+        *self.lock_holder() == Some(std::thread::current().id())
+    }
+
+    /// Leaf lock: held only to read or write the holder.
+    fn lock_holder(&self) -> MutexGuard<'_, Option<ThreadId>> {
+        self.holder.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// [`V2BranchLock`] held by the current thread, released on drop. Never sent to another thread,
+/// so the holder it records stays right.
+#[must_use = "the branch lock is released as soon as the guard drops"]
+#[derive(Debug)]
+pub struct V2BranchGuard<'a> {
+    lock: &'a V2BranchLock,
+    _guard: MutexGuard<'a, ()>,
+}
+
+impl Drop for V2BranchGuard<'_> {
+    fn drop(&mut self) {
+        // Runs before `_guard` releases the lock, so no other thread sees itself recorded.
+        *self.lock.lock_holder() = None;
+    }
+}
+
+/// Reads the blocks that children are being committed on, as `(number, hash)`. See
+/// [`CanonicalCheckpointRequest::extended_blocks`].
+pub type ExtendedBlocksVisitor<'v> = dyn FnMut(&[(u64, ethrex_common::H256)]) + 'v;
+
+/// Calls its argument with the blocks that children are being committed on, their list locked
+/// meanwhile, as [`CanonicalCheckpointRequest::extended_blocks`] does. See
+/// [`StorageBackend::set_inline_merkle_v2_extended_blocks`].
+pub type ExtendedBlocksSource = Arc<dyn Fn(&mut ExtendedBlocksVisitor<'_>) + Send + Sync>;
+
+/// How [`StorageBackend::checkpoint_inline_merkle_v2_canonical`] picks its target.
+pub struct CanonicalCheckpointRequest<'a> {
+    /// Canonical blocks to leave unsealed below the newest one whose data is on disk.
+    pub retain: u64,
+    /// Seal at least the older half of the unsealed canonical blocks even if that leaves
+    /// fewer than `retain`, to free overlay depth and memory.
+    pub relieve_capacity: bool,
+    /// Calls its argument with the blocks that children are being committed on, their list
+    /// locked meanwhile, so the argument must take no lock. Called once canonical updates are
+    /// locked out, to pick the target, and again to reserve it, so that a block registered in
+    /// between is not missed. Nothing above the newest canonical ancestor of any of them is
+    /// sealed, so that each child can still be committed however the canonical chain moved.
+    pub extended_blocks: &'a dyn Fn(&mut ExtendedBlocksVisitor<'_>),
+    /// The block among [`Self::extended_blocks`] that the caller commits a child on, if any.
+    /// When nothing may be sealed only because of the other blocks, the checkpoint reports
+    /// [`CanonicalCheckpointOutcome::DeferredByContention`].
+    pub caller_block: Option<(u64, ethrex_common::H256)>,
+    /// Asked each time a target is picked, with canonical updates locked out, right before the
+    /// target is reserved, and once no target is left to pick. `Ok(false)` gives the
+    /// checkpoint up.
+    pub admit: &'a dyn Fn() -> Result<bool, StoreError>,
+    /// Give the checkpoint up while a snap-sync pivot installation has left its recovery files
+    /// on disk, rather than reconcile them first, which syncs the history WAL and the directory
+    /// with canonical updates locked out.
+    pub defer_pivot_recovery: bool,
+}
+
+/// Result of [`StorageBackend::checkpoint_inline_merkle_v2_canonical`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CanonicalCheckpointOutcome {
+    Advanced(CanonicalCheckpointAdvance),
+    /// No canonical block above the durable head may be sealed.
+    NothingEligible,
+    /// [`CanonicalCheckpointRequest::admit`] refused.
+    NotAdmitted,
+    /// Nothing was sealed because of blocks that other callers are committing children on:
+    /// either they alone leave nothing to seal that
+    /// [`CanonicalCheckpointRequest::caller_block`] would allow, or they kept being registered
+    /// while the target was picked. Trying again once they are committed may seal.
+    DeferredByContention,
+}
+
+/// A durable checkpoint that completed, with the time spent in each of its stages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CanonicalCheckpointAdvance {
+    pub block_number: u64,
+    pub block_hash: ethrex_common::H256,
+    /// Durable head before the checkpoint.
+    pub previous_durable: u64,
+    /// Newest canonical block whose data was on disk when the target was picked.
+    pub canonical_head: u64,
+    pub code_slab_flush: Duration,
+    pub wal_sync: Duration,
+    pub seal: Duration,
+}
+
 /// Streaming iterator yielding sorted `(account_hash, AccountState)` entries for bulk ingestion.
 pub type BulkAccountIter<'a> = Box<
     dyn Iterator<
@@ -112,6 +283,48 @@ pub trait ShardedFlatStateSlotOpener<'a> {
 pub trait StagedInlineMerkleV2Pivot: Send {
     fn computed_root(&self) -> ethrex_common::H256;
     fn into_any(self: Box<Self>) -> Box<dyn std::any::Any + Send>;
+}
+
+/// Incremental, thread-safe (`Send + Sync`) Format v6 sharded bulk-load staging session.
+///
+/// Allows Snap Sync to stream completed byte-shards into the off-line staging `PageStore` and
+/// verify each shard immediately from hot OS page cache concurrently with Bulk Storage, rebuild
+/// only shards mutated by Healing, and finalize via
+/// [`StorageBackend::finish_inline_merkle_v2_sharded_bulk_session`] without re-reading the full
+/// database. Dropping without finalizing automatically deletes the temporary staging file.
+///
+/// **Verification & durability boundary:** Each shard's flat and Merkle pages are cryptographically
+/// verified from disk immediately after construction via [`Self::build_and_verify_shard`].
+/// Finalization stitches the 256 verified shard summaries, verifies the top-level fanout pages and
+/// exact expected state root fail-closed, and calls `sync_all()` before runtime open and atomic
+/// swap. Post-verification silent bitrot in previously verified leaf pages prior to activation is
+/// outside the bulk-load verification boundary and is caught on runtime page CRC32C reads.
+pub trait ShardedBulkLoadSession: Send + Sync {
+    /// Maximum recommended parallel burst worker count for finalizing remaining shards (`8` on
+    /// `<= 40 GiB` hosts, up to `32` on `> 40 GiB` hosts).
+    fn max_workers(&self) -> usize;
+
+    /// Number of shards currently built and verified on disk.
+    fn completed_shards(&self) -> usize;
+
+    /// Returns `true` if `shard_idx` currently has a completed on-disk-verified build.
+    fn is_shard_completed(&self, shard_idx: usize) -> bool;
+
+    /// Current physical byte size of the temporary staging file backing this session, or `None` if
+    /// metadata could not be queried (callers treat `None` conservatively as bloat-exceeded).
+    fn staging_file_bytes(&self) -> Option<u64>;
+
+    /// Build `shard_idx` directly into the staged `PageStore` and immediately verify all written
+    /// flat and Merkle pages from disk while hot in the OS page cache. Thread-safe across distinct
+    /// `shard_idx`; calling again for an already-completed shard atomically replaces it upon
+    /// verified success.
+    fn build_and_verify_shard(
+        &self,
+        shard_idx: usize,
+        source: &dyn ShardedFlatStateSource,
+    ) -> Result<(), StoreError>;
+
+    fn into_any(self: Box<Self>) -> Box<dyn std::any::Any + Send + Sync>;
 }
 
 /// Sharded bounded-memory flat-state provider for parallel Format v6 inline-Merkle bulk ingestion.
@@ -196,6 +409,94 @@ pub trait InlineMerkleV2Session: Send {
     fn finish(self: Box<Self>) -> Result<V2CommitOutput, StoreError>;
 }
 
+/// A private chain of candidate blocks on top of one held Format v2/v6 inline-Merkle block,
+/// computing each block's exact Yellow Paper `state_root` without writing pages, appending to
+/// the ring or moving the canonical head. Each [`Self::apply_block`] takes only that block's
+/// changes on top of the previous one, so a chain of `B` blocks costs `B` deltas rather than the
+/// `B²` of re-applying every block's cumulative changes to the parent.
+pub trait InlineMerkleV2PreviewBranch: Send {
+    /// The state root of the branch tip: the parent's root until a block changes state.
+    fn state_root(&self) -> ethrex_common::H256;
+
+    /// Applies one block's `updates`, at most one per address, on top of the branch tip and
+    /// returns the new tip's state root. Empty `updates` change nothing and return the current
+    /// root. On error the tip stays where it was, but the branch may refuse everything from then
+    /// on; an exhausted overlay budget is [`StoreError::PreviewOverlayBudgetExceeded`], raised
+    /// before any Merkle work when the block's rows alone cannot fit.
+    fn apply_block(
+        &mut self,
+        updates: &[ethrex_common::types::AccountUpdate],
+    ) -> Result<ethrex_common::H256, StoreError>;
+
+    /// The storage root of `address` at the branch tip, or `None` when no such account exists
+    /// there.
+    fn account_storage_root(
+        &self,
+        address: ethrex_common::Address,
+    ) -> Result<Option<ethrex_common::H256>, StoreError>;
+
+    /// [`Self::apply_block`], also returning the storage root each account of `updates` has at
+    /// the new tip, the empty-trie root for one that does not exist there. This default reads
+    /// the roots back once the block is applied, so an error reading one leaves the tip at the
+    /// new block.
+    fn apply_block_with_storage_roots(
+        &mut self,
+        updates: &[ethrex_common::types::AccountUpdate],
+    ) -> Result<V2PreviewBlockRoots, StoreError> {
+        let state_root = self.apply_block(updates)?;
+        let storage_roots = updates
+            .iter()
+            .map(|update| {
+                let storage_root = self
+                    .account_storage_root(update.address)?
+                    .unwrap_or(*ethrex_common::constants::EMPTY_TRIE_HASH);
+                Ok((update.address, storage_root))
+            })
+            .collect::<Result<_, StoreError>>()?;
+        Ok((state_root, storage_roots))
+    }
+
+    /// Applies `blocks` in order, as [`Self::apply_block_with_storage_roots`] applies each, and
+    /// returns what each gives. `parent_hash` is the hash of the block before the first;
+    /// `block_hash` is called once per block, in order, with its index in `blocks` and its state
+    /// root, and gives the block's hash, which the next block stores (see
+    /// [`PreviewChainBlock::parent_hash_slot`]), or an error to stop there. On error the tip is
+    /// at some block of the chain, or before it.
+    ///
+    /// This default computes one root after the other. All that ties a block to the root before
+    /// it is one slot, so an implementation can work on the rest of every block at once.
+    fn apply_block_chain(
+        &mut self,
+        parent_hash: ethrex_common::H256,
+        blocks: Vec<PreviewChainBlock>,
+        block_hash: &mut dyn FnMut(
+            usize,
+            ethrex_common::H256,
+        ) -> Result<ethrex_common::H256, StoreError>,
+    ) -> Result<Vec<V2PreviewBlockRoots>, StoreError> {
+        let mut parent_hash = parent_hash;
+        let mut roots = Vec::with_capacity(blocks.len());
+        for (index, block) in blocks.into_iter().enumerate() {
+            let applied = self.apply_block_with_storage_roots(&block.into_updates(parent_hash))?;
+            parent_hash = block_hash(index, applied.0)?;
+            roots.push(applied);
+        }
+        Ok(roots)
+    }
+
+    /// The estimated bytes the branch holds for the blocks applied to it, charged against the
+    /// budget it was opened with. After a block failed part way they include what the branch
+    /// still holds of it.
+    fn estimated_overlay_bytes(&self) -> usize;
+
+    /// Fails with [`StoreError::PreviewOverlayBudgetExceeded`] when a block changing `accounts`
+    /// accounts and writing `slots` storage slots cannot fit what is left of the overlay
+    /// budget, for a caller to check before it builds such a block's updates. The counts do not
+    /// tell which of them the branch holds already, so all are taken as new: close to the
+    /// budget this can refuse a block that [`Self::apply_block`] would take.
+    fn ensure_rows_fit(&self, accounts: usize, slots: usize) -> Result<(), StoreError>;
+}
+
 /// Canonical Yellow Paper MPT account + storage proof synthesized on demand from a Format v2/v6
 /// inline-Merkle database snapshot.
 #[derive(Debug, Clone)]
@@ -203,6 +504,26 @@ pub struct InlineMerkleV2Proof {
     pub account: Option<ethrex_common::types::AccountState>,
     pub account_proof: Vec<Vec<u8>>,
     pub storage_proofs: Vec<(ethrex_common::H256, ethrex_common::U256, Vec<Vec<u8>>)>,
+}
+
+/// Proves accounts and their storage slots against one inline-Merkle state, which it pins when
+/// it opens: every proof is against [`Self::state_root`], however the database moves meanwhile.
+///
+/// The proofs of one reader share the part of the state trie above the account buckets, so a
+/// request proving many accounts, such as a block's witness, proves them all through one
+/// reader, from as many threads as it likes.
+pub trait InlineMerkleV2ProofReader: Send + Sync {
+    /// The state every proof is against.
+    fn state_root(&self) -> ethrex_common::H256;
+
+    /// The proof of the account whose hashed address is `account_hash` and of the slots whose
+    /// hashed keys are `slot_hashes`, one storage proof per slot, in order: the proof
+    /// [`StorageBackend::get_inline_merkle_v2_hashed_proof`] gives at [`Self::state_root`].
+    fn prove_hashed(
+        &self,
+        account_hash: ethrex_common::H256,
+        slot_hashes: &[ethrex_common::H256],
+    ) -> Result<InlineMerkleV2Proof, StoreError>;
 }
 
 /// This trait provides a minimal set of operations required from a database backend.
@@ -214,6 +535,18 @@ pub trait StorageBackend: Debug + Send + Sync {
 
     /// Opens a new read view.
     fn begin_read(&self) -> Result<Arc<dyn StorageReadView>, StoreError>;
+
+    /// Opens a read view of the chain history alone: the tables of
+    /// [`crate::backend::chain_history::CHAIN_HISTORY_TABLES`], such as headers, bodies,
+    /// receipts, canonical hashes, block numbers and transaction locations, and
+    /// `CHAIN_DATA`, the chain's metadata such as the earliest, safe and finalized block
+    /// numbers. A backend that keeps the state apart from the history opens it without
+    /// pinning a state snapshot, which these reads never need, and fails reads of any
+    /// other table through it, so state, code and reads mixing both go through
+    /// `begin_read`.
+    fn begin_history_read(&self) -> Result<Arc<dyn StorageReadView>, StoreError> {
+        self.begin_read()
+    }
 
     /// Returns `true` iff this backend is backed by an external read cache (e.g. RocksDB block
     /// cache / OS page cache) that benefits from speculative read-ahead prefetching. In-memory
@@ -333,7 +666,7 @@ pub trait StorageBackend: Debug + Send + Sync {
     /// Acquire the exclusive Format v2 branch-mutation lock when running on inline-Merkle v2
     /// storage (returns `Ok(None)` on legacy backends). Serializes branch reconciliation,
     /// execution/commit, rollback, canonical FCU publication, and checkpoint target selection.
-    fn lock_v2_branch_mutation(&self) -> Result<Option<std::sync::MutexGuard<'_, ()>>, StoreError> {
+    fn lock_v2_branch_mutation(&self) -> Result<Option<V2BranchGuard<'_>>, StoreError> {
         Ok(None)
     }
 
@@ -369,6 +702,15 @@ pub trait StorageBackend: Debug + Send + Sync {
         Ok(None)
     }
 
+    /// A reader proving accounts against the Format v2/v6 inline-Merkle state `state_root`,
+    /// which it pins. Returns `Ok(None)` if `state_root` is unavailable or on legacy backends.
+    fn open_inline_merkle_v2_proof_reader(
+        &self,
+        _state_root: ethrex_common::H256,
+    ) -> Result<Option<std::sync::Arc<dyn InlineMerkleV2ProofReader>>, StoreError> {
+        Ok(None)
+    }
+
     /// Monotonic database generation counter bumped on every bulk activation.
     fn inline_merkle_v2_generation(&self) -> u64 {
         0
@@ -376,7 +718,8 @@ pub trait StorageBackend: Debug + Send + Sync {
 
     /// Atomically roll back 1 block iff the current Format v2 head matches `(block_number,
     /// block_hash, state_root)` and is still unsealed (used to unwind an invalid block whose
-    /// computed state root failed header validation).
+    /// computed state root failed header validation). Runs under the branch lock, taking it
+    /// unless the calling thread already holds it.
     fn rollback_inline_merkle_v2_if_head(
         &self,
         _block_number: u64,
@@ -387,7 +730,8 @@ pub trait StorageBackend: Debug + Send + Sync {
     }
 
     /// Roll back the Format v2 active head to an ancestor `(block_number, block_hash, state_root)`
-    /// inside the unsealed reorg window under the backend writer fence.
+    /// inside the unsealed reorg window under the backend writer fence. Runs under the branch
+    /// lock, taking it unless the calling thread already holds it.
     fn rollback_inline_merkle_v2_to_block(
         &self,
         _block_number: u64,
@@ -399,12 +743,43 @@ pub trait StorageBackend: Debug + Send + Sync {
 
     /// Advance the Format v2 durable checkpoint boundary up to a validated, durable canonical
     /// `block_hash` (if present above the current durable head). Never checkpoints speculative
-    /// blocks past `block_hash`.
+    /// blocks past `block_hash`, and fails with
+    /// [`StoreError::CheckpointConflictsWithHeldBlock`] rather than seal past the newest
+    /// canonical ancestor of a block given by
+    /// [`Self::set_inline_merkle_v2_extended_blocks`].
     fn checkpoint_inline_merkle_v2_through(
         &self,
         _block_hash: ethrex_common::H256,
     ) -> Result<(), StoreError> {
         Ok(())
+    }
+
+    /// Gives the backend the blocks that children are being committed on. Every durable
+    /// checkpoint it takes from then on that names no blocks of its own, as
+    /// [`CanonicalCheckpointRequest::extended_blocks`] does, reads them when it reserves its
+    /// target and seals nothing past the newest canonical ancestor of any of them: a
+    /// checkpoint of the canonical tip seals up to that ancestor, and one that must seal past
+    /// it, through a given block or for a copy of the database, fails with
+    /// [`StoreError::CheckpointConflictsWithHeldBlock`]. A block given after a checkpoint
+    /// reserved its target may still be sealed past. Backends without durable checkpoints
+    /// ignore it.
+    fn set_inline_merkle_v2_extended_blocks(&self, _blocks: ExtendedBlocksSource) {}
+
+    /// Advance the Format v2 durable checkpoint to a block chosen from the canonical chain as it
+    /// is when the checkpoint is reserved, under the lock that canonical updates also take. A
+    /// reorg that lowered the head since the caller decided to checkpoint is therefore always
+    /// taken into account.
+    fn checkpoint_inline_merkle_v2_canonical(
+        &self,
+        _request: &CanonicalCheckpointRequest<'_>,
+    ) -> Result<CanonicalCheckpointOutcome, StoreError> {
+        Ok(CanonicalCheckpointOutcome::NothingEligible)
+    }
+
+    /// Whether a Format v2 commit was refused for exceeding the overlay memory budget and no
+    /// commit or checkpoint has succeeded since.
+    fn inline_merkle_v2_overlay_budget_exhausted(&self) -> bool {
+        false
     }
 
     /// Flush any attached bytecode slab (`CodeSlab`) durably to disk before publishing dependent state.
@@ -501,6 +876,31 @@ pub trait StorageBackend: Debug + Send + Sync {
         ))
     }
 
+    /// Open an incremental, thread-safe Format v6 sharded bulk-load session (`V6ShardedBulkSession`)
+    /// backed by a private temporary staging file.
+    fn open_inline_merkle_v2_sharded_bulk_session(
+        &self,
+        _shard_ranges: &[(u8, u8)],
+    ) -> Result<Box<dyn ShardedBulkLoadSession>, StoreError> {
+        Err(StoreError::Custom(
+            "open_inline_merkle_v2_sharded_bulk_session not supported by backend".to_string(),
+        ))
+    }
+
+    /// Finalize an incremental [`ShardedBulkLoadSession`] into an off-line verified
+    /// [`StagedInlineMerkleV2Pivot`] ready for [`Self::activate_staged_inline_merkle_v2_pivot`].
+    fn finish_inline_merkle_v2_sharded_bulk_session(
+        &self,
+        _session: Box<dyn ShardedBulkLoadSession>,
+        _block_number: u64,
+        _block_hash: ethrex_common::H256,
+        _expected_state_root: Option<ethrex_common::H256>,
+    ) -> Result<Box<dyn StagedInlineMerkleV2Pivot>, StoreError> {
+        Err(StoreError::Custom(
+            "finish_inline_merkle_v2_sharded_bulk_session not supported by backend".to_string(),
+        ))
+    }
+
     /// Atomically activate a previously staged inline-Merkle v2 pivot handle into the live
     /// database, recording the durable pivot-installation manifest and `.prev` backup when
     /// `keep_manifest` is `true`.
@@ -582,6 +982,27 @@ pub trait StorageBackend: Debug + Send + Sync {
         ))
     }
 
+    /// Opens an [`InlineMerkleV2PreviewBranch`] on `(parent_block_number, parent_block_hash,
+    /// parent_state_root)` that takes at most `max_depth` blocks with state changes and whose
+    /// private overlays may total at most `max_overlay_bytes` (further capped by the backend's
+    /// own overlay budget). The branch pins the parent's state for as long as it lives, so
+    /// later canonical commits, checkpoints and rollbacks do not change the roots it computes.
+    ///
+    /// Returns `Ok(None)` when the requested parent block/state is not currently held in the
+    /// backend's readable snapshot window.
+    fn begin_flat_v2_preview_branch(
+        &self,
+        _parent_block_number: u64,
+        _parent_block_hash: ethrex_common::H256,
+        _parent_state_root: ethrex_common::H256,
+        _max_depth: usize,
+        _max_overlay_bytes: usize,
+    ) -> Result<Option<Box<dyn InlineMerkleV2PreviewBranch>>, StoreError> {
+        Err(StoreError::Custom(
+            "begin_flat_v2_preview_branch not supported by backend".to_string(),
+        ))
+    }
+
     /// Begin a streaming Format v2 Unified Inline-Merkle block commit session overlapping page
     /// prefetching and speculative per-contract `storage_root` hashing with EVM execution.
     /// When `expected_generation` is `Some(gen)`, the backend verifies under its publication
@@ -597,6 +1018,23 @@ pub trait StorageBackend: Debug + Send + Sync {
     ) -> Result<Box<dyn InlineMerkleV2Session + '_>, StoreError> {
         Err(StoreError::Custom(
             "begin_inline_merkle_v2_session not supported by backend".to_string(),
+        ))
+    }
+
+    /// [`Self::begin_inline_merkle_v2_session`] for a child of the head only: fails at once when
+    /// the parent is not the head rather than roll back to it, and so never waits for the
+    /// branch-mutation lock.
+    fn begin_inline_merkle_v2_session_extending_head(
+        &self,
+        _parent_block_number: u64,
+        _parent_block_hash: ethrex_common::H256,
+        _parent_state_root: ethrex_common::H256,
+        _block_number: u64,
+        _block_hash: ethrex_common::H256,
+        _expected_generation: Option<u64>,
+    ) -> Result<Box<dyn InlineMerkleV2Session + '_>, StoreError> {
+        Err(StoreError::Custom(
+            "begin_inline_merkle_v2_session_extending_head not supported by backend".to_string(),
         ))
     }
 
@@ -638,6 +1076,12 @@ pub trait StorageBackend: Debug + Send + Sync {
     /// commit land partway through, such as checking that a state root is held
     /// and then reading that state. Backends whose `begin_read` already reads a
     /// snapshot keep this default.
+    ///
+    /// Note: content-addressed immutable bytecode and bytecode-length lookups
+    /// (`ACCOUNT_CODES` / `ACCOUNT_CODE_METADATA`) served from an append-only `CodeSlab`
+    /// are keyed strictly by `keccak256(bytecode)` and therefore resolve identically
+    /// regardless of snapshot epoch, while account/storage state and sidecar tables remain
+    /// strictly snapshot-isolated.
     fn begin_snapshot_read(&self) -> Result<Arc<dyn StorageReadView>, StoreError> {
         self.begin_read()
     }
@@ -672,6 +1116,34 @@ pub trait StorageBackend: Debug + Send + Sync {
     /// already durable or purely in-memory.
     fn flush(&self) -> Result<(), StoreError> {
         Ok(())
+    }
+
+    /// Fsyncs the write-ahead log (WAL) without materializing memtables to SSTs.
+    /// Fast (`~1 ms`) durability barrier used after canonical pivot commits and post-publication
+    /// metadata updates so power loss can never lose committed RocksDB writes even when SST
+    /// materialization runs asynchronously. Defaults to a no-op for in-memory backends.
+    fn sync_wal(&self) -> Result<(), StoreError> {
+        Ok(())
+    }
+
+    /// Returns a restricted, lock-retaining read-only handle to the underlying `ethrexdb` database
+    /// when opened read-only via `EthrexDbHybridBackend::open_read_only`, enabling private CoW
+    /// `ReadOnlyStateBranch` forks (`7.5 ns`) with real inline Merkle roots and `eth_getProof`
+    /// witnesses without exposing raw database persistence APIs.
+    #[cfg(feature = "ethrexdb")]
+    fn read_only_ethrexdb(&self) -> Option<crate::backend::read_only::ReadOnlyEthrexDb> {
+        None
+    }
+
+    /// Cooperative cancellable variant of [`Self::flush`] used by background post-snap
+    /// maintenance so graceful shutdown or `Store::drop` can interrupt multi-CF memtable flushes
+    /// between column families without delaying shutdown. Defaults to checking `cancel` before
+    /// delegating to [`Self::flush`].
+    fn flush_cancellable(&self, cancel: &std::sync::atomic::AtomicBool) -> Result<(), StoreError> {
+        if cancel.load(std::sync::atomic::Ordering::Acquire) {
+            return Ok(());
+        }
+        self.flush()
     }
 
     /// Durably flushes buffered metadata/WAL and canonical state on graceful
@@ -712,6 +1184,36 @@ pub trait StorageBackend: Debug + Send + Sync {
         Ok(Vec::new())
     }
 
+    /// Rehydrate the backend's page cache from persisted hot-page hints (EthrexDB only),
+    /// bounded by `max_bytes`, checking `cancel` and invoking `on_batch_yield()` before each
+    /// I/O wave (returning `false` to stop immediately when foreground traffic arrives).
+    /// Returns `Ok(Some((pages_admitted, pages_already_cached, stopped_early)))`, or `Ok(None)`
+    /// for backends that do not support hot-page cache rehydration.
+    fn warm_hot_pages_cancellable(
+        &self,
+        _max_bytes: usize,
+        _cancel: &std::sync::atomic::AtomicBool,
+        _on_batch_yield: &mut dyn FnMut() -> bool,
+    ) -> Result<Option<(usize, usize, bool)>, StoreError> {
+        Ok(None)
+    }
+
+    /// Atomically persist the backend's hot-page cache hints for periodic `SIGKILL`-resilient
+    /// checkpointing (EthrexDB only).
+    ///
+    /// Cancellation and cooperative deadlines are checked before backend work and between bounded
+    /// shard-snapshot chunks, CRC chunks, and `64 KiB` write chunks (outside cache locks), as well
+    /// as immediately before `sync_data()` and atomic rename. Note that OS `sync_data()`/`fsync()`
+    /// syscalls cannot be interrupted once entered; callers should gate admission with headroom
+    /// before any latency-critical window.
+    fn save_hot_pages_cancellable(
+        &self,
+        _cancel: &std::sync::atomic::AtomicBool,
+        _on_chunk_yield: &mut dyn FnMut() -> bool,
+    ) -> Result<SaveHotPagesOutcome, StoreError> {
+        Ok(SaveHotPagesOutcome::Unsupported)
+    }
+
     /// Best-effort non-blocking, cancellable SST filter warmup batch on a live (non-snapshot)
     /// view. Returns `(hits, attempted, completed)`.
     fn warm_sst_probe_batch_until(
@@ -726,6 +1228,33 @@ pub trait StorageBackend: Debug + Send + Sync {
         let read_view = self.begin_read()?;
         Ok(read_view.warm_multi_get_until(table, keys, should_stop, None))
     }
+
+    /// Opaque per-instance ownership token identifying this live backend instance (used to bind
+    /// snap-sync reconciliation tokens and staged pivot handles strictly to the originating store).
+    fn backend_instance_token(&self) -> Option<std::sync::Arc<()>> {
+        None
+    }
+
+    /// Deeply verify every persisted `CodeSlab` record directly from disk (bypassing the SIEVE RAM
+    /// cache: header CRC32C, record CRC32C, cryptographic `keccak256(payload) == code_hash`, and
+    /// 1-to-1 index alignment). No-op on backends without a `CodeSlab`.
+    fn scrub_code_slab_on_disk(&self) -> Result<(), StoreError> {
+        Ok(())
+    }
+}
+
+/// Outcome of a cooperative periodic hot-page cache hint checkpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SaveHotPagesOutcome {
+    /// Atomically persisted `n` hot-page hints (`0` when the cache has no resident pages or is
+    /// disabled, leaving any existing hints file untouched).
+    Saved(usize),
+    /// Cancelled cooperatively because foreground traffic, shutdown, or an authoritative save
+    /// preempted the background checkpoint; any existing hints file is untouched and any temp
+    /// file has been cleaned up.
+    Cancelled,
+    /// Backend does not support hot-page cache hint persistence.
+    Unsupported,
 }
 
 /// Best-effort SST filter/index warmup probe key for one live L1..L6 table file.
@@ -791,6 +1320,12 @@ pub trait StorageReadView: Send + Sync {
         false
     }
 
+    /// Returns `true` iff this read view belongs to an inline-Merkle v2 (EthrexDB v6) backend
+    /// that maintains its own rollback ring and never writes `STATE_HISTORY` journal rows.
+    fn is_inline_merkle_v2(&self) -> bool {
+        false
+    }
+
     /// Native zero-RLP typed account lookup by pre-hashed 32-byte account key.
     fn get_flat_account_typed(
         &self,
@@ -843,6 +1378,20 @@ pub trait StorageReadView: Send + Sync {
         _code_hashes: &[[u8; 32]],
     ) -> Option<Vec<Result<Option<bytes::Bytes>, StoreError>>> {
         None
+    }
+
+    /// The proof of the account whose hashed address is `account_hash` and of the slots whose
+    /// hashed keys are `slot_hashes` against the inline-Merkle state `state_root`, as
+    /// [`StorageBackend::get_inline_merkle_v2_hashed_proof`] gives it, from this view's
+    /// snapshot without opening that state again. `Ok(None)` when the view reads no
+    /// inline-Merkle state or reads another root than `state_root`.
+    fn inline_merkle_v2_hashed_proof(
+        &self,
+        _state_root: ethrex_common::H256,
+        _account_hash: ethrex_common::H256,
+        _slot_hashes: &[ethrex_common::H256],
+    ) -> Result<Option<InlineMerkleV2Proof>, StoreError> {
+        Ok(None)
     }
 
     /// Returns `true` iff this read view supports the Ira Shared Physical Read Arena.

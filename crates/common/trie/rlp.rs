@@ -286,7 +286,7 @@ impl RLPDecode for Node {
         // 2-item list: Leaf or Extension node.
         if rest.is_empty() {
             let (path, _) = decode_bytes(item0)?;
-            let path = Nibbles::decode_compact(path);
+            let path = Nibbles::try_decode_compact(path)?;
             let node = if path.is_leaf() {
                 let (value, _) = decode_bytes(item1)?;
                 LeafNode {
@@ -295,9 +295,23 @@ impl RLPDecode for Node {
                 }
                 .into()
             } else {
+                // An extension exists to consume at least one nibble.
+                if path.is_empty() {
+                    return Err(RLPDecodeError::Custom(
+                        "Extension node with an empty path".to_string(),
+                    ));
+                }
+                // Unlike a branch slot, the child of an extension cannot be empty: the
+                // extension is only there to lead to it.
+                let child: NodeRef = decode_child_fast(item1)?.into();
+                if !child.is_valid() {
+                    return Err(RLPDecodeError::Custom(
+                        "Extension node without a child".to_string(),
+                    ));
+                }
                 ExtensionNode {
                     prefix: path,
-                    child: decode_child_fast(item1)?.into(),
+                    child,
                 }
                 .into()
             };
@@ -422,6 +436,79 @@ mod tests {
 
     fn leaf(value_len: usize) -> Vec<u8> {
         LeafNode::new(Nibbles::from_hex(vec![1, 16]), vec![0xab; value_len]).encode_to_vec()
+    }
+
+    /// A two-item node with the raw hex-prefix path `path`, and a 32-byte string that reads
+    /// as a leaf value or as the hash of an extension's child.
+    fn path_node(path: &[u8]) -> Vec<u8> {
+        let mut buf = Vec::new();
+        Encoder::new(&mut buf)
+            .encode_bytes(path)
+            .encode_bytes(&[0xab; 32])
+            .finish();
+        buf
+    }
+
+    #[test]
+    fn rejects_a_path_that_is_not_a_hex_prefix_encoding() {
+        for path in [
+            // No path at all.
+            &[][..],
+            // A first nibble above 3.
+            &[0x40],
+            &[0x41, 0x23],
+            &[0xf0, 0x12],
+            // An even path whose padding nibble is not 0.
+            &[0x01],
+            &[0x21, 0x23],
+            &[0x2f, 0x23],
+        ] {
+            assert!(Node::decode(&path_node(path)).is_err(), "{path:02x?}");
+        }
+        for path in [
+            &[0x1f][..],
+            &[0x3f],
+            &[0x00, 0x23],
+            &[0x20, 0x23],
+            // A leaf whose key ends at its parent.
+            &[0x20],
+        ] {
+            let encoded = path_node(path);
+            let node = Node::decode(&encoded).expect("canonical path");
+            assert_eq!(node.encode_to_vec(), encoded, "{path:02x?}");
+        }
+    }
+
+    #[test]
+    fn rejects_an_extension_with_an_empty_path() {
+        assert!(Node::decode(&path_node(&[0x00])).is_err());
+    }
+
+    /// An extension leads to a child. The empty string, which marks a free slot of a branch and
+    /// the empty value of a leaf, is not one.
+    #[test]
+    fn rejects_an_extension_without_a_child() {
+        let node = |path: &[u8], child: &[u8]| {
+            let mut buf = Vec::new();
+            Encoder::new(&mut buf)
+                .encode_bytes(path)
+                .encode_raw(child)
+                .finish();
+            Node::decode(&buf)
+        };
+        for path in [&[0x11][..], &[0x00, 0x23], &[0x15, 0x55, 0x55]] {
+            assert!(node(path, &[RLP_NULL]).is_err(), "{path:02x?}");
+            let embedded = leaf(20);
+            for child in [&path_node(&[0x20])[2..], &embedded] {
+                assert!(
+                    matches!(node(path, child), Ok(Node::Extension(_))),
+                    "{path:02x?} {child:02x?}"
+                );
+            }
+        }
+        // The same empty item in a leaf, and in every slot but one of a branch.
+        assert!(matches!(node(&[0x20], &[RLP_NULL]), Ok(Node::Leaf(_))));
+        assert!(Node::decode(&branch_with_raw_child(&leaf(20))).is_ok());
     }
 
     #[test]

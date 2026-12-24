@@ -2,7 +2,7 @@ use aligned_sdk::types::Network;
 use ethrex_common::types::batch::Batch;
 use ethrex_common::types::fee_config::FeeConfig;
 use ethrex_common::types::normalize_legacy_withdrawals;
-use ethrex_common::types::{Block, BlockNumber};
+use ethrex_common::types::{Block, BlockHash, BlockNumber};
 use ethrex_common::utils::keccak;
 use ethrex_common::{Address, H256, types::TxType};
 use ethrex_l2_common::prover::{ProverType, verifier_getter};
@@ -57,13 +57,7 @@ pub async fn send_verify_tx(
     on_chain_proposer_address: Address,
     l1_signer: &Signer,
 ) -> Result<H256, EthClientError> {
-    let gas_price = eth_client
-        .get_gas_price_with_extra(20)
-        .await?
-        .try_into()
-        .map_err(|_| {
-            EthClientError::InternalError("Failed to convert gas_price to a u64".to_owned())
-        })?;
+    let gas_price = eth_client.get_gas_price_with_extra(20).await?;
 
     let verify_tx = build_generic_tx(
         eth_client,
@@ -200,12 +194,26 @@ pub async fn read_trusted_block(
     store: &Store,
     block_number: BlockNumber,
 ) -> Result<Option<Block>, StoreError> {
-    let Some(body) = store.get_block_body(block_number).await? else {
+    let Some(hash) = store.get_canonical_block_hash(block_number).await? else {
         return Ok(None);
     };
-    let header = store.get_block_header(block_number)?.ok_or_else(|| {
+    read_trusted_block_by_hash(store, hash).await
+}
+
+/// Same as [`read_trusted_block`] for the block with the given hash, canonical or not.
+///
+/// The header and the body are both looked up by the hash. Another block can become the one at
+/// its height in between two reads by number.
+pub async fn read_trusted_block_by_hash(
+    store: &Store,
+    hash: BlockHash,
+) -> Result<Option<Block>, StoreError> {
+    let Some(body) = store.get_block_body_by_hash(hash).await? else {
+        return Ok(None);
+    };
+    let header = store.get_block_header_by_hash(hash)?.ok_or_else(|| {
         StoreError::Custom(format!(
-            "found a body but no header for block {block_number} in storage"
+            "found a body but no header for block {hash:#x} in storage"
         ))
     })?;
 
@@ -215,10 +223,39 @@ pub async fn read_trusted_block(
     Ok(Some(block))
 }
 
-/// Reads a batch's blocks and their respective fee configs from the local
-/// stores, through [`read_trusted_block`].
+/// Returns the hashes of a batch's blocks, in order: the chain that ends at `last_block_hash`,
+/// whatever the canonical one is.
+pub fn batch_block_hashes(
+    batch: &Batch,
+    last_block_hash: BlockHash,
+    store: &Store,
+) -> Result<Vec<BlockHash>, StoreError> {
+    let mut hashes = Vec::new();
+    let mut hash = last_block_hash;
+    for block_number in (batch.first_block..=batch.last_block).rev() {
+        let header = store.get_block_header_by_hash(hash)?.ok_or_else(|| {
+            StoreError::Custom(format!(
+                "header of block {block_number}, {hash:#x}, not found in storage"
+            ))
+        })?;
+        if header.number != block_number {
+            return Err(StoreError::Custom(format!(
+                "expected block {block_number}, {hash:#x} is block {}",
+                header.number
+            )));
+        }
+        hashes.push(hash);
+        hash = header.parent_hash;
+    }
+    hashes.reverse();
+    Ok(hashes)
+}
+
+/// Reads a batch's blocks, the ones up to `last_block_hash`, and their respective fee configs
+/// from the local stores, through [`read_trusted_block_by_hash`].
 pub async fn fetch_blocks_with_respective_fee_configs<E>(
     batch: &Batch,
+    last_block_hash: BlockHash,
     store: &Store,
     rollup_store: &StoreRollup,
 ) -> Result<(Vec<Block>, Vec<FeeConfig>), E>
@@ -228,25 +265,38 @@ where
     let mut blocks = Vec::new();
     let mut fee_configs = vec![];
 
-    for block_number in batch.first_block..=batch.last_block {
-        let block = read_trusted_block(store, block_number)
-            .await?
-            .ok_or(StoreError::Custom(
-                "failed to retrieve block body from storage".to_string(),
-            ))?;
-
+    for hash in batch_block_hashes(batch, last_block_hash, store)? {
+        let (block, fee_config) =
+            fetch_block_with_fee_config::<E>(hash, store, rollup_store).await?;
         blocks.push(block);
-
-        // Fetch the L1 fee config for this block
-        let fee_config = rollup_store
-            .get_fee_config_by_block(block_number)
-            .await?
-            .ok_or(RollupStoreError::Custom("Fee config not found".to_string()))?;
-
         fee_configs.push(fee_config);
     }
 
     Ok((blocks, fee_configs))
+}
+
+/// Reads a block and its fee config from the local stores, through
+/// [`read_trusted_block_by_hash`].
+pub async fn fetch_block_with_fee_config<E>(
+    block_hash: BlockHash,
+    store: &Store,
+    rollup_store: &StoreRollup,
+) -> Result<(Block, FeeConfig), E>
+where
+    E: From<StoreError> + From<RollupStoreError>,
+{
+    let block = read_trusted_block_by_hash(store, block_hash)
+        .await?
+        .ok_or(StoreError::Custom(
+            "failed to retrieve block body from storage".to_string(),
+        ))?;
+
+    let fee_config = rollup_store
+        .get_fee_config_by_block(block_hash)
+        .await?
+        .ok_or(RollupStoreError::Custom("Fee config not found".to_string()))?;
+
+    Ok((block, fee_config))
 }
 
 /// Returns the git commit hash of the current build.

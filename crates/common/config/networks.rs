@@ -266,6 +266,20 @@ mod tests {
     }
 
     #[test]
+    fn test_mainnet_amsterdam_activation() {
+        // Epoch 505600, 2027-01-26 14:40:23 UTC. Kept on ACDC #193
+        // (ethereum/pm#2322) and confirmed on ACDT #107 (ethereum/pm#2342);
+        // the consensus configuration is ethereum/consensus-specs#6010 and the
+        // client configuration eth-clients/mainnet#20 (`metadata/genesis.json`,
+        // `amsterdamTime`).
+        // 1606824023 + 505600 * 32 * 12 = 1800974423.
+        let genesis = Network::PublicNetwork(PublicNetwork::Mainnet)
+            .get_genesis()
+            .unwrap();
+        assert_eq!(genesis.config.amsterdam_time, Some(1_800_974_423));
+    }
+
+    #[test]
     fn test_datadir_suffix_public_networks() {
         assert_eq!(Network::mainnet().datadir_suffix(), Some("mainnet".into()));
         assert_eq!(

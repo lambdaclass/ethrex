@@ -16,6 +16,7 @@ use ethrex_common::{
     types::{BlobsBundle, BlockHeader, ChainConfig, Transaction},
 };
 use ethrex_crypto::NativeCrypto;
+use ethrex_storage::Store;
 use ethrex_vm::TxValidationError;
 use serde::{
     Deserialize, Deserializer, Serialize, Serializer,
@@ -390,16 +391,16 @@ impl RpcHandler for CallBundleRequest {
     }
 
     async fn handle(&self, context: RpcApiContext) -> Result<Value, RpcErr> {
-        Ok(serde_json::to_value(self.handle_typed(context).await?)?)
+        Ok(serde_json::to_value(self.handle_typed(&context).await?)?)
     }
 }
 
 impl TypedRpcHandler for CallBundleRequest {
     type Output = CallBundleResponse;
 
-    async fn handle_typed(&self, context: RpcApiContext) -> Result<CallBundleResponse, RpcErr> {
+    async fn handle_typed(&self, context: &RpcApiContext) -> Result<CallBundleResponse, RpcErr> {
         self.execute(
-            context,
+            context.clone(),
             || (self.txs.clone(), self.state_overrides.clone()),
             Ok,
         )
@@ -414,7 +415,7 @@ impl CallBundleRequest {
     /// bytes it is answered with.
     pub(crate) async fn call_owned(
         req: &crate::utils::RpcRequest,
-        context: RpcApiContext,
+        context: &RpcApiContext,
     ) -> Result<crate::response::RpcOutput, RpcErr> {
         let mut request = Self::parse(&req.params)?;
         crate::rpc::record_rpc_call(
@@ -424,7 +425,7 @@ impl CallBundleRequest {
                 let state_overrides = request.state_overrides.take();
                 request
                     .execute(
-                        context,
+                        context.clone(),
                         move || (raw_txs, state_overrides),
                         |response| crate::response::RpcOutput::serialize(&response),
                     )
@@ -474,7 +475,10 @@ impl CallBundleRequest {
             difficulty: fields.difficulty,
             base_fee: fields.base_fee,
         };
-        let mut header = call_bundle_next_header(&parent, &env, &chain_config);
+        let mut header =
+            call_bundle_next_header(&parent, &env, &chain_config).ok_or_else(|| {
+                RpcErr::Internal("the state block has no valid excess blob gas".to_owned())
+            })?;
         if let Some(overrides) = &self.block_overrides {
             apply_header_overrides(overrides, &mut header, &chain_config);
         }
@@ -486,21 +490,13 @@ impl CallBundleRequest {
             "eth_callBundle queue timeout",
         )
         .await?;
-        let replay = match self.transaction_index {
-            Some(index) => Some(
-                tokio::time::timeout(
-                    budget.saturating_sub(started.elapsed()),
-                    replay_before_bundle(&context, &parent, fields.number, index),
-                )
-                .await
-                .map_err(|_| RpcErr::Internal(CALL_BUNDLE_TIMEOUT_MESSAGE.to_string()))??,
-            ),
-            None => None,
-        };
         let (raw_txs, state_overrides) = bundle();
         let blockchain = context.blockchain.clone();
-        // Offload transaction RLP decoding, secp256k1 sender recovery, KZG blob validation,
-        // and bundle EVM execution together so up to 256 signed txs never block Tokio workers.
+        let transaction_index = self.transaction_index;
+        let bundle_number = fields.number;
+        // Offload state pinning, reading the replayed block, transaction RLP decoding,
+        // secp256k1 sender recovery, KZG blob validation, and bundle EVM execution together so
+        // storage reads and up to 256 signed txs never block Tokio workers.
         crate::eth::spawn_rpc_evm_blocking_with_timeout(
             permit,
             budget.saturating_sub(started.elapsed()),
@@ -509,6 +505,20 @@ impl CallBundleRequest {
                 if cancelled.load(Ordering::Acquire) {
                     return Err(RpcErr::Internal(CALL_BUNDLE_TIMEOUT_MESSAGE.to_string()));
                 }
+                // Pinned first, once the bundle holds an execution slot, and before the
+                // replayed block is read: a durable checkpoint can prune the state while the
+                // request waits, and the bundle must then fail as a pruned state, not run on a
+                // later one.
+                let state_view = Arc::new(crate::eth::account::pin_state(
+                    &context.storage,
+                    &context.blockchain,
+                    &parent,
+                )?);
+                let replay = transaction_index
+                    .map(|index| {
+                        replay_before_bundle(&context.storage, &parent, bundle_number, index)
+                    })
+                    .transpose()?;
                 let decoded = decode_bundle_txs(&raw_txs)?;
                 validate_blobs(&decoded, &header, &chain_config)?;
                 let state_overrides = match state_overrides.filter(|set| !set.is_empty()) {
@@ -531,6 +541,7 @@ impl CallBundleRequest {
                             state_overrides,
                             replay,
                             cancelled: Some(cancelled),
+                            state_view: Some(state_view),
                         },
                     )
                     .map_err(call_bundle_error_to_rpc)
@@ -667,16 +678,17 @@ fn default_gas_limit(parent: &BlockHeader, gas_cap: u64) -> u64 {
 
 /// The canonical block at `number` and how many of its transactions run before the
 /// bundle, checked to be a child of the state block holding at least `index` transactions.
-async fn replay_before_bundle(
-    context: &RpcApiContext,
+fn replay_before_bundle(
+    storage: &Store,
     parent: &BlockHeader,
     number: u64,
     index: u64,
 ) -> Result<CallBundleReplay, RpcErr> {
-    let block = context
-        .storage
-        .get_block_by_number(number)
-        .await?
+    let block = storage
+        .get_canonical_block_hash_sync(number)?
+        .map(|hash| storage.get_block_by_hash_sync(hash))
+        .transpose()?
+        .flatten()
         .ok_or_else(|| {
             RpcErr::InvalidParams(format!(
                 "transactionIndex needs block {number}, which is not in the chain"
@@ -972,6 +984,12 @@ mod tests {
     }
 
     async fn store() -> Store {
+        let mut store = Store::new("call-bundle-test", EngineType::InMemory).unwrap();
+        store.add_initial_state(genesis()).await.unwrap();
+        store
+    }
+
+    fn genesis() -> Genesis {
         let mut genesis: Genesis = serde_json::from_str(TEST_GENESIS).unwrap();
         genesis.alloc.insert(
             address_of(&rich()),
@@ -1000,9 +1018,7 @@ mod tests {
                 },
             );
         }
-        let mut store = Store::new("call-bundle-test", EngineType::InMemory).unwrap();
-        store.add_initial_state(genesis).await.unwrap();
-        store
+        genesis
     }
 
     async fn add_block_1(store: &Store) -> BlockHeader {
@@ -1117,8 +1133,8 @@ mod tests {
                 Transaction::EIP1559Transaction(EIP1559Transaction {
                     chain_id: self.chain_id,
                     nonce: self.nonce,
-                    max_priority_fee_per_gas: self.priority_fee,
-                    max_fee_per_gas: self.max_fee,
+                    max_priority_fee_per_gas: U256::from(self.priority_fee),
+                    max_fee_per_gas: U256::from(self.max_fee),
                     gas_limit: self.gas,
                     to: self.to,
                     value: U256::from(self.value),
@@ -1167,6 +1183,112 @@ mod tests {
     fn word(output: &str, index: usize) -> U256 {
         let bytes = hex::decode(output.trim_start_matches("0x")).unwrap();
         U256::from_big_endian(&bytes[index * 32..(index + 1) * 32])
+    }
+
+    /// On EthrexDB a state block below the durable checkpoint SHALL be reported as pruned
+    /// history once the node is synced, before any block to replay is read, and one inside the
+    /// retained window SHALL run.
+    #[cfg(feature = "ethrexdb")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn ethrexdb_state_blocks_below_the_durable_checkpoint_are_pruned() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::new(dir.path(), EngineType::EthrexDbHybrid).unwrap();
+        store.add_initial_state(genesis()).await.unwrap();
+        let mut head = store.get_block_header(0).unwrap().unwrap();
+        for _ in 0..130 {
+            head = crate::test_utils::add_ethrexdb_block(&store, &head).await;
+        }
+        assert_eq!(
+            store.wait_for_inline_merkle_v2_checkpoints_for_test().await,
+            None
+        );
+        assert_eq!(store.inline_merkle_v2_durable_head_block().unwrap().0, 2);
+        let context = context_without_p2p(store);
+        context.blockchain.set_synced();
+        let bundle = |state_block: &str| {
+            let request: RpcRequest = serde_json::from_value(json!({
+                "jsonrpc": "2.0", "id": 1, "method": "eth_callBundle", "params": [{
+                    "txs": [raw(&Tx::default().signed(&rich()))],
+                    "blockNumber": "0x83",
+                    "stateBlockNumber": state_block,
+                }],
+            }))
+            .unwrap();
+            let context = context.clone();
+            async move { map_http_requests(&request, context).await }
+        };
+
+        let (code, message) = error(bundle("0x1").await.unwrap_err());
+        assert_eq!(code, 4444, "{message}");
+        // A transaction index block 2 does not have, which reading it would report.
+        let request: RpcRequest = serde_json::from_value(json!({
+            "jsonrpc": "2.0", "id": 1, "method": "eth_callBundle", "params": [{
+                "txs": [raw(&Tx::default().signed(&rich()))],
+                "blockNumber": "0x2",
+                "stateBlockNumber": "0x1",
+                "transactionIndex": 1000,
+            }],
+        }))
+        .unwrap();
+        let (code, message) = error(
+            map_http_requests(&request, context.clone())
+                .await
+                .unwrap_err(),
+        );
+        assert_eq!(code, 4444, "{message}");
+        let response = bundle("0x2").await.unwrap();
+        assert_eq!(response["stateBlockNumber"], 2);
+        assert_eq!(response["results"][0]["gasUsed"], 21_000);
+    }
+
+    /// On EthrexDB, a state block whose state a durable checkpoint seals away while the bundle
+    /// opens it SHALL be reported as pruned history, not as an internal error.
+    #[cfg(feature = "ethrexdb")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn ethrexdb_state_sealed_while_the_bundle_opens_it_is_pruned() {
+        use ethrex_storage::backend::ethrexdb_hybrid::EthrexDbHybridBackend;
+
+        let dir = tempfile::tempdir().unwrap();
+        let backend = Arc::new(EthrexDbHybridBackend::open(dir.path(), 16 * 1024 * 1024).unwrap());
+        let mut store = Store::from_backend_for_test(backend.clone(), dir.path()).unwrap();
+        store.add_initial_state(genesis()).await.unwrap();
+        let mut head = store.get_block_header(0).unwrap().unwrap();
+        for _ in 0..20 {
+            head = crate::test_utils::add_ethrexdb_block(&store, &head).await;
+        }
+        assert_eq!(
+            store.wait_for_inline_merkle_v2_checkpoints_for_test().await,
+            None
+        );
+        // Old enough to be outside the recent heads' shared views, so its state is opened.
+        let state_block = store.get_block_header(5).unwrap().unwrap();
+        assert!(store.has_block_state(&state_block).unwrap());
+
+        // Seal up to the tip right before the snapshot of the state block's state opens.
+        let sealing = store.clone();
+        let sealed_root = state_block.state_root;
+        backend.set_snapshot_open_hook(Some(Arc::new(move |root| {
+            if root == sealed_root {
+                sealing.flush_all_cfs().unwrap();
+            }
+        })));
+        let context = context_without_p2p(store.clone());
+        context.blockchain.set_synced();
+        let request: RpcRequest = serde_json::from_value(json!({
+            "jsonrpc": "2.0", "id": 1, "method": "eth_callBundle", "params": [{
+                "txs": [raw(&Tx::default().signed(&rich()))],
+                "blockNumber": "0x6",
+                "stateBlockNumber": "0x5",
+            }],
+        }))
+        .unwrap();
+        let response = map_http_requests(&request, context.clone()).await;
+        // Drops the store handle the hook holds.
+        backend.set_snapshot_open_hook(None);
+
+        let (code, message) = error(response.unwrap_err());
+        assert_eq!(code, 4444, "{message}");
+        assert!(!store.has_block_state(&state_block).unwrap());
     }
 
     #[tokio::test]
@@ -1242,10 +1364,10 @@ mod tests {
                 "jsonrpc": "2.0", "id": 1, "method": "eth_callBundle", "params": [bundle],
             }))
             .unwrap();
-            let owned = CallBundleRequest::call_owned(&request, context.clone()).await;
+            let owned = CallBundleRequest::call_owned(&request, &context).await;
             let typed = CallBundleRequest::parse(&request.params)
                 .unwrap()
-                .handle_typed(context.clone())
+                .handle_typed(&context)
                 .await;
             match (owned, typed) {
                 (Ok(RpcOutput::Raw(owned)), Ok(typed)) => assert_eq!(

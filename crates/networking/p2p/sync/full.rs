@@ -12,7 +12,9 @@ use ethrex_common::{
     H256,
     types::{Block, BlockBody, BlockHeader, block_access_list::BlockAccessList},
 };
-use ethrex_storage::{DB_COMMIT_THRESHOLD, Store};
+use ethrex_storage::{
+    CapacityReliefOutcome, DB_COMMIT_THRESHOLD, ExtendedBlockGuard, Store, error::StoreError,
+};
 use tokio::sync::RwLock;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -39,6 +41,16 @@ const FOLLOW_DISTANCE: u64 = 8;
 /// Sentinel custom error message returned by [`run_blocks_pipeline`] when a speculative
 /// full-sync batch is cancelled because an authoritative FCU advanced `fcu_epoch`.
 const FULL_SYNC_SUPERSEDED_MSG: &str = "full sync batch superseded";
+
+/// Peers asked for the same header before an ancestry walk gives up on it. The walk starts at
+/// the head the consensus client announced moments ago, which a random peer may not have yet.
+/// One more peer, asked after the store is checked again, covers a head still propagating.
+/// Callers that run the walk again multiply this bound, so a header nobody serves costs at most
+/// one extra request per walk.
+const MAX_ANCESTRY_PEER_ATTEMPTS: usize = 2;
+
+/// Wait between two peers asked for the same ancestry header, so the head can propagate.
+const ANCESTRY_PEER_RETRY_DELAY: Duration = Duration::from_millis(250);
 
 /// Render a duration in seconds as a compact human string, e.g. "13d 4h".
 fn humanize_secs(secs: u64) -> String {
@@ -169,6 +181,9 @@ pub(crate) fn sync_head_executed_verified(
     store: &Store,
     sync_head: H256,
 ) -> Result<bool, SyncError> {
+    if store.is_canonical_wal_sync_pending() {
+        return Ok(false);
+    }
     let Some(header) = store.get_block_header_by_hash(sync_head)? else {
         return Ok(false);
     };
@@ -399,6 +414,10 @@ impl SyncTargetGuard {
         self
     }
 
+    pub(crate) fn cancel_token(&self) -> &CancellationToken {
+        &self.cancel_token
+    }
+
     /// Rebinds this guard to a newly adopted target `(new_rev, new_head)` at the same `fcu_epoch`,
     /// allocating fresh per-target verification/ancestry/unrecoverable state so stale cached
     /// proofs from the previous target can never leak across a retarget or Snap->Full handoff.
@@ -528,7 +547,8 @@ impl SyncTargetGuard {
             if self.cancel_token.is_cancelled() {
                 return Ok(None);
             }
-            let TargetAncestryOutcome::Approved(approved_rev) = self
+            let rev_before_walk = self.current_rev();
+            let approved_rev = match self
                 .resolve_eligibility_outside_lock_detailed(
                     store,
                     peers.as_deref_mut(),
@@ -537,8 +557,20 @@ impl SyncTargetGuard {
                     true,
                 )
                 .await?
-            else {
-                return Ok(None);
+            {
+                TargetAncestryOutcome::Approved(approved_rev) => approved_rev,
+                TargetAncestryOutcome::CompetingBranch(_) => return Ok(None),
+                TargetAncestryOutcome::Inconclusive => {
+                    // A newer target that arrived during the walk ended it; walk again from
+                    // that target instead of giving up on a chain it may still extend.
+                    if attempt + 1 < MAX_REVALIDATE_ATTEMPTS
+                        && self.current_rev() != rev_before_walk
+                        && self.may_retry_ancestry(store)
+                    {
+                        continue;
+                    }
+                    return Ok(None);
+                }
             };
             let fcu_guard = store.lock_fcu().await;
             if self.cancel_token.is_cancelled() {
@@ -694,6 +726,21 @@ impl SyncTargetGuard {
             }
         }
         Ok(SnapPivotLockOutcome::Inconclusive)
+    }
+
+    /// Whether an inconclusive ancestry walk may run again: the cycle is not cancelled, no
+    /// authoritative FCU advanced `fcu_epoch`, and the target is still a live head of that epoch.
+    pub(crate) fn may_retry_ancestry(&self, store: &Store) -> bool {
+        if self.cancel_token.is_cancelled() || store.fcu_epoch() != self.target_fcu_epoch {
+            return false;
+        }
+        match self.latest_target {
+            Some(ref latest) => {
+                let cur = **latest.load();
+                !cur.head.is_zero() && cur.epoch == self.target_fcu_epoch
+            }
+            None => !self.target_head.is_zero(),
+        }
     }
 
     /// Strictly O(1) check under `Store::lock_fcu` for whether the active sync target has been
@@ -940,6 +987,7 @@ impl SyncTargetGuard {
         let mut epoch_rx: Option<ethrex_storage::store::FcuEpochSubscription> = None;
         let mut lowest_height: Option<u64> = expected_number;
         let mut lowest_hash: H256 = cursor;
+        let mut cursor_peer_misses: usize = 0;
         const MAX_ANCESTRY_STEPS: usize = 65_536;
         const MAX_ANCESTRY_P2P_BATCHES: usize = 32;
 
@@ -1032,6 +1080,32 @@ impl SyncTargetGuard {
                         }
                         p2p_cache.remove(&cursor)
                     }
+                    _ if cursor_peer_misses + 1 < MAX_ANCESTRY_PEER_ATTEMPTS => {
+                        // One peer lacking the header proves nothing: ask another after a short
+                        // wait. The miss does not use up a batch, and the next pass looks in the
+                        // store first, where the head may arrive through `engine_newPayload`.
+                        cursor_peer_misses += 1;
+                        p2p_batches -= 1;
+                        tokio::select! {
+                            biased;
+                            _ = self.cancel_token.cancelled() => {}
+                            _ = rx.changed() => {}
+                            _ = tokio::time::sleep(ANCESTRY_PEER_RETRY_DELAY) => {}
+                        }
+                        if self.cancel_token.is_cancelled()
+                            || store.fcu_epoch() != self.target_fcu_epoch
+                            || target_rev_changed()
+                        {
+                            persist_walked_cache(
+                                &mut walked_chain,
+                                cached_max_height,
+                                lowest_height,
+                                lowest_hash,
+                            );
+                            return Ok(TargetAncestryOutcome::Inconclusive);
+                        }
+                        continue;
+                    }
                     _ => None,
                 }
             } else {
@@ -1050,6 +1124,7 @@ impl SyncTargetGuard {
                 );
                 return Ok(TargetAncestryOutcome::Inconclusive);
             };
+            cursor_peer_misses = 0;
 
             if let Some(expected) = expected_number
                 && header.number != expected
@@ -2428,15 +2503,31 @@ async fn add_blocks_in_batch(
     } else {
         DB_COMMIT_THRESHOLD.max(1)
     };
-    let block_parents: Vec<u64> = blocks
-        .iter()
-        .map(|b| b.header.number.saturating_sub(1))
-        .collect();
-    let mut blocks_iter = blocks.into_iter();
-    let mut bals_iter = bals.into_iter();
+    // Shared, so that a chunk to run again in smaller chunks is still at hand without a copy.
+    let blocks: Vec<Arc<Block>> = blocks.into_iter().map(Arc::new).collect();
+    let bals: Vec<Option<Arc<BlockAccessList>>> =
+        bals.into_iter().map(|bal| bal.map(Arc::new)).collect();
+    // Lowered for the rest of the batch when EthrexDB runs out of room for a chunk.
+    let mut chunk_limit = chunk_cap;
+    // Whether no authoritative forkchoice update superseded this batch. Reads an atomic only, so
+    // a checkpoint can ask it with canonical updates locked out.
+    let batch_current = {
+        let store = store.clone();
+        move || store.fcu_epoch() == authorized_epoch
+    };
+    // Keeps the parent of the chunk being run from being sealed away, from before the chunk
+    // runs until it is published and the next chunk's parent is held, and across the runs of a
+    // chunk that is run again in smaller chunks.
+    let mut _chunk_parent: Option<ExtendedBlockGuard> = None;
     let mut offset = 0usize;
-    while blocks_iter.len() > 0 {
-        let take = if store.is_inline_merkle_v2() {
+    while offset < blocks.len() {
+        let remaining = blocks.len().saturating_sub(offset);
+        let first_block = &blocks[offset];
+        _chunk_parent = Some(store.hold_inline_merkle_v2_parent(
+            first_block.header.number.saturating_sub(1),
+            first_block.header.parent_hash,
+        ));
+        let (take, needs_room) = if store.is_inline_merkle_v2() {
             let rollback_window = store.inline_merkle_v2_rollback_window();
             let mut available =
                 rollback_window.saturating_sub(store.inline_merkle_v2_unsealed_depth());
@@ -2445,7 +2536,28 @@ async fn add_blocks_in_batch(
                 // FIRST so we never advance a durable checkpoint past a competing branch's fork
                 // point when speculative blocks alone are occupying the rollback window.
                 {
-                    let _fcu_guard = store.lock_fcu().await;
+                    // Only for a batch still eligible to run its next block, which it stays
+                    // under the forkchoice lock held until the suffix is reclaimed.
+                    let first_block_id = [(first_block.header.number, first_block.hash())];
+                    let Some((
+                        _fcu_guard,
+                        BatchEligibility::Publish | BatchEligibility::AlreadyCanonical,
+                    )) = acquire_fcu_and_check_eligibility(
+                        &store,
+                        Some(peers),
+                        &batch_target,
+                        first_block.header.number,
+                        first_block.header.parent_hash,
+                        &first_block_id,
+                        first_block.header.number,
+                        first_block.hash(),
+                        blockchain.options.max_reorg_depth,
+                    )
+                    .await?
+                    else {
+                        drop(watcher);
+                        return Ok(BatchPublishOutcome::Stale);
+                    };
                     let _v2_guard = store.lock_v2_branch_mutation()?;
                     let canon_num = store.get_latest_block_number()?;
                     if let Some(canon_hash) = store.get_canonical_block_hash_sync(canon_num)?
@@ -2472,67 +2584,21 @@ async fn add_blocks_in_batch(
                     }
                 }
                 available = rollback_window.saturating_sub(store.inline_merkle_v2_unsealed_depth());
-                // Step 2: if still exhausted, advance an eligible canonical checkpoint strictly
-                // bounded by the incoming branch's lowest required parent height so FullSync
-                // never seals away the fork point needed by the incoming blocks.
-                if available == 0 {
-                    let canon_num = store.get_latest_block_number()?;
-                    let required_parent = block_parents[offset..]
-                        .iter()
-                        .copied()
-                        .min()
-                        .unwrap_or(canon_num);
-                    let flushed_limit = store
-                        .read_flushed_upto_opt()?
-                        .map_or(canon_num, |f| canon_num.min(f))
-                        .min(required_parent);
-                    let fcu_lag = store.inline_merkle_v2_fcu_checkpoint_lag();
-                    // Compare against the actual DURABLE head (not `sealed_rollback_floor`) so a
-                    // previously failed checkpoint that sealed the ring prefix without advancing
-                    // durability is cleanly retried at the same target to free rollback capacity.
-                    let durable_num = store
-                        .inline_merkle_v2_durable_head_block()
-                        .map(|(n, _, _)| n)
-                        .unwrap_or(0);
-                    let preferred = flushed_limit.saturating_sub(fcu_lag);
-                    let ckpt_num = if preferred > durable_num {
-                        preferred
-                    } else {
-                        flushed_limit
-                    };
-                    if ckpt_num > durable_num
-                        && let Some(ckpt_hash) = store.get_canonical_block_hash_sync(ckpt_num)?
-                        && let Err(err) = store.checkpoint_inline_merkle_v2_through(ckpt_hash)
-                    {
-                        warn!(
-                            ckpt_num,
-                            ckpt_hash = %ckpt_hash,
-                            durable_num,
-                            error = %err,
-                            "FullSync checkpoint retry to free EthrexDB rollback capacity failed"
-                        );
-                    }
-                    available =
-                        rollback_window.saturating_sub(store.inline_merkle_v2_unsealed_depth());
-                }
-                if available == 0 {
-                    warn!(
-                        rollback_window,
-                        unsealed_depth = store.inline_merkle_v2_unsealed_depth(),
-                        "EthrexDB v2 rollback window exhausted with no eligible canonical checkpoint or speculative suffix to reclaim; escalating to StateUnrecoverable"
-                    );
-                    drop(watcher);
-                    return Err(SyncError::StateUnrecoverable);
-                }
             }
-            available.min(chunk_cap).min(blocks_iter.len())
+            // Step 2: with no room left, run a single block, and make room for it by sealing
+            // canonical blocks below its fork point once it is known to be eligible.
+            (
+                available.max(1).min(chunk_limit).min(remaining),
+                available == 0,
+            )
         } else {
-            chunk_cap.min(blocks_iter.len())
+            (chunk_limit.min(remaining), false)
         };
-        let chunk_blocks: Vec<Block> = blocks_iter.by_ref().take(take).collect();
+        let chunk_end = offset.saturating_add(take);
+        let chunk_blocks = blocks[offset..chunk_end].to_vec();
         let chunk_last_header = chunk_blocks.last().map(|b| b.header.clone());
-        let chunk_bals: Vec<Option<BlockAccessList>> = bals_iter.by_ref().take(take).collect();
-        let is_final_chunk = final_batch && blocks_iter.len() == 0;
+        let chunk_bals = bals[offset..chunk_end].to_vec();
+        let is_final_chunk = final_batch && take == remaining;
 
         let chunk_numbers_and_hashes = chunk_blocks
             .iter()
@@ -2582,6 +2648,38 @@ async fn add_blocks_in_batch(
             return Ok(BatchPublishOutcome::Stale);
         }
 
+        if needs_room {
+            let room_store = store.clone();
+            let parent = (
+                chunk_first_number.saturating_sub(1),
+                chunk_first_parent_hash,
+            );
+            let current = batch_current.clone();
+            let room = tokio::task::spawn_blocking(move || {
+                make_room_for_chunk(&room_store, parent, &current)
+            })
+            .await
+            .map_err(SyncError::from)
+            .and_then(|room| room.map_err(SyncError::from));
+            let outcome = match room {
+                Ok(outcome) => outcome,
+                Err(err) => {
+                    drop(watcher);
+                    return Err(err);
+                }
+            };
+            if let Some(end) = batch_end_without_room(outcome) {
+                warn!(
+                    ?outcome,
+                    unsealed_depth = store.inline_merkle_v2_unsealed_depth(),
+                    chunk_first_number,
+                    "EthrexDB v2 rollback window exhausted and sealing older canonical blocks made no room for the next full-sync chunk; ending the batch"
+                );
+                drop(watcher);
+                return end;
+            }
+        }
+
         let chunk_prev_v2_head = store.inline_merkle_v2_head_block();
         let chunk_v2_gen = store.inline_merkle_v2_generation();
 
@@ -2604,7 +2702,6 @@ async fn add_blocks_in_batch(
         .await;
 
         if let Err((err, batch_failure)) = add_res {
-            drop(watcher);
             // Only downgrade to a clean `Stale` abort when execution stopped specifically
             // because our FCU-epoch guard cancelled the batch (never swallow storage errors,
             // invalid blocks, or node shutdown).
@@ -2629,9 +2726,35 @@ async fn add_blocks_in_batch(
                 &chunk_numbers_and_hashes,
             )
             .await;
+            if !superseded_cancellation
+                && drain_res.is_ok()
+                && store.is_inline_merkle_v2()
+                && let Some(limit) = shrunk_chunk_limit(take, &err)
+            {
+                warn!(
+                    chunk_first_number,
+                    chunk_last_number,
+                    error = %err,
+                    next_chunk_blocks = limit,
+                    "EthrexDB ran out of room for a full-sync chunk; running it again in smaller chunks"
+                );
+                chunk_limit = limit;
+                continue;
+            }
+            drop(watcher);
             if superseded_cancellation {
                 drain_res?;
                 return Ok(BatchPublishOutcome::Stale);
+            }
+            if let Some(end) = batch_end_after_deferred_relief(&err) {
+                warn!(
+                    chunk_first_number,
+                    chunk_last_number,
+                    error = %err,
+                    "EthrexDB ran out of room for a full-sync block and sealing older canonical blocks to make room was deferred; ending the batch"
+                );
+                drain_res?;
+                return end;
             }
             if let Err(drain_err) = drain_res {
                 warn!(
@@ -2690,18 +2813,34 @@ async fn add_blocks_in_batch(
             // selects the chunk. Materialize exact `chunk_last_hash` under `v2_branch_lock`
             // immediately before publishing canonical metadata.
             let reconcile_res = {
-                let _v2_guard = store.lock_v2_branch_mutation()?;
-                if !store.inline_merkle_v2_can_extend_block(
-                    chunk_last_number,
-                    chunk_last_hash,
-                    last_hdr.state_root,
-                ) {
-                    blockchain.reconcile_v2_state_to_block(last_hdr)
-                } else {
-                    Ok(())
-                }
+                let store = store.clone();
+                let blockchain = blockchain.clone();
+                let head = last_hdr.clone();
+                let parent = (
+                    chunk_first_number.saturating_sub(1),
+                    chunk_first_parent_hash,
+                );
+                let current = batch_current.clone();
+                tokio::task::spawn_blocking(move || {
+                    materialize_chunk_head(&store, &blockchain, &head, parent, &current)
+                })
+                .await
+                .map_err(|err| ChainError::Custom(err.to_string()))
+                .and_then(|res| res)
             };
-            if let Err(err) = reconcile_res {
+            let end = match reconcile_res {
+                Ok(None) => None,
+                Ok(Some(outcome)) => {
+                    warn!(
+                        ?outcome,
+                        chunk_last_number,
+                        "Sealing older canonical blocks made no room to make the full-sync chunk head EthrexDB's head; ending the batch"
+                    );
+                    batch_end_without_room(outcome)
+                }
+                Err(err) => Some(Err(err.into())),
+            };
+            if let Some(end) = end {
                 restore_fullsync_chunk_v2_head(
                     &store,
                     &blockchain,
@@ -2711,7 +2850,7 @@ async fn add_blocks_in_batch(
                 )
                 .await;
                 drop(watcher);
-                return Err(err.into());
+                return end;
             }
         }
 
@@ -2793,6 +2932,126 @@ async fn add_blocks_in_batch(
         last_block_hash
     );
     Ok(BatchPublishOutcome::Published)
+}
+
+/// Size to run a `take`-block chunk again with after EthrexDB refused one of its blocks for lack
+/// of room above the durable checkpoint: half as many blocks, which get published as canonical
+/// and so can be sealed before the next chunk runs, rather than the same chunk over again.
+/// `None` for any other failure, and when a single block was refused, which no smaller chunk
+/// would make fit.
+fn shrunk_chunk_limit(take: usize, err: &ChainError) -> Option<usize> {
+    match err {
+        ChainError::StoreError(err) if err.is_unsealed_capacity_exhausted() && take > 1 => {
+            Some(take / 2)
+        }
+        _ => None,
+    }
+}
+
+/// Seals canonical blocks below the fork point of the chunk parent `(number, hash)` until
+/// EthrexDB has room for one more unsealed block, each time only if the batch is still
+/// `current` right before the blocks to seal are reserved. Returns
+/// [`CapacityReliefOutcome::Advanced`] once there is room, and otherwise why sealing stopped.
+fn make_room_for_chunk(
+    store: &Store,
+    parent: (u64, H256),
+    current: &dyn Fn() -> bool,
+) -> Result<CapacityReliefOutcome, StoreError> {
+    let window = store.inline_merkle_v2_rollback_window();
+    let mut relief = store.inline_merkle_v2_capacity_relief(parent.0, parent.1);
+    while store.inline_merkle_v2_unsealed_depth() >= window {
+        let outcome = relief.relieve_while(current)?;
+        if !outcome.advanced() {
+            return Ok(outcome);
+        }
+    }
+    Ok(CapacityReliefOutcome::Advanced)
+}
+
+/// How a batch ends when making room for one of its chunks stopped with `outcome`, or `None`
+/// when the chunk can run. The state is beyond recovery only when no canonical block below the
+/// chunk's fork point was left to seal. Checkpoints paused, as while the database is copied or
+/// rewound deeply, a batch superseded meanwhile, and blocks held by other imports, only end
+/// the batch as stale, for the next sync cycle to take up.
+fn batch_end_without_room(
+    outcome: CapacityReliefOutcome,
+) -> Option<Result<BatchPublishOutcome, SyncError>> {
+    match outcome {
+        CapacityReliefOutcome::Advanced => None,
+        CapacityReliefOutcome::DeferredByPause
+        | CapacityReliefOutcome::Withdrawn
+        | CapacityReliefOutcome::DeferredByContention => Some(Ok(BatchPublishOutcome::Stale)),
+        CapacityReliefOutcome::NoSealableBlocks => Some(Err(SyncError::StateUnrecoverable)),
+    }
+}
+
+/// How a batch ends when a chunk failed with `err`, if that failure was EthrexDB refusing a
+/// single block for lack of room while sealing older canonical blocks to make room was deferred
+/// (see [`batch_end_without_room`]), or `None` for any other failure. A larger chunk refused that
+/// way runs again halved first (see [`shrunk_chunk_limit`]).
+fn batch_end_after_deferred_relief(
+    err: &ChainError,
+) -> Option<Result<BatchPublishOutcome, SyncError>> {
+    match err {
+        ChainError::StoreError(StoreError::UnsealedCapacityReliefDeferred { outcome, .. }) => {
+            batch_end_without_room(*outcome)
+        }
+        _ => None,
+    }
+}
+
+/// Makes `head`, the last block of a chunk validated without being committed to EthrexDB, its
+/// head. Tried again for as long as sealing canonical blocks below the fork point of the chunk
+/// parent `(number, hash)`, which happens only while the batch is still `current`, frees room
+/// for it. Returns `None` once `head` is the head, and otherwise why sealing stopped, unless
+/// no canonical block was left to seal, which surfaces EthrexDB's refusal.
+fn materialize_chunk_head(
+    store: &Store,
+    blockchain: &Blockchain,
+    head: &BlockHeader,
+    parent: (u64, H256),
+    current: &dyn Fn() -> bool,
+) -> Result<Option<CapacityReliefOutcome>, ChainError> {
+    let mut relief = store.inline_merkle_v2_capacity_relief(parent.0, parent.1);
+    let mut stopped = None;
+    let result = retry_after_relief(
+        || {
+            let _v2_guard = store.lock_v2_branch_mutation()?;
+            if store.inline_merkle_v2_can_extend_block(head.number, head.hash(), head.state_root) {
+                return Ok(());
+            }
+            blockchain.reconcile_v2_state_to_block(head)
+        },
+        || {
+            let outcome = relief.relieve_while(current)?;
+            if !outcome.advanced() {
+                stopped = Some(outcome);
+            }
+            Ok(outcome.advanced())
+        },
+    );
+    match stopped {
+        Some(outcome) if outcome != CapacityReliefOutcome::NoSealableBlocks => Ok(Some(outcome)),
+        _ => result.map(|()| None),
+    }
+}
+
+/// Runs `attempt` again each time EthrexDB refuses it for lack of room above its durable
+/// checkpoint and `relieve` frees some, which it reports by returning `true`.
+fn retry_after_relief(
+    mut attempt: impl FnMut() -> Result<(), ChainError>,
+    mut relieve: impl FnMut() -> Result<bool, StoreError>,
+) -> Result<(), ChainError> {
+    loop {
+        match attempt() {
+            Err(ChainError::StoreError(err)) if err.is_unsealed_capacity_exhausted() => {
+                if !relieve()? {
+                    return Err(ChainError::StoreError(err));
+                }
+            }
+            outcome => return outcome,
+        }
+    }
 }
 
 /// Safely restores EthrexDB's active head after a failed FullSync chunk while strictly respecting
@@ -2946,8 +3205,8 @@ async fn restore_fullsync_chunk_v2_head(
 #[allow(clippy::too_many_arguments)]
 async fn add_blocks(
     blockchain: Arc<Blockchain>,
-    blocks: Vec<Block>,
-    bals: Vec<Option<BlockAccessList>>,
+    blocks: Vec<Arc<Block>>,
+    bals: Vec<Option<Arc<BlockAccessList>>>,
     sync_head_found: bool,
     cancel_token: CancellationToken,
     store: Store,
@@ -2967,8 +3226,10 @@ async fn add_blocks(
         .await;
     }
     let _suppression_guard = suppression_guard;
+    // A batch superseded by an authoritative forkchoice update seals nothing to make room.
+    let current = || store.fcu_epoch() == authorized_fcu_epoch;
     blockchain
-        .add_blocks_in_batch(blocks, &bals, cancel_token)
+        .add_block_arcs_in_batch(blocks, &bals, cancel_token, &current)
         .await
 }
 
@@ -2985,8 +3246,8 @@ static PIPELINE_WORKER_EXIT_HOOK: std::sync::Mutex<Option<PipelineWorkerHook>> =
 
 async fn run_blocks_pipeline(
     blockchain: Arc<Blockchain>,
-    blocks: Vec<Block>,
-    bals: Vec<Option<BlockAccessList>>,
+    blocks: Vec<Arc<Block>>,
+    bals: Vec<Option<Arc<BlockAccessList>>>,
     cancel_token: CancellationToken,
     store: Store,
     authorized_fcu_epoch: u64,
@@ -3029,6 +3290,8 @@ async fn run_blocks_pipeline(
             .first()
             .map(|block| block.header.parent_hash)
             .unwrap_or_default();
+        // A batch superseded by an authoritative forkchoice update seals nothing to make room.
+        let current = || store.fcu_epoch() == authorized_fcu_epoch;
         for (block, bal) in blocks.into_iter().zip(bals) {
             if cancel_token.is_cancelled() || store.fcu_epoch() != authorized_fcu_epoch {
                 return Err((
@@ -3038,7 +3301,7 @@ async fn run_blocks_pipeline(
             }
             let block_hash = block.hash();
             blockchain
-                .add_block_pipeline_bounded(block, bal.map(Arc::new), DB_COMMIT_THRESHOLD)
+                .add_block_arc_pipeline_bounded(block, bal, DB_COMMIT_THRESHOLD, &current)
                 .map(|_| ())
                 .map_err(|e| {
                     (

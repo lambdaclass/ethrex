@@ -3,8 +3,8 @@ set -euo pipefail
 
 # Planted-bug mutation gate ("tests that test the tests").
 #
-# Runs 4 passing controls in an isolated temporary workspace first (verifying exact
-# executed test names, counts, and anchored TLC state counts!), then injects 21
+# Runs 9 passing controls in an isolated temporary workspace first (verifying exact
+# executed test names, counts, and anchored TLC state counts!), then injects 31
 # controlled regressions inside fresh isolated temporary copies (NEVER modifying
 # the real working tree, symlinking `.git`, or touching an inherited caller
 # `CARGO_TARGET_DIR` root) and asserts that every mutant is KILLED by the exact
@@ -16,8 +16,19 @@ set -euo pipefail
 #     Control 3: parallel_equiv Prague Block N + N+1 (exact 1 named test passed)
 #     Control 4: Real TLC EngineApiAndReorgCoherence.tla (0 errors + anchored
 #                `356156654 states generated, 52214775 distinct states found, 0 states left on queue.`)
+#     Control 5: ethrex-common EIP-6110 deposit offset/size word test (exact 1 named
+#                test passed, root workspace)
+#     Control 6: ethrex-blockchain branch-replay finalized-block test (exact 1 named test
+#                passed, root workspace)
+#     Control 7: ethrex-vm system-call SLOTNUM test (exact 1 named test passed, root
+#                workspace)
+#     Control 8: ethrex-common gas limit bounds + access list item count (exact 2
+#                named tests passed)
 #
-#   Mutants (21 total: 18 Rust + 3 TLC):
+#     Control 9: guest_stateless_and_consensus_math arithmetic oracle + witness attacks +
+#                blob base fee past 256 bits (exact 3 named tests passed)
+#
+#   Mutants (31 total: 28 Rust + 3 TLC):
 #     Mutant 1a (drift_guard ordering): Swap `set_latest_valid_ancestor` /
 #         `add_bad_block` inside `classify_execution`'s `InvalidBlock` arm.
 #     Mutant 1b (drift_guard control-flow): Wrap `pending_trie_roots.clear` inside
@@ -74,6 +85,37 @@ set -euo pipefail
 #     Mutant 4  (parallel_equiv real production bug): Perturb normalized slot
 #         values by 1 bit inside `crates/blockchain/flat_state_cache.rs` ->
 #         corrupts Block N+1 execution (`World State Root does not match`).
+#     Mutant 5  (EIP-6110 deposit ABI word bounds): Compare only the low 4 bytes of
+#         each deposit offset/size word in `crates/common/types/requests.rs` ->
+#         a set bit in the high 28 bytes is accepted (`field 0: offset word with bit 0 flipped`).
+#     Mutant 6  (replayed-chain finality): Place a finalized or safe block read after a
+#         reorg's replay on the replayed chain by its height alone in
+#         `crates/blockchain/fork_choice.rs::check_finality_on_replayed_chain` -> a header
+#         stored meanwhile on another branch is published as finalized (`got: Ok(`).
+#     Mutant 7  (EIP-7843 SLOTNUM in system calls): Set the slot number of the system-call
+#         `Environment` in `crates/vm/backends/levm/mod.rs` to zero -> SLOTNUM inside a
+#         system contract reads 0 (`SLOTNUM in a system call must read the block header's slot number`).
+#     Mutant 8a (ethrex-common gas limit bounds): Drop the `MAX_GAS_LIMIT` (2^63 - 1) cap
+#         from `child_gas_limits` in `crates/common/types/block.rs` -> killed by the
+#         `check_gas_limit` boundary table.
+#     Mutant 8b (ethrex-common access list item count): Count a slot that is read and then
+#         written twice in `BlockAccessListRecorder::record_storage_write` -> killed by the
+#         comparison of the count with the list built, on random accesses.
+#     Mutant 9a (guest witness headers): Drop the header chain check from
+#         `GuestProgramState::from_witness` in `crates/common/types/block_execution_witness.rs`
+#         -> killed by the witness attacks on the stateless guest.
+#     Mutant 9b (EIP-7918 reserve price): Apply the reserve price when the blob price is past
+#         `U256::MAX` in `calc_excess_blob_gas` in `crates/common/types/block.rs` -> killed by
+#         the arbitrary-precision oracle.
+#     Mutant 9c (LEVM blob base fee past 256 bits): Refuse every transaction of a block with
+#         one in `get_base_fee_per_blob_gas` in `crates/vm/levm/src/utils.rs` -> killed by the
+#         block with an ordinary transaction, which both guests accept.
+#     Mutant 9d (LEVM `BLOBBASEFEE`): Push 0 for a fee past 256 bits in
+#         `crates/vm/levm/src/opcode_handlers/block.rs` -> killed by the block with a
+#         transaction that runs it, which both guests refuse.
+#     Mutant 9e (LEVM system call blob base fee): Give system calls a blob base fee of 0 in
+#         `generic_system_contract_levm` in `crates/vm/backends/levm/mod.rs` -> killed by the
+#         block whose EIP-7002 contract runs `BLOBBASEFEE`, by the fee it keeps.
 
 PLANTED_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 SOUNDNESS_DIR="$(cd "$PLANTED_DIR/.." && pwd -P)"
@@ -142,6 +184,13 @@ if [[ -f "$REPO_ROOT/rust-toolchain.toml" ]] && ! command -v rustup >/dev/null 2
     fi
 fi
 
+# Drops the builds of crate `$2` in target directory `$1`, in cargo's layout by package
+# (`build/<package>/<hash>`) and in the one before it. Cargo does not tell the isolated repos
+# apart, so a mutant's build could otherwise pass for another's, or for a control's.
+purge_crate_builds() {
+    rm -rf "$1/debug/build/$2" "$1/debug/build/$2-"* "$1/debug/.fingerprint/$2-"*
+}
+
 setup_isolated_repo() {
     local dst="$1"
     rm -rf "$dst"
@@ -173,6 +222,15 @@ setup_isolated_repo() {
         "$PLANTED_TARGET_DIR/debug/deps/libethrex_soundness_"* \
         "$PLANTED_TARGET_DIR/debug/deps/ethrex_soundness_"* \
         "$PLANTED_TARGET_DIR/debug/deps/libethrex_blockchain"*
+    purge_crate_builds "$PLANTED_TARGET_DIR" ethrex-blockchain
+    # An isolated repo with a mutated crate leaves a marker that names it, also when
+    # interrupted: the next one, whose sources are older than that build, must not reuse it.
+    local marker
+    for marker in "$PLANTED_TARGET_DIR"/.mutated-*; do
+        [[ -e "$marker" ]] || continue
+        purge_crate_builds "$PLANTED_TARGET_DIR" "${marker##*/.mutated-}"
+        rm -f "$marker"
+    done
     ln -s "$REPO_ROOT/crates" "$dst/crates"
 }
 
@@ -212,6 +270,17 @@ materialize_crate_file() {
             ln -s "$item" "$cur_dst/$base"
         fi
     done
+}
+
+# Runs ethrex-common unit tests of the isolated repo `$1`, in the root workspace and a target
+# directory of its own.
+run_common_unit_tests() {
+    local dst="$1"
+    shift
+    local target_dir="$PLANTED_TARGET_DIR/root-workspace"
+    purge_crate_builds "$target_dir" ethrex-common
+    CARGO_TARGET_DIR="$target_dir" cargo test --locked --manifest-path "$dst/Cargo.toml" \
+        -p ethrex-common --lib -- --exact "$@"
 }
 
 assert_cargo_passes() {
@@ -363,6 +432,78 @@ if [[ "$HAS_TLC" == "1" ]]; then
         "^356156654 states generated, 52214775 distinct states found, 0 states left on queue\\.$" \
         bash "$RUN_TLC" "$CTRL/soundness/tla/EngineApiAndReorgCoherence.tla" "$CTRL/soundness/tla/EngineApiAndReorgCoherence.cfg"
 fi
+
+# ---------------------------------------------------------------------------
+# Control 5: EIP-6110 deposit offset/size word test (root workspace). requests.rs is
+# copied, not linked, so its fresh mtime forces a rebuild: a persistent target dir
+# must never hand this control the Mutant 5 build of ethrex-common.
+# ---------------------------------------------------------------------------
+CTRL5="$TMP_ROOT/control5"
+setup_isolated_repo "$CTRL5"
+materialize_crate_file "$CTRL5" "common/types/requests.rs"
+
+assert_cargo_passes \
+    "Control 5 (ethrex-common EIP-6110 deposit offset/size word test)" 1 \
+    "types::requests::tests::deposit_event_with_any_bit_flipped_in_an_offset_or_size_word_is_rejected" \
+    cargo test --locked --manifest-path "$CTRL5/Cargo.toml" \
+        -p ethrex-common --lib \
+        -- --exact types::requests::tests::deposit_event_with_any_bit_flipped_in_an_offset_or_size_word_is_rejected
+
+# ---------------------------------------------------------------------------
+# Control 6: branch-replay finalized-block test (root workspace). fork_choice.rs is
+# copied, not linked, so its fresh mtime forces a rebuild: a persistent target dir must
+# never hand this control the Mutant 6 build of ethrex-blockchain.
+# ---------------------------------------------------------------------------
+CTRL6="$TMP_ROOT/control6"
+setup_isolated_repo "$CTRL6"
+materialize_crate_file "$CTRL6" "blockchain/fork_choice.rs"
+
+assert_cargo_passes \
+    "Control 6 (ethrex-blockchain branch-replay finalized-block test)" 1 \
+    "fork_choice::fork_choice_soundness_tests::branch_replay_rejects_a_finalized_block_stored_on_another_branch_during_the_replay" \
+    cargo test --locked --manifest-path "$CTRL6/Cargo.toml" \
+        -p ethrex-blockchain --lib \
+        -- --exact fork_choice::fork_choice_soundness_tests::branch_replay_rejects_a_finalized_block_stored_on_another_branch_during_the_replay
+
+# ---------------------------------------------------------------------------
+# Control 7: system-call SLOTNUM test (root workspace). mod.rs is copied, not linked,
+# so its fresh mtime forces a rebuild: a persistent target dir must never hand this
+# control the Mutant 7 build of ethrex-vm.
+# ---------------------------------------------------------------------------
+CTRL7="$TMP_ROOT/control7"
+setup_isolated_repo "$CTRL7"
+materialize_crate_file "$CTRL7" "vm/backends/levm/mod.rs"
+
+assert_cargo_passes \
+    "Control 7 (ethrex-vm system-call SLOTNUM test)" 1 \
+    "backends::levm::system_call_environment_tests::system_call_slotnum_reads_header_slot_number" \
+    cargo test --locked --manifest-path "$CTRL7/Cargo.toml" \
+        -p ethrex-vm --lib \
+        -- --exact backends::levm::system_call_environment_tests::system_call_slotnum_reads_header_slot_number
+
+# ---------------------------------------------------------------------------
+# Control 8: ethrex-common gas limit bounds + access list item count (root workspace)
+# ---------------------------------------------------------------------------
+GAS_LIMIT_TEST="types::block::test::check_gas_limit_is_defined_for_every_pair"
+ITEM_COUNT_TEST="types::block_access_list::checkpoint_restore_tests::item_count_follows_any_sequence_of_accesses"
+assert_cargo_passes \
+    "Control 8 (ethrex-common gas limit bounds + access list item count)" 2 \
+    "$GAS_LIMIT_TEST,$ITEM_COUNT_TEST" \
+    run_common_unit_tests "$CTRL" "$GAS_LIMIT_TEST" "$ITEM_COUNT_TEST"
+
+# ---------------------------------------------------------------------------
+# Control 9: consensus arithmetic, witness attacks and blob base fee past 256 bits, compared
+# between the node and both stateless guests
+# ---------------------------------------------------------------------------
+BLOB_BASE_FEE_TEST="blob_base_fee_past_256_bits_is_one_rule_for_the_node_and_both_guests"
+assert_cargo_passes \
+    "Control 9 (guest_stateless_and_consensus_math arithmetic oracle + witness attacks + blob base fee past 256 bits)" 3 \
+    "p0c6_consensus_arithmetic_exhaustive_boundary_and_fuzz_oracle,p0c6_full_stack_prague_and_osaka_ethrex_guest_revm_parity_and_witness_attacks,$BLOB_BASE_FEE_TEST" \
+    cargo test --locked --manifest-path "$CTRL/soundness/Cargo.toml" \
+        -p ethrex-soundness-backend-equiv --test guest_stateless_and_consensus_math \
+        -- --exact p0c6_consensus_arithmetic_exhaustive_boundary_and_fuzz_oracle \
+        p0c6_full_stack_prague_and_osaka_ethrex_guest_revm_parity_and_witness_attacks \
+        "$BLOB_BASE_FEE_TEST"
 
 # ---------------------------------------------------------------------------
 # Mutant 1a: Protocol-ordering regression in classify_execution InvalidBlock arm
@@ -1086,8 +1227,304 @@ assert_cargo_killed \
         -p ethrex-soundness-parallel-equiv --test parallel_equiv \
         -- --exact prague_optimized_pipeline_matches_naive_serial_across_block_n_and_n_plus_1
 
+# ---------------------------------------------------------------------------
+# Mutant 5: EIP-6110 deposit offset/size words compared on their low 4 bytes only
+# ---------------------------------------------------------------------------
+M5="$TMP_ROOT/m5"
+setup_isolated_repo "$M5"
+materialize_crate_file "$M5" "common/types/requests.rs"
+
+python3 - "$M5/crates/common/types/requests.rs" <<'PY'
+import sys
+p = sys.argv[1]
+src = open(p).read()
+old = """        // An offset or a size is a 32-byte big-endian word, so its high bytes count too.
+        let word = |value: u32| {
+            let mut word = [0u8; WORD];
+            word[U32_TAIL..].copy_from_slice(&value.to_be_bytes());
+            word
+        };
+
+        // Validate Offsets & Sizes
+        for (i, (expected_offset, expected_size)) in OFFSETS.into_iter().zip(SIZES).enumerate() {
+            let offset = fixed_bytes::<WORD>(data, i * WORD)?;
+            let size = fixed_bytes::<WORD>(data, expected_offset as usize)?;
+            if offset != word(expected_offset) || size != word(expected_size) {
+                return None;
+            }
+        }"""
+new = """        // Validate Offsets & Sizes
+        for (i, (expected_offset, expected_size)) in OFFSETS.into_iter().zip(SIZES).enumerate() {
+            let offset = fixed_bytes::<WORD>(data, i * WORD)?;
+            let size = fixed_bytes::<WORD>(data, expected_offset as usize)?;
+            if offset[U32_TAIL..] != expected_offset.to_be_bytes()
+                || size[U32_TAIL..] != expected_size.to_be_bytes()
+            {
+                return None;
+            }
+        }"""
+assert src.count(old) == 1, f"expected unique offset/size word check in requests.rs, found {src.count(old)}"
+open(p, "w").write(src.replace(old, new, 1))
+PY
+
+touch "$PLANTED_TARGET_DIR/.mutated-ethrex-common"
+assert_cargo_killed \
+    "Mutant 5 (EIP-6110 deposit offset/size words compared on their low 4 bytes only)" \
+    "types::requests::tests::deposit_event_with_any_bit_flipped_in_an_offset_or_size_word_is_rejected" \
+    "field 0: offset word with bit 0 flipped" \
+    "crates/common/types/requests.rs" \
+    cargo test --locked --manifest-path "$M5/Cargo.toml" \
+        -p ethrex-common --lib \
+        -- --exact types::requests::tests::deposit_event_with_any_bit_flipped_in_an_offset_or_size_word_is_rejected
+
+# ---------------------------------------------------------------------------
+# Mutant 6: finality read after a reorg's replay placed on the chain by height alone
+# ---------------------------------------------------------------------------
+M6="$TMP_ROOT/m6"
+setup_isolated_repo "$M6"
+materialize_crate_file "$M6" "blockchain/fork_choice.rs"
+
+python3 - "$M6/crates/blockchain/fork_choice.rs" <<'PY'
+import sys
+p = sys.argv[1]
+src = open(p).read()
+old = """        let on_chain = if header.number <= pivot_number {
+            is_canonical(store, header.number, hash)?
+        } else {
+            block == head || branch.contains(&block)
+        };"""
+new = """        let on_chain = header.number <= head.0;"""
+assert src.count(old) == 1, f"expected unique replayed-chain membership check in fork_choice.rs, found {src.count(old)}"
+open(p, "w").write(src.replace(old, new, 1))
+PY
+
+assert_cargo_killed \
+    "Mutant 6 (finality read after a reorg's replay placed on the chain by height alone)" \
+    "fork_choice::fork_choice_soundness_tests::branch_replay_rejects_a_finalized_block_stored_on_another_branch_during_the_replay" \
+    "got: Ok(" \
+    "fork_choice_soundness_tests.rs" \
+    cargo test --locked --manifest-path "$M6/Cargo.toml" \
+        -p ethrex-blockchain --lib \
+        -- --exact fork_choice::fork_choice_soundness_tests::branch_replay_rejects_a_finalized_block_stored_on_another_branch_during_the_replay
+
+# ---------------------------------------------------------------------------
+# Mutant 7: System-call Environment without the header slot number (EIP-7843). Only the
+# slot_number field changes; the other fields of the Environment keep their values.
+# ---------------------------------------------------------------------------
+M7="$TMP_ROOT/m7"
+setup_isolated_repo "$M7"
+materialize_crate_file "$M7" "vm/backends/levm/mod.rs"
+
+python3 - "$M7/crates/vm/backends/levm/mod.rs" <<'PY'
+import re
+import sys
+p = sys.argv[1]
+src = open(p).read()
+start = src.index("pub fn generic_system_contract_levm(")
+end = src.index("\n}\n", start)
+body, count = re.subn(
+    r"slot_number:\s*block_header\s*\.slot_number\s*\.map\(U256::from\)\s*\.unwrap_or\(U256::zero\(\)\),",
+    "slot_number: U256::zero(),",
+    src[start:end],
+)
+assert count == 1, f"expected one system-call slot_number in levm/mod.rs, found {count}"
+open(p, "w").write(src[:start] + body + src[end:])
+PY
+
+touch "$PLANTED_TARGET_DIR/.mutated-ethrex-vm"
+assert_cargo_killed \
+    "Mutant 7 (System-call Environment without the header slot number)" \
+    "backends::levm::system_call_environment_tests::system_call_slotnum_reads_header_slot_number" \
+    "SLOTNUM in a system call must read the block header's slot number" \
+    "crates/vm/backends/levm/mod.rs" \
+    cargo test --locked --manifest-path "$M7/Cargo.toml" \
+        -p ethrex-vm --lib \
+        -- --exact backends::levm::system_call_environment_tests::system_call_slotnum_reads_header_slot_number
+
+# ---------------------------------------------------------------------------
+# Mutant 8a: Gas limits past 2^63 - 1 in crates/common/types/block.rs
+# ---------------------------------------------------------------------------
+M8A="$TMP_ROOT/m8a"
+setup_isolated_repo "$M8A"
+materialize_crate_file "$M8A" "common/types/block.rs"
+
+python3 - "$M8A/crates/common/types/block.rs" <<'PY'
+import sys
+p = sys.argv[1]
+src = open(p).read()
+old = "    let highest = center.saturating_add(max_change).min(MAX_GAS_LIMIT.into());"
+new = "    let highest = center.saturating_add(max_change).min(u64::MAX.into());"
+assert src.count(old) == 1, f"expected unique child_gas_limits cap in block.rs, found {src.count(old)}"
+open(p, "w").write(src.replace(old, new, 1))
+PY
+
+assert_cargo_killed \
+    "Mutant 8a (child gas limit past 2^63 - 1 in crates/common/types/block.rs)" \
+    "$GAS_LIMIT_TEST" \
+    "limit 9223372036854775808, parent 9223372036854775807" \
+    "" \
+    run_common_unit_tests "$M8A" "$GAS_LIMIT_TEST"
+
+# ---------------------------------------------------------------------------
+# Mutant 8b: Access list item counted twice in crates/common/types/block_access_list.rs
+# ---------------------------------------------------------------------------
+M8B="$TMP_ROOT/m8b"
+setup_isolated_repo "$M8B"
+materialize_crate_file "$M8B" "common/types/block_access_list.rs"
+
+python3 - "$M8B/crates/common/types/block_access_list.rs" <<'PY'
+import sys
+p = sys.argv[1]
+src = open(p).read()
+old = "        if prev_len == 0 && !was_read {"
+new = "        if prev_len == 0 {"
+assert src.count(old) == 1, f"expected unique new-slot check in block_access_list.rs, found {src.count(old)}"
+open(p, "w").write(src.replace(old, new, 1))
+PY
+
+assert_cargo_killed \
+    "Mutant 8b (access list item counted twice in crates/common/types/block_access_list.rs)" \
+    "$ITEM_COUNT_TEST" \
+    "items counted and items listed" \
+    "" \
+    run_common_unit_tests "$M8B" "$ITEM_COUNT_TEST"
+
+# ---------------------------------------------------------------------------
+# Mutant 9a: Unchecked witness headers in crates/common/types/block_execution_witness.rs
+# ---------------------------------------------------------------------------
+M9A="$TMP_ROOT/m9a"
+setup_isolated_repo "$M9A"
+materialize_crate_file "$M9A" "common/types/block_execution_witness.rs"
+
+python3 - "$M9A/crates/common/types/block_execution_witness.rs" <<'PY'
+import sys
+p = sys.argv[1]
+src = open(p).read()
+old = "        validate_witness_headers_chain(&block_headers, crypto)?;\n"
+assert src.count(old) == 1, f"expected unique from_witness header check, found {src.count(old)}"
+open(p, "w").write(src.replace(old, "", 1))
+PY
+
+touch "$PLANTED_TARGET_DIR/.mutated-ethrex-common"
+assert_cargo_killed \
+    "Mutant 9a (unchecked witness headers in crates/common/types/block_execution_witness.rs)" \
+    "p0c6_full_stack_prague_and_osaka_ethrex_guest_revm_parity_and_witness_attacks" \
+    "Attack 2: expected NoncontiguousBlockHeaders, got InvalidBlockHash(1)" \
+    "" \
+    cargo test --locked --manifest-path "$M9A/soundness/Cargo.toml" \
+        -p ethrex-soundness-backend-equiv --test guest_stateless_and_consensus_math \
+        -- --exact p0c6_full_stack_prague_and_osaka_ethrex_guest_revm_parity_and_witness_attacks
+
+# ---------------------------------------------------------------------------
+# Mutant 9b: EIP-7918 reserve price past U256::MAX in crates/common/types/block.rs
+# ---------------------------------------------------------------------------
+M9B="$TMP_ROOT/m9b"
+setup_isolated_repo "$M9B"
+materialize_crate_file "$M9B" "common/types/block.rs"
+
+python3 - "$M9B/crates/common/types/block.rs" <<'PY'
+import sys
+p = sys.argv[1]
+src = open(p).read()
+old = "        .is_some_and(|blob_price| execution_price > blob_price);"
+new = "        .is_none_or(|blob_price| execution_price > blob_price);"
+assert src.count(old) == 1, f"expected unique EIP-7918 comparison in block.rs, found {src.count(old)}"
+open(p, "w").write(src.replace(old, new, 1))
+PY
+
+touch "$PLANTED_TARGET_DIR/.mutated-ethrex-common"
+assert_cargo_killed \
+    "Mutant 9b (EIP-7918 reserve price past U256::MAX in crates/common/types/block.rs)" \
+    "p0c6_consensus_arithmetic_exhaustive_boundary_and_fuzz_oracle" \
+    "excess_blob_gas boundary mismatch: fork=Osaka" \
+    "" \
+    cargo test --locked --manifest-path "$M9B/soundness/Cargo.toml" \
+        -p ethrex-soundness-backend-equiv --test guest_stateless_and_consensus_math \
+        -- --exact p0c6_consensus_arithmetic_exhaustive_boundary_and_fuzz_oracle
+
+# ---------------------------------------------------------------------------
+# Mutant 9c: No transactions past a 256-bit blob base fee in crates/vm/levm/src/utils.rs
+# ---------------------------------------------------------------------------
+M9C="$TMP_ROOT/m9c"
+setup_isolated_repo "$M9C"
+materialize_crate_file "$M9C" "vm/levm/src/utils.rs"
+
+python3 - "$M9C/crates/vm/levm/src/utils.rs" <<'PY'
+import sys
+p = sys.argv[1]
+src = open(p).read()
+old = "        Err(_) => Ok(None),\n"
+new = "        Err(err) => Err(InternalError::FakeExponentialError(err).into()),\n"
+assert src.count(old) == 1, f"expected unique fee past 256 bits in utils.rs, found {src.count(old)}"
+open(p, "w").write(src.replace(old, new, 1))
+PY
+
+touch "$PLANTED_TARGET_DIR/.mutated-ethrex-levm"
+assert_cargo_killed \
+    "Mutant 9c (no transactions past a 256-bit blob base fee in crates/vm/levm/src/utils.rs)" \
+    "$BLOB_BASE_FEE_TEST" \
+    "ordinary block: " \
+    "FakeExponentialError" \
+    cargo test --locked --manifest-path "$M9C/soundness/Cargo.toml" \
+        -p ethrex-soundness-backend-equiv --test guest_stateless_and_consensus_math \
+        -- --exact "$BLOB_BASE_FEE_TEST"
+
+# ---------------------------------------------------------------------------
+# Mutant 9d: BLOBBASEFEE of a fee past 256 bits in crates/vm/levm/src/opcode_handlers/block.rs
+# ---------------------------------------------------------------------------
+M9D="$TMP_ROOT/m9d"
+setup_isolated_repo "$M9D"
+materialize_crate_file "$M9D" "vm/levm/src/opcode_handlers/block.rs"
+
+python3 - "$M9D/crates/vm/levm/src/opcode_handlers/block.rs" <<'PY'
+import sys
+p = sys.argv[1]
+src = open(p).read()
+old = "            .ok_or(InternalError::Overflow)?;\n        vm.current_call_frame.stack.push(fee)?;"
+new = "            .unwrap_or_default();\n        vm.current_call_frame.stack.push(fee)?;"
+assert src.count(old) == 1, f"expected unique BLOBBASEFEE check in block.rs, found {src.count(old)}"
+open(p, "w").write(src.replace(old, new, 1))
+PY
+
+touch "$PLANTED_TARGET_DIR/.mutated-ethrex-levm"
+assert_cargo_killed \
+    "Mutant 9d (BLOBBASEFEE of a fee past 256 bits in crates/vm/levm/src/opcode_handlers/block.rs)" \
+    "$BLOB_BASE_FEE_TEST" \
+    "builder: BLOBBASEFEE, excess blob gas" \
+    "" \
+    cargo test --locked --manifest-path "$M9D/soundness/Cargo.toml" \
+        -p ethrex-soundness-backend-equiv --test guest_stateless_and_consensus_math \
+        -- --exact "$BLOB_BASE_FEE_TEST"
+
+# ---------------------------------------------------------------------------
+# Mutant 9e: Blob base fee of system calls in crates/vm/backends/levm/mod.rs
+# ---------------------------------------------------------------------------
+M9E="$TMP_ROOT/m9e"
+setup_isolated_repo "$M9E"
+materialize_crate_file "$M9E" "vm/backends/levm/mod.rs"
+
+python3 - "$M9E/crates/vm/backends/levm/mod.rs" <<'PY'
+import sys
+p = sys.argv[1]
+src = open(p).read()
+old = "        base_blob_fee_per_gas,\n        gas_price: base_fee_per_gas,\n"
+new = "        base_blob_fee_per_gas: base_blob_fee_per_gas.and(Some(U256::zero())),\n        gas_price: base_fee_per_gas,\n"
+assert src.count(old) == 1, f"expected unique system call blob base fee in mod.rs, found {src.count(old)}"
+open(p, "w").write(src.replace(old, new, 1))
+PY
+
+touch "$PLANTED_TARGET_DIR/.mutated-ethrex-vm"
+assert_cargo_killed \
+    "Mutant 9e (blob base fee of system calls in crates/vm/backends/levm/mod.rs)" \
+    "$BLOB_BASE_FEE_TEST" \
+    "BLOBBASEFEE in a system call, excess blob gas 0" \
+    "" \
+    cargo test --locked --manifest-path "$M9E/soundness/Cargo.toml" \
+        -p ethrex-soundness-backend-equiv --test guest_stateless_and_consensus_math \
+        -- --exact "$BLOB_BASE_FEE_TEST"
+
 if [[ "$TLC_MUTANTS_RUN" == "1" ]]; then
-    echo "=== ALL 21 PLANTED MUTANTS KILLED (incl. closure control-flow, precedence, epoch-only + saturation-only fills, split overlays, recovery head + watermark rewrite, real upstream bugs P0.C6/P0.C7/P0.C8/P0.C9/P0.C10, TLC safety & isolated fairness)! Working tree untouched. ==="
+    echo "=== ALL 31 PLANTED MUTANTS KILLED (incl. closure control-flow, precedence, epoch-only + saturation-only fills, split overlays, recovery head + watermark rewrite, real upstream bugs P0.C6/P0.C7/P0.C8/P0.C9/P0.C10, EIP-6110 deposit word bounds, replayed-chain finality, system-call SLOTNUM, gas limit bounds, access list item count, guest witness headers, EIP-7918 reserve price, blob base fee past 256 bits, TLC safety & isolated fairness)! Working tree untouched. ==="
 else
-    echo "=== 18/18 RUST PLANTED MUTANTS KILLED (3 TLC mutants skipped; set REQUIRE_TLC=1 to require TLC). Working tree untouched. ==="
+    echo "=== 28/28 RUST PLANTED MUTANTS KILLED (3 TLC mutants skipped; set REQUIRE_TLC=1 to require TLC). Working tree untouched. ==="
 fi

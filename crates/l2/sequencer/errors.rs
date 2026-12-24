@@ -286,8 +286,6 @@ pub enum CommitterError {
     InternalError(#[from] ActorError),
     #[error("Retrieval Error: {0}")]
     RetrievalError(String),
-    #[error("Conversion Error: {0}")]
-    ConversionError(String),
     #[error("Unexpected Error: {0}")]
     UnexpectedError(String),
     #[error("Unreachable code reached: {0}")]
@@ -298,6 +296,8 @@ pub enum CommitterError {
     MissingBlob(u64),
     #[error("Failed to create checkpoint: {0}")]
     FailedToCreateCheckpoint(String),
+    #[error("Invalid batch: {0}")]
+    InvalidBatch(String),
     #[error("Failed to process blobs: {0}")]
     ChainError(#[from] ChainError),
     #[error("Failed due to invalid fork choice: {0}")]

@@ -32,6 +32,8 @@ SB_SKIP=(
     --skip tests::parallel_branch_bucket_update_commits_and_invalidates_on_error
     --skip tests::shared_uncommitted_root_commits_to_independent_dbs
     --skip trie_sorted::
+    --skip ordered::tests::simd_root_matches_scalar_crypto_across_sizes
+    --skip verify_range::complete_tests::range_nodes_require_a_valid_proof_and_omit_flat_rows
 )
 
 run() {

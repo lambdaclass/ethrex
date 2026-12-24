@@ -2,7 +2,7 @@
 //! Only traverse the ENR subtree. Delegated lists are outside this trust root.
 use crate::{
     peer_table::{PeerTable, PeerTableServerProtocol as _},
-    types::NodeRecord,
+    types::{NodeRecord, VerifiedNodeRecord},
 };
 use data_encoding::{BASE32_NOPAD, BASE64URL_NOPAD};
 use ethrex_blockchain::Blockchain;
@@ -19,26 +19,76 @@ use std::{
 };
 use tracing::{debug, info};
 
-const DOMAIN: &str = "snap.mainnet.ethdisco.net.";
+const SNAP_DOMAIN: &str = "snap.mainnet.ethdisco.net.";
+const ALL_DOMAIN: &str = "all.mainnet.ethdisco.net.";
+const DOMAINS: [&str; 2] = [SNAP_DOMAIN, ALL_DOMAIN];
 // ethereum/discv4-dns-lists publisher key, also pinned by geth in params/bootnodes.go.
 const KEY: &str = "AKA3AM6LPBYEUDMVNU3BSVQJ5AD45Y7YPOHJLEF6W26QOE4VTUDPE";
-const MAX_QUERIES: usize = 1_536;
-const MAX_RECORDS: usize = 1_536;
-const TOPUP_MAX_QUERIES: usize = 768;
-const TOPUP_MAX_RECORDS: usize = 768;
+const MAX_QUERIES: usize = 3_072;
+const MAX_RECORDS: usize = 2_560;
+const TOPUP_MAX_QUERIES: usize = 1_024;
+const TOPUP_MAX_RECORDS: usize = 1_024;
 const DNS_CONCURRENCY: usize = 64;
-const TARGET_HEALTHY_SNAP_PEERS: usize = 144;
+const TARGET_HEALTHY_SNAP_PEERS: usize = 192;
 /// Fast-ramp healthy snap peer floor: while below this threshold with free slots, poll DNS
-/// aggressively so a cold node reaches 120+ healthy snap peers within 2–3 minutes.
-const FAST_RAMP_HEALTHY_SNAP_PEERS: usize = 120;
-const FAST_TOPUP_INTERVAL: Duration = Duration::from_secs(5);
+/// aggressively so a cold node reaches 100+ healthy snap peers within 2–3 minutes.
+const FAST_RAMP_HEALTHY_SNAP_PEERS: usize = 160;
+const FAST_TOPUP_INTERVAL: Duration = Duration::from_secs(10);
 const TOPUP_INTERVAL: Duration = Duration::from_secs(20);
-/// Reset the dedup set once we have walked the Mainnet snap list (or whenever a walk yields zero
-/// new identities) so discovery never stalls at `submitted=0`.
-const SEEN_RESET_THRESHOLD: usize = 1_536;
+/// Minimum interval between `requeue_snap_candidates` calls so mostly-full/dead ENRs from the
+/// ~998-node snap list never flood `snap_priority_pool` every few seconds and starve fresh
+/// `all.mainnet.ethdisco.net.` / `discv4` / `discv5` peers in `connection_pool`.
+const REQUEUE_COOLDOWN: Duration = Duration::from_secs(60);
+const FAST_RAMP_REQUEUE_COOLDOWN: Duration = Duration::from_secs(45);
+const FAST_RAMP_REQUEUE_HEALTHY_FLOOR: usize = 60;
+/// Reset the dedup set once we have walked across both signed Mainnet lists (or whenever a full
+/// multi-tree walk yields zero new identities) so discovery never stalls at `submitted=0`.
+const SEEN_RESET_THRESHOLD: usize = 4_096;
 
-fn should_reset_seen_identities(submitted: usize, total_seen: usize) -> bool {
-    total_seen >= SEEN_RESET_THRESHOLD || (submitted == 0 && total_seen > 0)
+fn should_reset_seen_identities(submitted: usize, completed: bool, total_seen: usize) -> bool {
+    total_seen >= SEEN_RESET_THRESHOLD || (submitted == 0 && completed && total_seen > 0)
+}
+
+/// Allocates a fair slice of remaining `(queries, records, deadline)` to the next domain out of
+/// `rem_domains` so an early domain (e.g. `SNAP_DOMAIN` with ~1,000 leaves) can never starve
+/// subsequent domains (e.g. `ALL_DOMAIN`) on bounded top-up rounds, while any unused budget from
+/// an earlier domain automatically rolls over into later domains.
+fn allocate_domain_slice(
+    rem_queries: usize,
+    rem_records: usize,
+    now: Instant,
+    deadline: Instant,
+    rem_domains: usize,
+) -> (usize, usize, Instant) {
+    let denom = rem_domains.max(1);
+    let queries = rem_queries
+        .checked_div(denom)
+        .unwrap_or(0)
+        .max(usize::from(rem_queries > 0));
+    let records = rem_records
+        .checked_div(denom)
+        .unwrap_or(0)
+        .max(usize::from(rem_records > 0));
+    let rem_time = deadline.saturating_duration_since(now);
+    let denom_u32 = u32::try_from(denom).unwrap_or(u32::MAX);
+    let domain_deadline = now
+        .checked_add(rem_time.checked_div(denom_u32).unwrap_or(rem_time))
+        .unwrap_or(deadline)
+        .min(deadline);
+    (queries, records, domain_deadline)
+}
+
+fn should_requeue_snap_candidates(
+    last_requeue: Option<Instant>,
+    now: Instant,
+    healthy_snap_peers: usize,
+) -> bool {
+    let cooldown = if healthy_snap_peers < FAST_RAMP_REQUEUE_HEALTHY_FLOOR {
+        FAST_RAMP_REQUEUE_COOLDOWN
+    } else {
+        REQUEUE_COOLDOWN
+    };
+    last_requeue.is_none_or(|prev| now.saturating_duration_since(prev) >= cooldown)
 }
 
 fn topup_interval_for(healthy_snap_peers: usize, remaining_slots: usize) -> Duration {
@@ -77,6 +127,9 @@ struct WalkResult {
     submitted: usize,
     queries_used: usize,
     stopped_by_caller: bool,
+    /// `true` iff every targeted domain's tree traversal ran to completion without hitting
+    /// query/record/time caps or failing root authentication/lookup.
+    completed: bool,
 }
 
 #[derive(Debug, Default)]
@@ -85,17 +138,18 @@ struct DnsWalkState {
     /// round (e.g. updated IP/port) always reach `PeerTable` rather than being masked by an older
     /// record.
     seen_identities: HashMap<ethrex_common::H256, u64>,
-    /// Highest authenticated EIP-1459 root sequence for `DOMAIN` (persisted across identity dedup
-    /// resets to enforce rollback protection).
-    highest_root_seq: u64,
+    /// Highest authenticated EIP-1459 root sequence per signed domain (persisted across identity
+    /// dedup resets to enforce per-tree rollback protection).
+    highest_root_seqs: HashMap<&'static str, u64>,
 }
 
 impl DnsWalkState {
-    fn accept_root_seq(&mut self, seq: u64) -> bool {
-        if seq < self.highest_root_seq {
+    fn accept_root_seq(&mut self, domain: &'static str, seq: u64) -> bool {
+        let entry = self.highest_root_seqs.entry(domain).or_insert(0);
+        if seq < *entry {
             return false;
         }
-        self.highest_root_seq = seq;
+        *entry = seq;
         true
     }
 
@@ -122,7 +176,7 @@ fn matches_label(label: &str, txt: &str) -> bool {
     BASE32_NOPAD.encode(prefix) == label
 }
 
-fn candidate(txt: &str) -> Option<NodeRecord> {
+fn candidate(txt: &str) -> Option<VerifiedNodeRecord> {
     let bytes = BASE64URL_NOPAD
         .decode(txt.strip_prefix("enr:")?.as_bytes())
         .ok()?;
@@ -146,11 +200,10 @@ fn candidate(txt: &str) -> Option<NodeRecord> {
         || pairs.udp_port == Some(0)
         || pairs.id.as_deref() != Some("v4")
         || pairs.eth.is_none()
-        || !record.verify_signature()
     {
         return None;
     }
-    Some(record)
+    VerifiedNodeRecord::verify(record).ok()
 }
 
 async fn lookup_before(resolver: &TokioResolver, name: String, deadline: Instant) -> Vec<String> {
@@ -176,21 +229,74 @@ async fn lookup_before(resolver: &TokioResolver, name: String, deadline: Instant
         .collect()
 }
 
-async fn walk(mut emit: impl FnMut(NodeRecord) -> bool) -> usize {
+async fn walk(mut emit: impl FnMut(VerifiedNodeRecord) -> bool) -> usize {
     let mut state = DnsWalkState::default();
     let now = Instant::now();
     let deadline = now.checked_add(Duration::from_secs(30)).unwrap_or(now);
-    walk_bounded(MAX_QUERIES, MAX_RECORDS, deadline, &mut state, &mut emit)
+    walk_domains_bounded(0, MAX_QUERIES, MAX_RECORDS, deadline, &mut state, &mut emit)
         .await
         .submitted
 }
 
-async fn walk_bounded(
+async fn walk_domains_bounded(
+    start_domain_idx: usize,
     max_queries: usize,
     max_records: usize,
     deadline: Instant,
     state: &mut DnsWalkState,
-    emit: &mut impl FnMut(NodeRecord) -> bool,
+    emit: &mut impl FnMut(VerifiedNodeRecord) -> bool,
+) -> WalkResult {
+    let mut total = WalkResult {
+        completed: true,
+        ..WalkResult::default()
+    };
+    let n_domains = DOMAINS.len();
+    for offset in 0..n_domains {
+        let Some(&domain) = start_domain_idx
+            .wrapping_add(offset)
+            .checked_rem(n_domains)
+            .and_then(|idx| DOMAINS.get(idx))
+        else {
+            break;
+        };
+        let rem_domains = n_domains.saturating_sub(offset);
+        let rem_queries = max_queries.saturating_sub(total.queries_used);
+        let rem_records = max_records.saturating_sub(total.submitted);
+        let now = Instant::now();
+        if rem_queries == 0 || rem_records == 0 || now >= deadline {
+            total.completed = false;
+            break;
+        }
+        let (domain_queries, domain_records, domain_deadline) =
+            allocate_domain_slice(rem_queries, rem_records, now, deadline, rem_domains);
+        let res = walk_domain_bounded(
+            domain,
+            domain_queries,
+            domain_records,
+            domain_deadline,
+            state,
+            emit,
+        )
+        .await;
+        total.submitted = total.submitted.saturating_add(res.submitted);
+        total.queries_used = total.queries_used.saturating_add(res.queries_used);
+        total.completed &= res.completed;
+        if res.stopped_by_caller {
+            total.stopped_by_caller = true;
+            total.completed = false;
+            break;
+        }
+    }
+    total
+}
+
+async fn walk_domain_bounded(
+    domain: &'static str,
+    max_queries: usize,
+    max_records: usize,
+    deadline: Instant,
+    state: &mut DnsWalkState,
+    emit: &mut impl FnMut(VerifiedNodeRecord) -> bool,
 ) -> WalkResult {
     // Root TXT lookup consumes 1 query from `max_queries` so total logical lookups never exceed
     // the caller's exact budget.
@@ -203,7 +309,7 @@ async fn walk_bounded(
     let Ok(resolver) = builder.build() else {
         return WalkResult::default();
     };
-    let roots = lookup_before(&resolver, DOMAIN.into(), deadline).await;
+    let roots = lookup_before(&resolver, domain.into(), deadline).await;
     let mut queries_used: usize = 1;
     let mut budget = max_queries.saturating_sub(1);
     let Some((root, root_seq)) = roots.iter().find_map(|s| root_label(s, KEY)) else {
@@ -211,22 +317,22 @@ async fn walk_bounded(
             submitted: 0,
             queries_used,
             stopped_by_caller: false,
+            completed: false,
         };
     };
-    if !state.accept_root_seq(root_seq) {
-        debug!(
-            domain = DOMAIN,
-            root_seq, "Rejected rolled-back EIP-1459 DNS root"
-        );
+    if !state.accept_root_seq(domain, root_seq) {
+        debug!(domain, root_seq, "Rejected rolled-back EIP-1459 DNS root");
         return WalkResult {
             submitted: 0,
             queries_used,
             stopped_by_caller: false,
+            completed: false,
         };
     }
     let mut pending = vec![root.to_owned()];
     let mut seen = HashSet::from([root.to_owned()]);
     let mut count: usize = 0;
+    let mut had_lookup_failure = false;
     while !pending.is_empty() && budget > 0 && Instant::now() < deadline {
         // Depth-first sampling reaches leaves even in large trees.
         let take = pending.len().min(DNS_CONCURRENCY).min(budget);
@@ -237,7 +343,7 @@ async fn walk_bounded(
             .map(|label| {
                 let resolver = &resolver;
                 async move {
-                    lookup_before(resolver, format!("{label}.{DOMAIN}"), deadline)
+                    lookup_before(resolver, format!("{label}.{domain}"), deadline)
                         .await
                         .into_iter()
                         .find(|txt| matches_label(&label, txt))
@@ -248,7 +354,10 @@ async fn walk_bounded(
             if Instant::now() >= deadline {
                 break;
             }
-            let Some(txt) = reply else { continue };
+            let Some(txt) = reply else {
+                had_lookup_failure = true;
+                continue;
+            };
             if let Some(list) = txt.strip_prefix("enrtree-branch:") {
                 let mut children = list
                     .split(',')
@@ -258,16 +367,17 @@ async fn walk_bounded(
                 children.shuffle(&mut rand::thread_rng());
                 pending.extend(children);
             } else if let Some(record) = candidate(&txt) {
-                let Some(pk) = record.pairs().secp256k1 else {
+                let Some(pk) = record.record().pairs().secp256k1 else {
                     continue;
                 };
                 let identity = ethrex_common::H256::from_slice(&keccak_hash(pk.as_bytes()));
-                if state.should_emit_record(identity, record.seq) {
+                if state.should_emit_record(identity, record.record().seq) {
                     if !emit(record) {
                         return WalkResult {
                             submitted: count,
                             queries_used,
                             stopped_by_caller: true,
+                            completed: false,
                         };
                     }
                     count = count.saturating_add(1);
@@ -276,16 +386,19 @@ async fn walk_bounded(
                             submitted: count,
                             queries_used,
                             stopped_by_caller: false,
+                            completed: false,
                         };
                     }
                 }
             }
         }
     }
+    let completed = pending.is_empty() && !had_lookup_failure && Instant::now() < deadline;
     WalkResult {
         submitted: count,
         queries_used,
         stopped_by_caller: false,
+        completed,
     }
 }
 
@@ -293,8 +406,8 @@ async fn walk_bounded(
 pub(crate) async fn bootstrap(table: PeerTable) {
     let mut submitted: usize = 0;
     let task = walk(|record| {
-        // Normal peer table admission verifies the ENR again and checks the fork.
-        if table.new_contact_records(vec![record]).is_err() {
+        // The peer table takes the ENR as verified and checks the fork.
+        if table.new_verified_contact_records(vec![record]).is_err() {
             return false;
         }
         submitted = submitted.saturating_add(1);
@@ -315,6 +428,7 @@ pub(crate) async fn bootstrap(table: PeerTable) {
 pub(crate) async fn bootstrap_and_maintain(table: PeerTable, blockchain: Arc<Blockchain>) {
     let mut walk_state = DnsWalkState::default();
     let mut round: u32 = 0;
+    let mut last_requeue: Option<Instant> = None;
 
     loop {
         if blockchain.is_synced() {
@@ -337,22 +451,27 @@ pub(crate) async fn bootstrap_and_maintain(table: PeerTable, blockchain: Arc<Blo
             } else {
                 (TOPUP_MAX_QUERIES, TOPUP_MAX_RECORDS, 20)
             };
-            // Single shared round deadline across the walk and any zero-result re-probe.
+            // Single shared round deadline across both signed trees and any zero-result re-probe.
             let now = Instant::now();
             let round_deadline = now
                 .checked_add(Duration::from_secs(timeout_secs))
                 .unwrap_or(now);
 
+            let start_domain_idx = usize::try_from(round)
+                .unwrap_or(0)
+                .checked_rem(DOMAINS.len())
+                .unwrap_or(0);
             let mut submitted = 0usize;
             let first_res = {
-                let mut emit = |record: NodeRecord| {
-                    if table.new_contact_records(vec![record]).is_err() {
+                let mut emit = |record: VerifiedNodeRecord| {
+                    if table.new_verified_contact_records(vec![record]).is_err() {
                         return false;
                     }
                     submitted = submitted.saturating_add(1);
                     true
                 };
-                walk_bounded(
+                walk_domains_bounded(
+                    start_domain_idx,
                     max_queries,
                     max_records,
                     round_deadline,
@@ -362,27 +481,33 @@ pub(crate) async fn bootstrap_and_maintain(table: PeerTable, blockchain: Arc<Blo
                 .await
             };
 
-            // If the signed tree yielded zero new/newer records without caller cancellation,
-            // clear the identity dedup map (preserving the root sequence rollback guard!),
-            // re-prioritize eligible snap contacts, and re-probe strictly within the remaining
-            // round query budget and shared round deadline.
+            // Only clear the identity dedup map on a 0-submission walk when BOTH signed trees
+            // actually walked to completion (`first_res.completed`), preserving per-domain root
+            // sequence rollback guards and throttling `requeue_snap_candidates` behind
+            // `REQUEUE_COOLDOWN` so partial/budget-limited walks never thrash dedup.
             let remaining_round_queries = max_queries.saturating_sub(first_res.queries_used);
+            let requeue_now = Instant::now();
             if !first_res.stopped_by_caller
+                && first_res.completed
                 && submitted == 0
                 && !walk_state.seen_identities.is_empty()
                 && remaining_round_queries > 0
-                && Instant::now() < round_deadline
+                && requeue_now < round_deadline
             {
                 walk_state.seen_identities.clear();
-                let _ = table.requeue_snap_candidates();
-                let mut emit = |record: NodeRecord| {
-                    if table.new_contact_records(vec![record]).is_err() {
+                if should_requeue_snap_candidates(last_requeue, requeue_now, healthy_snap_peers) {
+                    last_requeue = Some(requeue_now);
+                    let _ = table.requeue_snap_candidates();
+                }
+                let mut emit = |record: VerifiedNodeRecord| {
+                    if table.new_verified_contact_records(vec![record]).is_err() {
                         return false;
                     }
                     submitted = submitted.saturating_add(1);
                     true
                 };
-                let _ = walk_bounded(
+                let _ = walk_domains_bounded(
+                    start_domain_idx,
                     remaining_round_queries,
                     max_records,
                     round_deadline,
@@ -391,9 +516,25 @@ pub(crate) async fn bootstrap_and_maintain(table: PeerTable, blockchain: Arc<Blo
                 )
                 .await;
             } else if !first_res.stopped_by_caller
-                && should_reset_seen_identities(submitted, walk_state.seen_identities.len())
+                && should_reset_seen_identities(
+                    submitted,
+                    first_res.completed,
+                    walk_state.seen_identities.len(),
+                )
             {
                 walk_state.seen_identities.clear();
+                if should_requeue_snap_candidates(last_requeue, requeue_now, healthy_snap_peers) {
+                    last_requeue = Some(requeue_now);
+                    let _ = table.requeue_snap_candidates();
+                }
+            } else if !first_res.stopped_by_caller
+                && submitted == 0
+                && should_requeue_snap_candidates(last_requeue, requeue_now, healthy_snap_peers)
+            {
+                // Decouple cooldown-bounded snap candidate requeueing from full-tree dedup resets
+                // so large stable trees (> TOPUP_MAX_QUERIES) still periodically retry previously
+                // tried snap peers after transient connection failures.
+                last_requeue = Some(requeue_now);
                 let _ = table.requeue_snap_candidates();
             }
 
@@ -416,6 +557,14 @@ pub(crate) async fn bootstrap_and_maintain(table: PeerTable, blockchain: Arc<Blo
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        peer_table::PeerTableServer,
+        types::{NodeRecordPairs, SIGNATURE_CHECKS},
+    };
+    use bytes::Bytes;
+    use ethrex_common::{H256, H264, H512, types::ForkId};
+    use ethrex_rlp::encode::RLPEncode;
+    use std::net::Ipv4Addr;
 
     #[test]
     fn authenticates_root_and_branch() {
@@ -440,29 +589,136 @@ mod tests {
         assert!(root_label("", &key).is_none());
         assert!(candidate("enr:AAAA").is_none());
 
-        // EIP-1459 root sequence rollback protection + seq-aware dedup.
+        // Per-domain EIP-1459 root sequence rollback protection + seq-aware dedup.
         let mut st = DnsWalkState::default();
-        assert!(st.accept_root_seq(10));
-        assert!(st.accept_root_seq(10));
-        assert!(!st.accept_root_seq(9));
+        assert!(st.accept_root_seq(SNAP_DOMAIN, 10));
+        assert!(st.accept_root_seq(SNAP_DOMAIN, 10));
+        assert!(!st.accept_root_seq(SNAP_DOMAIN, 9));
+        // Independent sequence tracking for `ALL_DOMAIN`.
+        assert!(st.accept_root_seq(ALL_DOMAIN, 5));
+        assert!(!st.accept_root_seq(ALL_DOMAIN, 4));
         let id = ethrex_common::H256::from_low_u64_be(42);
         assert!(st.should_emit_record(id, 1));
         assert!(!st.should_emit_record(id, 1));
         assert!(st.should_emit_record(id, 2));
-        // Clearing identity dedup preserves root sequence rollback guard.
+        // Clearing identity dedup preserves per-domain root sequence rollback guards.
         st.seen_identities.clear();
-        assert!(!st.accept_root_seq(9));
+        assert!(!st.accept_root_seq(SNAP_DOMAIN, 9));
+        assert!(!st.accept_root_seq(ALL_DOMAIN, 4));
+    }
+
+    /// The text of a validly signed record a DNS tree may list, with `quic` as an entry whose
+    /// value is given RLP-encoded.
+    fn listed_record(quic: &'static [u8]) -> String {
+        let signer = secp256k1::SecretKey::from_byte_array(&[42; 32]).unwrap();
+        let public_key = PublicKey::from_secret_key(SECP256K1, &signer).serialize();
+        let pairs = NodeRecordPairs {
+            id: Some("v4".to_string()),
+            ip: Some(Ipv4Addr::new(8, 8, 8, 8)),
+            tcp_port: Some(30303),
+            udp_port: Some(30303),
+            secp256k1: Some(H264(public_key)),
+            eth: Some(ForkId {
+                fork_hash: ethrex_common::H32([0xfc, 0x64, 0xec, 0x04]),
+                fork_next: 0,
+            }),
+            extra_fields: vec![("quic".into(), Bytes::from_static(quic))],
+            ..Default::default()
+        };
+        let mut record = NodeRecord::new_unchecked(H512::zero(), 1, pairs);
+        record.signature = record.sign_record(&signer).unwrap();
+        assert!(record.verify_signature());
+        format!("enr:{}", BASE64URL_NOPAD.encode(&record.encode_to_vec()))
+    }
+
+    #[test]
+    fn a_listed_record_with_a_non_canonical_byte_string_is_no_candidate() {
+        assert!(candidate(&listed_record(&[0x0a])).is_some());
+        // The same byte wrapped in a string, and a one-byte string in the long form.
+        assert!(candidate(&listed_record(&[0x81, 0x0a])).is_none());
+        assert!(candidate(&listed_record(&[0xb8, 0x01, 0xaa])).is_none());
+    }
+
+    /// A listed record is verified when it is read, and the peer table takes it as verified.
+    #[tokio::test]
+    async fn the_signature_of_a_listed_record_is_checked_once() {
+        let table = PeerTableServer::spawn(
+            H256::zero(),
+            10,
+            ethrex_storage::Store::new("", ethrex_storage::EngineType::InMemory).unwrap(),
+        );
+        let text = listed_record(&[0x0a]);
+
+        let before = SIGNATURE_CHECKS.get();
+        let record = candidate(&text).unwrap();
+        let node_id = record.node().node_id();
+        table.new_verified_contact_records(vec![record]).unwrap();
+        // Answered once the table has taken the record.
+        assert!(table.get_contact(node_id).await.unwrap().is_some());
+        assert_eq!(SIGNATURE_CHECKS.get() - before, 1);
+    }
+
+    #[test]
+    fn a_listed_record_with_a_bad_signature_is_no_candidate() {
+        let listed = candidate(&listed_record(&[0x0a])).unwrap();
+        let record = listed.record();
+        let forged = NodeRecord::new(record.signature, 2, record.pairs().clone()).unwrap();
+        assert!(candidate(&forged.enr_url().unwrap()).is_none());
     }
 
     #[test]
     fn seen_reset_and_fast_topup_cadence_prevent_peer_starvation() {
-        // Exhausting the signed tree (`submitted=0, total_seen>0`) MUST reset immediately.
-        assert!(should_reset_seen_identities(0, 1_000));
-        assert!(should_reset_seen_identities(10, SEEN_RESET_THRESHOLD));
-        assert!(!should_reset_seen_identities(10, 500));
-        assert!(!should_reset_seen_identities(0, 0));
+        // Exhausting both signed trees (`submitted=0, completed=true, total_seen>0`) MUST reset.
+        assert!(should_reset_seen_identities(0, true, 1_000));
+        // An incomplete (budget/deadline-limited) 0-submission walk MUST preserve `seen_identities`.
+        assert!(!should_reset_seen_identities(0, false, 1_000));
+        assert!(should_reset_seen_identities(
+            10,
+            false,
+            SEEN_RESET_THRESHOLD
+        ));
+        assert!(!should_reset_seen_identities(10, true, 500));
+        assert!(!should_reset_seen_identities(0, true, 0));
 
-        // While starved (< FAST_RAMP_HEALTHY_SNAP_PEERS with open slots), top up every 5s.
+        // Per-domain budget slicing reserves half for the second domain and rolls unused budget over.
+        let t0 = Instant::now();
+        let deadline = t0 + Duration::from_secs(20);
+        let (q1, r1, d1) = allocate_domain_slice(1024, 512, t0, deadline, 2);
+        assert_eq!(q1, 512);
+        assert_eq!(r1, 256);
+        assert_eq!(d1, t0 + Duration::from_secs(10));
+        // If domain 1 only used 200 queries, domain 2 gets the full 824 remaining queries.
+        let (q2, r2, d2) =
+            allocate_domain_slice(824, 412, t0 + Duration::from_secs(3), deadline, 1);
+        assert_eq!(q2, 824);
+        assert_eq!(r2, 412);
+        assert_eq!(d2, deadline);
+
+        // Requeue throttling prevents 998 dead snap ENRs from flooding `snap_priority_pool`,
+        // using a 45s cooldown while starved (< 60 healthy snap peers) and 60s once ramped.
+        assert!(should_requeue_snap_candidates(None, t0, 10));
+        assert!(!should_requeue_snap_candidates(
+            Some(t0),
+            t0 + Duration::from_secs(30),
+            10
+        ));
+        assert!(should_requeue_snap_candidates(
+            Some(t0),
+            t0 + FAST_RAMP_REQUEUE_COOLDOWN,
+            10
+        ));
+        assert!(!should_requeue_snap_candidates(
+            Some(t0),
+            t0 + FAST_RAMP_REQUEUE_COOLDOWN,
+            FAST_RAMP_REQUEUE_HEALTHY_FLOOR
+        ));
+        assert!(should_requeue_snap_candidates(
+            Some(t0),
+            t0 + REQUEUE_COOLDOWN,
+            FAST_RAMP_REQUEUE_HEALTHY_FLOOR
+        ));
+
+        // While starved (< FAST_RAMP_HEALTHY_SNAP_PEERS with open slots), top up at fast cadence.
         assert_eq!(topup_interval_for(10, 90), FAST_TOPUP_INTERVAL);
         assert_eq!(
             topup_interval_for(FAST_RAMP_HEALTHY_SNAP_PEERS - 1, 10),

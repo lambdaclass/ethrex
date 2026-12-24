@@ -31,25 +31,7 @@ pub async fn run_tests(tests: Vec<Test>) -> Result<(), RunnerError> {
     let mut failing_tests = 0;
     let mut total_run = 0;
 
-    //Test with the Fusaka tests that should pass. TODO: Once we've implemented all the Fusaka EIPs this should be removed
-    //EIPs should be added as strings in the format 'eip-XXXX'
-    let fusaka_eips_to_test: Vec<&str> =
-        vec!["eip-7594", "eip-7939", "eip-7918", "eip-7892", "eip-7883"];
-
     for test in tests {
-        // Fusaka EIP allowlist only applies when `_info.reference_spec` is
-        // present. Fixtures without it (e.g. goevmlab-generated) bypass the
-        // filter so they aren't silently dropped just because we can't read
-        // the EIP list.
-        if test.path.to_str().unwrap().contains("osaka")
-            && let Some(spec) = test
-                ._info
-                .as_ref()
-                .and_then(|info| info.reference_spec.as_deref())
-            && !fusaka_eips_to_test.iter().any(|eip| spec.contains(eip))
-        {
-            continue;
-        }
         run_test(
             &test,
             &mut passing_tests,
@@ -296,12 +278,8 @@ pub fn tx_from_fields(test_case: &TestCase) -> Result<Transaction, RunnerError> 
                 .collect(),
             chain_id,
             nonce,
-            max_priority_fee_per_gas: test_case
-                .max_priority_fee_per_gas
-                .unwrap()
-                .try_into()
-                .unwrap(),
-            max_fee_per_gas: test_case.max_fee_per_gas.unwrap().try_into().unwrap(),
+            max_priority_fee_per_gas: test_case.max_priority_fee_per_gas.unwrap(),
+            max_fee_per_gas: test_case.max_fee_per_gas.unwrap(),
             gas_limit: test_case.gas,
             ..Default::default()
         })
@@ -309,12 +287,8 @@ pub fn tx_from_fields(test_case: &TestCase) -> Result<Transaction, RunnerError> 
         Transaction::EIP4844Transaction(EIP4844Transaction {
             chain_id,
             nonce,
-            max_priority_fee_per_gas: test_case
-                .max_priority_fee_per_gas
-                .unwrap()
-                .try_into()
-                .unwrap(),
-            max_fee_per_gas: test_case.max_fee_per_gas.unwrap().try_into().unwrap(),
+            max_priority_fee_per_gas: test_case.max_priority_fee_per_gas.unwrap(),
+            max_fee_per_gas: test_case.max_fee_per_gas.unwrap(),
             gas: test_case.gas,
             to: match to {
                 TxKind::Call(to) => to,
@@ -334,8 +308,8 @@ pub fn tx_from_fields(test_case: &TestCase) -> Result<Transaction, RunnerError> 
         Transaction::EIP1559Transaction(EIP1559Transaction {
             chain_id,
             nonce,
-            max_priority_fee_per_gas: max_priority_fee_per_gas.try_into().unwrap(),
-            max_fee_per_gas: max_fee_per_gas.try_into().unwrap(),
+            max_priority_fee_per_gas,
+            max_fee_per_gas,
             gas_limit: test_case.gas,
             to,
             value,

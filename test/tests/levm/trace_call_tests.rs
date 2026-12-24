@@ -9,7 +9,9 @@
 
 use super::test_db::TestDatabase;
 use bytes::Bytes;
-use ethrex_common::tracing::{PrestateResult, StructLoggerEmit, StructLoggerResult};
+use ethrex_common::tracing::{
+    CallTraceFrame, PrestateResult, StructLoggerEmit, StructLoggerResult,
+};
 use ethrex_common::{
     Address, H256, U256,
     types::{
@@ -399,6 +401,99 @@ fn trace_call_calls_decodes_revert_reason() {
     assert!(!frame.output.is_empty(), "revert data must be surfaced");
 }
 
+/// Bytecode that CODECOPYs a trailing `payload` into memory and REVERTs it.
+fn revert_with_payload_bytecode(payload: &[u8]) -> Vec<u8> {
+    let len = u8::try_from(payload.len()).expect("payload fits in one PUSH1");
+    // 12-byte prologue: CODECOPY(dest=0, off=0x0c, len); REVERT(0, len).
+    let mut code = vec![
+        0x60, len, // PUSH1 len
+        0x60, 0x0c, // PUSH1 12   (code offset where payload starts)
+        0x60, 0x00, // PUSH1 0    (dest)
+        0x39, // CODECOPY
+        0x60, len, // PUSH1 len
+        0x60, 0x00, // PUSH1 0
+        0xfd, // REVERT
+    ];
+    code.extend_from_slice(payload);
+    code
+}
+
+/// ABI-encoded `Error(string)` with `message` (at most 32 bytes): selector, offset
+/// (0x20), length, data padded to one word.
+fn error_string_payload(message: &[u8]) -> Vec<u8> {
+    let mut payload = vec![0x08, 0xc3, 0x79, 0xa0];
+    let mut word = [0u8; 32];
+    word[31] = 0x20;
+    payload.extend_from_slice(&word);
+    word[31] = u8::try_from(message.len()).expect("message fits in one word");
+    payload.extend_from_slice(&word);
+    let mut data = [0u8; 32];
+    data[..message.len()].copy_from_slice(message);
+    payload.extend_from_slice(&data);
+    payload
+}
+
+/// Traces a call into a contract that reverts with `payload` and returns the top frame.
+fn trace_revert(payload: &[u8]) -> CallTraceFrame {
+    let mut db = db_with_contract(revert_with_payload_bytecode(payload));
+    let header = default_header();
+    let tx = call_tx();
+
+    let mut trace = LEVM::trace_call_calls(
+        &mut db,
+        &header,
+        &tx,
+        false,
+        false,
+        0,
+        VMType::L1,
+        &NativeCrypto,
+    )
+    .expect("trace_call_calls should succeed");
+    trace.remove(0)
+}
+
+/// A `Panic(uint256)` revert is reported with geth's description of its code: 0x00 is
+/// the generic panic and 0x11 the arithmetic underflow or overflow panic.
+#[test]
+fn trace_call_calls_decodes_panic_revert_reason() {
+    for (panic_code, reason) in [
+        (0x00, "generic panic"),
+        (0x11, "arithmetic underflow or overflow"),
+    ] {
+        let mut payload = vec![0x4e, 0x48, 0x7b, 0x71];
+        let mut code = [0u8; 32];
+        code[31] = panic_code;
+        payload.extend_from_slice(&code);
+
+        let frame = trace_revert(&payload);
+        assert_eq!(frame.error.as_deref(), Some("execution reverted"));
+        assert_eq!(
+            frame.revert_reason.as_deref(),
+            Some(reason),
+            "Panic({panic_code:#04x})"
+        );
+    }
+}
+
+/// An `Error(string)` revert with an empty message carries no reason, so the frame
+/// must not report a `revertReason`, not even an empty one.
+#[test]
+fn trace_call_calls_omits_empty_error_revert_reason() {
+    let frame = trace_revert(&error_string_payload(b""));
+    assert_eq!(frame.error.as_deref(), Some("execution reverted"));
+    assert!(frame.revert_reason.is_none());
+    let json = serde_json::to_value(&frame).expect("serialize");
+    assert!(json.get("revertReason").is_none());
+}
+
+/// An `Error(string)` revert with a non-empty message still reports that message.
+#[test]
+fn trace_call_calls_keeps_non_empty_error_revert_reason() {
+    let frame = trace_revert(&error_string_payload(b"x"));
+    assert_eq!(frame.revert_reason.as_deref(), Some("x"));
+}
+
 /// A non-revert exceptional halt maps to geth's error wording. `INVALID` (0xfe) →
 /// `"invalid opcode"`, with no output/revertReason surfaced.
 #[test]
@@ -455,6 +550,41 @@ fn trace_call_calls_log_index_is_block_absolute() {
     assert_eq!(logs.len(), 2, "both LOG0s captured");
     assert_eq!((logs[0].index, logs[0].position), (5, 0));
     assert_eq!((logs[1].index, logs[1].position), (6, 0));
+}
+
+/// A log's `index` and `position` are hex quantities on the wire, like `gas` and
+/// `gasUsed`. Two `LOG0`s traced with base 10 must serialize as `"0xa"` and `"0xb"`.
+#[test]
+fn trace_call_calls_serializes_log_index_and_position_as_hex() {
+    // PUSH1 0 PUSH1 0 LOG0  (x2)  STOP
+    let bytecode = vec![
+        0x60, 0x00, 0x60, 0x00, 0xa0, // LOG0
+        0x60, 0x00, 0x60, 0x00, 0xa0, // LOG0
+        0x00, // STOP
+    ];
+    let mut db = db_with_contract(bytecode);
+    let header = default_header();
+    let tx = call_tx();
+
+    let trace = LEVM::trace_call_calls(
+        &mut db,
+        &header,
+        &tx,
+        false,
+        /* with_log */ true,
+        /* log_index_base */ 10,
+        VMType::L1,
+        &NativeCrypto,
+    )
+    .expect("trace_call_calls should succeed");
+
+    let json = serde_json::to_value(&trace[0]).expect("serialize");
+    let logs = json["logs"].as_array().expect("logs is an array");
+    assert_eq!(logs.len(), 2, "both LOG0s captured");
+    assert_eq!(logs[0]["index"], "0xa");
+    assert_eq!(logs[0]["position"], "0x0");
+    assert_eq!(logs[1]["index"], "0xb");
+    assert_eq!(logs[1]["position"], "0x0");
 }
 
 /// `CALLDATASIZE; PUSH1 child; JUMPI; CALL(self, 1 byte); POP; LOG0; STOP;
@@ -978,4 +1108,82 @@ fn trace_call_calls_amsterdam_subframe_omits_eip8037_fields() {
             "{absent} must be omitted on a sub-frame"
         );
     }
+}
+
+/// `CREATE(value=1, offset=0, size=0); POP; STOP` run by `CONTRACT`, whose balance is
+/// zero, so the CREATE fails its balance check before any init code runs.
+fn create_without_balance_bytecode() -> Vec<u8> {
+    vec![
+        0x60, 0x00, // PUSH1 0  size
+        0x60, 0x00, // PUSH1 0  offset
+        0x60, 0x01, // PUSH1 1  value
+        0xf0, // CREATE
+        0x50, // POP
+        0x00, // STOP
+    ]
+}
+
+/// Before Amsterdam a CREATE that fails its balance check is reported as a sub-frame
+/// with zero gas used and the insufficient balance error.
+#[test]
+fn trace_call_calls_pre_amsterdam_reports_create_failing_balance_check() {
+    let mut db = db_with_contract(create_without_balance_bytecode());
+    let header = default_header();
+    let tx = call_tx();
+
+    let trace = LEVM::trace_call_calls(
+        &mut db,
+        &header,
+        &tx,
+        false,
+        false,
+        0,
+        VMType::L1,
+        &NativeCrypto,
+    )
+    .expect("trace_call_calls should succeed");
+
+    let top = &trace[0];
+    assert!(
+        top.error.is_none(),
+        "top call must succeed: {:?}",
+        top.error
+    );
+    assert_eq!(top.calls.len(), 1, "the failed CREATE is reported");
+    let create = &top.calls[0];
+    assert_eq!(create.gas_used, 0);
+    assert_eq!(
+        create.error.as_deref(),
+        Some("insufficient balance for transfer")
+    );
+}
+
+/// Since Amsterdam (EIP-8037) the CREATE opcode makes the balance check itself, so a
+/// CREATE that fails it is not reported as a frame.
+#[test]
+fn trace_call_calls_amsterdam_omits_create_failing_balance_check() {
+    let mut db = amsterdam_db_for_gas_breakdown(create_without_balance_bytecode(), &[]);
+    let header = amsterdam_header();
+    let tx = call_tx();
+
+    let trace = LEVM::trace_call_calls(
+        &mut db,
+        &header,
+        &tx,
+        false,
+        false,
+        0,
+        VMType::L1,
+        &NativeCrypto,
+    )
+    .expect("trace_call_calls should succeed");
+
+    assert_eq!(trace.len(), 1, "only the top frame is returned");
+    let top = &trace[0];
+    assert!(
+        top.error.is_none(),
+        "top call must succeed: {:?}",
+        top.error
+    );
+    assert!(top.calls.is_empty(), "the failed CREATE reports no frame");
 }

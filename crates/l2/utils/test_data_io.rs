@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used)]
 #![allow(clippy::expect_used)]
 
-use ethrex_common::types::{Block, Genesis};
+use ethrex_common::types::{Block, Genesis, GenesisError};
 use ethrex_rlp::{decode::RLPDecode, encode::RLPEncode};
 use ethrex_storage::Store;
 use tracing::info;
@@ -9,7 +9,7 @@ use tracing::info;
 use std::{
     fs::File,
     io::{BufReader, Read as _, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 
 // From cmd/ethrex
@@ -19,9 +19,8 @@ pub fn read_chain_file(chain_rlp_path: &str) -> Vec<Block> {
 }
 
 // From cmd/ethrex
-pub fn read_genesis_file(genesis_file_path: &str) -> Genesis {
-    let genesis_file = std::fs::File::open(genesis_file_path).expect("Failed to open genesis file");
-    _genesis_file(genesis_file).expect("Failed to decode genesis file")
+pub fn read_genesis_file(genesis_file_path: &str) -> Result<Genesis, GenesisError> {
+    Genesis::try_from(Path::new(genesis_file_path))
 }
 
 /// Generates a `test.rlp` file for use by the prover during testing.
@@ -65,10 +64,4 @@ fn _chain_file(file: File) -> Result<Vec<Block>, Box<dyn std::error::Error>> {
         buf = rest.to_vec();
     }
     Ok(blocks)
-}
-
-// From cmd/ethrex/decode.rs
-fn _genesis_file(file: File) -> Result<Genesis, serde_json::Error> {
-    let genesis_reader = BufReader::new(file);
-    serde_json::from_reader(genesis_reader)
 }

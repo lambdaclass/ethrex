@@ -36,6 +36,7 @@ use ethrex_p2p::{
     rlpx::initiator::RLPxInitiator,
     sync::{BackfillConfig, HistoryChain, SyncMode},
     sync_manager::SyncManager,
+    tx_broadcaster::TxBroadcaster,
     types::{LocalNode, NetworkConfig, Node, NodeRecord, SharedLocalNode},
 };
 use ethrex_storage::{EngineType, Store};
@@ -44,7 +45,7 @@ use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
 use secp256k1::SecretKey;
 use serde_json::{Value, value::RawValue};
 use spawned_concurrency::tasks::ActorRef;
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use std::{collections::HashSet, net::SocketAddr, str::FromStr};
 use tokio::sync::Mutex as TokioMutex;
@@ -98,7 +99,7 @@ fn test_header(block_num: u64) -> BlockHeader {
     }
 }
 
-async fn add_blocks_with_transactions(
+pub async fn add_blocks_with_transactions(
     storage: &Store,
     block_count: u64,
     txs_per_block: Vec<Transaction>,
@@ -124,7 +125,7 @@ async fn add_blocks_with_transactions(
         .unwrap();
 }
 
-fn legacy_tx_for_test(nonce: u64) -> Transaction {
+pub(crate) fn legacy_tx_for_test(nonce: u64) -> Transaction {
     Transaction::LegacyTransaction(LegacyTransaction {
         nonce,
         gas_price: U256::from(nonce) * U256::from(BASE_PRICE_IN_WEI),
@@ -146,11 +147,11 @@ fn eip1559_tx_for_test(nonce: u64) -> Transaction {
     Transaction::EIP1559Transaction(EIP1559Transaction {
         chain_id: 1,
         nonce,
-        max_fee_per_gas: nonce * BASE_PRICE_IN_WEI,
+        max_fee_per_gas: U256::from(nonce * BASE_PRICE_IN_WEI),
         // This is less than gas_price in legacy txs because we should add base_fee to it
         // base_fee is 10^9, so (nonce - 1) * 10^9 + base_fee equals the legacy gas_price
         // for the same nonce. For consistency, we use the same value here.
-        max_priority_fee_per_gas: (nonce - 1) * BASE_PRICE_IN_WEI,
+        max_priority_fee_per_gas: U256::from((nonce - 1) * BASE_PRICE_IN_WEI),
         gas_limit: 10000,
         to: TxKind::Create,
         value: 100.into(),
@@ -159,6 +160,15 @@ fn eip1559_tx_for_test(nonce: u64) -> Transaction {
         signature_y_parity: 1u8.into(),
         signature_r: U256::default(),
         signature_s: U256::default(),
+        ..Default::default()
+    })
+}
+
+/// An EIP-1559 transaction that offers `tip` and any fee cap.
+pub fn tx_with_tip(tip: U256) -> Transaction {
+    Transaction::EIP1559Transaction(EIP1559Transaction {
+        max_priority_fee_per_gas: tip,
+        max_fee_per_gas: U256::MAX,
         ..Default::default()
     })
 }
@@ -241,7 +251,7 @@ pub fn example_local_node_record() -> NodeRecord {
 pub fn example_shared_local_node() -> SharedLocalNode {
     let node = example_p2p_node();
     let record = example_local_node_record();
-    Arc::new(RwLock::new(LocalNode { node, record }))
+    SharedLocalNode::new(LocalNode { node, record })
 }
 
 // Util to start an api for testing on ports 8500 and 8501,
@@ -334,11 +344,37 @@ pub struct TestContext {
     /// `Option` so `Drop` can release the context strictly before joining.
     context: Option<RpcApiContext>,
     executor: Option<std::thread::JoinHandle<()>>,
+    /// `None` for a context without P2P.
+    p2p: Option<P2pTasks>,
+}
+
+/// The tasks behind a context's dummy sync manager and peer handlers.
+///
+/// Dropping the handles to an actor does not end it, because its own task keeps its mailbox
+/// open. Unless stopped, the actors keep their stores and their P2P contexts' broadcast
+/// buffers (megabytes each) until the test's runtime ends, which adds up in a test that
+/// builds a context per request.
+struct P2pTasks {
+    sync_cancel: CancellationToken,
+    /// The sync manager's peers and the context's own.
+    peers: [(PeerHandler, ActorRef<TxBroadcaster>); 2],
+}
+
+impl P2pTasks {
+    /// Tells every task to stop, without waiting: each ends when the runtime next polls it.
+    fn stop(&self) {
+        self.sync_cancel.cancel();
+        for (peer_handler, tx_broadcaster) in &self.peers {
+            peer_handler.initiator.child_handle().stop();
+            tx_broadcaster.child_handle().stop();
+            peer_handler.peer_table.child_handle().stop();
+        }
+    }
 }
 
 impl TestContext {
     /// Consume the guard and return the inner context, leaving the
-    /// `block_executor` thread detached.
+    /// `block_executor` thread detached and the P2P tasks running.
     ///
     /// For the rare test that must *own* an [`RpcApiContext`] by value — e.g. to
     /// embed it in another struct — where holding the guard alongside it would
@@ -347,6 +383,8 @@ impl TestContext {
     pub fn into_detached(mut self) -> RpcApiContext {
         // Dropping the handle detaches the thread; `Drop` then has nothing to join.
         self.executor = None;
+        // The returned context still uses these tasks, so `Drop` must not stop them.
+        self.p2p = None;
         self.context
             .take()
             .expect("TestContext is only taken apart in Drop")
@@ -382,6 +420,9 @@ pub const TEARDOWN_JOIN_TIMEOUT: std::time::Duration = std::time::Duration::from
 
 impl Drop for TestContext {
     fn drop(&mut self) {
+        if let Some(p2p) = self.p2p.take() {
+            p2p.stop();
+        }
         // Order matters: the executor loop ends when its last sender goes away, so
         // the context has to be released before the join can return.
         drop(self.context.take());
@@ -420,9 +461,30 @@ impl Drop for TestContext {
 }
 
 pub async fn default_context_with_storage(storage: Store) -> TestContext {
-    let syncer = Some(Arc::new(dummy_sync_manager().await));
-    let peer_handler = Some(dummy_peer_handler(storage.clone()).await);
-    context_with(storage, syncer, peer_handler, None)
+    context_with_p2p(storage, None).await
+}
+
+/// A context with a dummy sync manager and peer handler, whose tasks stop when it drops.
+async fn context_with_p2p(
+    storage: Store,
+    dequeue_gate: Option<Arc<ExecutorDequeueGateState>>,
+) -> TestContext {
+    let sync_store = Store::new("", EngineType::InMemory).expect("Failed to start Store Engine");
+    let sync_peers = dummy_peers(sync_store).await;
+    let sync_cancel = CancellationToken::new();
+    let syncer = dummy_sync_manager_with(sync_peers.0.clone(), sync_cancel.clone()).await;
+    let peers = dummy_peers(storage.clone()).await;
+    let mut context = context_with(
+        storage,
+        Some(Arc::new(syncer)),
+        Some(peers.0.clone()),
+        dequeue_gate,
+    );
+    context.p2p = Some(P2pTasks {
+        sync_cancel,
+        peers: [sync_peers, peers],
+    });
+    context
 }
 
 /// Test-only handle that pauses `block_executor` *before* calling `blocking_recv()` on the
@@ -485,14 +547,12 @@ impl Drop for ExecutorGate {
 /// Like [`default_context_with_storage`], returning an [`ExecutorGate`] to deterministically
 /// pause `block_executor` before `blocking_recv()`.
 pub async fn default_context_with_gated_executor(storage: Store) -> (TestContext, ExecutorGate) {
-    let syncer = Some(Arc::new(dummy_sync_manager().await));
-    let peer_handler = Some(dummy_peer_handler(storage.clone()).await);
     let gate_state = Arc::new(ExecutorDequeueGateState {
         paused: std::sync::Mutex::new((false, false, false)),
         condvar: std::sync::Condvar::new(),
         entered_notify: tokio::sync::Notify::new(),
     });
-    let ctx = context_with(storage, syncer, peer_handler, Some(Arc::clone(&gate_state)));
+    let ctx = context_with_p2p(storage, Some(Arc::clone(&gate_state))).await;
     (ctx, ExecutorGate { state: gate_state })
 }
 
@@ -545,6 +605,7 @@ fn context_with(
     TestContext {
         context: Some(context),
         executor: Some(executor),
+        p2p: None,
     }
 }
 
@@ -585,6 +646,16 @@ pub async fn dummy_sync_manager_with(
 pub async fn dummy_peer_handler(store: Store) -> PeerHandler {
     let peer_table = PeerTableServer::spawn(H256::random(), TARGET_PEERS, store);
     PeerHandler::new(peer_table.clone(), dummy_actor(peer_table).await)
+}
+
+/// [`dummy_peer_handler`] and the transaction broadcaster its P2P context spawns, which the
+/// handler gives no access to, for a caller that stops them.
+async fn dummy_peers(store: Store) -> (PeerHandler, ActorRef<TxBroadcaster>) {
+    let peer_table = PeerTableServer::spawn(H256::random(), TARGET_PEERS, store);
+    let p2p_context = dummy_p2p_context(peer_table.clone()).await;
+    let tx_broadcaster = p2p_context.tx_broadcaster.clone();
+    let peer_handler = PeerHandler::new(peer_table, RLPxInitiator::spawn(p2p_context));
+    (peer_handler, tx_broadcaster)
 }
 
 /// Creates a dummy RLPx initiator actor for tests
@@ -739,6 +810,29 @@ pub async fn spawn_authrpc_server_with_timeouts(
         .unwrap()
     });
     AuthRpcTestServer { addr, stop, task }
+}
+
+/// Starts a JSON-RPC server that answers each of the methods in `results` with the result it
+/// is paired with, and no other. Returns its URL.
+pub async fn spawn_fixed_result_server(results: &[(&'static str, Value)]) -> reqwest::Url {
+    let results: std::collections::HashMap<_, _> = results.iter().cloned().collect();
+    let answer = move |axum::Json(request): axum::Json<Value>| async move {
+        let method = request["method"].as_str().unwrap();
+        let answer = match results.get(method) {
+            Some(result) => serde_json::json!({"id": 1, "jsonrpc": "2.0", "result": result}),
+            None => serde_json::json!({
+                "id": 1,
+                "jsonrpc": "2.0",
+                "error": {"code": -32601, "message": format!("{method} is not served")},
+            }),
+        };
+        axum::Json(answer)
+    };
+    let router = axum::Router::new().route("/", axum::routing::post(answer));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    format!("http://{addr}").parse().unwrap()
 }
 
 /// POST `body` to an Auth-RPC server, returning the HTTP status and the response text.
@@ -906,7 +1000,14 @@ pub const GET_BLOBS_V1_REQUEST_MAX_SIZE: usize =
 /// Shim over the crate-private `engine::fork_choice::parse_v4`.
 pub fn parse_v4(
     params: &Option<Vec<Value>>,
-) -> Result<(ForkChoiceState, Option<PayloadAttributesV4>, Option<u128>), RpcErr> {
+) -> Result<
+    (
+        ForkChoiceState,
+        crate::engine::fork_choice::ParsedPayloadAttributes<PayloadAttributesV4>,
+        Option<u128>,
+    ),
+    RpcErr,
+> {
     crate::engine::fork_choice::parse_v4(&raw_params(params))
 }
 
@@ -1104,4 +1205,57 @@ pub fn blobs_v4_request(
         versioned_blob_hashes,
         indices_bitarray,
     }
+}
+
+/// Executes an empty block on `parent` straight into EthrexDB, as block import does, gives it a
+/// state root of its own, and makes it canonical.
+#[cfg(feature = "ethrexdb")]
+pub async fn add_ethrexdb_block(storage: &Store, parent: &BlockHeader) -> BlockHeader {
+    use ethrex_common::types::{AccountInfo, AccountUpdate};
+
+    let number = parent.number + 1;
+    let mut update = AccountUpdate::new(Address::repeat_byte(0xe7));
+    update.info = Some(AccountInfo {
+        balance: U256::from(number),
+        ..Default::default()
+    });
+    let updates = [update];
+    let state_root = storage
+        .preview_flat_v2_state_root(parent.number, parent.hash(), parent.state_root, &updates)
+        .unwrap()
+        .expect("parent state is held");
+    let header = BlockHeader {
+        hash: Default::default(),
+        parent_hash: parent.hash(),
+        number,
+        state_root,
+        timestamp: parent.timestamp + 12,
+        gas_used: 0,
+        ..parent.clone()
+    };
+    let hash = header.hash();
+    storage
+        .add_block(Block::new(header.clone(), BlockBody::default()))
+        .await
+        .unwrap();
+    {
+        let _v2_guard = storage.lock_v2_branch_mutation().unwrap();
+        storage
+            .commit_flat_v2_block(
+                parent.number,
+                parent.hash(),
+                parent.state_root,
+                number,
+                hash,
+                None,
+                &updates,
+            )
+            .unwrap();
+    }
+    storage.advance_flushed_upto(number).unwrap();
+    storage
+        .forkchoice_update(vec![], number, hash, None, None)
+        .await
+        .unwrap();
+    header
 }

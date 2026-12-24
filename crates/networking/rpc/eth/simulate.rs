@@ -7,20 +7,19 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use bytes::Bytes;
 use ethrex_blockchain::{
     Blockchain,
     simulate::{
         MAX_SIMULATE_BLOCKS, SimBlockOverrides, SimulatedBlock, SimulatedCallError,
-        SimulationBlockSpec, SimulationError, SimulationRequest,
+        SimulatedCallResult, SimulationBlockSpec, SimulationError, SimulationRequest,
     },
 };
-use ethrex_common::types::{ChainConfig, GenericTransaction};
-use ethrex_common::{H256, serde_utils};
+use ethrex_common::H256;
+use ethrex_common::types::{Block, ChainConfig, GenericTransaction, Transaction};
 use ethrex_crypto::NativeCrypto;
 use ethrex_vm::TxValidationError;
 use ethrex_vm::backends::VMType;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer, ser::SerializeMap};
 use serde_json::{Value, value::RawValue};
 
 use ethrex_rlp::encode::RLPEncode;
@@ -28,12 +27,13 @@ use ethrex_rlp::encode::RLPEncode;
 use crate::{
     rpc::{RpcApiContext, RpcHandler, TypedRpcHandler},
     types::{
-        block::{BlockBodyWrapper, FullBlockBody, RpcBlock},
+        block::{BLOCK_FIXED_JSON_LEN_BOUND, WITHDRAWAL_JSON_LEN_BOUND},
         block_identifier::{BlockIdentifier, BlockIdentifierOrHash},
         block_override::BlockOverrideSet,
-        receipt::RpcLog,
+        flat::{HexBytes, HexU64, ListOf, serialize_block_header_fields},
+        receipt::RpcLogRef,
         state_override::StateOverrideSet,
-        transaction::RpcTransaction,
+        transaction::RpcTransactionRef,
     },
     utils::RpcErr,
 };
@@ -75,44 +75,229 @@ pub struct BlockStateCall {
     pub calls: Vec<GenericTransaction>,
 }
 
-/// One simulated block in the response: the `eth_getBlockByHash` shape
-/// extended with per-call results.
-///
-/// Serialize-only: flattening `RpcBlock` (which itself flattens an untagged
-/// body enum) is only fragile in the Deserialize direction, so this type must
-/// never derive `Deserialize`.
-#[derive(Debug, Serialize)]
-pub struct RpcSimulatedBlock {
-    #[serde(flatten)]
-    pub block: RpcBlock,
-    pub calls: Vec<SimulateCallResult>,
+/// The simulated blocks as the response has them, serialized straight from what the engine
+/// returned: each block as `eth_getBlockByHash` gives one, with its `calls` after it.
+struct StreamingSimulatedBlocks<'a> {
+    blocks: &'a [SimulatedBlock],
+    /// Whether blocks have their transactions whole or as hashes.
+    full_transactions: bool,
 }
 
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SimulateCallResult {
-    /// "0x1" success / "0x0" failure.
-    #[serde(with = "serde_utils::bool")]
-    pub status: bool,
-    #[serde(with = "serde_utils::bytes")]
-    pub return_data: Bytes,
-    #[serde(with = "serde_utils::u64::hex_str")]
-    pub gas_used: u64,
-    /// Gas consumed before refunds.
-    #[serde(with = "serde_utils::u64::hex_str")]
-    pub max_used_gas: u64,
-    /// Always serialized; empty for failed calls.
-    pub logs: Vec<RpcLog>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub error: Option<SimulateCallErrorJson>,
+impl Serialize for StreamingSimulatedBlocks<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.blocks.iter().map(|simulated| StreamingBlock {
+            simulated,
+            full_transactions: self.full_transactions,
+        }))
+    }
 }
 
-#[derive(Debug, Serialize)]
-pub struct SimulateCallErrorJson {
-    pub code: i32,
-    pub message: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub data: Option<String>,
+struct StreamingBlock<'a> {
+    simulated: &'a SimulatedBlock,
+    full_transactions: bool,
+}
+
+impl Serialize for StreamingBlock<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let SimulatedBlock {
+            block,
+            block_hash,
+            calls,
+            senders,
+            ..
+        } = self.simulated;
+        let Block { header, body } = block;
+        // Each transaction keeps its hash once computed, so the logs reuse it.
+        let transactions = body.transactions.iter();
+        // The header's fields vary with its fork, so the length is not given.
+        let mut map = serializer.serialize_map(None)?;
+        map.serialize_entry("hash", block_hash)?;
+        // The block's RLP length, measured without copying it.
+        map.serialize_entry("size", &HexU64(block.length() as u64))?;
+        serialize_block_header_fields(header, &mut map)?;
+        if self.full_transactions {
+            // The signatures of simulated transactions are zeroed, so their senders come from
+            // the engine.
+            let transactions = transactions
+                .enumerate()
+                .map(|(index, tx)| RpcTransactionRef {
+                    tx,
+                    block_number: Some(header.number),
+                    block_hash: Some(*block_hash),
+                    from: senders.get(index).copied().unwrap_or_default(),
+                    hash: tx.hash(&NativeCrypto),
+                    transaction_index: Some(index as u64),
+                });
+            map.serialize_entry("transactions", &ListOf(transactions))?;
+        } else {
+            let hashes = transactions.map(|tx| tx.hash(&NativeCrypto));
+            map.serialize_entry("transactions", &ListOf(hashes))?;
+        }
+        map.serialize_entry::<_, [H256]>("uncles", &[])?;
+        map.serialize_entry(
+            "withdrawals",
+            body.withdrawals.as_deref().unwrap_or_default(),
+        )?;
+        // `logIndex` counts through the logs of all the block's calls.
+        let calls = calls
+            .iter()
+            .enumerate()
+            .scan(0u64, |next_log, (index, call)| {
+                let first_log = *next_log;
+                *next_log += call.logs.len() as u64;
+                Some(StreamingCall {
+                    call,
+                    block: self.simulated,
+                    index,
+                    first_log,
+                })
+            });
+        map.serialize_entry("calls", &ListOf(calls))?;
+        map.end()
+    }
+}
+
+/// The result of the call at `index` of `block`, whose first log is the block's `first_log`th.
+struct StreamingCall<'a> {
+    call: &'a SimulatedCallResult,
+    block: &'a SimulatedBlock,
+    index: usize,
+    first_log: u64,
+}
+
+impl Serialize for StreamingCall<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let Block { header, body } = &self.block.block;
+        let transaction_hash = body
+            .transactions
+            .get(self.index)
+            .map(|tx| tx.hash(&NativeCrypto))
+            .unwrap_or_default();
+        let logs = (self.first_log..)
+            .zip(&self.call.logs)
+            .map(|(log_index, log)| RpcLogRef {
+                address: log.address,
+                topics: &log.topics,
+                data: &log.data,
+                log_index,
+                removed: false,
+                transaction_hash,
+                transaction_index: self.index as u64,
+                block_hash: self.block.block_hash,
+                block_number: header.number,
+                block_timestamp: header.timestamp,
+            });
+        let error = self.call.error.as_ref();
+        let mut map = serializer.serialize_map(Some(5 + usize::from(error.is_some())))?;
+        map.serialize_entry("status", if self.call.success { "0x1" } else { "0x0" })?;
+        map.serialize_entry("returnData", &HexBytes(&self.call.return_data))?;
+        map.serialize_entry("gasUsed", &HexU64(self.call.gas_used))?;
+        // Gas consumed before refunds.
+        map.serialize_entry("maxUsedGas", &HexU64(self.call.max_used_gas))?;
+        // Always present; empty for failed calls.
+        map.serialize_entry("logs", &ListOf(logs))?;
+        if let Some(error) = error {
+            map.serialize_entry("error", &StreamingCallError(error))?;
+        }
+        map.end()
+    }
+}
+
+struct StreamingCallError<'a>(&'a SimulatedCallError);
+
+impl Serialize for StreamingCallError<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self.0 {
+            SimulatedCallError::Revert { output } => {
+                let mut map = serializer.serialize_map(Some(3))?;
+                map.serialize_entry("code", &3)?;
+                map.serialize_entry("message", "execution reverted")?;
+                map.serialize_entry("data", &HexBytes(output))?;
+                map.end()
+            }
+            SimulatedCallError::Halt { reason } => {
+                let mut map = serializer.serialize_map(Some(2))?;
+                map.serialize_entry("code", &-32015)?;
+                map.serialize_entry("message", reason)?;
+                map.end()
+            }
+        }
+    }
+}
+
+/// Most bytes a 32-byte hash takes written in a list, with the comma before it.
+const HASH_JSON_LEN_BOUND: usize = 69;
+
+/// Most bytes a transaction's fields of fixed length take written with their keys, and the
+/// keys and brackets of its lists: about 1.1 KB with every quantity at its longest.
+const TRANSACTION_FIXED_JSON_LEN_BOUND: usize = 1280;
+
+/// Most bytes an access list entry takes written without its storage keys, some 75, and an
+/// authorization, some 400 with every quantity at its longest.
+const ACCESS_LIST_ENTRY_JSON_LEN_BOUND: usize = 96;
+const AUTHORIZATION_JSON_LEN_BOUND: usize = 448;
+
+/// Most bytes a call's result takes written without its return data, logs and error text,
+/// some 190, and a log without its topics and data, some 420.
+const CALL_FIXED_JSON_LEN_BOUND: usize = 256;
+const LOG_FIXED_JSON_LEN_BOUND: usize = 512;
+
+impl StreamingSimulatedBlocks<'_> {
+    /// The length of the response's result, to size the buffer it is written to: at least the
+    /// real one, as long as no error message has characters JSON escapes. Its transactions are
+    /// the engine's, whose variable data is all in their input and their access, authorization
+    /// and blob hash lists.
+    fn json_len_estimate(&self) -> usize {
+        let blocks = self.blocks.iter().map(|simulated| {
+            let body = &simulated.block.body;
+            let transactions = if self.full_transactions {
+                let transactions = body.transactions.iter().map(transaction_json_len_estimate);
+                transactions.fold(0, usize::saturating_add)
+            } else {
+                body.transactions.len().saturating_mul(HASH_JSON_LEN_BOUND)
+            };
+            let withdrawals = body.withdrawals.as_ref().map_or(0, Vec::len);
+            let calls = simulated.calls.iter().map(call_json_len_estimate);
+            calls
+                .fold(BLOCK_FIXED_JSON_LEN_BOUND, usize::saturating_add)
+                .saturating_add(simulated.block.header.extra_data.len().saturating_mul(2))
+                .saturating_add(transactions)
+                .saturating_add(withdrawals.saturating_mul(WITHDRAWAL_JSON_LEN_BOUND))
+        });
+        blocks.fold(2, usize::saturating_add)
+    }
+}
+
+fn transaction_json_len_estimate(transaction: &Transaction) -> usize {
+    let access_list = transaction.access_list().iter().map(|(_, storage_keys)| {
+        storage_keys
+            .len()
+            .saturating_mul(HASH_JSON_LEN_BOUND)
+            .saturating_add(ACCESS_LIST_ENTRY_JSON_LEN_BOUND)
+    });
+    let authorizations = transaction.authorization_list().map_or(0, Vec::len);
+    let blob_hashes = transaction.blob_versioned_hashes().len();
+    access_list
+        .fold(TRANSACTION_FIXED_JSON_LEN_BOUND, usize::saturating_add)
+        .saturating_add(transaction.data().len().saturating_mul(2))
+        .saturating_add(authorizations.saturating_mul(AUTHORIZATION_JSON_LEN_BOUND))
+        .saturating_add(blob_hashes.saturating_mul(HASH_JSON_LEN_BOUND))
+}
+
+fn call_json_len_estimate(call: &SimulatedCallResult) -> usize {
+    let error = match &call.error {
+        None => 0,
+        Some(SimulatedCallError::Revert { output }) => output.len().saturating_mul(2),
+        Some(SimulatedCallError::Halt { reason }) => reason.len(),
+    };
+    let logs = call.logs.iter().map(|log| {
+        LOG_FIXED_JSON_LEN_BOUND
+            .saturating_add(log.topics.len().saturating_mul(HASH_JSON_LEN_BOUND))
+            .saturating_add(log.data.len().saturating_mul(2))
+    });
+    logs.fold(CALL_FIXED_JSON_LEN_BOUND, usize::saturating_add)
+        .saturating_add(call.return_data.len().saturating_mul(2))
+        .saturating_add(error)
 }
 
 impl RpcHandler for EthSimulateRequest {
@@ -184,8 +369,8 @@ impl RpcHandler for EthSimulateRequest {
 impl TypedRpcHandler for EthSimulateRequest {
     type Output = Box<RawValue>;
 
-    async fn handle_typed(&self, context: RpcApiContext) -> Result<Box<RawValue>, RpcErr> {
-        self.to_owned_request().simulate_raw(context).await
+    async fn handle_typed(&self, context: &RpcApiContext) -> Result<Box<RawValue>, RpcErr> {
+        self.to_owned_request().simulate_raw(context.clone()).await
     }
 }
 
@@ -196,15 +381,16 @@ impl EthSimulateRequest {
     /// into the bytes the response carries.
     pub(crate) async fn call_owned(
         req: &crate::utils::RpcRequest,
-        context: RpcApiContext,
+        context: &RpcApiContext,
     ) -> Result<crate::response::RpcOutput, RpcErr> {
         let request = Self::parse(&req.params)?;
         crate::rpc::record_rpc_call(
             req,
             Box::pin(async move {
                 request
-                    .simulate(context, |blocks| {
-                        crate::response::RpcOutput::serialize(&blocks)
+                    .simulate(context.clone(), |blocks| {
+                        let capacity = blocks.json_len_estimate();
+                        crate::response::RpcOutput::serialize_with_capacity(blocks, capacity)
                     })
                     .await
             }),
@@ -223,18 +409,18 @@ impl EthSimulateRequest {
     /// The simulation's blocks, serialized on the blocking pool along with the simulation.
     async fn simulate_raw(self, context: RpcApiContext) -> Result<Box<RawValue>, RpcErr> {
         self.simulate(context, |blocks| {
-            serde_json::value::to_raw_value(&blocks)
+            serde_json::value::to_raw_value(blocks)
                 .map_err(|error| RpcErr::Internal(error.to_string()))
         })
         .await
     }
 
-    /// Runs the simulation and hands the resulting blocks to `finish`, on the blocking
-    /// pool, for it to turn them into the response.
+    /// Runs the simulation and hands the response's blocks to `finish`, on the blocking pool,
+    /// for it to serialize them.
     async fn simulate<T: Send + 'static>(
         self,
         context: RpcApiContext,
-        finish: fn(Vec<RpcSimulatedBlock>) -> Result<T, RpcErr>,
+        finish: fn(&StreamingSimulatedBlocks<'_>) -> Result<T, RpcErr>,
     ) -> Result<T, RpcErr> {
         let base_header = match self.block.resolve_block_header(&context.storage).await? {
             Some(header) => header,
@@ -287,14 +473,10 @@ impl EthSimulateRequest {
                 if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
                     return Err(RpcErr::Internal("eth_simulateV1 timeout".to_string()));
                 }
-                let blocks = simulated
-                    .into_iter()
-                    .map(|block| build_simulated_block(block, return_full_transactions))
-                    .collect::<Result<Vec<_>, _>>()?;
-                if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
-                    return Err(RpcErr::Internal("eth_simulateV1 timeout".to_string()));
-                }
-                finish(blocks)
+                finish(&StreamingSimulatedBlocks {
+                    blocks: &simulated,
+                    full_transactions: return_full_transactions,
+                })
             },
         )
         .await
@@ -429,117 +611,6 @@ fn block_state_call_to_spec(
     })
 }
 
-/// Hydrate one engine result into its response shape: the block serialized
-/// like `eth_getBlockByHash` plus per-call results with fully-qualified logs
-/// (per-block `logIndex`, tx hash/index, block hash/number/timestamp).
-fn build_simulated_block(
-    simulated: SimulatedBlock,
-    return_full_transactions: bool,
-) -> Result<RpcSimulatedBlock, RpcErr> {
-    let block_hash = simulated.block.header.hash();
-    let block_number = simulated.block.header.number;
-    let block_timestamp = simulated.block.header.timestamp;
-    let tx_hashes: Vec<H256> = simulated
-        .block
-        .body
-        .transactions
-        .iter()
-        .map(|tx| tx.hash(&NativeCrypto))
-        .collect();
-
-    let mut log_index: u64 = 0;
-    let calls = simulated
-        .calls
-        .into_iter()
-        .enumerate()
-        .map(|(tx_index, call)| {
-            let logs = call
-                .logs
-                .into_iter()
-                .map(|log| {
-                    let rpc_log = RpcLog {
-                        log: log.into(),
-                        log_index,
-                        removed: false,
-                        transaction_hash: tx_hashes.get(tx_index).copied().unwrap_or_default(),
-                        transaction_index: tx_index as u64,
-                        block_hash,
-                        block_number,
-                        block_timestamp,
-                    };
-                    log_index += 1;
-                    rpc_log
-                })
-                .collect();
-            SimulateCallResult {
-                status: call.success,
-                return_data: call.return_data,
-                gas_used: call.gas_used,
-                max_used_gas: call.max_used_gas,
-                logs,
-                error: call.error.map(|error| match error {
-                    SimulatedCallError::Revert { output } => {
-                        let data = format!("0x{}", hex::encode(&output));
-                        SimulateCallErrorJson {
-                            code: 3,
-                            message: "execution reverted".to_string(),
-                            data: Some(data),
-                        }
-                    }
-                    SimulatedCallError::Halt { reason } => SimulateCallErrorJson {
-                        code: -32015,
-                        message: reason,
-                        data: None,
-                    },
-                }),
-            }
-        })
-        .collect();
-
-    let block = if return_full_transactions {
-        // RpcBlock::build recovers senders from signatures, which are zeroed
-        // in simulated transactions — build the full body from the engine's
-        // out-of-band senders instead.
-        let size = simulated.block.length() as u64;
-        let transactions = simulated
-            .block
-            .body
-            .transactions
-            .into_iter()
-            .zip(tx_hashes)
-            .enumerate()
-            .map(|(index, (tx, hash))| {
-                RpcTransaction::build_with_sender_and_hash(
-                    tx,
-                    Some(block_number),
-                    Some(block_hash),
-                    Some(index),
-                    simulated.senders.get(index).copied().unwrap_or_default(),
-                    hash,
-                )
-            })
-            .collect();
-        RpcBlock {
-            hash: block_hash,
-            size,
-            header: simulated.block.header,
-            body: BlockBodyWrapper::Full(FullBlockBody {
-                transactions,
-                uncles: Vec::new(),
-                withdrawals: simulated.block.body.withdrawals.unwrap_or_default(),
-            }),
-        }
-    } else {
-        RpcBlock::build(
-            simulated.block.header,
-            simulated.block.body,
-            block_hash,
-            false,
-        )?
-    };
-    Ok(RpcSimulatedBlock { block, calls })
-}
-
 fn simulation_error_to_rpc(error: SimulationError) -> RpcErr {
     let message = error.to_string();
     let code = match &error {
@@ -549,6 +620,7 @@ fn simulation_error_to_rpc(error: SimulationError) -> RpcErr {
         SimulationError::BlockGasLimitReached { .. } => -38015,
         SimulationError::InvalidTx(validation_error) => validation_error_code(validation_error),
         SimulationError::InvalidParams(_) => -32602,
+        SimulationError::ClientLimit(_) => -38026,
         SimulationError::Internal(_) => -32603,
     };
     RpcErr::MethodError {
@@ -594,12 +666,187 @@ fn validation_error_code(error: &TxValidationError) -> i32 {
     }
 }
 
+/// The response as it was built before it was serialized straight from the engine's blocks: a
+/// tree of the types `eth_getBlockByHash` answers with, flattened by serde. The oracle that
+/// [`StreamingSimulatedBlocks`] must match byte for byte.
+#[cfg(test)]
+mod response_oracle {
+    use super::StreamingSimulatedBlocks;
+    use crate::{
+        types::{
+            block::{BlockBodyWrapper, FullBlockBody, RpcBlock},
+            receipt::RpcLog,
+            transaction::RpcTransaction,
+        },
+        utils::RpcErr,
+    };
+    use bytes::Bytes;
+    use ethrex_blockchain::simulate::{SimulatedBlock, SimulatedCallError};
+    use ethrex_common::{H256, serde_utils};
+    use ethrex_crypto::NativeCrypto;
+    use ethrex_rlp::encode::RLPEncode;
+    use serde::Serialize;
+
+    /// `blocks` serialized the way the oracle does.
+    pub(super) fn json(blocks: &StreamingSimulatedBlocks<'_>) -> Result<String, RpcErr> {
+        let built = blocks
+            .blocks
+            .iter()
+            .map(|block| build_simulated_block(block.clone(), blocks.full_transactions))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(serde_json::to_string(&built)?)
+    }
+
+    #[derive(Debug, Serialize)]
+    pub(super) struct RpcSimulatedBlock {
+        #[serde(flatten)]
+        pub block: RpcBlock,
+        pub calls: Vec<SimulateCallResult>,
+    }
+
+    #[derive(Debug, Serialize)]
+    #[serde(rename_all = "camelCase")]
+    pub(super) struct SimulateCallResult {
+        /// "0x1" success / "0x0" failure.
+        #[serde(with = "serde_utils::bool")]
+        pub status: bool,
+        #[serde(with = "serde_utils::bytes")]
+        pub return_data: Bytes,
+        #[serde(with = "serde_utils::u64::hex_str")]
+        pub gas_used: u64,
+        /// Gas consumed before refunds.
+        #[serde(with = "serde_utils::u64::hex_str")]
+        pub max_used_gas: u64,
+        /// Always serialized; empty for failed calls.
+        pub logs: Vec<RpcLog>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub error: Option<SimulateCallErrorJson>,
+    }
+
+    #[derive(Debug, Serialize)]
+    pub(super) struct SimulateCallErrorJson {
+        pub code: i32,
+        pub message: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub data: Option<String>,
+    }
+
+    pub(super) fn build_simulated_block(
+        simulated: SimulatedBlock,
+        return_full_transactions: bool,
+    ) -> Result<RpcSimulatedBlock, RpcErr> {
+        let block_hash = simulated.block.header.hash();
+        let block_number = simulated.block.header.number;
+        let block_timestamp = simulated.block.header.timestamp;
+        let tx_hashes: Vec<H256> = simulated
+            .block
+            .body
+            .transactions
+            .iter()
+            .map(|tx| tx.hash(&NativeCrypto))
+            .collect();
+
+        let mut log_index: u64 = 0;
+        let calls = simulated
+            .calls
+            .into_iter()
+            .enumerate()
+            .map(|(tx_index, call)| {
+                let logs = call
+                    .logs
+                    .into_iter()
+                    .map(|log| {
+                        let rpc_log = RpcLog {
+                            log: log.into(),
+                            log_index,
+                            removed: false,
+                            transaction_hash: tx_hashes.get(tx_index).copied().unwrap_or_default(),
+                            transaction_index: tx_index as u64,
+                            block_hash,
+                            block_number,
+                            block_timestamp,
+                        };
+                        log_index += 1;
+                        rpc_log
+                    })
+                    .collect();
+                SimulateCallResult {
+                    status: call.success,
+                    return_data: call.return_data,
+                    gas_used: call.gas_used,
+                    max_used_gas: call.max_used_gas,
+                    logs,
+                    error: call.error.map(|error| match error {
+                        SimulatedCallError::Revert { output } => {
+                            let data = format!("0x{}", hex::encode(&output));
+                            SimulateCallErrorJson {
+                                code: 3,
+                                message: "execution reverted".to_string(),
+                                data: Some(data),
+                            }
+                        }
+                        SimulatedCallError::Halt { reason } => SimulateCallErrorJson {
+                            code: -32015,
+                            message: reason,
+                            data: None,
+                        },
+                    }),
+                }
+            })
+            .collect();
+
+        let block = if return_full_transactions {
+            // RpcBlock::build recovers senders from signatures, which are zeroed
+            // in simulated transactions — build the full body from the engine's
+            // out-of-band senders instead.
+            let size = simulated.block.length() as u64;
+            let transactions = simulated
+                .block
+                .body
+                .transactions
+                .into_iter()
+                .zip(tx_hashes)
+                .enumerate()
+                .map(|(index, (tx, hash))| {
+                    RpcTransaction::build_with_sender_and_hash(
+                        tx,
+                        Some(block_number),
+                        Some(block_hash),
+                        Some(index),
+                        simulated.senders.get(index).copied().unwrap_or_default(),
+                        hash,
+                    )
+                })
+                .collect();
+            RpcBlock {
+                hash: block_hash,
+                size,
+                header: simulated.block.header,
+                body: BlockBodyWrapper::Full(FullBlockBody {
+                    transactions,
+                    uncles: Vec::new(),
+                    withdrawals: simulated.block.body.withdrawals.unwrap_or_default(),
+                }),
+            }
+        } else {
+            RpcBlock::build(
+                simulated.block.header,
+                simulated.block.body,
+                block_hash,
+                false,
+            )?
+        };
+        Ok(RpcSimulatedBlock { block, calls })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::utils::RpcErrorMetadata;
-    use ethrex_common::Address;
-    use ethrex_common::types::{Block, BlockBody, BlockHeader, Log, Receipt, TxKind};
+    use bytes::Bytes;
+    use ethrex_common::types::{BlockBody, BlockHeader, Log, Receipt, TxKind};
+    use ethrex_common::{Address, U256};
     use serde_json::json;
 
     fn parse(params: Vec<Value>) -> Result<EthSimulateRequest, RpcErr> {
@@ -759,6 +1006,12 @@ mod tests {
             -38026
         );
         assert_eq!(
+            error_code(simulation_error_to_rpc(SimulationError::ClientLimit(
+                "preview branch overlay budget of 1 bytes exceeded".to_string()
+            ))),
+            -38026
+        );
+        assert_eq!(
             error_code(simulation_error_to_rpc(
                 SimulationError::BlockNumberNotAscending { given: 1, prev: 2 }
             )),
@@ -817,13 +1070,10 @@ mod tests {
         );
     }
 
-    /// Exact-JSON tripwire for the `#[serde(flatten)]` of `RpcBlock` (which
-    /// itself flattens header + untagged body): a change in the serialized
-    /// shape of simulate results should fail here, not in hive.
+    /// Exact-JSON tripwire for the block's fields written inline next to `calls`: a
+    /// change in the serialized shape of simulate results should fail here, not in hive.
     #[test]
     fn serialize_simulated_block_shape() {
-        use ethrex_blockchain::simulate::SimulatedCallResult;
-
         let header = BlockHeader {
             number: 101,
             timestamp: 1012,
@@ -840,6 +1090,7 @@ mod tests {
         let hash = block.header.hash();
         let simulated = SimulatedBlock {
             block,
+            block_hash: hash,
             receipts: Vec::<Receipt>::new(),
             calls: vec![
                 SimulatedCallResult {
@@ -867,7 +1118,12 @@ mod tests {
             ],
             senders: vec![Address::zero(), Address::zero()],
         };
-        let value = serde_json::to_value(build_simulated_block(simulated, false).unwrap()).unwrap();
+        let value = serde_json::to_value(StreamingSimulatedBlocks {
+            blocks: &[simulated],
+            full_transactions: false,
+        })
+        .unwrap();
+        let value = &value[0];
 
         // Block fields are flattened at the top level.
         assert_eq!(value["number"], json!("0x65"));
@@ -892,6 +1148,266 @@ mod tests {
         assert_eq!(failure["logs"], json!([]));
         assert_eq!(failure["error"]["code"], json!(3));
         assert_eq!(failure["error"]["data"], json!("0xabcd"));
+    }
+
+    /// A transaction of each type with a fee market and lists, every quantity at its longest.
+    fn longest_transactions() -> Vec<Transaction> {
+        use ethrex_common::types::{
+            AuthorizationTuple, EIP2930Transaction, EIP4844Transaction, EIP7702Transaction,
+            LegacyTransaction,
+        };
+        let to = Address::repeat_byte(0xff);
+        let hash = H256::repeat_byte(0xff);
+        let access_list = vec![(to, vec![hash; 3]), (to, vec![])];
+        let data = Bytes::from(vec![0xff; 300]);
+        vec![
+            Transaction::LegacyTransaction(LegacyTransaction {
+                nonce: u64::MAX,
+                gas_price: U256::MAX,
+                gas: u64::MAX,
+                to: TxKind::Call(to),
+                value: U256::MAX,
+                data: data.clone(),
+                v: U256::MAX,
+                r: U256::MAX,
+                s: U256::MAX,
+                ..Default::default()
+            }),
+            Transaction::EIP2930Transaction(EIP2930Transaction {
+                chain_id: u64::MAX,
+                nonce: u64::MAX,
+                gas_price: U256::MAX,
+                gas_limit: u64::MAX,
+                to: TxKind::Create,
+                value: U256::MAX,
+                data: data.clone(),
+                access_list: access_list.clone(),
+                signature_y_parity: U256::one(),
+                signature_r: U256::MAX,
+                signature_s: U256::MAX,
+                ..Default::default()
+            }),
+            Transaction::EIP4844Transaction(EIP4844Transaction {
+                chain_id: u64::MAX,
+                nonce: u64::MAX,
+                max_priority_fee_per_gas: U256::MAX,
+                max_fee_per_gas: U256::MAX,
+                gas: u64::MAX,
+                to,
+                value: U256::MAX,
+                data: data.clone(),
+                access_list: access_list.clone(),
+                max_fee_per_blob_gas: U256::MAX,
+                blob_versioned_hashes: vec![hash; 9],
+                signature_y_parity: U256::one(),
+                signature_r: U256::MAX,
+                signature_s: U256::MAX,
+                ..Default::default()
+            }),
+            Transaction::EIP7702Transaction(EIP7702Transaction {
+                chain_id: u64::MAX,
+                nonce: u64::MAX,
+                max_priority_fee_per_gas: U256::MAX,
+                max_fee_per_gas: U256::MAX,
+                gas_limit: u64::MAX,
+                to,
+                value: U256::MAX,
+                data,
+                access_list,
+                authorization_list: vec![
+                    AuthorizationTuple {
+                        chain_id: U256::MAX,
+                        address: to,
+                        nonce: u64::MAX,
+                        y_parity: U256::MAX,
+                        r_signature: U256::MAX,
+                        s_signature: U256::MAX,
+                    };
+                    3
+                ],
+                signature_y_parity: U256::one(),
+                signature_r: U256::MAX,
+                signature_s: U256::MAX,
+                ..Default::default()
+            }),
+        ]
+    }
+
+    /// Calls that succeed without logs and with small and large ones, revert and halt.
+    fn call_results() -> Vec<SimulatedCallResult> {
+        let result = |logs: Vec<Log>, error: Option<SimulatedCallError>| SimulatedCallResult {
+            success: error.is_none(),
+            return_data: Bytes::from(vec![0xab; if error.is_none() { 40 } else { 0 }]),
+            gas_used: u64::MAX,
+            max_used_gas: u64::MAX,
+            logs,
+            error,
+        };
+        let log = |topics: usize, data: usize| Log {
+            address: Address::repeat_byte(0xff),
+            topics: vec![H256::repeat_byte(0xff); topics],
+            data: Bytes::from(vec![0xff; data]),
+        };
+        vec![
+            result(vec![], None),
+            result(vec![log(0, 0), log(4, 500)], None),
+            result(
+                vec![],
+                Some(SimulatedCallError::Revert {
+                    output: Bytes::from(vec![0xcd; 100]),
+                }),
+            ),
+            result(
+                vec![],
+                Some(SimulatedCallError::Halt {
+                    reason: "out of gas".to_string(),
+                }),
+            ),
+        ]
+    }
+
+    fn simulated_block(
+        header: &BlockHeader,
+        transactions: Vec<Transaction>,
+        withdrawals: Option<Vec<ethrex_common::types::Withdrawal>>,
+        calls: Vec<SimulatedCallResult>,
+    ) -> SimulatedBlock {
+        SimulatedBlock {
+            block_hash: header.hash(),
+            senders: (0..transactions.len() as u64)
+                .map(|index| Address::from_low_u64_be(u64::MAX - index))
+                .collect(),
+            block: Block::new(
+                header.clone(),
+                BlockBody {
+                    transactions,
+                    ommers: vec![],
+                    withdrawals,
+                },
+            ),
+            receipts: vec![],
+            calls,
+        }
+    }
+
+    /// The response SHALL be, byte for byte, what serializing the block, its header and its
+    /// body flattened gave: for a header of every fork, with full transactions of every type
+    /// and hashes, with absent, empty and present withdrawals, for calls that succeed without
+    /// logs and with many, revert and halt, and for several blocks and none; and it SHALL be
+    /// written without growing the buffer sized for it.
+    #[test]
+    fn streamed_blocks_match_the_flattened_response() {
+        use crate::response::RpcOutput;
+        use crate::types::block::test::{headers_of_each_fork, transaction_of_each_type};
+        use ethrex_common::types::Withdrawal;
+
+        let withdrawal = Withdrawal {
+            index: u64::MAX,
+            validator_index: u64::MAX,
+            address: Address::repeat_byte(0xff),
+            amount: u64::MAX,
+        };
+        let bodies = [
+            (0..0).map(transaction_of_each_type).collect(),
+            (0..7).map(transaction_of_each_type).collect(),
+            longest_transactions(),
+        ];
+        let mut chains = vec![vec![]];
+        for header in headers_of_each_fork() {
+            for withdrawals in [None, Some(vec![]), Some(vec![withdrawal.clone(); 2])] {
+                let blocks = bodies.iter().flat_map(|transactions| {
+                    // Fewer calls than transactions, and more: the logs of a call without a
+                    // transaction still count.
+                    [
+                        vec![],
+                        call_results(),
+                        [call_results(), call_results()].concat(),
+                    ]
+                    .map(|calls| {
+                        simulated_block(&header, transactions.clone(), withdrawals.clone(), calls)
+                    })
+                });
+                chains.push(blocks.collect());
+            }
+        }
+        for blocks in &chains {
+            for full_transactions in [false, true] {
+                let answer = StreamingSimulatedBlocks {
+                    blocks,
+                    full_transactions,
+                };
+                let expected = response_oracle::json(&answer).unwrap();
+                assert_eq!(serde_json::to_string(&answer).unwrap(), expected);
+
+                let estimate = answer.json_len_estimate();
+                assert!(
+                    expected.len() <= estimate,
+                    "{} bytes in a buffer of {estimate}",
+                    expected.len()
+                );
+                let RpcOutput::Raw(raw) =
+                    RpcOutput::serialize_with_capacity(&answer, estimate).unwrap()
+                else {
+                    panic!("serialized as bytes");
+                };
+                assert_eq!(raw.as_ref(), expected.as_bytes());
+            }
+        }
+
+        let logged: Vec<Value> = serde_json::from_str(
+            &response_oracle::json(&StreamingSimulatedBlocks {
+                blocks: &chains[1][5..6],
+                full_transactions: false,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let indexes: Vec<&Value> = logged[0]["calls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|call| call["logs"].as_array().unwrap())
+            .map(|log| &log["logIndex"])
+            .collect();
+        assert_eq!(indexes, ["0x0", "0x1", "0x2", "0x3"]);
+    }
+
+    /// Each transaction, whole or as its hash, and each call's result SHALL add to the
+    /// estimated length at least what it adds to the serialized one, so that a block of many
+    /// does not outgrow the room its fixed fields leave.
+    #[test]
+    fn length_estimates_cover_what_each_part_adds() {
+        let measure = |transactions: Vec<Transaction>, calls, full_transactions| {
+            let header = BlockHeader {
+                number: u64::MAX,
+                ..Default::default()
+            };
+            let answer = StreamingSimulatedBlocks {
+                blocks: &[simulated_block(&header, transactions, None, calls)],
+                full_transactions,
+            };
+            let written = serde_json::to_vec(&answer).unwrap().len();
+            (written, answer.json_len_estimate())
+        };
+        // The second of two, which has a comma before it.
+        let assert_covered = |one: (usize, usize), two: (usize, usize), part: &str| {
+            let (written, estimated) = (two.0 - one.0, two.1 - one.1);
+            assert!(
+                written <= estimated,
+                "{part} adds {written} bytes, estimated {estimated}"
+            );
+        };
+        for transaction in longest_transactions() {
+            for full in [false, true] {
+                let of = |count| measure(vec![transaction.clone(); count], vec![], full);
+                let part = format!("full: {full}, {:?}", transaction.tx_type());
+                assert_covered(of(1), of(2), &part);
+            }
+        }
+        for call in call_results() {
+            let of = |count| measure(vec![], vec![call.clone(); count], false);
+            assert_covered(of(1), of(2), &format!("{call:?}"));
+        }
     }
 
     #[test]
@@ -1176,8 +1692,9 @@ mod integration_tests {
     }
 
     /// The bytes `eth_simulateV1` answers with on the public endpoints SHALL be the
-    /// typed result's serialization, byte for byte, for single and gap-filled block
-    /// chains, with hashes or full transactions, with validation on or off.
+    /// typed result's serialization, byte for byte, and those of the flattened response the
+    /// same simulation gave, for single and gap-filled block chains, with hashes or full
+    /// transactions, with validation on or off.
     #[tokio::test]
     async fn owned_simulation_bytes_match_the_typed_result() {
         use crate::response::RpcOutput;
@@ -1213,7 +1730,7 @@ mod integration_tests {
                 "jsonrpc": "2.0", "id": 1, "method": "eth_simulateV1", "params": params,
             }))
             .unwrap();
-            let owned = super::EthSimulateRequest::call_owned(&request, context.clone())
+            let owned = super::EthSimulateRequest::call_owned(&request, &context)
                 .await
                 .unwrap();
             let RpcOutput::Raw(owned) = owned else {
@@ -1221,7 +1738,7 @@ mod integration_tests {
             };
             let typed = super::EthSimulateRequest::parse(&request.params)
                 .unwrap()
-                .handle_typed(context.clone())
+                .handle_typed(&context)
                 .await
                 .unwrap();
             assert_eq!(
@@ -1229,6 +1746,141 @@ mod integration_tests {
                 serde_json::to_vec(&typed).unwrap().as_slice(),
                 "{params}"
             );
+            let flattened = super::EthSimulateRequest::parse(&request.params)
+                .unwrap()
+                .simulate(context.clone(), super::response_oracle::json)
+                .await
+                .unwrap();
+            assert_eq!(owned.as_ref(), flattened.as_bytes(), "{params}");
+        }
+    }
+
+    /// Eight chained blocks, each overriding the storage of a contract in another way before
+    /// writing to it, followed by a logging value transfer, a call that logs and reverts, and a
+    /// read of the parent's hash.
+    #[cfg(feature = "ethrexdb")]
+    fn overriding_blocks(validation: bool) -> Value {
+        const STORE: &str = "0xc200000000000000000000000000000000000000";
+        const LOG: &str = "0xc300000000000000000000000000000000000000";
+        const REVERT: &str = "0xc400000000000000000000000000000000000000";
+        const BLOCK_HASH: &str = "0xc500000000000000000000000000000000000000";
+        let word = |n: u64| format!("0x{n:064x}");
+        let slots = |entries: &[(u64, u64)]| -> Value {
+            entries
+                .iter()
+                .map(|(slot, value)| (word(*slot), json!(word(*value))))
+                .collect::<serde_json::Map<_, _>>()
+                .into()
+        };
+        let call = |to: &str, value: u64, input: String| {
+            let mut call = json!({
+                "from": RICH, "to": to, "gas": "0x30d40",
+                "value": format!("{value:#x}"), "input": input,
+            });
+            if validation {
+                call["maxFeePerGas"] = json!("0xe8d4a51000");
+                call["maxPriorityFeePerGas"] = json!("0x1");
+            }
+            call
+        };
+        let blocks: Vec<Value> = [
+            (json!({"state": slots(&[(5, 5)])}), (6, 6)),
+            (json!({"stateDiff": slots(&[(7, 7)])}), (5, 0)),
+            (json!({"stateDiff": slots(&[(6, 0), (8, 8)])}), (1, 1)),
+            (json!({"stateDiff": slots(&[(8, 0)])}), (7, 0)),
+            (json!({"state": {}}), (2, 2)),
+            (json!({"stateDiff": slots(&[(2, 0), (3, 0)])}), (2, 3)),
+            (json!({"state": slots(&[(8, 8)])}), (8, 0)),
+            (json!({"balance": "0x9"}), (9, 9)),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(parent, (mut store, (slot, value)))| {
+            // SSTORE(calldata[0..32], calldata[32..64]).
+            store["code"] = json!("0x6020356000355500");
+            json!({
+                "stateOverrides": {
+                    STORE: store,
+                    // LOG2 of the caller and the value; LOG1 then REVERT; BLOCKHASH.
+                    LOG: {"code": "0x343360006000a200"},
+                    REVERT: {"code": "0x607760006000a160206000fd"},
+                    BLOCK_HASH: {"code": "0x6000354060005260206000f3"},
+                },
+                "calls": [
+                    call(STORE, 0, format!("{}{:064x}", word(slot), value)),
+                    call(LOG, 3, "0x".to_string()),
+                    call(REVERT, 0, "0x".to_string()),
+                    call(BLOCK_HASH, 0, word(parent as u64)),
+                ],
+            })
+        })
+        .collect();
+        json!(blocks)
+    }
+
+    /// The bytes answered for eight blocks of storage overrides, writes, logs, reverts and
+    /// `BLOCKHASH` reads SHALL be the same from a node on EthrexDB, whose preview branch
+    /// computes the roots, as from one on tries, with and without validation, traced
+    /// transfers and full transactions.
+    #[cfg(feature = "ethrexdb")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn simulation_bytes_from_ethrexdb_match_the_ones_from_tries() {
+        use crate::response::RpcOutput;
+        use ethrex_storage::{EngineType, Store};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut inline = Store::new(dir.path(), EngineType::EthrexDbHybrid).unwrap();
+        let genesis = include_str!("../../../../fixtures/genesis/l1.json");
+        inline
+            .add_initial_state(serde_json::from_str(genesis).unwrap())
+            .await
+            .unwrap();
+        assert!(inline.is_inline_merkle_v2());
+        let inline = default_context_with_storage(inline).await;
+        let tries = default_context_with_storage(setup_store().await).await;
+        for options in 0..8 {
+            let [validation, trace_transfers, full] = [1, 2, 4].map(|bit| options & bit != 0);
+            let request: RpcRequest = serde_json::from_value(json!({
+                "jsonrpc": "2.0", "id": 1, "method": "eth_simulateV1", "params": [{
+                    "blockStateCalls": overriding_blocks(validation),
+                    "validation": validation,
+                    "traceTransfers": trace_transfers,
+                    "returnFullTransactions": full,
+                }, "latest"],
+            }))
+            .unwrap();
+            let mut answers = Vec::new();
+            for context in [&tries, &inline] {
+                let RpcOutput::Raw(bytes) =
+                    super::EthSimulateRequest::call_owned(&request, context)
+                        .await
+                        .unwrap()
+                else {
+                    panic!("the simulation must be answered with its serialized blocks");
+                };
+                answers.push(String::from_utf8(bytes.to_vec()).unwrap());
+            }
+            assert_eq!(answers[0], answers[1], "options {options:03b}");
+
+            let blocks: Vec<Value> = serde_json::from_str(&answers[0]).unwrap();
+            assert_eq!(blocks.len(), 8);
+            for (index, block) in blocks.iter().enumerate() {
+                let statuses: Vec<&Value> = block["calls"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|call| &call["status"])
+                    .collect();
+                assert_eq!(statuses, ["0x1", "0x1", "0x0", "0x1"], "block {index}");
+                assert_eq!(block["calls"][3]["returnData"], block["parentHash"]);
+                assert_eq!(block["transactions"][0].is_object(), full);
+                let logs = block["calls"][1]["logs"].as_array().unwrap().len();
+                assert_eq!(logs, if trace_transfers { 2 } else { 1 });
+                if index > 0 {
+                    assert_eq!(block["parentHash"], blocks[index - 1]["hash"]);
+                    assert_ne!(block["stateRoot"], blocks[index - 1]["stateRoot"]);
+                }
+            }
         }
     }
 

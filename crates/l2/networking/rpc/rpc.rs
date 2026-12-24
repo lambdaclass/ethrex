@@ -4,7 +4,7 @@ use crate::l2::batch::{
 use crate::l2::execution_witness::handle_execution_witness;
 use crate::l2::fees::{
     GetBaseFeeVaultAddress, GetL1BlobBaseFeeRequest, GetL1FeeVaultAddress, GetOperatorFee,
-    GetOperatorFeeVaultAddress,
+    GetOperatorFeeVaultAddress, operator_fee_lookup,
 };
 use crate::l2::messages::GetL1MessageProof;
 use crate::l2::native_withdrawal_proof::GetNativeWithdrawalProof;
@@ -23,8 +23,8 @@ use ethrex_rpc::RpcHandler as L1RpcHandler;
 use ethrex_rpc::RpcNamespace as L1RpcNamespace;
 use ethrex_rpc::debug::execution_witness::ExecutionWitnessRequest;
 use ethrex_rpc::{
-    ClientVersion, GasTipEstimator, NodeData, RpcRequestWrapper, RpcRole, RpcStartupError,
-    WebSocketConfig, bind_listener,
+    ClientVersion, FeeHistoryRequest, GasTipEstimator, NodeData, RpcRequestWrapper, RpcRole,
+    RpcStartupError, WebSocketConfig, bind_listener,
     types::transaction::SendRawTransactionRequest,
     utils::{RpcRequest, RpcRequestId},
 };
@@ -323,7 +323,7 @@ async fn ws_upgrade_handler(
     ws: WebSocketUpgrade,
     State(ctx): State<RpcApiContext>,
 ) -> axum::response::Response {
-    ws.on_upgrade(|socket| async move {
+    ethrex_rpc::limit_websocket_messages(ws).on_upgrade(|socket| async move {
         let l1_ctx = ctx.l1_ctx.clone();
         ethrex_rpc::serve_websocket(socket, l1_ctx, move |req| {
             let c = ctx.clone();
@@ -434,6 +434,12 @@ pub async fn map_eth_requests(req: &RpcRequest, context: RpcApiContext) -> Resul
                 .await
                 .map_err(RpcErr::L1RpcErr)
         }
+        "eth_feeHistory" => {
+            let operator_fee = operator_fee_lookup(context.rollup_store);
+            FeeHistoryRequest::call_on_l2(req, context.l1_ctx, operator_fee)
+                .await
+                .map_err(RpcErr::L1RpcErr)
+        }
         _other_eth_method => ethrex_rpc::map_eth_requests(req, context.l1_ctx)
             .await
             .map_err(RpcErr::L1RpcErr),
@@ -462,12 +468,23 @@ pub async fn map_l2_requests(req: &RpcRequest, context: RpcApiContext) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ethrex_common::types::{
+        Block, BlockBody, BlockHeader, EIP1559Transaction, PrivilegedL2Transaction, Receipt,
+        fee_config::{FeeConfig, OperatorFeeConfig},
+    };
     use ethrex_storage::{EngineType, Store};
     use ethrex_storage_rollup::EngineTypeRollup;
 
     async fn test_context(ethrex_namespace_allowed: bool) -> RpcApiContext {
         let storage =
             Store::new("temp.db", EngineType::InMemory).expect("Failed to create test DB");
+        test_context_with_storage(storage, ethrex_namespace_allowed).await
+    }
+
+    async fn test_context_with_storage(
+        storage: Store,
+        ethrex_namespace_allowed: bool,
+    ) -> RpcApiContext {
         // The L2 context owns its `l1_ctx` by value, so the guard cannot be kept
         // alive alongside it without depending on drop order.
         let l1_ctx = ethrex_rpc::test_utils::default_context_with_storage(storage)
@@ -510,6 +527,91 @@ mod tests {
         }
     }
 
+    /// The fee config of a block that may replace the canonical one is stored before that.
+    #[tokio::test]
+    async fn fees_are_the_ones_of_the_canonical_block() {
+        use ethrex_common::types::{
+            Block, BlockHeader,
+            fee_config::{FeeConfig, L1FeeConfig, OperatorFeeConfig},
+        };
+
+        let context = test_context(true).await;
+        let storage = context.l1_ctx.storage.clone();
+        let mut hashes = Vec::new();
+        for byte in [1, 2] {
+            let header = BlockHeader {
+                number: 1,
+                extra_data: vec![byte].into(),
+                ..Default::default()
+            };
+            let block = Block::new(header, Default::default());
+            let vault = Address::repeat_byte(byte);
+            let fee_config = FeeConfig {
+                base_fee_vault: Some(vault),
+                operator_fee_config: Some(OperatorFeeConfig {
+                    operator_fee_vault: vault,
+                    operator_fee_per_gas: byte.into(),
+                }),
+                l1_fee_config: Some(L1FeeConfig {
+                    l1_fee_vault: vault,
+                    l1_fee_per_blob_gas: byte.into(),
+                }),
+            };
+            hashes.push(block.hash());
+            context
+                .rollup_store
+                .store_fee_config_by_block(block.hash(), fee_config)
+                .await
+                .unwrap();
+            storage.add_block(block).await.unwrap();
+        }
+        let vault = |byte| Value::String(format!("{:#x}", Address::repeat_byte(byte)));
+        let fees = async |block: &str| {
+            let mut fees = Vec::new();
+            for method in [
+                "ethrex_getBaseFeeVaultAddress",
+                "ethrex_getOperatorFeeVaultAddress",
+                "ethrex_getL1FeeVaultAddress",
+                "ethrex_getOperatorFee",
+                "ethrex_getL1BlobBaseFee",
+            ] {
+                let request = serde_json::json!({
+                    "jsonrpc": "2.0", "id": 1, "method": method, "params": [block],
+                });
+                let request = serde_json::from_value(request).unwrap();
+                fees.push(map_http_requests(&request, context.clone()).await.unwrap());
+            }
+            fees
+        };
+
+        for (byte, hash) in [(1_u8, hashes[0]), (2, hashes[1]), (1, hashes[0])] {
+            storage
+                .forkchoice_update(vec![(1, hash)], 1, hash, None, None)
+                .await
+                .unwrap();
+            let expected = [
+                vault(byte),
+                vault(byte),
+                vault(byte),
+                Value::String(format!("{byte:#x}")),
+                byte.into(),
+            ];
+            for block in ["0x1", "latest"] {
+                assert_eq!(fees(block).await, expected, "{block}");
+            }
+        }
+
+        // A block that isn't there yet doesn't have any.
+        let none = [
+            Value::Null,
+            Value::Null,
+            Value::Null,
+            Value::String("0x0".to_owned()),
+            0.into(),
+        ];
+        assert_eq!(fees("0x2").await, none);
+    }
+
     /// Batches larger than `MAX_BATCH_SIZE` (1000) are parsed only up to their first
     /// 1001 requests, so the L2 HTTP handler must reject them whole rather than serve
     /// the parsed prefix.
@@ -522,5 +624,136 @@ mod tests {
             .unwrap();
         assert_eq!(response["error"]["code"], -32600, "got {response}");
         assert!(response["id"].is_null());
+    }
+
+    /// The context of an L2 whose chain is genesis and one block for each of `transactions`,
+    /// holding only that transaction, at a base fee of 10 wei.
+    async fn context_with_blocks(transactions: Vec<Transaction>) -> RpcApiContext {
+        let storage = ethrex_rpc::test_utils::setup_store().await;
+        let mut canonical = Vec::new();
+        for (number, transaction) in (1..).zip(transactions) {
+            let receipt = Receipt::new(transaction.tx_type(), true, 21_000, vec![]);
+            let block = Block::new(
+                BlockHeader {
+                    number,
+                    base_fee_per_gas: Some(10),
+                    gas_limit: 30_000_000,
+                    gas_used: 21_000,
+                    ..Default::default()
+                },
+                BlockBody {
+                    transactions: vec![transaction],
+                    ..Default::default()
+                },
+            );
+            let hash = block.hash();
+            storage.add_block(block).await.unwrap();
+            storage.add_receipts(hash, vec![receipt]).await.unwrap();
+            canonical.push((number, hash));
+        }
+        let (head_number, head_hash) = *canonical.last().unwrap();
+        storage
+            .forkchoice_update(canonical, head_number, head_hash, None, None)
+            .await
+            .unwrap();
+        test_context_with_storage(storage, true).await
+    }
+
+    /// Stores the fee config block `number` was executed with, its operator fee per gas
+    /// `operator_fee_per_gas` if it had one.
+    async fn store_operator_fee(
+        context: &RpcApiContext,
+        number: u64,
+        operator_fee_per_gas: Option<u64>,
+    ) {
+        let fee_config = FeeConfig {
+            operator_fee_config: operator_fee_per_gas.map(|operator_fee_per_gas| {
+                OperatorFeeConfig {
+                    operator_fee_vault: Address::zero(),
+                    operator_fee_per_gas,
+                }
+            }),
+            ..Default::default()
+        };
+        let storage = &context.l1_ctx.storage;
+        let block_hash = storage.get_canonical_block_hash(number).await.unwrap();
+        context
+            .rollup_store
+            .store_fee_config_by_block(block_hash.unwrap(), fee_config)
+            .await
+            .unwrap();
+    }
+
+    /// The median rewards `eth_feeHistory` answers for the last `block_count` blocks.
+    async fn median_rewards(context: &RpcApiContext, block_count: u64) -> Value {
+        let request: RpcRequest = serde_json::from_value(serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "eth_feeHistory",
+            "params": [format!("{block_count:#x}"), "latest", [50.0]],
+            "id": 1,
+        }))
+        .unwrap();
+        map_http_requests(&request, context.clone()).await.unwrap()["reward"].clone()
+    }
+
+    fn eip1559_tx(tip_cap: u64, fee_cap: u64) -> Transaction {
+        Transaction::EIP1559Transaction(EIP1559Transaction {
+            max_priority_fee_per_gas: tip_cap.into(),
+            max_fee_per_gas: fee_cap.into(),
+            ..Default::default()
+        })
+    }
+
+    /// The rewards of an L2 block are the tips its coinbase was paid: what the fee cap leaves
+    /// after the base fee and the operator fee the block was executed with, and nothing from a
+    /// privileged transaction; also when they are answered from the entries kept.
+    #[tokio::test]
+    async fn fee_history_rewards_are_the_tips_paid_on_the_l2() {
+        let privileged = Transaction::PrivilegedL2Transaction(PrivilegedL2Transaction {
+            max_priority_fee_per_gas: 15,
+            max_fee_per_gas: 15,
+            ..Default::default()
+        });
+        let context =
+            context_with_blocks(vec![eip1559_tx(5, 15), eip1559_tx(5, 15), privileged]).await;
+        store_operator_fee(&context, 1, Some(3)).await;
+        store_operator_fee(&context, 2, None).await;
+        store_operator_fee(&context, 3, None).await;
+
+        let expected = serde_json::json!([["0x2"], ["0x5"], ["0x0"]]);
+        assert_eq!(median_rewards(&context, 3).await, expected);
+        assert_eq!(median_rewards(&context, 3).await, expected);
+    }
+
+    /// Each block of a history long enough to be read in parallel has its own operator fee.
+    #[tokio::test]
+    async fn fee_history_uses_the_operator_fee_of_each_block() {
+        let context = context_with_blocks(vec![eip1559_tx(100, 100); 40]).await;
+        for number in 1..=40 {
+            store_operator_fee(&context, number, Some(number)).await;
+        }
+        let expected: Vec<[String; 1]> = (1..=40)
+            .map(|operator_fee| [format!("{:#x}", 100 - 10 - operator_fee)])
+            .collect();
+        assert_eq!(
+            median_rewards(&context, 40).await,
+            serde_json::json!(expected)
+        );
+    }
+
+    /// A canonical block can have no fee config stored, such as one synced from L1. A fee history
+    /// takes its operator fee as 0 until there is one, and must not keep that answer.
+    #[tokio::test]
+    async fn fee_history_picks_up_a_fee_config_stored_after_the_block() {
+        let context = context_with_blocks(vec![eip1559_tx(5, 15)]).await;
+        assert_eq!(
+            median_rewards(&context, 1).await,
+            serde_json::json!([["0x5"]])
+        );
+        store_operator_fee(&context, 1, Some(3)).await;
+        assert_eq!(
+            median_rewards(&context, 1).await,
+            serde_json::json!([["0x2"]])
+        );
     }
 }

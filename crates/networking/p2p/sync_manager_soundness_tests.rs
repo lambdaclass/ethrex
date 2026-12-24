@@ -267,6 +267,7 @@ async fn fresh_snap_configured_store_allows_direct_first_block_canonicalization(
 fn a_full_sync_never_needs_trie_nodes() {
     assert!(!state_sync_needs_trie_nodes(
         false,
+        crate::sync::SnapVersion::Auto,
         &trie_node_dependency_tests::config_with_amsterdam_at(None),
         1_000
     ));

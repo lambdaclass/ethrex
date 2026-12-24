@@ -1094,8 +1094,8 @@ fn sign_eip1559(
     let mut tx = EIP1559Transaction {
         chain_id: PGO_CHAIN_ID,
         nonce,
-        max_priority_fee_per_gas: priority_fee,
-        max_fee_per_gas: max_fee,
+        max_priority_fee_per_gas: U256::from(priority_fee),
+        max_fee_per_gas: U256::from(max_fee),
         gas_limit,
         to: TxKind::Call(to),
         value,
@@ -1226,8 +1226,8 @@ fn sign_eip4844(
     let mut tx = EIP4844Transaction {
         chain_id: PGO_CHAIN_ID,
         nonce,
-        max_priority_fee_per_gas: priority_fee,
-        max_fee_per_gas: 50_000_000_000_u64,
+        max_priority_fee_per_gas: U256::from(priority_fee),
+        max_fee_per_gas: U256::from(50_000_000_000_u64),
         gas: gas_limit,
         to,
         value: U256::zero(),
@@ -1299,8 +1299,8 @@ fn sign_eip7702(
     let mut tx = EIP7702Transaction {
         chain_id: PGO_CHAIN_ID,
         nonce,
-        max_priority_fee_per_gas: priority_fee,
-        max_fee_per_gas: 50_000_000_000_u64,
+        max_priority_fee_per_gas: U256::from(priority_fee),
+        max_fee_per_gas: U256::from(50_000_000_000_u64),
         gas_limit,
         to,
         value: U256::zero(),

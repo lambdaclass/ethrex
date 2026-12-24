@@ -42,6 +42,8 @@ use arc_swap::ArcSwapOption;
 use ethrex_common::constants::EMPTY_KECCAK_HASH;
 use ethrex_common::types::BlockHeader;
 use ethrex_common::{Address, H256, U256};
+#[cfg(feature = "ethrexdb")]
+use ethrex_storage::SaveHotPagesOutcome;
 use ethrex_storage::api::tables::{
     ACCOUNT_CODE_METADATA, ACCOUNT_FLATKEYVALUE, HEADERS, STORAGE_FLATKEYVALUE,
 };
@@ -127,6 +129,14 @@ pub const SIGMA_VERIFIED_NODE_CACHE_BYTES: usize = 4 * 1024 * 1024;
 pub const FAST_VERIFIED_NODE_CACHE_ENTRIES: usize = 8_192;
 pub const FAST_VERIFIED_NODE_CACHE_BYTES: usize = 8 * 1024 * 1024;
 
+/// Bounded post-restart EthrexDB `S3FifoPageCache` hot-page rehydration budgets:
+/// - `SIGMA` (<= 36 GiB or <= 6 CPUs): warm up to `2 GiB`, leaving `>= 2 GiB` of the `4 GiB` page
+///   cache free for live incoming blocks.
+/// - `UTILITY` (> 36 GiB and > 6 CPUs): warm up to `8 GiB`, leaving `>= 8 GiB` of the `16–24 GiB`
+///   page cache free for live incoming blocks.
+pub const SIGMA_MAX_HOT_PAGE_WARM_BYTES: usize = 2 * 1024 * 1024 * 1024;
+pub const FAST_MAX_HOT_PAGE_WARM_BYTES: usize = 8 * 1024 * 1024 * 1024;
+
 const CONSTRAINED_MEM_BYTES: u64 = 36 * 1024 * 1024 * 1024;
 const CONSTRAINED_THREADS: usize = 6;
 
@@ -170,6 +180,18 @@ const PERIODIC_CHECKPOINT_INTERVAL: Duration = Duration::from_secs(300);
 const CHECKPOINT_BACKOFF_BASE: Duration = Duration::from_secs(60);
 const CHECKPOINT_BACKOFF_MAX: Duration = Duration::from_secs(600);
 const FAILURE_LOG_INTERVAL: Duration = Duration::from_secs(300);
+
+/// Periodic EthrexDB hot-page hint checkpoint cadence (`SIGKILL` resilience).
+#[cfg(feature = "ethrexdb")]
+const HOT_PAGES_INITIAL_DELAY: Duration = Duration::from_secs(900);
+#[cfg(feature = "ethrexdb")]
+const HOT_PAGES_CHECKPOINT_INTERVAL: Duration = Duration::from_secs(900);
+#[cfg(feature = "ethrexdb")]
+const HOT_PAGES_CANCEL_RETRY_DELAY: Duration = Duration::from_secs(60);
+#[cfg(feature = "ethrexdb")]
+const HOT_PAGES_ERROR_BACKOFF_BASE: Duration = Duration::from_secs(120);
+#[cfg(feature = "ethrexdb")]
+const HOT_PAGES_ERROR_BACKOFF_MAX: Duration = Duration::from_secs(900);
 
 /// Per-key retry limit before skipping a poison key, consecutive error threshold for backoff,
 /// and total session error ceiling.
@@ -380,6 +402,15 @@ impl WarmStartLimits {
             .unwrap_or(1);
         let (acct_cap, slot_cap) = flat_state.capacity_entries();
         Self::for_host(mem, cpus, acct_cap, slot_cap)
+    }
+
+    /// Maximum EthrexDB `S3FifoPageCache` bytes to rehydrate from persisted hot-page hints.
+    pub const fn max_hot_page_warm_bytes(&self) -> usize {
+        if self.is_constrained {
+            SIGMA_MAX_HOT_PAGE_WARM_BYTES
+        } else {
+            FAST_MAX_HOT_PAGE_WARM_BYTES
+        }
     }
 }
 
@@ -3777,6 +3808,12 @@ impl ForegroundCoordinator {
     }
 
     pub(crate) fn cancel_active_slice(&self) {
+        // Fast check on the single authoritative slot: when no warm slice is armed
+        // (`None`), `load_full()` returns immediately without invoking `ArcSwapOption::swap`
+        // (`arc_swap::Debt::pay_all` cross-thread hazard scan) on every RPC request.
+        if self.active_slice_cancel.load_full().is_none() {
+            return;
+        }
         if let Some(flag) = self.active_slice_cancel.swap(None) {
             flag.store(true, Ordering::SeqCst);
         }
@@ -4083,6 +4120,188 @@ impl WarmStartHandle {
         }
         self.worker_thread.unpark();
         Some(rx)
+    }
+}
+
+/// Merges a new future backoff deadline while discarding any already-expired previous deadline so
+/// guard-window or same-slot deferrals can never retain an expired `Instant` and busy-spin.
+#[cfg_attr(not(unix), allow(dead_code))]
+fn merge_future_backoff(backoff_until: &mut Option<Instant>, now: Instant, next_backoff: Instant) {
+    *backoff_until = Some(match backoff_until.filter(|&existing| existing > now) {
+        Some(existing) => existing.min(next_backoff),
+        None => next_backoff,
+    });
+}
+
+/// Returns `true` when `current_slot` has not yet hosted a Phase C periodic checkpoint
+/// (flat-state OR hot-page hints) in either execution order.
+#[cfg_attr(not(unix), allow(dead_code))]
+fn periodic_checkpoint_slot_allowed(last_checkpoint_slot: Option<u64>, current_slot: u64) -> bool {
+    last_checkpoint_slot != Some(current_slot)
+}
+
+/// Computes the cooperative wall-time deadline for a single startup hot-page rehydration slice.
+///
+/// Unlike `WarmStartSession` / `SstWarmState` (which hold RocksDB snapshots / `PinnedTrieRoot` and
+/// therefore cap each quantum to `MAX_SNAPSHOT_QUANTUM = 500 ms`), `warm_hot_pages_cancellable`
+/// holds NO RocksDB snapshot and yields cooperatively before every 128-page (`512 KiB`) batch on
+/// foreground `engine_newPayload` or shutdown. Allowing it to run across `safe_window.min(rem_wall)`
+/// (bounded by `startup_expires_at`) avoids re-opening, re-reading, re-CRCing a 33.5 MiB UTILITY
+/// `.hotpages` file and rescanning up to 2M cached hints up to 16× per single 12-second slot.
+#[cfg_attr(not(unix), allow(dead_code))]
+fn compute_hot_pages_slice_deadline(
+    now: Instant,
+    safe_window: Duration,
+    rem_wall: Duration,
+    startup_expires_at: Instant,
+) -> Instant {
+    (now + safe_window.min(rem_wall)).min(startup_expires_at)
+}
+
+/// Completion classification for one bounded startup hot-page rehydration slice.
+#[cfg_attr(not(unix), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HotPagesSliceCompletion {
+    /// Every entry in the hints stream was processed to EOF (including exact per-slot batch
+    /// boundaries), no matching hints file exists, or the backend cache already held `>= 50%`
+    /// resident hot pages.
+    StreamComplete,
+    /// The worker admitted the full host-tier warm budget (`2 GiB` SIGMA / `8 GiB` UTILITY,
+    /// matching `100%` of the `max_save_pages` cap).
+    BudgetReached,
+    /// Additional uncached hints remain for subsequent idle slots.
+    InProgress,
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
+fn classify_hot_pages_slice_outcome(
+    stopped_early: bool,
+    total_admitted_after: usize,
+    max_warm_bytes: usize,
+) -> HotPagesSliceCompletion {
+    if !stopped_early {
+        HotPagesSliceCompletion::StreamComplete
+    } else if total_admitted_after.saturating_mul(4096) >= max_warm_bytes {
+        HotPagesSliceCompletion::BudgetReached
+    } else {
+        HotPagesSliceCompletion::InProgress
+    }
+}
+
+/// Worker-owned periodic EthrexDB hot-page hint checkpoint scheduler (single-publisher).
+///
+/// Waits until startup hot-page rehydration has completed cleanly (`hot_pages_rehydrated_cleanly ==
+/// true` — never on TTL expiry, error, panic, or zero-progress abandonment), at least
+/// `INITIAL_CHECKPOINT_MIN_BLOCKS` canonical blocks have arrived since startup, and
+/// `HOT_PAGES_INITIAL_DELAY` (15 minutes) has elapsed so a cold or half-rehydrated cache never
+/// overwrites a richer pre-restart `ethrexdb.dat.hotpages` file. Subsequent saves run every
+/// `HOT_PAGES_CHECKPOINT_INTERVAL` (15 minutes) inside safe idle slot windows.
+#[cfg(feature = "ethrexdb")]
+#[cfg_attr(not(unix), allow(dead_code))]
+struct HotPagesCheckpointScheduler {
+    recovered_head_number: u64,
+    started_at: Instant,
+    supported: bool,
+    last_success_at: Option<Instant>,
+    last_attempt_at: Option<Instant>,
+    last_outcome_cancelled: bool,
+    consecutive_failures: u32,
+    last_failure_log_at: Option<Instant>,
+}
+
+#[cfg(feature = "ethrexdb")]
+#[cfg_attr(not(unix), allow(dead_code))]
+impl HotPagesCheckpointScheduler {
+    fn new(recovered_head_number: u64, started_at: Instant) -> Self {
+        Self {
+            recovered_head_number,
+            started_at,
+            supported: true,
+            last_success_at: None,
+            last_attempt_at: None,
+            last_outcome_cancelled: false,
+            consecutive_failures: 0,
+            last_failure_log_at: None,
+        }
+    }
+
+    fn mark_unsupported(&mut self) {
+        self.supported = false;
+    }
+
+    fn next_due_at(
+        &self,
+        canonical_head_number: u64,
+        hot_pages_rehydrated_cleanly: bool,
+    ) -> Option<Instant> {
+        if !self.supported || !hot_pages_rehydrated_cleanly {
+            return None;
+        }
+        let blocks_since_start = canonical_head_number.saturating_sub(self.recovered_head_number);
+        if self.last_success_at.is_none() && blocks_since_start < INITIAL_CHECKPOINT_MIN_BLOCKS {
+            return None;
+        }
+        let base_due = match self.last_success_at {
+            None => self.started_at + HOT_PAGES_INITIAL_DELAY,
+            Some(last_ok) => last_ok + HOT_PAGES_CHECKPOINT_INTERVAL,
+        };
+        let attempt_due = self.last_attempt_at.map(|last_attempt| {
+            if self.last_outcome_cancelled {
+                last_attempt + HOT_PAGES_CANCEL_RETRY_DELAY
+            } else if self.consecutive_failures > 0 {
+                let backoff = HOT_PAGES_ERROR_BACKOFF_BASE
+                    .saturating_mul(1u32 << self.consecutive_failures.saturating_sub(1).min(3))
+                    .min(HOT_PAGES_ERROR_BACKOFF_MAX);
+                last_attempt + backoff
+            } else {
+                last_attempt + HOT_PAGES_CHECKPOINT_INTERVAL
+            }
+        });
+        Some(match attempt_due {
+            Some(at) => base_due.max(at),
+            None => base_due,
+        })
+    }
+
+    fn is_due(
+        &self,
+        now: Instant,
+        canonical_head_number: u64,
+        hot_pages_rehydrated_cleanly: bool,
+    ) -> bool {
+        self.next_due_at(canonical_head_number, hot_pages_rehydrated_cleanly)
+            .is_some_and(|due| now >= due)
+    }
+
+    fn record_saved(&mut self, now: Instant, saved_pages: usize) {
+        self.last_attempt_at = Some(now);
+        self.last_outcome_cancelled = false;
+        self.consecutive_failures = 0;
+        if saved_pages > 0 {
+            self.last_success_at = Some(now);
+        }
+    }
+
+    fn record_cancelled(&mut self, now: Instant) {
+        self.last_attempt_at = Some(now);
+        self.last_outcome_cancelled = true;
+    }
+
+    fn record_failure(&mut self, now: Instant, msg: &str) {
+        self.last_attempt_at = Some(now);
+        self.last_outcome_cancelled = false;
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        let should_log = self
+            .last_failure_log_at
+            .is_none_or(|prev| now.saturating_duration_since(prev) >= FAILURE_LOG_INTERVAL);
+        if should_log {
+            self.last_failure_log_at = Some(now);
+            warn!(
+                consecutive_failures = self.consecutive_failures,
+                error = msg,
+                "Periodic EthrexDB hot-page hint checkpoint failed (non-fatal; will retry with backoff)"
+            );
+        }
     }
 }
 
@@ -4505,8 +4724,14 @@ fn run_warm_start_worker(
     let mut session_disposed = !flat_state_enabled;
     let mut sst_warm = SstWarmState::new(host_limits);
     let mut sst_logged_done = false;
+    let mut hot_pages_done = false;
+    #[cfg(feature = "ethrexdb")]
+    let mut hot_pages_rehydrated_cleanly = false;
+    let mut hot_pages_admitted_total: usize = 0;
+    let mut hot_pages_zero_progress_retries: u8 = 0;
     let mut last_unavailable: Option<(u64, u64, u64)> = None;
     let mut last_phased_slot_idx: Option<u64> = None;
+    let mut last_checkpoint_slot: Option<u64> = None;
     let mut slot_ops_used: usize = 0;
     let mut slot_wall_used: Duration = Duration::ZERO;
     let mut backoff_until: Option<Instant> = None;
@@ -4517,6 +4742,9 @@ fn run_warm_start_worker(
         recovered_head_number,
         configured_at,
     );
+    #[cfg(feature = "ethrexdb")]
+    let mut hot_pages_scheduler =
+        HotPagesCheckpointScheduler::new(recovered_head_number, configured_at);
 
     loop {
         let now = Instant::now();
@@ -4532,6 +4760,7 @@ fn run_warm_start_worker(
                     ..host_limits
                 });
             }
+            hot_pages_done = true;
         }
 
         // Read `(flat_gen, tip_seq)` strictly OUTSIDE `inbox` mutex (never upgrading or dropping
@@ -4576,6 +4805,8 @@ fn run_warm_start_worker(
                     && !in_backoff;
                 let has_sst_work =
                     guard.rpc_ready && !sst_warm.is_done() && !fg_busy && !in_backoff;
+                let has_hot_pages_work =
+                    guard.rpc_ready && !hot_pages_done && !fg_busy && !in_backoff;
                 let periodic_due = flat_state_enabled
                     && guard.rpc_ready
                     && !fg_busy
@@ -4583,8 +4814,24 @@ fn run_warm_start_worker(
                     && guard
                         .canonical_head_number
                         .is_some_and(|n| publisher.is_periodic_due(now, n));
+                #[cfg(feature = "ethrexdb")]
+                let hot_pages_periodic_due = guard.rpc_ready
+                    && hot_pages_rehydrated_cleanly
+                    && !fg_busy
+                    && !in_backoff
+                    && guard.canonical_head_number.is_some_and(|n| {
+                        hot_pages_scheduler.is_due(now, n, hot_pages_rehydrated_cleanly)
+                    });
+                #[cfg(not(feature = "ethrexdb"))]
+                let hot_pages_periodic_due = false;
 
-                if need_load || has_session_work || has_sst_work || periodic_due {
+                if need_load
+                    || has_session_work
+                    || has_sst_work
+                    || has_hot_pages_work
+                    || periodic_due
+                    || hot_pages_periodic_due
+                {
                     WorkerWake::Work {
                         rpc_ready: guard.rpc_ready,
                         head_seq: guard.head_seq,
@@ -4595,7 +4842,7 @@ fn run_warm_start_worker(
                     // Compute next wakeup deadline (earliest of startup TTL, backoff, or periodic
                     // checkpoint due time so checkpoints trigger on schedule without unrelated traffic).
                     let mut wait_until: Option<Instant> = None;
-                    if !session_disposed || !sst_warm.is_done() {
+                    if !session_disposed || !sst_warm.is_done() || !hot_pages_done {
                         wait_until = Some(startup_expires_at);
                     }
                     if let Some(until) = backoff_until
@@ -4603,11 +4850,22 @@ fn run_warm_start_worker(
                     {
                         wait_until = Some(wait_until.map_or(until, |w| w.min(until)));
                     }
-                    if guard.rpc_ready
+                    if flat_state_enabled
+                        && guard.rpc_ready
                         && !fg_busy
                         && let Some(due_at) = guard
                             .canonical_head_number
                             .and_then(|n| publisher.next_periodic_due_at(n))
+                        && due_at > now
+                    {
+                        wait_until = Some(wait_until.map_or(due_at, |w| w.min(due_at)));
+                    }
+                    #[cfg(feature = "ethrexdb")]
+                    if guard.rpc_ready
+                        && !fg_busy
+                        && let Some(due_at) = guard.canonical_head_number.and_then(|n| {
+                            hot_pages_scheduler.next_due_at(n, hot_pages_rehydrated_cleanly)
+                        })
                         && due_at > now
                     {
                         wait_until = Some(wait_until.map_or(due_at, |w| w.min(due_at)));
@@ -4819,7 +5077,7 @@ fn run_warm_start_worker(
         // `DbReadGuard` is entered BEFORE arming so shutdown cannot race with DB admission, and
         // each snapshot quantum is capped to `MAX_SNAPSHOT_QUANTUM` so RocksDB snapshots and
         // `PinnedTrieRoot` are released promptly.
-        if (session.is_some() || !sst_warm.is_done())
+        if (session.is_some() || !sst_warm.is_done() || !hot_pages_done)
             && let Some(head_header) = latest_head.as_ref()
         {
             let now = Instant::now();
@@ -4830,7 +5088,7 @@ fn run_warm_start_worker(
                 session = None;
                 session_disposed = true;
             }
-            if session.is_some() || !sst_warm.is_done() {
+            if session.is_some() || !sst_warm.is_done() || !hot_pages_done {
                 let now_ms = now_unix_ms();
                 let phased_slot = phased_slot_index(now_ms, head_header.timestamp);
                 if last_phased_slot_idx != Some(phased_slot) {
@@ -4881,9 +5139,18 @@ fn run_warm_start_worker(
                             backoff_until = Some(Instant::now() + Duration::from_millis(100));
                             continue;
                         };
-                        // Anchor `slice_deadline` to the SAME `now` instant used for
-                        // `compute_slot_phase_window` (never extending into the guard zone).
+                        // Anchor `slice_deadline` and `hot_pages_deadline` to the SAME `now`
+                        // instant used for `compute_slot_phase_window` (never extending into the
+                        // guard zone). `warm_hot_pages_cancellable` holds no RocksDB snapshot and
+                        // yields on every 128-page batch, so it uses `safe_window.min(rem_wall)`
+                        // rather than re-reading/re-CRCing a 33.5 MiB `.hotpages` file every 500 ms.
                         let slice_deadline = (now + slice_dur).min(startup_expires_at);
+                        let hot_pages_deadline = compute_hot_pages_slice_deadline(
+                            now,
+                            safe_window,
+                            rem_wall,
+                            startup_expires_at,
+                        );
                         if Instant::now() >= slice_deadline {
                             drop(store);
                             drop(_db_guard);
@@ -4904,7 +5171,144 @@ fn run_warm_start_worker(
                                     || pre_tip_seq != u_tip_seq
                             });
 
-                        if session_available && let Some(active_session) = session.as_mut() {
+                        // On EthrexDB, rehydrate S3FifoPageCache from persisted hot-page hints
+                        // first so both live traffic and subsequent warm-start reads hit RAM in
+                        // ~18 ns; on RocksDB/InMemory this returns `Ok(None)` immediately and
+                        // falls straight through to `session` / `sst_warm` in the same slice.
+                        const HOT_PAGE_WARM_BATCH: usize = 128;
+                        let mut ran_hot_pages = false;
+                        if !hot_pages_done && rem_ops >= HOT_PAGE_WARM_BATCH {
+                            let max_warm_bytes = limits.max_hot_page_warm_bytes();
+                            let rem_bytes = max_warm_bytes
+                                .saturating_sub(hot_pages_admitted_total.saturating_mul(4096));
+                            let req_bytes = rem_bytes.min(rem_ops.saturating_mul(4096));
+                            if rem_bytes < 4096 {
+                                hot_pages_done = true;
+                            } else if req_bytes >= 4096 {
+                                // `warm_cache_from_hints_with_yield` already caps actual disk
+                                // admissions at `req_bytes / 4096 <= rem_ops`. Do NOT cap total
+                                // yield callbacks by `rem_ops / 128`, because subsequent slots
+                                // rescan the already-cached prefix in RAM (~15 ns/hint, zero disk
+                                // I/O) before resuming disk admissions at the first uncached hint.
+                                let hp_res =
+                                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                        store.warm_hot_pages_cancellable(
+                                            req_bytes,
+                                            &cancel,
+                                            &mut || {
+                                                !cancel.load(Ordering::Acquire)
+                                                    && !fg_coord.is_active()
+                                                    && Instant::now() < hot_pages_deadline
+                                            },
+                                        )
+                                    }));
+                                match hp_res {
+                                    Ok(Ok(None)) => {
+                                        hot_pages_done = true;
+                                        #[cfg(feature = "ethrexdb")]
+                                        hot_pages_scheduler.mark_unsupported();
+                                    }
+                                    Ok(Ok(Some((admitted, already_cached, stopped_early)))) => {
+                                        ran_hot_pages = true;
+                                        hot_pages_admitted_total =
+                                            hot_pages_admitted_total.saturating_add(admitted);
+                                        let disk_ops = admitted.max(HOT_PAGE_WARM_BATCH);
+                                        slot_ops_used = slot_ops_used.saturating_add(disk_ops);
+                                        match classify_hot_pages_slice_outcome(
+                                            stopped_early,
+                                            hot_pages_admitted_total,
+                                            max_warm_bytes,
+                                        ) {
+                                            HotPagesSliceCompletion::StreamComplete => {
+                                                hot_pages_done = true;
+                                                #[cfg(feature = "ethrexdb")]
+                                                {
+                                                    hot_pages_rehydrated_cleanly = true;
+                                                }
+                                                if hot_pages_admitted_total > 0
+                                                    || already_cached > 0
+                                                {
+                                                    info!(
+                                                        pages_admitted = hot_pages_admitted_total,
+                                                        pages_already_cached = already_cached,
+                                                        "Completed background EthrexDB hot-page cache rehydration"
+                                                    );
+                                                }
+                                            }
+                                            HotPagesSliceCompletion::BudgetReached => {
+                                                // Reached the host-tier warm budget before stream
+                                                // EOF (e.g. constrained CPU count on a large-RAM
+                                                // cache): stop startup warming WITHOUT enabling
+                                                // periodic overwrite so a richer existing hints
+                                                // file is preserved.
+                                                hot_pages_done = true;
+                                                if hot_pages_admitted_total > 0
+                                                    || already_cached > 0
+                                                {
+                                                    info!(
+                                                        pages_admitted = hot_pages_admitted_total,
+                                                        pages_already_cached = already_cached,
+                                                        "Reached EthrexDB hot-page rehydration budget before end of hints stream"
+                                                    );
+                                                }
+                                            }
+                                            HotPagesSliceCompletion::InProgress => {
+                                                if cancel.load(Ordering::Acquire)
+                                                    || fg_coord.is_active()
+                                                {
+                                                    if admitted > 0 {
+                                                        hot_pages_zero_progress_retries = 0;
+                                                    }
+                                                    backoff_until = Some(
+                                                        Instant::now() + Duration::from_millis(250),
+                                                    );
+                                                } else if admitted > 0 {
+                                                    // Admitted up to this slot's disk quota or slice
+                                                    // deadline cleanly; resume in next slot if quota
+                                                    // is full.
+                                                    hot_pages_zero_progress_retries = 0;
+                                                    backoff_until = None;
+                                                } else {
+                                                    hot_pages_zero_progress_retries =
+                                                        hot_pages_zero_progress_retries
+                                                            .saturating_add(1);
+                                                    if hot_pages_zero_progress_retries >= 4 {
+                                                        hot_pages_done = true;
+                                                    } else {
+                                                        backoff_until = Some(
+                                                            Instant::now()
+                                                                + Duration::from_millis(250),
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Ok(Err(err)) => {
+                                        ran_hot_pages = true;
+                                        hot_pages_done = true;
+                                        warn!(
+                                            error = %err,
+                                            "EthrexDB hot-page cache rehydration failed; continuing cold"
+                                        );
+                                    }
+                                    Err(_) => {
+                                        ran_hot_pages = true;
+                                        hot_pages_done = true;
+                                        warn!(
+                                            "EthrexDB hot-page cache rehydration panicked; disabling"
+                                        );
+                                    }
+                                }
+                            }
+                        }
+
+                        if ran_hot_pages {
+                            drop(store);
+                            drop(_db_guard);
+                            fg_coord.disarm_slice(&cancel);
+                            slot_wall_used = slot_wall_used.saturating_add(slice_start.elapsed());
+                        } else if session_available && let Some(active_session) = session.as_mut() {
                             let run_res =
                                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                                     active_session.run_window_with_sst(
@@ -5056,6 +5460,14 @@ fn run_warm_start_worker(
                             drop(store);
                             drop(_db_guard);
                             fg_coord.disarm_slice(&cancel);
+                            if !hot_pages_done && rem_ops < HOT_PAGE_WARM_BATCH {
+                                // Remaining slot op quota is below one hot-page warm batch and no
+                                // other startup work ran: park until the next slot instead of
+                                // spinning on the partial remainder.
+                                slot_ops_used = limits.max_slot_ops;
+                                let wait = wait_until_safe_slot(now_ms, head_header.timestamp);
+                                merge_future_backoff(&mut backoff_until, now, now + wait);
+                            }
                         }
                     }
                 } else {
@@ -5069,7 +5481,8 @@ fn run_warm_start_worker(
         // remaining safe time before `slot_guard_ms` >= 3000 ms so BOTH SIGMA and UTILITY run
         // periodic checkpoints with >= 2000 ms buffer before the pre-slot guard zone, armed with
         // a latched per-slice cancel token, and holding ZERO `Arc<Blockchain>` / `Arc<FlatStateCache>`
-        // across filesystem I/O).
+        // across filesystem I/O). At most one periodic checkpoint (flat-state OR hot-page hints)
+        // executes per phased 12-second slot (`last_checkpoint_slot`).
         if flat_state_enabled
             && let Some(head_num) = canonical_head_number
             && !fg_coord.is_active()
@@ -5079,65 +5492,176 @@ fn run_warm_start_worker(
         {
             let now = Instant::now();
             let now_ms = now_unix_ms();
-            let safe_remaining = compute_slot_phase_remaining_before_guard(
-                now_ms,
-                head_header.timestamp,
-                host_limits,
-            )
-            .filter(|&w| w >= Duration::from_millis(3_000));
-            if let Some(safe_remaining) = safe_remaining {
-                let publish_budget = safe_remaining
-                    .saturating_sub(Duration::from_millis(2_000))
-                    .min(Duration::from_millis(1_000));
-                let publish_deadline = now + publish_budget;
-                let armed = {
-                    let Some(blockchain) = blockchain_weak.upgrade() else {
-                        break;
+            let current_slot = phased_slot_index(now_ms, head_header.timestamp);
+            if !periodic_checkpoint_slot_allowed(last_checkpoint_slot, current_slot) {
+                let wait = wait_until_safe_slot(now_ms, head_header.timestamp);
+                merge_future_backoff(&mut backoff_until, now, now + wait);
+            } else {
+                let safe_remaining = compute_slot_phase_remaining_before_guard(
+                    now_ms,
+                    head_header.timestamp,
+                    host_limits,
+                )
+                .filter(|&w| w >= Duration::from_millis(3_000));
+                if let Some(safe_remaining) = safe_remaining {
+                    let publish_budget = safe_remaining
+                        .saturating_sub(Duration::from_millis(2_000))
+                        .min(Duration::from_millis(1_000));
+                    let publish_deadline = now + publish_budget;
+                    let armed = {
+                        let Some(blockchain) = blockchain_weak.upgrade() else {
+                            break;
+                        };
+                        if blockchain.is_foreground_busy() {
+                            None
+                        } else {
+                            blockchain
+                                .try_arm_warm_slice()
+                                .map(|cancel| (cancel, Arc::clone(&blockchain.flat_state)))
+                        }
                     };
-                    if blockchain.is_foreground_busy() {
+                    if let Some((pub_cancel, flat_state)) = armed {
+                        last_checkpoint_slot = Some(current_slot);
+                        let abort_check =
+                            || pub_cancel.load(Ordering::Acquire) || fg_coord.is_active();
+                        let sampled =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                publisher.sample_for_publish(
+                                    &flat_state,
+                                    &abort_check,
+                                    Some(publish_deadline),
+                                )
+                            }))
+                            .ok()
+                            .flatten();
+                        drop(flat_state);
+                        if let Some(sample) = sampled {
+                            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                publisher.write_sampled(
+                                    &dir_fd,
+                                    sample,
+                                    &abort_check,
+                                    Some(publish_deadline),
+                                    None,
+                                    false,
+                                );
+                            }));
+                        }
+                        fg_coord.disarm_slice(&pub_cancel);
+                    } else {
+                        backoff_until = Some(Instant::now() + Duration::from_millis(100));
+                    }
+                } else {
+                    // Inside pre-slot guard window: park until the next safe slot begins.
+                    let wait = wait_until_safe_slot(now_ms, head_header.timestamp);
+                    merge_future_backoff(&mut backoff_until, now, now + wait);
+                }
+            }
+        }
+
+        // Phase C (EthrexDB): Periodic `SIGKILL`-safe hot-page cache hint checkpointing.
+        // Runs at most once every 15 minutes AFTER startup hot-page rehydration completes cleanly,
+        // never in the same phased 12-second slot as a keys-only `FlatStateCache` checkpoint
+        // (`last_checkpoint_slot`), and cooperatively yielding/cancelling whenever foreground block
+        // import or shutdown starts. Intentionally does NOT hold `DbReadGuard`, so a slow
+        // `sync_data`/`fsync` can NEVER delay `drain_warm_start_db_reads` or canonical database
+        // durability on shutdown; `EthrexDbHybridBackend::flush_for_shutdown()` instead signals
+        // lock-free shutdown BEFORE canonical durability and enforces `HotPagesPeriodicGate`
+        // quiescence strictly AFTER canonical durability before authoritative shutdown publication.
+        // Admission requires >= 3000 ms before the pre-slot guard window (leaving >= 2000 ms of
+        // headroom beyond the 1000 ms cooperative budget for non-interruptible `sync_data`/`fsync`).
+        #[cfg(feature = "ethrexdb")]
+        if hot_pages_rehydrated_cleanly
+            && let Some(head_num) = canonical_head_number
+            && !fg_coord.is_active()
+            && !fg_coord.is_shutting_down()
+            && backoff_until.is_none_or(|until| Instant::now() >= until)
+            && hot_pages_scheduler.is_due(Instant::now(), head_num, hot_pages_rehydrated_cleanly)
+            && let Some(head_header) = latest_head.as_ref()
+        {
+            let now = Instant::now();
+            let now_ms = now_unix_ms();
+            let current_slot = phased_slot_index(now_ms, head_header.timestamp);
+            if !periodic_checkpoint_slot_allowed(last_checkpoint_slot, current_slot) {
+                let wait = wait_until_safe_slot(now_ms, head_header.timestamp);
+                merge_future_backoff(&mut backoff_until, now, now + wait);
+            } else {
+                let safe_remaining = compute_slot_phase_remaining_before_guard(
+                    now_ms,
+                    head_header.timestamp,
+                    host_limits,
+                )
+                .filter(|&w| w >= Duration::from_millis(3_000));
+                if let Some(safe_remaining) = safe_remaining {
+                    let save_budget = safe_remaining
+                        .saturating_sub(Duration::from_millis(2_000))
+                        .min(Duration::from_millis(1_000));
+                    let save_deadline = now + save_budget;
+                    let armed = if fg_coord.is_shutting_down() {
                         None
                     } else {
-                        blockchain
-                            .try_arm_warm_slice()
-                            .map(|cancel| (cancel, Arc::clone(&blockchain.flat_state)))
+                        let Some(blockchain) = blockchain_weak.upgrade() else {
+                            break;
+                        };
+                        if blockchain.is_foreground_busy() {
+                            None
+                        } else {
+                            blockchain
+                                .try_arm_warm_slice()
+                                .map(|cancel| (cancel, blockchain.storage.clone()))
+                        }
+                    };
+                    // `Arc<Blockchain>` is dropped before any cache scan or filesystem I/O.
+                    if let Some((save_cancel, store)) = armed {
+                        last_checkpoint_slot = Some(current_slot);
+                        let save_res =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                store.save_hot_pages_cancellable(&save_cancel, &mut || {
+                                    !save_cancel.load(Ordering::Acquire)
+                                        && !fg_coord.is_active()
+                                        && !fg_coord.is_shutting_down()
+                                        && Instant::now() < save_deadline
+                                })
+                            }));
+                        drop(store);
+                        fg_coord.disarm_slice(&save_cancel);
+                        let finished_at = Instant::now();
+                        match save_res {
+                            Ok(Ok(SaveHotPagesOutcome::Saved(saved))) => {
+                                hot_pages_scheduler.record_saved(finished_at, saved);
+                                if saved > 0 {
+                                    debug!(
+                                        saved_pages = saved,
+                                        "Saved periodic EthrexDB hot-page cache hints"
+                                    );
+                                }
+                            }
+                            Ok(Ok(SaveHotPagesOutcome::Cancelled)) => {
+                                hot_pages_scheduler.record_cancelled(finished_at);
+                                backoff_until = Some(finished_at + Duration::from_millis(250));
+                            }
+                            Ok(Ok(SaveHotPagesOutcome::Unsupported)) => {
+                                hot_pages_scheduler.mark_unsupported();
+                            }
+                            Ok(Err(err)) => {
+                                hot_pages_scheduler.record_failure(finished_at, &err.to_string());
+                            }
+                            Err(_) => {
+                                hot_pages_scheduler.record_failure(
+                                    finished_at,
+                                    "periodic hot-page hint save panicked",
+                                );
+                                hot_pages_scheduler.mark_unsupported();
+                            }
+                        }
+                    } else {
+                        backoff_until = Some(Instant::now() + Duration::from_millis(100));
                     }
-                };
-                if let Some((pub_cancel, flat_state)) = armed {
-                    let abort_check = || pub_cancel.load(Ordering::Acquire) || fg_coord.is_active();
-                    let sampled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        publisher.sample_for_publish(
-                            &flat_state,
-                            &abort_check,
-                            Some(publish_deadline),
-                        )
-                    }))
-                    .ok()
-                    .flatten();
-                    drop(flat_state);
-                    if let Some(sample) = sampled {
-                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            publisher.write_sampled(
-                                &dir_fd,
-                                sample,
-                                &abort_check,
-                                Some(publish_deadline),
-                                None,
-                                false,
-                            );
-                        }));
-                    }
-                    fg_coord.disarm_slice(&pub_cancel);
                 } else {
-                    backoff_until = Some(Instant::now() + Duration::from_millis(100));
+                    // Inside pre-slot guard window: park until the next safe slot begins.
+                    let wait = wait_until_safe_slot(now_ms, head_header.timestamp);
+                    merge_future_backoff(&mut backoff_until, now, now + wait);
                 }
-            } else {
-                // Inside pre-slot guard window: park until the next safe slot begins.
-                let wait = wait_until_safe_slot(now_ms, head_header.timestamp);
-                let next_backoff = now + wait;
-                backoff_until = Some(match backoff_until {
-                    Some(existing) => existing.min(next_backoff),
-                    None => next_backoff,
-                });
             }
         }
     }
@@ -5802,6 +6326,18 @@ mod tests {
         // Previous slice's cancel token MUST stay permanently cancelled!
         assert!(slice1.load(Ordering::Acquire));
         assert!(!Arc::ptr_eq(&slice1, &slice2));
+
+        // Disarming leaves the slot empty; idle enter/exit cycles remain safe and a
+        // subsequently armed slice is still cancelled on the next foreground enter.
+        coord.disarm_slice(&slice2);
+        assert!(coord.active_slice_cancel.load_full().is_none());
+        let idle_guard = coord.enter(None);
+        drop(idle_guard);
+        let slice3 = coord.try_arm_warm_slice(false).expect("slice 3 armed");
+        assert!(coord.active_slice_cancel.load_full().is_some());
+        let guard3 = coord.enter(None);
+        assert!(slice3.load(Ordering::Acquire));
+        drop(guard3);
     }
 
     /// Regression test for Round-2 P2 #2: when all selected accounts are hot, transitioning
@@ -6713,5 +7249,220 @@ mod tests {
             bc.drain_warm_start_db_reads(Duration::from_millis(50))
                 .await
         );
+    }
+
+    #[test]
+    fn merge_future_backoff_discards_expired_deadlines() {
+        let now = Instant::now();
+        let expired = now - Duration::from_secs(5);
+        let next = now + Duration::from_secs(10);
+        let earlier_future = now + Duration::from_secs(3);
+
+        let mut backoff = Some(expired);
+        merge_future_backoff(&mut backoff, now, next);
+        assert_eq!(backoff, Some(next));
+
+        let mut backoff2 = Some(earlier_future);
+        merge_future_backoff(&mut backoff2, now, next);
+        assert_eq!(backoff2, Some(earlier_future));
+    }
+
+    #[test]
+    fn periodic_checkpoint_slot_exclusion_and_multi_slot_hot_pages_completion() {
+        // Symmetric same-slot exclusion across iterations (flat->hot and hot->flat).
+        let mut last_slot: Option<u64> = None;
+        assert!(periodic_checkpoint_slot_allowed(last_slot, 42));
+        last_slot = Some(42);
+        assert!(!periodic_checkpoint_slot_allowed(last_slot, 42));
+        assert!(periodic_checkpoint_slot_allowed(last_slot, 43));
+
+        // Multi-slot rehydration across SIGMA (65,536/slot) and UTILITY (131,072/slot) completes
+        // cleanly at exact boundaries AND multi-slot sizes without stalling on cached prefixes.
+        for (slot_cap, max_warm_bytes, hint_counts) in [
+            (
+                SIGMA_MAX_SLOT_OPS,
+                SIGMA_MAX_HOT_PAGE_WARM_BYTES,
+                &[65_408usize, 65_536, 65_664, 262_144, 600_000][..],
+            ),
+            (
+                FAST_MAX_SLOT_OPS,
+                FAST_MAX_HOT_PAGE_WARM_BYTES,
+                &[130_944usize, 131_072, 131_200, 524_288][..],
+            ),
+        ] {
+            for &total_hints in hint_counts {
+                let mut total_admitted = 0usize;
+                let mut outcome = HotPagesSliceCompletion::InProgress;
+                for _slot in 0..32 {
+                    let rem_pages = (max_warm_bytes / 4096).saturating_sub(total_admitted);
+                    let req_pages = rem_pages.min(slot_cap);
+                    let remaining_uncached = total_hints.saturating_sub(total_admitted);
+                    let admitted = remaining_uncached.min(req_pages);
+                    // Matches `ethrexdb::Database::warm_cache_from_hints_with_yield`:
+                    // `stopped_early == true` iff more uncached entries remain past `req_pages`.
+                    let stopped_early = remaining_uncached > admitted;
+                    total_admitted += admitted;
+                    outcome = classify_hot_pages_slice_outcome(
+                        stopped_early,
+                        total_admitted,
+                        max_warm_bytes,
+                    );
+                    if outcome != HotPagesSliceCompletion::InProgress {
+                        break;
+                    }
+                }
+                if total_hints * 4096 <= max_warm_bytes {
+                    assert_eq!(
+                        outcome,
+                        HotPagesSliceCompletion::StreamComplete,
+                        "hint_count={total_hints} slot_cap={slot_cap} must complete stream cleanly"
+                    );
+                    assert_eq!(total_admitted, total_hints);
+                } else {
+                    assert_eq!(
+                        outcome,
+                        HotPagesSliceCompletion::BudgetReached,
+                        "hint_count={total_hints} slot_cap={slot_cap} must complete at warm budget"
+                    );
+                    assert_eq!(total_admitted * 4096, max_warm_bytes);
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "ethrexdb")]
+    #[test]
+    fn hot_pages_scheduler_waits_for_rehydration_blocks_cadence_cancel_and_backoff() {
+        let t0 = Instant::now();
+        let mut sched = HotPagesCheckpointScheduler::new(1_000, t0);
+
+        // Must never run while startup hot-page rehydration has not completed cleanly
+        // (including TTL expiry, failure, panic, or zero-progress abandonment).
+        assert_eq!(sched.next_due_at(1_500, false), None);
+        assert!(!sched.is_due(t0 + Duration::from_secs(3_600), 1_500, false));
+
+        // Must wait for INITIAL_CHECKPOINT_MIN_BLOCKS (32) after startup.
+        assert_eq!(
+            sched.next_due_at(1_000 + INITIAL_CHECKPOINT_MIN_BLOCKS - 1, true),
+            None
+        );
+
+        // Eligible once rehydration completed cleanly AND >= 32 blocks AND >= 15 min elapsed.
+        let head = 1_000 + INITIAL_CHECKPOINT_MIN_BLOCKS;
+        assert_eq!(
+            sched.next_due_at(head, true),
+            Some(t0 + HOT_PAGES_INITIAL_DELAY)
+        );
+        assert!(!sched.is_due(
+            t0 + HOT_PAGES_INITIAL_DELAY - Duration::from_secs(1),
+            head,
+            true
+        ));
+        assert!(sched.is_due(t0 + HOT_PAGES_INITIAL_DELAY, head, true));
+
+        // Cooperative cancellation retries after HOT_PAGES_CANCEL_RETRY_DELAY (60s)
+        // WITHOUT escalating error backoff.
+        let t_cancel = t0 + HOT_PAGES_INITIAL_DELAY;
+        sched.record_cancelled(t_cancel);
+        assert_eq!(sched.consecutive_failures, 0);
+        assert_eq!(
+            sched.next_due_at(head, true),
+            Some(t_cancel + HOT_PAGES_CANCEL_RETRY_DELAY)
+        );
+        assert!(!sched.is_due(
+            t_cancel + HOT_PAGES_CANCEL_RETRY_DELAY - Duration::from_secs(1),
+            head,
+            true
+        ));
+        assert!(sched.is_due(t_cancel + HOT_PAGES_CANCEL_RETRY_DELAY, head, true));
+
+        // Successful save resets failure counter and schedules next save +15 min later.
+        let t_save = t_cancel + HOT_PAGES_CANCEL_RETRY_DELAY;
+        sched.record_saved(t_save, 4_096);
+        assert_eq!(
+            sched.next_due_at(head, true),
+            Some(t_save + HOT_PAGES_CHECKPOINT_INTERVAL)
+        );
+
+        // Failure triggers exponential backoff (120s -> 240s -> 480s -> capped at 900s).
+        let t_err1 = t_save + HOT_PAGES_CHECKPOINT_INTERVAL;
+        sched.record_failure(t_err1, "io err 1");
+        assert_eq!(
+            sched.next_due_at(head, true),
+            Some(t_err1 + HOT_PAGES_ERROR_BACKOFF_BASE)
+        );
+        let t_err2 = t_err1 + HOT_PAGES_ERROR_BACKOFF_BASE;
+        sched.record_failure(t_err2, "io err 2");
+        assert_eq!(
+            sched.next_due_at(head, true),
+            Some(t_err2 + HOT_PAGES_ERROR_BACKOFF_BASE * 2)
+        );
+
+        // Cancellation after a prior failure retries in 60s rather than inheriting failure backoff.
+        let t_cancel_after_err = t_err2 + HOT_PAGES_ERROR_BACKOFF_BASE * 2;
+        sched.record_cancelled(t_cancel_after_err);
+        assert_eq!(sched.consecutive_failures, 2);
+        assert_eq!(
+            sched.next_due_at(head, true),
+            Some(t_cancel_after_err + HOT_PAGES_CANCEL_RETRY_DELAY)
+        );
+
+        // Zero-page save does not spin: advances by full interval without error escalation.
+        let t_zero = t_cancel_after_err + HOT_PAGES_CANCEL_RETRY_DELAY;
+        sched.record_saved(t_zero, 0);
+        assert_eq!(sched.consecutive_failures, 0);
+        assert_eq!(
+            sched.next_due_at(head, true),
+            Some(t_zero + HOT_PAGES_CHECKPOINT_INTERVAL)
+        );
+
+        // Unsupported backend permanently disables periodic hot-page checkpointing.
+        sched.mark_unsupported();
+        assert_eq!(sched.next_due_at(head + 1_000, true), None);
+    }
+
+    #[tokio::test]
+    async fn in_memory_store_save_hot_pages_cancellable_reports_unsupported() {
+        let store = test_store(test_genesis(BTreeMap::new())).await;
+        let cancel = AtomicBool::new(false);
+        assert_eq!(
+            store
+                .save_hot_pages_cancellable(&cancel, &mut || true)
+                .expect("save_hot_pages_cancellable"),
+            ethrex_storage::SaveHotPagesOutcome::Unsupported
+        );
+    }
+
+    #[test]
+    fn hot_pages_slice_deadline_avoids_snapshot_quantum_thrashing_and_preempts_on_foreground() {
+        let now = Instant::now();
+        let safe_window = Duration::from_millis(8_000);
+        let rem_wall = Duration::from_millis(6_000);
+        let ttl = now + Duration::from_secs(300);
+
+        // Must NOT artificially truncate hot-page rehydration to `MAX_SNAPSHOT_QUANTUM` (500 ms),
+        // while staying strictly bounded by `min(safe_window, rem_wall, startup_expires_at)`.
+        let d1 = compute_hot_pages_slice_deadline(now, safe_window, rem_wall, ttl);
+        assert_eq!(d1, now + rem_wall);
+        assert!(d1.saturating_duration_since(now) > MAX_SNAPSHOT_QUANTUM);
+
+        let d2 = compute_hot_pages_slice_deadline(now, Duration::from_millis(2_500), rem_wall, ttl);
+        assert_eq!(d2, now + Duration::from_millis(2_500));
+
+        let short_ttl = now + Duration::from_millis(1_200);
+        let d3 = compute_hot_pages_slice_deadline(now, safe_window, rem_wall, short_ttl);
+        assert_eq!(d3, short_ttl);
+
+        // Foreground activity (`enter()`) immediately latches the armed slice cancel token even
+        // when `hot_pages_deadline` is several seconds in the future.
+        let coord = ForegroundCoordinator::new();
+        let cancel = coord.try_arm_warm_slice(false).expect("slice armed");
+        assert!(!cancel.load(Ordering::Acquire));
+        let fg = coord.enter(None);
+        assert!(cancel.load(Ordering::Acquire));
+        assert!(coord.is_active());
+        drop(fg);
+        // Latched per-slice cancel token stays permanently `true` after foreground finishes.
+        assert!(cancel.load(Ordering::Acquire));
     }
 }
