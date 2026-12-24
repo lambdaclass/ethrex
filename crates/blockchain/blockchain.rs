@@ -5402,9 +5402,12 @@ impl Blockchain {
     }
 
     /// Executes a block withing a new vm instance and state
+    ///
+    /// `fee_config` is the one an L2 block was produced with, if it isn't this node's current one.
     fn execute_block(
         &self,
         block: &Block,
+        fee_config: Option<FeeConfig>,
     ) -> Result<(BlockExecutionResult, Vec<AccountUpdate>), ChainError> {
         // Validate if it can be the new head and find the parent
         let parent_header = match find_parent_header(&block.header, &self.storage) {
@@ -5428,7 +5431,10 @@ impl Blockchain {
             .map_err(|e| ChainError::InvalidBlock(InvalidBlockError::InvalidBody(e)))?;
 
         let vm_db = StoreVmDatabase::new(self.storage.clone(), parent_header)?;
-        let mut vm = self.new_evm(vm_db)?;
+        let mut vm = match fee_config {
+            Some(_) => self.new_evm_pooled(vm_db, fee_config)?,
+            None => self.new_evm(vm_db)?,
+        };
 
         let (execution_result, bal) = vm.execute_block(block)?;
         let account_updates = vm.get_state_transitions()?;
@@ -9399,7 +9405,7 @@ impl Blockchain {
                     )))
                 })?;
             normalize_legacy_withdrawals(&block.header, &mut block.body);
-            let (_exec_res, updates) = self.execute_block(&block).map_err(map_replay_err)?;
+            let (_exec_res, updates) = self.execute_block(&block, None).map_err(map_replay_err)?;
             let (computed_root, _, _) = self.storage.commit_flat_v2_block(
                 prev.number,
                 prev.hash(),
@@ -9426,11 +9432,30 @@ impl Blockchain {
     }
 
     pub fn add_block(&self, block: Block) -> Result<(), ChainError> {
+        self.add_block_with_fee_config(block, None)
+    }
+
+    /// Same as [`Self::add_block`] for a block of an L2 that another node produced: executes it with
+    /// this fee config, whatever this node's current one is by then.
+    pub fn add_l2_block(&self, block: Block, fee_config: FeeConfig) -> Result<(), ChainError> {
+        self.add_block_with_fee_config(block, Some(fee_config))
+    }
+
+    fn add_block_with_fee_config(
+        &self,
+        block: Block,
+        fee_config: Option<FeeConfig>,
+    ) -> Result<(), ChainError> {
         if self.storage.is_inline_merkle_v2() {
-            return self.add_block_pipeline(block, None);
+            return match fee_config {
+                Some(fee_config) => {
+                    self.add_l2_block_pipeline_bounded(block, fee_config, DB_COMMIT_THRESHOLD)
+                }
+                None => self.add_block_pipeline(block, None),
+            };
         }
         let since = Instant::now();
-        let (res, updates) = self.execute_block(&block)?;
+        let (res, updates) = self.execute_block(&block, fee_config)?;
         let executed = Instant::now();
 
         // Apply the account updates over the last block's state and compute the new state root

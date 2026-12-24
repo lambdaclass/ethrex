@@ -1,7 +1,7 @@
 use std::{cmp::min, sync::Arc, time::Duration};
 
-use ethrex_blockchain::{Blockchain, fork_choice::apply_fork_choice};
-use ethrex_common::types::BlobsBundle;
+use ethrex_blockchain::{Blockchain, BlockchainType, fork_choice::apply_fork_choice};
+use ethrex_common::types::{BlobsBundle, batch::MAX_BLOCKS_PER_BATCH, fee_config::FeeConfig};
 use ethrex_common::utils::keccak;
 use ethrex_common::{Address, H256, U256, types::Block};
 
@@ -19,7 +19,10 @@ use spawned_concurrency::{
 use tracing::{debug, error, info};
 
 use crate::utils::state_reconstruct::get_batch;
-use crate::{SequencerConfig, sequencer::utils::node_is_up_to_date};
+use crate::{
+    SequencerConfig,
+    sequencer::{l1_committer::COMMIT_FUNCTION_SIGNATURE_BASED, utils::node_is_up_to_date},
+};
 use ethrex_l2_common::sequencer_state::{SequencerState, SequencerStatus};
 
 #[derive(Debug, thiserror::Error)]
@@ -40,7 +43,7 @@ pub enum BlockFetcherError {
     RLPDecodeError(#[from] ethrex_rlp::error::RLPDecodeError),
     #[error("Block Fetcher failed in a helper function: {0}")]
     UtilsError(#[from] crate::utils::error::UtilsError),
-    #[error("Missing bytes from calldata: {0}")]
+    #[error("Wrong calldata of a batch: {0}")]
     WrongBatchCalldata(String),
     #[error("Failed due to an EVM error: {0}")]
     EvmError(#[from] ethrex_vm::EvmError),
@@ -117,15 +120,7 @@ impl BlockFetcher {
         {
             info!("Node is not up to date. Syncing via L1");
 
-            let last_l2_block_number_known = self.store.get_latest_block_number()?;
-
-            let last_l2_batch_number_known = self
-                .rollup_store
-                .get_batch_number_by_block(last_l2_block_number_known)
-                .await?
-                .ok_or(BlockFetcherError::RetrievalError(format!(
-                    "Failed to get last batch number known for block {last_l2_block_number_known}"
-                )))?;
+            let last_l2_batch_number_known = self.last_sealed_batch().await?;
 
             let last_l2_committed_batch_number =
                 get_last_committed_batch(&self.eth_client, self.on_chain_proposer_address).await?;
@@ -140,11 +135,7 @@ impl BlockFetcher {
                 "Node is {l2_batches_behind} batches behind. Last batch number known: {last_l2_batch_number_known}, last committed batch number: {last_l2_committed_batch_number}"
             );
 
-            let (batch_committed_logs, batch_verified_logs) = self.get_logs().await?;
-
-            self.process_committed_logs(batch_committed_logs, last_l2_batch_number_known)
-                .await?;
-            self.process_verified_logs(batch_verified_logs).await?;
+            self.process_new_l1_blocks().await?;
         }
 
         info!("Node is up to date");
@@ -152,56 +143,70 @@ impl BlockFetcher {
         Ok(())
     }
 
-    /// Fetch logs from the L1 chain for the BatchCommitted and BatchVerified events.
-    /// This function fetches logs, starting from the last fetched block number (aka the last block that was processed)
-    /// and going up to the current block number.
-    async fn get_logs(&mut self) -> Result<(Vec<RpcLog>, Vec<RpcLog>), BlockFetcherError> {
+    /// The number of the last batch in the rollup store. The last block known may not be in any
+    /// batch yet: it can come from a peer, or from a batch that couldn't be sealed.
+    async fn last_sealed_batch(&self) -> Result<u64, BlockFetcherError> {
+        let last_sealed_batch = self.rollup_store.get_batch_number().await?;
+        last_sealed_batch.ok_or(BlockFetcherError::RetrievalError(
+            "There are no batches in the rollup store".to_owned(),
+        ))
+    }
+
+    /// Processes the BatchCommitted and BatchVerified events of the L1 blocks after the last one
+    /// that was processed, up to the current one.
+    async fn process_new_l1_blocks(&mut self) -> Result<(), BlockFetcherError> {
         let last_l1_block_number = U256::from(self.eth_client.get_block_number().await?);
 
-        let mut batch_committed_logs = Vec::new();
-        let mut batch_verified_logs = Vec::new();
         while self.last_l1_block_fetched < last_l1_block_number {
             let new_last_l1_fetched_block = min(
                 self.last_l1_block_fetched + self.fetch_block_step,
                 last_l1_block_number,
             );
 
-            debug!(
-                "Fetching logs from block {} to {}",
-                self.last_l1_block_fetched + 1,
-                new_last_l1_fetched_block
-            );
+            let (batch_committed_logs, batch_verified_logs) =
+                self.get_logs(new_last_l1_fetched_block).await?;
+            self.process_committed_logs(batch_committed_logs).await?;
+            self.process_verified_logs(batch_verified_logs).await?;
 
-            // Fetch logs from the L1 chain for the BatchCommitted event.
-            let committed_logs = self
-                .eth_client
-                .get_logs(
-                    self.last_l1_block_fetched + 1,
-                    new_last_l1_fetched_block,
-                    self.on_chain_proposer_address,
-                    vec![keccak(b"BatchCommitted(uint256,bytes32)")],
-                )
-                .await?;
-
-            // Fetch logs from the L1 chain for the BatchVerified event.
-            let verified_logs = self
-                .eth_client
-                .get_logs(
-                    self.last_l1_block_fetched + 1,
-                    new_last_l1_fetched_block,
-                    self.on_chain_proposer_address,
-                    vec![keccak(b"BatchVerified(uint256)")],
-                )
-                .await?;
-
-            // Update the last L1 block fetched.
+            // Only now, for these blocks to be fetched again if anything above fails.
             self.last_l1_block_fetched = new_last_l1_fetched_block;
-
-            batch_committed_logs.extend_from_slice(&committed_logs);
-            batch_verified_logs.extend_from_slice(&verified_logs);
         }
 
-        Ok((batch_committed_logs, batch_verified_logs))
+        Ok(())
+    }
+
+    /// Fetches the logs of the BatchCommitted and BatchVerified events from the L1 blocks after the
+    /// last one that was processed, up to `last_block`.
+    async fn get_logs(
+        &self,
+        last_block: U256,
+    ) -> Result<(Vec<RpcLog>, Vec<RpcLog>), BlockFetcherError> {
+        let first_block = self.last_l1_block_fetched + 1;
+        debug!("Fetching logs from block {first_block} to {last_block}");
+
+        // Fetch logs from the L1 chain for the BatchCommitted event.
+        let committed_logs = self
+            .eth_client
+            .get_logs(
+                first_block,
+                last_block,
+                self.on_chain_proposer_address,
+                vec![keccak(b"BatchCommitted(uint256,bytes32)")],
+            )
+            .await?;
+
+        // Fetch logs from the L1 chain for the BatchVerified event.
+        let verified_logs = self
+            .eth_client
+            .get_logs(
+                first_block,
+                last_block,
+                self.on_chain_proposer_address,
+                vec![keccak(b"BatchVerified(uint256)")],
+            )
+            .await?;
+
+        Ok((committed_logs, verified_logs))
     }
 
     /// Process the logs from the event `BatchCommitted`.
@@ -210,10 +215,9 @@ impl BlockFetcher {
     async fn process_committed_logs(
         &mut self,
         batch_committed_logs: Vec<RpcLog>,
-        last_l2_batch_number_known: u64,
     ) -> Result<(), BlockFetcherError> {
         let mut missing_batches_logs =
-            filter_logs(&batch_committed_logs, last_l2_batch_number_known)?;
+            filter_logs(&batch_committed_logs, self.last_sealed_batch().await?)?;
 
         missing_batches_logs.sort_by_key(|(_log, batch_number)| *batch_number);
 
@@ -229,35 +233,86 @@ impl BlockFetcher {
                 .tx;
 
             let batch = decode_batch_from_calldata(tx.data())?;
+            let state_root = batch_committed_log.log.topics.get(2);
+            if (batch.number, Some(&batch.state_root)) != (batch_number, state_root) {
+                return Err(BlockFetcherError::WrongBatchCalldata(format!(
+                    "it has batch {} with state root {:#x}, but batch {batch_number} was committed with {state_root:?}",
+                    batch.number, batch.state_root
+                )));
+            }
 
-            self.store_batch(&batch).await?;
+            let first_block = batch.blocks.first().map(|block| block.header.number);
+            if first_block != self.next_block_after_batch_before(batch_number).await? {
+                return Err(BlockFetcherError::WrongBatchCalldata(format!(
+                    "batch {batch_number} starts at block {first_block:?}, which isn't the one after the batch before"
+                )));
+            }
 
-            self.seal_batch(&batch, batch_number, batch_committed_log.transaction_hash)
-                .await?;
+            self.store_batch(&batch.blocks).await?;
+
+            self.seal_batch(
+                &batch.blocks,
+                batch_number,
+                batch_committed_log.transaction_hash,
+            )
+            .await?;
         }
         Ok(())
     }
 
+    /// The number of the first block that the given batch can have, if the one before is sealed.
+    async fn next_block_after_batch_before(
+        &self,
+        batch_number: U256,
+    ) -> Result<Option<u64>, BlockFetcherError> {
+        let Some(batch_before) = u64::try_from(batch_number)
+            .ok()
+            .and_then(|number| number.checked_sub(1))
+        else {
+            return Ok(None);
+        };
+        let blocks = self
+            .rollup_store
+            .get_block_numbers_by_batch(batch_before)
+            .await?;
+        Ok(blocks.and_then(|blocks| blocks.last()?.checked_add(1)))
+    }
+
+    /// Executes the blocks of a batch and makes them canonical, except for the ones that are already:
+    /// they can come from a peer, or from the last time if the batch couldn't be sealed.
     async fn store_batch(&self, batch: &[Block]) -> Result<(), BlockFetcherError> {
+        let fee_config = self.fee_config()?;
         for block in batch.iter() {
+            if self.is_canonical(block).await? {
+                continue;
+            }
             let mut normalized = block.clone();
             ethrex_common::types::normalize_legacy_withdrawals(
                 &normalized.header,
                 &mut normalized.body,
             );
-            self.blockchain.add_block(normalized)?;
+            // L1 only has the fee configs of the blocks in blobs, so they are taken to have been
+            // produced with the one of this node. If they weren't, and it matters to a block, its
+            // execution doesn't lead to what its header has, and this fails.
+            self.blockchain.add_l2_block(normalized, fee_config)?;
 
             let block_hash = block.hash();
+            // Before the block is canonical, as it isn't added again from then on. The block can't be
+            // executed again without it.
+            self.rollup_store
+                .store_fee_config_by_block(block_hash, fee_config)
+                .await?;
 
             info!(
                 "Added fetched block {} with hash {block_hash:#x}",
                 block.header.number,
             );
         }
-        let latest_hash_on_batch = batch
-            .last()
-            .ok_or(BlockFetcherError::EmptyBatchError)?
-            .hash();
+        let last_block = batch.last().ok_or(BlockFetcherError::EmptyBatchError)?;
+        if self.is_canonical(last_block).await? {
+            return Ok(());
+        }
+        let latest_hash_on_batch = last_block.hash();
         apply_fork_choice(
             &self.store,
             latest_hash_on_batch,
@@ -268,6 +323,24 @@ impl BlockFetcher {
         .await?;
 
         Ok(())
+    }
+
+    async fn is_canonical(&self, block: &Block) -> Result<bool, BlockFetcherError> {
+        let canonical_hash = self.store.get_canonical_block_hash(block.header.number);
+        Ok(canonical_hash.await? == Some(block.hash()))
+    }
+
+    /// The current fee config of this node.
+    fn fee_config(&self) -> Result<FeeConfig, BlockFetcherError> {
+        let BlockchainType::L2(l2_config) = &self.blockchain.options.r#type else {
+            return Err(BlockFetcherError::RetrievalError(
+                "The blockchain isn't the one of an L2".to_owned(),
+            ));
+        };
+        let fee_config = l2_config.fee_config.read();
+        fee_config
+            .map(|fee_config| *fee_config)
+            .map_err(|_| BlockFetcherError::RetrievalError("Fee config lock poisoned".to_owned()))
     }
 
     async fn seal_batch(
@@ -395,73 +468,527 @@ fn filter_logs(
     Ok(filtered_logs)
 }
 
-// TODO: Move to calldata module (SDK)
-fn decode_batch_from_calldata(calldata: &[u8]) -> Result<Vec<Block>, BlockFetcherError> {
-    // function commitBatch(
-    //     uint256 batchNumber,
-    //     bytes32 newStateRoot,
-    //     bytes32 BlobKZGVersionedHash,
-    //     bytes32 messagesLogsMerkleRoot,
-    //     bytes32 processedPrivilegedTransactionsRollingHash,
-    //     bytes[] calldata _rlpEncodedBlocks
-    // ) external;
+/// What a transaction that commits a batch says about it.
+#[derive(Debug)]
+struct CommittedBatch {
+    number: U256,
+    state_root: H256,
+    blocks: Vec<Block>,
+}
 
-    // data =   4 bytes (function selector) 0..4
-    //          || 8 bytes (batch number)   4..36
-    //          || 32 bytes (new state root) 36..68
-    //          || 32 bytes (blob KZG versioned hash) 68..100
-    //          || 32 bytes (messages logs merkle root) 100..132
-    //          || 32 bytes (processed privileged transactions rolling hash) 132..164
+/// Decodes the calldata of [`COMMIT_FUNCTION_SIGNATURE_BASED`]. After the function selector it has,
+/// each in a word of 32 bytes:
+///
+/// 0. the number of the batch
+/// 1. its state root
+/// 2. the merkle root of its messages to L1
+/// 3. the rolling hash of its privileged transactions
+/// 4. the hash of its last block
+/// 5. how many of its transactions aren't privileged
+/// 6. the hash of the commit that the sequencer was built from
+/// 7. where the array with its RLP encoded blocks starts
+///
+/// The contract doesn't look at the blocks, so they can be anything. They are only returned if they
+/// are a chain that ends at the block and the state root that the batch is committed with.
+fn decode_batch_from_calldata(calldata: &[u8]) -> Result<CommittedBatch, BlockFetcherError> {
+    let selector = keccak(COMMIT_FUNCTION_SIGNATURE_BASED);
+    let arguments = calldata
+        .split_first_chunk::<4>()
+        .filter(|(prefix, _)| selector.as_bytes().starts_with(*prefix))
+        .map(|(_, arguments)| arguments)
+        .ok_or_else(|| wrong_calldata("it isn't a call to commitBatch"))?;
 
-    let batch_length_in_blocks =
-        usize::try_from(U256::from_big_endian(calldata.get(196..228).ok_or(
-            BlockFetcherError::WrongBatchCalldata("Couldn't get batch length bytes".to_owned()),
-        )?))
-        .map_err(|_| {
-            BlockFetcherError::WrongBatchCalldata("batch length overflows usize".to_owned())
-        })?;
+    let number = U256::from_big_endian(read_word(arguments, 0)?.as_bytes());
+    let state_root = read_word(arguments, 1)?;
+    let last_block_hash = read_word(arguments, 4)?;
 
-    let base = 228;
+    // The array has its length, and then where each block starts, counting from after the length.
+    let array = read_from(arguments, read_size(arguments, 7)?)?;
+    let blocks_count = read_size(array, 0)?;
+    if u64::try_from(blocks_count).map_or(true, |count| count > MAX_BLOCKS_PER_BATCH) {
+        return Err(wrong_calldata("the batch has too many blocks"));
+    }
+    let encoded_blocks = read_from(array, 32)?;
 
-    let mut batch = Vec::new();
-
-    for block_i in 0..batch_length_in_blocks {
-        let block_length_offset = base + block_i * 32;
-
-        let dynamic_offset = usize::try_from(U256::from_big_endian(
-            calldata
-                .get(block_length_offset..block_length_offset + 32)
-                .ok_or(BlockFetcherError::WrongBatchCalldata(
-                    "Couldn't get dynamic offset bytes".to_owned(),
-                ))?,
-        ))
-        .map_err(|_| {
-            BlockFetcherError::WrongBatchCalldata("dynamic offset overflows usize".to_owned())
-        })?;
-
-        let block_length_in_bytes = usize::try_from(U256::from_big_endian(
-            calldata
-                .get(base + dynamic_offset..base + dynamic_offset + 32)
-                .ok_or(BlockFetcherError::WrongBatchCalldata(
-                    "Couldn't get block length bytes".to_owned(),
-                ))?,
-        ))
-        .map_err(|_| {
-            BlockFetcherError::WrongBatchCalldata("block length overflows usize".to_owned())
-        })?;
-
-        let block_offset = base + dynamic_offset + 32;
-
-        let block = Block::decode(
-            calldata
-                .get(block_offset..block_offset + block_length_in_bytes)
-                .ok_or(BlockFetcherError::WrongBatchCalldata(
-                    "Couldn't get block bytes".to_owned(),
-                ))?,
-        )?;
-
-        batch.push(block);
+    let mut blocks = Vec::new();
+    // Each block takes its own part of the calldata. Otherwise a few bytes could have lots of them.
+    let mut bytes_left = calldata.len();
+    for index in 0..blocks_count {
+        let encoded_block = read_from(encoded_blocks, read_size(encoded_blocks, index)?)?;
+        let length = read_size(encoded_block, 0)?;
+        bytes_left = bytes_left
+            .checked_sub(length)
+            .ok_or_else(|| wrong_calldata("its blocks overlap"))?;
+        let encoded_block = read_from(encoded_block, 32)?
+            .get(..length)
+            .ok_or_else(|| wrong_calldata("it ends before a block does"))?;
+        let block = Block::decode(encoded_block)?;
+        if blocks
+            .last()
+            .is_some_and(|parent: &Block| parent.hash() != block.header.parent_hash)
+        {
+            return Err(wrong_calldata("its blocks aren't a chain"));
+        }
+        blocks.push(block);
     }
 
-    Ok(batch)
+    let last_header = &blocks
+        .last()
+        .ok_or(BlockFetcherError::EmptyBatchError)?
+        .header;
+    if (last_header.hash(), last_header.state_root) != (last_block_hash, state_root) {
+        return Err(wrong_calldata(&format!(
+            "its last block is {:#x} with state root {:#x}, but it commits {last_block_hash:#x} with {state_root:#x}",
+            last_header.hash(),
+            last_header.state_root
+        )));
+    }
+
+    Ok(CommittedBatch {
+        number,
+        state_root,
+        blocks,
+    })
+}
+
+fn wrong_calldata(reason: &str) -> BlockFetcherError {
+    BlockFetcherError::WrongBatchCalldata(reason.to_owned())
+}
+
+/// The data from `start` on.
+fn read_from(data: &[u8], start: usize) -> Result<&[u8], BlockFetcherError> {
+    data.get(start..)
+        .ok_or_else(|| wrong_calldata("something starts after its end"))
+}
+
+/// The word of 32 bytes with this index.
+fn read_word(data: &[u8], index: usize) -> Result<H256, BlockFetcherError> {
+    index
+        .checked_mul(32)
+        .and_then(|start| data.get(start..)?.first_chunk::<32>())
+        .map(|word| H256(*word))
+        .ok_or_else(|| wrong_calldata("it ends before a word does"))
+}
+
+/// The word with this index, as a length or an offset.
+fn read_size(data: &[u8], index: usize) -> Result<usize, BlockFetcherError> {
+    U256::from_big_endian(read_word(data, index)?.as_bytes())
+        .try_into()
+        .map_err(|_| wrong_calldata("a length or an offset overflows usize"))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use crate::sequencer::l1_committer::tests::{Harness, harness};
+    use ethrex_blockchain::{BlockchainOptions, L2Config};
+    use ethrex_common::types::{EIP1559Transaction, Fork, Transaction, TxKind, batch::Batch};
+    use ethrex_l2_rpc::signer::Signable;
+    use ethrex_l2_sdk::calldata::encode_calldata;
+    use ethrex_rlp::encode::RLPEncode;
+    use ethrex_rpc::types::transaction::RpcTransaction;
+    use ethrex_storage::EngineType;
+    use serde_json::{Value as JsonValue, json};
+    use std::sync::Mutex;
+
+    const PROPOSER: Address = Address::repeat_byte(0xc0);
+
+    /// Some batches, the calldata that commits each one, and the blocks they have.
+    async fn committed_batches(
+        h: &mut Harness,
+        sizes: &[u64],
+    ) -> Vec<(Batch, Vec<u8>, Vec<Block>)> {
+        let mut batches = Vec::new();
+        let mut first_block = 1;
+        for (number, size) in (1..).zip(sizes) {
+            h.build_blocks(*size).await;
+            let last_block = first_block + size - 1;
+            let batch = h.batch(number, first_block, last_block);
+            let calldata = h.based_calldata(&batch).await;
+            let mut blocks = Vec::new();
+            for number in first_block..=last_block {
+                let block = h.store().get_block_by_number(number).await;
+                blocks.push(block.unwrap().unwrap());
+            }
+            batches.push((batch, calldata, blocks));
+            first_block = last_block + 1;
+        }
+        batches
+    }
+
+    fn set_word(calldata: &mut [u8], index: usize, word: U256) {
+        let start = 4 + index * 32;
+        let old = calldata.get_mut(start..start + 32).unwrap();
+        old.copy_from_slice(&word.to_big_endian());
+    }
+
+    fn word(calldata: &[u8], index: usize) -> U256 {
+        U256::from_big_endian(calldata.get(4 + index * 32..).unwrap().get(..32).unwrap())
+    }
+
+    /// It is encoded by the committer.
+    #[tokio::test]
+    async fn the_calldata_of_the_committer_is_decoded() {
+        let mut h = harness().await;
+        for (batch, calldata, blocks) in committed_batches(&mut h, &[1, 3]).await {
+            let decoded = decode_batch_from_calldata(&calldata).unwrap();
+
+            assert_eq!(decoded.number, batch.number.into());
+            assert_eq!(decoded.state_root, batch.state_root);
+            assert_eq!(decoded.blocks, blocks);
+        }
+    }
+
+    #[tokio::test]
+    async fn malformed_calldata_is_an_error() {
+        let mut h = harness().await;
+        let batches = committed_batches(&mut h, &[2]).await;
+        let (_, calldata, blocks) = batches.first().unwrap();
+
+        // What is after the last block, up to a whole word, isn't needed.
+        let last_block = blocks.last().unwrap().encode_to_vec();
+        let end = calldata
+            .windows(last_block.len())
+            .rposition(|part| part == last_block)
+            .unwrap()
+            + last_block.len();
+        assert!(calldata.len() - end < 32);
+        for length in 0..end {
+            let result = decode_batch_from_calldata(calldata.get(..length).unwrap());
+            assert!(result.is_err(), "the first {length} bytes");
+        }
+
+        // Where the array is, its length, where each block is, and the length of the first one.
+        assert_eq!(word(calldata, 7), 256.into());
+        assert_eq!(word(calldata, 8), 2.into());
+        let first_block = 9 + usize::try_from(word(calldata, 9)).unwrap() / 32;
+        for index in [7, 8, 9, 10, first_block] {
+            for wrong in [
+                U256::zero(),
+                word(calldata, index) + 1,
+                u32::MAX.into(),
+                (u64::MAX - 31).into(),
+                u64::MAX.into(),
+                U256::MAX,
+            ] {
+                let mut calldata = calldata.clone();
+                set_word(&mut calldata, index, wrong);
+                let result = decode_batch_from_calldata(&calldata);
+                assert!(result.is_err(), "word {index} is {wrong}");
+            }
+        }
+
+        // The state root and the last block hash aren't the ones of the last block.
+        for index in [1, 4] {
+            let mut calldata = calldata.clone();
+            set_word(&mut calldata, index, U256::one());
+            assert!(decode_batch_from_calldata(&calldata).is_err());
+        }
+
+        // Another function.
+        let mut calldata = calldata.clone();
+        *calldata.first_mut().unwrap() ^= 1;
+        assert!(decode_batch_from_calldata(&calldata).is_err());
+    }
+
+    /// With all of them in the same place, the size of the calldata wouldn't limit what they take.
+    #[tokio::test]
+    async fn blocks_that_overlap_are_an_error() {
+        let mut h = harness().await;
+        let batches = committed_batches(&mut h, &[1]).await;
+        let (batch, calldata, blocks) = batches.first().unwrap();
+        let block = blocks.first().unwrap().encode_to_vec();
+        let with_copies = |copies: usize| {
+            let mut words: Vec<U256> = (0..7).map(|index| word(calldata, index)).collect();
+            words.extend([U256::from(256), U256::from(copies)]);
+            words.extend(vec![U256::from(copies * 32); copies]);
+            words.push(block.len().into());
+            let mut encoded = calldata.get(..4).unwrap().to_vec();
+            encoded.extend(words.iter().flat_map(|word| word.to_big_endian()));
+            encoded.extend(&block);
+            decode_batch_from_calldata(&encoded)
+        };
+
+        assert_eq!(with_copies(1).unwrap().number, batch.number.into());
+        let error = with_copies(10).unwrap_err();
+        assert!(error.to_string().contains("overlap"), "{error}");
+    }
+
+    /// An L1 node with a transaction in each block that commits a batch, from block 1 on.
+    #[derive(Default)]
+    struct L1 {
+        transactions: Vec<(Transaction, H256)>,
+        /// The transactions from this one on can't be read.
+        unavailable_from: Option<usize>,
+        /// The first block of each request for the logs of the committed batches.
+        logs_read_from: Vec<u64>,
+    }
+
+    impl L1 {
+        fn answer(&mut self, request: &JsonValue) -> Result<JsonValue, &'static str> {
+            let param = |pointer: &str| request.pointer(pointer).unwrap().as_str().unwrap();
+            let number = |pointer: &str| {
+                let number = param(pointer).trim_start_matches("0x");
+                u64::from_str_radix(number, 16).unwrap()
+            };
+            let hash = |tx: &Transaction| tx.hash(&ethrex_common::NativeCrypto);
+            let count = u64::try_from(self.transactions.len()).unwrap();
+            Ok(
+                match request.pointer("/method").unwrap().as_str().unwrap() {
+                    "eth_blockNumber" => json!(format!("{count:#x}")),
+                    "eth_call" => {
+                        let calldata = encode_calldata("lastCommittedBatch()", &[]).unwrap();
+                        assert_eq!(
+                            param("/params/0/input"),
+                            format!("0x{}", hex::encode(calldata))
+                        );
+                        json!(H256::from_low_u64_be(count))
+                    }
+                    "eth_getLogs" => {
+                        assert_eq!(param("/params/0/address"), format!("{PROPOSER:#x}"));
+                        let event = keccak(b"BatchCommitted(uint256,bytes32)");
+                        if param("/params/0/topics/0") != format!("{event:#x}") {
+                            return Ok(json!([]));
+                        }
+                        let blocks = number("/params/0/fromBlock")..=number("/params/0/toBlock");
+                        self.logs_read_from.push(*blocks.start());
+                        let logs = (1..).zip(&self.transactions);
+                        let logs = logs.filter(|(number, _)| blocks.contains(number));
+                        logs.map(|(number, (tx, state_root))| {
+                            json!({
+                                "address": PROPOSER,
+                                "topics": [event, H256::from_low_u64_be(number), state_root],
+                                "data": "0x",
+                                "logIndex": "0x0",
+                                "removed": false,
+                                "transactionHash": hash(tx),
+                                "transactionIndex": "0x0",
+                                "blockHash": H256::zero(),
+                                "blockNumber": format!("{number:#x}"),
+                            })
+                        })
+                        .collect()
+                    }
+                    "eth_getTransactionByHash" => {
+                        let is_asked = |(tx, _): &(Transaction, H256)| {
+                            format!("{:#x}", hash(tx)) == param("/params/0")
+                        };
+                        let index = self.transactions.iter().position(is_asked).unwrap();
+                        if self.unavailable_from.is_some_and(|first| index >= first) {
+                            return Err("unavailable");
+                        }
+                        let (tx, _) = self.transactions.get(index).unwrap().clone();
+                        json!(RpcTransaction::build(tx, Some(1), None, Some(0)).unwrap())
+                    }
+                    method => unreachable!("unexpected request: {method}"),
+                },
+            )
+        }
+
+        async fn commit(&mut self, h: &Harness, calldata: Vec<u8>, state_root: H256) {
+            let mut transaction = Transaction::EIP1559Transaction(EIP1559Transaction {
+                nonce: u64::try_from(self.transactions.len()).unwrap(),
+                to: TxKind::Call(PROPOSER),
+                data: calldata.into(),
+                ..Default::default()
+            });
+            transaction.sign_inplace(&h.signer).await.unwrap();
+            self.transactions.push((transaction, state_root));
+        }
+    }
+
+    async fn start(l1: Arc<Mutex<L1>>) -> EthClient {
+        let answer = move |body: String| async move {
+            let request: JsonValue = serde_json::from_str(&body).unwrap();
+            let id = request.get("id");
+            match l1.lock().unwrap().answer(&request) {
+                Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
+                Err(message) => {
+                    let error = json!({"code": -32000, "message": message});
+                    json!({"jsonrpc": "2.0", "id": id, "error": error})
+                }
+            }
+            .to_string()
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let router = axum::Router::new().route("/", axum::routing::post(answer));
+        tokio::spawn(async move { axum::serve(listener, router).await });
+        EthClient::new(url.parse().unwrap()).unwrap()
+    }
+
+    /// A node with only the genesis block of `h`.
+    async fn new_node(h: &Harness, l1: Arc<Mutex<L1>>, fee_config: FeeConfig) -> BlockFetcher {
+        let mut store = Store::new("", EngineType::InMemory).unwrap();
+        store.add_initial_state(h.genesis().clone()).await.unwrap();
+        let rollup_store = StoreRollup::default();
+        rollup_store.init().await.unwrap();
+        let options = BlockchainOptions {
+            r#type: BlockchainType::L2(L2Config {
+                fee_config: Arc::new(fee_config.into()),
+            }),
+            ..Default::default()
+        };
+        BlockFetcher {
+            eth_client: start(l1).await,
+            on_chain_proposer_address: PROPOSER,
+            blockchain: Arc::new(Blockchain::new(store.clone(), options)),
+            store,
+            rollup_store,
+            sequencer_state: SequencerStatus::Syncing.into(),
+            fetch_interval_ms: 0,
+            last_l1_block_fetched: U256::zero(),
+            fetch_block_step: 2.into(),
+        }
+    }
+
+    async fn assert_has(node: &BlockFetcher, batches: &[(Batch, Vec<u8>, Vec<Block>)]) {
+        let last_batch = u64::try_from(batches.len()).unwrap();
+        assert_eq!(node.last_sealed_batch().await.unwrap(), last_batch);
+        for (batch, _, blocks) in batches {
+            let sealed = node.rollup_store.get_batch(batch.number, Fork::Osaka).await;
+            let sealed = sealed.unwrap().unwrap();
+            assert_eq!(sealed.first_block, batch.first_block);
+            assert_eq!(sealed.last_block, batch.last_block);
+            assert_eq!(sealed.last_block_hash, batch.last_block_hash);
+            assert_eq!(sealed.state_root, batch.state_root);
+            for block in blocks {
+                assert!(node.is_canonical(block).await.unwrap());
+                // Without it the block can't be executed again, as nodes do when they start.
+                let fee_config = node.rollup_store.get_fee_config_by_block(block.hash());
+                assert!(fee_config.await.unwrap().is_some());
+            }
+        }
+    }
+
+    async fn l1_with(h: &Harness, batches: &[(Batch, Vec<u8>, Vec<Block>)]) -> Arc<Mutex<L1>> {
+        let mut l1 = L1::default();
+        for (batch, calldata, _) in batches {
+            l1.commit(h, calldata.clone(), batch.state_root).await;
+        }
+        Arc::new(Mutex::new(l1))
+    }
+
+    /// The batches of the L1 blocks that failed are not the ones of the next blocks.
+    #[tokio::test]
+    async fn batches_that_could_not_be_fetched_are_fetched_later() {
+        let mut h = harness().await;
+        let batches = committed_batches(&mut h, &[2, 1, 2, 1, 1]).await;
+        let l1 = l1_with(&h, &batches).await;
+        let mut node = new_node(&h, l1.clone(), FeeConfig::default()).await;
+
+        for (unavailable_from, sealed, last_l1_block_fetched) in
+            [(0, 0, 0), (1, 1, 0), (2, 2, 2), (3, 3, 2), (4, 4, 4)]
+        {
+            l1.lock().unwrap().unavailable_from = Some(unavailable_from);
+            node.do_fetch().await.unwrap_err();
+            assert_has(&node, batches.get(..sealed).unwrap()).await;
+            assert_eq!(node.last_l1_block_fetched, last_l1_block_fetched.into());
+        }
+
+        l1.lock().unwrap().unavailable_from = None;
+        node.do_fetch().await.unwrap();
+        assert_has(&node, &batches).await;
+        assert_eq!(node.last_l1_block_fetched, 5.into());
+        let logs_read_from = l1.lock().unwrap().logs_read_from.clone();
+        assert_eq!(logs_read_from, [1, 1, 1, 3, 3, 3, 5, 5]);
+    }
+
+    /// They can come from a peer, or have been left there by an attempt that failed to seal them.
+    #[tokio::test]
+    async fn a_batch_is_sealed_even_if_the_node_has_some_of_its_blocks() {
+        let mut h = harness().await;
+        let batches = committed_batches(&mut h, &[1, 3]).await;
+        let blocks = batches.iter().flat_map(|(_, _, blocks)| blocks.clone());
+        let blocks: Vec<_> = blocks.collect();
+        for known in 0..=blocks.len() {
+            let l1 = l1_with(&h, &batches).await;
+            let mut node = new_node(&h, l1, FeeConfig::default()).await;
+            if known > 0 {
+                node.store_batch(blocks.get(..known).unwrap())
+                    .await
+                    .unwrap();
+            }
+
+            node.do_fetch().await.unwrap();
+
+            assert_has(&node, &batches).await;
+            assert_eq!(node.store.get_latest_block_number().unwrap(), 4);
+        }
+    }
+
+    /// L1 doesn't have the fee configs in the calldata. With another one the state is not the same.
+    #[tokio::test]
+    async fn blocks_produced_with_another_fee_config_are_not_stored() {
+        let mut h = harness().await;
+        let batches = committed_batches(&mut h, &[1]).await;
+        let l1 = l1_with(&h, &batches).await;
+        let fee_config = FeeConfig {
+            base_fee_vault: Some(Address::repeat_byte(0xfe)),
+            ..Default::default()
+        };
+        let mut node = new_node(&h, l1, fee_config).await;
+
+        let error = node.do_fetch().await.unwrap_err();
+
+        assert!(matches!(error, BlockFetcherError::ChainError(_)), "{error}");
+        assert_has(&node, &[]).await;
+        assert_eq!(node.store.get_latest_block_number().unwrap(), 0);
+        assert_eq!(node.last_l1_block_fetched, U256::zero());
+    }
+
+    /// Only some of the blocks would be in a batch, and the node could go on as if they all were.
+    #[tokio::test]
+    async fn a_batch_that_does_not_follow_the_one_before_is_an_error() {
+        let mut h = harness().await;
+        h.build_blocks(4).await;
+        let mut l1 = L1::default();
+        let mut blocks = Vec::new();
+        for (number, first_block, last_block) in [(1, 1, 1), (2, 3, 4)] {
+            let batch = h.batch(number, first_block, last_block);
+            let calldata = h.based_calldata(&batch).await;
+            l1.commit(&h, calldata, batch.state_root).await;
+        }
+        for number in 1..=4 {
+            let block = h.store().get_block_by_number(number).await;
+            blocks.push(block.unwrap().unwrap());
+        }
+        let l1 = Arc::new(Mutex::new(l1));
+        for known in [0, 4] {
+            let mut node = new_node(&h, l1.clone(), FeeConfig::default()).await;
+            if known > 0 {
+                node.store_batch(&blocks).await.unwrap();
+            }
+
+            let error = node.do_fetch().await.unwrap_err();
+
+            assert!(
+                error.to_string().contains("starts at block Some(3)"),
+                "{error}"
+            );
+            assert_eq!(node.last_sealed_batch().await.unwrap(), 1);
+        }
+    }
+
+    /// The transaction can be a call to another contract that commits something else.
+    #[tokio::test]
+    async fn calldata_of_another_batch_than_the_committed_one_is_an_error() {
+        let mut h = harness().await;
+        let batches = committed_batches(&mut h, &[1, 1]).await;
+        let [(first, _, _), (second, calldata, _)] = batches.as_slice() else {
+            unreachable!("two batches");
+        };
+        for state_root in [first.state_root, second.state_root] {
+            let mut l1 = L1::default();
+            l1.commit(&h, calldata.clone(), state_root).await;
+            let l1 = Arc::new(Mutex::new(l1));
+            let mut node = new_node(&h, l1, FeeConfig::default()).await;
+
+            let error = node.do_fetch().await.unwrap_err();
+
+            assert!(matches!(error, BlockFetcherError::WrongBatchCalldata(_)));
+            assert_has(&node, &[]).await;
+        }
+    }
 }

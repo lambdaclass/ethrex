@@ -76,7 +76,7 @@ use spawned_concurrency::{
     tasks::{Actor, ActorRef, ActorStart as _, Backend, Context, Handler, Response, send_after},
 };
 
-const COMMIT_FUNCTION_SIGNATURE_BASED: &str =
+pub(crate) const COMMIT_FUNCTION_SIGNATURE_BASED: &str =
     "commitBatch(uint256,bytes32,bytes32,bytes32,bytes32,uint256,bytes32,bytes[])";
 const COMMIT_FUNCTION_SIGNATURE: &str = "commitBatch(uint256,bytes32,bytes32,bytes32,bytes32,uint256,bytes32,(uint256,uint256,(address,address,address,uint256)[],bytes32[])[],(uint256,bytes32)[])";
 /// Default wake up time for the committer to check if it should send a commit tx
@@ -2373,7 +2373,7 @@ pub async fn find_last_known_state_root(
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use ethrex_blockchain::payload::{BuildPayloadArgs, create_payload};
     use ethrex_common::types::{
@@ -2390,10 +2390,10 @@ mod tests {
 
     const RECIPIENT: Address = ethrex_common::H160([0xbe; 20]);
 
-    struct Harness {
-        committer: L1Committer,
+    pub(crate) struct Harness {
+        pub(crate) committer: L1Committer,
         builder: Arc<Blockchain>,
-        signer: Signer,
+        pub(crate) signer: Signer,
         head: BlockHeader,
         _dir: TempDir,
         #[cfg(feature = "rocksdb")]
@@ -2431,7 +2431,7 @@ mod tests {
         genesis
     }
 
-    async fn harness() -> Harness {
+    pub(crate) async fn harness() -> Harness {
         harness_with_store(engine_type()).await
     }
 
@@ -2514,11 +2514,23 @@ mod tests {
     }
 
     impl Harness {
-        fn store(&self) -> &Store {
+        pub(crate) fn store(&self) -> &Store {
             &self.committer.store
         }
 
-        async fn build_blocks(&mut self, count: u64) {
+        pub(crate) fn genesis(&self) -> &Genesis {
+            &self.committer.genesis
+        }
+
+        /// The calldata that commits a batch if the node is based.
+        pub(crate) async fn based_calldata(&mut self, batch: &Batch) -> Vec<u8> {
+            self.committer.based = true;
+            let head = self.header(batch.last_block);
+            let calldata = self.committer.commitment_calldata(batch, &head).await;
+            calldata.unwrap()
+        }
+
+        pub(crate) async fn build_blocks(&mut self, count: u64) {
             for _ in 0..count {
                 self.build_block().await;
             }
@@ -2596,7 +2608,7 @@ mod tests {
             self.head = block.header;
         }
 
-        fn batch(&self, number: u64, first_block: u64, last_block: u64) -> Batch {
+        pub(crate) fn batch(&self, number: u64, first_block: u64, last_block: u64) -> Batch {
             let head = self.store().get_block_header(last_block).unwrap();
             Batch {
                 number,
@@ -2608,7 +2620,7 @@ mod tests {
             }
         }
 
-        fn header(&self, number: u64) -> BlockHeader {
+        pub(crate) fn header(&self, number: u64) -> BlockHeader {
             self.store().get_block_header(number).unwrap().unwrap()
         }
 
