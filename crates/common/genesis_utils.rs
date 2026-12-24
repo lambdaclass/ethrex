@@ -144,3 +144,30 @@ pub fn write_genesis_as_json(genesis: Genesis, path: &Path) -> Result<(), String
         )
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `hezeTime` and `bogotaTime` are names of `hegotaTime` on input only: a genesis read
+    /// with either is written with `hegotaTime`.
+    #[test]
+    fn a_genesis_with_an_upstream_name_of_hegota_can_be_written() {
+        for name in ["hezeTime", "bogotaTime"] {
+            let mut json: Value =
+                serde_json::from_str(include_str!("../../fixtures/genesis/l1-hegota.json"))
+                    .expect("parse the genesis");
+            let config = json["config"].as_object_mut().expect("a config");
+            let time = config.remove("hegotaTime").expect("the fork's time");
+            config.insert(name.to_owned(), time.clone());
+            let genesis: Genesis = serde_json::from_value(json).expect("a genesis");
+
+            let Ok(Value::Object(written)) = serde_json::to_value(&genesis) else {
+                panic!("a genesis serializes as an object");
+            };
+            let sorted = sort_config(&written).expect("every key is known");
+            assert_eq!(sorted.get("hegotaTime"), Some(&time), "{name}");
+            assert_eq!(sorted.get(name), None);
+        }
+    }
+}

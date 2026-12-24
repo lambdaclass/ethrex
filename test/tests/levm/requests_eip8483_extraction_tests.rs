@@ -9,7 +9,8 @@
 //! registration's proof of possession. No system call reaches the verifier, so missing
 //! verifier code leaves blocks valid and makes every registration revert. The tests
 //! that register run the runtime code the genesis files allocate, with the proofs of
-//! possession for chain id 1 of the execution-specs EIP-8483 tests.
+//! possession for chain id 1 of the execution-specs EIP-8483 tests. A proof names the
+//! role it is for, so there is one list for validators and one for builders.
 
 use bytes::Bytes;
 use ethrex_common::{
@@ -30,7 +31,7 @@ use ethrex_levm::{
     vm::{VM, VMType},
 };
 use ethrex_vm::EvmError;
-use ethrex_vm::backends::levm::extract_all_requests_levm;
+use ethrex_vm::backends::levm::{extract_all_requests_levm, generic_system_contract_levm};
 use ethrex_vm::system_contracts::{
     BUILDER_DEPOSIT_CONTRACT_ADDRESS, BUILDER_EXIT_CONTRACT_ADDRESS,
     BUILDER_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS, CONSOLIDATION_REQUEST_PREDEPLOY_ADDRESS,
@@ -235,29 +236,29 @@ struct Eip8483Contract {
 const EIP8483_CONTRACTS: [Eip8483Contract; 3] = [
     Eip8483Contract {
         address: VALIDATOR_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS.address,
-        salt: 20_016_546,
-        constructor: &hex!("61023a80600a5f395ff3"),
-        code_size: 570,
+        salt: 79_058_036,
+        constructor: &hex!("34600e576102238060125f395ff35b5f5ffd"),
+        code_size: 547,
         code_hash: H256(hex!(
-            "24e33823ffd7e6de6b25fcfb75d6d47636953f1ddb3a1b4cb4986cdb3589b05b"
+            "41b415a30bf54531b9d83eff972e923f1f0ac593f7ea68250da2c995b6941726"
         )),
     },
     Eip8483Contract {
         address: BUILDER_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS.address,
-        salt: 11_116_990,
-        constructor: &hex!("6101f880600a5f395ff3"),
-        code_size: 504,
+        salt: 58_387_999,
+        constructor: &hex!("34600e576101dd8060125f395ff35b5f5ffd"),
+        code_size: 477,
         code_hash: H256(hex!(
-            "dbdd2675b1729e4277b58dffda3a9f25bb836da5e583ab6a34f470802f2e8b26"
+            "8a2a466e7a51832a35ff7ed014845711047012400e3dab65878727e945eb3ce6"
         )),
     },
     Eip8483Contract {
         address: LEANXMSS_VERIFIER_ADDRESS,
-        salt: 5_845_599,
-        constructor: &hex!("34600e5761038c8060125f395ff35b5f5ffd"),
-        code_size: 908,
+        salt: 8_465_200,
+        constructor: &hex!("34600e5761030c8060125f395ff35b5f5ffd"),
+        code_size: 780,
         code_hash: H256(hex!(
-            "34334d08c800f1af261fec61ad580792487f1113de46147bb9c4587a167972ac"
+            "d3ac6a26159bcd73f8cca31bc226f7d03d16c3ade23630c7f7f2073e1a85a560"
         )),
     },
 ];
@@ -278,21 +279,26 @@ fn genesis_code(address: Address) -> Vec<u8> {
 /// The chain id the proofs of possession sign.
 const POP_CHAIN_ID: u64 = 1;
 
-/// `PQ_REGISTRATION_REQUEST_FEE`, charged for every request.
-const REQUEST_FEE: u64 = 500_000_000_000_000;
-
 const REQUEST_GAS_LIMIT: u64 = 10_000_000;
 
 const SENDER: Address = H160([0x5e; 20]);
 
-/// A leanXMSS proof of possession of `xmss_pubkey` for `bls_pubkey` on chain 1.
+/// A leanXMSS proof of possession of `xmss_pubkey` for `bls_pubkey`, one role and chain 1.
 struct ProofOfPossession {
     bls_pubkey: Vec<u8>,
     xmss_pubkey: Vec<u8>,
     signature: Vec<u8>,
 }
 
-fn proofs_of_possession() -> Vec<ProofOfPossession> {
+fn validator_proofs() -> Vec<ProofOfPossession> {
+    proofs_of_possession("validatorProofs")
+}
+
+fn builder_proofs() -> Vec<ProofOfPossession> {
+    proofs_of_possession("builderProofs")
+}
+
+fn proofs_of_possession(role: &str) -> Vec<ProofOfPossession> {
     let vectors: serde_json::Value = serde_json::from_str(include_str!(
         "../../../fixtures/eip8483/leanxmss_pop_chain_1.json"
     ))
@@ -302,7 +308,7 @@ fn proofs_of_possession() -> Vec<ProofOfPossession> {
         let hex = proof[field].as_str().expect("a hex string");
         hex::decode(hex.trim_start_matches("0x")).expect("valid hex")
     };
-    vectors["proofs"]
+    vectors[role]
         .as_array()
         .expect("a list of proofs")
         .iter()
@@ -340,12 +346,22 @@ fn genesis_code_db(with_verifier: bool) -> GeneralizedDatabase {
     GeneralizedDatabase::new(Arc::new(test_db))
 }
 
-/// Sends `calldata` and the request fee from `SENDER` to `to` at Hegota on chain 1.
+/// Sends `calldata` from `SENDER` to `to`, without value, at Hegota on chain 1.
 fn send_request(
     db: &mut GeneralizedDatabase,
     nonce: u64,
     to: Address,
     calldata: Vec<u8>,
+) -> ExecutionReport {
+    send_request_with_value(db, nonce, to, calldata, 0)
+}
+
+fn send_request_with_value(
+    db: &mut GeneralizedDatabase,
+    nonce: u64,
+    to: Address,
+    calldata: Vec<u8>,
+    value: u64,
 ) -> ExecutionReport {
     let tx = Transaction::EIP1559Transaction(EIP1559Transaction {
         chain_id: POP_CHAIN_ID,
@@ -354,7 +370,7 @@ fn send_request(
         max_fee_per_gas: U256::one(),
         gas_limit: REQUEST_GAS_LIMIT,
         to: TxKind::Call(to),
-        value: U256::from(REQUEST_FEE),
+        value: U256::from(value),
         data: Bytes::from(calldata),
         ..Default::default()
     });
@@ -386,7 +402,13 @@ fn send_request(
 /// A 2,394-byte validator registration: `validator_pubkey ++ pq_data ++
 /// sweep_threshold ++ signature`.
 fn validator_registration(bls_pubkey: &[u8], pq_data: &[u8], proof: &ProofOfPossession) -> Vec<u8> {
-    [bls_pubkey, pq_data, &SWEEP_THRESHOLD, &proof.signature].concat()
+    [
+        bls_pubkey,
+        pq_data,
+        &SWEEP_THRESHOLD.to_be_bytes(),
+        &proof.signature,
+    ]
+    .concat()
 }
 
 /// A 2,352-byte builder registration: `builder_pubkey ++ pq_data ++ signature`.
@@ -399,8 +421,32 @@ fn validator_pq_data(proof: &ProofOfPossession) -> Vec<u8> {
     [&proof.xmss_pubkey[..], &[0xa5; 40]].concat()
 }
 
-/// A sweep threshold of 0x1234 ETH, little-endian.
-const SWEEP_THRESHOLD: [u8; 2] = [0x34, 0x12];
+/// A 128-byte consolidation: `validator_pubkey ++ 0x00 * 32 ++ target_pubkey`.
+fn validator_consolidation(bls_pubkey: &[u8], target_pubkey: &[u8]) -> Vec<u8> {
+    [bls_pubkey, &[0; 32], target_pubkey].concat()
+}
+
+/// A sweep threshold in ETH. Calldata and the log hold it big-endian, and the dequeued
+/// record little-endian, so its two bytes differ.
+const SWEEP_THRESHOLD: u16 = 0x1234;
+
+/// The storage slots of both predeploys that hold the inhibitor and the queue's bounds.
+const INHIBITOR_SLOT: u64 = 0;
+const QUEUE_HEAD_SLOT: u64 = 2;
+const QUEUE_TAIL_SLOT: u64 = 3;
+
+fn storage_at(db: &GeneralizedDatabase, address: Address, slot: u64) -> U256 {
+    let key = H256::from_low_u64_be(slot);
+    let cached = db
+        .current_accounts_state
+        .get(&address)
+        .and_then(|account| account.storage.get(&key).copied());
+    cached.unwrap_or_else(|| {
+        db.store
+            .get_storage_value(address, key)
+            .expect("read a storage slot")
+    })
+}
 
 // ==================== Tests ====================
 
@@ -496,6 +542,13 @@ fn pq_registration_requests_encode_with_types_5_and_6() {
 fn genesis_allocates_the_eip8483_contracts_at_their_create2_addresses() {
     for file in [HEGOTA_GENESIS, NATIVE_GENESIS] {
         let genesis: Genesis = serde_json::from_str(file).expect("parse the genesis");
+        // Every version of the contracts has an address ending in 0x8483: none but the
+        // current one is allocated.
+        let allocated = genesis
+            .alloc
+            .keys()
+            .filter(|address| address.as_bytes().ends_with(&hex!("8483")));
+        assert_eq!(allocated.count(), EIP8483_CONTRACTS.len());
         for contract in &EIP8483_CONTRACTS {
             let address = contract.address;
             let account = genesis
@@ -543,11 +596,13 @@ fn missing_verifier_code_leaves_a_hegota_block_valid_but_missing_queue_code_does
 
 /// A validator registration whose proof of possession verifies is queued, at leaf 0 and
 /// at the last leaf, and the next system call dequeues its 150-byte record:
-/// `source_address ++ validator_pubkey ++ pq_data ++ sweep_threshold`. The same proof
-/// for another validator public key does not verify, so that registration reverts.
+/// `source_address ++ validator_pubkey ++ pq_data ++ sweep_threshold`. The registration
+/// logs the same record, except that the sweep threshold is big-endian in the log, as in
+/// calldata, and little-endian in what the system call returns. The same proof for another
+/// validator public key does not verify, so that registration reverts.
 #[test]
 fn a_validator_registration_with_a_valid_proof_is_dequeued() {
-    let proofs = proofs_of_possession();
+    let proofs = validator_proofs();
     for (proof, other) in [(&proofs[0], &proofs[1]), (&proofs[2], &proofs[3])] {
         let mut db = genesis_code_db(true);
         let pq_data = validator_pq_data(proof);
@@ -570,24 +625,31 @@ fn a_validator_registration_with_a_valid_proof_is_dequeued() {
         );
         assert!(report.is_success(), "{:?}", report.result);
 
+        let record = |sweep_threshold: [u8; 2]| {
+            [
+                SENDER.as_bytes(),
+                &proof.bls_pubkey,
+                &pq_data,
+                &sweep_threshold,
+            ]
+            .concat()
+        };
+        assert_eq!(report.logs.len(), 1);
+        assert!(report.logs[0].topics.is_empty());
+        assert_eq!(report.logs[0].data, record([0x12, 0x34]));
+
         let requests = extract(&mut db).expect("ok");
-        let record = [
-            SENDER.as_bytes(),
-            &proof.bls_pubkey,
-            &pq_data,
-            &SWEEP_THRESHOLD,
-        ]
-        .concat();
-        assert_eq!(record.len(), 150);
-        assert_eq!(pq_registration_data(&requests), (&record[..], &[][..]));
+        let dequeued = record([0x34, 0x12]);
+        assert_eq!(dequeued.len(), 150);
+        assert_eq!(pq_registration_data(&requests), (&dequeued[..], &[][..]));
     }
 }
 
-/// The builder predeploy accepts the same proof of possession, and the next system
+/// A builder registration whose proof of possession verifies is queued, and the next system
 /// call dequeues its 108-byte record: `source_address ++ builder_pubkey ++ pq_data`.
 #[test]
 fn a_builder_registration_with_a_valid_proof_is_dequeued() {
-    let proof = &proofs_of_possession()[1];
+    let proof = &builder_proofs()[1];
     let mut db = genesis_code_db(true);
     let registration = builder_registration(proof);
     assert_eq!(registration.len(), 2352);
@@ -611,7 +673,7 @@ fn a_builder_registration_with_a_valid_proof_is_dequeued() {
 /// with a zero sweep threshold.
 #[test]
 fn without_the_verifier_registrations_revert_and_consolidations_are_dequeued() {
-    let proofs = proofs_of_possession();
+    let proofs = validator_proofs();
     let proof = &proofs[0];
     let mut db = genesis_code_db(false);
     let validator = send_request(
@@ -625,12 +687,12 @@ fn without_the_verifier_registrations_revert_and_consolidations_are_dequeued() {
         &mut db,
         1,
         BUILDER_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS.address,
-        builder_registration(proof),
+        builder_registration(&builder_proofs()[0]),
     );
     assert!(!builder.is_success(), "{:?}", builder.result);
 
     let target_pubkey = &proofs[1].bls_pubkey[..];
-    let consolidation = [&proof.bls_pubkey[..], &[0; 32], target_pubkey].concat();
+    let consolidation = validator_consolidation(&proof.bls_pubkey, target_pubkey);
     assert_eq!(consolidation.len(), 128);
     let report = send_request(
         &mut db,
@@ -651,4 +713,148 @@ fn without_the_verifier_registrations_revert_and_consolidations_are_dequeued() {
     .concat();
     assert_eq!(record.len(), 150);
     assert_eq!(pq_registration_data(&requests), (&record[..], &[][..]));
+}
+
+/// A proof of possession signs the role it is for: each predeploy rejects, for the same
+/// keys, the proof the other one accepts.
+#[test]
+fn a_proof_of_possession_for_the_other_role_is_rejected() {
+    let validator_predeploy = VALIDATOR_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS.address;
+    let builder_predeploy = BUILDER_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS.address;
+    let as_validator = |proof: &ProofOfPossession| {
+        validator_registration(&proof.bls_pubkey, &validator_pq_data(proof), proof)
+    };
+    let (validator_proof, builder_proof) = (&validator_proofs()[0], &builder_proofs()[0]);
+
+    let mut db = genesis_code_db(true);
+    for (nonce, (predeploy, registration, accepted)) in [
+        (validator_predeploy, as_validator(builder_proof), false),
+        (
+            builder_predeploy,
+            builder_registration(validator_proof),
+            false,
+        ),
+        (validator_predeploy, as_validator(validator_proof), true),
+        (builder_predeploy, builder_registration(builder_proof), true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let report = send_request(&mut db, nonce as u64, predeploy, registration);
+        assert_eq!(report.is_success(), accepted, "request {nonce}");
+    }
+}
+
+/// The predeploys charge no fee and take no value: a request they accept without value
+/// reverts with one wei. There is no fee to read either, so empty calldata reverts.
+#[test]
+fn a_request_with_value_or_without_calldata_reverts() {
+    let validator_predeploy = VALIDATOR_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS.address;
+    let builder_predeploy = BUILDER_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS.address;
+    let proofs = validator_proofs();
+    let proof = &proofs[0];
+
+    for (predeploy, request) in [
+        (
+            validator_predeploy,
+            validator_registration(&proof.bls_pubkey, &validator_pq_data(proof), proof),
+        ),
+        (
+            validator_predeploy,
+            validator_consolidation(&proof.bls_pubkey, &proofs[1].bls_pubkey),
+        ),
+        (
+            builder_predeploy,
+            builder_registration(&builder_proofs()[0]),
+        ),
+    ] {
+        let mut db = genesis_code_db(true);
+        let with_value = send_request_with_value(&mut db, 0, predeploy, request.clone(), 1);
+        assert!(!with_value.is_success(), "{} bytes", request.len());
+        let empty = send_request(&mut db, 1, predeploy, Vec::new());
+        assert!(!empty.is_success(), "{predeploy:#x}");
+        assert!(empty.output.is_empty());
+        let report = send_request(&mut db, 2, predeploy, request);
+        assert!(report.is_success(), "{:?}", report.result);
+    }
+}
+
+/// A system call with calldata disables the queue and does nothing else: it returns no
+/// request and leaves the queue as it is, and requests revert from then on. The next one
+/// without calldata, which is the one a block makes, dequeues what was queued and enables
+/// the queue again.
+#[test]
+fn a_system_call_with_calldata_disables_the_queue_without_dequeuing() {
+    let validators = validator_proofs();
+    let builders = builder_proofs();
+    let mut db = genesis_code_db(true);
+    let mut nonce = 0;
+    let mut send = |db: &mut GeneralizedDatabase, predeploy, request| {
+        let report = send_request(db, nonce, predeploy, request);
+        nonce += 1;
+        report.is_success()
+    };
+    let consolidation = |validator: usize, target: usize| {
+        validator_consolidation(
+            &validators[validator].bls_pubkey,
+            &validators[target].bls_pubkey,
+        )
+    };
+    let queues = [
+        (
+            VALIDATOR_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS.address,
+            consolidation(0, 1),
+            consolidation(2, 3),
+        ),
+        (
+            BUILDER_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS.address,
+            builder_registration(&builders[0]),
+            builder_registration(&builders[1]),
+        ),
+    ];
+
+    for (predeploy, queued, rejected) in &queues {
+        assert!(send(&mut db, *predeploy, queued.clone()));
+        let report = generic_system_contract_levm(
+            &header(),
+            Bytes::from_static(&[0x00]),
+            &mut db,
+            *predeploy,
+            SYSTEM_ADDRESS,
+            VMType::L1,
+            &NativeCrypto,
+        )
+        .expect("the system call runs");
+        assert!(report.is_success(), "{:?}", report.result);
+        assert!(report.output.is_empty());
+        assert_eq!(storage_at(&db, *predeploy, INHIBITOR_SLOT), U256::MAX);
+        assert_eq!(storage_at(&db, *predeploy, QUEUE_HEAD_SLOT), U256::zero());
+        assert_eq!(storage_at(&db, *predeploy, QUEUE_TAIL_SLOT), U256::one());
+        assert!(!send(&mut db, *predeploy, rejected.clone()));
+    }
+
+    let consolidation_record = [
+        SENDER.as_bytes(),
+        &validators[0].bls_pubkey,
+        &[0; 32],
+        &validators[1].bls_pubkey,
+        &[0; 2],
+    ]
+    .concat();
+    let builder_record = [
+        SENDER.as_bytes(),
+        &builders[0].bls_pubkey,
+        &builders[0].xmss_pubkey,
+    ]
+    .concat();
+    let requests = extract(&mut db).expect("ok");
+    assert_eq!(
+        pq_registration_data(&requests),
+        (&consolidation_record[..], &builder_record[..])
+    );
+
+    for (predeploy, _, accepted) in queues {
+        assert_eq!(storage_at(&db, predeploy, INHIBITOR_SLOT), U256::zero());
+        assert!(send(&mut db, predeploy, accepted));
+    }
 }

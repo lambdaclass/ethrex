@@ -41,8 +41,6 @@ const PROOFS_OF_POSSESSION: &str =
 const CHAIN_ID: u64 = 1;
 const GAS_LIMIT: u64 = 60_000_000;
 const SLOT_SECONDS: u64 = 12;
-/// `PQ_REGISTRATION_REQUEST_FEE`, charged for every request.
-const REQUEST_FEE: u64 = 500_000_000_000_000;
 const MAX_FEE_PER_GAS: u64 = 10_000_000_000;
 /// The sender of the frame transactions, whose code approves them: `APPROVE(scope = 3)`.
 const FRAME_SENDER: Address = H160([0xf8; 20]);
@@ -173,23 +171,24 @@ struct Registrations {
 
 async fn registrations() -> Registrations {
     let vectors: serde_json::Value = serde_json::from_str(PROOFS_OF_POSSESSION).unwrap();
-    let field = |proof: usize, name: &str| {
-        let hex = vectors["proofs"][proof][name].as_str().expect("a string");
+    let field = |role: &str, name: &str| {
+        let hex = vectors[role][0][name].as_str().expect("a string");
         hex::decode(hex.trim_start_matches("0x")).expect("valid hex")
     };
-    let sweep_threshold = [0x34, 0x12];
-    let validator_pq_data = [field(0, "xmssPubkey"), vec![0xa5; 40]].concat();
+    // Big-endian in calldata, little-endian in the record.
+    let sweep_threshold = 0x1234_u16;
+    let validator_pq_data = [field("validatorProofs", "xmssPubkey"), vec![0xa5; 40]].concat();
     let validator = [
-        &field(0, "blsPubkey")[..],
+        &field("validatorProofs", "blsPubkey")[..],
         &validator_pq_data,
-        &sweep_threshold,
-        &field(0, "signature"),
+        &sweep_threshold.to_be_bytes(),
+        &field("validatorProofs", "signature"),
     ]
     .concat();
     let builder = [
-        field(1, "blsPubkey"),
-        field(1, "xmssPubkey"),
-        field(1, "signature"),
+        field("builderProofs", "blsPubkey"),
+        field("builderProofs", "xmssPubkey"),
+        field("builderProofs", "signature"),
     ]
     .concat();
 
@@ -212,7 +211,6 @@ async fn registrations() -> Registrations {
             max_fee_per_gas: U256::from(MAX_FEE_PER_GAS),
             gas_limit: 10_000_000,
             to: TxKind::Call(predeploy.address),
-            value: U256::from(REQUEST_FEE),
             data: Bytes::from(data),
             ..Default::default()
         });
@@ -224,15 +222,15 @@ async fn registrations() -> Registrations {
         transactions,
         validator_record: [
             source.as_bytes(),
-            &field(0, "blsPubkey"),
+            &field("validatorProofs", "blsPubkey"),
             &validator_pq_data,
-            &sweep_threshold,
+            &sweep_threshold.to_le_bytes(),
         ]
         .concat(),
         builder_record: [
             source.as_bytes(),
-            &field(1, "blsPubkey"),
-            &field(1, "xmssPubkey"),
+            &field("builderProofs", "blsPubkey"),
+            &field("builderProofs", "xmssPubkey"),
         ]
         .concat(),
     }

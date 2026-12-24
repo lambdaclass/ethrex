@@ -77,11 +77,11 @@ pub const BUILDER_EXIT_CONTRACT_ADDRESS: SystemContract = SystemContract {
 
 // EIP-8483 post-quantum registration request predeploys, at the addresses at
 // which the EIP-7997 factory deploys their initialization code with the salts
-// the EIP sets (20016546 for validators, 11116990 for builders).
+// the EIP sets (79058036 for validators, 58387999 for builders).
 pub const VALIDATOR_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS: SystemContract = SystemContract {
     address: H160([
-        0x88, 0x74, 0xC9, 0x3C, 0x00, 0x29, 0x41, 0x37, 0xFC, 0x7F, 0x76, 0x08, 0x90, 0x58, 0xD1,
-        0xCD, 0xF4, 0x0A, 0x84, 0x83,
+        0x49, 0x71, 0x2D, 0x0F, 0x0E, 0xB4, 0x92, 0x56, 0xE4, 0x52, 0x99, 0xF9, 0xB5, 0x0F, 0x1D,
+        0xF6, 0x08, 0x0A, 0x84, 0x83,
     ]),
     name: "VALIDATOR_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS",
     active_since_fork: Hegota,
@@ -89,8 +89,8 @@ pub const VALIDATOR_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS: SystemContract = 
 
 pub const BUILDER_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS: SystemContract = SystemContract {
     address: H160([
-        0xB0, 0x2E, 0x5E, 0x35, 0x2E, 0x1A, 0xBB, 0xD1, 0x4E, 0xBB, 0x69, 0x68, 0x11, 0x0C, 0xAC,
-        0x90, 0x27, 0x0B, 0x84, 0x83,
+        0x63, 0x14, 0xE4, 0x99, 0x44, 0x50, 0x33, 0xFC, 0x9C, 0xD5, 0xFA, 0xCD, 0xDE, 0x35, 0x27,
+        0x5E, 0x55, 0x0B, 0x84, 0x83,
     ]),
     name: "BUILDER_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS",
     active_since_fork: Hegota,
@@ -137,12 +137,12 @@ pub const HEGOTA_REQUEST_PREDEPLOYS: [SystemContract; 2] = [
 /// EIP-8483's standalone leanXMSS verifier, which both registration predeploys
 /// `STATICCALL` to check a registration's proof of possession. It is the
 /// EIP-7997 factory's address for the verifier's initialization code with salt
-/// 5845599. The execution layer makes no system call to it, so it is not a
+/// 8465200. The execution layer makes no system call to it, so it is not a
 /// system contract: missing code there does not invalidate a block, it makes
 /// every registration revert.
 pub const LEANXMSS_VERIFIER_ADDRESS: H160 = H160([
-    0x04, 0x35, 0xCD, 0xB9, 0xD0, 0x78, 0xC1, 0x0D, 0xD7, 0xBF, 0x49, 0x83, 0x8F, 0x91, 0x6C, 0x1A,
-    0x26, 0x0C, 0x84, 0x83,
+    0xF6, 0xCC, 0x80, 0x90, 0x47, 0x68, 0x9A, 0x1A, 0xDF, 0x3C, 0xEE, 0x4F, 0x53, 0xD6, 0xF1, 0xAA,
+    0x98, 0x0C, 0x84, 0x83,
 ]);
 
 /// The EIP-8141 expiry verifier. No fork activates EIP-8141, so no block installs it and
@@ -189,11 +189,11 @@ mod tests {
         assert_eq!(hegota.len(), 9);
         assert!(hegota.iter().any(|contract| {
             contract.name == "VALIDATOR_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS"
-                && contract.address == address("8874C93c00294137fc7f76089058d1cdf40A8483")
+                && contract.address == address("49712d0f0EB49256e45299F9b50F1Df6080A8483")
         }));
         assert!(hegota.iter().any(|contract| {
             contract.name == "BUILDER_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS"
-                && contract.address == address("B02e5E352e1aBbD14eBB6968110CAc90270b8483")
+                && contract.address == address("6314E499445033fc9Cd5facdde35275e550B8483")
         }));
     }
 
@@ -203,7 +203,7 @@ mod tests {
     fn the_leanxmss_verifier_is_not_a_system_contract() {
         assert_eq!(
             LEANXMSS_VERIFIER_ADDRESS,
-            "0435CdB9d078c10dD7bf49838f916C1A260c8483"
+            "F6CC809047689a1aDf3cee4F53D6F1aA980c8483"
                 .parse::<H160>()
                 .expect("an address")
         );

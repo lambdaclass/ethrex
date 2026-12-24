@@ -500,9 +500,9 @@ mod tests {
 
         let hegota = eth_config(Some(0)).await;
         expected["VALIDATOR_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS"] =
-            "0x8874c93c00294137fc7f76089058d1cdf40a8483".into();
+            "0x49712d0f0eb49256e45299f9b50f1df6080a8483".into();
         expected["BUILDER_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS"] =
-            "0xb02e5e352e1abbd14ebb6968110cac90270b8483".into();
+            "0x6314e499445033fc9cd5facdde35275e550b8483".into();
         assert_eq!(
             expected.as_object().map(|contracts| contracts.len()),
             Some(9)
