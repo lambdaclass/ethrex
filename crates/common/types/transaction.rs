@@ -359,9 +359,7 @@ use ethrex_rlp::{
     decode::{RLPDecode, decode_bytes, decode_rlp_item},
     encode::{PayloadRLPEncode, RLPEncode, list_length},
     error::RLPDecodeError,
-    structs::{
-        Decoder, Encoder, count_bounded_rlp_items, decode_bounded_items, decode_bounded_list,
-    },
+    structs::{Decoder, Encoder, count_bounded_rlp_items, decode_bounded_items},
 };
 
 #[cfg(all(feature = "zisk", target_os = "zkvm", target_vendor = "zisk"))]
@@ -3435,6 +3433,9 @@ impl RLPEncode for FrameSignature {
     }
 }
 
+/// Bytes of the shortest encoding of a [`FrameSignature`]: a list of four empty fields.
+const MIN_ENCODED_FRAME_SIGNATURE_LEN: usize = 5;
+
 impl RLPDecode for FrameSignature {
     fn decode_unfinished(rlp: &[u8]) -> Result<(FrameSignature, &[u8]), RLPDecodeError> {
         let decoder = Decoder::new(rlp)?;
@@ -4137,9 +4138,12 @@ impl RLPDecode for FrameTransaction {
             return Err(RLPDecodeError::Custom(frame_count_error()));
         }
         let frames = decode_bounded_items(frames, "frames", FRAME_TX_MAX_FRAMES)?;
-        // EIP-8141 sets no limit to the signatures. They may take 17 times what they do encoded,
-        // so what decodes a peer's transactions has to bound them before.
-        let (signatures, decoder) = decode_bounded_list(decoder, "signatures", usize::MAX)?;
+        // EIP-8141 sets no limit to the signatures, so only the length of the list limits them.
+        // They may take 17 times what they do encoded: what decodes a peer's transactions has to
+        // bound them before.
+        let (signatures, decoder) = decoder.get_encoded_item_ref()?;
+        let max_signatures = signatures.len() / MIN_ENCODED_FRAME_SIGNATURE_LEN;
+        let signatures = decode_bounded_items(signatures, "signatures", max_signatures)?;
         let (max_priority_fee_per_gas, decoder) =
             decoder.decode_field("max_priority_fee_per_gas")?;
         let (max_fee_per_gas, decoder) = decoder.decode_field("max_fee_per_gas")?;
@@ -7543,25 +7547,51 @@ mod tests {
         assert_eq!(decoded.nonce, tx.nonce);
     }
 
+    /// Decodes a frame transaction with the encoded lists `frames` and `signatures`.
+    fn decode_frame_tx_with(
+        frames: &[u8],
+        signatures: &[u8],
+    ) -> Result<FrameTransaction, RLPDecodeError> {
+        let mut buf = Vec::new();
+        Encoder::new(&mut buf)
+            .encode_field(&1u64)
+            .encode_field(&0u64)
+            .encode_field(&Address::repeat_byte(1))
+            .encode_raw(frames)
+            .encode_raw(signatures)
+            .encode_field(&0u64)
+            .encode_field(&0u64)
+            .encode_field(&U256::zero())
+            .encode_field(&Vec::<H256>::new())
+            .finish();
+        FrameTransaction::decode(&buf)
+    }
+
+    /// The length of the list limits how many signatures it may have. More items than that are
+    /// refused by their number, before the first is found not to be a signature.
+    #[test]
+    fn more_items_than_signatures_fit_in_a_list_are_refused_before_decoding_them() {
+        let shortest = FrameSignature::default();
+        assert_eq!(shortest.length(), MIN_ENCODED_FRAME_SIGNATURE_LEN);
+        for count in [0, 1, 1_000] {
+            let signatures = vec![shortest.clone(); count];
+            let decoded = decode_frame_tx_with(&[0xc0], &signatures.encode_to_vec()).unwrap();
+            assert_eq!(decoded.signatures, signatures);
+        }
+        let mut one_byte_items = Vec::new();
+        Encoder::new(&mut one_byte_items)
+            .encode_raw(&[0xc0; 500])
+            .finish();
+        let error = decode_frame_tx_with(&[0xc0], &one_byte_items).unwrap_err();
+        let expected = "'signatures' exceeded maximum 100";
+        assert!(error.to_string().contains(expected), "{error}");
+    }
+
     /// A list of more frames than a transaction may have is refused before any is decoded, here
     /// before the one that is not a frame. An empty one is for the static validation to refuse.
     #[test]
     fn frame_transaction_with_too_many_frames_does_not_decode() {
-        let with_frames = |frames: Vec<u8>| {
-            let mut buf = Vec::new();
-            Encoder::new(&mut buf)
-                .encode_field(&1u64)
-                .encode_field(&0u64)
-                .encode_field(&Address::repeat_byte(1))
-                .encode_raw(&frames)
-                .encode_field(&Vec::<FrameSignature>::new())
-                .encode_field(&0u64)
-                .encode_field(&0u64)
-                .encode_field(&U256::zero())
-                .encode_field(&Vec::<H256>::new())
-                .finish();
-            FrameTransaction::decode(&buf)
-        };
+        let with_frames = |frames: Vec<u8>| decode_frame_tx_with(&frames, &[0xc0]);
         let frame = Frame::default();
         for count in [0, 1, FRAME_TX_MAX_FRAMES] {
             let decoded = with_frames(vec![frame.clone(); count].encode_to_vec()).unwrap();

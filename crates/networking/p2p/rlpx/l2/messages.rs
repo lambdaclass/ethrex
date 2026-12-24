@@ -1,6 +1,9 @@
 use super::signed_queue::SignedItem;
 use crate::rlpx::{
-    eth::decoded_memory::{MAX_BLOCK_TRANSACTIONS_MEMORY, check_transactions_memory},
+    eth::decoded_memory::{
+        MAX_BLOCK_TRANSACTIONS_MEMORY, check_memory, check_transactions_memory, grown_list_memory,
+        items,
+    },
     message::{Message, RLPxMessage},
     utils::{snappy_compress, snappy_decompress},
 };
@@ -8,7 +11,13 @@ use bytes::{BufMut, Bytes};
 use ethrex_common::utils::keccak;
 use ethrex_common::{
     H256, Signature,
-    types::{Block, BlockHeader, batch::Batch, blobs_bundle::BlobsBundle, fee_config::FeeConfig},
+    types::{
+        Block, BlockHeader,
+        balance_diff::{AssetDiff, BalanceDiff},
+        batch::Batch,
+        blobs_bundle::BlobsBundle,
+        fee_config::FeeConfig,
+    },
 };
 use ethrex_rlp::decode::RLPDecode as _;
 use ethrex_rlp::encode::RLPEncode as _;
@@ -183,6 +192,40 @@ pub fn batch_hash(chain: &ChainIdentity, batch: &Batch) -> H256 {
     keccak(batch_signing_preimage(chain, batch))
 }
 
+/// Most memory the balance diffs of a batch may take. A batch has one for each chain it sends
+/// messages to, and long lists of messages and assets take at most three times what they do
+/// encoded, so only a batch with messages to tens of thousands of chains would take more.
+const MAX_BALANCE_DIFFS_MEMORY: usize = 64 * 1024 * 1024;
+
+/// Decodes the next field as the balance diffs of a batch, at most [`MAX_BALANCE_DIFFS_MEMORY`] of
+/// them. They are measured before any is decoded: an empty one is encoded in 4 bytes and takes 112.
+fn decode_balance_diffs(
+    decoder: Decoder<'_>,
+) -> Result<(Vec<BalanceDiff>, Decoder<'_>), RLPDecodeError> {
+    let (list, rest) = decoder.get_encoded_item_ref()?;
+    let memory = balance_diffs_memory(list);
+    check_memory("balance diffs", memory, MAX_BALANCE_DIFFS_MEMORY)?;
+    Ok((Vec::decode(list)?, rest))
+}
+
+/// Memory the encoded list of balance diffs `list` takes once decoded. Neither a balance diff nor
+/// an asset diff is a list of its own: the four fields of each follow those of the one before.
+fn balance_diffs_memory(list: &[u8]) -> usize {
+    let mut fields = items(list);
+    let mut count = 0usize;
+    let mut lists = 0usize;
+    while let Some(_chain_id) = fields.next() {
+        let _value = fields.next();
+        let assets = fields.next().map_or(0, |list| items(list).count() / 4);
+        let hashes = fields.next().map_or(0, |list| items(list).count());
+        count = count.saturating_add(1);
+        lists = lists
+            .saturating_add(grown_list_memory(assets, size_of::<AssetDiff>()))
+            .saturating_add(grown_list_memory(hashes, size_of::<H256>()));
+    }
+    grown_list_memory(count, size_of::<BalanceDiff>()).saturating_add(lists)
+}
+
 impl RLPxMessage for BatchSealed {
     const CODE: u8 = 0x1;
 
@@ -229,7 +272,7 @@ impl RLPxMessage for BatchSealed {
         let (_commit_tx, decoder) = decoder.decode_optional_field::<H256>();
         let (_verify_tx, decoder) = decoder.decode_optional_field::<H256>();
         let (signature, decoder) = decoder.decode_field("signature")?;
-        let (balance_diffs, decoder) = decoder.decode_field("balance_diffs")?;
+        let (balance_diffs, decoder) = decode_balance_diffs(decoder)?;
         decoder.finish()?;
 
         let batch = Batch {
@@ -287,6 +330,7 @@ impl From<L2Message> for crate::rlpx::message::Message {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rlpx::utils::test_rlp::list;
     use ethrex_common::types::{
         BYTES_PER_BLOB, BlockBody, FrameSignature, FrameTransaction, LegacyTransaction, Transaction,
     };
@@ -328,6 +372,60 @@ mod tests {
         assert_eq!(accepted.block.body.transactions.len(), 1);
         let error = NewBlock::decode(&message(2_000_000)).unwrap_err();
         assert!(error.to_string().contains("over the maximum"), "{error}");
+    }
+
+    /// The message of an empty batch with the encoded list `balance_diffs`.
+    fn batch_with_balance_diffs(balance_diffs: &[u8]) -> Vec<u8> {
+        let mut encoded = vec![];
+        BatchSealed::new(Batch::default(), Signature::default())
+            .encode(&mut encoded)
+            .unwrap();
+        let encoded = snappy_decompress(&encoded).unwrap();
+        let (_, fields, _) = ethrex_rlp::decode::decode_rlp_item(&encoded).unwrap();
+        // The balance diffs are the last field.
+        let fields = fields.strip_suffix(&[0xc0]).unwrap();
+        snappy_compress(list(&[fields, balance_diffs])).unwrap()
+    }
+
+    /// The balance diffs of a batch are measured before they are decoded, so also before its
+    /// signature is checked. The last field here is not a chain id, which tells a message refused
+    /// before they are decoded from one refused after.
+    #[test]
+    fn a_batch_whose_balance_diffs_take_too_much_memory_is_refused() {
+        let empty = BalanceDiff::default().encode_to_vec();
+        assert_eq!(empty, [0x80, 0x80, 0xc0, 0xc0]);
+        // The most a list with room for a power of two of them may have in 64 MiB.
+        let most = 1 << 19;
+        let accepted = batch_with_balance_diffs(&list(&[&empty.repeat(most)]));
+        let accepted = BatchSealed::decode(&accepted).unwrap();
+        assert_eq!(accepted.batch.balance_diffs.len(), most);
+        // The last fills a message of 16 MiB.
+        for count in [most + 1, 4_190_000] {
+            let refused = batch_with_balance_diffs(&list(&[&empty.repeat(count), &[0xc0]]));
+            let error = BatchSealed::decode(&refused).unwrap_err().to_string();
+            assert!(error.contains("over the maximum"), "{count}: {error}");
+        }
+    }
+
+    /// The measure is what the balance diffs take, with the messages and assets in them.
+    #[test]
+    fn balance_diffs_take_what_was_measured() {
+        let diff = |assets, hashes| BalanceDiff {
+            value_per_token: vec![AssetDiff::default(); assets],
+            message_hashes: vec![H256::zero(); hashes],
+            ..Default::default()
+        };
+        let diffs = [(0, 0), (1, 0), (0, 1), (5, 9), (4, 4)].map(|(a, h)| diff(a, h));
+        let encoded = diffs.to_vec().encode_to_vec();
+        let decoded = BatchSealed::decode(&batch_with_balance_diffs(&encoded)).unwrap();
+        let decoded = &decoded.batch.balance_diffs;
+        assert_eq!(decoded.encode_to_vec(), encoded);
+        let lists = decoded.iter().map(|diff| {
+            diff.value_per_token.capacity() * size_of::<AssetDiff>()
+                + diff.message_hashes.capacity() * size_of::<H256>()
+        });
+        let held = decoded.capacity() * size_of::<BalanceDiff>() + lists.sum::<usize>();
+        assert_eq!(balance_diffs_memory(&encoded), held);
     }
 
     /// Otherwise a relay could fill the queue of its peers with batches it made larger.

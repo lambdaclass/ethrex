@@ -3,8 +3,11 @@
 //! 16 MiB message of them would take 281 MiB: a message is measured before any of its
 //! transactions is decoded.
 //!
-//! What is measured is the transactions and the lists of structs they hold. Their bytes and
-//! hashes are not: they take at most a few times what they do in the message.
+//! What is measured is the transactions and the lists they hold: frames, signatures,
+//! authorizations, access lists and blob hashes. Their bytes and the storage keys of their access
+//! lists are not: they take at most a few times what they do in the message.
+//!
+//! The balance diffs of an L2 batch are measured in the same way, in `rlpx::l2::messages`.
 
 use ethrex_common::{
     Address, H256,
@@ -14,6 +17,7 @@ use ethrex_common::{
 use ethrex_rlp::{
     decode::{decode_rlp_item, get_item_with_prefix},
     error::RLPDecodeError,
+    structs::MAX_RESERVED_MEMORY,
 };
 
 /// Most memory the transactions of one message may take. The transactions of a pool verify within
@@ -28,6 +32,8 @@ pub const MAX_BLOCK_TRANSACTIONS_MEMORY: usize = 160 * 1024 * 1024;
 #[allow(clippy::as_conversions)]
 const _: () =
     assert!(MAX_BLOCK_TRANSACTIONS_MEMORY > MAX_RLP_BLOCK_SIZE as usize / 5 * FRAME_LIST_ITEM);
+// The lists of a frame transaction that is accepted are reserved at once, not moved as they grow.
+const _: () = assert!(MAX_BLOCK_TRANSACTIONS_MEMORY <= MAX_RESERVED_MEMORY);
 
 /// Memory of an item of the lists of a frame transaction, the largest of them.
 const FRAME_LIST_ITEM: usize = size_of::<Frame>();
@@ -44,10 +50,18 @@ pub(crate) fn check_transactions_memory(
     list: &[u8],
     max_memory: usize,
 ) -> Result<usize, RLPDecodeError> {
-    let memory = transactions_memory(list);
+    check_memory("transactions", transactions_memory(list), max_memory)
+}
+
+/// `memory`, which `what` takes once decoded, or an error if it is over `max_memory`.
+pub(crate) fn check_memory(
+    what: &str,
+    memory: usize,
+    max_memory: usize,
+) -> Result<usize, RLPDecodeError> {
     if memory > max_memory {
         return Err(RLPDecodeError::Custom(format!(
-            "transactions take {memory} bytes once decoded, over the maximum of {max_memory}"
+            "{what} take {memory} bytes once decoded, over the maximum of {max_memory}"
         )));
     }
     Ok(memory)
@@ -102,7 +116,7 @@ fn lists_memory(transaction: &[u8]) -> usize {
 
 /// Memory of a list of `length` items of `item` bytes that grows as they are decoded: a `Vec` has
 /// room for 4 items first, and then for twice as many each time it is full.
-fn grown_list_memory(length: usize, item: usize) -> usize {
+pub(crate) fn grown_list_memory(length: usize, item: usize) -> usize {
     match length {
         0 => 0,
         _ => length.next_power_of_two().max(4).saturating_mul(item),
@@ -110,7 +124,7 @@ fn grown_list_memory(length: usize, item: usize) -> usize {
 }
 
 /// The encoded items of `list`, up to the first malformed one. None if it is not a list.
-fn items(list: &[u8]) -> impl Iterator<Item = &[u8]> {
+pub(crate) fn items(list: &[u8]) -> impl Iterator<Item = &[u8]> {
     let mut rest = match decode_rlp_item(list) {
         Ok((true, payload, _)) => payload,
         _ => &[],
