@@ -4979,7 +4979,7 @@ mod tests {
 
     #[test]
     fn marker_recovery_rejects_operational_io_errors_and_intact_foreign_db_without_schema_file() {
-        // P0-1: Operational / hardware I/O errors and unknown errors MUST NEVER be whitelisted as
+        // Operational / hardware I/O errors and unknown errors MUST NEVER be whitelisted as
         // interrupted-wipe remnants, and MUST be protected from incrementing crash-loop failures.
         for rejected in [
             StoreError::Custom(
@@ -5042,7 +5042,7 @@ mod tests {
             );
         }
 
-        // P0-2: An intact Sepolia RocksDB database whose `metadata.json` was removed + no storage
+        // An intact Sepolia RocksDB database whose `metadata.json` was removed + no storage
         // sidecar + a valid Mainnet transition marker MUST still fail closed with
         // `IncompatibleChainConfig` instead of wiping Sepolia!
         let dir = temp_datadir("p0_2_missing_schema_foreign_db");
@@ -5095,7 +5095,7 @@ mod tests {
         );
         assert!(dir.join("CURRENT").exists());
 
-        // P1-5 / P1-7: Unknown or blank persisted backend in `ethrex_storage_meta.json` MUST fail
+        // Unknown or blank persisted backend in `ethrex_storage_meta.json` MUST fail
         // closed instead of authorizing an automatic mismatch wipe!
         let typo_meta_dir = temp_datadir("p1_5_unknown_persisted_backend");
         fs::write(typo_meta_dir.join("CURRENT"), b"MANIFEST-000001\n").unwrap();
@@ -5112,7 +5112,7 @@ mod tests {
         .unwrap();
         assert!(read_storage_meta_checked(&typo_meta_dir).is_err());
 
-        // P1-5: Non-destructive preparation allows L2 rollup artifacts ONLY when
+        // Non-destructive preparation allows L2 rollup artifacts ONLY when
         // `allow_l2_artifacts` is true (e.g. `import --l2` / `import-bench --l2`).
         let l2_dir = temp_datadir("p1_5_l2_non_destructive");
         fs::create_dir_all(l2_dir.join("rollup_store")).unwrap();
@@ -5129,7 +5129,7 @@ mod tests {
 
     #[test]
     fn symlink_traversal_marker_safety_and_corruption_classifier_regressions() {
-        // P2-2: Genuine RocksDB Corruption diagnostics naming a datadir with `ethrex_` in its
+        // Genuine RocksDB Corruption diagnostics naming a datadir with `ethrex_` in its
         // path MUST still be recognized as auto-resettable corruption, while operational I/O and
         // config errors remain excluded.
         assert!(is_auto_resettable_open_error(&StoreError::Custom(
@@ -5148,7 +5148,7 @@ mod tests {
             "invalid ETHREXDB_IO_BACKEND=bogus".to_string(),
         )));
 
-        // P2-1: Shared filename-aware structural-remnant classifier rejects unrelated missing
+        // Shared filename-aware structural-remnant classifier rejects unrelated missing
         // files even under valid RocksDB wrappers.
         assert!(!ethrex_storage::is_rocksdb_structural_remnant_error(
             &StoreError::Custom(
@@ -5366,7 +5366,7 @@ mod tests {
             let _ = fs::remove_dir_all(&full_corrupt_dir);
         }
 
-        // P1-2 & P1-3: Intermediate directory symlinks traversing wipeable datadir dirs
+        // Intermediate directory symlinks traversing wipeable datadir dirs
         // (`nodekey -> alias/key`, `alias -> snap1_trie_scratch/secrets`,
         // `snap1_trie_scratch/secrets -> external_dir`) MUST be rejected BEFORE any transition
         // marker is written and BEFORE `removedb` deletes anything.
@@ -5421,7 +5421,7 @@ mod tests {
                 err.to_string().contains("traverses wipeable datadir path"),
                 "expected wipeable-traversal refusal, got: {err}"
             );
-            // P1-3: Transition marker MUST NOT have been left armed on disk!
+            // Transition marker MUST NOT have been left armed on disk!
             assert!(
                 !dir.join(TRANSITION_MARKER_FILENAME).exists(),
                 "refused identity check must never leave an armed transition marker behind"
@@ -5429,7 +5429,7 @@ mod tests {
             assert!(dir.join("CURRENT").exists());
             assert!(dir.join("snap1_trie_scratch/secrets").exists());
 
-            // P1-2: Explicit `removedb` must also refuse and preserve `snap1_trie_scratch/secrets`.
+            // Explicit `removedb` must also refuse and preserve `snap1_trie_scratch/secrets`.
             let err = wipe_db_state_for_explicit_removedb(&lock).unwrap_err();
             assert!(
                 err.to_string().contains("traverses wipeable datadir path"),

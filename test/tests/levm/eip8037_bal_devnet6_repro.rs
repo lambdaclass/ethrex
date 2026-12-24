@@ -11,7 +11,7 @@
 //! ethrex (current code on bal-devnet-6 branch + EIP-7702 fix): 336_045
 //! Δ = -394_464 = exactly 3 × STATE_NEW (= STATE_BYTES_PER_NEW_ACCOUNT × CPSB at gas_limit=200M)
 //!
-//! Captured from `ethrex-office-3` deployment 2026-05-06 from
+//! Captured from a bal-devnet-6 deployment on 2026-05-06, from
 //! /tmp/canon_4108.json transactions[84]; init code is the verbatim 487-byte
 //! input. block_gas_limit is 200_000_000 to match the devnet's network_params.
 //!

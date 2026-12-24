@@ -20,12 +20,12 @@ A minimalist, fast, formally verified, and ZK-native Ethereum client written in 
 
 ## What makes ethrex different?
 
-Most Ethereum clients trade away simplicity, disk space, or developer ergonomics as they grow. **ethrex** is built from scratch in Rust around six core strengths:
+Most Ethereum clients trade away simplicity, disk space, or developer ergonomics as they grow. **ethrex** is built from scratch in Rust around five core strengths, with a sixth (Ethrex Streams) in development:
 
 1. **Built for speed** — Top-tier Mainnet block validation on modest hardware, **100% of MPBC blocks** (~17–19% of Ethereum Mainnet), and **500K+ req/s** JSON-RPC.
 2. **Engineered for soundness** — Verified with Lean 4 proofs, TLA+ model checking, deterministic crash simulation, differential fuzzing against `revm`, and real `SIGKILL` crash tests.
 3. **Powered by [EthrexDB](https://github.com/lambdaclass/ethrexdb)** — An Ethereum-native Rust database using **68% less disk** than RocksDB (~172 GiB full Mainnet node), **4–8 GiB RAM**, and **12×–15× faster cold disk batches** than RocksDB and MDBX.
-4. **Ethrex Streams** — Stream live blocks, receipts, logs, exact state diffs, and reorgs over a local Unix socket in any language — no Rust recompilation required.
+4. **Ethrex Streams (in development, [#8029](https://github.com/lambdaclass/ethrex/pull/8029))** — Will stream live blocks, receipts, logs, exact state diffs, and reorgs over a local Unix socket in any language, with no Rust recompilation. Not part of a release yet.
 5. **Ethrex Fork** — A drop-in local fork & Anvil replacement: fork your synced Mainnet node in **~22 ms** with zero remote RPC calls, **3.7×–13× faster than Anvil**.
 6. **Sub-hour Snap Sync — and Instant Sync next** — Sync Mainnet from scratch in **under an hour** at **< 5 GiB RAM**, with **~15-second Instant Sync** coming next.
 

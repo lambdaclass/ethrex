@@ -33,9 +33,9 @@ This top section is the **source of truth** for active `ethrex` execution, stora
   - `P1.G1` (`#7989`): Bounded arithmetic proofs (`u256_div`, Knuth-D witnesses, BN254 Barrett, 3-way `CLZ`/`SDIV`/`SMOD`/`EXP`) + Alive2-style 4-way non-TCO / 3-way TCO LEVM BB-IR translation validation + 5 optional Kani CBMC harnesses.
   - `P1.G2` (`#7996`): 5-phase delta-minimization VOPR auto-shrinker + 6 checked-in deterministic corpus fixtures + parallel multi-seed sweep runner + `MC-1` KZG priority fence & Snap Sync Phase 4 fault-injection coverage.
 - [ ] **In Flight (Active Sprints):**
-  - **`not_ready` execution misses (`ba9aee4e`):** Dissecting & eliminating the `16–21%` `not_ready` txs responsible for **`85–90%` of ALL Core-0 `exec_ms`**.
-  - **Snap Sync Phase 4.5 Stopwatch `#4g` (`2bfa7183`):** Async `flush_all_cfs()` (`-1m 23s`) + fast `T+0..5m` peer ramp targeting **`~40–42 min`**, followed by **Phase 5 (`~20–25 min`)**.
-  - **Typed storage config + `ethrex doctor` (`6b029657`):** Migrating the remaining 13 `ETHREXDB_*` + 4 self-heal vars into typed `[storage.ethrexdb]` & `[storage.self_heal]` sections of `ethrex.toml` + non-destructive `ethrex doctor` CLI.
+  - **`not_ready` execution misses (`#8006`, merged):** Dissecting & eliminating the `16–21%` `not_ready` txs responsible for **`85–90%` of ALL Core-0 `exec_ms`**.
+  - **Snap Sync Phase 4.5 Stopwatch `#4g` (`#8007`, merged):** Async `flush_all_cfs()` (`-1m 23s`) + fast `T+0..5m` peer ramp targeting **`~40–42 min`**, followed by **Phase 5 (`~20–25 min`)**.
+  - **Typed storage config + `ethrex doctor` (`#8008`, merged):** Migrating the remaining 13 `ETHREXDB_*` + 4 self-heal vars into typed `[storage.ethrexdb]` & `[storage.self_heal]` sections of `ethrex.toml` + non-destructive `ethrex doctor` CLI.
   - **EthrexDB `< 1.3 ms` warm 16-core drain:** `ethrexdb#8` early known-generation storage row build + generic dirty-slot-based large-subtree parallelism (zero contract-specific logic!).
 
 ### Active Performance Backlog: Closing the Final `+2.0 ms` on `UTILITY` & Dominating `SIGMA`
