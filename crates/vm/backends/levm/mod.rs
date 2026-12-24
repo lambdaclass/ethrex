@@ -478,6 +478,21 @@ pub enum BalValidationError {
     Database(String),
 }
 
+#[cfg(feature = "rayon")]
+impl BalValidationError {
+    /// The failure to validate transaction `tx_idx` as an execution error. A store failure
+    /// during validation is infrastructure, not a consensus mismatch: it surfaces as
+    /// [`EvmError::DB`], which says nothing about the block.
+    pub fn into_evm_error(self, tx_idx: usize) -> EvmError {
+        match self {
+            Self::Database(msg) => EvmError::DB(format!("BAL validation for tx {tx_idx}: {msg}")),
+            Self::Mismatch(msg) => {
+                EvmError::Custom(format!("BAL validation failed for tx {tx_idx}: {msg}"))
+            }
+        }
+    }
+}
+
 /// Runs `check` on every entry of `map` and returns the failure of the lowest key.
 ///
 /// A seeded map walks in a different order on every node and every run, so stopping at the
@@ -17057,17 +17072,7 @@ impl LEVM {
                             &pure_reads,
                             &tx_initial,
                         )
-                        .map_err(|e| match e {
-                            // A store failure during validation is infrastructure, not a
-                            // consensus mismatch — surface it as EvmError::DB so it isn't
-                            // mislabelled "BAL validation failed".
-                            BalValidationError::Database(msg) => {
-                                EvmError::DB(format!("BAL validation for tx {tx_idx}: {msg}"))
-                            }
-                            BalValidationError::Mismatch(msg) => EvmError::Custom(format!(
-                                "BAL validation failed for tx {tx_idx}: {msg}"
-                            )),
-                        })?;
+                        .map_err(|e| e.into_evm_error(tx_idx))?;
 
                         // EIP-7928 (Group B): missing-access detection via shadow recorder.
                         for addr in &shadow_touched {
@@ -17808,16 +17813,17 @@ impl LEVM {
                 // Account is Modified but absent from BAL. Could be a warm-access
                 // artifact (get_account_mut without value changes) or a genuine
                 // missing entry. Compare with pre-execution state to distinguish.
-                let pre = system_seed
-                    .get(addr)
-                    .map(|a| (a.info.balance, a.info.nonce, a.info.code_hash))
-                    .or_else(|| {
-                        store
-                            .get_account_state(*addr)
-                            .ok()
-                            .map(|a| (a.balance, a.nonce, a.code_hash))
-                    })
-                    .unwrap_or_default();
+                let pre = match system_seed.get(addr) {
+                    Some(a) => (a.info.balance, a.info.nonce, a.info.code_hash),
+                    None => {
+                        let a = store.get_account_state(*addr).map_err(|e| {
+                            BalValidationError::Database(format!(
+                                "DB error reading account state for {addr:?}: {e}"
+                            ))
+                        })?;
+                        (a.balance, a.nonce, a.code_hash)
+                    }
+                };
                 let post = (
                     account.info.balance,
                     account.info.nonce,
