@@ -38,6 +38,9 @@ mod simd_batch;
     not(miri)
 ))]
 mod imp {
+    /// Whether [`keccak_hash_batch`] can hash several inputs at once.
+    pub(crate) const HAS_BATCH: bool = cfg!(all(target_arch = "x86_64", feature = "std"));
+
     pub(super) const BLOCK_SIZE: usize = 136;
 
     #[derive(Default, Clone, Copy)]
@@ -627,6 +630,9 @@ mod imp {
 )))]
 mod imp {
     use tiny_keccak::{Hasher, Keccak};
+
+    /// [`keccak_hash_batch`] hashes its inputs one by one.
+    pub(crate) const HAS_BATCH: bool = false;
 
     pub fn keccak_hash(data: impl AsRef<[u8]>) -> [u8; 32] {
         let mut out = [0u8; 32];
