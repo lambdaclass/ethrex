@@ -158,6 +158,20 @@ where
                 .map_err(ExecutionError::GuestProgramState)
         })?;
 
+        // The state root of the last block is validated below, once.
+        if i + 1 < blocks.len() {
+            let state_root = report_cycles("get_intermediate_state_root", || {
+                wrapped_db
+                    .state_trie_root()
+                    .map_err(ExecutionError::GuestProgramState)
+            })?;
+            if state_root != block.header.state_root {
+                return Err(ExecutionError::InvalidIntermediateStateTrie(
+                    block.header.number,
+                ));
+            }
+        }
+
         // Count non-privileged transactions
         non_privileged_count += block
             .body
@@ -231,9 +245,170 @@ where
 mod tests {
     use super::*;
     use crate::crypto::NativeCrypto;
-    use ethrex_common::constants::EMPTY_TRIE_HASH;
-    use ethrex_common::types::{BlockBody, BlockHeader, ChainConfig};
+    use ethrex_common::Address;
+    use ethrex_common::constants::{DEFAULT_OMMERS_HASH, EMPTY_TRIE_HASH};
+    use ethrex_common::types::{
+        BlockBody, BlockHeader, ChainConfig, Genesis, GenesisAccount, Withdrawal,
+        compute_withdrawals_root,
+    };
     use ethrex_rlp::encode::RLPEncode;
+
+    const RECIPIENT: Address = Address::repeat_byte(0xbe);
+
+    /// The root of a state where `RECIPIENT` has this balance and there is nobody else.
+    fn state_root(gwei: u64) -> H256 {
+        let account = GenesisAccount {
+            code: Default::default(),
+            storage: Default::default(),
+            balance: U256::from(gwei) * 1_000_000_000,
+            nonce: 0,
+        };
+        let genesis = Genesis {
+            alloc: [(RECIPIENT, account)].into(),
+            ..Default::default()
+        };
+        genesis.compute_state_root()
+    }
+
+    /// The header of the genesis block, with nobody in the state, and three blocks after it that
+    /// give 1 gwei to `RECIPIENT` each.
+    fn chain() -> (BlockHeader, Vec<Block>) {
+        let genesis = BlockHeader {
+            ommers_hash: *DEFAULT_OMMERS_HASH,
+            state_root: *EMPTY_TRIE_HASH,
+            transactions_root: *EMPTY_TRIE_HASH,
+            receipts_root: *EMPTY_TRIE_HASH,
+            withdrawals_root: Some(*EMPTY_TRIE_HASH),
+            gas_limit: 30_000_000,
+            // The lowest one that blocks without gas don't change.
+            base_fee_per_gas: Some(7),
+            ..Default::default()
+        };
+        let mut blocks: Vec<Block> = (1..=3)
+            .map(|number| {
+                let withdrawals = vec![Withdrawal {
+                    index: number,
+                    validator_index: 0,
+                    address: RECIPIENT,
+                    amount: 1,
+                }];
+                let header = BlockHeader {
+                    number,
+                    timestamp: number,
+                    state_root: state_root(number),
+                    withdrawals_root: Some(compute_withdrawals_root(&withdrawals, &NativeCrypto)),
+                    ..genesis.clone()
+                };
+                let body = BlockBody {
+                    withdrawals: Some(withdrawals),
+                    ..Default::default()
+                };
+                Block::new(header, body)
+            })
+            .collect();
+        link(&genesis, &mut blocks);
+        (genesis, blocks)
+    }
+
+    /// Makes `blocks` a chain after `parent`, whatever their headers have.
+    fn link(parent: &BlockHeader, blocks: &mut [Block]) {
+        let mut parent_hash = parent.compute_block_hash(&NativeCrypto);
+        for block in blocks {
+            block.header.parent_hash = parent_hash;
+            parent_hash = block.header.compute_block_hash(&NativeCrypto);
+        }
+    }
+
+    fn execute(
+        blocks: &[Block],
+        witness_headers: &[&BlockHeader],
+    ) -> Result<BatchExecutionResult, ExecutionError> {
+        let witness = ExecutionWitness {
+            block_headers_bytes: witness_headers.iter().map(|h| h.encode_to_vec()).collect(),
+            first_block_number: 1,
+            chain_config: ChainConfig {
+                homestead_block: Some(0),
+                eip150_block: Some(0),
+                eip155_block: Some(0),
+                eip158_block: Some(0),
+                byzantium_block: Some(0),
+                constantinople_block: Some(0),
+                petersburg_block: Some(0),
+                istanbul_block: Some(0),
+                berlin_block: Some(0),
+                london_block: Some(0),
+                terminal_total_difficulty: Some(0.into()),
+                terminal_total_difficulty_passed: true,
+                shanghai_time: Some(0),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        execute_blocks(
+            blocks,
+            witness,
+            2,
+            |db, _| Ok(Evm::new_for_l1(db.clone(), Arc::new(NativeCrypto))),
+            Arc::new(NativeCrypto),
+        )
+    }
+
+    #[test]
+    fn a_batch_has_the_state_root_and_the_hash_of_its_last_block() {
+        let (genesis, blocks) = chain();
+        let headers: Vec<_> = blocks.iter().map(|block| &block.header).collect();
+        // The witness has the headers of the batch too if `BLOCKHASH` needs them.
+        for witness_headers in [vec![&genesis], vec![&genesis, headers[0], headers[1]]] {
+            let result = execute(&blocks, &witness_headers).expect("it is valid");
+            assert_eq!(result.initial_state_hash, genesis.state_root);
+            assert_eq!(result.final_state_hash, state_root(3));
+            assert_eq!(
+                result.last_block_hash,
+                headers[2].compute_block_hash(&NativeCrypto)
+            );
+        }
+    }
+
+    /// The headers after the wrong one go on from it, and the last one has the right state root.
+    #[test]
+    fn a_block_with_a_wrong_state_root_is_refused_wherever_it_is() {
+        for wrong in 0..3 {
+            let (genesis, mut blocks) = chain();
+            blocks[wrong].header.state_root = H256::repeat_byte(1);
+            link(&genesis, &mut blocks);
+
+            let error = execute(&blocks, &[&genesis]).err().expect("it is invalid");
+
+            match error {
+                ExecutionError::InvalidIntermediateStateTrie(number) => {
+                    assert_eq!(number, blocks[wrong].header.number);
+                    assert!(wrong < 2);
+                }
+                ExecutionError::InvalidFinalStateTrie => assert_eq!(wrong, 2),
+                error => panic!("block {wrong}: {error:?}"),
+            }
+        }
+    }
+
+    /// It links to the block before, and nothing links to it.
+    #[test]
+    fn a_witness_header_that_is_not_the_one_of_its_block_is_refused() {
+        let (genesis, blocks) = chain();
+        for forged in 0..2 {
+            let forged = BlockHeader {
+                state_root: H256::repeat_byte(1),
+                ..blocks[forged].header.clone()
+            };
+            let mut headers = vec![&genesis, &blocks[0].header];
+            headers.truncate(usize::try_from(forged.number).unwrap());
+            headers.push(&forged);
+
+            let error = execute(&blocks, &headers).err().expect("it is invalid");
+
+            let expected = format!("another header for block {}", forged.number);
+            assert!(error.to_string().contains(&expected), "{error:?}");
+        }
+    }
 
     /// Regression guard: `execute_blocks` must propagate `NoncontiguousBlockHeaders` from
     /// `get_first_invalid_block_hash()` instead of swallowing `Err(...)` and executing with
