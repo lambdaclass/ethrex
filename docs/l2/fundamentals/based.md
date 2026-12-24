@@ -36,7 +36,7 @@ The **State Updater** is a new component tasked with maintaining and updating th
 - **State Transitions**: It manages transitions between `Sequencing` and `Following` states based on these rules:
   - If the node is designated as the lead Sequencer, it enters the `Sequencing` state.
   - If the node is not the lead Sequencer, it enters the `Following` state.
-  - When a node ceases to be the lead Sequencer, it transitions to `Following` and reverts any uncommitted state to ensure consistency with the network.
+  - When a node ceases to be the lead Sequencer, it transitions to `Following` and reverts any uncommitted state to ensure consistency with the network. If its batch with the number of the last committed one isn't the one on L1, it stops sequencing without reverting anything, and logs the `ethrex l2 revert-batch --local-only <N>` command that fixes it. The node has to be stopped to run it, and gets the committed batches from L1 when it starts again.
   - When a node becomes the lead Sequencer, it transitions to `Sequencing` only if it is fully synced (i.e., has processed all blocks up to the last committed batch). If not, it remains in `Following` until it catches up.
 
 This component ensures that the node’s behavior aligns with its role, preventing conflicts and maintaining the integrity of the L2 state across the network.

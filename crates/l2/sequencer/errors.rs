@@ -123,6 +123,8 @@ pub enum ProofCoordinatorError {
     RequestTooLarge(u64),
     #[error("The request wasn't received in {0:?}")]
     RequestTimeout(std::time::Duration),
+    #[error("The request wasn't read, there were too many before it for {0:?}")]
+    NoRequestSlot(std::time::Duration),
     #[error("The response wasn't sent in {0:?}")]
     ResponseTimeout(std::time::Duration),
     #[error("Missing blob for batch {0}")]
