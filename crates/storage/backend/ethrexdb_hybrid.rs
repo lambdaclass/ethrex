@@ -6570,6 +6570,8 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
                                 Some((selected, guard))
                             }
                             CheckpointReservation::NothingEligible => None,
+                            // What was asked to be flushed is, whether or not a block is sealed.
+                            _ if flush_rocks => None,
                             CheckpointReservation::NotAdmitted => {
                                 return Ok(CanonicalCheckpointOutcome::NotAdmitted);
                             }
@@ -6594,6 +6596,7 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
             // so, rather than that nothing was left to seal, which its caller may take for a
             // chain beyond recovery.
             if reserved.is_none()
+                && !flush_rocks
                 && let CheckpointTarget::BelowCanonicalTip(request) = &target
                 && !(request.admit)()?
             {
@@ -10985,11 +10988,22 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
         self.auto_sflt.signal_shutdown();
         // 2. Authoritative canonical durability flush runs FIRST so a container SIGKILL deadline
         //    can never lose canonical state while waiting on an optional `.sflt` or hot-page
-        //    accelerator. On graceful SIGTERM/SIGINT shutdown, seal through the exact canonical
-        //    tip so restarts resume with a 0-block gap (< 3s).
+        //    accelerator. The blocks that checkpoints leave unsealed stay so: the next start
+        //    executes them again from the history flushed here, and can still reorg them, which
+        //    it could not if they were sealed.
         let started = std::time::Instant::now();
         let res = self
-            .flush_or_checkpoint_canonical(CheckpointTarget::CanonicalTip, true)
+            .flush_or_checkpoint_canonical(
+                CheckpointTarget::BelowCanonicalTip(&CanonicalCheckpointRequest {
+                    retain: crate::checkpoint_worker::fcu_checkpoint_lag(self),
+                    relieve_capacity: false,
+                    extended_blocks: &|f| self.visit_extended_blocks(f),
+                    caller_block: None,
+                    admit: &|| Ok(true),
+                    defer_pivot_recovery: false,
+                }),
+                true,
+            )
             .map(|_| ());
         let store = self.state_store();
         let db = store.database();
@@ -14568,8 +14582,13 @@ mod tests {
     #[test]
     fn auto_sflt_triggers_across_live_checkpoints_persists_on_shutdown_and_reloads_exact_values() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let backend =
-            EthrexDbHybridBackend::open(dir.path(), 32 * 1024 * 1024).expect("open hybrid");
+        // Leaves 3 blocks unsealed on shutdown.
+        let backend = EthrexDbHybridBackend::open_with_unsealed_limits_for_test(
+            dir.path(),
+            5,
+            DEFAULT_OVERLAY_BUDGET_BYTES,
+        )
+        .expect("open hybrid");
         let (accts, slot_opener, _) = sample_bulk_accounts();
         let mut parent_hash = ethrex_common::H256::from([0x11; 32]);
         let mut parent_root = backend
@@ -14614,8 +14633,12 @@ mod tests {
 
         // Blocks 101 and 102 (below threshold=3): must NOT trigger auto-sflt yet.
         for step in 1u64..=2 {
-            let blk_num = 100 + step;
-            let blk_hash = ethrex_common::H256::from([0x20 + step as u8; 32]);
+            let parent = ParentId {
+                number: 99 + step,
+                hash: parent_hash,
+                state_root: parent_root,
+                timestamp: 0,
+            };
             let upd = make_update(
                 addr_a,
                 Some(AccountInfo {
@@ -14629,19 +14652,10 @@ mod tests {
                 )],
                 false,
             );
-            let (root, _, _) = backend
-                .commit_flat_v2_block(
-                    blk_num - 1,
-                    parent_hash,
-                    parent_root,
-                    blk_num,
-                    blk_hash,
-                    None,
-                    &[upd],
-                )
-                .expect("commit below threshold");
-            parent_hash = blk_hash;
-            parent_root = root;
+            let header = commit_child(&backend, parent, &[upd]).expect("commit below threshold");
+            record_canonical_head(&backend, &header).expect("record canonical head");
+            parent_hash = header.hash();
+            parent_root = header.state_root;
         }
         backend.auto_sflt.wait_for_idle_for_test();
         assert!(backend.storage_filter_stats().is_none());
@@ -14680,10 +14694,9 @@ mod tests {
         );
 
         // Commit block 104 and record canonical tip in RocksDB WITHOUT manually calling
-        // `checkpoint_through` so `flush_for_shutdown()` ITSELF advances durability 100 -> 104
+        // `checkpoint_through` so `flush_for_shutdown()` ITSELF advances durability 100 -> 101
         // and binds `.sflt` to the new durable head!
         let b104_hash = ethrex_common::H256::from([0x24; 32]);
-        let live_slot_key = ethrex_common::H256::from([0x34; 32]);
         let upd104 = make_update(
             addr_a,
             Some(AccountInfo {
@@ -14691,7 +14704,10 @@ mod tests {
                 balance: CommonU256::from(1004),
                 code_hash: ethrex_common::H256::from(ethrexdb::EMPTY_KECCAK_HASH.0),
             }),
-            &[(live_slot_key, CommonU256::from(4444u64))],
+            &[(
+                ethrex_common::H256::from([0x34; 32]),
+                CommonU256::from(4444u64),
+            )],
             false,
         );
         let _ = backend
@@ -14721,12 +14737,12 @@ mod tests {
             "durable head must still be at pivot 100 before flush_for_shutdown"
         );
 
-        // Graceful shutdown advances durability to 104 and binds `.sflt` to durable block 104.
+        // Graceful shutdown advances durability to 101 and binds `.sflt` to durable block 101.
         backend.flush_for_shutdown().expect("flush_for_shutdown");
         assert_eq!(
             backend.state_store().database().durable_head().block.number,
-            104,
-            "flush_for_shutdown itself must advance durable head to canonical tip 104"
+            101,
+            "flush_for_shutdown itself must advance durable head to 3 below canonical tip 104"
         );
         assert!(
             sflt_path.exists(),
@@ -14744,12 +14760,13 @@ mod tests {
         assert!(st2.is_ribbon);
         assert_eq!(st2.fingerprint_bits, DEFAULT_AUTO_SFLT_FP_BITS);
         let view2 = backend2.begin_read().expect("begin_read after reopen");
-        let live_slot_hash = ethrexdb::keccak256(live_slot_key.as_bytes()).0;
+        // Written by block 101.
+        let live_slot_hash = ethrexdb::keccak256(&[0x31; 32]).0;
         let present = view2
             .get_flat_storage_typed(&acct_hash_a, &live_slot_hash)
             .expect("flat storage supported")
             .expect("read present slot");
-        assert_eq!(present, Some(CommonU256::from(4444u64)));
+        assert_eq!(present, Some(CommonU256::from(11u64)));
         let absent_hash = ethrexdb::keccak256(&[0xEE; 32]).0;
         let absent = view2
             .get_flat_storage_typed(&acct_hash_a, &absent_hash)
@@ -14831,8 +14848,14 @@ mod tests {
     #[test]
     fn auto_sflt_deterministic_in_flight_shutdown_and_concurrent_commits_progress() {
         let dir = tempfile::tempdir().expect("tempdir");
+        // Leaves 1 block unsealed on shutdown.
         let backend = Arc::new(
-            EthrexDbHybridBackend::open(dir.path(), 32 * 1024 * 1024).expect("open hybrid"),
+            EthrexDbHybridBackend::open_with_unsealed_limits_for_test(
+                dir.path(),
+                3,
+                DEFAULT_OVERLAY_BUDGET_BYTES,
+            )
+            .expect("open hybrid"),
         );
         let (accts, slot_opener, _) = sample_bulk_accounts();
         let mut parent_hash = ethrex_common::H256::from([0x13; 32]);
@@ -14878,7 +14901,6 @@ mod tests {
         drop(view);
 
         // Block 101 triggers background worker; wait deterministically until worker is IN-FLIGHT.
-        let b101_hash = ethrex_common::H256::from([0x51; 32]);
         let upd = make_update(
             addr_a,
             Some(AccountInfo {
@@ -14889,11 +14911,15 @@ mod tests {
             &[],
             false,
         );
-        let (b101_root, _, _) = backend
-            .commit_flat_v2_block(100, parent_hash, parent_root, 101, b101_hash, None, &[upd])
-            .expect("commit 101");
-        parent_hash = b101_hash;
-        parent_root = b101_root;
+        let parent = ParentId {
+            number: 100,
+            hash: parent_hash,
+            state_root: parent_root,
+            timestamp: 0,
+        };
+        let b101 = commit_child(&backend, parent, &[upd]).expect("commit 101");
+        parent_hash = b101.hash();
+        parent_root = b101.state_root;
         entered_rx
             .recv_timeout(std::time::Duration::from_secs(5))
             .expect("background auto-sflt worker must deterministically enter");
@@ -14929,6 +14955,7 @@ mod tests {
         prog_handle.join().expect("progress thread joined");
 
         // Record canonical tip 102 in RocksDB while durable head is still 100.
+        record_canonical_head(&backend, &b101).expect("record canonical 101");
         {
             let mut rtx = backend.history.begin_write().expect("history tx");
             rtx.put(
@@ -14956,7 +14983,7 @@ mod tests {
         // CANCELLATION-RESISTANT barrier (`ignore_cancel_until_release = true`). This proves
         // deterministically that:
         //   (a) lock-free `signal_shutdown()` sets `cancel` immediately, AND
-        //   (b) `flush_or_checkpoint_canonical()` advances durable head to 102 BEFORE
+        //   (b) `flush_or_checkpoint_canonical()` advances durable head to 101 BEFORE
         //       `join_after_shutdown()` waits for the stalled worker!
         let (shut_tx, shut_rx) = std::sync::mpsc::channel();
         let b_shut = Arc::clone(&backend);
@@ -14965,14 +14992,14 @@ mod tests {
             shut_tx.send(()).expect("send shutdown done");
         });
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while backend.state_store().database().durable_head().block.number < 102 {
+        while backend.state_store().database().durable_head().block.number < 101 {
             assert!(
                 std::time::Instant::now() < deadline,
-                "flush_for_shutdown failed to advance durable head to 102 while worker was parked"
+                "flush_for_shutdown failed to advance durable head to 101 while worker was parked"
             );
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        // Durable head reached 102 WHILE worker is still stalled (shutdown has not returned yet)!
+        // Durable head reached 101 WHILE worker is still stalled (shutdown has not returned yet)!
         assert!(
             backend.auto_sflt.shutting_down.load(Ordering::Acquire),
             "signal_shutdown must have set shutting_down"
@@ -17338,8 +17365,14 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let state_path = dir.path().join(ETHREXDB_STATE_FILENAME);
         let hints_path = ethrexdb::default_hot_pages_path(&state_path);
+        // Leaves 1 block unsealed on shutdown.
         let backend = Arc::new(
-            EthrexDbHybridBackend::open(dir.path(), 32 * 1024 * 1024).expect("open hybrid"),
+            EthrexDbHybridBackend::open_with_unsealed_limits_for_test(
+                dir.path(),
+                3,
+                DEFAULT_OVERLAY_BUDGET_BYTES,
+            )
+            .expect("open hybrid"),
         );
         let (accts, slot_opener, samples) = sample_bulk_accounts();
         let parent_hash = ethrex_common::H256::from([0xDD; 32]);
@@ -17354,41 +17387,30 @@ mod tests {
             )
             .expect("bulk load format v6");
 
-        // Commit an uncheckpointed canonical block 101 (durable_head stays at 100) so we can
+        // Commit uncheckpointed canonical blocks 101 and 102 (durable_head stays at 100) so we can
         // deterministically verify canonical durability advances to 101 WHILE the periodic save
         // is still blocked in-flight!
         let addr_a = Address::from_slice(&[0x01; 20]);
-        let b101_hash = ethrex_common::H256::from([0xDE; 32]);
-        let upd = make_update(
-            addr_a,
-            Some(AccountInfo {
-                nonce: 41,
-                balance: CommonU256::from(4001),
-                code_hash: ethrex_common::H256::from(ethrexdb::EMPTY_KECCAK_HASH.0),
-            }),
-            &[],
-            false,
-        );
-        let _ = backend
-            .commit_flat_v2_block(100, parent_hash, parent_root, 101, b101_hash, None, &[upd])
-            .expect("commit 101");
-        {
-            let mut rtx = backend.history.begin_write().expect("history tx");
-            rtx.put(
-                CHAIN_DATA,
-                &chain_data_key(ChainDataIndex::LatestBlockNumber),
-                &101u64.to_le_bytes(),
-            )
-            .expect("put latest");
-            rtx.put(
-                CANONICAL_BLOCK_HASHES,
-                &101u64.to_le_bytes(),
-                &b101_hash.encode_to_vec(),
-            )
-            .expect("put canon hash");
-            rtx.put(HEADERS, &b101_hash.encode_to_vec(), &[1u8])
-                .expect("put header marker");
-            rtx.commit().expect("commit rocks canon 101");
+        let mut parent = ParentId {
+            number: 100,
+            hash: parent_hash,
+            state_root: parent_root,
+            timestamp: 0,
+        };
+        for nonce in [41, 42] {
+            let upd = make_update(
+                addr_a,
+                Some(AccountInfo {
+                    nonce,
+                    balance: CommonU256::from(4001),
+                    code_hash: ethrex_common::H256::from(ethrexdb::EMPTY_KECCAK_HASH.0),
+                }),
+                &[],
+                false,
+            );
+            let header = commit_child(&backend, parent, &[upd]).expect("commit block");
+            record_canonical_head(&backend, &header).expect("record canonical head");
+            parent = ParentId::from(&header);
         }
         assert_eq!(
             backend.state_store().database().durable_head().block.number,
@@ -17743,8 +17765,20 @@ mod tests {
                 update
             })
             .collect();
+        let header = commit_child(backend, parent, &updates)?;
+        record_canonical_head(backend, &header)?;
+        Ok(header)
+    }
+
+    /// Commits a child of `parent` with `updates` to EthrexDB.
+    fn commit_child<H: ChainHistoryStore>(
+        backend: &EthrexDbHybridBackend<H>,
+        parent: ParentId,
+        updates: &[AccountUpdate],
+    ) -> Result<ethrex_common::types::BlockHeader, StoreError> {
+        let number = parent.number + 1;
         let root = backend
-            .preview_flat_v2_state_root(parent.number, parent.hash, parent.state_root, &updates)?
+            .preview_flat_v2_state_root(parent.number, parent.hash, parent.state_root, updates)?
             .expect("parent state is held");
         let header = ethrex_common::types::BlockHeader {
             parent_hash: parent.hash,
@@ -17760,8 +17794,17 @@ mod tests {
             number,
             header.hash(),
             None,
-            &updates,
+            updates,
         )?;
+        Ok(header)
+    }
+
+    /// Records `header` as the canonical head in the history store.
+    fn record_canonical_head<H: ChainHistoryStore>(
+        backend: &EthrexDbHybridBackend<H>,
+        header: &ethrex_common::types::BlockHeader,
+    ) -> Result<(), StoreError> {
+        let number = header.number;
         let mut tx = backend.begin_write()?;
         tx.put(
             HEADERS,
@@ -17778,8 +17821,7 @@ mod tests {
             &chain_data_key(ChainDataIndex::LatestBlockNumber),
             &number.to_le_bytes(),
         )?;
-        tx.commit()?;
-        Ok(header)
+        tx.commit()
     }
 
     fn canonical_chain<H: ChainHistoryStore>(
@@ -17927,6 +17969,76 @@ mod tests {
             assert!(prev_state_path(dir.path()).exists());
             assert!(!pivot_manifest_path(dir.path()).exists());
         }
+    }
+
+    /// A clean shutdown SHALL leave unsealed what running checkpoints do, with everything else
+    /// flushed, and the next start SHALL be able to replace any of those blocks once it has
+    /// executed them again.
+    #[test]
+    fn a_clean_shutdown_keeps_the_reorg_window_unsealed() {
+        const BLOCKS: u64 = 140;
+        const SEALED: u64 = BLOCKS - 128;
+        let dir = tempfile::TempDir::new().unwrap();
+        let backend = EthrexDbHybridBackend::open(dir.path(), 16 * 1024 * 1024).unwrap();
+        let headers = canonical_chain(&backend, BLOCKS);
+        backend.flush_for_shutdown().unwrap();
+        assert_eq!(durable_number(&backend), SEALED);
+        // With as much sealed already, another one has nothing to seal.
+        backend.flush_for_shutdown().unwrap();
+        assert_eq!(durable_number(&backend), SEALED);
+        drop(backend);
+
+        let backend = EthrexDbHybridBackend::open(dir.path(), 16 * 1024 * 1024).unwrap();
+        assert_eq!(
+            read_history_durable_canonical_head(&*backend.history).unwrap(),
+            Some((BLOCKS, headers[BLOCKS as usize].hash()))
+        );
+        let mut parent = ParentId::from(&headers[SEALED as usize]);
+        for header in &headers[SEALED as usize + 1..] {
+            let replayed = commit_canonical_block(&backend, parent, 1).unwrap();
+            assert_eq!(replayed.hash(), header.hash());
+            parent = ParentId::from(&replayed);
+        }
+        assert_eq!(backend.inline_merkle_v2_rollback_floor(), Some(SEALED));
+
+        for replaced in [BLOCKS, SEALED + 1] {
+            let parent = &headers[replaced as usize - 1];
+            backend
+                .rollback_inline_merkle_v2_to_block(parent.number, parent.hash(), parent.state_root)
+                .unwrap_or_else(|e| panic!("block {replaced}: {e}"));
+            let sibling = commit_canonical_block(&backend, ParentId::from(parent), 2).unwrap();
+            assert_ne!(sibling.hash(), headers[replaced as usize].hash());
+        }
+    }
+
+    /// Blocks being extended that keep changing while a target is picked keep a checkpoint from
+    /// sealing, but SHALL not keep a clean shutdown from flushing the history.
+    #[test]
+    fn a_clean_shutdown_flushes_though_it_cannot_seal() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let history = Arc::new(RecordingInMemoryChainHistory::new());
+        let backend = EthrexDbHybridBackend::open_with_owned_history_and_code_slab_env(
+            dir.path(),
+            Arc::clone(&history),
+            0,
+            None,
+            None,
+            &crate::store::EthrexDbConfig::default(),
+        )
+        .unwrap();
+        let headers = canonical_chain(&backend, 130);
+        // Another block each time they are asked for.
+        let blocks: Vec<_> = headers.iter().map(|h| (h.number, h.hash())).collect();
+        let asked = AtomicU64::new(100);
+        backend.set_inline_merkle_v2_extended_blocks(Arc::new(move |f| {
+            let block = asked.fetch_add(1, Ordering::Relaxed) as usize % blocks.len();
+            f(&blocks[block..=block])
+        }));
+
+        let flushes = history.flush_calls.load(Ordering::SeqCst);
+        backend.flush_for_shutdown().unwrap();
+        assert_eq!(durable_number(&backend), 0);
+        assert_eq!(history.flush_calls.load(Ordering::SeqCst), flushes + 1);
     }
 
     /// The target SHALL be the canonical block `retain` below the canonical head as the history

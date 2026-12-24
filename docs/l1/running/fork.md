@@ -21,6 +21,8 @@ ethrex fork --port 8545
 **Zero-copy fork of a synced local datadir (strictly read-only):**
 
 > Note: Mounting an EthrexDB datadir (`ethrexdb.dat`) requires building `ethrex` with `--features ethrexdb` (e.g. `cargo build --release -p ethrex --features ethrexdb`). RocksDB datadirs work with default features.
+>
+> An EthrexDB datadir holds the state of its durable head only, up to 128 blocks below the canonical head of the node that wrote it. The fork starts at the durable head, the one block `--fork-block-number` accepts with such a datadir.
 
 ```sh
 ethrex fork --datadir /var/lib/ethrex --port 8545
