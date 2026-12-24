@@ -13,7 +13,8 @@ use ethrex_common::{
     Address, H256, U256,
     types::{
         Account, AccountState, Block, BlockBody, BlockHeader, ChainConfig, Code, CodeMetadata,
-        EIP1559Transaction, Fork, InitcodeBuffer, Transaction, TxKind,
+        EIP1559Transaction, Fork, FrameSignature, FrameTransaction, InitcodeBuffer, Receipt,
+        Transaction, TxKind,
     },
 };
 use ethrex_crypto::NativeCrypto;
@@ -25,6 +26,11 @@ use ethrex_levm::{
     precompiles::PrecompileCache,
     tracing::LevmCallTracer,
     vm::{VM, VMType},
+};
+use ethrex_rlp::{
+    decode::RLPDecode,
+    encode::RLPEncode,
+    structs::{Encoder, MAX_RESERVED_MEMORY, decode_bounded_items},
 };
 use ethrex_vm::backends::levm::LEVM;
 use rustc_hash::FxHashMap;
@@ -427,5 +433,57 @@ async fn a_block_does_not_copy_its_call_arguments() {
         cold_per_transaction < usize::from(BLOCK_CALL_ARGS),
         "each cold-thread transaction allocated {cold_per_transaction} bytes \
          (cold_many={cold_many}, cold_few={cold_few})"
+    );
+}
+
+/// A list of `count` items of one byte, each an empty list.
+fn one_byte_items(count: usize) -> Vec<u8> {
+    let mut list = Vec::new();
+    Encoder::new(&mut list)
+        .encode_raw(&vec![0xc0; count])
+        .finish();
+    list
+}
+
+#[test]
+fn a_list_of_malformed_items_gets_no_room_for_them() {
+    let items = one_byte_items(1_000_000);
+    let mut receipt = Vec::new();
+    Encoder::new(&mut receipt)
+        .encode_raw(&[2, 1, 1])
+        .encode_raw(&items)
+        .finish();
+    let mut transaction = Vec::new();
+    Encoder::new(&mut transaction)
+        .encode_raw(&[1, 1])
+        .encode_raw(&Address::from_low_u64_be(1).encode_to_vec())
+        .encode_raw(&[0xc0])
+        .encode_raw(&items)
+        .finish();
+
+    // As logs they would take 80 MB, and as signatures 88 MB.
+    let (_, logs) = allocated_in(|| assert!(Receipt::decode(&receipt).is_err()));
+    let (_, signatures) = allocated_in(|| assert!(FrameTransaction::decode(&transaction).is_err()));
+
+    // Only the errors are allocated.
+    assert!(logs < 4_096, "{logs} bytes allocated for logs");
+    assert!(
+        signatures < 4_096,
+        "{signatures} bytes allocated for signatures"
+    );
+}
+
+#[test]
+fn a_list_without_a_limit_of_items_reserves_a_limited_amount() {
+    // As signatures they would take 352 MB.
+    let items = one_byte_items(4_000_000);
+
+    let (_, bytes) = allocated_in(|| {
+        assert!(decode_bounded_items::<FrameSignature>(&items, "items", usize::MAX).is_err())
+    });
+
+    assert!(
+        bytes < MAX_RESERVED_MEMORY + 4_096,
+        "{bytes} bytes allocated"
     );
 }
