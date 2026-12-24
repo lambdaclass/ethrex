@@ -1,8 +1,11 @@
 use crate::rlpx::{
     eth::receipts::MAX_RECEIPTS_BLOCK_LISTS,
     message::RLPxMessage,
-    snap::decode_bounded_list,
-    utils::{finish_exact, snappy_compress, snappy_decompress},
+    snap::decode_bounded_lists,
+    utils::{
+        MAX_MESSAGE_RECEIPTS, decode_leading_hashes, finish_exact, snappy_compress,
+        snappy_decompress,
+    },
 };
 use bytes::BufMut;
 use ethrex_common::types::{BlockHash, Receipt};
@@ -57,7 +60,9 @@ impl RLPxMessage for GetReceipts70 {
         let (id, decoder): (u64, _) = decoder.decode_field("request-id")?;
         let (first_block_receipt_index, decoder): (u64, _) =
             decoder.decode_field("firstBlockReceiptIndex")?;
-        let (block_hashes, decoder): (Vec<BlockHash>, _) = decoder.decode_field("blockHashes")?;
+        // A request may name more blocks than one answer serves; the rest go unanswered.
+        let (block_hashes, decoder) =
+            decode_leading_hashes(decoder, "blockHashes", MAX_RECEIPTS_BLOCK_LISTS)?;
         finish_exact(decoder)?;
 
         Ok(Self::new(id, first_block_receipt_index, block_hashes))
@@ -93,7 +98,7 @@ impl Receipts70 {
         let (last_block_incomplete, decoder): (bool, _) =
             decoder.decode_field("lastBlockIncomplete")?;
         let (receipts, decoder) =
-            decode_bounded_list::<Vec<Receipt>>(decoder, "receipts", max_lists)?;
+            decode_bounded_lists::<Receipt>(decoder, "receipts", max_lists, MAX_MESSAGE_RECEIPTS)?;
         finish_exact(decoder)?;
 
         Ok(Self::new(id, last_block_incomplete, receipts))
@@ -469,6 +474,31 @@ mod tests {
             true,
             vec![vec![make_receipt(21_000, 1)]],
         ));
+    }
+
+    /// A receipt without logs takes 5 bytes in a message and 80 once decoded: a message with more
+    /// of them in all of its blocks than any valid one has is refused by their number.
+    #[test]
+    fn a_message_with_too_many_receipts_is_rejected() {
+        use crate::rlpx::utils::{MAX_MESSAGE_RECEIPTS, test_rlp};
+        let receipt = Receipt::new(ethrex_common::types::TxType::Legacy, false, 0, vec![]);
+        let receipt = ethrex_rlp::encode::RLPEncode::encode_to_vec(&receipt);
+        let decode = |blocks: usize, receipts: usize| {
+            let block = test_rlp::list_of(receipts, &receipt);
+            Receipts70::decode(&test_rlp::message(&[
+                &[0x80],
+                &test_rlp::list_of(blocks, &block),
+            ]))
+        };
+        let accepted = decode(3, 1_000).unwrap().receipts;
+        assert_eq!(
+            accepted.iter().map(Vec::len).collect::<Vec<_>>(),
+            [1_000; 3]
+        );
+        let error = decode(2, MAX_MESSAGE_RECEIPTS / 2 + 1)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("exceeded maximum"), "{error}");
     }
 
     // ── Cross-type code consistency ──
