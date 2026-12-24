@@ -2,7 +2,7 @@ use anyhow::Result;
 use ethrex_common::{
     Address, H256, Signature, U256,
     types::{
-        BYTES_PER_BLOB, BlobsBundle, Fork, balance_diff::BalanceDiff, batch::Batch,
+        AccountUpdate, BYTES_PER_BLOB, BlobsBundle, Fork, balance_diff::BalanceDiff, batch::Batch,
         fee_config::FeeConfig,
     },
 };
@@ -208,6 +208,64 @@ async fn the_last_block_hash_of_a_batch_is_the_one_it_was_sealed_with() -> Resul
 
         store.seal_batch(batch(1, None)).await?;
         assert_eq!(hash(store.clone(), 1).await?, None);
+    }
+    Ok(())
+}
+
+/// The account updates are stored by the number of the block, and once a batch is reverted other
+/// blocks can take the numbers of its ones.
+#[tokio::test]
+async fn reverting_batches_removes_the_account_updates_after_the_last_one_kept() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    for engine in [EngineTypeRollup::InMemory, EngineTypeRollup::SQL] {
+        // The numbers of the blocks that keep their updates after reverting to a batch.
+        for (last_kept_batch, kept) in [
+            (0, 0..=0),
+            (1, 0..=2),
+            (2, 0..=5),
+            (3, 0..=5),
+            (u64::MAX, 0..=5),
+        ] {
+            let path = dir.path().join(format!("{engine:?}_{last_kept_batch}"));
+            let store = StoreRollup::new(&path, engine)?;
+            store.init().await?;
+            let updates = |block: u64| vec![AccountUpdate::new(Address::from_low_u64_be(block))];
+            // Blocks 6 and 7 aren't in any batch yet.
+            for block in 0..=7 {
+                store
+                    .store_account_updates_by_block_number(block, updates(block))
+                    .await?;
+            }
+            store.seal_batch(peers_batch(1, 1, 2)).await?;
+            store.seal_batch(peers_batch(2, 3, 5)).await?;
+            for block in 0..=7 {
+                let stored = store.get_account_updates_by_block_number(block).await?;
+                assert_eq!(stored, Some(updates(block)), "sealing keeps them");
+            }
+
+            store.revert_to_batch(last_kept_batch).await?;
+
+            for block in 0..=7 {
+                let stored = store.get_account_updates_by_block_number(block).await?;
+                let expected = kept.contains(&block).then(|| updates(block));
+                assert_eq!(stored, expected, "{engine:?}, {last_kept_batch}, {block}");
+            }
+        }
+
+        // Without any batch there is no block to keep the updates of, except for the genesis one.
+        let store = StoreRollup::new(&dir.path().join(format!("{engine:?}")), engine)?;
+        for block in [0, 1] {
+            store
+                .store_account_updates_by_block_number(block, Vec::new())
+                .await?;
+        }
+        store.revert_to_batch(0).await?;
+        for (block, expected) in [(0, Some(Vec::new())), (1, None)] {
+            let stored = store.get_account_updates_by_block_number(block).await?;
+            assert_eq!(stored, expected);
+        }
+        store.delete_account_updates_by_block_number(0).await?;
+        assert_eq!(store.get_account_updates_by_block_number(0).await?, None);
     }
     Ok(())
 }
