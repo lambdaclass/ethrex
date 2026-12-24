@@ -121,6 +121,8 @@ store-test-db-*/
 !crates/guest-program-v2/fuzz-diff/planted/*.patch
 # The planted-bug patches for the differential fuzzers are versioned (test/difffuzz/planted).
 !test/difffuzz/planted/*.patch
+# Applied to the QPL tool when it is built.
+!crates/l2/tee/contracts/patches/*.diff
 
 # Editor/merge temporary files
 *.swp
