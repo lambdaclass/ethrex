@@ -74,6 +74,8 @@ docker run \
 
 **Tip:** You can add more Ethrex CLI arguments at the end of the command as needed.
 
+A new volume uses the EthrexDB v6 storage backend. A volume created by v34 or earlier keeps using RocksDB, without a resync. See [Storage backend](../../l1/running/configuration.md#storage-backend) for upgrades, migration and rollback.
+
 ---
 
 ## Managing the Container

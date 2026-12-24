@@ -426,10 +426,12 @@ pub struct Options {
         long = "storage-backend",
         value_name = "BACKEND",
         value_enum,
-        help = "Storage backend engine (`rocksdb` or `ethrexdb`). When omitted, Linux L1 snap-sync \
-                builds compiled with `--features ethrexdb` default to `ethrexdb` (with automatic \
-                crash-atomic datadir transition); full-sync, L2, and non-Linux/default builds \
-                default to `rocksdb`. Selecting `ethrexdb` requires building with \
+        help = "Storage backend engine (`rocksdb` or `ethrexdb`). When omitted, an existing \
+                datadir keeps the backend it was created with, and a new one uses `ethrexdb` \
+                for L1 snap sync on Linux builds compiled with `--features ethrexdb` (the \
+                release binaries and Docker images) and `rocksdb` otherwise. A backend that \
+                does not match the existing datadir is refused, and nothing is deleted unless \
+                `ETHREX_AUTO_RESET_ON_MISMATCH=1` is set. `ethrexdb` requires building with \
                 `--features ethrexdb` and is currently supported for L1 nodes only.",
         help_heading = "Storage options",
         env = "ETHREX_STORAGE_BACKEND"
@@ -1872,6 +1874,14 @@ pub async fn check_db(
     if is_memory_datadir(datadir) || !has_valid_db(datadir) {
         return Err(eyre::eyre!("no ethrex database found at {datadir:?}"));
     }
+    let (detected_backend, _, _) = crate::labs_self_heal::detect_existing_datadir_state(datadir)?;
+    if detected_backend.as_deref() == Some("ethrexdb") {
+        return Err(eyre::eyre!(
+            "datadir {} uses the hybrid EthrexDB backend (state trie and flat state live in \
+             ethrexdb.dat, not RocksDB); `check-db` currently supports RocksDB-only datadirs",
+            datadir.display()
+        ));
+    }
     match ethrex_storage::store::read_store_schema_version(datadir)? {
         Some(version) if version == ethrex_storage::STORE_SCHEMA_VERSION => {}
         other => {
@@ -1881,14 +1891,6 @@ pub async fn check_db(
                 ethrex_storage::STORE_SCHEMA_VERSION
             ));
         }
-    }
-    let (detected_backend, _, _) = crate::labs_self_heal::detect_existing_datadir_state(datadir)?;
-    if detected_backend.as_deref() == Some("ethrexdb") {
-        return Err(eyre::eyre!(
-            "datadir {} uses the hybrid EthrexDB backend (state trie and flat state live in \
-             ethrexdb.dat, not RocksDB); `check-db` currently supports RocksDB-only datadirs",
-            datadir.display()
-        ));
     }
     #[cfg(not(feature = "rocksdb"))]
     return Err(eyre::eyre!(

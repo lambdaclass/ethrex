@@ -3,7 +3,7 @@ use crate::backend::ethrexdb_hybrid::EthrexDbHybridBackend;
 #[cfg(feature = "rocksdb")]
 use crate::backend::rocksdb::RocksDBBackend;
 use crate::{
-    STORE_METADATA_FILENAME, STORE_SCHEMA_VERSION,
+    ETHREXDB_STORE_SCHEMA_VERSION, STORE_METADATA_FILENAME, STORE_SCHEMA_VERSION,
     api::{
         BulkAccountIter, BulkSlotIter, CanonicalCheckpointOutcome, CanonicalCheckpointRequest,
         FlatStateSlotOpener, InlineMerkleV2PreviewBranch, InlineMerkleV2Session,
@@ -5250,6 +5250,19 @@ pub enum EngineType {
     /// inline-Merkle or v1) for live Ethereum state.
     #[cfg(feature = "ethrexdb")]
     EthrexDbHybrid,
+}
+
+impl EngineType {
+    /// Schema version this engine stamps in `metadata.json`, and the newest one it opens.
+    const fn schema_version(self) -> u64 {
+        match self {
+            #[cfg(feature = "ethrexdb")]
+            Self::EthrexDbHybrid => ETHREXDB_STORE_SCHEMA_VERSION,
+            #[cfg(feature = "rocksdb")]
+            Self::RocksDB => STORE_SCHEMA_VERSION,
+            Self::InMemory => STORE_SCHEMA_VERSION,
+        }
+    }
 }
 
 /// Batch of updates to apply to the store atomically.
@@ -10881,6 +10894,20 @@ impl Store {
             )));
         }
 
+        let newest_schema_version = if has_ethrexdb {
+            ETHREXDB_STORE_SCHEMA_VERSION
+        } else {
+            STORE_SCHEMA_VERSION
+        };
+        if let Some(found) = read_store_schema_version(&db_path)?
+            && !(1..=newest_schema_version).contains(&found)
+        {
+            return Err(StoreError::IncompatibleDBVersion {
+                found,
+                expected: newest_schema_version,
+            });
+        }
+
         #[cfg(feature = "ethrexdb")]
         let raw_backend: Arc<dyn StorageBackend> = if has_ethrexdb {
             Arc::new(EthrexDbHybridBackend::open_read_only(
@@ -11168,6 +11195,7 @@ impl Store {
         #[cfg_attr(not(feature = "rocksdb"), allow(unused_variables))] config: StoreConfig,
     ) -> Result<Self, StoreError> {
         let db_path = path.as_ref().to_path_buf();
+        let engine_schema_version = engine_type.schema_version();
 
         // Pre-check before acquiring the exclusive lock so incompatible/legacy/mismatched
         // datadirs fail fast without creating `.ethrex_datadir.lock` in untouched directories.
@@ -11202,6 +11230,14 @@ impl Store {
                     .to_str()
                     .is_some_and(crate::is_ethrexdb_presence_filename)
                 {
+                    if let Some(found) = read_store_schema_version(dir)?
+                        && found > STORE_SCHEMA_VERSION
+                    {
+                        return Err(StoreError::IncompatibleDBVersion {
+                            found,
+                            expected: STORE_SCHEMA_VERSION,
+                        });
+                    }
                     return Err(StoreError::Custom(format!(
                         "datadir {} contains EthrexDB hybrid state (ethrexdb.dat); refusing to open with legacy RocksDB backend (build with --features ethrexdb and set ETHREX_STORAGE_BACKEND=ethrexdb)",
                         dir.display()
@@ -11222,10 +11258,10 @@ impl Store {
                 None if db_path.exists() && dir_contains_legacy_db(&db_path)? => {
                     return Err(StoreError::NotFoundDBVersion);
                 }
-                Some(v) if !(1..=STORE_SCHEMA_VERSION).contains(&v) => {
+                Some(v) if !(1..=engine_schema_version).contains(&v) => {
                     return Err(StoreError::IncompatibleDBVersion {
                         found: v,
-                        expected: STORE_SCHEMA_VERSION,
+                        expected: engine_schema_version,
                     });
                 }
                 #[cfg(all(feature = "rocksdb", feature = "ethrexdb"))]
@@ -11260,7 +11296,7 @@ impl Store {
                     // datadir by tooling such as EthDocker, see issue #5680), so treat
                     // this as a fresh datadir and write the initial metadata instead
                     // of erroring out.
-                    init_metadata_file(&db_path)?;
+                    init_metadata_file(&db_path, engine_schema_version)?;
                 }
                 // Neither arm below runs a migration, so neither is a
                 // `MigrationFailed`: that variant tells the operator the data may be
@@ -11269,15 +11305,16 @@ impl Store {
                     // No ethrex ever wrote a v0 marker; the file is corrupt or hand-edited.
                     return Err(StoreError::IncompatibleDBVersion {
                         found: v,
-                        expected: STORE_SCHEMA_VERSION,
+                        expected: engine_schema_version,
                     });
                 }
-                Some(v) if v > STORE_SCHEMA_VERSION => {
-                    // Written by a newer ethrex. Downgrading is unsupported, but the
-                    // database is intact: a binary that speaks v{v} opens it as is.
+                Some(v) if v > engine_schema_version => {
+                    // Written by a newer ethrex, or by the EthrexDB backend when opening
+                    // with RocksDB. Downgrading is unsupported, but the database is
+                    // intact: a binary that speaks v{v} opens it as is.
                     return Err(StoreError::IncompatibleDBVersion {
                         found: v,
-                        expected: STORE_SCHEMA_VERSION,
+                        expected: engine_schema_version,
                     });
                 }
                 #[cfg(feature = "rocksdb")]
@@ -11308,7 +11345,8 @@ impl Store {
                     return Ok(store);
                 }
                 Some(_) => {
-                    // version == STORE_SCHEMA_VERSION, proceed normally.
+                    // The engine's own version, proceed normally. An EthrexDB datadir at
+                    // STORE_SCHEMA_VERSION is moved to its own version once it is open.
                     // Without the `rocksdb` feature this also covers v < target,
                     // but that path is unreachable since InMemory is the only
                     // engine type and the outer guard excludes it.
@@ -11347,6 +11385,14 @@ impl Store {
                 )?;
                 if let Some(lock) = exclusive_datadir_lock {
                     hybrid.set_exclusive_datadir_lock(lock);
+                }
+                if read_store_schema_version(&db_path)? != Some(engine_schema_version) {
+                    crate::migrations::stamp_ethrexdb_schema_version(&db_path)?;
+                    info!(
+                        path = %db_path.display(),
+                        schema_version = engine_schema_version,
+                        "Moved EthrexDB datadir to its own schema version; earlier RocksDB-only releases now refuse to open it"
+                    );
                 }
                 let backend: Arc<dyn StorageBackend> = Arc::new(hybrid);
                 let mut store = Self::from_backend(
@@ -19680,7 +19726,12 @@ impl Store {
             self.drain_persist_worker_sync()?;
         }
         self.backend.create_checkpoint(path.as_ref())?;
-        init_metadata_file(path.as_ref())?;
+        let schema_version = if self.backend.is_inline_merkle_v2() {
+            ETHREXDB_STORE_SCHEMA_VERSION
+        } else {
+            STORE_SCHEMA_VERSION
+        };
+        init_metadata_file(path.as_ref(), schema_version)?;
         Ok(())
     }
 
@@ -26824,7 +26875,7 @@ pub fn read_store_schema_version(path: &Path) -> Result<Option<u64>, StoreError>
     Ok(Some(metadata.schema_version))
 }
 
-fn init_metadata_file(parent_path: &Path) -> Result<(), StoreError> {
+fn init_metadata_file(parent_path: &Path, schema_version: u64) -> Result<(), StoreError> {
     std::fs::create_dir_all(parent_path)?;
 
     let metadata_path = parent_path.join(STORE_METADATA_FILENAME);
@@ -26835,7 +26886,7 @@ fn init_metadata_file(parent_path: &Path) -> Result<(), StoreError> {
         )
         .into());
     }
-    let metadata = StoreMetadata::new(STORE_SCHEMA_VERSION);
+    let metadata = StoreMetadata::new(schema_version);
     let serialized_metadata = serde_json::to_string_pretty(&metadata)?;
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -26904,7 +26955,7 @@ fn dir_contains_legacy_db(path: &Path) -> Result<bool, StoreError> {
 
 /// Checks whether a valid (or migratable) database exists at the given path
 /// by looking for a metadata.json file with a schema version between 1 and
-/// `STORE_SCHEMA_VERSION` (inclusive).
+/// `ETHREXDB_STORE_SCHEMA_VERSION` (inclusive), whichever backend wrote it.
 pub fn has_valid_db(path: &Path) -> bool {
     let metadata_path = path.join(STORE_METADATA_FILENAME);
     if !metadata_path.is_file() {
@@ -26916,7 +26967,7 @@ pub fn has_valid_db(path: &Path) -> bool {
     let Ok(metadata) = serde_json::from_str::<StoreMetadata>(&contents) else {
         return false;
     };
-    metadata.schema_version >= 1 && metadata.schema_version <= STORE_SCHEMA_VERSION
+    (1..=ETHREXDB_STORE_SCHEMA_VERSION).contains(&metadata.schema_version)
 }
 
 /// Reads the chain ID from an existing database without performing a full
@@ -27686,7 +27737,9 @@ pub fn verify_ethrexdb_head_ancestry_at_latest_read_only(
 /// - Returns `Err(StoreError::NotFoundDBVersion)` when legacy RocksDB files exist without
 ///   `metadata.json`.
 /// - Returns `Err(StoreError::IncompatibleDBVersion { found, expected })` when `found == 0` or
-///   `found > expected` (invalid schema or database written by a newer ethrex binary).
+///   `found > expected` (invalid schema or database written by a newer ethrex binary), where
+///   `expected` is [`ETHREXDB_STORE_SCHEMA_VERSION`], the newest version this binary knows. The
+///   check does not depend on the backend: RocksDB opens only up to [`STORE_SCHEMA_VERSION`].
 pub fn inspect_db_schema_version_read_only(path: &Path) -> Result<Option<u64>, StoreError> {
     let Some(schema_version) = read_store_schema_version(path)? else {
         if path.exists() && dir_contains_legacy_db(path)? {
@@ -27694,10 +27747,10 @@ pub fn inspect_db_schema_version_read_only(path: &Path) -> Result<Option<u64>, S
         }
         return Ok(None);
     };
-    if schema_version == 0 || schema_version > STORE_SCHEMA_VERSION {
+    if !(1..=ETHREXDB_STORE_SCHEMA_VERSION).contains(&schema_version) {
         return Err(StoreError::IncompatibleDBVersion {
             found: schema_version,
-            expected: STORE_SCHEMA_VERSION,
+            expected: ETHREXDB_STORE_SCHEMA_VERSION,
         });
     }
     Ok(Some(schema_version))
@@ -32541,6 +32594,206 @@ mod schema_version_guard_tests {
             "expected IncompatibleDBVersion, got {:?}",
             result.err()
         );
+    }
+
+    #[test]
+    fn known_versions_are_valid_and_newer_ones_are_not() {
+        let dir = tempfile::tempdir().unwrap();
+        for known in [STORE_SCHEMA_VERSION, ETHREXDB_STORE_SCHEMA_VERSION] {
+            write_marker(dir.path(), known);
+            assert!(has_valid_db(dir.path()));
+            assert_eq!(
+                inspect_db_schema_version_read_only(dir.path()).unwrap(),
+                Some(known)
+            );
+        }
+        let newer = ETHREXDB_STORE_SCHEMA_VERSION + 1;
+        write_marker(dir.path(), newer);
+        assert!(!has_valid_db(dir.path()));
+        assert!(matches!(
+            inspect_db_schema_version_read_only(dir.path()),
+            Err(StoreError::IncompatibleDBVersion { found, expected })
+                if found == newer && expected == ETHREXDB_STORE_SCHEMA_VERSION
+        ));
+    }
+}
+
+/// EthrexDB datadirs carry their own schema version, which RocksDB-only binaries refuse.
+#[cfg(test)]
+#[cfg(feature = "ethrexdb")]
+mod ethrexdb_schema_version_tests {
+    use super::*;
+    use ethrex_common::types::GenesisAccount;
+
+    const ACCOUNT: Address = Address::repeat_byte(0x42);
+
+    fn genesis() -> Genesis {
+        let mut genesis = Genesis::default();
+        genesis.alloc.insert(
+            ACCOUNT,
+            GenesisAccount {
+                code: Default::default(),
+                storage: Default::default(),
+                balance: 1337.into(),
+                nonce: 7,
+            },
+        );
+        genesis
+    }
+
+    async fn create(dir: &Path, engine: EngineType) {
+        let mut store = Store::new(dir, engine).unwrap();
+        store.add_initial_state(genesis()).await.unwrap();
+        store.shutdown().await.unwrap();
+    }
+
+    /// Opens an existing datadir and loads its head, without writing the genesis again.
+    async fn open(dir: &Path, engine: EngineType) -> Store {
+        let store = Store::new(dir, engine).unwrap();
+        store.load_initial_state().await.unwrap();
+        store
+    }
+
+    async fn assert_holds_genesis(store: &Store) {
+        let account = store.get_account_info(0, ACCOUNT).await.unwrap().unwrap();
+        assert_eq!((account.balance, account.nonce), (1337.into(), 7));
+        assert_eq!(
+            store.get_canonical_block_hash(0).await.unwrap(),
+            Some(genesis().get_block().hash())
+        );
+    }
+
+    fn version(dir: &Path) -> u64 {
+        read_store_schema_version(dir).unwrap().unwrap()
+    }
+
+    /// The marker the v35.0.0 release candidates left on EthrexDB datadirs.
+    fn set_version(dir: &Path, version: u64) {
+        std::fs::write(
+            dir.join(STORE_METADATA_FILENAME),
+            format!("{{\"schema_version\":{version}}}"),
+        )
+        .unwrap();
+    }
+
+    fn assert_refused_as_newer(result: Result<Store, StoreError>, found_version: u64, max: u64) {
+        match result {
+            Err(StoreError::IncompatibleDBVersion { found, expected }) => {
+                assert_eq!((found, expected), (found_version, max))
+            }
+            Err(err) => panic!("expected IncompatibleDBVersion, got {err}"),
+            Ok(_) => panic!("expected IncompatibleDBVersion, but the datadir opened"),
+        }
+    }
+
+    #[tokio::test]
+    async fn new_datadirs_get_the_version_of_their_backend() {
+        let dir = tempfile::tempdir().unwrap();
+        create(dir.path(), EngineType::EthrexDbHybrid).await;
+        assert_eq!(version(dir.path()), 5);
+        let store = open(dir.path(), EngineType::EthrexDbHybrid).await;
+        assert_holds_genesis(&store).await;
+        assert_eq!(version(dir.path()), 5);
+
+        // RocksDB datadirs stay at the version v34 opens.
+        let dir = tempfile::tempdir().unwrap();
+        create(dir.path(), EngineType::RocksDB).await;
+        assert_eq!(version(dir.path()), 4);
+    }
+
+    #[tokio::test]
+    async fn rocksdb_refuses_an_ethrexdb_datadir_by_its_version() {
+        let dir = tempfile::tempdir().unwrap();
+        create(dir.path(), EngineType::EthrexDbHybrid).await;
+
+        assert_refused_as_newer(Store::new(dir.path(), EngineType::RocksDB), 5, 4);
+
+        // Releases before v35 do not know the EthrexDB file names. With the state file out of the
+        // way the version alone has to stop them, read-only mounts included.
+        let state = dir.path().join(crate::ETHREXDB_STATE_FILENAME);
+        let aside = tempfile::tempdir().unwrap();
+        let hidden = aside.path().join("state");
+        for entry in std::fs::read_dir(dir.path()).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name();
+            if crate::is_ethrexdb_presence_filename(name.to_str().unwrap()) {
+                assert_eq!(entry.path(), state, "unexpected EthrexDB file");
+                std::fs::copy(entry.path(), &hidden).unwrap();
+                std::fs::remove_file(entry.path()).unwrap();
+            }
+        }
+        assert_refused_as_newer(Store::new(dir.path(), EngineType::RocksDB), 5, 4);
+        assert_refused_as_newer(Store::open_read_only(dir.path()), 5, 4);
+
+        // Control: at version 4 the same companion opens as RocksDB, without its state.
+        set_version(dir.path(), 4);
+        let store = open(dir.path(), EngineType::RocksDB).await;
+        assert_eq!(
+            store.get_canonical_block_hash(0).await.unwrap(),
+            Some(genesis().get_block().hash())
+        );
+        assert!(!matches!(
+            store.get_account_info(0, ACCOUNT).await,
+            Ok(Some(_))
+        ));
+        drop(store);
+
+        // The refusals changed nothing: with its files back the datadir opens and has its state.
+        set_version(dir.path(), 5);
+        std::fs::copy(&hidden, &state).unwrap();
+        let store = open(dir.path(), EngineType::EthrexDbHybrid).await;
+        assert_holds_genesis(&store).await;
+    }
+
+    #[tokio::test]
+    async fn an_ethrexdb_datadir_at_version_4_moves_to_5_with_its_data() {
+        let dir = tempfile::tempdir().unwrap();
+        create(dir.path(), EngineType::EthrexDbHybrid).await;
+        set_version(dir.path(), 4);
+
+        // A read-only mount leaves the marker alone.
+        assert_holds_genesis(&Store::open_read_only(dir.path()).unwrap()).await;
+        assert_eq!(version(dir.path()), 4);
+
+        let store = open(dir.path(), EngineType::EthrexDbHybrid).await;
+        assert_eq!(version(dir.path()), 5);
+        assert_holds_genesis(&store).await;
+        drop(store);
+        assert_refused_as_newer(Store::new(dir.path(), EngineType::RocksDB), 5, 4);
+    }
+
+    #[tokio::test]
+    async fn a_refused_ethrexdb_open_keeps_a_rocksdb_datadir_usable() {
+        let dir = tempfile::tempdir().unwrap();
+        create(dir.path(), EngineType::RocksDB).await;
+
+        assert!(Store::new(dir.path(), EngineType::EthrexDbHybrid).is_err());
+
+        assert_eq!(version(dir.path()), 4);
+        assert!(!dir.path().join(crate::ETHREXDB_STATE_FILENAME).exists());
+        let store = open(dir.path(), EngineType::RocksDB).await;
+        assert_holds_genesis(&store).await;
+    }
+
+    #[test]
+    fn ethrexdb_refuses_a_version_newer_than_its_own() {
+        let dir = tempfile::tempdir().unwrap();
+        set_version(dir.path(), 6);
+        assert_refused_as_newer(Store::new(dir.path(), EngineType::EthrexDbHybrid), 6, 5);
+        assert_eq!(version(dir.path()), 6);
+    }
+
+    #[tokio::test]
+    async fn checkpoints_carry_the_version_of_their_backend() {
+        for (engine, expected) in [(EngineType::EthrexDbHybrid, 5), (EngineType::RocksDB, 4)] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut store = Store::new(dir.path().join("db"), engine).unwrap();
+            store.add_initial_state(genesis()).await.unwrap();
+            let copy = dir.path().join("copy");
+            store.create_checkpoint(&copy).unwrap();
+            assert_eq!(version(&copy), expected);
+            assert_holds_genesis(&open(&copy, engine).await).await;
+        }
     }
 }
 

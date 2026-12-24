@@ -263,7 +263,7 @@ P2P options:
 
 Storage options:
       --storage-backend <BACKEND>
-          Storage backend engine (`rocksdb` or `ethrexdb`). When omitted, Linux L1 snap-sync builds compiled with `--features ethrexdb` default to `ethrexdb` (with automatic crash-atomic datadir transition); full-sync, L2, and non-Linux/default builds default to `rocksdb`. Selecting `ethrexdb` requires building with `--features ethrexdb` and is currently supported for L1 nodes only.
+          Storage backend engine (`rocksdb` or `ethrexdb`). When omitted, an existing datadir keeps the backend it was created with, and a new one uses `ethrexdb` for L1 snap sync on Linux builds compiled with `--features ethrexdb` (the release binaries and Docker images) and `rocksdb` otherwise. A backend that does not match the existing datadir is refused, and nothing is deleted unless `ETHREX_AUTO_RESET_ON_MISMATCH=1` is set. `ethrexdb` requires building with `--features ethrexdb` and is currently supported for L1 nodes only.
           
           [env: ETHREX_STORAGE_BACKEND=]
           [possible values: rocksdb, ethrexdb]

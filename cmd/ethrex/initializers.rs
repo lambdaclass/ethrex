@@ -1896,7 +1896,12 @@ pub async fn init_l1(
         },
     };
 
-    if storage_policy.auto_detected_existing_backend {
+    if storage_policy.keeps_existing_rocksdb {
+        warn!(
+            "{}",
+            crate::labs_self_heal::existing_rocksdb_kept_notice(&datadir)
+        );
+    } else if storage_policy.auto_detected_existing_backend {
         info!(
             datadir = %datadir.display(),
             storage_backend = requested_backend,

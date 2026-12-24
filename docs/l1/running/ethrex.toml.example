@@ -55,7 +55,8 @@ max_queued_txs_per_account = 64
 
 [storage]
 # Storage backend engine: "ethrexdb" or "rocksdb".
-# Omit to use the platform/build default (`ethrexdb` on Linux L1 snap-sync builds with `--features ethrexdb`).
+# Omit to keep the backend of an existing datadir. A new one then uses `ethrexdb` for L1 snap sync on
+# Linux builds with `--features ethrexdb` (release binaries and Docker images), `rocksdb` otherwise.
 # backend = "ethrexdb"
 # RocksDB shared block cache size in bytes (only applies when using RocksDB; omit for auto-sizing).
 # rocksdb_block_cache_size = 4294967296
@@ -96,7 +97,9 @@ max_queued_txs_per_account = 64
 # All `[storage.self_heal]` values are optional. Legacy `ETHREX_AUTO_RESET_*` /
 # `ETHREX_MAX_BOOT_FAILURES` / `ETHREX_DATA_EPOCH` env vars still override these values for
 # compatibility but emit a once-per-process deprecation warning.
-# Automatically wipe & resync when the datadir backend or epoch mismatches (omit for policy default).
+# Delete the database and resync when the datadir backend or epoch mismatches. Omit to refuse to start
+# instead (only an epoch change on an EthrexDB snap-sync datadir still resets). Full-sync datadirs are
+# never reset.
 # auto_reset_on_mismatch = false
 # Automatically wipe & resync on fatal store corruption at boot (omit for policy default).
 # auto_reset_on_corrupt = false
