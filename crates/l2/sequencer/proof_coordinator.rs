@@ -97,7 +97,11 @@ struct RequestLimits {
     /// The largest message there can be. The largest valid ones are proofs of a few MiB, which take
     /// up to four times as much in JSON.
     max_bytes: u64,
-    /// How long a client has to get a slot and send all of its message.
+    /// How long a client has to begin its message. It doesn't take a slot until then.
+    idle_timeout: Duration,
+    /// How long a message waits for a slot. The ones that came first get it first.
+    slot_timeout: Duration,
+    /// How long a client has to send all of its message once it has a slot.
     timeout: Duration,
     /// How many messages can be read at the same time. A slot is taken until the message is parsed.
     slots: Arc<Semaphore>,
@@ -107,6 +111,8 @@ impl Default for RequestLimits {
     fn default() -> Self {
         Self {
             max_bytes: 64 * 1024 * 1024,
+            idle_timeout: Duration::from_secs(10),
+            slot_timeout: Duration::from_secs(120),
             timeout: Duration::from_secs(60),
             slots: Arc::new(Semaphore::new(16)),
         }
@@ -583,26 +589,25 @@ impl ProofCoordinator {
         stream: &mut TcpStream,
     ) -> Result<serde_json::Result<ProofData<ProverInputData>>, ProofCoordinatorError> {
         let limits = &self.request_limits;
-        let request = async {
-            let _slot = limits
-                .slots
-                .acquire()
-                .await
-                .map_err(|e| ProofCoordinatorError::InternalError(e.to_string()))?;
-            let mut buffer = Vec::new();
-            // One more, to tell a message that ends at the limit from one that goes on.
-            let read = stream
-                .take(limits.max_bytes.saturating_add(1))
-                .read_to_end(&mut buffer)
-                .await?;
-            if u64::try_from(read).map_or(true, |read| read > limits.max_bytes) {
-                return Err(ProofCoordinatorError::RequestTooLarge(limits.max_bytes));
-            }
-            Ok(serde_json::from_slice(&buffer))
-        };
-        timeout(limits.timeout, request)
+        // Connections that send nothing must not keep the ones that do waiting for a slot.
+        timeout(limits.idle_timeout, stream.peek(&mut [0]))
             .await
-            .map_err(|_| ProofCoordinatorError::RequestTimeout(limits.timeout))?
+            .map_err(|_| ProofCoordinatorError::RequestTimeout(limits.idle_timeout))??;
+        let _slot = timeout(limits.slot_timeout, limits.slots.acquire())
+            .await
+            .map_err(|_| ProofCoordinatorError::NoRequestSlot(limits.slot_timeout))?
+            .map_err(|e| ProofCoordinatorError::InternalError(e.to_string()))?;
+
+        let mut buffer = Vec::new();
+        // One more, to tell a message that ends at the limit from one that goes on.
+        let mut stream = stream.take(limits.max_bytes.saturating_add(1));
+        let read = timeout(limits.timeout, stream.read_to_end(&mut buffer))
+            .await
+            .map_err(|_| ProofCoordinatorError::RequestTimeout(limits.timeout))??;
+        if u64::try_from(read).map_or(true, |read| read > limits.max_bytes) {
+            return Err(ProofCoordinatorError::RequestTooLarge(limits.max_bytes));
+        }
+        Ok(serde_json::from_slice(&buffer))
     }
 
     /// Gives up after the time that a prover has for a batch: from then on another one can take the
@@ -881,13 +886,19 @@ mod tests {
     #[tokio::test]
     async fn a_client_that_does_not_end_its_request_is_disconnected() {
         let mut coordinator = coordinator().await;
-        coordinator.request_limits.timeout = Duration::from_millis(100);
-        for start in [b"".as_slice(), b"{"] {
+        let limits = &mut coordinator.request_limits;
+        limits.idle_timeout = Duration::from_millis(100);
+        limits.timeout = Duration::from_millis(200);
+        let limits = limits.clone();
+        for (start, limit) in [
+            (b"".as_slice(), limits.idle_timeout),
+            (b"{", limits.timeout),
+        ] {
             let (mut client, stream) = connect().await;
             client.write_all(start).await.unwrap();
             let result = handle(&coordinator, stream).await;
             assert!(
-                matches!(result, Err(ProofCoordinatorError::RequestTimeout(_))),
+                matches!(result, Err(ProofCoordinatorError::RequestTimeout(time)) if time == limit),
                 "{result:?}"
             );
             let mut response = Vec::new();
@@ -905,7 +916,9 @@ mod tests {
         let request = ProofData::<ProverInputData>::input_request(VERSION.to_owned(), PROVER);
         let request = serde_json::to_vec(&request).unwrap();
 
+        let (start, rest) = request.split_at(1);
         let (mut first, stream) = connect().await;
+        first.write_all(start).await.unwrap();
         let first_handled = tokio::spawn({
             let coordinator = coordinator.clone();
             async move { handle(&coordinator, stream).await }
@@ -919,21 +932,69 @@ mod tests {
         is_taken.expect("the request being read has no slot");
 
         let mut impatient = coordinator.clone();
-        impatient.request_limits.timeout = Duration::from_millis(100);
+        impatient.request_limits.slot_timeout = Duration::from_millis(100);
         let (mut second, stream) = connect().await;
         second.write_all(&request).await.unwrap();
         second.shutdown().await.unwrap();
         let result = handle(&impatient, stream).await;
         assert!(
-            matches!(result, Err(ProofCoordinatorError::RequestTimeout(_))),
+            matches!(result, Err(ProofCoordinatorError::NoRequestSlot(_))),
             "{result:?}"
         );
 
-        first.write_all(&request).await.unwrap();
+        first.write_all(rest).await.unwrap();
         first.shutdown().await.unwrap();
         first_handled.await.unwrap().unwrap();
         let response = send(&coordinator, &request).await;
         assert!(matches!(response, ProofData::InputResponse { .. }));
+    }
+
+    /// Provers throw away a proof that they can't submit.
+    #[tokio::test]
+    async fn connections_that_send_nothing_do_not_keep_a_request_waiting() {
+        let mut coordinator = coordinator().await;
+        coordinator.request_limits.slots = Arc::new(Semaphore::new(1));
+        coordinator.request_limits.idle_timeout = Duration::from_secs(3600);
+        coordinator.request_limits.slot_timeout = Duration::from_millis(500);
+        let mut idle = Vec::new();
+        for _ in 0..3 {
+            let (client, stream) = connect().await;
+            let coordinator = coordinator.clone();
+            let handled = tokio::spawn(async move { handle(&coordinator, stream).await });
+            // For it to be waiting for the client by the time the request comes.
+            tokio::task::yield_now().await;
+            idle.push((client, handled));
+        }
+
+        seal(&coordinator, 1, 10).await;
+        let prove = async {
+            let (number, generation, _) = request(&coordinator).await.unwrap();
+            submit(&coordinator, number, generation, 1).await;
+        };
+        let proven = timeout(Duration::from_secs(30), prove).await;
+
+        proven.expect("the prover is still waiting");
+        assert_eq!(stored_proof(&coordinator, 1).await, Some(vec![1]));
+        for (_client, handled) in idle {
+            assert!(!handled.is_finished());
+            handled.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_request_has_all_of_its_time_once_it_has_a_slot() {
+        let mut coordinator = coordinator().await;
+        coordinator.request_limits.slots = Arc::new(Semaphore::new(1));
+        coordinator.request_limits.timeout = Duration::from_millis(500);
+        let slots = coordinator.request_limits.slots.clone();
+        let slot = slots.acquire().await.unwrap();
+
+        let (response, ()) = tokio::join!(request(&coordinator), async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            drop(slot);
+        });
+
+        assert_eq!(response, None, "there is no batch, but it is answered");
     }
 
     /// The batch goes to another prover once the time for it runs out, so nobody needs the rest.

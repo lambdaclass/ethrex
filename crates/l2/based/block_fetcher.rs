@@ -918,6 +918,45 @@ mod tests {
         }
     }
 
+    /// The state updater says to do this if the node has another batch than the committed one.
+    #[tokio::test]
+    async fn the_committed_batch_is_fetched_once_the_other_one_is_reverted() {
+        let mut h = harness().await;
+        let batches = committed_batches(&mut h, &[1, 1]).await;
+        h.build_blocks(1).await;
+        let mut own_blocks = Vec::new();
+        for number in 1..=3 {
+            let block = h.store().get_block_by_number(number).await;
+            own_blocks.push(block.unwrap().unwrap());
+        }
+        // The first one is the committed one. The others are not, and go further.
+        let [_, second, third] = own_blocks.as_mut_slice() else {
+            unreachable!("three blocks");
+        };
+        second.header.extra_data = b"other".as_slice().into();
+        second.header.hash = Default::default();
+        third.header.parent_hash = second.hash();
+        third.header.hash = Default::default();
+        let l1 = l1_with(&h, &batches).await;
+        let mut node = new_node(&h, l1, FeeConfig::default()).await;
+        node.store_batch(&own_blocks).await.unwrap();
+        for (number, block) in (1_u64..).zip(own_blocks.chunks(1)) {
+            let sealed = node.seal_batch(block, number.into(), H256::zero());
+            sealed.await.unwrap();
+        }
+
+        node.do_fetch().await.unwrap();
+        for block in &own_blocks {
+            assert!(node.is_canonical(block).await.unwrap(), "it has batch 2");
+        }
+
+        // As `ethrex l2 revert-batch --local-only 1` does.
+        node.rollup_store.revert_to_batch(1).await.unwrap();
+        node.do_fetch().await.unwrap();
+        assert_has(&node, &batches).await;
+        assert_eq!(node.store.get_latest_block_number().unwrap(), 2);
+    }
+
     /// L1 doesn't have the fee configs in the calldata. With another one the state is not the same.
     #[tokio::test]
     async fn blocks_produced_with_another_fee_config_are_not_stored() {
