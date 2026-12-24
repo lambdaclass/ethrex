@@ -2,9 +2,18 @@
 
 Ethrex uses a versioning system to ensure we don't run on invalid data if we restart the node after a breaking change to the DB structure. This system consists of a `STORE_SCHEMA_VERSION` constant, defined in `crates/storage/lib.rs` that must be increased after any breaking change and that is checked every time we start the node.
 
+EthrexDB datadirs have their own version, `ETHREXDB_STORE_SCHEMA_VERSION`, always higher than `STORE_SCHEMA_VERSION`:
+
+| Backend | Schema version | Opened by |
+| --- | --- | --- |
+| RocksDB | 4 | v34.0.0 and later |
+| EthrexDB v6 | 5 | v35.0.0 and later, built with `--features ethrexdb` |
+
+An EthrexDB datadir also contains a RocksDB database, with the chain data but without the state. The higher version makes a binary that only knows RocksDB, such as v34.0.0, refuse the datadir instead of opening it without its state. A new EthrexDB datadir gets version 5 before its state file is created. One written by a v35.0.0 release candidate has version 4, and changes to 5 once EthrexDB has opened it.
+
 ## Schema version checks at startup
 
-The version is stored in `metadata.json` inside the datadir and compared with the binary's `STORE_SCHEMA_VERSION` before the database is opened:
+The version is stored in `metadata.json` inside the datadir and compared with the version of the selected backend before the database is opened:
 
 - **Same version**: the node starts normally.
 - **Database older than the binary**: the pending migrations run automatically, one version at a time, and `metadata.json` is updated after each step. Migrations are forward-only.

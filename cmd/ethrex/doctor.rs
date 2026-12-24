@@ -36,7 +36,7 @@ use crate::{
     },
     labs_self_heal::{
         DatadirTransitionAssessment, ExpectedDbIdentity, assess_datadir_transition_readonly,
-        resolve_l1_storage_policy_with_config,
+        existing_rocksdb_kept_notice, resolve_l1_storage_policy_with_config,
     },
     utils::is_memory_datadir,
 };
@@ -422,6 +422,10 @@ pub fn collect_doctor_report(inputs: &DoctorInputs) -> DoctorReport {
                     policy.auto_reset_on_corrupt,
                     policy.max_boot_failures
                 ));
+
+                if policy.keeps_existing_rocksdb {
+                    config_warnings.push(existing_rocksdb_kept_notice(assessment_datadir));
+                }
 
                 // Read-only existing-datadir transition/mismatch/identity/crash-loop assessment:
                 if !in_memory && assessment_datadir.is_dir() {
@@ -2014,6 +2018,7 @@ Max open files            1024                 1048576              files     \n
             backend: "rocksdb",
             is_default_backend: false,
             auto_detected_existing_backend: false,
+            keeps_existing_rocksdb: false,
             explicit_mismatch_opt_in: false,
             data_epoch: None,
             auto_reset_on_mismatch: false,

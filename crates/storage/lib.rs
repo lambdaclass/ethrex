@@ -654,7 +654,26 @@ pub fn read_batches_on_this_thread() -> bool {
 /// When bumping this version, add a corresponding migration function to
 /// `migrations::MIGRATIONS`. The migration framework will automatically
 /// upgrade existing databases instead of requiring a full resync.
+///
+/// This is the version of RocksDB datadirs. EthrexDB hybrid datadirs carry
+/// [`ETHREXDB_STORE_SCHEMA_VERSION`] instead.
 pub const STORE_SCHEMA_VERSION: u64 = 4;
+
+/// Schema version of EthrexDB hybrid datadirs, and the newest version this binary knows.
+///
+/// Their RocksDB companion holds no state trie, so a binary that only knows RocksDB must not
+/// open it. Releases before v35 compare `metadata.json` with their own [`STORE_SCHEMA_VERSION`]
+/// and refuse a newer one with `IncompatibleDBVersion`, so this version must stay above every
+/// RocksDB one. Raise both when raising `STORE_SCHEMA_VERSION`.
+///
+/// The v35.0.0 release candidates stamped version 4 on hybrid datadirs. Opening one with the
+/// hybrid backend moves it to this version; the data itself is the same.
+pub const ETHREXDB_STORE_SCHEMA_VERSION: u64 = 5;
+
+const _: () = assert!(
+    ETHREXDB_STORE_SCHEMA_VERSION > STORE_SCHEMA_VERSION,
+    "a RocksDB-only binary must see an EthrexDB datadir as newer than itself"
+);
 
 /// Name of the file storing the metadata about the database.
 ///
