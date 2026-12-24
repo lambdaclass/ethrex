@@ -77,10 +77,12 @@ ignore = [
   # Fix is crypto-bigint 0.7.9 via RustCrypto 0.14 upstream. Tracked in
   # https://github.com/lambdaclass/ethrex/issues/7730.
   { id = "RUSTSEC-2026-0387", reason = "crypto-bigint 0.5 timing in k256 on secret keys: sponsor-key derivation for ethrex_sendTransaction requests that pass the delegation checks, TDX key registration, deployer, Aligned signer; no compatible fix, tracked in https://github.com/lambdaclass/ethrex/issues/7730" },
-  # curve25519-dalek 4.1 via sp1-curves. The AVX-512 backend is compiled only
-  # on a nightly compiler (cfg(nightly) in its build script); ethrex builds on
-  # the stable toolchain in rust-toolchain.toml.
-  { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek AVX-512 backend is nightly-only and ethrex builds on stable; fix is 5.x and needs an SP1 release" },
+  # curve25519-dalek 4.1 via sp1-curves. Only the AVX-512 backend is affected.
+  # 4.1.3 compiles it on a nightly compiler (cfg(nightly) in its build script), and
+  # ethrex builds on the nightly pinned in rust-toolchain.toml, so
+  # .cargo/config.toml forces the unaffected `serial` backend on every x86_64
+  # target. Drop both when SP1 moves to curve25519-dalek >= 5.1.0.
+  { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek 4.1.3 via sp1-curves; its AVX-512 backend is not compiled because .cargo/config.toml forces curve25519_dalek_backend=\"serial\" on x86_64; fix is >= 5.1.0 and needs an SP1 release" },
 ]
 
 [bans]
