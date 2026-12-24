@@ -125,6 +125,6 @@ For the living roadmap and invariant registry see [ROADMAP.md](./ROADMAP.md); fo
 ### 2026-12-14 — Root `soundness/` Standalone Workspace (`#7930`)
 - Created zero-leakage standalone `soundness/` workspace (excluded from root `Cargo.toml` and `Dockerfile`):
   - **`soundness/drift_guard/`:** Wildcard-free enum locks, bytewise FNV-1a constant fingerprints, 8 `syn`-parsed AST protocol-ordering guards, bidirectional `.tla`/`.cfg`/Rust registry lock, and `.github/unsafe-inventory.txt` enforcement.
-  - **`soundness/tla/`:** Exhaustive TLC + exact distinct-state parity Rust BFS (`52,214,775` distinct states, diameter `103`) for `EngineApiAndReorgCoherence.tla` uncovering 5 real upstream reorg/crash defects (`P0.C6`–`P0.C10`).
+  - **`soundness/tla/`:** Exhaustive TLC + exact distinct-state parity Rust BFS (`52,214,775` distinct states, diameter `103`) for `EngineApiAndReorgCoherence.tla` uncovering 5 reorg/crash defects (`P0.C6`–`P0.C10`): `P0.C6` and `P0.C7` are fixed in `#7933` and `P0.C8` in `#8079`; `P0.C9` and `P0.C10` are open.
   - **`soundness/parallel_equiv/`:** `Optimized ≡ Naive Serial` multi-tx/multi-block Prague + Amsterdam BAL oracle with leaf-by-leaf MPT reconstruction and live/RocksDB reorg suites.
   - **`soundness/planted/`:** Isolated 4-control + 21-mutant planted-bug gate (`check_planted.sh`) proving every guard and formal invariant catches its target regression.

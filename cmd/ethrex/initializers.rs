@@ -3608,7 +3608,7 @@ mod tests {
     #[test]
     fn jwt_terminal_dot_and_ephemeral_dual_stack_regressions() {
         let dir = tempfile::tempdir().unwrap();
-        // P1-4: Directory-form JWT paths including terminal `/.` and `/..` must fail preflight.
+        // Directory-form JWT paths including terminal `/.` and `/..` must fail preflight.
         for bad_jwt in [
             "",
             ".",
@@ -3626,7 +3626,7 @@ mod tests {
             );
         }
 
-        // P2-3: Ephemeral port 0 requests independent kernel-allocated ports and MUST NOT be
+        // Ephemeral port 0 requests independent kernel-allocated ports and MUST NOT be
         // statically rejected as either a same-family or dual-stack conflict.
         validate_rpc_addrs(addr("127.0.0.1:0"), Some(addr("127.0.0.1:0")), None)
             .expect("127.0.0.1:0 + 127.0.0.1:0 must be allowed");
@@ -3688,7 +3688,7 @@ mod tests {
         )
         .expect("distinct P2P TCP port 30303 must be allowed");
 
-        // P1-2: Unresolved parent traversal `..` through a missing intermediate directory MUST
+        // Unresolved parent traversal `..` through a missing intermediate directory MUST
         // be rejected so `<datadir>/missing/../node.key` cannot bypass collision checks.
         let missing_dotdot_jwt = dir.path().join("missing/../node.key");
         let err =
