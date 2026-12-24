@@ -34,7 +34,7 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-3dc7407a.js";
+            window.path_to_searchindex_js = "../../searchindex-b2ef1566.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../../toc-df19f004.js"></script>
@@ -199,6 +199,10 @@
 <li>Add <code>--features sp1,risc0</code> to enable SP1 and/or RISC0 provers</li>
 <li>Add <code>--features gpu</code> for CUDA GPU support</li>
 </ul>
+<p>On <code>x86_64</code>, set <code>RUSTFLAGS</code> when you enable <code>sp1</code>. <code>cargo install --git</code> does not read this repository’s <code>.cargo/config.toml</code>, which turns off the <code>curve25519-dalek</code> backend affected by <a href="https://rustsec.org/advisories/RUSTSEC-2026-0620.html">RUSTSEC-2026-0620</a>:</p>
+<pre><code class="language-sh">RUSTFLAGS='--cfg=curve25519_dalek_backend="serial"' \
+  cargo install --locked ethrex --git https://github.com/lambdaclass/ethrex.git --features sp1
+</code></pre>
 <p><strong>Install a specific version:</strong></p>
 <pre><code class="language-sh">cargo install --locked ethrex --git https://github.com/lambdaclass/ethrex.git --tag &lt;version-tag&gt;
 </code></pre>
@@ -220,6 +224,7 @@ cd ethrex
 <li>Add <code>--features sp1,risc0</code> to enable SP1 and/or RISC0 provers</li>
 <li>Add <code>--features gpu</code> for CUDA GPU support</li>
 </ul>
+<p>If you set your own <code>RUSTFLAGS</code>, it replaces the flags in <code>.cargo/config.toml</code>. On <code>x86_64</code> with <code>sp1</code>, include <code>--cfg=curve25519_dalek_backend="serial"</code> in it.</p>
 <p>The built binary will be in <code>target/release/ethrex</code>.</p>
 <p><strong>Verify the build:</strong></p>
 <pre><code class="language-sh">./target/release/ethrex --version
