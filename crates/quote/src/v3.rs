@@ -19,7 +19,7 @@ use crate::{
     route::Trade,
 };
 use ruint::aliases::U256;
-use std::sync::Arc;
+use std::{cell::Cell, sync::Arc};
 
 const FEE_UNIT: u32 = 1_000_000;
 const WORD: i32 = 256;
@@ -101,6 +101,23 @@ struct Landing {
     done: usize,
     left: u128,
     out: u128,
+}
+
+/// Part of a pool with the same liquidity all along, for the route search. Prices are square
+/// roots.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Stretch {
+    low: f64,
+    high: f64,
+    /// Where the swap enters it.
+    from: f64,
+    from_inverse: f64,
+    /// What the swap takes and gives up to there.
+    input: f64,
+    output: f64,
+    liquidity: f64,
+    /// All the pool can take.
+    most: f64,
 }
 
 impl V3Pool {
@@ -312,26 +329,51 @@ impl V3Pool {
     }
 
     /// Approximate trade that brings that rate down to `rate`, which must not be above it, or
-    /// to the end of the loaded ticks.
-    pub(crate) fn trade_to(&self, rate: f64, zero_for_one: bool) -> Trade {
-        let (t, index, step) = self.side(zero_for_one);
+    /// to the end of the loaded ticks. `near` is what the last call left there, or the default:
+    /// calls that end between the same two stops skip looking for them.
+    pub(crate) fn trade_to(&self, rate: f64, zero_for_one: bool, near: &Cell<Stretch>) -> Trade {
         let keep = self.keep(zero_for_one);
         let target = if zero_for_one {
             (rate / keep).sqrt()
         } else {
             (keep / rate).sqrt()
         };
+        let mut s = near.get();
+        if !(s.low < target && target <= s.high) {
+            s = self.stretch(target, zero_for_one);
+            near.set(s);
+        }
+        let (zero, one) = (
+            s.liquidity * (1.0 / target - s.from_inverse).abs(),
+            s.liquidity * (target - s.from).abs(),
+        );
+        let (input, output, steep) = if zero_for_one {
+            (zero, one, 1.0 / target)
+        } else {
+            (one, zero, target)
+        };
+        Trade {
+            input: (s.input + input / keep).min(s.most),
+            output: s.output + output,
+            slope: s.liquidity * steep / (2.0 * keep),
+        }
+    }
+
+    /// The stretch in which a swap down to the square-root price `target` ends.
+    fn stretch(&self, target: f64, zero_for_one: bool) -> Stretch {
+        let (t, index, step) = self.side(zero_for_one);
         // Stops passed on the way.
         let passed = if zero_for_one {
             t.root.partition_point(|r| *r >= target)
         } else {
-            t.root.partition_point(|r| *r <= target)
-        };
-        let (from, mut input, mut output) = if passed <= index {
+            t.root.partition_point(|r| *r < target)
+        }
+        .max(index);
+        let (from, input, output) = if passed == index {
             (root(self.sqrt_price), 0.0, 0.0)
         } else {
             let Some((cost, out)) = step else {
-                return Trade::default();
+                return Stretch::default();
             };
             (
                 t.root[passed - 1],
@@ -339,26 +381,22 @@ impl V3Pool {
                 out as f64 + (t.out[passed] - t.out[index + 1]) as f64,
             )
         };
-        let mut slope = 0.0;
-        if let Some(liquidity) = t.liquidity.get(passed.max(index)) {
-            let l = *liquidity as f64;
-            let (zero, one) = (
-                l * (1.0 / target - 1.0 / from).abs(),
-                l * (target - from).abs(),
-            );
-            let (i, o) = if zero_for_one {
-                (zero, one)
-            } else {
-                (one, zero)
-            };
-            input += i / keep;
-            output += o;
-            slope = l * if zero_for_one { 1.0 / target } else { target } / (2.0 * keep);
-        }
-        Trade {
-            input: input.min(self.max_in(zero_for_one) as f64),
+        let before = passed.checked_sub(1).map(|i| t.root[i]);
+        let next = t.root.get(passed).copied();
+        let (low, high) = if zero_for_one {
+            (next.unwrap_or(0.0), before.unwrap_or(f64::INFINITY))
+        } else {
+            (before.unwrap_or(0.0), next.unwrap_or(f64::INFINITY))
+        };
+        Stretch {
+            low,
+            high,
+            from,
+            from_inverse: 1.0 / from,
+            input,
             output,
-            slope,
+            liquidity: t.liquidity.get(passed).map_or(0.0, |l| *l as f64),
+            most: self.max_in(zero_for_one) as f64,
         }
     }
 

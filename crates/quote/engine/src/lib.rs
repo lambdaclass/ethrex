@@ -23,7 +23,7 @@ use ethrex_common::{
     Address, Bloom, BloomInput, H256,
     types::{BlockHeader, Log},
 };
-use ethrex_quote::{AnyPool, Edge, Route, StablePool, V2Pool, V3Pool, route};
+use ethrex_quote::{AnyPool, Edge, Route, StablePool, V2Pool, V3Pool, resting_prices, route};
 use ethrex_storage::{StateView, Store, error::StoreError};
 use std::{
     collections::{BTreeMap, HashSet},
@@ -196,9 +196,40 @@ pub struct Snapshot {
     pub number: u64,
     pub hash: H256,
     pub pools: Vec<Pool>,
+    /// The tokens of the pools, ETH as WETH.
+    tokens: Vec<Address>,
+    /// The two tokens of each pool, by position in `tokens`.
+    ends: Vec<[usize; 2]>,
+    /// Where every route search starts, so that no quote has to work it out.
+    resting: Vec<f64>,
 }
 
 impl Snapshot {
+    fn new(number: u64, hash: H256, pools: Vec<Pool>) -> Self {
+        let mut tokens = Vec::new();
+        let mut position = |token| {
+            let token = as_erc20(token);
+            let known = tokens.iter().position(|t| *t == token);
+            known.unwrap_or_else(|| {
+                tokens.push(token);
+                tokens.len() - 1
+            })
+        };
+        let ends: Vec<_> = pools
+            .iter()
+            .map(|pool| [pool.token0, pool.token1].map(&mut position))
+            .collect();
+        let resting = edges(&pools, &ends).map_or_else(Vec::new, |edges| resting_prices(&edges));
+        Self {
+            number,
+            hash,
+            pools,
+            tokens,
+            ends,
+            resting,
+        }
+    }
+
     /// The pool giving the most for `amount_in`, and what it gives.
     pub fn best(
         &self,
@@ -229,44 +260,48 @@ impl Snapshot {
         amount_in: u128,
         leg_cost: u128,
     ) -> Option<Route> {
-        let (token_in, token_out) = (as_erc20(token_in), as_erc20(token_out));
-        let mut tokens = vec![token_in, token_out];
-        let mut number = |token: Address| {
+        let number = |token| {
             let token = as_erc20(token);
-            let known = tokens.iter().position(|t| *t == token);
-            known.unwrap_or_else(|| {
-                tokens.push(token);
-                tokens.len() - 1
-            })
+            self.tokens.iter().position(|t| *t == token)
         };
-        let edges: Vec<Edge> = self
-            .pools
-            .iter()
-            .map(|pool| {
-                let any = match &pool.state {
-                    State::V2(pool) => AnyPool::V2(pool),
-                    State::V3(pool) => AnyPool::V3(pool),
-                    State::Stable(stable) => {
-                        let (token0, token1) = pool.turned(true)?;
-                        AnyPool::Stable {
-                            pool: stable,
-                            token0,
-                            token1,
-                        }
-                    }
-                };
-                Some(Edge {
-                    pool: any,
-                    token0: number(pool.token0),
-                    token1: number(pool.token1),
-                })
-            })
-            .collect::<Option<_>>()?;
+        let (token_in, token_out) = (number(token_in)?, number(token_out)?);
         if token_in == token_out {
             return None;
         }
-        route(&edges, 0, 1, amount_in, leg_cost)
+        let edges = edges(&self.pools, &self.ends)?;
+        route(
+            &edges,
+            token_in,
+            token_out,
+            amount_in,
+            leg_cost,
+            &self.resting,
+        )
     }
+}
+
+/// The pools as the route search takes them. `ends` numbers the tokens of each.
+fn edges<'a>(pools: &'a [Pool], ends: &[[usize; 2]]) -> Option<Vec<Edge<'a>>> {
+    let edge = |(pool, [token0, token1]): (&'a Pool, &[usize; 2])| {
+        let any = match &pool.state {
+            State::V2(pool) => AnyPool::V2(pool),
+            State::V3(pool) => AnyPool::V3(pool),
+            State::Stable(stable) => {
+                let (token0, token1) = pool.turned(true)?;
+                AnyPool::Stable {
+                    pool: stable,
+                    token0,
+                    token1,
+                }
+            }
+        };
+        Some(Edge {
+            pool: any,
+            token0: *token0,
+            token1: *token1,
+        })
+    };
+    pools.iter().zip(ends).map(edge).collect()
 }
 
 /// What one update did.
@@ -401,11 +436,7 @@ impl QuoteEngine {
                 pools.extend(source.pools(&self.pairs, &stable));
             }
         }
-        let snapshot = Arc::new(Snapshot {
-            number: head.number,
-            hash,
-            pools,
-        });
+        let snapshot = Arc::new(Snapshot::new(head.number, hash, pools));
         self.current.store(Some(Arc::clone(&snapshot)));
         // Only now, so that looking for new pools never holds back the known ones.
         done.found = self.discover(&snapshot, &blocks, &mut known)?;
@@ -532,8 +563,9 @@ impl QuoteEngine {
         }
         let count = found.len();
         if count > 0 {
-            let mut snapshot = snapshot.clone();
-            snapshot.pools.extend(found);
+            let mut pools = snapshot.pools.clone();
+            pools.extend(found);
+            let snapshot = Snapshot::new(snapshot.number, snapshot.hash, pools);
             self.current.store(Some(Arc::new(snapshot)));
         }
         Ok(count)
@@ -649,9 +681,5 @@ fn load_all(
             pools.extend(source.pools(pairs, &Arc::new(pool)));
         }
     }
-    Ok(Snapshot {
-        number: head.number,
-        hash: head.hash(),
-        pools,
-    })
+    Ok(Snapshot::new(head.number, head.hash(), pools))
 }

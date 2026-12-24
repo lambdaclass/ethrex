@@ -8,7 +8,7 @@ pub mod stable;
 pub mod v2;
 pub mod v3;
 
-pub use route::{AnyPool, Edge, Leg, Route, route};
+pub use route::{AnyPool, Edge, Leg, Route, resting_prices, route};
 pub use stable::StablePool;
 pub use v2::V2Pool;
 pub use v3::V3Pool;

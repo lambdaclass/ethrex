@@ -5,7 +5,7 @@
 //! `cargo run --release -p ethrex-fork --example route_bench`
 
 use ethrex_quote::{
-    AnyPool, Edge, StablePool, V2Pool, V3Pool, route,
+    AnyPool, Edge, StablePool, V2Pool, V3Pool, resting_prices, route,
     stable::StableState,
     v3::{V3State, v4_fees},
 };
@@ -164,6 +164,7 @@ fn main() {
         "WBTC" => 8,
         _ => 18,
     };
+    let start = resting_prices(&edges);
     let find = |name: &str| names.iter().position(|n| *n == name).expect("token");
     let eth_price = {
         let one = best_path(&edges, find("WETH"), find("USDC"), 10u128.pow(18), 1, 0);
@@ -181,6 +182,7 @@ fn main() {
         "trade", "amount", "vs pool", "vs path", "legs", "us", "vs path", "legs", "us"
     );
     let mut legs = Vec::new();
+    let (mut logs, mut lost, mut count) = ([0.0; 2], 0.0, 0);
     for (from, to, dollars) in [
         ("WETH", "USDC", 3e3),
         ("WETH", "USDC", 3e5),
@@ -217,10 +219,10 @@ fn main() {
         // 120k gas a swap at 1 gwei.
         let leg_cost = units(b, 120_000.0 * 1e-9 * eth_price);
         let timed = |leg_cost: u128| {
-            let r = route(&edges, a, b, amount, leg_cost).expect("route");
+            let r = route(&edges, a, b, amount, leg_cost, &start).expect("route");
             let t = Instant::now();
             for _ in 0..300 {
-                black_box(route(black_box(&edges), a, b, amount, leg_cost));
+                black_box(route(black_box(&edges), a, b, amount, leg_cost, &start));
             }
             (r, t.elapsed().as_secs_f64() * 1e6 / 300.0)
         };
@@ -237,7 +239,7 @@ fn main() {
             "{from} {to} {dollars} after gas"
         );
         // After gas, the same trade without Curve.
-        let without = route(&uniswap, a, b, amount, leg_cost).map_or(0.0, |r| {
+        let without = route(&uniswap, a, b, amount, leg_cost, &[]).map_or(0.0, |r| {
             r.amount_out as f64 - leg_cost as f64 * r.legs.len() as f64
         });
         println!(
@@ -253,6 +255,11 @@ fn main() {
             paid_time,
             (net / without - 1.0) * 1e4,
         );
+        logs[0] += time.ln();
+        logs[1] += paid_time.ln();
+        // Nothing can beat the free route without its gas for one leg.
+        lost += (free.amount_out as f64 / net - 1.0) * 1e4;
+        count += 1;
         for leg in free.legs.iter().chain(&paid.legs) {
             legs.push(json!({
                 "pool": listed[from_pool[leg.pool]],
@@ -263,6 +270,13 @@ fn main() {
             }));
         }
     }
+    let n = f64::from(count);
+    println!(
+        "typical time {:.1} us, after gas {:.1} us; {:.5} bps below the route without gas",
+        (logs[0] / n).exp(),
+        (logs[1] / n).exp(),
+        lost / n
+    );
     if let Some(path) = std::env::args().nth(1) {
         // And every pool on its own, both ways, from tiny to nearly all it can take.
         for (pool, p) in pools.iter().zip(&listed) {

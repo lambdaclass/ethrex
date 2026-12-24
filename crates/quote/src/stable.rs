@@ -11,6 +11,8 @@ use std::cmp::Ordering;
 const FEE_UNIT: u64 = 10_000_000_000;
 const RATE_UNIT: u64 = 1_000_000_000_000_000_000;
 const MAX_STEPS: usize = 255;
+/// A Newton step this small, relative to the balance, is the last one worth taking.
+const SMALL_STEP: f64 = 1e-9;
 
 /// What the contract stores.
 #[derive(Clone, Debug)]
@@ -37,10 +39,11 @@ pub struct StablePool {
     /// Balances in the common unit.
     scaled: Vec<U256>,
     d: U256,
-    // The same in floating point, for the search. Balances are shares of `D` there.
-    shares: Vec<f64>,
+    // The rest is in floating point, for the search. Balances are shares of `D` there.
     /// Amount of each token worth `D`.
     whole: Vec<f64>,
+    /// How each token turns into each other one, by `from * n + to`.
+    curves: Vec<Curve>,
 }
 
 impl StablePool {
@@ -65,8 +68,10 @@ impl StablePool {
         }
         let d = invariant(&state, &scaled)?;
         let size = f64::from(d);
+        let shares: Vec<f64> = scaled.iter().map(|x| f64::from(*x) / size).collect();
+        let sides = (0..n * n).map(|i| Curve::new(&state, &shares, i / n, i % n));
         Some(Self {
-            shares: scaled.iter().map(|x| f64::from(*x) / size).collect(),
+            curves: sides.collect(),
             whole: state
                 .rates
                 .iter()
@@ -171,15 +176,21 @@ impl StablePool {
 
     /// Approximate output per unit of input for the first unit, after the fee.
     pub(crate) fn rate(&self, from: usize, to: usize) -> f64 {
-        self.curve(from, to).at(0.0).rate * self.whole[to] / self.whole[from]
+        self.curve(from, to).start.rate * self.whole[to] / self.whole[from]
     }
 
     /// Approximate trade that brings that rate down to `rate`, which must not be above it.
-    pub(crate) fn trade_to(&self, rate: f64, from: usize, to: usize) -> Trade {
+    /// `near` is an input to start looking from. A close one saves most of the work.
+    pub(crate) fn trade_to(&self, rate: f64, from: usize, to: usize, near: f64) -> Trade {
         let curve = self.curve(from, to);
         let target = rate * self.whole[from] / self.whole[to];
         let (mut low, mut high) = (0.0, f64::INFINITY);
-        let (mut input, mut point) = (0.0, curve.at(0.0));
+        let mut input = near / self.whole[from];
+        let mut point = if input > 0.0 {
+            curve.at(input)
+        } else {
+            curve.start
+        };
         // Newton on the log of the rate, kept between inputs known to be too small and too large.
         for _ in 0..MAX_STEPS {
             let over = (point.rate / target).ln();
@@ -194,11 +205,17 @@ impl StablePool {
             }
             // The rate says nothing about how far to go while the pool is nearly flat.
             next = next.min(2.0 * input + 1.0);
-            if (next - input).abs() <= f64::EPSILON * (curve.x + input) {
+            let step = (next - input).abs() / (curve.x + input);
+            if step <= f64::EPSILON {
                 break;
             }
             input = next;
+            let exact = point.exact;
             point = curve.at(input);
+            // Each step squares the error, so the next one would be lost in rounding.
+            if exact && step < SMALL_STEP {
+                break;
+            }
         }
         Trade {
             input: input * self.whole[from],
@@ -207,31 +224,14 @@ impl StablePool {
         }
     }
 
-    fn curve(&self, from: usize, to: usize) -> Curve {
-        let n = self.shares.len() as f64;
-        let (a, a_unit) = amplification(&self.state);
-        let a = f64::from(a) / f64::from(a_unit);
-        let (mut sum, mut product) = (0.0, 1.0);
-        for (i, share) in self.shares.iter().enumerate() {
-            if i != from && i != to {
-                sum += share;
-                product *= share;
-            }
-        }
-        let (x, y) = (self.shares[from], self.shares[to]);
-        Curve {
-            x,
-            y,
-            b: x + sum + 1.0 / a - 1.0,
-            c: 1.0 / (a * n.powf(n) * product * x),
-            fee: self.state.fee as f64 / FEE_UNIT as f64,
-            offpeg: (self.state.offpeg as f64 / FEE_UNIT as f64).max(1.0),
-        }
+    fn curve(&self, from: usize, to: usize) -> &Curve {
+        &self.curves[from * self.whole.len() + to]
     }
 }
 
 /// How one token of a pool turns into another, in shares of `D`. The balance `y` left after the
 /// other grows from `x` to `u` solves `y^2 + (b + u - x) * y = c * x / u`.
+#[derive(Clone, Debug)]
 struct Curve {
     x: f64,
     y: f64,
@@ -239,18 +239,48 @@ struct Curve {
     c: f64,
     fee: f64,
     offpeg: f64,
+    /// The first unit.
+    start: Point,
 }
 
 /// A swap of some size.
+#[derive(Clone, Copy, Debug, Default)]
 struct Point {
     output: f64,
     /// Output for the next unit of input.
     rate: f64,
     /// How fast the log of that rate falls. Above zero.
     fall: f64,
+    /// Whether `fall` is the derivative, not a stand-in for one that is not above zero.
+    exact: bool,
 }
 
 impl Curve {
+    fn new(state: &StableState, shares: &[f64], from: usize, to: usize) -> Self {
+        let n = shares.len() as f64;
+        let (a, a_unit) = amplification(state);
+        let a = f64::from(a) / f64::from(a_unit);
+        let (mut sum, mut product) = (0.0, 1.0);
+        for (i, share) in shares.iter().enumerate() {
+            if i != from && i != to {
+                sum += share;
+                product *= share;
+            }
+        }
+        let (x, y) = (shares[from], shares[to]);
+        let mut curve = Self {
+            x,
+            y,
+            b: x + sum + 1.0 / a - 1.0,
+            c: 1.0 / (a * n.powf(n) * product * x),
+            fee: state.fee as f64 / FEE_UNIT as f64,
+            offpeg: (state.offpeg as f64 / FEE_UNIT as f64).max(1.0),
+            start: Point::default(),
+        };
+        curve.start = curve.at(0.0);
+        curve
+    }
+
     fn at(&self, input: f64) -> Point {
         let u = self.x + input;
         let b = self.b + input;
@@ -285,6 +315,7 @@ impl Curve {
             output: gross * (1.0 - fee),
             rate,
             fall: fall / rate,
+            exact: exact < 0.0,
         }
     }
 }
@@ -390,7 +421,7 @@ mod tests {
                 }
                 let first = pool.rate(from, to);
                 for share in [1.0 - 1e-6, 0.9999, 0.999, 0.99, 0.9, 0.5, 0.01] {
-                    let trade = pool.trade_to(first * share, from, to);
+                    let trade = pool.trade_to(first * share, from, to, 0.0);
                     let input = trade.input as u128;
                     if input < 1_000_000 {
                         continue;
@@ -417,7 +448,7 @@ mod tests {
                     );
                     // And `slope` is how the input grows as the rate falls.
                     let h = 1e-6;
-                    let near = pool.trade_to(first * share * (1.0 - h), from, to);
+                    let near = pool.trade_to(first * share * (1.0 - h), from, to, trade.input);
                     let slope = (near.input - trade.input) / h;
                     assert!(
                         (slope / trade.slope - 1.0).abs() < 1e-2,
