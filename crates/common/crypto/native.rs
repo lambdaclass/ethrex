@@ -25,7 +25,7 @@ macro_rules! impl_native_crypto {
     ($ty:ty) => {
         impl Crypto for $ty {
             fn supports_keccak256_batch(&self) -> bool {
-                cfg!(all(target_arch = "x86_64", feature = "std"))
+                crate::keccak::HAS_BATCH
             }
 
             fn is_native_crypto(&self) -> bool {
