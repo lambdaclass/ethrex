@@ -803,6 +803,12 @@ impl<'a> Search<'a> {
                 p.trade.input >= side.pool.min_in(side.tokens[0] == p.from)
             })
             .collect();
+        // Pools with next to nothing in them get next to nothing, and some refuse to pay zero.
+        // One refusal would void the plan, so do without them unless nobody else trades.
+        let pays = |p: &Plan| p.trade.output >= 2.0;
+        if todo.iter().any(pays) {
+            todo.retain(pays);
+        }
         let mut held = vec![0u128; n];
         let mut owed = vec![0u128; n];
         held[self.token_in] = self.amount_in;
