@@ -5,7 +5,9 @@
 //! `cargo run --release -p ethrex-fork --example route_bench`
 
 use ethrex_quote::{
-    AnyPool, Edge, StablePool, V2Pool, V3Pool, resting_prices, route,
+    AnyPool, Edge, FluidPool, StablePool, V2Pool, V3Pool,
+    fluid::{FluidState, Limits, Reserves},
+    resting_prices, route,
     stable::StableState,
     v3::{V3State, v4_fees},
 };
@@ -23,6 +25,7 @@ enum Pool {
     V2(V2Pool),
     V3(V3Pool),
     Stable(StablePool),
+    Fluid(FluidPool),
 }
 
 /// `None` for a pool so uneven that its contract always reverts.
@@ -45,6 +48,34 @@ fn pool(p: &Value) -> Option<Pool> {
             legacy: p["legacy"] == true,
         };
         return StablePool::new(state).map(Pool::Stable);
+    }
+    if p["fluid"] == true {
+        let pair = |v: &Value| [number(&v[0]), number(&v[1])];
+        let reserves = |v: &Value| {
+            v.is_array().then(|| Reserves {
+                real: pair(v),
+                imaginary: [number(&v[2]), number(&v[3])],
+            })
+        };
+        let limits = |v: &Value| Limits {
+            deposit: number(&v[0]),
+            withdraw: number(&v[1]),
+            borrow: number(&v[2]),
+            pay_back: number(&v[3]),
+            least: number(&v[4]),
+        };
+        let scale = |v: &Value| (number(&v[0]), number(&v[1]));
+        let state = FluidState {
+            deposits: reserves(&p["deposits"]),
+            debts: reserves(&p["debts"]),
+            center_price: number(&p["center"]),
+            last_price: number(&p["last"]),
+            fee: number(&p["fee"]),
+            cut: number(&p["cut"]),
+            scale: [scale(&p["scale"][0]), scale(&p["scale"][1])],
+            limits: [limits(&p["limits"][0]), limits(&p["limits"][1])],
+        };
+        return FluidPool::new(state).map(Pool::Fluid);
     }
     let ticks = p["ticks"].as_array().expect("ticks");
     let state = V3State {
@@ -78,6 +109,7 @@ fn edges_of<'a>(pool: &'a Pool, p: &Value) -> Vec<Edge<'a>> {
     match pool {
         Pool::V2(p) => one(AnyPool::V2(p)),
         Pool::V3(p) => one(AnyPool::V3(p)),
+        Pool::Fluid(p) => one(AnyPool::Fluid(p)),
         Pool::Stable(stable) => {
             let coins = p["coins"].as_array().expect("coins").iter().enumerate();
             let ours: Vec<(usize, usize)> = coins
@@ -166,12 +198,13 @@ fn main() {
             .map(|(_, e)| *e)
             .collect()
     };
-    const GROUPS: [&[&str]; 5] = [
+    const GROUPS: [&[&str]; 6] = [
         &["curve"],
         &["sushi"],
         &["cake"],
         &["slip"],
-        &["sushi", "cake", "slip"],
+        &["fluid"],
+        &["sushi", "cake", "slip", "fluid"],
     ];
     let others = GROUPS.map(without);
     let decimals = |t: usize| match names[t] {
@@ -193,7 +226,7 @@ fn main() {
     );
     println!("gain over the best single pool and the best single path of up to 3 pools, in bps");
     println!(
-        "{:<18}{:>12} {:>10} {:>10} {:>5} {:>9}  after gas: {:>10} {:>5} {:>9}  added by Curve, Sushi, Pancake, Aerodrome, last three",
+        "{:<18}{:>12} {:>10} {:>10} {:>5} {:>9}  after gas: {:>10} {:>5} {:>9}  added by Curve, Sushi, Pancake, Aerodrome, Fluid, last four",
         "trade", "amount", "vs pool", "vs path", "legs", "us", "vs path", "legs", "us"
     );
     let mut legs = Vec::new();
@@ -303,8 +336,8 @@ fn main() {
                     Pool::V2(v2) if zero_for_one => (v2.reserve0, AnyPool::V2(v2)),
                     Pool::V2(v2) => (v2.reserve1, AnyPool::V2(v2)),
                     Pool::V3(v3) => (v3.max_in(zero_for_one), AnyPool::V3(v3)),
-                    // `stable_replay` covers these.
-                    Pool::Stable(_) => continue,
+                    // `stable_replay` and the engine's live tests cover these.
+                    Pool::Stable(_) | Pool::Fluid(_) => continue,
                 };
                 for i in 4..=12 {
                     let amount = ((most as f64).powf(f64::from(i) / 12.0) as u128).min(most);

@@ -1,0 +1,49 @@
+# Ethrex Quote
+
+Swap quotes, routes and ready-to-send transactions from inside the node.
+
+- `ethrex-quote`: the maths of each kind of pool, and the search for the best route. It depends on no node code.
+- `ethrex-quote-engine`: follows the pools in the node's state, block by block.
+- The `quote` RPC namespace, in `crates/networking/rpc/quote.rs`.
+
+```
+ethrex --http.api eth,quote --ws.enabled \
+  --quote.pairs 0xa0b8…eb48/0xc02a…6cc2,0xa0b8…eb48/0xdac1…1ec7
+```
+
+Routes go through all the pairs given. Amounts are hex. Address zero is ETH.
+
+## Methods
+
+| Method | Answer |
+|---|---|
+| `quote_exactInput` | the best single pool |
+| `quote_route` | the best split over all pools and through other tokens |
+| `quote_swap` | that route as a transaction, with the output and gas it had when the node ran it |
+| `quote_pools` | the pools followed |
+| `eth_subscribe` `quoteRoute` | the answer of `quote_route` now and whenever it changes |
+
+```json
+{"method": "quote_swap", "params": [{
+  "tokenIn": "0xa0b8…eb48", "tokenOut": "0x0000…0000", "amountIn": "0x3b9aca00",
+  "sender": "0x…", "slippageBps": 50, "gasPrice": "0x3b9aca00", "after": "pending"
+}]}
+```
+
+- `gasPrice` (wei) or `legCost` (in `tokenOut`) leaves out pools that do not earn their gas.
+- `after` quotes for the state after transactions in the mempool: `"pending"` for all that fit in the next block, or a list of hashes.
+- `minChangeBps`, for subscriptions, skips changes smaller than that.
+
+## The router
+
+`quote_swap` calls `engine/contracts/Router.sol`. Its address follows from its code, so it is the same wherever it is deployed. **It is not deployed on mainnet yet and has had no audit.** Until then `routerDeployed` is false, and the node lends the code to its own test run.
+
+## Pools
+
+| Exact, to the last unit | By trying swaps |
+|---|---|
+| Uniswap V2, V3, V4; SushiSwap V2, V3; PancakeSwap V3; Slipstream; Curve StableSwap; Fluid | V4 pools whose hooks change swaps; ERC-4626 vaults |
+
+For the second kind the node runs swaps in the pool and joins the results with lines. It watches the storage those swaps read and tries again when some of it changes. In the tests such quotes are at most 0.01% under what the pool gives. `quote_pools` marks them as `sampled`.
+
+A vault is found when one token of a pair is the vault's own share, so give the pair of the token and its share.
