@@ -487,11 +487,12 @@ impl Chain {
                 for i in 1..=40 {
                     let amount = ((max as f64).powf(f64::from(i) / 40.0) as u128).clamp(1, max);
                     let ours = pool.quote(amount, zero_for_one);
-                    // The V2 router reverts instead of answering zero only for zero input.
                     let theirs = self.contract_quote(header, pool.kind, amount, zero_for_one);
+                    // Uniswap's helper answers zero where a V2 pair refuses to pay nothing.
+                    let refused = theirs == 0 && matches!(pool.kind, Kind::V2 { .. });
                     assert_eq!(
                         ours,
-                        Some(theirs),
+                        (!refused).then_some(theirs),
                         "{:?} {amount} {zero_for_one} block {}",
                         pool.kind,
                         header.number

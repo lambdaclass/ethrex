@@ -3,6 +3,8 @@ use ruint::aliases::U256;
 
 /// What [`V2Pool::keep`] is a part of.
 const WHOLE: u32 = 10_000;
+/// A pair keeps its reserves in 112 bits, and reverts rather than hold more.
+const MAX_RESERVE: u128 = (1 << 112) - 1;
 
 /// Constant-product pool: Uniswap V2 and those like it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -36,8 +38,10 @@ impl V2Pool {
         if amount_in == 0 || rin == 0 || rout == 0 {
             return None;
         }
+        rin.checked_add(amount_in).filter(|r| *r <= MAX_RESERVE)?;
         let out = self.out(amount_in, rin, rout)?;
-        (out <= self.most[usize::from(zero_for_one)]).then_some(out)
+        // It also refuses to pay nothing.
+        (out > 0 && out <= self.most[usize::from(zero_for_one)]).then_some(out)
     }
 
     fn out(&self, amount_in: u128, rin: u128, rout: u128) -> Option<u128> {
@@ -138,6 +142,25 @@ impl V2Pool {
 mod tests {
     use super::*;
     use crate::{AnyPool, Edge, route};
+
+    #[test]
+    fn refuses_what_the_pair_refuses() {
+        let full = V2Pool::new(MAX_RESERVE - 10, 1 << 100);
+        assert!(full.quote(10, true).is_none());
+        assert!(
+            V2Pool::new(MAX_RESERVE - (1 << 20), 1 << 111)
+                .quote(1 << 20, true)
+                .is_some()
+        );
+        assert!(
+            V2Pool::new(MAX_RESERVE - (1 << 20), 1 << 111)
+                .quote((1 << 20) + 1, true)
+                .is_none()
+        );
+        // One unit in is worth less than one out.
+        assert!(V2Pool::new(1_000_000, 1_000).quote(1, true).is_none());
+        assert_eq!(V2Pool::new(1_000, 1_000_000).quote(1, true), Some(996));
+    }
 
     #[test]
     fn routes_keep_to_what_a_pool_can_pay() {

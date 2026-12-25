@@ -62,7 +62,8 @@ const INV_SQRT_POWERS: [u128; 20] = [
 /// The largest float at or below `n`. A cast can round up, past what a pool takes.
 pub(crate) fn float_below(n: u128) -> f64 {
     let near = n as f64;
-    if near as u128 > n {
+    // The cast back stops at the largest integer, which would hide that 2^128 is above it.
+    if near >= u128::MAX as f64 || near as u128 > n {
         near.next_down()
     } else {
         near
@@ -92,6 +93,14 @@ pub fn sqrt_price_at_tick(tick: i32) -> Option<U256> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn floats_below_never_exceed() {
+        assert!(float_below(u128::MAX) < 2f64.powi(128));
+        assert_eq!(float_below(1 << 127), 2f64.powi(127));
+        assert!(float_below((1 << 60) - 1) <= 2f64.powi(60) - 1.0);
+        assert_eq!(float_below(7), 7.0);
+    }
 
     #[test]
     fn sqrt_price_bounds_match_the_protocol() {
