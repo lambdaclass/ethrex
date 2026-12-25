@@ -34,7 +34,7 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-b2ef1566.js";
+            window.path_to_searchindex_js = "../../searchindex-88059ea9.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../../toc-df19f004.js"></script>
@@ -231,6 +231,7 @@
 </ul>
 <p><code>--http.addr 0.0.0.0</code> is required inside the container so the published port <code>8545</code> is reachable from the host. The flag only changes the container-internal bind; whether the RPC port is exposed beyond the host is still controlled by the <code>-p 8545:8545</code> mapping (and any firewall in front of the host). Only enable additional JSON-RPC namespaces with <code>--http.api eth,net,web3,...</code> when you actually need them; <code>admin_*</code>, <code>debug_*</code>, and <code>txpool_*</code> are unauthenticated.</p>
 <p><strong>Tip:</strong> You can add more Ethrex CLI arguments at the end of the command as needed.</p>
+<p>The L1 image uses the EthrexDB v6 storage backend by default for a new volume with snap sync, the default sync mode. With <code>--syncmode full</code>, and in the L2 image, a new volume uses RocksDB. A volume created by v34 or earlier keeps using RocksDB, without a resync. See <a href="../../l1/running/configuration.html#storage-backend">Storage backend</a> for upgrades, migration and rollback.</p>
 <hr>
 <h2 id="managing-the-container"><a class="header" href="#managing-the-container">Managing the Container</a></h2>
 <p><strong>View logs:</strong></p>

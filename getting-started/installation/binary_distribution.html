@@ -34,7 +34,7 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-b2ef1566.js";
+            window.path_to_searchindex_js = "../../searchindex-88059ea9.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../../toc-df19f004.js"></script>
@@ -210,6 +210,8 @@
 <p>To run <code>ethrex</code> from anywhere, move it to a directory in your <code>$PATH</code> (e.g., <code>/usr/local/bin</code>):</p>
 <pre><code class="language-sh">sudo mv ethrex /usr/local/bin/
 </code></pre>
+<h2 id="storage-backend"><a class="header" href="#storage-backend">Storage backend</a></h2>
+<p>The Linux L1 binaries (<code>ethrex-linux-x86_64</code> and <code>ethrex-linux-aarch64</code>) include EthrexDB v6, like the Docker image. New snap-sync datadirs use it by default. Datadirs created by v34 or earlier keep using RocksDB, without a resync. See <a href="../../l1/running/configuration.html#storage-backend">Storage backend</a> for upgrades, migration and rollback.</p>
 <h2 id="verify-the-installation"><a class="header" href="#verify-the-installation">Verify the installation</a></h2>
 <p>Check that Ethrex is installed and working:</p>
 <pre><code class="language-sh">ethrex --version

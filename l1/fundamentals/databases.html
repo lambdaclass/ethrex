@@ -34,7 +34,7 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-b2ef1566.js";
+            window.path_to_searchindex_js = "../../searchindex-88059ea9.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../../toc-df19f004.js"></script>
@@ -179,11 +179,25 @@
                         <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.4/dist/katex.min.css">
 <h1 id="databases"><a class="header" href="#databases">Databases</a></h1>
 <p>Ethrex uses a versioning system to ensure we don’t run on invalid data if we restart the node after a breaking change to the DB structure. This system consists of a <code>STORE_SCHEMA_VERSION</code> constant, defined in <code>crates/storage/lib.rs</code> that must be increased after any breaking change and that is checked every time we start the node.</p>
+<p>EthrexDB datadirs have their own version, <code>ETHREXDB_STORE_SCHEMA_VERSION</code>, always higher than <code>STORE_SCHEMA_VERSION</code>:</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Backend</th><th>Schema version</th><th>Opened by</th></tr>
+</thead>
+<tbody>
+<tr><td>RocksDB</td><td>4</td><td>v34.0.0 and later</td></tr>
+<tr><td>EthrexDB v6</td><td>5</td><td>v35.0.0 and later, built with <code>--features ethrexdb</code></td></tr>
+</tbody>
+</table>
+</div>
+<p>An EthrexDB datadir also contains a RocksDB database, with the chain data but without the state. The higher version makes a binary that only knows RocksDB, such as v34.0.0, refuse the datadir instead of opening it without its state. A new EthrexDB datadir gets version 5 before its state file is created. One written by a v35.0.0 release candidate has version 4, and changes to 5 once EthrexDB has opened it.</p>
+<p>The two versions are separate sequences: the same number means a different format in each backend. EthrexDB opens version 5 and the release-candidate version 4, and refuses any other. A RocksDB datadir with version 5 or higher comes from a later release, so v35 neither opens nor resets it.</p>
 <h2 id="schema-version-checks-at-startup"><a class="header" href="#schema-version-checks-at-startup">Schema version checks at startup</a></h2>
-<p>The version is stored in <code>metadata.json</code> inside the datadir and compared with the binary’s <code>STORE_SCHEMA_VERSION</code> before the database is opened:</p>
+<p>The version is stored in <code>metadata.json</code> inside the datadir and compared with the version of the selected backend before the database is opened:</p>
 <ul>
 <li><strong>Same version</strong>: the node starts normally.</li>
-<li><strong>Database older than the binary</strong>: the pending migrations run automatically, one version at a time, and <code>metadata.json</code> is updated after each step. Migrations are forward-only.</li>
+<li><strong>RocksDB database older than the binary</strong>: the pending migrations run automatically, one version at a time, and <code>metadata.json</code> is updated after each step. Migrations are forward-only, and only go from RocksDB to RocksDB: they never convert a RocksDB datadir to EthrexDB, which needs a <a href="../running/configuration.html#upgrading-from-v34">new sync</a>.</li>
 <li><strong>Database newer than the binary</strong>: the node refuses to start with an <code>Incompatible DB Version</code> error and leaves the database untouched. There is no downgrade path, but nothing needs to be erased: start an ethrex build that supports the database’s schema version (the one that wrote it, or newer) and the node resumes where it left off. <code>ethrex removedb</code> is only needed if you intend to abandon the database and resync from scratch.</li>
 <li><strong>No version file next to an existing database</strong>: the database predates versioning and cannot be migrated; a resync (<code>ethrex removedb</code>) is required.</li>
 </ul>
