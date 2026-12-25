@@ -371,6 +371,16 @@ pub enum KzgVerifyRunError {
     Join(#[from] tokio::task::JoinError),
 }
 
+/// The form a blob transaction's sidecar must take on the channel it arrived through.
+#[cfg(feature = "c-kzg")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BlobSidecarForm {
+    /// The blobs with their commitments and proofs, all verified before admission.
+    WithBlobs,
+    /// Commitments and cell proofs without the blobs (eth/72, EIP-8070).
+    Elided,
+}
+
 #[cfg(feature = "c-kzg")]
 impl KzgVerifyLimiter {
     pub(crate) fn new(active_permits: usize, max_pending: usize) -> Self {
@@ -11256,21 +11266,48 @@ impl Blockchain {
 
     /// Add a blob transaction and its blobs bundle to the mempool checking that the transaction is valid.
     ///
-    /// This is the P2P entry point: the transaction's hash is queued for
-    /// broadcast to peers regardless of `BlockchainOptions::private_mempool`.
-    /// For the local-RPC path that honors `private_mempool`, use
-    /// [`Self::add_local_blob_transaction_to_pool`].
+    /// This is the P2P entry point for a full sidecar (eth/68 to eth/71 `PooledTransactions`):
+    /// the bundle must carry its blobs, whose KZG proofs are verified, so an elided bundle is
+    /// rejected. The transaction's hash is queued for broadcast to peers regardless of
+    /// `BlockchainOptions::private_mempool`. For the local-RPC path that honors
+    /// `private_mempool`, use [`Self::add_local_blob_transaction_to_pool`]; for an eth/72
+    /// bundle without blobs, use [`Self::add_elided_blob_transaction_to_pool`].
     #[cfg(feature = "c-kzg")]
     pub async fn add_blob_transaction_to_pool(
         &self,
         transaction: EIP4844Transaction,
         blobs_bundle: BlobsBundle,
     ) -> Result<H256, MempoolError> {
-        self.add_blob_transaction_to_pool_inner(transaction, blobs_bundle, true)
-            .await
+        self.add_blob_transaction_to_pool_inner(
+            transaction,
+            blobs_bundle,
+            BlobSidecarForm::WithBlobs,
+            true,
+        )
+        .await
     }
 
-    /// Local-RPC counterpart of [`Self::add_blob_transaction_to_pool`].
+    /// The eth/72 (EIP-8070) P2P entry point: the bundle must omit its blobs and carry only
+    /// commitments and cell proofs, which are structurally checked, KZG verification waiting
+    /// until the cells are fetched. A bundle that carries blobs is rejected. Like
+    /// [`Self::add_blob_transaction_to_pool`], the hash is queued for broadcast.
+    #[cfg(feature = "c-kzg")]
+    pub async fn add_elided_blob_transaction_to_pool(
+        &self,
+        transaction: EIP4844Transaction,
+        blobs_bundle: BlobsBundle,
+    ) -> Result<H256, MempoolError> {
+        self.add_blob_transaction_to_pool_inner(
+            transaction,
+            blobs_bundle,
+            BlobSidecarForm::Elided,
+            true,
+        )
+        .await
+    }
+
+    /// Local-RPC counterpart of [`Self::add_blob_transaction_to_pool`]: the bundle must carry
+    /// its blobs, whose KZG proofs are verified.
     /// When `BlockchainOptions::private_mempool` is `true`, the transaction
     /// is added to the mempool but is NOT queued for P2P broadcast — it
     /// stays available only for blocks built locally.
@@ -11281,8 +11318,13 @@ impl Blockchain {
         blobs_bundle: BlobsBundle,
     ) -> Result<H256, MempoolError> {
         let broadcast = !self.options.private_mempool;
-        self.add_blob_transaction_to_pool_inner(transaction, blobs_bundle, broadcast)
-            .await
+        self.add_blob_transaction_to_pool_inner(
+            transaction,
+            blobs_bundle,
+            BlobSidecarForm::WithBlobs,
+            broadcast,
+        )
+        .await
     }
 
     #[cfg(feature = "c-kzg")]
@@ -11290,18 +11332,26 @@ impl Blockchain {
         &self,
         transaction: EIP4844Transaction,
         blobs_bundle: BlobsBundle,
+        form: BlobSidecarForm,
         broadcast: bool,
     ) -> Result<H256, MempoolError> {
+        // Whether the sidecar carries its blobs, against what the channel requires, comes first.
+        // A sidecar in the wrong form is a blob sidecar error whatever its size, which a P2P
+        // caller answers by asking another announcer and disconnecting the peer, and whether or
+        // not the pool already holds the transaction.
+        match form {
+            BlobSidecarForm::WithBlobs if blobs_bundle.blobs.is_empty() => {
+                return Err(ethrex_common::types::BlobsBundleError::BlobBundleEmptyError.into());
+            }
+            BlobSidecarForm::Elided if !blobs_bundle.blobs.is_empty() => {
+                return Err(ethrex_common::types::BlobsBundleError::UnexpectedBlobs.into());
+            }
+            BlobSidecarForm::WithBlobs | BlobSidecarForm::Elided => {}
+        }
+
         let fork = self.current_fork()?;
 
         let transaction = Transaction::EIP4844Transaction(transaction);
-        let hash = transaction.hash(&NativeCrypto);
-        if self.mempool.contains_tx(hash)? {
-            if !broadcast {
-                warn!(%hash, "tx already public; --mempool.private cannot retroactively un-broadcast");
-            }
-            return Ok(hash);
-        }
 
         // Wire-wrapper size cap for blob txs. Matches geth `txMaxSize = 1 MiB`
         // (blobpool) and nethermind `MaxBlobTxSize`, which both bound the
@@ -11317,33 +11367,47 @@ impl Blockchain {
             });
         }
 
-        // Validate blobs bundle after checking if it's already added.
-        // Run cheap structural checks inline, then offload synchronous C-KZG proof verification
-        // (which can take 30–130 ms on Fulu/Osaka 128-cell proofs) to `spawn_blocking` under a
-        // bounded concurrency semaphore so Tokio workers never stall Auth-RPC or P2P tasks and a
-        // burst of blob txs cannot saturate all CPU cores.
-        let blobs_bundle = if let Transaction::EIP4844Transaction(transaction) = &transaction {
-            // eth/72 elided bundles carry commitments + cell proofs but no blobs;
-            // full KZG verification is deferred until cells are fetched via GetCells.
-            if blobs_bundle.blobs.is_empty() && !blobs_bundle.commitments.is_empty() {
-                blobs_bundle.validate_elided(transaction, fork)?;
-                blobs_bundle
-            } else {
-                blobs_bundle.validate_cheap(transaction, fork)?;
-                kzg_verify_limiter()
-                    .run_blocking(move || {
-                        blobs_bundle.verify_kzg_proofs()?;
-                        Ok::<_, ethrex_common::types::BlobsBundleError>(blobs_bundle)
-                    })
-                    .await
-                    .map_err(|err| match err {
-                        KzgVerifyRunError::Acquire(KzgVerifyAcquireError::Overloaded)
-                        | KzgVerifyRunError::SpawnFailed => MempoolError::KzgVerificationOverloaded,
-                        other => MempoolError::StoreError(StoreError::Custom(other.to_string())),
-                    })??
+        // A malformed sidecar is an error even when the pool already holds the transaction, so
+        // its structure is checked before the duplicate check below. These checks hash at most
+        // one commitment per blob a transaction may carry.
+        //
+        // The ingress channel, not the bundle's shape, decides the form: only eth/72 elides
+        // blobs (commitments + cell proofs, KZG verification deferred until the cells are
+        // fetched via GetCells). Every other channel must deliver the blobs, so an elided
+        // bundle there was refused above and never skips KZG.
+        if let Transaction::EIP4844Transaction(transaction) = &transaction {
+            match form {
+                BlobSidecarForm::WithBlobs => blobs_bundle.validate_cheap(transaction, fork)?,
+                BlobSidecarForm::Elided => blobs_bundle.validate_elided(transaction, fork)?,
             }
-        } else {
-            blobs_bundle
+        }
+
+        let hash = transaction.hash(&NativeCrypto);
+        if self.mempool.contains_tx(hash)? {
+            if !broadcast {
+                warn!(%hash, "tx already public; --mempool.private cannot retroactively un-broadcast");
+            }
+            return Ok(hash);
+        }
+
+        // Verify the KZG proofs after checking if the transaction is already added.
+        // Offload synchronous C-KZG proof verification (which can take 30–130 ms on Fulu/Osaka
+        // 128-cell proofs) to `spawn_blocking` under a bounded concurrency semaphore so Tokio
+        // workers never stall Auth-RPC or P2P tasks and a burst of blob txs cannot saturate all
+        // CPU cores.
+        let blobs_bundle = match form {
+            BlobSidecarForm::Elided => blobs_bundle,
+            BlobSidecarForm::WithBlobs => kzg_verify_limiter()
+                .run_blocking(move || {
+                    blobs_bundle.verify_kzg_proofs()?;
+                    Ok::<_, ethrex_common::types::BlobsBundleError>(blobs_bundle)
+                })
+                .await
+                .map_err(|err| match err {
+                    KzgVerifyRunError::Acquire(KzgVerifyAcquireError::Overloaded)
+                    | KzgVerifyRunError::SpawnFailed => MempoolError::KzgVerificationOverloaded,
+                    other => MempoolError::StoreError(StoreError::Custom(other.to_string())),
+                })??,
         };
 
         let sender = transaction.sender(&NativeCrypto)?;
