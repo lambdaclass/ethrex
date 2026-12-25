@@ -221,6 +221,7 @@ impl StablePool {
             input: input * self.whole[from],
             output: point.output * self.whole[to],
             slope: self.whole[from] / point.fall,
+            gas: 0,
         }
     }
 

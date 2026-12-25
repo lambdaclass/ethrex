@@ -23,6 +23,8 @@ use std::{cell::Cell, sync::Arc};
 
 const FEE_UNIT: u32 = 1_000_000;
 const WORD: i32 = 256;
+/// Gas to pass a tick that changes the liquidity, measured.
+const TICK_GAS: u32 = 24_000;
 
 /// Every stop in one direction, in travel order. `liquidity[i]` applies on the way to `end[i]`.
 /// `cost[i + 1] - cost[i]` and `out[i + 1] - out[i]` cover the step from `end[i - 1]` to `end[i]`.
@@ -34,6 +36,8 @@ struct Table {
     liquidity: Vec<u128>,
     cost: Vec<u128>,
     out: Vec<u128>,
+    /// How many of the stops before each one change the liquidity.
+    ticks: Vec<u32>,
 }
 
 #[derive(Debug)]
@@ -118,6 +122,7 @@ pub(crate) struct Stretch {
     liquidity: f64,
     /// All the pool can take.
     most: f64,
+    gas: u32,
 }
 
 impl V3Pool {
@@ -297,6 +302,13 @@ impl V3Pool {
         Some((l.out.checked_add(out)?, price))
     }
 
+    /// Gas that a swap of this size takes beyond the smallest one.
+    pub fn gas(&self, amount_in: u128, zero_for_one: bool) -> u32 {
+        let (t, index, _) = self.side(zero_for_one);
+        self.land(amount_in, zero_for_one)
+            .map_or(0, |l| t.gas(index, l.done))
+    }
+
     /// Output for an exact input. `None` past the loaded ticks.
     pub fn quote(&self, amount_in: u128, zero_for_one: bool) -> Option<u128> {
         Some(
@@ -375,6 +387,7 @@ impl V3Pool {
             input: (s.input + input / keep).min(s.most),
             output: s.output + output,
             slope: s.liquidity * steep / (2.0 * keep),
+            gas: s.gas,
         }
     }
 
@@ -416,6 +429,7 @@ impl V3Pool {
             output,
             liquidity: t.liquidity.get(passed).map_or(0.0, |l| *l as f64),
             most: float_below(self.max_in(zero_for_one)),
+            gas: t.gas(index, passed),
         }
     }
 
@@ -483,6 +497,7 @@ impl Table {
         };
         let mut index = None;
         let mut price = None;
+        let mut ticks = 0;
         for (tick, net) in stops {
             let ahead = if down { tick <= s.tick } else { tick > s.tick };
             if ahead && index.is_none() {
@@ -517,6 +532,8 @@ impl Table {
             t.end.push(end);
             t.root.push(root(end));
             t.liquidity.push(liquidity);
+            t.ticks.push(ticks);
+            ticks += u32::from(net != 0);
             t.cost.push(sums.0);
             t.out.push(sums.1);
             price = Some(end);
@@ -525,6 +542,15 @@ impl Table {
         }
         let index = index.unwrap_or(t.end.len());
         Some((t, index))
+    }
+
+    /// What passing the stops from one up to another costs.
+    fn gas(&self, from: usize, to: usize) -> u32 {
+        let ticks = |at: usize| self.ticks.get(at).or(self.ticks.last());
+        let passed = ticks(to).zip(ticks(from));
+        passed.map_or(0, |(to, from)| {
+            to.saturating_sub(*from).saturating_mul(TICK_GAS)
+        })
     }
 
     fn with_fee(&self, fee: u32, down: bool) -> Option<Self> {
@@ -539,6 +565,7 @@ impl Table {
             liquidity: self.liquidity.clone(),
             cost,
             out: self.out.clone(),
+            ticks: self.ticks.clone(),
         })
     }
 }

@@ -5,7 +5,7 @@ use crate::{RpcApiContext, RpcErr, RpcHandler};
 use ethrex_common::{Address, H256, U256, types::MempoolTransaction};
 use ethrex_crypto::NativeCrypto;
 use ethrex_quote_engine::{
-    Ahead, Exchange, Kind, Order, Pool, QuoteEngine, Route, Snapshot, State, SwapError,
+    Ahead, Exchange, Kind, Order, Pool, QuoteEngine, Route, SWAP_GAS, Snapshot, State, SwapError,
 };
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json, value::RawValue};
@@ -13,8 +13,8 @@ use spawned_concurrency::error::ActorError;
 use std::sync::Arc;
 use tokio::sync::mpsc::Sender;
 
-/// What a swap in one more pool usually costs.
-const LEG_GAS: u128 = 120_000;
+/// The gas that `legCost` is the cost of.
+const LEG_GAS: f64 = 120_000.0;
 
 fn snapshot(context: &RpcApiContext) -> Result<Arc<Snapshot>, RpcErr> {
     engine(context)?.snapshot().ok_or_else(|| {
@@ -124,29 +124,30 @@ pub struct RouteRequest {
     token_in: Address,
     token_out: Address,
     amount_in: U256,
-    /// What one swap costs in `tokenOut`, so that pools that do not earn their gas are left out.
-    /// `amountOut` is before this cost.
+    /// What 120,000 gas, about a swap, costs in `tokenOut`, so that pools that do not earn their
+    /// gas are left out. Each pool counts with the gas it takes. `amountOut` is before this cost.
     leg_cost: Option<U256>,
     /// Or the gas price in wei, from which the node works that out.
     gas_price: Option<U256>,
     after: Option<After>,
 }
 
-/// What each swap costs in `tokenOut`, from whichever of the two was given.
-fn leg_cost(
+/// What a unit of gas costs in `tokenOut`, from whichever of the two was given.
+fn gas_cost(
     snapshot: &Snapshot,
     token_out: Address,
     leg_cost: Option<U256>,
     gas_price: Option<U256>,
-) -> Result<u128, RpcErr> {
+) -> Result<f64, RpcErr> {
     match (leg_cost, gas_price) {
-        (None, None) => Ok(0),
-        (Some(cost), None) => in_128_bits(cost, "legCost"),
+        (None, None) => Ok(0.0),
+        (Some(cost), None) => Ok(in_128_bits(cost, "legCost")? as f64 / LEG_GAS),
         (None, Some(price)) => {
-            let wei = in_128_bits(price, "gasPrice")?.saturating_mul(LEG_GAS);
-            snapshot.worth_of_ether(token_out, wei).ok_or_else(|| {
+            let wei = in_128_bits(price, "gasPrice")? as f64;
+            let worth = snapshot.worth_of_wei(token_out).ok_or_else(|| {
                 RpcErr::ServerError("no pool links tokenOut to ETH; use legCost".to_string())
-            })
+            })?;
+            Ok(wei * worth)
         }
         (Some(_), Some(_)) => Err(RpcErr::BadParams(
             "give legCost or gasPrice, not both".to_owned(),
@@ -263,8 +264,8 @@ impl RouteRequest {
         if amount == 0 {
             return Err(RpcErr::BadParams("amountIn is zero".to_owned()));
         }
-        let leg_cost = leg_cost(snapshot, self.token_out, self.leg_cost, self.gas_price)?;
-        Ok(snapshot.route(self.token_in, self.token_out, amount, leg_cost))
+        let gas_price = gas_cost(snapshot, self.token_out, self.leg_cost, self.gas_price)?;
+        Ok(snapshot.route(self.token_in, self.token_out, amount, gas_price))
     }
 }
 
@@ -273,6 +274,7 @@ fn describe_route(snapshot: &Snapshot, route: &Route) -> Value {
         "blockNumber": format!("{:#x}", snapshot.number),
         "blockHash": snapshot.hash,
         "amountOut": format!("{:#x}", route.amount_out),
+        "gas": format!("{:#x}", route.gas + SWAP_GAS),
         "legs": describe_legs(snapshot, route),
     })
 }
@@ -434,12 +436,12 @@ impl RpcHandler for SwapRequest {
             Some(ahead) => Arc::clone(&ahead.snapshot),
             None => snapshot(&context)?,
         };
-        let leg_cost = leg_cost(&current, self.token_out, self.leg_cost, self.gas_price)?;
+        let gas_price = gas_cost(&current, self.token_out, self.leg_cost, self.gas_price)?;
         let order = Order {
             token_in: self.token_in,
             token_out: self.token_out,
             amount_in,
-            leg_cost,
+            gas_price,
             sender: self.sender,
             recipient: self.recipient,
             slippage: self.slippage_bps,
@@ -522,6 +524,7 @@ mod tests {
                 borrowed: false,
             }],
             amount_out,
+            gas: 0,
         };
         let (a, b) = (route(10_000), route(10_004));
         assert!(differs(None, Some(&a), 50) && differs(Some(&a), None, 50));

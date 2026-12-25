@@ -58,6 +58,7 @@ impl V2Pool {
             input: kept / KEEP,
             output: kept * rout / after,
             slope: after / (2.0 * KEEP),
+            gas: 0,
         }
     }
 

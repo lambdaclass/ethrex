@@ -20,8 +20,8 @@ use ethrex_common::{
 };
 use ethrex_crypto::{Crypto, NativeCrypto};
 use ethrex_quote_engine::{
-    Ahead, AheadError, Exchange, Kind, Lacks, Order, Pool, QuoteEngine, Snapshot, State, Update,
-    router,
+    Ahead, AheadError, Exchange, Kind, Lacks, Order, Pool, QuoteEngine, SWAP_GAS, Snapshot, State,
+    Update, router,
 };
 use ethrex_storage::{EngineType, Store};
 use ethrex_vm::{Evm, ExecutionResult, backends::ExecutionGasCap};
@@ -496,7 +496,7 @@ impl Chain {
         // Every leg of a route is a swap on the pool as it is, so the contracts must agree.
         for (from, to, amount) in [(WETH, USDC, 800 * E18), (USDC, WETH, 10u128.pow(12))] {
             let route = snapshot
-                .route(address(from), address(to), amount, 0)
+                .route(address(from), address(to), amount, 0.0)
                 .unwrap();
             let (_, single) = snapshot.best(address(from), address(to), amount).unwrap();
             assert!(route.amount_out >= single);
@@ -1362,7 +1362,7 @@ fn check_swaps(engine: &QuoteEngine, trades: &[(&str, &str, u128)]) -> BTreeMap<
                 token_in: address(token_in),
                 token_out: address(token_out),
                 amount_in: most / share,
-                leg_cost: 0,
+                gas_price: 0.0,
                 sender: None,
                 recipient: None,
                 slippage: 0,
@@ -1383,6 +1383,12 @@ fn check_swaps(engine: &QuoteEngine, trades: &[(&str, &str, u128)]) -> BTreeMap<
                 })
                 .collect();
             assert_eq!(swap.amount_out, swap.route.amount_out, "{order:?} {used:?}");
+            let guess = swap.route.gas + SWAP_GAS;
+            assert!(
+                swap.gas / 2 < guess && guess < swap.gas * 3 / 2,
+                "{guess} gas expected, {} taken: {used:?}",
+                swap.gas
+            );
             if share == 1 {
                 println!("swap of {} legs, {} gas, {took:?}", legs.len(), swap.gas);
             }
@@ -1433,7 +1439,7 @@ fn ahead_of(
             } else {
                 E18
             },
-            leg_cost: 0,
+            gas_price: 0.0,
             sender: None,
             recipient: None,
             slippage: 0,
@@ -1671,7 +1677,7 @@ async fn fluid_quotes_follow_the_chain() {
         token_in: address(USDC),
         token_out: address(USDT),
         amount_in: 2_000_000_000_000,
-        leg_cost: 0,
+        gas_price: 0.0,
         sender: Some(executor),
         recipient: Some(recipient),
         slippage: 10,
@@ -1949,7 +1955,7 @@ async fn pools_with_rules_of_their_own_are_followed_by_trying_them() {
             token_in: address(token_in),
             token_out: address(token_out),
             amount_in: amount,
-            leg_cost: 0,
+            gas_price: 0.0,
             sender: None,
             recipient: None,
             slippage: 1,

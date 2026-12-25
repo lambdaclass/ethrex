@@ -17,6 +17,8 @@ struct Curve {
     points: Vec<(u128, u128)>,
     /// Marginal rate at the start, and at each point.
     rates: Vec<f64>,
+    /// Inputs in rising order, and the gas each took. May be empty.
+    gas: Vec<(u128, u32)>,
 }
 
 #[derive(Clone, Debug)]
@@ -32,6 +34,22 @@ impl SampledPool {
         let curves = samples.map(Curve::new);
         let some = curves.iter().any(|curve| !curve.points.is_empty());
         some.then_some(Self { curves })
+    }
+
+    /// Adds the gas that some inputs took, selling token0 and then token1.
+    pub fn with_gas(mut self, gas: [Vec<(u128, u32)>; 2]) -> Self {
+        for (curve, mut gas) in self.curves.iter_mut().zip(gas) {
+            gas.sort_unstable();
+            curve.gas = gas;
+        }
+        self
+    }
+
+    /// The gas of the next larger input tried, or of the largest.
+    pub fn gas(&self, amount_in: u128, zero_for_one: bool) -> u32 {
+        let gas = &self.curve(zero_for_one).gas;
+        let i = gas.partition_point(|g| g.0 < amount_in);
+        gas.get(i).or(gas.last()).map_or(0, |g| g.1)
     }
 
     fn curve(&self, zero_for_one: bool) -> &Curve {
@@ -63,7 +81,7 @@ impl SampledPool {
     }
 
     pub(crate) fn trade_to(&self, rate: f64, zero_for_one: bool) -> Trade {
-        let Curve { points, rates } = self.curve(zero_for_one);
+        let Curve { points, rates, .. } = self.curve(zero_for_one);
         // The stretch where the marginal rate passes `rate`.
         let i = rates.partition_point(|r| *r > rate).max(1);
         let point = |i: usize| i.checked_sub(1).map_or((0, 0), |i| points[i]);
@@ -73,12 +91,14 @@ impl SampledPool {
                 input: float_below(last.0),
                 output: last.1 as f64,
                 slope: 0.0,
+                gas: self.gas(last.0, zero_for_one),
             };
         };
         let ((x0, y0), (x1, y1)) = (point(i - 1), point(i));
         let slope = (x1 - x0) as f64 / (rates[i - 1] / end).ln();
         let input = (slope * (rates[i - 1] / rate).ln()).clamp(0.0, (x1 - x0) as f64);
         Trade {
+            gas: self.gas(x1, zero_for_one),
             input: x0 as f64 + input,
             output: y0 as f64 + input * (y1 - y0) as f64 / (x1 - x0) as f64,
             slope,
@@ -118,7 +138,11 @@ impl Curve {
         for i in 1..rates.len() {
             rates[i] = rates[i].min(rates[i - 1] * (1.0 - BEND));
         }
-        Self { points, rates }
+        Self {
+            points,
+            rates,
+            gas: Vec::new(),
+        }
     }
 }
 
@@ -168,6 +192,7 @@ mod tests {
         let guess = sampled(&a);
         let edge = |pool| Edge {
             pool,
+            gas: 0,
             token0: 0,
             token1: 1,
         };
@@ -177,12 +202,12 @@ mod tests {
             0,
             1,
             amount,
-            0,
+            0.0,
             &[],
         )
         .unwrap();
         let ours = [edge(AnyPool::Sampled(&guess)), edge(AnyPool::V2(&b))];
-        let ours = route(&ours, 0, 1, amount, 0, &[]).unwrap();
+        let ours = route(&ours, 0, 1, amount, 0.0, &[]).unwrap();
         let real: u128 = ours
             .legs
             .iter()
@@ -207,12 +232,13 @@ mod tests {
         let max = pool.max_in(true);
         let edges = [Edge {
             pool: AnyPool::Sampled(&pool),
+            gas: 0,
             token0: 0,
             token1: 1,
         }];
-        let found = route(&edges, 0, 1, max / 3, 0, &[]).unwrap();
+        let found = route(&edges, 0, 1, max / 3, 0.0, &[]).unwrap();
         assert!(found.amount_out.abs_diff(max / 3 * 11 / 10) < 10);
-        assert!(route(&edges, 0, 1, max * 2, 0, &[]).is_none());
+        assert!(route(&edges, 0, 1, max * 2, 0.0, &[]).is_none());
         assert!(SampledPool::new([vec![], vec![(5, 0)]]).is_none());
     }
 }

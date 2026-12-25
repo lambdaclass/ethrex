@@ -99,8 +99,24 @@ fn pool(p: &Value) -> Option<Pool> {
 
 /// The pairs of tokens a pool trades.
 fn edges_of<'a>(pool: &'a Pool, p: &Value) -> Vec<Edge<'a>> {
+    // As the node counts them.
+    let v4 = p.get("protocol_fee").is_some();
+    let gas = match (pool, p.get("venue").and_then(Value::as_str)) {
+        (Pool::V2(_), _) => 60_000,
+        (Pool::V3(_), Some("slip")) => 220_000,
+        (Pool::V3(_), _) => {
+            if v4 {
+                85_000
+            } else {
+                75_000
+            }
+        }
+        (Pool::Stable(_), _) => 120_000,
+        (Pool::Fluid(_), _) => 190_000,
+    };
     let one = |any| {
         vec![Edge {
+            gas,
             pool: any,
             token0: number(&p["token0"]),
             token1: number(&p["token1"]),
@@ -119,6 +135,7 @@ fn edges_of<'a>(pool: &'a Pool, p: &Value) -> Vec<Edge<'a>> {
             pairs
                 .flat_map(|(i, a)| ours[i + 1..].iter().map(move |b| (*a, *b)))
                 .map(|(a, b)| Edge {
+                    gas,
                     pool: AnyPool::Stable {
                         pool: stable,
                         token0: a.0,
@@ -132,15 +149,14 @@ fn edges_of<'a>(pool: &'a Pool, p: &Value) -> Vec<Edge<'a>> {
     }
 }
 
-/// The most any single path of up to `hops` pools gives for the whole amount, after `cost` for
-/// every pool on it.
+/// The most any single path of up to `hops` pools gives for the whole amount, after gas.
 fn best_path(
     edges: &[Edge],
     from: usize,
     to: usize,
     amount: u128,
     hops: usize,
-    cost: u128,
+    gas_price: f64,
 ) -> u128 {
     if from == to {
         return amount;
@@ -155,7 +171,8 @@ fn best_path(
             _ => return None,
         };
         let out = e.pool.quote(amount, zero_for_one)?;
-        best_path(edges, next, to, out, hops - 1, cost).checked_sub(cost)
+        let cost = gas_price * e.swap_gas(amount, zero_for_one) as f64;
+        best_path(edges, next, to, out, hops - 1, gas_price).checked_sub(cost as u128)
     };
     edges.iter().filter_map(next).max().unwrap_or(0)
 }
@@ -215,7 +232,7 @@ fn main() {
     let start = resting_prices(&edges);
     let find = |name: &str| names.iter().position(|n| *n == name).expect("token");
     let eth_price = {
-        let one = best_path(&edges, find("WETH"), find("USDC"), 10u128.pow(18), 1, 0);
+        let one = best_path(&edges, find("WETH"), find("USDC"), 10u128.pow(18), 1, 0.0);
         one as f64 / 1e6
     };
     println!(
@@ -256,7 +273,7 @@ fn main() {
         let dollars_of = |t: usize| match names[t] {
             "USDC" | "USDT" | "DAI" | "crvUSD" => 1.0,
             _ => {
-                let one = best_path(&edges, t, find("USDC"), 10u128.pow(decimals(t)), 1, 0);
+                let one = best_path(&edges, t, find("USDC"), 10u128.pow(decimals(t)), 1, 0.0);
                 one as f64 / 1e6
             }
         };
@@ -264,33 +281,32 @@ fn main() {
             (dollars / dollars_of(t) * 10f64.powi(decimals(t) as i32)) as u128
         };
         let amount = units(a, dollars);
-        // 120k gas a swap at 1 gwei.
-        let leg_cost = units(b, 120_000.0 * 1e-9 * eth_price);
-        let timed = |leg_cost: u128| {
-            let r = route(&edges, a, b, amount, leg_cost, &start).expect("route");
+        // 1 gwei.
+        let gas_price = 1e-9 * eth_price / dollars_of(b) * 10f64.powi(decimals(b) as i32);
+        let timed = |gas_price: f64| {
+            let r = route(&edges, a, b, amount, gas_price, &start).expect("route");
             let t = Instant::now();
             for _ in 0..300 {
-                black_box(route(black_box(&edges), a, b, amount, leg_cost, &start));
+                black_box(route(black_box(&edges), a, b, amount, gas_price, &start));
             }
             (r, t.elapsed().as_secs_f64() * 1e6 / 300.0)
         };
-        let (free, time) = timed(0);
-        let (paid, paid_time) = timed(leg_cost);
-        let single = best_path(&edges, a, b, amount, 1, 0);
-        let path = best_path(&edges, a, b, amount, 3, 0);
-        let paid_path = best_path(&edges, a, b, amount, 3, leg_cost);
+        let (free, time) = timed(0.0);
+        let (paid, paid_time) = timed(gas_price);
+        let single = best_path(&edges, a, b, amount, 1, 0.0);
+        let path = best_path(&edges, a, b, amount, 3, 0.0);
+        let paid_path = best_path(&edges, a, b, amount, 3, gas_price);
         assert!(free.amount_out >= path, "{from} {to} {dollars}");
         let bps = |ours: f64, other: u128| (ours / other as f64 - 1.0) * 1e4;
-        let net = paid.amount_out as f64 - leg_cost as f64 * paid.legs.len() as f64;
+        let net = paid.net(gas_price);
         assert!(
             net >= paid_path as f64 * (1.0 - 1e-9),
             "{from} {to} {dollars} after gas"
         );
         // What an exchange adds, after gas.
         let adds = others.each_ref().map(|edges| {
-            let less = route(edges, a, b, amount, leg_cost, &[]).map_or(0.0, |r| {
-                r.amount_out as f64 - leg_cost as f64 * r.legs.len() as f64
-            });
+            let less = route(edges, a, b, amount, gas_price, &[]);
+            let less = less.map_or(0.0, |r| r.net(gas_price));
             format!("{:>9.2}", (net / less - 1.0) * 1e4)
         });
         println!(

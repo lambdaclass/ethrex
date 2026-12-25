@@ -30,7 +30,7 @@ Routes go through all the pairs given. Amounts are hex. Address zero is ETH.
 }]}
 ```
 
-- `gasPrice` (wei) or `legCost` (in `tokenOut`) leaves out pools that do not earn their gas.
+- `gasPrice` (wei) or `legCost` (what 120,000 gas cost, in `tokenOut`) leaves out pools that do not earn their gas. Each kind of pool counts with the gas it was measured to take, and a V3 swap with each tick it passes. `gas` in the answer is the estimate for the whole transaction.
 - `after` quotes for the state after transactions in the mempool: `"pending"` for all that fit in the next block, or a list of hashes.
 - `minChangeBps`, for subscriptions, skips changes smaller than that.
 

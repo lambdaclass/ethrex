@@ -169,12 +169,14 @@ impl Source {
 
     fn sample(&mut self, bench: &Bench, view: &View) -> Result<(), QuoteError> {
         let mut restless = false;
+        let mut gas = [Vec::new(), Vec::new()];
         let samples = [true, false].map(|zero_for_one| {
             let decimals = self.decimals.unwrap_or([18; 2])[usize::from(!zero_for_one)];
             let Some(mut sampler) = bench.sampler(&self.pool, zero_for_one) else {
                 return Vec::new();
             };
             let samples = explore(|amount| sampler.give(amount), decimals);
+            gas[usize::from(!zero_for_one)] = std::mem::take(&mut sampler.gas);
             if let Some((amount, out)) = samples.get(samples.len() / 2) {
                 restless |= sampler.give_later(*amount) != Some(*out);
             }
@@ -201,7 +203,7 @@ impl Source {
                 .insert((address, slot), read(view, address, slot)?);
         }
         self.restless = restless;
-        let pool = SampledPool::new(samples);
+        let pool = SampledPool::new(samples).map(|pool| pool.with_gas(gas));
         self.works = pool.is_some();
         self.pool.state = pool.map_or(State::Unknown, |pool| State::Sampled(Arc::new(pool)));
         Ok(())

@@ -47,7 +47,7 @@ use std::{
     time::Instant,
 };
 use swap::Bench;
-pub use swap::{Lacks, Order, Swap, SwapError, router};
+pub use swap::{Lacks, Order, SWAP_GAS, Swap, SwapError, router};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
@@ -272,6 +272,25 @@ impl Pool {
             }
     }
 
+    /// What the smallest swap takes in the router, measured on the exchanges' own contracts.
+    /// Pools with rules of their own tell theirs with each sample.
+    fn gas(&self) -> u32 {
+        if matches!(self.state, State::Sampled(_)) {
+            return 0;
+        }
+        match self.kind {
+            Kind::V2 { .. } => 60_000,
+            Kind::V3 {
+                exchange: Exchange::Slipstream,
+                ..
+            } => 220_000,
+            Kind::V3 { .. } => 75_000,
+            Kind::V4 { .. } => 85_000,
+            Kind::Curve { .. } | Kind::Vault => 120_000,
+            Kind::Fluid { .. } => 190_000,
+        }
+    }
+
     /// Output for an exact input. `None` if the pool cannot fill it from the loaded ticks.
     pub fn quote(&self, amount_in: u128, zero_for_one: bool) -> Option<u128> {
         match &self.state {
@@ -386,25 +405,26 @@ impl Snapshot {
     }
 
     /// The best way to spend `amount_in` over all the pools, through any of their tokens. Each
-    /// leg names its pool by index in `pools`. `leg_cost` is what a swap costs in `token_out`.
+    /// leg names its pool by index in `pools`. `gas_price` is what a unit of gas costs
+    /// in `token_out`.
     pub fn route(
         &self,
         token_in: Address,
         token_out: Address,
         amount_in: u128,
-        leg_cost: u128,
+        gas_price: f64,
     ) -> Option<Route> {
-        self.route_without(token_in, token_out, amount_in, leg_cost, &[])
+        self.route_without(token_in, token_out, amount_in, gas_price, &[])
     }
 
-    /// What some ETH, in wei, is worth in another token at the prices the pools rest at. `None`
-    /// if no pool links the two.
-    pub fn worth_of_ether(&self, token: Address, wei: u128) -> Option<u128> {
+    /// What a wei is worth in another token at the prices the pools rest at. `None` if no pool
+    /// links the two.
+    pub fn worth_of_wei(&self, token: Address) -> Option<f64> {
         let price = |token| {
             let at = self.tokens.iter().position(|t| *t == as_erc20(token))?;
             self.resting.get(at).copied().filter(|price| *price > 0.0)
         };
-        Some((wei as f64 * price(WETH)? / price(token)?) as u128)
+        Some(price(WETH)? / price(token)?)
     }
 
     /// As [`Self::route`], without some of the pools.
@@ -413,7 +433,7 @@ impl Snapshot {
         token_in: Address,
         token_out: Address,
         amount_in: u128,
-        leg_cost: u128,
+        gas_price: f64,
         left_out: &[usize],
     ) -> Option<Route> {
         let number = |token| {
@@ -430,7 +450,7 @@ impl Snapshot {
             edges = kept.iter().map(|i| edges[*i]).collect();
         }
         let resting = &self.resting;
-        let mut route = route(&edges, token_in, token_out, amount_in, leg_cost, resting)?;
+        let mut route = route(&edges, token_in, token_out, amount_in, gas_price, resting)?;
         for leg in &mut route.legs {
             leg.pool = kept[leg.pool];
         }
@@ -460,6 +480,7 @@ fn edges<'a>(pools: &'a [Pool], ends: &[[usize; 2]]) -> Option<Vec<Edge<'a>>> {
             pool: any,
             token0: *token0,
             token1: *token1,
+            gas: pool.gas(),
         })
     };
     pools.iter().zip(ends).map(edge).collect()

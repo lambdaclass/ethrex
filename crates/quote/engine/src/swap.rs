@@ -60,6 +60,9 @@ static ROUTER: LazyLock<(Address, (H256, Code))> = LazyLock::new(|| {
 /// Sends the test when the caller does not say who will send the swap.
 const SOMEONE: Address = H160(hex(b"00000000000000000000000000000000005e11e2"));
 const GAS: u64 = 30_000_000;
+/// What a swap takes whatever its route: the transaction, and moving the tokens in and out.
+/// Measured.
+pub const SWAP_GAS: u64 = 90_000;
 /// Routes tried, each without the pools that failed before.
 const TRIES: usize = 4;
 /// Seconds a swap stays good if the caller does not say.
@@ -76,8 +79,8 @@ pub struct Order {
     pub token_in: Address,
     pub token_out: Address,
     pub amount_in: u128,
-    /// What one swap costs in `token_out`.
-    pub leg_cost: u128,
+    /// What a unit of gas costs in `token_out`.
+    pub gas_price: f64,
     pub sender: Option<Address>,
     /// The sender if not given.
     pub recipient: Option<Address>,
@@ -157,7 +160,7 @@ impl QuoteEngine {
                     order.token_in,
                     order.token_out,
                     order.amount_in,
-                    order.leg_cost,
+                    order.gas_price,
                     &left_out,
                 )
                 // Dust can be worth nothing.
@@ -212,6 +215,7 @@ impl QuoteEngine {
                         ..*leg
                     }],
                     amount_out: leg.amount_out,
+                    gas: 0,
                 };
                 let legs = encode(&snapshot.pools, &alone, sold, leg.amount_in);
                 let legs = legs.ok_or(SwapError::NoRoute)?;
@@ -455,6 +459,7 @@ impl<'a> Bench<'a> {
             later: next_header(&self.next),
             pool: pool.clone(),
             zero_for_one,
+            gas: Vec::new(),
         })
     }
 
@@ -571,6 +576,8 @@ pub(crate) struct Sampler {
     later: BlockHeader,
     pool: Pool,
     zero_for_one: bool,
+    /// What each swap took, by input, without what a transaction takes anyway.
+    pub gas: Vec<(u128, u32)>,
 }
 
 impl Sampler {
@@ -589,7 +596,12 @@ impl Sampler {
         let header = if later { &self.later } else { &self.next };
         let mut vm = Evm::new_from_db_for_l1(Arc::clone(&self.state), Arc::new(NativeCrypto));
         match vm.simulate_tx_from_generic(&self.tx, header, ExecutionGasCap::Lifted) {
-            Ok(ExecutionResult::Success { output, .. }) if output.len() == 32 => {
+            Ok(ExecutionResult::Success {
+                output, gas_used, ..
+            }) if output.len() == 32 => {
+                let gas = gas_used.saturating_sub(SWAP_GAS);
+                self.gas
+                    .push((amount, u32::try_from(gas).unwrap_or(u32::MAX)));
                 u128::try_from(U256::from_big_endian(&output)).ok()
             }
             _ => None,
@@ -610,13 +622,14 @@ fn swap_alone(pool: &Pool, zero_for_one: bool, amount: u128) -> Option<(Address,
             borrowed: false,
         }],
         amount_out: 0,
+        gas: 0,
     };
     let legs = encode(std::slice::from_ref(pool), &route, sold, amount)?;
     let order = Order {
         token_in: sold,
         token_out: bought,
         amount_in: amount,
-        leg_cost: 0,
+        gas_price: 0.0,
         sender: None,
         recipient: None,
         slippage: 0,

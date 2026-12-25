@@ -604,13 +604,14 @@ fn main() {
         }
         let edges = [AnyPool::V2(&v2), AnyPool::V3(&v3[0]), AnyPool::V3(&v3[1])].map(|pool| Edge {
             pool,
+            gas: 0,
             token0: 0,
             token1: 1,
         });
-        let found = route(&edges, 1, 0, total, 0, &[]).expect("route");
+        let found = route(&edges, 1, 0, total, 0.0, &[]).expect("route");
         let t2 = Instant::now();
         for _ in 0..2000 {
-            black_box(route(black_box(&edges), 1, 0, total, 0, &[]));
+            black_box(route(black_box(&edges), 1, 0, total, 0.0, &[]));
         }
         println!(
             "{eth:>5} WETH: rate search {:.2} USDC (+{:.2} bps), {:.2} us, {} legs",
