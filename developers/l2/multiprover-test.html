@@ -34,7 +34,7 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-88059ea9.js";
+            window.path_to_searchindex_js = "../../searchindex-30d4976b.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../../toc-df19f004.js"></script>
@@ -183,7 +183,7 @@
 <h2 id="real-attestation-and-what-it-needs"><a class="header" href="#real-attestation-and-what-it-needs">Real attestation, and what it needs</a></h2>
 <p>Deploy with <code>ETHREX_TDX_DEV_MODE=false</code> and boot the prover VM as a <strong>real TDX guest</strong>. <code>TDXVerifier.register()</code> then calls <code>verifyAndAttestOnChain</code>, so the quote is checked against the on-chain PCCS collateral and its measurements compared to the ones the verifier was deployed with.</p>
 <p>Dev mode (<code>ETHREX_TDX_DEV_MODE=true</code>) is what CI uses, and it is not equivalent: <code>register()</code> short-circuits, taking the signing address from the quote’s first 20 bytes and skipping verification entirely. That only works with a <em>plain</em> QEMU guest, whose dev quote begins with that address. Booting a real TDX guest in dev mode registers quote-header bytes as the signer and every <code>verifyBatch</code> then reverts with <code>InvalidTdxProof()</code> (<code>0x62013a95</code>) while registration appears to have succeeded. Dev mode is the fallback when no TDX host is available; it does not exercise the verifier.</p>
-<p>Three things must be on chain before a real quote will verify. The deploy handles none of them, and <code>ethrex</code> normally loads the collateral by shelling out to <code>automata-dcap-qpl-tool</code> — which cannot work here, because it resolves contract addresses from a registry keyed by chain id and rejects the dev L1 with <code>Unsupported chain_id: 9</code>. Its failure is silent: <code>prepare_quote_prerequisites</code> discards the tool’s exit status, so the first symptom is an unrelated revert later. Load the collateral directly instead, as <a href="#3-load-this-platforms-tdx-collateral">step 3</a> does.</p>
+<p>Three things must be on chain before a real quote will verify. The deploy handles none of them, and <code>ethrex</code> normally loads the collateral by shelling out to <code>automata-dcap-qpl-tool</code> — which cannot work here, because it resolves contract addresses from a registry keyed by chain id and rejects the dev L1 with <code>Unsupported chain_id: 9</code>. The proof coordinator doesn’t register the prover if the tool fails, so the test gives it <code>/bin/true</code> as the tool and loads the collateral directly instead, as <a href="#4-load-this-platforms-tdx-collateral">step 4</a> does.</p>
 <h3 id="the-verifiers-expected-measurements"><a class="header" href="#the-verifiers-expected-measurements">The verifier’s expected measurements</a></h3>
 <p><code>_validateReport</code> requires MRTD and RTMR0-2 in the quote to equal the values compiled into <code>TDXVerifier.sol</code>. Those constants pin one specific image build, so they will not match the image of the release under test — a mismatch reverts with <code>MRTD mismatch</code>. Since the contracts are compiled at deploy time, pin them to the image being released, which is what this test should be asserting.</p>
 <h3 id="the-tcb-signing-ca"><a class="header" href="#the-tcb-signing-ca">The TCB Signing CA</a></h3>
@@ -293,7 +293,7 @@ curl -sk "https://localhost:8081/tdx/certification/v4/qe/identity"      -o qeid.
 </code></pre>
 <p>Each response is <code>{"&lt;object&gt;": {...}, "signature": "&lt;hex&gt;"}</code>; the DAO wants the inner object as a compact JSON string and the signature as bytes. Encode <code>upsertFmspcTcb((string,bytes))</code> and <code>upsertEnclaveIdentity(uint256,uint256,(string,bytes))</code> and send the calldata directly. For the identity, pass id <code>2</code> (<code>EnclaveId.TD_QE</code>) and version <strong>4</strong> — the DAO requires 4 or 5 for TD_QE and rejects the <code>version: 2</code> carried inside the JSON with <code>Incorrect_Enclave_Id_Version</code> (<code>0x4e0f5696</code>).</p>
 <h3 id="5-start-the-sequencer"><a class="header" href="#5-start-the-sequencer">5. Start the sequencer</a></h3>
-<p>The proof coordinator must bind <code>0.0.0.0</code> so the SP1 prover on the other host can reach it, and the qpl tool path must be passed even in dev mode.</p>
+<p>The proof coordinator must bind <code>0.0.0.0</code> so the SP1 prover on the other host can reach it, and the qpl tool path must be passed even in dev mode. It is <code>/bin/true</code> because the real tool fails on the dev L1, and the collateral is there since step 4.</p>
 <p><code>--committer.commit-time</code> must not outpace proof generation. Both proofs are required per batch, so the pipeline advances at the slower prover’s rate: an SP1 proof on <code>l2-gpu</code> measured a steady 106s, which is why 120s is used here. At 15s the committer outruns proving by about 7x, and the gap never closes — a 63-hour run reached batch 10983 committed against 2127 verified. Step 9 cannot pass in that state, however long it is left running.</p>
 <pre><code class="language-bash">set -a; . ~/multiprover/$TAG/.env; set +a
 ~/multiprover/$TAG/ethrex-l2-linux-x86_64 l2 --no-monitor \
@@ -309,7 +309,7 @@ curl -sk "https://localhost:8081/tdx/certification/v4/qe/identity"      -o qeid.
   --proof-coordinator.l1-private-key 0x39725efee3fb28614de3bacaffe4cc4bd8c436257e2c8bb887c4b5c4be45e76d \
   --proof-coordinator.tdx-private-key 0x39725efee3fb28614de3bacaffe4cc4bd8c436257e2c8bb887c4b5c4be45e76d \
   --proof-coordinator.addr 0.0.0.0 \
-  --proof-coordinator.qpl-tool-path &lt;path to automata-dcap-qpl-tool&gt; &amp;
+  --proof-coordinator.qpl-tool-path /bin/true &amp;
 </code></pre>
 <h3 id="6-start-the-tdx-prover-vm"><a class="header" href="#6-start-the-tdx-prover-vm">6. Start the TDX prover VM</a></h3>
 <p>Boot the real TDX guest again, exactly as in <a href="#2-measure-the-image-and-pin-the-verifier-to-it">step 2</a> — the coordinator now exists, so the quote it sends is registered instead of erroring.</p>
@@ -356,7 +356,8 @@ cargo test -p ethrex-test l2_integration_test --release --features l2 -- --nocap
 <tr><td><code>MRTD mismatch</code> on registration</td><td>the verifier was deployed with the committed measurements; pin them to the image under test (step 2)</td></tr>
 <tr><td><code>TCB_Cert_Expired</code> (<code>0xea8cd522</code>) on upsert</td><td>nothing has expired: <code>CA.SIGNING</code> was never loaded, so signatures cannot be checked (step 4)</td></tr>
 <tr><td><code>Incorrect_Enclave_Id_Version</code> (<code>0x4e0f5696</code>)</td><td>TD_QE needs version 4 or 5, not the <code>version</code> inside the JSON</td></tr>
-<tr><td><code>Unsupported chain_id: 9</code></td><td><code>automata-dcap-qpl-tool</code> cannot serve a dev chain; load the collateral directly (step 4)</td></tr>
+<tr><td><code>The QPL tool failed</code> with <code>Unsupported chain_id: 9</code></td><td><code>automata-dcap-qpl-tool</code> cannot serve a dev chain; load the collateral directly (step 4) and pass <code>--proof-coordinator.qpl-tool-path /bin/true</code></td></tr>
+<tr><td><code>The QPL tool failed</code> with <code>unexpected argument '--private_key_env'</code></td><td>the tool was built before the patch that adds it; run <code>make clean</code> in <code>crates/l2/tee/contracts</code> and build it again</td></tr>
 <tr><td><code>verifyBatch</code> reverts <code>0x62013a95</code></td><td><code>InvalidTdxProof()</code> — a real quote was registered while dev mode was on, so the signer is quote-header bytes; deploy with <code>ETHREX_TDX_DEV_MODE=false</code></td></tr>
 <tr><td>Suite hangs in a withdrawal test and later fails on an unreachable L2 RPC</td><td>verification is thousands of batches behind commits; <code>--committer.commit-time</code> is below the SP1 proof time (step 5)</td></tr>
 <tr><td>VM sits on <code>No blocks to prove</code> while batches are committed</td><td>the prover is asking for a batch whose input was pruned; restart from a fresh L1 <strong>and</strong> L2 with both provers attached before the first batch</td></tr>

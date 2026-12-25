@@ -34,7 +34,7 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-88059ea9.js";
+            window.path_to_searchindex_js = "../../searchindex-30d4976b.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../../toc-df19f004.js"></script>
@@ -210,7 +210,7 @@
 <ul>
 <li>If the node is designated as the lead Sequencer, it enters the <code>Sequencing</code> state.</li>
 <li>If the node is not the lead Sequencer, it enters the <code>Following</code> state.</li>
-<li>When a node ceases to be the lead Sequencer, it transitions to <code>Following</code> and reverts any uncommitted state to ensure consistency with the network.</li>
+<li>When a node ceases to be the lead Sequencer, it transitions to <code>Following</code> and reverts any uncommitted state to ensure consistency with the network. If its batch with the number of the last committed one isn’t the one on L1, it stops sequencing without reverting anything, and logs the <code>ethrex l2 revert-batch --local-only &lt;N&gt;</code> command that fixes it. The node has to be stopped to run it, and gets the committed batches from L1 when it starts again.</li>
 <li>When a node becomes the lead Sequencer, it transitions to <code>Sequencing</code> only if it is fully synced (i.e., has processed all blocks up to the last committed batch). If not, it remains in <code>Following</code> until it catches up.</li>
 </ul>
 </li>
@@ -538,7 +538,7 @@ TODO: add updated graph with L1 block time distribution
 <li><strong>Syncing nodes</strong>: These will sync via 2 different mechanisms:
 <ul>
 <li><strong>P2P Syncing:</strong> This is the same as full-sync and snap-sync on L1, but with some changes.</li>
-<li><strong>L1 Syncing:</strong> Also used by provers to download batches from the L1.</li>
+<li><strong>L1 Syncing:</strong> Also used by provers to download batches from the L1. The blocks come from the calldata of <code>commitBatch</code>, which doesn’t have their fee configs: those are only in the blobs. So the node executes the blocks with its own fee config, and can’t sync the ones that were produced with another one if it changes what their execution leads to.</li>
 <li>In practice, these methods will compete to sync the node.</li>
 </ul>
 </li>

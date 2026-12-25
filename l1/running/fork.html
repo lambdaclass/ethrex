@@ -34,7 +34,7 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-88059ea9.js";
+            window.path_to_searchindex_js = "../../searchindex-30d4976b.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../../toc-df19f004.js"></script>
@@ -193,6 +193,7 @@
 <p><strong>Zero-copy fork of a synced local datadir (strictly read-only):</strong></p>
 <blockquote>
 <p>Note: Mounting an EthrexDB datadir (<code>ethrexdb.dat</code>) requires building <code>ethrex</code> with <code>--features ethrexdb</code> (e.g. <code>cargo build --release -p ethrex --features ethrexdb</code>). RocksDB datadirs work with default features.</p>
+<p>An EthrexDB datadir holds the state of its durable head only, up to 128 blocks below the canonical head of the node that wrote it. The fork starts at the durable head, the one block <code>--fork-block-number</code> accepts with such a datadir.</p>
 </blockquote>
 <pre><code class="language-sh">ethrex fork --datadir /var/lib/ethrex --port 8545
 </code></pre>
