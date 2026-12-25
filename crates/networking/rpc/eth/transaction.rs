@@ -17,7 +17,7 @@ use crate::{
 };
 use ethrex_blockchain::{
     Blockchain,
-    vm::{StateOverride, StoreVmDatabase},
+    vm::{CachedReadVmDatabase, StateOverride, StoreVmDatabase},
 };
 use ethrex_common::{
     Address, H256, U256,
@@ -1086,8 +1086,8 @@ impl TypedRpcHandler for EstimateGasRequest {
 }
 
 /// An `eth_estimateGas` request resolved against its block, ready to run off the async
-/// workers. Every simulation of the search reads through one [`StoreVmDatabase`], so the
-/// accounts and slots the first run reads are not read again by the next.
+/// workers. Every simulation of the search reads through one [`CachedReadVmDatabase`], so the
+/// accounts, slots and codes the first run reads are not read again by the next.
 struct GasEstimate {
     transaction: GenericTransaction,
     block_header: BlockHeader,
@@ -1101,6 +1101,16 @@ struct GasEstimate {
 impl GasEstimate {
     /// The lowest gas limit the transaction succeeds with, within the search's tolerance.
     fn run(self, storage: Store, blockchain: &Blockchain) -> Result<u64, RpcErr> {
+        let db = StoreVmDatabase::new_with_state_view_ref(storage, &self.block_header)?;
+        self.search(CachedReadVmDatabase::new(db), blockchain)
+    }
+
+    /// [`Self::run`] on `db`, a database of the state of `block_header`.
+    fn search<D: VmDatabase + Clone + 'static>(
+        self,
+        db: D,
+        blockchain: &Blockchain,
+    ) -> Result<u64, RpcErr> {
         let GasEstimate {
             transaction,
             block_header,
@@ -1110,7 +1120,6 @@ impl GasEstimate {
             chain_config,
             rpc_gas_cap,
         } = self;
-        let db = StoreVmDatabase::new_with_state_view(storage, block_header.clone())?;
         let simulate = |transaction: &GenericTransaction| {
             simulate_tx_with_db(
                 transaction,
@@ -1397,11 +1406,11 @@ pub(crate) fn simulate_tx_with_overrides(
 
 /// [`simulate_tx_with_overrides`] over `inner`, a database of `real_header`'s state the
 /// caller already holds, so repeated simulations against one block share its reads.
-pub(crate) fn simulate_tx_with_db(
+pub(crate) fn simulate_tx_with_db<D: VmDatabase + Clone + 'static>(
     transaction: &GenericTransaction,
     real_header: &BlockHeader,
     effective_header: Option<&BlockHeader>,
-    inner: StoreVmDatabase,
+    inner: D,
     blockchain: &Blockchain,
     state_overrides: Option<&Arc<BTreeMap<Address, StateOverride>>>,
     execution_gas_cap: ExecutionGasCap,
@@ -2216,5 +2225,215 @@ mod simulation_gas_cap_tests {
             result.get("error").is_some(),
             "the capped run must revert: {result}"
         );
+    }
+}
+
+/// The reads of an `eth_estimateGas` search, which simulates one transaction many times on one
+/// state.
+#[cfg(test)]
+mod estimate_read_tests {
+    use super::*;
+    use ethrex_common::types::{AccountState, Code, CodeMetadata, Genesis, GenesisAccount};
+    use ethrex_storage::EngineType;
+    use ethrex_vm::{EvmError, VmAccountStateWithRootHint};
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    /// Funded EOA present in the genesis.
+    const SENDER: &str = "0x00000a8d3f37af8def18832962ee008d8dca4f7b";
+    /// Adds slots 0 and 1 and discards the sum, then succeeds with at least 10,000,000 gas left
+    /// and reverts with less: `PUSH0 SLOAD PUSH1 1 SLOAD ADD POP GAS PUSH4 10000000 DUP2 LT
+    /// PUSH1 0x13 JUMPI STOP JUMPDEST PUSH0 PUSH0 REVERT`.
+    const NEEDS_10M: Address = Address::repeat_byte(0xc1);
+    const NEEDS_10M_CODE: &str = "5f5460015401505a63009896808110601357005b5f5ffd";
+    /// Reads slot 0 and reverts with it: `PUSH0 SLOAD PUSH0 MSTORE PUSH1 32 PUSH0 REVERT`.
+    const REVERTS: Address = Address::repeat_byte(0xc2);
+    const REVERTS_CODE: &str = "5f545f5260205ffd";
+
+    fn genesis() -> Genesis {
+        let genesis = include_str!("../../../../fixtures/genesis/l1.json");
+        let mut genesis: Genesis = serde_json::from_str(genesis).unwrap();
+        for (address, code) in [(NEEDS_10M, NEEDS_10M_CODE), (REVERTS, REVERTS_CODE)] {
+            let slots = [(U256::zero(), U256::from(5)), (U256::one(), U256::from(6))];
+            genesis.alloc.insert(
+                address,
+                GenesisAccount {
+                    code: hex::decode(code).unwrap().into(),
+                    storage: slots.into(),
+                    balance: U256::zero(),
+                    nonce: 1,
+                },
+            );
+        }
+        genesis
+    }
+
+    fn estimate(to: Address, header: &BlockHeader, chain_config: ChainConfig) -> GasEstimate {
+        GasEstimate {
+            transaction: GenericTransaction {
+                from: SENDER.parse().unwrap(),
+                to: TxKind::Call(to),
+                input: Bytes::from_static(&[1]),
+                ..Default::default()
+            },
+            block_header: header.clone(),
+            effective_header: None,
+            state_overrides: None,
+            has_overrides: false,
+            chain_config,
+            rpc_gas_cap: 0,
+        }
+    }
+
+    /// What was read, with how many times: an account by address, a slot by address and key, a
+    /// code by hash.
+    type ReadCounts = HashMap<(Address, H256), usize>;
+
+    /// Counts the reads that reach `inner`.
+    #[derive(Clone)]
+    struct CountingDatabase {
+        inner: StoreVmDatabase,
+        counts: Arc<Mutex<ReadCounts>>,
+    }
+
+    impl CountingDatabase {
+        fn count(&self, address: Address, key: H256) {
+            let mut counts = self.counts.lock().unwrap();
+            *counts.entry((address, key)).or_default() += 1;
+        }
+    }
+
+    impl VmDatabase for CountingDatabase {
+        fn get_account_state(&self, address: Address) -> Result<Option<AccountState>, EvmError> {
+            self.count(address, H256::repeat_byte(0xaa));
+            self.inner.get_account_state(address)
+        }
+        fn get_account_state_with_root_hint(
+            &self,
+            address: Address,
+        ) -> Result<VmAccountStateWithRootHint, EvmError> {
+            self.count(address, H256::repeat_byte(0xaa));
+            self.inner.get_account_state_with_root_hint(address)
+        }
+        fn get_storage_slot(&self, address: Address, key: H256) -> Result<Option<U256>, EvmError> {
+            self.count(address, key);
+            self.inner.get_storage_slot(address, key)
+        }
+        fn get_storage_slot_with_root(
+            &self,
+            address: Address,
+            key: H256,
+            storage_root: H256,
+            hashed_address: Option<H256>,
+        ) -> Result<Option<U256>, EvmError> {
+            self.count(address, key);
+            self.inner
+                .get_storage_slot_with_root(address, key, storage_root, hashed_address)
+        }
+        fn get_block_hash(&self, block_number: u64) -> Result<H256, EvmError> {
+            self.inner.get_block_hash(block_number)
+        }
+        fn get_chain_config(&self) -> Result<ChainConfig, EvmError> {
+            self.inner.get_chain_config()
+        }
+        fn get_account_code(&self, code_hash: H256) -> Result<Code, EvmError> {
+            self.count(Address::zero(), code_hash);
+            self.inner.get_account_code(code_hash)
+        }
+        fn get_code_metadata(&self, code_hash: H256) -> Result<CodeMetadata, EvmError> {
+            self.inner.get_code_metadata(code_hash)
+        }
+    }
+
+    fn outcome(result: Result<u64, RpcErr>) -> Result<u64, String> {
+        result.map_err(|error| format!("{error:?}"))
+    }
+
+    /// A search that keeps its reads SHALL give the estimate, or the error, of one that does
+    /// not, and SHALL read each account, slot and code from its database once, however many
+    /// times it simulates the transaction.
+    #[tokio::test]
+    async fn a_search_reads_the_state_once_and_estimates_the_same() {
+        let mut store = Store::new("", EngineType::InMemory).unwrap();
+        store.add_initial_state(genesis()).await.unwrap();
+        let header = store.get_block_header(0).unwrap().unwrap();
+        let blockchain = Blockchain::default_with_store(store.clone());
+        let counting = || CountingDatabase {
+            inner: StoreVmDatabase::new_with_state_view_ref(store.clone(), &header).unwrap(),
+            counts: Arc::default(),
+        };
+        for (contract, slots) in [(NEEDS_10M, 2), (REVERTS, 1)] {
+            let estimate = || estimate(contract, &header, store.get_chain_config());
+            let (plain, cached) = (counting(), counting());
+            let expected = outcome(estimate().search(plain.clone(), &blockchain));
+            let kept = CachedReadVmDatabase::new(cached.clone());
+            assert_eq!(outcome(estimate().search(kept, &blockchain)), expected);
+            assert_eq!(
+                outcome(estimate().run(store.clone(), &blockchain)),
+                expected
+            );
+
+            let plain = plain.counts.lock().unwrap();
+            let cached = cached.counts.lock().unwrap();
+            assert!(cached.values().all(|&count| count == 1), "{cached:?}");
+            let sorted = |counts: &ReadCounts| {
+                let mut keys: Vec<_> = counts.keys().copied().collect();
+                keys.sort_unstable();
+                keys
+            };
+            assert_eq!(sorted(&plain), sorted(&cached), "the same things are read");
+            for slot in 0..slots {
+                let slot = (contract, H256::from_low_u64_be(slot));
+                assert!(cached.contains_key(&slot));
+                if contract == NEEDS_10M {
+                    assert!(plain[&slot] > 5, "the search simulates it many times");
+                }
+            }
+            match expected {
+                Ok(gas) => assert!((10_000_000..12_000_000).contains(&gas), "{gas}"),
+                Err(error) => {
+                    assert_eq!(contract, REVERTS);
+                    assert!(error.contains(&format!("{:x}", H256::from_low_u64_be(5))));
+                }
+            }
+        }
+    }
+
+    /// On EthrexDB the search SHALL read each slot of an older block's state from the database
+    /// once: no reads are shared for such a state as they are for the recent heads', so each
+    /// simulation would otherwise read it again.
+    #[cfg(feature = "ethrexdb")]
+    #[tokio::test]
+    async fn a_search_on_an_older_state_reads_the_database_once() {
+        use ethrex_common::utils::backend_read_metrics::Scope;
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::new(dir.path(), EngineType::EthrexDbHybrid).unwrap();
+        store.add_initial_state(genesis()).await.unwrap();
+        let mut headers = vec![store.get_block_header(0).unwrap().unwrap()];
+        for _ in 0..10 {
+            let head = crate::test_utils::add_ethrexdb_block(&store, headers.last().unwrap());
+            headers.push(head.await);
+        }
+        let blockchain = Blockchain::default_with_store(store.clone());
+        let old = &headers[2];
+        let database_reads = |keeps_reads: bool| {
+            let db = StoreVmDatabase::new_with_state_view_ref(store.clone(), old).unwrap();
+            assert_eq!(db.state_view().unwrap().shared_state_id(), None);
+            let estimate = estimate(NEEDS_10M, old, store.get_chain_config());
+            let scope = Scope::enter();
+            let gas = if keeps_reads {
+                estimate.search(CachedReadVmDatabase::new(db), &blockchain)
+            } else {
+                estimate.search(db, &blockchain)
+            };
+            (scope.take().1, gas.unwrap())
+        };
+        // Codes are kept by the store from the first search on.
+        database_reads(true);
+        let (plain, expected) = database_reads(false);
+        let (cached, gas) = database_reads(true);
+        assert_eq!(gas, expected);
+        // The accounts are read once either way; the two slots are not.
+        assert!(plain >= cached + 2 * 5, "{plain} reads, {cached} kept");
     }
 }

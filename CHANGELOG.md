@@ -43,6 +43,15 @@ See [`soundness/CHANGELOG.md`](./soundness/CHANGELOG.md) for the full detailed s
 
 ## Perf
 
+### 2026-12-24
+
+- **RPC acceleration on `ethrexdb` (`eth_getProof`, `eth_callBundle`, `eth_estimateGas`, JSON-RPC batches, `eth_getStorageValues`):**
+  - Pinned `ethrexdb fe27c38` (lock-free tip + bounded 8-block `UpperStateTrie` cache, zero-clone split-chain encoding, 8-way AVX-512 batched split/leaf proof hashing, stack `U256` RLP, account-filtered overlays, fail-closed cross-page leaf ordering checks, and sorted batch reads).
+  - `eth_getProof`: direct zero-escape streaming JSON serialization (`AccountProof::write_json_to`), ownership-moving `GetProofRequest::call_owned`, and releasing `pub_fence` before proof synthesis in `EthrexDbHybridBackend::get_inline_merkle_v2_hashed_proof`.
+  - `eth_callBundle`: enabled native EIP-4788 / EIP-2935 system contracts on L1 (guarded against `state_overrides` touching either system contract), single-hash bundle transaction decoding (`Transaction::decode_canonical_seeded`), raised `PARALLEL_DECODE_MIN_TXS` from 4 to 8, empty-override fast path in `OverlaidVmDatabase`, and direct streaming JSON serialization from `CallBundleResult`.
+  - `eth_estimateGas`: bounded per-request `CachedReadVmDatabase` sharing immutable base-state reads across bisection probes.
+  - JSON-RPC batches and `eth_getStorageValues`: extended `BatchAccountReads` to cover `eth_getStorageAt` and `eth_getCode` alongside `eth_getBalance` and `eth_getTransactionCount` via batched `StateView::accounts_at`, `storage_slots_at`, and `code_bytes_batch`.
+
 ### 2026-12-16
 
 - **Sub-50-minute Cold Mainnet Snap Sync (`2h 35m` → `49m 48s` @ `4.08 GiB` RAM, `171 GiB` disk):**

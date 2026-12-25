@@ -100,6 +100,9 @@ pub enum StorageMode {
 pub struct OverlaidVmDatabase<Inner> {
     inner: Inner,
     overrides: Arc<BTreeMap<Address, StateOverride>>,
+    /// Whether `overrides` holds any. Without one, every read but `BLOCKHASH`, which is still
+    /// clamped, goes straight to `inner`.
+    has_overrides: bool,
     base_block_number: BlockNumber,
 }
 
@@ -114,6 +117,7 @@ impl<Inner> OverlaidVmDatabase<Inner> {
     ) -> Self {
         Self {
             inner,
+            has_overrides: !overrides.is_empty(),
             overrides,
             base_block_number,
         }
@@ -137,6 +141,9 @@ impl<Inner: VmDatabase + Clone> VmDatabase for OverlaidVmDatabase<Inner> {
     // Nothing reaches it today, since the override paths build no `CachingDatabase` and
     // `prefetch_codes` has no callers.
     fn get_account_state(&self, address: Address) -> Result<Option<AccountState>, EvmError> {
+        if !self.has_overrides {
+            return self.inner.get_account_state(address);
+        }
         let base = self.inner.get_account_state(address)?;
         let Some(ov) = self.overrides.get(&address) else {
             return Ok(base);
@@ -207,6 +214,9 @@ impl<Inner: VmDatabase + Clone> VmDatabase for OverlaidVmDatabase<Inner> {
     }
 
     fn get_storage_slot(&self, address: Address, key: H256) -> Result<Option<U256>, EvmError> {
+        if !self.has_overrides {
+            return self.inner.get_storage_slot(address, key);
+        }
         let Some(ov) = self.overrides.get(&address) else {
             return self.inner.get_storage_slot(address, key);
         };
@@ -1822,6 +1832,137 @@ impl VmDatabase for StoreVmDatabase {
     }
 }
 
+/// Most accounts a [`CachedReadVmDatabase`] keeps, absent ones included.
+const MAX_CACHED_ACCOUNTS: usize = 8_192;
+/// Most storage slots a [`CachedReadVmDatabase`] keeps, unset ones included.
+const MAX_CACHED_SLOTS: usize = 32_768;
+/// Most codes a [`CachedReadVmDatabase`] keeps. They share their bytes with the store's cache.
+const MAX_CACHED_CODES: usize = 1_024;
+
+/// `VmDatabase` decorator that keeps the accounts, storage slots and codes read through it, for
+/// running many simulations on one state, as `eth_estimateGas` does: the first to read
+/// something reads it from `inner`, and the ones after it from memory.
+///
+/// `inner` has to be a database of one state that never changes, such as a
+/// [`StoreVmDatabase`]. Only what it returned is kept, never what a simulation writes, which
+/// stays in that simulation's own `GeneralizedDatabase`. A failed read is not kept, and once a
+/// kind of entry reaches its cap the rest of it is read from `inner` each time. Block hashes and
+/// the chain's configuration go to `inner`: a [`StoreVmDatabase`] keeps both in memory, shared
+/// with its clones.
+///
+/// Clones share what they keep. The keys are seeded, as calls choose them.
+#[derive(Clone)]
+pub struct CachedReadVmDatabase<Inner> {
+    inner: Inner,
+    reads: Arc<CachedReads>,
+}
+
+#[derive(Default)]
+struct CachedReads {
+    accounts: Mutex<SeededHashMap<Address, ethrex_vm::VmAccountStateWithRootHint>>,
+    slots: Mutex<SeededHashMap<(Address, H256), Option<U256>>>,
+    codes: Mutex<SeededHashMap<H256, Code>>,
+}
+
+/// The value kept for `key`, or the one `read` gives, kept if the map holds fewer than `cap`
+/// entries. The map is not locked while `read` runs. A poisoned map only caches, so it is passed
+/// over.
+fn read_through<K: std::hash::Hash + Eq, V: Clone>(
+    kept: &Mutex<SeededHashMap<K, V>>,
+    cap: usize,
+    key: K,
+    read: impl FnOnce() -> Result<V, EvmError>,
+) -> Result<V, EvmError> {
+    if let Some(value) = kept.lock().ok().and_then(|kept| kept.get(&key).cloned()) {
+        return Ok(value);
+    }
+    let value = read()?;
+    if let Ok(mut kept) = kept.lock()
+        && kept.len() < cap
+    {
+        kept.insert(key, value.clone());
+    }
+    Ok(value)
+}
+
+impl<Inner> CachedReadVmDatabase<Inner> {
+    pub fn new(inner: Inner) -> Self {
+        Self {
+            inner,
+            reads: Arc::default(),
+        }
+    }
+}
+
+impl<Inner: VmDatabase + Clone> VmDatabase for CachedReadVmDatabase<Inner> {
+    // The batch methods keep their trait defaults, which loop the single-key ones, so a batch
+    // reads through what is kept too. See `OverlaidVmDatabase` for the one difference that makes.
+    fn get_account_state(&self, address: Address) -> Result<Option<AccountState>, EvmError> {
+        Ok(self.get_account_state_with_root_hint(address)?.0)
+    }
+
+    fn get_account_state_with_root_hint(
+        &self,
+        address: Address,
+    ) -> Result<ethrex_vm::VmAccountStateWithRootHint, EvmError> {
+        read_through(&self.reads.accounts, MAX_CACHED_ACCOUNTS, address, || {
+            self.inner.get_account_state_with_root_hint(address)
+        })
+    }
+
+    fn get_storage_slot(&self, address: Address, key: H256) -> Result<Option<U256>, EvmError> {
+        read_through(&self.reads.slots, MAX_CACHED_SLOTS, (address, key), || {
+            self.inner.get_storage_slot(address, key)
+        })
+    }
+
+    fn get_storage_slot_with_root(
+        &self,
+        address: Address,
+        key: H256,
+        storage_root: H256,
+        hashed_address: Option<H256>,
+    ) -> Result<Option<U256>, EvmError> {
+        read_through(&self.reads.slots, MAX_CACHED_SLOTS, (address, key), || {
+            self.inner
+                .get_storage_slot_with_root(address, key, storage_root, hashed_address)
+        })
+    }
+
+    fn peek_account_code(&self, code_hash: H256) -> Option<Code> {
+        let kept = self.reads.codes.lock().ok();
+        kept.and_then(|kept| kept.get(&code_hash).cloned())
+            .or_else(|| self.inner.peek_account_code(code_hash))
+    }
+
+    /// `inner`'s: every read this answers is one `inner` gave.
+    fn state_root_provenance(&self) -> ethrex_vm::backends::StateRootProvenance {
+        self.inner.state_root_provenance()
+    }
+
+    fn get_block_hash(&self, block_number: u64) -> Result<H256, EvmError> {
+        self.inner.get_block_hash(block_number)
+    }
+
+    fn get_chain_config(&self) -> Result<ChainConfig, EvmError> {
+        self.inner.get_chain_config()
+    }
+
+    fn get_account_code(&self, code_hash: H256) -> Result<Code, EvmError> {
+        read_through(&self.reads.codes, MAX_CACHED_CODES, code_hash, || {
+            self.inner.get_account_code(code_hash)
+        })
+    }
+
+    fn get_code_metadata(&self, code_hash: H256) -> Result<CodeMetadata, EvmError> {
+        self.inner.get_code_metadata(code_hash)
+    }
+
+    fn code_cache_budget_bytes(&self) -> u64 {
+        self.inner.code_cache_budget_bytes()
+    }
+}
+
 /// Minimal in-memory `VmDatabase` and helpers shared by the overlay/simulation
 /// wrapper tests.
 #[cfg(test)]
@@ -2408,7 +2549,7 @@ mod simulation_db_tests {
 
 #[cfg(test)]
 mod overlaid_db_tests {
-    use super::test_mock_db::{MockDb, addr, slot};
+    use super::test_mock_db::{MOCK_CODE_CACHE_BUDGET, MockDb, addr, slot};
     use super::*;
 
     #[test]
@@ -2686,6 +2827,99 @@ mod overlaid_db_tests {
         // database holds a hash for both.
         assert_eq!(wrapper.get_block_hash(100).unwrap(), H256::zero());
         assert_eq!(wrapper.get_block_hash(150).unwrap(), H256::zero());
+    }
+
+    /// A database that keeps its reads SHALL answer an account, a slot or a code it read before
+    /// from memory, absent ones included and through its clones, and SHALL not keep a read that
+    /// failed. What it does not keep SHALL be the inner database's.
+    #[test]
+    fn kept_reads_are_answered_from_memory_and_failed_ones_are_not_kept() {
+        let mock = MockDb::default();
+        let account = |balance: u64| AccountState {
+            balance: U256::from(balance),
+            ..Default::default()
+        };
+        let set_account = |address, balance| {
+            let mut accounts = mock.accounts.lock().unwrap();
+            accounts.insert(address, account(balance));
+        };
+        let set_slot = |address, value: u64| {
+            let mut storage = mock.storage.lock().unwrap();
+            storage.insert((address, slot(1)), U256::from(value));
+        };
+        set_account(addr(1), 1);
+        set_slot(addr(1), 1);
+        let db = CachedReadVmDatabase::new(mock.clone());
+        let (code_hash, code) = synthetic_code(Bytes::from_static(&[0x00]));
+        for db in [db.clone(), db.clone()] {
+            assert_eq!(db.get_account_state(addr(1)).unwrap(), Some(account(1)));
+            assert_eq!(
+                db.get_account_state_with_root_hint(addr(1)).unwrap(),
+                (Some(account(1)), None)
+            );
+            assert_eq!(db.get_account_state(addr(2)).unwrap(), None);
+            let first = Some(U256::one());
+            assert_eq!(db.get_storage_slot(addr(1), slot(1)).unwrap(), first);
+            let rooted = db.get_storage_slot_with_root(addr(1), slot(1), H256::zero(), None);
+            assert_eq!(rooted.unwrap(), first);
+            assert_eq!(db.get_storage_slot(addr(2), slot(1)).unwrap(), None);
+            // Not what the inner database holds from now on.
+            for address in [addr(1), addr(2)] {
+                set_account(address, 9);
+                set_slot(address, 9);
+            }
+        }
+        assert!(db.get_account_code(code_hash).is_err());
+        assert!(db.peek_account_code(code_hash).is_none());
+        mock.codes.lock().unwrap().insert(code_hash, code);
+        assert_eq!(db.get_account_code(code_hash).unwrap().hash, code_hash);
+        assert!(db.peek_account_code(code_hash).is_some());
+        mock.codes.lock().unwrap().clear();
+        assert_eq!(db.get_account_code(code_hash).unwrap().hash, code_hash);
+
+        assert!(db.get_block_hash(3).is_err());
+        let hash = H256::repeat_byte(3);
+        mock.block_hashes.lock().unwrap().insert(3, hash);
+        assert_eq!(db.get_block_hash(3).unwrap(), hash);
+        assert_eq!(db.code_cache_budget_bytes(), MOCK_CODE_CACHE_BUDGET);
+    }
+
+    /// A map of kept reads SHALL never hold more than its cap, and SHALL still answer the reads
+    /// past it, each time from the database.
+    #[test]
+    fn kept_reads_stop_at_their_cap() {
+        let kept = Mutex::new(SeededHashMap::default());
+        for round in 0..2u64 {
+            for key in 0..5u64 {
+                let read = read_through(&kept, 3, key, || Ok(key * 10 + round)).unwrap();
+                assert_eq!(read, key * 10 + if key < 3 { 0 } else { round });
+            }
+            assert_eq!(kept.lock().unwrap().len(), 3);
+        }
+    }
+
+    /// Without overrides every account and slot SHALL be the inner database's, absent ones
+    /// included.
+    #[test]
+    fn an_empty_override_set_reads_the_inner_state() {
+        let mock = MockDb::default();
+        let account = AccountState {
+            balance: U256::from(7),
+            ..Default::default()
+        };
+        mock.accounts.lock().unwrap().insert(addr(7), account);
+        mock.storage
+            .lock()
+            .unwrap()
+            .insert((addr(7), slot(1)), U256::from(9));
+        let wrapper = OverlaidVmDatabase::new(mock, Arc::new(BTreeMap::new()), 0);
+        assert_eq!(wrapper.get_account_state(addr(7)).unwrap(), Some(account));
+        assert_eq!(wrapper.get_account_state(addr(8)).unwrap(), None);
+        assert_eq!(
+            wrapper.get_storage_slot(addr(7), slot(1)).unwrap(),
+            Some(U256::from(9))
+        );
+        assert_eq!(wrapper.get_storage_slot(addr(7), slot(2)).unwrap(), None);
     }
 
     #[test]
@@ -3085,6 +3319,9 @@ mod seeded_cache_tests {
         let store = Store::new("", EngineType::InMemory).unwrap();
         let db = StoreVmDatabase::new_for_test(store);
         assert_seeded(db.account_state_cache.read().unwrap().hasher());
+
+        let cached = CachedReadVmDatabase::new(db).reads;
+        assert_seeded(cached.accounts.lock().unwrap().hasher());
     }
 }
 

@@ -23,7 +23,7 @@ thiserror.workspace = true
 serde.workspace = true
 serde_json = "1.0.117"
 rocksdb = { workspace = true, optional = true }
-ethrexdb = { git = "https://github.com/lambdaclass/ethrexdb.git", rev = "16fadb3c8d875b80984b015278b0b99d6e00079d", optional = true }
+ethrexdb = { git = "https://github.com/lambdaclass/ethrexdb.git", rev = "fe27c384488b1b10f42b9dece8e2f73f2b03900a", optional = true }
 rustc-hash.workspace = true
 tokio = { workspace = true, features = ["rt", "sync", "time"] }
 fastbloom = "0.14"

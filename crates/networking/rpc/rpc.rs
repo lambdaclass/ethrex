@@ -3230,8 +3230,8 @@ pub(crate) async fn serve_public_body(
 
 /// The response to a message on a public endpoint, one request or a batch, as HTTP,
 /// WebSocket and IPC serve it, each request as [`dispatch_public_request`] serves it. The
-/// `eth_getBalance` and `eth_getTransactionCount` requests of a batch share their state
-/// reads (see [`eth::account::BatchAccountReads`]).
+/// `eth_getBalance`, `eth_getTransactionCount`, `eth_getCode` and `eth_getStorageAt` requests of
+/// a batch share their state reads (see [`eth::account::BatchAccountReads`]).
 pub(crate) async fn serve_public_message(
     wrapper: RpcRequestWrapper,
     context: &RpcApiContext,
@@ -3240,7 +3240,7 @@ pub(crate) async fn serve_public_message(
         RpcRequestWrapper::Single(request) => serve_public_request(&request, context).await,
         RpcRequestWrapper::Multiple(requests) => {
             // A batch whose answers may depend on the order its requests run in reads no
-            // account ahead of them.
+            // state ahead of them.
             let shared_reads = if requests
                 .iter()
                 .any(|request| is_order_sensitive(&request.method))
@@ -3274,7 +3274,7 @@ thread_local! {
     static SHARED_ACCOUNT_READ_ANSWERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// [`serve_public_request`] for a request of a batch whose account `reads` holds: checked
+/// [`serve_public_request`] for a request of a batch whose state `reads` holds: checked
 /// as on its own, answered from `reads`, and recorded as taking the time from the start of
 /// the batch's reads to its answer. `None` for any other request.
 fn serve_shared_account_read(
@@ -4427,7 +4427,7 @@ pub(crate) async fn dispatch_public_request(
         "eth_getCode" => GetCodeRequest::call_raw_unboxed(req, context).await,
         "eth_getStorageAt" => GetStorageAtRequest::call_raw_unboxed(req, context).await,
         "eth_getStorageValues" => GetStorageValuesRequest::call_direct(req, context).await,
-        "eth_getProof" => GetProofRequest::call_raw(req, context).await,
+        "eth_getProof" => GetProofRequest::call_owned(req, context).await,
         "eth_getTransactionByHash" => {
             GetTransactionByHashRequest::call_raw_unboxed(req, context).await
         }
@@ -7197,7 +7197,7 @@ mod tests {
 
     /// A batch of account reads sharing blocks SHALL answer with the JSON array of the
     /// responses its requests get one by one, byte for byte, in their order and with their
-    /// ids: repeated ids, accounts and blocks, both methods for one account, blocks named by
+    /// ids: repeated ids, accounts and blocks, every method for one account, blocks named by
     /// tag, number and hash or left out, `pending`, an unknown block, bad params and other
     /// methods in between. So SHALL such a batch holding an order-sensitive request, which
     /// shares no read.
@@ -7270,6 +7270,18 @@ mod tests {
             read("15", "eth_getBalance", r#"["0x12","earliest"]"#.to_string()),
             read("16", "eth_getBalance", "[]".to_string()),
             read("17", "eth_getCode", format!(r#"[{funded},"earliest"]"#)),
+            read(
+                "19",
+                "eth_getStorageAt",
+                format!(r#"[{funded},"0x1","earliest"]"#),
+            ),
+            read("20", "eth_getCode", format!(r#"[{funded},"0x99"]"#)),
+            read("21", "eth_getCode", format!(r#"[{funded},"pending"]"#)),
+            read(
+                "22",
+                "eth_getStorageAt",
+                format!(r#"[{funded},"0x1","pending"]"#),
+            ),
         ];
         let mut with_send = reads.clone();
         with_send.insert(
@@ -7280,7 +7292,7 @@ mod tests {
         // Every request naming a block another one names, other than `pending`, is answered
         // from the shared reads, unless the batch holds an order-sensitive request, over
         // HTTP and over WebSocket and IPC, whose messages are served on tasks of their own.
-        for (requests, shared) in [(reads, 12), (with_send, 0)] {
+        for (requests, shared) in [(reads, 15), (with_send, 0)] {
             let body = format!("[{}]", requests.join(","));
             let mut expected = b"[".to_vec();
             for (index, request) in requests.iter().enumerate() {

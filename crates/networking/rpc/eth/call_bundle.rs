@@ -1,6 +1,7 @@
 //! `eth_callBundle` (Flashbots), compatible with reth's implementation and alloy's types.
 
 use std::fmt;
+use std::io::Write;
 use std::sync::{Arc, atomic::Ordering};
 use std::time::{Duration, Instant};
 
@@ -13,9 +14,12 @@ use ethrex_common::{
     Address, H256, U256,
     constants::GAS_PER_BLOB,
     serde_utils,
-    types::{BlobsBundle, BlockHeader, ChainConfig, Transaction},
+    types::{
+        BlobsBundle, BlockHeader, ChainConfig, Transaction, TxType, WrappedEIP4844Transaction,
+    },
 };
 use ethrex_crypto::NativeCrypto;
+use ethrex_rlp::decode::RLPDecode;
 use ethrex_storage::Store;
 use ethrex_vm::TxValidationError;
 use serde::{
@@ -26,12 +30,12 @@ use serde_json::{Value, value::RawValue};
 
 use crate::{
     cache::map_each_in_order,
+    response::{write_hex_json, write_json_array, write_str_json},
     rpc::{RpcApiContext, RpcHandler, TypedRpcHandler},
     types::{
         block_identifier::{BlockIdentifier, BlockTag},
         block_override::BlockOverrideSet,
         state_override::StateOverrideSet,
-        transaction::SendRawTransactionRequest,
     },
     utils::RpcErr,
 };
@@ -47,7 +51,7 @@ const MAX_CALL_BUNDLE_TIMEOUT: Duration = Duration::from_millis(10_000);
 
 /// Bundles of at least this many transactions decode them and recover their senders on the
 /// RPC build pool; for fewer the hand-off costs more than it saves.
-const PARALLEL_DECODE_MIN_TXS: usize = 4;
+const PARALLEL_DECODE_MIN_TXS: usize = 8;
 
 const CALL_BUNDLE_TIMEOUT_MESSAGE: &str = "eth_callBundle timeout";
 
@@ -352,6 +356,83 @@ impl From<CallBundleResult> for CallBundleResponse {
     }
 }
 
+/// Room for the JSON of `result` with every field at its longest but `error`: a longer one
+/// grows the buffer.
+fn call_bundle_json_capacity(result: &CallBundleResult) -> usize {
+    const FIELDS: usize = 768;
+    result.results.iter().fold(FIELDS, |total, tx| {
+        total
+            .saturating_add(FIELDS)
+            .saturating_add(tx.output.len().saturating_mul(2))
+    })
+}
+
+/// Appends `result` to `out` as the JSON [`CallBundleResponse`] serializes it to, byte for
+/// byte, without building one or the strings its fields serialize through.
+fn write_call_bundle_result_json(
+    result: &CallBundleResult,
+    out: &mut Vec<u8>,
+) -> serde_json::Result<()> {
+    out.extend_from_slice(b"{\"bundleHash\":");
+    write_hex_json(out, result.bundle_hash.as_bytes());
+    out.extend_from_slice(b",\"bundleGasPrice\":");
+    write_decimal_json(out, result.bundle_gas_price)?;
+    out.extend_from_slice(b",\"coinbaseDiff\":");
+    write_decimal_json(out, result.coinbase_diff)?;
+    out.extend_from_slice(b",\"ethSentToCoinbase\":");
+    write_decimal_json(out, result.eth_sent_to_coinbase)?;
+    out.extend_from_slice(b",\"gasFees\":");
+    write_decimal_json(out, result.gas_fees)?;
+    out.extend_from_slice(b",\"results\":");
+    write_json_array(out, &result.results, write_tx_result_json)?;
+    out.extend_from_slice(b",\"stateBlockNumber\":");
+    serde_json::to_writer(&mut *out, &result.state_block_number)?;
+    out.extend_from_slice(b",\"totalGasUsed\":");
+    serde_json::to_writer(&mut *out, &result.total_gas_used)?;
+    out.push(b'}');
+    Ok(())
+}
+
+/// Appends `result` to `out` as [`CallBundleTxResponse`] serializes it.
+fn write_tx_result_json(out: &mut Vec<u8>, result: &CallBundleTxResult) -> serde_json::Result<()> {
+    out.extend_from_slice(b"{\"coinbaseDiff\":");
+    write_decimal_json(out, result.coinbase_diff)?;
+    out.extend_from_slice(b",\"ethSentToCoinbase\":");
+    write_decimal_json(out, result.eth_sent_to_coinbase)?;
+    out.extend_from_slice(b",\"fromAddress\":");
+    write_hex_json(out, result.from.as_bytes());
+    out.extend_from_slice(b",\"gasFees\":");
+    write_decimal_json(out, result.gas_fees)?;
+    out.extend_from_slice(b",\"gasPrice\":");
+    write_decimal_json(out, result.gas_price)?;
+    out.extend_from_slice(b",\"gasUsed\":");
+    serde_json::to_writer(&mut *out, &result.gas_used)?;
+    out.extend_from_slice(b",\"toAddress\":");
+    match &result.to {
+        Some(to) => write_hex_json(out, to.as_bytes()),
+        None => out.extend_from_slice(b"null"),
+    }
+    out.extend_from_slice(b",\"txHash\":");
+    write_hex_json(out, result.tx_hash.as_bytes());
+    out.extend_from_slice(if result.success {
+        b",\"value\":".as_slice()
+    } else {
+        b",\"revert\":"
+    });
+    write_hex_json(out, &result.output);
+    if let Some(error) = &result.error {
+        out.extend_from_slice(b",\"error\":");
+        write_str_json(out, error)?;
+    }
+    out.push(b'}');
+    Ok(())
+}
+
+/// Appends `value` to `out` as a JSON string of its decimal digits.
+fn write_decimal_json(out: &mut Vec<u8>, value: U256) -> serde_json::Result<()> {
+    write!(out, "\"{value}\"").map_err(serde_json::Error::io)
+}
+
 struct BundleTx {
     tx: Transaction,
     sender: Address,
@@ -402,7 +483,7 @@ impl TypedRpcHandler for CallBundleRequest {
         self.execute(
             context.clone(),
             || (self.txs.clone(), self.state_overrides.clone()),
-            Ok,
+            |result| Ok(result.into()),
         )
         .await
     }
@@ -427,7 +508,12 @@ impl CallBundleRequest {
                     .execute(
                         context.clone(),
                         move || (raw_txs, state_overrides),
-                        |response| crate::response::RpcOutput::serialize(&response),
+                        |result| {
+                            let mut json = Vec::with_capacity(call_bundle_json_capacity(&result));
+                            write_call_bundle_result_json(&result, &mut json)
+                                .map_err(|error| RpcErr::Internal(error.to_string()))?;
+                            Ok(crate::response::RpcOutput::Raw(json.into()))
+                        },
                     )
                     .await
             }),
@@ -435,13 +521,13 @@ impl CallBundleRequest {
         .await
     }
 
-    /// Runs the bundle and hands its response to `finish`, on the blocking pool. `bundle`
+    /// Runs the bundle and hands its result to `finish`, on the blocking pool. `bundle`
     /// gives the raw transactions and the state overrides once an execution slot is held.
     async fn execute<T: Send + 'static>(
         &self,
         context: RpcApiContext,
         bundle: impl FnOnce() -> (Vec<Bytes>, Option<StateOverrideSet>),
-        finish: fn(CallBundleResponse) -> Result<T, RpcErr>,
+        finish: fn(CallBundleResult) -> Result<T, RpcErr>,
     ) -> Result<T, RpcErr> {
         // One deadline for the whole request: reading the chain, waiting for an execution
         // slot, decoding and running the bundle.
@@ -545,7 +631,7 @@ impl CallBundleRequest {
                         },
                     )
                     .map_err(call_bundle_error_to_rpc)
-                    .and_then(|result| finish(CallBundleResponse::from(result)))
+                    .and_then(finish)
             },
         )
         .await
@@ -733,19 +819,22 @@ fn decode_bundle_tx(raw: &[u8]) -> Result<BundleTx, RpcErr> {
         return Err(RpcErr::InvalidParams("empty transaction data".to_string()));
     }
     let undecodable = || RpcErr::InvalidParams("failed to decode signed transaction".to_string());
-    let decoded = SendRawTransactionRequest::decode_canonical(raw).map_err(|_| undecodable())?;
-    let (tx, blobs_bundle) = match decoded {
-        SendRawTransactionRequest::PrivilegedL2(_) => return Err(undecodable()),
-        SendRawTransactionRequest::EIP4844(wrapped) => {
-            if wrapped.blobs_bundle.blobs.is_empty() {
-                return Err(undecodable());
-            }
-            (
-                Transaction::EIP4844Transaction(wrapped.tx),
-                Some(wrapped.blobs_bundle),
-            )
+    let (tx, blobs_bundle) = if raw[0] == TxType::EIP4844 as u8 {
+        let wrapped = WrappedEIP4844Transaction::decode(&raw[1..]).map_err(|_| undecodable())?;
+        if wrapped.blobs_bundle.blobs.is_empty() {
+            return Err(undecodable());
         }
-        other => (other.to_transaction(), None),
+        (
+            Transaction::EIP4844Transaction(wrapped.tx),
+            Some(wrapped.blobs_bundle),
+        )
+    } else {
+        // Hashes the bytes it decodes, once: that hash is the transaction's, and looks its
+        // sender up among the ones this node recovered before.
+        match Transaction::decode_canonical_seeded(raw, &NativeCrypto).map_err(|_| undecodable())? {
+            Transaction::PrivilegedL2Transaction(_) => return Err(undecodable()),
+            tx => (tx, None),
+        }
     };
     let sender = tx
         .sender(&NativeCrypto)
@@ -916,6 +1005,7 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
+    use crate::cache::pool_dispatches;
     use crate::rpc::{DEFAULT_RPC_GAS_CAP, map_http_requests};
     use crate::test_utils::{TEST_GENESIS, context_without_p2p};
     use crate::utils::{RpcErrorMetadata, RpcRequest};
@@ -2592,7 +2682,8 @@ mod tests {
     /// and SHALL report the first invalid transaction's error whatever comes after it.
     #[tokio::test]
     async fn parallel_decoding_keeps_order_and_reports_the_first_invalid_transaction() {
-        let txs: Vec<Transaction> = (0..6)
+        let count = PARALLEL_DECODE_MIN_TXS as u64;
+        let txs: Vec<Transaction> = (0..count)
             .map(|nonce| {
                 Tx {
                     nonce,
@@ -2623,26 +2714,13 @@ mod tests {
         }));
         let undecodable = (-32602, "failed to decode signed transaction".to_string());
         let bad_signature = (-32602, "invalid transaction signature".to_string());
-        for (bundle, expected) in [
-            (
-                vec![
-                    raws[0].clone(),
-                    "0x1234".to_string(),
-                    raws[2].clone(),
-                    unsigned.clone(),
-                ],
-                &undecodable,
-            ),
-            (
-                vec![
-                    raws[0].clone(),
-                    unsigned.clone(),
-                    raws[2].clone(),
-                    "0x1234".to_string(),
-                ],
-                &bad_signature,
-            ),
+        for (second, fourth, expected) in [
+            ("0x1234", unsigned.as_str(), &undecodable),
+            (unsigned.as_str(), "0x1234", &bad_signature),
         ] {
+            let mut bundle = raws.clone();
+            bundle[1] = second.to_string();
+            bundle[3] = fourth.to_string();
             assert_eq!(
                 &call_bundle_err(json!({
                     "txs": bundle, "blockNumber": "0x1", "stateBlockNumber": "latest",
@@ -2656,19 +2734,244 @@ mod tests {
             .iter()
             .map(|tx| tx.encode_canonical_to_vec().into())
             .collect();
+        let before = pool_dispatches();
+        decode_bundle_txs(&raw_bytes[1..]).unwrap();
+        assert_eq!(pool_dispatches(), before, "a smaller bundle stays put");
         let decoded = decode_bundle_txs(&raw_bytes).unwrap();
+        assert_eq!(pool_dispatches(), before + 1, "this one is handed over");
         assert_eq!(
             decoded
                 .iter()
                 .map(|bundle_tx| bundle_tx.tx.nonce())
                 .collect::<Vec<_>>(),
-            (0..6).collect::<Vec<_>>()
+            (0..count).collect::<Vec<_>>()
         );
         assert!(
             decoded
                 .iter()
                 .all(|bundle_tx| bundle_tx.sender == address_of(&rich()))
         );
+    }
+
+    /// The sender the node keeps for `tx`, looked up as [`decode_bundle_tx`] does and without
+    /// recovering it.
+    fn kept_sender(tx: &Transaction) -> Option<Address> {
+        let raw = tx.encode_canonical_to_vec();
+        match Transaction::decode_canonical_seeded(&raw, &NativeCrypto).unwrap() {
+            Transaction::EIP1559Transaction(tx) => tx.sender_cache.get().copied(),
+            tx => panic!("{tx:?}"),
+        }
+    }
+
+    /// Decoding a bundle transaction SHALL keep its recovered sender for the next bundle that
+    /// holds it, by the hash of exactly those bytes, and SHALL keep nothing for a transaction
+    /// whose signature is invalid, which fails the same way every time.
+    #[test]
+    fn recovered_senders_are_kept_and_failed_recoveries_are_not() {
+        let secret = key(0x33);
+        let signed = |nonce| {
+            Tx {
+                nonce,
+                data: Bytes::from_static(b"kept senders"),
+                ..Default::default()
+            }
+            .signed(&secret)
+        };
+        let decode = |tx: &Transaction| decode_bundle_tx(&tx.encode_canonical_to_vec());
+        let tx = signed(1);
+        assert_eq!(kept_sender(&tx), None);
+        assert_eq!(decode(&tx).unwrap().sender, address_of(&secret));
+        assert_eq!(kept_sender(&tx), Some(address_of(&secret)));
+        assert_eq!(decode(&tx).unwrap().sender, address_of(&secret));
+        assert_eq!(kept_sender(&signed(2)), None);
+
+        // The same signed fields under signatures that recover no one: `s` in the upper half of
+        // the curve order, and no signature at all.
+        for (r, s) in [(U256::one(), U256::MAX), (U256::zero(), U256::zero())] {
+            // Signed anew, as a transaction keeps its encoding once it has one.
+            let mut invalid = signed(1);
+            let Transaction::EIP1559Transaction(inner) = &mut invalid else {
+                unreachable!();
+            };
+            (inner.signature_r, inner.signature_s) = (r, s);
+            for _ in 0..2 {
+                assert_eq!(
+                    error(decode(&invalid).map(|_| ()).unwrap_err()),
+                    (-32602, "invalid transaction signature".to_string())
+                );
+                assert_eq!(kept_sender(&invalid), None);
+            }
+        }
+    }
+
+    /// Decoding a bundle transaction SHALL accept exactly what `eth_sendRawTransaction` decodes,
+    /// privileged transactions aside, with the hash and the sender of the decoded fields: for
+    /// every type, and for those bytes truncated, extended, or with any one byte changed.
+    #[test]
+    fn bundle_transactions_decode_as_raw_ones() {
+        use crate::types::transaction::SendRawTransactionRequest;
+        use ethrex_common::types::{EIP2930Transaction, EIP7702Transaction};
+        let to = Address::repeat_byte(0x0c);
+        let access_list = vec![(to, vec![H256::repeat_byte(1)])];
+        let data = Bytes::from_static(b"\x01\x80");
+        let sign_typed = |mut tx: Transaction| {
+            let (payload, _) = tx.signing_payload().unwrap().unwrap();
+            let message = secp256k1::Message::from_digest(NativeCrypto.keccak256(&payload));
+            let (id, signature) = secp256k1::SECP256K1
+                .sign_ecdsa_recoverable(&message, &rich())
+                .serialize_compact();
+            let r = U256::from_big_endian(&signature[..32]);
+            let s = U256::from_big_endian(&signature[32..]);
+            let parity = U256::from(i32::from(id) as u8);
+            match &mut tx {
+                Transaction::EIP2930Transaction(tx) => {
+                    (tx.signature_r, tx.signature_s, tx.signature_y_parity) = (r, s, parity)
+                }
+                Transaction::EIP7702Transaction(tx) => {
+                    (tx.signature_r, tx.signature_s, tx.signature_y_parity) = (r, s, parity)
+                }
+                _ => unreachable!(),
+            }
+            tx
+        };
+        let txs = [
+            Tx {
+                data: data.clone(),
+                ..Default::default()
+            }
+            .signed(&rich()),
+            sign(
+                Transaction::LegacyTransaction(LegacyTransaction {
+                    gas_price: U256::from(GWEI),
+                    gas: 21_000,
+                    to: TxKind::Create,
+                    data,
+                    ..Default::default()
+                }),
+                &rich(),
+            ),
+            sign_typed(Transaction::EIP2930Transaction(EIP2930Transaction {
+                chain_id: CHAIN_ID,
+                gas_limit: 30_000,
+                to: TxKind::Call(to),
+                access_list: access_list.clone(),
+                ..Default::default()
+            })),
+            sign_typed(Transaction::EIP7702Transaction(EIP7702Transaction {
+                chain_id: CHAIN_ID,
+                gas_limit: 30_000,
+                to,
+                access_list,
+                ..Default::default()
+            })),
+        ];
+        let as_raw = |raw: &[u8]| {
+            let tx = SendRawTransactionRequest::decode_canonical(raw)
+                .map_err(|_| "failed to decode signed transaction".to_string())?;
+            if matches!(tx, SendRawTransactionRequest::PrivilegedL2(_))
+                || matches!(&tx, SendRawTransactionRequest::EIP4844(tx) if tx.blobs_bundle.blobs.is_empty())
+            {
+                return Err("failed to decode signed transaction".to_string());
+            }
+            let tx = tx.to_transaction();
+            let sender = tx.sender(&NativeCrypto);
+            let sender = sender.map_err(|_| "invalid transaction signature".to_string())?;
+            // Computed from the decoded fields: nothing seeded a hash into this one.
+            Ok((tx.hash(&NativeCrypto), sender))
+        };
+        let in_bundle = |raw: &[u8]| {
+            let decoded = decode_bundle_tx(raw).map_err(|err| error(err).1)?;
+            Ok((decoded.tx.hash(&NativeCrypto), decoded.sender))
+        };
+        let mut accepted = 0;
+        for tx in &txs {
+            let raw = tx.encode_canonical_to_vec();
+            assert_eq!(
+                in_bundle(&raw),
+                Ok((tx.hash(&NativeCrypto), address_of(&rich())))
+            );
+            let mut variants = vec![raw[..raw.len() - 1].to_vec(), [&raw[..], &[0]].concat()];
+            for index in 0..raw.len() {
+                for byte in [0x00, 0x01, 0x7e, 0x7f, 0x80, 0x81, 0xb8, 0xc0, 0xf8, 0xff] {
+                    let mut variant = raw.clone();
+                    variant[index] = byte;
+                    variants.push(variant);
+                }
+            }
+            for variant in variants {
+                let bundled = in_bundle(&variant);
+                assert_eq!(bundled, as_raw(&variant), "{}", hex::encode(&variant));
+                accepted += usize::from(bundled.is_ok());
+            }
+        }
+        assert!(accepted > 100, "{accepted} variants decode");
+    }
+
+    /// [`write_call_bundle_result_json`] SHALL append the bytes `serde_json` gives for the
+    /// [`CallBundleResponse`] of the result: successes, reverts and halts, creations, no
+    /// transactions, extreme quantities, and errors that need escaping.
+    #[test]
+    fn written_results_are_the_ones_serde_serializes() {
+        let tx = |amount: U256, success, output: &[u8], error: Option<&str>| CallBundleTxResult {
+            tx_hash: H256::repeat_byte(0xab),
+            from: Address::from_low_u64_be(0xF0),
+            to: Some(FRESH),
+            gas_used: amount.low_u64(),
+            gas_price: amount,
+            gas_fees: amount / 2,
+            coinbase_diff: amount / 3,
+            eth_sent_to_coinbase: amount / 5,
+            success,
+            output: Bytes::copy_from_slice(output),
+            error: error.map(str::to_owned),
+        };
+        let every_byte: Vec<u8> = (0..=u8::MAX).collect();
+        let created = CallBundleTxResult {
+            to: None,
+            ..tx(U256::from(7), true, &every_byte, None)
+        };
+        let results = vec![
+            tx(U256::zero(), true, &[], None),
+            tx(U256::MAX, false, &[0xde, 0xad], Some("execution reverted")),
+            created,
+            tx(
+                U256::from(10),
+                false,
+                &[],
+                Some("a \"quoted\" \\ error\n\u{1}\u{7f}ñ😀"),
+            ),
+            tx(U256::one(), false, &[], Some("")),
+            // An outcome no execution gives, still written as it is serialized.
+            tx(U256::one(), true, &[1], Some("error")),
+            tx(U256::one(), false, &[1], None),
+        ];
+        let bundles = [
+            (U256::zero(), 0, vec![]),
+            (U256::MAX, u64::MAX, results.clone()),
+        ];
+        let singles = results
+            .into_iter()
+            .map(|result| (U256::from(1_000), 1, vec![result]));
+        for (amount, number, results) in bundles.into_iter().chain(singles) {
+            let result = CallBundleResult {
+                bundle_hash: H256::from_low_u64_be(number),
+                bundle_gas_price: amount,
+                coinbase_diff: amount / 3,
+                eth_sent_to_coinbase: amount / 7,
+                gas_fees: amount / 9,
+                results,
+                state_block_number: number,
+                total_gas_used: number / 2,
+            };
+            let mut written = b"before".to_vec();
+            write_call_bundle_result_json(&result, &mut written).unwrap();
+            assert!(written.len() <= call_bundle_json_capacity(&result));
+            let expected = serde_json::to_string(&CallBundleResponse::from(result)).unwrap();
+            assert_eq!(
+                String::from_utf8(written).unwrap(),
+                format!("before{expected}")
+            );
+        }
     }
 
     /// The request's time budget SHALL be `timeout` milliseconds, the default when absent or

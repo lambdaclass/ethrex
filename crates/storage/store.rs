@@ -6851,14 +6851,8 @@ impl Store {
     /// A row whose `JUMPDEST` item is damaged fails as it does for the executable read.
     /// The empty code hash always resolves to empty bytecode.
     pub fn get_account_code_bytes(&self, code_hash: H256) -> Result<Option<Bytes>, StoreError> {
-        if code_hash == *ethrex_common::constants::EMPTY_KECCAK_HASH {
-            return Ok(Some(Bytes::new()));
-        }
-        if let Some(code) = self.buffer()?.get_code(&code_hash) {
-            return Ok(Some(code.code_bytes()));
-        }
-        if let Some(code) = self.account_code_cache.shard(&code_hash)?.get(&code_hash)? {
-            return Ok(Some(code.code_bytes()));
+        if let Some(code) = self.code_bytes_in_memory(&code_hash)? {
+            return Ok(Some(code));
         }
         if let Some(raw) = self.backend.get_raw_code_typed(&code_hash.0) {
             return raw;
@@ -6878,6 +6872,19 @@ impl Store {
                 );
             })?;
         decoded.transpose()
+    }
+
+    /// The raw bytecode for `code_hash` if it can be told without a disk read: the empty code's,
+    /// or one in the write buffer or the bytecode cache.
+    fn code_bytes_in_memory(&self, code_hash: &H256) -> Result<Option<Bytes>, StoreError> {
+        if *code_hash == *ethrex_common::constants::EMPTY_KECCAK_HASH {
+            return Ok(Some(Bytes::new()));
+        }
+        if let Some(code) = self.buffer()?.get_code(code_hash) {
+            return Ok(Some(code.code_bytes()));
+        }
+        let shard = self.account_code_cache.shard(code_hash)?;
+        Ok(shard.get(code_hash)?.map(|code| code.code_bytes()))
     }
 
     fn read_account_code(
@@ -24212,6 +24219,164 @@ impl StateView {
         self.store
             .storage_at_with_pinned(&self.pinned, address, storage_key)
     }
+
+    /// Whether [`Self::accounts_at`] and [`Self::storage_slots_at`] read their keys in one batch,
+    /// rather than one by one: whether this view's flat rows are exact at its state, wipes
+    /// included, the condition under which [`Self::storage_at`] reads them too.
+    pub fn reads_in_batches(&self) -> bool {
+        let pinned = &self.pinned;
+        pinned.flat_bound
+            && pinned.fkv_complete
+            && pinned.storage_flat_trusted
+            && !pinned.pinned_root.overlay_serves()
+            && self.store.is_inline_merkle_v2()
+    }
+
+    /// The accounts at `addresses`, in their order: what [`Self::account_state`] gives for each,
+    /// the ones no view read before in one batch where the backend has one. Fails as a whole on
+    /// the first read that fails.
+    pub fn accounts_at(
+        &self,
+        addresses: &[Address],
+    ) -> Result<Vec<Option<AccountState>>, StoreError> {
+        let one_by_one = || addresses.iter().map(|&at| self.account_state(at)).collect();
+        let pinned = &self.pinned;
+        if pinned.state_root == EMPTY_TRIE_HASH || !self.reads_in_batches() {
+            return one_by_one();
+        }
+        self.store.injected_batch_read_failure(addresses)?;
+        let reads = pinned.reads.as_ref();
+        let mut accounts = vec![None; addresses.len()];
+        let mut missing = Vec::new();
+        let mut hashed = Vec::new();
+        for (index, address) in addresses.iter().enumerate() {
+            match reads.and_then(|reads| reads.account(address)) {
+                Some(account) => accounts[index] = account,
+                None => {
+                    missing.push(index);
+                    hashed.push(hash_address_fixed(address).0);
+                }
+            }
+        }
+        let Some(batch) = pinned.read_view.multi_get_flat_accounts_typed(&hashed) else {
+            return one_by_one();
+        };
+        ensure_batch_len(batch.len(), missing.len())?;
+        for (index, account) in missing.into_iter().zip(batch) {
+            let account = account?;
+            accounts[index] = account;
+            if let Some(reads) = reads {
+                reads.remember_account(addresses[index], account);
+            }
+        }
+        Ok(accounts)
+    }
+
+    /// The values of the storage slots `slots` names by account address and key, in their
+    /// order: what [`Self::storage_at`] gives for each, the ones no view read before in one
+    /// batch where the backend has one. Fails as a whole on the first read that fails.
+    pub fn storage_slots_at(
+        &self,
+        slots: &[(Address, H256)],
+    ) -> Result<Vec<Option<U256>>, StoreError> {
+        let one_by_one = || {
+            slots
+                .iter()
+                .map(|&(address, key)| self.storage_at(address, key))
+                .collect()
+        };
+        let pinned = &self.pinned;
+        if pinned.state_root == EMPTY_TRIE_HASH || !self.reads_in_batches() {
+            return one_by_one();
+        }
+        let reads = pinned.reads.as_ref();
+        let mut values = vec![None; slots.len()];
+        let mut missing = Vec::new();
+        let mut hashed = Vec::new();
+        // Slots of one account usually follow each other: its address is hashed once for them.
+        let mut last_account: Option<(Address, [u8; 32])> = None;
+        for (index, slot) in slots.iter().enumerate() {
+            let (address, key) = slot;
+            if let Some(value) = reads.and_then(|reads| reads.slot(slot)) {
+                values[index] = value;
+                continue;
+            }
+            // An account already read through this view settles, without a read, the slots of an
+            // absent account or of one with the empty storage root.
+            if let Some(account) = reads.and_then(|reads| reads.account(address))
+                && account.is_none_or(|account| account.storage_root == EMPTY_TRIE_HASH)
+            {
+                continue;
+            }
+            let hashed_address = match last_account {
+                Some((last, hashed_address)) if last == *address => hashed_address,
+                _ => hash_address_fixed(address).0,
+            };
+            last_account = Some((*address, hashed_address));
+            missing.push(index);
+            hashed.push((hashed_address, hash_key_fixed(key)));
+        }
+        let Some(batch) = pinned.read_view.multi_get_flat_storage_typed(&hashed) else {
+            return one_by_one();
+        };
+        ensure_batch_len(batch.len(), missing.len())?;
+        for (index, value) in missing.into_iter().zip(batch) {
+            let value = value?;
+            values[index] = value;
+            if let Some(reads) = reads {
+                reads.remember_slot(slots[index], value);
+            }
+        }
+        Ok(values)
+    }
+
+    /// [`Store::get_account_code_bytes`]: a code never changes, so it is not read from the
+    /// snapshot this view pins.
+    pub fn code_bytes(&self, code_hash: H256) -> Result<Option<Bytes>, StoreError> {
+        self.store.get_account_code_bytes(code_hash)
+    }
+
+    /// The raw bytecodes for `code_hashes`, in their order: what
+    /// [`Store::get_account_code_bytes`] gives for each, the ones neither the write buffer nor
+    /// the bytecode cache holds in one batch where the backend has one. Fails as a whole on the
+    /// first read that fails.
+    pub fn code_bytes_batch(&self, code_hashes: &[H256]) -> Result<Vec<Option<Bytes>>, StoreError> {
+        let store = &self.store;
+        let mut codes = vec![None; code_hashes.len()];
+        let mut missing = Vec::new();
+        for (index, hash) in code_hashes.iter().enumerate() {
+            match store.code_bytes_in_memory(hash)? {
+                Some(code) => codes[index] = Some(code),
+                None => missing.push(index),
+            }
+        }
+        let raw_hashes: Vec<[u8; 32]> = missing.iter().map(|&i| code_hashes[i].0).collect();
+        let batch = match self.pinned.read_view.get_raw_codes_batch_typed(&raw_hashes) {
+            Some(batch) => batch,
+            None => raw_hashes.iter().map(|_| Ok(None)).collect(),
+        };
+        ensure_batch_len(batch.len(), missing.len())?;
+        for (index, code) in missing.into_iter().zip(batch) {
+            codes[index] = match code? {
+                Some(code) => Some(code),
+                // The view is a snapshot, and may be older than the write that moved this code
+                // out of the buffer, so only the store itself can tell that it has none.
+                None => store.get_account_code_bytes(code_hashes[index])?,
+            };
+        }
+        Ok(codes)
+    }
+}
+
+/// Refuses a batch read that did not answer every key: its results could not be told apart from
+/// those of other keys.
+fn ensure_batch_len(answered: usize, asked: usize) -> Result<(), StoreError> {
+    if answered == asked {
+        return Ok(());
+    }
+    Err(StoreError::Custom(format!(
+        "a batch read of {asked} keys gave {answered} results"
+    )))
 }
 
 /// How many shards [`HeadStateReads`] splits each of its maps into.
@@ -33406,6 +33571,120 @@ mod state_view_tests {
                 .map(|slot| (slot.proof.clone(), slot.key, slot.value))
                 .collect(),
         )
+    }
+
+    /// Batch reads through a view, shared or not and whether or not it read their keys before,
+    /// SHALL give for each key what reading it alone through a view of its own gives: accounts,
+    /// slots and codes present, absent, unset, empty and repeated, in the order asked, none
+    /// asked included. A code stored after the view opened SHALL be found too.
+    async fn batch_reads_match_single_ones(mut store: Store, in_batches: bool) {
+        use ethrex_common::types::{Genesis, GenesisAccount};
+        let contract = Address::repeat_byte(0xc0);
+        let other = Address::repeat_byte(0xc1);
+        let codeless = Address::repeat_byte(0xe0);
+        let absent = Address::repeat_byte(0xab);
+        let code = |byte| Bytes::from(vec![0x5b, byte]);
+        let account = |code: Bytes, slots: std::ops::Range<u64>| GenesisAccount {
+            code,
+            storage: slots.map(|slot| (slot.into(), (slot + 1).into())).collect(),
+            balance: U256::from(3),
+            nonce: 1,
+        };
+        let mut genesis = Genesis::default();
+        genesis.alloc.insert(contract, account(code(1), 0..40));
+        genesis.alloc.insert(other, account(code(2), 5..6));
+        genesis.alloc.insert(codeless, account(Bytes::new(), 0..0));
+        store.add_initial_state(genesis).await.unwrap();
+        let root = store.get_block_header(0).unwrap().unwrap().state_root;
+
+        let addresses = [contract, absent, other, codeless, contract, absent];
+        let slots: Vec<(Address, H256)> = (0..45u64)
+            .rev()
+            .flat_map(|slot| [contract, other, absent, codeless].map(|at| (at, slot)))
+            .chain([(contract, 3), (contract, 3), (contract, 44)])
+            .map(|(address, slot)| (address, H256::from_low_u64_be(slot)))
+            .collect();
+        let late = Code::from_bytecode(code(3), &NativeCrypto);
+        let hash = |bytes: Bytes| keccak(&bytes);
+        let codes = [
+            hash(code(1)),
+            late.hash,
+            hash(Bytes::new()),
+            H256::repeat_byte(7),
+            hash(code(2)),
+            hash(code(1)),
+        ];
+
+        let single = store.unshared_state_view(root).unwrap().unwrap();
+        let shared = store.state_view(root).unwrap().unwrap();
+        let unshared = store.unshared_state_view(root).unwrap().unwrap();
+        assert!(shared.shared_state_id().is_some());
+        assert_eq!(unshared.shared_state_id(), None);
+        assert_eq!(shared.reads_in_batches(), in_batches);
+        store.add_account_code(late.clone()).await.unwrap();
+        let accounts = addresses.map(|address| single.account_state(address).unwrap());
+        assert_eq!(
+            accounts.map(|account| account.is_some()),
+            [true, false, true, true, true, false]
+        );
+        let values: Vec<_> = slots
+            .iter()
+            .map(|&(address, slot)| single.storage_at(address, slot).unwrap())
+            .collect();
+        assert_eq!(values.iter().flatten().count(), 40 + 1 + 2);
+        let bytes = codes.map(|hash| store.get_account_code_bytes(hash).unwrap());
+        assert_eq!(bytes[1], Some(late.code_bytes()));
+        assert_eq!(bytes[3], None);
+        for view in [&shared, &unshared] {
+            // Some of the keys were read through the shared view before the rest is asked for.
+            let some = slots.iter().copied().step_by(3).collect::<Vec<_>>();
+            view.storage_slots_at(&some).unwrap();
+            view.accounts_at(&addresses[1..3]).unwrap();
+            for _ in 0..2 {
+                assert_eq!(view.accounts_at(&addresses).unwrap(), accounts);
+                assert_eq!(view.storage_slots_at(&slots).unwrap(), values);
+                assert_eq!(view.code_bytes_batch(&codes).unwrap(), bytes);
+            }
+            assert!(view.accounts_at(&[]).unwrap().is_empty());
+            assert!(view.storage_slots_at(&[]).unwrap().is_empty());
+            assert!(view.code_bytes_batch(&[]).unwrap().is_empty());
+        }
+
+        let empty = store.state_view(EMPTY_TRIE_HASH).unwrap().unwrap();
+        assert_eq!(empty.accounts_at(&addresses).unwrap(), [None; 6]);
+        assert_eq!(
+            empty.storage_slots_at(&slots).unwrap(),
+            vec![None; slots.len()]
+        );
+
+        // One account that cannot be read fails the whole batch.
+        store.fail_account_state_reads(other);
+        let fresh = store.unshared_state_view(root).unwrap().unwrap();
+        assert!(fresh.accounts_at(&addresses).is_err());
+        assert!(fresh.accounts_at(&[contract, absent]).is_ok());
+        store.clear_account_state_read_failure();
+    }
+
+    #[tokio::test]
+    async fn batch_reads_match_single_ones_in_memory() {
+        let store = Store::new("", EngineType::InMemory).unwrap();
+        batch_reads_match_single_ones(store, false).await;
+    }
+
+    #[cfg(feature = "ethrexdb")]
+    #[tokio::test]
+    async fn batch_reads_match_single_ones_on_ethrexdb() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path(), EngineType::EthrexDbHybrid).unwrap();
+        batch_reads_match_single_ones(store, true).await;
+    }
+
+    /// A batch that does not answer every key SHALL be refused, not matched to the wrong ones.
+    #[test]
+    fn a_batch_of_another_length_is_refused() {
+        assert!(ensure_batch_len(2, 2).is_ok());
+        assert!(ensure_batch_len(1, 2).is_err());
+        assert!(ensure_batch_len(3, 2).is_err());
     }
 
     /// A `StateView` keeps reading the state it was checked against after a commit

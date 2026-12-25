@@ -42,6 +42,7 @@ pub struct GetTransactionCountRequest {
     pub block: BlockIdentifierOrHash,
 }
 
+#[derive(Clone)]
 pub struct GetProofRequest {
     pub address: Address,
     pub storage_keys: Vec<H256>,
@@ -274,6 +275,17 @@ fn encode_hex_json_bytes(bytes: &[u8]) -> Bytes {
     Bytes::from(out)
 }
 
+/// `code` as `eth_getCode` answers it: `"0x"` for an account without code, and for a code the
+/// node does not hold.
+fn encode_code_json(code: Option<&[u8]>) -> Bytes {
+    encode_hex_json_bytes(code.unwrap_or_default())
+}
+
+/// A storage slot's value as `eth_getStorageAt` answers it, zero for an unset one.
+fn encode_slot_json(value: Option<U256>) -> Bytes {
+    encode_h256_json_bytes(H256::from_uint(&value.unwrap_or_default()))
+}
+
 /// Encodes a 32-byte storage value directly into a JSON string `"0x<64 hex>"` on the stack.
 fn encode_h256_json_bytes(value: H256) -> Bytes {
     let mut buf = [0u8; 68];
@@ -285,87 +297,251 @@ fn encode_h256_json_bytes(value: H256) -> Bytes {
     Bytes::copy_from_slice(&buf)
 }
 
-/// What one `eth_getBalance` or `eth_getTransactionCount` request asks for: an account at
-/// a block.
+/// What one request asks of the state of a block, for the methods whose reads a batch shares.
 #[derive(Clone, Copy)]
-enum AccountField {
-    Balance,
-    Nonce,
+enum StateRead {
+    Balance(Address),
+    Nonce(Address),
+    Code(Address),
+    Slot(Address, H256),
 }
 
-/// The account field, block and address `request` asks for, when its batch may share the
-/// read: an `eth_getBalance` or `eth_getTransactionCount` whose params parse and whose
-/// block is not `pending`, which the mempool can change.
-fn shared_account_read(
-    request: &RpcRequest,
-) -> Option<(AccountField, BlockIdentifierOrHash, Address)> {
-    let (field, block, address) = match request.method.as_str() {
+/// What `request` reads and the block it reads it at, when its batch may share the read: an
+/// `eth_getBalance`, `eth_getTransactionCount`, `eth_getCode` or `eth_getStorageAt` whose params
+/// parse and whose block is not `pending`, which the mempool can change.
+fn shared_state_read(request: &RpcRequest) -> Option<(StateRead, BlockIdentifierOrHash)> {
+    let params = &request.params;
+    let (read, block) = match request.method.as_str() {
         "eth_getBalance" => {
-            let parsed = GetBalanceRequest::parse(&request.params).ok()?;
-            (AccountField::Balance, parsed.block, parsed.address)
+            let parsed = GetBalanceRequest::parse(params).ok()?;
+            (StateRead::Balance(parsed.address), parsed.block)
         }
         "eth_getTransactionCount" => {
-            let parsed = GetTransactionCountRequest::parse(&request.params).ok()?;
-            (AccountField::Nonce, parsed.block, parsed.address)
+            let parsed = GetTransactionCountRequest::parse(params).ok()?;
+            (StateRead::Nonce(parsed.address), parsed.block)
+        }
+        "eth_getCode" => {
+            let parsed = GetCodeRequest::parse(params).ok()?;
+            (StateRead::Code(parsed.address), parsed.block)
+        }
+        "eth_getStorageAt" => {
+            let parsed = GetStorageAtRequest::parse(params).ok()?;
+            let read = StateRead::Slot(parsed.address, parsed.storage_slot);
+            (read, parsed.block)
         }
         _ => return None,
     };
-    (block != BlockTag::Pending).then_some((field, block, address))
+    (block != BlockTag::Pending).then_some((read, block))
 }
 
-/// Most accounts a batch's shared read takes between checks that the batch is still
-/// awaited.
-const SHARED_ACCOUNT_READ_CHUNK: usize = 64;
+/// Most accounts, storage slots or codes a request or a batch reads at once, between checks
+/// that it is still awaited.
+const STATE_READ_CHUNK: usize = 64;
 
-/// An account read for a batch: the account, or the error reading it, or resolving its
-/// block's state, failed with.
-type AccountRead = Result<Option<AccountState>, RpcErr>;
+/// A read made for a batch: its value, or the error it, or resolving its block's state, failed
+/// with.
+type SharedRead<T> = Result<T, RpcErr>;
 
-/// The accounts the `eth_getBalance` and `eth_getTransactionCount` requests of one batch
-/// ask for, at each block two or more of them name: the block's state resolved once for
-/// all of them, and each account read from it once, whichever method and however many
-/// requests ask for it. Each request is then answered from here with what it would answer
-/// on its own: the same result, or the same error, as the state resolved for the block,
-/// which is also the one state they all read, even for a tag such as `latest` that a new
-/// block can move. A request this holds nothing for is served on its own.
+/// What the requests of a batch read at one block, each account and slot once.
+#[derive(Default)]
+struct StateQueries {
+    /// Every account a request asks a field or the code of.
+    accounts: Vec<Address>,
+    /// The ones it asks the code of.
+    code_accounts: Vec<Address>,
+    slots: Vec<(Address, H256)>,
+}
+
+impl StateQueries {
+    fn of(reads: Vec<StateRead>) -> Self {
+        let mut queries = Self::default();
+        for read in reads {
+            match read {
+                StateRead::Balance(address) | StateRead::Nonce(address) => {
+                    queries.accounts.push(address)
+                }
+                StateRead::Code(address) => {
+                    queries.accounts.push(address);
+                    queries.code_accounts.push(address);
+                }
+                StateRead::Slot(address, slot) => queries.slots.push((address, slot)),
+            }
+        }
+        for addresses in [&mut queries.accounts, &mut queries.code_accounts] {
+            addresses.sort_unstable();
+            addresses.dedup();
+        }
+        queries.slots.sort_unstable();
+        queries.slots.dedup();
+        queries
+    }
+
+    /// Reads everything asked from `state`, until `cancelled` is raised: the accounts, the
+    /// slots, and then the codes the accounts have.
+    fn read(self, state: &StateView, cancelled: &AtomicBool) -> StateReads {
+        let accounts = read_in_chunks(
+            &self.accounts,
+            cancelled,
+            |chunk| state.accounts_at(chunk),
+            |address| state.account_state(address),
+        );
+        let slots = read_in_chunks(
+            &self.slots,
+            cancelled,
+            |chunk| state.storage_slots_at(chunk),
+            |(address, slot)| state.storage_at(address, slot),
+        );
+        let mut code_hashes: Vec<H256> = self
+            .code_accounts
+            .iter()
+            .filter_map(|address| account_code_hash(accounts.get(address)?.as_ref().ok()?))
+            .collect();
+        code_hashes.sort_unstable();
+        code_hashes.dedup();
+        let codes = read_in_chunks(
+            &code_hashes,
+            cancelled,
+            |chunk| state.code_bytes_batch(chunk),
+            |hash| state.code_bytes(hash),
+        );
+        StateReads {
+            accounts,
+            slots,
+            // Serialized here, once for every request that asks for the code.
+            codes: codes
+                .into_iter()
+                .map(|(hash, code)| (hash, code.map(|code| encode_code_json(code.as_deref()))))
+                .collect(),
+        }
+    }
+
+    /// Everything asked, failed with `error`.
+    fn fail(self, error: &RpcErr) -> StateReads {
+        let accounts = self.accounts.into_iter();
+        let slots = self.slots.into_iter();
+        StateReads {
+            accounts: accounts.map(|key| (key, Err(error.clone()))).collect(),
+            slots: slots.map(|key| (key, Err(error.clone()))).collect(),
+            codes: HashMap::new(),
+        }
+    }
+}
+
+/// The hash of `account`'s code, `None` for an absent account and one without code.
+fn account_code_hash(account: &Option<AccountState>) -> Option<H256> {
+    account
+        .map(|account| account.code_hash)
+        .filter(|hash| *hash != *EMPTY_KECCAK_HASH)
+}
+
+/// The values of `keys`, read [`STATE_READ_CHUNK`] at a time by `read_chunk`, which gives one
+/// for each key of its chunk in their order. Where it fails, `read_one` reads that chunk key by
+/// key, so that a key that cannot be read fails alone. The keys left once `cancelled` is raised
+/// are missing from the result.
+fn read_in_chunks<K, V>(
+    keys: &[K],
+    cancelled: &AtomicBool,
+    read_chunk: impl Fn(&[K]) -> Result<Vec<V>, StoreError>,
+    read_one: impl Fn(K) -> Result<V, StoreError>,
+) -> HashMap<K, SharedRead<V>>
+where
+    K: Copy + Eq + std::hash::Hash,
+{
+    let mut values = HashMap::with_capacity(keys.len());
+    for chunk in keys.chunks(STATE_READ_CHUNK) {
+        if cancelled.load(Ordering::Acquire) {
+            break;
+        }
+        match read_chunk(chunk) {
+            Ok(read) => values.extend(chunk.iter().copied().zip(read.into_iter().map(Ok))),
+            Err(_) => values.extend(
+                chunk
+                    .iter()
+                    .map(|&key| (key, read_one(key).map_err(RpcErr::from))),
+            ),
+        }
+    }
+    values
+}
+
+/// What a batch read from the state of one block.
+#[derive(Default)]
+struct StateReads {
+    accounts: HashMap<Address, SharedRead<Option<AccountState>>>,
+    slots: HashMap<(Address, H256), SharedRead<Option<U256>>>,
+    /// The codes as `eth_getCode` answers them, by hash.
+    codes: HashMap<H256, SharedRead<Bytes>>,
+}
+
+impl StateReads {
+    /// The result of a request that asks for `read`, as its method serializes it on its own, or
+    /// `None` if it was not read.
+    fn answer(&self, read: StateRead) -> Option<Result<RpcOutput, RpcErr>> {
+        let account = |address| self.accounts.get(&address);
+        Some(match read {
+            StateRead::Balance(address) => account(address)?.clone().and_then(|account| {
+                let balance = account.map(|account| account.balance).unwrap_or_default();
+                RpcOutput::serialize(&HexQuantity(balance))
+            }),
+            StateRead::Nonce(address) => account(address)?.clone().and_then(|account| {
+                let nonce = account.map(|account| account.nonce).unwrap_or_default();
+                RpcOutput::serialize(&HexQuantity(nonce))
+            }),
+            StateRead::Code(address) => match account(address)? {
+                Ok(account) => match account_code_hash(account) {
+                    Some(hash) => self.codes.get(&hash)?.clone().map(RpcOutput::Raw),
+                    None => Ok(RpcOutput::Raw(encode_code_json(None))),
+                },
+                Err(error) => Err(error.clone()),
+            },
+            StateRead::Slot(address, slot) => {
+                let value = self.slots.get(&(address, slot))?.clone();
+                value.map(|value| RpcOutput::Raw(encode_slot_json(value)))
+            }
+        })
+    }
+}
+
+/// The accounts, codes and storage slots the `eth_getBalance`, `eth_getTransactionCount`,
+/// `eth_getCode` and `eth_getStorageAt` requests of one batch ask for, at each block two or more
+/// of them name: the block's state resolved once for all of them, and each account, code and
+/// slot read from it once, many at a time, whichever method and however many requests ask for
+/// it. Each request is then answered from here with what it would answer on its own: the same
+/// result, or the same error, as the state resolved for the block, which is also the one state
+/// they all read, even for a tag such as `latest` that a new block can move. A request this
+/// holds nothing for is served on its own.
 #[derive(Default)]
 pub(crate) struct BatchAccountReads {
-    accounts: HashMap<(BlockIdentifierOrHash, Address), AccountRead>,
+    blocks: HashMap<BlockIdentifierOrHash, StateReads>,
     /// When the reads began: each request answered from them has waited since then.
     started: Option<Instant>,
 }
 
 impl BatchAccountReads {
-    /// Reads the accounts `requests` ask for at blocks two or more of them name. Call only
-    /// for requests whose answers do not depend on the ones before them in the batch: the
-    /// accounts are read before any request runs. Each block's state is resolved only once
-    /// a build permit is free, so batches waiting for one pin no state. The block is
-    /// resolved, its state pinned and its accounts read on Tokio's blocking pool, holding that
-    /// permit until the reads end, so reading a header from the database, opening a state
-    /// snapshot or waiting for a commit never blocks an async worker. A batch dropped
-    /// meanwhile, as when its client goes away or times out, stops the reads within
-    /// [`SHARED_ACCOUNT_READ_CHUNK`] accounts.
+    /// Reads what `requests` ask for at blocks two or more of them name. Call only for requests
+    /// whose answers do not depend on the ones before them in the batch: the state is read
+    /// before any request runs. Each block's state is resolved only once a build permit is free,
+    /// so batches waiting for one pin no state. The block is resolved, its state pinned and read
+    /// on Tokio's blocking pool, holding that permit until the reads end, so reading a header
+    /// from the database, opening a state snapshot or waiting for a commit never blocks an async
+    /// worker. A batch dropped meanwhile, as when its client goes away or times out, stops the
+    /// reads within [`STATE_READ_CHUNK`] of them.
     pub(crate) async fn read<'a>(
         requests: impl IntoIterator<Item = &'a RpcRequest>,
         context: &RpcApiContext,
     ) -> Self {
         let started = Instant::now();
-        let mut by_block: HashMap<BlockIdentifierOrHash, Vec<Address>> = HashMap::new();
+        let mut by_block: HashMap<BlockIdentifierOrHash, Vec<StateRead>> = HashMap::new();
         for request in requests {
-            if let Some((_, block, address)) = shared_account_read(request) {
-                by_block.entry(block).or_default().push(address);
+            if let Some((read, block)) = shared_state_read(request) {
+                by_block.entry(block).or_default().push(read);
             }
         }
-        let mut reads = Self {
-            started: Some(started),
-            ..Self::default()
-        };
-        for (block, mut addresses) in by_block {
-            if addresses.len() < 2 {
+        let mut blocks = HashMap::new();
+        for (block, reads) in by_block {
+            if reads.len() < 2 {
                 continue;
             }
-            addresses.sort_unstable();
-            addresses.dedup();
             // Without a permit nothing is read, and the requests are served on their own.
             let Ok(permit) = context.result_cache.build_permit().await else {
                 continue;
@@ -375,92 +551,52 @@ impl BatchAccountReads {
             let storage = context.storage.clone();
             let blockchain = Arc::clone(&context.blockchain);
             let named = block.clone();
-            let accounts = read_accounts(
-                permit,
-                foreground,
-                addresses,
-                move || resolve_state(&storage, &blockchain, &named),
-                |state: &StateView, address| state.account_state(address).map_err(RpcErr::from),
-            )
+            let reads = read_shared(permit, foreground, move |cancelled| {
+                let queries = StateQueries::of(reads);
+                match resolve_state(&storage, &blockchain, &named) {
+                    Ok(state) => queries.read(&state, cancelled),
+                    Err(error) => queries.fail(&error),
+                }
+            })
             .await;
-            for (address, account) in accounts {
-                reads.accounts.insert((block.clone(), address), account);
-            }
+            blocks.extend(reads.map(|reads| (block, reads)));
         }
-        reads
+        Self {
+            blocks,
+            started: Some(started),
+        }
     }
 
-    /// The result of `request` from the accounts read, as its method serializes it on its
-    /// own, with when the reads began, or `None` for a request whose account was not read.
+    /// The result of `request` from the state read, as its method serializes it on its own, with
+    /// when the reads began, or `None` for a request whose state was not read.
     pub(crate) fn answer(
         &self,
         request: &RpcRequest,
     ) -> Option<(Result<RpcOutput, RpcErr>, Instant)> {
-        if self.accounts.is_empty() {
+        if self.blocks.is_empty() {
             return None;
         }
         let started = self.started?;
-        let (field, block, address) = shared_account_read(request)?;
-        let account = self.accounts.get(&(block, address))?;
-        let result = account.clone().and_then(|account| match field {
-            AccountField::Balance => RpcOutput::serialize(&HexQuantity(
-                account.map(|account| account.balance).unwrap_or_default(),
-            )),
-            AccountField::Nonce => RpcOutput::serialize(&HexQuantity(
-                account.map(|account| account.nonce).unwrap_or_default(),
-            )),
-        });
-        Some((result, started))
+        let (read, block) = shared_state_read(request)?;
+        Some((self.blocks.get(&block)?.answer(read)?, started))
     }
 }
 
-/// The accounts at `addresses`, each read by `read` from the state `bind` pins, both on
-/// Tokio's blocking pool, the reads a chunk of [`SHARED_ACCOUNT_READ_CHUNK`] at a time.
-/// `permit`, `foreground` and the state are held there until the reads end. A state `bind`
-/// fails to pin fails every account with its error. Dropping the returned future stops the
-/// reads before the state is pinned or at the next chunk, and releases none of them before:
-/// a dropped batch cannot read more at once than the permits allow. Accounts left unread,
-/// there or by a read that failed to run, are missing from the result, so their requests are
-/// served on their own.
-async fn read_accounts<S>(
+/// Runs `read` on Tokio's blocking pool, giving it the flag raised once the returned future is
+/// dropped. `permit` and `foreground` are held until `read` ends and what it holds, such as a
+/// pinned state, is gone, even then: a dropped batch cannot read more at once than the permits
+/// allow. `None` if it was dropped before `read` began, or if `read` failed to run: its requests
+/// are then served on their own.
+async fn read_shared<T: Send + 'static>(
     permit: OwnedSemaphorePermit,
     foreground: Option<ForegroundGuard>,
-    addresses: Vec<Address>,
-    bind: impl FnOnce() -> Result<S, RpcErr> + Send + 'static,
-    read: impl Fn(&S, Address) -> AccountRead + Send + 'static,
-) -> Vec<(Address, AccountRead)> {
+    read: impl FnOnce(&AtomicBool) -> T + Send + 'static,
+) -> Option<T> {
     let cancelled = Arc::new(AtomicBool::new(false));
     let _cancel_on_drop = super::CancelOnDrop(Arc::clone(&cancelled));
     on_blocking_thread(permit, move || {
-        if cancelled.load(Ordering::Acquire) {
-            drop(foreground);
-            return Ok(Vec::new());
-        }
-        let state = match bind() {
-            Ok(state) => state,
-            Err(error) => {
-                drop(foreground);
-                return Ok(addresses
-                    .into_iter()
-                    .map(|address| (address, Err(error.clone())))
-                    .collect());
-            }
-        };
-        let mut accounts = Vec::with_capacity(addresses.len());
-        for chunk in addresses.chunks(SHARED_ACCOUNT_READ_CHUNK) {
-            if cancelled.load(Ordering::Acquire) {
-                break;
-            }
-            accounts.extend(
-                chunk
-                    .iter()
-                    .map(|&address| (address, read(&state, address))),
-            );
-        }
-        // The state is released before the pause ends, and the permit after both.
-        drop(state);
-        drop(foreground);
-        Ok(accounts)
+        let _foreground = foreground;
+        Ok((!cancelled.load(Ordering::Acquire)).then(|| read(&cancelled)))
     })
     .await
     .unwrap_or_default()
@@ -581,12 +717,10 @@ impl RawRpcHandler for GetCodeRequest {
         let encoded = match account {
             // Raw bytes, as for the typed read above.
             Some(account) if account.code_hash != *EMPTY_KECCAK_HASH => {
-                match context.storage.get_account_code_bytes(account.code_hash)? {
-                    Some(code) => encode_hex_json_bytes(&code),
-                    None => Bytes::from_static(b"\"0x\""),
-                }
+                let code = context.storage.get_account_code_bytes(account.code_hash)?;
+                encode_code_json(code.as_deref())
             }
-            _ => Bytes::from_static(b"\"0x\""),
+            _ => encode_code_json(None),
         };
         Ok(RpcOutput::Raw(encoded))
     }
@@ -656,8 +790,7 @@ impl RawRpcHandler for GetStorageAtRequest {
         else {
             return Err(state_unavailable_err(context, &target));
         };
-        let storage_value = H256::from_uint(&slot.unwrap_or_default());
-        Ok(RpcOutput::Raw(encode_h256_json_bytes(storage_value)))
+        Ok(RpcOutput::Raw(encode_slot_json(slot)))
     }
 }
 
@@ -821,31 +954,43 @@ impl RpcHandler for GetProofRequest {
     }
 
     async fn handle(&self, context: RpcApiContext) -> Result<Value, RpcErr> {
-        self.prove(&context, |account_proof| {
-            serde_json::to_value(account_proof).map_err(|error| RpcErr::Internal(error.to_string()))
-        })
-        .await
+        self.clone()
+            .prove(&context, |account_proof| {
+                serde_json::to_value(account_proof)
+                    .map_err(|error| RpcErr::Internal(error.to_string()))
+            })
+            .await
     }
 }
 
-impl RawRpcHandler for GetProofRequest {
-    async fn handle_raw(&self, context: &RpcApiContext) -> Result<RpcOutput, RpcErr> {
+impl GetProofRequest {
+    /// Serves the request with its proof serialized on the blocking thread that built it. The
+    /// parsed keys are handed to that thread rather than copied for it.
+    pub(crate) async fn call_owned(
+        req: &RpcRequest,
+        context: &RpcApiContext,
+    ) -> Result<RpcOutput, RpcErr> {
+        let request = Self::parse(&req.params)?;
+        crate::rpc::record_rpc_call(req, Box::pin(request.prove_raw(context))).await
+    }
+
+    /// The requested proofs as JSON.
+    async fn prove_raw(self, context: &RpcApiContext) -> Result<RpcOutput, RpcErr> {
         self.prove(context, |account_proof| {
             let mut json = Vec::with_capacity(account_proof.json_capacity());
-            serde_json::to_writer(&mut json, account_proof)
+            account_proof
+                .write_json_to(&mut json)
                 .map_err(|error| RpcErr::Internal(error.to_string()))?;
             Ok(RpcOutput::Raw(json.into()))
         })
         .await
     }
-}
 
-impl GetProofRequest {
     /// The requested proofs, handed to `finish`. The trie walks, one per storage key and
     /// one for the account, each node of which may be a database read, run with `finish`
     /// on a blocking thread once a build permit is free, never on the async workers.
     async fn prove<T: Send + 'static>(
-        &self,
+        self,
         context: &RpcApiContext,
         finish: fn(&AccountProof) -> Result<T, RpcErr>,
     ) -> Result<T, RpcErr> {
@@ -853,13 +998,16 @@ impl GetProofRequest {
             "Requested proof for account {} at block {} with storage keys: {:?}",
             self.address, self.block, self.storage_keys
         );
-        let address = self.address;
-        let storage_keys = self.storage_keys.clone();
-        let storage_key_echoes = self.storage_key_echoes.clone();
+        let Self {
+            address,
+            storage_keys,
+            storage_key_echoes,
+            block,
+        } = self;
         // The proofs are read through the view of the state the block resolved to, which
         // pins that state: it is not opened again, and a checkpoint landing meanwhile cannot
         // take it away.
-        read_state(context, &self.block, move |state, _| {
+        read_state(context, &block, move |state, _| {
             let Some(account_proof) = state.account_proof(address, &storage_keys)? else {
                 return Err(RpcErr::Internal("Could not get account proof".to_owned()));
             };
@@ -995,28 +1143,48 @@ impl TypedRpcHandler for GetStorageValuesRequest {
 }
 
 /// The values in `state` of the slots `requests` names, by account. Fails once `cancelled` is
-/// raised, which is asked before each account too, as an account may name no slots.
+/// raised, which is asked before each read, of [`STATE_READ_CHUNK`] slots where the state is
+/// read in batches and of one where it is not, and before each account too, as an account may
+/// name no slots.
 fn read_storage_values(
     state: &StateView,
     requests: impl IntoIterator<Item = (Address, Vec<H256>)>,
     cancelled: &AtomicBool,
 ) -> Result<BTreeMap<String, Vec<String>>, RpcErr> {
-    let mut result = BTreeMap::new();
-    for (address, slots) in requests {
-        if cancelled.load(Ordering::Acquire) {
-            return Err(state_read_cancelled());
-        }
-        let mut values = Vec::with_capacity(slots.len());
-        for slot in slots {
-            if cancelled.load(Ordering::Acquire) {
-                return Err(state_read_cancelled());
-            }
-            let value = state.storage_at(address, slot)?.unwrap_or_default();
-            values.push(format!("{:#x}", H256::from_uint(&value)));
-        }
-        result.insert(format!("{address:#x}"), values);
+    let ensure_awaited = || match cancelled.load(Ordering::Acquire) {
+        true => Err(state_read_cancelled()),
+        false => Ok(()),
+    };
+    let mut slot_counts = Vec::new();
+    let mut slots = Vec::new();
+    for (address, keys) in requests {
+        ensure_awaited()?;
+        slot_counts.push((address, keys.len()));
+        slots.extend(keys.into_iter().map(|key| (address, key)));
     }
-    Ok(result)
+    // Slots read one by one are not held back for a chunk to fill.
+    let chunk_len = match state.reads_in_batches() {
+        true => STATE_READ_CHUNK,
+        false => 1,
+    };
+    let mut values = Vec::with_capacity(slots.len());
+    for chunk in slots.chunks(chunk_len) {
+        ensure_awaited()?;
+        for value in state.storage_slots_at(chunk)? {
+            values.push(format!(
+                "{:#x}",
+                H256::from_uint(&value.unwrap_or_default())
+            ));
+        }
+    }
+    let mut values = values.into_iter();
+    Ok(slot_counts
+        .into_iter()
+        .map(|(address, count)| {
+            let values = values.by_ref().take(count).collect();
+            (format!("{address:#x}"), values)
+        })
+        .collect())
 }
 
 #[cfg(test)]
@@ -1061,8 +1229,8 @@ mod tests {
         }
     }
 
-    /// A batch's shared account reads SHALL hold the `eth_getBalance` and
-    /// `eth_getTransactionCount` requests naming a block, other than `pending`, that two or
+    /// A batch's shared account reads SHALL hold the `eth_getBalance`,
+    /// `eth_getTransactionCount` and `eth_getCode` requests naming a block, other than `pending`, that two or
     /// more of them name, and only those, and SHALL answer each byte for byte as it is
     /// answered on its own, errors included.
     #[tokio::test]
@@ -1124,9 +1292,10 @@ mod tests {
                 "request {id}"
             );
         }
-        assert_eq!(shared, vec![1, 2, 3, 4, 5, 7, 8, 9, 10, 13, 14]);
-        // Each account read once per block: 11 requests, 9 accounts.
-        assert_eq!(reads.accounts.len(), 9);
+        assert_eq!(shared, vec![1, 2, 3, 4, 5, 7, 8, 9, 10, 13, 14, 15]);
+        // Each account read once per block: 12 requests, 9 accounts.
+        let accounts = reads.blocks.values().map(|reads| reads.accounts.len());
+        assert_eq!(accounts.sum::<usize>(), 9);
         // The reads hold real accounts: the funded balance and the nonce of genesis.
         let balance = reads.answer(&requests[0]).unwrap().0.unwrap();
         let nonce = reads.answer(&requests[1]).unwrap().0.unwrap();
@@ -1208,6 +1377,239 @@ mod tests {
         }
     }
 
+    const CONTRACT: Address = Address::repeat_byte(0xc0);
+    const TWIN: Address = Address::repeat_byte(0xc1);
+    const CODELESS: Address = Address::repeat_byte(0xe0);
+    const ABSENT: Address = Address::repeat_byte(0xab);
+
+    /// A genesis with two contracts of the same code, slots `1..=slots` of the first set to
+    /// three times their number, and a funded account without code.
+    fn genesis_with_contracts(slots: u64) -> ethrex_common::types::Genesis {
+        use ethrex_common::types::{Genesis, GenesisAccount};
+        let mut genesis: Genesis = serde_json::from_str(crate::test_utils::TEST_GENESIS).unwrap();
+        let code = Bytes::from_static(&[0x60, 0x5b, 0x5b, 0x00]);
+        let account = |code: &Bytes, slots| GenesisAccount {
+            code: code.clone(),
+            storage: (1..=slots)
+                .map(|slot| (U256::from(slot), U256::from(slot * 3)))
+                .collect(),
+            balance: U256::from(5),
+            nonce: 1,
+        };
+        genesis.alloc.insert(CONTRACT, account(&code, slots));
+        genesis.alloc.insert(TWIN, account(&code, 0));
+        genesis.alloc.insert(CODELESS, account(&Bytes::new(), 0));
+        genesis
+    }
+
+    /// Every shared method for a contract, its twin, an account without code and an absent one,
+    /// at `block`, with more slots than one chunk holds, some of them unset and one repeated.
+    fn state_read_batch(block: &str) -> Vec<RpcRequest> {
+        let mut calls = Vec::new();
+        for address in [CONTRACT, TWIN, CODELESS, ABSENT] {
+            for method in ["eth_getBalance", "eth_getTransactionCount", "eth_getCode"] {
+                calls.push((method, json!([address, block])));
+            }
+            calls.push(("eth_getStorageAt", json!([address, "0x2", block])));
+        }
+        for slot in 0..2 * STATE_READ_CHUNK {
+            let params = json!([CONTRACT, format!("{slot:#x}"), block]);
+            calls.push(("eth_getStorageAt", params));
+        }
+        let calls = calls.into_iter().enumerate();
+        calls
+            .map(|(id, (method, params))| rpc_request(id as u64, method, params))
+            .collect()
+    }
+
+    /// Asserts that `reads` answers each of `requests` with the bytes it is answered with on its
+    /// own, and gives how many of the answers are errors.
+    async fn assert_answered_as_alone(
+        reads: &BatchAccountReads,
+        requests: &[RpcRequest],
+        context: &RpcApiContext,
+    ) -> usize {
+        let mut errors = 0;
+        for request in requests {
+            let alone = crate::rpc::serve_public_request(request, context)
+                .await
+                .into_vec();
+            let (answer, _) = reads.answer(request).expect("the batch read it");
+            errors += usize::from(answer.is_err());
+            assert_eq!(
+                String::from_utf8(crate::response::response_parts(&request.id, answer).into_vec()),
+                String::from_utf8(alone),
+                "{} {:?}",
+                request.method,
+                request.params
+            );
+        }
+        errors
+    }
+
+    /// A batch mixing `eth_getBalance`, `eth_getTransactionCount`, `eth_getCode` and
+    /// `eth_getStorageAt` SHALL answer each request byte for byte as it is answered on its own:
+    /// for contracts, accounts without code, absent accounts and unset slots, at a block the
+    /// node has and at one it does not. Each account, slot and code SHALL be read once, and
+    /// requests at `pending` SHALL be served on their own.
+    async fn mixed_batches_answer_as_their_requests_alone(mut store: Store) {
+        const SLOTS: u64 = 80;
+        store
+            .add_initial_state(genesis_with_contracts(SLOTS))
+            .await
+            .unwrap();
+        let context = crate::test_utils::context_without_p2p(store);
+        for (block, failed) in [("latest", false), ("0x0", false), ("0x99", true)] {
+            let requests = state_read_batch(block);
+            let reads = BatchAccountReads::read(&requests, &context).await;
+            let errors = assert_answered_as_alone(&reads, &requests, &context).await;
+            assert_eq!(errors, if failed { requests.len() } else { 0 }, "{block}");
+            let state = reads.blocks.values().next().unwrap();
+            assert_eq!(state.accounts.len(), 4);
+            // The contract's chunks hold its slot 2, asked again among the four accounts'.
+            assert_eq!(state.slots.len(), 2 * STATE_READ_CHUNK + 3);
+            assert_eq!(state.codes.len(), usize::from(!failed), "one code for both");
+        }
+        let pending = state_read_batch("pending");
+        let reads = BatchAccountReads::read(&pending, &context).await;
+        assert!(
+            pending
+                .iter()
+                .all(|request| reads.answer(request).is_none())
+        );
+    }
+
+    #[tokio::test]
+    async fn mixed_batches_answer_as_their_requests_alone_in_memory() {
+        let store = Store::new("", ethrex_storage::EngineType::InMemory).unwrap();
+        mixed_batches_answer_as_their_requests_alone(store).await;
+    }
+
+    #[cfg(feature = "ethrexdb")]
+    #[tokio::test]
+    async fn mixed_batches_answer_as_their_requests_alone_on_ethrexdb() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = ethrex_storage::EngineType::EthrexDbHybrid;
+        let store = Store::new(dir.path(), engine).unwrap();
+        assert!(store.is_inline_merkle_v2());
+        mixed_batches_answer_as_their_requests_alone(store).await;
+    }
+
+    /// An account that cannot be read SHALL fail the requests that ask for it, as each fails on
+    /// its own, and no other request of its batch.
+    #[cfg(feature = "ethrexdb")]
+    #[tokio::test]
+    async fn an_unreadable_account_fails_its_own_requests_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = ethrex_storage::EngineType::EthrexDbHybrid;
+        let mut store = Store::new(dir.path(), engine).unwrap();
+        store
+            .add_initial_state(genesis_with_contracts(3))
+            .await
+            .unwrap();
+        let context = crate::test_utils::context_without_p2p(store.clone());
+        store.fail_account_state_reads(TWIN);
+        let requests = state_read_batch("latest");
+        let reads = BatchAccountReads::read(&requests, &context).await;
+        // Its balance, nonce and code. Its slot is read without the account.
+        let errors = assert_answered_as_alone(&reads, &requests, &context).await;
+        assert_eq!(errors, 3);
+        store.clear_account_state_read_failure();
+    }
+
+    /// Where a chunk cannot be read at once, its keys SHALL be read one by one, each with its
+    /// own value or error, and the other chunks SHALL not be.
+    #[test]
+    fn a_failed_chunk_is_read_key_by_key() {
+        let chunk = STATE_READ_CHUNK as u64;
+        let keys: Vec<u64> = (0..2 * chunk).collect();
+        let bad = chunk + 3;
+        let failure = || StoreError::Custom("unreadable".to_owned());
+        let alone = std::cell::Cell::new(0);
+        let values = read_in_chunks(
+            &keys,
+            &AtomicBool::new(false),
+            |chunk| match chunk.contains(&bad) {
+                true => Err(failure()),
+                false => Ok(chunk.iter().map(|key| key * 2).collect()),
+            },
+            |key| {
+                alone.set(alone.get() + 1);
+                if key == bad {
+                    Err(failure())
+                } else {
+                    Ok(key * 2)
+                }
+            },
+        );
+        assert_eq!(alone.get(), STATE_READ_CHUNK);
+        assert_eq!(values.len(), keys.len());
+        for key in keys {
+            match &values[&key] {
+                Ok(value) => assert_eq!(*value, key * 2),
+                Err(error) => {
+                    assert_eq!(key, bad);
+                    assert_eq!(error.to_string(), RpcErr::from(failure()).to_string());
+                }
+            }
+        }
+    }
+
+    /// `eth_getStorageValues` SHALL give, in the order the slots were asked for, the values
+    /// `eth_getStorageAt` gives for each: over several chunks, for accounts whose slots cross
+    /// from one into the next, repeated, unset and absent ones included.
+    async fn storage_values_are_the_single_ones(mut store: Store) {
+        store
+            .add_initial_state(genesis_with_contracts(100))
+            .await
+            .unwrap();
+        let context = crate::test_utils::context_without_p2p(store);
+        let slot = |number: u64| format!("{number:#x}");
+        let mut asked: Vec<String> = (0..150).rev().map(slot).collect();
+        asked.push(slot(7));
+        let asked = json!({
+            format!("{CONTRACT:#x}"): asked,
+            format!("{TWIN:#x}"): [],
+            format!("{ABSENT:#x}"): (0..70).map(slot).collect::<Vec<_>>(),
+            format!("{CODELESS:#x}"): ["0x1"],
+        });
+        let request = rpc_request(1, "eth_getStorageValues", json!([asked, "latest"]));
+        let answer = crate::rpc::serve_public_request(&request, &context).await;
+        let answer: Value = serde_json::from_slice(&answer.into_vec()).unwrap();
+        let mut expected = serde_json::Map::new();
+        for (address, slots) in asked.as_object().unwrap() {
+            let mut values = Vec::new();
+            for slot in slots.as_array().unwrap() {
+                let params = json!([address, slot, "latest"]);
+                values.push(
+                    dispatch(&context, "eth_getStorageAt", params)
+                        .await
+                        .unwrap(),
+                );
+            }
+            expected.insert(address.clone(), Value::Array(values));
+        }
+        assert_eq!(answer["result"], Value::Object(expected));
+        assert_eq!(
+            answer["result"][format!("{CONTRACT:#x}")][149 - 100],
+            json!(format!("{:#x}", H256::from_low_u64_be(300)))
+        );
+    }
+
+    #[tokio::test]
+    async fn storage_values_are_the_single_ones_in_memory() {
+        let store = Store::new("", ethrex_storage::EngineType::InMemory).unwrap();
+        storage_values_are_the_single_ones(store).await;
+    }
+
+    #[cfg(feature = "ethrexdb")]
+    #[tokio::test]
+    async fn storage_values_are_the_single_ones_on_ethrexdb() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = ethrex_storage::EngineType::EthrexDbHybrid;
+        storage_values_are_the_single_ones(Store::new(dir.path(), engine).unwrap()).await;
+    }
+
     /// Shared account reads whose batch is dropped mid-chunk SHALL keep their build permit
     /// and their pause of background work until that chunk ends, and SHALL read no chunk
     /// after it.
@@ -1222,29 +1624,25 @@ mod tests {
         assert!(!context.blockchain.is_foreground_busy());
         let permit = context.result_cache.build_permit().await.unwrap();
         let foreground = context.blockchain.enter_foreground_activity();
-        let chunk = SHARED_ACCOUNT_READ_CHUNK as u64;
-        let addresses: Vec<Address> = (0..3 * chunk).map(Address::from_low_u64_be).collect();
+        let keys: Vec<u64> = (0..3 * STATE_READ_CHUNK as u64).collect();
         let reads_run = Arc::new(AtomicUsize::new(0));
         let (entered_tx, entered_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
         let read = {
             let reads_run = Arc::clone(&reads_run);
-            // The first read blocks until it is released.
-            move |_: &(), _: Address| -> AccountRead {
-                if reads_run.fetch_add(1, Ordering::SeqCst) == 0 {
-                    entered_tx.send(()).unwrap();
-                    let _ = release_rx.recv();
-                }
-                Ok(None)
+            // The first chunk blocks until it is released.
+            move |cancelled: &AtomicBool| {
+                let read_chunk = |chunk: &[u64]| {
+                    if reads_run.fetch_add(chunk.len(), Ordering::SeqCst) == 0 {
+                        entered_tx.send(()).unwrap();
+                        let _ = release_rx.recv();
+                    }
+                    Ok(chunk.to_vec())
+                };
+                read_in_chunks(&keys, cancelled, read_chunk, Ok)
             }
         };
-        let reads = tokio::spawn(read_accounts(
-            permit,
-            Some(foreground),
-            addresses,
-            || Ok(()),
-            read,
-        ));
+        let reads = tokio::spawn(read_shared(permit, Some(foreground), read));
         tokio::task::spawn_blocking(move || entered_rx.recv())
             .await
             .unwrap()
@@ -1266,7 +1664,7 @@ mod tests {
         );
         assert_eq!(
             reads_run.load(Ordering::SeqCst),
-            SHARED_ACCOUNT_READ_CHUNK,
+            STATE_READ_CHUNK,
             "no chunk is read after the drop"
         );
     }
@@ -1589,7 +1987,7 @@ mod tests {
                 .collect();
             assert!(on_worker.is_empty(), "{label}: {on_worker:?}");
 
-            assert_eq!(batch.accounts.is_empty(), requests.len() == 1, "{label}");
+            assert_eq!(batch.blocks.is_empty(), requests.len() == 1, "{label}");
             for (request, answer) in at_head.iter().zip(answers) {
                 let expected = crate::rpc::serve_public_request(request, &context)
                     .await
@@ -2851,7 +3249,7 @@ mod tests {
                     crate::types::block_identifier::BlockIdentifier::Number(0),
                 ),
             );
-            let RpcOutput::Raw(raw) = request.handle_raw(&context).await.unwrap() else {
+            let RpcOutput::Raw(raw) = request.clone().prove_raw(&context).await.unwrap() else {
                 panic!("expected a serialized result");
             };
             let served: Value = serde_json::from_slice(&raw).unwrap();
@@ -2927,7 +3325,7 @@ mod tests {
     /// The raw JSON `eth_getProof` serves for `request`.
     #[cfg(feature = "ethrexdb")]
     async fn served_proof(request: &GetProofRequest, context: &RpcApiContext) -> Vec<u8> {
-        let RpcOutput::Raw(raw) = request.handle_raw(context).await.unwrap() else {
+        let RpcOutput::Raw(raw) = request.clone().prove_raw(context).await.unwrap() else {
             panic!("expected a serialized result");
         };
         assert_eq!(
