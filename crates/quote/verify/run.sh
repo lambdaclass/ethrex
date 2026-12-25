@@ -37,7 +37,7 @@ compile() {
     [ "$1" = "$2/Router.sol" ] || cp "$1" "$2/Router.sol"
     rm -f "$2/Router.hex"
     sh "$2/build.sh"
-    test -s "$2/Router.hex"
+    [ -s "$2/Router.hex" ] || { echo "WRONG  $1 does not compile" && return 1; }
 }
 
 # check <stage> <contract> <test> <pass|fail>: whether halmos says so. A timeout is neither.
@@ -47,7 +47,7 @@ check() {
     rm -rf "$dir" && cp -r "$work/$1" "$dir"
     early=
     [ "$4" = pass ] || early=--early-exit
-    (cd "$dir" && nice timeout "${LIMIT:-3000}" uv tool run --python 3.12 --from halmos==0.3.3 halmos \
+    (cd "$dir" && nice timeout "${LIMIT:-7200}" uv tool run --python 3.12 --from halmos==0.3.3 halmos \
         --storage-layout generic --solver-threads 1 --contract "$2" --match-test "^$3\\(" \
         --solver-timeout-branching 50ms --solver-timeout-assertion 120s $early >"$log" 2>&1) || true
     rm -rf "$dir"
@@ -70,7 +70,7 @@ checks() {
 }
 
 legs='check_leg0 check_leg1 check_leg2 check_leg3 check_leg4 check_leg5 check_leg6
-    check_leg6_loan check_leg6_forward check_leg6_both check_leg7'
+    check_leg6_loan check_leg6_forward check_leg6_both check_leg7 check_leg8 check_leg8_forward'
 
 router() {
     compile "$contracts/Router.sol" "$work/build"

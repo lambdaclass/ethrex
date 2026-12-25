@@ -1,7 +1,7 @@
 # Proofs
 
 ```
-./run.sh                 # everything, about 30 minutes on 8 cores
+./run.sh                 # everything, about 45 minutes on 8 cores
 ./run.sh router lean     # some of it: router, attacks, rust, lean, mutants
 ```
 
@@ -13,11 +13,11 @@ It needs Nix and a network for the tools the first time. They go to `target/`. `
 
 | | Proven for every call | Test |
 |---|---|---|
-| a | `transferFrom` takes from the caller of `swap` and pays the router. No other call the router makes spends an approval given to it. A vault's shares are only redeemed from the router itself. | `check_swap`, `check_leg0..7`, `check_unknown` |
+| a | `transferFrom` takes from the caller of `swap` and pays the router. No other call the router makes spends an approval given to it. A vault's shares are only redeemed from the router itself. | `check_swap`, `check_leg0..8`, `check_unknown` |
 | b | `unlockCallback` works only for the V4 manager while a swap runs. The V3 callbacks work only for the V3 pool being traded. With no swap running, all of them revert. | `check_idle`, and at every call out in the others |
 | c | A `swap` that returns has sent `out >= minOut` to `to`, before the deadline. `msg.value` was `amountIn` for ETH and zero for a token. | `check_swap` |
 | d | A `swap` inside a `swap` reverts. | at every call out |
-| e | A swap leaves BUSY and PAYEE at zero, and no debt behind. | `check_swap`, `check_leg0..7`, `check_unknown`, `check_loan` |
+| e | A swap leaves BUSY and PAYEE at zero, and no debt behind. | `check_swap`, `check_leg0..8`, `check_unknown`, `check_loan` |
 
 Tokens, wrappers, pools, WETH and the V4 manager are one hostile contract (`Actor` in `World.sol`). It answers 96 free bytes. For `transfer` and `transferFrom` it can also answer nothing or fail. Before it answers, any address can call any function of the router.
 

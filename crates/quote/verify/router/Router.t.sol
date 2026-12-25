@@ -155,6 +155,8 @@ contract RouterProof is World {
     function check_leg6_forward() external { leg(6, 0xc0, 0x80); }
     function check_leg6_both() external { leg(6, 0xc0, 0xc0); }
     function check_leg7() external { leg(7); }
+    function check_leg8() external { leg(8, 0x80, 0x00); }
+    function check_leg8_forward() external { leg(8, 0x80, 0x80); }
     function check_unknown() external { leg(LAST + 1); }
 }
 

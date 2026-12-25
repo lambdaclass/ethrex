@@ -6,7 +6,7 @@ import {ROUTER_CODE} from "./Code.sol";
 
 uint256 constant LEG = 119;
 // The last kind of leg.
-uint8 constant LAST = 7;
+uint8 constant LAST = 8;
 bytes4 constant TRANSFER = 0xa9059cbb;
 bytes4 constant TRANSFER_FROM = 0x23b872dd;
 bytes4 constant V3_SWAP = 0x128acb08;
@@ -116,7 +116,7 @@ contract World {
 
     /// The rest of what the router calls. None of it spends a third party's approval.
     function harmless(bytes4 sig, uint256 length) internal pure returns (bool) {
-        return length == 0 // ETH for the receiver
+        return length == 0 // ETH, for the receiver or to stake
             || sig == 0x70a08231 // balanceOf
             || sig == 0xdd62ed3e // allowance
             || sig == 0x095ea7b3 // approve
@@ -136,7 +136,19 @@ contract World {
             || sig == 0xd21220a7 // token1
             || sig == 0x26599850 // Ring wrapTo
             || sig == MAKER_SWAP
+            || converts(sig)
             || sig == 0x5dbd6059; // Ring unwrapTo, which burns the router's own
+    }
+
+    /// What legs of kind 8 call. The tokens they burn or wrap are the router's own.
+    function converts(bytes4 sig) internal pure returns (bool) {
+        return sig == bytes4(keccak256("eETH()")) || sig == bytes4(keccak256("wrap(uint256)"))
+            || sig == bytes4(keccak256("burn(uint256)"))
+            || sig == bytes4(keccak256("daiToUsds(address,uint256)"))
+            || sig == bytes4(keccak256("usdsToDai(address,uint256)"))
+            || sig == bytes4(keccak256("sellGem(address,uint256)"))
+            || sig == bytes4(keccak256("buyGem(address,uint256)"))
+            || sig == bytes4(keccak256("tout()"));
     }
 
     function trading(address which) external {

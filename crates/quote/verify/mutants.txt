@@ -16,10 +16,11 @@ wrongpool | Router.sol | check_leg1 | store(PAYEE, uint160(pool)); | store(PAYEE
 uncleared | Router.sol | check_leg1 | store(PAYEE, 0); |
 owner | Router.sol | check_leg5 | redeem(amount, address(this), address(this)) | redeem(amount, address(this), msg.sender)
 unpaid | Router.sol | check_leg0 | store(uint160(token), 0); |
-kinds | Router.sol | check_unknown | } else if (kind == 7) { | } else if (kind >= 7) {
+kinds | Router.sol | check_unknown | } else if (kind == 8) { | } else if (kind >= 8) {
+convert | Router.sol | check_leg8 | IRETH(sold).burn(amount); | IVault(sold).redeem(amount, address(this), msg.sender);
 maker | Router.sol | check_leg7 | IMaker(pool).swap(sold, bought, amount, 0, address(this), block.timestamp); | IVault(pool).redeem(amount, bought, msg.sender);
 slot | Router.sol | check_leg0 | uint256 constant PAYEE = 1 << 161; | uint256 constant PAYEE = 1;
-ring | Router.sol | check_leg6 | IWrapper(wrapped).wrapTo(amount, pool) | IVault(wrapped).redeem(amount, pool, msg.sender)
+ring | Router.sol | check_leg6 | amount = IWrapper(wrapped).wrapTo(amount, pool); | IVault(wrapped).redeem(amount, pool, msg.sender);
 guard | Router.sol | check_loan | if (msg.sender != address(V4)) revert NotAllowed(); |
 rounded | math.rs | float_below_is_the_floor | near.next_down() | near
 rest | math.rs | mul_div_is_exact | Some((U256::checked_from_limbs_slice(q.as_limbs())?, !r.is_zero())) | Some((U256::checked_from_limbs_slice(q.as_limbs())?, r.is_zero()))
