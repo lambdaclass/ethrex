@@ -29,6 +29,7 @@ cargo install --locked ethrex --git https://github.com/lambdaclass/ethrex.git
 
 - Add `--features sp1,risc0` to enable SP1 and/or RISC0 provers
 - Add `--features gpu` for CUDA GPU support
+- Add `--features ethrexdb` to include the [EthrexDB v6 storage backend](../../l1/running/configuration.md#storage-backend); without it, ethrex uses RocksDB and refuses EthrexDB datadirs
 
 On `x86_64`, set `RUSTFLAGS` when you enable `sp1`. `cargo install --git` does not read this repository's `.cargo/config.toml`, which turns off the `curve25519-dalek` backend affected by [RUSTSEC-2026-0620](https://rustsec.org/advisories/RUSTSEC-2026-0620.html):
 
@@ -72,6 +73,7 @@ cargo build --bin ethrex --release
 
 - Add `--features sp1,risc0` to enable SP1 and/or RISC0 provers
 - Add `--features gpu` for CUDA GPU support
+- Add `--features ethrexdb` to include the [EthrexDB v6 storage backend](../../l1/running/configuration.md#storage-backend); without it, ethrex uses RocksDB and refuses EthrexDB datadirs
 
 If you set your own `RUSTFLAGS`, it replaces the flags in `.cargo/config.toml`. On `x86_64` with `sp1`, include `--cfg=curve25519_dalek_backend="serial"` in it.
 

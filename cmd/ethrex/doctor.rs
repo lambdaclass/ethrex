@@ -36,7 +36,7 @@ use crate::{
     },
     labs_self_heal::{
         DatadirTransitionAssessment, ExpectedDbIdentity, assess_datadir_transition_readonly,
-        resolve_l1_storage_policy_with_config,
+        existing_rocksdb_kept_notice, resolve_l1_storage_policy_with_config,
     },
     utils::is_memory_datadir,
 };
@@ -431,7 +431,12 @@ pub fn collect_doctor_report(inputs: &DoctorInputs) -> DoctorReport {
                         expected_identity.as_ref(),
                         effective_opts.skip_genesis_validation,
                     ) {
-                        Ok(DatadirTransitionAssessment::Ready) => {}
+                        Ok(DatadirTransitionAssessment::Ready) => {
+                            if policy.keeps_existing_rocksdb {
+                                config_warnings
+                                    .push(existing_rocksdb_kept_notice(assessment_datadir));
+                            }
+                        }
                         Ok(DatadirTransitionAssessment::PendingReset {
                             reason,
                             pre_open_wipe,
@@ -1903,6 +1908,63 @@ Max open files            1024                 1048576              files     \n
         );
     }
 
+    /// The notice says that the datadir opens in place, so it must not show next to a refusal.
+    #[cfg(all(target_os = "linux", feature = "ethrexdb", not(feature = "l2")))]
+    #[tokio::test]
+    async fn doctor_only_says_rocksdb_is_kept_when_startup_opens_it() {
+        let dir = TempDir::new().unwrap();
+        let eff = dir.path().join("mainnet");
+        {
+            let mut store =
+                ethrex_storage::Store::new(&eff, ethrex_storage::EngineType::RocksDB).unwrap();
+            let genesis = ethrex_config::networks::Network::mainnet()
+                .get_genesis()
+                .unwrap();
+            store.add_initial_state(genesis).await.unwrap();
+            store.shutdown().await.unwrap();
+        }
+        for (self_heal, opens) in [("", true), ("data_epoch = \"e2\"\n", false)] {
+            let mut config = NamedTempFile::new().unwrap();
+            writeln!(config, "[storage.self_heal]\n{self_heal}").unwrap();
+            let (cli, runtime_config) = crate::cli::CLI::try_parse_from_with_config([
+                "ethrex",
+                "doctor",
+                "--datadir",
+                dir.path().to_str().unwrap(),
+                "--config",
+                config.path().to_str().unwrap(),
+            ])
+            .unwrap();
+            let Some(crate::cli::Subcommand::Doctor {
+                datadir,
+                json,
+                resolved_config,
+                ..
+            }) = cli.command
+            else {
+                panic!("expected Doctor");
+            };
+            let report = collect_doctor_report(&DoctorInputs {
+                effective_opts: cli.opts,
+                doctor_datadir: datadir,
+                config_status: resolved_config,
+                runtime_config,
+                json,
+            });
+            let report = serde_json::to_string(&report).unwrap();
+            assert_eq!(
+                report.contains("is kept and opened in place"),
+                opens,
+                "{report}"
+            );
+            assert_eq!(
+                report.contains("startup will refuse to open"),
+                !opens,
+                "{report}"
+            );
+        }
+    }
+
     #[test]
     fn doctor_explicit_uring_precedence_respects_env_over_toml() {
         let forced_cfg = EthrexDbConfig {
@@ -2014,6 +2076,7 @@ Max open files            1024                 1048576              files     \n
             backend: "rocksdb",
             is_default_backend: false,
             auto_detected_existing_backend: false,
+            keeps_existing_rocksdb: false,
             explicit_mismatch_opt_in: false,
             data_epoch: None,
             auto_reset_on_mismatch: false,

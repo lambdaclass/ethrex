@@ -164,13 +164,13 @@ ARG BUILD_FLAGS=""
 # synchronous `pread` when a container's seccomp profile blocks `io_uring_setup`).
 # Pass `--build-arg IO_URING_FLAGS=""` to opt out.
 ARG IO_URING_FLAGS="--features rocksdb-io-uring"
-# Compile the opt-in EthrexDB hybrid storage backend into Linux Docker builds so
-# operators can select `--storage-backend ethrexdb` (or `ETHREX_STORAGE_BACKEND=ethrexdb`)
-# without a custom build, while keeping `--storage-backend rocksdb` as the runtime default.
-# `ethrexdb` uses the pure-Rust `io-uring` crate (zero `liburing.so` dependency); in
-# containers whose default seccomp profile blocks `io_uring_setup`, set
-# `ETHREXDB_IO_BACKEND=posix` (or allow `io_uring_setup` via seccomp) when opting into
-# `ethrexdb`. Pass `--build-arg ETHREXDB_FLAGS=""` to opt out at build time.
+# Compile the EthrexDB hybrid storage backend into Linux Docker builds. L1 snap-sync nodes
+# use it for new volumes, while a volume that already holds a RocksDB datadir (e.g. from
+# v34) is opened in place. Do not set `ETHREX_AUTO_RESET_ON_MISMATCH=1` in this image: it
+# would delete those databases on upgrade. Operators opt in to that reset themselves.
+# `ethrexdb` uses the pure-Rust `io-uring` crate (zero `liburing.so` dependency) and falls
+# back to POSIX I/O when a container's seccomp profile blocks `io_uring_setup`.
+# Pass `--build-arg ETHREXDB_FLAGS=""` to opt out at build time.
 ARG ETHREXDB_FLAGS="--features ethrexdb"
 
 # vergen-git2 reads .git unless these env vars are set. Pass via build args

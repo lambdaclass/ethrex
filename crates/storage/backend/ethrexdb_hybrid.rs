@@ -13723,6 +13723,20 @@ mod tests {
             assert!(store.is_inline_merkle_v2());
         }
         assert!(dir.path().join(ETHREXDB_STATE_FILENAME).exists());
+        assert!(matches!(
+            crate::Store::new(dir.path(), crate::EngineType::RocksDB),
+            Err(StoreError::IncompatibleDBVersion {
+                found: crate::ETHREXDB_STORE_SCHEMA_VERSION,
+                expected: crate::STORE_SCHEMA_VERSION,
+            })
+        ));
+
+        // A release-candidate datadir still has the RocksDB version: its files give it away.
+        std::fs::write(
+            dir.path().join(crate::STORE_METADATA_FILENAME),
+            format!("{{\"schema_version\":{}}}", crate::STORE_SCHEMA_VERSION),
+        )
+        .expect("write schema version");
         let err = crate::Store::new(dir.path(), crate::EngineType::RocksDB)
             .expect_err("RocksDB must refuse opening an existing ethrexdb.dat datadir");
         assert!(
