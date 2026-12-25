@@ -42,7 +42,7 @@ Routes go through all the pairs given. Amounts are hex. Address zero is ETH.
 
 | Exact, to the last unit | By trying swaps |
 |---|---|
-| Uniswap V2, V3, V4; SushiSwap V2, V3; PancakeSwap V3; Slipstream; Curve StableSwap; Fluid | V4 pools whose hooks change swaps; ERC-4626 vaults |
+| Uniswap V2, V3, V4; SushiSwap V2, V3; PancakeSwap V3; Lista; Slipstream; Curve StableSwap; Fluid | V4 pools whose hooks change swaps; ERC-4626 vaults |
 
 For the second kind the node runs swaps in the pool and joins the results with lines. It watches the storage those swaps read and tries again when some of it changes. In the tests such quotes are at most 0.01% under what the pool gives. `quote_pools` marks them as `sampled`.
 

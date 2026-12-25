@@ -1351,6 +1351,67 @@ async fn quotes_of_other_exchanges_follow_the_chain() {
     assert!(fees.len() > 2, "the fee never moved");
 }
 
+/// Lista's USDC/USDT pool, added to a chain that has both tokens.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lista_quotes_equal_real_swaps() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut genesis = fluid_genesis();
+    let file: Value =
+        serde_json::from_slice(&std::fs::read(format!("{DATA}lista.json")).unwrap()).unwrap();
+    for a in file["accounts"].as_array().unwrap() {
+        let word = |s: &str| U256::from_str_radix(s.trim_start_matches("0x"), 16).unwrap();
+        let storage = a["storage"].as_object().unwrap().iter();
+        let account = GenesisAccount {
+            code: hex::decode(unhex(&a["code"])).unwrap().into(),
+            storage: storage
+                .map(|(slot, value)| (word(slot), number(value)))
+                .collect(),
+            balance: U256::zero(),
+            nonce: 1,
+        };
+        genesis.alloc.insert(address(unhex(&a["address"])), account);
+    }
+    let lista = address(unhex(&file["pool"]));
+    // No Fluid pools here.
+    let fluid = address(FLUID_FACTORY);
+    genesis.alloc.get_mut(&fluid).unwrap().storage.clear();
+    for (token, balances) in [(USDC, 9), (USDT, 2)] {
+        let slots = &mut genesis.alloc.get_mut(&address(token)).unwrap().storage;
+        slots.insert(slot_of(lista.into(), balances), U256::one() << 100);
+    }
+    let chain = Chain::new(dir.path(), genesis).await;
+    let engine = QuoteEngine::new(chain.store.clone(), &[(address(USDC), address(USDT))]);
+    engine.update().unwrap();
+    let snapshot = engine.snapshot().unwrap();
+    let pool = snapshot.pools.iter().find(|p| p.address == lista).unwrap();
+    let State::V3(v3) = &pool.state else {
+        panic!("{pool:?}")
+    };
+    assert_eq!(snapshot.pools.len(), 1);
+    for (token_in, token_out, zero_for_one) in [(USDC, USDT, true), (USDT, USDC, false)] {
+        let max = v3.max_in(zero_for_one).min(10_000_000_000_000);
+        for i in 1..=100 {
+            let share = f64::from(i) / 100.0;
+            let amount_in = ((1_000.0 * (max as f64 / 1_000.0).powf(share)) as u128).min(max);
+            let order = Order {
+                token_in: address(token_in),
+                token_out: address(token_out),
+                amount_in,
+                gas_price: 0.0,
+                sender: None,
+                recipient: None,
+                slippage: 0,
+                deadline: None,
+            };
+            let Some(quote) = pool.quote(amount_in, zero_for_one).filter(|out| *out > 0) else {
+                panic!("no quote for {amount_in}")
+            };
+            let swap = engine.swap(&order).unwrap();
+            assert_eq!(swap.amount_out, quote, "{amount_in} {zero_for_one}");
+        }
+    }
+}
+
 /// Builds transactions for trades of these tokens, small to huge and both ways. On the exchanges'
 /// own contracts, each must give exactly what the route promises. Returns the kinds of pool
 /// that took part, with how many swaps there were in each.
@@ -1485,6 +1546,7 @@ const FLUID_STABLE: &str = "667701e51b4d1ca244f17c78f7ab8744b4c99f9b";
 const FLUID_ETHER: &str = "836951eb21f3df98273517b7249dceff270d34bf";
 /// Nearly empty.
 const FLUID_SMALL: &str = "ea734b615888c669667038d11950f44b177f15c0";
+const FLUID_FACTORY: &str = "91716c4eda1fb55e84bf8b4c7085f84285c19085";
 const FLUID_LENDER: &str = "52aa899454998be5b000ad077a46bbe360f4e497";
 
 /// Fluid's factory, lending contract and USDC pools, on a local chain.

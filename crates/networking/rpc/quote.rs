@@ -44,6 +44,7 @@ fn describe(pool: &Pool) -> Value {
             Exchange::Uniswap => ("uniswap_v3", fee),
             Exchange::Sushi => ("sushiswap_v3", fee),
             Exchange::Pancake => ("pancakeswap_v3", fee),
+            Exchange::Lista => ("lista_v3", fee),
             Exchange::Slipstream => ("slipstream", fee),
         },
         Kind::V4 { fee, .. } => ("uniswap_v4", fee),

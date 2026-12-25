@@ -80,6 +80,7 @@ pub enum Exchange {
     Uniswap,
     Sushi,
     Pancake,
+    Lista,
     /// V3 with fees that change every block, by the makers of Aerodrome and Velodrome.
     Slipstream,
 }
@@ -106,11 +107,20 @@ const V2_FACTORIES: [Factory; 2] = [
 
 /// The fees each V3 exchange offers, with their tick spacing. Pools are listed by fee.
 const TIERS: [(u32, i32); 4] = [(100, 1), (500, 10), (3_000, 60), (10_000, 200)];
+const LISTA_TIERS: [(u32, i32); 7] = [
+    (1, 1),
+    (2, 1),
+    (50, 1),
+    (100, 1),
+    (500, 10),
+    (3_000, 60),
+    (10_000, 200),
+];
 const PANCAKE_TIERS: [(u32, i32); 4] = [(100, 1), (500, 10), (2_500, 50), (10_000, 200)];
 /// Slipstream lists its pools by tick spacing, whatever their fee.
 const SLIPSTREAM_SPACINGS: [i32; 7] = [1, 10, 50, 100, 150, 200, 250];
 
-const V3_FACTORIES: [Factory; 4] = [
+const V3_FACTORIES: [Factory; 5] = [
     Factory {
         exchange: Exchange::Uniswap,
         address: ethrex_common::H160(hex(b"1f98431c8ad98523631ae4a59f267346ea31f984")),
@@ -125,6 +135,11 @@ const V3_FACTORIES: [Factory; 4] = [
         exchange: Exchange::Pancake,
         address: ethrex_common::H160(hex(b"0bfbcf9fa4f9c56b0f40a671ad40e0805a091865")),
         slot: 2,
+    },
+    Factory {
+        exchange: Exchange::Lista,
+        address: ethrex_common::H160(hex(b"956920f97690bdd76a6a10c7ba931dec14f61169")),
+        slot: 5,
     },
     Factory {
         exchange: Exchange::Slipstream,
@@ -158,12 +173,16 @@ impl Factory {
             fee,
             spacing,
         };
-        let by_fee = |tiers: [(u32, i32); 4]| {
-            tiers.map(|(fee, spacing)| (u64::from(fee), kind(fee, spacing)))
+        let by_fee = |tiers: &[(u32, i32)]| {
+            let tiers = tiers.iter();
+            tiers
+                .map(|(fee, spacing)| (u64::from(*fee), kind(*fee, *spacing)))
+                .collect()
         };
         match self.exchange {
-            Exchange::Uniswap | Exchange::Sushi => by_fee(TIERS).to_vec(),
-            Exchange::Pancake => by_fee(PANCAKE_TIERS).to_vec(),
+            Exchange::Uniswap | Exchange::Sushi => by_fee(&TIERS),
+            Exchange::Pancake => by_fee(&PANCAKE_TIERS),
+            Exchange::Lista => by_fee(&LISTA_TIERS),
             // The fee is asked for later.
             Exchange::Slipstream => SLIPSTREAM_SPACINGS
                 .map(|spacing| (u64::from(spacing.unsigned_abs()), kind(0, spacing)))

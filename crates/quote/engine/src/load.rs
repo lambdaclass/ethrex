@@ -99,7 +99,7 @@ impl Place {
             }
             Kind::V3 { exchange, .. } => {
                 let [slot0, rest @ ..] = match exchange {
-                    Exchange::Uniswap | Exchange::Sushi => V3_SLOTS,
+                    Exchange::Uniswap | Exchange::Sushi | Exchange::Lista => V3_SLOTS,
                     Exchange::Pancake => PANCAKE_SLOTS,
                     Exchange::Slipstream => SLIPSTREAM_SLOTS,
                 }
