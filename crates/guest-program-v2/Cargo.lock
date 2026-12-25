@@ -1654,7 +1654,7 @@ dependencies = [
 
 [[package]]
 name = "ethrex-common"
-version = "33.0.0"
+version = "36.0.0"
 dependencies = [
  "bytes",
  "crc32fast",
@@ -1688,7 +1688,7 @@ dependencies = [
 
 [[package]]
 name = "ethrex-crypto"
-version = "33.0.0"
+version = "36.0.0"
 dependencies = [
  "ark-bn254 0.5.0",
  "ark-ec 0.5.0",
@@ -1712,7 +1712,7 @@ dependencies = [
 
 [[package]]
 name = "ethrex-levm"
-version = "33.0.0"
+version = "36.0.0"
 dependencies = [
  "bytes",
  "derive_more 1.0.0",
@@ -1730,7 +1730,7 @@ dependencies = [
 
 [[package]]
 name = "ethrex-rlp"
-version = "33.0.0"
+version = "36.0.0"
 dependencies = [
  "bytes",
  "ethereum-types",
@@ -1739,7 +1739,7 @@ dependencies = [
 
 [[package]]
 name = "ethrex-trie"
-version = "33.0.0"
+version = "36.0.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -1758,7 +1758,7 @@ dependencies = [
 
 [[package]]
 name = "ethrex-vm"
-version = "33.0.0"
+version = "36.0.0"
 dependencies = [
  "bytes",
  "derive_more 1.0.0",

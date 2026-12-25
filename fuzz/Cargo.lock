@@ -1065,7 +1065,7 @@ dependencies = [
 
 [[package]]
 name = "ethrex-blockchain"
-version = "33.0.0"
+version = "36.0.0"
 dependencies = [
  "arc-swap",
  "bytes",
@@ -1092,7 +1092,7 @@ dependencies = [
 
 [[package]]
 name = "ethrex-common"
-version = "33.0.0"
+version = "36.0.0"
 dependencies = [
  "bytes",
  "crc32fast",
@@ -1126,7 +1126,7 @@ dependencies = [
 
 [[package]]
 name = "ethrex-crypto"
-version = "33.0.0"
+version = "36.0.0"
 dependencies = [
  "ark-bn254",
  "ark-ec",
@@ -1172,7 +1172,7 @@ dependencies = [
 
 [[package]]
 name = "ethrex-guest-program"
-version = "33.0.0"
+version = "36.0.0"
 dependencies = [
  "bytes",
  "ethereum-types",
@@ -1194,7 +1194,7 @@ dependencies = [
 
 [[package]]
 name = "ethrex-l2-common"
-version = "33.0.0"
+version = "36.0.0"
 dependencies = [
  "bytes",
  "ethereum-types",
@@ -1211,7 +1211,7 @@ dependencies = [
 
 [[package]]
 name = "ethrex-levm"
-version = "33.0.0"
+version = "36.0.0"
 dependencies = [
  "bytes",
  "derive_more",
@@ -1229,7 +1229,7 @@ dependencies = [
 
 [[package]]
 name = "ethrex-metrics"
-version = "33.0.0"
+version = "36.0.0"
 dependencies = [
  "axum",
  "ethrex-common",
@@ -1244,7 +1244,7 @@ dependencies = [
 
 [[package]]
 name = "ethrex-p2p"
-version = "33.0.0"
+version = "36.0.0"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -1286,7 +1286,7 @@ dependencies = [
 
 [[package]]
 name = "ethrex-rlp"
-version = "33.0.0"
+version = "36.0.0"
 dependencies = [
  "bytes",
  "ethereum-types",
@@ -1295,7 +1295,7 @@ dependencies = [
 
 [[package]]
 name = "ethrex-rpc"
-version = "33.0.0"
+version = "36.0.0"
 dependencies = [
  "arc-swap",
  "axum",
@@ -1340,7 +1340,7 @@ dependencies = [
 
 [[package]]
 name = "ethrex-storage"
-version = "33.0.0"
+version = "36.0.0"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -1369,7 +1369,7 @@ dependencies = [
 
 [[package]]
 name = "ethrex-trie"
-version = "33.0.0"
+version = "36.0.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -1388,7 +1388,7 @@ dependencies = [
 
 [[package]]
 name = "ethrex-vm"
-version = "33.0.0"
+version = "36.0.0"
 dependencies = [
  "bytes",
  "derive_more",
