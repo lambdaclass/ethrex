@@ -109,8 +109,8 @@ set -euo pipefail
 #     Mutant 5n (archive commit failure): Ignore an archive commit error in
 #         `v6_archive.rs::before_superblock_seal`, so a background checkpoint seals blocks
 #         the archive does not hold.
-#     Mutant 5o (store schema): Leave the schema version at 4, so an older binary opens the
-#         database and drops the receipts and bodies in the new tables.
+#     Mutant 5o (store schema): Stop the schema version at 5, so v35 opens the database when it
+#         is told to use EthrexDB, and drops the receipts and bodies in the new tables.
 #     Mutant 5p (archive reorg failure): Go on committing after the archive could not apply a
 #         deep reorg.
 #     Mutant 5q (archive reorg durability): Let the archive apply a deep reorg before the commit
@@ -1306,7 +1306,7 @@ old = """        // An offset or a size is a 32-byte big-endian word, so its hig
             word
         };
 
-        // Validate Offsets & Sizes
+        // Validate Offsets & Sizes (full 32-byte big-endian uint256 per EIP-6110)
         for (i, (expected_offset, expected_size)) in OFFSETS.into_iter().zip(SIZES).enumerate() {
             let offset = fixed_bytes::<WORD>(data, i * WORD)?;
             let size = fixed_bytes::<WORD>(data, expected_offset as usize)?;
@@ -1829,7 +1829,7 @@ assert_cargo_killed \
         -- --exact a_failed_archive_commit_never_advances_the_durable_head
 
 # ---------------------------------------------------------------------------
-# Mutant 5o: The store schema version stays at 4 (crates/storage/lib.rs, migrations.rs)
+# Mutant 5o: The store schema version stops at 5 (crates/storage/lib.rs, migrations.rs)
 # ---------------------------------------------------------------------------
 M5O="$TMP_ROOT/m5o"
 setup_isolated_repo "$M5O"
@@ -1841,8 +1841,8 @@ python3 - "$M5O/crates/storage/lib.rs" <<'PY'
 import sys
 p = sys.argv[1]
 src = open(p).read()
-old = """pub const STORE_SCHEMA_VERSION: u64 = 5;"""
-new = """pub const STORE_SCHEMA_VERSION: u64 = 4; // planted bug: older binaries open the new format"""
+old = """pub const STORE_SCHEMA_VERSION: u64 = 6;"""
+new = """pub const STORE_SCHEMA_VERSION: u64 = 5; // planted bug: v35 opens the new format with EthrexDB"""
 assert src.count(old) == 1, f"expected unique anchor in lib.rs, found {src.count(old)}"
 open(p, "w").write(src.replace(old, new, 1))
 PY
@@ -1851,10 +1851,10 @@ python3 - "$M5O/crates/storage/migrations.rs" <<'PY'
 import sys
 p = sys.argv[1]
 src = open(p).read()
-old = """    migrate_3_to_4,
-    migrate_4_to_5,
+old = """    migrate_4_to_5,
+    migrate_5_to_6,
 """
-new = """    migrate_3_to_4,
+new = """    migrate_4_to_5,
 """
 assert src.count(old) == 1, f"expected unique anchor in migrations.rs, found {src.count(old)}"
 open(p, "w").write(src.replace(old, new, 1))
@@ -1863,12 +1863,12 @@ PY
 touch "$PLANTED_TARGET_DIR/.mutated-ethrex-storage"
 assert_cargo_killed \
     "Mutant 5o (Store schema version not raised for the new tables)" \
-    "store::schema_version_guard_tests::a_v4_rocksdb_database_reopens_as_v5_with_its_receipts" \
+    "store::schema_version_guard_tests::an_older_rocksdb_database_reopens_as_v6_with_its_receipts" \
     "a new database" \
-    "right: 5" \
+    "right: 6" \
     cargo test --locked --manifest-path "$M5O/Cargo.toml" \
         -p ethrex-storage --features rocksdb --lib \
-        -- --exact store::schema_version_guard_tests::a_v4_rocksdb_database_reopens_as_v5_with_its_receipts
+        -- --exact store::schema_version_guard_tests::an_older_rocksdb_database_reopens_as_v6_with_its_receipts
 
 # ---------------------------------------------------------------------------
 # Mutant 5p: Go on committing after the archive failed to apply a reorg (crates/storage/store.rs)
@@ -2127,10 +2127,10 @@ import sys
 p = sys.argv[1]
 src = open(p).read()
 for old, new in [
-    ("pub const STORE_SCHEMA_VERSION: u64 = 5;", None),
-    ("pub const ETHREXDB_STORE_SCHEMA_VERSION: u64 = 6;", "pub const ETHREXDB_STORE_SCHEMA_VERSION: u64 = 5; // planted bug: v35 opens the new format"),
-    ("    ETHREXDB_STORE_SCHEMA_VERSION > STORE_SCHEMA_VERSION,", "    ETHREXDB_STORE_SCHEMA_VERSION >= STORE_SCHEMA_VERSION,"),
-    ("    ETHREXDB_STORE_SCHEMA_VERSION == 6,", "    ETHREXDB_STORE_SCHEMA_VERSION == 5,"),
+    ("pub const STORE_SCHEMA_VERSION: u64 = 6;", None),
+    ("pub const ETHREXDB_STORE_SCHEMA_VERSION: u64 = 7;", "pub const ETHREXDB_STORE_SCHEMA_VERSION: u64 = 5; // planted bug: v35 opens the new format"),
+    ("    ETHREXDB_STORE_SCHEMA_VERSION > STORE_SCHEMA_VERSION,", "    ETHREXDB_STORE_SCHEMA_VERSION != STORE_SCHEMA_VERSION,"),
+    ("    ETHREXDB_STORE_SCHEMA_VERSION == 7,", "    ETHREXDB_STORE_SCHEMA_VERSION == 5,"),
 ]:
     assert src.count(old) == 1, f"expected unique anchor in lib.rs, found {src.count(old)}: {old}"
     src = src.replace(old, new or old, 1)
@@ -2140,12 +2140,12 @@ PY
 touch "$PLANTED_TARGET_DIR/.mutated-ethrex-storage"
 assert_cargo_killed \
     "Mutant 5x (EthrexDB schema version not raised for the new tables)" \
-    "store::schema_version_guard_tests::an_ethrexdb_database_of_v35_reopens_as_v6_with_its_receipts" \
+    "store::schema_version_guard_tests::an_ethrexdb_database_of_v35_reopens_as_v7_with_its_receipts" \
     "a new database" \
-    "right: 6" \
+    "right: 7" \
     cargo test --locked --manifest-path "$M5X/Cargo.toml" \
         -p ethrex-storage --features rocksdb,ethrexdb --lib \
-        -- --exact store::schema_version_guard_tests::an_ethrexdb_database_of_v35_reopens_as_v6_with_its_receipts
+        -- --exact store::schema_version_guard_tests::an_ethrexdb_database_of_v35_reopens_as_v7_with_its_receipts
 
 # ---------------------------------------------------------------------------
 # Mutant 7: System-call Environment without the header slot number (EIP-7843). Only the

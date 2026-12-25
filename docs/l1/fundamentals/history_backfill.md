@@ -71,7 +71,7 @@ command is needed.
 
 **An already-synced node does not need to resync.** Add `--history.chain` and
 restart: backfill starts from the history the node already has and fills
-downward. There is no reindex, and the only migration (schema version 5, or 6 on
+downward. There is no reindex, and the only migration (schema version 6, or 7 on
 EthrexDB) moves the version marker without rewriting any data. A binary from before it refuses the
 database afterwards; see [Databases](./databases.md).
 

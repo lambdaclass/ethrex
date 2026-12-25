@@ -6243,7 +6243,6 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
         unsealed_limits: UnsealedLimits,
     ) -> Result<Self, StoreError> {
         let dir = path.to_path_buf();
-        history.drop_obsolete_cfs(&dir);
         // Safe to recover any incomplete pivot installation and remove leftover staging files
         // once the archival sidecar holds any exclusive datadir lock.
         let recovered_pivot =
@@ -6339,6 +6338,8 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
                 )));
             }
         }
+        // After the check above, so that a RocksDB datadir it refuses keeps all of its tables.
+        history.drop_obsolete_cfs(&dir);
         let requested_io_mode = EthrexDbIoMode::from_env_and_config(ethrexdb_cfg)?;
         let (state_store, io_mode) = if existed {
             let (db, effective_mode) = open_existing_database_with_effective_mode(
@@ -15217,18 +15218,21 @@ mod tests {
             })
         ));
 
-        // A release-candidate datadir still has the RocksDB version: its files give it away.
-        std::fs::write(
-            dir.path().join(crate::STORE_METADATA_FILENAME),
-            format!("{{\"schema_version\":{}}}", crate::STORE_SCHEMA_VERSION),
-        )
-        .expect("write schema version");
-        let err = crate::Store::new(dir.path(), crate::EngineType::RocksDB)
-            .expect_err("RocksDB must refuse opening an existing ethrexdb.dat datadir");
-        assert!(
-            err.to_string().contains("ethrexdb.dat"),
-            "unexpected error: {err}"
-        );
+        // RocksDB migrates the versions of earlier EthrexDB datadirs, 4 of the v35.0.0 release
+        // candidates and 5 of v35: their files give them away.
+        for earlier in crate::ETHREXDB_UPGRADABLE_SCHEMA_VERSIONS {
+            std::fs::write(
+                dir.path().join(crate::STORE_METADATA_FILENAME),
+                format!("{{\"schema_version\":{earlier}}}"),
+            )
+            .expect("write schema version");
+            let err = crate::Store::new(dir.path(), crate::EngineType::RocksDB)
+                .expect_err("RocksDB must refuse opening an existing ethrexdb.dat datadir");
+            assert!(
+                err.to_string().contains("ethrexdb.dat"),
+                "unexpected error: {err}"
+            );
+        }
     }
 
     #[test]
@@ -17134,6 +17138,13 @@ mod tests {
             err.to_string()
                 .contains("refusing to open existing RocksDB state datadir"),
             "unexpected error: {err}"
+        );
+        assert_eq!(
+            legacy_history
+                .drop_obsolete_cfs_calls
+                .load(Ordering::SeqCst),
+            0,
+            "a refused open must not drop tables"
         );
 
         // 2. Fresh pure-Rust non-RocksDB hybrid startup (zero RocksDB files in datadir!).

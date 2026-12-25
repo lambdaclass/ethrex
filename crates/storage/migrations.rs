@@ -35,6 +35,7 @@ pub const MIGRATIONS: &[MigrationFn] = &[
     migrate_2_to_3,
     migrate_3_to_4,
     migrate_4_to_5,
+    migrate_5_to_6,
 ];
 
 // Compile-time check: the number of migration functions must match the number
@@ -64,16 +65,25 @@ fn migrate_3_to_4(_backend: &dyn StorageBackend) -> Result<(), StoreError> {
 
 /// v4 → v5: no data change.
 ///
+/// No release leaves a RocksDB database at v5, which is the version v35 gave to EthrexDB
+/// datadirs. The step is here because versions go up one at a time: see [`migrate_5_to_6`].
+fn migrate_4_to_5(_backend: &dyn StorageBackend) -> Result<(), StoreError> {
+    Ok(())
+}
+
+/// v5 → v6: no data change.
+///
 /// Receipts go to `RECEIPTS_V3` and `RECEIPTS_V4`, bodies to `BODIES_V2` as well as `BODIES`,
 /// and `TRANSACTION_LOCATIONS` takes compact merge operands. Every earlier form is still read,
-/// so a v4 database needs no rewriting and this migration only moves the version marker.
+/// so an earlier database needs no rewriting and this migration only moves the version marker.
 ///
-/// The bump exists for the other direction: a v4 binary drops the column families it does not
-/// know when it opens a database, which would delete the receipts and bodies in the new ones
-/// for good. The store refuses to open a v5 database there (`IncompatibleDBVersion`).
+/// The bump exists for the other direction: an earlier binary drops the column families it does
+/// not know when it opens a database, which would delete the receipts and bodies in the new ones
+/// for good. v35 opens up to v4 with RocksDB and up to v5 with EthrexDB, so v6 is the first
+/// version it refuses with both (`IncompatibleDBVersion`).
 ///
 /// EthrexDB datadirs do not run migrations: see `ETHREXDB_UPGRADABLE_SCHEMA_VERSIONS`.
-fn migrate_4_to_5(_backend: &dyn StorageBackend) -> Result<(), StoreError> {
+fn migrate_5_to_6(_backend: &dyn StorageBackend) -> Result<(), StoreError> {
     Ok(())
 }
 
@@ -428,16 +438,18 @@ mod tests {
     }
 
     #[test]
-    fn a_v4_database_is_moved_to_v5() {
+    fn v4_and_v5_databases_are_moved_to_v6() {
         let backend = crate::backend::in_memory::InMemoryBackend::open().unwrap();
-        let temp_dir = tempfile::tempdir().unwrap();
-        write_metadata_version(temp_dir.path(), 4).unwrap();
+        for earlier in [4, 5] {
+            let temp_dir = tempfile::tempdir().unwrap();
+            write_metadata_version(temp_dir.path(), earlier).unwrap();
 
-        run_pending_migrations(&backend, temp_dir.path(), 4).unwrap();
+            run_pending_migrations(&backend, temp_dir.path(), earlier).unwrap();
 
-        // Not `STORE_SCHEMA_VERSION`: what keeps a v4 binary out is a number above 4.
-        let recorded = crate::store::read_store_schema_version(temp_dir.path()).unwrap();
-        assert_eq!(recorded, Some(5));
+            // Not `STORE_SCHEMA_VERSION`: what keeps v35 out is a number above 5.
+            let recorded = crate::store::read_store_schema_version(temp_dir.path()).unwrap();
+            assert_eq!(recorded, Some(6), "from v{earlier}");
+        }
     }
 
     #[test]

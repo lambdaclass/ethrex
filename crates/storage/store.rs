@@ -31946,11 +31946,12 @@ pub fn validate_rocksdb_genesis_header_read_only(path: &Path) -> Result<Option<u
                 };
                 match resolved {
                     Some(canon_hash) => {
-                        if marker.is_some() && head > 0 {
-                            if !has_body_read_only(&backend, view.as_ref(), head, canon_hash)? {
-                                head -= 1;
-                                continue;
-                            }
+                        if marker.is_some()
+                            && head > 0
+                            && !has_body_read_only(&backend, view.as_ref(), head, canon_hash)?
+                        {
+                            head -= 1;
+                            continue;
                         }
                         break;
                     }
@@ -37400,14 +37401,14 @@ mod schema_version_guard_tests {
     }
 
     #[tokio::test]
-    async fn a_v4_rocksdb_database_reopens_as_v5_with_its_receipts() {
-        an_older_database_reopens_with_its_receipts(EngineType::RocksDB, &[4], 5).await;
+    async fn an_older_rocksdb_database_reopens_as_v6_with_its_receipts() {
+        an_older_database_reopens_with_its_receipts(EngineType::RocksDB, &[4, 5], 6).await;
     }
 
     #[cfg(feature = "ethrexdb")]
     #[tokio::test]
-    async fn an_ethrexdb_database_of_v35_reopens_as_v6_with_its_receipts() {
-        an_older_database_reopens_with_its_receipts(EngineType::EthrexDbHybrid, &[4, 5], 6).await;
+    async fn an_ethrexdb_database_of_v35_reopens_as_v7_with_its_receipts() {
+        an_older_database_reopens_with_its_receipts(EngineType::EthrexDbHybrid, &[4, 5], 7).await;
     }
 
     #[cfg(feature = "ethrexdb")]
@@ -37495,20 +37496,22 @@ mod schema_version_guard_tests {
 
     #[test]
     fn ethrexdb_opens_only_its_own_version_and_the_ones_it_can_upgrade() {
-        // (found, current, opens). The release candidates stamped 4, and v35 stamped 5.
+        // (found, current, opens). The release candidates stamped 4, and v35 stamped 5. 6 is the
+        // RocksDB version of v36.
         for (found, current, opens) in [
-            (0, 6, false),
-            (3, 6, false),
-            (4, 6, true),
-            (5, 6, true),
-            (6, 6, true),
-            (7, 6, false),
-            // After a bump, version 6 needs a migration: it must not open as if it were 7.
+            (0, 7, false),
+            (3, 7, false),
             (4, 7, true),
             (5, 7, true),
             (6, 7, false),
             (7, 7, true),
             (8, 7, false),
+            // After a bump, version 7 needs a migration: it must not open as if it were 8.
+            (4, 8, true),
+            (5, 8, true),
+            (7, 8, false),
+            (8, 8, true),
+            (9, 8, false),
         ] {
             let result = check_ethrexdb_schema_version(found, current, &[4, 5]);
             assert_eq!(result.is_ok(), opens, "v{found} with current v{current}");
@@ -37737,14 +37740,14 @@ mod ethrexdb_schema_version_tests {
     async fn new_datadirs_get_the_version_of_their_backend() {
         let dir = tempfile::tempdir().unwrap();
         create(dir.path(), EngineType::EthrexDbHybrid).await;
-        assert_eq!(version(dir.path()), 6);
+        assert_eq!(version(dir.path()), 7);
         let store = open(dir.path(), EngineType::EthrexDbHybrid).await;
         assert_holds_genesis(&store).await;
-        assert_eq!(version(dir.path()), 6);
+        assert_eq!(version(dir.path()), 7);
 
         let dir = tempfile::tempdir().unwrap();
         create(dir.path(), EngineType::RocksDB).await;
-        assert_eq!(version(dir.path()), 5);
+        assert_eq!(version(dir.path()), 6);
     }
 
     #[tokio::test]
@@ -37752,7 +37755,7 @@ mod ethrexdb_schema_version_tests {
         let dir = tempfile::tempdir().unwrap();
         create(dir.path(), EngineType::EthrexDbHybrid).await;
 
-        assert_refused_as_newer(Store::new(dir.path(), EngineType::RocksDB), 6, 5);
+        assert_refused_as_newer(Store::new(dir.path(), EngineType::RocksDB), 7, 6);
 
         // Releases before v35 do not know the EthrexDB file names. With the state file out of the
         // way the version alone has to stop them, read-only mounts included.
@@ -37768,11 +37771,11 @@ mod ethrexdb_schema_version_tests {
                 std::fs::remove_file(entry.path()).unwrap();
             }
         }
-        assert_refused_as_newer(Store::new(dir.path(), EngineType::RocksDB), 6, 5);
-        assert_refused_as_newer(Store::open_read_only(dir.path()), 6, 5);
+        assert_refused_as_newer(Store::new(dir.path(), EngineType::RocksDB), 7, 6);
+        assert_refused_as_newer(Store::open_read_only(dir.path()), 7, 6);
 
-        // Control: at version 5 the same companion opens as RocksDB, without its state.
-        set_version(dir.path(), 5);
+        // Control: at version 6 the same companion opens as RocksDB, without its state.
+        set_version(dir.path(), 6);
         let store = open(dir.path(), EngineType::RocksDB).await;
         assert_eq!(
             store.get_canonical_block_hash(0).await.unwrap(),
@@ -37786,7 +37789,9 @@ mod ethrexdb_schema_version_tests {
 
         // The refusals changed nothing: with its files back the datadir opens and has its state.
         std::fs::copy(&hidden, &state).unwrap();
-        // Version 5 is also the one of v35 for EthrexDB: the state file is what tells it apart.
+        // RocksDB migrates version 5, which v35 gave to EthrexDB: the state file is what tells it
+        // apart.
+        set_version(dir.path(), 5);
         let error = Store::new(dir.path(), EngineType::RocksDB)
             .expect_err("an EthrexDB datadir of v35")
             .to_string();
@@ -37797,7 +37802,7 @@ mod ethrexdb_schema_version_tests {
     }
 
     #[tokio::test]
-    async fn an_earlier_ethrexdb_datadir_moves_to_6_with_its_data() {
+    async fn an_earlier_ethrexdb_datadir_moves_to_7_with_its_data() {
         let dir = tempfile::tempdir().unwrap();
         create(dir.path(), EngineType::EthrexDbHybrid).await;
         for earlier in [4, 5] {
@@ -37808,10 +37813,10 @@ mod ethrexdb_schema_version_tests {
             assert_eq!(version(dir.path()), earlier);
 
             let store = open(dir.path(), EngineType::EthrexDbHybrid).await;
-            assert_eq!(version(dir.path()), 6);
+            assert_eq!(version(dir.path()), 7);
             assert_holds_genesis(&store).await;
         }
-        assert_refused_as_newer(Store::new(dir.path(), EngineType::RocksDB), 6, 5);
+        assert_refused_as_newer(Store::new(dir.path(), EngineType::RocksDB), 7, 6);
     }
 
     #[tokio::test]
@@ -37819,8 +37824,9 @@ mod ethrexdb_schema_version_tests {
         let dir = tempfile::tempdir().unwrap();
         create(dir.path(), EngineType::RocksDB).await;
 
-        // Both are also versions of EthrexDB datadirs, so it is the state that has to tell.
-        for rocksdb in [4, 5] {
+        // 4 and 5 are also versions of EthrexDB datadirs, so it is the state that has to tell. 6 is
+        // refused by its number.
+        for rocksdb in [4, 5, 6] {
             set_version(dir.path(), rocksdb);
             assert!(Store::new(dir.path(), EngineType::EthrexDbHybrid).is_err());
             assert_eq!(version(dir.path()), rocksdb);
@@ -37834,7 +37840,7 @@ mod ethrexdb_schema_version_tests {
     async fn ethrexdb_refuses_unknown_versions() {
         let dir = tempfile::tempdir().unwrap();
         create(dir.path(), EngineType::EthrexDbHybrid).await;
-        for unknown in [0, 3, 7] {
+        for unknown in [0, 3, 6, 8] {
             set_version(dir.path(), unknown);
             let expected = check_schema_version(true, unknown).unwrap_err().to_string();
             for result in [
@@ -37848,17 +37854,17 @@ mod ethrexdb_schema_version_tests {
             }
             assert_eq!(version(dir.path()), unknown, "the version was rewritten");
         }
-        assert_refused_as_newer(Store::new(dir.path(), EngineType::EthrexDbHybrid), 7, 6);
+        assert_refused_as_newer(Store::new(dir.path(), EngineType::EthrexDbHybrid), 8, 7);
 
         // Control: the refusals changed nothing.
-        set_version(dir.path(), 6);
+        set_version(dir.path(), 7);
         let store = open(dir.path(), EngineType::EthrexDbHybrid).await;
         assert_holds_genesis(&store).await;
     }
 
     #[tokio::test]
     async fn checkpoints_carry_the_version_of_their_backend() {
-        for (engine, expected) in [(EngineType::EthrexDbHybrid, 6), (EngineType::RocksDB, 5)] {
+        for (engine, expected) in [(EngineType::EthrexDbHybrid, 7), (EngineType::RocksDB, 6)] {
             let dir = tempfile::tempdir().unwrap();
             let mut store = Store::new(dir.path().join("db"), engine).unwrap();
             store.add_initial_state(genesis()).await.unwrap();

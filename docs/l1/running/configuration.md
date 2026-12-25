@@ -94,10 +94,10 @@ To migrate a protected datadir, use an empty `--datadir` or run `ethrex removedb
 
 ### Rolling back to v34
 
-- **RocksDB datadir:** v35 leaves its schema version alone, and v34.0.0 opens it again. v36 raises it to 5, and then neither v34 nor v35 opens it with RocksDB: they would delete the tables that v36 keeps receipts and bodies in. Do not select EthrexDB for it in v35 either: [`ethrex export` deletes them](../fundamentals/databases.md). Copy the datadir before the upgrade if you may need to go back.
-- **EthrexDB datadir:** v34.0.0 cannot read it and refuses to start (`IncompatibleDBVersion`): the database "was written by a newer ethrex (schema v6) than this binary supports (schema v4)". The datadir is left untouched, so going back to the version that wrote it resumes where it left off. To run v34, use an empty datadir and resync, or restore a RocksDB backup made before migrating.
+- **RocksDB datadir:** v35 leaves its schema version alone, and v34.0.0 opens it again. v36 raises it to 6, and then neither v34 nor v35 opens it, with any backend: they would delete the [tables that v36 keeps receipts and bodies in](../fundamentals/databases.md). Copy the datadir before the upgrade if you may need to go back.
+- **EthrexDB datadir:** v34.0.0 cannot read it and refuses to start (`IncompatibleDBVersion`): the database "was written by a newer ethrex (schema v7) than this binary supports (schema v4)". The datadir is left untouched, so going back to the version that wrote it resumes where it left off. To run v34, use an empty datadir and resync, or restore a RocksDB backup made before migrating.
 
-The v35.0.0 release candidates marked EthrexDB datadirs with the RocksDB schema version, 4. v35 changes it to 5 on its first start, and v36 changes both 4 and 5 to 6, in place and without a resync. After that the earlier releases refuse the datadir too.
+The v35.0.0 release candidates marked EthrexDB datadirs with the RocksDB schema version, 4. v35 changes it to 5 on its first start, and v36 changes both 4 and 5 to 7, in place and without a resync. After that the earlier releases refuse the datadir too.
 
 ### Automatic resets
 

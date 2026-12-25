@@ -6,16 +6,14 @@ EthrexDB datadirs have their own version, `ETHREXDB_STORE_SCHEMA_VERSION`, alway
 
 | Backend | Schema version | Opened by |
 | --- | --- | --- |
-| RocksDB | 5 | v36.0.0 and later |
-| EthrexDB v6 | 6 | v36.0.0 and later, built with `--features ethrexdb` |
+| RocksDB | 6 | v36.0.0 and later |
+| EthrexDB v6 | 7 | v36.0.0 and later, built with `--features ethrexdb` |
 
-An EthrexDB datadir also contains a RocksDB database, with the chain data but without the state. The higher version makes a binary that only knows RocksDB, such as v34.0.0, refuse the datadir instead of opening it without its state. A new EthrexDB datadir gets version 6 before its state file is created. One written by v35 has version 5, or 4 if a v35.0.0 release candidate wrote it, and changes to 6 once EthrexDB has opened it.
+An EthrexDB datadir also contains a RocksDB database, with the chain data but without the state. The higher version makes a binary that only knows RocksDB, such as v34.0.0, refuse the datadir instead of opening it without its state. A new EthrexDB datadir gets version 7 before its state file is created. One written by v35 has version 5, or 4 if a v35.0.0 release candidate wrote it, and changes to 7 once EthrexDB has opened it.
 
-v36.0.0 raised both versions because it keeps receipts and bodies in new tables. Earlier releases do not know them and drop every table they do not know when they open a database, so they have to refuse it. The upgrade only changes the version: no data is rewritten and no resync is needed.
+v36.0.0 raised both versions because it keeps receipts and bodies in new tables. Earlier releases do not know them and drop every table they do not know when they open a database, so they have to refuse it. The upgrade only changes the version: no data is rewritten and no resync is needed. RocksDB datadirs go from version 4 to 6, because v35 opens version 5 when it is told to use EthrexDB. It refuses 6 and 7 with either backend.
 
-> **Not covered:** v35 accepts version 5 when it is told to use EthrexDB, because that is the version of its own EthrexDB datadirs. Do not run v35 with `--storage-backend ethrexdb` (or `ETHREX_STORAGE_BACKEND=ethrexdb`) on a RocksDB datadir of v36. The node and `ethrex import` refuse it, but `ethrex export` drops the new tables, and the receipts and bodies in them, before it fails.
-
-The two versions are separate sequences: the same number means a different format in each backend. Version 5 is an EthrexDB datadir of v35, or a RocksDB one of v36. EthrexDB opens versions 4 to 6 and refuses any other. A RocksDB datadir with version 6 or higher comes from a later release, so v36 neither opens nor resets it.
+The two versions are separate sequences: the same number can mean a different format in each backend. Version 4 is a RocksDB datadir of v34 or v35, or an EthrexDB one of a v35.0.0 release candidate. EthrexDB opens versions 4, 5 and 7 and refuses any other, 6 included, which is a RocksDB datadir of v36. A RocksDB datadir with version 7 or higher comes from a later release, so v36 neither opens nor resets it.
 
 ## Schema version checks at startup
 

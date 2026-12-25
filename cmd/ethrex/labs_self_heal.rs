@@ -4409,7 +4409,7 @@ mod tests {
     /// corruption, which snap-sync nodes on EthrexDB reset by default.
     #[test]
     fn an_older_ethrexdb_schema_version_is_not_resettable_corruption() {
-        for (found, current) in [(3, 6), (6, 7)] {
+        for (found, current) in [(3, 7), (6, 7), (7, 8)] {
             let err = ethrex_storage::store::check_ethrexdb_schema_version(found, current, &[4, 5])
                 .unwrap_err();
             assert!(!is_auto_resettable_open_error(&err), "{err}");
@@ -5934,7 +5934,8 @@ mod tests {
     #[test]
     fn an_ethrexdb_datadir_of_an_earlier_schema_is_kept() {
         use ethrex_storage::{
-            ETHREXDB_RC_LEGACY_SCHEMA_VERSION, ETHREXDB_STORE_SCHEMA_VERSION, EngineType, Store,
+            ETHREXDB_RC_LEGACY_SCHEMA_VERSION, ETHREXDB_STORE_SCHEMA_VERSION,
+            ETHREXDB_UPGRADABLE_SCHEMA_VERSIONS, EngineType, STORE_SCHEMA_VERSION, Store,
         };
 
         let dir = temp_datadir("ethrexdb_earlier_schema");
@@ -5959,7 +5960,10 @@ mod tests {
             assess_datadir_transition_readonly(&dir, &policy, None, false).unwrap()
         };
 
-        for schema in ETHREXDB_RC_LEGACY_SCHEMA_VERSION..=ETHREXDB_STORE_SCHEMA_VERSION {
+        for &schema in ETHREXDB_UPGRADABLE_SCHEMA_VERSIONS
+            .iter()
+            .chain(&[ETHREXDB_STORE_SCHEMA_VERSION])
+        {
             assert!(
                 matches!(assess(schema), DatadirTransitionAssessment::Ready),
                 "schema {schema}"
@@ -5967,6 +5971,7 @@ mod tests {
         }
         for schema in [
             ETHREXDB_RC_LEGACY_SCHEMA_VERSION - 1,
+            STORE_SCHEMA_VERSION,
             ETHREXDB_STORE_SCHEMA_VERSION + 1,
         ] {
             assert!(

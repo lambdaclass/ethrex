@@ -441,7 +441,7 @@ async fn subprocess_new_and_release_candidate_datadirs_use_ethrexdb_in_place() {
     assert_eq!(schema_version(&dir), Some(ETHREXDB_STORE_SCHEMA_VERSION));
     let state = inode(&dir.join("ethrexdb.dat"));
 
-    // v35 left version 5 and its release candidates 4: opened in place and moved to 6. The epoch is
+    // v35 left version 5 and its release candidates 4: opened in place and moved to 7. The epoch is
     // absent when the datadir was created with an explicit `--storage-backend ethrexdb`.
     let meta_path = dir.join(STORAGE_META_FILENAME);
     let tagged = fs::read(&meta_path).unwrap();

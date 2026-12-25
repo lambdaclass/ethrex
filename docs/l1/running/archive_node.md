@@ -491,7 +491,7 @@ Archive state coverage and chain-history availability are separate: downloading 
 
 ## Operational notes and Linux tuning
 
-v36.0.0 raises the database schema version to 5, and that of EthrexDB datadirs to 6. Existing databases are upgraded when they are opened, without a resync, but earlier versions of `ethrex` refuse to open them afterwards: they do not know the tables receipts and bodies are now in, and would delete them. Keep a copy of the data directory if you may need to go back.
+v36.0.0 raises the database schema version to 6, and that of EthrexDB datadirs to 7. Existing databases are upgraded when they are opened, without a resync, but earlier versions of `ethrex` refuse to open them afterwards: they do not know the tables receipts and bodies are now in, and would delete them. Keep a copy of the data directory if you may need to go back.
 
 Stop every process using the relevant databases before offline `ethrex archive` commands, including `stats`, `verify`, `export-checkpoint`, `backfill-join`, and `merge-eras`. Imports also require exclusive access to their destination; database block sources must be stopped.
 

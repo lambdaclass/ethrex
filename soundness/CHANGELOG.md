@@ -13,7 +13,7 @@ For the living roadmap and invariant registry see [ROADMAP.md](./ROADMAP.md); fo
 - **History pruning (`crates/storage/history_router.rs`):** the genesis segment is kept apart from the contiguous range, the locator is carried over, the floors are raised and the new generation is live before any file is unlinked, and a dry run opens the same generation. Drift anchor 7d; Mutants 5r, 5s, 5u.
 - **Decompressed history frames (`crates/storage/history_file.rs`):** one cache of bounded size for all files. Mutant 5t.
 - **Deep reorgs on RocksDB with an archive (`crates/storage/store.rs`):** the commit is synced before the archive applies the reorg, and trie commits stop until a restart when either step fails. Drift anchor 7c; Mutants 5p, 5q.
-- **Store schema versions 5 (RocksDB) and 6 (EthrexDB):** a binary that would drop the tables added since refuses the database with the engine that wrote it. Mutants 5o and 5x.
+- **Store schema versions 6 (RocksDB) and 7 (EthrexDB):** a binary that would drop the tables added since refuses the database, whichever engine it is told to use. Mutants 5o and 5x.
 - **Forks before the Merge:** the blockchain EF tests run them, 70,000 fixtures from Frontier to London, as an oracle independent of the archive's own tests.
 - Not covered: no test cuts power between a sync and the write after it; the order is held by the drift anchors and by injected errors.
 
