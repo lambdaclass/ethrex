@@ -477,8 +477,8 @@ async fn subprocess_new_and_release_candidate_datadirs_use_ethrexdb_in_place() {
     assert!(matches!(
         Store::new(&dir, EngineType::RocksDB),
         Err(StoreError::IncompatibleDBVersion {
-            found: 6,
-            expected: 5
+            found: ETHREXDB_STORE_SCHEMA_VERSION,
+            expected: STORE_SCHEMA_VERSION
         })
     ));
     assert_eq!(
