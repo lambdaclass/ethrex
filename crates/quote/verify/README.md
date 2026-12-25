@@ -13,11 +13,12 @@ It needs Nix and a network for the tools the first time. They go to `target/`. `
 
 | | Proven for every call | Test |
 |---|---|---|
-| a | `transferFrom` takes from the caller of `swap` and pays the router. No other call the router makes spends an approval given to it. A vault's shares are only redeemed from the router itself. | `check_swap`, `check_leg0..8`, `check_unknown` |
+| a | `transferFrom` takes from the caller of `swap` and pays the router. No other call the router makes spends an approval given to it. A vault's shares are only redeemed from the router itself. Balancer's vault is told to take from the router, pay the router and leave internal balances alone. | `check_swap`, `check_leg0..11`, `check_unknown` |
 | b | `unlockCallback` works only for the V4 manager while a swap runs. The V3 callbacks work only for the V3 pool being traded. With no swap running, all of them revert. | `check_idle`, and at every call out in the others |
 | c | A `swap` that returns has sent `out >= minOut` to `to`, before the deadline. `msg.value` was `amountIn` for ETH and zero for a token. | `check_swap` |
 | d | A `swap` inside a `swap` reverts. | at every call out |
-| e | A swap leaves BUSY and PAYEE at zero, and no debt behind. | `check_swap`, `check_leg0..8`, `check_unknown`, `check_loan` |
+| | A Maverick pool is paid the full amount before it is called, and gets no data, so it calls nobody back. | `check_leg10` |
+| e | A swap leaves BUSY and PAYEE at zero, and no debt behind. | `check_swap`, `check_leg0..11`, `check_unknown`, `check_loan` |
 
 Tokens, wrappers, pools, WETH and the V4 manager are one hostile contract (`Actor` in `World.sol`). It answers 96 free bytes. For `transfer` and `transferFrom` it can also answer nothing or fail. Before it answers, any address can call any function of the router.
 
@@ -26,7 +27,8 @@ Tokens, wrappers, pools, WETH and the V4 manager are one hostile contract (`Acto
 **Assumptions**
 
 - The V4 manager calls `unlockCallback` only on the contract that called `unlock`, with the same bytes.
-- Calls to an address without code succeed and return nothing. Precompiles count as such.
+- Calls to an address without code succeed and return nothing. Precompiles count as such. So "a Maverick pool is paid" is about tokens that are contracts.
+- Balancer's vault is hostile code in `check_leg9`. In the other proofs its address has no code. The router names it only for legs of kind 9, so to the others it is one more pool, like `ALICE` and `BOB`.
 - "Sent" means the token was told to transfer that amount. A token that takes a fee delivers less.
 - Gas is not modelled. The router starts with 2^128 wei, so that running out of ETH hides no path.
 - The solver has 120 seconds per query. A timeout or a warning counts as a failure of the proof.
@@ -52,31 +54,35 @@ What stays, by design: for one unit of a token, anybody gets an endless allowanc
 
 | Function | Proven |
 |---|---|
-| `float_below` | The largest float at or below `n`, for every `n` but `u128::MAX` |
+| `float_below` | The largest float at or below `n`, for every `n` |
 | `mul_div` | `floor(a b / d)` and whether there is a rest. `None` just when `d` is 0 or the quotient needs over 256 bits |
 | `mul_div_up`, `div_up` | One more when there is a rest. `None` where that overflows |
-| `V2Pool::quote`, 256 bits | `floor(keep a y / (10000 x + keep a))` for any fee. `None` just when an amount is 0, the numerator needs over 256 bits, the quotient over 128, or the pool cannot pay it (`most`) |
-| `V2Pool::quote`, 128 bits | Taken for all inputs where everything fits, asks for the right numerator, has an answer unless the pool cannot pay it |
-| The same, bounded | The answer is that formula for every input and both reserves below 512 and the fees of Uniswap and PancakeSwap, by trying all 267 million (`small.rs`) |
+| `V2Pool::quote`, 256 bits | `floor(keep a y / (10000 x + keep a))` for any fee. `None` just when an amount or the output is 0, the input takes the reserve past 2^112 - 1, the numerator needs over 256 bits, the quotient over 128, or the pool cannot pay it (`most`) |
+| `V2Pool::quote`, 128 bits | Taken for all inputs where everything fits, asks for the right numerator, has an answer unless that is 0 or the pool cannot pay it. Assumes that no amount is 0 and that the input keeps the reserve below 2^112. The row above covers the rest |
+| The same, bounded | The answer is that formula, and `None` where it gives 0, for every input and both reserves below 512 and the fees of Uniswap and PancakeSwap, by trying all 267 million (`small.rs`) |
 
 Assumption: `ruint` multiplies and divides correctly, and so does `u128::checked_mul`. The proofs replace those with "any answer" and check what they are asked and what becomes of the answer.
 
 The solvers did not finish on "one 128-bit division equals another": z3, cvc5, CaDiCaL and Kissat all ran out of the 2 to 20 minutes they got. So the last division of the 128-bit path is only checked in the bounded row.
 
-- **Fault:** `float_below(u128::MAX)` is 2^128, one too many. The cast back stops at `u128::MAX`, so the check does not see it. The route search casts back the same way, so no route is wrong today.
-- `quote` gives an answer in two cases where the V2 pair reverts, though its comment says `None`: an output of 0, and an input that takes the reserve to 2^112 or more.
+The proofs found three faults, all fixed since. The planted bugs `saturated`, `nothing` and `overfull` bring them back.
+
+- `float_below(u128::MAX)` was 2^128, one too many.
+- `quote` gave 0 where the pair reverts.
+- `quote` gave an answer for an input that takes the reserve to 2^112 or more, where the pair reverts.
 
 ## Lean
 
-`lean/V2.lean` is a **model** of a V2 pool on natural numbers, not the code. It leaves out the cap `most`. For all reserves above zero, all inputs and any fee:
+`lean/V2.lean` is a **model** of a V2 pool on natural numbers, not the code. It leaves out the cap `most`, and gives 0 or a number where `quote` says `None`. For all reserves above zero, all inputs and any fee:
 
 - `uniswap`: with 9970 of 10 000 kept, the output is Uniswap's own formula.
 - `out_lt`: the output is less than the reserve.
-- `fits`: with the bought reserve below 2^112 and an input below 2^128, `quote` has no overflow.
+- `fits`: with the bought reserve below 2^112 and an input that keeps the other one below 2^112, `quote` has no overflow.
+- `out_zero`: the output is 0 just when the numerator is smaller than the denominator. There `quote` says `None`.
 - `out_mono`: more in never gives less out.
 - `product_grows`: the product of the reserves never falls.
 - `split`: two swaps in a row never pay more than one of both amounts.
 
 ## Can they fail?
 
-`./run.sh mutants` plants the bugs in `mutants.txt` one at a time. Each must be rejected by the proof named there. `Reach` in `Router.t.sol` checks that a swap and each kind of leg can succeed, and `kani::cover` does so in Rust. `V2.lean` ends with changed claims that are false.
+`./run.sh mutants` plants the bugs in `mutants.txt` one at a time. Each must be rejected by the proof named there. The logs in `target/bug-*/` end with the calls that broke it. `Reach` in `Router.t.sol` checks that a swap and each kind of leg can succeed, and `kani::cover` does so in Rust. `V2.lean` ends with changed claims that are false.

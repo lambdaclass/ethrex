@@ -28,16 +28,23 @@ theorem out_lt {k x y a : Nat} (hx : 0 < x) (hy : 0 < y) : out k x y a < y := by
   rw [Nat.div_lt_iff_lt_mul (by omega), Nat.mul_comm (k * a) y]
   exact Nat.mul_lt_mul_of_pos_left (by omega) hy
 
-/-- With reserves as V2 keeps them, below 2^112, and an input below 2^128, the 256-bit path
-does not overflow and its answer fits in 128 bits. -/
+/-- `quote` refuses an input that takes the reserve to 2^112 or more. For all others, with the
+other reserve below 2^112 as V2 keeps it, the 256-bit path does not overflow and its answer fits
+in 128 bits. -/
 theorem fits {k x y a : Nat} (hk : k ≤ 10000) (hx : 0 < x) (hy : 0 < y) (hy' : y < 2 ^ 112)
-    (ha : a < 2 ^ 128) : k * a * y < 2 ^ 256 ∧ out k x y a < 2 ^ 128 := by
+    (ha : x + a < 2 ^ 112) : k * a * y < 2 ^ 256 ∧ out k x y a < 2 ^ 128 := by
   refine ⟨?_, Nat.lt_trans (out_lt hx hy) (Nat.lt_trans hy' (by decide))⟩
   have hka : k * a ≤ 10000 * a := Nat.mul_le_mul_right _ hk
   calc k * a * y ≤ k * a * 2 ^ 112 := Nat.mul_le_mul_left _ (Nat.le_of_lt hy')
     _ < 2 ^ 256 := by omega
 
-/-- More in never gives less out. The route search relies on it. -/
+/-- `quote` answers `None` where the output is 0. That is just when the numerator is smaller than
+the denominator. -/
+theorem out_zero {k x y a : Nat} (hx : 0 < x) :
+    out k x y a = 0 ↔ k * a * y < 10000 * x + k * a :=
+  Nat.div_eq_zero_iff_lt (by omega)
+
+/-- More in never gives less out, up to where `quote` refuses. The route search relies on it. -/
 theorem out_mono {k x y a b : Nat} (hx : 0 < x) (h : a ≤ b) : out k x y a ≤ out k x y b := by
   rw [le_out hx]
   have ha := out_mul_le k x y a
@@ -90,7 +97,7 @@ example : ¬ 1 * 1 ≤ (1 + 1) * (1 - up 1 1 1) := by decide
 example : ¬ up 1 3 1 + up (1 + 1) (3 - up 1 3 1) 1 ≤ up 1 3 (1 + 1) := by decide
 /-- Keeping more than all of it, the product falls. -/
 example : ¬ 10000 * 10000 ≤ (10000 + 100) * (10000 - out 10200 10000 10000 100) := by decide
-/-- With reserves up to 128 bits the 256-bit path can overflow. -/
+/-- With reserves and inputs up to 128 bits the 256-bit path can overflow. -/
 example : ¬ 997 * (2 ^ 128 - 1) * (2 ^ 128 - 1) < 2 ^ 256 := by decide
 /-- An answer near 2^128 does come out of such reserves, so the bound on `out` says something. -/
 example : 2 ^ 127 < out 9970 1 (2 ^ 128 - 1) (2 ^ 128 - 1) := by decide
@@ -98,6 +105,7 @@ example : 2 ^ 127 < out 9970 1 (2 ^ 128 - 1) (2 ^ 128 - 1) := by decide
 #print axioms uniswap
 #print axioms out_lt
 #print axioms fits
+#print axioms out_zero
 #print axioms out_mono
 #print axioms product_grows
 #print axioms split

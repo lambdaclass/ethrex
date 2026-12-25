@@ -1,24 +1,16 @@
 use crate::{math::*, v2::V2Pool};
 use ruint::{Uint, aliases::U256};
 
-/// For every `n` but the largest: the float is at or below it, and the next float is above it.
-/// `float_below(u128::MAX)` is 2^128, one above. See the README.
+/// For every `n`: the float is at or below it, and the next float is above it.
 #[kani::proof]
 fn float_below_is_the_floor() {
     let n: u128 = kani::any();
-    kani::assume(n != u128::MAX);
     let f = float_below(n);
     // Below 2^128, so the cast back is exact.
     assert!(f >= 0.0 && f < TWO_128);
     assert!(f.fract() == 0.0 && f as u128 <= n);
     let up = f.next_up();
     assert!(up >= TWO_128 || up.fract() != 0.0 || up as u128 > n);
-}
-
-/// The one input it gets wrong. This fails when the bug is fixed.
-#[kani::proof]
-fn float_below_fails_at_the_largest() {
-    assert!(float_below(u128::MAX) == TWO_128);
 }
 
 const TWO_128: f64 = 340282366920938463463374607431768211456.0;
@@ -238,6 +230,15 @@ fn any_quote() -> (V2Pool, u128, bool, U256, U256) {
     (pool, a, zero_for_one, kept, whole + kept)
 }
 
+/// The most that a pair holds of a token.
+const MAX_RESERVE: u128 = (1 << 112) - 1;
+
+/// Whether the pair can hold what it is sold.
+fn holds(pool: &V2Pool, zero_for_one: bool, a: u128) -> bool {
+    let x = if zero_for_one { pool.reserve0 } else { pool.reserve1 };
+    x <= MAX_RESERVE && a <= MAX_RESERVE - x
+}
+
 /// The reserve of the token bought, and the most the pool pays of it.
 fn bought(pool: &V2Pool, zero_for_one: bool) -> (u128, u128) {
     if zero_for_one {
@@ -248,7 +249,7 @@ fn bought(pool: &V2Pool, zero_for_one: bool) -> (u128, u128) {
 }
 
 /// The 128-bit path of `V2Pool::quote` is taken for all inputs where everything fits, asks for
-/// the right numerator and has an answer unless the pool cannot pay it. That the answer is that
+/// the right numerator and has an answer unless that is 0 or the pool cannot pay it. That the answer is that
 /// over `10000 x + keep a` is more than the solvers can follow in 128 bits: see `small.rs`.
 #[kani::proof]
 #[kani::unwind(66)]
@@ -259,20 +260,24 @@ fn bought(pool: &V2Pool, zero_for_one: bool) -> (u128, u128) {
 fn v2_quote_in_128_bits() {
     let (pool, a, zero_for_one, kept, den) = any_quote();
     let (y, most) = bought(&pool, zero_for_one);
-    unsafe { SMALL = Some(kani::any()) };
-    let (Some(small_kept), Some(_)) = (narrow(kept), narrow(den)) else {
+    let num: u128 = kani::any();
+    unsafe { SMALL = Some(num) };
+    let (Some(small_kept), Some(small_den)) = (narrow(kept), narrow(den)) else {
         return;
     };
     kani::assume(a > 0 && pool.reserve0 > 0 && pool.reserve1 > 0);
+    kani::assume(holds(&pool, zero_for_one, a));
     let answer = pool.quote(a, zero_for_one);
     unsafe { assert!(!MULTIPLIED && SMALL_ASKED == 3 && SMALL_A == small_kept && SMALL_B == y) };
-    assert!(answer.is_some() || most < u128::MAX);
-    assert!(answer.is_none_or(|out| out <= most));
+    // The quotient is 0 just when the numerator is the smaller one.
+    assert!(answer.is_some() || num < small_den || most < u128::MAX);
+    assert!(answer.is_none_or(|out| 0 < out && out <= most));
     kani::cover!(answer.is_some());
+    kani::cover!(answer.is_none() && most == u128::MAX);
 }
 
 /// All other inputs, on the 256-bit path: `floor(keep a y / (10000 x + keep a))`. `None` just when
-/// an amount is zero, the numerator needs more than 256 bits, the quotient more than 128, or the
+/// an amount or the quotient is zero, the pair would hold 2^112 or more, the numerator needs more than 256 bits, the quotient more than 128, or the
 /// pool cannot pay it.
 #[kani::proof]
 #[kani::unwind(66)]
@@ -290,7 +295,8 @@ fn v2_quote_in_256_bits() {
     pick();
 
     let answer = pool.quote(a, zero_for_one);
-    if a == 0 || pool.reserve0 == 0 || pool.reserve1 == 0 {
+    if a == 0 || pool.reserve0 == 0 || pool.reserve1 == 0 || !holds(&pool, zero_for_one, a)
+    {
         assert!(answer.is_none());
         return;
     }
@@ -304,5 +310,5 @@ fn v2_quote_in_256_bits() {
     }
     unsafe { assert!(N == PRODUCT && D == wide(den)) };
     let out = narrow(U256::from_limbs_slice(&q[..4])).filter(|_| q[4..] == [0; 4]);
-    assert!(answer == out.filter(|out| *out <= most));
+    assert!(answer == out.filter(|out| 0 < *out && *out <= most));
 }

@@ -46,7 +46,7 @@ check() {
     dir=$work/$1.$2.$3 # Halmos builds in place, so each run needs its own copy.
     rm -rf "$dir" && cp -r "$work/$1" "$dir"
     early=
-    [ "$4" = pass ] || early=--early-exit
+    [ "$4" = pass ] || early="--early-exit -vvv" # With the calls that led there.
     (cd "$dir" && nice timeout "${LIMIT:-7200}" uv tool run --python 3.12 --from halmos==0.3.3 halmos \
         --storage-layout generic --solver-threads 1 --contract "$2" --match-test "^$3\\(" \
         --solver-timeout-branching 50ms --solver-timeout-assertion 120s $early >"$log" 2>&1) || true
@@ -70,7 +70,8 @@ checks() {
 }
 
 legs='check_leg0 check_leg1 check_leg2 check_leg3 check_leg4 check_leg5 check_leg6
-    check_leg6_loan check_leg6_forward check_leg6_both check_leg7 check_leg8 check_leg8_forward'
+    check_leg6_loan check_leg6_forward check_leg6_both check_leg7 check_leg8 check_leg8_forward
+    check_leg9 check_leg10 check_leg11'
 
 router() {
     compile "$contracts/Router.sol" "$work/build"

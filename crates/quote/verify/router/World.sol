@@ -6,13 +6,43 @@ import {ROUTER_CODE} from "./Code.sol";
 
 uint256 constant LEG = 119;
 // The last kind of leg.
-uint8 constant LAST = 8;
+uint8 constant LAST = 11;
 bytes4 constant TRANSFER = 0xa9059cbb;
 bytes4 constant TRANSFER_FROM = 0x23b872dd;
 bytes4 constant V3_SWAP = 0x128acb08;
 bytes4 constant REDEEM = 0xba087652;
 bytes4 constant MAKER_SWAP = bytes4(keccak256("swap(address,address,uint256,uint256,address,uint256)"));
 bytes4 constant UNLOCK = 0x48c89491;
+bytes4 constant BALANCER_SWAP = bytes4(
+    keccak256(
+        "swap((bytes32,uint8,address,address,uint256,bytes),(address,bool,address,bool),uint256,uint256)"
+    )
+);
+bytes4 constant MAVERICK_SWAP = bytes4(keccak256("swap(address,(uint256,bool,bool,int32),bytes)"));
+address constant BALANCER = 0xBA12222222228d8Ba445958a75a0704d566BF2C8;
+
+struct SingleSwap {
+    bytes32 poolId;
+    uint8 kind;
+    address assetIn;
+    address assetOut;
+    uint256 amount;
+    bytes userData;
+}
+
+struct Funds {
+    address sender;
+    bool fromInternalBalance;
+    address recipient;
+    bool toInternalBalance;
+}
+
+struct MaverickSwap {
+    uint256 amount;
+    bool tokenAIn;
+    bool exactOutput;
+    int32 tickLimit;
+}
 
 /// Every contract outside the router: tokens, pools, WETH and the V4 manager. It answers anything
 /// to any call, and lets any address call the router first. The one honest part is
@@ -81,6 +111,8 @@ contract World {
     /// Who called the `swap` that runs, and the V3 pool being traded.
     address caller;
     address pool;
+    /// What the leg that runs sells. Zero for ETH.
+    address selling;
     bool reentered = true;
     /// The last `transfer` the router made.
     address lastToken;
@@ -109,6 +141,24 @@ contract World {
         } else if (sig == REDEEM) {
             (,, address owner) = abi.decode(data[4:], (uint256, address, address));
             vm.assertTrue(owner == ROUTER);
+        } else if (sig == BALANCER_SWAP) {
+            // The vault takes from `sender`, or from what it holds for it.
+            (SingleSwap memory swap, Funds memory funds,,) =
+                abi.decode(data[4:], (SingleSwap, Funds, uint256, uint256));
+            vm.assertTrue(msg.sender == BALANCER);
+            vm.assertTrue(funds.sender == ROUTER && funds.recipient == ROUTER);
+            vm.assertTrue(!funds.fromInternalBalance && !funds.toInternalBalance);
+            vm.assertTrue(swap.kind == 0 && swap.userData.length == 0);
+        } else if (sig == MAVERICK_SWAP) {
+            // Paid first, in full, and with no data, so the pool calls nobody back.
+            (address to, MaverickSwap memory swap, bytes memory extra) =
+                abi.decode(data[4:], (address, MaverickSwap, bytes));
+            vm.assertTrue(to == ROUTER && extra.length == 0 && !swap.exactOutput);
+            // An address without code takes note of nothing.
+            if (selling.code.length != 0) {
+                vm.assertTrue(lastToken == selling);
+                vm.assertTrue(lastTo == msg.sender && lastAmount == swap.amount);
+            }
         } else {
             vm.assertTrue(harmless(sig, data.length));
         }
@@ -130,6 +180,8 @@ contract World {
             || sig == 0x11da60b4 // settle
             || sig == 0x0b0d9c09 // take
             || sig == 0x3df02124 // Curve exchange
+            || sig == bytes4(keccak256("exchange(uint256,uint256,uint256,uint256)"))
+            || sig == bytes4(keccak256("getPoolId()"))
             || sig == 0x2668dfaa // Fluid swapIn
             || sig == 0x6e553f65 // vault deposit
             || sig == 0x0dfe1681 // token0

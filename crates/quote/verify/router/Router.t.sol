@@ -89,6 +89,8 @@ contract RouterProof is World {
     /// Only legs with these marks: LOAN is 0x40 and FORWARD 0x80.
     function leg(uint8 kind, uint8 mask, uint8 marks) internal {
         build();
+        // Only legs of kind 9 know this address. To the others it is one more pool, like ALICE.
+        if (kind == 9) vm.etch(BALANCER, type(Actor).runtimeCode);
         bytes memory route = legs(true, kind, 1);
         vm.assume(uint8(route[1]) & mask == marks);
         address sold;
@@ -99,6 +101,7 @@ contract RouterProof is World {
             route := add(route, 1)
             mstore(route, length)
         }
+        selling = sold;
         if (sold == address(0)) sold = WETH;
         uint256 owed = svm.createUint256("owed");
         (uint256 other, uint256 debt) = (svm.createUint256("other"), svm.createUint256("debt"));
@@ -157,6 +160,9 @@ contract RouterProof is World {
     function check_leg7() external { leg(7); }
     function check_leg8() external { leg(8, 0x80, 0x00); }
     function check_leg8_forward() external { leg(8, 0x80, 0x80); }
+    function check_leg9() external { leg(9); }
+    function check_leg10() external { leg(10); }
+    function check_leg11() external { leg(11); }
     function check_unknown() external { leg(LAST + 1); }
 }
 
