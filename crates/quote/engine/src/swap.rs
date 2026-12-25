@@ -6,7 +6,7 @@
 //! next block and the sender holds and has approved the tokens.
 
 use crate::{
-    Ahead, Kind, Pool, QuoteEngine, QuoteError, Snapshot, as_erc20, ask::next_header, hex,
+    Ahead, Exchange, Kind, Pool, QuoteEngine, QuoteError, Snapshot, as_erc20, ask::next_header, hex,
 };
 use bytes::Bytes;
 use ethrex_blockchain::vm::{
@@ -41,6 +41,7 @@ const V4: u8 = 2;
 const CURVE: u8 = 3;
 const FLUID: u8 = 4;
 const VAULT: u8 = 5;
+const RING: u8 = 6;
 const FORWARD: u8 = 0x80;
 const LOAN: u8 = 0x40;
 
@@ -276,7 +277,10 @@ fn encode(pools: &[Pool], route: &Route, token_in: Address, amount_in: u128) -> 
         let token = as_erc20(sold);
         let small = |n: u32| -> [u8; 3] { [(n >> 16) as u8, (n >> 8) as u8, n as u8] };
         let (kind, first, second, hooks) = match pool.kind {
-            Kind::V2 { .. } => (V2, 0, 0, Address::zero()),
+            Kind::V2 { exchange } => {
+                let kind = if exchange == Exchange::Ring { RING } else { V2 };
+                (kind, exchange.keep(), 0, Address::zero())
+            }
             Kind::V3 { .. } => (V3, 0, 0, Address::zero()),
             Kind::V4 {
                 fee,

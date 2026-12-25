@@ -31,10 +31,7 @@ enum Pool {
 /// `None` for a pool so uneven that its contract always reverts.
 fn pool(p: &Value) -> Option<Pool> {
     if let Some(r) = p.get("reserves") {
-        return Some(Pool::V2(V2Pool {
-            reserve0: number(&r[0]),
-            reserve1: number(&r[1]),
-        }));
+        return Some(Pool::V2(V2Pool::new(number(&r[0]), number(&r[1]))));
     }
     if p["stable"] == true {
         let list = |name: &str| p[name].as_array().expect("list").clone();

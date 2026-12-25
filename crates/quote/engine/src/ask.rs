@@ -20,6 +20,8 @@ use std::sync::Arc;
 
 /// Selector of `fee()`.
 const FEE: [u8; 4] = [0xdd, 0xca, 0x3f, 0x43];
+/// Selector of `balanceOf(address)`.
+const BALANCE: [u8; 4] = [0x70, 0xa0, 0x82, 0x31];
 /// Some reads and arithmetic.
 const GAS: u64 = 5_000_000;
 /// Seconds between blocks.
@@ -75,6 +77,15 @@ impl NextBlock {
             Ok(ExecutionResult::Revert { output, .. }) => Some(Err(output)),
             _ => None,
         }
+    }
+
+    /// What someone has of a token. `None` if the token does not say.
+    pub fn balance(&mut self, token: Address, owner: Address) -> Option<u128> {
+        let question = [&BALANCE[..], &[0; 12], owner.as_bytes()].concat();
+        let answer = self.call(token, question)?.ok()?;
+        (answer.len() == 32)
+            .then(|| u128::try_from(U256::from_big_endian(&answer)).ok())
+            .flatten()
     }
 
     /// The fee a pool will charge. `None` if it does not say.

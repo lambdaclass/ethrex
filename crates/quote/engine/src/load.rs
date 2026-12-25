@@ -71,11 +71,12 @@ pub(crate) fn low(value: U256, bits: usize) -> U256 {
     value & ((U256::one() << bits) - 1)
 }
 
-pub(crate) fn v2(view: &View, address: Address) -> Result<V2Pool, QuoteError> {
+pub(crate) fn v2(view: &View, address: Address, exchange: Exchange) -> Result<V2Pool, QuoteError> {
     let word = read(view, address, index(RESERVES))?;
+    let [reserve0, reserve1] = [word, word >> 112].map(|word| low(word, 112).low_u128());
     Ok(V2Pool {
-        reserve0: low(word, 112).low_u128(),
-        reserve1: low(word >> 112, 112).low_u128(),
+        keep: exchange.keep(),
+        ..V2Pool::new(reserve0, reserve1)
     })
 }
 
@@ -99,7 +100,9 @@ impl Place {
             }
             Kind::V3 { exchange, .. } => {
                 let [slot0, rest @ ..] = match exchange {
-                    Exchange::Uniswap | Exchange::Sushi | Exchange::Lista => V3_SLOTS,
+                    Exchange::Uniswap | Exchange::Sushi | Exchange::Lista | Exchange::Ring => {
+                        V3_SLOTS
+                    }
                     Exchange::Pancake => PANCAKE_SLOTS,
                     Exchange::Slipstream => SLIPSTREAM_SLOTS,
                 }

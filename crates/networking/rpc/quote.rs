@@ -38,6 +38,8 @@ fn describe(pool: &Pool) -> Value {
     let (protocol, fee) = match pool.kind {
         Kind::V2 { exchange } => match exchange {
             Exchange::Sushi => ("sushiswap_v2", 3_000),
+            Exchange::Pancake => ("pancakeswap_v2", 2_500),
+            Exchange::Ring => ("ring_swap", 3_000),
             _ => ("uniswap_v2", 3_000),
         },
         Kind::V3 { exchange, fee, .. } => match exchange {
@@ -46,6 +48,7 @@ fn describe(pool: &Pool) -> Value {
             Exchange::Pancake => ("pancakeswap_v3", fee),
             Exchange::Lista => ("lista_v3", fee),
             Exchange::Slipstream => ("slipstream", fee),
+            Exchange::Ring => ("ring_swap", fee),
         },
         Kind::V4 { fee, .. } => ("uniswap_v4", fee),
         Kind::Curve { .. } => ("curve_stableswap", 0),

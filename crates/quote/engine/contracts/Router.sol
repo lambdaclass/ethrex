@@ -12,8 +12,16 @@ interface IWETH {
 }
 
 interface IV2Pair {
+    function token0() external view returns (address);
+    function token1() external view returns (address);
     function getReserves() external view returns (uint112, uint112, uint32);
     function swap(uint256 out0, uint256 out1, address to, bytes calldata data) external;
+}
+
+/// Ring's wrapped tokens.
+interface IWrapper {
+    function wrapTo(uint256 amount, address to) external returns (uint256);
+    function unwrapTo(uint256 amount, address to) external returns (uint256);
 }
 
 interface IV3Pool {
@@ -77,7 +85,7 @@ interface IV4Manager {
 ///    41   20   token bought, zero if the pool pays ETH itself
 ///    61   16   amount to sell
 ///    77   16   what the plan had in hand of that token
-///    93    3   V4: fee; Curve: position of the token sold
+///    93    3   V4: fee; Curve: position of the token sold; V2: input kept after the fee, in 1e-4
 ///    96    3   V4: tick spacing; Curve: position of the token bought
 ///    99   20   V4: hooks
 ///
@@ -95,9 +103,9 @@ contract Router {
     uint160 constant HIGHEST = 1461446703485210103287273052203988822378723970341;
 
     /// Transient slots: whether a swap is running, and the V3 pool that may ask to be paid. What
-    /// is owed of a token is kept at the token's own address.
-    uint256 constant BUSY = 0;
-    uint256 constant PAYEE = 1;
+    /// is owed of a token is kept at the token's own address, so these two lie past all addresses.
+    uint256 constant BUSY = 1 << 160;
+    uint256 constant PAYEE = 1 << 161;
 
     error Late();
     error Busy();
@@ -182,6 +190,9 @@ contract Router {
         uint256 amount = uint128(bytes16(leg[61:]));
         address token = asWeth(sold);
         if (kind & LOAN != 0) {
+            // Only `unlockCallback` clears what is owed. Left behind, it would eat into the next
+            // swap of the same transaction, which can be somebody else's.
+            if (msg.sender != address(V4)) revert NotAllowed();
             store(uint160(token), load(uint160(token)) + amount);
             V4.take(token, address(this), amount);
         } else {
@@ -196,10 +207,7 @@ contract Router {
         address pool = address(bytes20(leg[1:]));
         if (kind == 0) {
             pay(sold, pool, amount);
-            (uint256 from, uint256 to,) = IV2Pair(pool).getReserves();
-            if (!forward) (from, to) = (to, from);
-            uint256 out = amount * 997 * to / (from * 1000 + amount * 997);
-            IV2Pair(pool).swap(forward ? 0 : out, forward ? out : 0, address(this), "");
+            tradeV2(forward, leg, pool, amount);
         } else if (kind == 1) {
             store(PAYEE, uint160(pool));
             IV3Pool(pool).swap(
@@ -231,9 +239,28 @@ contract Router {
             } else {
                 IVault(pool).redeem(amount, address(this), address(this));
             }
+        } else if (kind == 6) {
+            // A V2 pair of wrapped tokens, which only this step gets to see.
+            (address wrapped, address other) = (IV2Pair(pool).token0(), IV2Pair(pool).token1());
+            if (!forward) (wrapped, other) = (other, wrapped);
+            allow(sold, wrapped, amount);
+            amount = IWrapper(wrapped).wrapTo(amount, pool);
+            IWrapper(other).unwrapTo(tradeV2(forward, leg, pool, amount), address(this));
         } else {
             revert NotAllowed();
         }
+    }
+
+    /// The pair has been paid already.
+    function tradeV2(bool forward, bytes calldata leg, address pool, uint256 amount)
+        private
+        returns (uint256 out)
+    {
+        (uint256 from, uint256 to,) = IV2Pair(pool).getReserves();
+        if (!forward) (from, to) = (to, from);
+        amount *= uint24(bytes3(leg[93:]));
+        out = amount * to / (from * 10000 + amount);
+        IV2Pair(pool).swap(forward ? 0 : out, forward ? out : 0, address(this), "");
     }
 
     function tradeV4(bool forward, bytes calldata leg, address sold, uint256 amount) private {

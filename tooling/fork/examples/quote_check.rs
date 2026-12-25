@@ -222,10 +222,10 @@ fn main() {
     // Decode native pools from the same raw slots LEVM reads.
     let reserves = slot(V2_PAIR, U256::from(8));
     let mask112 = (U256::one() << 112) - 1;
-    let v2 = V2Pool {
-        reserve0: (reserves & mask112).as_u128(),
-        reserve1: ((reserves >> 112) & mask112).as_u128(),
-    };
+    let v2 = V2Pool::new(
+        (reserves & mask112).as_u128(),
+        ((reserves >> 112) & mask112).as_u128(),
+    );
     let state = |fee: u32| -> V3State {
         let p = &j["pools"][fee.to_string()];
         let addr = p["addr"].as_str().expect("addr");

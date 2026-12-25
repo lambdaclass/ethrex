@@ -965,7 +965,7 @@ mod tests {
     }
 
     fn pool(reserve0: u128, reserve1: u128) -> V2Pool {
-        V2Pool { reserve0, reserve1 }
+        V2Pool::new(reserve0, reserve1)
     }
 
     /// Pools of the same two tokens.

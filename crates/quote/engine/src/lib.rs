@@ -81,8 +81,20 @@ pub enum Exchange {
     Sushi,
     Pancake,
     Lista,
+    /// V2 whose pools hold wrapped tokens. The wrappers lend out most of what they are given.
+    Ring,
     /// V3 with fees that change every block, by the makers of Aerodrome and Velodrome.
     Slipstream,
+}
+
+impl Exchange {
+    /// Share of the input its V2 pools keep after the fee, in 1e-4.
+    fn keep(self) -> u32 {
+        match self {
+            Self::Pancake => 9_975,
+            _ => 9_970,
+        }
+    }
 }
 
 /// A contract that lists pools by their two tokens, in the mapping at `slot`.
@@ -92,7 +104,7 @@ struct Factory {
     slot: u64,
 }
 
-const V2_FACTORIES: [Factory; 2] = [
+const V2_FACTORIES: [Factory; 4] = [
     Factory {
         exchange: Exchange::Uniswap,
         address: ethrex_common::H160(hex(b"5c69bee701ef814a2b6a3edd4b1652cb9cc5aa6f")),
@@ -103,7 +115,23 @@ const V2_FACTORIES: [Factory; 2] = [
         address: ethrex_common::H160(hex(b"c0aee478e3658e2610c5f7a4a2e1777ce9e4f2ac")),
         slot: 3,
     },
+    Factory {
+        exchange: Exchange::Pancake,
+        address: ethrex_common::H160(hex(b"1097053fd2ea711dad45caccc45eff7548fcb362")),
+        slot: 2,
+    },
+    Factory {
+        exchange: Exchange::Ring,
+        address: ethrex_common::H160(hex(b"eb2a625b704d73e82946d8d026e1f588eed06416")),
+        slot: 2,
+    },
 ];
+
+/// Ring's list of wrapped tokens, by the token inside, in the mapping at `WRAPPERS_SLOT`.
+const WRAPPERS: Address = ethrex_common::H160(hex(b"7d86394139bf1122e82fdf45bb4e3b038a4464dd"));
+const WRAPPERS_SLOT: u64 = 1;
+/// Where a V2 pair keeps its first token. The second comes after it.
+const PAIR_TOKENS: u64 = 6;
 
 /// The fees each V3 exchange offers, with their tick spacing. Pools are listed by fee.
 const TIERS: [(u32, i32); 4] = [(100, 1), (500, 10), (3_000, 60), (10_000, 200)];
@@ -180,7 +208,7 @@ impl Factory {
                 .collect()
         };
         match self.exchange {
-            Exchange::Uniswap | Exchange::Sushi => by_fee(&TIERS),
+            Exchange::Uniswap | Exchange::Sushi | Exchange::Ring => by_fee(&TIERS),
             Exchange::Pancake => by_fee(&PANCAKE_TIERS),
             Exchange::Lista => by_fee(&LISTA_TIERS),
             // The fee is asked for later.
@@ -298,6 +326,9 @@ impl Pool {
             return 0;
         }
         match self.kind {
+            Kind::V2 {
+                exchange: Exchange::Ring,
+            } => 135_000,
             Kind::V2 { .. } => 60_000,
             Kind::V3 {
                 exchange: Exchange::Slipstream,
@@ -669,7 +700,10 @@ impl QuoteEngine {
                 }
                 State::V2(_) => {
                     done.moved += 1;
-                    State::V2(load::v2(view, pool.address)?)
+                    let Kind::V2 { exchange } = pool.kind else {
+                        continue;
+                    };
+                    State::V2(load::v2(view, pool.address, exchange)?)
                 }
             };
         }
@@ -693,6 +727,7 @@ impl QuoteEngine {
             }
         }
         set_fees(next, &mut pools);
+        set_limits(next, view, &mut pools)?;
         pools.retain(|pool| !matches!(pool.state, State::Fluid(_) | State::Sampled(_)));
         let same_block = blocks.iter().all(|block| block.logs.is_some());
         pools.extend(known.probed.settled(view, same_block)?);
@@ -950,6 +985,35 @@ fn set_fees(next: &mut NextBlock, pools: &mut Vec<Pool>) {
     });
 }
 
+/// Ring's wrapped form of a token, or zero.
+fn wrapper(view: &View, token: Address) -> Result<Address, QuoteError> {
+    let slot = load::mapping(token.into(), load::index(WRAPPERS_SLOT));
+    let word = load::read(view, WRAPPERS, slot)?;
+    Ok(H256(word.to_big_endian()).into())
+}
+
+/// Ring's pools count wrapped tokens, but pay with what the wrappers have at hand. Two pools can
+/// share a wrapper: a route through both can ask for more than there is, and fails its test run.
+fn set_limits(next: &mut NextBlock, view: &View, pools: &mut [Pool]) -> Result<(), QuoteError> {
+    for pool in pools {
+        let (
+            Kind::V2 {
+                exchange: Exchange::Ring,
+            },
+            State::V2(v2),
+        ) = (pool.kind, &mut pool.state)
+        else {
+            continue;
+        };
+        for (i, token) in [pool.token0, pool.token1].into_iter().enumerate() {
+            let slot = load::index(PAIR_TOKENS + i as u64);
+            let holder = Address::from(H256(load::read(view, pool.address, slot)?.to_big_endian()));
+            v2.most[i] = next.balance(token, holder).unwrap_or(0);
+        }
+    }
+    Ok(())
+}
+
 fn load_all(
     store: &Store,
     pairs: &[(Address, Address)],
@@ -959,6 +1023,27 @@ fn load_all(
     let view = view_at(store, head)?;
     let mut pools = Vec::new();
     for (token0, token1) in pairs.iter().copied() {
+        for factory in &V2_FACTORIES {
+            let exchange = factory.exchange;
+            // The token inside, and the one the pool holds.
+            let mut tokens = [(token0, token0), (token1, token1)];
+            if exchange == Exchange::Ring {
+                for (token, held) in &mut tokens {
+                    *held = wrapper(&view, *token)?;
+                }
+                tokens.sort_by_key(|(_, held)| *held);
+            }
+            let [(token0, held0), (token1, held1)] = tokens;
+            if let Some(address) = factory.pool(&view, [held0, held1], None)? {
+                pools.push(Pool {
+                    address,
+                    token0,
+                    token1,
+                    kind: Kind::V2 { exchange },
+                    state: State::V2(load::v2(&view, address, exchange)?),
+                });
+            }
+        }
         let mut add = |address, kind, state| {
             pools.push(Pool {
                 address,
@@ -968,13 +1053,6 @@ fn load_all(
                 state,
             });
         };
-        for factory in &V2_FACTORIES {
-            if let Some(address) = factory.pool(&view, [token0, token1], None)? {
-                let exchange = factory.exchange;
-                let state = State::V2(load::v2(&view, address)?);
-                add(address, Kind::V2 { exchange }, state);
-            }
-        }
         for factory in &V3_FACTORIES {
             for (tier, kind) in factory.tiers() {
                 let Some(address) = factory.pool(&view, [token0, token1], Some(tier))? else {
@@ -990,6 +1068,7 @@ fn load_all(
     }
     let mut next = NextBlock::after(store, head)?;
     set_fees(&mut next, &mut pools);
+    set_limits(&mut next, &view, &mut pools)?;
     let usual = pairs.iter().flat_map(v4::Key::usual);
     let mut keys: BTreeMap<H256, v4::Key> = usual.map(|key| (key.id(), key)).collect();
     keys.extend(known.v4.pools.iter().map(|(id, key)| (*id, *key)));

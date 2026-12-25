@@ -163,10 +163,7 @@ mod tests {
 
     #[test]
     fn quotes_a_little_under_the_pool() {
-        let pool = V2Pool {
-            reserve0: 10u128.pow(14),
-            reserve1: 3 * 10u128.pow(14),
-        };
+        let pool = V2Pool::new(10u128.pow(14), 3 * 10u128.pow(14));
         let guess = sampled(&pool);
         assert_eq!(guess.quote(64_000_000, true), pool.quote(64_000_000, true));
         for zero_for_one in [true, false] {
@@ -184,7 +181,7 @@ mod tests {
 
     #[test]
     fn shares_a_trade_with_exact_pools() {
-        let pool = |reserve0: u128, reserve1: u128| V2Pool { reserve0, reserve1 };
+        let pool = |reserve0: u128, reserve1: u128| V2Pool::new(reserve0, reserve1);
         let (a, b) = (
             pool(10u128.pow(14), 2 * 10u128.pow(14)),
             pool(3 * 10u128.pow(14), 6 * 10u128.pow(14)),
