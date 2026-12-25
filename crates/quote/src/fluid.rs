@@ -7,7 +7,7 @@
 //!
 //! The contract counts in units of 1e-12 of a token, whatever the token's decimals.
 
-use crate::route::Trade;
+use crate::{math::float_below, route::Trade};
 use ruint::aliases::U256;
 
 const FEE_UNIT: u32 = 1_000_000;
@@ -344,7 +344,7 @@ impl FluidPool {
         if rate < reach.rate {
             trade.slope = 0.0;
         }
-        trade.input = trade.input.min(reach.max_in as f64);
+        trade.input = trade.input.min(float_below(reach.max_in));
         trade
     }
 }

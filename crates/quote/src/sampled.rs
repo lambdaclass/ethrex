@@ -5,7 +5,7 @@
 //! under what it really gives. The search needs a marginal rate that falls smoothly, so there
 //! each stretch bends slightly.
 
-use crate::route::Trade;
+use crate::{math::float_below, route::Trade};
 use ruint::aliases::U256;
 
 /// How much the rate falls over a stretch at least, so that a constant price has a direction.
@@ -70,7 +70,7 @@ impl SampledPool {
         let Some(end) = rates.get(i) else {
             let last = point(points.len());
             return Trade {
-                input: last.0 as f64,
+                input: float_below(last.0),
                 output: last.1 as f64,
                 slope: 0.0,
             };

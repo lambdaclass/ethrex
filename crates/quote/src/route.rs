@@ -856,6 +856,8 @@ thread_local!(static ROUNDS: std::cell::Cell<usize> = const { std::cell::Cell::n
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::v3::V3State;
+    use ruint::aliases::U256;
 
     /// Most output token any route could pay, going by the prices a search ended with.
     fn best_possible(search: &Search) -> f64 {
@@ -1159,6 +1161,51 @@ mod tests {
 
     /// Nearly empty pools with absurd prices, in a loop. Prices that follow the best rate
     /// around it grow without end.
+    /// Selling more than the pools can take empties them all, and the rest goes to one that
+    /// takes any amount for next to nothing.
+    #[test]
+    fn empties_pools_that_run_out() {
+        let mut rng = Rng(5);
+        for _ in 0..200 {
+            let pools: Vec<V3Pool> = (0..6)
+                .map(|_| {
+                    let liquidity = 1000 * E18 + u128::from(rng.next()) * 100;
+                    let state = V3State {
+                        sqrt_price: U256::ONE << 96usize,
+                        tick: 0,
+                        liquidity,
+                        fees: [500; 2],
+                        spacing: 10,
+                        tick_lo: -1000,
+                        tick_hi: 1000,
+                        ticks: vec![(-100, liquidity as i128), (100, -(liquidity as i128))],
+                    };
+                    V3Pool::new(&state).unwrap()
+                })
+                .collect();
+            let deep = pool(E18, E18);
+            let v3 = pools.iter().map(AnyPool::V3);
+            let edges: Vec<Edge> = v3
+                .chain([AnyPool::V2(&deep)])
+                .map(|pool| Edge {
+                    pool,
+                    token0: 0,
+                    token1: 1,
+                })
+                .collect();
+            let room: u128 = pools.iter().map(|p| p.max_in(true)).sum();
+            let all: u128 = pools
+                .iter()
+                .map(|p| p.quote(p.max_in(true), true).unwrap())
+                .sum();
+            for times in [2, 5, 50] {
+                let r = route(&edges, 0, 1, room * times, 0, &[]).unwrap();
+                check(&edges, &r, 0, 1, room * times);
+                assert!(r.amount_out > all, "{} of {all}", r.amount_out);
+            }
+        }
+    }
+
     #[test]
     fn starts_from_deep_pools_not_from_absurd_ones() {
         let deep = 1_000_000 * E18;

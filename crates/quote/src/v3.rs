@@ -15,7 +15,7 @@
 //! V4 without hooks swaps the same way. Only the fee differs, see [`v4_fees`].
 
 use crate::{
-    math::{div_up, mul_div, mul_div_up, sqrt_price_at_tick},
+    math::{div_up, float_below, mul_div, mul_div_up, sqrt_price_at_tick},
     route::Trade,
 };
 use ruint::aliases::U256;
@@ -415,7 +415,7 @@ impl V3Pool {
             input,
             output,
             liquidity: t.liquidity.get(passed).map_or(0.0, |l| *l as f64),
-            most: self.max_in(zero_for_one) as f64,
+            most: float_below(self.max_in(zero_for_one)),
         }
     }
 

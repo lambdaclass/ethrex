@@ -59,6 +59,16 @@ const INV_SQRT_POWERS: [u128; 20] = [
     0x48a170391f7dc42444e8fa2,
 ];
 
+/// The largest float at or below `n`. A cast can round up, past what a pool takes.
+pub(crate) fn float_below(n: u128) -> f64 {
+    let near = n as f64;
+    if near as u128 > n {
+        near.next_down()
+    } else {
+        near
+    }
+}
+
 pub const MAX_TICK: i32 = 887_272;
 
 /// `sqrt(1.0001^tick)` as Q64.96, rounded the way Uniswap V3 pools round it.
