@@ -28,7 +28,7 @@ use ethrex_vm::{Evm, ExecutionResult, backends::ExecutionGasCap};
 use secp256k1::{Message, PublicKey, SECP256K1, SecretKey};
 use serde_json::Value;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::Path,
     str::FromStr,
     sync::Arc,
@@ -405,6 +405,9 @@ impl Chain {
             Kind::Curve { .. }
             | Kind::Fluid { .. }
             | Kind::Vault
+            | Kind::CurveTried { .. }
+            | Kind::Balancer
+            | Kind::Maverick
             | Kind::Converter(_)
             | Kind::Maker => {
                 unreachable!("not in this test")
@@ -1688,6 +1691,153 @@ async fn makers_give_what_mainnet_says() {
         // Without the prices nobody fills it.
         assert!(engine.swap(&order).is_err());
     }
+}
+
+/// Curve's pools for unequal tokens, Balancer's and Maverick's: found through the registries that
+/// mainnet has, and compared with what mainnet answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn registries_lead_to_pools_that_give_what_mainnet_says() {
+    const DAI: &str = "6b175474e89094c44da98b954eedeac495271d0f";
+    const USDS: &str = "dc035d45d973e3ec169d2276ddab16f1e407384f";
+    const USDT: &str = "dac17f958d2ee523a2206206994597c13d831ec7";
+    const WBTC: &str = "2260fac5e5542a773aa44fbcfedf7c193bc2c599";
+    let file: Value =
+        serde_json::from_slice(&std::fs::read(format!("{DATA}registries.json")).unwrap()).unwrap();
+    let mut genesis = genesis();
+    genesis.timestamp = file["timestamp"].as_u64().unwrap();
+    let word = |s: &str| U256::from_str_radix(s.trim_start_matches("0x"), 16).unwrap();
+    for a in file["accounts"].as_array().unwrap() {
+        let storage = a["storage"].as_object().unwrap().iter();
+        let storage = storage.map(|(slot, value)| (word(slot), number(value)));
+        let place = address(unhex(&a["address"]));
+        let account = genesis
+            .alloc
+            .entry(place)
+            .or_insert_with(|| GenesisAccount {
+                code: hex::decode(unhex(&a["code"])).unwrap().into(),
+                storage: BTreeMap::new(),
+                balance: number(&a["balance"]),
+                nonce: 1,
+            });
+        account.storage.extend(storage);
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let chain = Chain::new(dir.path(), genesis).await;
+    let pairs = [
+        (WETH, USDC),
+        (WETH, USDT),
+        (WETH, WBTC),
+        (WBTC, USDT),
+        (WBTC, USDC),
+        (USDC, USDT),
+        (USDC, USDS),
+        (DAI, USDS),
+        (DAI, USDC),
+        (DAI, USDT),
+    ]
+    .map(|(a, b)| (address(a), address(b)));
+    let engine = QuoteEngine::new(chain.store.clone(), &pairs);
+    let t = Instant::now();
+    engine.update().unwrap();
+    println!("found and tried in {:?}", t.elapsed());
+    let snapshot = engine.snapshot().unwrap();
+    let (mut close, mut refused, mut worst) = (BTreeMap::new(), 0, 0.0f64);
+    for answer in file["answers"].as_array().unwrap() {
+        let at = |name: &str| address(unhex(&answer[name]));
+        let count = |name: &str| answer[name].as_str().unwrap().parse::<u128>().unwrap();
+        let (token_in, token_out) = (at("tokenIn"), at("tokenOut"));
+        let (amount, theirs) = (count("amount"), count("out"));
+        let pool = snapshot.pools.iter().find(|pool| {
+            let tokens = [pool.token0, pool.token1];
+            pool.address == at("pool") && tokens.contains(&token_in) && tokens.contains(&token_out)
+        });
+        let pool = pool.unwrap_or_else(|| panic!("not found: {answer}"));
+        let ours = pool.quote(amount, pool.token0 == token_in);
+        let name = match pool.kind {
+            Kind::CurveTried { unequal: true, .. } => "curve",
+            Kind::Balancer => "balancer",
+            Kind::Maverick => "maverick",
+            kind => panic!("{kind:?}"),
+        };
+        let Some(ours) = ours else {
+            // Either mainnet refuses as well, or the pool pays less than half its first price.
+            refused += 1;
+            continue;
+        };
+        // Between two trials the engine counts on a little less than the pool pays.
+        let off = 1.0 - ours as f64 / theirs as f64;
+        assert!((-1e-6..3e-4).contains(&off), "{answer}: {ours}");
+        worst = worst.max(off);
+        *close.entry(name).or_insert(0) += 1;
+    }
+    println!("{close:?} quotes at most {worst:.1e} under, {refused} refused");
+    let expected = [("balancer", 24), ("curve", 68), ("maverick", 17)];
+    assert_eq!((close, refused), (BTreeMap::from(expected), 17));
+
+    // Whole swaps, small and large.
+    let mut used = BTreeMap::new();
+    for (token_in, token_out, one) in [
+        (USDT, WBTC, 1e6),
+        (WBTC, USDT, 2e3),
+        (USDC, WBTC, 1e6),
+        (WETH, WBTC, 6e14),
+        (WBTC, WETH, 2e3),
+        (WETH, USDT, 6e14),
+        (USDT, DAI, 1e6),
+        (DAI, USDC, 1e18),
+        (USDS, DAI, 1e18),
+        (USDC, USDS, 1e6),
+        (USDC, USDT, 1e6),
+    ] {
+        for dollars in [20.0, 900.0, 5_000.0, 200_000.0] {
+            let order = Order {
+                token_in: address(token_in),
+                token_out: address(token_out),
+                amount_in: (one * dollars) as u128,
+                gas_price: 0.0,
+                sender: None,
+                recipient: None,
+                slippage: 10,
+                deadline: None,
+            };
+            // The small pools here cannot take the large trades.
+            let Ok(swap) = engine.swap(&order) else {
+                assert!(dollars > 900.0, "{token_in} {token_out} {dollars}");
+                continue;
+            };
+            let more = swap.amount_out as f64 / swap.route.amount_out as f64 - 1.0;
+            assert!((-1e-5..1e-3).contains(&more), "{more}");
+            for leg in &swap.route.legs {
+                let pool = &swap.snapshot.pools[leg.pool];
+                *used.entry(pool.address).or_insert(0) += 1;
+            }
+            println!(
+                "{dollars}: {} legs, {:.2} bps more than planned, {} gas, {} expected",
+                swap.route.legs.len(),
+                more * 1e4,
+                swap.gas,
+                swap.route.gas + SWAP_GAS
+            );
+        }
+    }
+    println!("used {used:?}");
+    let tried = |pool: &&Pool| {
+        matches!(
+            pool.kind,
+            Kind::CurveTried { .. } | Kind::Balancer | Kind::Maverick
+        )
+    };
+    let tried: BTreeSet<_> = snapshot
+        .pools
+        .iter()
+        .filter(tried)
+        .map(|p| p.address)
+        .collect();
+    let unused: Vec<_> = tried
+        .iter()
+        .filter(|pool| !used.contains_key(*pool))
+        .collect();
+    assert!(unused.is_empty(), "{unused:?}");
 }
 
 /// Staking and Sky's contracts, at the rates mainnet's own contracts told.

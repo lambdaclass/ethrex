@@ -813,7 +813,7 @@ pub struct Options {
         value_delimiter = ',',
         value_parser = utils::parse_token_pair,
         help = "Token pairs to quote swaps for, as TOKEN/TOKEN addresses separated by commas. Off unless set.",
-        long_help = "Token pairs to keep exact swap quotes for, as TOKEN/TOKEN addresses separated by commas. The node follows the mainnet pools of each pair on Uniswap V2, V3 and V4 (without swap hooks), SushiSwap V2 and V3, PancakeSwap V2 and V3, Lista, Ring Swap, Slipstream (Aerodrome's design), Fluid, and Curve for tokens of equal value, and answers `quote_exactInput`, `quote_route`, `quote_swap` and `quote_pools`; routes go through every token of the pairs; add `quote` to `--http.api` to serve them. Off unless set.",
+        long_help = "Token pairs to keep exact swap quotes for, as TOKEN/TOKEN addresses separated by commas. The node follows the mainnet pools of each pair on Uniswap V2, V3 and V4 (without swap hooks), SushiSwap V2 and V3, PancakeSwap V2 and V3, Lista, Ring Swap, Slipstream (Aerodrome's design), Fluid, Curve, Balancer V2, Maverick V2, staking (Lido, ether.fi, Rocket Pool), and Sky, and answers `quote_exactInput`, `quote_route`, `quote_swap` and `quote_pools`; routes go through every token of the pairs; add `quote` to `--http.api` to serve them. Off unless set.",
         help_heading = "RPC options",
         env = "ETHREX_QUOTE_PAIRS"
     )]

@@ -56,6 +56,10 @@ fn describe(pool: &Pool) -> Value {
         Kind::Fluid { fee } => ("fluid_dex", fee),
         Kind::Vault => ("erc4626", 0),
         Kind::Maker => ("market_maker", 0),
+        Kind::CurveTried { unequal: true, .. } => ("curve_unequal", 0),
+        Kind::CurveTried { .. } => ("curve", 0),
+        Kind::Balancer => ("balancer_v2", 0),
+        Kind::Maverick => ("maverick_v2", 0),
         Kind::Converter(how) => (how.name(), 0),
     };
     let mut described = json!({

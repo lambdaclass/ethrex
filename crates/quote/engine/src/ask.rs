@@ -88,6 +88,12 @@ impl NextBlock {
             .flatten()
     }
 
+    /// The ETH someone has.
+    pub fn ether(&mut self, owner: Address) -> Option<u128> {
+        let account = self.vm.db.get_account(owner).ok()?;
+        u128::try_from(account.info.balance).ok()
+    }
+
     /// The fee a pool will charge. `None` if it does not say.
     pub fn fee(&mut self, pool: Address) -> Option<u32> {
         let answer = self.call(pool, FEE.to_vec())?.ok()?;

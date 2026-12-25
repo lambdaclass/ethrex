@@ -68,6 +68,47 @@ interface IV3Pool {
         returns (int256, int256);
 }
 
+/// Curve pools for tokens of unequal value count tokens in another type.
+interface ICurveUnequal {
+    function exchange(uint256 i, uint256 j, uint256 amount, uint256 minOut) external;
+}
+
+struct SingleSwap {
+    bytes32 poolId;
+    uint8 kind;
+    address assetIn;
+    address assetOut;
+    uint256 amount;
+    bytes userData;
+}
+
+struct Funds {
+    address sender;
+    bool fromInternalBalance;
+    address recipient;
+    bool toInternalBalance;
+}
+
+interface IBalancerVault {
+    function swap(SingleSwap calldata swap, Funds calldata funds, uint256 limit, uint256 deadline)
+        external;
+}
+
+interface IBalancerPool {
+    function getPoolId() external view returns (bytes32);
+}
+
+struct MaverickSwap {
+    uint256 amount;
+    bool tokenAIn;
+    bool exactOutput;
+    int32 tickLimit;
+}
+
+interface IMaverickPool {
+    function swap(address to, MaverickSwap calldata params, bytes calldata data) external;
+}
+
 interface ICurvePool {
     function exchange(int128 i, int128 j, uint256 amount, uint256 minOut) external;
 }
@@ -131,6 +172,7 @@ interface IV4Manager {
 /// what is in hand, which is the planned amount if all went as planned. ETH waits as WETH.
 contract Router {
     address constant WETH = 0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2;
+    address constant BALANCER = 0xBA12222222228d8Ba445958a75a0704d566BF2C8;
     IV4Manager constant V4 = IV4Manager(0x000000000004444c5dc75cB358380D2e3dE08A90);
 
     uint256 constant LEG = 119;
@@ -290,6 +332,24 @@ contract Router {
             IMaker(pool).swap(sold, bought, amount, 0, address(this), block.timestamp);
         } else if (kind == 8) {
             convert(uint24(bytes3(leg[93:])), forward, leg, sold, pool, amount);
+        } else if (kind == 9) {
+            allow(sold, BALANCER, amount);
+            IBalancerVault(BALANCER).swap(
+                SingleSwap(IBalancerPool(pool).getPoolId(), 0, sold, address(bytes20(leg[41:])), amount, ""),
+                Funds(address(this), false, address(this), false),
+                0,
+                block.timestamp
+            );
+        } else if (kind == 10) {
+            // Without data, the pool counts what it has been paid already.
+            pay(sold, pool, amount);
+            int32 limit = forward ? type(int32).max : type(int32).min;
+            IMaverickPool(pool).swap(address(this), MaverickSwap(amount, forward, false, limit), "");
+        } else if (kind == 11) {
+            allow(sold, pool, amount);
+            uint256 i = uint24(bytes3(leg[93:]));
+            uint256 j = uint24(bytes3(leg[96:]));
+            ICurveUnequal(pool).exchange(i, j, amount, 0);
         } else {
             revert NotAllowed();
         }

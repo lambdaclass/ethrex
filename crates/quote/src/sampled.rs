@@ -25,6 +25,8 @@ struct Curve {
 pub struct SampledPool {
     /// Selling token0, then token1.
     curves: [Curve; 2],
+    /// The contract, if others that trade in it under other tokens are the same pool.
+    owner: Option<[u8; 20]>,
 }
 
 impl SampledPool {
@@ -33,7 +35,21 @@ impl SampledPool {
     pub fn new(samples: [Vec<(u128, u128)>; 2]) -> Option<Self> {
         let curves = samples.map(Curve::new);
         let some = curves.iter().any(|curve| !curve.points.is_empty());
-        some.then_some(Self { curves })
+        some.then_some(Self {
+            curves,
+            owner: None,
+        })
+    }
+
+    /// Names the contract behind the curve. A swap in one of its curves moves the others.
+    pub fn owned_by(mut self, owner: [u8; 20]) -> Self {
+        self.owner = Some(owner);
+        self
+    }
+
+    /// Whether this is the same pool, seen through other tokens.
+    pub(crate) fn shares(&self, other: &Self) -> bool {
+        self.owner.is_some() && self.owner == other.owner
     }
 
     /// Adds the gas that some inputs took, selling token0 and then token1.

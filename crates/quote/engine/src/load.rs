@@ -114,6 +114,9 @@ impl Place {
             | Kind::Curve { .. }
             | Kind::Fluid { .. }
             | Kind::Vault
+            | Kind::CurveTried { .. }
+            | Kind::Balancer
+            | Kind::Maverick
             | Kind::Converter(_)
             | Kind::Maker => (index(0), [index(0); 3]),
         };
@@ -151,6 +154,9 @@ pub(crate) fn price(view: &View, at: &Place) -> Result<Price, QuoteError> {
         | Kind::Curve { .. }
         | Kind::Fluid { .. }
         | Kind::Vault
+        | Kind::CurveTried { .. }
+        | Kind::Balancer
+        | Kind::Maverick
         | Kind::Converter(_)
         | Kind::Maker => [3_000; 2],
         Kind::V3 { fee, .. } => [fee; 2],

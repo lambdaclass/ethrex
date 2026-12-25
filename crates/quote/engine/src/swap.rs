@@ -6,7 +6,8 @@
 //! next block and the sender holds and has approved the tokens.
 
 use crate::{
-    Ahead, Exchange, Kind, Pool, QuoteEngine, QuoteError, Snapshot, as_erc20, ask::next_header, hex,
+    Ahead, Exchange, Kind, Pool, QuoteEngine, QuoteError, Snapshot, V4_MANAGER, as_erc20,
+    ask::next_header, hex,
 };
 use bytes::Bytes;
 use ethrex_blockchain::vm::{
@@ -44,6 +45,9 @@ const VAULT: u8 = 5;
 const RING: u8 = 6;
 const MAKER: u8 = 7;
 const CONVERTER: u8 = 8;
+const BALANCER: u8 = 9;
+const MAVERICK: u8 = 10;
+const CURVE_UNEQUAL: u8 = 11;
 const FORWARD: u8 = 0x80;
 const LOAN: u8 = 0x40;
 
@@ -159,7 +163,8 @@ impl QuoteEngine {
         let deadline = order.deadline.unwrap_or(header.timestamp + PATIENCE);
         let mut left_out = Vec::new();
         let mut reason = String::new();
-        for _ in 0..TRIES {
+        let mut tries = 0;
+        while tries < TRIES {
             let route = snapshot
                 .route_without(
                     order.token_in,
@@ -175,6 +180,14 @@ impl QuoteEngine {
                 } else {
                     SwapError::Failed(reason.clone())
                 })?;
+            // Each time around leaves out another pool, so this ends.
+            let unfunded = bench.unfunded(&snapshot.pools, &route);
+            if !unfunded.is_empty() {
+                left_out.extend(unfunded);
+                reason = "nobody lends enough for the route".to_owned();
+                continue;
+            }
+            tries += 1;
             let min_out = keep(route.amount_out, order.slippage);
             let legs = encode(&snapshot.pools, &route, order.token_in, order.amount_in)
                 .ok_or(SwapError::NoRoute)?;
@@ -296,6 +309,13 @@ fn encode(pools: &[Pool], route: &Route, token_in: Address, amount_in: u128) -> 
                 let (from, to) = pool.turned(leg.zero_for_one)?;
                 (CURVE, from as u32, to as u32, Address::zero())
             }
+            Kind::CurveTried { unequal, .. } => {
+                let (from, to) = pool.turned(leg.zero_for_one)?;
+                let kind = if unequal { CURVE_UNEQUAL } else { CURVE };
+                (kind, from as u32, to as u32, Address::zero())
+            }
+            Kind::Balancer => (BALANCER, 0, 0, Address::zero()),
+            Kind::Maverick => (MAVERICK, 0, 0, Address::zero()),
             Kind::Fluid { .. } => (FLUID, 0, 0, Address::zero()),
             Kind::Vault => (VAULT, 0, 0, Address::zero()),
             Kind::Maker => (MAKER, 0, 0, Address::zero()),
@@ -541,6 +561,44 @@ impl<'a> Bench<'a> {
     }
 
     /// What `sender` really has.
+    /// What a token answers to a question about a number.
+    fn ask(&self, vm: &mut Evm, token: Address, input: Bytes) -> Option<U256> {
+        let tx = GenericTransaction {
+            to: TxKind::Call(token),
+            input,
+            gas: Some(GAS),
+            ..Default::default()
+        };
+        match vm.simulate_tx_from_generic(&tx, &self.next, ExecutionGasCap::Lifted) {
+            Ok(ExecutionResult::Success { output, .. }) if output.len() == 32 => {
+                Some(U256::from_big_endian(&output))
+            }
+            _ => None,
+        }
+    }
+
+    /// The pools of legs that need a loan of a token that the lender, the V4 manager, does not
+    /// have that much of.
+    fn unfunded(&self, pools: &[Pool], route: &Route) -> Vec<usize> {
+        let mut loans: BTreeMap<Address, (U256, Vec<usize>)> = BTreeMap::new();
+        for leg in route.legs.iter().filter(|leg| leg.borrowed) {
+            let (sold, _) = sides(&pools[leg.pool], leg.zero_for_one);
+            let (total, legs) = loans.entry(as_erc20(sold)).or_default();
+            *total += leg.amount_in.into();
+            legs.push(leg.pool);
+        }
+        if loans.is_empty() {
+            return Vec::new();
+        }
+        let mut vm = self.vm(Overrides::new());
+        loans.retain(|token, (total, _)| {
+            let question = question("balanceOf(address)", &[V4_MANAGER]);
+            self.ask(&mut vm, *token, question)
+                .is_none_or(|has| has < *total)
+        });
+        loans.into_values().flat_map(|(_, legs)| legs).collect()
+    }
+
     fn lacks(&self, token: Address, amount: u128, sender: Address) -> Result<Lacks, SwapError> {
         if token.is_zero() {
             let state = self.state.get_account_state(sender);
@@ -552,18 +610,9 @@ impl<'a> Bench<'a> {
         }
         let mut vm = self.vm(Overrides::new());
         let mut enough = |input| {
-            let tx = GenericTransaction {
-                to: TxKind::Call(token),
-                input,
-                gas: Some(GAS),
-                ..Default::default()
-            };
-            match vm.simulate_tx_from_generic(&tx, &self.next, ExecutionGasCap::Lifted) {
-                Ok(ExecutionResult::Success { output, .. }) if output.len() == 32 => {
-                    Ok(U256::from_big_endian(&output) >= amount.into())
-                }
-                _ => Err(SwapError::OddToken(token)),
-            }
+            let has = self.ask(&mut vm, token, input);
+            has.map(|has| has >= amount.into())
+                .ok_or(SwapError::OddToken(token))
         };
         Ok(Lacks {
             balance: !enough(question("balanceOf(address)", &[sender]))?,

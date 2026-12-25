@@ -21,6 +21,7 @@
 mod ask;
 mod convert;
 mod curve;
+mod find;
 mod fluid;
 mod load;
 mod makers;
@@ -279,6 +280,16 @@ pub enum Kind {
     },
     /// A contract that turns token0 into its own shares, token1, and back (ERC-4626).
     Vault,
+    /// A Curve pool followed by trying swaps: of tokens of unequal value, or with rates that
+    /// other contracts set. `tokens` as in [`Kind::Curve`].
+    CurveTried {
+        tokens: [usize; 2],
+        unequal: bool,
+    },
+    /// A Balancer V2 pool. Its vault does the swaps.
+    Balancer,
+    /// A Maverick V2 pool.
+    Maverick,
     /// Turns one token into another at a rate of its own: staking, or Sky's stablecoins.
     Converter(Converter),
     /// Trades its owner's tokens at prices for one block: one of [`MAKERS`].
@@ -344,7 +355,13 @@ impl Pool {
             } => 220_000,
             Kind::V3 { .. } => 75_000,
             Kind::V4 { .. } => 85_000,
-            Kind::Curve { .. } | Kind::Vault | Kind::Converter(_) | Kind::Maker => 120_000,
+            Kind::Curve { .. }
+            | Kind::Vault
+            | Kind::CurveTried { .. }
+            | Kind::Balancer
+            | Kind::Maverick
+            | Kind::Converter(_)
+            | Kind::Maker => 120_000,
             Kind::Fluid { .. } => 190_000,
         }
     }
@@ -367,7 +384,9 @@ impl Pool {
     /// Which tokens of a Curve pool a swap sells and buys.
     fn turned(&self, zero_for_one: bool) -> Option<(usize, usize)> {
         match self.kind {
-            Kind::Curve { tokens: [a, b] } => Some(if zero_for_one { (a, b) } else { (b, a) }),
+            Kind::Curve { tokens: [a, b] } | Kind::CurveTried { tokens: [a, b], .. } => {
+                Some(if zero_for_one { (a, b) } else { (b, a) })
+            }
             _ => None,
         }
     }
@@ -840,6 +859,8 @@ impl QuoteEngine {
             found.extend(known.fluid.search(&mut next, view, &self.pairs)?);
             known.probed.find_vaults(&mut next, &self.pairs);
             known.probed.find_converters(&self.pairs);
+            let followed = |pool| known.curve.sources.iter().any(|s| s.address == pool);
+            known.probed.find_pools(&mut next, &self.pairs, followed);
             known.searched = Some(snapshot.number);
         }
         for block in blocks {

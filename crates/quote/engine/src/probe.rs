@@ -7,7 +7,7 @@
 use crate::{
     Kind, Pool, QuoteError, State,
     ask::NextBlock,
-    convert,
+    convert, find,
     load::{View, read},
     swap::Bench,
 };
@@ -23,7 +23,7 @@ const ASSET: [u8; 4] = [0x38, 0xd5, 0x2e, 0x0f];
 const DECIMALS: [u8; 4] = [0x31, 0x3c, 0xe5, 0x67];
 
 /// Pools followed at most: each can take milliseconds.
-const MAX_POOLS: usize = 64;
+const MAX_POOLS: usize = 128;
 /// Pools sampled at once.
 const THREADS: usize = 8;
 /// The first sample is this part of a token, and the next ones each this many times the last.
@@ -60,7 +60,11 @@ pub(crate) struct Known {
 impl Known {
     /// Adds a pool to follow. It has no curve until [`Self::refresh`].
     pub fn add(&mut self, address: Address, [token0, token1]: [Address; 2], kind: Kind) {
-        let known = |s: &Source| (s.pool.address, s.pool.kind) == (address, kind);
+        // One pool of many tokens counts once for each pair of them.
+        let known = |s: &Source| {
+            let pool = &s.pool;
+            (pool.address, pool.kind, pool.token0, pool.token1) == (address, kind, token0, token1)
+        };
         if self.sources.len() == MAX_POOLS || self.sources.iter().any(known) {
             return;
         }
@@ -100,6 +104,21 @@ impl Known {
     pub fn find_converters(&mut self, pairs: &[(Address, Address)]) {
         for (a, b) in pairs {
             for (address, tokens, kind) in convert::between(*a, *b) {
+                self.add(address, tokens, kind);
+            }
+        }
+    }
+
+    /// Adds the pools that registries on chain know for the pairs. `followed` tells the Curve
+    /// pools that need no trying.
+    pub fn find_pools(
+        &mut self,
+        next: &mut NextBlock,
+        pairs: &[(Address, Address)],
+        followed: impl Fn(Address) -> bool,
+    ) {
+        for pair in pairs {
+            for (address, tokens, kind) in find::pools(next, *pair, &followed) {
                 self.add(address, tokens, kind);
             }
         }
@@ -189,10 +208,11 @@ impl Source {
                 reads.extend(bench.reads(&self.pool, side == 0, amount));
             }
         }
-        // The V4 manager's balances change with every other pool. They do not set prices.
+        // The balances of the V4 manager and Balancer's vault change with every other pool. They
+        // do not set prices.
         let tokens = [self.pool.token0, self.pool.token1];
         let aside = |address: &Address| {
-            matches!(self.pool.kind, Kind::V4 { .. }) && tokens.contains(address)
+            matches!(self.pool.kind, Kind::V4 { .. } | Kind::Balancer) && tokens.contains(address)
         };
         self.watched.clear();
         for (address, slot) in reads.into_iter().filter(|(address, _)| !aside(address)) {
@@ -227,7 +247,14 @@ pub(crate) fn trace(bench: &Bench, pool: &Pool, decimals: [u32; 2]) -> (State, [
         samples
     });
     let traced = SampledPool::new(samples.clone()).map(|pool| pool.with_gas(gas));
-    let state = traced.map_or(State::Unknown, |pool| State::Sampled(Arc::new(pool)));
+    let state = traced.map_or(State::Unknown, |traced| {
+        // V4 pools all live in the manager, but do not move each other.
+        let traced = match pool.kind {
+            Kind::V4 { .. } => traced,
+            _ => traced.owned_by(pool.address.0),
+        };
+        State::Sampled(Arc::new(traced))
+    });
     (state, samples, restless)
 }
 

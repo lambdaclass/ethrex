@@ -170,6 +170,7 @@ fn turned<T>(a: T, b: T, zero_for_one: bool) -> (T, T) {
 fn shared(a: &AnyPool, b: &AnyPool) -> bool {
     match (a, b) {
         (AnyPool::Stable { pool: a, .. }, AnyPool::Stable { pool: b, .. }) => std::ptr::eq(*a, *b),
+        (AnyPool::Sampled(a), AnyPool::Sampled(b)) => a.shares(b),
         _ => false,
     }
 }
@@ -966,6 +967,40 @@ mod tests {
 
     fn pool(reserve0: u128, reserve1: u128) -> V2Pool {
         V2Pool::new(reserve0, reserve1)
+    }
+
+    /// One contract sampled under three pairs of tokens. A swap in it changes what it gives in the
+    /// others, so a route has to pick one.
+    #[test]
+    fn a_sampled_pool_is_used_once_per_route() {
+        use crate::SampledPool;
+        let sampled = |rate: f64| {
+            let side = |rate: f64| {
+                let give = |n: u32| {
+                    let x = E18 << n;
+                    (x, (x as f64 * rate) as u128)
+                };
+                (0..12).map(give).collect()
+            };
+            SampledPool::new([side(rate), side(0.99 / rate)]).unwrap()
+        };
+        let free = [sampled(1.02), sampled(1.02), sampled(0.99)];
+        let owned = free.clone().map(|pool| pool.owned_by([7; 20]));
+        let ends = [(0, 1), (1, 2), (0, 2)];
+        let swaps = |pools: &[SampledPool; 3]| {
+            let edge = |(pool, (token0, token1))| Edge {
+                pool: AnyPool::Sampled(pool),
+                token0,
+                token1,
+                gas: GAS,
+            };
+            let edges: Vec<Edge> = pools.iter().zip(ends).map(edge).collect();
+            let found = route(&edges, 0, 2, 100 * E18, 0.0, &[]).unwrap();
+            check(&edges, &found, 0, 2, 100 * E18);
+            found.legs.len()
+        };
+        assert!(swaps(&free) >= 2);
+        assert_eq!(swaps(&owned), 1);
     }
 
     /// Pools of the same two tokens.
