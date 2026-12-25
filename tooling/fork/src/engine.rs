@@ -46,7 +46,11 @@ use std::net::SocketAddr;
 /// Hard resource caps protecting against CPU, lock, and memory exhaustion DoS.
 pub const MAX_MINE_BLOCKS: u64 = 100_000;
 pub const MAX_SNAPSHOTS: usize = 10_000;
-pub const MAX_BRANCHES: usize = 1_024;
+pub const MAX_BRANCHES: usize = 64;
+/// Default branch created on startup and after `anvil_reset` / `hardhat_reset`.
+pub const DEFAULT_BRANCH_NAME: &str = "main";
+/// Maximum allowed length (in ASCII bytes) of a named fork branch.
+pub const MAX_BRANCH_NAME_LEN: usize = 64;
 pub const MAX_FILTERS: usize = 1_024;
 pub const MAX_PENDING_TXS: usize = 10_000;
 pub const MAX_IMPERSONATED_ACCOUNTS: usize = 10_000;
@@ -233,12 +237,167 @@ pub struct BranchSimulationResult {
     pub wall_time_us: u64,
 }
 
+#[derive(Clone)]
+struct BranchEntry {
+    world: ForkWorldState,
+    parent_branch: Option<String>,
+    pending_txs: Vec<PendingTx>,
+}
+
+#[derive(Clone)]
+struct SnapshotEntry {
+    branch: String,
+    world: ForkWorldState,
+}
+
+/// Lightweight O(1) snapshot of a branch's header metadata and immutable state pointer captured
+/// under the engine lock so `dirty_counts()` can be computed strictly lock-free.
+struct BranchSummaryInput {
+    name: String,
+    active: bool,
+    block_number: u64,
+    block_hash: H256,
+    state_root: H256,
+    parent_branch: Option<String>,
+    state: Arc<ForkStateLayer>,
+}
+
+impl BranchSummaryInput {
+    fn from_world(
+        name: String,
+        active: bool,
+        world: &ForkWorldState,
+        parent_branch: Option<String>,
+    ) -> Self {
+        Self {
+            name,
+            active,
+            block_number: world.head_header.number,
+            block_hash: world.head_hash,
+            state_root: world.head_header.state_root,
+            parent_branch,
+            state: Arc::clone(&world.state),
+        }
+    }
+
+    fn into_json(self) -> Value {
+        let (dirty_accounts, dirty_slots) = self.state.dirty_counts();
+        json!({
+            "name": self.name,
+            "active": self.active,
+            "blockNumber": format!("0x{:x}", self.block_number),
+            "blockHash": format!("{:#x}", self.block_hash),
+            "stateRoot": format!("{:#x}", self.state_root),
+            "parentBranch": self.parent_branch,
+            "dirtyAccounts": dirty_accounts,
+            "dirtySlots": dirty_slots,
+        })
+    }
+}
+
+/// Validate a named fork branch identifier (`[a-zA-Z0-9._/-]{1,64}`, rejecting `..`, `.` path
+/// segments, leading/trailing `/`, and consecutive `//`).
+pub fn validate_branch_name(name: &str) -> Result<(), ForkError> {
+    if name.is_empty() || name.len() > MAX_BRANCH_NAME_LEN {
+        return Err(ForkError::InvalidParams(format!(
+            "branch name length must be between 1 and {MAX_BRANCH_NAME_LEN} ASCII characters"
+        )));
+    }
+    if !name
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'/' | b'-'))
+    {
+        return Err(ForkError::InvalidParams(
+            "branch name may only contain [a-zA-Z0-9._/-]".into(),
+        ));
+    }
+    if name.starts_with('/')
+        || name.ends_with('/')
+        || name.contains("//")
+        || name.contains("..")
+        || name.split('/').any(|seg| seg.is_empty() || seg == ".")
+    {
+        return Err(ForkError::InvalidParams(format!(
+            "invalid branch name '{name}': '..' sequences, '.' segments, leading/trailing '/', and '//' are not allowed"
+        )));
+    }
+    Ok(())
+}
+
+fn initialize_fork_world(
+    config: &ForkConfig,
+    base: &Arc<dyn ForkBaseState>,
+    dev_accounts: &[DevAccount],
+) -> Result<ForkWorldState, ForkError> {
+    let chain_id = config
+        .chain_id
+        .unwrap_or_else(|| base.chain_config().chain_id);
+    let coinbase = dev_accounts.first().map(|a| a.address).unwrap_or_default();
+
+    let mut world = ForkWorldState::initial(base, chain_id, coinbase);
+    world.env.automine = !config.no_mining && config.block_time_secs.is_none();
+
+    if config.datadir.is_some() || config.fork_url.is_some() {
+        let mut fund_updates = Vec::with_capacity(dev_accounts.len());
+        for dev in dev_accounts {
+            let existing = base.get_account_state(dev.address)?;
+            let mut info = existing
+                .map(|a| AccountInfo {
+                    code_hash: a.code_hash,
+                    balance: a.balance,
+                    nonce: a.nonce,
+                })
+                .unwrap_or_default();
+            if info.balance < config.initial_balance {
+                info.balance = config.initial_balance;
+                fund_updates.push(AccountUpdate {
+                    address: dev.address,
+                    removed: false,
+                    info: Some(info),
+                    code: None,
+                    added_storage: SeededHashMap::default(),
+                    removed_storage: false,
+                });
+            }
+        }
+        if !fund_updates.is_empty() {
+            #[cfg(feature = "ethrexdb")]
+            let next_branch = if config.compute_state_root
+                && let Some(ref br) = world.state.ethrexdb_branch
+            {
+                let next_h = world.head_header.number.saturating_add(1);
+                let lbl = H256(keccak_hash(next_h.to_be_bytes()));
+                Some(crate::state::apply_updates_to_ethrexdb_branch(
+                    br.as_ref(),
+                    next_h,
+                    lbl,
+                    &fund_updates,
+                )?)
+            } else {
+                None
+            };
+
+            world.state = world.state.with_updates(
+                fund_updates,
+                #[cfg(feature = "ethrexdb")]
+                next_branch,
+            );
+
+            #[cfg(feature = "ethrexdb")]
+            if let Some(ref br) = world.state.ethrexdb_branch {
+                world.head_header.state_root = H256(br.state_root().0);
+            }
+        }
+    }
+    Ok(world)
+}
+
 struct EngineMutable {
     base: Arc<dyn ForkBaseState>,
     world: ForkWorldState,
     active_branch: String,
-    branches: BTreeMap<String, ForkWorldState>,
-    snapshots: BTreeMap<u64, ForkWorldState>,
+    branches: BTreeMap<String, BranchEntry>,
+    snapshots: BTreeMap<u64, SnapshotEntry>,
     next_snapshot_id: u64,
     pending_txs: Vec<PendingTx>,
     filters: HashMap<u64, ForkFilter>,
@@ -283,57 +442,26 @@ impl ForkEngine {
         }
 
         let base = build_base_state(&config, &dev_accounts, None)?;
-        let chain_id = config
-            .chain_id
-            .unwrap_or_else(|| base.chain_config().chain_id);
-        let coinbase = dev_accounts.first().map(|a| a.address).unwrap_or_default();
-
-        let mut world = ForkWorldState::initial(&base, chain_id, coinbase);
-        world.env.automine = !config.no_mining && config.block_time_secs.is_none();
-
-        if config.datadir.is_some() || config.fork_url.is_some() {
-            let mut fund_updates = Vec::with_capacity(dev_accounts.len());
-            for dev in &dev_accounts {
-                let existing = base.get_account_state(dev.address)?;
-                let mut info = existing
-                    .map(|a| AccountInfo {
-                        code_hash: a.code_hash,
-                        balance: a.balance,
-                        nonce: a.nonce,
-                    })
-                    .unwrap_or_default();
-                if info.balance < config.initial_balance {
-                    info.balance = config.initial_balance;
-                    fund_updates.push(AccountUpdate {
-                        address: dev.address,
-                        removed: false,
-                        info: Some(info),
-                        code: None,
-                        added_storage: SeededHashMap::default(),
-                        removed_storage: false,
-                    });
-                }
-            }
-            if !fund_updates.is_empty() {
-                world.state = world.state.with_updates(
-                    fund_updates,
-                    #[cfg(feature = "ethrexdb")]
-                    None,
-                );
-            }
-        }
+        let world = initialize_fork_world(&config, &base, &dev_accounts)?;
 
         let (events_tx, _) = broadcast::channel(1024);
         let boot_elapsed = t0.elapsed();
         let logging_enabled = AtomicBool::new(!config.silent);
 
         let mut branches = BTreeMap::new();
-        branches.insert("main".to_string(), world.clone());
+        branches.insert(
+            DEFAULT_BRANCH_NAME.to_string(),
+            BranchEntry {
+                world: world.clone(),
+                parent_branch: None,
+                pending_txs: Vec::new(),
+            },
+        );
 
         let mutable = EngineMutable {
             base,
             world,
-            active_branch: "main".to_string(),
+            active_branch: DEFAULT_BRANCH_NAME.to_string(),
             branches,
             snapshots: BTreeMap::new(),
             next_snapshot_id: 1,
@@ -1413,7 +1541,8 @@ impl ForkEngine {
     // O(1) Snapshots, Named Branches, Branch Diff & State Dump/Load
     // -------------------------------------------------------------------------
 
-    /// Strictly O(1) (~20 ns) snapshot creation — all collections inside `ForkWorldState` are `Arc`-wrapped!
+    /// Strictly O(1) (~20 ns) snapshot creation scoped to the currently active branch — all
+    /// collections inside `ForkWorldState` are `Arc`-wrapped!
     pub fn snapshot(&self) -> Result<u64, ForkError> {
         let mut g = self
             .inner
@@ -1426,140 +1555,391 @@ impl ForkEngine {
         }
         let id = g.next_snapshot_id;
         g.next_snapshot_id = g.next_snapshot_id.saturating_add(1);
-        let snap = g.world.clone();
+        let snap = SnapshotEntry {
+            branch: g.active_branch.clone(),
+            world: g.world.clone(),
+        };
         g.snapshots.insert(id, snap);
         Ok(id)
     }
 
-    /// Strictly O(1) snapshot revert (`evm_revert`).
+    /// Strictly O(1) branch-scoped snapshot revert (`evm_revert`).
+    ///
+    /// Snapshots belong to the branch on which they were created; attempting to revert a snapshot
+    /// created on a different branch returns `Ok(false)` without mutating the active branch or
+    /// discarding that snapshot.
     pub fn revert(&self, snapshot_id: u64) -> Result<bool, ForkError> {
         let mut g = self
             .inner
             .write()
             .map_err(|_| ForkError::Internal("engine lock poisoned".into()))?;
+        let belongs_to_active = g
+            .snapshots
+            .get(&snapshot_id)
+            .is_some_and(|entry| entry.branch == g.active_branch);
+        if !belongs_to_active {
+            return Ok(false);
+        }
         let Some(snap) = g.snapshots.remove(&snapshot_id) else {
             return Ok(false);
         };
-        g.snapshots.retain(|&k, _| k < snapshot_id);
-        g.world = snap;
+        let active_branch = g.active_branch.clone();
+        g.snapshots
+            .retain(|&k, entry| entry.branch != active_branch || k < snapshot_id);
+        g.world = snap.world.clone();
+        if let Some(entry) = g.branches.get_mut(&active_branch) {
+            entry.world = snap.world;
+        }
         g.pending_txs.clear();
         Ok(true)
     }
 
-    pub fn create_branch(&self, name: String) -> Result<Value, ForkError> {
-        if name.trim().is_empty() {
-            return Err(ForkError::InvalidParams(
-                "branch name cannot be empty".into(),
-            ));
+    /// **Ethrex Superpower (`ethrex_branchCreate`):** Create a named zero-copy snapshot/branch off
+    /// the current active head (or an optional named `from_branch`), inheriting its exact CoW state
+    /// overlay, block header/history, and optional EthrexDB `ReadOnlyStateBranch`.
+    pub fn branch_create(
+        &self,
+        name: String,
+        from_branch: Option<&str>,
+    ) -> Result<Value, ForkError> {
+        validate_branch_name(&name)?;
+        if let Some(src) = from_branch {
+            validate_branch_name(src)?;
         }
-        let mut g = self
-            .inner
-            .write()
-            .map_err(|_| ForkError::Internal("engine lock poisoned".into()))?;
-        if !g.branches.contains_key(&name) && g.branches.len() >= MAX_BRANCHES {
-            return Err(ForkError::ResourceLimit(format!(
-                "branch count exceeds limit {MAX_BRANCHES}"
-            )));
-        }
-        let active_name = g.active_branch.clone();
-        let snap = g.world.clone();
-        g.branches.insert(active_name, snap.clone());
-        let block_num = snap.head_header.number;
-        let state_root = snap.head_header.state_root;
-        g.branches.insert(name.clone(), snap);
-        Ok(json!({
-            "branch": name,
-            "blockNumber": format!("0x{block_num:x}"),
-            "stateRoot": format!("{state_root:#x}"),
-        }))
-    }
 
-    pub fn switch_branch(&self, name: &str) -> Result<Value, ForkError> {
-        let mut g = self
-            .inner
-            .write()
-            .map_err(|_| ForkError::Internal("engine lock poisoned".into()))?;
-        if name == g.active_branch {
-            return Ok(json!({
-                "activeBranch": g.active_branch,
-                "blockNumber": format!("0x{:x}", g.world.head_header.number),
-                "blockHash": format!("{:#x}", g.world.head_hash),
-                "stateRoot": format!("{:#x}", g.world.head_header.state_root),
-            }));
-        }
-        let Some(target) = g.branches.get(name).cloned() else {
-            return Err(ForkError::NotFound(format!(
-                "branch '{name}' does not exist"
-            )));
+        let summary_input = {
+            let mut g = self
+                .inner
+                .write()
+                .map_err(|_| ForkError::Internal("engine lock poisoned".into()))?;
+            if g.branches.contains_key(&name) {
+                return Err(ForkError::InvalidParams(format!(
+                    "branch '{name}' already exists"
+                )));
+            }
+            if g.branches.len() >= MAX_BRANCHES {
+                return Err(ForkError::ResourceLimit(format!(
+                    "branch count exceeds limit {MAX_BRANCHES}"
+                )));
+            }
+
+            // Persist the active branch's latest tip before reading any source branch.
+            let active_name = g.active_branch.clone();
+            let active_world = g.world.clone();
+            if let Some(entry) = g.branches.get_mut(&active_name) {
+                entry.world = active_world;
+            }
+
+            let source_name = from_branch.unwrap_or(&active_name).to_string();
+            let source_world = g
+                .branches
+                .get(&source_name)
+                .map(|entry| entry.world.clone())
+                .ok_or_else(|| {
+                    ForkError::NotFound(format!("source branch '{source_name}' does not exist"))
+                })?;
+
+            let input = BranchSummaryInput::from_world(
+                name.clone(),
+                false,
+                &source_world,
+                Some(source_name.clone()),
+            );
+            g.branches.insert(
+                name.clone(),
+                BranchEntry {
+                    world: source_world,
+                    parent_branch: Some(source_name),
+                    pending_txs: Vec::new(),
+                },
+            );
+            input
         };
-        let old_name = g.active_branch.clone();
-        let old_world = g.world.clone();
-        g.branches.insert(old_name, old_world);
-        g.world = target;
-        g.active_branch = name.to_string();
-        g.pending_txs.clear();
-        Ok(json!({
-            "activeBranch": g.active_branch,
-            "blockNumber": format!("0x{:x}", g.world.head_header.number),
-            "blockHash": format!("{:#x}", g.world.head_hash),
-            "stateRoot": format!("{:#x}", g.world.head_header.state_root),
-        }))
+
+        let mut summary = summary_input.into_json();
+        if let Some(obj) = summary.as_object_mut() {
+            obj.insert("branch".to_string(), json!(&name));
+        }
+        Ok(summary)
     }
 
-    pub fn list_branches(&self) -> Result<Value, ForkError> {
-        let g = self
-            .inner
-            .read()
-            .map_err(|_| ForkError::Internal("engine lock poisoned".into()))?;
-        let items: Vec<Value> = g
-            .branches
-            .iter()
-            .map(|(name, stored)| {
-                let w = if name == &g.active_branch {
-                    &g.world
+    /// Backwards-compatible alias for `ethrex_createBranch`.
+    pub fn create_branch(&self, name: String) -> Result<Value, ForkError> {
+        self.branch_create(name, None)
+    }
+
+    /// **Ethrex Superpower (`ethrex_branchCheckout`):** Atomically switch the active fork head,
+    /// state, and branch-local pending transaction pool to `name`, saving the outgoing branch's
+    /// latest tip and pending transactions losslessly first.
+    pub fn branch_checkout(&self, name: &str) -> Result<Value, ForkError> {
+        validate_branch_name(name)?;
+        let (active_branch, summary_input) = {
+            let mut g = self
+                .inner
+                .write()
+                .map_err(|_| ForkError::Internal("engine lock poisoned".into()))?;
+            if name == g.active_branch {
+                let active_world = g.world.clone();
+                let parent_branch = if let Some(entry) = g.branches.get_mut(name) {
+                    entry.world = active_world;
+                    entry.parent_branch.clone()
                 } else {
-                    stored
+                    None
                 };
-                json!({
-                    "name": name,
-                    "active": name == &g.active_branch,
-                    "blockNumber": format!("0x{:x}", w.head_header.number),
-                    "blockHash": format!("{:#x}", w.head_hash),
-                    "stateRoot": format!("{:#x}", w.head_header.state_root),
+                let input = BranchSummaryInput::from_world(
+                    g.active_branch.clone(),
+                    true,
+                    &g.world,
+                    parent_branch,
+                );
+                (g.active_branch.clone(), input)
+            } else {
+                if !g.branches.contains_key(name) {
+                    return Err(ForkError::NotFound(format!(
+                        "branch '{name}' does not exist"
+                    )));
+                }
+                let old_name = g.active_branch.clone();
+                let old_world = g.world.clone();
+                let old_pending = std::mem::take(&mut g.pending_txs);
+                if let Some(old_entry) = g.branches.get_mut(&old_name) {
+                    old_entry.world = old_world;
+                    old_entry.pending_txs = old_pending;
+                }
+                let (target_world, target_parent, target_pending) = {
+                    let target = g.branches.get_mut(name).ok_or_else(|| {
+                        ForkError::NotFound(format!("branch '{name}' does not exist"))
+                    })?;
+                    (
+                        target.world.clone(),
+                        target.parent_branch.clone(),
+                        std::mem::take(&mut target.pending_txs),
+                    )
+                };
+                g.world = target_world;
+                g.active_branch = name.to_string();
+                g.pending_txs = target_pending;
+
+                let input = BranchSummaryInput::from_world(
+                    g.active_branch.clone(),
+                    true,
+                    &g.world,
+                    target_parent,
+                );
+                (g.active_branch.clone(), input)
+            }
+        };
+
+        let mut summary = summary_input.into_json();
+        if let Some(obj) = summary.as_object_mut() {
+            obj.insert("activeBranch".to_string(), json!(active_branch));
+        }
+        Ok(summary)
+    }
+
+    /// Backwards-compatible alias for `ethrex_switchBranch`.
+    pub fn switch_branch(&self, name: &str) -> Result<Value, ForkError> {
+        self.branch_checkout(name)
+    }
+
+    /// **Ethrex Superpower (`ethrex_branchList`):** List all named branches sorted deterministically
+    /// with active status, block metadata, parent provenance, and dirty overlay counts.
+    pub fn branch_list(&self) -> Result<Value, ForkError> {
+        let inputs: Vec<BranchSummaryInput> = {
+            let g = self
+                .inner
+                .read()
+                .map_err(|_| ForkError::Internal("engine lock poisoned".into()))?;
+            g.branches
+                .iter()
+                .map(|(name, entry)| {
+                    let active = name == &g.active_branch;
+                    let w = if active { &g.world } else { &entry.world };
+                    BranchSummaryInput::from_world(
+                        name.clone(),
+                        active,
+                        w,
+                        entry.parent_branch.clone(),
+                    )
                 })
-            })
+                .collect()
+        };
+        let items: Vec<Value> = inputs
+            .into_iter()
+            .map(BranchSummaryInput::into_json)
             .collect();
         Ok(Value::Array(items))
     }
 
-    /// **Ethrex Superpower (`ethrex_diffBranch`):** Compare exact account & storage state between
-    /// any two named branches!
-    pub fn diff_branches(&self, branch_a: &str, branch_b: &str) -> Result<Value, ForkError> {
-        let g = self
-            .inner
-            .read()
-            .map_err(|_| ForkError::Internal("engine lock poisoned".into()))?;
-        let get_state = |name: &str| -> Result<(Arc<ForkStateLayer>, u64, H256), ForkError> {
+    /// Backwards-compatible alias for `ethrex_listBranches`.
+    pub fn list_branches(&self) -> Result<Value, ForkError> {
+        self.branch_list()
+    }
+
+    /// **Ethrex Superpower (`ethrex_branchDelete`):** Delete a non-active, non-`"main"` branch and
+    /// immediately release its overlay `Arc` references and branch-local snapshots.
+    pub fn branch_delete(&self, name: &str) -> Result<Value, ForkError> {
+        validate_branch_name(name)?;
+        if name == DEFAULT_BRANCH_NAME {
+            return Err(ForkError::InvalidParams(format!(
+                "cannot delete default branch '{DEFAULT_BRANCH_NAME}'"
+            )));
+        }
+        let (remaining, removed_branch, removed_snaps) = {
+            let mut g = self
+                .inner
+                .write()
+                .map_err(|_| ForkError::Internal("engine lock poisoned".into()))?;
             if name == g.active_branch {
-                return Ok((
-                    Arc::clone(&g.world.state),
-                    g.world.head_header.number,
-                    g.world.head_header.state_root,
-                ));
+                return Err(ForkError::InvalidParams(format!(
+                    "cannot delete currently active branch '{name}'; checkout another branch first"
+                )));
             }
-            let w = g
-                .branches
-                .get(name)
-                .ok_or_else(|| ForkError::NotFound(format!("branch '{name}' does not exist")))?;
-            Ok((
-                Arc::clone(&w.state),
-                w.head_header.number,
-                w.head_header.state_root,
-            ))
+            let Some(removed_branch) = g.branches.remove(name) else {
+                return Err(ForkError::NotFound(format!(
+                    "branch '{name}' does not exist"
+                )));
+            };
+            let keys_to_remove: Vec<u64> = g
+                .snapshots
+                .iter()
+                .filter_map(|(&k, snap)| (snap.branch == name).then_some(k))
+                .collect();
+            let mut removed_snaps = Vec::with_capacity(keys_to_remove.len());
+            for k in keys_to_remove {
+                if let Some(snap) = g.snapshots.remove(&k) {
+                    removed_snaps.push(snap);
+                }
+            }
+            (g.branches.len(), removed_branch, removed_snaps)
         };
-        let (sa, na, ra) = get_state(branch_a)?;
-        let (sb, nb, rb) = get_state(branch_b)?;
-        let diffs = sa.diff_against(&sb, g.base.as_ref())?;
+        // Release branch-owned state/history/snapshots outside the engine write lock.
+        drop(removed_snaps);
+        drop(removed_branch);
+        Ok(json!({
+            "deleted": name,
+            "remainingBranches": remaining,
+        }))
+    }
+
+    /// **Ethrex Superpower (`ethrex_branchDiff`):** Compute the exact, bounded, non-mutating state
+    /// diff between two branches (`before_branch` -> `after_branch`).
+    ///
+    /// Defaults:
+    /// - `(None, None)` -> `"main"` vs active branch
+    /// - `(Some(a), None)` -> `a` vs active branch (e.g. `ethrex_branchDiff("main")`)
+    /// - `(None, Some(b))` -> `"main"` vs `b`
+    /// - `(Some(a), Some(b))` -> `a` vs `b`
+    pub fn branch_diff(
+        &self,
+        branch_a: Option<&str>,
+        branch_b: Option<&str>,
+    ) -> Result<Value, ForkError> {
+        if let Some(a) = branch_a {
+            validate_branch_name(a)?;
+        }
+        if let Some(b) = branch_b {
+            validate_branch_name(b)?;
+        }
+        let (base, before_name, after_name, sa, na, ha, ra, sb, nb, hb, rb) = {
+            let g = self
+                .inner
+                .read()
+                .map_err(|_| ForkError::Internal("engine lock poisoned".into()))?;
+            let before_name = branch_a.unwrap_or(DEFAULT_BRANCH_NAME).to_string();
+            let after_name = branch_b.unwrap_or(&g.active_branch).to_string();
+
+            let resolve =
+                |name: &str| -> Result<(Arc<ForkStateLayer>, u64, H256, H256), ForkError> {
+                    if name == g.active_branch {
+                        return Ok((
+                            Arc::clone(&g.world.state),
+                            g.world.head_header.number,
+                            g.world.head_hash,
+                            g.world.head_header.state_root,
+                        ));
+                    }
+                    let entry = g.branches.get(name).ok_or_else(|| {
+                        ForkError::NotFound(format!("branch '{name}' does not exist"))
+                    })?;
+                    Ok((
+                        Arc::clone(&entry.world.state),
+                        entry.world.head_header.number,
+                        entry.world.head_hash,
+                        entry.world.head_header.state_root,
+                    ))
+                };
+
+            let (sa, na, ha, ra) = resolve(&before_name)?;
+            let (sb, nb, hb, rb) = resolve(&after_name)?;
+            (
+                Arc::clone(&g.base),
+                before_name,
+                after_name,
+                sa,
+                na,
+                ha,
+                ra,
+                sb,
+                nb,
+                hb,
+                rb,
+            )
+        };
+
+        let diff = sa.detailed_diff_against(&sb, base.as_ref())?;
+        Ok(json!({
+            "beforeBranch": {
+                "name": before_name,
+                "blockNumber": format!("0x{na:x}"),
+                "blockHash": format!("{ha:#x}"),
+                "stateRoot": format!("{ra:#x}"),
+            },
+            "afterBranch": {
+                "name": after_name,
+                "blockNumber": format!("0x{nb:x}"),
+                "blockHash": format!("{hb:#x}"),
+                "stateRoot": format!("{rb:#x}"),
+            },
+            "accountCount": diff.account_count,
+            "storageSlotCount": diff.storage_slot_count,
+            "truncated": diff.truncated,
+            "accounts": diff.accounts,
+        }))
+    }
+
+    /// **Ethrex Superpower (`ethrex_diffBranch`):** Legacy alias comparing account & storage state
+    /// between two named branches in the original `changedAccounts` schema.
+    pub fn diff_branches(&self, branch_a: &str, branch_b: &str) -> Result<Value, ForkError> {
+        validate_branch_name(branch_a)?;
+        validate_branch_name(branch_b)?;
+        let (base, sa, na, ra, sb, nb, rb) = {
+            let g = self
+                .inner
+                .read()
+                .map_err(|_| ForkError::Internal("engine lock poisoned".into()))?;
+            let get_state = |name: &str| -> Result<(Arc<ForkStateLayer>, u64, H256), ForkError> {
+                if name == g.active_branch {
+                    return Ok((
+                        Arc::clone(&g.world.state),
+                        g.world.head_header.number,
+                        g.world.head_header.state_root,
+                    ));
+                }
+                let entry = g.branches.get(name).ok_or_else(|| {
+                    ForkError::NotFound(format!("branch '{name}' does not exist"))
+                })?;
+                Ok((
+                    Arc::clone(&entry.world.state),
+                    entry.world.head_header.number,
+                    entry.world.head_header.state_root,
+                ))
+            };
+            let (sa, na, ra) = get_state(branch_a)?;
+            let (sb, nb, rb) = get_state(branch_b)?;
+            (Arc::clone(&g.base), sa, na, ra, sb, nb, rb)
+        };
+        let diffs = sa.diff_against(&sb, base.as_ref())?;
         Ok(json!({
             "branchA": {"name": branch_a, "blockNumber": format!("0x{na:x}"), "stateRoot": format!("{ra:#x}")},
             "branchB": {"name": branch_b, "blockNumber": format!("0x{nb:x}"), "stateRoot": format!("{rb:#x}")},
@@ -1890,28 +2270,33 @@ impl ForkEngine {
             next_cfg.fork_block_number = new_fork_block;
         }
         let new_base = build_base_state(&next_cfg, &self.dev_accounts, pinned_dns.as_ref())?;
-        let chain_id = next_cfg
-            .chain_id
-            .unwrap_or_else(|| new_base.chain_config().chain_id);
-        let coinbase = self
-            .dev_accounts
-            .first()
-            .map(|a| a.address)
-            .unwrap_or_default();
-        let new_world = ForkWorldState::initial(&new_base, chain_id, coinbase);
+        let new_world = initialize_fork_world(&next_cfg, &new_base, &self.dev_accounts)?;
 
-        let mut g = self
-            .inner
-            .write()
-            .map_err(|_| ForkError::Internal("engine lock poisoned".into()))?;
-        g.base = new_base;
-        g.world = new_world.clone();
-        g.active_branch = "main".to_string();
-        g.branches.clear();
-        g.branches.insert("main".to_string(), new_world);
-        g.snapshots.clear();
-        g.pending_txs.clear();
-        self.overlay_bytes_used.store(0, Ordering::Relaxed);
+        let old_base = {
+            let mut g = self
+                .inner
+                .write()
+                .map_err(|_| ForkError::Internal("engine lock poisoned".into()))?;
+            let prev = std::mem::replace(&mut g.base, new_base);
+            g.world = new_world.clone();
+            g.active_branch = DEFAULT_BRANCH_NAME.to_string();
+            g.branches.clear();
+            g.branches.insert(
+                DEFAULT_BRANCH_NAME.to_string(),
+                BranchEntry {
+                    world: new_world,
+                    parent_branch: None,
+                    pending_txs: Vec::new(),
+                },
+            );
+            g.snapshots.clear();
+            g.pending_txs.clear();
+            g.interval_mining_secs = next_cfg.block_time_secs;
+            self.overlay_bytes_used.store(0, Ordering::Relaxed);
+            prev
+        };
+        // Drop the previous base backend strictly outside the engine write lock (e.g. RPC disk cache flush).
+        drop(old_base);
         Ok(())
     }
 
