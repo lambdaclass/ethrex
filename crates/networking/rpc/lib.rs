@@ -72,6 +72,7 @@ pub mod ipc;
 #[cfg(not(unix))]
 #[path = "ipc_unsupported.rs"]
 pub mod ipc;
+mod makers;
 mod mempool;
 mod net;
 pub mod pgo_train;
@@ -89,6 +90,7 @@ pub mod types;
 pub mod utils;
 pub use cache::RpcResultCache;
 pub use clients::{EngineClient, EthClient};
+pub use makers::follow_makers;
 
 pub use ipc::{IpcBindError, IpcListener};
 pub use rpc::{

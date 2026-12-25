@@ -32,7 +32,22 @@ Routes go through all the pairs given. Amounts are hex. Address zero is ETH.
 
 - `gasPrice` (wei) or `legCost` (what 120,000 gas cost, in `tokenOut`) leaves out pools that do not earn their gas. Each kind of pool counts with the gas it was measured to take, and a V3 swap with each tick it passes. `gas` in the answer is the estimate for the whole transaction.
 - `after` quotes for the state after transactions in the mempool: `"pending"` for all that fit in the next block, or a list of hashes.
+- `makers: true` counts market makers in. See below.
 - `minChangeBps`, for subscriptions, skips changes smaller than that.
+
+## Market makers
+
+Some traders sell their own tokens from a contract, at prices they send to a block builder many times a second. The chain's state hardly ever shows a price that can still be had. The builder Titan publishes what it would write, and the node can read it:
+
+```
+ethrex ... --quote.makers https://eu.data.titanbuilder.xyz/data
+```
+
+The node then runs swaps in those contracts with the new prices in place, as for other pools with rules of their own. Tests compare the quotes with mainnet's answers for six makers: at most 0.01% off.
+
+- Off by default, and each request has to ask with `makers: true`. If the node has no prices for the next block, it quotes without them.
+- `makerPrices: true` in the answer means the route needs those prices. **The swap then only fills in a block that has them**, which Titan builds. In other blocks it reverts and costs gas, unless the maker still trades on prices that satisfy `slippageBps`.
+- The feed can only change the makers' own contracts here. Changes to tokens, pools or the router are ignored.
 
 ## The router
 

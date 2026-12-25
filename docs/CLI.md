@@ -315,7 +315,12 @@ RPC options:
           [default: eth,net,web3]
 
       --quote.pairs <PAIRS>
-          Token pairs to keep exact swap quotes for, as TOKEN/TOKEN addresses separated by commas. The node follows the mainnet pools of each pair on Uniswap V2, V3 and V4 (without swap hooks), SushiSwap V2 and V3, PancakeSwap V3, Slipstream (Aerodrome's design), Fluid, and Curve for tokens of equal value, and answers `quote_exactInput`, `quote_route`, `quote_swap` and `quote_pools`; routes go through every token of the pairs; add `quote` to `--http.api` to serve them. Off unless set.
+          Token pairs to keep exact swap quotes for, as TOKEN/TOKEN addresses separated by commas. The node follows the mainnet pools of each pair on Uniswap V2, V3 and V4 (without swap hooks), SushiSwap V2 and V3, PancakeSwap V2 and V3, Lista, Ring Swap, Slipstream (Aerodrome's design), Fluid, and Curve for tokens of equal value, and answers `quote_exactInput`, `quote_route`, `quote_swap` and `quote_pools`; routes go through every token of the pairs; add `quote` to `--http.api` to serve them. Off unless set.
+
+      --quote.makers <URL>
+          Endpoint that serves the prices market makers have given a block builder, such as Titan's https://eu.data.titanbuilder.xyz/data. The node asks it every second, and counts the makers in for `quote_route` and `quote_swap` requests with `makers: true`. Such swaps only fill in blocks with those prices. Off unless set.
+
+          [env: ETHREX_QUOTE_MAKERS=]
 
           [env: ETHREX_QUOTE_PAIRS=]
 

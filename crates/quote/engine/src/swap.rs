@@ -42,6 +42,7 @@ const CURVE: u8 = 3;
 const FLUID: u8 = 4;
 const VAULT: u8 = 5;
 const RING: u8 = 6;
+const MAKER: u8 = 7;
 const FORWARD: u8 = 0x80;
 const LOAN: u8 = 0x40;
 
@@ -135,12 +136,13 @@ impl QuoteEngine {
     /// and the search goes on.
     pub fn swap(&self, order: &Order) -> Result<Swap, SwapError> {
         let snapshot = self.snapshot().ok_or(SwapError::NotReady)?;
-        self.swap_from(order, snapshot, Vec::new())
+        self.swap_from(order, snapshot, Vec::new(), None)
     }
 
     /// As [`Self::swap`], after the transactions that `ahead` has run.
     pub fn swap_after(&self, order: &Order, ahead: &Ahead) -> Result<Swap, SwapError> {
-        self.swap_from(order, Arc::clone(&ahead.snapshot), ahead.changes.clone())
+        let snapshot = Arc::clone(&ahead.snapshot);
+        self.swap_from(order, snapshot, ahead.changes.clone(), ahead.time)
     }
 
     fn swap_from(
@@ -148,9 +150,10 @@ impl QuoteEngine {
         order: &Order,
         snapshot: Arc<Snapshot>,
         changes: Vec<AccountUpdate>,
+        time: Option<u64>,
     ) -> Result<Swap, SwapError> {
         let header = self.header(&snapshot)?;
-        let bench = Bench::after(self, &header, changes)?;
+        let bench = Bench::after(self, &header, changes, time)?;
         let sender = order.sender.unwrap_or(SOMEONE);
         let deadline = order.deadline.unwrap_or(header.timestamp + PATIENCE);
         let mut left_out = Vec::new();
@@ -294,6 +297,7 @@ fn encode(pools: &[Pool], route: &Route, token_in: Address, amount_in: u128) -> 
             }
             Kind::Fluid { .. } => (FLUID, 0, 0, Address::zero()),
             Kind::Vault => (VAULT, 0, 0, Address::zero()),
+            Kind::Maker => (MAKER, 0, 0, Address::zero()),
         };
         let has = held.entry(token).or_default();
         let planned = if leg.borrowed {
@@ -356,22 +360,25 @@ type Overrides = BTreeMap<Address, StateOverride>;
 
 impl<'a> Bench<'a> {
     pub fn new(engine: &'a QuoteEngine, head: &BlockHeader) -> Result<Self, QuoteError> {
-        Self::after(engine, head, Vec::new())
+        Self::after(engine, head, Vec::new(), None)
     }
 
-    /// On the state of `head` with changes on top.
+    /// On the state of `head` with changes on top. `time` is the next block's, if known.
     pub fn after(
         engine: &'a QuoteEngine,
         head: &BlockHeader,
         changes: Vec<AccountUpdate>,
+        time: Option<u64>,
     ) -> Result<Self, QuoteError> {
+        let mut next = next_header(head);
+        next.timestamp = time.unwrap_or(next.timestamp);
         let state = StoreVmDatabase::new(engine.store.clone(), head.clone())
             .map_err(|_| QuoteError::StateUnavailable(head.number))?;
         Ok(Self {
             engine,
             state: ReplayedVmDatabase::new(state, changes),
             head: head.number,
-            next: next_header(head),
+            next,
         })
     }
 

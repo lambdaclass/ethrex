@@ -570,6 +570,10 @@ async fn init_rpc_api_with_prebound(
     let quotes = (!opts.quote_pairs.is_empty()).then(|| {
         let engine = Arc::new(QuoteEngine::new(store.clone(), &opts.quote_pairs));
         tracker.spawn(Arc::clone(&engine).run(cancel_token.clone()));
+        if let Some(url) = opts.quote_makers.clone() {
+            let engine = Arc::clone(&engine);
+            tracker.spawn(ethrex_rpc::follow_makers(engine, url, cancel_token.clone()));
+        }
         engine
     });
 

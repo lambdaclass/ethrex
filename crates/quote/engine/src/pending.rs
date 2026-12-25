@@ -41,6 +41,8 @@ pub struct Ahead {
     /// How many ran.
     pub transactions: usize,
     pub(crate) changes: Vec<AccountUpdate>,
+    /// The time of the next block, if it is known.
+    pub(crate) time: Option<u64>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -51,6 +53,8 @@ pub enum AheadError {
     NotReady,
     #[error("transaction {0:#x} cannot run now: {1}")]
     CannotRun(H256, String),
+    #[error("these prices are for block {0}, not the next one")]
+    OtherBlock(u64),
 }
 
 impl QuoteEngine {
@@ -165,6 +169,7 @@ impl QuoteEngine {
             snapshot: Arc::new(Snapshot::new(old.number, old.hash, pools)),
             transactions: ran,
             changes,
+            time: None,
         })
     }
 }

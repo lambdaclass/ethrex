@@ -5,7 +5,8 @@ use crate::{RpcApiContext, RpcErr, RpcHandler};
 use ethrex_common::{Address, H256, U256, types::MempoolTransaction};
 use ethrex_crypto::NativeCrypto;
 use ethrex_quote_engine::{
-    Ahead, Exchange, Kind, Order, Pool, QuoteEngine, Route, SWAP_GAS, Snapshot, State, SwapError,
+    Ahead, Exchange, Kind, MAKERS, Order, Pool, QuoteEngine, Route, SWAP_GAS, Snapshot, State,
+    SwapError,
 };
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json, value::RawValue};
@@ -54,6 +55,7 @@ fn describe(pool: &Pool) -> Value {
         Kind::Curve { .. } => ("curve_stableswap", 0),
         Kind::Fluid { fee } => ("fluid_dex", fee),
         Kind::Vault => ("erc4626", 0),
+        Kind::Maker => ("market_maker", 0),
     };
     let mut described = json!({
         "address": pool.address,
@@ -65,6 +67,10 @@ fn describe(pool: &Pool) -> Value {
     if matches!(pool.state, State::Sampled(_)) {
         // Known by trying swaps in it, so amounts from it are close but not exact.
         described["sampled"] = json!(true);
+    }
+    if pool.kind == Kind::Maker {
+        let maker = MAKERS.iter().find(|(_, address)| *address == pool.address);
+        described["maker"] = json!(maker.map(|(name, _)| name));
     }
     if let Kind::V4 {
         id, spacing, hooks, ..
@@ -134,6 +140,35 @@ pub struct RouteRequest {
     /// Or the gas price in wei, from which the node works that out.
     gas_price: Option<U256>,
     after: Option<After>,
+    /// Count market makers in, where the node has their prices (`--quote.makers`). A route
+    /// through one only fills in a block with those prices: `makerPrices` in the answer.
+    #[serde(default)]
+    makers: bool,
+}
+
+/// The state to quote on, if not the head's own.
+async fn ahead(
+    context: &RpcApiContext,
+    after: Option<&After>,
+    makers: bool,
+) -> Result<Option<Arc<Ahead>>, RpcErr> {
+    match after {
+        Some(_) if makers => Err(RpcErr::BadParams(
+            "give after or makers, not both".to_owned(),
+        )),
+        Some(after) => after.run(context).await.map(Some),
+        None if makers => Ok(engine(context)?.makers()),
+        None => Ok(None),
+    }
+}
+
+/// Whether a route relies on prices that only some blocks have.
+fn uses_makers(snapshot: &Snapshot, route: &Route) -> bool {
+    let mut pools = route
+        .legs
+        .iter()
+        .filter_map(|leg| snapshot.pools.get(leg.pool));
+    pools.any(|pool| pool.kind == Kind::Maker)
 }
 
 /// What a unit of gas costs in `tokenOut`, from whichever of the two was given.
@@ -243,10 +278,7 @@ impl RpcHandler for RouteRequest {
     }
 
     async fn handle(&self, context: RpcApiContext) -> Result<Value, RpcErr> {
-        let ahead = match &self.after {
-            Some(after) => Some(after.run(&context).await?),
-            None => None,
-        };
+        let ahead = ahead(&context, self.after.as_ref(), self.makers).await?;
         let snapshot = match &ahead {
             Some(ahead) => Arc::clone(&ahead.snapshot),
             None => snapshot(&context)?,
@@ -255,7 +287,7 @@ impl RpcHandler for RouteRequest {
             .find(&snapshot)?
             .ok_or_else(|| RpcErr::ServerError("no route can fill this swap".to_string()))?;
         let mut answer = describe_route(&snapshot, &route);
-        if let Some(ahead) = ahead {
+        if let Some(ahead) = ahead.filter(|_| self.after.is_some()) {
             answer["transactionsAhead"] = json!(ahead.transactions);
         }
         Ok(answer)
@@ -280,6 +312,7 @@ fn describe_route(snapshot: &Snapshot, route: &Route) -> Value {
         "amountOut": format!("{:#x}", route.amount_out),
         "gas": format!("{:#x}", route.gas + SWAP_GAS),
         "legs": describe_legs(snapshot, route),
+        "makerPrices": uses_makers(snapshot, route),
     })
 }
 
@@ -314,6 +347,7 @@ pub(crate) async fn subscribe_route(
         leg_cost: request.leg_cost,
         gas_price: request.gas_price,
         after: None,
+        makers: false,
     };
     // Bad requests fail here rather than in silence later.
     request.find(&*snapshot(context)?)?;
@@ -401,6 +435,9 @@ pub struct SwapRequest {
     leg_cost: Option<U256>,
     gas_price: Option<U256>,
     after: Option<After>,
+    /// As in `quote_route`.
+    #[serde(default)]
+    makers: bool,
     sender: Option<Address>,
     /// Who gets the output: the sender if not given.
     recipient: Option<Address>,
@@ -432,10 +469,7 @@ impl RpcHandler for SwapRequest {
         if amount_in == 0 {
             return Err(RpcErr::BadParams("amountIn is zero".to_owned()));
         }
-        let ahead = match &self.after {
-            Some(after) => Some(after.run(&context).await?),
-            None => None,
-        };
+        let ahead = ahead(&context, self.after.as_ref(), self.makers).await?;
         let current = match &ahead {
             Some(ahead) => Arc::clone(&ahead.snapshot),
             None => snapshot(&context)?,
@@ -453,6 +487,7 @@ impl RpcHandler for SwapRequest {
         };
         let engine = engine(&context)?;
         let transactions = ahead.as_ref().map(|ahead| ahead.transactions);
+        let transactions = transactions.filter(|_| self.after.is_some());
         // It runs transactions, which is too long for an async thread.
         let swap = tokio::task::spawn_blocking(move || match ahead {
             Some(ahead) => engine.swap_after(&order, &ahead),
@@ -475,6 +510,7 @@ impl RpcHandler for SwapRequest {
             "data": format!("0x{}", hex::encode(&swap.data)),
             "routerDeployed": !swap.undeployed,
             "legs": describe_legs(&swap.snapshot, &swap.route),
+            "makerPrices": uses_makers(&swap.snapshot, &swap.route),
         });
         if let Some(transactions) = transactions {
             answer["transactionsAhead"] = json!(transactions);
@@ -558,5 +594,6 @@ mod tests {
         assert!(with("after", json!("pending")).is_ok());
         assert!(with("after", json!([H256::zero()])).is_ok());
         assert!(with("after", json!("latest")).is_err());
+        assert!(with("makers", json!(true)).unwrap().makers);
     }
 }

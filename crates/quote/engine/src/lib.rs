@@ -22,6 +22,7 @@ mod ask;
 mod curve;
 mod fluid;
 mod load;
+mod makers;
 mod pending;
 mod probe;
 mod swap;
@@ -40,6 +41,7 @@ use ethrex_quote::{
 pub use ethrex_quote::{Leg, Route};
 use ethrex_storage::{Store, error::StoreError};
 use load::View;
+pub use makers::{MAKERS, MakerPrices};
 pub use pending::{Ahead, AheadError};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -275,6 +277,8 @@ pub enum Kind {
     },
     /// A contract that turns token0 into its own shares, token1, and back (ERC-4626).
     Vault,
+    /// Trades its owner's tokens at prices for one block: one of [`MAKERS`].
+    Maker,
 }
 
 #[derive(Clone, Debug)]
@@ -336,7 +340,7 @@ impl Pool {
             } => 220_000,
             Kind::V3 { .. } => 75_000,
             Kind::V4 { .. } => 85_000,
-            Kind::Curve { .. } | Kind::Vault => 120_000,
+            Kind::Curve { .. } | Kind::Vault | Kind::Maker => 120_000,
             Kind::Fluid { .. } => 190_000,
         }
     }
@@ -558,6 +562,8 @@ pub struct QuoteEngine {
     known: Mutex<Known>,
     /// Where tokens keep what test transactions need, by token and question.
     slots: Mutex<HashMap<(Address, Bytes), H256>>,
+    /// The pools with the makers priced last.
+    makers: ArcSwapOption<Ahead>,
     /// The last look at the mempool.
     ahead: Mutex<Option<(Instant, Arc<Ahead>)>>,
 }
@@ -587,6 +593,7 @@ impl QuoteEngine {
             store,
             pairs,
             current: ArcSwapOption::empty(),
+            makers: ArcSwapOption::empty(),
             changes: watch::Sender::default(),
             known: Mutex::default(),
             slots: Mutex::default(),

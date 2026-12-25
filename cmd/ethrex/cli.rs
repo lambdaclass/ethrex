@@ -813,11 +813,21 @@ pub struct Options {
         value_delimiter = ',',
         value_parser = utils::parse_token_pair,
         help = "Token pairs to quote swaps for, as TOKEN/TOKEN addresses separated by commas. Off unless set.",
-        long_help = "Token pairs to keep exact swap quotes for, as TOKEN/TOKEN addresses separated by commas. The node follows the mainnet pools of each pair on Uniswap V2, V3 and V4 (without swap hooks), SushiSwap V2 and V3, PancakeSwap V3, Slipstream (Aerodrome's design), Fluid, and Curve for tokens of equal value, and answers `quote_exactInput`, `quote_route`, `quote_swap` and `quote_pools`; routes go through every token of the pairs; add `quote` to `--http.api` to serve them. Off unless set.",
+        long_help = "Token pairs to keep exact swap quotes for, as TOKEN/TOKEN addresses separated by commas. The node follows the mainnet pools of each pair on Uniswap V2, V3 and V4 (without swap hooks), SushiSwap V2 and V3, PancakeSwap V2 and V3, Lista, Ring Swap, Slipstream (Aerodrome's design), Fluid, and Curve for tokens of equal value, and answers `quote_exactInput`, `quote_route`, `quote_swap` and `quote_pools`; routes go through every token of the pairs; add `quote` to `--http.api` to serve them. Off unless set.",
         help_heading = "RPC options",
         env = "ETHREX_QUOTE_PAIRS"
     )]
     pub quote_pairs: Vec<(Address, Address)>,
+    #[arg(
+        long = "quote.makers",
+        value_name = "URL",
+        requires = "quote_pairs",
+        help = "Where to read the live prices of market makers, for quotes that ask for them. Off unless set.",
+        long_help = "Endpoint that serves the prices market makers have given a block builder, such as Titan's https://eu.data.titanbuilder.xyz/data. The node asks it every second, and counts the makers in for `quote_route` and `quote_swap` requests with `makers: true`. Such swaps only fill in blocks with those prices. Off unless set.",
+        help_heading = "RPC options",
+        env = "ETHREX_QUOTE_MAKERS"
+    )]
+    pub quote_makers: Option<String>,
     #[arg(
         long = "rpc.gascap",
         default_value_t = ethrex_rpc::DEFAULT_RPC_GAS_CAP,
@@ -1146,6 +1156,7 @@ impl Default for Options {
             http_port: Default::default(),
             http_api: ethrex_rpc::DEFAULT_HTTP_API.to_vec(),
             quote_pairs: vec![],
+            quote_makers: None,
             rpc_gas_cap: ethrex_rpc::DEFAULT_RPC_GAS_CAP,
             ws_enabled: false,
             ws_addr: Default::default(),

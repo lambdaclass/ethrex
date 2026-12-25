@@ -24,6 +24,18 @@ interface IWrapper {
     function unwrapTo(uint256 amount, address to) external returns (uint256);
 }
 
+/// A market maker. It is paid before it is asked to swap.
+interface IMaker {
+    function swap(
+        address sold,
+        address bought,
+        uint256 amount,
+        uint256 minOut,
+        address to,
+        uint256 deadline
+    ) external returns (uint256);
+}
+
 interface IV3Pool {
     function swap(address to, bool zeroForOne, int256 amount, uint160 limit, bytes calldata data)
         external
@@ -246,6 +258,10 @@ contract Router {
             allow(sold, wrapped, amount);
             amount = IWrapper(wrapped).wrapTo(amount, pool);
             IWrapper(other).unwrapTo(tradeV2(forward, leg, pool, amount), address(this));
+        } else if (kind == 7) {
+            pay(sold, pool, amount);
+            address bought = address(bytes20(leg[41:]));
+            IMaker(pool).swap(sold, bought, amount, 0, address(this), block.timestamp);
         } else {
             revert NotAllowed();
         }

@@ -168,20 +168,7 @@ impl Source {
     }
 
     fn sample(&mut self, bench: &Bench, view: &View) -> Result<(), QuoteError> {
-        let mut restless = false;
-        let mut gas = [Vec::new(), Vec::new()];
-        let samples = [true, false].map(|zero_for_one| {
-            let decimals = self.decimals.unwrap_or([18; 2])[usize::from(!zero_for_one)];
-            let Some(mut sampler) = bench.sampler(&self.pool, zero_for_one) else {
-                return Vec::new();
-            };
-            let samples = explore(|amount| sampler.give(amount), decimals);
-            gas[usize::from(!zero_for_one)] = std::mem::take(&mut sampler.gas);
-            if let Some((amount, out)) = samples.get(samples.len() / 2) {
-                restless |= sampler.give_later(*amount) != Some(*out);
-            }
-            samples
-        });
+        let (state, samples, restless) = trace(bench, &self.pool, self.decimals.unwrap_or([18; 2]));
         // What the smallest and the largest swaps read. The rest read something in between.
         let mut reads = Vec::new();
         for (side, samples) in samples.iter().enumerate() {
@@ -203,11 +190,35 @@ impl Source {
                 .insert((address, slot), read(view, address, slot)?);
         }
         self.restless = restless;
-        let pool = SampledPool::new(samples).map(|pool| pool.with_gas(gas));
-        self.works = pool.is_some();
-        self.pool.state = pool.map_or(State::Unknown, |pool| State::Sampled(Arc::new(pool)));
+        self.works = matches!(state, State::Sampled(_));
+        self.pool.state = state;
         Ok(())
     }
+}
+
+/// Inputs tried, and what came out.
+type Samples = Vec<(u128, u128)>;
+
+/// A pool's curve both ways, or `Unknown` if it refuses every swap. Also the samples behind it,
+/// and whether time alone changes them.
+pub(crate) fn trace(bench: &Bench, pool: &Pool, decimals: [u32; 2]) -> (State, [Samples; 2], bool) {
+    let mut restless = false;
+    let mut gas = [Vec::new(), Vec::new()];
+    let samples = [true, false].map(|zero_for_one| {
+        let side = usize::from(!zero_for_one);
+        let Some(mut sampler) = bench.sampler(pool, zero_for_one) else {
+            return Vec::new();
+        };
+        let samples = explore(|amount| sampler.give(amount), decimals[side]);
+        gas[side] = std::mem::take(&mut sampler.gas);
+        if let Some((amount, out)) = samples.get(samples.len() / 2) {
+            restless |= sampler.give_later(*amount) != Some(*out);
+        }
+        samples
+    });
+    let traced = SampledPool::new(samples.clone()).map(|pool| pool.with_gas(gas));
+    let state = traced.map_or(State::Unknown, |pool| State::Sampled(Arc::new(pool)));
+    (state, samples, restless)
 }
 
 /// Finds inputs that tell a pool's curve, from a thousandth of a token up.
@@ -235,7 +246,7 @@ fn explore(mut give: impl FnMut(u128) -> Option<u128>, decimals: u32) -> Vec<(u1
             (None, Some((low, _))) => {
                 // The largest that fits lies in between.
                 let (mut low, mut high) = (*low, amount);
-                for _ in 0..4 {
+                for _ in 0..7 {
                     let middle = low + (high - low) / 2;
                     match give(middle) {
                         Some(sample) => {
@@ -283,7 +294,7 @@ impl NextBlock {
         (answer.len() == 32).then(|| U256::from_big_endian(&answer))
     }
 
-    fn decimals(&mut self, token: Address) -> Option<u32> {
+    pub(crate) fn decimals(&mut self, token: Address) -> Option<u32> {
         let decimals = self.word(token, DECIMALS)?;
         u32::try_from(decimals).ok().filter(|n| *n <= 36)
     }

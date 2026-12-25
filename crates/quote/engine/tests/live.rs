@@ -13,15 +13,15 @@ use ethrex_blockchain::{
 use ethrex_common::{
     Address, H256, U256,
     types::{
-        Block, BlockHeader, EIP1559Transaction, GenericTransaction, Genesis, GenesisAccount, Log,
-        MempoolTransaction, Transaction, TxKind,
+        AccountUpdate, Block, BlockHeader, EIP1559Transaction, GenericTransaction, Genesis,
+        GenesisAccount, Log, MempoolTransaction, Transaction, TxKind,
     },
     utils::keccak,
 };
 use ethrex_crypto::{Crypto, NativeCrypto};
 use ethrex_quote_engine::{
-    Ahead, AheadError, Exchange, Kind, Lacks, Order, Pool, QuoteEngine, SWAP_GAS, Snapshot, State,
-    Update, router,
+    Ahead, AheadError, Exchange, Kind, Lacks, MAKERS, MakerPrices, Order, Pool, QuoteEngine,
+    SWAP_GAS, Snapshot, State, Update, router,
 };
 use ethrex_storage::{EngineType, Store};
 use ethrex_vm::{Evm, ExecutionResult, backends::ExecutionGasCap};
@@ -402,7 +402,7 @@ impl Chain {
                 ),
                 0,
             ),
-            Kind::Curve { .. } | Kind::Fluid { .. } | Kind::Vault => {
+            Kind::Curve { .. } | Kind::Fluid { .. } | Kind::Vault | Kind::Maker => {
                 unreachable!("not in this test")
             }
         };
@@ -1535,6 +1535,154 @@ async fn quotes_of_relatives_of_v2_equal_real_swaps() {
             let weth = usize::from(pool.token1 == address(WETH));
             assert_eq!(now.most[weth], v2.most[weth] + 3 * E18);
         }
+    }
+}
+
+/// Market makers with the prices a builder had for the next block, against what mainnet's own
+/// node answered for the same swaps.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn makers_give_what_mainnet_says() {
+    let file: Value =
+        serde_json::from_slice(&std::fs::read(format!("{DATA}makers.json")).unwrap()).unwrap();
+    let word = |s: &str| U256::from_str_radix(s.trim_start_matches("0x"), 16).unwrap();
+    let mut genesis = genesis();
+    // Metric's prices are signed for a chain.
+    genesis.config.chain_id = 1;
+    genesis.timestamp = file["timestamp"].as_u64().unwrap();
+    for factory in [
+        "5c69bee701ef814a2b6a3edd4b1652cb9cc5aa6f",
+        "1f98431c8ad98523631ae4a59f267346ea31f984",
+        V4_MANAGER,
+        V4_POSITIONS,
+    ] {
+        let account = genesis.alloc.get_mut(&address(factory)).unwrap();
+        account.storage.clear();
+    }
+    for a in file["accounts"].as_array().unwrap() {
+        let storage = a["storage"].as_object().unwrap().iter();
+        let storage = storage.map(|(slot, value)| (word(slot), number(value)));
+        let place = address(unhex(&a["address"]));
+        if let Some(token) = genesis.alloc.get_mut(&place) {
+            token.storage.extend(storage);
+            continue;
+        }
+        let account = GenesisAccount {
+            code: hex::decode(unhex(&a["code"])).unwrap().into(),
+            storage: storage.collect(),
+            balance: number(&a["balance"]),
+            nonce: 1,
+        };
+        genesis.alloc.insert(place, account);
+    }
+    for (token, slot, decimals) in [(WETH, 2, 18), (USDC, 6, 6)] {
+        let token = genesis.alloc.get_mut(&address(token)).unwrap();
+        token.storage.insert(U256::from(slot), U256::from(decimals));
+    }
+    let mut changes: BTreeMap<Address, AccountUpdate> = BTreeMap::new();
+    // The chain here starts at the block before.
+    let mut prices = MakerPrices {
+        number: 1,
+        time: 0,
+        changes: Vec::new(),
+    };
+    for venue in file["feed"]["result"]["venues"].as_array().unwrap() {
+        prices.time = 1_606_824_023 + 12 * venue["slot"].as_u64().unwrap();
+        for (account, change) in venue["stateOverride"].as_object().unwrap() {
+            let account = address(account.trim_start_matches("0x"));
+            let update = changes
+                .entry(account)
+                .or_insert_with(|| AccountUpdate::new(account));
+            for (slot, value) in change["stateDiff"].as_object().unwrap() {
+                let slot = H256(word(slot).to_big_endian());
+                update.added_storage.insert(slot, number(value));
+            }
+        }
+    }
+    prices.changes = changes.into_values().collect();
+    // The builder has no say over tokens: this would leave USDC without decimals.
+    let mut bad = AccountUpdate::new(address(USDC));
+    bad.added_storage
+        .insert(H256::from_low_u64_be(6), U256::zero());
+    prices.changes.push(bad);
+    let dir = tempfile::tempdir().unwrap();
+    let chain = Chain::new(dir.path(), genesis).await;
+    let engine = QuoteEngine::new(chain.store.clone(), &[(address(USDC), address(WETH))]);
+    engine.update().unwrap();
+    assert!(engine.snapshot().unwrap().pools.is_empty());
+    assert!(engine.makers().is_none());
+    let late = MakerPrices {
+        number: 2,
+        ..prices.clone()
+    };
+    assert!(matches!(
+        engine.price_makers(&late),
+        Err(AheadError::OtherBlock(2))
+    ));
+    let t = Instant::now();
+    let makers = engine.price_makers(&prices).unwrap();
+    println!(
+        "{} makers priced in {:?}",
+        makers.snapshot.pools.len(),
+        t.elapsed()
+    );
+    assert!(Arc::ptr_eq(&engine.makers().unwrap(), &makers));
+    let pools = &makers.snapshot.pools;
+    let (mut close, mut refused, mut worst) = (0, 0, 0.0f64);
+    let mut best: BTreeMap<(Address, u128), u128> = BTreeMap::new();
+    for answer in file["answers"].as_array().unwrap() {
+        let maker = address(unhex(&answer["maker"]));
+        let token_in = address(unhex(&answer["tokenIn"]));
+        let amount_in = number(&answer["amount"]).as_u128();
+        let theirs = answer["out"].as_str().map_or(0, |out| word(out).as_u128());
+        let name = MAKERS.iter().find(|m| m.1 == maker).unwrap().0;
+        let Some(pool) = pools.iter().find(|pool| pool.address == maker) else {
+            // It takes prices for one block number only, and this chain starts at zero.
+            assert_eq!(name, "stelaxis");
+            continue;
+        };
+        let Some(ours) = pool.quote(amount_in, pool.token0 == token_in) else {
+            // Kipseli fills one more, at a price far below everybody's.
+            assert!(theirs == 0 || (name, amount_in) == ("kipseli", 300_000_000_000));
+            refused += 1;
+            continue;
+        };
+        let off = (ours as f64 / theirs as f64 - 1.0).abs();
+        assert!(off < 1e-4, "{name} {amount_in}: {ours}, not {theirs}");
+        worst = worst.max(off);
+        close += 1;
+        let best = best.entry((token_in, amount_in)).or_default();
+        *best = theirs.max(*best);
+    }
+    println!("{close} quotes at most {worst:.1e} off, {refused} refused");
+    assert_eq!((close, refused), (37, 13));
+    // Whole swaps, which can split over several makers.
+    for ((token_in, amount_in), best) in best {
+        let order = Order {
+            token_in,
+            token_out: address(if token_in == address(WETH) {
+                USDC
+            } else {
+                WETH
+            }),
+            amount_in,
+            gas_price: 0.0,
+            sender: None,
+            recipient: None,
+            slippage: 2,
+            deadline: None,
+        };
+        let swap = engine.swap_after(&order, &makers).unwrap();
+        let gain = swap.amount_out as f64 / best as f64 - 1.0;
+        println!(
+            "{amount_in}: {} makers give {:.2} bps more than the best alone, {} gas, {} expected",
+            swap.route.legs.len(),
+            gain * 1e4,
+            swap.gas,
+            swap.route.gas + SWAP_GAS
+        );
+        assert!(gain > -1e-4);
+        // Without the prices nobody fills it.
+        assert!(engine.swap(&order).is_err());
     }
 }
 
