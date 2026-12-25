@@ -46,7 +46,9 @@ ethrex ... --quote.makers https://eu.data.titanbuilder.xyz/data
 The node then runs swaps in those contracts with the new prices in place, as for other pools with rules of their own. Tests compare the quotes with mainnet's answers for six makers: at most 0.01% off.
 
 - Off by default, and each request has to ask with `makers: true`. If the node has no prices for the next block, it quotes without them.
-- `makerPrices: true` in the answer means the route needs those prices. **The swap then only fills in a block that has them**, which Titan builds. In other blocks it reverts and costs gas, unless the maker still trades on prices that satisfy `slippageBps`.
+- `makerPrices: true` in the answer means the route needs those prices. **The swap then only fills in a block that has them.** Titan built 51% of blocks on 25 December 2026. In other blocks it mostly reverts and costs gas, unless the maker still trades on prices that satisfy `slippageBps`.
+- What they add, on two blocks of that day, over the best route through 145 pools. Mean over eight pairs of WETH, WBTC, USDC and USDT, after gas at the block's price: 1.5 bps for $1,000, 2.5 for $10,000, 5.8 for $100,000 and 25 for $1,000,000. Next to nothing between USDC and USDT. The 145 pools leave out Curve's pools for unequal tokens, Balancer, Maverick and V4 pools with swap hooks.
+- Makers trade in some blocks of other builders too: of 600 blocks in a row, 58% of Titan's had such a trade, 55% of BuilderNet's and 10% of the rest. Which prices those blocks had is not known ahead.
 - The feed can only change the makers' own contracts here. Changes to tokens, pools or the router are ignored.
 
 ## The router
