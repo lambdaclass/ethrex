@@ -35,10 +35,10 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-e7204469.js";
+            window.path_to_searchindex_js = "searchindex-41655cef.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="toc-df19f004.js"></script>
+        <script src="toc-729aa928.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -1686,6 +1686,7 @@ docker compose up
 <tr><td><code>[sync]</code></td><td><code>mode</code>, <code>snap_version</code>, <code>history_chain</code>, <code>history_transactions</code></td><td><code>snap_version</code> accepts <code>"auto"</code> (default), <code>"1"</code>, or <code>"2"</code>, and is overridden by <code>--snap-version</code> / <code>ETHREX_SNAP_VERSION</code>; <code>history_chain</code> accepts <code>"off"</code>, <code>"postmerge"</code>, <code>"all"</code>, or a block number.</td></tr>
 <tr><td><code>[p2p]</code></td><td><code>disabled</code>, <code>addr</code>, <code>nat_extip</code>, <code>port</code>, <code>discovery_port</code>, <code>discv4</code>, <code>discv5</code>, <code>bootnodes</code>, <code>target_peers</code>, <code>tx_broadcasting_interval_ms</code>, <code>lookup_interval_ms</code>, <code>blob_sampling</code>, <code>blob_eager_provider</code></td><td>Ports are validated as <code>u16</code>; intervals must be <code>&gt; 0</code>.</td></tr>
 <tr><td><code>[rpc]</code></td><td><code>http_addr</code>, <code>http_port</code>, <code>http_api</code>, <code>gas_cap</code>, <code>ws_enabled</code>, <code>ws_addr</code>, <code>ws_port</code>, <code>ipc_path</code>, <code>max_blocks_per_filter</code>, <code>max_logs_per_response</code>, <code>max_log_query_work</code>, <code>log_query_work_budget</code>, <code>authrpc_addr</code>, <code>authrpc_port</code>, <code>authrpc_jwtsecret</code>, <code>authrpc_max_inflight_body_size</code></td><td><code>http_api</code> rejects <code>"engine"</code>; <code>authrpc_max_inflight_body_size &gt;= 134217728</code> (128 MiB).</td></tr>
+<tr><td><code>[stream]</code></td><td><code>enabled</code>, <code>socket</code>, <code>buffer_blocks</code>, <code>max_subscribers</code></td><td>Out-of-process NDJSON Unix domain socket stream (<code>buffer_blocks</code> in <code>1..=4096</code>, <code>max_subscribers</code> in <code>1..=1024</code>; no stream allocations or locks when disabled).</td></tr>
 <tr><td><code>[metrics]</code></td><td><code>enabled</code>, <code>addr</code>, <code>port</code>, <code>profiling</code></td><td><code>profiling = true</code> requires effective <code>enabled = true</code>.</td></tr>
 <tr><td><code>[builder]</code></td><td><code>extra_data</code>, <code>gas_limit</code>, <code>max_blobs</code></td><td><code>max_blobs &gt;= 1</code>.</td></tr>
 <tr><td><code>[runtime]</code></td><td><code>rayon_threads</code>, <code>tokio_threads</code></td><td>Each <code>&gt;= 1</code>; overridden by <code>RAYON_NUM_THREADS</code> / <code>RAYON_RS_NUM_CPUS</code> and <code>TOKIO_WORKER_THREADS</code>.</td></tr>
@@ -1849,7 +1850,7 @@ ethrex doctor --datadir /var/lib/ethrex --json
 <tr><th>Category</th><th>Environment Variables</th><th>Status / Migration Plan</th></tr>
 </thead>
 <tbody>
-<tr><td><strong>CLI &amp; runtime</strong></td><td>All CLI-backed <code>ETHREX_*</code> flags, <code>RAYON_NUM_THREADS</code>, <code>RAYON_RS_NUM_CPUS</code>, <code>TOKIO_WORKER_THREADS</code></td><td><strong>Available in <code>ethrex.toml</code></strong> (<code>[node]</code>, <code>[mempool]</code>, <code>[storage]</code>, <code>[sync]</code>, <code>[p2p]</code>, <code>[rpc]</code>, <code>[metrics]</code>, <code>[builder]</code>, <code>[runtime]</code>). Existing CLI-backed env vars remain first-class overrides (not deprecated).</td></tr>
+<tr><td><strong>CLI &amp; runtime</strong></td><td>All CLI-backed <code>ETHREX_*</code> flags, <code>RAYON_NUM_THREADS</code>, <code>RAYON_RS_NUM_CPUS</code>, <code>TOKIO_WORKER_THREADS</code></td><td><strong>Available in <code>ethrex.toml</code></strong> (<code>[node]</code>, <code>[mempool]</code>, <code>[storage]</code>, <code>[sync]</code>, <code>[p2p]</code>, <code>[rpc]</code>, <code>[metrics]</code>, <code>[stream]</code>, <code>[builder]</code>, <code>[runtime]</code>). Existing CLI-backed env vars remain first-class overrides (not deprecated).</td></tr>
 <tr><td><strong>EthrexDB storage tuning</strong></td><td><code>ETHREXDB_CACHE_BYTES</code>, <code>ETHREXDB_WORKERS</code>, <code>ETHREXDB_IO_BACKEND</code>, <code>ETHREXDB_DIRECT_IO</code>, <code>ETHREXDB_CODE_SLAB</code>, <code>ETHREXDB_CODE_SLAB_PATH</code>, <code>ETHREXDB_LIDX</code>, <code>ETHREXDB_AUTO_SFLT</code>, <code>ETHREXDB_SFLT_PATH</code>, <code>ETHREXDB_PIN_BASE_SNAPSHOT</code>, <code>ETHREXDB_FLAT_CACHE_MIB</code>, <code>ETHREXDB_TIGHT_STREAM</code>, <code>ETHREX_IRA_ARENA</code></td><td><strong>Deprecated in <code>v35.0.0</code></strong> (once-per-process warning + <code>ethrex doctor</code> migration snippet). Migrate to <code>[storage.ethrexdb]</code> in <code>ethrex.toml</code>. Legacy override precedence remains active for backward compatibility.</td></tr>
 <tr><td><strong>Fleet self-healing</strong></td><td><code>ETHREX_AUTO_RESET_ON_MISMATCH</code>, <code>ETHREX_AUTO_RESET_ON_CORRUPT</code>, <code>ETHREX_MAX_BOOT_FAILURES</code>, <code>ETHREX_DATA_EPOCH</code></td><td><strong>Deprecated in <code>v35.0.0</code></strong> (once-per-process warning + <code>ethrex doctor</code> migration snippet). Migrate to <code>[storage.self_heal]</code> in <code>ethrex.toml</code>. Legacy override precedence remains active for backward compatibility.</td></tr>
 <tr><td><strong>Legacy RocksDB tuning</strong></td><td><code>ETHREX_ROCKSDB_LOW_COMPACTION_PRIORITY</code>, <code>ETHREX_ROCKSDB_DIRECT_COMPACTION</code>, <code>ETHREX_ROCKSDB_STATISTICS</code>, <code>ETHREX_ROCKSDB_BLOCK_CACHE_ENTRY_CHARGE</code>, <code>ETHREX_ROCKSDB_RIBBON_FILTER</code></td><td><strong>Deprecated</strong> (once-per-process warning + <code>ethrex doctor</code> notice); scheduled for retirement alongside RocksDB removal rather than adding new TOML surface.</td></tr>
@@ -2023,6 +2024,172 @@ cast rpc anvil_reset
 <li><strong>Zero-write datadir mount:</strong> <code>Store::open_read_only</code> wraps the backend in a fail-closed <code>ReadOnlyBackend</code>, sets <code>read_only = true</code>, spawns zero background writer threads (<code>flatkeyvalue_generator</code> / <code>persist_worker</code>), suppresses read-path write backfills and shutdown flushes, and opens EthrexDB files strictly <code>O_RDONLY</code>. Existing <code>.ethrex_datadir.lock</code> files are opened strictly <code>O_RDONLY</code> (writable legacy datadirs that lack <code>.ethrex_datadir.lock</code> initialize the 0-byte coordination file without modifying any DB file; non-writable directories lacking <code>.ethrex_datadir.lock</code> fail closed).</li>
 <li><strong>Live-writer mutual exclusion:</strong> <code>Store::open_read_only</code> acquires a shared OS lock (<code>LOCK_SH</code>) on <code>.ethrex_datadir.lock</code> (plus <code>ethrexdb.dat</code> and <code>ethrexdb.code</code> on EthrexDB) and keeps it held until the store and all escaping read views drop. Unlimited concurrent <code>ethrex fork --datadir</code> mounts succeed simultaneously, while any concurrent participating <code>ethrex</code> writer, direct <code>Store::new</code>, or startup self-heal/migration (<code>LOCK_EX</code>) fails closed immediately. <em>(If mounting a legacy RocksDB datadir previously opened by an older binary that only held RocksDB’s native <code>LOCK</code> file, stop that writer before mounting.)</em></li>
 <li><strong>Hardened RPC perimeter:</strong> Binds strictly to <code>127.0.0.1</code> by default, rejects non-loopback binds without Bearer authentication (unless <code>--insecure-allow-remote</code> is explicitly passed), enforces <code>Host</code> header DNS-rebinding protection and strict CORS rejection by default, and protects <code>--fork-url</code> against SSRF.</li>
+</ol>
+<div style="break-before: page; page-break-before: always;"></div><link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.4/dist/katex.min.css">
+<h1 id="ethrex-streams-out-of-process-execution-stream"><a class="header" href="#ethrex-streams-out-of-process-execution-stream">Ethrex Streams (Out-of-Process Execution Stream)</a></h1>
+<p><code>Ethrex Streams</code> is a <strong>reorg-aware, out-of-process execution stream</strong> built into <code>ethrex</code> (with zero allocations, clones, locks, or witness/BAL changes on the hot path when disabled) — an out-of-process alternative to Reth ExEx that lets indexers, MEV monitors, bridges, analytics pipelines, and custom services consume live canonical blocks, receipts, logs, and exact post-execution <code>AccountUpdate</code> state diffs over a local Unix domain socket <strong>without linking into <code>ethrex</code>, without blocking <code>engine_newPayload</code> / <code>forkchoice_update</code>, and in any programming language</strong>.</p>
+<hr>
+<h2 id="quick-start-2"><a class="header" href="#quick-start-2">Quick Start</a></h2>
+<h3 id="1-enable-the-stream-server-on-ethrex"><a class="header" href="#1-enable-the-stream-server-on-ethrex">1. Enable the stream server on <code>ethrex</code></a></h3>
+<p><strong>Via CLI flags:</strong></p>
+<pre><code class="language-sh">ethrex \
+  --network mainnet \
+  --datadir /var/lib/ethrex \
+  --stream.enabled \
+  --stream.socket /var/lib/ethrex/mainnet/ethrex-stream.sock
+</code></pre>
+<p>If <code>--stream.socket</code> is omitted on a persistent datadir, it defaults to <code>&lt;effective_datadir&gt;/ethrex-stream.sock</code>. (When using <code>--datadir memory</code>, pass <code>--stream.socket &lt;PATH&gt;</code> explicitly.)</p>
+<p><strong>Or via <code>ethrex.toml</code>:</strong></p>
+<pre><code class="language-toml">[stream]
+enabled = true
+socket = "/var/lib/ethrex/mainnet/ethrex-stream.sock"
+buffer_blocks = 256
+max_subscribers = 64
+</code></pre>
+<pre><code class="language-sh">ethrex --config /path/to/ethrex.toml
+</code></pre>
+<h3 id="2-connect-a-consumer"><a class="header" href="#2-connect-a-consumer">2. Connect a consumer</a></h3>
+<p>Run the stdlib-only Python3 consumer in <code>examples/streams/subscribe.py</code>:</p>
+<pre><code class="language-sh">python3 examples/streams/subscribe.py \
+  --socket /var/lib/ethrex/mainnet/ethrex-stream.sock
+</code></pre>
+<p>Or replay recent blocks from a specific block number inside the ring buffer:</p>
+<pre><code class="language-sh">python3 examples/streams/subscribe.py \
+  --socket /var/lib/ethrex/mainnet/ethrex-stream.sock \
+  --from-block 21000000
+</code></pre>
+<hr>
+<h2 id="cli--ethrextoml-options"><a class="header" href="#cli--ethrextoml-options">CLI &amp; <code>ethrex.toml</code> Options</a></h2>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>CLI Flag</th><th><code>ethrex.toml</code> Key</th><th>Default</th><th>Description</th></tr>
+</thead>
+<tbody>
+<tr><td><code>--stream.enabled</code></td><td><code>stream.enabled</code></td><td><code>false</code></td><td>Enable the Ethrex Streams Unix domain socket server (no stream allocations, clones, or locks when disabled).</td></tr>
+<tr><td><code>--stream.socket</code></td><td><code>stream.socket</code></td><td><code>&lt;datadir&gt;/ethrex-stream.sock</code></td><td>Unix domain socket path (created with <code>0600</code> owner-only permissions; stale sockets are cleaned up safely while live sockets fail closed).</td></tr>
+<tr><td><code>--stream.buffer-blocks</code></td><td><code>stream.buffer_blocks</code></td><td><code>256</code></td><td>Number of recent canonical blocks retained in the in-memory replay ring buffer (<code>1..=4096</code>).</td></tr>
+<tr><td><code>--stream.max-subscribers</code></td><td><code>stream.max_subscribers</code></td><td><code>64</code></td><td>Maximum concurrent connected stream subscribers (<code>1..=1024</code>).</td></tr>
+</tbody>
+</table>
+</div>
+<p>Precedence follows standard <code>ethrex</code> rules: <strong>explicit CLI flags &gt; <code>ethrex.toml</code> &gt; typed defaults</strong>.</p>
+<hr>
+<h2 id="ndjson-wire-protocol-v1"><a class="header" href="#ndjson-wire-protocol-v1">NDJSON Wire Protocol (v1)</a></h2>
+<p>Communication uses newline-delimited JSON (<code>NDJSON</code>) over the Unix domain socket.</p>
+<h3 id="1-client-handshake-single-ndjson-line--16-kib-5-s-timeout"><a class="header" href="#1-client-handshake-single-ndjson-line--16-kib-5-s-timeout">1. Client Handshake (single NDJSON line, <code>&lt;= 16 KiB</code>, <code>5 s</code> timeout)</a></h3>
+<p>Each message MUST be serialized on a single line terminated by <code>\n</code>:</p>
+<pre><code class="language-json">{"type":"subscribe","fromBlock":21000000,"includeReceipts":true,"includeLogs":true,"includeStateDiffs":true}
+</code></pre>
+<ul>
+<li><code>fromBlock</code> (optional): replay buffered canonical events starting from this block number, then seamlessly continue with live events (zero dropped reorgs, zero gap, zero duplicate <code>seq</code>). Passing <code>fromBlock == headBlockNumber + 1</code> starts live-only streaming from the next block (<code>replayedEvents: 0</code>, skipping retained historical/shortening-reorg events because the consumer already holds canonical state through <code>headBlockNumber</code>). Omit or set <code>null</code> for live-only streaming. Values older than <code>earliestBufferedBlock</code> or strictly greater than <code>headBlockNumber + 1</code> fail closed with <code>from_block_out_of_range</code>.</li>
+<li><code>includeReceipts</code>, <code>includeLogs</code>, <code>includeStateDiffs</code> (optional, default <code>true</code>): toggle payload sections per subscriber to control bandwidth.</li>
+</ul>
+<h3 id="2-server-acknowledgement"><a class="header" href="#2-server-acknowledgement">2. Server Acknowledgement</a></h3>
+<pre><code class="language-json">{
+  "type": "subscribed",
+  "version": 1,
+  "chainId": 1,
+  "subscriberId": 1,
+  "headBlockNumber": 21000005,
+  "bufferBlocks": 256,
+  "replayedEvents": 6
+}
+</code></pre>
+<p>If <code>fromBlock</code> is outside the retained replay window (evicted or <code>&gt; head + 1</code>), the server fails closed and closes the connection:</p>
+<pre><code class="language-json">{
+  "type": "error",
+  "code": "from_block_out_of_range",
+  "message": "requested fromBlock 20999000 is outside retained replay buffer",
+  "earliestBufferedBlock": 20999750,
+  "headBlockNumber": 21000005
+}
+</code></pre>
+<h3 id="3-canonical-commit-event-chain_committed"><a class="header" href="#3-canonical-commit-event-chain_committed">3. Canonical Commit Event (<code>chain_committed</code>)</a></h3>
+<p>Emitted after canonical fork-choice persistence succeeds with <code>reorg_depth == 0</code> (each NDJSON event frame is streamed directly through a reusable <code>64 KiB</code> per-connection chunk buffer with incremental <code>64 MiB</code> frame size enforcement and a <code>10 s</code> end-to-end encode + write + flush deadline):</p>
+<pre><code class="language-json">{
+  "type": "chain_committed",
+  "seq": 42,
+  "blocks": [
+    {
+      "number": 21000006,
+      "hash": "0x...",
+      "parentHash": "0x...",
+      "stateRoot": "0x...",
+      "receiptsRoot": "0x...",
+      "timestamp": 1730000012,
+      "gasLimit": 30000000,
+      "gasUsed": 15000000,
+      "baseFeePerGas": 1000000000,
+      "coinbase": "0x...",
+      "transactionCount": 1,
+      "transactionHashes": ["0x..."],
+      "receipts": [
+        {
+          "txIndex": 0,
+          "txHash": "0x...",
+          "succeeded": true,
+          "cumulativeGasUsed": 21000,
+          "logCount": 1
+        }
+      ],
+      "logs": [
+        {
+          "txIndex": 0,
+          "txHash": "0x...",
+          "logIndex": 0,
+          "address": "0x...",
+          "topics": ["0x..."],
+          "data": "0x..."
+        }
+      ],
+      "stateDiffs": [
+        {
+          "address": "0x...",
+          "removed": false,
+          "removedStorage": false,
+          "nonce": 5,
+          "balance": "0x...",
+          "codeHash": "0x...",
+          "code": "0x6080...",
+          "storage": {
+            "0x0000000000000000000000000000000000000000000000000000000000000001": "0x2a"
+          }
+        }
+      ]
+    }
+  ]
+}
+</code></pre>
+<p><strong><code>stateDiffs</code> availability contract:</strong> Locally executed blocks whose staged/cached diffs are retained emit exact post-execution <code>AccountUpdate</code> arrays (<code>[...]</code> — empty array <code>[]</code> when a block had no state changes). Optional fields such as <code>code</code> are emitted only when present (for example, contract deployment). When a block’s execution diffs were evicted from the bounded in-memory caches or the block is reconstructed from cold <code>Store</code> fallback (for example, reverting a historical block committed before a restart), <code>stateDiffs</code> is explicitly <code>null</code> rather than <code>[]</code> so consumers never confuse unavailable diffs with zero state changes.</p>
+<p><strong>External canonical updates &amp; fail-closed resync:</strong> If canonical state jumps via full sync, snap sync, an indeterminate commit, or missing historical block data, Streams clears its replay ring and emits <code>lagged</code> to all connected subscribers so consumers resynchronize cleanly.</p>
+<h3 id="4-canonical-reorg-event-chain_reorged"><a class="header" href="#4-canonical-reorg-event-chain_reorged">4. Canonical Reorg Event (<code>chain_reorged</code>)</a></h3>
+<p>Emitted after canonical fork-choice persistence succeeds across a branch switch (<code>reorg_depth &gt; 0</code>):</p>
+<pre><code class="language-json">{
+  "type": "chain_reorged",
+  "seq": 43,
+  "commonAncestorNumber": 21000004,
+  "commonAncestorHash": "0x...",
+  "reverted": [ "... descending: [old_tip ..= common_ancestor + 1] ..." ],
+  "committed": [ "... ascending: [common_ancestor + 1 ..= new_tip] ..." ]
+}
+</code></pre>
+<p>Consumers unwind <code>reverted</code> in order and then apply <code>committed</code> in order.</p>
+<h3 id="5-slow-subscriber-backpressure-lagged"><a class="header" href="#5-slow-subscriber-backpressure-lagged">5. Slow Subscriber Backpressure (<code>lagged</code>)</a></h3>
+<pre><code class="language-json">{
+  "type": "lagged",
+  "reason": "subscriber fell behind bounded event queue or replay continuity reset; reconnect and resync",
+  "headBlockNumber": 21000010
+}
+</code></pre>
+<p><code>headBlockNumber</code> is nullable (<code>u64 | null</code>, for example <code>null</code> if storage entered an indeterminate state). Delivery of the <code>lagged</code> notice is best-effort under the per-frame write timeout if the subscriber’s socket buffer is stalled or already closed; incremental chunked streaming can also close the socket mid-frame on timeout or frame-size overflow, so consumers MUST discard any unterminated trailing line without a <code>\n</code> delimiter and treat both <code>lagged</code> and unexpected EOF as a signal to reconnect and resync.</p>
+<hr>
+<h2 id="safety--performance-guarantees"><a class="header" href="#safety--performance-guarantees">Safety &amp; Performance Guarantees</a></h2>
+<ol>
+<li><strong>Minimal disabled-path cost:</strong> <code>Blockchain</code> stores <code>OnceLock&lt;Arc&lt;StreamHub&gt;&gt;</code>. When <code>--stream.enabled</code> is <code>false</code> (default), <code>engine_newPayload</code> and <code>forkchoice_update</code> execute only <code>OnceLock::get()</code> branch checks with zero stream allocations, zero stream clones, zero stream locks, zero channel operations, and unchanged witness/BAL behavior.</li>
+<li><strong>Decoupled bounded publisher:</strong> Confirmed FCU transitions are enqueued from inside <code>Store</code>’s cancellation-safe commit callback via O(1) non-blocking <code>try_send</code> into a bounded ingestion queue. A dedicated background dispatcher resolves block data off the async executor and fans out via bounded per-subscriber event and byte queues (<code>try_send</code>), marking slow subscribers <code>lagged</code> and disconnecting them without stalling FCU.</li>
+<li><strong>Bounded memory &amp; chunked streaming:</strong> Staging cache, canonical cache, replay ring, and per-subscriber queues enforce strict count and conservative byte budgets. Each connection streams JSON directly through a single reusable <code>&lt;= 64 KiB</code> chunk buffer with incremental <code>64 MiB</code> per-frame size enforcement and cooperative runtime yielding — zero whole-frame allocations, zero blocking encoder pools, and complete isolation so stalled subscribers cannot starve healthy subscribers.</li>
+<li><strong>Socket hygiene:</strong> The Unix socket acquires a non-blocking exclusive sibling lockfile (<code>.&lt;socket&gt;.lock</code>, <code>0600</code>) to serialize concurrent startups on fresh or stale paths, is staged inside a private <code>0700</code> directory, <code>chmod 0600</code> before exposure, refuses symlinks, non-socket files, or live listeners (bounded 500 ms probe), validates <code>sun_path</code> length, and unlinks only its own <code>(dev, ino)</code> inode on shutdown before releasing its lock.</li>
 </ol>
 <div style="break-before: page; page-break-before: always;"></div><link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.4/dist/katex.min.css">
 <h1 id="monitoring-and-metrics"><a class="header" href="#monitoring-and-metrics">Monitoring and Metrics</a></h1>
@@ -15343,7 +15510,7 @@ Here they mention two different solutions that we have to implement in order to 
 <div style="break-before: page; page-break-before: always;"></div><link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.4/dist/katex.min.css">
 <h1 id="interactive-repl"><a class="header" href="#interactive-repl">Interactive REPL</a></h1>
 <p>The ethrex REPL is an interactive Read-Eval-Print Loop for Ethereum JSON-RPC. It lets you query any Ethereum node directly from your terminal using a concise <code>namespace.method</code> syntax.</p>
-<h2 id="quick-start-2"><a class="header" href="#quick-start-2">Quick Start</a></h2>
+<h2 id="quick-start-3"><a class="header" href="#quick-start-3">Quick Start</a></h2>
 <pre><code class="language-bash"># Via the ethrex binary
 ethrex repl
 
@@ -15636,7 +15803,7 @@ P2P options:
 
       --syncmode &lt;SYNC_MODE&gt;
           Can be either "full" or "snap" with "snap" as default value.
-          
+
           [env: ETHREX_SYNCMODE=]
           [default: snap]
 
@@ -15648,13 +15815,13 @@ P2P options:
 
       --history.chain &lt;HISTORY_CHAIN&gt;
           Optionally backfill historical block bodies and receipts after snap sync so the node can serve historical block, transaction, receipt and log queries. One of "off" (default: headers-only below the pivot), "postmerge" (backfill down to the merge block), "all" (as far back as receipts are decodable — down to the Byzantium block, not genesis — best-effort as many peers no longer serve pre-merge history), or an explicit BLOCK NUMBER to backfill down to only that block — use this to keep a recent slice of history instead of everything back to the merge. A block number below the merge block is honoured but is best-effort like "all", and anything below Byzantium is clamped up to it. Enabling this adds substantial disk usage. It does not enable historical state queries (this is not an archive node).
-          
+
           [env: ETHREX_HISTORY_CHAIN=]
           [default: off]
 
       --history.transactions &lt;BLOCKS&gt;
           Blocks of backfilled history to keep the transaction index for (0 = the entire backfilled range).
-          
+
           [env: ETHREX_HISTORY_TRANSACTIONS=]
           [default: 0]
 
@@ -15663,64 +15830,64 @@ P2P options:
 
       --p2p.addr &lt;ADDRESS&gt;
           The address to bind P2P sockets to. Defaults to the local IP. Use 0.0.0.0 (IPv4) or :: (IPv6) to listen on all interfaces. See also --nat.extip to announce a different external address.
-          
+
           [env: ETHREX_P2P_ADDR=]
 
       --nat.extip &lt;IP&gt;
           The IP address advertised to other nodes via discovery and ENR. Use this when the node is behind NAT and --p2p.addr is a private/unspecified address. Defaults to the value of --p2p.addr (or the auto-detected local IP if neither is set).
-          
+
           [env: ETHREX_P2P_NAT_EXTIP=]
 
       --p2p.port &lt;PORT&gt;
           TCP port for the P2P protocol.
-          
+
           [env: ETHREX_P2P_PORT=]
           [default: 30303]
 
       --discovery.port &lt;PORT&gt;
           UDP port for P2P discovery.
-          
+
           [env: ETHREX_P2P_DISCOVERY_PORT=]
           [default: 30303]
 
       --p2p.discv4 &lt;DISCV4_ENABLED&gt;
           Enable discv4 discovery.
-          
+
           [default: true]
           [possible values: true, false]
 
       --p2p.discv5 &lt;DISCV5_ENABLED&gt;
           Enable discv5 discovery.
-          
+
           [default: true]
           [possible values: true, false]
 
       --p2p.tx-broadcasting-interval &lt;INTERVAL_MS&gt;
           Transaction Broadcasting Time Interval (ms) for batching transactions before broadcasting them.
-          
+
           [env: ETHREX_P2P_TX_BROADCASTING_INTERVAL=]
           [default: 1000]
 
       --p2p.target-peers &lt;MAX_PEERS&gt;
           Max amount of connected peers.
-          
+
           [env: ETHREX_P2P_TARGET_PEERS=]
           [default: 100]
 
       --p2p.lookup-interval &lt;INITIAL_LOOKUP_INTERVAL&gt;
           Initial time interval (ms) between RLPx connection attempts. Widens towards 600ms as the target peer count is approached.
-          
+
           [env: ETHREX_P2P_LOOKUP_INTERVAL=]
           [default: 100]
 
       --blob-sampling
           Enable EIP-8070 PeerDAS blob sampling (sampler/provider state machine). Disabled by default; when off the node always acts as provider (p=1.0).
-          
+
           [env: ETHREX_BLOB_SAMPLING=]
 
       --blob-eager-provider
           EIP-8070: always act as provider (p=1.0) for every blob tx, bypassing the pseudo-random role decision. Implies --blob-sampling. Not needed for validators: eager mode latches on permanently the first time the CL requests a payload build.
-          
+
           [env: ETHREX_BLOB_EAGER_PROVIDER=]
 
 Storage options:
@@ -15732,30 +15899,47 @@ Storage options:
 
       --rocksdb.block-cache-size &lt;BYTES&gt;
           RocksDB shared block cache size in bytes, the effective ceiling on RocksDB's resident memory. Defaults to 40% of the memory available to the process (physical or cgroup limit, whichever is lower), clamped to 512 MiB..=12 GiB (..=8.5 GiB when that memory is 8 to 32 GiB; separately, the flat state cache defaults to 2 GiB on 8..&lt;28 GiB hosts, 3 GiB on 28..=32 GiB hosts, and 4 GiB on &gt;32 GiB hosts); where no limit can be detected (no readable /proc, e.g. outside Linux) it defaults to the 12 GiB ceiling.
-          
+
           [env: ETHREX_ROCKSDB_BLOCK_CACHE_SIZE=]
 
       --code-cache-size &lt;BYTES&gt;
           Byte budget of the in-memory bytecode cache. Defaults to 2 GiB, which holds ~29k max-size contracts, or 1.25 GiB when the memory available to the process is 8 to 32 GiB; the cache only grows with code that blocks actually load. Lower it on memory-constrained hosts, or raise it for workloads that keep reusing more distinct contracts than that.
-          
+
           [env: ETHREX_CODE_CACHE_SIZE=]
+
+Stream options:
+      --stream.enabled
+          Enable the out-of-process Ethrex Streams NDJSON Unix domain socket server (no stream allocations or locks when disabled).
+
+      --stream.socket &lt;SOCKET_PATH&gt;
+          Unix domain socket path for Ethrex Streams (defaults to &lt;datadir&gt;/ethrex-stream.sock; required when --datadir memory).
+
+      --stream.buffer-blocks &lt;BLOCKS&gt;
+          Number of recent canonical blocks retained in the in-memory replay ring buffer (1..=4096).
+
+          [default: 256]
+
+      --stream.max-subscribers &lt;SUBSCRIBERS&gt;
+          Maximum concurrent Ethrex Streams subscribers (1..=1024).
+
+          [default: 64]
 
 RPC options:
       --http.addr &lt;ADDRESS&gt;
           Listening address for the HTTP JSON-RPC server. Defaults to 127.0.0.1 so the endpoint is only reachable from localhost; pass 0.0.0.0 to bind on all interfaces (only recommended when the node sits behind a trusted firewall or reverse proxy).
-          
+
           [env: ETHREX_HTTP_ADDR=]
           [default: 127.0.0.1]
 
       --http.port &lt;PORT&gt;
           Listening port for the http rpc server.
-          
+
           [env: ETHREX_HTTP_PORT=]
           [default: 8545]
 
       --http.api &lt;NAMESPACES&gt;
           Comma-separated list of JSON-RPC namespaces exposed on the public HTTP and WebSocket endpoints. Defaults to `eth,net,web3`. Enable `admin`, `debug`, `txpool` or `testing` only when needed; the `engine` namespace is served on the authenticated RPC port and cannot be toggled here.
-          
+
           [env: ETHREX_HTTP_API=]
           [default: eth,net,web3]
 

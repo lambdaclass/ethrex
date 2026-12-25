@@ -34,10 +34,10 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-e7204469.js";
+            window.path_to_searchindex_js = "searchindex-41655cef.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="toc-df19f004.js"></script>
+        <script src="toc-729aa928.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -350,7 +350,7 @@ P2P options:
 
       --syncmode &lt;SYNC_MODE&gt;
           Can be either "full" or "snap" with "snap" as default value.
-          
+
           [env: ETHREX_SYNCMODE=]
           [default: snap]
 
@@ -362,13 +362,13 @@ P2P options:
 
       --history.chain &lt;HISTORY_CHAIN&gt;
           Optionally backfill historical block bodies and receipts after snap sync so the node can serve historical block, transaction, receipt and log queries. One of "off" (default: headers-only below the pivot), "postmerge" (backfill down to the merge block), "all" (as far back as receipts are decodable — down to the Byzantium block, not genesis — best-effort as many peers no longer serve pre-merge history), or an explicit BLOCK NUMBER to backfill down to only that block — use this to keep a recent slice of history instead of everything back to the merge. A block number below the merge block is honoured but is best-effort like "all", and anything below Byzantium is clamped up to it. Enabling this adds substantial disk usage. It does not enable historical state queries (this is not an archive node).
-          
+
           [env: ETHREX_HISTORY_CHAIN=]
           [default: off]
 
       --history.transactions &lt;BLOCKS&gt;
           Blocks of backfilled history to keep the transaction index for (0 = the entire backfilled range).
-          
+
           [env: ETHREX_HISTORY_TRANSACTIONS=]
           [default: 0]
 
@@ -377,64 +377,64 @@ P2P options:
 
       --p2p.addr &lt;ADDRESS&gt;
           The address to bind P2P sockets to. Defaults to the local IP. Use 0.0.0.0 (IPv4) or :: (IPv6) to listen on all interfaces. See also --nat.extip to announce a different external address.
-          
+
           [env: ETHREX_P2P_ADDR=]
 
       --nat.extip &lt;IP&gt;
           The IP address advertised to other nodes via discovery and ENR. Use this when the node is behind NAT and --p2p.addr is a private/unspecified address. Defaults to the value of --p2p.addr (or the auto-detected local IP if neither is set).
-          
+
           [env: ETHREX_P2P_NAT_EXTIP=]
 
       --p2p.port &lt;PORT&gt;
           TCP port for the P2P protocol.
-          
+
           [env: ETHREX_P2P_PORT=]
           [default: 30303]
 
       --discovery.port &lt;PORT&gt;
           UDP port for P2P discovery.
-          
+
           [env: ETHREX_P2P_DISCOVERY_PORT=]
           [default: 30303]
 
       --p2p.discv4 &lt;DISCV4_ENABLED&gt;
           Enable discv4 discovery.
-          
+
           [default: true]
           [possible values: true, false]
 
       --p2p.discv5 &lt;DISCV5_ENABLED&gt;
           Enable discv5 discovery.
-          
+
           [default: true]
           [possible values: true, false]
 
       --p2p.tx-broadcasting-interval &lt;INTERVAL_MS&gt;
           Transaction Broadcasting Time Interval (ms) for batching transactions before broadcasting them.
-          
+
           [env: ETHREX_P2P_TX_BROADCASTING_INTERVAL=]
           [default: 1000]
 
       --p2p.target-peers &lt;MAX_PEERS&gt;
           Max amount of connected peers.
-          
+
           [env: ETHREX_P2P_TARGET_PEERS=]
           [default: 100]
 
       --p2p.lookup-interval &lt;INITIAL_LOOKUP_INTERVAL&gt;
           Initial time interval (ms) between RLPx connection attempts. Widens towards 600ms as the target peer count is approached.
-          
+
           [env: ETHREX_P2P_LOOKUP_INTERVAL=]
           [default: 100]
 
       --blob-sampling
           Enable EIP-8070 PeerDAS blob sampling (sampler/provider state machine). Disabled by default; when off the node always acts as provider (p=1.0).
-          
+
           [env: ETHREX_BLOB_SAMPLING=]
 
       --blob-eager-provider
           EIP-8070: always act as provider (p=1.0) for every blob tx, bypassing the pseudo-random role decision. Implies --blob-sampling. Not needed for validators: eager mode latches on permanently the first time the CL requests a payload build.
-          
+
           [env: ETHREX_BLOB_EAGER_PROVIDER=]
 
 Storage options:
@@ -446,30 +446,47 @@ Storage options:
 
       --rocksdb.block-cache-size &lt;BYTES&gt;
           RocksDB shared block cache size in bytes, the effective ceiling on RocksDB's resident memory. Defaults to 40% of the memory available to the process (physical or cgroup limit, whichever is lower), clamped to 512 MiB..=12 GiB (..=8.5 GiB when that memory is 8 to 32 GiB; separately, the flat state cache defaults to 2 GiB on 8..&lt;28 GiB hosts, 3 GiB on 28..=32 GiB hosts, and 4 GiB on &gt;32 GiB hosts); where no limit can be detected (no readable /proc, e.g. outside Linux) it defaults to the 12 GiB ceiling.
-          
+
           [env: ETHREX_ROCKSDB_BLOCK_CACHE_SIZE=]
 
       --code-cache-size &lt;BYTES&gt;
           Byte budget of the in-memory bytecode cache. Defaults to 2 GiB, which holds ~29k max-size contracts, or 1.25 GiB when the memory available to the process is 8 to 32 GiB; the cache only grows with code that blocks actually load. Lower it on memory-constrained hosts, or raise it for workloads that keep reusing more distinct contracts than that.
-          
+
           [env: ETHREX_CODE_CACHE_SIZE=]
+
+Stream options:
+      --stream.enabled
+          Enable the out-of-process Ethrex Streams NDJSON Unix domain socket server (no stream allocations or locks when disabled).
+
+      --stream.socket &lt;SOCKET_PATH&gt;
+          Unix domain socket path for Ethrex Streams (defaults to &lt;datadir&gt;/ethrex-stream.sock; required when --datadir memory).
+
+      --stream.buffer-blocks &lt;BLOCKS&gt;
+          Number of recent canonical blocks retained in the in-memory replay ring buffer (1..=4096).
+
+          [default: 256]
+
+      --stream.max-subscribers &lt;SUBSCRIBERS&gt;
+          Maximum concurrent Ethrex Streams subscribers (1..=1024).
+
+          [default: 64]
 
 RPC options:
       --http.addr &lt;ADDRESS&gt;
           Listening address for the HTTP JSON-RPC server. Defaults to 127.0.0.1 so the endpoint is only reachable from localhost; pass 0.0.0.0 to bind on all interfaces (only recommended when the node sits behind a trusted firewall or reverse proxy).
-          
+
           [env: ETHREX_HTTP_ADDR=]
           [default: 127.0.0.1]
 
       --http.port &lt;PORT&gt;
           Listening port for the http rpc server.
-          
+
           [env: ETHREX_HTTP_PORT=]
           [default: 8545]
 
       --http.api &lt;NAMESPACES&gt;
           Comma-separated list of JSON-RPC namespaces exposed on the public HTTP and WebSocket endpoints. Defaults to `eth,net,web3`. Enable `admin`, `debug`, `txpool` or `testing` only when needed; the `engine` namespace is served on the authenticated RPC port and cannot be toggled here.
-          
+
           [env: ETHREX_HTTP_API=]
           [default: eth,net,web3]
 
