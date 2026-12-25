@@ -7,6 +7,7 @@
 use crate::{
     Kind, Pool, QuoteError, State,
     ask::NextBlock,
+    convert,
     load::{View, read},
     swap::Bench,
 };
@@ -91,6 +92,15 @@ impl Known {
                 if next.word(vault, ASSET) == Some(U256::from_big_endian(asset.as_bytes())) {
                     self.add(vault, [asset, vault], Kind::Vault);
                 }
+            }
+        }
+    }
+
+    /// Adds the contracts that turn one token of a pair into the other.
+    pub fn find_converters(&mut self, pairs: &[(Address, Address)]) {
+        for (a, b) in pairs {
+            for (address, tokens, kind) in convert::between(*a, *b) {
+                self.add(address, tokens, kind);
             }
         }
     }

@@ -43,6 +43,7 @@ const FLUID: u8 = 4;
 const VAULT: u8 = 5;
 const RING: u8 = 6;
 const MAKER: u8 = 7;
+const CONVERTER: u8 = 8;
 const FORWARD: u8 = 0x80;
 const LOAN: u8 = 0x40;
 
@@ -298,6 +299,7 @@ fn encode(pools: &[Pool], route: &Route, token_in: Address, amount_in: u128) -> 
             Kind::Fluid { .. } => (FLUID, 0, 0, Address::zero()),
             Kind::Vault => (VAULT, 0, 0, Address::zero()),
             Kind::Maker => (MAKER, 0, 0, Address::zero()),
+            Kind::Converter(how) => (CONVERTER, how as u32, 0, Address::zero()),
         };
         let has = held.entry(token).or_default();
         let planned = if leg.borrowed {

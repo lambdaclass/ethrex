@@ -114,6 +114,7 @@ impl Place {
             | Kind::Curve { .. }
             | Kind::Fluid { .. }
             | Kind::Vault
+            | Kind::Converter(_)
             | Kind::Maker => (index(0), [index(0); 3]),
         };
         Self {
@@ -146,9 +147,12 @@ pub(crate) fn price(view: &View, at: &Place) -> Result<Price, QuoteError> {
     // An `int24`: move its sign bit to the top, then shift back.
     let tick = ((low(slot0 >> 160, 24).low_u32() << 8) as i32) >> 8;
     let fees = match at.kind {
-        Kind::V2 { .. } | Kind::Curve { .. } | Kind::Fluid { .. } | Kind::Vault | Kind::Maker => {
-            [3_000; 2]
-        }
+        Kind::V2 { .. }
+        | Kind::Curve { .. }
+        | Kind::Fluid { .. }
+        | Kind::Vault
+        | Kind::Converter(_)
+        | Kind::Maker => [3_000; 2],
         Kind::V3 { fee, .. } => [fee; 2],
         Kind::V4 { .. } => v4_fees(
             low(slot0 >> 208, 24).low_u32(),

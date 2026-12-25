@@ -402,7 +402,11 @@ impl Chain {
                 ),
                 0,
             ),
-            Kind::Curve { .. } | Kind::Fluid { .. } | Kind::Vault | Kind::Maker => {
+            Kind::Curve { .. }
+            | Kind::Fluid { .. }
+            | Kind::Vault
+            | Kind::Converter(_)
+            | Kind::Maker => {
                 unreachable!("not in this test")
             }
         };
@@ -1683,6 +1687,108 @@ async fn makers_give_what_mainnet_says() {
         assert!(gain > -1e-4);
         // Without the prices nobody fills it.
         assert!(engine.swap(&order).is_err());
+    }
+}
+
+/// Staking and Sky's contracts, at the rates mainnet's own contracts told.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn converters_give_their_own_rates() {
+    const DAI: &str = "6b175474e89094c44da98b954eedeac495271d0f";
+    const USDS: &str = "dc035d45d973e3ec169d2276ddab16f1e407384f";
+    const WSTETH: &str = "7f39c581f595b53c5cb19bd0b3f8da6c935e2ca0";
+    const WEETH: &str = "cd5fe23c85820f7b72d0926fc9b05b43e359b7ee";
+    const RETH: &str = "ae78736cd615f374d3085123a210448e74fc6393";
+    let file: Value =
+        serde_json::from_slice(&std::fs::read(format!("{DATA}converters.json")).unwrap()).unwrap();
+    let mut genesis = genesis();
+    genesis.timestamp = file["timestamp"].as_u64().unwrap();
+    for factory in [
+        "5c69bee701ef814a2b6a3edd4b1652cb9cc5aa6f",
+        "1f98431c8ad98523631ae4a59f267346ea31f984",
+        V4_MANAGER,
+        V4_POSITIONS,
+    ] {
+        let account = genesis.alloc.get_mut(&address(factory)).unwrap();
+        account.storage.clear();
+    }
+    let word = |s: &str| U256::from_str_radix(s.trim_start_matches("0x"), 16).unwrap();
+    for a in file["accounts"].as_array().unwrap() {
+        let storage = a["storage"].as_object().unwrap().iter();
+        let storage = storage.map(|(slot, value)| (word(slot), number(value)));
+        let place = address(unhex(&a["address"]));
+        let account = genesis
+            .alloc
+            .entry(place)
+            .or_insert_with(|| GenesisAccount {
+                code: hex::decode(unhex(&a["code"])).unwrap().into(),
+                storage: BTreeMap::new(),
+                balance: number(&a["balance"]),
+                nonce: 1,
+            });
+        account.storage.extend(storage);
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let chain = Chain::new(dir.path(), genesis).await;
+    let pairs = [
+        (WETH, WSTETH),
+        (WETH, WEETH),
+        (WETH, RETH),
+        (DAI, USDS),
+        (USDC, DAI),
+        (USDC, USDS),
+    ]
+    .map(|(a, b)| (address(a), address(b)));
+    let engine = QuoteEngine::new(chain.store.clone(), &pairs);
+    engine.update().unwrap();
+    let snapshot = engine.snapshot().unwrap();
+    for pool in &snapshot.pools {
+        println!("{:?}", pool.kind);
+    }
+    let rate = |name: &str| number(&file["rates"][name]).as_u128() as f64 / 1e18;
+    // Rocket Pool keeps 0.05% of deposits.
+    let rates = [
+        (WETH, WSTETH, 1e18, rate("wsteth")),
+        (WETH, WEETH, 1e18, rate("weeth")),
+        (WETH, RETH, 1e18, rate("reth") * 0.9995),
+        (DAI, USDS, 1e18, 1.0),
+        (USDS, DAI, 1e18, 1.0),
+        (USDC, DAI, 1e6, 1e12),
+        (DAI, USDC, 1e18, 1e-12),
+        (USDC, USDS, 1e6, 1e12),
+        (USDS, USDC, 1e18, 1e-12),
+    ];
+    let order = |token_in, token_out, amount_in| Order {
+        token_in: address(token_in),
+        token_out: address(token_out),
+        amount_in,
+        gas_price: 0.0,
+        sender: None,
+        recipient: None,
+        slippage: 1,
+        deadline: None,
+    };
+    for (token_in, token_out, one, rate) in rates {
+        for amount in [0.03, 1.0, 77.7, 900.0] {
+            let amount = (amount * one) as u128;
+            let direct = snapshot.best(address(token_in), address(token_out), amount);
+            let (pool, quote) = direct.unwrap_or_else(|| panic!("{token_in} {token_out}"));
+            let swap = engine.swap(&order(token_in, token_out, amount)).unwrap();
+            let fair = amount as f64 * rate;
+            println!(
+                "{:?} {amount}: quote {quote}, swap {}, fair {fair:.0}, {} gas, {} expected",
+                pool.kind,
+                swap.amount_out,
+                swap.gas,
+                swap.route.gas + SWAP_GAS
+            );
+            for got in [quote, swap.amount_out] {
+                assert!((got as f64 / fair - 1.0).abs() < 2e-6);
+            }
+        }
+    }
+    // No way back: Lido and ether.fi make people wait, and Rocket Pool has nothing at hand.
+    for token in [WSTETH, WEETH, RETH] {
+        assert!(engine.swap(&order(token, WETH, E18)).is_err());
     }
 }
 

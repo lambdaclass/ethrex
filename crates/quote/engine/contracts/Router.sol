@@ -21,7 +21,7 @@ interface IV2Pair {
 /// Ring's wrapped tokens.
 interface IWrapper {
     function wrapTo(uint256 amount, address to) external returns (uint256);
-    function unwrapTo(uint256 amount, address to) external returns (uint256);
+    function unwrapTo(uint256 amount, address to) external;
 }
 
 /// A market maker. It is paid before it is asked to swap.
@@ -33,7 +33,33 @@ interface IMaker {
         uint256 minOut,
         address to,
         uint256 deadline
-    ) external returns (uint256);
+    ) external;
+}
+
+/// Staking contracts that mint their token for ETH. Not all tell how much. As everywhere here,
+/// an answer that is not used is not declared, since asking for one that is missing reverts.
+interface IStaking {
+    function deposit() external payable;
+}
+
+interface IWeETH {
+    function eETH() external view returns (address);
+    function wrap(uint256 amount) external;
+}
+
+interface IRETH {
+    function burn(uint256 amount) external;
+}
+
+interface IDaiUsds {
+    function daiToUsds(address to, uint256 amount) external;
+    function usdsToDai(address to, uint256 amount) external;
+}
+
+interface IPsm {
+    function sellGem(address to, uint256 gems) external;
+    function buyGem(address to, uint256 gems) external;
+    function tout() external view returns (uint256);
 }
 
 interface IV3Pool {
@@ -47,8 +73,8 @@ interface ICurvePool {
 }
 
 interface IVault {
-    function deposit(uint256 assets, address to) external returns (uint256);
-    function redeem(uint256 shares, address to, address owner) external returns (uint256);
+    function deposit(uint256 assets, address to) external;
+    function redeem(uint256 shares, address to, address owner) external;
 }
 
 interface IFluidPool {
@@ -97,7 +123,7 @@ interface IV4Manager {
 ///    41   20   token bought, zero if the pool pays ETH itself
 ///    61   16   amount to sell
 ///    77   16   what the plan had in hand of that token
-///    93    3   V4: fee; Curve: position of the token sold; V2: input kept after the fee, in 1e-4
+///    93    3   V4: fee; converter: which, see `convert`; Curve: position of the token sold; V2: input kept after the fee, in 1e-4
 ///    96    3   V4: tick spacing; Curve: position of the token bought
 ///    99   20   V4: hooks
 ///
@@ -262,6 +288,55 @@ contract Router {
             pay(sold, pool, amount);
             address bought = address(bytes20(leg[41:]));
             IMaker(pool).swap(sold, bought, amount, 0, address(this), block.timestamp);
+        } else if (kind == 8) {
+            convert(uint24(bytes3(leg[93:])), forward, leg, sold, pool, amount);
+        } else {
+            revert NotAllowed();
+        }
+    }
+
+    /// Turns a token into another at a rate that the contract sets. Each contract has calls of its
+    /// own. They are spelled out here, never taken from the caller, who could otherwise make this
+    /// contract spend what others approved.
+    function convert(
+        uint256 which,
+        bool forward,
+        bytes calldata leg,
+        address sold,
+        address pool,
+        uint256 amount
+    ) private {
+        if (which < 3 && forward) {
+            // The first token is ETH.
+            IWETH(WETH).withdraw(amount);
+            if (which == 0) {
+                // Lido's wstETH stakes and wraps what it is sent.
+                (bool ok,) = pool.call{value: amount}("");
+                if (!ok) revert TokenFailed(pool);
+            } else {
+                IStaking(pool).deposit{value: amount}();
+                if (which == 1) {
+                    // ether.fi: the token bought is the wrapped form of what comes out.
+                    address wrapped = address(bytes20(leg[41:]));
+                    address inner = IWeETH(wrapped).eETH();
+                    uint256 got = IERC20(inner).balanceOf(address(this));
+                    allow(inner, wrapped, got);
+                    IWeETH(wrapped).wrap(got);
+                }
+            }
+        } else if (which == 2) {
+            // Rocket Pool's token itself pays ETH.
+            IRETH(sold).burn(amount);
+            IWETH(WETH).deposit{value: address(this).balance}();
+        } else if (which == 3) {
+            allow(sold, pool, amount);
+            if (forward) IDaiUsds(pool).daiToUsds(address(this), amount);
+            else IDaiUsds(pool).usdsToDai(address(this), amount);
+        } else if (which == 4) {
+            // USDC has 6 decimals, Sky's stablecoins 18.
+            allow(sold, pool, amount);
+            if (forward) IPsm(pool).sellGem(address(this), amount);
+            else IPsm(pool).buyGem(address(this), amount * 1e18 / (1e18 + IPsm(pool).tout()) / 1e12);
         } else {
             revert NotAllowed();
         }

@@ -19,6 +19,7 @@
 //! trying swaps in them.
 
 mod ask;
+mod convert;
 mod curve;
 mod fluid;
 mod load;
@@ -31,6 +32,7 @@ mod v4;
 use arc_swap::ArcSwapOption;
 use ask::{NextBlock, next_header};
 use bytes::Bytes;
+pub use convert::Converter;
 use ethrex_common::{
     Address, Bloom, BloomInput, H256,
     types::{AccountUpdate, BlockHeader, Log},
@@ -277,6 +279,8 @@ pub enum Kind {
     },
     /// A contract that turns token0 into its own shares, token1, and back (ERC-4626).
     Vault,
+    /// Turns one token into another at a rate of its own: staking, or Sky's stablecoins.
+    Converter(Converter),
     /// Trades its owner's tokens at prices for one block: one of [`MAKERS`].
     Maker,
 }
@@ -340,7 +344,7 @@ impl Pool {
             } => 220_000,
             Kind::V3 { .. } => 75_000,
             Kind::V4 { .. } => 85_000,
-            Kind::Curve { .. } | Kind::Vault | Kind::Maker => 120_000,
+            Kind::Curve { .. } | Kind::Vault | Kind::Converter(_) | Kind::Maker => 120_000,
             Kind::Fluid { .. } => 190_000,
         }
     }
@@ -835,6 +839,7 @@ impl QuoteEngine {
             let mut next = NextBlock::after(&self.store, &header)?;
             found.extend(known.fluid.search(&mut next, view, &self.pairs)?);
             known.probed.find_vaults(&mut next, &self.pairs);
+            known.probed.find_converters(&self.pairs);
             known.searched = Some(snapshot.number);
         }
         for block in blocks {
