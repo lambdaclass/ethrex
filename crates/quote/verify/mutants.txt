@@ -1,0 +1,31 @@
+# name | file | proof that must reject it | text | replacement. The last place with the text changes.
+from | Router.sol | check_swap | 0x23b872dd, msg.sender, | 0x23b872dd, to,
+minout | Router.sol | check_swap | if (out < minOut) revert TooLittle(out); |
+late | Router.sol | check_swap | if (block.timestamp > deadline) revert Late(); |
+value | Router.sol | check_swap | if (msg.value != amountIn) revert NotAllowed(); |
+value2 | Router.sol | check_swap | if (msg.value != 0) revert NotAllowed(); |
+nested | Router.sol | check_swap | if (load(BUSY) != 0) revert Busy(); |
+stuck | Router.sol | check_swap | store(BUSY, 0); |
+deaf | Router.sol | check_swap | if (!ok || (answer.length != 0 && !abi.decode(answer, (bool)))) revert TokenFailed(token); |
+half | Router.sol | check_swap | pay(tokenOut, to, out); | pay(tokenOut, to, out / 2);
+anyone | Router.sol | check_swap | if (msg.sender != address(V4) || load(BUSY) == 0) | if (load(BUSY) == 0)
+idle | Router.sol | check_idle | if (msg.sender != address(V4) || load(BUSY) == 0) | if (msg.sender != address(V4))
+payee | Router.sol | check_idle | if (load(PAYEE) != uint160(msg.sender)) revert NotAllowed(); |
+spent | Router.sol | check_callback | if (load(PAYEE) != uint160(msg.sender)) revert NotAllowed(); | if (load(PAYEE) != uint160(msg.sender)) revert NotAllowed(); store(PAYEE, 0);
+wrongpool | Router.sol | check_leg1 | store(PAYEE, uint160(pool)); | store(PAYEE, uint160(sold));
+uncleared | Router.sol | check_leg1 | store(PAYEE, 0); |
+owner | Router.sol | check_leg5 | redeem(amount, address(this), address(this)) | redeem(amount, address(this), msg.sender)
+unpaid | Router.sol | check_leg0 | store(uint160(token), 0); |
+kinds | Router.sol | check_leg6 | } else if (kind == 5) { | } else if (kind >= 5) {
+guard | Router.sol | check_loan | if (msg.sender != address(V4)) revert NotAllowed(); |
+rounded | math.rs | float_below_is_the_floor | near.next_down() | near
+rest | math.rs | mul_div_is_exact | Some((U256::checked_from_limbs_slice(q.as_limbs())?, !r.is_zero())) | Some((U256::checked_from_limbs_slice(q.as_limbs())?, r.is_zero()))
+cut | math.rs | mul_div_is_exact | U256::checked_from_limbs_slice(q.as_limbs())? | U256::wrapping_from_limbs_slice(q.as_limbs())
+down | math.rs | mul_div_up_is_exact | if inexact { | if false {
+whole | math.rs | div_up_is_exact | if r.is_zero() { | if q.is_zero() {
+nofee | v2.rs | small | rin.checked_mul(1000).and_then(|r| r.checked_add(with_fee)) | rin.checked_mul(1000)
+ceil | v2.rs | small | return Some(num / den); | return Some(num.div_ceil(den));
+wide | v2.rs | v2_quote_in_128_bits | amount_in.checked_mul(997) | amount_in.checked_mul(996)
+twice | v2.rs | v2_quote_in_128_bits | with_fee.checked_mul(rout) | with_fee.checked_mul(rin)
+fee | v2.rs | v2_quote_in_256_bits | U256::from(997u32) | U256::from(996u32)
+slow | v2.rs | v2_quote_in_256_bits | U256::from(1000u32) + with_fee | U256::from(1000u32)

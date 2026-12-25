@@ -1,0 +1,185 @@
+#!/bin/sh
+# Runs the proofs. See README.md. Tools go to target/, or to $TOOLS.
+#
+#   run.sh [router|fixed|attacks|rust|lean|mutants]...     all of them if none is given
+set -eu
+here=$(cd "$(dirname "$0")" && pwd)
+contracts=$here/../engine/contracts
+work=$here/target
+TOOLS=${TOOLS:-$work/tools}
+JOBS=${JOBS:-8}
+mkdir -p "$work" "$TOOLS"
+
+if [ -z "${IN_PROOF_SHELL:-}" ]; then
+    IN_PROOF_SHELL=1 exec nix shell nixpkgs#foundry nixpkgs#solc nixpkgs#lean4 \
+        nixpkgs#uv nixpkgs#rustup nixpkgs#python3 -c sh "$here/run.sh" "$@"
+fi
+FOUNDRY_SOLC=$(command -v solc)
+export FOUNDRY_SOLC
+
+# stage <name> <runtime code> <BUSY slot> <PAYEE slot>: a Foundry project with that router.
+stage() {
+    rm -rf "${work:?}/$1"
+    mkdir -p "$work/$1"
+    cp "$here"/router/*.sol "$here/router/foundry.toml" "$work/$1/"
+    {
+        echo 'pragma solidity 0.8.33;'
+        echo "uint256 constant BUSY_SLOT = $3;"
+        echo "uint256 constant PAYEE_SLOT = $4;"
+        echo "bytes constant ROUTER_CODE = hex\"$(tr -d '\n' <"$2")\";"
+    } >"$work/$1/Code.sol"
+}
+
+# compile <source> <directory>: with the settings of the deployed router, by its own build.sh.
+compile() {
+    mkdir -p "$2"
+    cp "$contracts/build.sh" "$2/"
+    [ "$1" = "$2/Router.sol" ] || cp "$1" "$2/Router.sol"
+    rm -f "$2/Router.hex"
+    sh "$2/build.sh"
+    test -s "$2/Router.hex"
+}
+
+# check <stage> <contract> <test> <pass|fail>: whether halmos says so. A timeout is neither.
+check() {
+    log=$work/$1/$2.$3.log
+    dir=$work/$1.$2.$3 # Halmos builds in place, so each run needs its own copy.
+    rm -rf "$dir" && cp -r "$work/$1" "$dir"
+    early=
+    [ "$4" = pass ] || early=--early-exit
+    (cd "$dir" && nice timeout "${LIMIT:-3000}" uv tool run --python 3.12 --from halmos==0.3.3 halmos \
+        --storage-layout generic --solver-threads 1 --contract "$2" --match-test "^$3\\(" \
+        --solver-timeout-branching 50ms --solver-timeout-assertion 120s $early >"$log" 2>&1) || true
+    rm -rf "$dir"
+    # A pass with a warning (a loop cut short, a query not answered) is no pass, and a model that
+    # halmos calls potentially invalid is no counterexample.
+    if grep -q '1 passed; 0 failed' "$log" && ! grep -qE 'WARNING|ERROR|TIMEOUT' "$log"; then
+        got=pass
+    elif grep -q 'Counterexample: *$' "$log"; then
+        got=fail
+    else got=unknown; fi
+    [ "$got" = "$4" ] && word=ok || word=WRONG
+    echo "$word  $1 $2.$3: $got, expected $4"
+}
+
+# Reads "stage contract test expected" lines and runs JOBS of them at a time.
+checks() {
+    export IN_PROOF_SHELL here work TOOLS
+    xargs -P "$JOBS" -L 1 sh "$here/run.sh" check | tee "$work/checks.out"
+    ! grep -q WRONG "$work/checks.out"
+}
+
+legs='check_leg0 check_leg1 check_leg2 check_leg3 check_leg4 check_leg5'
+
+router() {
+    compile "$contracts/Router.sol" "$work/build"
+    cmp "$work/build/Router.hex" "$contracts/Router.hex"
+    stage router "$contracts/Router.hex" 0 1
+    {
+        for t in check_idle check_callback check_swap $legs check_leg6; do
+            echo "router RouterProof $t pass"
+        done
+        for t in check_swap $legs; do echo "router Reach $t fail"; done
+        # The two faults the README describes.
+        echo "router RouterProof check_loan fail"
+        echo "router AnyToken check_leg0 fail"
+    } | checks
+}
+
+fixed() {
+    mkdir -p "$work/fixed-build"
+    patch -s -o "$work/fixed-build/Router.sol" "$contracts/Router.sol" "$here/router/fix.diff"
+    compile "$work/fixed-build/Router.sol" "$work/fixed-build"
+    stage fixed "$work/fixed-build/Router.hex" '1 << 160' '1 << 161'
+    for t in check_idle check_callback check_loan check_swap $legs check_leg6; do
+        echo "fixed AnyToken $t pass"
+    done | checks
+}
+
+# Plants one bug at a time. Those in the router go into the fixed one, which passes everything.
+mutants() {
+    mkdir -p "$work/fixed-build"
+    patch -s -o "$work/fixed-build/Router.sol" "$contracts/Router.sol" "$here/router/fix.diff"
+    python3 "$here/mutate.py" "$work/fixed-build/Router.sol" "$work/bugs" >"$work/bugs.txt"
+    : >"$work/bugs.jobs"
+    while read -r name proof; do
+        compile "$work/bugs/$name/Router.sol" "$work/bugs/$name"
+        stage "bug-$name" "$work/bugs/$name/Router.hex" '1 << 160' '1 << 161'
+        echo "bug-$name AnyToken $proof fail" >>"$work/bugs.jobs"
+    done <"$work/bugs.txt"
+    checks <"$work/bugs.jobs"
+
+    # The same tree as the crate's, since the proofs name its files by relative paths.
+    for file in math.rs v2.rs; do
+        python3 "$here/mutate.py" "$here/../src/$file" "$work/bugs" >"$work/bugs.txt"
+        while read -r name proof; do
+            mkdir -p "$work/bugs/$name/verify"
+            rm -rf "$work/bugs/$name/src"
+            cp -r "$here/../src" "$work/bugs/$name/src"
+            cp "$work/bugs/$name/$file" "$work/bugs/$name/src/$file"
+            cp -r "$here/kani" "$work/bugs/$name/verify/"
+            log=$work/bugs/$name/log
+            crate=$work/bugs/$name/verify/kani
+            if [ "$proof" = small ]; then
+                if (small "$crate" </dev/null) >"$log" 2>&1 || ! grep -q '1 failed' "$log"; then
+                    echo "WRONG  $name: see $log" && return 1
+                fi
+                echo "ok  $name small: fail, expected fail"
+                continue
+            fi
+            (kani "$crate" --harness "$proof" </dev/null) >"$log" 2>&1 || true
+            # Rejected by an assertion of the proof, not for a build error or a lost unwinding.
+            if grep -q 'VERIFICATION:- FAILED' "$log" &&
+                grep -q 'Failed Checks: .*assertion failed' "$log" &&
+                ! grep -qE 'Failed Checks: .*(unwinding|not currently supported)' "$log"; then
+                echo "ok  $name $proof: fail, expected fail"
+            else
+                echo "WRONG  $name $proof: see $log" && return 1
+            fi
+        done <"$work/bugs.txt"
+    done
+}
+
+attacks() {
+    stage attacks "$contracts/Router.hex" 0 1
+    (cd "$work/attacks" && forge test --match-contract Exploit)
+}
+
+# kani <crate> <options>
+kani() {
+    crate=$1 && shift
+    export RUSTUP_HOME="$TOOLS/rustup" CARGO_HOME="$TOOLS/cargo" KANI_HOME="$TOOLS/home"
+    export RUSTC_WRAPPER= CARGO_BUILD_RUSTC_WRAPPER= CARGO_TARGET_DIR="$work/kani"
+    export PATH="$CARGO_HOME/bin:$PATH"
+    if [ ! -d "$KANI_HOME/kani-0.69.0" ]; then
+        rustup toolchain install stable --profile minimal
+        cargo +stable install --locked kani-verifier --version 0.69.0
+        cargo +stable kani setup
+    fi
+    (cd "$crate" && nice cargo kani -Z stubbing "$@")
+}
+
+# small <crate>: the proof by trying everything.
+small() {
+    (cd "$1" && CARGO_TARGET_DIR="$work/small" RUSTC_WRAPPER='' CARGO_BUILD_RUSTC_WRAPPER='' \
+        nice cargo test --release)
+}
+
+if [ "${1:-}" = check ]; then
+    shift
+    check "$@"
+    exit
+fi
+[ $# -gt 0 ] || set -- router fixed attacks rust lean mutants
+for what; do
+    echo "== $what"
+    case $what in
+    rust)
+        kani "$here/kani"
+        small "$here/kani"
+        ;;
+    lean) lean "$here/lean/V2.lean" ;;
+    router | fixed | attacks | mutants) "$what" ;;
+    *) echo "unknown: $what" >&2 && exit 1 ;;
+    esac
+done
