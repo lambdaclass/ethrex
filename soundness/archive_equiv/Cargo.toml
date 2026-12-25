@@ -22,7 +22,7 @@ tokio.workspace = true
 
 [dev-dependencies]
 ethrex-p2p = { path = "../../crates/networking/p2p", features = ["test-utils"] }
-ethrexdb = { git = "https://github.com/lambdaclass/ethrexdb.git", rev = "22a10129393e7beddb01f1cd96871dc37805ea1c" }
+ethrexdb = { git = "https://github.com/lambdaclass/ethrexdb.git", rev = "a8793c012476e0269ec82ec421552caf837ce466" }
 tempfile.workspace = true
 tokio-util = "0.7.15"
 

@@ -28,7 +28,7 @@ sha2.workspace = true
 zstd.workspace = true
 # Zstd for the blob files of bodies and receipts.
 rocksdb = { workspace = true, optional = true, features = ["zstd"] }
-ethrexdb = { git = "https://github.com/lambdaclass/ethrexdb.git", rev = "22a10129393e7beddb01f1cd96871dc37805ea1c", optional = true }
+ethrexdb = { git = "https://github.com/lambdaclass/ethrexdb.git", rev = "a8793c012476e0269ec82ec421552caf837ce466", optional = true }
 rustc-hash.workspace = true
 tokio = { workspace = true, features = ["rt", "sync", "time"] }
 fastbloom = "0.14"
