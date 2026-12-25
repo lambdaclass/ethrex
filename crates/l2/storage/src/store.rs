@@ -495,6 +495,15 @@ impl Store {
             .await
     }
 
+    pub async fn delete_account_updates_by_block_number(
+        &self,
+        block_number: BlockNumber,
+    ) -> Result<(), RollupStoreError> {
+        self.engine
+            .delete_account_updates_by_block_number(block_number)
+            .await
+    }
+
     /// Stores a proof of a batch.
     ///
     /// Returns `false`, without storing it, if the batch that is sealed with this number has another

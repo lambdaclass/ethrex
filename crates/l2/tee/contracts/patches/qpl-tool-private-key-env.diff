@@ -1,0 +1,38 @@
+diff --git a/automata-dcap-qpl-tool/src/main.rs b/automata-dcap-qpl-tool/src/main.rs
+index c5e9d4ea4cd7b7bcfe6f3226b85a4501ee0e475b..d24f39a90ddb9cf0b0dc1d59df4361830db9fb41 100644
+--- a/automata-dcap-qpl-tool/src/main.rs
++++ b/automata-dcap-qpl-tool/src/main.rs
+@@ -28,6 +28,12 @@ struct Opt {
+         help = "Wallet's private key to perform the transaction to update the on-chain PCCS"
+     )]
+     private_key: String,
++    #[arg(
++        long = "private_key_env",
++        default_value = "",
++        help = "Name of the environment variable with the private key. Use it instead of the private_key argument, which other users of the system can read"
++    )]
++    private_key_env: String,
+     #[arg(
+         short = 'u',
+         long = "pccs_url",
+@@ -152,10 +158,18 @@ fn main() {
+ 
+     let network = Network::by_chain_id(opt.chain_id, None)
+         .unwrap_or_else(|| panic!("Unsupported chain_id: {}", opt.chain_id));
+-    let private_key = if opt.private_key.is_empty() {
++    let private_key = if opt.private_key_env.is_empty() {
++        opt.private_key.clone()
++    } else {
++        std::env::var(&opt.private_key_env)
++            .ok()
++            .filter(|key| !key.is_empty())
++            .unwrap_or_else(|| panic!("{} is not set", opt.private_key_env))
++    };
++    let private_key = if private_key.is_empty() {
+         None
+     } else {
+-        Some(opt.private_key.as_str())
++        Some(private_key.as_str())
+     };
+     let provider = network
+         .create_provider(Some(&opt.rpc_url), private_key)

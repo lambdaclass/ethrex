@@ -701,6 +701,21 @@ async fn build_prague_three_block_and_fork_corpus() -> PragueCorpus {
     }
 }
 
+/// Seals `store` up to its canonical tip, so that reopening it finds the tip's state on disk. A
+/// shutdown leaves the last 128 blocks unsealed, for them to be replayed and still be reorgable.
+fn seal_canonical_tip(store: &Store) {
+    let tip = store
+        .get_latest_block_number()
+        .unwrap_or_else(|e| panic!("latest block: {e}"));
+    let hash = store
+        .get_canonical_block_hash_sync(tip)
+        .unwrap_or_else(|e| panic!("canonical hash of B{tip}: {e}"))
+        .unwrap_or_else(|| panic!("missing canonical hash of B{tip}"));
+    store
+        .checkpoint_inline_merkle_v2_through(hash)
+        .unwrap_or_else(|e| panic!("checkpoint B{tip}: {e}"));
+}
+
 /// 6-way Cross-Backend Metamorphic Equivalence Suite (`P0.G2`):
 ///   1. RocksDB execution (`EngineType::RocksDB`)
 ///   2. EthrexDB v6 execution (`EngineType::EthrexDbHybrid`)
@@ -1044,6 +1059,7 @@ async fn six_way_cross_backend_metamorphic_equivalence_prague() {
         .await;
 
         drop(edb_bc);
+        seal_canonical_tip(&edb_store);
         edb_store
             .shutdown()
             .await
@@ -1530,6 +1546,8 @@ async fn ira_read_arena_on_vs_off_and_codeslab_metadata_parity_on_ethrexdb() {
     // Verify cold restart preserves CodeSlab + ACCOUNT_CODE_METADATA parity byte-for-byte.
     drop(bc_on);
     drop(bc_off);
+    seal_canonical_tip(&store_on);
+    seal_canonical_tip(&store_off);
     store_on
         .shutdown()
         .await

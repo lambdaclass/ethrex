@@ -331,6 +331,48 @@ message_variants!(
     Snap2BlockAccessLists,
 );
 
+/// Checks that the transactions `message` holds take no more memory than was measured from their
+/// encoding, which is what a message is held to before it is decoded. Like the measure, it leaves
+/// out the bytes and hashes they hold.
+#[allow(clippy::arithmetic_side_effects)]
+pub fn check_transactions_memory(message: &Message) {
+    use crate::rlpx::eth::decoded_memory::transactions_memory;
+    use ethrex_common::types::Transaction;
+    use ethrex_rlp::encode::RLPEncode;
+
+    fn memory<T>(list: &Vec<T>) -> usize {
+        list.capacity() * size_of::<T>()
+    }
+    let lists: Vec<&Vec<Transaction>> = match message {
+        Message::Transactions(message) => vec![&message.transactions],
+        Message::BlockBodies(message) => {
+            let bodies = message.block_bodies.iter();
+            bodies.map(|body| &body.transactions).collect()
+        }
+        _ => return,
+    };
+    for transactions in lists {
+        let nested = transactions.iter().map(|transaction| match transaction {
+            Transaction::LegacyTransaction(_) => 0,
+            Transaction::EIP2930Transaction(tx) => memory(&tx.access_list),
+            Transaction::EIP1559Transaction(tx) => memory(&tx.access_list),
+            Transaction::EIP4844Transaction(tx) => memory(&tx.access_list),
+            Transaction::EIP7702Transaction(tx) => {
+                memory(&tx.access_list) + memory(&tx.authorization_list)
+            }
+            Transaction::FrameTransaction(tx) => memory(&tx.frames) + memory(&tx.signatures),
+            Transaction::PrivilegedL2Transaction(tx) => memory(&tx.access_list),
+            Transaction::FeeTokenTransaction(tx) => memory(&tx.access_list),
+        });
+        let held = memory(transactions) + nested.sum::<usize>();
+        let measured = transactions_memory(&transactions.encode_to_vec());
+        assert!(
+            held <= measured,
+            "transactions take {held} bytes, and {measured} were measured before decoding them"
+        );
+    }
+}
+
 /// Every eth capability version the node speaks. The `match` has no wildcard, so a new
 /// version does not compile until it is listed.
 pub fn eth_versions() -> Vec<EthCapVersion> {
@@ -398,7 +440,8 @@ pub fn sample_messages() -> Vec<Message> {
     use ethrex_common::{
         Address, H32, U256,
         types::{
-            AccountState, BlockBody, BlockHeader, EIP1559Transaction, ForkId, LegacyTransaction,
+            AccountState, AuthorizationTuple, BlockBody, BlockHeader, EIP1559Transaction,
+            EIP7702Transaction, ForkId, Frame, FrameSignature, FrameTransaction, LegacyTransaction,
             P2PTransaction, Receipt, Transaction, TxType,
             block_access_list::{AccountChanges, BlockAccessList},
         },
@@ -420,6 +463,18 @@ pub fn sample_messages() -> Vec<Message> {
     };
     let legacy = Transaction::LegacyTransaction(LegacyTransaction::default());
     let eip1559 = Transaction::EIP1559Transaction(EIP1559Transaction::default());
+    let eip7702 = Transaction::EIP7702Transaction(EIP7702Transaction {
+        access_list: vec![(Address::repeat_byte(1), vec![hash(1)])],
+        authorization_list: vec![AuthorizationTuple::default(); 3],
+        ..Default::default()
+    });
+    let frame = Transaction::FrameTransaction(FrameTransaction {
+        sender: Address::repeat_byte(1),
+        frames: vec![Frame::default(); 3],
+        signatures: vec![FrameSignature::default(); 20],
+        blob_versioned_hashes: vec![hash(1)],
+        ..Default::default()
+    });
     let receipts = vec![vec![
         Receipt::new(TxType::Legacy, true, 21_000, vec![]),
         Receipt::new(TxType::EIP1559, false, 42_000, vec![]),
@@ -436,7 +491,12 @@ pub fn sample_messages() -> Vec<Message> {
         ..Default::default()
     };
     let body = BlockBody {
-        transactions: vec![legacy.clone(), eip1559.clone()],
+        transactions: vec![
+            legacy.clone(),
+            eip1559.clone(),
+            eip7702.clone(),
+            frame.clone(),
+        ],
         ..Default::default()
     };
 
@@ -480,7 +540,7 @@ pub fn sample_messages() -> Vec<Message> {
             id: 2,
             block_headers: vec![header.clone(), header],
         }),
-        Message::Transactions(Transactions::new(vec![legacy, eip1559])),
+        Message::Transactions(Transactions::new(vec![legacy, eip1559, eip7702, frame])),
         Message::GetBlockBodies(GetBlockBodies {
             id: 3,
             block_hashes: vec![hash(1), hash(2)],

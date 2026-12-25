@@ -5,11 +5,11 @@ use ethrex_rlp::{
     decode::{RLPDecode, decode_bytes, decode_rlp_item, is_encoded_as_bytes},
     encode::RLPEncode,
     error::RLPDecodeError,
-    structs::Decoder,
+    structs::{Decoder, decode_bounded_items, decode_bounded_list},
 };
 use serde::{Deserialize, Serialize};
 
-use crate::types::TxType;
+use crate::types::{FRAME_TX_MAX_FRAMES, TxType};
 pub type Index = u64;
 
 /// Frame receipt status codes (EIP-8141).
@@ -46,7 +46,7 @@ impl RLPDecode for FrameReceipt {
         let decoder = Decoder::new(rlp)?;
         let (status, decoder) = decoder.decode_field("status")?;
         let (gas_used, decoder) = decoder.decode_field("gas_used")?;
-        let (logs, decoder) = decoder.decode_field("logs")?;
+        let (logs, decoder) = decode_logs(decoder)?;
         Ok((
             FrameReceipt {
                 status,
@@ -382,7 +382,7 @@ impl Receipt {
             let (cumulative_gas_used, decoder) = decoder.decode_field("cumulative_gas_used")?;
             let (payer, decoder): (Address, _) = decoder.decode_field("payer")?;
             let (frame_receipts, decoder): (Vec<FrameReceipt>, _) =
-                decoder.decode_field("frame_receipts")?;
+                decode_bounded_list(decoder, "frame_receipts", FRAME_TX_MAX_FRAMES)?;
             // `finish`: extra fields after the known ones are a malformed receipt.
             let remaining = decoder.finish()?;
             let payer = if payer == Address::zero() {
@@ -413,7 +413,7 @@ impl Receipt {
             // Decode and discard the bloom: it is derivable from the logs and is
             // not stored on `Receipt`.
             let (_bloom, decoder): (Bloom, _) = decoder.decode_field("bloom")?;
-            let (logs, decoder) = decoder.decode_field("logs")?;
+            let (logs, decoder) = decode_logs(decoder)?;
             let remaining = decoder.finish()?;
             Ok((
                 Receipt {
@@ -536,7 +536,7 @@ impl RLPDecode for Receipt {
             let (cumulative_gas_used, decoder) = decoder.decode_field("cumulative_gas_used")?;
             let (payer, decoder): (Address, _) = decoder.decode_field("payer")?;
             let (frame_receipts, decoder): (Vec<FrameReceipt>, _) =
-                decoder.decode_field("frame_receipts")?;
+                decode_bounded_list(decoder, "frame_receipts", FRAME_TX_MAX_FRAMES)?;
             let payer = if payer == Address::zero() {
                 None
             } else {
@@ -561,7 +561,7 @@ impl RLPDecode for Receipt {
         } else {
             let (succeeded, decoder) = decoder.decode_field("succeeded")?;
             let (cumulative_gas_used, decoder) = decoder.decode_field("cumulative_gas_used")?;
-            let (logs, decoder) = decoder.decode_field("logs")?;
+            let (logs, decoder) = decode_logs(decoder)?;
             Ok((
                 Receipt {
                     tx_type,
@@ -803,6 +803,18 @@ impl RLPEncode for Log {
         let payload_len = self.address.length() + self.topics.length() + self.data.length();
         ethrex_rlp::encode::list_length(payload_len)
     }
+}
+
+/// Bytes of the shortest encoding of a log: an address, no topics and no data.
+const MIN_ENCODED_LOG_LEN: usize = 24;
+
+/// Decodes the next field as the logs of a receipt. A list of more items than logs fit in its
+/// length is refused before reserving memory for them. A list that is accepted has no room for
+/// more logs than it holds, where one that grows as it is decoded has room for four from the first.
+fn decode_logs(decoder: Decoder<'_>) -> Result<(Vec<Log>, Decoder<'_>), RLPDecodeError> {
+    let (list, rest) = decoder.get_encoded_item_ref()?;
+    let logs = decode_bounded_items(list, "logs", list.len() / MIN_ENCODED_LOG_LEN)?;
+    Ok((logs, rest))
 }
 
 impl RLPDecode for Log {
@@ -1058,6 +1070,88 @@ mod test {
         assert!(decoded.succeeded); // derived: all frame receipts succeeded
         assert!(decoded.logs.is_empty()); // top-level logs not encoded for frame txs
         assert_eq!(decoded.frame_receipts, receipt.frame_receipts);
+    }
+
+    /// The length of a list limits how many logs it may have. More items than that are refused by
+    /// their number, before the first is found not to be a log, in every place a receipt has logs.
+    #[test]
+    fn more_items_than_logs_fit_in_a_list_are_refused_before_decoding_them() {
+        let list = |fields: &[&[u8]]| {
+            let mut encoded = Vec::new();
+            let encoder = Encoder::new(&mut encoded);
+            let encoder = fields.iter().fold(encoder, |e, field| e.encode_raw(field));
+            encoder.finish();
+            encoded
+        };
+        let decode_all = |logs: &[u8]| {
+            let one: &[u8] = &[1];
+            let payer = Address::repeat_byte(1).encode_to_vec();
+            let bloom = Bloom::zero().encode_to_vec();
+            let frame_receipts = list(&[&list(&[one, one, logs])]);
+            [
+                Receipt::decode(&list(&[&[2], one, one, logs])),
+                Receipt::decode(&list(&[&[6], one, &payer, &frame_receipts])),
+                Receipt::decode_inner_with_bloom(&list(&[one, one, &bloom, logs])).map(|(r, _)| r),
+            ]
+        };
+
+        let shortest = Log {
+            address: Address::repeat_byte(1),
+            topics: vec![],
+            data: Bytes::new(),
+        };
+        assert_eq!(shortest.length(), MIN_ENCODED_LOG_LEN);
+        for count in [0, 1, 1_000] {
+            let logs = vec![shortest.clone(); count];
+            for receipt in decode_all(&logs.encode_to_vec()) {
+                let receipt = receipt.unwrap();
+                let frame_receipts = receipt.frame_receipts.unwrap_or_default();
+                let decoded = frame_receipts.first().map_or(&receipt.logs, |r| &r.logs);
+                assert_eq!((decoded, decoded.capacity()), (&logs, count));
+            }
+        }
+
+        // 2,403 bytes, which 100 logs fit in.
+        for receipt in decode_all(&list(&[&[0xc0; 2_400]])) {
+            let error = receipt.unwrap_err().to_string();
+            assert!(error.contains("'logs' exceeded maximum 100"), "{error}");
+        }
+    }
+
+    /// A receipt has no more frame receipts than its transaction may have frames, in the encoding
+    /// of every eth version.
+    #[test]
+    fn receipt_with_too_many_frame_receipts_does_not_decode() {
+        let receipt = |count| {
+            let frame_receipt = FrameReceipt {
+                status: FRAME_RECEIPT_STATUS_SUCCESS,
+                gas_used: 1,
+                logs: vec![],
+            };
+            Receipt {
+                payer: Some(Address::repeat_byte(1)),
+                frame_receipts: Some(vec![frame_receipt; count]),
+                ..Receipt::new(TxType::Frame, true, 1, vec![])
+            }
+        };
+        let accepted = receipt(FRAME_TX_MAX_FRAMES);
+        let eth69 = accepted.encode_inner();
+        let eth68 = accepted.encode_inner_with_bloom(&ethrex_crypto::NativeCrypto);
+        assert_eq!(Receipt::decode(&eth69).unwrap(), accepted);
+        assert_eq!(
+            Receipt::decode_inner_with_bloom(&eth68).unwrap().0,
+            accepted
+        );
+
+        let refused = receipt(FRAME_TX_MAX_FRAMES + 1);
+        let eth69 = refused.encode_inner();
+        let eth68 = refused.encode_inner_with_bloom(&ethrex_crypto::NativeCrypto);
+        for error in [
+            Receipt::decode(&eth69).unwrap_err(),
+            Receipt::decode_inner_with_bloom(&eth68).unwrap_err(),
+        ] {
+            assert!(error.to_string().contains("exceeded maximum 64"), "{error}");
+        }
     }
 
     #[test]

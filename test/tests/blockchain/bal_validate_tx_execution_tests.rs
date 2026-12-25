@@ -11,8 +11,8 @@
 //! `bal_idx = 1` / `seed_idx = 0` throughout (tx 0 of the block): every BAL
 //! change list below uses `block_access_index = 1`, which is `> seed_idx`, so
 //! `validate_tx_execution`'s `seeded_*` helpers always fall through to
-//! `system_seed` (never touch `store`) — `store` only needs to exist to
-//! satisfy the signature.
+//! `system_seed`. `store` only needs to exist to satisfy the signature, but for the
+//! test of what a failure of it gives.
 
 use std::sync::Arc;
 
@@ -37,10 +37,9 @@ use ethrex_levm::{
 };
 use ethrex_vm::backends::levm::{BalValidationError, LEVM};
 
-/// Minimal `Database` stub. Every scenario below seeds pre-tx values directly
-/// via `system_seed`, so `validate_tx_execution`'s `store` fallback is never
-/// actually reached; this only exists to satisfy the `&Arc<dyn Database>`
-/// parameter.
+/// `Database` whose every read fails. The scenarios below seed pre-tx values directly
+/// via `system_seed`, so `validate_tx_execution`'s `store` fallback is not reached, except
+/// in `a_failed_store_read_is_not_a_mismatch`.
 struct UnusedStore;
 
 impl Database for UnusedStore {
@@ -964,6 +963,58 @@ fn names_the_lowest_account_absent_from_bal() {
             addr(1)
         ),
     );
+}
+
+/// An account execution changed whose value before the transaction cannot be read says nothing
+/// about the block, whether the BAL lists the account or not: the error is one of this node, which
+/// must not get the block recorded as invalid.
+#[test]
+fn a_failed_store_read_is_not_a_mismatch() {
+    let address = addr(9);
+    let empty = *ethrex_common::constants::EMPTY_KECCAK_HASH;
+    let mut current_state = CacheDB::default();
+    current_state.insert(
+        address,
+        account_with(U256::one(), 0, empty, AccountStatus::Modified),
+    );
+    for accounts in [vec![], vec![AccountChanges::new(address)]] {
+        let bal = BlockAccessList::from_accounts(accounts);
+        let index = bal.build_validation_index();
+        let validate = |system_seed: &CacheDB| {
+            LEVM::validate_tx_execution(
+                1,
+                0,
+                &current_state,
+                &Default::default(),
+                &bal,
+                &index,
+                system_seed,
+                &unused_store(),
+                &Default::default(),
+                &Default::default(),
+            )
+            .expect_err("the account's balance changed unrecorded")
+        };
+
+        let unreadable = validate(&CacheDB::default());
+        assert!(
+            matches!(unreadable, BalValidationError::Database(_)),
+            "{unreadable:?}"
+        );
+        assert!(unreadable.into_evm_error(0).is_local_failure());
+
+        let mut system_seed = CacheDB::default();
+        system_seed.insert(
+            address,
+            account_with(U256::zero(), 0, empty, AccountStatus::Unmodified),
+        );
+        let changed = validate(&system_seed);
+        assert!(
+            matches!(changed, BalValidationError::Mismatch(_)),
+            "{changed:?}"
+        );
+        assert!(!changed.into_evm_error(0).is_local_failure());
+    }
 }
 
 /// Many slots of one BAL account written by execution with no `storage_changes` entry: the

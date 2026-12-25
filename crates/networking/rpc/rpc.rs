@@ -114,7 +114,7 @@ use std::{
     net::SocketAddr,
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -3309,6 +3309,70 @@ const MAX_BATCH_CONCURRENCY: usize = 16;
 /// than this much of the node's shared EVM queue.
 const MAX_BATCH_EVM_CONCURRENCY: usize = 2;
 
+/// Most bytes the responses of one batch may take. Every response is kept until the last one is
+/// ready, so without this a thousand requests for large results, each fine on its own, would
+/// take gigabytes.
+pub(crate) const MAX_BATCH_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
+
+/// What the responses of a batch may still take.
+struct BatchResponseBudget {
+    max_bytes: usize,
+    left: AtomicUsize,
+}
+
+impl BatchResponseBudget {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            max_bytes,
+            left: AtomicUsize::new(max_bytes),
+        }
+    }
+
+    /// Serves `request` with `serve_one` and gives its response, or an error in its place if
+    /// it does not fit. Nothing is left after such a response, and once nothing is left
+    /// requests are answered with the error without being served.
+    ///
+    /// A response no longer than the error is always given: it takes no more than that, and
+    /// tells the client what became of a request that may have had an effect.
+    async fn serve<F, Fut, R>(&self, request: RpcRequest, serve_one: &F) -> ResponseBytes
+    where
+        F: Fn(RpcRequest) -> Fut,
+        Fut: std::future::Future<Output = R>,
+        R: Into<ResponseBytes>,
+    {
+        let id = request.id.clone();
+        let refusal = || {
+            response_parts(
+                &id,
+                Err::<RpcOutput, _>(RpcErr::LimitExceeded(format!(
+                    "batch response too large (max {} bytes in total)",
+                    self.max_bytes
+                ))),
+            )
+        };
+        if self.left.load(Ordering::Relaxed) == 0 {
+            return refusal();
+        }
+        let response = serve_one(request).await.into();
+        let len = response.len();
+        let fits = self
+            .left
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                left.checked_sub(len)
+            })
+            .is_ok();
+        if fits {
+            return response;
+        }
+        let refusal = refusal();
+        if len <= refusal.len() {
+            return response;
+        }
+        self.left.store(0, Ordering::Relaxed);
+        refusal
+    }
+}
+
 /// Methods whose effect, or whose answer, depends on the requests before them in the same
 /// batch. A batch holding one is served in order, one request at a time.
 fn is_order_sensitive(method: &str) -> bool {
@@ -3367,13 +3431,29 @@ fn is_answered_from_memory(method: &str) -> bool {
 /// Serves a batch with `serve_one` and joins the responses into one JSON array, in the
 /// requests' order (see [`write_batch_vectored`]). Independent requests run concurrently,
 /// bounded by [`MAX_BATCH_CONCURRENCY`]; a batch with an order-sensitive request runs in
-/// order, as does one answered from memory throughout.
+/// order, as does one answered from memory throughout. Requests whose responses would take the
+/// batch past [`MAX_BATCH_RESPONSE_BYTES`] are answered with an error instead.
 pub(crate) async fn serve_batch<F, Fut, R>(requests: Vec<RpcRequest>, serve_one: F) -> ResponseBytes
 where
     F: Fn(RpcRequest) -> Fut,
     Fut: std::future::Future<Output = R>,
     R: Into<ResponseBytes>,
 {
+    serve_batch_within(MAX_BATCH_RESPONSE_BYTES, requests, serve_one).await
+}
+
+/// [`serve_batch`] with at most `max_bytes` of responses.
+async fn serve_batch_within<F, Fut, R>(
+    max_bytes: usize,
+    requests: Vec<RpcRequest>,
+    serve_one: F,
+) -> ResponseBytes
+where
+    F: Fn(RpcRequest) -> Fut,
+    Fut: std::future::Future<Output = R>,
+    R: Into<ResponseBytes>,
+{
+    let budget = BatchResponseBudget::new(max_bytes);
     let responses: Vec<ResponseBytes> = if requests
         .iter()
         .any(|request| is_order_sensitive(&request.method))
@@ -3383,12 +3463,12 @@ where
     {
         let mut responses = Vec::with_capacity(requests.len());
         for request in requests {
-            responses.push(serve_one(request).await.into());
+            responses.push(budget.serve(request, &serve_one).await);
         }
         responses
     } else {
         let evm_slots = Semaphore::new(MAX_BATCH_EVM_CONCURRENCY);
-        let (evm_slots, serve_one) = (&evm_slots, &serve_one);
+        let (evm_slots, serve_one, budget) = (&evm_slots, &serve_one, &budget);
         futures::stream::iter(requests)
             .map(|request| async move {
                 // The semaphore is never closed, so `acquire` only fails if it were.
@@ -3397,7 +3477,7 @@ where
                 } else {
                     None
                 };
-                serve_one(request).await.into()
+                budget.serve(request, serve_one).await
             })
             .buffered(MAX_BATCH_CONCURRENCY)
             .collect()
@@ -7420,6 +7500,66 @@ mod tests {
             "{:?}",
             started.elapsed()
         );
+    }
+
+    /// The responses of a batch take no more than the batch may, whether its requests run in
+    /// order or concurrently: those that would not fit, and all once one did not, are errors with
+    /// the id of their request, and requests not started by then are not served. A response as
+    /// short as the error is given regardless.
+    #[tokio::test]
+    async fn a_batch_answers_with_errors_past_its_response_budget() {
+        const REQUESTS: u64 = 100;
+        const LARGE: usize = 10_000;
+        const FITTING: usize = 5;
+        for (method, concurrency) in [
+            ("eth_newFilter", 1),
+            ("eth_getLogs", MAX_BATCH_CONCURRENCY),
+            ("eth_simulateV1", MAX_BATCH_EVM_CONCURRENCY),
+        ] {
+            let served = AtomicUsize::new(0);
+            let serve = |max_bytes, large: usize| {
+                let served = &served;
+                let requests = (0..REQUESTS).map(|id| request(method, "[]", id)).collect();
+                serve_batch_within(max_bytes, requests, move |request| async move {
+                    served.fetch_add(1, Ordering::SeqCst);
+                    tokio::task::yield_now().await;
+                    let output = RpcOutput::Value(Value::from("x".repeat(large)));
+                    response_parts(&request.id, Ok::<_, RpcErr>(output))
+                })
+            };
+            let max_bytes = FITTING * (LARGE + 100);
+
+            let batch = serve(max_bytes, LARGE).await;
+            let len = batch.len();
+            let responses: Vec<Value> = serde_json::from_slice(&batch.into_vec()).unwrap();
+            assert_eq!(responses.len() as u64, REQUESTS, "{method}");
+            for (id, response) in responses.iter().enumerate() {
+                assert_eq!(response["id"], id, "{method}");
+            }
+            let (kept, refused): (Vec<_>, Vec<_>) =
+                responses.iter().partition(|r| r.get("result").is_some());
+            assert_eq!(kept.len(), FITTING, "{method}");
+            for response in &refused {
+                assert_eq!(response["error"]["code"], -32005, "{method}: {response}");
+            }
+            let refusals = refused
+                .iter()
+                .map(|r| r.to_string().len() + 1)
+                .sum::<usize>();
+            assert!(len <= max_bytes + refusals + 2, "{method}: {len}");
+            let started = served.swap(0, Ordering::SeqCst);
+            assert!(started <= FITTING + concurrency, "{method}: {started}");
+
+            // Within the budget, and past it with responses as short as the error, all are given.
+            for (max_bytes, large) in [(MAX_BATCH_RESPONSE_BYTES, LARGE), (1, 1)] {
+                let batch = serve(max_bytes, large).await.into_vec();
+                let responses: Vec<Value> = serde_json::from_slice(&batch).unwrap();
+                assert!(
+                    responses.iter().all(|r| r.get("result").is_some()),
+                    "{method}"
+                );
+            }
+        }
     }
 
     /// A batch holding a request whose effect depends on its order runs one request at a

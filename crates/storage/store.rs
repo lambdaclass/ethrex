@@ -5505,7 +5505,9 @@ impl Store {
     /// reconstruct the overwritten ancestor state (the node would wedge). The
     /// recent (< `DB_COMMIT_THRESHOLD`) layers are dropped and re-executed on the
     /// next start from the deep, reorg-safe on-disk base — exactly as after any
-    /// restart today.
+    /// restart today. EthrexDB is likewise sealed no further than its running
+    /// checkpoints go ([`Self::inline_merkle_v2_fcu_checkpoint_lag`] blocks below the
+    /// head).
     ///
     /// After this returns the persist worker has exited; the store must not be
     /// used for further writes. Idempotent only in the sense that a second call
@@ -5527,7 +5529,7 @@ impl Store {
         let backend = self.backend.clone();
         tokio::task::spawn_blocking(move || {
             // A checkpoint in progress may be waiting for the persist worker, so let it finish
-            // before that worker exits. The flush below seals up to the canonical tip anyway.
+            // before that worker exits.
             checkpoint_worker.0.shutdown_and_join();
             let (ack_tx, ack_rx) = sync_channel::<Result<(), StoreError>>(1);
             {

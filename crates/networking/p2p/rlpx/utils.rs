@@ -1,4 +1,4 @@
-use ethrex_common::{H256, H512};
+use ethrex_common::{H256, H512, types::Receipt};
 use ethrex_rlp::{
     error::{RLPDecodeError, RLPEncodeError},
     structs::Decoder,
@@ -106,6 +106,14 @@ const MAX_SNAPPY_DECOMPRESSED_LEN: usize = 0xFF_FFFF;
 pub fn snappy_decompress(msg_data: &[u8]) -> Result<Vec<u8>, RLPDecodeError> {
     snappy_decompress_bounded(msg_data, MAX_SNAPPY_DECOMPRESSED_LEN)
 }
+
+/// Most receipts accepted in one message, over 800,000: as many as 256 blocks, the most a
+/// response has, of 60 million gas spent on plain transfers have. A receipt may be encoded in 5
+/// bytes and takes 80, so without a limit a 16 MiB message of them would take 256 MiB. These take
+/// 64 MiB, besides their logs and frame receipts: a log takes 80 bytes from 24, and the 64 frame
+/// receipts a receipt may have take 40 each from 4, so all of them take up to 174 MiB.
+pub const MAX_MESSAGE_RECEIPTS: usize = 64 * 1024 * 1024 / size_of::<Receipt>();
+const _: () = assert!(MAX_MESSAGE_RECEIPTS > 256 * (60_000_000 / 21_000));
 
 /// Finishes decoding a message whose list has a fixed set of fields: an item left in the
 /// list, or any byte after it, makes the message malformed.
@@ -281,6 +289,34 @@ pub fn snappy_decompress_prefix(data: &[u8], len: usize) -> Result<Vec<u8>, RLPD
         }
     }
     Ok(out)
+}
+
+/// RLP built by hand, for messages with more items than are worth encoding one by one.
+#[cfg(test)]
+pub(crate) mod test_rlp {
+    use super::snappy_compress;
+    use ethrex_rlp::encode::{RLPEncode, encode_length};
+
+    /// The list of `count` times `item`.
+    pub(crate) fn list_of(count: usize, item: &[u8]) -> Vec<u8> {
+        list(&[&item.repeat(count)])
+    }
+
+    /// The list of the items `parts` hold.
+    pub(crate) fn list(parts: &[&[u8]]) -> Vec<u8> {
+        let mut encoded = Vec::new();
+        encode_length(parts.iter().map(|part| part.len()).sum(), &mut encoded);
+        encoded.extend(parts.concat());
+        encoded
+    }
+
+    /// The message with request id 7 and then `fields`, compressed.
+    pub(crate) fn message(fields: &[&[u8]]) -> Vec<u8> {
+        let id = 7u64.encode_to_vec();
+        let mut parts = vec![id.as_slice()];
+        parts.extend(fields);
+        snappy_compress(list(&parts)).unwrap()
+    }
 }
 
 #[cfg(test)]

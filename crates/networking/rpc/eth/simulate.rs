@@ -25,7 +25,7 @@ use serde_json::{Value, value::RawValue};
 use ethrex_rlp::encode::RLPEncode;
 
 use crate::{
-    rpc::{RpcApiContext, RpcHandler, TypedRpcHandler},
+    rpc::{MAX_BATCH_RESPONSE_BYTES, RpcApiContext, RpcHandler, TypedRpcHandler},
     types::{
         block::{BLOCK_FIXED_JSON_LEN_BOUND, WITHDRAWAL_JSON_LEN_BOUND},
         block_identifier::{BlockIdentifier, BlockIdentifierOrHash},
@@ -473,10 +473,18 @@ impl EthSimulateRequest {
                 if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
                     return Err(RpcErr::Internal("eth_simulateV1 timeout".to_string()));
                 }
-                finish(&StreamingSimulatedBlocks {
+                let blocks = StreamingSimulatedBlocks {
                     blocks: &simulated,
                     full_transactions: return_full_transactions,
-                })
+                };
+                // Refused before it is written: a response takes about twice the memory of what it
+                // is written from.
+                if blocks.json_len_estimate() > MAX_BATCH_RESPONSE_BYTES {
+                    return Err(simulation_error_to_rpc(SimulationError::ClientLimit(
+                        format!("response exceeds {MAX_BATCH_RESPONSE_BYTES} bytes"),
+                    )));
+                }
+                finish(&blocks)
             },
         )
         .await
@@ -1565,6 +1573,28 @@ mod integration_tests {
 
     fn error_code(err: RpcErr) -> i32 {
         RpcErrorMetadata::from(err).code
+    }
+
+    /// A response longer than a whole batch may be is refused, though what it would be written
+    /// from, half as long, is within the simulation's own limit.
+    #[tokio::test]
+    async fn a_response_past_the_batch_budget_is_refused() {
+        // RETURN of the first MiB of memory, two characters a byte once written.
+        let simulate = |calls: usize| {
+            let call = json!({"from": RICH, "to": FRESH_A, "gas": "0x400000"});
+            let params = json!([{
+                "blockStateCalls": [{
+                    "blockOverrides": { "gasLimit": "0x3b9aca00" },
+                    "stateOverrides": { FRESH_A: { "code": "0x621000006000f3" } },
+                    "calls": vec![call; calls],
+                }],
+            }, "latest"]);
+            simulate_with_gas_cap(params, 0)
+        };
+        let result = simulate(2).await.unwrap();
+        let data = result[0]["calls"][1]["returnData"].as_str().unwrap();
+        assert_eq!(data.len(), 2 + (2 << 20));
+        assert_eq!(error_code(simulate(32).await.unwrap_err()), -38026);
     }
 
     /// Bytecode clearing storage slots 1..=n (`PUSH1 0; PUSH1 s; SSTORE` each, then

@@ -287,6 +287,21 @@ fn remove_file_if_exists(path: &Path) -> Result<(), StoreError> {
     }
 }
 
+/// Removes the recovery files of a pivot installation that needs them no more, the manifest
+/// first and durably so, calling `manifest_removed` in between. A manifest left without the backup
+/// it names could not be told from a backup lost, while a backup left without a manifest is
+/// removed at the next startup.
+fn remove_pivot_recovery_files(
+    dir: &Path,
+    manifest_removed: impl FnOnce(),
+) -> Result<(), StoreError> {
+    remove_file_if_exists(&pivot_manifest_path(dir))?;
+    manifest_removed();
+    fsync_dir(dir)?;
+    remove_file_if_exists(&prev_state_path(dir))?;
+    fsync_dir(dir)
+}
+
 fn read_history_durable_canonical_head<H: ChainHistoryStore>(
     history: &H,
 ) -> Result<Option<(u64, ethrex_common::H256)>, StoreError> {
@@ -371,6 +386,15 @@ fn validate_ethrexdb_file_head(
     path: &Path,
     expected: BlockId,
 ) -> Result<EthrexDbHeadCheck, StoreError> {
+    Ok(match read_ethrexdb_file_head(path)? {
+        Ok(actual) if actual == expected => EthrexDbHeadCheck::Matches,
+        Ok(_) => EthrexDbHeadCheck::Mismatch,
+        Err(corrupt) => EthrexDbHeadCheck::Corrupt(corrupt),
+    })
+}
+
+/// The block the state file at `path` opens at, or, as the inner error, why it is corrupt.
+fn read_ethrexdb_file_head(path: &Path) -> Result<Result<BlockId, StoreError>, StoreError> {
     let store = Arc::new(
         retry_on_transient_flock(|| PosixFileStore::open(path)).map_err(|e| {
             StoreError::Custom(format!("open {} for validation: {e}", path.display()))
@@ -386,15 +410,11 @@ fn validate_ethrexdb_file_head(
     let db = match Database::open(store, cfg) {
         Ok(db) => db,
         Err(err) if is_ethrexdb_operational_io_error(&err) => return Err(map_db_err(err)),
-        Err(err) => return Ok(EthrexDbHeadCheck::Corrupt(map_db_err(err))),
+        Err(err) => return Ok(Err(map_db_err(err))),
     };
-    let actual = db.head_block();
+    let head = db.head_block();
     db.shutdown().map_err(map_db_err)?;
-    if actual == expected {
-        Ok(EthrexDbHeadCheck::Matches)
-    } else {
-        Ok(EthrexDbHeadCheck::Mismatch)
-    }
+    Ok(Ok(head))
 }
 
 /// Returns `true` iff `(block_number, block_hash)` is currently canonical in the sidecar's
@@ -420,6 +440,36 @@ fn is_block_canonical_in_history<H: ChainHistoryStore>(
     Ok(canon == Some(block_hash))
 }
 
+impl PivotInstallManifest {
+    fn target(&self) -> BlockId {
+        BlockId {
+            number: self.target_block_number,
+            hash: H256(self.target_block_hash),
+            state_root: H256(self.target_state_root),
+        }
+    }
+}
+
+/// Returns `true` iff a state file durable at `live` holds the pivot that `manifest` installed:
+/// its target, or a canonical block above it, which checkpoints made since moved it to. Only means
+/// anything once [`is_pivot_manifest_committed`] holds, without which a canonical block above the
+/// target may be from before the installation.
+fn is_durable_past_pivot<H: ChainHistoryStore>(
+    history: &H,
+    manifest: &PivotInstallManifest,
+    live: BlockId,
+) -> Result<bool, StoreError> {
+    if live == manifest.target() {
+        return Ok(true);
+    }
+    Ok(live.number > manifest.target_block_number
+        && is_block_canonical_in_history(
+            history,
+            live.number,
+            ethrex_common::H256::from(live.hash.0),
+        )?)
+}
+
 /// Returns `true` iff the live in-memory `state_store` genuinely holds `manifest`'s target block
 /// or a canonical descendant of it — preventing an abandoned competing pivot from ever
 /// masquerading as a committed installation when the sidecar already holds the target block.
@@ -431,26 +481,13 @@ fn live_state_matches_committed_manifest<H: ChainHistoryStore>(
     begin_snapshot: impl FnOnce(&Database, At) -> ethrexdb::Result<ReadSnapshot>,
 ) -> Result<bool, StoreError> {
     let db = state_store.database();
-    let target = BlockId {
-        number: manifest.target_block_number,
-        hash: H256(manifest.target_block_hash),
-        state_root: H256(manifest.target_state_root),
-    };
-    let live_durable = db.durable_head().block;
-    if live_durable == target || db.head_block() == target {
+    let target = manifest.target();
+    if db.head_block() == target
+        || begin_snapshot(db, At::BlockHash(target.hash)).is_ok_and(|snap| snap.block() == target)
+    {
         return Ok(true);
     }
-    if begin_snapshot(db, At::BlockHash(target.hash)).is_ok_and(|snap| snap.block() == target) {
-        return Ok(true);
-    }
-    if live_durable.number > target.number {
-        return is_block_canonical_in_history(
-            history,
-            live_durable.number,
-            ethrex_common::H256::from(live_durable.hash.0),
-        );
-    }
-    Ok(false)
+    is_durable_past_pivot(history, manifest, db.durable_head().block)
 }
 
 /// Returns `true` iff the pivot installation described by `manifest` has already been durably
@@ -546,7 +583,6 @@ fn try_reconcile_committed_pivot_manifest<H: ChainHistoryStore>(
     {
         return Ok(false);
     }
-    let prev_path = prev_state_path(dir);
     // Fsync the sidecar WAL containing the canonical FCU and `flushed_upto` marker BEFORE removing
     // either recovery file so power loss can never lose canonical commit metadata while leaving
     // neither manifest nor `.prev` available.
@@ -556,9 +592,7 @@ fn try_reconcile_committed_pivot_manifest<H: ChainHistoryStore>(
         target_hash = %ethrex_common::H256::from(manifest.target_block_hash),
         "Reconciling stranded completed pivot installation manifest before checkpointing"
     );
-    remove_file_if_exists(&prev_path)?;
-    remove_file_if_exists(&manifest_path)?;
-    fsync_dir(dir)?;
+    remove_pivot_recovery_files(dir, || {})?;
     Ok(true)
 }
 
@@ -616,29 +650,22 @@ fn recover_incomplete_pivot_installation<H: ChainHistoryStore>(
     let history_head = read_history_durable_canonical_head(history)?;
     let target_hash = ethrex_common::H256::from(manifest.target_block_hash);
     let history_reached_target = is_pivot_manifest_committed(history, &manifest)?;
-    let target_block = BlockId {
-        number: manifest.target_block_number,
-        hash: H256(manifest.target_block_hash),
-        state_root: H256(manifest.target_state_root),
-    };
     // P0-1: Never accept a manifest as committed solely because the sidecar already names the
     // target block (e.g., after an abandoned competing pivot A left a pending manifest and a retry
     // staged already-canonical target B and crashed before rename). Positively verify that the live
-    // `ethrexdb.dat` file itself actually holds `target_block`.
-    let live_matches_target = if history_reached_target
+    // `ethrexdb.dat` file itself actually holds the target, or a canonical block above it that
+    // later checkpoints moved it to, which the older `.prev` must never replace.
+    let live_holds_pivot = history_reached_target
         && path_try_exists(
             &live_path,
             "stat live ethrexdb during completed pivot verification",
-        )? {
-        matches!(
-            validate_ethrexdb_file_head(&live_path, target_block)?,
-            EthrexDbHeadCheck::Matches
-        )
-    } else {
-        false
-    };
+        )?
+        && match read_ethrexdb_file_head(&live_path)? {
+            Ok(live) => is_durable_past_pivot(history, &manifest, live)?,
+            Err(_) => false,
+        };
 
-    if history_reached_target && live_matches_target {
+    if live_holds_pivot {
         history.sync_wal()?;
         info!(
             target_block = manifest.target_block_number,
@@ -646,10 +673,7 @@ fn recover_incomplete_pivot_installation<H: ChainHistoryStore>(
             phase = %manifest.phase,
             "Recovering completed pivot installation: RocksDB and live ethrexdb.dat reached target; keeping new ethrexdb.dat"
         );
-        remove_file_if_exists(&prev_path)?;
-        remove_file_if_exists(&manifest_path)?;
-        fsync_dir(dir)?;
-        return Ok(());
+        return remove_pivot_recovery_files(dir, || {});
     }
 
     warn!(
@@ -709,7 +733,6 @@ fn recover_incomplete_pivot_installation<H: ChainHistoryStore>(
                             prev_path = %prev_path.display(),
                             "Discarding invalid/truncated backup; live ethrexdb.dat already matches previous generation"
                         );
-                        remove_file_if_exists(&prev_path)?;
                     }
                     Some(EthrexDbHeadCheck::Corrupt(live_err)) => return Err(live_err),
                     Some(EthrexDbHeadCheck::Mismatch) | None => {
@@ -742,9 +765,7 @@ fn recover_incomplete_pivot_installation<H: ChainHistoryStore>(
             }
         }
     }
-    remove_file_if_exists(&manifest_path)?;
-    fsync_dir(dir)?;
-    Ok(())
+    remove_pivot_recovery_files(dir, || {})
 }
 
 fn encode_raw_code_for_legacy_read(code_hash: [u8; 32], raw: &[u8]) -> Vec<u8> {
@@ -3700,10 +3721,8 @@ pub(crate) fn inspect_ethrexdb_head_read_only(
     )))
 }
 
-fn is_pivot_manifest_committed_readonly(
-    datadir: &Path,
-    manifest: &PivotInstallManifest,
-) -> Result<bool, StoreError> {
+/// The chain history in `datadir`, opened read-only, or `None` when there is none.
+fn open_history_readonly(datadir: &Path) -> Result<Option<RocksDbChainHistory>, StoreError> {
     let has_current = datadir.join("CURRENT").try_exists().map_err(|e| {
         StoreError::Custom(format!(
             "failed to stat {}/CURRENT during pivot manifest check: {e}",
@@ -3711,10 +3730,9 @@ fn is_pivot_manifest_committed_readonly(
         ))
     })?;
     if !has_current {
-        return Ok(false);
+        return Ok(None);
     }
-    let rocks = RocksDbChainHistory::open_read_only(datadir)?;
-    is_pivot_manifest_committed(&rocks, manifest)
+    RocksDbChainHistory::open_read_only(datadir).map(Some)
 }
 
 /// Strictly read-only file-integrity validation of a single EthrexDB state file (`ethrexdb.dat`
@@ -4110,18 +4128,22 @@ pub(crate) fn validate_ethrexdb_state_file_readonly(
                     };
                 }
             };
-            let history_reached_target =
-                match is_pivot_manifest_committed_readonly(datadir, &manifest) {
-                    Ok(reached) => reached,
-                    Err(e) => {
-                        return EthrexDbStateIntegrity::HardError {
-                            reason: format!(
-                                "failed to evaluate pivot manifest commit state in {}: {e}",
-                                datadir.display()
-                            ),
-                        };
-                    }
+            let commit_state_error = |e: StoreError| EthrexDbStateIntegrity::HardError {
+                reason: format!(
+                    "failed to evaluate pivot manifest commit state in {}: {e}",
+                    datadir.display()
+                ),
+            };
+            // The history, if it reached the target.
+            let committed_history = match open_history_readonly(datadir).and_then(|history| {
+                let Some(history) = history else {
+                    return Ok(None);
                 };
+                Ok(is_pivot_manifest_committed(&history, &manifest)?.then_some(history))
+            }) {
+                Ok(history) => history,
+                Err(e) => return commit_state_error(e),
+            };
 
             let mut live_verdict_cache: Option<EthrexDbStateIntegrity> = None;
             let mut get_live_verdict = || -> EthrexDbStateIntegrity {
@@ -4130,7 +4152,7 @@ pub(crate) fn validate_ethrexdb_state_file_readonly(
                     .clone()
             };
 
-            if history_reached_target {
+            if let Some(history) = committed_history {
                 let live_exists = match live_path.try_exists() {
                     Ok(e) => e,
                     Err(e) => {
@@ -4146,16 +4168,20 @@ pub(crate) fn validate_ethrexdb_state_file_readonly(
                     let live_verdict = get_live_verdict();
                     match &live_verdict {
                         EthrexDbStateIntegrity::HardError { .. } => return live_verdict,
-                        EthrexDbStateIntegrity::Ok { head }
-                            if head_matches(
-                                *head,
-                                manifest.target_block_number,
-                                manifest.target_block_hash,
-                                manifest.target_state_root,
-                            ) =>
-                        {
-                            // Completed pivot installation: startup keeps `ethrexdb.dat`.
-                            return live_verdict;
+                        EthrexDbStateIntegrity::Ok {
+                            head: Some((_, number, hash, state_root)),
+                        } => {
+                            let live = BlockId {
+                                number: *number,
+                                hash: H256(hash.0),
+                                state_root: H256(state_root.0),
+                            };
+                            match is_durable_past_pivot(&history, &manifest, live) {
+                                // Completed pivot installation: startup keeps `ethrexdb.dat`.
+                                Ok(true) => return live_verdict,
+                                Ok(false) => {}
+                                Err(e) => return commit_state_error(e),
+                            }
                         }
                         _ => {}
                     }
@@ -6217,6 +6243,12 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
         }
     }
 
+    fn clear_pending_prev_store(&self) {
+        if let Ok(mut prev_slot) = self.pending_prev_store.lock() {
+            *prev_slot = None;
+        }
+    }
+
     /// Picks and reserves the canonical tip as the block a checkpoint seals, with canonical
     /// updates locked out by the caller, as [`CheckpointTarget::CanonicalTip`] picks it. While
     /// children are being committed on blocks the store gave (see
@@ -6538,6 +6570,8 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
                                 Some((selected, guard))
                             }
                             CheckpointReservation::NothingEligible => None,
+                            // What was asked to be flushed is, whether or not a block is sealed.
+                            _ if flush_rocks => None,
                             CheckpointReservation::NotAdmitted => {
                                 return Ok(CanonicalCheckpointOutcome::NotAdmitted);
                             }
@@ -6562,6 +6596,7 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
             // so, rather than that nothing was left to seal, which its caller may take for a
             // chain beyond recovery.
             if reserved.is_none()
+                && !flush_rocks
                 && let CheckpointTarget::BelowCanonicalTip(request) = &target
                 && !(request.admit)()?
             {
@@ -7361,14 +7396,9 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
                 )?;
             if existing_committed {
                 self.history.sync_wal()?;
-                remove_file_if_exists(&manifest_path)?;
                 // Clear any retained handle immediately once the prior manifest is removed so a
                 // subsequent `.prev` unlink or `fsync_dir` failure can never strand a stale handle.
-                if let Ok(mut prev_slot) = self.pending_prev_store.lock() {
-                    *prev_slot = None;
-                }
-                remove_file_if_exists(&prev_path)?;
-                fsync_dir(&self.dir)?;
+                remove_pivot_recovery_files(&self.dir, || self.clear_pending_prev_store())?;
             } else {
                 if existing.has_prev
                     && !path_try_exists(
@@ -7484,9 +7514,7 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
 
         if let Err(e) = std::fs::rename(&staged.staging_path, &live_path) {
             if !had_pending_manifest {
-                let _ = remove_file_if_exists(&prev_path);
-                let _ = remove_file_if_exists(&manifest_path);
-                let _ = fsync_dir(&self.dir);
+                let _ = remove_pivot_recovery_files(&self.dir, || {});
             }
             return Err(StoreError::Custom(format!(
                 "atomic rename {} -> {}: {e}",
@@ -7634,9 +7662,7 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
             }
             drop(old_store);
             self.history.sync_wal()?;
-            remove_file_if_exists(&pivot_manifest_path(&self.dir))?;
-            remove_file_if_exists(&prev_path)?;
-            fsync_dir(&self.dir)?;
+            remove_pivot_recovery_files(&self.dir, || {})?;
         }
         // Release the exclusive publication fence before moving pre-staged sidecars into place
         // (pure rename under `_swap_guard`: zero `checkpoint_lock` contention with live FCU!).
@@ -10359,15 +10385,9 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
         // unlinking either recovery file so power loss during this window can never lose the
         // canonical sidecar commit while removing the manifest and `.prev` backup.
         self.history.sync_wal()?;
-        remove_file_if_exists(&manifest_path)?;
         // Clear `pending_prev_store` immediately once the manifest is removed so a subsequent
         // `.prev` unlink or `fsync_dir` error can never strand a stale retained handle.
-        if let Ok(mut prev_slot) = self.pending_prev_store.lock() {
-            *prev_slot = None;
-        }
-        remove_file_if_exists(&prev_state_path(&self.dir))?;
-        fsync_dir(&self.dir)?;
-        Ok(())
+        remove_pivot_recovery_files(&self.dir, || self.clear_pending_prev_store())
     }
 
     fn visit_inline_merkle_v2_accounts(
@@ -10968,11 +10988,22 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
         self.auto_sflt.signal_shutdown();
         // 2. Authoritative canonical durability flush runs FIRST so a container SIGKILL deadline
         //    can never lose canonical state while waiting on an optional `.sflt` or hot-page
-        //    accelerator. On graceful SIGTERM/SIGINT shutdown, seal through the exact canonical
-        //    tip so restarts resume with a 0-block gap (< 3s).
+        //    accelerator. The blocks that checkpoints leave unsealed stay so: the next start
+        //    executes them again from the history flushed here, and can still reorg them, which
+        //    it could not if they were sealed.
         let started = std::time::Instant::now();
         let res = self
-            .flush_or_checkpoint_canonical(CheckpointTarget::CanonicalTip, true)
+            .flush_or_checkpoint_canonical(
+                CheckpointTarget::BelowCanonicalTip(&CanonicalCheckpointRequest {
+                    retain: crate::checkpoint_worker::fcu_checkpoint_lag(self),
+                    relieve_capacity: false,
+                    extended_blocks: &|f| self.visit_extended_blocks(f),
+                    caller_block: None,
+                    admit: &|| Ok(true),
+                    defer_pivot_recovery: false,
+                }),
+                true,
+            )
             .map(|_| ());
         let store = self.state_store();
         let db = store.database();
@@ -14565,8 +14596,13 @@ mod tests {
     #[test]
     fn auto_sflt_triggers_across_live_checkpoints_persists_on_shutdown_and_reloads_exact_values() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let backend =
-            EthrexDbHybridBackend::open(dir.path(), 32 * 1024 * 1024).expect("open hybrid");
+        // Leaves 3 blocks unsealed on shutdown.
+        let backend = EthrexDbHybridBackend::open_with_unsealed_limits_for_test(
+            dir.path(),
+            5,
+            DEFAULT_OVERLAY_BUDGET_BYTES,
+        )
+        .expect("open hybrid");
         let (accts, slot_opener, _) = sample_bulk_accounts();
         let mut parent_hash = ethrex_common::H256::from([0x11; 32]);
         let mut parent_root = backend
@@ -14611,8 +14647,12 @@ mod tests {
 
         // Blocks 101 and 102 (below threshold=3): must NOT trigger auto-sflt yet.
         for step in 1u64..=2 {
-            let blk_num = 100 + step;
-            let blk_hash = ethrex_common::H256::from([0x20 + step as u8; 32]);
+            let parent = ParentId {
+                number: 99 + step,
+                hash: parent_hash,
+                state_root: parent_root,
+                timestamp: 0,
+            };
             let upd = make_update(
                 addr_a,
                 Some(AccountInfo {
@@ -14626,19 +14666,10 @@ mod tests {
                 )],
                 false,
             );
-            let (root, _, _) = backend
-                .commit_flat_v2_block(
-                    blk_num - 1,
-                    parent_hash,
-                    parent_root,
-                    blk_num,
-                    blk_hash,
-                    None,
-                    &[upd],
-                )
-                .expect("commit below threshold");
-            parent_hash = blk_hash;
-            parent_root = root;
+            let header = commit_child(&backend, parent, &[upd]).expect("commit below threshold");
+            record_canonical_head(&backend, &header).expect("record canonical head");
+            parent_hash = header.hash();
+            parent_root = header.state_root;
         }
         backend.auto_sflt.wait_for_idle_for_test();
         assert!(backend.storage_filter_stats().is_none());
@@ -14677,10 +14708,9 @@ mod tests {
         );
 
         // Commit block 104 and record canonical tip in RocksDB WITHOUT manually calling
-        // `checkpoint_through` so `flush_for_shutdown()` ITSELF advances durability 100 -> 104
+        // `checkpoint_through` so `flush_for_shutdown()` ITSELF advances durability 100 -> 101
         // and binds `.sflt` to the new durable head!
         let b104_hash = ethrex_common::H256::from([0x24; 32]);
-        let live_slot_key = ethrex_common::H256::from([0x34; 32]);
         let upd104 = make_update(
             addr_a,
             Some(AccountInfo {
@@ -14688,7 +14718,10 @@ mod tests {
                 balance: CommonU256::from(1004),
                 code_hash: ethrex_common::H256::from(ethrexdb::EMPTY_KECCAK_HASH.0),
             }),
-            &[(live_slot_key, CommonU256::from(4444u64))],
+            &[(
+                ethrex_common::H256::from([0x34; 32]),
+                CommonU256::from(4444u64),
+            )],
             false,
         );
         let _ = backend
@@ -14718,12 +14751,12 @@ mod tests {
             "durable head must still be at pivot 100 before flush_for_shutdown"
         );
 
-        // Graceful shutdown advances durability to 104 and binds `.sflt` to durable block 104.
+        // Graceful shutdown advances durability to 101 and binds `.sflt` to durable block 101.
         backend.flush_for_shutdown().expect("flush_for_shutdown");
         assert_eq!(
             backend.state_store().database().durable_head().block.number,
-            104,
-            "flush_for_shutdown itself must advance durable head to canonical tip 104"
+            101,
+            "flush_for_shutdown itself must advance durable head to 3 below canonical tip 104"
         );
         assert!(
             sflt_path.exists(),
@@ -14741,12 +14774,13 @@ mod tests {
         assert!(st2.is_ribbon);
         assert_eq!(st2.fingerprint_bits, DEFAULT_AUTO_SFLT_FP_BITS);
         let view2 = backend2.begin_read().expect("begin_read after reopen");
-        let live_slot_hash = ethrexdb::keccak256(live_slot_key.as_bytes()).0;
+        // Written by block 101.
+        let live_slot_hash = ethrexdb::keccak256(&[0x31; 32]).0;
         let present = view2
             .get_flat_storage_typed(&acct_hash_a, &live_slot_hash)
             .expect("flat storage supported")
             .expect("read present slot");
-        assert_eq!(present, Some(CommonU256::from(4444u64)));
+        assert_eq!(present, Some(CommonU256::from(11u64)));
         let absent_hash = ethrexdb::keccak256(&[0xEE; 32]).0;
         let absent = view2
             .get_flat_storage_typed(&acct_hash_a, &absent_hash)
@@ -14828,8 +14862,14 @@ mod tests {
     #[test]
     fn auto_sflt_deterministic_in_flight_shutdown_and_concurrent_commits_progress() {
         let dir = tempfile::tempdir().expect("tempdir");
+        // Leaves 1 block unsealed on shutdown.
         let backend = Arc::new(
-            EthrexDbHybridBackend::open(dir.path(), 32 * 1024 * 1024).expect("open hybrid"),
+            EthrexDbHybridBackend::open_with_unsealed_limits_for_test(
+                dir.path(),
+                3,
+                DEFAULT_OVERLAY_BUDGET_BYTES,
+            )
+            .expect("open hybrid"),
         );
         let (accts, slot_opener, _) = sample_bulk_accounts();
         let mut parent_hash = ethrex_common::H256::from([0x13; 32]);
@@ -14875,7 +14915,6 @@ mod tests {
         drop(view);
 
         // Block 101 triggers background worker; wait deterministically until worker is IN-FLIGHT.
-        let b101_hash = ethrex_common::H256::from([0x51; 32]);
         let upd = make_update(
             addr_a,
             Some(AccountInfo {
@@ -14886,11 +14925,15 @@ mod tests {
             &[],
             false,
         );
-        let (b101_root, _, _) = backend
-            .commit_flat_v2_block(100, parent_hash, parent_root, 101, b101_hash, None, &[upd])
-            .expect("commit 101");
-        parent_hash = b101_hash;
-        parent_root = b101_root;
+        let parent = ParentId {
+            number: 100,
+            hash: parent_hash,
+            state_root: parent_root,
+            timestamp: 0,
+        };
+        let b101 = commit_child(&backend, parent, &[upd]).expect("commit 101");
+        parent_hash = b101.hash();
+        parent_root = b101.state_root;
         entered_rx
             .recv_timeout(std::time::Duration::from_secs(5))
             .expect("background auto-sflt worker must deterministically enter");
@@ -14926,6 +14969,7 @@ mod tests {
         prog_handle.join().expect("progress thread joined");
 
         // Record canonical tip 102 in RocksDB while durable head is still 100.
+        record_canonical_head(&backend, &b101).expect("record canonical 101");
         {
             let mut rtx = backend.history.begin_write().expect("history tx");
             rtx.put(
@@ -14953,7 +14997,7 @@ mod tests {
         // CANCELLATION-RESISTANT barrier (`ignore_cancel_until_release = true`). This proves
         // deterministically that:
         //   (a) lock-free `signal_shutdown()` sets `cancel` immediately, AND
-        //   (b) `flush_or_checkpoint_canonical()` advances durable head to 102 BEFORE
+        //   (b) `flush_or_checkpoint_canonical()` advances durable head to 101 BEFORE
         //       `join_after_shutdown()` waits for the stalled worker!
         let (shut_tx, shut_rx) = std::sync::mpsc::channel();
         let b_shut = Arc::clone(&backend);
@@ -14962,14 +15006,14 @@ mod tests {
             shut_tx.send(()).expect("send shutdown done");
         });
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while backend.state_store().database().durable_head().block.number < 102 {
+        while backend.state_store().database().durable_head().block.number < 101 {
             assert!(
                 std::time::Instant::now() < deadline,
-                "flush_for_shutdown failed to advance durable head to 102 while worker was parked"
+                "flush_for_shutdown failed to advance durable head to 101 while worker was parked"
             );
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        // Durable head reached 102 WHILE worker is still stalled (shutdown has not returned yet)!
+        // Durable head reached 101 WHILE worker is still stalled (shutdown has not returned yet)!
         assert!(
             backend.auto_sflt.shutting_down.load(Ordering::Acquire),
             "signal_shutdown must have set shutting_down"
@@ -17335,8 +17379,14 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let state_path = dir.path().join(ETHREXDB_STATE_FILENAME);
         let hints_path = ethrexdb::default_hot_pages_path(&state_path);
+        // Leaves 1 block unsealed on shutdown.
         let backend = Arc::new(
-            EthrexDbHybridBackend::open(dir.path(), 32 * 1024 * 1024).expect("open hybrid"),
+            EthrexDbHybridBackend::open_with_unsealed_limits_for_test(
+                dir.path(),
+                3,
+                DEFAULT_OVERLAY_BUDGET_BYTES,
+            )
+            .expect("open hybrid"),
         );
         let (accts, slot_opener, samples) = sample_bulk_accounts();
         let parent_hash = ethrex_common::H256::from([0xDD; 32]);
@@ -17351,41 +17401,30 @@ mod tests {
             )
             .expect("bulk load format v6");
 
-        // Commit an uncheckpointed canonical block 101 (durable_head stays at 100) so we can
+        // Commit uncheckpointed canonical blocks 101 and 102 (durable_head stays at 100) so we can
         // deterministically verify canonical durability advances to 101 WHILE the periodic save
         // is still blocked in-flight!
         let addr_a = Address::from_slice(&[0x01; 20]);
-        let b101_hash = ethrex_common::H256::from([0xDE; 32]);
-        let upd = make_update(
-            addr_a,
-            Some(AccountInfo {
-                nonce: 41,
-                balance: CommonU256::from(4001),
-                code_hash: ethrex_common::H256::from(ethrexdb::EMPTY_KECCAK_HASH.0),
-            }),
-            &[],
-            false,
-        );
-        let _ = backend
-            .commit_flat_v2_block(100, parent_hash, parent_root, 101, b101_hash, None, &[upd])
-            .expect("commit 101");
-        {
-            let mut rtx = backend.history.begin_write().expect("history tx");
-            rtx.put(
-                CHAIN_DATA,
-                &chain_data_key(ChainDataIndex::LatestBlockNumber),
-                &101u64.to_le_bytes(),
-            )
-            .expect("put latest");
-            rtx.put(
-                CANONICAL_BLOCK_HASHES,
-                &101u64.to_le_bytes(),
-                &b101_hash.encode_to_vec(),
-            )
-            .expect("put canon hash");
-            rtx.put(HEADERS, &b101_hash.encode_to_vec(), &[1u8])
-                .expect("put header marker");
-            rtx.commit().expect("commit rocks canon 101");
+        let mut parent = ParentId {
+            number: 100,
+            hash: parent_hash,
+            state_root: parent_root,
+            timestamp: 0,
+        };
+        for nonce in [41, 42] {
+            let upd = make_update(
+                addr_a,
+                Some(AccountInfo {
+                    nonce,
+                    balance: CommonU256::from(4001),
+                    code_hash: ethrex_common::H256::from(ethrexdb::EMPTY_KECCAK_HASH.0),
+                }),
+                &[],
+                false,
+            );
+            let header = commit_child(&backend, parent, &[upd]).expect("commit block");
+            record_canonical_head(&backend, &header).expect("record canonical head");
+            parent = ParentId::from(&header);
         }
         assert_eq!(
             backend.state_store().database().durable_head().block.number,
@@ -17740,8 +17779,20 @@ mod tests {
                 update
             })
             .collect();
+        let header = commit_child(backend, parent, &updates)?;
+        record_canonical_head(backend, &header)?;
+        Ok(header)
+    }
+
+    /// Commits a child of `parent` with `updates` to EthrexDB.
+    fn commit_child<H: ChainHistoryStore>(
+        backend: &EthrexDbHybridBackend<H>,
+        parent: ParentId,
+        updates: &[AccountUpdate],
+    ) -> Result<ethrex_common::types::BlockHeader, StoreError> {
+        let number = parent.number + 1;
         let root = backend
-            .preview_flat_v2_state_root(parent.number, parent.hash, parent.state_root, &updates)?
+            .preview_flat_v2_state_root(parent.number, parent.hash, parent.state_root, updates)?
             .expect("parent state is held");
         let header = ethrex_common::types::BlockHeader {
             parent_hash: parent.hash,
@@ -17757,8 +17808,17 @@ mod tests {
             number,
             header.hash(),
             None,
-            &updates,
+            updates,
         )?;
+        Ok(header)
+    }
+
+    /// Records `header` as the canonical head in the history store.
+    fn record_canonical_head<H: ChainHistoryStore>(
+        backend: &EthrexDbHybridBackend<H>,
+        header: &ethrex_common::types::BlockHeader,
+    ) -> Result<(), StoreError> {
+        let number = header.number;
         let mut tx = backend.begin_write()?;
         tx.put(
             HEADERS,
@@ -17775,8 +17835,7 @@ mod tests {
             &chain_data_key(ChainDataIndex::LatestBlockNumber),
             &number.to_le_bytes(),
         )?;
-        tx.commit()?;
-        Ok(header)
+        tx.commit()
     }
 
     fn canonical_chain<H: ChainHistoryStore>(
@@ -17807,6 +17866,193 @@ mod tests {
 
     fn durable_number<H: ChainHistoryStore>(backend: &EthrexDbHybridBackend<H>) -> u64 {
         backend.inline_merkle_v2_durable_head_block().unwrap().0
+    }
+
+    /// A chain of 10 canonical blocks whose state is durable at the tip, in a datadir closed with
+    /// the state file as it was at block 2 beside it, as the backup of a pivot installation.
+    fn closed_chain_with_an_old_backup(dir: &Path) -> Vec<ethrex_common::types::BlockHeader> {
+        let backend = EthrexDbHybridBackend::open(dir, 16 * 1024 * 1024).unwrap();
+        let headers = canonical_chain(&backend, 10);
+        for durable in [2, 10] {
+            backend
+                .checkpoint_inline_merkle_v2_canonical(&below_canonical_tip(10 - durable))
+                .unwrap();
+            assert_eq!(durable_number(&backend), durable);
+            if durable == 2 {
+                std::fs::copy(dir.join(ETHREXDB_STATE_FILENAME), prev_state_path(dir)).unwrap();
+            }
+        }
+        headers
+    }
+
+    /// The manifest of a pivot installation at block 5 of `headers` over block 2.
+    fn manifest_at_block_5(headers: &[ethrex_common::types::BlockHeader]) -> PivotInstallManifest {
+        PivotInstallManifest {
+            phase: "activated".to_string(),
+            target_block_number: 5,
+            target_block_hash: headers[5].hash().0,
+            target_state_root: headers[5].state_root.0,
+            prev_block_number: 2,
+            prev_block_hash: headers[2].hash().0,
+            prev_state_root: headers[2].state_root.0,
+            has_prev: true,
+            pre_install_rocks_head: None,
+        }
+    }
+
+    /// What `ethrex doctor` says startup will open `dir` at.
+    fn doctor_head(dir: &Path) -> Option<u64> {
+        match validate_ethrexdb_state_file_readonly(dir) {
+            crate::EthrexDbStateIntegrity::Ok { head } => head.map(|(_, number, _, _)| number),
+            _ => None,
+        }
+    }
+
+    /// A state file that later checkpoints moved above the pivot, on the canonical chain, SHALL be
+    /// what startup opens when the manifest of the installation is still there, whether or not its
+    /// backup is, and both files SHALL be gone after.
+    #[test]
+    fn a_state_past_the_pivot_survives_a_stranded_manifest() {
+        for backup_left in [true, false] {
+            let dir = tempfile::TempDir::new().unwrap();
+            let headers = closed_chain_with_an_old_backup(dir.path());
+            if !backup_left {
+                std::fs::remove_file(prev_state_path(dir.path())).unwrap();
+            }
+            write_pivot_manifest_atomic(dir.path(), &manifest_at_block_5(&headers)).unwrap();
+
+            assert_eq!(doctor_head(dir.path()), Some(10), "backup {backup_left}");
+            let backend = EthrexDbHybridBackend::open(dir.path(), 16 * 1024 * 1024)
+                .unwrap_or_else(|e| panic!("backup {backup_left}: {e}"));
+            assert_eq!(
+                backend.inline_merkle_v2_durable_head_block(),
+                Some((10, headers[10].hash(), headers[10].state_root)),
+                "backup {backup_left}"
+            );
+            assert!(!pivot_manifest_path(dir.path()).exists());
+            assert!(!prev_state_path(dir.path()).exists());
+        }
+    }
+
+    /// A state file above the pivot that is not on the canonical chain SHALL not pass for the
+    /// installed pivot: startup goes back to the backup.
+    #[test]
+    fn a_state_past_the_pivot_off_the_canonical_chain_gives_way_to_the_backup() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let headers = closed_chain_with_an_old_backup(dir.path());
+        write_pivot_manifest_atomic(dir.path(), &manifest_at_block_5(&headers)).unwrap();
+        {
+            let rocks = RocksDBBackend::open(dir.path(), 8 * 1024 * 1024).unwrap();
+            let mut tx = rocks.begin_write().unwrap();
+            tx.put(
+                CANONICAL_BLOCK_HASHES,
+                &10u64.to_le_bytes(),
+                &ethrex_common::H256::repeat_byte(0xAB).encode_to_vec(),
+            )
+            .unwrap();
+            tx.commit().unwrap();
+        }
+
+        assert_eq!(doctor_head(dir.path()), Some(2));
+        let backend = EthrexDbHybridBackend::open(dir.path(), 16 * 1024 * 1024).unwrap();
+        assert_eq!(durable_number(&backend), 2);
+        assert!(!pivot_manifest_path(dir.path()).exists());
+        assert!(!prev_state_path(dir.path()).exists());
+    }
+
+    /// The manifest of a completed installation SHALL be removed before the backup it names, so
+    /// that stopping between the two leaves no manifest whose backup is missing. Here the backup
+    /// cannot be removed, being a directory.
+    #[test]
+    fn a_completed_pivot_loses_its_manifest_before_its_backup() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let headers = closed_chain_with_an_old_backup(dir.path());
+        std::fs::remove_file(prev_state_path(dir.path())).unwrap();
+        std::fs::create_dir(prev_state_path(dir.path())).unwrap();
+        let manifest = manifest_at_block_5(&headers);
+        let rocks = RocksDBBackend::open(dir.path(), 8 * 1024 * 1024).unwrap();
+
+        type Finalize = fn(&Path, &RocksDBBackend) -> Result<(), StoreError>;
+        let finalizers: [Finalize; 2] = [
+            |dir, rocks| recover_incomplete_pivot_installation(dir, rocks),
+            |dir, rocks| try_reconcile_committed_pivot_manifest(dir, rocks, None).map(|_| ()),
+        ];
+        for finalize in finalizers {
+            write_pivot_manifest_atomic(dir.path(), &manifest).unwrap();
+            finalize(dir.path(), &rocks).expect_err("the backup stays");
+            assert!(prev_state_path(dir.path()).exists());
+            assert!(!pivot_manifest_path(dir.path()).exists());
+        }
+    }
+
+    /// A clean shutdown SHALL leave unsealed what running checkpoints do, with everything else
+    /// flushed, and the next start SHALL be able to replace any of those blocks once it has
+    /// executed them again.
+    #[test]
+    fn a_clean_shutdown_keeps_the_reorg_window_unsealed() {
+        const BLOCKS: u64 = 140;
+        const SEALED: u64 = BLOCKS - 128;
+        let dir = tempfile::TempDir::new().unwrap();
+        let backend = EthrexDbHybridBackend::open(dir.path(), 16 * 1024 * 1024).unwrap();
+        let headers = canonical_chain(&backend, BLOCKS);
+        backend.flush_for_shutdown().unwrap();
+        assert_eq!(durable_number(&backend), SEALED);
+        // With as much sealed already, another one has nothing to seal.
+        backend.flush_for_shutdown().unwrap();
+        assert_eq!(durable_number(&backend), SEALED);
+        drop(backend);
+
+        let backend = EthrexDbHybridBackend::open(dir.path(), 16 * 1024 * 1024).unwrap();
+        assert_eq!(
+            read_history_durable_canonical_head(&*backend.history).unwrap(),
+            Some((BLOCKS, headers[BLOCKS as usize].hash()))
+        );
+        let mut parent = ParentId::from(&headers[SEALED as usize]);
+        for header in &headers[SEALED as usize + 1..] {
+            let replayed = commit_canonical_block(&backend, parent, 1).unwrap();
+            assert_eq!(replayed.hash(), header.hash());
+            parent = ParentId::from(&replayed);
+        }
+        assert_eq!(backend.inline_merkle_v2_rollback_floor(), Some(SEALED));
+
+        for replaced in [BLOCKS, SEALED + 1] {
+            let parent = &headers[replaced as usize - 1];
+            backend
+                .rollback_inline_merkle_v2_to_block(parent.number, parent.hash(), parent.state_root)
+                .unwrap_or_else(|e| panic!("block {replaced}: {e}"));
+            let sibling = commit_canonical_block(&backend, ParentId::from(parent), 2).unwrap();
+            assert_ne!(sibling.hash(), headers[replaced as usize].hash());
+        }
+    }
+
+    /// Blocks being extended that keep changing while a target is picked keep a checkpoint from
+    /// sealing, but SHALL not keep a clean shutdown from flushing the history.
+    #[test]
+    fn a_clean_shutdown_flushes_though_it_cannot_seal() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let history = Arc::new(RecordingInMemoryChainHistory::new());
+        let backend = EthrexDbHybridBackend::open_with_owned_history_and_code_slab_env(
+            dir.path(),
+            Arc::clone(&history),
+            0,
+            None,
+            None,
+            &crate::store::EthrexDbConfig::default(),
+        )
+        .unwrap();
+        let headers = canonical_chain(&backend, 130);
+        // Another block each time they are asked for.
+        let blocks: Vec<_> = headers.iter().map(|h| (h.number, h.hash())).collect();
+        let asked = AtomicU64::new(100);
+        backend.set_inline_merkle_v2_extended_blocks(Arc::new(move |f| {
+            let block = asked.fetch_add(1, Ordering::Relaxed) as usize % blocks.len();
+            f(&blocks[block..=block])
+        }));
+
+        let flushes = history.flush_calls.load(Ordering::SeqCst);
+        backend.flush_for_shutdown().unwrap();
+        assert_eq!(durable_number(&backend), 0);
+        assert_eq!(history.flush_calls.load(Ordering::SeqCst), flushes + 1);
     }
 
     /// The target SHALL be the canonical block `retain` below the canonical head as the history
