@@ -34,7 +34,7 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-30d4976b.js";
+            window.path_to_searchindex_js = "../../searchindex-e7204469.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../../toc-df19f004.js"></script>
@@ -275,8 +275,67 @@ cast rpc anvil_reset
 <ul>
 <li><strong>Standard Ethereum RPC:</strong> <code>eth_chainId</code>, <code>eth_blockNumber</code>, <code>eth_getBalance</code>, <code>eth_getStorageAt</code>, <code>eth_getCode</code>, <code>eth_getTransactionCount</code>, <code>eth_getProof</code>, <code>eth_call</code>, <code>eth_estimateGas</code>, <code>eth_createAccessList</code>, <code>eth_simulateV1</code>, <code>eth_sendRawTransaction</code>, <code>eth_sendTransaction</code>, <code>eth_sendUnsignedTransaction</code>, <code>eth_sign</code>, <code>eth_signTypedData_v4</code>, <code>eth_getBlockByNumber</code>, <code>eth_getBlockByHash</code>, <code>eth_getBlockReceipts</code>, <code>eth_getTransactionByHash</code>, <code>eth_getTransactionReceipt</code>, <code>eth_getLogs</code>, <code>eth_subscribe</code> / <code>eth_unsubscribe</code>, <code>debug_traceTransaction</code>, <code>debug_traceCall</code>, <code>debug_executionWitness</code>.</li>
 <li><strong>Anvil / Hardhat / EVM Cheatcodes:</strong> <code>evm_snapshot</code>, <code>evm_revert</code>, <code>evm_mine</code>, <code>anvil_mine</code>, <code>hardhat_mine</code>, <code>evm_increaseTime</code>, <code>evm_setNextBlockTimestamp</code>, <code>anvil_setTime</code>, <code>evm_setAutomine</code>, <code>evm_setIntervalMining</code>, <code>anvil_impersonateAccount</code>, <code>anvil_stopImpersonatingAccount</code>, <code>anvil_autoImpersonateAccount</code>, <code>anvil_setBalance</code>, <code>anvil_setStorageAt</code>, <code>anvil_setCode</code>, <code>anvil_setNonce</code>, <code>anvil_setNextBlockBaseFeePerGas</code>, <code>evm_setBlockGasLimit</code>, <code>anvil_setCoinbase</code>, <code>anvil_setPrevRandao</code>, <code>anvil_setChainId</code>, <code>anvil_reset</code>, <code>anvil_dumpState</code>, <code>anvil_loadState</code>, <code>anvil_dealERC20</code>.</li>
-<li><strong>Ethrex-Native Extensions:</strong> <code>ethrex_createBranch</code>, <code>ethrex_switchBranch</code>, <code>ethrex_listBranches</code>, <code>ethrex_profileCall</code>, <code>ethrex_simulateBranches</code>.</li>
+<li><strong>Ethrex-Native Extensions:</strong> <code>ethrex_branchCreate</code>, <code>ethrex_branchCheckout</code>, <code>ethrex_branchList</code>, <code>ethrex_branchDelete</code>, <code>ethrex_branchDiff</code> (plus legacy aliases <code>ethrex_createBranch</code>, <code>ethrex_switchBranch</code>, <code>ethrex_listBranches</code>, <code>ethrex_diffBranch</code>), <code>ethrex_profileCall</code>, <code>ethrex_simulateBranches</code>.</li>
 </ul>
+<hr>
+<h2 id="git-style-branching--state-diffs-ethrex_branch"><a class="header" href="#git-style-branching--state-diffs-ethrex_branch">Git-Style Branching &amp; State Diffs (<code>ethrex_branch*</code>)</a></h2>
+<p>Every <code>ethrex fork</code> session starts on a default branch named <code>"main"</code>. Branches are zero-copy copy-on-write pointers over the immutable <code>ForkStateLayer</code> DAG (and EthrexDB <code>ReadOnlyStateBranch</code> when backed by <code>--datadir</code>), enabling instant side-by-side protocol upgrade, exploit, and incident simulations.</p>
+<ul>
+<li><strong>Branch-scoped snapshots &amp; pending pool:</strong> <code>evm_snapshot</code> / <code>evm_revert</code> are scoped to the branch where the snapshot was created (reverting a snapshot from another branch returns <code>false</code> without corrupting the active branch), and uncommitted pending transactions are preserved per branch across checkouts.</li>
+<li><strong>Name grammar &amp; limits:</strong> Branch names must be <code>1..=64</code> ASCII bytes from <code>[a-zA-Z0-9._/-]</code>, rejecting <code>..</code>, <code>.</code> path segments, leading/trailing <code>/</code>, and consecutive <code>//</code>. Duplicate branch creation is rejected with <code>-32602</code> (never silently overwrites), total live branches are capped at <code>64</code> (<code>-32005</code>), and <code>parentBranch</code> records the historical name of the branch a branch was forked from.</li>
+<li><strong>Legacy aliases:</strong> <code>ethrex_createBranch</code>, <code>ethrex_switchBranch</code>, <code>ethrex_listBranches</code>, and <code>ethrex_diffBranch</code> remain supported with the stricter name validation, duplicate-creation rejection, and <code>64</code>-branch cap. <code>ethrex_diffBranch</code> fails closed (<code>-32005</code>) if a diff would exceed response bounds or encounters unenumerable cleared base storage; use <code>ethrex_branchDiff</code> for bounded/truncated diff responses.</li>
+</ul>
+<h3 id="rpc-reference"><a class="header" href="#rpc-reference">RPC Reference</a></h3>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Method</th><th>Parameters</th><th>Description</th></tr>
+</thead>
+<tbody>
+<tr><td><code>ethrex_branchCreate</code></td><td><code>[name, fromBranch?]</code></td><td>Create a new named branch off the active branch (or optional <code>fromBranch</code>). Duplicate names are rejected (<code>-32602</code>) and live branches are capped at <code>64</code> (<code>-32005</code>).</td></tr>
+<tr><td><code>ethrex_branchCheckout</code></td><td><code>[name]</code></td><td>Atomically switch the active fork head, state, and branch-local pending transaction pool to <code>name</code>, saving the outgoing branch’s latest tip and pending transactions losslessly first.</td></tr>
+<tr><td><code>ethrex_branchList</code></td><td><code>[]</code></td><td>List all named branches sorted deterministically with <code>{ name, active, blockNumber, blockHash, stateRoot, parentBranch, dirtyAccounts, dirtySlots }</code>.</td></tr>
+<tr><td><code>ethrex_branchDelete</code></td><td><code>[name]</code></td><td>Delete a non-active, non-<code>"main"</code> branch and release its overlay references and branch-local snapshots immediately.</td></tr>
+<tr><td><code>ethrex_branchDiff</code></td><td><code>[branchA?, branchB?]</code></td><td>Compute the exact, bounded (<code>4,096</code> accounts / <code>16,384</code> slots per account / <code>65,536</code> total slots), deterministically sorted (<code>(address, slot)</code>) state diff between two branches without mutating either branch. With 1 arg (<code>[branchA]</code>), diffs <code>branchA</code> (before) against the active branch (after); with 0 args (<code>[]</code>), diffs <code>"main"</code> against the active branch. Sets <code>truncated: true</code> (and per-account <code>storageCleared: true</code> if inherited base storage was wiped on a non-enumerable backend) whenever output is incomplete.</td></tr>
+</tbody>
+</table>
+</div>
+<h3 id="example-ethrex_branchdiff-response"><a class="header" href="#example-ethrex_branchdiff-response">Example <code>ethrex_branchDiff</code> Response</a></h3>
+<pre><code class="language-json">{
+  "beforeBranch": {
+    "name": "scenario-a",
+    "blockNumber": "0x1",
+    "blockHash": "0x...",
+    "stateRoot": "0x..."
+  },
+  "afterBranch": {
+    "name": "scenario-b",
+    "blockNumber": "0x1",
+    "blockHash": "0x...",
+    "stateRoot": "0x..."
+  },
+  "accountCount": 1,
+  "storageSlotCount": 1,
+  "truncated": false,
+  "accounts": [
+    {
+      "address": "0x000000000000000000000000000000000000c0de",
+      "status": "modified",
+      "balance": { "before": "0x0", "after": "0x0" },
+      "nonce": { "before": 0, "after": 0 },
+      "codeChanged": false,
+      "codeHash": { "before": "0x...", "after": "0x..." },
+      "storage": {
+        "0x0000000000000000000000000000000000000000000000000000000000000000": {
+          "before": "0x1",
+          "after": "0x2"
+        }
+      }
+    }
+  ]
+}
+</code></pre>
+<p>See <code>examples/fork/branch_diff_demo.sh</code> for a runnable end-to-end branching &amp; state-diff walkthrough.</p>
 <hr>
 <h2 id="read-only-datadir--security-guarantees"><a class="header" href="#read-only-datadir--security-guarantees">Read-Only Datadir &amp; Security Guarantees</a></h2>
 <ol>
