@@ -83,8 +83,14 @@ contract RouterProof is World {
     /// Every call out is checked for (a), (b) and (d), and the leg leaves BUSY and PAYEE as they
     /// were. So the same holds for any number of legs, one after the other.
     function leg(uint8 kind) internal {
+        leg(kind, 0, 0);
+    }
+
+    /// Only legs with these marks: LOAN is 0x40 and FORWARD 0x80.
+    function leg(uint8 kind, uint8 mask, uint8 marks) internal {
         build();
         bytes memory route = legs(true, kind, 1);
+        vm.assume(uint8(route[1]) & mask == marks);
         address sold;
         assembly {
             sold := shr(96, mload(add(route, 54)))
@@ -93,21 +99,19 @@ contract RouterProof is World {
             route := add(route, 1)
             mstore(route, length)
         }
-        // Token 1 is kept at PAYEE's own slot. See `AnyToken` and the README.
-        if (!anyToken()) vm.assume(sold != address(1));
         if (sold == address(0)) sold = WETH;
         uint256 owed = svm.createUint256("owed");
         (uint256 other, uint256 debt) = (svm.createUint256("other"), svm.createUint256("debt"));
         vm.assume(other != BUSY_SLOT && other != PAYEE_SLOT && other != uint160(sold));
         poke(BUSY_SLOT, 1);
-        poke(uint160(sold), uint160(sold) == PAYEE_SLOT ? 0 : owed);
+        poke(uint160(sold), owed);
         poke(other, debt);
         reentered = false;
         vm.prank(V4);
         (bool ok,) = ROUTER.call(abi.encodeCall(IRouter.unlockCallback, (route)));
         reentered = true;
         if (!ok) return;
-        assert(kind <= 5);
+        assert(kind <= 6);
         reached();
         assert(peek(BUSY_SLOT) == 1 && peek(PAYEE_SLOT) == 0);
         // Loans are paid back, and what is owed of other tokens stays.
@@ -137,10 +141,6 @@ contract RouterProof is World {
         assert(!ok);
     }
 
-    function anyToken() internal pure virtual returns (bool) {
-        return false;
-    }
-
     function reached() internal pure virtual {}
 
     function check_leg0() external { leg(0); }
@@ -149,14 +149,12 @@ contract RouterProof is World {
     function check_leg3() external { leg(3); }
     function check_leg4() external { leg(4); }
     function check_leg5() external { leg(5); }
-    function check_leg6() external { leg(6); }
-}
-
-/// The same without the exception for token 1.
-contract AnyToken is RouterProof {
-    function anyToken() internal pure override returns (bool) {
-        return true;
-    }
+    // All of kind 6, in four parts because it takes long.
+    function check_leg6() external { leg(6, 0xc0, 0x00); }
+    function check_leg6_loan() external { leg(6, 0xc0, 0x40); }
+    function check_leg6_forward() external { leg(6, 0xc0, 0x80); }
+    function check_leg6_both() external { leg(6, 0xc0, 0xc0); }
+    function check_leg7() external { leg(7); }
 }
 
 /// Fails if a proof has a path to the end of a swap or leg that works. So it must fail.

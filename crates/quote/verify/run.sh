@@ -1,7 +1,7 @@
 #!/bin/sh
 # Runs the proofs. See README.md. Tools go to target/, or to $TOOLS.
 #
-#   run.sh [router|fixed|attacks|rust|lean|mutants]...     all of them if none is given
+#   run.sh [router|attacks|rust|lean|mutants]...     all of them if none is given
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 contracts=$here/../engine/contracts
@@ -17,15 +17,15 @@ fi
 FOUNDRY_SOLC=$(command -v solc)
 export FOUNDRY_SOLC
 
-# stage <name> <runtime code> <BUSY slot> <PAYEE slot>: a Foundry project with that router.
+# stage <name> <runtime code>: a Foundry project with that router.
 stage() {
     rm -rf "${work:?}/$1"
     mkdir -p "$work/$1"
     cp "$here"/router/*.sol "$here/router/foundry.toml" "$work/$1/"
     {
         echo 'pragma solidity 0.8.33;'
-        echo "uint256 constant BUSY_SLOT = $3;"
-        echo "uint256 constant PAYEE_SLOT = $4;"
+        echo "uint256 constant BUSY_SLOT = 1 << 160;"
+        echo "uint256 constant PAYEE_SLOT = 1 << 161;"
         echo "bytes constant ROUTER_CODE = hex\"$(tr -d '\n' <"$2")\";"
     } >"$work/$1/Code.sol"
 }
@@ -69,43 +69,29 @@ checks() {
     ! grep -q WRONG "$work/checks.out"
 }
 
-legs='check_leg0 check_leg1 check_leg2 check_leg3 check_leg4 check_leg5'
+legs='check_leg0 check_leg1 check_leg2 check_leg3 check_leg4 check_leg5 check_leg6
+    check_leg6_loan check_leg6_forward check_leg6_both'
 
 router() {
     compile "$contracts/Router.sol" "$work/build"
     cmp "$work/build/Router.hex" "$contracts/Router.hex"
-    stage router "$contracts/Router.hex" 0 1
+    stage router "$contracts/Router.hex"
     {
-        for t in check_idle check_callback check_swap $legs check_leg6; do
+        for t in check_idle check_callback check_loan check_swap $legs check_leg7; do
             echo "router RouterProof $t pass"
         done
         for t in check_swap $legs; do echo "router Reach $t fail"; done
-        # The two faults the README describes.
-        echo "router RouterProof check_loan fail"
-        echo "router AnyToken check_leg0 fail"
     } | checks
 }
 
-fixed() {
-    mkdir -p "$work/fixed-build"
-    patch -s -o "$work/fixed-build/Router.sol" "$contracts/Router.sol" "$here/router/fix.diff"
-    compile "$work/fixed-build/Router.sol" "$work/fixed-build"
-    stage fixed "$work/fixed-build/Router.hex" '1 << 160' '1 << 161'
-    for t in check_idle check_callback check_loan check_swap $legs check_leg6; do
-        echo "fixed AnyToken $t pass"
-    done | checks
-}
-
-# Plants one bug at a time. Those in the router go into the fixed one, which passes everything.
+# Plants the bugs of mutants.txt, one at a time.
 mutants() {
-    mkdir -p "$work/fixed-build"
-    patch -s -o "$work/fixed-build/Router.sol" "$contracts/Router.sol" "$here/router/fix.diff"
-    python3 "$here/mutate.py" "$work/fixed-build/Router.sol" "$work/bugs" >"$work/bugs.txt"
+    python3 "$here/mutate.py" "$contracts/Router.sol" "$work/bugs" >"$work/bugs.txt"
     : >"$work/bugs.jobs"
     while read -r name proof; do
         compile "$work/bugs/$name/Router.sol" "$work/bugs/$name"
-        stage "bug-$name" "$work/bugs/$name/Router.hex" '1 << 160' '1 << 161'
-        echo "bug-$name AnyToken $proof fail" >>"$work/bugs.jobs"
+        stage "bug-$name" "$work/bugs/$name/Router.hex"
+        echo "bug-$name RouterProof $proof fail" >>"$work/bugs.jobs"
     done <"$work/bugs.txt"
     checks <"$work/bugs.jobs"
 
@@ -121,7 +107,7 @@ mutants() {
             log=$work/bugs/$name/log
             crate=$work/bugs/$name/verify/kani
             if [ "$proof" = small ]; then
-                if (small "$crate" </dev/null) >"$log" 2>&1 || ! grep -q '1 failed' "$log"; then
+                if (small "$crate" </dev/null) >"$log" 2>&1 || ! grep -q 'panicked at src/small.rs' "$log"; then
                     echo "WRONG  $name: see $log" && return 1
                 fi
                 echo "ok  $name small: fail, expected fail"
@@ -140,29 +126,49 @@ mutants() {
     done
 }
 
+# forge_says <stage> <tests> <N passed; M failed>
+forge_says() {
+    (cd "$work/$1" && forge test --match-contract Exploit --match-test "$2") >"$work/$1.log" 2>&1 || true
+    if grep -q "^Suite result: .* $3" "$work/$1.log"; then
+        echo "ok  $1 $2: $3"
+    else
+        echo "WRONG  $1 $2: see $work/$1.log" && return 1
+    fi
+}
+
+# The attacks fail on the router. They work on it without the guard, so they are real.
 attacks() {
-    stage attacks "$contracts/Router.hex" 0 1
-    (cd "$work/attacks" && forge test --match-contract Exploit)
+    stage attacks "$contracts/Router.hex"
+    forge_says attacks test_attack '0 passed; 2 failed'
+    forge_says attacks 'test_control|test_allowance' '2 passed; 0 failed'
+    python3 "$here/mutate.py" "$contracts/Router.sol" "$work/bugs" >/dev/null
+    compile "$work/bugs/guard/Router.sol" "$work/bugs/guard"
+    stage unguarded "$work/bugs/guard/Router.hex"
+    forge_says unguarded test_attack '2 passed; 0 failed'
+}
+
+# Kani and a Rust toolchain, kept apart from the user's.
+rust_tools() {
+    export RUSTUP_HOME="$TOOLS/rustup" CARGO_HOME="$TOOLS/cargo" KANI_HOME="$TOOLS/home"
+    export RUSTC_WRAPPER= CARGO_BUILD_RUSTC_WRAPPER=
+    export PATH="$CARGO_HOME/bin:$PATH"
+    [ -d "$KANI_HOME/kani-0.69.0" ] && return
+    rustup default stable --profile minimal
+    cargo install --locked kani-verifier --version 0.69.0
+    cargo kani setup
 }
 
 # kani <crate> <options>
 kani() {
     crate=$1 && shift
-    export RUSTUP_HOME="$TOOLS/rustup" CARGO_HOME="$TOOLS/cargo" KANI_HOME="$TOOLS/home"
-    export RUSTC_WRAPPER= CARGO_BUILD_RUSTC_WRAPPER= CARGO_TARGET_DIR="$work/kani"
-    export PATH="$CARGO_HOME/bin:$PATH"
-    if [ ! -d "$KANI_HOME/kani-0.69.0" ]; then
-        rustup toolchain install stable --profile minimal
-        cargo +stable install --locked kani-verifier --version 0.69.0
-        cargo +stable kani setup
-    fi
-    (cd "$crate" && nice cargo kani -Z stubbing "$@")
+    rust_tools
+    (cd "$crate" && CARGO_TARGET_DIR="$work/kani" nice cargo kani -Z stubbing "$@")
 }
 
 # small <crate>: the proof by trying everything.
 small() {
-    (cd "$1" && CARGO_TARGET_DIR="$work/small" RUSTC_WRAPPER='' CARGO_BUILD_RUSTC_WRAPPER='' \
-        nice cargo test --release)
+    rust_tools
+    (cd "$1" && CARGO_TARGET_DIR="$work/small" nice cargo run --release --example small)
 }
 
 if [ "${1:-}" = check ]; then
@@ -170,7 +176,7 @@ if [ "${1:-}" = check ]; then
     check "$@"
     exit
 fi
-[ $# -gt 0 ] || set -- router fixed attacks rust lean mutants
+[ $# -gt 0 ] || set -- router attacks rust lean mutants
 for what; do
     echo "== $what"
     case $what in
@@ -179,7 +185,7 @@ for what; do
         small "$here/kani"
         ;;
     lean) lean "$here/lean/V2.lean" ;;
-    router | fixed | attacks | mutants) "$what" ;;
+    router | attacks | mutants) "$what" ;;
     *) echo "unknown: $what" >&2 && exit 1 ;;
     esac
 done

@@ -167,25 +167,27 @@ fn div_up_is_exact() {
     kani::cover!(up.is_some());
 }
 
-/// The products `quote` makes of its input and of the reserve, and what it makes them of.
-static mut INPUT: u128 = 0;
-static mut RESERVE: u128 = 0;
-static mut TIMES_997: U256 = U256::ZERO;
-static mut TIMES_1000: U256 = U256::ZERO;
-/// The product of `997 a` and the other reserve in 128 bits, and the factors it was asked for.
+/// What `quote` multiplies: the input by the share kept, and the reserve by 10 000. And the
+/// products it gets.
+static mut FACTORS: [(u128, u32); 2] = [(0, 0); 2];
+static mut PRODUCTS: [U256; 2] = [U256::ZERO; 2];
+/// The product of the first and the other reserve in 128 bits, and the factors asked for.
 static mut SMALL: Option<u128> = None;
 static mut SMALL_A: u128 = 0;
 static mut SMALL_B: u128 = 0;
-static mut SMALL_ASKED: u8 = 0;
+/// Products asked for so far, in 128 bits and in 256.
+static mut SMALL_ASKED: usize = 0;
+static mut WIDE_ASKED: usize = 0;
 
-/// `out = a * b` for the products by 997 and 1000.
+/// `out = a * b` for those two, in order.
 fn any_addmul_n(out: &mut [u64], a: &[u64], b: &[u64]) {
-    let first = b[0] == 997;
-    let (of, product) = unsafe {
-        if first { (INPUT, TIMES_997) } else { (RESERVE, TIMES_1000) }
+    let (of, by, product) = unsafe {
+        assert!(WIDE_ASKED < 2);
+        let (of, by) = FACTORS[WIDE_ASKED];
+        WIDE_ASKED += 1;
+        (of, by, PRODUCTS[WIDE_ASKED - 1])
     };
-    assert!(first || b[0] == 1000);
-    assert!(b[1..] == [0; 3] && a == U256::from(of).as_limbs());
+    assert!(a == U256::from(of).as_limbs() && b == U256::from(by).as_limbs());
     out.copy_from_slice(product.as_limbs());
 }
 
@@ -193,20 +195,14 @@ fn any_addmul_n(out: &mut [u64], a: &[u64], b: &[u64]) {
 fn any_checked_mul(a: u128, b: u128) -> Option<u128> {
     unsafe {
         SMALL_ASKED += 1;
-        match SMALL_ASKED {
-            1 => {
-                assert!(a == INPUT && b == 997);
-                narrow(TIMES_997)
-            }
-            2 => {
-                (SMALL_A, SMALL_B) = (a, b);
-                SMALL
-            }
-            _ => {
-                assert!(a == RESERVE && b == 1000);
-                narrow(TIMES_1000)
-            }
+        if SMALL_ASKED == 2 {
+            (SMALL_A, SMALL_B) = (a, b);
+            return SMALL;
         }
+        assert!(SMALL_ASKED <= 3);
+        let i = SMALL_ASKED / 2;
+        assert!((a, b) == (FACTORS[i].0, u128::from(FACTORS[i].1)));
+        narrow(PRODUCTS[i])
     }
 }
 
@@ -216,30 +212,44 @@ fn narrow(x: U256) -> Option<u128> {
     (l[2] == 0 && l[3] == 0).then(|| l[0] as u128 | (l[1] as u128) << 64)
 }
 
-/// Any pool, input and direction, and any answers. The products by 997 and 1000 are below 2^138,
-/// and zero just when the other factor is.
-/// Returns the pool, the input, the direction, the reserve of the token bought, `997 a` and
-/// `1000 x + 997 a`.
-fn any_quote() -> (V2Pool, u128, bool, u128, U256, U256) {
-    let (reserve0, reserve1, a, zero_for_one): (u128, u128, u128, bool) = kani::any();
-    let (x, y) = if zero_for_one {
-        (reserve0, reserve1)
-    } else {
-        (reserve1, reserve0)
-    };
-    let (fee, thousand) = (any_u256(), any_u256());
-    for (product, of) in [(fee, a), (thousand, x)] {
+/// Any pool, fee, input `a` and direction, and any products of them: below 2^160, and zero just
+/// when a factor is. Returns the pool, the input, the direction, `keep a` and
+/// `10000 x + keep a`, where `x` is the reserve of the token sold.
+fn any_quote() -> (V2Pool, u128, bool, U256, U256) {
+    let (reserve0, reserve1, keep, most): (u128, u128, u32, [u128; 2]) = kani::any();
+    let (a, zero_for_one): (u128, bool) = kani::any();
+    let x = if zero_for_one { reserve0 } else { reserve1 };
+    let (kept, whole) = (any_u256(), any_u256());
+    for (product, zero) in [(kept, a == 0 || keep == 0), (whole, x == 0)] {
         let l = product.as_limbs();
-        kani::assume(l[3] == 0 && l[2] < 1 << 10);
-        kani::assume(product.is_zero() == (of == 0));
+        kani::assume(l[3] == 0 && l[2] < 1 << 32);
+        kani::assume(product.is_zero() == zero);
     }
-    unsafe { (INPUT, RESERVE, TIMES_997, TIMES_1000) = (a, x, fee, thousand) };
-    (V2Pool { reserve0, reserve1 }, a, zero_for_one, y, fee, thousand + fee)
+    unsafe {
+        FACTORS = [(a, keep), (x, 10_000)];
+        PRODUCTS = [kept, whole];
+    }
+    let pool = V2Pool {
+        reserve0,
+        reserve1,
+        keep,
+        most,
+    };
+    (pool, a, zero_for_one, kept, whole + kept)
+}
+
+/// The reserve of the token bought, and the most the pool pays of it.
+fn bought(pool: &V2Pool, zero_for_one: bool) -> (u128, u128) {
+    if zero_for_one {
+        (pool.reserve1, pool.most[1])
+    } else {
+        (pool.reserve0, pool.most[0])
+    }
 }
 
 /// The 128-bit path of `V2Pool::quote` is taken for all inputs where everything fits, asks for
-/// the right numerator and has an answer. That the answer is that over `1000 x + 997 a` is more
-/// than the solvers can follow in 128 bits: see `small.rs`.
+/// the right numerator and has an answer unless the pool cannot pay it. That the answer is that
+/// over `10000 x + keep a` is more than the solvers can follow in 128 bits: see `small.rs`.
 #[kani::proof]
 #[kani::unwind(66)]
 #[kani::stub(u128::checked_mul, any_checked_mul)]
@@ -247,20 +257,23 @@ fn any_quote() -> (V2Pool, u128, bool, u128, U256, U256) {
 #[kani::stub(ruint::algorithms::addmul, any_addmul)]
 #[kani::stub(ruint::Uint::div_rem, any_div_rem)]
 fn v2_quote_in_128_bits() {
-    let (pool, a, zero_for_one, y, fee, den) = any_quote();
+    let (pool, a, zero_for_one, kept, den) = any_quote();
+    let (y, most) = bought(&pool, zero_for_one);
     unsafe { SMALL = Some(kani::any()) };
-    let (Some(small_fee), Some(_)) = (narrow(fee), narrow(den)) else {
+    let (Some(small_kept), Some(_)) = (narrow(kept), narrow(den)) else {
         return;
     };
     kani::assume(a > 0 && pool.reserve0 > 0 && pool.reserve1 > 0);
     let answer = pool.quote(a, zero_for_one);
-    unsafe { assert!(!MULTIPLIED && SMALL_ASKED == 3 && SMALL_A == small_fee && SMALL_B == y) };
-    assert!(answer.is_some());
+    unsafe { assert!(!MULTIPLIED && SMALL_ASKED == 3 && SMALL_A == small_kept && SMALL_B == y) };
+    assert!(answer.is_some() || most < u128::MAX);
+    assert!(answer.is_none_or(|out| out <= most));
     kani::cover!(answer.is_some());
 }
 
-/// All other inputs, on the 256-bit path: `floor(997 a y / (1000 x + 997 a))`. `None` just when an amount is zero, the numerator needs
-/// more than 256 bits, or the quotient more than 128.
+/// All other inputs, on the 256-bit path: `floor(keep a y / (10000 x + keep a))`. `None` just when
+/// an amount is zero, the numerator needs more than 256 bits, the quotient more than 128, or the
+/// pool cannot pay it.
 #[kani::proof]
 #[kani::unwind(66)]
 #[kani::stub(u128::checked_mul, any_checked_mul)]
@@ -268,10 +281,11 @@ fn v2_quote_in_128_bits() {
 #[kani::stub(ruint::algorithms::addmul, any_addmul)]
 #[kani::stub(ruint::Uint::div_rem, any_div_rem)]
 fn v2_quote_in_256_bits() {
-    let (pool, a, zero_for_one, y, fee, den) = any_quote();
+    let (pool, a, zero_for_one, kept, den) = any_quote();
+    let (y, most) = bought(&pool, zero_for_one);
     // Either the product does not fit in 128 bits, or something else does not.
     let num: Option<u128> = kani::any();
-    kani::assume(num.is_none() || narrow(fee).is_none() || narrow(den).is_none());
+    kani::assume(num.is_none() || narrow(kept).is_none() || narrow(den).is_none());
     unsafe { SMALL = num };
     pick();
 
@@ -283,14 +297,12 @@ fn v2_quote_in_256_bits() {
     kani::cover!(answer.is_some());
     kani::cover!(answer.is_none());
     let (product, q) = unsafe { (PRODUCT, Q) };
-    unsafe { assert!(MULTIPLIED && A == wide(fee) && B == wide(U256::from(y))) };
+    unsafe { assert!(MULTIPLIED && A == wide(kept) && B == wide(U256::from(y))) };
     if product[4..] != [0; 4] {
         assert!(answer.is_none());
         return;
     }
     unsafe { assert!(N == PRODUCT && D == wide(den)) };
-    assert!(answer.is_some() == (q[2..] == [0; 6]));
-    if let Some(out) = answer {
-        assert!(wide(U256::from(out)) == q);
-    }
+    let out = narrow(U256::from_limbs_slice(&q[..4])).filter(|_| q[4..] == [0; 4]);
+    assert!(answer == out.filter(|out| *out <= most));
 }

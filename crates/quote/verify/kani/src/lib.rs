@@ -12,11 +12,11 @@ mod route {
         pub input: f64,
         pub output: f64,
         pub slope: f64,
+        pub gas: u64,
     }
 }
 
 #[cfg(kani)]
 mod proofs;
 
-#[cfg(test)]
-mod small;
+pub mod small;

@@ -1,19 +1,22 @@
 use crate::v2::V2Pool;
 
-/// `V2Pool::quote` is `floor(997 a y / (1000 x + 997 a))` for all inputs and reserves below 512,
-/// tried one by one. All of them take the 128-bit path.
-#[test]
-fn v2_quote_of_small_numbers() {
-    for x in 1..512u64 {
+/// `V2Pool::quote` is `floor(keep a y / (10000 x + keep a))` for all inputs and reserves below 512
+/// and the fees of Uniswap and PancakeSwap, tried one by one. All take the 128-bit path.
+pub fn v2_quote_of_small_numbers() {
+    for (keep, x) in [9_970, 9_975].into_iter().flat_map(|k| (1..512u64).map(move |x| (k, x))) {
         for y in 1..512u64 {
             let pool = V2Pool {
-                reserve0: x.into(),
-                reserve1: y.into(),
+                keep,
+                ..V2Pool::new(x.into(), y.into())
             };
+            let keep = u64::from(keep);
             for a in 1..512u64 {
-                let (num, den) = (997 * a * y, 1000 * x + 997 * a);
+                let (num, den) = (keep * a * y, 10_000 * x + keep * a);
                 let out = pool.quote(a.into(), true).unwrap() as u64;
-                assert!(out * den <= num && num < (out + 1) * den, "{a} {x} {y}: {out}");
+                assert!(
+                    out * den <= num && num < (out + 1) * den,
+                    "{a} {x} {y}: {out}"
+                );
             }
         }
     }

@@ -128,7 +128,11 @@ contract World {
             || sig == 0x0b0d9c09 // take
             || sig == 0x3df02124 // Curve exchange
             || sig == 0x2668dfaa // Fluid swapIn
-            || sig == 0x6e553f65; // vault deposit
+            || sig == 0x6e553f65 // vault deposit
+            || sig == 0x0dfe1681 // token0
+            || sig == 0xd21220a7 // token1
+            || sig == 0x26599850 // Ring wrapTo
+            || sig == 0x5dbd6059; // Ring unwrapTo, which burns the router's own
     }
 
     function trading(address which) external {
@@ -208,12 +212,12 @@ contract World {
         vm.etch(ROUTER, ROUTER_CODE);
     }
 
-    /// Swaps in the router's format, each with the given kind or any if above 5. All else is free.
+    /// Swaps in the router's format, each with the given kind or any unknown one if above 6. All else is free.
     function legs(bool locked, uint8 kind, uint256 count) internal returns (bytes memory all) {
         all = abi.encodePacked(locked);
         for (uint256 i = 0; i < count; i++) {
             uint8 first = uint8(svm.createUint(8, "kind"));
-            vm.assume(kind <= 5 ? first & 0x3f == kind : first & 0x3f > 5);
+            vm.assume(kind <= 6 ? first & 0x3f == kind : first & 0x3f > 6);
             all = bytes.concat(all, bytes1(first), svm.createBytes(LEG - 1, "leg"));
         }
     }

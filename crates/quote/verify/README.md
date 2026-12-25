@@ -1,8 +1,8 @@
 # Proofs
 
 ```
-./run.sh                 # everything, about 15 minutes on 8 cores
-./run.sh router lean     # some of it: router, fixed, attacks, rust, lean, mutants
+./run.sh                 # everything, about 30 minutes on 8 cores
+./run.sh router lean     # some of it: router, attacks, rust, lean, mutants
 ```
 
 It needs Nix and a network for the tools the first time. They go to `target/`. `JOBS=4` uses fewer cores.
@@ -13,35 +13,38 @@ It needs Nix and a network for the tools the first time. They go to `target/`. `
 
 | | Proven for every call | Test |
 |---|---|---|
-| a | `transferFrom` takes from the caller of `swap` and pays the router. No other call the router makes spends an approval given to it. A vault's shares are only redeemed from the router itself. | `check_swap`, `check_leg0..6` |
+| a | `transferFrom` takes from the caller of `swap` and pays the router. No other call the router makes spends an approval given to it. A vault's shares are only redeemed from the router itself. | `check_swap`, `check_leg0..7` |
 | b | `unlockCallback` works only for the V4 manager while a swap runs. The V3 callbacks work only for the V3 pool being traded. With no swap running, all of them revert. | `check_idle`, and at every call out in the others |
 | c | A `swap` that returns has sent `out >= minOut` to `to`, before the deadline. `msg.value` was `amountIn` for ETH and zero for a token. | `check_swap` |
 | d | A `swap` inside a `swap` reverts. | at every call out |
-| e | A swap leaves BUSY and PAYEE at zero. | `check_swap` |
+| e | A swap leaves BUSY and PAYEE at zero, and no debt behind. | `check_swap`, `check_leg0..7`, `check_loan` |
 
-Tokens, pools, WETH and the V4 manager are one hostile contract (`Actor` in `World.sol`). It answers 96 free bytes. For `transfer` and `transferFrom` it can also answer nothing or fail. Before it answers, any address can call any function of the router.
+Tokens, wrappers, pools, WETH and the V4 manager are one hostile contract (`Actor` in `World.sol`). It answers 96 free bytes. For `transfer` and `transferFrom` it can also answer nothing or fail. Before it answers, any address can call any function of the router.
 
 **Many legs.** `check_swap` runs a swap with no legs. `check_leg` runs one leg of each kind from the middle of a swap, with any debt in the token sold. It ends in a state it can start from. So the properties hold for any number of legs. That last step, and the same step for repeated callbacks (`check_callback`), is an argument on paper.
 
 **Assumptions**
 
 - The V4 manager calls `unlockCallback` only on the contract that called `unlock`, with the same bytes.
-- No leg sells token `0x…01`. See the faults below. The fixed router needs no such rule.
 - Calls to an address without code succeed and return nothing. Precompiles count as such.
 - "Sent" means the token was told to transfer that amount. A token that takes a fee delivers less.
 - Gas is not modelled. The router starts with 2^128 wei, so that running out of ETH hides no path.
 - The solver has 120 seconds per query. A timeout or a warning counts as a failure of the proof.
 
-## Faults found in the router
+**Not covered**
 
-`./run.sh attacks` runs them against the bytecode. The tests pass while the faults are there.
+- That a route is a good one, or that the router sells as much as planned. Only `minOut` protects the caller.
+- That the node writes the legs the caller meant (`engine/src/swap.rs`).
+- Whole swaps of several legs in one symbolic run. Two V2 legs did not finish in 25 minutes.
 
-1. **A loan outside the V4 lock leaves its debt behind.** Legs that start with byte 0 can still carry `LOAN`. Inside a lock of its own, an attacker makes the router note a debt and pays the manager with `settleFor`. Only `unlockCallback` clears the note, so it stays for the rest of the transaction. The next swap of that token, by anyone, sells that much less, and the attacker collects the rest from the router. The victim loses up to its slippage. A larger debt makes every swap of the token revert. It takes one transaction with both swaps in it, as bundlers and settlement contracts make.
-2. **Token `0x…01` shares its slot with PAYEE.** A loan of that token writes the amount where the pool allowed to call back is kept. Then an address below 2^128 can use the V3 callbacks. The real V4 manager cannot be paid in that token, so the transaction reverts. The proof does not hold without that fact.
+## Attacks
 
-`router/fix.diff` ends both. `./run.sh fixed` proves everything for the patched router, without the rule about token 1, and that loans outside the lock revert (`check_loan`).
+`./run.sh attacks` runs them. They fail on the router, and work on the same router without the guard, as it was once.
 
-The comment "There is nothing to take but during a swap" is true, but the allowance stays. For one unit of a token, anybody gets an endless allowance over the router's balance of it. During a later swap, whoever holds one and gets to run code can take what is in the router. `minOut` bounds the loss.
+- **A debt left behind.** Legs that start with byte 0 could carry `LOAN`. Inside a lock of its own, an attacker made the router note a debt and paid the manager with `settleFor`. The note stayed for the rest of the transaction. The next swap of that token, by anyone, sold that much less, and the attacker collected the rest. The victim lost up to its slippage. A larger debt made every swap of the token revert. It took one transaction with both swaps in it, as bundlers make.
+- **Token `0x…01` shared its slot with PAYEE**, so a loan of it could let an address below 2^128 use the V3 callbacks. The planted bug `slot` brings it back, and the proofs reject it.
+
+What stays, by design: for one unit of a token, anybody gets an endless allowance over the router's balance of it (`test_allowance_outlives_the_swap`). During a later swap, whoever holds one and gets to run code can take what is in the router. `minOut` bounds the loss.
 
 ## Rust
 
@@ -52,9 +55,9 @@ The comment "There is nothing to take but during a swap" is true, but the allowa
 | `float_below` | The largest float at or below `n`, for every `n` but `u128::MAX` |
 | `mul_div` | `floor(a b / d)` and whether there is a rest. `None` just when `d` is 0 or the quotient needs over 256 bits |
 | `mul_div_up`, `div_up` | One more when there is a rest. `None` where that overflows |
-| `V2Pool::quote`, 256 bits | `floor(997 a y / (1000 x + 997 a))`. `None` just when an amount is 0, the numerator needs over 256 bits, or the quotient over 128 |
-| `V2Pool::quote`, 128 bits | Taken for all inputs where everything fits, asks for the right numerator, always has an answer |
-| The same, bounded | The answer is that formula for every input and both reserves below 512, by trying all 133 million (`small.rs`) |
+| `V2Pool::quote`, 256 bits | `floor(keep a y / (10000 x + keep a))` for any fee. `None` just when an amount is 0, the numerator needs over 256 bits, the quotient over 128, or the pool cannot pay it (`most`) |
+| `V2Pool::quote`, 128 bits | Taken for all inputs where everything fits, asks for the right numerator, has an answer unless the pool cannot pay it |
+| The same, bounded | The answer is that formula for every input and both reserves below 512 and the fees of Uniswap and PancakeSwap, by trying all 267 million (`small.rs`) |
 
 Assumption: `ruint` multiplies and divides correctly, and so does `u128::checked_mul`. The proofs replace those with "any answer" and check what they are asked and what becomes of the answer.
 
@@ -65,8 +68,9 @@ The solvers did not finish on "one 128-bit division equals another": z3, cvc5, C
 
 ## Lean
 
-`lean/V2.lean` is a **model** of a V2 pool on natural numbers, not the code. For all reserves above zero and all inputs:
+`lean/V2.lean` is a **model** of a V2 pool on natural numbers, not the code. It leaves out the cap `most`. For all reserves above zero, all inputs and any fee:
 
+- `uniswap`: with 9970 of 10 000 kept, the output is Uniswap's own formula.
 - `out_lt`: the output is less than the reserve.
 - `fits`: with the bought reserve below 2^112 and an input below 2^128, `quote` has no overflow.
 - `out_mono`: more in never gives less out.
