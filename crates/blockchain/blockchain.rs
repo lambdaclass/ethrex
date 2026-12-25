@@ -54,6 +54,7 @@ pub mod prewarm;
 pub mod sampling;
 pub mod simulate;
 pub mod stateless;
+pub mod streams;
 pub mod tracing;
 pub mod vm;
 pub mod warm_start;
@@ -2616,6 +2617,9 @@ pub struct Blockchain {
     /// Builds the witnesses `--precompute-witnesses` stores, off the payload's path. `None`
     /// when witnesses are not precomputed.
     witness_worker: Option<witness::WitnessWorker>,
+    /// Optional out-of-process canonical execution stream hub (`--stream.enabled`).
+    /// Unset (`None`) by default so disabled nodes pay zero hot-path overhead.
+    stream_hub: OnceLock<Arc<streams::StreamHub>>,
 }
 
 /// Compile-time flag indicating whether block/payload Prometheus telemetry is enabled.
@@ -4952,6 +4956,7 @@ impl Blockchain {
             foreground: Arc::new(warm_start::ForegroundCoordinator::new()),
             warm_start: OnceLock::new(),
             witness_worker,
+            stream_hub: OnceLock::new(),
         }
     }
 
@@ -4997,6 +5002,7 @@ impl Blockchain {
             foreground: Arc::new(warm_start::ForegroundCoordinator::new()),
             warm_start: OnceLock::new(),
             witness_worker: None,
+            stream_hub: OnceLock::new(),
         }
     }
 
@@ -5063,7 +5069,42 @@ impl Blockchain {
             foreground: Arc::new(warm_start::ForegroundCoordinator::new()),
             warm_start: OnceLock::new(),
             witness_worker: None,
+            stream_hub: OnceLock::new(),
         }
+    }
+
+    /// Attach a [`streams::StreamHub`] to this [`Blockchain`] once at startup (`--stream.enabled`).
+    /// Leaving this unset preserves zero hot-path overhead on `engine_newPayload` and FCU.
+    pub fn enable_stream_hub(
+        &self,
+        hub: Arc<streams::StreamHub>,
+    ) -> Result<(), Arc<streams::StreamHub>> {
+        let initial_head = self.storage.get_latest_block_number().ok().and_then(|num| {
+            self.storage
+                .get_canonical_block_hash_sync(num)
+                .ok()
+                .flatten()
+                .map(|hash| (num, hash))
+        });
+        hub.seed_initial_head(initial_head);
+        let hub_weak = Arc::downgrade(&hub);
+        self.stream_hub.set(hub)?;
+        self.storage
+            .set_stream_external_commit_hook(Arc::new(move |confirmed_head| {
+                if let Some(hub) = hub_weak.upgrade() {
+                    match confirmed_head {
+                        Some((num, hash)) => hub.enqueue_external_invalidation(num, hash),
+                        None => hub.enqueue_indeterminate_invalidation(),
+                    }
+                }
+            }));
+        Ok(())
+    }
+
+    /// Returns the attached [`streams::StreamHub`], or `None` when `--stream.enabled` is off.
+    #[inline]
+    pub fn stream_hub(&self) -> Option<&Arc<streams::StreamHub>> {
+        self.stream_hub.get()
     }
 
     /// Replaces the flat state cache with an empty one of `budget` that attaches whether or
@@ -5766,9 +5807,11 @@ impl Blockchain {
         // consumes — the synthesized path would leave the receiver dropped.
         // Format v6 inline-Merkle disables the legacy `SynthesizedBal` trie branch so parallel
         // Amsterdam BAL execution routes BAL-derived updates through the native v2 streaming path.
+        let collect_stream_updates = self.stream_hub.get().is_some();
         let optimistic_updates: Option<BalSynthesisBatch> =
             if self.options.bal_parallel_trie_enabled
                 && !collect_witness
+                && !collect_stream_updates
                 && !self.storage.is_inline_merkle_v2()
             {
                 bal.as_deref().map(synthesize_bal_updates_flat)
@@ -6100,7 +6143,7 @@ impl Blockchain {
                         v2_aborted_by_gate: Arc::clone(&v2_aborted_by_gate),
                         streaming_trie_handoff,
                         signals: Arc::clone(&signals),
-                        collect_witness,
+                        collect_witness: collect_witness || collect_stream_updates,
                     },
                 )
             };
@@ -9204,8 +9247,18 @@ impl Blockchain {
         {
             return Err(ChainError::ParentStateNotFound);
         }
+        let pending_stream_block = self.stream_hub.get().and_then(|_| {
+            streams::StreamBlockData::from_executed(
+                &block,
+                execution_result.receipts.clone(),
+                Some(account_updates.to_vec()),
+            )
+        });
         self.store_block(block, account_updates_list, execution_result)?;
         guard.disarmed = true;
+        if let (Some(hub), Some(block_data)) = (self.stream_hub.get(), pending_stream_block) {
+            hub.stage_block_data(block_data);
+        }
         Ok(None)
     }
 
@@ -9471,8 +9524,16 @@ impl Blockchain {
             block.body.transactions.len(),
         );
 
+        let pending_stream_block = self.stream_hub.get().and_then(|_| {
+            streams::StreamBlockData::from_executed(&block, res.receipts.clone(), Some(updates))
+        });
         let merkleized = Instant::now();
         let result = self.store_block(block, account_updates_list, res);
+        if result.is_ok()
+            && let (Some(hub), Some(block_data)) = (self.stream_hub.get(), pending_stream_block)
+        {
+            hub.stage_block_data(block_data);
+        }
         let stored = Instant::now();
 
         if self.options.perf_logs_enabled {
@@ -10422,6 +10483,16 @@ impl Blockchain {
             }
         }
 
+        let mut accumulated_updates = accumulated_updates;
+        let stream_account_updates = if self.stream_hub.get().is_some() {
+            if witness_log.is_some() {
+                accumulated_updates.clone()
+            } else {
+                accumulated_updates.take()
+            }
+        } else {
+            None
+        };
         let mut witness = None;
         let mut generated_witness_to_store = None;
         let mut background_witness_job = None;
@@ -10577,6 +10648,13 @@ impl Blockchain {
         // Stage `Arc<Block>` directly into `BlockDataBuffer` and enqueue `PersistMessage::Block`
         // without waiting for `warm_handle` or early ECDSA recovery to drop their `Arc<Block>`
         // clones.
+        let pending_stream_block = self.stream_hub.get().and_then(|_| {
+            streams::StreamBlockData::from_executed(
+                sized_block.block(),
+                res.receipts.clone(),
+                stream_account_updates,
+            )
+        });
         let result = self.store_block_arc_with_depth_and_parent_root(
             sized_block.into_block(),
             account_updates_list,
@@ -10586,6 +10664,9 @@ impl Blockchain {
         );
         if result.is_ok() {
             v2_rollback_guard.disarm();
+            if let (Some(hub), Some(block_data)) = (self.stream_hub.get(), pending_stream_block) {
+                hub.stage_block_data(block_data);
+            }
         } else {
             deferred_teardown.finish();
             v2_rollback_guard.rollback_now();
