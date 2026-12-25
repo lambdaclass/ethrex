@@ -5,10 +5,13 @@ import "./Base.sol";
 import {ROUTER_CODE} from "./Code.sol";
 
 uint256 constant LEG = 119;
+// The last kind of leg.
+uint8 constant LAST = 7;
 bytes4 constant TRANSFER = 0xa9059cbb;
 bytes4 constant TRANSFER_FROM = 0x23b872dd;
 bytes4 constant V3_SWAP = 0x128acb08;
 bytes4 constant REDEEM = 0xba087652;
+bytes4 constant MAKER_SWAP = bytes4(keccak256("swap(address,address,uint256,uint256,address,uint256)"));
 bytes4 constant UNLOCK = 0x48c89491;
 
 /// Every contract outside the router: tokens, pools, WETH and the V4 manager. It answers anything
@@ -132,6 +135,7 @@ contract World {
             || sig == 0x0dfe1681 // token0
             || sig == 0xd21220a7 // token1
             || sig == 0x26599850 // Ring wrapTo
+            || sig == MAKER_SWAP
             || sig == 0x5dbd6059; // Ring unwrapTo, which burns the router's own
     }
 
@@ -212,12 +216,12 @@ contract World {
         vm.etch(ROUTER, ROUTER_CODE);
     }
 
-    /// Swaps in the router's format, each with the given kind or any unknown one if above 6. All else is free.
+    /// Swaps in the router's format, each with the given kind or any unknown one if above LAST. All else is free.
     function legs(bool locked, uint8 kind, uint256 count) internal returns (bytes memory all) {
         all = abi.encodePacked(locked);
         for (uint256 i = 0; i < count; i++) {
             uint8 first = uint8(svm.createUint(8, "kind"));
-            vm.assume(kind <= 6 ? first & 0x3f == kind : first & 0x3f > 6);
+            vm.assume(kind <= LAST ? first & 0x3f == kind : first & 0x3f > LAST);
             all = bytes.concat(all, bytes1(first), svm.createBytes(LEG - 1, "leg"));
         }
     }

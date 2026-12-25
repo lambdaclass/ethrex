@@ -70,14 +70,14 @@ checks() {
 }
 
 legs='check_leg0 check_leg1 check_leg2 check_leg3 check_leg4 check_leg5 check_leg6
-    check_leg6_loan check_leg6_forward check_leg6_both'
+    check_leg6_loan check_leg6_forward check_leg6_both check_leg7'
 
 router() {
     compile "$contracts/Router.sol" "$work/build"
     cmp "$work/build/Router.hex" "$contracts/Router.hex"
     stage router "$contracts/Router.hex"
     {
-        for t in check_idle check_callback check_loan check_swap $legs check_leg7; do
+        for t in check_idle check_callback check_loan check_swap $legs check_unknown; do
             echo "router RouterProof $t pass"
         done
         for t in check_swap $legs; do echo "router Reach $t fail"; done

@@ -111,7 +111,7 @@ contract RouterProof is World {
         (bool ok,) = ROUTER.call(abi.encodeCall(IRouter.unlockCallback, (route)));
         reentered = true;
         if (!ok) return;
-        assert(kind <= 6);
+        assert(kind <= LAST);
         reached();
         assert(peek(BUSY_SLOT) == 1 && peek(PAYEE_SLOT) == 0);
         // Loans are paid back, and what is owed of other tokens stays.
@@ -155,6 +155,7 @@ contract RouterProof is World {
     function check_leg6_forward() external { leg(6, 0xc0, 0x80); }
     function check_leg6_both() external { leg(6, 0xc0, 0xc0); }
     function check_leg7() external { leg(7); }
+    function check_unknown() external { leg(LAST + 1); }
 }
 
 /// Fails if a proof has a path to the end of a swap or leg that works. So it must fail.
