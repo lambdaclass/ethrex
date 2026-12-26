@@ -24,6 +24,7 @@ ethrex-metrics = { path = "../../crates/blockchain/metrics" }
 ethrex-p2p.workspace = true
 ethrex-repl.workspace = true
 ethrex-l2-prover = { workspace = true, optional = true, features = ["l2"] }
+tempfile = { workspace = true, optional = true }
 ethrex-rlp.workspace = true
 ethrex-rpc.workspace = true
 ethrex-sdk = { workspace = true, optional = true }
@@ -134,6 +135,7 @@ l2 = [
   "dep:thiserror",
   "dep:serde_json",
   "dep:hex",
+  "dep:tempfile",
 ]
 l2-sql = ["ethrex-storage-rollup/sql"]
 sp1 = ["ethrex-l2-prover/sp1", "ethrex-l2/sp1"]
