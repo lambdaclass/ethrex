@@ -8107,6 +8107,84 @@ mod tests {
         assert_eq!(cache.kept_transactions(), kept);
     }
 
+    /// A transaction asked for by its block's hash and an index SHALL come from that block, also
+    /// when another block at its height is canonical, and SHALL be reported as pruned history
+    /// when that block's own body is, whatever the canonical block has.
+    #[tokio::test]
+    async fn transactions_by_block_hash_come_from_that_block() {
+        use ethrex_common::types::{Block, BlockBody, Transaction};
+        use ethrex_crypto::NativeCrypto;
+        let storage = crate::test_utils::setup_store().await;
+        crate::test_utils::add_legacy_tx_blocks(&storage, 3, 2).await;
+        let canonical = storage.get_block_header(2).unwrap().unwrap();
+        let body = storage
+            .get_block_body_by_hash(canonical.hash())
+            .await
+            .unwrap()
+            .unwrap();
+        let [first, second] = &body.transactions[..] else {
+            panic!("the fixture's blocks have two transactions");
+        };
+        assert_ne!(first.hash(&NativeCrypto), second.hash(&NativeCrypto));
+        let sibling = |tag: u8| BlockHeader {
+            hash: Default::default(),
+            extra_data: vec![tag].into(),
+            ..canonical.clone()
+        };
+        let orphan = BlockBody {
+            transactions: vec![second.clone()],
+            ..body.clone()
+        };
+        let orphan = Block::new(sibling(1), orphan);
+        let without_body = sibling(2);
+        storage.add_block(orphan.clone()).await.unwrap();
+        storage
+            .add_block_headers(vec![without_body.clone()])
+            .await
+            .unwrap();
+        let context = default_context_with_storage(storage.clone()).await;
+
+        let ask = async |method: &str, block: H256, index: usize| {
+            let params = format!(r#"["{block:#x}","{index:#x}"]"#);
+            let answer = direct_matching_value(&context, method, &params).await?;
+            Ok::<Value, String>(serde_json::from_slice(&answer).unwrap())
+        };
+        let check = async |block: H256, index: usize, expected: Option<&Transaction>| {
+            let found = ask("eth_getTransactionByBlockHashAndIndex", block, index).await;
+            let found = found.unwrap();
+            let raw = ask("eth_getRawTransactionByBlockHashAndIndex", block, index).await;
+            let Some(expected) = expected else {
+                assert_eq!((found, raw.unwrap()), (Value::Null, Value::Null));
+                return;
+            };
+            let hash = format!("{:#x}", expected.hash(&NativeCrypto));
+            assert_eq!(found["hash"], hash, "{block:#x} {index}");
+            assert_eq!(found["blockHash"], format!("{block:#x}"));
+            assert_eq!(found["blockNumber"], "0x2");
+            assert_eq!(found["transactionIndex"], format!("{index:#x}"));
+            let encoded = hex::encode(expected.encode_canonical_to_vec());
+            assert_eq!(raw.unwrap(), format!("0x{encoded}"), "{block:#x} {index}");
+        };
+        // Twice: the second time the canonical ones come from the cache.
+        for _ in 0..2 {
+            check(canonical.hash(), 0, Some(first)).await;
+            check(canonical.hash(), 1, Some(second)).await;
+            check(orphan.hash(), 0, Some(second)).await;
+            check(orphan.hash(), 1, None).await;
+            check(without_body.hash(), 0, None).await;
+        }
+
+        storage.update_earliest_block_number(3).await.unwrap();
+        check(orphan.hash(), 0, Some(second)).await;
+        for method in [
+            "eth_getTransactionByBlockHashAndIndex",
+            "eth_getRawTransactionByBlockHashAndIndex",
+        ] {
+            let pruned = ask(method, without_body.hash(), 0).await.unwrap_err();
+            assert!(pruned.contains("PrunedHistoryUnavailable"), "{pruned}");
+        }
+    }
+
     fn http_get_ping(addr: SocketAddr, io_timeout: Duration) -> std::io::Result<String> {
         use std::io::{Read, Write};
 

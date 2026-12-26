@@ -441,6 +441,34 @@ async fn canonical_transaction_at(
         .map(|transaction| (header.hash(), transaction)))
 }
 
+/// The transaction at `index` of block `block_hash`, canonical or not, with the block's number;
+/// `None` when there is no such block or transaction. A missing body is told from an index past
+/// the last transaction as in [`canonical_transaction_at`].
+async fn transaction_of_block(
+    storage: &Store,
+    block_hash: BlockHash,
+    index: usize,
+) -> Result<Option<(BlockNumber, Transaction)>, RpcErr> {
+    let Some(number) = storage.get_block_number(block_hash).await? else {
+        return Ok(None);
+    };
+    if let Some(transaction) = storage
+        .get_transaction_by_location(block_hash, index as u64)
+        .await?
+    {
+        return Ok(Some((number, transaction)));
+    }
+    let mut body = storage.get_block_body_by_hash(block_hash).await?;
+    if body.is_none() {
+        block::ensure_history_retained(storage, number).await?;
+        // Backfill may have stored the body since.
+        body = storage.get_block_body_by_hash(block_hash).await?;
+    }
+    Ok(body
+        .and_then(|body| body.transactions.into_iter().nth(index))
+        .map(|transaction| (number, transaction)))
+}
+
 impl RpcHandler for GetTransactionByBlockHashAndIndexRequest {
     fn parse(
         params: &Option<Vec<Box<RawValue>>>,
@@ -478,14 +506,8 @@ impl TypedRpcHandler for GetTransactionByBlockHashAndIndexRequest {
             "Requested transaction at index: {} of block with hash: {:#x}",
             self.transaction_index, self.block,
         );
-        let block_number = match context.storage.get_block_number(self.block).await? {
-            Some(number) => number,
-            _ => return Ok(None),
-        };
-        // The transaction is read from the canonical block at the hash's height.
-        let Some((_, tx)) =
-            canonical_transaction_at(&context.storage, block_number, self.transaction_index)
-                .await?
+        let Some((block_number, tx)) =
+            transaction_of_block(&context.storage, self.block, self.transaction_index).await?
         else {
             return Ok(None);
         };
@@ -500,11 +522,9 @@ impl TypedRpcHandler for GetTransactionByBlockHashAndIndexRequest {
 }
 
 impl RawRpcHandler for GetTransactionByBlockHashAndIndexRequest {
-    /// [`TypedRpcHandler::handle_typed`]'s transaction serialized. A hash canonical at its
-    /// height names the block `handle_typed` reads the transaction from, and its result is
-    /// kept by that hash and the index; any other hash, or a transaction not found that
-    /// way, is answered as `handle_typed` answers it, never kept, since that reads the
-    /// canonical block at the hash's height, which a reorg can change.
+    /// [`TypedRpcHandler::handle_typed`]'s transaction serialized. That of a canonical block
+    /// is kept by the block's hash and the index; that of any other block, seldom asked for,
+    /// or a transaction not found is answered as `handle_typed` answers it, never kept.
     ///
     /// A kept transaction is answered before any await; any other is answered in a boxed
     /// future, so a kept one is answered without allocating it.
@@ -912,15 +932,23 @@ impl TypedRpcHandler for GetRawTransactionByBlockAndIndex {
             "Requested raw transaction at index {} of block {}",
             self.transaction_index, self.block
         );
+        let (storage, index) = (&context.storage, self.transaction_index);
         // An unknown block, or an index past the end of a known one, both yield
         // `null` rather than an error — same as the decoded by-index getters.
-        let Some(block_number) = self.block.resolve_block_number(&context.storage).await? else {
-            return Ok(None);
-        };
-        let Some((_, tx)) =
-            canonical_transaction_at(&context.storage, block_number, self.transaction_index)
+        let tx = match &self.block {
+            BlockIdentifierOrHash::Hash(hash) => transaction_of_block(storage, *hash, index)
                 .await?
-        else {
+                .map(|(_, tx)| tx),
+            BlockIdentifierOrHash::Identifier(id) => {
+                match id.resolve_block_number(storage).await? {
+                    Some(number) => canonical_transaction_at(storage, number, index)
+                        .await?
+                        .map(|(_, tx)| tx),
+                    None => None,
+                }
+            }
+        };
+        let Some(tx) = tx else {
             return Ok(None);
         };
         // The EIP-2718 envelope (`type || payload` for typed transactions), not the
