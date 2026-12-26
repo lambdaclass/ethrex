@@ -1086,10 +1086,11 @@ impl ParallelFlatStorageWriters {
         .map_err(|_| SnapError::InternalError("flat storage shard writer stopped".into()))
     }
 
-    /// Flush all queued & buffered writes for a single `shard` (`0..16`) to [`SnapFlatStaging`]
-    /// and wait until the on-disk write completes (used before handing a quiescent shard to
-    /// [`StreamingV6BulkCoordinator`] for overlapped EthrexDB v6 building).
-    pub async fn flush_shard_sync(&self, shard: usize) -> Result<(), SyncError> {
+    /// Ask the writer of a single `shard` (`0..16`) to flush all writes queued so far to
+    /// [`SnapFlatStaging`]. The returned receiver resolves once they are published on disk, so the
+    /// caller can keep dispatching downloads instead of waiting (used before handing quiescent
+    /// byte-shards to [`StreamingV6BulkCoordinator`] for overlapped EthrexDB v6 building).
+    async fn begin_flush_shard(&self, shard: usize) -> Result<ShardFlushAck, SyncError> {
         let Some(Some(tx)) = self.senders.get(shard) else {
             return Err(SyncError::Snap(SnapError::InternalError(
                 "flat storage shard writer closed".into(),
@@ -1103,11 +1104,7 @@ impl ParallelFlatStorageWriters {
                     "flat storage shard writer stopped".into(),
                 ))
             })?;
-        ack_rx.await.map_err(|_| {
-            SyncError::Snap(SnapError::InternalError(
-                "flat storage shard writer dropped before flush ack".into(),
-            ))
-        })?
+        Ok(ack_rx)
     }
 
     pub fn queue_depth(&self) -> usize {
@@ -1530,9 +1527,42 @@ impl SharedRootCache {
 
 /// Number of flat account shards streamed concurrently per wave (4 waves: `0..4`, `4..8`,
 /// `8..12`, `12..16`) so 4 `ParallelFlatStorageWriters` shard tasks sort, compact, and flush in
-/// parallel (`72 MiB` active buffers per wave) while releasing Wave 0 at 25% of Bulk Storage for
-/// immediate overlapped EthrexDB v6 streaming shard builds.
+/// parallel (`72 MiB` active buffers per wave). Byte-shards are released for overlapped EthrexDB
+/// v6 builds as the cursor passes them, independently of wave boundaries.
 const CURSOR_SHARD_WAVE_WIDTH: usize = 4;
+
+/// Resolves when one storage shard writer has published every write queued before the request.
+type ShardFlushAck = tokio::sync::oneshot::Receiver<Result<(), SyncError>>;
+
+/// Quiescent byte-shards of one top-nibble shard waiting for their last writes to reach disk.
+struct PendingV6Submission {
+    top_shard: usize,
+    byte_shards: Vec<u8>,
+    flushed: ShardFlushAck,
+}
+
+/// How often the bulk loop looks for newly quiescent byte-shards.
+const V6_QUIESCENT_CHECK_INTERVAL: Duration = Duration::from_secs(3);
+
+/// 256-bit set over the first byte of an account hash.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct ByteShardSet([u64; 4]);
+
+impl ByteShardSet {
+    #[inline]
+    fn insert(&mut self, byte_shard: u8) {
+        if let Some(word) = self.0.get_mut(usize::from(byte_shard >> 6)) {
+            *word |= 1u64 << (byte_shard & 63);
+        }
+    }
+
+    #[inline]
+    fn contains(&self, byte_shard: u8) -> bool {
+        self.0
+            .get(usize::from(byte_shard >> 6))
+            .is_some_and(|word| word & (1u64 << (byte_shard & 63)) != 0)
+    }
+}
 
 /// Zero-RAM wave-interleaved streaming cursor over the 16 sorted account shards of
 /// [`SnapFlatStaging`]. Eliminates both the 29M-entry `accounts_with_storage_root` `BTreeMap`
@@ -1584,6 +1614,18 @@ impl StagingPendingStorageCursor {
         match self.shard_next_keys.get(s).copied().flatten() {
             None => true,
             Some(lo) => acct < lo,
+        }
+    }
+
+    /// Returns `true` once every account under `byte_shard` was streamed. Accounts of a shard are
+    /// streamed in ascending order, so byte-shards complete one after another long before their
+    /// whole top-nibble shard is exhausted.
+    #[inline]
+    fn has_passed_byte_shard(&self, byte_shard: u8) -> bool {
+        match self.shard_next_keys.get(usize::from(byte_shard >> 4)) {
+            Some(Some(next)) => byte_shard < next.0[0],
+            Some(None) => true,
+            None => false,
         }
     }
 
@@ -2315,7 +2357,7 @@ pub async fn stream_storage_ranges_flat_with_cursor(
 /// [`PendingHistoryBridge`] non-blockingly so `0..pivot` historical header downloads overlap
 /// completely with Bulk Storage while immediately waking the background bytecode downloader once
 /// headers arrive (or aborting Bulk Storage immediately if header download fails), and optionally
-/// notifying a [`StreamingV6BulkCoordinator`] as each top-nibble shard becomes quiescent.
+/// notifying a [`StreamingV6BulkCoordinator`] as each byte-shard becomes quiescent.
 #[allow(
     clippy::arithmetic_side_effects,
     clippy::as_conversions,
@@ -2388,6 +2430,7 @@ pub async fn stream_storage_ranges_flat_with_cursor_and_history(
 
     let mut progress_window = Instant::now();
     let mut last_v6_quiescent_check = Instant::now();
+    let mut pending_v6_submissions: Vec<PendingV6Submission> = Vec::new();
     let mut telemetry_window_start = SNAP_TELEMETRY.snapshot();
     let mut serving_peers: HashSet<H256> = HashSet::new();
     let mut failed_batches = 0u64;
@@ -2831,10 +2874,36 @@ pub async fn stream_storage_ranges_flat_with_cursor_and_history(
 
             let more_pending = !account_storage_roots.accounts_with_storage_root.is_empty()
                 || disk_cursor.as_ref().is_some_and(|c| !c.is_exhausted());
-            let round_finishing =
-                tasks_queue_not_started.is_empty() && outstanding == 0 && !more_pending;
-            if (round_finishing || last_v6_quiescent_check.elapsed() >= Duration::from_secs(3))
-                && let Some(stream) = v6_stream.as_deref_mut()
+            // Hand byte-shards whose last writes reached disk to the background v6 builders.
+            let mut idx = 0usize;
+            while let Some(pending) = pending_v6_submissions.get_mut(idx) {
+                match pending.flushed.try_recv() {
+                    Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
+                        idx = idx.saturating_add(1);
+                        continue;
+                    }
+                    Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+                        return Err(SyncError::Snap(SnapError::InternalError(
+                            "flat storage shard writer dropped before flush ack".into(),
+                        )));
+                    }
+                    Ok(res) => res?,
+                }
+                let done = pending_v6_submissions.swap_remove(idx);
+                let submitted_bytes = done.byte_shards.len();
+                if let Some(stream) = v6_stream.as_deref_mut()
+                    && stream.submit_quiescent_byte_shards(done.top_shard, done.byte_shards)
+                {
+                    debug!(
+                        top_shard = done.top_shard,
+                        submitted_bytes,
+                        v6_prebuilt_shards = stream.pre_built_count(),
+                        "Submitted quiescent byte-shards for overlapped EthrexDB v6 build+verify"
+                    );
+                }
+            }
+            if last_v6_quiescent_check.elapsed() >= V6_QUIESCENT_CHECK_INTERVAL
+                && let Some(stream) = v6_stream.as_deref()
                 && stream.is_background_active()
                 && stream.pivot_state_root() == pivot_header.state_root
                 && !roots_may_be_stale
@@ -2844,53 +2913,37 @@ pub async fn stream_storage_ranges_flat_with_cursor_and_history(
                 && let Some(cursor) = disk_cursor.as_deref()
             {
                 last_v6_quiescent_check = Instant::now();
-                let cursor_pos = cursor.position();
-                let mut candidates = [false; SHARD_COUNT];
-                let mut any_candidate = false;
-                for (s, pos) in cursor_pos.iter().enumerate() {
-                    if pos.is_none() && !stream.is_top_shard_submitted(s) {
-                        candidates[s] = true;
-                        any_candidate = true;
+                let mut candidates: [Vec<u8>; SHARD_COUNT] = Default::default();
+                for b in 0..=u8::MAX {
+                    let top = usize::from(b >> 4);
+                    if cursor.has_passed_byte_shard(b)
+                        && !stream.is_byte_shard_submitted(b)
+                        && !pending_v6_submissions.iter().any(|p| p.top_shard == top)
+                        && let Some(bytes) = candidates.get_mut(top)
+                    {
+                        bytes.push(b);
                     }
                 }
-                if any_candidate {
-                    for &acct in &slab.active_accounts {
-                        candidates[shard_for_account(acct)] = false;
+                if candidates.iter().any(|bytes| !bytes.is_empty()) {
+                    // Accounts that may still be written: in flight, awaiting a retry, or healing.
+                    let mut busy = ByteShardSet::default();
+                    for acct in slab
+                        .active_accounts
+                        .iter()
+                        .chain(account_storage_roots.accounts_with_storage_root.keys())
+                        .chain(account_storage_roots.healed_accounts.iter())
+                    {
+                        busy.insert(acct.0[0]);
                     }
-                    for &acct in account_storage_roots.accounts_with_storage_root.keys() {
-                        candidates[shard_for_account(acct)] = false;
-                    }
-                    let mut healed_byte_mask = [0u64; 4];
-                    for &acct in &account_storage_roots.healed_accounts {
-                        let b = usize::from(acct.0[0]);
-                        healed_byte_mask[b >> 6] |= 1u64 << (b & 63);
-                    }
-                    for (s, is_ready) in candidates.iter().enumerate() {
-                        if !*is_ready {
-                            continue;
-                        }
-                        let base = u8::try_from(s.saturating_mul(16)).unwrap_or(0);
-                        let mut clean_bytes = Vec::with_capacity(16);
-                        for offset in 0u8..16 {
-                            let b = base.saturating_add(offset);
-                            let b_idx = usize::from(b);
-                            let is_healed =
-                                (healed_byte_mask[b_idx >> 6] & (1u64 << (b_idx & 63))) != 0;
-                            if !is_healed {
-                                clean_bytes.push(b);
-                            }
-                        }
-                        if !clean_bytes.is_empty() {
-                            writers.flush_shard_sync(s).await?;
-                            let submitted_bytes = clean_bytes.len();
-                            if stream.submit_quiescent_top_shard(s, clean_bytes) {
-                                info!(
-                                    top_shard = s,
-                                    submitted_bytes,
-                                    v6_prebuilt_shards = stream.pre_built_count(),
-                                    "Submitted quiescent storage shard for overlapped EthrexDB v6 build+verify"
-                                );
-                            }
+                    for (top_shard, mut byte_shards) in candidates.into_iter().enumerate() {
+                        byte_shards.retain(|&b| !busy.contains(b));
+                        if !byte_shards.is_empty() {
+                            let flushed = writers.begin_flush_shard(top_shard).await?;
+                            pending_v6_submissions.push(PendingV6Submission {
+                                top_shard,
+                                byte_shards,
+                                flushed,
+                            });
                         }
                     }
                 }
@@ -6925,6 +6978,17 @@ mod tests {
         writers.finish().await.expect("finish writers");
     }
 
+    #[test]
+    fn byte_shard_set_tracks_every_byte_independently() {
+        let mut set = ByteShardSet::default();
+        for b in [0u8, 63, 64, 127, 128, 200, 255] {
+            assert!(!set.contains(b));
+            set.insert(b);
+            assert!(set.contains(b));
+        }
+        assert_eq!((0..=u8::MAX).filter(|&b| set.contains(b)).count(), 7);
+    }
+
     #[tokio::test]
     async fn staging_cursor_interleaves_wave_shards_and_completes_all_16_shards() {
         let dir = tempfile::tempdir().unwrap();
@@ -6968,6 +7032,19 @@ mod tests {
             shards_in_batch1,
             (0..CURSOR_SHARD_WAVE_WIDTH).collect::<HashSet<_>>()
         );
+
+        // Shards of Wave 0 have no accounts past byte `0x?4`, but the cursor cannot know that until
+        // it reads past them: bytes before its position are complete, its own byte is not.
+        for shard in 0..CURSOR_SHARD_WAVE_WIDTH {
+            let base = u8::try_from(shard).unwrap() << 4;
+            let next = cursor.position()[shard];
+            for b in base..=base + 15 {
+                let expected = next.is_none_or(|n| b < n.0[0]);
+                assert_eq!(cursor.has_passed_byte_shard(b), expected, "{b:#04x}");
+            }
+            assert!(cursor.has_passed_byte_shard(base + 3));
+        }
+        assert!(!cursor.has_passed_byte_shard(0xf0));
 
         // Drain the rest across both waves and confirm exact 64/64 coverage with zero duplicates.
         let mut seen: HashSet<(H256, H256)> = batch1.into_iter().collect();
