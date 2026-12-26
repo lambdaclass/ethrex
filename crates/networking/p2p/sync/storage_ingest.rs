@@ -26,6 +26,7 @@ use ethrex_storage::Store;
 use ethrex_storage::store::StorageUpdates;
 use ethrex_trie::{TrieNode, verify_range};
 use indexmap::IndexMap;
+use rayon::iter::{IntoParallelIterator as _, IntoParallelRefIterator as _, ParallelIterator as _};
 use rustc_hash::{FxHashMap, FxHashSet};
 use tokio::sync::{OwnedSemaphorePermit, mpsc, watch};
 use tokio::task::{JoinHandle, JoinSet};
@@ -4459,6 +4460,28 @@ impl EarlyFlatStoragePipeline {
         staging: Arc<SnapFlatStaging>,
         response_budget: Arc<tokio::sync::Semaphore>,
     ) -> Self {
+        Self::spawn_with_backlog(
+            peers,
+            pivot_header,
+            staging,
+            response_budget,
+            VecDeque::new(),
+            false,
+        )
+        .await
+    }
+
+    /// Like [`Self::spawn`], but starts with a `backlog` of contracts that is worked through in
+    /// order. With `roots_may_be_stale`, a contract that does not match its root is skipped
+    /// without failing the rest of its batch or penalizing the peer.
+    async fn spawn_with_backlog(
+        peers: PeerHandler,
+        pivot_header: BlockHeader,
+        staging: Arc<SnapFlatStaging>,
+        response_budget: Arc<tokio::sync::Semaphore>,
+        mut backlog: VecDeque<(H256, H256)>,
+        roots_may_be_stale: bool,
+    ) -> Self {
         let spill_dir = staging.verified_roots_spill_dir();
         let staging_worker = staging.clone();
         let writers = ParallelFlatStorageWriters::spawn(staging).await;
@@ -4480,6 +4503,7 @@ impl EarlyFlatStoragePipeline {
             // incoming contracts while grouping duplicate storage roots without back-pressuring
             // account downloads.
             const MAX_EARLY_PENDING: usize = 131_072;
+            const BACKLOG_REFILL_ACCOUNTS: usize = 16_384;
             const MAX_EARLY_MULTI_INTERVAL_CONTRACTS: usize = 16;
             const MAX_EARLY_MULTI_OWNERS_PER_CONTRACT: usize = 64;
             const MAX_EARLY_MULTI_CHUNKS: usize = 128;
@@ -4977,6 +5001,21 @@ impl EarlyFlatStoragePipeline {
                             last_peer_poll = Instant::now();
                         }
                         let inflight_cap = early_storage_inflight_cap(cached_snap_peers);
+                        if !backlog.is_empty() && pending.len() < BACKLOG_REFILL_ACCOUNTS {
+                            let take = backlog.len().min(BACKLOG_REFILL_ACCOUNTS);
+                            handle_enqueue_batch(
+                                writers.cycle_guard(),
+                                current_epoch,
+                                backlog.drain(..take).collect(),
+                                current_epoch,
+                                &mut result,
+                                &inflight_account_counts,
+                                &mut latest_desired,
+                                &mut pending,
+                                &mut queued_accounts,
+                            )
+                            .await?;
+                        }
                         if worker_set.len() < inflight_cap {
                             // Prune any stale/aborted tasks from the front of `interval_queue`
                             // before checking dispatch readiness.
@@ -5098,7 +5137,7 @@ impl EarlyFlatStoragePipeline {
                                                 tuning,
                                                 state_root,
                                                 dispatch_epoch,
-                                                false,
+                                                roots_may_be_stale,
                                                 batch,
                                                 early_budget_hold,
                                             )
@@ -5274,6 +5313,218 @@ impl EarlyFlatStoragePipeline {
             None => Ok(EarlyStorageResult::default()),
         }
     }
+}
+
+/// Cap on contracts queued for one state heal (64 bytes each, 128 MiB in total).
+const STATE_HEAL_OVERLAP_MAX_CONTRACTS: usize = 2_000_000;
+/// Contracts of a batch that one answer is compared with when roots may be stale.
+const STALE_BATCH_LOOKAHEAD: usize = 3;
+/// Contracts read per account shard between two checks of that cap.
+const STATE_HEAL_OVERLAP_SCAN_CHUNK: usize = 65_536;
+
+/// Downloads contract storage while the account state is healed to a new pivot, when bulk storage
+/// has to stand still.
+///
+/// Only contracts ahead of the bulk cursor without any staged slots are requested, with the roots
+/// known before the heal. A contract the heal changes either fails verification or is discarded in
+/// [`Self::finish`], and is then downloaded by bulk storage as usual.
+pub(crate) struct StateHealStorageOverlap {
+    pipeline: EarlyFlatStoragePipeline,
+    queued: usize,
+}
+
+impl StateHealStorageOverlap {
+    /// Returns `None` if there is nothing that can safely be downloaded ahead.
+    pub(crate) async fn start(
+        peers: &PeerHandler,
+        pivot_header: &BlockHeader,
+        staging: &Arc<SnapFlatStaging>,
+        cursor: &StagingPendingStorageCursor,
+        roots: &AccountStorageRoots,
+    ) -> Result<Option<Self>, SyncError> {
+        let backlog = collect_untouched_contracts(
+            staging,
+            cursor,
+            roots,
+            STATE_HEAL_OVERLAP_MAX_CONTRACTS,
+            STATE_HEAL_OVERLAP_SCAN_CHUNK,
+        )
+        .await?;
+        if backlog.is_empty() {
+            return Ok(None);
+        }
+        let queued = backlog.len();
+        let pipeline = EarlyFlatStoragePipeline::spawn_with_backlog(
+            peers.clone(),
+            pivot_header.clone(),
+            staging.clone(),
+            Arc::clone(&roots.storage_response_budget.0),
+            backlog,
+            true,
+        )
+        .await;
+        Ok(Some(Self { pipeline, queued }))
+    }
+
+    /// Stop downloading and record every contract whose storage still matches its staged account.
+    /// Slots of all other contracts written meanwhile are cleared again.
+    pub(crate) async fn finish(
+        self,
+        staging: &Arc<SnapFlatStaging>,
+        roots: &mut AccountStorageRoots,
+    ) -> Result<StorageIngestStats, SyncError> {
+        let t0 = Instant::now();
+        let result = self.pipeline.finish().await?;
+        let drain_ms = t0.elapsed().as_millis();
+        let stats = result.stats.clone();
+        let discarded = merge_overlapped_storage(staging, roots, result).await?;
+        info!(
+            queued = self.queued,
+            accounts = stats.accounts_completed,
+            slots = stats.slots_downloaded,
+            discarded,
+            drain_ms,
+            merge_ms = t0.elapsed().as_millis().saturating_sub(drain_ms),
+            "Downloaded contract storage during the state heal"
+        );
+        Ok(stats)
+    }
+
+    /// Abandon the overlap and wait until nothing writes to staging any more.
+    pub(crate) async fn cancel(self) {
+        let _ = self.pipeline.cancel_and_finish().await;
+    }
+}
+
+/// Collect up to `limit` contracts ahead of `cursor`, in cursor order, that have no staged slots.
+async fn collect_untouched_contracts(
+    staging: &Arc<SnapFlatStaging>,
+    cursor: &StagingPendingStorageCursor,
+    roots: &AccountStorageRoots,
+    limit: usize,
+    scan_chunk: usize,
+) -> Result<VecDeque<(H256, H256)>, SyncError> {
+    let mut out = VecDeque::new();
+    // Provenance of spilled accounts is not in memory, so none could be told apart from untouched.
+    if roots.has_healed_overflow() || roots.persisted_storage_overflowed {
+        return Ok(out);
+    }
+    let mut next_keys = cursor.position();
+    for wave_start in (0..SHARD_COUNT).step_by(CURSOR_SHARD_WAVE_WIDTH) {
+        loop {
+            let scans: Vec<(usize, H256)> = next_keys
+                .iter()
+                .enumerate()
+                .skip(wave_start)
+                .take(CURSOR_SHARD_WAVE_WIDTH)
+                .filter_map(|(shard, key)| key.map(|key| (shard, key)))
+                .collect();
+            if scans.is_empty() {
+                break;
+            }
+            let scanned = staging
+                .spawn_blocking_guarded(move |st| {
+                    scans
+                        .into_par_iter()
+                        .map(|(shard, from)| {
+                            st.contracts_in_shard_from(shard, from, scan_chunk)
+                                .map(|contracts| (shard, contracts))
+                        })
+                        .collect::<Result<Vec<_>, SyncError>>()
+                })
+                .await?;
+            for (shard, contracts) in scanned {
+                if let Some(slot) = next_keys.get_mut(shard) {
+                    *slot = (contracts.len() >= scan_chunk)
+                        .then(|| contracts.last().and_then(|(acct, _)| next_h256_key(*acct)))
+                        .flatten()
+                        .filter(|&key| shard_for_account(key) == shard);
+                }
+                let verified = roots
+                    .verified_storage_roots
+                    .try_lookup_sorted_shard_batch(shard, &contracts)
+                    .map_err(|e| {
+                        SyncError::FileSystem(format!("lookup verified roots shard {shard}: {e}"))
+                    })?;
+                out.extend(
+                    contracts
+                        .into_iter()
+                        .zip(verified)
+                        .filter(|((acct, _), verified_root)| {
+                            verified_root.is_none()
+                                && !roots.accounts_with_storage_root.contains_key(acct)
+                                && !roots.healed_accounts.contains(acct)
+                                && !roots.incomplete_bulk_accounts.contains(acct)
+                                && !roots.account_flags.contains_key(acct)
+                        })
+                        .map(|(contract, _)| contract),
+                );
+            }
+            if out.len() >= limit {
+                out.truncate(limit);
+                return Ok(out);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Merge `result` into `roots`, clearing staged slots of incomplete contracts and of those whose
+/// staged account has another storage root by now. Returns how many contracts were cleared.
+async fn merge_overlapped_storage(
+    staging: &Arc<SnapFlatStaging>,
+    roots: &mut AccountStorageRoots,
+    result: EarlyStorageResult,
+) -> Result<usize, SyncError> {
+    let EarlyStorageResult {
+        mut verified_roots,
+        incomplete_accounts,
+        ..
+    } = result;
+    let to_error =
+        |e: std::io::Error| SyncError::FileSystem(format!("merge overlapped roots: {e}"));
+    let mut by_shard: Vec<Vec<(H256, H256)>> = vec![Vec::new(); SHARD_COUNT];
+    verified_roots
+        .try_for_each_entry(|acct, root| {
+            if let Some(bucket) = by_shard.get_mut(shard_for_account(acct)) {
+                bucket.push((acct, root));
+            }
+            Ok(())
+        })
+        .map_err(to_error)?;
+    let outdated = staging
+        .spawn_blocking_guarded(move |st| {
+            let mut outdated = Vec::new();
+            let shards: Vec<_> = by_shard.into_iter().enumerate().collect();
+            for wave in shards.chunks(CURSOR_SHARD_WAVE_WIDTH) {
+                outdated.extend(
+                    wave.par_iter()
+                        .map(|(shard, expected)| st.accounts_with_other_root(*shard, expected))
+                        .collect::<Result<Vec<_>, SyncError>>()?
+                        .into_iter()
+                        .flatten(),
+                );
+            }
+            Ok(outdated)
+        })
+        .await?;
+    for acct in &outdated {
+        verified_roots.try_remove(acct).map_err(to_error)?;
+    }
+    let mut to_clear: HashSet<H256> = incomplete_accounts;
+    to_clear.extend(outdated);
+    let cleared = to_clear.len();
+    crate::sync::flat_healing::clear_escalated_storage_accounts(
+        staging,
+        to_clear.into_iter().collect(),
+        &mut Default::default(),
+    )
+    .await?;
+    roots
+        .verified_storage_roots
+        .extend_from(verified_roots)
+        .map_err(to_error)?;
+    Ok(cleared)
 }
 
 /// Pop up to `max_unique_roots` unique `storage_root` groups from `pending`, collapsing identical
@@ -6065,13 +6316,25 @@ async fn run_early_storage_batch(
                 let last_idx = served_len.saturating_sub(1);
                 let mut completed = Vec::with_capacity(served_len);
                 let mut partial = None;
+                // A peer leaves out contracts whose storage is empty by now, which shifts all
+                // later answers. With possibly stale roots, look a little ahead for the contract
+                // an answer proves.
+                let lookahead = if roots_may_be_stale {
+                    STALE_BATCH_LOOKAHEAD
+                } else {
+                    1
+                };
+                let mut next = 0usize;
                 for (i, acct_slots) in slots.into_iter().enumerate() {
                     if acct_slots.is_empty() {
+                        if roots_may_be_stale {
+                            next = next.saturating_add(1);
+                            continue;
+                        }
                         return Err(VerifyFailure::TimeoutOrEmpty);
                     }
-                    let Some((root, owners)) = batch.get(i) else {
-                        return Err(VerifyFailure::TimeoutOrEmpty);
-                    };
+                    let candidates = batch.iter().enumerate().skip(next).take(lookahead);
+                    next = next.saturating_add(1);
                     let edge = if i == last_idx {
                         proof_vecs.as_slice()
                     } else {
@@ -6085,8 +6348,16 @@ async fn run_early_storage_batch(
                         s.data.encode(&mut rlp);
                         vals.push(rlp);
                     }
-                    match verify_range(*root, &H256::zero(), &keys, &vals, edge) {
-                        Ok(false) => {
+                    let mut matched = None;
+                    for (idx, (root, owners)) in candidates {
+                        if let Ok(more) = verify_range(*root, &H256::zero(), &keys, &vals, edge) {
+                            next = idx.saturating_add(1);
+                            matched = Some((root, owners, more));
+                            break;
+                        }
+                    }
+                    match matched {
+                        Some((root, owners, false)) => {
                             // Complete verified storage for this contract (and any shared-root clones)!
                             let flat: Arc<[(H256, U256)]> = acct_slots
                                 .into_iter()
@@ -6095,7 +6366,7 @@ async fn run_early_storage_batch(
                                 .into();
                             completed.push((owners.clone(), *root, flat));
                         }
-                        Ok(true) if i == last_idx => {
+                        Some((root, owners, true)) if i == last_idx => {
                             // Verified prefix of a large contract: return it so the early pipeline
                             // can split `[last_hash+1..=HASH_MAX]` into parallel sub-intervals!
                             if let Some(&last_hash) = keys.last() {
@@ -6113,12 +6384,18 @@ async fn run_early_storage_batch(
                             }
                             break;
                         }
-                        Ok(true) | Err(_) => {
+                        // Every contract is proven against its own root, so one that changed
+                        // since says nothing about the others.
+                        _ if roots_may_be_stale => {}
+                        _ => {
                             return Err(classify_early_verify_error(roots_may_be_stale));
                         }
                     }
                 }
-                let unserved_tail = batch.get(served_len..).unwrap_or_default().to_vec();
+                if completed.is_empty() && partial.is_none() {
+                    return Err(classify_early_verify_error(roots_may_be_stale));
+                }
+                let unserved_tail = batch.get(next..).unwrap_or_default().to_vec();
                 Ok((
                     EarlyBatchPayload {
                         completed,
@@ -7039,6 +7316,139 @@ mod tests {
         assert!(result.incomplete_accounts.contains(&acct_c));
         assert_eq!(result.verified_roots.try_get(&acct_c).unwrap(), None);
         writers.finish().await.expect("finish writers");
+    }
+
+    fn contract_account(storage_root: H256) -> AccountState {
+        AccountState {
+            storage_root,
+            ..Default::default()
+        }
+    }
+
+    fn write_accounts(staging: &SnapFlatStaging, accounts: Vec<(H256, AccountState)>) {
+        let shards = crate::sync::flat_staging::partition_accounts_by_shard(accounts);
+        for (shard, entries) in shards.into_iter().enumerate() {
+            staging
+                .write_account_batch(shard, entries)
+                .expect("write accounts");
+        }
+    }
+
+    fn key(first: u8, last: u8) -> H256 {
+        let mut hash = H256::zero();
+        hash.0[0] = first;
+        hash.0[31] = last;
+        hash
+    }
+
+    #[tokio::test]
+    async fn state_heal_overlap_queues_only_untouched_contracts_ahead_of_the_cursor() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let staging =
+            Arc::new(SnapFlatStaging::open_fresh(dir.path().join("staging")).expect("staging"));
+        let root = H256::repeat_byte(0x77);
+        let mut accounts: Vec<_> = (1u8..=9)
+            .map(|i| (key(0x00, i), contract_account(root)))
+            .collect();
+        accounts.push((key(0x01, 0), AccountState::default()));
+        accounts.push((key(0x15, 0), contract_account(root)));
+        accounts.push((key(0xff, 0), contract_account(root)));
+        write_accounts(&staging, accounts);
+
+        let mut cursor = StagingPendingStorageCursor::new();
+        cursor.shard_next_keys[0] = Some(key(0x00, 3));
+        let mut roots = AccountStorageRoots::default();
+        // Even a root that is outdated by now means there are slots on disk.
+        roots
+            .verified_storage_roots
+            .insert_no_prev(key(0x00, 4), H256::repeat_byte(0x01));
+        roots.healed_accounts.insert(key(0x00, 5));
+        roots.incomplete_bulk_accounts.insert(key(0x00, 6));
+        roots.mark_persisted_storage(key(0x00, 7));
+        roots
+            .accounts_with_storage_root
+            .insert(key(0x00, 8), (Some(root), Vec::new()));
+
+        let expected = [key(0x00, 3), key(0x00, 9), key(0x15, 0), key(0xff, 0)];
+        for scan_chunk in [1, 2, 100] {
+            let queued = collect_untouched_contracts(&staging, &cursor, &roots, 100, scan_chunk)
+                .await
+                .expect("collect");
+            let mut keys: Vec<H256> = queued.iter().map(|&(acct, _)| acct).collect();
+            keys.sort_unstable();
+            assert_eq!(keys, expected, "scan chunk {scan_chunk}");
+        }
+        let limited = collect_untouched_contracts(&staging, &cursor, &roots, 2, 100)
+            .await
+            .expect("collect");
+        assert_eq!(limited.len(), 2);
+
+        roots.persisted_storage_overflowed = true;
+        let unknown = collect_untouched_contracts(&staging, &cursor, &roots, 100, 100)
+            .await
+            .expect("collect");
+        assert!(
+            unknown.is_empty(),
+            "spilled provenance must disable overlap"
+        );
+    }
+
+    #[tokio::test]
+    async fn state_heal_overlap_discards_contracts_whose_account_changed() {
+        use ethrex_common::constants::EMPTY_TRIE_HASH;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let staging =
+            Arc::new(SnapFlatStaging::open_fresh(dir.path().join("staging")).expect("staging"));
+        let old_root = H256::repeat_byte(0x01);
+        let new_root = H256::repeat_byte(0x02);
+        let (kept, changed, emptied, deleted, partial) = (
+            key(0x20, 1),
+            key(0x20, 2),
+            key(0x20, 3),
+            key(0x20, 4),
+            key(0x9a, 1),
+        );
+        write_accounts(
+            &staging,
+            vec![
+                (kept, contract_account(old_root)),
+                (changed, contract_account(new_root)),
+                (emptied, AccountState::default()),
+                (partial, contract_account(old_root)),
+            ],
+        );
+        let mut result = EarlyStorageResult::default();
+        for acct in [kept, changed, emptied, deleted, partial] {
+            staging
+                .write_storage_batch(
+                    shard_for_account(acct),
+                    vec![(acct, H256::repeat_byte(0x33), U256::one())],
+                )
+                .expect("write slot");
+            if acct != partial {
+                result.verified_roots.insert_no_prev(acct, old_root);
+            }
+        }
+        result.incomplete_accounts.insert(partial);
+
+        let mut roots = AccountStorageRoots::default();
+        let cleared = merge_overlapped_storage(&staging, &mut roots, result)
+            .await
+            .expect("merge");
+        assert_eq!(cleared, 4);
+        assert_eq!(roots.verified_storage_roots.get(&kept), Some(old_root));
+        for acct in [changed, emptied, deleted, partial] {
+            assert_eq!(roots.verified_storage_roots.get(&acct), None);
+            let (on_disk, _) = staging
+                .build_storage_hash_index(acct, 2)
+                .expect("storage root");
+            assert_eq!(on_disk, *EMPTY_TRIE_HASH, "slots of {acct:?} must be gone");
+        }
+        let (on_disk, _) = staging
+            .build_storage_hash_index(kept, 2)
+            .expect("storage root");
+        assert_ne!(on_disk, *EMPTY_TRIE_HASH);
     }
 
     #[test]

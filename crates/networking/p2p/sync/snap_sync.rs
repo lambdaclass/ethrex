@@ -58,8 +58,8 @@ use crate::sync::snap2::{
 };
 use crate::sync::storage_ingest::{
     CleanEmptyScope, EarlyFlatStoragePipeline, ParallelFlatAccountWriters, PendingHistoryBridge,
-    StagingPendingStorageCursor, StorageRangeDeferralMode, stream_storage_ranges_flat,
-    stream_storage_ranges_flat_with_cursor_and_history,
+    StagingPendingStorageCursor, StateHealStorageOverlap, StorageRangeDeferralMode,
+    stream_storage_ranges_flat, stream_storage_ranges_flat_with_cursor_and_history,
 };
 use crate::utils::{
     current_unix_time, get_account_state_snapshots_dir, get_account_storages_snapshots_dir,
@@ -4290,6 +4290,27 @@ async fn snap1_ethrexdb_direct_sync(
         if !roots_fresh_for_current_pivot && !block_is_stale(pivot_header) {
             let pre_heal_t0 = Instant::now();
             diagnostics.write().await.current_phase = "pre_storage_state_heal".to_string();
+            // Bulk storage waits for this heal, so download contracts it will reach later. On a
+            // resumed manifest, staged slots may exist without a trace in `storage_accounts`.
+            let storage_overlap = if has_resumed_manifest {
+                None
+            } else {
+                match StateHealStorageOverlap::start(
+                    peers,
+                    pivot_header,
+                    &staging,
+                    &disk_cursor,
+                    &storage_accounts,
+                )
+                .await
+                {
+                    Ok(overlap) => overlap,
+                    Err(err) => {
+                        let _ = bg_codes.cancel_and_drain().await;
+                        return Err(err);
+                    }
+                }
+            };
             let (idx_root, mut account_hash_index) = if let Some(prebuilt) =
                 prebuilt_account_hash_index.take()
             {
@@ -4307,10 +4328,16 @@ async fn snap1_ethrexdb_direct_sync(
                 let pair = match idx_res {
                     Ok(Ok(pair)) => pair,
                     Ok(Err(err)) => {
+                        if let Some(overlap) = storage_overlap {
+                            overlap.cancel().await;
+                        }
                         let _ = bg_codes.cancel_and_drain().await;
                         return Err(err);
                     }
                     Err(join_err) => {
+                        if let Some(overlap) = storage_overlap {
+                            overlap.cancel().await;
+                        }
                         let _ = bg_codes.cancel_and_drain().await;
                         return Err(SyncError::from(join_err));
                     }
@@ -4351,11 +4378,31 @@ async fn snap1_ethrexdb_direct_sync(
                 match state_res {
                     Ok(done) => done,
                     Err(err) => {
+                        if let Some(overlap) = storage_overlap {
+                            overlap.cancel().await;
+                        }
                         let _ = bg_codes.cancel_and_drain().await;
                         return Err(err);
                     }
                 }
             };
+            if let Some(overlap) = storage_overlap {
+                match overlap.finish(&staging, &mut storage_accounts).await {
+                    Ok(stats) => {
+                        wait_peer_ms = wait_peer_ms.saturating_add(stats.wait_peer_ms);
+                        verify_cpu_ms = verify_cpu_ms.saturating_add(stats.verify_cpu_ms);
+                        disk_write_ms = disk_write_ms.saturating_add(stats.disk_write_ms);
+                        downloaded_storage_accounts =
+                            downloaded_storage_accounts.saturating_add(stats.accounts_completed);
+                        downloaded_storage_slots =
+                            downloaded_storage_slots.saturating_add(stats.slots_downloaded);
+                    }
+                    Err(err) => {
+                        let _ = bg_codes.cancel_and_drain().await;
+                        return Err(err);
+                    }
+                }
+            }
             bg_codes.try_push(code_hash_collector.drain_buffer_hints());
             if let Err(err) = storage_accounts.check_healthy() {
                 let _ = bg_codes.cancel_and_drain().await;

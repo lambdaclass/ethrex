@@ -4227,6 +4227,51 @@ impl SnapFlatStaging {
         self.open_account_shard_range_with_extra(shard, lo, H256::repeat_byte(0xff), 0)
     }
 
+    /// Up to `limit` `(account_hash, storage_root)` pairs of accounts with storage in `shard`,
+    /// ascending from inclusive `from`. Fewer than `limit` means the shard is exhausted.
+    pub fn contracts_in_shard_from(
+        &self,
+        shard: usize,
+        from: H256,
+        limit: usize,
+    ) -> Result<Vec<(H256, H256)>, SyncError> {
+        self.iter_account_shard_from(shard, from)?
+            .filter_map(|entry| match entry {
+                Ok((acct, state)) => (state.storage_root != *EMPTY_TRIE_HASH)
+                    .then_some(Ok((acct, state.storage_root))),
+                Err(err) => Some(Err(err)),
+            })
+            .take(limit)
+            .collect()
+    }
+
+    /// Accounts of `expected` (ascending `(account_hash, storage_root)` pairs within `shard`) that
+    /// are missing or have another storage root.
+    pub fn accounts_with_other_root(
+        &self,
+        shard: usize,
+        expected: &[(H256, H256)],
+    ) -> Result<Vec<H256>, SyncError> {
+        let (Some(&(first, _)), Some(&(last, _))) = (expected.first(), expected.last()) else {
+            return Ok(Vec::new());
+        };
+        let mut other = Vec::new();
+        let mut expected = expected.iter().copied().peekable();
+        for entry in self.open_account_shard_range(shard, first, last)? {
+            let (acct, state) = entry?;
+            while let Some((missing, _)) = expected.next_if(|&(key, _)| key < acct) {
+                other.push(missing);
+            }
+            if let Some((_, root)) = expected.next_if(|&(key, _)| key == acct)
+                && root != state.storage_root
+            {
+                other.push(acct);
+            }
+        }
+        other.extend(expected.map(|(missing, _)| missing));
+        Ok(other)
+    }
+
     fn open_account_shard_range(
         &self,
         shard: usize,

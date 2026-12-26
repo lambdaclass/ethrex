@@ -8381,3 +8381,240 @@ async fn streaming_v6_finish_rejects_code_slab_corruption_after_reconciliation_t
         "cold-cache CodeSlab corruption MUST be classified non-recoverable, got: {cold_err:?}"
     );
 }
+
+/// Storage downloaded while the state heals to a new pivot is kept for contracts the heal leaves
+/// alone and not for the ones it changes or empties. Bulk storage finishes the rest, and the
+/// build must reproduce the exact state root of the new pivot.
+#[tokio::test]
+async fn storage_downloaded_during_state_heal_reproduces_new_pivot_root() {
+    use crate::sync::AccountStorageRoots;
+    use crate::sync::code_collector::CodeHashCollector;
+    use crate::sync::flat_healing::{FlatHealingTimings, heal_flat_state_wrap};
+    use crate::sync::flat_staging::{
+        ACCOUNT_HASH_CACHE_DEPTH, SnapFlatStaging, VerifiedCodeSet, partition_accounts_by_shard,
+    };
+    use crate::sync::storage_ingest::{
+        CleanEmptyScope, StagingPendingStorageCursor, StateHealStorageOverlap,
+        StorageRangeDeferralMode, stream_storage_ranges_flat_with_cursor,
+    };
+    use ethrex_common::types::Code;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let genesis = load_l1_genesis_clean();
+    let code = Bytes::from_static(&[0x60, 0x01, 0x60, 0x00, 0x55, 0x00]);
+    let addrs: Vec<Address> = (0u64..60)
+        .map(|i| Address::from_low_u64_be(0x8100 + i))
+        .collect();
+    let (changed, emptied) = (addrs[7], addrs[23]);
+    let alloc: BTreeMap<Address, GenesisAccount> = addrs
+        .iter()
+        .zip(1u64..)
+        .map(|(&addr, i)| {
+            let account = GenesisAccount {
+                balance: U256::from(i),
+                nonce: 1,
+                code: code.clone(),
+                storage: (1u64..=5)
+                    .map(|slot| (U256::from(slot), U256::from(i * 100 + slot)))
+                    .collect(),
+            };
+            (addr, account)
+        })
+        .collect();
+
+    let mut provider = Store::new("", EngineType::InMemory).expect("provider");
+    provider
+        .add_initial_state(genesis.clone())
+        .await
+        .expect("provider genesis");
+    let mut p1_block = genesis.get_block();
+    p1_block.header.parent_hash = p1_block.hash();
+    p1_block.header.number = 1;
+    p1_block.header.timestamp = current_unix_time();
+    p1_block.header.state_root = provider
+        .setup_genesis_state_trie(alloc)
+        .await
+        .expect("p1 trie");
+    p1_block.header.hash = Default::default();
+    let p1_hash = p1_block.hash();
+    provider.add_block(p1_block.clone()).await.expect("add p1");
+    provider
+        .forkchoice_update(vec![(1, p1_hash)], 1, p1_hash, None, None)
+        .await
+        .expect("fcu p1");
+
+    let update = |address, added_storage| ethrex_common::types::AccountUpdate {
+        address,
+        removed: false,
+        info: None,
+        code: None,
+        added_storage,
+        removed_storage: false,
+    };
+    let applied = provider
+        .apply_account_updates_batch(
+            p1_hash,
+            &[
+                update(
+                    changed,
+                    [(H256::from_low_u64_be(1), U256::from(99_999))]
+                        .into_iter()
+                        .collect(),
+                ),
+                update(
+                    emptied,
+                    (1u64..=5)
+                        .map(|slot| (H256::from_low_u64_be(slot), U256::zero()))
+                        .collect(),
+                ),
+            ],
+        )
+        .expect("apply p2")
+        .expect("p2 updates");
+    let mut p2_block = genesis.get_block();
+    p2_block.header.parent_hash = p1_hash;
+    p2_block.header.number = 2;
+    p2_block.header.timestamp = current_unix_time();
+    p2_block.header.state_root = applied.state_trie_hash;
+    p2_block.header.hash = Default::default();
+    let p2_hash = p2_block.hash();
+    let p2_root = p2_block.header.state_root;
+    provider
+        .store_block_updates(ethrex_storage::UpdateBatch {
+            account_updates: applied.state_updates,
+            storage_updates: applied.storage_updates,
+            wiped_storages: applied.wiped_storages,
+            receipts: vec![(p2_hash, vec![])],
+            blocks: vec![p2_block.clone()],
+            code_updates: applied.code_updates,
+            commit_depth: None,
+            wait_for_flush: false,
+        })
+        .expect("store p2 updates");
+    provider
+        .forkchoice_update(vec![(2, p2_hash)], 2, p2_hash, None, None)
+        .await
+        .expect("fcu p2");
+
+    let staging =
+        Arc::new(SnapFlatStaging::open_fresh(dir.path().join("staging")).expect("staging"));
+    let p1_accounts: Vec<_> = addrs
+        .iter()
+        .map(|addr| {
+            let hash = keccak(addr.as_bytes());
+            let state = provider
+                .get_account_state_by_root_and_acc_hash(p1_block.header.state_root, hash)
+                .expect("p1 account")
+                .expect("present");
+            (hash, state)
+        })
+        .collect();
+    for (shard, entries) in partition_accounts_by_shard(p1_accounts)
+        .into_iter()
+        .enumerate()
+    {
+        staging
+            .write_account_batch(shard, entries)
+            .expect("write accounts");
+    }
+
+    let server = p2p_context(73, provider.clone());
+    server.blockchain.set_synced();
+    let server_node = server.local_node.clone();
+    let server_handle = tokio::spawn(serve_p2p_requests(server));
+    let mut client_store = open_hybrid_store(&dir.path().join("client"));
+    client_store
+        .add_initial_state(genesis)
+        .await
+        .expect("client genesis");
+    client_store
+        .add_account_code(Code::from_bytecode(code, &ethrex_crypto::NativeCrypto))
+        .await
+        .expect("add code");
+    let client_ctx = p2p_context(74, client_store.clone());
+    client_ctx.blockchain.set_state_sync_needs_trie_nodes(true);
+    let initiator = RLPxInitiator::spawn(client_ctx.clone());
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    initiator.initiate(server_node).expect("dial");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while client_ctx.table.peer_count().await.expect("count") < 1 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("connect");
+    let mut peers = PeerHandler::new(client_ctx.table.clone(), initiator);
+
+    let mut roots = AccountStorageRoots::default();
+    let mut cursor = StagingPendingStorageCursor::new();
+    let (_, mut index) = staging
+        .build_account_hash_index(ACCOUNT_HASH_CACHE_DEPTH)
+        .expect("hash index");
+    std::fs::create_dir_all(dir.path().join("codes")).expect("codes dir");
+    let mut codes = CodeHashCollector::new(dir.path().join("codes"));
+
+    let overlap =
+        StateHealStorageOverlap::start(&peers, &p2_block.header, &staging, &cursor, &roots)
+            .await
+            .expect("start overlap")
+            .expect("contracts to download");
+    roots.initial_bulk_cursor = Some((cursor.position(), true));
+    let healed = heal_flat_state_wrap(
+        p2_root,
+        &staging,
+        &mut index,
+        &peers,
+        current_unix_time() + 60,
+        &mut 0,
+        &mut roots,
+        &mut codes,
+        &mut FlatHealingTimings::default(),
+    )
+    .await
+    .expect("state heal");
+    assert!(healed);
+    roots.initial_bulk_cursor = None;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let stats = overlap
+        .finish(&staging, &mut roots)
+        .await
+        .expect("finish overlap");
+    assert_eq!(
+        stats.accounts_completed, 58,
+        "one changed contract must not fail the rest of its batch"
+    );
+    for addr in [changed, emptied] {
+        let hash = keccak(addr.as_bytes());
+        assert_eq!(roots.verified_storage_roots.get(&hash), None);
+    }
+
+    let bulk = stream_storage_ranges_flat_with_cursor(
+        &mut peers,
+        &mut roots,
+        Some(&mut cursor),
+        &p2_block.header,
+        &staging,
+        StorageRangeDeferralMode::FreshRootsInitialBulk,
+        true,
+        CleanEmptyScope::All,
+    )
+    .await
+    .expect("bulk storage");
+    server_handle.abort();
+    assert_eq!(bulk.accounts_reused, 58);
+    assert_eq!(
+        bulk.accounts_completed, 1,
+        "only the changed contract is left"
+    );
+
+    let computed = staging
+        .ingest_into_ethrexdb_v6_with_verified_codes(
+            &client_store,
+            2,
+            p2_hash,
+            p2_root,
+            Some(Arc::new(VerifiedCodeSet::new())),
+        )
+        .expect("v6 ingest");
+    assert_eq!(computed, p2_root);
+}
