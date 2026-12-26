@@ -12,6 +12,9 @@ pub mod in_memory;
 /// Ira Shared Physical Read Arena for EthrexDB Format v2/v6
 #[cfg(feature = "ethrexdb")]
 pub mod ira_arena;
+/// Pure-Rust on-disk [`ChainHistoryStore`](chain_history::ChainHistoryStore) implementation
+/// (Wave A Stage 2b — replaces the archival RocksDB sidecar with zero C++ dependencies).
+pub mod pure_rust_history;
 /// Fail-closed read-only backend wrapper for zero-write mounts
 pub mod read_only;
 /// RocksDB backend

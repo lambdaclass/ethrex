@@ -27318,23 +27318,108 @@ impl StoreMetadata {
     }
 }
 
+const MAX_STORE_METADATA_BYTES: u64 = 1024 * 1024;
+
+/// Reads `<datadir>/metadata.json` safely without following symlinks and (on Unix) without
+/// closing any descriptor that aliases an active same-process datadir `LOCK` inode (which would
+/// silently release this process's POSIX `fcntl` lock on that `LOCK` inode).
+fn read_store_metadata_file_safe(metadata_path: &Path) -> Result<Option<String>, StoreError> {
+    use std::io::Read as _;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        let pre_meta = match std::fs::symlink_metadata(metadata_path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err.into()),
+        };
+        if pre_meta.file_type().is_symlink() || !pre_meta.file_type().is_file() {
+            return Err(StoreError::Custom(
+                "store schema path exists but is not a file".to_string(),
+            ));
+        }
+        if is_active_process_lock_inode((pre_meta.dev(), pre_meta.ino())) {
+            return Err(StoreError::LockError);
+        }
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true).custom_flags(
+            (rustix::fs::OFlags::NOFOLLOW
+                | rustix::fs::OFlags::NONBLOCK
+                | rustix::fs::OFlags::CLOEXEC)
+                .bits() as i32,
+        );
+        let file = match opts.open(metadata_path) {
+            Ok(f) => f,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err.into()),
+        };
+        let fmeta = file.metadata()?;
+        let file = park_fd_if_active_process_lock_inode((fmeta.dev(), fmeta.ino()), file)?;
+        if !fmeta.file_type().is_file() {
+            return Err(StoreError::Custom(
+                "store schema path exists but is not a file".to_string(),
+            ));
+        }
+        if fmeta.len() > MAX_STORE_METADATA_BYTES {
+            return Err(StoreError::Custom(
+                "store metadata file exceeds maximum size".to_string(),
+            ));
+        }
+        let mut raw = Vec::new();
+        file.take(MAX_STORE_METADATA_BYTES + 1)
+            .read_to_end(&mut raw)?;
+        if raw.len() as u64 > MAX_STORE_METADATA_BYTES {
+            return Err(StoreError::Custom(
+                "store metadata file grew past maximum size".to_string(),
+            ));
+        }
+        let s = String::from_utf8(raw).map_err(|e| {
+            StoreError::Custom(format!("store metadata file is not valid UTF-8: {e}"))
+        })?;
+        Ok(Some(s))
+    }
+    #[cfg(not(unix))]
+    {
+        let meta = match std::fs::symlink_metadata(metadata_path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err.into()),
+        };
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err(StoreError::Custom(
+                "store schema path exists but is not a file".to_string(),
+            ));
+        }
+        if meta.len() > MAX_STORE_METADATA_BYTES {
+            return Err(StoreError::Custom(
+                "store metadata file exceeds maximum size".to_string(),
+            ));
+        }
+        let file = std::fs::File::open(metadata_path)?;
+        let mut raw = Vec::new();
+        file.take(MAX_STORE_METADATA_BYTES + 1)
+            .read_to_end(&mut raw)?;
+        if raw.len() as u64 > MAX_STORE_METADATA_BYTES {
+            return Err(StoreError::Custom(
+                "store metadata file grew past maximum size".to_string(),
+            ));
+        }
+        let s = String::from_utf8(raw).map_err(|e| {
+            StoreError::Custom(format!("store metadata file is not valid UTF-8: {e}"))
+        })?;
+        Ok(Some(s))
+    }
+}
+
 /// Reads the schema version from the metadata file, if it exists.
 ///
 /// Returns `Some(version)` when metadata.json is present and valid,
 /// or `None` when the file does not exist.
 pub fn read_store_schema_version(path: &Path) -> Result<Option<u64>, StoreError> {
     let metadata_path = path.join(STORE_METADATA_FILENAME);
-    let meta = match std::fs::metadata(&metadata_path) {
-        Ok(meta) => meta,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(err.into()),
+    let Some(file_contents) = read_store_metadata_file_safe(&metadata_path)? else {
+        return Ok(None);
     };
-    if !meta.is_file() {
-        return Err(StoreError::Custom(
-            "store schema path exists but is not a file".to_string(),
-        ));
-    }
-    let file_contents = std::fs::read_to_string(metadata_path)?;
     let metadata: StoreMetadata = serde_json::from_str(&file_contents)?;
     Ok(Some(metadata.schema_version))
 }
@@ -27394,7 +27479,7 @@ pub fn check_ethrexdb_schema_version(
 }
 
 fn init_metadata_file(parent_path: &Path, schema_version: u64) -> Result<(), StoreError> {
-    std::fs::create_dir_all(parent_path)?;
+    create_dir_all_and_fsync_ancestors(parent_path)?;
 
     let metadata_path = parent_path.join(STORE_METADATA_FILENAME);
     if metadata_path.try_exists()? {
@@ -27414,12 +27499,24 @@ fn init_metadata_file(parent_path: &Path, schema_version: u64) -> Result<(), Sto
         "{STORE_METADATA_FILENAME}.tmp.{}.{nanos}",
         std::process::id()
     ));
+    let mut created_tmp = false;
     let write_res: std::io::Result<()> = (|| {
-        let mut new_file = std::fs::File::create_new(&tmp_path)?;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(
+                (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::CLOEXEC).bits() as i32,
+            );
+        }
+        let mut new_file = opts.open(&tmp_path)?;
+        created_tmp = true;
         new_file.write_all(serialized_metadata.as_bytes())?;
         new_file.sync_all()?;
         drop(new_file);
         std::fs::rename(&tmp_path, &metadata_path)?;
+        created_tmp = false;
         #[cfg(unix)]
         {
             std::fs::File::open(parent_path)?.sync_all()?;
@@ -27427,7 +27524,9 @@ fn init_metadata_file(parent_path: &Path, schema_version: u64) -> Result<(), Sto
         Ok(())
     })();
     if let Err(err) = write_res {
-        let _ = std::fs::remove_file(&tmp_path);
+        if created_tmp {
+            let _ = std::fs::remove_file(&tmp_path);
+        }
         return Err(err.into());
     }
     Ok(())
@@ -27477,10 +27576,7 @@ fn dir_contains_legacy_db(path: &Path) -> Result<bool, StoreError> {
 /// state file is present, `STORE_SCHEMA_VERSION` otherwise.
 pub fn has_valid_db(path: &Path) -> bool {
     let metadata_path = path.join(STORE_METADATA_FILENAME);
-    if !metadata_path.is_file() {
-        return false;
-    }
-    let Ok(contents) = std::fs::read_to_string(&metadata_path) else {
+    let Ok(Some(contents)) = read_store_metadata_file_safe(&metadata_path) else {
         return false;
     };
     let Ok(metadata) = serde_json::from_str::<StoreMetadata>(&contents) else {
@@ -27560,42 +27656,2569 @@ pub fn read_chain_id_from_db(path: &Path) -> Option<u64> {
     }
 }
 
-/// Process-wide table of `(dev, ino)` pairs currently held by [`RocksDbNativeLockGuard`] on Unix.
-///
-/// Mirrors RocksDB's own `locked_files` table in `env/fs_posix.cc`:
-/// 1. Prevents same-process double acquisition on every Unix OS (including macOS/BSD where
-///    `fcntl(F_SETLK)` is process-scoped and cannot be paired with `flock(2)` on the same fd).
-/// 2. Avoids opening and closing a duplicate fd to an already-locked `LOCK` inode in the same
-///    process, which under POSIX `fcntl(F_SETLK)` semantics would release the existing guard's
-///    kernel lock.
+/// Normalizes platform-native `rustix::fs::Stat` device/inode fields (`st_dev` is `i32` on macOS
+/// and `u64` on Linux) into the same `(u64, u64)` identity tuple returned by
+/// `std::os::unix::fs::MetadataExt::{dev, ino}`.
 #[cfg(unix)]
-static HELD_NATIVE_ROCKSDB_LOCKS: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashSet<(u64, u64)>>,
+#[allow(clippy::unnecessary_cast)]
+#[inline]
+pub(crate) fn unix_file_id_from_stat(st: &rustix::fs::Stat) -> (u64, u64) {
+    (st.st_dev as u64, st.st_ino as u64)
+}
+
+/// Process-wide table coordinating exclusive writer datadir ownership across both
+/// [`RocksDbNativeLockGuard`] (`EthrexDbChainHistory`, transitions) and `RocksDBBackend` on Unix.
+///
+/// Tracks both canonical datadir `(dev, ino)` pairs (`dirs`) and `<datadir>/LOCK` `(dev, ino)`
+/// pairs (`lock_files`) under a single mutex:
+/// 1. Prevents same-process double acquisition across ANY combination of `RocksDBBackend` and
+///    `EthrexDbChainHistory` (including symlinked datadir aliases on Linux/macOS/BSD).
+/// 2. Avoids opening and closing a duplicate fd to an already-locked `LOCK` inode in the same
+///    process, which under POSIX `fcntl(F_SETLK)` semantics would release the existing holder's
+///    kernel lock for other processes.
+#[cfg(unix)]
+#[derive(Default)]
+struct ProcessInodeLockTables {
+    dirs: std::collections::HashSet<(u64, u64)>,
+    lock_files: std::collections::HashSet<(u64, u64)>,
+    /// Duplicate `LOCK` descriptors or backend handles opened against an inode ALREADY owned by
+    /// another live guard in this process (e.g. via an adversarial concurrent hard-link race).
+    /// Parked here and dropped inside the owning guard's `Drop` BEFORE removing the inode from
+    /// `lock_files` so `close(fd)` NEVER releases either the current owner's OR the next owner's
+    /// process-scoped POSIX `fcntl(F_SETLK)` record lock.
+    parked_collision_resources:
+        std::collections::HashMap<(u64, u64), Vec<Box<dyn std::any::Any + Send>>>,
+}
+
+#[cfg(unix)]
+static HELD_PROCESS_LOCKS: std::sync::LazyLock<std::sync::Mutex<ProcessInodeLockTables>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(ProcessInodeLockTables::default()));
+
+/// Returns `true` if `id` is currently registered as an active same-process datadir `LOCK` inode.
+/// Callers opening arbitrary paths on Unix MUST check this (and call
+/// [`park_fd_if_active_process_lock_inode`] after `openat`) so rejecting a hard-linked `LOCK`
+/// alias never closes the descriptor and silently releases this process's POSIX `fcntl` lock!
+#[cfg(unix)]
+pub(crate) fn is_active_process_lock_inode(id: (u64, u64)) -> bool {
+    match HELD_PROCESS_LOCKS.lock() {
+        Ok(held) => held.lock_files.contains(&id),
+        Err(_) => true, // Fail closed if lock table is poisoned.
+    }
+}
+
+/// Checks whether `id` collides with an active same-process datadir `LOCK` inode; if so, parks
+/// `file` under `HELD_PROCESS_LOCKS.parked_collision_resources` instead of dropping/closing it
+/// (preventing POSIX `close(fd)` from releasing another database's `fcntl` lock!) and returns
+/// `Err(StoreError::LockError)`.
+#[cfg(unix)]
+pub(crate) fn park_fd_if_active_process_lock_inode(
+    id: (u64, u64),
+    file: std::fs::File,
+) -> Result<std::fs::File, StoreError> {
+    let mut held = HELD_PROCESS_LOCKS
+        .lock()
+        .map_err(|_| StoreError::LockError)?;
+    if held.lock_files.contains(&id) {
+        held.parked_collision_resources
+            .entry(id)
+            .or_default()
+            .push(Box::new(file));
+        return Err(StoreError::LockError);
+    }
+    Ok(file)
+}
+
+#[cfg(not(unix))]
+static HELD_PROCESS_LOCKS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashSet<std::path::PathBuf>>,
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
 
+/// In-process RAII guard claiming exclusive writer ownership over a datadir (and its `<datadir>/LOCK`
+/// inode when present) before any backend opens `<datadir>/LOCK`. Shared between `RocksDBBackend`
+/// and [`RocksDbNativeLockGuard`].
+#[derive(Debug)]
+pub(crate) struct ProcessDatadirLockGuard {
+    #[cfg(unix)]
+    dir_key: (u64, u64),
+    #[cfg(unix)]
+    lock_file_key: Option<(u64, u64)>,
+    #[cfg(not(unix))]
+    dir_key: std::path::PathBuf,
+    /// Optional kernel-locked `<datadir>/LOCK` descriptor held across pre-open checks and C++
+    /// `DB::open` (Unix), dropped BEFORE removing `lock_file_key`/`dir_key` from
+    /// `HELD_PROCESS_LOCKS`.
+    native_lock_file: Option<std::fs::File>,
+    /// Kernel-pinned datadir descriptor (`O_RDONLY | O_DIRECTORY | O_CLOEXEC`) captured once at
+    /// lock acquisition and kept alive for the entire guard lifetime so downstream history opens,
+    /// marker checks, and Linux `/proc/self/fd` RocksDB opens never re-resolve a swapped pathname.
+    #[cfg(unix)]
+    pinned_dir_fd: rustix::fd::OwnedFd,
+}
+
+impl ProcessDatadirLockGuard {
+    /// Returns the owned datadir's `(dev, ino)` identity on Unix.
+    #[cfg(all(unix, feature = "rocksdb"))]
+    pub(crate) fn dir_key(&self) -> (u64, u64) {
+        self.dir_key
+    }
+
+    /// Returns the kernel-pinned datadir descriptor captured when this lock guard was acquired.
+    #[cfg(unix)]
+    pub(crate) fn dir_fd(&self) -> &rustix::fd::OwnedFd {
+        &self.pinned_dir_fd
+    }
+
+    /// Opens `<datadir>/LOCK` with `O_NOFOLLOW` relative to `self.pinned_dir_fd` (on Unix),
+    /// validates regular-file `nlink == 1` ownership, registers the opened descriptor's inode via
+    /// `fstat` under `HELD_PROCESS_LOCKS` (parking any colliding duplicate fd instead of closing
+    /// it so active POSIX `fcntl` locks in this process can NEVER be dropped), and acquires the
+    /// cross-process `fcntl(F_SETLK)` (+ Linux `flock`) exclusive lock.
+    pub(crate) fn open_and_lock_native_file(
+        &mut self,
+        datadir: &Path,
+    ) -> Result<std::fs::File, StoreError> {
+        let lock_path = datadir.join("LOCK");
+        #[cfg(unix)]
+        {
+            use rustix::fs::{
+                AtFlags, FileType, FlockOperation, Mode, OFlags, fcntl_lock, fstat, openat, statat,
+            };
+            let datadir_fd = &self.pinned_dir_fd;
+
+            let file = {
+                let mut held = HELD_PROCESS_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+                match statat(datadir_fd, "LOCK", AtFlags::SYMLINK_NOFOLLOW) {
+                    Ok(lst) => {
+                        if FileType::from_raw_mode(lst.st_mode) != FileType::RegularFile {
+                            return Err(StoreError::Custom(format!(
+                                "refusing non-regular or symlinked LOCK file {}",
+                                lock_path.display()
+                            )));
+                        }
+                        let pre_key = unix_file_id_from_stat(&lst);
+                        if self.lock_file_key != Some(pre_key) && held.lock_files.contains(&pre_key)
+                        {
+                            return Err(StoreError::LockError);
+                        }
+                        #[allow(clippy::unnecessary_cast)]
+                        if (lst.st_nlink as u64) != 1 {
+                            return Err(StoreError::Custom(format!(
+                                "refusing hard-linked LOCK file {} (nlink={})",
+                                lock_path.display(),
+                                lst.st_nlink
+                            )));
+                        }
+                    }
+                    Err(rustix::io::Errno::NOENT) => {}
+                    Err(e) => {
+                        return Err(StoreError::Custom(format!(
+                            "failed to statat {}: {e}",
+                            lock_path.display()
+                        )));
+                    }
+                }
+
+                // Open via `openat(datadir_fd, "LOCK", O_CREAT|O_RDWR|O_NOFOLLOW|O_CLOEXEC)` while
+                // holding `HELD_PROCESS_LOCKS` so same-process opens serialize completely and any
+                // external hard-link collision is detected and parked before the fd can be closed.
+                let fd = openat(
+                    datadir_fd,
+                    "LOCK",
+                    OFlags::CREATE | OFlags::RDWR | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::RUSR | Mode::WUSR | Mode::RGRP | Mode::ROTH,
+                )
+                .map_err(|e| {
+                    StoreError::Custom(format!(
+                        "failed to open native RocksDB lock {} (O_NOFOLLOW): {e}",
+                        lock_path.display()
+                    ))
+                })?;
+                let st = fstat(&fd).map_err(|e| {
+                    StoreError::Custom(format!("failed to fstat opened LOCK file: {e}"))
+                })?;
+                if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
+                    return Err(StoreError::Custom(
+                        "refusing non-regular opened LOCK descriptor".to_string(),
+                    ));
+                }
+                let file: std::fs::File = fd.into();
+                let key = unix_file_id_from_stat(&st);
+                #[allow(clippy::unnecessary_cast)]
+                let nlink = st.st_nlink as u64;
+                if self.lock_file_key != Some(key) {
+                    if held.lock_files.contains(&key) {
+                        // Another guard in THIS process already owns `key`. Park `file` instead of
+                        // dropping it so `close(fd)` does NOT release that guard's POSIX `fcntl`
+                        // lock; the owning guard will close parked descriptors on its own Drop
+                        // BEFORE removing `key` from `held.lock_files`.
+                        held.parked_collision_resources
+                            .entry(key)
+                            .or_default()
+                            .push(Box::new(file));
+                        return Err(StoreError::LockError);
+                    }
+                    if nlink != 1 {
+                        return Err(StoreError::Custom(format!(
+                            "refusing hard-linked LOCK file {} (nlink={nlink})",
+                            lock_path.display(),
+                        )));
+                    }
+                    held.lock_files.insert(key);
+                    if let Some(prev) = self.lock_file_key.replace(key) {
+                        if let Some(parked) = held.parked_collision_resources.remove(&prev) {
+                            drop(parked);
+                        }
+                        held.lock_files.remove(&prev);
+                    }
+                } else if nlink != 1 {
+                    return Err(StoreError::Custom(format!(
+                        "refusing hard-linked LOCK file {} (nlink={nlink})",
+                        lock_path.display(),
+                    )));
+                }
+                file
+            };
+
+            if let Err(err) = fcntl_lock(&file, FlockOperation::NonBlockingLockExclusive) {
+                if err == rustix::io::Errno::AGAIN
+                    || err == rustix::io::Errno::ACCESS
+                    || err == rustix::io::Errno::WOULDBLOCK
+                {
+                    return Err(StoreError::LockError);
+                }
+                return Err(StoreError::Custom(format!(
+                    "failed to acquire POSIX fcntl lock on {}: {err}",
+                    lock_path.display()
+                )));
+            }
+            // On Linux, `fcntl(F_SETLK)` and `flock(2)` maintain separate lock tables, so acquiring
+            // `flock` in addition to `fcntl` also excludes non-RocksDB `flock` holders without
+            // self-conflicting. On macOS/BSD (XNU `lf_advlock`), `fcntl` and `flock` share the same
+            // vnode lock list with incompatible owner types (`F_POSIX` vs `F_FLOCK`): calling `flock`
+            // after `fcntl` on the same fd ALWAYS fails with `EAGAIN`/`EWOULDBLOCK`, and holding
+            // `fcntl(F_SETLK)` already excludes both `fcntl` and `flock` from other processes.
+            #[cfg(target_os = "linux")]
+            if let Err(err) = rustix::fs::flock(&file, FlockOperation::NonBlockingLockExclusive) {
+                if err == rustix::io::Errno::WOULDBLOCK || err == rustix::io::Errno::AGAIN {
+                    return Err(StoreError::LockError);
+                }
+                return Err(StoreError::Custom(format!(
+                    "failed to acquire flock on {}: {err}",
+                    lock_path.display()
+                )));
+            }
+            // Verify `LOCK` is still attached under `datadir_fd` with the exact locked inode and
+            // `nlink == 1` immediately after acquiring the kernel locks!
+            let post_st = statat(datadir_fd, "LOCK", AtFlags::SYMLINK_NOFOLLOW).map_err(|e| {
+                StoreError::Custom(format!(
+                    "failed verifying LOCK attachment {} after acquiring kernel lock: {e}",
+                    lock_path.display()
+                ))
+            })?;
+            #[allow(clippy::unnecessary_cast)]
+            let post_nlink = post_st.st_nlink as u64;
+            if FileType::from_raw_mode(post_st.st_mode) != FileType::RegularFile
+                || unix_file_id_from_stat(&post_st) != self.lock_file_key.unwrap_or((0, 0))
+                || post_nlink != 1
+            {
+                return Err(StoreError::Custom(format!(
+                    "LOCK file {} was detached, replaced, or hard-linked during lock acquisition",
+                    lock_path.display()
+                )));
+            }
+            Ok(file)
+        }
+        #[cfg(not(unix))]
+        {
+            let file = std::fs::OpenOptions::new()
+                .create(true)
+                .read(true)
+                .write(true)
+                .truncate(false)
+                .open(&lock_path)
+                .map_err(|e| {
+                    StoreError::Custom(format!(
+                        "failed to open native RocksDB lock {}: {e}",
+                        lock_path.display()
+                    ))
+                })?;
+            if let Err(err) = file.try_lock() {
+                return match err {
+                    std::fs::TryLockError::WouldBlock => Err(StoreError::LockError),
+                    std::fs::TryLockError::Error(e) => Err(StoreError::Custom(format!(
+                        "failed to acquire lock on {}: {e}",
+                        lock_path.display()
+                    ))),
+                };
+            }
+            Ok(file)
+        }
+    }
+
+    /// Verifies that `<datadir>/LOCK` is still attached under `self.pinned_dir_fd` with the exact
+    /// inode identity locked by this guard and `nlink == 1` (defeating unlinked/replaced `LOCK`
+    /// files at durability boundaries).
+    pub(crate) fn verify_lock_attached(&self) -> Result<(), StoreError> {
+        #[cfg(unix)]
+        {
+            use rustix::fs::{AtFlags, FileType, statat};
+            let Some(expected_key) = self.lock_file_key else {
+                return Err(StoreError::Custom(
+                    "datadir lock guard has no recorded LOCK inode identity".to_string(),
+                ));
+            };
+            let st =
+                statat(&self.pinned_dir_fd, "LOCK", AtFlags::SYMLINK_NOFOLLOW).map_err(|e| {
+                    StoreError::Custom(format!(
+                        "LOCK file missing or inaccessible in pinned datadir: {e}"
+                    ))
+                })?;
+            #[allow(clippy::unnecessary_cast)]
+            let nlink = st.st_nlink as u64;
+            if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile
+                || unix_file_id_from_stat(&st) != expected_key
+                || nlink != 1
+            {
+                return Err(StoreError::Custom(
+                    "LOCK file in pinned datadir was detached, replaced, or hard-linked"
+                        .to_string(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Acquires and retains the cross-process POSIX `fcntl(F_SETLK)` (+ Linux `flock`) lock on
+    /// `<datadir>/LOCK` via `self.pinned_dir_fd` BEFORE checking format markers or invoking C++
+    /// `DB::open`. Under POSIX semantics, same-process `DB::open` re-locking the same inode with
+    /// `fcntl(F_SETLK)` succeeds while cross-process `EthrexDbChainHistory` and `RocksDBBackend`
+    /// writers are completely excluded across the entire pre-open check and `DB::open` window.
+    #[cfg(all(unix, feature = "rocksdb"))]
+    pub(crate) fn acquire_native_lock(&mut self, datadir: &Path) -> Result<(), StoreError> {
+        let file = self.open_and_lock_native_file(datadir)?;
+        self.native_lock_file = Some(file);
+        Ok(())
+    }
+
+    /// Records the `<datadir>/LOCK` inode via `statat(&self.pinned_dir_fd, "LOCK", SYMLINK_NOFOLLOW)`
+    /// after C++ `RocksDB::open` succeeds. If an adversarial concurrent hard-link race caused C++
+    /// RocksDB to open a `LOCK` inode ALREADY owned by another live guard in THIS process,
+    /// `on_collision` prepares `handle` (e.g., cancels background work) and parks `handle` inside
+    /// `HELD_PROCESS_LOCKS` until that owner drops its guard — preventing `DB::~DB()` from closing
+    /// the colliding fd and dropping the real owner's POSIX `fcntl(F_SETLK)` lock!
+    #[cfg(feature = "rocksdb")]
+    pub(crate) fn register_lock_file_or_park<T: std::any::Any + Send>(
+        &mut self,
+        datadir: &Path,
+        handle: T,
+        on_collision: impl FnOnce(&T),
+    ) -> Result<T, StoreError> {
+        #[cfg(unix)]
+        {
+            use rustix::fs::{AtFlags, FileType, statat};
+            use std::os::unix::fs::MetadataExt;
+            let datadir_fd = &self.pinned_dir_fd;
+            let lock_path = datadir.join("LOCK");
+            let mut held = HELD_PROCESS_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+            // Check BOTH the pinned `datadir_fd/LOCK` AND (if `datadir` pathname was swapped while
+            // C++ `DB::open` resolved it) `datadir/LOCK` so any collision with another live owner
+            // in this process parks `handle` instead of closing its POSIX `fcntl` descriptor.
+            if let Ok(path_meta) = std::fs::symlink_metadata(&lock_path)
+                && path_meta.file_type().is_file()
+            {
+                let path_key = (path_meta.dev(), path_meta.ino());
+                if self.lock_file_key != Some(path_key) && held.lock_files.contains(&path_key) {
+                    on_collision(&handle);
+                    held.parked_collision_resources
+                        .entry(path_key)
+                        .or_default()
+                        .push(Box::new(handle));
+                    return Err(StoreError::LockError);
+                }
+            }
+            let st = statat(datadir_fd, "LOCK", AtFlags::SYMLINK_NOFOLLOW).map_err(|e| {
+                StoreError::Custom(format!(
+                    "failed to statat {} after opening backend: {e}",
+                    lock_path.display()
+                ))
+            })?;
+            if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
+                return Err(StoreError::Custom(format!(
+                    "refusing non-regular or symlinked LOCK file {}",
+                    lock_path.display()
+                )));
+            }
+            let key = unix_file_id_from_stat(&st);
+            #[allow(clippy::unnecessary_cast)]
+            let nlink = st.st_nlink as u64;
+            if self.lock_file_key != Some(key) {
+                if held.lock_files.contains(&key) {
+                    on_collision(&handle);
+                    held.parked_collision_resources
+                        .entry(key)
+                        .or_default()
+                        .push(Box::new(handle));
+                    return Err(StoreError::LockError);
+                }
+                if self.lock_file_key.is_some() {
+                    // Reject unexpected LOCK inode replacement after pre-open lock acquisition so
+                    // an unverified/unlocked inode can never replace the locked inode in the registry.
+                    on_collision(&handle);
+                    drop(handle);
+                    return Err(StoreError::Custom(format!(
+                        "LOCK file {} changed inode during backend open; refusing unverified lock",
+                        lock_path.display()
+                    )));
+                }
+                if nlink != 1 {
+                    return Err(StoreError::Custom(format!(
+                        "refusing hard-linked LOCK file {} (nlink={nlink})",
+                        lock_path.display()
+                    )));
+                }
+                held.lock_files.insert(key);
+                self.lock_file_key = Some(key);
+            } else if nlink != 1 {
+                return Err(StoreError::Custom(format!(
+                    "refusing hard-linked LOCK file {} (nlink={nlink})",
+                    lock_path.display()
+                )));
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (datadir, on_collision);
+        }
+        Ok(handle)
+    }
+}
+
+impl Drop for ProcessDatadirLockGuard {
+    fn drop(&mut self) {
+        // Explicitly unlock kernel `flock(2)` locks on the open file descriptions BEFORE closing
+        // descriptors or clearing `HELD_PROCESS_LOCKS`: on Unix, `flock` is attached to the shared
+        // open file description, so an explicit `LOCK_UN` releases it immediately even if another
+        // thread concurrently `fork()`ed a child that has not finished `execve()` yet (closing
+        // `O_CLOEXEC` descriptors).
+        #[cfg(target_os = "linux")]
+        if let Some(ref f) = self.native_lock_file {
+            let _ = rustix::fs::flock(f, rustix::fs::FlockOperation::Unlock);
+        }
+        let _ = self.native_lock_file.take();
+        #[cfg(unix)]
+        {
+            let _ = rustix::fs::flock(&self.pinned_dir_fd, rustix::fs::FlockOperation::Unlock);
+            let mut held = HELD_PROCESS_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(lock_key) = self.lock_file_key.take() {
+                // Drop any parked colliding descriptors/handles WHILE `lock_key` is STILL
+                // reserved in `held.lock_files` (under `HELD_PROCESS_LOCKS`) so no subsequent
+                // same-process writer can acquire `lock_key` and establish a new POSIX `fcntl`
+                // lock before every old duplicate descriptor has been closed.
+                if let Some(parked) = held.parked_collision_resources.remove(&lock_key) {
+                    drop(parked);
+                }
+                held.lock_files.remove(&lock_key);
+            }
+            held.dirs.remove(&self.dir_key);
+        }
+        #[cfg(not(unix))]
+        {
+            let mut held = HELD_PROCESS_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+            held.remove(&self.dir_key);
+        }
+    }
+}
+
+/// Private (`0o700` on Unix) staging directory created strictly inside a pinned parent directory
+/// descriptor (`mkdirat` + `openat(O_NOFOLLOW|O_DIRECTORY)` + empty check). Tracks every owned
+/// subdirectory `(dev, ino)` created by this staging session; cleanup operates exclusively through
+/// kernel-pinned directory descriptors and REFUSES to descend into any unrecognized/substituted
+/// subdirectory, while retaining open descriptors through `unlinkat(REMOVEDIR)`.
+pub(crate) struct PrivateStagingDir {
+    path: std::path::PathBuf,
+    #[cfg(unix)]
+    parent_fd: Option<rustix::fd::OwnedFd>,
+    #[cfg(unix)]
+    dir_fd: Option<rustix::fd::OwnedFd>,
+    #[cfg(unix)]
+    name: std::ffi::CString,
+    #[cfg(unix)]
+    expected_id: (u64, u64),
+    #[cfg(unix)]
+    owned_subdirs: std::collections::HashSet<(u64, u64)>,
+    #[cfg(unix)]
+    owned_files: std::collections::HashSet<(u64, u64)>,
+    armed: bool,
+}
+
+#[cfg(unix)]
+fn verify_dir_fd_is_empty(dir_fd: &rustix::fd::OwnedFd, label: &Path) -> Result<(), StoreError> {
+    use rustix::fs::{Dir, Mode, OFlags, openat};
+    let scan_fd = openat(
+        dir_fd,
+        ".",
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| {
+        StoreError::Custom(format!(
+            "openat {} empty-check failed: {e}",
+            label.display()
+        ))
+    })?;
+    let mut dir_iter = Dir::read_from(&scan_fd)
+        .map_err(|e| StoreError::Custom(format!("read_from {} failed: {e}", label.display())))?;
+    while let Some(entry_res) = dir_iter.read() {
+        let entry = entry_res.map_err(|e| {
+            StoreError::Custom(format!("entry read failed in {}: {e}", label.display()))
+        })?;
+        let b = entry.file_name().to_bytes();
+        if b != b"." && b != b".." {
+            return Err(StoreError::Custom(format!(
+                "newly created staging dir {} is unexpectedly non-empty",
+                label.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Opens a canonicalized absolute directory path component-by-component from `/` using
+/// `O_NOFOLLOW | O_DIRECTORY` on every component (zero symlink traversal!) and verifies the final
+/// descriptor's `(dev, ino)` matches `expected_id`.
+#[cfg(unix)]
+fn open_canonical_dir_nofollow(
+    canonical_dir: &Path,
+    expected_id: (u64, u64),
+    forbidden_dir_ids: &[(u64, u64)],
+) -> Result<rustix::fd::OwnedFd, StoreError> {
+    use rustix::fs::{Mode, OFlags, fstat, openat};
+    use std::os::unix::ffi::OsStrExt;
+    let check_not_forbidden = |fd: &rustix::fd::OwnedFd| -> Result<(u64, u64), StoreError> {
+        let st = fstat(fd).map_err(|e| {
+            StoreError::Custom(format!(
+                "fstat canonical ancestor {}: {e}",
+                canonical_dir.display()
+            ))
+        })?;
+        let id = unix_file_id_from_stat(&st);
+        if forbidden_dir_ids.contains(&id) {
+            return Err(StoreError::Custom(format!(
+                "refusing to checkpoint into or inside live database directory inode along {}",
+                canonical_dir.display()
+            )));
+        }
+        Ok(id)
+    };
+    let mut cur = openat(
+        rustix::fs::CWD,
+        "/",
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| StoreError::Custom(format!("openat('/') failed: {e}")))?;
+    let mut cur_id = check_not_forbidden(&cur)?;
+    for comp in canonical_dir.components() {
+        match comp {
+            std::path::Component::RootDir => {}
+            std::path::Component::Normal(seg) => {
+                let cseg = std::ffi::CString::new(seg.as_bytes()).map_err(|e| {
+                    StoreError::Custom(format!(
+                        "invalid path component in {}: {e}",
+                        canonical_dir.display()
+                    ))
+                })?;
+                cur = openat(
+                    &cur,
+                    &cseg,
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )
+                .map_err(|e| {
+                    StoreError::Custom(format!(
+                        "failed no-follow open of canonical ancestor {}: {e}",
+                        canonical_dir.display()
+                    ))
+                })?;
+                cur_id = check_not_forbidden(&cur)?;
+            }
+            other => {
+                return Err(StoreError::Custom(format!(
+                    "unexpected non-canonical component {other:?} in {}",
+                    canonical_dir.display()
+                )));
+            }
+        }
+    }
+    if cur_id != expected_id {
+        return Err(StoreError::Custom(format!(
+            "canonical ancestor {} changed identity during no-follow pin",
+            canonical_dir.display()
+        )));
+    }
+    Ok(cur)
+}
+
+#[cfg(unix)]
+fn empty_dir_via_pinned_fd(
+    dir_fd: &rustix::fd::OwnedFd,
+    owned_subdirs: &std::collections::HashSet<(u64, u64)>,
+    owned_files: &std::collections::HashSet<(u64, u64)>,
+) -> Result<(), StoreError> {
+    use rustix::fs::{AtFlags, Dir, Mode, OFlags, fstat, openat, statat, unlinkat};
+    // Duplicate `dir_fd` via `openat(dir_fd, ".", ...)` so `Dir::read_from` owns its own fd
+    // without consuming `dir_fd`.
+    let scan_fd = openat(
+        dir_fd,
+        ".",
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| StoreError::Custom(format!("openat staging dir scan failed: {e}")))?;
+    let mut dir_iter = Dir::read_from(&scan_fd)
+        .map_err(|e| StoreError::Custom(format!("read_from staging dir failed: {e}")))?;
+    let mut entries = Vec::new();
+    while let Some(entry_res) = dir_iter.read() {
+        let entry = entry_res
+            .map_err(|e| StoreError::Custom(format!("staging dir entry read failed: {e}")))?;
+        let name = entry.file_name().to_bytes();
+        if name == b"." || name == b".." {
+            continue;
+        }
+        entries.push(entry.file_name().to_owned());
+    }
+    drop(dir_iter);
+    drop(scan_fd);
+
+    for cname in entries {
+        let stat_res = statat(dir_fd, &cname, AtFlags::SYMLINK_NOFOLLOW);
+        match stat_res {
+            Ok(st) => {
+                let is_dir = rustix::fs::FileType::from_raw_mode(st.st_mode)
+                    == rustix::fs::FileType::Directory;
+                if is_dir {
+                    let expected_child_id = unix_file_id_from_stat(&st);
+                    // ONLY descend into subdirectories explicitly created & registered by THIS
+                    // staging session! Refuse to recursively empty any unrecognized/substituted
+                    // subdirectory.
+                    if !owned_subdirs.contains(&expected_child_id) {
+                        return Err(StoreError::Custom(
+                            "refusing to recursively clean unrecognized/substituted staging child directory"
+                                .to_string(),
+                        ));
+                    }
+                    let child_fd = openat(
+                        dir_fd,
+                        &cname,
+                        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                        Mode::empty(),
+                    )
+                    .map_err(|e| {
+                        StoreError::Custom(format!("openat staging subdir failed: {e}"))
+                    })?;
+                    let child_st = fstat(&child_fd).map_err(|e| {
+                        StoreError::Custom(format!("fstat staging subdir failed: {e}"))
+                    })?;
+                    if rustix::fs::FileType::from_raw_mode(child_st.st_mode)
+                        != rustix::fs::FileType::Directory
+                        || unix_file_id_from_stat(&child_st) != expected_child_id
+                    {
+                        return Err(StoreError::Custom(
+                            "staging child directory was substituted during cleanup".to_string(),
+                        ));
+                    }
+                    empty_dir_via_pinned_fd(&child_fd, owned_subdirs, owned_files)?;
+                    // Re-verify child identity while STILL holding `child_fd` (preventing inode
+                    // reuse) before unlinking the empty directory entry!
+                    let recheck_st =
+                        statat(dir_fd, &cname, AtFlags::SYMLINK_NOFOLLOW).map_err(|e| {
+                            StoreError::Custom(format!("re-statat staging subdir failed: {e}"))
+                        })?;
+                    if rustix::fs::FileType::from_raw_mode(recheck_st.st_mode)
+                        != rustix::fs::FileType::Directory
+                        || unix_file_id_from_stat(&recheck_st) != expected_child_id
+                    {
+                        return Err(StoreError::Custom(
+                            "refusing to unlink substituted staging child directory".to_string(),
+                        ));
+                    }
+                    unlinkat(dir_fd, &cname, AtFlags::REMOVEDIR).map_err(|e| {
+                        StoreError::Custom(format!("unlinkat staging subdir failed: {e}"))
+                    })?;
+                    drop(child_fd);
+                } else {
+                    let entry_id = unix_file_id_from_stat(&st);
+                    // ONLY unlink regular files explicitly created/linked & registered by THIS
+                    // staging session! Open with `O_NOFOLLOW | O_NONBLOCK`, protect same-process
+                    // POSIX `LOCK` inodes, verify `RegularFile` + `owned_files`, and hold an
+                    // exclusive `flock` across `statat` + `unlinkat`.
+                    if rustix::fs::FileType::from_raw_mode(st.st_mode)
+                        != rustix::fs::FileType::RegularFile
+                        || !owned_files.contains(&entry_id)
+                        || is_active_process_lock_inode(entry_id)
+                    {
+                        return Err(StoreError::Custom(
+                            "refusing to unlink unrecognized/substituted staging file".to_string(),
+                        ));
+                    }
+                    let target_fd = openat(
+                        dir_fd,
+                        &cname,
+                        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                        Mode::empty(),
+                    )
+                    .map_err(|e| {
+                        StoreError::Custom(format!(
+                            "openat staging entry before unlink failed: {e}"
+                        ))
+                    })?;
+                    let target_st = fstat(&target_fd).map_err(|e| {
+                        StoreError::Custom(format!("fstat staging entry before unlink failed: {e}"))
+                    })?;
+                    let opened_id = unix_file_id_from_stat(&target_st);
+                    let target_file =
+                        park_fd_if_active_process_lock_inode(opened_id, target_fd.into())?;
+                    if rustix::fs::FileType::from_raw_mode(target_st.st_mode)
+                        != rustix::fs::FileType::RegularFile
+                        || opened_id != entry_id
+                        || !owned_files.contains(&opened_id)
+                    {
+                        return Err(StoreError::Custom(
+                            "refusing to unlink substituted staging file".to_string(),
+                        ));
+                    }
+                    rustix::fs::flock(
+                        &target_file,
+                        rustix::fs::FlockOperation::NonBlockingLockExclusive,
+                    )
+                    .map_err(|e| {
+                        StoreError::Custom(format!(
+                            "refusing to unlink externally locked staging file: {e}"
+                        ))
+                    })?;
+                    let recheck_st =
+                        statat(dir_fd, &cname, AtFlags::SYMLINK_NOFOLLOW).map_err(|e| {
+                            StoreError::Custom(format!("re-statat staging file failed: {e}"))
+                        })?;
+                    if rustix::fs::FileType::from_raw_mode(recheck_st.st_mode)
+                        != rustix::fs::FileType::RegularFile
+                        || unix_file_id_from_stat(&recheck_st) != entry_id
+                    {
+                        return Err(StoreError::Custom(
+                            "refusing to unlink substituted staging file after flock".to_string(),
+                        ));
+                    }
+                    unlinkat(dir_fd, &cname, AtFlags::empty()).map_err(|e| {
+                        StoreError::Custom(format!("unlinkat staging entry failed: {e}"))
+                    })?;
+                    drop(target_file);
+                }
+            }
+            Err(rustix::io::Errno::NOENT) => continue,
+            Err(e) => {
+                return Err(StoreError::Custom(format!(
+                    "statat staging entry failed: {e}"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+impl PrivateStagingDir {
+    #[cfg(unix)]
+    fn create_in_parent_fd(
+        parent_fd: &rustix::fd::OwnedFd,
+        parent_path: &Path,
+        name: &str,
+    ) -> Result<Self, StoreError> {
+        use rustix::fs::{AtFlags, Mode, OFlags, fstat, mkdirat, openat, statat};
+
+        let cname = std::ffi::CString::new(name)
+            .map_err(|e| StoreError::Custom(format!("invalid staging dir name '{name}': {e}")))?;
+        let path = parent_path.join(name);
+        let pinned_parent = openat(
+            parent_fd,
+            ".",
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|e| {
+            StoreError::Custom(format!(
+                "failed duplicating parent dirfd for {}: {e}",
+                path.display()
+            ))
+        })?;
+        mkdirat(&pinned_parent, &cname, Mode::RUSR | Mode::WUSR | Mode::XUSR).map_err(|e| {
+            StoreError::Custom(format!(
+                "failed mkdirat private staging dir {}: {e}",
+                path.display()
+            ))
+        })?;
+        // Clean up the newly created empty directory immediately if any post-mkdirat
+        // verification step fails before `PrivateStagingDir` is constructed.
+        let init_res: Result<(rustix::fd::OwnedFd, (u64, u64)), StoreError> = (|| {
+            let dir_fd = openat(
+                &pinned_parent,
+                &cname,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(|e| {
+                StoreError::Custom(format!(
+                    "failed pinning private staging dir {} (O_NOFOLLOW|O_DIRECTORY): {e}",
+                    path.display()
+                ))
+            })?;
+            let st = fstat(&dir_fd).map_err(|e| {
+                StoreError::Custom(format!("failed fstat staging dir {}: {e}", path.display()))
+            })?;
+            let expected_id = unix_file_id_from_stat(&st);
+            if (st.st_mode & 0o777) != 0o700 {
+                return Err(StoreError::Custom(format!(
+                    "private staging dir {} has non-0700 mode {:o}",
+                    path.display(),
+                    st.st_mode & 0o777
+                )));
+            }
+            verify_dir_fd_is_empty(&dir_fd, &path)?;
+            let check_st =
+                statat(&pinned_parent, &cname, AtFlags::SYMLINK_NOFOLLOW).map_err(|e| {
+                    StoreError::Custom(format!("failed statat staging dir {}: {e}", path.display()))
+                })?;
+            if rustix::fs::FileType::from_raw_mode(check_st.st_mode)
+                != rustix::fs::FileType::Directory
+                || unix_file_id_from_stat(&check_st) != expected_id
+            {
+                return Err(StoreError::Custom(format!(
+                    "private staging dir {} changed identity immediately after creation",
+                    path.display()
+                )));
+            }
+            Ok((dir_fd, expected_id))
+        })();
+        let (dir_fd, expected_id) = match init_res {
+            Ok(v) => v,
+            Err(err) => {
+                let _ = rustix::fs::unlinkat(&pinned_parent, &cname, AtFlags::REMOVEDIR);
+                return Err(err);
+            }
+        };
+        Ok(Self {
+            path,
+            parent_fd: Some(pinned_parent),
+            dir_fd: Some(dir_fd),
+            name: cname,
+            expected_id,
+            owned_subdirs: std::collections::HashSet::new(),
+            owned_files: std::collections::HashSet::new(),
+            armed: true,
+        })
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn create_in_parent_fd_pub(
+        parent_fd: &rustix::fd::OwnedFd,
+        parent_path: &Path,
+        name: &str,
+    ) -> Result<Self, StoreError> {
+        Self::create_in_parent_fd(parent_fd, parent_path, name)
+    }
+
+    #[cfg(not(unix))]
+    pub(crate) fn create(parent: &Path, name: &str) -> Result<Self, StoreError> {
+        let path = parent.join(name);
+        std::fs::create_dir(&path).map_err(|e| {
+            StoreError::Custom(format!(
+                "failed to create staging dir {}: {e}",
+                path.display()
+            ))
+        })?;
+        Ok(Self { path, armed: true })
+    }
+
+    /// Creates an owned subdirectory `name` strictly inside this staging directory's pinned
+    /// `dir_fd`, verifies it is empty, registers its `(dev, ino)` in `owned_subdirs` (authorizing
+    /// rollback cleanup to descend ONLY into registered subdirs), and returns its pinned `OwnedFd`
+    /// on Unix.
+    #[cfg(unix)]
+    pub(crate) fn create_owned_subdir(
+        &mut self,
+        name: &str,
+    ) -> Result<rustix::fd::OwnedFd, StoreError> {
+        let Some(ref root_fd) = self.dir_fd else {
+            return Err(StoreError::Custom(
+                "staging dir descriptor missing".to_string(),
+            ));
+        };
+        let parent_dup = rustix::fs::openat(
+            root_fd,
+            ".",
+            rustix::fs::OFlags::RDONLY
+                | rustix::fs::OFlags::DIRECTORY
+                | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        )
+        .map_err(|e| StoreError::Custom(format!("dup staging dirfd failed: {e}")))?;
+        self.create_owned_subdir_in(&parent_dup, &self.path.join(name), name)
+    }
+
+    /// Creates an owned subdirectory `name` strictly inside an existing owned subdir `parent_fd`,
+    /// verifies it is empty and still attached with matching `(dev, ino)`, registers its
+    /// `(dev, ino)` in `owned_subdirs`, and returns its pinned `OwnedFd`. Immediately removes the
+    /// newly created empty directory if any post-`mkdirat` verification fails before registration.
+    #[cfg(unix)]
+    pub(crate) fn create_owned_subdir_in(
+        &mut self,
+        parent_fd: &rustix::fd::OwnedFd,
+        display_path: &Path,
+        name: &str,
+    ) -> Result<rustix::fd::OwnedFd, StoreError> {
+        use rustix::fs::{
+            AtFlags, FileType, Mode, OFlags, fstat, mkdirat, openat, statat, unlinkat,
+        };
+        let dir_mode = Mode::RUSR
+            | Mode::WUSR
+            | Mode::XUSR
+            | Mode::RGRP
+            | Mode::XGRP
+            | Mode::ROTH
+            | Mode::XOTH;
+        mkdirat(parent_fd, name, dir_mode).map_err(|e| {
+            StoreError::Custom(format!(
+                "failed mkdirat staging subdir {}: {e}",
+                display_path.display()
+            ))
+        })?;
+        let init_res: Result<(rustix::fd::OwnedFd, (u64, u64)), StoreError> = (|| {
+            let child_fd = openat(
+                parent_fd,
+                name,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(|e| {
+                StoreError::Custom(format!(
+                    "failed pinning staging subdir {} (O_NOFOLLOW|O_DIRECTORY): {e}",
+                    display_path.display()
+                ))
+            })?;
+            let st = fstat(&child_fd).map_err(|e| {
+                StoreError::Custom(format!(
+                    "failed fstat staging subdir {}: {e}",
+                    display_path.display()
+                ))
+            })?;
+            let child_id = unix_file_id_from_stat(&st);
+            verify_dir_fd_is_empty(&child_fd, display_path)?;
+            let check_st = statat(parent_fd, name, AtFlags::SYMLINK_NOFOLLOW).map_err(|e| {
+                StoreError::Custom(format!(
+                    "failed statat staging subdir {}: {e}",
+                    display_path.display()
+                ))
+            })?;
+            if FileType::from_raw_mode(check_st.st_mode) != FileType::Directory
+                || unix_file_id_from_stat(&check_st) != child_id
+            {
+                return Err(StoreError::Custom(format!(
+                    "staging subdir {} changed identity immediately after creation",
+                    display_path.display()
+                )));
+            }
+            Ok((child_fd, child_id))
+        })();
+        match init_res {
+            Ok((child_fd, child_id)) => {
+                self.owned_subdirs.insert(child_id);
+                Ok(child_fd)
+            }
+            Err(err) => {
+                let _ = unlinkat(parent_fd, name, AtFlags::REMOVEDIR);
+                Err(err)
+            }
+        }
+    }
+
+    /// Registers an already-created subdirectory `(dev, ino)` (e.g. created by a child
+    /// `ChainHistoryStore::create_checkpoint` call inside this staging root) as owned by this
+    /// staging session for safe rollback cleanup.
+    #[cfg(unix)]
+    pub(crate) fn register_owned_subdir_fd(
+        &mut self,
+        fd: &rustix::fd::OwnedFd,
+    ) -> Result<(), StoreError> {
+        let st = rustix::fs::fstat(fd)
+            .map_err(|e| StoreError::Custom(format!("failed fstat owned staging subdir: {e}")))?;
+        self.owned_subdirs.insert(unix_file_id_from_stat(&st));
+        Ok(())
+    }
+
+    /// Registers a regular file `(dev, ino)` created or hard-linked by this staging session so
+    /// rollback cleanup unlinks ONLY owned files and preserves any unexpected/substituted files.
+    #[cfg(unix)]
+    pub(crate) fn register_owned_file_id(&mut self, id: (u64, u64)) {
+        self.owned_files.insert(id);
+    }
+
+    /// Registers all regular files currently inside an already-owned staged directory descriptor
+    /// (used for sidecar implementations such as RocksDB whose checkpoint API creates files
+    /// directly inside the staged directory).
+    #[cfg(unix)]
+    pub(crate) fn register_owned_files_in_dir_fd(
+        &mut self,
+        dir_fd: &rustix::fd::OwnedFd,
+    ) -> Result<(), StoreError> {
+        use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, openat, statat};
+        let scan_fd = openat(
+            dir_fd,
+            ".",
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|e| StoreError::Custom(format!("openat owned staging dir scan failed: {e}")))?;
+        let mut dir_iter = Dir::read_from(&scan_fd)
+            .map_err(|e| StoreError::Custom(format!("read_from owned staging dir failed: {e}")))?;
+        while let Some(entry_res) = dir_iter.read() {
+            let entry = entry_res.map_err(|e| {
+                StoreError::Custom(format!("owned staging dir entry read failed: {e}"))
+            })?;
+            let bytes = entry.file_name().to_bytes();
+            if bytes == b"." || bytes == b".." {
+                continue;
+            }
+            let st = statat(dir_fd, entry.file_name(), AtFlags::SYMLINK_NOFOLLOW).map_err(|e| {
+                StoreError::Custom(format!("statat owned staging entry failed: {e}"))
+            })?;
+            if FileType::from_raw_mode(st.st_mode) == FileType::RegularFile {
+                let id = unix_file_id_from_stat(&st);
+                if is_active_process_lock_inode(id) {
+                    return Err(StoreError::LockError);
+                }
+                self.owned_files.insert(id);
+            } else {
+                return Err(StoreError::Custom(
+                    "refusing to register non-regular staging entry".to_string(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns the pinned staging root descriptor on Unix.
+    #[cfg(unix)]
+    pub(crate) fn dir_fd(&self) -> Result<&rustix::fd::OwnedFd, StoreError> {
+        self.dir_fd
+            .as_ref()
+            .ok_or_else(|| StoreError::Custom("staging dir descriptor missing".to_string()))
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Atomically renames `inner_name` inside this staging directory onto `dst_name` inside this
+    /// staging directory's pinned parent directory (`renameat` on Unix), verifying BOTH pre-rename
+    /// source identity and post-rename destination identity against `expected_inner_id` while
+    /// `inner_fd` remains open, then removes the empty outer staging directory and fsyncs parent.
+    pub(crate) fn publish_inner_to_parent_leaf(
+        mut self,
+        inner_name: &str,
+        dst_path: &Path,
+        #[cfg(unix)] expected_inner_id: (u64, u64),
+        #[cfg(unix)] expected_nested_subdir: Option<(&str, (u64, u64))>,
+    ) -> Result<(), StoreError> {
+        #[cfg(unix)]
+        {
+            use rustix::fs::{
+                AtFlags, FileType, Mode, OFlags, fstat, fsync, openat, renameat, statat, unlinkat,
+            };
+            let Some(ref dir_fd) = self.dir_fd else {
+                return Err(StoreError::Custom(
+                    "staging dir descriptor missing during publish".to_string(),
+                ));
+            };
+            let Some(ref parent_fd) = self.parent_fd else {
+                return Err(StoreError::Custom(
+                    "staging parent descriptor missing during publish".to_string(),
+                ));
+            };
+            let dst_leaf = dst_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .ok_or_else(|| {
+                    StoreError::Custom(format!("invalid publish target {}", dst_path.display()))
+                })?;
+            // Pin & verify `inner_name` matches the EXACT `expected_inner_id` (and is registered
+            // in `owned_subdirs`) BEFORE renaming, keep `inner_fd` (and optional nested subdir fd)
+            // open across `renameat`, and verify the published destination entry matches BEFORE closing!
+            let inner_fd = openat(
+                dir_fd,
+                inner_name,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(|e| {
+                StoreError::Custom(format!(
+                    "failed pinning staged inner dir {} before publish: {e}",
+                    self.path.join(inner_name).display()
+                ))
+            })?;
+            let inner_st = fstat(&inner_fd).map_err(|e| {
+                StoreError::Custom(format!(
+                    "failed fstat staged inner dir {} before publish: {e}",
+                    self.path.join(inner_name).display()
+                ))
+            })?;
+            let inner_id = unix_file_id_from_stat(&inner_st);
+            if inner_id != expected_inner_id || !self.owned_subdirs.contains(&inner_id) {
+                drop(inner_fd);
+                let _ = self.cleanup_inner();
+                return Err(StoreError::Custom(format!(
+                    "refusing to publish substituted inner staging dir {}",
+                    self.path.join(inner_name).display()
+                )));
+            }
+            let nested_pin = if let Some((nested_name, expected_nested_id)) = expected_nested_subdir
+            {
+                let nfd = openat(
+                    &inner_fd,
+                    nested_name,
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )
+                .map_err(|e| {
+                    StoreError::Custom(format!(
+                        "failed pinning nested staging subdir {} before publish: {e}",
+                        self.path.join(inner_name).join(nested_name).display()
+                    ))
+                })?;
+                let nst = fstat(&nfd).map_err(|e| {
+                    StoreError::Custom(format!(
+                        "failed fstat nested staging subdir {} before publish: {e}",
+                        self.path.join(inner_name).join(nested_name).display()
+                    ))
+                })?;
+                let nid = unix_file_id_from_stat(&nst);
+                if nid != expected_nested_id || !self.owned_subdirs.contains(&nid) {
+                    drop(nfd);
+                    drop(inner_fd);
+                    let _ = self.cleanup_inner();
+                    return Err(StoreError::Custom(format!(
+                        "refusing to publish substituted nested staging subdir {}",
+                        self.path.join(inner_name).join(nested_name).display()
+                    )));
+                }
+                Some((nfd, nested_name, expected_nested_id))
+            } else {
+                None
+            };
+            if let Err(e) = renameat(dir_fd, inner_name, parent_fd, dst_leaf) {
+                drop(nested_pin);
+                drop(inner_fd);
+                let _ = self.cleanup_inner();
+                return Err(StoreError::Custom(format!(
+                    "failed atomically publishing {} -> {}: {e}",
+                    self.path.join(inner_name).display(),
+                    dst_path.display()
+                )));
+            }
+            let pub_st = statat(parent_fd, dst_leaf, AtFlags::SYMLINK_NOFOLLOW).map_err(|e| {
+                StoreError::Custom(format!(
+                    "failed verifying published destination {}: {e}",
+                    dst_path.display()
+                ))
+            })?;
+            if FileType::from_raw_mode(pub_st.st_mode) != FileType::Directory
+                || unix_file_id_from_stat(&pub_st) != expected_inner_id
+            {
+                drop(nested_pin);
+                drop(inner_fd);
+                return Err(StoreError::Custom(format!(
+                    "published destination {} does not match verified staged directory identity",
+                    dst_path.display()
+                )));
+            }
+            if let Some((_nfd, nested_name, expected_nested_id)) = nested_pin {
+                let pub_nst =
+                    statat(&inner_fd, nested_name, AtFlags::SYMLINK_NOFOLLOW).map_err(|e| {
+                        StoreError::Custom(format!(
+                            "failed verifying published nested subdir {} in {}: {e}",
+                            nested_name,
+                            dst_path.display()
+                        ))
+                    })?;
+                if FileType::from_raw_mode(pub_nst.st_mode) != FileType::Directory
+                    || unix_file_id_from_stat(&pub_nst) != expected_nested_id
+                {
+                    drop(inner_fd);
+                    return Err(StoreError::Custom(format!(
+                        "published nested subdir {} in {} changed identity during publication",
+                        nested_name,
+                        dst_path.display()
+                    )));
+                }
+            }
+            drop(inner_fd);
+            self.armed = false;
+            // Verify outer staging identity while `dir_fd` is STILL open, unlink outer empty dir,
+            // then close fds and fsync `parent_fd`.
+            let check_st =
+                statat(parent_fd, &self.name, AtFlags::SYMLINK_NOFOLLOW).map_err(|e| {
+                    StoreError::Custom(format!(
+                        "failed statat outer staging dir {}: {e}",
+                        self.path.display()
+                    ))
+                })?;
+            if FileType::from_raw_mode(check_st.st_mode) != FileType::Directory
+                || unix_file_id_from_stat(&check_st) != self.expected_id
+            {
+                return Err(StoreError::Custom(format!(
+                    "refusing to remove substituted outer staging dir {}",
+                    self.path.display()
+                )));
+            }
+            unlinkat(parent_fd, &self.name, AtFlags::REMOVEDIR).map_err(|e| {
+                StoreError::Custom(format!(
+                    "failed removing empty outer staging dir {}: {e}",
+                    self.path.display()
+                ))
+            })?;
+            let _ = self.dir_fd.take();
+            fsync(parent_fd).map_err(|e| {
+                StoreError::Custom(format!(
+                    "failed fsyncing parent dir after publish {}: {e}",
+                    dst_path.display()
+                ))
+            })?;
+            Ok(())
+        }
+        #[cfg(not(unix))]
+        {
+            let src = self.path.join(inner_name);
+            if let Err(e) = std::fs::rename(&src, dst_path) {
+                let _ = self.cleanup_inner();
+                return Err(StoreError::Custom(format!(
+                    "failed publishing {} -> {}: {e}",
+                    src.display(),
+                    dst_path.display()
+                )));
+            }
+            self.armed = false;
+            std::fs::remove_dir(&self.path).map_err(|e| {
+                StoreError::Custom(format!(
+                    "failed removing empty outer staging dir {}: {e}",
+                    self.path.display()
+                ))
+            })
+        }
+    }
+
+    fn cleanup_inner(&mut self) -> Result<(), StoreError> {
+        if !self.armed {
+            return Ok(());
+        }
+        self.armed = false;
+        #[cfg(unix)]
+        {
+            use rustix::fs::{AtFlags, statat, unlinkat};
+            let Some(dir_fd) = self.dir_fd.take() else {
+                return Ok(());
+            };
+            let Some(parent_fd) = self.parent_fd.take() else {
+                return Ok(());
+            };
+            empty_dir_via_pinned_fd(&dir_fd, &self.owned_subdirs, &self.owned_files)?;
+            // Hold `dir_fd` open across identity verification and `unlinkat(REMOVEDIR)` so the
+            // inode cannot be recycled before removal.
+            match statat(&parent_fd, &self.name, AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(st) => {
+                    if rustix::fs::FileType::from_raw_mode(st.st_mode)
+                        != rustix::fs::FileType::Directory
+                        || unix_file_id_from_stat(&st) != self.expected_id
+                    {
+                        return Err(StoreError::Custom(format!(
+                            "refusing to remove substituted staging directory {}",
+                            self.path.display()
+                        )));
+                    }
+                }
+                Err(rustix::io::Errno::NOENT) => return Ok(()),
+                Err(e) => {
+                    return Err(StoreError::Custom(format!(
+                        "failed re-stating staging dir {}: {e}",
+                        self.path.display()
+                    )));
+                }
+            }
+            let res = match unlinkat(&parent_fd, &self.name, AtFlags::REMOVEDIR) {
+                Ok(()) | Err(rustix::io::Errno::NOENT) => Ok(()),
+                Err(e) => Err(StoreError::Custom(format!(
+                    "failed removing empty staging dir {}: {e}",
+                    self.path.display()
+                ))),
+            };
+            drop(dir_fd);
+            drop(parent_fd);
+            res
+        }
+        #[cfg(not(unix))]
+        {
+            match std::fs::remove_dir_all(&self.path) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(StoreError::Custom(format!(
+                    "failed cleaning staging dir {}: {e}",
+                    self.path.display()
+                ))),
+            }
+        }
+    }
+
+    pub(crate) fn cleanup(mut self) -> Result<(), StoreError> {
+        self.cleanup_inner()
+    }
+}
+
+impl Drop for PrivateStagingDir {
+    fn drop(&mut self) {
+        let _ = self.cleanup_inner();
+    }
+}
+
+/// Descriptor-pinned validated checkpoint destination:
+/// 1. Validates the destination against `forbidden_roots` BEFORE creating ANY directory on disk
+///    (propagating canonicalization errors strictly).
+/// 2. Pins the canonicalized nearest existing ancestor via `openat(O_DIRECTORY)` and creates any
+///    missing intermediate directories strictly relative to that pinned descriptor (`mkdirat` +
+///    `openat(O_NOFOLLOW|O_DIRECTORY)` + `fsync`), eliminating symlink-redirection races.
+/// 3. Stages inside a private `0o700` sibling directory created via `mkdirat` inside `parent_fd`,
+///    and atomically publishes `renameat(staging_fd, "ckpt", parent_fd, leaf_name)` + `fsync`.
+pub(crate) struct ValidatedCheckpointTarget {
+    parent_path: std::path::PathBuf,
+    target_path: std::path::PathBuf,
+    #[cfg(unix)]
+    parent_fd: rustix::fd::OwnedFd,
+    #[cfg(unix)]
+    leaf_name: std::ffi::CString,
+}
+
+/// A validated regular file inside a staged checkpoint directory whose open descriptor is
+/// retained across atomic checkpoint publication so `publish_inner_and_cleanup` can verify its
+/// exact `(dev, ino)`, `nlink` (`== 1` when `require_exclusive_nlink` else `>= 1`), and physical
+/// byte length immediately before AND after `renameat`.
+#[cfg(unix)]
+pub(crate) struct VerifiedPublishedFile {
+    pub(crate) name: String,
+    pub(crate) _file: Option<std::fs::File>,
+    pub(crate) id: (u64, u64),
+    pub(crate) len: u64,
+    pub(crate) require_exclusive_nlink: bool,
+}
+
+impl ValidatedCheckpointTarget {
+    pub(crate) fn prepare(
+        target: &Path,
+        forbidden_roots: &[&Path],
+        #[cfg(unix)] forbidden_dir_ids: &[(u64, u64)],
+    ) -> Result<Self, StoreError> {
+        #[cfg(unix)]
+        let has_trailing_sep = {
+            use std::os::unix::ffi::OsStrExt;
+            target.as_os_str().as_bytes().ends_with(b"/")
+        };
+        #[cfg(not(unix))]
+        let has_trailing_sep = {
+            let s = target.to_string_lossy();
+            s.ends_with('/') || s.ends_with(std::path::MAIN_SEPARATOR)
+        };
+        if has_trailing_sep {
+            return Err(StoreError::Custom(format!(
+                "refusing checkpoint path {} with trailing directory separator",
+                target.display()
+            )));
+        }
+        if target.as_os_str().is_empty()
+            || target.file_name().is_none()
+            || target
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err(StoreError::Custom(format!(
+                "refusing invalid or parent-traversing checkpoint path {}",
+                target.display()
+            )));
+        }
+        if matches!(
+            target.components().next_back(),
+            Some(std::path::Component::CurDir)
+        ) {
+            return Err(StoreError::Custom(format!(
+                "refusing '.' checkpoint path {}",
+                target.display()
+            )));
+        }
+
+        let mut canonical_forbidden = Vec::with_capacity(forbidden_roots.len());
+        for root in forbidden_roots {
+            let c_root = match std::fs::canonicalize(root) {
+                Ok(c) => c,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    // Derived reserved paths such as `<slab>.cidx` or `<slab>.cidx.tmp` may be
+                    // absent at checkpoint time; canonicalize their existing parent directory and
+                    // append the leaf filename so checkpoints still cannot collide with them.
+                    let (Some(parent), Some(leaf)) = (root.parent(), root.file_name()) else {
+                        return Err(StoreError::Custom(format!(
+                            "failed canonicalizing live database path {} during checkpoint validation: {e}",
+                            root.display()
+                        )));
+                    };
+                    let c_parent = std::fs::canonicalize(parent).map_err(|pe| {
+                        StoreError::Custom(format!(
+                            "failed canonicalizing live database parent {} during checkpoint validation: {pe}",
+                            parent.display()
+                        ))
+                    })?;
+                    c_parent.join(leaf)
+                }
+                Err(e) => {
+                    return Err(StoreError::Custom(format!(
+                        "failed canonicalizing live database path {} during checkpoint validation: {e}",
+                        root.display()
+                    )));
+                }
+            };
+            canonical_forbidden.push(c_root);
+        }
+
+        // Walk upward from `target` to locate the nearest existing ancestor WITHOUT creating
+        // anything on disk.
+        let mut missing_suffix: Vec<std::ffi::OsString> = Vec::new();
+        let mut probe = target.to_path_buf();
+        let existing_ancestor = loop {
+            match std::fs::symlink_metadata(&probe) {
+                Ok(meta) => {
+                    if missing_suffix.is_empty() {
+                        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                            return Err(StoreError::Custom(format!(
+                                "refusing to checkpoint onto symlink or non-directory {}",
+                                target.display()
+                            )));
+                        }
+                    } else if !meta.file_type().is_dir() && !meta.file_type().is_symlink() {
+                        return Err(StoreError::Custom(format!(
+                            "checkpoint path {} has non-directory ancestor {}",
+                            target.display(),
+                            probe.display()
+                        )));
+                    }
+                    break probe;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    let Some(name) = probe.file_name().map(std::ffi::OsString::from) else {
+                        break std::path::PathBuf::from(".");
+                    };
+                    missing_suffix.push(name);
+                    match probe.parent() {
+                        Some(p) if !p.as_os_str().is_empty() => probe = p.to_path_buf(),
+                        _ => break std::path::PathBuf::from("."),
+                    }
+                }
+                Err(e) => {
+                    return Err(StoreError::Custom(format!(
+                        "failed to stat {} during checkpoint validation: {e}",
+                        probe.display()
+                    )));
+                }
+            }
+        };
+
+        let dest_existed = missing_suffix.is_empty();
+        let canonical_ancestor = std::fs::canonicalize(&existing_ancestor).map_err(|e| {
+            StoreError::Custom(format!(
+                "failed canonicalizing checkpoint ancestor {}: {e}",
+                existing_ancestor.display()
+            ))
+        })?;
+        // On Unix, also reject any destination whose existing ancestry passes through any live
+        // locked directory inode (`forbidden_dir_ids`), catching checkpoints aimed into a renamed
+        // live datadir even when its original pathname was replaced!
+        #[cfg(unix)]
+        if !forbidden_dir_ids.is_empty() {
+            use std::os::unix::fs::MetadataExt;
+            let mut cur: Option<&Path> = Some(canonical_ancestor.as_path());
+            while let Some(anc) = cur {
+                let meta = std::fs::metadata(anc).map_err(|e| {
+                    StoreError::Custom(format!(
+                        "failed stating checkpoint ancestor {} during live-inode exclusion: {e}",
+                        anc.display()
+                    ))
+                })?;
+                if forbidden_dir_ids.contains(&(meta.dev(), meta.ino())) {
+                    return Err(StoreError::Custom(format!(
+                        "refusing to checkpoint into or inside live database directory inode at {} (ancestor {})",
+                        target.display(),
+                        anc.display()
+                    )));
+                }
+                cur = anc.parent();
+            }
+        }
+        let mut logical_target = canonical_ancestor.clone();
+        for comp in missing_suffix.iter().rev() {
+            logical_target.push(comp);
+        }
+
+        for c_root in &canonical_forbidden {
+            if logical_target == *c_root
+                || logical_target.starts_with(c_root)
+                || c_root.starts_with(&logical_target)
+            {
+                return Err(StoreError::Custom(format!(
+                    "refusing to checkpoint onto, inside, or above live database path {} (resolved {})",
+                    c_root.display(),
+                    logical_target.display()
+                )));
+            }
+        }
+
+        if dest_existed {
+            #[cfg(not(unix))]
+            {
+                return Err(StoreError::Custom(format!(
+                    "refusing pre-existing checkpoint destination {} (atomic directory replacement requires Unix)",
+                    target.display()
+                )));
+            }
+        }
+
+        #[cfg(unix)]
+        {
+            use rustix::fs::{Dir, Mode, OFlags, fsync, mkdirat, openat};
+            use std::os::unix::ffi::OsStrExt;
+
+            let leaf_os = target.file_name().ok_or_else(|| {
+                StoreError::Custom(format!("invalid checkpoint path {}", target.display()))
+            })?;
+            let leaf_name = std::ffi::CString::new(leaf_os.as_bytes()).map_err(|e| {
+                StoreError::Custom(format!(
+                    "invalid checkpoint leaf name {}: {e}",
+                    target.display()
+                ))
+            })?;
+
+            if dest_existed {
+                // Pin the actual parent of `target` (never following a symlinked leaf!), verify
+                // every component against `O_NOFOLLOW | O_DIRECTORY` and `forbidden_dir_ids`, then
+                // open `leaf_name` via `openat(parent_fd, leaf_name, O_NOFOLLOW | O_DIRECTORY)`,
+                // verify `dst_fd` is not in `forbidden_dir_ids` and matches `canonical_ancestor`,
+                // and verify the destination directory is empty.
+                use rustix::fs::fstat;
+                use std::os::unix::fs::MetadataExt;
+                let raw_parent = match target.parent() {
+                    Some(p) if !p.as_os_str().is_empty() => p,
+                    _ => Path::new("."),
+                };
+                let parent_path = std::fs::canonicalize(raw_parent).map_err(|e| {
+                    StoreError::Custom(format!(
+                        "failed canonicalizing checkpoint parent {}: {e}",
+                        raw_parent.display()
+                    ))
+                })?;
+                let parent_meta = std::fs::symlink_metadata(&parent_path).map_err(|e| {
+                    StoreError::Custom(format!(
+                        "failed stating canonical checkpoint parent {}: {e}",
+                        parent_path.display()
+                    ))
+                })?;
+                let anc_meta = std::fs::symlink_metadata(&canonical_ancestor).map_err(|e| {
+                    StoreError::Custom(format!(
+                        "failed stating canonical checkpoint destination {}: {e}",
+                        canonical_ancestor.display()
+                    ))
+                })?;
+                let parent_fd = open_canonical_dir_nofollow(
+                    &parent_path,
+                    (parent_meta.dev(), parent_meta.ino()),
+                    forbidden_dir_ids,
+                )?;
+                // Durably publish pre-existing physical ancestors of `parent_path` so an existing
+                // empty checkpoint destination under recently created parents survives power loss.
+                fsync_canonical_ancestors_unix(&parent_path)?;
+                let dst_fd = openat(
+                    &parent_fd,
+                    &leaf_name,
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )
+                .map_err(|e| {
+                    StoreError::Custom(format!(
+                        "refusing symlinked or non-directory checkpoint destination {}: {e}",
+                        target.display()
+                    ))
+                })?;
+                let dst_st = fstat(&dst_fd).map_err(|e| {
+                    StoreError::Custom(format!(
+                        "failed fstat checkpoint destination {}: {e}",
+                        target.display()
+                    ))
+                })?;
+                let dst_id = unix_file_id_from_stat(&dst_st);
+                if forbidden_dir_ids.contains(&dst_id) {
+                    return Err(StoreError::Custom(format!(
+                        "refusing to checkpoint onto live database directory inode at {}",
+                        target.display()
+                    )));
+                }
+                if dst_id != (anc_meta.dev(), anc_meta.ino()) {
+                    return Err(StoreError::Custom(format!(
+                        "checkpoint destination {} changed identity during validation",
+                        target.display()
+                    )));
+                }
+                let mut dir_iter = Dir::read_from(&dst_fd).map_err(|e| {
+                    StoreError::Custom(format!(
+                        "failed reading checkpoint destination {}: {e}",
+                        target.display()
+                    ))
+                })?;
+                while let Some(entry_res) = dir_iter.read() {
+                    let entry = entry_res.map_err(|e| {
+                        StoreError::Custom(format!(
+                            "failed reading entry in checkpoint destination {}: {e}",
+                            target.display()
+                        ))
+                    })?;
+                    let b = entry.file_name().to_bytes();
+                    if b != b"." && b != b".." {
+                        return Err(StoreError::Custom(format!(
+                            "refusing to checkpoint into populated directory {}",
+                            target.display()
+                        )));
+                    }
+                }
+                drop(dir_iter);
+                drop(dst_fd);
+                Ok(Self {
+                    parent_path,
+                    target_path: target.to_path_buf(),
+                    parent_fd,
+                    leaf_name,
+                })
+            } else {
+                // Pin `canonical_ancestor` component-by-component with `O_NOFOLLOW` + identity +
+                // `forbidden_dir_ids` verification FIRST, then create missing intermediate parent
+                // components strictly via `mkdirat` + `openat(O_NOFOLLOW|O_DIRECTORY)` + `fstat`
+                // (`forbidden_dir_ids`) + `fsync` so no symlink or directory swap can redirect
+                // directory creation into a live database inode.
+                use rustix::fs::fstat;
+                use std::os::unix::fs::MetadataExt;
+                let anc_meta = std::fs::symlink_metadata(&canonical_ancestor).map_err(|e| {
+                    StoreError::Custom(format!(
+                        "failed stating canonical checkpoint ancestor {}: {e}",
+                        canonical_ancestor.display()
+                    ))
+                })?;
+                let mut cur_fd = open_canonical_dir_nofollow(
+                    &canonical_ancestor,
+                    (anc_meta.dev(), anc_meta.ino()),
+                    forbidden_dir_ids,
+                )?;
+                // Durably publish pre-existing physical ancestors of `canonical_ancestor` so
+                // standalone checkpoint publication survives power loss even when ancestors were
+                // pre-created without parent fsyncs.
+                fsync_canonical_ancestors_unix(&canonical_ancestor)?;
+                let mut cur_path = canonical_ancestor;
+                // `missing_suffix[0]` is the final destination leaf; `missing_suffix[1..]` are
+                // missing intermediate parents (deepest first).
+                let dir_mode = Mode::RUSR
+                    | Mode::WUSR
+                    | Mode::XUSR
+                    | Mode::RGRP
+                    | Mode::XGRP
+                    | Mode::ROTH
+                    | Mode::XOTH;
+                for comp in missing_suffix.iter().skip(1).rev() {
+                    let ccomp = std::ffi::CString::new(comp.as_bytes()).map_err(|e| {
+                        StoreError::Custom(format!("invalid checkpoint path component: {e}"))
+                    })?;
+                    match mkdirat(&cur_fd, &ccomp, dir_mode) {
+                        Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+                        Err(e) => {
+                            return Err(StoreError::Custom(format!(
+                                "failed mkdirat {} inside {}: {e}",
+                                Path::new(comp).display(),
+                                cur_path.display()
+                            )));
+                        }
+                    }
+                    let next_fd = openat(
+                        &cur_fd,
+                        &ccomp,
+                        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                        Mode::empty(),
+                    )
+                    .map_err(|e| {
+                        StoreError::Custom(format!(
+                            "failed opening checkpoint parent component {} (O_NOFOLLOW|O_DIRECTORY): {e}",
+                            cur_path.join(comp).display()
+                        ))
+                    })?;
+                    // Fsync `cur_fd` after BOTH successful creation AND `EEXIST` (following
+                    // `O_DIRECTORY` validation) so a concurrent job racing on the same shared
+                    // missing parent can never publish a checkpoint over an unsynced ancestor!
+                    fsync(&cur_fd).map_err(|e| {
+                        StoreError::Custom(format!(
+                            "failed fsyncing parent dir {} after mkdirat: {e}",
+                            cur_path.display()
+                        ))
+                    })?;
+                    let next_st = fstat(&next_fd).map_err(|e| {
+                        StoreError::Custom(format!(
+                            "failed fstat checkpoint parent component {}: {e}",
+                            cur_path.join(comp).display()
+                        ))
+                    })?;
+                    if forbidden_dir_ids.contains(&unix_file_id_from_stat(&next_st)) {
+                        return Err(StoreError::Custom(format!(
+                            "refusing to checkpoint through live database directory inode at {}",
+                            cur_path.join(comp).display()
+                        )));
+                    }
+                    cur_path.push(comp);
+                    cur_fd = next_fd;
+                }
+                Ok(Self {
+                    parent_path: cur_path,
+                    target_path: target.to_path_buf(),
+                    parent_fd: cur_fd,
+                    leaf_name,
+                })
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = target;
+            Err(StoreError::Custom(
+                "atomic descriptor-pinned checkpoint publication requires a Unix platform (durable directory fsync and openat/renameat are not available on this OS)".to_string(),
+            ))
+        }
+    }
+
+    pub(crate) fn create_staging_dir(&self, prefix: &str) -> Result<PrivateStagingDir, StoreError> {
+        // Collision-resistant naming combining PID, nanosecond wall timestamp, and a monotonic
+        // attempt counter (retrying on `EEXIST` so PID reuse after a prior crash can never fail a
+        // new checkpoint attempt).
+        static STAGING_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let pid = std::process::id();
+        let mut last_err: Option<StoreError> = None;
+        for _ in 0..8 {
+            let seq = STAGING_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let candidate = format!("{prefix}.{pid}.{nanos:x}.{seq}");
+            #[cfg(unix)]
+            let res = PrivateStagingDir::create_in_parent_fd(
+                &self.parent_fd,
+                &self.parent_path,
+                &candidate,
+            );
+            #[cfg(not(unix))]
+            let res = PrivateStagingDir::create(&self.parent_path, &candidate);
+            match res {
+                Ok(dir) => return Ok(dir),
+                Err(e) => {
+                    let msg = e.to_string();
+                    let is_exists = msg.contains("File exists")
+                        || msg.contains("AlreadyExists")
+                        || msg.contains("os error 17");
+                    last_err = Some(e);
+                    if !is_exists {
+                        break;
+                    }
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| {
+            StoreError::Custom(format!("failed creating unique staging dir for {prefix}"))
+        }))
+    }
+
+    pub(crate) fn publish_inner_and_cleanup(
+        self,
+        mut staging: PrivateStagingDir,
+        inner_name: &str,
+        #[cfg(unix)] expected_inner_id: (u64, u64),
+        #[cfg(unix)] expected_nested_subdir: Option<(&str, (u64, u64))>,
+        #[cfg(unix)] expected_files: &[VerifiedPublishedFile],
+        #[cfg(unix)] expected_nested_files: &[VerifiedPublishedFile],
+    ) -> Result<(), StoreError> {
+        #[cfg(unix)]
+        {
+            use rustix::fs::{
+                AtFlags, FileType, Mode, OFlags, fstat, fsync, openat, renameat, statat, unlinkat,
+            };
+            let Some(ref staging_fd) = staging.dir_fd else {
+                let _ = staging.cleanup_inner();
+                return Err(StoreError::Custom(
+                    "staging descriptor missing during checkpoint publish".to_string(),
+                ));
+            };
+            let inner_fd = openat(
+                staging_fd,
+                inner_name,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(|e| {
+                StoreError::Custom(format!(
+                    "failed pinning staged checkpoint inner dir {} before publish: {e}",
+                    staging.path().join(inner_name).display()
+                ))
+            })?;
+            let inner_st = fstat(&inner_fd).map_err(|e| {
+                StoreError::Custom(format!(
+                    "failed fstat staged checkpoint inner dir {} before publish: {e}",
+                    staging.path().join(inner_name).display()
+                ))
+            })?;
+            let inner_id = unix_file_id_from_stat(&inner_st);
+            if inner_id != expected_inner_id || !staging.owned_subdirs.contains(&inner_id) {
+                drop(inner_fd);
+                let _ = staging.cleanup_inner();
+                return Err(StoreError::Custom(format!(
+                    "refusing to publish substituted checkpoint inner dir {}",
+                    staging.path().join(inner_name).display()
+                )));
+            }
+            let verify_file_list = |dir_fd: &rustix::fd::OwnedFd,
+                                    files: &[VerifiedPublishedFile],
+                                    exact_allowed_subdirs: Option<&[&str]>,
+                                    stage: &str|
+             -> Result<(), StoreError> {
+                if let Some(allowed_subdirs) = exact_allowed_subdirs {
+                    let scan_fd = openat(
+                        dir_fd,
+                        ".",
+                        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                        Mode::empty(),
+                    )
+                    .map_err(|e| {
+                        StoreError::Custom(format!(
+                            "failed opening checkpoint dir scan {stage} publish: {e}"
+                        ))
+                    })?;
+                    let mut dir_iter = rustix::fs::Dir::read_from(&scan_fd).map_err(|e| {
+                        StoreError::Custom(format!(
+                            "failed reading checkpoint dir entries {stage} publish: {e}"
+                        ))
+                    })?;
+                    let mut observed_file_count = 0usize;
+                    let mut observed_subdir_count = 0usize;
+                    while let Some(entry_res) = dir_iter.read() {
+                        let entry = entry_res.map_err(|e| {
+                            StoreError::Custom(format!(
+                                "failed enumerating checkpoint dir entry {stage} publish: {e}"
+                            ))
+                        })?;
+                        let bytes = entry.file_name().to_bytes();
+                        if bytes == b"." || bytes == b".." {
+                            continue;
+                        }
+                        let name_str = std::str::from_utf8(bytes).map_err(|_| {
+                            StoreError::Custom(format!(
+                                "unexpected non-UTF8 entry in checkpoint dir {stage} publish"
+                            ))
+                        })?;
+                        if allowed_subdirs.contains(&name_str) {
+                            observed_subdir_count += 1;
+                        } else if files.iter().any(|ef| ef.name == name_str) {
+                            observed_file_count += 1;
+                        } else {
+                            return Err(StoreError::Custom(format!(
+                                "unexpected extra entry '{name_str}' in checkpoint dir {stage} publish"
+                            )));
+                        }
+                    }
+                    if observed_file_count != files.len()
+                        || observed_subdir_count != allowed_subdirs.len()
+                    {
+                        return Err(StoreError::Custom(format!(
+                            "checkpoint dir entry count mismatch {stage} publish (files {observed_file_count}/{}, subdirs {observed_subdir_count}/{})",
+                            files.len(),
+                            allowed_subdirs.len()
+                        )));
+                    }
+                }
+                for ef in files {
+                    let st = statat(dir_fd, ef.name.as_str(), AtFlags::SYMLINK_NOFOLLOW).map_err(
+                        |e| {
+                            StoreError::Custom(format!(
+                                "validated checkpoint file {} missing or inaccessible {stage} publish: {e}",
+                                ef.name
+                            ))
+                        },
+                    )?;
+                    #[allow(clippy::unnecessary_cast)]
+                    let nlink = st.st_nlink as u64;
+                    let nlink_ok = if ef.require_exclusive_nlink {
+                        nlink == 1
+                    } else {
+                        nlink >= 1
+                    };
+                    let disk_len = u64::try_from(st.st_size).unwrap_or(0);
+                    if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile
+                        || unix_file_id_from_stat(&st) != ef.id
+                        || !nlink_ok
+                        || disk_len != ef.len
+                    {
+                        return Err(StoreError::Custom(format!(
+                            "validated checkpoint file {} detached, replaced, or mutated {stage} publish",
+                            ef.name
+                        )));
+                    }
+                }
+                Ok(())
+            };
+            let inner_allowed_subdirs_storage: [&str; 1];
+            let inner_exact_subdirs: Option<&[&str]> =
+                if let Some((nested_name, _)) = expected_nested_subdir {
+                    inner_allowed_subdirs_storage = [nested_name];
+                    Some(&inner_allowed_subdirs_storage[..])
+                } else {
+                    None
+                };
+            if let Err(err) =
+                verify_file_list(&inner_fd, expected_files, inner_exact_subdirs, "before")
+            {
+                drop(inner_fd);
+                let _ = staging.cleanup_inner();
+                return Err(err);
+            }
+            let nested_pin = if let Some((nested_name, expected_nested_id)) = expected_nested_subdir
+            {
+                let nfd = openat(
+                    &inner_fd,
+                    nested_name,
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )
+                .map_err(|e| {
+                    StoreError::Custom(format!(
+                        "failed pinning nested checkpoint subdir {} before publish: {e}",
+                        staging.path().join(inner_name).join(nested_name).display()
+                    ))
+                })?;
+                let nst = fstat(&nfd).map_err(|e| {
+                    StoreError::Custom(format!(
+                        "failed fstat nested checkpoint subdir {} before publish: {e}",
+                        staging.path().join(inner_name).join(nested_name).display()
+                    ))
+                })?;
+                let nid = unix_file_id_from_stat(&nst);
+                if nid != expected_nested_id || !staging.owned_subdirs.contains(&nid) {
+                    drop(nfd);
+                    drop(inner_fd);
+                    let _ = staging.cleanup_inner();
+                    return Err(StoreError::Custom(format!(
+                        "refusing to publish substituted nested checkpoint subdir {}",
+                        staging.path().join(inner_name).join(nested_name).display()
+                    )));
+                }
+                if let Err(err) = verify_file_list(&nfd, expected_nested_files, Some(&[]), "before")
+                {
+                    drop(nfd);
+                    drop(inner_fd);
+                    let _ = staging.cleanup_inner();
+                    return Err(err);
+                }
+                Some((nfd, nested_name, expected_nested_id))
+            } else {
+                if !expected_nested_files.is_empty() {
+                    drop(inner_fd);
+                    let _ = staging.cleanup_inner();
+                    return Err(StoreError::Custom(
+                        "expected_nested_files provided without expected_nested_subdir".to_string(),
+                    ));
+                }
+                None
+            };
+            if let Err(e) = renameat(staging_fd, inner_name, &self.parent_fd, &self.leaf_name) {
+                drop(nested_pin);
+                drop(inner_fd);
+                let _ = staging.cleanup_inner();
+                return Err(StoreError::Custom(format!(
+                    "failed atomically publishing checkpoint {} -> {}: {e}",
+                    staging.path().join(inner_name).display(),
+                    self.target_path.display()
+                )));
+            }
+            let pub_st = statat(&self.parent_fd, &self.leaf_name, AtFlags::SYMLINK_NOFOLLOW)
+                .map_err(|e| {
+                    StoreError::Custom(format!(
+                        "failed verifying published checkpoint destination {}: {e}",
+                        self.target_path.display()
+                    ))
+                })?;
+            if FileType::from_raw_mode(pub_st.st_mode) != FileType::Directory
+                || unix_file_id_from_stat(&pub_st) != expected_inner_id
+            {
+                drop(nested_pin);
+                drop(inner_fd);
+                return Err(StoreError::Custom(format!(
+                    "published checkpoint {} does not match verified staged directory identity",
+                    self.target_path.display()
+                )));
+            }
+            if let Err(err) =
+                verify_file_list(&inner_fd, expected_files, inner_exact_subdirs, "after")
+            {
+                drop(nested_pin);
+                drop(inner_fd);
+                return Err(err);
+            }
+            if let Some((nfd, nested_name, expected_nested_id)) = nested_pin {
+                let pub_nst =
+                    statat(&inner_fd, nested_name, AtFlags::SYMLINK_NOFOLLOW).map_err(|e| {
+                        StoreError::Custom(format!(
+                            "failed verifying published nested checkpoint subdir {} in {}: {e}",
+                            nested_name,
+                            self.target_path.display()
+                        ))
+                    })?;
+                if FileType::from_raw_mode(pub_nst.st_mode) != FileType::Directory
+                    || unix_file_id_from_stat(&pub_nst) != expected_nested_id
+                {
+                    drop(nfd);
+                    drop(inner_fd);
+                    return Err(StoreError::Custom(format!(
+                        "published nested checkpoint subdir {} in {} changed identity during publication",
+                        nested_name,
+                        self.target_path.display()
+                    )));
+                }
+                if let Err(err) = verify_file_list(&nfd, expected_nested_files, Some(&[]), "after")
+                {
+                    drop(nfd);
+                    drop(inner_fd);
+                    return Err(err);
+                }
+                drop(nfd);
+            }
+            drop(inner_fd);
+            staging.armed = false;
+            let check_st = statat(&self.parent_fd, &staging.name, AtFlags::SYMLINK_NOFOLLOW)
+                .map_err(|e| {
+                    StoreError::Custom(format!(
+                        "failed statat outer staging dir {}: {e}",
+                        staging.path().display()
+                    ))
+                })?;
+            if FileType::from_raw_mode(check_st.st_mode) != FileType::Directory
+                || unix_file_id_from_stat(&check_st) != staging.expected_id
+            {
+                return Err(StoreError::Custom(format!(
+                    "refusing to remove substituted outer staging dir {}",
+                    staging.path().display()
+                )));
+            }
+            unlinkat(&self.parent_fd, &staging.name, AtFlags::REMOVEDIR).map_err(|e| {
+                StoreError::Custom(format!(
+                    "failed removing empty outer staging dir {}: {e}",
+                    staging.path().display()
+                ))
+            })?;
+            let _ = staging.dir_fd.take();
+            let _ = staging.parent_fd.take();
+            fsync(&self.parent_fd).map_err(|e| {
+                StoreError::Custom(format!(
+                    "failed fsyncing checkpoint parent {}: {e}",
+                    self.parent_path.display()
+                ))
+            })?;
+            Ok(())
+        }
+        #[cfg(not(unix))]
+        {
+            staging.publish_inner_to_parent_leaf(inner_name, &self.target_path)
+        }
+    }
+}
+
+/// Durably fsyncs `canonical_dir` and every physical ancestor directory up to `/` using
+/// `O_RDONLY | O_DIRECTORY | O_CLOEXEC` (so non-directory paths such as a `LOCK` file can NEVER
+/// be opened or closed by this helper). Fails closed on any unreadable/unsyncable ancestor.
+#[cfg(unix)]
+fn fsync_canonical_ancestors_unix(canonical_dir: &Path) -> Result<(), StoreError> {
+    use rustix::fs::{Mode, OFlags, fsync, openat};
+    let mut anc: Option<&Path> = Some(canonical_dir);
+    while let Some(dir) = anc {
+        if dir.as_os_str().is_empty() {
+            break;
+        }
+        let fd = openat(
+            rustix::fs::CWD,
+            dir,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|e| {
+            StoreError::Custom(format!(
+                "failed opening ancestor dir {} (O_DIRECTORY) for fsync: {e}",
+                dir.display()
+            ))
+        })?;
+        fsync(&fd).map_err(|e| {
+            StoreError::Custom(format!(
+                "failed fsyncing ancestor dir {}: {e}",
+                dir.display()
+            ))
+        })?;
+        anc = dir.parent();
+    }
+    Ok(())
+}
+
+/// Validates `dir` with `O_DIRECTORY`, canonicalizes it, and fsyncs `dir` plus every physical
+/// ancestor directory on Unix so externally located files (such as external `CodeSlab` bindings)
+/// are durably anchored on their filesystem before history metadata references them.
+#[cfg(feature = "ethrexdb")]
+pub(crate) fn fsync_canonical_ancestors_for_dir(dir: &Path) -> Result<(), StoreError> {
+    #[cfg(unix)]
+    {
+        use rustix::fs::{Mode, OFlags, openat};
+        let _dir_check = openat(
+            rustix::fs::CWD,
+            dir,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|e| {
+            StoreError::Custom(format!(
+                "failed opening directory {} (O_DIRECTORY) for ancestor fsync: {e}",
+                dir.display()
+            ))
+        })?;
+        let canonical = std::fs::canonicalize(dir).map_err(|e| {
+            StoreError::Custom(format!(
+                "failed canonicalizing directory {} for ancestor fsync: {e}",
+                dir.display()
+            ))
+        })?;
+        fsync_canonical_ancestors_unix(&canonical)?;
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
+}
+
+/// Strictly read-only counterpart to [`fsync_canonical_ancestors_for_dir`]: verifies `dir` and
+/// every physical ancestor directory up to `/` can be opened with `O_RDONLY | O_DIRECTORY` on Unix
+/// (matching constructor ancestor-fsync access requirements during preflight and `ethrex doctor`).
+#[cfg(feature = "ethrexdb")]
+pub(crate) fn validate_canonical_ancestors_readable_for_dir(dir: &Path) -> Result<(), StoreError> {
+    #[cfg(unix)]
+    {
+        use rustix::fs::{Mode, OFlags, openat};
+        let _dir_check = openat(
+            rustix::fs::CWD,
+            dir,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|e| {
+            StoreError::Custom(format!(
+                "directory {} is not readable/traversable (O_DIRECTORY): {e}",
+                dir.display()
+            ))
+        })?;
+        let canonical = std::fs::canonicalize(dir).map_err(|e| {
+            StoreError::Custom(format!(
+                "failed canonicalizing directory {} for ancestor access check: {e}",
+                dir.display()
+            ))
+        })?;
+        let mut anc: Option<&Path> = Some(&canonical);
+        while let Some(d) = anc {
+            if d.as_os_str().is_empty() {
+                break;
+            }
+            let _fd = openat(
+                rustix::fs::CWD,
+                d,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(|e| {
+                StoreError::Custom(format!(
+                    "ancestor directory {} is not readable/traversable (O_DIRECTORY): {e}",
+                    d.display()
+                ))
+            })?;
+            anc = d.parent();
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
+}
+
+/// Creates `path` and any missing parent directories, fsyncing every newly created directory's
+/// parent AND publishing every physical ancestor directory entry (handling relative paths such as
+/// `data/db` -> `.` and symlinked targets) on Unix strictly with `O_DIRECTORY` so non-directory
+/// files (such as another database's `LOCK` file) can NEVER be opened/closed here.
+pub(crate) fn create_dir_all_and_fsync_ancestors(path: &Path) -> Result<(), StoreError> {
+    let mut to_create = Vec::new();
+    let mut cur = path;
+    while !cur.as_os_str().is_empty() {
+        if cur
+            .try_exists()
+            .map_err(|e| StoreError::Custom(format!("failed to stat {}: {e}", cur.display())))?
+        {
+            break;
+        }
+        to_create.push(cur.to_path_buf());
+        match cur.parent() {
+            Some(p) => cur = p,
+            None => break,
+        }
+    }
+    for dir in to_create.into_iter().rev() {
+        std::fs::create_dir(&dir).map_err(|e| {
+            StoreError::Custom(format!("failed to create directory {}: {e}", dir.display()))
+        })?;
+        #[cfg(unix)]
+        {
+            use rustix::fs::{Mode, OFlags, fsync, openat};
+            let parent = match dir.parent() {
+                Some(p) if !p.as_os_str().is_empty() => p,
+                _ => Path::new("."),
+            };
+            let fd = openat(
+                rustix::fs::CWD,
+                parent,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(|e| {
+                StoreError::Custom(format!(
+                    "failed opening parent dir {} (O_DIRECTORY) for fsync: {e}",
+                    parent.display()
+                ))
+            })?;
+            fsync(&fd).map_err(|e| {
+                StoreError::Custom(format!(
+                    "failed fsyncing parent dir {}: {e}",
+                    parent.display()
+                ))
+            })?;
+        }
+    }
+    #[cfg(unix)]
+    {
+        use rustix::fs::{Mode, OFlags, openat};
+        // Verify `path` itself is an openable directory with `O_DIRECTORY` BEFORE canonicalizing
+        // so passing a regular file (e.g. another database's `LOCK`) fails immediately with
+        // `ENOTDIR` without opening or closing that file's inode!
+        let _dir_check = openat(
+            rustix::fs::CWD,
+            path,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|e| {
+            StoreError::Custom(format!(
+                "failed opening directory {} (O_DIRECTORY) for ancestor fsync: {e}",
+                path.display()
+            ))
+        })?;
+        let canonical = std::fs::canonicalize(path).map_err(|e| {
+            StoreError::Custom(format!(
+                "failed canonicalizing directory {} for ancestor fsync: {e}",
+                path.display()
+            ))
+        })?;
+        fsync_canonical_ancestors_unix(&canonical)?;
+    }
+    Ok(())
+}
+
+/// Claims the process-wide writer slot for `datadir` (creating `datadir` and syncing newly created
+/// ancestor directories if missing) without opening `<datadir>/LOCK`. Also checks and reserves
+/// `<datadir>/LOCK`'s inode if it already exists (rejecting symlinks, non-regular files, and
+/// hard-linked `nlink != 1` lock files). Returns `Err(StoreError::LockError)` if another writer in
+/// the same process already owns this datadir or lock inode (including via aliases).
+pub(crate) fn acquire_process_datadir_lock(
+    datadir: &Path,
+) -> Result<ProcessDatadirLockGuard, StoreError> {
+    acquire_process_datadir_lock_inner(datadir, true)
+}
+
+/// Existing-only variant of [`acquire_process_datadir_lock`] that refuses missing or symlinked
+/// directories using `O_NOFOLLOW | O_DIRECTORY` and identity verification without creating any
+/// directories or `LOCK` file on disk.
+pub(crate) fn acquire_process_datadir_lock_existing(
+    datadir: &Path,
+) -> Result<ProcessDatadirLockGuard, StoreError> {
+    acquire_process_datadir_lock_inner(datadir, false)
+}
+
+fn acquire_process_datadir_lock_inner(
+    datadir: &Path,
+    create_if_missing: bool,
+) -> Result<ProcessDatadirLockGuard, StoreError> {
+    #[cfg(unix)]
+    let expected_existing_dir_id: Option<(u64, u64)>;
+    if create_if_missing {
+        create_dir_all_and_fsync_ancestors(datadir)?;
+        #[cfg(unix)]
+        {
+            expected_existing_dir_id = None;
+        }
+    } else {
+        #[cfg(unix)]
+        let has_ambiguous_trailing = {
+            use std::os::unix::ffi::OsStrExt;
+            let b = datadir.as_os_str().as_bytes();
+            b.is_empty()
+                || b == b"."
+                || b == b".."
+                || b.ends_with(b"/")
+                || b.ends_with(b"/.")
+                || b.ends_with(b"/..")
+        };
+        #[cfg(not(unix))]
+        let has_ambiguous_trailing = {
+            let s = datadir.to_string_lossy();
+            s.is_empty()
+                || s == "."
+                || s == ".."
+                || s.ends_with('/')
+                || s.ends_with(std::path::MAIN_SEPARATOR)
+                || s.ends_with("/.")
+                || s.ends_with("/..")
+                || s.ends_with(&format!("{}.", std::path::MAIN_SEPARATOR))
+                || s.ends_with(&format!("{}..", std::path::MAIN_SEPARATOR))
+        };
+        if has_ambiguous_trailing
+            || datadir.file_name().is_none()
+            || matches!(
+                datadir.components().next_back(),
+                Some(std::path::Component::CurDir | std::path::Component::ParentDir)
+            )
+        {
+            return Err(StoreError::Custom(format!(
+                "refusing existing-only datadir lock on ambiguous/trailing-separator path {}",
+                datadir.display()
+            )));
+        }
+        let meta = std::fs::symlink_metadata(datadir).map_err(|e| {
+            StoreError::Custom(format!(
+                "refusing existing-only datadir lock on missing/inaccessible {}: {e}",
+                datadir.display()
+            ))
+        })?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            return Err(StoreError::Custom(format!(
+                "refusing existing-only datadir lock on non-directory/symlink {}",
+                datadir.display()
+            )));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            expected_existing_dir_id = Some((meta.dev(), meta.ino()));
+        }
+    }
+    #[cfg(unix)]
+    {
+        use rustix::fs::{AtFlags, FileType, Mode, OFlags, fstat, openat, statat};
+        let datadir_fd = if create_if_missing {
+            openat(
+                rustix::fs::CWD,
+                datadir,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(|e| {
+                StoreError::Custom(format!(
+                    "failed to open datadir {} before acquiring process datadir lock: {e}",
+                    datadir.display()
+                ))
+            })?
+        } else {
+            // Pin the parent directory and perform a single validated `O_NOFOLLOW | O_DIRECTORY`
+            // lookup on the leaf component so symlinked leaves can never be traversed!
+            use std::os::unix::ffi::OsStrExt;
+            let raw_parent = match datadir.parent() {
+                Some(p) if !p.as_os_str().is_empty() => p,
+                _ => Path::new("."),
+            };
+            let leaf_os = datadir.file_name().ok_or_else(|| {
+                StoreError::Custom(format!(
+                    "invalid existing-only datadir path {}",
+                    datadir.display()
+                ))
+            })?;
+            let cleaf = std::ffi::CString::new(leaf_os.as_bytes()).map_err(|e| {
+                StoreError::Custom(format!(
+                    "invalid existing-only datadir leaf {}: {e}",
+                    datadir.display()
+                ))
+            })?;
+            let parent_fd = openat(
+                rustix::fs::CWD,
+                raw_parent,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(|e| {
+                StoreError::Custom(format!(
+                    "failed opening parent dir of existing datadir {}: {e}",
+                    datadir.display()
+                ))
+            })?;
+            openat(
+                &parent_fd,
+                &cleaf,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(|e| {
+                StoreError::Custom(format!(
+                    "refusing symlinked or non-directory existing datadir {}: {e}",
+                    datadir.display()
+                ))
+            })?
+        };
+        let dstat = fstat(&datadir_fd).map_err(|e| {
+            StoreError::Custom(format!(
+                "failed to fstat datadir {} before acquiring process datadir lock: {e}",
+                datadir.display()
+            ))
+        })?;
+        let dir_key = unix_file_id_from_stat(&dstat);
+        if let Some(exp_id) = expected_existing_dir_id
+            && dir_key != exp_id
+        {
+            return Err(StoreError::Custom(format!(
+                "existing datadir {} changed identity during lock acquisition",
+                datadir.display()
+            )));
+        }
+        let lock_path = datadir.join("LOCK");
+        let mut held = HELD_PROCESS_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+        if held.dirs.contains(&dir_key) {
+            return Err(StoreError::LockError);
+        }
+        // Acquire a directory-inode `flock(LOCK_EX | LOCK_NB)` directly on `datadir_fd` so
+        // cooperating writers (`EthrexDbChainHistory`, `RocksDBBackend`, transitions) remain
+        // mutually excluded across processes even if `<datadir>/LOCK` is unlinked or renamed.
+        if let Err(err) = rustix::fs::flock(
+            &datadir_fd,
+            rustix::fs::FlockOperation::NonBlockingLockExclusive,
+        ) {
+            if err == rustix::io::Errno::WOULDBLOCK || err == rustix::io::Errno::AGAIN {
+                return Err(StoreError::LockError);
+            }
+            return Err(StoreError::Custom(format!(
+                "failed to acquire directory flock on {}: {err}",
+                datadir.display()
+            )));
+        }
+        let existing_lock_key = match statat(&datadir_fd, "LOCK", AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(lst) => {
+                if FileType::from_raw_mode(lst.st_mode) != FileType::RegularFile {
+                    return Err(StoreError::Custom(format!(
+                        "refusing non-regular or symlinked LOCK file {}",
+                        lock_path.display()
+                    )));
+                }
+                let lk = unix_file_id_from_stat(&lst);
+                if held.lock_files.contains(&lk) {
+                    return Err(StoreError::LockError);
+                }
+                #[allow(clippy::unnecessary_cast)]
+                if (lst.st_nlink as u64) != 1 {
+                    return Err(StoreError::Custom(format!(
+                        "refusing hard-linked LOCK file {} (nlink={})",
+                        lock_path.display(),
+                        lst.st_nlink
+                    )));
+                }
+                Some(lk)
+            }
+            Err(rustix::io::Errno::NOENT) => None,
+            Err(e) => {
+                return Err(StoreError::Custom(format!(
+                    "failed to statat {}: {e}",
+                    lock_path.display()
+                )));
+            }
+        };
+        held.dirs.insert(dir_key);
+        if let Some(lk) = existing_lock_key {
+            held.lock_files.insert(lk);
+        }
+        Ok(ProcessDatadirLockGuard {
+            dir_key,
+            lock_file_key: existing_lock_key,
+            native_lock_file: None,
+            pinned_dir_fd: datadir_fd,
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let dir_key = std::fs::canonicalize(datadir).unwrap_or_else(|_| datadir.to_path_buf());
+        let mut held = HELD_PROCESS_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+        if !held.insert(dir_key.clone()) {
+            return Err(StoreError::LockError);
+        }
+        Ok(ProcessDatadirLockGuard {
+            dir_key,
+            native_lock_file: None,
+        })
+    }
+}
+
 /// Guard holding an exclusive POSIX `fcntl(F_SETLK)` lock (plus `flock` on Linux where `fcntl`
-/// and `flock` use separate lock tables) on `<datadir>/LOCK` so destructive transitions can never
-/// unlink database files underneath an older running `ethrex` binary that holds RocksDB's native
-/// `LOCK` without `.ethrex_datadir.lock`.
+/// and `flock` use separate lock tables) on `<datadir>/LOCK` so destructive transitions or
+/// pure-Rust writers can never collide with an older running `ethrex` binary or a same-process
+/// `RocksDBBackend` writer.
 #[derive(Debug)]
 pub struct RocksDbNativeLockGuard {
     file: Option<std::fs::File>,
+    /// Dropped AFTER `file` is closed so the kernel lock is released before any same-process
+    /// caller can claim the datadir or `LOCK` inode slot.
+    process_guard: ProcessDatadirLockGuard,
+}
+
+impl RocksDbNativeLockGuard {
+    /// Returns the kernel-pinned datadir descriptor captured when this lock was acquired.
     #[cfg(unix)]
-    inode_key: (u64, u64),
+    pub(crate) fn datadir_fd(&self) -> &rustix::fd::OwnedFd {
+        self.process_guard.dir_fd()
+    }
+
+    /// Verifies `<datadir>/LOCK` is still attached under the pinned datadir with the exact
+    /// inode identity locked by this guard and `nlink == 1`.
+    pub(crate) fn verify_lock_attached(&self) -> Result<(), StoreError> {
+        self.process_guard.verify_lock_attached()
+    }
 }
 
 impl Drop for RocksDbNativeLockGuard {
     fn drop(&mut self) {
-        // Drop the file descriptor BEFORE removing `inode_key` from the in-process table so the
-        // kernel lock is released before any same-process caller can observe the slot as free.
-        let _ = self.file.take();
-        #[cfg(unix)]
-        {
-            let mut held = HELD_NATIVE_ROCKSDB_LOCKS
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            held.remove(&self.inode_key);
+        // Explicitly unlock `flock` on Linux before closing `file` (so a concurrently `fork()`ed
+        // child still before `execve()` never holds the shared open-file-description `flock`!),
+        // and drop `file` BEFORE `process_guard` drops so the kernel lock is released before any
+        // same-process caller can observe the datadir or `LOCK` inode slot as free.
+        #[cfg(target_os = "linux")]
+        if let Some(ref f) = self.file {
+            let _ = rustix::fs::flock(f, rustix::fs::FlockOperation::Unlock);
         }
+        let _ = self.file.take();
     }
 }
 
@@ -27605,111 +30228,18 @@ impl Drop for RocksDbNativeLockGuard {
 ///
 /// Returns `Ok(guard)` when exclusive ownership is acquired, and `Err(StoreError::LockError)`
 /// when another process (such as an older `ethrex` binary predating `.ethrex_datadir.lock`) or
-/// another guard in the same process currently holds the RocksDB writer lock.
+/// another writer/guard in the same process currently holds the datadir lock.
 pub fn acquire_rocksdb_native_lock_guard(
     datadir: &Path,
 ) -> Result<RocksDbNativeLockGuard, StoreError> {
-    std::fs::create_dir_all(datadir).map_err(|e| {
-        StoreError::Custom(format!(
-            "failed to create datadir {} before acquiring native RocksDB lock: {e}",
-            datadir.display()
-        ))
-    })?;
-    let lock_path = datadir.join("LOCK");
-    #[cfg(unix)]
-    {
-        use rustix::fs::{FlockOperation, fcntl_lock};
-        use std::os::unix::fs::MetadataExt;
-
-        let mut held = HELD_NATIVE_ROCKSDB_LOCKS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if let Ok(existing_meta) = std::fs::metadata(&lock_path)
-            && held.contains(&(existing_meta.dev(), existing_meta.ino()))
-        {
-            return Err(StoreError::LockError);
-        }
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .open(&lock_path)
-            .map_err(|e| {
-                StoreError::Custom(format!(
-                    "failed to open native RocksDB lock {}: {e}",
-                    lock_path.display()
-                ))
-            })?;
-        let file_meta = file.metadata().map_err(|e| {
-            StoreError::Custom(format!(
-                "failed to stat native RocksDB lock {}: {e}",
-                lock_path.display()
-            ))
-        })?;
-        let inode_key = (file_meta.dev(), file_meta.ino());
-        if held.contains(&inode_key) {
-            return Err(StoreError::LockError);
-        }
-        if let Err(err) = fcntl_lock(&file, FlockOperation::NonBlockingLockExclusive) {
-            if err == rustix::io::Errno::AGAIN
-                || err == rustix::io::Errno::ACCESS
-                || err == rustix::io::Errno::WOULDBLOCK
-            {
-                return Err(StoreError::LockError);
-            }
-            return Err(StoreError::Custom(format!(
-                "failed to acquire POSIX fcntl lock on {}: {err}",
-                lock_path.display()
-            )));
-        }
-        // On Linux, `fcntl(F_SETLK)` and `flock(2)` maintain separate lock tables, so acquiring
-        // `flock` in addition to `fcntl` also excludes non-RocksDB `flock` holders without
-        // self-conflicting. On macOS/BSD (XNU `lf_advlock`), `fcntl` and `flock` share the same
-        // vnode lock list with incompatible owner types (`F_POSIX` vs `F_FLOCK`): calling `flock`
-        // after `fcntl` on the same fd ALWAYS fails with `EAGAIN`/`EWOULDBLOCK`, and holding
-        // `fcntl(F_SETLK)` already excludes both `fcntl` and `flock` from other processes.
-        #[cfg(target_os = "linux")]
-        if let Err(err) = rustix::fs::flock(&file, FlockOperation::NonBlockingLockExclusive) {
-            if err == rustix::io::Errno::WOULDBLOCK || err == rustix::io::Errno::AGAIN {
-                return Err(StoreError::LockError);
-            }
-            return Err(StoreError::Custom(format!(
-                "failed to acquire flock on {}: {err}",
-                lock_path.display()
-            )));
-        }
-        held.insert(inode_key);
-        Ok(RocksDbNativeLockGuard {
-            file: Some(file),
-            inode_key,
-        })
-    }
-    #[cfg(not(unix))]
-    {
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .open(&lock_path)
-            .map_err(|e| {
-                StoreError::Custom(format!(
-                    "failed to open native RocksDB lock {}: {e}",
-                    lock_path.display()
-                ))
-            })?;
-        if let Err(err) = file.try_lock() {
-            return match err {
-                std::fs::TryLockError::WouldBlock => Err(StoreError::LockError),
-                std::fs::TryLockError::Error(e) => Err(StoreError::Custom(format!(
-                    "failed to acquire lock on {}: {e}",
-                    lock_path.display()
-                ))),
-            };
-        }
-        Ok(RocksDbNativeLockGuard { file: Some(file) })
-    }
+    // Claim the process-wide datadir (and pre-existing LOCK inode) slot FIRST and pin
+    // `datadir_fd`, then open & lock `<datadir>/LOCK` strictly relative to that pinned descriptor.
+    let mut process_guard = acquire_process_datadir_lock(datadir)?;
+    let file = process_guard.open_and_lock_native_file(datadir)?;
+    Ok(RocksDbNativeLockGuard {
+        file: Some(file),
+        process_guard,
+    })
 }
 
 /// Read-only on-disk identity of an existing database, inspected without writing to disk,
