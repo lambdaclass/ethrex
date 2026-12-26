@@ -29,6 +29,7 @@ members = [
   "tooling/fork",
   "tooling/gigagas-bench",
   "tooling/repl",
+  "tooling/rpc-replica",
   "test",
 ]
 # zkevm_bench is a standalone workspace: it hard-depends on zisk (lib-c),
