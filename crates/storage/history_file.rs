@@ -61,8 +61,10 @@
 //! - Atomic crash-safe publication via temp file + `sync_data` + `rename` + parent dir sync.
 
 use std::{
+    cell::Cell,
     fs::{self, File},
     io::{Read, Write},
+    marker::PhantomData,
     path::{Path, PathBuf},
     sync::{Arc, LazyLock, Mutex, PoisonError},
 };
@@ -1003,6 +1005,85 @@ fn parse_frame_cache_bytes(raw: Option<&str>) -> Result<usize, &str> {
     }
 }
 
+/// Frames of mounted history one request of a peer may have decompressed.
+pub const MAX_FRAMES_PER_PEER_REQUEST: usize = 16;
+/// Bytes those frames may decompress to together, unless a single one takes more.
+pub const MAX_FRAME_BYTES_PER_PEER_REQUEST: usize = 64 * 1024 * 1024;
+
+#[derive(Clone, Copy)]
+struct DecodeAllowance {
+    frames: usize,
+    bytes: usize,
+    /// Nothing was decompressed yet: the first frame is allowed whatever its size.
+    untouched: bool,
+}
+
+thread_local! {
+    static DECODE_ALLOWANCE: Cell<Option<DecodeAllowance>> = const { Cell::new(None) };
+    #[cfg(any(test, feature = "testing"))]
+    static FRAMES_DECODED: Cell<usize> = const { Cell::new(0) };
+}
+
+/// How many frames the calling thread has decompressed.
+#[cfg(any(test, feature = "testing"))]
+pub fn frames_decoded_by_this_thread() -> usize {
+    FRAMES_DECODED.get()
+}
+
+/// Bounds how much mounted history the calling thread decompresses until this drops. A frame holds
+/// many blocks, so a request for one small block of each of many frames costs far more to answer
+/// than its answer is long. Reads that go past the bound fail with
+/// [`StoreError::HistoryDecodeLimitReached`]; frames in the cache cost nothing.
+#[must_use = "the limit ends as soon as this drops"]
+pub struct HistoryDecodeLimit {
+    outer: Option<DecodeAllowance>,
+    /// It is about the thread it was made on.
+    _not_send: PhantomData<*const ()>,
+}
+
+impl HistoryDecodeLimit {
+    pub fn new(frames: usize, bytes: usize) -> Self {
+        let allowance = DecodeAllowance {
+            frames,
+            bytes,
+            untouched: true,
+        };
+        Self {
+            outer: DECODE_ALLOWANCE.replace(Some(allowance)),
+            _not_send: PhantomData,
+        }
+    }
+
+    /// What one request of a peer may cost.
+    pub fn for_peer_request() -> Self {
+        Self::new(
+            MAX_FRAMES_PER_PEER_REQUEST,
+            MAX_FRAME_BYTES_PER_PEER_REQUEST,
+        )
+    }
+
+    /// Takes a frame of `bytes` out of what the calling thread may decompress.
+    fn charge(bytes: usize) -> Result<(), StoreError> {
+        let Some(mut allowance) = DECODE_ALLOWANCE.get() else {
+            return Ok(());
+        };
+        if allowance.frames == 0 || (bytes > allowance.bytes && !allowance.untouched) {
+            return Err(StoreError::HistoryDecodeLimitReached);
+        }
+        allowance.frames -= 1;
+        allowance.bytes = allowance.bytes.saturating_sub(bytes);
+        allowance.untouched = false;
+        DECODE_ALLOWANCE.set(Some(allowance));
+        Ok(())
+    }
+}
+
+impl Drop for HistoryDecodeLimit {
+    fn drop(&mut self) {
+        DECODE_ALLOWANCE.set(self.outer);
+    }
+}
+
 /// Thread-safe, immutable random-access reader for a verified [`HistoryFileV1`].
 pub struct HistoryFileReader {
     path: PathBuf,
@@ -1222,6 +1303,7 @@ impl HistoryFileReader {
             .directory
             .get(chunk_idx)
             .ok_or_else(|| StoreError::Custom(format!("chunk index {chunk_idx} out of range")))?;
+        HistoryDecodeLimit::charge(entry.raw_len as usize)?;
         let frame = Arc::new(self.decompress_and_verify_entry(entry)?);
         self.frame_cache.insert(key, &frame);
         Ok(frame)
@@ -1231,6 +1313,8 @@ impl HistoryFileReader {
         &self,
         entry: &HistoryChunkDirEntry,
     ) -> Result<Vec<u8>, StoreError> {
+        #[cfg(any(test, feature = "testing"))]
+        FRAMES_DECODED.set(FRAMES_DECODED.get() + 1);
         let mut compressed = vec![0u8; entry.compressed_len as usize];
         read_exact_at(&self.file, entry.file_offset, &mut compressed)?;
         let actual_sha = Sha256::digest(&compressed);
@@ -1442,6 +1526,49 @@ mod tests {
             held,
             "the small frame was dropped for nothing"
         );
+    }
+
+    /// Under a limit, a thread SHALL decompress as many frames and bytes as it allows, the first
+    /// frame whatever its size, and read cached ones freely; the limit SHALL end with its guard,
+    /// back to the one around it.
+    #[test]
+    fn a_decode_limit_bounds_what_a_thread_decompresses() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let files = write_files(dir.path(), 1, 8, 1_000);
+        let cache = Arc::new(HistoryFrameCache::new(1 << 20));
+        let reader = HistoryFileReader::open_with_cache(&files[0], cache).expect("open");
+        let read = |block: u64| reader.get_payload(block, test_hash(block));
+        let refused =
+            |block: u64| matches!(read(block), Err(StoreError::HistoryDecodeLimitReached));
+        let decoded = frames_decoded_by_this_thread();
+        {
+            let _limit = HistoryDecodeLimit::new(2, usize::MAX);
+            read(0).expect("first");
+            read(1).expect("second");
+            assert!(refused(2));
+            read(0).expect("cached");
+            {
+                let _inner = HistoryDecodeLimit::new(1, 0);
+                read(2).expect("a first frame larger than the limit");
+                assert!(refused(3));
+            }
+            assert!(refused(3));
+        }
+        {
+            let _limit = HistoryDecodeLimit::new(10, 2_500);
+            read(3).expect("first");
+            read(4).expect("second");
+            assert!(refused(5), "a third passes 2,500 bytes");
+        }
+        assert_eq!(frames_decoded_by_this_thread() - decoded, 5);
+        for block in 0..8 {
+            read(block).expect("no limit");
+        }
+        std::thread::scope(|scope| {
+            let _limit = HistoryDecodeLimit::new(0, 0);
+            let other = scope.spawn(|| HistoryDecodeLimit::charge(1).is_ok());
+            assert!(other.join().expect("thread"), "it is this thread's alone");
+        });
     }
 
     #[test]

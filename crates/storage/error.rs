@@ -92,6 +92,10 @@ pub enum StoreError {
         refused: Box<StoreError>,
         outcome: crate::CapacityReliefOutcome,
     },
+    /// Reading on would decompress more of the mounted chain history than the calling thread may
+    /// (see [`crate::history_file::HistoryDecodeLimit`]). What was read so far stands.
+    #[error("this request may decompress no more of the mounted chain history")]
+    HistoryDecodeLimitReached,
     #[error("preview branch overlay budget of {limit} bytes exceeded")]
     PreviewOverlayBudgetExceeded { limit: usize },
     /// A durable checkpoint through `block_number` was refused: it would seal past the newest
