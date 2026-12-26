@@ -8814,7 +8814,10 @@ impl Blockchain {
         } else {
             Vec::with_capacity(256)
         };
-        let collect_merged_updates = collect_witness || storage.has_archive();
+        // Only a block EthrexDB commits needs its reverse diff. One previewed on a competing
+        // branch is executed again if that branch is taken, which captures it then.
+        let capture_archive_layer = head_matches_parent && storage.has_archive();
+        let collect_merged_updates = collect_witness || capture_archive_layer;
         let mut accumulator: Option<SeededHashMap<Address, AccountUpdate>> =
             collect_merged_updates.then(SeededHashMap::default);
         let mut flat_write_batches: Option<Vec<Arc<FrozenAccountUpdateBatch>>> =
@@ -8937,10 +8940,10 @@ impl Blockchain {
         // header checks) without publishing or mutating any database state.
         let merged_updates_vec: Option<Vec<AccountUpdate>> =
             accumulator.map(|acc| acc.into_values().collect());
-        let prebuilt_v6_archive_layer = if storage.has_archive() {
-            let updates_slice: &[AccountUpdate] = merged_updates_vec.as_deref().unwrap_or(&[]);
-            let parent_view = parent_trie_ctx.read_view();
-            if let Some(session) = v2_session.as_mut() {
+        let prebuilt_v6_archive_layer = match v2_session.as_mut() {
+            Some(session) if capture_archive_layer => {
+                let updates_slice: &[AccountUpdate] = merged_updates_vec.as_deref().unwrap_or(&[]);
+                let parent_view = parent_trie_ctx.read_view();
                 let (_, archive_res) = rayon::join(
                     || session.prepare_finish(),
                     || {
@@ -8954,20 +8957,12 @@ impl Blockchain {
                     },
                 );
                 Some(archive_res)
-            } else {
-                Some(storage.build_v6_archive_block_with_view(
-                    block_number,
-                    block_hash,
-                    parent_state_root,
-                    updates_slice,
-                    parent_view,
-                ))
             }
-        } else {
-            if let Some(session) = v2_session.as_mut() {
+            Some(session) => {
                 session.prepare_finish();
+                None
             }
-            None
+            None => None,
         };
 
         // Require an explicit completion signal before committing. If execution or post-execution
@@ -9666,16 +9661,12 @@ impl Blockchain {
                 let (_exec_res, updates) = self.execute_block(&block).map_err(map_replay_err)?;
                 updates
             };
-            let v6_archive_layer = if self.storage.has_archive() {
-                self.storage.build_v6_archive_block(
-                    hdr.number,
-                    hdr_hash,
-                    prev.state_root,
-                    &updates,
-                )?
-            } else {
-                None
-            };
+            let v6_archive_layer = self.storage.rebuild_v6_archive_block(
+                hdr.number,
+                hdr_hash,
+                prev.state_root,
+                &updates,
+            )?;
             let (computed_root, _, _) = self.storage.commit_flat_v2_block(
                 prev.number,
                 prev.hash(),
@@ -9783,7 +9774,8 @@ impl Blockchain {
         let mut v6_archive_layer = None;
         let account_updates_list = if self.storage.is_inline_merkle_v2() {
             let block_hash = block.hash();
-            if self.storage.has_archive() {
+            // A block that is only previewed needs none (see `run_merkleization_v2`).
+            if self.storage.has_archive() && v2_head_matches_parent {
                 v6_archive_layer = self.storage.build_v6_archive_block(
                     block.header.number,
                     block_hash,
@@ -10432,6 +10424,25 @@ impl Blockchain {
         }
     }
 
+    /// Stages the reverse diff of a stored block with post-state `state_root`, unless EthrexDB
+    /// went back to another branch once the block was validated: no checkpoint can seal the block
+    /// then, before it is executed again. Called with the branch lock held.
+    fn stage_v6_archive_layer(
+        &self,
+        state_root: H256,
+        layer: Option<ethrex_storage::archive::ArchiveCommitLayer>,
+    ) {
+        if let Some(layer) = layer
+            && self.storage.inline_merkle_v2_has_block(
+                layer.block_number,
+                layer.block_hash,
+                state_root,
+            )
+        {
+            self.storage.stage_v6_archive_layer(layer);
+        }
+    }
+
     /// Runs the full block pipeline (execute + merkleize + store).
     ///
     /// Returns a two-level Result:
@@ -10895,6 +10906,7 @@ impl Blockchain {
                 }
                 v2_rollback_guard.disarm();
             }
+            let state_root = account_updates_list.state_trie_hash;
             let result = self.store_block_arc_with_depth_and_parent_root(
                 sized_block.into_block(),
                 account_updates_list,
@@ -10903,9 +10915,7 @@ impl Blockchain {
                 parent_state_root,
             );
             if result.is_ok() {
-                if let Some(layer) = v6_archive_layer {
-                    self.storage.stage_v6_archive_layer(layer);
-                }
+                self.stage_v6_archive_layer(state_root, v6_archive_layer);
                 v2_rollback_guard.disarm();
             }
             return Ok((
@@ -11222,9 +11232,7 @@ impl Blockchain {
             parent_state_root,
         );
         if result.is_ok() {
-            if let Some(layer) = v6_archive_layer {
-                self.storage.stage_v6_archive_layer(layer);
-            }
+            self.stage_v6_archive_layer(computed_state_root, v6_archive_layer);
             v2_rollback_guard.disarm();
         } else {
             deferred_teardown.finish();
@@ -18626,9 +18634,10 @@ struct RefusedBlock {
 }
 
 /// Seals older canonical blocks after EthrexDB `refused` a block for lack of unsealed capacity,
-/// provided `current` holds right before the blocks to seal are reserved. Returns `Ok(())` when
-/// the durable head advanced, which makes the block worth trying again. Otherwise fails with
-/// `refused` when no canonical block was left to seal, with
+/// provided `current` holds right before the blocks to seal are reserved. Goes on for as long as
+/// an archive still has no room for the block's reverse diff, rather than have the block executed
+/// again to find out. Returns `Ok(())` when the durable head advanced, which makes the block worth
+/// trying again. Otherwise fails with `refused` when no canonical block was left to seal, with
 /// [`StoreError::UnsealedCapacityReliefDeferred`] when sealing stopped for a reason that may
 /// pass, so callers can tell a block that may fit later from one that cannot, and with the
 /// sealing error when sealing fails.
@@ -18639,25 +18648,40 @@ fn relieve_unsealed_capacity(
     refused: StoreError,
     current: &dyn Fn() -> bool,
 ) -> Result<(), StoreError> {
-    let durable_before = relief.durable_head();
-    let outcome = relief.relieve_while(current)?;
-    warn!(
-        refused = %refused,
-        ?durable_before,
-        durable_after = ?relief.durable_head(),
-        ?outcome,
-        "EthrexDB ran out of room for unsealed blocks; sealed older canonical blocks"
-    );
-    match outcome {
-        CapacityReliefOutcome::Advanced => Ok(()),
-        CapacityReliefOutcome::NoSealableBlocks => Err(refused),
-        CapacityReliefOutcome::DeferredByPause
-        | CapacityReliefOutcome::Withdrawn
-        | CapacityReliefOutcome::DeferredByContention => {
-            Err(StoreError::UnsealedCapacityReliefDeferred {
-                refused: Box::new(refused),
-                outcome,
-            })
+    let mut advanced = false;
+    loop {
+        let durable_before = relief.durable_head();
+        let outcome = relief.relieve_while(current)?;
+        warn!(
+            refused = %refused,
+            ?durable_before,
+            durable_after = ?relief.durable_head(),
+            ?outcome,
+            "EthrexDB ran out of room for unsealed blocks; sealed older canonical blocks"
+        );
+        match outcome {
+            CapacityReliefOutcome::Advanced => {
+                if relief.archive_has_room()? {
+                    return Ok(());
+                }
+                advanced = true;
+            }
+            CapacityReliefOutcome::NoSealableBlocks
+            | CapacityReliefOutcome::DeferredByPause
+            | CapacityReliefOutcome::DeferredByContention
+                if advanced =>
+            {
+                return Ok(());
+            }
+            CapacityReliefOutcome::NoSealableBlocks => return Err(refused),
+            CapacityReliefOutcome::DeferredByPause
+            | CapacityReliefOutcome::Withdrawn
+            | CapacityReliefOutcome::DeferredByContention => {
+                return Err(StoreError::UnsealedCapacityReliefDeferred {
+                    refused: Box::new(refused),
+                    outcome,
+                });
+            }
         }
     }
 }
@@ -20284,6 +20308,101 @@ mod tests {
             matches!(err, StoreError::OverlayBudgetExceeded { .. }),
             "{err:?}"
         );
+    }
+
+    /// An archive that takes every commit and serves nothing.
+    #[cfg(feature = "ethrexdb")]
+    #[derive(Debug, Default)]
+    struct SinkArchive(std::sync::Mutex<Vec<u64>>);
+
+    #[cfg(feature = "ethrexdb")]
+    impl ethrex_storage::ArchiveBackend for SinkArchive {
+        fn on_before_commit(
+            &self,
+            _reorg_heights: Option<(u64, u64)>,
+            layers: &[ethrex_storage::ArchiveCommitLayer],
+            _disk_edge_block: Option<u64>,
+            _irreversible_upto: Option<u64>,
+        ) -> Result<(), StoreError> {
+            let mut commits = self.0.lock().unwrap();
+            commits.extend(layers.last().map(|layer| layer.block_number));
+            Ok(())
+        }
+        fn reconcile_to(&self, _: u64, _: Option<H256>) -> Result<(), StoreError> {
+            Ok(())
+        }
+        fn oldest_archived_block(&self) -> Result<Option<u64>, StoreError> {
+            Ok(self.highest_archived_block()?.map(|_| 0))
+        }
+        fn highest_archived_block(&self) -> Result<Option<u64>, StoreError> {
+            Ok(self.0.lock().unwrap().last().copied())
+        }
+        fn supports_proofs(&self) -> bool {
+            false
+        }
+        fn has_historical_state(
+            &self,
+            _: u64,
+            _: H256,
+            _: u64,
+            _: Option<H256>,
+            _: &dyn ethrex_storage::api::StorageReadView,
+        ) -> Result<bool, StoreError> {
+            Ok(false)
+        }
+        fn state_view(
+            &self,
+            _: u64,
+            _: H256,
+            _: u64,
+            _: Option<H256>,
+            _: Arc<dyn ethrex_storage::api::StorageReadView>,
+        ) -> Result<Option<Box<dyn ethrex_storage::HistoricalStateView>>, StoreError> {
+            Ok(None)
+        }
+    }
+
+    /// Making room for a block an archive refused SHALL go on until the archive has some, however
+    /// many checkpoints that takes, before the block is executed again.
+    #[cfg(feature = "ethrexdb")]
+    #[tokio::test]
+    async fn relief_seals_until_the_archive_has_room() {
+        let genesis_path = Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/genesis/execution-api.json"
+        ));
+        let genesis = Genesis::try_from(genesis_path).expect("genesis");
+        let dir = tempfile::tempdir().expect("tempdir for ethrexdb store");
+        let archive = Arc::new(SinkArchive::default());
+        let config = ethrex_storage::StoreConfig {
+            archive: Some(archive.clone()),
+            ..Default::default()
+        };
+        let mut store = Store::new_with_config(dir.path(), EngineType::EthrexDbHybrid, config)
+            .expect("open ethrexdb store");
+        store.add_initial_state(genesis).await.expect("genesis");
+        let blockchain = Blockchain::default_with_store(store.clone());
+        let mut parent = store.get_block_header(0).unwrap().expect("genesis header");
+        for number in 1..=8 {
+            let block = build_child(&blockchain, &store, &parent, number);
+            parent = block.header.clone();
+            let hash = parent.hash();
+            blockchain.add_block_pipeline(block, None).expect("import");
+            store
+                .forkchoice_update(vec![(parent.number, hash)], parent.number, hash, None, None)
+                .await
+                .expect("forkchoice");
+        }
+        assert_eq!(store.v6_archive_buffer_usage().0, 8);
+        store.set_v6_archive_buffer_bytes_for_test(1);
+
+        let mut relief = store.inline_merkle_v2_capacity_relief(parent.number, parent.hash());
+        assert!(!relief.archive_has_room().unwrap());
+        let refused = StoreError::ArchiveBufferFull { used: 2, budget: 1 };
+        relieve_unsealed_capacity(&mut relief, refused, &|| true).expect("room");
+        assert!(relief.archive_has_room().unwrap());
+        // At least the older half each time.
+        assert_eq!(*archive.0.lock().unwrap(), [4, 6, 7, 8]);
     }
 
     /// A block imported with witnesses precomputed gets its witness built on the witness

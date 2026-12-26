@@ -11225,6 +11225,9 @@ impl Store {
         if !matches!(rolled_back, Ok(false)) {
             self.latest_block_header.forget_state_root_on_disk();
         }
+        if matches!(rolled_back, Ok(true)) {
+            self.release_rolled_back_v6_archive_layers();
+        }
         rolled_back
     }
 
@@ -11244,6 +11247,9 @@ impl Store {
                 .rollback_inline_merkle_v2_to_block(block_number, block_hash, state_root);
         // Rolling back drops the overlays above the new head, which may hold the head's state.
         self.latest_block_header.forget_state_root_on_disk();
+        if rolled_back.is_ok() {
+            self.release_rolled_back_v6_archive_layers();
+        }
         rolled_back
     }
 
@@ -11392,6 +11398,83 @@ impl Store {
         Some(protected)
     }
 
+    /// Drops the staged reverse diffs of blocks EthrexDB does not hold, sparing those of canonical
+    /// blocks unless `canonical_too`, and returns how many went.
+    ///
+    /// No checkpoint needs any of them: it seals only blocks EthrexDB holds, its head and the
+    /// ancestors of it, and a block EthrexDB takes back is executed again first, which stages its
+    /// diff anew. Drops nothing when the blocks held cannot be told.
+    fn drop_unheld_v6_archive_layers(&self, canonical_too: bool) -> Result<usize, StoreError> {
+        // Listed first: a block EthrexDB takes back while this runs gets another layer, which
+        // `remove_layer` leaves alone.
+        let staged = self
+            .v6_archive_buf
+            .lock()
+            .map_err(|_| StoreError::LockError)?
+            .layers();
+        if staged.is_empty() {
+            return Ok(0);
+        }
+        let Some(held) = self.collect_protected_v6_archive_hashes() else {
+            return Ok(0);
+        };
+        let mut unheld = Vec::new();
+        for layer in staged {
+            if !held.contains(&layer.block_hash)
+                && (canonical_too
+                    || self.get_canonical_block_hash_sync(layer.block_number)?
+                        != Some(layer.block_hash))
+            {
+                unheld.push(layer);
+            }
+        }
+        let mut buf = self
+            .v6_archive_buf
+            .lock()
+            .map_err(|_| StoreError::LockError)?;
+        Ok(unheld
+            .iter()
+            .filter(|layer| buf.remove_layer(layer))
+            .count())
+    }
+
+    /// Gives back the memory of the reverse diffs of the blocks a rollback took from EthrexDB.
+    fn release_rolled_back_v6_archive_layers(&self) {
+        if let Err(err) = self.drop_unheld_v6_archive_layers(false) {
+            // They go once the memory is needed.
+            warn!(error = %err, "Failed to drop the reverse diffs of rolled back blocks");
+        }
+    }
+
+    /// Makes room for the reverse diff of one more block, at the expense of blocks EthrexDB does
+    /// not hold: those of abandoned branches first, and those of canonical blocks, which a reorg
+    /// in progress leaves behind, only if that is not enough. Fails with
+    /// [`StoreError::ArchiveBufferFull`] when the blocks EthrexDB holds take the whole budget.
+    fn make_room_for_v6_archive_layer(&self) -> Result<(), StoreError> {
+        let check = || {
+            self.v6_archive_buf
+                .lock()
+                .map_err(|_| StoreError::LockError)?
+                .check_has_room()
+        };
+        let mut room = check();
+        for canonical_too in [false, true] {
+            if room.is_ok() {
+                break;
+            }
+            let dropped = self.drop_unheld_v6_archive_layers(canonical_too)?;
+            if dropped > 0 {
+                info!(
+                    dropped,
+                    canonical_too,
+                    "Dropped the reverse diffs of blocks EthrexDB does not hold to make room for another block"
+                );
+                room = check();
+            }
+        }
+        room
+    }
+
     /// Stages a validated EthrexDB v6 archive commit layer for `(block_number, block_hash)`.
     /// Layers remain in memory until [`Self::checkpoint_inline_merkle_v2_through`] commits the
     /// canonical stretch durably to Archive RocksDB BEFORE advancing EthrexDB's durable head.
@@ -11434,10 +11517,11 @@ impl Store {
     /// it into `v6_archive_buf`. Callers stage the returned layer via [`Self::stage_v6_archive_layer`]
     /// only after execution, commit/preview, state-root validation, and block storage all succeed.
     ///
-    /// Fails with [`StoreError::ArchiveBufferFull`] while the layers staged so far take the whole
-    /// memory budget, so that the block is refused before it is committed, like one EthrexDB has
-    /// no room for, and tried again once a checkpoint has sealed older blocks (see
-    /// [`Self::inline_merkle_v2_capacity_relief`]).
+    /// Fails with [`StoreError::ArchiveBufferFull`] while the layers of the blocks EthrexDB holds
+    /// take the whole memory budget, so that the block is refused before it is committed, like
+    /// one EthrexDB has no room for, and tried again once a checkpoint has sealed older blocks
+    /// (see [`Self::inline_merkle_v2_capacity_relief`]). A block that has a layer already is
+    /// never refused: the new one replaces it.
     pub fn build_v6_archive_block_with_view(
         &self,
         block_number: BlockNumber,
@@ -11452,25 +11536,82 @@ impl Store {
         if !self.backend.is_inline_merkle_v2() {
             return Ok(None);
         }
-        self.v6_archive_buf
+        let staged_already = self
+            .v6_archive_buf
             .lock()
             .map_err(|_| StoreError::LockError)?
-            .check_has_room()?;
-        let genesis_slots = self
-            .genesis_storage_slots
-            .read()
-            .map_err(|_| StoreError::LockError)?;
-        let layer = crate::v6_archive::build_v6_archive_layer(
+            .get(&block_hash)
+            .is_some();
+        if !staged_already {
+            self.make_room_for_v6_archive_layer()?;
+        }
+        self.capture_v6_archive_layer(
+            archive.as_ref(),
             block_number,
             block_hash,
             parent_state_root,
             account_updates,
             parent_snapshot,
-            archive.as_ref(),
+        )
+        .map(Some)
+    }
+
+    /// Builds the layer of [`Self::build_v6_archive_block_with_view`], whatever those staged take.
+    fn capture_v6_archive_layer(
+        &self,
+        archive: &dyn crate::archive::ArchiveBackend,
+        block_number: BlockNumber,
+        block_hash: BlockHash,
+        parent_state_root: H256,
+        account_updates: &[AccountUpdate],
+        parent_snapshot: &dyn StorageReadView,
+    ) -> Result<crate::archive::ArchiveCommitLayer, StoreError> {
+        let genesis_slots = self
+            .genesis_storage_slots
+            .read()
+            .map_err(|_| StoreError::LockError)?;
+        crate::v6_archive::build_v6_archive_layer(
+            block_number,
+            block_hash,
+            parent_state_root,
+            account_updates,
+            parent_snapshot,
+            archive,
             &self.v6_archive_buf,
             &genesis_slots,
-        )?;
-        Ok(Some(layer))
+        )
+    }
+
+    /// [`Self::build_v6_archive_block`] for a block validated before that goes back into EthrexDB,
+    /// never refused for lack of room. The caller holds the branch lock, which sealing older
+    /// blocks takes, and has rolled EthrexDB back already, so a refusal would leave it on neither
+    /// branch. EthrexDB bounds what this can add: it refuses a block past its own depth and
+    /// memory for unsealed ones.
+    pub fn rebuild_v6_archive_block(
+        &self,
+        block_number: BlockNumber,
+        block_hash: BlockHash,
+        parent_state_root: H256,
+        account_updates: &[AccountUpdate],
+    ) -> Result<Option<crate::archive::ArchiveCommitLayer>, StoreError> {
+        let Some(archive) = &self.archive else {
+            return Ok(None);
+        };
+        if !self.backend.is_inline_merkle_v2() {
+            return Ok(None);
+        }
+        let parent_snapshot = self
+            .backend
+            .begin_snapshot_read_at_state_root(parent_state_root)?;
+        self.capture_v6_archive_layer(
+            archive.as_ref(),
+            block_number,
+            block_hash,
+            parent_state_root,
+            account_updates,
+            parent_snapshot.as_ref(),
+        )
+        .map(Some)
     }
 
     /// Builds a wipe-safe reverse flat diff layer for block `(block_number, block_hash)` executed
@@ -24618,6 +24759,17 @@ impl InlineMerkleV2CapacityRelief<'_> {
             CapacityReliefOutcome::Advanced => CapacityReliefOutcome::NoSealableBlocks,
             refused => refused,
         })
+    }
+
+    /// Whether an attached archive has room for the reverse diff of one more block. While it has
+    /// none, another attempt at the child would execute it only to be refused again.
+    pub fn archive_has_room(&self) -> Result<bool, StoreError> {
+        let staged = self
+            .store
+            .v6_archive_buf
+            .lock()
+            .map_err(|_| StoreError::LockError)?;
+        Ok(staged.check_has_room().is_ok())
     }
 
     /// The durable head as of creation or the last [`Self::relieve`].

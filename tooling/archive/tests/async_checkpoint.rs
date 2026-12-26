@@ -15,9 +15,15 @@ use std::{
     time::Duration,
 };
 
-use common::{load_genesis, sender_address, sender_key, sign};
+use common::{
+    full_sync::{FullSync, ServingNode},
+    load_genesis, sender_address, sender_key, sign,
+};
 use ethrex_archive::{ArchiveMode, RocksDbArchiveStore};
-use ethrex_blockchain::{Blockchain, error::ChainError, vm::StoreVmDatabase};
+use ethrex_blockchain::{
+    Blockchain, error::ChainError, fork_choice::apply_fork_choice_with_deep_reorg,
+    vm::StoreVmDatabase,
+};
 use ethrex_common::{
     Address, H160, H256, U256,
     constants::EMPTY_TRIE_HASH,
@@ -363,6 +369,38 @@ impl Node {
             .await
     }
 
+    /// Executes `block` and stores it, leaving the chain the node follows as it is.
+    fn validate(&self, block: &Block) {
+        self.blockchain
+            .add_block_pipeline(block.clone(), None)
+            .unwrap_or_else(|error| panic!("block {}: {error}", block.header.number));
+    }
+
+    /// Makes `head`, a block already executed, the head, as the Engine API does.
+    async fn switch_to(&self, head: &BlockHeader) {
+        apply_fork_choice_with_deep_reorg(
+            &self.blockchain,
+            head.hash(),
+            H256::zero(),
+            H256::zero(),
+        )
+        .await
+        .unwrap_or_else(|error| panic!("block {}: {error}", head.number));
+    }
+
+    /// Builds blocks on `parent` that send each of `values`, making each one the head.
+    async fn extend(&self, parent: &BlockHeader, values: &[u64]) -> Vec<Block> {
+        let mut blocks: Vec<Block> = Vec::new();
+        for value in values {
+            let parent = blocks.last().map_or(parent, |block| &block.header);
+            let block = self.build(parent, *value);
+            self.validate(&block);
+            self.switch_to(&block.header).await;
+            blocks.push(block);
+        }
+        blocks
+    }
+
     /// Imports blocks up to `tip`, each made the head.
     async fn advance_to(&mut self, tip: BlockNumber) {
         while self.head().number < tip {
@@ -423,6 +461,41 @@ fn balance_at(store: &Store, header: &BlockHeader) -> U256 {
         .expect("read account")
         .map(|account| account.balance)
         .unwrap_or_default()
+}
+
+/// Checks what [`RECEIVER`] had at every block of the chain made of `branches`, each its blocks
+/// and what they send, from block 1 on.
+fn assert_chain_reads_back(store: &Store, branches: &[(&[Block], &[u64])]) {
+    let mut expected = 0;
+    let mut number = 0;
+    for (blocks, values) in branches {
+        assert_eq!(blocks.len(), values.len());
+        for (block, value) in blocks.iter().zip(*values) {
+            number += 1;
+            expected += value;
+            assert_eq!(block.header.number, number);
+            assert_eq!(
+                balance_at(store, &block.header),
+                U256::from(expected),
+                "block {number}"
+            );
+        }
+    }
+}
+
+/// Seals the chain made of `branches` whole, and checks every state of it, all from the archive
+/// but the last, before and after a restart.
+async fn assert_chain_is_archived(node: Node, dir: &Path, branches: &[(&[Block], &[u64])]) {
+    let tip = branches.iter().map(|(blocks, _)| blocks.len() as u64).sum();
+    node.store.flush_all_cfs().expect("flush");
+    assert_eq!((durable(&node.store), node.archived()), (tip, Some(tip)));
+    assert_eq!(node.store.v6_archive_buffer_usage(), (0, 0));
+    assert_chain_reads_back(&node.store, branches);
+    node.store.shutdown().await.expect("shutdown");
+    drop(node);
+    let node = Node::open(dir, ArchiveMode::Sparse).await;
+    assert_eq!((durable(&node.store), node.archived()), (tip, Some(tip)));
+    assert_chain_reads_back(&node.store, branches);
 }
 
 fn build_block(store: &Store, parent: &BlockHeader, value: u64) -> Block {
@@ -900,4 +973,231 @@ async fn a_spent_archive_buffer_with_nothing_to_seal_refuses_the_block_for_now()
     node.import(block);
     node.forkchoice().await.expect("forkchoice");
     node.assert_every_state_reads_back();
+}
+
+/// A full sync whose chunks need more room than the archive buffer has SHALL run them again in
+/// smaller ones, none of which the reverse diffs of the blocks rolled back before get in the way
+/// of, down to a budget that holds a single block, and archive every block.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn full_sync_chunks_that_overrun_the_archive_buffer_end_up_archived() {
+    const VALUES: [u64; 8] = [1, 2, 3, 4, 5, 6, 7, 8];
+    let origin_dir = tempfile::tempdir().expect("temp dir");
+    let origin = Node::open(origin_dir.path(), ArchiveMode::Plain).await;
+    let blocks = origin.extend(origin.head(), &VALUES).await;
+    let layer = origin.store.v6_archive_buffer_usage().1 / VALUES.len();
+    assert!(layer > 0);
+    let peer = ServingNode::start(genesis(), &blocks).await;
+
+    for budget in [3 * layer, 1] {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let node = Node::open(dir.path(), ArchiveMode::Sparse).await;
+        node.store.set_v6_archive_buffer_bytes_for_test(budget);
+        let head = blocks[7].hash();
+        let sync = FullSync::from_peer(&node.store, &node.blockchain, &peer, head).await;
+        assert_eq!(sync.finish().await, Vec::<String>::new(), "{budget} bytes");
+        assert_eq!(node.store.get_latest_block_number().expect("head"), 8);
+        assert_eq!(
+            node.store.inline_merkle_v2_head_block().expect("head").1,
+            head
+        );
+        assert_chain_reads_back(&node.store, &[(&blocks, &VALUES)]);
+        assert_chain_is_archived(node, dir.path(), &[(&blocks, &VALUES)]).await;
+    }
+}
+
+/// With room for a single block, a sibling of the last block SHALL import before either is made
+/// canonical, SHALL become the head, and the chain SHALL go on from it, every block archived.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sibling_takes_over_although_the_archive_buffer_is_spent() {
+    let origin_dir = tempfile::tempdir().expect("temp dir");
+    let origin = Node::open(origin_dir.path(), ArchiveMode::Plain).await;
+    let common = origin.extend(origin.head(), &[1, 2, 3]).await;
+    let first = origin.extend(&common[2].header, &[4]).await;
+    let sibling = origin.extend(&common[2].header, &[40, 50, 60]).await;
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let node = Node::open(dir.path(), ArchiveMode::Sparse).await;
+    node.store.set_v6_archive_buffer_bytes_for_test(1);
+    // Without the checkpoint thread, only a refused block seals others.
+    let pause = node
+        .store
+        .pause_inline_merkle_v2_checkpoint_thread_for_test()
+        .await
+        .expect("pause");
+    for block in &common {
+        node.validate(block);
+        node.switch_to(&block.header).await;
+    }
+    node.validate(&first[0]);
+    let staged = node.store.v6_archive_buffer_usage();
+    assert_eq!(staged.0, 1);
+    node.validate(&sibling[0]);
+    assert_eq!(
+        node.store.v6_archive_buffer_usage(),
+        staged,
+        "EthrexDB does not hold the sibling yet, so nothing can seal it"
+    );
+    for block in &sibling {
+        node.validate(block);
+        node.switch_to(&block.header).await;
+        assert_eq!(node.store.v6_archive_buffer_usage().0, 1);
+    }
+    let chain: [(&[Block], &[u64]); 2] = [(&common, &[1, 2, 3]), (&sibling, &[40, 50, 60])];
+    assert_chain_reads_back(&node.store, &chain);
+    drop(pause);
+    assert_chain_is_archived(node, dir.path(), &chain).await;
+}
+
+/// A side fork above the canonical head that takes the whole archive buffer SHALL not keep the
+/// canonical chain from going on: neither its next block, nor the one after, which EthrexDB only
+/// takes by leaving the side fork for a moment.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_canonical_child_imports_although_a_side_fork_spent_the_archive_buffer() {
+    let origin_dir = tempfile::tempdir().expect("temp dir");
+    let origin = Node::open(origin_dir.path(), ArchiveMode::Plain).await;
+    let common = origin.extend(origin.head(), &[1, 2]).await;
+    let side = origin.extend(&common[1].header, &[30, 40, 50, 60]).await;
+    let canonical = origin.extend(&common[1].header, &[3, 4, 5]).await;
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let node = Node::open(dir.path(), ArchiveMode::Sparse).await;
+    let pause = node
+        .store
+        .pause_inline_merkle_v2_checkpoint_thread_for_test()
+        .await
+        .expect("pause");
+    for block in &common {
+        node.validate(block);
+        node.switch_to(&block.header).await;
+    }
+    let layer = node.store.v6_archive_buffer_usage().1 / 2;
+    node.store
+        .checkpoint_inline_merkle_v2_through(common[1].hash())
+        .expect("checkpoint");
+    for block in &side {
+        node.validate(block);
+    }
+    assert_eq!(node.store.v6_archive_buffer_usage().0, 4);
+    node.store.set_v6_archive_buffer_bytes_for_test(3 * layer);
+
+    let side_head = side[3].header.clone();
+    for block in &canonical[..2] {
+        node.validate(block);
+        assert_eq!(
+            node.store.inline_merkle_v2_head_block(),
+            Some((side_head.number, side_head.hash(), side_head.state_root)),
+            "nothing made the canonical chain go on yet"
+        );
+        assert_eq!(
+            node.store.v6_archive_buffer_usage().0,
+            4,
+            "those of the blocks EthrexDB holds, and no other"
+        );
+    }
+    for block in &canonical {
+        node.validate(block);
+        node.switch_to(&block.header).await;
+    }
+    let chain: [(&[Block], &[u64]); 2] = [(&common, &[1, 2]), (&canonical, &[3, 4, 5])];
+    assert_chain_reads_back(&node.store, &chain);
+    drop(pause);
+    assert_chain_is_archived(node, dir.path(), &chain).await;
+}
+
+/// A block that EthrexDB takes again while its reverse diff is still held SHALL be taken whatever
+/// the archive buffer holds, with no other block sealed or its reverse diff dropped for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_block_executed_again_takes_no_more_room() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let mut node = Node::open(dir.path(), ArchiveMode::Sparse).await;
+    node.advance_to(3).await;
+    let staged = node.store.v6_archive_buffer_usage();
+    assert_eq!(staged.0, 3);
+    let last = node.store.get_block_by_hash(node.head().hash()).await;
+    let last = last.expect("read").expect("stored");
+    let parent = node.header(2);
+    node.store
+        .rollback_inline_merkle_v2_to_block(parent.number, parent.hash(), parent.state_root)
+        .expect("rollback");
+    assert_eq!(
+        node.store.v6_archive_buffer_usage(),
+        staged,
+        "the reverse diff of a canonical block is kept"
+    );
+
+    node.store.set_v6_archive_buffer_bytes_for_test(1);
+    node.validate(&last);
+    assert_eq!(node.store.v6_archive_buffer_usage(), staged);
+    assert_eq!(durable(&node.store), 0);
+    node.store.flush_all_cfs().expect("flush");
+    assert_eq!(node.archived(), Some(3));
+    node.assert_every_state_reads_back();
+}
+
+/// A reorg that makes EthrexDB execute the blocks of its branch again SHALL do so however full
+/// the archive buffer is. The reverse diffs of the canonical blocks it leaves SHALL make way for
+/// the branch to go on, and be there again if the reorg is undone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reorg_replays_its_branch_although_the_archive_buffer_is_spent() {
+    let origin_dir = tempfile::tempdir().expect("temp dir");
+    let origin = Node::open(origin_dir.path(), ArchiveMode::Plain).await;
+    let common = origin.extend(origin.head(), &[1, 2]).await;
+    let left = origin.extend(&common[1].header, &[3, 4, 5, 6, 7, 8]).await;
+    let values = [30, 40, 50, 60, 70, 80];
+    let taken = origin.extend(&common[1].header, &values).await;
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let node = Node::open(dir.path(), ArchiveMode::Sparse).await;
+    let pause = node
+        .store
+        .pause_inline_merkle_v2_checkpoint_thread_for_test()
+        .await
+        .expect("pause");
+    for block in common.iter().chain(&left) {
+        node.validate(block);
+        node.switch_to(&block.header).await;
+    }
+    let layer = node.store.v6_archive_buffer_usage().1 / 8;
+    node.store
+        .checkpoint_inline_merkle_v2_through(common[1].hash())
+        .expect("checkpoint");
+    for block in &taken[..4] {
+        node.validate(block);
+    }
+    assert_eq!(node.store.v6_archive_buffer_usage().0, 6);
+
+    let reconcile = |head: &BlockHeader| {
+        let _branch = node.store.lock_v2_branch_mutation().expect("branch lock");
+        node.blockchain
+            .reconcile_v2_state_to_block(head)
+            .expect("replay");
+    };
+    node.store.set_v6_archive_buffer_bytes_for_test(1);
+    reconcile(&taken[3].header);
+    assert_eq!(node.store.v6_archive_buffer_usage().0, 6 + 4);
+
+    node.store.set_v6_archive_buffer_bytes_for_test(5 * layer);
+    node.validate(&taken[4]);
+    assert_eq!(node.store.v6_archive_buffer_usage().0, 5);
+
+    node.store.set_v6_archive_buffer_bytes_for_test(1);
+    reconcile(&left[5].header);
+    assert_eq!(node.store.v6_archive_buffer_usage().0, 6);
+    assert_chain_reads_back(
+        &node.store,
+        &[(&common, &[1, 2]), (&left, &[3, 4, 5, 6, 7, 8])],
+    );
+    node.store
+        .checkpoint_inline_merkle_v2_through(common[1].hash())
+        .expect("nothing to seal");
+
+    node.switch_to(&taken[4].header).await;
+    // The abandoned branch makes room for the next block.
+    node.validate(&taken[5]);
+    node.switch_to(&taken[5].header).await;
+    assert_eq!(node.store.v6_archive_buffer_usage().0, 1);
+    let chain: [(&[Block], &[u64]); 2] = [(&common, &[1, 2]), (&taken, &values)];
+    assert_chain_reads_back(&node.store, &chain);
+    drop(pause);
+    assert_chain_is_archived(node, dir.path(), &chain).await;
 }
