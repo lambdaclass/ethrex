@@ -58,6 +58,8 @@ pub const DEFAULT_DOWNLOAD_CONCURRENCY: usize = 8;
 const MAX_CHUNK_RETRIES: usize = 8;
 /// Hard cap on remote manifest JSON size (64 MiB) to prevent unbounded allocation.
 const MAX_MANIFEST_BYTES: usize = 64 * 1024 * 1024;
+/// Redirects one request may go through.
+const MAX_REDIRECTS: usize = 5;
 /// Tail window of full block bodies retained in the minimal bootstrap sidecar.
 pub const BOOTSTRAP_BODY_TAIL_BLOCKS: u64 = 256;
 /// Tail window of block receipts retained in the minimal bootstrap sidecar.
@@ -1080,7 +1082,8 @@ fn join_artifact_key(manifest_url: &str, object_key: &str) -> Result<String, Sto
 }
 
 /// The HTTP client to restore a snapshot with. A server that stops answering fails a request
-/// instead of holding it forever.
+/// instead of holding it forever, and one that redirects it to another origin fails it too: what
+/// [`resolve_artifact_url`] refuses, a redirect does not get to do.
 pub fn snapshot_http_client(concurrency: usize) -> Result<reqwest::Client, StoreError> {
     http_client(concurrency, CONNECT_TIMEOUT, READ_TIMEOUT)
 }
@@ -1094,8 +1097,26 @@ fn http_client(
         .pool_max_idle_per_host(concurrency.clamp(2, 32))
         .connect_timeout(connect_timeout)
         .read_timeout(read_timeout)
+        .redirect(same_origin_redirects())
         .build()
         .map_err(|e| StoreError::Custom(format!("failed to build HTTP client: {e}")))
+}
+
+/// Follows a few redirects, each only to the scheme, host and port the request was made to.
+fn same_origin_redirects() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        let target = attempt.url().as_str();
+        let refusal = match attempt.previous() {
+            [requested, ..] if !is_same_http_origin(requested.as_str(), target) => {
+                format!("refusing the redirect of {requested} to another origin: {target}")
+            }
+            hops if hops.len() > MAX_REDIRECTS => format!("too many redirects, up to {target}"),
+            _ => return attempt.follow(),
+        };
+        // The request's error says only that it was redirected.
+        warn!("{refusal}");
+        attempt.error(refusal)
+    })
 }
 
 /// Fetches and parses a [`SnapshotManifest`] from `http://`, `https://`, or `file://`.
@@ -2887,6 +2908,122 @@ mod tests {
                 .expect_err("no manifest");
             server.abort();
         }
+    }
+
+    /// Serves `body` at `/file` and answers `/moved/<url>` with a redirect to `<url>`, counting the
+    /// requests. Returns the origin.
+    async fn redirecting_server(
+        body: &'static [u8],
+    ) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let origin = format!("http://{}", listener.local_addr().expect("addr"));
+        let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = requests.clone();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    let mut byte = [0u8];
+                    if socket.read(&mut byte).await.unwrap_or(0) == 0 {
+                        break;
+                    }
+                    request.extend(byte);
+                }
+                let request = String::from_utf8(request).expect("ASCII");
+                let path = request.split(' ').nth(1).unwrap_or_default();
+                let head = match path.strip_prefix("/moved/") {
+                    Some(target) => {
+                        format!("HTTP/1.1 302 Found\r\nLocation: {target}\r\nContent-Length: 0")
+                    }
+                    None => format!("HTTP/1.1 200 OK\r\nContent-Length: {}", body.len()),
+                };
+                let mut reply = format!("{head}\r\nConnection: close\r\n\r\n").into_bytes();
+                if !path.starts_with("/moved/") && !request.starts_with("HEAD") {
+                    reply.extend(body);
+                }
+                let _ = socket.write_all(&reply).await;
+            }
+        });
+        (origin, requests)
+    }
+
+    /// A redirect SHALL be followed only to the scheme, host and port the request was made to,
+    /// for the manifest and for artifacts alike, and no other server SHALL see a request.
+    #[tokio::test]
+    async fn a_redirect_does_not_lead_to_another_origin() {
+        use std::sync::atomic::Ordering;
+
+        const MANIFEST: &[u8] =
+            br#"{"schema_version":1,"network":"mainnet","updated_at":"2026-01-01T00:00:00Z"}"#;
+        let (origin, requests) = redirecting_server(MANIFEST).await;
+        let (elsewhere, reached) = redirecting_server(MANIFEST).await;
+        let client = snapshot_http_client(1).expect("client");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("artifact");
+        let digest = hex::encode(Sha256::digest(MANIFEST));
+        let fetch = async |url: &str| {
+            let _ = fs::remove_file(&file);
+            let manifest = fetch_manifest(&client, url, Some(&digest)).await;
+            let artifact = stream_verified_artifact(
+                &client,
+                url,
+                MANIFEST.len() as u64,
+                &digest,
+                ArtifactSink::RawFile(file.clone()),
+                DownloadConfig::default(),
+            )
+            .await;
+            assert_eq!(artifact.is_ok(), file.is_file());
+            (
+                manifest.map(|_| ()).map_err(|error| error.to_string()),
+                artifact.map(|_| ()).map_err(|error| error.to_string()),
+            )
+        };
+
+        let direct = format!("{origin}/file");
+        assert_eq!(fetch(&direct).await, (Ok(()), Ok(())));
+        for followed in [
+            format!("{origin}/moved//file"),
+            format!("{origin}/moved/{origin}/file"),
+            format!("{origin}{}/file", "/moved/".repeat(MAX_REDIRECTS)),
+        ] {
+            assert_eq!(fetch(&followed).await, (Ok(()), Ok(())), "{followed}");
+        }
+
+        let port = origin.rsplit(':').next().expect("a port");
+        for refused in [
+            format!("{origin}/moved/{elsewhere}/file"),
+            // By way of the same origin, and back to it.
+            format!("{origin}/moved//moved/{elsewhere}/file"),
+            format!("{origin}/moved/{elsewhere}/moved/{origin}/file"),
+            // Another host and another scheme, on the same port.
+            format!("{origin}/moved/http://localhost:{port}/file"),
+            format!("{origin}/moved/https://127.0.0.1:{port}/file"),
+            format!("{origin}{}/file", "/moved/".repeat(MAX_REDIRECTS + 1)),
+        ] {
+            let before = requests.load(Ordering::SeqCst);
+            let (manifest, artifact) = fetch(&refused).await;
+            for error in [manifest, artifact] {
+                let error = error.expect_err(&refused);
+                assert!(error.contains("redirect"), "{refused}: {error}");
+            }
+            assert_ne!(requests.load(Ordering::SeqCst), before);
+        }
+        assert_eq!(
+            reached.load(Ordering::SeqCst),
+            0,
+            "another origin was asked"
+        );
+        // A downgrade, as no test here serves TLS.
+        assert!(!is_same_http_origin(
+            "https://host/file",
+            "http://host/file"
+        ));
     }
 
     #[test]
