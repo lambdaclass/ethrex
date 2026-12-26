@@ -85,7 +85,7 @@ pub mod trie_handoff;
 pub mod utils;
 pub mod witness_cache;
 
-pub use api::{CfStats, SaveHotPagesOutcome, SpeculativeBatchResult, SstFilterProbe, StorageStats};
+pub use api::{SaveHotPagesOutcome, SpeculativeBatchResult, SstFilterProbe, StorageStats};
 pub use backend::pure_rust_history::{
     CHAIN_HISTORY_SUBDIR, PureRustHistoryHealth, TRANSITION_TRASH_CHAIN_HISTORY_SUBDIR,
     inspect_pure_rust_history_readonly, is_pure_rust_history_init_dirname,

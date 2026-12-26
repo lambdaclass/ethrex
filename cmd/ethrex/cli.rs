@@ -1720,9 +1720,7 @@ impl Subcommand {
                         .map(ethrex_storage::StoreConfig::with_history_cache_size)
                         .unwrap_or_default()
                 };
-                // Carry the pre-removal backend decision through `--removedb` so wiping an
-                // existing EthrexDB datadir does not silently switch to RocksDB on empty-dir
-                // re-detection.
+                // Preserve the selected backend across --removedb.
                 let resolved_backend = opts
                     .storage_backend
                     .map(StorageBackendArg::as_str)
@@ -1789,7 +1787,7 @@ impl Subcommand {
                 }
                 // Validate `--export-bal` up front (and when `--removedb` is requested, re-capture
                 // persisted external CodeSlab exclusions + re-validate STRICTLY UNDER BOTH
-                // `DatadirLock` and the native RocksDB `LOCK` immediately before wiping a single
+                // `DatadirLock` and the native history `LOCK` immediately before wiping a single
                 // file so no concurrent writer can swap bindings in the pre-wipe window!).
                 if let Some(bal_out) = export_bal.as_deref() {
                     validate_export_output_path(
@@ -2521,7 +2519,7 @@ where
     }
     // Run the authoritative pre-wipe discovery & validation hook strictly AFTER interactive
     // confirmation and immediately before deletion (while BOTH `DatadirLock` and the native
-    // RocksDB `LOCK` + managed slab guards are held).
+    // history `LOCK` + managed slab guards are held).
     pre_wipe_hook(datadir)?;
     crate::labs_self_heal::wipe_db_state_for_explicit_removedb_with_guards(&lock, guards).map_err(
         |e| {
@@ -3301,7 +3299,7 @@ async fn import_chain_v2_bounded(
             )
             .await
         {
-            // FCU was attempted: require positive evidence from RocksDB's durable head before
+            // FCU was attempted: require positive evidence from the durable chain history head before
             // rolling EthrexDB back so we never undo an already-committed canonical FCU or
             // silently act on an ambiguous durability read.
             match store.durable_canonical_head_hash().await {

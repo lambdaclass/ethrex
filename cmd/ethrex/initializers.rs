@@ -177,7 +177,7 @@ pub(crate) fn spawn_datadir_size_collector(
     });
 }
 
-/// Export the history backfill frontier.
+/// Export the history backfill frontier and cache accounting.
 pub(crate) fn spawn_history_metrics_collector(
     store: Store,
     tracker: &TaskTracker,
@@ -187,6 +187,12 @@ pub(crate) fn spawn_history_metrics_collector(
 
     tracker.spawn(async move {
         loop {
+            if let Some(stats) = store.storage_stats() {
+                METRICS_DB.set_history_cache(
+                    stats.block_cache_usage_bytes,
+                    stats.block_cache_capacity_bytes,
+                );
+            }
             if let Ok(frontier) = store.get_earliest_block_number().await {
                 METRICS_DB.set_backfill_frontier(frontier);
             }

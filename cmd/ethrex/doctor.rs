@@ -426,7 +426,7 @@ pub fn collect_doctor_report(inputs: &DoctorInputs) -> DoctorReport {
                     && effective_opts.snap_version == ethrex_p2p::sync::SnapVersion::V2
                 {
                     config_errors.push(
-                        "storage backend 'ethrexdb-pure' does not yet support --snap-version 2 (Snap/2 flat staging still uses RocksDB); use --snap-version auto or --snap-version 1"
+                        "storage backend 'ethrexdb-pure' does not yet support --snap-version 2 (Snap/2 flat staging is memory-only); use --snap-version auto or --snap-version 1"
                             .to_string(),
                     );
                 }
@@ -724,7 +724,7 @@ fn evaluate_deprecated_env_vars(report: &DeprecatedEnvReport) -> DoctorCheck {
         )
     } else {
         format!(
-            "{} legacy RocksDB tuning environment variable(s) set (scheduled for removal when RocksDB support is retired)",
+            "{} legacy RocksDB tuning environment variable(s) set (ignored by EthrexDB)",
             report.active.len()
         )
     };
@@ -1318,17 +1318,10 @@ fn check_datadir(
                 size_bytes: None,
             });
             if has_ethrexdb_state_file && !pending_pre_open_wipe {
-                if effective_backend == Some("ethrexdb-pure") {
+                if matches!(effective_backend, Some("ethrexdb-pure" | "ethrexdb")) {
                     status = CheckStatus::Error;
                     details.push(format!(
                         "pure-Rust chain_history/ missing beside existing {ETHREXDB_STATE_FILENAME}; startup will refuse to open"
-                    ));
-                } else if effective_backend == Some("ethrexdb")
-                    && !artifact_dir.join("CURRENT").is_file()
-                {
-                    status = CheckStatus::Error;
-                    details.push(format!(
-                        "RocksDB CURRENT missing beside existing {ETHREXDB_STATE_FILENAME}; startup will refuse to open without a history sidecar"
                     ));
                 }
             }

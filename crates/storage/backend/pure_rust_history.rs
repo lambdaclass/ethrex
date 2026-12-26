@@ -3126,7 +3126,6 @@ impl EthrexDbChainHistory {
         })
     }
 
-    #[cfg(test)]
     pub(crate) fn value_cache_stats(&self) -> (usize, usize) {
         let guard = self
             .inner
@@ -3137,7 +3136,6 @@ impl EthrexDbChainHistory {
         (guard.used_bytes, guard.max_bytes)
     }
 
-    #[cfg(test)]
     pub(crate) fn sst_block_cache_stats(&self) -> (usize, usize) {
         self.inner.ssts.block_cache_stats()
     }
@@ -4038,6 +4036,15 @@ impl PureRustHistoryInner {
 }
 
 impl StorageBackend for EthrexDbChainHistory {
+    fn db_stats(&self) -> Option<crate::api::StorageStats> {
+        let (values, value_limit) = self.value_cache_stats();
+        let (blocks, block_limit) = self.sst_block_cache_stats();
+        Some(crate::api::StorageStats {
+            block_cache_usage_bytes: values.saturating_add(blocks) as u64,
+            block_cache_capacity_bytes: value_limit.saturating_add(block_limit) as u64,
+        })
+    }
+
     fn clear_table(&self, table: &'static str) -> Result<(), StoreError> {
         match route_table(table)? {
             TableRoute::EmptyNoOp => Ok(()),
@@ -10758,6 +10765,10 @@ mod tests {
             assert_eq!(v[0], i as u8);
         }
         let (used, max) = db.value_cache_stats();
+        let (sst_used, sst_max) = db.sst_block_cache_stats();
+        let stats = db.db_stats().expect("history cache stats");
+        assert_eq!(stats.block_cache_usage_bytes, (used + sst_used) as u64);
+        assert_eq!(stats.block_cache_capacity_bytes, (max + sst_max) as u64);
         assert!(
             used <= max && max == MIN_VALUE_CACHE_BYTES,
             "cold value cache exceeded budget: used={used} max={max}"

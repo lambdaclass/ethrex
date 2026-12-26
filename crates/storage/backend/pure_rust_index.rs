@@ -1175,7 +1175,6 @@ impl SstReaderPool {
     }
 
     /// Returns `(used_bytes, max_bytes)` for the bounded decoded SST data-block cache.
-    #[cfg(test)]
     pub(super) fn block_cache_stats(&self) -> (usize, usize) {
         let guard = self.blocks.lock().unwrap_or_else(|e| e.into_inner());
         (guard.used_bytes, guard.max_bytes)

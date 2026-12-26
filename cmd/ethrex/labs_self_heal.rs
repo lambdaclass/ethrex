@@ -7,18 +7,10 @@
 //! mid-wipe `SIGKILL`s always resume cleanly on the next startup, and strictly preserve node
 //! identity, secrets, configuration, and application logs (`jwt.hex`, `node.key`, `nodekey`,
 //! `node_config.json`, `peers*`, `ethrex_*.log`, `.ethrex_datadir.lock`):
-//! - **Default L1 snap sync (Linux `--features ethrexdb`, non-L2, non-`--dev`):** a new datadir
-//!   uses `ethrexdb` with [`COMPILED_DATA_EPOCH`]. An existing RocksDB datadir is opened in place
-//!   and is replaced only with `ETHREX_AUTO_RESET_ON_MISMATCH=1`. On EthrexDB datadirs, data-epoch
-//!   changes and corruption/crash-loop self-healing reset by default (opt-out via
-//!   `ETHREX_AUTO_RESET_ON_MISMATCH=0` and `ETHREX_AUTO_RESET_ON_CORRUPT=0`).
-//! - **Full sync (`--syncmode full`, archive included):** never reset automatically, not even with
-//!   `ETHREX_AUTO_RESET_ON_MISMATCH=1`. This also covers a datadir that ran in full mode before:
-//!   the recorded sync mode says so or, for a RocksDB datadir without one (v34 and earlier), the
-//!   body of block 1, which snap sync does not download.
-//! - **`--dev` and explicit backend flags:** reset only with `ETHREX_AUTO_RESET_ON_MISMATCH=1`.
-//! - When `--storage-backend` is omitted in `--syncmode full` or `--dev`, existing RocksDB or
-//!   EthrexDB datadirs are auto-detected and opened in place.
+//! - Fresh persistent nodes use `ethrexdb-pure`. Legacy RocksDB files are refused.
+//! - Default L1 snap sync uses [`COMPILED_DATA_EPOCH`]. Opt out of mismatch and corruption
+//!   recovery with `ETHREX_AUTO_RESET_ON_MISMATCH=0` and `ETHREX_AUTO_RESET_ON_CORRUPT=0`.
+//! - Full sync and archive data are protected from automatic resets.
 //! - **Protected errors** (newer-schema downgrade, wrong network / chain ID, concurrent DB lock,
 //!   config/env errors, permission / read-only / disk-full / OOM / FD-exhaustion errors) NEVER
 //!   increment `ethrex_boot_failures.json` and NEVER wipe the database.
@@ -480,7 +472,7 @@ pub fn assess_datadir_transition_readonly(
                     {
                         return Ok(DatadirTransitionAssessment::Refused {
                             reason: format!(
-                                "existing RocksDB in {} has chain_id={cid}, mismatching configured chain_id={}",
+                                "existing chain history in {} has chain_id={cid}, mismatching configured chain_id={}",
                                 datadir.display(),
                                 expected.chain_id
                             ),
@@ -491,7 +483,7 @@ pub fn assess_datadir_transition_readonly(
                     {
                         return Ok(DatadirTransitionAssessment::Refused {
                             reason: format!(
-                                "existing RocksDB in {} has genesis={ghash:#x}, mismatching configured genesis={:#x}",
+                                "existing chain history in {} has genesis={ghash:#x}, mismatching configured genesis={:#x}",
                                 datadir.display(),
                                 expected.genesis_hash
                             ),
@@ -502,7 +494,7 @@ pub fn assess_datadir_transition_readonly(
                     {
                         return Ok(DatadirTransitionAssessment::Refused {
                             reason: format!(
-                                "failed to verify RocksDB chain_id in {}: {err}",
+                                "failed to verify chain history chain_id in {}: {err}",
                                 datadir.display()
                             ),
                         });
@@ -512,7 +504,7 @@ pub fn assess_datadir_transition_readonly(
                     {
                         return Ok(DatadirTransitionAssessment::Refused {
                             reason: format!(
-                                "failed to verify RocksDB genesis_hash in {}: {err}",
+                                "failed to verify chain history genesis_hash in {}: {err}",
                                 datadir.display()
                             ),
                         });
@@ -521,7 +513,7 @@ pub fn assess_datadir_transition_readonly(
                 Err(err) if !is_interrupted_wipe_remnant_error(&err) => {
                     return Ok(DatadirTransitionAssessment::Refused {
                         reason: format!(
-                            "failed to inspect RocksDB identity in {}: {err}",
+                            "failed to inspect chain history identity in {}: {err}",
                             datadir.display()
                         ),
                     });
@@ -781,7 +773,7 @@ pub fn assess_datadir_transition_readonly(
     let mut stored_genesis: Option<ethrex_common::H256> = None;
 
     if let Some(expected) = expected_identity {
-        // 3) Authoritative read-only RocksDB identity check.
+        // 3) Authoritative read-only chain history identity check.
         //    Preserves operational/decode errors on canonical genesis regardless of
         //    `--skip-genesis-validation` (only the configured-genesis equality comparison is
         //    waived by `--skip-genesis-validation`).
@@ -792,7 +784,7 @@ pub fn assess_datadir_transition_readonly(
                         if !skip_genesis_validation && db_cid != expected.chain_id {
                             return Ok(DatadirTransitionAssessment::Refused {
                                 reason: format!(
-                                    "datadir {} RocksDB records chain_id={db_cid}, mismatching configured chain_id={}",
+                                    "datadir {} chain history records chain_id={db_cid}, mismatching configured chain_id={}",
                                     datadir.display(),
                                     expected.chain_id
                                 ),
@@ -807,7 +799,7 @@ pub fn assess_datadir_transition_readonly(
                             {
                                 return Ok(DatadirTransitionAssessment::PendingReset {
                                     reason: format!(
-                                        "datadir {} RocksDB ChainConfig appears corrupt ({err}); startup will auto-reset (auto_reset_on_corrupt=true)",
+                                        "datadir {} chain history ChainConfig appears corrupt ({err}); startup will auto-reset (auto_reset_on_corrupt=true)",
                                         datadir.display()
                                     ),
                                     pre_open_wipe: false,
@@ -815,7 +807,7 @@ pub fn assess_datadir_transition_readonly(
                             }
                             return Ok(DatadirTransitionAssessment::Refused {
                                 reason: format!(
-                                    "datadir {} RocksDB ChainConfig inspection failed: {err}",
+                                    "datadir {} chain history ChainConfig inspection failed: {err}",
                                     datadir.display()
                                 ),
                             });
@@ -828,7 +820,7 @@ pub fn assess_datadir_transition_readonly(
                         if !skip_genesis_validation && db_ghash != expected.genesis_hash {
                             return Ok(DatadirTransitionAssessment::Refused {
                                 reason: format!(
-                                    "datadir {} RocksDB records genesis={db_ghash:#x}, mismatching configured genesis={:#x}",
+                                    "datadir {} chain history records genesis={db_ghash:#x}, mismatching configured genesis={:#x}",
                                     datadir.display(),
                                     expected.genesis_hash
                                 ),
@@ -842,7 +834,7 @@ pub fn assess_datadir_transition_readonly(
                         {
                             return Ok(DatadirTransitionAssessment::PendingReset {
                                 reason: format!(
-                                    "datadir {} RocksDB canonical genesis read failed with corruption ({err}); startup will auto-reset (auto_reset_on_corrupt=true)",
+                                    "datadir {} chain history canonical genesis read failed with corruption ({err}); startup will auto-reset (auto_reset_on_corrupt=true)",
                                     datadir.display()
                                 ),
                                 pre_open_wipe: false,
@@ -850,7 +842,7 @@ pub fn assess_datadir_transition_readonly(
                         }
                         return Ok(DatadirTransitionAssessment::Refused {
                             reason: format!(
-                                "datadir {} RocksDB canonical genesis inspection failed: {err}",
+                                "datadir {} chain history canonical genesis inspection failed: {err}",
                                 datadir.display()
                             ),
                         });
@@ -861,7 +853,7 @@ pub fn assess_datadir_transition_readonly(
                 if is_rocksdb_read_only_corruption_error(&err) && can_auto_reset_corrupt_open() {
                     return Ok(DatadirTransitionAssessment::PendingReset {
                         reason: format!(
-                            "datadir {} RocksDB open failed with corruption ({err}); startup will auto-reset (auto_reset_on_corrupt=true)",
+                            "datadir {} chain history open failed with corruption ({err}); startup will auto-reset (auto_reset_on_corrupt=true)",
                             datadir.display()
                         ),
                         pre_open_wipe: false,
@@ -869,14 +861,14 @@ pub fn assess_datadir_transition_readonly(
                 }
                 return Ok(DatadirTransitionAssessment::Refused {
                     reason: format!(
-                        "datadir {} RocksDB read-only open failed: {err}",
+                        "datadir {} chain history read-only open failed: {err}",
                         datadir.display()
                     ),
                 });
             }
         }
 
-        // 3b) Authoritative read-only RocksDB genesis header, durable head recovery
+        // 3b) Authoritative read-only chain history genesis header, durable head recovery
         //     (`FLUSHED_UPTO_KEY` walk), and forkchoice pointer (`Safe`/`Finalized`) check
         //     (mirrors `Store::add_initial_state_inner` + `Store::anchor_to_durable_head`, applies
         //     regardless of `--skip-genesis-validation`).
@@ -888,7 +880,7 @@ pub fn assess_datadir_transition_readonly(
                 if is_auto_resettable_open_error(&err) && can_auto_reset_corrupt_open() {
                     return Ok(DatadirTransitionAssessment::PendingReset {
                         reason: format!(
-                            "datadir {} RocksDB genesis/durable-head validation failed with corruption ({err}); startup will auto-reset (auto_reset_on_corrupt=true)",
+                            "datadir {} chain history genesis/durable-head validation failed with corruption ({err}); startup will auto-reset (auto_reset_on_corrupt=true)",
                             datadir.display()
                         ),
                         pre_open_wipe: false,
@@ -896,7 +888,7 @@ pub fn assess_datadir_transition_readonly(
                 }
                 return Ok(DatadirTransitionAssessment::Refused {
                     reason: format!(
-                        "datadir {} RocksDB genesis/durable-head validation failed: {err}",
+                        "datadir {} chain history genesis/durable-head validation failed: {err}",
                         datadir.display()
                     ),
                 });
@@ -3204,7 +3196,7 @@ fn prepare_datadir_internal(
             let layout = ethrex_storage::inspect_datadir_layout(datadir)?;
             if layout.has_rocksdb_files {
                 return Err(StoreError::Custom(format!(
-                    "datadir {} contains RocksDB files; refusing to open with pure-Rust ethrexdb-pure backend (select --storage-backend ethrexdb or start with a fresh datadir)",
+                    "datadir {} contains RocksDB files; refusing to open with pure-Rust ethrexdb-pure backend (start with a fresh datadir)",
                     datadir.display()
                 )));
             }

@@ -248,9 +248,9 @@ struct PivotInstallManifest {
     prev_state_root: [u8; 32],
     #[serde(default = "default_true")]
     has_prev: bool,
-    /// RocksDB durable canonical `(block_number, block_hash)` observed immediately before this
+    /// chain history durable canonical `(block_number, block_hash)` observed immediately before this
     /// pivot installation was staged. Used to reject false "committed" classification when a
-    /// recovery pivot targets an already-canonical ancestor and fails before rewinding RocksDB.
+    /// recovery pivot targets an already-canonical ancestor and fails before rewinding chain history.
     #[serde(default)]
     pre_install_rocks_head: Option<(u64, [u8; 32])>,
 }
@@ -964,7 +964,7 @@ fn is_pivot_manifest_committed<H: ChainHistoryStore>(
 }
 
 /// Inspects any on-disk pivot installation manifest. Returns `Ok(true)` when no uncommitted pivot
-/// installation is active (cleaning up a stranded manifest + `.prev` backup if RocksDB already
+/// installation is active (cleaning up a stranded manifest + `.prev` backup if chain history already
 /// committed the pivot or a canonical descendant), or `Ok(false)` when an uncommitted pivot
 /// installation is genuinely still in progress.
 fn path_try_exists(path: &Path, context: &str) -> Result<bool, StoreError> {
@@ -1177,7 +1177,7 @@ fn recover_incomplete_pivot_installation<H: ChainHistoryStore>(
             target_block = manifest.target_block_number,
             target_hash = %target_hash,
             phase = %manifest.phase,
-            "Recovering completed pivot installation: RocksDB and live ethrexdb.dat reached target; keeping new ethrexdb.dat"
+            "Recovering completed pivot installation: chain history and live ethrexdb.dat reached target; keeping new ethrexdb.dat"
         );
         return remove_pivot_recovery_files(dir, None, || {});
     }
@@ -1187,7 +1187,7 @@ fn recover_incomplete_pivot_installation<H: ChainHistoryStore>(
         target_hash = %target_hash,
         rocks_head = ?history_head,
         phase = %manifest.phase,
-        "Recovering incomplete pivot installation: RocksDB did not reach target; restoring previous ethrexdb generation"
+        "Recovering incomplete pivot installation: chain history did not reach target; restoring previous ethrexdb generation"
     );
     let expected_prev = BlockId {
         number: manifest.prev_block_number,
@@ -3213,7 +3213,7 @@ fn probe_dir_writable(dir: &Path, label: &str) -> Result<(), StoreError> {
 }
 
 /// Returns normalized external CodeSlab paths (from BOTH `ETHREXDB_CODE_SLAB_PATH` AND any
-/// previously persisted external binding in RocksDB `MISC_VALUES`) plus their `.cidx` and
+/// previously persisted external binding in chain history `MISC_VALUES`) plus their `.cidx` and
 /// `.cidx.tmp` sibling index paths, so CLI preflight can reject collisions with
 fn is_directory_form_path_str(raw: &str) -> bool {
     raw.is_empty()
@@ -6036,7 +6036,7 @@ fn open_existing_database_with_mode(
 }
 
 /// Retained pre-pivot live database handle and its conservative `sealed_rollback_floor` while
-/// a staged pivot installation is pending RocksDB canonical publication.
+/// a staged pivot installation is pending chain history canonical publication.
 ///
 /// Only populated when `.prev` was created by hard-linking `ethrexdb.dat` (so `store`'s open
 /// file descriptor references the exact restored inode on rollback, never an unlinked file).
@@ -6382,7 +6382,7 @@ pub struct EthrexDbHybridBackend<H: ChainHistoryStore = EthrexDbChainHistory> {
     /// cleanly on error.
     ckpt_lock: Mutex<()>,
     /// Shared Format v2 branch-mutation and canonical-publication lock. Serializes execution,
-    /// reconciliation, rollback, FCU canonical RocksDB commits, and checkpoint target selection.
+    /// reconciliation, rollback, FCU canonical chain history commits, and checkpoint target selection.
     v2_branch_lock: V2BranchLock,
     /// Target block number of the currently in-flight `checkpoint_through` (0 when idle).
     /// Combined with `durable_head().block.number` and `sealed_rollback_floor`, this keeps
@@ -6414,7 +6414,7 @@ pub struct EthrexDbHybridBackend<H: ChainHistoryStore = EthrexDbChainHistory> {
     #[cfg(any(test, feature = "testing"))]
     snapshot_open_hook: Mutex<Option<SnapshotOpenHook>>,
     /// Retained pre-pivot `Arc<EthrexStateStore>` + `sealed_rollback_floor` while a hard-linked
-    /// staged pivot installation is pending RocksDB canonical publication.
+    /// staged pivot installation is pending chain history canonical publication.
     /// Leaf lock: never acquire any other lock while holding `pending_prev_store`.
     pending_prev_store: Mutex<Option<PendingPrevStore>>,
     ira_pins: Arc<IraPinMetrics>,
@@ -7269,8 +7269,8 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
         // the internal rollback floor never drift apart with hidden pending-sealed overlays.
         let async_ckpt = false;
         // Always disable automatic speculative checkpointing in the hybrid backend so EthrexDB's
-        // durable base can NEVER advance ahead of RocksDB's durable canonical metadata/code or
-        // bypass explicit CodeSlab + RocksDB WAL fsync barriers.
+        // durable base can NEVER advance ahead of chain history's durable canonical metadata/code or
+        // bypass explicit CodeSlab + chain history WAL fsync barriers.
         let auto_ckpt = false;
         // Keep the unsealed rollback window at the full ring capacity (`ring_capacity - 1`) so
         // speculative execution never seals overlays early and FCU's checkpoint lag always stays
@@ -8990,7 +8990,7 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
         Ok(held.then_some(hash))
     }
 
-    /// Reads the durable canonical target from RocksDB while the caller holds `v2_branch_lock`
+    /// Reads the durable canonical target from chain history while the caller holds `v2_branch_lock`
     /// (preventing concurrent FCU canonical metadata writes), verifying that the target block's
     /// `HEADERS` row exists, is not an unexecuted ACCEPTED stash, and is materialized in EthrexDB
     /// above `durable_head`.
@@ -10230,10 +10230,10 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
             .map_err(|_| StoreError::LockError)?;
         let mut excl_fence = self.pub_fence.acquire_exclusive()?;
 
-        // If an earlier pivot installation failed after the live swap but before RocksDB
+        // If an earlier pivot installation failed after the live swap but before chain history
         // canonical finalization, preserve the original `.prev` backup and recorded `prev_*`
         // metadata so a retry can never overwrite the recoverable generation with an uncommitted
-        // pivot. Require BOTH RocksDB AND the live EthrexDB state to match the prior manifest's
+        // pivot. Require BOTH chain history AND the live EthrexDB state to match the prior manifest's
         // target before considering it committed (P0-1).
         let mut pending_manifest: Option<PivotInstallManifest> = None;
         if path_try_exists(
@@ -15474,10 +15474,10 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
         // its sidecar save cannot deadlock against `pub_fence(exclusive)`.
         let _sflt_pause = self.auto_sflt.pause_and_join();
         // Strict lock order: ckpt_lock -> v2_branch_lock -> pub_fence(exclusive).
-        // Holding `v2_branch_lock` + `pub_fence(exclusive)` across the durable flush, RocksDB
-        // checkpoint, and `ethrexdb.dat` copy guarantees that canonical RocksDB metadata and
+        // Holding `v2_branch_lock` + `pub_fence(exclusive)` across the durable flush, chain history
+        // checkpoint, and `ethrexdb.dat` copy guarantees that canonical chain history metadata and
         // EthrexDB's durable head are captured at the exact same atomic block boundary (no FCU
-        // can interleave between sealing and RocksDB checkpointing).
+        // can interleave between sealing and chain history checkpointing).
         let _ckpt_guard = self
             .ckpt_lock
             .lock()
@@ -19005,7 +19005,7 @@ mod tests {
         )
         .expect("open hybrid backend with code slab");
 
-        // 1. Code written ONLY to CodeSlab (no ACCOUNT_CODE_METADATA row in RocksDB) must be
+        // 1. Code written ONLY to CodeSlab (no ACCOUNT_CODE_METADATA row in chain history) must be
         //    served via `StorageBackend` pinned metadata lookups (the `Store::get_code_metadata` path).
         let slab_code =
             ethrex_common::Bytes::from_static(b"\x60\x2a\x60\x00\x52\x60\x20\x60\x00\xf3");
@@ -19031,7 +19031,7 @@ mod tests {
         assert_eq!(seen_backend.as_deref(), Some(expected_slab_len.as_slice()));
 
         // `get_pinned_no_cache_with` must not populate CodeSlab's cache on metadata lookups;
-        // a slab-only code without a RocksDB metadata row returns `false` on the no-cache path.
+        // a slab-only code without a chain history metadata row returns `false` on the no-cache path.
         assert!(
             !backend
                 .get_pinned_no_cache_with(ACCOUNT_CODE_METADATA, slab_hash.as_bytes(), &mut |_| {})
@@ -19075,7 +19075,7 @@ mod tests {
         );
         assert_eq!(seen_7702.as_deref(), Some(23u64.to_be_bytes().as_slice()));
 
-        // 2. Legacy metadata present ONLY in RocksDB (absent from CodeSlab) must still fall back.
+        // 2. Legacy metadata present ONLY in chain history (absent from CodeSlab) must still fall back.
         let legacy_hash = ethrex_common::H256::repeat_byte(0xab);
         let legacy_len = 1337u64.to_be_bytes();
         let mut tx2 = backend.begin_write().expect("begin_write legacy");
@@ -19104,8 +19104,8 @@ mod tests {
         assert_eq!(seen_legacy_nc.as_deref(), Some(legacy_len.as_slice()));
 
         // 3. Read views & snapshots serve CodeSlab-owned metadata symmetrically (matching
-        //    `ACCOUNT_CODES` content-addressed semantics) with zero redundant RocksDB writes,
-        //    while legacy-only RocksDB metadata preserves RocksDB MVCC snapshot isolation.
+        //    `ACCOUNT_CODES` content-addressed semantics) with zero redundant chain history writes,
+        //    while legacy-only chain history metadata preserves chain history MVCC snapshot isolation.
         let view = backend.begin_read().expect("begin_read");
         assert_eq!(
             view.get(ACCOUNT_CODE_METADATA, slab_hash.as_bytes())
@@ -19163,7 +19163,7 @@ mod tests {
         )
         .expect("put post snap legacy metadata");
         tx3.commit().expect("commit post snap code");
-        // CodeSlab-owned code must NOT have written a redundant metadata row to RocksDB.
+        // CodeSlab-owned code must NOT have written a redundant metadata row to chain history.
         assert!(
             !backend
                 .get_pinned_no_cache_with(
@@ -19179,7 +19179,7 @@ mod tests {
                 .expect("snapshot CodeSlab metadata lookup"),
             Some((post_snap_code.len() as u64).to_be_bytes().to_vec())
         );
-        // Legacy-only RocksDB metadata written after `snap` remains MVCC-isolated.
+        // Legacy-only chain history metadata written after `snap` remains MVCC-isolated.
         assert_eq!(
             snap.get(ACCOUNT_CODE_METADATA, post_snap_legacy_hash.as_bytes())
                 .expect("snapshot post-snap legacy metadata lookup"),
@@ -19944,7 +19944,7 @@ mod tests {
             "live background build must stay in-memory and never block FCU with live disk save"
         );
 
-        // Commit block 104 and record canonical tip in RocksDB WITHOUT manually calling
+        // Commit block 104 and record canonical tip in chain history WITHOUT manually calling
         // `checkpoint_through` so `flush_for_shutdown()` ITSELF advances durability 100 -> 101
         // and binds `.sflt` to the new durable head!
         let b104_hash = ethrex_common::H256::from([0x24; 32]);
@@ -20205,7 +20205,7 @@ mod tests {
             .expect("concurrent commit + hybrid flush blocked by in-flight auto-sflt");
         prog_handle.join().expect("progress thread joined");
 
-        // Record canonical tip 102 in RocksDB while durable head is still 100.
+        // Record canonical tip 102 in chain history while durable head is still 100.
         record_canonical_head(&backend, &b101).expect("record canonical 101");
         {
             let mut rtx = backend.history.begin_write().expect("history tx");
@@ -20553,7 +20553,7 @@ mod tests {
         ));
     }
 
-    /// Minimal pure-Rust non-RocksDB `ChainHistoryStore` wrapper around `InMemoryBackend`
+    /// Minimal pure-Rust non-chain history `ChainHistoryStore` wrapper around `InMemoryBackend`
     /// that records lifecycle hook invocations (`sync_wal`, `drop_obsolete_cfs`, `flush`)
     /// and supports injecting a `sync_wal` failure to verify barrier ordering.
     #[derive(Debug)]
@@ -20878,7 +20878,7 @@ mod tests {
             "unexpected error: {err}"
         );
 
-        // 2. Fresh pure-Rust non-RocksDB hybrid startup (zero RocksDB files in datadir!).
+        // 2. Fresh pure-Rust non-chain history hybrid startup (zero chain history files in datadir!).
         let dir = tempfile::tempdir().expect("pure-rust hybrid tempdir");
         let history = Arc::new(RecordingInMemoryChainHistory::new());
         let backend = EthrexDbHybridBackend::open_with_owned_history_and_code_slab_env(
@@ -20893,7 +20893,7 @@ mod tests {
 
         assert!(
             !dir.path().join("CURRENT").exists(),
-            "pure-Rust ChainHistoryStore must not create RocksDB files"
+            "pure-Rust ChainHistoryStore must not create a RocksDB CURRENT marker"
         );
         assert_eq!(
             backend
@@ -21420,22 +21420,19 @@ mod tests {
     fn pure_rust_history_writers_mutually_exclude_same_and_cross_process() {
         use crate::backend::pure_rust_history::EthrexDbChainHistory;
 
-        // 1. Pure-Rust opened first: blocks same-process RocksDB, cross-process RocksDB, and
+        // 1. Pure-Rust opened first: blocks same-process history writer, cross-process history writer, and
         //    mixed-format datadir opens, AND failed same-process attempts MUST NOT release the
         //    underlying POSIX fcntl(F_SETLK) lock for external processes!
         let dir = tempfile::tempdir().expect("lock tempdir");
         let pure_rust =
             EthrexDbChainHistory::open(dir.path(), 4 * 1024 * 1024).expect("open pure-rust");
 
-        let same_proc_rocks_err =
+        let second_writer_err =
             EthrexDbChainHistory::open_archival_sidecar(dir.path(), 4 * 1024 * 1024)
-                .expect_err("same-process RocksDB open must fail on pure-Rust datadir");
+                .expect_err("same-process history writer open must fail on pure-Rust datadir");
         assert!(
-            matches!(same_proc_rocks_err, StoreError::LockError)
-                || same_proc_rocks_err
-                    .to_string()
-                    .contains("refusing to open RocksDB on pure-Rust"),
-            "unexpected same-process rocksdb error: {same_proc_rocks_err}"
+            matches!(second_writer_err, StoreError::LockError),
+            "unexpected same-process writer error: {second_writer_err}"
         );
 
         let exe = std::env::current_exe().expect("current_exe");
@@ -21453,7 +21450,7 @@ mod tests {
         let blocked_stdout = String::from_utf8_lossy(&blocked.stdout);
         assert!(
             blocked.status.success() && blocked_stdout.contains("1 passed"),
-            "child RocksDB open should have executed and been blocked by EthrexDbChainHistory LOCK:\nstdout={blocked_stdout}\nstderr={}",
+            "child history writer open should have executed and been blocked by EthrexDbChainHistory LOCK:\nstdout={blocked_stdout}\nstderr={}",
             String::from_utf8_lossy(&blocked.stderr),
         );
 
@@ -21472,22 +21469,22 @@ mod tests {
         let unblocked_stdout = String::from_utf8_lossy(&unblocked.stdout);
         assert!(
             unblocked.status.success() && unblocked_stdout.contains("1 passed"),
-            "child RocksDB open should execute and succeed after LOCK release:\nstdout={unblocked_stdout}\nstderr={}",
+            "child history writer open should execute and succeed after LOCK release:\nstdout={unblocked_stdout}\nstderr={}",
             String::from_utf8_lossy(&unblocked.stderr),
         );
 
-        // 2. Reverse order: RocksDB opened first -> same-process EthrexDbChainHistory MUST fail
+        // 2. Reverse order: history writer opened first -> same-process EthrexDbChainHistory MUST fail
         //    with LockError BEFORE touching LOCK, keeping external process STILL blocked!
         let rev_dir = tempfile::tempdir().expect("reverse lock tempdir");
         let rocks = EthrexDbChainHistory::open_archival_sidecar(rev_dir.path(), 4 * 1024 * 1024)
             .expect("rocks");
         let rev_err = EthrexDbChainHistory::open(rev_dir.path(), 4 * 1024 * 1024)
-            .expect_err("same-process pure-Rust open must fail while RocksDB holds datadir");
+            .expect_err("same-process pure-Rust open must fail while history writer holds datadir");
         assert!(
             matches!(rev_err, StoreError::LockError),
             "expected LockError before touching LOCK, got: {rev_err}"
         );
-        // Verify RocksDB's external POSIX `fcntl(F_SETLK)` lock was NOT dropped by the failed
+        // Verify history writer's external POSIX `fcntl(F_SETLK)` lock was NOT dropped by the failed
         // same-process open!
         let still_blocked = std::process::Command::new(&exe)
             .args([
@@ -21522,7 +21519,7 @@ mod tests {
         let mode = std::env::var("ETHREX_TEST_LOCK_PROBE_MODE").unwrap_or_default();
         // In blocked mode (explicit `mode == "fcntl"` or against a pure-Rust parent), probe POSIX
         // `fcntl(F_SETLK)` ONLY (never `flock`) so BOTH forward and reverse directions strictly
-        // verify RocksDB-compatible POSIX record-lock exclusion!
+        // verify POSIX record-lock exclusion!
         let direct_fcntl_probe = expect == "blocked"
             && (mode == "fcntl"
                 || dir
@@ -21575,7 +21572,7 @@ mod tests {
                 }
             }
             "ok" => {
-                res.expect("RocksDB open should succeed after LOCK release");
+                res.expect("history writer open should succeed after LOCK release");
             }
             other => panic!("unexpected ETHREX_TEST_LOCK_PROBE_EXPECT={other}"),
         }

@@ -1229,18 +1229,9 @@ fn shard_queue() -> Option<&'static ShardQueue> {
     (SHARD_QUEUE.started_threads() > 0).then_some(&SHARD_QUEUE)
 }
 
-/// A shard-read thread. Production workers live as long as the process and register lazily to
-/// run RocksDB batched reads themselves once a primary RocksDB backend is active (avoiding
-/// unused RocksDB `io_uring` rings on EthrexDB nodes while still supporting late RocksDB opens);
-/// isolated test workers pass `allow_rocksdb_registration = false` so short-lived test threads do
-/// not consume registration slots.
+/// A worker for batched reads and bounded speculative work.
 fn serve_shard_reads(queue: &ShardQueue) {
-    serve_shard_reads_inner(queue, true);
-}
-
-fn serve_shard_reads_inner(queue: &ShardQueue, allow_rocksdb_registration: bool) {
     ON_SHARD_READ_THREAD.set(true);
-    let _ = allow_rocksdb_registration;
     struct SpeculativeRunGuard<'a>(&'a ShardQueue);
     impl Drop for SpeculativeRunGuard<'_> {
         fn drop(&mut self) {
@@ -1851,11 +1842,8 @@ fn single_shard_flat_multi_get_into_with_clock<const KEY_LEN: usize, T: Copy, C:
 ///
 /// For single-shard batches (`unique_indices.len() <= FLAT_KEYS_PER_SHARD`), keys are passed
 /// via a stack-allocated slice and decoded directly into `results` with zero intermediate
-/// result buffers (zero-copy on RocksDB inline/point-read routes; under `rocksdb-io-uring`,
-/// unregistered callers reading 3–16 distinct keys still go through the RocksDB read pool, which
-/// copies hit values before invoking the callback). Larger batches split into contiguous
-/// `FLAT_KEYS_PER_SHARD`-key shards read in parallel on the registered `shard-read` threads
-/// (inline pinned slices). Callback validation, decoding, and scattering time are excluded from
+/// result buffers. Larger batches split into contiguous shards of `FLAT_KEYS_PER_SHARD`
+/// keys for the shard-read workers. Decoding and scattering time are excluded from
 /// `ReadCounts` when `measure_io` is set.
 #[allow(clippy::too_many_arguments)]
 fn sharded_flat_multi_get_into<const KEY_LEN: usize, T: Copy + Send + 'static>(
@@ -2012,21 +2000,21 @@ pub fn flat_state_cache_budget_for(memory_limit: Option<usize>) -> FlatStateCach
     }
 }
 
-/// Outcome of [`Store::reconcile_v2_head_on_startup`] comparing RocksDB's durable canonical head
+/// Outcome of [`Store::reconcile_v2_head_on_startup`] comparing chain history's durable canonical head
 /// against EthrexDB's durable checkpoint head.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum V2StartupReconcileOutcome {
     /// Store does not run Format v2 inline-Merkle or has no canonical head yet.
     NotApplicable,
-    /// RocksDB canonical head and EthrexDB durable head already point at the exact same block.
+    /// Chain history canonical head and EthrexDB durable head already point at the exact same block.
     InSync { block_number: u64, block_hash: H256 },
-    /// RocksDB canonical head is ahead of EthrexDB's durable head on the same canonical lineage
+    /// Chain history canonical head is ahead of EthrexDB's durable head on the same canonical lineage
     /// and every intermediate block's header and body are present for bounded state replay.
     ReplayableLag {
         durable_number: u64,
         rocks_latest: u64,
     },
-    /// RocksDB canonical/safe/finalized pointers were atomically rewound (or re-canonicalized) to
+    /// Chain history canonical/safe/finalized pointers were atomically rewound (or re-canonicalized) to
     /// match EthrexDB's exact durable block so the CL can immediately replay the gap.
     Rewound {
         from_latest: u64,
@@ -4625,7 +4613,7 @@ pub struct Store {
     /// `backend`, `persist_tx` and `background_threads` so dropping the last `Store` clone joins
     /// its thread, which uses all of them, before any is torn down.
     checkpoint_worker: Arc<CheckpointWorkerOwner>,
-    /// Latched `true` whenever a post-pivot canonical RocksDB WAL synchronization fails so
+    /// Latched `true` whenever a post-pivot canonical history WAL synchronization fails so
     /// subsequent sync cycles and direct fork-choice admission (`is_snap_sync_active`) cannot
     /// bypass durability, reopen Full execution, or discard flat staging until
     /// `confirm_canonical_wal_sync()` succeeds (or process restart recovers).
@@ -4639,7 +4627,7 @@ pub struct Store {
     /// and recovery flag teardown never race and a late failure cannot reassert the latch after
     /// an earlier retry succeeded.
     canonical_wal_finalize_lock: Arc<Mutex<()>>,
-    /// Storage backend (InMemory or RocksDB).
+    /// Storage backend (InMemory or EthrexDB).
     backend: Arc<dyn StorageBackend>,
     /// `true` when `backend` may use copy-on-write in-memory snapshots (`EngineType::InMemory`),
     /// where holding a live read snapshot across a synchronous write clones the entire database.
@@ -5318,7 +5306,7 @@ pub enum EngineType {
     /// Compatibility spelling for EthrexDB with pure-Rust history.
     #[cfg(feature = "ethrexdb")]
     EthrexDbHybrid,
-    /// Opt-in zero-RocksDB pure-Rust storage: `ethrexdb` Format v6 for live Ethereum state +
+    /// Default pure-Rust storage: `ethrexdb` Format v6 for live Ethereum state +
     /// `CodeSlab` + pure-Rust `EthrexDbChainHistory` (`chain_history/`) for cold chain history and
     /// metadata.
     #[cfg(feature = "ethrexdb")]
@@ -6031,9 +6019,7 @@ impl Store {
         .map_err(|e| StoreError::Custom(format!("Backfill write task panicked: {e}")))?
     }
 
-    /// RocksDB observability snapshot (per-column-family sizes/keys/files, block
-    /// cache, compaction). `None` for the in-memory backend. Read by the metrics
-    /// collector; cheap (RocksDB property reads).
+    /// Current chain history cache usage and capacity, if available.
     pub fn storage_stats(&self) -> Option<crate::api::StorageStats> {
         self.backend.db_stats()
     }
@@ -7462,8 +7448,8 @@ impl Store {
             return Ok(Some(metadata));
         }
 
-        // Check bytecode cache (zero-clone length lookup) before hitting RocksDB.
-        // Best-effort: if the bytecode cache lock is unavailable, fall through to RocksDB.
+        // Check bytecode cache (zero-clone length lookup) before reading chain history.
+        // Best-effort: if the bytecode cache lock is unavailable, fall through to chain history.
         let meta_gen = self.code_metadata_cache.generation();
         if let Ok(Some(length)) = self.account_code_cache.code_len(&code_hash) {
             let metadata = CodeMetadata { length };
@@ -9551,7 +9537,7 @@ impl Store {
 
     /// Startup Two-DB Head Reconciler for hybrid EthrexDB Format v6.
     ///
-    /// Compares RocksDB's durable canonical head against EthrexDB's durable checkpoint
+    /// Compares chain history's durable canonical head against EthrexDB's durable checkpoint
     /// `(block_number, block_hash, state_root)`.
     /// - If both match: returns `InSync`.
     /// - If RocksDB is ahead on the same canonical chain, `!force_rewind`, and all intermediate
@@ -9597,7 +9583,8 @@ impl Store {
             };
             let Some(gen_hdr_bytes) = view.get(HEADERS, &encode_h256_rlp_stack(gen_hash))? else {
                 return Err(StoreError::Custom(
-                    "reconcile_v2_head_on_startup: genesis header missing in RocksDB".to_string(),
+                    "reconcile_v2_head_on_startup: genesis header missing in chain history"
+                        .to_string(),
                 ));
             };
             let gen_hdr = BlockHeader::decode(&gen_hdr_bytes)?;
@@ -9605,7 +9592,7 @@ impl Store {
             if gen_hdr.number != 0 || gen_computed_hash != gen_hash || gen_hdr.state_root != d_root
             {
                 return Err(StoreError::Custom(format!(
-                    "reconcile_v2_head_on_startup: empty EthrexDB root {d_root:#x} disagrees with RocksDB genesis ({}, computed={gen_computed_hash:#x}, expected={gen_hash:#x}, root={:#x})",
+                    "reconcile_v2_head_on_startup: empty EthrexDB root {d_root:#x} disagrees with chain history genesis ({}, computed={gen_computed_hash:#x}, expected={gen_hash:#x}, root={:#x})",
                     gen_hdr.number, gen_hdr.state_root
                 )));
             }
@@ -9613,14 +9600,14 @@ impl Store {
         } else {
             let Some(hdr_bytes) = view.get(HEADERS, &encode_h256_rlp_stack(d_hash))? else {
                 return Err(StoreError::Custom(format!(
-                    "reconcile_v2_head_on_startup: EthrexDB durable head block {d_num} ({d_hash:#x}) header missing in RocksDB"
+                    "reconcile_v2_head_on_startup: EthrexDB durable head block {d_num} ({d_hash:#x}) header missing in chain history"
                 )));
             };
             let hdr = BlockHeader::decode(&hdr_bytes)?;
             let computed_hash = hdr.compute_block_hash(&ethrex_crypto::NativeCrypto);
             if hdr.number != d_num || hdr.state_root != d_root || computed_hash != d_hash {
                 return Err(StoreError::Custom(format!(
-                    "reconcile_v2_head_on_startup: EthrexDB durable head ({d_num}, {d_hash:#x}, {d_root:#x}) disagrees with RocksDB header ({}, {computed_hash:#x}, {:#x})",
+                    "reconcile_v2_head_on_startup: EthrexDB durable head ({d_num}, {d_hash:#x}, {d_root:#x}) disagrees with chain history header ({}, {computed_hash:#x}, {:#x})",
                     hdr.number, hdr.state_root
                 )));
             }
@@ -9752,7 +9739,7 @@ impl Store {
             loop {
                 if recanon_entries.len() >= MAX_FORK_RECONCILE_WALK {
                     return Err(StoreError::Custom(format!(
-                        "reconcile_v2_head_on_startup: EthrexDB durable head {target_num} ({target_hash:#x}) did not link to RocksDB canonical chain within {MAX_FORK_RECONCILE_WALK} blocks"
+                        "reconcile_v2_head_on_startup: EthrexDB durable head {target_num} ({target_hash:#x}) did not link to Chain history canonical chain within {MAX_FORK_RECONCILE_WALK} blocks"
                     )));
                 }
                 recanon_entries.push((cursor_num, cursor_hash));
@@ -9887,7 +9874,7 @@ impl Store {
             to_number = target_num,
             to_hash = %target_hash,
             re_canonicalized = recanon_entries.len(),
-            "Startup two-DB reconciler rewound RocksDB canonical pointers to EthrexDB durable head"
+            "Startup two-DB reconciler rewound Chain history canonical pointers to EthrexDB durable head"
         );
         Ok(V2StartupReconcileOutcome::Rewound {
             from_latest: rocks_latest,
@@ -10579,7 +10566,7 @@ impl Store {
     }
 
     /// Restore the live inline-Merkle v2 database from its pending `.prev` backup after a
-    /// confirmed-not-landed RocksDB canonical publication failure.
+    /// confirmed-not-landed Chain history canonical publication failure.
     pub fn rollback_pending_pivot_installation(&self) -> Result<(), StoreError> {
         let _checkpoint_pause = self.fcu_commit_ctx.checkpoint_worker.pause_and_quiesce();
         let _gen_guard = FkvTableGenGuard::enter(&self.fkv_table_gen);
@@ -10593,7 +10580,7 @@ impl Store {
         Ok(())
     }
 
-    /// Mark an active pivot installation complete after RocksDB canonical metadata and
+    /// Mark an active pivot installation complete after Chain history canonical metadata and
     /// `flushed_upto` are durable, cleaning up the pivot manifest and `.prev` backup.
     pub fn complete_pivot_installation(
         &self,
@@ -11023,7 +11010,7 @@ impl Store {
         })?;
         if !pre_ethrexdb && !pre_rocksdb {
             return Err(StoreError::Custom(format!(
-                "datadir {} does not contain an EthrexDB ({}) or RocksDB (CURRENT) database",
+                "datadir {} does not contain an EthrexDB ({}) database",
                 db_path.display(),
                 crate::ETHREXDB_STATE_FILENAME
             )));
@@ -11083,14 +11070,14 @@ impl Store {
         }
         if !has_ethrexdb && has_any_ethrexdb_artifact {
             return Err(StoreError::Custom(format!(
-                "datadir {} contains incomplete EthrexDB artifacts without {}; refusing to mount as RocksDB",
+                "datadir {} contains incomplete EthrexDB artifacts without {}; refusing the read-only mount",
                 db_path.display(),
                 crate::ETHREXDB_STATE_FILENAME
             )));
         }
         if !has_ethrexdb && !has_rocksdb {
             return Err(StoreError::Custom(format!(
-                "datadir {} does not contain an EthrexDB ({}) or RocksDB (CURRENT) database",
+                "datadir {} does not contain an EthrexDB ({}) database",
                 db_path.display(),
                 crate::ETHREXDB_STATE_FILENAME
             )));
@@ -11422,7 +11409,7 @@ impl Store {
     fn open_with_config(
         path: impl AsRef<Path>,
         engine_type: EngineType,
-        // `config` only feeds the RocksDB backend; without that feature it is unused.
+        // `config` only feeds the EthrexDB backend; without that feature it is unused.
         #[cfg_attr(not(feature = "ethrexdb"), allow(unused_variables))] config: StoreConfig,
     ) -> Result<Self, StoreError> {
         let db_path = path.as_ref().to_path_buf();
@@ -11438,7 +11425,7 @@ impl Store {
             if engine_type.is_ethrexdb() {
                 if layout.has_rocksdb_files {
                     return Err(StoreError::Custom(format!(
-                        "datadir {} contains RocksDB files; refusing to open with pure-Rust ethrexdb-pure backend (select --storage-backend ethrexdb or start with a fresh datadir)",
+                        "datadir {} contains RocksDB files; refusing to open with pure-Rust ethrexdb-pure backend (start with a fresh datadir)",
                         dir.display()
                     )));
                 }
@@ -14916,7 +14903,7 @@ impl Store {
                 }
                 Ok(())
             })();
-            // If we activated a staged pivot inside this blocking task and RocksDB canonical
+            // If we activated a staged pivot inside this blocking task and Chain history canonical
             // commit positively failed (`!commit_indeterminate`), synchronously roll back the live
             // EthrexDB database to its retained previous generation BEFORE releasing `_guard` so
             // external future cancellation can never strand an abandoned live pivot. If rollback
@@ -15217,7 +15204,7 @@ impl Store {
 
     /// Contiguous equivalent of [`Self::forkchoice_update_from_snap_locked_with_callback`] for
     /// EthrexDB Snap pivot publication: drains persistence FIRST (before any live DB mutation),
-    /// then moves `guard` (`Store::lock_fcu`), any off-line `staged_pivot`, the RocksDB canonical
+    /// then moves `guard` (`Store::lock_fcu`), any off-line `staged_pivot`, the Chain history canonical
     /// commit + durable retirement of `STASHED_ACCEPTED` / `SNAP_RECOVERY_IN_PROGRESS_KEY` /
     /// `HeaderDownloadCheckpoint` / `FLUSHED_UPTO_KEY`, confirmed-failure pivot rollback, and
     /// `on_commit_finished(succeeded)` into ONE cancellation-safe blocking task so external future
@@ -19987,13 +19974,13 @@ impl Store {
                         tracing::info!(
                             elapsed_ms = u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX),
                             cancelled = cancel.load(Ordering::Acquire),
-                            "Background post-snap RocksDB CF flush finished"
+                            "Background post-snap history flush finished"
                         );
                     }
                     Err(err) => {
                         tracing::warn!(
                             elapsed_ms = u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX),
-                            "Background post-snap RocksDB CF flush failed (pivot already WAL-durable): {err}"
+                            "Background post-snap history flush failed (pivot already WAL-durable): {err}"
                         );
                     }
                 }
@@ -31222,14 +31209,14 @@ pub fn validate_v2_reconcile_head_read_only(
         };
         let Some(gen_hdr_bytes) = view.get(HEADERS, &encode_h256_rlp_stack(gen_hash))? else {
             return Err(StoreError::Custom(
-                "reconcile_v2_head_on_startup: genesis header missing in RocksDB".to_string(),
+                "reconcile_v2_head_on_startup: genesis header missing in chain history".to_string(),
             ));
         };
         let gen_hdr = BlockHeader::decode(&gen_hdr_bytes)?;
         let gen_computed_hash = gen_hdr.compute_block_hash(&ethrex_crypto::NativeCrypto);
         if gen_hdr.number != 0 || gen_computed_hash != gen_hash || gen_hdr.state_root != d_root {
             return Err(StoreError::Custom(format!(
-                "reconcile_v2_head_on_startup: empty EthrexDB root {d_root:#x} disagrees with RocksDB genesis ({}, computed={gen_computed_hash:#x}, expected={gen_hash:#x}, root={:#x})",
+                "reconcile_v2_head_on_startup: empty EthrexDB root {d_root:#x} disagrees with chain history genesis ({}, computed={gen_computed_hash:#x}, expected={gen_hash:#x}, root={:#x})",
                 gen_hdr.number, gen_hdr.state_root
             )));
         }
@@ -31237,14 +31224,14 @@ pub fn validate_v2_reconcile_head_read_only(
     } else {
         let Some(hdr_bytes) = view.get(HEADERS, &encode_h256_rlp_stack(d_hash))? else {
             return Err(StoreError::Custom(format!(
-                "reconcile_v2_head_on_startup: EthrexDB durable head block {d_num} ({d_hash:#x}) header missing in RocksDB"
+                "reconcile_v2_head_on_startup: EthrexDB durable head block {d_num} ({d_hash:#x}) header missing in chain history"
             )));
         };
         let hdr = BlockHeader::decode(&hdr_bytes)?;
         let computed_hash = hdr.compute_block_hash(&ethrex_crypto::NativeCrypto);
         if hdr.number != d_num || hdr.state_root != d_root || computed_hash != d_hash {
             return Err(StoreError::Custom(format!(
-                "reconcile_v2_head_on_startup: EthrexDB durable head ({d_num}, {d_hash:#x}, {d_root:#x}) disagrees with RocksDB header ({}, {computed_hash:#x}, {:#x})",
+                "reconcile_v2_head_on_startup: EthrexDB durable head ({d_num}, {d_hash:#x}, {d_root:#x}) disagrees with chain history header ({}, {computed_hash:#x}, {:#x})",
                 hdr.number, hdr.state_root
             )));
         }
@@ -31299,7 +31286,7 @@ pub fn validate_v2_reconcile_head_read_only(
         loop {
             if walked >= MAX_FORK_RECONCILE_WALK {
                 return Err(StoreError::Custom(format!(
-                    "reconcile_v2_head_on_startup: EthrexDB durable head {target_num} ({target_hash:#x}) did not link to RocksDB canonical chain within {MAX_FORK_RECONCILE_WALK} blocks"
+                    "reconcile_v2_head_on_startup: EthrexDB durable head {target_num} ({target_hash:#x}) did not link to Chain history canonical chain within {MAX_FORK_RECONCILE_WALK} blocks"
                 )));
             }
             walked += 1;
@@ -31359,7 +31346,7 @@ pub fn inspect_history_identity_ignoring_schema_file(
 
 /// Strictly read-only bounded ancestry check (matching `Store::verify_v2_genesis_compatibility`)
 /// verifying that a durable EthrexDB head `(d_num, d_hash)` positively traces back to
-/// `expected_genesis_hash` through readable RocksDB canonical/header tables.
+/// `expected_genesis_hash` through readable Chain history canonical/header tables.
 ///
 /// Fails closed with `StoreError::IncompatibleChainConfig` on contradictory genesis/ancestry,
 /// and returns an explicit inconclusive error when RocksDB cannot positively establish lineage
@@ -38409,7 +38396,7 @@ mod shard_read_tests {
         let worker_q = Arc::clone(&queue);
         let (worker_exit_tx, worker_exit_rx) = std::sync::mpsc::channel();
         let worker = std::thread::spawn(move || {
-            serve_shard_reads_inner(&worker_q, false);
+            serve_shard_reads(&worker_q);
             let _ = worker_exit_tx.send(());
         });
 
@@ -38516,7 +38503,7 @@ mod shard_read_tests {
                 let q = Arc::clone(&queue);
                 let exit_tx = workers_exit_tx.clone();
                 std::thread::spawn(move || {
-                    serve_shard_reads_inner(&q, false);
+                    serve_shard_reads(&q);
                     let _ = exit_tx.send(());
                 })
             })
@@ -38600,7 +38587,7 @@ mod shard_read_tests {
         let w1_q = Arc::clone(&q1);
         let (w1_exit_tx, w1_exit_rx) = std::sync::mpsc::channel();
         let w1 = std::thread::spawn(move || {
-            serve_shard_reads_inner(&w1_q, false);
+            serve_shard_reads(&w1_q);
             let _ = w1_exit_tx.send(());
         });
 
@@ -39364,7 +39351,7 @@ mod flat_batch_read_tests {
                 let q = Arc::clone(&queue);
                 let tx = exit_tx.clone();
                 std::thread::spawn(move || {
-                    serve_shard_reads_inner(&q, false);
+                    serve_shard_reads(&q);
                     let _ = tx.send(());
                 })
             })
@@ -43860,6 +43847,37 @@ mod canonical_cache_tests {
             Some(recent)
         );
         assert_eq!(store.canonical.get(old_number + 1), Some(recent));
+    }
+
+    #[tokio::test]
+    async fn cold_canonical_batches_restore_height_order_and_stop_at_the_first_gap() {
+        // The little-endian key for 256 sorts before 1. Cross a batch boundary too.
+        let headers = chain(H256::zero(), 1, 520, 0xa);
+        let store = store_with_chain(&headers).await;
+        store.canonical.invalidate(1..=520);
+        for missing in [None, Some(255)] {
+            if let Some(number) = missing {
+                delete_from_table(&store, number);
+                delete_from_table(&store, number + 1);
+            }
+            let mut seen = vec![];
+            let run = store
+                .get_canonical_header_run_sync(
+                    1,
+                    520,
+                    |number, hash| {
+                        seen.push((number, hash));
+                        true
+                    },
+                    |_| panic!("known header read"),
+                )
+                .unwrap();
+            assert_eq!(run.missing, missing);
+            assert_eq!(
+                seen,
+                numbered(&headers[..missing.unwrap_or(521) as usize - 1])
+            );
+        }
     }
 
     /// A header run read for a reader that knows some of its blocks SHALL hand those blocks'

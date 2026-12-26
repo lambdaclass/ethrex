@@ -104,9 +104,9 @@ pub struct MempoolConfig {
 #[derive(Debug, Default, Clone, Deserialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct StorageConfig {
-    /// Storage backend engine (`"rocksdb"`, `"ethrexdb"`, or `"ethrexdb-pure"`).
+    /// Storage backend engine (`"ethrexdb-pure"` or its alias `"ethrexdb"`).
     pub backend: Option<String>,
-    /// RocksDB shared block cache size in bytes.
+    /// Chain history cache size in bytes.
     pub history_cache_size: Option<usize>,
     /// In-memory contract bytecode cache budget in bytes.
     pub code_cache_size: Option<u64>,
@@ -1336,7 +1336,7 @@ pub enum DeprecatedEnvCategory {
     EthrexDb,
     /// Migrated to `[storage.self_heal]` in `ethrex.toml`.
     SelfHeal,
-    /// Legacy RocksDB tuning scheduled for removal when RocksDB support is retired.
+    /// Legacy RocksDB tuning ignored by EthrexDB.
     LegacyRocksDb,
 }
 
@@ -1543,7 +1543,7 @@ pub const DEPRECATED_ENV_VARS: &[DeprecatedEnvVarSpec] = &[
         value_kind: DeprecatedTomlValueKind::NonEmptyTrimmedString,
         note: "set `data_epoch` under `[storage.self_heal]` in ethrex.toml",
     },
-    // --- Legacy RocksDB tuning (5 vars, removed when RocksDB support is retired) ---
+    // --- Legacy RocksDB tuning (5 ignored variables) ---
     DeprecatedEnvVarSpec {
         env_var: "ETHREX_ROCKSDB_LOW_COMPACTION_PRIORITY",
         category: DeprecatedEnvCategory::LegacyRocksDb,
@@ -1551,7 +1551,7 @@ pub const DEPRECATED_ENV_VARS: &[DeprecatedEnvVarSpec] = &[
         toml_key: None,
         cli_flag: None,
         value_kind: DeprecatedTomlValueKind::None,
-        note: "legacy RocksDB tuning scheduled for removal when RocksDB support is retired; switching an existing datadir to `[storage] backend = \"ethrexdb\"` requires a fresh sync or an authorized reset",
+        note: "legacy RocksDB tuning ignored by EthrexDB; switching an existing datadir to `[storage] backend = \"ethrexdb\"` requires a fresh sync or an authorized reset",
     },
     DeprecatedEnvVarSpec {
         env_var: "ETHREX_ROCKSDB_DIRECT_COMPACTION",
@@ -1560,7 +1560,7 @@ pub const DEPRECATED_ENV_VARS: &[DeprecatedEnvVarSpec] = &[
         toml_key: None,
         cli_flag: None,
         value_kind: DeprecatedTomlValueKind::None,
-        note: "legacy RocksDB tuning scheduled for removal when RocksDB support is retired; switching an existing datadir to `[storage] backend = \"ethrexdb\"` requires a fresh sync or an authorized reset",
+        note: "legacy RocksDB tuning ignored by EthrexDB; switching an existing datadir to `[storage] backend = \"ethrexdb\"` requires a fresh sync or an authorized reset",
     },
     DeprecatedEnvVarSpec {
         env_var: "ETHREX_ROCKSDB_STATISTICS",
@@ -1569,7 +1569,7 @@ pub const DEPRECATED_ENV_VARS: &[DeprecatedEnvVarSpec] = &[
         toml_key: None,
         cli_flag: None,
         value_kind: DeprecatedTomlValueKind::None,
-        note: "legacy RocksDB tuning scheduled for removal when RocksDB support is retired; switching an existing datadir to `[storage] backend = \"ethrexdb\"` requires a fresh sync or an authorized reset",
+        note: "legacy RocksDB tuning ignored by EthrexDB; switching an existing datadir to `[storage] backend = \"ethrexdb\"` requires a fresh sync or an authorized reset",
     },
     DeprecatedEnvVarSpec {
         env_var: "ETHREX_ROCKSDB_BLOCK_CACHE_ENTRY_CHARGE",
@@ -1578,7 +1578,7 @@ pub const DEPRECATED_ENV_VARS: &[DeprecatedEnvVarSpec] = &[
         toml_key: None,
         cli_flag: None,
         value_kind: DeprecatedTomlValueKind::None,
-        note: "legacy RocksDB tuning scheduled for removal when RocksDB support is retired; switching an existing datadir to `[storage] backend = \"ethrexdb\"` requires a fresh sync or an authorized reset",
+        note: "legacy RocksDB tuning ignored by EthrexDB; switching an existing datadir to `[storage] backend = \"ethrexdb\"` requires a fresh sync or an authorized reset",
     },
     DeprecatedEnvVarSpec {
         env_var: "ETHREX_ROCKSDB_RIBBON_FILTER",
@@ -1587,7 +1587,7 @@ pub const DEPRECATED_ENV_VARS: &[DeprecatedEnvVarSpec] = &[
         toml_key: None,
         cli_flag: None,
         value_kind: DeprecatedTomlValueKind::None,
-        note: "legacy RocksDB tuning scheduled for removal when RocksDB support is retired; switching an existing datadir to `[storage] backend = \"ethrexdb\"` requires a fresh sync or an authorized reset",
+        note: "legacy RocksDB tuning ignored by EthrexDB; switching an existing datadir to `[storage] backend = \"ethrexdb\"` requires a fresh sync or an authorized reset",
     },
 ];
 
