@@ -193,7 +193,13 @@ impl StablePool {
         };
         // Newton on the log of the rate, kept between inputs known to be too small and too large.
         for _ in 0..MAX_STEPS {
-            let over = (point.rate / target).ln();
+            // Far too much input can leave no rate at all, or one below zero. The logarithm would
+            // be a NaN, whose sign, and so its order, is not the same on every processor.
+            let over = if point.rate > 0.0 {
+                (point.rate / target).ln()
+            } else {
+                f64::NEG_INFINITY
+            };
             match over.total_cmp(&0.0) {
                 Ordering::Greater => low = input,
                 Ordering::Less => high = input,

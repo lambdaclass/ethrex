@@ -98,6 +98,9 @@ fn hexs(v: &Value) -> &str {
 fn u256(v: &Value) -> U256 {
     U256::from_str_radix(hexs(v), 16).expect("hex")
 }
+fn small(v: &Value) -> u64 {
+    u64::try_from(u256(v)).expect("64 bits")
+}
 
 #[derive(Clone, Copy)]
 enum Venue {
@@ -177,7 +180,7 @@ fn main() {
         snap.accounts.insert(
             Address::from_str(hexs(&a["a"])).expect("address"),
             AccountState {
-                nonce: u256(&a["nonce"]).as_u64(),
+                nonce: small(&a["nonce"]),
                 balance: u256(&a["balance"]),
                 storage_root: H256::repeat_byte(1),
                 code_hash,
@@ -259,10 +262,10 @@ fn main() {
     let levm = Levm {
         header: BlockHeader {
             number: j["block"].as_u64().expect("block"),
-            timestamp: u256(&h["timestamp"]).as_u64(),
-            gas_limit: u256(&h["gasLimit"]).as_u64(),
-            base_fee_per_gas: Some(u256(&h["baseFeePerGas"]).as_u64()),
-            excess_blob_gas: Some(u256(&h["excessBlobGas"]).as_u64()),
+            timestamp: small(&h["timestamp"]),
+            gas_limit: small(&h["gasLimit"]),
+            base_fee_per_gas: Some(small(&h["baseFeePerGas"])),
+            excess_blob_gas: Some(small(&h["excessBlobGas"])),
             ..Default::default()
         },
         db: SnapDb(Arc::new(snap)),

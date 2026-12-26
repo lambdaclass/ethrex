@@ -25,7 +25,7 @@ enum Pool {
     V2(V2Pool),
     V3(V3Pool),
     Stable(StablePool),
-    Fluid(FluidPool),
+    Fluid(Box<FluidPool>),
 }
 
 /// `None` for a pool so uneven that its contract always reverts.
@@ -72,7 +72,7 @@ fn pool(p: &Value) -> Option<Pool> {
             scale: [scale(&p["scale"][0]), scale(&p["scale"][1])],
             limits: [limits(&p["limits"][0]), limits(&p["limits"][1])],
         };
-        return FluidPool::new(state).map(Pool::Fluid);
+        return FluidPool::new(state).map(|pool| Pool::Fluid(Box::new(pool)));
     }
     let ticks = p["ticks"].as_array().expect("ticks");
     let state = V3State {
