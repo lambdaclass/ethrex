@@ -15,6 +15,9 @@ pub mod ira_arena;
 /// Pure-Rust on-disk [`ChainHistoryStore`](chain_history::ChainHistoryStore) implementation
 /// (Wave A Stage 2b — replaces the archival RocksDB sidecar with zero C++ dependencies).
 pub mod pure_rust_history;
+/// Disk-backed immutable SST index (`idx-NNNNNN.sst`) for [`pure_rust_history`]
+/// (Wave A Stage 3a of RocksDB removal).
+pub(crate) mod pure_rust_index;
 /// Fail-closed read-only backend wrapper for zero-write mounts
 pub mod read_only;
 /// RocksDB backend
