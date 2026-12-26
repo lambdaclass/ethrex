@@ -4,10 +4,10 @@ use crate::{Exchange, Kind, QuoteError};
 use ethrex_common::{Address, H256, U256, types::AccountUpdate, utils::keccak};
 use ethrex_quote::{
     V2Pool, V3Pool,
-    v3::{Fees, V3State, v4_fees},
+    v3::{Fees, Ticks, V3State, v4_fees},
 };
 use ethrex_storage::StateView;
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc};
 
 const MAX_TICK: i32 = 887_272;
 /// Ticks loaded on each side of the price, rounded out to whole bitmap words. 5000 ticks is a
@@ -205,10 +205,12 @@ pub(crate) fn v3(view: &View, at: &Place) -> Result<V3Pool, QuoteError> {
         tick,
         liquidity,
         fees,
-        spacing,
-        tick_lo: (first * 256 * spacing).max(-MAX_TICK),
-        tick_hi: ((last * 256 + 255) * spacing).min(MAX_TICK),
-        ticks,
+        ticks: Arc::new(Ticks {
+            spacing,
+            lo: (first * 256 * spacing).max(-MAX_TICK),
+            hi: ((last * 256 + 255) * spacing).min(MAX_TICK),
+            list: ticks,
+        }),
     })
     .ok_or(QuoteError::Inconsistent(at.address))
 }

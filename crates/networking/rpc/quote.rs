@@ -5,13 +5,13 @@ use crate::{RpcApiContext, RpcErr, RpcHandler};
 use ethrex_common::{Address, H256, U256, types::MempoolTransaction};
 use ethrex_crypto::NativeCrypto;
 use ethrex_quote_engine::{
-    Ahead, Exchange, Kind, MAKERS, Order, Pool, QuoteEngine, Route, SWAP_GAS, Snapshot, State,
-    SwapError,
+    Ahead, Exchange, Feed, Kind, MAKERS, Order, Pool, QuoteEngine, Route, SWAP_GAS, Snapshot,
+    State, SwapError,
 };
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json, value::RawValue};
 use spawned_concurrency::error::ActorError;
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 use tokio::sync::mpsc::Sender;
 
 /// The gas that `legCost` is the cost of.
@@ -36,35 +36,17 @@ fn in_128_bits(amount: U256, name: &str) -> Result<u128, RpcErr> {
 }
 
 fn describe(pool: &Pool) -> Value {
-    let (protocol, fee) = match pool.kind {
-        Kind::V2 { exchange } => match exchange {
-            Exchange::Sushi => ("sushiswap_v2", 3_000),
-            Exchange::Pancake => ("pancakeswap_v2", 2_500),
-            Exchange::Ring => ("ring_swap", 3_000),
-            _ => ("uniswap_v2", 3_000),
-        },
-        Kind::V3 { exchange, fee, .. } => match exchange {
-            Exchange::Uniswap => ("uniswap_v3", fee),
-            Exchange::Sushi => ("sushiswap_v3", fee),
-            Exchange::Pancake => ("pancakeswap_v3", fee),
-            Exchange::Lista => ("lista_v3", fee),
-            Exchange::Slipstream => ("slipstream", fee),
-            Exchange::Ring => ("ring_swap", fee),
-        },
-        Kind::V4 { fee, .. } => ("uniswap_v4", fee),
-        Kind::Curve { .. } => ("curve_stableswap", 0),
-        Kind::Fluid { fee } => ("fluid_dex", fee),
-        Kind::Vault => ("erc4626", 0),
-        Kind::Maker => ("market_maker", 0),
-        Kind::CurveTried { unequal: true, .. } => ("curve_unequal", 0),
-        Kind::CurveTried { .. } => ("curve", 0),
-        Kind::Balancer => ("balancer_v2", 0),
-        Kind::Maverick => ("maverick_v2", 0),
-        Kind::Converter(how) => (how.name(), 0),
+    let fee = match pool.kind {
+        Kind::V2 {
+            exchange: Exchange::Pancake,
+        } => 2_500,
+        Kind::V2 { .. } => 3_000,
+        Kind::V3 { fee, .. } | Kind::V4 { fee, .. } | Kind::Fluid { fee } => fee,
+        _ => 0,
     };
     let mut described = json!({
         "address": pool.address,
-        "protocol": protocol,
+        "protocol": pool.protocol(),
         "feePpm": fee,
         "token0": pool.token0,
         "token1": pool.token1,
@@ -427,6 +409,109 @@ pub(crate) async fn subscribe_route(
         }
     });
     Ok(Ok(Some(id)))
+}
+
+/// Pairs that one `quotePools` subscription can name.
+const MAX_STREAMED_PAIRS: usize = 64;
+/// Messages waiting for a client before its pools wait too, so that it later gets one message
+/// with the changes of several blocks. Each can be large.
+const MAX_WAITING: usize = 8;
+
+/// `eth_subscribe` to `quotePools`: every pool with all its state, and then what changes. The
+/// messages are those of `ethrex_quote::stream`, which also has a client.
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PoolSubscription {
+    /// Only the pools that routes between the two tokens of each pair can use.
+    #[serde(default)]
+    pairs: Vec<(Address, Address)>,
+}
+
+pub(crate) async fn subscribe_pools(
+    param: Option<&RawValue>,
+    context: &RpcApiContext,
+    sender: Sender<String>,
+) -> Result<Result<Option<String>, ActorError>, RpcErr> {
+    let request: PoolSubscription = match param.filter(|param| param.get() != "null") {
+        Some(param) => parse_one(&Some(vec![param.to_owned()]))?,
+        None => PoolSubscription::default(),
+    };
+    if request.pairs.len() > MAX_STREAMED_PAIRS {
+        let reason = format!("at most {MAX_STREAMED_PAIRS} pairs");
+        return Err(RpcErr::BadParams(reason));
+    }
+    let engine = engine(context)?;
+    for (a, b) in &request.pairs {
+        follow(&engine, *a, *b).await?;
+    }
+    let Some(ws) = context.ws.as_ref() else {
+        return Err(RpcErr::Internal("WebSocket server not enabled".to_owned()));
+    };
+    let subscribed = ws.subscription_manager.subscribe_task(sender.clone());
+    let (id, stop) = match subscribed.await {
+        Ok(Some(subscribed)) => subscribed,
+        Ok(None) => return Ok(Ok(None)),
+        Err(error) => return Ok(Err(error)),
+    };
+    let subscription = id.clone();
+    tokio::spawn(async move {
+        tokio::select! {
+            () = stop.cancelled() => {}
+            () = sender.closed() => {}
+            () = stream_pools(&engine, request.pairs, &subscription, &sender) => {}
+        }
+    });
+    Ok(Ok(Some(id)))
+}
+
+/// Sends the pools and their changes for as long as the engine runs.
+async fn stream_pools(
+    engine: &Arc<QuoteEngine>,
+    pairs: Vec<(Address, Address)>,
+    subscription: &str,
+    sender: &Sender<String>,
+) {
+    let mut feed = Feed::new(pairs.clone());
+    let mut changes = engine.changes();
+    changes.mark_changed();
+    while changes.changed().await.is_ok() {
+        // The tokens stay followed as long as the subscription lasts.
+        for (a, b) in &pairs {
+            if let Err(error) = follow(engine, *a, *b).await {
+                tracing::debug!(%error, "Tokens of a subscription not followed");
+            }
+        }
+        loop {
+            while sender.max_capacity() - sender.capacity() > MAX_WAITING {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            let Some(snapshot) = engine.snapshot() else {
+                break;
+            };
+            // Up to some milliseconds for hundreds of pools at once.
+            let told = tokio::task::spawn_blocking(move || {
+                let update = feed.next(&snapshot);
+                (update.map(|update| serde_json::to_string(&update)), feed)
+            });
+            let Ok((update, now)) = told.await else {
+                return;
+            };
+            feed = now;
+            match update {
+                Some(Ok(update)) => {
+                    let notification = subscription_notification(subscription, &update);
+                    if sender.send(notification).await.is_err() {
+                        return;
+                    }
+                }
+                Some(Err(error)) => {
+                    tracing::warn!(%error, "Pools not streamed");
+                    return;
+                }
+                None => break,
+            }
+        }
+    }
 }
 
 /// Whether a route is worth telling of after another.

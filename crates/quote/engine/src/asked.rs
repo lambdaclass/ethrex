@@ -12,7 +12,7 @@ use crate::{
 use ethrex_common::{Address, H160, H256};
 use std::{
     collections::{HashMap, HashSet},
-    sync::Arc,
+    sync::{Arc, atomic::Ordering},
     time::Instant,
 };
 use tracing::debug;
@@ -92,7 +92,7 @@ struct Times {
 pub(crate) struct Asked(HashMap<Entry, Times>);
 
 /// What makes two pools the same, whatever their state.
-fn identity(pool: &Pool) -> (Address, H256, Address, Address) {
+pub(crate) fn identity(pool: &Pool) -> (Address, H256, Address, Address) {
     let id = match pool.kind {
         Kind::V4 { id, .. } => id,
         _ => H256::zero(),
@@ -199,7 +199,9 @@ impl QuoteEngine {
         } else if added == 0 {
             return Ok(());
         }
+        let complete = snapshot.complete();
         let snapshot = Snapshot::new(snapshot.number, snapshot.hash, pools, &self.core);
+        snapshot.complete.store(complete, Ordering::Release);
         self.publish(&Arc::new(snapshot));
         debug!(?a, ?b, added, took = ?started.elapsed(), "Tokens followed");
         Ok(())

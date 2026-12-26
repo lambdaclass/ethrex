@@ -15,10 +15,12 @@
 //! V4 without hooks swaps the same way. Only the fee differs, see [`v4_fees`].
 
 use crate::{
-    math::{div_up, float_below, mul_div, mul_div_up, sqrt_price_at_tick},
+    math::{div_up, float_below, mul_div, mul_div_up, sqrt_price_at_tick, tick_at_sqrt_price},
     route::Trade,
+    wire,
 };
 use ruint::aliases::U256;
+use serde::{Deserialize, Serialize};
 use std::{cell::Cell, sync::Arc};
 
 const FEE_UNIT: u32 = 1_000_000;
@@ -43,6 +45,7 @@ struct Table {
 #[derive(Debug)]
 struct Tables {
     fees: Fees,
+    ticks: Arc<Ticks>,
     down: Table,
     up: Table,
 }
@@ -86,18 +89,26 @@ pub struct V3Pool {
     up: Next,
 }
 
-/// Pool state as read from storage. `ticks` are the initialized ticks in
-/// `[tick_lo, tick_hi]`, ascending, with their `liquidityNet`.
+/// Where the liquidity of a pool changes.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Ticks {
+    pub spacing: i32,
+    /// The ticks loaded: outside of `[lo, hi]` nothing is known.
+    pub lo: i32,
+    pub hi: i32,
+    /// The initialized ticks there, ascending, with their `liquidityNet`.
+    #[serde(with = "wire")]
+    pub list: Vec<(i32, i128)>,
+}
+
+/// Pool state as read from storage.
 #[derive(Clone, Debug)]
 pub struct V3State {
     pub sqrt_price: U256,
     pub tick: i32,
     pub liquidity: u128,
     pub fees: Fees,
-    pub spacing: i32,
-    pub tick_lo: i32,
-    pub tick_hi: i32,
-    pub ticks: Vec<(i32, i128)>,
+    pub ticks: Arc<Ticks>,
 }
 
 /// Where an exact input runs out: `done` steps completed, the last one exactly or not.
@@ -128,10 +139,13 @@ pub(crate) struct Stretch {
 impl V3Pool {
     /// `None` if the state is inconsistent.
     pub fn new(s: &V3State) -> Option<Self> {
-        if s.spacing <= 0 || s.fees.iter().any(|fee| *fee >= FEE_UNIT) || s.sqrt_price.is_zero() {
+        if s.ticks.spacing <= 0
+            || s.fees.iter().any(|fee| *fee >= FEE_UNIT)
+            || s.sqrt_price.is_zero()
+        {
             return None;
         }
-        if s.tick < s.tick_lo || s.tick > s.tick_hi {
+        if s.tick < s.ticks.lo || s.tick > s.ticks.hi {
             return None;
         }
         let (down, down_index) = Table::build(s, true)?;
@@ -139,6 +153,7 @@ impl V3Pool {
         let pool = Self {
             tables: Arc::new(Tables {
                 fees: s.fees,
+                ticks: Arc::clone(&s.ticks),
                 down,
                 up,
             }),
@@ -186,6 +201,7 @@ impl V3Pool {
         let pool = Self {
             tables: Arc::new(Tables {
                 fees,
+                ticks: Arc::clone(&self.tables.ticks),
                 down: self.tables.down.with_fee(fees[0], true)?,
                 up: self.tables.up.with_fee(fees[1], false)?,
             }),
@@ -217,6 +233,18 @@ impl V3Pool {
 
     pub fn sqrt_price(&self) -> U256 {
         self.sqrt_price
+    }
+
+    /// The ticks it was made from.
+    pub fn ticks(&self) -> &Arc<Ticks> {
+        &self.tables.ticks
+    }
+
+    /// The current tick. A swap down to a tick's price has crossed it, and is below it.
+    pub fn tick(&self) -> i32 {
+        let tick = tick_at_sqrt_price(self.sqrt_price);
+        let next = self.tables.up.end.get(self.up.index);
+        tick - i32::from(next == Some(&self.sqrt_price))
     }
 
     /// Liquidity in range at the current price.
@@ -461,18 +489,20 @@ impl Table {
     fn build(s: &V3State, down: bool) -> Option<(Self, usize)> {
         // Word edges: the lowest tick of a word going down, the highest going up.
         let edge = if down { 0 } else { WORD - 1 };
-        let loaded = |t: i32| t >= s.tick_lo && t <= s.tick_hi;
-        let first_word = s.tick_lo.div_euclid(s.spacing).div_euclid(WORD);
-        let last_word = s.tick_hi.div_euclid(s.spacing).div_euclid(WORD);
-        let mut stops: Vec<(i32, i128)> = s
-            .ticks
-            .iter()
-            .copied()
-            .filter(|(t, _)| loaded(*t))
-            .collect();
+        let Ticks {
+            spacing,
+            lo,
+            hi,
+            ref list,
+        } = *s.ticks;
+        let loaded = |t: i32| t >= lo && t <= hi;
+        let first_word = lo.div_euclid(spacing).div_euclid(WORD);
+        let last_word = hi.div_euclid(spacing).div_euclid(WORD);
+        let mut stops: Vec<(i32, i128)> =
+            list.iter().copied().filter(|(t, _)| loaded(*t)).collect();
         for word in first_word..=last_word {
-            let t = (word * WORD + edge) * s.spacing;
-            if loaded(t) && s.ticks.binary_search_by_key(&t, |(t, _)| *t).is_err() {
+            let t = (word * WORD + edge) * spacing;
+            if loaded(t) && list.binary_search_by_key(&t, |(t, _)| *t).is_err() {
                 stops.push((t, 0));
             }
         }
@@ -660,10 +690,12 @@ mod tests {
             tick,
             liquidity,
             fees: [500; 2],
-            spacing: 10,
-            tick_lo: -2560,
-            tick_hi: 2550,
-            ticks: vec![(-100, 900), (-50, -900), (500, 5_000), (600, -5_000)],
+            ticks: Arc::new(Ticks {
+                spacing: 10,
+                lo: -2560,
+                hi: 2550,
+                list: vec![(-100, 900), (-50, -900), (500, 5_000), (600, -5_000)],
+            }),
         };
         for (tick, liquidity) in [
             (0, 100),
@@ -674,6 +706,7 @@ mod tests {
         ] {
             let pool = V3Pool::new(&state(tick, liquidity)).expect("valid pool");
             assert_eq!(pool.liquidity(), Some(liquidity));
+            assert_eq!(pool.tick(), tick);
         }
     }
 }

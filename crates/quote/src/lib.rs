@@ -7,8 +7,10 @@ pub mod math;
 pub mod route;
 pub mod sampled;
 pub mod stable;
+pub mod stream;
 pub mod v2;
 pub mod v3;
+mod wire;
 
 pub use fluid::FluidPool;
 pub use route::{AnyPool, Edge, Leg, Route, rate, resting_prices, route};

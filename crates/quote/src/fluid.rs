@@ -7,8 +7,10 @@
 //!
 //! The contract counts in units of 1e-12 of a token, whatever the token's decimals.
 
+use crate::wire;
 use crate::{math::float_below, route::Trade};
 use ruint::aliases::U256;
+use serde::{Deserialize, Serialize};
 
 const FEE_UNIT: u32 = 1_000_000;
 /// The part of the fee kept by the protocol is a percentage of the fee.
@@ -25,38 +27,50 @@ const MAX_MOVE: u128 = 5 * 10u128.pow(16);
 const MOVE_UNIT: u128 = 10u128.pow(18);
 
 /// One half of a pool, token0 first, in the contract's units.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Reserves {
     /// What the half can pay out.
+    #[serde(with = "wire")]
     pub real: [u128; 2],
     /// What its price comes from.
+    #[serde(with = "wire")]
     pub imaginary: [u128; 2],
 }
 
 /// What the lending layer underneath lets a pool do with one token, in the token's own units.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Limits {
+    #[serde(with = "wire")]
     pub deposit: u128,
+    #[serde(with = "wire")]
     pub withdraw: u128,
+    #[serde(with = "wire")]
     pub borrow: u128,
+    #[serde(with = "wire")]
     pub pay_back: u128,
     /// The smallest amount of any of these.
+    #[serde(with = "wire")]
     pub least: u128,
 }
 
 /// A pool's state as its contract reports it for one block.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct FluidState {
     pub deposits: Option<Reserves>,
     pub debts: Option<Reserves>,
     /// Token1 per token0, times 1e27: the middle of the range, and after the last swap.
+    #[serde(with = "wire")]
     pub center_price: U256,
+    #[serde(with = "wire")]
     pub last_price: U256,
     /// In 1e-6.
     pub fee: u32,
     /// Percentage of the fee kept by the protocol.
     pub cut: u32,
     /// The contract's units per unit of each token, as a fraction.
+    #[serde(with = "wire")]
     pub scale: [(u128, u128); 2],
     pub limits: [Limits; 2],
 }

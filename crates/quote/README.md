@@ -37,6 +37,7 @@ With `--quote.pairs 0xa0b8…eb48/0xc02a…6cc2,0xa0b8…eb48/0xdac1…1ec7` alo
 | `quote_swap` | that route as a transaction, with the output and gas it had when the node ran it |
 | `quote_pools` | the pools followed |
 | `eth_subscribe` `quoteRoute` | the answer of `quote_route` now and whenever it changes |
+| `eth_subscribe` `quotePools` | every pool with its state, and then what changes: see [Streams](#streams) |
 
 ```json
 {"method": "quote_swap", "params": [{
@@ -49,6 +50,30 @@ With `--quote.pairs 0xa0b8…eb48/0xc02a…6cc2,0xa0b8…eb48/0xdac1…1ec7` alo
 - `after` quotes for the state after transactions in the mempool: `"pending"` for all that fit in the next block, or a list of hashes.
 - `makers: true` counts market makers in. See below.
 - `minChangeBps`, for subscriptions, skips changes smaller than that.
+
+## Streams
+
+`quotePools` is for those who search routes on their own machine. The first messages bring every pool followed, with all that a quote depends on. After that, each block brings what changed.
+
+```json
+{"method": "eth_subscribe", "params": ["quotePools", {"pairs": [["0xa0b8…eb48", "0x7fc6…dae9"]]}]}
+```
+
+`pairs`, at most 64, limits it to the pools that routes between the two tokens of each pair can use. Without it come all the pools that the node follows, those for tokens that others asked for too.
+
+```json
+{"blockNumber": "0x1967b3c", "blockHash": "0x…", "complete": true,
+ "changed": [{"pool": 3, "state": {"v3": {"sqrtPrice": "0x…", "tick": 201234, "liquidity": "0x…", "fees": [500, 500]}}}]}
+```
+
+- `added` pools come with their protocol, address, tokens and state, and get a number for the rest of the subscription. `changed` ones come with their new state, and `removed` is a list of numbers.
+- The state is one of `v2`, `v3` (V4 too), `curve`, `fluid` and `sampled`. A `v3` state without `ticks` has the ones it had before. Its fields are documented in `ethrex_quote::stream`.
+- A message holds the difference to the last one sent, whatever happened in between. After a reorg, or when the client was too slow for some blocks, there is nothing to undo and nothing to ask again.
+- `complete` marks the last message of a block. Until then, pools that the node knows by trying swaps in them can be missing.
+- Market makers are left out, as their prices are for one block.
+- On the test chain, a block with one V3 swap is a message of 220 to 270 bytes, and one that adds liquidity is 8 kB.
+
+`ethrex_quote::stream::Book` is a client. It takes the messages in, quotes each pool exactly as the node does, and searches routes. It needs no node code. `crates/quote/examples/follow.rs` shows it at work.
 
 ## Market makers
 

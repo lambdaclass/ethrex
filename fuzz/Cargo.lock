@@ -1549,6 +1549,7 @@ name = "ethrex-quote"
 version = "35.0.0"
 dependencies = [
  "ruint",
+ "serde",
 ]
 
 [[package]]

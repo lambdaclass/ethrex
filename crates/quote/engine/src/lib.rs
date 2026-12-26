@@ -22,6 +22,7 @@ mod ask;
 mod asked;
 mod convert;
 mod curve;
+mod feed;
 mod find;
 mod fluid;
 mod load;
@@ -44,14 +45,18 @@ use ethrex_common::{
 use ethrex_quote::{
     AnyPool, Edge, FluidPool, SampledPool, StablePool, V2Pool, V3Pool, rate, resting_prices, route,
 };
-pub use ethrex_quote::{Leg, Route};
+pub use ethrex_quote::{Leg, Route, stream};
 use ethrex_storage::{Store, error::StoreError};
+pub use feed::Feed;
 use load::View;
 pub use makers::{MAKERS, MakerPrices};
 pub use pending::{Ahead, AheadError};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Instant,
 };
 use swap::Bench;
@@ -326,6 +331,36 @@ pub struct Pool {
 }
 
 impl Pool {
+    /// Whose design it is, as the RPC names it.
+    pub fn protocol(&self) -> &'static str {
+        match self.kind {
+            Kind::V2 { exchange } => match exchange {
+                Exchange::Sushi => "sushiswap_v2",
+                Exchange::Pancake => "pancakeswap_v2",
+                Exchange::Ring => "ring_swap",
+                _ => "uniswap_v2",
+            },
+            Kind::V3 { exchange, .. } => match exchange {
+                Exchange::Uniswap => "uniswap_v3",
+                Exchange::Sushi => "sushiswap_v3",
+                Exchange::Pancake => "pancakeswap_v3",
+                Exchange::Lista => "lista_v3",
+                Exchange::Slipstream => "slipstream",
+                Exchange::Ring => "ring_swap",
+            },
+            Kind::V4 { .. } => "uniswap_v4",
+            Kind::Curve { .. } => "curve_stableswap",
+            Kind::Fluid { .. } => "fluid_dex",
+            Kind::Vault => "erc4626",
+            Kind::Maker => "market_maker",
+            Kind::CurveTried { unequal: true, .. } => "curve_unequal",
+            Kind::CurveTried { .. } => "curve",
+            Kind::Balancer => "balancer_v2",
+            Kind::Maverick => "maverick_v2",
+            Kind::Converter(how) => how.name(),
+        }
+    }
+
     /// Whether the logs in a bloom may be about this pool.
     fn named_in(&self, bloom: &Bloom) -> bool {
         match self.kind {
@@ -445,6 +480,8 @@ pub struct Snapshot {
     /// Where every route search starts, so that no quote has to work it out: a price for each
     /// token of the core.
     resting: Vec<f64>,
+    /// See [`Self::complete`]. The only thing that changes.
+    complete: Arc<AtomicBool>,
 }
 
 impl Snapshot {
@@ -478,10 +515,17 @@ impl Snapshot {
             inner,
             outer,
             resting: Vec::new(),
+            complete: Arc::default(),
         };
         let edges = snapshot.around([None; 2], &[]).map(|(_, edges)| edges);
         snapshot.resting = edges.map_or_else(Vec::new, |edges| resting_prices(&edges));
         snapshot
+    }
+
+    /// Whether the engine is done with the block: it found all the pools it could, and tried
+    /// those with rules of their own.
+    pub fn complete(&self) -> bool {
+        self.complete.load(Ordering::Acquire)
     }
 
     fn token(&self, token: Address) -> Option<usize> {
@@ -754,8 +798,8 @@ impl QuoteEngine {
         self.current.load_full()
     }
 
-    /// Tells when there is a new snapshot. A block can bring two: first with the pools that are
-    /// quick to follow, then with all.
+    /// Tells when there is a new snapshot, or the last one is complete. A block can bring two:
+    /// first with the pools that are quick to follow, then with all.
     pub fn changes(&self) -> watch::Receiver<()> {
         self.changes.subscribe()
     }
@@ -1045,10 +1089,14 @@ impl QuoteEngine {
             sampled = fresh.len();
             found.extend(fresh);
         }
-        if !found.is_empty() {
+        if found.is_empty() {
+            snapshot.complete.store(true, Ordering::Release);
+            self.changes.send_replace(());
+        } else {
             let mut pools = snapshot.pools.clone();
             pools.extend(found);
             let snapshot = Snapshot::new(snapshot.number, snapshot.hash, pools, &self.core);
+            snapshot.complete.store(true, Ordering::Release);
             self.publish(&Arc::new(snapshot));
         }
         Ok((count, sampled))

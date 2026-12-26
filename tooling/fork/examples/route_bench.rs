@@ -9,10 +9,10 @@ use ethrex_quote::{
     fluid::{FluidState, Limits, Reserves},
     resting_prices, route,
     stable::StableState,
-    v3::{V3State, v4_fees},
+    v3::{Ticks, V3State, v4_fees},
 };
 use serde_json::{Value, json};
-use std::{hint::black_box, time::Instant};
+use std::{hint::black_box, sync::Arc, time::Instant};
 
 const DATA: &str = include_str!("../testdata/market.json");
 
@@ -83,13 +83,15 @@ fn pool(p: &Value) -> Option<Pool> {
             Some(protocol) => v4_fees(number(&p["fee"]), number(protocol)),
             None => [number(&p["fee"]); 2],
         },
-        spacing: number(&p["spacing"]),
-        tick_lo: number(&p["tick_lo"]),
-        tick_hi: number(&p["tick_hi"]),
-        ticks: ticks
-            .iter()
-            .map(|t| (number(&t[0]), number(&t[1])))
-            .collect(),
+        ticks: Arc::new(Ticks {
+            spacing: number(&p["spacing"]),
+            lo: number(&p["tick_lo"]),
+            hi: number(&p["tick_hi"]),
+            list: ticks
+                .iter()
+                .map(|t| (number(&t[0]), number(&t[1])))
+                .collect(),
+        }),
     };
     Some(Pool::V3(V3Pool::new(&state).expect("pool")))
 }

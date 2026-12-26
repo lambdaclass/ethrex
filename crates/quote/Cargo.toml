@@ -9,6 +9,10 @@ description = "Exact native swap quotes for on-chain pools"
 
 [dependencies]
 ruint = { version = "1.20", default-features = false, features = ["std"] }
+serde.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
 
 [lints.rust]
 unsafe_code = "forbid"

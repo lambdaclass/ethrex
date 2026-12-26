@@ -4,8 +4,9 @@
 //! `D`: `a * sum(x) + D = a * D + D^(n+1) / (n^n * prod(x))`. The contracts solve it in integers
 //! by Newton's method, so equal quotes need the same steps in the same order.
 
-use crate::route::Trade;
+use crate::{route::Trade, wire};
 use ruint::aliases::U256;
+use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 
 const FEE_UNIT: u64 = 10_000_000_000;
@@ -15,11 +16,14 @@ const MAX_STEPS: usize = 255;
 const SMALL_STEP: f64 = 1e-9;
 
 /// What the contract stores.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct StableState {
     /// What traders can reach, without the fees set aside for Curve.
+    #[serde(with = "wire")]
     pub balances: Vec<u128>,
     /// Turns each balance into the common unit: 10^(36 - decimals).
+    #[serde(with = "wire")]
     pub rates: Vec<U256>,
     /// Amplification as the contract holds it, at the time of the quote.
     pub amp: u64,

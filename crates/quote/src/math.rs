@@ -90,6 +90,20 @@ pub fn sqrt_price_at_tick(tick: i32) -> Option<U256> {
     Some((ratio >> 32) + U256::from(!low.is_zero()))
 }
 
+/// The highest tick whose price is not above this one.
+pub fn tick_at_sqrt_price(price: U256) -> i32 {
+    let (mut low, mut high) = (-MAX_TICK, MAX_TICK);
+    while low < high {
+        let middle = low + (high - low + 1) / 2;
+        if sqrt_price_at_tick(middle).is_some_and(|at| at <= price) {
+            low = middle;
+        } else {
+            high = middle - 1;
+        }
+    }
+    low
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

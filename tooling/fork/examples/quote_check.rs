@@ -10,7 +10,10 @@ use ethrex_common::{
 };
 use ethrex_crypto::{Crypto, NativeCrypto, keccak::keccak_hash};
 use ethrex_fork::predeploys::chain_config_for_hardfork;
-use ethrex_quote::{AnyPool, Edge, V2Pool, V3Pool, route, v3::V3State};
+use ethrex_quote::{
+    AnyPool, Edge, V2Pool, V3Pool, route,
+    v3::{Ticks, V3State},
+};
 use ethrex_vm::{Evm, EvmError, ExecutionResult, VmDatabase, backends::ExecutionGasCap};
 use serde_json::Value;
 use std::{collections::HashMap, hint::black_box, str::FromStr, sync::Arc, time::Instant};
@@ -240,19 +243,21 @@ fn main() {
             tick: int("tick"),
             liquidity: slot(addr, U256::from(4)).low_u128(),
             fees: [fee; 2],
-            spacing: int("spacing"),
-            tick_lo: int("tick_lo"),
-            tick_hi: int("tick_hi"),
-            ticks: p["ticks"]
-                .as_array()
-                .expect("ticks")
-                .iter()
-                .zip(p["tick_slots"].as_array().expect("slots"))
-                .map(|(t, s)| {
-                    let net = (slot(addr, u256(s)) >> 128).as_u128() as i128;
-                    (t.as_i64().expect("tick") as i32, net)
-                })
-                .collect(),
+            ticks: Arc::new(Ticks {
+                spacing: int("spacing"),
+                lo: int("tick_lo"),
+                hi: int("tick_hi"),
+                list: p["ticks"]
+                    .as_array()
+                    .expect("ticks")
+                    .iter()
+                    .zip(p["tick_slots"].as_array().expect("slots"))
+                    .map(|(t, s)| {
+                        let net = (slot(addr, u256(s)) >> 128).as_u128() as i128;
+                        (t.as_i64().expect("tick") as i32, net)
+                    })
+                    .collect(),
+            }),
         }
     };
     let states = [state(500), state(3000)];
@@ -540,7 +545,7 @@ fn main() {
         }
         println!(
             "{name:<9} {} ticks: {:.1} us",
-            s.ticks.len(),
+            s.ticks.list.len(),
             t.elapsed().as_secs_f64() * 1e6 / 2000.0
         );
     }

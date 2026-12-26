@@ -5,8 +5,9 @@
 //! under what it really gives. The search needs a marginal rate that falls smoothly, so there
 //! each stretch bends slightly.
 
-use crate::{math::float_below, route::Trade};
+use crate::{math::float_below, route::Trade, wire};
 use ruint::aliases::U256;
+use serde::{Deserialize, Serialize};
 
 /// How much the rate falls over a stretch at least, so that a constant price has a direction.
 const BEND: f64 = 1e-7;
@@ -19,6 +20,21 @@ struct Curve {
     rates: Vec<f64>,
     /// Inputs in rising order, and the gas each took. May be empty.
     gas: Vec<(u128, u32)>,
+}
+
+/// What a pool gave when it was tried, selling token0 and then token1.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Samples {
+    /// Inputs in rising order, and the output of each.
+    #[serde(with = "wire")]
+    pub points: [Vec<(u128, u128)>; 2],
+    /// Inputs in rising order, and the gas each took. May be empty.
+    #[serde(with = "wire")]
+    pub gas: [Vec<(u128, u32)>; 2],
+    /// The contract, if others that trade in it under other tokens are the same pool: a route
+    /// can swap in only one of them.
+    #[serde(default, with = "wire", skip_serializing_if = "Option::is_none")]
+    pub owner: Option<[u8; 20]>,
 }
 
 #[derive(Clone, Debug)]
@@ -39,6 +55,33 @@ impl SampledPool {
             curves,
             owner: None,
         })
+    }
+
+    /// The samples it is made of, to make it again with [`Self::from_samples`].
+    pub fn samples(&self) -> Samples {
+        let each = [&self.curves[0], &self.curves[1]];
+        Samples {
+            points: each.map(|curve| curve.points.clone()),
+            gas: each.map(|curve| curve.gas.clone()),
+            owner: self.owner,
+        }
+    }
+
+    pub fn from_samples(samples: Samples) -> Option<Self> {
+        let pool = Self::new(samples.points)?.with_gas(samples.gas);
+        Some(Self {
+            owner: samples.owner,
+            ..pool
+        })
+    }
+
+    /// Whether it has the same samples as another.
+    pub fn same(&self, other: &Self) -> bool {
+        let curves = self.curves.iter().zip(&other.curves);
+        self.owner == other.owner
+            && curves
+                .into_iter()
+                .all(|(a, b)| a.points == b.points && a.gas == b.gas)
     }
 
     /// Names the contract behind the curve. A swap in one of its curves moves the others.

@@ -1402,10 +1402,12 @@ mod tests {
                         tick: 0,
                         liquidity,
                         fees: [500; 2],
-                        spacing: 10,
-                        tick_lo: -1000,
-                        tick_hi: 1000,
-                        ticks: vec![(-100, liquidity as i128), (100, -(liquidity as i128))],
+                        ticks: std::sync::Arc::new(crate::v3::Ticks {
+                            spacing: 10,
+                            lo: -1000,
+                            hi: 1000,
+                            list: vec![(-100, liquidity as i128), (100, -(liquidity as i128))],
+                        }),
                     };
                     V3Pool::new(&state).unwrap()
                 })

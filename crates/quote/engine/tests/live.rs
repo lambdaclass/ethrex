@@ -20,8 +20,9 @@ use ethrex_common::{
 };
 use ethrex_crypto::{Crypto, NativeCrypto};
 use ethrex_quote_engine::{
-    Ahead, AheadError, Exchange, Kind, Lacks, MAKERS, MakerPrices, Order, Pool, QuoteEngine,
+    Ahead, AheadError, Exchange, Feed, Kind, Lacks, MAKERS, MakerPrices, Order, Pool, QuoteEngine,
     SWAP_GAS, Snapshot, State, Update, router,
+    stream::{self, Book},
 };
 use ethrex_storage::{EngineType, Store};
 use ethrex_vm::{Evm, ExecutionResult, backends::ExecutionGasCap};
@@ -264,6 +265,89 @@ fn v4_key(fee: u32, spacing: i32) -> String {
     format!("{ETH:0>64}{USDC:0>64}{fee:064x}{spacing:064x}{:064x}", 0)
 }
 
+/// A client that has only the messages of a feed, each written as JSON and read again.
+struct Client {
+    feed: Feed,
+    book: Book,
+}
+
+impl Client {
+    fn new(pairs: &[(&str, &str)]) -> Self {
+        let pairs = pairs.iter().map(|(a, b)| (address(a), address(b)));
+        Self {
+            feed: Feed::new(pairs.collect()),
+            book: Book::default(),
+        }
+    }
+
+    /// Brings it up to the engine's snapshot. Returns the messages that took.
+    fn catch_up(&mut self, engine: &QuoteEngine) -> Vec<stream::Update> {
+        let snapshot = engine.snapshot().unwrap();
+        // It can turn true meanwhile, if the engine runs on its own.
+        let complete = snapshot.complete();
+        let mut messages = Vec::new();
+        while let Some(update) = self.feed.next(&snapshot) {
+            let text = serde_json::to_string(&update).unwrap();
+            let read: stream::Update = serde_json::from_str(&text).unwrap();
+            assert_eq!(read, update);
+            self.book.apply(read).unwrap();
+            messages.push(update);
+        }
+        if complete {
+            let block = Some((snapshot.number, snapshot.hash.0));
+            assert_eq!(self.book.block(), block, "every block is told of");
+            assert!(self.book.complete());
+        }
+        messages
+    }
+
+    /// It must quote every pool as the engine does. Returns how many quotes were compared.
+    fn check(&self, snapshot: &Snapshot, wanted: impl Fn(&Pool) -> bool) -> usize {
+        let key = |address, id, token0, token1| (address, id, token0, token1);
+        let mut book = BTreeMap::new();
+        for pool in self.book.pools().values() {
+            let about = &pool.about;
+            let id = about.v4.as_ref().map(|v4| v4.id);
+            let old = book.insert(key(about.address, id, about.token0, about.token1), pool);
+            assert!(old.is_none(), "twice: {about:?}");
+        }
+        let mut quotes = 0;
+        for pool in snapshot.pools.iter().filter(|pool| wanted(pool)) {
+            let id = match pool.kind {
+                Kind::V4 { id, .. } => Some(id.0),
+                _ => None,
+            };
+            let at = key(pool.address.0, id, pool.token0.0, pool.token1.0);
+            let copy = book.remove(&at).unwrap_or_else(|| panic!("lacks {at:?}"));
+            for zero_for_one in [true, false] {
+                for i in 0..100 {
+                    let amount = 3u128.pow(i % 60) + u128::from(i);
+                    let real = pool.quote(amount, zero_for_one);
+                    assert_eq!(copy.quote(amount, zero_for_one), real, "{at:?} {amount}");
+                    quotes += usize::from(real.is_some());
+                }
+            }
+        }
+        assert!(book.is_empty(), "too many: {:?}", book.keys());
+        quotes
+    }
+}
+
+thread_local! {
+    /// One client for each engine that a test checks.
+    static CLIENTS: std::cell::RefCell<BTreeMap<usize, Client>> = Default::default();
+}
+
+/// Has the client of this engine catch up, and compares the two.
+fn check_client(engine: &QuoteEngine) {
+    CLIENTS.with_borrow_mut(|clients| {
+        let key = std::ptr::from_ref(engine).addr();
+        let client = clients.entry(key).or_insert_with(|| Client::new(&[]));
+        client.catch_up(engine);
+        client.check(&engine.snapshot().unwrap(), |_| true);
+    });
+}
+
 struct Chain {
     store: Store,
     blockchain: Arc<Blockchain>,
@@ -470,6 +554,7 @@ impl Chain {
             (header.number, header.hash())
         );
         assert_eq!(snapshot.pools.len(), pools);
+        check_client(engine);
         let mut compared = 0;
         for pool in &snapshot.pools {
             for zero_for_one in [true, false] {
@@ -703,6 +788,15 @@ async fn quotes_follow_the_chain() {
             },
         ),
     ];
+    // One client hears of every block, and one is too slow for that.
+    let (mut quick, mut slow) = (Client::new(&[]), Client::new(&[]));
+    slow.catch_up(&engine);
+    let first = quick.catch_up(&engine);
+    assert_eq!((first.len(), first[0].added.len()), (1, 5));
+    println!(
+        "all pools in {} bytes",
+        serde_json::to_string(&first).unwrap().len()
+    );
     for (name, calls, expected) in steps {
         let ahead = ahead_of(&chain, &engine, &head, &calls);
         head = chain.block(&head, &calls).await;
@@ -713,6 +807,25 @@ async fn quotes_follow_the_chain() {
         same_pools(&engine, &ahead);
         assert_eq!(update, expected, "{name}");
         compared += chain.check(&engine, &head, 5);
+        // Only what changed, and ticks only when liquidity did.
+        let told = quick.catch_up(&engine);
+        let [message] = &told[..] else {
+            panic!("{name}: {told:?}")
+        };
+        let ticks = message
+            .changed
+            .iter()
+            .filter(|pool| matches!(&pool.state, stream::State::V3(v3) if v3.ticks.is_some()));
+        let changed = message.changed.len();
+        assert_eq!(
+            (changed, ticks.count()),
+            (update.moved + update.loaded, update.loaded),
+            "{name}"
+        );
+        assert!(message.complete && message.added.is_empty() && message.removed.is_empty());
+        assert!(quick.catch_up(&engine).is_empty());
+        let size = serde_json::to_string(message).unwrap().len();
+        println!("  {changed} pools told of in {size} bytes");
     }
 
     compared += v4_steps(&chain, &engine, &mut head).await;
@@ -744,6 +857,11 @@ async fn quotes_follow_the_chain() {
         }
     );
     compared += chain.check(&engine, &side, 6);
+    for client in [&mut quick, &mut slow] {
+        assert_eq!(client.catch_up(&engine).len(), 1);
+        let quotes = client.check(&engine.snapshot().unwrap(), |_| true);
+        assert!(quotes > 500, "{quotes}");
+    }
     head = side;
 
     // On its own: from the committed head to the published snapshot.
@@ -1042,6 +1160,7 @@ fn check_curve(chain: &Chain, engine: &QuoteEngine, header: &BlockHeader) -> usi
     let sold = keccak(b"TokenExchange(address,int128,uint256,int128,uint256)");
     let snapshot = engine.snapshot().unwrap();
     assert_eq!(snapshot.hash, header.hash());
+    check_client(engine);
     // 3pool serves three pairs, the others one each.
     assert_eq!(snapshot.pools.len(), 5);
     // Quotes are for the next block, and some pools move with time.
@@ -1252,6 +1371,7 @@ fn relatives_genesis() -> (Genesis, BTreeMap<String, String>) {
 fn check_relatives(chain: &Chain, engine: &QuoteEngine, header: &BlockHeader) -> (usize, u32) {
     let snapshot = engine.snapshot().unwrap();
     assert_eq!(snapshot.hash, header.hash());
+    check_client(engine);
     assert_eq!(snapshot.pools.len(), 4);
     let next = BlockHeader {
         number: header.number + 1,
@@ -2104,6 +2224,7 @@ async fn converters_give_their_own_rates() {
 /// own contracts, each must give exactly what the route promises. Returns the kinds of pool
 /// that took part, with how many swaps there were in each.
 fn check_swaps(engine: &QuoteEngine, trades: &[(&str, &str, u128)]) -> BTreeMap<String, usize> {
+    check_client(engine);
     let mut kinds = BTreeMap::new();
     for (token_in, token_out, most) in trades {
         for share in [1, 40, 1_000, 30_000] {
@@ -2359,8 +2480,22 @@ async fn follows_any_token_once_asked() {
         vec![(V3_LOW, mint(203_000, 203_800, 3 * E18))],
         vec![(twos[1], swap(false, 2_000 * E18))],
     ];
+    // A client that wants one pair has the pools that its routes can use, and finds the same.
+    let client = std::cell::RefCell::new(Client::new(&[(one, two)]));
     let mut compared = 0;
     let compare = |compared: &mut usize| {
+        let mut client = client.borrow_mut();
+        client.catch_up(&engine);
+        let snapshot = engine.snapshot().unwrap();
+        assert!(client.check(&snapshot, |_| true) > 0);
+        for share in [1, 30, 1_000] {
+            let route = route(&engine, one, two, 5 * M / share).unwrap();
+            let own = client
+                .book
+                .route(address(one).0, address(two).0, 5 * M / share, 0.0);
+            let off = own.unwrap().amount_out as f64 / route.amount_out as f64 - 1.0;
+            assert!(off.abs() < 1e-6, "{off}");
+        }
         let (ours, theirs) = (engine.snapshot().unwrap(), told[0].snapshot().unwrap());
         assert_eq!(ours.hash, theirs.hash);
         assert!(pools(&ours, true) == pools(&theirs, true));
@@ -2414,17 +2549,44 @@ async fn follows_any_token_once_asked() {
     update();
     compare(&mut compared);
 
+    // Each client gets the pools of its tokens only, and pools go when their token does.
+    let on = |pool: &Pool, token: &str| [pool.token0, pool.token1].contains(&address(token));
+    let snapshot = engine.snapshot().unwrap();
+    let mut first = Client::new(&[(USDC, one)]);
+    first.catch_up(&engine);
+    first.check(&snapshot, |pool| !on(pool, two));
+    assert_eq!(first.book.pools().len(), core + 3);
+
     // Room for one: the token asked for last stays.
     let small = QuoteEngine::for_any_token(chain.store.clone(), &[]).with_at_most(1);
     small.update().unwrap();
+    let mut client = Client::new(&[]);
+    client.catch_up(&small);
+    let mut numbers = Vec::new();
     for token in [one, two, one, two] {
         small.follow_tokens(address(token), address(USDC)).unwrap();
+        let told = client.catch_up(&small);
+        assert_eq!((told.len(), told[0].added.len()), (1, 3));
+        assert_eq!(
+            told[0].removed.len(),
+            if numbers.is_empty() { 0 } else { 3 }
+        );
+        client.check(&small.snapshot().unwrap(), |_| true);
+        numbers.push(
+            told[0]
+                .added
+                .iter()
+                .map(|pool| pool.pool)
+                .collect::<BTreeSet<_>>(),
+        );
         assert_eq!(small.snapshot().unwrap().pools.len(), core + 3);
         assert!(small.follows(address(token), address(USDC)));
         assert!(route(&small, token, USDC, M).is_some());
     }
     assert!(!small.follows(address(one), address(USDC)));
     assert!(route(&small, one, USDC, M).is_none());
+    // A pool that comes back has its old number.
+    assert!(numbers[0] == numbers[2] && numbers[1] == numbers[3] && numbers[0] != numbers[1]);
 }
 
 /// Pools of Curve and Fluid are listed by exchange rather than looked up by token. Those of a
@@ -2555,6 +2717,7 @@ fn fluid_swap(zero_for_one: bool, amount: u128) -> String {
 fn check_fluid(chain: &Chain, engine: &QuoteEngine, header: &BlockHeader) -> (usize, usize) {
     let snapshot = engine.snapshot().unwrap();
     assert_eq!(snapshot.hash, header.hash());
+    check_client(engine);
     let next = BlockHeader {
         number: header.number + 1,
         timestamp: header.timestamp + 12,
@@ -2823,6 +2986,7 @@ fn check_probed(
     header: &BlockHeader,
 ) -> (usize, f64, f64) {
     let snapshot = engine.snapshot().unwrap();
+    check_client(engine);
     let mut next = header.clone();
     next.timestamp += 12;
     next.number += 1;
