@@ -11,7 +11,8 @@ use crate::{
         cold_account_access_cost, floor_tokens_in_access_list, total_cost_floor_per_token,
         tx_base_cost,
     },
-    vm::{Substate, VM},
+    precompiles::is_active_fork_precompile,
+    vm::{Substate, VM, VMType},
 };
 use ExceptionalHalt::OutOfGas;
 use bytes::Bytes;
@@ -764,9 +765,10 @@ pub fn eip7702_get_code(
     accrued_substate: &mut Substate,
     address: Address,
     fork: Fork,
+    vm_type: VMType,
 ) -> Result<(bool, u64, Address, Code), VMError> {
     let (is_delegation, cost, code_address, bytecode) =
-        eip7702_get_code_opt(db, accrued_substate, address, fork)?;
+        eip7702_get_code_opt(db, accrued_substate, address, fork, vm_type)?;
     Ok((
         is_delegation,
         cost,
@@ -783,8 +785,9 @@ pub(crate) fn eip7702_get_code_opt(
     accrued_substate: &mut Substate,
     address: Address,
     fork: Fork,
+    vm_type: VMType,
 ) -> Result<(bool, u64, Address, Option<Code>), VMError> {
-    eip7702_get_code_opt_with_code_hash(db, accrued_substate, address, fork, None)
+    eip7702_get_code_opt_with_code_hash(db, accrued_substate, address, fork, vm_type, None)
 }
 
 /// Like [`eip7702_get_code_opt`], accepting an optional pre-fetched `code_hash` for `address`
@@ -795,6 +798,7 @@ pub(crate) fn eip7702_get_code_opt_with_code_hash(
     accrued_substate: &mut Substate,
     address: Address,
     fork: Fork,
+    vm_type: VMType,
     prefetched_code_hash: Option<H256>,
 ) -> Result<(bool, u64, Address, Option<Code>), VMError> {
     let (bytecode, delegation) = match prefetched_code_hash {
@@ -809,10 +813,12 @@ pub(crate) fn eip7702_get_code_opt_with_code_hash(
 
     accrued_substate.add_accessed_address(auth_address);
     let auth_account = db.get_account(auth_address)?;
-    let authorized_bytecode = if !auth_account.has_code() {
+    let auth_code_hash = auth_account.info.code_hash;
+    let authorized_bytecode = if !auth_account.has_code()
+        || is_active_fork_precompile(&auth_address, fork, vm_type, db.precompile_moves.as_deref())
+    {
         None
     } else {
-        let auth_code_hash = auth_account.info.code_hash;
         let code = db.get_code(auth_code_hash)?;
         if code.is_empty() {
             None
