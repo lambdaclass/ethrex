@@ -409,7 +409,18 @@ impl BatchAccountReads {
                 foreground,
                 addresses,
                 move || resolve_state(&storage, &blockchain, &named),
-                |state: &StateView, address| state.account_state(address).map_err(RpcErr::from),
+                |state: &StateView, chunk| {
+                    // Keep per-request errors isolated when a batched read fails.
+                    if state.supports_flat_batches()
+                        && let Ok((accounts, _)) = state.account_states_batch(chunk, false)
+                    {
+                        return accounts.into_iter().map(Ok).collect();
+                    }
+                    chunk
+                        .iter()
+                        .map(|&address| state.account_state(address).map_err(RpcErr::from))
+                        .collect()
+                },
             )
             .await;
             for (address, account) in accounts {
@@ -456,7 +467,7 @@ async fn read_accounts<S>(
     foreground: Option<ForegroundGuard>,
     addresses: Vec<Address>,
     bind: impl FnOnce() -> Result<S, RpcErr> + Send + 'static,
-    read: impl Fn(&S, Address) -> AccountRead + Send + 'static,
+    read: impl Fn(&S, &[Address]) -> Vec<AccountRead> + Send + 'static,
 ) -> Vec<(Address, AccountRead)> {
     let cancelled = Arc::new(AtomicBool::new(false));
     let _cancel_on_drop = super::CancelOnDrop(Arc::clone(&cancelled));
@@ -480,11 +491,7 @@ async fn read_accounts<S>(
             if cancelled.load(Ordering::Acquire) {
                 break;
             }
-            accounts.extend(
-                chunk
-                    .iter()
-                    .map(|&address| (address, read(&state, address))),
-            );
+            accounts.extend(chunk.iter().copied().zip(read(&state, chunk)));
         }
         // The state is released before the pause ends, and the permit after both.
         drop(state);
@@ -1101,12 +1108,40 @@ fn read_storage_values(
             return Err(state_read_cancelled());
         }
         let mut values = Vec::with_capacity(slots.len());
-        for slot in slots {
+        if !state.supports_flat_batches() || slots.is_empty() {
+            for slot in slots {
+                if cancelled.load(Ordering::Acquire) {
+                    return Err(state_read_cancelled());
+                }
+                let value = state.storage_at(address, slot)?.unwrap_or_default();
+                values.push(format!("{:#x}", H256::from_uint(&value)));
+            }
+            result.insert(format!("{address:#x}"), values);
+            continue;
+        }
+        let account_hash = ethrex_common::utils::keccak(address.as_bytes());
+        let root = state.account_state(address)?.map(|a| a.storage_root);
+        for chunk in slots.chunks(SHARED_ACCOUNT_READ_CHUNK) {
             if cancelled.load(Ordering::Acquire) {
                 return Err(state_read_cancelled());
             }
-            let value = state.storage_at(address, slot)?.unwrap_or_default();
-            values.push(format!("{:#x}", H256::from_uint(&value)));
+            let Some(root) = root else {
+                values.extend(std::iter::repeat_n(
+                    format!("{:#x}", H256::zero()),
+                    chunk.len(),
+                ));
+                continue;
+            };
+            let keys: Vec<_> = chunk
+                .iter()
+                .map(|&slot| (account_hash, root, slot))
+                .collect();
+            let (batch, _) = state.storage_values_batch(&keys, false)?;
+            values.extend(
+                batch
+                    .into_iter()
+                    .map(|v| format!("{:#x}", H256::from_uint(&v.unwrap_or_default()))),
+            );
         }
         result.insert(format!("{address:#x}"), values);
     }
@@ -1337,7 +1372,7 @@ mod tests {
             Some(foreground),
             addresses,
             || Ok(()),
-            read,
+            move |state, chunk| chunk.iter().map(|&address| read(state, address)).collect(),
         ));
         tokio::task::spawn_blocking(move || entered_rx.recv())
             .await
@@ -3073,7 +3108,7 @@ mod tests {
         let mut trie_store = Store::new("", EngineType::InMemory).unwrap();
         trie_store.add_initial_state(genesis.clone()).await.unwrap();
         let dir = tempfile::tempdir().unwrap();
-        let mut ethrexdb_store = Store::new(dir.path(), EngineType::EthrexDbHybrid).unwrap();
+        let mut ethrexdb_store = Store::new(dir.path(), EngineType::EthrexDbPureRust).unwrap();
         assert!(ethrexdb_store.is_inline_merkle_v2());
         ethrexdb_store.add_initial_state(genesis).await.unwrap();
 
@@ -3114,6 +3149,21 @@ mod tests {
         let trie_context = crate::test_utils::context_without_p2p(trie_store);
         let ethrexdb_context = crate::test_utils::context_without_p2p(ethrexdb_store);
 
+        // Unsorted requests, misses and duplicates cross the shared-read chunk boundary.
+        let keys: Vec<_> = (0..(SHARED_ACCOUNT_READ_CHUNK * 2 + 5))
+            .map(|n| H256::from_low_u64_be(((n * 71) % 97) as u64))
+            .collect();
+        let request = rpc_request(
+            1,
+            "eth_getStorageValues",
+            json!([{format!("{contract:#x}"):keys}]),
+        );
+        let actual = crate::rpc::serve_public_request(&request, &ethrexdb_context).await;
+        let expected = crate::rpc::serve_public_request(&request, &trie_context).await;
+        let actual: Value = serde_json::from_slice(&actual.into_vec()).unwrap();
+        let expected: Value = serde_json::from_slice(&expected.into_vec()).unwrap();
+        assert!(actual.get("result").is_some());
+        assert_eq!(actual, expected);
         let genesis_block = || {
             BlockIdentifierOrHash::Identifier(
                 crate::types::block_identifier::BlockIdentifier::Number(0),

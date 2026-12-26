@@ -23133,6 +23133,13 @@ impl StateView {
     pub fn account_state(&self, address: Address) -> Result<Option<AccountState>, StoreError> {
         self.store.account_state_with_pinned(&self.pinned, address)
     }
+    /// Whether this pin can perform typed flat reads at exactly its bound root.
+    pub fn supports_flat_batches(&self) -> bool {
+        self.pinned.flat_bound
+            && self.pinned.storage_flat_trusted
+            && self.pinned.read_view.supports_typed_flat_reads()
+    }
+
     /// Batched account lookup served entirely from this pinned snapshot and trie cache,
     /// without re-binding against the live store.
     pub fn account_states_batch(
