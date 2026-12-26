@@ -28,13 +28,15 @@ use ethrex_common::{H256, fd_limit::raise_fd_limit};
 use ethrex_config::networks::Network;
 use ethrex_p2p::sync::{HistoryFiles, SyncMode};
 use ethrex_storage::{
-    ArchiveBackend, MissingArchive, Store, StoreConfig, error::StoreError, has_valid_db,
+    ArchiveBackend, EthrexDbConfig, MissingArchive, Store, StoreConfig, error::StoreError,
+    has_valid_db,
 };
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use tracing::{info, warn};
 
 use crate::{
     cli::{Options, compute_effective_datadir},
+    config::ethrexdb_toml_for_another_database,
     initializers::{
         get_network, init_blockchain, init_store_with_config_and_backend, init_tracing,
         load_store_with_config_and_backend, migrate_datadir_if_needed, open_restored_store,
@@ -179,6 +181,14 @@ fn store_config(opts: &Options, archive: Option<Arc<dyn ArchiveBackend>>) -> Sto
         missing_archive: MissingArchive::Allow,
         ..opts.store_config()
     }
+}
+
+/// [`store_config`] for another database than the one of the node `opts` are for: its bytecode is
+/// where it has it, never in the node's file.
+fn other_store_config(opts: &Options, archive: Option<Arc<dyn ArchiveBackend>>) -> StoreConfig {
+    let mut config = store_config(opts, archive);
+    config.ethrexdb.own_code_slab = true;
+    config
 }
 
 /// The data directory `opts` name, unless a snapshot restore into it is not finished.
@@ -878,7 +888,7 @@ impl ImportEraCommand {
                     let (backend_override, _) = resolve_archive_backend(&self.opts)?;
                     let source = load_store_with_config_and_backend(
                         dir,
-                        store_config(&self.opts, None),
+                        other_store_config(&self.opts, None),
                         backend_override,
                     )
                     .await
@@ -952,7 +962,7 @@ impl MergeErasCommand {
         let out = EraDirs::of_datadir(&self.out_datadir);
         let (backend_override, _) = resolve_archive_backend(&self.opts)?;
         let open = |path: &Path| {
-            open_store_with_backend(path, backend_override, store_config(&self.opts, None))
+            open_store_with_backend(path, backend_override, other_store_config(&self.opts, None))
         };
         let report = if self.consume_eras {
             merge_eras_consuming(&eras, &out, open).await
@@ -1207,12 +1217,12 @@ impl ImportParallelCommand {
         let worker_threads = self
             .cpu_workers
             .unwrap_or_else(|| (avail_cpus / concurrency).clamp(2, 4));
-        let worker_ethrexdb_cache = self.ethrexdb_cache_bytes.unwrap_or({
-            if concurrency >= 2 {
-                4 * 1024 * 1024 * 1024
-            } else {
-                8 * 1024 * 1024 * 1024
-            }
+        let worker_ethrexdb_cache = self.ethrexdb_cache_bytes.unwrap_or_else(|| {
+            let share: u64 = if concurrency >= 2 { 4 << 30 } else { 8 << 30 };
+            self.opts
+                .ethrexdb_config
+                .cache_bytes
+                .map_or(share, |configured| share.min(configured as u64))
         });
         let worker_code_cache = self
             .opts
@@ -1268,6 +1278,12 @@ impl ImportParallelCommand {
                 })
             };
 
+            let settings = Arc::new(EraWorkerSettings::new(
+                &self.opts.ethrexdb_config,
+                &self.work_dir,
+                worker_ethrexdb_cache,
+                requested_backend,
+            )?);
             let mut join_set = tokio::task::JoinSet::new();
             let network_arg: std::ffi::OsString = match &network {
                 ethrex_config::networks::Network::GenesisPath(path) => {
@@ -1297,6 +1313,7 @@ impl ImportParallelCommand {
                 let log_level_str = log_level_str.clone();
                 let stride = self.opts.archive_trie_stride;
                 let requested_backend = requested_backend.to_string();
+                let settings = Arc::clone(&settings);
 
                 join_set.spawn(async move {
                     let worker_slot = tokio::select! {
@@ -1339,6 +1356,7 @@ impl ImportParallelCommand {
                     cmd.kill_on_drop(true);
                     cmd.stdin(std::process::Stdio::piped());
                     cmd.env("ETHREX_EXIT_ON_STDIN_EOF", "1");
+                    settings.apply(&mut cmd);
                     cmd.arg("archive").arg("import-era");
                     if explicit_network || !is_dev {
                         cmd.arg("--network").arg(&network_arg);
@@ -1390,18 +1408,9 @@ impl ImportParallelCommand {
                     // CPU cores or OOM host RAM, plus machine-wide bootstrap lock serialization.
                     cmd.env("RAYON_NUM_THREADS", worker_threads.to_string())
                         .env("TOKIO_WORKER_THREADS", "2")
-                        .env("ETHREXDB_WORKERS", "2")
                         .env("ETHREXDB_CPU_WORKERS", worker_threads.to_string())
-                        .env("ETHREXDB_CACHE_BYTES", worker_ethrexdb_cache.to_string())
-                        .env("ETHREXDB_FLAT_CACHE_MIB", "1024")
                         .env("ETHREX_IMPORT_BATCH_SIZE", worker_batch_size.to_string())
-                        .env("ETHREX_BOOTSTRAP_LOCK_PATH", &bootstrap_lock_path)
-                        .env_remove("ETHREXDB_CODE_SLAB_PATH");
-                    if requested_backend == "ethrexdb"
-                        && std::env::var_os("ETHREXDB_CODE_SLAB").is_none()
-                    {
-                        cmd.env("ETHREXDB_CODE_SLAB", "1");
-                    }
+                        .env("ETHREX_BOOTSTRAP_LOCK_PATH", &bootstrap_lock_path);
 
                     let mut child = cmd
                         .spawn()
@@ -1470,7 +1479,7 @@ impl ImportParallelCommand {
             .collect();
         let out_dirs = EraDirs::of_datadir(&final_effective_out);
         let open = |path: &Path| {
-            open_store_with_backend(path, backend_override, store_config(&self.opts, None))
+            open_store_with_backend(path, backend_override, other_store_config(&self.opts, None))
         };
         let expected_eras: Vec<(u64, u64, H256)> = self
             .eras
@@ -1497,6 +1506,7 @@ impl ImportParallelCommand {
         if !self.skip_verify {
             let mut verify_opts = self.opts.clone();
             verify_opts.datadir = self.out_datadir.clone();
+            verify_opts.ethrexdb_config.own_code_slab = true;
             let (store, _archive, _) = open_settled_for_inspection(&verify_opts).await?;
             let verify_res = verify_archive(
                 &store,
@@ -1543,6 +1553,55 @@ impl ImportParallelCommand {
             report.main_entries_merged
         );
         Ok(())
+    }
+}
+
+/// What the era workers of `import-parallel` take from the `[storage.ethrexdb]` settings.
+struct EraWorkerSettings {
+    /// A configuration file with those settings, but for the node's bytecode file. The environment
+    /// goes on winning over them in a worker, which inherits it.
+    config: PathBuf,
+    /// The share of the host each worker gets. The settings may lower it, but not raise it: they
+    /// size one node, and the workers run at once.
+    env: Vec<(&'static str, String)>,
+}
+
+impl EraWorkerSettings {
+    fn new(
+        ethrexdb: &EthrexDbConfig,
+        work_dir: &Path,
+        cache_bytes: u64,
+        requested_backend: &str,
+    ) -> eyre::Result<Self> {
+        let config = work_dir.join("era-worker.toml");
+        std::fs::write(&config, ethrexdb_toml_for_another_database(ethrexdb)?)
+            .map_err(|e| eyre::eyre!("failed to write {}: {e}", config.display()))?;
+        let at_most =
+            |configured: Option<usize>, share: usize| configured.unwrap_or(share).min(share);
+        let mut env = vec![
+            ("ETHREXDB_WORKERS", at_most(ethrexdb.workers, 2).to_string()),
+            ("ETHREXDB_CACHE_BYTES", cache_bytes.to_string()),
+            (
+                "ETHREXDB_FLAT_CACHE_MIB",
+                at_most(ethrexdb.flat_cache_mib, 1024).to_string(),
+            ),
+        ];
+        // Eras keep their bytecode in a file of their own unless told otherwise.
+        if requested_backend == "ethrexdb"
+            && ethrexdb.code_slab.is_none()
+            && std::env::var_os("ETHREXDB_CODE_SLAB").is_none()
+        {
+            env.push(("ETHREXDB_CODE_SLAB", "1".to_string()));
+        }
+        Ok(Self { config, env })
+    }
+
+    /// Adds the settings to `cmd`, the worker's program with no argument yet.
+    fn apply(&self, cmd: &mut tokio::process::Command) {
+        cmd.arg("--config")
+            .arg(&self.config)
+            .envs(self.env.iter().map(|(name, value)| (name, value)))
+            .env_remove("ETHREXDB_CODE_SLAB_PATH");
     }
 }
 
@@ -1836,7 +1895,7 @@ impl BackfillJoinCommand {
             })?,
         );
         let (backend_override, _) = resolve_archive_backend(&self.opts)?;
-        let bf_store_config = store_config(&self.opts, Some(bf_archive.clone()));
+        let bf_store_config = other_store_config(&self.opts, Some(bf_archive.clone()));
         let bf_store =
             open_store_with_backend(&self.backfill_datadir, backend_override, bf_store_config)
                 .map_err(|error| {
@@ -2194,6 +2253,8 @@ impl SnapshotSyncCommand {
             ));
         }
         check_backend_archive_mode(requested_backend, opts.archive_mode)?;
+        // Before anything is downloaded: the restored database could not be opened at the end.
+        ethrex_storage::require_managed_code_slab(&opts.ethrexdb_config)?;
         raise_fd_limit()?;
         // Held to the end: no node may run on the datadir meanwhile, and one that does already
         // stops this here.
@@ -2349,7 +2410,7 @@ async fn open_era_datadir(
             )
         })?
         .map(Arc::new);
-    let store_config = store_config(
+    let store_config = other_store_config(
         opts,
         archive
             .clone()
@@ -2929,9 +2990,12 @@ impl ExportHistoryCommand {
                 .ok_or_else(|| eyre::eyre!("--to-block is required without --ere-dir"))?;
             let datadir = settled_datadir(&self.opts, &network)?;
             let (backend_override, _) = resolve_archive_backend(&self.opts)?;
-            let mut store =
-                open_store_with_backend(&datadir, backend_override, store_config(&self.opts, None))
-                    .map_err(|e| eyre::eyre!("Failed to open store: {e}"))?;
+            let mut store = open_store_with_backend(
+                &datadir,
+                backend_override,
+                other_store_config(&self.opts, None),
+            )
+            .map_err(|e| eyre::eyre!("Failed to open store: {e}"))?;
             store.set_chain_config(&genesis.config).await?;
             store.load_initial_state().await?;
             let seg =
@@ -3105,6 +3169,80 @@ mod tests {
             assert_eq!(configured.missing_archive, MissingArchive::Allow);
             assert_eq!(parse(&[]).ethrexdb, Default::default(), "{command:?}");
         }
+    }
+
+    /// An era worker SHALL run with the `[storage.ethrexdb]` settings of the configuration file,
+    /// within its share of the host, but SHALL never be given the node's bytecode file.
+    #[test]
+    fn era_workers_take_the_ethrexdb_settings_but_not_the_bytecode_file() {
+        use crate::cli::{CLI, Subcommand};
+
+        let parse = |args: Vec<std::ffi::OsString>| {
+            let (cli, _) = CLI::try_parse_from_with_config(args).expect("parse");
+            let Some(Subcommand::Archive(mut archive)) = cli.command else {
+                panic!("not an archive command");
+            };
+            let options = archive.command.options_mut().expect("options");
+            options.ethrexdb_config.clone()
+        };
+        let worker = |config: &str| {
+            let dir = tempfile::tempdir().expect("temp dir");
+            let file = dir.path().join("node.toml");
+            std::fs::write(&file, config).expect("write");
+            let node = ["ethrex", "--config", file.to_str().expect("UTF-8")];
+            let node = [&node[..], &["archive", "stats"]].concat();
+            let node = parse(node.into_iter().map(Into::into).collect());
+            let settings = EraWorkerSettings::new(&node, dir.path(), 1 << 32, "ethrexdb");
+            let mut cmd = tokio::process::Command::new("ethrex");
+            settings.expect("settings").apply(&mut cmd);
+            cmd.args(["archive", "import-era", "--from", "0", "--to", "1"]);
+            let cmd = cmd.as_std();
+            let args = [cmd.get_program()].into_iter().chain(cmd.get_args());
+            let taken = parse(args.map(Into::into).collect());
+            let env: std::collections::HashMap<String, Option<String>> = cmd
+                .get_envs()
+                .map(|(name, value)| {
+                    let text = |text: &std::ffi::OsStr| text.to_str().expect("UTF-8").to_string();
+                    (text(name), value.map(text))
+                })
+                .collect();
+            assert_eq!(env["ETHREXDB_CODE_SLAB_PATH"], None, "inherited");
+            (node, taken, env)
+        };
+        let set = |value: &str| Some(value.to_string());
+
+        let (node, taken, env) = worker(
+            "[storage.ethrexdb]\ndirect_io = false\ncode_slab = false\n\
+             code_slab_path = \"/mnt/code/node.slab\"\nio_backend = \"posix\"\nlidx = false\n\
+             auto_sflt = false\nsflt_path = \"/mnt/a.sflt\"\npin_base_snapshot = true\n\
+             tight_stream = true\nira_arena = false\nworkers = 1\nflat_cache_mib = 64\n\
+             cache_bytes = 1073741824\n",
+        );
+        assert_eq!(
+            (taken.direct_io, taken.code_slab),
+            (Some(false), Some(false))
+        );
+        assert!(node.code_slab_path.is_some());
+        let expected = EthrexDbConfig {
+            code_slab_path: None,
+            ..node
+        };
+        assert_eq!(taken, expected);
+        assert!(!env.contains_key("ETHREXDB_CODE_SLAB"), "{env:?}");
+        assert_eq!(env["ETHREXDB_WORKERS"], set("1"));
+        assert_eq!(env["ETHREXDB_FLAT_CACHE_MIB"], set("64"));
+
+        // Settings that size a whole host do not raise what a worker gets.
+        let (_, _, env) =
+            worker("[storage.ethrexdb]\ncode_slab = true\nworkers = 64\nflat_cache_mib = 8192\n");
+        assert!(!env.contains_key("ETHREXDB_CODE_SLAB"), "{env:?}");
+        assert_eq!(env["ETHREXDB_WORKERS"], set("2"));
+        assert_eq!(env["ETHREXDB_FLAT_CACHE_MIB"], set("1024"));
+        assert_eq!(env["ETHREXDB_CACHE_BYTES"], set("4294967296"));
+
+        let (_, taken, env) = worker("");
+        assert_eq!(taken, EthrexDbConfig::default());
+        assert_eq!(env["ETHREXDB_CODE_SLAB"], set("1"));
     }
 
     #[test]

@@ -2387,6 +2387,11 @@ pub struct EthrexDbConfig {
     pub code_slab: Option<bool>,
     /// External bytecode slab file path (`ETHREXDB_CODE_SLAB_PATH`).
     pub code_slab_path: Option<PathBuf>,
+    /// The database is not the one these settings are for, such as the source of an import: if it
+    /// exists, its bytecode stays where it has it, and if not, it gets a file of its own. Wins over
+    /// `code_slab_path`, and over `code_slab` for one that exists, also when they come from the
+    /// environment.
+    pub own_code_slab: bool,
     /// Enable/disable the 1-hop `.lidx` leaf directory sidecar (`ETHREXDB_LIDX`).
     pub lidx: Option<bool>,
     /// Enable/disable background `.sflt` Ribbon filter auto-build (`ETHREXDB_AUTO_SFLT`).
