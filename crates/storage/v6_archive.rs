@@ -9,7 +9,10 @@
 //!
 //! During execution of speculative blocks above EthrexDB's durable head, per-block reverse flat
 //! diffs ([`ArchiveCommitLayer`]) are staged privately in [`SpeculativeV6ArchiveBuffer`], keyed by
-//! `BlockHash`. Nothing enters Archive RocksDB until a checkpoint has reserved a canonical target
+//! `BlockHash`. Only the blocks EthrexDB holds have one there: its head and its ancestors down to
+//! the durable head. A block validated without being committed, or rolled back since, can only be
+//! sealed after EthrexDB commits it again, and that takes executing it again, which captures its
+//! diff anew. Nothing enters Archive RocksDB until a checkpoint has reserved a canonical target
 //! `T = (tnum, thash)` above the durable head `D`. Every checkpoint of the backend, whichever
 //! thread runs it, then goes through [`V6ArchiveCheckpoints`]:
 //!
@@ -192,9 +195,10 @@ fn layer_bytes(layer: &ArchiveCommitLayer) -> usize {
 
 /// Speculative per-block [`ArchiveCommitLayer`]s awaiting canonical EthrexDB v6 checkpointing.
 ///
-/// Every checkpoint needs the layer of each block it seals, so none is dropped to save memory.
-/// Past the byte budget no further block is taken instead, until a checkpoint has sealed some
-/// (see [`Store::build_v6_archive_block_with_view`]).
+/// Every checkpoint needs the layer of each block it seals, so none of a block EthrexDB holds is
+/// dropped to save memory. Past the byte budget those of other blocks go, and then no further
+/// block is taken until a checkpoint has sealed some (see
+/// [`Store::build_v6_archive_block_with_view`]).
 #[derive(Debug)]
 pub(crate) struct SpeculativeV6ArchiveBuffer {
     by_hash: FxHashMap<BlockHash, Arc<ArchiveCommitLayer>>,
@@ -266,6 +270,18 @@ impl SpeculativeV6ArchiveBuffer {
             }
         }
         true
+    }
+
+    /// The layers held now, for [`Self::remove_layer`].
+    pub(crate) fn layers(&self) -> Vec<Arc<ArchiveCommitLayer>> {
+        self.by_hash.values().cloned().collect()
+    }
+
+    /// Removes `layer`, unless its block has another one by now.
+    pub(crate) fn remove_layer(&mut self, layer: &Arc<ArchiveCommitLayer>) -> bool {
+        self.get(&layer.block_hash)
+            .is_some_and(|held| Arc::ptr_eq(held, layer))
+            && self.remove(&layer.block_hash)
     }
 
     /// Records (or replaces) the speculative archive reverse-diff layer for `layer.block_hash`.
@@ -1016,6 +1032,19 @@ mod tests {
         }
         held(&buf);
         assert!(buf.remove(&hash(13)));
+        held(&buf);
+        // A layer listed before its block got another one takes neither with it.
+        let listed: FxHashMap<_, _> = buf
+            .layers()
+            .into_iter()
+            .map(|layer| (layer.block_hash, layer))
+            .collect();
+        assert_eq!(listed.len(), buf.len());
+        buf.insert(layer_of(4, hash(14), 5_000));
+        assert!(!buf.remove_layer(&listed[&hash(14)]));
+        assert!(buf.get(&hash(14)).is_some());
+        assert!(buf.remove_layer(&listed[&hash(24)]));
+        assert!(buf.get(&hash(24)).is_none());
         held(&buf);
         buf.evict_through(4);
         assert_eq!(buf.len(), 4);

@@ -347,10 +347,68 @@ impl FullSync {
                 dummy_peer_handler(store).await
             }
         };
-        let manager = SyncManager::new_with_history(
+        let sync = Self {
+            manager: Self::manager(
+                store,
+                blockchain,
+                peers,
+                Some(history),
+                cancel.clone(),
+                tracker.clone(),
+            )
+            .await,
+            store: store.clone(),
+            cancel,
+            tracker,
+            reads,
+            recorded_at_first_read,
+        };
+        sync.manager.sync_to_fcu_head(sync_head);
+        sync
+    }
+
+    /// Starts a sync to `sync_head` that downloads every block from `peer`.
+    pub async fn from_peer(
+        store: &Store,
+        blockchain: &Arc<Blockchain>,
+        peer: &ServingNode,
+        sync_head: H256,
+    ) -> Self {
+        let cancel = CancellationToken::new();
+        let tracker = TaskTracker::new();
+        let peers = peer.as_only_peer().await;
+        let sync = Self {
+            manager: Self::manager(
+                store,
+                blockchain,
+                peers,
+                None,
+                cancel.clone(),
+                tracker.clone(),
+            )
+            .await,
+            store: store.clone(),
+            cancel,
+            tracker,
+            reads: Reads::default(),
+            recorded_at_first_read: Arc::default(),
+        };
+        sync.manager.sync_to_fcu_head(sync_head);
+        sync
+    }
+
+    async fn manager(
+        store: &Store,
+        blockchain: &Arc<Blockchain>,
+        peers: PeerHandler,
+        history: Option<HistoryFiles>,
+        cancel: CancellationToken,
+        tracker: TaskTracker,
+    ) -> SyncManager {
+        SyncManager::new_with_history(
             peers,
             &SyncMode::Full,
-            cancel.clone(),
+            cancel,
             blockchain.clone(),
             store.clone(),
             std::env::temp_dir(),
@@ -358,19 +416,10 @@ impl FullSync {
                 mode: HistoryChain::Off,
                 tx_index_horizon: 0,
             },
-            tracker.clone(),
-            Some(history),
-        )
-        .await;
-        manager.sync_to_fcu_head(sync_head);
-        Self {
-            manager,
-            store: store.clone(),
-            cancel,
             tracker,
-            reads,
-            recorded_at_first_read,
-        }
+            history,
+        )
+        .await
     }
 
     /// Cancels the sync once the head is at or past `block`, as a shutdown does.
