@@ -4317,14 +4317,14 @@ dependencies = [
 
 [[package]]
 name = "ethrex-quote"
-version = "33.0.0"
+version = "35.0.0"
 dependencies = [
  "ruint",
 ]
 
 [[package]]
 name = "ethrex-quote-engine"
-version = "33.0.0"
+version = "35.0.0"
 dependencies = [
  "arc-swap",
  "bytes",

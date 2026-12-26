@@ -236,17 +236,17 @@ impl Iterator for Ordered {
 mod tests {
     use super::*;
     use ethrex_common::{
-        Address,
+        Address, U256,
         types::{EIP1559Transaction, Transaction},
     };
 
     #[test]
     fn the_best_paid_go_first_but_each_sender_in_order() {
-        let transaction = |sender: u8, nonce, tip| {
+        let transaction = |sender: u8, nonce, tip: u64| {
             let transaction = EIP1559Transaction {
                 nonce,
-                max_priority_fee_per_gas: tip,
-                max_fee_per_gas: 100,
+                max_priority_fee_per_gas: U256::from(tip),
+                max_fee_per_gas: U256::from(100),
                 ..Default::default()
             };
             let sender = Address::repeat_byte(sender);

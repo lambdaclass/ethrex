@@ -345,8 +345,8 @@ impl Chain {
         let mut tx = EIP1559Transaction {
             chain_id: self.store.get_chain_config().chain_id,
             nonce,
-            max_priority_fee_per_gas: 1,
-            max_fee_per_gas: 100_000_000_000,
+            max_priority_fee_per_gas: U256::one(),
+            max_fee_per_gas: U256::from(100_000_000_000_u64),
             gas_limit: 5_000_000,
             to: TxKind::Call(address(if v4 { V4_EXECUTOR } else { EXECUTOR })),
             data: hex::decode(data).unwrap().into(),
