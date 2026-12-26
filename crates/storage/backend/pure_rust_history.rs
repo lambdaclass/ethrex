@@ -68,6 +68,11 @@ use crate::store::{RocksDbNativeLockGuard, acquire_rocksdb_native_lock_guard};
 /// Subdirectory inside `<datadir>` holding pure-Rust segments, WALs, and manifest.
 pub const CHAIN_HISTORY_SUBDIR: &str = "chain_history";
 
+/// Reserved atomic-detach trash directory used during crash-atomic `removedb` / backend
+/// transitions so `chain_history/` is moved out of the active namespace and fsynced before
+/// recursive deletion.
+pub const TRANSITION_TRASH_CHAIN_HISTORY_SUBDIR: &str = ".ethrex_transition_trash_chain_history";
+
 const FORMAT_ID_FILENAME: &str = "format.id";
 const FORMAT_MAGIC: [u8; 4] = *b"EDBF";
 const FORMAT_VERSION: u32 = 1;
@@ -729,6 +734,43 @@ impl HistoryDirHandle {
                 ))),
             }
         }
+    }
+
+    /// Strictly read-only, lock-free structural validation of an optional leftover staging/temp
+    /// file (`manifest.bin.tmp` / `durable.bin.tmp` / superseded `wal-*.log`) matching
+    /// `remove_owned_temp_file_if_present`: rejects symlinks, non-regular files, `nlink != 1`,
+    /// and `EDBCODE1` primary CodeSlab data without acquiring any lock or modifying the
+    /// filesystem, returning the entry's physical byte length (`0` if absent).
+    fn validate_optional_temp_file_readonly(&self, name: &str) -> Result<u64, StoreError> {
+        if !self.entry_exists(name)? {
+            return Ok(0);
+        }
+        let mut f = self.open_ro_nofollow_regular(name, true, None)?;
+        let flen = f
+            .metadata()
+            .map_err(|e| {
+                StoreError::Custom(format!(
+                    "failed fstat temp file {}: {e}",
+                    self.entry_display(name).display()
+                ))
+            })?
+            .len();
+        if flen >= 8 {
+            let mut magic = [0u8; 8];
+            f.read_exact(&mut magic).map_err(|e| {
+                StoreError::Custom(format!(
+                    "failed reading header of temp file {}: {e}",
+                    self.entry_display(name).display()
+                ))
+            })?;
+            if &magic == b"EDBCODE1" {
+                return Err(StoreError::Custom(format!(
+                    "refusing pure-Rust history with temp file {} containing primary EDBCODE1 slab data",
+                    self.entry_display(name).display()
+                )));
+            }
+        }
+        Ok(flen)
     }
 
     /// Removes a leftover staging/temp file (`manifest.bin.tmp`, `durable.bin.tmp`, or an
@@ -1393,16 +1435,16 @@ impl HistoryDirHandle {
         Ok(files)
     }
 
-    fn manifest_fingerprint(&self) -> Result<Option<(u64, u64)>, StoreError> {
+    fn file_fingerprint(&self, name: &str) -> Result<Option<(u64, u64)>, StoreError> {
         #[cfg(unix)]
         {
             use rustix::fs::{AtFlags, FileType, statat};
-            match statat(&*self.dir_fd, "manifest.bin", AtFlags::SYMLINK_NOFOLLOW) {
+            match statat(&*self.dir_fd, name, AtFlags::SYMLINK_NOFOLLOW) {
                 Ok(st) => {
                     if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
                         return Err(StoreError::Custom(format!(
                             "non-regular or symlinked {}",
-                            self.entry_display("manifest.bin").display()
+                            self.entry_display(name).display()
                         )));
                     }
                     #[allow(clippy::unnecessary_cast)]
@@ -1411,13 +1453,13 @@ impl HistoryDirHandle {
                 Err(rustix::io::Errno::NOENT) => Ok(None),
                 Err(e) => Err(StoreError::Custom(format!(
                     "failed stating {}: {e}",
-                    self.entry_display("manifest.bin").display()
+                    self.entry_display(name).display()
                 ))),
             }
         }
         #[cfg(not(unix))]
         {
-            let p = self.entry_display("manifest.bin");
+            let p = self.entry_display(name);
             match fs::symlink_metadata(&p) {
                 Ok(meta) => {
                     if meta.file_type().is_symlink() || !meta.file_type().is_file() {
@@ -1441,6 +1483,20 @@ impl HistoryDirHandle {
                 ))),
             }
         }
+    }
+
+    fn manifest_fingerprint(&self) -> Result<Option<(u64, u64)>, StoreError> {
+        self.file_fingerprint("manifest.bin")
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn generation_fingerprint(
+        &self,
+    ) -> Result<(Option<(u64, u64)>, Option<(u64, u64)>), StoreError> {
+        Ok((
+            self.file_fingerprint("manifest.bin")?,
+            self.file_fingerprint(DURABLE_MARK_FILENAME)?,
+        ))
     }
 
     /// Hard-links `src_name` from `self` into `dst_dir`/`dst_name` via descriptor-relative
@@ -2228,6 +2284,9 @@ struct PureRustHistoryInner {
     /// Number of currently live `PureRustReadView` / `PureRustLockedView` snapshots. Dead sealed
     /// segments are reclaimed only when `active_snapshots == 0`.
     active_snapshots: AtomicUsize,
+    /// Lifetime-scoped exclusive datadir lock guard attached by `Store::open_with_config`, kept
+    /// last so `ethrex.lock` is released only after the inner files, writer, and `LOCK` guard drop.
+    exclusive_datadir_lock: std::sync::OnceLock<Arc<dyn std::any::Any + Send + Sync>>,
 }
 
 /// Pure-Rust on-disk [`ChainHistoryStore`] implementation (Wave A Stage 2b).
@@ -2281,6 +2340,32 @@ impl EthrexDbChainHistory {
                 "refusing to open legacy RocksDB datadir {} with pure-Rust EthrexDbChainHistory",
                 datadir.display()
             )));
+        }
+
+        // Under exclusive `<datadir>/LOCK`, refuse normal open if detached pure-Rust transition
+        // trash (`.ethrex_transition_trash_chain_history`) is present on disk.
+        #[cfg(unix)]
+        {
+            use rustix::fs::{AtFlags, statat};
+            match statat(
+                lock_guard.datadir_fd(),
+                TRANSITION_TRASH_CHAIN_HISTORY_SUBDIR,
+                AtFlags::SYMLINK_NOFOLLOW,
+            ) {
+                Ok(_) => {
+                    return Err(StoreError::Custom(format!(
+                        "datadir {} contains detached pure-Rust transition trash ({TRANSITION_TRASH_CHAIN_HISTORY_SUBDIR}); refusing normal open outside authorized transition recovery",
+                        datadir.display()
+                    )));
+                }
+                Err(rustix::io::Errno::NOENT) => {}
+                Err(e) => {
+                    return Err(StoreError::Custom(format!(
+                        "failed checking transition trash in {}: {e}",
+                        datadir.display()
+                    )));
+                }
+            }
         }
 
         // Under exclusive `<datadir>/LOCK`, discard any leftover `.chain_history.init.*` staging
@@ -2410,6 +2495,15 @@ impl EthrexDbChainHistory {
                     format_id_identity: format_id_ident,
                     manifest_identity: manifest_id,
                     durable_identity: durable_id,
+                    durable_mark: DurableMark {
+                        wal_id: 0,
+                        durable_len: 0,
+                        durable_seq: 0,
+                    },
+                    wal_count: 1,
+                    wal_bytes: 0,
+                    superseded_wal_count: 0,
+                    superseded_wal_bytes: 0,
                 },
             )
         } else {
@@ -2788,6 +2882,7 @@ impl EthrexDbChainHistory {
                 }),
                 segments,
                 active_snapshots: AtomicUsize::new(0),
+                exclusive_datadir_lock: std::sync::OnceLock::new(),
             }),
         })
     }
@@ -3452,7 +3547,8 @@ impl StorageBackend for EthrexDbChainHistory {
             }
         };
         Ok(Arc::new(PureRustReadView {
-            owner: Arc::clone(&self.inner),
+            segments: Arc::clone(&self.inner.segments),
+            owner: Some(Arc::clone(&self.inner)),
             snapshot,
         }))
     }
@@ -4194,6 +4290,10 @@ impl ChainHistoryStore for EthrexDbChainHistory {
         Self::open(dir, block_cache_size)
     }
 
+    fn set_exclusive_datadir_lock(&self, lock: std::sync::Arc<dyn std::any::Any + Send + Sync>) {
+        let _ = self.inner.exclusive_datadir_lock.set(lock);
+    }
+
     fn has_legacy_state_trie(&self) -> Result<bool, StoreError> {
         Ok(false)
     }
@@ -4743,6 +4843,954 @@ impl EthrexDbChainHistory {
     }
 }
 
+/// Maximum total live segment bytes for which [`inspect_pure_rust_history_readonly`] performs
+/// full streaming payload CRC32C verification (256 MiB). Above this threshold, doctor performs
+/// structural recovery + segment extent validation and reports `full_segment_crc_verified = false`
+/// so operators know full payload checksum verification was skipped.
+const MAX_READONLY_FULL_SEGMENT_CRC_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Strictly read-only health summary of a pure-Rust `EthrexDbChainHistory` (`<datadir>/chain_history/`)
+/// directory, produced by [`inspect_pure_rust_history_readonly`] with zero locks and zero writes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PureRustHistoryHealth {
+    pub active_seg_id: u32,
+    pub segment_count: usize,
+    pub segment_bytes: u64,
+    pub active_wal_id: u64,
+    pub wal_count: usize,
+    pub wal_bytes: u64,
+    pub superseded_wal_count: usize,
+    pub superseded_wal_bytes: u64,
+    pub temp_file_bytes: u64,
+    pub manifest_bytes: u64,
+    pub total_physical_bytes: u64,
+    pub durable_wal_id: u64,
+    pub durable_wal_len: u64,
+    pub durable_seq: u64,
+    pub total_entries: usize,
+    /// `true` when 100% of live indexed cold-segment records were stream-read and verified against
+    /// `SEGMENT_MAGIC`, exact byte length, and CRC32C checksum. `false` when total live segment
+    /// bytes exceeded `MAX_READONLY_FULL_SEGMENT_CRC_BYTES` (structural recovery + segment extents
+    /// only).
+    pub full_segment_crc_verified: bool,
+}
+
+/// Strictly read-only validation and health inspection of `<datadir>/chain_history/` (zero locks,
+/// zero writes). Returns `Ok(None)` when `chain_history/` does not exist; returns `Err(...)` when
+/// `chain_history/` is corrupt, non-directory/symlink, or fails structural or payload-CRC
+/// validation.
+pub fn inspect_pure_rust_history_readonly(
+    datadir: &Path,
+) -> Result<Option<PureRustHistoryHealth>, StoreError> {
+    let history_dir = datadir.join(CHAIN_HISTORY_SUBDIR);
+    let history_dir_handle = match fs::symlink_metadata(&history_dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                return Err(StoreError::Custom(format!(
+                    "pure-Rust chain_history path {} is a symlink or non-directory",
+                    history_dir.display()
+                )));
+            }
+            HistoryDirHandle::open_existing(&history_dir)?
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(StoreError::Custom(format!(
+                "failed to stat {} during read-only health check: {e}",
+                history_dir.display()
+            )));
+        }
+    };
+
+    const MAX_ROTATION_RETRIES: usize = 3;
+    for _ in 0..MAX_ROTATION_RETRIES {
+        let before_fp = history_dir_handle.generation_fingerprint()?;
+        let attempt: Result<PureRustHistoryHealth, StoreError> = (|| {
+            // Mirror writable open's validation of optional leftover temp files (`manifest.bin.tmp`
+            // and `durable.bin.tmp`) so `ethrex doctor` catches symlinked/hard-linked/EDBCODE1
+            // temp entries that writable startup will refuse.
+            let tmp_manifest_bytes =
+                history_dir_handle.validate_optional_temp_file_readonly("manifest.bin.tmp")?;
+            let tmp_durable_bytes =
+                history_dir_handle.validate_optional_temp_file_readonly("durable.bin.tmp")?;
+            let (index, rec) = load_and_recover_state(&history_dir_handle, false)?;
+            let full_segment_crc_verified = verify_indexed_segment_records(
+                &history_dir_handle,
+                &index,
+                &rec,
+                Some(MAX_READONLY_FULL_SEGMENT_CRC_BYTES),
+                "read-only health check",
+            )?;
+            let segment_count = rec.seg_physical_lengths.len();
+            let segment_bytes: u64 = rec
+                .seg_physical_lengths
+                .values()
+                .copied()
+                .fold(0u64, u64::saturating_add);
+            let total_physical_bytes = segment_bytes
+                .saturating_add(rec.wal_bytes)
+                .saturating_add(rec.superseded_wal_bytes)
+                .saturating_add(tmp_manifest_bytes)
+                .saturating_add(tmp_durable_bytes)
+                .saturating_add(rec.manifest_identity.1)
+                .saturating_add(rec.format_id_identity.1)
+                .saturating_add(rec.durable_identity.1);
+            let total_entries: usize = index.tables.iter().map(|t| t.len()).sum();
+            Ok(PureRustHistoryHealth {
+                active_seg_id: rec.active_seg_id,
+                segment_count,
+                segment_bytes,
+                active_wal_id: rec.active_wal_id,
+                wal_count: rec.wal_count,
+                wal_bytes: rec.wal_bytes,
+                superseded_wal_count: rec.superseded_wal_count,
+                superseded_wal_bytes: rec.superseded_wal_bytes,
+                temp_file_bytes: tmp_manifest_bytes.saturating_add(tmp_durable_bytes),
+                manifest_bytes: rec.manifest_identity.1,
+                total_physical_bytes,
+                durable_wal_id: rec.durable_mark.wal_id,
+                durable_wal_len: rec.durable_mark.durable_len,
+                durable_seq: rec.durable_mark.durable_seq,
+                total_entries,
+                full_segment_crc_verified,
+            })
+        })();
+        let after_fp = history_dir_handle.generation_fingerprint()?;
+        if before_fp != after_fp {
+            continue;
+        }
+        return attempt.map(Some);
+    }
+    Err(StoreError::Custom(format!(
+        "read-only health inspection on {} exhausted retries under concurrent manifest/durable rotation",
+        history_dir.display()
+    )))
+}
+
+fn is_known_pure_rust_history_entry_name(name: &str) -> bool {
+    matches!(
+        name,
+        FORMAT_ID_FILENAME
+            | "manifest.bin"
+            | "manifest.bin.tmp"
+            | DURABLE_MARK_FILENAME
+            | "durable.bin.tmp"
+    ) || is_canonical_u32_name(name, "seg-", ".dat").is_some()
+        || is_canonical_u64_name(name, "wal-", ".log").is_some()
+}
+
+fn is_known_pure_rust_init_entry_name(name: &str) -> bool {
+    matches!(
+        name,
+        FORMAT_ID_FILENAME
+            | "manifest.bin"
+            | "manifest.bin.tmp"
+            | DURABLE_MARK_FILENAME
+            | "durable.bin.tmp"
+            | "seg-000000.dat"
+            | "wal-000000.log"
+    )
+}
+
+/// Validates that a reserved pure-Rust history (`chain_history`), atomic transition trash
+/// (`.ethrex_transition_trash_chain_history`), or initialization staging
+/// (`.chain_history.init.<pid>.<seq>`) entry under `datadir` is a real non-symlinked directory
+/// owned by `EthrexDbChainHistory` containing ONLY recognized pure-Rust files (regular files with
+/// `nlink == 1` on Unix) and ZERO symlinks or foreign operator files.
+///
+/// For `.chain_history.init.*` staging roots, enforces the exact private `0o700` layout and
+/// initial-file allowlist (`chain_history/{format.id, manifest.bin*, durable.bin*, seg-000000.dat,
+/// wal-000000.log}`) used by startup staging cleanup.
+/// Validates and optionally removes a reserved pure-Rust history directory (`chain_history`,
+/// `.ethrex_transition_trash_chain_history`, or `.chain_history.init.<pid>.<seq>`) strictly
+/// relative to a pinned `datadir` file descriptor (zero path re-resolution, zero symlink
+/// traversal, `nlink == 1`, allowlisted filenames, `EDBCODE1` primary-slab rejection, and optional
+/// non-blocking `flock` check before destructive operations).
+#[cfg(unix)]
+pub(crate) fn validate_or_remove_pure_rust_history_dir_at_fd(
+    datadir_fd: &rustix::fd::OwnedFd,
+    datadir: &Path,
+    dirname: &str,
+    check_active_lock: bool,
+    remove_after_validate: bool,
+) -> Result<(), StoreError> {
+    use rustix::fs::{
+        AtFlags, Dir, FileType, FlockOperation, Mode, OFlags, flock, fstat, openat, renameat,
+        statat, unlinkat,
+    };
+    use std::ffi::CString;
+
+    let is_primary = dirname == CHAIN_HISTORY_SUBDIR;
+    let is_trash = dirname == TRANSITION_TRASH_CHAIN_HISTORY_SUBDIR;
+    let is_init = is_init_staging_dirname(dirname);
+    if !is_primary && !is_trash && !is_init {
+        return Err(StoreError::Custom(format!(
+            "refusing to validate non-pure-Rust directory '{dirname}' in {}",
+            datadir.display()
+        )));
+    }
+    let cname = CString::new(dirname).map_err(|_| {
+        StoreError::Custom(format!(
+            "invalid NUL byte in pure-Rust directory name '{dirname}'"
+        ))
+    })?;
+
+    // Validate a single entry under `dir_fd`, returning its held open `File` (with exclusive
+    // `flock` still held when `check_active_lock == true`) and verified `(dev, ino)` so callers
+    // performing deletion can re-verify `statat` identity and `unlinkat` without EVER releasing
+    // file ownership or `flock` first!
+    let open_and_validate_entry = |dir_fd: &rustix::fd::OwnedFd,
+                                   label: &str,
+                                   child_cname: &CString,
+                                   name: &str|
+     -> Result<(File, (u64, u64)), StoreError> {
+        let st = statat(dir_fd, child_cname, AtFlags::SYMLINK_NOFOLLOW).map_err(|e| {
+            StoreError::Custom(format!(
+                "failed statat {}/{label}/{name}: {e}",
+                datadir.display()
+            ))
+        })?;
+        #[allow(clippy::unnecessary_cast)]
+        let nlink = st.st_nlink as u64;
+        if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
+            return Err(StoreError::Custom(format!(
+                "refusing pure-Rust history operation: symlink or non-regular entry {}/{label}/{name}",
+                datadir.display()
+            )));
+        }
+        // `EthrexDbChainHistory::create_checkpoint` legitimately hard-links sealed immutable
+        // cold-segment files (`seg-XXXXXX.dat`, carrying 4-byte `SEGMENT_MAGIC = b"EDBH"`).
+        // Allow `nlink > 1` ONLY for those sealed segments inside `chain_history` or its
+        // transition trash (never in `.chain_history.init.*` staging) AND verify `SEGMENT_MAGIC`
+        // after opening! Every other file strictly requires `nlink == 1`.
+        let may_be_checkpointed_segment =
+            !is_init && is_canonical_u32_name(name, "seg-", ".dat").is_some();
+        if nlink != 1 && !may_be_checkpointed_segment {
+            return Err(StoreError::Custom(format!(
+                "refusing pure-Rust history operation: hard-linked file {}/{label}/{name} (nlink={nlink})",
+                datadir.display()
+            )));
+        }
+        let st_id = crate::store::unix_file_id_from_stat(&st);
+        if crate::store::is_active_process_lock_inode(st_id) {
+            return Err(StoreError::Custom(format!(
+                "refusing pure-Rust history operation: {}/{label}/{name} aliases active process LOCK inode",
+                datadir.display()
+            )));
+        }
+        let ffd = openat(
+            dir_fd,
+            child_cname,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|e| {
+            StoreError::Custom(format!(
+                "failed opening {}/{label}/{name} for ownership validation: {e}",
+                datadir.display()
+            ))
+        })?;
+        let fst = fstat(&ffd).map_err(|e| {
+            StoreError::Custom(format!(
+                "failed fstat {}/{label}/{name}: {e}",
+                datadir.display()
+            ))
+        })?;
+        let fid = crate::store::unix_file_id_from_stat(&fst);
+        let mut f = crate::store::park_fd_if_active_process_lock_inode(fid, File::from(ffd))?;
+        #[allow(clippy::unnecessary_cast)]
+        let fnlink = fst.st_nlink as u64;
+        if FileType::from_raw_mode(fst.st_mode) != FileType::RegularFile
+            || (fnlink != 1 && !may_be_checkpointed_segment)
+        {
+            return Err(StoreError::Custom(format!(
+                "refusing pure-Rust history operation: non-regular or hard-linked file {}/{label}/{name}",
+                datadir.display()
+            )));
+        }
+        if check_active_lock {
+            flock(&f, FlockOperation::NonBlockingLockExclusive).map_err(|e| {
+                StoreError::Custom(format!(
+                    "refusing pure-Rust history operation: actively locked file {}/{label}/{name}: {e}",
+                    datadir.display()
+                ))
+            })?;
+        }
+        if fst.st_size >= 8 {
+            let mut magic = [0u8; 8];
+            f.read_exact(&mut magic).map_err(|e| {
+                StoreError::Custom(format!(
+                    "failed reading header of {}/{label}/{name}: {e}",
+                    datadir.display()
+                ))
+            })?;
+            if &magic == b"EDBCODE1" {
+                return Err(StoreError::Custom(format!(
+                    "refusing pure-Rust history operation: {}/{label}/{name} contains primary EDBCODE1 slab data",
+                    datadir.display()
+                )));
+            }
+            if fnlink != 1 && magic[0..4] != SEGMENT_MAGIC {
+                return Err(StoreError::Custom(format!(
+                    "refusing pure-Rust history operation: hard-linked segment {}/{label}/{name} does not carry pure-Rust SEGMENT_MAGIC (nlink={fnlink})",
+                    datadir.display()
+                )));
+            }
+        } else if fnlink != 1 {
+            return Err(StoreError::Custom(format!(
+                "refusing pure-Rust history operation: hard-linked segment {}/{label}/{name} is too small to carry SEGMENT_MAGIC (size={}, nlink={fnlink})",
+                datadir.display(),
+                fst.st_size
+            )));
+        }
+        Ok((f, fid))
+    };
+
+    let validate_inner_fd = |dir_fd: &rustix::fd::OwnedFd,
+                             label: &str,
+                             init_only: bool|
+     -> Result<Vec<(CString, String)>, StoreError> {
+        let mut dir = Dir::read_from(dir_fd).map_err(|e| {
+            StoreError::Custom(format!(
+                "failed reading pure-Rust history dir {}/{label}: {e}",
+                datadir.display()
+            ))
+        })?;
+        let mut files = Vec::new();
+        while let Some(entry_res) = dir.read() {
+            let entry = entry_res.map_err(|e| {
+                StoreError::Custom(format!(
+                    "failed enumerating entry in {}/{label}: {e}",
+                    datadir.display()
+                ))
+            })?;
+            let bytes = entry.file_name().to_bytes();
+            if bytes == b"." || bytes == b".." {
+                continue;
+            }
+            let Ok(name) = std::str::from_utf8(bytes) else {
+                return Err(StoreError::Custom(format!(
+                    "refusing pure-Rust history operation: non-UTF-8 entry inside {}/{label}",
+                    datadir.display()
+                )));
+            };
+            let allowed = if init_only {
+                is_known_pure_rust_init_entry_name(name)
+            } else {
+                is_known_pure_rust_history_entry_name(name)
+            };
+            if !allowed {
+                return Err(StoreError::Custom(format!(
+                    "refusing pure-Rust history operation: unrecognized file '{name}' inside {}/{label}",
+                    datadir.display()
+                )));
+            }
+            let child_cname = CString::new(name).map_err(|_| {
+                StoreError::Custom(format!(
+                    "invalid NUL byte in entry name '{name}' inside {}/{label}",
+                    datadir.display()
+                ))
+            })?;
+            let (f, _fid) = open_and_validate_entry(dir_fd, label, &child_cname, name)?;
+            drop(f);
+            files.push((child_cname, name.to_string()));
+        }
+        Ok(files)
+    };
+
+    let unlink_validated_files = |dir_fd: &rustix::fd::OwnedFd,
+                                  label: &str,
+                                  files: &[(CString, String)]|
+     -> Result<(), StoreError> {
+        for (fc, name) in files {
+            // Re-validate and hold `f` + exclusive `flock` continuously across `statat` inode &
+            // link-count recheck AND `unlinkat` so a concurrently substituted file can never be
+            // unlinked without passing ownership/lock/EDBCODE1 validation.
+            let (f, validated_id) = match open_and_validate_entry(dir_fd, label, fc, name) {
+                Ok(v) => v,
+                Err(_)
+                    if matches!(
+                        statat(dir_fd, fc, AtFlags::SYMLINK_NOFOLLOW),
+                        Err(rustix::io::Errno::NOENT)
+                    ) =>
+                {
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            let may_be_checkpointed_segment =
+                !is_init && is_canonical_u32_name(name, "seg-", ".dat").is_some();
+            let post_st = statat(dir_fd, fc, AtFlags::SYMLINK_NOFOLLOW).map_err(|e| {
+                StoreError::Custom(format!(
+                    "failed re-statting {}/{label}/{name} before unlink: {e}",
+                    datadir.display()
+                ))
+            })?;
+            #[allow(clippy::unnecessary_cast)]
+            let post_nlink = post_st.st_nlink as u64;
+            if FileType::from_raw_mode(post_st.st_mode) != FileType::RegularFile
+                || crate::store::unix_file_id_from_stat(&post_st) != validated_id
+                || (post_nlink != 1 && !may_be_checkpointed_segment)
+            {
+                return Err(StoreError::Custom(format!(
+                    "refusing to unlink substituted or hard-linked file {}/{label}/{name}",
+                    datadir.display()
+                )));
+            }
+            match unlinkat(dir_fd, fc, AtFlags::empty()) {
+                Ok(()) | Err(rustix::io::Errno::NOENT) => {}
+                Err(e) => {
+                    return Err(StoreError::Custom(format!(
+                        "failed unlinking validated file in {}/{label}/{name}: {e}",
+                        datadir.display()
+                    )));
+                }
+            }
+            drop(f);
+        }
+        Ok(())
+    };
+
+    let root_fd = match openat(
+        datadir_fd,
+        &cname,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(rustix::io::Errno::NOENT) if remove_after_validate => return Ok(()),
+        Err(rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR) => {
+            return Err(StoreError::Custom(format!(
+                "reserved pure-Rust path {}/{dirname} is a symlink or non-directory; refusing operation",
+                datadir.display()
+            )));
+        }
+        Err(e) => {
+            return Err(StoreError::Custom(format!(
+                "failed opening reserved pure-Rust entry {}/{dirname}: {e}",
+                datadir.display()
+            )));
+        }
+    };
+    let root_st = fstat(&root_fd).map_err(|e| {
+        StoreError::Custom(format!(
+            "failed fstat reserved pure-Rust entry {}/{dirname}: {e}",
+            datadir.display()
+        ))
+    })?;
+    let root_id = crate::store::unix_file_id_from_stat(&root_st);
+
+    if is_primary || is_trash {
+        if !remove_after_validate {
+            let _ = validate_inner_fd(&root_fd, dirname, false)?;
+            return Ok(());
+        }
+        // For live `chain_history/`, atomically detach into `.ethrex_transition_trash_chain_history`
+        // via `renameat` relative to the pinned `datadir_fd`, fsync the parent directory, and
+        // verify `(dev, ino)` identity before unlinking a single file!
+        let (active_name, active_fd, active_id) = if is_primary {
+            let trash_cname = CString::new(TRANSITION_TRASH_CHAIN_HISTORY_SUBDIR)
+                .expect("constant trash dirname");
+            match statat(datadir_fd, &trash_cname, AtFlags::SYMLINK_NOFOLLOW) {
+                Err(rustix::io::Errno::NOENT) => {}
+                Ok(_) => {
+                    return Err(StoreError::Custom(format!(
+                        "cannot detach {}/{CHAIN_HISTORY_SUBDIR}: {}/{TRANSITION_TRASH_CHAIN_HISTORY_SUBDIR} already exists",
+                        datadir.display(),
+                        datadir.display()
+                    )));
+                }
+                Err(e) => {
+                    return Err(StoreError::Custom(format!(
+                        "failed checking transition trash before detaching {}/{CHAIN_HISTORY_SUBDIR}: {e}",
+                        datadir.display()
+                    )));
+                }
+            }
+            renameat(datadir_fd, &cname, datadir_fd, &trash_cname).map_err(|e| {
+                StoreError::Custom(format!(
+                    "failed detaching {}/{CHAIN_HISTORY_SUBDIR} to {TRANSITION_TRASH_CHAIN_HISTORY_SUBDIR}: {e}",
+                    datadir.display()
+                ))
+            })?;
+            rustix::fs::fsync(datadir_fd).map_err(|e| {
+                StoreError::Custom(format!(
+                    "failed fsyncing {} after detaching {CHAIN_HISTORY_SUBDIR}: {e}",
+                    datadir.display()
+                ))
+            })?;
+            let detached_fd = openat(
+                datadir_fd,
+                &trash_cname,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(|e| {
+                StoreError::Custom(format!(
+                    "failed reopening detached {}/{TRANSITION_TRASH_CHAIN_HISTORY_SUBDIR}: {e}",
+                    datadir.display()
+                ))
+            })?;
+            let detached_st = fstat(&detached_fd).map_err(|e| {
+                StoreError::Custom(format!(
+                    "failed fstat detached {}/{TRANSITION_TRASH_CHAIN_HISTORY_SUBDIR}: {e}",
+                    datadir.display()
+                ))
+            })?;
+            let detached_id = crate::store::unix_file_id_from_stat(&detached_st);
+            if detached_id != root_id {
+                return Err(StoreError::Custom(format!(
+                    "refusing to delete substituted pure-Rust history directory {}/{TRANSITION_TRASH_CHAIN_HISTORY_SUBDIR} after detach",
+                    datadir.display()
+                )));
+            }
+            drop(root_fd);
+            (trash_cname, detached_fd, detached_id)
+        } else {
+            (cname, root_fd, root_id)
+        };
+
+        let label = active_name.to_string_lossy().into_owned();
+        let files = validate_inner_fd(&active_fd, &label, false)?;
+        unlink_validated_files(&active_fd, &label, &files)?;
+        let recheck = statat(datadir_fd, &active_name, AtFlags::SYMLINK_NOFOLLOW).map_err(|e| {
+            StoreError::Custom(format!(
+                "failed re-statting {}/{label} before rmdir: {e}",
+                datadir.display()
+            ))
+        })?;
+        if crate::store::unix_file_id_from_stat(&recheck) != active_id {
+            return Err(StoreError::Custom(format!(
+                "refusing to remove substituted directory {}/{label}",
+                datadir.display()
+            )));
+        }
+        drop(active_fd);
+        unlinkat(datadir_fd, &active_name, AtFlags::REMOVEDIR).map_err(|e| {
+            StoreError::Custom(format!(
+                "failed removing pure-Rust history dir {}/{label} (unexpected contents or I/O error): {e}",
+                datadir.display()
+            ))
+        })?;
+        Ok(())
+    } else {
+        #[allow(clippy::unnecessary_cast)]
+        let mode = (root_st.st_mode as u32) & 0o777;
+        if mode != 0o700 {
+            return Err(StoreError::Custom(format!(
+                "refusing pure-Rust init staging operation: {}/{dirname} has non-private mode {mode:#o} (expected 0o700)",
+                datadir.display()
+            )));
+        }
+        let mut outer_dir = Dir::read_from(&root_fd).map_err(|e| {
+            StoreError::Custom(format!(
+                "failed reading pure-Rust init staging dir {}/{dirname}: {e}",
+                datadir.display()
+            ))
+        })?;
+        let mut has_inner_history = false;
+        while let Some(entry_res) = outer_dir.read() {
+            let entry = entry_res.map_err(|e| {
+                StoreError::Custom(format!(
+                    "failed enumerating entry in {}/{dirname}: {e}",
+                    datadir.display()
+                ))
+            })?;
+            let bytes = entry.file_name().to_bytes();
+            if bytes == b"." || bytes == b".." {
+                continue;
+            }
+            if bytes == CHAIN_HISTORY_SUBDIR.as_bytes() {
+                has_inner_history = true;
+            } else {
+                let name = String::from_utf8_lossy(bytes);
+                return Err(StoreError::Custom(format!(
+                    "refusing pure-Rust init staging operation: unrecognized entry '{name}' inside {}/{dirname}",
+                    datadir.display()
+                )));
+            }
+        }
+        drop(outer_dir);
+
+        if has_inner_history {
+            let inner_fd = openat(
+                &root_fd,
+                CHAIN_HISTORY_SUBDIR,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(|e| {
+                StoreError::Custom(format!(
+                    "refusing pure-Rust init staging operation: {}/{dirname}/{CHAIN_HISTORY_SUBDIR} is a symlink or unreadable: {e}",
+                    datadir.display()
+                ))
+            })?;
+            let inner_st = fstat(&inner_fd).map_err(|e| {
+                StoreError::Custom(format!(
+                    "failed fstat {}/{dirname}/{CHAIN_HISTORY_SUBDIR}: {e}",
+                    datadir.display()
+                ))
+            })?;
+            let inner_id = crate::store::unix_file_id_from_stat(&inner_st);
+            let inner_label = format!("{dirname}/{CHAIN_HISTORY_SUBDIR}");
+            let files = validate_inner_fd(&inner_fd, &inner_label, true)?;
+            if remove_after_validate {
+                unlink_validated_files(&inner_fd, &inner_label, &files)?;
+                let inner_recheck =
+                    statat(&root_fd, CHAIN_HISTORY_SUBDIR, AtFlags::SYMLINK_NOFOLLOW).map_err(
+                        |e| {
+                            StoreError::Custom(format!(
+                                "failed re-statting {}/{inner_label}: {e}",
+                                datadir.display()
+                            ))
+                        },
+                    )?;
+                if crate::store::unix_file_id_from_stat(&inner_recheck) != inner_id {
+                    return Err(StoreError::Custom(format!(
+                        "refusing to remove substituted init subdir {}/{inner_label}",
+                        datadir.display()
+                    )));
+                }
+                drop(inner_fd);
+                unlinkat(&root_fd, CHAIN_HISTORY_SUBDIR, AtFlags::REMOVEDIR).map_err(|e| {
+                    StoreError::Custom(format!(
+                        "failed removing init subdir {}/{inner_label}: {e}",
+                        datadir.display()
+                    ))
+                })?;
+            }
+        }
+
+        if remove_after_validate {
+            let outer_recheck =
+                statat(datadir_fd, &cname, AtFlags::SYMLINK_NOFOLLOW).map_err(|e| {
+                    StoreError::Custom(format!(
+                        "failed re-statting {}/{dirname}: {e}",
+                        datadir.display()
+                    ))
+                })?;
+            if crate::store::unix_file_id_from_stat(&outer_recheck) != root_id {
+                return Err(StoreError::Custom(format!(
+                    "refusing to remove substituted init dir {}/{dirname}",
+                    datadir.display()
+                )));
+            }
+            drop(root_fd);
+            unlinkat(datadir_fd, &cname, AtFlags::REMOVEDIR).map_err(|e| {
+                StoreError::Custom(format!(
+                    "failed removing pure-Rust init staging dir {}/{dirname}: {e}",
+                    datadir.display()
+                ))
+            })?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+fn validate_or_remove_pure_rust_history_dir_unix(
+    datadir: &Path,
+    dirname: &str,
+    check_active_lock: bool,
+    remove_after_validate: bool,
+) -> Result<(), StoreError> {
+    use rustix::fs::{Mode, OFlags, open};
+    let datadir_fd = open(
+        datadir,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| {
+        StoreError::Custom(format!(
+            "failed opening non-symlink datadir {} for pure-Rust history check: {e}",
+            datadir.display()
+        ))
+    })?;
+    validate_or_remove_pure_rust_history_dir_at_fd(
+        &datadir_fd,
+        datadir,
+        dirname,
+        check_active_lock,
+        remove_after_validate,
+    )
+}
+
+/// Strictly read-only, lock-free validation of a reserved pure-Rust history directory (used by
+/// `ethrex doctor` so diagnostic checks NEVER acquire exclusive `flock` locks!).
+pub fn validate_pure_rust_history_dir_readonly(
+    datadir: &Path,
+    dirname: &str,
+) -> Result<(), StoreError> {
+    #[cfg(unix)]
+    {
+        validate_or_remove_pure_rust_history_dir_unix(datadir, dirname, false, false)
+    }
+    #[cfg(not(unix))]
+    {
+        validate_pure_rust_history_dir_non_unix(datadir, dirname, false)
+    }
+}
+
+/// Validates that a reserved pure-Rust history directory (`chain_history`,
+/// `.ethrex_transition_trash_chain_history`, or `.chain_history.init.<pid>.<seq>`) contains ONLY
+/// genuine, non-symlink, single-link, non-locked, non-`EDBCODE1` pure-Rust chain-history files
+/// before any destructive wipe can proceed.
+///
+/// Called strictly BEFORE marker publication and BEFORE any deletion in `removedb` or backend
+/// transitions so unexpected entry types or unrecognized contents fail closed before a single
+/// database file is deleted.
+pub fn validate_pure_rust_history_dir_for_wipe(
+    datadir: &Path,
+    dirname: &str,
+) -> Result<(), StoreError> {
+    #[cfg(unix)]
+    {
+        validate_or_remove_pure_rust_history_dir_unix(datadir, dirname, true, false)
+    }
+    #[cfg(not(unix))]
+    {
+        validate_pure_rust_history_dir_non_unix(datadir, dirname, false)
+    }
+}
+
+/// Crate-internal non-Unix helper; callers MUST hold a [`crate::RocksDbNativeLockGuard`] and
+/// invoke `RocksDbNativeLockGuard::remove_pure_rust_history_dir_safe`.
+#[cfg(not(unix))]
+pub(crate) fn remove_pure_rust_history_dir_safe(
+    datadir: &Path,
+    dirname: &str,
+) -> Result<(), StoreError> {
+    validate_pure_rust_history_dir_non_unix(datadir, dirname, true)
+}
+
+/// Strictly read-only (zero locks, zero writes) validation of any `.chain_history.init.*` staging
+/// directories in `datadir`, enforcing the exact same mode, allowlist, symlink, `nlink == 1`, and
+/// `EDBCODE1` safety checks as startup cleanup (used by `ethrex doctor` for parity with startup).
+pub fn validate_pure_rust_init_staging_readonly(datadir: &Path) -> Result<(), StoreError> {
+    let entries = match fs::read_dir(datadir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(StoreError::Custom(format!(
+                "failed to read datadir {} while validating pure-Rust init staging: {e}",
+                datadir.display()
+            )));
+        }
+    };
+    for entry in entries {
+        let entry = entry.map_err(|e| {
+            StoreError::Custom(format!(
+                "failed to enumerate {} while validating pure-Rust init staging: {e}",
+                datadir.display()
+            ))
+        })?;
+        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        if is_init_staging_dirname(&name) {
+            #[cfg(unix)]
+            {
+                validate_or_remove_pure_rust_history_dir_unix(datadir, &name, false, false)?;
+            }
+            #[cfg(not(unix))]
+            {
+                validate_pure_rust_history_dir_non_unix(datadir, &name, false)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn validate_pure_rust_history_dir_non_unix(
+    datadir: &Path,
+    dirname: &str,
+    remove_after_validate: bool,
+) -> Result<(), StoreError> {
+    let is_primary_or_trash =
+        dirname == CHAIN_HISTORY_SUBDIR || dirname == TRANSITION_TRASH_CHAIN_HISTORY_SUBDIR;
+    let is_init = is_init_staging_dirname(dirname);
+    if !is_primary_or_trash && !is_init {
+        return Err(StoreError::Custom(format!(
+            "refusing to validate non-pure-Rust directory '{dirname}' in {}",
+            datadir.display()
+        )));
+    }
+    let root = datadir.join(dirname);
+    let root_meta = match fs::symlink_metadata(&root) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound && remove_after_validate => return Ok(()),
+        Err(e) => {
+            return Err(StoreError::Custom(format!(
+                "failed to stat reserved pure-Rust entry {} before wipe: {e}",
+                root.display()
+            )));
+        }
+    };
+    if root_meta.file_type().is_symlink() || !root_meta.file_type().is_dir() {
+        return Err(StoreError::Custom(format!(
+            "reserved pure-Rust path {} is a symlink or non-directory; refusing operation",
+            root.display()
+        )));
+    }
+
+    let validate_inner_history_dir = |dir: &Path, init_only: bool| -> Result<(), StoreError> {
+        for entry in fs::read_dir(dir).map_err(|e| {
+            StoreError::Custom(format!(
+                "failed to read pure-Rust history dir {}: {e}",
+                dir.display()
+            ))
+        })? {
+            let entry = entry.map_err(|e| {
+                StoreError::Custom(format!(
+                    "failed to enumerate entry in {}: {e}",
+                    dir.display()
+                ))
+            })?;
+            let path = entry.path();
+            let meta = fs::symlink_metadata(&path).map_err(|e| {
+                StoreError::Custom(format!("failed to stat {}: {e}", path.display()))
+            })?;
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return Err(StoreError::Custom(format!(
+                    "refusing pure-Rust history operation: unexpected symlink or non-regular entry {}",
+                    path.display()
+                )));
+            }
+            let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+                return Err(StoreError::Custom(format!(
+                    "refusing pure-Rust history operation: non-UTF-8 entry inside {}",
+                    dir.display()
+                )));
+            };
+            let allowed = if init_only {
+                is_known_pure_rust_init_entry_name(&name)
+            } else {
+                is_known_pure_rust_history_entry_name(&name)
+            };
+            if !allowed {
+                return Err(StoreError::Custom(format!(
+                    "refusing pure-Rust history operation: unrecognized file '{name}' inside {}",
+                    dir.display()
+                )));
+            }
+            if meta.len() >= 8 {
+                let mut f = File::open(&path).map_err(|e| {
+                    StoreError::Custom(format!("failed to open {}: {e}", path.display()))
+                })?;
+                let mut magic = [0u8; 8];
+                f.read_exact(&mut magic).map_err(|e| {
+                    StoreError::Custom(format!("failed reading {}: {e}", path.display()))
+                })?;
+                if &magic == b"EDBCODE1" {
+                    return Err(StoreError::Custom(format!(
+                        "refusing pure-Rust history operation: {} contains primary EDBCODE1 slab data",
+                        path.display()
+                    )));
+                }
+            }
+        }
+        Ok(())
+    };
+
+    if is_primary_or_trash {
+        validate_inner_history_dir(&root, false)?;
+    } else {
+        for entry in fs::read_dir(&root).map_err(|e| {
+            StoreError::Custom(format!(
+                "failed to read pure-Rust init staging dir {}: {e}",
+                root.display()
+            ))
+        })? {
+            let entry = entry.map_err(|e| {
+                StoreError::Custom(format!(
+                    "failed to enumerate entry in {}: {e}",
+                    root.display()
+                ))
+            })?;
+            let path = entry.path();
+            let meta = fs::symlink_metadata(&path).map_err(|e| {
+                StoreError::Custom(format!("failed to stat {}: {e}", path.display()))
+            })?;
+            if meta.file_type().is_symlink() {
+                return Err(StoreError::Custom(format!(
+                    "refusing pure-Rust init staging operation: symlink {}",
+                    path.display()
+                )));
+            }
+            let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+                return Err(StoreError::Custom(format!(
+                    "refusing pure-Rust init staging operation: non-UTF-8 entry inside {}",
+                    root.display()
+                )));
+            };
+            if name == CHAIN_HISTORY_SUBDIR && meta.file_type().is_dir() {
+                validate_inner_history_dir(&path, true)?;
+            } else {
+                return Err(StoreError::Custom(format!(
+                    "refusing pure-Rust init staging operation: unrecognized entry '{name}' inside {}",
+                    root.display()
+                )));
+            }
+        }
+    }
+    if remove_after_validate {
+        fs::remove_dir_all(&root)
+            .map_err(|e| StoreError::Custom(format!("failed removing {}: {e}", root.display())))?;
+    }
+    Ok(())
+}
+
+/// Strictly read-only snapshot view over `<datadir>/chain_history/` (zero locks, zero writes).
+/// Returns `Ok(None)` when `chain_history/` does not exist.
+pub(crate) fn open_pure_rust_history_read_only_view(
+    datadir: &Path,
+) -> Result<Option<Arc<dyn StorageReadView>>, StoreError> {
+    let history_dir = datadir.join(CHAIN_HISTORY_SUBDIR);
+    let history_dir_handle = match fs::symlink_metadata(&history_dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                return Err(StoreError::Custom(format!(
+                    "pure-Rust chain_history path {} is a symlink or non-directory",
+                    history_dir.display()
+                )));
+            }
+            HistoryDirHandle::open_existing(&history_dir)?
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(StoreError::Custom(format!(
+                "failed to stat {} during read-only view open: {e}",
+                history_dir.display()
+            )));
+        }
+    };
+
+    const MAX_ROTATION_RETRIES: usize = 3;
+    for _ in 0..MAX_ROTATION_RETRIES {
+        let before_fp = history_dir_handle.manifest_fingerprint()?;
+        let attempt = load_and_recover_state(&history_dir_handle, false);
+        let after_fp = history_dir_handle.manifest_fingerprint()?;
+        if before_fp != after_fp {
+            continue;
+        }
+        let (index, _) = attempt?;
+        let pool = Arc::new(SegmentReaderPool::new(
+            history_dir_handle,
+            MIN_VALUE_CACHE_BYTES,
+        ));
+        return Ok(Some(Arc::new(PureRustReadView {
+            owner: None,
+            segments: pool,
+            snapshot: index,
+        })));
+    }
+    Err(StoreError::Custom(format!(
+        "read-only view open on {} exhausted retries under concurrent manifest rotation",
+        history_dir.display()
+    )))
+}
+
 struct SnapshotCounterGuard<'a>(&'a AtomicUsize);
 
 impl Drop for SnapshotCounterGuard<'_> {
@@ -4863,14 +5911,17 @@ impl StorageWriteBatch for PureRustWriteBatch {
 }
 
 struct PureRustReadView {
-    /// Retains exclusive datadir lock ownership and segment pool for the snapshot's lifetime.
-    owner: Arc<PureRustHistoryInner>,
+    /// Retains exclusive datadir lock ownership for live snapshots (`None` for standalone read-only views).
+    owner: Option<Arc<PureRustHistoryInner>>,
+    segments: Arc<SegmentReaderPool>,
     snapshot: IndexState,
 }
 
 impl Drop for PureRustReadView {
     fn drop(&mut self) {
-        self.owner.active_snapshots.fetch_sub(1, Ordering::AcqRel);
+        if let Some(ref owner) = self.owner {
+            owner.active_snapshots.fetch_sub(1, Ordering::AcqRel);
+        }
     }
 }
 
@@ -4882,7 +5933,7 @@ impl StorageReadView for PureRustReadView {
         match self.snapshot.tables[table_id].get(key) {
             Some(StoredEntry::Inline(bytes)) => Ok(Some(bytes.to_vec())),
             Some(StoredEntry::Segment(loc)) => {
-                Ok(Some(self.owner.segments.read_value(*loc, true)?.to_vec()))
+                Ok(Some(self.segments.read_value(*loc, true)?.to_vec()))
             }
             None => Ok(None),
         }
@@ -4903,7 +5954,7 @@ impl StorageReadView for PureRustReadView {
                 Ok(true)
             }
             Some(StoredEntry::Segment(loc)) => {
-                let bytes = self.owner.segments.read_value(*loc, true)?;
+                let bytes = self.segments.read_value(*loc, true)?;
                 f(&bytes);
                 Ok(true)
             }
@@ -4926,7 +5977,7 @@ impl StorageReadView for PureRustReadView {
                 Ok(true)
             }
             Some(StoredEntry::Segment(loc)) => {
-                let bytes = self.owner.segments.read_value(*loc, false)?;
+                let bytes = self.segments.read_value(*loc, false)?;
                 f(&bytes);
                 Ok(true)
             }
@@ -4943,7 +5994,7 @@ impl StorageReadView for PureRustReadView {
             return Ok(Box::new(std::iter::empty()));
         };
         let tbl = &self.snapshot.tables[table_id];
-        let segments = Arc::clone(&self.owner.segments);
+        let segments = Arc::clone(&self.segments);
         let start: Box<[u8]> = prefix.into();
         // O(log N) seek into the ordered BTreeMap, streaming cold values lazily on demand.
         let iter = tbl.range(start..).map(move |(k, entry)| {
@@ -5025,7 +6076,7 @@ impl StorageReadView for PureRustReadView {
                             loc.len
                         ))));
                     } else {
-                        match self.owner.segments.read_value(*loc, fill_cache) {
+                        match self.segments.read_value(*loc, fill_cache) {
                             Ok(bytes) => out.push(Ok(Some(bytes.to_vec()))),
                             Err(e) => out.push(Err(e)),
                         }
@@ -6119,6 +7170,10 @@ const INIT_STAGING_PREFIX: &str = ".chain_history.init.";
 /// and `<seq>` is a canonical `u64` decimal (`seq.to_string()`, no leading zeros such as `0001`),
 /// so unrelated operator directories such as `.chain_history.init.backup/` or
 /// `.chain_history.init.0001.0002/` are NEVER matched.
+pub fn is_pure_rust_history_init_dirname(name: &str) -> bool {
+    is_init_staging_dirname(name)
+}
+
 fn is_init_staging_dirname(name: &str) -> bool {
     let Some(rest) = name.strip_prefix(INIT_STAGING_PREFIX) else {
         return false;
@@ -6140,6 +7195,7 @@ fn is_init_staging_dirname(name: &str) -> bool {
     pid.to_string() == pid_str && seq.to_string() == seq_str
 }
 
+#[cfg(not(unix))]
 fn is_allowed_init_staging_file(name: &str) -> bool {
     matches!(
         name,
@@ -6164,254 +7220,8 @@ fn remove_verified_stale_init_staging_dir(
 ) -> Result<(), StoreError> {
     #[cfg(unix)]
     {
-        use rustix::fs::{
-            AtFlags, Dir, FileType, Mode, OFlags, fstat, fsync, openat, statat, unlinkat,
-        };
-        let cname = std::ffi::CString::new(name)
-            .map_err(|e| StoreError::Custom(format!("invalid stale init name '{name}': {e}")))?;
-        let outer_fd = match openat(
-            datadir_fd,
-            &cname,
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
-        ) {
-            Ok(fd) => fd,
-            Err(rustix::io::Errno::NOENT) => return Ok(()),
-            Err(e) => {
-                return Err(StoreError::Custom(format!(
-                    "refusing to clean non-directory or symlinked stale init dir {}/{name}: {e}",
-                    datadir.display()
-                )));
-            }
-        };
-        let outer_st = fstat(&outer_fd).map_err(|e| {
-            StoreError::Custom(format!(
-                "failed fstat stale init dir {}/{name}: {e}",
-                datadir.display()
-            ))
-        })?;
-        if (outer_st.st_mode & 0o777) != 0o700 {
-            return Err(StoreError::Custom(format!(
-                "refusing to clean stale init dir {}/{name} with non-0700 mode {:o}",
-                datadir.display(),
-                outer_st.st_mode & 0o777
-            )));
-        }
-        let outer_id = crate::store::unix_file_id_from_stat(&outer_st);
-
-        // Inspect ALL entries in `outer_fd`: allow ONLY empty or a single `chain_history` dir.
-        let scan_outer = openat(
-            &outer_fd,
-            ".",
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-        .map_err(|e| StoreError::Custom(format!("dup outer stale init fd failed: {e}")))?;
-        let mut iter = Dir::read_from(&scan_outer)
-            .map_err(|e| StoreError::Custom(format!("read outer stale init dir failed: {e}")))?;
-        let mut has_inner_history = false;
-        while let Some(entry_res) = iter.read() {
-            let entry = entry_res
-                .map_err(|e| StoreError::Custom(format!("outer stale init entry error: {e}")))?;
-            let bytes = entry.file_name().to_bytes();
-            if bytes == b"." || bytes == b".." {
-                continue;
-            }
-            if bytes == CHAIN_HISTORY_SUBDIR.as_bytes() {
-                has_inner_history = true;
-            } else {
-                return Err(StoreError::Custom(format!(
-                    "refusing to delete stale init dir {}/{name}: unexpected entry '{}'",
-                    datadir.display(),
-                    String::from_utf8_lossy(bytes)
-                )));
-            }
-        }
-        drop(iter);
-        drop(scan_outer);
-
-        if has_inner_history {
-            let inner_st_pre = statat(&outer_fd, CHAIN_HISTORY_SUBDIR, AtFlags::SYMLINK_NOFOLLOW)
-                .map_err(|e| {
-                StoreError::Custom(format!(
-                    "statat {}/{name}/{CHAIN_HISTORY_SUBDIR}: {e}",
-                    datadir.display()
-                ))
-            })?;
-            if FileType::from_raw_mode(inner_st_pre.st_mode) != FileType::Directory {
-                return Err(StoreError::Custom(format!(
-                    "refusing to clean stale init dir {}/{name}: {CHAIN_HISTORY_SUBDIR} is not a directory",
-                    datadir.display()
-                )));
-            }
-            let inner_id = crate::store::unix_file_id_from_stat(&inner_st_pre);
-            let inner_fd = openat(
-                &outer_fd,
-                CHAIN_HISTORY_SUBDIR,
-                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-                Mode::empty(),
-            )
-            .map_err(|e| {
-                StoreError::Custom(format!(
-                    "openat {}/{name}/{CHAIN_HISTORY_SUBDIR}: {e}",
-                    datadir.display()
-                ))
-            })?;
-            let inner_st = fstat(&inner_fd).map_err(|e| {
-                StoreError::Custom(format!(
-                    "fstat {}/{name}/{CHAIN_HISTORY_SUBDIR}: {e}",
-                    datadir.display()
-                ))
-            })?;
-            if crate::store::unix_file_id_from_stat(&inner_st) != inner_id {
-                return Err(StoreError::Custom(format!(
-                    "stale init subdir {}/{name}/{CHAIN_HISTORY_SUBDIR} changed identity",
-                    datadir.display()
-                )));
-            }
-            // Validate EVERY file inside `inner_fd` BEFORE deleting a single byte!
-            let scan_inner = openat(
-                &inner_fd,
-                ".",
-                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-                Mode::empty(),
-            )
-            .map_err(|e| StoreError::Custom(format!("dup inner stale init fd failed: {e}")))?;
-            let mut inner_iter = Dir::read_from(&scan_inner).map_err(|e| {
-                StoreError::Custom(format!("read inner stale init dir failed: {e}"))
-            })?;
-            let mut files_to_unlink = Vec::new();
-            while let Some(entry_res) = inner_iter.read() {
-                let entry = entry_res.map_err(|e| {
-                    StoreError::Custom(format!("inner stale init entry error: {e}"))
-                })?;
-                let bytes = entry.file_name().to_bytes();
-                if bytes == b"." || bytes == b".." {
-                    continue;
-                }
-                let Ok(s) = std::str::from_utf8(bytes) else {
-                    return Err(StoreError::Custom(format!(
-                        "refusing to delete stale init dir {}/{name}: non-UTF-8 inner entry",
-                        datadir.display()
-                    )));
-                };
-                if !is_allowed_init_staging_file(s) {
-                    return Err(StoreError::Custom(format!(
-                        "refusing to delete stale init dir {}/{name}: unexpected inner file '{s}'",
-                        datadir.display()
-                    )));
-                }
-                let fst = statat(&inner_fd, entry.file_name(), AtFlags::SYMLINK_NOFOLLOW).map_err(
-                    |e| StoreError::Custom(format!("statat inner stale init file '{s}': {e}")),
-                )?;
-                #[allow(clippy::unnecessary_cast)]
-                let fnlink = fst.st_nlink as u64;
-                if FileType::from_raw_mode(fst.st_mode) != FileType::RegularFile || fnlink != 1 {
-                    return Err(StoreError::Custom(format!(
-                        "refusing to delete stale init dir {}/{name}: inner '{s}' is not a single-link regular file (nlink={fnlink})",
-                        datadir.display()
-                    )));
-                }
-                files_to_unlink.push(entry.file_name().to_owned());
-            }
-            drop(inner_iter);
-            drop(scan_inner);
-
-            for fc in files_to_unlink {
-                let ffd = openat(
-                    &inner_fd,
-                    &fc,
-                    OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-                    Mode::empty(),
-                )
-                .map_err(|e| {
-                    StoreError::Custom(format!(
-                        "failed opening stale init file in {}/{name} before unlink: {e}",
-                        datadir.display()
-                    ))
-                })?;
-                let mut f: File = ffd.into();
-                let fmeta = f.metadata().map_err(|e| {
-                    StoreError::Custom(format!(
-                        "failed fstat stale init file in {}/{name}: {e}",
-                        datadir.display()
-                    ))
-                })?;
-                {
-                    use std::os::unix::fs::MetadataExt;
-                    if !fmeta.file_type().is_file() || fmeta.nlink() != 1 {
-                        return Err(StoreError::Custom(format!(
-                            "refusing to unlink non-regular or hard-linked stale init file in {}/{name}",
-                            datadir.display()
-                        )));
-                    }
-                }
-                rustix::fs::flock(&f, rustix::fs::FlockOperation::NonBlockingLockExclusive)
-                    .map_err(|e| {
-                        StoreError::Custom(format!(
-                            "refusing to unlink actively locked stale init file in {}/{name}: {e}",
-                            datadir.display()
-                        ))
-                    })?;
-                if fmeta.len() >= 8 {
-                    let mut magic = [0u8; 8];
-                    f.read_exact(&mut magic).map_err(|e| {
-                        StoreError::Custom(format!(
-                            "failed reading header of stale init file in {}/{name}: {e}",
-                            datadir.display()
-                        ))
-                    })?;
-                    if &magic == b"EDBCODE1" {
-                        return Err(StoreError::Custom(format!(
-                            "refusing to unlink stale init file in {}/{name} containing primary EDBCODE1 slab data",
-                            datadir.display()
-                        )));
-                    }
-                }
-                match unlinkat(&inner_fd, &fc, AtFlags::empty()) {
-                    Ok(()) | Err(rustix::io::Errno::NOENT) => {}
-                    Err(e) => {
-                        return Err(StoreError::Custom(format!(
-                            "failed unlinking stale init file in {}/{name}: {e}",
-                            datadir.display()
-                        )));
-                    }
-                }
-                drop(f);
-            }
-            let inner_recheck = statat(&outer_fd, CHAIN_HISTORY_SUBDIR, AtFlags::SYMLINK_NOFOLLOW)
-                .map_err(|e| StoreError::Custom(format!("re-statat stale init subdir: {e}")))?;
-            if crate::store::unix_file_id_from_stat(&inner_recheck) != inner_id {
-                return Err(StoreError::Custom(format!(
-                    "refusing to unlink substituted stale init subdir {}/{name}/{CHAIN_HISTORY_SUBDIR}",
-                    datadir.display()
-                )));
-            }
-            unlinkat(&outer_fd, CHAIN_HISTORY_SUBDIR, AtFlags::REMOVEDIR).map_err(|e| {
-                StoreError::Custom(format!(
-                    "failed removing stale init subdir {}/{name}/{CHAIN_HISTORY_SUBDIR}: {e}",
-                    datadir.display()
-                ))
-            })?;
-            drop(inner_fd);
-        }
-
-        let outer_recheck = statat(datadir_fd, &cname, AtFlags::SYMLINK_NOFOLLOW)
-            .map_err(|e| StoreError::Custom(format!("re-statat stale init outer dir: {e}")))?;
-        if crate::store::unix_file_id_from_stat(&outer_recheck) != outer_id {
-            return Err(StoreError::Custom(format!(
-                "refusing to unlink substituted stale init dir {}/{name}",
-                datadir.display()
-            )));
-        }
-        unlinkat(datadir_fd, &cname, AtFlags::REMOVEDIR).map_err(|e| {
-            StoreError::Custom(format!(
-                "failed removing empty stale init dir {}/{name}: {e}",
-                datadir.display()
-            ))
-        })?;
-        drop(outer_fd);
-        fsync(datadir_fd).map_err(|e| {
+        validate_or_remove_pure_rust_history_dir_at_fd(datadir_fd, datadir, name, true, true)?;
+        rustix::fs::fsync(datadir_fd).map_err(|e| {
             StoreError::Custom(format!(
                 "failed fsyncing datadir {} after stale init cleanup: {e}",
                 datadir.display()
@@ -6862,6 +7672,11 @@ struct RecoveryInfo {
     format_id_identity: (Option<(u64, u64)>, u64),
     manifest_identity: (Option<(u64, u64)>, u64),
     durable_identity: (Option<(u64, u64)>, u64),
+    durable_mark: DurableMark,
+    wal_count: usize,
+    wal_bytes: u64,
+    superseded_wal_count: usize,
+    superseded_wal_bytes: u64,
 }
 
 enum SegmentCheck {
@@ -7020,13 +7835,23 @@ fn load_and_recover_state(
         }
     }
 
-    // Validate WAL generation chain (`min_wal_id` MUST exist; no gaps!) and capture every WAL's
-    // inventoried `(dev, ino)` identity and physical length via `openat(O_NOFOLLOW)`.
+    // Validate ALL WAL files — including superseded generations (`wid < min_wal_id`) that
+    // writable startup will inspect and unlink — so read-only `ethrex doctor` rejects symlinked,
+    // non-regular, hard-linked, or `EDBCODE1`-bearing superseded WALs identically to startup, and
+    // accurately accounts for their physical disk usage!
     let all_wals = history_dir.list_wal_files()?;
-    let mut wals: Vec<(u64, String)> = all_wals
-        .into_iter()
-        .filter(|(wid, _)| *wid >= min_wal_id)
-        .collect();
+    let mut wals: Vec<(u64, String)> = Vec::new();
+    let mut superseded_wal_count: usize = 0;
+    let mut superseded_wal_bytes: u64 = 0;
+    for (wid, wname) in all_wals {
+        if wid < min_wal_id {
+            let sz = history_dir.validate_optional_temp_file_readonly(&wname)?;
+            superseded_wal_count += 1;
+            superseded_wal_bytes = superseded_wal_bytes.saturating_add(sz);
+        } else {
+            wals.push((wid, wname));
+        }
+    }
     if wals.is_empty() {
         return Err(StoreError::Custom(format!(
             "corrupt EthrexDbChainHistory: missing active WAL wal-{min_wal_id:06}.log"
@@ -7106,6 +7931,7 @@ fn load_and_recover_state(
         LruCache::new(NonZeroUsize::new(MAX_RECOVERY_SEGMENT_FDS).unwrap_or(NonZeroUsize::MIN));
 
     let total_wals = wals.len();
+    let mut wal_bytes_total: u64 = 0;
     for (wal_idx, (wid, wname)) in wals.into_iter().enumerate() {
         active_wal_id = wid;
         let is_last_wal = wal_idx + 1 == total_wals;
@@ -7121,6 +7947,7 @@ fn load_and_recover_state(
         };
         active_wal_identity = expected_wal_id;
         let raw = read_bounded_from_file(&mut wal_file, &wdisp, MAX_WAL_FILE_BYTES)?;
+        wal_bytes_total = wal_bytes_total.saturating_add(raw.len() as u64);
         if raw.len() >= 8 && &raw[0..8] == b"EDBCODE1" {
             return Err(StoreError::Custom(format!(
                 "corrupt EthrexDbChainHistory: WAL {} contains primary EDBCODE1 slab data",
@@ -7464,8 +8291,146 @@ fn load_and_recover_state(
             format_id_identity,
             manifest_identity: (manifest_id, manifest_len),
             durable_identity: (durable_id, durable_len),
+            durable_mark: durable,
+            wal_count: total_wals,
+            wal_bytes: wal_bytes_total,
+            superseded_wal_count,
+            superseded_wal_bytes,
         },
     ))
+}
+
+/// Stream-verifies every live indexed cold-segment record in `index` against `SEGMENT_MAGIC`,
+/// exact byte length, and CRC32C checksum using `history_dir` (strictly read-only, no-follow,
+/// inode-verified).
+///
+/// When `max_total_bytes` is `Some(cap)` and the sum of live record bytes exceeds `cap`, skips
+/// full payload streaming and returns `Ok(false)` (structural extent verification only).
+/// Otherwise verifies 100% of live records and returns `Ok(true)`.
+fn verify_indexed_segment_records(
+    history_dir: &HistoryDirHandle,
+    index: &IndexState,
+    info: &RecoveryInfo,
+    max_total_bytes: Option<u64>,
+    context: &str,
+) -> Result<bool, StoreError> {
+    if let Some(cap) = max_total_bytes {
+        let mut total_live_bytes: u64 = 0;
+        for tbl in &index.tables {
+            for entry in tbl.values() {
+                if let StoredEntry::Segment(loc) = entry {
+                    total_live_bytes = total_live_bytes
+                        .saturating_add(SEGMENT_RECORD_HEADER_LEN as u64)
+                        .saturating_add(loc.len as u64);
+                    if total_live_bytes > cap {
+                        return Ok(false);
+                    }
+                }
+            }
+        }
+    }
+    let mut refs: Vec<ValueLoc> = Vec::new();
+    for tbl in &index.tables {
+        for entry in tbl.values() {
+            if let StoredEntry::Segment(loc) = entry {
+                refs.push(*loc);
+            }
+        }
+    }
+    refs.sort_unstable_by_key(|loc| (loc.seg_id, loc.offset));
+
+    let mut cur_seg: Option<(u32, File)> = None;
+    let mut rec_buf: Vec<u8> = Vec::new();
+    for loc in refs {
+        let seg_file = match cur_seg {
+            Some((sid, ref mut f)) if sid == loc.seg_id => f,
+            _ => {
+                let sname = segment_filename(loc.seg_id);
+                let expected_seg_id = info.seg_identities.get(&loc.seg_id).and_then(|(id, _)| *id);
+                let expected_exact_len = info
+                    .seg_physical_lengths
+                    .get(&loc.seg_id)
+                    .copied()
+                    .ok_or_else(|| {
+                        StoreError::Custom(format!(
+                            "{context}: missing inventoried physical length for {sname}"
+                        ))
+                    })?;
+                let f = history_dir.open_ro_nofollow_regular(&sname, false, expected_seg_id)?;
+                let actual_len = f
+                    .metadata()
+                    .map_err(|e| {
+                        StoreError::Custom(format!("{context}: failed fstat segment {sname}: {e}"))
+                    })?
+                    .len();
+                if actual_len != expected_exact_len {
+                    return Err(StoreError::Custom(format!(
+                        "{context}: segment {sname} changed physical length ({actual_len} != {expected_exact_len})"
+                    )));
+                }
+                cur_seg = Some((loc.seg_id, f));
+                match cur_seg {
+                    Some((_, ref mut f)) => f,
+                    None => unreachable!(),
+                }
+            }
+        };
+        let total = SEGMENT_RECORD_HEADER_LEN
+            .checked_add(loc.len as usize)
+            .ok_or_else(|| {
+                StoreError::Custom(format!("{context}: segment record size overflow"))
+            })?;
+        rec_buf.resize(total, 0);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileExt;
+            seg_file
+                .read_exact_at(&mut rec_buf, loc.offset)
+                .map_err(|e| {
+                    StoreError::Custom(format!(
+                        "{context}: corrupt/truncated segment seg-{:06}.dat at {}: {e}",
+                        loc.seg_id, loc.offset
+                    ))
+                })?;
+        }
+        #[cfg(not(unix))]
+        {
+            seg_file.seek(SeekFrom::Start(loc.offset)).map_err(|e| {
+                StoreError::Custom(format!(
+                    "{context}: seek seg-{:06}.dat at {}: {e}",
+                    loc.seg_id, loc.offset
+                ))
+            })?;
+            seg_file.read_exact(&mut rec_buf).map_err(|e| {
+                StoreError::Custom(format!(
+                    "{context}: corrupt/truncated segment seg-{:06}.dat at {}: {e}",
+                    loc.seg_id, loc.offset
+                ))
+            })?;
+        }
+        if rec_buf[0..4] != SEGMENT_MAGIC {
+            return Err(StoreError::Custom(format!(
+                "{context}: corrupt segment seg-{:06}.dat at {}: bad record magic",
+                loc.seg_id, loc.offset
+            )));
+        }
+        let disk_len = u32::from_le_bytes([rec_buf[4], rec_buf[5], rec_buf[6], rec_buf[7]]);
+        let disk_crc = u32::from_le_bytes([rec_buf[8], rec_buf[9], rec_buf[10], rec_buf[11]]);
+        if disk_len != loc.len || disk_crc != loc.crc32c {
+            return Err(StoreError::Custom(format!(
+                "{context}: segment seg-{:06}.dat at {} header mismatch (disk len={disk_len}, crc={disk_crc:#010x}; index len={}, crc={:#010x})",
+                loc.seg_id, loc.offset, loc.len, loc.crc32c
+            )));
+        }
+        let actual_crc = crc32c(&rec_buf[SEGMENT_RECORD_HEADER_LEN..]);
+        if actual_crc != loc.crc32c {
+            return Err(StoreError::Custom(format!(
+                "{context}: segment seg-{:06}.dat at {} payload CRC32C mismatch (expected {:#010x}, got {actual_crc:#010x})",
+                loc.seg_id, loc.offset, loc.crc32c
+            )));
+        }
+    }
+    Ok(true)
 }
 
 /// Validates complete staged checkpoint integrity BEFORE atomic publication:
@@ -7510,109 +8475,13 @@ fn verify_staged_checkpoint_integrity(
         }
     }
 
-    let mut refs: Vec<ValueLoc> = Vec::new();
-    for tbl in &staged_index.tables {
-        for entry in tbl.values() {
-            if let StoredEntry::Segment(loc) = entry {
-                refs.push(*loc);
-            }
-        }
-    }
-    refs.sort_unstable_by_key(|loc| (loc.seg_id, loc.offset));
-
-    let mut cur_seg: Option<(u32, File)> = None;
-    let mut rec_buf: Vec<u8> = Vec::new();
-    for loc in refs {
-        let seg_file = match cur_seg {
-            Some((sid, ref mut f)) if sid == loc.seg_id => f,
-            _ => {
-                let sname = segment_filename(loc.seg_id);
-                let expected_seg_id = info.seg_identities.get(&loc.seg_id).and_then(|(id, _)| *id);
-                let expected_exact_len = info
-                    .seg_physical_lengths
-                    .get(&loc.seg_id)
-                    .copied()
-                    .ok_or_else(|| {
-                        StoreError::Custom(format!(
-                            "staged checkpoint missing inventoried physical length for {sname}"
-                        ))
-                    })?;
-                let f = staging_history.open_ro_nofollow_regular(&sname, false, expected_seg_id)?;
-                let actual_len = f
-                    .metadata()
-                    .map_err(|e| {
-                        StoreError::Custom(format!(
-                            "failed fstat staged checkpoint segment {sname}: {e}"
-                        ))
-                    })?
-                    .len();
-                if actual_len != expected_exact_len {
-                    return Err(StoreError::Custom(format!(
-                        "staged checkpoint segment {sname} changed physical length ({actual_len} != {expected_exact_len})"
-                    )));
-                }
-                cur_seg = Some((loc.seg_id, f));
-                match cur_seg {
-                    Some((_, ref mut f)) => f,
-                    None => unreachable!(),
-                }
-            }
-        };
-        let total = SEGMENT_RECORD_HEADER_LEN
-            .checked_add(loc.len as usize)
-            .ok_or_else(|| {
-                StoreError::Custom("staged checkpoint segment record size overflow".to_string())
-            })?;
-        rec_buf.resize(total, 0);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::FileExt;
-            seg_file
-                .read_exact_at(&mut rec_buf, loc.offset)
-                .map_err(|e| {
-                    StoreError::Custom(format!(
-                        "staged checkpoint corrupt/truncated segment seg-{:06}.dat at {}: {e}",
-                        loc.seg_id, loc.offset
-                    ))
-                })?;
-        }
-        #[cfg(not(unix))]
-        {
-            seg_file.seek(SeekFrom::Start(loc.offset)).map_err(|e| {
-                StoreError::Custom(format!(
-                    "staged checkpoint seek seg-{:06}.dat at {}: {e}",
-                    loc.seg_id, loc.offset
-                ))
-            })?;
-            seg_file.read_exact(&mut rec_buf).map_err(|e| {
-                StoreError::Custom(format!(
-                    "staged checkpoint corrupt/truncated segment seg-{:06}.dat at {}: {e}",
-                    loc.seg_id, loc.offset
-                ))
-            })?;
-        }
-        if rec_buf[0..4] != SEGMENT_MAGIC {
-            return Err(StoreError::Custom(format!(
-                "staged checkpoint corrupt segment seg-{:06}.dat at {}: bad record magic",
-                loc.seg_id, loc.offset
-            )));
-        }
-        let disk_len = u32::from_le_bytes([rec_buf[4], rec_buf[5], rec_buf[6], rec_buf[7]]);
-        let disk_crc = u32::from_le_bytes([rec_buf[8], rec_buf[9], rec_buf[10], rec_buf[11]]);
-        if disk_len != loc.len || disk_crc != loc.crc32c {
-            return Err(StoreError::Custom(format!(
-                "staged checkpoint segment seg-{:06}.dat at {} header mismatch (disk len={disk_len}, crc={disk_crc:#010x}; index len={}, crc={:#010x})",
-                loc.seg_id, loc.offset, loc.len, loc.crc32c
-            )));
-        }
-        let actual_crc = crc32c(&rec_buf[SEGMENT_RECORD_HEADER_LEN..]);
-        if actual_crc != loc.crc32c {
-            return Err(StoreError::Custom(format!(
-                "staged checkpoint segment seg-{:06}.dat at {} payload CRC32C mismatch (expected {:#010x}, got {actual_crc:#010x})",
-                loc.seg_id, loc.offset, loc.crc32c
-            )));
-        }
-    }
+    let _ = verify_indexed_segment_records(
+        staging_history,
+        &staged_index,
+        &info,
+        None,
+        "staged checkpoint",
+    )?;
     Ok(info)
 }
 
@@ -7838,9 +8707,7 @@ fn dir_has_rocksdb_remnants_at(
         let entry =
             entry_res.map_err(|e| StoreError::Custom(format!("datadir entry error: {e}")))?;
         if let Ok(s) = std::str::from_utf8(entry.file_name().to_bytes())
-            && let Some(suffix) = s.strip_prefix("MANIFEST-")
-            && !suffix.is_empty()
-            && suffix.bytes().all(|b| b.is_ascii_digit())
+            && crate::is_rocksdb_artifact_filename(s)
         {
             return Ok(true);
         }
@@ -7869,9 +8736,7 @@ fn dir_has_rocksdb_remnants(datadir: &Path) -> Result<bool, StoreError> {
         let entry = entry.map_err(|e| StoreError::Custom(format!("datadir entry error: {e}")))?;
         let name = entry.file_name();
         if let Some(s) = name.to_str()
-            && let Some(suffix) = s.strip_prefix("MANIFEST-")
-            && !suffix.is_empty()
-            && suffix.bytes().all(|b| b.is_ascii_digit())
+            && crate::is_rocksdb_artifact_filename(s)
         {
             return Ok(true);
         }
@@ -9797,6 +10662,132 @@ mod tests {
                 assert!(
                     db12.sync_wal().is_err(),
                     "sync_wal must fail closed when a segment referenced by uncompacted WAL was removed (overwrite={overwrite})"
+                );
+            }
+
+            // 7i. Checkpoint compatibility: hard-linked sealed segments (`nlink > 1` with
+            //     `SEGMENT_MAGIC`) MUST pass BOTH preflight validation AND full safe removal
+            //     while leaving the checkpoint intact and reopenable!
+            {
+                let src_dir = tempfile::tempdir().expect("src dir for checkpoint wipe");
+                let ckpt_dir = tempfile::tempdir().expect("ckpt dir for checkpoint wipe");
+                let db = EthrexDbChainHistory::open_with_small_segments_for_test(
+                    src_dir.path(),
+                    4 * 1024 * 1024,
+                    1024,
+                )
+                .expect("open small segs for checkpoint");
+                let payload0 = vec![0xA5; 700];
+                let payload1 = vec![0x5A; 700];
+                {
+                    let mut tx = db.begin_write().expect("tx1");
+                    tx.put(BODIES, b"k0", &payload0).expect("put k0");
+                    tx.commit().expect("commit k0");
+                }
+                {
+                    let mut tx = db.begin_write().expect("tx2 rotate seg0");
+                    tx.put(BODIES, b"k1", &payload1).expect("put k1");
+                    tx.commit().expect("commit k1");
+                }
+                db.sync_wal().expect("sync_wal before checkpoint");
+                db.create_checkpoint(ckpt_dir.path())
+                    .expect("create_checkpoint hard-linking sealed seg-000000.dat");
+                drop(db);
+
+                // Verify `seg-000000.dat` really is hard-linked (nlink >= 2) before removal.
+                use std::os::unix::fs::MetadataExt as _;
+                let src_seg0 = segment_path(&src_dir.path().join(CHAIN_HISTORY_SUBDIR), 0);
+                let meta = fs::symlink_metadata(&src_seg0).expect("stat src seg0");
+                assert!(
+                    meta.nlink() >= 2,
+                    "expected hard-linked sealed segment (nlink={})",
+                    meta.nlink()
+                );
+
+                // Remove the source `chain_history/` using the exact production safe-wipe path.
+                let lock = crate::store::acquire_rocksdb_native_lock_guard(src_dir.path())
+                    .expect("acquire native lock for safe wipe");
+                lock.remove_pure_rust_history_dir_safe(src_dir.path(), CHAIN_HISTORY_SUBDIR)
+                    .expect("safe removal must succeed with hard-linked checkpointed segment");
+                drop(lock);
+                assert!(
+                    !src_dir.path().join(CHAIN_HISTORY_SUBDIR).exists(),
+                    "source chain_history/ must be fully removed"
+                );
+                assert!(
+                    !src_dir
+                        .path()
+                        .join(TRANSITION_TRASH_CHAIN_HISTORY_SUBDIR)
+                        .exists(),
+                    "transition trash must be fully cleaned up"
+                );
+
+                // Reopen the checkpoint and verify all historical records survived intact.
+                let reopened = EthrexDbChainHistory::open(ckpt_dir.path(), 4 * 1024 * 1024)
+                    .expect("reopen surviving checkpoint after source wipe");
+                let snap = reopened.begin_snapshot_read().expect("snapshot");
+                assert_eq!(
+                    snap.get(BODIES, b"k0").expect("get k0").as_deref(),
+                    Some(payload0.as_slice())
+                );
+                assert_eq!(
+                    snap.get(BODIES, b"k1").expect("get k1").as_deref(),
+                    Some(payload1.as_slice())
+                );
+            }
+
+            // 7j. Export guard fail-closed when BOTH `chain_history/` AND detached
+            //     `.ethrex_transition_trash_chain_history/` coexist with distinct persisted
+            //     external CodeSlab bindings.
+            {
+                let dual_dir = tempfile::tempdir().expect("dual dir for export guard trash check");
+                let staging_trash =
+                    tempfile::tempdir().expect("staging dir for detached transition trash");
+                let db_a = EthrexDbChainHistory::open(staging_trash.path(), 4 * 1024 * 1024)
+                    .expect("open db_a");
+                {
+                    let mut tx = db_a.begin_write().expect("tx_a");
+                    tx.put(
+                        MISC_VALUES,
+                        b"ethrexdb_code_slab_path_v1",
+                        b"/var/lib/ethrex/slab_a.code",
+                    )
+                    .expect("put slab_a");
+                    tx.commit().expect("commit slab_a");
+                }
+                db_a.sync_wal().expect("sync slab_a");
+                drop(db_a);
+
+                let db_b = EthrexDbChainHistory::open(dual_dir.path(), 4 * 1024 * 1024)
+                    .expect("open db_b");
+                {
+                    let mut tx = db_b.begin_write().expect("tx_b");
+                    tx.put(
+                        MISC_VALUES,
+                        b"ethrexdb_code_slab_path_v1",
+                        b"/var/lib/ethrex/slab_b.code",
+                    )
+                    .expect("put slab_b");
+                    tx.commit().expect("commit slab_b");
+                }
+                db_b.sync_wal().expect("sync slab_b");
+                drop(db_b);
+                fs::rename(
+                    staging_trash.path().join(CHAIN_HISTORY_SUBDIR),
+                    dual_dir.path().join(TRANSITION_TRASH_CHAIN_HISTORY_SUBDIR),
+                )
+                .expect("place detached transition trash alongside committed chain_history");
+
+                let err = crate::external_code_slab_paths_for_export_guard(
+                    dual_dir.path(),
+                    &crate::EthrexDbConfig::default(),
+                )
+                .expect_err(
+                    "export guard MUST refuse when both chain_history and transition trash coexist",
+                );
+                assert!(
+                    err.to_string().contains("transition trash"),
+                    "unexpected error: {err}"
                 );
             }
         }

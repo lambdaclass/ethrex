@@ -3170,7 +3170,11 @@ impl RocksDBBackend {
                 })
             }
         };
-        if entry_exists_at(crate::backend::pure_rust_history::CHAIN_HISTORY_SUBDIR)? {
+        if entry_exists_at(crate::backend::pure_rust_history::CHAIN_HISTORY_SUBDIR)?
+            || entry_exists_at(
+                crate::backend::pure_rust_history::TRANSITION_TRASH_CHAIN_HISTORY_SUBDIR,
+            )?
+        {
             return Err(StoreError::Custom(format!(
                 "refusing to open RocksDB on pure-Rust EthrexDbChainHistory datadir {}",
                 path_ref.display()

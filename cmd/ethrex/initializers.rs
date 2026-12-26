@@ -27,10 +27,7 @@ use ethrex_p2p::{
     types::{LocalNode, NetworkConfig, Node, NodeError, NodeRecord, SharedLocalNode},
     utils::public_key_from_signing_key,
 };
-use ethrex_storage::{
-    DB_COMMIT_THRESHOLD, EngineType, Store, StoreConfig, error::StoreError, has_valid_db,
-    read_chain_id_from_db,
-};
+use ethrex_storage::{DB_COMMIT_THRESHOLD, EngineType, Store, StoreConfig, error::StoreError};
 use local_ip_address::{local_ip, local_ipv6};
 use rand::rngs::OsRng;
 use secp256k1::SecretKey;
@@ -362,7 +359,8 @@ pub fn open_store_with_config(datadir: &Path, config: StoreConfig) -> Result<Sto
 }
 
 /// Opens a pre-existing Store or creates a new one with an explicit optional storage backend
-/// override (`"rocksdb"` or `"ethrexdb"`), falling back to `ETHREX_STORAGE_BACKEND`.
+/// override (`"rocksdb"`, `"ethrexdb"`, or `"ethrexdb-pure"`), falling back to
+/// `ETHREX_STORAGE_BACKEND`.
 pub fn open_store_with_backend(
     datadir: &Path,
     backend_override: Option<&str>,
@@ -397,12 +395,27 @@ pub fn open_store_with_backend(
                     ))
                 }
             }
+            "ethrexdb-pure" => {
+                #[cfg(feature = "ethrexdb")]
+                {
+                    Store::new_with_config(datadir, EngineType::EthrexDbPureRust, config)
+                }
+                #[cfg(not(feature = "ethrexdb"))]
+                {
+                    Err(StoreError::Custom(
+                        "storage backend 'ethrexdb-pure' requested, but this ethrex binary was compiled without the `ethrexdb` Cargo feature"
+                            .to_string(),
+                    ))
+                }
+            }
             "rocksdb" => {
                 #[cfg(feature = "rocksdb")]
                 let engine_type = EngineType::RocksDB;
                 Store::new_with_config(datadir, engine_type, config)
             }
-            _ => unreachable!("normalize_storage_backend_name only yields rocksdb or ethrexdb"),
+            _ => unreachable!(
+                "normalize_storage_backend_name only yields rocksdb, ethrexdb, or ethrexdb-pure"
+            ),
         }
     }
 }
@@ -1480,27 +1493,50 @@ pub(crate) fn validate_external_code_slab_collisions_with_config(
     ipc_path: Option<&Path>,
     ethrexdb_cfg: &ethrex_storage::EthrexDbConfig,
 ) -> eyre::Result<()> {
-    validate_external_code_slab_collisions_with_stream(
+    validate_external_code_slab_collisions_with_stream_and_opts(
         datadir,
         jwt_secret_path,
         ipc_path,
         None,
         ethrexdb_cfg,
+        false,
     )
 }
 
-pub(crate) fn validate_external_code_slab_collisions_with_stream(
+pub(crate) fn validate_external_code_slab_collisions_with_config_opts(
+    datadir: &Path,
+    jwt_secret_path: &str,
+    ipc_path: Option<&Path>,
+    ethrexdb_cfg: &ethrex_storage::EthrexDbConfig,
+    skip_persisted: bool,
+) -> eyre::Result<()> {
+    validate_external_code_slab_collisions_with_stream_and_opts(
+        datadir,
+        jwt_secret_path,
+        ipc_path,
+        None,
+        ethrexdb_cfg,
+        skip_persisted,
+    )
+}
+
+pub(crate) fn validate_external_code_slab_collisions_with_stream_and_opts(
     datadir: &Path,
     jwt_secret_path: &str,
     ipc_path: Option<&Path>,
     stream_socket_path: Option<&Path>,
     ethrexdb_cfg: &ethrex_storage::EthrexDbConfig,
+    skip_persisted: bool,
 ) -> eyre::Result<()> {
     let external_slab_paths: Vec<PathBuf> =
-        ethrex_storage::configured_external_code_slab_paths_with_config(datadir, ethrexdb_cfg)?
-            .into_iter()
-            .map(|p| normalize_path_for_collision_check(&p))
-            .collect();
+        ethrex_storage::configured_external_code_slab_paths_with_config_opts(
+            datadir,
+            ethrexdb_cfg,
+            skip_persisted,
+        )?
+        .into_iter()
+        .map(|p| normalize_path_for_collision_check(&p))
+        .collect();
     if external_slab_paths.is_empty() {
         return Ok(());
     }
@@ -1796,7 +1832,7 @@ async fn set_sync_block(store: &Store) {
 
 #[allow(clippy::type_complexity)]
 pub async fn init_l1(
-    opts: Options,
+    mut opts: Options,
     log_filter_handler: Option<reload::Handle<EnvFilter, Registry>>,
 ) -> eyre::Result<(
     PathBuf,
@@ -1808,6 +1844,7 @@ pub async fn init_l1(
     Store,
     Arc<Blockchain>,
     P2PContext,
+    &'static str,
 )> {
     let network = get_network(&opts);
     // Validate genesis ONCE up front and derive `datadir` strictly from that validated genesis so
@@ -1823,6 +1860,57 @@ pub async fn init_l1(
 
     raise_fd_limit()?;
 
+    // Refuse symlinked base datadir BEFORE acquiring any lock or running migration.
+    if !is_memory_datadir(&datadir) {
+        ethrex_storage::verify_dir_path_no_symlink(&opts.datadir)?;
+    }
+
+    // Reject unsupported `ethrexdb` / `ethrexdb-pure` backend selection OR an existing unsuffixed
+    // EthrexDB / pure-Rust migration source BEFORE migrating files on builds compiled without
+    // `--features ethrexdb`, so an unsupported binary never moves a database only to fail open.
+    #[cfg(not(feature = "ethrexdb"))]
+    if !is_memory_datadir(&datadir) {
+        let env_backend = crate::labs_self_heal::read_env_utf8_strict("ETHREX_STORAGE_BACKEND")?;
+        let explicit_backend = opts
+            .storage_backend
+            .map(|b| b.as_str().to_string())
+            .or_else(|| {
+                env_backend
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .map(str::to_string)
+            });
+        if let Some(raw) = explicit_backend.as_deref() {
+            let norm = crate::labs_self_heal::normalize_storage_backend_name(Some(raw))?;
+            if crate::labs_self_heal::is_ethrexdb_backend(norm) {
+                return Err(eyre::eyre!(
+                    "storage backend '{norm}' requested, but this ethrex binary was compiled without the `ethrexdb` Cargo feature"
+                ));
+            }
+        }
+        if opts.datadir != datadir
+            && opts.datadir.exists()
+            && assess_legacy_datadir_migration_readonly(
+                &opts.datadir,
+                &datadir,
+                Some(genesis.config.chain_id),
+                opts.no_migrate,
+            )?
+        {
+            let (base_backend, _, _) =
+                crate::labs_self_heal::detect_existing_datadir_state(&opts.datadir)?;
+            if let Some(b) = base_backend.as_deref()
+                && crate::labs_self_heal::is_ethrexdb_backend(b)
+            {
+                return Err(eyre::eyre!(
+                    "legacy datadir {} uses storage backend '{b}', which requires compiling with `--features ethrexdb`; refusing to migrate files with a non-ethrexdb binary",
+                    opts.datadir.display()
+                ));
+            }
+        }
+    }
+
     // Serialize any base->network datadir migration under an exclusive lock on `opts.datadir`
     // BEFORE creating the network subdirectory `datadir` (creating `datadir` first would make
     // `migrate_datadir_if_needed` skip migrating an existing unsuffixed database).
@@ -1834,7 +1922,15 @@ pub async fn init_l1(
             &network,
             genesis.config.chain_id,
             opts.no_migrate,
-        );
+        )?;
+    }
+
+    // Refuse traversing a symlinked network-suffixed subdirectory (e.g. `<base>/mainnet -> /other`).
+    if !is_memory_datadir(&datadir)
+        && opts.datadir != datadir
+        && let Some(suffix) = datadir.file_name().and_then(|s| s.to_str())
+    {
+        ethrex_storage::verify_datadir_child_no_symlink(&opts.datadir, suffix)?;
     }
 
     // Acquire an OS-enforced, lifetime-scoped datadir lock on the effective datadir BEFORE any
@@ -1932,14 +2028,51 @@ pub async fn init_l1(
         },
     };
 
+    if !is_memory_datadir(&datadir) && requested_backend == "ethrexdb-pure" {
+        if opts.snap_version == ethrex_p2p::sync::SnapVersion::V2 {
+            return Err(eyre::eyre!(
+                "storage backend 'ethrexdb-pure' does not yet support --snap-version 2 (Snap/2 flat staging still uses RocksDB); use --snap-version auto or --snap-version 1"
+            ));
+        }
+        if opts.snap_version == ethrex_p2p::sync::SnapVersion::Auto {
+            info!(
+                "Constraining --snap-version auto to snap/1 on ethrexdb-pure (Snap/2 flat staging is not yet pure-Rust)"
+            );
+            opts.snap_version = ethrex_p2p::sync::SnapVersion::V1;
+        }
+    }
     if let Some(cache_size) = opts.rocksdb_block_cache_size {
         ethrex_storage::validate_rocksdb_block_cache_size(cache_size)?;
     }
 
-    if requested_backend == "ethrexdb" && !is_memory_datadir(&datadir) {
-        ethrex_storage::probe_ethrexdb_io_capabilities_with_config(
+    // Determine whether an authorized pre-open wipe (interrupted transition marker OR authorized
+    // backend/epoch mismatch) will run BEFORE `Store::open`, propagating any assessment I/O or
+    // layout error instead of silently collapsing it to `false`. Skip ONLY superseded persisted
+    // history metadata lookups when a wipe is pending, while ALWAYS validating configured I/O
+    // capabilities, external CodeSlab headers/locks, `.cidx`/`.cidx.tmp` index paths, and
+    // identity collisions BEFORE any destructive deletion occurs.
+    let pending_pre_open_wipe = if !is_memory_datadir(&datadir) {
+        matches!(
+            crate::labs_self_heal::assess_datadir_transition_readonly(
+                &datadir,
+                &storage_policy,
+                Some(&expected_identity),
+                opts.skip_genesis_validation,
+            )?,
+            crate::labs_self_heal::DatadirTransitionAssessment::PendingReset {
+                pre_open_wipe: true,
+                ..
+            }
+        )
+    } else {
+        false
+    };
+    if crate::labs_self_heal::is_ethrexdb_backend(requested_backend) && !is_memory_datadir(&datadir)
+    {
+        ethrex_storage::probe_ethrexdb_io_capabilities_with_config_opts(
             &datadir,
             &opts.ethrexdb_config,
+            pending_pre_open_wipe,
         )?;
     }
 
@@ -1967,16 +2100,18 @@ pub async fn init_l1(
         reject_datadir_artifact_collision("--ipcpath", ipc_path, &datadir, false)?;
     }
 
-    // Cross-check configured AND persisted external CodeSlab/index/tmp paths against
-    // `--authrpc.jwtsecret`, `node.key`, and `--ipcpath` ONLY when EthrexDB is selected so
+    // Cross-check configured (and non-superseded persisted) external CodeSlab/index/tmp paths
+    // against `--authrpc.jwtsecret`, `node.key`, and `--ipcpath` ONLY when EthrexDB is selected so
     // RocksDB startup is unaffected by unused `ETHREXDB_CODE_SLAB_PATH`.
-    if requested_backend == "ethrexdb" && !is_memory_datadir(&datadir) {
-        validate_external_code_slab_collisions_with_stream(
+    if crate::labs_self_heal::is_ethrexdb_backend(requested_backend) && !is_memory_datadir(&datadir)
+    {
+        validate_external_code_slab_collisions_with_stream_and_opts(
             &datadir,
             &opts.authrpc_jwtsecret,
             opts.ipc_path.as_deref(),
             effective_stream_socket.as_deref(),
             &opts.ethrexdb_config,
+            pending_pre_open_wipe,
         )?;
     }
 
@@ -2127,14 +2262,9 @@ pub async fn init_l1(
     }
 
     let prepare_outcome = if let Some(ref lock) = datadir_lock {
-        crate::labs_self_heal::prepare_datadir_for_backend_and_epoch_checked(
+        crate::labs_self_heal::prepare_datadir_for_l1_policy_checked(
             lock,
-            requested_backend,
-            requested_epoch.as_deref(),
-            auto_reset_on_mismatch,
-            storage_policy.explicit_mismatch_opt_in,
-            auto_reset_on_mismatch,
-            auto_reset_on_corrupt,
+            &storage_policy,
             &expected_identity,
         )?
     } else {
@@ -2206,10 +2336,29 @@ pub async fn init_l1(
     };
     let mut store_result = open_l1_store(genesis.clone(), store_config.clone()).await;
     if let Err(ref err) = store_result {
-        // Pre-bind RPC listeners before any destructive corrupt-open reset so port/IPC conflicts
-        // still fail closed without wiping the datadir.
-        if auto_reset_on_corrupt && prebound_rpc.is_none() {
-            prebound_rpc = Some(bind_prebound_rpc().await?);
+        // Pre-bind RPC listeners and validate replacement post-wipe EthrexDB / CodeSlab
+        // configuration BEFORE any destructive corrupt-open reset so port/IPC conflicts or broken
+        // external CodeSlab paths still fail closed without wiping the datadir.
+        if auto_reset_on_corrupt && crate::labs_self_heal::is_auto_resettable_open_error(err) {
+            if prebound_rpc.is_none() {
+                prebound_rpc = Some(bind_prebound_rpc().await?);
+            }
+            if crate::labs_self_heal::is_ethrexdb_backend(requested_backend)
+                && !is_memory_datadir(&datadir)
+            {
+                ethrex_storage::probe_ethrexdb_io_capabilities_with_config_opts(
+                    &datadir,
+                    &opts.ethrexdb_config,
+                    true,
+                )?;
+                validate_external_code_slab_collisions_with_config_opts(
+                    &datadir,
+                    &opts.authrpc_jwtsecret,
+                    opts.ipc_path.as_deref(),
+                    &opts.ethrexdb_config,
+                    true,
+                )?;
+            }
         }
         if crate::labs_self_heal::maybe_reset_on_corrupt_open_error_with_identity(
             err,
@@ -2322,7 +2471,26 @@ pub async fn init_l1(
         if prebound_rpc.is_none() {
             prebound_rpc = Some(bind_prebound_rpc().await?);
         }
+        // Drop the live `Store` BEFORE probing replacement EthrexDB / CodeSlab configuration so
+        // its own external CodeSlab `flock` is released (while `datadir_lock` remains held to
+        // serialize concurrent processes), and STILL validate BEFORE deleting any database state!
         drop(store);
+        if crate::labs_self_heal::is_ethrexdb_backend(requested_backend)
+            && !is_memory_datadir(&datadir)
+        {
+            ethrex_storage::probe_ethrexdb_io_capabilities_with_config_opts(
+                &datadir,
+                &opts.ethrexdb_config,
+                true,
+            )?;
+            validate_external_code_slab_collisions_with_config_opts(
+                &datadir,
+                &opts.authrpc_jwtsecret,
+                opts.ipc_path.as_deref(),
+                &opts.ethrexdb_config,
+                true,
+            )?;
+        }
         crate::labs_self_heal::execute_crash_loop_reset_with_identity(
             lock,
             requested_backend,
@@ -2429,12 +2597,23 @@ pub async fn init_l1(
     } else {
         crate::labs_self_heal::read_boot_failure_state(&datadir).consecutive_failures
     };
+    let effective_backend_label = if is_memory_datadir(&datadir) {
+        "memory"
+    } else {
+        requested_backend
+    };
     info!(
         version = %get_client_version_string(),
-        storage_backend = requested_backend,
+        storage_backend = effective_backend_label,
         is_default_backend = storage_policy.is_default_backend,
         auto_detected_existing_backend = storage_policy.auto_detected_existing_backend,
-        format = if store.is_inline_merkle_v2() { "ethrexdb-v6" } else { "rocksdb" },
+        format = if is_memory_datadir(&datadir) {
+            "memory"
+        } else if store.is_inline_merkle_v2() {
+            "ethrexdb-v6"
+        } else {
+            "rocksdb"
+        },
         data_epoch = ?requested_epoch,
         transition_outcome = ?prepare_outcome,
         canonical_head,
@@ -2660,6 +2839,7 @@ pub async fn init_l1(
         store,
         blockchain,
         p2p_context,
+        effective_backend_label,
     ))
 }
 
@@ -2904,34 +3084,145 @@ pub(crate) fn validate_l1_network_addrs(opts: &Options) -> eyre::Result<()> {
     Ok(())
 }
 
-/// Strictly read-only check for whether `base_datadir` contains a legacy unsuffixed database with
-/// a matching chain ID that startup would migrate into `network_datadir` (used by `ethrex doctor`).
-/// Uses `inspect_rocksdb_identity_components_read_only` so it never opens RocksDB read-write or
-/// creates temporary probe files.
-pub(crate) fn has_legacy_unsuffixed_db(
+/// Shared pre-lock classification used by both `ethrex doctor` and startup migration so their
+/// marker, symlink, `MigratingDbState`, network-subdirectory, and `--no-migrate` decisions stay
+/// 100% identical.
+///
+/// Returns `Ok(true)` when `base_datadir` is an eligible unsuffixed legacy database that should
+/// proceed to ChainConfig verification and migration into `network_datadir`, `Ok(false)` when
+/// migration does not apply (already migrated, interrupted transition at destination ready for
+/// normal transition recovery, empty, other network subdir present, or `no_migrate`), and `Err`
+/// on interrupted migration markers, symlinks, malformed/incompatible schema, mixed layouts,
+/// incomplete metadata-only databases, or ambiguous empty/incomplete destination directories.
+pub(crate) fn assess_legacy_datadir_migration_prelock(
+    base_datadir: &Path,
+    network_datadir: &Path,
+    no_migrate: bool,
+) -> Result<bool, StoreError> {
+    use ethrex_storage::MigratingDbState;
+
+    if base_datadir == network_datadir {
+        return Ok(false);
+    }
+    let migration_marker = base_datadir.join(MIGRATION_MARKER_FILENAME);
+    if migration_marker.try_exists().map_err(|e| {
+        StoreError::Custom(format!(
+            "failed to stat migration marker {}: {e}",
+            migration_marker.display()
+        ))
+    })? {
+        return Err(StoreError::Custom(format!(
+            "interrupted datadir migration marker {} exists; resolve or finish moving database files into {} before restarting",
+            migration_marker.display(),
+            network_datadir.display()
+        )));
+    }
+    let Some(network_dir_name) = network_datadir.file_name().and_then(|n| n.to_str()) else {
+        return Err(StoreError::Custom(format!(
+            "invalid non-UTF-8 network datadir name {}",
+            network_datadir.display()
+        )));
+    };
+    let dest_exists =
+        ethrex_storage::verify_datadir_child_no_symlink(base_datadir, network_dir_name)?;
+    if dest_exists {
+        match ethrex_storage::inspect_migrating_db_state(network_datadir)? {
+            MigratingDbState::ValidDb | MigratingDbState::InterruptedTransition => {
+                // Destination either already holds a valid DB or has an active transition marker
+                // that normal startup's transition recovery owns.
+                return Ok(false);
+            }
+            MigratingDbState::Empty | MigratingDbState::IncompleteDestination => {}
+        }
+    }
+    match ethrex_storage::inspect_migrating_db_state(base_datadir)? {
+        MigratingDbState::Empty => return Ok(false),
+        MigratingDbState::InterruptedTransition => {
+            return Err(StoreError::Custom(format!(
+                "legacy base datadir {} has an interrupted transition marker (.ethrex_transition_in_progress); resolve it before migrating to {}",
+                base_datadir.display(),
+                network_datadir.display()
+            )));
+        }
+        MigratingDbState::IncompleteDestination => {
+            return Err(StoreError::Custom(format!(
+                "legacy base datadir {} contains metadata.json without initialized database files; remove the incomplete metadata or restore database files before restarting",
+                base_datadir.display()
+            )));
+        }
+        MigratingDbState::ValidDb => {}
+    }
+    if dest_exists {
+        return Err(StoreError::Custom(format!(
+            "ambiguous empty or incomplete migration destination {} exists alongside legacy database in {}; remove the empty/incomplete destination or finish migrating manually before restarting",
+            network_datadir.display(),
+            base_datadir.display()
+        )));
+    }
+    for entry in std::fs::read_dir(base_datadir).map_err(|e| {
+        StoreError::Custom(format!(
+            "failed to enumerate {} during migration check: {e}",
+            base_datadir.display()
+        ))
+    })? {
+        let entry = entry.map_err(|e| {
+            StoreError::Custom(format!(
+                "failed to read entry in {} during migration check: {e}",
+                base_datadir.display()
+            ))
+        })?;
+        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        if is_network_datadir_suffix_name(&name) {
+            let ft = entry.file_type().map_err(|e| {
+                StoreError::Custom(format!(
+                    "failed to stat {}/{name} during migration check: {e}",
+                    base_datadir.display()
+                ))
+            })?;
+            if ft.is_symlink() {
+                return Err(StoreError::Custom(format!(
+                    "refusing datadir migration: network subdirectory {}/{name} is a symlink",
+                    base_datadir.display()
+                )));
+            }
+            if ft.is_dir() {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(!no_migrate)
+}
+
+/// Strictly read-only, fallible migration assessment shared between startup and `ethrex doctor`.
+///
+/// Mirrors [`migrate_datadir_if_needed_with_chain_id`] without acquiring locks or writing files:
+/// - Propagates interrupted `.ethrex_migration_in_progress` markers, symlinked base/target dirs,
+///   unreadable/malformed/incompatible schema metadata, mixed layouts, incomplete metadata-only
+///   bases, and ambiguous empty/incomplete network destinations as `Err`.
+/// - Recognizes both static `Network::all_datadir_suffixes()` and dynamic `chain-<digits>` dirs.
+/// - Returns `Ok(true)` when startup would migrate `base_datadir` into `network_datadir`.
+pub(crate) fn assess_legacy_datadir_migration_readonly(
     base_datadir: &Path,
     network_datadir: &Path,
     expected_chain_id: Option<u64>,
-) -> bool {
-    if base_datadir == network_datadir {
-        return false;
+    no_migrate: bool,
+) -> Result<bool, StoreError> {
+    if !assess_legacy_datadir_migration_prelock(base_datadir, network_datadir, no_migrate)? {
+        return Ok(false);
     }
     let Some(expected_cid) = expected_chain_id else {
-        return false;
+        return Ok(false);
     };
-    if has_valid_db(network_datadir) || !has_valid_db(base_datadir) {
-        return false;
-    }
-    for suffix in Network::all_datadir_suffixes() {
-        let subdir = base_datadir.join(suffix);
-        if subdir.exists() && subdir.is_dir() {
-            return false;
-        }
-    }
-    ethrex_storage::inspect_rocksdb_identity_components_read_only(base_datadir)
-        .ok()
-        .and_then(|(cid_res, _)| cid_res.ok().flatten())
-        == Some(expected_cid)
+    let db_cid = ethrex_storage::try_read_chain_id_from_db(base_datadir)?.ok_or_else(|| {
+        StoreError::Custom(format!(
+            "found a database at {} with valid store metadata but missing ChainConfig; refusing to silently skip migration and initialize a fresh database at {}",
+            base_datadir.display(),
+            network_datadir.display()
+        ))
+    })?;
+    Ok(db_cid == expected_cid)
 }
 
 /// Migrates data from a pre-suffix datadir layout to the new network-specific
@@ -2953,138 +3244,347 @@ pub fn migrate_datadir_if_needed(
         Ok(genesis) => genesis.config.chain_id,
         Err(_) => return,
     };
-    migrate_datadir_if_needed_with_chain_id(
+    if let Err(err) = migrate_datadir_if_needed_with_chain_id(
         base_datadir,
         network_datadir,
         network,
         expected_chain_id,
         no_migrate,
-    );
+    ) {
+        warn!("Skipping datadir migration from {base_datadir:?} to {network_datadir:?}: {err}");
+    }
+}
+
+const MIGRATION_MARKER_FILENAME: &str = ".ethrex_migration_in_progress";
+
+fn is_network_datadir_suffix_name(name: &str) -> bool {
+    Network::all_datadir_suffixes().contains(&name)
+        || name
+            .strip_prefix("chain-")
+            .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// Variant of [`migrate_datadir_if_needed`] that uses the already-validated `expected_chain_id`
 /// from the single upfront genesis parse, eliminating independent re-reads of custom genesis files.
+///
+/// Acquires RocksDB's native `<base_datadir>/LOCK` guard BEFORE authorizing or moving files,
+/// locks the fresh non-symlinked destination directory, journals migration progress durably with
+/// `.ethrex_migration_in_progress`, and propagates inspection, enumeration, symlink, and rollback
+/// failures so an interrupted or damaged migration can NEVER silently initialize a fresh database.
 pub fn migrate_datadir_if_needed_with_chain_id(
     base_datadir: &Path,
     network_datadir: &Path,
     network: &Network,
     expected_chain_id: u64,
     no_migrate: bool,
-) {
-    // No suffix applied — nothing to migrate.
-    if base_datadir == network_datadir {
-        return;
-    }
-
-    // Network dir already has data — nothing to do.
-    if has_valid_db(network_datadir) {
-        return;
-    }
-
-    // Base dir has no DB — nothing to migrate from.
-    if !has_valid_db(base_datadir) {
-        return;
-    }
-
-    // Check that no network subdirectories already exist (avoids partial migration).
-    for suffix in Network::all_datadir_suffixes() {
-        let subdir = base_datadir.join(suffix);
-        if subdir.exists() && subdir.is_dir() {
-            info!("Found existing network subdirectory {subdir:?}, skipping migration.");
-            return;
+) -> Result<(), StoreError> {
+    // Run the shared pre-lock decision engine (marker, symlink, MigratingDbState, other network
+    // subdirs, `--no-migrate`) before acquiring any native lock.
+    if !assess_legacy_datadir_migration_prelock(base_datadir, network_datadir, no_migrate)? {
+        if no_migrate && base_datadir != network_datadir {
+            info!(
+                "Skipping legacy datadir migration from {base_datadir:?} to {network_datadir:?} (--no-migrate or destination already initialized)."
+            );
         }
+        return Ok(());
     }
 
-    // Verify chain IDs match.
-    let Some(db_chain_id) = read_chain_id_from_db(base_datadir) else {
-        warn!(
-            "Found a database at {base_datadir:?} with valid store metadata but could not \
-             read its chain ID. Skipping automatic migration to {network_datadir:?}. \
-             If this is a pre-v10 database you intend to reuse, stop ethrex and move its \
-             contents into {network_datadir:?} manually before restarting. See the logs \
-             above for the specific error from the storage layer."
-        );
-        return;
+    let migration_marker = base_datadir.join(MIGRATION_MARKER_FILENAME);
+    let network_dir_name = network_datadir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| {
+            StoreError::Custom(format!(
+                "invalid non-UTF-8 network datadir name {}",
+                network_datadir.display()
+            ))
+        })?
+        .to_string();
+
+    // Acquire exclusive native `<base_datadir>/LOCK` ownership BEFORE reading identity or moving
+    // any files, and retain it across enumeration, renames, and rollback so an older running node
+    // holding only `LOCK` can never have its database moved out from underneath it.
+    let native_lock = ethrex_storage::acquire_rocksdb_native_lock_guard(base_datadir)?;
+
+    // Verify chain IDs match under the held native lock, propagating mixed-layout and read errors
+    // instead of collapsing them into `None`.
+    let db_chain_id = match ethrex_storage::try_read_chain_id_from_db(base_datadir)? {
+        Some(cid) => cid,
+        None => {
+            return Err(StoreError::Custom(format!(
+                "found a database at {} with valid store metadata but missing ChainConfig; refusing to silently skip migration and initialize a fresh database at {}",
+                base_datadir.display(),
+                network_datadir.display()
+            )));
+        }
     };
     if db_chain_id != expected_chain_id {
         warn!(
             "Existing database at {base_datadir:?} has chain ID {db_chain_id}, \
              expected {expected_chain_id} for {network}. Skipping migration."
         );
-        return;
+        return Ok(());
     }
 
-    if no_migrate {
-        info!(
-            "Existing database at {base_datadir:?} can be migrated to {network_datadir:?}. \
-             Skipping because --no-migrate is set."
-        );
-        return;
-    }
-
-    // All checks passed — migrate automatically.
+    // Durably publish `.ethrex_migration_in_progress` BEFORE creating `network_datadir` so even a
+    // crash or failure immediately after `create_dir` can NEVER leave an unjournaled empty
+    // network directory that silently suppresses migration retry on next startup!
     info!("Migrating existing database from {base_datadir:?} to {network_datadir:?}.");
     {
-        if let Err(e) = std::fs::create_dir_all(network_datadir) {
-            warn!("Failed to create {network_datadir:?}: {e}");
-            return;
-        }
-        // Collect entries to move.
-        let entries: Vec<_> = match std::fs::read_dir(base_datadir) {
-            Ok(entries) => entries.filter_map(|e| e.ok()).collect(),
-            Err(e) => {
-                warn!("Failed to read {base_datadir:?}: {e}");
-                return;
-            }
-        };
-        let network_dir_name = network_datadir
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_default();
-
-        // Build the list of (src, dest) pairs, skipping the network subdir itself and any active
-        // base datadir lock file.
-        let moves: Vec<_> = entries
-            .iter()
-            .filter(|entry| {
-                let name = entry.file_name();
-                let name_str = name.to_string_lossy();
-                name_str != network_dir_name
-                    && name_str != crate::labs_self_heal::DATADIR_LOCK_FILENAME
-            })
-            .map(|entry| (entry.path(), network_datadir.join(entry.file_name())))
-            .collect();
-
-        // Dry-run: verify no destination already exists.
-        for (src, dest) in &moves {
-            if dest.exists() {
-                warn!(
-                    "Destination {dest:?} already exists, aborting migration. \
-                     Source {src:?} is untouched."
-                );
-                return;
-            }
-        }
-
-        // Perform the actual moves.
-        for (src, dest) in &moves {
-            if let Err(e) = std::fs::rename(src, dest) {
-                // Attempt to rollback already-moved files.
-                warn!("Failed to move {src:?} to {dest:?}: {e}. Rolling back.");
-                for (orig_src, orig_dest) in &moves {
-                    if orig_dest.exists()
-                        && !orig_src.exists()
-                        && let Err(re) = std::fs::rename(orig_dest, orig_src)
-                    {
-                        warn!("Rollback failed for {orig_dest:?} -> {orig_src:?}: {re}");
-                    }
-                }
-                warn!("Migration aborted. Database remains at {base_datadir:?}.");
-                return;
-            }
-        }
-        info!("Database migrated to {network_datadir:?}.");
+        use std::io::Write as _;
+        let mut marker_file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&migration_marker)
+            .map_err(|e| {
+                StoreError::Custom(format!(
+                    "failed to create migration marker {}: {e}",
+                    migration_marker.display()
+                ))
+            })?;
+        marker_file
+            .write_all(format!("target={network_dir_name}\n").as_bytes())
+            .and_then(|()| marker_file.sync_all())
+            .map_err(|e| {
+                StoreError::Custom(format!(
+                    "failed to sync migration marker {}: {e}",
+                    migration_marker.display()
+                ))
+            })?;
     }
+    native_lock.fsync_datadir()?;
+
+    let remove_migration_marker_durable = || -> Result<(), StoreError> {
+        std::fs::remove_file(&migration_marker).map_err(|e| {
+            StoreError::Custom(format!(
+                "failed removing migration marker {} (marker still present): {e}",
+                migration_marker.display()
+            ))
+        })?;
+        native_lock.fsync_datadir().map_err(|e| {
+            StoreError::Custom(format!(
+                "migration marker {} was unlinked but base datadir fsync failed: {e}",
+                migration_marker.display()
+            ))
+        })?;
+        Ok(())
+    };
+
+    // Create fresh destination exclusively and lock it; NEVER unlink any lock file we do not own,
+    // NEVER swallow cleanup/fsync errors, and ALWAYS report actual journal state honestly!
+    if let Err(e) = std::fs::create_dir(network_datadir) {
+        return match remove_migration_marker_durable() {
+            Ok(()) => Err(StoreError::Custom(format!(
+                "failed to create fresh migration destination {}: {e} (migration marker cleaned up)",
+                network_datadir.display()
+            ))),
+            Err(cleanup_err) => Err(StoreError::Custom(format!(
+                "failed to create fresh migration destination {}: {e}; additionally {cleanup_err}",
+                network_datadir.display()
+            ))),
+        };
+    }
+    let dest_datadir_lock = match crate::labs_self_heal::DatadirLock::try_acquire(network_datadir) {
+        Ok(l) => l,
+        Err(e) => {
+            // We own NO lock files inside `network_datadir` — NEVER unlink `LOCK` or
+            // `.ethrex_datadir.lock`! Attempt only empty-directory removal + journal cleanup.
+            let cleanup_res: Result<(), StoreError> = (|| {
+                std::fs::remove_dir(network_datadir).map_err(|re| {
+                    StoreError::Custom(format!(
+                        "failed removing empty migration destination {} (migration marker {} retained): {re}",
+                        network_datadir.display(),
+                        migration_marker.display()
+                    ))
+                })?;
+                native_lock.fsync_datadir().map_err(|fe| {
+                    StoreError::Custom(format!(
+                        "failed fsyncing base datadir after removing empty destination (migration marker {} retained): {fe}",
+                        migration_marker.display()
+                    ))
+                })?;
+                remove_migration_marker_durable()
+            })();
+            return match cleanup_res {
+                Ok(()) => Err(StoreError::Custom(format!(
+                    "failed locking fresh migration destination {}: {e} (empty destination and migration marker cleaned up)",
+                    network_datadir.display()
+                ))),
+                Err(cleanup_err) => Err(StoreError::Custom(format!(
+                    "failed locking fresh migration destination {}: {e}; rollback cleanup incomplete ({cleanup_err})",
+                    network_datadir.display()
+                ))),
+            };
+        }
+    };
+    let dest_native_lock = match ethrex_storage::acquire_rocksdb_native_lock_guard(network_datadir)
+    {
+        Ok(l) => l,
+        Err(e) => {
+            // We do NOT own `<network_datadir>/LOCK`, so refuse to unlink any lock files inside
+            // `network_datadir` and fail closed retaining the migration journal for operator
+            // inspection.
+            drop(dest_datadir_lock);
+            return Err(StoreError::Custom(format!(
+                "failed acquiring native LOCK in migration destination {}: {e}; refusing to unlink unowned locks; {} retained",
+                network_datadir.display(),
+                migration_marker.display()
+            )));
+        }
+    };
+
+    // Helper when we hold BOTH `dest_native_lock` AND `dest_datadir_lock`: unlink ONLY our owned
+    // lock files (verifying exact `(dev, ino)` of both `LOCK` and `.ethrex_datadir.lock` on Unix)
+    // via the pinned destination descriptor, remove the verified empty destination via
+    // `native_lock`'s pinned parent descriptor, fsync, and clear the migration marker.
+    let cleanup_owned_dest_and_clear_marker =
+        |dest_native: ethrex_storage::RocksDbNativeLockGuard,
+         dest_datadir: crate::labs_self_heal::DatadirLock|
+         -> Result<(), StoreError> {
+            #[cfg(unix)]
+            {
+                dest_native.unlink_owned_locks_and_rmdir_from_parent(
+                    &native_lock,
+                    &network_dir_name,
+                    Some((
+                        crate::labs_self_heal::DATADIR_LOCK_FILENAME,
+                        Some(dest_datadir.lock_file()),
+                    )),
+                )?;
+                drop(dest_datadir);
+            }
+            #[cfg(not(unix))]
+            {
+                drop(dest_datadir);
+                dest_native.unlink_owned_locks_and_rmdir_from_parent(
+                    &native_lock,
+                    &network_dir_name,
+                    Some((crate::labs_self_heal::DATADIR_LOCK_FILENAME, None)),
+                )?;
+            }
+            remove_migration_marker_durable()
+        };
+
+    // Collect entries to move, propagating ALL enumeration and destination stat errors.
+    let mut moves: Vec<(std::ffi::OsString, PathBuf, PathBuf)> = Vec::new();
+    let collect_res: Result<(), StoreError> = (|| {
+        for entry in std::fs::read_dir(base_datadir).map_err(|e| {
+            StoreError::Custom(format!(
+                "failed to read {} during migration: {e}",
+                base_datadir.display()
+            ))
+        })? {
+            let entry = entry.map_err(|e| {
+                StoreError::Custom(format!(
+                    "failed to enumerate entry in {} during migration: {e}",
+                    base_datadir.display()
+                ))
+            })?;
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if name_str == network_dir_name
+                || name_str == crate::labs_self_heal::DATADIR_LOCK_FILENAME
+                || name_str == "LOCK"
+                || name_str == MIGRATION_MARKER_FILENAME
+            {
+                continue;
+            }
+            let dest = network_datadir.join(&name);
+            match std::fs::symlink_metadata(&dest) {
+                Ok(_) => {
+                    return Err(StoreError::Custom(format!(
+                        "migration destination {} already exists; aborting with source {} untouched",
+                        dest.display(),
+                        entry.path().display()
+                    )));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(StoreError::Custom(format!(
+                        "failed statting migration destination {}: {e}",
+                        dest.display()
+                    )));
+                }
+            }
+            moves.push((name, entry.path(), dest));
+        }
+        Ok(())
+    })();
+    if let Err(e) = collect_res {
+        return match cleanup_owned_dest_and_clear_marker(dest_native_lock, dest_datadir_lock) {
+            Ok(()) => Err(StoreError::Custom(format!(
+                "{e} (empty destination and migration marker cleaned up)"
+            ))),
+            Err(cleanup_err) => Err(StoreError::Custom(format!(
+                "{e}; additionally rollback cleanup failed ({cleanup_err})"
+            ))),
+        };
+    }
+
+    // Perform pinned-descriptor no-replace moves in BOTH forward AND rollback directions,
+    // propagating ALL fsync errors and retaining the journal whenever durability is uncertain!
+    let mut moved_indices: Vec<usize> = Vec::with_capacity(moves.len());
+    for (idx, (name, src, dest)) in moves.iter().enumerate() {
+        if let Err(e) = native_lock.rename_entry_to_locked_dest(&dest_native_lock, name.as_os_str())
+        {
+            warn!("Failed to move {src:?} to {dest:?}: {e}. Rolling back.");
+            let mut rollback_errors = Vec::new();
+            for &moved_idx in moved_indices.iter().rev() {
+                let (orig_name, orig_src, orig_dest) = &moves[moved_idx];
+                if let Err(re) = dest_native_lock
+                    .rename_entry_to_locked_dest(&native_lock, orig_name.as_os_str())
+                {
+                    rollback_errors.push(format!(
+                        "{} -> {}: {re}",
+                        orig_dest.display(),
+                        orig_src.display()
+                    ));
+                }
+            }
+            let rollback_sync_err = native_lock.fsync_datadir().err();
+            let dest_sync_err = dest_native_lock.fsync_datadir().err();
+            if rollback_errors.is_empty() && rollback_sync_err.is_none() && dest_sync_err.is_none()
+            {
+                return match cleanup_owned_dest_and_clear_marker(
+                    dest_native_lock,
+                    dest_datadir_lock,
+                ) {
+                    Ok(()) => Err(StoreError::Custom(format!(
+                        "datadir migration from {} to {} failed moving {}: {e} (rolled back cleanly and migration marker removed)",
+                        base_datadir.display(),
+                        network_datadir.display(),
+                        src.display()
+                    ))),
+                    Err(cleanup_err) => Err(StoreError::Custom(format!(
+                        "datadir migration from {} to {} failed moving {}: {e}; files rolled back but cleanup failed ({cleanup_err})",
+                        base_datadir.display(),
+                        network_datadir.display(),
+                        src.display()
+                    ))),
+                };
+            } else {
+                drop(dest_native_lock);
+                drop(dest_datadir_lock);
+                return Err(StoreError::Custom(format!(
+                    "datadir migration from {} to {} failed ({e}) AND rollback/sync durability was incomplete (rollback_errors={rollback_errors:?}, base_sync={rollback_sync_err:?}, dest_sync={dest_sync_err:?}); {} retained",
+                    base_datadir.display(),
+                    network_datadir.display(),
+                    migration_marker.display()
+                )));
+            }
+        }
+        moved_indices.push(idx);
+    }
+
+    // All moves succeeded — durably fsync destination and base directories BEFORE removing the
+    // migration marker, propagating every fsync error so the journal is retained on uncertainty.
+    dest_native_lock.fsync_datadir()?;
+    native_lock.fsync_datadir()?;
+    drop(dest_native_lock);
+    drop(dest_datadir_lock);
+    remove_migration_marker_durable()?;
+    info!("Database migrated to {network_datadir:?}.");
+    Ok(())
 }
 
 /// Re-apply blocks from the last on-disk state root up to the head block,

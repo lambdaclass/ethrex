@@ -1,5 +1,8 @@
 #[cfg(feature = "ethrexdb")]
-use crate::backend::ethrexdb_hybrid::EthrexDbHybridBackend;
+use crate::backend::ethrexdb_hybrid::{EthrexDbHybridBackend, EthrexDbPureRustBackend};
+use crate::backend::pure_rust_history::{
+    CHAIN_HISTORY_SUBDIR, open_pure_rust_history_read_only_view,
+};
 #[cfg(feature = "rocksdb")]
 use crate::backend::rocksdb::RocksDBBackend;
 use crate::{
@@ -5077,6 +5080,7 @@ pub struct DatadirLock {
 
 impl DatadirLock {
     pub fn try_acquire(datadir: &Path) -> Result<Self, StoreError> {
+        verify_dir_path_no_symlink(datadir)?;
         std::fs::create_dir_all(datadir).map_err(|e| {
             StoreError::Custom(format!(
                 "failed to create datadir {} before acquiring lock: {e}",
@@ -5127,6 +5131,14 @@ impl DatadirLock {
 
     pub fn datadir(&self) -> &Path {
         &self.datadir
+    }
+
+    pub fn lock_file(&self) -> &std::fs::File {
+        &self
+            .inner
+            .as_ref()
+            .expect("DatadirLock inner held until Drop")
+            ._file
     }
 }
 
@@ -5446,13 +5458,18 @@ pub enum EngineType {
     /// inline-Merkle or v1) for live Ethereum state.
     #[cfg(feature = "ethrexdb")]
     EthrexDbHybrid,
+    /// Opt-in zero-RocksDB pure-Rust storage: `ethrexdb` Format v6 for live Ethereum state +
+    /// `CodeSlab` + pure-Rust `EthrexDbChainHistory` (`chain_history/`) for cold chain history and
+    /// metadata.
+    #[cfg(feature = "ethrexdb")]
+    EthrexDbPureRust,
 }
 
 impl EngineType {
     const fn is_ethrexdb(self) -> bool {
         match self {
             #[cfg(feature = "ethrexdb")]
-            Self::EthrexDbHybrid => true,
+            Self::EthrexDbHybrid | Self::EthrexDbPureRust => true,
             #[cfg(feature = "rocksdb")]
             Self::RocksDB => false,
             Self::InMemory => false,
@@ -11444,7 +11461,10 @@ impl Store {
         let is_ethrexdb = {
             #[cfg(feature = "ethrexdb")]
             {
-                engine_type == EngineType::EthrexDbHybrid
+                matches!(
+                    engine_type,
+                    EngineType::EthrexDbHybrid | EngineType::EthrexDbPureRust
+                )
             }
             #[cfg(not(feature = "ethrexdb"))]
             {
@@ -11510,65 +11530,75 @@ impl Store {
         let db_path = path.as_ref().to_path_buf();
         let engine_schema_version = engine_type.schema_version();
 
-        // Pre-check before acquiring the exclusive lock so incompatible/legacy/mismatched
-        // datadirs fail fast without creating `.ethrex_datadir.lock` in untouched directories.
-        #[cfg(feature = "rocksdb")]
-        let reject_ethrexdb_on_rocksdb = |dir: &Path, strict_io: bool| -> Result<(), StoreError> {
-            if engine_type != EngineType::RocksDB {
-                return Ok(());
-            }
-            let entries = match std::fs::read_dir(dir) {
-                Ok(entries) => entries,
-                Err(_err) if !strict_io => return Ok(()),
-                Err(err) => {
-                    return Err(StoreError::Custom(format!(
-                        "failed to inspect datadir {} for EthrexDB artifacts: {err}",
-                        dir.display()
-                    )));
-                }
-            };
-            for entry in entries {
-                let entry = match entry {
-                    Ok(entry) => entry,
-                    Err(_err) if !strict_io => continue,
-                    Err(err) => {
-                        return Err(StoreError::Custom(format!(
-                            "failed to read entry in datadir {}: {err}",
-                            dir.display()
-                        )));
-                    }
+        // Centralized, fallible, no-follow datadir layout checks executed BOTH pre-lock (so
+        // incompatible/mismatched datadirs fail fast without creating `.ethrex_datadir.lock` in
+        // untouched directories) AND authoritatively post-lock before creating `metadata.json` or
+        // opening any backend.
+        let validate_backend_layout = |dir: &Path| -> Result<DatadirLayout, StoreError> {
+            let layout = inspect_datadir_layout(dir)?;
+            #[cfg(feature = "rocksdb")]
+            if engine_type == EngineType::RocksDB
+                && (layout.has_any_pure_rust() || layout.has_ethrexdb_files)
+            {
+                let (artifact_hint, target_hint) = if layout.has_any_pure_rust() {
+                    ("chain_history/ / ethrexdb.dat", "ethrexdb-pure")
+                } else {
+                    ("ethrexdb.dat", "ethrexdb")
                 };
-                if entry
-                    .file_name()
-                    .to_str()
-                    .is_some_and(crate::is_ethrexdb_presence_filename)
+                if let Some(found) = read_store_schema_version(dir)?
+                    && found > STORE_SCHEMA_VERSION
                 {
-                    if let Some(found) = read_store_schema_version(dir)?
-                        && found > STORE_SCHEMA_VERSION
-                    {
-                        return Err(StoreError::IncompatibleDBVersion {
-                            found,
-                            expected: STORE_SCHEMA_VERSION,
-                        });
-                    }
+                    return Err(StoreError::IncompatibleDBVersion {
+                        found,
+                        expected: STORE_SCHEMA_VERSION,
+                    });
+                }
+                return Err(StoreError::Custom(format!(
+                    "datadir {} contains EthrexDB state ({artifact_hint}); refusing to open with legacy RocksDB backend (build with --features ethrexdb and select --storage-backend {target_hint})",
+                    dir.display()
+                )));
+            }
+            #[cfg(feature = "ethrexdb")]
+            if engine_type == EngineType::EthrexDbHybrid && layout.has_any_pure_rust() {
+                return Err(StoreError::Custom(format!(
+                    "datadir {} contains pure-Rust chain_history/ storage (including staging or transition trash); refusing to open with hybrid RocksDB backend (select --storage-backend ethrexdb-pure)",
+                    dir.display()
+                )));
+            }
+            #[cfg(feature = "ethrexdb")]
+            if engine_type == EngineType::EthrexDbPureRust {
+                if layout.has_rocksdb_files {
                     return Err(StoreError::Custom(format!(
-                        "datadir {} contains EthrexDB hybrid state (ethrexdb.dat); refusing to open with legacy RocksDB backend (build with --features ethrexdb and set ETHREX_STORAGE_BACKEND=ethrexdb)",
+                        "datadir {} contains RocksDB files; refusing to open with pure-Rust ethrexdb-pure backend (select --storage-backend ethrexdb or start with a fresh datadir)",
                         dir.display()
                     )));
                 }
+                if layout.has_pure_rust_transition_trash {
+                    return Err(StoreError::Custom(format!(
+                        "datadir {} contains detached pure-Rust transition trash ({}); refusing normal open outside authorized transition recovery",
+                        dir.display(),
+                        crate::backend::pure_rust_history::TRANSITION_TRASH_CHAIN_HISTORY_SUBDIR
+                    )));
+                }
             }
-            Ok(())
+            if layout.has_substantive_rocksdb_files && !layout.has_rocksdb_current {
+                return Err(StoreError::Custom(format!(
+                    "Failed to open RocksDB read-only: Corruption: substantive RocksDB remnants exist in {} without CURRENT; refusing destructive NewDB reinitialization",
+                    dir.display()
+                )));
+            }
+            Ok(layout)
         };
-        #[cfg(feature = "rocksdb")]
-        reject_ethrexdb_on_rocksdb(&db_path, false)?;
 
         #[cfg(feature = "rocksdb")]
         let mut exclusive_datadir_lock: Option<Arc<dyn std::any::Any + Send + Sync>> = None;
 
         if engine_type != EngineType::InMemory {
+            // Pre-lock fail-fast validation (never creates `.ethrex_datadir.lock` on rejected dirs).
+            let pre_layout = validate_backend_layout(&db_path)?;
             let pre_version = read_store_schema_version(&db_path)?;
             match pre_version {
-                None if db_path.exists() && dir_contains_legacy_db(&db_path)? => {
+                None if pre_layout.has_existing_db_artifacts() => {
                     return Err(StoreError::NotFoundDBVersion);
                 }
                 Some(v) => check_schema_version(engine_type.is_ethrexdb(), v)?,
@@ -11580,8 +11610,7 @@ impl Store {
             // backend opening so no two writers or a writer and a read-only mount can race.
             #[cfg(feature = "rocksdb")]
             let lock = acquire_or_share_exclusive_datadir_lock(&db_path)?;
-            #[cfg(feature = "rocksdb")]
-            reject_ethrexdb_on_rocksdb(&db_path, true)?;
+            let layout = validate_backend_layout(&db_path)?;
 
             // Authoritative re-check of schema version strictly under the exclusive lock.
             let version = read_store_schema_version(&db_path)?;
@@ -11589,8 +11618,8 @@ impl Store {
                 check_schema_version(engine_type.is_ethrexdb(), v)?;
             }
             match version {
-                None if db_path.exists() && dir_contains_legacy_db(&db_path)? => {
-                    // Pre-metadata DB — cannot migrate safely
+                None if layout.has_existing_db_artifacts() => {
+                    // Existing DB missing `metadata.json` — refuse to treat as fresh or migrate.
                     return Err(StoreError::NotFoundDBVersion);
                 }
                 None => {
@@ -11674,6 +11703,26 @@ impl Store {
                     );
                 }
                 let backend: Arc<dyn StorageBackend> = Arc::new(hybrid);
+                let mut store = Self::from_backend(
+                    backend,
+                    db_path,
+                    DB_COMMIT_THRESHOLD,
+                    config.persist_channel_capacity,
+                )?;
+                store.uses_cow_snapshots = false;
+                Ok(store)
+            }
+            #[cfg(feature = "ethrexdb")]
+            EngineType::EthrexDbPureRust => {
+                let mut pure_rust = EthrexDbPureRustBackend::open_with_history_and_config(
+                    &path,
+                    config.rocksdb_block_cache_size,
+                    &config.ethrexdb,
+                )?;
+                if let Some(lock) = exclusive_datadir_lock {
+                    pure_rust.set_exclusive_datadir_lock(lock);
+                }
+                let backend: Arc<dyn StorageBackend> = Arc::new(pure_rust);
                 let mut store = Self::from_backend(
                     backend,
                     db_path,
@@ -27543,6 +27592,7 @@ fn init_metadata_file(parent_path: &Path, schema_version: u64) -> Result<(), Sto
 /// — e.g. EthDocker writes the JWT secret into the datadir (issue #5680). We
 /// instead look for RocksDB's marker files, so a datadir that only contains such
 /// unrelated files is correctly treated as fresh.
+#[cfg(test)]
 fn dir_contains_legacy_db(path: &Path) -> Result<bool, StoreError> {
     // `CURRENT` has a fixed name and is written by every RocksDB instance, so
     // check for it directly instead of scanning a datadir that may hold many
@@ -27570,6 +27620,72 @@ fn dir_contains_legacy_db(path: &Path) -> Result<bool, StoreError> {
     Ok(false)
 }
 
+/// Classified state of a datadir inspected for unsuffixed-to-network migration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MigratingDbState {
+    /// Directory is absent or contains no schema metadata and no recognizable DB artifacts.
+    Empty,
+    /// Directory contains valid schema metadata (`1..=STORE_SCHEMA_VERSION`) AND actual DB files.
+    ValidDb,
+    /// Directory contains valid `metadata.json` alone with no initialized DB artifacts.
+    IncompleteDestination,
+    /// Directory contains an active `.ethrex_transition_in_progress` marker (interrupted wipe);
+    /// migration must let startup's authorized transition-marker recovery handle it.
+    InterruptedTransition,
+}
+
+/// Fallible schema + layout check for datadir migration:
+/// - Checks `.ethrex_transition_in_progress` FIRST so an interrupted transition (where
+///   `metadata.json` was already deleted before remaining DB files) never fails with
+///   `NotFoundDBVersion` before reaching recovery.
+/// - Distinguishes genuinely initialized DBs (`ValidDb` = valid schema AND actual DB artifacts)
+///   from metadata-only incomplete destinations (`IncompleteDestination`).
+/// - Propagates unreadable/malformed `metadata.json`, incompatible schema versions, mixed layouts,
+///   and existing DB artifacts missing `metadata.json` as `Err`.
+pub fn inspect_migrating_db_state(path: &Path) -> Result<MigratingDbState, StoreError> {
+    if path
+        .join(".ethrex_transition_in_progress")
+        .try_exists()
+        .map_err(|e| {
+            StoreError::Custom(format!(
+                "failed to stat {}/.ethrex_transition_in_progress during migration check: {e}",
+                path.display()
+            ))
+        })?
+    {
+        return Ok(MigratingDbState::InterruptedTransition);
+    }
+    let layout = inspect_datadir_layout(path)?;
+    if layout.has_substantive_rocksdb_files && !layout.has_rocksdb_current {
+        return Err(StoreError::Custom(format!(
+            "Failed to open RocksDB read-only: Corruption: substantive RocksDB remnants exist in {} without CURRENT",
+            path.display()
+        )));
+    }
+    let expected_max_version = if layout.has_ethrexdb_files || layout.has_any_pure_rust() {
+        ETHREXDB_STORE_SCHEMA_VERSION
+    } else {
+        STORE_SCHEMA_VERSION
+    };
+    match read_store_schema_version(path)? {
+        Some(v) if (1..=expected_max_version).contains(&v) => {
+            if layout.has_existing_db_artifacts() {
+                Ok(MigratingDbState::ValidDb)
+            } else {
+                Ok(MigratingDbState::IncompleteDestination)
+            }
+        }
+        Some(found) => Err(StoreError::IncompatibleDBVersion {
+            found,
+            expected: expected_max_version,
+        }),
+        None if layout.has_existing_db_artifacts() || layout.has_schema_metadata => {
+            Err(StoreError::NotFoundDBVersion)
+        }
+        None => Ok(MigratingDbState::Empty),
+    }
+}
+
 /// Checks whether a valid (or migratable) database exists at the given path
 /// by looking for a metadata.json file with a schema version between 1 and the
 /// newest one of its backend: `ETHREXDB_STORE_SCHEMA_VERSION` when the EthrexDB
@@ -27590,69 +27706,278 @@ pub fn has_valid_db(path: &Path) -> bool {
     (1..=newest).contains(&metadata.schema_version)
 }
 
-/// Reads the chain ID from an existing database without performing a full
-/// store initialization. Returns `None` if the database doesn't exist or
-/// the chain config can't be read. Always returns `None` when compiled
-/// without the `rocksdb` feature.
+/// Returns `true` if `name` is a RocksDB database artifact filename (`CURRENT`, `CURRENT.dbtmp`,
+/// `IDENTITY`, `LOG`, `LOG.old.<digits>`, `MANIFEST-<digits>`, `OPTIONS-<digits>`, or numeric
+/// `.sst`/`.ldb`/`.log`/`.blob`/`.dbtmp`). Matches the exact deletion grammar used by
+/// `labs_self_heal` so operator backups like `LOG.old.backup` are NEVER misclassified as RocksDB
+/// state, and does NOT match `metadata.json`, `store_metadata.json`, or `LOCK` (which are shared
+/// across backends).
+pub fn is_rocksdb_artifact_filename(name: &str) -> bool {
+    let is_numeric_stem = |suffix: &str| {
+        name.strip_suffix(suffix)
+            .is_some_and(|stem| !stem.is_empty() && stem.bytes().all(|b| b.is_ascii_digit()))
+    };
+    matches!(name, "CURRENT" | "CURRENT.dbtmp" | "IDENTITY" | "LOG")
+        || name
+            .strip_prefix("LOG.old.")
+            .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+        || name
+            .strip_prefix("MANIFEST-")
+            .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+        || name
+            .strip_prefix("OPTIONS-")
+            .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+        || is_numeric_stem(".sst")
+        || is_numeric_stem(".ldb")
+        || is_numeric_stem(".log")
+        || is_numeric_stem(".blob")
+        || is_numeric_stem(".dbtmp")
+}
+
+/// Fallible, no-follow summary of storage artifacts present in a datadir.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DatadirLayout {
+    /// Committed `chain_history/` directory exists.
+    pub has_pure_rust_history: bool,
+    /// Interrupted `.chain_history.init.<pid>.<seq>` staging directory exists.
+    pub has_pure_rust_init_staging: bool,
+    /// Interrupted `.ethrex_transition_trash_chain_history` detached directory exists.
+    pub has_pure_rust_transition_trash: bool,
+    /// EthrexDB state/manifest/staging files exist.
+    pub has_ethrexdb_files: bool,
+    /// Primary managed EthrexDB CodeSlab files (`ethrexdb.code` or `code.slab`) exist.
+    pub has_ethrexdb_code_slab: bool,
+    /// Any RocksDB artifact files (`CURRENT`, `CURRENT.dbtmp`, `IDENTITY`, `LOG`, `LOG.old.<n>`,
+    /// `MANIFEST-*`, `OPTIONS-*`, `*.sst`, etc.) exist. Used for conservative mixed-backend
+    /// detection against pure-Rust storage.
+    pub has_rocksdb_files: bool,
+    /// Substantive RocksDB database files (`CURRENT`, `CURRENT.dbtmp`, `MANIFEST-<digits>`,
+    /// `OPTIONS-<digits>`, or numeric `.sst`/`.ldb`/`.log`/`.blob`/`.dbtmp`) exist — everything
+    /// in [`is_rocksdb_artifact_filename`] EXCEPT diagnostic `LOG` / `LOG.old.<digits>` /
+    /// `IDENTITY`. Ensures partially restored RocksDB datadirs (e.g. SST files without `CURRENT`)
+    /// are NEVER misclassified as fresh while still keeping unrelated `LOG` or `jwt.hex` files
+    /// harmless for RocksDB/hybrid fresh-datadir initialization (`#5680`).
+    pub has_substantive_rocksdb_files: bool,
+    /// Canonical RocksDB database markers (`CURRENT` or `MANIFEST-<digits>`) exist.
+    pub has_legacy_rocksdb_markers: bool,
+    /// RocksDB `CURRENT` file specifically exists.
+    pub has_rocksdb_current: bool,
+    /// Schema metadata file (`metadata.json` or `store_metadata.json`) exists.
+    pub has_schema_metadata: bool,
+}
+
+impl DatadirLayout {
+    /// Returns `true` if any committed, staging, or transition-trash pure-Rust history directory
+    /// exists.
+    pub const fn has_any_pure_rust(&self) -> bool {
+        self.has_pure_rust_history
+            || self.has_pure_rust_init_staging
+            || self.has_pure_rust_transition_trash
+    }
+
+    /// Returns `true` if any committed database artifacts (or transition trash) exist that
+    /// prohibit treating a datadir lacking `metadata.json` as genuinely fresh. Uncommitted
+    /// `.chain_history.init.*` staging alone is excluded because fresh pure-Rust open cleans it
+    /// cleanly; callers needing to detect ANY pure-Rust artifact including staging use
+    /// [`Self::has_any_pure_rust`].
+    pub const fn has_existing_db_artifacts(&self) -> bool {
+        self.has_substantive_rocksdb_files
+            || self.has_pure_rust_history
+            || self.has_pure_rust_transition_trash
+            || self.has_ethrexdb_files
+    }
+}
+
+/// Inspects `path` strictly read-only with no-follow file-type checks, propagating all directory
+/// enumeration and stat errors and failing closed on:
+/// - a symlink or non-directory occupying `chain_history`, `.ethrex_transition_trash_chain_history`,
+///   or `.chain_history.init.*`,
+/// - a symlink, directory, or special file occupying any EthrexDB, RocksDB, or schema artifact
+///   filename, or
+/// - mixed pure-Rust (`chain_history/`, `.chain_history.init.*`, or transition trash) and RocksDB
+///   artifacts.
 ///
-/// Each failure mode logs a warning so callers (and operators) can diagnose
-/// why an existing database was not usable — previously every error was
-/// silently swallowed by `.ok()?`.
-pub fn read_chain_id_from_db(path: &Path) -> Option<u64> {
+/// Returns `Ok(DatadirLayout::default())` when `path` does not exist yet.
+pub fn inspect_datadir_layout(path: &Path) -> Result<DatadirLayout, StoreError> {
+    let entries = match std::fs::read_dir(path) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(DatadirLayout::default());
+        }
+        Err(e) => {
+            return Err(StoreError::Custom(format!(
+                "failed to read datadir {} during layout inspection: {e}",
+                path.display()
+            )));
+        }
+    };
+
+    let mut layout = DatadirLayout::default();
+    for entry in entries {
+        let entry = entry.map_err(|e| {
+            StoreError::Custom(format!(
+                "failed to enumerate entry in {} during layout inspection: {e}",
+                path.display()
+            ))
+        })?;
+        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        let is_pure_dir = name == CHAIN_HISTORY_SUBDIR;
+        let is_pure_trash =
+            name == crate::backend::pure_rust_history::TRANSITION_TRASH_CHAIN_HISTORY_SUBDIR;
+        let is_pure_init =
+            crate::backend::pure_rust_history::is_pure_rust_history_init_dirname(&name);
+        if is_pure_dir || is_pure_trash || is_pure_init {
+            let ft = entry.file_type().map_err(|e| {
+                StoreError::Custom(format!(
+                    "failed to stat {} during layout inspection: {e}",
+                    entry.path().display()
+                ))
+            })?;
+            if ft.is_symlink() || !ft.is_dir() {
+                return Err(StoreError::Custom(format!(
+                    "datadir {} contains unexpected symlink or non-directory '{}' conflicting with pure-Rust chain history directory",
+                    path.display(),
+                    name
+                )));
+            }
+            if is_pure_dir {
+                layout.has_pure_rust_history = true;
+            } else if is_pure_trash {
+                layout.has_pure_rust_transition_trash = true;
+            } else {
+                layout.has_pure_rust_init_staging = true;
+            }
+        } else if crate::is_ethrexdb_presence_filename(&name) {
+            let ft = entry.file_type().map_err(|e| {
+                StoreError::Custom(format!(
+                    "failed to stat {} during layout inspection: {e}",
+                    entry.path().display()
+                ))
+            })?;
+            if ft.is_symlink() || !ft.is_file() {
+                return Err(StoreError::Custom(format!(
+                    "datadir {} contains unexpected non-regular/symlink entry '{}' conflicting with an EthrexDB state filename",
+                    path.display(),
+                    name
+                )));
+            }
+            layout.has_ethrexdb_files = true;
+        } else if matches!(name.as_str(), crate::ETHREXDB_CODE_FILENAME | "code.slab") {
+            let ft = entry.file_type().map_err(|e| {
+                StoreError::Custom(format!(
+                    "failed to stat {} during layout inspection: {e}",
+                    entry.path().display()
+                ))
+            })?;
+            if ft.is_symlink() || !ft.is_file() {
+                return Err(StoreError::Custom(format!(
+                    "datadir {} contains unexpected non-regular/symlink entry '{}' conflicting with an EthrexDB CodeSlab filename",
+                    path.display(),
+                    name
+                )));
+            }
+            layout.has_ethrexdb_code_slab = true;
+        } else if is_rocksdb_artifact_filename(&name) {
+            let ft = entry.file_type().map_err(|e| {
+                StoreError::Custom(format!(
+                    "failed to stat {} during layout inspection: {e}",
+                    entry.path().display()
+                ))
+            })?;
+            if ft.is_symlink() || !ft.is_file() {
+                return Err(StoreError::Custom(format!(
+                    "datadir {} contains unexpected non-regular/symlink entry '{}' conflicting with a RocksDB artifact filename",
+                    path.display(),
+                    name
+                )));
+            }
+            layout.has_rocksdb_files = true;
+            let is_diagnostic_only_rocksdb_file = matches!(name.as_str(), "LOG" | "IDENTITY")
+                || name
+                    .strip_prefix("LOG.old.")
+                    .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()));
+            if !is_diagnostic_only_rocksdb_file {
+                layout.has_substantive_rocksdb_files = true;
+            }
+            if name == "CURRENT" {
+                layout.has_rocksdb_current = true;
+                layout.has_legacy_rocksdb_markers = true;
+            } else if name
+                .strip_prefix("MANIFEST-")
+                .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+            {
+                layout.has_legacy_rocksdb_markers = true;
+            }
+        } else if matches!(name.as_str(), "metadata.json" | "store_metadata.json") {
+            let ft = entry.file_type().map_err(|e| {
+                StoreError::Custom(format!(
+                    "failed to stat {} during layout inspection: {e}",
+                    entry.path().display()
+                ))
+            })?;
+            if ft.is_symlink() || !ft.is_file() {
+                return Err(StoreError::Custom(format!(
+                    "datadir {} contains unexpected non-regular/symlink entry '{}' conflicting with schema metadata filename",
+                    path.display(),
+                    name
+                )));
+            }
+            layout.has_schema_metadata = true;
+        }
+    }
+
+    if layout.has_any_pure_rust() && layout.has_rocksdb_files {
+        return Err(StoreError::Custom(format!(
+            "datadir {} contains both pure-Rust {CHAIN_HISTORY_SUBDIR}/ and RocksDB artifacts",
+            path.display()
+        )));
+    }
+    Ok(layout)
+}
+
+/// Fallible, strictly read-only chain ID reader that propagates layout conflicts, I/O errors,
+/// and corrupted history reads instead of collapsing them into `None`.
+pub fn try_read_chain_id_from_db(path: &Path) -> Result<Option<u64>, StoreError> {
+    let layout = inspect_datadir_layout(path)?;
+    if !layout.has_schema_metadata && !layout.has_existing_db_artifacts() {
+        return Ok(None);
+    }
     if !has_valid_db(path) {
-        return None;
+        return Ok(None);
     }
-    #[cfg(feature = "rocksdb")]
-    {
-        // The cache size is irrelevant for this one-shot chain-id read (the LRU
-        // is sized as a ceiling, not pre-allocated), so we use the ceiling.
-        let backend = match RocksDBBackend::open(path, MAX_ROCKSDB_BLOCK_CACHE_SIZE_BYTES) {
-            Ok(backend) => backend,
-            Err(e) => {
-                warn!("Failed to open RocksDB at {path:?} to read chain ID: {e}");
-                return None;
-            }
-        };
-        let read = match backend.begin_read() {
-            Ok(read) => read,
-            Err(e) => {
-                warn!("Failed to begin read transaction at {path:?}: {e}");
-                return None;
-            }
-        };
-        let key = chain_data_key(ChainDataIndex::ChainConfig);
-        let bytes = match read.get(CHAIN_DATA, &key) {
-            Ok(Some(bytes)) => bytes,
-            Ok(None) => {
-                warn!("Chain config entry not found in database at {path:?}");
-                return None;
-            }
-            Err(e) => {
-                warn!("Failed to read chain config from database at {path:?}: {e}");
-                return None;
-            }
-        };
-        // Only extract chain_id here: the stored `ChainConfig` JSON may include
-        // fields whose serialization changed across releases (e.g. pre-v10 wrote
-        // `terminal_total_difficulty` as a plain number, v10 expects hex string).
-        // Deserializing the full struct would reject otherwise-migratable v9 data.
-        #[derive(serde::Deserialize)]
-        #[serde(rename_all = "camelCase")]
-        struct ChainIdOnly {
-            chain_id: u64,
-        }
-        match serde_json::from_slice::<ChainIdOnly>(&bytes) {
-            Ok(partial) => Some(partial.chain_id),
-            Err(e) => {
-                warn!("Failed to deserialize chain ID from database at {path:?}: {e}");
-                None
-            }
-        }
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct ChainIdOnly {
+        chain_id: u64,
     }
-    #[cfg(not(feature = "rocksdb"))]
-    {
-        let _ = path;
-        None
+    let Some(view) = open_history_read_only_view(path, "try_read_chain_id_from_db")? else {
+        return Ok(None);
+    };
+    let key = chain_data_key(ChainDataIndex::ChainConfig);
+    let Some(bytes) = view.get(CHAIN_DATA, &key)? else {
+        return Ok(None);
+    };
+    let partial = serde_json::from_slice::<ChainIdOnly>(&bytes).map_err(|e| {
+        StoreError::Custom(format!(
+            "failed to deserialize chain ID from database at {}: {e}",
+            path.display()
+        ))
+    })?;
+    Ok(Some(partial.chain_id))
+}
+
+/// Reads the chain ID from an existing database strictly read-only without creating files,
+/// acquiring locks, or running migrations. Returns `None` if the database doesn't exist, is
+/// incomplete/conflicting, or the chain config can't be read.
+pub fn read_chain_id_from_db(path: &Path) -> Option<u64> {
+    match try_read_chain_id_from_db(path) {
+        Ok(cid) => cid,
+        Err(e) => {
+            warn!("Failed to read chain ID from database at {path:?}: {e}");
+            None
+        }
     }
 }
 
@@ -27726,6 +28051,286 @@ pub(crate) fn park_fd_if_active_process_lock_inode(
         return Err(StoreError::LockError);
     }
     Ok(file)
+}
+
+/// Reads a single regular file `filename` inside `datadir` without following symlinks and without
+/// ever opening and closing an active same-process `LOCK` inode (which under POSIX `fcntl(F_SETLK)`
+/// would silently release the process's kernel lock!).
+///
+/// Returns `Ok(None)` when `datadir` or `filename` does not exist, and fails closed if `filename`
+/// is a symlink, non-regular file, or aliases an active lock inode.
+pub fn read_datadir_regular_file_safe(
+    datadir: &Path,
+    filename: &str,
+) -> Result<Option<Vec<u8>>, StoreError> {
+    #[cfg(unix)]
+    {
+        use rustix::fs::{AtFlags, FileType, Mode, OFlags, fstat, open, openat, statat};
+        use std::io::Read as _;
+
+        let dir_fd = match open(
+            datadir,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(fd) => fd,
+            Err(rustix::io::Errno::NOENT) => return Ok(None),
+            Err(e) => {
+                return Err(StoreError::Custom(format!(
+                    "failed to open datadir {} to read '{filename}': {e}",
+                    datadir.display()
+                )));
+            }
+        };
+
+        let st = match statat(&dir_fd, filename, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(st) => st,
+            Err(rustix::io::Errno::NOENT) => return Ok(None),
+            Err(e) => {
+                return Err(StoreError::Custom(format!(
+                    "failed to stat {}/{filename}: {e}",
+                    datadir.display()
+                )));
+            }
+        };
+        if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
+            return Err(StoreError::Custom(format!(
+                "refusing to read symlink or non-regular file {}/{filename}",
+                datadir.display()
+            )));
+        }
+        let st_id = unix_file_id_from_stat(&st);
+        if is_active_process_lock_inode(st_id) {
+            return Err(StoreError::Custom(format!(
+                "refusing to read {}/{filename}: aliases active process LOCK inode",
+                datadir.display()
+            )));
+        }
+        let fd = match openat(
+            &dir_fd,
+            filename,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(fd) => fd,
+            Err(rustix::io::Errno::NOENT) => return Ok(None),
+            Err(e) => {
+                return Err(StoreError::Custom(format!(
+                    "failed to open {}/{filename}: {e}",
+                    datadir.display()
+                )));
+            }
+        };
+        let fst = fstat(&fd).map_err(|e| {
+            StoreError::Custom(format!(
+                "failed to fstat {}/{filename}: {e}",
+                datadir.display()
+            ))
+        })?;
+        let file = park_fd_if_active_process_lock_inode(
+            unix_file_id_from_stat(&fst),
+            std::fs::File::from(fd),
+        )?;
+        if FileType::from_raw_mode(fst.st_mode) != FileType::RegularFile {
+            return Err(StoreError::Custom(format!(
+                "refusing to read non-regular file {}/{filename}",
+                datadir.display()
+            )));
+        }
+        let mut reader = file;
+        let mut buf = Vec::new();
+        reader.read_to_end(&mut buf).map_err(|e| {
+            StoreError::Custom(format!(
+                "failed reading {}/{filename}: {e}",
+                datadir.display()
+            ))
+        })?;
+        Ok(Some(buf))
+    }
+    #[cfg(not(unix))]
+    {
+        let path = datadir.join(filename);
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) if !meta.file_type().is_file() || meta.file_type().is_symlink() => {
+                return Err(StoreError::Custom(format!(
+                    "refusing to read symlink or non-regular file {}",
+                    path.display()
+                )));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => {
+                return Err(StoreError::Custom(format!(
+                    "failed to stat {}: {e}",
+                    path.display()
+                )));
+            }
+        }
+        match std::fs::read(&path) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(StoreError::Custom(format!(
+                "failed reading {}: {e}",
+                path.display()
+            ))),
+        }
+    }
+}
+
+/// Splits a raw directory path into `(parent, leaf)` while rejecting ambiguous trailing `.` / `..`
+/// components AND stripping redundant trailing `/` separators so Linux `openat(..., O_NOFOLLOW)`
+/// ALWAYS enforces `O_NOFOLLOW` on the actual directory leaf (never resolving `/symlink/` or
+/// `/symlink/.` before applying `O_NOFOLLOW`!).
+#[cfg(unix)]
+fn open_dir_strict_no_symlink(path: &Path) -> Result<Option<rustix::fd::OwnedFd>, StoreError> {
+    use rustix::fs::{Mode, OFlags, open, openat};
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let raw_bytes = path.as_os_str().as_bytes();
+    if raw_bytes.is_empty() {
+        return Err(StoreError::Custom("empty datadir path".to_string()));
+    }
+    // Trim redundant trailing `/` bytes (preserving root `/`).
+    let mut trimmed = raw_bytes;
+    while trimmed.len() > 1 && trimmed.ends_with(b"/") {
+        trimmed = &trimmed[..trimmed.len() - 1];
+    }
+    if trimmed == b"/" {
+        return match open(
+            "/",
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(fd) => Ok(Some(fd)),
+            Err(e) => Err(StoreError::Custom(format!(
+                "failed to open root datadir {}: {e}",
+                path.display()
+            ))),
+        };
+    }
+    // Reject ambiguous trailing `.` or `..` components (e.g. `/tmp/sym/.`, `/tmp/sym/..`, `.`, `..`)
+    // because Linux resolves intermediate symlinks before reaching the trailing `.` or `..`.
+    let leaf_bytes = match trimmed.iter().rposition(|&b| b == b'/') {
+        Some(slash_idx) => &trimmed[slash_idx + 1..],
+        None => trimmed,
+    };
+    if leaf_bytes == b"." || leaf_bytes == b".." {
+        return Err(StoreError::Custom(format!(
+            "refusing datadir path {} with ambiguous trailing '.' or '..' component",
+            path.display()
+        )));
+    }
+    let parent_bytes = match trimmed.iter().rposition(|&b| b == b'/') {
+        Some(0) => b"/" as &[u8],
+        Some(slash_idx) => &trimmed[..slash_idx],
+        None => b"." as &[u8],
+    };
+    let parent_path = Path::new(std::ffi::OsStr::from_bytes(parent_bytes));
+    let leaf_os = std::ffi::OsStr::from_bytes(leaf_bytes);
+    let parent_fd = match open(
+        parent_path,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(rustix::io::Errno::NOENT) => return Ok(None),
+        Err(e) => {
+            return Err(StoreError::Custom(format!(
+                "failed to open parent of datadir {}: {e}",
+                path.display()
+            )));
+        }
+    };
+    match openat(
+        &parent_fd,
+        leaf_os,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => Ok(Some(fd)),
+        Err(rustix::io::Errno::NOENT) => Ok(None),
+        Err(rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR) => {
+            Err(StoreError::Custom(format!(
+                "refusing to traverse symlink or non-directory datadir {}",
+                path.display()
+            )))
+        }
+        Err(e) => Err(StoreError::Custom(format!(
+            "failed to open datadir {}: {e}",
+            path.display()
+        ))),
+    }
+}
+
+/// Verifies that `path` is NOT a symlink (including trailing `/` or `/.` forms on Linux!) and, if
+/// it exists, is a real directory opened relative to its parent with `O_DIRECTORY | O_NOFOLLOW`.
+/// Returns `Ok(false)` if `path` does not exist, `Ok(true)` if it exists as a real non-symlink
+/// directory, and `Err` on symlink, ambiguous `.`/`..` leaf, or non-directory conflict.
+pub fn verify_dir_path_no_symlink(path: &Path) -> Result<bool, StoreError> {
+    #[cfg(unix)]
+    {
+        Ok(open_dir_strict_no_symlink(path)?.is_some())
+    }
+    #[cfg(not(unix))]
+    {
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_dir() => {
+                Err(StoreError::Custom(format!(
+                    "refusing to traverse symlink or non-directory datadir {}",
+                    path.display()
+                )))
+            }
+            Ok(_) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(StoreError::Custom(format!(
+                "failed to stat datadir {}: {e}",
+                path.display()
+            ))),
+        }
+    }
+}
+
+/// Verifies that BOTH `base_datadir` (rejecting trailing `/` or `/.` symlinks!) AND its
+/// network-suffixed child `base_datadir/<child_name>` are NOT symlinks (using `O_DIRECTORY |
+/// O_NOFOLLOW` on Unix). Returns `Ok(false)` when either does not exist, `Ok(true)` when both
+/// exist as real non-symlink directories, and `Err` on any symlink or non-directory conflict.
+pub fn verify_datadir_child_no_symlink(
+    base_datadir: &Path,
+    child_name: &str,
+) -> Result<bool, StoreError> {
+    #[cfg(unix)]
+    {
+        use rustix::fs::{Mode, OFlags, openat};
+        let Some(base_fd) = open_dir_strict_no_symlink(base_datadir)? else {
+            return Ok(false);
+        };
+        match openat(
+            &base_fd,
+            child_name,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(_child_fd) => Ok(true),
+            Err(rustix::io::Errno::NOENT) => Ok(false),
+            Err(rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR) => {
+                Err(StoreError::Custom(format!(
+                    "refusing to traverse symlink or non-directory network target {}/{child_name}",
+                    base_datadir.display()
+                )))
+            }
+            Err(e) => Err(StoreError::Custom(format!(
+                "failed to open network datadir {}/{child_name}: {e}",
+                base_datadir.display()
+            ))),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        if !verify_dir_path_no_symlink(base_datadir)? {
+            return Ok(false);
+        }
+        verify_dir_path_no_symlink(&base_datadir.join(child_name))
+    }
 }
 
 #[cfg(not(unix))]
@@ -30194,6 +30799,75 @@ pub struct RocksDbNativeLockGuard {
     process_guard: ProcessDatadirLockGuard,
 }
 
+/// Exclusive lock guard on a managed CodeSlab file (`ethrexdb.code` or `code.slab`) acquired
+/// BEFORE any destructive deletion begins and retained continuously through `unlinkat`.
+#[derive(Debug)]
+pub struct LockedManagedSlab {
+    filename: String,
+    #[cfg(unix)]
+    file_id: (u64, u64),
+    #[cfg(unix)]
+    _file: std::fs::File,
+}
+
+impl LockedManagedSlab {
+    /// Unlinks this verified, exclusively locked managed slab relative to `guard.datadir_fd()`,
+    /// re-verifying `(dev, ino)` and `nlink == 1` immediately before `unlinkat` while still
+    /// holding the exclusive `flock`.
+    pub fn unlink(self, guard: &RocksDbNativeLockGuard, datadir: &Path) -> Result<(), StoreError> {
+        #[cfg(unix)]
+        {
+            use rustix::fs::{AtFlags, FileType, statat, unlinkat};
+            let dir_fd = guard.datadir_fd();
+            let post_st =
+                statat(dir_fd, &self.filename, AtFlags::SYMLINK_NOFOLLOW).map_err(|e| {
+                    StoreError::Custom(format!(
+                        "failed re-statting CodeSlab {}/{} before unlink: {e}",
+                        datadir.display(),
+                        self.filename
+                    ))
+                })?;
+            #[allow(clippy::unnecessary_cast)]
+            let post_nlink = post_st.st_nlink as u64;
+            if FileType::from_raw_mode(post_st.st_mode) != FileType::RegularFile
+                || unix_file_id_from_stat(&post_st) != self.file_id
+                || post_nlink != 1
+            {
+                return Err(StoreError::Custom(format!(
+                    "refusing to unlink substituted or hard-linked CodeSlab {}/{}",
+                    datadir.display(),
+                    self.filename
+                )));
+            }
+            match unlinkat(dir_fd, &self.filename, AtFlags::empty()) {
+                Ok(()) | Err(rustix::io::Errno::NOENT) => {}
+                Err(e) => {
+                    return Err(StoreError::Custom(format!(
+                        "failed unlinking CodeSlab {}/{}: {e}",
+                        datadir.display(),
+                        self.filename
+                    )));
+                }
+            }
+            drop(self._file);
+            Ok(())
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = guard;
+            let p = datadir.join(&self.filename);
+            match std::fs::remove_file(&p) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(StoreError::Custom(format!(
+                    "failed unlinking CodeSlab {}: {e}",
+                    p.display()
+                ))),
+            }
+        }
+    }
+}
+
 impl RocksDbNativeLockGuard {
     /// Returns the kernel-pinned datadir descriptor captured when this lock was acquired.
     #[cfg(unix)]
@@ -30205,6 +30879,318 @@ impl RocksDbNativeLockGuard {
     /// inode identity locked by this guard and `nlink == 1`.
     pub(crate) fn verify_lock_attached(&self) -> Result<(), StoreError> {
         self.process_guard.verify_lock_attached()
+    }
+
+    /// Verifies that `datadir` is still a non-symlink directory (rejecting trailing `/` or `/.`
+    /// symlink traversal) with the EXACT `(dev, ino)` identity captured when this native lock was
+    /// acquired, and that `LOCK` is still attached.
+    pub fn verify_datadir_identity(&self, datadir: &Path) -> Result<(), StoreError> {
+        self.verify_lock_attached()?;
+        #[cfg(unix)]
+        {
+            use rustix::fs::fstat;
+            let Some(cur_fd) = open_dir_strict_no_symlink(datadir)? else {
+                return Err(StoreError::Custom(format!(
+                    "datadir {} disappeared under held lock",
+                    datadir.display()
+                )));
+            };
+            let st = fstat(&cur_fd).map_err(|e| {
+                StoreError::Custom(format!(
+                    "failed fstat on {} while verifying locked datadir identity: {e}",
+                    datadir.display()
+                ))
+            })?;
+            if unix_file_id_from_stat(&st) != self.process_guard.dir_key {
+                return Err(StoreError::Custom(format!(
+                    "datadir {} was swapped/replaced after lock acquisition; refusing mutation",
+                    datadir.display()
+                )));
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            verify_dir_path_no_symlink(datadir)?;
+        }
+        Ok(())
+    }
+
+    /// Validates AND removes a reserved pure-Rust history directory (`chain_history`,
+    /// `.ethrex_transition_trash_chain_history`, or `.chain_history.init.*`) strictly relative to
+    /// this guard's already-pinned `datadir_fd` (zero pathname re-resolution!).
+    pub fn remove_pure_rust_history_dir_safe(
+        &self,
+        datadir: &Path,
+        dirname: &str,
+    ) -> Result<(), StoreError> {
+        self.verify_datadir_identity(datadir)?;
+        #[cfg(unix)]
+        {
+            crate::backend::pure_rust_history::validate_or_remove_pure_rust_history_dir_at_fd(
+                self.datadir_fd(),
+                datadir,
+                dirname,
+                true,
+                true,
+            )
+        }
+        #[cfg(not(unix))]
+        {
+            crate::backend::pure_rust_history::remove_pure_rust_history_dir_safe(datadir, dirname)
+        }
+    }
+
+    /// Preflights and exclusively locks a managed CodeSlab file (`ethrexdb.code` or `code.slab`)
+    /// relative to this guard's pinned `datadir_fd` BEFORE any destructive deletion begins,
+    /// returning `Ok(None)` when absent or a [`LockedManagedSlab`] guard retained through unlink.
+    pub fn lock_managed_slab_for_unlink(
+        &self,
+        datadir: &Path,
+        filename: &str,
+    ) -> Result<Option<LockedManagedSlab>, StoreError> {
+        #[cfg(unix)]
+        {
+            use rustix::fs::{FileType, FlockOperation, Mode, OFlags, flock, fstat, openat};
+            let dir_fd = self.datadir_fd();
+            let ffd = match openat(
+                dir_fd,
+                filename,
+                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                Mode::empty(),
+            ) {
+                Ok(fd) => fd,
+                Err(rustix::io::Errno::NOENT) => return Ok(None),
+                Err(rustix::io::Errno::LOOP) => {
+                    return Err(StoreError::Custom(format!(
+                        "refusing to unlink symlink CodeSlab {}/{filename}",
+                        datadir.display()
+                    )));
+                }
+                Err(e) => {
+                    return Err(StoreError::Custom(format!(
+                        "failed opening CodeSlab {}/{filename} before wipe: {e}",
+                        datadir.display()
+                    )));
+                }
+            };
+            let fst = fstat(&ffd).map_err(|e| {
+                StoreError::Custom(format!(
+                    "failed fstat CodeSlab {}/{filename}: {e}",
+                    datadir.display()
+                ))
+            })?;
+            let fid = unix_file_id_from_stat(&fst);
+            let f = park_fd_if_active_process_lock_inode(fid, std::fs::File::from(ffd))?;
+            #[allow(clippy::unnecessary_cast)]
+            let nlink = fst.st_nlink as u64;
+            if FileType::from_raw_mode(fst.st_mode) != FileType::RegularFile || nlink != 1 {
+                return Err(StoreError::Custom(format!(
+                    "refusing to unlink non-regular or hard-linked CodeSlab {}/{filename} (nlink={nlink})",
+                    datadir.display()
+                )));
+            }
+            flock(&f, FlockOperation::NonBlockingLockExclusive).map_err(|e| {
+                StoreError::Custom(format!(
+                    "refusing to unlink actively locked CodeSlab {}/{filename}: {e}",
+                    datadir.display()
+                ))
+            })?;
+            Ok(Some(LockedManagedSlab {
+                filename: filename.to_string(),
+                file_id: fid,
+                _file: f,
+            }))
+        }
+        #[cfg(not(unix))]
+        {
+            let p = datadir.join(filename);
+            match std::fs::symlink_metadata(&p) {
+                Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_file() => {
+                    Err(StoreError::Custom(format!(
+                        "refusing to unlink symlink or non-regular CodeSlab {}",
+                        p.display()
+                    )))
+                }
+                Ok(_) => Ok(Some(LockedManagedSlab {
+                    filename: filename.to_string(),
+                })),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(e) => Err(StoreError::Custom(format!(
+                    "failed to stat CodeSlab {}: {e}",
+                    p.display()
+                ))),
+            }
+        }
+    }
+
+    /// Moves a single child entry `name` directly between two kernel-pinned locked datadirs using
+    /// atomic no-replace `renameat` (`RENAME_NOREPLACE` on Linux, `RENAME_EXCL` on macOS), failing
+    /// closed on unsupported Unix platforms rather than silently allowing replacement.
+    pub fn rename_entry_to_locked_dest(
+        &self,
+        dst: &RocksDbNativeLockGuard,
+        name: &std::ffi::OsStr,
+    ) -> Result<(), StoreError> {
+        #[cfg(unix)]
+        {
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            let res = rustix::fs::renameat_with(
+                self.datadir_fd(),
+                name,
+                dst.datadir_fd(),
+                name,
+                rustix::fs::RenameFlags::NOREPLACE,
+            );
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            let res: Result<(), rustix::io::Errno> = Err(rustix::io::Errno::NOSYS);
+            res.map_err(|e| {
+                StoreError::Custom(format!(
+                    "failed atomic no-replace move of {} between locked datadirs: {e}",
+                    Path::new(name).display()
+                ))
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::rename(
+                self.process_guard.dir_key.join(name),
+                dst.process_guard.dir_key.join(name),
+            )
+            .map_err(|e| {
+                StoreError::Custom(format!(
+                    "failed moving {} between locked datadirs: {e}",
+                    Path::new(name).display()
+                ))
+            })
+        }
+    }
+
+    /// Removes ONLY the migration-owned lock files (`LOCK` verified against this guard's locked
+    /// inode and optional `extra_owned_lock` `(filename, held_file)` verified against the held
+    /// file descriptor's `(st_dev, st_ino)` as a single-link regular file) inside `self`'s pinned
+    /// directory descriptor, then drops `self` and removes the now-empty child directory
+    /// `child_name` from `parent_guard`'s pinned descriptor (`unlinkat(REMOVEDIR)`).
+    pub fn unlink_owned_locks_and_rmdir_from_parent(
+        self,
+        parent_guard: &RocksDbNativeLockGuard,
+        child_name: &str,
+        extra_owned_lock: Option<(&str, Option<&std::fs::File>)>,
+    ) -> Result<(), StoreError> {
+        #[cfg(unix)]
+        {
+            use rustix::fs::{AtFlags, FileType, fstat, statat, unlinkat};
+            self.verify_lock_attached()?;
+            let child_fd = self.datadir_fd();
+            // Unlink our verified native `LOCK` while still holding it.
+            unlinkat(child_fd, "LOCK", AtFlags::empty()).map_err(|e| {
+                StoreError::Custom(format!(
+                    "failed unlinking owned LOCK in migration destination '{child_name}': {e}"
+                ))
+            })?;
+            if let Some((extra_name, extra_file_opt)) = extra_owned_lock {
+                let extra_file = extra_file_opt.ok_or_else(|| {
+                    StoreError::Custom(format!(
+                        "refusing to unlink '{extra_name}' in '{child_name}' without held lock file identity"
+                    ))
+                })?;
+                let held_st = fstat(extra_file).map_err(|e| {
+                    StoreError::Custom(format!(
+                        "failed fstatting held lock '{extra_name}' in migration destination '{child_name}': {e}"
+                    ))
+                })?;
+                let held_id = unix_file_id_from_stat(&held_st);
+                match statat(child_fd, extra_name, AtFlags::SYMLINK_NOFOLLOW) {
+                    Ok(st) => {
+                        #[allow(clippy::unnecessary_cast)]
+                        let nlink = st.st_nlink as u64;
+                        if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile
+                            || nlink != 1
+                            || unix_file_id_from_stat(&st) != held_id
+                        {
+                            return Err(StoreError::Custom(format!(
+                                "refusing to unlink unowned, non-regular, or hard-linked lock file '{extra_name}' in '{child_name}'"
+                            )));
+                        }
+                        unlinkat(child_fd, extra_name, AtFlags::empty()).map_err(|e| {
+                            StoreError::Custom(format!(
+                                "failed unlinking owned '{extra_name}' in migration destination '{child_name}': {e}"
+                            ))
+                        })?;
+                    }
+                    Err(rustix::io::Errno::NOENT) => {}
+                    Err(e) => {
+                        return Err(StoreError::Custom(format!(
+                            "failed statting '{extra_name}' in migration destination '{child_name}': {e}"
+                        )));
+                    }
+                }
+            }
+            let child_id = self.process_guard.dir_key;
+            drop(self);
+            let parent_fd = parent_guard.datadir_fd();
+            let recheck =
+                statat(parent_fd, child_name, AtFlags::SYMLINK_NOFOLLOW).map_err(|e| {
+                    StoreError::Custom(format!(
+                        "failed re-statting migration destination '{child_name}' before rmdir: {e}"
+                    ))
+                })?;
+            if unix_file_id_from_stat(&recheck) != child_id {
+                return Err(StoreError::Custom(format!(
+                    "refusing to remove substituted migration destination '{child_name}'"
+                )));
+            }
+            unlinkat(parent_fd, child_name, AtFlags::REMOVEDIR).map_err(|e| {
+                StoreError::Custom(format!(
+                    "failed removing empty migration destination '{child_name}': {e}"
+                ))
+            })?;
+            parent_guard.fsync_datadir()?;
+            Ok(())
+        }
+        #[cfg(not(unix))]
+        {
+            let dir = self.process_guard.dir_key.clone();
+            drop(self);
+            if let Err(e) = std::fs::remove_file(dir.join("LOCK"))
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                return Err(StoreError::Custom(format!(
+                    "failed unlinking owned LOCK in migration destination {}: {e}",
+                    dir.display()
+                )));
+            }
+            if let Some((extra_name, _)) = extra_owned_lock
+                && let Err(e) = std::fs::remove_file(dir.join(extra_name))
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                return Err(StoreError::Custom(format!(
+                    "failed unlinking owned '{extra_name}' in migration destination {}: {e}",
+                    dir.display()
+                )));
+            }
+            std::fs::remove_dir(&dir).map_err(|e| {
+                StoreError::Custom(format!(
+                    "failed removing empty migration destination {}: {e}",
+                    dir.display()
+                ))
+            })?;
+            parent_guard.fsync_datadir()?;
+            let _ = child_name;
+            Ok(())
+        }
+    }
+
+    /// Fsyncs this guard's pinned datadir descriptor, propagating all durability errors.
+    pub fn fsync_datadir(&self) -> Result<(), StoreError> {
+        #[cfg(unix)]
+        {
+            rustix::fs::fsync(self.datadir_fd())
+                .map_err(|e| StoreError::Custom(format!("failed fsyncing locked datadir: {e}")))
+        }
+        #[cfg(not(unix))]
+        {
+            Ok(())
+        }
     }
 }
 
@@ -30257,6 +31243,56 @@ pub struct DbIdentity {
 /// Returns each component as its own `Result` so a `Corruption:` error reading block 0 can NEVER
 /// discard an already-read contradictory `chain_id` (or vice versa) during interrupted-transition
 /// marker recovery.
+/// Opens a strictly read-only snapshot view (zero locks, zero writes) over whichever chain-history
+/// store (`RocksDB` via `CURRENT`, OR pure-Rust `EthrexDbChainHistory` via `chain_history/`) exists
+/// inside `path`. Fails closed if BOTH `CURRENT` and `chain_history/` coexist in the same datadir.
+fn open_history_read_only_view(
+    path: &Path,
+    context: &str,
+) -> Result<Option<Arc<dyn StorageReadView>>, StoreError> {
+    let layout = inspect_datadir_layout(path).map_err(|e| {
+        StoreError::Custom(format!("layout inspection failed during {context}: {e}"))
+    })?;
+    if layout.has_pure_rust_init_staging && !layout.has_pure_rust_history {
+        // Stale `.chain_history.init.*` staging without committed `chain_history/` and without
+        // RocksDB/EthrexDB data files (whether or not `metadata.json` was already written before
+        // init crashed) is safely cleaned up on writable pure-Rust startup, so read-only identity
+        // checks treat it as having no committed history yet. Only error if RocksDB or EthrexDB
+        // data files coexist without a committed `chain_history/`.
+        if !layout.has_rocksdb_current
+            && !layout.has_substantive_rocksdb_files
+            && !layout.has_ethrexdb_files
+        {
+            return Ok(None);
+        }
+        return Err(StoreError::Custom(format!(
+            "datadir {} contains incomplete pure-Rust initialization staging without committed {CHAIN_HISTORY_SUBDIR}/ during {context}",
+            path.display()
+        )));
+    }
+    if layout.has_pure_rust_history {
+        return open_pure_rust_history_read_only_view(path);
+    }
+    if layout.has_rocksdb_current {
+        #[cfg(feature = "rocksdb")]
+        {
+            let backend = RocksDBBackend::open_read_only(path)?;
+            return backend.begin_snapshot_read().map(Some);
+        }
+        #[cfg(not(feature = "rocksdb"))]
+        {
+            return Ok(None);
+        }
+    }
+    if layout.has_substantive_rocksdb_files {
+        return Err(StoreError::Custom(format!(
+            "Failed to open RocksDB read-only: Corruption: substantive RocksDB remnants exist in {} without CURRENT during {context}",
+            path.display()
+        )));
+    }
+    Ok(None)
+}
+
 #[allow(clippy::type_complexity)]
 pub fn inspect_rocksdb_identity_components_read_only(
     path: &Path,
@@ -30267,49 +31303,32 @@ pub fn inspect_rocksdb_identity_components_read_only(
     ),
     StoreError,
 > {
-    #[cfg(feature = "rocksdb")]
-    {
-        let has_current = path.join("CURRENT").try_exists().map_err(|e| {
-            StoreError::Custom(format!(
-                "failed to stat {}/CURRENT during read-only identity inspection: {e}",
-                path.display()
-            ))
-        })?;
-        if !has_current {
-            return Ok((Ok(None), Ok(None)));
-        }
-        let backend = RocksDBBackend::open_read_only(path)?;
-        let view = backend.begin_snapshot_read()?;
+    let Some(view) = open_history_read_only_view(path, "read-only identity inspection")? else {
+        return Ok((Ok(None), Ok(None)));
+    };
 
-        #[derive(serde::Deserialize)]
-        #[serde(rename_all = "camelCase")]
-        struct ChainIdOnly {
-            chain_id: u64,
-        }
-        let chain_id_res = match view.get(CHAIN_DATA, &chain_data_key(ChainDataIndex::ChainConfig))
-        {
-            Ok(Some(bytes)) => match serde_json::from_slice::<ChainIdOnly>(&bytes) {
-                Ok(parsed) => Ok(Some(parsed.chain_id)),
-                Err(e) => Err(StoreError::Custom(format!(
-                    "invalid ChainConfig JSON in {} during read-only identity inspection: {e}",
-                    path.display()
-                ))),
-            },
-            Ok(None) => Ok(None),
-            Err(e) => Err(e),
-        };
-        let genesis_hash_res = match view.get(CANONICAL_BLOCK_HASHES, &0u64.to_le_bytes()) {
-            Ok(Some(bytes)) => H256::decode(&bytes).map(Some).map_err(StoreError::from),
-            Ok(None) => Ok(None),
-            Err(e) => Err(e),
-        };
-        Ok((chain_id_res, genesis_hash_res))
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct ChainIdOnly {
+        chain_id: u64,
     }
-    #[cfg(not(feature = "rocksdb"))]
-    {
-        let _ = path;
-        Ok((Ok(None), Ok(None)))
-    }
+    let chain_id_res = match view.get(CHAIN_DATA, &chain_data_key(ChainDataIndex::ChainConfig)) {
+        Ok(Some(bytes)) => match serde_json::from_slice::<ChainIdOnly>(&bytes) {
+            Ok(parsed) => Ok(Some(parsed.chain_id)),
+            Err(e) => Err(StoreError::Custom(format!(
+                "invalid ChainConfig JSON in {} during read-only identity inspection: {e}",
+                path.display()
+            ))),
+        },
+        Ok(None) => Ok(None),
+        Err(e) => Err(e),
+    };
+    let genesis_hash_res = match view.get(CANONICAL_BLOCK_HASHES, &0u64.to_le_bytes()) {
+        Ok(Some(bytes)) => H256::decode(&bytes).map(Some).map_err(StoreError::from),
+        Ok(None) => Ok(None),
+        Err(e) => Err(e),
+    };
+    Ok((chain_id_res, genesis_hash_res))
 }
 
 /// Whether the RocksDB database at `path` stores the body of canonical block 1, read strictly
@@ -30346,327 +31365,290 @@ pub fn has_canonical_block_1_body_read_only(path: &Path) -> Result<bool, StoreEr
     }
 }
 
-/// Strictly read-only validation of RocksDB's stored genesis header, durable head recovery
+/// Strictly read-only validation of chain-history's stored genesis header, durable head recovery
 /// (`FLUSHED_UPTO_KEY` + canonical header/body walk), and forkchoice pointers (`SafeBlockNumber` /
 /// `FinalizedBlockNumber`) for `ethrex doctor` (mirrors `Store::add_initial_state_inner` +
 /// `Store::anchor_to_durable_head` without locks or writes, regardless of
-/// `--skip-genesis-validation`).
+/// `--skip-genesis-validation`). Works identically for both RocksDB and pure-Rust `chain_history/`.
 ///
 /// Returns `Ok(Some(recovered_durable_head))` when `LatestBlockNumber` is populated so callers can
 /// pass the recovered durable height directly into `validate_v2_reconcile_head_read_only`.
 pub fn validate_rocksdb_genesis_header_read_only(path: &Path) -> Result<Option<u64>, StoreError> {
-    #[cfg(feature = "rocksdb")]
-    {
-        let has_current = path.join("CURRENT").try_exists().map_err(|e| {
-            StoreError::Custom(format!(
-                "failed to stat {}/CURRENT during read-only genesis header check: {e}",
-                path.display()
-            ))
-        })?;
-        if !has_current {
-            return Ok(None);
-        }
-        let backend = RocksDBBackend::open_read_only(path)?;
-        let view = backend.begin_snapshot_read()?;
+    let Some(view) = open_history_read_only_view(path, "read-only genesis header check")? else {
+        return Ok(None);
+    };
 
-        let existing_latest = match view.get(
-            CHAIN_DATA,
-            &chain_data_key(ChainDataIndex::LatestBlockNumber),
-        )? {
-            Some(bytes) => Some(decode_block_number(bytes)?),
-            None => None,
-        };
-        let canonical_zero = match view.get(CANONICAL_BLOCK_HASHES, &0u64.to_le_bytes())? {
-            Some(bytes) => Some(H256::decode(&bytes)?),
-            None => None,
-        };
+    let existing_latest = match view.get(
+        CHAIN_DATA,
+        &chain_data_key(ChainDataIndex::LatestBlockNumber),
+    )? {
+        Some(bytes) => Some(decode_block_number(bytes)?),
+        None => None,
+    };
+    let canonical_zero = match view.get(CANONICAL_BLOCK_HASHES, &0u64.to_le_bytes())? {
+        Some(bytes) => Some(H256::decode(&bytes)?),
+        None => None,
+    };
 
-        let stored_genesis_header = match canonical_zero {
-            Some(hash) => match view.get(HEADERS, &encode_h256_rlp_stack(hash))? {
-                Some(bytes) => {
-                    let header = BlockHeader::decode(&bytes)?;
-                    if header.number != 0 || header.hash() != hash {
-                        return Err(StoreError::Custom(format!(
-                            "corrupt stored genesis header in {}: number={} hash={:#x} (expected number=0 hash={hash:#x})",
-                            path.display(),
-                            header.number,
-                            header.hash()
-                        )));
-                    }
-                    Some(header)
+    let stored_genesis_header = match canonical_zero {
+        Some(hash) => match view.get(HEADERS, &encode_h256_rlp_stack(hash))? {
+            Some(bytes) => {
+                let header = BlockHeader::decode(&bytes)?;
+                if header.number != 0 || header.hash() != hash {
+                    return Err(StoreError::Custom(format!(
+                        "corrupt stored genesis header in {}: number={} hash={:#x} (expected number=0 hash={hash:#x})",
+                        path.display(),
+                        header.number,
+                        header.hash()
+                    )));
                 }
-                None => None,
-            },
+                Some(header)
+            }
             None => None,
-        };
+        },
+        None => None,
+    };
 
-        if stored_genesis_header.is_none() && existing_latest.is_some() {
-            return Err(StoreError::Custom(
+    if stored_genesis_header.is_none() && existing_latest.is_some() {
+        return Err(StoreError::Custom(
                 "inconsistent existing database: LatestBlockNumber present without stored genesis header"
                     .to_string(),
             ));
-        }
-        if canonical_zero.is_some() && stored_genesis_header.is_none() {
-            return Err(StoreError::Custom(format!(
-                "inconsistent existing database {}: canonical block 0 hash exists without stored genesis header",
-                path.display()
-            )));
-        }
+    }
+    if canonical_zero.is_some() && stored_genesis_header.is_none() {
+        return Err(StoreError::Custom(format!(
+            "inconsistent existing database {}: canonical block 0 hash exists without stored genesis header",
+            path.display()
+        )));
+    }
 
-        // Mirror `Store::anchor_to_durable_head`: validate `FLUSHED_UPTO_KEY` decoding, confirm a
-        // resolvable durable head header (and body via canonical lookup hash when marker present),
-        // and decode persisted `SafeBlockNumber` / `FinalizedBlockNumber` pointers.
-        let marker = match view.get(MISC_VALUES, FLUSHED_UPTO_KEY)? {
-            Some(bytes) => Some(decode_block_number(bytes)?),
-            None => None,
+    // Mirror `Store::anchor_to_durable_head`: validate `FLUSHED_UPTO_KEY` decoding, confirm a
+    // resolvable durable head header (and body via canonical lookup hash when marker present),
+    // and decode persisted `SafeBlockNumber` / `FinalizedBlockNumber` pointers.
+    let marker = match view.get(MISC_VALUES, FLUSHED_UPTO_KEY)? {
+        Some(bytes) => Some(decode_block_number(bytes)?),
+        None => None,
+    };
+    let recovered_head = if let Some(latest) = existing_latest {
+        let mut head = match marker {
+            Some(flushed) => flushed.min(latest),
+            None => latest,
         };
-        let recovered_head = if let Some(latest) = existing_latest {
-            let mut head = match marker {
-                Some(flushed) => flushed.min(latest),
-                None => latest,
+        loop {
+            let canonical_hash = match view.get(CANONICAL_BLOCK_HASHES, &head.to_le_bytes())? {
+                Some(bytes) => Some(H256::decode(&bytes)?),
+                None => None,
             };
-            loop {
-                let canonical_hash = match view.get(CANONICAL_BLOCK_HASHES, &head.to_le_bytes())? {
-                    Some(bytes) => Some(H256::decode(&bytes)?),
+            let resolved = match canonical_hash {
+                Some(hash) => match view.get(HEADERS, &encode_h256_rlp_stack(hash))? {
+                    Some(bytes) => {
+                        let _hdr = BlockHeader::decode(&bytes)?;
+                        Some(hash)
+                    }
                     None => None,
-                };
-                let resolved = match canonical_hash {
-                    Some(hash) => match view.get(HEADERS, &encode_h256_rlp_stack(hash))? {
-                        Some(bytes) => {
-                            let _hdr = BlockHeader::decode(&bytes)?;
-                            Some(hash)
+                },
+                None => None,
+            };
+            match resolved {
+                Some(canon_hash) => {
+                    if marker.is_some() && head > 0 {
+                        let hash_key = canon_hash.encode_to_vec();
+                        let has_body = view.get(BODIES, &hash_key)?.is_some();
+                        if !has_body {
+                            head -= 1;
+                            continue;
                         }
-                        None => None,
-                    },
-                    None => None,
-                };
-                match resolved {
-                    Some(canon_hash) => {
-                        if marker.is_some() && head > 0 {
-                            let hash_key = canon_hash.encode_to_vec();
-                            let has_body = view.get(BODIES, &hash_key)?.is_some();
-                            if !has_body {
-                                head -= 1;
-                                continue;
-                            }
-                        }
-                        break;
                     }
-                    None if marker.is_none() || head == 0 => {
-                        return Err(StoreError::MissingLatestBlockNumber);
-                    }
-                    None => {
-                        head -= 1;
-                    }
+                    break;
+                }
+                None if marker.is_none() || head == 0 => {
+                    return Err(StoreError::MissingLatestBlockNumber);
+                }
+                None => {
+                    head -= 1;
                 }
             }
-            // Startup unconditionally decodes both forkchoice pointers at `store.rs:18579-18593`.
-            let _ = view
-                .get(CHAIN_DATA, &chain_data_key(ChainDataIndex::SafeBlockNumber))?
-                .map(decode_block_number)
-                .transpose()?;
-            let _ = view
-                .get(
-                    CHAIN_DATA,
-                    &chain_data_key(ChainDataIndex::FinalizedBlockNumber),
-                )?
-                .map(decode_block_number)
-                .transpose()?;
-            Some(head)
-        } else {
-            None
-        };
-        Ok(recovered_head)
-    }
-    #[cfg(not(feature = "rocksdb"))]
-    {
-        let _ = path;
-        Ok(None)
-    }
+        }
+        // Startup unconditionally decodes both forkchoice pointers at `store.rs:18579-18593`.
+        let _ = view
+            .get(CHAIN_DATA, &chain_data_key(ChainDataIndex::SafeBlockNumber))?
+            .map(decode_block_number)
+            .transpose()?;
+        let _ = view
+            .get(
+                CHAIN_DATA,
+                &chain_data_key(ChainDataIndex::FinalizedBlockNumber),
+            )?
+            .map(decode_block_number)
+            .transpose()?;
+        Some(head)
+    } else {
+        None
+    };
+    Ok(recovered_head)
 }
 
 /// Strictly read-only mirror of `Store::reconcile_v2_head_on_startup` header/root validation for
-/// `ethrex doctor` (catches missing `ethrexdb.dat` beside a populated RocksDB genesis as well as
-/// retained EthrexDB heads whose RocksDB header/state_root is missing or disagrees).
+/// `ethrex doctor` (catches missing `ethrexdb.dat` beside a populated chain-history genesis as well
+/// as retained EthrexDB heads whose chain-history header/state_root is missing or disagrees).
 pub fn validate_v2_reconcile_head_read_only(
     path: &Path,
     retained_head: Option<(u64, H256, H256)>,
     recovered_rocks_latest: Option<u64>,
 ) -> Result<(), StoreError> {
-    #[cfg(feature = "rocksdb")]
-    {
-        let has_current = path.join("CURRENT").try_exists().map_err(|e| {
-            StoreError::Custom(format!(
-                "failed to stat {}/CURRENT during read-only v2 head reconciliation check: {e}",
-                path.display()
-            ))
-        })?;
-        if !has_current {
-            return Ok(());
-        }
-        let backend = RocksDBBackend::open_read_only(path)?;
-        let view = backend.begin_snapshot_read()?;
-        let rocks_latest = match recovered_rocks_latest {
-            Some(h) => h,
-            None => {
-                let Some(latest_bytes) = view.get(
-                    CHAIN_DATA,
-                    &chain_data_key(ChainDataIndex::LatestBlockNumber),
-                )?
-                else {
-                    return Ok(());
-                };
-                decode_block_number(latest_bytes)?
-            }
-        };
-        if read_canonical_hash_bounded(view.as_ref(), rocks_latest, rocks_latest)?.is_none() {
-            return Ok(());
-        }
-        // When `ethrexdb.dat` is absent, startup creates an empty v6 state file anchored at
-        // `(0, H256::zero(), EMPTY_TRIE_HASH)`.
-        let (d_num, d_hash, d_root) =
-            retained_head.unwrap_or((0, H256::zero(), *ethrex_common::constants::EMPTY_TRIE_HASH));
-        let (target_num, target_hash, target_header) = if d_num == 0 && d_hash == H256::zero() {
-            let Some(gen_hash) = read_canonical_hash_bounded(view.as_ref(), rocks_latest, 0)?
+    let Some(view) = open_history_read_only_view(path, "read-only v2 head reconciliation check")?
+    else {
+        return Ok(());
+    };
+    let rocks_latest = match recovered_rocks_latest {
+        Some(h) => h,
+        None => {
+            let Some(latest_bytes) = view.get(
+                CHAIN_DATA,
+                &chain_data_key(ChainDataIndex::LatestBlockNumber),
+            )?
             else {
                 return Ok(());
             };
-            let Some(gen_hdr_bytes) = view.get(HEADERS, &encode_h256_rlp_stack(gen_hash))? else {
-                return Err(StoreError::Custom(
-                    "reconcile_v2_head_on_startup: genesis header missing in RocksDB".to_string(),
-                ));
-            };
-            let gen_hdr = BlockHeader::decode(&gen_hdr_bytes)?;
-            let gen_computed_hash = gen_hdr.compute_block_hash(&ethrex_crypto::NativeCrypto);
-            if gen_hdr.number != 0 || gen_computed_hash != gen_hash || gen_hdr.state_root != d_root
-            {
-                return Err(StoreError::Custom(format!(
-                    "reconcile_v2_head_on_startup: empty EthrexDB root {d_root:#x} disagrees with RocksDB genesis ({}, computed={gen_computed_hash:#x}, expected={gen_hash:#x}, root={:#x})",
-                    gen_hdr.number, gen_hdr.state_root
-                )));
-            }
-            (0u64, gen_hash, gen_hdr)
-        } else {
-            let Some(hdr_bytes) = view.get(HEADERS, &encode_h256_rlp_stack(d_hash))? else {
-                return Err(StoreError::Custom(format!(
-                    "reconcile_v2_head_on_startup: EthrexDB durable head block {d_num} ({d_hash:#x}) header missing in RocksDB"
-                )));
-            };
-            let hdr = BlockHeader::decode(&hdr_bytes)?;
-            let computed_hash = hdr.compute_block_hash(&ethrex_crypto::NativeCrypto);
-            if hdr.number != d_num || hdr.state_root != d_root || computed_hash != d_hash {
-                return Err(StoreError::Custom(format!(
-                    "reconcile_v2_head_on_startup: EthrexDB durable head ({d_num}, {d_hash:#x}, {d_root:#x}) disagrees with RocksDB header ({}, {computed_hash:#x}, {:#x})",
-                    hdr.number, hdr.state_root
-                )));
-            }
-            (d_num, d_hash, hdr)
-        };
-
-        // Mirror `reconcile_v2_head_on_startup:8782-8894` fallible read-only checks (intermediate
-        // replayable-lag canonical mapping reads when `!force_rewind` + bounded 4096-step fork
-        // ancestor walk).
-        let force_rewind = std::env::var("ETHREX_STARTUP_REWIND_TO_DURABLE")
-            .ok()
-            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "on" | "ON"));
-        let target_is_canonical =
-            read_canonical_hash_bounded(view.as_ref(), rocks_latest, target_num)?
-                == Some(target_hash);
-        if rocks_latest > target_num && target_is_canonical && !force_rewind {
-            let flushed_ok = match view.get(MISC_VALUES, FLUSHED_UPTO_KEY)? {
-                Some(bytes) => decode_block_number(bytes)? >= rocks_latest,
-                None => true,
-            };
-            if flushed_ok {
-                let mut prev_replay_hash = target_hash;
-                for n in (target_num + 1)..=rocks_latest {
-                    let Some(h) = read_canonical_hash_bounded(view.as_ref(), rocks_latest, n)?
-                    else {
-                        break;
-                    };
-                    let key = encode_h256_rlp_stack(h);
-                    let Some(hdr_bytes) = view.get(HEADERS, &key)? else {
-                        break;
-                    };
-                    if view.get(BODIES, &key)?.is_none() {
-                        break;
-                    }
-                    let Ok(hdr) = BlockHeader::decode(&hdr_bytes) else {
-                        break;
-                    };
-                    if hdr.number != n
-                        || hdr.parent_hash != prev_replay_hash
-                        || hdr.compute_block_hash(&ethrex_crypto::NativeCrypto) != h
-                    {
-                        break;
-                    }
-                    prev_replay_hash = h;
-                }
-            }
+            decode_block_number(latest_bytes)?
         }
-        if !target_is_canonical {
-            const MAX_FORK_RECONCILE_WALK: usize = 4096;
-            let mut walked = 0usize;
-            let mut cursor_num = target_header.number;
-            let mut cursor_parent = target_header.parent_hash;
-            let mut cursor_hash = target_hash;
-            loop {
-                if walked >= MAX_FORK_RECONCILE_WALK {
-                    return Err(StoreError::Custom(format!(
-                        "reconcile_v2_head_on_startup: EthrexDB durable head {target_num} ({target_hash:#x}) did not link to RocksDB canonical chain within {MAX_FORK_RECONCILE_WALK} blocks"
-                    )));
-                }
-                walked += 1;
-                if cursor_num == 0 {
-                    if let Some(existing_genesis) =
-                        read_canonical_hash_bounded(view.as_ref(), rocks_latest, 0)?
-                        && existing_genesis != cursor_hash
-                    {
-                        return Err(StoreError::IncompatibleChainConfig);
-                    }
+    };
+    if read_canonical_hash_bounded(view.as_ref(), rocks_latest, rocks_latest)?.is_none() {
+        return Ok(());
+    }
+    // When `ethrexdb.dat` is absent, startup creates an empty v6 state file anchored at
+    // `(0, H256::zero(), EMPTY_TRIE_HASH)`.
+    let (d_num, d_hash, d_root) =
+        retained_head.unwrap_or((0, H256::zero(), *ethrex_common::constants::EMPTY_TRIE_HASH));
+    let (target_num, target_hash, target_header) = if d_num == 0 && d_hash == H256::zero() {
+        let Some(gen_hash) = read_canonical_hash_bounded(view.as_ref(), rocks_latest, 0)? else {
+            return Ok(());
+        };
+        let Some(gen_hdr_bytes) = view.get(HEADERS, &encode_h256_rlp_stack(gen_hash))? else {
+            return Err(StoreError::Custom(
+                "reconcile_v2_head_on_startup: genesis header missing in RocksDB".to_string(),
+            ));
+        };
+        let gen_hdr = BlockHeader::decode(&gen_hdr_bytes)?;
+        let gen_computed_hash = gen_hdr.compute_block_hash(&ethrex_crypto::NativeCrypto);
+        if gen_hdr.number != 0 || gen_computed_hash != gen_hash || gen_hdr.state_root != d_root {
+            return Err(StoreError::Custom(format!(
+                "reconcile_v2_head_on_startup: empty EthrexDB root {d_root:#x} disagrees with RocksDB genesis ({}, computed={gen_computed_hash:#x}, expected={gen_hash:#x}, root={:#x})",
+                gen_hdr.number, gen_hdr.state_root
+            )));
+        }
+        (0u64, gen_hash, gen_hdr)
+    } else {
+        let Some(hdr_bytes) = view.get(HEADERS, &encode_h256_rlp_stack(d_hash))? else {
+            return Err(StoreError::Custom(format!(
+                "reconcile_v2_head_on_startup: EthrexDB durable head block {d_num} ({d_hash:#x}) header missing in RocksDB"
+            )));
+        };
+        let hdr = BlockHeader::decode(&hdr_bytes)?;
+        let computed_hash = hdr.compute_block_hash(&ethrex_crypto::NativeCrypto);
+        if hdr.number != d_num || hdr.state_root != d_root || computed_hash != d_hash {
+            return Err(StoreError::Custom(format!(
+                "reconcile_v2_head_on_startup: EthrexDB durable head ({d_num}, {d_hash:#x}, {d_root:#x}) disagrees with RocksDB header ({}, {computed_hash:#x}, {:#x})",
+                hdr.number, hdr.state_root
+            )));
+        }
+        (d_num, d_hash, hdr)
+    };
+
+    // Mirror `reconcile_v2_head_on_startup:8782-8894` fallible read-only checks (intermediate
+    // replayable-lag canonical mapping reads when `!force_rewind` + bounded 4096-step fork
+    // ancestor walk).
+    let force_rewind = std::env::var("ETHREX_STARTUP_REWIND_TO_DURABLE")
+        .ok()
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "on" | "ON"));
+    let target_is_canonical =
+        read_canonical_hash_bounded(view.as_ref(), rocks_latest, target_num)? == Some(target_hash);
+    if rocks_latest > target_num && target_is_canonical && !force_rewind {
+        let flushed_ok = match view.get(MISC_VALUES, FLUSHED_UPTO_KEY)? {
+            Some(bytes) => decode_block_number(bytes)? >= rocks_latest,
+            None => true,
+        };
+        if flushed_ok {
+            let mut prev_replay_hash = target_hash;
+            for n in (target_num + 1)..=rocks_latest {
+                let Some(h) = read_canonical_hash_bounded(view.as_ref(), rocks_latest, n)? else {
+                    break;
+                };
+                let key = encode_h256_rlp_stack(h);
+                let Some(hdr_bytes) = view.get(HEADERS, &key)? else {
+                    break;
+                };
+                if view.get(BODIES, &key)?.is_none() {
                     break;
                 }
-                let parent_hash = cursor_parent;
-                let parent_num = cursor_num - 1;
-                if read_canonical_hash_bounded(view.as_ref(), rocks_latest, parent_num)?
-                    == Some(parent_hash)
+                let Ok(hdr) = BlockHeader::decode(&hdr_bytes) else {
+                    break;
+                };
+                if hdr.number != n
+                    || hdr.parent_hash != prev_replay_hash
+                    || hdr.compute_block_hash(&ethrex_crypto::NativeCrypto) != h
                 {
                     break;
                 }
-                if parent_num == 0
-                    && let Some(existing_genesis) =
-                        read_canonical_hash_bounded(view.as_ref(), rocks_latest, 0)?
-                    && existing_genesis != parent_hash
+                prev_replay_hash = h;
+            }
+        }
+    }
+    if !target_is_canonical {
+        const MAX_FORK_RECONCILE_WALK: usize = 4096;
+        let mut walked = 0usize;
+        let mut cursor_num = target_header.number;
+        let mut cursor_parent = target_header.parent_hash;
+        let mut cursor_hash = target_hash;
+        loop {
+            if walked >= MAX_FORK_RECONCILE_WALK {
+                return Err(StoreError::Custom(format!(
+                    "reconcile_v2_head_on_startup: EthrexDB durable head {target_num} ({target_hash:#x}) did not link to RocksDB canonical chain within {MAX_FORK_RECONCILE_WALK} blocks"
+                )));
+            }
+            walked += 1;
+            if cursor_num == 0 {
+                if let Some(existing_genesis) =
+                    read_canonical_hash_bounded(view.as_ref(), rocks_latest, 0)?
+                    && existing_genesis != cursor_hash
                 {
                     return Err(StoreError::IncompatibleChainConfig);
                 }
-                let Some(parent_bytes) = view.get(HEADERS, &encode_h256_rlp_stack(parent_hash))?
-                else {
-                    return Err(StoreError::Custom(format!(
-                        "reconcile_v2_head_on_startup: missing ancestor header {parent_num} ({parent_hash:#x}) while reconciling EthrexDB durable head"
-                    )));
-                };
-                let parent_hdr = BlockHeader::decode(&parent_bytes)?;
-                let parent_computed_hash =
-                    parent_hdr.compute_block_hash(&ethrex_crypto::NativeCrypto);
-                if parent_hdr.number != parent_num || parent_computed_hash != parent_hash {
-                    return Err(StoreError::Custom(format!(
-                        "reconcile_v2_head_on_startup: ancestor header identity mismatch: expected ({parent_num}, {parent_hash:#x}), loaded ({}, {parent_computed_hash:#x})",
-                        parent_hdr.number
-                    )));
-                }
-                cursor_num = parent_num;
-                cursor_parent = parent_hdr.parent_hash;
-                cursor_hash = parent_hash;
+                break;
             }
+            let parent_hash = cursor_parent;
+            let parent_num = cursor_num - 1;
+            if read_canonical_hash_bounded(view.as_ref(), rocks_latest, parent_num)?
+                == Some(parent_hash)
+            {
+                break;
+            }
+            if parent_num == 0
+                && let Some(existing_genesis) =
+                    read_canonical_hash_bounded(view.as_ref(), rocks_latest, 0)?
+                && existing_genesis != parent_hash
+            {
+                return Err(StoreError::IncompatibleChainConfig);
+            }
+            let Some(parent_bytes) = view.get(HEADERS, &encode_h256_rlp_stack(parent_hash))? else {
+                return Err(StoreError::Custom(format!(
+                    "reconcile_v2_head_on_startup: missing ancestor header {parent_num} ({parent_hash:#x}) while reconciling EthrexDB durable head"
+                )));
+            };
+            let parent_hdr = BlockHeader::decode(&parent_bytes)?;
+            let parent_computed_hash = parent_hdr.compute_block_hash(&ethrex_crypto::NativeCrypto);
+            if parent_hdr.number != parent_num || parent_computed_hash != parent_hash {
+                return Err(StoreError::Custom(format!(
+                    "reconcile_v2_head_on_startup: ancestor header identity mismatch: expected ({parent_num}, {parent_hash:#x}), loaded ({}, {parent_computed_hash:#x})",
+                    parent_hdr.number
+                )));
+            }
+            cursor_num = parent_num;
+            cursor_parent = parent_hdr.parent_hash;
+            cursor_hash = parent_hash;
         }
-        Ok(())
     }
-    #[cfg(not(feature = "rocksdb"))]
-    {
-        let _ = (path, retained_head, recovered_rocks_latest);
-        Ok(())
-    }
+    Ok(())
 }
 
 /// Inspects readable RocksDB chain ID and canonical genesis hash strictly read-only without
@@ -30734,89 +31716,72 @@ pub fn verify_ethrexdb_head_ancestry_at_latest_read_only(
         }
         return Ok(());
     }
-    #[cfg(feature = "rocksdb")]
-    {
-        let has_current = path.join("CURRENT").try_exists().map_err(|e| {
-            StoreError::Custom(format!(
-                "failed to stat {}/CURRENT during read-only ancestry inspection: {e}",
-                path.display()
-            ))
-        })?;
-        if !has_current {
-            return Err(StoreError::Custom(format!(
-                "inconclusive ethrexdb ancestry: missing {}/CURRENT for nonzero head #{d_num} ({d_hash:#x})",
-                path.display()
-            )));
-        }
-        let backend = RocksDBBackend::open_read_only(path)?;
-        let view = backend.begin_snapshot_read()?;
-        let rocks_latest = match recovered_rocks_latest {
-            Some(h) => h,
-            None => {
-                let Some(latest_bytes) = view.get(
-                    CHAIN_DATA,
-                    &chain_data_key(ChainDataIndex::LatestBlockNumber),
-                )?
-                else {
-                    return Err(StoreError::Custom(format!(
-                        "inconclusive ethrexdb ancestry: missing LatestBlockNumber in {} for nonzero head #{d_num} ({d_hash:#x})",
-                        path.display()
-                    )));
-                };
-                decode_block_number(latest_bytes)?
-            }
-        };
-        if read_canonical_hash_bounded(view.as_ref(), rocks_latest, d_num)? == Some(d_hash) {
+    let Some(view) = open_history_read_only_view(path, "read-only ancestry inspection")? else {
+        #[cfg(not(feature = "rocksdb"))]
+        if path.join("CURRENT").try_exists().unwrap_or(false) {
             return Ok(());
         }
-        let mut cursor_hash = d_hash;
-        let mut cursor_num = d_num;
-        for _ in 0..=4096 {
-            let Some(bytes) = view.get(HEADERS, &encode_h256_rlp_stack(cursor_hash))? else {
-                break;
-            };
-            let hdr = BlockHeader::decode(&bytes)?;
-            if hdr.number != cursor_num
-                || hdr.compute_block_hash(&ethrex_crypto::NativeCrypto) != cursor_hash
-            {
-                break;
-            }
-            if cursor_num == 0 {
-                if cursor_hash != expected_genesis_hash {
-                    return Err(StoreError::IncompatibleChainConfig);
-                }
-                return Ok(());
-            }
-            if cursor_num == 1 {
-                if hdr.parent_hash != expected_genesis_hash {
-                    return Err(StoreError::IncompatibleChainConfig);
-                }
-                return Ok(());
-            }
-            if read_canonical_hash_bounded(view.as_ref(), rocks_latest, cursor_num - 1)?
-                == Some(hdr.parent_hash)
-            {
-                return Ok(());
-            }
-            cursor_hash = hdr.parent_hash;
-            cursor_num -= 1;
-        }
-        Err(StoreError::Custom(format!(
-            "inconclusive ethrexdb ancestry: could not trace head #{d_num} ({d_hash:#x}) in {} to canonical chain or expected genesis {expected_genesis_hash:#x}",
+        return Err(StoreError::Custom(format!(
+            "inconclusive ethrexdb ancestry: missing {}/CURRENT and {}/{CHAIN_HISTORY_SUBDIR} for nonzero head #{d_num} ({d_hash:#x})",
+            path.display(),
             path.display()
-        )))
+        )));
+    };
+    let rocks_latest = match recovered_rocks_latest {
+        Some(h) => h,
+        None => {
+            let Some(latest_bytes) = view.get(
+                CHAIN_DATA,
+                &chain_data_key(ChainDataIndex::LatestBlockNumber),
+            )?
+            else {
+                return Err(StoreError::Custom(format!(
+                    "inconclusive ethrexdb ancestry: missing LatestBlockNumber in {} for nonzero head #{d_num} ({d_hash:#x})",
+                    path.display()
+                )));
+            };
+            decode_block_number(latest_bytes)?
+        }
+    };
+    if read_canonical_hash_bounded(view.as_ref(), rocks_latest, d_num)? == Some(d_hash) {
+        return Ok(());
     }
-    #[cfg(not(feature = "rocksdb"))]
-    {
-        let _ = (
-            path,
-            d_num,
-            d_hash,
-            expected_genesis_hash,
-            recovered_rocks_latest,
-        );
-        Ok(())
+    let mut cursor_hash = d_hash;
+    let mut cursor_num = d_num;
+    for _ in 0..=4096 {
+        let Some(bytes) = view.get(HEADERS, &encode_h256_rlp_stack(cursor_hash))? else {
+            break;
+        };
+        let hdr = BlockHeader::decode(&bytes)?;
+        if hdr.number != cursor_num
+            || hdr.compute_block_hash(&ethrex_crypto::NativeCrypto) != cursor_hash
+        {
+            break;
+        }
+        if cursor_num == 0 {
+            if cursor_hash != expected_genesis_hash {
+                return Err(StoreError::IncompatibleChainConfig);
+            }
+            return Ok(());
+        }
+        if cursor_num == 1 {
+            if hdr.parent_hash != expected_genesis_hash {
+                return Err(StoreError::IncompatibleChainConfig);
+            }
+            return Ok(());
+        }
+        if read_canonical_hash_bounded(view.as_ref(), rocks_latest, cursor_num - 1)?
+            == Some(hdr.parent_hash)
+        {
+            return Ok(());
+        }
+        cursor_hash = hdr.parent_hash;
+        cursor_num -= 1;
     }
+    Err(StoreError::Custom(format!(
+        "inconclusive ethrexdb ancestry: could not trace head #{d_num} ({d_hash:#x}) in {} to canonical chain or expected genesis {expected_genesis_hash:#x}",
+        path.display()
+    )))
 }
 
 /// Strictly read-only schema-version check for an existing database directory.
@@ -30830,7 +31795,8 @@ pub fn verify_ethrexdb_head_ancestry_at_latest_read_only(
 ///   check does not depend on the backend: use [`check_schema_version`] once it is known.
 pub fn inspect_db_schema_version_read_only(path: &Path) -> Result<Option<u64>, StoreError> {
     let Some(schema_version) = read_store_schema_version(path)? else {
-        if path.exists() && dir_contains_legacy_db(path)? {
+        let layout = inspect_datadir_layout(path)?;
+        if layout.has_existing_db_artifacts() {
             return Err(StoreError::NotFoundDBVersion);
         }
         return Ok(None);
@@ -36049,12 +37015,29 @@ mod datadir_tests {
 
     #[test]
     fn dir_with_only_unrelated_files_has_no_existing_db() {
-        // Regression for #5680: a JWT secret (or any unrelated file) in the
-        // datadir must not be mistaken for an existing database.
+        // Regression for #5680: a JWT secret (or unrelated LOG file) in the
+        // datadir must not be mistaken for an existing database by either the
+        // legacy helper, production `inspect_datadir_layout`, or default `Store::new`.
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("jwt.hex"), "0xdeadbeef").unwrap();
         fs::write(dir.path().join("LOG"), "noise").unwrap();
         assert!(!dir_contains_legacy_db(dir.path()).unwrap());
+        let layout = inspect_datadir_layout(dir.path()).unwrap();
+        assert!(
+            !layout.has_existing_db_artifacts(),
+            "unrelated jwt.hex + LOG must not be treated as an existing DB: {layout:?}"
+        );
+        assert!(
+            layout.has_rocksdb_files,
+            "LOG is still tracked conservatively for mixed pure-Rust rejection"
+        );
+        #[cfg(feature = "rocksdb")]
+        {
+            let store = Store::new(dir.path(), EngineType::RocksDB).expect(
+                "fresh Store::new(RocksDB) must succeed with unrelated jwt.hex + LOG (#5680)",
+            );
+            drop(store);
+        }
     }
 
     #[test]
