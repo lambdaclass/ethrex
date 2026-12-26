@@ -1052,7 +1052,7 @@ pub async fn apply_fork_choice_with_deep_reorg_given_head(
 
     let store = blockchain.store();
     let max_reorg_depth = blockchain.options.max_reorg_depth;
-    match apply_fork_choice_with_hook(
+    let res = match apply_fork_choice_with_hook(
         store,
         head_hash,
         head.filter(|head| head.hash() == head_hash),
@@ -1102,7 +1102,11 @@ pub async fn apply_fork_choice_with_deep_reorg_given_head(
             other => other,
         },
         Err(e) => Err(e),
+    };
+    if res.is_ok() {
+        blockchain.retry_pending_witness_handoff_async(store).await;
     }
+    res
 }
 
 /// Cancellation-safe `Arc<Blockchain>` variant of [`apply_fork_choice_with_deep_reorg_given_head`]
@@ -1180,7 +1184,12 @@ pub async fn apply_fork_choice_with_deep_reorg_given_head_arc_with_deadline(
     )
     .await
     {
-        Ok(header) => Ok((Ok(header), rpc_fcu_guard)),
+        Ok(header) => {
+            // Non-blocking wakeup so deadline-sensitive RPC FCUs never wait on an extra
+            // `store.lock_fcu().await` while holding `rpc_fcu_guard` (P2-R3-01).
+            blockchain.notify_witness_handoff_if_pending();
+            Ok((Ok(header), rpc_fcu_guard))
+        }
         Err(err @ (InvalidForkChoice::StateNotReachable | InvalidForkChoice::UnexecutedHead)) => {
             let direct_only = matches!(err, InvalidForkChoice::UnexecutedHead);
             if !direct_only {
@@ -1231,6 +1240,9 @@ pub async fn apply_fork_choice_with_deep_reorg_given_head_arc_with_deadline(
                 } else {
                     res
                 };
+                if res.is_ok() {
+                    blockchain.notify_witness_handoff_if_pending();
+                }
                 (res, rpc_fcu_guard)
             })
             .await

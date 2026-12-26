@@ -1144,7 +1144,8 @@ pub fn resolve_l1_storage_policy_with_inputs(
 ) -> Result<L1StoragePolicy, StoreError> {
     let explicit_trimmed = explicit_backend.map(str::trim).filter(|s| !s.is_empty());
     let is_default_backend = explicit_trimmed.is_none();
-    let is_l1_snap_production = !is_memory && *syncmode == SyncMode::Snap && !dev;
+    let is_l1_snap_production =
+        !is_memory && matches!(syncmode, SyncMode::Snap | SyncMode::Witness) && !dev;
     let explicit_mismatch_opt_in = env_auto_reset_on_mismatch == Some(true);
 
     let mut auto_detected_existing_backend = false;
@@ -4064,6 +4065,7 @@ mod tests {
         let identity = mainnet_identity(match syncmode {
             SyncMode::Full => "full",
             SyncMode::Snap => "snap",
+            SyncMode::Witness => "witness",
         });
         let policy = linux_policy(dir, syncmode, recommended_backend(message), None, opt_in);
         assert_eq!(
@@ -4391,6 +4393,7 @@ mod tests {
             let identity = mainnet_identity(match syncmode {
                 SyncMode::Full => "full",
                 SyncMode::Snap => "snap",
+                SyncMode::Witness => "witness",
             });
             let policy = linux_policy(&dir, syncmode.clone(), backend, epoch, opt_in);
             let err = prepare(&lock, &policy, &identity).unwrap_err().to_string();

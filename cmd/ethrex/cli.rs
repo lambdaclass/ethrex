@@ -517,7 +517,7 @@ pub struct Options {
         env = "ETHREX_CODE_CACHE_SIZE"
     )]
     pub code_cache_size: Option<u64>,
-    #[arg(long = "syncmode", default_value = "snap", value_name = "SYNC_MODE", value_parser = utils::parse_sync_mode, help = "The way in which the node will sync its state.", long_help = "Can be either \"full\" or \"snap\" with \"snap\" as default value.", help_heading = "P2P options", env = "ETHREX_SYNCMODE")]
+    #[arg(long = "syncmode", default_value = "snap", value_name = "SYNC_MODE", value_parser = utils::parse_sync_mode, help = "The way in which the node will sync its state.", long_help = "Can be \"full\", \"snap\", or \"witness\" (Instant Sync: stateless witness validation + background snap sync) with \"snap\" as default value.", help_heading = "P2P options", env = "ETHREX_SYNCMODE")]
     pub syncmode: SyncMode,
     #[arg(
         long = "snap-version",
@@ -530,8 +530,8 @@ pub struct Options {
                      \"auto\" constrains to snap/1 and explicit \"2\" is rejected). \"1\" always \
                      uses snap/1 with trie healing, even after Amsterdam. \"2\" always uses snap/2 \
                      and fails the sync cycle, to be retried, instead of falling back to snap/1. \
-                     Only applies to sync negotiation with --syncmode snap (except explicit \"2\" \
-                     rejection on `ethrexdb-pure`).",
+                     Applies to sync negotiation with --syncmode snap and --syncmode witness \
+                     (except explicit \"2\" rejection on `ethrexdb-pure`).",
         help_heading = "P2P options",
         env = "ETHREX_SNAP_VERSION"
     )]

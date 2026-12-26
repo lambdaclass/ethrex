@@ -62,6 +62,7 @@ rayon = "1.10.0"
 crossbeam.workspace = true
 
 [dev-dependencies]
+ethrex-storage = { workspace = true, features = ["testing"] }
 hex-literal.workspace = true
 tempfile = "3"
 # Paused clock for the snap/2 download tests, which run its timeouts in simulated time.

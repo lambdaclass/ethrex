@@ -86,11 +86,29 @@ impl NodeHash {
         }
     }
 
-    /// Returns true if the hash is valid
-    /// The hash will only be considered invalid if it is empty
-    /// Aka if it has a default value instead of being a product of hash computation
+    /// Returns the inline RLP bytes iff `self` is a well-formed non-empty `NodeHash::Inline`
+    /// (`1..=31` bytes). Returns `None` for `Hashed`, empty inline (`len == 0`), or malformed
+    /// out-of-range inline lengths (`len > 31`) without panicking.
+    #[inline]
+    pub fn inline_bytes_checked(&self) -> Option<&[u8]> {
+        match self {
+            NodeHash::Inline((slice, len)) => {
+                let len = usize::from(*len);
+                if len == 0 || len > slice.len() {
+                    None
+                } else {
+                    slice.get(..len)
+                }
+            }
+            NodeHash::Hashed(_) => None,
+        }
+    }
+
+    /// Returns true if the hash is valid.
+    /// Empty inline hashes (`len == 0`) and malformed out-of-range inline lengths (`len > 31`)
+    /// are considered invalid.
     pub fn is_valid(&self) -> bool {
-        !matches!(self, NodeHash::Inline(v) if v.1 == 0)
+        !matches!(self, NodeHash::Inline((slice, len)) if *len == 0 || usize::from(*len) > slice.len())
     }
 
     /// Encodes this NodeHash with the given encoder.

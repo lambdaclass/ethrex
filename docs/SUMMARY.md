@@ -23,6 +23,7 @@
   - [Read-only RPC replicas (`ethrex-rpc-replica`)](./l1/running/rpc_replica.md)
   - [Verified RPC (`ethrex-verified-rpc`)](./l1/running/verified_rpc.md)
   - [Archive Lite (`ethrex-archive-lite`)](./l1/running/archive_lite.md)
+  - [Instant Sync (Witness Mode)](./l1/running/instant_sync.md)
   - [Monitoring and metrics](./l1/running/monitoring.md)
 - [Architecture](./l1/architecture/README.md)
   - [System Overview](./l1/architecture/overview.md)

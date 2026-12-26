@@ -549,6 +549,11 @@ impl TypedRpcHandler for BlockNumberRequest {
 
     async fn handle_typed(&self, context: &RpcApiContext) -> Result<HexQuantity, RpcErr> {
         debug!("Requested latest block number");
+        if let Some(ws) = context.blockchain.active_witness_sync()
+            && let Some(number) = ws.head_block_number()
+        {
+            return Ok(HexQuantity(number));
+        }
         Ok(HexQuantity(context.storage.get_latest_block_number()?))
     }
 }

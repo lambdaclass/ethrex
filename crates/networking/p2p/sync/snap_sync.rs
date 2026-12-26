@@ -1913,11 +1913,12 @@ pub(crate) async fn sync_cycle_snap_with_target(
                             "Post-snap clear_snap_state maintenance failed (pivot already published): {err}"
                         );
                     }
-                    snap_recovery_in_progress.store(false, Ordering::Release);
-                    snap_enabled.store(false, Ordering::Release);
-                    store.set_snap_sync_active(false);
-                    blockchain.set_state_sync_active(false);
-                    blockchain.set_state_sync_needs_trie_nodes(false);
+                    crate::sync::complete_snap_to_full_transition(
+                        &snap_enabled,
+                        Some(&snap_recovery_in_progress),
+                        &store,
+                        &blockchain,
+                    );
                 }
                 return Ok(());
             }
@@ -2213,15 +2214,18 @@ async fn sequential_snap(
                     return Ok(());
                 }
                 info!("Local sync head qualifies for FullSync; switching to FullSync");
-                snap_enabled.store(false, Ordering::Release);
-                store.set_snap_sync_active(false);
-                blockchain.set_state_sync_active(false);
-                blockchain.set_state_sync_needs_trie_nodes(false);
                 if let Err(e) = store.clear_snap_state_locked(_fcu_guard).await {
                     warn!(
-                        "Failed to clear stale snap state during local-head FullSync fallback: {e}"
+                        "Failed to clear stale snap state during local-head FullSync fallback; preserving Snap: {e}"
                     );
+                    return Err(e.into());
                 }
+                crate::sync::complete_snap_to_full_transition(
+                    &snap_enabled,
+                    None,
+                    &store,
+                    &blockchain,
+                );
             }
             return super::full::sync_cycle_full_with_target(
                 peers,
@@ -2620,15 +2624,18 @@ async fn sequential_snap(
                     target.rebind_target(active_rev, active_sync_head);
                     // Too few blocks for a snap sync, switching to full sync
                     info!("Sync head is found, switching to FullSync");
-                    snap_enabled.store(false, Ordering::Release);
-                    store.set_snap_sync_active(false);
-                    blockchain.set_state_sync_active(false);
-                    blockchain.set_state_sync_needs_trie_nodes(false);
                     if let Err(e) = store.clear_snap_state_locked(_fcu_guard).await {
                         warn!(
-                            "Failed to clear stale snap state during short-chain FullSync fallback: {e}"
+                            "Failed to clear stale snap state during short-chain FullSync fallback; preserving Snap: {e}"
                         );
+                        return Err(e.into());
                     }
+                    crate::sync::complete_snap_to_full_transition(
+                        &snap_enabled,
+                        None,
+                        &store,
+                        &blockchain,
+                    );
                     switch_to_full = true;
                 }
             }
@@ -3232,11 +3239,12 @@ async fn sequential_snap(
     if let Err(err) = store.clear_snap_state().await {
         warn!("Post-snap clear_snap_state maintenance failed (pivot already published): {err}");
     }
-    snap_recovery_in_progress.store(false, Ordering::Release);
-    snap_enabled.store(false, Ordering::Release);
-    store.set_snap_sync_active(false);
-    blockchain.set_state_sync_active(false);
-    blockchain.set_state_sync_needs_trie_nodes(false);
+    crate::sync::complete_snap_to_full_transition(
+        &snap_enabled,
+        Some(&snap_recovery_in_progress),
+        &store,
+        &blockchain,
+    );
 
     Ok(())
 }
@@ -7223,11 +7231,12 @@ async fn finish_snap_sync_inner(
             let store_for_cb = store.clone();
             let cb: Box<dyn FnOnce(bool) + Send + 'static> = Box::new(move |succeeded| {
                 if succeeded {
-                    snap_recovery.store(false, Ordering::Release);
-                    snap_enabled.store(false, Ordering::Release);
-                    store_for_cb.set_snap_sync_active(false);
-                    blockchain.set_state_sync_active(false);
-                    blockchain.set_state_sync_needs_trie_nodes(false);
+                    crate::sync::complete_snap_to_full_transition(
+                        &snap_enabled,
+                        Some(&snap_recovery),
+                        &store_for_cb,
+                        &blockchain,
+                    );
                 }
             });
             cb
@@ -8251,11 +8260,12 @@ pub(super) async fn publish_ethrexdb_snap_pivot_if_current(
                     );
                 }
                 if let Some((snap_enabled, snap_recovery, blockchain)) = cleanup_handles {
-                    snap_recovery.store(false, Ordering::Release);
-                    snap_enabled.store(false, Ordering::Release);
-                    store_for_cb.set_snap_sync_active(false);
-                    blockchain.set_state_sync_active(false);
-                    blockchain.set_state_sync_needs_trie_nodes(false);
+                    crate::sync::complete_snap_to_full_transition(
+                        &snap_enabled,
+                        Some(&snap_recovery),
+                        &store_for_cb,
+                        &blockchain,
+                    );
                 }
             }
         },
@@ -8277,24 +8287,28 @@ pub(super) async fn publish_ethrexdb_snap_pivot_if_current(
     if !canonical_wal_synced.load(Ordering::Acquire) {
         // Retry mandatory WAL sync + deferred manifest reconciliation + recovery flag teardown
         // inside ONE serialized, cancellation-safe blocking task (`finalize_pending_canonical_wal`)
-        // so concurrent retries never race and dropping this future mid-retry cannot clear the
-        // latch while leaving manifest/recovery state undone.
+        // and notify the witness watcher strictly AFTER `pending_canonical_wal_sync` clears.
         let store_for_wal = store.clone();
+        let store_for_cb = store.clone();
         let deferred_manifest =
             complete_v2_manifest.then_some((pivot_num, pivot_hash, pivot_state_root));
-        tokio::task::spawn_blocking(move || -> Result<(), SyncError> {
-            let _ = store_for_wal.finalize_pending_canonical_wal(deferred_manifest, || {
+        let bc_post_wal = cleanup_handles_retry.as_ref().map(|(_, _, bc)| bc.clone());
+        let _ = crate::sync::finalize_pending_canonical_wal_and_notify(
+            store_for_wal,
+            deferred_manifest,
+            bc_post_wal,
+            move || {
                 if let Some((snap_enabled, snap_recovery, blockchain)) = cleanup_handles_retry {
-                    snap_recovery.store(false, Ordering::Release);
-                    snap_enabled.store(false, Ordering::Release);
-                    store_for_wal.set_snap_sync_active(false);
-                    blockchain.set_state_sync_active(false);
-                    blockchain.set_state_sync_needs_trie_nodes(false);
+                    crate::sync::complete_snap_to_full_transition(
+                        &snap_enabled,
+                        Some(&snap_recovery),
+                        &store_for_cb,
+                        &blockchain,
+                    );
                 }
-            })?;
-            Ok(())
-        })
-        .await??;
+            },
+        )
+        .await?;
     }
     let fcu_ms = u64::try_from(fcu_t0.elapsed().as_millis()).unwrap_or(u64::MAX);
     info!(
