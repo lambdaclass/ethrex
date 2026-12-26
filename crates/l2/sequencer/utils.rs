@@ -304,8 +304,29 @@ pub fn get_git_commit_hash() -> String {
     env!("VERGEN_GIT_SHA").to_string()
 }
 
+const BATCH_CHECKPOINT_PREFIX: &str = "checkpoint_batch_";
+
 pub fn batch_checkpoint_name(batch_number: u64) -> String {
-    format!("checkpoint_batch_{batch_number}")
+    format!("{BATCH_CHECKPOINT_PREFIX}{batch_number}")
+}
+
+/// Returns the numbers of the batches that have a checkpoint directory, in no order.
+pub fn batches_with_checkpoint(checkpoints_dir: &std::path::Path) -> std::io::Result<Vec<u64>> {
+    let mut batches = Vec::new();
+    let entries = match std::fs::read_dir(checkpoints_dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(batches),
+        entries => entries?,
+    };
+    for entry in entries {
+        let name = entry?.file_name();
+        let number = name
+            .to_str()
+            .and_then(|name| name.strip_prefix(BATCH_CHECKPOINT_PREFIX))
+            .and_then(|number| number.parse().ok());
+        // Other names can be read as a number too, like the ones with zeros before it.
+        batches.extend(number.filter(|number| name == *batch_checkpoint_name(*number)));
+    }
+    Ok(batches)
 }
 
 /// Removes the checkpoint directory for the previous batch (`checkpoint_batch_{batch_number - 1}`).

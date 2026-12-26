@@ -86,6 +86,12 @@ pub mod utils;
 pub mod witness_cache;
 
 pub use api::{CfStats, RocksDbStats, SaveHotPagesOutcome, SpeculativeBatchResult, SstFilterProbe};
+pub use backend::pure_rust_history::{
+    CHAIN_HISTORY_SUBDIR, PureRustHistoryHealth, TRANSITION_TRASH_CHAIN_HISTORY_SUBDIR,
+    inspect_pure_rust_history_readonly, is_pure_rust_history_init_dirname,
+    validate_pure_rust_history_dir_for_wipe, validate_pure_rust_history_dir_readonly,
+    validate_pure_rust_init_staging_readonly,
+};
 pub use backend::read_only::ReadOnlyBackend;
 #[cfg(feature = "ethrexdb")]
 pub use backend::read_only::{ReadOnlyEthrexDb, ReadOnlyStateBranch};
@@ -96,25 +102,28 @@ pub use layering::apply_prefix;
 pub use store::{
     AccountUpdatesList, BATCH_COMMIT_THRESHOLD, BackfilledBlock, CONSTRAINED_CODE_CACHE_SIZE,
     CONSTRAINED_MEMORY_MAX_BYTES, CONSTRAINED_ROCKSDB_BLOCK_CACHE_MAX_BYTES, CapacityReliefOutcome,
-    DATADIR_LOCK_FILENAME, DB_COMMIT_THRESHOLD, DatadirLock, DbIdentity, EngineType,
+    DATADIR_LOCK_FILENAME, DB_COMMIT_THRESHOLD, DatadirLayout, DatadirLock, DbIdentity, EngineType,
     EthrexDbConfig, EthrexDbIoBackend, FLAT_STATE_CACHE_MID_MEMORY_MIN_BYTES,
     FLAT_STATE_CACHE_MIN_MEMORY_BYTES, FlatStateCacheBudget, HostMemoryInfo,
-    InlineMerkleV2CapacityRelief, MAX_ROCKSDB_BLOCK_CACHE_SIZE_BYTES, MAX_TRIE_NODE_RLP_BYTES,
-    MIN_ROCKSDB_BLOCK_CACHE_SIZE_BYTES, PersistStats, PersistStatsSnapshot, PersistTelemetryHooks,
-    ROCKSDB_BLOCK_CACHE_MEMORY_PERCENT, RocksDbNativeLockGuard, SpeculativeCodeWarm,
-    SpeculativeCodeWarmOutcome, StateView, Store, StoreConfig, TrieReadContext,
-    TryStateViewOutcome, UpdateBatch, V2StartupReconcileOutcome, VerifiedAccountBatchItem,
-    VerifiedAccountLookup, VerifiedBatchOutcome, VerifiedNodeCache, VerifiedSlotBatchItem,
-    VerifiedSlotLookup, VerifiedStorageOwner, acquire_rocksdb_native_lock_guard,
-    code_cache_size_for, default_rocksdb_block_cache_size, detected_memory_limit_bytes,
-    encode_code, ethrexdb_flat_state_cache_budget_for, flat_state_cache_budget_for, has_valid_db,
-    hash_address, hash_key, host_memory_info, inspect_db_identity_read_only,
-    inspect_db_schema_version_read_only, inspect_rocksdb_identity_components_read_only,
-    inspect_rocksdb_identity_ignoring_schema_file, is_rocksdb_structural_remnant_error,
-    mentions_exact_lock_path, mentions_lock_status_text, read_chain_id_from_db,
+    InlineMerkleV2CapacityRelief, LockedManagedSlab, MAX_ROCKSDB_BLOCK_CACHE_SIZE_BYTES,
+    MAX_TRIE_NODE_RLP_BYTES, MIN_ROCKSDB_BLOCK_CACHE_SIZE_BYTES, MigratingDbState, PersistStats,
+    PersistStatsSnapshot, PersistTelemetryHooks, ROCKSDB_BLOCK_CACHE_MEMORY_PERCENT,
+    RocksDbNativeLockGuard, SpeculativeCodeWarm, SpeculativeCodeWarmOutcome, StateView, Store,
+    StoreConfig, TrieReadContext, TryStateViewOutcome, UpdateBatch, V2StartupReconcileOutcome,
+    VerifiedAccountBatchItem, VerifiedAccountLookup, VerifiedBatchOutcome, VerifiedNodeCache,
+    VerifiedSlotBatchItem, VerifiedSlotLookup, VerifiedStorageOwner,
+    acquire_rocksdb_native_lock_guard, code_cache_size_for, default_rocksdb_block_cache_size,
+    detected_memory_limit_bytes, encode_code, ethrexdb_flat_state_cache_budget_for,
+    flat_state_cache_budget_for, has_canonical_block_1_body_read_only, has_valid_db, hash_address,
+    hash_key, host_memory_info, inspect_datadir_layout, inspect_db_identity_read_only,
+    inspect_db_schema_version_read_only, inspect_migrating_db_state,
+    inspect_rocksdb_identity_components_read_only, inspect_rocksdb_identity_ignoring_schema_file,
+    is_rocksdb_artifact_filename, is_rocksdb_structural_remnant_error, mentions_exact_lock_path,
+    mentions_lock_status_text, read_chain_id_from_db, read_datadir_regular_file_safe,
     rocksdb_block_cache_size_beside_flat_state_for, rocksdb_block_cache_size_for,
-    thread_trie_root_wait_us, validate_rocksdb_genesis_header_read_only,
-    validate_v2_reconcile_head_read_only, verify_ethrexdb_head_ancestry_at_latest_read_only,
+    thread_trie_root_wait_us, try_read_chain_id_from_db, validate_rocksdb_genesis_header_read_only,
+    validate_v2_reconcile_head_read_only, verify_datadir_child_no_symlink,
+    verify_dir_path_no_symlink, verify_ethrexdb_head_ancestry_at_latest_read_only,
     verify_ethrexdb_head_ancestry_read_only, verify_pgo_seed_db_read_only,
 };
 pub use trie_handoff::{HandoffInsertOutcome, PrewarmedTrieHandoff, TrieHandoffOutcome};
@@ -300,13 +309,29 @@ pub fn probe_ethrexdb_io_capabilities_with_config(
     datadir: &std::path::Path,
     cfg: &EthrexDbConfig,
 ) -> Result<(), error::StoreError> {
+    probe_ethrexdb_io_capabilities_with_config_opts(datadir, cfg, false)
+}
+
+/// Variant of [`probe_ethrexdb_io_capabilities_with_config`] that can skip superseded
+/// persisted-history metadata lookups when a pre-open transition wipe or `--removedb` is pending
+/// (while still validating all explicitly configured I/O modes, external CodeSlab headers/locks,
+/// `.cidx`/`.cidx.tmp` paths, and `datadir` I/O capabilities BEFORE any deletion occurs).
+pub fn probe_ethrexdb_io_capabilities_with_config_opts(
+    datadir: &std::path::Path,
+    cfg: &EthrexDbConfig,
+    skip_persisted: bool,
+) -> Result<(), error::StoreError> {
     #[cfg(feature = "ethrexdb")]
     {
-        backend::ethrexdb_hybrid::probe_ethrexdb_io_capabilities_with_config(datadir, cfg)
+        backend::ethrexdb_hybrid::probe_ethrexdb_io_capabilities_with_config_opts(
+            datadir,
+            cfg,
+            skip_persisted,
+        )
     }
     #[cfg(not(feature = "ethrexdb"))]
     {
-        let _ = (datadir, cfg);
+        let _ = (datadir, cfg, skip_persisted);
         Ok(())
     }
 }
@@ -390,15 +415,179 @@ pub fn configured_external_code_slab_paths_with_config(
     datadir: &std::path::Path,
     cfg: &EthrexDbConfig,
 ) -> Result<Vec<std::path::PathBuf>, error::StoreError> {
+    configured_external_code_slab_paths_with_config_opts(datadir, cfg, false)
+}
+
+/// Variant of [`configured_external_code_slab_paths_with_config`] that can skip superseded
+/// persisted-history metadata lookups when a pre-open transition wipe is pending (while still
+/// validating all explicitly configured `ETHREXDB_CODE_SLAB_PATH` / `[storage.ethrexdb]` paths).
+pub fn configured_external_code_slab_paths_with_config_opts(
+    datadir: &std::path::Path,
+    cfg: &EthrexDbConfig,
+    skip_persisted: bool,
+) -> Result<Vec<std::path::PathBuf>, error::StoreError> {
     #[cfg(feature = "ethrexdb")]
     {
-        backend::ethrexdb_hybrid::configured_external_code_slab_paths_with_config(datadir, cfg)
+        backend::ethrexdb_hybrid::configured_external_code_slab_paths_with_config_opts(
+            datadir,
+            cfg,
+            skip_persisted,
+        )
     }
     #[cfg(not(feature = "ethrexdb"))]
     {
-        let _ = (datadir, cfg);
+        let _ = (datadir, cfg, skip_persisted);
         Ok(Vec::new())
     }
+}
+
+/// Returns configured external CodeSlab paths (`ETHREXDB_CODE_SLAB_PATH` / `[storage.ethrexdb]`)
+/// plus `.cidx` / `.cidx.tmp` sibling index paths WITHOUT touching any datadir on disk (safe for
+/// `--datadir memory` exports). Preserves exact filename whitespace, using `.trim().is_empty()`
+/// solely for blank checks.
+pub fn configured_external_code_slab_paths_without_datadir(
+    cfg: &EthrexDbConfig,
+) -> Result<Vec<std::path::PathBuf>, error::StoreError> {
+    let raw_cfg = match std::env::var("ETHREXDB_CODE_SLAB_PATH") {
+        Ok(v) if !v.trim().is_empty() => Some(std::path::PathBuf::from(v)),
+        Ok(_) => cfg
+            .code_slab_path
+            .as_ref()
+            .filter(|p| !p.to_string_lossy().trim().is_empty())
+            .cloned(),
+        Err(std::env::VarError::NotPresent) => cfg
+            .code_slab_path
+            .as_ref()
+            .filter(|p| !p.to_string_lossy().trim().is_empty())
+            .cloned(),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            return Err(error::StoreError::Custom(
+                "ETHREXDB_CODE_SLAB_PATH contains non-UTF-8 bytes".to_string(),
+            ));
+        }
+    };
+    let mut out = Vec::new();
+    if let Some(p) = raw_cfg {
+        let abs = if p.is_absolute() {
+            p
+        } else {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(&p))
+                .map_err(|e| {
+                    error::StoreError::Custom(format!(
+                        "failed resolving relative CodeSlab path {}: {e}",
+                        p.display()
+                    ))
+                })?
+        };
+        let mut cidx = abs.as_os_str().to_os_string();
+        cidx.push(".cidx");
+        let mut cidx_tmp = cidx.clone();
+        cidx_tmp.push(".tmp");
+        out.push(abs);
+        out.push(std::path::PathBuf::from(cidx));
+        out.push(std::path::PathBuf::from(cidx_tmp));
+    }
+    Ok(out)
+}
+
+/// Strict, feature-independent external CodeSlab / index path discovery for export collision
+/// checks (`ethrex export`, `ethrex import-bench --export-bal`):
+/// - Directly inspects whichever chain-history store exists (`chain_history/` pure-Rust OR
+///   `RocksDB` via `CURRENT`) on BOTH `--features ethrexdb` AND default (non-`ethrexdb`) builds,
+///   propagating ALL corruption/read errors without swallowing structural failures,
+/// - Fails closed if EthrexDB state files exist without readable chain history, if substantive
+///   RocksDB remnants exist without `CURRENT`, or if detached pure-Rust transition trash exists,
+/// - Always returns the UNION of persisted external bindings AND configured
+///   `ETHREXDB_CODE_SLAB_PATH` / `[storage.ethrexdb].code_slab_path` (preserving exact filename
+///   whitespace and expanding `.cidx` / `.cidx.tmp`), even when a checkpoint sentinel is present.
+pub fn external_code_slab_paths_for_export_guard(
+    datadir: &std::path::Path,
+    cfg: &EthrexDbConfig,
+) -> Result<Vec<std::path::PathBuf>, error::StoreError> {
+    #[cfg(feature = "rocksdb")]
+    use crate::api::StorageBackend as _;
+    use crate::backend::chain_history::ChainHistoryStore as _;
+
+    const CODE_SLAB_PATH_META_KEY: &[u8] = b"ethrexdb_code_slab_path_v1";
+    const MANAGED_CODE_SLAB_SENTINEL: &str = "@datadir/code.slab";
+    const CHECKPOINT_MANAGED_CODE_SLAB_SENTINEL: &str = "@checkpoint/code.slab";
+
+    let layout = inspect_datadir_layout(datadir)?;
+    if layout.has_pure_rust_transition_trash {
+        return Err(error::StoreError::Custom(format!(
+            "cannot verify persisted external CodeSlab bindings in {} while detached pure-Rust transition trash exists",
+            datadir.display()
+        )));
+    }
+    let persisted_raw: Option<Vec<u8>> = if layout.has_pure_rust_history {
+        backend::pure_rust_history::EthrexDbChainHistory::read_metadata_value_readonly(
+            datadir,
+            api::tables::MISC_VALUES,
+            CODE_SLAB_PATH_META_KEY,
+        )?
+    } else if layout.has_rocksdb_current {
+        #[cfg(feature = "rocksdb")]
+        {
+            let rocks = backend::rocksdb::RocksDBBackend::open_read_only(datadir)?;
+            let view = rocks.begin_snapshot_read()?;
+            view.get(api::tables::MISC_VALUES, CODE_SLAB_PATH_META_KEY)?
+        }
+        #[cfg(not(feature = "rocksdb"))]
+        {
+            return Err(error::StoreError::Custom(format!(
+                "cannot verify persisted external CodeSlab bindings in RocksDB datadir {} without the `rocksdb` feature",
+                datadir.display()
+            )));
+        }
+    } else if layout.has_substantive_rocksdb_files {
+        return Err(error::StoreError::Custom(format!(
+            "cannot verify persisted external CodeSlab bindings in {}: substantive RocksDB remnants exist without CURRENT",
+            datadir.display()
+        )));
+    } else if layout.has_ethrexdb_files {
+        return Err(error::StoreError::Custom(format!(
+            "cannot verify persisted external CodeSlab bindings in {}: EthrexDB state files exist without readable chain history",
+            datadir.display()
+        )));
+    } else {
+        None
+    };
+
+    let mut out = configured_external_code_slab_paths_without_datadir(cfg)?;
+    if let Some(raw) = persisted_raw {
+        let s = String::from_utf8(raw).map_err(|err| {
+            error::StoreError::Custom(format!("invalid UTF-8 in persisted CodeSlab path: {err}"))
+        })?;
+        if s != MANAGED_CODE_SLAB_SENTINEL && s != CHECKPOINT_MANAGED_CODE_SLAB_SENTINEL {
+            if s.trim().is_empty() {
+                return Err(error::StoreError::Custom(
+                    "persisted CodeSlab path metadata is empty or whitespace-only".to_string(),
+                ));
+            }
+            let p = std::path::PathBuf::from(&s);
+            let abs = if p.is_absolute() {
+                p
+            } else {
+                std::env::current_dir()
+                    .map(|cwd| cwd.join(&p))
+                    .map_err(|e| {
+                        error::StoreError::Custom(format!(
+                            "failed resolving relative persisted CodeSlab path {}: {e}",
+                            p.display()
+                        ))
+                    })?
+            };
+            let mut cidx = abs.as_os_str().to_os_string();
+            cidx.push(".cidx");
+            let mut cidx_tmp = cidx.clone();
+            cidx_tmp.push(".tmp");
+            out.push(abs);
+            out.push(std::path::PathBuf::from(cidx));
+            out.push(std::path::PathBuf::from(cidx_tmp));
+        }
+    }
+    Ok(out)
 }
 
 /// Read-only filesystem metadata returned by [`probe_directory_readonly`].
@@ -654,7 +843,45 @@ pub fn read_batches_on_this_thread() -> bool {
 /// When bumping this version, add a corresponding migration function to
 /// `migrations::MIGRATIONS`. The migration framework will automatically
 /// upgrade existing databases instead of requiring a full resync.
+///
+/// This is the version of RocksDB datadirs. EthrexDB hybrid datadirs carry
+/// [`ETHREXDB_STORE_SCHEMA_VERSION`] instead.
 pub const STORE_SCHEMA_VERSION: u64 = 4;
+
+/// Schema version of EthrexDB hybrid datadirs, and the newest version this binary knows.
+///
+/// Their RocksDB companion holds no state trie, so a binary that only knows RocksDB must not
+/// open it. Releases before v35 compare `metadata.json` with their own [`STORE_SCHEMA_VERSION`]
+/// and refuse a newer one with `IncompatibleDBVersion`, so this version must stay above every
+/// RocksDB one.
+///
+/// # Raising it
+///
+/// The hybrid backend opens this version and [`ETHREXDB_RC_LEGACY_SCHEMA_VERSION`], nothing else.
+/// Raising this constant alone makes it refuse the datadirs of the previous version: nothing
+/// migrates them, and nothing stamps the new version on data in the old format. Raise it when:
+/// - the hybrid format changes. Migrate the previous version and the release-candidate one, which
+///   holds the same data, before the new version is stamped.
+/// - `STORE_SCHEMA_VERSION` reaches it. The two are separate sequences that share `metadata.json`,
+///   so a number means a different format in each. Code that accepts a version must know the
+///   backend first: a RocksDB datadir is only valid up to `STORE_SCHEMA_VERSION`.
+pub const ETHREXDB_STORE_SCHEMA_VERSION: u64 = 5;
+
+/// Version the v35.0.0 release candidates stamped on hybrid datadirs, which was the RocksDB one.
+///
+/// The data is the same as in version 5, so opening such a datadir only stamps version 5 on it.
+/// A literal, because it does not follow `STORE_SCHEMA_VERSION`.
+pub const ETHREXDB_RC_LEGACY_SCHEMA_VERSION: u64 = 4;
+
+const _: () = assert!(
+    ETHREXDB_STORE_SCHEMA_VERSION > STORE_SCHEMA_VERSION,
+    "a RocksDB-only binary must see an EthrexDB datadir as newer than itself"
+);
+
+const _: () = assert!(
+    ETHREXDB_STORE_SCHEMA_VERSION == 5,
+    "release-candidate datadirs hold version 5 data: migrate them and version 5 before stamping a newer version"
+);
 
 /// Name of the file storing the metadata about the database.
 ///

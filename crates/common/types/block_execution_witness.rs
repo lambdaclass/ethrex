@@ -879,8 +879,11 @@ impl GuestProgramState {
                 {
                     self.codes_hashed.insert(info.code_hash, code.clone());
                 }
-                if update.removed_storage && update.added_storage.is_empty() {
-                    self.storage_tries.remove(&hashed_address);
+                if update.removed_storage {
+                    self.verified_storage_roots.remove(&hashed_address);
+                    if update.added_storage.is_empty() {
+                        self.storage_tries.remove(&hashed_address);
+                    }
                 }
                 if update.added_storage.is_empty() {
                     precomputed_storage_roots.push(None);
@@ -935,8 +938,11 @@ impl GuestProgramState {
 
         for (update, hashed_address) in ordered.into_iter().zip(hashed_addresses) {
             if update.removed {
-                // Remove account from trie
+                // Remove account from trie and invalidate any cached/verified storage trie so
+                // post-execution reads never observe stale pre-deletion storage.
                 self.state_trie.remove(hashed_address.as_bytes())?;
+                self.storage_tries.remove(&hashed_address);
+                self.verified_storage_roots.remove(&hashed_address);
             } else {
                 // Add or update AccountState in the trie
                 // Fetch current state or create a new state to be inserted
@@ -946,6 +952,7 @@ impl GuestProgramState {
                 };
                 if update.removed_storage {
                     account_state.storage_root = EMPTY_TRIE_HASH;
+                    self.verified_storage_roots.remove(&hashed_address);
                     if update.added_storage.is_empty() {
                         self.storage_tries.remove(&hashed_address);
                     }
@@ -1121,6 +1128,59 @@ impl GuestProgramState {
         }
     }
 
+    /// Strictly read-only, cache-neutral storage slot lookup for post-execution snapshots.
+    ///
+    /// Always checks current account existence in `state_trie` first (so deleted or non-existent
+    /// accounts immediately return `Ok(None)` without consulting any cached storage trie), verifies
+    /// the storage trie root against `account.storage_root` without mutating internal caches, and
+    /// fails closed on missing or inconsistent trie branches.
+    pub fn get_storage_slot_readonly(
+        &self,
+        address: Address,
+        key: H256,
+        crypto: &dyn Crypto,
+    ) -> Result<Option<U256>, GuestProgramStateError> {
+        let Some(account_state) = self.get_account_state_readonly(address, crypto)? else {
+            return Ok(None);
+        };
+        if account_state.storage_root == EMPTY_TRIE_HASH {
+            return Ok(None);
+        }
+        let hashed_address = self
+            .account_hashes_by_address
+            .get(&address)
+            .copied()
+            .unwrap_or_else(|| hash_address(&address, crypto));
+        let Some(storage_trie) = self.storage_tries.get(&hashed_address) else {
+            return Err(GuestProgramStateError::Custom(format!(
+                "missing storage trie for account {address}"
+            )));
+        };
+        let root_verified = self
+            .verified_storage_roots
+            .get(&hashed_address)
+            .copied()
+            .unwrap_or(false)
+            || storage_trie.hash_no_commit(crypto) == account_state.storage_root;
+        if !root_verified {
+            return Err(GuestProgramStateError::Custom(format!(
+                "invalid storage trie for account {address}"
+            )));
+        }
+        let hashed_key = hash_key(&key, crypto);
+        if let Some(encoded_val) = storage_trie
+            .get(&hashed_key)
+            .map_err(|e| GuestProgramStateError::Database(e.to_string()))?
+        {
+            let val = U256::decode(&encoded_val).map_err(|_| {
+                GuestProgramStateError::Database("failed to read storage from trie".to_string())
+            })?;
+            Ok(Some(val))
+        } else {
+            Ok(None)
+        }
+    }
+
     /// Retrieves the account state from the state trie.
     /// Returns an error if decoding the account state fails.
     pub fn get_account_state(
@@ -1238,6 +1298,8 @@ impl GuestProgramState {
 
     /// When executing multiple blocks in the L2 it happens that the headers in block_headers correspond to the same block headers that we have in the blocks array. The main goal is to hash these only once and set them in both places.
     /// We also initialize the remaining block headers hashes. If they are set, we check their validity.
+    ///
+    /// Fails if a header in `block_headers` isn't the one of the block with its number: the hash of the block would be taken for the one of a header that nobody hashed.
     pub fn initialize_block_header_hashes(
         &self,
         blocks: &[Block],
@@ -1250,6 +1312,12 @@ impl GuestProgramState {
 
             let number = block.header.number;
             if let Some(header) = self.block_headers.get(&number) {
+                // This looks at every field but the hash.
+                if *header != block.header {
+                    return Err(GuestProgramStateError::Custom(format!(
+                        "The witness has another header for block {number}"
+                    )));
+                }
                 block_numbers_in_common.insert(number);
                 set_hash_or_validate(header, hash)?;
             }
@@ -1442,10 +1510,8 @@ pub fn hash_key(key: &H256, crypto: &dyn Crypto) -> Vec<u8> {
 /// Initializes hash of header or validates the hash is correct in case it's already set
 /// Note that header doesn't need to be mutable because the hash is a OnceCell
 fn set_hash_or_validate(header: &BlockHeader, hash: H256) -> Result<(), GuestProgramStateError> {
-    // If it's already set the .set() method will return the current value
-    if let Err(prev_hash) = header.hash.set(hash)
-        && prev_hash != hash
-    {
+    // `set` wouldn't do: if there is a hash already, it gives back the new one.
+    if *header.hash.get_or_init(|| hash) != hash {
         return Err(GuestProgramStateError::Custom(format!(
             "Block header hash was previously set for {} with the wrong value. It should be set correctly or left unset.",
             header.number
@@ -1958,6 +2024,7 @@ mod block_hash_tests {
 #[cfg(test)]
 mod witness_header_tests {
     use super::*;
+    use crate::types::BlockBody;
     use ethrex_crypto::NativeCrypto;
 
     /// Linked headers from number 0 on.
@@ -2029,6 +2096,54 @@ mod witness_header_tests {
                 Err(GuestProgramStateError::NoncontiguousBlockHeaders)
             ));
         }
+    }
+
+    /// The last header has no other one after it to be checked against, so only the block tells
+    /// that it isn't its header.
+    #[test]
+    fn a_header_that_is_not_the_one_of_its_block_does_not_get_its_hash() {
+        let [first, second, parent, header, next] = chain::<5>();
+        let blocks = [&header, &next].map(|h| Block::new(h.clone(), BlockBody::empty()));
+        let another = BlockHeader {
+            state_root: H256::repeat_byte(1),
+            ..header.clone()
+        };
+        let initialize = |header: &BlockHeader| {
+            let state = state(&[&first, &second, &parent, header]).expect("a chain");
+            let result = state.initialize_block_header_hashes(&blocks, &NativeCrypto);
+            result.map(|()| state)
+        };
+
+        let error = initialize(&another).map(drop).unwrap_err();
+        assert!(error.to_string().contains("another header for block 3"));
+
+        let state = initialize(&header).expect("it is the header of the block");
+        for header in [&first, &second, &parent, &header] {
+            assert_eq!(
+                state.get_block_hash(header.number, &NativeCrypto).unwrap(),
+                header.compute_block_hash(&NativeCrypto)
+            );
+        }
+    }
+
+    /// A hash that was set before is not trusted, whether it is in a block or in the witness.
+    #[test]
+    fn a_wrong_hash_that_is_already_set_is_refused() {
+        let [first, second, parent, header] = chain::<4>();
+        let wrong_hash = || H256::repeat_byte(1).into();
+        for number in 0..=3 {
+            let mut state = state(&[&first, &second, &parent, &header]).expect("a chain");
+            state.block_headers.get_mut(&number).unwrap().hash = wrong_hash();
+            let block = Block::new(header.clone(), BlockBody::empty());
+            let result = state.initialize_block_header_hashes(&[block], &NativeCrypto);
+            assert!(result.is_err(), "header {number}");
+        }
+
+        let mut block = Block::new(header, BlockBody::empty());
+        block.header.hash = wrong_hash();
+        let state = state(&[&parent]).expect("a chain");
+        let result = state.initialize_block_header_hashes(&[block], &NativeCrypto);
+        assert!(result.is_err());
     }
 
     #[test]

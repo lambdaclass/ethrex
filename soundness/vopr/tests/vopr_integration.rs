@@ -31,7 +31,7 @@ async fn vopr_single_seed_and_repeated_reboots_are_bit_for_bit_deterministic() {
     assert!(run1.stats.mpt_reconstructions_verified >= 3);
     assert!(run1.stats.flat_cache_checks_passed >= 3);
 
-    // Explicit regression check for Codex-identified signer-derivation collision seed 0x2440
+    // Explicit regression check for signer-derivation collision seed 0x2440
     // and weight-overflow seed 68!
     for reg_seed in [0x2440u64, 68u64] {
         let a = run_vopr_seed(reg_seed, 20, None)
@@ -227,7 +227,7 @@ async fn vopr_competing_build_payload_and_stateless_witness_parity() {
     assert_eq!(r1.stats.power_cut_reboots, 1);
 }
 
-/// Regression test for Codex-identified seed-44 5-step counterexample:
+/// Regression test for the seed-44 5-step counterexample:
 /// a Byzantine `StalePivot` arriving BEFORE any reorg MUST still construct a genuine orphan
 /// pivot and MUST fail loudly when `AcceptByzantineStalePivot` is planted!
 #[tokio::test]
@@ -238,7 +238,7 @@ async fn vopr_stale_pivot_before_reorg_seed44_is_caught() {
     assert_eq!(err.kind_tag(), "ByzantinePayloadAccepted");
 }
 
-/// Regression test for Codex-identified seed-2993 partitioned stale-pivot counterexample:
+/// Regression test for the seed-2993 partitioned stale-pivot counterexample:
 /// a clean partitioned node lagging behind the global oracle MUST NOT trigger a false
 /// `ByzantinePayloadAccepted` violation (recipient-relative stale pivot + canonical-head
 /// switch check), while `AcceptByzantineStalePivot` on the exact same seed MUST be caught!
@@ -258,7 +258,7 @@ async fn vopr_partitioned_stale_pivot_seed2993_clean_and_mutant() {
     assert_eq!(err.kind_tag(), "ByzantinePayloadAccepted");
 }
 
-/// Regression test for Codex-identified seed-2269 counterexample AND direct higher-side-branch
+/// Regression test for the seed-2269 counterexample AND direct higher-side-branch
 /// validation path:
 /// 1. Seed `2269` (10 steps): clean run passes; `AcceptByzantineStalePivot` mutant MUST exclude
 ///    node 1's existing canonical head, perform a genuine pre->post canonical head transition,
@@ -286,7 +286,7 @@ async fn vopr_stale_pivot_seed2269_and_higher_side_branch_non_switch() {
     assert_eq!(err.kind_tag(), "ByzantinePayloadAccepted");
 }
 
-/// Regression test for Codex-identified seed-9471 disconnected-ancestry counterexample:
+/// Regression test for the seed-9471 disconnected-ancestry counterexample:
 /// after node 2 is partitioned across a fork/reorg and healed with only the winning canonical
 /// lineage, stale-pivot selection MUST skip displaced tips whose parent chain is missing from
 /// node 2's local store and synthesize a recipient-connected competing child instead (zero

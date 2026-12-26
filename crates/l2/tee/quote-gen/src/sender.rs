@@ -1,7 +1,9 @@
 use ethrex_guest_program::input::ProgramInput;
+use std::time::Duration;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
+    time::timeout,
 };
 
 use ethrex_common::Bytes;
@@ -9,6 +11,14 @@ use ethrex_l2_common::prover::{ProofData, ProverInputData, ProverOutput, ProverT
 
 const SERVER_URL: &str = "172.17.0.1:3900";
 const SERVER_URL_DEV: &str = "localhost:3900";
+
+/// The largest response there can be. The input of a batch can take hundreds of MiB, and up to four
+/// times as much in JSON.
+const MAX_RESPONSE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
+/// How long the coordinator can go without sending anything. It sends nothing while it registers
+/// the quote on L1, for example.
+const MAX_SILENCE: Duration = Duration::from_secs(600);
 
 /// Returns the number of the next batch to prove, its seal generation, and its input.
 pub async fn get_batch(commit_hash: String) -> Result<(u64, u64, ProgramInput), String> {
@@ -96,7 +106,12 @@ async fn connect_to_prover_server_wr(
     stream.shutdown().await?;
 
     let mut buffer = Vec::new();
-    stream.read_to_end(&mut buffer).await?;
+    // One more, to tell a response that ends at the limit from one that goes on.
+    let mut stream = stream.take(MAX_RESPONSE_BYTES + 1);
+    while timeout(MAX_SILENCE, stream.read_buf(&mut buffer)).await?? > 0 {}
+    if stream.limit() == 0 {
+        return Err(format!("the response has more than {MAX_RESPONSE_BYTES} bytes").into());
+    }
 
     let response: Result<ProofData<ProverInputData>, _> = serde_json::from_slice(&buffer);
     Ok(response?)

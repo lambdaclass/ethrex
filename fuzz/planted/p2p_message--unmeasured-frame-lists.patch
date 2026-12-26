@@ -1,0 +1,22 @@
+Planted bug for the p2p_message fuzz target (see .github/workflows/pr-daily_fuzz.yaml).
+Leaves the frames and signatures of a frame transaction out of the memory measured before a
+message is decoded, so one transaction with millions of empty signatures passes the bound.
+The scheduled job applies this and requires a short fuzz run to crash; pull requests only
+check that it still applies.
+
+Expect: crates/networking/p2p/rlpx/connection/fuzzing.rs
+Expect: were measured before decoding them
+
+--- a/crates/networking/p2p/rlpx/eth/decoded_memory.rs
++++ b/crates/networking/p2p/rlpx/eth/decoded_memory.rs
+@@ -86,9 +86,7 @@
+     let lengths = items(fields).map(|field| items(field).count());
+     match tx_type {
+         // Counted before they are decoded, so there is no room for more than they are.
+-        EnvelopeTxType::Frame => lengths
+-            .fold(0, usize::saturating_add)
+-            .saturating_mul(FRAME_LIST_ITEM),
++        EnvelopeTxType::Frame => 0,
+         EnvelopeTxType::EIP2930
+         | EnvelopeTxType::EIP1559
+         | EnvelopeTxType::EIP4844

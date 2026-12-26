@@ -15,8 +15,8 @@ use std::{
 use ethrex_config::networks::{Network, PublicNetwork};
 use ethrex_p2p::sync::SyncMode;
 use ethrex_storage::{
-    ETHREXDB_CODE_FILENAME, ETHREXDB_STATE_FILENAME, EthrexDbConfig, EthrexDbIoBackend,
-    HostMemoryInfo, IoUringProbeStatus,
+    CHAIN_HISTORY_SUBDIR, ETHREXDB_CODE_FILENAME, ETHREXDB_STATE_FILENAME, EthrexDbConfig,
+    EthrexDbIoBackend, HostMemoryInfo, IoUringProbeStatus,
 };
 use serde::Serialize;
 
@@ -31,12 +31,13 @@ use crate::{
         resolve_tokio_thread_count_override,
     },
     initializers::{
-        get_network, has_legacy_unsuffixed_db, validate_external_code_slab_collisions_with_config,
-        validate_l1_network_addrs, validate_reserved_identity_and_ipc_paths_readonly,
+        assess_legacy_datadir_migration_readonly, get_network,
+        validate_external_code_slab_collisions_with_stream_and_opts, validate_l1_network_addrs,
+        validate_reserved_identity_and_ipc_paths_readonly, validate_stream_socket_paths_readonly,
     },
     labs_self_heal::{
         DatadirTransitionAssessment, ExpectedDbIdentity, assess_datadir_transition_readonly,
-        resolve_l1_storage_policy_with_config,
+        existing_rocksdb_kept_notice, is_ethrexdb_backend, resolve_l1_storage_policy_with_config,
     },
     utils::is_memory_datadir,
 };
@@ -363,17 +364,24 @@ pub fn collect_doctor_report(inputs: &DoctorInputs) -> DoctorReport {
         None
     };
 
-    // Detect pending legacy unsuffixed datadir migration (strictly read-only, including chain-ID
-    // match mirroring `migrate_datadir_if_needed_with_chain_id`, skipped when `--no-migrate` is
-    // set or when Clap fallback produced empty `Options::default()`).
-    let legacy_migration_pending = !clap_fallback_empty_opts
-        && !in_memory
-        && !effective_opts.no_migrate
-        && has_legacy_unsuffixed_db(
+    // Detect pending legacy unsuffixed datadir migration (strictly read-only, sharing the exact
+    // journal, symlink, dynamic `chain-<digits>`, schema, and chain-ID logic with startup).
+    let legacy_migration_pending = if !clap_fallback_empty_opts && !in_memory {
+        match assess_legacy_datadir_migration_readonly(
             &base_datadir,
             &effective_datadir,
             expected_identity.as_ref().map(|id| id.chain_id),
-        );
+            effective_opts.no_migrate,
+        ) {
+            Ok(pending) => pending,
+            Err(err) => {
+                config_errors.push(format!("datadir migration preflight failed: {err}"));
+                false
+            }
+        }
+    } else {
+        false
+    };
     let assessment_datadir = if legacy_migration_pending {
         config_warnings.push(format!(
             "legacy unsuffixed database detected in {}; startup will migrate it into {} unless --no-migrate is set",
@@ -406,9 +414,19 @@ pub fn collect_doctor_report(inputs: &DoctorInputs) -> DoctorReport {
             Ok(policy) => {
                 let reported_backend = if in_memory { "memory" } else { policy.backend };
                 config_details.push(format!("storage.backend (effective): {reported_backend}"));
-                if !in_memory && policy.backend == "ethrexdb" && !cfg!(feature = "ethrexdb") {
+                if !in_memory && is_ethrexdb_backend(policy.backend) && !cfg!(feature = "ethrexdb")
+                {
+                    config_errors.push(format!(
+                        "storage backend '{}' requested, but this ethrex binary was compiled without the `ethrexdb` Cargo feature",
+                        policy.backend
+                    ));
+                }
+                if !in_memory
+                    && policy.backend == "ethrexdb-pure"
+                    && effective_opts.snap_version == ethrex_p2p::sync::SnapVersion::V2
+                {
                     config_errors.push(
-                        "storage backend 'ethrexdb' requested, but this ethrex binary was compiled without the `ethrexdb` Cargo feature"
+                        "storage backend 'ethrexdb-pure' does not yet support --snap-version 2 (Snap/2 flat staging still uses RocksDB); use --snap-version auto or --snap-version 1"
                             .to_string(),
                     );
                 }
@@ -431,7 +449,12 @@ pub fn collect_doctor_report(inputs: &DoctorInputs) -> DoctorReport {
                         expected_identity.as_ref(),
                         effective_opts.skip_genesis_validation,
                     ) {
-                        Ok(DatadirTransitionAssessment::Ready) => {}
+                        Ok(DatadirTransitionAssessment::Ready) => {
+                            if policy.keeps_existing_rocksdb {
+                                config_warnings
+                                    .push(existing_rocksdb_kept_notice(assessment_datadir));
+                            }
+                        }
                         Ok(DatadirTransitionAssessment::PendingReset {
                             reason,
                             pre_open_wipe,
@@ -460,22 +483,52 @@ pub fn collect_doctor_report(inputs: &DoctorInputs) -> DoctorReport {
         }
     };
 
-    // Deterministic read-only startup storage, identity, and IPC preflight checks:
-    if !clap_fallback_empty_opts
-        && let Err(err) = validate_reserved_identity_and_ipc_paths_readonly(
+    let effective_stream_socket = if !clap_fallback_empty_opts && effective_opts.stream_enabled {
+        if in_memory && effective_opts.stream_socket.is_none() {
+            config_errors.push(
+                "--stream.enabled with --datadir memory requires an explicit --stream.socket path"
+                    .to_string(),
+            );
+            None
+        } else {
+            Some(
+                effective_opts
+                    .stream_socket
+                    .clone()
+                    .unwrap_or_else(|| assessment_datadir.join("ethrex-stream.sock")),
+            )
+        }
+    } else {
+        None
+    };
+
+    // Deterministic read-only startup storage, identity, IPC, and Streams preflight checks:
+    if !clap_fallback_empty_opts {
+        if let Err(err) = validate_reserved_identity_and_ipc_paths_readonly(
             assessment_datadir,
             &effective_opts.authrpc_jwtsecret,
             effective_opts.ipc_path.as_deref(),
-        )
-    {
-        config_errors.push(format!("{err:#}"));
+        ) {
+            config_errors.push(format!("{err:#}"));
+        }
+        if let Some(stream_socket) = effective_stream_socket.as_deref()
+            && let Err(err) = validate_stream_socket_paths_readonly(
+                assessment_datadir,
+                &effective_opts.authrpc_jwtsecret,
+                effective_opts.ipc_path.as_deref(),
+                stream_socket,
+            )
+        {
+            config_errors.push(format!("{err:#}"));
+        }
     }
     if let Some(cache_size) = effective_opts.rocksdb_block_cache_size
         && let Err(err) = ethrex_storage::validate_rocksdb_block_cache_size(cache_size)
     {
         config_errors.push(format!("{err}"));
     }
-    if !clap_fallback_empty_opts && !in_memory && effective_backend == Some("ethrexdb") {
+    if !clap_fallback_empty_opts && !in_memory && effective_backend.is_some_and(is_ethrexdb_backend)
+    {
         if let Err(err) = ethrex_storage::validate_ethrexdb_code_slab_config_readonly(
             assessment_datadir,
             ethrexdb_cfg,
@@ -483,11 +536,13 @@ pub fn collect_doctor_report(inputs: &DoctorInputs) -> DoctorReport {
         ) {
             config_errors.push(format!("{err}"));
         }
-        if let Err(err) = validate_external_code_slab_collisions_with_config(
+        if let Err(err) = validate_external_code_slab_collisions_with_stream_and_opts(
             assessment_datadir,
             &effective_opts.authrpc_jwtsecret,
             effective_opts.ipc_path.as_deref(),
+            effective_stream_socket.as_deref(),
             ethrexdb_cfg,
+            pending_pre_open_wipe,
         ) {
             config_errors.push(format!("{err:#}"));
         }
@@ -498,7 +553,7 @@ pub fn collect_doctor_report(inputs: &DoctorInputs) -> DoctorReport {
         std::env::var("ETHREXDB_CACHE_BYTES").ok().as_deref(),
         ethrexdb_cfg.cache_bytes,
     );
-    if !in_memory && effective_backend == Some("ethrexdb") {
+    if !in_memory && effective_backend.is_some_and(is_ethrexdb_backend) {
         if let Some(cache) = effective_cache_bytes {
             config_details.push(format!(
                 "storage.ethrexdb.cache_bytes (effective): {} ({})",
@@ -556,7 +611,7 @@ pub fn collect_doctor_report(inputs: &DoctorInputs) -> DoctorReport {
     // 2. Host / container CPU & RAM check (a)
     let mem_info = ethrex_storage::host_memory_info();
     let affinity_mask = read_linux_cpu_affinity_mask();
-    let cache_for_ram_check = if !in_memory && effective_backend == Some("ethrexdb") {
+    let cache_for_ram_check = if !in_memory && effective_backend.is_some_and(is_ethrexdb_backend) {
         effective_cache_bytes
     } else {
         None
@@ -572,7 +627,7 @@ pub fn collect_doctor_report(inputs: &DoctorInputs) -> DoctorReport {
 
     // 3. Linux io_uring check (b) — strictly file-free read-only check.
     let io_uring_status = ethrex_storage::probe_io_uring_support();
-    let uring_required_for_effective_store = effective_backend == Some("ethrexdb")
+    let uring_required_for_effective_store = effective_backend.is_some_and(is_ethrexdb_backend)
         && !in_memory
         && effective_io.is_some_and(EffectiveIoSelection::explicitly_requires_uring);
     let io_uring_check = evaluate_io_uring(io_uring_status, uring_required_for_effective_store);
@@ -613,6 +668,8 @@ pub fn collect_doctor_report(inputs: &DoctorInputs) -> DoctorReport {
                 &effective_datadir,
                 assessment_datadir,
                 is_mainnet,
+                effective_backend,
+                pending_pre_open_wipe,
             )
         };
     checks.push(datadir_check);
@@ -667,12 +724,12 @@ fn evaluate_deprecated_env_vars(report: &DeprecatedEnvReport) -> DoctorCheck {
 
     let summary = if report.migration_toml_snippet.is_some() {
         format!(
-            "{} deprecated environment variable(s) set; migrate to ethrex.toml before v35.0.0",
+            "{} deprecated environment variable(s) set; migrate to ethrex.toml; legacy environment variables will be removed in a future release",
             report.active.len()
         )
     } else {
         format!(
-            "{} deprecated legacy RocksDB environment variable(s) set (scheduled for Wave A removal)",
+            "{} legacy RocksDB tuning environment variable(s) set (scheduled for removal when RocksDB support is retired)",
             report.active.len()
         )
     };
@@ -1020,6 +1077,8 @@ fn check_datadir(
     effective_datadir: &Path,
     artifact_dir: &Path,
     is_mainnet: bool,
+    effective_backend: Option<&'static str>,
+    pending_pre_open_wipe: bool,
 ) -> (DatadirSnapshot, DoctorCheck) {
     if is_memory_datadir(base_datadir) || is_memory_datadir(effective_datadir) {
         let snapshot = DatadirSnapshot {
@@ -1188,6 +1247,116 @@ fn check_datadir(
         details.push("EthrexDB artifacts: none present (fresh or RocksDB datadir)".to_string());
     } else {
         details.push(format!("EthrexDB artifacts: {}", present_labels.join(", ")));
+    }
+
+    // Inspect pure-Rust `chain_history/` directory strictly read-only (zero locks, zero writes).
+    let history_path = artifact_dir.join(CHAIN_HISTORY_SUBDIR);
+    let has_ethrexdb_state_file = artifacts
+        .iter()
+        .any(|a| a.name == ETHREXDB_STATE_FILENAME && a.exists);
+    match ethrex_storage::inspect_pure_rust_history_readonly(artifact_dir) {
+        Ok(Some(health)) => {
+            artifacts.push(ArtifactStatus {
+                name: CHAIN_HISTORY_SUBDIR,
+                path: history_path.display().to_string(),
+                exists: true,
+                size_bytes: Some(health.total_physical_bytes),
+            });
+            let crc_mode = if health.full_segment_crc_verified {
+                "crc=full"
+            } else {
+                "crc=structural (>256 MiB)"
+            };
+            let superseded_note = if health.superseded_wal_count > 0 {
+                format!(
+                    ", superseded_wals={} [{}]",
+                    health.superseded_wal_count,
+                    format_bytes(health.superseded_wal_bytes)
+                )
+            } else {
+                String::new()
+            };
+            let temp_note = if health.temp_file_bytes > 0 {
+                format!(", temp_files={}", format_bytes(health.temp_file_bytes))
+            } else {
+                String::new()
+            };
+            details.push(format!(
+                "pure-Rust chain_history/: ok (segments={} [{}], wals={} [{}]{superseded_note}{temp_note}, manifest={}, total={}, durable_seq={}, entries={}, {crc_mode})",
+                health.segment_count,
+                format_bytes(health.segment_bytes),
+                health.wal_count,
+                format_bytes(health.wal_bytes),
+                format_bytes(health.manifest_bytes),
+                format_bytes(health.total_physical_bytes),
+                health.durable_seq,
+                health.total_entries,
+            ));
+            if !pending_pre_open_wipe
+                && !has_ethrexdb_state_file
+                && !artifact_dir
+                    .join(ethrex_storage::ETHREXDB_PIVOT_MANIFEST_FILENAME)
+                    .exists()
+                && health.total_entries > 0
+            {
+                status = CheckStatus::Error;
+                details.push(format!(
+                    "pure-Rust chain_history/ is populated (entries={}) while {ETHREXDB_STATE_FILENAME} is missing; startup will refuse to initialize fresh state over populated history",
+                    health.total_entries
+                ));
+            }
+        }
+        Ok(None) => {
+            artifacts.push(ArtifactStatus {
+                name: CHAIN_HISTORY_SUBDIR,
+                path: history_path.display().to_string(),
+                exists: false,
+                size_bytes: None,
+            });
+            if has_ethrexdb_state_file && !pending_pre_open_wipe {
+                if effective_backend == Some("ethrexdb-pure") {
+                    status = CheckStatus::Error;
+                    details.push(format!(
+                        "pure-Rust chain_history/ missing beside existing {ETHREXDB_STATE_FILENAME}; startup will refuse to open"
+                    ));
+                } else if effective_backend == Some("ethrexdb")
+                    && !artifact_dir.join("CURRENT").is_file()
+                {
+                    status = CheckStatus::Error;
+                    details.push(format!(
+                        "RocksDB CURRENT missing beside existing {ETHREXDB_STATE_FILENAME}; startup will refuse to open without a history sidecar"
+                    ));
+                }
+            }
+        }
+        Err(err) => {
+            artifacts.push(ArtifactStatus {
+                name: CHAIN_HISTORY_SUBDIR,
+                path: history_path.display().to_string(),
+                exists: history_path.exists(),
+                size_bytes: None,
+            });
+            if pending_pre_open_wipe {
+                if status == CheckStatus::Ok {
+                    status = CheckStatus::Warn;
+                }
+                details.push(format!(
+                    "pure-Rust chain_history/ integrity warning (startup will auto-reset): {err}"
+                ));
+            } else {
+                status = CheckStatus::Error;
+                details.push(format!("pure-Rust chain_history/ integrity error: {err}"));
+            }
+        }
+    }
+    if !pending_pre_open_wipe
+        && let Err(staging_err) =
+            ethrex_storage::validate_pure_rust_init_staging_readonly(artifact_dir)
+    {
+        status = CheckStatus::Error;
+        details.push(format!(
+            "pure-Rust init staging validation error (startup will refuse): {staging_err}"
+        ));
     }
 
     let summary = match status {
@@ -1488,7 +1657,7 @@ Max open files            1024                 1048576              files     \n
         // on EthrexDB builds:
         std::fs::write(eff.join(ETHREXDB_STATE_FILENAME), b"mock-state").unwrap();
         std::fs::write(eff.join("ethrexdb.dat.lidx"), b"mock-lidx").unwrap();
-        let (snap, _) = check_datadir(dir.path(), &eff, &eff, true);
+        let (snap, _) = check_datadir(dir.path(), &eff, &eff, true, None, false);
         assert!(
             snap.artifacts
                 .iter()
@@ -1903,6 +2072,63 @@ Max open files            1024                 1048576              files     \n
         );
     }
 
+    /// The notice says that the datadir opens in place, so it must not show next to a refusal.
+    #[cfg(all(target_os = "linux", feature = "ethrexdb", not(feature = "l2")))]
+    #[tokio::test]
+    async fn doctor_only_says_rocksdb_is_kept_when_startup_opens_it() {
+        let dir = TempDir::new().unwrap();
+        let eff = dir.path().join("mainnet");
+        {
+            let mut store =
+                ethrex_storage::Store::new(&eff, ethrex_storage::EngineType::RocksDB).unwrap();
+            let genesis = ethrex_config::networks::Network::mainnet()
+                .get_genesis()
+                .unwrap();
+            store.add_initial_state(genesis).await.unwrap();
+            store.shutdown().await.unwrap();
+        }
+        for (self_heal, opens) in [("", true), ("data_epoch = \"e2\"\n", false)] {
+            let mut config = NamedTempFile::new().unwrap();
+            writeln!(config, "[storage.self_heal]\n{self_heal}").unwrap();
+            let (cli, runtime_config) = crate::cli::CLI::try_parse_from_with_config([
+                "ethrex",
+                "doctor",
+                "--datadir",
+                dir.path().to_str().unwrap(),
+                "--config",
+                config.path().to_str().unwrap(),
+            ])
+            .unwrap();
+            let Some(crate::cli::Subcommand::Doctor {
+                datadir,
+                json,
+                resolved_config,
+                ..
+            }) = cli.command
+            else {
+                panic!("expected Doctor");
+            };
+            let report = collect_doctor_report(&DoctorInputs {
+                effective_opts: cli.opts,
+                doctor_datadir: datadir,
+                config_status: resolved_config,
+                runtime_config,
+                json,
+            });
+            let report = serde_json::to_string(&report).unwrap();
+            assert_eq!(
+                report.contains("is kept and opened in place"),
+                opens,
+                "{report}"
+            );
+            assert_eq!(
+                report.contains("startup will refuse to open"),
+                !opens,
+                "{report}"
+            );
+        }
+    }
+
     #[test]
     fn doctor_explicit_uring_precedence_respects_env_over_toml() {
         let forced_cfg = EthrexDbConfig {
@@ -1944,7 +2170,7 @@ Max open files            1024                 1048576              files     \n
     }
 
     #[test]
-    fn doctor_round3_regressions_clap_json_epoch_l2_marker_and_rpc_collision() {
+    fn doctor_regressions_clap_json_epoch_l2_marker_and_rpc_collision() {
         // 1) `ethrex doctor --datadir --json` must NOT swallow `--json` as the `--datadir` value:
         let (cli_missing_val, rt_missing) = crate::cli::CLI::try_parse_from_with_config([
             "ethrex",
@@ -2014,7 +2240,9 @@ Max open files            1024                 1048576              files     \n
             backend: "rocksdb",
             is_default_backend: false,
             auto_detected_existing_backend: false,
+            keeps_existing_rocksdb: false,
             explicit_mismatch_opt_in: false,
+            explicit_corrupt_opt_in: false,
             data_epoch: None,
             auto_reset_on_mismatch: false,
             auto_reset_on_corrupt: false,
@@ -2239,5 +2467,239 @@ Max open files            1024                 1048576              files     \n
             .status()
             .expect("spawn child test process");
         assert!(status.success(), "child test failed with {status}");
+    }
+
+    #[cfg(feature = "ethrexdb")]
+    #[tokio::test]
+    async fn doctor_validates_pure_rust_datadir_readonly_and_detects_corruption() {
+        let dir = TempDir::new().unwrap();
+        let network = Network::PublicNetwork(PublicNetwork::Hoodi);
+        let genesis = network.get_genesis().unwrap();
+        let eff = compute_effective_datadir_with_genesis(dir.path(), &network, &genesis, false);
+        std::fs::create_dir_all(&eff).unwrap();
+
+        {
+            let mut store =
+                ethrex_storage::Store::new(&eff, ethrex_storage::EngineType::EthrexDbPureRust)
+                    .expect("open pure-rust store");
+            store
+                .add_initial_state(genesis.clone())
+                .await
+                .expect("init genesis");
+            store.shutdown().await.expect("clean shutdown");
+        }
+        assert!(
+            !eff.join("CURRENT").exists(),
+            "pure-Rust datadir must not contain RocksDB CURRENT"
+        );
+        assert!(
+            eff.join(CHAIN_HISTORY_SUBDIR).is_dir(),
+            "pure-Rust datadir must contain chain_history/"
+        );
+
+        let mut opts = Options {
+            datadir: dir.path().to_path_buf(),
+            network: Some(network.clone()),
+            dev: false,
+            syncmode: SyncMode::Full,
+            storage_backend: Some(StorageBackendArg::EthrexdbPure),
+            ..Options::default_l1()
+        };
+        let report = collect_doctor_report(&DoctorInputs {
+            effective_opts: opts.clone(),
+            doctor_datadir: None,
+            config_status: DoctorConfigStatus::None,
+            runtime_config: None,
+            json: false,
+        });
+        assert!(
+            report.healthy,
+            "doctor must report healthy on valid ethrexdb-pure datadir: {:#?}",
+            report.checks
+        );
+        let cfg_check = report.checks.iter().find(|c| c.name == "config").unwrap();
+        assert!(
+            cfg_check
+                .details
+                .iter()
+                .any(|d| d.contains("storage.backend (effective): ethrexdb-pure")),
+            "expected effective ethrexdb-pure in config details: {:?}",
+            cfg_check.details
+        );
+        let dd_check = report.checks.iter().find(|c| c.name == "datadir").unwrap();
+        assert_eq!(dd_check.status, CheckStatus::Ok);
+        assert!(
+            dd_check
+                .details
+                .iter()
+                .any(|d| d.contains("pure-Rust chain_history/: ok")),
+            "expected pure-Rust chain_history ok detail: {:?}",
+            dd_check.details
+        );
+        assert!(
+            report
+                .datadir
+                .artifacts
+                .iter()
+                .any(|a| a.name == CHAIN_HISTORY_SUBDIR && a.exists && a.size_bytes.is_some()),
+            "expected chain_history artifact entry: {:?}",
+            report.datadir.artifacts
+        );
+        assert!(
+            !eff.join("CURRENT").exists(),
+            "doctor must remain strictly read-only and never create RocksDB CURRENT"
+        );
+
+        // Omitted `--storage-backend` under `--syncmode full` auto-detects `ethrexdb-pure`.
+        opts.storage_backend = None;
+        let auto_report = collect_doctor_report(&DoctorInputs {
+            effective_opts: opts.clone(),
+            doctor_datadir: None,
+            config_status: DoctorConfigStatus::None,
+            runtime_config: None,
+            json: false,
+        });
+        assert!(
+            auto_report.healthy,
+            "auto-detected ethrexdb-pure datadir must be healthy: {:#?}",
+            auto_report.checks
+        );
+        let auto_cfg = auto_report
+            .checks
+            .iter()
+            .find(|c| c.name == "config")
+            .unwrap();
+        assert!(
+            auto_cfg
+                .details
+                .iter()
+                .any(|d| d.contains("storage.backend (effective): ethrexdb-pure")),
+            "expected auto-detected ethrexdb-pure: {:?}",
+            auto_cfg.details
+        );
+
+        // Corrupting `chain_history/manifest.bin` must fail doctor closed strictly read-only.
+        let manifest_path = eff.join(CHAIN_HISTORY_SUBDIR).join("manifest.bin");
+        let mut bad = std::fs::read(&manifest_path).unwrap();
+        bad[0] ^= 0xff;
+        std::fs::write(&manifest_path, &bad).unwrap();
+
+        opts.storage_backend = Some(StorageBackendArg::EthrexdbPure);
+        let corrupt_report = collect_doctor_report(&DoctorInputs {
+            effective_opts: opts,
+            doctor_datadir: None,
+            config_status: DoctorConfigStatus::None,
+            runtime_config: None,
+            json: false,
+        });
+        assert!(
+            !corrupt_report.healthy,
+            "corrupt chain_history/manifest.bin must fail doctor"
+        );
+        let corrupt_dd = corrupt_report
+            .checks
+            .iter()
+            .find(|c| c.name == "datadir")
+            .unwrap();
+        assert_eq!(corrupt_dd.status, CheckStatus::Error);
+        assert!(
+            corrupt_dd
+                .details
+                .iter()
+                .any(|d| d.contains("pure-Rust chain_history/ integrity error")),
+            "expected pure-Rust chain_history integrity error: {:?}",
+            corrupt_dd.details
+        );
+        assert_eq!(
+            std::fs::read(&manifest_path).unwrap(),
+            bad,
+            "doctor must not modify corrupt manifest.bin"
+        );
+        // Restore manifest.bin so the datadir is healthy, then verify explicit `--snap-version 2`
+        // with `ethrexdb-pure` MUST fail doctor with the exact Snap/2 diagnostic (P1 #3 / P2 #14).
+        bad[0] ^= 0xff;
+        std::fs::write(&manifest_path, &bad).unwrap();
+        let mut snap2_opts = Options {
+            datadir: dir.path().to_path_buf(),
+            network: Some(network.clone()),
+            dev: false,
+            syncmode: SyncMode::Full,
+            storage_backend: Some(StorageBackendArg::EthrexdbPure),
+            snap_version: ethrex_p2p::sync::SnapVersion::V2,
+            ..Options::default_l1()
+        };
+        let snap2_report = collect_doctor_report(&DoctorInputs {
+            effective_opts: snap2_opts.clone(),
+            doctor_datadir: None,
+            config_status: DoctorConfigStatus::None,
+            runtime_config: None,
+            json: false,
+        });
+        assert!(
+            !snap2_report.healthy,
+            "ethrexdb-pure + --snap-version 2 MUST fail doctor"
+        );
+        let snap2_cfg = snap2_report
+            .checks
+            .iter()
+            .find(|c| c.name == "config")
+            .unwrap();
+        assert!(
+            snap2_cfg.summary.contains("--snap-version 2")
+                || snap2_cfg
+                    .details
+                    .iter()
+                    .any(|d| d.contains("--snap-version 2")),
+            "expected explicit --snap-version 2 error: {snap2_cfg:?}"
+        );
+
+        // Now corrupt a compacted cold segment payload IN-PLACE (same byte length) — doctor's
+        // full segment CRC verification MUST catch it!
+        let seg_path = eff.join(CHAIN_HISTORY_SUBDIR).join("seg-000000.dat");
+        let mut seg_bytes = std::fs::read(&seg_path).unwrap();
+        assert!(seg_bytes.len() > 16, "expected populated cold segment");
+        let last_idx = seg_bytes.len() - 1;
+        seg_bytes[last_idx] ^= 0x55;
+        std::fs::write(&seg_path, &seg_bytes).unwrap();
+        snap2_opts.snap_version = ethrex_p2p::sync::SnapVersion::Auto;
+        let seg_corrupt_report = collect_doctor_report(&DoctorInputs {
+            effective_opts: snap2_opts.clone(),
+            doctor_datadir: None,
+            config_status: DoctorConfigStatus::None,
+            runtime_config: None,
+            json: false,
+        });
+        assert!(
+            !seg_corrupt_report.healthy,
+            "same-length compacted segment CRC corruption MUST fail doctor"
+        );
+
+        // Removing `chain_history/` beside an existing `ethrexdb.dat` MUST fail doctor both when
+        // `ethrexdb-pure` is selected AND when omitted (auto-detected hybrid without CURRENT,
+        // Pass 2 P1 #9)!
+        std::fs::remove_dir_all(eff.join(CHAIN_HISTORY_SUBDIR)).unwrap();
+        let missing_hist_report = collect_doctor_report(&DoctorInputs {
+            effective_opts: snap2_opts.clone(),
+            doctor_datadir: None,
+            config_status: DoctorConfigStatus::None,
+            runtime_config: None,
+            json: false,
+        });
+        assert!(
+            !missing_hist_report.healthy,
+            "missing chain_history/ beside ethrexdb.dat MUST fail doctor"
+        );
+        snap2_opts.storage_backend = None;
+        let missing_both_hist_report = collect_doctor_report(&DoctorInputs {
+            effective_opts: snap2_opts,
+            doctor_datadir: None,
+            config_status: DoctorConfigStatus::None,
+            runtime_config: None,
+            json: false,
+        });
+        assert!(
+            !missing_both_hist_report.healthy,
+            "missing BOTH CURRENT and chain_history/ beside genesis ethrexdb.dat MUST fail doctor"
+        );
     }
 }

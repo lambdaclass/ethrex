@@ -7,14 +7,18 @@
 //! mid-wipe `SIGKILL`s always resume cleanly on the next startup, and strictly preserve node
 //! identity, secrets, configuration, and application logs (`jwt.hex`, `node.key`, `nodekey`,
 //! `node_config.json`, `peers*`, `ethrex_*.log`, `.ethrex_datadir.lock`):
-//! - **Default L1 snap-sync cutover (Linux `--features ethrexdb`, non-L2, non-`--dev`):**
-//!   Defaults to `ethrexdb` with [`COMPILED_DATA_EPOCH`] and crash-atomic backend/epoch transitions
-//!   enabled by default (opt-out via `ETHREX_AUTO_RESET_ON_MISMATCH=0`), plus corruption/crash-loop
-//!   self-healing enabled by default (opt-out via `ETHREX_AUTO_RESET_ON_CORRUPT=0`).
-//! - **Full-sync (`--syncmode full`), `--dev`, L2, archive/prover, and explicit backend flags:**
-//!   Never auto-wipe unless explicitly opted in via `ETHREX_AUTO_RESET_ON_MISMATCH=1`; when
-//!   `--storage-backend` is omitted in `--syncmode full` or `--dev`, existing RocksDB or EthrexDB
-//!   datadirs are auto-detected and opened safely in place.
+//! - **Default L1 snap sync (Linux `--features ethrexdb`, non-L2, non-`--dev`):** a new datadir
+//!   uses `ethrexdb` with [`COMPILED_DATA_EPOCH`]. An existing RocksDB datadir is opened in place
+//!   and is replaced only with `ETHREX_AUTO_RESET_ON_MISMATCH=1`. On EthrexDB datadirs, data-epoch
+//!   changes and corruption/crash-loop self-healing reset by default (opt-out via
+//!   `ETHREX_AUTO_RESET_ON_MISMATCH=0` and `ETHREX_AUTO_RESET_ON_CORRUPT=0`).
+//! - **Full sync (`--syncmode full`, archive included):** never reset automatically, not even with
+//!   `ETHREX_AUTO_RESET_ON_MISMATCH=1`. This also covers a datadir that ran in full mode before:
+//!   the recorded sync mode says so or, for a RocksDB datadir without one (v34 and earlier), the
+//!   body of block 1, which snap sync does not download.
+//! - **`--dev` and explicit backend flags:** reset only with `ETHREX_AUTO_RESET_ON_MISMATCH=1`.
+//! - When `--storage-backend` is omitted in `--syncmode full` or `--dev`, existing RocksDB or
+//!   EthrexDB datadirs are auto-detected and opened in place.
 //! - **Protected errors** (newer-schema downgrade, wrong network / chain ID, concurrent DB lock,
 //!   config/env errors, permission / read-only / disk-full / OOM / FD-exhaustion errors) NEVER
 //!   increment `ethrex_boot_failures.json` and NEVER wipe the database.
@@ -110,6 +114,10 @@ enum TransitionKind {
 struct TransitionMarker {
     version: u32,
     reset_kind: TransitionKind,
+    /// Backend of the database being deleted, because the files that tell it may be gone when the
+    /// wipe resumes. The v35.0.0 release candidates did not record it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source_backend: Option<String>,
     target_backend: String,
     #[serde(default)]
     target_epoch: Option<String>,
@@ -134,7 +142,10 @@ pub struct L1StoragePolicy {
     pub backend: &'static str,
     pub is_default_backend: bool,
     pub auto_detected_existing_backend: bool,
+    /// An existing RocksDB datadir stays on RocksDB where a new one would use EthrexDB.
+    pub keeps_existing_rocksdb: bool,
     pub explicit_mismatch_opt_in: bool,
+    pub explicit_corrupt_opt_in: bool,
     pub data_epoch: Option<String>,
     pub auto_reset_on_mismatch: bool,
     pub auto_reset_on_corrupt: bool,
@@ -151,7 +162,7 @@ pub const fn compiled_default_l1_snap_is_ethrexdb() -> bool {
     ))
 }
 
-/// Returns `true` when automatic zero-SSH snap datadir transitions are eligible by default
+/// Returns `true` when EthrexDB snap datadirs reset by default on a data-epoch change or corruption
 /// (Linux L1 builds only; non-Linux and L2 builds stay opt-in via `ETHREX_AUTO_RESET_ON_MISMATCH=1`).
 pub const fn compiled_linux_l1_auto_transition_supported() -> bool {
     cfg!(all(target_os = "linux", not(feature = "l2")))
@@ -373,18 +384,32 @@ pub fn assess_datadir_transition_readonly(
                     ),
                 });
             }
+            let pure_rust_involved =
+                marker_or_datadir_involves_pure_rust(datadir, &existing_marker, policy.backend)?;
+            if let Some(refusal_reason) = authorize_pure_rust_transition_resume(
+                datadir,
+                &existing_marker,
+                policy.backend,
+                pure_rust_involved,
+                policy.explicit_mismatch_opt_in,
+                policy.explicit_corrupt_opt_in,
+            )? {
+                return Ok(DatadirTransitionAssessment::Refused {
+                    reason: refusal_reason,
+                });
+            }
             let allow_protected_modes = match existing_marker.reset_kind {
                 TransitionKind::Mismatch => policy.explicit_mismatch_opt_in,
                 TransitionKind::Corrupt => false,
             };
-            if marker_mode != "snap" && !allow_protected_modes {
+            if is_reset_protected_mode(marker_mode, allow_protected_modes) {
                 return Ok(DatadirTransitionAssessment::Refused {
                     reason: format!(
                         "interrupted transition marker targets protected mode '{marker_mode}'; startup will refuse automatic resume"
                     ),
                 });
             }
-            if expected.sync_mode != "snap" && !allow_protected_modes {
+            if is_reset_protected_mode(expected.sync_mode, allow_protected_modes) {
                 return Ok(DatadirTransitionAssessment::Refused {
                     reason: format!(
                         "startup will refuse to resume interrupted transition in protected mode '{}'",
@@ -393,9 +418,8 @@ pub fn assess_datadir_transition_readonly(
                 });
             }
 
-            let meta_path = datadir.join(STORAGE_META_FILENAME);
-            match fs::read(&meta_path) {
-                Ok(raw) => {
+            match ethrex_storage::read_datadir_regular_file_safe(datadir, STORAGE_META_FILENAME) {
+                Ok(Some(raw)) => {
                     if let Ok(meta) = serde_json::from_slice::<StorageDatadirMeta>(&raw) {
                         if let Some(meta_cid) = meta.chain_id
                             && meta_cid != expected.chain_id
@@ -423,16 +447,15 @@ pub fn assess_datadir_transition_readonly(
                                     return Ok(DatadirTransitionAssessment::Refused {
                                         reason: format!(
                                             "invalid genesis_hash in storage metadata {}: {err}",
-                                            meta_path.display()
+                                            datadir.join(STORAGE_META_FILENAME).display()
                                         ),
                                     });
                                 }
                                 Ok(_) => {}
                             }
                         }
-                        if !allow_protected_modes
-                            && let Some(prev_mode) = meta.sync_mode.as_deref()
-                            && prev_mode != "snap"
+                        if let Some(prev_mode) = meta.sync_mode.as_deref()
+                            && is_reset_protected_mode(prev_mode, allow_protected_modes)
                         {
                             return Ok(DatadirTransitionAssessment::Refused {
                                 reason: format!(
@@ -443,11 +466,11 @@ pub fn assess_datadir_transition_readonly(
                         }
                     }
                 }
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Ok(None) => {}
                 Err(e) => {
                     return Err(StoreError::Custom(format!(
                         "failed to read storage metadata {} during transition assessment: {e}",
-                        meta_path.display()
+                        datadir.join(STORAGE_META_FILENAME).display()
                     )));
                 }
             }
@@ -518,19 +541,16 @@ pub fn assess_datadir_transition_readonly(
             }
         }
 
-        if let Some(found) = ethrex_storage::store::read_store_schema_version(datadir)?
-            && (found == 0 || found > ethrex_storage::STORE_SCHEMA_VERSION)
-        {
+        let source_backend = interrupted_source_backend(datadir, &existing_marker)?;
+        if let Err(err) = check_known_schema_version(datadir, Some(source_backend)) {
             return Ok(DatadirTransitionAssessment::Refused {
-                reason: format!(
-                    "datadir {} has incompatible DB schema version {found} (expected <= {})",
-                    datadir.display(),
-                    ethrex_storage::STORE_SCHEMA_VERSION
-                ),
+                reason: format!("datadir {} schema check failed: {err}", datadir.display()),
             });
         }
 
-        if let Err(err) = validate_identity_symlinks_for_wipe(datadir) {
+        if let Err(err) = validate_identity_symlinks_for_wipe(datadir)
+            .and_then(|()| preflight_pure_rust_history_entries_readonly(datadir))
+        {
             return Ok(DatadirTransitionAssessment::Refused {
                 reason: format!(
                     "startup will refuse transition wipe in {}: {err}",
@@ -555,10 +575,21 @@ pub fn assess_datadir_transition_readonly(
     // 4) Normal (no transition marker) state & schema check.
     //    Use `inspect_db_schema_version_read_only` (not only `read_store_schema_version`) so
     //    legacy RocksDB markers (`CURRENT` / `MANIFEST-*`) missing `metadata.json` (`NotFoundDBVersion`),
-    //    schema 0, and downgrade (`found > STORE_SCHEMA_VERSION`) are all caught consistently.
+    //    schema 0, and downgrade are all caught consistently.
     let existing_meta = read_storage_meta_checked(datadir)?;
+    let normal_layout = ethrex_storage::inspect_datadir_layout(datadir)?;
     let (existing_backend, existing_epoch, _) = detect_existing_datadir_state(datadir)?;
     let Some(existing_backend) = existing_backend else {
+        // Pure-Rust `Store::new` rejects ANY RocksDB artifact filename (including diagnostic
+        // `LOG` / `IDENTITY`) in the target datadir so zero RocksDB files coexist on disk.
+        if policy.backend == "ethrexdb-pure" && normal_layout.has_rocksdb_files {
+            return Ok(DatadirTransitionAssessment::Refused {
+                reason: format!(
+                    "datadir {} contains RocksDB artifact files (e.g. LOG/IDENTITY/SST) that are incompatible with pure-Rust backend 'ethrexdb-pure'",
+                    datadir.display()
+                ),
+            });
+        }
         if let Err(err) = ethrex_storage::inspect_db_schema_version_read_only(datadir) {
             return Ok(DatadirTransitionAssessment::Refused {
                 reason: format!(
@@ -577,7 +608,9 @@ pub fn assess_datadir_transition_readonly(
                 policy.max_boot_failures,
             )
         {
-            if let Err(err) = validate_identity_symlinks_for_wipe(datadir) {
+            if let Err(err) = validate_identity_symlinks_for_wipe(datadir)
+                .and_then(|()| preflight_pure_rust_history_entries_readonly(datadir))
+            {
                 return Ok(DatadirTransitionAssessment::Refused {
                     reason: format!(
                         "datadir {} reached crash-loop threshold ({prior_failures}/{threshold}), but startup will refuse automatic wipe: {err}",
@@ -600,25 +633,32 @@ pub fn assess_datadir_transition_readonly(
     let epoch_mismatch = existing_epoch.as_deref() != policy.data_epoch.as_deref();
 
     if backend_mismatch || epoch_mismatch {
-        if let Some(found) = ethrex_storage::store::read_store_schema_version(datadir)?
-            && (found == 0 || found > ethrex_storage::STORE_SCHEMA_VERSION)
+        if let Err(err) = check_known_schema_version(datadir, Some(&existing_backend)) {
+            return Ok(DatadirTransitionAssessment::Refused {
+                reason: format!("datadir {} schema check failed: {err}", datadir.display()),
+            });
+        }
+        let pure_rust_evidence = datadir_or_backends_involve_pure_rust(
+            datadir,
+            Some(&existing_backend),
+            policy.backend,
+            existing_meta.as_ref(),
+        )?;
+        if !policy.auto_reset_on_mismatch
+            || (pure_rust_evidence && !policy.explicit_mismatch_opt_in)
         {
             return Ok(DatadirTransitionAssessment::Refused {
                 reason: format!(
-                    "datadir {} has incompatible DB schema version {found} (expected <= {})",
-                    datadir.display(),
-                    ethrex_storage::STORE_SCHEMA_VERSION
-                ),
-            });
-        }
-        if !policy.auto_reset_on_mismatch {
-            return Ok(DatadirTransitionAssessment::Refused {
-                reason: format!(
-                    "datadir {} has existing backend='{existing_backend}' epoch={:?}, mismatching effective backend='{}' epoch={:?} with auto_reset_on_mismatch=false; startup will refuse to open",
+                    "datadir {} has existing backend='{existing_backend}' epoch={:?}, mismatching effective backend='{}' epoch={:?}; startup will refuse to open without explicit auto_reset_on_mismatch authorization. {}",
                     datadir.display(),
                     existing_epoch,
                     policy.backend,
-                    policy.data_epoch
+                    policy.data_epoch,
+                    mismatch_remedy(
+                        &existing_backend,
+                        cfg!(feature = "ethrexdb"),
+                        expected_identity.map(|id| id.sync_mode)
+                    )
                 ),
             });
         }
@@ -628,7 +668,7 @@ pub fn assess_datadir_transition_readonly(
             datadir,
             expected_identity,
             existing_meta.as_ref(),
-            true,
+            Some(&existing_backend),
             policy.explicit_mismatch_opt_in,
             false,
         ) {
@@ -642,7 +682,9 @@ pub fn assess_datadir_transition_readonly(
                 ),
             });
         }
-        if let Err(err) = validate_identity_symlinks_for_wipe(datadir) {
+        if let Err(err) = validate_identity_symlinks_for_wipe(datadir)
+            .and_then(|()| preflight_pure_rust_history_entries_readonly(datadir))
+        {
             return Ok(DatadirTransitionAssessment::Refused {
                 reason: format!(
                     "startup will refuse automatic reset in {}: {err}",
@@ -665,26 +707,33 @@ pub fn assess_datadir_transition_readonly(
 
     // Backend and epoch match (normal open path):
     // 1) Validate schema version via `inspect_db_schema_version_read_only` (catches legacy
-    //    `CURRENT`/`MANIFEST-*` missing `metadata.json`, schema 0, downgrade, and older schemas
-    //    selected for EthrexDB).
-    match ethrex_storage::inspect_db_schema_version_read_only(datadir) {
-        Ok(Some(found))
-            if policy.backend == "ethrexdb" && found < ethrex_storage::STORE_SCHEMA_VERSION =>
-        {
-            return Ok(DatadirTransitionAssessment::Refused {
-                reason: format!(
-                    "datadir {} has older DB schema version {found} (EthrexDB requires schema version {})",
-                    datadir.display(),
-                    ethrex_storage::STORE_SCHEMA_VERSION
-                ),
-            });
-        }
-        Ok(_) => {}
-        Err(err) => {
-            return Ok(DatadirTransitionAssessment::Refused {
-                reason: format!("datadir {} schema check failed: {err}", datadir.display()),
-            });
-        }
+    //    `CURRENT`/`MANIFEST-*` missing `metadata.json`), then against the versions the selected
+    //    backend opens.
+    let schema_check = ethrex_storage::inspect_db_schema_version_read_only(datadir).and_then(
+        |found| match found {
+            Some(found) => ethrex_storage::store::check_schema_version(
+                is_ethrexdb_backend(policy.backend),
+                found,
+            ),
+            None => Ok(()),
+        },
+    );
+    if let Err(err) = schema_check {
+        return Ok(DatadirTransitionAssessment::Refused {
+            reason: format!("datadir {} schema check failed: {err}", datadir.display()),
+        });
+    }
+
+    // Reject orphaned pure-Rust transition trash on normal open (matching Store::open and direct
+    // EthrexDbChainHistory::open).
+    if normal_layout.has_pure_rust_transition_trash {
+        return Ok(DatadirTransitionAssessment::Refused {
+            reason: format!(
+                "datadir {} contains detached pure-Rust transition trash ({}); startup will refuse normal open outside authorized transition recovery",
+                datadir.display(),
+                ethrex_storage::TRANSITION_TRASH_CHAIN_HISTORY_SUBDIR
+            ),
+        });
     }
 
     // 2) Unconditional sidecar `chain_id` guard (mirrors `init_l1:1923-1933`, applies regardless
@@ -708,19 +757,27 @@ pub fn assess_datadir_transition_readonly(
     // Strictly read-only mirror of production's corruption-reset identity gate (requires positive
     // chain_id + genesis_hash verification, rejects contradictory readable identity, enforces
     // protected mode & wipe-symlink checks).
+    let pure_rust_present = datadir_or_backends_involve_pure_rust(
+        datadir,
+        Some(&existing_backend),
+        policy.backend,
+        existing_meta.as_ref(),
+    )?;
     let can_auto_reset_corrupt_open = || -> bool {
         policy.auto_reset_on_corrupt
+            && (!pure_rust_present || policy.explicit_corrupt_opt_in)
             && mode_eligible_for_corrupt_reset
             && verify_identity_before_reset_readonly(
                 datadir,
                 expected_identity,
                 existing_meta.as_ref(),
-                true,
+                Some(&existing_backend),
                 false,
                 true,
             )
             .is_ok()
             && validate_identity_symlinks_for_wipe(datadir).is_ok()
+            && preflight_pure_rust_history_entries_readonly(datadir).is_ok()
     };
 
     let mut stored_genesis: Option<ethrex_common::H256> = None;
@@ -852,7 +909,7 @@ pub fn assess_datadir_transition_readonly(
         //    verdict: empty existing file, < 8192 B, page alignment, EOF-filtered root selection,
         //    physical_root / merkle_root / free-list validation, and pivot recovery retention).
         //    Retains the exact surviving head startup will open for step 5 ancestry validation.
-        let retained_ethrexdb_head = if policy.backend == "ethrexdb" {
+        let retained_ethrexdb_head = if is_ethrexdb_backend(policy.backend) {
             match ethrex_storage::validate_ethrexdb_state_file_readonly(datadir) {
                 ethrex_storage::EthrexDbStateIntegrity::Ok { head } => head,
                 ethrex_storage::EthrexDbStateIntegrity::CorruptResettable { reason } => {
@@ -936,7 +993,9 @@ pub fn assess_datadir_transition_readonly(
                 policy.max_boot_failures,
             )
         {
-            if let Err(err) = validate_identity_symlinks_for_wipe(datadir) {
+            if let Err(err) = validate_identity_symlinks_for_wipe(datadir)
+                .and_then(|()| preflight_pure_rust_history_entries_readonly(datadir))
+            {
                 return Ok(DatadirTransitionAssessment::Refused {
                     reason: format!(
                         "datadir {} reached crash-loop threshold ({prior_failures}/{threshold}), but startup will refuse automatic wipe: {err}",
@@ -956,7 +1015,7 @@ pub fn assess_datadir_transition_readonly(
         // 7) Post-open EthrexDB head reconciliation check (mirrors `initializers.rs:2661` /
         //    `Store::reconcile_v2_head_on_startup`, which runs AFTER crash-loop evaluation and
         //    is NOT wrapped in corrupt-open auto-recovery — errors abort startup deterministically).
-        if policy.backend == "ethrexdb"
+        if is_ethrexdb_backend(policy.backend)
             && let Err(err) = ethrex_storage::validate_v2_reconcile_head_read_only(
                 datadir,
                 retained_ethrexdb_head.map(|(_, n, h, r)| (n, h, r)),
@@ -1001,106 +1060,6 @@ pub fn assess_datadir_transition_readonly(
     }
 
     Ok(DatadirTransitionAssessment::Ready)
-}
-
-/// Strictly read-only mirror of `verify_identity_before_reset` for `ethrex doctor` (never acquires
-/// locks or modifies files on disk).
-fn verify_identity_before_reset_readonly(
-    datadir: &Path,
-    expected_identity: Option<&ExpectedDbIdentity>,
-    existing_meta: Option<&StorageDatadirMeta>,
-    has_populated_db_files: bool,
-    explicit_mismatch_opt_in: bool,
-    allow_corrupt_rocksdb: bool,
-) -> Result<(), StoreError> {
-    let mut verified_chain_id: Option<u64> = None;
-    let mut verified_genesis_hash: Option<ethrex_common::H256> = None;
-
-    if !explicit_mismatch_opt_in
-        && let Some(expected) = expected_identity
-        && expected.sync_mode != "snap"
-    {
-        return Err(StoreError::Custom(format!(
-            "refusing automatic reset in protected mode '{}'",
-            expected.sync_mode
-        )));
-    }
-
-    if let Some(meta) = existing_meta {
-        if !explicit_mismatch_opt_in
-            && let Some(prev_mode) = meta.sync_mode.as_deref()
-            && prev_mode != "snap"
-        {
-            return Err(StoreError::Custom(format!(
-                "datadir {} was initialized in '{prev_mode}' mode; refusing automatic snap transition (set ETHREX_AUTO_RESET_ON_MISMATCH=1 to override)",
-                datadir.display()
-            )));
-        }
-        if let Some(meta_cid) = meta.chain_id {
-            if let Some(expected) = expected_identity
-                && meta_cid != expected.chain_id
-            {
-                return Err(StoreError::IncompatibleChainConfig);
-            }
-            verified_chain_id = Some(meta_cid);
-        }
-        if let Some(meta_ghash_raw) = meta.genesis_hash.as_deref() {
-            let meta_ghash = parse_hex_h256_strict(meta_ghash_raw)?;
-            if let Some(expected) = expected_identity
-                && meta_ghash != expected.genesis_hash
-            {
-                return Err(StoreError::IncompatibleChainConfig);
-            }
-            verified_genesis_hash = Some(meta_ghash);
-        }
-    }
-
-    if let Some(expected) = expected_identity {
-        if ethrex_storage::inspect_db_schema_version_read_only(datadir)?.is_some() {
-            match ethrex_storage::inspect_rocksdb_identity_components_read_only(datadir) {
-                Ok((cid_res, ghash_res)) => {
-                    if let Ok(Some(db_cid)) = &cid_res {
-                        if *db_cid != expected.chain_id {
-                            return Err(StoreError::IncompatibleChainConfig);
-                        }
-                        verified_chain_id = Some(*db_cid);
-                    }
-                    if let Ok(Some(db_ghash)) = &ghash_res {
-                        if *db_ghash != expected.genesis_hash {
-                            return Err(StoreError::IncompatibleChainConfig);
-                        }
-                        verified_genesis_hash = Some(*db_ghash);
-                    }
-                    if let Err(err) = cid_res
-                        && !(allow_corrupt_rocksdb && is_rocksdb_read_only_corruption_error(&err))
-                    {
-                        return Err(err);
-                    }
-                    if let Err(err) = ghash_res
-                        && !(allow_corrupt_rocksdb && is_rocksdb_read_only_corruption_error(&err))
-                    {
-                        return Err(err);
-                    }
-                }
-                Err(err)
-                    if allow_corrupt_rocksdb && is_rocksdb_read_only_corruption_error(&err) => {}
-                Err(err) => return Err(err),
-            }
-        }
-
-        verify_ethrexdb_head_identity(datadir, expected, allow_corrupt_rocksdb, false)?;
-
-        if has_populated_db_files
-            && (verified_chain_id.is_none() || verified_genesis_hash.is_none())
-        {
-            return Err(StoreError::Custom(format!(
-                "cannot positively verify chain_id and genesis_hash of populated datadir {} (chain_id={verified_chain_id:?}, genesis_hash={verified_genesis_hash:?}); refusing automatic reset",
-                datadir.display()
-            )));
-        }
-    }
-
-    Ok(())
 }
 
 pub fn resolve_l1_storage_policy(
@@ -1185,9 +1144,12 @@ pub fn resolve_l1_storage_policy_with_inputs(
 ) -> Result<L1StoragePolicy, StoreError> {
     let explicit_trimmed = explicit_backend.map(str::trim).filter(|s| !s.is_empty());
     let is_default_backend = explicit_trimmed.is_none();
-    let is_l1_snap_production = !is_memory && *syncmode == SyncMode::Snap && !dev;
+    let is_l1_snap_production =
+        !is_memory && matches!(syncmode, SyncMode::Snap | SyncMode::Witness) && !dev;
+    let explicit_mismatch_opt_in = env_auto_reset_on_mismatch == Some(true);
 
     let mut auto_detected_existing_backend = false;
+    let mut keeps_existing_rocksdb = false;
     let mut preserved_existing_epoch: Option<String> = None;
 
     let backend: &'static str = if let Some(raw) = explicit_trimmed {
@@ -1212,10 +1174,37 @@ pub fn resolve_l1_storage_policy_with_inputs(
     } else if is_memory {
         "rocksdb"
     } else if is_l1_snap_production {
-        if compiled_snap_default_ethrexdb {
+        let compiled_default = if compiled_snap_default_ethrexdb {
             "ethrexdb"
         } else {
             "rocksdb"
+        };
+        if path_exists_checked(&datadir.join(TRANSITION_MARKER_FILENAME))? {
+            // An authorized reset was interrupted and its files are partly gone: finish it.
+            compiled_default
+        } else {
+            let (existing_backend, existing_epoch, _) = detect_existing_datadir_state(datadir)?;
+            match existing_backend.as_deref() {
+                // Replacing RocksDB state needs the explicit opt-in.
+                Some("rocksdb") if compiled_default == "rocksdb" || !explicit_mismatch_opt_in => {
+                    auto_detected_existing_backend = true;
+                    keeps_existing_rocksdb = compiled_default != "rocksdb";
+                    preserved_existing_epoch = existing_epoch;
+                    "rocksdb"
+                }
+                // Kept as is, except that a build whose default is EthrexDB asks for its own epoch.
+                // A datadir created with an explicit `--storage-backend ethrexdb` has none, which
+                // is not an older epoch: keep it when the flag is dropped.
+                Some("ethrexdb")
+                    if ethrexdb_compiled
+                        && (compiled_default != "ethrexdb" || existing_epoch.is_none()) =>
+                {
+                    auto_detected_existing_backend = true;
+                    preserved_existing_epoch = existing_epoch;
+                    "ethrexdb"
+                }
+                _ => compiled_default,
+            }
         }
     } else {
         // `--syncmode full` or `--dev` without explicit `--storage-backend`:
@@ -1229,9 +1218,9 @@ pub fn resolve_l1_storage_policy_with_inputs(
             // its recorded epoch.
             let marker = read_transition_marker_strict(datadir)?;
             let target = normalize_persisted_backend_name(&marker.target_backend)?;
-            if target == "ethrexdb" && !ethrexdb_compiled {
+            if is_ethrexdb_backend(target) && !ethrexdb_compiled {
                 return Err(StoreError::Custom(format!(
-                    "interrupted transition marker in {} targets 'ethrexdb', but this binary was compiled without the `ethrexdb` feature",
+                    "interrupted transition marker in {} targets '{target}', but this binary was compiled without the `ethrexdb` feature",
                     datadir.display()
                 )));
             }
@@ -1249,6 +1238,11 @@ pub fn resolve_l1_storage_policy_with_inputs(
                     auto_detected_existing_backend = true;
                     preserved_existing_epoch = existing_epoch;
                     "ethrexdb"
+                }
+                Some("ethrexdb-pure") if ethrexdb_compiled => {
+                    auto_detected_existing_backend = true;
+                    preserved_existing_epoch = existing_epoch;
+                    "ethrexdb-pure"
                 }
                 _ => "rocksdb",
             }
@@ -1272,31 +1266,257 @@ pub fn resolve_l1_storage_policy_with_inputs(
         None => None,
     };
 
-    let default_auto_reset_on_mismatch =
-        linux_l1_auto_transition_supported && is_default_backend && is_l1_snap_production;
-    let auto_reset_on_mismatch =
-        env_auto_reset_on_mismatch.unwrap_or(default_auto_reset_on_mismatch);
-    let explicit_mismatch_opt_in = env_auto_reset_on_mismatch == Some(true);
-
-    // Enable zero-SSH corruption self-heal by default ONLY on implicit default Linux L1
-    // snap-sync `ethrexdb` deployments; explicit `--storage-backend ethrexdb` remains opt-in
-    // via `ETHREX_AUTO_RESET_ON_CORRUPT=1`.
-    let default_auto_reset_on_corrupt = linux_l1_auto_transition_supported
+    // Reset by default (data-epoch change, corruption) ONLY on implicit default Linux L1 snap-sync
+    // `ethrexdb` deployments. RocksDB state never gets here without the opt-in: the backend above
+    // stays `rocksdb`. An explicit `--storage-backend ethrexdb` remains opt-in via
+    // `ETHREX_AUTO_RESET_ON_MISMATCH=1` / `ETHREX_AUTO_RESET_ON_CORRUPT=1`.
+    let default_auto_reset = linux_l1_auto_transition_supported
         && is_default_backend
         && is_l1_snap_production
         && backend == "ethrexdb";
-    let auto_reset_on_corrupt = env_auto_reset_on_corrupt.unwrap_or(default_auto_reset_on_corrupt);
+    // Full-sync (and archive) datadirs are never reset, whatever the operator set.
+    let mismatch_reset_allowed = dev || *syncmode != SyncMode::Full;
+    let auto_reset_on_mismatch =
+        mismatch_reset_allowed && env_auto_reset_on_mismatch.unwrap_or(default_auto_reset);
+    let auto_reset_on_corrupt = env_auto_reset_on_corrupt.unwrap_or(default_auto_reset);
+    let explicit_corrupt_opt_in = env_auto_reset_on_corrupt == Some(true);
 
     Ok(L1StoragePolicy {
         backend,
         is_default_backend,
         auto_detected_existing_backend,
-        explicit_mismatch_opt_in,
+        keeps_existing_rocksdb,
+        explicit_mismatch_opt_in: mismatch_reset_allowed && explicit_mismatch_opt_in,
+        explicit_corrupt_opt_in,
         data_epoch,
         auto_reset_on_mismatch,
         auto_reset_on_corrupt,
         max_boot_failures: max_boot_failures.max(1),
     })
+}
+
+/// Operator notice for a datadir kept on RocksDB ([`L1StoragePolicy::keeps_existing_rocksdb`]),
+/// shared by startup and `ethrex doctor`.
+pub fn existing_rocksdb_kept_notice(datadir: &Path) -> String {
+    format!(
+        "existing RocksDB datadir {} is kept and opened in place: nothing is deleted and no resync is needed. \
+         New Linux L1 snap-sync datadirs use EthrexDB v6. To migrate, start with an empty --datadir, or start once with \
+         ETHREX_AUTO_RESET_ON_MISMATCH=1, which deletes this database (node keys, JWT secret, peers and logs are kept) \
+         and snap-syncs again. A full-sync datadir is never reset this way: one that v35 or later has opened with \
+         --syncmode full, or one from v34 that stores the body of block 1. \
+         To stay on RocksDB without this warning, set --storage-backend rocksdb",
+        datadir.display()
+    )
+}
+
+/// How to open a refused database in place.
+///
+/// It must name the backend. An explicit `--storage-backend` keeps the stored data epoch and turns
+/// the default resets off, while a Linux L1 snap-sync node without it asks for its own epoch and
+/// resets an EthrexDB datadir that has another one.
+fn keep_database_remedy(existing_backend: &str, ethrexdb_compiled: bool) -> String {
+    let build = if is_ethrexdb_backend(existing_backend) && !ethrexdb_compiled {
+        "use an ethrex build compiled with `--features ethrexdb`, such as the Linux L1 release binary or Docker image, and "
+    } else {
+        ""
+    };
+    format!(
+        "To keep this database, {build}start with --storage-backend {existing_backend} and ETHREX_DATA_EPOCH unset \
+         (also `data_epoch` in ethrex.toml)"
+    )
+}
+
+/// What the operator can do about a backend or data-epoch mismatch that startup refused.
+fn mismatch_remedy(
+    existing_backend: &str,
+    ethrexdb_compiled: bool,
+    sync_mode: Option<&str>,
+) -> String {
+    let keep = keep_database_remedy(existing_backend, ethrexdb_compiled);
+    let migrate = if sync_mode == Some("full") {
+        "Full-sync datadirs are never reset automatically: to migrate, use an empty --datadir or run `ethrex removedb`"
+    } else {
+        "To migrate, use an empty --datadir, or start once with ETHREX_AUTO_RESET_ON_MISMATCH=1 to delete this database and resync"
+    };
+    format!("{keep}. {migrate}")
+}
+
+/// Whether a datadir of this sync mode is off limits to an automatic reset. `full` always is;
+/// other non-snap modes need the explicit mismatch opt-in.
+fn is_reset_protected_mode(mode: &str, explicit_mismatch_opt_in: bool) -> bool {
+    mode == "full" || (mode != "snap" && !explicit_mismatch_opt_in)
+}
+
+/// Refusal for a datadir whose recorded sync mode is protected ([`is_reset_protected_mode`]).
+fn protected_datadir_error(datadir: &Path, existing_backend: &str, prev_mode: &str) -> StoreError {
+    let keep = keep_database_remedy(existing_backend, cfg!(feature = "ethrexdb"));
+    let migrate = if prev_mode == "full" {
+        "Full-sync datadirs are never reset automatically: to migrate, use an empty --datadir or run `ethrex removedb`"
+    } else {
+        "To delete it and resync, set ETHREX_AUTO_RESET_ON_MISMATCH=1"
+    };
+    StoreError::Custom(format!(
+        "datadir {} was initialized in '{prev_mode}' mode; refusing automatic snap transition. {keep}. {migrate}",
+        datadir.display()
+    ))
+}
+
+/// Refusal for a RocksDB datadir without a recorded sync mode that has the full block history.
+fn full_history_datadir_error(datadir: &Path) -> StoreError {
+    StoreError::Custom(format!(
+        "datadir {} has no recorded sync mode, but it stores the body of block 1, so it has the full block history, \
+         as full-sync and archive nodes do; refusing automatic reset. {}. \
+         To migrate, use an empty --datadir or run `ethrex removedb`",
+        datadir.display(),
+        keep_database_remedy("rocksdb", cfg!(feature = "ethrexdb"))
+    ))
+}
+
+/// Refuses to reset a datadir with schema version 0 or one newer than this binary knows for the
+/// backend that wrote it.
+///
+/// RocksDB datadirs stop at `STORE_SCHEMA_VERSION`. EthrexDB ones already use the next number, but
+/// a RocksDB datadir that has it was written by a later release.
+fn check_known_schema_version(
+    datadir: &Path,
+    existing_backend: Option<&str>,
+) -> Result<(), StoreError> {
+    let expected = if existing_backend.is_some_and(is_ethrexdb_backend) {
+        ethrex_storage::ETHREXDB_STORE_SCHEMA_VERSION
+    } else {
+        ethrex_storage::STORE_SCHEMA_VERSION
+    };
+    match ethrex_storage::store::read_store_schema_version(datadir)? {
+        Some(found) if !(1..=expected).contains(&found) => {
+            Err(StoreError::IncompatibleDBVersion { found, expected })
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Returns `true` for any EthrexDB-backed L1 storage engine (`"ethrexdb"` hybrid or
+/// `"ethrexdb-pure"` zero-RocksDB pure-Rust).
+pub fn is_ethrexdb_backend(backend: &str) -> bool {
+    matches!(backend, "ethrexdb" | "ethrexdb-pure")
+}
+
+/// Returns `true` when either side of a backend transition is the opt-in `"ethrexdb-pure"`
+/// backend. Implicit default snap-sync auto-transitions MUST NEVER silently wipe an
+/// `"ethrexdb-pure"` datadir (or wipe another datadir into `"ethrexdb-pure"`) without explicit
+/// operator opt-in (`ETHREX_AUTO_RESET_ON_MISMATCH=1` or `[storage.self_heal]
+/// auto_reset_on_mismatch = true`).
+fn backend_transition_involves_pure_rust(existing: Option<&str>, requested: &str) -> bool {
+    existing == Some("ethrexdb-pure") || requested == "ethrexdb-pure"
+}
+
+/// Returns `true` if `datadir` contains any pure-Rust history/staging/trash directories or
+/// persisted `ethrexdb-pure` storage metadata, propagating all filesystem enumeration and
+/// lock-safe read errors.
+pub fn datadir_has_pure_rust_evidence(datadir: &Path) -> Result<bool, StoreError> {
+    if let Some(raw) =
+        ethrex_storage::read_datadir_regular_file_safe(datadir, STORAGE_META_FILENAME)?
+        && let Ok(meta) = serde_json::from_slice::<StorageDatadirMeta>(&raw)
+        && meta.backend.trim().eq_ignore_ascii_case("ethrexdb-pure")
+    {
+        return Ok(true);
+    }
+    let entries = match fs::read_dir(datadir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => {
+            return Err(StoreError::Custom(format!(
+                "failed to enumerate {} while checking pure-Rust evidence: {e}",
+                datadir.display()
+            )));
+        }
+    };
+    for entry in entries {
+        let entry = entry.map_err(|e| {
+            StoreError::Custom(format!(
+                "failed to read entry in {} while checking pure-Rust evidence: {e}",
+                datadir.display()
+            ))
+        })?;
+        if let Some(name) = entry.file_name().to_str()
+            && (name == ethrex_storage::CHAIN_HISTORY_SUBDIR
+                || name == ethrex_storage::TRANSITION_TRASH_CHAIN_HISTORY_SUBDIR
+                || ethrex_storage::is_pure_rust_history_init_dirname(name))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn datadir_or_backends_involve_pure_rust(
+    datadir: &Path,
+    existing_backend: Option<&str>,
+    requested_backend: &str,
+    existing_meta: Option<&StorageDatadirMeta>,
+) -> Result<bool, StoreError> {
+    if backend_transition_involves_pure_rust(existing_backend, requested_backend)
+        || existing_meta.is_some_and(|m| m.backend == "ethrexdb-pure")
+    {
+        return Ok(true);
+    }
+    datadir_has_pure_rust_evidence(datadir)
+}
+
+/// Returns `true` if ANY side of an interrupted transition (the marker's recorded `source_backend`
+/// or `target_backend`, the current `requested_backend`, surviving storage metadata, or surviving
+/// pure-Rust history/staging/trash directories on disk) is `"ethrexdb-pure"`.
+fn marker_or_datadir_involves_pure_rust(
+    datadir: &Path,
+    marker: &TransitionMarker,
+    requested_backend: &str,
+) -> Result<bool, StoreError> {
+    let target = normalize_persisted_backend_name(&marker.target_backend)?;
+    if backend_transition_involves_pure_rust(Some(target), requested_backend) {
+        return Ok(true);
+    }
+    if let Some(src_raw) = marker.source_backend.as_deref()
+        && normalize_persisted_backend_name(src_raw)? == "ethrexdb-pure"
+    {
+        return Ok(true);
+    }
+    datadir_has_pure_rust_evidence(datadir)
+}
+
+/// Shared authorization predicate used by BOTH startup and `ethrex doctor` for interrupted
+/// transition markers involving `ethrexdb-pure`: requires explicit operator opt-in regardless of
+/// whether the marker kind is `Mismatch` (`explicit_mismatch_opt_in`) or `Corrupt`
+/// (`explicit_corrupt_opt_in`), and forbids silent retargeting without `explicit_mismatch_opt_in`.
+fn authorize_pure_rust_transition_resume(
+    datadir: &Path,
+    marker: &TransitionMarker,
+    requested_backend: &str,
+    pure_rust_involved: bool,
+    explicit_mismatch_opt_in: bool,
+    explicit_corrupt_opt_in: bool,
+) -> Result<Option<String>, StoreError> {
+    if !pure_rust_involved {
+        return Ok(None);
+    }
+    let marker_target = normalize_persisted_backend_name(&marker.target_backend)?;
+    if marker_target != requested_backend && !explicit_mismatch_opt_in {
+        return Ok(Some(format!(
+            "interrupted transition marker in {} targets backend '{marker_target}', which conflicts with requested backend '{requested_backend}'; refusing to silently retarget without explicit auto_reset_on_mismatch authorization",
+            datadir.display()
+        )));
+    }
+    match marker.reset_kind {
+        TransitionKind::Mismatch if !explicit_mismatch_opt_in => Ok(Some(format!(
+            "interrupted mismatch transition marker in {} involves opt-in backend 'ethrexdb-pure' (marker source={:?}, target='{marker_target}', requested='{requested_backend}'); refusing automatic resume without explicit auto_reset_on_mismatch authorization",
+            datadir.display(),
+            marker.source_backend
+        ))),
+        TransitionKind::Corrupt if !explicit_corrupt_opt_in => Ok(Some(format!(
+            "interrupted corrupt transition marker in {} involves opt-in backend 'ethrexdb-pure' (marker source={:?}, target='{marker_target}', requested='{requested_backend}'); refusing automatic resume without explicit auto_reset_on_corrupt authorization",
+            datadir.display(),
+            marker.source_backend
+        ))),
+        _ => Ok(None),
+    }
 }
 
 /// Strictly validates a persisted storage backend identifier from on-disk metadata or transition
@@ -1308,9 +1528,11 @@ fn normalize_persisted_backend_name(raw: &str) -> Result<&'static str, StoreErro
         Ok("rocksdb")
     } else if trimmed.eq_ignore_ascii_case("ethrexdb") {
         Ok("ethrexdb")
+    } else if trimmed.eq_ignore_ascii_case("ethrexdb-pure") {
+        Ok("ethrexdb-pure")
     } else {
         Err(StoreError::Custom(format!(
-            "invalid persisted storage backend '{raw}'; expected 'rocksdb' or 'ethrexdb'"
+            "invalid persisted storage backend '{raw}'; expected 'rocksdb', 'ethrexdb', or 'ethrexdb-pure'"
         )))
     }
 }
@@ -1320,8 +1542,9 @@ pub fn normalize_storage_backend_name(raw: Option<&str>) -> Result<&'static str,
         None => Ok("rocksdb"),
         Some(v) if v.eq_ignore_ascii_case("rocksdb") => Ok("rocksdb"),
         Some(v) if v.eq_ignore_ascii_case("ethrexdb") => Ok("ethrexdb"),
+        Some(v) if v.eq_ignore_ascii_case("ethrexdb-pure") => Ok("ethrexdb-pure"),
         Some(other) => Err(StoreError::Custom(format!(
-            "unknown storage backend '{other}'; expected 'rocksdb' or 'ethrexdb'"
+            "unknown storage backend '{other}'; expected 'rocksdb', 'ethrexdb', or 'ethrexdb-pure'"
         ))),
     }
 }
@@ -1363,7 +1586,10 @@ fn atomic_write_json<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
         std::process::id()
     );
     let tmp = path.with_file_name(tmp_name);
-    let mut file = File::create(&tmp)?;
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)?;
     io::Write::write_all(&mut file, &bytes)?;
     file.sync_all()?;
     drop(file);
@@ -1376,8 +1602,8 @@ fn atomic_write_json<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
 
 pub fn read_storage_meta_checked(datadir: &Path) -> Result<Option<StorageDatadirMeta>, StoreError> {
     let path = datadir.join(STORAGE_META_FILENAME);
-    match fs::read(&path) {
-        Ok(raw) => {
+    match ethrex_storage::read_datadir_regular_file_safe(datadir, STORAGE_META_FILENAME) {
+        Ok(Some(raw)) => {
             let mut meta: StorageDatadirMeta = serde_json::from_slice(&raw).map_err(|e| {
                 StoreError::Custom(format!(
                     "failed to parse storage metadata {}: {e} (refusing automatic mismatch reset)",
@@ -1398,7 +1624,7 @@ pub fn read_storage_meta_checked(datadir: &Path) -> Result<Option<StorageDatadir
             }
             Ok(Some(meta))
         }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Ok(None) => Ok(None),
         Err(e) => Err(StoreError::Custom(format!(
             "failed to read storage metadata {}: {e} (refusing automatic mismatch reset)",
             path.display()
@@ -1420,8 +1646,9 @@ pub fn write_storage_meta(datadir: &Path, meta: &StorageDatadirMeta) -> Result<(
 }
 
 pub fn read_boot_failure_state(datadir: &Path) -> BootFailureState {
-    fs::read(datadir.join(BOOT_FAILURES_FILENAME))
+    ethrex_storage::read_datadir_regular_file_safe(datadir, BOOT_FAILURES_FILENAME)
         .ok()
+        .flatten()
         .and_then(|raw| serde_json::from_slice(&raw).ok())
         .unwrap_or_default()
 }
@@ -1483,87 +1710,43 @@ fn path_exists_checked(path: &Path) -> Result<bool, StoreError> {
     })
 }
 
-fn is_rocksdb_presence_filename(name: &str) -> bool {
-    if is_protected_operator_filename(name) || is_l2_artifact_name(name) {
-        return false;
-    }
-    matches!(name, "CURRENT" | "metadata.json" | "store_metadata.json")
-        || name
-            .strip_prefix("MANIFEST-")
-            .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
-        || name
-            .strip_prefix("OPTIONS-")
-            .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
-        || is_numeric_stem_with_suffix(name, ".sst")
-        || is_numeric_stem_with_suffix(name, ".ldb")
-        || is_numeric_stem_with_suffix(name, ".log")
-}
-
 /// Infers the active storage backend and data epoch present in `datadir`.
-/// Disk reality (EthrexDB state/manifest/staging files, then RocksDB files) takes precedence over
-/// stale metadata files. Propagates directory-enumeration, stat, and metadata read/parse errors so
-/// transient filesystem or metadata failures can NEVER be mistaken for a backend/epoch mismatch
-/// and trigger a wipe.
+/// Delegates to the centralized, fallible, no-follow [`ethrex_storage::inspect_datadir_layout`]
+/// classifier so startup, self-heal, doctor, offline commands, L2, and `Store::open` enforce
+/// identical layout rules.
 pub fn detect_existing_datadir_state(
     datadir: &Path,
 ) -> Result<(Option<String>, Option<String>, bool), StoreError> {
     let meta = read_storage_meta_checked(datadir)?;
     let meta_present = meta.is_some();
-    let (has_ethrexdb_files, has_rocksdb_files) = match fs::read_dir(datadir) {
-        Ok(entries) => {
-            let mut found_ethrexdb = false;
-            let mut found_rocksdb = false;
-            for entry in entries {
-                let entry = entry.map_err(|e| {
-                    StoreError::Custom(format!(
-                        "failed to enumerate entry in {} during backend detection: {e} (refusing automatic mismatch reset)",
-                        datadir.display()
-                    ))
-                })?;
-                let Some(name) = entry.file_name().to_str().map(str::to_string) else {
-                    continue;
-                };
-                if ethrex_storage::is_ethrexdb_presence_filename(&name) {
-                    let file_type = entry.file_type().map_err(|e| {
-                        StoreError::Custom(format!(
-                            "failed to stat {} during backend detection: {e} (refusing automatic mismatch reset)",
-                            entry.path().display()
-                        ))
-                    })?;
-                    if file_type.is_dir() {
-                        return Err(StoreError::Custom(format!(
-                            "datadir {} contains unexpected directory '{}' conflicting with an EthrexDB state filename (refusing automatic mismatch reset)",
-                            datadir.display(),
-                            name
-                        )));
-                    }
-                    found_ethrexdb = true;
-                } else if is_rocksdb_presence_filename(&name) {
-                    let file_type = entry.file_type().map_err(|e| {
-                        StoreError::Custom(format!(
-                            "failed to stat {} during backend detection: {e} (refusing automatic mismatch reset)",
-                            entry.path().display()
-                        ))
-                    })?;
-                    if !file_type.is_dir() {
-                        found_rocksdb = true;
-                    }
-                }
-            }
-            (found_ethrexdb, found_rocksdb)
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => (false, false),
-        Err(e) => {
-            return Err(StoreError::Custom(format!(
-                "failed to read datadir {} during backend detection: {e} (refusing automatic mismatch reset)",
-                datadir.display()
-            )));
-        }
-    };
+    let layout = ethrex_storage::inspect_datadir_layout(datadir).map_err(|e| {
+        StoreError::Custom(format!(
+            "backend detection failed for {} ({e}) (refusing automatic mismatch reset)",
+            datadir.display()
+        ))
+    })?;
 
-    let backend = if has_ethrexdb_files {
-        Some("ethrexdb".to_string())
-    } else if has_rocksdb_files {
+    if meta.as_ref().is_some_and(|m| m.backend == "ethrexdb-pure") && layout.has_rocksdb_files {
+        return Err(StoreError::Custom(format!(
+            "datadir {} has persisted pure-Rust storage metadata alongside RocksDB artifacts (refusing ambiguous backend classification)",
+            datadir.display()
+        )));
+    }
+
+    let backend = if layout.has_any_pure_rust() {
+        Some("ethrexdb-pure".to_string())
+    } else if layout.has_ethrexdb_files {
+        if meta.as_ref().is_some_and(|m| m.backend == "ethrexdb-pure") {
+            Some("ethrexdb-pure".to_string())
+        } else {
+            Some("ethrexdb".to_string())
+        }
+    } else if layout.has_substantive_rocksdb_files {
+        Some(match meta.as_ref().map(|m| m.backend.as_str()) {
+            Some("ethrexdb") => "ethrexdb".to_string(),
+            _ => "rocksdb".to_string(),
+        })
+    } else if layout.has_schema_metadata {
         Some(
             meta.as_ref()
                 .map(|m| m.backend.clone())
@@ -1686,11 +1869,6 @@ fn is_protected_operator_filename(name: &str) -> bool {
                 .is_some_and(is_two_dot_separated_digits)
 }
 
-fn is_numeric_stem_with_suffix(name: &str, suffix: &str) -> bool {
-    name.strip_suffix(suffix)
-        .is_some_and(|stem| !stem.is_empty() && stem.bytes().all(|b| b.is_ascii_digit()))
-}
-
 fn is_wipeable_db_file(name: &str) -> bool {
     // Preserve `<datadir>/LOCK` (the native RocksDB writer lock inode) alongside
     // `.ethrex_datadir.lock` and `.ethrex_transition_in_progress` so our held
@@ -1729,22 +1907,11 @@ fn is_wipeable_db_file(name: &str) -> bool {
             .strip_prefix(".ethrexdb_io_probe.")
             .is_some_and(is_two_dot_separated_digits)
         || is_warm_start_temp_filename(name)
-        || name
-            .strip_prefix("MANIFEST-")
-            .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
-        || name
-            .strip_prefix("OPTIONS-")
-            .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
-        || name
-            .strip_prefix("LOG.old.")
-            .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
-        // Strictly numeric RocksDB data/WAL/blob/temp segments so unrelated operator files
-        // sharing an extension (e.g. `peers.blob`, `ethrex_YYYY-MM-DD.log`) are NEVER touched.
-        || is_numeric_stem_with_suffix(name, ".sst")
-        || is_numeric_stem_with_suffix(name, ".log")
-        || is_numeric_stem_with_suffix(name, ".blob")
-        || is_numeric_stem_with_suffix(name, ".dbtmp")
-        || is_numeric_stem_with_suffix(name, ".ldb")
+        // Exact shared RocksDB artifact grammar (`CURRENT`, `IDENTITY`, `LOG`, `LOG.old.<digits>`,
+        // `MANIFEST-<digits>`, `OPTIONS-<digits>`, and numeric `.sst`/`.log`/`.blob`/`.dbtmp`/
+        // `.ldb`) so detection and deletion can NEVER disagree and operator backups like
+        // `LOG.old.backup` or `peers.blob` are never touched.
+        || ethrex_storage::is_rocksdb_artifact_filename(name)
 }
 
 fn is_wipeable_db_dir(name: &str) -> bool {
@@ -1762,7 +1929,10 @@ fn is_wipeable_db_dir(name: &str) -> bool {
             | "state_trie_leaves_snapshots"
             | "temp_acc_dir"
             | "temp_storage_dir"
-    ) || ethrex_p2p::sync::is_retired_staging_trash_name(name)
+    ) || name == ethrex_storage::CHAIN_HISTORY_SUBDIR
+        || name == ethrex_storage::TRANSITION_TRASH_CHAIN_HISTORY_SUBDIR
+        || ethrex_storage::is_pure_rust_history_init_dirname(name)
+        || ethrex_p2p::sync::is_retired_staging_trash_name(name)
 }
 
 /// Removes ONLY database, EthrexDB, and snap-sync state artifacts inside `lock.datadir()`,
@@ -1942,14 +2112,133 @@ fn validate_identity_symlinks_for_wipe(datadir: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn wipe_db_state_preserving_identity(
+/// Lock-free diagnostic preflight of reserved pure-Rust history entries AND managed CodeSlab
+/// structural invariants (`ethrexdb.code` / `code.slab`: regular file, no symlink, `nlink == 1`),
+/// used by `ethrex doctor` so read-only transition assessments mirror destructive preflights
+/// without acquiring any exclusive `flock` locks.
+fn preflight_pure_rust_history_entries_readonly(datadir: &Path) -> io::Result<()> {
+    let entries = match fs::read_dir(datadir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        if name == ethrex_storage::CHAIN_HISTORY_SUBDIR
+            || name == ethrex_storage::TRANSITION_TRASH_CHAIN_HISTORY_SUBDIR
+            || ethrex_storage::is_pure_rust_history_init_dirname(&name)
+        {
+            ethrex_storage::validate_pure_rust_history_dir_readonly(datadir, &name)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+        }
+    }
+    for slab_name in [ethrex_storage::ETHREXDB_CODE_FILENAME, "code.slab"] {
+        let slab_path = datadir.join(slab_name);
+        match fs::symlink_metadata(&slab_path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!(
+                            "refusing wipe: managed CodeSlab {} is a symlink or non-regular file",
+                            slab_path.display()
+                        ),
+                    ));
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt as _;
+                    if meta.nlink() != 1 {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!(
+                                "refusing wipe: managed CodeSlab {} is hard-linked (nlink={})",
+                                slab_path.display(),
+                                meta.nlink()
+                            ),
+                        ));
+                    }
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
+}
+
+/// Preflights every reserved pure-Rust history (`chain_history`,
+/// `.ethrex_transition_trash_chain_history`, and `.chain_history.init.*`) entry under `datadir`
+/// BEFORE marker publication and BEFORE any file is deleted, refusing symlinks, non-directories,
+/// non-private staging modes, hard links, actively locked files, or unrecognized operator files.
+fn preflight_pure_rust_history_entries_for_wipe(datadir: &Path) -> io::Result<()> {
+    let entries = match fs::read_dir(datadir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        if name == ethrex_storage::CHAIN_HISTORY_SUBDIR
+            || name == ethrex_storage::TRANSITION_TRASH_CHAIN_HISTORY_SUBDIR
+            || ethrex_storage::is_pure_rust_history_init_dirname(&name)
+        {
+            ethrex_storage::validate_pure_rust_history_dir_for_wipe(datadir, &name)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+        }
+    }
+    Ok(())
+}
+
+fn lock_managed_slabs_before_wipe(
+    datadir: &Path,
+    native_rocks_lock: &ethrex_storage::RocksDbNativeLockGuard,
+) -> Result<Vec<ethrex_storage::LockedManagedSlab>, StoreError> {
+    let mut slabs = Vec::new();
+    for slab_name in [ethrex_storage::ETHREXDB_CODE_FILENAME, "code.slab"] {
+        if let Some(locked) = native_rocks_lock.lock_managed_slab_for_unlink(datadir, slab_name)? {
+            slabs.push(locked);
+        }
+    }
+    Ok(slabs)
+}
+
+fn wipe_db_state_preserving_identity_with_slabs(
     lock: &DatadirLock,
-    _native_rocks_lock: &ethrex_storage::RocksDbNativeLockGuard,
+    native_rocks_lock: &ethrex_storage::RocksDbNativeLockGuard,
+    prelocked_slabs: Option<Vec<ethrex_storage::LockedManagedSlab>>,
 ) -> io::Result<()> {
     let datadir = lock.datadir();
-    // Final safety check immediately before deleting anything (covering BOTH automatic transitions
-    // AND explicit `removedb`).
+    // Final safety checks immediately before deleting anything (covering BOTH automatic
+    // transitions AND explicit `removedb`): verify the locked datadir `(dev, ino)` identity,
+    // identity symlink safety, pure-Rust history directory ownership, AND managed CodeSlab
+    // exclusive ownership BEFORE a single file is deleted!
+    native_rocks_lock
+        .verify_datadir_identity(datadir)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
     validate_identity_symlinks_for_wipe(datadir)?;
+    preflight_pure_rust_history_entries_for_wipe(datadir)?;
+    let locked_slabs = match prelocked_slabs {
+        Some(slabs) => slabs,
+        None => lock_managed_slabs_before_wipe(datadir, native_rocks_lock)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?,
+    };
+
+    // Remove any validated leftover transition trash directory from a prior interrupted wipe first,
+    // strictly relative to the guard's pinned `datadir_fd`.
+    native_rocks_lock
+        .remove_pure_rust_history_dir_safe(
+            datadir,
+            ethrex_storage::TRANSITION_TRASH_CHAIN_HISTORY_SUBDIR,
+        )
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+
     let entries = match fs::read_dir(datadir) {
         Ok(entries) => entries,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -1963,9 +2252,24 @@ fn wipe_db_state_preserving_identity(
         };
         let file_type = entry.file_type()?;
         if file_type.is_dir() {
-            if is_wipeable_db_dir(&name) {
+            if name == ethrex_storage::CHAIN_HISTORY_SUBDIR
+                || name == ethrex_storage::TRANSITION_TRASH_CHAIN_HISTORY_SUBDIR
+                || ethrex_storage::is_pure_rust_history_init_dirname(&name)
+            {
+                // Route ALL THREE reserved pure-Rust directory forms exclusively through the
+                // pinned-descriptor validated remover (never generic `remove_dir_all`).
+                native_rocks_lock
+                    .remove_pure_rust_history_dir_safe(datadir, &name)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+            } else if is_wipeable_db_dir(&name) {
                 fs::remove_dir_all(&path)?;
             }
+        } else if matches!(
+            name.as_str(),
+            ethrex_storage::ETHREXDB_CODE_FILENAME | "code.slab"
+        ) {
+            // Unlinked exclusively via the pre-locked `LockedManagedSlab` guards below so a
+            // locked or hard-linked slab fails BEFORE deleting any history or DB files.
         } else if is_wipeable_db_file(&name)
             && let Err(err) = fs::remove_file(&path)
             && err.kind() != io::ErrorKind::NotFound
@@ -1973,24 +2277,67 @@ fn wipe_db_state_preserving_identity(
             return Err(err);
         }
     }
+    for slab in locked_slabs {
+        slab.unlink(native_rocks_lock, datadir)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+    }
     Ok(())
 }
 
-/// Removes database state for an **explicit** operator `ethrex removedb` / `--removedb` / L2
-/// `--dev` command: acquires RocksDB's native `LOCK` first (refusing to erase a database held by
-/// an older running node), deletes L1 DB state, L2 `rollup_store*` / `checkpoint_batch_*`
-/// artifacts, and any stranded `.ethrex_transition_in_progress` marker, while strictly preserving
-/// node identity, secrets (`jwt.hex`, `node.key`, `nodekey`, `node_config.json`, `peers*`,
-/// `ethrex_*.log`), and `.ethrex_datadir.lock`.
-pub fn wipe_db_state_for_explicit_removedb(lock: &DatadirLock) -> Result<(), StoreError> {
+/// Pre-acquired native lock + exclusive managed CodeSlab guards for explicit `removedb` / L2 dev
+/// cleanup so multi-target callers validate and lock EVERY target before deleting a single file.
+pub struct ExplicitRemoveDbGuards {
+    native_lock: ethrex_storage::RocksDbNativeLockGuard,
+    locked_slabs: Vec<ethrex_storage::LockedManagedSlab>,
+}
+
+/// Acquires native RocksDB `LOCK` ownership AND exclusive locks on any managed CodeSlabs, and
+/// completes all destructive preflight checks (datadir identity, identity symlink safety,
+/// pure-Rust history ownership) WITHOUT deleting any files yet.
+pub fn preflight_explicit_removedb(
+    lock: &DatadirLock,
+) -> Result<ExplicitRemoveDbGuards, StoreError> {
     let datadir = lock.datadir();
-    let native_rocks_lock = ethrex_storage::acquire_rocksdb_native_lock_guard(datadir)?;
-    wipe_db_state_preserving_identity(lock, &native_rocks_lock).map_err(|e| {
+    let native_lock = ethrex_storage::acquire_rocksdb_native_lock_guard(datadir)?;
+    native_lock.verify_datadir_identity(datadir)?;
+    validate_identity_symlinks_for_wipe(datadir).map_err(|e| {
         StoreError::Custom(format!(
-            "failed to remove database state at {}: {e}",
+            "refusing explicit removedb on {}: {e}",
             datadir.display()
         ))
     })?;
+    preflight_pure_rust_history_entries_for_wipe(datadir).map_err(|e| {
+        StoreError::Custom(format!(
+            "refusing explicit removedb on {}: {e}",
+            datadir.display()
+        ))
+    })?;
+    let locked_slabs = lock_managed_slabs_before_wipe(datadir, &native_lock)?;
+    Ok(ExplicitRemoveDbGuards {
+        native_lock,
+        locked_slabs,
+    })
+}
+
+/// Removes database state for an **explicit** operator `ethrex removedb` / `--removedb` / L2
+/// `--dev` command using already-acquired `&DatadirLock` and [`ExplicitRemoveDbGuards`].
+pub fn wipe_db_state_for_explicit_removedb_with_guards(
+    lock: &DatadirLock,
+    guards: ExplicitRemoveDbGuards,
+) -> Result<(), StoreError> {
+    let datadir = lock.datadir();
+    let ExplicitRemoveDbGuards {
+        native_lock,
+        locked_slabs,
+    } = guards;
+    wipe_db_state_preserving_identity_with_slabs(lock, &native_lock, Some(locked_slabs)).map_err(
+        |e| {
+            StoreError::Custom(format!(
+                "failed to remove database state at {}: {e}",
+                datadir.display()
+            ))
+        },
+    )?;
     let entries = match fs::read_dir(datadir) {
         Ok(entries) => Some(entries),
         Err(err) if err.kind() == io::ErrorKind::NotFound => None,
@@ -2046,24 +2393,38 @@ pub fn wipe_db_state_for_explicit_removedb(lock: &DatadirLock) -> Result<(), Sto
                 }
             }
         }
-        fsync_dir(datadir).map_err(|e| {
-            StoreError::Custom(format!(
-                "failed to fsync datadir {} after explicit removedb: {e}",
-                datadir.display()
-            ))
-        })?;
+        native_lock.fsync_datadir()?;
     }
     Ok(())
 }
 
+/// Removes database state for an **explicit** operator `ethrex removedb` / `--removedb` / L2
+/// `--dev` command: acquires RocksDB's native `LOCK` + managed CodeSlab locks first (refusing to
+/// erase a database held by an older running node or active slab writer), deletes L1 DB state, L2
+/// `rollup_store*` / `checkpoint_batch_*` artifacts, and any stranded
+/// `.ethrex_transition_in_progress` marker, while strictly preserving node identity, secrets
+/// (`jwt.hex`, `node.key`, `nodekey`, `node_config.json`, `peers*`, `ethrex_*.log`), and
+/// `.ethrex_datadir.lock`.
+pub fn wipe_db_state_for_explicit_removedb(lock: &DatadirLock) -> Result<(), StoreError> {
+    let guards = preflight_explicit_removedb(lock)?;
+    wipe_db_state_for_explicit_removedb_with_guards(lock, guards)
+}
+
 fn read_transition_marker_strict(datadir: &Path) -> Result<TransitionMarker, StoreError> {
     let marker_path = datadir.join(TRANSITION_MARKER_FILENAME);
-    let raw = fs::read(&marker_path).map_err(|e| {
-        StoreError::Custom(format!(
-            "failed to read transition marker {}: {e} (refusing recovery)",
-            marker_path.display()
-        ))
-    })?;
+    let raw = ethrex_storage::read_datadir_regular_file_safe(datadir, TRANSITION_MARKER_FILENAME)
+        .map_err(|e| {
+            StoreError::Custom(format!(
+                "failed to read transition marker {}: {e} (refusing recovery)",
+                marker_path.display()
+            ))
+        })?
+        .ok_or_else(|| {
+            StoreError::Custom(format!(
+                "transition marker {} disappeared during recovery read",
+                marker_path.display()
+            ))
+        })?;
     let marker: TransitionMarker = serde_json::from_slice(&raw).map_err(|e| {
         StoreError::Custom(format!(
             "failed to parse transition marker {}: {e} (refusing recovery)",
@@ -2078,14 +2439,39 @@ fn read_transition_marker_strict(datadir: &Path) -> Result<TransitionMarker, Sto
         )));
     }
     let _ = normalize_persisted_backend_name(&marker.target_backend)?;
+    if let Some(src) = marker.source_backend.as_deref() {
+        let _ = normalize_persisted_backend_name(src)?;
+    }
     Ok(marker)
 }
 
+/// Backend of the database that an interrupted transition was deleting.
+fn interrupted_source_backend(
+    datadir: &Path,
+    marker: &TransitionMarker,
+) -> Result<&'static str, StoreError> {
+    match marker.source_backend.as_deref() {
+        Some(raw) => normalize_persisted_backend_name(raw),
+        None if path_exists_checked(&datadir.join(ethrex_storage::ETHREXDB_STATE_FILENAME))? => {
+            Ok("ethrexdb")
+        }
+        None => Ok("rocksdb"),
+    }
+}
+
 /// Reads and validates an existing `.ethrex_transition_in_progress` marker and returns its
-/// normalized target storage backend (`"rocksdb"` or `"ethrexdb"`).
-pub fn read_transition_marker_target_backend(datadir: &Path) -> Result<&'static str, StoreError> {
+/// normalized `(source_backend, target_backend)` pair.
+pub fn read_transition_marker_backends(
+    datadir: &Path,
+) -> Result<(Option<&'static str>, &'static str), StoreError> {
     let marker = read_transition_marker_strict(datadir)?;
-    normalize_persisted_backend_name(&marker.target_backend)
+    let src = marker
+        .source_backend
+        .as_deref()
+        .map(normalize_persisted_backend_name)
+        .transpose()?;
+    let target = normalize_persisted_backend_name(&marker.target_backend)?;
+    Ok((src, target))
 }
 
 /// Returns `true` when `datadir` and the current `expected_sync_mode` are eligible for automatic
@@ -2214,7 +2600,7 @@ fn verify_identity_before_reset(
     _native_rocks_lock: &ethrex_storage::RocksDbNativeLockGuard,
     expected_identity: Option<&ExpectedDbIdentity>,
     existing_meta: Option<&StorageDatadirMeta>,
-    has_populated_db_files: bool,
+    existing_backend: Option<&str>,
     explicit_mismatch_opt_in: bool,
     allow_corrupt_rocksdb: bool,
 ) -> Result<(), StoreError> {
@@ -2224,13 +2610,33 @@ fn verify_identity_before_reset(
             datadir.display()
         )));
     }
+    verify_identity_before_reset_readonly(
+        datadir,
+        expected_identity,
+        existing_meta,
+        existing_backend,
+        explicit_mismatch_opt_in,
+        allow_corrupt_rocksdb,
+    )
+}
+
+/// The checks of [`verify_identity_before_reset`] on the database itself, shared with
+/// `ethrex doctor`: never acquires locks or modifies files on disk.
+fn verify_identity_before_reset_readonly(
+    datadir: &Path,
+    expected_identity: Option<&ExpectedDbIdentity>,
+    existing_meta: Option<&StorageDatadirMeta>,
+    existing_backend: Option<&str>,
+    explicit_mismatch_opt_in: bool,
+    allow_corrupt_rocksdb: bool,
+) -> Result<(), StoreError> {
+    check_known_schema_version(datadir, existing_backend)?;
 
     let mut verified_chain_id: Option<u64> = None;
     let mut verified_genesis_hash: Option<ethrex_common::H256> = None;
 
-    if !explicit_mismatch_opt_in
-        && let Some(expected) = expected_identity
-        && expected.sync_mode != "snap"
+    if let Some(expected) = expected_identity
+        && is_reset_protected_mode(expected.sync_mode, explicit_mismatch_opt_in)
     {
         return Err(StoreError::Custom(format!(
             "refusing automatic reset in protected mode '{}'",
@@ -2239,14 +2645,14 @@ fn verify_identity_before_reset(
     }
 
     if let Some(meta) = existing_meta {
-        if !explicit_mismatch_opt_in
-            && let Some(prev_mode) = meta.sync_mode.as_deref()
-            && prev_mode != "snap"
+        if let Some(prev_mode) = meta.sync_mode.as_deref()
+            && is_reset_protected_mode(prev_mode, explicit_mismatch_opt_in)
         {
-            return Err(StoreError::Custom(format!(
-                "datadir {} was initialized in '{prev_mode}' mode; refusing automatic snap transition (set ETHREX_AUTO_RESET_ON_MISMATCH=1 to override)",
-                datadir.display()
-            )));
+            return Err(protected_datadir_error(
+                datadir,
+                existing_backend.unwrap_or(&meta.backend),
+                prev_mode,
+            ));
         }
         if let Some(meta_cid) = meta.chain_id {
             if let Some(expected) = expected_identity
@@ -2268,8 +2674,7 @@ fn verify_identity_before_reset(
     }
 
     if let Some(expected) = expected_identity {
-        // Validate schema version first (failing closed on missing metadata with legacy DB,
-        // schema 0, or downgrade from a newer binary), then inspect RocksDB `chain_id` and
+        // Fail closed on a legacy DB without schema metadata, then inspect RocksDB `chain_id` and
         // canonical block 0 (`genesis_hash`) independently so a `Corruption:` error on one
         // component can NEVER hide a readable foreign identity in the other component.
         if ethrex_storage::inspect_db_schema_version_read_only(datadir)?.is_some() {
@@ -2304,6 +2709,16 @@ fn verify_identity_before_reset(
                 // above.
                 Err(err)
                     if allow_corrupt_rocksdb && is_rocksdb_read_only_corruption_error(&err) => {}
+                Err(err)
+                    if is_rocksdb_read_only_corruption_error(&err)
+                        && existing_backend.is_some()
+                        && (verified_chain_id.is_none() || verified_genesis_hash.is_none()) =>
+                {
+                    return Err(StoreError::Custom(format!(
+                        "cannot positively verify chain_id and genesis_hash of populated datadir {}: {err}",
+                        datadir.display()
+                    )));
+                }
                 Err(err) => return Err(err),
             }
         }
@@ -2316,7 +2731,7 @@ fn verify_identity_before_reset(
         // Require positive chain_id + genesis_hash evidence before wiping any populated database
         // so partially damaged or unidentified databases (e.g. missing `CURRENT` with SSTs and no
         // identity metadata) can NEVER be erased blindly.
-        if has_populated_db_files
+        if existing_backend.is_some()
             && (verified_chain_id.is_none() || verified_genesis_hash.is_none())
         {
             return Err(StoreError::Custom(format!(
@@ -2324,13 +2739,14 @@ fn verify_identity_before_reset(
                 datadir.display()
             )));
         }
-    } else if let Some(found) = ethrex_storage::store::read_store_schema_version(datadir)?
-        && (found == 0 || found > ethrex_storage::STORE_SCHEMA_VERSION)
-    {
-        return Err(StoreError::IncompatibleDBVersion {
-            found,
-            expected: ethrex_storage::STORE_SCHEMA_VERSION,
-        });
+
+        // v34 and earlier did not record the sync mode, so the blocks tell a full-sync datadir.
+        if existing_backend == Some("rocksdb")
+            && existing_meta.is_none_or(|meta| meta.sync_mode.is_none())
+            && ethrex_storage::has_canonical_block_1_body_read_only(datadir)?
+        {
+            return Err(full_history_datadir_error(datadir));
+        }
     }
 
     Ok(())
@@ -2345,28 +2761,64 @@ fn verify_identity_before_reset(
 /// 3. Fsyncs the datadir, writes & fsyncs fresh `ethrex_storage_meta.json`, and clears boot
 ///    failures.
 /// 4. Removes `.ethrex_transition_in_progress` and fsyncs the datadir.
+#[allow(clippy::too_many_arguments)]
 fn atomic_transition_wipe_and_write_meta(
     lock: &DatadirLock,
     _native_rocks_lock: &ethrex_storage::RocksDbNativeLockGuard,
     reset_kind: TransitionKind,
+    source_backend: Option<&str>,
     requested_backend: &str,
     requested_epoch: Option<&str>,
     expected_identity: Option<&ExpectedDbIdentity>,
     reason: &str,
 ) -> Result<(), StoreError> {
     let datadir = lock.datadir();
-    // Validate identity symlink safety BEFORE durably publishing `.ethrex_transition_in_progress`,
-    // so a refused identity check can NEVER leave an armed transition marker behind on disk.
+    // Validate identity symlink safety AND reserved pure-Rust history/trash/staging ownership
+    // BEFORE durably publishing `.ethrex_transition_in_progress`, so a refused wipe can NEVER
+    // leave an armed transition marker behind on disk.
     validate_identity_symlinks_for_wipe(datadir).map_err(|e| {
         StoreError::Custom(format!(
             "refusing crash-atomic transition for datadir {}: {e}",
             datadir.display()
         ))
     })?;
+    preflight_pure_rust_history_entries_for_wipe(datadir).map_err(|e| {
+        StoreError::Custom(format!(
+            "refusing transition wipe in {}: {e}",
+            datadir.display()
+        ))
+    })?;
+
+    // Run ALL non-destructive preflight checks AND acquire managed CodeSlab exclusive locks
+    // BEFORE publishing `.ethrex_transition_in_progress`, so a locked/symlinked slab or bad
+    // datadir layout fails closed WITHOUT arming an interrupted transition marker!
+    _native_rocks_lock
+        .verify_datadir_identity(datadir)
+        .map_err(|e| {
+            StoreError::Custom(format!(
+                "datadir {} failed identity check before transition: {e}",
+                datadir.display()
+            ))
+        })?;
+    validate_identity_symlinks_for_wipe(datadir).map_err(|e| {
+        StoreError::Custom(format!(
+            "datadir {} failed identity symlink check before transition: {e}",
+            datadir.display()
+        ))
+    })?;
+    preflight_pure_rust_history_entries_for_wipe(datadir).map_err(|e| {
+        StoreError::Custom(format!(
+            "datadir {} failed pure-Rust history preflight before transition: {e}",
+            datadir.display()
+        ))
+    })?;
+    let locked_slabs = lock_managed_slabs_before_wipe(datadir, _native_rocks_lock)?;
+
     let marker_path = datadir.join(TRANSITION_MARKER_FILENAME);
     let marker = TransitionMarker {
         version: TRANSITION_MARKER_VERSION,
         reset_kind,
+        source_backend: source_backend.map(str::to_string),
         target_backend: requested_backend.to_string(),
         target_epoch: requested_epoch.map(str::to_string),
         target_chain_id: expected_identity.map(|id| id.chain_id),
@@ -2382,12 +2834,13 @@ fn atomic_transition_wipe_and_write_meta(
         ))
     })?;
 
-    wipe_db_state_preserving_identity(lock, _native_rocks_lock).map_err(|e| {
-        StoreError::Custom(format!(
-            "failed to wipe datadir {} during crash-atomic transition: {e}",
-            datadir.display()
-        ))
-    })?;
+    wipe_db_state_preserving_identity_with_slabs(lock, _native_rocks_lock, Some(locked_slabs))
+        .map_err(|e| {
+            StoreError::Custom(format!(
+                "failed to wipe datadir {} during crash-atomic transition: {e}",
+                datadir.display()
+            ))
+        })?;
     fsync_dir(datadir).map_err(|e| {
         StoreError::Custom(format!(
             "failed to fsync datadir {} after transition wipe: {e}",
@@ -2440,6 +2893,7 @@ pub fn prepare_datadir_non_destructive(
         false,
         false,
         false,
+        false,
         allow_l2_artifacts,
         None,
     )
@@ -2476,6 +2930,27 @@ pub fn prepare_datadir_may_wipe(
 /// `sync_mode` onto an existing unvalidated datadir before `open_l1_store` validates the network;
 /// callers invoke [`stamp_validated_storage_meta`] strictly AFTER store open and genesis
 /// validation succeed.
+/// Policy-driven datadir preparation mirroring [`assess_datadir_transition_readonly`] verbatim,
+/// threading both `explicit_mismatch_opt_in` and `explicit_corrupt_opt_in`.
+pub fn prepare_datadir_for_l1_policy_checked(
+    lock: &DatadirLock,
+    policy: &L1StoragePolicy,
+    expected_identity: &ExpectedDbIdentity,
+) -> Result<DatadirPrepareOutcome, StoreError> {
+    prepare_datadir_internal(
+        lock,
+        policy.backend,
+        policy.data_epoch.as_deref(),
+        policy.auto_reset_on_mismatch,
+        policy.explicit_mismatch_opt_in,
+        policy.auto_reset_on_mismatch,
+        policy.auto_reset_on_corrupt,
+        policy.explicit_corrupt_opt_in,
+        false,
+        Some(expected_identity),
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn prepare_datadir_for_backend_and_epoch_checked(
     lock: &DatadirLock,
@@ -2495,6 +2970,7 @@ pub fn prepare_datadir_for_backend_and_epoch_checked(
         explicit_mismatch_opt_in,
         allow_mismatch_resume,
         allow_corrupt_resume,
+        false,
         false,
         Some(expected_identity),
     )
@@ -2518,6 +2994,7 @@ fn prepare_datadir_for_backend_and_epoch(
         auto_reset_on_mismatch,
         false,
         false,
+        false,
         None,
     )
 }
@@ -2531,16 +3008,16 @@ fn prepare_datadir_internal(
     explicit_mismatch_opt_in: bool,
     allow_mismatch_resume: bool,
     allow_corrupt_resume: bool,
+    explicit_corrupt_opt_in: bool,
     allow_l2_artifacts: bool,
     expected_identity: Option<&ExpectedDbIdentity>,
 ) -> Result<DatadirPrepareOutcome, StoreError> {
     let datadir = lock.datadir();
     let requested_backend = normalize_storage_backend_name(Some(requested_backend))?;
-    if requested_backend == "ethrexdb" && !cfg!(feature = "ethrexdb") {
-        return Err(StoreError::Custom(
-            "storage backend 'ethrexdb' requested, but this ethrex binary was compiled without the `ethrexdb` Cargo feature"
-                .to_string(),
-        ));
+    if is_ethrexdb_backend(requested_backend) && !cfg!(feature = "ethrexdb") {
+        return Err(StoreError::Custom(format!(
+            "storage backend '{requested_backend}' requested, but this ethrex binary was compiled without the `ethrexdb` Cargo feature"
+        )));
     }
 
     // Always refuse L1 operation against an L2 datadir containing rollup/checkpoint artifacts.
@@ -2584,7 +3061,8 @@ fn prepare_datadir_internal(
         };
         if !resume_authorized {
             return Err(StoreError::Custom(format!(
-                "datadir {} has an interrupted {:?} transition marker ({TRANSITION_MARKER_FILENAME}); refusing to resume under current policy",
+                "datadir {} has an interrupted {:?} transition marker ({TRANSITION_MARKER_FILENAME}); refusing to resume under current policy. \
+                 Its database is partly deleted: run `ethrex removedb` to finish, or start with the options that began the reset",
                 datadir.display(),
                 existing_marker.reset_kind
             )));
@@ -2632,23 +3110,23 @@ fn prepare_datadir_internal(
                 TransitionKind::Mismatch => explicit_mismatch_opt_in,
                 TransitionKind::Corrupt => false,
             };
-            if marker_mode != "snap" && !allow_protected_modes {
+            if is_reset_protected_mode(marker_mode, allow_protected_modes) {
                 return Err(StoreError::Custom(format!(
                     "interrupted transition marker targets protected mode '{marker_mode}'; refusing automatic resume"
                 )));
             }
-            if expected.sync_mode != "snap" && !allow_protected_modes {
+            if is_reset_protected_mode(expected.sync_mode, allow_protected_modes) {
                 return Err(StoreError::Custom(format!(
                     "refusing to resume interrupted transition in protected mode '{}'",
                     expected.sync_mode
                 )));
             }
-            // Check storage metadata if present: propagate operational I/O errors (EACCES/EIO),
-            // tolerate `NotFound` or truncated/unparseable JSON (expected if SIGKILL struck
-            // mid-meta-write), and reject any readable contradictory chain/genesis/role.
-            let meta_path = datadir.join(STORAGE_META_FILENAME);
-            match fs::read(&meta_path) {
-                Ok(raw) => {
+            // Check storage metadata if present using lock-inode-safe no-follow read: propagate
+            // operational I/O / symlink / lock-alias errors, tolerate `NotFound` or truncated/
+            // unparseable JSON (expected if SIGKILL struck mid-meta-write), and reject any
+            // readable contradictory chain/genesis/role.
+            match ethrex_storage::read_datadir_regular_file_safe(datadir, STORAGE_META_FILENAME) {
+                Ok(Some(raw)) => {
                     if let Ok(meta) = serde_json::from_slice::<StorageDatadirMeta>(&raw) {
                         if let Some(meta_cid) = meta.chain_id
                             && meta_cid != expected.chain_id
@@ -2660,9 +3138,8 @@ fn prepare_datadir_internal(
                         {
                             return Err(StoreError::IncompatibleChainConfig);
                         }
-                        if !allow_protected_modes
-                            && let Some(prev_mode) = meta.sync_mode.as_deref()
-                            && prev_mode != "snap"
+                        if let Some(prev_mode) = meta.sync_mode.as_deref()
+                            && is_reset_protected_mode(prev_mode, allow_protected_modes)
                         {
                             return Err(StoreError::Custom(format!(
                                 "datadir {} metadata indicates protected mode '{prev_mode}'; refusing automatic resume",
@@ -2671,11 +3148,11 @@ fn prepare_datadir_internal(
                         }
                     }
                 }
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Ok(None) => {}
                 Err(e) => {
                     return Err(StoreError::Custom(format!(
                         "failed to read storage metadata {} during transition recovery: {e}",
-                        meta_path.display()
+                        datadir.join(STORAGE_META_FILENAME).display()
                     )));
                 }
             }
@@ -2719,14 +3196,25 @@ fn prepare_datadir_internal(
             // `ethrexdb.dat`.
             verify_ethrexdb_head_identity(datadir, expected, false, true)?;
         }
-        if let Some(found) = ethrex_storage::store::read_store_schema_version(datadir)?
-            && (found == 0 || found > ethrex_storage::STORE_SCHEMA_VERSION)
-        {
-            return Err(StoreError::IncompatibleDBVersion {
-                found,
-                expected: ethrex_storage::STORE_SCHEMA_VERSION,
-            });
+        let pure_rust_involved =
+            marker_or_datadir_involves_pure_rust(datadir, &existing_marker, requested_backend)?;
+        if let Some(refusal_reason) = authorize_pure_rust_transition_resume(
+            datadir,
+            &existing_marker,
+            requested_backend,
+            pure_rust_involved,
+            explicit_mismatch_opt_in,
+            explicit_corrupt_opt_in,
+        )? {
+            return Err(StoreError::Custom(refusal_reason));
         }
+        let source_backend = interrupted_source_backend(datadir, &existing_marker)?;
+        let preserved_source_backend = if pure_rust_involved && source_backend != "ethrexdb-pure" {
+            "ethrexdb-pure"
+        } else {
+            source_backend
+        };
+        check_known_schema_version(datadir, Some(preserved_source_backend))?;
         let reason = format!(
             "resumed interrupted datadir transition ({TRANSITION_MARKER_FILENAME} v{}, kind={:?}, orig_target={}, orig_reason={}) -> {requested_backend}",
             existing_marker.version,
@@ -2745,6 +3233,7 @@ fn prepare_datadir_internal(
             lock,
             &native_rocks_lock,
             existing_marker.reset_kind,
+            Some(preserved_source_backend),
             requested_backend,
             requested_epoch,
             expected_identity,
@@ -2755,23 +3244,19 @@ fn prepare_datadir_internal(
 
     let existing_meta = read_storage_meta_checked(datadir)?;
     let (existing_backend, existing_epoch, _meta_present) = detect_existing_datadir_state(datadir)?;
-    let has_populated_db_files = existing_backend.is_some();
     let backend_mismatch = existing_backend
         .as_deref()
         .is_some_and(|existing| existing != requested_backend);
     let epoch_mismatch = existing_backend.is_some() && existing_epoch.as_deref() != requested_epoch;
 
     if backend_mismatch || epoch_mismatch {
+        let existing = existing_backend.as_deref().unwrap_or("none");
         let reason = if backend_mismatch && epoch_mismatch {
             format!(
-                "backend changed ({:?} -> {requested_backend}) and ETHREX_DATA_EPOCH changed ({:?} -> {:?})",
-                existing_backend, existing_epoch, requested_epoch
+                "it uses the {existing} backend but {requested_backend} is selected, and ETHREX_DATA_EPOCH changed ({existing_epoch:?} -> {requested_epoch:?})"
             )
         } else if backend_mismatch {
-            format!(
-                "storage backend changed ({:?} -> {requested_backend})",
-                existing_backend
-            )
+            format!("it uses the {existing} backend but {requested_backend} is selected")
         } else {
             format!(
                 "ETHREX_DATA_EPOCH changed ({:?} -> {:?})",
@@ -2779,7 +3264,13 @@ fn prepare_datadir_internal(
             )
         };
 
-        if auto_reset_on_mismatch {
+        let pure_rust_requires_explicit_opt_in = datadir_or_backends_involve_pure_rust(
+            datadir,
+            existing_backend.as_deref(),
+            requested_backend,
+            existing_meta.as_ref(),
+        )? && !explicit_mismatch_opt_in;
+        if auto_reset_on_mismatch && !pure_rust_requires_explicit_opt_in {
             // Acquire and hold RocksDB's native `LOCK` continuously from identity verification
             // through transition completion (preserving `<datadir>/LOCK` inode across wipe).
             let native_rocks_lock = ethrex_storage::acquire_rocksdb_native_lock_guard(datadir)?;
@@ -2788,7 +3279,7 @@ fn prepare_datadir_internal(
                 &native_rocks_lock,
                 expected_identity,
                 existing_meta.as_ref(),
-                has_populated_db_files,
+                existing_backend.as_deref(),
                 explicit_mismatch_opt_in,
                 false,
             )?;
@@ -2802,6 +3293,7 @@ fn prepare_datadir_internal(
                 lock,
                 &native_rocks_lock,
                 TransitionKind::Mismatch,
+                existing_backend.as_deref(),
                 requested_backend,
                 requested_epoch,
                 expected_identity,
@@ -2811,8 +3303,13 @@ fn prepare_datadir_internal(
         }
 
         return Err(StoreError::Custom(format!(
-            "datadir {} mismatch ({reason}); refusing to open with mismatched state (set ETHREX_AUTO_RESET_ON_MISMATCH=1 to auto-wipe and resync)",
-            datadir.display()
+            "datadir {} mismatch ({reason}); refusing to open with mismatched state, nothing was deleted. {}",
+            datadir.display(),
+            mismatch_remedy(
+                existing,
+                cfg!(feature = "ethrexdb"),
+                expected_identity.map(|id| id.sync_mode)
+            )
         )));
     }
 
@@ -2821,6 +3318,18 @@ fn prepare_datadir_internal(
     // validates the network (see `stamp_validated_storage_meta`) so a wrong-network boot can never
     // poison `ethrex_storage_meta.json`.
     if existing_backend.is_none() {
+        // Reject RocksDB diagnostic/remnant files (e.g. `LOG` / `IDENTITY`) BEFORE stamping
+        // `ethrexdb-pure` metadata, mirroring `Store::new_with_config`'s refusal so a failed
+        // pure-Rust boot never leaves contradictory `ethrex_storage_meta.json` behind.
+        if requested_backend == "ethrexdb-pure" {
+            let layout = ethrex_storage::inspect_datadir_layout(datadir)?;
+            if layout.has_rocksdb_files {
+                return Err(StoreError::Custom(format!(
+                    "datadir {} contains RocksDB files; refusing to open with pure-Rust ethrexdb-pure backend (select --storage-backend ethrexdb or start with a fresh datadir)",
+                    datadir.display()
+                )));
+            }
+        }
         write_storage_meta(
             datadir,
             &StorageDatadirMeta::with_identity(
@@ -2834,13 +3343,35 @@ fn prepare_datadir_internal(
     Ok(DatadirPrepareOutcome::Ready)
 }
 
+/// Sync mode to record for a datadir that `store` opened in `sync_mode`.
+///
+/// v34 and earlier did not record one. A snap node that opens such a full-sync datadir in place
+/// must not record `"snap"`, which would let a later reset delete it: block 1 decides instead, as
+/// in [`verify_identity_before_reset`].
+pub async fn sync_mode_to_record(
+    store: &ethrex_storage::Store,
+    datadir: &Path,
+    backend: &str,
+    sync_mode: &'static str,
+) -> Result<&'static str, StoreError> {
+    let unrecorded =
+        read_storage_meta_checked(datadir)?.is_none_or(|meta| meta.sync_mode.is_none());
+    if unrecorded
+        && sync_mode == "snap"
+        && backend == "rocksdb"
+        && store.get_block_body(1).await?.is_some()
+    {
+        return Ok("full");
+    }
+    Ok(sync_mode)
+}
+
 /// Stamps validated `(backend, data_epoch, sync_mode, chain_id, genesis_hash)` into
 /// `ethrex_storage_meta.json` strictly AFTER `open_l1_store` and cross-DB genesis validation have
 /// succeeded.
 ///
-/// Full/dev sync-mode protection is monotonic: once a database is opened in `"full"` or `"dev"`
-/// mode, `sync_mode` is upgraded to `"full"`/`"dev"` and subsequent `"snap"` boots will never
-/// downgrade it back to `"snap"`.
+/// Full/dev sync-mode protection is monotonic: `"full"` is never replaced, and `"dev"` only by
+/// `"full"`, so a later `"snap"` or `"dev"` boot cannot remove the protection.
 pub fn stamp_validated_storage_meta(
     lock: &DatadirLock,
     backend: &str,
@@ -2853,10 +3384,11 @@ pub fn stamp_validated_storage_meta(
         prev.as_ref().and_then(|m| m.sync_mode.as_deref()),
         validated_identity.sync_mode,
     ) {
-        (_, mode) if mode != "snap" => mode.to_string(),
-        (Some(prev_mode), "snap") if prev_mode != "snap" => prev_mode.to_string(),
-        _ => "snap".to_string(),
-    };
+        (Some("full"), _) => "full",
+        (Some(prev_mode), "snap") => prev_mode,
+        (_, mode) => mode,
+    }
+    .to_string();
     let desired = StorageDatadirMeta {
         backend: backend.to_string(),
         data_epoch: data_epoch.map(str::to_string),
@@ -2945,7 +3477,7 @@ fn execute_crash_loop_reset_internal(
         &native_rocks_lock,
         expected_identity,
         existing_meta.as_ref(),
-        existing_backend.is_some(),
+        existing_backend.as_deref(),
         false,
         false,
     )?;
@@ -2962,6 +3494,7 @@ fn execute_crash_loop_reset_internal(
         lock,
         &native_rocks_lock,
         TransitionKind::Corrupt,
+        existing_backend.as_deref().or(Some(requested_backend)),
         requested_backend,
         requested_epoch,
         expected_identity,
@@ -3050,7 +3583,18 @@ fn is_protected_operational_error_text(lower: &str) -> bool {
 /// ALL operational I/O errors (`EIO`, `Input/output error`, generic RocksDB `IO error:` statuses,
 /// `ENOSPC`, `EACCES`, `EROFS`, `ENOMEM`, `EMFILE`, lock contention), and ALL unknown errors.
 fn is_interrupted_wipe_remnant_error(err: &StoreError) -> bool {
-    ethrex_storage::is_rocksdb_structural_remnant_error(err)
+    if ethrex_storage::is_rocksdb_structural_remnant_error(err) {
+        return true;
+    }
+    if let StoreError::Custom(msg) = err {
+        let lower = msg.to_ascii_lowercase();
+        if is_protected_operational_error_text(&lower) {
+            return false;
+        }
+        return lower.contains("corrupt ethrexdbchainhistory: missing ")
+            || lower.contains("incomplete pure-rust initialization staging without committed");
+    }
+    false
 }
 
 /// Returns `true` when a post-validation startup error (e.g. `generate_flatkeyvalue`,
@@ -3159,7 +3703,7 @@ fn maybe_reset_on_corrupt_open_error_internal(
         &native_rocks_lock,
         expected_identity,
         existing_meta.as_ref(),
-        existing_backend.is_some(),
+        existing_backend.as_deref(),
         false,
         true,
     )?;
@@ -3173,6 +3717,7 @@ fn maybe_reset_on_corrupt_open_error_internal(
         lock,
         &native_rocks_lock,
         TransitionKind::Corrupt,
+        existing_backend.as_deref().or(Some(requested_backend)),
         requested_backend,
         requested_epoch,
         expected_identity,
@@ -3336,6 +3881,987 @@ mod tests {
         ));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// Policy of a Linux L1 `--features ethrexdb` build.
+    fn linux_policy(
+        dir: &Path,
+        syncmode: SyncMode,
+        explicit_backend: Option<&str>,
+        env_epoch: Option<&str>,
+        auto_reset_on_mismatch: Option<bool>,
+    ) -> L1StoragePolicy {
+        resolve_l1_storage_policy_with_inputs(
+            dir,
+            false,
+            explicit_backend,
+            &syncmode,
+            false,
+            true,
+            true,
+            true,
+            COMPILED_DATA_EPOCH,
+            env_epoch.map(str::to_string),
+            auto_reset_on_mismatch,
+            None,
+            DEFAULT_MAX_BOOT_FAILURES,
+        )
+        .unwrap()
+    }
+
+    fn snap_policy(
+        dir: &Path,
+        explicit_backend: Option<&str>,
+        env_epoch: Option<&str>,
+        auto_reset_on_mismatch: Option<bool>,
+    ) -> L1StoragePolicy {
+        linux_policy(
+            dir,
+            SyncMode::Snap,
+            explicit_backend,
+            env_epoch,
+            auto_reset_on_mismatch,
+        )
+    }
+
+    /// Prepares the datadir with the arguments `init_l1` derives from `policy`.
+    fn prepare(
+        lock: &DatadirLock,
+        policy: &L1StoragePolicy,
+        identity: &ExpectedDbIdentity,
+    ) -> Result<DatadirPrepareOutcome, StoreError> {
+        prepare_datadir_for_backend_and_epoch_checked(
+            lock,
+            policy.backend,
+            policy.data_epoch.as_deref(),
+            policy.auto_reset_on_mismatch,
+            policy.explicit_mismatch_opt_in,
+            policy.auto_reset_on_mismatch,
+            policy.auto_reset_on_corrupt,
+            identity,
+        )
+    }
+
+    fn mainnet_identity(sync_mode: &'static str) -> ExpectedDbIdentity {
+        let genesis = ethrex_config::networks::Network::mainnet()
+            .get_genesis()
+            .unwrap();
+        ExpectedDbIdentity {
+            chain_id: genesis.config.chain_id,
+            genesis_hash: genesis.get_block().hash(),
+            sync_mode,
+        }
+    }
+
+    /// A real mainnet datadir at genesis, without storage metadata.
+    async fn genesis_datadir(tag: &str, engine: ethrex_storage::EngineType) -> PathBuf {
+        let dir = temp_datadir(tag);
+        fs::write(dir.join("jwt.hex"), b"jwt").unwrap();
+        fs::write(dir.join("node.key"), b"node-key").unwrap();
+        let genesis = ethrex_config::networks::Network::mainnet()
+            .get_genesis()
+            .unwrap();
+        let mut store = ethrex_storage::Store::new(&dir, engine).unwrap();
+        store.add_initial_state(genesis).await.unwrap();
+        store.shutdown().await.unwrap();
+        assert!(!dir.join(STORAGE_META_FILENAME).exists());
+        dir
+    }
+
+    /// A real RocksDB datadir as v34.0.0 leaves it: schema 4 and no storage metadata.
+    async fn v34_rocksdb_datadir(tag: &str) -> PathBuf {
+        genesis_datadir(tag, ethrex_storage::EngineType::RocksDB).await
+    }
+
+    /// [`v34_rocksdb_datadir`] with canonical blocks 1 and 2, which only have the bodies in
+    /// `bodies`: `1..=2` is what full sync leaves, `2..=2` snap sync with its pivot at block 2.
+    async fn v34_rocksdb_datadir_with_bodies(
+        tag: &str,
+        bodies: std::ops::RangeInclusive<u64>,
+    ) -> PathBuf {
+        let dir = v34_rocksdb_datadir(tag).await;
+        let store = ethrex_storage::Store::new(&dir, ethrex_storage::EngineType::RocksDB).unwrap();
+        store.load_initial_state().await.unwrap();
+        let genesis = store.get_block_header(0).unwrap().unwrap();
+        let mut canonical = vec![];
+        let mut parent_hash = genesis.hash();
+        for number in 1..=2 {
+            let header = ethrex_common::types::BlockHeader {
+                number,
+                parent_hash,
+                state_root: genesis.state_root,
+                ..Default::default()
+            };
+            parent_hash = header.hash();
+            canonical.push((number, parent_hash));
+            store.add_block_headers(vec![header]).await.unwrap();
+            if bodies.contains(&number) {
+                store
+                    .add_block_body(parent_hash, Default::default())
+                    .await
+                    .unwrap();
+            }
+        }
+        store
+            .forkchoice_update(canonical, 2, parent_hash, None, None)
+            .await
+            .unwrap();
+        // The next open rewinds to the last block recorded as durable.
+        store.advance_flushed_upto(2).unwrap();
+        store.shutdown().await.unwrap();
+        drop(store);
+        assert_eq!(
+            ethrex_storage::has_canonical_block_1_body_read_only(&dir).unwrap(),
+            bodies.contains(&1)
+        );
+        dir
+    }
+
+    fn set_schema_version(dir: &Path, version: u64) {
+        fs::write(
+            dir.join("metadata.json"),
+            format!("{{\"schema_version\":{version}}}"),
+        )
+        .unwrap();
+    }
+
+    /// The reason `ethrex doctor` gives for a startup refusal.
+    fn doctor_refusal(
+        dir: &Path,
+        policy: &L1StoragePolicy,
+        identity: &ExpectedDbIdentity,
+    ) -> String {
+        match assess_datadir_transition_readonly(dir, policy, Some(identity), false).unwrap() {
+            DatadirTransitionAssessment::Refused { reason } => reason,
+            other => panic!("doctor does not predict the refusal: {other:?}"),
+        }
+    }
+
+    /// The `--storage-backend` that a refusal tells the operator to keep the database with. Every
+    /// remedy leaves the data epoch unset.
+    fn recommended_backend(message: &str) -> Option<&'static str> {
+        let (_, advice) = message
+            .split_once("To keep this database")
+            .unwrap_or_else(|| panic!("no way to keep the database in: {message}"));
+        let advice = advice.split("migrate").next().unwrap_or(advice);
+        assert!(advice.contains("ETHREX_DATA_EPOCH"), "{advice}");
+        let (_, value) = advice.split_once("--storage-backend ")?;
+        ["rocksdb", "ethrexdb"]
+            .into_iter()
+            .find(|backend| value.starts_with(backend))
+    }
+
+    /// Follows `message` with the rest of the operator's settings unchanged, on a Linux L1 build
+    /// with EthrexDB, and proves that the datadir opens in place.
+    fn assert_remedy_keeps_the_database(
+        name: &str,
+        lock: &DatadirLock,
+        message: &str,
+        syncmode: SyncMode,
+        opt_in: Option<bool>,
+    ) {
+        let dir = lock.datadir();
+        let before = snapshot_files(dir);
+        let identity = mainnet_identity(match syncmode {
+            SyncMode::Full => "full",
+            SyncMode::Snap => "snap",
+            SyncMode::Witness => "witness",
+        });
+        let policy = linux_policy(dir, syncmode, recommended_backend(message), None, opt_in);
+        assert_eq!(
+            prepare(lock, &policy, &identity).unwrap(),
+            DatadirPrepareOutcome::Ready,
+            "{name}: following {message:?}"
+        );
+        assert_eq!(
+            assess_datadir_transition_readonly(dir, &policy, Some(&identity), false).unwrap(),
+            DatadirTransitionAssessment::Ready,
+            "{name}: following {message:?}"
+        );
+        assert_eq!(snapshot_files(dir), before, "{name}: files changed");
+    }
+
+    /// Content of every regular file in `dir`, to prove that nothing was deleted or rewritten.
+    fn snapshot_files(dir: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+        fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.is_file())
+            .map(|path| (path.clone(), fs::read(&path).unwrap()))
+            .collect()
+    }
+
+    /// The backend, epoch and default reset authority a snap node gets for each kind of datadir.
+    #[test]
+    fn snap_policy_follows_the_existing_datadir() {
+        struct Case {
+            name: &'static str,
+            files: &'static [&'static str],
+            meta: Option<(&'static str, Option<&'static str>)>,
+            env_epoch: Option<&'static str>,
+            opt_in: Option<bool>,
+            expected: (&'static str, Option<&'static str>, bool, bool),
+        }
+        let case = |name, files, meta, env_epoch, opt_in, expected| Case {
+            name,
+            files,
+            meta,
+            env_epoch,
+            opt_in,
+            expected,
+        };
+        const EPOCH: Option<&str> = Some(COMPILED_DATA_EPOCH);
+        const ROCKSDB: &[&str] = &["CURRENT", "metadata.json"];
+        const ETHREXDB: &[&str] = &["CURRENT", "metadata.json", "ethrexdb.dat"];
+        // expected = (backend, epoch, reset on mismatch, keeps an existing RocksDB)
+        let cases = [
+            case(
+                "empty",
+                &[],
+                None,
+                None,
+                None,
+                ("ethrexdb", EPOCH, true, false),
+            ),
+            case(
+                "only a JWT secret",
+                &["jwt.hex"],
+                None,
+                None,
+                None,
+                ("ethrexdb", EPOCH, true, false),
+            ),
+            case(
+                "v34 rocksdb",
+                ROCKSDB,
+                None,
+                None,
+                None,
+                ("rocksdb", None, false, true),
+            ),
+            case(
+                "v34 rocksdb, opted out",
+                ROCKSDB,
+                None,
+                None,
+                Some(false),
+                ("rocksdb", None, false, true),
+            ),
+            case(
+                "v34 rocksdb, opted in",
+                ROCKSDB,
+                None,
+                None,
+                Some(true),
+                ("ethrexdb", EPOCH, true, false),
+            ),
+            case(
+                "rocksdb after its first v35 boot",
+                ROCKSDB,
+                Some(("rocksdb", None)),
+                None,
+                None,
+                ("rocksdb", None, false, true),
+            ),
+            case(
+                "rocksdb keeps its epoch",
+                ROCKSDB,
+                Some(("rocksdb", Some("e1"))),
+                None,
+                None,
+                ("rocksdb", Some("e1"), false, true),
+            ),
+            case(
+                "an epoch alone does not reset rocksdb",
+                ROCKSDB,
+                None,
+                Some("e2"),
+                None,
+                ("rocksdb", Some("e2"), false, true),
+            ),
+            case(
+                "release candidate ethrexdb",
+                ETHREXDB,
+                Some(("ethrexdb", EPOCH)),
+                None,
+                None,
+                ("ethrexdb", EPOCH, true, false),
+            ),
+            case(
+                "ethrexdb created with the explicit flag",
+                ETHREXDB,
+                Some(("ethrexdb", None)),
+                None,
+                None,
+                ("ethrexdb", None, true, false),
+            ),
+            case(
+                "ethrexdb without metadata",
+                ETHREXDB,
+                None,
+                None,
+                None,
+                ("ethrexdb", None, true, false),
+            ),
+            case(
+                "ethrexdb epoch bump",
+                ETHREXDB,
+                Some(("ethrexdb", EPOCH)),
+                Some("e2"),
+                None,
+                ("ethrexdb", Some("e2"), true, false),
+            ),
+        ];
+        for case in cases {
+            let dir = temp_datadir("snap_policy_table");
+            for file in case.files {
+                fs::write(dir.join(file), b"x").unwrap();
+            }
+            if let Some((backend, epoch)) = case.meta {
+                write_storage_meta(
+                    &dir,
+                    &StorageDatadirMeta::new(backend, epoch.map(str::to_string)),
+                )
+                .unwrap();
+            }
+            let policy = snap_policy(&dir, None, case.env_epoch, case.opt_in);
+            assert_eq!(
+                (
+                    policy.backend,
+                    policy.data_epoch.as_deref(),
+                    policy.auto_reset_on_mismatch,
+                    policy.keeps_existing_rocksdb,
+                ),
+                case.expected,
+                "{}",
+                case.name
+            );
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[cfg(feature = "ethrexdb")]
+    #[tokio::test]
+    async fn explicit_ethrexdb_over_rocksdb_needs_the_opt_in() {
+        let dir = v34_rocksdb_datadir("explicit_over_rocksdb").await;
+        let identity = mainnet_identity("snap");
+        let lock = DatadirLock::try_acquire(&dir).unwrap();
+        let before = snapshot_files(&dir);
+
+        for opt_out in [None, Some(false)] {
+            let policy = snap_policy(&dir, Some("ethrexdb"), None, opt_out);
+            let err = prepare(&lock, &policy, &identity).unwrap_err().to_string();
+            for expected in [
+                "uses the rocksdb backend but ethrexdb is selected",
+                "nothing was deleted",
+                "ETHREX_AUTO_RESET_ON_MISMATCH=1",
+                "empty --datadir",
+            ] {
+                assert!(err.contains(expected), "missing {expected:?} in: {err}");
+            }
+            // `ethrex doctor` predicts the refusal.
+            let assessment =
+                assess_datadir_transition_readonly(&dir, &policy, Some(&identity), false).unwrap();
+            assert!(
+                matches!(assessment, DatadirTransitionAssessment::Refused { .. }),
+                "{assessment:?}"
+            );
+        }
+        // A data epoch alone does not reset RocksDB either.
+        let policy = snap_policy(&dir, None, Some("e2"), None);
+        assert!(prepare(&lock, &policy, &identity).is_err());
+        assert_eq!(snapshot_files(&dir), before);
+
+        let policy = snap_policy(&dir, Some("ethrexdb"), None, Some(true));
+        assert!(matches!(
+            prepare(&lock, &policy, &identity).unwrap(),
+            DatadirPrepareOutcome::Reset { .. }
+        ));
+        assert!(!dir.join("CURRENT").exists());
+        assert_eq!(fs::read(dir.join("jwt.hex")).unwrap(), b"jwt");
+        assert_eq!(fs::read(dir.join("node.key")).unwrap(), b"node-key");
+        drop(lock);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// `--syncmode full` never resets, and neither does snap over a datadir that ran in full mode.
+    #[tokio::test]
+    async fn full_sync_datadirs_are_never_reset_even_with_the_opt_in() {
+        let dir = v34_rocksdb_datadir("full_opt_in").await;
+        let full = mainnet_identity("full");
+        let lock = DatadirLock::try_acquire(&dir).unwrap();
+        let before = snapshot_files(&dir);
+
+        // Without a mismatch it opens in place, opt-in or not.
+        let policy = linux_policy(&dir, SyncMode::Full, None, None, Some(true));
+        assert_eq!(policy.backend, "rocksdb");
+        assert!(!policy.auto_reset_on_mismatch && !policy.explicit_mismatch_opt_in);
+        assert_eq!(
+            prepare(&lock, &policy, &full).unwrap(),
+            DatadirPrepareOutcome::Ready
+        );
+
+        for (backend, epoch) in [
+            #[cfg(feature = "ethrexdb")]
+            (Some("ethrexdb"), None),
+            (None, Some("e2")),
+            (Some("rocksdb"), Some("e2")),
+        ] {
+            let policy = linux_policy(&dir, SyncMode::Full, backend, epoch, Some(true));
+            let err = prepare(&lock, &policy, &full).unwrap_err().to_string();
+            assert!(
+                err.contains("Full-sync datadirs are never reset automatically"),
+                "{err}"
+            );
+        }
+        // The guard below the policy refuses too, even when called with every authority.
+        let err = prepare_datadir_for_backend_and_epoch_checked(
+            &lock,
+            "rocksdb",
+            Some("e2"),
+            true,
+            true,
+            true,
+            true,
+            &full,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("protected mode 'full'"), "{err}");
+        assert_eq!(snapshot_files(&dir), before);
+
+        // Once a full-sync node has opened it, a snap node keeps it in place...
+        stamp_validated_storage_meta(&lock, "rocksdb", None, &full).unwrap();
+        let snap = mainnet_identity("snap");
+        let before = snapshot_files(&dir);
+        let policy = snap_policy(&dir, None, None, None);
+        assert_eq!(
+            prepare(&lock, &policy, &snap).unwrap(),
+            DatadirPrepareOutcome::Ready
+        );
+        // ...and the opt-in does not replace it.
+        #[cfg(feature = "ethrexdb")]
+        {
+            let policy = snap_policy(&dir, None, None, Some(true));
+            let err = prepare(&lock, &policy, &snap).unwrap_err().to_string();
+            assert!(err.contains("initialized in 'full' mode"), "{err}");
+            let assessment =
+                assess_datadir_transition_readonly(&dir, &policy, Some(&snap), false).unwrap();
+            assert!(
+                matches!(assessment, DatadirTransitionAssessment::Refused { .. }),
+                "{assessment:?}"
+            );
+        }
+        assert_eq!(snapshot_files(&dir), before);
+        drop(lock);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Every refusal over a RocksDB datadir says how to keep it, and doing so works.
+    #[tokio::test]
+    async fn the_remedy_of_a_refused_rocksdb_datadir_opens_it_in_place() {
+        let dir = v34_rocksdb_datadir("remedy_rocksdb").await;
+        let lock = DatadirLock::try_acquire(&dir).unwrap();
+        let before = snapshot_files(&dir);
+        // (case, sync mode, --storage-backend, ETHREX_DATA_EPOCH, ETHREX_AUTO_RESET_ON_MISMATCH)
+        for (name, syncmode, backend, epoch, opt_in) in [
+            #[cfg(feature = "ethrexdb")]
+            ("ethrexdb", SyncMode::Snap, Some("ethrexdb"), None, None),
+            ("epoch", SyncMode::Snap, None, Some("e2"), None),
+            (
+                "explicit rocksdb and epoch",
+                SyncMode::Snap,
+                Some("rocksdb"),
+                Some("e2"),
+                Some(false),
+            ),
+            #[cfg(feature = "ethrexdb")]
+            (
+                "full sync, ethrexdb",
+                SyncMode::Full,
+                Some("ethrexdb"),
+                None,
+                Some(true),
+            ),
+            (
+                "full sync, epoch",
+                SyncMode::Full,
+                None,
+                Some("e2"),
+                Some(true),
+            ),
+        ] {
+            let identity = mainnet_identity(match syncmode {
+                SyncMode::Full => "full",
+                SyncMode::Snap => "snap",
+                SyncMode::Witness => "witness",
+            });
+            let policy = linux_policy(&dir, syncmode.clone(), backend, epoch, opt_in);
+            let err = prepare(&lock, &policy, &identity).unwrap_err().to_string();
+            assert_eq!(recommended_backend(&err), Some("rocksdb"), "{name}: {err}");
+            let doctor = doctor_refusal(&dir, &policy, &identity);
+            assert_eq!(recommended_backend(&doctor), Some("rocksdb"), "{name}");
+            assert_remedy_keeps_the_database(name, &lock, &err, syncmode, opt_in);
+        }
+        assert_eq!(snapshot_files(&dir), before);
+        drop(lock);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Same for EthrexDB, where a snap node without `--storage-backend` resets a datadir with
+    /// another data epoch by default: a remedy that does not name the backend deletes it.
+    #[cfg(feature = "ethrexdb")]
+    #[tokio::test]
+    async fn the_remedy_of_a_refused_ethrexdb_datadir_opens_it_in_place() {
+        let dir = genesis_datadir(
+            "remedy_ethrexdb",
+            ethrex_storage::EngineType::EthrexDbHybrid,
+        )
+        .await;
+        let snap = mainnet_identity("snap");
+        let full = mainnet_identity("full");
+        let lock = DatadirLock::try_acquire(&dir).unwrap();
+
+        for stored_epoch in [None, Some(COMPILED_DATA_EPOCH), Some("custom")] {
+            let stored_epoch = stored_epoch.map(str::to_string);
+            write_storage_meta(
+                &dir,
+                &StorageDatadirMeta::with_identity("ethrexdb", stored_epoch.clone(), Some(&snap)),
+            )
+            .unwrap();
+            let before = snapshot_files(&dir);
+
+            for (name, syncmode, backend, epoch, opt_in) in [
+                (
+                    "explicit ethrexdb and epoch",
+                    SyncMode::Snap,
+                    Some("ethrexdb"),
+                    Some("e2"),
+                    None,
+                ),
+                (
+                    "epoch, opted out",
+                    SyncMode::Snap,
+                    None,
+                    Some("e2"),
+                    Some(false),
+                ),
+                ("rocksdb", SyncMode::Snap, Some("rocksdb"), None, None),
+                (
+                    "full sync, epoch",
+                    SyncMode::Full,
+                    None,
+                    Some("e2"),
+                    Some(true),
+                ),
+                (
+                    "full sync, rocksdb",
+                    SyncMode::Full,
+                    Some("rocksdb"),
+                    None,
+                    Some(true),
+                ),
+            ] {
+                let name = format!("{name} over epoch {stored_epoch:?}");
+                let identity = if syncmode == SyncMode::Full {
+                    &full
+                } else {
+                    &snap
+                };
+                let policy = linux_policy(&dir, syncmode.clone(), backend, epoch, opt_in);
+                let err = prepare(&lock, &policy, identity).unwrap_err().to_string();
+                assert_eq!(recommended_backend(&err), Some("ethrexdb"), "{name}: {err}");
+                let doctor = doctor_refusal(&dir, &policy, identity);
+                assert_eq!(recommended_backend(&doctor), Some("ethrexdb"), "{name}");
+                assert_remedy_keeps_the_database(&name, &lock, &err, syncmode, opt_in);
+            }
+
+            // A build without EthrexDB sends the operator to one that has it, whose defaults must
+            // not reset the datadir either.
+            for syncmode in [SyncMode::Snap, SyncMode::Full] {
+                let mode = if syncmode == SyncMode::Full {
+                    "full"
+                } else {
+                    "snap"
+                };
+                let remedy = mismatch_remedy("ethrexdb", false, Some(mode));
+                for expected in ["--features ethrexdb", "release binary", "Docker image"] {
+                    assert!(
+                        remedy.contains(expected),
+                        "missing {expected:?} in: {remedy}"
+                    );
+                }
+                let name = format!("{mode} build without ethrexdb over epoch {stored_epoch:?}");
+                assert_remedy_keeps_the_database(&name, &lock, &remedy, syncmode, None);
+            }
+            assert_eq!(snapshot_files(&dir), before);
+        }
+
+        // Control: with the custom epoch, starting without any flag is what deletes it.
+        assert!(matches!(
+            assess_datadir_transition_readonly(
+                &dir,
+                &snap_policy(&dir, None, None, None),
+                Some(&snap),
+                false
+            )
+            .unwrap(),
+            DatadirTransitionAssessment::PendingReset {
+                pre_open_wipe: true,
+                ..
+            }
+        ));
+
+        // The refusal of a datadir that ran in full mode has a working remedy too, although no
+        // reset setting is on.
+        stamp_validated_storage_meta(&lock, "ethrexdb", Some("custom"), &full).unwrap();
+        let policy = snap_policy(&dir, None, None, None);
+        let err = prepare(&lock, &policy, &snap).unwrap_err().to_string();
+        assert!(err.contains("initialized in 'full' mode"), "{err}");
+        assert_remedy_keeps_the_database("recorded full", &lock, &err, SyncMode::Snap, None);
+        drop(lock);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The refusal itself, in a build without EthrexDB: dropping flags would change nothing there.
+    #[cfg(not(feature = "ethrexdb"))]
+    #[test]
+    fn a_build_without_ethrexdb_points_to_one_that_has_it() {
+        let dir = temp_datadir("remedy_not_compiled");
+        for file in ["CURRENT", "ethrexdb.dat"] {
+            fs::write(dir.join(file), b"x").unwrap();
+        }
+        set_schema_version(&dir, ethrex_storage::ETHREXDB_STORE_SCHEMA_VERSION);
+        let lock = DatadirLock::try_acquire(&dir).unwrap();
+        let before = snapshot_files(&dir);
+        let snap = mainnet_identity("snap");
+        let policy = resolve_l1_storage_policy(&dir, false, None, &SyncMode::Snap, false).unwrap();
+        assert_eq!(policy.backend, "rocksdb");
+        for message in [
+            prepare(&lock, &policy, &snap).unwrap_err().to_string(),
+            doctor_refusal(&dir, &policy, &snap),
+        ] {
+            assert!(message.contains("--features ethrexdb"), "{message}");
+            assert_eq!(recommended_backend(&message), Some("ethrexdb"), "{message}");
+        }
+        assert_eq!(snapshot_files(&dir), before);
+        drop(lock);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The reset requests that `ETHREX_AUTO_RESET_ON_MISMATCH=1` authorizes over a RocksDB datadir.
+    fn opted_in_resets(dir: &Path) -> Vec<L1StoragePolicy> {
+        vec![
+            snap_policy(dir, Some("rocksdb"), Some("e2"), Some(true)),
+            #[cfg(feature = "ethrexdb")]
+            snap_policy(dir, None, None, Some(true)),
+            #[cfg(feature = "ethrexdb")]
+            snap_policy(dir, Some("ethrexdb"), None, Some(true)),
+        ]
+    }
+
+    /// v34 recorded no sync mode: the body of block 1 tells its full-sync datadirs.
+    #[tokio::test]
+    async fn v34_full_sync_datadirs_are_never_reset() {
+        let dir = v34_rocksdb_datadir_with_bodies("v34_full", 1..=2).await;
+        let snap = mainnet_identity("snap");
+        let lock = DatadirLock::try_acquire(&dir).unwrap();
+        let before = snapshot_files(&dir);
+
+        for policy in opted_in_resets(&dir) {
+            let err = prepare(&lock, &policy, &snap).unwrap_err().to_string();
+            let doctor = doctor_refusal(&dir, &policy, &snap);
+            for message in [&err, &doctor] {
+                for expected in [
+                    "stores the body of block 1",
+                    "full block history",
+                    "empty --datadir",
+                    "`ethrex removedb`",
+                ] {
+                    assert!(
+                        message.contains(expected),
+                        "missing {expected:?} in: {message}"
+                    );
+                }
+            }
+            assert_remedy_keeps_the_database("v34 full", &lock, &err, SyncMode::Snap, Some(true));
+        }
+        // A corruption reset is refused for the same reason.
+        let err = maybe_reset_on_corrupt_open_error_with_identity(
+            &StoreError::DecodeError,
+            Some(&lock),
+            true,
+            "rocksdb",
+            None,
+            &snap,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("stores the body of block 1"), "{err}");
+
+        assert_eq!(snapshot_files(&dir), before);
+        assert!(!dir.join(TRANSITION_MARKER_FILENAME).exists());
+        drop(lock);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Control for the test above: without that body the opt-in works.
+    #[tokio::test]
+    async fn v34_snap_sync_datadirs_migrate_with_the_opt_in() {
+        for (tag, at_genesis) in [("v34_genesis", true), ("v34_snap", false)] {
+            for request in 0..opted_in_resets(Path::new("missing")).len() {
+                let dir = if at_genesis {
+                    v34_rocksdb_datadir(tag).await
+                } else {
+                    v34_rocksdb_datadir_with_bodies(tag, 2..=2).await
+                };
+                let snap = mainnet_identity("snap");
+                let lock = DatadirLock::try_acquire(&dir).unwrap();
+                let policy = opted_in_resets(&dir).swap_remove(request);
+                assert!(matches!(
+                    assess_datadir_transition_readonly(&dir, &policy, Some(&snap), false).unwrap(),
+                    DatadirTransitionAssessment::PendingReset { .. }
+                ));
+                assert!(matches!(
+                    prepare(&lock, &policy, &snap).unwrap(),
+                    DatadirPrepareOutcome::Reset { .. }
+                ));
+                assert!(!dir.join("CURRENT").exists());
+                assert_eq!(fs::read(dir.join("node.key")).unwrap(), b"node-key");
+                drop(lock);
+                let _ = fs::remove_dir_all(&dir);
+            }
+        }
+    }
+
+    /// The first v35 boot records a sync mode. A snap boot over a v34 full-sync datadir must not
+    /// record `snap`, or the opt-in would delete it on the next one.
+    #[tokio::test]
+    async fn a_snap_boot_does_not_hide_a_v34_full_sync_datadir() {
+        let snap = mainnet_identity("snap");
+        for (bodies, recorded) in [(1..=2, "full"), (2..=2, "snap")] {
+            let dir = v34_rocksdb_datadir_with_bodies("first_boot", bodies).await;
+            let lock = DatadirLock::try_acquire(&dir).unwrap();
+            let policy = snap_policy(&dir, None, None, None);
+            assert_eq!(
+                prepare(&lock, &policy, &snap).unwrap(),
+                DatadirPrepareOutcome::Ready
+            );
+            let sync_mode = {
+                let store =
+                    ethrex_storage::Store::new(&dir, ethrex_storage::EngineType::RocksDB).unwrap();
+                store.load_initial_state().await.unwrap();
+                assert_eq!(store.get_latest_block_number().unwrap(), 2);
+                assert_eq!(
+                    sync_mode_to_record(&store, &dir, "rocksdb", "dev")
+                        .await
+                        .unwrap(),
+                    "dev"
+                );
+                let sync_mode = sync_mode_to_record(&store, &dir, "rocksdb", "snap")
+                    .await
+                    .unwrap();
+                store.shutdown().await.unwrap();
+                sync_mode
+            };
+            assert_eq!(sync_mode, recorded);
+            stamp_validated_storage_meta(
+                &lock,
+                "rocksdb",
+                None,
+                &ExpectedDbIdentity {
+                    sync_mode,
+                    ..snap.clone()
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                is_corrupt_reset_eligible_for_datadir(&dir, "snap").unwrap(),
+                recorded == "snap"
+            );
+
+            let before = snapshot_files(&dir);
+            let policy = snap_policy(&dir, Some("rocksdb"), Some("e2"), Some(true));
+            if recorded == "full" {
+                let err = prepare(&lock, &policy, &snap).unwrap_err().to_string();
+                assert!(err.contains("initialized in 'full' mode"), "{err}");
+                assert_eq!(snapshot_files(&dir), before);
+            } else {
+                assert!(matches!(
+                    prepare(&lock, &policy, &snap).unwrap(),
+                    DatadirPrepareOutcome::Reset { .. }
+                ));
+            }
+            drop(lock);
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn the_recorded_sync_mode_never_loses_its_protection() {
+        for (recorded, booted, expected) in [
+            (None, "snap", "snap"),
+            (None, "dev", "dev"),
+            (None, "full", "full"),
+            (Some("snap"), "snap", "snap"),
+            (Some("snap"), "dev", "dev"),
+            (Some("snap"), "full", "full"),
+            (Some("dev"), "snap", "dev"),
+            (Some("dev"), "full", "full"),
+            (Some("full"), "snap", "full"),
+            (Some("full"), "dev", "full"),
+            (Some("full"), "full", "full"),
+        ] {
+            let dir = temp_datadir("stamp");
+            let lock = DatadirLock::try_acquire(&dir).unwrap();
+            if let Some(mode) = recorded {
+                write_storage_meta(
+                    &dir,
+                    &StorageDatadirMeta::with_identity(
+                        "rocksdb",
+                        None,
+                        Some(&mainnet_identity(mode)),
+                    ),
+                )
+                .unwrap();
+            }
+            stamp_validated_storage_meta(&lock, "rocksdb", None, &mainnet_identity(booted))
+                .unwrap();
+            assert_eq!(
+                read_storage_meta(&dir).unwrap().sync_mode.as_deref(),
+                Some(expected),
+                "{recorded:?} then {booted}"
+            );
+            drop(lock);
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// EthrexDB datadirs use the number after the RocksDB one, so a RocksDB datadir that has it
+    /// comes from a later release. No setting may reset it.
+    #[tokio::test]
+    async fn a_rocksdb_datadir_of_a_later_release_is_never_reset() {
+        use ethrex_storage::{ETHREXDB_STORE_SCHEMA_VERSION, STORE_SCHEMA_VERSION};
+        let newer = STORE_SCHEMA_VERSION + 1;
+        assert!(newer <= ETHREXDB_STORE_SCHEMA_VERSION);
+        let dir = v34_rocksdb_datadir("later_release").await;
+        set_schema_version(&dir, newer);
+        let snap = mainnet_identity("snap");
+        let lock = DatadirLock::try_acquire(&dir).unwrap();
+        let before = snapshot_files(&dir);
+        let assert_refused = |policy: &L1StoragePolicy, case: &str| {
+            let err = prepare(&lock, policy, &snap).unwrap_err();
+            assert!(
+                matches!(err, StoreError::IncompatibleDBVersion { found, expected }
+                    if (found, expected) == (newer, STORE_SCHEMA_VERSION)),
+                "{case}: {err}"
+            );
+            assert!(!is_auto_resettable_open_error(&err));
+            let doctor = doctor_refusal(&dir, policy, &snap);
+            assert!(doctor.contains("schema check failed"), "{case}: {doctor}");
+        };
+
+        for policy in opted_in_resets(&dir) {
+            assert_refused(&policy, "opt-in");
+        }
+        assert_eq!(snapshot_files(&dir), before);
+
+        // Nor does an interrupted reset finish on one, whether or not the marker says which
+        // backend it was deleting.
+        for source in ["", "\"source_backend\":\"rocksdb\","] {
+            fs::write(
+                dir.join(TRANSITION_MARKER_FILENAME),
+                interrupted_marker(source, &snap),
+            )
+            .unwrap();
+            for policy in opted_in_resets(&dir) {
+                assert_refused(&policy, "marker");
+            }
+        }
+        fs::remove_file(dir.join(TRANSITION_MARKER_FILENAME)).unwrap();
+        assert_eq!(snapshot_files(&dir), before);
+
+        // Control: the same datadir at the version this binary knows.
+        set_schema_version(&dir, STORE_SCHEMA_VERSION);
+        let policy = opted_in_resets(&dir).swap_remove(0);
+        assert!(matches!(
+            prepare(&lock, &policy, &snap).unwrap(),
+            DatadirPrepareOutcome::Reset { .. }
+        ));
+        drop(lock);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn interrupted_marker(source: &str, identity: &ExpectedDbIdentity) -> String {
+        format!(
+            "{{\"version\":1,\"reset_kind\":\"mismatch\",{source}\"target_backend\":\"rocksdb\",\"target_chain_id\":{},\"target_genesis_hash\":\"{:#x}\",\"target_sync_mode\":\"snap\",\"reason\":\"interrupted\",\"started_unix\":1}}",
+            identity.chain_id, identity.genesis_hash
+        )
+    }
+
+    /// The wipe of an EthrexDB datadir can stop after `ethrexdb.dat` is gone but before
+    /// `metadata.json` is. What is left looks like RocksDB at a newer version, and must still finish.
+    #[test]
+    fn an_interrupted_ethrexdb_wipe_finishes_without_its_state_file() {
+        let dir = temp_datadir("interrupted_ethrexdb");
+        set_schema_version(&dir, ethrex_storage::ETHREXDB_STORE_SCHEMA_VERSION);
+        fs::write(dir.join("000001.sst"), b"left").unwrap();
+        let snap = mainnet_identity("snap");
+        fs::write(
+            dir.join(TRANSITION_MARKER_FILENAME),
+            interrupted_marker("\"source_backend\":\"ethrexdb\",", &snap),
+        )
+        .unwrap();
+        let lock = DatadirLock::try_acquire(&dir).unwrap();
+        let policy = snap_policy(&dir, Some("rocksdb"), None, Some(true));
+        assert!(matches!(
+            assess_datadir_transition_readonly(&dir, &policy, Some(&snap), false).unwrap(),
+            DatadirTransitionAssessment::PendingReset { .. }
+        ));
+        assert!(matches!(
+            prepare(&lock, &policy, &snap).unwrap(),
+            DatadirPrepareOutcome::Reset { .. }
+        ));
+        assert!(!dir.join("000001.sst").exists());
+        drop(lock);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A reset records the backend it deletes, which the test above relies on.
+    #[tokio::test]
+    async fn a_reset_records_the_backend_it_deletes() {
+        let dir = v34_rocksdb_datadir("marker_source").await;
+        let snap = mainnet_identity("snap");
+        let lock = DatadirLock::try_acquire(&dir).unwrap();
+        // A directory in place of a database file stops the wipe after the marker is written.
+        let blocker = dir.join("ethrex_storage_meta.json");
+        let native_lock = ethrex_storage::acquire_rocksdb_native_lock_guard(&dir).unwrap();
+        fs::create_dir(&blocker).unwrap();
+        atomic_transition_wipe_and_write_meta(
+            &lock,
+            &native_lock,
+            TransitionKind::Mismatch,
+            Some("rocksdb"),
+            "ethrexdb",
+            None,
+            Some(&snap),
+            "test",
+        )
+        .unwrap_err();
+        let marker = read_transition_marker_strict(&dir).unwrap();
+        assert_eq!(marker.source_backend.as_deref(), Some("rocksdb"));
+        drop((native_lock, lock));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A schema bump without a migration refuses the previous version. That error must not count as
+    /// corruption, which snap-sync nodes on EthrexDB reset by default.
+    #[test]
+    fn an_older_ethrexdb_schema_version_is_not_resettable_corruption() {
+        for (found, current) in [(3, 5), (5, 6)] {
+            let err = ethrex_storage::store::check_ethrexdb_schema_version(found, current, 4)
+                .unwrap_err();
+            assert!(!is_auto_resettable_open_error(&err), "{err}");
+        }
     }
 
     #[test]
@@ -4044,25 +5570,55 @@ mod tests {
         assert!(!non_linux_policy.auto_reset_on_mismatch);
         assert!(!non_linux_policy.auto_reset_on_corrupt);
 
-        // Scenario 3: Reverse rollback on Linux L1 (main reverted so compiled default flips back
-        // to rocksdb). First verify feature-disabled refusal under production `ExpectedDbIdentity`
-        // when `ethrexdb.dat` cannot be inspected, then verify full rollback when inspectable.
-        let rollback_policy = resolve_l1_storage_policy_with_inputs(
+        // A build that supports EthrexDB without defaulting to it (macOS, L2) keeps the datadir.
+        let opted_in_non_linux_policy = resolve_l1_storage_policy_with_inputs(
             &dir,
             false,
             None,
             &SyncMode::Snap,
             false,
             false,
-            true,
             false,
+            true,
             COMPILED_DATA_EPOCH,
             None,
-            None,
+            Some(true),
             None,
             DEFAULT_MAX_BOOT_FAILURES,
         )
         .unwrap();
+        assert_eq!(
+            (
+                opted_in_non_linux_policy.backend,
+                opted_in_non_linux_policy.data_epoch.as_deref()
+            ),
+            ("ethrexdb", Some(COMPILED_DATA_EPOCH))
+        );
+
+        // Scenario 3: Reverse rollback on Linux L1 (main reverted so compiled default flips back
+        // to rocksdb). First verify feature-disabled refusal under production `ExpectedDbIdentity`
+        // when `ethrexdb.dat` cannot be inspected, then verify full rollback when inspectable.
+        let resolve_rollback = |auto_reset_on_mismatch| {
+            resolve_l1_storage_policy_with_inputs(
+                &dir,
+                false,
+                None,
+                &SyncMode::Snap,
+                false,
+                false,
+                true,
+                false,
+                COMPILED_DATA_EPOCH,
+                None,
+                auto_reset_on_mismatch,
+                None,
+                DEFAULT_MAX_BOOT_FAILURES,
+            )
+            .unwrap()
+        };
+        // Replacing EthrexDB with RocksDB is never a default.
+        assert!(!resolve_rollback(None).auto_reset_on_mismatch);
+        let rollback_policy = resolve_rollback(Some(true));
         assert_eq!(rollback_policy.backend, "rocksdb");
         assert!(rollback_policy.is_default_backend);
         assert_eq!(rollback_policy.data_epoch, None);
@@ -4080,10 +5636,11 @@ mod tests {
                     .hash(),
                 sync_mode: "snap",
             };
-            // Seed valid schema metadata + sidecar identity (without a full RocksDB manifest) so
+            // Seed valid schema metadata + sidecar identity (without a RocksDB store) so
             // pre-reset verification advances past schema/identity checks and reaches the
             // feature-disabled `inspect_ethrexdb_head_read_only` guard.
             let _ = fs::remove_file(dir.join("CURRENT"));
+            let _ = fs::remove_file(dir.join("000001.sst"));
             fs::write(
                 dir.join(ethrex_storage::STORE_METADATA_FILENAME),
                 format!(
@@ -4118,6 +5675,7 @@ mod tests {
             );
             assert!(dir.join("ethrexdb.dat").exists());
             fs::write(dir.join("CURRENT"), b"MANIFEST-000001\n").unwrap();
+            fs::write(dir.join("000001.sst"), b"sst").unwrap();
         }
 
         let outcome = prepare_datadir_internal(
@@ -4128,6 +5686,7 @@ mod tests {
             rollback_policy.explicit_mismatch_opt_in,
             rollback_policy.auto_reset_on_mismatch,
             rollback_policy.auto_reset_on_corrupt,
+            rollback_policy.explicit_corrupt_opt_in,
             false,
             None,
         )
@@ -4163,6 +5722,7 @@ mod tests {
             rollback_policy.explicit_mismatch_opt_in,
             rollback_policy.auto_reset_on_mismatch,
             rollback_policy.auto_reset_on_corrupt,
+            rollback_policy.explicit_corrupt_opt_in,
             false,
             None,
         )
@@ -4206,24 +5766,33 @@ mod tests {
 
         let lock = DatadirLock::try_acquire(&dir).unwrap();
 
-        // Linux L1 snap-sync default policy selects ethrexdb + COMPILED_DATA_EPOCH + auto-reset.
-        let policy = resolve_l1_storage_policy_with_inputs(
-            &dir,
-            false,
-            None,
-            &SyncMode::Snap,
-            false,
-            true,
-            true,
-            true,
-            COMPILED_DATA_EPOCH,
-            None,
-            None,
-            None,
-            DEFAULT_MAX_BOOT_FAILURES,
-        )
-        .unwrap();
+        // By default a Linux L1 snap-sync node keeps the RocksDB datadir and opens it in place.
+        let default_policy = snap_policy(&dir, None, None, None);
+        assert_eq!(default_policy.backend, "rocksdb");
+        assert!(default_policy.keeps_existing_rocksdb);
+        assert_eq!(
+            prepare(&lock, &default_policy, &expected_id).unwrap(),
+            DatadirPrepareOutcome::Ready
+        );
+        assert!(dir.join("CURRENT").exists());
+        assert!(dir.join("snap1_trie_scratch/000001.sst").exists());
+        assert_eq!(
+            ethrex_storage::store::read_store_schema_version(&dir).unwrap(),
+            Some(ethrex_storage::STORE_SCHEMA_VERSION)
+        );
+        {
+            let store = Store::new(&dir, EngineType::RocksDB).unwrap();
+            store.load_initial_state().await.unwrap();
+            assert_eq!(
+                store.get_canonical_block_hash(0).await.unwrap(),
+                Some(expected_id.genesis_hash)
+            );
+        }
+
+        // With the opt-in the default policy selects ethrexdb + COMPILED_DATA_EPOCH + reset.
+        let policy = snap_policy(&dir, None, None, Some(true));
         assert_eq!(policy.backend, "ethrexdb");
+        assert!(!policy.keeps_existing_rocksdb);
         assert_eq!(policy.data_epoch.as_deref(), Some(COMPILED_DATA_EPOCH));
         assert!(policy.auto_reset_on_mismatch);
         assert!(policy.auto_reset_on_corrupt);
@@ -4276,6 +5845,10 @@ mod tests {
             store.flush_all_cfs().unwrap();
         }
         assert!(dir.join("ethrexdb.dat").exists());
+        assert_eq!(
+            ethrex_storage::store::read_store_schema_version(&dir).unwrap(),
+            Some(ethrex_storage::ETHREXDB_STORE_SCHEMA_VERSION)
+        );
 
         // Second startup at the same epoch MUST be Ready (zero wipe).
         assert_eq!(
@@ -4340,7 +5913,9 @@ mod tests {
     #[tokio::test]
     async fn scenario_6_protected_errors_never_wipe_or_increment_boot_failures() {
         use ethrex_config::networks::{Network, PublicNetwork};
-        use ethrex_storage::{EngineType, STORE_SCHEMA_VERSION, Store};
+        use ethrex_storage::{
+            ETHREXDB_STORE_SCHEMA_VERSION, EngineType, STORE_SCHEMA_VERSION, Store,
+        };
 
         // 6a: Wrong network across transition (Sepolia RocksDB datadir opened for Mainnet) ->
         // MUST refuse with IncompatibleChainConfig, wipe ZERO files, and leave boot failures 0.
@@ -4408,7 +5983,11 @@ mod tests {
         fs::remove_file(dir.join(TRANSITION_MARKER_FILENAME)).unwrap();
 
         // 6b: Newer-schema downgrade AND schema version 0 protection -> refuse even with auto-reset.
-        for bad_schema in [0u64, STORE_SCHEMA_VERSION + 1] {
+        for bad_schema in [
+            0u64,
+            STORE_SCHEMA_VERSION + 1,
+            ETHREXDB_STORE_SCHEMA_VERSION + 1,
+        ] {
             fs::write(
                 dir.join("metadata.json"),
                 format!("{{\"schema_version\":{bad_schema}}}"),
@@ -4979,7 +6558,7 @@ mod tests {
 
     #[test]
     fn marker_recovery_rejects_operational_io_errors_and_intact_foreign_db_without_schema_file() {
-        // P0-1: Operational / hardware I/O errors and unknown errors MUST NEVER be whitelisted as
+        // Operational / hardware I/O errors and unknown errors MUST NEVER be whitelisted as
         // interrupted-wipe remnants, and MUST be protected from incrementing crash-loop failures.
         for rejected in [
             StoreError::Custom(
@@ -5042,7 +6621,7 @@ mod tests {
             );
         }
 
-        // P0-2: An intact Sepolia RocksDB database whose `metadata.json` was removed + no storage
+        // An intact Sepolia RocksDB database whose `metadata.json` was removed + no storage
         // sidecar + a valid Mainnet transition marker MUST still fail closed with
         // `IncompatibleChainConfig` instead of wiping Sepolia!
         let dir = temp_datadir("p0_2_missing_schema_foreign_db");
@@ -5095,7 +6674,7 @@ mod tests {
         );
         assert!(dir.join("CURRENT").exists());
 
-        // P1-5 / P1-7: Unknown or blank persisted backend in `ethrex_storage_meta.json` MUST fail
+        // Unknown or blank persisted backend in `ethrex_storage_meta.json` MUST fail
         // closed instead of authorizing an automatic mismatch wipe!
         let typo_meta_dir = temp_datadir("p1_5_unknown_persisted_backend");
         fs::write(typo_meta_dir.join("CURRENT"), b"MANIFEST-000001\n").unwrap();
@@ -5112,7 +6691,7 @@ mod tests {
         .unwrap();
         assert!(read_storage_meta_checked(&typo_meta_dir).is_err());
 
-        // P1-5: Non-destructive preparation allows L2 rollup artifacts ONLY when
+        // Non-destructive preparation allows L2 rollup artifacts ONLY when
         // `allow_l2_artifacts` is true (e.g. `import --l2` / `import-bench --l2`).
         let l2_dir = temp_datadir("p1_5_l2_non_destructive");
         fs::create_dir_all(l2_dir.join("rollup_store")).unwrap();
@@ -5128,8 +6707,8 @@ mod tests {
     }
 
     #[test]
-    fn round15_symlink_traversal_marker_safety_and_corruption_classifier_regressions() {
-        // P2-2: Genuine RocksDB Corruption diagnostics naming a datadir with `ethrex_` in its
+    fn symlink_traversal_marker_safety_and_corruption_classifier_regressions() {
+        // Genuine RocksDB Corruption diagnostics naming a datadir with `ethrex_` in its
         // path MUST still be recognized as auto-resettable corruption, while operational I/O and
         // config errors remain excluded.
         assert!(is_auto_resettable_open_error(&StoreError::Custom(
@@ -5148,7 +6727,7 @@ mod tests {
             "invalid ETHREXDB_IO_BACKEND=bogus".to_string(),
         )));
 
-        // P2-1: Shared filename-aware structural-remnant classifier rejects unrelated missing
+        // Shared filename-aware structural-remnant classifier rejects unrelated missing
         // files even under valid RocksDB wrappers.
         assert!(!ethrex_storage::is_rocksdb_structural_remnant_error(
             &StoreError::Custom(
@@ -5157,7 +6736,7 @@ mod tests {
             ),
         ));
 
-        // Round 16/17 P1-1, P1-2, P2-5: Exact numeric EthrexDB staging/pivot-temp/sidecar
+        // Exact numeric EthrexDB staging/pivot-temp/sidecar
         // predicates reject unrelated files (`ethrexdb.staging-notes`,
         // `ethrexdb.dat.staging.2026.12.15`, `ethrexdb.pivot_manifest.tmp.operator`) while
         // recognizing exact staging files and their `.lidx`/`.sflt`/`.sflt.tmp` sidecars.
@@ -5200,7 +6779,7 @@ mod tests {
         assert!(ethrex_storage::is_ethrexdb_staging_or_sidecar_filename(
             ".ethrexdb.dat.staging.1234.999.lidx.tmp.550e8400-e29b-41d4-a716-446655440000"
         ));
-        // Round 18 P1-3: Unrelated operator backups sharing prefixes must NEVER be wiped.
+        // Unrelated operator backups sharing prefixes must NEVER be wiped.
         for operator_backup in [
             "ethrexdb.code.backup",
             "code.slab.archive",
@@ -5218,7 +6797,7 @@ mod tests {
         }
         assert!(is_wipeable_db_file("LOG.old.1734200000123456"));
         assert!(is_wipeable_db_file("metadata.json.tmp.1234.567890"));
-        // Round 18 P2-6: Paths like `/data/lock files/MANIFEST-000001` must NOT trigger lock
+        // Paths like `/data/lock files/MANIFEST-000001` must NOT trigger lock
         // status exclusions while genuine lock-file status segments still stay protected.
         assert!(ethrex_storage::is_rocksdb_structural_remnant_error(
             &StoreError::Custom(
@@ -5230,7 +6809,7 @@ mod tests {
             "Failed to get from chain_data: Corruption: bad block in /data/lock files/000123.sst"
                 .to_string(),
         )));
-        // Round 20 P1: EthrexDB operational I/O failures (`I/O error:` / `OS I/O error:`) MUST be
+        // EthrexDB operational I/O failures (`I/O error:` / `OS I/O error:`) MUST be
         // protected during startup recovery so transient disk/NFS timeouts cannot increment the
         // crash-loop counter, while structural page validation & page-truncation EOF stay
         // auto-resettable.
@@ -5247,7 +6826,7 @@ mod tests {
         assert!(is_auto_resettable_open_error(&StoreError::Custom(
             "ethrexdb: I/O error: unexpected EOF reading page 42".to_string(),
         )));
-        let staging_dir = temp_datadir("round16_p1_1_unrelated_staging");
+        let staging_dir = temp_datadir("unrelated_staging");
         fs::write(staging_dir.join("CURRENT"), b"MANIFEST-000001\n").unwrap();
         fs::write(staging_dir.join("ethrexdb.staging-notes"), b"notes").unwrap();
         fs::write(
@@ -5261,7 +6840,7 @@ mod tests {
         assert!(detect_existing_datadir_state(&staging_dir).is_err());
         let _ = fs::remove_dir_all(&staging_dir);
 
-        // Round 16/17 P2-2 & P2-7: Lock path matching must NOT suppress genuine corruption or
+        // Lock path matching must NOT suppress genuine corruption or
         // remnants under `/data/locked_volume/` OR `/data/lock backup/`, while still protecting
         // actual `/data/db/LOCK` errors (including datadirs containing spaces).
         assert!(is_auto_resettable_open_error(&StoreError::Custom(
@@ -5284,11 +6863,11 @@ mod tests {
             ),
         ));
 
-        // Round 17 P2-6: Full-sync auto-detection with an interrupted EthrexDB transition marker
+        // Full-sync auto-detection with an interrupted EthrexDB transition marker
         // MUST resolve back to the marker's target backend (`ethrexdb`), not silently switch to
         // `rocksdb`.
         {
-            let full_marker_dir = temp_datadir("round17_p2_6_full_marker_target");
+            let full_marker_dir = temp_datadir("full_marker_target");
             fs::write(
                 full_marker_dir.join(TRANSITION_MARKER_FILENAME),
                 "{\"version\":1,\"reset_kind\":\"mismatch\",\"target_backend\":\"ethrexdb\",\"target_chain_id\":1,\"target_genesis_hash\":\"0x0000000000000000000000000000000000000000000000000000000000000001\",\"target_sync_mode\":\"full\",\"reason\":\"epoch\",\"started_unix\":1}",
@@ -5314,10 +6893,10 @@ mod tests {
             let _ = fs::remove_dir_all(&full_marker_dir);
         }
 
-        // Round 16 P1-4: Corruption reset MUST refuse protected modes (`full`/`dev`) BEFORE
+        // Corruption reset MUST refuse protected modes (`full`/`dev`) BEFORE
         // publishing any marker, matching marker recovery authorization.
         {
-            let full_corrupt_dir = temp_datadir("round16_p1_4_full_corrupt");
+            let full_corrupt_dir = temp_datadir("full_corrupt");
             let rt = tokio::runtime::Runtime::new().unwrap();
             let mainnet_genesis = ethrex_config::networks::Network::mainnet()
                 .get_genesis()
@@ -5366,7 +6945,7 @@ mod tests {
             let _ = fs::remove_dir_all(&full_corrupt_dir);
         }
 
-        // P1-2 & P1-3: Intermediate directory symlinks traversing wipeable datadir dirs
+        // Intermediate directory symlinks traversing wipeable datadir dirs
         // (`nodekey -> alias/key`, `alias -> snap1_trie_scratch/secrets`,
         // `snap1_trie_scratch/secrets -> external_dir`) MUST be rejected BEFORE any transition
         // marker is written and BEFORE `removedb` deletes anything.
@@ -5374,8 +6953,8 @@ mod tests {
         {
             use std::os::unix::fs::symlink;
 
-            let dir = temp_datadir("round15_p1_2_3_intermediate_symlink");
-            let ext = temp_datadir("round15_p1_2_3_external");
+            let dir = temp_datadir("intermediate_symlink");
+            let ext = temp_datadir("external_target");
             fs::write(ext.join("key"), b"operator-secret-key").unwrap();
             fs::create_dir_all(dir.join("snap1_trie_scratch")).unwrap();
             symlink(&ext, dir.join("snap1_trie_scratch/secrets")).unwrap();
@@ -5421,7 +7000,7 @@ mod tests {
                 err.to_string().contains("traverses wipeable datadir path"),
                 "expected wipeable-traversal refusal, got: {err}"
             );
-            // P1-3: Transition marker MUST NOT have been left armed on disk!
+            // Transition marker MUST NOT have been left armed on disk!
             assert!(
                 !dir.join(TRANSITION_MARKER_FILENAME).exists(),
                 "refused identity check must never leave an armed transition marker behind"
@@ -5429,7 +7008,7 @@ mod tests {
             assert!(dir.join("CURRENT").exists());
             assert!(dir.join("snap1_trie_scratch/secrets").exists());
 
-            // P1-2: Explicit `removedb` must also refuse and preserve `snap1_trie_scratch/secrets`.
+            // Explicit `removedb` must also refuse and preserve `snap1_trie_scratch/secrets`.
             let err = wipe_db_state_for_explicit_removedb(&lock).unwrap_err();
             assert!(
                 err.to_string().contains("traverses wipeable datadir path"),
@@ -5445,5 +7024,288 @@ mod tests {
             let _ = fs::remove_dir_all(&dir);
             let _ = fs::remove_dir_all(&ext);
         }
+    }
+
+    #[test]
+    fn ethrexdb_pure_detection_mixed_refusal_and_policy_preserves_hybrid_default() {
+        let dir_guard = tempfile::tempdir().unwrap();
+        let dir = dir_guard.path();
+        fs::create_dir_all(dir.join(ethrex_storage::CHAIN_HISTORY_SUBDIR)).unwrap();
+        let (detected, _, _) = detect_existing_datadir_state(dir).unwrap();
+        assert_eq!(detected.as_deref(), Some("ethrexdb-pure"));
+
+        // Default Linux L1 snap-sync stays strictly on hybrid `"ethrexdb"`.
+        let empty_guard = tempfile::tempdir().unwrap();
+        let empty = empty_guard.path();
+        let snap_default = resolve_l1_storage_policy_with_inputs(
+            empty,
+            false,
+            None,
+            &SyncMode::Snap,
+            false,
+            true,
+            true,
+            true,
+            COMPILED_DATA_EPOCH,
+            None,
+            None,
+            None,
+            3,
+        )
+        .unwrap();
+        assert_eq!(snap_default.backend, "ethrexdb");
+
+        // `--syncmode full` without explicit `--storage-backend` auto-detects `"ethrexdb-pure"`.
+        let full_auto = resolve_l1_storage_policy_with_inputs(
+            dir,
+            false,
+            None,
+            &SyncMode::Full,
+            false,
+            true,
+            true,
+            true,
+            COMPILED_DATA_EPOCH,
+            None,
+            None,
+            None,
+            3,
+        )
+        .unwrap();
+        assert_eq!(full_auto.backend, "ethrexdb-pure");
+        assert!(full_auto.auto_detected_existing_backend);
+
+        // `chain_history` and `.chain_history.init.*` are recognized as wipeable DB dirs.
+        assert!(is_wipeable_db_dir(ethrex_storage::CHAIN_HISTORY_SUBDIR));
+        assert!(is_wipeable_db_dir(".chain_history.init.1234.5"));
+
+        // Mixed `chain_history/` + RocksDB `CURRENT` MUST fail closed!
+        fs::write(dir.join("CURRENT"), b"MANIFEST-000001\n").unwrap();
+        let err = detect_existing_datadir_state(dir).unwrap_err();
+        assert!(
+            err.to_string().contains("both pure-Rust"),
+            "expected mixed-datadir refusal, got: {err}"
+        );
+    }
+
+    #[cfg(feature = "ethrexdb")]
+    #[test]
+    fn implicit_snap_startup_never_auto_wipes_pure_rust_datadir_and_wipe_preflights_history_dir() {
+        let dir_guard = tempfile::tempdir().unwrap();
+        let dir = dir_guard.path();
+        let network = ethrex_config::networks::Network::PublicNetwork(
+            ethrex_config::networks::PublicNetwork::Hoodi,
+        );
+        let genesis = network.get_genesis().unwrap();
+        let genesis_hash = genesis.get_block().hash();
+        let id = ExpectedDbIdentity {
+            chain_id: genesis.config.chain_id,
+            genesis_hash,
+            sync_mode: "snap",
+        };
+
+        // Populate a real `ethrexdb-pure` snap datadir.
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let mut store =
+                ethrex_storage::Store::new(dir, ethrex_storage::EngineType::EthrexDbPureRust)
+                    .unwrap();
+            store.add_initial_state(genesis.clone()).await.unwrap();
+            store.shutdown().await.unwrap();
+        });
+        write_storage_meta(
+            dir,
+            &StorageDatadirMeta::with_identity("ethrexdb-pure", None, Some(&id)),
+        )
+        .unwrap();
+
+        // Implicit default Linux L1 snap-sync policy resolves hybrid `ethrexdb` with implicit
+        // `auto_reset_on_mismatch = true` (`explicit_mismatch_opt_in = false`).
+        let implicit_snap_policy = resolve_l1_storage_policy_with_inputs(
+            dir,
+            false,
+            None,
+            &SyncMode::Snap,
+            false,
+            true,
+            true,
+            true,
+            COMPILED_DATA_EPOCH,
+            None,
+            None,
+            None,
+            3,
+        )
+        .unwrap();
+        assert_eq!(implicit_snap_policy.backend, "ethrexdb");
+        assert!(implicit_snap_policy.auto_reset_on_mismatch);
+        assert!(!implicit_snap_policy.explicit_mismatch_opt_in);
+
+        // Both doctor (`assess_datadir_transition_readonly`) AND startup MUST REFUSE without
+        // touching `chain_history/` or `ethrexdb.dat`!
+        let assessment =
+            assess_datadir_transition_readonly(dir, &implicit_snap_policy, Some(&id), false)
+                .unwrap();
+        assert!(
+            matches!(assessment, DatadirTransitionAssessment::Refused { .. }),
+            "expected Refused for implicit snap default on ethrexdb-pure datadir, got {assessment:?}"
+        );
+
+        let lock = DatadirLock::try_acquire(dir).unwrap();
+        let err = prepare_datadir_for_backend_and_epoch_checked(
+            &lock,
+            implicit_snap_policy.backend,
+            implicit_snap_policy.data_epoch.as_deref(),
+            implicit_snap_policy.auto_reset_on_mismatch,
+            implicit_snap_policy.explicit_mismatch_opt_in,
+            implicit_snap_policy.auto_reset_on_mismatch,
+            implicit_snap_policy.auto_reset_on_corrupt,
+            &id,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("mismatch"),
+            "expected mismatch refusal, got: {err}"
+        );
+        assert!(
+            dir.join(ethrex_storage::CHAIN_HISTORY_SUBDIR).is_dir(),
+            "chain_history/ MUST remain intact after implicit snap refusal"
+        );
+        assert!(
+            dir.join("ethrexdb.dat").is_file(),
+            "ethrexdb.dat MUST remain intact after implicit snap refusal"
+        );
+
+        // Planting an unrecognized operator file inside `chain_history/` MUST block explicit
+        // `removedb` BEFORE deleting a single database file!
+        let foreign_file = dir
+            .join(ethrex_storage::CHAIN_HISTORY_SUBDIR)
+            .join("operator_backup.txt");
+        fs::write(&foreign_file, b"do-not-delete").unwrap();
+        let wipe_err = wipe_db_state_for_explicit_removedb(&lock).unwrap_err();
+        assert!(
+            wipe_err.to_string().contains("unrecognized file"),
+            "expected unrecognized-file refusal, got: {wipe_err}"
+        );
+        assert!(
+            dir.join("ethrexdb.dat").is_file(),
+            "ethrexdb.dat must not be deleted on preflight failure"
+        );
+        assert!(foreign_file.is_file(), "foreign file must remain intact");
+        fs::remove_file(&foreign_file).unwrap();
+
+        // An interrupted transition marker targeting `ethrexdb-pure` MUST NOT silently retarget to
+        // hybrid `ethrexdb` under implicit snap restart.
+        let marker = TransitionMarker {
+            version: TRANSITION_MARKER_VERSION,
+            reset_kind: TransitionKind::Mismatch,
+            source_backend: Some("ethrexdb-pure".to_string()),
+            target_backend: "ethrexdb-pure".to_string(),
+            target_epoch: None,
+            target_chain_id: Some(id.chain_id),
+            target_genesis_hash: Some(format!("{:#x}", id.genesis_hash)),
+            target_sync_mode: Some("snap".to_string()),
+            reason: "interrupted pure-rust transition".to_string(),
+            started_unix: now_unix_secs(),
+        };
+        atomic_write_json(&dir.join(TRANSITION_MARKER_FILENAME), &marker).unwrap();
+        let retarget_err = prepare_datadir_for_backend_and_epoch_checked(
+            &lock,
+            implicit_snap_policy.backend,
+            implicit_snap_policy.data_epoch.as_deref(),
+            implicit_snap_policy.auto_reset_on_mismatch,
+            implicit_snap_policy.explicit_mismatch_opt_in,
+            implicit_snap_policy.auto_reset_on_mismatch,
+            implicit_snap_policy.auto_reset_on_corrupt,
+            &id,
+        )
+        .unwrap_err();
+        assert!(
+            retarget_err
+                .to_string()
+                .contains("conflicts with requested backend"),
+            "expected marker retarget refusal, got: {retarget_err}"
+        );
+        assert!(dir.join(ethrex_storage::CHAIN_HISTORY_SUBDIR).is_dir());
+
+        // Pass 2 P0 #1 regression: even if an interrupted transition marker targets hybrid
+        // `ethrexdb` (same as implicit snap default), a surviving pure-Rust source MUST still
+        // refuse implicit snap resume without explicit opt-in (in BOTH startup AND doctor)!
+        let pure_to_hybrid_marker = TransitionMarker {
+            version: TRANSITION_MARKER_VERSION,
+            reset_kind: TransitionKind::Mismatch,
+            source_backend: Some("ethrexdb-pure".to_string()),
+            target_backend: "ethrexdb".to_string(),
+            target_epoch: Some(COMPILED_DATA_EPOCH.to_string()),
+            target_chain_id: Some(id.chain_id),
+            target_genesis_hash: Some(format!("{:#x}", id.genesis_hash)),
+            target_sync_mode: Some("snap".to_string()),
+            reason: "interrupted pure->hybrid transition".to_string(),
+            started_unix: now_unix_secs(),
+        };
+        atomic_write_json(
+            &dir.join(TRANSITION_MARKER_FILENAME),
+            &pure_to_hybrid_marker,
+        )
+        .unwrap();
+        let doc_assess =
+            assess_datadir_transition_readonly(dir, &implicit_snap_policy, Some(&id), false)
+                .unwrap();
+        assert!(
+            matches!(doc_assess, DatadirTransitionAssessment::Refused { .. }),
+            "doctor must refuse implicit resume when source is ethrexdb-pure: {doc_assess:?}"
+        );
+        let src_err =
+            prepare_datadir_for_l1_policy_checked(&lock, &implicit_snap_policy, &id).unwrap_err();
+        assert!(
+            src_err.to_string().contains("ethrexdb-pure"),
+            "startup must refuse implicit resume when source is ethrexdb-pure, got: {src_err}"
+        );
+        assert!(dir.join(ethrex_storage::CHAIN_HISTORY_SUBDIR).is_dir());
+
+        // Pass 3 P0-1 regression: a `Corrupt` marker whose target matches the implicit hybrid
+        // default MUST ALSO refuse implicit snap recovery when source OR surviving datadir is
+        // pure-Rust (`explicit_corrupt_opt_in == false`) in BOTH doctor AND startup!
+        let corrupt_pure_marker = TransitionMarker {
+            version: TRANSITION_MARKER_VERSION,
+            reset_kind: TransitionKind::Corrupt,
+            source_backend: Some("ethrexdb-pure".to_string()),
+            target_backend: "ethrexdb".to_string(),
+            target_epoch: Some(COMPILED_DATA_EPOCH.to_string()),
+            target_chain_id: Some(id.chain_id),
+            target_genesis_hash: Some(format!("{:#x}", id.genesis_hash)),
+            target_sync_mode: Some("snap".to_string()),
+            reason: "interrupted corrupt transition".to_string(),
+            started_unix: now_unix_secs(),
+        };
+        atomic_write_json(&dir.join(TRANSITION_MARKER_FILENAME), &corrupt_pure_marker).unwrap();
+        let doc_corrupt =
+            assess_datadir_transition_readonly(dir, &implicit_snap_policy, Some(&id), false)
+                .unwrap();
+        assert!(
+            matches!(doc_corrupt, DatadirTransitionAssessment::Refused { .. }),
+            "doctor must refuse implicit corrupt resume involving ethrexdb-pure: {doc_corrupt:?}"
+        );
+        let corrupt_err =
+            prepare_datadir_for_l1_policy_checked(&lock, &implicit_snap_policy, &id).unwrap_err();
+        assert!(
+            corrupt_err.to_string().contains("auto_reset_on_corrupt"),
+            "startup must refuse implicit corrupt resume involving ethrexdb-pure, got: {corrupt_err}"
+        );
+        assert!(dir.join(ethrex_storage::CHAIN_HISTORY_SUBDIR).is_dir());
+
+        // Pass 3 P0-2 regression: unmarked detached transition trash alongside stray `LOG` and
+        // pure-Rust metadata must NEVER be misclassified as hybrid or implicitly wiped.
+        fs::remove_file(dir.join(TRANSITION_MARKER_FILENAME)).unwrap();
+        fs::rename(
+            dir.join(ethrex_storage::CHAIN_HISTORY_SUBDIR),
+            dir.join(ethrex_storage::TRANSITION_TRASH_CHAIN_HISTORY_SUBDIR),
+        )
+        .unwrap();
+        fs::write(dir.join("LOG"), b"stray log").unwrap();
+        assert!(
+            detect_existing_datadir_state(dir).is_err(),
+            "detached pure-Rust trash + stray LOG must fail closed as mixed layout"
+        );
     }
 }

@@ -301,6 +301,68 @@ async fn e2e_anvil_parity_superpowers_and_security_gates() {
     handle.shutdown();
 }
 
+/// A clean shutdown leaves EthrexDB's durable head below the canonical one. A datadir is forked at
+/// the former, whose state it holds, and at no other block.
+#[cfg(feature = "ethrexdb")]
+#[tokio::test(flavor = "multi_thread")]
+async fn an_ethrexdb_datadir_is_forked_at_its_durable_head() {
+    use ethrex_blockchain::{
+        Blockchain,
+        payload::{BuildPayloadArgs, create_payload},
+    };
+
+    let genesis = Genesis::try_from(std::path::Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../fixtures/genesis/l1.json"
+    )))
+    .expect("load genesis");
+    let dir = tempfile::tempdir().expect("tempdir");
+    {
+        let mut store = Store::new(dir.path(), EngineType::EthrexDbHybrid).expect("open hybrid");
+        store.add_initial_state(genesis).await.expect("add genesis");
+        let parent = store.get_block_header(0).unwrap().expect("genesis header");
+        let args = BuildPayloadArgs {
+            parent: parent.hash(),
+            timestamp: parent.timestamp + 12,
+            fee_recipient: Address::zero(),
+            random: H256::zero(),
+            withdrawals: Some(Vec::new()),
+            beacon_root: Some(H256::zero()),
+            slot_number: None,
+            version: 3,
+            elasticity_multiplier: 2,
+            gas_ceil: parent.gas_limit,
+        };
+        let blockchain = Blockchain::default_with_store(store.clone());
+        let template = create_payload(&args, &store, Bytes::new()).expect("create payload");
+        let block = blockchain
+            .build_payload_with_transactions(template, Vec::new())
+            .expect("build block 1")
+            .payload;
+        let hash = block.hash();
+        blockchain
+            .add_block_pipeline(block, None)
+            .expect("import block 1");
+        store
+            .forkchoice_update(vec![(1, hash)], 1, hash, None, None)
+            .await
+            .expect("make block 1 canonical");
+        store.shutdown().await.expect("shutdown writer");
+        assert_eq!(store.get_latest_block_number().unwrap(), 1);
+        assert_eq!(store.inline_merkle_v2_durable_head_block().unwrap().0, 0);
+    }
+
+    let fork_at = |fork_block_number| {
+        ForkEngine::new(ForkConfig {
+            datadir: Some(dir.path().to_path_buf()),
+            fork_block_number,
+            ..Default::default()
+        })
+    };
+    assert_eq!(fork_at(None).expect("durable head").head_header().number, 0);
+    assert!(fork_at(Some(1)).is_err());
+}
+
 #[tokio::test]
 #[cfg(feature = "ethrexdb")]
 async fn ethrexdb_zero_copy_mount_computes_real_state_roots_and_verified_mpt_proofs() {

@@ -1113,7 +1113,7 @@ mod tests {
         }
     }
 
-    /// Codex's example: a child at base fee 17 with one blob's excess follows a parent at fee
+    /// Example: a child at base fee 17 with one blob's excess follows a parent at fee
     /// 16 that used its blob target and a little more than its gas target.
     #[test]
     fn a_parent_with_another_base_fee_reaches_the_case_s_header() {

@@ -14,7 +14,7 @@ Most Ethereum clients bolt an EVM onto a general-purpose key-value store (RocksD
 Ethrex controls the **entire vertical stack in pure Rust**:
 
 1. **`EthrexDB v6`** — An Ethereum-native copy-on-write 4 KiB page database with co-located Merkle anchors (`148 GiB` Mainnet live state, `~7 µs` zero-copy `StateBranch` forks, `open_read_only()` multi-reader snapshots, `18 ns` `S3FifoPageCache`, `.sflt` Ribbon filter at `2.7M–9.0M` empty-slot misses/s, and AVX-512 parallel Keccak Merkle hashing).
-2. **`EthrexDbChainHistory` (Wave A)** — Pure-Rust, zero-unsafe append-only flat segment files replacing C++ RocksDB sidecars.
+2. **`EthrexDbChainHistory`** — Pure-Rust, zero-unsafe append-only flat segment files replacing C++ RocksDB sidecars.
 3. **`LEVM`** — Clean, pure-Rust EVM written for both L1 execution speed and deterministic ZK guest compilation (`ethrex-guest`).
 4. **`Ethrex Streams`** — Zero-overhead, reorg-aware out-of-process Unix-socket feed for canonical blocks, receipts, logs, and exact state diffs.
 5. **Real-Time ZK Proving (`ethrex-guest`)** — Same pure-Rust execution engine that validates ~20% of Mainnet blocks (MPBC) and proves Ethereum blocks natively.
@@ -143,7 +143,7 @@ Indexing Ethereum logs, token transfers, DEX swaps, and contract storage changes
 A tiny, standalone companion binary (or subcommand) that consumes **`Ethrex Streams` (`#8029`)** and writes live blocks, transactions, receipts, decoded ABI logs, and **exact account/storage state diffs** straight into **local Parquet files / DuckDB tables** with **automatic, atomic reorg rollbacks**:
 
 ```bash
-ethrex --stream.enabled ...
+# Proposed interface: needs Ethrex Streams (#8029), which is not in a release yet
 ethrex-analytics --stream /tmp/ethrex.sock --duckdb ./mainnet.duckdb --abi ./uniswap_v3.json
 # Query live Mainnet state diffs & events in SQL with < 50 ms lag:
 duckdb ./mainnet.duckdb "SELECT pool, SUM(amount0) FROM uniswap_swaps WHERE block_number > 21500000 GROUP BY 1;"
@@ -156,7 +156,7 @@ duckdb ./mainnet.duckdb "SELECT pool, SUM(amount0) FROM uniswap_swaps WHERE bloc
 - Because `Ethrex Streams` emits **exact post-execution state diffs**, users can query balance changes and storage transitions directly in SQL without re-running `debug_traceBlock`!
 
 ### Why Ethrex Has the Unfair Advantage
-1. **`Ethrex Streams` (`#8029`) is already built, audited (`0 P0/0 P1/0 P2`), and out-of-process:** Unlike Reth ExEx (which compiles custom Rust code directly into the node binary and risks destabilizing consensus), Ethrex's consumer runs out-of-process with **zero overhead on `engine_newPayload`** and works in Rust, Python, Go, or TypeScript.
+1. **`Ethrex Streams` (`#8029`) is implemented in an open PR and runs out-of-process:** Unlike Reth ExEx (which compiles custom Rust code directly into the node binary and risks destabilizing consensus), Ethrex's consumer runs out-of-process with **zero overhead on `engine_newPayload`** and works in Rust, Python, Go, or TypeScript.
 2. **State diffs for free:** Most indexers only get logs unless they pay huge RPC costs to re-trace every block. Ethrex already computes exact account & storage diffs during block execution and streams them natively.
 
 ---
@@ -209,10 +209,10 @@ To maximize impact without diluting our core L1 speed & soundness focus:
 1. **Immediate (Built on Merged / In-Flight PRs):**
    - **#5 (`Ethrex Streams -> Parquet / DuckDB`)** — smallest engineering lift (~1–2 weeks once `#8029` merges); huge developer appeal and instant proof of Streams' value.
    - **#4 (`ethrex fork` branch/diff/step-back)** — directly stacks on `#8023` (`ethrex fork`), turning a fast Anvil replacement into an open-source Tenderly killer.
-2. **Next Quarter (Directly Leverages `EthrexDB v6` + Wave A Pure-Rust Storage):**
+2. **Next Quarter (Directly Leverages `EthrexDB v6` + Pure-Rust Storage):**
    - **#3 (Parallel PBS/ePBS Block Builder)** — builds on `EthrexDB v6` `StateBranch` + `Ethrex Streams`.
    - **#2 (`ethrex rpc-replica` horizontal read-only scaling)** — builds cleanly on `open_read_only()` (`ethrexdb#19`) + `#8030`'s `526K req/s` RPC once reader-epoch page reclamation is wired in `ethrexdb`.
    - **#7 (`ethrex testnet --gigagas` with `EIP-7928` BAL)** — lands naturally alongside our `EIP-7928` parallel `LEVM` track.
 3. **Medium-Term Category Moats:**
-   - **#1 (`ethrex --archive-lite` 1-TB Archive Node)** — builds right on top of Wave A Stage 3 (100% pure-Rust `EthrexDbChainHistory`, zero RocksDB).
+   - **#1 (`ethrex --archive-lite` 1-TB Archive Node)** — builds right on top of the last RocksDB removal stage (100% pure-Rust `EthrexDbChainHistory`, zero RocksDB).
    - **#6 (`eth_callWithProof` / ZK-Verified RPC)** — Tier 1 (MPT proofs) ships fast; Tier 2 (`ethrex-guest` proving) scales seamlessly as real-time proving hardware matures.

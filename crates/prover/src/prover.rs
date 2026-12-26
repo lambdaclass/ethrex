@@ -8,12 +8,13 @@ use serde::{Serialize, de::DeserializeOwned};
 use spawned_concurrency::{
     error::ActorError,
     protocol, send_handler,
-    tasks::{Actor, ActorStart as _, Backend, Context, Handler, send_after},
+    tasks::{Actor, ActorStart as _, Backend, Context, Handler, Init, send_after},
 };
 use std::time::Duration;
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
+    time::timeout,
 };
 use tracing::{debug, error, info, warn};
 use url::Url;
@@ -218,6 +219,12 @@ where
     B: ProverBackend + Send + Sync + 'static,
     I: Into<ProgramInput> + Serialize + DeserializeOwned + Send + Sync + 'static,
 {
+    // Returns an `Init`, which refines the trait's `impl Into<Init<Self>>`.
+    #[allow(refining_impl_trait)]
+    async fn started(&mut self, _ctx: &Context<Self>) -> Init<Self> {
+        // Poll the coordinators at once; the handler schedules the next poll.
+        Init::continue_with(prover_protocol::Poll)
+    }
 }
 
 #[send_handler]
@@ -262,35 +269,67 @@ where
     match backend_type {
         BackendType::Exec => {
             let prover: Prover<ExecBackend, I> = Prover::new(ExecBackend::new(), config);
-            let actor_ref = prover.start_with_backend(Backend::Blocking);
-            let _ = actor_ref.send(prover_protocol::Poll);
-            actor_ref.join().await;
+            run_prover(prover).await;
         }
         #[cfg(feature = "sp1")]
         BackendType::SP1 => {
             use crate::backend::sp1::{PROVER_SETUP, Sp1Backend, init_prover_setup};
             PROVER_SETUP.get_or_init(|| init_prover_setup(None));
             let prover: Prover<Sp1Backend, I> = Prover::new(Sp1Backend::new(), config);
-            let actor_ref = prover.start_with_backend(Backend::Blocking);
-            let _ = actor_ref.send(prover_protocol::Poll);
-            actor_ref.join().await;
+            run_prover(prover).await;
         }
         #[cfg(feature = "risc0")]
         BackendType::RISC0 => {
             use crate::backend::Risc0Backend;
             let prover: Prover<Risc0Backend, I> = Prover::new(Risc0Backend::new(), config);
-            let actor_ref = prover.start_with_backend(Backend::Blocking);
-            let _ = actor_ref.send(prover_protocol::Poll);
-            actor_ref.join().await;
+            run_prover(prover).await;
         }
         #[cfg(feature = "zisk")]
         BackendType::ZisK => {
             use crate::backend::ZiskBackend;
             let prover: Prover<ZiskBackend, I> = Prover::new(ZiskBackend::new(), config);
-            let actor_ref = prover.start_with_backend(Backend::Blocking);
-            let _ = actor_ref.send(prover_protocol::Poll);
-            actor_ref.join().await;
+            run_prover(prover).await;
         }
+    }
+}
+
+/// The largest response there can be. The input of a batch can take hundreds of MiB, and up to four
+/// times as much in JSON.
+const MAX_RESPONSE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
+/// How long the coordinator can go without sending anything. It sends nothing while it registers
+/// the key of a prover on L1, for example.
+const MAX_SILENCE: Duration = Duration::from_secs(600);
+
+/// Reads until the other end closes the connection. An error if it sends more than `max_bytes`, or
+/// nothing for as long as `max_silence`.
+async fn read_response(
+    stream: impl AsyncRead + Unpin,
+    max_bytes: u64,
+    max_silence: Duration,
+) -> std::io::Result<Vec<u8>> {
+    let mut buffer = Vec::new();
+    // One more, to tell a response that ends at the limit from one that goes on.
+    let mut stream = stream.take(max_bytes.saturating_add(1));
+    while timeout(max_silence, stream.read_buf(&mut buffer)).await?? > 0 {}
+    if stream.limit() == 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("the response has more than {max_bytes} bytes"),
+        ));
+    }
+    Ok(buffer)
+}
+
+/// Runs `prover` on a blocking thread until it stops.
+async fn run_prover<B, I>(prover: Prover<B, I>)
+where
+    B: ProverBackend + Send + Sync + 'static,
+    I: Into<ProgramInput> + Serialize + DeserializeOwned + Send + Sync + 'static,
+{
+    match prover.with_options(Backend::Blocking).start().await {
+        Ok(actor_ref) => actor_ref.join().await,
+        Err(err) => error!("Failed to start the prover: {err}"),
     }
 }
 
@@ -305,8 +344,7 @@ async fn connect_to_prover_server_wr<I: Serialize + DeserializeOwned>(
     stream.write_all(&serde_json::to_vec(&write)?).await?;
     stream.shutdown().await?;
 
-    let mut buffer = Vec::new();
-    stream.read_to_end(&mut buffer).await?;
+    let buffer = read_response(stream, MAX_RESPONSE_BYTES, MAX_SILENCE).await?;
 
     let response: Result<ProofData<I>, _> = serde_json::from_slice(&buffer);
     Ok(response?)
@@ -320,6 +358,7 @@ mod tests {
     use crate::backend::BackendError;
     use ethrex_common::types::prover::ProofBytes;
     use serde::Deserialize;
+    use std::io::ErrorKind;
     use tokio::net::TcpListener;
 
     #[derive(Serialize, Deserialize)]
@@ -374,6 +413,26 @@ mod tests {
         let response = serde_json::to_vec(&response).unwrap();
         stream.write_all(&response).await.unwrap();
         serde_json::from_slice(&message).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_response_is_only_read_up_to_the_limits() {
+        let silence = Duration::from_secs(60);
+        for sent in [0, 99, 100] {
+            let response = vec![1; sent];
+            let read = read_response(response.as_slice(), 100, silence).await;
+            assert_eq!(read.unwrap(), response);
+        }
+        let result = read_response([1; 101].as_slice(), 100, silence).await;
+        assert_eq!(result.unwrap_err().kind(), ErrorKind::InvalidData);
+        // This one never ends.
+        let result = read_response(tokio::io::repeat(1), 100, silence).await;
+        assert_eq!(result.unwrap_err().kind(), ErrorKind::InvalidData);
+
+        let (mut coordinator, prover) = tokio::io::duplex(100);
+        coordinator.write_all(b"{").await.unwrap();
+        let result = read_response(prover, 100, Duration::from_millis(50)).await;
+        assert_eq!(result.unwrap_err().kind(), ErrorKind::TimedOut);
     }
 
     /// Without it, the coordinator can't tell which of the batches with that number was proven.

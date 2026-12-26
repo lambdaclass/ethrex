@@ -4,7 +4,7 @@ use std::sync::Arc;
 use crate::rlpx::{
     eth::transactions::{
         BroadcastTxView, MAX_POOLED_TRANSACTIONS_BYTES, POOLED_TX_SIZE_TOLERANCE,
-        PooledHandleOutcome, decode_announced_txs, filter_announced,
+        PooledHandleOutcome, decode_announced_txs, decode_pooled_transactions, filter_announced,
         handle_pooled_transactions_bounded,
     },
     message::RLPxMessage,
@@ -519,8 +519,7 @@ impl RLPxMessage for PooledTransactions72 {
         let decompressed_data = snappy_decompress_bounded(msg_data, MAX_POOLED_TRANSACTIONS_BYTES)?;
         let decoder = Decoder::new(&decompressed_data)?;
         let (id, decoder): (u64, _) = decoder.decode_field("request-id")?;
-        let (pooled_transactions, _): (Vec<P2PTransaction>, _) =
-            decoder.decode_field("pooledTransactions")?;
+        let pooled_transactions = decode_pooled_transactions(decoder)?;
 
         Ok(Self::new(id, pooled_transactions))
     }
@@ -529,6 +528,20 @@ impl RLPxMessage for PooledTransactions72 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A response has no more transactions than a request asks for.
+    #[test]
+    fn pooled_transactions_with_too_many_transactions_are_refused() {
+        use crate::rlpx::eth::transactions::MAX_POOLED_TX_LOOKUPS;
+        use crate::rlpx::utils::test_rlp::{list_of, message};
+        let transaction = Transaction::LegacyTransaction(Default::default()).encode_to_vec();
+        let decode =
+            |count| PooledTransactions72::decode(&message(&[&list_of(count, &transaction)]));
+        let accepted = decode(MAX_POOLED_TX_LOOKUPS).unwrap();
+        assert_eq!(accepted.pooled_transactions.len(), MAX_POOLED_TX_LOOKUPS);
+        let error = decode(MAX_POOLED_TX_LOOKUPS + 1).unwrap_err().to_string();
+        assert!(error.contains("exceeded maximum"), "{error}");
+    }
     use ethrex_common::types::{BYTES_PER_BLOB, BlobsBundle, EIP4844Transaction};
 
     #[test]

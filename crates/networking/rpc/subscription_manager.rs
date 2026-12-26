@@ -42,7 +42,7 @@ use spawned_concurrency::{
     actor,
     error::ActorError,
     protocol,
-    tasks::{Actor, ActorRef, ActorStart as _, Context, Handler, Response},
+    tasks::{ActorRef, ActorStart as _, Context, Response},
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -244,7 +244,7 @@ impl SubscriptionManager {
             log_subscribers: HashMap::new(),
             logs,
         }
-        .start()
+        .spawn()
     }
 
     #[send_handler]

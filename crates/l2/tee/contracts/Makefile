@@ -118,6 +118,10 @@ deploy-deps: deploy-dcap setup-pccs-ca
 automata-dcap-qpl:
 	git clone https://github.com/automata-network/automata-dcap-qpl
 	git -C automata-dcap-qpl checkout --detach $(DCAP_QPL_REV)
+# The tool only takes the private key as an argument, which any user of the system can
+# read. The patch adds `--private_key_env`, for ethrex to pass it in the environment. A
+# tool built before it rejects that argument: run `make clean` to build it again.
+	git -C automata-dcap-qpl apply ../patches/qpl-tool-private-key-env.diff
 	cd automata-dcap-qpl/automata-dcap-qpl-tool; git clone https://github.com/automata-network/pccs-reader-rs
 	git -C automata-dcap-qpl/automata-dcap-qpl-tool/pccs-reader-rs checkout --detach $(PCCS_READER_REV)
 	rm automata-dcap-qpl/Cargo.toml

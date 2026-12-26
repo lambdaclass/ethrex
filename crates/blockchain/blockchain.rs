@@ -54,10 +54,12 @@ pub mod prewarm;
 pub mod sampling;
 pub mod simulate;
 pub mod stateless;
+pub mod streams;
 pub mod tracing;
 pub mod vm;
 pub mod warm_start;
 mod witness;
+pub mod witness_sync;
 
 use ::tracing::{info, instrument, warn};
 use bytes::Bytes;
@@ -2616,6 +2618,13 @@ pub struct Blockchain {
     /// Builds the witnesses `--precompute-witnesses` stores, off the payload's path. `None`
     /// when witnesses are not precomputed.
     witness_worker: Option<witness::WitnessWorker>,
+    /// Optional out-of-process canonical execution stream hub (`--stream.enabled`).
+    /// Unset (`None`) by default so disabled nodes pay zero hot-path overhead.
+    stream_hub: OnceLock<Arc<streams::StreamHub>>,
+    /// Opt-in Instant Sync (`--syncmode witness`) stateless validator & verified head overlay.
+    /// Remains uninitialized (`None`) under `--syncmode full` and `--syncmode snap` for zero
+    /// hot-path overhead.
+    witness_sync: OnceLock<Arc<witness_sync::WitnessSyncCoordinator>>,
 }
 
 /// Compile-time flag indicating whether block/payload Prometheus telemetry is enabled.
@@ -4952,6 +4961,8 @@ impl Blockchain {
             foreground: Arc::new(warm_start::ForegroundCoordinator::new()),
             warm_start: OnceLock::new(),
             witness_worker,
+            stream_hub: OnceLock::new(),
+            witness_sync: OnceLock::new(),
         }
     }
 
@@ -4997,6 +5008,8 @@ impl Blockchain {
             foreground: Arc::new(warm_start::ForegroundCoordinator::new()),
             warm_start: OnceLock::new(),
             witness_worker: None,
+            stream_hub: OnceLock::new(),
+            witness_sync: OnceLock::new(),
         }
     }
 
@@ -5063,7 +5076,43 @@ impl Blockchain {
             foreground: Arc::new(warm_start::ForegroundCoordinator::new()),
             warm_start: OnceLock::new(),
             witness_worker: None,
+            stream_hub: OnceLock::new(),
+            witness_sync: OnceLock::new(),
         }
+    }
+
+    /// Attach a [`streams::StreamHub`] to this [`Blockchain`] once at startup (`--stream.enabled`).
+    /// Leaving this unset preserves zero hot-path overhead on `engine_newPayload` and FCU.
+    pub fn enable_stream_hub(
+        &self,
+        hub: Arc<streams::StreamHub>,
+    ) -> Result<(), Arc<streams::StreamHub>> {
+        let initial_head = self.storage.get_latest_block_number().ok().and_then(|num| {
+            self.storage
+                .get_canonical_block_hash_sync(num)
+                .ok()
+                .flatten()
+                .map(|hash| (num, hash))
+        });
+        hub.seed_initial_head(initial_head);
+        let hub_weak = Arc::downgrade(&hub);
+        self.stream_hub.set(hub)?;
+        self.storage
+            .set_stream_external_commit_hook(Arc::new(move |confirmed_head| {
+                if let Some(hub) = hub_weak.upgrade() {
+                    match confirmed_head {
+                        Some((num, hash)) => hub.enqueue_external_invalidation(num, hash),
+                        None => hub.enqueue_indeterminate_invalidation(),
+                    }
+                }
+            }));
+        Ok(())
+    }
+
+    /// Returns the attached [`streams::StreamHub`], or `None` when `--stream.enabled` is off.
+    #[inline]
+    pub fn stream_hub(&self) -> Option<&Arc<streams::StreamHub>> {
+        self.stream_hub.get()
     }
 
     /// Replaces the flat state cache with an empty one of `budget` that attaches whether or
@@ -5327,14 +5376,7 @@ impl Blockchain {
         if !matches!(self.options.r#type, BlockchainType::L1) {
             return Ok(());
         }
-        for tx in &block.body.transactions {
-            if tx.tx_type().is_l2_only() {
-                return Err(ChainError::InvalidBlock(
-                    InvalidBlockError::UnsupportedTransactionType(tx.tx_type() as u8),
-                ));
-            }
-        }
-        Ok(())
+        validate_l1_transaction_types_for_block(block)
     }
 
     /// Returns a reference to the underlying [`Store`]. Used by the deep-reorg
@@ -5402,9 +5444,12 @@ impl Blockchain {
     }
 
     /// Executes a block withing a new vm instance and state
+    ///
+    /// `fee_config` is the one an L2 block was produced with, if it isn't this node's current one.
     fn execute_block(
         &self,
         block: &Block,
+        fee_config: Option<FeeConfig>,
     ) -> Result<(BlockExecutionResult, Vec<AccountUpdate>), ChainError> {
         // Validate if it can be the new head and find the parent
         let parent_header = match find_parent_header(&block.header, &self.storage) {
@@ -5428,7 +5473,10 @@ impl Blockchain {
             .map_err(|e| ChainError::InvalidBlock(InvalidBlockError::InvalidBody(e)))?;
 
         let vm_db = StoreVmDatabase::new(self.storage.clone(), parent_header)?;
-        let mut vm = self.new_evm(vm_db)?;
+        let mut vm = match fee_config {
+            Some(_) => self.new_evm_pooled(vm_db, fee_config)?,
+            None => self.new_evm(vm_db)?,
+        };
 
         let (execution_result, bal) = vm.execute_block(block)?;
         let account_updates = vm.get_state_transitions()?;
@@ -5760,9 +5808,11 @@ impl Blockchain {
         // consumes — the synthesized path would leave the receiver dropped.
         // Format v6 inline-Merkle disables the legacy `SynthesizedBal` trie branch so parallel
         // Amsterdam BAL execution routes BAL-derived updates through the native v2 streaming path.
+        let collect_stream_updates = self.stream_hub.get().is_some();
         let optimistic_updates: Option<BalSynthesisBatch> =
             if self.options.bal_parallel_trie_enabled
                 && !collect_witness
+                && !collect_stream_updates
                 && !self.storage.is_inline_merkle_v2()
             {
                 bal.as_deref().map(synthesize_bal_updates_flat)
@@ -6094,7 +6144,7 @@ impl Blockchain {
                         v2_aborted_by_gate: Arc::clone(&v2_aborted_by_gate),
                         streaming_trie_handoff,
                         signals: Arc::clone(&signals),
-                        collect_witness,
+                        collect_witness: collect_witness || collect_stream_updates,
                     },
                 )
             };
@@ -9198,8 +9248,18 @@ impl Blockchain {
         {
             return Err(ChainError::ParentStateNotFound);
         }
+        let pending_stream_block = self.stream_hub.get().and_then(|_| {
+            streams::StreamBlockData::from_executed(
+                &block,
+                execution_result.receipts.clone(),
+                Some(account_updates.to_vec()),
+            )
+        });
         self.store_block(block, account_updates_list, execution_result)?;
         guard.disarmed = true;
+        if let (Some(hub), Some(block_data)) = (self.stream_hub.get(), pending_stream_block) {
+            hub.stage_block_data(block_data);
+        }
         Ok(None)
     }
 
@@ -9399,7 +9459,7 @@ impl Blockchain {
                     )))
                 })?;
             normalize_legacy_withdrawals(&block.header, &mut block.body);
-            let (_exec_res, updates) = self.execute_block(&block).map_err(map_replay_err)?;
+            let (_exec_res, updates) = self.execute_block(&block, None).map_err(map_replay_err)?;
             let (computed_root, _, _) = self.storage.commit_flat_v2_block(
                 prev.number,
                 prev.hash(),
@@ -9426,11 +9486,30 @@ impl Blockchain {
     }
 
     pub fn add_block(&self, block: Block) -> Result<(), ChainError> {
+        self.add_block_with_fee_config(block, None)
+    }
+
+    /// Same as [`Self::add_block`] for a block of an L2 that another node produced: executes it with
+    /// this fee config, whatever this node's current one is by then.
+    pub fn add_l2_block(&self, block: Block, fee_config: FeeConfig) -> Result<(), ChainError> {
+        self.add_block_with_fee_config(block, Some(fee_config))
+    }
+
+    fn add_block_with_fee_config(
+        &self,
+        block: Block,
+        fee_config: Option<FeeConfig>,
+    ) -> Result<(), ChainError> {
         if self.storage.is_inline_merkle_v2() {
-            return self.add_block_pipeline(block, None);
+            return match fee_config {
+                Some(fee_config) => {
+                    self.add_l2_block_pipeline_bounded(block, fee_config, DB_COMMIT_THRESHOLD)
+                }
+                None => self.add_block_pipeline(block, None),
+            };
         }
         let since = Instant::now();
-        let (res, updates) = self.execute_block(&block)?;
+        let (res, updates) = self.execute_block(&block, fee_config)?;
         let executed = Instant::now();
 
         // Apply the account updates over the last block's state and compute the new state root
@@ -9446,8 +9525,16 @@ impl Blockchain {
             block.body.transactions.len(),
         );
 
+        let pending_stream_block = self.stream_hub.get().and_then(|_| {
+            streams::StreamBlockData::from_executed(&block, res.receipts.clone(), Some(updates))
+        });
         let merkleized = Instant::now();
         let result = self.store_block(block, account_updates_list, res);
+        if result.is_ok()
+            && let (Some(hub), Some(block_data)) = (self.stream_hub.get(), pending_stream_block)
+        {
+            hub.stage_block_data(block_data);
+        }
         let stored = Instant::now();
 
         if self.options.perf_logs_enabled {
@@ -10397,6 +10484,16 @@ impl Blockchain {
             }
         }
 
+        let mut accumulated_updates = accumulated_updates;
+        let stream_account_updates = if self.stream_hub.get().is_some() {
+            if witness_log.is_some() {
+                accumulated_updates.clone()
+            } else {
+                accumulated_updates.take()
+            }
+        } else {
+            None
+        };
         let mut witness = None;
         let mut generated_witness_to_store = None;
         let mut background_witness_job = None;
@@ -10552,6 +10649,13 @@ impl Blockchain {
         // Stage `Arc<Block>` directly into `BlockDataBuffer` and enqueue `PersistMessage::Block`
         // without waiting for `warm_handle` or early ECDSA recovery to drop their `Arc<Block>`
         // clones.
+        let pending_stream_block = self.stream_hub.get().and_then(|_| {
+            streams::StreamBlockData::from_executed(
+                sized_block.block(),
+                res.receipts.clone(),
+                stream_account_updates,
+            )
+        });
         let result = self.store_block_arc_with_depth_and_parent_root(
             sized_block.into_block(),
             account_updates_list,
@@ -10561,6 +10665,9 @@ impl Blockchain {
         );
         if result.is_ok() {
             v2_rollback_guard.disarm();
+            if let (Some(hub), Some(block_data)) = (self.stream_hub.get(), pending_stream_block) {
+                hub.stage_block_data(block_data);
+            }
         } else {
             deferred_teardown.finish();
             v2_rollback_guard.rollback_now();
@@ -12676,6 +12783,63 @@ impl Blockchain {
         self.find_p2p_transaction_by_hash(hash)?.ok_or_else(|| {
             StoreError::Custom(format!("Hash {hash} not found or not servable over P2P",))
         })
+    }
+
+    /// Attaches an Instant Sync (`--syncmode witness`) coordinator to this [`Blockchain`].
+    ///
+    /// Called strictly at startup when `--syncmode witness` is active; remains uninitialized under
+    /// `--syncmode full` and `--syncmode snap` for zero hot-path overhead.
+    pub fn enable_witness_sync(
+        &self,
+        coordinator: Arc<witness_sync::WitnessSyncCoordinator>,
+    ) -> Result<(), Arc<witness_sync::WitnessSyncCoordinator>> {
+        self.witness_sync.set(coordinator)
+    }
+
+    /// Returns the attached Instant Sync coordinator, if configured (including after handoff).
+    #[inline]
+    pub fn witness_sync(&self) -> Option<&Arc<witness_sync::WitnessSyncCoordinator>> {
+        self.witness_sync.get()
+    }
+
+    /// Fast-path accessor returning the Instant Sync coordinator ONLY while it is actively
+    /// serving stateless witness state (`StatelessLive` phase). Single `OnceLock::get()` load when
+    /// disabled, plus a single `AtomicBool::load(Acquire)` once handed off to local storage.
+    #[inline]
+    pub fn active_witness_sync(&self) -> Option<&Arc<witness_sync::WitnessSyncCoordinator>> {
+        self.witness_sync.get().filter(|ws| ws.is_stateless_live())
+    }
+
+    /// Signals that background Snap Sync has completed and local storage is eligible for verified
+    /// handoff. Arms `handoff_pending` atomically and wakes `SyncManager`'s FCU-serialized watcher
+    /// (zero unguarded DB reads and zero lock contention on synchronous callbacks).
+    pub fn notify_witness_handoff_ready(&self) {
+        if let Some(ws) = self.active_witness_sync() {
+            ws.arm_handoff_pending();
+        }
+    }
+
+    /// Non-blocking wakeup for deadline-sensitive RPC forkchoice updates: if witness handoff is
+    /// already pending, notifies `SyncManager`'s FCU-serialized watcher without blocking the RPC
+    /// deadline or holding the RPC FCU guard.
+    #[inline]
+    pub fn notify_witness_handoff_if_pending(&self) {
+        if let Some(ws) = self.active_witness_sync()
+            && ws.is_handoff_pending()
+        {
+            ws.handoff_notify().notify_one();
+        }
+    }
+
+    /// Crate-internal FCU-serialized async retry hook invoked by non-deadline canonical commits:
+    /// acquires `store.lock_fcu().await` across handoff verification and phase transition so no
+    /// concurrent canonical commit can interleave between verification and cutover.
+    pub(crate) async fn retry_pending_witness_handoff_async(&self, store: &Store) {
+        if let Some(ws) = self.active_witness_sync()
+            && ws.is_handoff_pending()
+        {
+            ws.try_handoff_or_arm_retry_async(store).await;
+        }
     }
 
     pub fn new_evm<D: VmDatabase + 'static>(&self, vm_db: D) -> Result<Evm, EvmError> {
@@ -17764,22 +17928,43 @@ pub fn vm_type_for(blockchain_type: &BlockchainType) -> Result<VMType, EvmError>
     })
 }
 
+pub(crate) fn validate_l1_transaction_types_for_block(block: &Block) -> Result<(), ChainError> {
+    for tx in &block.body.transactions {
+        if tx.tx_type().is_l2_only() {
+            return Err(ChainError::InvalidBlock(
+                InvalidBlockError::UnsupportedTransactionType(tx.tx_type() as u8),
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn new_l1_evm_with_crypto<D: VmDatabase + 'static>(
+    vm_db: D,
+    crypto: Arc<dyn ethrex_crypto::Crypto + Send + Sync>,
+) -> Evm {
+    let mut evm = Evm::new_for_l1(vm_db, crypto.clone());
+    evm.stateless_validator = Some(Arc::new(stateless::StatelessExecutor { crypto }));
+    evm
+}
+
 pub fn new_evm<D: VmDatabase + 'static>(
     blockchain_type: &BlockchainType,
     vm_db: D,
 ) -> Result<Evm, EvmError> {
-    let mut evm = match blockchain_type {
-        BlockchainType::L1 => Evm::new_for_l1(vm_db, ethrex_crypto::native_crypto_arc()),
+    let evm = match blockchain_type {
+        BlockchainType::L1 => new_l1_evm_with_crypto(vm_db, ethrex_crypto::native_crypto_arc()),
         BlockchainType::L2(l2_config) => {
             let fee_config = *l2_config
                 .fee_config
                 .read()
                 .map_err(|_| EvmError::Internal("Fee config lock was poisoned".to_string()))?;
 
-            Evm::new_for_l2(vm_db, fee_config, ethrex_crypto::native_crypto_arc())?
+            let mut evm = Evm::new_for_l2(vm_db, fee_config, ethrex_crypto::native_crypto_arc())?;
+            attach_stateless_validator(&mut evm);
+            evm
         }
     };
-    attach_stateless_validator(&mut evm);
     Ok(evm)
 }
 

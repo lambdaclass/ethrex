@@ -1639,7 +1639,18 @@ async fn p0c2_full_feature_optimization_independence_ethrexdb_vs_cold_serial() {
         &edb_store,
     );
 
-    // Clean shutdown + cold reopen parity check on both stores.
+    // Clean shutdown + cold reopen parity check on both stores. A shutdown leaves the last 128
+    // blocks unsealed, so EthrexDB is sealed at the tip for its state to be read from disk.
+    let tip = edb_store
+        .get_latest_block_number()
+        .unwrap_or_else(|e| panic!("edb latest block: {e}"));
+    let tip_hash = edb_store
+        .get_canonical_block_hash_sync(tip)
+        .unwrap_or_else(|e| panic!("edb canonical hash of B{tip}: {e}"))
+        .unwrap_or_else(|| panic!("edb missing canonical hash of B{tip}"));
+    edb_store
+        .checkpoint_inline_merkle_v2_through(tip_hash)
+        .unwrap_or_else(|e| panic!("edb checkpoint B{tip}: {e}"));
     edb_store
         .shutdown()
         .await

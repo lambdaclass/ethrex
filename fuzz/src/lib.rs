@@ -18,7 +18,8 @@ use ethrex_common::types::{
 };
 use ethrex_p2p::rlpx::{
     connection::fuzzing::{
-        HeadersHarness, eth_versions, message_variant, sample_messages, snap_versions,
+        HeadersHarness, check_transactions_memory, eth_versions, message_variant, sample_messages,
+        snap_versions,
     },
     eth::{
         blocks::{BLOCK_HEADER_LIMIT, GetBlockHeaders, HashOrNumber},
@@ -365,8 +366,9 @@ pub fn snap_version(selector: u8) -> Option<SnapCapVersion> {
 }
 
 /// The `p2p_message` target: `eth selector || snap selector || flags || message id ||
-/// payload`, through the dispatch a connection runs on every decrypted frame. Returns the
-/// variant it decoded to, for the coverage test.
+/// payload`, through the dispatch a connection runs on every decrypted frame. Checks that what
+/// it decoded takes no more memory than was measured before. Returns the variant it decoded to,
+/// for the coverage test.
 pub fn p2p_message(data: &[u8]) -> Option<&'static str> {
     let [eth, snap, flags, msg_id, payload @ ..] = data else {
         return None;
@@ -379,6 +381,7 @@ pub fn p2p_message(data: &[u8]) -> Option<&'static str> {
     };
     let _ = Message::routed_response_id(*msg_id, &payload, eth, snap);
     let message = Message::decode(*msg_id, &payload, eth, snap).ok()?;
+    check_transactions_memory(&message);
     let mut buf = Vec::new();
     let _ = message.encode(&mut buf, eth);
     let _ = message.request_id();

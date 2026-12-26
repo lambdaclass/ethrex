@@ -1449,6 +1449,10 @@ mod db_handle {
         pinned_point_read_calls: std::sync::atomic::AtomicUsize,
         #[cfg(test)]
         native_multi_get_calls: std::sync::atomic::AtomicUsize,
+        /// Process-wide datadir ownership guard dropped AFTER `RocksDBHandle::drop` closes the
+        /// underlying C++ `DB` (`LOCK` fd), coordinating same-process exclusion with
+        /// `EthrexDbChainHistory` without ever opening/closing a duplicate POSIX `fcntl` fd.
+        _process_lock: Option<crate::store::ProcessDatadirLockGuard>,
         /// Optional exclusive datadir lock guard retained on writable RocksDB instances.
         /// Declared LAST so `RocksDBHandle::drop` finishes `cancel_all_background_work(true)` and
         /// closes the underlying `DB` BEFORE Rust drops this field and releases `LOCK_EX`.
@@ -1464,7 +1468,10 @@ mod db_handle {
     unsafe impl Sync for RocksDBHandle {}
 
     impl RocksDBHandle {
-        pub(super) fn new(db: DBWithThreadMode<MultiThreaded>) -> Self {
+        pub(super) fn new(
+            db: DBWithThreadMode<MultiThreaded>,
+            process_lock: Option<crate::store::ProcessDatadirLockGuard>,
+        ) -> Self {
             let db = Box::into_raw(Box::new(db));
             // SAFETY: `db` stays alive at this stable heap address until `RocksDBHandle::drop`
             // drops `cfs` first and then reclaims `db` via `Box::from_raw`.
@@ -1480,6 +1487,7 @@ mod db_handle {
                 pinned_point_read_calls: std::sync::atomic::AtomicUsize::new(0),
                 #[cfg(test)]
                 native_multi_get_calls: std::sync::atomic::AtomicUsize::new(0),
+                _process_lock: process_lock,
                 exclusive_datadir_lock: std::sync::OnceLock::new(),
             }
         }
@@ -1502,6 +1510,18 @@ mod db_handle {
                 self.native_multi_get_calls
                     .swap(0, std::sync::atomic::Ordering::AcqRel),
             )
+        }
+
+        #[cfg(unix)]
+        pub(super) fn pinned_datadir_fd(&self) -> Option<&rustix::fd::OwnedFd> {
+            self._process_lock.as_ref().map(|g| g.dir_fd())
+        }
+
+        pub(super) fn verify_lock_attached(&self) -> Result<(), crate::error::StoreError> {
+            if let Some(ref lock) = self._process_lock {
+                lock.verify_lock_attached()?;
+            }
+            Ok(())
         }
 
         #[inline]
@@ -3069,9 +3089,16 @@ impl RocksDBBackend {
     }
 
     pub(crate) fn sync_wal(&self) -> Result<(), StoreError> {
+        self.db.verify_lock_attached()?;
         self.db
             .flush_wal(true)
-            .map_err(|e| StoreError::Custom(format!("RocksDB flush_wal failed: {e}")))
+            .map_err(|e| StoreError::Custom(format!("RocksDB flush_wal failed: {e}")))?;
+        self.db.verify_lock_attached()
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn pinned_datadir_fd(&self) -> Option<&rustix::fd::OwnedFd> {
+        self.db.pinned_datadir_fd()
     }
 
     #[cfg(test)]
@@ -3103,6 +3130,131 @@ impl RocksDBBackend {
         archival_sidecar: bool,
     ) -> Result<Self, StoreError> {
         Self::validate_block_cache_size(block_cache_size)?;
+        let path_ref = path.as_ref();
+        // Claim the process-wide datadir writer slot and pin the kernel directory descriptor FIRST
+        // before acquiring the cross-process native `LOCK`, checking format markers, or invoking
+        // C++ `DB::open`.
+        let mut process_lock = crate::store::acquire_process_datadir_lock(path_ref)?;
+        // Acquire the cross-process POSIX `fcntl(F_SETLK)` (+ Linux `flock`) lock on
+        // `<datadir>/LOCK` via `process_lock.dir_fd()` BEFORE checking format markers or invoking
+        // C++ `DB::open`. Under POSIX semantics, same-process `DB::open` re-locking the same inode
+        // succeeds while cross-process `EthrexDbChainHistory` and `RocksDBBackend` writers are
+        // completely excluded across the entire check + open sequence, preventing RocksDB from ever
+        // initializing files inside a concurrently created pure-Rust datadir!
+        #[cfg(unix)]
+        process_lock.acquire_native_lock(path_ref)?;
+        // Refuse opening RocksDB over a pure-Rust `EthrexDbChainHistory` datadir (fail closed
+        // under the pinned directory descriptor and active exclusive writer lock!).
+        let pure_rust_dir = path_ref.join(crate::backend::pure_rust_history::CHAIN_HISTORY_SUBDIR);
+        let entry_exists_at = |name: &str| -> Result<bool, StoreError> {
+            #[cfg(unix)]
+            {
+                use rustix::fs::{AtFlags, statat};
+                match statat(process_lock.dir_fd(), name, AtFlags::SYMLINK_NOFOLLOW) {
+                    Ok(_) => Ok(true),
+                    Err(rustix::io::Errno::NOENT) => Ok(false),
+                    Err(e) => Err(StoreError::Custom(format!(
+                        "failed to statat {}/{name} while opening RocksDB: {e}",
+                        path_ref.display()
+                    ))),
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                let p = path_ref.join(name);
+                p.try_exists().map_err(|e| {
+                    StoreError::Custom(format!(
+                        "failed to stat {} while opening RocksDB: {e}",
+                        p.display()
+                    ))
+                })
+            }
+        };
+        if entry_exists_at(crate::backend::pure_rust_history::CHAIN_HISTORY_SUBDIR)?
+            || entry_exists_at(
+                crate::backend::pure_rust_history::TRANSITION_TRASH_CHAIN_HISTORY_SUBDIR,
+            )?
+        {
+            return Err(StoreError::Custom(format!(
+                "refusing to open RocksDB on pure-Rust EthrexDbChainHistory datadir {}",
+                path_ref.display()
+            )));
+        }
+        let had_rocksdb_current = entry_exists_at("CURRENT")?;
+        // For archival sidecar opens, refuse initializing a brand-new empty RocksDB sidecar
+        // alongside existing EthrexDB state files (`ethrexdb.dat` / `.prev` / `pivot_manifest`).
+        if archival_sidecar && !had_rocksdb_current {
+            for state_name in [
+                "ethrexdb.dat",
+                "ethrexdb.dat.prev",
+                "ethrexdb.pivot_manifest",
+            ] {
+                if entry_exists_at(state_name)? {
+                    return Err(StoreError::Custom(format!(
+                        "refusing to initialize empty RocksDB archival sidecar in {} alongside existing {}",
+                        path_ref.display(),
+                        state_name
+                    )));
+                }
+            }
+        }
+        // On Linux, pass `/proc/self/fd/<dirfd>` (verified against `process_lock.dir_key()`) to
+        // C++ `DB::open` while keeping `process_lock`'s `pinned_dir_fd` open for the entire
+        // `RocksDBHandle` lifetime, so even a concurrent directory rename/swap cannot cause C++
+        // `DB::open` to open or initialize a different directory. If `/proc/self/fd` exists but
+        // fails identity verification, fail closed immediately; if `/proc/self/fd` is absent
+        // (e.g. non-Linux or `/proc`-less container), enforce pre- and post-open pathname identity
+        // verification against `process_lock.dir_key()`.
+        #[cfg(target_os = "linux")]
+        let (db_open_path, used_proc_fd): (std::path::PathBuf, bool) = {
+            use std::os::fd::AsRawFd;
+            use std::os::unix::fs::MetadataExt;
+            let proc_path = std::path::PathBuf::from(format!(
+                "/proc/self/fd/{}",
+                process_lock.dir_fd().as_raw_fd()
+            ));
+            match std::fs::metadata(&proc_path) {
+                Ok(m) => {
+                    if (m.dev(), m.ino()) != process_lock.dir_key() {
+                        return Err(StoreError::Custom(format!(
+                            "pinned datadir descriptor {} failed identity check before C++ DB::open",
+                            proc_path.display()
+                        )));
+                    }
+                    (proc_path, true)
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    (path_ref.to_path_buf(), false)
+                }
+                Err(e) => {
+                    return Err(StoreError::Custom(format!(
+                        "failed verifying pinned datadir descriptor {} before C++ DB::open: {e}",
+                        proc_path.display()
+                    )));
+                }
+            }
+        };
+        #[cfg(all(unix, not(target_os = "linux")))]
+        let (db_open_path, used_proc_fd): (std::path::PathBuf, bool) =
+            (path_ref.to_path_buf(), false);
+        #[cfg(not(unix))]
+        let db_open_path: std::path::PathBuf = path_ref.to_path_buf();
+        #[cfg(unix)]
+        if !used_proc_fd {
+            use std::os::unix::fs::MetadataExt;
+            let cur_meta = std::fs::metadata(path_ref).map_err(|e| {
+                StoreError::Custom(format!(
+                    "failed to re-stat datadir {} before C++ DB::open: {e}",
+                    path_ref.display()
+                ))
+            })?;
+            if (cur_meta.dev(), cur_meta.ino()) != process_lock.dir_key() {
+                return Err(StoreError::Custom(format!(
+                    "datadir {} changed identity right before C++ DB::open",
+                    path_ref.display()
+                )));
+            }
+        }
         let memory_limit = detected_memory_limit_bytes();
         let (hot_cache_bytes, cold_cache_bytes) = if archival_sidecar {
             archival_sidecar_block_cache_bytes(block_cache_size, memory_limit)
@@ -3205,10 +3357,10 @@ impl RocksDBBackend {
                         value,
                         "Ignoring unparseable ETHREX_ROCKSDB_DIRECT_COMPACTION; expected 1/0, true/false, yes/no, or on/off"
                     );
-                    ethrex_common::utils::supports_direct_io(path.as_ref())
+                    ethrex_common::utils::supports_direct_io(&db_open_path)
                 }
             },
-            Err(_) => ethrex_common::utils::supports_direct_io(path.as_ref()),
+            Err(_) => ethrex_common::utils::supports_direct_io(&db_open_path),
         };
         opts.set_use_direct_reads(false);
         opts.set_use_direct_io_for_flush_and_compaction(direct_compaction);
@@ -3252,7 +3404,7 @@ impl RocksDBBackend {
         ];
 
         // Open all column families
-        let existing_cfs = DBWithThreadMode::<MultiThreaded>::list_cf(&opts, path.as_ref())
+        let existing_cfs = DBWithThreadMode::<MultiThreaded>::list_cf(&opts, &db_open_path)
             .unwrap_or_else(|_| vec!["default".to_string()]);
 
         let mut all_cfs_to_open = HashSet::new();
@@ -3530,12 +3682,98 @@ impl RocksDBBackend {
             cf_descriptors.push(ColumnFamilyDescriptor::new(cf_name, cf_opts));
         }
 
+        // When opening via pathname fallback (`!used_proc_fd`), re-verify `path_ref` still matches
+        // `process_lock.dir_key()` immediately adjacent to C++ `DB::open`.
+        #[cfg(unix)]
+        if !used_proc_fd {
+            use std::os::unix::fs::MetadataExt;
+            let cur_meta = std::fs::metadata(path_ref).map_err(|e| {
+                StoreError::Custom(format!(
+                    "failed to re-stat datadir {} right before C++ DB::open: {e}",
+                    path_ref.display()
+                ))
+            })?;
+            if (cur_meta.dev(), cur_meta.ino()) != process_lock.dir_key() {
+                return Err(StoreError::Custom(format!(
+                    "datadir {} changed identity right before C++ DB::open",
+                    path_ref.display()
+                )));
+            }
+        }
+
         let db = DBWithThreadMode::<MultiThreaded>::open_cf_descriptors(
             &opts,
-            path.as_ref(),
+            &db_open_path,
             cf_descriptors,
         )
         .map_err(|e| StoreError::Custom(format!("Failed to open RocksDB with all CFs: {}", e)))?;
+
+        // Record the `<datadir>/LOCK` inode via `statat(process_lock.dir_fd(), "LOCK")` under the
+        // process-wide lock registry now that C++ RocksDB holds the cross-process `fcntl(F_SETLK)`
+        // lock. If a concurrent hard-link race caused C++ RocksDB to open a `LOCK` inode already
+        // owned by another live guard in THIS process, park `db` inside `HELD_PROCESS_LOCKS` until
+        // that owner drops so `DB::~DB()` NEVER drops the original owner's POSIX `fcntl` lock!
+        let db = process_lock.register_lock_file_or_park(path_ref, db, |d| {
+            d.cancel_all_background_work(true);
+        })?;
+        // Whenever C++ `DB::open` opened by pathname (`!used_proc_fd`), re-verify `path_ref`
+        // still matches `process_lock.dir_key()` after `DB::open`, and on all platforms re-check
+        // `chain_history/` as defense-in-depth!
+        #[cfg(unix)]
+        if !used_proc_fd {
+            use std::os::unix::fs::MetadataExt;
+            let cur_meta = std::fs::metadata(path_ref).map_err(|e| {
+                StoreError::Custom(format!(
+                    "failed to re-stat datadir {} after C++ DB::open: {e}",
+                    path_ref.display()
+                ))
+            })?;
+            if (cur_meta.dev(), cur_meta.ino()) != process_lock.dir_key() {
+                db.cancel_all_background_work(true);
+                drop(db);
+                return Err(StoreError::Custom(format!(
+                    "datadir {} changed identity during C++ DB::open",
+                    path_ref.display()
+                )));
+            }
+        }
+        let pure_rust_present = {
+            #[cfg(unix)]
+            {
+                use rustix::fs::{AtFlags, statat};
+                match statat(
+                    process_lock.dir_fd(),
+                    crate::backend::pure_rust_history::CHAIN_HISTORY_SUBDIR,
+                    AtFlags::SYMLINK_NOFOLLOW,
+                ) {
+                    Ok(_) => true,
+                    Err(rustix::io::Errno::NOENT) => false,
+                    Err(e) => {
+                        return Err(StoreError::Custom(format!(
+                            "failed to re-stat {} under RocksDB lock: {e}",
+                            pure_rust_dir.display()
+                        )));
+                    }
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                pure_rust_dir.try_exists().map_err(|e| {
+                    StoreError::Custom(format!(
+                        "failed to re-stat {} under RocksDB lock: {e}",
+                        pure_rust_dir.display()
+                    ))
+                })?
+            }
+        };
+        if pure_rust_present {
+            db.cancel_all_background_work(true);
+            drop(db);
+            return Err(StoreError::Custom(format!(
+                "refusing to open RocksDB on pure-Rust EthrexDbChainHistory datadir {}",
+                path_ref.display()
+            )));
+        }
 
         #[cfg(all(target_os = "linux", feature = "rocksdb-io-uring"))]
         probe_io_uring_runtime();
@@ -3580,7 +3818,7 @@ impl RocksDBBackend {
         if batched_async_io {
             ROCKSDB_BATCHED_READS_NEEDED.store(true, std::sync::atomic::Ordering::Release);
         }
-        let db = Arc::new(RocksDBHandle::new(db));
+        let db = Arc::new(RocksDBHandle::new(db, Some(process_lock)));
         let read_view: Arc<dyn StorageReadView> = Arc::new(RocksDBReadTx {
             db: Arc::clone(&db),
             batched_async_io,
@@ -3642,7 +3880,7 @@ impl RocksDBBackend {
         #[cfg(all(target_os = "linux", feature = "rocksdb-io-uring"))]
         probe_io_uring_runtime();
 
-        let db = Arc::new(RocksDBHandle::new(db));
+        let db = Arc::new(RocksDBHandle::new(db, None));
         let read_view: Arc<dyn StorageReadView> = Arc::new(RocksDBReadTx {
             db: Arc::clone(&db),
             batched_async_io: true,
@@ -4164,6 +4402,7 @@ impl StorageBackend for RocksDBBackend {
     }
 
     fn create_checkpoint(&self, path: &Path) -> Result<(), StoreError> {
+        self.db.verify_lock_attached()?;
         let checkpoint = self
             .db
             .checkpoint()
@@ -4175,10 +4414,11 @@ impl StorageBackend for RocksDBBackend {
             ))
         })?;
 
-        Ok(())
+        self.db.verify_lock_attached()
     }
 
     fn flush(&self) -> Result<(), StoreError> {
+        self.db.verify_lock_attached()?;
         // Flush every column family's memtable to an SST file, then sync the WAL.
         // Together these make the next open a clean start: the memtables are
         // durable as SST and the WAL tail (anything still in the log) is fsynced,
@@ -4192,7 +4432,8 @@ impl StorageBackend for RocksDBBackend {
         }
         self.db
             .flush_wal(true)
-            .map_err(|e| StoreError::Custom(format!("RocksDB flush_wal failed: {e}")))
+            .map_err(|e| StoreError::Custom(format!("RocksDB flush_wal failed: {e}")))?;
+        self.db.verify_lock_attached()
     }
 
     fn sync_wal(&self) -> Result<(), StoreError> {
@@ -4200,6 +4441,7 @@ impl StorageBackend for RocksDBBackend {
     }
 
     fn flush_cancellable(&self, cancel: &std::sync::atomic::AtomicBool) -> Result<(), StoreError> {
+        self.db.verify_lock_attached()?;
         for table in TABLES {
             if cancel.load(std::sync::atomic::Ordering::Acquire) {
                 return Ok(());
@@ -4215,7 +4457,8 @@ impl StorageBackend for RocksDBBackend {
         }
         self.db
             .flush_wal(true)
-            .map_err(|e| StoreError::Custom(format!("RocksDB flush_wal failed: {e}")))
+            .map_err(|e| StoreError::Custom(format!("RocksDB flush_wal failed: {e}")))?;
+        self.db.verify_lock_attached()
     }
 
     fn compact_all_cfs(&self) -> Result<(), StoreError> {

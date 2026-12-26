@@ -49,6 +49,8 @@ pub enum StorageBackendArg {
     #[default]
     Rocksdb,
     Ethrexdb,
+    #[value(name = "ethrexdb-pure")]
+    EthrexdbPure,
 }
 
 impl StorageBackendArg {
@@ -56,7 +58,12 @@ impl StorageBackendArg {
         match self {
             Self::Rocksdb => "rocksdb",
             Self::Ethrexdb => "ethrexdb",
+            Self::EthrexdbPure => "ethrexdb-pure",
         }
+    }
+
+    pub const fn is_ethrexdb(self) -> bool {
+        matches!(self, Self::Ethrexdb | Self::EthrexdbPure)
     }
 }
 
@@ -350,23 +357,68 @@ impl CLI {
 
             let config = EthrexConfig::from_file_and_apply(config_path, &mut cli.opts, matches)?;
 
-            // Keep `ethrex --config ethrex.toml removedb` targeting the configured datadir unless
-            // the operator explicitly overrides `--datadir` on the CLI or via `ETHREX_DATADIR`.
-            if let Some(Subcommand::RemoveDB { datadir, .. }) = &mut cli.command
-                && let Some((_, sub_matches)) = matches.subcommand()
-                && !is_explicitly_set(sub_matches, "datadir")
-            {
-                if is_explicitly_set(matches, "datadir") {
-                    *datadir = cli.opts.datadir.clone();
-                } else if let Some(config_datadir) = config.node.datadir.as_ref() {
-                    *datadir = config_datadir.clone();
-                }
-            }
-
             Some(config.runtime)
         } else {
             None
         };
+
+        // Keep `ethrex [--config ethrex.toml] [--datadir PATH] removedb` AND
+        // `ethrex [--datadir PATH] l2 removedb` targeting the resolved global datadir (CLI >
+        // `ETHREX_DATADIR` > TOML > default) unless `removedb --datadir` was explicitly passed on
+        // the subcommand itself.
+        if let Some(Subcommand::RemoveDB { datadir, .. }) = &mut cli.command
+            && let Some((_, sub_matches)) = matches.subcommand()
+            && !is_explicitly_set(sub_matches, "datadir")
+        {
+            *datadir = cli.opts.datadir.clone();
+        }
+        #[cfg(feature = "l2")]
+        if let Some(Subcommand::L2(l2_cmd)) = &mut cli.command
+            && let Some((_, l2_matches)) = matches.subcommand()
+        {
+            if l2_cmd.command.is_none() {
+                // Reconstruct `l2::Options` directly from `l2_matches` because Clap 4.6's
+                // `#[clap(flatten)] pub opts: Option<Options>` with nested flattened structs
+                // emits an empty `ArgGroup` and can yield `None` even when nested L2 CLI options
+                // (`--dev`, `--datadir`, `--storage-backend`) were explicitly passed!
+                let mut parsed_opts =
+                    <crate::l2::L2Options as clap::FromArgMatches>::from_arg_matches(l2_matches)?;
+                let root_is_cli = matches.value_source("storage_backend")
+                    == Some(clap::parser::ValueSource::CommandLine);
+                let nested_is_cli = l2_matches.value_source("storage_backend")
+                    == Some(clap::parser::ValueSource::CommandLine);
+                if !nested_is_cli && root_is_cli {
+                    parsed_opts.node_opts.storage_backend = cli.opts.storage_backend;
+                }
+                // Match `l2 removedb` datadir precedence strictly:
+                // nested CLI > root CLI > nested env > root env/TOML > default.
+                let root_datadir_is_cli =
+                    matches.value_source("datadir") == Some(clap::parser::ValueSource::CommandLine);
+                let nested_datadir_is_cli = l2_matches.value_source("datadir")
+                    == Some(clap::parser::ValueSource::CommandLine);
+                if !nested_datadir_is_cli
+                    && (root_datadir_is_cli
+                        || (!is_explicitly_set(l2_matches, "datadir")
+                            && is_explicitly_set(matches, "datadir")))
+                {
+                    parsed_opts.node_opts.datadir = cli.opts.datadir.clone();
+                }
+                l2_cmd.opts = Some(parsed_opts);
+            }
+            if let Some(crate::l2::command::Command::RemoveDB { datadir, .. }) = &mut l2_cmd.command
+                && let Some((_, rm_matches)) = l2_matches.subcommand()
+            {
+                let root_datadir_is_cli =
+                    matches.value_source("datadir") == Some(clap::parser::ValueSource::CommandLine);
+                let rm_datadir_is_cli = rm_matches.value_source("datadir")
+                    == Some(clap::parser::ValueSource::CommandLine);
+                if !rm_datadir_is_cli
+                    && (root_datadir_is_cli || !is_explicitly_set(rm_matches, "datadir"))
+                {
+                    *datadir = cli.opts.datadir.clone();
+                }
+            }
+        }
 
         match &cli.command {
             #[cfg(feature = "fork")]
@@ -426,11 +478,15 @@ pub struct Options {
         long = "storage-backend",
         value_name = "BACKEND",
         value_enum,
-        help = "Storage backend engine (`rocksdb` or `ethrexdb`). When omitted, Linux L1 snap-sync \
-                builds compiled with `--features ethrexdb` default to `ethrexdb` (with automatic \
-                crash-atomic datadir transition); full-sync, L2, and non-Linux/default builds \
-                default to `rocksdb`. Selecting `ethrexdb` requires building with \
-                `--features ethrexdb` and is currently supported for L1 nodes only.",
+        help = "Storage backend engine (`rocksdb`, `ethrexdb`, or `ethrexdb-pure`). When omitted, an \
+                existing datadir keeps the backend it was created with, and a new one uses \
+                `ethrexdb` for L1 snap sync on Linux builds compiled with `--features ethrexdb` \
+                (the release binaries and Docker images) and `rocksdb` otherwise. A backend that \
+                does not match the existing datadir is refused, and nothing is deleted unless \
+                `ETHREX_AUTO_RESET_ON_MISMATCH=1` is set. `ethrexdb-pure` is the opt-in \
+                zero-RocksDB pure-Rust backend (EthrexDB v6 + pure-Rust chain history). Selecting \
+                `ethrexdb` or `ethrexdb-pure` requires building with `--features ethrexdb` and is \
+                currently supported for L1 nodes only.",
         help_heading = "Storage options",
         env = "ETHREX_STORAGE_BACKEND"
     )]
@@ -461,7 +517,7 @@ pub struct Options {
         env = "ETHREX_CODE_CACHE_SIZE"
     )]
     pub code_cache_size: Option<u64>,
-    #[arg(long = "syncmode", default_value = "snap", value_name = "SYNC_MODE", value_parser = utils::parse_sync_mode, help = "The way in which the node will sync its state.", long_help = "Can be either \"full\" or \"snap\" with \"snap\" as default value.", help_heading = "P2P options", env = "ETHREX_SYNCMODE")]
+    #[arg(long = "syncmode", default_value = "snap", value_name = "SYNC_MODE", value_parser = utils::parse_sync_mode, help = "The way in which the node will sync its state.", long_help = "Can be \"full\", \"snap\", or \"witness\" (Instant Sync: stateless witness validation + background snap sync) with \"snap\" as default value.", help_heading = "P2P options", env = "ETHREX_SYNCMODE")]
     pub syncmode: SyncMode,
     #[arg(
         long = "snap-version",
@@ -470,10 +526,12 @@ pub struct Options {
         value_parser = utils::parse_snap_version,
         help = "The snap protocol version a snap sync uses for state.",
         long_help = "One of \"auto\" (default), \"1\" or \"2\". \"auto\" uses snap/2 once Amsterdam is \
-                     active and a snap/2 peer connects, and snap/1 otherwise. \"1\" always uses snap/1 \
-                     with trie healing, even after Amsterdam. \"2\" always uses snap/2 and fails the \
-                     sync cycle, to be retried, instead of falling back to snap/1. Only applies with \
-                     --syncmode snap.",
+                     active and a snap/2 peer connects, and snap/1 otherwise (on `ethrexdb-pure`, \
+                     \"auto\" constrains to snap/1 and explicit \"2\" is rejected). \"1\" always \
+                     uses snap/1 with trie healing, even after Amsterdam. \"2\" always uses snap/2 \
+                     and fails the sync cycle, to be retried, instead of falling back to snap/1. \
+                     Applies to sync negotiation with --syncmode snap and --syncmode witness \
+                     (except explicit \"2\" rejection on `ethrexdb-pure`).",
         help_heading = "P2P options",
         env = "ETHREX_SNAP_VERSION"
     )]
@@ -540,6 +598,36 @@ pub struct Options {
         env = "ETHREX_METRICS_PROFILING"
     )]
     pub metrics_profiling: bool,
+    #[arg(
+        long = "stream.enabled",
+        action = ArgAction::SetTrue,
+        help = "Enable the out-of-process Ethrex Streams NDJSON Unix domain socket server (no stream allocations or locks when disabled).",
+        help_heading = "Stream options"
+    )]
+    pub stream_enabled: bool,
+    #[arg(
+        long = "stream.socket",
+        value_name = "SOCKET_PATH",
+        help = "Unix domain socket path for Ethrex Streams (defaults to <datadir>/ethrex-stream.sock; required when --datadir memory).",
+        help_heading = "Stream options"
+    )]
+    pub stream_socket: Option<PathBuf>,
+    #[arg(
+        long = "stream.buffer-blocks",
+        default_value_t = ethrex_blockchain::streams::DEFAULT_STREAM_BUFFER_BLOCKS,
+        value_name = "BLOCKS",
+        help = "Number of recent canonical blocks retained in the in-memory replay ring buffer (1..=4096).",
+        help_heading = "Stream options"
+    )]
+    pub stream_buffer_blocks: usize,
+    #[arg(
+        long = "stream.max-subscribers",
+        default_value_t = ethrex_blockchain::streams::DEFAULT_STREAM_MAX_SUBSCRIBERS,
+        value_name = "SUBSCRIBERS",
+        help = "Maximum concurrent Ethrex Streams subscribers (1..=1024).",
+        help_heading = "Stream options"
+    )]
+    pub stream_max_subscribers: usize,
     #[arg(
         long = "dev",
         action = ArgAction::SetTrue,
@@ -1083,6 +1171,10 @@ impl Default for Options {
             metrics_port: Default::default(),
             metrics_enabled: Default::default(),
             metrics_profiling: false,
+            stream_enabled: false,
+            stream_socket: None,
+            stream_buffer_blocks: ethrex_blockchain::streams::DEFAULT_STREAM_BUFFER_BLOCKS,
+            stream_max_subscribers: ethrex_blockchain::streams::DEFAULT_STREAM_MAX_SUBSCRIBERS,
             dev: Default::default(),
             force: false,
             mempool_max_size: Default::default(),
@@ -1357,6 +1449,59 @@ pub enum Subcommand {
 
 impl Subcommand {
     pub async fn run(self, opts: &Options) -> eyre::Result<()> {
+        let network = get_network(opts);
+        // For subcommands that touch a network-suffixed datadir, parse and validate `genesis`
+        // ONCE up front and derive `effective_datadir` strictly from that validated object BEFORE
+        // tracing or directory creation so `import --l2` / `import-bench --l2` can validate BOTH
+        // backend selection AND actual datadir layout with zero filesystem side effects.
+        let validated_genesis = match &self {
+            Subcommand::RemoveDB { .. }
+            | Subcommand::Import { .. }
+            | Subcommand::ImportBench { .. }
+            | Subcommand::Export { .. }
+            | Subcommand::CheckDb { .. } => Some(network.get_genesis()?),
+            _ => None,
+        };
+        let effective_datadir = match validated_genesis.as_ref() {
+            Some(genesis) => {
+                compute_effective_datadir_with_genesis(&opts.datadir, &network, genesis, opts.dev)
+            }
+            None => compute_effective_datadir(&opts.datadir, &network, opts.dev),
+        };
+
+        // Validate `import --l2` / `import-bench --l2` backend AND existing datadir layout
+        // (regardless of explicit `--storage-backend rocksdb`) BEFORE tracing/log-dir creation,
+        // base datadir locking, or migration so rejected L2 imports create zero side effects.
+        // Always inspect `effective_datadir`; inspect the unsuffixed base `opts.datadir` ONLY
+        // when it is an eligible migration source (chain-aware), so an unrelated legacy EthrexDB
+        // database belonging to another network does not block L2 import into its own network dir.
+        if let Subcommand::Import { l2: true, .. } | Subcommand::ImportBench { l2: true, .. } =
+            &self
+        {
+            reject_l2_ethrexdb_selection_and_datadir(
+                opts.storage_backend,
+                Some(&effective_datadir),
+                "L2 import",
+            )?;
+            let expected_cid = validated_genesis.as_ref().map(|g| g.config.chain_id);
+            if effective_datadir != opts.datadir
+                && !is_memory_datadir(&effective_datadir)
+                && opts.datadir.exists()
+                && crate::initializers::assess_legacy_datadir_migration_readonly(
+                    &opts.datadir,
+                    &effective_datadir,
+                    expected_cid,
+                    opts.no_migrate,
+                )?
+            {
+                reject_l2_ethrexdb_selection_and_datadir(
+                    opts.storage_backend,
+                    Some(&opts.datadir),
+                    "L2 import",
+                )?;
+            }
+        }
+
         // L2 has its own init_tracing because of the ethrex monitor; `doctor` prints clean
         // stdout (including machine-readable `--json`) and never writes log files or locks datadir.
         let _guard = match &self {
@@ -1390,25 +1535,87 @@ impl Subcommand {
             });
         }
 
-        let network = get_network(opts);
-        // For subcommands that touch a network-suffixed datadir, parse and validate `genesis`
-        // ONCE up front and derive `effective_datadir` strictly from that validated object so a
-        // transient read/decode failure on a custom `--network <path>` can never silently collapse
-        // `datadir_suffix()` to `None` and migrate/delete the unsuffixed base directory.
-        let validated_genesis = match &self {
-            Subcommand::RemoveDB { .. }
-            | Subcommand::Import { .. }
-            | Subcommand::ImportBench { .. }
-            | Subcommand::Export { .. }
-            | Subcommand::CheckDb { .. } => Some(network.get_genesis()?),
-            _ => None,
-        };
-        let effective_datadir = match validated_genesis.as_ref() {
-            Some(genesis) => {
-                compute_effective_datadir_with_genesis(&opts.datadir, &network, genesis, opts.dev)
+        // For subcommands that use the store, reject unsupported `ethrexdb` / `ethrexdb-pure`
+        // selections OR existing unsuffixed EthrexDB/pure-Rust migration sources (even when
+        // `--storage-backend rocksdb` was explicitly selected!) BEFORE performing legacy migration,
+        // so a default (non-`ethrexdb`) or L2 invocation never moves files only to fail afterwards.
+        let detect_dir_ethrexdb_only = |dir: &Path| -> eyre::Result<Option<&'static str>> {
+            if is_memory_datadir(dir) || !dir.exists() {
+                return Ok(None);
             }
-            None => compute_effective_datadir(&opts.datadir, &network, opts.dev),
+            if dir
+                .join(crate::labs_self_heal::TRANSITION_MARKER_FILENAME)
+                .try_exists()?
+            {
+                let (source, target) = crate::labs_self_heal::read_transition_marker_backends(dir)?;
+                return Ok(ethrexdb_backend_static_name(target)
+                    .or_else(|| source.and_then(ethrexdb_backend_static_name)));
+            }
+            let (existing, _, _) = crate::labs_self_heal::detect_existing_datadir_state(dir)?;
+            Ok(existing.as_deref().and_then(ethrexdb_backend_static_name))
         };
+        match &self {
+            Subcommand::Import { l2, .. } | Subcommand::ImportBench { l2, .. } => {
+                let expected_cid = validated_genesis.as_ref().map(|g| g.config.chain_id);
+                let migration_candidate = !is_memory_datadir(&effective_datadir)
+                    && opts.datadir != effective_datadir
+                    && opts.datadir.exists()
+                    && crate::initializers::assess_legacy_datadir_migration_readonly(
+                        &opts.datadir,
+                        &effective_datadir,
+                        expected_cid,
+                        opts.no_migrate,
+                    )?;
+                let source_backend = if migration_candidate {
+                    detect_dir_ethrexdb_only(&opts.datadir)?
+                } else {
+                    None
+                };
+                let detected_backend =
+                    offline_command_ethrexdb_backend(opts.storage_backend, &effective_datadir)?
+                        .or(source_backend);
+                if let Some(backend) = detected_backend {
+                    if *l2 {
+                        return Err(eyre::eyre!(
+                            "EthrexDB backend (`--storage-backend {backend}`) is currently supported for L1 nodes only"
+                        ));
+                    }
+                    if !cfg!(feature = "ethrexdb") {
+                        return Err(eyre::eyre!(
+                            "storage backend '{backend}' requested or detected on disk, but this ethrex binary was compiled without the `ethrexdb` Cargo feature"
+                        ));
+                    }
+                }
+            }
+            Subcommand::Export { .. } => {
+                let expected_cid = validated_genesis.as_ref().map(|g| g.config.chain_id);
+                let migration_candidate = !is_memory_datadir(&effective_datadir)
+                    && opts.datadir != effective_datadir
+                    && opts.datadir.exists()
+                    && crate::initializers::assess_legacy_datadir_migration_readonly(
+                        &opts.datadir,
+                        &effective_datadir,
+                        expected_cid,
+                        opts.no_migrate,
+                    )?;
+                let source_backend = if migration_candidate {
+                    detect_dir_ethrexdb_only(&opts.datadir)?
+                } else {
+                    None
+                };
+                let detected_backend =
+                    offline_command_ethrexdb_backend(opts.storage_backend, &effective_datadir)?
+                        .or(source_backend);
+                if let Some(backend) = detected_backend
+                    && !cfg!(feature = "ethrexdb")
+                {
+                    return Err(eyre::eyre!(
+                        "storage backend '{backend}' requested or detected on disk, but this ethrex binary was compiled without the `ethrexdb` Cargo feature"
+                    ));
+                }
+            }
+            _ => {}
+        }
 
         // For subcommands that use the store, serialize any migration from the old unsuffixed
         // datadir layout under an exclusive lock on `opts.datadir`.
@@ -1432,7 +1639,7 @@ impl Subcommand {
                     &network,
                     expected_chain_id,
                     opts.no_migrate,
-                );
+                )?;
             }
             _ => {}
         }
@@ -1442,15 +1649,25 @@ impl Subcommand {
                 let genesis = validated_genesis.expect("validated genesis for RemoveDB");
                 let effective =
                     compute_effective_datadir_with_genesis(&datadir, &network, &genesis, opts.dev);
-                // Coordinate standalone removal with migration using the same base -> effective
-                // lock ordering, and never create an empty target subdir if absent (which would
-                // suppress subsequent automatic migration).
+                // Reject symlinked base datadir BEFORE acquiring any lock, coordinate standalone
+                // removal with migration using base -> effective lock ordering, reject symlinked
+                // network suffixes (e.g. `A/mainnet -> B`), and never create an empty target
+                // subdir if absent (which would suppress subsequent automatic migration).
+                if !is_memory_datadir(&effective) {
+                    ethrex_storage::verify_dir_path_no_symlink(&datadir)?;
+                }
                 let _base_lock =
                     if !is_memory_datadir(&effective) && effective != datadir && datadir.exists() {
                         Some(crate::labs_self_heal::DatadirLock::try_acquire(&datadir)?)
                     } else {
                         None
                     };
+                if !is_memory_datadir(&effective)
+                    && effective != datadir
+                    && let Some(suffix) = effective.file_name().and_then(|s| s.to_str())
+                {
+                    ethrex_storage::verify_datadir_child_no_symlink(&datadir, suffix)?;
+                }
                 if effective != datadir && has_valid_db(&datadir) && !has_valid_db(&effective) {
                     warn!(
                         "Database found at old location {datadir:?} but removedb targets {effective:?}. \
@@ -1461,17 +1678,19 @@ impl Subcommand {
                     remove_db_locked_if_exists(&effective, force, Some(&opts.authrpc_jwtsecret))?;
             }
             Subcommand::Import { path, removedb, l2 } => {
-                let will_use_ethrexdb =
-                    offline_command_will_use_ethrexdb(opts.storage_backend, &effective_datadir)?;
-                if l2 && will_use_ethrexdb {
-                    return Err(eyre::eyre!(
-                        "EthrexDB hybrid backend (`--storage-backend ethrexdb`) is currently supported for L1 nodes only"
-                    ));
-                }
-                if will_use_ethrexdb && !cfg!(feature = "ethrexdb") {
-                    return Err(eyre::eyre!(
-                        "storage backend 'ethrexdb' requested, but this ethrex binary was compiled without the `ethrexdb` Cargo feature"
-                    ));
+                let ethrexdb_backend =
+                    offline_command_ethrexdb_backend(opts.storage_backend, &effective_datadir)?;
+                if let Some(backend) = ethrexdb_backend {
+                    if l2 {
+                        return Err(eyre::eyre!(
+                            "EthrexDB backend (`--storage-backend {backend}`) is currently supported for L1 nodes only"
+                        ));
+                    }
+                    if !cfg!(feature = "ethrexdb") {
+                        return Err(eyre::eyre!(
+                            "storage backend '{backend}' requested, but this ethrex binary was compiled without the `ethrexdb` Cargo feature"
+                        ));
+                    }
                 }
                 let genesis = validated_genesis.expect("validated genesis for Import");
                 let import_files = resolve_import_files(&path)?;
@@ -1482,26 +1701,35 @@ impl Subcommand {
                 if let Some(cache_size) = opts.rocksdb_block_cache_size {
                     ethrex_storage::validate_rocksdb_block_cache_size(cache_size)?;
                 }
-                if will_use_ethrexdb && !crate::utils::is_memory_datadir(&effective_datadir) {
+                if ethrexdb_backend.is_some()
+                    && !crate::utils::is_memory_datadir(&effective_datadir)
+                {
                     if effective_datadir.exists() {
-                        ethrex_storage::probe_ethrexdb_io_capabilities_with_config(
+                        ethrex_storage::probe_ethrexdb_io_capabilities_with_config_opts(
                             &effective_datadir,
                             &opts.ethrexdb_config,
+                            removedb,
                         )?;
                     }
-                    crate::initializers::validate_external_code_slab_collisions_with_config(
+                    crate::initializers::validate_external_code_slab_collisions_with_config_opts(
                         &effective_datadir,
                         &opts.authrpc_jwtsecret,
                         opts.ipc_path.as_deref(),
                         &opts.ethrexdb_config,
+                        removedb,
                     )?;
                 }
                 let held_lock = if removedb {
-                    remove_db_locked(
+                    match remove_db_locked(
                         &effective_datadir,
                         opts.force,
                         Some(&opts.authrpc_jwtsecret),
-                    )?
+                        l2,
+                        opts.storage_backend,
+                    )? {
+                        RemoveDbOutcome::Removed(lock) => lock,
+                        RemoveDbOutcome::Canceled => return Ok(()),
+                    }
                 } else {
                     None
                 };
@@ -1525,7 +1753,7 @@ impl Subcommand {
                 let resolved_backend = opts
                     .storage_backend
                     .map(StorageBackendArg::as_str)
-                    .or_else(|| (will_use_ethrexdb && !l2).then_some("ethrexdb"));
+                    .or_else(|| (!l2).then_some(ethrexdb_backend).flatten());
                 import_blocks_with_backend_and_lock(
                     &path,
                     import_files,
@@ -1550,17 +1778,19 @@ impl Subcommand {
                 export_bal,
                 with_bal,
             } => {
-                let will_use_ethrexdb =
-                    offline_command_will_use_ethrexdb(opts.storage_backend, &effective_datadir)?;
-                if l2 && will_use_ethrexdb {
-                    return Err(eyre::eyre!(
-                        "EthrexDB hybrid backend (`--storage-backend ethrexdb`) is currently supported for L1 nodes only"
-                    ));
-                }
-                if will_use_ethrexdb && !cfg!(feature = "ethrexdb") {
-                    return Err(eyre::eyre!(
-                        "storage backend 'ethrexdb' requested, but this ethrex binary was compiled without the `ethrexdb` Cargo feature"
-                    ));
+                let ethrexdb_backend =
+                    offline_command_ethrexdb_backend(opts.storage_backend, &effective_datadir)?;
+                if let Some(backend) = ethrexdb_backend {
+                    if l2 {
+                        return Err(eyre::eyre!(
+                            "EthrexDB backend (`--storage-backend {backend}`) is currently supported for L1 nodes only"
+                        ));
+                    }
+                    if !cfg!(feature = "ethrexdb") {
+                        return Err(eyre::eyre!(
+                            "storage backend '{backend}' requested, but this ethrex binary was compiled without the `ethrexdb` Cargo feature"
+                        ));
+                    }
                 }
                 let genesis = validated_genesis.expect("validated genesis for ImportBench");
                 let import_files = resolve_import_files(&path)?;
@@ -1571,26 +1801,75 @@ impl Subcommand {
                 if let Some(cache_size) = opts.rocksdb_block_cache_size {
                     ethrex_storage::validate_rocksdb_block_cache_size(cache_size)?;
                 }
-                if will_use_ethrexdb && !crate::utils::is_memory_datadir(&effective_datadir) {
+                if ethrexdb_backend.is_some()
+                    && !crate::utils::is_memory_datadir(&effective_datadir)
+                {
                     if effective_datadir.exists() {
-                        ethrex_storage::probe_ethrexdb_io_capabilities_with_config(
+                        ethrex_storage::probe_ethrexdb_io_capabilities_with_config_opts(
                             &effective_datadir,
                             &opts.ethrexdb_config,
+                            removedb,
                         )?;
                     }
-                    crate::initializers::validate_external_code_slab_collisions_with_config(
+                    crate::initializers::validate_external_code_slab_collisions_with_config_opts(
                         &effective_datadir,
                         &opts.authrpc_jwtsecret,
                         opts.ipc_path.as_deref(),
                         &opts.ethrexdb_config,
+                        removedb,
                     )?;
                 }
+                // Validate `--export-bal` up front (and when `--removedb` is requested, re-capture
+                // persisted external CodeSlab exclusions + re-validate STRICTLY UNDER BOTH
+                // `DatadirLock` and the native RocksDB `LOCK` immediately before wiping a single
+                // file so no concurrent writer can swap bindings in the pre-wipe window!).
+                if let Some(bal_out) = export_bal.as_deref() {
+                    validate_export_output_path(
+                        Path::new(bal_out),
+                        &effective_datadir,
+                        &opts.ethrexdb_config,
+                        &[],
+                    )?;
+                }
+                let mut pre_remove_external_slabs: Vec<PathBuf> = Vec::new();
                 let held_lock = if removedb {
-                    remove_db_locked(
+                    match remove_db_locked_with_pre_wipe_hook(
                         &effective_datadir,
                         opts.force,
                         Some(&opts.authrpc_jwtsecret),
-                    )?
+                        l2,
+                        opts.storage_backend,
+                        |locked_dir| {
+                            if let Some(bal_out) = export_bal.as_deref()
+                                && !crate::utils::is_memory_datadir(locked_dir)
+                            {
+                                if !cfg!(feature = "ethrexdb")
+                                    && let Some(existing_edb) =
+                                        detect_dir_ethrexdb_only(locked_dir)?
+                                {
+                                    return Err(eyre::eyre!(
+                                        "cannot safely run `import-bench --removedb --export-bal` against existing `{existing_edb}` datadir {} without the `ethrexdb` Cargo feature (persisted external CodeSlab bindings cannot be verified)",
+                                        locked_dir.display()
+                                    ));
+                                }
+                                pre_remove_external_slabs =
+                                    ethrex_storage::external_code_slab_paths_for_export_guard(
+                                        locked_dir,
+                                        &opts.ethrexdb_config,
+                                    )?;
+                                validate_export_output_path(
+                                    Path::new(bal_out),
+                                    locked_dir,
+                                    &opts.ethrexdb_config,
+                                    &pre_remove_external_slabs,
+                                )?;
+                            }
+                            Ok(())
+                        },
+                    )? {
+                        RemoveDbOutcome::Removed(lock) => lock,
+                        RemoveDbOutcome::Canceled => return Ok(()),
+                    }
                 } else {
                     None
                 };
@@ -1612,7 +1891,7 @@ impl Subcommand {
                 let resolved_backend = opts
                     .storage_backend
                     .map(StorageBackendArg::as_str)
-                    .or_else(|| (will_use_ethrexdb && !l2).then_some("ethrexdb"));
+                    .or_else(|| (!l2).then_some(ethrexdb_backend).flatten());
                 import_blocks_bench_with_store_config_and_backend_and_lock(
                     &path,
                     import_files,
@@ -1633,6 +1912,7 @@ impl Subcommand {
                     resolved_backend,
                     held_lock,
                     &opts.self_heal_config,
+                    &pre_remove_external_slabs,
                 )
                 .await?;
             }
@@ -1641,7 +1921,14 @@ impl Subcommand {
                 crate::pgo_train::run_pgo_train(&dir, &chain, genesis, phase).await?;
             }
             Subcommand::Export { path, first, last } => {
-                if offline_command_will_use_ethrexdb(opts.storage_backend, &effective_datadir)?
+                validate_export_output_path(
+                    Path::new(&path),
+                    &effective_datadir,
+                    &opts.ethrexdb_config,
+                    &[],
+                )?;
+                if offline_command_ethrexdb_backend(opts.storage_backend, &effective_datadir)?
+                    .is_some()
                     && !crate::utils::is_memory_datadir(&effective_datadir)
                 {
                     crate::initializers::validate_external_code_slab_collisions_with_config(
@@ -1716,7 +2003,7 @@ impl Subcommand {
             }
             Subcommand::Doctor { .. } => unreachable!("handled before tracing/datadir init"),
             #[cfg(feature = "l2")]
-            Subcommand::L2(command) => command.run().await?,
+            Subcommand::L2(command) => command.run(opts.storage_backend).await?,
             #[cfg(feature = "fork")]
             Subcommand::Fork(command) => command.run().await?,
             #[cfg(feature = "partial")]
@@ -1765,44 +2052,505 @@ impl FromStr for LogColor {
 /// preserving interactive confirmation when `force == false` and returning the held
 /// [`crate::labs_self_heal::DatadirLock`] so callers can continue straight into store open
 /// with zero lock-release gap.
-fn offline_command_will_use_ethrexdb(
+fn ethrexdb_backend_static_name(name: &str) -> Option<&'static str> {
+    match name {
+        "ethrexdb" => Some("ethrexdb"),
+        "ethrexdb-pure" => Some("ethrexdb-pure"),
+        _ => None,
+    }
+}
+
+fn offline_command_ethrexdb_backend(
     opts_backend: Option<StorageBackendArg>,
     datadir: &Path,
-) -> eyre::Result<bool> {
-    if opts_backend == Some(StorageBackendArg::Ethrexdb) {
-        return Ok(true);
-    }
-    if opts_backend.is_some() {
-        return Ok(false);
+) -> eyre::Result<Option<&'static str>> {
+    if let Some(backend) = opts_backend {
+        return Ok(backend.is_ethrexdb().then_some(backend.as_str()));
     }
     if let Some(env_b) = crate::labs_self_heal::read_env_utf8_strict("ETHREX_STORAGE_BACKEND")?
         && !env_b.trim().is_empty()
     {
-        return Ok(
-            crate::labs_self_heal::normalize_storage_backend_name(Some(&env_b))? == "ethrexdb",
-        );
+        let normalized = crate::labs_self_heal::normalize_storage_backend_name(Some(&env_b))?;
+        return Ok(ethrexdb_backend_static_name(normalized));
     }
     if !is_memory_datadir(datadir) && datadir.exists() {
         if datadir
             .join(crate::labs_self_heal::TRANSITION_MARKER_FILENAME)
             .try_exists()?
         {
-            let target = crate::labs_self_heal::read_transition_marker_target_backend(datadir)?;
-            return Ok(target == "ethrexdb");
+            let (source, target) = crate::labs_self_heal::read_transition_marker_backends(datadir)?;
+            return Ok(ethrexdb_backend_static_name(target)
+                .or_else(|| source.and_then(ethrexdb_backend_static_name)));
         }
         let (existing, _, _) = crate::labs_self_heal::detect_existing_datadir_state(datadir)?;
-        return Ok(existing.as_deref() == Some("ethrexdb"));
+        return Ok(existing.as_deref().and_then(ethrexdb_backend_static_name));
     }
-    Ok(false)
+    Ok(None)
+}
+
+enum RemoveDbOutcome {
+    Removed(Option<crate::labs_self_heal::DatadirLock>),
+    Canceled,
+}
+
+/// Rejects existing EthrexDB / pure-Rust / CodeSlab / interrupted-transition datadir layouts
+/// for L2 operations without re-reading `ETHREX_STORAGE_BACKEND` (so callers that already
+/// resolved an explicit CLI `--storage-backend rocksdb` override never get rejected by an
+/// overridden env var).
+fn reject_l2_datadir_layout(datadir: &Path, role: &str) -> eyre::Result<()> {
+    if is_memory_datadir(datadir) {
+        return Ok(());
+    }
+    let layout = ethrex_storage::inspect_datadir_layout(datadir)?;
+    if layout.has_any_pure_rust() || layout.has_ethrexdb_files || layout.has_ethrexdb_code_slab {
+        return Err(eyre::eyre!(
+            "datadir {} contains EthrexDB / pure-Rust / CodeSlab artifacts, which are supported for L1 nodes only; {role} requires MPT state trie storage",
+            datadir.display()
+        ));
+    }
+    if let Some(meta) = crate::labs_self_heal::read_storage_meta_checked(datadir)?
+        && crate::labs_self_heal::is_ethrexdb_backend(&meta.backend)
+    {
+        return Err(eyre::eyre!(
+            "datadir {} has persisted storage metadata for backend '{}', which is supported for L1 nodes only; {role} requires MPT state trie storage",
+            datadir.display(),
+            meta.backend
+        ));
+    }
+    if datadir
+        .join(crate::labs_self_heal::TRANSITION_MARKER_FILENAME)
+        .try_exists()?
+    {
+        let (source, target) = crate::labs_self_heal::read_transition_marker_backends(datadir)?;
+        if crate::labs_self_heal::is_ethrexdb_backend(target)
+            || source.is_some_and(crate::labs_self_heal::is_ethrexdb_backend)
+        {
+            return Err(eyre::eyre!(
+                "datadir {} has an interrupted transition marker (source={source:?}, target='{target}') involving EthrexDB / pure-Rust storage, which is supported for L1 nodes only; {role} requires MPT state trie storage",
+                datadir.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Rejects EthrexDB / pure-Rust selection OR existing EthrexDB / pure-Rust / interrupted-marker
+/// datadir layouts for L2 operations (regardless of explicit `--storage-backend rocksdb`).
+fn reject_l2_ethrexdb_selection_and_datadir(
+    cli_backend: Option<StorageBackendArg>,
+    datadir: Option<&Path>,
+    role: &str,
+) -> eyre::Result<()> {
+    let effective_backend = match cli_backend {
+        Some(arg) => arg.as_str(),
+        None => {
+            let env_backend =
+                crate::labs_self_heal::read_env_utf8_strict("ETHREX_STORAGE_BACKEND")?;
+            crate::labs_self_heal::normalize_storage_backend_name(env_backend.as_deref())?
+        }
+    };
+    if crate::labs_self_heal::is_ethrexdb_backend(effective_backend) {
+        return Err(eyre::eyre!(
+            "EthrexDB backends (`--storage-backend ethrexdb` / `ethrexdb-pure`) are currently supported for L1 nodes only; {role} requires MPT state trie storage"
+        ));
+    }
+    if let Some(dir) = datadir {
+        reject_l2_datadir_layout(dir, role)?;
+    }
+    Ok(())
+}
+
+/// Resolves an export output path by inspecting the RAW final segment BEFORE `Path::components()`
+/// (rejecting empty paths, trailing separators, `.`, `..`, and `/.` / `/..` suffixes that
+/// `Path::components()` would otherwise normalize away!) and canonicalizing the parent directory
+/// via the OS BEFORE joining the leaf — never lexically collapsing `..` across symlinks so
+/// symlinked parent traversals like `/tmp/link_to_dir/../code.slab` resolve to the exact OS
+/// rename target.
+fn resolve_export_output_target(output_path: &Path) -> eyre::Result<std::path::PathBuf> {
+    let raw = output_path.as_os_str();
+    if raw.is_empty() {
+        return Err(eyre::eyre!("export output path cannot be empty"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt as _;
+        let bytes = raw.as_bytes();
+        if bytes.ends_with(b"/") {
+            return Err(eyre::eyre!(
+                "refusing export output path {} with trailing directory separator",
+                output_path.display()
+            ));
+        }
+        let raw_leaf = match bytes.iter().rposition(|&b| b == b'/') {
+            Some(pos) => &bytes[pos + 1..],
+            None => bytes,
+        };
+        if raw_leaf.is_empty() || raw_leaf == b"." || raw_leaf == b".." {
+            return Err(eyre::eyre!(
+                "export output path {} must end with a regular filename (not '.', '..', or trailing separator)",
+                output_path.display()
+            ));
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let raw_str = raw.to_string_lossy();
+        if raw_str.ends_with('/') || raw_str.ends_with('\\') {
+            return Err(eyre::eyre!(
+                "refusing export output path {} with trailing directory separator",
+                output_path.display()
+            ));
+        }
+        let raw_leaf = raw_str.rsplit(['/', '\\']).next().unwrap_or("");
+        if raw_leaf.is_empty() || raw_leaf == "." || raw_leaf == ".." {
+            return Err(eyre::eyre!(
+                "export output path {} must end with a regular filename (not '.', '..', or trailing separator)",
+                output_path.display()
+            ));
+        }
+    }
+    let Some(std::path::Component::Normal(leaf)) = output_path.components().next_back() else {
+        return Err(eyre::eyre!(
+            "export output path {} must end with a regular filename (not '.', '..', or root)",
+            output_path.display()
+        ));
+    };
+    let parent = output_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let canon_parent = std::fs::canonicalize(parent).map_err(|e| {
+        eyre::eyre!(
+            "failed to resolve parent directory of export output path {}: {e}",
+            output_path.display()
+        )
+    })?;
+    if !std::fs::metadata(&canon_parent)
+        .map_err(|e| {
+            eyre::eyre!(
+                "failed to stat resolved parent directory {}: {e}",
+                canon_parent.display()
+            )
+        })?
+        .is_dir()
+    {
+        return Err(eyre::eyre!(
+            "parent {} of export output path {} is not a directory",
+            canon_parent.display(),
+            output_path.display()
+        ));
+    }
+    Ok(canon_parent.join(leaf))
+}
+
+/// Resolves a configured/persisted external CodeSlab path for collision checking without ever
+/// lexically collapsing `..` across an uncanonicalized symlink prefix.
+fn resolve_slab_path_for_collision_check(path: &Path) -> std::path::PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return canon;
+    }
+    if let Some(std::path::Component::Normal(leaf)) = path.components().next_back() {
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        if let Ok(canon_parent) = std::fs::canonicalize(parent) {
+            return canon_parent.join(leaf);
+        }
+    }
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    let mut resolved = std::path::PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if let Ok(canon) = std::fs::canonicalize(&resolved) {
+                    resolved = canon;
+                }
+                resolved.pop();
+            }
+            other => {
+                resolved.push(other.as_os_str());
+                if let Ok(canon) = std::fs::canonicalize(&resolved) {
+                    resolved = canon;
+                }
+            }
+        }
+    }
+    resolved
+}
+
+/// Validates an offline export output file path (`ethrex export`, `--export-bal`) against
+/// symlinks, directories, reserved datadir storage/identity/chain_history files, configured and
+/// persisted external CodeSlab paths, and any caller-preserved `extra_excluded_paths` (such as
+/// pre-`--removedb` persisted external slabs), returning the verified canonical-parent target
+/// path (`canon_parent.join(leaf)`) to use for temp creation and atomic rename.
+fn validate_export_output_path(
+    output_path: &Path,
+    datadir: &Path,
+    ethrexdb_cfg: &ethrex_storage::EthrexDbConfig,
+    extra_excluded_paths: &[PathBuf],
+) -> eyre::Result<std::path::PathBuf> {
+    let resolved_target = resolve_export_output_target(output_path)?;
+    let target_existing_meta = match std::fs::symlink_metadata(&resolved_target) {
+        Ok(meta) if !meta.file_type().is_file() => {
+            return Err(eyre::eyre!(
+                "refusing to overwrite non-regular file (symlink, directory, FIFO, socket, or device) at export output path {} (resolved {})",
+                output_path.display(),
+                resolved_target.display()
+            ));
+        }
+        Ok(meta) => Some(meta),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => {
+            return Err(eyre::eyre!(
+                "failed to stat export output path {} (resolved {}): {e}",
+                output_path.display(),
+                resolved_target.display()
+            ));
+        }
+    };
+    let target_parent_meta = resolved_target
+        .parent()
+        .map(std::fs::metadata)
+        .transpose()
+        .map_err(|e| {
+            eyre::eyre!(
+                "failed to stat parent of export output path {}: {e}",
+                resolved_target.display()
+            )
+        })?;
+    let target_leaf_str = resolved_target.file_name().and_then(|n| n.to_str());
+    #[cfg(unix)]
+    let unix_id = |m: &std::fs::Metadata| -> (u64, u64) {
+        use std::os::unix::fs::MetadataExt as _;
+        (m.dev(), m.ino())
+    };
+    if !is_memory_datadir(datadir) {
+        crate::initializers::reject_datadir_artifact_collision(
+            "export output path",
+            output_path,
+            datadir,
+            false,
+        )?;
+        crate::initializers::reject_datadir_artifact_collision(
+            "export output path",
+            &resolved_target,
+            datadir,
+            false,
+        )?;
+        // Also catch bind-mounted or case-folded aliases of `datadir` AND every reserved/wipeable
+        // nested subdirectory inside `datadir` (e.g. `chain_history/`, transition trash, init
+        // staging, snap scratch, L2 dirs) by walking every ancestor directory `(dev, ino)` of
+        // `resolved_target`!
+        #[cfg(unix)]
+        if let Ok(dd_meta) = std::fs::metadata(datadir) {
+            let dd_id = unix_id(&dd_meta);
+            let mut reserved_subdir_ids: Vec<((u64, u64), String)> = Vec::new();
+            if let Ok(entries) = std::fs::read_dir(datadir) {
+                for entry in entries.flatten() {
+                    if let Some(name) = entry.file_name().to_str()
+                        && (crate::labs_self_heal::is_wipeable_or_l2_datadir_subdir(name)
+                            || crate::labs_self_heal::is_reserved_datadir_artifact_name(name))
+                        && let Ok(em) = std::fs::metadata(entry.path())
+                        && em.is_dir()
+                    {
+                        reserved_subdir_ids.push((unix_id(&em), name.to_string()));
+                    }
+                }
+            }
+            let is_reserved_name_ci = |name: &str| {
+                crate::labs_self_heal::is_reserved_datadir_artifact_name(name)
+                    || crate::labs_self_heal::is_reserved_datadir_artifact_name(
+                        &name.to_ascii_lowercase(),
+                    )
+                    || crate::labs_self_heal::is_reserved_datadir_artifact_name(
+                        &name.to_ascii_uppercase(),
+                    )
+            };
+            let is_reserved_subdir_ci = |name: &str| {
+                crate::labs_self_heal::is_wipeable_or_l2_datadir_subdir(name)
+                    || crate::labs_self_heal::is_wipeable_or_l2_datadir_subdir(
+                        &name.to_ascii_lowercase(),
+                    )
+                    || is_reserved_name_ci(name)
+            };
+            let mut child_below: Option<&std::ffi::OsStr> = resolved_target.file_name();
+            let mut depth_above_leaf = 0usize;
+            let mut cur_dir = resolved_target.parent();
+            while let Some(dir_path) = cur_dir {
+                if let Ok(dm) = std::fs::metadata(dir_path) {
+                    let did = unix_id(&dm);
+                    if let Some((_, sub_name)) =
+                        reserved_subdir_ids.iter().find(|(id, _)| *id == did)
+                    {
+                        return Err(eyre::eyre!(
+                            "export output path {} (resolved {}) targets reserved nested datadir directory '{sub_name}' inside {}",
+                            output_path.display(),
+                            resolved_target.display(),
+                            datadir.display()
+                        ));
+                    }
+                    if did == dd_id
+                        && let Some(first) = child_below.and_then(|n| n.to_str())
+                    {
+                        let forbidden = if depth_above_leaf == 0 {
+                            is_reserved_name_ci(first)
+                        } else {
+                            is_reserved_subdir_ci(first)
+                        };
+                        if forbidden {
+                            return Err(eyre::eyre!(
+                                "export output path {} (resolved {}) targets reserved artifact/directory '{first}' inside aliased/bind-mounted datadir {}",
+                                output_path.display(),
+                                resolved_target.display(),
+                                datadir.display()
+                            ));
+                        }
+                    }
+                }
+                child_below = dir_path.file_name();
+                depth_above_leaf += 1;
+                cur_dir = dir_path.parent();
+            }
+        }
+    }
+    // Always protect configured external CodeSlab/index paths (even under `--datadir memory`,
+    // because BAL/block export still publishes via filesystem rename); only persisted datadir
+    // history lookups are skipped for in-memory datadirs.
+    let current_slabs = if is_memory_datadir(datadir) {
+        ethrex_storage::configured_external_code_slab_paths_without_datadir(ethrexdb_cfg)?
+    } else {
+        ethrex_storage::external_code_slab_paths_for_export_guard(datadir, ethrexdb_cfg)?
+    };
+    for slab_path in current_slabs.iter().chain(extra_excluded_paths.iter()) {
+        let slab_norm = resolve_slab_path_for_collision_check(slab_path);
+        let mut collides = resolved_target == slab_norm;
+        // Catch bind-mounted directories, hard links, and case-insensitive filename aliases via
+        // OS file/parent-directory `(dev, ino)` identity checks in addition to normalized paths.
+        #[cfg(unix)]
+        if !collides {
+            if let (Some(tm), Ok(sm)) =
+                (&target_existing_meta, std::fs::symlink_metadata(&slab_norm))
+                && unix_id(tm) == unix_id(&sm)
+            {
+                collides = true;
+            }
+            if !collides
+                && let (Some(tp_meta), Some(sp_parent)) = (&target_parent_meta, slab_norm.parent())
+                && let Ok(sp_meta) = std::fs::metadata(sp_parent)
+                && unix_id(tp_meta) == unix_id(&sp_meta)
+            {
+                let slab_leaf = slab_norm.file_name();
+                if slab_leaf == resolved_target.file_name()
+                    || matches!(
+                        (target_leaf_str, slab_leaf.and_then(|n| n.to_str())),
+                        (Some(a), Some(b)) if a.eq_ignore_ascii_case(b)
+                    )
+                {
+                    collides = true;
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        if !collides
+            && resolved_target.parent() == slab_norm.parent()
+            && matches!(
+                (
+                    target_leaf_str,
+                    slab_norm.file_name().and_then(|n| n.to_str())
+                ),
+                (Some(a), Some(b)) if a.eq_ignore_ascii_case(b)
+            )
+        {
+            let _ = (&target_existing_meta, &target_parent_meta);
+            collides = true;
+        }
+        if collides {
+            return Err(eyre::eyre!(
+                "export output path {} (resolved {}) collides with EthrexDB CodeSlab/index path {}",
+                output_path.display(),
+                resolved_target.display(),
+                slab_norm.display()
+            ));
+        }
+    }
+    Ok(resolved_target)
+}
+
+fn create_atomic_output_temp(target: &Path) -> std::io::Result<(std::path::PathBuf, File)> {
+    let parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let leaf = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("export");
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp = parent.join(format!(".{leaf}.tmp.{}.{nanos}", std::process::id()));
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)?;
+    Ok((tmp, file))
 }
 
 fn remove_db_locked(
     datadir: &Path,
     force: bool,
     jwt_secret_path: Option<&str>,
-) -> eyre::Result<Option<crate::labs_self_heal::DatadirLock>> {
+    enforce_l2_guard: bool,
+    l2_cli_backend: Option<StorageBackendArg>,
+) -> eyre::Result<RemoveDbOutcome> {
+    remove_db_locked_with_pre_wipe_hook(
+        datadir,
+        force,
+        jwt_secret_path,
+        enforce_l2_guard,
+        l2_cli_backend,
+        |_| Ok(()),
+    )
+}
+
+fn remove_db_locked_with_pre_wipe_hook<F>(
+    datadir: &Path,
+    force: bool,
+    jwt_secret_path: Option<&str>,
+    enforce_l2_guard: bool,
+    l2_cli_backend: Option<StorageBackendArg>,
+    mut pre_wipe_hook: F,
+) -> eyre::Result<RemoveDbOutcome>
+where
+    F: FnMut(&Path) -> eyre::Result<()>,
+{
     if is_memory_datadir(datadir) {
-        return Ok(None);
+        return Ok(RemoveDbOutcome::Removed(None));
+    }
+    match std::fs::symlink_metadata(datadir) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_dir() => {
+            return Err(eyre::eyre!(
+                "refusing removedb on symlink or non-directory datadir {}",
+                datadir.display()
+            ));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(eyre::eyre!(
+                "failed to stat datadir {} before removedb: {e}",
+                datadir.display()
+            ));
+        }
     }
     if let Some(jwt_path) = jwt_secret_path {
         crate::initializers::reject_datadir_artifact_collision(
@@ -1814,6 +2562,15 @@ fn remove_db_locked(
     }
     let lock = crate::labs_self_heal::DatadirLock::try_acquire(datadir)
         .map_err(|e| eyre::eyre!("Failed to acquire datadir lock before removing DB: {e}"))?;
+    if enforce_l2_guard {
+        reject_l2_ethrexdb_selection_and_datadir(l2_cli_backend, Some(datadir), "L2 removedb")?;
+    }
+    let guards = crate::labs_self_heal::preflight_explicit_removedb(&lock).map_err(|e| {
+        eyre::eyre!(
+            "Failed preflight checks before removing database state at {}: {e}",
+            datadir.display()
+        )
+    })?;
     if !force {
         print!("Are you sure you want to remove the database? (y/n): ");
         io::stdout().flush()?;
@@ -1821,17 +2578,23 @@ fn remove_db_locked(
         io::stdin().read_line(&mut input)?;
         if !input.trim().eq_ignore_ascii_case("y") {
             println!("Operation canceled.");
-            return Ok(Some(lock));
+            return Ok(RemoveDbOutcome::Canceled);
         }
     }
-    crate::labs_self_heal::wipe_db_state_for_explicit_removedb(&lock).map_err(|e| {
-        eyre::eyre!(
-            "Failed to remove database state at {}: {e}",
-            datadir.display()
-        )
-    })?;
+    // Run the authoritative pre-wipe discovery & validation hook strictly AFTER interactive
+    // confirmation and immediately before deletion (while BOTH `DatadirLock` and the native
+    // RocksDB `LOCK` + managed slab guards are held).
+    pre_wipe_hook(datadir)?;
+    crate::labs_self_heal::wipe_db_state_for_explicit_removedb_with_guards(&lock, guards).map_err(
+        |e| {
+            eyre::eyre!(
+                "Failed to remove database state at {}: {e}",
+                datadir.display()
+            )
+        },
+    )?;
     info!("Database removed successfully.");
-    Ok(Some(lock))
+    Ok(RemoveDbOutcome::Removed(Some(lock)))
 }
 
 /// Acquires exclusive datadir ownership only if `datadir` already exists (never creating an
@@ -1841,15 +2604,64 @@ fn remove_db_locked_if_exists(
     datadir: &Path,
     force: bool,
     jwt_secret_path: Option<&str>,
-) -> eyre::Result<Option<crate::labs_self_heal::DatadirLock>> {
+) -> eyre::Result<RemoveDbOutcome> {
     if is_memory_datadir(datadir) {
-        return Ok(None);
+        return Ok(RemoveDbOutcome::Removed(None));
     }
-    if !datadir.try_exists()? {
-        warn!("Data directory does not exist: {datadir:?}");
-        return Ok(None);
+    match std::fs::symlink_metadata(datadir) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_dir() => {
+            return Err(eyre::eyre!(
+                "refusing removedb on symlink or non-directory datadir {}",
+                datadir.display()
+            ));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            warn!("Data directory does not exist: {datadir:?}");
+            return Ok(RemoveDbOutcome::Removed(None));
+        }
+        Err(e) => {
+            return Err(eyre::eyre!(
+                "failed to stat datadir {} before removedb: {e}",
+                datadir.display()
+            ));
+        }
     }
-    remove_db_locked(datadir, force, jwt_secret_path)
+    remove_db_locked(datadir, force, jwt_secret_path, false, None)
+}
+
+/// Removes database state inside `datadir` strictly under an exclusive [`DatadirLock`] with
+/// L2 EthrexDB/pure-Rust datadir layout protection enforced under the lock.
+#[cfg(feature = "l2")]
+pub fn remove_db_l2_guarded(
+    datadir: &Path,
+    force: bool,
+    root_backend: Option<StorageBackendArg>,
+) -> eyre::Result<()> {
+    if is_memory_datadir(datadir) {
+        return Ok(());
+    }
+    match std::fs::symlink_metadata(datadir) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_dir() => {
+            return Err(eyre::eyre!(
+                "refusing L2 removedb on symlink or non-directory datadir {}",
+                datadir.display()
+            ));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            warn!("Data directory does not exist: {datadir:?}");
+            return Ok(());
+        }
+        Err(e) => {
+            return Err(eyre::eyre!(
+                "failed to stat datadir {} before L2 removedb: {e}",
+                datadir.display()
+            ));
+        }
+    }
+    let _ = remove_db_locked(datadir, force, None, true, root_backend)?;
+    Ok(())
 }
 
 /// Removes database state inside `datadir` strictly under an exclusive [`DatadirLock`],
@@ -1872,6 +2684,17 @@ pub async fn check_db(
     if is_memory_datadir(datadir) || !has_valid_db(datadir) {
         return Err(eyre::eyre!("no ethrex database found at {datadir:?}"));
     }
+    let (detected_backend, _, _) = crate::labs_self_heal::detect_existing_datadir_state(datadir)?;
+    if let Some(backend) = detected_backend
+        .as_deref()
+        .and_then(ethrexdb_backend_static_name)
+    {
+        return Err(eyre::eyre!(
+            "datadir {} uses the EthrexDB `{backend}` backend (state trie and flat state live in \
+             ethrexdb.dat, not RocksDB); `check-db` currently supports RocksDB-only datadirs",
+            datadir.display()
+        ));
+    }
     match ethrex_storage::store::read_store_schema_version(datadir)? {
         Some(version) if version == ethrex_storage::STORE_SCHEMA_VERSION => {}
         other => {
@@ -1881,14 +2704,6 @@ pub async fn check_db(
                 ethrex_storage::STORE_SCHEMA_VERSION
             ));
         }
-    }
-    let (detected_backend, _, _) = crate::labs_self_heal::detect_existing_datadir_state(datadir)?;
-    if detected_backend.as_deref() == Some("ethrexdb") {
-        return Err(eyre::eyre!(
-            "datadir {} uses the hybrid EthrexDB backend (state trie and flat state live in \
-             ethrexdb.dat, not RocksDB); `check-db` currently supports RocksDB-only datadirs",
-            datadir.display()
-        ));
     }
     #[cfg(not(feature = "rocksdb"))]
     return Err(eyre::eyre!(
@@ -1978,6 +2793,32 @@ async fn import_blocks_with_backend_and_lock(
 ) -> Result<(), ChainError> {
     let start_time = Instant::now();
     let (is_dir, files) = import_files;
+    let is_l1 = matches!(blockchain_opts.r#type, BlockchainType::L1);
+    let env_backend = crate::labs_self_heal::read_env_utf8_strict("ETHREX_STORAGE_BACKEND")?;
+    let explicit_raw = backend_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            env_backend
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        });
+    if !is_l1 {
+        if let Some(raw) = explicit_raw {
+            let norm = crate::labs_self_heal::normalize_storage_backend_name(Some(raw))?;
+            if crate::labs_self_heal::is_ethrexdb_backend(norm) {
+                return Err(ethrex_storage::error::StoreError::Custom(format!(
+                    "EthrexDB backend '{norm}' is currently supported for L1 nodes only"
+                ))
+                .into());
+            }
+        }
+        if !is_memory_datadir(datadir) && datadir.exists() {
+            reject_l2_datadir_layout(datadir, "L2 import")
+                .map_err(|e| ethrex_storage::error::StoreError::Custom(e.to_string()))?;
+        }
+    }
     if is_dir {
         info!(path = %path, "Importing blocks from directory");
     }
@@ -1989,16 +2830,6 @@ async fn import_blocks_with_backend_and_lock(
     } else {
         None
     };
-    let env_backend = crate::labs_self_heal::read_env_utf8_strict("ETHREX_STORAGE_BACKEND")?;
-    let explicit_raw = backend_override
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            env_backend
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        });
     let (existing_backend, existing_epoch) = if !is_memory_datadir(datadir)
         && !datadir
             .join(crate::labs_self_heal::TRANSITION_MARKER_FILENAME)
@@ -2013,14 +2844,21 @@ async fn import_blocks_with_backend_and_lock(
     let effective_backend = if explicit_raw.is_some() {
         crate::labs_self_heal::normalize_storage_backend_name(explicit_raw)?
     } else if matches!(blockchain_opts.r#type, BlockchainType::L1)
-        && cfg!(feature = "ethrexdb")
-        && existing_backend.as_deref() == Some("ethrexdb")
+        && let Some(detected) = existing_backend
+            .as_deref()
+            .and_then(ethrexdb_backend_static_name)
     {
-        "ethrexdb"
+        detected
     } else {
         "rocksdb"
     };
     let is_l1 = matches!(blockchain_opts.r#type, BlockchainType::L1);
+    if !is_l1 && crate::labs_self_heal::is_ethrexdb_backend(effective_backend) {
+        return Err(ethrex_storage::error::StoreError::Custom(format!(
+            "EthrexDB backend '{effective_backend}' is currently supported for L1 nodes only"
+        ))
+        .into());
+    }
     let requested_epoch = if let Some(ref lock) = _datadir_lock {
         let requested_epoch =
             crate::labs_self_heal::requested_data_epoch_from_env_or_config(self_heal_config)?
@@ -2097,6 +2935,11 @@ async fn import_blocks_with_backend_and_lock(
             }
         }
     }
+
+    // Enforce an authoritative final durability barrier (draining persist queue, flushing
+    // buffered block data, syncing chain history WAL, and checkpointing EthrexDB v6 head) BEFORE
+    // returning completion so power loss after exit never loses acknowledged imported blocks.
+    store.shutdown().await?;
 
     let total_duration = start_time.elapsed();
     if failed_files > 0 {
@@ -2775,6 +3618,7 @@ pub async fn import_blocks_bench_with_store_config_and_backend(
         backend_override,
         None,
         &crate::config::SelfHealConfig::default(),
+        &[],
     )
     .await
 }
@@ -2792,17 +3636,12 @@ async fn import_blocks_bench_with_store_config_and_backend_and_lock(
     backend_override: Option<&str>,
     held_lock: Option<crate::labs_self_heal::DatadirLock>,
     self_heal_config: &crate::config::SelfHealConfig,
+    extra_excluded_export_paths: &[PathBuf],
 ) -> Result<(), ChainError> {
     let start_time = Instant::now();
     let (is_dir, files) = import_files;
-    init_datadir(datadir);
-    let _datadir_lock = if held_lock.is_some() {
-        held_lock
-    } else if !is_memory_datadir(datadir) {
-        Some(crate::labs_self_heal::DatadirLock::try_acquire(datadir)?)
-    } else {
-        None
-    };
+    let is_l1 = matches!(blockchain_opts.r#type, BlockchainType::L1);
+    let ethrexdb_cfg_for_export = store_config.ethrexdb.clone();
     let env_backend = crate::labs_self_heal::read_env_utf8_strict("ETHREX_STORAGE_BACKEND")?;
     let explicit_raw = backend_override
         .map(str::trim)
@@ -2813,6 +3652,38 @@ async fn import_blocks_bench_with_store_config_and_backend_and_lock(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
         });
+    if !is_l1 {
+        if let Some(raw) = explicit_raw {
+            let norm = crate::labs_self_heal::normalize_storage_backend_name(Some(raw))?;
+            if crate::labs_self_heal::is_ethrexdb_backend(norm) {
+                return Err(ethrex_storage::error::StoreError::Custom(format!(
+                    "EthrexDB backend '{norm}' is currently supported for L1 nodes only"
+                ))
+                .into());
+            }
+        }
+        if !is_memory_datadir(datadir) && datadir.exists() {
+            reject_l2_datadir_layout(datadir, "L2 import")
+                .map_err(|e| ethrex_storage::error::StoreError::Custom(e.to_string()))?;
+        }
+    }
+    if let Some(bal_path) = export_bal_path {
+        validate_export_output_path(
+            Path::new(bal_path),
+            datadir,
+            &ethrexdb_cfg_for_export,
+            extra_excluded_export_paths,
+        )
+        .map_err(|e| ethrex_storage::error::StoreError::Custom(e.to_string()))?;
+    }
+    init_datadir(datadir);
+    let _datadir_lock = if held_lock.is_some() {
+        held_lock
+    } else if !is_memory_datadir(datadir) {
+        Some(crate::labs_self_heal::DatadirLock::try_acquire(datadir)?)
+    } else {
+        None
+    };
     let (existing_backend, existing_epoch) = if !is_memory_datadir(datadir)
         && !datadir
             .join(crate::labs_self_heal::TRANSITION_MARKER_FILENAME)
@@ -2827,14 +3698,21 @@ async fn import_blocks_bench_with_store_config_and_backend_and_lock(
     let effective_backend = if explicit_raw.is_some() {
         crate::labs_self_heal::normalize_storage_backend_name(explicit_raw)?
     } else if matches!(blockchain_opts.r#type, BlockchainType::L1)
-        && cfg!(feature = "ethrexdb")
-        && existing_backend.as_deref() == Some("ethrexdb")
+        && let Some(detected) = existing_backend
+            .as_deref()
+            .and_then(ethrexdb_backend_static_name)
     {
-        "ethrexdb"
+        detected
     } else {
         "rocksdb"
     };
     let is_l1 = matches!(blockchain_opts.r#type, BlockchainType::L1);
+    if !is_l1 && crate::labs_self_heal::is_ethrexdb_backend(effective_backend) {
+        return Err(ethrex_storage::error::StoreError::Custom(format!(
+            "EthrexDB backend '{effective_backend}' is currently supported for L1 nodes only"
+        ))
+        .into());
+    }
     let requested_epoch = if let Some(ref lock) = _datadir_lock {
         let requested_epoch =
             crate::labs_self_heal::requested_data_epoch_from_env_or_config(self_heal_config)?
@@ -3109,16 +3987,46 @@ async fn import_blocks_bench_with_store_config_and_backend_and_lock(
         total_blocks_imported += size;
     }
 
-    // Write all exported BALs to a single file
+    // Re-validate against effective post-open storage paths and write exported BALs atomically
+    // into the verified canonical parent directory.
     if let Some(bal_path) = export_bal_path {
+        let resolved_target = validate_export_output_path(
+            Path::new(bal_path),
+            datadir,
+            &ethrexdb_cfg_for_export,
+            extra_excluded_export_paths,
+        )
+        .map_err(|e| ethrex_storage::error::StoreError::Custom(e.to_string()))?;
         let mut buf = Vec::new();
         for bal in &exported_bals {
             bal.encode(&mut buf);
         }
-        std::fs::write(bal_path, &buf)
-            .unwrap_or_else(|e| panic!("failed to write BAL file at {bal_path:?}: {e}"));
+        let (tmp_path, mut tmp_file) =
+            create_atomic_output_temp(&resolved_target).map_err(|e| {
+                ethrex_storage::error::StoreError::Custom(format!(
+                    "failed to create BAL temp file for {bal_path}: {e}"
+                ))
+            })?;
+        if let Err(e) = tmp_file.write_all(&buf).and_then(|()| tmp_file.sync_all()) {
+            drop(tmp_file);
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(ethrex_storage::error::StoreError::Custom(format!(
+                "failed writing BAL file at {bal_path}: {e}"
+            ))
+            .into());
+        }
+        drop(tmp_file);
+        if let Err(e) = std::fs::rename(&tmp_path, &resolved_target) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(ethrex_storage::error::StoreError::Custom(format!(
+                "failed publishing BAL file at {bal_path}: {e}"
+            ))
+            .into());
+        }
         info!(count = exported_bals.len(), "Exported BALs to file");
     }
+
+    let total_duration = start_time.elapsed();
 
     if std::env::var("ETHREX_IRA_TELEMETRY")
         .ok()
@@ -3130,7 +4038,9 @@ async fn import_blocks_bench_with_store_config_and_backend_and_lock(
         );
     }
 
-    let total_duration = start_time.elapsed();
+    // Enforce an authoritative final durability barrier (outside benchmark execution timing).
+    store.shutdown().await?;
+
     info!(
         blocks = total_blocks_imported,
         seconds = total_duration.as_secs_f64(),
@@ -3201,17 +4111,18 @@ async fn export_blocks_with_backend_and_config(
     {
         backend_override
     } else if !is_memory_datadir(datadir)
-        && cfg!(feature = "ethrexdb")
-        && crate::labs_self_heal::detect_existing_datadir_state(datadir)
+        && let Some(detected) = crate::labs_self_heal::detect_existing_datadir_state(datadir)
             .map_err(|err| eyre::eyre!("Failed to detect storage backend in {datadir:?}: {err}"))?
             .0
             .as_deref()
-            == Some("ethrexdb")
+            .and_then(ethrexdb_backend_static_name)
     {
-        Some("ethrexdb")
+        Some(detected)
     } else {
         None
     };
+    let resolved_target_path =
+        validate_export_output_path(Path::new(path), datadir, &store_config.ethrexdb, &[])?;
     let store = load_store_with_config_and_backend(datadir, store_config, effective_backend)
         .await
         .map_err(|err| eyre::eyre!("Failed to load Store due to: {err}"))?;
@@ -3266,50 +4177,64 @@ async fn export_blocks_with_backend_and_config(
         return Ok(());
     }
 
-    // Fetch blocks from the store and export them to the file
-    let mut file = File::create(path).expect("Failed to open file");
+    // Write blocks atomically via exclusive temp file + rename into the verified canonical parent.
+    let (tmp_path, mut file) = create_atomic_output_temp(&resolved_target_path)?;
     let mut buffer = vec![];
     let mut last_output = Instant::now();
     let mut exported_count: u64 = 0;
 
     // Denominator for percent completed; avoid division by zero
     let denom = end.saturating_sub(adjusted_start) + 1;
-    for n in adjusted_start..=end {
-        let block = match store.get_block_by_number(n).await {
-            Ok(Some(block)) => block,
-            Ok(None) => {
-                error!(
-                    block_number = n,
-                    earliest_available = earliest_number,
-                    latest_available = latest_number,
-                    "Block is missing within the available range - this indicates database corruption or unexpected state"
-                );
-                return Err(eyre::eyre!(
-                    "block {n} is missing within available range [{earliest_number}..={latest_number}]"
-                ));
-            }
-            Err(err) => {
-                error!(block_number = n, error = %err, "Failed to read block from DB");
-                return Err(eyre::eyre!("failed to read block {n} from DB: {err}"));
-            }
-        };
-        block.encode(&mut buffer);
-        file.write_all(&buffer).expect("Failed to write to file");
-        buffer.clear();
-        exported_count += 1;
+    let export_result: eyre::Result<()> = async {
+        for n in adjusted_start..=end {
+            let block = match store.get_block_by_number(n).await {
+                Ok(Some(block)) => block,
+                Ok(None) => {
+                    error!(
+                        block_number = n,
+                        earliest_available = earliest_number,
+                        latest_available = latest_number,
+                        "Block is missing within the available range - this indicates database corruption or unexpected state"
+                    );
+                    return Err(eyre::eyre!(
+                        "block {n} is missing within available range [{earliest_number}..={latest_number}]"
+                    ));
+                }
+                Err(err) => {
+                    error!(block_number = n, error = %err, "Failed to read block from DB");
+                    return Err(eyre::eyre!("failed to read block {n} from DB: {err}"));
+                }
+            };
+            block.encode(&mut buffer);
+            file.write_all(&buffer)?;
+            buffer.clear();
+            exported_count += 1;
 
-        // Exporting the whole chain can take a while, so we need to show some output in the meantime
-        if last_output.elapsed() > Duration::from_secs(5) {
-            let percent = (exported_count * 100) / denom;
-            info!(
-                current_block = n,
-                end_block = end,
-                percent_complete = percent,
-                blocks_exported = exported_count,
-                "Exporting blocks"
-            );
-            last_output = Instant::now();
+            // Exporting the whole chain can take a while, so we need to show some output in the meantime
+            if last_output.elapsed() > Duration::from_secs(5) {
+                let percent = (exported_count * 100) / denom;
+                info!(
+                    current_block = n,
+                    end_block = end,
+                    percent_complete = percent,
+                    blocks_exported = exported_count,
+                    "Exporting blocks"
+                );
+                last_output = Instant::now();
+            }
         }
+        file.sync_all()?;
+        Ok(())
+    }
+    .await;
+    drop(file);
+    if let Err(err) = export_result {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    if let Err(err) = std::fs::rename(&tmp_path, &resolved_target_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err.into());
     }
 
     info!(
@@ -3608,6 +4533,159 @@ mod tests {
                 RpcNamespace::Debug,
                 RpcNamespace::Admin,
             ]
+        );
+    }
+
+    #[test]
+    fn resolve_export_output_target_rejects_trailing_dot_and_preserves_symlink_parent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let existing = tmp.path().join("existing.rlp");
+        std::fs::write(&existing, b"keep").unwrap();
+
+        assert!(
+            resolve_export_output_target(&existing.join(".")).is_err(),
+            "existing-file/. must be rejected before Path::components() strips trailing '.'"
+        );
+        assert!(
+            resolve_export_output_target(&existing.join("..")).is_err(),
+            "existing-file/.. must be rejected"
+        );
+        assert!(
+            resolve_export_output_target(Path::new(&format!("{}/", existing.display()))).is_err(),
+            "trailing slash must be rejected"
+        );
+        assert!(resolve_export_output_target(Path::new(".")).is_err());
+        assert!(resolve_export_output_target(Path::new("..")).is_err());
+
+        #[cfg(unix)]
+        {
+            let real_parent = tmp.path().join("real_parent");
+            let real_sub = real_parent.join("sub");
+            std::fs::create_dir_all(&real_sub).unwrap();
+            let link_dir = tmp.path().join("link_to_sub");
+            std::os::unix::fs::symlink(&real_sub, &link_dir).unwrap();
+
+            let resolved =
+                resolve_export_output_target(&link_dir.join("..").join("out.rlp")).unwrap();
+            assert_eq!(
+                resolved,
+                std::fs::canonicalize(&real_parent).unwrap().join("out.rlp"),
+                "symlink/../leaf must resolve through symlink target parent, not lexical collapse"
+            );
+
+            // Verify `validate_export_output_path` rejects reserved nested datadir directories
+            // (including `chain_history/` direct and symlinked aliases) as well as root artifacts
+            // and external CodeSlab paths, while allowing an ordinary external export file.
+            let dd = tmp.path().join("datadir");
+            std::fs::create_dir_all(&dd).unwrap();
+            let history = ethrex_storage::backend::pure_rust_history::EthrexDbChainHistory::open(
+                &dd,
+                4 * 1024 * 1024,
+            )
+            .unwrap();
+            drop(history);
+            let ch_dir = dd.join(ethrex_storage::CHAIN_HISTORY_SUBDIR);
+            let ch_sub = ch_dir.join("nested");
+            std::fs::create_dir_all(&ch_sub).unwrap();
+            let ch_alias = tmp.path().join("alias_to_chain_history");
+            std::os::unix::fs::symlink(&ch_dir, &ch_alias).unwrap();
+            let cfg = ethrex_storage::EthrexDbConfig::default();
+
+            assert!(
+                validate_export_output_path(&ch_dir.join("manifest.bin"), &dd, &cfg, &[]).is_err(),
+                "direct target inside chain_history/ must be rejected"
+            );
+            assert!(
+                validate_export_output_path(&ch_sub.join("out.rlp"), &dd, &cfg, &[]).is_err(),
+                "deeply nested target inside chain_history/ must be rejected"
+            );
+            assert!(
+                validate_export_output_path(&ch_alias.join("manifest.bin"), &dd, &cfg, &[])
+                    .is_err(),
+                "aliased target inside chain_history/ must be rejected"
+            );
+            assert!(
+                validate_export_output_path(&dd.join("ethrexdb.dat"), &dd, &cfg, &[]).is_err(),
+                "reserved root datadir artifact must be rejected"
+            );
+            std::fs::remove_dir(&ch_sub).unwrap();
+            assert!(
+                validate_export_output_path(&tmp.path().join("safe_export.rlp"), &dd, &cfg, &[])
+                    .is_ok(),
+                "ordinary external export file must be allowed"
+            );
+        }
+    }
+
+    #[cfg(feature = "l2")]
+    #[test]
+    fn l2_nested_and_root_cli_options_survive_from_matches_with_config() {
+        let required_l2_args = [
+            "--l1.bridge-address",
+            "0x0000000000000000000000000000000000000001",
+            "--l1.on-chain-proposer-address",
+            "0x0000000000000000000000000000000000000002",
+            "--block-producer.coinbase-address",
+            "0x0000000000000000000000000000000000000003",
+            "--committer.l1-private-key",
+            "0x0000000000000000000000000000000000000000000000000000000000000001",
+            "--proof-coordinator.l1-private-key",
+            "0x0000000000000000000000000000000000000000000000000000000000000002",
+        ];
+        let mut nested_args = vec![
+            "ethrex",
+            "l2",
+            "--http.port",
+            "18545",
+            "--datadir",
+            "/tmp/l2-parse-test",
+            "--storage-backend",
+            "rocksdb",
+        ];
+        nested_args.extend_from_slice(&required_l2_args);
+        let matches = CLI::command().try_get_matches_from(nested_args).unwrap();
+        let (cli, _) = CLI::from_matches_with_config(&matches).unwrap();
+        let Some(Subcommand::L2(l2_cmd)) = cli.command else {
+            panic!("expected L2 subcommand");
+        };
+        let l2_opts = l2_cmd
+            .opts
+            .expect("nested L2 options must not be discarded by Clap 4.6 flatten Option");
+        assert_eq!(l2_opts.node_opts.http_port, "18545");
+        assert_eq!(
+            l2_opts.node_opts.datadir,
+            PathBuf::from("/tmp/l2-parse-test")
+        );
+        assert_eq!(
+            l2_opts.node_opts.storage_backend,
+            Some(StorageBackendArg::Rocksdb)
+        );
+
+        let mut root_args = vec![
+            "ethrex",
+            "--datadir",
+            "/tmp/l2-root-datadir-test",
+            "--storage-backend",
+            "rocksdb",
+            "l2",
+            "--http.port",
+            "18546",
+        ];
+        root_args.extend_from_slice(&required_l2_args);
+        let root_override_matches = CLI::command().try_get_matches_from(root_args).unwrap();
+        let (root_cli, _) = CLI::from_matches_with_config(&root_override_matches).unwrap();
+        let Some(Subcommand::L2(root_l2)) = root_cli.command else {
+            panic!("expected L2 subcommand");
+        };
+        let root_l2_opts = root_l2.opts.expect("L2 opts populated on root override");
+        assert_eq!(root_l2_opts.node_opts.http_port, "18546");
+        assert_eq!(
+            root_l2_opts.node_opts.datadir,
+            PathBuf::from("/tmp/l2-root-datadir-test")
+        );
+        assert_eq!(
+            root_l2_opts.node_opts.storage_backend,
+            Some(StorageBackendArg::Rocksdb)
         );
     }
 }

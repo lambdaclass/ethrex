@@ -5,7 +5,8 @@
 core::arch::global_asm!(include_str!("keccak1600-armv8-elf.s"), options(raw));
 #[cfg(all(target_arch = "aarch64", target_os = "macos", not(miri)))]
 core::arch::global_asm!(include_str!("keccak1600-armv8-macho.s"), options(raw));
-#[cfg(all(target_arch = "x86_64", not(miri)))]
+// An ELF file whose functions follow the System V ABI, so only Linux gets it.
+#[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
 core::arch::global_asm!(include_str!("keccak1600-x86_64.s"), options(att_syntax));
 
 pub use imp::*;
@@ -13,34 +14,73 @@ pub use imp::*;
 // Only ever reached through runtime CPU detection (see `imp::backend`), never through
 // compile-time target features: release builds target x86-64-v3 and must keep running on CPUs
 // without AVX-512. Detection needs `std`, so `no_std` builds keep the scalar code only.
-#[cfg(all(target_arch = "x86_64", feature = "std", not(miri)))]
+#[cfg(all(
+    target_arch = "x86_64",
+    target_os = "linux",
+    feature = "std",
+    not(miri)
+))]
 mod avx512vl;
-#[cfg(all(target_arch = "x86_64", feature = "std", not(miri)))]
+#[cfg(all(
+    target_arch = "x86_64",
+    target_os = "linux",
+    feature = "std",
+    not(miri)
+))]
 mod simd_batch;
 
-#[cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), not(miri)))]
+// The targets one of the assembly files above is for.
+#[cfg(all(
+    any(
+        all(target_arch = "x86_64", target_os = "linux"),
+        all(target_arch = "aarch64", any(target_os = "linux", target_os = "macos"))
+    ),
+    not(miri)
+))]
 mod imp {
+    /// Whether [`keccak_hash_batch`] can hash several inputs at once.
+    pub(crate) const HAS_BATCH: bool = cfg!(all(target_arch = "x86_64", feature = "std"));
+
     pub(super) const BLOCK_SIZE: usize = 136;
 
     #[derive(Default, Clone, Copy)]
     #[repr(transparent)]
     pub(super) struct State(pub(super) [u64; 25]);
 
-    type AbsorbFn =
-        unsafe extern "C" fn(state: *mut State, buf: *const u8, len: usize, r: usize) -> usize;
-    type SqueezeFn = unsafe extern "C" fn(state: *mut State, buf: *mut u8, len: usize, r: usize);
+    /// Declares the assembly's functions with the ABI it was written for.
+    macro_rules! sponge_functions {
+        ($abi:literal) => {
+            type AbsorbFn = unsafe extern $abi fn(
+                state: *mut State,
+                buf: *const u8,
+                len: usize,
+                r: usize,
+            ) -> usize;
+            type SqueezeFn =
+                unsafe extern $abi fn(state: *mut State, buf: *mut u8, len: usize, r: usize);
+
+            unsafe extern $abi {
+                #[link_name = "SHA3_absorb"]
+                unsafe fn SHA3_absorb(
+                    state: *mut State,
+                    buf: *const u8,
+                    len: usize,
+                    r: usize,
+                ) -> usize;
+                unsafe fn SHA3_squeeze(state: *mut State, buf: *mut u8, len: usize, r: usize);
+            }
+        };
+    }
+    #[cfg(target_arch = "x86_64")]
+    sponge_functions!("sysv64");
+    #[cfg(target_arch = "aarch64")]
+    sponge_functions!("C");
 
     /// One assembly implementation of the sponge. Each `Keccak256` keeps the backend it started
     /// with, so a state is absorbed and squeezed by the same code from start to finish.
     struct Backend {
         absorb: AbsorbFn,
         squeeze: SqueezeFn,
-    }
-
-    unsafe extern "C" {
-        #[link_name = "SHA3_absorb"]
-        unsafe fn SHA3_absorb(state: *mut State, buf: *const u8, len: usize, r: usize) -> usize;
-        unsafe fn SHA3_squeeze(state: *mut State, buf: *mut u8, len: usize, r: usize);
     }
 
     static SCALAR: Backend = Backend {
@@ -581,9 +621,18 @@ mod imp {
     }
 }
 
-#[cfg(any(not(any(target_arch = "x86_64", target_arch = "aarch64")), miri))]
+#[cfg(not(all(
+    any(
+        all(target_arch = "x86_64", target_os = "linux"),
+        all(target_arch = "aarch64", any(target_os = "linux", target_os = "macos"))
+    ),
+    not(miri)
+)))]
 mod imp {
     use tiny_keccak::{Hasher, Keccak};
+
+    /// [`keccak_hash_batch`] hashes its inputs one by one.
+    pub(crate) const HAS_BATCH: bool = false;
 
     pub fn keccak_hash(data: impl AsRef<[u8]>) -> [u8; 32] {
         let mut out = [0u8; 32];

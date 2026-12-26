@@ -66,6 +66,13 @@ jobs:
           - platform: macos-latest
             os: macos
             arch: aarch64
+          # Same storage features as the L1 Docker image: new snap-sync datadirs use EthrexDB.
+          - platform: ubuntu-22.04
+            stack: l1
+            features: ethrexdb,rocksdb-io-uring
+          - platform: ubuntu-22.04-arm
+            stack: l1
+            features: ethrexdb,rocksdb-io-uring
           - platform: macos-latest
             os: macos
             stack: l2
@@ -140,11 +147,51 @@ jobs:
       - name: Install solc
         uses: $/.github/actions/install-solc
 
+      # `rocksdb-io-uring` needs liburing >= 2.1, and the Ubuntu 22.04 package reports 2.0. Build
+      # the version the Docker images use (2.3), as a static library only, so the binary keeps
+      # running on hosts without liburing.so.2.
+      - name: Build static liburing (only Linux L1)
+        if: ${{ matrix.os == 'linux' && matrix.stack == 'l1' }}
+        env:
+          LIBURING_COMMIT: 4915f2af869876d892a1f591ee2c21be21c6fc5c # liburing-2.3
+        run: |
+          set -euo pipefail
+          source .github/scripts/retry.sh
+          src="$RUNNER_TEMP/liburing"
+          prefix="$RUNNER_TEMP/liburing-static"
+          git init -q "$src"
+          retry git -C "$src" fetch -q --depth 1 https://github.com/axboe/liburing.git "$LIBURING_COMMIT"
+          git -C "$src" checkout -q FETCH_HEAD
+          (cd "$src" && ./configure --prefix="$prefix" && make ENABLE_SHARED=0 install)
+          {
+            echo "LIBURING_STATIC=1"
+            echo "PKG_CONFIG_PATH=$prefix/lib/pkgconfig"
+          } >> "$GITHUB_ENV"
+
       - name: Build ethrex
         run: |
           COMPILE_CONTRACTS=true ${{ matrix.gpu_flags }} cargo build --release --features "${{ matrix.features }}" --bin ethrex
           chmod +x target/release/ethrex
           mv target/release/ethrex ethrex${{ matrix.l2_suffix }}-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.gpu_suffix }}
+
+      # A matrix entry that stops matching would silently drop the features.
+      - name: Check storage features (only Linux L1)
+        if: ${{ matrix.os == 'linux' && matrix.stack == 'l1' }}
+        run: |
+          set -euo pipefail
+          bin="./ethrex-${{ matrix.os }}-${{ matrix.arch }}"
+          dynamic="$(LC_ALL=C readelf -d "$bin")"
+          if grep -qiE '\(NEEDED\).*liburing' <<< "$dynamic"; then
+            echo "::error::$bin depends on liburing.so"
+            exit 1
+          fi
+          # `doctor` may exit non-zero for reasons that belong to the runner.
+          report="$("$bin" doctor --datadir "$RUNNER_TEMP/empty-datadir" || true)"
+          if ! grep -qF 'storage.backend (effective): ethrexdb' <<< "$report"; then
+            printf '%s\n' "$report"
+            echo "::error::a new snap-sync datadir would not use EthrexDB"
+            exit 1
+          fi
 
       - name: Copy verification keys
         if: ${{ matrix.platform == 'ubuntu-22.04' && matrix.stack == 'l2_gpu' }} # Run only once

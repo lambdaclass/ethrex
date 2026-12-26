@@ -112,6 +112,21 @@ pub enum ProofCoordinatorError {
     BlobsBundleError(#[from] ethrex_common::types::BlobsBundleError),
     #[error("Failed to execute command: {0}")]
     ComandError(std::io::Error),
+    #[error("The QPL tool failed with {status}: {stderr}")]
+    QplToolFailed {
+        status: std::process::ExitStatus,
+        stderr: String,
+    },
+    #[error("The QPL tool didn't finish in {0:?}")]
+    QplToolTimeout(std::time::Duration),
+    #[error("The request has more than {0} bytes")]
+    RequestTooLarge(u64),
+    #[error("The request wasn't received in {0:?}")]
+    RequestTimeout(std::time::Duration),
+    #[error("The request wasn't read, there were too many before it for {0:?}")]
+    NoRequestSlot(std::time::Duration),
+    #[error("The response wasn't sent in {0:?}")]
+    ResponseTimeout(std::time::Duration),
     #[error("Missing blob for batch {0}")]
     MissingBlob(u64),
     #[error("Missing TDX private key")]
@@ -152,6 +167,8 @@ pub enum ProofSenderError {
     Metrics(#[from] MetricsError),
     #[error("Failed to convert integer")]
     TryIntoError(#[from] std::num::TryFromIntError),
+    #[error("Failed to start the actor: {0}")]
+    Start(#[from] spawned_concurrency::StartError),
 }
 
 impl From<GatewayError> for ProofSenderError {
@@ -232,6 +249,8 @@ pub enum BlockProducerError {
     EthClientError(#[from] EthClientError),
     #[error("Failed to encode calldata: {0}")]
     CalldataEncodeError(#[from] CalldataEncodeError),
+    #[error("Failed to start the actor: {0}")]
+    Start(#[from] spawned_concurrency::StartError),
 }
 
 impl From<InvalidBlockError> for BlockProducerError {
@@ -304,6 +323,8 @@ pub enum CommitterError {
     InvalidForkChoice(#[from] InvalidForkChoice),
     #[error("Privileged transaction hash could not be computed")]
     InvalidPrivilegedTransaction,
+    #[error("Failed to start the actor: {0}")]
+    Start(#[from] spawned_concurrency::StartError),
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -330,6 +351,8 @@ pub enum MetricsGathererError {
     TryInto(String),
     #[error("Internal Error: {0}")]
     InternalError(#[from] ActorError),
+    #[error("Failed to start the actor: {0}")]
+    Start(#[from] spawned_concurrency::StartError),
 }
 
 #[derive(Debug, thiserror::Error)]

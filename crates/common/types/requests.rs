@@ -199,7 +199,7 @@ impl Deposit {
             word
         };
 
-        // Validate Offsets & Sizes
+        // Validate Offsets & Sizes (full 32-byte big-endian uint256 per EIP-6110)
         for (i, (expected_offset, expected_size)) in OFFSETS.into_iter().zip(SIZES).enumerate() {
             let offset = fixed_bytes::<WORD>(data, i * WORD)?;
             let size = fixed_bytes::<WORD>(data, expected_offset as usize)?;
@@ -273,6 +273,7 @@ pub fn compute_requests_hash(requests: &[EncodedRequests]) -> H256 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::{Log, TxType};
 
     const WORD: usize = 32;
     /// Offset, value and padded length of each field of a deposit event.
@@ -331,5 +332,120 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn canonical_deposit_abi(seed: u8) -> (Vec<u8>, [u8; 192]) {
+        let mut data = vec![0u8; 576];
+        let offsets: [u32; 5] = [160, 256, 320, 384, 512];
+        let sizes: [u32; 5] = [48, 32, 8, 96, 8];
+        for (i, (&off, &sz)) in offsets.iter().zip(sizes.iter()).enumerate() {
+            data[i * 32 + 28..i * 32 + 32].copy_from_slice(&off.to_be_bytes());
+            let o = off as usize;
+            data[o + 28..o + 32].copy_from_slice(&sz.to_be_bytes());
+        }
+        let pub_key = [seed.wrapping_add(1); 48];
+        let creds = [seed.wrapping_add(2); 32];
+        let amount = 32_000_000_000u64 + u64::from(seed);
+        let sig = [seed.wrapping_add(3); 96];
+        let index = u64::from(seed);
+        data[192..240].copy_from_slice(&pub_key);
+        data[288..320].copy_from_slice(&creds);
+        data[352..360].copy_from_slice(&amount.to_le_bytes());
+        data[416..512].copy_from_slice(&sig);
+        data[544..552].copy_from_slice(&index.to_le_bytes());
+
+        let mut summary = [0u8; 192];
+        summary[0..48].copy_from_slice(&pub_key);
+        summary[48..80].copy_from_slice(&creds);
+        summary[80..88].copy_from_slice(&amount.to_le_bytes());
+        summary[88..184].copy_from_slice(&sig);
+        summary[184..192].copy_from_slice(&index.to_le_bytes());
+        (data, summary)
+    }
+
+    #[test]
+    fn from_deposit_receipts_preserves_order_and_filters_address_and_topic() {
+        let deposit_addr = Address::repeat_byte(0xdd);
+        let other_addr = Address::repeat_byte(0xee);
+        let (abi1, sum1) = canonical_deposit_abi(1);
+        let (abi2, sum2) = canonical_deposit_abi(2);
+        let (abi3, sum3) = canonical_deposit_abi(3);
+        let receipt1 = Receipt::new(
+            TxType::EIP1559,
+            true,
+            100_000,
+            vec![
+                // Wrong address -> ignored even with malformed data
+                Log {
+                    address: other_addr,
+                    topics: vec![*DEPOSIT_TOPIC],
+                    data: Bytes::from_static(b"bad"),
+                },
+                // Topicless log from deposit contract -> ignored
+                Log {
+                    address: deposit_addr,
+                    topics: vec![],
+                    data: Bytes::from_static(b"bad"),
+                },
+                // Wrong topics[0] even when DEPOSIT_TOPIC appears in topics[1] -> ignored
+                Log {
+                    address: deposit_addr,
+                    topics: vec![H256::repeat_byte(0x11), *DEPOSIT_TOPIC],
+                    data: Bytes::from_static(b"bad"),
+                },
+                // Valid deposit #1
+                Log {
+                    address: deposit_addr,
+                    topics: vec![*DEPOSIT_TOPIC],
+                    data: Bytes::from(abi1.clone()),
+                },
+                // Valid deposit #2
+                Log {
+                    address: deposit_addr,
+                    topics: vec![*DEPOSIT_TOPIC],
+                    data: Bytes::from(abi2),
+                },
+            ],
+        );
+        let receipt2 = Receipt::new(
+            TxType::Legacy,
+            true,
+            160_000,
+            vec![
+                // Valid deposit #3 in a subsequent receipt (cross-receipt ordering per EIP-6110)
+                Log {
+                    address: deposit_addr,
+                    topics: vec![*DEPOSIT_TOPIC],
+                    data: Bytes::from(abi3),
+                },
+            ],
+        );
+        let reqs = Requests::from_deposit_receipts(deposit_addr, &[receipt1.clone(), receipt2])
+            .unwrap_or_else(|| panic!("valid cross-receipt deposits must parse"));
+        let encoded = reqs.encode();
+        let mut expected = vec![DEPOSIT_TYPE];
+        expected.extend_from_slice(&sum1);
+        expected.extend_from_slice(&sum2);
+        expected.extend_from_slice(&sum3);
+        assert_eq!(encoded.0.as_ref(), expected.as_slice());
+
+        // All-or-nothing rejection: a malformed matching deposit following a valid deposit in a
+        // later receipt MUST cause the entire block's deposit extraction to return `None`.
+        let mut bad_abi = abi1;
+        bad_abi[0] = 0x01; // corrupt upper byte of first 32-byte offset word
+        let bad_receipt = Receipt::new(
+            TxType::EIP1559,
+            true,
+            210_000,
+            vec![Log {
+                address: deposit_addr,
+                topics: vec![*DEPOSIT_TOPIC],
+                data: Bytes::from(bad_abi),
+            }],
+        );
+        assert!(
+            Requests::from_deposit_receipts(deposit_addr, &[receipt1, bad_receipt]).is_none(),
+            "mixed valid + malformed matching deposit logs must fail closed"
+        );
     }
 }

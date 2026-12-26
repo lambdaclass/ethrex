@@ -114,7 +114,7 @@ use std::{
     net::SocketAddr,
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -856,8 +856,9 @@ pub struct BlockWorkerChannel {
 }
 
 impl BlockWorkerChannel {
-    #[cfg(any(test, feature = "test-utils"))]
-    pub(crate) fn closed_for_test() -> Self {
+    /// Creates an inert closed channel for read-only RPC replicas that never execute or import
+    /// blocks and therefore spawn zero writer/executor/prewarm background threads.
+    pub fn closed_read_only() -> Self {
         let (sender, rx) = unbounded_channel::<(TaskTrackerToken, BlockWorkerMessage)>();
         drop(rx);
         Self {
@@ -869,6 +870,11 @@ impl BlockWorkerChannel {
             prewarm_gate: Arc::new(std::sync::Mutex::new(0)),
             prewarm_cancel: None,
         }
+    }
+
+    #[cfg(any(test, feature = "test-utils"))]
+    pub(crate) fn closed_for_test() -> Self {
+        Self::closed_read_only()
     }
 
     pub(crate) fn log_drain(&self) -> &ethrex_blockchain::DeferredLogDrainHandle {
@@ -1085,6 +1091,29 @@ pub struct NodeData {
     pub client_version: ClientVersion,
     /// Extra data included in mined blocks.
     pub extra_data: Bytes,
+}
+
+impl NodeData {
+    /// Creates inert node identity metadata for read-only RPC replicas running without P2P or
+    /// Auth-RPC.
+    pub fn read_only(client_version: ClientVersion) -> Self {
+        let node = ethrex_p2p::types::Node::new(
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            0,
+            0,
+            ethrex_common::H512::zero(),
+        );
+        let shared_local_node = SharedLocalNode::new(ethrex_p2p::types::LocalNode {
+            node,
+            record: ethrex_p2p::types::NodeRecord::default(),
+        });
+        Self {
+            jwt_secret: Bytes::new(),
+            shared_local_node,
+            client_version,
+            extra_data: Bytes::new(),
+        }
+    }
 }
 
 /// Trait for implementing JSON-RPC method handlers.
@@ -3172,6 +3201,40 @@ pub(crate) fn batch_proof_keys_error(requests: &[RpcRequest]) -> Option<RpcErr> 
 /// its buffered bytes indefinitely.
 pub(crate) const PUBLIC_BODY_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
+async fn parse_public_http_request(
+    request: Request,
+) -> Result<Result<RpcRequestWrapper, serde_json::Error>, Box<Response>> {
+    let body = match timeout(PUBLIC_BODY_READ_TIMEOUT, Bytes::from_request(request, &())).await {
+        Ok(Ok(body)) => body,
+        Ok(Err(rejection)) => return Err(Box::new(rejection.into_response())),
+        Err(_) => {
+            let error = RpcErr::InvalidRequest(format!(
+                "request body not received within {} seconds",
+                PUBLIC_BODY_READ_TIMEOUT.as_secs_f64()
+            ));
+            return Err(Box::new(json_http_response(
+                StatusCode::REQUEST_TIMEOUT,
+                null_id_error_bytes(error),
+            )));
+        }
+    };
+    let parsed = match std::str::from_utf8(&body) {
+        Ok(text) => serde_json::from_str::<RpcRequestWrapper>(text),
+        // The rejection a `String` body gets, as before.
+        Err(error) => {
+            return Err(Box::new(
+                (
+                    StatusCode::BAD_REQUEST,
+                    format!("Request body didn't contain valid UTF-8: {error}"),
+                )
+                    .into_response(),
+            ));
+        }
+    };
+    drop(body);
+    Ok(parsed)
+}
+
 /// Serves a public HTTP request. The body is taken as the bytes hyper read, checked to be
 /// UTF-8 in place, parsed, and dropped before any method runs: the parsed requests own
 /// what they need.
@@ -3179,33 +3242,228 @@ pub(crate) async fn handle_http_request(
     State(service_context): State<Arc<RpcApiContext>>,
     request: Request,
 ) -> Response {
-    let body = match timeout(PUBLIC_BODY_READ_TIMEOUT, Bytes::from_request(request, &())).await {
-        Ok(Ok(body)) => body,
-        Ok(Err(rejection)) => return rejection.into_response(),
-        Err(_) => {
-            let error = RpcErr::InvalidRequest(format!(
-                "request body not received within {} seconds",
-                PUBLIC_BODY_READ_TIMEOUT.as_secs_f64()
-            ));
-            return json_http_response(StatusCode::REQUEST_TIMEOUT, null_id_error_bytes(error));
-        }
+    let parsed = match parse_public_http_request(request).await {
+        Ok(parsed) => parsed,
+        Err(response) => return *response,
     };
-    let parsed = match std::str::from_utf8(&body) {
-        Ok(text) => serde_json::from_str::<RpcRequestWrapper>(text),
-        // The rejection a `String` body gets, as before.
-        Err(error) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                format!("Request body didn't contain valid UTF-8: {error}"),
-            )
-                .into_response();
-        }
-    };
-    drop(body);
     json_http_response_bytes(
         StatusCode::OK,
         serve_public_body(&service_context, parsed).await,
     )
+}
+
+/// Serves an HTTP JSON-RPC request on a strictly read-only replica reusing the zero-clone
+/// `dispatch_public_request` fast path while failing closed (`-32601`) before dispatch for any
+/// method rejected by `is_allowed_method`.
+pub async fn serve_read_only_http_request(
+    context: &RpcApiContext,
+    request: Request,
+    is_allowed_method: fn(&str) -> bool,
+) -> Response {
+    let (response, _) =
+        serve_read_only_http_request_with(request, || context, |ctx| *ctx, is_allowed_method).await;
+    response
+}
+
+/// Like [`serve_read_only_http_request`], but reads, parses, and validates the HTTP JSON-RPC
+/// envelope BEFORE calling `load_context` so slow or malformed clients cannot pin a retired
+/// storage generation, and returns the loaded handle so callers retain explicit ownership.
+pub async fn serve_read_only_http_request_with<H, F, G>(
+    request: Request,
+    load_context: F,
+    context_ref: G,
+    is_allowed_method: fn(&str) -> bool,
+) -> (Response, Option<H>)
+where
+    F: FnOnce() -> H,
+    G: Fn(&H) -> &RpcApiContext,
+{
+    let parsed = match parse_public_http_request(request).await {
+        Ok(parsed) => parsed,
+        Err(response) => return (*response, None),
+    };
+    let Ok(wrapper) = parsed else {
+        const PARSE_ERROR_JSON: &[u8] =
+            br#"{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error: invalid JSON request body"}}"#;
+        return (
+            json_http_response(StatusCode::OK, PARSE_ERROR_JSON.to_vec()),
+            None,
+        );
+    };
+    if let Some(err) = validate_batch(&wrapper) {
+        let bytes: ResponseBytes = serde_json::to_vec(&err).unwrap_or_default().into();
+        return (json_http_response_bytes(StatusCode::OK, bytes), None);
+    }
+    let handle = load_context();
+    let bytes = serve_read_only_wrapper(context_ref(&handle), wrapper, is_allowed_method).await;
+    (
+        json_http_response_bytes(StatusCode::OK, bytes),
+        Some(handle),
+    )
+}
+
+async fn serve_read_only_wrapper(
+    context: &RpcApiContext,
+    wrapper: RpcRequestWrapper,
+    is_allowed_method: fn(&str) -> bool,
+) -> ResponseBytes {
+    match wrapper {
+        RpcRequestWrapper::Single(request) => {
+            serve_read_only_request(&request, context, is_allowed_method).await
+        }
+        RpcRequestWrapper::Multiple(requests) => {
+            serve_batch(requests, |request| async move {
+                serve_read_only_request(&request, context, is_allowed_method).await
+            })
+            .await
+        }
+    }
+}
+
+async fn serve_read_only_request(
+    request: &RpcRequest,
+    context: &RpcApiContext,
+    is_allowed_method: fn(&str) -> bool,
+) -> ResponseBytes {
+    if !is_allowed_method(&request.method) {
+        return response_parts(
+            &request.id,
+            Err(RpcErr::MethodNotFound(format!(
+                "method {} is not allowed on a read-only RPC replica",
+                request.method
+            ))),
+        );
+    }
+    if let Err(err) = public_namespace(request, context) {
+        return response_parts(&request.id, Err(err));
+    }
+    match check_read_only_by_hash_canonical_guard(request, context) {
+        Ok(true) => {
+            return response_parts::<RpcErr>(
+                &request.id,
+                Ok(RpcOutput::Raw(Bytes::from_static(b"null"))),
+            );
+        }
+        Ok(false) => {}
+        Err(err) => return response_parts(&request.id, Err(err)),
+    }
+    if let Err(err) = enforce_read_only_require_canonical(request, context) {
+        return response_parts(&request.id, Err(err));
+    }
+    if request.method == "eth_syncing" && context.syncer.is_none() {
+        return response_parts::<RpcErr>(
+            &request.id,
+            Ok(RpcOutput::Raw(Bytes::from_static(b"false"))),
+        );
+    }
+    if request.method == "net_peerCount" && context.peer_handler.is_none() {
+        return response_parts::<RpcErr>(
+            &request.id,
+            Ok(RpcOutput::Raw(Bytes::from_static(b"\"0x0\""))),
+        );
+    }
+    serve_public_request(request, context).await
+}
+
+/// Enforces EIP-1898 `requireCanonical: true` on read-only replicas BEFORE dispatch so a
+/// canonical-only query specifying a noncanonical sibling or a block above the verified read-only
+/// head ceiling is rejected cleanly instead of resolving directly by hash.
+fn enforce_read_only_require_canonical(
+    request: &RpcRequest,
+    context: &RpcApiContext,
+) -> Result<(), RpcErr> {
+    let Some(params) = &request.params else {
+        return Ok(());
+    };
+    for raw in params {
+        let text = raw.get();
+        // Inspect every JSON object parameter so legally escaped keys (e.g. `\u0072equireCanonical`)
+        // are decoded and enforced identically to plain ASCII keys.
+        if !text.trim_start().starts_with('{') {
+            continue;
+        }
+        let Ok(Value::Object(map)) = serde_json::from_str::<Value>(text) else {
+            continue;
+        };
+        let Some(req_canon) = map.get("requireCanonical") else {
+            continue;
+        };
+        let Some(require_canonical) = req_canon.as_bool() else {
+            return Err(RpcErr::BadParams(
+                "EIP-1898 `requireCanonical` must be a boolean".to_string(),
+            ));
+        };
+        if !require_canonical {
+            continue;
+        }
+        if let Some(hash_str) = map.get("blockHash").and_then(Value::as_str)
+            && let Ok(block_hash) = hash_str.parse::<ethrex_common::H256>()
+        {
+            let is_canonical = match context.storage.get_block_number_sync(block_hash)? {
+                Some(number) => {
+                    context.storage.get_canonical_block_hash_sync(number)? == Some(block_hash)
+                }
+                None => false,
+            };
+            if !is_canonical {
+                return Err(RpcErr::ServerError(format!(
+                    "block {block_hash:#x} is not part of the canonical chain"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Guards all height-resolving transaction/count RPC methods (both `*ByHash*` and the
+/// `*ByNumber*` aliases that also accept `BlockIdentifierOrHash::Hash`) on read-only replicas so
+/// a stored noncanonical sibling hash (or a block above the verified read-only head ceiling)
+/// returns `null` rather than falling back to the canonical block at that height and attributing
+/// another block's transaction or count to the supplied hash.
+///
+/// Parses using the real handler's `RpcHandler::parse` so invalid parameter counts or formats
+/// continue returning the exact `-32602` error. Returns `Ok(true)` when the replica should answer
+/// `null` directly.
+fn check_read_only_by_hash_canonical_guard(
+    request: &RpcRequest,
+    context: &RpcApiContext,
+) -> Result<bool, RpcErr> {
+    let block_hash = match request.method.as_str() {
+        "eth_getTransactionByBlockHashAndIndex" => {
+            GetTransactionByBlockHashAndIndexRequest::parse(&request.params)?.block
+        }
+        "eth_getRawTransactionByBlockHashAndIndex"
+        | "eth_getRawTransactionByBlockNumberAndIndex" => {
+            match GetRawTransactionByBlockAndIndex::parse(&request.params)?.block {
+                crate::types::block_identifier::BlockIdentifierOrHash::Hash(hash) => hash,
+                crate::types::block_identifier::BlockIdentifierOrHash::Identifier(_) => {
+                    return Ok(false);
+                }
+            }
+        }
+        "eth_getBlockTransactionCountByHash" | "eth_getBlockTransactionCountByNumber" => {
+            match GetBlockTransactionCountRequest::parse(&request.params)?.block {
+                crate::types::block_identifier::BlockIdentifierOrHash::Hash(hash) => hash,
+                crate::types::block_identifier::BlockIdentifierOrHash::Identifier(_) => {
+                    return Ok(false);
+                }
+            }
+        }
+        "eth_getUncleCountByBlockHash" | "eth_getUncleCountByBlockNumber" => {
+            match GetUncleCountRequest::parse(&request.params)?.block {
+                crate::types::block_identifier::BlockIdentifierOrHash::Hash(hash) => hash,
+                crate::types::block_identifier::BlockIdentifierOrHash::Identifier(_) => {
+                    return Ok(false);
+                }
+            }
+        }
+        _ => return Ok(false),
+    };
+    let is_canonical = match context.storage.get_block_number_sync(block_hash)? {
+        Some(number) => context.storage.get_canonical_block_hash_sync(number)? == Some(block_hash),
+        None => false,
+    };
+    Ok(!is_canonical)
 }
 
 /// The response to a public request body (one request or a batch), parsed or not.
@@ -3309,6 +3567,70 @@ const MAX_BATCH_CONCURRENCY: usize = 16;
 /// than this much of the node's shared EVM queue.
 const MAX_BATCH_EVM_CONCURRENCY: usize = 2;
 
+/// Most bytes the responses of one batch may take. Every response is kept until the last one is
+/// ready, so without this a thousand requests for large results, each fine on its own, would
+/// take gigabytes.
+pub(crate) const MAX_BATCH_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
+
+/// What the responses of a batch may still take.
+struct BatchResponseBudget {
+    max_bytes: usize,
+    left: AtomicUsize,
+}
+
+impl BatchResponseBudget {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            max_bytes,
+            left: AtomicUsize::new(max_bytes),
+        }
+    }
+
+    /// Serves `request` with `serve_one` and gives its response, or an error in its place if
+    /// it does not fit. Nothing is left after such a response, and once nothing is left
+    /// requests are answered with the error without being served.
+    ///
+    /// A response no longer than the error is always given: it takes no more than that, and
+    /// tells the client what became of a request that may have had an effect.
+    async fn serve<F, Fut, R>(&self, request: RpcRequest, serve_one: &F) -> ResponseBytes
+    where
+        F: Fn(RpcRequest) -> Fut,
+        Fut: std::future::Future<Output = R>,
+        R: Into<ResponseBytes>,
+    {
+        let id = request.id.clone();
+        let refusal = || {
+            response_parts(
+                &id,
+                Err::<RpcOutput, _>(RpcErr::LimitExceeded(format!(
+                    "batch response too large (max {} bytes in total)",
+                    self.max_bytes
+                ))),
+            )
+        };
+        if self.left.load(Ordering::Relaxed) == 0 {
+            return refusal();
+        }
+        let response = serve_one(request).await.into();
+        let len = response.len();
+        let fits = self
+            .left
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                left.checked_sub(len)
+            })
+            .is_ok();
+        if fits {
+            return response;
+        }
+        let refusal = refusal();
+        if len <= refusal.len() {
+            return response;
+        }
+        self.left.store(0, Ordering::Relaxed);
+        refusal
+    }
+}
+
 /// Methods whose effect, or whose answer, depends on the requests before them in the same
 /// batch. A batch holding one is served in order, one request at a time.
 fn is_order_sensitive(method: &str) -> bool {
@@ -3367,13 +3689,29 @@ fn is_answered_from_memory(method: &str) -> bool {
 /// Serves a batch with `serve_one` and joins the responses into one JSON array, in the
 /// requests' order (see [`write_batch_vectored`]). Independent requests run concurrently,
 /// bounded by [`MAX_BATCH_CONCURRENCY`]; a batch with an order-sensitive request runs in
-/// order, as does one answered from memory throughout.
+/// order, as does one answered from memory throughout. Requests whose responses would take the
+/// batch past [`MAX_BATCH_RESPONSE_BYTES`] are answered with an error instead.
 pub(crate) async fn serve_batch<F, Fut, R>(requests: Vec<RpcRequest>, serve_one: F) -> ResponseBytes
 where
     F: Fn(RpcRequest) -> Fut,
     Fut: std::future::Future<Output = R>,
     R: Into<ResponseBytes>,
 {
+    serve_batch_within(MAX_BATCH_RESPONSE_BYTES, requests, serve_one).await
+}
+
+/// [`serve_batch`] with at most `max_bytes` of responses.
+async fn serve_batch_within<F, Fut, R>(
+    max_bytes: usize,
+    requests: Vec<RpcRequest>,
+    serve_one: F,
+) -> ResponseBytes
+where
+    F: Fn(RpcRequest) -> Fut,
+    Fut: std::future::Future<Output = R>,
+    R: Into<ResponseBytes>,
+{
+    let budget = BatchResponseBudget::new(max_bytes);
     let responses: Vec<ResponseBytes> = if requests
         .iter()
         .any(|request| is_order_sensitive(&request.method))
@@ -3383,12 +3721,12 @@ where
     {
         let mut responses = Vec::with_capacity(requests.len());
         for request in requests {
-            responses.push(serve_one(request).await.into());
+            responses.push(budget.serve(request, &serve_one).await);
         }
         responses
     } else {
         let evm_slots = Semaphore::new(MAX_BATCH_EVM_CONCURRENCY);
-        let (evm_slots, serve_one) = (&evm_slots, &serve_one);
+        let (evm_slots, serve_one, budget) = (&evm_slots, &serve_one, &budget);
         futures::stream::iter(requests)
             .map(|request| async move {
                 // The semaphore is never closed, so `acquire` only fails if it were.
@@ -3397,7 +3735,7 @@ where
                 } else {
                     None
                 };
-                serve_one(request).await.into()
+                budget.serve(request, serve_one).await
             })
             .buffered(MAX_BATCH_CONCURRENCY)
             .collect()
@@ -7420,6 +7758,66 @@ mod tests {
             "{:?}",
             started.elapsed()
         );
+    }
+
+    /// The responses of a batch take no more than the batch may, whether its requests run in
+    /// order or concurrently: those that would not fit, and all once one did not, are errors with
+    /// the id of their request, and requests not started by then are not served. A response as
+    /// short as the error is given regardless.
+    #[tokio::test]
+    async fn a_batch_answers_with_errors_past_its_response_budget() {
+        const REQUESTS: u64 = 100;
+        const LARGE: usize = 10_000;
+        const FITTING: usize = 5;
+        for (method, concurrency) in [
+            ("eth_newFilter", 1),
+            ("eth_getLogs", MAX_BATCH_CONCURRENCY),
+            ("eth_simulateV1", MAX_BATCH_EVM_CONCURRENCY),
+        ] {
+            let served = AtomicUsize::new(0);
+            let serve = |max_bytes, large: usize| {
+                let served = &served;
+                let requests = (0..REQUESTS).map(|id| request(method, "[]", id)).collect();
+                serve_batch_within(max_bytes, requests, move |request| async move {
+                    served.fetch_add(1, Ordering::SeqCst);
+                    tokio::task::yield_now().await;
+                    let output = RpcOutput::Value(Value::from("x".repeat(large)));
+                    response_parts(&request.id, Ok::<_, RpcErr>(output))
+                })
+            };
+            let max_bytes = FITTING * (LARGE + 100);
+
+            let batch = serve(max_bytes, LARGE).await;
+            let len = batch.len();
+            let responses: Vec<Value> = serde_json::from_slice(&batch.into_vec()).unwrap();
+            assert_eq!(responses.len() as u64, REQUESTS, "{method}");
+            for (id, response) in responses.iter().enumerate() {
+                assert_eq!(response["id"], id, "{method}");
+            }
+            let (kept, refused): (Vec<_>, Vec<_>) =
+                responses.iter().partition(|r| r.get("result").is_some());
+            assert_eq!(kept.len(), FITTING, "{method}");
+            for response in &refused {
+                assert_eq!(response["error"]["code"], -32005, "{method}: {response}");
+            }
+            let refusals = refused
+                .iter()
+                .map(|r| r.to_string().len() + 1)
+                .sum::<usize>();
+            assert!(len <= max_bytes + refusals + 2, "{method}: {len}");
+            let started = served.swap(0, Ordering::SeqCst);
+            assert!(started <= FITTING + concurrency, "{method}: {started}");
+
+            // Within the budget, and past it with responses as short as the error, all are given.
+            for (max_bytes, large) in [(MAX_BATCH_RESPONSE_BYTES, LARGE), (1, 1)] {
+                let batch = serve(max_bytes, large).await.into_vec();
+                let responses: Vec<Value> = serde_json::from_slice(&batch).unwrap();
+                assert!(
+                    responses.iter().all(|r| r.get("result").is_some()),
+                    "{method}"
+                );
+            }
+        }
     }
 
     /// A batch holding a request whose effect depends on its order runs one request at a

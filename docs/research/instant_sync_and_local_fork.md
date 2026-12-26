@@ -2,8 +2,8 @@
 
 > **Date:** 2026-12-16  
 > **Codebase Audited:** `ethrex` (`0e0580fa` + `#7998` `ChainHistoryStore`), `ethrexdb` (`59c0b0e` / pinned `bc4ee891`)  
-> **Status:** Architecture reviewed (source-level Codex audit) & sequenced in [`ROADMAP.md`](../../ROADMAP.md)  
-> **Explicitly Deferred / Dropped:** Browser WASM/OPFS (`ethrex-in-a-Tab`) is out of scope to keep engineering focus on L1 execution dominance, sub-25m Snap Sync, Wave A RocksDB removal, and developer tooling.
+> **Status:** Architecture reviewed at source level & sequenced in [`ROADMAP.md`](../../ROADMAP.md)  
+> **Explicitly Deferred / Dropped:** Browser WASM/OPFS (`ethrex-in-a-Tab`) is out of scope to keep engineering focus on L1 execution dominance, sub-25m Snap Sync, RocksDB removal, and developer tooling.
 
 ---
 
@@ -102,7 +102,7 @@ Stateless LEVM Verifier  ──►  Verified Execution Result + Recent State Del
 
 ## 3. Recommended Build Sequence
 
-1. **Protect & Complete Wave A (RocksDB Removal):** Coordinate all fork snapshot/history interfaces with `ChainHistoryStore` (`#7998`) so zero new direct RocksDB coupling is introduced before Stage 2 native static files land.
+1. **Protect & Complete RocksDB Removal:** Coordinate all fork snapshot/history interfaces with `ChainHistoryStore` (`#7998`) so zero new direct RocksDB coupling is introduced before Stage 2 native static files land.
 2. **Ship P1 — `ethrex fork --attach`:** Start with a 2–3 week in-process PoC over `StateBranch` + `SimulationOverlay` + `ChainHistoryStore`, then expand to persistent sessions, mutation/mining RPCs, and Foundry/Anvil compatibility tests.
 3. **Ship P2 — `ethrex fork --instant`:** Add a verified remote provider (`eth_getProof` + `eth_getCode` + independently authenticated parent header) with persistent local proof memoization — delivering zero-sync, rate-limit-free developer forks while proving out witness/proof caching with zero consensus risk.
 4. **Prototype P3 — `ethrex --syncmode witness` (Shadow Mode → BAL-Native):** Run shadow stateless execution against live Mainnet blocks using precomputed witnesses; gate production promotion on sustained differential parity (`state_root`, `receipts_root`, reorg safety, withholding-peer resilience, and p95/p99 latency).

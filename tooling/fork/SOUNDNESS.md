@@ -25,8 +25,8 @@ cargo test --manifest-path ../ethrexdb/Cargo.toml \
 cargo test -p ethrex-storage --features ethrexdb --test read_only_fork_mount
 
 # Gate 5: Unit KATs (SSRF, MPT caps, EIP-712 cycle/overflow, BIP-39/32, pinned predeploy hashes)
-#       + E2E parity + EthrexDB post-mutation MPT proofs & witnesses + Nuclear Adversarial Suite
-cargo test -p ethrex-fork
+#       + Branching/Diff suite + E2E parity + EthrexDB post-mutation/post-reset MPT proofs & witnesses
+cargo test -p ethrex-fork --features ethrexdb
 
 # Gate 6: Production-node isolation check (zero changes to production RPC, VM, P2P, Blockchain)
 git diff --stat 596d1b7fc..HEAD -- crates/networking/ crates/vm/ crates/blockchain/
@@ -38,7 +38,7 @@ git diff --stat 596d1b7fc..HEAD -- crates/networking/ crates/vm/ crates/blockcha
 | 2. Static analysis | `cargo clippy -p ethrex-fork --all-targets --no-deps -- -D warnings` | `0` errors, `0` warnings |
 | 3. `ethrexdb` RO + TLA+ | `read_only_shared_lock` + `soundness_drift_guard` | `2/2` + `14/14` PASS |
 | 4. `ethrex-storage` RO | `read_only_fork_mount` | `1/1` PASS |
-| 5. `ethrex-fork` full | `--lib` + `soundness_drift_guard` + `fork_e2e_and_security` | `8/8` unit + `4/4` drift guard + `4/4` E2E/adversarial PASS |
+| 5. `ethrex-fork` full | `--lib` + `soundness_drift_guard` + `branching_and_diff` + `fork_e2e_and_security` (`--features ethrexdb`) | `8/8` unit + `4/4` drift guard + `10/10` branching/diff + `4/4` E2E/adversarial PASS |
 | 6. Prod isolation | `crates/{networking,vm,blockchain}` | Empty diff (`0` lines modified) |
 
 ---
@@ -114,7 +114,7 @@ Every safety invariant below is enforced by code and verified by an automated te
 
 ## 4. Hard Resource Limit Ledger
 
-All limits return structured JSON-RPC `-32005` (`ForkError::ResourceLimit`) or HTTP `413`/`503` on breach:
+Unless noted otherwise, limits return structured JSON-RPC `-32005` (`ForkError::ResourceLimit`) or HTTP `413`/`503` on breach:
 
 | Surface | Constant / Symbol | Hard Limit | Code Anchor |
 |---|---|---:|---|
@@ -130,7 +130,8 @@ All limits return structured JSON-RPC `-32005` (`ForkError::ResourceLimit`) or H
 | `eth_getLogs` block span | `get_logs` | `10,000` blocks (lock-free scan) | `engine.rs::get_logs` |
 | `eth_simulateV1` blocks / total calls | `MAX_SIMULATE_V1_TOTAL_CALLS` | `256` blocks / `1,024` calls | `engine.rs::eth_simulate_v1` |
 | `ethrex_simulateBranches` bundles / txs | `MAX_SIMULATE_BRANCHES` / `MAX_TXS_PER_BRANCH` | `256` bundles × `128` txs | `engine.rs::simulate_branches_parallel` |
-| Active snapshots / branches / filters / pool / impersonations | `MAX_{SNAPSHOTS,BRANCHES,FILTERS,PENDING_TXS,IMPERSONATED_ACCOUNTS}` | `10k` / `1,024` / `1,024` / `10k` / `10k` | `engine.rs` |
+| Active snapshots / branches / filters / per-branch pool / impersonations | `MAX_{SNAPSHOTS,BRANCHES,FILTERS,PENDING_TXS,IMPERSONATED_ACCOUNTS}` | `10k` / `64` / `1,024` / `10k` per branch / `10k` | `engine.rs` |
+| Branch state diff response bounds (`ethrex_branchDiff` sets `truncated: true`; legacy `ethrex_diffBranch` fails closed with `-32005`) | `MAX_DIFF_{ACCOUNTS,SLOTS_PER_ACCOUNT,TOTAL_SLOTS}` | `4,096` accts / `16,384` per-acct / `65,536` total slots | `state.rs::detailed_diff_against_with_limits` |
 | Startup dev accounts | `MAX_DEV_ACCOUNTS` | `10,000` | `accounts.rs::derive_dev_accounts` |
 | EIP-712 depth / array / types / fields | `MAX_EIP712_{DEPTH,ARRAY_LEN,TYPES,FIELDS_PER_TYPE}` | `32` / `10,000` / `256` / `256` | `accounts.rs::eip712_hash_typed_data` |
 | Upstream MPT proof nodes / node bytes | `MAX_MPT_PROOF_NODES` / `MAX_MPT_NODE_BYTES` | `128` nodes × `4,096 B` | `verify.rs::verify_mpt_proof` |

@@ -4,15 +4,16 @@ use crate::{
         checkpoint_generations::{NewGeneration, current_checkpoint},
         errors::CommitterError,
         utils::{
-            self, batch_block_hashes, batch_checkpoint_name, fetch_block_with_fee_config,
-            fetch_blocks_with_respective_fee_configs, get_git_commit_hash, read_trusted_block,
-            system_now_ms,
+            self, batch_block_hashes, batch_checkpoint_name, batches_with_checkpoint,
+            fetch_block_with_fee_config, fetch_blocks_with_respective_fee_configs,
+            get_git_commit_hash, read_trusted_block, remove_batch_checkpoint, system_now_ms,
         },
     },
 };
 use bytes::Bytes;
 use ethrex_blockchain::{
-    Blockchain, BlockchainOptions, BlockchainType, L2Config, error::ChainError,
+    Blockchain, BlockchainOptions, BlockchainType, L2Config,
+    error::{ChainError, InvalidBlockError},
 };
 use ethrex_common::utils::keccak;
 use ethrex_common::{
@@ -43,7 +44,7 @@ use ethrex_l2_common::{
 use ethrex_l2_rpc::signer::{Signer, SignerHealth};
 use ethrex_l2_sdk::{
     LastCommittedBatch, build_generic_tx, calldata::encode_calldata, get_l1_active_fork,
-    get_last_committed_batch, get_last_committed_batch_commitment,
+    get_last_committed_batch, get_last_committed_batch_commitment, get_last_verified_batch,
     send_tx_bump_gas_exponential_backoff,
 };
 #[cfg(feature = "metrics")]
@@ -54,7 +55,7 @@ use ethrex_rpc::{
     clients::eth::{EthClient, Overrides},
     types::block_identifier::{BlockIdentifier, BlockTag},
 };
-use ethrex_storage::{DatadirLock, EngineType, Store};
+use ethrex_storage::{DB_COMMIT_THRESHOLD, DatadirLock, EngineType, Store};
 use ethrex_storage_rollup::StoreRollup;
 use ethrex_vm::BlockExecutionResult;
 use serde::Serialize;
@@ -73,10 +74,10 @@ use spawned_concurrency::{
     actor,
     error::ActorError,
     protocol,
-    tasks::{Actor, ActorRef, ActorStart as _, Backend, Context, Handler, Response, send_after},
+    tasks::{ActorRef, ActorStart as _, Backend, Context, Response, send_after},
 };
 
-const COMMIT_FUNCTION_SIGNATURE_BASED: &str =
+pub(crate) const COMMIT_FUNCTION_SIGNATURE_BASED: &str =
     "commitBatch(uint256,bytes32,bytes32,bytes32,bytes32,uint256,bytes32,bytes[])";
 const COMMIT_FUNCTION_SIGNATURE: &str = "commitBatch(uint256,bytes32,bytes32,bytes32,bytes32,uint256,bytes32,(uint256,uint256,(address,address,address,uint256)[],bytes32[])[],(uint256,bytes32)[])";
 /// Default wake up time for the committer to check if it should send a commit tx
@@ -281,8 +282,7 @@ impl L1Committer {
             checkpoints_dir,
         )
         .await?;
-        let actor_ref = state.start_with_backend(Backend::Blocking);
-        Ok(actor_ref)
+        Ok(state.with_options(Backend::Blocking).spawn()?)
     }
 
     #[started]
@@ -338,6 +338,8 @@ impl L1Committer {
             if should_send_commitment {
                 self.try_commit(current_time).await;
             }
+        } else if let Err(e) = self.follow_committed_batches().await {
+            warn!("Can't keep the checkpoint of the last batch committed by another node: {e}");
         }
         if self.cancellation_token.is_some() {
             self.do_schedule_commit(self.committer_wake_up_ms, ctx.clone());
@@ -427,6 +429,35 @@ impl L1Committer {
             Ok(outcome) => debug!(?outcome, "No batch was committed"),
             Err(e) => error!("L1 Committer Error: {e}"),
         }
+    }
+
+    /// Makes the checkpoint of the last batch committed on L1 the current one while another node
+    /// commits them, for this one to go on from there as soon as it takes over. By then the main
+    /// store can have lost the batch's state, because it only keeps the latest ones.
+    async fn follow_committed_batches(&mut self) -> Result<(), CommitterError> {
+        let committed =
+            get_last_committed_batch_commitment(&self.eth_client, self.on_chain_proposer_address)
+                .await?;
+        if self
+            .ensure_checkpoint_for_committed_batch(&committed)
+            .await?
+            .is_none()
+        {
+            return Ok(());
+        }
+
+        // The node that verifies a batch removes the checkpoint of the one before, but only its own
+        // one. L1 doesn't revert the batches that are verified, so nothing goes back to these.
+        let last_verified =
+            get_last_verified_batch(&self.eth_client, self.on_chain_proposer_address).await?;
+        // It can be read after another batch is committed and verified.
+        let first_kept = last_verified.min(committed.number);
+        for batch_number in self.batches_with_checkpoint()? {
+            if batch_number < first_kept {
+                remove_batch_checkpoint(&self.checkpoints_dir, batch_number.saturating_add(1));
+            }
+        }
+        Ok(())
     }
 
     /// Opens the checkpoint of the last committed batch, or the genesis one if there is no
@@ -520,11 +551,60 @@ impl L1Committer {
         }
 
         if !self.load_batch_checkpoint(committed.number, &head).await? {
-            self.current_checkpoint_store = self
-                .publish_batch_checkpoint(committed.number, &self.store, &head)
-                .await?;
+            self.current_checkpoint_store = if self.store.has_block_state(&head)? {
+                self.publish_batch_checkpoint(committed.number, &self.store, &head)
+                    .await?
+            } else {
+                self.regenerate_batch_checkpoint(committed.number, &head)
+                    .await?
+            };
         }
         Ok(Some(head))
+    }
+
+    fn batches_with_checkpoint(&self) -> Result<Vec<u64>, CommitterError> {
+        batches_with_checkpoint(&self.checkpoints_dir)
+            .map_err(|e| checkpoint_error(&self.checkpoints_dir, e))
+    }
+
+    /// Creates the checkpoint of a batch, whose last block is `head`, once the main store doesn't
+    /// have its state: re-executes the blocks after the last checkpoint there is before it.
+    async fn regenerate_batch_checkpoint(
+        &mut self,
+        batch_number: u64,
+        head: &BlockHeader,
+    ) -> Result<Store, CommitterError> {
+        self.load_checkpoint_before(batch_number).await?;
+        let checkpoint_head = self.current_checkpoint_store.get_latest_block_number()?;
+        let first_block = checkpoint_head.saturating_add(1);
+        info!(
+            "The state of batch {batch_number} is not in the main store anymore, re-executing blocks {first_block} to {}",
+            head.number
+        );
+        // Not a batch, but the blocks of all the ones that don't have a checkpoint.
+        let blocks = Batch {
+            number: batch_number,
+            first_block,
+            last_block: head.number,
+            ..Default::default()
+        };
+        self.generate_checkpoint_for_batch(&blocks, head).await
+    }
+
+    /// Makes the last checkpoint of a batch before the given one the current one, or the genesis one
+    /// if there isn't any.
+    async fn load_checkpoint_before(&mut self, batch_number: u64) -> Result<(), CommitterError> {
+        let mut batches = self.batches_with_checkpoint()?;
+        batches.retain(|batch| (1..batch_number).contains(batch));
+        batches.sort_unstable_by(|a, b| b.cmp(a));
+        for batch in batches {
+            if let Some(head) = sealed_batch_head(&self.store, &self.rollup_store, batch).await?
+                && self.load_batch_checkpoint(batch, &head).await?
+            {
+                return Ok(());
+            }
+        }
+        self.load_genesis_checkpoint().await.map(drop)
     }
 
     /// Same for batch 0, the genesis state. The current checkpoint is a later one if all the
@@ -533,17 +613,27 @@ impl L1Committer {
         &mut self,
         committed: &LastCommittedBatch,
     ) -> Result<BlockHeader, CommitterError> {
-        let head = self.store.get_block_header(0)?.ok_or_else(|| {
-            CommitterError::RetrievalError("Header of the genesis block not found".to_owned())
-        })?;
+        let head = self.genesis_header()?;
         if head.state_root != committed.state_root {
             return Err(CommitterError::InvalidBatch(format!(
                 "the genesis state root on L1 is {:#x}, the local one is {:#x}",
                 committed.state_root, head.state_root
             )));
         }
+        self.load_genesis_checkpoint().await
+    }
+
+    fn genesis_header(&self) -> Result<BlockHeader, CommitterError> {
+        self.store.get_block_header(0)?.ok_or_else(|| {
+            CommitterError::RetrievalError("Header of the genesis block not found".to_owned())
+        })
+    }
+
+    /// Makes the genesis checkpoint the current one, and returns its head.
+    async fn load_genesis_checkpoint(&mut self) -> Result<BlockHeader, CommitterError> {
+        let head = self.genesis_header()?;
         if !is_at_head(&self.current_checkpoint_store, &head).await? {
-            info!("No batch is committed, going back to the genesis checkpoint");
+            info!("Going back to the genesis checkpoint");
             self.current_checkpoint_store = Self::open_genesis_checkpoint(
                 &self.genesis,
                 &self.blockchain.options,
@@ -874,7 +964,12 @@ impl L1Committer {
                 *fee_config_guard = fee_config;
             }
 
-            one_time_checkpoint_blockchain.add_block_pipeline(block, None)?;
+            // There can be lots of blocks, and the states of the ones before are not needed again.
+            one_time_checkpoint_blockchain.add_block_pipeline_bounded(
+                block,
+                None,
+                DB_COMMIT_THRESHOLD,
+            )?;
         }
 
         let canonical_blocks = (batch.first_block..).zip(block_hashes).collect();
@@ -1158,16 +1253,17 @@ impl L1Committer {
                 get_block_l2_in_messages(&txs, self.store.get_chain_config().chain_id);
 
             // Get block account updates.
-            if let Some(account_updates) = self
+            let account_updates = self
                 .rollup_store
                 .get_account_updates_by_block_number(block_to_commit_number)
-                .await?
-            {
+                .await?;
+            let are_stored = account_updates.is_some();
+            let is_applied = if let Some(account_updates) = account_updates {
                 // The checkpoint store's state corresponds to the parent state of
                 // the first block of the batch. Therefore, we need to apply the
                 // account updates of each block as we go, to be able to continue
                 // re-executing the next blocks in the batch.
-                checkpoint_blockchain.apply_and_store_block(
+                match checkpoint_blockchain.apply_and_store_block(
                     potential_batch_block.clone(),
                     &account_updates,
                     BlockExecutionResult {
@@ -1179,13 +1275,27 @@ impl L1Committer {
                         tx_gas_breakdowns: Vec::new(),
                         precomputed_receipts_root_and_bloom: None,
                     },
-                )?;
+                ) {
+                    Ok(()) => true,
+                    // They are stored by the number of the block, so they can be the ones of another
+                    // block that was at its height. The state root is checked before anything is
+                    // stored, so the checkpoint still has the parent's state.
+                    Err(ChainError::InvalidBlock(InvalidBlockError::StateRootMismatch)) => {
+                        warn!(
+                            "The account updates stored for block {block_to_commit_number} don't lead to the state root of {potential_batch_block_hash:#x}, falling back to re-execution"
+                        );
+                        false
+                    }
+                    Err(e) => return Err(e.into()),
+                }
             } else {
                 warn!(
                     "Could not find execution cache result for block {}, falling back to re-execution",
                     last_added_block_number + 1
                 );
-
+                false
+            };
+            if !is_applied {
                 // Update blockchain with the block's fee config
                 let fee_config = self
                     .rollup_store
@@ -1212,8 +1322,14 @@ impl L1Committer {
                     *fee_config_guard = fee_config;
                 }
 
-                checkpoint_blockchain.add_block_pipeline(potential_batch_block.clone(), None)?
-            };
+                checkpoint_blockchain.add_block_pipeline(potential_batch_block.clone(), None)?;
+
+                if are_stored {
+                    self.rollup_store
+                        .delete_account_updates_by_block_number(block_to_commit_number)
+                        .await?;
+                }
+            }
 
             // Accumulate block data with the rest of the batch.
             acc_l1_in_messages.extend(l1_in_messages.clone());
@@ -2373,7 +2489,7 @@ pub async fn find_last_known_state_root(
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use ethrex_blockchain::payload::{BuildPayloadArgs, create_payload};
     use ethrex_common::types::{
@@ -2390,10 +2506,10 @@ mod tests {
 
     const RECIPIENT: Address = ethrex_common::H160([0xbe; 20]);
 
-    struct Harness {
-        committer: L1Committer,
+    pub(crate) struct Harness {
+        pub(crate) committer: L1Committer,
         builder: Arc<Blockchain>,
-        signer: Signer,
+        pub(crate) signer: Signer,
         head: BlockHeader,
         _dir: TempDir,
         #[cfg(feature = "rocksdb")]
@@ -2431,7 +2547,7 @@ mod tests {
         genesis
     }
 
-    async fn harness() -> Harness {
+    pub(crate) async fn harness() -> Harness {
         harness_with_store(engine_type()).await
     }
 
@@ -2514,11 +2630,23 @@ mod tests {
     }
 
     impl Harness {
-        fn store(&self) -> &Store {
+        pub(crate) fn store(&self) -> &Store {
             &self.committer.store
         }
 
-        async fn build_blocks(&mut self, count: u64) {
+        pub(crate) fn genesis(&self) -> &Genesis {
+            &self.committer.genesis
+        }
+
+        /// The calldata that commits a batch if the node is based.
+        pub(crate) async fn based_calldata(&mut self, batch: &Batch) -> Vec<u8> {
+            self.committer.based = true;
+            let head = self.header(batch.last_block);
+            let calldata = self.committer.commitment_calldata(batch, &head).await;
+            calldata.unwrap()
+        }
+
+        pub(crate) async fn build_blocks(&mut self, count: u64) {
             for _ in 0..count {
                 self.build_block().await;
             }
@@ -2596,7 +2724,7 @@ mod tests {
             self.head = block.header;
         }
 
-        fn batch(&self, number: u64, first_block: u64, last_block: u64) -> Batch {
+        pub(crate) fn batch(&self, number: u64, first_block: u64, last_block: u64) -> Batch {
             let head = self.store().get_block_header(last_block).unwrap();
             Batch {
                 number,
@@ -2608,7 +2736,7 @@ mod tests {
             }
         }
 
-        fn header(&self, number: u64) -> BlockHeader {
+        pub(crate) fn header(&self, number: u64) -> BlockHeader {
             self.store().get_block_header(number).unwrap().unwrap()
         }
 
@@ -2691,6 +2819,8 @@ mod tests {
         ///
         /// All the blocks have the same number, as if each one replaced the one before.
         blocks: Vec<LastCommittedBatch>,
+        /// The last verified batch, at all the blocks.
+        last_verified: u64,
         /// Goes one forward after each read, until the last one.
         latest_block: usize,
         transactions: Vec<Transaction>,
@@ -2741,6 +2871,8 @@ mod tests {
                     };
                     let words = if is_call_to("lastCommittedBatch()", &[]) {
                         vec![number]
+                    } else if is_call_to("lastVerifiedBatch()", &[]) {
+                        vec![H256(U256::from(self.last_verified).to_big_endian())]
                     } else {
                         let values = [Value::Uint(U256::from(batch.number))];
                         assert!(is_call_to("batchCommitments(uint256)", &values));
@@ -3057,7 +3189,7 @@ mod tests {
             h.start_l1(vec![committed]).await;
             h.committer.sequencer_state = SequencerStatus::Sequencing.into();
             h.committer.last_committed_batch = last_committed_batch;
-            let committer = h.committer.start();
+            let committer = h.committer.spawn();
 
             let is_updated = async {
                 loop {
@@ -3156,11 +3288,17 @@ mod tests {
     mod on_disk {
         use super::*;
         use crate::sequencer::utils::read_trusted_block_by_hash;
-        use ethrex_common::types::{compute_transactions_root, validate_block_body};
+        use ethrex_common::types::{
+            AccountInfo, AccountUpdate, compute_transactions_root, validate_block_body,
+        };
         use ethrex_storage_rollup::SQLStore;
         use std::sync::atomic::{AtomicBool, Ordering};
 
         impl Harness {
+            fn rollup_store(&self) -> &StoreRollup {
+                &self.committer.rollup_store
+            }
+
             /// Makes the main store's block at the given height another one with the same state.
             async fn replace_block(&self, number: u64) -> BlockHeader {
                 let mut block = self.block(number).await;
@@ -3443,27 +3581,167 @@ mod tests {
             assert_eq!(h.store().get_latest_block_number().unwrap(), 8);
         }
 
-        /// The main store only keeps the latest states, so it may not have the batch's
-        /// anymore. There is no checkpoint to write then, not even one with another state.
-        #[tokio::test]
-        async fn batch_whose_state_left_the_main_store_fails_closed() {
-            let mut h = harness().await;
-            let kept_states = u64::try_from(ethrex_storage::DB_COMMIT_THRESHOLD).unwrap();
-            h.build_blocks(2 + kept_states + 2).await;
+        /// Builds blocks until the main store, which only keeps the latest states, doesn't have the
+        /// one of the given block anymore.
+        async fn build_blocks_until_state_is_lost(h: &mut Harness, number: u64) {
+            let kept_states = u64::try_from(DB_COMMIT_THRESHOLD).unwrap();
+            h.build_blocks(kept_states + 2).await;
             h.store().wait_for_persistence_idle().await.unwrap();
-            assert!(!h.store().has_block_state(&h.header(2)).unwrap());
-            let batch = h.batch(1, 1, 2);
+            assert!(!h.store().has_block_state(&h.header(number)).unwrap());
+        }
 
+        /// The state is made again from the last checkpoint there is before the batch. If it can't
+        /// be, there is no checkpoint to write, not even one with another state.
+        #[tokio::test]
+        async fn batch_whose_state_left_the_main_store_is_executed_again() {
+            let mut h = harness().await;
+            h.build_blocks(6).await;
+            build_blocks_until_state_is_lost(&mut h, 6).await;
+            let batches = [h.batch(1, 1, 2), h.batch(2, 3, 4), h.batch(3, 5, 6)];
+
+            // The blocks after the genesis one can't be executed without their fee configs.
+            let complete = h.committer.rollup_store.clone();
+            let store = StoreRollup::new(Path::new(""), EngineTypeRollup::InMemory).unwrap();
+            store.init().await.unwrap();
+            h.committer.rollup_store = store;
+            for batch in &batches {
+                h.seal(batch.clone()).await;
+            }
+            let [first, _, last] = &batches;
             // Twice, because what the first attempt leaves is what the second one finds.
             for _ in 0..2 {
-                let result = h.ensure_checkpoint_for(&batch).await;
-
-                assert!(matches!(
-                    result,
-                    Err(CommitterError::FailedToCreateCheckpoint(_))
-                ));
+                let committed = h.committed(last);
+                let result = h
+                    .committer
+                    .ensure_checkpoint_for_committed_batch(&committed)
+                    .await;
+                assert!(matches!(result, Err(CommitterError::RollupStoreError(_))));
                 assert_eq!(h.checkpoints(), Vec::<String>::new());
             }
+
+            let without_fee_configs =
+                std::mem::replace(&mut h.committer.rollup_store, complete.clone());
+            h.ensure_checkpoint_for(first).await.unwrap();
+            assert_eq!(h.checkpoints(), ["checkpoint_batch_1/generation_1"]);
+
+            // Only the blocks after that checkpoint have to be executed.
+            h.committer.rollup_store = without_fee_configs;
+            for number in 3..=6 {
+                let hash = h.header(number).hash();
+                let fee_config = complete.get_fee_config_by_block(hash).await;
+                let stored = h
+                    .rollup_store()
+                    .store_fee_config_by_block(hash, fee_config.unwrap().unwrap());
+                stored.await.unwrap();
+            }
+            let committed = h.committed(last);
+            let head = h
+                .committer
+                .ensure_checkpoint_for_committed_batch(&committed)
+                .await
+                .unwrap();
+            assert_eq!(head, Some(h.header(6)));
+            assert_eq!(
+                h.checkpoints(),
+                [
+                    "checkpoint_batch_1/generation_1",
+                    "checkpoint_batch_3/generation_1"
+                ]
+            );
+            let reopened = h.reopen_current_checkpoint().await;
+            h.assert_holds_batch(&reopened, last).await;
+        }
+
+        /// The node goes on importing blocks after the last batch that the other one committed, until
+        /// it takes over.
+        #[tokio::test]
+        async fn a_node_commits_after_following_past_the_states_its_main_store_keeps() {
+            // It may not have been running when the batch was committed.
+            for is_following in [true, false] {
+                let mut h = harness().await;
+                h.build_blocks(2).await;
+                let batch = Batch {
+                    last_block_hash: None,
+                    ..h.batch(1, 1, 2)
+                };
+                assert!(h.seal_from_peer(batch.clone()).await);
+                let l1 = h.start_l1(vec![h.committed(&batch)]).await;
+                if is_following {
+                    h.committer.follow_committed_batches().await.unwrap();
+                    assert_eq!(h.checkpoints(), ["checkpoint_batch_1/generation_1"]);
+                }
+                build_blocks_until_state_is_lost(&mut h, 2).await;
+                let head = h.head.clone();
+
+                let outcome = h.committer.commit_next_batch_to_l1().await.unwrap();
+
+                assert_eq!(outcome, CommitStepOutcome::Committed(2));
+                assert_eq!(
+                    h.checkpoints(),
+                    [
+                        "checkpoint_batch_1/generation_1",
+                        "checkpoint_batch_2/generation_1"
+                    ]
+                );
+                let l1 = l1.lock().unwrap();
+                let [transaction] = l1.transactions.as_slice() else {
+                    unreachable!("one batch, one transaction");
+                };
+                assert_commits(transaction.data(), 2, &head);
+            }
+        }
+
+        /// It never commits by itself while it follows.
+        #[tokio::test]
+        async fn a_committer_that_follows_has_the_checkpoints_that_can_be_needed() {
+            let mut h = harness().await;
+            h.build_blocks(4).await;
+            let batches = [h.batch(1, 1, 1), h.batch(2, 2, 2), h.batch(3, 3, 3)];
+            for batch in &batches {
+                h.seal(batch.clone()).await;
+                if batch.number < 3 {
+                    let head = h.header(batch.last_block);
+                    let checkpoint =
+                        h.committer
+                            .publish_batch_checkpoint(batch.number, h.store(), &head);
+                    close(checkpoint.await.unwrap()).await;
+                }
+            }
+            let unrelated = h.committer.checkpoints_dir.join("checkpoint_batch_01");
+            std::fs::create_dir(&unrelated).unwrap();
+            let [_, _, last] = &batches;
+            let l1 = h.start_l1(vec![h.committed(last)]).await;
+            l1.lock().unwrap().last_verified = 2;
+            let dirs = [0, 1, 2, 3].map(|number| h.batch_dir(number));
+            let state = h.committer.sequencer_state.clone();
+            state.new_status(SequencerStatus::Following);
+            let Harness {
+                committer,
+                _dir,
+                #[cfg(feature = "rocksdb")]
+                _rocksdb_guard,
+                ..
+            } = h;
+
+            let committer = committer.with_options(Backend::Blocking).spawn().unwrap();
+
+            let is_done = || {
+                let exist = dirs.each_ref().map(|dir| dir.exists());
+                exist == [false, false, true, true]
+                    && current_checkpoint(&dirs[3]).unwrap().is_some()
+            };
+            let done = async {
+                while !is_done() {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            };
+            let done = tokio::time::timeout(Duration::from_secs(30), done).await;
+            // The runtime waits for it, also if the test fails.
+            committer.send(l1_committer_protocol::Abort).unwrap();
+            committer.join().await;
+            assert!(done.is_ok(), "it doesn't have them");
+            assert!(unrelated.exists());
+            assert_eq!(l1.lock().unwrap().transactions, []);
         }
 
         #[tokio::test]
@@ -4138,6 +4416,58 @@ mod tests {
             done.store(true, Ordering::Relaxed);
             reorgs.await.unwrap();
             assert_eq!(blocks_seen.len(), 2);
+        }
+
+        /// They are stored by the number of the block, and another one can have been at its height.
+        #[tokio::test]
+        async fn account_updates_of_another_block_are_not_used() {
+            let mut h = harness().await;
+            h.build_blocks(3).await;
+            let updates_of_another = AccountUpdate {
+                address: RECIPIENT,
+                info: Some(AccountInfo {
+                    balance: 100.into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            for number in [2, 3] {
+                h.rollup_store()
+                    .store_account_updates_by_block_number(number, vec![updates_of_another.clone()])
+                    .await
+                    .unwrap();
+            }
+            let updates = async |h: &Harness, number| {
+                let updates = h.rollup_store().get_account_updates_by_block_number(number);
+                updates.await.unwrap()
+            };
+
+            // Nothing leads to this state root.
+            let head = h.header(3);
+            let mut block = h.block(3).await;
+            let receipts = h.committer.block_receipts(&block).await.unwrap();
+            block.header.state_root = H256::repeat_byte(1);
+            h.replace_block_with(block, receipts).await;
+            let result = h.committer.produce_batch(1, &h.header(0)).await;
+            assert!(matches!(
+                result,
+                Err(CommitterError::ChainError(ChainError::InvalidBlock(
+                    InvalidBlockError::StateRootMismatch
+                )))
+            ));
+            assert!(!h.rollup_store().contains_batch(&1).await.unwrap());
+            assert!(updates(&h, 3).await.is_some());
+
+            h.make_canonical(&head).await;
+            let produced = h.committer.produce_batch(1, &h.header(0)).await.unwrap();
+
+            let (batch, batch_head) = produced.unwrap();
+            assert_eq!(batch_head, head);
+            for number in [2, 3] {
+                assert_eq!(updates(&h, number).await, None);
+            }
+            let reopened = h.reopen_current_checkpoint().await;
+            h.assert_holds_batch(&reopened, &batch).await;
         }
 
         /// Its parent can have been replaced after it was added to the batch.

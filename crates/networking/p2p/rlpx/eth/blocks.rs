@@ -1,6 +1,10 @@
 use crate::rlpx::{
+    eth::decoded_memory::{
+        MAX_BLOCK_TRANSACTIONS_MEMORY, MAX_TRANSACTIONS_MEMORY, check_transactions_memory,
+        transactions_memory,
+    },
     message::RLPxMessage,
-    utils::{finish_exact, snappy_compress, snappy_decompress},
+    utils::{decode_leading_hashes, finish_exact, snappy_compress, snappy_decompress},
 };
 use bytes::BufMut;
 use ethrex_common::types::{BlockBody, BlockHash, BlockHeader, BlockNumber};
@@ -8,7 +12,7 @@ use ethrex_rlp::{
     decode::RLPDecode,
     encode::{RLPEncode, list_length},
     error::{RLPDecodeError, RLPEncodeError},
-    structs::{Decoder, Encoder},
+    structs::{Decoder, Encoder, count_bounded_rlp_items, decode_bounded_list},
 };
 use ethrex_storage::{Store, error::StoreError};
 use tokio_util::sync::CancellationToken;
@@ -83,6 +87,9 @@ pub struct GetBlockHeaders {
 
 // Limit taken from here: https://github.com/ethereum/go-ethereum/blob/20bf543a64d7c2a590b18a1e1d907cae65707013/eth/protocols/eth/handler.go#L40
 pub const BLOCK_HEADER_LIMIT: u64 = 1024;
+/// Most headers accepted in a `BlockHeaders`: as many as a request is served.
+#[allow(clippy::as_conversions)]
+const MAX_HEADERS: usize = BLOCK_HEADER_LIMIT as usize;
 
 impl GetBlockHeaders {
     pub fn new(id: u64, startblock: HashOrNumber, limit: u64, skip: u64, reverse: bool) -> Self {
@@ -327,7 +334,7 @@ impl RLPxMessage for BlockHeaders {
         let decompressed_data = snappy_decompress(msg_data)?;
         let decoder = Decoder::new(&decompressed_data)?;
         let (id, decoder): (u64, _) = decoder.decode_field("request-id")?;
-        let (block_headers, decoder): (Vec<BlockHeader>, _) = decoder.decode_field("headers")?;
+        let (block_headers, decoder) = decode_bounded_list(decoder, "headers", MAX_HEADERS)?;
         finish_exact(decoder)?;
 
         Ok(Self::new(id, block_headers))
@@ -468,7 +475,9 @@ impl RLPxMessage for GetBlockBodies {
         let decompressed_data = snappy_decompress(msg_data)?;
         let decoder = Decoder::new(&decompressed_data)?;
         let (id, decoder): (u64, _) = decoder.decode_field("request-id")?;
-        let (block_hashes, decoder): (Vec<BlockHash>, _) = decoder.decode_field("blockHashes")?;
+        // A request may name more blocks than one answer serves; the rest go unanswered.
+        let (block_hashes, decoder) =
+            decode_leading_hashes(decoder, "blockHashes", BLOCK_BODY_LIMIT)?;
         finish_exact(decoder)?;
 
         Ok(Self::new(id, block_hashes))
@@ -490,6 +499,36 @@ impl BlockBodies {
     }
 }
 
+/// Decodes the next field as the bodies of a response, at most [`BLOCK_BODY_LIMIT`] of them. The
+/// transactions of each are measured before they are decoded, and the bodies left once those take
+/// [`MAX_TRANSACTIONS_MEMORY`] are dropped: a response may have fewer bodies than were requested,
+/// and the rest are requested again. The first body may take what a valid block does. Ommers and
+/// withdrawals take at most a few times what they do in the message.
+fn decode_block_bodies(
+    decoder: Decoder<'_>,
+) -> Result<(Vec<BlockBody>, Decoder<'_>), RLPDecodeError> {
+    let (list, rest) = decoder.get_encoded_item_ref()?;
+    count_bounded_rlp_items(list, "blockBodies", BLOCK_BODY_LIMIT)?;
+    let mut bodies = Decoder::new(list)?;
+    let mut block_bodies = Vec::new();
+    let mut memory = 0usize;
+    while !bodies.is_done() {
+        let (body, next) = bodies.get_encoded_item_ref()?;
+        let (transactions, _) = Decoder::new(body)?.get_encoded_item_ref()?;
+        if block_bodies.is_empty() {
+            memory = check_transactions_memory(transactions, MAX_BLOCK_TRANSACTIONS_MEMORY)?;
+        } else {
+            memory = memory.saturating_add(transactions_memory(transactions));
+            if memory > MAX_TRANSACTIONS_MEMORY {
+                break;
+            }
+        }
+        block_bodies.push(BlockBody::decode(body)?);
+        bodies = next;
+    }
+    Ok((block_bodies, rest))
+}
+
 impl RLPxMessage for BlockBodies {
     const CODE: u8 = 0x06;
     fn encode(&self, buf: &mut dyn BufMut) -> Result<(), RLPEncodeError> {
@@ -508,7 +547,7 @@ impl RLPxMessage for BlockBodies {
         let decompressed_data = snappy_decompress(msg_data)?;
         let decoder = Decoder::new(&decompressed_data)?;
         let (id, decoder): (u64, _) = decoder.decode_field("request-id")?;
-        let (block_bodies, decoder): (Vec<BlockBody>, _) = decoder.decode_field("blockBodies")?;
+        let (block_bodies, decoder) = decode_block_bodies(decoder)?;
         finish_exact(decoder)?;
 
         Ok(Self::new(id, block_bodies))
@@ -654,6 +693,59 @@ mod fetch_bodies_tests {
 #[cfg(test)]
 mod decode_tests {
     use super::*;
+    use crate::rlpx::utils::test_rlp::{list, list_of, message};
+    use ethrex_common::types::{LegacyTransaction, Transaction};
+
+    /// Asserts that `result` is the refusal of a list for how many items it has.
+    fn assert_too_many<T: std::fmt::Debug>(result: Result<T, RLPDecodeError>, case: &str) {
+        let error = result.expect_err(case).to_string();
+        assert!(error.contains("exceeded maximum"), "{case}: {error}");
+    }
+
+    /// An empty body takes 3 bytes in a message and 72 once decoded: a response with more bodies
+    /// than a request is served is refused by their number.
+    #[test]
+    fn block_bodies_with_too_many_bodies_are_refused() {
+        let decode = |bodies: &[u8]| BlockBodies::decode(&message(&[bodies]));
+        let empty = list(&[&[0xc0], &[0xc0]]);
+        let accepted = decode(&list_of(BLOCK_BODY_LIMIT, &empty)).unwrap();
+        assert_eq!(accepted.block_bodies.len(), BLOCK_BODY_LIMIT);
+        assert_too_many(decode(&list_of(BLOCK_BODY_LIMIT + 1, &empty)), "bodies");
+
+        let transaction = Transaction::LegacyTransaction(LegacyTransaction::default());
+        let transaction = transaction.encode_to_vec();
+        let body = |transactions| list(&[&list_of(transactions, &transaction), &[0xc0]]);
+        let accepted = decode(&list(&[&body(1_000), &body(0), &body(2_000)])).unwrap();
+        let counts = accepted.block_bodies.iter().map(|b| b.transactions.len());
+        assert_eq!(counts.collect::<Vec<_>>(), [1_000, 0, 2_000]);
+    }
+
+    /// A response has no more headers than a request is served.
+    #[test]
+    fn block_headers_with_too_many_headers_are_refused() {
+        let header = BlockHeader::default().encode_to_vec();
+        let decode = |count| BlockHeaders::decode(&message(&[&list_of(count, &header)]));
+        assert_eq!(
+            decode(MAX_HEADERS).unwrap().block_headers.len(),
+            MAX_HEADERS
+        );
+        assert_too_many(decode(MAX_HEADERS + 1), "headers");
+    }
+
+    /// A request that names more blocks than it is served is accepted for the first ones.
+    #[test]
+    fn a_long_block_bodies_request_keeps_the_hashes_served() {
+        let hashes: Vec<_> = (0..BLOCK_BODY_LIMIT as u64 + 10)
+            .map(BlockHash::from_low_u64_be)
+            .collect();
+        let mut encoded = Vec::new();
+        GetBlockBodies::new(1, hashes.clone())
+            .encode(&mut encoded)
+            .unwrap();
+        let decoded = GetBlockBodies::decode(&encoded).unwrap();
+        assert_eq!(decoded.block_hashes, hashes[..BLOCK_BODY_LIMIT]);
+    }
+
     use crate::rlpx::eth::receipts::{
         GetReceipts, GetReceipts70, Receipts68, Receipts69, Receipts70,
     };

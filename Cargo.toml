@@ -27,7 +27,11 @@ members = [
   "tooling/history_validator",
   "tooling/partial",
   "tooling/fork",
+  "tooling/gigagas-bench",
+  "tooling/verified-rpc",
+  "tooling/archive-lite",
   "tooling/repl",
+  "tooling/rpc-replica",
   "test",
 ]
 # zkevm_bench is a standalone workspace: it hard-depends on zisk (lib-c),
@@ -46,7 +50,7 @@ resolver = "2"
 default-members = ["cmd/ethrex"]
 
 [workspace.package]
-version = "33.0.0"
+version = "35.0.0"
 edition = "2024"
 authors = ["LambdaClass"]
 documentation = "https://docs.ethrex.xyz"
@@ -84,27 +88,27 @@ debug-assertions = true
 overflow-checks = true
 
 [workspace.dependencies]
-ethrex-blockchain = { path = "./crates/blockchain", version = "33.0.0", default-features = false }
-ethrex-common = { path = "./crates/common", version = "33.0.0", default-features = false }
+ethrex-blockchain = { path = "./crates/blockchain", version = "35.0.0", default-features = false }
+ethrex-common = { path = "./crates/common", version = "35.0.0", default-features = false }
 ethrex-config = { path = "./crates/common/config" }
-ethrex-p2p = { path = "./crates/networking/p2p", version = "33.0.0" }
-ethrex-rpc = { path = "./crates/networking/rpc", version = "33.0.0" }
-ethrex-storage = { path = "./crates/storage", version = "33.0.0" }
-ethrex-vm = { path = "./crates/vm", version = "33.0.0", default-features = false }
-ethrex-levm = { path = "./crates/vm/levm", version = "33.0.0", default-features = false }
-ethrex-trie = { path = "./crates/common/trie", version = "33.0.0" }
-ethrex-rlp = { path = "./crates/common/rlp", version = "33.0.0" }
-ethrex-crypto = { path = "./crates/common/crypto", version = "33.0.0", default-features = false }
-ethrex-metrics = { path = "./crates/blockchain/metrics", version = "33.0.0" }
+ethrex-p2p = { path = "./crates/networking/p2p", version = "35.0.0" }
+ethrex-rpc = { path = "./crates/networking/rpc", version = "35.0.0" }
+ethrex-storage = { path = "./crates/storage", version = "35.0.0" }
+ethrex-vm = { path = "./crates/vm", version = "35.0.0", default-features = false }
+ethrex-levm = { path = "./crates/vm/levm", version = "35.0.0", default-features = false }
+ethrex-trie = { path = "./crates/common/trie", version = "35.0.0" }
+ethrex-rlp = { path = "./crates/common/rlp", version = "35.0.0" }
+ethrex-crypto = { path = "./crates/common/crypto", version = "35.0.0", default-features = false }
+ethrex-metrics = { path = "./crates/blockchain/metrics", version = "35.0.0" }
 ethrex-l2 = { path = "./crates/l2" }
-ethrex-l2-common = { path = "./crates/l2/common", version = "33.0.0" }
-ethrex-sdk = { path = "./crates/l2/sdk", version = "33.0.0" }
+ethrex-l2-common = { path = "./crates/l2/common", version = "35.0.0" }
+ethrex-sdk = { path = "./crates/l2/sdk", version = "35.0.0" }
 ethrex-l2-prover = { path = "./crates/l2/prover" }
 ethrex-prover = { path = "./crates/prover", default-features = false }
 ethrex-guest-program = { path = "./crates/guest-program", default-features = false }
-ethrex-storage-rollup = { path = "./crates/l2/storage", version = "33.0.0" }
+ethrex-storage-rollup = { path = "./crates/l2/storage", version = "35.0.0" }
 ethrex = { path = "./cmd/ethrex" }
-ethrex-l2-rpc = { path = "./crates/l2/networking/rpc", version = "33.0.0" }
+ethrex-l2-rpc = { path = "./crates/l2/networking/rpc", version = "35.0.0" }
 ethrex-monitor = { path = "./tooling/monitor" }
 ethrex-partial = { path = "./tooling/partial" }
 ethrex-fork = { path = "./tooling/fork" }
@@ -152,8 +156,8 @@ libsql = "0.9.10"
 futures = "0.3.31"
 arc-swap = "1.7"
 aligned-sdk = { git = "https://github.com/yetanotherco/aligned_layer", rev = "54ca2471624700536561b6bd369ed9f4d327991e", package = "agg_mode_sdk" }
-spawned-concurrency = "0.8.0"
-spawned-rt = "0.8.0"
+spawned-concurrency = "0.9.2"
+spawned-rt = "0.9.2"
 lambdaworks-crypto = "0.13.0"
 tui-logger = { version = "0.17.3", features = ["tracing-support"] }
 crossbeam = "0.8.4"

@@ -13,7 +13,10 @@ use crate::rlpx::{
     message::RLPxMessage,
     utils::{decode_leading_hashes, snappy_compress, snappy_decompress, snappy_decompress_bounded},
 };
-use crate::snap::constants::BAL_MAX_REQUEST_HASHES;
+use crate::snap::{
+    MAX_SERVE_LOOKUPS,
+    constants::{BAL_MAX_REQUEST_HASHES, BYTECODE_CHUNK_SIZE, NODE_BATCH_SIZE, STORAGE_BATCH_SIZE},
+};
 
 /// Upper bounds on decompressed `AccountRange` (1.5 MiB, 1.5× the 1 MiB request cap) and
 /// `StorageRanges` (1.5 MiB decompressed / 1.78 MiB compressed, aligned with the 1 MiB outgoing
@@ -45,44 +48,50 @@ pub(crate) const CODEC_MAX_PROOF_ELEMENTS: usize = 4_096;
 pub(crate) const CODEC_MAX_STORAGE_PROOF_ELEMENTS: usize = 2_048;
 pub(crate) const CODEC_MAX_PROOF_BYTES: usize = 1024 * 1024;
 pub(crate) const CODEC_MAX_STORAGE_PROOF_BYTES: usize = 256 * 1024;
+/// Most bytecodes accepted in a `ByteCodes`: as many as the longest request sent names.
+pub(crate) const CODEC_MAX_BYTECODES_PER_RESP: usize = BYTECODE_CHUNK_SIZE;
+/// Most nodes accepted in a `TrieNodes`: more than any request sent names.
+pub(crate) const CODEC_MAX_TRIE_NODES_PER_RESP: usize = MAX_SERVE_LOOKUPS;
+const _: () = assert!(
+    CODEC_MAX_TRIE_NODES_PER_RESP >= NODE_BATCH_SIZE
+        && CODEC_MAX_TRIE_NODES_PER_RESP >= STORAGE_BATCH_SIZE
+);
+/// Most pathsets, and most paths in all of them together, accepted in a `GetTrieNodes`. A node
+/// takes two paths when it is the only one asked for of its storage trie, the first naming the
+/// account, so a request for as many nodes as are looked up takes twice that. The rest leaves room
+/// for peers that ask for more than they are served; a request past it is refused, and with it the
+/// peer, where [`decode_leading_hashes`] can just drop what goes unanswered.
+pub(crate) const CODEC_MAX_TRIE_NODE_PATHS: usize = 8 * MAX_SERVE_LOOKUPS;
 
-/// Zero-allocation pre-scan counting RLP list elements up to `max_items`.
-pub(crate) fn count_bounded_rlp_items(
-    list_rlp: &[u8],
-    field_name: &str,
-    max_items: usize,
-) -> Result<usize, RLPDecodeError> {
-    let mut sub = Decoder::new(list_rlp)?;
-    let mut count = 0usize;
-    while !sub.is_done() {
-        if count >= max_items {
-            return Err(RLPDecodeError::Custom(format!(
-                "field '{field_name}' exceeded maximum {max_items} elements"
-            )));
-        }
-        let (_, next_sub) = sub.get_encoded_item_ref()?;
-        count = count.saturating_add(1);
-        sub = next_sub;
-    }
-    sub.finish()?;
-    Ok(count)
-}
-
-/// Decodes the next field as a list of at most `max_items` items. They are counted before any is
-/// decoded, so a longer list is refused without allocating for its items.
-pub(crate) fn decode_bounded_list<'a, T: RLPDecode>(
+/// Decodes the next field as a list of at most `max_lists` lists with at most `max_items` items
+/// in all of them together. Both are counted before any item is decoded, as
+/// [`decode_bounded_list`] does.
+pub(crate) fn decode_bounded_lists<'a, T: RLPDecode>(
     decoder: Decoder<'a>,
     field_name: &str,
+    max_lists: usize,
     max_items: usize,
-) -> Result<(Vec<T>, Decoder<'a>), RLPDecodeError> {
+) -> Result<(Vec<Vec<T>>, Decoder<'a>), RLPDecodeError> {
     let (list_rlp, rest_decoder) = decoder.get_encoded_item_ref()?;
-    let exact_count = count_bounded_rlp_items(list_rlp, field_name, max_items)?;
+    let count = count_bounded_rlp_items(list_rlp, field_name, max_lists)?;
+    let mut scan = Decoder::new(list_rlp)?;
+    let mut total = 0usize;
+    while !scan.is_done() {
+        let (inner_rlp, next_scan) = scan.get_encoded_item_ref()?;
+        total = total.saturating_add(count_bounded_rlp_items(inner_rlp, field_name, max_items)?);
+        if total > max_items {
+            return Err(RLPDecodeError::Custom(format!(
+                "field '{field_name}' exceeded maximum {max_items} elements in total"
+            )));
+        }
+        scan = next_scan;
+    }
     let mut out = Vec::new();
-    out.reserve_exact(exact_count);
+    out.reserve_exact(count);
     let mut sub = Decoder::new(list_rlp)?;
     while !sub.is_done() {
-        let (item, next_sub) = sub.decode_field::<T>(field_name)?;
-        out.push(item);
+        let (inner, next_sub) = decode_bounded_list(sub, field_name, max_items)?;
+        out.push(inner);
         sub = next_sub;
     }
     sub.finish()?;
@@ -193,7 +202,7 @@ use ethrex_rlp::{
     decode::RLPDecode,
     encode::RLPEncode,
     error::{RLPDecodeError, RLPEncodeError},
-    structs::{Decoder, Encoder},
+    structs::{Decoder, Encoder, count_bounded_rlp_items, decode_bounded_list},
 };
 
 // =============================================================================
@@ -320,7 +329,9 @@ impl RLPxMessage for GetStorageRanges {
         let decoder = Decoder::new(&decompressed_data)?;
         let (id, decoder) = decoder.decode_field("request-id")?;
         let (root_hash, decoder) = decoder.decode_field("rootHash")?;
-        let (account_hashes, decoder) = decoder.decode_field("accountHashes")?;
+        // A request may name more accounts than one answer serves; the rest go unanswered.
+        let (account_hashes, decoder) =
+            decode_leading_hashes(decoder, "accountHashes", MAX_SERVE_LOOKUPS)?;
         // Handle empty starting_hash as default (zero hash)
         let (starting_hash, decoder): (Bytes, _) = decoder.decode_field("startingHash")?;
         // A non-empty bound must be a full hash: `H256::from_slice` panics on any other
@@ -414,7 +425,8 @@ impl RLPxMessage for GetByteCodes {
         let decompressed_data = snappy_decompress(msg_data)?;
         let decoder = Decoder::new(&decompressed_data)?;
         let (id, decoder) = decoder.decode_field("request-id")?;
-        let (hashes, decoder) = decoder.decode_field("hashes")?;
+        // A request may name more bytecodes than one answer serves; the rest go unanswered.
+        let (hashes, decoder) = decode_leading_hashes(decoder, "hashes", MAX_SERVE_LOOKUPS)?;
         let (bytes, decoder) = decoder.decode_field("bytes")?;
         decoder.finish()?;
 
@@ -441,7 +453,7 @@ impl RLPxMessage for ByteCodes {
         let decompressed_data = snappy_decompress(msg_data)?;
         let decoder = Decoder::new(&decompressed_data)?;
         let (id, decoder) = decoder.decode_field("request-id")?;
-        let (codes, decoder) = decoder.decode_field("codes")?;
+        let (codes, decoder) = decode_bounded_list(decoder, "codes", CODEC_MAX_BYTECODES_PER_RESP)?;
         decoder.finish()?;
 
         Ok(Self { id, codes })
@@ -470,7 +482,12 @@ impl RLPxMessage for GetTrieNodes {
         let decoder = Decoder::new(&decompressed_data)?;
         let (id, decoder) = decoder.decode_field("request-id")?;
         let (root_hash, decoder) = decoder.decode_field("root_hash")?;
-        let (paths, decoder) = decoder.decode_field("paths")?;
+        let (paths, decoder) = decode_bounded_lists(
+            decoder,
+            "paths",
+            CODEC_MAX_TRIE_NODE_PATHS,
+            CODEC_MAX_TRIE_NODE_PATHS,
+        )?;
         let (bytes, decoder) = decoder.decode_field("bytes")?;
         decoder.finish()?;
 
@@ -502,7 +519,8 @@ impl RLPxMessage for TrieNodes {
         let decompressed_data = snappy_decompress(msg_data)?;
         let decoder = Decoder::new(&decompressed_data)?;
         let (id, decoder) = decoder.decode_field("request-id")?;
-        let (nodes, decoder) = decoder.decode_field("nodes")?;
+        let (nodes, decoder) =
+            decode_bounded_list(decoder, "nodes", CODEC_MAX_TRIE_NODES_PER_RESP)?;
         decoder.finish()?;
 
         Ok(Self { id, nodes })
@@ -652,6 +670,7 @@ impl RLPDecode for StorageSlot {
 mod decode_tests {
     use super::*;
     use crate::rlpx::snap::GetStorageRanges;
+    use crate::rlpx::utils::test_rlp::{list, list_of, message};
     use bytes::Bytes;
 
     fn get_storage_ranges(starting_hash: &[u8], limit_hash: &[u8]) -> Vec<u8> {
@@ -679,6 +698,111 @@ mod decode_tests {
         let ok = GetStorageRanges::decode(&get_storage_ranges(&[], &[0xee; 32])).expect("valid");
         assert_eq!(ok.starting_hash, H256::zero());
         assert_eq!(ok.limit_hash, H256::repeat_byte(0xee));
+    }
+
+    /// Asserts that `result` is the refusal of a list for how many items it has.
+    fn assert_too_many<T: std::fmt::Debug>(result: Result<T, RLPDecodeError>, case: &str) {
+        let error = result.expect_err(case).to_string();
+        assert!(error.contains("exceeded maximum"), "{case}: {error}");
+    }
+
+    /// Lists of lists are held to a number of lists and to a number of items in all of them.
+    #[test]
+    fn bounded_lists_count_lists_and_items_together() {
+        let decode = |lists: &[&[u8]]| {
+            let field = list(lists);
+            let message = list(&[&field]);
+            decode_bounded_lists::<u8>(Decoder::new(&message).unwrap(), "lists", 3, 4)
+                .map(|(lists, _)| lists)
+        };
+        let (none, two, three) = (list(&[]), list(&[&[1, 2]]), list(&[&[1, 2, 3]]));
+        assert_eq!(
+            decode(&[&two, &none, &two]).unwrap(),
+            [vec![1, 2], vec![], vec![1, 2]]
+        );
+        assert_too_many(decode(&[&none, &none, &none, &none]), "lists");
+        assert_too_many(decode(&[&two, &three]), "items");
+        assert_too_many(decode(&[&list(&[&[1; 5]])]), "items of one list");
+        assert!(decode(&[&[1]]).is_err(), "an item that is no list");
+    }
+
+    /// A bytecode, a node or a path takes one byte in a message when empty, and 32 once decoded.
+    /// A message with more of them than any valid one has is refused by their number.
+    #[test]
+    fn a_message_with_too_many_empty_items_is_refused() {
+        let empty = [0x80];
+        let bytecodes = |count| ByteCodes::decode(&message(&[&list_of(count, &empty)]));
+        let accepted = bytecodes(CODEC_MAX_BYTECODES_PER_RESP).unwrap();
+        assert_eq!(accepted.codes.len(), CODEC_MAX_BYTECODES_PER_RESP);
+        assert_too_many(bytecodes(CODEC_MAX_BYTECODES_PER_RESP + 1), "ByteCodes");
+
+        let nodes = |count| TrieNodes::decode(&message(&[&list_of(count, &empty)]));
+        let accepted = nodes(CODEC_MAX_TRIE_NODES_PER_RESP).unwrap();
+        assert_eq!(accepted.nodes.len(), CODEC_MAX_TRIE_NODES_PER_RESP);
+        assert_too_many(nodes(CODEC_MAX_TRIE_NODES_PER_RESP + 1), "TrieNodes");
+
+        const MAX: usize = CODEC_MAX_TRIE_NODE_PATHS;
+        let paths = |pathsets: &[u8]| {
+            let root = H256::zero().encode_to_vec();
+            GetTrieNodes::decode(&message(&[&root, pathsets, &512u64.encode_to_vec()]))
+        };
+        assert_eq!(
+            paths(&list_of(MAX, &[0xc0])).unwrap().paths,
+            vec![Vec::<Bytes>::new(); MAX]
+        );
+        assert_too_many(paths(&list_of(MAX + 1, &[0xc0])), "pathsets");
+        let half = list_of(MAX / 2, &empty);
+        assert_eq!(paths(&list_of(2, &half)).unwrap().paths.len(), 2);
+        assert_too_many(paths(&list_of(1, &list_of(MAX + 1, &empty))), "one pathset");
+        assert_too_many(
+            paths(&list(&[&half, &half, &list(&[&empty])])),
+            "all pathsets",
+        );
+    }
+
+    /// Requests that name more than they are served are still answered: one for a node of each of
+    /// as many storage tries as are looked up, which other clients send, and one for as many
+    /// bytecodes as ethrex itself asks for at once.
+    #[test]
+    fn requests_for_more_than_is_served_are_accepted() {
+        let path = Bytes::from_static(&[0x11; 32]);
+        let request = GetTrieNodes {
+            id: 1,
+            root_hash: H256::zero(),
+            paths: vec![vec![path.clone(), path]; MAX_SERVE_LOOKUPS],
+            bytes: 512,
+        };
+        let mut encoded = Vec::new();
+        request.encode(&mut encoded).unwrap();
+        assert_eq!(GetTrieNodes::decode(&encoded).unwrap().paths, request.paths);
+
+        let hashes = hashes(BYTECODE_CHUNK_SIZE);
+        let request = GetByteCodes {
+            id: 1,
+            hashes: hashes.clone(),
+            bytes: 512,
+        };
+        let mut encoded = Vec::new();
+        request.encode(&mut encoded).unwrap();
+        assert_eq!(
+            GetByteCodes::decode(&encoded).unwrap().hashes,
+            hashes[..MAX_SERVE_LOOKUPS]
+        );
+
+        let request = GetStorageRanges {
+            id: 1,
+            root_hash: H256::zero(),
+            account_hashes: hashes.clone(),
+            starting_hash: H256::zero(),
+            limit_hash: H256([0xff; 32]),
+            response_bytes: 512,
+        };
+        let mut encoded = Vec::new();
+        request.encode(&mut encoded).unwrap();
+        assert_eq!(
+            GetStorageRanges::decode(&encoded).unwrap().account_hashes,
+            hashes[..MAX_SERVE_LOOKUPS]
+        );
     }
 
     #[test]

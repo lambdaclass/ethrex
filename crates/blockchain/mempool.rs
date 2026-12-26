@@ -3753,7 +3753,7 @@ mod tests {
         // leave the original same-nonce tx intact: the replaced tx is removed only
         // after `check_admission` passes, inside the same write lock as the insert
         // (mirroring the frame-tx path), so a rejected fee-bump can't leave the
-        // sender with neither tx (issue #6938 / Codex + Claude review).
+        // sender with neither tx (issue #6938).
         let pool = Mempool::new(10_000);
         let sender = Address::from_low_u64_be(1);
         // Original at nonce 5 (cost 50) and another pending tx at nonce 6 (cost

@@ -78,6 +78,8 @@ After pushing the tag, a CI job will compile the binaries for different architec
 | ethrex-l2-linux-aarch64-gpu| ✅ | ✅ | SP1 - Exec | ✅ |
 | ethrex-l2-macos-aarch64 | ✅ | ✅ | Exec | ❌ |
 
+`ethrex-linux-x86_64` and `ethrex-linux-aarch64` are built with `--features ethrexdb,rocksdb-io-uring`, like the L1 Docker image, with `liburing` linked statically. The release job checks both. The macOS and L2 binaries do not include EthrexDB.
+
 Also, two docker images are built and pushed to the Github Container registry:
 - `ghcr.io/lambdaclass/ethrex:X.Y.Z-rc.W`
 - `ghcr.io/lambdaclass/ethrex:X.Y.Z-rc.W-l2`

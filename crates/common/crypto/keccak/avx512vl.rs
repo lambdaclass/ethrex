@@ -190,7 +190,7 @@ fn store_state(state: &mut State, lanes: [__m128i; 25]) {
 /// `state` must be valid and not aliased for the call, `buf` must be readable for `len` bytes, and
 /// `rate` must be `BLOCK_SIZE` (checked in debug builds only).
 #[target_feature(enable = "avx512f,avx512vl")]
-pub(super) unsafe extern "C" fn absorb(
+pub(super) unsafe extern "sysv64" fn absorb(
     state: *mut State,
     mut buf: *const u8,
     mut len: usize,
@@ -220,7 +220,7 @@ pub(super) unsafe extern "C" fn absorb(
 /// `state` must be valid and not aliased for the call, `out` must be writable for `len` bytes, and
 /// `rate` must be `BLOCK_SIZE` (checked in debug builds only).
 #[target_feature(enable = "avx512f,avx512vl")]
-pub(super) unsafe extern "C" fn squeeze(
+pub(super) unsafe extern "sysv64" fn squeeze(
     state: *mut State,
     mut out: *mut u8,
     mut len: usize,

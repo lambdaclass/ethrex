@@ -22,7 +22,7 @@ use spawned_concurrency::{
     actor,
     error::ActorError,
     protocol,
-    tasks::{Actor, ActorStart as _, Context, Handler, send_after, spawn_listener},
+    tasks::{ActorStart as _, Context, send_after, spawn_listener},
 };
 use std::io;
 use std::sync::Arc;
@@ -95,12 +95,18 @@ impl EthrexMonitor {
         cancellation_token: CancellationToken,
     ) -> Result<(), MonitorError> {
         let widget = EthrexMonitorWidget::new(sequencer_state, store, rollup_store, cfg).await?;
+        let terminal = Arc::new(Mutex::new(setup_terminal()?));
         let monitor = EthrexMonitor {
             widget,
-            terminal: Arc::new(Mutex::new(setup_terminal()?)),
+            terminal: terminal.clone(),
             cancellation_token,
         };
-        monitor.start();
+        if let Err(err) = monitor.start().await {
+            let mut terminal = terminal.lock().await;
+            let _ = restore_terminal(&mut terminal)
+                .inspect_err(|restore_err| error!("Error restoring terminal: {restore_err}"));
+            return Err(err.into());
+        }
         Ok(())
     }
 

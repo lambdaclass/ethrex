@@ -70,6 +70,53 @@ fn open_hybrid_store(path: &Path) -> Store {
     .expect("open ethrexdb hybrid")
 }
 
+/// Checks that `store`, reopened after a clean shutdown at canonical block 4 that sealed nothing
+/// past block 2, executes the blocks in between again, as node startup does, and can then replace
+/// block 4 by a sibling.
+async fn assert_replays_and_reorgs_the_tip(store: &Store, chain: &Blockchain) {
+    assert_eq!(
+        store.reconcile_v2_head_on_startup(false).unwrap(),
+        ethrex_storage::V2StartupReconcileOutcome::ReplayableLag {
+            durable_number: 2,
+            rocks_latest: 4,
+        }
+    );
+    for number in 3..=4 {
+        let block = store.get_block_by_number(number).await.unwrap().unwrap();
+        chain.add_block_pipeline(block, None).expect("replay");
+    }
+    assert_eq!(store.inline_merkle_v2_rollback_floor(), Some(2));
+
+    let parent = store.get_block_header(3).unwrap().expect("header 3");
+    let sibling = build_valid_block(
+        chain,
+        store,
+        &parent,
+        vec![],
+        Address::from_low_u64_be(0x51B),
+    );
+    let sibling_hash = sibling.hash();
+    assert_ne!(
+        store.get_canonical_block_hash_sync(4).unwrap(),
+        Some(sibling_hash)
+    );
+    chain
+        .add_block_pipeline(sibling, None)
+        .expect("execute the sibling of the tip");
+    ethrex_blockchain::fork_choice::apply_fork_choice_with_deep_reorg(
+        chain,
+        sibling_hash,
+        H256::zero(),
+        H256::zero(),
+    )
+    .await
+    .expect("the block that was the tip at shutdown can be replaced");
+    assert_eq!(
+        store.get_canonical_block_hash_sync(4).unwrap(),
+        Some(sibling_hash)
+    );
+}
+
 fn address_from_secret(secret: &SecretKey) -> Address {
     let pubkey = secp256k1::PublicKey::from_secret_key(secp256k1::SECP256K1, secret);
     let uncompressed = pubkey.serialize_uncompressed();
@@ -1507,7 +1554,7 @@ async fn ethrexdb_v6_execution_soundness_forks_bookkeeping_reads_and_checkpoint(
         Some((3, block3a.hash(), block3a.header.state_root))
     );
 
-    // Codex Round 1 Finding #14: Batch state reads bind retained historical v6 roots accurately
+    // Batch state reads bind retained historical v6 roots accurately
     // (must NOT leak head balance from block3a or falsely reject via legacy trie-layer checks).
     let batch_b1 = store
         .get_account_states_batch_by_root(block1.header.state_root, &[recipient_a])
@@ -1571,7 +1618,7 @@ async fn ethrexdb_v6_execution_soundness_forks_bookkeeping_reads_and_checkpoint(
     );
 }
 
-/// Regression test for Codex Round 1 Findings #1, #2, #11:
+/// Regression test for pivot-manifest retry, checkpoint and recovery safety:
 /// - `create_checkpoint` refuses to run while a pivot manifest is pending.
 /// - Retrying `bulk_load_inline_merkle_v2_staged_pivot` after a failed RocksDB finalization
 ///   preserves the original `.prev` generation (never overwriting it with an uncommitted pivot).
@@ -1659,14 +1706,14 @@ async fn pivot_manifest_retry_checkpoint_guard_and_corrupt_prev_safety() {
         )
         .expect("staged pivot P1");
 
-    // Finding #11: create_checkpoint must refuse while pivot manifest is active!
+    // create_checkpoint must refuse while pivot manifest is active!
     let ckpt_dir = dir.path().join("blocked_ckpt");
     assert!(
         store.create_checkpoint(&ckpt_dir).is_err(),
-        "Finding #11: create_checkpoint must reject while pivot installation is in progress"
+        "create_checkpoint must reject while pivot installation is in progress"
     );
 
-    // Finding #2: Attempt 2 retries staged pivot swap to P2 over the pending manifest!
+    // Attempt 2 retries staged pivot swap to P2 over the pending manifest!
     // Must preserve original genesis `.prev`, NOT overwrite it with uncommitted P1.
     let p2_acct = vec![Ok((
         keccak(p2_addr.as_bytes()),
@@ -1694,11 +1741,11 @@ async fn pivot_manifest_retry_checkpoint_guard_and_corrupt_prev_safety() {
     assert_eq!(
         reopened.inline_merkle_v2_head_root(),
         Some(genesis_root),
-        "Finding #2: crash after retried staged pivot must restore original genesis generation"
+        "crash after retried staged pivot must restore original genesis generation"
     );
     drop(reopened);
 
-    // Finding #1: Simulate truncated `.prev` alongside a pending manifest while live
+    // Simulate truncated `.prev` alongside a pending manifest while live
     // `ethrexdb.dat` is still intact genesis -> recovery must discard truncated `.prev` and
     // preserve intact `ethrexdb.dat`!
     std::fs::write(dir.path().join("ethrexdb.dat.prev"), b"truncated").expect("write bad prev");
@@ -1714,7 +1761,7 @@ async fn pivot_manifest_retry_checkpoint_guard_and_corrupt_prev_safety() {
     assert_eq!(
         recovered.inline_merkle_v2_head_root(),
         Some(genesis_root),
-        "Finding #1: truncated .prev must never clobber intact live ethrexdb.dat"
+        "truncated .prev must never clobber intact live ethrexdb.dat"
     );
     assert!(
         !dir.path().join("ethrexdb.dat.prev").exists(),
@@ -4283,7 +4330,7 @@ async fn clean_multi_interval_bulk_storage_skips_rescan_while_dirty_partial_stil
             .upsert_account(clean_hash, clean_acct)
             .expect("upsert clean acct");
         // Seed & then tombstone several target slots in the in-memory overlay (WITHOUT flushing
-        // overlays!) to prove Codex P1 #1 is permanently fixed: `write_storage_batch` MUST flush
+        // overlays!) to prove that `write_storage_batch` MUST flush
         // prior overlay tombstones with a strictly lower `seq` before writing bulk runs so old
         // healing tombstones can NEVER shadow newly downloaded storage values!
         for k in 1u64..=8 {
@@ -4684,7 +4731,7 @@ async fn multi_shard_pipelined_delta_healing_converges_exact_root_across_all_sha
 }
 
 #[tokio::test]
-async fn startup_two_db_reconciler_rewinds_sigkill_gap_and_graceful_shutdown_seals_tip() {
+async fn startup_two_db_reconciler_rewinds_sigkill_gap_and_graceful_shutdown_keeps_reorg_window() {
     let dir = tempfile::tempdir().expect("tempdir");
     let genesis = load_l1_genesis_full();
     let mut store = open_hybrid_store(dir.path());
@@ -4858,21 +4905,20 @@ async fn startup_two_db_reconciler_rewinds_sigkill_gap_and_graceful_shutdown_sea
     drop(chain2);
     drop(reopened);
 
-    // Reopen after graceful shutdown -> 0-block gap (`InSync` at block 4)!
-    let after_clean = open_hybrid_store(dir.path());
+    // Reopen after graceful shutdown: blocks 3 and 4 were left unsealed, and so reorgable.
+    let mut after_clean = open_hybrid_store(dir.path());
+    after_clean
+        .add_initial_state(genesis)
+        .await
+        .expect("reopen after graceful shutdown");
     assert_eq!(
         after_clean
             .inline_merkle_v2_durable_head_block()
             .map(|(n, h, _)| (n, h)),
-        Some((4, b4_hash))
+        Some((2, b2_hash))
     );
-    assert_eq!(
-        after_clean.reconcile_v2_head_on_startup(false).unwrap(),
-        ethrex_storage::V2StartupReconcileOutcome::InSync {
-            block_number: 4,
-            block_hash: b4_hash,
-        }
-    );
+    let chain3 = Blockchain::default_with_store(after_clean.clone());
+    assert_replays_and_reorgs_the_tip(&after_clean, &chain3).await;
 }
 
 #[tokio::test]
@@ -5121,8 +5167,8 @@ async fn fcu_with_unknown_finalized_block_leaves_the_ethrexdb_head_in_place() {
 ///    canonical/safe/finalized pointers cleanly to block 2, replays 3..=4, and imports new block 5.
 /// 2. Subprocess B writes blocks 1..=4 (unsealed above 2), installs a real `SIGTERM` signal
 ///    handler, receives real OS `SIGTERM`, executes graceful `store.shutdown().await`, and exits 0.
-///    On reopen, `durable_head == canonical_head == 4` (0-block gap, `InSync`) and new block 5
-///    executes cleanly.
+///    On reopen, blocks 3..=4 are still canonical and unsealed: they are replayed, block 4 is
+///    reorged, and new block 5 executes cleanly.
 #[cfg(unix)]
 #[tokio::test]
 async fn real_subprocess_sigkill_and_sigterm_crash_recovery_on_ethrexdb() {
@@ -5291,12 +5337,14 @@ async fn real_subprocess_sigkill_and_sigterm_crash_recovery_on_ethrexdb() {
 
         let stdout = child.stdout.take().expect("child stdout");
         let mut reader = BufReader::new(stdout);
+        let mut b2_hash_hex = String::new();
         let mut b4_hash_hex = String::new();
         let mut line = String::new();
         while reader.read_line(&mut line).expect("read stdout") > 0 {
             if let Some(rest) = line.trim().strip_prefix("READY_FOR_SIGTERM:") {
                 let parts: Vec<&str> = rest.split(':').collect();
                 assert_eq!(parts.len(), 2);
+                b2_hash_hex = parts[0].to_string();
                 b4_hash_hex = parts[1].to_string();
                 break;
             }
@@ -5306,6 +5354,7 @@ async fn real_subprocess_sigkill_and_sigterm_crash_recovery_on_ethrexdb() {
             !b4_hash_hex.is_empty(),
             "sigterm_worker must emit READY_FOR_SIGTERM before SIGTERM"
         );
+        let expected_b2: H256 = b2_hash_hex.parse().expect("parse b2 hash");
         let expected_b4: H256 = b4_hash_hex.parse().expect("parse b4 hash");
 
         // Send REAL OS SIGTERM via `kill -TERM <pid>` and wait for graceful exit 0.
@@ -5321,7 +5370,7 @@ async fn real_subprocess_sigkill_and_sigterm_crash_recovery_on_ethrexdb() {
             "sigterm_worker must exit cleanly (0) after graceful flush, got {status:?}"
         );
 
-        // Reopen datadir after real OS SIGTERM: 0-block gap (`InSync` at block 4)!
+        // Reopen datadir after real OS SIGTERM: canonical at block 4, sealed up to block 2.
         let mut reopened = open_hybrid_store(dir.path());
         reopened
             .add_initial_state(genesis.clone())
@@ -5331,18 +5380,16 @@ async fn real_subprocess_sigkill_and_sigterm_crash_recovery_on_ethrexdb() {
             reopened
                 .inline_merkle_v2_durable_head_block()
                 .map(|(n, h, _)| (n, h)),
-            Some((4, expected_b4))
+            Some((2, expected_b2))
         );
         assert_eq!(
-            reopened.reconcile_v2_head_on_startup(false).unwrap(),
-            ethrex_storage::V2StartupReconcileOutcome::InSync {
-                block_number: 4,
-                block_hash: expected_b4,
-            }
+            reopened.get_canonical_block_hash_sync(4).unwrap(),
+            Some(expected_b4)
         );
-
-        // Continue executing brand-new block 5 cleanly with 0 replay!
         let chain = Blockchain::default_with_store(reopened.clone());
+        assert_replays_and_reorgs_the_tip(&reopened, &chain).await;
+
+        // Continue executing brand-new block 5 on the new block 4.
         let parent = reopened.get_block_header(4).unwrap().expect("hdr 4");
         let b5 = build_valid_block(&chain, &reopened, &parent, vec![], fee);
         let b5_hash = b5.hash();

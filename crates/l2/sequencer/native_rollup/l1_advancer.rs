@@ -29,7 +29,7 @@ use spawned_concurrency::{
     actor,
     error::ActorError,
     protocol,
-    tasks::{Actor, ActorRef, ActorStart as _, Context, Handler, send_after},
+    tasks::{ActorRef, ActorStart as _, Context, send_after},
 };
 use tracing::{debug, error, info, warn};
 
@@ -671,7 +671,7 @@ impl NativeL1Advancer {
             blockchain,
             advance_interval_ms,
         );
-        advancer.start()
+        advancer.spawn()
     }
 
     #[started]

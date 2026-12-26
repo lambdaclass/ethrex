@@ -62,4 +62,6 @@ pub enum MonitorError {
     DecodingError(String),
     #[error("Error parsing secret key")]
     FromHexError(#[from] hex::FromHexError),
+    #[error("Failed to start the actor: {0}")]
+    Start(#[from] spawned_concurrency::StartError),
 }
