@@ -44,7 +44,7 @@ jobs:
     strategy:
       fail-fast: false
       # Keep in sync with the `deny` target in the Makefile. Dev-only
-      # workspaces (tooling, tooling/zkevm_bench, levm's revm_comparison) are
+      # workspaces (tooling, tooling/zkevm_bench, tooling/revm_comparison) are
       # not listed: nothing they build ships. The risc0 guest is skipped, as
       # in `make check-cargo-lock`, because its lockfile does not resolve.
       matrix:
