@@ -93,9 +93,42 @@ pub struct VerificationSummary {
     pub sequential_parity_verified: Option<bool>,
 }
 
+/// Diagnostic import pass only. These overlapping timings are not additive.
+#[cfg(feature = "bench-profile")]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct ImportProfile {
+    pub vm_ms: f64,
+    pub read_worker_ms: f64,
+    pub precompile_worker_ms: f64,
+    pub trie_ms: f64,
+    pub trie_drain_ms: f64,
+    pub store_enqueue_ms: f64,
+    pub persist_wait_ms: f64,
+    pub persist_worker_ms: Option<f64>,
+}
+
+#[cfg(feature = "bench-profile")]
+impl ImportProfile {
+    fn take() -> Self {
+        use ethrex_common::bench_profile::*;
+        Self {
+            vm_ms: VM.take_ms(),
+            read_worker_ms: READ.take_ms(),
+            precompile_worker_ms: PRECOMPILE.take_ms(),
+            trie_ms: TRIE.take_ms(),
+            trie_drain_ms: DRAIN.take_ms(),
+            store_enqueue_ms: STORE.take_ms(),
+            persist_wait_ms: 0.0,
+            persist_worker_ms: None,
+        }
+    }
+}
+
 /// Per-block verified timing & consensus-root metrics.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BlockMetrics {
+    #[cfg(feature = "bench-profile")]
+    pub profile: ImportProfile,
     pub block_number: u64,
     pub tx_count: usize,
     pub unique_senders: usize,
@@ -359,6 +392,8 @@ async fn init_store(
 }
 
 struct E2ePassResult {
+    #[cfg(feature = "bench-profile")]
+    profiles: Vec<ImportProfile>,
     pipeline_ms: Vec<f64>,
     fcu_ms: Vec<f64>,
     persistence_drain_ms: f64,
@@ -387,6 +422,13 @@ async fn run_e2e_pass(
     } else {
         sequential_blockchain_options()
     };
+    #[cfg(feature = "bench-profile")]
+    let opts = BlockchainOptions {
+        perf_logs_enabled: true,
+        ..opts
+    };
+    #[cfg(feature = "bench-profile")]
+    let mut profiles = Vec::with_capacity(config.blocks);
     let blockchain = Blockchain::new(opened.store.clone(), opts);
 
     let mut parent_hash = genesis_hash;
@@ -395,6 +437,8 @@ async fn run_e2e_pass(
     let mut state_roots = Vec::with_capacity(config.blocks);
     let mut receipts_roots = Vec::with_capacity(config.blocks);
     let mut persist_epoch_before_measured = opened.store.persistence_error_epoch();
+    #[cfg(feature = "cpu-profile")]
+    let mut profiler = None;
 
     for (idx, item) in blocks.iter().enumerate() {
         if idx == config.warmup_blocks {
@@ -410,6 +454,15 @@ async fn run_e2e_pass(
                 .flush_all_cfs()
                 .with_context(|| format!("warmup durable checkpoint failed in `{pass_label}`"))?;
             persist_epoch_before_measured = opened.store.persistence_error_epoch();
+            #[cfg(feature = "cpu-profile")]
+            if pass_label == "par-e2e" && std::env::var_os("GIGAGAS_FOLDED").is_some() {
+                profiler = Some(
+                    pprof::ProfilerGuardBuilder::default()
+                        .frequency(499)
+                        .blocklist(&["libc", "libgcc", "libpthread", "linux-vdso"])
+                        .build()?,
+                );
+            }
         }
 
         let blk = &item.block;
@@ -417,6 +470,11 @@ async fn run_e2e_pass(
         // Clone owned input block BEFORE starting the timer so measurement excludes harness cloning.
         let blk_owned = blk.clone();
 
+        #[cfg(feature = "bench-profile")]
+        let before = {
+            ImportProfile::take();
+            blockchain.try_persist_stats_snapshot()
+        };
         let t0 = Instant::now();
         let ret = blockchain
             .add_block_pipeline_bal(blk_owned, Some(Arc::clone(&bal)))
@@ -461,6 +519,22 @@ async fn run_e2e_pass(
         parent_hash = blk.hash();
 
         if idx >= config.warmup_blocks {
+            #[cfg(feature = "bench-profile")]
+            {
+                let mut profile = ImportProfile::take();
+                let wait = Instant::now();
+                opened
+                    .store
+                    .wait_for_persistence_idle_since(persist_epoch_before_measured)
+                    .await?;
+                profile.persist_wait_ms = wait.elapsed().as_secs_f64() * 1000.0;
+                if let (Some(old), Some(new)) = (before, blockchain.try_persist_stats_snapshot())
+                    && new.completed_blocks == old.completed_blocks + 1
+                {
+                    profile.persist_worker_ms = Some(new.last_block_persist.as_secs_f64() * 1000.0);
+                }
+                profiles.push(profile);
+            }
             pipeline_ms.push(elapsed_pipeline_ms);
             fcu_ms.push(elapsed_fcu_ms);
         }
@@ -474,6 +548,9 @@ async fn run_e2e_pass(
         .await
         .with_context(|| format!("persistence drain failed in pass `{pass_label}`"))?;
     let persistence_drain_ms = t_drain.elapsed().as_secs_f64() * 1_000.0;
+    #[cfg(feature = "bench-profile")]
+    let persistence_drain_ms =
+        persistence_drain_ms + profiles.iter().map(|p| p.persist_wait_ms).sum::<f64>();
 
     // Force a durable on-disk EthrexDB state checkpoint + column-family flush so durable state
     // write cost is measured explicitly even when `blocks < FCU checkpoint lag (16)`.
@@ -483,6 +560,24 @@ async fn run_e2e_pass(
         .flush_all_cfs()
         .with_context(|| format!("durable checkpoint flush failed in pass `{pass_label}`"))?;
     let durable_checkpoint_ms = t_ckpt.elapsed().as_secs_f64() * 1_000.0;
+
+    #[cfg(feature = "cpu-profile")]
+    if let Some(guard) = profiler {
+        use std::io::Write;
+        let report = guard.report().build()?;
+        drop(guard);
+        ensure!(!report.data.is_empty(), "no CPU samples");
+        let path = std::env::var_os("GIGAGAS_FOLDED").context("missing profile path")?;
+        let mut file = std::io::BufWriter::new(std::fs::File::create_new(path)?);
+        for (stack, count) in report.data {
+            write!(file, "{}", stack.thread_name_or_id().replace(';', "_"))?;
+            for symbol in stack.frames.iter().rev().flat_map(|f| f.iter().rev()) {
+                write!(file, ";{}", symbol.name().replace(';', "_"))?;
+            }
+            writeln!(file, " {count}")?;
+        }
+        file.flush()?;
+    }
 
     let durable_checkpoint_verified = if opened.store.is_inline_merkle_v2() {
         let last_blk = &blocks
@@ -564,6 +659,8 @@ async fn run_e2e_pass(
     }
 
     Ok(E2ePassResult {
+        #[cfg(feature = "bench-profile")]
+        profiles,
         pipeline_ms,
         fcu_ms,
         persistence_drain_ms,
@@ -855,6 +952,8 @@ pub async fn run_workload(config: BenchConfig) -> Result<WorkloadReport> {
         let b_pipeline_ms = e2e.pipeline_ms[i];
         let b_fcu_ms = e2e.fcu_ms[i];
         block_metrics.push(BlockMetrics {
+            #[cfg(feature = "bench-profile")]
+            profile: e2e.profiles[i],
             block_number: item.block.header.number,
             tx_count,
             unique_senders: item.stats.unique_senders,

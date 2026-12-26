@@ -19,6 +19,8 @@ enum CliWorkload {
     Erc20Transfers,
     #[value(name = "mixed-defi")]
     MixedDefi,
+    #[value(name = "sha256")]
+    Sha256,
     #[value(name = "all")]
     All,
 }
@@ -29,6 +31,7 @@ impl CliWorkload {
             CliWorkload::EthTransfers => vec![WorkloadKind::EthTransfers],
             CliWorkload::Erc20Transfers => vec![WorkloadKind::Erc20Transfers],
             CliWorkload::MixedDefi => vec![WorkloadKind::MixedDefi],
+            CliWorkload::Sha256 => vec![WorkloadKind::Sha256],
             CliWorkload::All => WorkloadKind::ALL.to_vec(),
         }
     }

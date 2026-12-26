@@ -70,6 +70,8 @@ pub enum WorkloadKind {
     Erc20Transfers,
     /// Realistic mix of disjoint ETH/ERC-20 transfers plus contended hot AMM pool swaps.
     MixedDefi,
+    /// SHA-256 precompile with distinct inputs. Opt in separately from the original suite.
+    Sha256,
 }
 
 impl WorkloadKind {
@@ -84,6 +86,7 @@ impl WorkloadKind {
             WorkloadKind::EthTransfers => "eth-transfers",
             WorkloadKind::Erc20Transfers => "erc20-transfers",
             WorkloadKind::MixedDefi => "mixed-defi",
+            WorkloadKind::Sha256 => "sha256",
         }
     }
 
@@ -92,6 +95,7 @@ impl WorkloadKind {
         match self {
             WorkloadKind::EthTransfers | WorkloadKind::Erc20Transfers => 0.0,
             WorkloadKind::MixedDefi => 0.25,
+            WorkloadKind::Sha256 => 0.0,
         }
     }
 
@@ -101,6 +105,7 @@ impl WorkloadKind {
             WorkloadKind::EthTransfers => ETH_TRANSFER_GAS_LIMIT,
             WorkloadKind::Erc20Transfers => ERC20_TRANSFER_GAS_LIMIT,
             WorkloadKind::MixedDefi => DEFI_SWAP_GAS_LIMIT,
+            WorkloadKind::Sha256 => 100_000,
         }
     }
 
@@ -111,6 +116,7 @@ impl WorkloadKind {
             WorkloadKind::EthTransfers => 50_000,
             WorkloadKind::Erc20Transfers => 35_000,
             WorkloadKind::MixedDefi => 35_000,
+            WorkloadKind::Sha256 => 12_000,
         }
     }
 }
@@ -644,6 +650,23 @@ pub fn build_block_transactions(
         }
 
         let spec = match workload {
+            WorkloadKind::Sha256 => {
+                ensure!(
+                    conflict_ratio == 0.0,
+                    "sha256 uses a fixed precompile address"
+                );
+                let mut data = vec![0x42; 416];
+                data[..8].copy_from_slice(&(block_index as u64).to_be_bytes());
+                data[8..16].copy_from_slice(&(tx_idx as u64).to_be_bytes());
+                TxSpec {
+                    sender_idx,
+                    nonce,
+                    to: Address::from_low_u64_be(2),
+                    value: U256::zero(),
+                    data,
+                    gas_limit: workload.max_gas_per_tx(),
+                }
+            }
             WorkloadKind::EthTransfers => {
                 let to = if contended {
                     accounts[treasury_idx].address
