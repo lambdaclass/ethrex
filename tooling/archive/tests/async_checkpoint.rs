@@ -19,6 +19,7 @@ use common::{
     full_sync::{FullSync, ServingNode},
     load_genesis, sender_address, sender_key, sign,
 };
+use ethrex::initializers::regenerate_head_state;
 use ethrex_archive::{ArchiveMode, RocksDbArchiveStore};
 use ethrex_blockchain::{
     Blockchain, error::ChainError, fork_choice::apply_fork_choice_with_deep_reorg,
@@ -1200,4 +1201,116 @@ async fn a_reorg_replays_its_branch_although_the_archive_buffer_is_spent() {
     assert_chain_reads_back(&node.store, &chain);
     drop(pause);
     assert_chain_is_archived(node, dir.path(), &chain).await;
+}
+
+/// Restarts `node` after a crash, with its last block no longer what its header says, so that
+/// the start cannot execute it again.
+async fn restart_with_a_broken_tip(node: Node, dir: &Path) -> Node {
+    let headers = node.headers.clone();
+    node.crash().await;
+    let mut node = Node::open(dir, ArchiveMode::Sparse).await;
+    node.headers = headers;
+    let tip = node.head().clone();
+    assert_eq!(
+        node.store.get_latest_block_number().expect("head"),
+        tip.number
+    );
+    let empty = BlockBody {
+        transactions: Vec::new(),
+        ommers: Vec::new(),
+        withdrawals: Some(Vec::new()),
+    };
+    node.store
+        .add_block(Block::new(tip, empty))
+        .await
+        .expect("store");
+    node
+}
+
+/// Goes on as the consensus client makes a node do: a forkchoice update to the block before the
+/// tip, which the node has executed and so does not import again, and then the tip, whole. Checks
+/// that the chain is archived.
+async fn assert_the_chain_is_archived_after_all(node: Node) {
+    let (before, tip) = (node.header(node.head().number - 1), node.head());
+    node.switch_to(before).await;
+    // No checkpoint goes past the last block written since the start, which is this one.
+    let again = node.build(before, tip.number);
+    assert_eq!(again.hash(), tip.hash());
+    node.validate(&again);
+    node.switch_to(tip).await;
+    node.store.wait_for_persistence_idle().await.expect("flush");
+    node.store
+        .checkpoint_inline_merkle_v2_through(tip.hash())
+        .expect("every block has its reverse diff");
+    assert_eq!(
+        (durable(&node.store), node.archived()),
+        (tip.number, Some(tip.number))
+    );
+    node.assert_every_state_reads_back();
+}
+
+/// A start that cannot execute a block again goes back to the last block on disk, and the blocks
+/// it did execute before SHALL be archived like any others once they are canonical again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn blocks_replayed_before_a_failed_one_are_archived_once_canonical_again() {
+    for sealed in [0, 2] {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut node = Node::open(dir.path(), ArchiveMode::Sparse).await;
+        node.advance_to(sealed + 4).await;
+        if sealed > 0 {
+            node.store
+                .checkpoint_inline_merkle_v2_through(node.header(sealed).hash())
+                .expect("checkpoint");
+        }
+        let node = restart_with_a_broken_tip(node, dir.path()).await;
+        regenerate_head_state(&node.store, &node.blockchain)
+            .await
+            .expect("goes back to the block on disk");
+        assert_eq!(node.store.get_latest_block_number().expect("head"), sealed);
+        assert_eq!(node.store.v6_archive_buffer_usage(), (0, 0));
+        assert_the_chain_is_archived_after_all(node).await;
+    }
+}
+
+/// The same SHALL hold when a checkpoint of those blocks is in progress as the start gives up:
+/// it is waited for, and the node goes back to the block it sealed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_replay_goes_back_to_the_block_a_checkpoint_in_progress_seals() {
+    const TIP: BlockNumber = 8;
+    let dir = tempfile::tempdir().expect("temp dir");
+    let mut node = Node::open(dir.path(), ArchiveMode::Sparse).await;
+    node.advance_to(TIP).await;
+    let budget = node.store.v6_archive_buffer_usage().1;
+    let mut blocks = Vec::new();
+    for header in &node.headers[1..TIP as usize] {
+        let block = node.store.get_block_by_hash(header.hash()).await;
+        blocks.push(block.expect("read").expect("stored"));
+    }
+    let node = restart_with_a_broken_tip(node, dir.path()).await;
+    // Close to full a few blocks before the tip, which asks for a checkpoint.
+    node.store.set_v6_archive_buffer_bytes_for_test(budget);
+    node.archive.gate.close();
+    for block in &blocks {
+        node.validate(block);
+    }
+    node.archive.gate.wait_until_held();
+
+    // What a start does once a block fails, with the checkpoint going on for a while.
+    let release = std::thread::spawn({
+        let archive = node.archive.clone();
+        move || {
+            std::thread::sleep(Duration::from_millis(500));
+            archive.gate.open();
+        }
+    });
+    node.store
+        .reconcile_v2_head_on_startup(true)
+        .expect("goes back to the block on disk");
+    release.join().expect("release");
+    let sealed = durable(&node.store);
+    assert!(sealed > 0 && sealed < TIP, "{sealed}");
+    assert_eq!(node.archive.commits().len(), 1);
+    assert_eq!(node.store.get_latest_block_number().expect("head"), sealed);
+    assert_eq!(node.archived(), Some(sealed));
+    assert_the_chain_is_archived_after_all(node).await;
 }
