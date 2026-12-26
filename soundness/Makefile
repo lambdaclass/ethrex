@@ -208,6 +208,14 @@ backend-equiv:
 		full_block_invalid_rejection_parity_ethrexdb_vs_rocksdb; do \
 		grep -Fq "test $$t ... ok" "$$log" || { echo "ERROR: required hybrid_sigkill_crash test did not pass: $$t" >&2; exit 1; }; \
 	done; \
+	$(ETHREXDB_PATH_SANITIZE) ETHREXDB_LIDX=1 cargo test --locked --manifest-path "$(MANIFEST)" -p ethrex-soundness-backend-equiv --test pure_rust_sigkill_and_equiv -- --test-threads=1 | tee "$$log"; \
+	grep -Fq "test result: ok. 3 passed; 0 failed; 1 ignored;" "$$log" || { echo "ERROR: pure_rust_sigkill_and_equiv did not run all 3 expected tests (plus 1 ignored child dispatcher)!" >&2; exit 1; }; \
+	for t in \
+		pure_rust_three_way_metamorphic_equiv_vs_rocksdb_and_hybrid \
+		pure_rust_real_os_sigkill_and_failpoint_reorg_convergence \
+		pure_rust_sst_archival_scale_checkpoint_and_reopen_soundness; do \
+		grep -Fq "test $$t ... ok" "$$log" || { echo "ERROR: required pure_rust_sigkill_and_equiv test did not pass: $$t" >&2; exit 1; }; \
+	done; \
 	$(ETHREXDB_PATH_SANITIZE) env -u SKIP_START_SNAP_SYNC -u SNAP_LIMIT -u SECONDS_PER_BLOCK -u EXECUTE_BATCH_SIZE ETHREXDB_CODE_SLAB=1 ETHREXDB_LIDX=1 MIN_FULL_BLOCKS=1 cargo test --locked --manifest-path "$(MANIFEST)" -p ethrex-soundness-backend-equiv --test snap_sync_metamorphic_equiv -- --test-threads=4 | tee "$$log"; \
 	grep -Fq "test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;" "$$log" || { echo "ERROR: snap_sync_metamorphic_equiv did not run all 4 expected tests!" >&2; exit 1; }; \
 	for t in \
