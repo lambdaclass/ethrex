@@ -91,6 +91,11 @@ pub(crate) struct Place {
 }
 
 impl Place {
+    /// The slot with the price.
+    pub(crate) fn price(&self) -> H256 {
+        self.slot0
+    }
+
     pub(crate) fn new(address: Address, kind: Kind) -> Self {
         let (slot0, [liquidity, ticks, bitmap]) = match kind {
             // One contract holds every V4 pool, in a mapping from id to a struct.

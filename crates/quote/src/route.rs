@@ -222,6 +222,35 @@ impl Route {
     }
 }
 
+/// The most a route may take, by the estimate: a transaction may take 16.8 million.
+pub const MOST_GAS: u64 = 12_000_000;
+
+/// As [`route`], but no larger than [`MOST_GAS`]. Large trades can be worth spreading over so
+/// many pools that no transaction holds them. Then gas counts as dearer until the route fits.
+pub fn route_that_fits(
+    edges: &[Edge],
+    token_in: usize,
+    token_out: usize,
+    amount_in: u128,
+    gas_price: f64,
+    start: &[f64],
+) -> Option<Route> {
+    let mut price = gas_price;
+    loop {
+        let found = route(edges, token_in, token_out, amount_in, price, start)?;
+        if found.gas <= MOST_GAS {
+            return Some(found);
+        }
+        // From a tenth of a basis point for all of that gas.
+        let least = found.amount_out as f64 * 1e-5 / MOST_GAS as f64;
+        price = (price * 2.0).max(least);
+        // By then the gas would be worth as much as the trade.
+        if price > least * 1e5 {
+            return None;
+        }
+    }
+}
+
 /// The best route for `amount_in`. `gas_price` is what a unit of gas costs in output token, so
 /// pools that do not earn theirs are left out; `amount_out` is before that cost. With `amount_in`
 /// zero, this looks for arbitrage that pays in `token_out`, and has no legs if there is none.
@@ -1137,6 +1166,37 @@ mod tests {
         let r = route(&pair(&pools), 0, 1, E18, price(E18 / 100), &[]).unwrap();
         assert_eq!(r.legs.len(), 1);
         assert_eq!(Some(r.amount_out), pools[0].quote(E18, true));
+    }
+
+    #[test]
+    fn large_trades_fit_in_a_transaction() {
+        // Three hundred equal pools: without a price on gas, a trade uses all of them.
+        let pools = vec![V2Pool::new(E18, E18); 300];
+        let edges: Vec<_> = pools
+            .iter()
+            .map(|pool| Edge {
+                pool: AnyPool::V2(pool),
+                token0: 0,
+                token1: 1,
+                gas: 60_000,
+            })
+            .collect();
+        let all = route(&edges, 0, 1, 10 * E18, 0.0, &[]).unwrap();
+        assert!(all.gas > MOST_GAS);
+        let fits = route_that_fits(&edges, 0, 1, 10 * E18, 0.0, &[]).unwrap();
+        assert!(
+            fits.gas <= MOST_GAS && fits.gas > MOST_GAS / 3,
+            "{}",
+            fits.gas
+        );
+        assert!(fits.amount_out < all.amount_out);
+        assert!(fits.amount_out as f64 > all.amount_out as f64 * 0.9);
+        // Small ones stay as they are.
+        let small = &edges[..5];
+        assert_eq!(
+            route(small, 0, 1, E18, 0.0, &[]),
+            route_that_fits(small, 0, 1, E18, 0.0, &[])
+        );
     }
 
     #[test]

@@ -16,6 +16,7 @@ use ethrex_blockchain::vm::{
 };
 use ethrex_common::{
     Address, H160, H256, U256,
+    constants::POST_OSAKA_GAS_LIMIT_CAP,
     types::{AccountUpdate, BlockHeader, Code, GenericTransaction, TxKind},
     utils::keccak,
 };
@@ -68,7 +69,8 @@ static ROUTER: LazyLock<(Address, (H256, Code))> = LazyLock::new(|| {
 
 /// Sends the test when the caller does not say who will send the swap.
 const SOMEONE: Address = H160(hex(b"00000000000000000000000000000000005e11e2"));
-const GAS: u64 = 30_000_000;
+/// The most a transaction may take.
+const GAS: u64 = POST_OSAKA_GAS_LIMIT_CAP;
 /// What a swap takes whatever its route: the transaction, and moving the tokens in and out.
 /// Measured.
 pub const SWAP_GAS: u64 = 90_000;
@@ -313,7 +315,7 @@ impl QuoteEngine {
                         min_out,
                         amount_out,
                         gas,
-                        gas_limit: gas + gas / 2,
+                        gas_limit: (gas + gas / 2).min(GAS),
                         fallback: None,
                         undeployed: bench.undeployed(),
                         lacks,
@@ -354,9 +356,13 @@ impl QuoteEngine {
                 }
             }
             if left_out.len() == before {
-                // They only fail together. Go on without the one that matters least.
-                let smallest = route.legs.iter().min_by_key(|leg| leg.amount_in);
-                left_out.extend(smallest.map(|leg| leg.pool));
+                // They only fail together. Go on without the one that matters least, or without
+                // more of them if it is gas that they lack.
+                let mut legs: Vec<&Leg> = route.legs.iter().collect();
+                legs.sort_unstable_by_key(|leg| leg.amount_in);
+                let short = route.gas + SWAP_GAS > GAS / 4 * 3;
+                let without = if short { legs.len().div_ceil(4) } else { 1 };
+                left_out.extend(legs.iter().take(without).map(|leg| leg.pool));
             }
         }
         Err(SwapError::Failed(reason))
@@ -592,7 +598,8 @@ impl<'a> Bench<'a> {
 
     /// Tries swaps in one pool. `None` if one of the tokens is too odd for that.
     pub fn sampler(&self, pool: &Pool, zero_for_one: bool) -> Option<Sampler> {
-        let (overrides, tx) = self.alone(pool, zero_for_one, MOST).ok()?;
+        let (overrides, mut tx) = self.alone(pool, zero_for_one, MOST).ok()?;
+        tx.gas = Some(SWAP_GAS + SAMPLE_GAS);
         let state = OverlaidVmDatabase::new(self.state.clone(), Arc::new(overrides), self.head);
         let state: DynVmDatabase = Box::new(state);
         Some(Sampler {
@@ -603,6 +610,7 @@ impl<'a> Bench<'a> {
             pool: pool.clone(),
             zero_for_one,
             gas: Vec::new(),
+            left: ALL_SAMPLES_GAS,
         })
     }
 
@@ -736,6 +744,11 @@ impl<'a> Bench<'a> {
     }
 }
 
+/// The most a sample may take. Some pools with hooks take up to 27 million for a large swap,
+/// more than a transaction may, and seconds to try them all.
+const SAMPLE_GAS: u64 = 4_000_000;
+/// What all samples of a pool may take one way: a tenth of a second or so.
+const ALL_SAMPLES_GAS: u64 = 100_000_000;
 /// More than any sample sells.
 const MOST: u128 = u128::MAX >> 1;
 
@@ -750,11 +763,16 @@ pub(crate) struct Sampler {
     zero_for_one: bool,
     /// What each swap took, by input, without what a transaction takes anyway.
     pub gas: Vec<(u128, u32)>,
+    /// The gas left for more samples.
+    left: u64,
 }
 
 impl Sampler {
-    /// What the pool gives for an input. `None` if it refuses.
+    /// What the pool gives for an input. `None` if it refuses, or if this pool had its share.
     pub fn give(&mut self, amount: u128) -> Option<u128> {
+        if self.left == 0 {
+            return None;
+        }
         self.run(amount, false)
     }
 
@@ -767,11 +785,12 @@ impl Sampler {
         self.tx.input = swap_alone(&self.pool, self.zero_for_one, amount)?.1;
         let header = if later { &self.later } else { &self.next };
         let mut vm = Evm::new_from_db_for_l1(Arc::clone(&self.state), Arc::new(NativeCrypto));
-        match vm.simulate_tx_from_generic(&self.tx, header, ExecutionGasCap::Lifted) {
-            Ok(ExecutionResult::Success {
-                output, gas_used, ..
-            }) if output.len() == 32 => {
-                let gas = gas_used.saturating_sub(SWAP_GAS);
+        let done = vm.simulate_tx_from_generic(&self.tx, header, ExecutionGasCap::Lifted);
+        let took = done.as_ref().map_or(0, ExecutionResult::gas_used);
+        self.left = self.left.saturating_sub(took);
+        match done {
+            Ok(ExecutionResult::Success { output, .. }) if output.len() == 32 => {
+                let gas = took.saturating_sub(SWAP_GAS);
                 self.gas
                     .push((amount, u32::try_from(gas).unwrap_or(u32::MAX)));
                 u128::try_from(U256::from_big_endian(&output)).ok()

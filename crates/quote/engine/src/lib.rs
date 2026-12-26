@@ -43,7 +43,8 @@ use ethrex_common::{
     types::{AccountUpdate, BlockHeader, Log},
 };
 use ethrex_quote::{
-    AnyPool, Edge, FluidPool, SampledPool, StablePool, V2Pool, V3Pool, rate, resting_prices, route,
+    AnyPool, Edge, FluidPool, SampledPool, StablePool, V2Pool, V3Pool, rate, resting_prices,
+    route_that_fits,
 };
 pub use ethrex_quote::{Leg, Route, stream};
 use ethrex_storage::{Store, error::StoreError};
@@ -637,7 +638,8 @@ impl Snapshot {
         let (kept, edges) = self.around(asked, left_out)?;
         let [token_in, token_out] = [token_in, token_out].map(|t| self.near(asked, t));
         let resting = &self.resting;
-        let mut route = route(&edges, token_in, token_out, amount_in, gas_price, resting)?;
+        let mut route =
+            route_that_fits(&edges, token_in, token_out, amount_in, gas_price, resting)?;
         for leg in &mut route.legs {
             leg.pool = kept[leg.pool];
         }
@@ -1085,7 +1087,7 @@ impl QuoteEngine {
             let bench = Bench::new(self, &header)?;
             let mut next = NextBlock::after(&self.store, &header)?;
             let probed = &mut known.probed;
-            let fresh = probed.refresh(&bench, &mut next, view, snapshot.number)?;
+            let fresh = probed.refresh(&bench, &mut next, view, snapshot)?;
             sampled = fresh.len();
             found.extend(fresh);
         }

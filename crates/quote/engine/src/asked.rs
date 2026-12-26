@@ -186,9 +186,9 @@ impl QuoteEngine {
             }
         }
         let bench = Bench::new(self, &header)?;
-        let fresh = known
-            .probed
-            .refresh(&bench, &mut next, &view, snapshot.number)?;
+        let now = Snapshot::new(snapshot.number, snapshot.hash, pools, &self.core);
+        let fresh = known.probed.refresh(&bench, &mut next, &view, &now)?;
+        let mut pools = now.pools;
         for pool in fresh {
             pools.retain(|old| identity(old) != identity(&pool));
             pools.push(pool);

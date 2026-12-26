@@ -7,7 +7,7 @@
 
 use crate::{
     AnyPool, Edge, FluidPool, Route, SampledPool, StablePool, V2Pool, V3Pool, fluid::FluidState,
-    route, sampled::Samples, stable::StableState, v3::Fees, v3::Ticks, v3::V3State, wire,
+    route_that_fits, sampled::Samples, stable::StableState, v3::Fees, v3::Ticks, v3::V3State, wire,
 };
 use ruint::aliases::U256;
 use serde::{Deserialize, Serialize};
@@ -355,7 +355,7 @@ impl Book {
             })
             .collect();
         let numbers: Vec<u32> = self.pools.keys().copied().collect();
-        let mut route = route(&edges, token_in, token_out, amount_in, gas_price, &[])?;
+        let mut route = route_that_fits(&edges, token_in, token_out, amount_in, gas_price, &[])?;
         for leg in &mut route.legs {
             leg.pool = numbers[leg.pool] as usize;
         }

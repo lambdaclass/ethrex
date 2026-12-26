@@ -22,7 +22,7 @@ With `--quote.any` the node quotes any token, with nothing to set up. It always 
 - A route goes through those five tokens and the two of the request, never through a token that somebody else asked for.
 - The node follows the 1,000 tokens asked for last, counting two tokens outside the five that are asked for together as one more. A token asked for again after an hour gets its new pools looked up too.
 - The five are looked up against each other and followed always. To have routes go through more tokens, add them with `--quote.pairs`.
-- On a small local chain held in memory, the first request for a token takes about 1 ms more. With 1,000 tokens and 3,005 pools, a block takes 1.7 ms to follow, a route 3 to 7 µs, and memory grows by 32 MB. Mainnet's state is on disk and has more kinds of pool, so expect more there: not measured yet.
+- On mainnet (Ryzen 9 7950X3D, 26 December 2026) the first request for a token took 40 to 90 ms soon after the node started, and 8 to 40 ms later. After that a route takes about 1 ms over HTTP.
 - V4 pools with unusual settings are known by their events. They are only found if they had one in the last 300 blocks before the node started, or since.
 - Anybody can make a token. `quote_swap` runs the swap, so it catches those that take a fee or refuse to be sold. `quote_route` and `quote_exactInput` go by the pools alone.
 
@@ -71,7 +71,8 @@ With `--quote.pairs 0xa0b8…eb48/0xc02a…6cc2,0xa0b8…eb48/0xdac1…1ec7` alo
 - A message holds the difference to the last one sent, whatever happened in between. After a reorg, or when the client was too slow for some blocks, there is nothing to undo and nothing to ask again.
 - `complete` marks the last message of a block. Until then, pools that the node knows by trying swaps in them can be missing.
 - Market makers are left out, as their prices are for one block.
-- On the test chain, a block with one V3 swap is a message of 220 to 270 bytes, and one that adds liquidity is 8 kB.
+- V4 hooks that only pass a swap on to other pools followed here are left out too, or the same money would count twice.
+- On mainnet, with 579 pools followed, the first message of a block came 13 ms after `newHeads` and the complete one after 117 ms (medians of 7 blocks). The start is 1.5 MB. A block takes about 100 kB, nearly all of it for the pools known by trying: a swap in a V3 pool is 130 bytes.
 
 `ethrex_quote::stream::Book` is a client. It takes the messages in, quotes each pool exactly as the node does, and searches routes. It needs no node code. `crates/quote/examples/follow.rs` shows it at work.
 

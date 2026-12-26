@@ -5,20 +5,21 @@
 //! storage those swaps read is watched, and only when some of it changes are they run again.
 
 use crate::{
-    Kind, Pool, QuoteError, State,
+    Kind, Pool, QuoteError, Snapshot, State,
     ask::NextBlock,
     asked::Pairs,
     convert, find,
-    load::{View, read},
+    load::{Place, View, read},
     swap::Bench,
 };
 use ethrex_common::{Address, H256, U256};
 use ethrex_quote::SampledPool;
 use std::{
-    collections::{BTreeMap, VecDeque},
-    sync::Arc,
+    collections::{BTreeMap, HashSet, VecDeque},
+    sync::{Arc, Mutex},
+    time::Instant,
 };
-use tracing::debug;
+use tracing::{debug, trace};
 
 /// Selectors of `asset()` and `decimals()`.
 const ASSET: [u8; 4] = [0x38, 0xd5, 0x2e, 0x0f];
@@ -46,6 +47,8 @@ struct Source {
     /// The pool, with its last curve if it has one.
     pool: Pool,
     works: bool,
+    /// It goes by the state of other pools that are followed.
+    leans: bool,
     /// The storage the samples read, and what was there.
     watched: BTreeMap<(Address, H256), U256>,
     /// The outcome changes with time alone.
@@ -85,6 +88,7 @@ impl Known {
                 state: State::Unknown,
             },
             works: false,
+            leans: false,
             watched: BTreeMap::new(),
             restless: true,
             sampled_at: None,
@@ -161,16 +165,20 @@ impl Known {
         bench: &Bench,
         next: &mut NextBlock,
         view: &View,
-        number: u64,
+        snapshot: &Snapshot,
     ) -> Result<Vec<Pool>, QuoteError> {
+        let number = snapshot.number;
+        let others = &Others::new(snapshot);
         let mut stale = Vec::new();
         for source in &mut self.sources {
             let holds = match source.sampled_at {
                 None => false,
+                // This does not change with the pools it goes through.
+                Some(at) if source.leans => number.abs_diff(at) < REST,
                 Some(_) if source.works => !source.restless,
                 Some(at) => number.abs_diff(at) < REST,
             };
-            if !holds || !source.unchanged(view)? {
+            if !holds || !source.leans && !source.unchanged(view)? {
                 stale.push(source);
             }
         }
@@ -181,17 +189,26 @@ impl Known {
                 source.decimals = Some(tokens.map(|token| next.decimals(token).unwrap_or(18)));
             }
         }
-        let share = stale.len().div_ceil(THREADS).max(1);
+        // Some take a hundred times longer than others, so each thread takes the next one left.
+        let queue = Mutex::new(stale.iter_mut());
+        let next_left = || queue.lock().unwrap_or_else(|e| e.into_inner()).next();
         std::thread::scope(|scope| {
-            let threads: Vec<_> = stale
-                .chunks_mut(share)
-                .map(|sources| {
-                    scope.spawn(move || {
-                        let mut sources = sources.iter_mut();
-                        sources.try_for_each(|source| source.sample(bench, view))
-                    })
-                })
-                .collect();
+            let work = || {
+                while let Some(source) = next_left() {
+                    let started = Instant::now();
+                    source.sample(bench, view, others)?;
+                    let (pool, took) = (&source.pool, started.elapsed());
+                    let State::Sampled(curve) = &pool.state else {
+                        trace!(kind = ?pool.kind, address = ?pool.address, ?took, "Refused");
+                        continue;
+                    };
+                    let samples = curve.samples().points.map(|points| points.len());
+                    let restless = source.restless;
+                    trace!(kind = ?pool.kind, address = ?pool.address, ?samples, restless, ?took, "Sampled");
+                }
+                Ok::<_, QuoteError>(())
+            };
+            let threads: Vec<_> = (0..THREADS).map(|_| scope.spawn(work)).collect();
             for thread in threads {
                 thread.join().map_err(|_| QuoteError::Panicked)??;
             }
@@ -215,8 +232,28 @@ impl Source {
         Ok(true)
     }
 
-    fn sample(&mut self, bench: &Bench, view: &View) -> Result<(), QuoteError> {
-        let (state, samples, restless) = trace(bench, &self.pool, self.decimals.unwrap_or([18; 2]));
+    /// Whether swaps of these sizes read other pools that are followed.
+    fn leans_on(&self, bench: &Bench, others: &Others, amounts: [u128; 2]) -> bool {
+        let sides = [true, false].into_iter().zip(amounts);
+        matches!(self.pool.kind, Kind::V4 { .. })
+            && sides.into_iter().any(|(zero_for_one, amount)| {
+                let reads = bench.reads(&self.pool, zero_for_one, amount);
+                others.any_in(&self.pool, &reads)
+            })
+    }
+
+    fn sample(&mut self, bench: &Bench, view: &View, others: &Others) -> Result<(), QuoteError> {
+        let decimals = self.decimals.unwrap_or([18; 2]);
+        // Some hooks hold nothing, and send each swap on through pools that routes use anyway.
+        // Counting both would count the same money twice.
+        self.leans = self.leans_on(bench, others, decimals.map(|n| 10u128.saturating_pow(n)));
+        if self.leans {
+            self.works = false;
+            self.watched.clear();
+            self.pool.state = State::Unknown;
+            return Ok(());
+        }
+        let (state, samples, restless) = trace(bench, &self.pool, decimals);
         // What the smallest and the largest swaps read. The rest read something in between.
         let mut reads = Vec::new();
         for (side, samples) in samples.iter().enumerate() {
@@ -242,6 +279,41 @@ impl Source {
         self.works = matches!(state, State::Sampled(_));
         self.pool.state = state;
         Ok(())
+    }
+}
+
+/// Where the other pools followed keep their prices.
+struct Others(HashSet<(Address, Option<H256>)>);
+
+impl Others {
+    fn new(snapshot: &Snapshot) -> Self {
+        // Vaults and converters are left out: others read them for their rate, which swaps in
+        // them do not move.
+        let moved = |pool: &&Pool| !matches!(pool.kind, Kind::Vault | Kind::Converter(_));
+        let pools = snapshot.pools.iter().filter(moved);
+        Self(pools.map(Self::place).collect())
+    }
+
+    /// The contract, and for V4, whose pools share one, the slot with the price.
+    fn place(pool: &Pool) -> (Address, Option<H256>) {
+        let slot = match pool.kind {
+            Kind::V4 { .. } => Some(Place::new(pool.address, pool.kind).price()),
+            _ => None,
+        };
+        (pool.address, slot)
+    }
+
+    /// Whether something read is another pool's than this one's. Tokens can be pools too, such
+    /// as vaults, but those read here are its own.
+    fn any_in(&self, pool: &Pool, reads: &[(Address, H256)]) -> bool {
+        let own = Self::place(pool);
+        let mut reads = reads
+            .iter()
+            .filter(|(address, _)| ![pool.token0, pool.token1].contains(address));
+        reads.any(|(address, slot)| {
+            let at = (*address, Some(*slot));
+            at != own && (self.0.contains(&at) || self.0.contains(&(*address, None)))
+        })
     }
 }
 
@@ -359,6 +431,47 @@ impl NextBlock {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tells_pools_that_go_through_others() {
+        use crate::Exchange;
+        let token = Address::from_low_u64_be;
+        let pool = |address: Address, kind| Pool {
+            address,
+            token0: token(1),
+            token1: token(2),
+            kind,
+            state: State::Unknown,
+        };
+        let v3 = Kind::V3 {
+            exchange: Exchange::Uniswap,
+            fee: 500,
+            spacing: 10,
+        };
+        let v4 = |id| Kind::V4 {
+            id: H256::from_low_u64_be(id),
+            fee: 0,
+            spacing: 1,
+            hooks: token(7),
+        };
+        let manager = crate::V4_MANAGER;
+        let price = |id| Place::new(manager, v4(id)).price();
+        let pools = vec![
+            pool(token(10), v3),
+            pool(token(11), Kind::Vault),
+            pool(manager, v4(20)),
+            pool(manager, v4(21)),
+        ];
+        let others = Others::new(&Snapshot::new(1, H256::zero(), pools, &[]));
+        let hooked = pool(manager, v4(20));
+        let any =
+            |address, slot| others.any_in(&hooked, &[(token(9), H256::zero()), (address, slot)]);
+        assert!(any(token(10), H256::zero()) && any(manager, price(21)));
+        // Its own price, a pool not followed, its hook, its token, and a rate.
+        assert!(!any(manager, price(20)) && !any(manager, price(22)));
+        assert!(!any(token(7), H256::zero()) && !any(token(1), H256::zero()));
+        assert!(!any(token(11), H256::zero()));
+    }
 
     #[test]
     fn explores_up_to_what_fits() {

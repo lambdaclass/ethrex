@@ -99,7 +99,15 @@ impl SampledPool {
     pub fn with_gas(mut self, gas: [Vec<(u128, u32)>; 2]) -> Self {
         for (curve, mut gas) in self.curves.iter_mut().zip(gas) {
             gas.sort_unstable();
-            curve.gas = gas;
+            // Where the next one took the same, it says all: see [`Self::gas`].
+            let mut kept: Vec<(u128, u32)> = Vec::new();
+            for sample in gas {
+                if kept.last().is_some_and(|last| last.1 == sample.1) {
+                    kept.pop();
+                }
+                kept.push(sample);
+            }
+            curve.gas = kept;
         }
         self
     }
@@ -218,6 +226,20 @@ mod tests {
                 .collect()
         };
         SampledPool::new([samples(true), samples(false)]).unwrap()
+    }
+
+    #[test]
+    fn gas_is_that_of_the_next_larger_input_tried() {
+        let points = || vec![(100, 100)];
+        let gas = vec![(1, 5), (2, 5), (4, 5), (8, 7), (16, 5), (32, 5)];
+        let pool = SampledPool::new([points(), points()]).unwrap();
+        let pool = pool.with_gas([gas.clone(), vec![]]);
+        for amount in 0..40 {
+            let next = gas.iter().find(|g| g.0 >= amount).or(gas.last());
+            assert_eq!(pool.gas(amount, true), next.unwrap().1, "{amount}");
+        }
+        assert_eq!(pool.samples().gas[0].len(), 3);
+        assert_eq!(pool.gas(9, false), 0);
     }
 
     #[test]
