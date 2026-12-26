@@ -119,6 +119,7 @@ Start with a fresh datadir: an existing non-archive database cannot be converted
 | `--archive.trie-stride` | `4096` for a new sparse archive | Sparse checkpoint interval in blocks; minimum `1`, immutable after creation, sparse only |
 | `--archive.bulk-ingest` | `false` | Writes large archive commits as sorted SST files ingested into RocksDB instead of through its WAL |
 | `--archive.datadir` | `<effective-datadir>/archive` | Overrides the archive location |
+| `--archive.detach` | `false` | Opens the database of an archive node without `--archive`, which is refused otherwise, and gives its archive up for good |
 
 `--datadir` appends the network name: `--datadir ./archive-data --network sepolia`
 uses `./archive-data/sepolia`, with its archive at `./archive-data/sepolia/archive`.

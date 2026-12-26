@@ -106,7 +106,8 @@ pub use archive_checkpoint::DiskSnapshot;
 pub use archive_support::{
     ARCHIVE_COMMIT_BATCH_LAYERS, ARCHIVE_COMMIT_BATCH_MAX_KEYS, CheckpointCounts,
     DEFAULT_ROCKSDB_BOTTOMMOST_ZSTD_LEVEL, FullSyncHeadersCheckpoint, IntermediateStateRoots,
-    StateHistorySkipGuard, StateTries, read_disk_edge_block, rocksdb_bottommost_zstd_level,
+    MissingArchive, StateHistorySkipGuard, StateTries, read_disk_edge_block,
+    rocksdb_bottommost_zstd_level,
 };
 pub use backend::read_only::ReadOnlyBackend;
 #[cfg(feature = "ethrexdb")]
@@ -134,8 +135,8 @@ pub use store::{
     VerifiedSlotLookup, VerifiedStorageOwner, acquire_rocksdb_native_lock_guard,
     code_cache_size_for, default_rocksdb_block_cache_size, detected_memory_limit_bytes,
     encode_code, ethrexdb_flat_state_cache_budget_for, flat_state_cache_budget_for,
-    has_canonical_block_1_body_read_only, has_valid_db, hash_address, hash_key, host_memory_info,
-    inspect_db_identity_read_only, inspect_db_schema_version_read_only,
+    has_archive_read_only, has_canonical_block_1_body_read_only, has_valid_db, hash_address,
+    hash_key, host_memory_info, inspect_db_identity_read_only, inspect_db_schema_version_read_only,
     inspect_rocksdb_identity_components_read_only, inspect_rocksdb_identity_ignoring_schema_file,
     is_rocksdb_structural_remnant_error, memory_limit_bytes, mentions_exact_lock_path,
     mentions_lock_status_text, read_chain_id_from_db,

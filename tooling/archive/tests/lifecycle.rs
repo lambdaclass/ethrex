@@ -634,8 +634,15 @@ async fn archive_behind_the_database_is_refused() {
     drop(_archive);
 
     // Commit more blocks with no archive attached.
-    let plain = Store::new(dir.path().join("db"), ethrex_storage::EngineType::RocksDB)
-        .expect("open without archive");
+    let plain = Store::new_with_config(
+        dir.path().join("db"),
+        ethrex_storage::EngineType::RocksDB,
+        ethrex_storage::StoreConfig {
+            missing_archive: ethrex_storage::MissingArchive::Detach,
+            ..ethrex_storage::StoreConfig::with_rocksdb_block_cache_size(64 * 1024 * 1024)
+        },
+    )
+    .expect("open without archive");
     let edge = plain.disk_edge_block().expect("edge").expect("committed");
     for n in (edge + 1)..=FIRST_BATCH {
         let parent = headers[(n - 1) as usize].clone();

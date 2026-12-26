@@ -58,6 +58,10 @@ pub enum StoreError {
         "Cannot migrate the database: its version is unavailable, which means it predates versioning and migrations. A full resync (removedb) is required."
     )]
     NotFoundDBVersion,
+    #[error(
+        "this database has an archive, which would miss every block executed without it: open it with --archive, and --archive.datadir if the archive is elsewhere, or pass --archive.detach to give the archive up for good"
+    )]
+    ArchiveNotAttached,
     #[error("Incompatible DB Version: found v{found}, expected v{expected}")]
     IncompatibleDBVersion { found: u64, expected: u64 },
     #[error("Migration from v{from} to v{to} failed: {reason}")]

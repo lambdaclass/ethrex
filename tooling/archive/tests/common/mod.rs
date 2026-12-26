@@ -25,8 +25,8 @@ use ethrex_common::{
 };
 use ethrex_rlp::{decode::RLPDecode, encode::RLPEncode};
 use ethrex_storage::{
-    ArchiveBackend, ArchiveCommitLayer, EngineType, HistoricalStateView, StateView, Store,
-    StoreConfig, UpdateBatch, api::StorageReadView, error::StoreError, store::AccountProof,
+    ArchiveBackend, ArchiveCommitLayer, EngineType, HistoricalStateView, MissingArchive, StateView,
+    Store, StoreConfig, UpdateBatch, api::StorageReadView, error::StoreError, store::AccountProof,
 };
 use ethrex_trie::{Node, Trie};
 
@@ -56,6 +56,15 @@ pub fn open_store(dir: &Path, mode: ArchiveMode) -> (Store, Arc<RocksDbArchiveSt
     let store = Store::new_with_config(dir.join("db"), EngineType::RocksDB, config)
         .expect("open main store");
     (store, archive)
+}
+
+/// Opens the database of an archive node without its archive, as the tools that only read it, or
+/// bring it a new archive, do.
+pub fn without_archive() -> StoreConfig {
+    StoreConfig {
+        missing_archive: MissingArchive::Allow,
+        ..StoreConfig::with_rocksdb_block_cache_size(TEST_BLOCK_CACHE)
+    }
 }
 
 /// The real archive, recording every commit the store hands it: per commit, each block's

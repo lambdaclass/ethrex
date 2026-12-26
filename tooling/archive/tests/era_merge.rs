@@ -264,5 +264,5 @@ fn era_seams_are_checked() {
 }
 
 fn open_store(path: &std::path::Path) -> Result<Store, ethrex_storage::error::StoreError> {
-    Store::new(path, EngineType::RocksDB)
+    Store::new_with_config(path, EngineType::RocksDB, common::without_archive())
 }
