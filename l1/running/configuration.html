@@ -34,7 +34,7 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-fc9721ea.js";
+            window.path_to_searchindex_js = "../../searchindex-34cc93c9.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="../../toc-964adcf2.js"></script>
@@ -209,7 +209,7 @@
 <tbody>
 <tr><td><code>[node]</code></td><td><code>network</code>, <code>datadir</code>, <code>dev</code>, <code>log_level</code>, <code>log_color</code>, <code>log_dir</code>, <code>no_migrate</code>, <code>skip_genesis_validation</code>, <code>precompute_witnesses</code>, <code>max_reorg_depth</code></td><td>Also includes benchmarking/debug toggles (<code>no_precompile_cache</code>, <code>no_bal_*</code>).</td></tr>
 <tr><td><code>[mempool]</code></td><td><code>max_size</code>, <code>min_tip</code>, <code>private</code>, <code>price_bump</code>, <code>blob_price_bump</code>, <code>gap_admit_occupancy_threshold</code>, <code>max_queued_txs_per_account</code></td><td><code>gap_admit_occupancy_threshold</code> must be in <code>0..=100</code>.</td></tr>
-<tr><td><code>[storage]</code></td><td><code>backend</code>, <code>rocksdb_block_cache_size</code>, <code>code_cache_size</code></td><td><code>backend</code> accepts <code>"ethrexdb"</code> or <code>"rocksdb"</code>; see <a href="#storage-backend">Storage backend</a>.</td></tr>
+<tr><td><code>[storage]</code></td><td><code>backend</code>, <code>rocksdb_block_cache_size</code>, <code>code_cache_size</code></td><td><code>backend</code> accepts <code>"ethrexdb"</code>, <code>"ethrexdb-pure"</code> (opt-in zero-RocksDB pure-Rust; pins <code>snap_version = "auto"</code> to <code>snap/1</code> and rejects explicit <code>"2"</code>), or <code>"rocksdb"</code>; see <a href="#storage-backend">Storage backend</a>.</td></tr>
 <tr><td><code>[storage.ethrexdb]</code></td><td><code>cache_bytes</code>, <code>workers</code>, <code>io_backend</code>, <code>direct_io</code>, <code>code_slab</code>, <code>code_slab_path</code>, <code>lidx</code>, <code>auto_sflt</code>, <code>sflt_path</code>, <code>pin_base_snapshot</code>, <code>flat_cache_mib</code>, <code>tight_stream</code>, <code>ira_arena</code></td><td>Overridden by explicit <code>ETHREXDB_*</code> / <code>ETHREX_IRA_ARENA</code> env vars; <code>io_backend</code> accepts <code>"posix"</code>, <code>"uring-buffered"</code>, or <code>"uring-direct"</code>.</td></tr>
 <tr><td><code>[storage.self_heal]</code></td><td><code>auto_reset_on_mismatch</code>, <code>auto_reset_on_corrupt</code>, <code>max_boot_failures</code>, <code>data_epoch</code></td><td>Overridden by explicit <code>ETHREX_AUTO_RESET_*</code> / <code>ETHREX_MAX_BOOT_FAILURES</code> / <code>ETHREX_DATA_EPOCH</code> env vars; <code>max_boot_failures &gt;= 1</code>.</td></tr>
 <tr><td><code>[sync]</code></td><td><code>mode</code>, <code>snap_version</code>, <code>history_chain</code>, <code>history_transactions</code></td><td><code>snap_version</code> accepts <code>"auto"</code> (default), <code>"1"</code>, or <code>"2"</code>, and is overridden by <code>--snap-version</code> / <code>ETHREX_SNAP_VERSION</code>; <code>history_chain</code> accepts <code>"off"</code>, <code>"postmerge"</code>, <code>"all"</code>, or a block number.</td></tr>

@@ -54,9 +54,10 @@ gap_admit_occupancy_threshold = 90
 max_queued_txs_per_account = 64
 
 [storage]
-# Storage backend engine: "ethrexdb" or "rocksdb".
+# Storage backend engine: "ethrexdb", "ethrexdb-pure", or "rocksdb".
 # Omit to keep the backend of an existing datadir. A new one then uses `ethrexdb` for L1 snap sync on
 # Linux builds with `--features ethrexdb` (release binaries and Docker images), `rocksdb` otherwise.
+# Use `"ethrexdb-pure"` for the opt-in zero-RocksDB pure-Rust backend (EthrexDB v6 + pure-Rust `chain_history/`; pins auto snap sync to `snap/1` and rejects explicit `snap_version = "2"`).
 # backend = "ethrexdb"
 # RocksDB shared block cache size in bytes (only applies when using RocksDB; omit for auto-sizing).
 # rocksdb_block_cache_size = 4294967296
@@ -74,7 +75,7 @@ max_queued_txs_per_account = 64
 # io_backend = "uring-buffered"
 # Request `O_DIRECT` `io_uring` on Linux (cannot conflict with `io_backend`).
 # direct_io = false
-# Enable/disable the EthrexDB bytecode slab (disabled on fresh datadirs unless enabled here, via ETHREXDB_CODE_SLAB=1, or an existing ethrexdb.code slab is present).
+# Enable/disable the EthrexDB bytecode slab (on hybrid `ethrexdb`, disabled on fresh datadirs unless enabled here, via ETHREXDB_CODE_SLAB=1, or an existing ethrexdb.code slab is present; on `ethrexdb-pure`, enabled by default unless explicitly set to `false`).
 # code_slab = true
 # Optional external bytecode slab file path (must lie outside the datadir).
 # code_slab_path = "/var/lib/ethrex-code/code.slab"

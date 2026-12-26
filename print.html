@@ -35,7 +35,7 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-fc9721ea.js";
+            window.path_to_searchindex_js = "searchindex-34cc93c9.js";
         </script>
         <!-- Start loading toc.js asap -->
         <script src="toc-964adcf2.js"></script>
@@ -1680,7 +1680,7 @@ docker compose up
 <tbody>
 <tr><td><code>[node]</code></td><td><code>network</code>, <code>datadir</code>, <code>dev</code>, <code>log_level</code>, <code>log_color</code>, <code>log_dir</code>, <code>no_migrate</code>, <code>skip_genesis_validation</code>, <code>precompute_witnesses</code>, <code>max_reorg_depth</code></td><td>Also includes benchmarking/debug toggles (<code>no_precompile_cache</code>, <code>no_bal_*</code>).</td></tr>
 <tr><td><code>[mempool]</code></td><td><code>max_size</code>, <code>min_tip</code>, <code>private</code>, <code>price_bump</code>, <code>blob_price_bump</code>, <code>gap_admit_occupancy_threshold</code>, <code>max_queued_txs_per_account</code></td><td><code>gap_admit_occupancy_threshold</code> must be in <code>0..=100</code>.</td></tr>
-<tr><td><code>[storage]</code></td><td><code>backend</code>, <code>rocksdb_block_cache_size</code>, <code>code_cache_size</code></td><td><code>backend</code> accepts <code>"ethrexdb"</code> or <code>"rocksdb"</code>; see <a href="#storage-backend-1">Storage backend</a>.</td></tr>
+<tr><td><code>[storage]</code></td><td><code>backend</code>, <code>rocksdb_block_cache_size</code>, <code>code_cache_size</code></td><td><code>backend</code> accepts <code>"ethrexdb"</code>, <code>"ethrexdb-pure"</code> (opt-in zero-RocksDB pure-Rust; pins <code>snap_version = "auto"</code> to <code>snap/1</code> and rejects explicit <code>"2"</code>), or <code>"rocksdb"</code>; see <a href="#storage-backend-1">Storage backend</a>.</td></tr>
 <tr><td><code>[storage.ethrexdb]</code></td><td><code>cache_bytes</code>, <code>workers</code>, <code>io_backend</code>, <code>direct_io</code>, <code>code_slab</code>, <code>code_slab_path</code>, <code>lidx</code>, <code>auto_sflt</code>, <code>sflt_path</code>, <code>pin_base_snapshot</code>, <code>flat_cache_mib</code>, <code>tight_stream</code>, <code>ira_arena</code></td><td>Overridden by explicit <code>ETHREXDB_*</code> / <code>ETHREX_IRA_ARENA</code> env vars; <code>io_backend</code> accepts <code>"posix"</code>, <code>"uring-buffered"</code>, or <code>"uring-direct"</code>.</td></tr>
 <tr><td><code>[storage.self_heal]</code></td><td><code>auto_reset_on_mismatch</code>, <code>auto_reset_on_corrupt</code>, <code>max_boot_failures</code>, <code>data_epoch</code></td><td>Overridden by explicit <code>ETHREX_AUTO_RESET_*</code> / <code>ETHREX_MAX_BOOT_FAILURES</code> / <code>ETHREX_DATA_EPOCH</code> env vars; <code>max_boot_failures &gt;= 1</code>.</td></tr>
 <tr><td><code>[sync]</code></td><td><code>mode</code>, <code>snap_version</code>, <code>history_chain</code>, <code>history_transactions</code></td><td><code>snap_version</code> accepts <code>"auto"</code> (default), <code>"1"</code>, or <code>"2"</code>, and is overridden by <code>--snap-version</code> / <code>ETHREX_SNAP_VERSION</code>; <code>history_chain</code> accepts <code>"off"</code>, <code>"postmerge"</code>, <code>"all"</code>, or a block number.</td></tr>
@@ -16001,7 +16001,7 @@ P2P options:
           [default: snap]
 
       --snap-version &lt;SNAP_VERSION&gt;
-          One of "auto" (default), "1" or "2". "auto" uses snap/2 once Amsterdam is active and a snap/2 peer connects, and snap/1 otherwise. "1" always uses snap/1 with trie healing, even after Amsterdam. "2" always uses snap/2 and fails the sync cycle, to be retried, instead of falling back to snap/1. Only applies with --syncmode snap.
+          One of "auto" (default), "1" or "2". "auto" uses snap/2 once Amsterdam is active and a snap/2 peer connects, and snap/1 otherwise (on `ethrexdb-pure`, "auto" constrains to snap/1 and explicit "2" is rejected). "1" always uses snap/1 with trie healing, even after Amsterdam. "2" always uses snap/2 and fails the sync cycle, to be retried, instead of falling back to snap/1. Only applies to sync negotiation with --syncmode snap (except explicit "2" rejection on `ethrexdb-pure`).
           
           [env: ETHREX_SNAP_VERSION=]
           [default: auto]
@@ -16085,10 +16085,10 @@ P2P options:
 
 Storage options:
       --storage-backend &lt;BACKEND&gt;
-          Storage backend engine (`rocksdb` or `ethrexdb`). When omitted, an existing datadir keeps the backend it was created with, and a new one uses `ethrexdb` for L1 snap sync on Linux builds compiled with `--features ethrexdb` (the release binaries and Docker images) and `rocksdb` otherwise. A backend that does not match the existing datadir is refused, and nothing is deleted unless `ETHREX_AUTO_RESET_ON_MISMATCH=1` is set. `ethrexdb` requires building with `--features ethrexdb` and is currently supported for L1 nodes only.
+          Storage backend engine (`rocksdb`, `ethrexdb`, or `ethrexdb-pure`). When omitted, an existing datadir keeps the backend it was created with, and a new one uses `ethrexdb` for L1 snap sync on Linux builds compiled with `--features ethrexdb` (the release binaries and Docker images) and `rocksdb` otherwise. A backend that does not match the existing datadir is refused, and nothing is deleted unless `ETHREX_AUTO_RESET_ON_MISMATCH=1` is set. `ethrexdb-pure` is the opt-in zero-RocksDB pure-Rust backend (EthrexDB v6 + pure-Rust chain history). Selecting `ethrexdb` or `ethrexdb-pure` requires building with `--features ethrexdb` and is currently supported for L1 nodes only.
           
           [env: ETHREX_STORAGE_BACKEND=]
-          [possible values: rocksdb, ethrexdb]
+          [possible values: rocksdb, ethrexdb, ethrexdb-pure]
 
       --rocksdb.block-cache-size &lt;BYTES&gt;
           RocksDB shared block cache size in bytes, the effective ceiling on RocksDB's resident memory. Defaults to 40% of the memory available to the process (physical or cgroup limit, whichever is lower), clamped to 512 MiB..=12 GiB (..=8.5 GiB when that memory is 8 to 32 GiB; separately, the flat state cache defaults to 2 GiB on 8..&lt;28 GiB hosts, 3 GiB on 28..=32 GiB hosts, and 4 GiB on &gt;32 GiB hosts); where no limit can be detected (no readable /proc, e.g. outside Linux) it defaults to the 12 GiB ceiling.
@@ -16331,7 +16331,7 @@ P2P options:
           [default: snap]
 
       --snap-version &lt;SNAP_VERSION&gt;
-          One of "auto" (default), "1" or "2". "auto" uses snap/2 once Amsterdam is active and a snap/2 peer connects, and snap/1 otherwise. "1" always uses snap/1 with trie healing, even after Amsterdam. "2" always uses snap/2 and fails the sync cycle, to be retried, instead of falling back to snap/1. Only applies with --syncmode snap.
+          One of "auto" (default), "1" or "2". "auto" uses snap/2 once Amsterdam is active and a snap/2 peer connects, and snap/1 otherwise (on `ethrexdb-pure`, "auto" constrains to snap/1 and explicit "2" is rejected). "1" always uses snap/1 with trie healing, even after Amsterdam. "2" always uses snap/2 and fails the sync cycle, to be retried, instead of falling back to snap/1. Only applies to sync negotiation with --syncmode snap (except explicit "2" rejection on `ethrexdb-pure`).
 
           [env: ETHREX_SNAP_VERSION=]
           [default: auto]
