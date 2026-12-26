@@ -232,10 +232,9 @@ impl CodeHashCollector {
     async fn flush_buffer(&mut self, buffer: HashSet<H256>) {
         let file_name = get_code_hashes_snapshot_file(&self.snapshots_dir, self.file_index);
         let encoded = buffer.into_iter().collect::<Vec<_>>().encode_to_vec();
-        let write_guard = crate::sync::snap_cycle_barrier(
+        let write_guard = crate::sync::snap_cycle_read(
             self.snapshots_dir.parent().unwrap_or(&self.snapshots_dir),
         )
-        .read_owned()
         .await;
         self.disk_tasks.spawn_blocking(move || {
             let _guard = write_guard;

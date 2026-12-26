@@ -8260,6 +8260,9 @@ async fn streaming_v6_finish_rejects_code_slab_corruption_after_reconciliation_t
         ))
         .await
         .expect("persist bytecode");
+    // Commit the record before corrupting it. Recovery can legitimately truncate an
+    // uncommitted torn tail, which would exercise missing code instead of cold-cache corruption.
+    store.flush_code_slab().expect("commit code slab");
 
     let mut key = [0u8; 32];
     key[0] = 0x05;
@@ -8363,8 +8366,14 @@ async fn streaming_v6_finish_rejects_code_slab_corruption_after_reconciliation_t
     drop(store);
     let mut cold_cfg = ethrex_storage::StoreConfig::with_rocksdb_block_cache_size(4 * 1024 * 1024);
     cold_cfg.ethrexdb.code_slab = Some(true);
+    // Opening validates the durable prefix before the burst reader runs. Restore the
+    // record for startup, then corrupt it again before the first cold read.
+    raw[last_idx] ^= 0xff;
+    std::fs::write(&code_path, &raw).expect("restore code for reopen");
     let cold_store = Store::new_with_config(&store_dir, EngineType::EthrexDbHybrid, cold_cfg)
         .expect("reopen cold EthrexDB store");
+    raw[last_idx] ^= 0xff;
+    std::fs::write(&code_path, &raw).expect("corrupt code before cold read");
     let cold_staging = staging.clone();
     let cold_res = tokio::task::spawn_blocking(move || {
         let burst = StreamingV6BulkCoordinator::open_burst_only(cold_store, cold_staging, root)?;
@@ -8554,24 +8563,37 @@ async fn storage_downloaded_during_state_heal_reproduces_new_pivot_root() {
     let mut codes = CodeHashCollector::new(dir.path().join("codes"));
 
     let overlap =
-        StateHealStorageOverlap::start(&peers, &p2_block.header, &staging, &cursor, &roots)
+        StateHealStorageOverlap::start(&peers, &p2_block.header, &staging, &cursor, &mut roots)
             .await
             .expect("start overlap")
             .expect("contracts to download");
+    // Queue an exclusive cleanup waiter between starting the overlap and the first
+    // blocking heal job. A second read acquisition would now deadlock the heal.
+    let mut cleanup = Box::pin(super::snap_cycle_barrier(dir.path()).write_owned());
+    tokio::select! {
+        biased;
+        _ = &mut cleanup => panic!("overlap must hold the cycle guard"),
+        _ = std::future::ready(()) => {}
+    }
     roots.initial_bulk_cursor = Some((cursor.position(), true));
-    let healed = heal_flat_state_wrap(
-        p2_root,
-        &staging,
-        &mut index,
-        &peers,
-        current_unix_time() + 60,
-        &mut 0,
-        &mut roots,
-        &mut codes,
-        &mut FlatHealingTimings::default(),
+    let healed = tokio::time::timeout(
+        Duration::from_secs(10),
+        overlap.during_heal(heal_flat_state_wrap(
+            p2_root,
+            &staging,
+            &mut index,
+            &peers,
+            current_unix_time() + 60,
+            &mut 0,
+            &mut roots,
+            &mut codes,
+            &mut FlatHealingTimings::default(),
+        )),
     )
     .await
+    .expect("queued cleanup must not block healing")
     .expect("state heal");
+    drop(cleanup);
     assert!(healed);
     roots.initial_bulk_cursor = None;
     tokio::time::sleep(Duration::from_secs(1)).await;

@@ -869,6 +869,23 @@ pub(crate) fn snap_cycle_barrier(datadir: &Path) -> Arc<tokio::sync::RwLock<()>>
     )
 }
 
+type SnapCycleGuard = Arc<tokio::sync::OwnedRwLockReadGuard<()>>;
+
+tokio::task_local! {
+    // Only the foreground heal inherits the overlap's guard. Detached blocking work clones it.
+    static HEAL_CYCLE_GUARD: SnapCycleGuard;
+}
+
+async fn snap_cycle_read(datadir: &Path) -> SnapCycleGuard {
+    let barrier = snap_cycle_barrier(datadir);
+    if let Ok(guard) = HEAL_CYCLE_GUARD.try_with(Arc::clone)
+        && Arc::ptr_eq(tokio::sync::OwnedRwLockReadGuard::rwlock(&guard), &barrier)
+    {
+        return guard;
+    }
+    Arc::new(barrier.read_owned().await)
+}
+
 /// Wait until all background builders and shard writers from any prior cycle on `datadir` exit.
 pub(crate) async fn wait_for_snap_cycle_barrier(datadir: &Path) {
     let barrier = snap_cycle_barrier(datadir);

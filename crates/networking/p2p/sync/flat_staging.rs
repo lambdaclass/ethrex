@@ -1993,9 +1993,8 @@ impl SnapFlatStaging {
         F: FnOnce(&SnapFlatStaging) -> Result<T, SyncError> + Send + 'static,
         T: Send + 'static,
     {
-        let barrier =
-            crate::sync::snap_cycle_barrier(self.root_dir.parent().unwrap_or(&self.root_dir));
-        let cycle_guard = barrier.read_owned().await;
+        let cycle_guard =
+            crate::sync::snap_cycle_read(self.root_dir.parent().unwrap_or(&self.root_dir)).await;
         let staging = self.clone();
         tokio::task::spawn_blocking(move || {
             let _guard = cycle_guard;
@@ -12607,6 +12606,128 @@ mod tests {
             resumed_after_loss.is_none(),
             "missing committed segment must invalidate manifest instead of restoring stale verified roots"
         );
+    }
+
+    /// Kill a separate process with uncommitted runs still open. Recovery must use the
+    /// committed pivot and its exact verified set even after a sibling compaction or clear.
+    #[cfg(unix)]
+    #[test]
+    fn snap_overlap_sigkill_recovers_committed_generation() {
+        use std::io::{BufRead, Write};
+        use std::os::unix::process::ExitStatusExt;
+        use std::process::{Command, Stdio};
+
+        const CHILD_DIR: &str = "ETHREX_SNAP_OVERLAP_CRASH_DIR";
+        const PHASE: &str = "ETHREX_SNAP_OVERLAP_CRASH_PHASE";
+        let genesis = keccak(b"genesis");
+        let pivot = keccak(b"committed pivot");
+        let base = H256::repeat_byte(0x21);
+        let sibling = H256::repeat_byte(0x22);
+        let slot = keccak(b"slot");
+        let shard = shard_for_account(base);
+
+        if let Some(path) = std::env::var_os(CHILD_DIR) {
+            let phase = std::env::var(PHASE).expect("phase");
+            let (st, progress) =
+                SnapFlatStaging::open_or_resume(path.into(), genesis).expect("open");
+            assert!(progress.is_some());
+            let stop = |point: &str| {
+                if phase == point {
+                    println!("READY_FOR_KILL");
+                    std::io::stdout().flush().expect("flush marker");
+                    std::thread::sleep(std::time::Duration::from_secs(30));
+                    panic!("parent failed to kill child");
+                }
+            };
+            st.upsert_account(sibling, make_account(2, 2))
+                .expect("rotated account");
+            st.flush_all_overlays().expect("publish account");
+            stop("rotated");
+            st.write_storage_batch(shard, vec![(sibling, slot, U256::from(2))])
+                .expect("speculative slots");
+            stop("published");
+            let (lo, hi) = byte_shard_key_range(base.0[0]);
+            let _reader =
+                ActiveShardCursor::open(&st, shard, true, Some((lo, hi))).expect("pin v6 inputs");
+            st.compact_storage_shard_to_run_limit(shard, 1)
+                .expect("compact siblings");
+            assert!(
+                !st.retired_committed_files
+                    .lock()
+                    .expect("retired")
+                    .is_empty()
+            );
+            stop("compacted");
+            st.clear_accounts_storage_for_replacement_batch(shard, &[sibling])
+                .expect("clear mismatch");
+            stop("cleared");
+            panic!("unknown crash phase");
+        }
+
+        for phase in ["rotated", "published", "compacted", "cleared"] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join("stage");
+            let st = SnapFlatStaging::open_fresh(path.clone()).expect("fresh");
+            st.write_storage_batch(shard, vec![(base, slot, U256::one())])
+                .expect("base slots");
+            let storage_root = st
+                .build_storage_hash_index(base, 2)
+                .expect("storage root")
+                .0;
+            let mut account = make_account(1, 1);
+            account.storage_root = storage_root;
+            st.write_account_batch(shard, vec![(base, account)])
+                .expect("base account");
+            let root = st.build_account_hash_index(2).expect("root").0;
+            let mut verified = VerifiedStorageRoots::new();
+            verified.insert_no_prev(base, storage_root);
+            st.commit_manifest(genesis, true, 10, pivot, root, &verified)
+                .expect("checkpoint");
+            drop(st);
+
+            let mut child = Command::new(std::env::current_exe().expect("test binary"))
+                .args([
+                    "--exact",
+                    "sync::flat_staging::tests::snap_overlap_sigkill_recovers_committed_generation",
+                    "--nocapture",
+                ])
+                .env(CHILD_DIR, &path)
+                .env(PHASE, phase)
+                .stdout(Stdio::piped())
+                .spawn()
+                .expect("spawn child");
+            let stdout = child.stdout.take().expect("stdout");
+            let ready = BufReader::new(stdout)
+                .lines()
+                .map_while(Result::ok)
+                .any(|line| line.contains("READY_FOR_KILL"));
+            if ready {
+                child.kill().expect("SIGKILL");
+            }
+            let status = child.wait().expect("reap child");
+            assert!(ready && status.signal() == Some(9), "{phase}: {status}");
+            let (st, progress) = SnapFlatStaging::open_or_resume(path, genesis).expect("resume");
+            let progress = progress.expect("committed generation");
+            assert_eq!(progress.pivot_hash, pivot);
+            assert_eq!(progress.pivot_state_root, root);
+            assert_eq!(progress.verified_storage_roots.len(), 1);
+            assert_eq!(
+                progress.verified_storage_roots.get(&base),
+                Some(storage_root)
+            );
+            assert_eq!(
+                st.build_storage_hash_index(base, 2).expect("base").0,
+                storage_root
+            );
+            assert_eq!(
+                st.build_storage_hash_index(sibling, 2).expect("sibling").0,
+                *EMPTY_TRIE_HASH
+            );
+            assert_eq!(
+                st.build_account_hash_index(2).expect("recovered state").0,
+                root
+            );
+        }
     }
 
     /// P1-1 + P1-3 regression test:

@@ -4149,7 +4149,7 @@ async fn snap1_ethrexdb_direct_sync(
     // One early rotation per cycle, independent of the refresh on entry: that one happens before
     // any storage rate is known.
     let mut early_rotation_attempted = false;
-    let mut early_rotation_requested = false;
+    let mut early_rotation_requested = None;
     let mut pivot_rotated_in_cycle = false;
     let mut pending_post_rotation_delta_unblock = false;
     let mut v6_stream: Option<Box<StreamingV6BulkCoordinator>> = None;
@@ -4159,7 +4159,7 @@ async fn snap1_ethrexdb_direct_sync(
         let rotate_early = std::mem::take(&mut early_rotation_requested);
         let proactive_entry_refresh = !is_stale
             && history.is_none()
-            && (rotate_early
+            && (rotate_early.is_some()
                 || (!proactive_refresh_attempted
                     && !pivot_rotated_in_cycle
                     && pivot_needs_proactive_storage_refresh(pivot_header, current_unix_time())));
@@ -4262,6 +4262,7 @@ async fn snap1_ethrexdb_direct_sync(
                 diagnostics,
                 storage_accounts.accounts_with_storage_root.len(),
                 storage_accounts.reused_storage_accounts,
+                rotate_early,
             )
             .await
             {
@@ -4300,7 +4301,7 @@ async fn snap1_ethrexdb_direct_sync(
                     pivot_header,
                     &staging,
                     &disk_cursor,
-                    &storage_accounts,
+                    &mut storage_accounts,
                 )
                 .await
                 {
@@ -4318,7 +4319,10 @@ async fn snap1_ethrexdb_direct_sync(
             } else {
                 let hash_t0 = Instant::now();
                 let staging_for_idx = staging.clone();
-                let idx_guard = snap_cycle_barrier(datadir).read_owned().await;
+                let idx_guard = match &storage_overlap {
+                    Some(overlap) => overlap.cycle_guard(),
+                    None => super::snap_cycle_read(datadir).await,
+                };
                 let idx_res = tokio::task::spawn_blocking(move || {
                     let _guard = idx_guard;
                     staging_for_idx.flush_all_overlays()?;
@@ -4362,7 +4366,7 @@ async fn snap1_ethrexdb_direct_sync(
                 // discarded during reconciliation.
                 storage_accounts.initial_bulk_cursor =
                     Some((disk_cursor.position(), !has_resumed_manifest));
-                let state_res = heal_flat_state_wrap(
+                let heal = heal_flat_state_wrap(
                     pivot_header.state_root,
                     &staging,
                     &mut account_hash_index,
@@ -4372,8 +4376,11 @@ async fn snap1_ethrexdb_direct_sync(
                     &mut storage_accounts,
                     &mut code_hash_collector,
                     &mut heal_timings,
-                )
-                .await;
+                );
+                let state_res = match &storage_overlap {
+                    Some(overlap) => overlap.during_heal(heal).await,
+                    None => heal.await,
+                };
                 storage_accounts.initial_bulk_cursor = None;
                 match state_res {
                     Ok(done) => done,
@@ -5003,12 +5010,12 @@ async fn snap1_ethrexdb_direct_sync(
                         }
                     }
                 }
-                if round_stats.projected_pivot_overrun {
+                if let Some(remaining) = round_stats.projected_pivot_overrun {
                     early_rotation_attempted = true;
-                    early_rotation_requested = true;
+                    early_rotation_requested = Some(remaining);
                 }
                 if round_stats.history_ready_for_proactive_refresh
-                    || round_stats.projected_pivot_overrun
+                    || round_stats.projected_pivot_overrun.is_some()
                 {
                     storage_attempts = storage_attempts.saturating_sub(1);
                 }
@@ -5022,7 +5029,7 @@ async fn snap1_ethrexdb_direct_sync(
                     || cursor_advanced
                     || flush_drained_healed
                     || round_stats.history_ready_for_proactive_refresh
-                    || round_stats.projected_pivot_overrun;
+                    || round_stats.projected_pivot_overrun.is_some();
                 if made_progress {
                     consecutive_no_progress_rounds = 0;
                 } else {
@@ -6674,6 +6681,7 @@ async fn snap1_download_and_heal(
                     diagnostics,
                     storage_accounts.accounts_with_storage_root.len(),
                     storage_accounts.reused_storage_accounts,
+                    None,
                 )
                 .await?;
             }
@@ -9021,41 +9029,51 @@ const PIVOT_EXPIRY_MARGIN_SECS: u64 = 60;
 /// rotating earlier makes it smaller. `progress` is the share of the account key space streamed;
 /// the rate since the start of the round (`progress_at_start`, `elapsed`) gives the time left.
 ///
-/// Returns `true` only if the rest overruns this pivot, fits on a refreshed one, and the refresh
-/// extends the deadline by more than it costs. If it does not fit yet, the answer can become
-/// `true` later in the round.
-pub(crate) fn should_rotate_pivot_early(
+/// Returns the remaining duration only if the work overruns this pivot, fits on a refreshed
+/// one, and the refresh extends the deadline by more than it costs.
+pub(crate) fn projected_pivot_overrun(
     pivot_timestamp: u64,
     now: u64,
     elapsed: Duration,
     progress_at_start: f64,
     progress: f64,
-) -> bool {
+) -> Option<Duration> {
     const MIN_ELAPSED: Duration = Duration::from_secs(120);
     const MIN_PROGRESS: f64 = 0.05;
 
     let done = progress - progress_at_start;
     if elapsed < MIN_ELAPSED || done < MIN_PROGRESS {
-        return false;
+        return None;
     }
     let remaining_work = elapsed.as_secs_f64() * (1.0 - progress).max(0.0) / done;
-    let window = staleness_window();
-    // Age of a refreshed pivot by the time storage resumes on it.
-    let resumed_age = PIVOT_DISTANCE
-        .saturating_mul(*SECONDS_PER_BLOCK)
-        .saturating_add(PIVOT_ROTATION_COST_SECS);
+    let remaining = Duration::try_from_secs_f64(remaining_work).ok()?;
+    let expected_age = PIVOT_DISTANCE.saturating_mul(*SECONDS_PER_BLOCK);
+    rotation_is_worthwhile(
+        pivot_timestamp,
+        now.saturating_sub(expected_age),
+        now,
+        remaining,
+    )
+    .then_some(remaining)
+}
+
+// Recheck at discovery time, before mutating the header chain or retiring the v6 session.
+// A lagging forkchoice head may advance by only one block, even after a long bulk round.
+fn rotation_is_worthwhile(old: u64, candidate: u64, now: u64, remaining: Duration) -> bool {
     let usable = |age: u64| {
         Duration::from_secs(
-            window
+            staleness_window()
                 .saturating_sub(age)
                 .saturating_sub(PIVOT_EXPIRY_MARGIN_SECS),
         )
-        .as_secs_f64()
     };
-    let age = now.saturating_sub(pivot_timestamp);
+    let age = now.saturating_sub(old);
+    let resumed_age = now
+        .saturating_sub(candidate)
+        .saturating_add(PIVOT_ROTATION_COST_SECS);
     age >= resumed_age.saturating_add(PIVOT_ROTATION_COST_SECS)
-        && remaining_work > usable(age)
-        && remaining_work <= usable(resumed_age)
+        && remaining > usable(age)
+        && remaining <= usable(resumed_age)
 }
 
 /// Minimum remaining seconds before pivot staleness required to run the optional bounded
@@ -9107,6 +9125,7 @@ async fn try_proactive_pre_storage_pivot_refresh(
     diagnostics: &Arc<tokio::sync::RwLock<super::SyncDiagnostics>>,
     pending_storage_accounts: usize,
     reused_storage_accounts: u64,
+    projected_remaining: Option<Duration>,
 ) -> Result<bool, SyncError> {
     // Bound best-effort discovery by remaining pivot freshness so a pivot near staleness never
     // expires during proactive discovery and triggers a spurious sync-cycle retry instead of
@@ -9125,11 +9144,13 @@ async fn try_proactive_pre_storage_pivot_refresh(
         diagnostics,
         pending_storage_accounts,
         reused_storage_accounts,
+        projected_remaining,
         bounded_timeout,
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn try_proactive_pre_storage_pivot_refresh_with_timeout(
     pivot_header: &mut BlockHeader,
     peers: &mut PeerHandler,
@@ -9137,6 +9158,7 @@ async fn try_proactive_pre_storage_pivot_refresh_with_timeout(
     diagnostics: &Arc<tokio::sync::RwLock<super::SyncDiagnostics>>,
     pending_storage_accounts: usize,
     reused_storage_accounts: u64,
+    projected_remaining: Option<Duration>,
     timeout: Duration,
 ) -> Result<bool, SyncError> {
     let old_pivot = pivot_header.number;
@@ -9169,6 +9191,22 @@ async fn try_proactive_pre_storage_pivot_refresh_with_timeout(
 
     match candidate {
         Ok(Ok((peer_id, new_pivot, validated_headers))) => {
+            if let Some(remaining) = projected_remaining
+                && !rotation_is_worthwhile(
+                    pivot_header.timestamp,
+                    new_pivot.timestamp,
+                    current_unix_time(),
+                    remaining,
+                )
+            {
+                info!(
+                    old_pivot,
+                    candidate = new_pivot.number,
+                    ?remaining,
+                    "Skipping early rotation with insufficient pivot lifetime"
+                );
+                return Ok(false);
+            }
             if let Some(updated) = commit_pivot_update(
                 peer_id,
                 new_pivot,
@@ -10816,14 +10854,20 @@ mod block_sync_state_tests {
         }
         let now = 2_000_000_000u64;
         let check = |age: u64, elapsed: u64, start: f64, progress: f64| {
-            should_rotate_pivot_early(
+            projected_pivot_overrun(
                 now - age,
                 now,
                 Duration::from_secs(elapsed),
                 start,
                 progress,
             )
+            .is_some()
         };
+        let old = now - 900;
+        let work = Duration::from_secs(600);
+        assert!(!rotation_is_worthwhile(old, old + 12, now, work));
+        assert!(!rotation_is_worthwhile(old, now - 760, now, work));
+        assert!(rotation_is_worthwhile(old, now - 300, now, work));
         // 40% in 400 s leaves 600 s of work.
         assert!(!check(800, 400, 0.0, 0.4), "676 s left on this pivot: fits");
         assert!(
@@ -11041,6 +11085,7 @@ mod block_sync_state_tests {
             &diagnostics,
             10,
             0,
+            None,
             Duration::from_millis(50),
         )
         .await
