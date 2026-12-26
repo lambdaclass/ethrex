@@ -147,6 +147,14 @@ fn check_backend_archive_mode(requested_backend: &str, mode: ArchiveMode) -> eyr
     Ok(())
 }
 
+/// How a subcommand opens a database: as `opts` say, with `archive` attached.
+fn store_config(opts: &Options, archive: Option<Arc<dyn ArchiveBackend>>) -> StoreConfig {
+    StoreConfig {
+        archive,
+        ..opts.store_config()
+    }
+}
+
 /// Opens (or creates) the archive at `path` in the mode and trie stride the options ask for.
 fn open_archive_store(opts: &Options, path: &Path) -> eyre::Result<RocksDbArchiveStore> {
     RocksDbArchiveStore::open_with_options(
@@ -315,6 +323,29 @@ pub enum ArchiveSubcommand {
     PruneHistory(PruneHistoryCommand),
 }
 
+impl ArchiveSubcommand {
+    /// The options of a subcommand that opens a database.
+    pub fn options_mut(&mut self) -> Option<&mut Options> {
+        Some(match self {
+            Self::ImportEra1(command) => &mut command.opts,
+            Self::Stats(command) => &mut command.opts,
+            Self::Verify(command) => &mut command.opts,
+            Self::ExportCheckpoint(command) => &mut command.opts,
+            Self::ImportEra(command) => &mut command.opts,
+            Self::MergeEras(command) => &mut command.opts,
+            Self::ImportParallel(command) => &mut command.opts,
+            Self::BackfillJoin(command) => &mut command.opts,
+            Self::AnchorPivot(command) => &mut command.opts,
+            Self::ExportBootstrap(command) => &mut command.opts,
+            Self::SnapshotSync(command) => &mut command.opts,
+            Self::BuildTxLocator(command) => &mut command.opts,
+            Self::ExportHistory(command) => &mut command.opts,
+            Self::PruneHistory(command) => &mut command.opts,
+            Self::HyperSyncPlan(_) => return None,
+        })
+    }
+}
+
 impl ArchiveCommand {
     pub async fn run(self) -> eyre::Result<()> {
         match self.command {
@@ -389,14 +420,7 @@ impl ImportEra1Command {
             .ok()
             .is_some_and(|v| matches!(v.trim(), "0" | "false" | "FALSE" | "off" | "OFF"));
         archive.set_bulk_ingest(!disable_bulk);
-        let store_config = StoreConfig {
-            code_cache_size: opts.code_cache_size,
-            archive: Some(archive.clone()),
-            ..opts
-                .rocksdb_block_cache_size
-                .map(StoreConfig::with_rocksdb_block_cache_size)
-                .unwrap_or_default()
-        };
+        let store_config = store_config(opts, Some(archive.clone()));
         let store = init_store_with_config_and_backend(
             &datadir,
             network.get_genesis()?,
@@ -677,14 +701,7 @@ impl ImportEraCommand {
             .ok()
             .is_some_and(|v| matches!(v.trim(), "0" | "false" | "FALSE" | "off" | "OFF"));
         archive.set_bulk_ingest(!disable_bulk);
-        let store_config = StoreConfig {
-            code_cache_size: opts.code_cache_size,
-            archive: Some(archive.clone()),
-            ..opts
-                .rocksdb_block_cache_size
-                .map(StoreConfig::with_rocksdb_block_cache_size)
-                .unwrap_or_default()
-        };
+        let store_config = store_config(opts, Some(archive.clone()));
         let genesis = network.get_genesis()?;
         // Whether a database with a chain is there to resume: its head is then anchored to
         // what is on disk, and the state of its blocks above the disk edge executed again.
@@ -828,7 +845,7 @@ impl ImportEraCommand {
                     let (backend_override, _) = resolve_archive_backend(&self.opts)?;
                     let source = load_store_with_config_and_backend(
                         dir,
-                        StoreConfig::default(),
+                        store_config(&self.opts, None),
                         backend_override,
                     )
                     .await
@@ -901,15 +918,8 @@ impl MergeErasCommand {
             .collect();
         let out = EraDirs::of_datadir(&self.out_datadir);
         let (backend_override, _) = resolve_archive_backend(&self.opts)?;
-        let block_cache = self.opts.rocksdb_block_cache_size;
         let open = |path: &Path| {
-            open_store_with_backend(
-                path,
-                backend_override,
-                block_cache
-                    .map(StoreConfig::with_rocksdb_block_cache_size)
-                    .unwrap_or_default(),
-            )
+            open_store_with_backend(path, backend_override, store_config(&self.opts, None))
         };
         let report = if self.consume_eras {
             merge_eras_consuming(&eras, &out, open).await
@@ -1426,15 +1436,8 @@ impl ImportParallelCommand {
             })
             .collect();
         let out_dirs = EraDirs::of_datadir(&final_effective_out);
-        let block_cache = self.opts.rocksdb_block_cache_size;
         let open = |path: &Path| {
-            open_store_with_backend(
-                path,
-                backend_override,
-                block_cache
-                    .map(StoreConfig::with_rocksdb_block_cache_size)
-                    .unwrap_or_default(),
-            )
+            open_store_with_backend(path, backend_override, store_config(&self.opts, None))
         };
         let expected_eras: Vec<(u64, u64, H256)> = self
             .eras
@@ -1800,14 +1803,7 @@ impl BackfillJoinCommand {
             })?,
         );
         let (backend_override, _) = resolve_archive_backend(&self.opts)?;
-        let bf_store_config = StoreConfig {
-            archive: Some(bf_archive.clone()),
-            ..self
-                .opts
-                .rocksdb_block_cache_size
-                .map(StoreConfig::with_rocksdb_block_cache_size)
-                .unwrap_or_default()
-        };
+        let bf_store_config = store_config(&self.opts, Some(bf_archive.clone()));
         let bf_store =
             open_store_with_backend(&self.backfill_datadir, backend_override, bf_store_config)
                 .map_err(|error| {
@@ -1997,12 +1993,9 @@ impl AnchorPivotCommand {
             ));
         }
         raise_fd_limit()?;
-        let store_config = opts
-            .rocksdb_block_cache_size
-            .map(StoreConfig::with_rocksdb_block_cache_size)
-            .unwrap_or_default();
-        let mut store = open_store_with_backend(&datadir, backend_override, store_config)
-            .map_err(|error| eyre::eyre!("Failed to open the database: {error}"))?;
+        let mut store =
+            open_store_with_backend(&datadir, backend_override, store_config(opts, None))
+                .map_err(|error| eyre::eyre!("Failed to open the database: {error}"))?;
         store
             .set_chain_config(&network.get_genesis()?.config)
             .await?;
@@ -2232,12 +2225,9 @@ impl SnapshotSyncCommand {
 
         // Closed again before the check below opens everything the way a node does.
         let restored = {
-            let store_config = opts
-                .rocksdb_block_cache_size
-                .map(StoreConfig::with_rocksdb_block_cache_size)
-                .unwrap_or_default();
-            let mut store = open_store_with_backend(&datadir, backend_override, store_config)
-                .map_err(|error| eyre::eyre!("Failed to open restored database: {error}"))?;
+            let mut store =
+                open_store_with_backend(&datadir, backend_override, store_config(opts, None))
+                    .map_err(|error| eyre::eyre!("Failed to open restored database: {error}"))?;
             store.set_chain_config(&genesis.config).await?;
             store.load_initial_state().await?;
             let anchored = match open_archive_store(opts, &archive_dir) {
@@ -2326,15 +2316,12 @@ async fn open_era_datadir(
             )
         })?
         .map(Arc::new);
-    let store_config = StoreConfig {
-        archive: archive
+    let store_config = store_config(
+        opts,
+        archive
             .clone()
             .map(|archive| archive as Arc<dyn ArchiveBackend>),
-        ..opts
-            .rocksdb_block_cache_size
-            .map(StoreConfig::with_rocksdb_block_cache_size)
-            .unwrap_or_default()
-    };
+    );
     let (backend_override, _) = resolve_archive_backend(opts)?;
     let mut store = open_store_with_backend(&datadir, backend_override, store_config)
         .map_err(|error| eyre::eyre!("Failed to open the database: {error}"))?;
@@ -2369,13 +2356,7 @@ async fn open_for_inspection(
             )
         })?,
     );
-    let store_config = StoreConfig {
-        archive: Some(archive.clone()),
-        ..opts
-            .rocksdb_block_cache_size
-            .map(StoreConfig::with_rocksdb_block_cache_size)
-            .unwrap_or_default()
-    };
+    let store_config = store_config(opts, Some(archive.clone()));
     let (backend_override, _) = resolve_archive_backend(opts)?;
     let genesis = network.get_genesis()?;
     let genesis_hash = genesis.get_block().hash();
@@ -2765,8 +2746,9 @@ impl BuildTxLocatorCommand {
         let network = get_network(&self.opts);
         let datadir = compute_effective_datadir(&self.opts.datadir, &network, self.opts.dev);
         let (backend_override, _) = resolve_archive_backend(&self.opts)?;
-        let mut store = open_store_with_backend(&datadir, backend_override, StoreConfig::default())
-            .map_err(|e| eyre::eyre!("Failed to open store: {e}"))?;
+        let mut store =
+            open_store_with_backend(&datadir, backend_override, store_config(&self.opts, None))
+                .map_err(|e| eyre::eyre!("Failed to open store: {e}"))?;
         store
             .set_chain_config(&network.get_genesis()?.config)
             .await?;
@@ -2907,7 +2889,7 @@ impl ExportHistoryCommand {
             let datadir = compute_effective_datadir(&self.opts.datadir, &network, self.opts.dev);
             let (backend_override, _) = resolve_archive_backend(&self.opts)?;
             let mut store =
-                open_store_with_backend(&datadir, backend_override, StoreConfig::default())
+                open_store_with_backend(&datadir, backend_override, store_config(&self.opts, None))
                     .map_err(|e| eyre::eyre!("Failed to open store: {e}"))?;
             store.set_chain_config(&genesis.config).await?;
             store.load_initial_state().await?;
@@ -2955,8 +2937,9 @@ impl PruneHistoryCommand {
         let genesis = network.get_genesis()?;
         let datadir = compute_effective_datadir(&self.opts.datadir, &network, self.opts.dev);
         let (backend_override, _) = resolve_archive_backend(&self.opts)?;
-        let mut store = open_store_with_backend(&datadir, backend_override, StoreConfig::default())
-            .map_err(|e| eyre::eyre!("Failed to open store: {e}"))?;
+        let mut store =
+            open_store_with_backend(&datadir, backend_override, store_config(&self.opts, None))
+                .map_err(|e| eyre::eyre!("Failed to open store: {e}"))?;
         store.set_chain_config(&genesis.config).await?;
         store.load_initial_state().await?;
         let head = store.get_latest_block_number()?;
@@ -3022,6 +3005,64 @@ mod tests {
         assert_eq!((command.from, command.sample), (Some(7), 0));
         let command = verify_command(&["--state-only", "--full-trie"]);
         assert!(command.state_only && command.full_trie);
+    }
+
+    /// Every subcommand that opens a database SHALL open it with the `[storage.ethrexdb]`
+    /// settings of the configuration file, as the node does.
+    #[test]
+    fn subcommands_take_the_ethrexdb_settings_of_the_configuration_file() {
+        use crate::cli::{CLI, Subcommand};
+
+        let config = tempfile::NamedTempFile::new().expect("create");
+        std::fs::write(
+            config.path(),
+            "[storage.ethrexdb]\ncache_bytes = 1073741824\nflat_cache_mib = 64\n",
+        )
+        .expect("write");
+        let config = config.path().to_str().expect("a UTF-8 path");
+        let hash = format!("{:#x}", H256::zero());
+        let era = format!("0:1:{hash}");
+        for command in [
+            &["import-era1", "dir"][..],
+            &["stats"],
+            &["verify"],
+            &["export-checkpoint", "--block", "1", "--out", "dir"],
+            &["import-era", "--from", "0", "--to", "1"],
+            &["merge-eras", "--eras", "a", "b", "--out-datadir", "dir"],
+            &[
+                "import-parallel",
+                "--era",
+                &era,
+                "--work-dir",
+                "dir",
+                "--out-datadir",
+                "out",
+            ],
+            &["backfill-join", "--backfill-datadir", "dir"],
+            &["anchor-pivot"],
+            &["export-bootstrap", "--output", "dir", "--block", "1"],
+            &["snapshot-sync", "--manifest-url", "file:///manifest.json"],
+            &["build-tx-locator"],
+            &["export-history", "--output", "dir"],
+            &["prune-history"],
+        ] {
+            let parse = |config: &[&str]| {
+                let args = [&["ethrex"], config, &["archive"], command].concat();
+                let (cli, _) = CLI::try_parse_from_with_config(args).expect("parse");
+                let Some(Subcommand::Archive(mut archive)) = cli.command else {
+                    panic!("{command:?} is not an archive command");
+                };
+                store_config(archive.command.options_mut().expect("options"), None)
+            };
+            let configured = parse(&["--config", config]);
+            assert_eq!(
+                configured.ethrexdb.cache_bytes,
+                Some(1 << 30),
+                "{command:?}"
+            );
+            assert_eq!(configured.ethrexdb.flat_cache_mib, Some(64), "{command:?}");
+            assert_eq!(parse(&[]).ethrexdb, Default::default(), "{command:?}");
+        }
     }
 
     #[test]

@@ -2174,16 +2174,11 @@ pub async fn init_l1(
     // An explicit size skips memory detection entirely; the default path runs
     // it once and logs the derivation.
     let store_config = StoreConfig {
-        code_cache_size: opts.code_cache_size,
         #[cfg(feature = "archive")]
         archive: archive
             .clone()
             .map(|archive| archive as Arc<dyn ethrex_storage::ArchiveBackend>),
-        ethrexdb: opts.ethrexdb_config.clone(),
-        ..opts
-            .rocksdb_block_cache_size
-            .map(StoreConfig::with_rocksdb_block_cache_size)
-            .unwrap_or_default()
+        ..opts.store_config()
     };
     let open_l1_store = |genesis_arg: Genesis, cfg_arg: StoreConfig| {
         let datadir = datadir.clone();

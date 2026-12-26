@@ -363,6 +363,14 @@ impl CLI {
                 }
             }
 
+            // The archive's subcommands have options of their own, but this has no flag.
+            #[cfg(feature = "archive")]
+            if let Some(Subcommand::Archive(archive)) = &mut cli.command
+                && let Some(opts) = archive.command.options_mut()
+            {
+                opts.ethrexdb_config = cli.opts.ethrexdb_config.clone();
+            }
+
             Some(config.runtime)
         } else {
             None
@@ -1103,6 +1111,19 @@ impl Options {
             discv5_enabled: true,
             mempool_max_size: 10_000,
             ..Default::default()
+        }
+    }
+
+    /// How to open the database: what these options, and the configuration file they were read
+    /// with, set.
+    pub fn store_config(&self) -> ethrex_storage::StoreConfig {
+        ethrex_storage::StoreConfig {
+            code_cache_size: self.code_cache_size,
+            ethrexdb: self.ethrexdb_config.clone(),
+            ..self
+                .rocksdb_block_cache_size
+                .map(ethrex_storage::StoreConfig::with_rocksdb_block_cache_size)
+                .unwrap_or_default()
         }
     }
 }
