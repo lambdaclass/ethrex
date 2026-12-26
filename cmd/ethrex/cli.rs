@@ -1453,7 +1453,7 @@ impl Subcommand {
         };
 
         // Validate `import --l2` / `import-bench --l2` backend AND existing datadir layout
-        // (regardless of explicit `--storage-backend rocksdb`) BEFORE tracing/log-dir creation,
+        // before tracing/log-dir creation,
         // base datadir locking, or migration so rejected L2 imports create zero side effects.
         // Always inspect `effective_datadir`; inspect the unsuffixed base `opts.datadir` ONLY
         // when it is an eligible migration source (chain-aware), so an unrelated legacy EthrexDB
@@ -1518,10 +1518,7 @@ impl Subcommand {
             });
         }
 
-        // For subcommands that use the store, reject unsupported `ethrexdb` / `ethrexdb-pure`
-        // selections OR existing unsuffixed EthrexDB/pure-Rust migration sources (even when
-        // `--storage-backend rocksdb` was explicitly selected!) BEFORE performing legacy migration,
-        // so a default (non-`ethrexdb`) or L2 invocation never moves files only to fail afterwards.
+        // Validate the requested backend and any legacy migration source before moving files.
         let detect_dir_ethrexdb_only = |dir: &Path| -> eyre::Result<Option<&'static str>> {
             if is_memory_datadir(dir) || !dir.exists() {
                 return Ok(None);
@@ -3346,8 +3343,7 @@ async fn add_chain_blocks(
     blocks: Vec<Block>,
 ) -> Result<(), ChainError> {
     const IMPORT_BATCH_SIZE: usize = 1024;
-    // This value is higher than the spec (128) as the latter block's state nodes will be kept in memory and not committed when using rocksdb
-    // This means we need to run some extra-blocks to ensure we commit their state and don't need to regenerate the full block range upon node restart
+    // Leave room for the checkpoint lag when importing a full batch.
     const MIN_FULL_BLOCKS: usize = 132;
 
     let mut block_batch: Vec<Block> = vec![];

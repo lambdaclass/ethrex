@@ -301,7 +301,7 @@ pub fn open_store_with_config(datadir: &Path, config: StoreConfig) -> Result<Sto
 }
 
 /// Opens a pre-existing Store or creates a new one with an explicit optional storage backend
-/// override (`"rocksdb"`, `"ethrexdb"`, or `"ethrexdb-pure"`), falling back to
+/// override (`"ethrexdb"` or `"ethrexdb-pure"`), falling back to
 /// `ETHREX_STORAGE_BACKEND`.
 pub fn open_store_with_backend(
     datadir: &Path,
@@ -2014,8 +2014,7 @@ pub async fn init_l1(
     }
 
     // Cross-check configured (and non-superseded persisted) external CodeSlab/index/tmp paths
-    // against `--authrpc.jwtsecret`, `node.key`, and `--ipcpath` ONLY when EthrexDB is selected so
-    // RocksDB startup is unaffected by unused `ETHREXDB_CODE_SLAB_PATH`.
+    // against `--authrpc.jwtsecret`, `node.key`, and `--ipcpath` for persistent storage.
     if crate::labs_self_heal::is_ethrexdb_backend(requested_backend) && !is_memory_datadir(&datadir)
     {
         validate_external_code_slab_collisions_with_stream_and_opts(
@@ -2197,7 +2196,7 @@ pub async fn init_l1(
         }
     }
 
-    // Verify sidecar persisted chain ID before opening the store; authoritative RocksDB persisted
+    // Verify sidecar persisted chain ID before opening the store; authoritative persisted
     // `ChainConfig.chain_id` enforcement runs inside `Store::add_initial_state_inner()` prior to
     // `set_chain_config()` without swallowing operational errors.
     if !is_memory_datadir(&datadir)
@@ -3196,7 +3195,7 @@ fn is_network_datadir_suffix_name(name: &str) -> bool {
 /// Variant of [`migrate_datadir_if_needed`] that uses the already-validated `expected_chain_id`
 /// from the single upfront genesis parse, eliminating independent re-reads of custom genesis files.
 ///
-/// Acquires RocksDB's native `<base_datadir>/LOCK` guard BEFORE authorizing or moving files,
+/// Acquires the native `<base_datadir>/LOCK` guard BEFORE authorizing or moving files,
 /// locks the fresh non-symlinked destination directory, journals migration progress durably with
 /// `.ethrex_migration_in_progress`, and propagates inspection, enumeration, symlink, and rollback
 /// failures so an interrupted or damaged migration can NEVER silently initialize a fresh database.
