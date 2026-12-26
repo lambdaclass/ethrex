@@ -28,6 +28,7 @@ members = [
   "tooling/partial",
   "tooling/fork",
   "tooling/gigagas-bench",
+  "tooling/verified-rpc",
   "tooling/repl",
   "tooling/rpc-replica",
   "test",
