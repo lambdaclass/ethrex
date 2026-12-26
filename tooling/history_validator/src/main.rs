@@ -50,7 +50,7 @@ struct Counts {
 #[tokio::main]
 async fn main() {
     let args = Args::parse();
-    let store = Store::new(&args.datadir, EngineType::RocksDB).expect("open store");
+    let store = Store::new(&args.datadir, EngineType::EthrexDbPureRust).expect("open store");
     let counts = Arc::new(Counts::default());
     let total = args.last - args.first + 1;
     let started = Instant::now();

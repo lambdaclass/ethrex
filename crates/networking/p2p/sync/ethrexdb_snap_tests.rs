@@ -63,7 +63,7 @@ fn open_hybrid_store(path: &Path) -> Store {
         path,
         EngineType::EthrexDbHybrid,
         StoreConfig {
-            rocksdb_block_cache_size: 64 * 1024 * 1024,
+            history_cache_size: 64 * 1024 * 1024,
             ..Default::default()
         },
     )
@@ -941,7 +941,8 @@ fn check_snap1_handoff(genesis: Genesis, populate_tail: bool) {
 #[tokio::test]
 async fn snap1_scratch_lookup_resolves_account_without_pivot_header() {
     let scratch_dir = tempfile::tempdir().expect("scratch tempdir");
-    let scratch = Store::new(scratch_dir.path(), EngineType::RocksDB).expect("scratch store");
+    let scratch =
+        Store::new(scratch_dir.path(), EngineType::EthrexDbPureRust).expect("scratch store");
 
     let contract_addr = Address::from_low_u64_be(0x4242);
     let contract_hash = keccak(contract_addr.as_bytes());
@@ -6437,9 +6438,9 @@ async fn ethrexdb_v6_direct_flat_bulk_build_throughput_and_integrity_bench() {
     //    `verify_account_code_integrity` AND `ingest_into_ethrexdb_v6_with_verified_codes`.
     let bitmap_store = Store::new_with_config(
         dir.path().join("bitmap_code_store"),
-        EngineType::RocksDB,
+        EngineType::EthrexDbPureRust,
         StoreConfig {
-            rocksdb_block_cache_size: 16 * 1024 * 1024,
+            history_cache_size: 16 * 1024 * 1024,
             ..Default::default()
         },
     )
@@ -7938,7 +7939,7 @@ async fn streaming_v6_finish_rejects_code_slab_corruption_after_reconciliation_t
 
     let dir = tempfile::tempdir().expect("tempdir");
     let store_dir = dir.path().join("ethrexdb_post_token_corrupt");
-    let mut store_cfg = ethrex_storage::StoreConfig::with_rocksdb_block_cache_size(4 * 1024 * 1024);
+    let mut store_cfg = ethrex_storage::StoreConfig::with_history_cache_size(4 * 1024 * 1024);
     store_cfg.ethrexdb.code_slab = Some(true);
     let store = Store::new_with_config(&store_dir, EngineType::EthrexDbHybrid, store_cfg)
         .expect("open EthrexDB store with CodeSlab");
@@ -8054,7 +8055,7 @@ async fn streaming_v6_finish_rejects_code_slab_corruption_after_reconciliation_t
     // cache and run burst-only `finish(..., None)` — cold-cache CRC32C/integrity read failure MUST
     // ALSO be classified non-recoverable (`!err.is_recoverable()`)!
     drop(store);
-    let mut cold_cfg = ethrex_storage::StoreConfig::with_rocksdb_block_cache_size(4 * 1024 * 1024);
+    let mut cold_cfg = ethrex_storage::StoreConfig::with_history_cache_size(4 * 1024 * 1024);
     cold_cfg.ethrexdb.code_slab = Some(true);
     let cold_store = Store::new_with_config(&store_dir, EngineType::EthrexDbHybrid, cold_cfg)
         .expect("reopen cold EthrexDB store");

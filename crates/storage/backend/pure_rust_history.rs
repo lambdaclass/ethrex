@@ -10,7 +10,7 @@
 //!
 //! ## On-Disk Format (`<datadir>/chain_history/`)
 //! - `<datadir>/LOCK`: Exclusive POSIX `fcntl(F_SETLK)` + Linux `flock` + shared process-wide
-//!   datadir inode registry via [`crate::store::acquire_rocksdb_native_lock_guard`], mutually
+//!   datadir inode registry via [`crate::store::acquire_history_lock_guard`], mutually
 //!   exclusive with both legacy RocksDB writers and concurrent `EthrexDbChainHistory` instances
 //!   (same-process and cross-process).
 //! - `format.id`: Immutable CRC32C-verified format identity header created on initialization so a
@@ -68,7 +68,7 @@ use crate::backend::pure_rust_index::{
     verify_sst_file_footer, write_chunked_ssts,
 };
 use crate::error::StoreError;
-use crate::store::{RocksDbNativeLockGuard, acquire_rocksdb_native_lock_guard};
+use crate::store::{HistoryLockGuard, acquire_history_lock_guard};
 
 /// Subdirectory inside `<datadir>` holding pure-Rust segments, WALs, and manifest.
 pub const CHAIN_HISTORY_SUBDIR: &str = "chain_history";
@@ -1212,7 +1212,7 @@ impl HistoryDirHandle {
         tmp_id: Option<(u64, u64)>,
         expected_len: u64,
         #[cfg(unix)] parent_datadir_fd: Option<&rustix::fd::OwnedFd>,
-        lock_guard: Option<&RocksDbNativeLockGuard>,
+        lock_guard: Option<&HistoryLockGuard>,
     ) -> Result<(Option<(u64, u64)>, u64), StoreError> {
         let tmp_disp = self.entry_display(tmp_name);
         let check_attachments = || -> Result<(), StoreError> {
@@ -2219,7 +2219,7 @@ impl WriterState {
     fn verify_recovery_dependencies(
         &self,
         history_dir: &HistoryDirHandle,
-        lock_guard: &RocksDbNativeLockGuard,
+        lock_guard: &HistoryLockGuard,
         snapshot: &IndexState,
         expected_wal_len: u64,
     ) -> Result<(), StoreError> {
@@ -2336,7 +2336,7 @@ impl WriterState {
     fn sync_segments_then_wal(
         &mut self,
         history_dir: &HistoryDirHandle,
-        lock_guard: &RocksDbNativeLockGuard,
+        lock_guard: &HistoryLockGuard,
         snapshot: &IndexState,
     ) -> Result<(), StoreError> {
         self.check_not_poisoned()?;
@@ -2487,7 +2487,7 @@ struct PureRustHistoryInner {
     datadir: PathBuf,
     history_dir: HistoryDirHandle,
     /// Exclusive process + same-process datadir lock (`<datadir>/LOCK`).
-    _lock_guard: RocksDbNativeLockGuard,
+    _lock_guard: HistoryLockGuard,
     index: RwLock<IndexState>,
     writer: Mutex<WriterState>,
     segments: Arc<SegmentReaderPool>,
@@ -2549,7 +2549,7 @@ impl EthrexDbChainHistory {
                 "EthrexDbChainHistory requires a Unix platform (POSIX openat/O_NOFOLLOW, inode/nlink verification, and durable directory fsync are not available on this OS)".to_string(),
             ));
         }
-        let lock_guard = acquire_rocksdb_native_lock_guard(datadir)?;
+        let lock_guard = acquire_history_lock_guard(datadir)?;
         let history_dir = datadir.join(CHAIN_HISTORY_SUBDIR);
 
         // Refuse mixed RocksDB + pure-Rust datadirs unconditionally whenever RocksDB `CURRENT`
@@ -6183,8 +6183,8 @@ pub fn validate_pure_rust_history_dir_for_wipe(
     }
 }
 
-/// Crate-internal non-Unix helper; callers MUST hold a [`crate::RocksDbNativeLockGuard`] and
-/// invoke `RocksDbNativeLockGuard::remove_pure_rust_history_dir_safe`.
+/// Crate-internal non-Unix helper; callers MUST hold a [`crate::HistoryLockGuard`] and
+/// invoke `HistoryLockGuard::remove_pure_rust_history_dir_safe`.
 #[cfg(not(unix))]
 pub(crate) fn remove_pure_rust_history_dir_safe(
     datadir: &Path,
@@ -7917,7 +7917,7 @@ fn write_durable_mark_atomic(
     history_dir: &HistoryDirHandle,
     mark: DurableMark,
     #[cfg(unix)] parent_datadir_fd: Option<&rustix::fd::OwnedFd>,
-    lock_guard: Option<&RocksDbNativeLockGuard>,
+    lock_guard: Option<&HistoryLockGuard>,
     #[cfg(unix)] on_created: Option<&mut dyn FnMut((u64, u64))>,
 ) -> Result<(Option<(u64, u64)>, u64), StoreError> {
     let mut buf = [0u8; DURABLE_RECORD_LEN];
@@ -11684,7 +11684,7 @@ mod tests {
                 );
 
                 // Remove the source `chain_history/` using the exact production safe-wipe path.
-                let lock = crate::store::acquire_rocksdb_native_lock_guard(src_dir.path())
+                let lock = crate::store::acquire_history_lock_guard(src_dir.path())
                     .expect("acquire native lock for safe wipe");
                 lock.remove_pure_rust_history_dir_safe(src_dir.path(), CHAIN_HISTORY_SUBDIR)
                     .expect("safe removal must succeed with hard-linked checkpointed segment");
@@ -12365,5 +12365,77 @@ mod tests {
                 Some(format!("block-hash-{:08}-padding-bytes", total_keys - 1).into_bytes())
             );
         }
+    }
+}
+
+/// Immutable history used by replica mounts. The enclosing backend holds the shared datadir lock.
+#[cfg(feature = "ethrexdb")]
+pub struct HistorySnapshot(Arc<dyn StorageReadView>);
+#[cfg(feature = "ethrexdb")]
+impl fmt::Debug for HistorySnapshot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("HistorySnapshot")
+    }
+}
+#[cfg(feature = "ethrexdb")]
+impl HistorySnapshot {
+    pub fn open(dir: &Path) -> Result<Self, StoreError> {
+        if crate::inspect_datadir_layout(dir)?.has_rocksdb_files {
+            return Err(StoreError::Custom(
+                "legacy RocksDB history is unsupported".into(),
+            ));
+        }
+        open_pure_rust_history_read_only_view(dir)?
+            .map(Self)
+            .ok_or_else(|| StoreError::Custom("missing chain_history/".into()))
+    }
+    fn denied() -> StoreError {
+        StoreError::Custom("read-only chain history".into())
+    }
+}
+#[cfg(feature = "ethrexdb")]
+impl StorageBackend for HistorySnapshot {
+    fn begin_read(&self) -> Result<Arc<dyn StorageReadView>, StoreError> {
+        Ok(self.0.clone())
+    }
+    fn clear_table(&self, _: &'static str) -> Result<(), StoreError> {
+        Err(Self::denied())
+    }
+    fn begin_write(&self) -> Result<Box<dyn StorageWriteBatch>, StoreError> {
+        Err(Self::denied())
+    }
+    fn begin_locked(&self, table: &'static str) -> Result<Box<dyn StorageLockedView>, StoreError> {
+        struct LockedSnapshot(Arc<dyn StorageReadView>, &'static str);
+        impl StorageLockedView for LockedSnapshot {
+            fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+                self.0.get(self.1, key)
+            }
+        }
+        route_table(table)?;
+        Ok(Box::new(LockedSnapshot(self.0.clone(), table)))
+    }
+    fn create_checkpoint(&self, _: &Path) -> Result<(), StoreError> {
+        Err(Self::denied())
+    }
+}
+#[cfg(feature = "ethrexdb")]
+impl ChainHistoryStore for HistorySnapshot {
+    fn open_archival_sidecar(_: &Path, _: usize) -> Result<Self, StoreError> {
+        Err(Self::denied())
+    }
+    fn rebind_checkpoint_metadata(
+        _: &Path,
+        _: &'static str,
+        _: &[u8],
+        _: &[u8],
+    ) -> Result<(), StoreError> {
+        Err(Self::denied())
+    }
+    fn read_metadata_value_readonly(
+        dir: &Path,
+        table: &'static str,
+        key: &[u8],
+    ) -> Result<Option<Vec<u8>>, StoreError> {
+        EthrexDbChainHistory::read_metadata_value_readonly(dir, table, key)
     }
 }

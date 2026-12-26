@@ -6,7 +6,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 
 // Metrics defined in this module register into the Prometheus default registry,
 // so the metrics API exposes them via `gather_default_metrics()`. They are
-// populated by a periodic collector that reads `Store::rocksdb_stats()`.
+// populated by a periodic collector that reads `Store::storage_stats()`.
 
 pub static METRICS_DB: LazyLock<MetricsDB> = LazyLock::new(MetricsDB::default);
 

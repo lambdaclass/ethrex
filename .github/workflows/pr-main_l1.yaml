@@ -152,10 +152,10 @@ jobs:
       - name: Run integrity checker tests
         shell: bash
         run: |
-          cargo test -p ethrex-storage --features rocksdb --lib integrity 2>&1 | tee "$RUNNER_TEMP/integrity.log"
+          cargo test -p ethrex-storage --features ethrexdb --lib integrity 2>&1 | tee "$RUNNER_TEMP/integrity.log"
           grep -qE '^test (.*::)?every_table_is_checked_or_excluded_with_a_reason \.\.\. ok$' "$RUNNER_TEMP/integrity.log" || {
             echo "::error::every_table_is_checked_or_excluded_with_a_reason did not pass"; exit 1; }
-          cargo test -p ethrex-storage --features rocksdb --test integrity
+          cargo test -p ethrex-storage --features ethrexdb --test integrity
 
       # Crash-point matrix: each row aborts a child process at one storage write,
       # reopens the datadir as the node boots, and checks it with the checker above.
@@ -185,10 +185,6 @@ jobs:
           cache-pool: l1
           save-cache: 'true'
 
-      # `rocksdb` gates the test files that need the RocksDB backend's commit
-      # cadence. It has to be `ethrex-test`'s own feature: another crate turning
-      # on `ethrex-storage/rocksdb` does not satisfy that cfg, so without it here
-      # those files compile to nothing.
       - name: Run unit tests
         run: |
           if [ "${{ matrix.runner }}" = "ubuntu-22.04-arm" ]; then
@@ -201,11 +197,11 @@ jobs:
           fi
           if [ "${{ matrix.runner }}" = "macos-15" ]; then
             # macOS runners enforce a strict per-user thread/process limit (`ulimit -u`).
-            # Running all multi-threaded Tokio/RocksDB/RPC tests in parallel exhausts it
+            # Running all multi-threaded Tokio/storage/RPC tests in parallel exhausts it
             # with `EAGAIN` (`Os { code: 35, kind: WouldBlock }`).
             export RUST_TEST_THREADS=2
           fi
-          cargo test --workspace --features rocksdb --exclude 'ethrex-l2*' --exclude ethrex-prover --exclude ethrex-guest-program
+          cargo test --workspace --features ethrexdb --exclude 'ethrex-l2*' --exclude ethrex-prover --exclude ethrex-guest-program
 
       - name: Run Blockchain EF tests
         if: ${{ github.event_name != 'merge_group' }}

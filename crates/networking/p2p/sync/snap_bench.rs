@@ -98,7 +98,7 @@ async fn snap_loopback() {
     let engine = match full {
         #[cfg(feature = "ethrexdb")]
         true => EngineType::EthrexDbHybrid,
-        _ => EngineType::RocksDB,
+        _ => EngineType::EthrexDbPureRust,
     };
     let mut store = Store::new(dir.path().join("client"), engine).expect("client");
     if full {
@@ -436,7 +436,8 @@ async fn snap2_reconstruction() {
         };
         for run in 1..=5 {
             let db = tempfile::tempdir().expect("client directory");
-            let store = Store::new(db.path().join("client"), EngineType::RocksDB).expect("client");
+            let store =
+                Store::new(db.path().join("client"), EngineType::EthrexDbPureRust).expect("client");
             let start = Instant::now();
             reconstruct_and_verify(&store, &flat, &pivot)
                 .await

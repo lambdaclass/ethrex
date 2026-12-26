@@ -18,10 +18,10 @@ async fn test_in_memory_store() {
     test_store_suite(EngineType::InMemory).await;
 }
 
-#[cfg(feature = "rocksdb")]
+#[cfg(feature = "ethrexdb")]
 #[tokio::test]
 async fn test_rocksdb_store() {
-    test_store_suite(EngineType::RocksDB).await;
+    test_store_suite(EngineType::EthrexDbPureRust).await;
 }
 
 // Creates an empty store, runs the test and then removes the store (if needed)

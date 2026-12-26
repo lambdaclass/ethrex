@@ -907,13 +907,14 @@ async fn replay_gap_needs_bodies() {
     );
 }
 
-#[cfg(feature = "rocksdb")]
+#[cfg(feature = "ethrexdb")]
 #[tokio::test]
-async fn rocksdb_database_passes_and_catches_a_deleted_node() {
+async fn pure_database_passes_and_rejects_truncated_state() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().to_str().unwrap();
     {
-        let store = build_store_with(EngineType::RocksDB, path, 2, false).await;
+        let mut store = Store::new(path, EngineType::EthrexDbPureRust).unwrap();
+        store.add_initial_state(genesis()).await.unwrap();
         store.shutdown().await.unwrap();
     }
     // `ethrex check-db` opens it read-only and leaves every file as it was.
@@ -930,26 +931,19 @@ async fn rocksdb_database_passes_and_catches_a_deleted_node() {
         files
     };
     let before = files();
-    let report = ethrex_storage::integrity::check_rocksdb_read_only(dir.path(), &opts()).unwrap();
+    let report = ethrex_storage::integrity::check_history_read_only(dir.path(), &opts()).unwrap();
     assert_clean(&report);
     assert_eq!(files(), before, "the read-only check wrote to the database");
     let missing = dir.path().join("missing");
-    assert!(ethrex_storage::integrity::check_rocksdb_read_only(&missing, &opts()).is_err());
+    assert!(ethrex_storage::integrity::check_history_read_only(&missing, &opts()).is_err());
     assert!(!missing.exists(), "the read-only check created a database");
 
     // Reopen, as the crash-matrix tests do after a simulated crash.
-    let store = Store::new(path, EngineType::RocksDB).unwrap();
+    let store = Store::new(path, EngineType::EthrexDbPureRust).unwrap();
     let report = check(&store);
     assert_clean(&report);
-    assert_eq!(report.stats.accounts, ACCOUNTS);
-
-    store.delete(ACCOUNT_TRIE_NODES, vec![0xa]).unwrap();
-    let report = check(&store);
-    assert!(
-        report
-            .problems
-            .iter()
-            .any(|p| p.kind == ProblemKind::MissingNode
-                && p.location == Location::AccountTrie { path: vec![0xa] })
-    );
+    store.shutdown().await.unwrap();
+    drop(store);
+    std::fs::write(dir.path().join("ethrexdb.dat"), b"truncated").unwrap();
+    assert!(ethrex_storage::integrity::check_history_read_only(dir.path(), &opts()).is_err());
 }

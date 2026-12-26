@@ -1,10 +1,8 @@
 #[cfg(feature = "ethrexdb")]
-use crate::backend::ethrexdb_hybrid::{EthrexDbHybridBackend, EthrexDbPureRustBackend};
+use crate::backend::ethrexdb_hybrid::EthrexDbHybridBackend;
 use crate::backend::pure_rust_history::{
     CHAIN_HISTORY_SUBDIR, open_pure_rust_history_read_only_view,
 };
-#[cfg(feature = "rocksdb")]
-use crate::backend::rocksdb::RocksDBBackend;
 use crate::{
     ETHREXDB_RC_LEGACY_SCHEMA_VERSION, ETHREXDB_STORE_SCHEMA_VERSION, STORE_METADATA_FILENAME,
     STORE_SCHEMA_VERSION,
@@ -1199,11 +1197,6 @@ impl Drop for ShardRoom<'_> {
     }
 }
 
-#[cfg(all(test, target_os = "linux", feature = "rocksdb-io-uring"))]
-fn shard_read_started_threads() -> usize {
-    SHARD_QUEUE.started_threads()
-}
-
 /// The shard-read threads' queue, once at least one of them runs. They are started on first
 /// use; after a start that got none, the next is tried at most a second later.
 fn shard_queue() -> Option<&'static ShardQueue> {
@@ -1247,16 +1240,6 @@ fn serve_shard_reads(queue: &ShardQueue) {
 
 fn serve_shard_reads_inner(queue: &ShardQueue, allow_rocksdb_registration: bool) {
     ON_SHARD_READ_THREAD.set(true);
-    #[cfg(feature = "rocksdb")]
-    let mut rocksdb_registered = if allow_rocksdb_registration
-        && crate::backend::rocksdb::is_rocksdb_batched_reads_needed()
-    {
-        crate::backend::rocksdb::read_batches_on_this_thread();
-        true
-    } else {
-        false
-    };
-    #[cfg(not(feature = "rocksdb"))]
     let _ = allow_rocksdb_registration;
     struct SpeculativeRunGuard<'a>(&'a ShardQueue);
     impl Drop for SpeculativeRunGuard<'_> {
@@ -1274,14 +1257,6 @@ fn serve_shard_reads_inner(queue: &ShardQueue, allow_rocksdb_registration: bool)
             PoppedShard::Foreground(read) => {
                 drop(slots);
                 queue.foreground_room.notify_one();
-                #[cfg(feature = "rocksdb")]
-                if allow_rocksdb_registration
-                    && !rocksdb_registered
-                    && crate::backend::rocksdb::is_rocksdb_batched_reads_needed()
-                {
-                    crate::backend::rocksdb::read_batches_on_this_thread();
-                    rocksdb_registered = true;
-                }
                 if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(read)) {
                     dispose_panic_payload(payload);
                 }
@@ -1290,14 +1265,6 @@ fn serve_shard_reads_inner(queue: &ShardQueue, allow_rocksdb_registration: bool)
             PoppedShard::Speculative(read) => {
                 drop(slots);
                 queue.speculative_room.notify_one();
-                #[cfg(feature = "rocksdb")]
-                if allow_rocksdb_registration
-                    && !rocksdb_registered
-                    && crate::backend::rocksdb::is_rocksdb_batched_reads_needed()
-                {
-                    crate::backend::rocksdb::read_batches_on_this_thread();
-                    rocksdb_registered = true;
-                }
                 let _spec_guard = SpeculativeRunGuard(queue);
                 if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(read)) {
                     dispose_panic_payload(payload);
@@ -1962,88 +1929,8 @@ fn sharded_flat_multi_get_into<const KEY_LEN: usize, T: Copy + Send + 'static>(
     Ok(counts)
 }
 
-/// Ceiling on the RocksDB shared block cache: 12 GiB.
-///
-/// This cache holds both data blocks AND the index/bloom-filter blocks for every
-/// open SST file (because we enable `cache_index_and_filter_blocks`), so its size
-/// is the effective upper bound on RocksDB's resident memory footprint. 12 GiB
-/// keeps the filter/index working set resident plus hot EVM state; a sweep on a
-/// synced mainnet node (32 GiB cap) found 8-16 GiB all keep up with head-following,
-/// with larger giving no gain (the OS page cache backstops the uncompressed state
-/// CFs) and ~8 GiB the floor where the filter set starts to thrash.
-pub const MAX_ROCKSDB_BLOCK_CACHE_SIZE_BYTES: usize = 12 * 1024 * 1024 * 1024;
-
-/// Floor on the RocksDB shared block cache: 512 MiB. Below this the per-SST
-/// index and filter blocks no longer stay resident and every trie read pays an
-/// extra disk seek, which is worse than the memory it saves. Applied even when
-/// it exceeds [`ROCKSDB_BLOCK_CACHE_MEMORY_PERCENT`] of a very small host, and
-/// even when it exceeds the detected limit outright: a node given less than this
-/// much memory cannot follow the chain anyway, so the floor is the more useful
-/// failure mode than a cache too small to hold the filters.
-pub const MIN_ROCKSDB_BLOCK_CACHE_SIZE_BYTES: usize = 512 * 1024 * 1024;
-
-/// Share of the host's (or cgroup's) memory the block cache may claim by default.
-///
-/// The rest has to cover the in-memory trie-layer backlog, block execution, the
-/// mempool, peer buffers and allocator slack, so the cache cannot have most of the
-/// machine. At 40% a 32 GiB host lands on the 12 GiB ceiling and a 16 GiB host gets
-/// ~6.4 GiB — under the ~8 GiB thrash floor, but that is the memory-constrained
-/// tradeoff the ceiling's docs describe, and it leaves the node room not to be
-/// OOM-killed.
-pub const ROCKSDB_BLOCK_CACHE_MEMORY_PERCENT: usize = 40;
-
-/// Default RocksDB shared block cache size, derived from the memory this process
-/// is actually allowed to use.
-///
-/// A fixed default cannot serve both a 64 GiB validator and a 16 GiB CI runner: the
-/// ceiling alone is 71% of a 16 GiB host, which leaves no headroom for the rest of
-/// the node. Sizes to [`ROCKSDB_BLOCK_CACHE_MEMORY_PERCENT`] of the detected limit —
-/// the smaller of physical memory and the cgroup limit, so a container is sized
-/// against its own allowance rather than the machine it lands on — clamped to
-/// [`MIN_ROCKSDB_BLOCK_CACHE_SIZE_BYTES`] ..=
-/// [`MAX_ROCKSDB_BLOCK_CACHE_SIZE_BYTES`]. Falls back to the ceiling when the limit
-/// cannot be detected, preserving the previous behavior.
-pub fn default_rocksdb_block_cache_size() -> usize {
-    let physical = physical_memory_bytes();
-    let cgroup = cgroup_memory_limit_bytes();
-    let limit = [physical, cgroup].into_iter().flatten().min();
-    let size = rocksdb_block_cache_size_beside_flat_state_for(limit);
-    // The cache size used to be a knowable constant; now it depends on the
-    // environment, on a code path that exists because a mis-sized cache was
-    // only ever discovered via an OOM kill. Leave the whole derivation in the
-    // log: which detector won, what it read, and what that resolved to.
-    let source = match (physical, cgroup) {
-        (None, None) => "undetected, falling back to the ceiling",
-        (Some(_), None) => "physical memory",
-        (None, Some(_)) => "cgroup limit",
-        (Some(p), Some(c)) => {
-            if c <= p {
-                "cgroup limit"
-            } else {
-                "physical memory"
-            }
-        }
-    };
-    info!(
-        detected_limit_bytes = ?limit,
-        source,
-        cache_bytes = size,
-        "sized RocksDB block cache"
-    );
-    size
-}
-
-/// Pure part of [`default_rocksdb_block_cache_size`]: the clamp, with the detected
-/// memory limit supplied by the caller. `None` means detection failed.
-pub fn rocksdb_block_cache_size_for(memory_limit: Option<usize>) -> usize {
-    let Some(limit) = memory_limit else {
-        return MAX_ROCKSDB_BLOCK_CACHE_SIZE_BYTES;
-    };
-    (limit.saturating_mul(ROCKSDB_BLOCK_CACHE_MEMORY_PERCENT) / 100).clamp(
-        MIN_ROCKSDB_BLOCK_CACHE_SIZE_BYTES,
-        MAX_ROCKSDB_BLOCK_CACHE_SIZE_BYTES,
-    )
-}
+/// Upper bound for the history value cache. The SST block cache separately caps at 16 MiB.
+pub const DEFAULT_HISTORY_CACHE_BYTES: usize = 32 * 1024 * 1024;
 
 const GIB: usize = 1024 * 1024 * 1024;
 
@@ -2059,17 +1946,8 @@ pub const FLAT_STATE_CACHE_MIN_MEMORY_BYTES: usize = 8 * GIB;
 /// unconstrained hosts (`> 32 GiB`) receive the full 4 GiB budget (3 GiB slots + 1 GiB accounts).
 pub const FLAT_STATE_CACHE_MID_MEMORY_MIN_BYTES: usize = 28 * GIB;
 
-/// Largest memory limit sized as a constrained host. Up to it the block cache keeps a
-/// lower ceiling ([`CONSTRAINED_ROCKSDB_BLOCK_CACHE_MAX_BYTES`]), a smaller default
-/// bytecode cache ([`CONSTRAINED_CODE_CACHE_SIZE`]), and a 512 MiB RocksDB DB write-buffer
-/// budget to leave OS page-cache headroom alongside the flat state cache (2 GiB under
-/// [`FLAT_STATE_CACHE_MID_MEMORY_MIN_BYTES`], 3 GiB in `28..=32 GiB`).
+/// Hosts at or below this limit use the smaller bytecode cache.
 pub const CONSTRAINED_MEMORY_MAX_BYTES: usize = 32 * GIB;
-
-/// Block cache ceiling on a constrained host (`8.5 GiB`), sized after `#7917`
-/// (`optimize_filters_for_hits` + hybrid Ribbon) freed ~1–2 GiB of filter RAM inside the
-/// block cache while staying above the ~8 GiB floor where filters begin to thrash.
-pub const CONSTRAINED_ROCKSDB_BLOCK_CACHE_MAX_BYTES: usize = 8 * GIB + GIB / 2;
 
 /// Default bytecode cache budget on a constrained host: 1.25 GiB.
 pub const CONSTRAINED_CODE_CACHE_SIZE: u64 = 1280 * 1024 * 1024;
@@ -2131,17 +2009,6 @@ pub fn flat_state_cache_budget_for(memory_limit: Option<usize>) -> FlatStateCach
             account_bytes: GIB / 2,
         },
         _ => FlatStateCacheBudget::default(),
-    }
-}
-
-/// [`rocksdb_block_cache_size_for`], with the ceiling lowered to
-/// [`CONSTRAINED_ROCKSDB_BLOCK_CACHE_MAX_BYTES`] on a constrained host, where the flat state
-/// cache takes the difference.
-pub fn rocksdb_block_cache_size_beside_flat_state_for(memory_limit: Option<usize>) -> usize {
-    let size = rocksdb_block_cache_size_for(memory_limit);
-    match memory_limit {
-        Some(limit) if is_constrained(limit) => size.min(CONSTRAINED_ROCKSDB_BLOCK_CACHE_MAX_BYTES),
-        _ => size,
     }
 }
 
@@ -2369,11 +2236,8 @@ pub struct EthrexDbConfig {
 /// don't need to override anything should keep calling [`Store::new`] directly.
 #[derive(Debug, Clone)]
 pub struct StoreConfig {
-    /// Size in bytes of the RocksDB shared block cache. With
-    /// `cache_index_and_filter_blocks` enabled (the ethrex default), this is
-    /// the effective ceiling on RocksDB's resident memory. Ignored for
-    /// in-memory backends.
-    pub rocksdb_block_cache_size: usize,
+    /// Per-cache byte ceiling for pure-Rust history reads.
+    pub history_cache_size: usize,
     /// Byte budget of the bytecode cache. `None` sizes it to the detected memory limit
     /// ([`code_cache_size_for`]); in-memory stores keep [`CODE_CACHE_MAX_SIZE`].
     pub code_cache_size: Option<u64>,
@@ -2392,9 +2256,9 @@ impl StoreConfig {
     /// An explicit cache size must come through here rather than overwriting a
     /// [`StoreConfig::default()`], which would run (and log) the memory
     /// detection only to discard its result.
-    pub fn with_rocksdb_block_cache_size(rocksdb_block_cache_size: usize) -> Self {
+    pub fn with_history_cache_size(history_cache_size: usize) -> Self {
         Self {
-            rocksdb_block_cache_size,
+            history_cache_size,
             code_cache_size: None,
             persist_channel_capacity: DEFAULT_PERSIST_CHANNEL_CAPACITY,
             ethrexdb: EthrexDbConfig::default(),
@@ -2404,7 +2268,7 @@ impl StoreConfig {
 
 impl Default for StoreConfig {
     fn default() -> Self {
-        Self::with_rocksdb_block_cache_size(default_rocksdb_block_cache_size())
+        Self::with_history_cache_size(DEFAULT_HISTORY_CACHE_BYTES)
     }
 }
 
@@ -5164,7 +5028,7 @@ impl Drop for DatadirLock {
 /// Returns a strong `Arc` that is attached directly to the backend (`RocksDBBackend` /
 /// `EthrexDbHybridBackend`), guaranteeing `LOCK_EX` stays held until the backend and every
 /// escaping writable handle (`Trie`, `BackendTrieDB`, background tasks) have dropped.
-#[cfg(feature = "rocksdb")]
+#[cfg(feature = "ethrexdb")]
 fn acquire_or_share_exclusive_datadir_lock(
     datadir: &Path,
 ) -> Result<Arc<dyn std::any::Any + Send + Sync>, StoreError> {
@@ -5223,13 +5087,13 @@ fn acquire_or_share_exclusive_datadir_lock(
 /// 2. Unlimited concurrent read-only mounts (`LOCK_SH`) succeed simultaneously.
 /// 3. Startup self-heal, migration, or a new live writer (`LOCK_EX`) fails closed and cannot wipe
 ///    or mutate the datadir while any read-only mount or escaping read view remains active.
-#[cfg(feature = "rocksdb")]
+#[cfg(feature = "ethrexdb")]
 #[derive(Debug)]
 pub(crate) struct ReadOnlyDatadirLock {
     _file: std::fs::File,
 }
 
-#[cfg(feature = "rocksdb")]
+#[cfg(feature = "ethrexdb")]
 impl ReadOnlyDatadirLock {
     pub(crate) fn try_acquire_shared(datadir: &Path) -> Result<Self, StoreError> {
         let lock_path = datadir.join(DATADIR_LOCK_FILENAME);
@@ -5451,11 +5315,7 @@ type StorageTries = HashMap<Address, (TrieWitness, Trie)>;
 pub enum EngineType {
     /// In-memory storage, non-persistent. Suitable for testing.
     InMemory,
-    /// RocksDB storage, persistent. Suitable for production.
-    #[cfg(feature = "rocksdb")]
-    RocksDB,
-    /// Hybrid Smart Shortcut storage: RocksDB for cold archival tables, `ethrexdb` (Format v2
-    /// inline-Merkle or v1) for live Ethereum state.
+    /// Compatibility spelling for EthrexDB with pure-Rust history.
     #[cfg(feature = "ethrexdb")]
     EthrexDbHybrid,
     /// Opt-in zero-RocksDB pure-Rust storage: `ethrexdb` Format v6 for live Ethereum state +
@@ -5470,8 +5330,6 @@ impl EngineType {
         match self {
             #[cfg(feature = "ethrexdb")]
             Self::EthrexDbHybrid | Self::EthrexDbPureRust => true,
-            #[cfg(feature = "rocksdb")]
-            Self::RocksDB => false,
             Self::InMemory => false,
         }
     }
@@ -6138,7 +5996,7 @@ impl Store {
     /// RocksDB observability snapshot (per-column-family sizes/keys/files, block
     /// cache, compaction). `None` for the in-memory backend. Read by the metrics
     /// collector; cheap (RocksDB property reads).
-    pub fn rocksdb_stats(&self) -> Option<crate::api::RocksDbStats> {
+    pub fn storage_stats(&self) -> Option<crate::api::StorageStats> {
         self.backend.db_stats()
     }
 
@@ -11056,13 +10914,13 @@ impl Store {
     ///
     /// Automatically detects EthrexDB Hybrid (`ethrexdb.dat` present, mounted with `O_RDONLY` +
     /// `flock(LOCK_SH | LOCK_NB)`) vs. legacy RocksDB (`RocksDBBackend::open_read_only`).
-    #[cfg(feature = "rocksdb")]
+    #[cfg(feature = "ethrexdb")]
     pub fn open_read_only(path: impl AsRef<Path>) -> Result<Self, StoreError> {
         Self::open_read_only_with_config(path, StoreConfig::default())
     }
 
     /// Opens an existing persistent datadir strictly read-only using the supplied [`StoreConfig`].
-    #[cfg(feature = "rocksdb")]
+    #[cfg(feature = "ethrexdb")]
     pub fn open_read_only_with_config(
         path: impl AsRef<Path>,
         config: StoreConfig,
@@ -11076,7 +10934,7 @@ impl Store {
     /// reuses that single verified lock across hybrid backend opening, attaches an optional
     /// `lifetime_guard` that drops strictly AFTER the underlying database finishes closing
     /// (including all escaping read views), and returns `(store, authoritative_backend_label)`.
-    #[cfg(feature = "rocksdb")]
+    #[cfg(feature = "ethrexdb")]
     pub fn open_read_only_strict_with_config(
         path: impl AsRef<Path>,
         config: StoreConfig,
@@ -11085,7 +10943,7 @@ impl Store {
         Self::open_read_only_inner(path, config, false, lifetime_guard)
     }
 
-    #[cfg(feature = "rocksdb")]
+    #[cfg(feature = "ethrexdb")]
     fn open_read_only_inner(
         path: impl AsRef<Path>,
         config: StoreConfig,
@@ -11189,30 +11047,18 @@ impl Store {
         if let Some(found) = read_store_schema_version(&db_path)? {
             check_schema_version(has_ethrexdb, found)?;
         }
-        let authoritative_backend_label = if has_ethrexdb { "ethrexdb" } else { "rocksdb" };
-
-        #[cfg(feature = "ethrexdb")]
-        let raw_backend: Arc<dyn StorageBackend> = if has_ethrexdb {
+        if !has_ethrexdb || has_rocksdb {
+            return Err(StoreError::Custom(
+                "expected a pure-Rust EthrexDB datadir".into(),
+            ));
+        }
+        let authoritative_backend_label = "ethrexdb-pure";
+        let raw_backend: Arc<dyn StorageBackend> =
             Arc::new(EthrexDbHybridBackend::open_read_only_with_lock(
                 &db_path,
                 &config.ethrexdb,
                 Arc::clone(&read_only_datadir_lock),
-            )?)
-        } else {
-            Arc::new(RocksDBBackend::open_read_only(&db_path)?)
-        };
-
-        #[cfg(not(feature = "ethrexdb"))]
-        let raw_backend: Arc<dyn StorageBackend> = {
-            if has_ethrexdb {
-                return Err(StoreError::Custom(format!(
-                    "datadir {} contains EthrexDB state (ethrexdb.dat); rebuild with `--features ethrexdb` to mount it read-only",
-                    db_path.display()
-                )));
-            }
-            Arc::new(RocksDBBackend::open_read_only(&db_path)?)
-        };
-
+            )?);
         // Tie the shared datadir lock's lifetime to `ReadOnlyBackend` (and every read view it
         // hands out) so escaping views/tries/tasks cannot release `LOCK_SH` before all handles drop.
         if !allow_create_lock {
@@ -11525,7 +11371,7 @@ impl Store {
         path: impl AsRef<Path>,
         engine_type: EngineType,
         // `config` only feeds the RocksDB backend; without that feature it is unused.
-        #[cfg_attr(not(feature = "rocksdb"), allow(unused_variables))] config: StoreConfig,
+        #[cfg_attr(not(feature = "ethrexdb"), allow(unused_variables))] config: StoreConfig,
     ) -> Result<Self, StoreError> {
         let db_path = path.as_ref().to_path_buf();
         let engine_schema_version = engine_type.schema_version();
@@ -11536,37 +11382,8 @@ impl Store {
         // opening any backend.
         let validate_backend_layout = |dir: &Path| -> Result<DatadirLayout, StoreError> {
             let layout = inspect_datadir_layout(dir)?;
-            #[cfg(feature = "rocksdb")]
-            if engine_type == EngineType::RocksDB
-                && (layout.has_any_pure_rust() || layout.has_ethrexdb_files)
-            {
-                let (artifact_hint, target_hint) = if layout.has_any_pure_rust() {
-                    ("chain_history/ / ethrexdb.dat", "ethrexdb-pure")
-                } else {
-                    ("ethrexdb.dat", "ethrexdb")
-                };
-                if let Some(found) = read_store_schema_version(dir)?
-                    && found > STORE_SCHEMA_VERSION
-                {
-                    return Err(StoreError::IncompatibleDBVersion {
-                        found,
-                        expected: STORE_SCHEMA_VERSION,
-                    });
-                }
-                return Err(StoreError::Custom(format!(
-                    "datadir {} contains EthrexDB state ({artifact_hint}); refusing to open with legacy RocksDB backend (build with --features ethrexdb and select --storage-backend {target_hint})",
-                    dir.display()
-                )));
-            }
             #[cfg(feature = "ethrexdb")]
-            if engine_type == EngineType::EthrexDbHybrid && layout.has_any_pure_rust() {
-                return Err(StoreError::Custom(format!(
-                    "datadir {} contains pure-Rust chain_history/ storage (including staging or transition trash); refusing to open with hybrid RocksDB backend (select --storage-backend ethrexdb-pure)",
-                    dir.display()
-                )));
-            }
-            #[cfg(feature = "ethrexdb")]
-            if engine_type == EngineType::EthrexDbPureRust {
+            if engine_type.is_ethrexdb() {
                 if layout.has_rocksdb_files {
                     return Err(StoreError::Custom(format!(
                         "datadir {} contains RocksDB files; refusing to open with pure-Rust ethrexdb-pure backend (select --storage-backend ethrexdb or start with a fresh datadir)",
@@ -11590,7 +11407,7 @@ impl Store {
             Ok(layout)
         };
 
-        #[cfg(feature = "rocksdb")]
+        #[cfg(feature = "ethrexdb")]
         let mut exclusive_datadir_lock: Option<Arc<dyn std::any::Any + Send + Sync>> = None;
 
         if engine_type != EngineType::InMemory {
@@ -11608,7 +11425,7 @@ impl Store {
             // Acquire (or share via outer CLI `DatadirLock`) the exclusive OS lock BEFORE
             // authoritative layout/schema inspection, metadata initialization, migrations, or
             // backend opening so no two writers or a writer and a read-only mount can race.
-            #[cfg(feature = "rocksdb")]
+            #[cfg(feature = "ethrexdb")]
             let lock = acquire_or_share_exclusive_datadir_lock(&db_path)?;
             let layout = validate_backend_layout(&db_path)?;
 
@@ -11630,27 +11447,6 @@ impl Store {
                     // of erroring out.
                     init_metadata_file(&db_path, engine_schema_version)?;
                 }
-                #[cfg(feature = "rocksdb")]
-                Some(v) if v < STORE_SCHEMA_VERSION && engine_type == EngineType::RocksDB => {
-                    // Open backend, attach the exclusive datadir lock directly to the backend,
-                    // run migrations, then drop obsolete CFs.
-                    // Cleanup must happen AFTER migrations so legacy CFs (e.g.
-                    // `receipts`) are still readable during the migration.
-                    let rocksdb = RocksDBBackend::open(&path, config.rocksdb_block_cache_size)?;
-                    rocksdb.set_exclusive_datadir_lock(lock);
-                    let rocksdb = Arc::new(rocksdb);
-                    crate::migrations::run_pending_migrations(rocksdb.as_ref(), &db_path, v)?;
-                    rocksdb.drop_obsolete_cfs(&path);
-                    let backend: Arc<dyn crate::api::StorageBackend> = rocksdb;
-                    let mut store = Self::from_backend(
-                        backend,
-                        db_path,
-                        DB_COMMIT_THRESHOLD,
-                        config.persist_channel_capacity,
-                    )?;
-                    store.uses_cow_snapshots = false;
-                    return Ok(store);
-                }
                 Some(_) => {
                     // The engine's own version, proceed normally. An EthrexDB datadir at
                     // ETHREXDB_RC_LEGACY_SCHEMA_VERSION is moved to its own version once
@@ -11660,35 +11456,18 @@ impl Store {
                     // engine type and the outer guard excludes it.
                 }
             }
-            #[cfg(feature = "rocksdb")]
+            #[cfg(feature = "ethrexdb")]
             {
                 exclusive_datadir_lock = Some(lock);
             }
         }
 
         match engine_type {
-            #[cfg(feature = "rocksdb")]
-            EngineType::RocksDB => {
-                let rocksdb = RocksDBBackend::open(&path, config.rocksdb_block_cache_size)?;
-                if let Some(lock) = exclusive_datadir_lock {
-                    rocksdb.set_exclusive_datadir_lock(lock);
-                }
-                rocksdb.drop_obsolete_cfs(&path);
-                let backend: Arc<dyn StorageBackend> = Arc::new(rocksdb);
-                let mut store = Self::from_backend(
-                    backend,
-                    db_path,
-                    DB_COMMIT_THRESHOLD,
-                    config.persist_channel_capacity,
-                )?;
-                store.uses_cow_snapshots = false;
-                Ok(store)
-            }
             #[cfg(feature = "ethrexdb")]
-            EngineType::EthrexDbHybrid => {
+            EngineType::EthrexDbHybrid | EngineType::EthrexDbPureRust => {
                 let mut hybrid = EthrexDbHybridBackend::open_with_config(
                     &path,
-                    config.rocksdb_block_cache_size,
+                    config.history_cache_size,
                     &config.ethrexdb,
                 )?;
                 if let Some(lock) = exclusive_datadir_lock {
@@ -11703,26 +11482,6 @@ impl Store {
                     );
                 }
                 let backend: Arc<dyn StorageBackend> = Arc::new(hybrid);
-                let mut store = Self::from_backend(
-                    backend,
-                    db_path,
-                    DB_COMMIT_THRESHOLD,
-                    config.persist_channel_capacity,
-                )?;
-                store.uses_cow_snapshots = false;
-                Ok(store)
-            }
-            #[cfg(feature = "ethrexdb")]
-            EngineType::EthrexDbPureRust => {
-                let mut pure_rust = EthrexDbPureRustBackend::open_with_history_and_config(
-                    &path,
-                    config.rocksdb_block_cache_size,
-                    &config.ethrexdb,
-                )?;
-                if let Some(lock) = exclusive_datadir_lock {
-                    pure_rust.set_exclusive_datadir_lock(lock);
-                }
-                let backend: Arc<dyn StorageBackend> = Arc::new(pure_rust);
                 let mut store = Self::from_backend(
                     backend,
                     db_path,
@@ -16612,8 +16371,6 @@ impl Store {
         if !self.has_read_cache() {
             return;
         }
-        #[cfg(feature = "rocksdb")]
-        crate::backend::rocksdb::warm_up_runtime();
 
         let Ok(head) = self.get_latest_block_number() else {
             return;
@@ -16884,7 +16641,7 @@ impl Store {
     /// Runs on the speculative lane of the shared Condvar-parked `shard-read` threads (which
     /// already register for RocksDB batched reads) instead of spawning a separate spinning Rayon
     /// pool. When no shard-read threads can be started, falls back to point reads on this thread.
-    #[cfg(all(test, feature = "rocksdb"))]
+    #[cfg(all(test, feature = "ethrexdb"))]
     fn warm_trie_node_keys(
         &self,
         table: &'static str,
@@ -20205,6 +19962,21 @@ impl Store {
     /// through the persistence worker, waits until durable, and verifies the root landed on disk.
     /// Intended for offline PGO training seeding so reopening the seeded DB requires zero replay.
     pub async fn commit_state_root_to_disk(&self, state_root: H256) -> Result<(), StoreError> {
+        if let Some(head) = self.inline_merkle_v2_head_block() {
+            if head.2 != state_root {
+                return Err(StoreError::Custom(format!(
+                    "requested root {state_root:#x} does not match EthrexDB head {:#x}",
+                    head.2
+                )));
+            }
+            self.checkpoint_inline_merkle_v2_through(head.1)?;
+            if self.inline_merkle_v2_durable_head_block() != Some(head) {
+                return Err(StoreError::Custom(
+                    "EthrexDB checkpoint did not persist the requested head".into(),
+                ));
+            }
+            return Ok(());
+        }
         let persist_tx = self.persist_tx.clone();
         tokio::task::spawn_blocking(move || {
             let guard = persist_tx
@@ -23361,7 +23133,6 @@ impl StateView {
     pub fn account_state(&self, address: Address) -> Result<Option<AccountState>, StoreError> {
         self.store.account_state_with_pinned(&self.pinned, address)
     }
-
     /// Batched account lookup served entirely from this pinned snapshot and trie cache,
     /// without re-binding against the live store.
     pub fn account_states_batch(
@@ -27992,7 +27763,7 @@ pub(crate) fn unix_file_id_from_stat(st: &rustix::fs::Stat) -> (u64, u64) {
 }
 
 /// Process-wide table coordinating exclusive writer datadir ownership across both
-/// [`RocksDbNativeLockGuard`] (`EthrexDbChainHistory`, transitions) and `RocksDBBackend` on Unix.
+/// [`HistoryLockGuard`] (`EthrexDbChainHistory`, transitions) and `RocksDBBackend` on Unix.
 ///
 /// Tracks both canonical datadir `(dev, ino)` pairs (`dirs`) and `<datadir>/LOCK` `(dev, ino)`
 /// pairs (`lock_files`) under a single mutex:
@@ -28340,7 +28111,7 @@ static HELD_PROCESS_LOCKS: std::sync::LazyLock<
 
 /// In-process RAII guard claiming exclusive writer ownership over a datadir (and its `<datadir>/LOCK`
 /// inode when present) before any backend opens `<datadir>/LOCK`. Shared between `RocksDBBackend`
-/// and [`RocksDbNativeLockGuard`].
+/// and [`HistoryLockGuard`].
 #[derive(Debug)]
 pub(crate) struct ProcessDatadirLockGuard {
     #[cfg(unix)]
@@ -28361,12 +28132,6 @@ pub(crate) struct ProcessDatadirLockGuard {
 }
 
 impl ProcessDatadirLockGuard {
-    /// Returns the owned datadir's `(dev, ino)` identity on Unix.
-    #[cfg(all(unix, feature = "rocksdb"))]
-    pub(crate) fn dir_key(&self) -> (u64, u64) {
-        self.dir_key
-    }
-
     /// Returns the kernel-pinned datadir descriptor captured when this lock guard was acquired.
     #[cfg(unix)]
     pub(crate) fn dir_fd(&self) -> &rustix::fd::OwnedFd {
@@ -28591,110 +28356,6 @@ impl ProcessDatadirLockGuard {
             }
         }
         Ok(())
-    }
-
-    /// Acquires and retains the cross-process POSIX `fcntl(F_SETLK)` (+ Linux `flock`) lock on
-    /// `<datadir>/LOCK` via `self.pinned_dir_fd` BEFORE checking format markers or invoking C++
-    /// `DB::open`. Under POSIX semantics, same-process `DB::open` re-locking the same inode with
-    /// `fcntl(F_SETLK)` succeeds while cross-process `EthrexDbChainHistory` and `RocksDBBackend`
-    /// writers are completely excluded across the entire pre-open check and `DB::open` window.
-    #[cfg(all(unix, feature = "rocksdb"))]
-    pub(crate) fn acquire_native_lock(&mut self, datadir: &Path) -> Result<(), StoreError> {
-        let file = self.open_and_lock_native_file(datadir)?;
-        self.native_lock_file = Some(file);
-        Ok(())
-    }
-
-    /// Records the `<datadir>/LOCK` inode via `statat(&self.pinned_dir_fd, "LOCK", SYMLINK_NOFOLLOW)`
-    /// after C++ `RocksDB::open` succeeds. If an adversarial concurrent hard-link race caused C++
-    /// RocksDB to open a `LOCK` inode ALREADY owned by another live guard in THIS process,
-    /// `on_collision` prepares `handle` (e.g., cancels background work) and parks `handle` inside
-    /// `HELD_PROCESS_LOCKS` until that owner drops its guard — preventing `DB::~DB()` from closing
-    /// the colliding fd and dropping the real owner's POSIX `fcntl(F_SETLK)` lock!
-    #[cfg(feature = "rocksdb")]
-    pub(crate) fn register_lock_file_or_park<T: std::any::Any + Send>(
-        &mut self,
-        datadir: &Path,
-        handle: T,
-        on_collision: impl FnOnce(&T),
-    ) -> Result<T, StoreError> {
-        #[cfg(unix)]
-        {
-            use rustix::fs::{AtFlags, FileType, statat};
-            use std::os::unix::fs::MetadataExt;
-            let datadir_fd = &self.pinned_dir_fd;
-            let lock_path = datadir.join("LOCK");
-            let mut held = HELD_PROCESS_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
-            // Check BOTH the pinned `datadir_fd/LOCK` AND (if `datadir` pathname was swapped while
-            // C++ `DB::open` resolved it) `datadir/LOCK` so any collision with another live owner
-            // in this process parks `handle` instead of closing its POSIX `fcntl` descriptor.
-            if let Ok(path_meta) = std::fs::symlink_metadata(&lock_path)
-                && path_meta.file_type().is_file()
-            {
-                let path_key = (path_meta.dev(), path_meta.ino());
-                if self.lock_file_key != Some(path_key) && held.lock_files.contains(&path_key) {
-                    on_collision(&handle);
-                    held.parked_collision_resources
-                        .entry(path_key)
-                        .or_default()
-                        .push(Box::new(handle));
-                    return Err(StoreError::LockError);
-                }
-            }
-            let st = statat(datadir_fd, "LOCK", AtFlags::SYMLINK_NOFOLLOW).map_err(|e| {
-                StoreError::Custom(format!(
-                    "failed to statat {} after opening backend: {e}",
-                    lock_path.display()
-                ))
-            })?;
-            if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
-                return Err(StoreError::Custom(format!(
-                    "refusing non-regular or symlinked LOCK file {}",
-                    lock_path.display()
-                )));
-            }
-            let key = unix_file_id_from_stat(&st);
-            #[allow(clippy::unnecessary_cast)]
-            let nlink = st.st_nlink as u64;
-            if self.lock_file_key != Some(key) {
-                if held.lock_files.contains(&key) {
-                    on_collision(&handle);
-                    held.parked_collision_resources
-                        .entry(key)
-                        .or_default()
-                        .push(Box::new(handle));
-                    return Err(StoreError::LockError);
-                }
-                if self.lock_file_key.is_some() {
-                    // Reject unexpected LOCK inode replacement after pre-open lock acquisition so
-                    // an unverified/unlocked inode can never replace the locked inode in the registry.
-                    on_collision(&handle);
-                    drop(handle);
-                    return Err(StoreError::Custom(format!(
-                        "LOCK file {} changed inode during backend open; refusing unverified lock",
-                        lock_path.display()
-                    )));
-                }
-                if nlink != 1 {
-                    return Err(StoreError::Custom(format!(
-                        "refusing hard-linked LOCK file {} (nlink={nlink})",
-                        lock_path.display()
-                    )));
-                }
-                held.lock_files.insert(key);
-                self.lock_file_key = Some(key);
-            } else if nlink != 1 {
-                return Err(StoreError::Custom(format!(
-                    "refusing hard-linked LOCK file {} (nlink={nlink})",
-                    lock_path.display()
-                )));
-            }
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = (datadir, on_collision);
-        }
-        Ok(handle)
     }
 }
 
@@ -30792,7 +30453,7 @@ fn acquire_process_datadir_lock_inner(
 /// pure-Rust writers can never collide with an older running `ethrex` binary or a same-process
 /// `RocksDBBackend` writer.
 #[derive(Debug)]
-pub struct RocksDbNativeLockGuard {
+pub struct HistoryLockGuard {
     file: Option<std::fs::File>,
     /// Dropped AFTER `file` is closed so the kernel lock is released before any same-process
     /// caller can claim the datadir or `LOCK` inode slot.
@@ -30814,7 +30475,7 @@ impl LockedManagedSlab {
     /// Unlinks this verified, exclusively locked managed slab relative to `guard.datadir_fd()`,
     /// re-verifying `(dev, ino)` and `nlink == 1` immediately before `unlinkat` while still
     /// holding the exclusive `flock`.
-    pub fn unlink(self, guard: &RocksDbNativeLockGuard, datadir: &Path) -> Result<(), StoreError> {
+    pub fn unlink(self, guard: &HistoryLockGuard, datadir: &Path) -> Result<(), StoreError> {
         #[cfg(unix)]
         {
             use rustix::fs::{AtFlags, FileType, statat, unlinkat};
@@ -30868,7 +30529,7 @@ impl LockedManagedSlab {
     }
 }
 
-impl RocksDbNativeLockGuard {
+impl HistoryLockGuard {
     /// Returns the kernel-pinned datadir descriptor captured when this lock was acquired.
     #[cfg(unix)]
     pub(crate) fn datadir_fd(&self) -> &rustix::fd::OwnedFd {
@@ -31028,7 +30689,7 @@ impl RocksDbNativeLockGuard {
     /// closed on unsupported Unix platforms rather than silently allowing replacement.
     pub fn rename_entry_to_locked_dest(
         &self,
-        dst: &RocksDbNativeLockGuard,
+        dst: &HistoryLockGuard,
         name: &std::ffi::OsStr,
     ) -> Result<(), StoreError> {
         #[cfg(unix)]
@@ -31072,7 +30733,7 @@ impl RocksDbNativeLockGuard {
     /// `child_name` from `parent_guard`'s pinned descriptor (`unlinkat(REMOVEDIR)`).
     pub fn unlink_owned_locks_and_rmdir_from_parent(
         self,
-        parent_guard: &RocksDbNativeLockGuard,
+        parent_guard: &HistoryLockGuard,
         child_name: &str,
         extra_owned_lock: Option<(&str, Option<&std::fs::File>)>,
     ) -> Result<(), StoreError> {
@@ -31194,7 +30855,7 @@ impl RocksDbNativeLockGuard {
     }
 }
 
-impl Drop for RocksDbNativeLockGuard {
+impl Drop for HistoryLockGuard {
     fn drop(&mut self) {
         // Explicitly unlock `flock` on Linux before closing `file` (so a concurrently `fork()`ed
         // child still before `execve()` never holds the shared open-file-description `flock`!),
@@ -31215,14 +30876,12 @@ impl Drop for RocksDbNativeLockGuard {
 /// Returns `Ok(guard)` when exclusive ownership is acquired, and `Err(StoreError::LockError)`
 /// when another process (such as an older `ethrex` binary predating `.ethrex_datadir.lock`) or
 /// another writer/guard in the same process currently holds the datadir lock.
-pub fn acquire_rocksdb_native_lock_guard(
-    datadir: &Path,
-) -> Result<RocksDbNativeLockGuard, StoreError> {
+pub fn acquire_history_lock_guard(datadir: &Path) -> Result<HistoryLockGuard, StoreError> {
     // Claim the process-wide datadir (and pre-existing LOCK inode) slot FIRST and pin
     // `datadir_fd`, then open & lock `<datadir>/LOCK` strictly relative to that pinned descriptor.
     let mut process_guard = acquire_process_datadir_lock(datadir)?;
     let file = process_guard.open_and_lock_native_file(datadir)?;
-    Ok(RocksDbNativeLockGuard {
+    Ok(HistoryLockGuard {
         file: Some(file),
         process_guard,
     })
@@ -31274,15 +30933,9 @@ fn open_history_read_only_view(
         return open_pure_rust_history_read_only_view(path);
     }
     if layout.has_rocksdb_current {
-        #[cfg(feature = "rocksdb")]
-        {
-            let backend = RocksDBBackend::open_read_only(path)?;
-            return backend.begin_snapshot_read().map(Some);
-        }
-        #[cfg(not(feature = "rocksdb"))]
-        {
-            return Ok(None);
-        }
+        return Err(StoreError::Custom(
+            "legacy RocksDB datadir requires a fresh sync".into(),
+        ));
     }
     if layout.has_substantive_rocksdb_files {
         return Err(StoreError::Custom(format!(
@@ -31294,7 +30947,7 @@ fn open_history_read_only_view(
 }
 
 #[allow(clippy::type_complexity)]
-pub fn inspect_rocksdb_identity_components_read_only(
+pub fn inspect_history_identity_components_read_only(
     path: &Path,
 ) -> Result<
     (
@@ -31339,30 +30992,14 @@ pub fn inspect_rocksdb_identity_components_read_only(
 /// snap-synced one that later backfilled all of it. The history backfill finds its frontier with
 /// the same rule.
 pub fn has_canonical_block_1_body_read_only(path: &Path) -> Result<bool, StoreError> {
-    #[cfg(feature = "rocksdb")]
-    {
-        let has_current = path.join("CURRENT").try_exists().map_err(|e| {
-            StoreError::Custom(format!(
-                "failed to stat {}/CURRENT during read-only block history check: {e}",
-                path.display()
-            ))
-        })?;
-        if !has_current {
-            return Ok(false);
-        }
-        let backend = RocksDBBackend::open_read_only(path)?;
-        let view = backend.begin_snapshot_read()?;
-        let Some(hash) = view.get(CANONICAL_BLOCK_HASHES, &1u64.to_le_bytes())? else {
-            return Ok(false);
-        };
-        let hash = H256::decode(&hash)?;
-        Ok(view.get(BODIES, &hash.encode_to_vec())?.is_some())
-    }
-    #[cfg(not(feature = "rocksdb"))]
-    {
-        let _ = path;
-        Ok(false)
-    }
+    let Some(view) = open_history_read_only_view(path, "history check")? else {
+        return Ok(false);
+    };
+    let Some(hash) = view.get(CANONICAL_BLOCK_HASHES, &1u64.to_le_bytes())? else {
+        return Ok(false);
+    };
+    let hash = H256::decode(&hash)?;
+    Ok(view.get(BODIES, &hash.encode_to_vec())?.is_some())
 }
 
 /// Strictly read-only validation of chain-history's stored genesis header, durable head recovery
@@ -31373,7 +31010,7 @@ pub fn has_canonical_block_1_body_read_only(path: &Path) -> Result<bool, StoreEr
 ///
 /// Returns `Ok(Some(recovered_durable_head))` when `LatestBlockNumber` is populated so callers can
 /// pass the recovered durable height directly into `validate_v2_reconcile_head_read_only`.
-pub fn validate_rocksdb_genesis_header_read_only(path: &Path) -> Result<Option<u64>, StoreError> {
+pub fn validate_history_genesis_header_read_only(path: &Path) -> Result<Option<u64>, StoreError> {
     let Some(view) = open_history_read_only_view(path, "read-only genesis header check")? else {
         return Ok(None);
     };
@@ -31654,10 +31291,10 @@ pub fn validate_v2_reconcile_head_read_only(
 /// Inspects readable RocksDB chain ID and canonical genesis hash strictly read-only without
 /// consulting `metadata.json`. Used both by [`inspect_db_identity_read_only`] (after schema
 /// validation) and by callers requiring both identity fields to decode cleanly.
-pub fn inspect_rocksdb_identity_ignoring_schema_file(
+pub fn inspect_history_identity_ignoring_schema_file(
     path: &Path,
 ) -> Result<(Option<u64>, Option<H256>), StoreError> {
-    let (chain_id_res, genesis_hash_res) = inspect_rocksdb_identity_components_read_only(path)?;
+    let (chain_id_res, genesis_hash_res) = inspect_history_identity_components_read_only(path)?;
     Ok((chain_id_res?, genesis_hash_res?))
 }
 
@@ -31717,7 +31354,7 @@ pub fn verify_ethrexdb_head_ancestry_at_latest_read_only(
         return Ok(());
     }
     let Some(view) = open_history_read_only_view(path, "read-only ancestry inspection")? else {
-        #[cfg(not(feature = "rocksdb"))]
+        #[cfg(not(feature = "ethrexdb"))]
         if path.join("CURRENT").try_exists().unwrap_or(false) {
             return Ok(());
         }
@@ -31965,7 +31602,7 @@ pub fn inspect_db_identity_read_only(path: &Path) -> Result<Option<DbIdentity>, 
     let Some(schema_version) = inspect_db_schema_version_read_only(path)? else {
         return Ok(None);
     };
-    let (chain_id, genesis_hash) = inspect_rocksdb_identity_ignoring_schema_file(path)?;
+    let (chain_id, genesis_hash) = inspect_history_identity_ignoring_schema_file(path)?;
     Ok(Some(DbIdentity {
         schema_version,
         chain_id,
@@ -31999,17 +31636,9 @@ pub fn verify_pgo_seed_db_read_only(
             )));
         }
     }
-    #[cfg(not(feature = "rocksdb"))]
     {
-        let _ = (expected_chain_id, expected_tip_number, expected_tip_hash);
-        Err(StoreError::Custom(
-            "PGO training requires the rocksdb storage backend".to_string(),
-        ))
-    }
-    #[cfg(feature = "rocksdb")]
-    {
-        let backend = RocksDBBackend::open_read_only(path)?;
-        let view = backend.begin_snapshot_read()?;
+        let view = open_history_read_only_view(path, "seed validation")?
+            .ok_or_else(|| StoreError::Custom("missing chain history".into()))?;
 
         #[derive(serde::Deserialize)]
         #[serde(rename_all = "camelCase")]
@@ -32844,13 +32473,17 @@ mod account_code_tests {
 
     /// Startup warm-up MUST remain strictly read-only even when invoked inside an active Tokio
     /// runtime against a disk-backed RocksDB store containing legacy (pre-bitmap) bytecode rows.
-    #[cfg(feature = "rocksdb")]
+    #[cfg(feature = "ethrexdb")]
     #[tokio::test]
     async fn warm_up_runtime_is_strictly_read_only_on_legacy_code_rows() {
         use ethrex_common::types::{AccountState, Genesis, GenesisAccount};
 
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::new(dir.path(), EngineType::RocksDB).unwrap();
+        let mut config = StoreConfig::default();
+        config.ethrexdb.code_slab = Some(false);
+        let store =
+            Store::new_with_config(dir.path(), EngineType::EthrexDbPureRust, config.clone())
+                .unwrap();
         let system_addr = Address::from_low_u64_be(0x4788);
         let code = jumpdest_dense_code();
         let code_bytes = Bytes::copy_from_slice(code.code());
@@ -32891,15 +32524,16 @@ mod account_code_tests {
         }
         drop(store);
 
-        let reopened = Store::new(dir.path(), EngineType::RocksDB).unwrap();
+        let reopened =
+            Store::new_with_config(dir.path(), EngineType::EthrexDbPureRust, config).unwrap();
         reopened.load_initial_state().await.unwrap();
         reopened.warm_up_runtime(&[system_addr]);
         // Yield to give any mistakenly spawned Tokio backfill task a chance to execute.
         tokio::task::yield_now().await;
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
 
-        let stored_after = reopened
-            .backend
+        let stored_after = crate::backend::pure_rust_history::HistorySnapshot::open(dir.path())
+            .unwrap()
             .begin_read()
             .unwrap()
             .get(ACCOUNT_CODES, code_hash.as_bytes())
@@ -33184,12 +32818,12 @@ mod account_code_tests {
     fn store_uses_the_configured_code_cache_budget() {
         let config = StoreConfig {
             code_cache_size: Some(300 * 1024 * 1024),
-            ..StoreConfig::with_rocksdb_block_cache_size(MIN_ROCKSDB_BLOCK_CACHE_SIZE_BYTES)
+            ..StoreConfig::with_history_cache_size(1024 * 1024)
         };
         let store = Store::new_with_config("", EngineType::InMemory, config).unwrap();
         assert_eq!(store.code_cache_budget_bytes(), 300 * 1024 * 1024);
 
-        let config = StoreConfig::with_rocksdb_block_cache_size(MIN_ROCKSDB_BLOCK_CACHE_SIZE_BYTES);
+        let config = StoreConfig::with_history_cache_size(1024 * 1024);
         let store = Store::new_with_config("", EngineType::InMemory, config).unwrap();
         assert_eq!(store.code_cache_budget_bytes(), CODE_CACHE_MAX_SIZE);
     }
@@ -33296,127 +32930,6 @@ mod account_code_tests {
                 .unwrap()
                 .contains(&code.hash)
         );
-    }
-
-    /// The flat state cache, the block cache ceiling and the default bytecode cache SHALL
-    /// follow the detected memory limit:
-    /// - Without a limit or under 8 GiB: flat state cache off, usual 12 GiB block ceiling and
-    ///   2 GiB bytecode cache.
-    /// - 8 GiB .. 28 GiB: 2 GiB flat state cache, constrained 8.5 GiB block ceiling and
-    ///   1.25 GiB bytecode cache.
-    /// - 28 GiB ..= 32 GiB: 3 GiB flat state cache, constrained 8.5 GiB block ceiling and
-    ///   1.25 GiB bytecode cache.
-    /// - Above 32 GiB: 4 GiB flat state cache, usual 12 GiB block ceiling and 2 GiB bytecode
-    ///   cache.
-    #[test]
-    fn caches_follow_the_detected_memory_limit() {
-        const GIB: usize = 1024 * 1024 * 1024;
-        let off = FlatStateCacheBudget::default();
-        let small = FlatStateCacheBudget {
-            slot_bytes: 3 * GIB / 2,
-            account_bytes: GIB / 2,
-        };
-        let mid = FlatStateCacheBudget {
-            slot_bytes: 9 * GIB / 4,
-            account_bytes: 3 * GIB / 4,
-        };
-        let full = FlatStateCacheBudget {
-            slot_bytes: 3 * GIB,
-            account_bytes: GIB,
-        };
-        let cases = [
-            (
-                None,
-                off,
-                MAX_ROCKSDB_BLOCK_CACHE_SIZE_BYTES,
-                CODE_CACHE_MAX_SIZE,
-            ),
-            (Some(4 * GIB), off, 4 * GIB * 40 / 100, CODE_CACHE_MAX_SIZE),
-            (
-                Some(8 * GIB - 1),
-                off,
-                (8 * GIB - 1) * 40 / 100,
-                CODE_CACHE_MAX_SIZE,
-            ),
-            (
-                Some(8 * GIB),
-                small,
-                8 * GIB * 40 / 100,
-                CONSTRAINED_CODE_CACHE_SIZE,
-            ),
-            (
-                Some(16 * GIB),
-                small,
-                16 * GIB * 40 / 100,
-                CONSTRAINED_CODE_CACHE_SIZE,
-            ),
-            (
-                Some(21 * GIB + GIB / 4),
-                small,
-                CONSTRAINED_ROCKSDB_BLOCK_CACHE_MAX_BYTES,
-                CONSTRAINED_CODE_CACHE_SIZE,
-            ),
-            (
-                Some(24 * GIB),
-                small,
-                CONSTRAINED_ROCKSDB_BLOCK_CACHE_MAX_BYTES,
-                CONSTRAINED_CODE_CACHE_SIZE,
-            ),
-            (
-                Some(28 * GIB - 1),
-                small,
-                CONSTRAINED_ROCKSDB_BLOCK_CACHE_MAX_BYTES,
-                CONSTRAINED_CODE_CACHE_SIZE,
-            ),
-            (
-                Some(28 * GIB),
-                mid,
-                CONSTRAINED_ROCKSDB_BLOCK_CACHE_MAX_BYTES,
-                CONSTRAINED_CODE_CACHE_SIZE,
-            ),
-            (
-                Some(31 * GIB),
-                mid,
-                CONSTRAINED_ROCKSDB_BLOCK_CACHE_MAX_BYTES,
-                CONSTRAINED_CODE_CACHE_SIZE,
-            ),
-            (
-                Some(32 * GIB),
-                mid,
-                CONSTRAINED_ROCKSDB_BLOCK_CACHE_MAX_BYTES,
-                CONSTRAINED_CODE_CACHE_SIZE,
-            ),
-            (Some(32 * GIB + 1), full, 12 * GIB, CODE_CACHE_MAX_SIZE),
-            (Some(33 * GIB), full, 12 * GIB, CODE_CACHE_MAX_SIZE),
-            (Some(64 * GIB), full, 12 * GIB, CODE_CACHE_MAX_SIZE),
-        ];
-        for (limit, flat, block_cache, code) in cases {
-            assert_eq!(flat_state_cache_budget_for(limit), flat, "{limit:?}");
-            assert_eq!(
-                rocksdb_block_cache_size_beside_flat_state_for(limit),
-                block_cache,
-                "{limit:?}"
-            );
-            assert_eq!(code_cache_size_for(limit), code, "{limit:?}");
-        }
-        // The small 8..24 GiB and mid 28..32 GiB flat state caches each cost less than what the
-        // constrained block and bytecode ceilings give up relative to the unconstrained ceilings.
-        let given_up = (12 * GIB - CONSTRAINED_ROCKSDB_BLOCK_CACHE_MAX_BYTES) as u64
-            + (CODE_CACHE_MAX_SIZE - CONSTRAINED_CODE_CACHE_SIZE);
-        let taken_small = (small.slot_bytes + small.account_bytes) as u64;
-        let taken_mid = (mid.slot_bytes + mid.account_bytes) as u64;
-        assert!(taken_small <= given_up);
-        assert!(taken_mid <= given_up);
-
-        // On a 32 GiB constrained host, the 3 GiB flat state cache plus the constrained
-        // 8.5 GiB block cache and 1.25 GiB bytecode cache total 12.75 GiB (leaving >= 19 GiB
-        // for Prysm, execution/memtables, and Linux OS page cache).
-        let sigma_total_caches = rocksdb_block_cache_size_beside_flat_state_for(Some(32 * GIB))
-            as u64
-            + code_cache_size_for(Some(32 * GIB))
-            + (mid.slot_bytes + mid.account_bytes) as u64;
-        assert_eq!(sigma_total_caches, (12 * GIB + 3 * GIB / 4) as u64);
-        assert!(sigma_total_caches < (32 * GIB / 2) as u64);
     }
 
     #[test]
@@ -36591,7 +36104,7 @@ mod backfill_write_tests {
 /// The schema-version guard runs before any backend is opened, so these tests need
 /// a persistent `EngineType` but never touch RocksDB itself.
 #[cfg(test)]
-#[cfg(feature = "rocksdb")]
+#[cfg(feature = "ethrexdb")]
 mod schema_version_guard_tests {
     use super::*;
 
@@ -36616,17 +36129,20 @@ mod schema_version_guard_tests {
         // "migration failed" — and must not rewrite the marker, so the newer
         // build can still open the database.
         let dir = tempfile::tempdir().unwrap();
-        let newer = STORE_SCHEMA_VERSION + 1;
+        let newer = crate::ETHREXDB_STORE_SCHEMA_VERSION + 1;
         write_marker(dir.path(), newer);
 
-        let result =
-            Store::new_with_config(dir.path(), EngineType::RocksDB, StoreConfig::default());
+        let result = Store::new_with_config(
+            dir.path(),
+            EngineType::EthrexDbPureRust,
+            StoreConfig::default(),
+        );
 
         assert!(
             matches!(
                 result,
                 Err(StoreError::IncompatibleDBVersion { found, expected })
-                    if found == newer && expected == STORE_SCHEMA_VERSION
+                    if found == newer && expected == crate::ETHREXDB_STORE_SCHEMA_VERSION
             ),
             "expected IncompatibleDBVersion, got {:?}",
             result.err()
@@ -36641,14 +36157,17 @@ mod schema_version_guard_tests {
         let dir = tempfile::tempdir().unwrap();
         write_marker(dir.path(), 0);
 
-        let result =
-            Store::new_with_config(dir.path(), EngineType::RocksDB, StoreConfig::default());
+        let result = Store::new_with_config(
+            dir.path(),
+            EngineType::EthrexDbPureRust,
+            StoreConfig::default(),
+        );
 
         assert!(
             matches!(
                 result,
                 Err(StoreError::IncompatibleDBVersion { found: 0, expected })
-                    if expected == STORE_SCHEMA_VERSION
+                    if expected == crate::ETHREXDB_STORE_SCHEMA_VERSION
             ),
             "expected IncompatibleDBVersion, got {:?}",
             result.err()
@@ -36726,14 +36245,14 @@ mod schema_version_guard_tests {
 
 /// Block 1 tells a datadir with the full block history from one that snap sync left.
 #[cfg(test)]
-#[cfg(feature = "rocksdb")]
+#[cfg(feature = "ethrexdb")]
 mod canonical_block_1_body_tests {
     use super::*;
 
     /// A RocksDB datadir with canonical headers `0..=2` and the bodies in `bodies`.
     async fn datadir_with_bodies(bodies: std::ops::RangeInclusive<u64>) -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
-        let mut store = Store::new(dir.path(), EngineType::RocksDB).unwrap();
+        let mut store = Store::new(dir.path(), EngineType::EthrexDbPureRust).unwrap();
         store.add_initial_state(Genesis::default()).await.unwrap();
         let mut canonical = vec![];
         let mut parent_hash = Genesis::default().get_block().hash();
@@ -36753,11 +36272,17 @@ mod canonical_block_1_body_tests {
                     .unwrap();
             }
         }
-        store
-            .forkchoice_update(canonical, 2, parent_hash, None, None)
-            .await
+        let mut tx = store.backend.begin_write().unwrap();
+        for (number, hash) in canonical {
+            tx.put(
+                CANONICAL_BLOCK_HASHES,
+                &number.to_le_bytes(),
+                &hash.encode_to_vec(),
+            )
             .unwrap();
-        store.advance_flushed_upto(2).unwrap();
+        }
+        tx.commit().unwrap();
+        drop(tx);
         store.shutdown().await.unwrap();
         dir
     }
@@ -36790,7 +36315,7 @@ mod canonical_block_1_body_tests {
         let dir = tempfile::tempdir().unwrap();
         assert!(!has_canonical_block_1_body_read_only(dir.path()).unwrap());
 
-        let mut store = Store::new(dir.path(), EngineType::RocksDB).unwrap();
+        let mut store = Store::new(dir.path(), EngineType::EthrexDbPureRust).unwrap();
         store.add_initial_state(Genesis::default()).await.unwrap();
         store.shutdown().await.unwrap();
         drop(store);
@@ -36882,54 +36407,9 @@ mod ethrexdb_schema_version_tests {
         assert_holds_genesis(&store).await;
         assert_eq!(version(dir.path()), 5);
 
-        // RocksDB datadirs stay at the version v34 opens.
         let dir = tempfile::tempdir().unwrap();
-        create(dir.path(), EngineType::RocksDB).await;
-        assert_eq!(version(dir.path()), 4);
-    }
-
-    #[tokio::test]
-    async fn rocksdb_refuses_an_ethrexdb_datadir_by_its_version() {
-        let dir = tempfile::tempdir().unwrap();
-        create(dir.path(), EngineType::EthrexDbHybrid).await;
-
-        assert_refused_as_newer(Store::new(dir.path(), EngineType::RocksDB), 5, 4);
-
-        // Releases before v35 do not know the EthrexDB file names. With the state file out of the
-        // way the version alone has to stop them, read-only mounts included.
-        let state = dir.path().join(crate::ETHREXDB_STATE_FILENAME);
-        let aside = tempfile::tempdir().unwrap();
-        let hidden = aside.path().join("state");
-        for entry in std::fs::read_dir(dir.path()).unwrap() {
-            let entry = entry.unwrap();
-            let name = entry.file_name();
-            if crate::is_ethrexdb_presence_filename(name.to_str().unwrap()) {
-                assert_eq!(entry.path(), state, "unexpected EthrexDB file");
-                std::fs::copy(entry.path(), &hidden).unwrap();
-                std::fs::remove_file(entry.path()).unwrap();
-            }
-        }
-        assert_refused_as_newer(Store::new(dir.path(), EngineType::RocksDB), 5, 4);
-        assert_refused_as_newer(Store::open_read_only(dir.path()), 5, 4);
-
-        // Control: at version 4 the same companion opens as RocksDB, without its state.
-        set_version(dir.path(), 4);
-        let store = open(dir.path(), EngineType::RocksDB).await;
-        assert_eq!(
-            store.get_canonical_block_hash(0).await.unwrap(),
-            Some(genesis().get_block().hash())
-        );
-        assert!(!matches!(
-            store.get_account_info(0, ACCOUNT).await,
-            Ok(Some(_))
-        ));
-        drop(store);
-
-        // The refusals changed nothing: with its files back the datadir opens and has its state.
-        set_version(dir.path(), 5);
-        std::fs::copy(&hidden, &state).unwrap();
-        let store = open(dir.path(), EngineType::EthrexDbHybrid).await;
-        assert_holds_genesis(&store).await;
+        create(dir.path(), EngineType::EthrexDbPureRust).await;
+        assert_eq!(version(dir.path()), 5);
     }
 
     #[tokio::test]
@@ -36946,20 +36426,18 @@ mod ethrexdb_schema_version_tests {
         assert_eq!(version(dir.path()), 5);
         assert_holds_genesis(&store).await;
         drop(store);
-        assert_refused_as_newer(Store::new(dir.path(), EngineType::RocksDB), 5, 4);
     }
 
     #[tokio::test]
     async fn a_refused_ethrexdb_open_keeps_a_rocksdb_datadir_usable() {
         let dir = tempfile::tempdir().unwrap();
-        create(dir.path(), EngineType::RocksDB).await;
-
-        assert!(Store::new(dir.path(), EngineType::EthrexDbHybrid).is_err());
-
-        assert_eq!(version(dir.path()), 4);
-        assert!(!dir.path().join(crate::ETHREXDB_STATE_FILENAME).exists());
-        let store = open(dir.path(), EngineType::RocksDB).await;
-        assert_holds_genesis(&store).await;
+        std::fs::write(dir.path().join("CURRENT"), b"MANIFEST-000001\n").unwrap();
+        assert!(Store::new(dir.path(), EngineType::EthrexDbPureRust).is_err());
+        assert_eq!(
+            std::fs::read(dir.path().join("CURRENT")).unwrap(),
+            b"MANIFEST-000001\n"
+        );
+        assert!(!dir.path().join("chain_history").exists());
     }
 
     #[tokio::test]
@@ -36990,7 +36468,10 @@ mod ethrexdb_schema_version_tests {
 
     #[tokio::test]
     async fn checkpoints_carry_the_version_of_their_backend() {
-        for (engine, expected) in [(EngineType::EthrexDbHybrid, 5), (EngineType::RocksDB, 4)] {
+        for (engine, expected) in [
+            (EngineType::EthrexDbHybrid, 5),
+            (EngineType::EthrexDbPureRust, 5),
+        ] {
             let dir = tempfile::tempdir().unwrap();
             let mut store = Store::new(dir.path().join("db"), engine).unwrap();
             store.add_initial_state(genesis()).await.unwrap();
@@ -37031,13 +36512,8 @@ mod datadir_tests {
             layout.has_rocksdb_files,
             "LOG is still tracked conservatively for mixed pure-Rust rejection"
         );
-        #[cfg(feature = "rocksdb")]
-        {
-            let store = Store::new(dir.path(), EngineType::RocksDB).expect(
-                "fresh Store::new(RocksDB) must succeed with unrelated jwt.hex + LOG (#5680)",
-            );
-            drop(store);
-        }
+        #[cfg(feature = "ethrexdb")]
+        assert!(Store::new(dir.path(), EngineType::EthrexDbPureRust).is_err());
     }
 
     #[test]
@@ -37065,11 +36541,11 @@ mod datadir_tests {
     #[test]
     fn rocksdb_native_lock_guard_excludes_reentry_and_symlink_alias_until_dropped() {
         let dir = tempfile::tempdir().unwrap();
-        let guard = acquire_rocksdb_native_lock_guard(dir.path()).unwrap();
+        let guard = acquire_history_lock_guard(dir.path()).unwrap();
 
         // Same-process re-entry must fail closed with LockError without releasing the active lock.
         assert!(matches!(
-            acquire_rocksdb_native_lock_guard(dir.path()),
+            acquire_history_lock_guard(dir.path()),
             Err(StoreError::LockError)
         ));
 
@@ -37081,16 +36557,16 @@ mod datadir_tests {
             let alias_dir = alias_parent.path().join("datadir_alias");
             std::os::unix::fs::symlink(dir.path(), &alias_dir).unwrap();
             assert!(matches!(
-                acquire_rocksdb_native_lock_guard(&alias_dir),
+                acquire_history_lock_guard(&alias_dir),
                 Err(StoreError::LockError)
             ));
             drop(guard);
-            let _guard2 = acquire_rocksdb_native_lock_guard(&alias_dir).unwrap();
+            let _guard2 = acquire_history_lock_guard(&alias_dir).unwrap();
         }
         #[cfg(not(unix))]
         {
             drop(guard);
-            let _guard2 = acquire_rocksdb_native_lock_guard(dir.path()).unwrap();
+            let _guard2 = acquire_history_lock_guard(dir.path()).unwrap();
         }
     }
 }
@@ -37591,13 +37067,6 @@ mod state_view_tests {
     #[test]
     fn state_view_is_pinned_across_a_commit_in_memory() {
         state_view_is_pinned_across_a_commit(Store::new("", EngineType::InMemory).unwrap());
-    }
-
-    #[cfg(feature = "rocksdb")]
-    #[test]
-    fn state_view_is_pinned_across_a_commit_rocksdb() {
-        let dir = tempfile::tempdir().unwrap();
-        state_view_is_pinned_across_a_commit(Store::new(dir.path(), EngineType::RocksDB).unwrap());
     }
 
     #[test]
@@ -39296,12 +38765,11 @@ mod shard_read_tests {
     }
 }
 
-#[cfg(all(test, feature = "rocksdb"))]
+#[cfg(all(test, feature = "ethrexdb"))]
 #[allow(clippy::unwrap_used)]
 mod flat_batch_read_tests {
     use super::trie_commit_tests::state_root_node;
     use super::*;
-    use crate::backend::rocksdb::RocksDBBackend;
     use crate::layering::{account_leaf_key, prefixed_storage_leaf_key};
 
     fn address(n: u64) -> Address {
@@ -39355,14 +38823,6 @@ mod flat_batch_read_tests {
         tx.commit().unwrap();
     }
 
-    /// Keeps the tests that count `io_uring` rings from running alongside this one, whose
-    /// shard reads may give the shard-read threads their rings.
-    fn counting_rings() -> std::sync::MutexGuard<'static, ()> {
-        crate::backend::rocksdb::tests::RING_COUNT
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
     /// The state the disk of [`store`] holds: it keeps this root's node, and its flat tables
     /// stand in for the rest of the trie.
     fn base_root() -> H256 {
@@ -39377,9 +38837,7 @@ mod flat_batch_read_tests {
 
     /// Like [`store`], with the flat key-value frontier at `frontier`.
     fn store_with_frontier(dir: &Path, frontier: &[u8], accounts: u64, slots: u64) -> Store {
-        let backend: Arc<dyn StorageBackend> = Arc::new(
-            RocksDBBackend::open(dir.join("db"), MAX_ROCKSDB_BLOCK_CACHE_SIZE_BYTES).unwrap(),
-        );
+        let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::open().unwrap());
         let mut tx = backend.begin_write().unwrap();
         tx.put(MISC_VALUES, b"last_written", frontier).unwrap();
         tx.put(ACCOUNT_TRIE_NODES, &[], &state_root_node(0x99).1)
@@ -39416,7 +38874,6 @@ mod flat_batch_read_tests {
     fn batched_flat_reads_match_point_reads_in_input_order() {
         const ACCOUNTS: u64 = 300;
         const SLOTS: u64 = 3;
-        let _serial = counting_rings();
         let dir = tempfile::tempdir().unwrap();
         let store = store(dir.path(), ACCOUNTS, SLOTS);
         let base = base_root();
@@ -39504,169 +38961,14 @@ mod flat_batch_read_tests {
         );
     }
 
-    /// Batched flat-table reads from any number of short-lived threads, one after another and
-    /// many at once, SHALL open no `io_uring` ring beyond the one each shard-read and
-    /// batched-read thread may hold; with their shards read on the calling thread through the
-    /// point-read fallback they SHALL open none.
-    #[cfg(all(target_os = "linux", feature = "rocksdb-io-uring"))]
-    #[test]
-    fn batched_flat_reads_open_no_io_uring_rings_beyond_their_threads() {
-        use crate::backend::rocksdb::batched_reads::{READ_THREADS, force_point_reads};
-        use crate::backend::rocksdb::tests::io_uring_rings;
-
-        const CALLERS: u64 = 1_200;
-        const CONCURRENT: usize = 64;
-        // Three shards per batch.
-        const SLOTS: u64 = 48;
-        const FALLBACK_CALLERS: u64 = 64;
-        const ADDRESSES_PER_FALLBACK: u64 = CALLERS / FALLBACK_CALLERS;
-
-        let _serial = counting_rings();
-        let dir = tempfile::tempdir().unwrap();
-        let store = store(dir.path(), CALLERS, SLOTS);
-        let root = base_root();
-        const TRIE_CALLERS: usize = 64;
-        const TRIE_KEYS_PER_CALLER: usize = 16;
-        // Write 2 * TRIE_CALLERS distinct cold key ranges with 2 KiB values (~32 KiB per caller,
-        // spanning multiple 16 KiB SST data blocks each) so every pooled trie-warm caller AND
-        // every subsequent point-read fallback caller hits fresh uncached SST data blocks.
-        let trie_value = vec![0x5au8; 2048];
-        let mut trie_tx = store.backend.begin_write().unwrap();
-        for c in 0..(2 * TRIE_CALLERS) {
-            for k in 0..TRIE_KEYS_PER_CALLER {
-                let id = ((c * TRIE_KEYS_PER_CALLER + k) as u32).to_be_bytes();
-                trie_tx.put(ACCOUNT_TRIE_NODES, &id, &trie_value).unwrap();
-            }
-        }
-        trie_tx.commit().unwrap();
-        store.backend.flush().unwrap();
-        let read_slots = |a: u64| {
-            let query: Vec<(H256, H256, H256)> = (0..SLOTS)
-                .map(|s| (hash_address_fixed(&address(a)), H256::zero(), slot(s)))
-                .collect();
-            let values = store
-                .get_storage_values_batch_by_root(root, &query)
-                .unwrap();
-            for (s, got) in (0..SLOTS).zip(values) {
-                assert_eq!(got, Some(value(a, s)), "account {a} slot {s}");
-            }
-        };
-        let read_slots = &read_slots;
-        let trie_range = |caller: usize| -> Vec<Vec<u8>> {
-            (0..TRIE_KEYS_PER_CALLER)
-                .map(|k| {
-                    ((caller * TRIE_KEYS_PER_CALLER + k) as u32)
-                        .to_be_bytes()
-                        .to_vec()
-                })
-                .collect()
-        };
-
-        // Run TRIE_CALLERS (64 > SHARD_READ_THREADS_MAX=32) short-lived trie-warming submitters
-        // over distinct 32 KiB cold SST ranges before the flat-read callers, exercising both
-        // pooled trie warming and flat batched reads under the combined `started_shard_threads +
-        // READ_THREADS` ceiling. The isolated fresh-process trie-only positive control and
-        // shard-worker ceiling live in `tests/rocksdb_io_uring_trie_warm.rs`, where no concurrent
-        // backend tests can open `rocksdb-read` rings.
-        const TRIE_SUBMITTER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
-        let before = io_uring_rings();
-        for c in 0..TRIE_CALLERS {
-            let keys = trie_range(c);
-            let store = store.clone();
-            let (tx, rx) = std::sync::mpsc::channel();
-            let handle = std::thread::spawn(move || {
-                let res = store.warm_trie_node_keys(ACCOUNT_TRIE_NODES, keys);
-                let _ = tx.send(res);
-            });
-            let hits = rx
-                .recv_timeout(TRIE_SUBMITTER_TIMEOUT)
-                .expect("trie-warming submitter hung (lost wakeup or missing shard completion)")
-                .unwrap();
-            assert_eq!(hits, TRIE_KEYS_PER_CALLER);
-            handle.join().unwrap();
-        }
-        let started_shard_threads = shard_read_started_threads();
-        let target_shard_threads = shard_read_threads(ethrex_common::utils::effective_fast_cpus());
-        assert!(
-            started_shard_threads > 0 && started_shard_threads <= target_shard_threads,
-            "unexpected shard-read worker count: started={started_shard_threads} target={target_shard_threads}"
-        );
-
-        for a in 0..CALLERS / 2 {
-            std::thread::scope(|scope| {
-                scope.spawn(move || read_slots(a));
-            });
-        }
-        let at_once: Vec<u64> = (CALLERS / 2..CALLERS).collect();
-        for callers in at_once.chunks(CONCURRENT) {
-            std::thread::scope(|scope| {
-                for &a in callers {
-                    scope.spawn(move || read_slots(a));
-                }
-            });
-        }
-        let opened_total = io_uring_rings() - before;
-        assert!(
-            opened_total <= started_shard_threads + READ_THREADS,
-            "{opened_total} total rings opened across trie + flat callers (limit {started_shard_threads} + {READ_THREADS})"
-        );
-
-        let rings = io_uring_rings();
-        for caller in 0..FALLBACK_CALLERS {
-            let first = caller * ADDRESSES_PER_FALLBACK;
-            let addresses: Vec<Address> = (first..first + ADDRESSES_PER_FALLBACK)
-                .map(address)
-                .collect();
-            let states = std::thread::scope(|scope| {
-                scope
-                    .spawn(|| {
-                        SHARD_READ_THREADS_UNAVAILABLE.set(true);
-                        force_point_reads(true);
-                        store
-                            .get_account_states_batch_by_root(root, &addresses)
-                            .unwrap()
-                    })
-                    .join()
-                    .unwrap()
-            });
-            for (a, got) in (first..).zip(states) {
-                assert_eq!(got, Some(account(a)), "account {a}");
-            }
-            // Use the second half of distinct cold 32 KiB SST ranges so fallback point reads
-            // never reuse blocks warmed during the pooled phase above.
-            let trie_keys = trie_range(TRIE_CALLERS + caller as usize);
-            let trie_hits = std::thread::scope(|scope| {
-                scope
-                    .spawn(|| {
-                        TRIE_WARM_POOL_UNAVAILABLE.set(true);
-                        store
-                            .warm_trie_node_keys(ACCOUNT_TRIE_NODES, trie_keys)
-                            .unwrap()
-                    })
-                    .join()
-                    .unwrap()
-            });
-            assert_eq!(trie_hits, TRIE_KEYS_PER_CALLER);
-        }
-        assert_eq!(
-            io_uring_rings(),
-            rings,
-            "shards or trie warms read on short-lived callers through the point-read fallback opened rings"
-        );
-    }
-
     /// A flat-to-trie fallback chunk walked on the caller, because its thread could not be
     /// spawned, SHALL return what a spawned one returns, and a panic in it SHALL come back as
     /// the batch's error instead of unwinding through the batch read.
     #[test]
     fn inline_trie_fallback_chunks_turn_panics_into_errors() {
-        let _serial = counting_rings();
         let dir = tempfile::tempdir().unwrap();
         // No flat key-value frontier: every key is read from the trie.
-        let backend: Arc<dyn StorageBackend> = Arc::new(
-            RocksDBBackend::open(dir.path().join("db"), MAX_ROCKSDB_BLOCK_CACHE_SIZE_BYTES)
-                .unwrap(),
-        );
+        let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::open().unwrap());
         let store = Store::from_backend(
             backend,
             dir.path().to_path_buf(),
@@ -39699,7 +39001,6 @@ mod flat_batch_read_tests {
     /// already-expired sweep SHALL exit early without warming.
     #[test]
     fn concurrent_first_warms_from_rayon_finish() {
-        let _serial = counting_rings();
         let dir = tempfile::tempdir().unwrap();
         let store = store(dir.path(), 32, 4);
         let root = base_root();
@@ -39754,17 +39055,11 @@ mod flat_batch_read_tests {
         assert_eq!(cancelled_hits, 0);
     }
 
-    #[cfg(feature = "rocksdb")]
+    #[cfg(feature = "ethrexdb")]
     #[test]
     fn prefetch_trie_nodes_with_depth_ranges_warms_bounded_storage_nodes_and_honors_cancel() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = Store::new(dir.path(), EngineType::RocksDB).unwrap();
-        assert!(store.has_read_cache());
-        assert!(
-            !Store::new("", EngineType::InMemory)
-                .unwrap()
-                .has_read_cache()
-        );
+        // This fixture writes raw MPT nodes. Inline Merkle maps account and storage reads to one tree.
+        let store = Store::new("", EngineType::InMemory).unwrap();
         let contract = Address::from_low_u64_be(0x4242);
         let slot = H256::from_low_u64_be(0x99);
         let hashed_addr = hash_address_fixed(&contract);
@@ -40119,7 +39414,6 @@ mod flat_batch_read_tests {
     /// after it binds.
     #[test]
     fn flat_and_trie_reads_in_one_batch_come_from_one_state() {
-        let _serial = counting_rings();
         let (mut covered, mut uncovered) = (address(0), address(1));
         let leaf = |a: &Address| account_leaf_key(&hash_address_fixed(a));
         if leaf(&covered) > leaf(&uncovered) {
@@ -40155,9 +39449,7 @@ mod flat_batch_read_tests {
         // The flat tables cover `covered` and its slot, not `uncovered`: the frontier sits at
         // the slot's flat key.
         let setup = move |dir: &Path| -> (Store, H256, H256) {
-            let backend: Arc<dyn StorageBackend> = Arc::new(
-                RocksDBBackend::open(dir.join("db"), MAX_ROCKSDB_BLOCK_CACHE_SIZE_BYTES).unwrap(),
-            );
+            let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::open().unwrap());
             let mut tx = backend.begin_write().unwrap();
             tx.put(MISC_VALUES, b"last_written", &covered_slot).unwrap();
             tx.commit().unwrap();
@@ -40236,8 +39528,8 @@ mod flat_batch_read_tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::new_with_config(
             dir.path(),
-            EngineType::RocksDB,
-            StoreConfig::with_rocksdb_block_cache_size(16 * 1024 * 1024),
+            EngineType::InMemory,
+            StoreConfig::with_history_cache_size(16 * 1024 * 1024),
         )
         .unwrap();
         let address = address(1);
@@ -40265,13 +39557,9 @@ mod flat_batch_read_tests {
     /// return an error, joining every chunk first so the panic does not unwind out of it.
     #[test]
     fn a_failed_trie_chunk_still_joins_a_panicking_one() {
-        let _serial = counting_rings();
         let dir = tempfile::tempdir().unwrap();
         // No flat key-value frontier: every key is read from the trie.
-        let backend: Arc<dyn StorageBackend> = Arc::new(
-            RocksDBBackend::open(dir.path().join("db"), MAX_ROCKSDB_BLOCK_CACHE_SIZE_BYTES)
-                .unwrap(),
-        );
+        let backend: Arc<dyn StorageBackend> = Arc::new(InMemoryBackend::open().unwrap());
         let store = Store::from_backend(
             backend,
             dir.path().to_path_buf(),
@@ -40307,7 +39595,6 @@ mod flat_batch_read_tests {
     /// threads or, when they cannot be started, with point reads on the caller.
     #[test]
     fn trie_node_warming_falls_back_to_point_reads() {
-        let _serial = counting_rings();
         let dir = tempfile::tempdir().unwrap();
         let store = store(dir.path(), 1, 1);
         let keys: Vec<Vec<u8>> = (0..300u16).map(|k| k.to_be_bytes().to_vec()).collect();
@@ -40362,7 +39649,6 @@ mod flat_batch_read_tests {
                 .collect()
         };
         let read_at_ancestor = |commit_between: bool, checks: bool| {
-            let _serial = counting_rings();
             let dir = tempfile::tempdir().unwrap();
             // The flat tables cover every slot of `covered` and nothing of `uncovered`.
             let frontier = prefixed_storage_leaf_key(&hash_address_fixed(&covered), &[0xff; 32]);
@@ -40469,7 +39755,6 @@ mod flat_batch_read_tests {
     /// though the fork does not descend from the committed root.
     #[test]
     fn a_batch_at_a_fork_a_commit_left_behind_fails() {
-        let _serial = counting_rings();
         let dir = tempfile::tempdir().unwrap();
         let store = store(dir.path(), 1, 2);
         let (canonical, canonical_node) = state_root_node(0xc1);
@@ -40539,7 +39824,6 @@ mod flat_batch_read_tests {
     /// commit moves disk past SHALL wait for the commit to finish and then fail.
     #[test]
     fn batched_flat_reads_wait_only_for_commits_they_straddle() {
-        let _serial = counting_rings();
         let ancestor = H256::repeat_byte(0xa1);
         let (descendant, descendant_node) = state_root_node(0xd1);
         let cached = U256::from(111);
@@ -40625,7 +39909,6 @@ mod flat_batch_read_tests {
         const ACCOUNTS: u64 = 40;
         const SLOTS: u64 = 25;
         const REWRITTEN: u64 = 1_000_000;
-        let _serial = counting_rings();
         let dir = tempfile::tempdir().unwrap();
         let store = store(dir.path(), ACCOUNTS, SLOTS);
         let root = base_root();
@@ -41875,19 +41158,15 @@ mod sync_read_tests {
     /// unsorted/duplicate keys and misses.
     #[test]
     fn pinned_sharded_flat_batch_and_single_lookups_equivalence() {
-        #[cfg(feature = "rocksdb")]
-        let _serial = crate::backend::rocksdb::tests::RING_COUNT
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap();
-        #[cfg(feature = "rocksdb")]
+        #[cfg(feature = "ethrexdb")]
         let _dir = tempfile::tempdir().unwrap();
-        #[cfg(feature = "rocksdb")]
-        let mut store = Store::new(_dir.path(), EngineType::RocksDB).unwrap();
-        #[cfg(not(feature = "rocksdb"))]
+        #[cfg(feature = "ethrexdb")]
+        let mut store = Store::new("", EngineType::InMemory).unwrap();
+        #[cfg(not(feature = "ethrexdb"))]
         let mut store = Store::new("", EngineType::InMemory).unwrap();
 
         // Populate 40 accounts with non-empty storage slots so flat-KV batch reads exercise
@@ -42356,15 +41635,11 @@ mod sync_read_tests {
     /// bitmaps), duplicate hits, and duplicate misses identically to `get_account_code`.
     #[test]
     fn sharded_account_codes_batch_decodes_blobs_legacy_and_duplicates() {
-        #[cfg(feature = "rocksdb")]
-        let _serial = crate::backend::rocksdb::tests::RING_COUNT
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        #[cfg(feature = "rocksdb")]
+        #[cfg(feature = "ethrexdb")]
         let _dir = tempfile::tempdir().unwrap();
-        #[cfg(feature = "rocksdb")]
-        let mut store = Store::new(_dir.path(), EngineType::RocksDB).unwrap();
-        #[cfg(not(feature = "rocksdb"))]
+        #[cfg(feature = "ethrexdb")]
+        let mut store = Store::new("", EngineType::InMemory).unwrap();
+        #[cfg(not(feature = "ethrexdb"))]
         let mut store = Store::new("", EngineType::InMemory).unwrap();
 
         let mut expected_codes: Vec<(H256, Code)> = Vec::new();
@@ -42413,22 +41688,6 @@ mod sync_read_tests {
             }
             tx.commit().unwrap();
             store.backend.flush().unwrap();
-        }
-        #[cfg(feature = "rocksdb")]
-        {
-            // Confirm RocksDB actually created at least one physical `.blob` file for the >32B
-            // bytecode entries rather than storing all fixture values inline.
-            let blob_bytes: u64 = std::fs::read_dir(_dir.path())
-                .unwrap()
-                .filter_map(Result::ok)
-                .map(|entry| entry.path())
-                .filter(|path| path.extension().is_some_and(|ext| ext == "blob"))
-                .map(|path| std::fs::metadata(path).unwrap().len())
-                .sum();
-            assert!(
-                blob_bytes > 0,
-                "ACCOUNT_CODES fixture must create non-empty RocksDB .blob file(s)"
-            );
         }
 
         // Wrap the backend to verify that the sharded path invokes `multi_get_pinned_with`
@@ -46215,288 +45474,6 @@ mod canonical_cache_tests {
         );
     }
 
-    #[cfg(feature = "rocksdb")]
-    #[tokio::test]
-    async fn rocksdb_legacy_fkv_invalidation_persists_across_restart_before_rebuild() {
-        let addr = Address::repeat_byte(0x42);
-        let acct_hash = hash_address_fixed(&addr);
-        let existing_slot = H256::from_low_u64_be(1);
-        let sentinel_slot = H256::from_low_u64_be(7);
-        let flat_key = apply_prefix(
-            Some(acct_hash),
-            Nibbles::from_bytes(&hash_key_fixed(&sentinel_slot)),
-        )
-        .into_vec();
-        let expected_val = U256::from(0x1234);
-
-        const TEST_ROCKSDB_CACHE: usize = 8 * 1024 * 1024;
-        let dir = tempfile::tempdir().unwrap();
-        let db_path = dir.path().join("rocksdb");
-        let (h0, storage_root) = {
-            let backend: Arc<dyn StorageBackend> =
-                Arc::new(RocksDBBackend::open(&db_path, TEST_ROCKSDB_CACHE).unwrap());
-            let mut init_store = Store::from_backend_inner(
-                backend.clone(),
-                db_path.clone(),
-                1,
-                DEFAULT_PERSIST_CHANNEL_CAPACITY,
-                false,
-            )
-            .unwrap();
-            let mut storage = std::collections::BTreeMap::new();
-            storage.insert(U256::from(1), U256::from(0x99));
-            let mut genesis = ethrex_common::types::Genesis::default();
-            genesis.alloc.insert(
-                addr,
-                ethrex_common::types::GenesisAccount {
-                    code: bytes::Bytes::new(),
-                    storage,
-                    balance: U256::from(1),
-                    nonce: 1,
-                },
-            );
-            init_store.add_initial_state(genesis).await.unwrap();
-            init_store.generate_flatkeyvalue().unwrap();
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-            while !init_store.flat_key_values_complete() && std::time::Instant::now() < deadline {
-                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-            }
-            assert!(init_store.flat_key_values_complete());
-            let h0 = init_store.get_block_header(0).unwrap().unwrap();
-            let acct = init_store
-                .get_account_state_by_root(h0.state_root, addr)
-                .unwrap()
-                .unwrap();
-            drop(init_store);
-
-            // Convert to legacy unversioned DB with a sentinel flat row.
-            let mut tx = backend.begin_write().unwrap();
-            tx.put(MISC_VALUES, b"last_written", &[0xff]).unwrap();
-            tx.delete(MISC_VALUES, FKV_WIPE_CLEAN_VERSION_KEY).unwrap();
-            tx.delete(MISC_VALUES, FKV_WIPE_CLEAN_GEN_KEY).unwrap();
-            tx.delete(MISC_VALUES, FKV_COMPLETE_AT_HEIGHT_KEY).unwrap();
-            tx.put(
-                STORAGE_FLATKEYVALUE,
-                &flat_key,
-                &expected_val.encode_to_vec(),
-            )
-            .unwrap();
-            tx.commit().unwrap();
-            (h0, acct.storage_root)
-        };
-
-        // Reopen on RocksDB, commit block 1, publish deep-reorg marker, reconcile with rebuild
-        // paused, and close RocksDB before rebuild runs.
-        let b1_new_root = {
-            let backend: Arc<dyn StorageBackend> =
-                Arc::new(RocksDBBackend::open(&db_path, TEST_ROCKSDB_CACHE).unwrap());
-            let store = Store::from_backend_inner(
-                backend,
-                db_path.clone(),
-                1,
-                DEFAULT_PERSIST_CHANNEL_CAPACITY,
-                false,
-            )
-            .unwrap();
-            assert!(store.storage_flat_reads_enabled());
-            assert!(!store.storage_flat_reads_wipe_safe());
-
-            let u_old = vec![ethrex_common::types::AccountUpdate {
-                address: Address::from_low_u64_be(0xBEEF),
-                removed: false,
-                info: Some(ethrex_common::types::AccountInfo {
-                    balance: U256::from(1),
-                    nonce: 1,
-                    code_hash: *ethrex_common::constants::EMPTY_KECCAK_HASH,
-                }),
-                code: None,
-                added_storage: Default::default(),
-                removed_storage: false,
-            }];
-            let b1_old_batch = store
-                .apply_account_updates_batch(h0.hash(), &u_old)
-                .unwrap()
-                .unwrap();
-            let b1_old = Block::new(
-                BlockHeader {
-                    parent_hash: h0.hash(),
-                    number: 1,
-                    state_root: b1_old_batch.state_trie_hash,
-                    timestamp: h0.timestamp + 12,
-                    ..Default::default()
-                },
-                BlockBody::default(),
-            );
-            let b1_old_hash = b1_old.hash();
-            store
-                .store_block_updates(UpdateBatch {
-                    account_updates: b1_old_batch.state_updates,
-                    storage_updates: b1_old_batch.storage_updates,
-                    wiped_storages: b1_old_batch.wiped_storages,
-                    receipts: vec![(b1_old_hash, vec![])],
-                    blocks: vec![b1_old],
-                    code_updates: b1_old_batch.code_updates,
-                    commit_depth: None,
-                    wait_for_flush: true,
-                })
-                .unwrap();
-            let (dummy_tx, _dummy_rx) = std::sync::mpsc::sync_channel(8);
-            {
-                let trie = store.trie_cache.read().unwrap().clone();
-                commit_to_disk_with_fkv_trust(
-                    store.backend.as_ref(),
-                    &dummy_tx,
-                    &store.trie_cache,
-                    &store.trie_commits,
-                    Some(FkvTrustRefs {
-                        last_computed: &store.last_computed_flatkeyvalue,
-                        complete: &store.fkv_complete,
-                        wipe_clean: &store.fkv_wipe_clean,
-                        legacy_allowed: &store.fkv_legacy_storage_reads_allowed,
-                        deep_reorg_marker_active: &store.deep_reorg_marker_active,
-                        deep_reorg_marker_lock: &store.deep_reorg_marker_lock,
-                        table_gen: &store.fkv_table_gen,
-                        rebuild_required: &store.fkv_rebuild_required,
-                        latest_block_header: &store.latest_block_header,
-                    }),
-                    &trie,
-                    b1_old_batch.state_trie_hash,
-                    false,
-                )
-                .unwrap();
-            }
-
-            let reorg_marker = DeepReorgMarker {
-                old_tip_number: 1,
-                old_tip_hash: b1_old_hash,
-                pivot_number: 0,
-                pivot_hash: h0.hash(),
-            };
-            store
-                .forkchoice_update_inner_with(vec![], 0, h0.hash(), None, None, Some(reorg_marker))
-                .await
-                .unwrap();
-            assert!(!store.storage_flat_reads_enabled());
-
-            store.install_overlay_for_reorg(1, 1, |_| None).unwrap();
-            let u_new = vec![ethrex_common::types::AccountUpdate {
-                address: Address::from_low_u64_be(0xCAFE),
-                removed: false,
-                info: Some(ethrex_common::types::AccountInfo {
-                    balance: U256::from(2),
-                    nonce: 1,
-                    code_hash: *ethrex_common::constants::EMPTY_KECCAK_HASH,
-                }),
-                code: None,
-                added_storage: Default::default(),
-                removed_storage: false,
-            }];
-            let b1_new_batch = store
-                .apply_account_updates_batch(h0.hash(), &u_new)
-                .unwrap()
-                .unwrap();
-            let b1_new = Block::new(
-                BlockHeader {
-                    parent_hash: h0.hash(),
-                    number: 1,
-                    state_root: b1_new_batch.state_trie_hash,
-                    timestamp: h0.timestamp + 13,
-                    ..Default::default()
-                },
-                BlockBody::default(),
-            );
-            let b1_new_hash = b1_new.hash();
-            store
-                .store_block_updates(UpdateBatch {
-                    account_updates: b1_new_batch.state_updates,
-                    storage_updates: b1_new_batch.storage_updates,
-                    wiped_storages: b1_new_batch.wiped_storages,
-                    receipts: vec![(b1_new_hash, vec![])],
-                    blocks: vec![b1_new],
-                    code_updates: b1_new_batch.code_updates,
-                    commit_depth: None,
-                    wait_for_flush: true,
-                })
-                .unwrap();
-            {
-                let trie = store.trie_cache.read().unwrap().clone();
-                commit_to_disk_with_fkv_trust(
-                    store.backend.as_ref(),
-                    &dummy_tx,
-                    &store.trie_cache,
-                    &store.trie_commits,
-                    Some(FkvTrustRefs {
-                        last_computed: &store.last_computed_flatkeyvalue,
-                        complete: &store.fkv_complete,
-                        wipe_clean: &store.fkv_wipe_clean,
-                        legacy_allowed: &store.fkv_legacy_storage_reads_allowed,
-                        deep_reorg_marker_active: &store.deep_reorg_marker_active,
-                        deep_reorg_marker_lock: &store.deep_reorg_marker_lock,
-                        table_gen: &store.fkv_table_gen,
-                        rebuild_required: &store.fkv_rebuild_required,
-                        latest_block_header: &store.latest_block_header,
-                    }),
-                    &trie,
-                    b1_new_batch.state_trie_hash,
-                    false,
-                )
-                .unwrap();
-            }
-            b1_new_batch.state_trie_hash
-        };
-
-        // Reopen RocksDB from disk before any rebuild has run: both `last_written` and
-        // `DEEP_REORG_MARKER_KEY` must be durably absent, the raw sentinel row must still be on
-        // disk, and the reopened store must NOT re-enable legacy flat storage reads.
-        let reopened_backend: Arc<dyn StorageBackend> =
-            Arc::new(RocksDBBackend::open(&db_path, TEST_ROCKSDB_CACHE).unwrap());
-        {
-            let rtx = reopened_backend.begin_read().unwrap();
-            assert!(rtx.get(MISC_VALUES, b"last_written").unwrap().is_none());
-            assert!(
-                rtx.get(MISC_VALUES, DEEP_REORG_MARKER_KEY)
-                    .unwrap()
-                    .is_none()
-            );
-            assert_eq!(
-                rtx.get(STORAGE_FLATKEYVALUE, &flat_key).unwrap(),
-                Some(expected_val.encode_to_vec())
-            );
-        }
-        let reopened = Store::from_backend_inner(
-            reopened_backend,
-            db_path,
-            1,
-            DEFAULT_PERSIST_CHANNEL_CAPACITY,
-            false,
-        )
-        .unwrap();
-        assert!(!reopened.storage_flat_reads_enabled());
-        assert!(!reopened.storage_flat_reads_wipe_safe());
-        assert_eq!(
-            reopened
-                .get_storage_at_root_with_known_storage_root(
-                    b1_new_root,
-                    acct_hash,
-                    storage_root,
-                    sentinel_slot,
-                )
-                .unwrap(),
-            None
-        );
-        assert_eq!(
-            reopened
-                .get_storage_at_root_with_known_storage_root(
-                    b1_new_root,
-                    acct_hash,
-                    storage_root,
-                    existing_slot,
-                )
-                .unwrap(),
-            Some(U256::from(0x99))
-        );
-    }
-
     /// Regression test: during deep-reorg reconciliation at pivot `T`, when
     /// `pivot_overlay` contains a pre-wipe `STORAGE_FLATKEYVALUE` row (`slot_old = 555`) and the
     /// new chain wipes `addr` and writes `slot_new = 999`, `commit_to_disk` MUST NOT resurrect
@@ -46714,64 +45691,6 @@ mod canonical_cache_tests {
             recorded_old,
             Some(Some(U256::from(555).encode_to_vec())),
             "journal must preserve pivot_overlay pre-wipe value (555) for rollback"
-        );
-    }
-
-    #[cfg(feature = "rocksdb")]
-    #[tokio::test]
-    async fn state_view_no_cache_warm_reads_never_enter_foreground_pool() {
-        use crate::backend::rocksdb::batched_reads::{
-            IoUringActiveOverrideGuard, ObserveRouteGuard, take_observed_route,
-        };
-
-        let dir = tempfile::tempdir().unwrap();
-        let addr = Address::from_low_u64_be(0xBEEF);
-        let slot = H256::from_low_u64_be(7);
-        let mut alloc = std::collections::BTreeMap::new();
-        let mut storage = std::collections::BTreeMap::new();
-        storage.insert(U256::from(7), U256::from(12345));
-        alloc.insert(
-            addr,
-            ethrex_common::types::GenesisAccount {
-                code: bytes::Bytes::new(),
-                storage,
-                balance: U256::from(500),
-                nonce: 3,
-            },
-        );
-        let mut genesis = ethrex_common::types::Genesis::default();
-        genesis.config.chain_id = 1;
-        genesis.alloc = alloc;
-
-        let mut store = Store::new(dir.path(), EngineType::RocksDB).unwrap();
-        store.add_initial_state(genesis).await.unwrap();
-        let h0 = store.get_block_header(0).unwrap().unwrap();
-        assert_eq!(
-            store.get_canonical_block_hash_no_cache(0).unwrap(),
-            Some(h0.hash())
-        );
-        let view = store.state_view_no_cache(h0.state_root).unwrap().unwrap();
-
-        let _io_uring = IoUringActiveOverrideGuard::enter(true);
-        let _observe = ObserveRouteGuard::enter();
-        let _ = take_observed_route();
-
-        let acct = view.account_state_no_cache(addr).unwrap().unwrap();
-        assert_eq!(acct.nonce, 3);
-        let val = view
-            .verified_storage_slot_no_cache(
-                hash_address_fixed(&addr),
-                acct.storage_root,
-                slot,
-                &|| false,
-            )
-            .unwrap();
-        assert_eq!(val, VerifiedSlotLookup::Present(U256::from(12345)));
-
-        let route = take_observed_route();
-        assert_eq!(
-            route, None,
-            "no-cache warm point reads must never route through batched ReadLane::Foreground"
         );
     }
 
@@ -47407,157 +46326,6 @@ mod canonical_cache_tests {
                 );
             }
             other => panic!("expected Completed, got {other:?}"),
-        }
-    }
-
-    #[cfg(feature = "rocksdb")]
-    #[tokio::test]
-    async fn rocksdb_sst_filter_probes_and_lock_free_block_cache_usage() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut genesis = Genesis::default();
-        genesis.config.chain_id = 1;
-        for i in 1..=32u64 {
-            genesis.alloc.insert(
-                Address::from_low_u64_be(i),
-                GenesisAccount {
-                    balance: U256::from(i * 100),
-                    nonce: 1,
-                    storage: BTreeMap::from([(U256::from(i), U256::from(i * 7))]),
-                    code: Bytes::from(vec![0x60, i as u8, 0x00]),
-                },
-            );
-        }
-        let rocks_backend = Arc::new(RocksDBBackend::open(dir.path(), 32 * 1024 * 1024).unwrap());
-        let mut store = Store::from_backend(
-            rocks_backend.clone(),
-            dir.path().to_path_buf(),
-            128,
-            DEFAULT_PERSIST_CHANNEL_CAPACITY,
-        )
-        .unwrap();
-        store.add_initial_state(genesis).await.unwrap();
-        store.backend.flush().unwrap();
-        rocks_backend.compact_table_for_test(ACCOUNT_CODE_METADATA);
-        rocks_backend.compact_table_for_test(STORAGE_FLATKEYVALUE);
-
-        // Reopen the compacted DB with a fresh empty HyperClockCache and RocksDB statistics
-        // enabled to prove synthetic probes insert compacted SST filter blocks (filter_add > 0)
-        // with zero data-block reads (data_add == 0).
-        drop(store);
-        drop(rocks_backend);
-        let reopened_backend = Arc::new(
-            RocksDBBackend::open_with_stats_for_test(dir.path(), 32 * 1024 * 1024).unwrap(),
-        );
-        let store = Store::from_backend(
-            reopened_backend.clone(),
-            dir.path().to_path_buf(),
-            128,
-            DEFAULT_PERSIST_CHANNEL_CAPACITY,
-        )
-        .unwrap();
-
-        let (usage_before, capacity) = store
-            .block_cache_usage_and_capacity()
-            .expect("RocksDB backend must expose lock-free block cache usage and capacity");
-        let (filter_adds_before, data_adds_before) = reopened_backend
-            .block_cache_filter_and_data_adds_for_test()
-            .expect("stats enabled");
-        assert!(capacity >= 32 * 1024 * 1024);
-        assert!(usage_before <= capacity * 2);
-
-        // Cancelled enumeration returns empty immediately.
-        let cancelled = store
-            .hot_sst_filter_probe_keys(&[ACCOUNT_TRIE_NODES, STORAGE_TRIE_NODES], 128, &|| true)
-            .unwrap();
-        assert!(cancelled.is_empty());
-
-        // Lock-free synthetic probe schedule covers all prioritized CFs including ACCOUNT_CODE_METADATA.
-        let probes = store
-            .hot_sst_filter_probe_keys(
-                &[
-                    ACCOUNT_TRIE_NODES,
-                    STORAGE_TRIE_NODES,
-                    ACCOUNT_FLATKEYVALUE,
-                    STORAGE_FLATKEYVALUE,
-                    HEADERS,
-                    ACCOUNT_CODE_METADATA,
-                ],
-                256,
-                &|| false,
-            )
-            .unwrap();
-        assert!(!probes.is_empty());
-        assert!(probes.iter().all(|p| p.level >= 1));
-        assert!(
-            probes.iter().any(|p| p.table == ACCOUNT_CODE_METADATA),
-            "ACCOUNT_CODE_METADATA must be covered by the synthetic SST probe schedule"
-        );
-
-        // Warming synthetic probes on compacted SSTs yields 0 value hits, populates SST filter
-        // blocks into HyperClockCache, and performs ZERO data-block insertions
-        // (`ACCOUNT_TRIE_NODES`/`STORAGE_TRIE_NODES` omit L6 filters via `optimize_filters_for_hits`,
-        // while `ACCOUNT_CODE_METADATA` keeps full L6 filters and is untouched during `Store` open).
-        let meta_keys: Vec<&[u8]> = probes
-            .iter()
-            .filter(|p| p.table == ACCOUNT_CODE_METADATA)
-            .take(16)
-            .map(|p| p.key.as_slice())
-            .collect();
-        assert!(!meta_keys.is_empty());
-        let (hits, attempted, completed) = store
-            .warm_sst_probe_batch_until(ACCOUNT_CODE_METADATA, &meta_keys, &|| false)
-            .unwrap();
-        assert_eq!(
-            hits, 0,
-            "synthetic SST filter probes must never hit live keys"
-        );
-        assert_eq!(attempted, meta_keys.len());
-        assert!(completed);
-        let (usage_after, _) = store.block_cache_usage_and_capacity().unwrap();
-        let (filter_adds_after, data_adds_after) = reopened_backend
-            .block_cache_filter_and_data_adds_for_test()
-            .expect("stats enabled");
-        assert!(
-            usage_after > usage_before,
-            "SST filter probes must populate compacted SST filter blocks into block cache ({usage_before} -> {usage_after})"
-        );
-        assert!(
-            filter_adds_after > filter_adds_before,
-            "expected filter block insertions ({filter_adds_before} -> {filter_adds_after})"
-        );
-        assert_eq!(
-            data_adds_after, data_adds_before,
-            "synthetic SST filter probes must not insert cold data blocks into block cache"
-        );
-
-        // Immediate cancellation on `warm_sst_probe_batch_until` issues 0 reads.
-        let (hits, attempted, completed) = store
-            .warm_sst_probe_batch_until(ACCOUNT_TRIE_NODES, &[b"a", b"b"], &|| true)
-            .unwrap();
-        assert_eq!((hits, attempted, completed), (0, 0, false));
-
-        // `speculative_multi_get_until` respects `max_value_bytes` and `should_stop`.
-        let rv = store.backend.begin_read().unwrap();
-        assert!(matches!(
-            rv.speculative_multi_get_until(
-                ACCOUNT_TRIE_NODES,
-                &[&[]],
-                false,
-                Some(64 * 1024),
-                &|| true
-            ),
-            SpeculativeBatchResult::Cancelled
-        ));
-        match rv.speculative_multi_get_until(ACCOUNT_TRIE_NODES, &[&[]], false, Some(1), &|| false)
-        {
-            SpeculativeBatchResult::Completed(rows) => {
-                assert_eq!(rows.len(), 1);
-                assert!(
-                    rows[0].is_err(),
-                    "oversized node must be rejected before copy"
-                );
-            }
-            other => panic!("expected Completed with oversized error, got {other:?}"),
         }
     }
 }
@@ -48798,12 +47566,12 @@ mod cross_contract_storage_bfs_tests {
         );
     }
 
-    #[cfg(feature = "rocksdb")]
+    #[cfg(feature = "ethrexdb")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn canonicalize_100k_headers_rocksdb_parity_and_speedup() {
+    async fn canonicalize_100k_headers_in_memory_parity_and_speedup() {
         const CHAIN_LEN: u64 = 100_000;
         let dir = tempfile::tempdir().expect("tempdir");
-        let store = Store::new(dir.path(), EngineType::RocksDB).expect("rocksdb store");
+        let store = Store::new(dir.path(), EngineType::InMemory).unwrap();
 
         let genesis = BlockHeader {
             number: 0,
@@ -48902,7 +47670,7 @@ mod cross_contract_storage_bfs_tests {
         let fast_fcu_ms = fcu_t0.elapsed().as_millis();
 
         eprintln!(
-            "100k-header RocksDB canonicalization benchmark: legacy_walk={legacy_ms}ms vs fast_parallel_validate={fast_validate_ms}ms + fast_fcu={fast_fcu_ms}ms"
+            "100k-header in-memory canonicalization benchmark: legacy_walk={legacy_ms}ms vs fast_parallel_validate={fast_validate_ms}ms + fast_fcu={fast_fcu_ms}ms"
         );
         assert_eq!(store.get_latest_block_number().expect("latest"), CHAIN_LEN);
         for check_num in [0u64, 1, 50_000, 95_904, 95_905, CHAIN_LEN] {

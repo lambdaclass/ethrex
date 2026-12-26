@@ -107,7 +107,7 @@ pub struct StorageConfig {
     /// Storage backend engine (`"rocksdb"`, `"ethrexdb"`, or `"ethrexdb-pure"`).
     pub backend: Option<String>,
     /// RocksDB shared block cache size in bytes.
-    pub rocksdb_block_cache_size: Option<usize>,
+    pub history_cache_size: Option<usize>,
     /// In-memory contract bytecode cache budget in bytes.
     pub code_cache_size: Option<u64>,
     /// EthrexDB-specific storage tuning (`[storage.ethrexdb]`).
@@ -462,12 +462,11 @@ impl EthrexConfig {
         }
 
         let storage_backend = match self.storage.backend.as_deref() {
-            Some("rocksdb") => Some(StorageBackendArg::Rocksdb),
             Some("ethrexdb") => Some(StorageBackendArg::Ethrexdb),
             Some("ethrexdb-pure") => Some(StorageBackendArg::EthrexdbPure),
             Some(other) => {
                 bail!(
-                    "invalid config value for `storage.backend` ({other:?}): expected \"rocksdb\", \"ethrexdb\", or \"ethrexdb-pure\""
+                    "invalid config value for `storage.backend` ({other:?}): expected \"ethrexdb\" or \"ethrexdb-pure\""
                 );
             }
             None => None,
@@ -903,10 +902,10 @@ impl EthrexConfig {
         {
             opts.storage_backend = Some(backend);
         }
-        if let Some(size) = self.storage.rocksdb_block_cache_size
-            && !is_explicitly_set(matches, "rocksdb_block_cache_size")
+        if let Some(size) = self.storage.history_cache_size
+            && !is_explicitly_set(matches, "history_cache_size")
         {
-            opts.rocksdb_block_cache_size = Some(size);
+            opts.history_cache_size = Some(size);
         }
         if let Some(size) = self.storage.code_cache_size
             && !is_explicitly_set(matches, "code_cache_size")
@@ -1942,7 +1941,7 @@ mod tests {
         "mempool_gap_admit_occupancy_threshold",
         "mempool_max_queued_txs_per_account",
         "storage_backend",
-        "rocksdb_block_cache_size",
+        "history_cache_size",
         "code_cache_size",
         "syncmode",
         "snap_version",
@@ -2117,7 +2116,7 @@ max_queued_txs_per_account = 32
 
 [storage]
 backend = "ethrexdb"
-rocksdb_block_cache_size = 1073741824
+history_cache_size = 1073741824
 code_cache_size = 536870912
 
 [sync]
@@ -2207,7 +2206,7 @@ tokio_threads = 4
         assert_eq!(o.mempool_max_queued_txs_per_account, 32);
 
         assert_eq!(o.storage_backend, Some(StorageBackendArg::Ethrexdb));
-        assert_eq!(o.rocksdb_block_cache_size, Some(1_073_741_824));
+        assert_eq!(o.history_cache_size, Some(1_073_741_824));
         assert_eq!(o.code_cache_size, Some(536_870_912));
 
         assert_eq!(o.syncmode, SyncMode::Full);
@@ -2280,7 +2279,7 @@ datadir = "/var/lib/ethrex-toml"
 log_level = "debug"
 
 [storage]
-backend = "rocksdb"
+backend = "ethrexdb-pure"
 
 [sync]
 mode = "full"
@@ -3260,12 +3259,12 @@ data_epoch = "v2-2026"
             "--config",
             file.path().to_str().unwrap(),
             "--storage-backend",
-            "rocksdb",
+            "ethrexdb",
         ])
         .unwrap();
         assert_eq!(
             cli_override.opts.storage_backend,
-            Some(StorageBackendArg::Rocksdb)
+            Some(StorageBackendArg::Ethrexdb)
         );
 
         let (cli_direct, _) =

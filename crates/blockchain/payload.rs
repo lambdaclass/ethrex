@@ -8688,7 +8688,7 @@ mod payload_lifecycle_tests {
             dir.path(),
             EngineType::EthrexDbHybrid,
             StoreConfig {
-                rocksdb_block_cache_size: 32 * 1024 * 1024,
+                history_cache_size: 32 * 1024 * 1024,
                 ..Default::default()
             },
         )
@@ -8934,7 +8934,7 @@ mod payload_lifecycle_tests {
         let dir_off = tempfile::tempdir().expect("tempdir off");
         let dir_on = tempfile::tempdir().expect("tempdir on");
         let cfg = StoreConfig {
-            rocksdb_block_cache_size: 32 * 1024 * 1024,
+            history_cache_size: 32 * 1024 * 1024,
             ..Default::default()
         };
         let mut store_off =
@@ -9300,7 +9300,7 @@ mod payload_lifecycle_tests {
         let dir_off = tempfile::tempdir().expect("tempdir bal off");
         let dir_on = tempfile::tempdir().expect("tempdir bal on");
         let cfg = StoreConfig {
-            rocksdb_block_cache_size: 32 * 1024 * 1024,
+            history_cache_size: 32 * 1024 * 1024,
             ..Default::default()
         };
         let mut store_off =

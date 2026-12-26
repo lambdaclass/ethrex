@@ -33,7 +33,7 @@ use ethrex_storage::{EngineType, Store};
 // Only the `rocksdb`-gated tests below reference the commit threshold; the InMemory
 // backend does not use it. Keep the import on the same cfg as its call sites so a
 // build without `rocksdb` does not leave it unused.
-#[cfg(feature = "rocksdb")]
+#[cfg(feature = "ethrexdb")]
 use ethrex_storage::DB_COMMIT_THRESHOLD;
 use secp256k1::SecretKey;
 
@@ -187,7 +187,7 @@ async fn non_canonical_blocks_do_not_prune_genesis() {
 }
 
 /// Best-effort removal of a test RocksDB directory (ignores absence / transient locks).
-#[cfg(feature = "rocksdb")]
+#[cfg(feature = "ethrexdb")]
 fn remove_test_db(path: &str) {
     let _ = std::fs::remove_dir_all(path);
 }
@@ -209,7 +209,7 @@ fn remove_test_db(path: &str) {
 ///
 /// RocksDB-only: it is the backend that uses `DB_COMMIT_THRESHOLD` (128); the InMemory
 /// backend's threshold is 10000, too high to reach the commit branch with this few blocks.
-#[cfg(feature = "rocksdb")]
+#[cfg(feature = "ethrexdb")]
 #[tokio::test]
 async fn forkchoice_flushes_committable_backlog_and_prunes_genesis() {
     // Strictly greater than DB_COMMIT_THRESHOLD (128) so the canonical block at
@@ -224,7 +224,8 @@ async fn forkchoice_flushes_committable_backlog_and_prunes_genesis() {
     remove_test_db(&path); // clean any stale dir from a previous failed run
 
     let (genesis, chain_id) = load_funded_genesis(sender);
-    let mut store = Store::new(&path, EngineType::RocksDB).expect("Failed to build RocksDB store");
+    let mut store =
+        Store::new(&path, EngineType::EthrexDbPureRust).expect("Failed to build RocksDB store");
     store
         .add_initial_state(genesis)
         .await
@@ -335,7 +336,7 @@ async fn forkchoice_flushes_committable_backlog_and_prunes_genesis() {
 ///
 /// RocksDB-only: it is the backend whose disk commit path-clobbers older roots, which is
 /// what makes (a)'s `has_state_root(genesis) == false` load-bearing.
-#[cfg(feature = "rocksdb")]
+#[cfg(feature = "ethrexdb")]
 #[tokio::test]
 async fn bounded_reexec_without_fcu_bounds_memory_and_serves_window() {
     // Comfortably above DB_COMMIT_THRESHOLD (128) so the depth gate fires, the flush
@@ -379,7 +380,8 @@ async fn bounded_reexec_without_fcu_bounds_memory_and_serves_window() {
     drop(builder_blockchain);
     drop(builder_store);
 
-    let mut store = Store::new(&path, EngineType::RocksDB).expect("Failed to build RocksDB store");
+    let mut store =
+        Store::new(&path, EngineType::EthrexDbPureRust).expect("Failed to build RocksDB store");
     store
         .add_initial_state(genesis)
         .await

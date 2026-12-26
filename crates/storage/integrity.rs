@@ -50,7 +50,7 @@
 //! Everything streams: the trie walk holds one path of nodes per worker, the flat
 //! pass holds one root-to-leaf stack per trie, and only the first
 //! [`IntegrityOptions::max_problems`] problems are kept. Open the database
-//! read-only ([`check_rocksdb_read_only`]); a running node's later writes are not
+//! read-only ([`check_history_read_only`]); a running node's later writes are not
 //! seen, so check a stopped node or a checkpoint copy of its datadir.
 
 use std::{
@@ -417,23 +417,44 @@ impl Store {
     /// node's datadir, or a test that reopens after a simulated crash). Returns `Err`
     /// only when the check itself cannot run; inconsistencies are in the report.
     pub fn check_integrity(&self, opts: &IntegrityOptions) -> Result<IntegrityReport, StoreError> {
-        let view = self.backend_for_integrity().begin_snapshot_read()?;
-        check_view(view.as_ref(), opts)
+        check_backend(self.backend_for_integrity().as_ref(), opts)
     }
 }
 
-/// Checks a RocksDB datadir without writing to it: opens it read-only (see
-/// [`crate::backend::rocksdb::RocksDBBackend::open_read_only`]), with no WAL flush,
-/// column-family change or migration, and checks one snapshot of it.
-#[cfg(feature = "rocksdb")]
-pub fn check_rocksdb_read_only(
+#[cfg(feature = "ethrexdb")]
+/// Check a snapshot of a pure-Rust datadir without opening a writer.
+pub fn check_history_read_only(
     path: &std::path::Path,
     opts: &IntegrityOptions,
 ) -> Result<IntegrityReport, StoreError> {
-    use crate::api::StorageBackend;
-    let backend = crate::backend::rocksdb::RocksDBBackend::open_read_only(path)?;
+    let backend = crate::backend::ethrexdb_hybrid::EthrexDbHybridBackend::open_read_only(
+        path,
+        &Default::default(),
+    )?;
+    check_backend(&backend, opts)
+}
+
+fn check_backend(
+    backend: &dyn crate::api::StorageBackend,
+    opts: &IntegrityOptions,
+) -> Result<IntegrityReport, StoreError> {
     let view = backend.begin_snapshot_read()?;
-    check_view(view.as_ref(), opts)
+    let root = if view.is_inline_merkle_v2() {
+        let (_, _, durable) = backend
+            .inline_merkle_v2_durable_head_block()
+            .ok_or_else(|| StoreError::Custom("missing durable EthrexDB head".into()))?;
+        if opts.trie || opts.flat {
+            if backend.verify_inline_merkle_v2()? != Some(durable) {
+                return Err(StoreError::Custom(
+                    "EthrexDB verification disagrees with durable head".into(),
+                ));
+            }
+        }
+        Some(durable)
+    } else {
+        None
+    };
+    check_snapshot(view.as_ref(), opts, root)
 }
 
 /// Runs the checks against one read view. See [`Store::check_integrity`].
@@ -441,81 +462,92 @@ pub fn check_view(
     view: &dyn StorageReadView,
     opts: &IntegrityOptions,
 ) -> Result<IntegrityReport, StoreError> {
+    if view.is_inline_merkle_v2() && (opts.trie || opts.flat) {
+        return Err(StoreError::Custom(
+            "use Store::check_integrity for inline Merkle state".into(),
+        ));
+    }
+    check_snapshot(view, opts, view.pinned_inline_root())
+}
+
+fn check_snapshot(
+    view: &dyn StorageReadView,
+    opts: &IntegrityOptions,
+    native_root: Option<H256>,
+) -> Result<IntegrityReport, StoreError> {
     let sink = Sink::new(opts.max_problems);
     let mut report = IntegrityReport::default();
     let counters = Counters::default();
 
     let started = Instant::now();
-    let head = check_head(
-        view,
-        opts,
-        view.is_inline_merkle_v2(),
-        &sink,
-        &counters,
-        &mut report.notes,
-    )?;
+    let head = check_head(view, opts, native_root, &sink, &counters, &mut report.notes)?;
     if opts.chain {
         check_chain(view, opts, &head, &sink, &counters, &mut report.notes)?;
     }
     report.timings.push(("chain", started.elapsed()));
 
-    let frontier = view.get(MISC_VALUES, b"last_written")?.unwrap_or_default();
-    let flat_complete = Store::flatkeyvalue_generation_complete(Some(&frontier));
-    if opts.flat {
-        if frontier.is_empty() {
-            report
-                .notes
-                .push("flat key-value tables were never generated; flat checks skipped".into());
-        } else if !flat_complete {
-            report.notes.push(format!(
-                "flat key-value generation is in progress (frontier {}); only covered keys are \
+    if native_root.is_some() {
+        if opts.trie || opts.flat {
+            report.notes.push("Verified durable EthrexDB inline Merkle state. Legacy trie, flat-table and code scans do not run on this format.".into());
+        }
+    } else {
+        let frontier = view.get(MISC_VALUES, b"last_written")?.unwrap_or_default();
+        let flat_complete = Store::flatkeyvalue_generation_complete(Some(&frontier));
+        if opts.flat {
+            if frontier.is_empty() {
+                report
+                    .notes
+                    .push("flat key-value tables were never generated; flat checks skipped".into());
+            } else if !flat_complete {
+                report.notes.push(format!(
+                    "flat key-value generation is in progress (frontier {}); only covered keys are \
                  compared and the flat root rebuild is skipped",
-                nibble_string(&frontier)
-            ));
+                    nibble_string(&frontier)
+                ));
+            }
         }
-    }
-    if view.get(SNAP_STATE, &[])?.is_some() || view.first_key(SNAP_STATE)?.is_some() {
-        report.notes.push(
-            "snap-sync checkpoints are present: if a sync is in progress the state is \
+        if view.get(SNAP_STATE, &[])?.is_some() || view.first_key(SNAP_STATE)?.is_some() {
+            report.notes.push(
+                "snap-sync checkpoints are present: if a sync is in progress the state is \
              incomplete and missing nodes are expected"
-                .into(),
-        );
-    }
+                    .into(),
+            );
+        }
 
-    if opts.trie {
-        let started = Instant::now();
-        let flat_frontier = (opts.flat && !frontier.is_empty()).then_some(frontier.as_slice());
-        walk_tries(
-            view,
-            opts,
-            head.expected_state_root,
-            flat_frontier,
-            &sink,
-            &counters,
-        )?;
-        report.timings.push(("trie", started.elapsed()));
+        if opts.trie {
+            let started = Instant::now();
+            let flat_frontier = (opts.flat && !frontier.is_empty()).then_some(frontier.as_slice());
+            walk_tries(
+                view,
+                opts,
+                head.expected_state_root,
+                flat_frontier,
+                &sink,
+                &counters,
+            )?;
+            report.timings.push(("trie", started.elapsed()));
+            if opts.account_range.is_none() {
+                let started = Instant::now();
+                scan_codes(view, opts, &sink, &counters)?;
+                report.timings.push(("codes", started.elapsed()));
+            }
+        }
         if opts.account_range.is_none() {
-            let started = Instant::now();
-            scan_codes(view, opts, &sink, &counters)?;
-            report.timings.push(("codes", started.elapsed()));
+            check_keys_beyond(view, opts, &sink);
+        }
+
+        if opts.flat && flat_complete {
+            if opts.account_range.is_some() {
+                report
+                    .notes
+                    .push("an account range is set; flat root rebuild skipped".into());
+            } else {
+                let started = Instant::now();
+                rebuild_flat_roots(view, opts, head.expected_state_root, &sink, &counters)?;
+                report.timings.push(("flat", started.elapsed()));
+            }
         }
     }
-    if opts.account_range.is_none() {
-        check_keys_beyond(view, opts, &sink);
-    }
-
-    if opts.flat && flat_complete {
-        if opts.account_range.is_some() {
-            report
-                .notes
-                .push("an account range is set; flat root rebuild skipped".into());
-        } else {
-            let started = Instant::now();
-            rebuild_flat_roots(view, opts, head.expected_state_root, &sink, &counters)?;
-            report.timings.push(("flat", started.elapsed()));
-        }
-    }
-
     report.head = head;
     report.stats = counters.snapshot();
     let s = &report.stats;
@@ -803,7 +835,7 @@ fn canonical_header(
 fn check_head(
     view: &dyn StorageReadView,
     opts: &IntegrityOptions,
-    is_inline_merkle_v2: bool,
+    native_root: Option<H256>,
     sink: &Sink,
     counters: &Counters,
     notes: &mut Vec<String>,
@@ -817,20 +849,25 @@ fn check_head(
         .and_then(|b| decode_block_number(b).ok());
 
     // The root the node itself derives for the state on disk.
-    let disk_row = view.get(ACCOUNT_TRIE_NODES, &[])?;
-    let disk_state_root = match root_of_row(disk_row.as_deref()) {
-        Ok(root) => root,
-        Err(e) => {
-            sink.report(
-                ProblemKind::UndecodableNode,
-                Location::AccountTrie { path: Vec::new() },
-                None,
-                None,
-                format!("state root node does not decode: {e}"),
-            );
-            disk_row
-                .as_deref()
-                .map_or(EMPTY_TRIE_HASH, |raw| H256(keccak_hash(raw)))
+    let is_inline_merkle_v2 = view.is_inline_merkle_v2();
+    let disk_state_root = if let Some(root) = native_root {
+        root
+    } else {
+        let disk_row = view.get(ACCOUNT_TRIE_NODES, &[])?;
+        match root_of_row(disk_row.as_deref()) {
+            Ok(root) => root,
+            Err(e) => {
+                sink.report(
+                    ProblemKind::UndecodableNode,
+                    Location::AccountTrie { path: Vec::new() },
+                    None,
+                    None,
+                    format!("state root node does not decode: {e}"),
+                );
+                disk_row
+                    .as_deref()
+                    .map_or(EMPTY_TRIE_HASH, |raw| H256(keccak_hash(raw)))
+            }
         }
     };
     let mut summary = HeadSummary {

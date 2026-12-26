@@ -1,7 +1,7 @@
 //! Crash-point matrix for the storage write path, in the spirit of geth's
 //! `core/blockchain_repair_test.go`.
 //!
-//! Each row runs a workload (a chain shape) in a child process on a RocksDB datadir,
+//! Each row runs a workload (a chain shape) in a child process on an EthrexDB datadir,
 //! with one [`CrashPoint`] armed: when the storage write path reaches it, the child
 //! aborts on the spot, leaving what a process crash there would leave. The child writes
 //! a report of the write it crashed around. The test then
@@ -24,7 +24,7 @@
 //!
 //! Run one row by name with `CRASH_MATRIX_ONLY=<row>`.
 
-#![cfg(feature = "rocksdb")]
+#![cfg(feature = "ethrexdb")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::{
@@ -69,7 +69,7 @@ use ethrex_storage::{
             TRANSACTION_LOCATIONS,
         },
     },
-    backend::rocksdb::RocksDBBackend,
+    backend::pure_rust_history::HistorySnapshot,
     failpoint::{self, CrashPoint, Trigger},
     integrity::IntegrityOptions,
     utils::ChainDataIndex,
@@ -875,11 +875,11 @@ fn crash(case: &Case, dir: &Path, phase: &str) -> Report {
 // The crashed datadir, read-only, before anything boots on it.
 // ---------------------------------------------------------------------------
 
-struct Snapshot(RocksDBBackend);
+struct Snapshot(HistorySnapshot);
 
 impl Snapshot {
     fn open(dir: &Path) -> Snapshot {
-        Snapshot(RocksDBBackend::open_read_only(dir).unwrap())
+        Snapshot(HistorySnapshot::open(dir).unwrap())
     }
 
     fn get(&self, table: &'static str, key: &[u8]) -> Option<Vec<u8>> {

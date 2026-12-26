@@ -4758,19 +4758,11 @@ impl Blockchain {
         ethrex_common::utils::effective_fast_cpus().clamp(1, 16)
     }
 
-    fn build_merkle_pool_inner(
-        num_threads: usize,
-        register_batched_reads: bool,
-    ) -> Arc<rayon::ThreadPool> {
+    fn build_merkle_pool_inner(num_threads: usize) -> Arc<rayon::ThreadPool> {
         let num_threads = num_threads.clamp(1, 16);
-        let mut builder = rayon::ThreadPoolBuilder::new()
+        let builder = rayon::ThreadPoolBuilder::new()
             .num_threads(num_threads)
             .thread_name(|i| format!("merkle-worker-{i}"));
-        if register_batched_reads {
-            builder = builder.start_handler(|_| {
-                ethrex_storage::read_batches_on_this_thread();
-            });
-        }
         Arc::new(
             builder
                 .build()
@@ -4784,12 +4776,12 @@ impl Blockchain {
     /// using explicit dependency completion, so any pool size in `1..=16` runs deadlock-free
     /// without oversubscribing low-core hosts.
     pub fn build_merkle_pool() -> Arc<rayon::ThreadPool> {
-        Self::build_merkle_pool_inner(Self::host_merkle_pool_threads(), false)
+        Self::build_merkle_pool_inner(Self::host_merkle_pool_threads())
     }
 
     #[cfg(test)]
     pub(crate) fn build_merkle_pool_with_threads(num_threads: usize) -> Arc<rayon::ThreadPool> {
-        Self::build_merkle_pool_inner(num_threads, false)
+        Self::build_merkle_pool_inner(num_threads)
     }
 
     /// Resolves `cell`'s merkleization pool, building it on first use while unpinned so its
@@ -4809,45 +4801,15 @@ impl Blockchain {
         Self::resolve_merkle_pool(self.merkle_pool.as_ref()).as_ref()
     }
 
-    /// Builds the persistent merkleization pool now, unless it is already seeded,
-    /// registering its host-sized (`1..=16`) process-lifetime workers for inline RocksDB
-    /// batched reads (`io_uring`).
-    ///
-    /// At most two merkle pools per process register (1 for L1 or standalone L2, 2 for
-    /// `ethrex l2 --dev` which runs L1 and L2 in the same process), so repeated
-    /// `init_blockchain` calls in multi-restart test harnesses cannot starve `shard-read`
-    /// or global Rayon registration slots.
-    ///
+    /// Builds the persistent merkleization pool once.
     /// Node startup calls this so a pool that cannot be created fails the process at
     /// boot, rather than panicking inside the merkleizer during the first block.
     pub fn preinitialize_merkle_pool(&self) {
-        const MAX_REGISTERED_MERKLE_POOLS: usize = 2;
-        static REGISTERED_MERKLE_POOLS: AtomicUsize = AtomicUsize::new(0);
-
         if self.merkle_pool.get().is_some() || self.storage.is_inline_merkle_v2() {
             return;
         }
         ethrex_common::utils::try_with_unpinned_thread_affinity(|| {
-            let _ = self.merkle_pool.get_or_init(|| {
-                let register = {
-                    let mut taken = REGISTERED_MERKLE_POOLS.load(Ordering::Acquire);
-                    loop {
-                        if taken >= MAX_REGISTERED_MERKLE_POOLS {
-                            break false;
-                        }
-                        match REGISTERED_MERKLE_POOLS.compare_exchange_weak(
-                            taken,
-                            taken + 1,
-                            Ordering::AcqRel,
-                            Ordering::Acquire,
-                        ) {
-                            Ok(_) => break true,
-                            Err(actual) => taken = actual,
-                        }
-                    }
-                };
-                Self::build_merkle_pool_inner(Self::host_merkle_pool_threads(), register)
-            });
+            let _ = self.merkle_pool.get_or_init(Self::build_merkle_pool);
         })
         .expect(
             "Failed to restore baseline thread affinity before preinitializing merkle thread pool",
@@ -4872,9 +4834,6 @@ impl Blockchain {
     /// lightweight in-memory unit tests remain fast.
     pub fn warm_up_for_execution(&self) {
         let inline_merkle_v2 = self.storage.is_inline_merkle_v2();
-        if !inline_merkle_v2 {
-            Self::ensure_vm_persistent_worker_hook();
-        }
         ethrex_crypto::warm_up_runtime();
         ethrex_common::types::warm_up_signer_cache();
         ethrex_vm::warm_up_execution_runtime();
@@ -4912,16 +4871,7 @@ impl Blockchain {
         self.storage.warm_up_runtime(&system_accounts);
     }
 
-    fn ensure_vm_persistent_worker_hook() {
-        ethrex_vm::set_persistent_worker_start_hook(|| {
-            ethrex_storage::read_batches_on_this_thread();
-        });
-    }
-
     pub fn new(store: Store, blockchain_opts: BlockchainOptions) -> Self {
-        if !store.is_inline_merkle_v2() {
-            Self::ensure_vm_persistent_worker_hook();
-        }
         let mempool = if blockchain_opts.blob_eager_provider {
             Mempool::new_with_eager_provider(blockchain_opts.max_mempool_size)
         } else if blockchain_opts.blob_sampling_enabled {
@@ -4976,9 +4926,6 @@ impl Blockchain {
     /// Use [`Self::for_test_harness_with_pool`] instead in a harness where every
     /// instance *does* merkleize, so laziness saves nothing.
     pub fn for_test_harness(store: Store) -> Self {
-        if !store.is_inline_merkle_v2() {
-            Self::ensure_vm_persistent_worker_hook();
-        }
         let flat_state_budget = store.flat_state_cache_budget();
         let options = BlockchainOptions {
             // No test exercises prewarming, and its threads would outlive the
@@ -5043,9 +4990,6 @@ impl Blockchain {
     /// startup builds its `BlockchainOptions` from the CLI instead (see
     /// `cmd/ethrex/initializers.rs`). Every current caller is a test harness.
     pub fn default_with_store(store: Store) -> Self {
-        if !store.is_inline_merkle_v2() {
-            Self::ensure_vm_persistent_worker_hook();
-        }
         let options = BlockchainOptions {
             min_tip_wei: 0,
             // Every caller is a test harness, so match `for_test_harness`: the
@@ -18590,7 +18534,7 @@ mod tests {
             dir.path(),
             EngineType::EthrexDbHybrid,
             StoreConfig {
-                rocksdb_block_cache_size: 32 * 1024 * 1024,
+                history_cache_size: 32 * 1024 * 1024,
                 ..Default::default()
             },
         )

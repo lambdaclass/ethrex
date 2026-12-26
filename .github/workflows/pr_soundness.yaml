@@ -181,7 +181,7 @@ jobs:
       - name: Parallel & Block-STM equivalence suite
         run: make -C soundness parallel-equiv
 
-      - name: 6-way Cross-Backend Metamorphic Equivalence (RocksDB == EthrexDB v6)
+      - name: 6-way Cross-Backend Metamorphic Equivalence (In-memory MPT == EthrexDB v6)
         run: make -C soundness backend-equiv
 
   soundness-vopr:

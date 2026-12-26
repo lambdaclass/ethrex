@@ -1858,7 +1858,11 @@ async fn seed_chain_fixture_db(
     }
 
     let (seed_blocks, train_blocks) = all_blocks.split_at(CHAIN_SEED_TIP_COUNT);
-    let mut store = Store::new_with_config(chain_dir, EngineType::RocksDB, StoreConfig::default())?;
+    let mut store = Store::new_with_config(
+        chain_dir,
+        EngineType::EthrexDbPureRust,
+        StoreConfig::default(),
+    )?;
     store.add_initial_state(base_genesis.clone()).await?;
     // Start and complete FlatKeyValue generation right at genesis before any block commit
     // so `commit_to_disk` never races an unstarted FKV generator with a duplicate Continue.
@@ -2009,7 +2013,11 @@ async fn run_seed(datadir: &Path, chain_path: &Path, base_genesis: Genesis) -> e
     let genesis = build_pgo_genesis(base_genesis, &secp);
 
     // Always open RocksDB explicitly (never dispatching through `is_memory_datadir`).
-    let mut store = Store::new_with_config(&sst_dir, EngineType::RocksDB, StoreConfig::default())?;
+    let mut store = Store::new_with_config(
+        &sst_dir,
+        EngineType::EthrexDbPureRust,
+        StoreConfig::default(),
+    )?;
     store.add_initial_state(genesis.clone()).await?;
     // Complete genesis FlatKeyValue before any warmup block commits to disk.
     store.generate_flatkeyvalue()?;
@@ -2093,8 +2101,11 @@ async fn run_seed(datadir: &Path, chain_path: &Path, base_genesis: Genesis) -> e
     // 6. Open checkpointed scratch DB, build blocks 9..=20, serialize to RLP, and clean up.
     let mut train_blocks = Vec::with_capacity(TRAIN_BLOCK_COUNT as usize);
     {
-        let mut scratch_store =
-            Store::new_with_config(&builder_dir, EngineType::RocksDB, StoreConfig::default())?;
+        let mut scratch_store = Store::new_with_config(
+            &builder_dir,
+            EngineType::EthrexDbPureRust,
+            StoreConfig::default(),
+        )?;
         scratch_store.set_chain_config(&genesis.config).await?;
         scratch_store.load_initial_state().await?;
         let scratch_bc = init_blockchain(
@@ -2276,7 +2287,7 @@ async fn open_verified_seed_db(
 ) -> eyre::Result<(Store, Arc<Blockchain>)> {
     let mut store = Store::new_with_config(
         &preflight.db_dir,
-        EngineType::RocksDB,
+        EngineType::EthrexDbPureRust,
         StoreConfig::default(),
     )?;
     store.load_initial_state().await?;

@@ -1972,7 +1972,7 @@ async fn a_block_that_is_not_published_does_not_change_the_canonical_one() {
     ] {
         let (mut node, dir) = Node::follower_with_sql(&[]).await;
         let chain_path = dir.path().join("chain");
-        node.store = open_test_store(&chain_path, EngineType::RocksDB).await;
+        node.store = open_test_store(&chain_path, EngineType::EthrexDbPureRust).await;
         node.blockchain = l2_blockchain(&node.store, FeeConfig::default());
         import_block(&node.blockchain, &node.store, chain[0].clone()).await;
         let stored = node.rollup.store_fee_config_by_block(canonical.hash(), own);
@@ -2036,7 +2036,7 @@ async fn a_block_that_is_not_published_does_not_change_the_canonical_one() {
         node.store.flush_block_data_for_test().unwrap();
         drop((node, database));
 
-        let store = open_test_store(&chain_path, EngineType::RocksDB).await;
+        let store = open_test_store(&chain_path, EngineType::EthrexDbPureRust).await;
         let rollup = StoreRollup::new(&database_path(&dir), EngineTypeRollup::SQL).unwrap();
         rollup.init().await.unwrap();
         let fee_config = async |hash| {

@@ -6,7 +6,7 @@
 //
 // Targets: <5 ms InMemory, <50 ms RocksDB on tmpfs.
 
-#[cfg(feature = "rocksdb")]
+#[cfg(feature = "ethrexdb")]
 use std::path::PathBuf;
 
 use ethrex_common::{H256, types::Genesis};
@@ -28,7 +28,7 @@ pub enum Backend {
     InMemory,
     /// RocksDB on a temporary directory; cleaned up on `Drop` via `_tempdir`.
     /// Requires the `rocksdb` feature.
-    #[cfg(feature = "rocksdb")]
+    #[cfg(feature = "ethrexdb")]
     RocksDB,
 }
 
@@ -45,7 +45,7 @@ pub struct EngineApiHarness {
 
 /// Returns `/dev/shm` if it exists and is writable (tmpfs, good for RocksDB
 /// benchmarks), otherwise falls back to `std::env::temp_dir()`.
-#[cfg(feature = "rocksdb")]
+#[cfg(feature = "ethrexdb")]
 fn prefer_tmpfs_dir() -> PathBuf {
     let shm = PathBuf::from("/dev/shm");
     if shm.is_dir()
@@ -73,10 +73,10 @@ impl EngineApiHarness {
                 let store = Store::new("", EngineType::InMemory)?;
                 (store, None)
             }
-            #[cfg(feature = "rocksdb")]
+            #[cfg(feature = "ethrexdb")]
             Backend::RocksDB => {
                 let dir = tempfile::TempDir::new_in(prefer_tmpfs_dir())?;
-                let store = Store::new(dir.path(), EngineType::RocksDB)?;
+                let store = Store::new(dir.path(), EngineType::EthrexDbPureRust)?;
                 (store, Some(dir))
             }
         };
@@ -211,7 +211,7 @@ mod tests {
     /// Smoke test: RocksDB harness constructs and drops cleanly, tempdir is set.
     ///
     /// Requires the `rocksdb` feature: `cargo test -p ef_tests-engine --features rocksdb`.
-    #[cfg(feature = "rocksdb")]
+    #[cfg(feature = "ethrexdb")]
     #[tokio::test]
     async fn rocksdb_harness_builds_and_tempdir_is_some() {
         let h = EngineApiHarness::from_genesis_json(GENESIS, Backend::RocksDB)
@@ -232,7 +232,7 @@ mod tests {
     async fn bench_backends_100() {
         const ITERATIONS: u32 = 100;
         const INMEM_LIMIT_MS: u128 = 5;
-        #[cfg(feature = "rocksdb")]
+        #[cfg(feature = "ethrexdb")]
         const ROCKSDB_LIMIT_MS: u128 = 50;
 
         // InMemory
@@ -245,7 +245,7 @@ mod tests {
         let inmem_mean_ms = t0.elapsed().as_millis() / u128::from(ITERATIONS);
 
         // RocksDB (tmpfs when available)
-        #[cfg(feature = "rocksdb")]
+        #[cfg(feature = "ethrexdb")]
         let rocksdb_mean_ms = {
             let t1 = std::time::Instant::now();
             for _ in 0..ITERATIONS {
@@ -255,7 +255,7 @@ mod tests {
             }
             t1.elapsed().as_millis() / u128::from(ITERATIONS)
         };
-        #[cfg(not(feature = "rocksdb"))]
+        #[cfg(not(feature = "ethrexdb"))]
         let rocksdb_mean_ms: u128 = 0;
 
         eprintln!(
@@ -267,7 +267,7 @@ mod tests {
             inmem_mean_ms <= INMEM_LIMIT_MS,
             "InMemory mean ({inmem_mean_ms} ms) exceeded {INMEM_LIMIT_MS} ms limit"
         );
-        #[cfg(feature = "rocksdb")]
+        #[cfg(feature = "ethrexdb")]
         assert!(
             rocksdb_mean_ms <= ROCKSDB_LIMIT_MS,
             "RocksDB mean ({rocksdb_mean_ms} ms) exceeded {ROCKSDB_LIMIT_MS} ms limit"

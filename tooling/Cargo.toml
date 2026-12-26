@@ -10,7 +10,6 @@ members = [
   "hive_report",
   "load_test",
   "loc",
-  "migrations",
   "monitor",
   "reorgs",
 ]
@@ -95,7 +94,6 @@ uuid = { version = "1.18.1", features = ["v4"] }
 tower-http = { version = "0.6.2", features = ["cors"] }
 indexmap = { version = "2.11.4" }
 
-rocksdb = "0.24.0"
 
 [profile.dev]
 debug = 2

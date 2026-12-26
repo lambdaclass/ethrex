@@ -22,7 +22,7 @@
 //!           ┌────────────┴────────────┐
 //!           ▼                         ▼
 //! ┌─────────────────┐       ┌─────────────────┐
-//! │  InMemoryBackend │       │  RocksDBBackend │
+//! │  InMemoryBackend │       │  EthrexDB      │
 //! │    (Testing)     │       │  (Production)   │
 //! └─────────────────┘       └─────────────────┘
 //! ```
@@ -30,20 +30,20 @@
 //! ## Storage Backends
 //!
 //! - **InMemory**: Fast, non-persistent storage for testing
-//! - **RocksDB**: Production-grade persistent storage (requires `rocksdb` feature)
+//! - **EthrexDB**: Persistent state and chain history (requires `ethrexdb`)
 //!
 //! ## Usage
 //!
 //! ```ignore
 //! use ethrex_storage::{Store, EngineType};
 //!
-//! // Create a new store with RocksDB backend
-//! let store = Store::new("./data", EngineType::RocksDB)?;
+//! // Create a new store with the pure-Rust backend
+//! let store = Store::new("./data", EngineType::EthrexDbPureRust)?;
 //!
 //! // Or from a genesis file
 //! let store = Store::new_from_genesis(
 //!     Path::new("./data"),
-//!     EngineType::RocksDB,
+//!     EngineType::EthrexDbPureRust,
 //!     "genesis.json"
 //! ).await?;
 //!
@@ -85,7 +85,7 @@ pub mod trie_handoff;
 pub mod utils;
 pub mod witness_cache;
 
-pub use api::{CfStats, RocksDbStats, SaveHotPagesOutcome, SpeculativeBatchResult, SstFilterProbe};
+pub use api::{CfStats, SaveHotPagesOutcome, SpeculativeBatchResult, SstFilterProbe, StorageStats};
 pub use backend::pure_rust_history::{
     CHAIN_HISTORY_SUBDIR, PureRustHistoryHealth, TRANSITION_TRASH_CHAIN_HISTORY_SUBDIR,
     inspect_pure_rust_history_readonly, is_pure_rust_history_init_dirname,
@@ -101,27 +101,24 @@ pub use ethrexdb;
 pub use layering::apply_prefix;
 pub use store::{
     AccountUpdatesList, BATCH_COMMIT_THRESHOLD, BackfilledBlock, CONSTRAINED_CODE_CACHE_SIZE,
-    CONSTRAINED_MEMORY_MAX_BYTES, CONSTRAINED_ROCKSDB_BLOCK_CACHE_MAX_BYTES, CapacityReliefOutcome,
-    DATADIR_LOCK_FILENAME, DB_COMMIT_THRESHOLD, DatadirLayout, DatadirLock, DbIdentity, EngineType,
-    EthrexDbConfig, EthrexDbIoBackend, FLAT_STATE_CACHE_MID_MEMORY_MIN_BYTES,
-    FLAT_STATE_CACHE_MIN_MEMORY_BYTES, FlatStateCacheBudget, HostMemoryInfo,
-    InlineMerkleV2CapacityRelief, LockedManagedSlab, MAX_ROCKSDB_BLOCK_CACHE_SIZE_BYTES,
-    MAX_TRIE_NODE_RLP_BYTES, MIN_ROCKSDB_BLOCK_CACHE_SIZE_BYTES, MigratingDbState, PersistStats,
-    PersistStatsSnapshot, PersistTelemetryHooks, ROCKSDB_BLOCK_CACHE_MEMORY_PERCENT,
-    RocksDbNativeLockGuard, SpeculativeCodeWarm, SpeculativeCodeWarmOutcome, StateView, Store,
-    StoreConfig, TrieReadContext, TryStateViewOutcome, UpdateBatch, V2StartupReconcileOutcome,
-    VerifiedAccountBatchItem, VerifiedAccountLookup, VerifiedBatchOutcome, VerifiedNodeCache,
-    VerifiedSlotBatchItem, VerifiedSlotLookup, VerifiedStorageOwner,
-    acquire_rocksdb_native_lock_guard, code_cache_size_for, default_rocksdb_block_cache_size,
+    CONSTRAINED_MEMORY_MAX_BYTES, CapacityReliefOutcome, DATADIR_LOCK_FILENAME,
+    DB_COMMIT_THRESHOLD, DEFAULT_HISTORY_CACHE_BYTES, DatadirLayout, DatadirLock, DbIdentity,
+    EngineType, EthrexDbConfig, EthrexDbIoBackend, FLAT_STATE_CACHE_MID_MEMORY_MIN_BYTES,
+    FLAT_STATE_CACHE_MIN_MEMORY_BYTES, FlatStateCacheBudget, HistoryLockGuard, HostMemoryInfo,
+    InlineMerkleV2CapacityRelief, LockedManagedSlab, MAX_TRIE_NODE_RLP_BYTES, MigratingDbState,
+    PersistStats, PersistStatsSnapshot, PersistTelemetryHooks, SpeculativeCodeWarm,
+    SpeculativeCodeWarmOutcome, StateView, Store, StoreConfig, TrieReadContext,
+    TryStateViewOutcome, UpdateBatch, V2StartupReconcileOutcome, VerifiedAccountBatchItem,
+    VerifiedAccountLookup, VerifiedBatchOutcome, VerifiedNodeCache, VerifiedSlotBatchItem,
+    VerifiedSlotLookup, VerifiedStorageOwner, acquire_history_lock_guard, code_cache_size_for,
     detected_memory_limit_bytes, encode_code, ethrexdb_flat_state_cache_budget_for,
     flat_state_cache_budget_for, has_canonical_block_1_body_read_only, has_valid_db, hash_address,
     hash_key, host_memory_info, inspect_datadir_layout, inspect_db_identity_read_only,
-    inspect_db_schema_version_read_only, inspect_migrating_db_state,
-    inspect_rocksdb_identity_components_read_only, inspect_rocksdb_identity_ignoring_schema_file,
+    inspect_db_schema_version_read_only, inspect_history_identity_components_read_only,
+    inspect_history_identity_ignoring_schema_file, inspect_migrating_db_state,
     is_rocksdb_artifact_filename, is_rocksdb_structural_remnant_error, mentions_exact_lock_path,
     mentions_lock_status_text, read_chain_id_from_db, read_datadir_regular_file_safe,
-    rocksdb_block_cache_size_beside_flat_state_for, rocksdb_block_cache_size_for,
-    thread_trie_root_wait_us, try_read_chain_id_from_db, validate_rocksdb_genesis_header_read_only,
+    thread_trie_root_wait_us, try_read_chain_id_from_db, validate_history_genesis_header_read_only,
     validate_v2_reconcile_head_read_only, verify_datadir_child_no_symlink,
     verify_dir_path_no_symlink, verify_ethrexdb_head_ancestry_at_latest_read_only,
     verify_ethrexdb_head_ancestry_read_only, verify_pgo_seed_db_read_only,
@@ -249,18 +246,14 @@ pub fn is_ethrexdb_artifact_filename(name: &str) -> bool {
             .is_some_and(is_uuid_str)
 }
 
-/// Validates a RocksDB `block_cache_size` against RocksDB's exact open-time bounds before any
-/// destructive datadir transition can run.
-pub fn validate_rocksdb_block_cache_size(block_cache_size: usize) -> Result<(), error::StoreError> {
-    #[cfg(feature = "rocksdb")]
-    {
-        backend::rocksdb::RocksDBBackend::validate_block_cache_size(block_cache_size)
+/// Reject a zero budget before opening the history sidecar.
+pub fn validate_history_cache_size(bytes: usize) -> Result<(), error::StoreError> {
+    if bytes == 0 {
+        return Err(error::StoreError::Custom(
+            "history cache size must be positive".into(),
+        ));
     }
-    #[cfg(not(feature = "rocksdb"))]
-    {
-        let _ = block_cache_size;
-        Ok(())
-    }
+    Ok(())
 }
 
 /// Sets the process-wide default for the Ira Shared Read Arena from typed configuration
@@ -505,8 +498,6 @@ pub fn external_code_slab_paths_for_export_guard(
     datadir: &std::path::Path,
     cfg: &EthrexDbConfig,
 ) -> Result<Vec<std::path::PathBuf>, error::StoreError> {
-    #[cfg(feature = "rocksdb")]
-    use crate::api::StorageBackend as _;
     use crate::backend::chain_history::ChainHistoryStore as _;
 
     const CODE_SLAB_PATH_META_KEY: &[u8] = b"ethrexdb_code_slab_path_v1";
@@ -527,16 +518,9 @@ pub fn external_code_slab_paths_for_export_guard(
             CODE_SLAB_PATH_META_KEY,
         )?
     } else if layout.has_rocksdb_current {
-        #[cfg(feature = "rocksdb")]
-        {
-            let rocks = backend::rocksdb::RocksDBBackend::open_read_only(datadir)?;
-            let view = rocks.begin_snapshot_read()?;
-            view.get(api::tables::MISC_VALUES, CODE_SLAB_PATH_META_KEY)?
-        }
-        #[cfg(not(feature = "rocksdb"))]
         {
             return Err(error::StoreError::Custom(format!(
-                "cannot verify persisted external CodeSlab bindings in RocksDB datadir {} without the `rocksdb` feature",
+                "cannot verify persisted external CodeSlab bindings in RocksDB datadir {} with this build",
                 datadir.display()
             )));
         }
@@ -820,22 +804,6 @@ pub fn is_ethrexdb_presence_filename(name: &str) -> bool {
         || name == ETHREXDB_PIVOT_MANIFEST_FILENAME
         || name == ETHREXDB_PREV_STATE_FILENAME
         || is_ethrexdb_staging_filename(name)
-}
-
-/// Registers the calling persistent thread to run RocksDB batched reads inline (zero-copy pinned
-/// slices without `POOL` channel handoff) when `rocksdb-io-uring` is enabled.
-///
-/// Only threads that live as long as the process may call this, since each registered thread may
-/// keep one `io_uring` ring for the process lifetime.
-pub fn read_batches_on_this_thread() -> bool {
-    #[cfg(feature = "rocksdb")]
-    {
-        backend::rocksdb::read_batches_on_this_thread()
-    }
-    #[cfg(not(feature = "rocksdb"))]
-    {
-        true
-    }
 }
 
 /// Store Schema Version, must be updated on any breaking change.

@@ -2806,7 +2806,7 @@ mod inline_merkle_simulation_tests {
             dir,
             EngineType::EthrexDbHybrid,
             StoreConfig {
-                rocksdb_block_cache_size: 32 * 1024 * 1024,
+                history_cache_size: 32 * 1024 * 1024,
                 ..Default::default()
             },
         )

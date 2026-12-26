@@ -39,7 +39,6 @@ futures.workspace = true
 arc-swap.workspace = true
 indexmap.workspace = true
 rustc-hash.workspace = true
-rocksdb = { workspace = true, optional = true }
 prometheus = "0.14.0"
 data-encoding = { version = "2", optional = true }
 hickory-resolver = { version = "0.26.4", optional = true }
@@ -75,8 +74,7 @@ path = "./p2p.rs"
 [features]
 default = ["c-kzg"]
 c-kzg = ["ethrex-blockchain/c-kzg", "ethrex-common/c-kzg"]
-rocksdb = ["dep:rocksdb", "ethrex-storage/rocksdb"]
-ethrexdb = ["rocksdb", "ethrex-storage/ethrexdb", "dep:data-encoding", "dep:hickory-resolver"]
+ethrexdb = ["ethrex-storage/ethrexdb", "dep:data-encoding", "dep:hickory-resolver"]
 sync-test = []
 l2 = ["dep:ethrex-storage-rollup", "dep:ethrex-l2-common"]
 test-utils = []

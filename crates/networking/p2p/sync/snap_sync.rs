@@ -16,7 +16,6 @@ use ethrex_common::{
     constants::{EMPTY_KECCAK_HASH, EMPTY_TRIE_HASH},
 };
 use ethrex_rlp::decode::RLPDecode;
-#[cfg(not(feature = "rocksdb"))]
 use ethrex_rlp::encode::RLPEncode;
 use ethrex_storage::{Store, error::StoreError, store::ValidatedCanonicalChain};
 use rayon::iter::{IntoParallelIterator, ParallelBridge, ParallelIterator};
@@ -9834,7 +9833,6 @@ pub fn validate_bytecodes(store: Store, state_root: H256) -> bool {
 }
 
 /// Build the account trie using the served storage roots.
-#[cfg(not(feature = "rocksdb"))]
 async fn insert_accounts(
     store: Store,
     account_state_snapshots_dir: &Path,
@@ -9907,97 +9905,6 @@ async fn insert_accounts(
     }
     info!("computed_state_root {computed_state_root}");
     Ok(computed_state_root)
-}
-
-/// Ingest and stream account leaves in key order with a single database open.
-#[cfg(feature = "rocksdb")]
-#[allow(clippy::expect_used)]
-async fn insert_accounts(
-    store: Store,
-    account_state_snapshots_dir: &Path,
-    datadir: &Path,
-    cancel: &Arc<AtomicBool>,
-    cycle_guard: tokio::sync::OwnedRwLockReadGuard<()>,
-) -> Result<H256, SyncError> {
-    use crate::utils::get_rocksdb_temp_accounts_dir;
-    use ethrex_trie::trie_sorted::trie_from_sorted_accounts_wrap;
-
-    let file_paths = async_fs::read_dir_paths(account_state_snapshots_dir).await?;
-    let snap_dir = account_state_snapshots_dir.to_path_buf();
-    let temp_dir = get_rocksdb_temp_accounts_dir(datadir);
-    let db_path = temp_dir.clone();
-    let cancel_inner = cancel.clone();
-    // P1-1: Hold `cycle_guard` on the blocking thread all the way through `remove_dir_all` so
-    // external cancellation can NEVER release the barrier while directory cleanup is still running.
-    let root = tokio::task::spawn_blocking(move || -> Result<H256, SyncError> {
-        let _cycle_guard = cycle_guard;
-        if cancel_inner.load(Ordering::Acquire) {
-            return Ok(*EMPTY_TRIE_HASH);
-        }
-        let mut db_options = rocksdb::Options::default();
-        db_options.create_if_missing(true);
-        let db = rocksdb::DB::open(&db_options, db_path)
-            .map_err(|e| SyncError::AccountTempDBDirNotFound(e.to_string()))?;
-        // Both directories live on the same filesystem. Move SSTs to avoid a copy.
-        let mut ingest_opts = rocksdb::IngestExternalFileOptions::default();
-        ingest_opts.set_move_files(true);
-        db.ingest_external_file_opts(&ingest_opts, file_paths)
-            .map_err(|err| SyncError::RocksDBError(err.into_string()))?;
-
-        if cancel_inner.load(Ordering::Acquire) {
-            return Ok(*EMPTY_TRIE_HASH);
-        }
-
-        let trie = store.open_direct_state_trie(*EMPTY_TRIE_HASH)?;
-        let mut read_error = None;
-        let mut entries = db
-            .full_iterator(rocksdb::IteratorMode::Start)
-            .map_while(|row| {
-                if cancel_inner.load(Ordering::Relaxed) {
-                    return None;
-                }
-                match row {
-                    Ok((key, value)) => {
-                        METRICS
-                            .account_tries_inserted
-                            .fetch_add(1, Ordering::Relaxed);
-                        Some((H256::from_slice(&key), value.into_vec()))
-                    }
-                    Err(err) => {
-                        read_error = Some(SyncError::RocksDBError(err.into_string()));
-                        None
-                    }
-                }
-            });
-        let root = trie_from_sorted_accounts_wrap(trie.db(), &mut entries)
-            .map_err(SyncError::TrieGenerationError)?;
-        drop(entries);
-        drop(db);
-        if let Some(err) = read_error {
-            return Err(err);
-        }
-        if !cancel_inner.load(Ordering::Acquire) {
-            ethrex_storage::remove_dir_all_cancellable_nofollow(&snap_dir, || {
-                cancel_inner.load(Ordering::Acquire)
-            })
-            .map_err(|e| {
-                SyncError::Store(StoreError::Custom(format!(
-                    "failed to remove account state snapshots dir: {e}"
-                )))
-            })?;
-            ethrex_storage::remove_dir_all_cancellable_nofollow(&temp_dir, || {
-                cancel_inner.load(Ordering::Acquire)
-            })
-            .map_err(|e| {
-                SyncError::Store(StoreError::Custom(format!(
-                    "failed to remove rocksdb temp accounts dir: {e}"
-                )))
-            })?;
-        }
-        Ok(root)
-    })
-    .await??;
-    Ok(root)
 }
 
 #[cfg(test)]

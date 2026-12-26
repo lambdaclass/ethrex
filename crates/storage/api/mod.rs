@@ -59,7 +59,7 @@ pub struct CfStats {
 /// Snapshot of RocksDB observability stats: per-CF sizes plus DB-wide block-cache
 /// counters. Read from RocksDB properties (+ statistics, when enabled).
 #[derive(Debug, Clone, Default)]
-pub struct RocksDbStats {
+pub struct StorageStats {
     pub cfs: Vec<CfStats>,
     pub block_cache_usage_bytes: u64,
     pub block_cache_capacity_bytes: u64,
@@ -1161,7 +1161,7 @@ pub trait StorageBackend: Debug + Send + Sync {
 
     /// Returns per-column-family and DB-wide RocksDB observability stats, or
     /// `None` for backends that don't expose them (e.g. in-memory).
-    fn db_stats(&self) -> Option<RocksDbStats> {
+    fn db_stats(&self) -> Option<StorageStats> {
         None
     }
 
@@ -1324,6 +1324,11 @@ pub trait StorageReadView: Send + Sync {
     /// that maintains its own rollback ring and never writes `STATE_HISTORY` journal rows.
     fn is_inline_merkle_v2(&self) -> bool {
         false
+    }
+
+    /// Root of this particular inline state pin, for chain-only integrity checks.
+    fn pinned_inline_root(&self) -> Option<ethrex_common::H256> {
+        None
     }
 
     /// Native zero-RLP typed account lookup by pre-hashed 32-byte account key.

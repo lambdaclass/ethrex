@@ -2107,7 +2107,7 @@ impl<T> From<SendError<T>> for SyncError {
     }
 }
 
-#[cfg(all(test, feature = "rocksdb"))]
+#[cfg(all(test, feature = "ethrexdb"))]
 mod snap_bench;
 
 #[cfg(test)]

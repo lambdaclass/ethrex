@@ -43,6 +43,6 @@ name = "all"
 harness = false
 
 [features]
+ethrexdb = ["ethrex-storage/ethrexdb"]
 default = ["c-kzg"]
 c-kzg = ["ethrex-blockchain/c-kzg"]
-rocksdb = ["ethrex-storage/rocksdb"]

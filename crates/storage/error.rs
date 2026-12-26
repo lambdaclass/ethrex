@@ -15,9 +15,6 @@ pub struct StateUnavailableError {
 pub enum StoreError {
     #[error("DecodeError")]
     DecodeError,
-    #[cfg(feature = "rocksdb")]
-    #[error("Rocksdb error: {0}")]
-    RocksdbError(#[from] rocksdb::Error),
     #[error("{0}")]
     Custom(String),
     #[error("cannot read state {:#x}: {}", .0.state_root, .0.reason)]

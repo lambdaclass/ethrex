@@ -138,7 +138,7 @@ jobs:
       - name: Run ethrex-l2 unit tests
         run: |
           cargo test -p ethrex-l2 --lib
-          cargo test -p ethrex-l2 --lib --features rocksdb
+          cargo test -p ethrex-l2 --lib --features ethrexdb
           cargo test -p ethrex-storage-rollup --lib
 
       - name: Run L2 command tests

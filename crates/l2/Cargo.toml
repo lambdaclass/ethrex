@@ -65,7 +65,7 @@ vergen-git2 = { version = "9.1" }
 [dev-dependencies]
 anyhow = "1.0.86"
 # The tests of the native rollup restart it with its databases on disk.
-ethrex-storage = { workspace = true, features = ["rocksdb"] }
+ethrex-storage = { workspace = true, features = ["ethrexdb"] }
 ethrex-storage-rollup = { workspace = true, features = ["sql"] }
 
 [lib]
@@ -81,12 +81,12 @@ panic = "deny"
 redundant_clone = "warn"
 
 [features]
-default = ["l2"]
+default = ["l2", "ethrexdb"]
+ethrexdb = ["ethrex-storage/ethrexdb"]
 
 sp1 = ["dep:sp1-sdk"]
 risc0 = []
 
-rocksdb = ["ethrex-storage/rocksdb"]
 
 metrics = ["ethrex-blockchain/metrics"]
 

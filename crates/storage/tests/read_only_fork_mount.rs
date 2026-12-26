@@ -1,4 +1,4 @@
-#![cfg(feature = "rocksdb")]
+#![cfg(feature = "ethrexdb")]
 
 use std::fs::OpenOptions;
 use std::sync::atomic::AtomicBool;
@@ -602,7 +602,7 @@ async fn store_open_read_only_rocksdb_enforces_datadir_lock_live_writer_and_esca
     // 1. Seed a legacy RocksDB datadir and verify a live `Store::new(..., RocksDB)` writer
     //    blocks `Store::open_read_only` directly (even without an outer CLI `DatadirLock`).
     {
-        let mut store = Store::new(dir.path(), EngineType::RocksDB).expect("open rocksdb");
+        let mut store = Store::new(dir.path(), EngineType::EthrexDbPureRust).expect("open rocksdb");
         store.add_initial_state(genesis).await.expect("add genesis");
         assert!(
             Store::open_read_only(dir.path()).is_err(),
@@ -621,7 +621,7 @@ async fn store_open_read_only_rocksdb_enforces_datadir_lock_live_writer_and_esca
             Store::open_read_only(dir.path()).is_err(),
             "open_read_only must fail closed while CLI DatadirLock holds LOCK_EX"
         );
-        let store = Store::new(dir.path(), EngineType::RocksDB)
+        let store = Store::new(dir.path(), EngineType::EthrexDbPureRust)
             .expect("Store::new in same process must cooperate with outer CLI DatadirLock");
         // Drop the outer CLI lock while Store is still alive: Store's backend MUST retain LOCK_EX!
         drop(cli_lock);
@@ -701,7 +701,7 @@ async fn store_open_read_only_rocksdb_enforces_datadir_lock_live_writer_and_esca
     //    fail closed.
     assert!(DatadirLock::try_acquire(dir.path()).is_err());
     assert!(
-        Store::new(dir.path(), EngineType::RocksDB).is_err(),
+        Store::new(dir.path(), EngineType::EthrexDbPureRust).is_err(),
         "direct Store::new must fail closed while read-only mounts hold LOCK_SH"
     );
 
@@ -725,7 +725,7 @@ async fn store_open_read_only_rocksdb_enforces_datadir_lock_live_writer_and_esca
         "escaping trie handle must keep LOCK_SH held after Store drops"
     );
     assert!(
-        Store::new(dir.path(), EngineType::RocksDB).is_err(),
+        Store::new(dir.path(), EngineType::EthrexDbPureRust).is_err(),
         "direct Store::new must stay blocked while escaping trie handle is alive"
     );
 
@@ -742,7 +742,7 @@ async fn store_open_read_only_on_0555_directory_requires_existing_lock_file() {
     let dir = tempfile::tempdir().expect("tempdir");
     let (genesis, addr, _slot, _val, _code) = seed_genesis_account();
     {
-        let mut store = Store::new(dir.path(), EngineType::RocksDB).expect("open rocksdb");
+        let mut store = Store::new(dir.path(), EngineType::EthrexDbPureRust).expect("open rocksdb");
         store.add_initial_state(genesis).await.expect("add genesis");
         store.shutdown().await.expect("shutdown rocksdb");
     }

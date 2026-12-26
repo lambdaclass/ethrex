@@ -29,7 +29,7 @@ use ethrex_storage::{
         StorageBackend as _,
         tables::{CANONICAL_BLOCK_HASHES, CHAIN_DATA, HEADERS},
     },
-    backend::rocksdb::RocksDBBackend,
+    backend::pure_rust_history::HistorySnapshot,
     failpoint::{self, CrashPoint, Trigger},
     utils::ChainDataIndex,
 };
@@ -210,7 +210,7 @@ async fn stored_blocks(datadir: &Path, blocks: &[H256]) -> Vec<H256> {
 /// The number of the head in the database, and whether its header is there. The node isn't started:
 /// it would look for another head if this one is missing.
 fn head_on_disk(datadir: &Path) -> (u64, bool) {
-    let database = RocksDBBackend::open_read_only(datadir).expect("database");
+    let database = HistorySnapshot::open(datadir).expect("database");
     let view = database.begin_read().expect("database");
     let head = ChainDataIndex::LatestBlockNumber as u8;
     let number = view.get(CHAIN_DATA, &head.encode_to_vec()).expect("head");

@@ -53,11 +53,11 @@ impl RunOptions {
 fn parse_backend_env() -> Backend {
     match std::env::var("ETHREX_ENGINE_BACKEND").as_deref() {
         Ok("inmemory") | Err(_) => Backend::InMemory,
-        #[cfg(feature = "rocksdb")]
+        #[cfg(feature = "ethrexdb")]
         Ok("rocksdb") => Backend::RocksDB,
         Ok(other) => panic!(
             "ETHREX_ENGINE_BACKEND='{other}' invalid; valid: inmemory{}",
-            if cfg!(feature = "rocksdb") {
+            if cfg!(feature = "ethrexdb") {
                 ", rocksdb"
             } else {
                 ""

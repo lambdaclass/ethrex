@@ -7,7 +7,7 @@
 //! cadence: RocksDB (`DB_COMMIT_THRESHOLD` = 128). The InMemory threshold is 10 000,
 //! far past what a test can build.
 
-#![cfg(feature = "rocksdb")]
+#![cfg(feature = "ethrexdb")]
 
 use std::{fs::File, io::BufReader, path::PathBuf};
 
@@ -48,7 +48,8 @@ fn load_genesis() -> Genesis {
 /// directory; keep it alive for as long as the store is used.
 async fn setup_store() -> (Store, TempDir) {
     let dir = tempfile::tempdir().expect("create temp dir");
-    let mut store = Store::new(dir.path(), EngineType::RocksDB).expect("build RocksDB store");
+    let mut store =
+        Store::new(dir.path(), EngineType::EthrexDbPureRust).expect("build RocksDB store");
     store
         .add_initial_state(load_genesis())
         .await

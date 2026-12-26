@@ -238,10 +238,10 @@ async fn trie_node_prefetch_effectiveness_in_memory() {
     run_prefetch_effectiveness_test(EngineType::InMemory).await;
 }
 
-#[cfg(feature = "rocksdb")]
+#[cfg(feature = "ethrexdb")]
 #[tokio::test]
 async fn trie_node_prefetch_effectiveness_rocksdb() {
-    run_prefetch_effectiveness_test(EngineType::RocksDB).await;
+    run_prefetch_effectiveness_test(EngineType::EthrexDbPureRust).await;
 }
 
 #[tokio::test]
@@ -249,10 +249,10 @@ async fn storage_batch_parity_in_memory() {
     run_parity_test(EngineType::InMemory).await;
 }
 
-#[cfg(feature = "rocksdb")]
+#[cfg(feature = "ethrexdb")]
 #[tokio::test]
 async fn storage_batch_parity_rocksdb() {
-    run_parity_test(EngineType::RocksDB).await;
+    run_parity_test(EngineType::EthrexDbPureRust).await;
 }
 
 // ---- account-batch parity ----
@@ -371,8 +371,8 @@ async fn account_batch_parity_in_memory() {
     run_account_parity_test(EngineType::InMemory).await;
 }
 
-#[cfg(feature = "rocksdb")]
+#[cfg(feature = "ethrexdb")]
 #[tokio::test]
 async fn account_batch_parity_rocksdb() {
-    run_account_parity_test(EngineType::RocksDB).await;
+    run_account_parity_test(EngineType::EthrexDbPureRust).await;
 }

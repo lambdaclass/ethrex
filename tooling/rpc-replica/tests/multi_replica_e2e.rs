@@ -123,36 +123,13 @@ fn sign_eip1559_tx(
 }
 
 fn test_engine_type() -> EngineType {
-    #[cfg(feature = "ethrexdb")]
-    {
-        EngineType::EthrexDbHybrid
-    }
-    #[cfg(not(feature = "ethrexdb"))]
-    {
-        EngineType::RocksDB
-    }
+    EngineType::EthrexDbPureRust
 }
-
 fn expected_backend_label() -> &'static str {
-    #[cfg(feature = "ethrexdb")]
-    {
-        "ethrexdb"
-    }
-    #[cfg(not(feature = "ethrexdb"))]
-    {
-        "rocksdb"
-    }
+    "ethrexdb-pure"
 }
-
 fn expected_backend_choice() -> StorageBackendChoice {
-    #[cfg(feature = "ethrexdb")]
-    {
-        StorageBackendChoice::EthrexDb
-    }
-    #[cfg(not(feature = "ethrexdb"))]
-    {
-        StorageBackendChoice::RocksDb
-    }
+    StorageBackendChoice::EthrexDb
 }
 
 struct FixtureMetadata {

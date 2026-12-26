@@ -6,7 +6,7 @@ use ethrex_storage::{EngineType, Store, UpdateBatch};
 // Only the `rocksdb`-gated batch test below references the commit threshold. Keep the
 // import on the same cfg as its call site so a build without `rocksdb` does not leave
 // it unused.
-#[cfg(feature = "rocksdb")]
+#[cfg(feature = "ethrexdb")]
 use ethrex_storage::BATCH_COMMIT_THRESHOLD;
 
 #[tokio::test]
@@ -276,7 +276,7 @@ async fn reads_hit_buffer_then_fall_through_to_disk() {
 /// `LatestBlockNumber` to 10. WITHOUT the clamp, `add_initial_state_inner` would call
 /// `load_block_header(12)` → `None` → `MissingLatestBlockNumber` and brick the boot,
 /// so this test FAILS without the fix.
-#[cfg(feature = "rocksdb")]
+#[cfg(feature = "ethrexdb")]
 #[tokio::test]
 async fn boot_clamps_head_to_flushed_upto() {
     use ethrex_common::types::Genesis;
@@ -291,7 +291,7 @@ async fn boot_clamps_head_to_flushed_upto() {
     let path = dir.path().to_str().unwrap();
 
     {
-        let mut store = Store::new(path, EngineType::RocksDB).expect("store");
+        let mut store = Store::new(path, EngineType::EthrexDbPureRust).expect("store");
         store
             .add_initial_state(genesis.clone())
             .await
@@ -357,7 +357,7 @@ async fn boot_clamps_head_to_flushed_upto() {
 
     // Reopen and run the REAL node boot entry. This must NOT brick: the clamp inside
     // add_initial_state_inner rewinds the head to the durable block 10.
-    let mut store = Store::new(path, EngineType::RocksDB).expect("reopen");
+    let mut store = Store::new(path, EngineType::EthrexDbPureRust).expect("reopen");
     store
         .add_initial_state(genesis)
         .await
@@ -389,7 +389,7 @@ async fn boot_clamps_head_to_flushed_upto() {
 /// is clamped to `min(0, latest) = 0`, and `LatestBlockNumber` is rewound to
 /// genesis — which would brick every existing node on its first restart onto the
 /// deferred-persistence binary. This test FAILS in that case.
-#[cfg(feature = "rocksdb")]
+#[cfg(feature = "ethrexdb")]
 #[tokio::test]
 async fn boot_on_legacy_db_without_marker_keeps_head() {
     use ethrex_common::types::Genesis;
@@ -404,7 +404,7 @@ async fn boot_on_legacy_db_without_marker_keeps_head() {
     let path = dir.path().to_str().unwrap();
 
     {
-        let mut store = Store::new(path, EngineType::RocksDB).expect("store");
+        let mut store = Store::new(path, EngineType::EthrexDbPureRust).expect("store");
         store
             .add_initial_state(genesis.clone())
             .await
@@ -432,7 +432,7 @@ async fn boot_on_legacy_db_without_marker_keeps_head() {
         );
     } // drop = restart onto the deferred-persistence binary
 
-    let mut store = Store::new(path, EngineType::RocksDB).expect("reopen");
+    let mut store = Store::new(path, EngineType::EthrexDbPureRust).expect("reopen");
     store
         .add_initial_state(genesis)
         .await
@@ -463,7 +463,7 @@ async fn boot_on_legacy_db_without_marker_keeps_head() {
 /// GREEN (post-fix): the batch path routes through the single persist worker, whose
 /// `flush_block_data` drains all staged blocks in one tx and writes the max block
 /// number as the marker, so `read_flushed_upto()` reaches 3.
-#[cfg(feature = "rocksdb")]
+#[cfg(feature = "ethrexdb")]
 #[tokio::test]
 async fn batch_path_advances_flushed_upto() {
     use ethrex_common::types::Genesis;
@@ -477,7 +477,7 @@ async fn batch_path_advances_flushed_upto() {
     let dir = tempfile::tempdir().expect("tmp");
     let path = dir.path().to_str().unwrap();
 
-    let mut store = Store::new(path, EngineType::RocksDB).expect("store");
+    let mut store = Store::new(path, EngineType::EthrexDbPureRust).expect("store");
     store.add_initial_state(genesis).await.expect("genesis");
 
     // Build a single depth-gated UpdateBatch carrying blocks 1..=3 (the
@@ -864,7 +864,7 @@ async fn get_block_bodies_range_is_buffer_aware() {
 /// (the highest height whose canonical hash resolves on disk), re-anchors
 /// `LatestBlockNumber` to 9, and lowers the marker to 9. WITHOUT the walk-down,
 /// boot hits `MissingLatestBlockNumber` and bricks on every restart.
-#[cfg(feature = "rocksdb")]
+#[cfg(feature = "ethrexdb")]
 #[tokio::test]
 async fn boot_walks_past_reorged_unflushed_head() {
     use ethrex_common::types::Genesis;
@@ -879,7 +879,7 @@ async fn boot_walks_past_reorged_unflushed_head() {
     let path = dir.path().to_str().unwrap();
 
     {
-        let mut store = Store::new(path, EngineType::RocksDB).expect("store");
+        let mut store = Store::new(path, EngineType::EthrexDbPureRust).expect("store");
         store
             .add_initial_state(genesis.clone())
             .await
@@ -953,7 +953,7 @@ async fn boot_walks_past_reorged_unflushed_head() {
 
     // Reopen and run the REAL node boot entry. Must NOT brick: the walk-down
     // rewinds the head past the dangling canonical[10] to the durable block 9.
-    let mut store = Store::new(path, EngineType::RocksDB).expect("reopen");
+    let mut store = Store::new(path, EngineType::EthrexDbPureRust).expect("reopen");
     store
         .add_initial_state(genesis)
         .await
@@ -977,7 +977,7 @@ async fn boot_walks_past_reorged_unflushed_head() {
 /// Mirror of `boot_clamps_head_to_flushed_upto` (where a drop loses the buffered
 /// block): here `shutdown()` is called instead of dropping, and the block must
 /// be durable on reopen.
-#[cfg(feature = "rocksdb")]
+#[cfg(feature = "ethrexdb")]
 #[tokio::test]
 async fn shutdown_flushes_buffered_block_a_crash_would_lose() {
     use ethrex_common::types::Genesis;
@@ -991,7 +991,7 @@ async fn shutdown_flushes_buffered_block_a_crash_would_lose() {
     let path = dir.path().to_str().unwrap();
 
     {
-        let mut store = Store::new(path, EngineType::RocksDB).expect("store");
+        let mut store = Store::new(path, EngineType::EthrexDbPureRust).expect("store");
         store
             .add_initial_state(genesis.clone())
             .await
@@ -1022,7 +1022,7 @@ async fn shutdown_flushes_buffered_block_a_crash_would_lose() {
         store.shutdown().await.expect("shutdown flush");
     }
 
-    let mut store = Store::new(path, EngineType::RocksDB).expect("reopen");
+    let mut store = Store::new(path, EngineType::EthrexDbPureRust).expect("reopen");
     store
         .add_initial_state(genesis)
         .await
@@ -1050,7 +1050,7 @@ async fn shutdown_flushes_buffered_block_a_crash_would_lose() {
 /// Genesis -> A (head). A's trie diff never reaches `DB_COMMIT_THRESHOLD` depth,
 /// so it lives only in the layer cache; after a clean shutdown + reopen its trie
 /// node must NOT be on disk.
-#[cfg(feature = "rocksdb")]
+#[cfg(feature = "ethrexdb")]
 #[tokio::test]
 async fn shutdown_does_not_force_commit_trie_layers() {
     use ethrex_common::types::Genesis;
@@ -1069,7 +1069,7 @@ async fn shutdown_does_not_force_commit_trie_layers() {
     let path = dir.path().to_str().unwrap();
 
     {
-        let mut store = Store::new(path, EngineType::RocksDB).expect("store");
+        let mut store = Store::new(path, EngineType::EthrexDbPureRust).expect("store");
         store
             .add_initial_state(genesis.clone())
             .await
@@ -1103,7 +1103,7 @@ async fn shutdown_does_not_force_commit_trie_layers() {
         store.shutdown().await.expect("shutdown flush");
     }
 
-    let store = Store::new(path, EngineType::RocksDB).expect("reopen");
+    let store = Store::new(path, EngineType::EthrexDbPureRust).expect("reopen");
 
     // The shallow trie layer must have stayed in memory: nothing was force-committed.
     assert_eq!(

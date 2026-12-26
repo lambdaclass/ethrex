@@ -296,7 +296,7 @@ fn open_bench_store(config: &BenchConfig, pass_label: &str) -> Result<OpenedStor
 fn open_store_at(path: &Path, config: &BenchConfig) -> Result<Store> {
     #[cfg(feature = "ethrexdb")]
     {
-        let mut store_cfg = StoreConfig::with_rocksdb_block_cache_size(32 * 1024 * 1024);
+        let mut store_cfg = StoreConfig::with_history_cache_size(32 * 1024 * 1024);
         store_cfg.code_cache_size = Some(64 * 1024 * 1024);
         store_cfg.ethrexdb = EthrexDbConfig {
             cache_bytes: Some(config.cache_mib.saturating_mul(1024 * 1024)),

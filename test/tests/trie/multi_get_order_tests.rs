@@ -23,7 +23,7 @@
 //! returns results in exactly the same order (and with exactly the same
 //! values) as calling `get` on each key individually.
 
-#![cfg(feature = "rocksdb")]
+#![cfg(feature = "ethrexdb")]
 
 use ethrex_common::H256;
 use ethrex_common::U256;
@@ -189,7 +189,8 @@ fn assert_multi_get_matches_single_get(db: &dyn TrieDB, keys: &[Nibbles]) {
 #[test]
 fn multi_get_preserves_input_order_against_real_rocksdb() {
     let dir = tempfile::tempdir().expect("tmp");
-    let store = Store::new(dir.path().to_str().unwrap(), EngineType::RocksDB).expect("store");
+    let store =
+        Store::new(dir.path().to_str().unwrap(), EngineType::EthrexDbPureRust).expect("store");
 
     // --- Build and commit a real account (state) trie. ---
     let mut state_direct = store.open_direct_state_trie(*EMPTY_TRIE_HASH).unwrap();

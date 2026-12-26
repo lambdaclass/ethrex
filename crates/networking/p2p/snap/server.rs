@@ -691,10 +691,10 @@ mod tests {
         assert_snap_responses(EngineType::InMemory).await;
     }
 
-    #[cfg(feature = "rocksdb")]
+    #[cfg(feature = "ethrexdb")]
     #[tokio::test]
     async fn snap_handlers_serve_from_sst_files_without_filling_the_block_cache() {
-        assert_snap_responses(EngineType::RocksDB).await;
+        assert_snap_responses(EngineType::EthrexDbPureRust).await;
     }
 
     async fn assert_snap_responses(engine: EngineType) {
@@ -707,7 +707,7 @@ mod tests {
             Store::new_with_config(
                 path,
                 engine,
-                StoreConfig::with_rocksdb_block_cache_size(16 * 1024 * 1024),
+                StoreConfig::with_history_cache_size(16 * 1024 * 1024),
             )
             .expect("store")
         };
@@ -831,7 +831,7 @@ mod tests {
         }
         let cached_bytes = || {
             store
-                .rocksdb_stats()
+                .storage_stats()
                 .map(|stats| stats.block_cache_usage_bytes)
         };
         let before = cached_bytes();
@@ -986,7 +986,7 @@ mod tests {
     /// charges change across several consecutive samples.
     async fn wait_for_quiet_database(store: &Store) {
         let sample = || {
-            store.rocksdb_stats().map(|stats| {
+            store.storage_stats().map(|stats| {
                 let files: Vec<_> = stats
                     .cfs
                     .iter()
