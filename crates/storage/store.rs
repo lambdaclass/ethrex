@@ -8113,6 +8113,53 @@ impl Store {
         Ok(hash)
     }
 
+    /// The canonical head number and the safe and finalized block numbers, `(latest, safe,
+    /// finalized)`, all of one forkchoice update. An update publishes its safe and finalized
+    /// numbers before its head, so read one by one they can pair a new safe block with an
+    /// old head. Both happen while `fcu_commit_gen` is odd, so the three are read under that
+    /// seqlock, again whenever an update overlaps the read.
+    pub async fn forkchoice_block_numbers(
+        &self,
+    ) -> Result<(BlockNumber, Option<BlockNumber>, Option<BlockNumber>), StoreError> {
+        self.check_fcu_state_determinate()?;
+        // The seqlock waits out an update in progress by spinning: not on an async worker.
+        let store = self.clone();
+        let numbers =
+            tokio::task::spawn_blocking(move || store.forkchoice_block_numbers_blocking())
+                .await
+                .map_err(|e| StoreError::Custom(format!("Task panicked: {e}")))??;
+        self.check_fcu_state_determinate()?;
+        let (_, safe, finalized) = numbers;
+        self.canonical.fill_safe(safe);
+        self.canonical.fill_finalized(finalized);
+        Ok(numbers)
+    }
+
+    /// [`Self::forkchoice_block_numbers`] on the calling thread. The head is the one in
+    /// memory, as [`Self::get_latest_block_number`] gives it. Safe and finalized are in
+    /// memory once read or written, and otherwise read from one snapshot of the database.
+    fn forkchoice_block_numbers_blocking(
+        &self,
+    ) -> Result<(BlockNumber, Option<BlockNumber>, Option<BlockNumber>), StoreError> {
+        read_canonical_under_fcu_gen(&self.fcu_state_indeterminate, &self.fcu_commit_gen, || {
+            let latest = self.latest_block_header.number();
+            if let (Some(safe), Some(finalized)) =
+                (self.canonical.safe(), self.canonical.finalized())
+            {
+                return Ok((latest, safe, finalized));
+            }
+            let read = self.backend.begin_snapshot_read()?;
+            let number = |index: ChainDataIndex| {
+                read.get(CHAIN_DATA, &chain_data_key(index))?
+                    .map(decode_block_number)
+                    .transpose()
+            };
+            let safe = number(ChainDataIndex::SafeBlockNumber)?;
+            let finalized = number(ChainDataIndex::FinalizedBlockNumber)?;
+            Ok((latest, safe, finalized))
+        })
+    }
+
     /// Returns a lock-free, atomically versioned snapshot of the last durably committed
     /// canonical head header (never a provisional pre-write header) so subscribers (e.g.
     /// warm-start) can discard out-of-order notifications from concurrent sync vs FCU updates.
@@ -46575,6 +46622,118 @@ mod canonical_cache_tests {
                 );
             }
             other => panic!("expected Completed with oversized error, got {other:?}"),
+        }
+    }
+
+    /// With no safe or finalized block set, `forkchoice_block_numbers` SHALL give `None`
+    /// for both, from memory and from the database alike.
+    #[tokio::test]
+    async fn forkchoice_block_numbers_give_none_for_unset_safe_and_finalized() {
+        let headers = chain(H256::zero(), 1, 4, 0xa);
+        let store = store_with_chain(&headers).await;
+        assert_eq!(
+            store.forkchoice_block_numbers().await.unwrap(),
+            (4, None, None)
+        );
+        store.canonical.forget_forkchoice();
+        assert_eq!(
+            store.forkchoice_block_numbers().await.unwrap(),
+            (4, None, None)
+        );
+    }
+
+    /// `forkchoice_block_numbers` SHALL return the head, safe and finalized numbers of one
+    /// forkchoice update. An update from (latest 10, safe 8, finalized 6) to (12, 9, 7)
+    /// publishes safe and finalized before its head. A reader that reads between the two,
+    /// the torn (10, 9, 7), SHALL read again once the update commits and return (12, 9, 7),
+    /// whether the numbers come from memory or, forgotten there, from the database.
+    #[tokio::test]
+    async fn forkchoice_block_numbers_never_pair_a_new_safe_block_with_an_old_head() {
+        use std::sync::{atomic::AtomicUsize, mpsc::channel};
+        const WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+        let headers = chain(H256::zero(), 1, 12, 0xa);
+        for from_database in [false, true] {
+            let store = Store::new("", EngineType::InMemory).unwrap();
+            store.add_block_headers(headers.clone()).await.unwrap();
+            let head = &headers[9];
+            store
+                .forkchoice_update(
+                    numbered(&headers[..10]),
+                    head.number,
+                    head.hash(),
+                    Some(8),
+                    Some(6),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                store.forkchoice_block_numbers().await.unwrap(),
+                (10, Some(8), Some(6))
+            );
+            if from_database {
+                store.canonical.forget_forkchoice();
+            }
+
+            // The reader stops after its first sample of an even generation until the update
+            // below has published safe and finalized, and reports each read it makes.
+            let (sampled_tx, sampled) = channel();
+            let (release, release_rx) = channel::<()>();
+            let (read_tx, read) = channel();
+            let samples = Arc::new(AtomicUsize::new(0));
+            let reader_samples = samples.clone();
+            let reader_store = store.clone();
+            let reader = std::thread::spawn(move || {
+                set_canonical_read_after_gen_hook(Some(Box::new(move || {
+                    if reader_samples.fetch_add(1, Ordering::SeqCst) == 0 {
+                        let _ = sampled_tx.send(());
+                        let _ = release_rx.recv_timeout(WAIT);
+                    }
+                })));
+                set_canonical_read_after_read_hook(Some(Box::new(move || {
+                    let _ = read_tx.send(());
+                })));
+                let numbers = reader_store.forkchoice_block_numbers_blocking();
+                set_canonical_read_after_gen_hook(None);
+                set_canonical_read_after_read_hook(None);
+                numbers
+            });
+
+            sampled
+                .recv_timeout(WAIT)
+                .expect("the reader samples the generation");
+            let update = FcuCommitGenGuard::enter(&store.fcu_commit_gen);
+            if from_database {
+                let mut txn = store.backend.begin_write().unwrap();
+                for (index, number) in [
+                    (ChainDataIndex::SafeBlockNumber, 9u64),
+                    (ChainDataIndex::FinalizedBlockNumber, 7),
+                ] {
+                    txn.put(CHAIN_DATA, &chain_data_key(index), &number.to_le_bytes())
+                        .unwrap();
+                }
+                txn.commit().unwrap();
+            } else {
+                store.canonical.set_forkchoice_numbers(Some(9), Some(7));
+            }
+            release.send(()).unwrap();
+            read.recv_timeout(WAIT)
+                .expect("the reader reads between safe and the head");
+            store.latest_block_header.update(headers[11].clone());
+            store
+                .latest_block_header
+                .commit_canonical(headers[11].clone());
+            drop(update);
+
+            assert_eq!(
+                reader.join().unwrap().unwrap(),
+                (12, Some(9), Some(7)),
+                "from the database: {from_database}"
+            );
+            assert!(
+                samples.load(Ordering::SeqCst) >= 2,
+                "from the database: {from_database}: the torn read was not read again"
+            );
         }
     }
 }
