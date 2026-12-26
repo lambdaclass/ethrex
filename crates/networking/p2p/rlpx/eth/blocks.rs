@@ -10,7 +10,7 @@ use ethrex_rlp::{
     error::{RLPDecodeError, RLPEncodeError},
     structs::{Decoder, Encoder},
 };
-use ethrex_storage::{Store, error::StoreError};
+use ethrex_storage::{Store, error::StoreError, history_file::HistoryDecodeLimit};
 use tokio_util::sync::CancellationToken;
 use tracing::{error, trace};
 
@@ -447,13 +447,15 @@ impl GetBlockBodies {
     ///
     /// Bounds both total hashes visited (including misses, capped at [`BLOCK_BODY_LIMIT`])
     /// and encoded response bytes ([`BLOCK_BODIES_SOFT_RESPONSE_LIMIT`], 2 MiB, always
-    /// serving at least one body if present). Stops at the first pruned block. Returns `None`
-    /// if `cancel` fires before completion.
+    /// serving at least one body if present), and how much mounted history is decompressed for
+    /// them ([`HistoryDecodeLimit::for_peer_request`]). Stops at the first pruned block. Returns
+    /// `None` if `cancel` fires before completion.
     pub fn fetch_blocks_sync(
         &self,
         storage: &Store,
         cancel: &CancellationToken,
     ) -> Option<Vec<BlockBody>> {
+        let _decode_limit = HistoryDecodeLimit::for_peer_request();
         let mut response = BodiesResponse::new(self.id);
         for block_hash in self.block_hashes.iter().take(BLOCK_BODY_LIMIT) {
             if cancel.is_cancelled() {
@@ -475,6 +477,7 @@ impl GetBlockBodies {
                         return Some(vec![]);
                     }
                 },
+                Err(StoreError::HistoryDecodeLimitReached) => break,
                 Err(err) => {
                     error!(
                         "Error accessing DB while building block bodies response for peer: {err}"

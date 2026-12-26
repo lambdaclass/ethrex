@@ -68,7 +68,7 @@ use ethrex_common::types::block_access_list::BlockAccessList;
 use ethrex_common::types::{MAX_BLOB_COUNT, MAX_BLOB_TX_SIZE, P2PTransaction, Receipt, TxType};
 use ethrex_crypto::NativeCrypto;
 use ethrex_rlp::encode::{RLPEncode, list_length};
-use ethrex_storage::{Store, error::StoreError};
+use ethrex_storage::{Store, error::StoreError, history_file::HistoryDecodeLimit};
 use ethrex_trie::TrieError;
 use futures::{Sink, SinkExt as _, Stream};
 use rand::random;
@@ -3526,6 +3526,8 @@ fn receipt_wire_len_estimate(receipt: &Receipt, include_bloom: bool) -> usize {
 ///   `RLP([id, RLP([block_0, ...])])` at [`RECEIPTS_68_69_SOFT_RESPONSE_LIMIT`] (2 MiB),
 ///   always serving at least one block and preserving empty slots (`vec![]`, 1 byte `0xc0`)
 ///   for blocks with no receipts or unknown hashes.
+/// - Ends before the first block past what a request may decompress of the mounted history (see
+///   [`HistoryDecodeLimit::for_peer_request`]).
 /// - Checks `cancel` before every hash and on every receipt scanned.
 #[allow(clippy::indexing_slicing)]
 pub(crate) fn fetch_receipts_bounded_sync(
@@ -3536,6 +3538,7 @@ pub(crate) fn fetch_receipts_bounded_sync(
     cancel: &CancellationToken,
 ) -> Result<Vec<Vec<Receipt>>, BlockingRunError<StoreError>> {
     let hashes = &block_hashes[..block_hashes.len().min(MAX_RECEIPTS_SERVE_HASHES)];
+    let _decode_limit = HistoryDecodeLimit::for_peer_request();
     let id_len = id.length();
     let mut all_receipts: Vec<Vec<Receipt>> = Vec::with_capacity(hashes.len());
     let mut outer_receipts_payload_bytes: usize = 0;
@@ -3549,31 +3552,34 @@ pub(crate) fn fetch_receipts_bounded_sync(
         let mut cancelled = false;
         let mut exceeded_budget = false;
 
-        storage
-            .visit_receipts_for_block_from_index_sync(hash, 0, |receipt| {
-                if cancel.is_cancelled() {
-                    cancelled = true;
-                    return std::ops::ControlFlow::Break(());
-                }
-                let item_len = receipt_wire_len_estimate(&receipt, include_bloom);
-                block_payload_bytes = block_payload_bytes.saturating_add(item_len);
-                // Whole-block truncation: if we already have at least one block in the
-                // response and adding this block pushes the full uncompressed RLP reply
-                // past the 2 MiB budget, stop scanning further receipts immediately.
-                let candidate_outer_payload =
-                    outer_receipts_payload_bytes.saturating_add(list_length(block_payload_bytes));
-                let candidate_response_len =
-                    list_length(id_len.saturating_add(list_length(candidate_outer_payload)));
-                if !all_receipts.is_empty()
-                    && candidate_response_len > RECEIPTS_68_69_SOFT_RESPONSE_LIMIT
-                {
-                    exceeded_budget = true;
-                    return std::ops::ControlFlow::Break(());
-                }
-                block_receipts.push(receipt);
-                std::ops::ControlFlow::Continue(())
-            })
-            .map_err(BlockingRunError::Work)?;
+        let visited = storage.visit_receipts_for_block_from_index_sync(hash, 0, |receipt| {
+            if cancel.is_cancelled() {
+                cancelled = true;
+                return std::ops::ControlFlow::Break(());
+            }
+            let item_len = receipt_wire_len_estimate(&receipt, include_bloom);
+            block_payload_bytes = block_payload_bytes.saturating_add(item_len);
+            // Whole-block truncation: if we already have at least one block in the
+            // response and adding this block pushes the full uncompressed RLP reply
+            // past the 2 MiB budget, stop scanning further receipts immediately.
+            let candidate_outer_payload =
+                outer_receipts_payload_bytes.saturating_add(list_length(block_payload_bytes));
+            let candidate_response_len =
+                list_length(id_len.saturating_add(list_length(candidate_outer_payload)));
+            if !all_receipts.is_empty()
+                && candidate_response_len > RECEIPTS_68_69_SOFT_RESPONSE_LIMIT
+            {
+                exceeded_budget = true;
+                return std::ops::ControlFlow::Break(());
+            }
+            block_receipts.push(receipt);
+            std::ops::ControlFlow::Continue(())
+        });
+        match visited {
+            Ok(()) => {}
+            Err(StoreError::HistoryDecodeLimitReached) => break,
+            Err(err) => return Err(BlockingRunError::Work(err)),
+        }
 
         if cancelled {
             return Err(BlockingRunError::Cancelled);
@@ -3616,6 +3622,7 @@ pub(crate) fn fetch_receipts_70_bounded_sync(
     cancel: &CancellationToken,
 ) -> Result<Receipts70, BlockingRunError<StoreError>> {
     let hashes = &block_hashes[..block_hashes.len().min(MAX_RECEIPTS_SERVE_HASHES)];
+    let _decode_limit = HistoryDecodeLimit::for_peer_request();
     // `last_block_incomplete` is a `bool`, which always RLP-encodes to 1 byte (`0x80` or `0x01`).
     let id_and_flag_len = id.length().saturating_add(1);
     let mut all_receipts: Vec<Vec<Receipt>> = Vec::new();
@@ -3632,8 +3639,8 @@ pub(crate) fn fetch_receipts_70_bounded_sync(
         let mut hit_limit = false;
         let mut cancelled = false;
 
-        storage
-            .visit_receipts_for_block_from_index_sync(hash, start_index, |receipt| {
+        let visited =
+            storage.visit_receipts_for_block_from_index_sync(hash, start_index, |receipt| {
                 if cancel.is_cancelled() {
                     cancelled = true;
                     return std::ops::ControlFlow::Break(());
@@ -3660,8 +3667,14 @@ pub(crate) fn fetch_receipts_70_bounded_sync(
                 block_payload_bytes = next_block_payload;
                 block_receipt_list.push(receipt);
                 std::ops::ControlFlow::Continue(())
-            })
-            .map_err(BlockingRunError::Work)?;
+            });
+        match visited {
+            Ok(()) => {}
+            // Like the limit on the response met before any receipt of this block: the blocks
+            // before it are whole, and an empty list would say that it holds none.
+            Err(StoreError::HistoryDecodeLimitReached) => break,
+            Err(err) => return Err(BlockingRunError::Work(err)),
+        }
 
         if cancelled {
             return Err(BlockingRunError::Cancelled);
@@ -3781,6 +3794,7 @@ pub(crate) fn build_block_access_lists_response_cancellable(
         return None;
     }
     let hashes = &block_hashes[..block_hashes.len().min(BLOCK_ACCESS_LIST_LIMIT)];
+    let _decode_limit = HistoryDecodeLimit::for_peer_request();
     let mut verified: HashMap<H256, Option<BlockAccessList>> = HashMap::new();
     let mut block_access_lists = Vec::with_capacity(hashes.len());
     let mut bytes_used: u64 = 0;
@@ -3791,10 +3805,13 @@ pub(crate) fn build_block_access_lists_response_cancellable(
         if !block_access_lists.is_empty() && bytes_used >= BAL_RESPONSE_SOFT_CAP_BYTES {
             break;
         }
-        let bal = verified
-            .entry(*hash)
-            .or_insert_with(|| verified_block_access_list(*hash, storage))
-            .clone();
+        let bal = match verified.get(hash) {
+            Some(bal) => bal.clone(),
+            None => match verified_block_access_list(*hash, storage) {
+                Ok(bal) => verified.entry(*hash).or_insert(bal).clone(),
+                Err(HistoryDecodeLimitReached) => break,
+            },
+        };
         bytes_used += bal.as_ref().map_or(1, |bal| bal.length() as u64);
         block_access_lists.push(bal);
     }
@@ -3808,8 +3825,8 @@ pub(crate) fn build_block_access_lists_response_cancellable(
 fn verified_block_access_list(
     hash: H256,
     storage: &ethrex_storage::Store,
-) -> Option<BlockAccessList> {
-    match storage.get_block_access_list(hash) {
+) -> Result<Option<BlockAccessList>, HistoryDecodeLimitReached> {
+    Ok(match storage.get_block_access_list(hash) {
         Ok(Some(bal)) => {
             let commitment = match storage.get_block_header_by_hash(hash) {
                 Ok(Some(header)) => header.block_access_list_hash,
@@ -3828,12 +3845,16 @@ fn verified_block_access_list(
                 .then_some(bal)
         }
         Ok(None) => None,
+        Err(StoreError::HistoryDecodeLimitReached) => return Err(HistoryDecodeLimitReached),
         Err(err) => {
             error!("Error accessing DB while building BAL response for peer: {err}");
             None
         }
-    }
+    })
 }
+
+/// See [`StoreError::HistoryDecodeLimitReached`].
+struct HistoryDecodeLimitReached;
 
 /// Build a `Snap2BlockAccessLists` response for a `Snap2GetBlockAccessLists` request.
 ///
@@ -3884,7 +3905,9 @@ pub(crate) fn build_snap2_bal_response_cancellable(
     // was admitted post-Amsterdam (BAL storage is gated on the Amsterdam fork), so a
     // present entry is served directly. When no BAL is stored — pre-Amsterdam, pruned, or
     // unknown block — the slot is `None` regardless. Lists are read one at a time and only
-    // until the byte budget is spent, so the budget also bounds what gets decoded.
+    // until the byte budget is spent, so the budget also bounds what gets decoded; the mounted
+    // history they may come from has a limit of its own.
+    let _decode_limit = HistoryDecodeLimit::for_peer_request();
     let mut bals: Vec<Option<BlockAccessList>> = Vec::with_capacity(hashes.len());
     let mut bytes_used: u64 = 0;
 
@@ -3896,9 +3919,15 @@ pub(crate) fn build_snap2_bal_response_cancellable(
         if !bals.is_empty() && bytes_used >= cap {
             break;
         }
-        let raw_bal = storage
-            .get_block_access_list_no_cache(*hash)
-            .map_err(|e| SnapError::Protocol(PeerConnectionError::InternalError(e.to_string())))?;
+        let raw_bal = match storage.get_block_access_list_no_cache(*hash) {
+            Ok(bal) => bal,
+            Err(StoreError::HistoryDecodeLimitReached) => break,
+            Err(err) => {
+                return Err(SnapError::Protocol(PeerConnectionError::InternalError(
+                    err.to_string(),
+                )));
+            }
+        };
 
         bytes_used += match &raw_bal {
             Some(bal) => bal.length() as u64,
@@ -6791,6 +6820,180 @@ pub(crate) mod tx_announcement_tests {
             "cancelled serving handlers must not emit fabricated/empty replies"
         );
         drop(held_cells);
+    }
+
+    /// A store that has the headers of blocks `1..=blocks`, and their bodies, receipts and access
+    /// lists only in mounted history files, where every block is a frame of its own. Returns the
+    /// hashes of the blocks too.
+    async fn store_with_one_frame_per_block(
+        datadir: &std::path::Path,
+        blocks: u64,
+    ) -> (Store, Vec<H256>) {
+        use ethrex_common::types::{BlockBody, BlockHeader};
+        use ethrex_storage::{
+            history_file::{HistoryComponent, HistoryFileWriter},
+            history_router::{
+                HISTORY_GENERATION_SCHEMA_VERSION, HistoryGenerationManifest,
+                MountedHistorySegmentDescriptor, objects_dir, publish_history_generation,
+            },
+            packed_history::encode_block_receipts,
+        };
+
+        let store = Store::new("memory", EngineType::InMemory).expect("store");
+        store.update_earliest_block_number(1).await.expect("floor");
+        let objects = objects_dir(datadir);
+        std::fs::create_dir_all(&objects).expect("objects");
+        let write = |name: &str, component| {
+            let path = objects.join(name);
+            HistoryFileWriter::create(&path, component, 1, H256::zero(), 1, 1).expect("create")
+        };
+        let mut bodies = write("s.bodies", HistoryComponent::Bodies);
+        let mut receipts = write("s.receipts", HistoryComponent::Receipts);
+        let mut bals = write("s.bals", HistoryComponent::BlockAccessLists);
+        let access_list = BlockAccessList::default();
+        let mut hashes = vec![H256::zero()];
+        for number in 1..=blocks {
+            let header = BlockHeader {
+                number,
+                parent_hash: *hashes.last().expect("a parent"),
+                // An optional field is only read back if all those before it are there.
+                base_fee_per_gas: Some(0),
+                withdrawals_root: Some(H256::zero()),
+                blob_gas_used: Some(0),
+                excess_blob_gas: Some(0),
+                parent_beacon_block_root: Some(H256::zero()),
+                requests_hash: Some(H256::zero()),
+                block_access_list_hash: Some(access_list.compute_hash(&NativeCrypto)),
+                ..Default::default()
+            };
+            let hash = header.hash();
+            store.add_block_header(hash, header).await.expect("header");
+            store.add_block_number(hash, number).await.expect("number");
+            let receipt = Receipt::new(TxType::EIP1559, true, 21_000, vec![]);
+            let encoded = encode_block_receipts(&[receipt])
+                .expect("encode")
+                .expect("some");
+            bodies
+                .push_block(number, hash, BlockBody::default().encode_to_vec())
+                .expect("push");
+            receipts.push_block(number, hash, encoded).expect("push");
+            bals.push_block(number, hash, access_list.encode_to_vec())
+                .expect("push");
+            hashes.push(hash);
+        }
+        let sha256 =
+            |writer: HistoryFileWriter| hex::encode(writer.finish().expect("finish").file_sha256);
+        let manifest = HistoryGenerationManifest {
+            schema_version: HISTORY_GENERATION_SCHEMA_VERSION,
+            generation: 1,
+            chain_id: 1,
+            genesis_hash: H256::zero(),
+            first_block: 1,
+            last_block: blocks,
+            body_floor: 1,
+            receipt_floor: 1,
+            tx_index_floor: None,
+            verified_through: blocks,
+            genesis_segment: None,
+            segments: vec![MountedHistorySegmentDescriptor {
+                id: "s".to_string(),
+                first_block: 1,
+                last_block: blocks,
+                parent_hash: H256::zero(),
+                first_hash: hashes[1],
+                last_hash: *hashes.last().expect("a block"),
+                bodies_object: "s.bodies".to_string(),
+                bodies_sha256: sha256(bodies),
+                receipts_object: "s.receipts".to_string(),
+                receipts_sha256: sha256(receipts),
+                bals_object: Some("s.bals".to_string()),
+                bals_sha256: Some(sha256(bals)),
+            }],
+            locator_dir: None,
+        };
+        let router = publish_history_generation(datadir, &manifest, true).expect("publish");
+        store.set_mounted_history(Some(router)).expect("mount");
+        (store, hashes.split_off(1))
+    }
+
+    /// A request for one small block of each of many frames of mounted history SHALL cost a
+    /// bounded number of decompressions, and get the blocks they gave: whole, in order, and none
+    /// made up for the rest. Frames read before SHALL count for nothing.
+    #[tokio::test]
+    async fn requests_across_many_history_frames_get_a_partial_answer() {
+        use crate::rlpx::eth::blocks::GetBlockBodies;
+        use ethrex_storage::history_file::{
+            MAX_FRAMES_PER_PEER_REQUEST, frames_decoded_by_this_thread,
+        };
+
+        const BLOCKS: usize = 2 * MAX_FRAMES_PER_PEER_REQUEST + 8;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (store, hashes) = store_with_one_frame_per_block(dir.path(), BLOCKS as u64).await;
+        let cancel = CancellationToken::new();
+        let bodies = || {
+            GetBlockBodies::new(1, hashes.clone())
+                .fetch_blocks_sync(&store, &cancel)
+                .expect("not cancelled")
+                .len()
+        };
+        let receipts = |served: Vec<Vec<Receipt>>| {
+            assert!(served.iter().all(|block| block.len() == 1), "{served:?}");
+            served.len()
+        };
+        let receipts_69 = || {
+            let served = fetch_receipts_bounded_sync(1, &hashes, &store, false, &cancel);
+            receipts(served.expect("receipts"))
+        };
+        let receipts_70 = |hashes: &[H256]| {
+            let served = fetch_receipts_70_bounded_sync(1, 0, hashes, &store, &cancel);
+            let served = served.expect("receipts");
+            assert!(!served.last_block_incomplete);
+            receipts(served.receipts)
+        };
+        let lists = || {
+            let served = build_block_access_lists_response_cancellable(1, &hashes, &store, &cancel)
+                .expect("not cancelled")
+                .block_access_lists;
+            assert!(served.iter().all(Option::is_some), "{served:?}");
+            served.len()
+        };
+        let lists_snap = || {
+            let request = Snap2GetBlockAccessLists {
+                id: 1,
+                block_hashes: hashes.clone(),
+                response_bytes: 0,
+            };
+            let served = build_snap2_bal_response(request, &store)
+                .expect("lists")
+                .bals;
+            assert!(served.iter().all(Option::is_some), "{served:?}");
+            served.len()
+        };
+        let decoded = |serve: &dyn Fn() -> usize| {
+            let before = frames_decoded_by_this_thread();
+            let served = serve();
+            (served, frames_decoded_by_this_thread() - before)
+        };
+
+        const MAX: usize = MAX_FRAMES_PER_PEER_REQUEST;
+        assert_eq!(decoded(&bodies), (MAX, MAX));
+        assert_eq!(decoded(&bodies), (2 * MAX, MAX), "the first are cached");
+        assert_eq!(decoded(&bodies), (BLOCKS, 8));
+        assert_eq!(decoded(&bodies), (BLOCKS, 0));
+
+        assert_eq!(decoded(&receipts_69), (MAX, MAX));
+        // From past what is cached by now, as a peer that got the first part asks on.
+        let rest = &hashes[MAX..];
+        assert_eq!(decoded(&|| receipts_70(rest)), (MAX, MAX));
+        assert_eq!(decoded(&|| receipts_70(rest)), (rest.len(), 8));
+
+        assert_eq!(decoded(&lists), (MAX, MAX));
+        assert_eq!(decoded(&lists_snap), (2 * MAX, MAX));
+
+        // Nothing is left of the limit once a request is answered.
+        store
+            .get_receipts_for_block_sync(&hashes[0])
+            .expect("read without a limit");
     }
 
     #[tokio::test]
