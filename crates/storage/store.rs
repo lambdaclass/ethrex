@@ -5781,13 +5781,51 @@ impl Store {
                     None => None,
                 };
                 let mut hashes = Vec::new();
-                for block_number in first..=last {
-                    let Some(block_hash) =
-                        self.canonical_hash_in(txn.as_ref(), &latest, block_number)?
-                    else {
-                        return Ok((hashes, Some(block_number), parent_hash));
-                    };
-                    hashes.push((block_number, block_hash));
+                // eth_getLogs walks consecutive heights. The history SSTs sort their
+                // little-endian keys lexicographically. Group only cold lookups and
+                // restore height order before exposing any gap to the caller.
+                let mut range = first..=last;
+                while !range.is_empty() {
+                    let mut missing = Vec::new();
+                    let mut rows = Vec::new();
+                    for number in range.by_ref().take(256) {
+                        if self.exceeds_read_only_head_ceiling(number) {
+                            rows.push((number, Ok(None)));
+                            break;
+                        }
+                        let hash = if number == latest.number {
+                            Some(latest.hash())
+                        } else {
+                            self.canonical.get(number)
+                        };
+                        if hash.is_none() {
+                            missing.push((number.to_le_bytes(), rows.len()));
+                        }
+                        rows.push((number, Ok(hash)));
+                    }
+                    if !missing.is_empty() {
+                        missing.sort_unstable_by_key(|entry| entry.0);
+                        let keys: Vec<_> = missing.iter().map(|(key, _)| key.as_slice()).collect();
+                        let values = txn.multi_get(CANONICAL_BLOCK_HASHES, &keys);
+                        if values.len() != keys.len() {
+                            return Err(StoreError::Custom(
+                                "incomplete canonical hash batch".into(),
+                            ));
+                        }
+                        for ((_, index), value) in missing.into_iter().zip(values) {
+                            rows[index].1 = value.and_then(|bytes| {
+                                bytes
+                                    .map(|raw| H256::decode(&raw).map_err(StoreError::from))
+                                    .transpose()
+                            });
+                        }
+                    }
+                    for (number, hash) in rows {
+                        let Some(hash) = hash? else {
+                            return Ok((hashes, Some(number), parent_hash));
+                        };
+                        hashes.push((number, hash));
+                    }
                 }
                 Ok((hashes, None, parent_hash))
             },
