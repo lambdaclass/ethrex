@@ -8298,6 +8298,33 @@ mod tests {
         }
     }
 
+    /// By default, everything an archive node on EthrexDB holds in memory SHALL fit in 24 GiB on
+    /// a 64 GiB host, which reports about 62 GiB, and in 28 GiB while it ingests in bulk; and a
+    /// host with up to 48 GiB SHALL not hold more for having an archive than without.
+    #[test]
+    fn an_archive_node_leaves_room_for_its_host_by_default() {
+        use ethrex_storage::EthrexDbMemoryBudget;
+
+        let total = |memory: usize, bulk_ingest: bool| {
+            let node = EthrexDbMemoryBudget::for_host(Some(memory), true, bulk_ingest);
+            assert!(node.archive_buffer_bytes > 0);
+            node.total_bytes()
+                + archive_block_cache_size_for(Some(memory)) as u64
+                + DB_WRITE_BUFFER_SIZE as u64
+        };
+        for memory in [48 * GIB, 62 * GIB, 64 * GIB, 112 * GIB - 1] {
+            let (live, bulk) = (total(memory, false), total(memory, true));
+            assert!(live <= 24 * GIB as u64, "{memory}: {live}");
+            assert!(bulk <= 28 * GIB as u64, "{memory}: {bulk}");
+        }
+        for memory in [16 * GIB, 24 * GIB, 32 * GIB, 40 * GIB, 48 * GIB - 1] {
+            let without = EthrexDbMemoryBudget::for_host(Some(memory), false, false).total_bytes();
+            let with = total(memory, false);
+            assert!(with <= without, "{memory}: {with} > {without}");
+            assert!(with <= memory as u64 / 2, "{memory}: {with}");
+        }
+    }
+
     /// The files of every history column family SHALL hold partitioned indexes (which
     /// partitioned filters require), whether a bulk write ingested them or a compaction wrote
     /// them, and the block index's files whole ones; what was written SHALL read back from

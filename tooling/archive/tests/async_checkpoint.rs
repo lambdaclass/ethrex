@@ -17,7 +17,7 @@ use std::{
 
 use common::{load_genesis, sender_address, sender_key, sign};
 use ethrex_archive::{ArchiveMode, RocksDbArchiveStore};
-use ethrex_blockchain::{Blockchain, vm::StoreVmDatabase};
+use ethrex_blockchain::{Blockchain, error::ChainError, vm::StoreVmDatabase};
 use ethrex_common::{
     Address, H160, H256, U256,
     constants::EMPTY_TRIE_HASH,
@@ -782,5 +782,122 @@ async fn every_path_that_seals_the_tip_archives_it() {
         })
         .collect();
     assert_eq!(commits, [(1, 3, 0), (4, 5, 3), (6, 7, 5)]);
+    node.assert_every_state_reads_back();
+}
+
+/// The reverse diffs that wait for a checkpoint SHALL stay within their byte budget however few
+/// blocks they belong to: a block that finds it spent is taken once older ones are sealed, and
+/// the archive misses none of them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_spent_archive_buffer_seals_older_blocks_before_it_takes_another() {
+    for mode in [ArchiveMode::Plain, ArchiveMode::Sparse] {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mut node = Node::open(dir.path(), mode).await;
+        node.advance_to(2).await;
+        let (layers, bytes) = node.store.v6_archive_buffer_usage();
+        assert_eq!(layers, 2, "{mode:?}");
+        let layer = bytes / 2;
+        assert!(layer > 0);
+        let budget = 8 * layer;
+        node.store.set_v6_archive_buffer_bytes_for_test(budget);
+
+        // Without the checkpoint thread, only the block that is refused makes room.
+        let pause = node
+            .store
+            .pause_inline_merkle_v2_checkpoint_thread_for_test()
+            .await
+            .expect("pause");
+        for tip in 3..=30 {
+            node.advance_to(tip).await;
+            let (layers, bytes) = node.store.v6_archive_buffer_usage();
+            assert!(
+                bytes < budget + 2 * layer,
+                "{mode:?}: {bytes} bytes in {layers} layers at block {tip}"
+            );
+        }
+        assert!(durable(&node.store) >= 20, "{mode:?}");
+        assert_eq!(node.archived(), Some(durable(&node.store)), "{mode:?}");
+
+        // Nor does a block stored without the pipeline get past the budget.
+        node.store.set_v6_archive_buffer_bytes_for_test(1);
+        let block = node.build(node.head(), 31);
+        let header = block.header.clone();
+        let db = StoreVmDatabase::new_read_only(node.store.clone(), node.head().clone())
+            .expect("parent state");
+        let mut evm = Evm::new_for_l1(db, Arc::new(NativeCrypto));
+        let (result, _) = evm.execute_block(&block).expect("execute");
+        let updates = evm.get_state_transitions().expect("state transitions");
+        node.blockchain
+            .apply_and_store_block(block, &updates, result)
+            .expect("store");
+        node.headers.push(header);
+        node.forkchoice().await.expect("forkchoice");
+        assert_eq!(durable(&node.store), 30, "{mode:?}");
+        drop(pause);
+        node.assert_every_state_reads_back();
+    }
+}
+
+/// The checkpoint thread SHALL seal blocks once their reverse diffs near the byte budget, long
+/// before there are enough of them for a checkpoint, so that no block has to be refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_archive_buffer_near_its_budget_asks_for_a_checkpoint() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let mut node = Node::open(dir.path(), ArchiveMode::Plain).await;
+    node.advance_to(2).await;
+    let layer = node.store.v6_archive_buffer_usage().1 / 2;
+    node.store.set_v6_archive_buffer_bytes_for_test(20 * layer);
+    node.advance_to(10).await;
+    assert_eq!(node.settle().await, None);
+    assert_eq!(durable(&node.store), 0, "nowhere near the budget");
+
+    node.advance_to(17).await;
+    assert_eq!(node.settle().await, None);
+    let sealed = durable(&node.store);
+    assert!(sealed > 0, "{:?}", node.store.v6_archive_buffer_usage());
+    assert!(17 < node.store.inline_merkle_v2_fcu_checkpoint_lag());
+    assert_eq!(node.archived(), Some(sealed));
+    assert_eq!(
+        node.archive.commits()[0].thread,
+        "ethrexdb-checkpoint",
+        "a block was refused first"
+    );
+    node.assert_every_state_reads_back();
+}
+
+/// With nothing canonical to seal, a spent budget SHALL refuse the block as one there is no room
+/// for yet, and take it once its parent is canonical.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_spent_archive_buffer_with_nothing_to_seal_refuses_the_block_for_now() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let mut node = Node::open(dir.path(), ArchiveMode::Plain).await;
+    node.advance_to(1).await;
+    let layer = node.store.v6_archive_buffer_usage().1;
+    node.store.set_v6_archive_buffer_bytes_for_test(3 * layer);
+    while node.head().number < 3 {
+        let block = node.build(node.head(), node.head().number + 1);
+        node.import(block);
+    }
+    // Makes room by sealing block 1, and no more: blocks 2 to 4 are not canonical.
+    let block = node.build(node.head(), 4);
+    node.import(block);
+    assert_eq!(durable(&node.store), 1);
+    let block = node.build(node.head(), 5);
+    let error = node
+        .blockchain
+        .add_block_pipeline(block.clone(), None)
+        .expect_err("nothing left to seal");
+    assert!(
+        matches!(&error, ChainError::StoreError(err) if err.is_unsealed_capacity_exhausted()),
+        "{error}"
+    );
+    let canonical = (2..=4).map(|n| (n, node.header(n).hash())).collect();
+    let head = node.head().hash();
+    node.store
+        .forkchoice_update(canonical, 4, head, None, None)
+        .await
+        .expect("forkchoice");
+    node.import(block);
+    node.forkchoice().await.expect("forkchoice");
     node.assert_every_state_reads_back();
 }

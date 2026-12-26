@@ -76,6 +76,10 @@ pub enum StoreError {
         "ethrexdb unsealed overlay memory budget exceeded ({used} > {budget} bytes); a durable checkpoint is needed to free capacity"
     )]
     OverlayBudgetExceeded { used: usize, budget: usize },
+    #[error(
+        "the reverse diffs of the blocks above the durable head take {used} bytes, all of the {budget} an archive may hold in memory; a durable checkpoint is needed to free capacity"
+    )]
+    ArchiveBufferFull { used: usize, budget: usize },
     /// EthrexDB `refused` a block for lack of room above its durable checkpoint, and sealing
     /// older canonical blocks to make room stopped for a reason that may pass (`outcome` is one
     /// of the deferrals of [`crate::CapacityReliefOutcome`]), so the block may fit later.
@@ -103,8 +107,9 @@ impl StoreError {
         }))
     }
 
-    /// Whether EthrexDB refused a block because its unsealed overlays ran out of depth or
-    /// memory, including when sealing older blocks to make room was deferred. The block itself
+    /// Whether EthrexDB refused a block because its unsealed overlays, or the reverse diffs an
+    /// archive holds for them, ran out of depth or memory, including when sealing older blocks to
+    /// make room was deferred. The block itself
     /// is not at fault: advancing the durable checkpoint frees capacity, after which the same
     /// block can be committed.
     pub fn is_unsealed_capacity_exhausted(&self) -> bool {
@@ -112,6 +117,7 @@ impl StoreError {
             self,
             Self::RollbackWindowFull { .. }
                 | Self::OverlayBudgetExceeded { .. }
+                | Self::ArchiveBufferFull { .. }
                 | Self::UnsealedCapacityReliefDeferred { .. }
         )
     }

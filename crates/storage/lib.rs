@@ -110,7 +110,10 @@ pub use archive_support::{
 };
 pub use backend::read_only::ReadOnlyBackend;
 #[cfg(feature = "ethrexdb")]
-pub use backend::read_only::{ReadOnlyEthrexDb, ReadOnlyStateBranch};
+pub use backend::{
+    ethrexdb_hybrid::EthrexDbMemoryBudget,
+    read_only::{ReadOnlyEthrexDb, ReadOnlyStateBranch},
+};
 pub use chain_history::{ChainHistoryRetention, RecordedChainHistory, check_first_pos_block};
 pub use checkpoint_worker::{CheckpointPauseGuard, ExtendedBlockGuard};
 #[cfg(feature = "ethrexdb")]

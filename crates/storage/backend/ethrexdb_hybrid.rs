@@ -5155,19 +5155,146 @@ struct UnsealedLimits {
 const BULK_MIN_HOST_RAM_BYTES: usize = 48 * 1024 * 1024 * 1024;
 /// Host memory from which a bulk ingest folds checkpoints into durable delta runs.
 const BULK_DELTA_MID_HOST_RAM_BYTES: usize = 32 * 1024 * 1024 * 1024;
+const BULK_MAX_DURABLE_DELTA_RUNS: usize = 16;
+const BULK_MAX_DURABLE_DELTA_BYTES: usize = 1536 * 1024 * 1024;
+const BULK_MID_MAX_DURABLE_DELTA_RUNS: usize = 8;
+const BULK_MID_MAX_DURABLE_DELTA_BYTES: usize = 1024 * 1024 * 1024;
 
-impl UnsealedLimits {
-    fn for_ingest(bulk_ingest: bool, detected_mem: Option<usize>) -> Self {
-        if bulk_ingest && detected_mem.is_some_and(|mem| mem >= BULK_MIN_HOST_RAM_BYTES) {
-            return Self {
-                ring_capacity: 2048,
-                overlay_budget_bytes: 4 * 1024 * 1024 * 1024,
+/// Block cache of the chain history while blocks are ingested in bulk, which reads little of it.
+fn bulk_sidecar_block_cache_bytes(block_cache_size: usize) -> usize {
+    const MIB: usize = 1024 * 1024;
+    (block_cache_size / 8).clamp(8 * MIB, 64 * MIB)
+}
+
+/// What a node on EthrexDB holds in memory by default, each part of it: opening the database
+/// takes its defaults from here, so that their sum is what a host has to have room for. An
+/// attached archive adds its own RocksDB database to it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EthrexDbMemoryBudget {
+    /// `ETHREXDB_CACHE_BYTES`, or `cache_bytes` of `[storage.ethrexdb]`.
+    pub page_cache_bytes: usize,
+    /// `ETHREXDB_FLAT_CACHE_MIB`, or `flat_cache_mib` of `[storage.ethrexdb]`.
+    pub flat_state: crate::store::FlatStateCacheBudget,
+    /// `--code-cache-size`.
+    pub code_cache_bytes: u64,
+    pub code_slab_cache_bytes: usize,
+    pub ring_capacity: usize,
+    pub overlay_bytes: usize,
+    /// `ETHREXDB_MAX_DELTA_RUNS`.
+    pub delta_runs: usize,
+    /// `ETHREXDB_MAX_DELTA_BYTES`.
+    pub delta_bytes: usize,
+    /// [`crate::v6_archive::ARCHIVE_BUFFER_BYTES_ENV`]. None without an archive.
+    pub archive_buffer_bytes: usize,
+    /// Block caches and write buffers of the RocksDB database that holds the chain history.
+    pub chain_history_bytes: usize,
+    /// [`crate::history_file::HISTORY_FRAME_CACHE_BYTES_ENV`].
+    pub history_frame_cache_bytes: usize,
+}
+
+impl EthrexDbMemoryBudget {
+    /// The defaults of a host that lets this process use `memory_limit` bytes.
+    ///
+    /// An archive brings a second database and the reverse diffs that wait for it, beside a
+    /// consensus client on the same host, so with `archive_attached` the caches give up more than
+    /// that takes: a 64 GiB host keeps 8 GiB of pages, 2 GiB of flat state and 1 GiB of bytecode,
+    /// and one with less than 48 GiB half of each cache it would have without an archive. From
+    /// 112 GiB on there is room for both.
+    pub fn for_host(
+        memory_limit: Option<usize>,
+        archive_attached: bool,
+        bulk_ingest: bool,
+    ) -> Self {
+        use crate::{backend::rocksdb, store};
+        const MIB: usize = 1024 * 1024;
+        const GIB: usize = 1024 * MIB;
+
+        let mut page_cache_bytes = default_ethrexdb_cache_bytes_for(memory_limit);
+        let mut flat_state = store::ethrexdb_flat_state_cache_budget_for(memory_limit);
+        // EthrexDB maps bytecode from its CodeSlab, so a constrained host caches less of it.
+        let mut code_cache_bytes =
+            if memory_limit.is_none_or(|limit| limit <= store::CONSTRAINED_MEMORY_MAX_BYTES) {
+                512 * MIB as u64
+            } else {
+                store::code_cache_size_for(memory_limit)
             };
+        match memory_limit {
+            _ if !archive_attached => {}
+            Some(limit) if limit >= 112 * GIB => {}
+            Some(limit) if limit >= 48 * GIB => {
+                page_cache_bytes = 8 * GIB;
+                flat_state = store::FlatStateCacheBudget {
+                    slot_bytes: 1536 * MIB,
+                    account_bytes: 512 * MIB,
+                };
+                code_cache_bytes = GIB as u64;
+            }
+            _ => {
+                page_cache_bytes /= 2;
+                flat_state.slot_bytes /= 2;
+                flat_state.account_bytes /= 2;
+                code_cache_bytes /= 2;
+            }
         }
+
+        let large_bulk =
+            bulk_ingest && memory_limit.is_some_and(|limit| limit >= BULK_MIN_HOST_RAM_BYTES);
+        let (ring_capacity, overlay_bytes) = if large_bulk {
+            (2048, 4 * GIB)
+        } else {
+            (DEFAULT_RING_CAPACITY, DEFAULT_OVERLAY_BUDGET_BYTES)
+        };
+        let (delta_runs, delta_bytes) = match memory_limit {
+            _ if large_bulk => (BULK_MAX_DURABLE_DELTA_RUNS, BULK_MAX_DURABLE_DELTA_BYTES),
+            Some(limit) if bulk_ingest && limit >= BULK_DELTA_MID_HOST_RAM_BYTES => (
+                BULK_MID_MAX_DURABLE_DELTA_RUNS,
+                BULK_MID_MAX_DURABLE_DELTA_BYTES,
+            ),
+            _ => (0, 0),
+        };
+
+        let block_cache_size = store::rocksdb_block_cache_size_beside_flat_state_for(memory_limit);
+        let block_caches = if bulk_ingest {
+            bulk_sidecar_block_cache_bytes(block_cache_size)
+        } else {
+            let (hot, cold) =
+                rocksdb::archival_sidecar_block_cache_bytes(block_cache_size, memory_limit);
+            hot + cold
+        };
         Self {
-            ring_capacity: DEFAULT_RING_CAPACITY,
-            overlay_budget_bytes: DEFAULT_OVERLAY_BUDGET_BYTES,
+            page_cache_bytes,
+            flat_state,
+            code_cache_bytes,
+            code_slab_cache_bytes: DEFAULT_CODE_SLAB_CACHE_BYTES,
+            ring_capacity,
+            overlay_bytes,
+            delta_runs,
+            delta_bytes,
+            archive_buffer_bytes: if archive_attached {
+                crate::v6_archive::default_archive_buffer_bytes(memory_limit, bulk_ingest)
+            } else {
+                0
+            },
+            chain_history_bytes: block_caches + rocksdb::db_write_buffer_size_for(memory_limit),
+            history_frame_cache_bytes: crate::history_file::DEFAULT_HISTORY_FRAME_CACHE_BYTES,
         }
+    }
+
+    pub fn total_bytes(&self) -> u64 {
+        [
+            self.page_cache_bytes,
+            self.flat_state.slot_bytes,
+            self.flat_state.account_bytes,
+            self.code_slab_cache_bytes,
+            self.overlay_bytes,
+            self.delta_bytes,
+            self.archive_buffer_bytes,
+            self.chain_history_bytes,
+            self.history_frame_cache_bytes,
+        ]
+        .into_iter()
+        .map(|bytes| bytes as u64)
+        .fold(self.code_cache_bytes, u64::saturating_add)
     }
 }
 
@@ -5897,9 +6024,10 @@ impl EthrexDbHybridBackend<RocksDbChainHistory> {
         Self::open_with_options_and_config(path, block_cache_size, false, false, ethrexdb_cfg)
     }
 
-    /// Opens the hybrid backend. When `defer_committed_pivot_cleanup` is `true` (used when an
-    /// archive will be attached immediately after open), a committed `ethrexdb.pivot_manifest` is
-    /// left on disk until the caller finishes initializing the archive and invokes
+    /// Opens the hybrid backend. When `archive_attached` is `true` (an archive will be attached
+    /// immediately after open), the default memory budgets leave room for it (see
+    /// [`EthrexDbMemoryBudget::for_host`]), and a committed `ethrexdb.pivot_manifest` is left on
+    /// disk until the caller finishes initializing the archive and invokes
     /// [`StorageBackend::complete_pivot_installation`], surviving repeated crashes mid-recovery.
     /// When `bulk_ingest` is `true` (`--archive.bulk-ingest`), the metadata RocksDB sidecar is
     /// opened unthrottled so cold FullSync header downloads and high-throughput historical syncs
@@ -5907,13 +6035,13 @@ impl EthrexDbHybridBackend<RocksDbChainHistory> {
     pub fn open_with_options(
         path: impl AsRef<Path>,
         block_cache_size: usize,
-        defer_committed_pivot_cleanup: bool,
+        archive_attached: bool,
         bulk_ingest: bool,
     ) -> Result<Self, StoreError> {
         Self::open_with_options_and_config(
             path,
             block_cache_size,
-            defer_committed_pivot_cleanup,
+            archive_attached,
             bulk_ingest,
             &crate::store::EthrexDbConfig::default(),
         )
@@ -5922,7 +6050,7 @@ impl EthrexDbHybridBackend<RocksDbChainHistory> {
     pub fn open_with_options_and_config(
         path: impl AsRef<Path>,
         block_cache_size: usize,
-        defer_committed_pivot_cleanup: bool,
+        archive_attached: bool,
         bulk_ingest: bool,
         ethrexdb_cfg: &crate::store::EthrexDbConfig,
     ) -> Result<Self, StoreError> {
@@ -5946,7 +6074,7 @@ impl EthrexDbHybridBackend<RocksDbChainHistory> {
                     .map(str::to_string)
             });
         let (history, history_block_cache_size) = if bulk_ingest {
-            let cache = (block_cache_size / 8).clamp(8 * 1024 * 1024, 64 * 1024 * 1024);
+            let cache = bulk_sidecar_block_cache_bytes(block_cache_size);
             (RocksDbChainHistory::open(path.as_ref(), cache)?, cache)
         } else {
             let history =
@@ -5959,7 +6087,7 @@ impl EthrexDbHybridBackend<RocksDbChainHistory> {
             history_block_cache_size,
             code_slab_env,
             env_code_slab_path_raw,
-            defer_committed_pivot_cleanup,
+            archive_attached,
             bulk_ingest,
             ethrexdb_cfg,
         )
@@ -5988,10 +6116,10 @@ impl EthrexDbHybridBackend<RocksDbChainHistory> {
             false,
             false,
             &crate::store::EthrexDbConfig::default(),
-            UnsealedLimits {
+            Some(UnsealedLimits {
                 ring_capacity,
                 overlay_budget_bytes,
-            },
+            }),
         )
     }
 
@@ -6128,12 +6256,12 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
     pub fn open_with_history_options(
         path: impl AsRef<Path>,
         block_cache_size: usize,
-        defer_committed_pivot_cleanup: bool,
+        archive_attached: bool,
     ) -> Result<Self, StoreError> {
         Self::open_with_history_options_and_config(
             path,
             block_cache_size,
-            defer_committed_pivot_cleanup,
+            archive_attached,
             &crate::store::EthrexDbConfig::default(),
         )
     }
@@ -6149,7 +6277,7 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
     pub fn open_with_history_options_and_config(
         path: impl AsRef<Path>,
         block_cache_size: usize,
-        defer_committed_pivot_cleanup: bool,
+        archive_attached: bool,
         ethrexdb_cfg: &crate::store::EthrexDbConfig,
     ) -> Result<Self, StoreError> {
         let code_slab_env = std::env::var("ETHREXDB_CODE_SLAB")
@@ -6176,7 +6304,7 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
             block_cache_size,
             code_slab_env,
             env_code_slab_path_raw,
-            defer_committed_pivot_cleanup,
+            archive_attached,
             ethrexdb_cfg,
         )
     }
@@ -6186,7 +6314,7 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
         block_cache_size: usize,
         code_slab_env: Option<String>,
         env_code_slab_path_raw: Option<String>,
-        defer_committed_pivot_cleanup: bool,
+        archive_attached: bool,
         ethrexdb_cfg: &crate::store::EthrexDbConfig,
     ) -> Result<Self, StoreError> {
         // The sidecar sizes its own block caches within `block_cache_size` (see
@@ -6198,7 +6326,7 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
             block_cache_size,
             code_slab_env,
             env_code_slab_path_raw,
-            defer_committed_pivot_cleanup,
+            archive_attached,
             false,
             ethrexdb_cfg,
         )
@@ -6213,7 +6341,7 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
         history_block_cache_size: usize,
         code_slab_env: Option<String>,
         env_code_slab_path_raw: Option<String>,
-        defer_committed_pivot_cleanup: bool,
+        archive_attached: bool,
         bulk_ingest: bool,
         ethrexdb_cfg: &crate::store::EthrexDbConfig,
     ) -> Result<Self, StoreError> {
@@ -6223,10 +6351,10 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
             history_block_cache_size,
             code_slab_env,
             env_code_slab_path_raw,
-            defer_committed_pivot_cleanup,
+            archive_attached,
             bulk_ingest,
             ethrexdb_cfg,
-            UnsealedLimits::for_ingest(bulk_ingest, crate::store::detected_memory_limit_bytes()),
+            None,
         )
     }
 
@@ -6237,43 +6365,36 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
         history_block_cache_size: usize,
         code_slab_env: Option<String>,
         env_code_slab_path_raw: Option<String>,
-        defer_committed_pivot_cleanup: bool,
+        archive_attached: bool,
         bulk_ingest: bool,
         ethrexdb_cfg: &crate::store::EthrexDbConfig,
-        unsealed_limits: UnsealedLimits,
+        unsealed_limits: Option<UnsealedLimits>,
     ) -> Result<Self, StoreError> {
         let dir = path.to_path_buf();
         // Safe to recover any incomplete pivot installation and remove leftover staging files
         // once the archival sidecar holds any exclusive datadir lock.
         let recovered_pivot =
-            recover_incomplete_pivot_installation(&dir, &*history, defer_committed_pivot_cleanup)?;
+            recover_incomplete_pivot_installation(&dir, &*history, archive_attached)?;
         cleanup_stale_staging_files(&dir);
 
         // Cap default EthrexDB page cache from cgroup/host RAM so 32 GiB SIGMA nodes stay around
         // ~8-10 GiB total RSS instead of inheriting RocksDB's 8.5-12 GiB default block cache.
-        let detected_mem = crate::store::detected_memory_limit_bytes();
-        let default_cache_bytes = default_ethrexdb_cache_bytes_for(detected_mem);
+        let budget = EthrexDbMemoryBudget::for_host(
+            crate::store::detected_memory_limit_bytes(),
+            archive_attached,
+            bulk_ingest,
+        );
         let state_cache_bytes = env_usize("ETHREXDB_CACHE_BYTES")
             .or(ethrexdb_cfg.cache_bytes)
-            .unwrap_or(default_cache_bytes);
+            .unwrap_or(budget.page_cache_bytes);
         let UnsealedLimits {
             ring_capacity,
             overlay_budget_bytes,
-        } = unsealed_limits;
-        const BULK_MAX_DURABLE_DELTA_RUNS: usize = 16;
-        const BULK_MAX_DURABLE_DELTA_BYTES: usize = 1536 * 1024 * 1024;
-        const BULK_MID_MAX_DURABLE_DELTA_RUNS: usize = 8;
-        const BULK_MID_MAX_DURABLE_DELTA_BYTES: usize = 1024 * 1024 * 1024;
-        let (default_delta_runs, default_delta_bytes) = match detected_mem {
-            Some(mem) if bulk_ingest && mem >= BULK_MIN_HOST_RAM_BYTES => {
-                (BULK_MAX_DURABLE_DELTA_RUNS, BULK_MAX_DURABLE_DELTA_BYTES)
-            }
-            Some(mem) if bulk_ingest && mem >= BULK_DELTA_MID_HOST_RAM_BYTES => (
-                BULK_MID_MAX_DURABLE_DELTA_RUNS,
-                BULK_MID_MAX_DURABLE_DELTA_BYTES,
-            ),
-            _ => (0, 0),
-        };
+        } = unsealed_limits.unwrap_or(UnsealedLimits {
+            ring_capacity: budget.ring_capacity,
+            overlay_budget_bytes: budget.overlay_bytes,
+        });
+        let (default_delta_runs, default_delta_bytes) = (budget.delta_runs, budget.delta_bytes);
         let max_durable_delta_runs = std::env::var("ETHREXDB_MAX_DELTA_RUNS")
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
@@ -6532,7 +6653,7 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
         let (rocks_hot_cache_bytes, rocks_cold_cache_bytes) =
             crate::backend::rocksdb::archival_sidecar_block_cache_bytes(
                 history_block_cache_size,
-                detected_mem,
+                crate::store::detected_memory_limit_bytes(),
             );
         info!(
             path = %state_path.display(),
@@ -11394,6 +11515,9 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
 
     fn inline_merkle_v2_overlay_budget_exhausted(&self) -> bool {
         self.overlay_budget_exhausted.load(Ordering::Acquire)
+            || self
+                .checkpoint_archive()
+                .is_some_and(|archive| archive.wants_checkpoint())
     }
 
     fn set_checkpoint_archive_hook(&self, hook: Arc<dyn CheckpointArchiveHook>) {
@@ -15199,6 +15323,38 @@ mod tests {
             assert!(a.slot_bytes <= b.slot_bytes);
             assert!(a.account_bytes <= b.account_bytes);
         }
+    }
+
+    /// The page cache of an archive node SHALL be the smaller default, unless it is configured.
+    #[test]
+    fn an_archive_node_takes_the_page_cache_of_its_tier_or_the_configured_one() {
+        let frames = |archive_attached: bool, cache_bytes: Option<usize>| {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let config = crate::store::EthrexDbConfig {
+                cache_bytes,
+                ..Default::default()
+            };
+            EthrexDbHybridBackend::<RocksDbChainHistory>::open_with_options_and_config(
+                dir.path(),
+                8 * 1024 * 1024,
+                archive_attached,
+                false,
+                &config,
+            )
+            .expect("open")
+            .page_cache_capacity_frames
+            .load(Ordering::Relaxed)
+        };
+        let configured = Some(64 * 1024 * 1024);
+        assert_eq!(frames(true, configured), frames(false, configured));
+        let default = EthrexDbMemoryBudget::for_host(
+            crate::store::detected_memory_limit_bytes(),
+            true,
+            false,
+        );
+        let default = Some(default.page_cache_bytes);
+        assert_eq!(frames(true, None), frames(false, default));
+        assert_ne!(frames(true, None), frames(true, configured));
     }
 
     #[test]
