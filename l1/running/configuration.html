@@ -34,10 +34,10 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-0a594d3a.js";
+            window.path_to_searchindex_js = "../../searchindex-e0488059.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="../../toc-b912a955.js"></script>
+        <script src="../../toc-d19d1559.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -227,6 +227,7 @@
 <ul>
 <li><strong>snap</strong> (default): Fast sync using state snapshots (recommended for most users).</li>
 <li><strong>full</strong>: Downloads and verifies the entire chain.</li>
+<li><strong>witness</strong>: Instant Sync (Stage 1) — enables the stateless witness validation coordinator alongside background Snap Sync and verified handoff to local storage (requires an in-process witness producer in Stage 1; otherwise operates through background Snap Sync; see <a href="./instant_sync.html">Instant Sync</a>).</li>
 </ul>
 <p>Set the sync mode with:</p>
 <pre><code class="language-sh">ethrex --syncmode &lt;mode&gt;

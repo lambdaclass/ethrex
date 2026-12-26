@@ -34,10 +34,10 @@
             const path_to_root = "../../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../../searchindex-0a594d3a.js";
+            window.path_to_searchindex_js = "../../searchindex-e0488059.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="../../toc-b912a955.js"></script>
+        <script src="../../toc-d19d1559.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -194,6 +194,8 @@ result against the pivot’s state root. There is no trie healing at all.</p>
 pre-Amsterdam, or when BAL validation fails.</p>
 <p>Implementation notes and known gaps are in
 <a href="../../internal/l1/snap_v2.html">snap/2 internals</a>.</p>
+<h2 id="witness-sync-instant-sync-stage-1"><a class="header" href="#witness-sync-instant-sync-stage-1">Witness sync (Instant Sync Stage 1)</a></h2>
+<p>Witness mode (<code>--syncmode witness</code>) enables the Stage 1 stateless witness verification coordinator alongside background Snap Sync and coherent handoff to local storage. Stage 1 requires an in-process witness producer (<code>WitnessSyncCoordinator::validate_and_apply_witness_block</code>); standalone <code>--syncmode witness</code> without an attached witness producer operates through background Snap Sync until automatic network witness ingress lands in Stage 2. See <a href="../running/instant_sync.html">Instant Sync</a> for details.</p>
 <h2 id="historical-chain-backfill"><a class="header" href="#historical-chain-backfill">Historical chain backfill</a></h2>
 <p>A snap-synced node keeps only block <strong>headers</strong> below the sync pivot, so
 historical RPC queries for pre-pivot blocks (<code>eth_getBlockByNumber</code>,
