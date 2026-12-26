@@ -10637,6 +10637,9 @@ impl Store {
     ///   rewinds (or re-canonicalizes) RocksDB's `CANONICAL_BLOCK_HASHES`, `LatestBlockNumber`,
     ///   `SafeBlockNumber`, `FinalizedBlockNumber`, and `flushed_upto` to EthrexDB's exact durable
     ///   block so the CL immediately replays the gap with zero `ParentStateNotFound` crash-loop.
+    ///
+    /// With an archive attached, EthrexDB is first rolled back to its durable block if it holds
+    /// any above it. Must not be called while holding [`Self::lock_v2_branch_mutation`].
     pub fn reconcile_v2_head_on_startup(
         &self,
         force_rewind: bool,
@@ -10644,12 +10647,24 @@ impl Store {
         if !self.backend.is_inline_merkle_v2() {
             return Ok(V2StartupReconcileOutcome::NotApplicable);
         }
+        // The durable head must stay where it is, and a checkpoint in progress keeps EthrexDB from
+        // rolling back. Taken before the branch lock, which that checkpoint may need.
+        let _checkpoint_pause = self.fcu_commit_ctx.checkpoint_worker.pause_and_quiesce();
         let _v2_guard = self.lock_v2_branch_mutation()?;
+        let durable = self.backend.inline_merkle_v2_durable_head_block();
+        // A replay that failed leaves the blocks before the one that did in EthrexDB. A checkpoint
+        // of an archived database needs the reverse diff of every block EthrexDB holds, so the
+        // blocks go before their diffs do: each gets another when it is executed again.
+        if self.archive.is_some()
+            && let Some((number, hash, state_root)) = durable
+            && self.backend.inline_merkle_v2_head_block() != durable
+        {
+            self.rollback_inline_merkle_v2_to_block(number, hash, state_root)?;
+        }
         if let Ok(mut buf) = self.v6_archive_buf.lock() {
             buf.clear();
         }
-        let Some((d_num, d_hash, d_root)) = self.backend.inline_merkle_v2_durable_head_block()
-        else {
+        let Some((d_num, d_hash, d_root)) = durable else {
             return Ok(V2StartupReconcileOutcome::NotApplicable);
         };
         if let Some(archive) = &self.archive
