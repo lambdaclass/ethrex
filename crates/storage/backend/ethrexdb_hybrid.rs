@@ -2959,18 +2959,6 @@ pub(crate) fn validate_ethrexdb_io_config(
     Ok(())
 }
 
-fn crc32c_castagnoli(bytes: &[u8]) -> u32 {
-    let mut crc = !0u32;
-    for &b in bytes {
-        crc ^= u32::from(b);
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0x82F6_3B78 & mask);
-        }
-    }
-    !crc
-}
-
 fn probe_dir_writable(dir: &Path, label: &str) -> Result<(), StoreError> {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -3377,7 +3365,7 @@ fn validate_code_slab_header_readonly(slab_path: &Path, len: u64) -> Result<(), 
         )));
     }
     let stored_crc = u32::from_le_bytes([hdr[60], hdr[61], hdr[62], hdr[63]]);
-    let computed_crc = crc32c_castagnoli(&hdr[0..60]);
+    let computed_crc = crate::utils::crc32c(&hdr[0..60]);
     if stored_crc != computed_crc {
         return Err(StoreError::Custom(format!(
             "CodeSlab {} has invalid CodeSlab header CRC32C ({stored_crc:#010x} != {computed_crc:#010x})",
@@ -3927,7 +3915,7 @@ pub(crate) fn probe_ethrexdb_io_capabilities_with_config(
                             )));
                         }
                         let stored_crc = u32::from_le_bytes([hdr[60], hdr[61], hdr[62], hdr[63]]);
-                        let computed_crc = crc32c_castagnoli(&hdr[0..60]);
+                        let computed_crc = crate::utils::crc32c(&hdr[0..60]);
                         if stored_crc != computed_crc {
                             return Err(StoreError::Custom(format!(
                                 "ETHREXDB_CODE_SLAB_PATH {} has invalid CodeSlab header CRC32C ({stored_crc:#010x} != {computed_crc:#010x})",

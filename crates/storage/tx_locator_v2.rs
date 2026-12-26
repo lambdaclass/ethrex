@@ -23,6 +23,8 @@
 //! 3. **Sparse Fence & Page-CRC Table (`page_count * 12` bytes at `fence_offset`):**
 //!    - Per page: `first_prefix[8] || page_crc32: u32 LE`
 //!    - Loaded once on `open()` (~33 MiB total RAM across all 256 buckets at 3.3B txs).
+//!    - The CRC32C of each bucket's table is in the manifest (`fence_crc32c`), except in the
+//!      manifests published before it was added.
 //! 4. **Footer (40 bytes at EOF):**
 //!    - `fence_offset: u64 LE` (`== 32 + entry_count * 14`)
 //!    - `file_sha256: [u8; 32]` (SHA-256 of all preceding bytes, matching manifest).
@@ -30,6 +32,9 @@
 //! # Soundness guarantees
 //! - **Fail-closed contiguous construction:** `push_block` enforces strictly consecutive block
 //!   heights (`first_block..=last_block`); skipping any block aborts construction.
+//! - **Fence integrity on every open:** a fence that says a page starts later than it does hides
+//!   the first entries of that page from every lookup, with each page still matching its CRC32, so
+//!   a table that does not match its `fence_crc32c` is refused however the directory is opened.
 //! - **Page-level integrity on every lookup:** every `pread` page is verified against its
 //!   CRC32 before parsing; corruption or truncation returns `Err(_)`, never a silent miss.
 //! - **Collision-safe page boundary traversal:** if a 72-bit prefix spans multiple pages,
@@ -49,7 +54,7 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::error::StoreError;
+use crate::{error::StoreError, utils::crc32c};
 
 pub const TX_LOCATOR_V2_MAGIC: &[u8; 8] = b"ETHXTXL2";
 pub const TX_LOCATOR_V2_VERSION: u32 = 2;
@@ -155,6 +160,10 @@ pub struct TxLocatorV2Manifest {
     pub total_bytes_on_disk: u64,
     /// Per-bucket `(entry_count, page_count, sha256_hex)` across all 256 buckets (`0..=255`).
     pub buckets: Vec<(u64, u64, String)>,
+    /// Per-bucket CRC32C of the fence table (0 for a bucket without pages), all 256 of them.
+    /// `None` in the manifests published before it was added.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fence_crc32c: Option<Vec<u32>>,
 }
 
 pub fn bucket_filename_v2(bucket_id: u8) -> String {
@@ -297,7 +306,7 @@ impl CompactTxLocatorV2Builder {
         let counts = self.counts;
         let out_dir = output_dir.to_path_buf();
 
-        let results: Vec<(u64, u64, String, u64)> = pool.install(|| {
+        let results: Vec<FinalizedBucket> = pool.install(|| {
             (0u8..=255u8)
                 .into_par_iter()
                 .map(|bucket_id| {
@@ -312,15 +321,17 @@ impl CompactTxLocatorV2Builder {
         })?;
 
         let mut buckets = Vec::with_capacity(256);
+        let mut fence_crc32c = Vec::with_capacity(256);
         let mut total_bytes_on_disk = 0u64;
         let mut dedup_total_txs = 0u64;
-        for (entry_cnt, page_cnt, sha_hex, file_bytes) in results {
-            buckets.push((entry_cnt, page_cnt, sha_hex));
+        for bucket in results {
+            buckets.push((bucket.entry_count, bucket.page_count, bucket.sha256_hex));
+            fence_crc32c.push(bucket.fence_crc32c);
             total_bytes_on_disk = total_bytes_on_disk
-                .checked_add(file_bytes)
+                .checked_add(bucket.file_bytes)
                 .ok_or_else(|| StoreError::Custom("locator total_bytes_on_disk overflow".into()))?;
             dedup_total_txs = dedup_total_txs
-                .checked_add(entry_cnt)
+                .checked_add(bucket.entry_count)
                 .ok_or_else(|| StoreError::Custom("locator dedup_total_txs overflow".into()))?;
         }
 
@@ -333,6 +344,7 @@ impl CompactTxLocatorV2Builder {
             total_transactions: dedup_total_txs,
             total_bytes_on_disk,
             buckets,
+            fence_crc32c: Some(fence_crc32c),
         };
         let json = serde_json::to_vec_pretty(&manifest)
             .map_err(|e| StoreError::Custom(format!("serialize tx locator v2 manifest: {e}")))?;
@@ -370,12 +382,21 @@ impl Drop for CompactTxLocatorV2Builder {
     }
 }
 
+/// What [`finalize_single_bucket`] wrote.
+struct FinalizedBucket {
+    entry_count: u64,
+    page_count: u64,
+    sha256_hex: String,
+    fence_crc32c: u32,
+    file_bytes: u64,
+}
+
 fn finalize_single_bucket(
     bucket_id: u8,
     expected_count: u64,
     spill_dir: &Path,
     output_dir: &Path,
-) -> Result<(u64, u64, String, u64), StoreError> {
+) -> Result<FinalizedBucket, StoreError> {
     let spill_path = spill_dir.join(format!("spill_{bucket_id:02x}.raw"));
     let raw_bytes = fs::read(&spill_path)
         .map_err(|e| StoreError::Custom(format!("read spill {}: {e}", spill_path.display())))?;
@@ -454,13 +475,11 @@ fn finalize_single_bucket(
     }
 
     // 3. Fence table
-    for fence in &fences {
-        let enc = fence.encode();
-        writer
-            .write_all(&enc)
-            .map_err(|e| StoreError::Custom(format!("write fence bucket {bucket_id}: {e}")))?;
-        hasher.update(enc);
-    }
+    let fence_table: Vec<u8> = fences.into_iter().flat_map(PageFence::encode).collect();
+    writer
+        .write_all(&fence_table)
+        .map_err(|e| StoreError::Custom(format!("write fence bucket {bucket_id}: {e}")))?;
+    hasher.update(&fence_table);
 
     // 4. Footer: fence_offset (8B) hashed, then file_sha256 (32B)
     let fence_off_bytes = fence_offset.to_le_bytes();
@@ -493,7 +512,13 @@ fn finalize_single_bucket(
         + entries_byte_len
         + page_count * (TX_LOCATOR_V2_FENCE_BYTES as u64)
         + (TX_LOCATOR_V2_FOOTER_BYTES as u64);
-    Ok((entry_count, page_count, hex::encode(sha), file_bytes))
+    Ok(FinalizedBucket {
+        entry_count,
+        page_count,
+        sha256_hex: hex::encode(sha),
+        fence_crc32c: crc32c(&fence_table),
+        file_bytes,
+    })
 }
 
 #[cfg(unix)]
@@ -545,7 +570,8 @@ impl std::fmt::Debug for CompactTxLocatorV2 {
 
 impl CompactTxLocatorV2 {
     /// Opens a [`CompactTxLocatorV2`] directory, refusing symlinks, validating every bucket's
-    /// header, footer, exact file size, and monotonic sparse fence table.
+    /// header, footer, exact file size, and monotonic sparse fence table, which must also match
+    /// the CRC32C the manifest gives, if it gives one.
     ///
     /// When `verify_full_sha256` is `true`, streams SHA-256 over all 256 bucket files in
     /// parallel and verifies strict global entry sort order + every page CRC32.
@@ -579,6 +605,14 @@ impl CompactTxLocatorV2 {
             return Err(StoreError::Custom(format!(
                 "tx locator v2 manifest must list 256 buckets, got {}",
                 manifest.buckets.len()
+            )));
+        }
+        if let Some(checksums) = &manifest.fence_crc32c
+            && checksums.len() != 256
+        {
+            return Err(StoreError::Custom(format!(
+                "tx locator v2 manifest must list 256 fence checksums, got {}",
+                checksums.len()
             )));
         }
 
@@ -853,6 +887,14 @@ fn open_single_bucket(
     if !fence_bytes.is_empty() {
         read_exact_at(&file, fence_offset, &mut fence_bytes)?;
     }
+    if let Some(checksums) = &manifest.fence_crc32c {
+        let (expected, actual) = (checksums[usize::from(bucket_id)], crc32c(&fence_bytes));
+        if actual != expected {
+            return Err(StoreError::Custom(format!(
+                "bucket {bucket_id:02x} fence table CRC32C mismatch ({actual:#010x} != {expected:#010x})"
+            )));
+        }
+    }
     let mut fences = Vec::with_capacity(page_count as usize);
     let mut prev_prefix: Option<[u8; 8]> = None;
     for chunk in fence_bytes.as_chunks::<TX_LOCATOR_V2_FENCE_BYTES>().0 {
@@ -1004,6 +1046,86 @@ mod tests {
             .lookup_candidates(hash_with_prefix(0x42, collision_prefix, 999_999))
             .expect("lookup collisions");
         assert_eq!(cands.len(), 5);
+    }
+
+    /// A fence table that was damaged without getting out of order SHALL be refused by every open
+    /// that has its checksum, as it hides transactions from lookups that then find nothing wrong.
+    /// A manifest published without checksums SHALL still open.
+    #[test]
+    fn a_damaged_fence_table_is_refused_by_every_open() {
+        const BUCKET: u8 = 0x42;
+        const PAGE: u64 = TX_LOCATOR_V2_PAGE_ENTRIES as u64;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let out = dir.path().join("out");
+        let mut builder = CompactTxLocatorV2Builder::new(&dir.path().join("spill")).expect("new");
+        // Three pages, of prefixes 10 apart.
+        let hash = |id: u64| hash_with_prefix(BUCKET, (id * 10).to_be_bytes(), id);
+        for block in 0..25 {
+            let hashes: Vec<H256> = (block * 100..(block + 1) * 100).map(hash).collect();
+            builder.push_block(block, &hashes).expect("push");
+        }
+        let manifest = builder.finish(&out).expect("finish");
+        assert_eq!(manifest.buckets[usize::from(BUCKET)].1, 3);
+        // Where the second page starts.
+        let first_of_page = hash(PAGE);
+
+        let manifest_path = out.join(TX_LOCATOR_V2_MANIFEST_FILE);
+        let written = fs::read(&manifest_path).expect("read");
+        let rewrite = |change: &dyn Fn(&mut serde_json::Value)| {
+            let mut manifest = serde_json::from_slice(&written).expect("JSON");
+            change(&mut manifest);
+            let manifest = serde_json::to_vec(&manifest).expect("JSON");
+            fs::write(&manifest_path, manifest).expect("write");
+        };
+        let without_checksums = |manifest: &mut serde_json::Value| {
+            let fields = manifest.as_object_mut().expect("an object");
+            fields.remove("fence_crc32c").expect("written");
+        };
+        let open = |full| CompactTxLocatorV2::open(&out, full).map_err(|err| err.to_string());
+        let candidates = |locator: &CompactTxLocatorV2| {
+            locator.lookup_candidates(first_of_page).expect("lookup")
+        };
+
+        assert_eq!(candidates(&open(false).expect("open")).len(), 1);
+        rewrite(&without_checksums);
+        for full in [false, true] {
+            assert_eq!(candidates(&open(full).expect("an older manifest")).len(), 1);
+        }
+
+        // The second page seems to start later than it does.
+        let bucket_path = out.join(bucket_filename_v2(BUCKET));
+        let intact = fs::read(&bucket_path).expect("read");
+        let table = intact.len() - TX_LOCATOR_V2_FOOTER_BYTES - 3 * TX_LOCATOR_V2_FENCE_BYTES;
+        let fence = table + TX_LOCATOR_V2_FENCE_BYTES;
+        assert_eq!(intact[fence..fence + 8], (PAGE * 10).to_be_bytes());
+        let mut damaged = intact.clone();
+        damaged[fence..fence + 8].copy_from_slice(&(PAGE * 10 + 1).to_be_bytes());
+        fs::write(&bucket_path, &damaged).expect("write");
+        assert_eq!(
+            candidates(&open(false).expect("nothing to check it against")),
+            [],
+            "the damage hides a transaction that is there"
+        );
+        fs::write(&manifest_path, &written).expect("write");
+        let error = open(false).expect_err("a damaged table");
+        assert!(
+            error.contains("bucket 42 fence table CRC32C mismatch"),
+            "{error}"
+        );
+        assert!(open(true).is_err());
+
+        // Nor is any other change of the table taken, or a manifest that lacks a checksum.
+        let mut damaged = intact.clone();
+        damaged[table + 9] ^= 1;
+        fs::write(&bucket_path, &damaged).expect("write");
+        assert!(open(false).is_err());
+        fs::write(&bucket_path, &intact).expect("write");
+        open(false).expect("intact again");
+        rewrite(&|manifest| {
+            manifest["fence_crc32c"].as_array_mut().expect("list").pop();
+        });
+        let error = open(false).expect_err("255 checksums");
+        assert!(error.contains("256 fence checksums"), "{error}");
     }
 
     #[test]
