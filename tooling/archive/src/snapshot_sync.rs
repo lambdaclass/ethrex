@@ -1916,10 +1916,12 @@ fn parse_pax_records(
         let rec_len: usize = len_str
             .parse()
             .map_err(|_| StoreError::Custom(format!("invalid PAX length {len_str:?}")))?;
-        if rec_len == 0 || pos + rec_len > data.len() {
-            return Err(StoreError::Custom("malformed PAX record length".into()));
-        }
-        let body = &data[pos + sp + 1..pos + rec_len];
+        // The length counts its own digits and the space after them.
+        let body = pos
+            .checked_add(rec_len)
+            .and_then(|end| data.get(pos + sp + 1..end))
+            .filter(|body| !body.is_empty())
+            .ok_or_else(|| StoreError::Custom("malformed PAX record length".into()))?;
         let body = body.strip_suffix(b"\n").unwrap_or(body);
         if let Some(eq) = body.iter().position(|&b| b == b'=') {
             let k = &body[..eq];
@@ -2530,6 +2532,33 @@ mod tests {
             Some(PathBuf::from("000001.sst"))
         );
         assert_eq!(sanitize_tar_entry_path("./", true).expect("root dir"), None);
+    }
+
+    /// A record whose length does not reach past its own digits, or past any address, SHALL be
+    /// refused, wherever in the header it comes.
+    #[test]
+    fn pax_records_of_impossible_lengths_are_refused() {
+        let parse = |data: &[u8]| {
+            let (mut path, mut size) = (None, None);
+            parse_pax_records(data, &mut path, &mut size).map(|()| (path, size))
+        };
+        let valid = b"10 path=a\n12 size=512\n";
+        assert_eq!(
+            parse(valid).expect("valid records"),
+            (Some("a".to_string()), Some(512))
+        );
+        for bad in [
+            "1 ",
+            "2 ",
+            "0 path=a\n",
+            "18446744073709551615 path=a\n",
+            "18446744073709551616 path=a\n",
+            "99 path=a\n",
+        ] {
+            assert!(parse(bad.as_bytes()).is_err(), "{bad:?} alone");
+            let after_a_valid_one = [valid.as_slice(), bad.as_bytes()].concat();
+            assert!(parse(&after_a_valid_one).is_err(), "{bad:?} after another");
+        }
     }
 
     /// A tar of these files, whose name may be anything.
