@@ -1210,7 +1210,12 @@ impl GasEstimate {
         // Check whether the execution is possible at all.
         transaction.gas = Some(highest_gas_limit);
         let result = simulate(&transaction)?;
-        let gas_used = result.gas_used();
+        // After Amsterdam `gas_used` is the block-accounting sum of the floored
+        // execution dimension and the state dimension. That sum can exceed the
+        // search cap. Simulation skips the block gas-limit check, so a retry at
+        // the raw sum succeeds and would be returned as a gas limit the mempool
+        // rejects. The cap is a limit this run already succeeded at.
+        let gas_used = result.gas_used().min(highest_gas_limit);
         let gas_refunded = result.gas_refunded();
 
         // Most transactions run the same at their own `gas_used` as with the whole block's
