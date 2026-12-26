@@ -35,10 +35,10 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-34cc93c9.js";
+            window.path_to_searchindex_js = "searchindex-0a594d3a.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="toc-964adcf2.js"></script>
+        <script src="toc-b912a955.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -2384,6 +2384,102 @@ println!("verified output: 0x{}, verify_time_us={}", hex::encode(&amp;call.outpu
 <li>State-root-only clients (<code>from_trusted_block_number_and_state_root</code>) are strictly limited to verified state reads (<code>balance</code>, <code>nonce</code>, <code>storage</code>, <code>code</code>) and fail closed on header-dependent <code>verified_call</code>, <code>BLOCKHASH</code>, or <code>proxy</code> operations unless anchored to an authenticated block header (<code>--block-hash</code>).</li>
 <li>Verified with an end-to-end adversarial MitM test suite (<code>tooling/verified-rpc/tests/verified_rpc_e2e_mitm.rs</code>) covering balance spoofing, storage spoofing, bytecode tampering, account existence/non-existence spoofing, block header spoofing, proof node bit-flips &amp; truncation, mid-<code>verified_call</code> storage spoofing, and ancestor <code>BLOCKHASH</code> header spoofing.</li>
 </ul>
+<div style="break-before: page; page-break-before: always;"></div><link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.4/dist/katex.min.css">
+<h1 id="ethrex-archive-lite--1-tb-full-mainnet-archive-reverse-state-diff-engine"><a class="header" href="#ethrex-archive-lite--1-tb-full-mainnet-archive-reverse-state-diff-engine"><code>ethrex-archive-lite</code> — 1-TB Full Mainnet Archive Reverse State-Diff Engine</a></h1>
+<p><code>ethrex-archive-lite</code> implements the reverse state-diff segment store and historical <code>LEVM</code> rewind engine backing Ethrex’s <strong>1-TB Full Mainnet Archive</strong> architecture (<code>docs/research/next_frontier_products.md</code>, Idea #1).</p>
+<p>Instead of duplicating historical MPT nodes or maintaining multi-TB RocksDB/MDBX history tables with massive LSM compaction overhead, <code>ethrex-archive-lite</code> pairs Ethrex’s <code>148 GiB</code> <strong><code>EthrexDB v6</code></strong> live tip state with <strong>append-only, CRC32C-checksummed compressed reverse state-diff segments</strong>, per-segment sharded change indexes, and an atomic durable commit manifest.</p>
+<hr>
+<h2 id="architecture"><a class="header" href="#architecture">Architecture</a></h2>
+<h3 id="on-disk-layout"><a class="header" href="#on-disk-layout">On-Disk Layout</a></h3>
+<p>Inside an archive directory (e.g. <code>&lt;datadir&gt;/archive-lite/</code>):</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th style="text-align: left">File</th><th style="text-align: left">Purpose</th><th style="text-align: left">Integrity &amp; Durability</th></tr>
+</thead>
+<tbody>
+<tr><td style="text-align: left"><code>archive.lock</code></td><td style="text-align: left">Exclusive writer lockfile</td><td style="text-align: left">Prevents concurrent multi-handle / multi-process writer corruption (canonicalized directory used consistently for locking and all I/O)</td></tr>
+<tr><td style="text-align: left"><code>manifest.almn</code></td><td style="text-align: left">Atomic durable commit boundary (<code>generation</code>, committed tip, active segment length, committed <code>codes.alcd</code> length)</td><td style="text-align: left">Atomic <code>tmp -&gt; fsync -&gt; rename -&gt; fsync(dir)</code>; CRC32C-verified; recovers uncommitted append tails and all interrupted rollback windows deterministically on reopen</td></tr>
+<tr><td style="text-align: left"><code>diff-00000000.alst</code>, <code>diff-00000001.alst</code>, …</td><td style="text-align: left">Rotated immutable reverse state-diff segments (Deflate / Snappy / Raw)</td><td style="text-align: left">Castagnoli CRC32C on segment header, record header, compressed payload, and uncompressed payload; strict <code>ENDR</code> trailer; zip-bomb bounded decompression (<code>64 MiB</code> cap) + strict Deflate <code>StreamEnd</code> and trailing-byte rejection</td></tr>
+<tr><td style="text-align: left"><code>idx-00000000.alix</code>, <code>idx-00000001.alix</code>, …</td><td style="text-align: left">Per-segment sharded Deflate + delta-varint change indexes (<code>Address -&gt; [blocks]</code>, <code>(Address, Slot) -&gt; [blocks]</code>)</td><td style="text-align: left">Strictly bounded (<code>64 MiB</code> compressed &amp; uncompressed caps enforced symmetrically before allocation on decode and on encode), <code>O(1)</code> update cost per append w.r.t. chain length, atomic replacement, CRC32C-verified against segments</td></tr>
+<tr><td style="text-align: left"><code>codes.alcd</code></td><td style="text-align: left">Content-addressed immutable bytecode archive (<code>keccak256(code) == code_hash</code>)</td><td style="text-align: left">Stream-verified on open (<code>O(1)</code> bytecode RAM via <code>(offset, len)</code> index + bounded 256-entry LRU cache); CRC32C per record + <code>keccak256</code> verification on both archive and live tip reads; preserves bytecode of <code>SELFDESTRUCT</code>ed / replaced contracts</td></tr>
+</tbody>
+</table>
+</div>
+<h3 id="olog-changes-historical-state-rewind"><a class="header" href="#olog-changes-historical-state-rewind"><code>O(log changes)</code> Historical State Rewind</a></h3>
+<p>To serve <code>account_at(H, addr)</code> or <code>storage_at(H, addr, slot)</code> at any past block <code>H</code> in <code>[base_block, tip_block]</code>:</p>
+<ol>
+<li>Under a single archive snapshot lock, validate <code>(live_tip_block, live_tip_hash)</code> and <code>generation</code> (fail closed on mismatch or concurrent reorg).</li>
+<li>Binary-search (<code>partition_point</code>) the sorted change list for <code>(addr)</code> or <code>(addr, slot)</code> to find the <strong>earliest block <code>B &gt; H</code></strong> that mutated the key.</li>
+<li>If <strong>no</strong> <code>B &gt; H</code> exists (untouched since <code>H</code>): read directly from <code>EthrexDB v6</code> live tip state with zero segment I/O.</li>
+<li>If <code>B &gt; H</code> exists: seek directly to block <code>B</code>’s CRC32C-verified record (backed by a <code>(block_number, block_hash)</code>-keyed LRU cache) and return its exact pre-block state (<code>PrevAccountState::Absent | Present(AccountState)</code> including exact <code>storage_root</code>, or <code>PrevStorageValue(U256)</code>).</li>
+<li><code>HistoricalStateView::eth_call_at(H, &amp;header_H, tx)</code> pins a single archive generation for the entire call, authenticates <code>header_H</code> against the canonical block hash, and executes local read-only <code>LEVM</code> calls on <strong>post-Merge (<code>Paris+</code>) blocks</strong> (state reads <code>account_at</code> / <code>storage_at</code> work for all archived blocks).</li>
+</ol>
+<h3 id="atomic-reorg-rollback"><a class="header" href="#atomic-reorg-rollback">Atomic Reorg Rollback</a></h3>
+<p>On a canonical chain reorg to <code>ancestor_block</code>:</p>
+<ul>
+<li><code>ArchiveLiteStore::rollback_to(ancestor_block)</code> publishes the rolled-back <code>manifest.almn</code> <strong>first</strong> (atomic commit boundary), atomically replaces the target segment’s <code>idx-XXXXXXXX.alix</code>, truncates the target segment (<code>set_len</code> + <code>sync_all</code>), and removes strictly newer segments &amp; indexes.</li>
+<li>If a crash interrupts at any step (before index rewrite, before segment truncation, or mid-recovery), reopening deterministically reconciles against <code>manifest.almn</code> while still failing closed on any committed-prefix corruption.</li>
+<li>If a disk write or post-manifest cleanup encounters an I/O error on a live handle, the handle fails closed (<code>needs_recovery</code>) until reopened cleanly against <code>manifest.almn</code>, preventing offset drift on retry.</li>
+<li><code>build_reverse_block_diff</code> cryptographically verifies <code>wiped_account_slots</code> against the exact pre-block <code>storage_root</code> (<code>compute_storage_root</code>), preventing incomplete or spoofed <code>SELFDESTRUCT</code> / <code>removed_storage</code> diffs.</li>
+<li><code>codes.alcd</code> is content-addressed and immutable, so reorgs never drop still-referenced bytecodes.</li>
+</ul>
+<hr>
+<h2 id="library-usage"><a class="header" href="#library-usage">Library Usage</a></h2>
+<pre class="playground"><code class="language-rust edition2024"><span class="boring">#![allow(unused)]
+</span><span class="boring">fn main() {
+</span>use std::sync::Arc;
+use bytes::Bytes;
+use ethrex_archive_lite::{
+    ArchiveLiteConfig, ArchiveLiteStore, EthrexStoreTipReader, HistoricalStateView,
+    build_reverse_block_diff,
+};
+use ethrex_common::types::{GenericTransaction, TxKind};
+
+let archive = Arc::new(ArchiveLiteStore::open("./archive-lite", ArchiveLiteConfig::default())?);
+
+// On each canonical block commit (pre_block_reader pinned to block_number - 1 / parent_hash):
+let diff = build_reverse_block_diff(
+    block_number,
+    block_hash,
+    parent_hash,
+    &amp;pre_block_reader,
+    &amp;account_updates,
+    &amp;wiped_account_slots,
+)?;
+archive.append_block(&amp;diff)?;
+
+// On historical query / post-Merge eth_call at any past block H:
+let tip_reader = Arc::new(EthrexStoreTipReader::at_block(ethrex_store, tip_block)?);
+let view = HistoricalStateView::new(Arc::clone(&amp;archive), tip_reader, chain_config);
+let historical_account = view.account_at(block_h, address)?;
+let call_out = view.eth_call_at(
+    block_h,
+    &amp;header_h,
+    GenericTransaction {
+        to: TxKind::Call(contract),
+        input: Bytes::new(),
+        ..Default::default()
+    },
+)?;
+<span class="boring">}</span></code></pre>
+<hr>
+<h2 id="testing--measured-benchmarks-concrete-ci3"><a class="header" href="#testing--measured-benchmarks-concrete-ci3">Testing &amp; Measured Benchmarks (<code>concrete-ci3</code>)</a></h2>
+<p>Run the full unit, E2E, crash-recovery, exclusive-lock, and 1-bit corruption test suite:</p>
+<pre><code class="language-bash">cargo test --locked -p ethrex-archive-lite -- --nocapture
+</code></pre>
+<p>Measured results on <code>concrete-ci3</code> (debug build, per-segment sharded indexes + Deflate, <code>Total Disk</code> includes <code>manifest.almn</code>):</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th style="text-align: left">Workload</th><th style="text-align: right">Mutations</th><th style="text-align: right">Uncompressed</th><th style="text-align: right">Compressed Segments</th><th style="text-align: right">Sharded Indexes + Codes + Manifest</th><th style="text-align: right">Total Disk</th><th style="text-align: right">Compression Ratio</th><th style="text-align: right">Bytes / Mutation</th><th style="text-align: left">Rewind / Call Latency</th></tr>
+</thead>
+<tbody>
+<tr><td style="text-align: left">60-block real <code>EthrexDB v6</code> + <code>LEVM</code> E2E (reorg + <code>SELFDESTRUCT</code> + <code>codes.alcd</code> fallback + 4 segments)</td><td style="text-align: right">290</td><td style="text-align: right">18,925 B</td><td style="text-align: right">16,435 B</td><td style="text-align: right">4,128 B</td><td style="text-align: right">20,563 B</td><td style="text-align: right">1.15×</td><td style="text-align: right">70.9 B</td><td style="text-align: left">Point lookup <code>avg 14.5 µs</code> (<code>p99 72 µs</code>); historical <code>eth_call</code> <code>avg 244.5 µs</code> (<code>p99 469 µs</code>)</td></tr>
+<tr><td style="text-align: left">Synthetic 100-block benchmark (20 accounts + 30 slots/block across 10 contracts, 2 segments)</td><td style="text-align: right">5,000</td><td style="text-align: right">215,560 B</td><td style="text-align: right">37,825 B</td><td style="text-align: right">2,278 B</td><td style="text-align: right">40,103 B</td><td style="text-align: right"><strong>5.70×</strong></td><td style="text-align: right"><strong>8.0 B</strong></td><td style="text-align: left">Block-25 rewind: <strong><code>100 µs</code> LRU-cold</strong> (empty app cache, OS page-cache warm: segment seek + CRC32C + Deflate) / <strong><code>4 µs</code> LRU-warm</strong> (app LRU hit)</td></tr>
+</tbody>
+</table>
+</div>
 <div style="break-before: page; page-break-before: always;"></div><link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.4/dist/katex.min.css">
 <h1 id="monitoring-and-metrics"><a class="header" href="#monitoring-and-metrics">Monitoring and Metrics</a></h1>
 <p>Ethrex exposes metrics in Prometheus format on port <code>9090</code> by default. But the easiest way to monitor your node is to use the provided Docker Compose stack, which includes Prometheus and Grafana preconfigured. For that we are currently using port <code>3701</code>, this will match the default in the future but for now if running the containers we expected to have the ethrex metrics exposed on port <code>3701</code>.</p>
@@ -8075,7 +8171,7 @@ cd ethrex/metrics
 <li><a href="#based-sequencing">ethrex Based Sequencing</a></li>
 </ul>
 <div style="break-before: page; page-break-before: always;"></div><link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.4/dist/katex.min.css">
-<h1 id="architecture"><a class="header" href="#architecture">Architecture</a></h1>
+<h1 id="architecture-1"><a class="header" href="#architecture-1">Architecture</a></h1>
 <p>This section provides an overview of the architecture of an L2 rollup built with ethrex. Here you’ll find:</p>
 <ul>
 <li>High-level diagrams and explanations of the main components</li>
@@ -11404,7 +11500,7 @@ A message is considered expired if a certain deadline is reached and it has not 
 <ol>
 <li><a href="#overview-3">Overview</a></li>
 <li><a href="#what-is-aligned-layer">What is Aligned Layer?</a></li>
-<li><a href="#architecture-1">Architecture</a></li>
+<li><a href="#architecture-2">Architecture</a></li>
 <li><a href="#component-details">Component Details</a></li>
 <li><a href="#smart-contract-integration">Smart Contract Integration</a></li>
 <li><a href="#configuration-4">Configuration</a></li>
@@ -11449,7 +11545,7 @@ A message is considered expired if a certain deadline is reached and it has not 
 </table>
 </div>
 <hr>
-<h2 id="architecture-1"><a class="header" href="#architecture-1">Architecture</a></h2>
+<h2 id="architecture-2"><a class="header" href="#architecture-2">Architecture</a></h2>
 <h3 id="high-level-system-flow"><a class="header" href="#high-level-system-flow">High-Level System Flow</a></h3>
 <pre><code>┌──────────────────┐
 │      Prover      │ (Separate binary)
@@ -11922,7 +12018,7 @@ INFO ethrex_l2::sequencer::l1_proof_verifier: Batches verified in OnChainPropose
 <li><strong>Parallel batch assignment</strong>: the proof coordinator assigns different batches to different provers, so multiple provers work simultaneously.</li>
 <li><strong>Multi-batch verification</strong>: the proof sender collects consecutive proven batches and submits them in a single <code>verifyBatches()</code> L1 transaction, saving gas.</li>
 </ol>
-<h2 id="architecture-2"><a class="header" href="#architecture-2">Architecture</a></h2>
+<h2 id="architecture-3"><a class="header" href="#architecture-3">Architecture</a></h2>
 <pre><code>┌──────────────┐     ┌──────────────┐     ┌──────────────┐
 │   Prover 1   │     │   Prover 2   │     │   Prover 3   │
 │    (sp1)     │     │    (sp1)     │     │   (risc0)    │
