@@ -673,7 +673,7 @@ mod tests {
             [
                 {
                     "fromBlock": "0x1",
-                    "toBlock": "0xFF",
+                    "toBlock": "0xff",
                     "topics": null,
                     "address": null
                 }
@@ -707,7 +707,7 @@ mod tests {
             [
                 {
                     "fromBlock": "0x1",
-                    "toBlock": "0xFF",
+                    "toBlock": "0xff",
                     "topics": null,
                     "address": [ "0xb794f5ea0ba39494ce839613fffba74279579268" ]
                 }
@@ -744,8 +744,8 @@ mod tests {
             "params":
             [
                 {
-                    "fromBlock": "0xFFF",
-                    "toBlock": "0xA",
+                    "fromBlock": "0xfff",
+                    "toBlock": "0xa",
                     "topics": null,
                     "address": null
                 }
@@ -755,9 +755,9 @@ mod tests {
         run_new_filter_request_test(raw_json.clone(), Default::default()).await;
     }
 
+    /// An omitted bound starts or ends the range at `latest`.
     #[tokio::test]
-    #[should_panic]
-    async fn filter_request_smoke_test_from_block_missing() {
+    async fn filter_request_without_a_from_block_starts_at_latest() {
         let raw_json = json!(
         {
             "jsonrpc":"2.0",
@@ -765,8 +765,7 @@ mod tests {
             "params":
             [
                 {
-                    "fromBlock": null,
-                    "toBlock": "0xA",
+                    "toBlock": "latest",
                     "topics": null,
                     "address": null
                 }
@@ -774,7 +773,46 @@ mod tests {
                 ,"id":1
         });
         let filters = Arc::new(Mutex::new(HashMap::new()));
-        run_new_filter_request_test(raw_json.clone(), filters.clone()).await;
+        let id = run_new_filter_request_test(raw_json.clone(), filters.clone()).await;
+        let filters = filters.lock().unwrap();
+        let (_, filter) = filters.get(&id).unwrap().clone();
+        assert!(matches!(
+            logs_filter(&filter).from_block,
+            BlockIdentifier::Tag(crate::types::block_identifier::BlockTag::Latest)
+        ));
+        assert!(matches!(
+            logs_filter(&filter).to_block,
+            BlockIdentifier::Tag(crate::types::block_identifier::BlockTag::Latest)
+        ));
+    }
+
+    /// `eth_newFilter` takes the `Filter` schema of `eth_getLogs`, whose bounds are
+    /// `BlockNumberOrTagForRange`, optional but not nullable: `pending`, `null` and a
+    /// quantity with a leading zero or an uppercase digit are none.
+    #[tokio::test]
+    async fn filter_request_with_a_pending_null_or_non_canonical_bound_is_invalid_params() {
+        let storage = Store::new("in-mem", EngineType::InMemory)
+            .expect("Fatal: could not create in memory test db");
+        let context = default_context_with_storage(storage).await;
+        for name in ["fromBlock", "toBlock"] {
+            for bound in [json!("pending"), json!(null), json!("0x01"), json!("0xA")] {
+                let request: RpcRequest = serde_json::from_value(json!({
+                    "jsonrpc": "2.0",
+                    "method": "eth_newFilter",
+                    "params": [{ name: bound.clone() }],
+                    "id": 1
+                }))
+                .expect("Test json is incorrect");
+                let err = map_http_requests(&request, (*context).clone())
+                    .await
+                    .expect_err("the bound is refused");
+                assert_eq!(
+                    crate::utils::RpcErrorMetadata::from(err).code,
+                    -32602,
+                    "{name}: {bound}"
+                );
+            }
+        }
     }
 
     async fn run_new_filter_request_test(
@@ -899,7 +937,7 @@ mod tests {
             [
                 {
                     "fromBlock": "0x1",
-                    "toBlock": "0xA",
+                    "toBlock": "0xa",
                     "topics": null,
                     "address": null
                 }
