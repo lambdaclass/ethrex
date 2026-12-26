@@ -54,6 +54,9 @@ struct Options {
     /// Time to leave before the deadline, in milliseconds
     #[arg(long, default_value_t = 500)]
     spare_ms: u64,
+    /// How much of the gas the owner of an order pays, in percent. The solver pays the rest
+    #[arg(long, default_value_t = 100, value_parser = clap::value_parser!(u32).range(..=100))]
+    gas_share: u32,
     /// Answer though the router is not deployed. Such solutions cannot settle: for tests only
     #[arg(long)]
     without_router: bool,
@@ -100,6 +103,7 @@ async fn answer(State(solver): State<Arc<Solver>>, Json(auction): Json<Auction>)
         orders: options.orders,
         at_once: options.at_once,
         time: time_left(&auction.deadline, Utc::now(), spare),
+        gas_share: options.gas_share * 100,
     };
     let solutions = solve(&auction, &solver.node, limits).await;
     info!(

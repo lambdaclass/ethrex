@@ -16,7 +16,7 @@ ethrex-solver --node http://127.0.0.1:8545 --listen 127.0.0.1:8090
 1. An auction has thousands of orders. The reference prices that come with it tell which are within 1% of the market. Of those, the 100 with the most to win are tried (`--orders`).
 2. Each gets the best route for what it sells. Buy orders get the least input that brings enough, and orders that allow parts are halved until one fits.
 3. The node runs the swap. The output and the gas in the answer are what came out of that run, not an estimate.
-4. The owner pays for the gas out of what they sell. An order whose limit does not hold after that is left out.
+4. The owner pays for the gas out of what they sell, or the share of it given with `--gas-share`. An order whose limit does not hold after that is left out.
 5. The settlement contract calls the router, which takes the tokens and brings the output back.
 
 Solutions found before the deadline are sent, less half a second (`--spare-ms`).
@@ -38,3 +38,7 @@ On 26 December 2026 the node's routes were compared with the winning bids of 74 
 - Orders with five or more bids (52): 2.3 behind, ahead in 9. Eight of those were worth less than 0.03 ETH, where the cost left out would decide.
 
 So it does not win auctions yet.
+
+In a second run of 51 orders the gap was split. Before gas, the median order was exactly even with the winner: what is missing is the gas, about 0.6 basis points for the swap and 0.3 for the settlement. The winners of such orders charge little or none of it to the owner. `--gas-share 0` does the same, at the solver's own cost. Even then most of them would be ties.
+
+The orders with the largest gaps (up to 230) are mostly for tokens with little on-chain liquidity. Of those that could be looked up, several were filled by market makers that sign prices privately, which are not in any pool.

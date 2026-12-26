@@ -60,6 +60,8 @@ pub struct Limits {
     /// Orders to work on at the same time.
     pub at_once: usize,
     pub time: Duration,
+    /// How much of the gas the owner pays, in 1e-4. The rest is on the solver.
+    pub gas_share: u32,
 }
 
 /// A solution for each order that can be filled, the best first. When the time is over, those
@@ -68,7 +70,7 @@ pub async fn solve(auction: &Auction, quotes: &impl Quotes, limits: Limits) -> V
     let picked = pick(auction, limits.orders);
     let fills: Vec<_> = picked
         .into_iter()
-        .map(|order| fill(auction, order, quotes))
+        .map(|order| fill(auction, order, quotes, limits.gas_share))
         .collect();
     let mut found = Vec::new();
     let mut fills = stream::iter(fills).buffer_unordered(limits.at_once.max(1));
@@ -142,7 +144,12 @@ fn named(token: Address) -> Address {
 }
 
 /// Fills an order, or as much as can be filled of one that allows parts.
-async fn fill(auction: &Auction, order: &Order, quotes: &impl Quotes) -> Option<Solution> {
+async fn fill(
+    auction: &Auction,
+    order: &Order,
+    quotes: &impl Quotes,
+    gas_share: u32,
+) -> Option<Solution> {
     let whole = match order.kind {
         Side::Sell => order.sell_amount,
         Side::Buy => order.buy_amount,
@@ -158,8 +165,8 @@ async fn fill(auction: &Auction, order: &Order, quotes: &impl Quotes) -> Option<
             break;
         }
         let filled = match order.kind {
-            Side::Sell => sell(auction, order, part, quotes).await,
-            Side::Buy => buy(auction, order, part, quotes).await,
+            Side::Sell => sell(auction, order, part, quotes, gas_share).await,
+            Side::Buy => buy(auction, order, part, quotes, gas_share).await,
         };
         if filled.is_some() {
             return filled;
@@ -168,11 +175,12 @@ async fn fill(auction: &Auction, order: &Order, quotes: &impl Quotes) -> Option<
     None
 }
 
-/// The gas of a settlement in the token sold.
-fn fee(auction: &Auction, order: &Order, gas: u64) -> Option<U256> {
+/// What the owner pays for the gas of a settlement, in the token sold.
+fn fee(auction: &Auction, order: &Order, gas: u64, share: u32) -> Option<U256> {
     let cost = auction
         .effective_gas_price
         .checked_mul(gas.checked_add(SETTLE_GAS)?.into())?;
+    let cost = ratio_up(cost, share.into(), 10_000.into())?;
     ratio_up(cost, wei(), price(auction, order.sell_token)?)
 }
 
@@ -181,6 +189,7 @@ async fn sell(
     order: &Order,
     part: U256,
     quotes: &impl Quotes,
+    gas_share: u32,
 ) -> Option<Solution> {
     let (from, to) = (named(order.sell_token), named(order.buy_token));
     let gas_price = auction.effective_gas_price;
@@ -192,7 +201,7 @@ async fn sell(
     }
     let mut gas = first.gas;
     for _ in 0..RUNS {
-        let fee = fee(auction, order, gas)?;
+        let fee = fee(auction, order, gas, gas_share)?;
         let sold = part.checked_sub(fee).filter(|sold| !sold.is_zero())?;
         let swap = quotes.swap(from, to, sold, gas_price).await?;
         let got = swap.quote.amount_out;
@@ -211,6 +220,7 @@ async fn buy(
     order: &Order,
     part: U256,
     quotes: &impl Quotes,
+    gas_share: u32,
 ) -> Option<Solution> {
     let (from, to) = (named(order.sell_token), named(order.buy_token));
     let gas_price = auction.effective_gas_price;
@@ -242,7 +252,7 @@ async fn buy(
     }
     let (sold, mut gas) = enough?;
     for _ in 0..RUNS {
-        let fee = fee(auction, order, gas)?;
+        let fee = fee(auction, order, gas, gas_share)?;
         // What the owner keeps of the most they would give.
         let kept = most.checked_sub(sold.checked_add(fee)?)?;
         let swap = quotes.swap(from, to, sold, gas_price).await?;
@@ -379,6 +389,7 @@ mod tests {
         orders: 10,
         at_once: 2,
         time: Duration::from_secs(5),
+        gas_share: 10_000,
     };
 
     fn order(uid: &str, kind: &str, sell: U256, buy: U256) -> Value {
@@ -511,6 +522,33 @@ mod tests {
         let found = solve(&auction(vec![order.clone()]), &pool, LIMITS).await;
         settle(&order, &found[0]);
         assert_eq!(found[0].gas, 400_000 + SETTLE_GAS);
+    }
+
+    #[tokio::test]
+    async fn the_solver_can_pay_the_gas() {
+        // No room for gas: the pool gives 99.99.
+        let order = order("0x01", "sell", wei() * 100, wei() * 99_989 / 1_000);
+        let auction = auction(vec![order]);
+        let score = |gas_share| {
+            let auction = &auction;
+            async move {
+                let limits = Limits {
+                    gas_share,
+                    ..LIMITS
+                };
+                let found = solve(auction, &OnePool::new(), limits).await;
+                found.first().map(|solution| {
+                    let Trade::Fulfillment { fee, .. } = &solution.trades[0];
+                    (fee.0, solution.score)
+                })
+            }
+        };
+        assert_eq!(score(10_000).await, None);
+        // The gas is 0.0021.
+        let (half, less) = score(2_500).await.unwrap();
+        let (none, more) = score(0).await.unwrap();
+        assert_eq!((half, none), (wei() * 525 / 1_000_000, U256::zero()));
+        assert!(more > less);
     }
 
     #[tokio::test]
