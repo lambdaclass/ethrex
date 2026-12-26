@@ -2,12 +2,9 @@ use ethrex_common::{
     H256,
     types::{Block, BlockBody, BlockHeader, BlockNumber},
 };
-use ethrex_storage::{EngineType, Store, UpdateBatch};
-// Only the `rocksdb`-gated batch test below references the commit threshold. Keep the
-// import on the same cfg as its call site so a build without `rocksdb` does not leave
-// it unused.
 #[cfg(feature = "ethrexdb")]
 use ethrex_storage::BATCH_COMMIT_THRESHOLD;
+use ethrex_storage::{EngineType, Store, UpdateBatch};
 
 #[tokio::test]
 async fn flushed_upto_defaults_to_zero() {
@@ -266,15 +263,43 @@ async fn reads_hit_buffer_then_fall_through_to_disk() {
     );
 }
 
-/// Crash-recovery, real boot path: a canonical header exists on disk at block 10
-/// (the durable head), but `LatestBlockNumber` was advanced to 12 by FCU while the
-/// headers/bodies for 11 and 12 were still buffered and never reached disk (they are
-/// NOT on disk, so `load_block_header(12)` returns `None`). `flushed_upto` is 10.
+/// Materialize a real empty transition without publishing or flushing the body.
+#[cfg(feature = "ethrexdb")]
+fn advance(store: &Store, number: u64, parent_hash: H256, timestamp: u64) -> Block {
+    let state_root = store.inline_merkle_v2_head_root().expect("parent state");
+    let block = Block::new(
+        BlockHeader {
+            number,
+            parent_hash,
+            timestamp,
+            state_root,
+            ..Default::default()
+        },
+        BlockBody::default(),
+    );
+    store
+        .commit_flat_v2_block(
+            number - 1,
+            parent_hash,
+            state_root,
+            number,
+            block.hash(),
+            None,
+            &[],
+        )
+        .expect("materialize state");
+    block
+}
+
+/// Crash-recovery, real boot path: a canonical header exists on disk at block 1
+/// (the durable head), but `LatestBlockNumber` was advanced to 3 by FCU while the
+/// headers/bodies for 2 and 3 were still buffered and never reached disk (they are
+/// NOT on disk, so `load_block_header(3)` returns `None`). `flushed_upto` is 1.
 ///
 /// After a "crash" (drop) and reopen, the real node boot entry `add_initial_state`
 /// (→ `add_initial_state_inner`) must clamp the head to `flushed_upto` and re-anchor
-/// `LatestBlockNumber` to 10. WITHOUT the clamp, `add_initial_state_inner` would call
-/// `load_block_header(12)` → `None` → `MissingLatestBlockNumber` and brick the boot,
+/// `LatestBlockNumber` to 1. WITHOUT the clamp, `add_initial_state_inner` would call
+/// `load_block_header(3)` → `None` → `MissingLatestBlockNumber` and brick the boot,
 /// so this test FAILS without the fix.
 #[cfg(feature = "ethrexdb")]
 #[tokio::test]
@@ -297,86 +322,65 @@ async fn boot_clamps_head_to_flushed_upto() {
             .await
             .expect("genesis");
 
-        // Block 10 durable: buffer it, then flush via the REAL flush path (advances
-        // flushed_upto to 10), then real FCU makes it canonical head.
-        let b10 = Block::new(
-            BlockHeader {
-                number: 10,
-                parent_hash: genesis_hash,
-                ..Default::default()
-            },
-            BlockBody::default(),
-        );
-        let hash10 = b10.hash();
-        store.buffer_block_for_test(&b10);
-        store.flush_block_data_for_test().expect("flush 10");
+        // Block 1 durable: buffer it, then flush via the REAL flush path (advances
+        // flushed_upto to 1), then real FCU makes it canonical head.
+        let b1 = advance(&store, 1, genesis_hash, 0);
+        let hash1 = b1.hash();
+        store.buffer_block_for_test(&b1);
+        store.flush_block_data_for_test().expect("flush 1");
         store
-            .forkchoice_update(vec![(10, hash10)], 10, hash10, None, None)
+            .forkchoice_update(vec![(1, hash1)], 1, hash1, None, None)
             .await
-            .expect("fcu 10");
+            .expect("fcu 1");
         assert_eq!(
             store.read_flushed_upto().expect("marker"),
-            10,
-            "block 10 durable"
+            1,
+            "block 1 durable"
         );
 
-        // Blocks 11 and 12: buffered, NEVER flushed -> lost on the crash. Real FCU
-        // advances LatestBlockNumber to 12 (it reads the head from the buffer, exactly
-        // as production FCU does while 11/12 are buffered-and-unflushed).
-        let b11 = Block::new(
-            BlockHeader {
-                number: 11,
-                parent_hash: hash10,
-                ..Default::default()
-            },
-            BlockBody::default(),
-        );
-        let hash11 = b11.hash();
-        let b12 = Block::new(
-            BlockHeader {
-                number: 12,
-                parent_hash: hash11,
-                ..Default::default()
-            },
-            BlockBody::default(),
-        );
-        let hash12 = b12.hash();
-        store.buffer_block_for_test(&b11);
-        store.buffer_block_for_test(&b12);
+        // Blocks 2 and 3: buffered, NEVER flushed -> lost on the crash. Real FCU
+        // advances LatestBlockNumber to 3 (it reads the head from the buffer, exactly
+        // as production FCU does while 2/3 are buffered-and-unflushed).
+        let b2 = advance(&store, 2, hash1, 0);
+        let hash2 = b2.hash();
+        let b3 = advance(&store, 3, hash2, 0);
+        let hash3 = b3.hash();
+        store.buffer_block_for_test(&b2);
+        store.buffer_block_for_test(&b3);
         store
-            .forkchoice_update(vec![(11, hash11), (12, hash12)], 12, hash12, None, None)
+            .forkchoice_update(vec![(2, hash2), (3, hash3)], 3, hash3, None, None)
             .await
-            .expect("fcu 12");
-        // Precondition: head advanced past the durable marker; 11/12 only in the buffer.
+            .expect("fcu 3");
+        // Precondition: head advanced past the durable marker; 2/3 only in the buffer.
         assert_eq!(
             store.read_flushed_upto().expect("marker"),
-            10,
-            "11/12 unflushed"
+            1,
+            "2/3 unflushed"
         );
-    } // drop = "crash": buffered 11/12 are lost
+    } // drop = "crash": buffered 2/3 are lost
 
     // Reopen and run the REAL node boot entry. This must NOT brick: the clamp inside
-    // add_initial_state_inner rewinds the head to the durable block 10.
+    // add_initial_state_inner rewinds the head to the durable block 1.
     let mut store = Store::new(path, EngineType::EthrexDbPureRust).expect("reopen");
     store
         .add_initial_state(genesis)
         .await
-        .expect("boot must not brick: head clamped to durable block 10");
+        .expect("boot must not brick: head clamped to durable block 1");
 
     assert_eq!(
         store.get_latest_block_number().expect("head"),
-        10,
+        1,
         "boot must clamp LatestBlockNumber to the durable head"
     );
     assert_eq!(
-        store.get_canonical_block_hash_sync(11).expect("canon 11"),
+        store.get_canonical_block_hash_sync(2).expect("canon 2"),
         None,
-        "boot recovery must truncate stale canonical mapping at height 11"
+        "boot recovery must truncate stale canonical mapping at height 2"
     );
     assert_eq!(
-        store.get_canonical_block_hash_sync(12).expect("canon 12"),
+        store.get_canonical_block_hash_sync(3).expect("canon 3"),
         None,
-        "boot recovery must truncate stale canonical mapping at height 12"
+        "boot recovery must truncate stale canonical mapping at height 3"
     );
 }
 
@@ -410,19 +414,14 @@ async fn boot_on_legacy_db_without_marker_keeps_head() {
             .await
             .expect("genesis");
 
-        // Canonical header at block 10 written synchronously to disk; head = 10.
-        let header = BlockHeader {
-            number: 10,
-            parent_hash: genesis_hash,
-            ..Default::default()
-        };
-        let block = Block::new(header, BlockBody::default());
+        // Canonical header at block 1 written synchronously to disk; head = 1.
+        let block = advance(&store, 1, genesis_hash, 0);
         let block_hash = block.hash();
-        store.add_block(block).await.expect("add block 10");
+        store.add_block(block).await.expect("add block 1");
         store
-            .forkchoice_update(vec![(10, block_hash)], 10, block_hash, None, None)
+            .forkchoice_update(vec![(1, block_hash)], 1, block_hash, None, None)
             .await
-            .expect("fcu to 10");
+            .expect("fcu to 1");
 
         // Legacy DB precondition: no flushed_upto marker was ever written.
         assert_eq!(
@@ -438,16 +437,16 @@ async fn boot_on_legacy_db_without_marker_keeps_head() {
         .await
         .expect("boot must not brick on a legacy marker-less DB");
 
-    // Head must be preserved at 10, NOT rewound to genesis.
+    // Head must be preserved at 1, NOT rewound to genesis.
     assert_eq!(
         store.get_latest_block_number().expect("head"),
-        10,
+        1,
         "legacy DB must keep its head, not clamp to genesis"
     );
     // The marker must now be seeded to the durable head for future crashes.
     assert_eq!(
         store.read_flushed_upto().expect("seeded marker"),
-        10,
+        1,
         "first boot must seed flushed_upto to the durable head"
     );
 }
@@ -853,16 +852,16 @@ async fn get_block_bodies_range_is_buffer_aware() {
     );
 }
 
-/// Crash-recovery, tip reorg inside the flush window: block `10a` is flushed
-/// (durable, `flushed_upto` = 10), then a sibling `10b` at the same height is
-/// buffered-but-unflushed and real FCU durably repoints `canonical[10]` to
-/// `10b`. After a crash, `canonical[10]` resolves to `10b`'s hash, whose header
-/// never reached disk — so `load_block_header(10)` is `None` even though the
-/// marker is 10.
+/// Crash-recovery, tip reorg inside the flush window: block `2a` is flushed
+/// (durable, `flushed_upto` = 2), then a sibling `2b` at the same height is
+/// buffered-but-unflushed and real FCU durably repoints `canonical[2]` to
+/// `2b`. After a crash, `canonical[2]` resolves to `2b`'s hash, whose header
+/// never reached disk — so `load_block_header(2)` is `None` even though the
+/// marker is 2.
 ///
-/// Boot must not brick: `anchor_to_durable_head` walks the head down to block 9
+/// Boot must not brick: `anchor_to_durable_head` walks the head down to block 1
 /// (the highest height whose canonical hash resolves on disk), re-anchors
-/// `LatestBlockNumber` to 9, and lowers the marker to 9. WITHOUT the walk-down,
+/// `LatestBlockNumber` to 1, and lowers the marker to 1. WITHOUT the walk-down,
 /// boot hits `MissingLatestBlockNumber` and bricks on every restart.
 #[cfg(feature = "ethrexdb")]
 #[tokio::test]
@@ -885,88 +884,69 @@ async fn boot_walks_past_reorged_unflushed_head() {
             .await
             .expect("genesis");
 
-        // Block 9 durable: the fallback the walk-down must land on.
-        let b9 = Block::new(
-            BlockHeader {
-                number: 9,
-                parent_hash: genesis_hash,
-                ..Default::default()
-            },
-            BlockBody::default(),
-        );
-        let hash9 = b9.hash();
-        store.buffer_block_for_test(&b9);
-        store.flush_block_data_for_test().expect("flush 9");
+        // Block 1 durable: the fallback the walk-down must land on.
+        let b1 = advance(&store, 1, genesis_hash, 0);
+        let hash1 = b1.hash();
+        store.buffer_block_for_test(&b1);
+        store.flush_block_data_for_test().expect("flush 1");
         store
-            .forkchoice_update(vec![(9, hash9)], 9, hash9, None, None)
+            .forkchoice_update(vec![(1, hash1)], 1, hash1, None, None)
             .await
-            .expect("fcu 9");
+            .expect("fcu 1");
 
-        // Block 10a durable: flushed and made canonical, advancing the marker to 10.
-        let b10a = Block::new(
-            BlockHeader {
-                number: 10,
-                parent_hash: hash9,
-                ..Default::default()
-            },
-            BlockBody::default(),
-        );
-        let hash10a = b10a.hash();
-        store.buffer_block_for_test(&b10a);
-        store.flush_block_data_for_test().expect("flush 10a");
+        // Block 2a durable: flushed and made canonical, advancing the marker to 2.
+        let b2a = advance(&store, 2, hash1, 0);
+        let hash2a = b2a.hash();
+        store.buffer_block_for_test(&b2a);
+        store.flush_block_data_for_test().expect("flush 2a");
         store
-            .forkchoice_update(vec![(10, hash10a)], 10, hash10a, None, None)
+            .forkchoice_update(vec![(2, hash2a)], 2, hash2a, None, None)
             .await
-            .expect("fcu 10a");
+            .expect("fcu 2a");
         assert_eq!(
             store.read_flushed_upto().expect("marker"),
-            10,
-            "block 10a durable"
+            2,
+            "block 2a durable"
         );
 
-        // Reorg to sibling 10b at the SAME height (differ by timestamp so the hash
+        // Reorg to sibling 2b at the SAME height (differ by timestamp so the hash
         // differs): buffered, NEVER flushed. Real FCU durably repoints
-        // canonical[10] -> hash10b while 10b is only in the buffer.
-        let b10b = Block::new(
-            BlockHeader {
-                number: 10,
-                parent_hash: hash9,
-                timestamp: 1,
-                ..Default::default()
-            },
-            BlockBody::default(),
-        );
-        let hash10b = b10b.hash();
-        assert_ne!(hash10a, hash10b, "siblings must hash differently");
-        store.buffer_block_for_test(&b10b);
+        // canonical[2] -> hash2b while 2b is only in the buffer.
         store
-            .forkchoice_update(vec![(10, hash10b)], 10, hash10b, None, None)
+            .rollback_inline_merkle_v2_to_block(1, hash1, b1.header.state_root)
+            .expect("roll back to sibling parent");
+        let b2b = advance(&store, 2, hash1, 1);
+        let hash2b = b2b.hash();
+        assert_ne!(hash2a, hash2b, "siblings must hash differently");
+        store.buffer_block_for_test(&b2b);
+        store
+            .forkchoice_update(vec![(2, hash2b)], 2, hash2b, None, None)
             .await
-            .expect("fcu 10b");
-        // Precondition: marker still 10, canonical[10] now points at unflushed 10b.
+            .expect("fcu 2b");
+        // Precondition: marker still 2, canonical[2] now points at unflushed 2b.
         assert_eq!(
             store.read_flushed_upto().expect("marker"),
-            10,
-            "10b unflushed; marker stays at the height of flushed 10a"
+            2,
+            "2b unflushed; marker stays at the height of flushed 2a"
         );
-    } // drop = "crash": buffered 10b is lost, canonical[10] dangles
+    } // drop = "crash": buffered 2b is lost, canonical[2] dangles
 
     // Reopen and run the REAL node boot entry. Must NOT brick: the walk-down
-    // rewinds the head past the dangling canonical[10] to the durable block 9.
+    // rewinds the head past the dangling canonical[2] to the durable block 1.
     let mut store = Store::new(path, EngineType::EthrexDbPureRust).expect("reopen");
     store
         .add_initial_state(genesis)
         .await
-        .expect("boot must not brick: head walks down to durable block 9");
+        .expect("boot must not brick: head walks down to durable block 1");
 
     assert_eq!(
         store.get_latest_block_number().expect("head"),
-        9,
+        1,
         "boot must re-anchor LatestBlockNumber to the highest resolvable head"
     );
     assert_eq!(
         store.read_flushed_upto().expect("marker"),
-        9,
+        1,
         "marker must be lowered to the resolved durable head"
     );
 }
@@ -997,25 +977,18 @@ async fn shutdown_flushes_buffered_block_a_crash_would_lose() {
             .await
             .expect("genesis");
 
-        // Block 10 is only buffered, never flushed via the per-block path.
-        let b10 = Block::new(
-            BlockHeader {
-                number: 10,
-                parent_hash: genesis_hash,
-                ..Default::default()
-            },
-            BlockBody::default(),
-        );
-        let hash10 = b10.hash();
-        store.buffer_block_for_test(&b10);
+        // Block 1 is only buffered, never flushed via the per-block path.
+        let b1 = advance(&store, 1, genesis_hash, 0);
+        let hash1 = b1.hash();
+        store.buffer_block_for_test(&b1);
         store
-            .forkchoice_update(vec![(10, hash10)], 10, hash10, None, None)
+            .forkchoice_update(vec![(1, hash1)], 1, hash1, None, None)
             .await
-            .expect("fcu 10");
+            .expect("fcu 1");
         assert_eq!(
             store.read_flushed_upto().expect("marker"),
             0,
-            "precondition: block 10 is buffered, not yet flushed"
+            "precondition: block 1 is buffered, not yet flushed"
         );
 
         // Graceful shutdown must persist the buffered block (a crash would lose it).
@@ -1030,85 +1003,75 @@ async fn shutdown_flushes_buffered_block_a_crash_would_lose() {
 
     assert_eq!(
         store.read_flushed_upto().expect("marker"),
-        10,
+        1,
         "shutdown must have flushed the buffered block to disk"
     );
     assert_eq!(
         store.get_latest_block_number().expect("head"),
-        10,
+        1,
         "head must stay at the durable block after a clean shutdown"
     );
 }
 
-/// A graceful `shutdown()` must NOT force-commit the in-memory trie diff-layers.
-/// The on-disk trie is a single-version, path-based store: folding the
-/// non-finalized tail into it would make a post-restart reorg unrecoverable, so
-/// the recent layers are deliberately left in memory and dropped on exit. They
-/// re-execute on the next start from the deep on-disk base, exactly as after any
-/// other restart.
-///
-/// Genesis -> A (head). A's trie diff never reaches `DB_COMMIT_THRESHOLD` depth,
-/// so it lives only in the layer cache; after a clean shutdown + reopen its trie
-/// node must NOT be on disk.
+/// A graceful shutdown persists history without forcing a shallow native state checkpoint.
 #[cfg(feature = "ethrexdb")]
 #[tokio::test]
 async fn shutdown_does_not_force_commit_trie_layers() {
-    use ethrex_common::types::Genesis;
-    use ethrex_trie::Nibbles;
-
-    const GENESIS_KURTOSIS: &str = include_str!("../../../fixtures/genesis/kurtosis.json");
+    use ethrex_common::types::{AccountInfo, AccountUpdate, Genesis};
     let genesis: Genesis =
-        serde_json::from_str(GENESIS_KURTOSIS).expect("deserialize kurtosis.json");
-    let genesis_hash = genesis.get_block().hash();
-
-    let root_a = H256::from_low_u64_be(0xA1);
-    // A short key routed to ACCOUNT_TRIE_NODES (len neither 65 nor 131, and <= 65).
-    let key_a: Vec<u8> = vec![0xA0, 0, 1, 2];
-
-    let dir = tempfile::tempdir().expect("tmp");
-    let path = dir.path().to_str().unwrap();
-
-    {
-        let mut store = Store::new(path, EngineType::EthrexDbPureRust).expect("store");
-        store
-            .add_initial_state(genesis.clone())
-            .await
+        serde_json::from_str(include_str!("../../../fixtures/genesis/kurtosis.json"))
             .expect("genesis");
-
-        let header = BlockHeader {
-            number: 1,
-            parent_hash: genesis_hash,
-            state_root: root_a,
+    let parent = genesis.get_block();
+    let dir = tempfile::tempdir().expect("tmp");
+    {
+        let mut store = Store::new(dir.path(), EngineType::EthrexDbPureRust).expect("store");
+        store.add_initial_state(genesis).await.expect("genesis");
+        let updates = [AccountUpdate {
+            address: ethrex_common::Address::from_low_u64_be(789),
+            info: Some(AccountInfo {
+                nonce: 3,
+                ..Default::default()
+            }),
             ..Default::default()
-        };
-        let block_a = Block::new(header, BlockBody::default());
-        let hash_a = block_a.hash();
-        let batch_a = UpdateBatch {
-            account_updates: vec![(Nibbles::from_hex(key_a.clone()), vec![0x42])],
-            storage_updates: vec![],
-            wiped_storages: vec![],
-            receipts: vec![(hash_a, vec![])],
-            blocks: vec![block_a],
-            code_updates: vec![],
-            commit_depth: None,
-            wait_for_flush: false,
-        };
-        store.store_block_updates(batch_a).expect("store A");
-
+        }];
+        let state_root = store
+            .preview_account_updates_state_root(parent.hash(), &updates)
+            .unwrap()
+            .unwrap();
+        assert_ne!(state_root, parent.header.state_root);
+        let block = Block::new(
+            BlockHeader {
+                number: 1,
+                parent_hash: parent.hash(),
+                state_root,
+                ..Default::default()
+            },
+            BlockBody::default(),
+        );
+        let hash = block.hash();
         store
-            .forkchoice_update(vec![(1, hash_a)], 1, hash_a, None, None)
+            .commit_flat_v2_block(
+                0,
+                parent.hash(),
+                parent.header.state_root,
+                1,
+                hash,
+                None,
+                &updates,
+            )
+            .unwrap();
+        assert_eq!(store.inline_merkle_v2_head_root(), Some(state_root));
+        store.buffer_block_for_test(&block);
+        store
+            .forkchoice_update(vec![(1, hash)], 1, hash, None, None)
             .await
-            .expect("fcu to A");
-
+            .unwrap();
         store.shutdown().await.expect("shutdown flush");
     }
-
-    let store = Store::new(path, EngineType::EthrexDbPureRust).expect("reopen");
-
-    // The shallow trie layer must have stayed in memory: nothing was force-committed.
+    let store = Store::new(dir.path(), EngineType::EthrexDbPureRust).expect("reopen");
+    assert_eq!(store.read_flushed_upto().unwrap(), 1);
     assert_eq!(
-        store.get_trie_node_for_test(true, &key_a).expect("read A"),
-        None,
-        "shutdown must not force-commit the in-memory trie diff-layer"
+        store.inline_merkle_v2_durable_head_block(),
+        Some((0, parent.hash(), parent.header.state_root))
     );
 }

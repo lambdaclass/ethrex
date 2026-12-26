@@ -171,7 +171,13 @@ async fn run_parity_test(engine_type: EngineType) {
 
     // State B: FKV fully swept -> the batched helper takes the sorted multi_get
     // fast path for every slot. Must still match single-get exactly.
-    wait_for_full_fkv(&store);
+    if store.is_inline_merkle_v2() {
+        store.shutdown().await.expect("close native store");
+        drop(store);
+        store = Store::new(&path, engine_type).expect("reopen native state");
+    } else {
+        wait_for_full_fkv(&store);
+    }
     assert_parity(&store, state_root, contract);
 
     // A third state exists (FKV partially swept -> the batch splits across the
@@ -212,20 +218,31 @@ async fn run_prefetch_effectiveness_test(engine_type: EngineType) {
         .collect();
     let accounts = vec![contract];
 
-    let hits = store
-        .prefetch_trie_nodes(&slots, &accounts, 0)
-        .expect("prefetch trie nodes");
+    if store.is_inline_merkle_v2() {
+        let address = account_hash(&contract).0;
+        let hashed: Vec<_> = slots
+            .iter()
+            .map(|(_, key)| (address, ethrex_crypto::keccak::keccak_hash(key.as_bytes())))
+            .collect();
+        let (warmed, complete) = store.prewarm_merkle_working_set(&[address], &hashed, None);
+        assert!(complete && warmed > 0, "native prewarm made no progress");
+        assert_parity(&store, store.get_latest_block_header().state_root, contract);
+    } else {
+        let hits = store
+            .prefetch_trie_nodes(&slots, &accounts, 0)
+            .expect("prefetch trie nodes");
 
-    // A correct encoding warms the storage trie's branch nodes (hundreds for
-    // 2048 random-hashed slots) plus the contract's state-trie path. A broken
-    // encoding hits at most the two root nodes (depth 0). 64 cleanly separates
-    // the two outcomes.
-    assert!(
-        hits >= 64,
-        "trie-node prefetch hit only {hits} real nodes for {POPULATED_SLOTS} slots; \
+        // A correct encoding warms the storage trie's branch nodes (hundreds for
+        // 2048 random-hashed slots) plus the contract's state-trie path. A broken
+        // encoding hits at most the two root nodes (depth 0). 64 cleanly separates
+        // the two outcomes.
+        assert!(
+            hits >= 64,
+            "trie-node prefetch hit only {hits} real nodes for {POPULATED_SLOTS} slots; \
          expected hundreds. A near-zero count means the probe key encoding does \
          not match the stored node keys"
-    );
+        );
+    }
 
     drop(store);
     if !matches!(engine_type, EngineType::InMemory) && std::path::Path::new(&path).exists() {
@@ -240,7 +257,7 @@ async fn trie_node_prefetch_effectiveness_in_memory() {
 
 #[cfg(feature = "ethrexdb")]
 #[tokio::test]
-async fn trie_node_prefetch_effectiveness_rocksdb() {
+async fn trie_node_prefetch_effectiveness_ethrexdb() {
     run_prefetch_effectiveness_test(EngineType::EthrexDbPureRust).await;
 }
 
@@ -251,7 +268,7 @@ async fn storage_batch_parity_in_memory() {
 
 #[cfg(feature = "ethrexdb")]
 #[tokio::test]
-async fn storage_batch_parity_rocksdb() {
+async fn storage_batch_parity_ethrexdb() {
     run_parity_test(EngineType::EthrexDbPureRust).await;
 }
 
@@ -357,7 +374,13 @@ async fn run_account_parity_test(engine_type: EngineType) {
     // State A: FKV not yet generated -> trie fallback for every account.
     assert_account_parity(&store, state_root, &addrs);
     // State B: FKV fully swept -> sorted, sharded multi_get for every account.
-    wait_for_full_fkv(&store);
+    if store.is_inline_merkle_v2() {
+        store.shutdown().await.expect("close native store");
+        drop(store);
+        store = Store::new(&path, engine_type).expect("reopen native state");
+    } else {
+        wait_for_full_fkv(&store);
+    }
     assert_account_parity(&store, state_root, &addrs);
 
     drop(store);
@@ -373,6 +396,6 @@ async fn account_batch_parity_in_memory() {
 
 #[cfg(feature = "ethrexdb")]
 #[tokio::test]
-async fn account_batch_parity_rocksdb() {
+async fn account_batch_parity_ethrexdb() {
     run_account_parity_test(EngineType::EthrexDbPureRust).await;
 }

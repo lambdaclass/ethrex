@@ -2,12 +2,8 @@
 //! reconstructible, and an already-canonical head whose state was evicted must become
 //! readable again.
 //!
-//! Both properties are about what `STATE_HISTORY` + disk can reproduce once the layer
-//! cache has been swapped out, so they need the backend that actually reaches the commit
-//! cadence: RocksDB (`DB_COMMIT_THRESHOLD` = 128). The InMemory threshold is 10 000,
-//! far past what a test can build.
-
-#![cfg(feature = "ethrexdb")]
+//! These are layered MPT journal tests. Use the in-memory table backend with the
+//! production eviction threshold. Native rollback and recovery run in storage_crash_matrix.
 
 use std::{fs::File, io::BufReader, path::PathBuf};
 
@@ -23,7 +19,6 @@ use ethrex_common::{
     types::{BlockHeader, BlockNumber, DEFAULT_BUILDER_GAS_CEIL, ELASTICITY_MULTIPLIER, Genesis},
 };
 use ethrex_storage::{EngineType, Store};
-use tempfile::TempDir;
 
 /// Blocks on the original chain. Strictly greater than `DB_COMMIT_THRESHOLD` (128) so the
 /// forkchoice update flushes blocks 1 and 2 to disk and evicts their layers.
@@ -44,12 +39,11 @@ fn load_genesis() -> Genesis {
     serde_json::from_reader(BufReader::new(file)).expect("deserialize genesis file")
 }
 
-/// Open a RocksDB store in a temporary directory. The returned `TempDir` owns the data
-/// directory; keep it alive for as long as the store is used.
-async fn setup_store() -> (Store, TempDir) {
-    let dir = tempfile::tempdir().expect("create temp dir");
-    let mut store =
-        Store::new(dir.path(), EngineType::EthrexDbPureRust).expect("build RocksDB store");
+async fn setup_store() -> Store {
+    let mut store = Store::new("", EngineType::InMemory).expect("MPT store");
+    store
+        .set_commit_threshold_for_test(ethrex_storage::DB_COMMIT_THRESHOLD)
+        .expect("set production eviction threshold");
     store
         .add_initial_state(load_genesis())
         .await
@@ -73,7 +67,7 @@ async fn setup_store() -> (Store, TempDir) {
         );
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
-    (store, dir)
+    store
 }
 
 /// Build and execute blocks `parent.number + 1 ..= up_to` on top of `parent`, returning the
@@ -163,7 +157,7 @@ async fn chain_a_with_evicted_pivot(
 /// deep reorg through that pivot dies with `state root missing for block <pivot>`.
 #[tokio::test]
 async fn reconciliation_journal_entry_reverses_to_pivot_state() {
-    let (store, _dir) = setup_store().await;
+    let store = setup_store().await;
     let blockchain = Blockchain::default_with_store(store.clone());
 
     // Chain B is built before chain A so that chain A's commit prunes B's layers: the
@@ -213,7 +207,7 @@ async fn reconciliation_journal_entry_reverses_to_pivot_state() {
 /// leaves nothing that stops the same update without that block from applying.
 #[tokio::test]
 async fn deep_reorg_with_unknown_finalized_block_and_zero_safe_block_is_rejected() {
-    let (store, _dir) = setup_store().await;
+    let store = setup_store().await;
     let blockchain = Blockchain::default_with_store(store.clone());
 
     // As in `reconciliation_journal_entry_reverses_to_pivot_state`: chain B's state is
@@ -260,7 +254,7 @@ async fn deep_reorg_with_unknown_finalized_block_and_zero_safe_block_is_rejected
 /// through a second deep reorg on the next forkchoice update.
 #[tokio::test]
 async fn canonical_head_with_evicted_state_becomes_readable() {
-    let (store, _dir) = setup_store().await;
+    let store = setup_store().await;
     let blockchain = Blockchain::default_with_store(store.clone());
 
     let (chain_a, _head_a) = chain_a_with_evicted_pivot(&store, &blockchain).await;
@@ -290,13 +284,13 @@ async fn deep_reorg_onto_a_branch_with_a_missing_body_is_syncing() {
     use ethrex_blockchain::error::InvalidForkChoice;
 
     // Chain B, built on a store of its own from the same genesis and block 1.
-    let (builder, _builder_dir) = setup_store().await;
+    let builder = setup_store().await;
     let builder_chain = Blockchain::default_with_store(builder.clone());
     let genesis_header = builder.get_block_header(0).unwrap().unwrap();
     let block1 = extend_fork(&builder, &builder_chain, &genesis_header, PIVOT, 12).await;
     let chain_b = extend_fork(&builder, &builder_chain, &block1[0], PIVOT + 4, 13).await;
 
-    let (store, _dir) = setup_store().await;
+    let store = setup_store().await;
     let blockchain = Blockchain::default_with_store(store.clone());
     let (chain_a, head_a) = chain_a_with_evicted_pivot(&store, &blockchain).await;
     assert_eq!(
@@ -373,13 +367,13 @@ async fn deep_reorg_onto_a_branch_with_a_missing_body_is_syncing() {
 async fn deep_reorg_waits_out_a_witness_execution_only_briefly() {
     use ethrex_blockchain::error::InvalidForkChoice;
 
-    let (builder, _builder_dir) = setup_store().await;
+    let builder = setup_store().await;
     let builder_chain = Blockchain::default_with_store(builder.clone());
     let genesis_header = builder.get_block_header(0).unwrap().unwrap();
     let block1 = extend_fork(&builder, &builder_chain, &genesis_header, PIVOT, 12).await;
     let chain_b = extend_fork(&builder, &builder_chain, &block1[0], PIVOT + 4, 13).await;
 
-    let (store, _dir) = setup_store().await;
+    let store = setup_store().await;
     let blockchain = Blockchain::default_with_store(store.clone());
     let (_chain_a, head_a) = chain_a_with_evicted_pivot(&store, &blockchain).await;
     for header in &chain_b {
@@ -459,8 +453,8 @@ fn sync_target(context: &ethrex_rpc::RpcApiContext) -> H256 {
 async fn chain_b_on_a_store_with_chain_a(
     store: &Store,
     missing_body: bool,
-) -> (BlockHeader, Vec<BlockHeader>, Store, TempDir) {
-    let (builder, builder_dir) = setup_store().await;
+) -> (BlockHeader, Vec<BlockHeader>, Store) {
+    let builder = setup_store().await;
     let builder_chain = Blockchain::default_with_store(builder.clone());
     let genesis_header = builder.get_block_header(0).unwrap().unwrap();
     let block1 = extend_fork(&builder, &builder_chain, &genesis_header, PIVOT, 12).await;
@@ -482,7 +476,7 @@ async fn chain_b_on_a_store_with_chain_a(
             store.add_block(block).await.expect("store the block");
         }
     }
-    (head_a, chain_b, builder, builder_dir)
+    (head_a, chain_b, builder)
 }
 
 /// Through the Engine API, a deep reorg deferred by an execution-witness request answers
@@ -491,9 +485,8 @@ async fn chain_b_on_a_store_with_chain_a(
 /// after the request ends applies the reorg.
 #[tokio::test]
 async fn a_deferred_deep_reorg_answers_syncing_without_starting_a_sync() {
-    let (store, _dir) = setup_store().await;
-    let (_head_a, chain_b, _builder, _builder_dir) =
-        chain_b_on_a_store_with_chain_a(&store, false).await;
+    let store = setup_store().await;
+    let (_head_a, chain_b, _builder) = chain_b_on_a_store_with_chain_a(&store, false).await;
     let head_b = chain_b.last().unwrap();
     let context = ethrex_rpc::test_utils::default_context_with_storage(store.clone()).await;
 
@@ -529,9 +522,8 @@ async fn wait_for_body_fetch(syncer: &ethrex_p2p::sync_manager::SyncManager) {
 /// one on the branch.
 #[tokio::test]
 async fn a_failed_body_fetch_never_starts_a_sync_and_the_next_update_fetches_again() {
-    let (store, _dir) = setup_store().await;
-    let (head_a, chain_b, _builder, _builder_dir) =
-        chain_b_on_a_store_with_chain_a(&store, true).await;
+    let store = setup_store().await;
+    let (head_a, chain_b, _builder) = chain_b_on_a_store_with_chain_a(&store, true).await;
     let head_b = chain_b.last().unwrap();
     let earlier = &chain_b[chain_b.len() - 2];
     let context = ethrex_rpc::test_utils::default_context_with_storage(store.clone()).await;

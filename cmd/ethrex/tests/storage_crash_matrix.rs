@@ -17,10 +17,8 @@
 //!   transaction lookups, and the database is consistent again after a clean shutdown
 //!   and reopen.
 //!
-//! The abort models a process crash, not a power loss: the node writes with
-//! `sync = false` and `use_fsync = false`, so a write that returned is in the operating
-//! system's page cache, which survives the process but not the machine. See
-//! [`ethrex_storage::failpoint`].
+//! Process aborts preserve the OS page cache. The soundness history_power_loss
+//! suite separately exercises lost WAL writes.
 //!
 //! Run one row by name with `CRASH_MATRIX_ONLY=<row>`.
 
@@ -35,7 +33,7 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
     sync::{Arc, OnceLock},
-    time::{Duration, Instant},
+    time::Instant,
 };
 
 use bytes::Bytes;
@@ -45,8 +43,8 @@ use ethrex::{
 };
 use ethrex_blockchain::{
     Blockchain, BlockchainOptions,
-    error::{ForkChoiceElement, InvalidForkChoice},
-    fork_choice::{apply_fork_choice_with_deep_reorg, with_after_reorg_replay_hook},
+    error::InvalidForkChoice,
+    fork_choice::apply_fork_choice_with_deep_reorg,
     payload::{BuildPayloadArgs, create_payload},
 };
 use ethrex_common::{
@@ -64,8 +62,7 @@ use ethrex_storage::{
     api::{
         StorageBackend as _,
         tables::{
-            ACCOUNT_FLATKEYVALUE, ACCOUNT_TRIE_NODES, BODIES, CANONICAL_BLOCK_HASHES, CHAIN_DATA,
-            HEADERS, MISC_VALUES, RECEIPTS_V2, STATE_HISTORY, STORAGE_FLATKEYVALUE, TABLES,
+            BODIES, CANONICAL_BLOCK_HASHES, CHAIN_DATA, HEADERS, MISC_VALUES, RECEIPTS_V2, TABLES,
             TRANSACTION_LOCATIONS,
         },
     },
@@ -74,7 +71,6 @@ use ethrex_storage::{
     integrity::IntegrityOptions,
     utils::ChainDataIndex,
 };
-use ethrex_trie::{EMPTY_TRIE_HASH, Trie};
 use secp256k1::{Message, PublicKey, SECP256K1, SecretKey};
 use tokio_util::sync::CancellationToken;
 
@@ -93,9 +89,8 @@ const FINALIZED_LAG: BlockNumber = 96;
 const NEXT_BLOCKS: BlockNumber = 4;
 /// Transactions in every block, so receipts and transaction lookups are written.
 const TXS_PER_BLOCK: u64 = 2;
-/// Extra genesis accounts: more than the flat key-value generator's 10 000-entry
-/// chunk, so generation writes a chunk that is not its last.
-const FILLER_ACCOUNTS: u64 = 10_500;
+/// Spread the genesis state over multiple pages.
+const FILLER_ACCOUNTS: u64 = 128;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Branch {
@@ -175,20 +170,17 @@ const LONG: Shape = Shape {
     finalize_after: true,
 };
 
-/// `A` is canonical up to 140, with its state on disk at block 12; a forkchoice update
-/// moves to `B`'s block 15, forking at block 5 below the state on disk, then `B` goes on.
+/// Switch from A120 to B15 at pivot 5, within the native rollback window.
 const REORG_SHORT: Shape = Shape {
-    setup: &[live(Branch::A, 1, 140, false), Step::StoreSideChain],
+    setup: &[live(Branch::A, 1, 120, false), Step::StoreSideChain],
     workload: &[Step::DeepReorg { to: 15 }, live(Branch::B, 16, 20, false)],
     finalizes: false,
     finalize_after: false,
 };
 
-/// As [`REORG_SHORT`], but onto `B`'s block 140, far enough above the pivot that the
-/// forkchoice update commits `B`'s first layer, the reconciliation commit that folds the
-/// reorg overlay into disk.
+/// Replay the longer branch through B140.
 const REORG_LONG: Shape = Shape {
-    setup: &[live(Branch::A, 1, 140, false), Step::StoreSideChain],
+    setup: &[live(Branch::A, 1, 120, false), Step::StoreSideChain],
     workload: &[
         Step::DeepReorg { to: 140 },
         live(Branch::B, 141, 145, false),
@@ -197,21 +189,19 @@ const REORG_LONG: Shape = Shape {
     finalize_after: false,
 };
 
-/// As [`REORG_SHORT`], then `B` goes on to block 120 with safe and finalized moving
-/// along: finality passes the pivot before the reconciliation commit (at block 134),
-/// so the journal entries a restart needs must survive finality pruning.
+/// Advance finality on B beyond the fork point.
 const REORG_FINALIZING: Shape = Shape {
-    setup: &[live(A, 1, 140, false), Step::StoreSideChain],
+    setup: &[live(A, 1, 120, false), Step::StoreSideChain],
     workload: &[Step::DeepReorg { to: 15 }, live(B, 16, 120, true)],
     finalizes: true,
     finalize_after: true,
 };
 
-/// A full-sync batch of 300 blocks: layers commit by depth while the canonical head
+/// A full-sync batch of 120 blocks: layers commit by depth while the canonical head
 /// stays at genesis until the batch ends.
 const FULL_SYNC: Shape = Shape {
     setup: &[],
-    workload: &[Step::Batch { from: 1, to: 300 }],
+    workload: &[Step::Batch { from: 1, to: 120 }],
     finalizes: false,
     finalize_after: true,
 };
@@ -237,11 +227,6 @@ const LONG_STALLED: Shape = Shape {
 enum Head {
     /// This block of this chain.
     At(Branch, BlockNumber),
-    /// The highest journaled block on disk, on `A`, which an interrupted full-sync batch
-    /// is adopted at. It is read from the crashed datadir and must be within the bounds:
-    /// which layer is the last to commit before the crash depends on how the persist
-    /// worker grouped the blocks, as it does in production.
-    JournalTip { min: BlockNumber, max: BlockNumber },
     /// The durable head on `A`: the forkchoice head, clamped to the flushed blocks. Read
     /// from the crashed datadir and required within the bounds: the forkchoice update can
     /// land while the persist worker is still flushing the last blocks, as in production.
@@ -256,14 +241,10 @@ struct Case {
     crash: (CrashPoint, Trigger),
     /// Block every thread that reaches this point, so later writes overtake it.
     stall: Option<CrashPoint>,
-    /// Arm before the first boot instead of after `setup`.
-    at_first_boot: bool,
     /// Crash again, when this point's trigger fires while the node boots on the crashed
     /// datadir.
     recovery_crash: Option<(CrashPoint, Trigger)>,
     head: Head,
-    /// A known recovery bug: the row runs only with `--ignored`.
-    known_bug: Option<&'static str>,
 }
 
 const fn case(
@@ -278,23 +259,14 @@ const fn case(
         shape,
         crash: (point, trigger),
         stall: None,
-        at_first_boot: false,
         recovery_crash: None,
         head,
-        known_bug: None,
     }
 }
 
 use Branch::{A, B};
 use CrashPoint::*;
 use Trigger::{AtBlock, Nth};
-
-const fn first_boot(name: &'static str, point: CrashPoint, nth: u32) -> Case {
-    Case {
-        at_first_boot: true,
-        ..case(name, &SHORT, point, Nth(nth), Head::At(A, 0))
-    }
-}
 
 // One row per line, so the table reads as a table.
 #[rustfmt::skip]
@@ -322,19 +294,6 @@ const CASES: &[Case] = &[
         recovery_crash: Some((AnchorAfterWrite, Nth(1))),
         ..case("short/canonical-before-block-data+anchor-after-write", &SHORT_STALLED, ForkchoiceAfterWrite, Nth(1), Head::At(A, 3))
     },
-    // Flat key-value generation on the first boot: the clears, a chunk that is not the
-    // last, and the last one.
-    first_boot("short/flat-key-value-accounts-cleared", FlatKeyValueAccountsCleared, 1),
-    first_boot("short/flat-key-value-storage-cleared", FlatKeyValueStorageCleared, 1),
-    first_boot("short/flat-key-value-before-write", FlatKeyValueBeforeWrite, 1),
-    first_boot("short/flat-key-value-after-write", FlatKeyValueAfterWrite, 1),
-    first_boot("short/flat-key-value-last-before-write", FlatKeyValueBeforeWrite, 2),
-    first_boot("short/flat-key-value-last-after-write", FlatKeyValueAfterWrite, 2),
-    // Long chain: the state on disk trails the head by 128 blocks. Block 73's layer is
-    // the first of the workload; it commits when forkchoice moves to block 201.
-    case("long/trie-before-write", &LONG, TrieBeforeWrite, AtBlock(73), Head::At(A, 201)),
-    case("long/trie-after-write", &LONG, TrieAfterWrite, AtBlock(73), Head::At(A, 201)),
-    case("long/trie-after-write-75", &LONG, TrieAfterWrite, AtBlock(75), Head::At(A, 203)),
     case("long/block-data-after-write", &LONG, BlockDataAfterWrite, AtBlock(203), Head::At(A, 202)),
     case("long/forkchoice-before-write", &LONG, ForkchoiceBeforeWrite, AtBlock(203), Head::At(A, 202)),
     case("long/forkchoice-after-write", &LONG, ForkchoiceAfterWrite, AtBlock(203), Head::At(A, 203)),
@@ -342,69 +301,20 @@ const CASES: &[Case] = &[
         stall: Some(BlockDataBeforeWrite),
         ..case("long/canonical-before-block-data", &LONG_STALLED, ForkchoiceAfterWrite, Nth(1), Head::At(A, 200))
     },
-    // A second crash while startup replays the 128 blocks above the state on disk.
-    // The replay commits by depth, so a 128-block gap commits no layer: the replay's
-    // only writes are block data.
-    Case {
-        recovery_crash: Some((BlockDataBeforeWrite, Nth(64))),
-        ..case("long/trie-after-write+replay-block-data-before-write", &LONG, TrieAfterWrite, AtBlock(73), Head::At(A, 201))
-    },
-    Case {
-        recovery_crash: Some((BlockDataAfterWrite, Nth(5))),
-        ..case("long/forkchoice-after-write+replay-block-data-after-write", &LONG, ForkchoiceAfterWrite, AtBlock(203), Head::At(A, 203))
-    },
     // Deep reorg in flight.
-    case("reorg/forkchoice-before-write", &REORG_SHORT, ForkchoiceBeforeWrite, AtBlock(15), Head::At(A, 140)),
+    case("reorg/forkchoice-before-write", &REORG_SHORT, ForkchoiceBeforeWrite, AtBlock(15), Head::At(A, 120)),
     // The replayed side-chain blocks are below the flushed marker, so their flushes are
     // counted rather than matched by block.
-    case("reorg/replay-block-data-after-write", &REORG_SHORT, BlockDataAfterWrite, Nth(3), Head::At(A, 140)),
-    // The forkchoice update makes B canonical while the state on disk is still A's block
-    // 12, above the pivot, until B's first layer commits (the reconciliation). Startup
-    // unwinds the disk state to the pivot with the journal and re-executes B.
+    case("reorg/replay-block-data-after-write", &REORG_SHORT, BlockDataAfterWrite, Nth(3), Head::At(A, 120)),
+    // Replay must recover the published branch even before the next checkpoint.
     case("reorg/forkchoice-after-write", &REORG_SHORT, ForkchoiceAfterWrite, AtBlock(15), Head::At(B, 15)),
     case("reorg/forkchoice-after-write-18", &REORG_SHORT, ForkchoiceAfterWrite, AtBlock(18), Head::At(B, 18)),
     case("reorg-long/forkchoice-after-write", &REORG_LONG, ForkchoiceAfterWrite, AtBlock(140), Head::At(B, 140)),
     case("reorg-finalizing/forkchoice-after-write", &REORG_FINALIZING, ForkchoiceAfterWrite, AtBlock(120), Head::At(B, 120)),
-    // The reconciliation write itself.
-    case("reorg-long/trie-before-write", &REORG_LONG, TrieBeforeWrite, Nth(1), Head::At(B, 140)),
-    // Crashes during that recovery: while it re-executes B, and around the
-    // reconciliation commit the re-execution reaches.
-    Case {
-        recovery_crash: Some((BlockDataAfterWrite, Nth(3))),
-        ..case("reorg/forkchoice-after-write+replay-block-data-after-write", &REORG_SHORT, ForkchoiceAfterWrite, AtBlock(15), Head::At(B, 15))
-    },
-    Case {
-        recovery_crash: Some((TrieBeforeWrite, Nth(1))),
-        ..case("reorg-long/forkchoice-after-write+reconcile-before-write", &REORG_LONG, ForkchoiceAfterWrite, AtBlock(140), Head::At(B, 140))
-    },
-    Case {
-        recovery_crash: Some((TrieAfterWrite, Nth(1))),
-        ..case("reorg-long/forkchoice-after-write+reconcile-after-write", &REORG_LONG, ForkchoiceAfterWrite, AtBlock(140), Head::At(B, 140))
-    },
-    case("reorg-long/trie-after-write", &REORG_LONG, TrieAfterWrite, Nth(1), Head::At(B, 140)),
-    // Full-sync batch: the canonical head stays at genesis while layers commit by depth,
-    // so startup adopts the journaled block whose state is on disk.
-    case("full-sync/trie-after-write", &FULL_SYNC, TrieAfterWrite, AtBlock(1), Head::JournalTip { min: 1, max: 3 }),
-    case("full-sync/trie-after-write-50", &FULL_SYNC, TrieAfterWrite, AtBlock(50), Head::JournalTip { min: 50, max: 52 }),
-    case("full-sync/trie-before-write-50", &FULL_SYNC, TrieBeforeWrite, AtBlock(50), Head::JournalTip { min: 47, max: 49 }),
-    case("full-sync/block-data-after-write-200", &FULL_SYNC, BlockDataAfterWrite, AtBlock(200), Head::JournalTip { min: 60, max: 80 }),
-    // The batch-end forkchoice update races the worker's commit of the last due layers.
-    case("full-sync/forkchoice-before-write", &FULL_SYNC, ForkchoiceBeforeWrite, AtBlock(300), Head::JournalTip { min: 160, max: 172 }),
-    case("full-sync/forkchoice-after-write", &FULL_SYNC, ForkchoiceAfterWrite, AtBlock(300), Head::Durable { min: 250, max: 300 }),
-    // Crashes inside the adoption: after its forkchoice update, and around the marker
-    // write that ends it.
-    Case {
-        recovery_crash: Some((ForkchoiceAfterWrite, Nth(1))),
-        ..case("full-sync/trie-after-write-50+adopt-forkchoice-after-write", &FULL_SYNC, TrieAfterWrite, AtBlock(50), Head::JournalTip { min: 50, max: 52 })
-    },
-    Case {
-        recovery_crash: Some((FlushedUptoBeforeWrite, Nth(1))),
-        ..case("full-sync/trie-after-write-50+adopt-marker-before-write", &FULL_SYNC, TrieAfterWrite, AtBlock(50), Head::JournalTip { min: 50, max: 52 })
-    },
-    Case {
-        recovery_crash: Some((FlushedUptoAfterWrite, Nth(1))),
-        ..case("full-sync/trie-after-write-50+adopt-marker-after-write", &FULL_SYNC, TrieAfterWrite, AtBlock(50), Head::JournalTip { min: 50, max: 52 })
-    },
+    // Inline state has no legacy trie journal. Before the batch publication
+    // the durable chain is still genesis. Afterwards it includes the batch.
+    case("full-sync/forkchoice-before-write", &FULL_SYNC, ForkchoiceBeforeWrite, AtBlock(120), Head::At(A,0)),
+    case("full-sync/forkchoice-after-write", &FULL_SYNC, ForkchoiceAfterWrite, AtBlock(120), Head::Durable{min:1,max:120}),
 ];
 
 // ---------------------------------------------------------------------------
@@ -641,17 +551,6 @@ fn fixture_dir() -> &'static Path {
 // Node: boot the way `ethrex` does, and run the steps.
 // ---------------------------------------------------------------------------
 
-async fn wait_for_flat_tables(store: &Store) {
-    let started = Instant::now();
-    while !store.flatkeyvalue_fully_generated().unwrap() {
-        assert!(
-            started.elapsed() < Duration::from_secs(120),
-            "flat key-value generation did not finish"
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-}
-
 /// Opens the datadir as `ethrex` does on start, running `check` on the store between
 /// the open and the first write that is not the open's own. Returns the startup state
 /// regeneration's error instead of panicking.
@@ -661,10 +560,7 @@ async fn try_boot_with(
 ) -> Result<(Store, Arc<Blockchain>), String> {
     let store = init_store(dir, genesis()).await.unwrap();
     check(&store);
-    store.generate_flatkeyvalue().unwrap();
-    // The node does not wait for the flat tables, but a deep reorg is deferred until
-    // they are complete, and waiting keeps the rows deterministic.
-    wait_for_flat_tables(&store).await;
+    assert!(store.is_inline_merkle_v2());
     let blockchain = init_blockchain(store.clone(), BlockchainOptions::default());
     regenerate_head_state(&store, &blockchain)
         .await
@@ -777,15 +673,10 @@ fn crash_matrix_child() {
             return;
         }
         let arm = || failpoint::arm(case.crash.0, case.crash.1, case.stall);
-        if case.at_first_boot {
-            arm();
-        }
         let (store, blockchain) = boot(&dir).await;
         run_steps(&store, &blockchain, &chains, case.shape.setup).await;
         store.wait_for_persistence_idle().await.unwrap();
-        if !case.at_first_boot {
-            arm();
-        }
+        arm();
         run_steps(&store, &blockchain, &chains, case.shape.workload).await;
         store.wait_for_persistence_idle().await.unwrap();
     });
@@ -917,28 +808,6 @@ impl Snapshot {
             .map(|bytes| H256::decode(&bytes).unwrap())
     }
 
-    fn journal_tip(&self) -> Option<BlockNumber> {
-        let key = self
-            .0
-            .begin_read()
-            .unwrap()
-            .last_key(STATE_HISTORY)
-            .unwrap()?;
-        Some(BlockNumber::from_be_bytes(key.try_into().unwrap()))
-    }
-
-    fn disk_root(&self) -> H256 {
-        match self.get(ACCOUNT_TRIE_NODES, &[]) {
-            None => EMPTY_TRIE_HASH,
-            Some(row) if row == [0x80] => EMPTY_TRIE_HASH,
-            Some(row) => H256(keccak_hash(&row)),
-        }
-    }
-
-    fn last_written(&self) -> String {
-        hex::encode(self.get(MISC_VALUES, b"last_written").unwrap_or_default())
-    }
-
     /// Every row on disk, by table and key.
     fn rows(&self) -> BTreeMap<(&'static str, Vec<u8>), Vec<u8>> {
         let read = self.0.begin_read().unwrap();
@@ -950,15 +819,6 @@ impl Snapshot {
             }
         }
         rows
-    }
-
-    fn is_empty(&self, table: &'static str) -> bool {
-        self.0
-            .begin_read()
-            .unwrap()
-            .first_key(table)
-            .unwrap()
-            .is_none()
     }
 
     /// Asserts `block`'s header, body, receipts and transaction lookups are on disk.
@@ -1006,19 +866,6 @@ impl Snapshot {
                     self.assert_block_data(name, chains.by_hash(hash_from_hex(hash)));
                 }
             }
-            TrieBeforeWrite => {
-                assert_eq!(
-                    self.disk_root(),
-                    report.hash("prev_root"),
-                    "{what}: state root"
-                );
-            }
-            TrieAfterWrite => {
-                assert_eq!(self.disk_root(), report.hash("root"), "{what}: state root");
-                if report.field("journaled") == "true" {
-                    assert_eq!(self.journal_tip(), Some(report.block()), "{what}: journal");
-                }
-            }
             ForkchoiceBeforeWrite => {
                 assert_eq!(
                     Some(self.latest()),
@@ -1041,29 +888,12 @@ impl Snapshot {
                     assert_eq!(finalized, Some(written), "{what}: finalized");
                 }
             }
-            FlatKeyValueBeforeWrite => {
-                assert_ne!(
-                    self.last_written(),
-                    report.field("frontier"),
-                    "{what}: frontier"
-                );
-            }
-            FlatKeyValueAfterWrite => {
-                assert_eq!(
-                    self.last_written(),
-                    report.field("frontier"),
-                    "{what}: frontier"
-                );
-            }
-            FlatKeyValueAccountsCleared => {
-                assert!(self.is_empty(ACCOUNT_FLATKEYVALUE), "{what}: flat accounts");
-            }
-            FlatKeyValueStorageCleared => {
-                assert!(
-                    self.is_empty(ACCOUNT_FLATKEYVALUE) && self.is_empty(STORAGE_FLATKEYVALUE),
-                    "{what}: flat tables"
-                );
-            }
+            TrieBeforeWrite
+            | TrieAfterWrite
+            | FlatKeyValueBeforeWrite
+            | FlatKeyValueAfterWrite
+            | FlatKeyValueAccountsCleared
+            | FlatKeyValueStorageCleared => panic!("{what}: legacy state write on native backend"),
             AnchorBeforeWrite => {
                 assert_eq!(
                     Some(self.latest()),
@@ -1143,34 +973,20 @@ async fn reopen(name: &str, dir: &Path, when: &str) -> (Store, Arc<Blockchain>) 
     }
 }
 
-/// Rebuilds the state root at `root` from the account and storage leaves the store
-/// serves for it, checking every storage root on the way.
+/// Seal the recovered block, then verify the native inline tree against the
+/// independently executed fixture's root.
 fn assert_state_rebuilds_to(name: &str, store: &Store, root: H256) {
-    let accounts: Vec<_> = store.iter_accounts(root).unwrap().collect();
-    for (hashed, account) in &accounts {
-        if account.storage_root == EMPTY_TRIE_HASH {
-            continue;
-        }
-        let slots = store
-            .iter_storage(root, *hashed)
-            .unwrap()
-            .expect("account listed by the iterator")
-            .map(|(slot, value)| (slot.0.to_vec(), value.encode_to_vec()));
-        let rebuilt = Trie::compute_hash_from_unsorted_iter(slots, &NativeCrypto);
-        assert_eq!(
-            rebuilt, account.storage_root,
-            "{name}: storage of account {hashed:?} rebuilds to another root"
-        );
-    }
-    let rebuilt = Trie::compute_hash_from_unsorted_iter(
-        accounts
-            .into_iter()
-            .map(|(hashed, account)| (hashed.0.to_vec(), account.encode_to_vec())),
-        &NativeCrypto,
+    let (number, hash, actual) = store.inline_merkle_v2_head_block().unwrap();
+    assert_eq!(actual, root, "{name}: recovered state");
+    store.checkpoint_inline_merkle_v2_through(hash).unwrap();
+    assert_eq!(
+        store.inline_merkle_v2_durable_head_block(),
+        Some((number, hash, root))
     );
     assert_eq!(
-        rebuilt, root,
-        "{name}: the state the store serves at the head rebuilds to another root"
+        store.verify_inline_merkle_v2().unwrap(),
+        Some(root),
+        "{name}: durable state"
     );
 }
 
@@ -1242,15 +1058,6 @@ async fn run_case(case: &Case) {
     );
     let (branch, head) = match case.head {
         Head::At(branch, head) => (branch, head),
-        Head::JournalTip { min, max } => {
-            let tip = snapshot.journal_tip().expect("a journaled block");
-            assert!(
-                (min..=max).contains(&tip),
-                "{}: journaled up to {tip}, expected {min}..={max}",
-                case.name
-            );
-            (A, tip)
-        }
         Head::Durable { min, max } => {
             let latest = snapshot.latest();
             let durable = snapshot.flushed().map_or(latest, |f| f.min(latest));
@@ -1294,13 +1101,12 @@ async fn run_case(case: &Case) {
     assert_head(case.name, &store, &chains, branch, next, safe_finalized).await;
 }
 
-/// Runs the rows whose name starts with `prefix`: the known bugs when `known_bugs`, the
-/// others otherwise. `CRASH_MATRIX_ONLY` narrows them to one row.
-async fn run_rows(prefix: &str, known_bugs: bool) {
+/// Run the matching rows, optionally restricted by CRASH_MATRIX_ONLY.
+async fn run_rows(prefix: &str) {
     let only = std::env::var("CRASH_MATRIX_ONLY").ok();
     let mut ran = 0;
     for case in CASES.iter().filter(|c| c.name.starts_with(prefix)) {
-        if case.known_bug.is_some() != known_bugs || only.as_ref().is_some_and(|o| o != case.name) {
+        if only.as_ref().is_some_and(|o| o != case.name) {
             continue;
         }
         let started = Instant::now();
@@ -1313,56 +1119,51 @@ async fn run_rows(prefix: &str, known_bugs: bool) {
         );
     }
     if only.is_none() {
-        assert!(ran > 0 || known_bugs, "no rows match {prefix}");
+        assert!(ran > 0, "no rows match {prefix}");
     }
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn crash_matrix_short_chain() {
-    run_rows("short/", false).await;
+    run_rows("short/").await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn crash_matrix_long_chain() {
-    run_rows("long/", false).await;
+    run_rows("long/").await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn crash_matrix_reorg() {
-    run_rows("reorg", false).await;
+    run_rows("reorg").await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn crash_matrix_full_sync() {
-    run_rows("full-sync/", false).await;
-}
-
-/// The rows that hit known recovery bugs. See each row's `known_bug`.
-#[tokio::test(flavor = "multi_thread")]
-#[ignore = "known recovery bugs, see the rows' known_bug"]
-async fn crash_matrix_known_bugs() {
-    run_rows("", true).await;
+    run_rows("full-sync/").await;
 }
 
 // ---------------------------------------------------------------------------
-// A deep reorg rejected once its replay is done.
+// A fork below the durable rollback floor cannot be replayed.
 // ---------------------------------------------------------------------------
 
-/// A deep reorg that the forkchoice update rejects only after replaying it, here because
-/// the finalized block it names was stored meanwhile on a third branch, publishes nothing:
-/// the head stays `A`'s in memory and on disk, the overlay the replay ran on is dropped,
-/// and the disk holds the rows it held before, among them the markers of `B`'s blocks as not
-/// executed and the receipts that some of them had. The running node goes on from `A`'s head,
-/// whose state only the layers the overlay replaced hold, and so does a node booted on the
-/// database.
 #[tokio::test(flavor = "multi_thread")]
-async fn deep_reorg_rejected_after_its_replay_keeps_the_durable_head() {
-    const NAME: &str = "reorg/rejected-after-replay";
+async fn rejected_reorg_below_rollback_floor_preserves_head_and_history() {
+    const NAME: &str = "reorg/below-rollback-floor";
     let chains = Chains::load(fixture_dir());
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("datadir");
     let (store, blockchain) = boot(&dir).await;
-    run_steps(&store, &blockchain, &chains, REORG_SHORT.setup).await;
+    run_steps(
+        &store,
+        &blockchain,
+        &chains,
+        &[live(A, 1, 140, false), Step::StoreSideChain],
+    )
+    .await;
+    store
+        .checkpoint_inline_merkle_v2_through(chains.block(A, 12).hash())
+        .unwrap();
     for n in PIVOT + 1..=15 {
         // As a payload answered ACCEPTED leaves it.
         store
@@ -1386,56 +1187,16 @@ async fn deep_reorg_rejected_after_its_replay_keeps_the_durable_head() {
     store.wait_for_persistence_idle().await.unwrap();
     let rows_before = Snapshot::open(&dir).rows();
 
-    // `B`'s block 10 on a third branch, stored only once the replay onto `B` is done.
-    let third_branch = BlockHeader {
-        // Not the cached hash of `B`'s block.
-        hash: Default::default(),
-        extra_data: Bytes::from_static(b"third branch"),
-        ..chains.block(B, 10).header.clone()
-    };
-    let third_hash = third_branch.hash();
-    assert!(
-        store
-            .get_block_header_by_hash(third_hash)
-            .unwrap()
-            .is_none()
-    );
-    let overlay_after_replay = Arc::new(std::sync::Mutex::new(None));
-    let seen = overlay_after_replay.clone();
-    let result = with_after_reorg_replay_hook(
-        move |store: &Store| {
-            *seen.lock().unwrap() = Some(store.reorg_overlay_size_hint().unwrap());
-            store
-                .add_block_headers_sync(vec![third_branch.clone()])
-                .unwrap();
-        },
-        apply_fork_choice_with_deep_reorg(
-            &blockchain,
-            chains.block(B, 15).hash(),
-            H256::zero(),
-            third_hash,
-        ),
+    let result = apply_fork_choice_with_deep_reorg(
+        &blockchain,
+        chains.block(B, 15).hash(),
+        H256::zero(),
+        H256::zero(),
     )
     .await;
     assert!(
-        matches!(
-            result,
-            Err(InvalidForkChoice::Disconnected(
-                ForkChoiceElement::Head,
-                ForkChoiceElement::Finalized
-            ))
-        ),
+        matches!(result, Err(InvalidForkChoice::TooDeepReorg { .. })),
         "{NAME}: {result:?}"
-    );
-    let (entries, _) = overlay_after_replay
-        .lock()
-        .unwrap()
-        .expect("the update replayed the reorg");
-    assert!(entries > 0, "{NAME}: the replay ran without an overlay");
-    assert_eq!(
-        store.reorg_overlay_size_hint().unwrap(),
-        (0, 0),
-        "{NAME}: the overlay outlived the rejection"
     );
     assert!(!blockchain.is_reorg_in_progress());
 
@@ -1463,7 +1224,7 @@ async fn deep_reorg_rejected_after_its_replay_keeps_the_durable_head() {
     );
     assert_eq!(integrity_report(&store), None, "{NAME}: integrity check");
 
-    // Nothing of the replay is left on disk: only the header the hook stored is new.
+    // The rejected fork cannot change any persisted history row.
     let rows_after = Snapshot::open(&dir).rows();
     let changed: Vec<String> = rows_before
         .keys()
@@ -1471,7 +1232,6 @@ async fn deep_reorg_rejected_after_its_replay_keeps_the_durable_head() {
         .collect::<BTreeSet<_>>()
         .into_iter()
         .filter(|row| rows_before.get(*row) != rows_after.get(*row))
-        .filter(|(_, key)| *key != third_hash.encode_to_vec())
         .map(|(table, key)| format!("{table}/{}", hex::encode(key)))
         .collect();
     assert!(

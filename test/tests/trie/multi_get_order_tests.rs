@@ -1,29 +1,6 @@
-//! Real-RocksDB order-preservation gate for [`TrieDB::multi_get`] (batched read
-//! primitive backing `Trie::prefetch_sorted`, see `TrieDB::multi_get` at
-//! `crates/common/trie/db.rs`).
-//!
-//! `BackendTrieDB::multi_get` (crates/storage/trie.rs) partitions keys by
-//! table (`ACCOUNT_TRIE_NODES`/`ACCOUNT_FLATKEYVALUE`,
-//! `STORAGE_TRIE_NODES`/`STORAGE_FLATKEYVALUE`), issues one
-//! `read_view.multi_get(table, ...)` per table, then scatters results back to
-//! the original input order. `TrieWrapper::multi_get` (crates/storage/layering.rs)
-//! layers an overlay probe on top and batches the misses through the same
-//! `BackendTrieDB::multi_get`. Neither can be exercised meaningfully against
-//! `InMemoryTrieDB` (whose default `multi_get` is just N `get` calls in a
-//! loop and can't reorder anything); the only way to catch a reorder/scatter
-//! bug is a real RocksDB backend, since `rocksdb::batched_multi_get_cf` with
-//! `sorted_input=false` sorts its keys internally before dispatch and the
-//! per-table scatter-back logic must reconstruct the caller's original order.
-//!
-//! This test builds a real committed state trie and a real committed storage
-//! trie against an on-disk RocksDB `Store`, reopens both through
-//! `Store::open_state_trie`/`open_storage_trie` (the `TrieWrapper`-over-
-//! `BackendTrieDB` path production code uses for merkle root recomputation),
-//! and asserts that `multi_get` over a large, deliberately-shuffled key batch
-//! returns results in exactly the same order (and with exactly the same
-//! values) as calling `get` on each key individually.
-
-#![cfg(feature = "ethrexdb")]
+//! Layered MPT reads partition leaf and node keys by table, batch misses and
+//! scatter them back into caller order. Exercise both the overlay and table paths.
+//! The native inline tree has separate disk batch tests in storage_batch_tests.
 
 use ethrex_common::H256;
 use ethrex_common::U256;
@@ -43,9 +20,7 @@ const N_ACCOUNTS: u64 = 400;
 const N_SLOTS: u64 = 400;
 /// Number of keys sampled per category (existing leaf / absent leaf /
 /// existing node / absent node) into each shuffled query batch. Four
-/// categories x this constant comfortably clears the "200+" bar needed for
-/// RocksDB's internal per-CF sort to actually reorder something relative to
-/// the (shuffled) input.
+/// categories ensure the batch contains at least 200 keys.
 const SAMPLE_PER_CATEGORY: usize = 60;
 
 fn account_hash(i: u64) -> H256 {
@@ -142,12 +117,12 @@ fn build_shuffled_batch(
 }
 
 /// Asserts that `multi_get` preserves input order and values against a real
-/// RocksDB-backed `TrieDB`: for every index `i`, `multi_get(keys)[i]` must
+/// layered `TrieDB`: for every index `i`, `multi_get(keys)[i]` must
 /// equal an independent `get(keys[i])`.
 fn assert_multi_get_matches_single_get(db: &dyn TrieDB, keys: &[Nibbles]) {
     assert!(
         keys.len() >= 200,
-        "batch too small ({}) to reliably trigger RocksDB's internal reordering",
+        "batch too small ({}) to exercise both tables",
         keys.len()
     );
 
@@ -187,10 +162,8 @@ fn assert_multi_get_matches_single_get(db: &dyn TrieDB, keys: &[Nibbles]) {
 }
 
 #[test]
-fn multi_get_preserves_input_order_against_real_rocksdb() {
-    let dir = tempfile::tempdir().expect("tmp");
-    let store =
-        Store::new(dir.path().to_str().unwrap(), EngineType::EthrexDbPureRust).expect("store");
+fn multi_get_preserves_input_order_across_mpt_tables() {
+    let store = Store::new("", EngineType::InMemory).expect("MPT store");
 
     // --- Build and commit a real account (state) trie. ---
     let mut state_direct = store.open_direct_state_trie(*EMPTY_TRIE_HASH).unwrap();
