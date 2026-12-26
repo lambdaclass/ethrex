@@ -459,6 +459,62 @@ async fn canonical_transaction_at(
         .map(|transaction| (header.hash(), transaction)))
 }
 
+/// The transaction at `index` of block `block_hash`, canonical or not, with the block's
+/// number, decoding only that transaction of the body; `None` when there is no such block or
+/// transaction.
+///
+/// A miss is read again through [`block::block_parts`], whose whole body tells a missing
+/// body from an index past its last transaction: a body missing below the earliest block
+/// with history is pruned history.
+async fn transaction_in_block(
+    storage: &Store,
+    block_hash: BlockHash,
+    index: usize,
+) -> Result<Option<(BlockNumber, Transaction)>, RpcErr> {
+    let Some(header) = storage.get_block_header_by_hash(block_hash)? else {
+        return Ok(None);
+    };
+    if let Some(transaction) = storage
+        .get_transaction_by_location(block_hash, index as u64)
+        .await?
+    {
+        return Ok(Some((header.number, transaction)));
+    }
+    let Some((header, body)) = block::block_parts(storage, block_hash).await? else {
+        return Ok(None);
+    };
+    Ok(body
+        .transactions
+        .into_iter()
+        .nth(index)
+        .map(|transaction| (header.number, transaction)))
+}
+
+/// The transaction index param of the getters by block and index, a hex quantity: `0x`
+/// followed by one or more hex digits, the prefix a block number param takes (`0X` is not
+/// one; leading zeros are allowed). Text without that one prefix, or with anything but hex
+/// digits after it, is an invalid param.
+///
+/// A quantity too large for `usize` is valid, and past the last transaction of any block: it
+/// is read as `usize::MAX`, an index no block reaches, so the getters answer as for any index
+/// past the end (`null`, or the pruned-history error of a block whose body is not kept).
+fn parse_transaction_index(param: &RawValue) -> Result<usize, RpcErr> {
+    let text: String = serde_json::from_str(param.get())?;
+    let Some(digits) = text
+        .strip_prefix("0x")
+        .filter(|digits| !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_hexdigit()))
+    else {
+        return Err(RpcErr::BadParams(format!(
+            "transaction index {text} is not a 0x-prefixed hex quantity"
+        )));
+    };
+    match usize::from_str_radix(digits, 16) {
+        Ok(index) => Ok(index),
+        Err(error) if *error.kind() == std::num::IntErrorKind::PosOverflow => Ok(usize::MAX),
+        Err(error) => Err(RpcErr::BadParams(error.to_string())),
+    }
+}
+
 impl RpcHandler for GetTransactionByBlockHashAndIndexRequest {
     fn parse(
         params: &Option<Vec<Box<RawValue>>>,
@@ -472,11 +528,10 @@ impl RpcHandler for GetTransactionByBlockHashAndIndexRequest {
                 params.len()
             )));
         };
-        let index_as_string: String = serde_json::from_str(params[1].get())?;
+        let transaction_index = parse_transaction_index(&params[1])?;
         Ok(GetTransactionByBlockHashAndIndexRequest {
             block: serde_json::from_str(params[0].get())?,
-            transaction_index: usize::from_str_radix(index_as_string.trim_start_matches("0x"), 16)
-                .map_err(|error| RpcErr::BadParams(error.to_string()))?,
+            transaction_index,
         })
     }
     async fn handle(&self, context: RpcApiContext) -> Result<Value, RpcErr> {
@@ -496,14 +551,9 @@ impl TypedRpcHandler for GetTransactionByBlockHashAndIndexRequest {
             "Requested transaction at index: {} of block with hash: {:#x}",
             self.transaction_index, self.block,
         );
-        let block_number = match context.storage.get_block_number(self.block).await? {
-            Some(number) => number,
-            _ => return Ok(None),
-        };
-        // The transaction is read from the canonical block at the hash's height.
-        let Some((_, tx)) =
-            canonical_transaction_at(&context.storage, block_number, self.transaction_index)
-                .await?
+        // The transaction is read from the block the hash names, canonical or not.
+        let Some((block_number, tx)) =
+            transaction_in_block(&context.storage, self.block, self.transaction_index).await?
         else {
             return Ok(None);
         };
@@ -519,10 +569,9 @@ impl TypedRpcHandler for GetTransactionByBlockHashAndIndexRequest {
 
 impl RawRpcHandler for GetTransactionByBlockHashAndIndexRequest {
     /// [`TypedRpcHandler::handle_typed`]'s transaction serialized. A hash canonical at its
-    /// height names the block `handle_typed` reads the transaction from, and its result is
-    /// kept by that hash and the index; any other hash, or a transaction not found that
-    /// way, is answered as `handle_typed` answers it, never kept, since that reads the
-    /// canonical block at the hash's height, which a reorg can change.
+    /// height has its result kept by that hash and the index; any other hash, or a
+    /// transaction not found that way, is answered as `handle_typed` answers it, from the
+    /// block the hash names, and never kept.
     ///
     /// A kept transaction is answered before any await; any other is answered in a boxed
     /// future, so a kept one is answered without allocating it.
@@ -908,11 +957,10 @@ impl RpcHandler for GetRawTransactionByBlockAndIndex {
                 params.len()
             )));
         };
-        let index_as_string: String = serde_json::from_str(params[1].get())?;
+        let transaction_index = parse_transaction_index(&params[1])?;
         Ok(GetRawTransactionByBlockAndIndex {
             block: BlockIdentifierOrHash::parse_param(&params[0], 0)?,
-            transaction_index: usize::from_str_radix(index_as_string.trim_start_matches("0x"), 16)
-                .map_err(|error| RpcErr::BadParams(error.to_string()))?,
+            transaction_index,
         })
     }
 
@@ -931,13 +979,13 @@ impl TypedRpcHandler for GetRawTransactionByBlockAndIndex {
             self.transaction_index, self.block
         );
         // An unknown block, or an index past the end of a known one, both yield
-        // `null` rather than an error — same as the decoded by-index getters.
-        let Some(block_number) = self.block.resolve_block_number(&context.storage).await? else {
+        // `null` rather than an error — same as the decoded by-index getters. A hash
+        // names its own block, canonical or not.
+        let Some(block_hash) = block::block_hash_of(&context.storage, &self.block).await? else {
             return Ok(None);
         };
         let Some((_, tx)) =
-            canonical_transaction_at(&context.storage, block_number, self.transaction_index)
-                .await?
+            transaction_in_block(&context.storage, block_hash, self.transaction_index).await?
         else {
             return Ok(None);
         };

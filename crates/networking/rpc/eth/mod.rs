@@ -10,6 +10,9 @@ pub(crate) mod logs;
 pub(crate) mod simulate;
 pub(crate) mod transaction;
 
+#[cfg(test)]
+mod block_hash_getters_tests;
+
 pub(crate) mod gas_price;
 pub(crate) mod gas_tip_estimator;
 pub(crate) mod max_priority_fee;
