@@ -1417,6 +1417,7 @@ dependencies = [
  "ethrex-common",
  "ethrex-crypto",
  "ethrex-p2p",
+ "ethrex-quote-engine",
  "ethrex-rlp",
  "ethrex-rpc",
  "ethrex-storage",
