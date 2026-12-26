@@ -35,10 +35,10 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-41655cef.js";
+            window.path_to_searchindex_js = "searchindex-41d313ae.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="toc-729aa928.js"></script>
+        <script src="toc-7c02fb01.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -2191,6 +2191,85 @@ max_subscribers = 64
 <li><strong>Bounded memory &amp; chunked streaming:</strong> Staging cache, canonical cache, replay ring, and per-subscriber queues enforce strict count and conservative byte budgets. Each connection streams JSON directly through a single reusable <code>&lt;= 64 KiB</code> chunk buffer with incremental <code>64 MiB</code> per-frame size enforcement and cooperative runtime yielding — zero whole-frame allocations, zero blocking encoder pools, and complete isolation so stalled subscribers cannot starve healthy subscribers.</li>
 <li><strong>Socket hygiene:</strong> The Unix socket acquires a non-blocking exclusive sibling lockfile (<code>.&lt;socket&gt;.lock</code>, <code>0600</code>) to serialize concurrent startups on fresh or stale paths, is staged inside a private <code>0700</code> directory, <code>chmod 0600</code> before exposure, refuses symlinks, non-socket files, or live listeners (bounded 500 ms probe), validates <code>sun_path</code> length, and unlinks only its own <code>(dev, ino)</code> inode on shutdown before releasing its lock.</li>
 </ol>
+<div style="break-before: page; page-break-before: always;"></div><link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.4/dist/katex.min.css">
+<h1 id="horizontal-read-only-rpc-scaling-ethrex-rpc-replica"><a class="header" href="#horizontal-read-only-rpc-scaling-ethrex-rpc-replica">Horizontal Read-Only RPC Scaling (<code>ethrex-rpc-replica</code>)</a></h1>
+<p><code>ethrex-rpc-replica</code> runs multiple lightweight, strictly read-only JSON-RPC server processes against a <strong>shared on-disk <code>EthrexDB</code> (or <code>RocksDB</code>) datadir</strong> so read RPC traffic can scale horizontally across worker processes without duplicating P2P, Auth-RPC, or block-validation loops.</p>
+<h2 id="architecture-stage-1"><a class="header" href="#architecture-stage-1">Architecture (Stage 1)</a></h2>
+<p>Each <code>ethrex-rpc-replica</code> process:</p>
+<ol>
+<li><strong>Mounts the datadir strictly read-only (<code>LOCK_SH</code>, no lock creation):</strong> Resolves <code>--datadir</code> to a concrete immutable target directory and opens storage through <code>Store::open_read_only_strict_with_config</code>, which opens <code>.ethrex_datadir.lock</code> strictly <code>O_RDONLY</code>, verifies regular-file and directory <code>(dev, ino)</code> identity before and after acquiring <code>LOCK_SH</code>, and never falls back to creating <code>.ethrex_datadir.lock</code>. Replicas spawn zero writer, executor, witness, mempool-prewarm, P2P, or Auth-RPC threads, and multiple replica processes can mount the exact same snapshot directory concurrently. (Because the upstream <code>rocksdb</code> Rust binding internally calls <code>fs::create_dir_all(&amp;path)</code> when opening read-only CFs, snapshot target directories should remain immutable — or be mounted read-only — rather than removed/renamed out from under an opening replica; rotate snapshots via atomic symlink swaps over immutable target directories.)</li>
+<li><strong>Reuses Ethrex’s zero-clone HTTP fast path:</strong> Parses UTF-8 JSON bodies and validates batch limits <em>before</em> pinning the active snapshot (returning <code>-32700</code> with <code>id: null</code> on invalid JSON syntax/structure), then loads <code>Arc&lt;ActiveSnapshot&gt;</code> wait-free via <code>ArcSwap</code> directly into <code>ethrex-rpc</code>’s <code>dispatch_public_request</code> pipeline (HTTP/1.1 + cleartext HTTP/2 auto-detect, <code>TCP_NODELAY</code>, direct response serialization, bounded batch concurrency, and shared-deadline <code>SIGINT</code>/<code>SIGTERM</code> draining with forced connection abort and bounded Tokio runtime shutdown).</li>
+<li><strong>Fails closed on mutating/admin/engine RPCs:</strong> Every single request and batch element is checked against a strict sorted allowlist of 42 read-only <code>eth_*</code>, <code>net_*</code>, and <code>web3_*</code> methods before dispatch. Transaction submission (<code>eth_sendRawTransaction</code>, <code>eth_sendTransaction</code>), stateful filter/subscription mutations (<code>eth_newFilter</code>, <code>eth_subscribe</code>, …), unbudgeted BAL regeneration (<code>eth_getBlockAccessList</code>), <code>engine_*</code>, <code>admin_*</code>, <code>debug_*</code>, <code>txpool_*</code>, and <code>testing_*</code> are rejected with JSON-RPC <code>-32601</code> (<code>Method not found</code>).</li>
+<li><strong>Atomically refreshes pinned snapshots (<code>--refresh-ms</code>):</strong> A lightweight read-only poller captures a zero-write fingerprint of the canonicalized target directory (<code>stat()</code>, <code>ethrexdb.dat</code> dual 4 KiB CoW root pages, <code>ethrexdb.code</code>, RocksDB <code>CURRENT</code> + active <code>MANIFEST-*</code> tail + sorted SST/WAL metadata, and <code>chain_history/manifest.bin</code>). When unchanged, idle polling causes zero DB reopens and zero cache churn. When an atomic snapshot symlink advances to a new immutable snapshot directory, the replica atomically reserves a live-DB slot (capped at 2 live instances including draining backends and cancelled opens), opens and verifies the candidate on a blocking worker (enforcing identical <code>chain_id</code>, identical verified genesis block #0, non-decreasing <code>block_number</code>, and post-open directory consistency), enforces a universal read-only canonical head visibility ceiling across all canonical block/body/transaction/safe/finalized lookups, atomically swaps <code>ArcSwap</code>, and offloads retired DB teardown onto blocking workers via <code>ActiveSnapshot::drop</code>.</li>
+</ol>
+<h2 id="building"><a class="header" href="#building">Building</a></h2>
+<p>Build with <code>EthrexDB</code> support enabled (required for <code>EthrexDB</code> datadirs):</p>
+<pre><code class="language-bash">cargo build --release -p ethrex-rpc-replica --features ethrexdb
+</code></pre>
+<p>For plain <code>RocksDB</code> datadirs without <code>EthrexDB</code>:</p>
+<pre><code class="language-bash">cargo build --release -p ethrex-rpc-replica
+</code></pre>
+<h2 id="usage"><a class="header" href="#usage">Usage</a></h2>
+<p>Launch multiple replicas pointing at the same read-only datadir (or an atomic snapshot symlink) on separate ports behind an HTTP load balancer (Nginx, HAProxy, Envoy):</p>
+<pre><code class="language-bash"># Replica 1
+ethrex-rpc-replica \
+  --datadir /mnt/nvme/ethrex-snapshot \
+  --http.addr 127.0.0.1 \
+  --http.port 8545 \
+  --storage-backend ethrexdb \
+  --refresh-ms 500
+
+# Replica 2 (sharing the exact same datadir via LOCK_SH)
+ethrex-rpc-replica \
+  --datadir /mnt/nvme/ethrex-snapshot \
+  --http.addr 127.0.0.1 \
+  --http.port 8546 \
+  --storage-backend ethrexdb \
+  --refresh-ms 500
+</code></pre>
+<h3 id="cli-options"><a class="header" href="#cli-options">CLI Options</a></h3>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Flag</th><th>Default</th><th>Description</th></tr>
+</thead>
+<tbody>
+<tr><td><code>--datadir &lt;PATH&gt;</code></td><td><em>(required)</em></td><td>Path to an existing Ethrex datadir (or symlink to a snapshot directory containing <code>.ethrex_datadir.lock</code>) to mount strictly read-only.</td></tr>
+<tr><td><code>--http.addr &lt;ADDRESS&gt;</code></td><td><code>127.0.0.1</code></td><td>Listening IP address for the HTTP JSON-RPC server.</td></tr>
+<tr><td><code>--http.port &lt;PORT&gt;</code></td><td><code>8545</code></td><td>Listening TCP port for the HTTP JSON-RPC server.</td></tr>
+<tr><td><code>--storage-backend &lt;BACKEND&gt;</code></td><td><code>auto</code></td><td>Enforce backend layout: <code>auto</code>, <code>ethrexdb</code>, or <code>rocksdb</code>. Fails closed on mismatch (refuses to mount an EthrexDB hybrid datadir as plain <code>rocksdb</code>).</td></tr>
+<tr><td><code>--refresh-ms &lt;MS&gt;</code></td><td><code>500</code></td><td>Polling cadence (ms) for zero-write datadir change detection; actual swap latency also includes candidate read-only open time. Set <code>0</code> to disable polling.</td></tr>
+<tr><td><code>--rpc-gas-cap &lt;GAS&gt;</code></td><td><code>50000000</code></td><td>Maximum gas cap for simulation calls (<code>eth_call</code>, <code>eth_estimateGas</code>, <code>eth_createAccessList</code>). Set <code>0</code> to disable the cap.</td></tr>
+<tr><td><code>--log.level &lt;LEVEL&gt;</code></td><td><code>info</code></td><td>Tracing filter level (<code>error</code>, <code>warn</code>, <code>info</code>, <code>debug</code>, <code>trace</code>).</td></tr>
+</tbody>
+</table>
+</div>
+<h3 id="health--readiness-endpoint"><a class="header" href="#health--readiness-endpoint">Health &amp; Readiness Endpoint</a></h3>
+<p>Each replica exposes <code>GET /health</code> returning <code>200 OK</code> with the pinned canonical head metadata and refresh health:</p>
+<pre><code class="language-json">{
+  "status": "ok",
+  "mode": "read-only-replica",
+  "chainId": 1,
+  "genesisHash": "0x...",
+  "blockNumber": 22000000,
+  "blockHash": "0x...",
+  "stateRoot": "0x...",
+  "backend": "ethrexdb",
+  "snapshotGeneration": 1,
+  "consecutiveRefreshFailures": 0
+}
+</code></pre>
+<p>If a background refresh attempt fails (for example, a transient lock, rollback attempt, or chain mismatch), the replica continues serving its pinned snapshot and reports <code>consecutiveRefreshFailures</code> and <code>lastRefreshError</code> on <code>GET /health</code>.</p>
+<h2 id="stage-1-deployment-pattern-vs-stage-2-live-writer-cow-coordination"><a class="header" href="#stage-1-deployment-pattern-vs-stage-2-live-writer-cow-coordination">Stage 1 Deployment Pattern vs. Stage 2 Live-Writer CoW Coordination</a></h2>
+<h3 id="stage-1-available-today--mutual-exclusion-protected"><a class="header" href="#stage-1-available-today--mutual-exclusion-protected">Stage 1 (Available Today — Mutual-Exclusion Protected)</a></h3>
+<p>In Stage 1, <code>.ethrex_datadir.lock</code> enforces strict <code>LOCK_EX</code> (writer) vs. <code>LOCK_SH</code> (read-only replicas) mutual exclusion:</p>
+<ul>
+<li><strong>N replicas can mount the same stopped datadir or copy-on-write filesystem snapshot (ZFS / LVM / Btrfs / XFS reflink) simultaneously</strong> via <code>LOCK_SH</code> with zero replica-side writes.</li>
+<li><strong>Snapshot prerequisites:</strong> To guarantee zero writes during replica startup, the mounted snapshot directory must already contain <code>.ethrex_datadir.lock</code> as a regular file (all writer-initialized Ethrex datadirs include it; if publishing a custom checkpoint directory that omits it, pre-create an empty <code>.ethrex_datadir.lock</code> before exposing the snapshot to replicas). Coordination via <code>.ethrex_datadir.lock</code> assumes participating <code>ethrex</code> writers that honor <code>LOCK_EX</code>. Also note that if the source node persisted an external <code>CodeSlab</code> path outside the datadir, filesystem snapshots must keep that external slab self-contained or immutable (default datadir-managed <code>ethrexdb.code</code> is already self-contained inside the datadir). Filesystem-level CoW snapshots (ZFS/LVM/reflink) avoid duplicating <code>ethrexdb.dat</code>, whereas <code>Store::create_checkpoint</code> on hybrid datadirs copies state/code files.</li>
+<li><strong>Zero-downtime head updates via atomic symlink swap:</strong> Publish each new immutable snapshot directory (e.g., <code>/mnt/nvme/snapshots/block_N</code>), atomically flip a symlink (<code>ln -s</code> + <code>mv -T</code> / <code>rename</code> <code>active.next -&gt; active</code>), and all running <code>ethrex-rpc-replica</code> instances pointing at <code>--datadir /mnt/nvme/active</code> detect the new target on their next <code>--refresh-ms</code> poll, verify chain ID, genesis hash, and non-decreasing block height (same-height reorgs are accepted; rollbacks to strictly lower block heights are rejected), atomically swap <code>ArcSwap</code>, and release the previous directory’s <code>LOCK_SH</code> once in-flight queries finish.</li>
+</ul>
+<h3 id="stage-2-planned-in-ethrexdb--live-single-directory-cow-reader-epochs"><a class="header" href="#stage-2-planned-in-ethrexdb--live-single-directory-cow-reader-epochs">Stage 2 (Planned in <code>ethrexdb</code> — Live Single-Directory CoW Reader Epochs)</a></h3>
+<p>Directly sharing a <strong>live, actively writing</strong> <code>EthrexDB</code> directory without a snapshot/symlink indirection requires bounded <strong>CoW reader-epoch coordination</strong> inside <code>ethrexdb</code> (a shared-memory reader slot table with stale-PID reaping and max-pin TTL so the writer’s page allocator never reclaims a freed 4 KiB page while any replica holds a query pinned to <code>generation - k</code>). Until Stage 2 lands in <code>ethrexdb</code>, Stage 1 intentionally fails closed whenever a live writer holds <code>LOCK_EX</code> on the same directory so replicas can never observe torn or recycled pages.</p>
 <div style="break-before: page; page-break-before: always;"></div><link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.4/dist/katex.min.css">
 <h1 id="monitoring-and-metrics"><a class="header" href="#monitoring-and-metrics">Monitoring and Metrics</a></h1>
 <p>Ethrex exposes metrics in Prometheus format on port <code>9090</code> by default. But the easiest way to monitor your node is to use the provided Docker Compose stack, which includes Prometheus and Grafana preconfigured. For that we are currently using port <code>3701</code>, this will match the default in the future but for now if running the containers we expected to have the ethrex metrics exposed on port <code>3701</code>.</p>
@@ -8145,7 +8224,7 @@ For comprehensive details on the internals of the prover, see <a href="#ethrex-p
 <div style="break-before: page; page-break-before: always;"></div><link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.4/dist/katex.min.css">
 <h1 id="tdx-execution-module"><a class="header" href="#tdx-execution-module">TDX execution module</a></h1>
 <p>This document has documentation related to proving ethrex blocks using TDX.</p>
-<h2 id="usage"><a class="header" href="#usage">Usage</a></h2>
+<h2 id="usage-1"><a class="header" href="#usage-1">Usage</a></h2>
 <blockquote class="blockquote-tag blockquote-tag-note">
 <p class="blockquote-tag-title"><svg viewbox="0 0 16 16" width="18" height="18"><path d="M0 8a8 8 0 1 1 16 0A8 8 0 0 1 0 8Zm8-6.5a6.5 6.5 0 1 0 0 13 6.5 6.5 0 0 0 0-13ZM6.5 7.75A.75.75 0 0 1 7.25 7h1a.75.75 0 0 1 .75.75v2.75h.25a.75.75 0 0 1 0 1.5h-2a.75.75 0 0 1 0-1.5h.25v-2h-.25a.75.75 0 0 1-.75-.75ZM8 6a1 1 0 1 1 0-2 1 1 0 0 1 0 2Z"></path></svg>Note</p>
 <ul>
@@ -15520,7 +15599,7 @@ ethrex repl -e https://eth.llamarpc.com
 # Execute a single command and exit
 ethrex repl -x "eth.blockNumber"
 </code></pre>
-<h2 id="cli-options"><a class="header" href="#cli-options">CLI Options</a></h2>
+<h2 id="cli-options-1"><a class="header" href="#cli-options-1">CLI Options</a></h2>
 <pre><code>ethrex repl [OPTIONS]
 
 Options:
