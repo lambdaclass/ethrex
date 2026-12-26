@@ -1,15 +1,15 @@
 # Horizontal Read-Only RPC Scaling (`ethrex-rpc-replica`)
 
-`ethrex-rpc-replica` runs multiple lightweight, strictly read-only JSON-RPC server processes against a **shared on-disk `EthrexDB` (or `RocksDB`) datadir** so read RPC traffic can scale horizontally across worker processes without duplicating P2P, Auth-RPC, or block-validation loops.
+`ethrex-rpc-replica` runs multiple lightweight, strictly read-only JSON-RPC server processes against a **shared on-disk `EthrexDB` datadir** so read RPC traffic can scale horizontally across worker processes without duplicating P2P, Auth-RPC, or block-validation loops.
 
 ## Architecture (Stage 1)
 
 Each `ethrex-rpc-replica` process:
 
-1. **Mounts the datadir strictly read-only (`LOCK_SH`, no lock creation):** Resolves `--datadir` to a concrete immutable target directory and opens storage through `Store::open_read_only_strict_with_config`, which opens `.ethrex_datadir.lock` strictly `O_RDONLY`, verifies regular-file and directory `(dev, ino)` identity before and after acquiring `LOCK_SH`, and never falls back to creating `.ethrex_datadir.lock`. Replicas spawn zero writer, executor, witness, mempool-prewarm, P2P, or Auth-RPC threads, and multiple replica processes can mount the exact same snapshot directory concurrently. (Because the upstream `rocksdb` Rust binding internally calls `fs::create_dir_all(&path)` when opening read-only CFs, snapshot target directories should remain immutable — or be mounted read-only — rather than removed/renamed out from under an opening replica; rotate snapshots via atomic symlink swaps over immutable target directories.)
+1. **Mounts the datadir strictly read-only (`LOCK_SH`, no lock creation):** Resolves `--datadir` to a concrete immutable target directory and opens storage through `Store::open_read_only_strict_with_config`, which opens `.ethrex_datadir.lock` strictly `O_RDONLY`, verifies regular-file and directory `(dev, ino)` identity before and after acquiring `LOCK_SH`, and never falls back to creating `.ethrex_datadir.lock`. Replicas spawn zero writer, executor, witness, mempool-prewarm, P2P, or Auth-RPC threads, and multiple replica processes can mount the exact same snapshot directory concurrently. Rotate immutable snapshots by atomically replacing a symlink.
 2. **Reuses Ethrex's zero-clone HTTP fast path:** Parses UTF-8 JSON bodies and validates batch limits *before* pinning the active snapshot (returning `-32700` with `id: null` on invalid JSON syntax/structure), then loads `Arc<ActiveSnapshot>` wait-free via `ArcSwap` directly into `ethrex-rpc`'s `dispatch_public_request` pipeline (HTTP/1.1 + cleartext HTTP/2 auto-detect, `TCP_NODELAY`, direct response serialization, bounded batch concurrency, and shared-deadline `SIGINT`/`SIGTERM` draining with forced connection abort and bounded Tokio runtime shutdown).
 3. **Fails closed on mutating/admin/engine RPCs:** Every single request and batch element is checked against a strict sorted allowlist of 42 read-only `eth_*`, `net_*`, and `web3_*` methods before dispatch. Transaction submission (`eth_sendRawTransaction`, `eth_sendTransaction`), stateful filter/subscription mutations (`eth_newFilter`, `eth_subscribe`, ...), unbudgeted BAL regeneration (`eth_getBlockAccessList`), `engine_*`, `admin_*`, `debug_*`, `txpool_*`, and `testing_*` are rejected with JSON-RPC `-32601` (`Method not found`).
-4. **Atomically refreshes pinned snapshots (`--refresh-ms`):** A lightweight read-only poller captures a zero-write fingerprint of the canonicalized target directory (`stat()`, `ethrexdb.dat` dual 4 KiB CoW root pages, `ethrexdb.code`, RocksDB `CURRENT` + active `MANIFEST-*` tail + sorted SST/WAL metadata, and `chain_history/manifest.bin`). When unchanged, idle polling causes zero DB reopens and zero cache churn. When an atomic snapshot symlink advances to a new immutable snapshot directory, the replica atomically reserves a live-DB slot (capped at 2 live instances including draining backends and cancelled opens), opens and verifies the candidate on a blocking worker (enforcing identical `chain_id`, identical verified genesis block #0, non-decreasing `block_number`, and post-open directory consistency), enforces a universal read-only canonical head visibility ceiling across all canonical block/body/transaction/safe/finalized lookups, atomically swaps `ArcSwap`, and offloads retired DB teardown onto blocking workers via `ActiveSnapshot::drop`.
+4. **Atomically refreshes pinned snapshots (`--refresh-ms`):** A lightweight read-only poller captures a zero-write fingerprint of the canonicalized target directory (`stat()`, `ethrexdb.dat` dual 4 KiB CoW root pages, `ethrexdb.code`, the history manifest tail and sorted history file metadata). When unchanged, idle polling causes zero DB reopens and zero cache churn. When an atomic snapshot symlink advances to a new immutable snapshot directory, the replica atomically reserves a live-DB slot (capped at 2 live instances including draining backends and cancelled opens), opens and verifies the candidate on a blocking worker (enforcing identical `chain_id`, identical verified genesis block #0, non-decreasing `block_number`, and post-open directory consistency), enforces a universal read-only canonical head visibility ceiling across all canonical block/body/transaction/safe/finalized lookups, atomically swaps `ArcSwap`, and offloads retired DB teardown onto blocking workers via `ActiveSnapshot::drop`.
 
 ## Building
 
@@ -17,12 +17,6 @@ Build with `EthrexDB` support enabled (required for `EthrexDB` datadirs):
 
 ```bash
 cargo build --release -p ethrex-rpc-replica --features ethrexdb
-```
-
-For plain `RocksDB` datadirs without `EthrexDB`:
-
-```bash
-cargo build --release -p ethrex-rpc-replica
 ```
 
 ## Usage
@@ -54,7 +48,7 @@ ethrex-rpc-replica \
 | `--datadir <PATH>` | *(required)* | Path to an existing Ethrex datadir (or symlink to a snapshot directory containing `.ethrex_datadir.lock`) to mount strictly read-only. |
 | `--http.addr <ADDRESS>` | `127.0.0.1` | Listening IP address for the HTTP JSON-RPC server. |
 | `--http.port <PORT>` | `8545` | Listening TCP port for the HTTP JSON-RPC server. |
-| `--storage-backend <BACKEND>` | `auto` | Enforce backend layout: `auto`, `ethrexdb`, or `rocksdb`. Fails closed on mismatch (refuses to mount an EthrexDB hybrid datadir as plain `rocksdb`). |
+| `--storage-backend <BACKEND>` | `auto` | Accepts `auto`, `ethrexdb-pure` or `ethrexdb`. Rejects legacy or mixed directories. |
 | `--refresh-ms <MS>` | `500` | Polling cadence (ms) for zero-write datadir change detection; actual swap latency also includes candidate read-only open time. Set `0` to disable polling. |
 | `--rpc-gas-cap <GAS>` | `50000000` | Maximum gas cap for simulation calls (`eth_call`, `eth_estimateGas`, `eth_createAccessList`). Set `0` to disable the cap. |
 | `--log.level <LEVEL>` | `info` | Tracing filter level (`error`, `warn`, `info`, `debug`, `trace`). |

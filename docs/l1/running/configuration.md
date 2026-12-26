@@ -36,7 +36,7 @@ When `--config` is omitted, existing valid CLI and environment-variable invocati
 | --- | --- | --- |
 | `[node]` | `network`, `datadir`, `dev`, `log_level`, `log_color`, `log_dir`, `no_migrate`, `skip_genesis_validation`, `precompute_witnesses`, `max_reorg_depth` | Also includes benchmarking/debug toggles (`no_precompile_cache`, `no_bal_*`). |
 | `[mempool]` | `max_size`, `min_tip`, `private`, `price_bump`, `blob_price_bump`, `gap_admit_occupancy_threshold`, `max_queued_txs_per_account` | `gap_admit_occupancy_threshold` must be in `0..=100`. |
-| `[storage]` | `backend`, `rocksdb_block_cache_size`, `code_cache_size` | `backend` accepts `"ethrexdb"`, `"ethrexdb-pure"` (opt-in zero-RocksDB pure-Rust; pins `snap_version = "auto"` to `snap/1` and rejects explicit `"2"`), or `"rocksdb"`; see [Storage backend](#storage-backend). |
+| `[storage]` | `backend`, `history_cache_size`, `code_cache_size` | Persistent storage defaults to `"ethrexdb-pure"`. See [Storage backend](#storage-backend). |
 | `[storage.ethrexdb]` | `cache_bytes`, `workers`, `io_backend`, `direct_io`, `code_slab`, `code_slab_path`, `lidx`, `auto_sflt`, `sflt_path`, `pin_base_snapshot`, `flat_cache_mib`, `tight_stream`, `ira_arena` | Overridden by explicit `ETHREXDB_*` / `ETHREX_IRA_ARENA` env vars; `io_backend` accepts `"posix"`, `"uring-buffered"`, or `"uring-direct"`. |
 | `[storage.self_heal]` | `auto_reset_on_mismatch`, `auto_reset_on_corrupt`, `max_boot_failures`, `data_epoch` | Overridden by explicit `ETHREX_AUTO_RESET_*` / `ETHREX_MAX_BOOT_FAILURES` / `ETHREX_DATA_EPOCH` env vars; `max_boot_failures >= 1`. |
 | `[sync]` | `mode`, `snap_version`, `history_chain`, `history_transactions` | `snap_version` accepts `"auto"` (default), `"1"`, or `"2"`, and is overridden by `--snap-version` / `ETHREX_SNAP_VERSION`; `history_chain` accepts `"off"`, `"postmerge"`, `"all"`, or a block number. |
@@ -63,43 +63,41 @@ ethrex --syncmode <mode>
 
 ## Storage backend
 
-ethrex has two storage backends: **EthrexDB v6** and **RocksDB**. `--storage-backend` (or `[storage] backend` in `ethrex.toml`) selects one. When it is omitted, the datadir decides:
+The default persistent engine is `ethrexdb-pure`. The `ethrexdb` spelling selects the same engine.
+An on-disk node keeps inline-Merkle state in `ethrexdb.dat`, bytecode in CodeSlab by default,
+and canonical chain history in `chain_history/`. Keep these files together when taking a checkpoint.
+Use `ethrex doctor` to check the directory before starting the writer.
 
-| Datadir | Backend used when `--storage-backend` is omitted |
-| --- | --- |
-| Empty, `--syncmode snap`, Linux L1 release binary or Docker image | EthrexDB v6 |
-| Empty, any other case (`--syncmode full`, `--dev`, L2, macOS, builds without `--features ethrexdb`) | RocksDB |
-| Existing RocksDB datadir | RocksDB, opened in place |
-| Existing EthrexDB datadir | EthrexDB v6, opened in place (needs a build with `--features ethrexdb`) |
+Set `--history.cache-size`, `ETHREX_HISTORY_CACHE_SIZE`, or `[storage] history_cache_size` in bytes.
+The default request is 32 MiB. The segment value cache and decoded SST cache apply their own
+limits to this setting. The SST cache is capped at 16 MiB. The history cache metrics report the
+combined usage and capacity of both caches.
 
-An existing database is never replaced just because the default for new datadirs changed. `ethrex doctor` shows the backend a node would use, and whether it would refuse to start or reset the datadir, without touching it.
+For snap sync, use `--snap-version auto` or `1`. Persistent nodes select snap/1 because snap/2
+staging currently holds the download in memory. Inline nodes can serve bytecode and block access
+lists. They return empty account ranges, storage ranges and trie node responses to snap peers.
 
 ### Upgrading from v34
 
-Replace the binary or the image and restart. A v34 datadir uses RocksDB and v35 opens it in place: nothing is deleted and there is no resync. At startup a snap-sync node logs a warning that the datadir stays on RocksDB. To keep RocksDB without the warning, set `--storage-backend rocksdb`.
+Use a fresh datadir and resync if the old directory contains RocksDB files. This includes older
+hybrid installations that already have an `ethrexdb.dat` file. Switching flags cannot convert
+that history. Keep the original directory for rollback with the matching older binary.
+Preserve the node key and JWT secret when moving to the new directory. Never mix files from
+different checkpoints.
 
-Moving to EthrexDB v6 is optional and always means a new snap sync, because the two formats are not converted. Choose one:
+### Optional L2 sequencer journal
 
-- **New datadir (keeps the old one as a fallback):** start with an empty `--datadir`. Copy `node.key` and the JWT secret first if you want to keep the node identity.
-- **Same datadir:** start once with `ETHREX_AUTO_RESET_ON_MISMATCH=1` (or `auto_reset_on_mismatch = true` under `[storage.self_heal]`). This deletes the RocksDB database, keeps `jwt.hex`, `node.key`, `nodekey`, `node_config.json`, peers and logs, and snap-syncs into EthrexDB v6. If the process is killed halfway, the next start with the same settings finishes the reset. Remove the setting afterwards.
+For a persistent standard L2 sequencer with SQL rollup storage, set
+`ETHREX_L2_BLOCK_JOURNAL=create` to initialize `ethrexdb.journal`. On subsequent starts,
+use `existing` to require the file. When unset, the node opens a journal if present and runs
+without one otherwise. Back up the journal and rollup database along with the chain.
 
-`--storage-backend ethrexdb` over a RocksDB datadir, without that setting, is refused with an error and changes nothing.
-
-Full-sync datadirs, archive nodes included, are never reset automatically, not even with `ETHREX_AUTO_RESET_ON_MISMATCH=1`. This applies when starting with `--syncmode full`, and when starting with `--syncmode snap` on a datadir that is known to be a full-sync one:
-
-- v35 or later has opened it with `--syncmode full`, which records the mode in the datadir.
-- It has no recorded mode, as v34 leaves it, and it stores the body of block 1. Full sync downloads every block body from block 1, and snap sync only those from its pivot block on. A snap-synced datadir has it too once the [history backfill](../fundamentals/history_backfill.md) has reached block 1, so it is also protected.
-
-To migrate a protected datadir, use an empty `--datadir` or run `ethrex removedb`.
-
-> **Not detected:** a v34 datadir that started with a snap sync, did not backfill block 1, and later ran with `--syncmode full`. On mainnet this is every v34 full-mode datadir, because full sync cannot start from genesis there and the backfill stops at the Byzantium block. On Sepolia it is every one without a complete backfill. Start v35 once with `--syncmode full` to record the mode, and do not combine `--syncmode snap` with `ETHREX_AUTO_RESET_ON_MISMATCH=1` before that.
-
-### Rolling back to v34
-
-- **RocksDB datadir:** v34.0.0 opens it again. Its schema version does not change.
-- **EthrexDB datadir:** v34.0.0 cannot read it and refuses to start (`IncompatibleDBVersion`): the database "was written by a newer ethrex (schema v5) than this binary supports (schema v4)". The datadir is left untouched, so going back to v35 resumes where it left off. To run v34, use an empty datadir and resync, or restore a RocksDB backup made before migrating.
-
-The v35.0.0 release candidates marked EthrexDB datadirs with the RocksDB schema version, 4. The first start of a later version changes it to 5 in place, without a resync. After that the release candidates refuse the datadir too.
+The sequencer saves the fee configuration and rollup data, syncs the signed block to the
+journal, then publishes fork choice. Startup checks the database identity and lineage and
+replays pending blocks with their stored fee configurations before serving RPC. Missing fee
+data stops startup. Pruning keeps entries needed by the fallback checkpoint. The journal
+does not cover the separate native-rollup producer. Destructive batch reverts refuse a
+journaled directory or a target below the available rollback floor.
 
 ### Automatic resets
 
@@ -108,7 +106,7 @@ These settings only act on a mismatch or on corruption. A datadir that matches i
 | Setting | Without it | With it |
 | --- | --- | --- |
 | `ETHREX_AUTO_RESET_ON_MISMATCH` / `auto_reset_on_mismatch` | A datadir whose backend differs is refused. The one automatic reset is a data-epoch change on an EthrexDB datadir, in a snap-sync node that omits `--storage-backend`. | `1`: delete the database and resync. `0`: always refuse. |
-| `ETHREX_DATA_EPOCH` / `data_epoch` | New EthrexDB datadirs are tagged with the epoch built into the binary. | A value that differs from the datadir's tag asks for a reset, and so does removing the setting on an EthrexDB datadir that was tagged with it. On a RocksDB datadir it also needs `ETHREX_AUTO_RESET_ON_MISMATCH=1`. |
+| `ETHREX_DATA_EPOCH` / `data_epoch` | New EthrexDB datadirs are tagged with the epoch built into the binary. | A value that differs from the datadir's tag asks for a reset, and so does removing the setting on an EthrexDB datadir that was tagged with it. |
 | `ETHREX_AUTO_RESET_ON_CORRUPT` / `auto_reset_on_corrupt` | On for snap-sync nodes on EthrexDB that omit `--storage-backend`, off otherwise. | `1`: delete a corrupt database and resync. `0`: refuse to start. |
 
 The Docker images set none of them.
@@ -187,7 +185,7 @@ ethrex doctor --datadir /var/lib/ethrex --json
 - **CPU & Memory**: `effective_fast_cpus()`, Linux affinity mask (`Cpus_allowed_list`), physical vs cgroup RAM, and `SIGMA`-class 32 GiB safety recommendations.
 - **Linux `io_uring`**: kernel `io_uring_disabled` sysctl and non-destructive ring availability probe (clean non-Linux fallback; hard error if config explicitly forces `uring-*` while unavailable).
 - **File Descriptor Limits**: soft/hard `RLIMIT_NOFILE` (warns when `< 4096` for Snap Sync).
-- **Datadir & Storage**: directory existence, read-only write-permission probe, free disk space (warns if `< 220 GiB` on Mainnet), and existing `ethrexdb.dat` / `.lidx` / `.sflt` / `ethrexdb.code` artifact presence. The config check reports the storage backend the node would use and warns when an existing RocksDB datadir stays on RocksDB.
+- **Datadir & Storage**: directory existence, read-only write-permission probe, free disk space (warns if `< 220 GiB` on Mainnet), and existing `ethrexdb.dat` / `.lidx` / `.sflt` / `ethrexdb.code` artifact presence. The config check reports the storage backend the node would use and flags incompatible legacy files.
 - **Config Validation**: full fail-closed `ethrex.toml` + effective option validation when `--config` is passed.
 - **Deprecated Env-Var Migration (`env`)**: detects any active legacy `ETHREXDB_*` / `ETHREX_AUTO_RESET_*` / `ETHREX_ROCKSDB_*` environment variables (warning-only, exit code `0`) and prints a copy-pasteable `ethrex.toml` migration snippet when any TOML-migrated variables are set (also exposed under `deprecated_env_vars` in `--json`).
 
@@ -226,7 +224,7 @@ ethrex doctor --datadir /var/lib/ethrex --json
 | `ETHREX_AUTO_RESET_ON_CORRUPT` | `[storage.self_heal]` `auto_reset_on_corrupt` | Boolean (`true` / `false`). |
 | `ETHREX_MAX_BOOT_FAILURES` | `[storage.self_heal]` `max_boot_failures` | Integer (`>= 1`). |
 | `ETHREX_DATA_EPOCH` | `[storage.self_heal]` `data_epoch` | Non-empty string tag; see [Automatic resets](#automatic-resets). |
-| `ETHREX_ROCKSDB_LOW_COMPACTION_PRIORITY`, `ETHREX_ROCKSDB_DIRECT_COMPACTION`, `ETHREX_ROCKSDB_STATISTICS`, `ETHREX_ROCKSDB_BLOCK_CACHE_ENTRY_CHARGE`, `ETHREX_ROCKSDB_RIBBON_FILTER` | *(none; removed with RocksDB)* | Legacy RocksDB tuning scheduled for retirement with RocksDB; switching an existing datadir to `[storage] backend = "ethrexdb"` requires a [fresh sync or an authorized reset](#upgrading-from-v34). |
+| `ETHREX_ROCKSDB_LOW_COMPACTION_PRIORITY`, `ETHREX_ROCKSDB_DIRECT_COMPACTION`, `ETHREX_ROCKSDB_STATISTICS`, `ETHREX_ROCKSDB_BLOCK_CACHE_ENTRY_CHARGE`, `ETHREX_ROCKSDB_RIBBON_FILTER` | *(none; removed with RocksDB)* | Ignored. See [Upgrading from v34](#upgrading-from-v34). |
 
 ## Operational Environment Variable Inventory & Migration Status
 
@@ -237,5 +235,5 @@ ethrex doctor --datadir /var/lib/ethrex --json
 | **CLI & runtime** | All CLI-backed `ETHREX_*` flags, `RAYON_NUM_THREADS`, `RAYON_RS_NUM_CPUS`, `TOKIO_WORKER_THREADS` | **Available in `ethrex.toml`** (`[node]`, `[mempool]`, `[storage]`, `[sync]`, `[p2p]`, `[rpc]`, `[metrics]`, `[stream]`, `[builder]`, `[runtime]`). Existing CLI-backed env vars remain first-class overrides (not deprecated). |
 | **EthrexDB storage tuning** | `ETHREXDB_CACHE_BYTES`, `ETHREXDB_WORKERS`, `ETHREXDB_IO_BACKEND`, `ETHREXDB_DIRECT_IO`, `ETHREXDB_CODE_SLAB`, `ETHREXDB_CODE_SLAB_PATH`, `ETHREXDB_LIDX`, `ETHREXDB_AUTO_SFLT`, `ETHREXDB_SFLT_PATH`, `ETHREXDB_PIN_BASE_SNAPSHOT`, `ETHREXDB_FLAT_CACHE_MIB`, `ETHREXDB_TIGHT_STREAM`, `ETHREX_IRA_ARENA` | **Deprecated in `v35.0.0`** (once-per-process warning + `ethrex doctor` migration snippet). Migrate to `[storage.ethrexdb]` in `ethrex.toml`. Legacy override precedence remains active for backward compatibility. |
 | **Fleet self-healing** | `ETHREX_AUTO_RESET_ON_MISMATCH`, `ETHREX_AUTO_RESET_ON_CORRUPT`, `ETHREX_MAX_BOOT_FAILURES`, `ETHREX_DATA_EPOCH` | **Deprecated in `v35.0.0`** (once-per-process warning + `ethrex doctor` migration snippet). Migrate to `[storage.self_heal]` in `ethrex.toml`. Legacy override precedence remains active for backward compatibility. |
-| **Legacy RocksDB tuning** | `ETHREX_ROCKSDB_LOW_COMPACTION_PRIORITY`, `ETHREX_ROCKSDB_DIRECT_COMPACTION`, `ETHREX_ROCKSDB_STATISTICS`, `ETHREX_ROCKSDB_BLOCK_CACHE_ENTRY_CHARGE`, `ETHREX_ROCKSDB_RIBBON_FILTER` | **Deprecated** (once-per-process warning + `ethrex doctor` notice); scheduled for retirement alongside RocksDB removal rather than adding new TOML surface. |
+| **Legacy RocksDB tuning** | `ETHREX_ROCKSDB_LOW_COMPACTION_PRIORITY`, `ETHREX_ROCKSDB_DIRECT_COMPACTION`, `ETHREX_ROCKSDB_STATISTICS`, `ETHREX_ROCKSDB_BLOCK_CACHE_ENTRY_CHARGE`, `ETHREX_ROCKSDB_RIBBON_FILTER` | **Deprecated** (once-per-process warning + `ethrex doctor` notice); ignored by EthrexDB. |
 | **System, release, diagnostic, & emergency escape hatches (keep as env)** | `RUST_LOG`, `ETHREX_CHANNEL`, `ETHREX_DISABLE_CPU_AFFINITY`, `ETHREX_GAS_DIAGNOSTICS`, `ETHREX_KECCAK64_STATS`, `ETHREX_IRA_TELEMETRY`, `ETHREXDB_M28_TELEMETRY`, `ETHREX_IMPORT_ALLOW_PARTIAL`, `ETHREX_STRICT_FKV_WIPE_CLEAN`, `ETHREX_VERIFY_V2_FINAL`, `ETHREX_STARTUP_REWIND_TO_DURABLE`, `SYNC_BLOCK_NUM`, `SKIP_START_SNAP_SYNC`, `ETHREX_FAILPOINT_REPORT`, `ETHREX_WATCHER_BRIDGE_ADDRESS`, `ETHREX_TDX_DEV_MODE` | Intentionally kept as environment variables (build/release promotion, one-shot recovery/diagnostics, or test harnesses; never trigger deprecation warnings). |

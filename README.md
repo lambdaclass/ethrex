@@ -63,7 +63,7 @@ Generic databases like RocksDB and MDBX don't understand Ethereum accounts, stor
 
 We built **[EthrexDB](https://github.com/lambdaclass/ethrexdb)** in pure Rust specifically for Ethereum:
 
-- **68% smaller live state:** Smart 4 KiB pages share contract prefixes across slots, shrinking live Mainnet state from **470 GiB (RocksDB) down to 148 GiB** (**~172 GiB** total full node today, heading toward ~130 GiB as we remove the last RocksDB history tables).
+- **68% smaller live state:** Smart 4 KiB pages share contract prefixes across slots, shrinking live Mainnet state from **470 GiB (RocksDB) down to 148 GiB**. The default chain history sidecar now uses pure Rust.
 - **Low, predictable RAM:** Runs comfortably in **4–8 GiB RAM** on a 6-core node, using exact-4 KiB slab frames to eliminate allocator memory waste (**−25%** page-cache RAM).
 - **Skips unnecessary disk reads:** An in-RAM storage filter rejects missing slots at millions of ops/sec without touching disk, while a compact leaf index jumps directly to the right 4 KiB page in one read.
 - **12×–15× faster cold disk batches:** In reproducible benchmarks against RocksDB, MDBX, and redb, EthrexDB hits **166,000 keys/s** on cold 64-key NVMe batches while computing full Ethereum Merkle roots.
