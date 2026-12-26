@@ -1,3 +1,5 @@
+#![recursion_limit = "256"]
+
 use ethrex::{
     cli::CLI,
     initializers::{init_l1, init_tracing},
