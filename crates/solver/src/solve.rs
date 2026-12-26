@@ -7,8 +7,9 @@ use std::{collections::BTreeMap, future::Future, time::Duration};
 
 /// How orders name ETH.
 const ETH: Address = H160([0xee; 20]);
-/// What settling one order takes besides the swap. An estimate, not measured yet.
-const SETTLE_GAS: u64 = 110_000;
+/// What settling one order takes besides the swap. Whole settlements run on mainnet's state took
+/// 95,000 to 130,000, depending on the tokens. Owners that are contracts can take more.
+const SETTLE_GAS: u64 = 120_000;
 /// How far above the reference prices a limit may be, in 1e-4. Those prices can be a little
 /// old.
 const MARGIN: u64 = 100;
@@ -469,13 +470,13 @@ mod tests {
         assert!(gives < wei() * 101);
         // The least that brings enough is 100.01.
         let least = ratio_up(pool.depth, wei() * 100, pool.depth - wei() * 100).unwrap();
-        let fee = U256::from(210_000) * U256::exp10(10);
+        let fee = U256::from(100_000 + SETTLE_GAS) * U256::exp10(10);
         assert!(gives >= least + fee && gives < least + fee + least / 50_000);
     }
 
     #[tokio::test]
     async fn leaves_orders_that_gas_or_the_limit_rule_out() {
-        // The pool gives 99.99 for 100, and the gas takes 0.0021 of that.
+        // The pool gives 99.99 for 100, and the gas takes 0.0022 of that.
         let near = wei() * 9_998 / 100;
         let orders = vec![
             order("0x01", "sell", wei() * 100, wei() * 100),
@@ -544,10 +545,10 @@ mod tests {
             }
         };
         assert_eq!(score(10_000).await, None);
-        // The gas is 0.0021.
+        // The gas is 0.0022.
         let (half, less) = score(2_500).await.unwrap();
         let (none, more) = score(0).await.unwrap();
-        assert_eq!((half, none), (wei() * 525 / 1_000_000, U256::zero()));
+        assert_eq!((half, none), (wei() * 550 / 1_000_000, U256::zero()));
         assert!(more > less);
     }
 

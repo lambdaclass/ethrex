@@ -25,9 +25,19 @@ Solutions found before the deadline are sent, less half a second (`--spare-ms`).
 
 - **It cannot settle yet.** The router is not audited and not deployed. Until it is, the solver answers with nothing, unless `--without-router` is given for tests.
 - Taking part takes CoW's approval, an identity check and a bond.
-- No settlement as a whole has been run, only the swap in it. The 110,000 gas for the rest of a settlement is an estimate.
+- It has not been run with CoW's driver, and nothing was sent to the chain. Whole settlements were only simulated, see below.
+- What an order asks to run before or after it (hooks) is left to the driver.
 - One order per solution. It does not match orders with each other, use the tokens in the settlement contract, or take flashloans.
 - It does not check that owners have the tokens.
+
+## Whole settlements
+
+On 26 December 2026 answers were turned into calls to CoW's settlement contract and run on a mainnet node, from the address of an approved solver, with the router's code put in place for the run.
+
+- 121 real signed orders settled, all sell orders. What the owner gave and got and the fee matched the answer to the unit in all of them. Most were run on the block before their real settlement, with routes from a few blocks later.
+- 66 made-up orders of $1,000 to $3 million, half of them buy orders, with a stand-in for the signature: all exact and within their limits.
+- In the last run, 95 of 113 settled. The others had been filled already, needed a hook or ETH wrapping that the test does not do, lacked the tokens, had moved in price by more than the 1% allowed, had a signature their contract refused, or needed state the node no longer had. In an earlier run orders that need a flash loan failed too, and two others for reasons that were not found. One of those two settled on a later try.
+- Settling took 95,000 to 130,000 gas besides the swap for most orders. The solver counts 120,000. Routes and runs on different blocks make some of these numbers less exact.
 
 ## Against the winners
 
