@@ -62,6 +62,11 @@ use crate::api::{
     StorageWriteBatch,
 };
 use crate::backend::chain_history::ChainHistoryStore;
+use crate::backend::pure_rust_index::{
+    DEFAULT_SST_BLOCK_CACHE_BYTES, SST_TARGET_FILE_BYTES, SstEntry, SstMergeIter, SstMeta,
+    SstReaderPool, is_key_in_range_deletes, sst_filename, table_last_live_key,
+    verify_sst_file_footer, write_chunked_ssts,
+};
 use crate::error::StoreError;
 use crate::store::{RocksDbNativeLockGuard, acquire_rocksdb_native_lock_guard};
 
@@ -86,12 +91,13 @@ const SEGMENT_RECORD_HEADER_LEN: usize = 12; // magic(4) + len(4) + crc32c(4)
 const WAL_MAGIC: [u8; 4] = *b"WAL1";
 const WAL_FRAME_HEADER_LEN: usize = 12; // magic(4) + payload_len(4) + payload_crc32c(4)
 const MANIFEST_MAGIC: [u8; 4] = *b"EDBM";
-const MANIFEST_VERSION: u32 = 2; // v2 binds ValueLoc.crc32c
+const MANIFEST_VERSION_V2: u32 = 2; // v2 binds ValueLoc.crc32c (in-memory BTreeMap only)
+const MANIFEST_VERSION: u32 = 3; // v3 adds disk-backed immutable idx-*.sst descriptors + range_deletes
 
 /// Values `<= 64` bytes are stored inline in WAL/manifest (zero extra disk seek for small
 /// metadata, `canonical_block_hashes`, and `block_numbers`); larger values go into cold
 /// append-only segments so cold payloads stay off the heap.
-const INLINE_VALUE_THRESHOLD: usize = 64;
+pub(super) const INLINE_VALUE_THRESHOLD: usize = 64;
 
 /// Default rotation size for active cold value segments (256 MiB).
 const DEFAULT_SEGMENT_ROTATE_BYTES: u64 = 256 * 1024 * 1024;
@@ -99,8 +105,15 @@ const DEFAULT_SEGMENT_ROTATE_BYTES: u64 = 256 * 1024 * 1024;
 /// Compact manifest & rotate WAL once uncompacted WAL exceeds 32 MiB.
 const WAL_COMPACT_THRESHOLD_BYTES: u64 = 32 * 1024 * 1024;
 
+/// Flush a table's in-memory delta to an immutable `idx-NNNNNN.sst` file once it reaches this
+/// many entries (eliminating unbounded heap & `manifest.bin` growth on archival histories).
+const DEFAULT_SST_FLUSH_THRESHOLD_ENTRIES: usize = 4_096;
+
+/// Trigger streaming k-way L0 -> base SST compaction once a table accumulates this many SSTs.
+const MAX_L0_SSTS: usize = 4;
+
 /// Explicit safety caps enforced identically on BOTH write and read paths.
-const MAX_RECORD_VALUE_BYTES: u32 = 64 * 1024 * 1024;
+pub(super) const MAX_RECORD_VALUE_BYTES: u32 = 64 * 1024 * 1024;
 const MAX_WAL_FILE_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_MANIFEST_FILE_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_WAL_OPS_PER_FRAME: usize = 1_000_000;
@@ -126,6 +139,7 @@ const WAL_OP_SYNC_BARRIER: u8 = 6;
 
 const ENTRY_TAG_INLINE: u8 = 1;
 const ENTRY_TAG_SEGMENT: u8 = 2;
+const ENTRY_TAG_TOMBSTONE: u8 = 3;
 
 /// Number of persistent tables stored by `EthrexDbChainHistory`:
 /// 8 `CHAIN_HISTORY_TABLES` + 7 `SIDECAR_METADATA_TABLES` + 2 `CODE_TABLES_WITH_LEGACY_FALLBACK`.
@@ -210,6 +224,21 @@ pub(crate) fn crc32c(data: &[u8]) -> u32 {
     crc32c_update(0, data)
 }
 
+/// Safe positional `pread` helper shared with `pure_rust_index` (zero `unsafe`).
+pub(super) fn pread_exact_at(file: &File, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        file.read_exact_at(buf, offset)
+    }
+    #[cfg(not(unix))]
+    {
+        let mut cloned = file.try_clone()?;
+        cloned.seek(SeekFrom::Start(offset))?;
+        cloned.read_exact(buf)
+    }
+}
+
 /// Streaming writer that computes Castagnoli CRC32C incrementally and enforces an exact byte
 /// budget BEFORE finalizing so the writer can never publish a manifest recovery would reject.
 struct Crc32cWriter<W: Write> {
@@ -267,15 +296,15 @@ impl<W: Write> Crc32cWriter<W> {
 /// binding the expected payload `crc32c` so replacing a segment with another valid record of
 /// identical length is always detected.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-struct ValueLoc {
-    seg_id: u32,
-    offset: u64,
-    len: u32,
-    crc32c: u32,
+pub(super) struct ValueLoc {
+    pub(super) seg_id: u32,
+    pub(super) offset: u64,
+    pub(super) len: u32,
+    pub(super) crc32c: u32,
 }
 
 impl ValueLoc {
-    fn record_end(&self) -> Option<u64> {
+    pub(super) fn record_end(&self) -> Option<u64> {
         self.offset
             .checked_add(SEGMENT_RECORD_HEADER_LEN as u64)
             .and_then(|v| v.checked_add(u64::from(self.len)))
@@ -285,26 +314,114 @@ impl ValueLoc {
 /// Indexed value entry: tiny values (`<= 64 B`) stay inline; larger cold values store only
 /// a 20-byte [`ValueLoc`] pointer to `seg-NNNNNN.dat`.
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum StoredEntry {
+pub(super) enum StoredEntry {
     Inline(Box<[u8]>),
     Segment(ValueLoc),
 }
 
-type TableMap = BTreeMap<Box<[u8]>, StoredEntry>;
+/// Two-tier persistent table index:
+/// - `mem`: bounded recent delta (`Inline` | `Segment` | `Tombstone`), flushed to `idx-*.sst`
+///   during manifest compaction once it grows past `sst_flush_threshold_entries`.
+/// - `range_deletes`: disjoint half-open intervals `[start, end)` shadowing older keys in `ssts`
+///   for keys not subsequently re-inserted into `mem`. Cleared during k-way SST compaction.
+/// - `ssts`: immutable disk-backed `idx-NNNNNN.sst` files ordered newest-to-oldest.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct TableIndex {
+    mem: BTreeMap<Box<[u8]>, SstEntry>,
+    range_deletes: BTreeMap<Vec<u8>, Vec<u8>>,
+    ssts: Vec<Arc<SstMeta>>,
+}
 
-/// Base serialized byte size of an empty `manifest.bin`:
-/// header (32B) + `NUM_STORED_TABLES` * 8B table counts + trailing CRC32C (4B).
-const MANIFEST_BASE_BYTES: u64 = 32 + (NUM_STORED_TABLES as u64) * 8 + 4;
+impl TableIndex {
+    fn lookup(
+        &self,
+        key: &[u8],
+        sst_pool: &SstReaderPool,
+        fill_cache: bool,
+    ) -> Result<Option<StoredEntry>, StoreError> {
+        if let Some(entry) = self.mem.get(key) {
+            return Ok(entry.clone().into_stored());
+        }
+        if self.ssts.is_empty() {
+            return Ok(None);
+        }
+        if is_key_in_range_deletes(&self.range_deletes, key) {
+            return Ok(None);
+        }
+        for sst in &self.ssts {
+            if let Some(entry) = sst_pool.get(sst, key, fill_cache)? {
+                return Ok(entry.into_stored());
+            }
+        }
+        Ok(None)
+    }
+
+    fn first_live_key(&self, sst_pool: &Arc<SstReaderPool>) -> Result<Option<Vec<u8>>, StoreError> {
+        if self.ssts.is_empty() {
+            return Ok(self
+                .mem
+                .iter()
+                .find(|(_, e)| !matches!(e, SstEntry::Tombstone))
+                .map(|(k, _)| k.to_vec()));
+        }
+        let mem_entries: Vec<(Box<[u8]>, SstEntry)> = self
+            .mem
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let mut iter = SstMergeIter::new(
+            mem_entries,
+            self.range_deletes.clone(),
+            &self.ssts,
+            sst_pool,
+            None,
+            false,
+            true,
+        )?;
+        Ok(iter.next_entry()?.map(|(k, _)| k.to_vec()))
+    }
+
+    fn last_live_key(&self, sst_pool: &Arc<SstReaderPool>) -> Result<Option<Vec<u8>>, StoreError> {
+        table_last_live_key(&self.mem, &self.range_deletes, &self.ssts, sst_pool)
+    }
+
+    fn has_live_entries(&self, sst_pool: &Arc<SstReaderPool>) -> Result<bool, StoreError> {
+        if self.ssts.is_empty() {
+            return Ok(self.mem.values().any(|e| !matches!(e, SstEntry::Tombstone)));
+        }
+        Ok(self.first_live_key(sst_pool)?.is_some())
+    }
+
+    fn recompute_manifest_bytes(&self) -> u64 {
+        let mut total = 0u64;
+        for (k, e) in &self.mem {
+            total = total.saturating_add(entry_manifest_bytes(k.len(), e));
+        }
+        for (s, e) in &self.range_deletes {
+            total = total.saturating_add(range_delete_manifest_bytes(s, e));
+        }
+        for sst in &self.ssts {
+            total = total.saturating_add(sst.serialized_bytes());
+        }
+        total
+    }
+}
+
+/// Base serialized byte size of an empty `manifest.bin` v3:
+/// header (40B: magic+ver+next_wal+next_seq+active_seg+num_tables+next_sst_id)
+/// + `NUM_STORED_TABLES` * 16B per-table counts (`mem_count:u64 + range_del_count:u32 + sst_count:u32`)
+/// + trailing CRC32C (4B).
+const MANIFEST_BASE_BYTES: u64 = 40 + (NUM_STORED_TABLES as u64) * 16 + 4;
 
 /// Immutable MVCC snapshot of all persistent table indexes.
 ///
-/// Each table is wrapped in its own `Arc<TableMap>` so `begin_snapshot_read()` clones only 17
+/// Each table is wrapped in its own `Arc<TableIndex>` so `begin_snapshot_read()` clones only 17
 /// `Arc` pointers (~50 ns) and commits mutate untouched tables with zero cloning (and mutate
 /// touched tables in place whenever no active snapshot shares that table's `Arc`).
 #[derive(Clone, Debug)]
 struct IndexState {
-    tables: [Arc<TableMap>; NUM_STORED_TABLES],
-    /// Exact serialized byte contribution of each table to `manifest.bin`, maintained
+    tables: [Arc<TableIndex>; NUM_STORED_TABLES],
+    /// Exact serialized byte contribution of each table to `manifest.bin` v3, maintained
     /// incrementally so commit preflight is O(batch) instead of O(total keys).
     table_manifest_bytes: [u64; NUM_STORED_TABLES],
 }
@@ -312,18 +429,24 @@ struct IndexState {
 impl Default for IndexState {
     fn default() -> Self {
         Self {
-            tables: std::array::from_fn(|_| Arc::new(BTreeMap::new())),
+            tables: std::array::from_fn(|_| Arc::new(TableIndex::default())),
             table_manifest_bytes: [0u64; NUM_STORED_TABLES],
         }
     }
 }
 
 #[inline]
-fn entry_manifest_bytes(key_len: usize, entry: &StoredEntry) -> u64 {
+fn entry_manifest_bytes(key_len: usize, entry: &SstEntry) -> u64 {
     match entry {
-        StoredEntry::Inline(v) => 9u64 + (key_len as u64) + (v.len() as u64),
-        StoredEntry::Segment(_) => 25u64 + (key_len as u64),
+        SstEntry::Inline(v) => 9u64 + (key_len as u64) + (v.len() as u64),
+        SstEntry::Segment(_) => 25u64 + (key_len as u64),
+        SstEntry::Tombstone => 5u64 + (key_len as u64),
     }
+}
+
+#[inline]
+fn range_delete_manifest_bytes(start: &[u8], end: &[u8]) -> u64 {
+    8u64 + (start.len() as u64) + (end.len() as u64)
 }
 
 #[inline]
@@ -355,7 +478,7 @@ struct ReadSegment {
 /// hard-link/copy operates strictly relative to the pinned directory inode — completely immune to
 /// concurrent directory substitution.
 #[derive(Clone)]
-struct HistoryDirHandle {
+pub(super) struct HistoryDirHandle {
     path: PathBuf,
     #[cfg(unix)]
     dir_fd: Arc<rustix::fd::OwnedFd>,
@@ -456,7 +579,7 @@ impl HistoryDirHandle {
         &self.path
     }
 
-    fn entry_display(&self, name: &str) -> PathBuf {
+    pub(super) fn entry_display(&self, name: &str) -> PathBuf {
         self.path.join(name)
     }
 
@@ -481,7 +604,7 @@ impl HistoryDirHandle {
         }
     }
 
-    fn create_new_rw(&self, name: &str) -> Result<File, StoreError> {
+    pub(super) fn create_new_rw(&self, name: &str) -> Result<File, StoreError> {
         #[cfg(unix)]
         {
             use rustix::fs::{Mode, OFlags, openat};
@@ -581,7 +704,7 @@ impl HistoryDirHandle {
         }
     }
 
-    fn open_ro_nofollow_regular(
+    pub(super) fn open_ro_nofollow_regular(
         &self,
         name: &str,
         require_exclusive_nlink: bool,
@@ -710,7 +833,7 @@ impl HistoryDirHandle {
         }
     }
 
-    fn remove_file_if_present(&self, name: &str) -> Result<(), StoreError> {
+    pub(super) fn remove_file_if_present(&self, name: &str) -> Result<(), StoreError> {
         #[cfg(unix)]
         {
             use rustix::fs::{AtFlags, unlinkat};
@@ -1332,24 +1455,50 @@ impl HistoryDirHandle {
         Ok(out)
     }
 
+    fn list_sst_files(&self) -> Result<Vec<(u64, String)>, StoreError> {
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        for s in self.list_utf8_entry_names()? {
+            if s.starts_with("idx-") && s.ends_with(".sst") {
+                let Some(id) = is_canonical_u64_name(&s, "idx-", ".sst") else {
+                    return Err(StoreError::Custom(format!(
+                        "non-canonical SST index filename '{s}' in {}",
+                        self.path.display()
+                    )));
+                };
+                if !seen.insert(id) {
+                    return Err(StoreError::Custom(format!(
+                        "duplicate SST index generation {id} in {}",
+                        self.path.display()
+                    )));
+                }
+                out.push((id, s));
+            }
+        }
+        out.sort_unstable_by_key(|(id, _)| *id);
+        Ok(out)
+    }
+
     /// Collects verified identities for every file required to reopen a staged `chain_history/`
-    /// checkpoint (`format.id`, `manifest.bin`, `durable.bin`, active WAL, and every required
-    /// segment), checking EVERY file against the exact `(dev, ino)` and byte length observed
-    /// during `verify_staged_checkpoint_integrity` (`verified_info`) so NO file can be substituted
-    /// between content validation and publication tracking! Holds open descriptors (`Some(File)`)
-    /// ONLY for the 5 fixed/mutable files (`format.id`, `manifest.bin`, `durable.bin`, active WAL,
-    /// active segment) and records `(dev, ino, len)` with `_file: None` for immutable sealed
-    /// segments so checkpointing uses O(1) file descriptors regardless of total chain history size.
+    /// checkpoint (`format.id`, `manifest.bin`, `durable.bin`, active WAL, every required
+    /// segment, and every required immutable `idx-*.sst`), checking EVERY file against the exact
+    /// `(dev, ino)` and byte length observed during `verify_staged_checkpoint_integrity`
+    /// (`verified_info`) so NO file can be substituted between content validation and publication
+    /// tracking! Holds open descriptors (`Some(File)`) ONLY for the 5 fixed/mutable files
+    /// (`format.id`, `manifest.bin`, `durable.bin`, active WAL, active segment) and records
+    /// `(dev, ino, len)` with `_file: None` for immutable sealed segments and SSTs so
+    /// checkpointing uses O(1) file descriptors regardless of total chain history size.
     #[cfg(unix)]
     fn collect_verified_checkpoint_files(
         &self,
         required_segs: &BTreeMap<u32, u64>,
+        required_ssts: &BTreeMap<u64, Arc<SstMeta>>,
         active_seg_id: u32,
         active_wal_id: u64,
         verified_info: &RecoveryInfo,
     ) -> Result<Vec<crate::store::VerifiedPublishedFile>, StoreError> {
         use std::os::unix::fs::MetadataExt;
-        let mut files = Vec::with_capacity(4 + required_segs.len());
+        let mut files = Vec::with_capacity(4 + required_segs.len() + required_ssts.len());
         let mut record_file = |name: String,
                                require_exclusive_nlink: bool,
                                keep_fd_open: bool,
@@ -1429,6 +1578,36 @@ impl HistoryDirHandle {
                 is_active,
                 is_active,
                 expected_seg_id,
+                Some(expected_exact_len),
+            )?;
+        }
+        for (&sst_id, sst_meta) in required_ssts {
+            let expected_sst_id = verified_info
+                .sst_identities
+                .get(&sst_id)
+                .and_then(|(id, _)| *id);
+            let expected_exact_len = verified_info
+                .sst_physical_lengths
+                .get(&sst_id)
+                .copied()
+                .ok_or_else(|| {
+                    StoreError::Custom(format!(
+                        "missing inventoried physical length for checkpoint SST {}",
+                        sst_filename(sst_id)
+                    ))
+                })?;
+            if expected_exact_len != sst_meta.file_len {
+                return Err(StoreError::Custom(format!(
+                    "checkpoint SST {} length mismatch ({expected_exact_len} != {})",
+                    sst_filename(sst_id),
+                    sst_meta.file_len
+                )));
+            }
+            record_file(
+                sst_filename(sst_id),
+                false,
+                false,
+                expected_sst_id,
                 Some(expected_exact_len),
             )?;
         }
@@ -1819,6 +1998,12 @@ struct WriterState {
     /// unreferenced sealed segment is reclaimed). Verified for all referenced segments before
     /// publishing `manifest.bin` or returning from the clean-manifest fast path.
     known_seg_identities: FxHashMap<u32, (Option<(u64, u64)>, u64)>,
+    /// Next monotonic ID for immutable `idx-NNNNNN.sst` index files (starts at 1).
+    next_sst_id: u64,
+    /// Complete inventory of all live/unreclaimed SST `(identity, exact_file_len)` pairs known
+    /// to this writer. Verified for all referenced SSTs before publishing `manifest.bin` or
+    /// returning from the clean-manifest fast path.
+    known_sst_identities: FxHashMap<u64, (Option<(u64, u64)>, u64)>,
     /// Union of segment extents referenced by the currently published `manifest.bin` AND every
     /// WAL `PutSegment` frame replayed or appended since the last manifest compaction (even if
     /// later overwritten or deleted in memory before compaction). Recovery replays the full
@@ -2107,6 +2292,31 @@ impl WriterState {
                 )?;
             }
         }
+        for (sst_id, sst_meta) in collect_referenced_ssts(snapshot) {
+            let (exp_id, known_len) =
+                self.known_sst_identities
+                    .get(&sst_id)
+                    .copied()
+                    .ok_or_else(|| {
+                        StoreError::Custom(format!(
+                            "referenced SST {} missing from writer inventory",
+                            sst_filename(sst_id)
+                        ))
+                    })?;
+            if known_len != sst_meta.file_len {
+                return Err(StoreError::Custom(format!(
+                    "referenced SST {} length mismatch in writer inventory ({known_len} != {})",
+                    sst_filename(sst_id),
+                    sst_meta.file_len
+                )));
+            }
+            history_dir.verify_live_file_exact_len(
+                &sst_filename(sst_id),
+                exp_id,
+                sst_meta.file_len,
+                false,
+            )?;
+        }
         history_dir.verify_live_file_exact_len(
             &segment_filename(self.active_seg_id),
             self.active_seg_identity,
@@ -2281,8 +2491,11 @@ struct PureRustHistoryInner {
     index: RwLock<IndexState>,
     writer: Mutex<WriterState>,
     segments: Arc<SegmentReaderPool>,
+    ssts: Arc<SstReaderPool>,
+    sst_flush_threshold_entries: usize,
+    sst_target_file_bytes: u64,
     /// Number of currently live `PureRustReadView` / `PureRustLockedView` snapshots. Dead sealed
-    /// segments are reclaimed only when `active_snapshots == 0`.
+    /// segments and dead SST index files are reclaimed only when `active_snapshots == 0`.
     active_snapshots: AtomicUsize,
     /// Lifetime-scoped exclusive datadir lock guard attached by `Store::open_with_config`, kept
     /// last so `ethrex.lock` is released only after the inner files, writer, and `LOCK` guard drop.
@@ -2307,21 +2520,31 @@ impl EthrexDbChainHistory {
     /// Opens (or initializes) a pure-Rust `EthrexDbChainHistory` inside `datadir`, acquiring the
     /// exclusive RocksDB-compatible `<datadir>/LOCK` guard before touching any files.
     pub fn open(datadir: &Path, block_cache_size: usize) -> Result<Self, StoreError> {
-        Self::open_with_segment_rotate_bytes(
+        Self::open_with_tuning(
             datadir,
             block_cache_size,
             DEFAULT_SEGMENT_ROTATE_BYTES,
+            DEFAULT_SST_FLUSH_THRESHOLD_ENTRIES,
+            SST_TARGET_FILE_BYTES,
         )
     }
 
-    fn open_with_segment_rotate_bytes(
+    fn open_with_tuning(
         datadir: &Path,
         block_cache_size: usize,
         segment_rotate_bytes: u64,
+        sst_flush_threshold_entries: usize,
+        sst_target_file_bytes: u64,
     ) -> Result<Self, StoreError> {
         #[cfg(not(unix))]
         {
-            let _ = (datadir, block_cache_size, segment_rotate_bytes);
+            let _ = (
+                datadir,
+                block_cache_size,
+                segment_rotate_bytes,
+                sst_flush_threshold_entries,
+                sst_target_file_bytes,
+            );
             return Err(StoreError::Custom(
                 "EthrexDbChainHistory requires a Unix platform (POSIX openat/O_NOFOLLOW, inode/nlink verification, and durable directory fsync are not available on this OS)".to_string(),
             ));
@@ -2487,10 +2710,14 @@ impl EthrexDbChainHistory {
                     last_replayed_wal_valid_len: 0,
                     uncommitted_prepared_wals: Vec::new(),
                     has_unreferenced_sealed_segments: false,
+                    has_unreferenced_ssts: false,
+                    next_sst_id: 1,
                     active_seg_identity: seg0_id,
                     active_wal_identity: wal0_id,
                     seg_identities,
                     seg_physical_lengths,
+                    sst_identities: FxHashMap::default(),
+                    sst_physical_lengths: FxHashMap::default(),
                     uncompacted_seg_extents: BTreeMap::new(),
                     format_id_identity: format_id_ident,
                     manifest_identity: manifest_id,
@@ -2845,9 +3072,15 @@ impl EthrexDbChainHistory {
 
         let manifest_clean = active_wal_len == 0 && !recovery.replayed_any_wal_frames;
         let cache_budget = block_cache_size.clamp(MIN_VALUE_CACHE_BYTES, MAX_VALUE_CACHE_BYTES);
+        let sst_cache_budget =
+            block_cache_size.clamp(MIN_VALUE_CACHE_BYTES, DEFAULT_SST_BLOCK_CACHE_BYTES);
         let segments = Arc::new(SegmentReaderPool::new(
             history_dir_handle.clone(),
             cache_budget,
+        ));
+        let ssts = Arc::new(SstReaderPool::new(
+            history_dir_handle.clone(),
+            sst_cache_budget,
         ));
 
         Ok(Self {
@@ -2862,6 +3095,8 @@ impl EthrexDbChainHistory {
                     active_seg_identity,
                     pending_seg_identities: FxHashMap::default(),
                     known_seg_identities,
+                    next_sst_id: recovery.next_sst_id,
+                    known_sst_identities: recovery.sst_identities,
                     uncompacted_seg_extents: recovery.uncompacted_seg_extents,
                     format_id_identity: recovery.format_id_identity,
                     last_manifest_identity: recovery.manifest_identity,
@@ -2876,11 +3111,15 @@ impl EthrexDbChainHistory {
                     active_wal_len,
                     wal_dirty: false,
                     manifest_clean,
-                    pending_segment_reclaim: recovery.has_unreferenced_sealed_segments,
+                    pending_segment_reclaim: recovery.has_unreferenced_sealed_segments
+                        || recovery.has_unreferenced_ssts,
                     next_seq,
                     poisoned: None,
                 }),
                 segments,
+                ssts,
+                sst_flush_threshold_entries: sst_flush_threshold_entries.max(1),
+                sst_target_file_bytes: sst_target_file_bytes.max(4096),
                 active_snapshots: AtomicUsize::new(0),
                 exclusive_datadir_lock: std::sync::OnceLock::new(),
             }),
@@ -2899,12 +3138,40 @@ impl EthrexDbChainHistory {
     }
 
     #[cfg(test)]
+    pub(crate) fn sst_block_cache_stats(&self) -> (usize, usize) {
+        self.inner.ssts.block_cache_stats()
+    }
+
+    #[cfg(test)]
     pub(crate) fn open_with_small_segments_for_test(
         datadir: &Path,
         block_cache_size: usize,
         segment_rotate_bytes: u64,
     ) -> Result<Self, StoreError> {
-        Self::open_with_segment_rotate_bytes(datadir, block_cache_size, segment_rotate_bytes)
+        Self::open_with_tuning(
+            datadir,
+            block_cache_size,
+            segment_rotate_bytes,
+            DEFAULT_SST_FLUSH_THRESHOLD_ENTRIES,
+            SST_TARGET_FILE_BYTES,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn open_with_sst_tuning_for_test(
+        datadir: &Path,
+        block_cache_size: usize,
+        segment_rotate_bytes: u64,
+        sst_flush_threshold_entries: usize,
+        sst_target_file_bytes: u64,
+    ) -> Result<Self, StoreError> {
+        Self::open_with_tuning(
+            datadir,
+            block_cache_size,
+            segment_rotate_bytes,
+            sst_flush_threshold_entries,
+            sst_target_file_bytes,
+        )
     }
 }
 
@@ -2937,13 +3204,39 @@ impl PureRustHistoryInner {
         // running `pre_commit` (e.g. `CodeSlab::put_batch`), appending ANY cold segment bytes, or
         // mutating the WAL!
         let (resolved_merges, exact_frame_len) = {
-            let idx_read = self.index.read().map_err(|_| {
-                StoreError::Custom("chain history index read lock poisoned".to_string())
-            })?;
-            let resolved = resolve_tx_location_merges(&idx_read, &self.segments, &ops)?;
-            let (frame_len, _projected_manifest_bytes) =
-                preflight_batch_limits(&idx_read, &ops, &resolved)?;
-            (resolved, frame_len)
+            let attempt = || -> Result<(Vec<Vec<u8>>, u64, bool), StoreError> {
+                let idx_read = self.index.read().map_err(|_| {
+                    StoreError::Custom("chain history index read lock poisoned".to_string())
+                })?;
+                let resolved =
+                    resolve_tx_location_merges(&idx_read, &self.segments, &self.ssts, &ops)?;
+                let has_unflushed_mem = idx_read.tables.iter().any(|t| !t.mem.is_empty());
+                match preflight_batch_limits(&idx_read, &ops, &resolved) {
+                    Ok((frame_len, _projected_manifest_bytes)) => Ok((resolved, frame_len, false)),
+                    Err(e)
+                        if has_unflushed_mem
+                            && e.to_string().contains("MAX_MANIFEST_FILE_BYTES") =>
+                    {
+                        Ok((resolved, 0, true))
+                    }
+                    Err(e) => Err(e),
+                }
+            };
+            let (resolved, frame_len, needs_sst_flush) = attempt()?;
+            if needs_sst_flush {
+                // Flush unflushed `mem` entries into immutable SSTs to free manifest budget, then
+                // re-validate preflight strictly against the compacted index.
+                self.compact_manifest_locked_with_force(&mut writer, true)?;
+                let idx_read = self.index.read().map_err(|_| {
+                    StoreError::Custom("chain history index read lock poisoned".to_string())
+                })?;
+                let resolved =
+                    resolve_tx_location_merges(&idx_read, &self.segments, &self.ssts, &ops)?;
+                let (frame_len, _) = preflight_batch_limits(&idx_read, &ops, &resolved)?;
+                (resolved, frame_len)
+            } else {
+                (resolved, frame_len)
+            }
         };
 
         // Step 1.5: If appending this WAL frame (plus sync-barrier headroom) would exceed
@@ -3181,18 +3474,22 @@ impl PureRustHistoryInner {
         }
 
         // Step 4: Publish all ops atomically to the in-memory MVCC index.
-        {
+        let needs_sst_flush = {
             let mut idx = self.index.write().map_err(|_| {
                 StoreError::Custom("chain history index write lock poisoned".to_string())
             })?;
             apply_wal_ops(&mut idx, wal_ops);
-        }
+            idx.tables
+                .iter()
+                .any(|t| t.mem.len() >= self.sst_flush_threshold_entries)
+        };
 
-        // Step 5: Best-effort maintenance compaction when uncompacted WAL grows large. Because the
-        // batch is ALREADY written to WAL and published in memory, log maintenance errors rather
-        // than falsely failing an already-committed batch (subsequent `flush`/`sync_wal` will
-        // surface any persistent durability error).
-        if writer.active_wal_len >= WAL_COMPACT_THRESHOLD_BYTES
+        // Step 5: Best-effort maintenance compaction when uncompacted WAL grows large OR any
+        // table's memtable reaches `sst_flush_threshold_entries`. Because the batch is ALREADY
+        // written to WAL and published in memory, log maintenance errors rather than falsely
+        // failing an already-committed batch (subsequent `flush`/`sync_wal` will surface any
+        // persistent durability error).
+        if (writer.active_wal_len >= WAL_COMPACT_THRESHOLD_BYTES || needs_sst_flush)
             && let Err(err) = self.compact_manifest_locked(&mut writer)
         {
             tracing::warn!(
@@ -3204,11 +3501,20 @@ impl PureRustHistoryInner {
         Ok(())
     }
 
-    /// Durably writes a streamed atomic `manifest.bin` snapshot, prepares and fsyncs the rotated
-    /// WAL BEFORE publishing `manifest.bin`, updates `durable.bin`, removes superseded WALs, and
-    /// reclaims unreferenced sealed segments when no read snapshots are active. Must be called
-    /// with `self.writer` held.
     fn compact_manifest_locked(&self, writer: &mut WriterState) -> Result<(), StoreError> {
+        self.compact_manifest_locked_with_force(writer, false)
+    }
+
+    /// Durably writes a streamed atomic `manifest.bin` snapshot (flushing large memtables to
+    /// immutable `idx-NNNNNN.sst` files and k-way compacting L0 SSTs when needed), prepares and
+    /// fsyncs the rotated WAL BEFORE publishing `manifest.bin`, updates `durable.bin`, removes
+    /// superseded WALs, and reclaims unreferenced sealed segments and dead SSTs when no read
+    /// snapshots are active. Must be called with `self.writer` held.
+    fn compact_manifest_locked_with_force(
+        &self,
+        writer: &mut WriterState,
+        force_flush_mem: bool,
+    ) -> Result<(), StoreError> {
         writer.check_not_poisoned()?;
         let snapshot = {
             let idx = self.index.read().map_err(|_| {
@@ -3216,16 +3522,20 @@ impl PureRustHistoryInner {
             })?;
             idx.clone()
         };
+        let needs_sst_work = snapshot.tables.iter().any(|t| {
+            table_needs_sst_compaction(t, self.sst_flush_threshold_entries, force_flush_mem)
+        });
         let manifest_exists = self.history_dir.entry_exists("manifest.bin")?;
         if manifest_exists
             && writer.manifest_clean
             && !writer.wal_dirty
             && writer.dirty_segments.is_empty()
             && !writer.new_dir_entry_needs_sync
+            && !needs_sst_work
         {
             // Even on the clean-manifest fast path, verify the complete recovery dependency set
             // (`LOCK`, `chain_history/` attachment, `format.id`, `manifest.bin`, `durable.bin`,
-            // ALL referenced sealed segments, active segment, and active WAL).
+            // ALL referenced sealed segments, ALL referenced SSTs, active segment, and active WAL).
             if let Err(err) = writer.verify_recovery_dependencies(
                 &self.history_dir,
                 &self._lock_guard,
@@ -3243,20 +3553,134 @@ impl PureRustHistoryInner {
         }
 
         // 1. Ensure all referenced segments & current WAL are durable and verify the complete
-        //    recovery dependency set before manifest publication.
+        //    recovery dependency set before SST writing & manifest publication.
         writer.sync_segments_then_wal(&self.history_dir, &self._lock_guard, &snapshot)?;
 
+        // 1.5. Flush memtables exceeding threshold (and k-way compact L0 SSTs / range_deletes)
+        //      into brand-new immutable `idx-NNNNNN.sst` files BEFORE writing `manifest.bin.tmp`.
+        //      All newly created SSTs are fsynced and directory-fsynced strictly prior to
+        //      manifest publication, and unlinked cleanly on any pre-publish error!
+        let mut compacted_index = snapshot.clone();
+        let mut next_sst_id = writer.next_sst_id;
+        let mut created_sst_files: Vec<String> = Vec::new();
+        type SstIdentityRecord = (u64, Option<(u64, u64)>, u64);
+        let mut created_sst_identities: Vec<SstIdentityRecord> = Vec::new();
+
+        if needs_sst_work {
+            let sst_build_res: Result<(), StoreError> = (|| {
+                for tid in 0..NUM_STORED_TABLES {
+                    let tbl = &compacted_index.tables[tid];
+                    if !table_needs_sst_compaction(
+                        tbl,
+                        self.sst_flush_threshold_entries,
+                        force_flush_mem,
+                    ) {
+                        continue;
+                    }
+                    let full_merge = !tbl.range_deletes.is_empty()
+                        || tbl.ssts.len() >= MAX_L0_SSTS
+                        || (tbl.mem.is_empty() && tbl.ssts.len() >= MAX_L0_SSTS);
+                    if full_merge {
+                        let mem_entries: Vec<(Box<[u8]>, SstEntry)> = tbl
+                            .mem
+                            .iter()
+                            .map(|(k, e)| (k.clone(), e.clone()))
+                            .collect();
+                        let merge_iter = SstMergeIter::new(
+                            mem_entries,
+                            tbl.range_deletes.clone(),
+                            &tbl.ssts,
+                            &self.ssts,
+                            None,
+                            false,
+                            true, // drop tombstones when merging all SSTs into fresh base SSTs
+                        )?;
+                        let (written, files) = write_chunked_ssts(
+                            &self.history_dir,
+                            tid as u8,
+                            &mut next_sst_id,
+                            merge_iter,
+                            self.sst_target_file_bytes,
+                        )?;
+                        created_sst_files.extend(files);
+                        let mut new_ssts: Vec<Arc<SstMeta>> = Vec::with_capacity(written.len());
+                        for (meta, fid) in written {
+                            created_sst_identities.push((meta.sst_id, fid, meta.file_len));
+                            new_ssts.push(Arc::new(meta));
+                        }
+                        let mut_tbl = Arc::make_mut(&mut compacted_index.tables[tid]);
+                        mut_tbl.mem.clear();
+                        mut_tbl.range_deletes.clear();
+                        mut_tbl.ssts = new_ssts;
+                        compacted_index.table_manifest_bytes[tid] =
+                            mut_tbl.recompute_manifest_bytes();
+                    } else if !tbl.mem.is_empty() {
+                        let drop_tombstones = tbl.ssts.is_empty();
+                        let mem_iter = tbl.mem.iter().filter_map(|(k, e)| {
+                            if drop_tombstones && matches!(e, SstEntry::Tombstone) {
+                                None
+                            } else {
+                                Some(Ok((k.clone(), e.clone())))
+                            }
+                        });
+                        let (written, files) = write_chunked_ssts(
+                            &self.history_dir,
+                            tid as u8,
+                            &mut next_sst_id,
+                            mem_iter,
+                            self.sst_target_file_bytes,
+                        )?;
+                        created_sst_files.extend(files);
+                        let mut new_l0s: Vec<Arc<SstMeta>> =
+                            Vec::with_capacity(written.len() + tbl.ssts.len());
+                        for (meta, fid) in written {
+                            created_sst_identities.push((meta.sst_id, fid, meta.file_len));
+                            new_l0s.push(Arc::new(meta));
+                        }
+                        let mut_tbl = Arc::make_mut(&mut compacted_index.tables[tid]);
+                        new_l0s.extend(mut_tbl.ssts.iter().cloned());
+                        mut_tbl.mem.clear();
+                        mut_tbl.ssts = new_l0s;
+                        compacted_index.table_manifest_bytes[tid] =
+                            mut_tbl.recompute_manifest_bytes();
+                    }
+                }
+                if !created_sst_files.is_empty() {
+                    self.history_dir.fsync_dir()?;
+                }
+                Ok(())
+            })();
+            if let Err(err) = sst_build_res {
+                for fname in &created_sst_files {
+                    let _ = self.history_dir.remove_file_if_present(fname);
+                }
+                return Err(err);
+            }
+        }
+
         let next_wal_id = writer.active_wal_id.checked_add(1).ok_or_else(|| {
+            for fname in &created_sst_files {
+                let _ = self.history_dir.remove_file_if_present(fname);
+            }
             StoreError::Custom("WAL id overflow during manifest compaction".to_string())
         })?;
 
         // 2. Prepare and durably fsync the NEXT empty WAL strictly BEFORE publishing manifest.bin
         //    so a failure here can NEVER leave a published manifest referencing an unopened WAL.
         let new_wal_name = wal_filename(next_wal_id);
-        let new_wal_file = self.history_dir.create_new_rw(&new_wal_name)?;
+        let new_wal_file = match self.history_dir.create_new_rw(&new_wal_name) {
+            Ok(f) => f,
+            Err(err) => {
+                for fname in &created_sst_files {
+                    let _ = self.history_dir.remove_file_if_present(fname);
+                }
+                return Err(err);
+            }
+        };
         let cleanup_prepared = |writer: &mut WriterState,
                                 tmp_opt: Option<&str>,
                                 prep_wal: &str,
+                                created_ssts: &[String],
                                 cause: String|
          -> StoreError {
             if let Some(tp) = tmp_opt
@@ -3273,6 +3697,14 @@ impl PureRustHistoryInner {
                     self.history_dir.entry_display(prep_wal).display()
                 ));
             }
+            for sname in created_ssts {
+                if let Err(ce) = self.history_dir.remove_file_if_present(sname) {
+                    return writer.poison(format!(
+                        "{cause} (and failed cleaning up prepared SST {}: {ce})",
+                        self.history_dir.entry_display(sname).display()
+                    ));
+                }
+            }
             StoreError::Custom(cause)
         };
 
@@ -3282,6 +3714,7 @@ impl PureRustHistoryInner {
                 writer,
                 None,
                 &new_wal_name,
+                &created_sst_files,
                 format!(
                     "failed to fsync prepared WAL {}: {e}",
                     self.history_dir.entry_display(&new_wal_name).display()
@@ -3294,6 +3727,7 @@ impl PureRustHistoryInner {
                 writer,
                 None,
                 &new_wal_name,
+                &created_sst_files,
                 format!("failed to fsync history dir for prepared WAL: {e}"),
             ));
         }
@@ -3307,10 +3741,11 @@ impl PureRustHistoryInner {
             match write_manifest_streaming_in(
                 &self.history_dir,
                 "manifest.bin.tmp",
-                &snapshot,
+                &compacted_index,
                 next_wal_id,
                 writer.next_seq,
                 writer.active_seg_id,
+                next_sst_id,
                 Some(&mut created_manifest_tmp),
                 #[cfg(unix)]
                 None,
@@ -3322,6 +3757,7 @@ impl PureRustHistoryInner {
                         writer,
                         created_manifest_tmp.then_some("manifest.bin.tmp"),
                         &new_wal_name,
+                        &created_sst_files,
                         err.to_string(),
                     ));
                 }
@@ -3329,7 +3765,7 @@ impl PureRustHistoryInner {
 
         // Capture prepared WAL identity (routing failures cleanly through `cleanup_prepared`) and
         // re-verify the COMPLETE recovery dependency set + exact-empty prepared WAL (`len == 0`)
-        // right BEFORE publishing `manifest.bin`!
+        // + all newly created SST files right BEFORE publishing `manifest.bin`!
         #[cfg(unix)]
         let new_wal_identity = {
             use std::os::unix::fs::MetadataExt;
@@ -3342,6 +3778,7 @@ impl PureRustHistoryInner {
                         writer,
                         Some("manifest.bin.tmp"),
                         &new_wal_name,
+                        &created_sst_files,
                         format!(
                             "failed fstat prepared WAL {}: {e}",
                             self.history_dir.entry_display(&new_wal_name).display()
@@ -3367,12 +3804,26 @@ impl PureRustHistoryInner {
                     0,
                     true,
                 )
+            })
+            .and_then(|()| {
+                for &(sst_id, fid, flen) in &created_sst_identities {
+                    self.history_dir.verify_live_file_exact_len(
+                        &sst_filename(sst_id),
+                        fid,
+                        flen,
+                        false,
+                    )?;
+                }
+                Ok(())
             });
         if let Err(err) = pre_publish_check {
             drop(manifest_tmp_file);
             drop(new_wal_file);
             let _ = self.history_dir.remove_file_if_present("manifest.bin.tmp");
             let _ = self.history_dir.remove_file_if_present(&new_wal_name);
+            for sname in &created_sst_files {
+                let _ = self.history_dir.remove_file_if_present(sname);
+            }
             return Err(writer.poison(err.to_string()));
         }
 
@@ -3381,8 +3832,7 @@ impl PureRustHistoryInner {
         //    rename boundary!
         //    CRITICAL: on error here, `renameat` may have already succeeded (e.g., if the
         //    post-rename `fsync_dir` or attachment check failed). NEVER unlink `new_wal_name`
-        //    because the published `manifest.bin` already references it — recovery safely cleans
-        //    up an unused empty prepared WAL if rename did NOT happen!
+        //    or `created_sst_files` because the published `manifest.bin` already references them!
         let published_manifest_id = match self.history_dir.publish_verified_temp_file(
             "manifest.bin.tmp",
             "manifest.bin",
@@ -3401,6 +3851,16 @@ impl PureRustHistoryInner {
             }
         };
 
+        // Atomically install the compacted index in memory so future reads & snapshots use the
+        // new immutable SSTs (existing snapshots retain `Arc<TableIndex>` to prior SSTs until
+        // they drop).
+        if needs_sst_work {
+            let mut idx_write = self.index.write().map_err(|_| {
+                writer.poison("chain history index write lock poisoned".to_string())
+            })?;
+            *idx_write = compacted_index.clone();
+        }
+
         let old_wal_id = writer.active_wal_id;
         writer.active_wal_id = next_wal_id;
         writer.active_wal_file = new_wal_file;
@@ -3410,7 +3870,11 @@ impl PureRustHistoryInner {
         writer.manifest_clean = true;
         writer.new_dir_entry_needs_sync = false;
         writer.last_manifest_identity = published_manifest_id;
-        writer.uncompacted_seg_extents = collect_referenced_segment_extents(&snapshot)?;
+        writer.next_sst_id = next_sst_id;
+        for (sst_id, fid, flen) in created_sst_identities {
+            writer.known_sst_identities.insert(sst_id, (fid, flen));
+        }
+        writer.uncompacted_seg_extents = collect_referenced_segment_extents(&compacted_index)?;
 
         // Advance `durable.bin` to the new compacted WAL generation `(next_wal_id, 0, next_seq)`
         // with descriptor-held attachment & identity verification across `renameat`.
@@ -3436,9 +3900,8 @@ impl PureRustHistoryInner {
         };
         writer.last_durable_identity = durable_id;
 
-        // 5. Mark `pending_segment_reclaim = true` BEFORE superseded-WAL or dead-segment cleanup
-        //    so any transient error retries BOTH superseded WALs and unreferenced sealed segments
-        //    on the next clean `flush()`.
+        // 5. Mark `pending_segment_reclaim = true` BEFORE superseded-WAL or dead-segment/SST
+        //    cleanup so any transient error retries ALL cleanups on the next clean `flush()`.
         writer.pending_segment_reclaim = true;
         for (wid, wname) in self.history_dir.list_wal_files()? {
             if wid <= old_wal_id {
@@ -3446,10 +3909,10 @@ impl PureRustHistoryInner {
             }
         }
 
-        // 6. Reclaim completely unreferenced sealed segments (`seg_id < active_seg_id`) when no
-        //    read snapshots are currently open.
+        // 6. Reclaim completely unreferenced sealed segments (`seg_id < active_seg_id`) AND dead
+        //    compacted `idx-*.sst` files when no read snapshots are currently open.
         if self.active_snapshots.load(Ordering::Acquire) == 0 {
-            self.reclaim_dead_sealed_segments(&snapshot, writer)?;
+            self.reclaim_dead_sealed_segments(&compacted_index, writer)?;
         }
 
         self.history_dir.fsync_dir()?;
@@ -3518,6 +3981,57 @@ impl PureRustHistoryInner {
                 writer.known_seg_identities.remove(&seg_id);
             }
         }
+        // Reclaim dead unreferenced immutable SST index files (`idx-*.sst`).
+        let referenced_ssts = collect_referenced_ssts(snapshot);
+        for (sst_id, sname) in self.history_dir.list_sst_files()? {
+            if !referenced_ssts.contains_key(&sst_id) {
+                let expected_id = writer
+                    .known_sst_identities
+                    .get(&sst_id)
+                    .and_then(|(id, _)| *id);
+                let mut f =
+                    self.history_dir
+                        .open_ro_nofollow_regular(&sname, false, expected_id)?;
+                #[cfg(unix)]
+                {
+                    use rustix::fs::{FlockOperation, flock};
+                    flock(&f, FlockOperation::NonBlockingLockExclusive).map_err(|e| {
+                        StoreError::Custom(format!(
+                            "refusing to reclaim actively locked SST {}: {e}",
+                            self.history_dir.entry_display(&sname).display()
+                        ))
+                    })?;
+                }
+                let flen = f
+                    .metadata()
+                    .map_err(|e| {
+                        StoreError::Custom(format!(
+                            "failed fstat SST {} before reclaim: {e}",
+                            self.history_dir.entry_display(&sname).display()
+                        ))
+                    })?
+                    .len();
+                if flen >= 8 {
+                    let mut magic = [0u8; 8];
+                    f.read_exact(&mut magic).map_err(|e| {
+                        StoreError::Custom(format!(
+                            "failed reading header of SST {} before reclaim: {e}",
+                            self.history_dir.entry_display(&sname).display()
+                        ))
+                    })?;
+                    if &magic == b"EDBCODE1" {
+                        return Err(StoreError::Custom(format!(
+                            "refusing to reclaim SST {} containing primary EDBCODE1 slab data",
+                            self.history_dir.entry_display(&sname).display()
+                        )));
+                    }
+                }
+                self.ssts.evict_sst(sst_id);
+                self.history_dir.remove_file_if_present(&sname)?;
+                drop(f);
+                writer.known_sst_identities.remove(&sst_id);
+            }
+        }
         writer.pending_segment_reclaim = false;
         Ok(())
     }
@@ -3548,13 +4062,14 @@ impl StorageBackend for EthrexDbChainHistory {
         };
         Ok(Arc::new(PureRustReadView {
             segments: Arc::clone(&self.inner.segments),
+            ssts: Arc::clone(&self.inner.ssts),
             owner: Some(Arc::clone(&self.inner)),
             snapshot,
         }))
     }
 
     fn begin_snapshot_read(&self) -> Result<Arc<dyn StorageReadView>, StoreError> {
-        // `IndexState::clone()` clones only 17 `Arc<TableMap>` pointers, giving true
+        // `IndexState::clone()` clones only 17 `Arc<TableIndex>` pointers, giving true
         // point-in-time MVCC snapshot isolation across concurrent writes while retaining
         // exclusive datadir ownership through `Arc<PureRustHistoryInner>`.
         self.begin_read()
@@ -3575,14 +4090,14 @@ impl StorageBackend for EthrexDbChainHistory {
         };
         self.inner.active_snapshots.fetch_add(1, Ordering::AcqRel);
         let _guard = SnapshotCounterGuard(&self.inner.active_snapshots);
-        let entry = {
+        let tbl = {
             let idx =
                 self.inner.index.read().map_err(|_| {
                     StoreError::Custom("chain history read lock poisoned".to_string())
                 })?;
-            idx.tables[table_id].get(key).cloned()
+            Arc::clone(&idx.tables[table_id])
         };
-        match entry {
+        match tbl.lookup(key, &self.inner.ssts, true)? {
             Some(StoredEntry::Inline(bytes)) => {
                 f(&bytes);
                 Ok(true)
@@ -3607,14 +4122,14 @@ impl StorageBackend for EthrexDbChainHistory {
         };
         self.inner.active_snapshots.fetch_add(1, Ordering::AcqRel);
         let _guard = SnapshotCounterGuard(&self.inner.active_snapshots);
-        let entry = {
+        let tbl = {
             let idx =
                 self.inner.index.read().map_err(|_| {
                     StoreError::Custom("chain history read lock poisoned".to_string())
                 })?;
-            idx.tables[table_id].get(key).cloned()
+            Arc::clone(&idx.tables[table_id])
         };
-        match entry {
+        match tbl.lookup(key, &self.inner.ssts, false)? {
             Some(StoredEntry::Inline(bytes)) => {
                 f(&bytes);
                 Ok(true)
@@ -3767,10 +4282,12 @@ impl StorageBackend for EthrexDbChainHistory {
                     ))
                 })?;
                 let staging_hist_dir = HistoryDirHandle::open_existing(&staging_history)?;
+                let required_ssts = collect_referenced_ssts(&compacted_index);
                 self.populate_checkpoint_into_hist_dir(
                     &writer,
                     &compacted_index,
                     &required_segs,
+                    &required_ssts,
                     &staging_hist_dir,
                 )?;
                 staging_hist_dir.fsync_dir()?;
@@ -3894,15 +4411,18 @@ impl EthrexDbChainHistory {
         })?;
         let staging_hist_dir = HistoryDirHandle::from_owned_fd(hist_disp, hist_fd_for_handle);
 
+        let required_ssts = collect_referenced_ssts(&compacted_index);
         let verified_info = self.populate_checkpoint_into_hist_dir(
             writer,
             &compacted_index,
             &required_segs,
+            &required_ssts,
             &staging_hist_dir,
             &mut |file_id| session.outer.register_owned_file_id(file_id),
         )?;
         let nested_files = staging_hist_dir.collect_verified_checkpoint_files(
             &required_segs,
+            &required_ssts,
             writer.active_seg_id,
             writer.active_wal_id,
             &verified_info,
@@ -3932,6 +4452,7 @@ impl EthrexDbChainHistory {
         writer: &WriterState,
         compacted_index: &IndexState,
         required_segs: &BTreeMap<u32, u64>,
+        required_ssts: &BTreeMap<u64, Arc<SstMeta>>,
         staging_hist_dir: &HistoryDirHandle,
         #[cfg(unix)] register_owned: &mut dyn FnMut((u64, u64)),
     ) -> Result<RecoveryInfo, StoreError> {
@@ -4067,6 +4588,69 @@ impl EthrexDbChainHistory {
                     "corrupt manifest references segment {seg_name} > active_seg_id {}",
                     writer.active_seg_id
                 )));
+            }
+        }
+
+        // Verify & hard-link/copy EVERY required immutable `idx-NNNNNN.sst` explicitly via
+        // pinned descriptors!
+        for (&sst_id, sst_meta) in required_ssts {
+            let sname = sst_filename(sst_id);
+            let expected_id = writer
+                .known_sst_identities
+                .get(&sst_id)
+                .and_then(|(id, _)| *id);
+            let src_fd =
+                self.inner
+                    .history_dir
+                    .open_ro_nofollow_regular(&sname, false, expected_id)?;
+            let src_meta = src_fd.metadata().map_err(|e| {
+                StoreError::Custom(format!(
+                    "failed fstat SST {} during checkpoint: {e}",
+                    self.inner.history_dir.entry_display(&sname).display()
+                ))
+            })?;
+            if src_meta.len() != sst_meta.file_len {
+                return Err(StoreError::Custom(format!(
+                    "corrupt SST {} during checkpoint: length {} != expected {}",
+                    self.inner.history_dir.entry_display(&sname).display(),
+                    src_meta.len(),
+                    sst_meta.file_len
+                )));
+            }
+            #[cfg(unix)]
+            let src_id = {
+                use std::os::unix::fs::MetadataExt;
+                Some((src_meta.dev(), src_meta.ino()))
+            };
+            #[cfg(not(unix))]
+            let src_id = None;
+            let linked = self.inner.history_dir.try_hard_link_to(
+                &sname,
+                staging_hist_dir,
+                &sname,
+                src_id,
+            )?;
+            if linked {
+                #[cfg(unix)]
+                if let Some(id) = src_id {
+                    register_owned(id);
+                }
+            } else {
+                let dst_file = staging_hist_dir.create_new_rw(&sname)?;
+                #[cfg(unix)]
+                record_owned_file(&dst_file, register_owned, &sname)?;
+                copy_fd_prefix_into_file_and_fsync(
+                    &src_fd,
+                    &self
+                        .inner
+                        .history_dir
+                        .entry_display(&sname)
+                        .display()
+                        .to_string(),
+                    dst_file,
+                    &staging_hist_dir.entry_display(&sname),
+                    src_meta.len(),
+                )?;
             }
         }
 
@@ -4221,6 +4805,7 @@ impl EthrexDbChainHistory {
             next_wal_id,
             next_seq,
             recovery.active_seg_id,
+            recovery.next_sst_id,
             None,
             #[cfg(unix)]
             match on_created {
@@ -4299,12 +4884,19 @@ impl ChainHistoryStore for EthrexDbChainHistory {
     }
 
     fn has_existing_chain_history(&self) -> Result<bool, StoreError> {
-        let idx = self
-            .inner
-            .index
-            .read()
-            .map_err(|_| StoreError::Custom("chain history read lock poisoned".to_string()))?;
-        Ok(idx.tables.iter().any(|t| !t.is_empty()))
+        let snapshot = {
+            let idx =
+                self.inner.index.read().map_err(|_| {
+                    StoreError::Custom("chain history read lock poisoned".to_string())
+                })?;
+            idx.clone()
+        };
+        for tbl in &snapshot.tables {
+            if tbl.has_live_entries(&self.inner.ssts)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     fn default_code_slab_enabled() -> bool {
@@ -4503,17 +5095,24 @@ impl ChainHistoryStore for EthrexDbChainHistory {
             )));
         }
 
-        // Preserve ALL originally verified immutable/segment entries (`format.id` and `seg-*.dat`,
-        // including the active segment's pinned open descriptor!) so rebinding NEVER discards the
-        // initial record-by-record CRC verification or doubles segment descriptor counts.
+        // Preserve ALL originally verified immutable/segment/SST entries (`format.id`,
+        // `seg-*.dat`, and `idx-*.sst`, including the active segment's pinned open descriptor!)
+        // so rebinding NEVER discards the initial record-by-record CRC verification or doubles
+        // segment descriptor counts.
         let prev_nested = std::mem::take(&mut staged.nested_files);
         let mut preserved_entries: Vec<crate::store::VerifiedPublishedFile> =
             Vec::with_capacity(prev_nested.len());
         let mut preserved_seg_names: HashSet<String> = HashSet::new();
+        let mut preserved_sst_names: HashSet<String> = HashSet::new();
         for entry in prev_nested {
-            if entry.name == FORMAT_ID_FILENAME || entry.name.starts_with("seg-") {
+            if entry.name == FORMAT_ID_FILENAME
+                || entry.name.starts_with("seg-")
+                || entry.name.starts_with("idx-")
+            {
                 if entry.name.starts_with("seg-") {
                     preserved_seg_names.insert(entry.name.clone());
+                } else if entry.name.starts_with("idx-") {
+                    preserved_sst_names.insert(entry.name.clone());
                 }
                 preserved_entries.push(entry);
             }
@@ -4533,22 +5132,15 @@ impl ChainHistoryStore for EthrexDbChainHistory {
 
         // Prove rebinding changed ONLY the single intended `(table, key, value)` metadata entry!
         for tid in 0..NUM_STORED_TABLES {
-            let exp_tbl = &expected_rebound_index.tables[tid];
-            let got_tbl = &rebound_index.tables[tid];
-            if exp_tbl.len() != got_tbl.len()
-                || exp_tbl
-                    .iter()
-                    .zip(got_tbl.iter())
-                    .any(|((ek, ev), (gk, gv))| ek != gk || ev != gv)
-            {
+            if expected_rebound_index.tables[tid] != rebound_index.tables[tid] {
                 return Err(StoreError::Custom(format!(
                     "rebound checkpoint table {tid} diverged from expected single-key metadata delta"
                 )));
             }
         }
 
-        // Confirm every segment required after rebinding is still one of the originally verified
-        // segments, and re-verify all preserved entries AFTER rebinding!
+        // Confirm every segment and SST required after rebinding is still one of the originally
+        // verified files, and re-verify all preserved entries AFTER rebinding!
         let mut required_segs = collect_referenced_segment_extents(&rebound_index)?;
         required_segs.entry(active_seg_id).or_insert(0);
         for &seg_id in required_segs.keys() {
@@ -4556,6 +5148,14 @@ impl ChainHistoryStore for EthrexDbChainHistory {
             if !preserved_seg_names.contains(&sname) {
                 return Err(StoreError::Custom(format!(
                     "rebound checkpoint references unexpected unverified segment {sname}"
+                )));
+            }
+        }
+        for &sst_id in collect_referenced_ssts(&rebound_index).keys() {
+            let sname = sst_filename(sst_id);
+            if !preserved_sst_names.contains(&sname) {
+                return Err(StoreError::Custom(format!(
+                    "rebound checkpoint references unexpected unverified SST {sname}"
                 )));
             }
         }
@@ -4815,15 +5415,17 @@ impl EthrexDbChainHistory {
                 let (index, _) = load_and_recover_state(history_dir_handle, false)?;
                 let pool =
                     SegmentReaderPool::new(history_dir_handle.clone(), MIN_VALUE_CACHE_BYTES);
+                let sst_pool =
+                    SstReaderPool::new(history_dir_handle.clone(), MIN_VALUE_CACHE_BYTES);
                 let mut getter =
                     |table: &'static str, key: &[u8]| -> Result<Option<Vec<u8>>, StoreError> {
                         let TableRoute::Stored(table_id) = route_table(table)? else {
                             return Ok(None);
                         };
-                        match index.tables[table_id].get(key) {
+                        match index.tables[table_id].lookup(key, &sst_pool, false)? {
                             Some(StoredEntry::Inline(bytes)) => Ok(Some(bytes.to_vec())),
                             Some(StoredEntry::Segment(loc)) => {
-                                Ok(Some(pool.read_value(*loc, false)?.to_vec()))
+                                Ok(Some(pool.read_value(loc, false)?.to_vec()))
                             }
                             None => Ok(None),
                         }
@@ -4856,6 +5458,8 @@ pub struct PureRustHistoryHealth {
     pub active_seg_id: u32,
     pub segment_count: usize,
     pub segment_bytes: u64,
+    pub sst_count: usize,
+    pub sst_bytes: u64,
     pub active_wal_id: u64,
     pub wal_count: usize,
     pub wal_bytes: u64,
@@ -4927,7 +5531,14 @@ pub fn inspect_pure_rust_history_readonly(
                 .values()
                 .copied()
                 .fold(0u64, u64::saturating_add);
+            let sst_count = rec.sst_physical_lengths.len();
+            let sst_bytes: u64 = rec
+                .sst_physical_lengths
+                .values()
+                .copied()
+                .fold(0u64, u64::saturating_add);
             let total_physical_bytes = segment_bytes
+                .saturating_add(sst_bytes)
                 .saturating_add(rec.wal_bytes)
                 .saturating_add(rec.superseded_wal_bytes)
                 .saturating_add(tmp_manifest_bytes)
@@ -4935,11 +5546,29 @@ pub fn inspect_pure_rust_history_readonly(
                 .saturating_add(rec.manifest_identity.1)
                 .saturating_add(rec.format_id_identity.1)
                 .saturating_add(rec.durable_identity.1);
-            let total_entries: usize = index.tables.iter().map(|t| t.len()).sum();
+            let total_entries: usize = index
+                .tables
+                .iter()
+                .map(|t| {
+                    let mem_live = t
+                        .mem
+                        .values()
+                        .filter(|e| !matches!(e, SstEntry::Tombstone))
+                        .count();
+                    let sst_entries: usize = t
+                        .ssts
+                        .iter()
+                        .map(|s| usize::try_from(s.entry_count).unwrap_or(usize::MAX))
+                        .fold(0usize, usize::saturating_add);
+                    mem_live.saturating_add(sst_entries)
+                })
+                .fold(0usize, usize::saturating_add);
             Ok(PureRustHistoryHealth {
                 active_seg_id: rec.active_seg_id,
                 segment_count,
                 segment_bytes,
+                sst_count,
+                sst_bytes,
                 active_wal_id: rec.active_wal_id,
                 wal_count: rec.wal_count,
                 wal_bytes: rec.wal_bytes,
@@ -4977,6 +5606,7 @@ fn is_known_pure_rust_history_entry_name(name: &str) -> bool {
             | "durable.bin.tmp"
     ) || is_canonical_u32_name(name, "seg-", ".dat").is_some()
         || is_canonical_u64_name(name, "wal-", ".log").is_some()
+        || is_canonical_u64_name(name, "idx-", ".sst").is_some()
 }
 
 fn is_known_pure_rust_init_entry_name(name: &str) -> bool {
@@ -5776,12 +6406,17 @@ pub(crate) fn open_pure_rust_history_read_only_view(
         }
         let (index, _) = attempt?;
         let pool = Arc::new(SegmentReaderPool::new(
+            history_dir_handle.clone(),
+            MIN_VALUE_CACHE_BYTES,
+        ));
+        let sst_pool = Arc::new(SstReaderPool::new(
             history_dir_handle,
             MIN_VALUE_CACHE_BYTES,
         ));
         return Ok(Some(Arc::new(PureRustReadView {
             owner: None,
             segments: pool,
+            ssts: sst_pool,
             snapshot: index,
         })));
     }
@@ -5914,6 +6549,7 @@ struct PureRustReadView {
     /// Retains exclusive datadir lock ownership for live snapshots (`None` for standalone read-only views).
     owner: Option<Arc<PureRustHistoryInner>>,
     segments: Arc<SegmentReaderPool>,
+    ssts: Arc<SstReaderPool>,
     snapshot: IndexState,
 }
 
@@ -5930,10 +6566,10 @@ impl StorageReadView for PureRustReadView {
         let TableRoute::Stored(table_id) = route_table(table)? else {
             return Ok(None);
         };
-        match self.snapshot.tables[table_id].get(key) {
+        match self.snapshot.tables[table_id].lookup(key, &self.ssts, true)? {
             Some(StoredEntry::Inline(bytes)) => Ok(Some(bytes.to_vec())),
             Some(StoredEntry::Segment(loc)) => {
-                Ok(Some(self.segments.read_value(*loc, true)?.to_vec()))
+                Ok(Some(self.segments.read_value(loc, true)?.to_vec()))
             }
             None => Ok(None),
         }
@@ -5948,13 +6584,13 @@ impl StorageReadView for PureRustReadView {
         let TableRoute::Stored(table_id) = route_table(table)? else {
             return Ok(false);
         };
-        match self.snapshot.tables[table_id].get(key) {
+        match self.snapshot.tables[table_id].lookup(key, &self.ssts, true)? {
             Some(StoredEntry::Inline(bytes)) => {
-                f(bytes);
+                f(&bytes);
                 Ok(true)
             }
             Some(StoredEntry::Segment(loc)) => {
-                let bytes = self.segments.read_value(*loc, true)?;
+                let bytes = self.segments.read_value(loc, true)?;
                 f(&bytes);
                 Ok(true)
             }
@@ -5971,13 +6607,13 @@ impl StorageReadView for PureRustReadView {
         let TableRoute::Stored(table_id) = route_table(table)? else {
             return Ok(false);
         };
-        match self.snapshot.tables[table_id].get(key) {
+        match self.snapshot.tables[table_id].lookup(key, &self.ssts, false)? {
             Some(StoredEntry::Inline(bytes)) => {
-                f(bytes);
+                f(&bytes);
                 Ok(true)
             }
             Some(StoredEntry::Segment(loc)) => {
-                let bytes = self.segments.read_value(*loc, false)?;
+                let bytes = self.segments.read_value(loc, false)?;
                 f(&bytes);
                 Ok(true)
             }
@@ -5996,13 +6632,43 @@ impl StorageReadView for PureRustReadView {
         let tbl = &self.snapshot.tables[table_id];
         let segments = Arc::clone(&self.segments);
         let start: Box<[u8]> = prefix.into();
-        // O(log N) seek into the ordered BTreeMap, streaming cold values lazily on demand.
-        let iter = tbl.range(start..).map(move |(k, entry)| {
+        if tbl.ssts.is_empty() {
+            // Fast path: O(log N) seek into the ordered in-memory BTreeMap.
+            let iter = tbl.mem.range(start..).filter_map(move |(k, entry)| {
+                let val_res: Result<Box<[u8]>, StoreError> = match entry {
+                    SstEntry::Inline(bytes) => Ok(bytes.clone()),
+                    SstEntry::Segment(loc) => {
+                        segments.read_value(*loc, true).map(|v| v.as_ref().into())
+                    }
+                    SstEntry::Tombstone => return None,
+                };
+                Some(val_res.map(|val| (k.clone(), val)))
+            });
+            return Ok(Box::new(iter));
+        }
+        // Disk-backed SST path: streaming k-way merge across `mem`, `range_deletes`, and `ssts`.
+        let mem_entries: Vec<(Box<[u8]>, SstEntry)> = tbl
+            .mem
+            .range(start..)
+            .map(|(k, e)| (k.clone(), e.clone()))
+            .collect();
+        let merge_iter = SstMergeIter::new(
+            mem_entries,
+            tbl.range_deletes.clone(),
+            &tbl.ssts,
+            &self.ssts,
+            Some(prefix),
+            true,
+            true,
+        )?;
+        let iter = merge_iter.map(move |item| {
+            let (k, entry) = item?;
             let val: Box<[u8]> = match entry {
-                StoredEntry::Inline(bytes) => bytes.clone(),
-                StoredEntry::Segment(loc) => segments.read_value(*loc, true)?.as_ref().into(),
+                SstEntry::Inline(bytes) => bytes,
+                SstEntry::Segment(loc) => segments.read_value(loc, true)?.as_ref().into(),
+                SstEntry::Tombstone => unreachable!("drop_tombstones=true"),
             };
-            Ok((k.clone(), val))
+            Ok((k, val))
         });
         Ok(Box::new(iter))
     }
@@ -6011,18 +6677,14 @@ impl StorageReadView for PureRustReadView {
         let TableRoute::Stored(table_id) = route_table(table)? else {
             return Ok(None);
         };
-        Ok(self.snapshot.tables[table_id]
-            .first_key_value()
-            .map(|(k, _)| k.to_vec()))
+        self.snapshot.tables[table_id].first_live_key(&self.ssts)
     }
 
     fn last_key(&self, table: &'static str) -> Result<Option<Vec<u8>>, StoreError> {
         let TableRoute::Stored(table_id) = route_table(table)? else {
             return Ok(None);
         };
-        Ok(self.snapshot.tables[table_id]
-            .last_key_value()
-            .map(|(k, _)| k.to_vec()))
+        self.snapshot.tables[table_id].last_live_key(&self.ssts)
     }
 
     fn speculative_multi_get_until(
@@ -6055,9 +6717,10 @@ impl StorageReadView for PureRustReadView {
             if should_stop() {
                 return SpeculativeBatchResult::Cancelled;
             }
-            match tbl.get(key) {
-                None => out.push(Ok(None)),
-                Some(StoredEntry::Inline(bytes)) => {
+            match tbl.lookup(key, &self.ssts, fill_cache) {
+                Err(e) => out.push(Err(e)),
+                Ok(None) => out.push(Ok(None)),
+                Ok(Some(StoredEntry::Inline(bytes))) => {
                     if max_value_bytes.is_some_and(|max| bytes.len() > max) {
                         out.push(Err(StoreError::Custom(format!(
                             "speculative read value exceeds max size ({} bytes)",
@@ -6067,7 +6730,7 @@ impl StorageReadView for PureRustReadView {
                         out.push(Ok(Some(bytes.to_vec())));
                     }
                 }
-                Some(StoredEntry::Segment(loc)) => {
+                Ok(Some(StoredEntry::Segment(loc))) => {
                     // Check `ValueLoc.len` BEFORE performing cold disk I/O or allocating.
                     let len_usize = usize::try_from(loc.len).unwrap_or(usize::MAX);
                     if max_value_bytes.is_some_and(|max| len_usize > max) {
@@ -6076,7 +6739,7 @@ impl StorageReadView for PureRustReadView {
                             loc.len
                         ))));
                     } else {
-                        match self.segments.read_value(*loc, fill_cache) {
+                        match self.segments.read_value(loc, fill_cache) {
                             Ok(bytes) => out.push(Ok(Some(bytes.to_vec()))),
                             Err(e) => out.push(Err(e)),
                         }
@@ -6092,9 +6755,9 @@ impl StorageReadView for PureRustReadView {
 }
 
 struct PureRustLockedView {
-    /// Retains exclusive datadir lock ownership and segment pool for the locked view's lifetime.
+    /// Retains exclusive datadir lock ownership and segment/SST pools for the locked view's lifetime.
     owner: Arc<PureRustHistoryInner>,
-    table: Option<Arc<TableMap>>,
+    table: Option<Arc<TableIndex>>,
 }
 
 impl Drop for PureRustLockedView {
@@ -6108,10 +6771,10 @@ impl StorageLockedView for PureRustLockedView {
         let Some(ref tbl) = self.table else {
             return Ok(None);
         };
-        match tbl.get(key) {
+        match tbl.lookup(key, &self.owner.ssts, true)? {
             Some(StoredEntry::Inline(bytes)) => Ok(Some(bytes.to_vec())),
             Some(StoredEntry::Segment(loc)) => {
-                Ok(Some(self.owner.segments.read_value(*loc, true)?.to_vec()))
+                Ok(Some(self.owner.segments.read_value(loc, true)?.to_vec()))
             }
             None => Ok(None),
         }
@@ -6155,6 +6818,7 @@ enum WalOp {
 fn resolve_tx_location_merges(
     index: &IndexState,
     segments: &SegmentReaderPool,
+    ssts: &SstReaderPool,
     ops: &[PendingOp],
 ) -> Result<Vec<Vec<u8>>, StoreError> {
     let TableRoute::Stored(tx_loc_tid) = route_table(TRANSACTION_LOCATIONS)? else {
@@ -6226,10 +6890,13 @@ fn resolve_tx_location_merges(
                     {
                         None
                     }
-                    None => match table.get(key.as_slice()) {
-                        Some(StoredEntry::Inline(bytes)) => Some(bytes.as_ref()),
+                    None => match table.lookup(key.as_slice(), ssts, true)? {
+                        Some(StoredEntry::Inline(bytes)) => {
+                            disk_buf = Arc::from(bytes);
+                            Some(disk_buf.as_ref())
+                        }
                         Some(StoredEntry::Segment(loc)) => {
-                            disk_buf = segments.read_value(*loc, true)?;
+                            disk_buf = segments.read_value(loc, true)?;
                             Some(disk_buf.as_ref())
                         }
                         None => None,
@@ -6258,10 +6925,10 @@ fn apply_wal_ops(index: &mut IndexState, ops: Vec<WalOp>) {
                 value,
             } => {
                 let klen = key.len();
-                let new_entry = StoredEntry::Inline(value.into_boxed_slice());
+                let new_entry = SstEntry::Inline(value.into_boxed_slice());
                 let add_bytes = entry_manifest_bytes(klen, &new_entry);
                 let tbl = Arc::make_mut(&mut index.tables[table_id]);
-                if let Some(old) = tbl.insert(key.into_boxed_slice(), new_entry) {
+                if let Some(old) = tbl.mem.insert(key.into_boxed_slice(), new_entry) {
                     index.table_manifest_bytes[table_id] = index.table_manifest_bytes[table_id]
                         .saturating_sub(entry_manifest_bytes(klen, &old));
                 }
@@ -6270,10 +6937,10 @@ fn apply_wal_ops(index: &mut IndexState, ops: Vec<WalOp>) {
             }
             WalOp::PutSegment { table_id, key, loc } => {
                 let klen = key.len();
-                let new_entry = StoredEntry::Segment(loc);
+                let new_entry = SstEntry::Segment(loc);
                 let add_bytes = entry_manifest_bytes(klen, &new_entry);
                 let tbl = Arc::make_mut(&mut index.tables[table_id]);
-                if let Some(old) = tbl.insert(key.into_boxed_slice(), new_entry) {
+                if let Some(old) = tbl.mem.insert(key.into_boxed_slice(), new_entry) {
                     index.table_manifest_bytes[table_id] = index.table_manifest_bytes[table_id]
                         .saturating_sub(entry_manifest_bytes(klen, &old));
                 }
@@ -6283,9 +6950,27 @@ fn apply_wal_ops(index: &mut IndexState, ops: Vec<WalOp>) {
             WalOp::Delete { table_id, key } => {
                 let klen = key.len();
                 let tbl = Arc::make_mut(&mut index.tables[table_id]);
-                if let Some(old) = tbl.remove(key.as_slice()) {
-                    index.table_manifest_bytes[table_id] = index.table_manifest_bytes[table_id]
-                        .saturating_sub(entry_manifest_bytes(klen, &old));
+                if tbl.ssts.is_empty() {
+                    if let Some(old) = tbl.mem.remove(key.as_slice()) {
+                        index.table_manifest_bytes[table_id] = index.table_manifest_bytes[table_id]
+                            .saturating_sub(entry_manifest_bytes(klen, &old));
+                    }
+                } else if is_key_in_range_deletes(&tbl.range_deletes, key.as_slice()) {
+                    // Range delete already shadows older SST entries; simply drop any memtable
+                    // re-insertion for `key`.
+                    if let Some(old) = tbl.mem.remove(key.as_slice()) {
+                        index.table_manifest_bytes[table_id] = index.table_manifest_bytes[table_id]
+                            .saturating_sub(entry_manifest_bytes(klen, &old));
+                    }
+                } else {
+                    let tomb = SstEntry::Tombstone;
+                    let add_bytes = entry_manifest_bytes(klen, &tomb);
+                    if let Some(old) = tbl.mem.insert(key.into_boxed_slice(), tomb) {
+                        index.table_manifest_bytes[table_id] = index.table_manifest_bytes[table_id]
+                            .saturating_sub(entry_manifest_bytes(klen, &old));
+                    }
+                    index.table_manifest_bytes[table_id] =
+                        index.table_manifest_bytes[table_id].saturating_add(add_bytes);
                 }
             }
             WalOp::DeleteRange {
@@ -6297,22 +6982,29 @@ fn apply_wal_ops(index: &mut IndexState, ops: Vec<WalOp>) {
                     continue;
                 }
                 let tbl = Arc::make_mut(&mut index.tables[table_id]);
-                let start_box: Box<[u8]> = start.into_boxed_slice();
-                let end_box: Box<[u8]> = end.into_boxed_slice();
+                let start_box: Box<[u8]> = start.as_slice().into();
+                let end_box: Box<[u8]> = end.as_slice().into();
                 let to_remove: Vec<Box<[u8]>> = tbl
+                    .mem
                     .range(start_box..end_box)
                     .map(|(k, _)| k.clone())
                     .collect();
                 for k in to_remove {
-                    if let Some(old) = tbl.remove(&k) {
+                    if let Some(old) = tbl.mem.remove(&k) {
                         index.table_manifest_bytes[table_id] = index.table_manifest_bytes[table_id]
                             .saturating_sub(entry_manifest_bytes(k.len(), &old));
                     }
                 }
+                if !tbl.ssts.is_empty() {
+                    let _ = merge_deleted_range_uncovered(&mut tbl.range_deletes, start, end);
+                    index.table_manifest_bytes[table_id] = tbl.recompute_manifest_bytes();
+                }
             }
             WalOp::ClearTable { table_id } => {
                 let tbl = Arc::make_mut(&mut index.tables[table_id]);
-                tbl.clear();
+                tbl.mem.clear();
+                tbl.range_deletes.clear();
+                tbl.ssts.clear();
                 index.table_manifest_bytes[table_id] = 0;
             }
             WalOp::SyncBarrier => {}
@@ -6320,12 +7012,47 @@ fn apply_wal_ops(index: &mut IndexState, ops: Vec<WalOp>) {
     }
 }
 
+fn table_needs_sst_compaction(
+    tbl: &TableIndex,
+    flush_threshold_entries: usize,
+    force_flush_mem: bool,
+) -> bool {
+    if tbl.ssts.len() >= MAX_L0_SSTS {
+        return true;
+    }
+    if !tbl.range_deletes.is_empty() {
+        return true;
+    }
+    if (!tbl.ssts.is_empty() || force_flush_mem) && !tbl.mem.is_empty() {
+        return true;
+    }
+    if tbl.mem.len() >= flush_threshold_entries {
+        return true;
+    }
+    false
+}
+
+fn collect_referenced_ssts(index: &IndexState) -> BTreeMap<u64, Arc<SstMeta>> {
+    let mut referenced = BTreeMap::new();
+    for tbl in &index.tables {
+        for sst in &tbl.ssts {
+            referenced.insert(sst.sst_id, Arc::clone(sst));
+        }
+    }
+    referenced
+}
+
 fn collect_referenced_segments(index: &IndexState) -> HashSet<u32> {
     let mut referenced = HashSet::new();
     for tbl in &index.tables {
-        for entry in tbl.values() {
-            if let StoredEntry::Segment(loc) = entry {
+        for entry in tbl.mem.values() {
+            if let SstEntry::Segment(loc) = entry {
                 referenced.insert(loc.seg_id);
+            }
+        }
+        for sst in &tbl.ssts {
+            for &seg_id in sst.seg_extents.keys() {
+                referenced.insert(seg_id);
             }
         }
     }
@@ -6337,8 +7064,8 @@ fn collect_referenced_segment_extents(
 ) -> Result<BTreeMap<u32, u64>, StoreError> {
     let mut extents: BTreeMap<u32, u64> = BTreeMap::new();
     for tbl in &index.tables {
-        for entry in tbl.values() {
-            if let StoredEntry::Segment(loc) = entry {
+        for entry in tbl.mem.values() {
+            if let SstEntry::Segment(loc) = entry {
                 let end = loc.record_end().ok_or_else(|| {
                     StoreError::Custom(format!(
                         "corrupt index segment offset overflow in seg-{:06}.dat",
@@ -6346,6 +7073,14 @@ fn collect_referenced_segment_extents(
                     ))
                 })?;
                 let slot = extents.entry(loc.seg_id).or_insert(0);
+                if end > *slot {
+                    *slot = end;
+                }
+            }
+        }
+        for sst in &tbl.ssts {
+            for (&seg_id, &end) in &sst.seg_extents {
+                let slot = extents.entry(seg_id).or_insert(0);
                 if end > *slot {
                     *slot = end;
                 }
@@ -6476,6 +7211,15 @@ fn preflight_batch_limits(
         std::array::from_fn(|_| BTreeMap::new());
     let mut deleted_base_ranges: [BTreeMap<Vec<u8>, Vec<u8>>; NUM_STORED_TABLES] =
         std::array::from_fn(|_| BTreeMap::new());
+    let mut projected_range_deletes: [BTreeMap<Vec<u8>, Vec<u8>>; NUM_STORED_TABLES] =
+        std::array::from_fn(|tid| index.tables[tid].range_deletes.clone());
+    let mut projected_range_del_bytes: [u64; NUM_STORED_TABLES] = std::array::from_fn(|tid| {
+        index.tables[tid]
+            .range_deletes
+            .iter()
+            .map(|(s, e)| range_delete_manifest_bytes(s, e))
+            .fold(0u64, u64::saturating_add)
+    });
 
     let current_entry_size = |tid: usize,
                               key: &[u8],
@@ -6489,6 +7233,7 @@ fn preflight_batch_limits(
             None
         } else {
             index.tables[tid]
+                .mem
                 .get(key)
                 .map(|e| entry_manifest_bytes(key.len(), e))
         }
@@ -6553,7 +7298,18 @@ fn preflight_batch_limits(
                 {
                     projected_table_bytes[tid] = projected_table_bytes[tid].saturating_sub(old_sz);
                 }
-                overlay[tid].insert(k.clone(), None);
+                let has_ssts = !cleared[tid] && !index.tables[tid].ssts.is_empty();
+                if has_ssts && !is_key_in_range_deletes(&projected_range_deletes[tid], k) {
+                    let tomb_sz = entry_manifest_bytes(k.len(), &SstEntry::Tombstone);
+                    projected_table_bytes[tid] = projected_table_bytes[tid]
+                        .checked_add(tomb_sz)
+                        .ok_or_else(|| {
+                            StoreError::Custom("manifest capacity overflow".to_string())
+                        })?;
+                    overlay[tid].insert(k.clone(), Some(tomb_sz));
+                } else {
+                    overlay[tid].insert(k.clone(), None);
+                }
             }
             PendingOp::DeleteRange(tid, s, e) => {
                 let tid = *tid;
@@ -6575,9 +7331,6 @@ fn preflight_batch_limits(
                     .checked_add(10u64.saturating_add((s.len() + e.len()) as u64))
                     .ok_or_else(|| StoreError::Custom("WAL frame size overflow".to_string()))?;
                 if s < e {
-                    // 1. Scan ONLY newly uncovered base sub-intervals FIRST (while `overlay[tid]`
-                    //    still records any keys already accounted for by earlier `Put`/`Delete`
-                    //    ops so no base key is ever subtracted twice!).
                     if !cleared[tid] {
                         let uncovered = merge_deleted_range_uncovered(
                             &mut deleted_base_ranges[tid],
@@ -6587,17 +7340,32 @@ fn preflight_batch_limits(
                         for (sub_s, sub_e) in uncovered {
                             let start_box: Box<[u8]> = sub_s.into_boxed_slice();
                             let end_box: Box<[u8]> = sub_e.into_boxed_slice();
-                            for (bk, bentry) in index.tables[tid].range(start_box..end_box) {
+                            for (bk, bentry) in index.tables[tid].mem.range(start_box..end_box) {
                                 if !overlay[tid].contains_key(bk.as_ref()) {
                                     projected_table_bytes[tid] = projected_table_bytes[tid]
                                         .saturating_sub(entry_manifest_bytes(bk.len(), bentry));
                                 }
                             }
                         }
+                        if !index.tables[tid].ssts.is_empty() {
+                            let _ = merge_deleted_range_uncovered(
+                                &mut projected_range_deletes[tid],
+                                s.clone(),
+                                e.clone(),
+                            );
+                            let new_rd_bytes: u64 = projected_range_deletes[tid]
+                                .iter()
+                                .map(|(rs, re)| range_delete_manifest_bytes(rs, re))
+                                .fold(0u64, u64::saturating_add);
+                            projected_table_bytes[tid] = projected_table_bytes[tid]
+                                .saturating_sub(projected_range_del_bytes[tid])
+                                .checked_add(new_rd_bytes)
+                                .ok_or_else(|| {
+                                    StoreError::Custom("manifest capacity overflow".to_string())
+                                })?;
+                            projected_range_del_bytes[tid] = new_rd_bytes;
+                        }
                     }
-                    // 2. Remove matching overlay entries via BTreeMap range scan (O(log |overlay|
-                    //    + matched), never full overlay scan); `deleted_base_ranges[tid]` now
-                    //    covers `[s, e)` so future lookups see `None`.
                     let matched_overlay: Vec<Vec<u8>> = overlay[tid]
                         .range(s.clone()..e.clone())
                         .map(|(k, _)| k.clone())
@@ -6626,6 +7394,8 @@ fn preflight_batch_limits(
                 projected_table_bytes[tid] = 0;
                 overlay[tid].clear();
                 deleted_base_ranges[tid].clear();
+                projected_range_deletes[tid].clear();
+                projected_range_del_bytes[tid] = 0;
                 cleared[tid] = true;
             }
         }
@@ -6848,6 +7618,7 @@ fn write_manifest_streaming_in(
     next_wal_id: u64,
     next_seq: u64,
     active_seg_id: u32,
+    next_sst_id: u64,
     created_tmp: Option<&mut bool>,
     #[cfg(unix)] on_created: Option<&mut dyn FnMut((u64, u64))>,
 ) -> Result<(File, Option<(u64, u64)>, u64), StoreError> {
@@ -6880,18 +7651,26 @@ fn write_manifest_streaming_in(
     w.write_all_checked(&next_seq.to_le_bytes())?;
     w.write_all_checked(&active_seg_id.to_le_bytes())?;
     w.write_all_checked(&(NUM_STORED_TABLES as u32).to_le_bytes())?;
+    w.write_all_checked(&next_sst_id.to_le_bytes())?;
 
     for tbl in &index.tables {
-        let count = u64::try_from(tbl.len())
+        let mem_count = u64::try_from(tbl.mem.len())
             .map_err(|_| StoreError::Custom("manifest table entry count overflow".to_string()))?;
-        w.write_all_checked(&count.to_le_bytes())?;
-        for (k, entry) in tbl.iter() {
+        let rd_count = u32::try_from(tbl.range_deletes.len())
+            .map_err(|_| StoreError::Custom("manifest range_deletes count overflow".to_string()))?;
+        let sst_count = u32::try_from(tbl.ssts.len())
+            .map_err(|_| StoreError::Custom("manifest SST count overflow".to_string()))?;
+        w.write_all_checked(&mem_count.to_le_bytes())?;
+        w.write_all_checked(&rd_count.to_le_bytes())?;
+        w.write_all_checked(&sst_count.to_le_bytes())?;
+
+        for (k, entry) in &tbl.mem {
             let klen = u32::try_from(k.len())
                 .map_err(|_| StoreError::Custom("manifest key exceeds u32::MAX".to_string()))?;
             w.write_all_checked(&klen.to_le_bytes())?;
             w.write_all_checked(k)?;
             match entry {
-                StoredEntry::Inline(v) => {
+                SstEntry::Inline(v) => {
                     let vlen = u32::try_from(v.len()).map_err(|_| {
                         StoreError::Custom("manifest inline value exceeds u32::MAX".to_string())
                     })?;
@@ -6899,14 +7678,32 @@ fn write_manifest_streaming_in(
                     w.write_all_checked(&vlen.to_le_bytes())?;
                     w.write_all_checked(v)?;
                 }
-                StoredEntry::Segment(loc) => {
+                SstEntry::Segment(loc) => {
                     w.write_all_checked(&[ENTRY_TAG_SEGMENT])?;
                     w.write_all_checked(&loc.seg_id.to_le_bytes())?;
                     w.write_all_checked(&loc.offset.to_le_bytes())?;
                     w.write_all_checked(&loc.len.to_le_bytes())?;
                     w.write_all_checked(&loc.crc32c.to_le_bytes())?;
                 }
+                SstEntry::Tombstone => {
+                    w.write_all_checked(&[ENTRY_TAG_TOMBSTONE])?;
+                }
             }
+        }
+        for (start, end) in &tbl.range_deletes {
+            let slen = u32::try_from(start.len()).map_err(|_| {
+                StoreError::Custom("manifest range_delete start exceeds u32::MAX".to_string())
+            })?;
+            let elen = u32::try_from(end.len()).map_err(|_| {
+                StoreError::Custom("manifest range_delete end exceeds u32::MAX".to_string())
+            })?;
+            w.write_all_checked(&slen.to_le_bytes())?;
+            w.write_all_checked(start)?;
+            w.write_all_checked(&elen.to_le_bytes())?;
+            w.write_all_checked(end)?;
+        }
+        for sst in &tbl.ssts {
+            sst.encode(|chunk| w.write_all_checked(chunk))?;
         }
     }
 
@@ -6940,6 +7737,7 @@ struct ManifestMeta {
     next_wal_id: u64,
     next_seq: u64,
     active_seg_id: u32,
+    next_sst_id: u64,
 }
 
 fn decode_manifest(bytes: &[u8]) -> Result<(IndexState, ManifestMeta), StoreError> {
@@ -6964,7 +7762,7 @@ fn decode_manifest(bytes: &[u8]) -> Result<(IndexState, ManifestMeta), StoreErro
         ));
     }
     let version = cur.read_u32()?;
-    if version != MANIFEST_VERSION {
+    if version != MANIFEST_VERSION && version != MANIFEST_VERSION_V2 {
         return Err(StoreError::Custom(format!(
             "unsupported manifest.bin version {version}"
         )));
@@ -6978,14 +7776,25 @@ fn decode_manifest(bytes: &[u8]) -> Result<(IndexState, ManifestMeta), StoreErro
             "corrupt manifest.bin: expected {NUM_STORED_TABLES} tables, got {num_tables}"
         )));
     }
+    let next_sst_id = if version == MANIFEST_VERSION {
+        cur.read_u64()?
+    } else {
+        1
+    };
 
     let mut index = IndexState::default();
+    let mut seen_sst_ids: HashSet<u64> = HashSet::new();
     for (tid, tbl_arc) in index.tables.iter_mut().enumerate() {
-        let count = usize::try_from(cur.read_u64()?)
+        let mem_count = usize::try_from(cur.read_u64()?)
             .map_err(|_| StoreError::Custom("manifest entry count exceeds usize".to_string()))?;
+        let (rd_count, sst_count) = if version == MANIFEST_VERSION {
+            (cur.read_u32()? as usize, cur.read_u32()? as usize)
+        } else {
+            (0usize, 0usize)
+        };
         let tbl = Arc::make_mut(tbl_arc);
         let mut tbl_bytes: u64 = 0;
-        for _ in 0..count {
+        for _ in 0..mem_count {
             let klen = cur.read_u32()? as usize;
             let key: Box<[u8]> = cur.read_bytes(klen)?.into();
             let tag = cur.read_u8()?;
@@ -6997,7 +7806,7 @@ fn decode_manifest(bytes: &[u8]) -> Result<(IndexState, ManifestMeta), StoreErro
                             "corrupt manifest.bin: inline value length {vlen} > {INLINE_VALUE_THRESHOLD}"
                         )));
                     }
-                    StoredEntry::Inline(cur.read_bytes(vlen)?.into())
+                    SstEntry::Inline(cur.read_bytes(vlen)?.into())
                 }
                 ENTRY_TAG_SEGMENT => {
                     let seg_id = cur.read_u32()?;
@@ -7009,13 +7818,14 @@ fn decode_manifest(bytes: &[u8]) -> Result<(IndexState, ManifestMeta), StoreErro
                             "corrupt manifest.bin: segment record length {len} exceeds limit"
                         )));
                     }
-                    StoredEntry::Segment(ValueLoc {
+                    SstEntry::Segment(ValueLoc {
                         seg_id,
                         offset,
                         len,
                         crc32c: crc,
                     })
                 }
+                ENTRY_TAG_TOMBSTONE if version == MANIFEST_VERSION => SstEntry::Tombstone,
                 other => {
                     return Err(StoreError::Custom(format!(
                         "corrupt manifest.bin entry tag {other}"
@@ -7023,10 +7833,59 @@ fn decode_manifest(bytes: &[u8]) -> Result<(IndexState, ManifestMeta), StoreErro
                 }
             };
             let add_bytes = entry_manifest_bytes(klen, &entry);
-            if let Some(old) = tbl.insert(key, entry) {
+            if let Some(old) = tbl.mem.insert(key, entry) {
                 tbl_bytes = tbl_bytes.saturating_sub(entry_manifest_bytes(klen, &old));
             }
             tbl_bytes = tbl_bytes.saturating_add(add_bytes);
+        }
+        let mut prev_rd_end: Option<Vec<u8>> = None;
+        for _ in 0..rd_count {
+            let slen = cur.read_u32()? as usize;
+            let start = cur.read_bytes(slen)?.to_vec();
+            let elen = cur.read_u32()? as usize;
+            let end = cur.read_bytes(elen)?.to_vec();
+            if start >= end {
+                return Err(StoreError::Custom(
+                    "corrupt manifest.bin: range_delete start >= end".to_string(),
+                ));
+            }
+            if let Some(ref prev_end) = prev_rd_end
+                && start < *prev_end
+            {
+                return Err(StoreError::Custom(
+                    "corrupt manifest.bin: overlapping or unsorted range_deletes".to_string(),
+                ));
+            }
+            tbl_bytes = tbl_bytes.saturating_add(range_delete_manifest_bytes(&start, &end));
+            prev_rd_end = Some(end.clone());
+            tbl.range_deletes.insert(start, end);
+        }
+        for _ in 0..sst_count {
+            let mut rem = cur.remaining();
+            let start_len = rem.len();
+            let sst = SstMeta::decode(&mut rem)?;
+            let consumed = start_len - rem.len();
+            let _ = cur.read_bytes(consumed)?;
+            if usize::from(sst.table_id) != tid {
+                return Err(StoreError::Custom(format!(
+                    "corrupt manifest.bin: SST idx-{:06}.sst table_id {} != {tid}",
+                    sst.sst_id, sst.table_id
+                )));
+            }
+            if sst.sst_id >= next_sst_id {
+                return Err(StoreError::Custom(format!(
+                    "corrupt manifest.bin: SST id {} >= next_sst_id {next_sst_id}",
+                    sst.sst_id
+                )));
+            }
+            if !seen_sst_ids.insert(sst.sst_id) {
+                return Err(StoreError::Custom(format!(
+                    "corrupt manifest.bin: duplicate SST id {}",
+                    sst.sst_id
+                )));
+            }
+            tbl_bytes = tbl_bytes.saturating_add(sst.serialized_bytes());
+            tbl.ssts.push(Arc::new(sst));
         }
         index.table_manifest_bytes[tid] = tbl_bytes;
     }
@@ -7042,6 +7901,7 @@ fn decode_manifest(bytes: &[u8]) -> Result<(IndexState, ManifestMeta), StoreErro
             next_wal_id,
             next_seq,
             active_seg_id,
+            next_sst_id,
         },
     ))
 }
@@ -7527,6 +8387,7 @@ fn initialize_fresh_history_dir(
             0,
             1,
             0,
+            1,
             None,
             #[cfg(unix)]
             Some(&mut reg_init_file),
@@ -7656,6 +8517,7 @@ struct RecoveryInfo {
     active_seg_id: u32,
     active_wal_id: u64,
     next_seq: u64,
+    next_sst_id: u64,
     replayed_segments: HashSet<u32>,
     replayed_any_wal_frames: bool,
     needs_recovery_sync_barrier: bool,
@@ -7664,10 +8526,13 @@ struct RecoveryInfo {
     last_replayed_wal_valid_len: u64,
     uncommitted_prepared_wals: Vec<String>,
     has_unreferenced_sealed_segments: bool,
+    has_unreferenced_ssts: bool,
     active_seg_identity: Option<(u64, u64)>,
     active_wal_identity: Option<(u64, u64)>,
     seg_identities: FxHashMap<u32, (Option<(u64, u64)>, u64)>,
     seg_physical_lengths: FxHashMap<u32, u64>,
+    sst_identities: FxHashMap<u64, (Option<(u64, u64)>, u64)>,
+    sst_physical_lengths: FxHashMap<u64, u64>,
     uncompacted_seg_extents: BTreeMap<u32, u64>,
     format_id_identity: (Option<(u64, u64)>, u64),
     manifest_identity: (Option<(u64, u64)>, u64),
@@ -7805,10 +8670,60 @@ fn load_and_recover_state(
         seg_identities.get(&active_seg_id).copied(),
     )?;
 
+    // Inventory existing immutable SST index files (`idx-NNNNNN.sst`), rejecting symlinks,
+    // non-canonical names, duplicate inodes, and `EDBCODE1` primary-slab files, and validate
+    // every manifest-referenced SST's exact file length & CRC32C-verified `EDBI` footer.
+    let sst_files = history_dir.list_sst_files()?;
+    let mut sst_lengths: FxHashMap<u64, u64> = FxHashMap::default();
+    let mut sst_identities_raw: FxHashMap<u64, (u64, u64)> = FxHashMap::default();
+    let mut max_observed_sst_id: u64 = 0;
+    for (sst_id, sname) in &sst_files {
+        let mut f = history_dir.open_ro_nofollow_regular(sname, false, None)?;
+        let smeta = f.metadata().map_err(|e| {
+            StoreError::Custom(format!(
+                "failed fstat SST {}: {e}",
+                history_dir.entry_display(sname).display()
+            ))
+        })?;
+        if smeta.len() >= 8 {
+            let mut magic = [0u8; 8];
+            f.read_exact(&mut magic).map_err(|e| {
+                StoreError::Custom(format!(
+                    "failed reading header of SST {}: {e}",
+                    history_dir.entry_display(sname).display()
+                ))
+            })?;
+            if &magic == b"EDBCODE1" {
+                return Err(StoreError::Custom(format!(
+                    "corrupt EthrexDbChainHistory: SST {} contains primary EDBCODE1 slab data",
+                    history_dir.entry_display(sname).display()
+                )));
+            }
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let key = (smeta.dev(), smeta.ino());
+            if !seen_inodes.insert(key) {
+                return Err(StoreError::Custom(format!(
+                    "corrupt EthrexDbChainHistory: duplicate hard-linked inode detected at {}",
+                    history_dir.entry_display(sname).display()
+                )));
+            }
+            sst_identities_raw.insert(*sst_id, key);
+        }
+        sst_lengths.insert(*sst_id, smeta.len());
+        if *sst_id > max_observed_sst_id {
+            max_observed_sst_id = *sst_id;
+        }
+    }
+    let next_sst_id = meta.next_sst_id.max(max_observed_sst_id.saturating_add(1));
+
     let mut max_live_seg_end: FxHashMap<u32, u64> = FxHashMap::default();
+    let mut manifest_referenced_ssts: HashSet<u64> = HashSet::new();
     for tbl in &index.tables {
-        for entry in tbl.values() {
-            if let StoredEntry::Segment(loc) = entry {
+        for entry in tbl.mem.values() {
+            if let SstEntry::Segment(loc) = entry {
                 let Some(file_len) = seg_lengths.get(&loc.seg_id).copied() else {
                     return Err(StoreError::Custom(format!(
                         "corrupt EthrexDbChainHistory: manifest references missing segment seg-{:06}.dat",
@@ -7830,6 +8745,43 @@ fn load_and_recover_state(
                 let e = max_live_seg_end.entry(loc.seg_id).or_insert(0);
                 if rec_end > *e {
                     *e = rec_end;
+                }
+            }
+        }
+        for sst in &tbl.ssts {
+            manifest_referenced_ssts.insert(sst.sst_id);
+            let sname = sst_filename(sst.sst_id);
+            let Some(disk_len) = sst_lengths.get(&sst.sst_id).copied() else {
+                return Err(StoreError::Custom(format!(
+                    "corrupt EthrexDbChainHistory: manifest references missing SST {sname}"
+                )));
+            };
+            if disk_len != sst.file_len {
+                return Err(StoreError::Custom(format!(
+                    "corrupt EthrexDbChainHistory: SST {sname} length {disk_len} != manifest expected {}",
+                    sst.file_len
+                )));
+            }
+            let sst_file = history_dir.open_ro_nofollow_regular(
+                &sname,
+                false,
+                sst_identities_raw.get(&sst.sst_id).copied(),
+            )?;
+            let _ = verify_sst_file_footer(&sst_file, sst)?;
+            for (&seg_id, &req_end) in &sst.seg_extents {
+                let Some(file_len) = seg_lengths.get(&seg_id).copied() else {
+                    return Err(StoreError::Custom(format!(
+                        "corrupt EthrexDbChainHistory: SST {sname} references missing segment seg-{seg_id:06}.dat"
+                    )));
+                };
+                if req_end > file_len {
+                    return Err(StoreError::Custom(format!(
+                        "corrupt EthrexDbChainHistory: SST {sname} segment extent {req_end} exceeds seg-{seg_id:06}.dat length {file_len}"
+                    )));
+                }
+                let e = max_live_seg_end.entry(seg_id).or_insert(0);
+                if req_end > *e {
+                    *e = req_end;
                 }
             }
         }
@@ -8256,6 +9208,10 @@ fn load_and_recover_state(
     let has_unreferenced_sealed_segments = seg_files
         .iter()
         .any(|(seg_id, _)| *seg_id < active_seg_id && !referenced_segs.contains(seg_id));
+    let referenced_ssts = collect_referenced_ssts(&index);
+    let has_unreferenced_ssts = sst_files.iter().any(|(sst_id, _)| {
+        !referenced_ssts.contains_key(sst_id) || !manifest_referenced_ssts.contains(sst_id)
+    });
     let max_live_active_seg_end = max_live_seg_end.get(&active_seg_id).copied().unwrap_or(0);
     let active_seg_identity = seg_identities.get(&active_seg_id).copied();
     let mut verified_seg_identities: FxHashMap<u32, (Option<(u64, u64)>, u64)> =
@@ -8267,6 +9223,12 @@ fn load_and_recover_state(
             .unwrap_or_else(|| seg_lengths.get(seg_id).copied().unwrap_or(0));
         verified_seg_identities.insert(*seg_id, (seg_identities.get(seg_id).copied(), min_len));
     }
+    let mut verified_sst_identities: FxHashMap<u64, (Option<(u64, u64)>, u64)> =
+        FxHashMap::default();
+    for (sst_id, _) in &sst_files {
+        let flen = sst_lengths.get(sst_id).copied().unwrap_or(0);
+        verified_sst_identities.insert(*sst_id, (sst_identities_raw.get(sst_id).copied(), flen));
+    }
     let uncompacted_seg_extents: BTreeMap<u32, u64> = max_live_seg_end.into_iter().collect();
     Ok((
         index,
@@ -8275,6 +9237,7 @@ fn load_and_recover_state(
             active_seg_id,
             active_wal_id,
             next_seq: expected_seq,
+            next_sst_id,
             replayed_segments,
             replayed_any_wal_frames,
             needs_recovery_sync_barrier,
@@ -8283,10 +9246,13 @@ fn load_and_recover_state(
             last_replayed_wal_valid_len,
             uncommitted_prepared_wals,
             has_unreferenced_sealed_segments,
+            has_unreferenced_ssts,
             active_seg_identity,
             active_wal_identity,
             seg_identities: verified_seg_identities,
             seg_physical_lengths: seg_lengths,
+            sst_identities: verified_sst_identities,
+            sst_physical_lengths: sst_lengths,
             uncompacted_seg_extents,
             format_id_identity,
             manifest_identity: (manifest_id, manifest_len),
@@ -8314,30 +9280,45 @@ fn verify_indexed_segment_records(
     max_total_bytes: Option<u64>,
     context: &str,
 ) -> Result<bool, StoreError> {
-    if let Some(cap) = max_total_bytes {
-        let mut total_live_bytes: u64 = 0;
-        for tbl in &index.tables {
-            for entry in tbl.values() {
-                if let StoredEntry::Segment(loc) = entry {
+    let sst_pool = Arc::new(SstReaderPool::new(
+        history_dir.clone(),
+        MIN_VALUE_CACHE_BYTES,
+    ));
+    let mut refs: Vec<ValueLoc> = Vec::new();
+    let mut total_live_bytes: u64 = 0;
+
+    // Collect & validate every live cold segment reference from BOTH `mem` AND every
+    // referenced immutable SST (which simultaneously verifies every SST's Bloom filter,
+    // sparse index, and every data block's CRC32C checksum!).
+    for tbl in &index.tables {
+        for entry in tbl.mem.values() {
+            if let SstEntry::Segment(loc) = entry {
+                total_live_bytes = total_live_bytes
+                    .saturating_add(SEGMENT_RECORD_HEADER_LEN as u64)
+                    .saturating_add(loc.len as u64);
+                if max_total_bytes.is_some_and(|cap| total_live_bytes > cap) {
+                    return Ok(false);
+                }
+                refs.push(*loc);
+            }
+        }
+        for sst in &tbl.ssts {
+            let mut it = sst_pool.iter_from(Arc::clone(sst), None, false)?;
+            while let Some((_k, entry)) = it.next_entry()? {
+                if let SstEntry::Segment(loc) = entry {
                     total_live_bytes = total_live_bytes
                         .saturating_add(SEGMENT_RECORD_HEADER_LEN as u64)
                         .saturating_add(loc.len as u64);
-                    if total_live_bytes > cap {
+                    if max_total_bytes.is_some_and(|cap| total_live_bytes > cap) {
                         return Ok(false);
                     }
+                    refs.push(loc);
                 }
             }
         }
     }
-    let mut refs: Vec<ValueLoc> = Vec::new();
-    for tbl in &index.tables {
-        for entry in tbl.values() {
-            if let StoredEntry::Segment(loc) = entry {
-                refs.push(*loc);
-            }
-        }
-    }
     refs.sort_unstable_by_key(|loc| (loc.seg_id, loc.offset));
+    refs.dedup();
 
     let mut cur_seg: Option<(u32, File)> = None;
     let mut rec_buf: Vec<u8> = Vec::new();
@@ -8457,21 +9438,10 @@ fn verify_staged_checkpoint_integrity(
         )));
     }
     for tid in 0..NUM_STORED_TABLES {
-        let expected_tbl = &expected_index.tables[tid];
-        let staged_tbl = &staged_index.tables[tid];
-        if expected_tbl.len() != staged_tbl.len() {
+        if expected_index.tables[tid] != staged_index.tables[tid] {
             return Err(StoreError::Custom(format!(
-                "staged checkpoint table {tid} entry count mismatch ({} != {})",
-                staged_tbl.len(),
-                expected_tbl.len()
+                "staged checkpoint table {tid} content mismatch against live compacted index"
             )));
-        }
-        for ((ek, ev), (sk, sv)) in expected_tbl.iter().zip(staged_tbl.iter()) {
-            if ek != sk || ev != sv {
-                return Err(StoreError::Custom(format!(
-                    "staged checkpoint table {tid} content mismatch against live compacted index"
-                )));
-            }
         }
     }
 
@@ -8613,6 +9583,10 @@ impl<'a> ByteCursor<'a> {
 
     fn is_empty(&self) -> bool {
         self.pos >= self.data.len()
+    }
+
+    fn remaining(&self) -> &'a [u8] {
+        &self.data[self.pos..]
     }
 
     fn read_bytes(&mut self, n: usize) -> Result<&'a [u8], StoreError> {
@@ -10194,8 +11168,13 @@ mod tests {
                 |db: &EthrexDbChainHistory, ops: Vec<PendingOp>| {
                     let projected = {
                         let idx = db.inner.index.read().expect("read idx");
-                        let resolved = resolve_tx_location_merges(&idx, &db.inner.segments, &ops)
-                            .expect("resolve merges");
+                        let resolved = resolve_tx_location_merges(
+                            &idx,
+                            &db.inner.segments,
+                            &db.inner.ssts,
+                            &ops,
+                        )
+                        .expect("resolve merges");
                         let (_frame_len, projected_total) =
                             preflight_batch_limits(&idx, &ops, &resolved).expect("preflight");
                         projected_total
@@ -10790,6 +11769,601 @@ mod tests {
                     "unexpected error: {err}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn stage3a_sst_flush_l0_to_base_compaction_tombstones_range_deletes_and_reopen() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let hdir = dir.path().join(CHAIN_HISTORY_SUBDIR);
+        // Low SST flush threshold (16 entries) and small chunk target (8 KiB) to aggressively
+        // exercise L0 flushing, multi-chunk streaming k-way compaction, tombstones, and range
+        // deletes in milliseconds.
+        let db = EthrexDbChainHistory::open_with_sst_tuning_for_test(
+            dir.path(),
+            2 * 1024 * 1024,
+            64 * 1024,
+            16,
+            8 * 1024,
+        )
+        .expect("open with small SST tuning");
+
+        let mut expected_headers: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+        let mut expected_bodies: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+        let mut expected_receipts: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+
+        // 1. Write 6 waves of 32 keys each (crossing MAX_L0_SSTS = 4 -> L0->base k-way compaction!)
+        for wave in 0u32..6 {
+            let mut tx = db.begin_write().expect("begin_write");
+            for i in 0u32..32 {
+                let idx = wave * 32 + i;
+                let hk = format!("hdr-{idx:05}").into_bytes();
+                let hv = format!("inline-header-{idx:05}").into_bytes();
+                tx.put(HEADERS, &hk, &hv).expect("put header");
+                expected_headers.insert(hk, hv);
+
+                let bk = format!("body-{idx:05}").into_bytes();
+                let bv = vec![(idx % 251) as u8; 256]; // cold segment value (> 64 B)
+                tx.put(BODIES, &bk, &bv).expect("put body");
+                expected_bodies.insert(bk, bv);
+
+                let mut rk = vec![0u8; 40];
+                rk[0..4].copy_from_slice(&wave.to_be_bytes());
+                rk[32..40].copy_from_slice(&(i as u64).to_be_bytes());
+                let rv = format!("rcpt-{wave}-{i}").into_bytes();
+                tx.put(RECEIPTS_V2, &rk, &rv).expect("put receipt");
+                expected_receipts.insert(rk, rv);
+            }
+            tx.commit().expect("commit wave");
+            db.flush().expect("flush wave");
+        }
+
+        // Verify immutable SST files exist, manifest.bin is tiny, and byte accounting is exact!
+        let sst_files: Vec<String> = fs::read_dir(&hdir)
+            .expect("readdir")
+            .filter_map(|e| e.ok())
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|n| n.starts_with("idx-") && n.ends_with(".sst"))
+            .collect();
+        assert!(!sst_files.is_empty(), "expected idx-*.sst files on disk");
+        let manifest_len = fs::metadata(hdir.join("manifest.bin"))
+            .expect("stat manifest")
+            .len();
+        let tracked_len = {
+            let idx = db.inner.index.read().expect("read idx");
+            MANIFEST_BASE_BYTES + idx.table_manifest_bytes.iter().sum::<u64>()
+        };
+        assert_eq!(
+            tracked_len, manifest_len,
+            "manifest v3 byte counter must match disk length exactly with SSTs"
+        );
+        assert!(
+            manifest_len < 16 * 1024,
+            "manifest.bin with SST descriptors must stay tiny (got {manifest_len} B)"
+        );
+
+        // 2. Overwrite inline->cold & cold->inline, point-delete SST keys, delete_range SST keys,
+        //    AND re-insert a key strictly INSIDE the deleted range (proving mem rank=0 overrides
+        //    range_deletes!).
+        {
+            let mut tx = db.begin_write().expect("begin_write mutations");
+            // Overwrite inline header with cold payload (> 64 B)
+            let cold_hdr = vec![0xEE; 200];
+            tx.put(HEADERS, b"hdr-00010", &cold_hdr)
+                .expect("put cold hdr");
+            expected_headers.insert(b"hdr-00010".to_vec(), cold_hdr);
+
+            // Overwrite cold body with inline payload (<= 64 B)
+            let small_body = b"tiny-body-override".to_vec();
+            tx.put(BODIES, b"body-00015", &small_body)
+                .expect("put small body");
+            expected_bodies.insert(b"body-00015".to_vec(), small_body);
+
+            // Point-delete SST keys (including first & last keys to test tombstone-aware first/last!)
+            for k in [b"hdr-00000".as_slice(), b"hdr-00020", b"hdr-00191"] {
+                tx.delete(HEADERS, k).expect("delete hdr");
+                expected_headers.remove(k);
+            }
+
+            // Delete range [hdr-00050, hdr-00090) across SSTs
+            tx.delete_range(HEADERS, b"hdr-00050", b"hdr-00090")
+                .expect("delete_range");
+            expected_headers.retain(|k, _| {
+                k.as_slice() < b"hdr-00050".as_slice() || k.as_slice() >= b"hdr-00090".as_slice()
+            });
+
+            // Re-insert hdr-00070 INSIDE [hdr-00050, hdr-00090)!
+            let revived = b"revived-inside-deleted-range".to_vec();
+            tx.put(HEADERS, b"hdr-00070", &revived).expect("re-insert");
+            expected_headers.insert(b"hdr-00070".to_vec(), revived);
+
+            // TRANSACTION_LOCATIONS merge on an SST-backed key!
+            use ethrex_common::H256;
+            use ethrex_rlp::encode::RLPEncode;
+            let loc1 = vec![(10u64, H256::from([0x11u8; 32]), 0u64)].encode_to_vec();
+            let loc2 = vec![(11u64, H256::from([0x22u8; 32]), 2u64)].encode_to_vec();
+            for i in 0u32..24 {
+                let tk = format!("tx-{i:04}").into_bytes();
+                tx.merge(TRANSACTION_LOCATIONS, &tk, &loc1)
+                    .expect("merge loc1");
+            }
+            tx.commit().expect("commit mutations");
+            db.flush().expect("flush mutations (into SSTs)");
+
+            // Merge loc2 onto SST-backed tx-0005
+            let mut tx2 = db.begin_write().expect("begin_write merge2");
+            tx2.merge(TRANSACTION_LOCATIONS, b"tx-0005", &loc2)
+                .expect("merge loc2");
+            tx2.commit().expect("commit merge2");
+        }
+
+        // Verify live reads BEFORE compaction of range_deletes/tombstones, AFTER compaction, AND AFTER reopen!
+        for phase in 0..3 {
+            if phase == 1 {
+                db.flush()
+                    .expect("compact range_deletes & tombstones into base SST");
+            }
+            let view: Arc<dyn StorageReadView> = if phase < 2 {
+                db.begin_read().expect("begin_read")
+            } else {
+                drop(db);
+                let reopened = EthrexDbChainHistory::open_with_sst_tuning_for_test(
+                    dir.path(),
+                    2 * 1024 * 1024,
+                    64 * 1024,
+                    16,
+                    8 * 1024,
+                )
+                .expect("reopen after SST compaction");
+                let r = reopened.begin_read().expect("begin_read reopened");
+                // Verify all expected headers, bodies, receipts, first_key, last_key, prefix_iterator
+                for (k, v) in &expected_headers {
+                    assert_eq!(
+                        r.get(HEADERS, k).expect("get hdr").as_deref(),
+                        Some(v.as_slice()),
+                        "header mismatch at phase {phase}"
+                    );
+                }
+                assert_eq!(r.get(HEADERS, b"hdr-00000").expect("get del"), None);
+                assert_eq!(r.get(HEADERS, b"hdr-00060").expect("get rangedel"), None);
+                assert_eq!(r.get(HEADERS, b"hdr-00191").expect("get del last"), None);
+                assert_eq!(
+                    r.first_key(HEADERS).expect("first_key"),
+                    expected_headers.keys().next().cloned()
+                );
+                assert_eq!(
+                    r.last_key(HEADERS).expect("last_key"),
+                    expected_headers.keys().next_back().cloned()
+                );
+                // Full prefix_iterator check over HEADERS
+                let scanned: Vec<(Vec<u8>, Vec<u8>)> = r
+                    .prefix_iterator(HEADERS, b"hdr-")
+                    .expect("prefix_iter")
+                    .map(|res| {
+                        let (k, v) = res.expect("iter item");
+                        (k.to_vec(), v.to_vec())
+                    })
+                    .collect();
+                let exp_vec: Vec<(Vec<u8>, Vec<u8>)> = expected_headers
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
+                assert_eq!(
+                    scanned, exp_vec,
+                    "prefix_iterator mismatch at phase {phase}"
+                );
+
+                for (k, v) in &expected_bodies {
+                    assert_eq!(
+                        r.get(BODIES, k).expect("get body").as_deref(),
+                        Some(v.as_slice())
+                    );
+                }
+                // Check merged TRANSACTION_LOCATIONS across SST
+                let merged_raw = r
+                    .get(TRANSACTION_LOCATIONS, b"tx-0005")
+                    .expect("get merged tx")
+                    .expect("merged tx present");
+                use ethrex_rlp::decode::RLPDecode;
+                let locs = Vec::<(u64, ethrex_common::H256, u64)>::decode(&merged_raw)
+                    .expect("decode merged locs");
+                assert_eq!(locs.len(), 2, "expected both merged locations across SST");
+
+                // Test clear_table drops SSTs cleanly
+                drop(r);
+                reopened.clear_table(HEADERS).expect("clear_table HEADERS");
+                reopened.flush().expect("flush after clear_table");
+                let r2 = reopened.begin_read().expect("read after clear");
+                assert_eq!(r2.first_key(HEADERS).expect("first after clear"), None);
+                assert_eq!(r2.last_key(HEADERS).expect("last after clear"), None);
+                assert_eq!(
+                    r2.get(HEADERS, b"hdr-00070").expect("get after clear"),
+                    None
+                );
+                return;
+            };
+
+            assert_eq!(
+                view.first_key(HEADERS).expect("first_key"),
+                expected_headers.keys().next().cloned(),
+                "first_key mismatch at phase {phase}"
+            );
+            assert_eq!(
+                view.last_key(HEADERS).expect("last_key"),
+                expected_headers.keys().next_back().cloned(),
+                "last_key mismatch at phase {phase}"
+            );
+            assert_eq!(view.get(HEADERS, b"hdr-00000").expect("get"), None);
+            assert_eq!(view.get(HEADERS, b"hdr-00060").expect("get"), None);
+            assert_eq!(
+                view.get(HEADERS, b"hdr-00070")
+                    .expect("get revived")
+                    .as_deref(),
+                Some(b"revived-inside-deleted-range".as_slice())
+            );
+            assert_eq!(view.get(HEADERS, b"hdr-00191").expect("get"), None);
+            let scanned: Vec<(Vec<u8>, Vec<u8>)> = view
+                .prefix_iterator(HEADERS, b"hdr-")
+                .expect("prefix_iter")
+                .map(|res| {
+                    let (k, v) = res.expect("item");
+                    (k.to_vec(), v.to_vec())
+                })
+                .collect();
+            let exp_vec: Vec<(Vec<u8>, Vec<u8>)> = expected_headers
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            assert_eq!(
+                scanned, exp_vec,
+                "prefix_iterator mismatch at phase {phase}"
+            );
+        }
+    }
+
+    #[test]
+    fn stage3a_sst_mvcc_snapshot_isolation_and_deferred_reclamation() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let hdir = dir.path().join(CHAIN_HISTORY_SUBDIR);
+        let db = EthrexDbChainHistory::open_with_sst_tuning_for_test(
+            dir.path(),
+            1024 * 1024,
+            4096, // rotate segments frequently
+            8,    // flush SST every 8 keys
+            8 * 1024,
+        )
+        .expect("open");
+
+        let v1 = vec![0x11u8; 512];
+        {
+            let mut tx = db.begin_write().expect("tx1");
+            for i in 0u32..16 {
+                tx.put(BODIES, format!("k-{i:04}").as_bytes(), &v1)
+                    .expect("put");
+            }
+            tx.commit().expect("commit");
+        }
+        db.flush().expect("flush v1 into SST");
+        let old_ssts: HashSet<String> = fs::read_dir(&hdir)
+            .expect("readdir")
+            .filter_map(|e| e.ok())
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|n| n.starts_with("idx-") && n.ends_with(".sst"))
+            .collect();
+        assert!(!old_ssts.is_empty(), "expected initial SST");
+
+        // Hold an MVCC snapshot referencing `old_ssts` and old segments!
+        let snap = db.begin_snapshot_read().expect("snapshot");
+
+        // Trigger 5 overwrites + flushes to force L0->base compaction & segment rotation while
+        // `snap` is still alive.
+        for round in 2u8..7 {
+            let v_new = vec![round; 512];
+            let mut tx = db.begin_write().expect("tx overwrite");
+            for i in 0u32..16 {
+                tx.put(BODIES, format!("k-{i:04}").as_bytes(), &v_new)
+                    .expect("put");
+            }
+            tx.commit().expect("commit");
+            db.flush().expect("flush");
+        }
+
+        // Old SST files MUST still exist on disk while `snap` is open, and `snap` must read v1
+        // even bypassing caches!
+        for old in &old_ssts {
+            assert!(
+                hdir.join(old).exists(),
+                "MVCC snapshot must prevent premature reclamation of {old}"
+            );
+        }
+        let mut saw_v1 = false;
+        assert!(
+            snap.get_pinned_no_cache_with(BODIES, b"k-0005", &mut |bytes| {
+                assert_eq!(bytes, v1.as_slice());
+                saw_v1 = true;
+            })
+            .expect("pinned no-cache read on snapshot")
+        );
+        assert!(saw_v1);
+
+        // Drop snapshot and call clean flush -> obsolete SSTs MUST now be reclaimed!
+        drop(snap);
+        db.flush().expect("reclaim flush");
+        for old in &old_ssts {
+            assert!(
+                !hdir.join(old).exists(),
+                "obsolete SST {old} must be reclaimed after snapshot drop"
+            );
+        }
+    }
+
+    #[test]
+    fn stage3a_sst_checkpoint_rebind_and_doctor_corruption_detection() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let hdir = dir.path().join(CHAIN_HISTORY_SUBDIR);
+        let db = EthrexDbChainHistory::open_with_sst_tuning_for_test(
+            dir.path(),
+            2 * 1024 * 1024,
+            16 * 1024,
+            10,
+            8 * 1024,
+        )
+        .expect("open");
+
+        {
+            let mut tx = db.begin_write().expect("tx");
+            for i in 0u32..40 {
+                tx.put(
+                    HEADERS,
+                    format!("h-{i:04}").as_bytes(),
+                    format!("v-{i:04}").as_bytes(),
+                )
+                .expect("put hdr");
+                tx.put(
+                    BODIES,
+                    format!("b-{i:04}").as_bytes(),
+                    &vec![(i % 200) as u8; 300],
+                )
+                .expect("put body");
+            }
+            tx.put(
+                MISC_VALUES,
+                b"ethrexdb_code_slab_path_v1",
+                b"/old/path.code",
+            )
+            .expect("put slab path");
+            tx.commit().expect("commit");
+        }
+        db.flush().expect("flush into SSTs");
+
+        // 1. Doctor health check reports SST count, bytes, and full CRC verification!
+        let health = inspect_pure_rust_history_readonly(dir.path())
+            .expect("doctor ok")
+            .expect("health present");
+        assert!(health.sst_count > 0, "doctor must report SST count > 0");
+        assert!(health.sst_bytes > 0, "doctor must report SST bytes > 0");
+        assert!(health.full_segment_crc_verified);
+
+        // 2. Standalone checkpoint + metadata rebind preserves all SST-backed keys!
+        let ckpt_parent = tempfile::tempdir().expect("ckpt parent");
+        let ckpt_dir = ckpt_parent.path().join("ckpt_out");
+        db.create_checkpoint(&ckpt_dir).expect("create_checkpoint");
+        EthrexDbChainHistory::rebind_checkpoint_metadata(
+            &ckpt_dir,
+            MISC_VALUES,
+            b"ethrexdb_code_slab_path_v1",
+            b"@checkpoint/code.slab",
+        )
+        .expect("rebind checkpoint");
+        let ckpt_db = EthrexDbChainHistory::open(&ckpt_dir, 2 * 1024 * 1024)
+            .expect("reopen rebound checkpoint");
+        let ckpt_view = ckpt_db.begin_read().expect("read ckpt");
+        assert_eq!(
+            ckpt_view.get(HEADERS, b"h-0025").expect("get").as_deref(),
+            Some(b"v-0025".as_slice())
+        );
+        assert_eq!(
+            ckpt_view.get(BODIES, b"b-0039").expect("get").as_deref(),
+            Some(vec![39u8; 300].as_slice())
+        );
+        assert_eq!(
+            ckpt_view
+                .get(MISC_VALUES, b"ethrexdb_code_slab_path_v1")
+                .expect("get rebound")
+                .as_deref(),
+            Some(b"@checkpoint/code.slab".as_slice())
+        );
+        drop(ckpt_view);
+        drop(ckpt_db);
+        drop(db);
+
+        // 3. Corrupt 1 byte inside an SST data block -> doctor fails closed!
+        let sst_name = fs::read_dir(&hdir)
+            .expect("readdir")
+            .filter_map(|e| e.ok())
+            .filter_map(|e| e.file_name().into_string().ok())
+            .find(|n| n.starts_with("idx-") && n.ends_with(".sst"))
+            .expect("at least one SST");
+        let sst_path = hdir.join(&sst_name);
+        let original = fs::read(&sst_path).expect("read original sst");
+
+        let mut bad_block = original.clone();
+        bad_block[10] ^= 0xFF;
+        fs::write(&sst_path, &bad_block).expect("write corrupt data block");
+        let err = inspect_pure_rust_history_readonly(dir.path())
+            .expect_err("doctor must reject corrupt SST data block");
+        assert!(
+            err.to_string().contains("CRC32C") || err.to_string().contains("corrupt"),
+            "unexpected error: {err}"
+        );
+
+        // 4. Corrupt 1 byte in SST footer -> BOTH doctor and open() fail closed!
+        let mut bad_footer = original.clone();
+        let last = bad_footer.len() - 1;
+        bad_footer[last] ^= 0x01;
+        fs::write(&sst_path, &bad_footer).expect("write corrupt footer");
+        assert!(inspect_pure_rust_history_readonly(dir.path()).is_err());
+        assert!(EthrexDbChainHistory::open(dir.path(), 1024 * 1024).is_err());
+
+        // 5. Missing SST referenced by manifest -> open() fails closed!
+        fs::remove_file(&sst_path).expect("remove sst");
+        assert!(EthrexDbChainHistory::open(dir.path(), 1024 * 1024).is_err());
+
+        // Restore SST and verify clean reopen + orphan SST cleanup on recovery!
+        fs::write(&sst_path, &original).expect("restore sst");
+        fs::write(hdir.join("idx-000099.sst"), b"abandoned-pre-publish-sst")
+            .expect("write orphan sst");
+        let recovered =
+            EthrexDbChainHistory::open(dir.path(), 1024 * 1024).expect("reopen with orphan sst");
+        recovered.flush().expect("flush reclaims orphan sst");
+        assert!(
+            !hdir.join("idx-000099.sst").exists(),
+            "orphan pre-publish SST must be reclaimed on flush"
+        );
+    }
+
+    #[test]
+    fn stage3a_manifest_v2_backward_compat_and_20k_key_scale_manifest_stays_tiny() {
+        // 1. Verify backward-compatible open of a Stage 2b/2c manifest.bin v2 datadir!
+        {
+            let dir = tempfile::tempdir().expect("v2 tempdir");
+            let db = EthrexDbChainHistory::open(dir.path(), 1024 * 1024).expect("init");
+            let cold_val = vec![0xABu8; 256];
+            {
+                let mut tx = db.begin_write().expect("tx");
+                tx.put(HEADERS, b"v2-inline", b"hello-v2").expect("put");
+                tx.put(BODIES, b"v2-cold", &cold_val).expect("put cold");
+                tx.commit().expect("commit");
+            }
+            db.flush().expect("flush");
+            // Capture the exact cold ValueLoc & metadata from v3, then overwrite manifest.bin
+            // with an authentic Stage 2b/2c v2 manifest binary!
+            let (body_loc, active_wal_id, next_seq, active_seg_id) = {
+                let idx = db.inner.index.read().expect("idx");
+                let loc = match idx.tables[1].mem.get(b"v2-cold".as_slice()) {
+                    Some(SstEntry::Segment(l)) => *l,
+                    other => panic!("expected segment entry, got {other:?}"),
+                };
+                let w = db.inner.writer.lock().expect("writer");
+                (loc, w.active_wal_id, w.next_seq, w.active_seg_id)
+            };
+            drop(db);
+
+            let mut v2 = Vec::new();
+            v2.extend_from_slice(&MANIFEST_MAGIC);
+            v2.extend_from_slice(&MANIFEST_VERSION_V2.to_le_bytes());
+            v2.extend_from_slice(&active_wal_id.to_le_bytes());
+            v2.extend_from_slice(&next_seq.to_le_bytes());
+            v2.extend_from_slice(&active_seg_id.to_le_bytes());
+            v2.extend_from_slice(&(NUM_STORED_TABLES as u32).to_le_bytes());
+            for tid in 0..NUM_STORED_TABLES {
+                if tid == 0 {
+                    v2.extend_from_slice(&1u64.to_le_bytes());
+                    v2.extend_from_slice(&(b"v2-inline".len() as u32).to_le_bytes());
+                    v2.extend_from_slice(b"v2-inline");
+                    v2.push(ENTRY_TAG_INLINE);
+                    v2.extend_from_slice(&(b"hello-v2".len() as u32).to_le_bytes());
+                    v2.extend_from_slice(b"hello-v2");
+                } else if tid == 1 {
+                    v2.extend_from_slice(&1u64.to_le_bytes());
+                    v2.extend_from_slice(&(b"v2-cold".len() as u32).to_le_bytes());
+                    v2.extend_from_slice(b"v2-cold");
+                    v2.push(ENTRY_TAG_SEGMENT);
+                    v2.extend_from_slice(&body_loc.seg_id.to_le_bytes());
+                    v2.extend_from_slice(&body_loc.offset.to_le_bytes());
+                    v2.extend_from_slice(&body_loc.len.to_le_bytes());
+                    v2.extend_from_slice(&body_loc.crc32c.to_le_bytes());
+                } else {
+                    v2.extend_from_slice(&0u64.to_le_bytes());
+                }
+            }
+            let crc = crc32c(&v2);
+            v2.extend_from_slice(&crc.to_le_bytes());
+            fs::write(
+                dir.path().join(CHAIN_HISTORY_SUBDIR).join("manifest.bin"),
+                &v2,
+            )
+            .expect("write v2 manifest");
+
+            let reopened = EthrexDbChainHistory::open(dir.path(), 1024 * 1024)
+                .expect("open v2 datadir cleanly");
+            let r = reopened.begin_read().expect("read");
+            assert_eq!(
+                r.get(HEADERS, b"v2-inline").expect("get").as_deref(),
+                Some(b"hello-v2".as_slice())
+            );
+            assert_eq!(
+                r.get(BODIES, b"v2-cold").expect("get").as_deref(),
+                Some(cold_val.as_slice())
+            );
+            drop(r);
+            // Mutate + flush upgrades seamlessly to v3!
+            {
+                let mut tx = reopened.begin_write().expect("tx");
+                tx.put(HEADERS, b"v3-after-upgrade", b"ok").expect("put");
+                tx.commit().expect("commit");
+            }
+            reopened.flush().expect("upgrade flush");
+            let mraw = fs::read(dir.path().join(CHAIN_HISTORY_SUBDIR).join("manifest.bin"))
+                .expect("read upgraded manifest");
+            assert_eq!(
+                u32::from_le_bytes([mraw[4], mraw[5], mraw[6], mraw[7]]),
+                MANIFEST_VERSION
+            );
+        }
+
+        // 2. Scale proof: 20,000 keys with default 4,096 flush threshold -> manifest.bin stays
+        //    tiny (< 8 KiB instead of > 1.2 MiB!), bounded SST block cache, 100% accurate reads!
+        {
+            let dir = tempfile::tempdir().expect("scale tempdir");
+            let hdir = dir.path().join(CHAIN_HISTORY_SUBDIR);
+            let db = EthrexDbChainHistory::open(dir.path(), 2 * 1024 * 1024).expect("open");
+            let total_keys = 20_000u32;
+            for chunk in 0..(total_keys / 2_000) {
+                let mut tx = db.begin_write().expect("tx");
+                for i in 0..2_000u32 {
+                    let k = chunk * 2_000 + i;
+                    let key = format!("block-hash-{k:08}-padding-bytes").into_bytes();
+                    let val = format!("hdr-val-{k:08}").into_bytes();
+                    tx.put(HEADERS, &key, &val).expect("put");
+                }
+                tx.commit().expect("commit");
+            }
+            db.flush().expect("final flush");
+
+            let manifest_len = fs::metadata(hdir.join("manifest.bin"))
+                .expect("stat manifest")
+                .len();
+            assert!(
+                manifest_len < 8 * 1024,
+                "20k-key SST-backed manifest.bin must stay < 8 KiB (got {manifest_len} B)"
+            );
+            drop(db);
+
+            // Reopen from disk and spot-check + verify block cache stays strictly bounded!
+            let reopened = EthrexDbChainHistory::open(dir.path(), 1024 * 1024).expect("reopen");
+            let view = reopened.begin_read().expect("read");
+            for k in (0..total_keys).step_by(37) {
+                let key = format!("block-hash-{k:08}-padding-bytes").into_bytes();
+                let exp = format!("hdr-val-{k:08}").into_bytes();
+                assert_eq!(
+                    view.get(HEADERS, &key).expect("get").as_deref(),
+                    Some(exp.as_slice())
+                );
+            }
+            let (used, max) = reopened.sst_block_cache_stats();
+            assert!(
+                used <= max,
+                "SST block cache must stay strictly bounded ({used} <= {max})"
+            );
+            assert_eq!(
+                view.first_key(HEADERS).expect("first_key"),
+                Some(b"block-hash-00000000-padding-bytes".to_vec())
+            );
+            assert_eq!(
+                view.last_key(HEADERS).expect("last_key"),
+                Some(format!("block-hash-{:08}-padding-bytes", total_keys - 1).into_bytes())
+            );
         }
     }
 }

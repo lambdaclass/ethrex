@@ -1281,8 +1281,17 @@ fn check_datadir(
             } else {
                 String::new()
             };
+            let sst_note = if health.sst_count > 0 {
+                format!(
+                    ", ssts={} [{}]",
+                    health.sst_count,
+                    format_bytes(health.sst_bytes)
+                )
+            } else {
+                String::new()
+            };
             details.push(format!(
-                "pure-Rust chain_history/: ok (segments={} [{}], wals={} [{}]{superseded_note}{temp_note}, manifest={}, total={}, durable_seq={}, entries={}, {crc_mode})",
+                "pure-Rust chain_history/: ok (segments={} [{}]{sst_note}, wals={} [{}]{superseded_note}{temp_note}, manifest={}, total={}, durable_seq={}, entries={}, {crc_mode})",
                 health.segment_count,
                 format_bytes(health.segment_bytes),
                 health.wal_count,
