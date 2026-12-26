@@ -313,6 +313,9 @@ impl SnapshotRestore<'_> {
             )));
         }
         let plan = self.plan;
+        for key in self.artifact_keys() {
+            resolve_artifact_url(self.manifest_url, key)?;
+        }
         self.expected.check(
             plan.target_hash,
             plan.target_state_root,
@@ -359,6 +362,31 @@ impl SnapshotRestore<'_> {
         journal.save_atomic(self.datadir)?;
         sync_dir(self.datadir)?;
         Ok(journal)
+    }
+
+    /// The key of every artifact [`Self::download`] asks for.
+    fn artifact_keys(&self) -> impl Iterator<Item = &str> {
+        let plan = self.plan;
+        let state = [&plan.bootstrap.key, &plan.state_dat.key, &plan.code_tar.key];
+        let archive = plan.archive_segments.iter().map(|segment| &segment.key);
+        let history = self
+            .history
+            .iter()
+            .flat_map(|plan| &plan.segments)
+            .flat_map(|segment| {
+                [
+                    Some(&segment.bodies),
+                    Some(&segment.receipts),
+                    segment.bals.as_ref(),
+                ]
+            })
+            .flatten()
+            .map(|object| &object.key);
+        state
+            .into_iter()
+            .chain(archive)
+            .chain(history)
+            .map(String::as_str)
     }
 
     /// Downloads, checks and installs every artifact `journal` does not have yet.
@@ -963,16 +991,61 @@ pub fn build_segments_manifest(
     }
 }
 
-/// Resolves an object URL relative to a manifest URL (stripping `<network>/v1/manifest.json` or
-/// `manifest.json` cleanly so both `http://host:9002/mainnet/v1/manifest.json` with bucket-root
-/// keys `mainnet/v1/...` and flat directories work seamlessly).
-pub fn resolve_artifact_url(manifest_url: &str, object_key: &str) -> Result<String, StoreError> {
-    if object_key.starts_with("http://")
-        || object_key.starts_with("https://")
-        || object_key.starts_with("file://")
+/// Refuses an artifact key that could name anything but one object of the snapshot: an empty one,
+/// or one with a `..`, also percent-encoded, a backslash or a control character.
+pub(crate) fn check_artifact_key(key: &str) -> Result<(), StoreError> {
+    let decoded = key.to_ascii_lowercase().replace("%2e", ".");
+    if key.trim_start_matches('/').is_empty()
+        || decoded.contains("..")
+        || key.contains('\\')
+        || key.chars().any(char::is_control)
     {
-        return Ok(object_key.to_string());
+        return Err(StoreError::Custom(format!(
+            "unsafe artifact key {key:?} in the snapshot manifest"
+        )));
     }
+    Ok(())
+}
+
+/// The URL of the artifact `object_key` of the manifest at `manifest_url`. A key is a path, of the
+/// bucket or beside the manifest, or a whole URL.
+///
+/// The manifest does not get to send its reader elsewhere: the artifacts of a remote manifest are
+/// on its own origin (scheme, host and port), and those of a local one in its directory.
+pub fn resolve_artifact_url(manifest_url: &str, object_key: &str) -> Result<String, StoreError> {
+    check_artifact_key(object_key)?;
+    let url = if object_key.contains("://") {
+        object_key.to_string()
+    } else {
+        join_artifact_key(manifest_url, object_key)?
+    };
+    let allowed = match manifest_url.strip_prefix("file://") {
+        Some(manifest) => url
+            .strip_prefix("file://")
+            .zip(Path::new(manifest).parent())
+            .is_some_and(|(artifact, dir)| Path::new(artifact).starts_with(dir)),
+        None => is_same_http_origin(manifest_url, &url),
+    };
+    if !allowed {
+        return Err(StoreError::Custom(format!(
+            "refusing artifact {object_key:?}: it is not where the manifest {manifest_url} is"
+        )));
+    }
+    Ok(url)
+}
+
+/// Whether both are `http://` or `https://` URLs with the same scheme, host and port.
+fn is_same_http_origin(a: &str, b: &str) -> bool {
+    match (reqwest::Url::parse(a), reqwest::Url::parse(b)) {
+        (Ok(a), Ok(b)) => matches!(a.scheme(), "http" | "https") && a.origin() == b.origin(),
+        _ => false,
+    }
+}
+
+/// Joins a path to a manifest URL (stripping `<network>/v1/manifest.json` or `manifest.json`
+/// cleanly so both `http://host:9002/mainnet/v1/manifest.json` with bucket-root keys
+/// `mainnet/v1/...` and flat directories work seamlessly).
+fn join_artifact_key(manifest_url: &str, object_key: &str) -> Result<String, StoreError> {
     let trimmed_key = object_key.trim_start_matches('/');
     // If manifest_url ends with `/<network>/v1/manifest.json` and key starts with `<network>/v1/`,
     // join against the bucket root.
@@ -2833,6 +2906,183 @@ mod tests {
             v2_from_v2,
             "https://snapshots.ethrex.xyz/mainnet/v2/history/objects/abc.bodies"
         );
+    }
+
+    /// A manifest SHALL only name artifacts that are where it is: on its own origin, or in its
+    /// directory when it is a local file.
+    #[test]
+    fn artifacts_stay_where_their_manifest_is() {
+        let remote = "https://snapshots.ethrex.xyz/mainnet/v1/manifest.json";
+        for (key, url) in [
+            ("a.zst", "https://snapshots.ethrex.xyz/mainnet/v1/a.zst"),
+            (
+                "mainnet/v1/a.zst",
+                "https://snapshots.ethrex.xyz/mainnet/v1/a.zst",
+            ),
+            (
+                "https://snapshots.ethrex.xyz/other/a.zst",
+                "https://snapshots.ethrex.xyz/other/a.zst",
+            ),
+            (
+                "https://snapshots.ethrex.xyz:443/a.zst",
+                "https://snapshots.ethrex.xyz:443/a.zst",
+            ),
+        ] {
+            assert_eq!(resolve_artifact_url(remote, key).expect(key), url);
+        }
+        for key in [
+            "file:///etc/passwd",
+            "http://127.0.0.1:8545/x",
+            "http://snapshots.ethrex.xyz/x",
+            "https://evil.example/x",
+            "https://snapshots.ethrex.xyz:8443/x",
+            "https://snapshots.ethrex.xyz.evil.example/x",
+            "https://snapshots.ethrex.xyz@evil.example/x",
+            "ftp://snapshots.ethrex.xyz/x",
+            "../escape",
+            "a/%2e%2E/escape",
+            "https://snapshots.ethrex.xyz/../x",
+            "a\\b",
+            "a\0b",
+            "a\nb",
+            "",
+            "/",
+        ] {
+            assert!(resolve_artifact_url(remote, key).is_err(), "{key:?}");
+        }
+
+        let local = "file:///srv/mirror/manifest.json";
+        for (key, url) in [
+            ("a.zst", "file:///srv/mirror/a.zst"),
+            ("objects/a.zst", "file:///srv/mirror/objects/a.zst"),
+            ("srv/mirror/a.zst", "file:///srv/mirror/a.zst"),
+            (
+                "file:///srv/mirror/sub/a.zst",
+                "file:///srv/mirror/sub/a.zst",
+            ),
+        ] {
+            assert_eq!(resolve_artifact_url(local, key).expect(key), url);
+        }
+        for key in [
+            "file:///etc/passwd",
+            "file:///srv/mirror-other/a.zst",
+            "srv/other/a.zst",
+            "https://evil.example/x",
+            "../escape",
+        ] {
+            assert!(resolve_artifact_url(local, key).is_err(), "{key:?}");
+        }
+    }
+
+    /// One bad key anywhere in the plan SHALL stop the restore before it touches the datadir.
+    #[test]
+    fn a_restore_checks_every_artifact_key_before_it_starts() {
+        let entry = |key: &str| SnapshotFileEntry {
+            key: key.to_string(),
+            sha256: "0".repeat(64),
+            size_bytes: 1,
+            to_block: 1,
+            block_hash: H256::zero(),
+            state_root: H256::zero(),
+            compression: "zstd".to_string(),
+            published_at: None,
+        };
+        let object = |key: &str| crate::history_sync::SnapshotHistoryObject {
+            key: key.to_string(),
+            sha256: "0".repeat(64),
+            size_bytes: 1,
+            codec: "zstd".to_string(),
+        };
+        let client = reqwest::Client::new();
+        // Each key in turn is the bad one; none is, last.
+        for bad in 0..=7 {
+            let key = |n: usize| {
+                if n == bad {
+                    "http://127.0.0.1:8545/x".to_string()
+                } else {
+                    format!("artifact-{n}")
+                }
+            };
+            let plan = ResolvedSnapshotPlan {
+                target_block: 1,
+                target_hash: H256::zero(),
+                target_state_root: H256::zero(),
+                state_dat: entry(&key(0)),
+                code_tar: entry(&key(1)),
+                bootstrap: SnapshotBootstrapEntry {
+                    key: key(2),
+                    sha256: "0".repeat(64),
+                    size_bytes: 1,
+                    from_block: 0,
+                    to_block: 1,
+                    block_hash: H256::zero(),
+                    state_root: H256::zero(),
+                    compression: "zstd".to_string(),
+                    published_at: None,
+                },
+                archive_segments: vec![SnapshotArchiveSegment {
+                    key: key(3),
+                    sha256: "0".repeat(64),
+                    size_bytes: 1,
+                    from_block: 0,
+                    to_block: 1,
+                    start_hash: None,
+                    start_state_root: None,
+                    block_hash: H256::zero(),
+                    state_root: H256::zero(),
+                    mode: "sparse".to_string(),
+                    trie_stride: 4,
+                    compression: "zstd".to_string(),
+                    published_at: None,
+                }],
+            };
+            let history = ResolvedHistoryPlan {
+                requested_floor: 0,
+                actual_first_block: 0,
+                target_block: 1,
+                target_hash: H256::zero(),
+                segments: vec![crate::history_sync::SnapshotHistorySegment {
+                    id: "segment".to_string(),
+                    fork: "osaka".to_string(),
+                    from_block: 0,
+                    to_block: 1,
+                    parent_hash: H256::zero(),
+                    first_hash: H256::zero(),
+                    block_hash: H256::zero(),
+                    block_count: 2,
+                    transaction_count: 0,
+                    format: crate::history_sync::HISTORY_SEGMENT_FORMAT_V1.to_string(),
+                    chunk_blocks: 1,
+                    bodies: object(&key(4)),
+                    receipts: object(&key(5)),
+                    bals: Some(object(&key(6))),
+                }],
+                total_download_bytes: 2,
+                total_transactions: 0,
+            };
+            let dir = tempfile::tempdir().expect("tempdir");
+            let datadir = dir.path().join("db");
+            let lock = DatadirLock::try_acquire(&datadir).expect("lock");
+            let before = names(&datadir);
+            let begun = SnapshotRestore {
+                client: &client,
+                manifest_url: "https://snapshots.ethrex.xyz/mainnet/v1/manifest.json",
+                plan: &plan,
+                history: Some(&history),
+                expected: ExpectedTip::default(),
+                download: DownloadConfig::default(),
+                datadir: &datadir,
+                archive_dir: &dir.path().join("archive"),
+            }
+            .begin(&lock);
+            if bad == 7 {
+                begun.expect("every key is fine");
+            } else {
+                let error = begun.expect_err("a key on another origin");
+                assert!(error.to_string().contains("refusing artifact"), "{error}");
+                assert_eq!(names(&datadir), before, "key {bad}");
+            }
+        }
     }
 
     #[test]
