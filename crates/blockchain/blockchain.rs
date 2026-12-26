@@ -9367,7 +9367,9 @@ impl Blockchain {
             committed: None,
             disarmed: false,
         };
-        let v6_archive_layer = if self.storage.is_inline_merkle_v2()
+        // The archive refuses a block it has no room to hold the reverse diff of before EthrexDB
+        // is asked to commit it.
+        let applied = if self.storage.is_inline_merkle_v2()
             && self.storage.has_archive()
             && let Some((_, _, parent_state_root)) = parent_block_id
         {
@@ -9376,20 +9378,23 @@ impl Blockchain {
                 block_hash,
                 parent_state_root,
                 account_updates,
-            )?
+            )
         } else {
-            None
-        };
-        let applied = self
-            .storage
-            .apply_account_updates_for_block_with_generation(
-                parent_hash,
-                block_number,
-                block_hash,
-                self.storage.is_inline_merkle_v2().then_some(v2_gen_before),
-                account_updates,
-            );
-        let account_updates_list = match applied {
+            Ok(None)
+        }
+        .and_then(|layer| {
+            let applied = self
+                .storage
+                .apply_account_updates_for_block_with_generation(
+                    parent_hash,
+                    block_number,
+                    block_hash,
+                    self.storage.is_inline_merkle_v2().then_some(v2_gen_before),
+                    account_updates,
+                )?;
+            Ok((applied, layer))
+        });
+        let (account_updates_list, v6_archive_layer) = match applied {
             Err(error) if error.is_unsealed_capacity_exhausted() => {
                 // Unwind this attempt and release the branch lock: sealing takes it.
                 drop(guard);
@@ -9400,7 +9405,10 @@ impl Blockchain {
                     execution_result,
                 }));
             }
-            applied => applied?.ok_or(ChainError::ParentStateNotFound)?,
+            applied => {
+                let (applied, layer) = applied?;
+                (applied.ok_or(ChainError::ParentStateNotFound)?, layer)
+            }
         };
         guard.committed = Some((
             block_number,

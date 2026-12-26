@@ -133,25 +133,132 @@ pub(crate) fn decode_genesis_storage_slots(
 /// Generously above EthrexDB's 511-block rollback window to accommodate side forks during sync.
 pub(crate) const MAX_SPECULATIVE_V6_ARCHIVE_LAYERS: usize = 4096;
 
+/// Environment variable that sets how many bytes of reverse diffs may wait for a checkpoint,
+/// instead of [`default_archive_buffer_bytes`].
+pub const ARCHIVE_BUFFER_BYTES_ENV: &str = "ETHREX_ARCHIVE_BUFFER_BYTES";
+
+/// Bytes of reverse diffs that may wait for a checkpoint: 512 MiB, or 1 GiB in a bulk ingest on a
+/// host with at least 48 GiB of memory, where checkpoints seal more blocks at once.
+pub fn default_archive_buffer_bytes(memory_limit: Option<usize>, bulk_ingest: bool) -> usize {
+    const MIB: usize = 1024 * 1024;
+    const LARGE_HOST_BYTES: usize = 48 * 1024 * MIB;
+    if bulk_ingest && memory_limit.is_some_and(|limit| limit >= LARGE_HOST_BYTES) {
+        1024 * MIB
+    } else {
+        512 * MIB
+    }
+}
+
+/// [`ARCHIVE_BUFFER_BYTES_ENV`], or [`default_archive_buffer_bytes`] of this host.
+pub(crate) fn archive_buffer_bytes(bulk_ingest: bool) -> usize {
+    std::env::var(ARCHIVE_BUFFER_BYTES_ENV)
+        .ok()
+        .and_then(|raw| {
+            let parsed = raw.trim().parse();
+            if parsed.is_err() {
+                warn!(
+                    value = raw,
+                    "Ignoring invalid {ARCHIVE_BUFFER_BYTES_ENV} (expected a number of bytes)"
+                );
+            }
+            parsed.ok()
+        })
+        .unwrap_or_else(|| {
+            default_archive_buffer_bytes(crate::store::detected_memory_limit_bytes(), bulk_ingest)
+        })
+}
+
+/// Roughly the memory `layer` takes: its keys and values, and what holds each of them.
+fn layer_bytes(layer: &ArchiveCommitLayer) -> usize {
+    /// What the allocator rounds the key and the value of an entry up by, together.
+    const ROUNDING: usize = 32;
+    let entries = [
+        &layer.account_trie_diff,
+        &layer.storage_trie_diff,
+        &layer.account_flat_diff,
+        &layer.storage_flat_diff,
+    ];
+    entries
+        .into_iter()
+        .flatten()
+        .map(|(key, value)| {
+            size_of::<ReverseDiffEntry>()
+                + ROUNDING
+                + key.capacity()
+                + value.as_ref().map_or(0, Vec::capacity)
+        })
+        .fold(size_of::<ArchiveCommitLayer>(), usize::saturating_add)
+}
+
 /// Speculative per-block [`ArchiveCommitLayer`]s awaiting canonical EthrexDB v6 checkpointing.
-#[derive(Debug, Default)]
+///
+/// Every checkpoint needs the layer of each block it seals, so none is dropped to save memory.
+/// Past the byte budget no further block is taken instead, until a checkpoint has sealed some
+/// (see [`Store::build_v6_archive_block_with_view`]).
+#[derive(Debug)]
 pub(crate) struct SpeculativeV6ArchiveBuffer {
     by_hash: FxHashMap<BlockHash, Arc<ArchiveCommitLayer>>,
     by_number: BTreeMap<BlockNumber, Vec<BlockHash>>,
+    /// Sum of [`layer_bytes`] over `by_hash`.
+    bytes: usize,
+    max_bytes: usize,
+}
+
+impl Default for SpeculativeV6ArchiveBuffer {
+    fn default() -> Self {
+        Self::new(default_archive_buffer_bytes(None, false))
+    }
 }
 
 impl SpeculativeV6ArchiveBuffer {
+    pub(crate) fn new(max_bytes: usize) -> Self {
+        Self {
+            by_hash: FxHashMap::default(),
+            by_number: BTreeMap::new(),
+            bytes: 0,
+            max_bytes,
+        }
+    }
+
     #[inline]
     pub(crate) fn len(&self) -> usize {
         self.by_hash.len()
     }
 
+    /// Fails with [`StoreError::ArchiveBufferFull`] when the layers held take the whole budget,
+    /// so that they exceed it by one layer at most.
+    pub(crate) fn check_has_room(&self) -> Result<(), StoreError> {
+        if self.bytes >= self.max_bytes && !self.by_hash.is_empty() {
+            return Err(StoreError::ArchiveBufferFull {
+                used: self.bytes,
+                budget: self.max_bytes,
+            });
+        }
+        Ok(())
+    }
+
+    /// Whether the layers held take so much of the budget that a checkpoint should seal some of
+    /// their blocks now, before one more is refused.
+    pub(crate) fn is_nearly_full(&self) -> bool {
+        self.bytes >= self.max_bytes / 4 * 3 && !self.by_hash.is_empty()
+    }
+
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) fn usage(&self) -> (usize, usize) {
+        (self.by_hash.len(), self.bytes)
+    }
+
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) fn set_max_bytes(&mut self, max_bytes: usize) {
+        self.max_bytes = max_bytes;
+    }
+
     /// Removes the speculative archive layer for `block_hash`, if present.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn remove(&mut self, block_hash: &BlockHash) -> bool {
         let Some(removed) = self.by_hash.remove(block_hash) else {
             return false;
         };
+        self.bytes = self.bytes.saturating_sub(layer_bytes(&removed));
         if let Some(hashes) = self.by_number.get_mut(&removed.block_number) {
             hashes.retain(|h| h != block_hash);
             if hashes.is_empty() {
@@ -173,9 +280,10 @@ impl SpeculativeV6ArchiveBuffer {
     pub(crate) fn insert_without_evicting(&mut self, layer: ArchiveCommitLayer) {
         let hash = layer.block_hash;
         let number = layer.block_number;
-        if self.by_hash.insert(hash, Arc::new(layer)).is_none() {
-            self.by_number.entry(number).or_default().push(hash);
-        }
+        self.remove(&hash);
+        self.bytes = self.bytes.saturating_add(layer_bytes(&layer));
+        self.by_hash.insert(hash, Arc::new(layer));
+        self.by_number.entry(number).or_default().push(hash);
     }
 
     /// Records (or replaces) the speculative archive reverse-diff layer for `layer.block_hash`,
@@ -192,34 +300,28 @@ impl SpeculativeV6ArchiveBuffer {
         // window, first prune unprotected excess sibling hashes at multiply occupied heights,
         // and only drop unprotected single-entry heights if still strictly above the cap.
         while self.by_hash.len() > MAX_SPECULATIVE_V6_ARCHIVE_LAYERS {
-            let multi_candidate = self.by_number.iter().rev().find_map(|(&h_num, hashes)| {
-                (hashes.len() > 1).then(|| {
-                    hashes
-                        .iter()
-                        .rev()
-                        .find(|&&h| h != hash && !protected.contains(&h))
-                        .copied()
-                        .map(|evict_h| (h_num, evict_h))
-                })?
-            });
-            if let Some((h_num, evicted_hash)) = multi_candidate {
-                self.by_hash.remove(&evicted_hash);
-                if let Some(hashes) = self.by_number.get_mut(&h_num) {
-                    hashes.retain(|&h| h != evicted_hash);
-                    if hashes.is_empty() {
-                        self.by_number.remove(&h_num);
-                    }
-                }
-                continue;
-            }
-            let single_candidate = self.by_number.iter().rev().find_map(|(&h_num, hashes)| {
+            let evictable = |hashes: &[BlockHash]| {
                 hashes
                     .iter()
                     .rev()
                     .find(|&&h| h != hash && !protected.contains(&h))
                     .copied()
-                    .map(|evict_h| (h_num, evict_h))
-            });
+            };
+            let multi_candidate = self
+                .by_number
+                .values()
+                .rev()
+                .filter(|hashes| hashes.len() > 1)
+                .find_map(|hashes| evictable(hashes));
+            if let Some(evicted_hash) = multi_candidate {
+                self.remove(&evicted_hash);
+                continue;
+            }
+            let single_candidate = self
+                .by_number
+                .iter()
+                .rev()
+                .find_map(|(&h_num, hashes)| Some((h_num, evictable(hashes)?)));
             let Some((evicted_num, evicted_hash)) = single_candidate else {
                 break;
             };
@@ -229,13 +331,7 @@ impl SpeculativeV6ArchiveBuffer {
                 buffered = self.by_hash.len(),
                 "Speculative v6 archive buffer reached cap; evicting highest unprotected layer"
             );
-            self.by_hash.remove(&evicted_hash);
-            if let Some(hashes) = self.by_number.get_mut(&evicted_num) {
-                hashes.retain(|&h| h != evicted_hash);
-                if hashes.is_empty() {
-                    self.by_number.remove(&evicted_num);
-                }
-            }
+            self.remove(&evicted_hash);
         }
     }
 
@@ -265,9 +361,9 @@ impl SpeculativeV6ArchiveBuffer {
     pub(crate) fn evict_through(&mut self, block_number: BlockNumber) {
         let keep = self.by_number.split_off(&block_number.saturating_add(1));
         let evicted = std::mem::replace(&mut self.by_number, keep);
-        for (_, hashes) in evicted {
-            for hash in hashes {
-                self.by_hash.remove(&hash);
+        for hash in evicted.into_values().flatten() {
+            if let Some(layer) = self.by_hash.remove(&hash) {
+                self.bytes = self.bytes.saturating_sub(layer_bytes(&layer));
             }
         }
     }
@@ -276,6 +372,7 @@ impl SpeculativeV6ArchiveBuffer {
     pub(crate) fn clear(&mut self) {
         self.by_hash.clear();
         self.by_number.clear();
+        self.bytes = 0;
     }
 }
 
@@ -538,6 +635,12 @@ impl V6ArchiveCheckpoints {
 impl CheckpointArchiveHook for V6ArchiveCheckpoints {
     fn enter(&self) -> Result<MutexGuard<'_, ()>, StoreError> {
         self.gate.lock().map_err(|_| StoreError::LockError)
+    }
+
+    fn wants_checkpoint(&self) -> bool {
+        self.layers
+            .lock()
+            .is_ok_and(|layers| layers.is_nearly_full())
     }
 
     fn before_superblock_seal(
@@ -870,6 +973,93 @@ mod tests {
             account_flat_diff: Vec::new(),
             storage_flat_diff: Vec::new(),
         }
+    }
+
+    /// A layer that takes roughly `size` bytes.
+    fn layer_of(
+        block_number: BlockNumber,
+        block_hash: BlockHash,
+        size: usize,
+    ) -> ArchiveCommitLayer {
+        ArchiveCommitLayer {
+            storage_flat_diff: vec![(vec![1; 131], Some(vec![2; 32])); size / 256],
+            account_flat_diff: vec![(vec![3; 65], None)],
+            ..dummy_layer(block_number, block_hash)
+        }
+    }
+
+    /// The bytes held SHALL be those of the layers held after every way in and out.
+    #[test]
+    fn buffered_bytes_follow_the_layers() {
+        let hash = H256::from_low_u64_be;
+        let held = |buf: &SpeculativeV6ArchiveBuffer| {
+            let bytes: usize = buf.by_hash.values().map(|layer| layer_bytes(layer)).sum();
+            assert_eq!(buf.bytes, bytes);
+            assert_eq!(
+                buf.by_number.values().map(Vec::len).sum::<usize>(),
+                buf.by_hash.len()
+            );
+            bytes
+        };
+        let mut buf = SpeculativeV6ArchiveBuffer::new(1 << 20);
+        buf.insert(layer_of(1, hash(1), 10_000));
+        let small = held(&buf);
+        assert!((9_000..15_000).contains(&small), "{small}");
+        // The same block again, larger, then at another height.
+        buf.insert_without_evicting(layer_of(1, hash(1), 40_000));
+        assert!(held(&buf) > 3 * small);
+        buf.insert(layer_of(2, hash(1), 10_000));
+        assert_eq!(held(&buf), small);
+        for number in 1..=6 {
+            buf.insert(layer_of(number, hash(10 + number), 1_000 * number as usize));
+            buf.insert(layer_of(number, hash(20 + number), 2_000));
+        }
+        held(&buf);
+        assert!(buf.remove(&hash(13)));
+        held(&buf);
+        buf.evict_through(4);
+        assert_eq!(buf.len(), 4);
+        held(&buf);
+        for i in 0..MAX_SPECULATIVE_V6_ARCHIVE_LAYERS as u64 + 5 {
+            buf.insert(layer_of(100 + i % 7, hash(1_000 + i), 300));
+        }
+        assert_eq!(buf.len(), MAX_SPECULATIVE_V6_ARCHIVE_LAYERS);
+        held(&buf);
+        buf.clear();
+        assert_eq!(held(&buf), 0);
+        assert!(buf.check_has_room().is_ok() && !buf.is_nearly_full());
+    }
+
+    /// Large layers SHALL spend the budget long before there are as many as may be held, asking
+    /// for a checkpoint first; sealing their blocks SHALL free it again.
+    #[test]
+    fn large_layers_spend_the_byte_budget_long_before_the_layer_cap() {
+        let budget = 4 << 20;
+        let mut buf = SpeculativeV6ArchiveBuffer::new(budget);
+        let mut asked_at = None;
+        let mut number = 0;
+        while buf.check_has_room().is_ok() && number < MAX_SPECULATIVE_V6_ARCHIVE_LAYERS as u64 {
+            number += 1;
+            buf.insert(layer_of(number, H256::from_low_u64_be(number), 100_000));
+            if buf.is_nearly_full() {
+                asked_at.get_or_insert(number);
+            }
+        }
+        assert!((MAX_SPECULATIVE_V6_ARCHIVE_LAYERS / 50) as u64 > number);
+        assert!(asked_at.is_some_and(|asked_at| asked_at < number));
+        assert!(buf.bytes < budget + 200_000);
+        assert!(matches!(
+            buf.check_has_room(),
+            Err(StoreError::ArchiveBufferFull { used, budget: max }) if used >= max && max == budget
+        ));
+        buf.evict_through(number / 2);
+        assert!(buf.check_has_room().is_ok() && !buf.is_nearly_full());
+
+        // A budget no layer fits in still takes one at a time.
+        let mut buf = SpeculativeV6ArchiveBuffer::new(0);
+        assert!(buf.check_has_room().is_ok());
+        buf.insert(layer_of(1, H256::zero(), 1_000));
+        assert!(buf.check_has_room().is_err());
     }
 
     #[test]

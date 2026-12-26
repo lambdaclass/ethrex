@@ -310,6 +310,12 @@ pub trait CheckpointArchiveHook: Debug + Send + Sync {
     /// the guard drops.
     fn enter(&self) -> Result<MutexGuard<'_, ()>, StoreError>;
 
+    /// Whether the archive holds so much in memory for the blocks above the durable head that a
+    /// checkpoint should seal some of them without waiting for more. Asked between checkpoints.
+    fn wants_checkpoint(&self) -> bool {
+        false
+    }
+
     /// Makes the archive hold, on disk, every block above the durable head up to the target.
     fn before_superblock_seal(
         &self,
@@ -1040,7 +1046,8 @@ pub trait StorageBackend: Debug + Send + Sync {
     }
 
     /// Whether a Format v2 commit was refused for exceeding the overlay memory budget and no
-    /// commit or checkpoint has succeeded since.
+    /// commit or checkpoint has succeeded since, or an attached archive asks for a checkpoint
+    /// (see [`CheckpointArchiveHook::wants_checkpoint`]).
     fn inline_merkle_v2_overlay_budget_exhausted(&self) -> bool {
         false
     }

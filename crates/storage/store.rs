@@ -2211,6 +2211,35 @@ pub fn code_cache_size_for(memory_limit: Option<usize>) -> u64 {
     }
 }
 
+/// The default budgets of the bytecode cache and of the flat state cache for a database of this
+/// kind, on a host with this memory limit, with `archive` attached to it.
+fn default_cache_budgets(
+    engine_type: EngineType,
+    memory_limit: Option<usize>,
+    #[cfg_attr(not(feature = "ethrexdb"), allow(unused_variables))] archive: Option<
+        &dyn crate::archive::ArchiveBackend,
+    >,
+) -> (u64, FlatStateCacheBudget) {
+    match engine_type {
+        // In-memory stores serve tests and tools, which opt in to the flat state cache.
+        EngineType::InMemory => (CODE_CACHE_MAX_SIZE, FlatStateCacheBudget::default()),
+        #[cfg(feature = "rocksdb")]
+        EngineType::RocksDB => (
+            code_cache_size_for(memory_limit),
+            flat_state_cache_budget_for(memory_limit),
+        ),
+        #[cfg(feature = "ethrexdb")]
+        EngineType::EthrexDbHybrid => {
+            let budget = crate::backend::ethrexdb_hybrid::EthrexDbMemoryBudget::for_host(
+                memory_limit,
+                archive.is_some(),
+                archive.is_some_and(|archive| archive.is_bulk_ingest()),
+            );
+            (budget.code_cache_bytes, budget.flat_state)
+        }
+    }
+}
+
 /// Host and container memory limits observed by ethrex at runtime.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HostMemoryInfo {
@@ -11364,6 +11393,12 @@ impl Store {
     /// Layers remain in memory until [`Self::checkpoint_inline_merkle_v2_through`] commits the
     /// canonical stretch durably to Archive RocksDB BEFORE advancing EthrexDB's durable head.
     pub fn stage_v6_archive_layer(&self, layer: crate::archive::ArchiveCommitLayer) {
+        self.buffer_v6_archive_layer(layer);
+        // Not under the buffer's lock, which the check takes.
+        self.checkpoint_under_capacity_pressure();
+    }
+
+    fn buffer_v6_archive_layer(&self, layer: crate::archive::ArchiveCommitLayer) {
         // Check capacity and insert atomically under `v6_archive_buf` when strictly below cap so
         // concurrent callers can never cross `MAX_SPECULATIVE_V6_ARCHIVE_LAYERS` without a
         // verified protected lineage set.
@@ -11395,6 +11430,11 @@ impl Store {
     /// on top of `parent_state_root` using an already-pinned `parent_snapshot`, WITHOUT staging
     /// it into `v6_archive_buf`. Callers stage the returned layer via [`Self::stage_v6_archive_layer`]
     /// only after execution, commit/preview, state-root validation, and block storage all succeed.
+    ///
+    /// Fails with [`StoreError::ArchiveBufferFull`] while the layers staged so far take the whole
+    /// memory budget, so that the block is refused before it is committed, like one EthrexDB has
+    /// no room for, and tried again once a checkpoint has sealed older blocks (see
+    /// [`Self::inline_merkle_v2_capacity_relief`]).
     pub fn build_v6_archive_block_with_view(
         &self,
         block_number: BlockNumber,
@@ -11409,6 +11449,10 @@ impl Store {
         if !self.backend.is_inline_merkle_v2() {
             return Ok(None);
         }
+        self.v6_archive_buf
+            .lock()
+            .map_err(|_| StoreError::LockError)?
+            .check_has_room()?;
         let genesis_slots = self
             .genesis_storage_slots
             .read()
@@ -11449,6 +11493,21 @@ impl Store {
             account_updates,
             parent_snapshot.as_ref(),
         )
+    }
+
+    /// How many layers are staged, and the memory they take.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn v6_archive_buffer_usage(&self) -> (usize, usize) {
+        self.v6_archive_buf.lock().expect("buffer").usage()
+    }
+
+    /// Sets how much memory staged layers may take.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn set_v6_archive_buffer_bytes_for_test(&self, max_bytes: usize) {
+        self.v6_archive_buf
+            .lock()
+            .expect("buffer")
+            .set_max_bytes(max_bytes);
     }
 
     /// Captures and stages a wipe-safe reverse flat diff layer for block `(block_number, block_hash)`
@@ -14267,29 +14326,10 @@ impl Store {
         let memory_limit = (engine_type != EngineType::InMemory)
             .then(detected_memory_limit_bytes)
             .flatten();
-        let is_ethrexdb = {
-            #[cfg(feature = "ethrexdb")]
-            {
-                engine_type == EngineType::EthrexDbHybrid
-            }
-            #[cfg(not(feature = "ethrexdb"))]
-            {
-                false
-            }
-        };
-        let code_cache_size = config.code_cache_size.unwrap_or_else(|| {
-            if engine_type == EngineType::InMemory {
-                CODE_CACHE_MAX_SIZE
-            } else if is_ethrexdb
-                && memory_limit.is_none_or(|limit| limit <= CONSTRAINED_MEMORY_MAX_BYTES)
-            {
-                // On 32 GiB SIGMA with EthrexDB (which uses mmap'd CodeSlab), cap the in-memory
-                // bytecode cache at 512 MiB so total RSS stays comfortably around 8-10 GiB.
-                512 * 1024 * 1024
-            } else {
-                code_cache_size_for(memory_limit)
-            }
-        });
+        let is_ethrexdb = engine_type.is_ethrexdb();
+        let (default_code_cache_size, default_flat_state_cache) =
+            default_cache_budgets(engine_type, memory_limit, config.archive.as_deref());
+        let code_cache_size = config.code_cache_size.unwrap_or(default_code_cache_size);
         let flat_cache_mib_config = config.ethrexdb.flat_cache_mib;
         let mut store = Self::open_with_config(path, engine_type, config)?;
         // Nothing has read through the store yet, so the cache is still empty.
@@ -14312,10 +14352,8 @@ impl Store {
                     slot_bytes,
                     account_bytes: total.saturating_sub(slot_bytes),
                 }
-            } else if is_ethrexdb {
-                ethrexdb_flat_state_cache_budget_for(memory_limit)
             } else {
-                flat_state_cache_budget_for(memory_limit)
+                default_flat_state_cache
             };
             info!(
                 detected_limit_bytes = ?memory_limit,
@@ -14627,8 +14665,14 @@ impl Store {
         let journal_pruning_paused = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let replay_prune_lock: Arc<Mutex<()>> = Arc::default();
         let snap_recovery_latched = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let v6_archive_buf: Arc<Mutex<crate::v6_archive::SpeculativeV6ArchiveBuffer>> =
-            Arc::default();
+        let bulk_ingest = archive
+            .as_ref()
+            .is_some_and(|archive| archive.is_bulk_ingest());
+        let v6_archive_buf = Arc::new(Mutex::new(
+            crate::v6_archive::SpeculativeV6ArchiveBuffer::new(
+                crate::v6_archive::archive_buffer_bytes(bulk_ingest),
+            ),
+        ));
         let v6_archive_ckpt_lock: Arc<Mutex<()>> = Arc::default();
         let v6_archive_ckpt_indeterminate = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let v6_archive_pivot_pending = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -34058,6 +34102,64 @@ mod account_code_tests {
             + (mid.slot_bytes + mid.account_bytes) as u64;
         assert_eq!(sigma_total_caches, (12 * GIB + 3 * GIB / 4) as u64);
         assert!(sigma_total_caches < (32 * GIB / 2) as u64);
+    }
+
+    /// An attached archive SHALL lower the default caches of EthrexDB, never raise one, and
+    /// change nothing on a host with 112 GiB or more.
+    #[cfg(feature = "ethrexdb")]
+    #[test]
+    fn an_archive_lowers_the_default_ethrexdb_budgets() {
+        use crate::backend::ethrexdb_hybrid::EthrexDbMemoryBudget;
+        let gib = GIB as u64;
+        let caches = |budget: EthrexDbMemoryBudget| {
+            [
+                budget.page_cache_bytes as u64,
+                (budget.flat_state.slot_bytes + budget.flat_state.account_bytes) as u64,
+                budget.code_cache_bytes,
+            ]
+        };
+        for (limit, without, with) in [
+            (
+                Some(32 * GIB),
+                [4 * gib, gib, gib / 2],
+                [2 * gib, gib / 2, gib / 4],
+            ),
+            (
+                Some(40 * GIB),
+                [7 * gib, 2 * gib, 2 * gib],
+                [7 * gib / 2, gib, gib],
+            ),
+            (
+                Some(62 * GIB),
+                [20 * gib, 8 * gib, 2 * gib],
+                [8 * gib, 2 * gib, gib],
+            ),
+            (
+                Some(112 * GIB),
+                [30 * gib, 8 * gib, 2 * gib],
+                [30 * gib, 8 * gib, 2 * gib],
+            ),
+            (
+                None,
+                [4 * gib, gib / 2, gib / 2],
+                [2 * gib, gib / 4, gib / 4],
+            ),
+        ] {
+            for bulk_ingest in [false, true] {
+                let host = |archive| EthrexDbMemoryBudget::for_host(limit, archive, bulk_ingest);
+                assert_eq!(caches(host(false)), without, "{limit:?}");
+                assert_eq!(caches(host(true)), with, "{limit:?}");
+                assert_eq!(host(false).archive_buffer_bytes, 0);
+            }
+        }
+        let bulk = EthrexDbMemoryBudget::for_host(Some(62 * GIB), true, true);
+        assert_eq!((bulk.ring_capacity, bulk.overlay_bytes), (2048, 4 * GIB));
+        assert_eq!((bulk.delta_runs, bulk.delta_bytes), (16, 3 * GIB / 2));
+        assert_eq!(bulk.archive_buffer_bytes, GIB);
+        let live = EthrexDbMemoryBudget::for_host(Some(62 * GIB), true, false);
+        assert_eq!((live.ring_capacity, live.overlay_bytes), (512, GIB));
+        assert_eq!((live.delta_runs, live.delta_bytes), (0, 0));
+        assert_eq!(live.archive_buffer_bytes, GIB / 2);
     }
 
     #[test]

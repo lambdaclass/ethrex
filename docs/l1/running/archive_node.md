@@ -35,7 +35,7 @@ Start with a **fresh datadir**. Enabling `--archive` on an existing non-archive 
 
 Plan for:
 
-- **RAM:** 64 GiB recommended; 32 GiB minimum.
+- **RAM:** 64 GiB recommended; 32 GiB minimum. See [Memory](#memory) for what a node takes of it.
 - **Storage:** NVMe SSD capacity for the network, archive mode, and growth headroom. Plan at least 2 TB for Sepolia or 4 TB for Mainnet, depending on mode and growth. These are planning baselines, not guarantees of sufficient capacity.
 - **Temporary space:** additional capacity for downloaded history, checkpoints, backfill databases, and merged output when using those workflows.
 
@@ -520,3 +520,17 @@ These device and sysctl changes are runtime settings; persist them through your 
 Archives work with or without the `rocksdb-io-uring` Cargo feature, which the Docker images enable. Keep archive compression enabled: the implementation uses LZ4 for upper levels and bulk history SSTs, with Zstd for bottommost compaction.
 
 Monitor free disk space and growth throughout ingestion and operation. Reserve capacity for ongoing writes and compaction as well as future archive growth.
+
+### Memory
+
+With EthrexDB, the default caches leave room for the archive and for a consensus client on the same host:
+
+| Host memory | EthrexDB page cache | Flat state cache | Bytecode cache |
+| --- | --- | --- | --- |
+| Under 48 GiB | Half of what a node without an archive gets | Half | Half |
+| 48 GiB to 112 GiB | 8 GiB | 2 GiB | 1 GiB |
+| 112 GiB or more | 30 GiB | 8 GiB | 2 GiB |
+
+On a 64 GiB host, everything the node sets a default size for takes less than 24 GiB in total, and less than 28 GiB with `--archive.bulk-ingest`. Set `cache_bytes` and `flat_cache_mib` under `[storage.ethrexdb]` in the configuration file, and `--code-cache-size`, to change the caches; the `ethrex archive` commands use the same settings.
+
+Until a checkpoint writes them to the archive, the previous values of what recent blocks changed are held in memory, up to 512 MiB, or 1 GiB with `--archive.bulk-ingest` on a host with 48 GiB or more. Blocks that change a lot reach that long before a checkpoint is due, and the node then takes one early. Set `ETHREX_ARCHIVE_BUFFER_BYTES` to change the limit.
