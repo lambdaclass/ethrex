@@ -41,7 +41,7 @@ use tracing::info;
 
 use crate::{
     erae::{EraEFile, discover_erae_files, verify_block_and_receipts},
-    snapshot_sync::{SnapshotManifest, resolve_from_fork},
+    snapshot_sync::{SnapshotManifest, check_artifact_key, resolve_from_fork},
 };
 
 /// Minimum CL block-retention window (ACDE `ethereum/pm#2197`): 33,024 consensus epochs.
@@ -222,12 +222,7 @@ fn validate_history_object(
     label: &str,
     seen_keys: &mut HashSet<String>,
 ) -> Result<(), StoreError> {
-    if obj.key.is_empty() || obj.key.contains("..") || obj.key.contains('\0') {
-        return Err(StoreError::Custom(format!(
-            "unsafe object key {:?} for {label}",
-            obj.key
-        )));
-    }
+    check_artifact_key(&obj.key)?;
     if !seen_keys.insert(obj.key.clone()) {
         return Err(StoreError::Custom(format!(
             "duplicate history object key {:?} in manifest",
