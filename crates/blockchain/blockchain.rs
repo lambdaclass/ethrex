@@ -10638,6 +10638,8 @@ impl Blockchain {
                 stream_account_updates,
             )
         });
+        #[cfg(feature = "bench-profile")]
+        let store_start = Instant::now();
         let result = self.store_block_arc_with_depth_and_parent_root(
             sized_block.into_block(),
             account_updates_list,
@@ -10645,6 +10647,8 @@ impl Blockchain {
             commit_depth,
             parent_state_root,
         );
+        #[cfg(feature = "bench-profile")]
+        ethrex_common::bench_profile::STORE.add(store_start.elapsed());
         if result.is_ok() {
             v2_rollback_guard.disarm();
             if let (Some(hub), Some(block_data)) = (self.stream_hub.get(), pending_stream_block) {
@@ -10721,6 +10725,13 @@ impl Blockchain {
                 instants[5],
                 stored,
             ];
+            #[cfg(feature = "bench-profile")]
+            {
+                use ethrex_common::bench_profile::{DRAIN, TRIE, VM};
+                VM.add(vm_exec_end_instant.saturating_duration_since(exec_start_instant));
+                TRIE.add(instants[7].saturating_duration_since(instants[5]));
+                DRAIN.add(instants[7].saturating_duration_since(instants[6]));
+            }
             let timings =
                 PipelineTimings::from_instants(gas_used, setup_start, warmer_timing, instants);
             let source = if payload_telemetry.is_payload {

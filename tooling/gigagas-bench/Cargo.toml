@@ -13,6 +13,7 @@ name = "ethrex-gigagas-bench"
 path = "src/main.rs"
 
 [dependencies]
+pprof = { version = "0.15", optional = true }
 ethrex-blockchain.workspace = true
 ethrex-common.workspace = true
 ethrex-crypto = { workspace = true, default-features = true }
@@ -30,6 +31,8 @@ tempfile.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 
 [features]
+cpu-profile = ["dep:pprof", "ethrexdb"]
+bench-profile = ["ethrex-blockchain/bench-profile", "ethrex-common/bench-profile", "ethrexdb"]
 default = ["secp256k1", "rayon"]
 secp256k1 = [
   "ethrex-vm/secp256k1",

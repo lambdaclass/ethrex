@@ -3979,6 +3979,7 @@ dependencies = [
  "ethrex-crypto",
  "ethrex-storage",
  "ethrex-vm",
+ "pprof",
  "rayon",
  "secp256k1 0.30.0",
  "serde",
