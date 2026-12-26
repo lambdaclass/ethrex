@@ -72,7 +72,7 @@ With `--quote.pairs 0xa0b8…eb48/0xc02a…6cc2,0xa0b8…eb48/0xdac1…1ec7` alo
 - `complete` marks the last message of a block. Until then, pools that the node knows by trying swaps in them can be missing.
 - Market makers are left out, as their prices are for one block.
 - V4 hooks that only pass a swap on to other pools followed here are left out too, or the same money would count twice.
-- On mainnet, with 579 pools followed, the first message of a block came 13 ms after `newHeads` and the complete one after 117 ms (medians of 7 blocks). The start is 1.5 MB. A block takes about 100 kB, nearly all of it for the pools known by trying: a swap in a V3 pool is 130 bytes.
+- On mainnet, with 579 pools followed, the first message of a block came 13 ms after `newHeads` and the complete one after 117 ms (medians of 7 blocks). The start is 1.3 MB. A block takes about 100 kB, nearly all of it for the pools known by trying: a swap in a V3 pool is 130 bytes.
 
 `ethrex_quote::stream::Book` is a client. It takes the messages in, quotes each pool exactly as the node does, and searches routes. It needs no node code. `crates/quote/examples/follow.rs` shows it at work.
 
