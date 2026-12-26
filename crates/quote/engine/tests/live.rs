@@ -1,0 +1,2962 @@
+//! Real blocks on an EthrexDB store. After every one, the engine's quotes must equal what the
+//! deployed contracts answer in LEVM on that block's state.
+#![cfg(feature = "ethrexdb")]
+
+use bytes::Bytes;
+use ethrex_blockchain::{
+    Blockchain,
+    fork_choice::apply_fork_choice_with_deep_reorg,
+    mempool::Mempool,
+    payload::{BuildPayloadArgs, create_payload},
+    vm::StoreVmDatabase,
+};
+use ethrex_common::{
+    Address, H256, U256,
+    types::{
+        AccountUpdate, Block, BlockHeader, EIP1559Transaction, GenericTransaction, Genesis,
+        GenesisAccount, Log, MempoolTransaction, Transaction, TxKind,
+    },
+    utils::keccak,
+};
+use ethrex_crypto::{Crypto, NativeCrypto};
+use ethrex_quote_engine::{
+    Ahead, AheadError, Exchange, Kind, Lacks, MAKERS, MakerPrices, Order, Pool, QuoteEngine,
+    SWAP_GAS, Snapshot, State, Update, router,
+};
+use ethrex_storage::{EngineType, Store};
+use ethrex_vm::{Evm, ExecutionResult, backends::ExecutionGasCap};
+use secp256k1::{Message, PublicKey, SECP256K1, SecretKey};
+use serde_json::Value;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+    str::FromStr,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+const DATA: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../../tooling/fork/testdata/"
+);
+const WETH: &str = "c02aaa39b223fe8d0a0e5c4f27ead9083c756cc2";
+const USDC: &str = "a0b86991c6218b36c1d19d4a2e9eb0ce3606eb48";
+const PAIR: &str = "b4e16d0168e52d35cacd2c6185b44281ec28c9dc";
+const V3_LOW: &str = "88e6a0c2ddd26feeb64f039a2c41296fcb3f5640";
+const V3_MID: &str = "8ad599c3a0ff1de082011efddc58f1908eb6e6d8";
+const V2_ROUTER: &str = "7a250d5630b4cf539739df2c5dacb4c659f2488d";
+const V3_QUOTER: &str = "61ffe014ba17989e743c5f6cb21bf9697530b21e";
+/// Test contract. Calldata is a target and the call to make on it. It pays what the V3 swap and
+/// mint callbacks ask for.
+const EXECUTOR: &str = "2222222222222222222222222222222222222222";
+const EXECUTOR_CODE: &str = include_str!("executor.hex");
+/// The V4 pool manager, the quoter, and the storage of the position manager.
+const V4_MANAGER: &str = "000000000004444c5dc75cb358380d2e3de08a90";
+const V4_QUOTER: &str = "52f0e24d1c21c8a0cb1e5a5dd6198556bd9e1203";
+const V4_POSITIONS: &str = "bd216513d74c8cf14cf4747e6aaa6420ff64ee9e";
+/// Test contract. It passes its calldata on to the V4 manager. When the manager calls back, it
+/// makes the calls listed there: target, value, length and data of each.
+const V4_EXECUTOR: &str = "3333333333333333333333333333333333333333";
+const V4_EXECUTOR_CODE: &str = include_str!("executor-v4.hex");
+const ETH: &str = "0000000000000000000000000000000000000000";
+/// V4 pools on the local chain, as fee and spacing. The last has unusual settings, so only its
+/// events give it away.
+const V4_POOLS: [(u32, i32); 3] = [(500, 10), (3_000, 60), (1_005, 20)];
+const E18: u128 = 10u128.pow(18);
+
+fn address(s: &str) -> Address {
+    Address::from_str(s).unwrap()
+}
+fn unhex(v: &Value) -> &str {
+    v.as_str().unwrap().trim_start_matches("0x")
+}
+fn number(v: &Value) -> U256 {
+    U256::from_str_radix(unhex(v), 16).unwrap()
+}
+fn slot_of(key: H256, slot: u64) -> U256 {
+    U256::from_big_endian(&keccak([key.0, H256::from_low_u64_be(slot).0].concat()).0)
+}
+fn signed(n: i32) -> H256 {
+    let mut b = [if n < 0 { 0xff } else { 0 }; 32];
+    b[28..].copy_from_slice(&n.to_be_bytes());
+    H256(b)
+}
+fn secret() -> SecretKey {
+    SecretKey::from_byte_array(&[0x11; 32]).unwrap()
+}
+fn sender() -> Address {
+    let public = PublicKey::from_secret_key(SECP256K1, &secret()).serialize_uncompressed();
+    Address::from_slice(&NativeCrypto.keccak256(&public[1..])[12..])
+}
+
+/// The mainnet pools, tokens, factories, router and quoter, on a local chain.
+fn genesis() -> Genesis {
+    let json = |name: &str| -> Value {
+        serde_json::from_slice(&std::fs::read(format!("{DATA}{name}")).unwrap()).unwrap()
+    };
+    let (pools, factories) = (
+        json("quote-block-26687146.json"),
+        json("uniswap-factories.json"),
+    );
+    let mut genesis = Genesis::try_from(Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../../fixtures/genesis/l1.json"
+    )))
+    .unwrap();
+    let mut storage: BTreeMap<Address, BTreeMap<U256, U256>> = BTreeMap::new();
+    for file in [&pools, &factories] {
+        for s in file["storage"].as_array().unwrap() {
+            storage
+                .entry(address(unhex(&s[0])))
+                .or_default()
+                .insert(number(&s[1]), number(&s[2]));
+        }
+    }
+    // The saved data covers part of each bitmap word. Clear the bits of ticks it lacks, so the
+    // chain, LEVM and the engine all see the same pool.
+    for pool in pools["pools"].as_object().unwrap().values() {
+        let slots = storage.get_mut(&address(unhex(&pool["addr"]))).unwrap();
+        let spacing = pool["spacing"].as_i64().unwrap() as i32;
+        let mut words: BTreeMap<i32, U256> = BTreeMap::new();
+        for tick in pool["ticks"].as_array().unwrap() {
+            let n = tick.as_i64().unwrap() as i32 / spacing;
+            *words.entry(n.div_euclid(256)).or_default() |= U256::one() << n.rem_euclid(256);
+        }
+        for word in -400..400 {
+            let slot = slot_of(signed(word), 6);
+            if slots.contains_key(&slot) || words.contains_key(&word) {
+                slots.insert(slot, words.get(&word).copied().unwrap_or_default());
+            }
+        }
+    }
+    // The V3 pools need spare tokens: without the ticks far from the price, their liquidity
+    // reaches further than the real one. Prices do not depend on it.
+    let funds = U256::one() << 100;
+    for holder in [EXECUTOR, V3_LOW, V3_MID] {
+        for (token, balances) in [(WETH, 3), (USDC, 9)] {
+            storage
+                .entry(address(token))
+                .or_default()
+                .insert(slot_of(address(holder).into(), balances), funds);
+        }
+    }
+    // The saved data only covers what quotes read. A V2 swap also needs the pair's re-entrancy
+    // lock open, and the pair to hold its reserves.
+    let pair = storage.get_mut(&address(PAIR)).unwrap();
+    pair.insert(U256::from(12), U256::one());
+    let reserves = pair[&U256::from(8)];
+    let low = (U256::one() << 112) - 1;
+    for (token, balances, held) in [
+        (USDC, 9, reserves & low),
+        (WETH, 3, (reserves >> 112) & low),
+    ] {
+        storage
+            .entry(address(token))
+            .or_default()
+            .insert(slot_of(address(PAIR).into(), balances), held);
+    }
+    // The V4 manager holds every pool, and ETH itself.
+    let market = json("market.json");
+    let manager = v4_storage(&market, &mut storage);
+    storage.insert(address(V4_MANAGER), manager);
+    for (token, balances) in [(WETH, 3), (USDC, 9)] {
+        let slots = storage.entry(address(token)).or_default();
+        for holder in [V4_MANAGER, V4_EXECUTOR] {
+            slots.insert(slot_of(address(holder).into(), balances), funds);
+        }
+    }
+    let v4_code = json("uniswap-v4-code.json");
+    let mut add = |at: Address, code: &str, balance: U256, nonce: u64| {
+        let account = GenesisAccount {
+            code: Bytes::from(hex::decode(code).unwrap()),
+            storage: storage
+                .remove(&at)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|(_, v)| !v.is_zero())
+                .collect(),
+            balance,
+            nonce,
+        };
+        genesis.alloc.insert(at, account);
+    };
+    for file in [&pools, &factories] {
+        for a in file["accounts"].as_array().unwrap() {
+            add(
+                address(unhex(&a["a"])),
+                unhex(&a["code"]),
+                number(&a["balance"]),
+                number(&a["nonce"]).low_u64(),
+            );
+        }
+    }
+    add(address(EXECUTOR), EXECUTOR_CODE.trim(), U256::zero(), 1);
+    for (at, code) in v4_code.as_object().unwrap() {
+        let at = at.trim_start_matches("0x");
+        add(address(at), unhex(code), U256::from(1_000_000 * E18), 1);
+    }
+    add(address(V4_POSITIONS), "00", U256::zero(), 1);
+    let ether = U256::from(1_000_000 * E18);
+    add(address(V4_EXECUTOR), V4_EXECUTOR_CODE.trim(), ether, 1);
+    add(sender(), "", U256::from(10).pow(24.into()), 0);
+    assert!(storage.is_empty(), "storage without an account");
+    genesis
+}
+
+/// Storage of the V4 manager, and of the position manager for the pool with unusual settings.
+fn v4_storage(
+    market: &Value,
+    storage: &mut BTreeMap<Address, BTreeMap<U256, U256>>,
+) -> BTreeMap<U256, U256> {
+    let decimal = |v: &Value| U256::from_dec_str(v.as_str().unwrap()).unwrap();
+    let mut slots = BTreeMap::new();
+    // Who may set protocol fees.
+    slots.insert(U256::from(2), U256::from_big_endian(&address(EXECUTOR).0));
+    for (fee, spacing) in V4_POOLS {
+        let id = keccak(hex::decode(v4_key(fee, spacing)).unwrap());
+        let pool = market["pools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["id"].as_str().is_some_and(|s| s == format!("{id:#x}")))
+            .unwrap();
+        let base = slot_of(id, 6);
+        let tick = pool["tick"].as_i64().unwrap() as i32;
+        let slot0 = decimal(&pool["sqrt_price"])
+            | U256::from(tick as u32 & 0xff_ffff) << 160
+            | U256::from(pool["protocol_fee"].as_u64().unwrap()) << 184
+            | U256::from(fee) << 208;
+        slots.insert(base, slot0);
+        slots.insert(base + 3, decimal(&pool["liquidity"]));
+        let entry = |key: i32, field: u64| {
+            let slot = (base + field).to_big_endian();
+            U256::from_big_endian(&keccak([signed(key).0, slot].concat()).0)
+        };
+        for t in pool["ticks"].as_array().unwrap() {
+            let tick = t[0].as_i64().unwrap() as i32;
+            let net: i128 = t[1].as_str().unwrap().parse().unwrap();
+            let gross = net.unsigned_abs().max(1);
+            slots.insert(
+                entry(tick, 4),
+                U256::from(net as u128) << 128 | U256::from(gross),
+            );
+            let n = tick / spacing;
+            *slots.entry(entry(n.div_euclid(256), 5)).or_default() |=
+                U256::one() << n.rem_euclid(256);
+        }
+        if (fee, spacing) == V4_POOLS[2] {
+            let mut short = [0; 32];
+            short[..25].copy_from_slice(&id.0[..25]);
+            let base = slot_of(H256(short), 10);
+            let usdc = U256::from_big_endian(&address(USDC).0);
+            let middle = usdc | U256::from(fee) << 160 | U256::from(spacing) << 184;
+            storage
+                .entry(address(V4_POSITIONS))
+                .or_default()
+                .insert(base + 1, middle);
+        }
+    }
+    slots
+}
+
+/// The settings of an ETH/USDC pool, as calldata.
+fn v4_key(fee: u32, spacing: i32) -> String {
+    format!("{ETH:0>64}{USDC:0>64}{fee:064x}{spacing:064x}{:064x}", 0)
+}
+
+struct Chain {
+    store: Store,
+    blockchain: Arc<Blockchain>,
+    crypto: Arc<dyn Crypto>,
+}
+
+impl Chain {
+    async fn new(path: &Path, genesis: Genesis) -> Self {
+        let mut store = Store::new(path, EngineType::EthrexDbHybrid).unwrap();
+        store.add_initial_state(genesis).await.unwrap();
+        Self {
+            blockchain: Arc::new(Blockchain::default_with_store(store.clone())),
+            store,
+            crypto: Arc::new(NativeCrypto),
+        }
+    }
+
+    /// Executes, stores and makes canonical a block with these executor calls.
+    async fn block(&self, parent: &BlockHeader, calls: &[(&str, String)]) -> BlockHeader {
+        let view = self.store.state_view(parent.state_root).unwrap().unwrap();
+        let first = view.account_state(sender()).unwrap().unwrap().nonce;
+        let txs = calls
+            .iter()
+            .zip(first..)
+            .map(|((to, data), nonce)| self.sign(nonce, to, data))
+            .collect();
+        let args = BuildPayloadArgs {
+            parent: parent.hash(),
+            timestamp: parent.timestamp + 12,
+            fee_recipient: Address::repeat_byte(0xcb),
+            random: H256::zero(),
+            withdrawals: Some(vec![]),
+            beacon_root: Some(H256::zero()),
+            slot_number: None,
+            version: 3,
+            elasticity_multiplier: 2,
+            gas_ceil: 30_000_000,
+        };
+        let payload = create_payload(&args, &self.store, Bytes::new()).unwrap();
+        let block: Block = self
+            .blockchain
+            .build_payload_with_transactions(payload, txs)
+            .unwrap()
+            .payload;
+        let header = block.header.clone();
+        let chain = Arc::clone(&self.blockchain);
+        tokio::task::spawn_blocking(move || chain.add_block_pipeline(block, None))
+            .await
+            .unwrap()
+            .unwrap();
+        let receipts = self
+            .store
+            .get_receipts_for_block(&header.hash())
+            .await
+            .unwrap();
+        assert_eq!(receipts.len(), calls.len());
+        assert!(
+            receipts.iter().all(|r| r.succeeded),
+            "a transaction reverted: {receipts:?}"
+        );
+        header
+    }
+
+    /// Makes a block the canonical head, as the consensus client would.
+    async fn commit(&self, header: &BlockHeader) {
+        let zero = H256::zero();
+        apply_fork_choice_with_deep_reorg(&self.blockchain, header.hash(), zero, zero)
+            .await
+            .unwrap_or_else(|e| panic!("block {} {:#x}: {e:?}", header.number, header.hash()));
+    }
+
+    fn sign(&self, nonce: u64, target: &str, data: &str) -> Transaction {
+        let v4 = target == V4_EXECUTOR;
+        let data = if v4 {
+            data.to_owned()
+        } else {
+            format!("{target:0>64}{data}")
+        };
+        let mut tx = EIP1559Transaction {
+            chain_id: self.store.get_chain_config().chain_id,
+            nonce,
+            max_priority_fee_per_gas: U256::one(),
+            max_fee_per_gas: U256::from(100_000_000_000_u64),
+            gas_limit: 5_000_000,
+            to: TxKind::Call(address(if v4 { V4_EXECUTOR } else { EXECUTOR })),
+            data: hex::decode(data).unwrap().into(),
+            ..Default::default()
+        };
+        let (payload, _) = Transaction::EIP1559Transaction(tx.clone())
+            .signing_payload()
+            .unwrap()
+            .unwrap();
+        let message = Message::from_digest(NativeCrypto.keccak256(&payload));
+        let (id, sig) = SECP256K1
+            .sign_ecdsa_recoverable(&message, &secret())
+            .serialize_compact();
+        tx.signature_r = U256::from_big_endian(&sig[..32]);
+        tx.signature_s = U256::from_big_endian(&sig[32..]);
+        tx.signature_y_parity = U256::from(u8::from(i32::from(id) != 0));
+        Transaction::EIP1559Transaction(tx)
+    }
+
+    /// What the deployed router or quoter answers on `header`'s state.
+    fn contract_quote(
+        &self,
+        header: &BlockHeader,
+        kind: Kind,
+        amount: u128,
+        zero_for_one: bool,
+    ) -> u128 {
+        let (a, b) = if zero_for_one {
+            (USDC, WETH)
+        } else {
+            (WETH, USDC)
+        };
+        let (to, data, at) = match kind {
+            Kind::V2 { .. } => (
+                V2_ROUTER,
+                format!("d06ca61f{amount:064x}{:064x}{:064x}{a:0>64}{b:0>64}", 64, 2),
+                96,
+            ),
+            Kind::V3 { fee, .. } => (
+                V3_QUOTER,
+                format!("c6a5026a{a:0>64}{b:0>64}{amount:064x}{fee:064x}{:064x}", 0),
+                0,
+            ),
+            Kind::V4 { fee, spacing, .. } => (
+                V4_QUOTER,
+                format!(
+                    "aa9d21cb{:064x}{}{:064x}{amount:064x}{:064x}{:064x}",
+                    32,
+                    v4_key(fee, spacing),
+                    u8::from(zero_for_one),
+                    256,
+                    0
+                ),
+                0,
+            ),
+            Kind::Curve { .. }
+            | Kind::Fluid { .. }
+            | Kind::Vault
+            | Kind::CurveTried { .. }
+            | Kind::Balancer
+            | Kind::Maverick
+            | Kind::Converter(_)
+            | Kind::Maker => {
+                unreachable!("not in this test")
+            }
+        };
+        let (output, _) = self.simulate(header, Address::repeat_byte(0x11), to, &data);
+        U256::from_big_endian(&output[at..at + 32]).low_u128()
+    }
+
+    /// What a call gives on `header`'s state, if it succeeds.
+    fn try_call(&self, header: &BlockHeader, from: Address, to: &str, data: &str) -> Option<Bytes> {
+        let tx = GenericTransaction {
+            from,
+            to: TxKind::Call(address(to)),
+            gas: Some(30_000_000),
+            input: hex::decode(data).unwrap().into(),
+            ..Default::default()
+        };
+        let state = self.store.state_view(header.state_root).unwrap();
+        assert!(state.is_some());
+        let db = StoreVmDatabase::new_with_state_view(self.store.clone(), header.clone()).unwrap();
+        let mut evm = Evm::new_for_l1_pooled(db, Arc::clone(&self.crypto));
+        match evm.simulate_tx_from_generic(&tx, header, ExecutionGasCap::Lifted) {
+            Ok(ExecutionResult::Success { output, .. }) => Some(output),
+            _ => None,
+        }
+    }
+
+    /// What a call gives on `header`'s state: its output and logs.
+    fn simulate(
+        &self,
+        header: &BlockHeader,
+        from: Address,
+        to: &str,
+        data: &str,
+    ) -> (Bytes, Vec<Log>) {
+        let tx = GenericTransaction {
+            from,
+            to: TxKind::Call(address(to)),
+            gas: Some(30_000_000),
+            input: hex::decode(data).unwrap().into(),
+            ..Default::default()
+        };
+        let db = StoreVmDatabase::new_with_state_view(self.store.clone(), header.clone()).unwrap();
+        let mut evm = Evm::new_for_l1_pooled(db, Arc::clone(&self.crypto));
+        match evm
+            .simulate_tx_from_generic(&tx, header, ExecutionGasCap::Lifted)
+            .unwrap()
+        {
+            ExecutionResult::Success { output, logs, .. } => (output, logs),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// Compares every pool, both ways, small to huge. Returns how many quotes were compared.
+    fn check(&self, engine: &QuoteEngine, header: &BlockHeader, pools: usize) -> usize {
+        let snapshot = engine.snapshot().unwrap();
+        assert_eq!(
+            (snapshot.number, snapshot.hash),
+            (header.number, header.hash())
+        );
+        assert_eq!(snapshot.pools.len(), pools);
+        let mut compared = 0;
+        for pool in &snapshot.pools {
+            for zero_for_one in [true, false] {
+                let max = match &pool.state {
+                    State::V2(_) => {
+                        if zero_for_one {
+                            10u128.pow(13)
+                        } else {
+                            5_000 * E18
+                        }
+                    }
+                    State::V3(v3) => v3.max_in(zero_for_one),
+                    _ => unreachable!("not in this test"),
+                };
+                for i in 1..=40 {
+                    let amount = ((max as f64).powf(f64::from(i) / 40.0) as u128).clamp(1, max);
+                    let ours = pool.quote(amount, zero_for_one);
+                    let theirs = self.contract_quote(header, pool.kind, amount, zero_for_one);
+                    // Uniswap's helper answers zero where a V2 pair refuses to pay nothing.
+                    let refused = theirs == 0 && matches!(pool.kind, Kind::V2 { .. });
+                    assert_eq!(
+                        ours,
+                        (!refused).then_some(theirs),
+                        "{:?} {amount} {zero_for_one} block {}",
+                        pool.kind,
+                        header.number
+                    );
+                    compared += 1;
+                }
+            }
+        }
+        // Every leg of a route is a swap on the pool as it is, so the contracts must agree.
+        for (from, to, amount) in [(WETH, USDC, 800 * E18), (USDC, WETH, 10u128.pow(12))] {
+            let route = snapshot
+                .route(address(from), address(to), amount, 0.0)
+                .unwrap();
+            let (_, single) = snapshot.best(address(from), address(to), amount).unwrap();
+            assert!(route.amount_out >= single);
+            for leg in &route.legs {
+                let kind = snapshot.pools[leg.pool].kind;
+                let theirs = self.contract_quote(header, kind, leg.amount_in, leg.zero_for_one);
+                assert_eq!(leg.amount_out, theirs, "{leg:?}");
+                compared += 1;
+            }
+        }
+        compared
+    }
+}
+
+/// A name, the block's executor calls, and what the engine should do about it.
+type Step = (&'static str, Vec<Call>, Update);
+/// A contract, and what to call it with.
+type Call = (&'static str, String);
+
+fn swap(zero_for_one: bool, amount: u128) -> String {
+    let limit = if zero_for_one {
+        U256::from(4_295_128_740u64)
+    } else {
+        U256::from_dec_str("1461446703485210103287273052203988822378723970341").unwrap()
+    };
+    format!(
+        "128acb08{EXECUTOR:0>64}{:064x}{amount:064x}{limit:064x}{:064x}{:064x}",
+        u8::from(zero_for_one),
+        0xa0,
+        0
+    )
+}
+fn mint(lower: i32, upper: i32, liquidity: u128) -> String {
+    format!(
+        "3c8a7d8d{EXECUTOR:0>64}{lower:064x}{upper:064x}{liquidity:064x}{:064x}{:064x}",
+        0xa0, 0
+    )
+}
+fn burn(lower: i32, upper: i32, liquidity: u128) -> String {
+    format!("a34123a7{lower:064x}{upper:064x}{liquidity:064x}")
+}
+/// Sells WETH on the V2 pair: pay first, then take the output.
+fn v2_sale(weth: u128, usdc_out: u128) -> [(&'static str, String); 2] {
+    [
+        (WETH, format!("a9059cbb{PAIR:0>64}{weth:064x}")),
+        (
+            PAIR,
+            format!(
+                "022c0d9f{usdc_out:064x}{:064x}{EXECUTOR:0>64}{:064x}{:064x}",
+                0, 0x80, 0
+            ),
+        ),
+    ]
+}
+
+/// One call for the V4 executor to make.
+fn call(target: &str, value: u128, data: &str) -> String {
+    format!("{target:0>64}{value:064x}{:064x}{data}", data.len() / 2)
+}
+/// Has the V4 executor make these calls while it holds the manager's lock.
+fn unlock(calls: &[String]) -> String {
+    let list = calls.concat();
+    // Zeros end the list and fill the last word.
+    let words = list.len().div_ceil(64) + 1;
+    format!(
+        "48c89491{:064x}{:064x}{list:0<2$}",
+        32,
+        words * 32,
+        words * 64
+    )
+}
+/// Sells ETH for USDC on a V4 pool. The manager reverts unless what is paid and taken is exactly
+/// what the swap came to, so `usdc_out` has to be right.
+fn v4_sale((fee, spacing): (u32, i32), eth: u128, usdc_out: u128) -> String {
+    let key = v4_key(fee, spacing);
+    let sold = U256::zero().overflowing_sub(eth.into()).0;
+    let limit = 4_295_128_740u64;
+    unlock(&[
+        call(
+            V4_MANAGER,
+            0,
+            &format!(
+                "f3cd914c{key}{:064x}{sold:064x}{limit:064x}{:064x}{:064x}",
+                1, 288, 0
+            ),
+        ),
+        call(V4_MANAGER, eth, "11da60b4"),
+        take(USDC, usdc_out),
+    ])
+}
+fn take(token: &str, amount: u128) -> String {
+    let data = format!("0b0d9c09{token:0>64}{V4_EXECUTOR:0>64}{amount:064x}");
+    call(V4_MANAGER, 0, &data)
+}
+/// Adds liquidity to a V4 pool around its price, paying exactly what that takes.
+fn v4_mint(
+    (fee, spacing): (u32, i32),
+    price: ruint::aliases::U256,
+    (lower, upper): (i32, i32),
+    liquidity: u128,
+) -> String {
+    use ethrex_quote::math::{div_up, mul_div_up, sqrt_price_at_tick};
+    use ruint::aliases::U256 as Word;
+    let [low, high] = [lower, upper].map(|tick| sqrt_price_at_tick(tick).unwrap());
+    let liquid = Word::from(liquidity);
+    let eth = mul_div_up(liquid << 96, high - price, high).and_then(|x| div_up(x, price));
+    let usdc = mul_div_up(liquid, price - low, Word::ONE << 96);
+    let [eth, usdc] = [eth, usdc].map(|x| x.unwrap().to::<u128>());
+    let key = v4_key(fee, spacing);
+    let [lower, upper] = [lower, upper].map(signed);
+    unlock(&[
+        call(
+            V4_MANAGER,
+            0,
+            &format!(
+                "5a6bcfda{key}{lower:064x}{upper:064x}{liquidity:064x}{:064x}{:064x}{:064x}",
+                0, 320, 0
+            ),
+        ),
+        call(V4_MANAGER, eth, "11da60b4"),
+        call(V4_MANAGER, 0, &format!("a5841194{USDC:0>64}")),
+        call(USDC, 0, &format!("a9059cbb{V4_MANAGER:0>64}{usdc:064x}")),
+        call(V4_MANAGER, 0, "11da60b4"),
+    ])
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn quotes_follow_the_chain() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = Chain::new(dir.path(), genesis()).await;
+    let store = chain.store.clone();
+    let mut head = store.get_block_header(0).unwrap().unwrap();
+    let t = Instant::now();
+    let engine = Arc::new(QuoteEngine::new(
+        store.clone(),
+        &[(address(WETH), address(USDC))],
+    ));
+    assert!(engine.snapshot().is_none());
+    engine.update().unwrap();
+    println!("first load: {:?}", t.elapsed());
+    // The V4 pool with unusual settings has not been heard of yet.
+    let mut compared = chain.check(&engine, &head, 5);
+
+    let sale = engine
+        .snapshot()
+        .unwrap()
+        .pools
+        .iter()
+        .find(|p| matches!(p.kind, Kind::V2 { .. }))
+        .unwrap()
+        .quote(20 * E18, false)
+        .unwrap();
+    let nothing = Update::default();
+    let moved = |moved| Update { moved, ..nothing };
+    let steps: Vec<Step> = vec![
+        (
+            "one V3 swap",
+            vec![(V3_LOW, swap(false, 50 * E18))],
+            moved(1),
+        ),
+        ("empty block", vec![], nothing),
+        ("V2 swap", v2_sale(20 * E18, sale).to_vec(), moved(1)),
+        (
+            "both V3 pools, both ways",
+            vec![
+                (V3_LOW, swap(true, 3_000_000_000_000)),
+                (V3_MID, swap(false, 900 * E18)),
+                (V3_LOW, swap(false, 700 * E18)),
+            ],
+            moved(2),
+        ),
+        (
+            "mint in range",
+            vec![(V3_LOW, mint(203_000, 203_800, 3 * E18))],
+            Update {
+                loaded: 1,
+                ..nothing
+            },
+        ),
+        (
+            "swap over the new ticks",
+            vec![(V3_LOW, swap(true, 5_000_000_000_000))],
+            moved(1),
+        ),
+        (
+            "burn half, and swap",
+            vec![
+                (V3_LOW, burn(203_000, 203_800, E18)),
+                (V3_LOW, swap(false, 30 * E18)),
+                (V3_MID, swap(true, 1_000_000)),
+            ],
+            Update {
+                moved: 1,
+                loaded: 1,
+                ..nothing
+            },
+        ),
+    ];
+    for (name, calls, expected) in steps {
+        let ahead = ahead_of(&chain, &engine, &head, &calls);
+        head = chain.block(&head, &calls).await;
+        chain.commit(&head).await;
+        let t = Instant::now();
+        let update = engine.update().unwrap();
+        println!("{name}: {update:?} in {:?}", t.elapsed());
+        same_pools(&engine, &ahead);
+        assert_eq!(update, expected, "{name}");
+        compared += chain.check(&engine, &head, 5);
+    }
+
+    compared += v4_steps(&chain, &engine, &mut head).await;
+
+    println!("two blocks, one update");
+    // Two blocks before one update.
+    for amount in [40 * E18, 60 * E18] {
+        head = chain.block(&head, &[(V3_LOW, swap(false, amount))]).await;
+        chain.commit(&head).await;
+    }
+    assert_eq!(engine.update().unwrap(), moved(1));
+    compared += chain.check(&engine, &head, 6);
+
+    println!("reorg");
+    // A reorg: a different block replaces the head, and nothing may be left of the old one.
+    let parent = store
+        .get_block_header_by_hash(head.parent_hash)
+        .unwrap()
+        .unwrap();
+    let side = chain
+        .block(&parent, &[(V3_MID, swap(true, 2_000_000_000_000))])
+        .await;
+    chain.commit(&side).await;
+    assert_eq!(
+        engine.update().unwrap(),
+        Update {
+            loaded: 6,
+            ..nothing
+        }
+    );
+    compared += chain.check(&engine, &side, 6);
+    head = side;
+
+    // On its own: from the committed head to the published snapshot.
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let task = tokio::spawn(Arc::clone(&engine).run(cancel.clone()));
+    let mut waits = Vec::new();
+    for i in 0..40u128 {
+        let calls = [
+            (
+                V3_LOW,
+                swap(
+                    i % 2 == 0,
+                    if i % 2 == 0 { 90_000_000_000 } else { 40 * E18 },
+                ),
+            ),
+            (
+                V3_MID,
+                swap(
+                    i % 2 == 1,
+                    if i % 2 == 1 { 90_000_000_000 } else { 40 * E18 },
+                ),
+            ),
+        ];
+        let ahead = ahead_of(&chain, &engine, &head, &calls);
+        head = chain.block(&head, &calls).await;
+        chain.commit(&head).await;
+        let t = Instant::now();
+        while engine.snapshot().unwrap().hash != head.hash() {
+            assert!(
+                t.elapsed() < Duration::from_secs(5),
+                "the engine did not follow the head"
+            );
+            std::hint::spin_loop();
+        }
+        waits.push(t.elapsed());
+        same_pools(&engine, &ahead);
+        if i % 10 == 0 {
+            compared += chain.check(&engine, &head, 6);
+        }
+    }
+    waits.sort_unstable();
+    let trades = [
+        (USDC, WETH, 3_000 * 1_000_000_000),
+        (WETH, USDC, 2_000 * E18),
+        (ETH, USDC, 500 * E18),
+        (USDC, ETH, 300_000_000_000),
+    ];
+    println!("{:?}", check_swaps(&engine, &trades));
+    println!(
+        "commit to snapshot, 2 pools moved: median {:?}, worst {:?}",
+        waits[waits.len() / 2],
+        waits[waits.len() - 1]
+    );
+    println!("quotes compared with the contracts: {compared}, all equal");
+    cancel.cancel();
+    task.await.unwrap();
+}
+
+/// Swaps, a new pool, a mint and a fee change on V4.
+async fn v4_steps(chain: &Chain, engine: &QuoteEngine, head: &mut BlockHeader) -> usize {
+    let pool = |settings: (u32, i32)| {
+        let snapshot = engine.snapshot().unwrap();
+        let this = |p: &&ethrex_quote_engine::Pool| matches!(p.kind, Kind::V4 { fee, spacing, .. } if (fee, spacing) == settings);
+        snapshot.pools.iter().find(this).cloned()
+    };
+    let sale = |settings, eth| {
+        let out = pool(settings).unwrap().quote(eth, true).unwrap();
+        (V4_EXECUTOR, v4_sale(settings, eth, out))
+    };
+    let [usual, other, unusual] = V4_POOLS;
+    let nothing = Update::default();
+    let mut compared = 0;
+    for step in 0..6 {
+        let (name, calls, expected, pools) = match step {
+            0 => (
+                "V4 swaps on two pools",
+                vec![sale(usual, 30 * E18), sale(other, 20 * E18)],
+                Update {
+                    moved: 2,
+                    ..nothing
+                },
+                5,
+            ),
+            1 => {
+                assert!(pool(unusual).is_none());
+                // Its price is not known here, so ask the contract what it gives.
+                let kind = Kind::V4 {
+                    id: H256::zero(),
+                    fee: unusual.0,
+                    spacing: unusual.1,
+                    hooks: Address::zero(),
+                };
+                let out = chain.contract_quote(head, kind, E18 / 1_000, true);
+                (
+                    "V4 swap on a pool not seen before",
+                    vec![(V4_EXECUTOR, v4_sale(unusual, E18 / 1_000, out))],
+                    Update {
+                        found: 1,
+                        ..nothing
+                    },
+                    6,
+                )
+            }
+            2 => {
+                let State::V3(state) = pool(usual).unwrap().state else {
+                    unreachable!()
+                };
+                let tick = tick_near(state.sqrt_price()) / usual.1 * usual.1;
+                let range = (tick - 200, tick + 200);
+                (
+                    "V4 mint in range",
+                    vec![(
+                        V4_EXECUTOR,
+                        v4_mint(usual, state.sqrt_price(), range, 2 * E18),
+                    )],
+                    Update {
+                        loaded: 1,
+                        ..nothing
+                    },
+                    6,
+                )
+            }
+            3 => (
+                "V4 swap over the new ticks",
+                vec![sale(usual, 200 * E18)],
+                Update {
+                    moved: 1,
+                    ..nothing
+                },
+                6,
+            ),
+            4 => (
+                "V4 protocol fees change, not the same both ways",
+                vec![(
+                    V4_MANAGER,
+                    format!(
+                        "7e87ce7d{}{:064x}",
+                        v4_key(usual.0, usual.1),
+                        700 << 12 | 300
+                    ),
+                )],
+                Update {
+                    loaded: 1,
+                    ..nothing
+                },
+                6,
+            ),
+            _ => (
+                "V4 swap with the new fees",
+                vec![sale(usual, 10 * E18)],
+                Update {
+                    moved: 1,
+                    ..nothing
+                },
+                6,
+            ),
+        };
+        let ahead = ahead_of(chain, engine, head, &calls);
+        *head = chain.block(head, &calls).await;
+        chain.commit(head).await;
+        let t = Instant::now();
+        let update = engine.update().unwrap();
+        println!("{name}: {update:?} in {:?}", t.elapsed());
+        same_pools(engine, &ahead);
+        assert_eq!(update, expected, "{name}");
+        compared += chain.check(engine, head, pools);
+    }
+    compared
+}
+
+/// The tick of a price, near enough to place a position around it.
+fn tick_near(sqrt_price: ruint::aliases::U256) -> i32 {
+    let root = f64::from(sqrt_price) / 2f64.powi(96);
+    (2.0 * root.ln() / 1.0001f64.ln()) as i32
+}
+
+const USDT: &str = "dac17f958d2ee523a2206206994597c13d831ec7";
+const DAI: &str = "6b175474e89094c44da98b954eedeac495271d0f";
+const CRVUSD: &str = "f939e0a03fb07f59a73314e73794be0e57ac1b4e";
+/// Where the crvUSD token keeps balances.
+const CRVUSD_BALANCES: u64 = 1;
+const CURVE_FACTORY: &str = "6a8cbed756804b16e05e741edabd5cb544ae21bf";
+/// The three generations of Curve pools.
+const THREE_POOL: &str = "bebc44782c7db0a1a60cb6fe97d0b483032ff1c7";
+const CRVUSD_POOL: &str = "4dece678ceceb27446b35c672dc7d61f30bad69e";
+const NEW_POOL: &str = "4f493b7de8aac7d55f71853688b1f7c8f0243c85";
+/// Listed by the factory, but not to be followed: one is tiny, one holds a staked token, one
+/// holds shares of another pool.
+const DECOYS: [&str; 3] = [
+    "4444444444444444444444444444444444444441",
+    "4444444444444444444444444444444444444442",
+    "4444444444444444444444444444444444444443",
+];
+
+/// Slot of `mapping[key]` in a Vyper contract.
+fn vyper_slot(slot: u64, key: U256) -> U256 {
+    let words = [H256::from_low_u64_be(slot).0, key.to_big_endian()].concat();
+    U256::from_big_endian(&keccak(words).0)
+}
+
+/// The usual chain with Curve pools, their tokens, and a factory that also lists the decoys.
+/// The amplification of two pools is on the move.
+fn curve_genesis() -> Genesis {
+    let mut genesis = genesis();
+    let saved = std::fs::read(format!("{DATA}curve-pools.json")).unwrap();
+    let saved: Value = serde_json::from_slice(&saved).unwrap();
+    let mut storage: BTreeMap<Address, BTreeMap<U256, U256>> = BTreeMap::new();
+    for s in saved["storage"].as_array().unwrap() {
+        let slots = storage.entry(address(unhex(&s[0]))).or_default();
+        slots.insert(number(&s[1]), number(&s[2]));
+    }
+    let word = |a: &str| U256::from_big_endian(&address(a).0);
+    let factory = storage.get_mut(&address(CURVE_FACTORY)).unwrap();
+    let (data, list) = ((1u64 << 32) + 4, (2u64 << 32) + 14);
+    let pair = word(USDC) ^ word(USDT);
+    let real = vyper_slot(data, word(NEW_POOL));
+    let entry: Vec<_> = (0..32)
+        .filter_map(|i| Some((i, *factory.get(&(real + i))?)))
+        .collect();
+    for (i, pool) in DECOYS.iter().chain([&NEW_POOL]).enumerate() {
+        factory.insert(vyper_slot(list, pair) + i, word(pool));
+        let base = vyper_slot(data, word(pool));
+        factory.extend(entry.iter().map(|(i, value)| (base + *i, *value)));
+    }
+    factory.insert(vyper_slot(list + 1, pair), 4.into());
+    factory.insert(vyper_slot(data, word(DECOYS[1])) + 24, 3.into());
+    factory.insert(vyper_slot(data, word(DECOYS[2])), word(THREE_POOL));
+    // All the decoys hold the same as the real pool, but the first a millionth of it.
+    let real = storage[&address(NEW_POOL)].clone();
+    for (i, pool) in DECOYS.iter().enumerate() {
+        let mut slots = real.clone();
+        if i == 0 {
+            for slot in [2, 3, 17, 18] {
+                *slots.get_mut(&slot.into()).unwrap() /= 1_000_000;
+            }
+        }
+        storage.insert(address(pool), slots);
+    }
+    // From one amplification to another, ending a few blocks in.
+    let end = genesis.timestamp + 52;
+    for (pool, slot, from) in [(THREE_POOL, 6, 1_000), (NEW_POOL, 12, 90_000)] {
+        let slots = storage.get_mut(&address(pool)).unwrap();
+        slots.insert(slot.into(), from.into());
+        slots.insert(
+            (slot + 2).into(),
+            genesis.timestamp.saturating_sub(100).into(),
+        );
+        slots.insert((slot + 3).into(), end.into());
+    }
+    // The third changed its own long ago, though after this chain's first block.
+    let slots = storage.get_mut(&address(CRVUSD_POOL)).unwrap();
+    slots.insert(12.into(), U256::zero());
+    // Tokens for the swapper, and for the pools to pay out.
+    let funds = U256::one() << 100;
+    let holders = [EXECUTOR, THREE_POOL, CRVUSD_POOL, NEW_POOL];
+    for holder in holders {
+        let own = U256::from_big_endian(&H256::from(address(holder)).0);
+        for token in [USDT, DAI] {
+            let slots = storage.entry(address(token)).or_default();
+            slots.insert(slot_of(address(holder).into(), 2), funds);
+        }
+        let slots = storage.entry(address(CRVUSD)).or_default();
+        slots.insert(vyper_slot(CRVUSD_BALANCES, own), funds);
+        let usdc = genesis.alloc.get_mut(&address(USDC)).unwrap();
+        usdc.storage
+            .insert(slot_of(address(holder).into(), 9), funds);
+    }
+    let mut codes: Vec<(Address, String)> = saved["code"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .map(|(at, code)| (address(at.trim_start_matches("0x")), unhex(code).to_owned()))
+        .collect();
+    codes.push((address(CURVE_FACTORY), "00".to_owned()));
+    codes.extend(DECOYS.map(|pool| (address(pool), "00".to_owned())));
+    for (at, code) in codes {
+        let slots = storage.remove(&at).unwrap_or_default().into_iter();
+        let account = GenesisAccount {
+            code: hex::decode(code).unwrap().into(),
+            storage: slots.filter(|(_, v)| !v.is_zero()).collect(),
+            balance: U256::zero(),
+            nonce: 1,
+        };
+        genesis.alloc.insert(at, account);
+    }
+    assert!(storage.is_empty(), "storage without an account");
+    genesis
+}
+
+fn exchange(from: usize, to: usize, amount: u128) -> String {
+    format!("3df02124{from:064x}{to:064x}{amount:064x}{:064x}", 0)
+}
+
+/// Makes every swap for real, on a copy of the state, and compares what it paid with the quote.
+fn check_curve(chain: &Chain, engine: &QuoteEngine, header: &BlockHeader) -> usize {
+    let sold = keccak(b"TokenExchange(address,int128,uint256,int128,uint256)");
+    let snapshot = engine.snapshot().unwrap();
+    assert_eq!(snapshot.hash, header.hash());
+    // 3pool serves three pairs, the others one each.
+    assert_eq!(snapshot.pools.len(), 5);
+    // Quotes are for the next block, and some pools move with time.
+    let mut next = header.clone();
+    next.timestamp += 12;
+    let mut compared = 0;
+    for pool in &snapshot.pools {
+        let (Kind::Curve { tokens: [a, b] }, State::Stable(stable)) = (pool.kind, &pool.state)
+        else {
+            panic!("{pool:?}")
+        };
+        for (from, to, zero_for_one) in [(a, b, true), (b, a, false)] {
+            let max = stable.state().balances[from] as f64 * 3.0;
+            for i in 1..=40 {
+                let amount = max.powf(f64::from(i) / 40.0) as u128;
+                let target = format!("{:x}", pool.address);
+                let data = exchange(from, to, amount);
+                let swapper = address(EXECUTOR);
+                let (_, logs) = chain.simulate(&next, swapper, &target, &data);
+                let log = logs.iter().find(|log| log.topics[0] == sold).unwrap();
+                let paid = U256::from_big_endian(&log.data[96..128]).low_u128();
+                assert_eq!(
+                    pool.quote(amount, zero_for_one),
+                    Some(paid),
+                    "{target} {from}->{to} {amount} block {}",
+                    header.number
+                );
+                compared += 1;
+            }
+        }
+    }
+    compared
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn curve_quotes_follow_the_chain() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = Chain::new(dir.path(), curve_genesis()).await;
+    let mut head = chain.store.get_block_header(0).unwrap().unwrap();
+    let pairs = [(USDC, USDT), (DAI, USDC), (USDT, DAI), (CRVUSD, USDC)];
+    let pairs = pairs.map(|(a, b)| (address(a), address(b)));
+    let engine = QuoteEngine::new(chain.store.clone(), &pairs);
+    let t = Instant::now();
+    let first = engine.update().unwrap();
+    println!("first load: {first:?} in {:?}", t.elapsed());
+    assert_eq!((first.loaded, first.found), (4, 1));
+    let approvals: Vec<_> = [
+        (USDC, THREE_POOL),
+        (USDT, THREE_POOL),
+        (DAI, THREE_POOL),
+        (USDC, NEW_POOL),
+        (USDT, NEW_POOL),
+        (USDC, CRVUSD_POOL),
+        (CRVUSD, CRVUSD_POOL),
+    ]
+    .map(|(token, spender)| {
+        let all = U256::one() << 200;
+        (token, format!("095ea7b3{spender:0>64}{all:064x}"))
+    })
+    .into();
+    const M: u128 = 1_000_000_000_000;
+    let deposit = |usdc: u128, usdt: u128| {
+        // `add_liquidity(uint256[],uint256)`
+        format!(
+            "b72df5de{:064x}{:064x}{:064x}{usdc:064x}{usdt:064x}",
+            64, 0, 2
+        )
+    };
+    // How many pools each block makes the engine read. 3pool is read every time, and the new
+    // pool as long as its amplification moves: up to block 4.
+    let steps: Vec<(&str, Vec<Call>, usize)> = vec![
+        ("approvals", approvals, 2),
+        ("new pool", vec![(NEW_POOL, exchange(0, 1, M / 3))], 2),
+        ("3pool", vec![(THREE_POOL, exchange(2, 0, 20 * M))], 2),
+        ("nothing, but time passes", vec![], 2),
+        ("nothing", vec![], 1),
+        (
+            "all pools, back and forth",
+            vec![
+                (THREE_POOL, exchange(0, 1, 9_000_000 * E18)),
+                (THREE_POOL, exchange(1, 2, M)),
+                (CRVUSD_POOL, exchange(0, 1, M)),
+                (NEW_POOL, exchange(1, 0, M / 2)),
+                (NEW_POOL, exchange(0, 1, 77)),
+            ],
+            3,
+        ),
+        ("deposit", vec![(NEW_POOL, deposit(M, 3 * M))], 2),
+        (
+            "crvUSD",
+            vec![(CRVUSD_POOL, exchange(1, 0, 400_000 * E18))],
+            2,
+        ),
+    ];
+    let mut compared = 0;
+    for (name, calls, read) in steps {
+        let ahead = ahead_of(&chain, &engine, &head, &calls);
+        head = chain.block(&head, &calls).await;
+        chain.commit(&head).await;
+        let t = Instant::now();
+        let update = engine.update().unwrap();
+        println!("{name}: {update:?} in {:?}", t.elapsed());
+        same_pools(&engine, &ahead);
+        assert_eq!(
+            (update.moved, update.loaded, update.found),
+            (read, 0, 0),
+            "{name}"
+        );
+        compared += check_curve(&chain, &engine, &head);
+    }
+    // A reorg loads everything again, the pool from the factory included.
+    let parent = chain.store.get_block_header_by_hash(head.parent_hash);
+    let calls = [(THREE_POOL, exchange(1, 0, 5 * M))];
+    let side = chain.block(&parent.unwrap().unwrap(), &calls).await;
+    chain.commit(&side).await;
+    assert_eq!(engine.update().unwrap().loaded, 5);
+    compared += check_curve(&chain, &engine, &side);
+    let trades = [
+        (USDC, USDT, 9_000 * 1_000_000_000),
+        (USDT, DAI, 9_000 * 1_000_000_000),
+        (DAI, USDC, 900_000 * E18),
+        (CRVUSD, USDC, 900_000 * E18),
+    ];
+    println!("{:?}", check_swaps(&engine, &trades));
+    println!("Curve quotes compared with real swaps: {compared}, all equal");
+}
+
+/// Like [`EXECUTOR`], for pools that call back by PancakeSwap's name.
+const PANCAKE_EXECUTOR: &str = "4444444444444444444444444444444444444444";
+
+/// One USDC/WETH pool of each exchange that shares Uniswap's design, with the contracts that
+/// set Slipstream's fee. The clock starts at the block they were read at.
+fn relatives_genesis() -> (Genesis, BTreeMap<String, String>) {
+    let mut genesis = genesis();
+    let file: Value =
+        serde_json::from_slice(&std::fs::read(format!("{DATA}uniswap-relatives.json")).unwrap())
+            .unwrap();
+    genesis.timestamp = file["timestamp"].as_u64().unwrap();
+    // Only these exchanges' pools.
+    for factory in [
+        "5c69bee701ef814a2b6a3edd4b1652cb9cc5aa6f",
+        "1f98431c8ad98523631ae4a59f267346ea31f984",
+        V4_MANAGER,
+        V4_POSITIONS,
+    ] {
+        genesis
+            .alloc
+            .get_mut(&address(factory))
+            .unwrap()
+            .storage
+            .clear();
+    }
+    for a in file["accounts"].as_array().unwrap() {
+        let storage = a["storage"].as_object().unwrap().iter();
+        let account = GenesisAccount {
+            code: hex::decode(unhex(&a["code"])).unwrap().into(),
+            storage: storage
+                .map(|(slot, value)| {
+                    let slot = U256::from_str_radix(slot.trim_start_matches("0x"), 16).unwrap();
+                    (slot, number(value))
+                })
+                .collect(),
+            balance: U256::zero(),
+            nonce: 1,
+        };
+        genesis.alloc.insert(address(unhex(&a["address"])), account);
+    }
+    let pancake = GenesisAccount {
+        code: hex::decode(EXECUTOR_CODE.trim().replace("fa461e33", "23a69e75"))
+            .unwrap()
+            .into(),
+        nonce: 1,
+        ..genesis.alloc[&address(EXECUTOR)].clone()
+    };
+    genesis.alloc.insert(address(PANCAKE_EXECUTOR), pancake);
+    let pools: BTreeMap<String, String> = file["pools"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .map(|(name, pool)| (name.clone(), unhex(pool).to_owned()))
+        .collect();
+    let pair = &genesis.alloc[&address(&pools["sushi2"])];
+    let reserves = pair.storage[&U256::from(8)];
+    let low = (U256::one() << 112) - 1;
+    for (token, balances, held) in [
+        (USDC, 9, reserves & low),
+        (WETH, 3, (reserves >> 112) & low),
+    ] {
+        let slots = &mut genesis.alloc.get_mut(&address(token)).unwrap().storage;
+        for holder in [
+            &pools["sushi3"],
+            &pools["cake3"],
+            &pools["slip"],
+            PANCAKE_EXECUTOR,
+        ] {
+            slots.insert(
+                slot_of(address(holder).into(), balances),
+                U256::one() << 100,
+            );
+        }
+        slots.insert(slot_of(address(&pools["sushi2"]).into(), balances), held);
+    }
+    (genesis, pools)
+}
+
+/// Compares every V3 pool with the swap itself, made in the block after `header`. Returns how
+/// many quotes were compared, and Slipstream's fee.
+fn check_relatives(chain: &Chain, engine: &QuoteEngine, header: &BlockHeader) -> (usize, u32) {
+    let snapshot = engine.snapshot().unwrap();
+    assert_eq!(snapshot.hash, header.hash());
+    assert_eq!(snapshot.pools.len(), 4);
+    let next = BlockHeader {
+        number: header.number + 1,
+        timestamp: header.timestamp + 12,
+        ..header.clone()
+    };
+    let (mut compared, mut moving_fee) = (0, 0);
+    for pool in &snapshot.pools {
+        let (Kind::V3 { exchange, fee, .. }, State::V3(v3)) = (pool.kind, &pool.state) else {
+            continue;
+        };
+        let executor = match exchange {
+            Exchange::Pancake => PANCAKE_EXECUTOR,
+            _ => EXECUTOR,
+        };
+        if exchange == Exchange::Slipstream {
+            moving_fee = fee;
+        }
+        for zero_for_one in [true, false] {
+            let max = v3.max_in(zero_for_one);
+            for i in 1..=40 {
+                let amount = ((max as f64).powf(f64::from(i) / 40.0) as u128).clamp(1, max);
+                let call = swap(zero_for_one, amount);
+                let data = format!("{:0>24}{:x}{call}", "", pool.address);
+                let (_, logs) = chain.simulate(&next, sender(), executor, &data);
+                let log = logs
+                    .iter()
+                    .rfind(|log| log.address == pool.address)
+                    .unwrap();
+                let amounts = [0, 32].map(|at| U256::from_big_endian(&log.data[at..at + 32]));
+                let [paid, out] = if zero_for_one {
+                    amounts
+                } else {
+                    [amounts[1], amounts[0]]
+                };
+                let out = (!out).overflowing_add(U256::one()).0.low_u128();
+                assert_eq!(paid, U256::from(amount));
+                assert_eq!(
+                    pool.quote(amount, zero_for_one),
+                    Some(out),
+                    "{:?} {amount} {zero_for_one} block {}",
+                    pool.kind,
+                    header.number
+                );
+                compared += 1;
+            }
+        }
+    }
+    (compared, moving_fee)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn quotes_of_other_exchanges_follow_the_chain() {
+    let dir = tempfile::tempdir().unwrap();
+    let (genesis, pools) = relatives_genesis();
+    let chain = Chain::new(dir.path(), genesis).await;
+    let mut head = chain.store.get_block_header(0).unwrap().unwrap();
+    let engine = QuoteEngine::new(chain.store.clone(), &[(address(WETH), address(USDC))]);
+    engine.update().unwrap();
+    let (mut compared, first) = check_relatives(&chain, &engine, &head);
+    let mut fees = vec![first];
+    let slip: &'static str = pools["slip"].clone().leak();
+    let sushi: &'static str = pools["sushi3"].clone().leak();
+    let pair: &'static str = pools["sushi2"].clone().leak();
+    let sale = engine.snapshot().unwrap().pools[0]
+        .quote(5 * E18, false)
+        .unwrap();
+    let pay = format!("a9059cbb{pair:0>64}{:064x}", 5 * E18);
+    let [_, (_, take)] = v2_sale(0, sale);
+    let steps: Vec<Vec<Call>> = vec![
+        vec![(slip, swap(false, 20 * E18))],
+        vec![],
+        vec![(slip, swap(false, 60 * E18)), (sushi, swap(false, 5 * E18))],
+        vec![(WETH, pay), (pair, take)],
+        vec![],
+        vec![(slip, swap(true, 200_000_000_000))],
+        vec![(slip, swap(true, 10_000_000)), (slip, swap(false, E18))],
+        vec![],
+        vec![],
+        vec![(slip, swap(false, 10 * E18))],
+    ];
+    let mut times = Vec::new();
+    for calls in steps {
+        let ahead = ahead_of(&chain, &engine, &head, &calls);
+        head = chain.block(&head, &calls).await;
+        chain.commit(&head).await;
+        let t = Instant::now();
+        engine.update().unwrap();
+        times.push(t.elapsed());
+        same_pools(&engine, &ahead);
+        let (more, fee) = check_relatives(&chain, &engine, &head);
+        compared += more;
+        fees.push(fee);
+    }
+    let trades = [
+        (USDC, WETH, 3_000 * 1_000_000_000),
+        (WETH, USDC, 2_000 * E18),
+        (ETH, USDC, 30 * E18),
+        (USDC, ETH, 30_000_000_000),
+    ];
+    println!("{:?}", check_swaps(&engine, &trades));
+    println!("quotes of other exchanges compared with real swaps: {compared}, all equal");
+    println!("Slipstream fee by block: {fees:?}, updates {times:?}");
+    fees.dedup();
+    assert!(fees.len() > 2, "the fee never moved");
+}
+
+/// Lista's USDC/USDT pool, added to a chain that has both tokens.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lista_quotes_equal_real_swaps() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut genesis = fluid_genesis();
+    let file: Value =
+        serde_json::from_slice(&std::fs::read(format!("{DATA}lista.json")).unwrap()).unwrap();
+    for a in file["accounts"].as_array().unwrap() {
+        let word = |s: &str| U256::from_str_radix(s.trim_start_matches("0x"), 16).unwrap();
+        let storage = a["storage"].as_object().unwrap().iter();
+        let account = GenesisAccount {
+            code: hex::decode(unhex(&a["code"])).unwrap().into(),
+            storage: storage
+                .map(|(slot, value)| (word(slot), number(value)))
+                .collect(),
+            balance: U256::zero(),
+            nonce: 1,
+        };
+        genesis.alloc.insert(address(unhex(&a["address"])), account);
+    }
+    let lista = address(unhex(&file["pool"]));
+    // No Fluid pools here.
+    let fluid = address(FLUID_FACTORY);
+    genesis.alloc.get_mut(&fluid).unwrap().storage.clear();
+    for (token, balances) in [(USDC, 9), (USDT, 2)] {
+        let slots = &mut genesis.alloc.get_mut(&address(token)).unwrap().storage;
+        slots.insert(slot_of(lista.into(), balances), U256::one() << 100);
+    }
+    let chain = Chain::new(dir.path(), genesis).await;
+    let engine = QuoteEngine::new(chain.store.clone(), &[(address(USDC), address(USDT))]);
+    engine.update().unwrap();
+    let snapshot = engine.snapshot().unwrap();
+    let pool = snapshot.pools.iter().find(|p| p.address == lista).unwrap();
+    let State::V3(v3) = &pool.state else {
+        panic!("{pool:?}")
+    };
+    assert_eq!(snapshot.pools.len(), 1);
+    for (token_in, token_out, zero_for_one) in [(USDC, USDT, true), (USDT, USDC, false)] {
+        let max = v3.max_in(zero_for_one).min(10_000_000_000_000);
+        for i in 1..=100 {
+            let share = f64::from(i) / 100.0;
+            let amount_in = ((1_000.0 * (max as f64 / 1_000.0).powf(share)) as u128).min(max);
+            let order = Order {
+                token_in: address(token_in),
+                token_out: address(token_out),
+                amount_in,
+                gas_price: 0.0,
+                sender: None,
+                recipient: None,
+                slippage: 0,
+                deadline: None,
+            };
+            let Some(quote) = pool.quote(amount_in, zero_for_one).filter(|out| *out > 0) else {
+                panic!("no quote for {amount_in}")
+            };
+            let swap = engine.swap(&order).unwrap();
+            assert_eq!(swap.amount_out, quote, "{amount_in} {zero_for_one}");
+        }
+    }
+}
+
+/// PancakeSwap V2 has a fee of its own. Ring's pool holds wrapped tokens, and pays no more than
+/// its wrappers have. Each is on a chain without other pools.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn quotes_of_relatives_of_v2_equal_real_swaps() {
+    let file: Value =
+        serde_json::from_slice(&std::fs::read(format!("{DATA}v2-relatives.json")).unwrap())
+            .unwrap();
+    for name in ["cake", "ring"] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut genesis = genesis();
+        for factory in [
+            "5c69bee701ef814a2b6a3edd4b1652cb9cc5aa6f",
+            "1f98431c8ad98523631ae4a59f267346ea31f984",
+            V4_MANAGER,
+            V4_POSITIONS,
+        ] {
+            let account = genesis.alloc.get_mut(&address(factory)).unwrap();
+            account.storage.clear();
+        }
+        let other = if name == "cake" {
+            "eb2a625b704d73e82946d8d026e1f588eed06416"
+        } else {
+            "1097053fd2ea711dad45caccc45eff7548fcb362"
+        };
+        for a in file["accounts"].as_array().unwrap() {
+            let place = address(unhex(&a["address"]));
+            if place == address(other) {
+                continue;
+            }
+            let word = |s: &str| U256::from_str_radix(s.trim_start_matches("0x"), 16).unwrap();
+            let storage = a["storage"].as_object().unwrap().iter();
+            let account = GenesisAccount {
+                code: hex::decode(unhex(&a["code"])).unwrap().into(),
+                storage: storage
+                    .map(|(slot, value)| (word(slot), number(value)))
+                    .collect(),
+                balance: U256::zero(),
+                nonce: 1,
+            };
+            genesis.alloc.insert(place, account);
+        }
+        for held in file["held"].as_array().unwrap() {
+            let token = address(unhex(&held[0]));
+            let balances = if token == address(WETH) { 3 } else { 9 };
+            let slot = slot_of(address(unhex(&held[1])).into(), balances);
+            let slots = &mut genesis.alloc.get_mut(&token).unwrap().storage;
+            slots.insert(slot, number(&held[2]));
+        }
+        let chain = Chain::new(dir.path(), genesis).await;
+        let head = chain.store.get_block_header(0).unwrap().unwrap();
+        let engine = QuoteEngine::new(chain.store.clone(), &[(address(USDC), address(WETH))]);
+        engine.update().unwrap();
+        let snapshot = engine.snapshot().unwrap();
+        let [pool] = &snapshot.pools[..] else {
+            panic!("{name}: {:?}", snapshot.pools)
+        };
+        assert_eq!(pool.address, address(unhex(&file[name])));
+        let State::V2(v2) = &pool.state else {
+            panic!("{pool:?}")
+        };
+        let mut gas = Vec::new();
+        for (token_in, token_out, least, most) in [
+            (USDC, WETH, 1_000, 10u128.pow(14)),
+            (WETH, USDC, E18 / 1_000_000, 100_000 * E18),
+        ] {
+            let zero_for_one = pool.token0 == address(token_in);
+            let limit = v2.most[usize::from(zero_for_one)];
+            let (mut filled, mut refused) = (0, 0);
+            for i in 0..=100 {
+                let share = f64::from(i) / 100.0;
+                let amount_in = (least as f64 * (most as f64 / least as f64).powf(share)) as u128;
+                let order = Order {
+                    token_in: address(token_in),
+                    token_out: address(token_out),
+                    amount_in,
+                    gas_price: 0.0,
+                    sender: None,
+                    recipient: None,
+                    slippage: 0,
+                    deadline: None,
+                };
+                match pool.quote(amount_in, zero_for_one) {
+                    Some(quote) => {
+                        let swap = engine.swap(&order).unwrap();
+                        assert_eq!(swap.amount_out, quote, "{name} {amount_in} {token_in}");
+                        gas.push(swap.gas);
+                        filled += 1;
+                    }
+                    None => {
+                        assert_eq!(name, "ring");
+                        assert!(engine.swap(&order).is_err());
+                        refused += 1;
+                    }
+                }
+            }
+            println!("{name}: {filled} quotes equal real swaps, {refused} past {limit}");
+            assert!(filled > 30 && (refused > 0) == (name == "ring"));
+        }
+        println!(
+            "{name}: gas {:?} to {:?}",
+            gas.iter().min(),
+            gas.iter().max()
+        );
+        let guess = snapshot
+            .route(address(WETH), address(USDC), E18, 0.0)
+            .unwrap()
+            .gas
+            + SWAP_GAS;
+        assert!(gas.iter().all(|gas| gas.abs_diff(guess) < guess / 5));
+        if name == "ring" {
+            // The wrapper can get more without any word from the pool.
+            let holder = unhex(&file["held"][0][1]);
+            let pay = format!("a9059cbb{holder:0>64}{:064x}", 3 * E18);
+            let next = chain.block(&head, &[(WETH, pay)]).await;
+            chain.commit(&next).await;
+            engine.update().unwrap();
+            let after = engine.snapshot().unwrap();
+            let State::V2(now) = &after.pools[0].state else {
+                panic!("{after:?}")
+            };
+            let weth = usize::from(pool.token1 == address(WETH));
+            assert_eq!(now.most[weth], v2.most[weth] + 3 * E18);
+        }
+    }
+}
+
+/// Market makers, and the prices a builder had for the next block. `alone` leaves all other
+/// pools out.
+fn makers_genesis(file: &Value, alone: bool) -> (Genesis, MakerPrices) {
+    let word = |s: &str| U256::from_str_radix(s.trim_start_matches("0x"), 16).unwrap();
+    let mut genesis = genesis();
+    // Metric's prices are signed for a chain.
+    genesis.config.chain_id = 1;
+    genesis.timestamp = file["timestamp"].as_u64().unwrap();
+    for factory in [
+        "5c69bee701ef814a2b6a3edd4b1652cb9cc5aa6f",
+        "1f98431c8ad98523631ae4a59f267346ea31f984",
+        V4_MANAGER,
+        V4_POSITIONS,
+    ]
+    .into_iter()
+    .filter(|_| alone)
+    {
+        let account = genesis.alloc.get_mut(&address(factory)).unwrap();
+        account.storage.clear();
+    }
+    for a in file["accounts"].as_array().unwrap() {
+        let storage = a["storage"].as_object().unwrap().iter();
+        let storage = storage.map(|(slot, value)| (word(slot), number(value)));
+        let place = address(unhex(&a["address"]));
+        if let Some(token) = genesis.alloc.get_mut(&place) {
+            token.storage.extend(storage);
+            continue;
+        }
+        let account = GenesisAccount {
+            code: hex::decode(unhex(&a["code"])).unwrap().into(),
+            storage: storage.collect(),
+            balance: number(&a["balance"]),
+            nonce: 1,
+        };
+        genesis.alloc.insert(place, account);
+    }
+    for (token, slot, decimals) in [(WETH, 2, 18), (USDC, 6, 6)] {
+        let token = genesis.alloc.get_mut(&address(token)).unwrap();
+        token.storage.insert(U256::from(slot), U256::from(decimals));
+    }
+    let mut changes: BTreeMap<Address, AccountUpdate> = BTreeMap::new();
+    // The chain here starts at the block before.
+    let mut prices = MakerPrices {
+        number: 1,
+        time: 0,
+        changes: Vec::new(),
+    };
+    for venue in file["feed"]["result"]["venues"].as_array().unwrap() {
+        prices.time = 1_606_824_023 + 12 * venue["slot"].as_u64().unwrap();
+        for (account, change) in venue["stateOverride"].as_object().unwrap() {
+            let account = address(account.trim_start_matches("0x"));
+            let update = changes
+                .entry(account)
+                .or_insert_with(|| AccountUpdate::new(account));
+            for (slot, value) in change["stateDiff"].as_object().unwrap() {
+                let slot = H256(word(slot).to_big_endian());
+                update.added_storage.insert(slot, number(value));
+            }
+        }
+    }
+    prices.changes = changes.into_values().collect();
+    // The builder has no say over tokens: this would leave USDC without decimals.
+    let mut bad = AccountUpdate::new(address(USDC));
+    bad.added_storage
+        .insert(H256::from_low_u64_be(6), U256::zero());
+    prices.changes.push(bad);
+    (genesis, prices)
+}
+
+/// Makers against what mainnet's own node answered for the same swaps.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn makers_give_what_mainnet_says() {
+    let file: Value =
+        serde_json::from_slice(&std::fs::read(format!("{DATA}makers.json")).unwrap()).unwrap();
+    let word = |s: &str| U256::from_str_radix(s.trim_start_matches("0x"), 16).unwrap();
+    let (genesis, prices) = makers_genesis(&file, true);
+    let dir = tempfile::tempdir().unwrap();
+    let chain = Chain::new(dir.path(), genesis).await;
+    let engine = QuoteEngine::new(chain.store.clone(), &[(address(USDC), address(WETH))]);
+    engine.update().unwrap();
+    assert!(engine.snapshot().unwrap().pools.is_empty());
+    assert!(engine.makers().is_none());
+    let late = MakerPrices {
+        number: 2,
+        ..prices.clone()
+    };
+    assert!(matches!(
+        engine.price_makers(&late),
+        Err(AheadError::OtherBlock(2))
+    ));
+    let t = Instant::now();
+    let makers = engine.price_makers(&prices).unwrap();
+    println!(
+        "{} makers priced in {:?}",
+        makers.snapshot.pools.len(),
+        t.elapsed()
+    );
+    assert!(Arc::ptr_eq(&engine.makers().unwrap(), &makers));
+    let pools = &makers.snapshot.pools;
+    let (mut close, mut refused, mut worst) = (0, 0, 0.0f64);
+    let mut best: BTreeMap<(Address, u128), u128> = BTreeMap::new();
+    for answer in file["answers"].as_array().unwrap() {
+        let maker = address(unhex(&answer["maker"]));
+        let token_in = address(unhex(&answer["tokenIn"]));
+        let amount_in = number(&answer["amount"]).as_u128();
+        let theirs = answer["out"].as_str().map_or(0, |out| word(out).as_u128());
+        let name = MAKERS.iter().find(|m| m.1 == maker).unwrap().0;
+        let Some(pool) = pools.iter().find(|pool| pool.address == maker) else {
+            // It takes prices for one block number only, and this chain starts at zero.
+            assert_eq!(name, "stelaxis");
+            continue;
+        };
+        let Some(ours) = pool.quote(amount_in, pool.token0 == token_in) else {
+            // Kipseli fills one more, at a price far below everybody's.
+            assert!(theirs == 0 || (name, amount_in) == ("kipseli", 300_000_000_000));
+            refused += 1;
+            continue;
+        };
+        let off = (ours as f64 / theirs as f64 - 1.0).abs();
+        assert!(off < 1e-4, "{name} {amount_in}: {ours}, not {theirs}");
+        worst = worst.max(off);
+        close += 1;
+        let best = best.entry((token_in, amount_in)).or_default();
+        *best = theirs.max(*best);
+    }
+    println!("{close} quotes at most {worst:.1e} off, {refused} refused");
+    assert_eq!((close, refused), (37, 13));
+    // Whole swaps, which can split over several makers.
+    for ((token_in, amount_in), best) in best {
+        let order = Order {
+            token_in,
+            token_out: address(if token_in == address(WETH) {
+                USDC
+            } else {
+                WETH
+            }),
+            amount_in,
+            gas_price: 0.0,
+            sender: None,
+            recipient: None,
+            slippage: 2,
+            deadline: None,
+        };
+        let swap = engine.swap_after(&order, &makers).unwrap();
+        let gain = swap.amount_out as f64 / best as f64 - 1.0;
+        println!(
+            "{amount_in}: {} makers give {:.2} bps more than the best alone, {} gas, {} expected",
+            swap.route.legs.len(),
+            gain * 1e4,
+            swap.gas,
+            swap.route.gas + SWAP_GAS
+        );
+        assert!(gain > -1e-4);
+        // Without the prices nobody fills it.
+        assert!(engine.swap(&order).is_err());
+    }
+}
+
+/// A swap through market makers brings a second route for blocks without their prices.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn swaps_through_makers_fall_back_to_other_pools() {
+    let file: Value =
+        serde_json::from_slice(&std::fs::read(format!("{DATA}makers.json")).unwrap()).unwrap();
+    let (mut genesis, prices) = makers_genesis(&file, false);
+    let deployed = GenesisAccount {
+        code: hex::decode(include_str!("../contracts/Router.hex").trim())
+            .unwrap()
+            .into(),
+        storage: BTreeMap::new(),
+        balance: U256::zero(),
+        nonce: 1,
+    };
+    genesis.alloc.insert(router(), deployed);
+    let executor = address(EXECUTOR);
+    for (token, allowances) in [(WETH, 4), (USDC, 10)] {
+        let by_spender = H256(slot_of(executor.into(), allowances).to_big_endian());
+        let slot = keccak([H256::from(router()).0, by_spender.0].concat());
+        let token = genesis.alloc.get_mut(&address(token)).unwrap();
+        let slot = U256::from_big_endian(&slot.0);
+        token.storage.insert(slot, U256::one() << 100);
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let chain = Chain::new(dir.path(), genesis).await;
+    let engine = QuoteEngine::new(chain.store.clone(), &[(address(USDC), address(WETH))]);
+    engine.update().unwrap();
+    let makers = engine.price_makers(&prices).unwrap();
+    let recipient = Address::repeat_byte(0x55);
+    let orders = [
+        (WETH, USDC, E18),
+        (WETH, USDC, 50 * E18),
+        (USDC, WETH, 3_000_000_000),
+        (USDC, WETH, 100_000_000_000),
+    ]
+    .map(|(token_in, token_out, amount_in)| Order {
+        token_in: address(token_in),
+        token_out: address(token_out),
+        amount_in,
+        gas_price: 0.0,
+        sender: Some(executor),
+        recipient: Some(recipient),
+        slippage: 0,
+        deadline: None,
+    });
+    let mut swaps = Vec::new();
+    for order in orders {
+        let swap = engine.swap_after(&order, &makers).unwrap();
+        let plain = engine.swap(&order).unwrap();
+        let Some(fallback) = &swap.fallback else {
+            assert_eq!(swap.data, plain.data);
+            continue;
+        };
+        println!(
+            "{}: {} with makers in {} gas, {} without in {} gas, {} gas for the plain swap",
+            order.amount_in,
+            swap.amount_out,
+            swap.gas,
+            fallback.amount_out,
+            fallback.gas,
+            plain.gas
+        );
+        // The better route where there are prices, and no less than the plain one elsewhere.
+        assert!(swap.amount_out > plain.amount_out);
+        assert_eq!(fallback.amount_out, plain.amount_out);
+        assert_eq!(swap.min_out, plain.min_out);
+        assert!(swap.gas < swap.gas_limit && fallback.gas < swap.gas_limit);
+        // Where gas costs more than the makers add, the plain route stays.
+        let dear = Order {
+            gas_price: swap.amount_out as f64,
+            ..order
+        };
+        assert!(
+            engine
+                .swap_after(&dear, &makers)
+                .unwrap()
+                .fallback
+                .is_none()
+        );
+        swaps.push((order, swap, plain));
+    }
+    assert!(!swaps.is_empty(), "no maker beats the pools");
+    // For real, in blocks without the prices.
+    let mut head = chain.store.get_block_header(0).unwrap().unwrap();
+    let target: &'static str = hex::encode(router()).leak();
+    let (order, swap, plain) = &swaps[0];
+    let slot = |token| {
+        let balances = if token == address(WETH) { 3 } else { 9 };
+        H256(slot_of(recipient.into(), balances).to_big_endian())
+    };
+    let got = |head: &BlockHeader| {
+        let view = chain.store.state_view(head.state_root).unwrap().unwrap();
+        let got = view.storage_at(order.token_out, slot(order.token_out));
+        got.unwrap().unwrap_or_default().as_u128()
+    };
+    head = chain
+        .block(&head, &[(target, hex::encode(&swap.data))])
+        .await;
+    chain.commit(&head).await;
+    let mut had = got(&head);
+    assert_eq!(had, plain.amount_out);
+    // Where the first route works, but for what it is asked for or the gas it gets. The second
+    // is no good in the first case, so there the first has to do.
+    engine.update().unwrap();
+    let legs_at = 4 + 8 * 32;
+    let bad = |good: &[u8]| {
+        let mut bad = good.to_vec();
+        bad[1] = 0x3f;
+        bad
+    };
+    for (least, gas, first_works) in [
+        (1, 3_000_000, true),
+        (u128::MAX, 3_000_000, false),
+        (1, 60_000, false),
+    ] {
+        let order = Order {
+            slippage: 1,
+            ..*order
+        };
+        let plain = engine.swap(&order).unwrap();
+        let length =
+            usize::try_from(U256::from_big_endian(&plain.data[legs_at - 32..legs_at])).unwrap();
+        let good = &plain.data[legs_at..legs_at + length];
+        let second = if first_works {
+            bad(good)
+        } else {
+            good.to_vec()
+        };
+        let mut legs = vec![2];
+        legs.extend(u128::to_be_bytes(least));
+        legs.extend(u32::to_be_bytes(gas));
+        legs.extend(&u32::try_from(length).unwrap().to_be_bytes()[1..]);
+        legs.extend(good);
+        legs.extend(second);
+        let mut data = plain.data[..legs_at - 32].to_vec();
+        data.extend(U256::from(legs.len()).to_big_endian());
+        data.extend(legs);
+        data.resize(data.len().next_multiple_of(32) + 4, 0);
+        head = chain.block(&head, &[(target, hex::encode(data))]).await;
+        chain.commit(&head).await;
+        let now = got(&head);
+        assert_eq!(now - had, plain.amount_out, "{least} {gas}");
+        had = now;
+        engine.update().unwrap();
+    }
+}
+
+/// Curve's pools for unequal tokens, Balancer's and Maverick's: found through the registries that
+/// mainnet has, and compared with what mainnet answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn registries_lead_to_pools_that_give_what_mainnet_says() {
+    const DAI: &str = "6b175474e89094c44da98b954eedeac495271d0f";
+    const USDS: &str = "dc035d45d973e3ec169d2276ddab16f1e407384f";
+    const USDT: &str = "dac17f958d2ee523a2206206994597c13d831ec7";
+    const WBTC: &str = "2260fac5e5542a773aa44fbcfedf7c193bc2c599";
+    let file: Value =
+        serde_json::from_slice(&std::fs::read(format!("{DATA}registries.json")).unwrap()).unwrap();
+    let mut genesis = genesis();
+    genesis.timestamp = file["timestamp"].as_u64().unwrap();
+    let word = |s: &str| U256::from_str_radix(s.trim_start_matches("0x"), 16).unwrap();
+    for a in file["accounts"].as_array().unwrap() {
+        let storage = a["storage"].as_object().unwrap().iter();
+        let storage = storage.map(|(slot, value)| (word(slot), number(value)));
+        let place = address(unhex(&a["address"]));
+        let account = genesis
+            .alloc
+            .entry(place)
+            .or_insert_with(|| GenesisAccount {
+                code: hex::decode(unhex(&a["code"])).unwrap().into(),
+                storage: BTreeMap::new(),
+                balance: number(&a["balance"]),
+                nonce: 1,
+            });
+        account.storage.extend(storage);
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let chain = Chain::new(dir.path(), genesis).await;
+    let pairs = [
+        (WETH, USDC),
+        (WETH, USDT),
+        (WETH, WBTC),
+        (WBTC, USDT),
+        (WBTC, USDC),
+        (USDC, USDT),
+        (USDC, USDS),
+        (DAI, USDS),
+        (DAI, USDC),
+        (DAI, USDT),
+    ]
+    .map(|(a, b)| (address(a), address(b)));
+    let engine = QuoteEngine::new(chain.store.clone(), &pairs);
+    let t = Instant::now();
+    engine.update().unwrap();
+    println!("found and tried in {:?}", t.elapsed());
+    let snapshot = engine.snapshot().unwrap();
+    let (mut close, mut refused, mut worst) = (BTreeMap::new(), 0, 0.0f64);
+    for answer in file["answers"].as_array().unwrap() {
+        let at = |name: &str| address(unhex(&answer[name]));
+        let count = |name: &str| answer[name].as_str().unwrap().parse::<u128>().unwrap();
+        let (token_in, token_out) = (at("tokenIn"), at("tokenOut"));
+        let (amount, theirs) = (count("amount"), count("out"));
+        let pool = snapshot.pools.iter().find(|pool| {
+            let tokens = [pool.token0, pool.token1];
+            pool.address == at("pool") && tokens.contains(&token_in) && tokens.contains(&token_out)
+        });
+        let pool = pool.unwrap_or_else(|| panic!("not found: {answer}"));
+        let ours = pool.quote(amount, pool.token0 == token_in);
+        let name = match pool.kind {
+            Kind::CurveTried { unequal: true, .. } => "curve",
+            Kind::Balancer => "balancer",
+            Kind::Maverick => "maverick",
+            kind => panic!("{kind:?}"),
+        };
+        let Some(ours) = ours else {
+            // Either mainnet refuses as well, or the pool pays less than half its first price.
+            refused += 1;
+            continue;
+        };
+        // Between two trials the engine counts on a little less than the pool pays.
+        let off = 1.0 - ours as f64 / theirs as f64;
+        assert!((-1e-6..3e-4).contains(&off), "{answer}: {ours}");
+        worst = worst.max(off);
+        *close.entry(name).or_insert(0) += 1;
+    }
+    println!("{close:?} quotes at most {worst:.1e} under, {refused} refused");
+    let expected = [("balancer", 24), ("curve", 68), ("maverick", 17)];
+    assert_eq!((close, refused), (BTreeMap::from(expected), 17));
+
+    // Whole swaps, small and large.
+    let mut used = BTreeMap::new();
+    for (token_in, token_out, one) in [
+        (USDT, WBTC, 1e6),
+        (WBTC, USDT, 2e3),
+        (USDC, WBTC, 1e6),
+        (WETH, WBTC, 6e14),
+        (WBTC, WETH, 2e3),
+        (WETH, USDT, 6e14),
+        (USDT, DAI, 1e6),
+        (DAI, USDC, 1e18),
+        (USDS, DAI, 1e18),
+        (USDC, USDS, 1e6),
+        (USDC, USDT, 1e6),
+    ] {
+        for dollars in [20.0, 900.0, 5_000.0, 200_000.0] {
+            let order = Order {
+                token_in: address(token_in),
+                token_out: address(token_out),
+                amount_in: (one * dollars) as u128,
+                gas_price: 0.0,
+                sender: None,
+                recipient: None,
+                slippage: 10,
+                deadline: None,
+            };
+            // The small pools here cannot take the large trades.
+            let Ok(swap) = engine.swap(&order) else {
+                assert!(dollars > 900.0, "{token_in} {token_out} {dollars}");
+                continue;
+            };
+            let more = swap.amount_out as f64 / swap.route.amount_out as f64 - 1.0;
+            assert!((-1e-5..1e-3).contains(&more), "{more}");
+            for leg in &swap.route.legs {
+                let pool = &swap.snapshot.pools[leg.pool];
+                *used.entry(pool.address).or_insert(0) += 1;
+            }
+            println!(
+                "{dollars}: {} legs, {:.2} bps more than planned, {} gas, {} expected",
+                swap.route.legs.len(),
+                more * 1e4,
+                swap.gas,
+                swap.route.gas + SWAP_GAS
+            );
+        }
+    }
+    println!("used {used:?}");
+    let tried = |pool: &&Pool| {
+        matches!(
+            pool.kind,
+            Kind::CurveTried { .. } | Kind::Balancer | Kind::Maverick
+        )
+    };
+    let tried: BTreeSet<_> = snapshot
+        .pools
+        .iter()
+        .filter(tried)
+        .map(|p| p.address)
+        .collect();
+    let unused: Vec<_> = tried
+        .iter()
+        .filter(|pool| !used.contains_key(*pool))
+        .collect();
+    assert!(unused.is_empty(), "{unused:?}");
+}
+
+/// Staking and Sky's contracts, at the rates mainnet's own contracts told.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn converters_give_their_own_rates() {
+    const DAI: &str = "6b175474e89094c44da98b954eedeac495271d0f";
+    const USDS: &str = "dc035d45d973e3ec169d2276ddab16f1e407384f";
+    const WSTETH: &str = "7f39c581f595b53c5cb19bd0b3f8da6c935e2ca0";
+    const WEETH: &str = "cd5fe23c85820f7b72d0926fc9b05b43e359b7ee";
+    const RETH: &str = "ae78736cd615f374d3085123a210448e74fc6393";
+    let file: Value =
+        serde_json::from_slice(&std::fs::read(format!("{DATA}converters.json")).unwrap()).unwrap();
+    let mut genesis = genesis();
+    genesis.timestamp = file["timestamp"].as_u64().unwrap();
+    for factory in [
+        "5c69bee701ef814a2b6a3edd4b1652cb9cc5aa6f",
+        "1f98431c8ad98523631ae4a59f267346ea31f984",
+        V4_MANAGER,
+        V4_POSITIONS,
+    ] {
+        let account = genesis.alloc.get_mut(&address(factory)).unwrap();
+        account.storage.clear();
+    }
+    let word = |s: &str| U256::from_str_radix(s.trim_start_matches("0x"), 16).unwrap();
+    for a in file["accounts"].as_array().unwrap() {
+        let storage = a["storage"].as_object().unwrap().iter();
+        let storage = storage.map(|(slot, value)| (word(slot), number(value)));
+        let place = address(unhex(&a["address"]));
+        let account = genesis
+            .alloc
+            .entry(place)
+            .or_insert_with(|| GenesisAccount {
+                code: hex::decode(unhex(&a["code"])).unwrap().into(),
+                storage: BTreeMap::new(),
+                balance: number(&a["balance"]),
+                nonce: 1,
+            });
+        account.storage.extend(storage);
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let chain = Chain::new(dir.path(), genesis).await;
+    let pairs = [
+        (WETH, WSTETH),
+        (WETH, WEETH),
+        (WETH, RETH),
+        (DAI, USDS),
+        (USDC, DAI),
+        (USDC, USDS),
+    ]
+    .map(|(a, b)| (address(a), address(b)));
+    let engine = QuoteEngine::new(chain.store.clone(), &pairs);
+    engine.update().unwrap();
+    let snapshot = engine.snapshot().unwrap();
+    for pool in &snapshot.pools {
+        println!("{:?}", pool.kind);
+    }
+    let rate = |name: &str| number(&file["rates"][name]).as_u128() as f64 / 1e18;
+    // Rocket Pool keeps 0.05% of deposits.
+    let rates = [
+        (WETH, WSTETH, 1e18, rate("wsteth")),
+        (WETH, WEETH, 1e18, rate("weeth")),
+        (WETH, RETH, 1e18, rate("reth") * 0.9995),
+        (DAI, USDS, 1e18, 1.0),
+        (USDS, DAI, 1e18, 1.0),
+        (USDC, DAI, 1e6, 1e12),
+        (DAI, USDC, 1e18, 1e-12),
+        (USDC, USDS, 1e6, 1e12),
+        (USDS, USDC, 1e18, 1e-12),
+    ];
+    let order = |token_in, token_out, amount_in| Order {
+        token_in: address(token_in),
+        token_out: address(token_out),
+        amount_in,
+        gas_price: 0.0,
+        sender: None,
+        recipient: None,
+        slippage: 1,
+        deadline: None,
+    };
+    for (token_in, token_out, one, rate) in rates {
+        for amount in [0.03, 1.0, 77.7, 900.0] {
+            let amount = (amount * one) as u128;
+            let direct = snapshot.best(address(token_in), address(token_out), amount);
+            let (pool, quote) = direct.unwrap_or_else(|| panic!("{token_in} {token_out}"));
+            let swap = engine.swap(&order(token_in, token_out, amount)).unwrap();
+            let fair = amount as f64 * rate;
+            println!(
+                "{:?} {amount}: quote {quote}, swap {}, fair {fair:.0}, {} gas, {} expected",
+                pool.kind,
+                swap.amount_out,
+                swap.gas,
+                swap.route.gas + SWAP_GAS
+            );
+            for got in [quote, swap.amount_out] {
+                assert!((got as f64 / fair - 1.0).abs() < 2e-6);
+            }
+        }
+    }
+    // No way back: Lido and ether.fi make people wait, and Rocket Pool has nothing at hand.
+    for token in [WSTETH, WEETH, RETH] {
+        assert!(engine.swap(&order(token, WETH, E18)).is_err());
+    }
+}
+
+/// Builds transactions for trades of these tokens, small to huge and both ways. On the exchanges'
+/// own contracts, each must give exactly what the route promises. Returns the kinds of pool
+/// that took part, with how many swaps there were in each.
+fn check_swaps(engine: &QuoteEngine, trades: &[(&str, &str, u128)]) -> BTreeMap<String, usize> {
+    let mut kinds = BTreeMap::new();
+    for (token_in, token_out, most) in trades {
+        for share in [1, 40, 1_000, 30_000] {
+            let order = Order {
+                token_in: address(token_in),
+                token_out: address(token_out),
+                amount_in: most / share,
+                gas_price: 0.0,
+                sender: None,
+                recipient: None,
+                slippage: 0,
+                deadline: None,
+            };
+            let t = Instant::now();
+            let swap = engine
+                .swap(&order)
+                .unwrap_or_else(|e| panic!("{order:?}: {e}"));
+            let took = t.elapsed();
+            let legs = &swap.route.legs;
+            let used: Vec<String> = legs
+                .iter()
+                .map(|leg| {
+                    let kind = format!("{:?}", swap.snapshot.pools[leg.pool].kind);
+                    let loan = if leg.borrowed { " borrowed" } else { "" };
+                    format!("{}{loan}", kind.split(" {").next().unwrap())
+                })
+                .collect();
+            assert_eq!(swap.amount_out, swap.route.amount_out, "{order:?} {used:?}");
+            let guess = swap.route.gas + SWAP_GAS;
+            assert!(
+                swap.gas / 2 < guess && guess < swap.gas * 3 / 2,
+                "{guess} gas expected, {} taken: {used:?}",
+                swap.gas
+            );
+            if share == 1 {
+                println!("swap of {} legs, {} gas, {took:?}", legs.len(), swap.gas);
+            }
+            for kind in used {
+                *kinds.entry(kind).or_default() += 1;
+            }
+        }
+    }
+    kinds
+}
+
+/// What the engine expects of these calls while they wait in the mempool.
+fn ahead_of(
+    chain: &Chain,
+    engine: &QuoteEngine,
+    head: &BlockHeader,
+    calls: &[(&str, String)],
+) -> Arc<Ahead> {
+    let view = chain.store.state_view(head.state_root).unwrap().unwrap();
+    let first = view.account_state(sender()).unwrap().unwrap().nonce;
+    let mempool = Mempool::new(100);
+    let mut waiting = Vec::new();
+    for ((to, data), nonce) in calls.iter().zip(first..) {
+        let transaction = MempoolTransaction::new(chain.sign(nonce, to, data), sender());
+        let hash = transaction.transaction().hash(&NativeCrypto);
+        waiting.push(transaction.clone());
+        mempool
+            .add_transaction(hash, sender(), transaction, None, None)
+            .unwrap();
+    }
+    let ahead = engine.after_mempool(&mempool).unwrap();
+    assert_eq!(ahead.transactions, calls.len());
+    let given = engine.after(waiting.clone()).unwrap();
+    assert_eq!(pools(&given.snapshot, true), pools(&ahead.snapshot, true));
+    // A route has to work right after them.
+    let deep = ahead.snapshot.pools.iter().find(|pool| {
+        matches!(
+            pool.kind,
+            Kind::V3 { .. } | Kind::Curve { .. } | Kind::Fluid { .. }
+        )
+    });
+    if let Some(pool) = deep {
+        let order = Order {
+            token_in: pool.token0,
+            token_out: pool.token1,
+            amount_in: if pool.token0 == address(USDC) {
+                50_000_000
+            } else {
+                E18
+            },
+            gas_price: 0.0,
+            sender: None,
+            recipient: None,
+            slippage: 0,
+            deadline: None,
+        };
+        let swap = engine.swap_after(&order, &ahead).unwrap();
+        assert_eq!(swap.amount_out, swap.route.amount_out);
+    }
+    if waiting.len() > 1 {
+        waiting.remove(0);
+        assert!(matches!(
+            engine.after(waiting),
+            Err(AheadError::CannotRun(..))
+        ));
+    }
+    ahead
+}
+
+/// The pools of a snapshot. Without `all`, only those that time alone does not move.
+fn pools(snapshot: &Snapshot, all: bool) -> BTreeMap<String, String> {
+    let slipstream = Exchange::Slipstream;
+    let pools = snapshot.pools.iter().filter(|pool| match pool.kind {
+        Kind::V2 { .. } | Kind::V4 { .. } => !matches!(pool.state, State::Sampled(_)),
+        Kind::V3 { exchange, .. } => all || exchange != slipstream,
+        _ => all,
+    });
+    let name = |pool: &Pool| format!("{:?} {} {}", pool.kind, pool.address, pool.token0);
+    pools
+        .map(|pool| (name(pool), format!("{:?}", pool.state)))
+        .collect()
+}
+
+/// The block has to leave the pools as expected before it.
+fn same_pools(engine: &QuoteEngine, ahead: &Ahead) {
+    let mut real = pools(&engine.snapshot().unwrap(), false);
+    let expected = pools(&ahead.snapshot, false);
+    // Those that the block brought to light are new.
+    real.retain(|name, _| expected.contains_key(name));
+    assert!(real == expected);
+}
+
+/// Tokens that are copies of USDC, and their pools with WETH: copies of [`PAIR`], [`V3_LOW`] and
+/// [`V3_MID`].
+const TOKENS: [(&str, [&str; 3]); 2] = [
+    (
+        "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+        [
+            "b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1",
+            "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
+            "b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3",
+        ],
+    ),
+    (
+        "a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2",
+        [
+            "c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1",
+            "c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2",
+            "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3",
+        ],
+    ),
+];
+
+/// The usual chain with [`TOKENS`].
+fn tokens_genesis() -> Genesis {
+    let mut genesis = genesis();
+    let factories = [
+        ("5c69bee701ef814a2b6a3edd4b1652cb9cc5aa6f", 2, None),
+        ("1f98431c8ad98523631ae4a59f267346ea31f984", 5, Some(500)),
+        ("1f98431c8ad98523631ae4a59f267346ea31f984", 5, Some(3_000)),
+    ];
+    let word = |a: &str| U256::from_big_endian(&address(a).0);
+    for (token, copies) in TOKENS {
+        let mut coin = genesis.alloc[&address(USDC)].clone();
+        for ((original, copy), (factory, slot, fee)) in
+            [PAIR, V3_LOW, V3_MID].iter().zip(copies).zip(factories)
+        {
+            let mut pool = genesis.alloc[&address(original)].clone();
+            // The V3 pools have their tokens and their own address in their code.
+            let code = hex::encode(&pool.code);
+            let code = code.replace(USDC, token).replace(original, copy);
+            pool.code = hex::decode(code).unwrap().into();
+            for value in pool.storage.values_mut() {
+                if *value == word(USDC) {
+                    *value = word(token);
+                }
+            }
+            genesis.alloc.insert(address(copy), pool);
+            let weth = genesis.alloc.get_mut(&address(WETH)).unwrap();
+            for (slots, slot) in [(&mut weth.storage, 3), (&mut coin.storage, 9)] {
+                let held = slots[&slot_of(address(original).into(), slot)];
+                slots.insert(slot_of(address(copy).into(), slot), held);
+            }
+            let nested = |a: Address, base: U256| {
+                U256::from_big_endian(&keccak([H256::from(a).0, base.to_big_endian()].concat()).0)
+            };
+            let mut place = nested(address(WETH), nested(address(token), slot.into()));
+            if let Some(fee) = fee {
+                let key = [H256::from_low_u64_be(fee).0, place.to_big_endian()];
+                place = U256::from_big_endian(&keccak(key.concat()).0);
+            }
+            let factory = genesis.alloc.get_mut(&address(factory)).unwrap();
+            factory.storage.insert(place, word(copy));
+        }
+        genesis.alloc.insert(address(token), coin);
+    }
+    genesis
+}
+
+/// An engine that is asked for tokens as it goes must know the same as one that was told of them
+/// at the start.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn follows_any_token_once_asked() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = Chain::new(dir.path(), tokens_genesis()).await;
+    let mut head = chain.store.get_block_header(0).unwrap().unwrap();
+    let [(one, ones), (two, twos)] = TOKENS;
+    // Of all three tokens, and of those that a route for one or the other can go through.
+    let told = [&[USDC, one, two][..], &[USDC, one], &[USDC, two]].map(|tokens| {
+        let pairs = tokens.iter().map(|token| (address(token), address(WETH)));
+        QuoteEngine::new(chain.store.clone(), &pairs.collect::<Vec<_>>())
+    });
+    let update = || {
+        for told in &told {
+            told.update().unwrap();
+        }
+    };
+    let engine = QuoteEngine::for_any_token(chain.store.clone(), &[]).with_at_most(3);
+    update();
+    engine.update().unwrap();
+    let count = || engine.snapshot().unwrap().pools.len();
+    let follow = |a: &str, b: &str| {
+        let t = Instant::now();
+        engine.follow_tokens(address(a), address(b)).unwrap();
+        println!("followed in {:?}", t.elapsed());
+    };
+    let route = |engine: &QuoteEngine, a: &str, b: &str, amount| {
+        let snapshot = engine.snapshot().unwrap();
+        snapshot.route(address(a), address(b), amount, 0.0)
+    };
+    let core = count();
+    assert!(core >= 5);
+    assert!(engine.follows(address(USDC), Address::zero()));
+    assert!(!engine.follows(address(one), address(USDC)));
+    assert!(route(&engine, one, USDC, E18).is_none());
+
+    // An address that is no token leaves nothing behind.
+    follow(USDC, "dddddddddddddddddddddddddddddddddddddddd");
+    assert_eq!(count(), core);
+
+    follow(one, USDC);
+    assert!(engine.follows(address(one), address(USDC)));
+    assert!(engine.follows(address(one), Address::zero()));
+    assert_eq!(count(), core + 3);
+    // Nothing links the two directly, so only their pools with WETH come.
+    follow(one, two);
+    assert_eq!(count(), core + 6);
+
+    const M: u128 = 1_000_000_000_000;
+    // The swapper pays in WETH and USDC only.
+    let steps: Vec<Vec<Call>> = vec![
+        vec![(ones[1], swap(false, 50 * E18))],
+        vec![],
+        vec![
+            (ones[2], swap(false, 90 * E18)),
+            (twos[2], swap(false, 200 * E18)),
+            (V3_LOW, swap(true, 3 * M)),
+        ],
+        vec![(V3_LOW, mint(203_000, 203_800, 3 * E18))],
+        vec![(twos[1], swap(false, 2_000 * E18))],
+    ];
+    let mut compared = 0;
+    let compare = |compared: &mut usize| {
+        let (ours, theirs) = (engine.snapshot().unwrap(), told[0].snapshot().unwrap());
+        assert_eq!(ours.hash, theirs.hash);
+        assert!(pools(&ours, true) == pools(&theirs, true));
+        for (a, b, most, same) in [
+            (one, USDC, 5 * M, 1),
+            (USDC, one, 5 * M, 1),
+            (one, two, 5 * M, 0),
+            (two, WETH, 5 * M, 2),
+            (WETH, one, 900 * E18, 1),
+        ] {
+            let told = &told[same];
+            for share in [1, 30, 1_000, 100_000] {
+                let [ours, theirs] = [&engine, told].map(|engine| {
+                    let route = route(engine, a, b, most / share);
+                    route.unwrap_or_else(|| panic!("no route for {} {a} in {b}", most / share))
+                });
+                let (ours, theirs) = (ours.amount_out as f64, theirs.amount_out as f64);
+                assert!((ours / theirs - 1.0).abs() < 1e-6, "{ours} {theirs}");
+                *compared += 1;
+            }
+            let worth = |engine: &QuoteEngine| {
+                let snapshot = engine.snapshot().unwrap();
+                snapshot.worth_of_wei(address(b)).unwrap()
+            };
+            // It prices gas. Going by the deepest pool is close enough while others are off.
+            let off = worth(&engine) / worth(told) - 1.0;
+            assert!(off.abs() < 0.03, "{a} {b} {off}");
+        }
+    };
+    compare(&mut compared);
+    for calls in steps {
+        let ahead = ahead_of(&chain, &engine, &head, &calls);
+        head = chain.block(&head, &calls).await;
+        chain.commit(&head).await;
+        engine.update().unwrap();
+        update();
+        same_pools(&engine, &ahead);
+        compare(&mut compared);
+    }
+    println!("{compared} routes compared");
+    // The router gets what the routes say.
+    let trades = [(one, USDC, 5 * M), (USDC, two, 5 * M), (one, two, 5 * M)];
+    println!("{:?}", check_swaps(&engine, &trades));
+
+    // A reorg loads everything again, what was asked for too.
+    let parent = chain.store.get_block_header_by_hash(head.parent_hash);
+    let calls = [(ones[2], swap(false, 70 * E18))];
+    let side = chain.block(&parent.unwrap().unwrap(), &calls).await;
+    chain.commit(&side).await;
+    engine.update().unwrap();
+    update();
+    compare(&mut compared);
+
+    // Room for one: the token asked for last stays.
+    let small = QuoteEngine::for_any_token(chain.store.clone(), &[]).with_at_most(1);
+    small.update().unwrap();
+    for token in [one, two, one, two] {
+        small.follow_tokens(address(token), address(USDC)).unwrap();
+        assert_eq!(small.snapshot().unwrap().pools.len(), core + 3);
+        assert!(small.follows(address(token), address(USDC)));
+        assert!(route(&small, token, USDC, M).is_some());
+    }
+    assert!(!small.follows(address(one), address(USDC)));
+    assert!(route(&small, one, USDC, M).is_none());
+}
+
+/// Pools of Curve and Fluid are listed by exchange rather than looked up by token. Those of a
+/// token outside the core must still come when it is asked for, and go with it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn follows_any_token_on_curve_and_fluid() {
+    let mut fluid = fluid_genesis();
+    let stable = fluid.alloc.get_mut(&address(FLUID_STABLE)).unwrap();
+    let code = hex::encode(&stable.code);
+    assert!(code.contains(USDT));
+    stable.code = hex::decode(code.replace(USDT, CRVUSD)).unwrap().into();
+    for (genesis, exchange) in [(curve_genesis(), "Curve"), (fluid, "Fluid")] {
+        let dir = tempfile::tempdir().unwrap();
+        let chain = Chain::new(dir.path(), genesis).await;
+        let told = [(USDC, CRVUSD), (USDT, CRVUSD), (DAI, CRVUSD)];
+        let told = told.map(|(a, b)| (address(a), address(b)));
+        let told = QuoteEngine::new(chain.store.clone(), &told);
+        let engine = QuoteEngine::for_any_token(chain.store.clone(), &[]);
+        told.update().unwrap();
+        engine.update().unwrap();
+        let ours = |engine: &QuoteEngine| {
+            let mut pools = pools(&engine.snapshot().unwrap(), true);
+            pools.retain(|name, _| name.starts_with(exchange));
+            pools
+        };
+        let core = ours(&engine);
+        let follow = |engine: &QuoteEngine| {
+            let usdc = address(USDC);
+            engine.follow_tokens(address(CRVUSD), usdc).unwrap();
+        };
+        follow(&engine);
+        let mut came = ours(&engine);
+        came.retain(|name, _| !core.contains_key(name));
+        assert_eq!(came.len(), 1, "{exchange}");
+        assert!(came == ours(&told), "{exchange}");
+        // With room for none, it goes at once, however often it is asked for.
+        let none = QuoteEngine::for_any_token(chain.store.clone(), &[]).with_at_most(0);
+        none.update().unwrap();
+        follow(&none);
+        follow(&none);
+        assert!(ours(&none) == core, "{exchange}");
+    }
+}
+
+const FLUID_STABLE: &str = "667701e51b4d1ca244f17c78f7ab8744b4c99f9b";
+const FLUID_ETHER: &str = "836951eb21f3df98273517b7249dceff270d34bf";
+/// Nearly empty.
+const FLUID_SMALL: &str = "ea734b615888c669667038d11950f44b177f15c0";
+const FLUID_FACTORY: &str = "91716c4eda1fb55e84bf8b4c7085f84285c19085";
+const FLUID_LENDER: &str = "52aa899454998be5b000ad077a46bbe360f4e497";
+
+/// Fluid's factory, lending contract and USDC pools, on a local chain.
+fn fluid_genesis() -> Genesis {
+    let mut genesis = genesis();
+    let file: Value =
+        serde_json::from_slice(&std::fs::read(format!("{DATA}fluid.json")).unwrap()).unwrap();
+    genesis.timestamp = file["timestamp"].as_u64().unwrap();
+    // No pools but Fluid's.
+    for factory in [
+        "5c69bee701ef814a2b6a3edd4b1652cb9cc5aa6f",
+        "1f98431c8ad98523631ae4a59f267346ea31f984",
+        V4_MANAGER,
+        V4_POSITIONS,
+    ] {
+        let account = genesis.alloc.get_mut(&address(factory)).unwrap();
+        account.storage.clear();
+    }
+    let words = |storage: &Value| -> BTreeMap<U256, U256> {
+        let word = |s: &str| U256::from_str_radix(s.trim_start_matches("0x"), 16).unwrap();
+        let storage = storage.as_object().unwrap().iter();
+        storage
+            .map(|(slot, value)| (word(slot), word(value.as_str().unwrap())))
+            .collect()
+    };
+    for a in file["accounts"].as_array().unwrap() {
+        let account = GenesisAccount {
+            code: hex::decode(unhex(&a["code"])).unwrap().into(),
+            storage: words(&a["storage"]),
+            balance: U256::zero(),
+            nonce: 1,
+        };
+        genesis.alloc.insert(address(unhex(&a["address"])), account);
+    }
+    genesis
+        .alloc
+        .get_mut(&address(FLUID_LENDER))
+        .unwrap()
+        .balance = number(&file["lender_ether"]);
+    genesis.alloc.get_mut(&address(EXECUTOR)).unwrap().balance = U256::one() << 100;
+    let deployed = GenesisAccount {
+        code: hex::decode(include_str!("../contracts/Router.hex").trim())
+            .unwrap()
+            .into(),
+        storage: BTreeMap::new(),
+        balance: U256::zero(),
+        nonce: 1,
+    };
+    genesis.alloc.insert(router(), deployed);
+    let funds = U256::one() << 100;
+    let executor = H256::from(address(EXECUTOR));
+    for (token, balances, allowances) in [(USDC, 9, 10), (USDT, 2, 5)] {
+        let slots = &mut genesis.alloc.get_mut(&address(token)).unwrap().storage;
+        if token == USDC {
+            slots.extend(words(&file["usdc"]));
+        }
+        slots.insert(slot_of(executor, balances), funds);
+        let router = hex::encode(router());
+        for pool in [FLUID_STABLE, FLUID_ETHER, FLUID_SMALL, &router] {
+            let by_spender = H256(slot_of(executor, allowances).to_big_endian());
+            let slot = keccak([H256::from(address(pool)).0, by_spender.0].concat());
+            slots.insert(U256::from_big_endian(&slot.0), funds);
+        }
+    }
+    genesis
+}
+
+fn fluid_swap(zero_for_one: bool, amount: u128) -> String {
+    let to = U256::from_big_endian(&[0x77; 20]);
+    format!(
+        "2668dfaa{:064x}{amount:064x}{:064x}{to:064x}",
+        u8::from(zero_for_one),
+        0
+    )
+}
+
+/// Compares quotes with real swaps in the block after `header`, from the smallest to several
+/// times the largest that fits. Returns how many were equal, and how many both refused.
+fn check_fluid(chain: &Chain, engine: &QuoteEngine, header: &BlockHeader) -> (usize, usize) {
+    let snapshot = engine.snapshot().unwrap();
+    assert_eq!(snapshot.hash, header.hash());
+    let next = BlockHeader {
+        number: header.number + 1,
+        timestamp: header.timestamp + 12,
+        ..header.clone()
+    };
+    let (mut equal, mut refused) = (0, 0);
+    for pool in &snapshot.pools {
+        let State::Fluid(fluid) = &pool.state else {
+            panic!("{pool:?}")
+        };
+        for zero_for_one in [true, false] {
+            let ether = !zero_for_one && pool.token1.is_zero();
+            let max = fluid.max_in(zero_for_one).max(1_000_000_000) as f64;
+            let least = if ether { 1e11 } else { 10.0 };
+            for i in 0..=60 {
+                let share = f64::from(i) / 50.0;
+                let amount = (least * (max / least).powf(share)) as u128;
+                let tx = GenericTransaction {
+                    from: address(EXECUTOR),
+                    to: TxKind::Call(pool.address),
+                    gas: Some(30_000_000),
+                    input: hex::decode(fluid_swap(zero_for_one, amount))
+                        .unwrap()
+                        .into(),
+                    value: if ether { amount.into() } else { U256::zero() },
+                    ..Default::default()
+                };
+                let db = StoreVmDatabase::new_with_state_view(chain.store.clone(), header.clone())
+                    .unwrap();
+                let mut evm = Evm::new_for_l1_pooled(db, Arc::clone(&chain.crypto));
+                let done = evm
+                    .simulate_tx_from_generic(&tx, &next, ExecutionGasCap::Lifted)
+                    .unwrap();
+                let theirs = match &done {
+                    ExecutionResult::Success { output, .. } => {
+                        Some(U256::from_big_endian(output).low_u128())
+                    }
+                    _ => None,
+                };
+                let ours = pool.quote(amount, zero_for_one);
+                // The nearly empty pool has less debt than the engine leaves in place.
+                let left_out = address(FLUID_SMALL) == pool.address && !zero_for_one;
+                assert!(
+                    ours == theirs || (left_out && ours.is_none()),
+                    "{:#x} {amount} {zero_for_one} max {max} block {}: {ours:?} {done:?}",
+                    pool.address,
+                    header.number
+                );
+                match ours {
+                    Some(_) => equal += 1,
+                    None => refused += 1,
+                }
+            }
+        }
+    }
+    (equal, refused)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn fluid_quotes_follow_the_chain() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = Chain::new(dir.path(), fluid_genesis()).await;
+    let mut head = chain.store.get_block_header(0).unwrap().unwrap();
+    let pairs = [(USDC, USDT), (USDC, WETH)].map(|(a, b)| (address(a), address(b)));
+    let engine = QuoteEngine::new(chain.store.clone(), &pairs);
+    let t = Instant::now();
+    println!("found {:?} in {:?}", engine.update().unwrap(), t.elapsed());
+    let (mut equal, mut refused) = check_fluid(&chain, &engine, &head);
+    let million = 1_000_000_000_000;
+    let steps: Vec<Vec<Call>> = vec![
+        vec![(FLUID_STABLE, fluid_swap(true, million))],
+        vec![],
+        vec![(FLUID_STABLE, fluid_swap(false, 3 * million + 7))],
+        vec![(FLUID_ETHER, fluid_swap(true, 9_000_000_001))],
+        vec![
+            (FLUID_STABLE, fluid_swap(true, 9 * million)),
+            (FLUID_ETHER, fluid_swap(true, 1_000_000)),
+        ],
+        vec![],
+        vec![(FLUID_STABLE, fluid_swap(true, 6 * million))],
+        vec![(FLUID_STABLE, fluid_swap(false, 20 * million))],
+        vec![],
+    ];
+    let mut times = Vec::new();
+    for calls in steps {
+        let ahead = ahead_of(&chain, &engine, &head, &calls);
+        head = chain.block(&head, &calls).await;
+        chain.commit(&head).await;
+        let t = Instant::now();
+        engine.update().unwrap();
+        times.push(t.elapsed());
+        same_pools(&engine, &ahead);
+        let (more, less) = check_fluid(&chain, &engine, &head);
+        (equal, refused) = (equal + more, refused + less);
+    }
+    let trades = [
+        (USDC, USDT, 9_000 * 1_000_000_000),
+        (USDT, USDC, 5_000 * 1_000_000_000),
+        (USDC, ETH, 100_000_000_000),
+        (USDC, WETH, 100_000_000_000),
+        (ETH, USDT, 40 * E18),
+        (WETH, USDC, 40 * E18),
+    ];
+    println!("{:?}", check_swaps(&engine, &trades));
+    // Then for real, in a block.
+    let executor = address(EXECUTOR);
+    let recipient = Address::repeat_byte(0x55);
+    let order = Order {
+        token_in: address(USDC),
+        token_out: address(USDT),
+        amount_in: 2_000_000_000_000,
+        gas_price: 0.0,
+        sender: Some(executor),
+        recipient: Some(recipient),
+        slippage: 10,
+        deadline: None,
+    };
+    let swap = engine.swap(&order).unwrap();
+    assert!(!swap.undeployed);
+    let ready = Lacks {
+        balance: false,
+        approval: false,
+    };
+    assert_eq!(swap.lacks, Some(ready));
+    let target: &'static str = hex::encode(swap.to).leak();
+    head = chain
+        .block(&head, &[(target, hex::encode(&swap.data))])
+        .await;
+    chain.commit(&head).await;
+    let view = chain.store.state_view(head.state_root).unwrap().unwrap();
+    let slot = H256(slot_of(recipient.into(), 2).to_big_endian());
+    let got = view.storage_at(address(USDT), slot).unwrap();
+    assert_eq!(got, Some(swap.amount_out.into()));
+    engine.update().unwrap();
+    let stranger = Order {
+        sender: Some(Address::repeat_byte(0x66)),
+        ..order
+    };
+    let swap = engine.swap(&stranger).unwrap();
+    let nothing = Lacks {
+        balance: true,
+        approval: true,
+    };
+    assert_eq!(swap.lacks, Some(nothing));
+    println!("Fluid quotes compared with real swaps: {equal} equal, {refused} refused by both");
+    println!("updates {times:?}");
+}
+
+const SDAI: &str = "83f20f44975d03b1b09e64809b757c47f942beea";
+
+fn probe_file() -> Value {
+    serde_json::from_slice(&std::fs::read(format!("{DATA}probe.json")).unwrap()).unwrap()
+}
+
+/// Mainnet's four busiest V4 pools of these tokens whose hooks change swaps, and Sky's savings
+/// vault. As in the file, with the router in place and an executor that has all the tokens.
+fn probe_genesis(file: &Value) -> Genesis {
+    let mut genesis = genesis();
+    genesis.timestamp = file["timestamp"].as_u64().unwrap();
+    for factory in [
+        "5c69bee701ef814a2b6a3edd4b1652cb9cc5aa6f",
+        "1f98431c8ad98523631ae4a59f267346ea31f984",
+    ] {
+        let account = genesis.alloc.get_mut(&address(factory)).unwrap();
+        account.storage.clear();
+    }
+    for a in file["accounts"].as_array().unwrap() {
+        let storage = a["storage"].as_object().unwrap().iter();
+        let word = |s: &str| U256::from_str_radix(s.trim_start_matches("0x"), 16).unwrap();
+        let account = GenesisAccount {
+            code: hex::decode(unhex(&a["code"])).unwrap().into(),
+            storage: storage
+                .map(|(slot, value)| (word(slot), word(value.as_str().unwrap())))
+                .collect(),
+            balance: word(a["balance"].as_str().unwrap()),
+            nonce: 1,
+        };
+        genesis.alloc.insert(address(unhex(&a["address"])), account);
+    }
+    let code = include_str!("../contracts/Router.hex").trim();
+    let deployed = GenesisAccount {
+        code: hex::decode(code).unwrap().into(),
+        storage: BTreeMap::new(),
+        balance: U256::zero(),
+        nonce: 1,
+    };
+    genesis.alloc.insert(router(), deployed);
+    let funds = U256::one() << 100;
+    let executor = H256::from(address(EXECUTOR));
+    for (token, balances, allowances) in [
+        (USDC, 9, 10),
+        (USDT, 2, 5),
+        (WETH, 3, 4),
+        (DAI, 2, 3),
+        (SDAI, 1, 2),
+    ] {
+        let storage = &mut genesis.alloc.get_mut(&address(token)).unwrap().storage;
+        storage.insert(slot_of(executor, balances), funds);
+        let of_executor = H256(slot_of(executor, allowances).to_big_endian());
+        let slot = keccak([H256::from(router()).0, of_executor.0].concat());
+        storage.insert(U256::from_big_endian(&slot.0), funds);
+    }
+    // What the position manager knows of the pools.
+    let positions = genesis.alloc.get_mut(&address(V4_POSITIONS)).unwrap();
+    for pool in file["pools"].as_array().unwrap() {
+        let mut short = [0; 32];
+        short[..25].copy_from_slice(&hex::decode(unhex(&pool["id"])).unwrap()[..25]);
+        let base = slot_of(H256(short), 10);
+        let word = |name: &str| U256::from_big_endian(address(unhex(&pool[name])).as_bytes());
+        let number = |name: &str| U256::from(pool[name].as_u64().unwrap());
+        let middle = word("token1") | number("fee") << 160 | number("spacing") << 184;
+        positions.storage.insert(base, word("token0"));
+        positions.storage.insert(base + 1, middle);
+        positions.storage.insert(base + 2, word("hooks"));
+    }
+    genesis
+}
+
+/// A call to the router for one swap in one pool of the file, or in the vault.
+fn probe_call(file: &Value, name: &str, token_in: &str, amount: u128) -> String {
+    let as_token = |t: &str| if t == ETH { WETH } else { t }.to_owned();
+    let pools = file["pools"].as_array().unwrap();
+    let pool = pools
+        .iter()
+        .find(|pool| pool["id"].as_str().unwrap().starts_with(name));
+    let (lock, kind, at, tokens, tail) = match pool {
+        Some(pool) => (
+            1,
+            2,
+            V4_MANAGER,
+            [unhex(&pool["token0"]), unhex(&pool["token1"])],
+            format!(
+                "{:06x}{:06x}{}",
+                pool["fee"].as_u64().unwrap(),
+                pool["spacing"].as_u64().unwrap(),
+                unhex(&pool["hooks"])
+            ),
+        ),
+        None => (0, 5, SDAI, [DAI, SDAI], "0".repeat(52)),
+    };
+    let forward = as_token(tokens[0]) == token_in;
+    let (sold, bought) = if forward {
+        (tokens[0], tokens[1])
+    } else {
+        (tokens[1], tokens[0])
+    };
+    let kind = kind | if forward { 0x80 } else { 0 };
+    let legs = format!("{lock:02x}{kind:02x}{at}{sold}{bought}{amount:032x}{amount:032x}{tail}");
+    format!(
+        "d475bd3b{token_in:0>64}{amount:064x}{:0>64}{:064x}{:0>64}{:064x}{:064x}{:064x}{legs:0<256}",
+        as_token(bought),
+        1,
+        "55".repeat(20),
+        u64::MAX,
+        224,
+        legs.len() / 2
+    )
+}
+
+/// Compares the curves with real swaps, between the samples too. Returns the number of swaps
+/// and the largest shares by which a curve was under and over.
+fn check_probed(
+    chain: &Chain,
+    file: &Value,
+    engine: &QuoteEngine,
+    header: &BlockHeader,
+) -> (usize, f64, f64) {
+    let snapshot = engine.snapshot().unwrap();
+    let mut next = header.clone();
+    next.timestamp += 12;
+    next.number += 1;
+    let (mut swaps, mut under, mut over) = (0, 0.0f64, 0.0f64);
+    for pool in &snapshot.pools {
+        let State::Sampled(curve) = &pool.state else {
+            panic!("{pool:?}");
+        };
+        let name = match pool.kind {
+            Kind::V4 { id, .. } => format!("{id:#x}"),
+            _ => "vault".to_owned(),
+        };
+        for zero_for_one in [true, false] {
+            let sold = if zero_for_one {
+                pool.token0
+            } else {
+                pool.token1
+            };
+            let sold = if sold.is_zero() { address(WETH) } else { sold };
+            let max = curve.max_in(zero_for_one);
+            assert!(max > 0, "{pool:?} {zero_for_one}");
+            for i in 12..=40 {
+                let amount = (max as f64).powf(f64::from(i) / 40.0) as u128;
+                let data = probe_call(file, &name, &hex::encode(sold), amount.min(max));
+                let target = hex::encode(router());
+                let real = chain.try_call(&next, address(EXECUTOR), &target, &data);
+                let ours = pool.quote(amount.min(max), zero_for_one);
+                // Dust gives nothing on either side.
+                let (Some(real), Some(ours)) = (real, ours) else {
+                    continue;
+                };
+                let real = U256::from_big_endian(&real).low_u128();
+                // Below that, one unit of rounding is a large share.
+                if real.min(amount) > 1_000_000 {
+                    let share = ours as f64 / real as f64 - 1.0;
+                    if share.abs() > 1e-4 {
+                        println!("{name} {zero_for_one} {amount} of {max}: {share:.1e}");
+                    }
+                    (under, over) = (under.max(-share), over.max(share));
+                }
+                swaps += 1;
+            }
+        }
+    }
+    (swaps, under, over)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pools_with_rules_of_their_own_are_followed_by_trying_them() {
+    let file = probe_file();
+    let dir = tempfile::tempdir().unwrap();
+    let chain = Chain::new(dir.path(), probe_genesis(&file)).await;
+    let mut head = chain.store.get_block_header(0).unwrap().unwrap();
+    // The router on this chain gives what mainnet answered. One pool only trades in blocks where
+    // its owner has set a price, so this has to be the same block.
+    let mut then = head.clone();
+    then.number = file["block"].as_u64().unwrap();
+    let target: &'static str = hex::encode(router()).leak();
+    let answers = file["answers"].as_array().unwrap();
+    for answer in answers {
+        let text = |i: usize| answer[i].as_str().unwrap();
+        let amount = text(2).parse().unwrap();
+        let data = probe_call(&file, text(0), text(1).trim_start_matches("0x"), amount);
+        let (output, _) = chain.simulate(&then, address(EXECUTOR), target, &data);
+        assert_eq!(
+            U256::from_big_endian(&output).to_string(),
+            text(3),
+            "{answer}"
+        );
+    }
+    println!("{} answers of mainnet, all equal", answers.len());
+
+    let pairs = [(USDC, WETH), (USDC, USDT), (DAI, SDAI)].map(|(a, b)| (address(a), address(b)));
+    let engine = QuoteEngine::new(chain.store.clone(), &pairs);
+    let t = Instant::now();
+    println!("vault: {:?} in {:?}", engine.update().unwrap(), t.elapsed());
+    assert_eq!(engine.snapshot().unwrap().pools.len(), 1);
+    // A swap in each other pool gives it away.
+    let pools = file["pools"].as_array().unwrap();
+    let id = |i: usize| pools[i]["id"].as_str().unwrap();
+    let sale = |i: usize, token, amount| (target, probe_call(&file, id(i), token, amount));
+    let usdc = 1_000_000;
+    let steps = [
+        (1..4).map(|i| sale(i, USDC, 100 * usdc)).collect(),
+        vec![],
+        vec![sale(1, USDC, 30_000 * usdc), sale(3, USDC, 40_000 * usdc)],
+        vec![sale(1, WETH, 20 * E18)],
+        vec![],
+        vec![(target, probe_call(&file, "vault", DAI, 1_000_000 * E18))],
+        vec![sale(2, USDC, 5_000 * usdc), sale(1, WETH, 5 * E18)],
+    ];
+    let mut all = 0;
+    for calls in steps {
+        let ahead = ahead_of(&chain, &engine, &head, &calls);
+        head = chain.block(&head, &calls).await;
+        chain.commit(&head).await;
+        let t = Instant::now();
+        let update = engine.update().unwrap();
+        let took = t.elapsed();
+        same_pools(&engine, &ahead);
+        assert_eq!(engine.snapshot().unwrap().pools.len(), 4);
+        let (swaps, under, over) = check_probed(&chain, &file, &engine, &head);
+        println!(
+            "{} calls: {update:?} in {took:?}, at most {under:.1e} under and {over:.1e} over",
+            calls.len()
+        );
+        assert!(under < 1e-4 && over < 1e-4);
+        all += swaps;
+    }
+    println!("sampled quotes compared with real swaps: {all}");
+    for (token_in, token_out, amount) in [
+        (USDC, WETH, 200_000 * usdc),
+        (ETH, USDC, 50 * E18),
+        (USDC, USDT, 100_000 * usdc),
+        (DAI, SDAI, 100_000 * E18),
+        (SDAI, DAI, 77 * E18),
+    ] {
+        let order = Order {
+            token_in: address(token_in),
+            token_out: address(token_out),
+            amount_in: amount,
+            gas_price: 0.0,
+            sender: None,
+            recipient: None,
+            slippage: 1,
+            deadline: None,
+        };
+        let t = Instant::now();
+        let swap = engine.swap(&order).unwrap();
+        println!(
+            "swap of {} legs in {:?}",
+            swap.route.legs.len(),
+            t.elapsed()
+        );
+        assert!(swap.amount_out + 9 >= swap.route.amount_out, "{swap:?}");
+    }
+}

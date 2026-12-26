@@ -1,0 +1,231 @@
+//! Follows any token from the moment somebody asks for it.
+//!
+//! The node holds the state of every pool, so nothing has to be indexed ahead. The first request
+//! for a token looks in the factories for its pools with [`CORE`], and from then on they are
+//! followed like the others. Routes for a pair only see the core and that pair, so a token that
+//! one person asks for never plays a part in the routes of another.
+
+use crate::{
+    Kind, NEXT_SEARCH, Pool, QuoteEngine, QuoteError, Snapshot, WETH, as_erc20, ask::NextBlock,
+    hex, next_header, swap::Bench, uniswap, view_at,
+};
+use ethrex_common::{Address, H160, H256};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+    time::Instant,
+};
+use tracing::debug;
+
+/// The tokens that others are looked up against, and that routes go through.
+pub const CORE: [Address; 5] = [
+    WETH,
+    H160(hex(b"a0b86991c6218b36c1d19d4a2e9eb0ce3606eb48")), // USDC
+    H160(hex(b"dac17f958d2ee523a2206206994597c13d831ec7")), // USDT
+    H160(hex(b"2260fac5e5542a773aa44fbcfedf7c193bc2c599")), // WBTC
+    H160(hex(b"6b175474e89094c44da98b954eedeac495271d0f")), // DAI
+];
+
+/// Tokens and pairs followed because somebody asked. Beyond this, those that nobody has asked for
+/// the longest are dropped.
+const MAX_ASKED: usize = 1_000;
+/// Room for the pools of those tokens whose prices take trying swaps.
+pub(crate) const EXTRA_TRIED: usize = 900;
+
+type Pair = (Address, Address);
+
+/// The two tokens in the order of [`Pairs`].
+fn ordered(a: Address, b: Address) -> Pair {
+    let (a, b) = (as_erc20(a), as_erc20(b));
+    (a.min(b), a.max(b))
+}
+
+/// The token pairs followed: each in order, and ETH as WETH.
+#[derive(Debug, Default)]
+pub(crate) struct Pairs {
+    list: Vec<Pair>,
+    set: HashSet<Pair>,
+}
+
+impl Pairs {
+    pub fn new(pairs: &[Pair]) -> Self {
+        Self {
+            list: pairs.to_vec(),
+            set: pairs.iter().copied().collect(),
+        }
+    }
+
+    pub fn list(&self) -> &[Pair] {
+        &self.list
+    }
+
+    pub fn has(&self, a: Address, b: Address) -> bool {
+        self.set.contains(&ordered(a, b))
+    }
+
+    fn add(&mut self, pairs: &[Pair]) {
+        for pair in pairs {
+            if self.set.insert(*pair) {
+                self.list.push(*pair);
+            }
+        }
+    }
+
+    fn drop(&mut self, pairs: &[Pair]) {
+        for pair in pairs {
+            self.set.remove(pair);
+        }
+        self.list.retain(|pair| self.set.contains(pair));
+    }
+}
+
+/// What was asked for: a token, as a pair with itself, or two that are both outside the core.
+type Entry = Pair;
+
+struct Times {
+    asked: Instant,
+    /// The block at which its pools were looked up.
+    searched: u64,
+}
+
+#[derive(Default)]
+pub(crate) struct Asked(HashMap<Entry, Times>);
+
+/// What makes two pools the same, whatever their state.
+fn identity(pool: &Pool) -> (Address, H256, Address, Address) {
+    let id = match pool.kind {
+        Kind::V4 { id, .. } => id,
+        _ => H256::zero(),
+    };
+    (pool.address, id, pool.token0, pool.token1)
+}
+
+impl QuoteEngine {
+    /// What has to be followed to route between two tokens. Nothing for tokens of the core.
+    fn entries(&self, a: Address, b: Address) -> Vec<Entry> {
+        let mut outside: Vec<Address> = [a, b].map(as_erc20).to_vec();
+        outside.retain(|token| !self.core.contains(token));
+        outside.dedup();
+        let mut entries: Vec<Entry> = outside.iter().map(|token| (*token, *token)).collect();
+        if let [a, b] = outside[..] {
+            entries.push(ordered(a, b));
+        }
+        entries
+    }
+
+    fn pairs_of(&self, (a, b): Entry) -> Vec<Pair> {
+        if a != b {
+            return vec![(a, b)];
+        }
+        self.core.iter().map(|core| ordered(a, *core)).collect()
+    }
+
+    /// Whether the snapshot already has the pools to route between two tokens. If not, and it
+    /// follows any token, [`Self::follow_tokens`] gets them.
+    pub fn follows(&self, a: Address, b: Address) -> bool {
+        let Some(snapshot) = self.snapshot().filter(|_| self.any) else {
+            return true;
+        };
+        let mut asked = self.asked.lock().unwrap_or_else(|e| e.into_inner());
+        let mut all = true;
+        for entry in self.entries(a, b) {
+            match asked.0.get_mut(&entry) {
+                Some(times) => {
+                    times.asked = Instant::now();
+                    all &= snapshot.number.abs_diff(times.searched) < NEXT_SEARCH;
+                }
+                None => all = false,
+            }
+        }
+        all
+    }
+
+    /// Looks up the pools of two tokens that are not followed yet, or not looked up for an hour,
+    /// and adds them to the snapshot. It waits for an update that is under way.
+    pub fn follow_tokens(&self, a: Address, b: Address) -> Result<(), QuoteError> {
+        let started = Instant::now();
+        let mut guard = self.known.lock().unwrap_or_else(|e| e.into_inner());
+        // Somebody else may have asked for the same meanwhile.
+        if self.follows(a, b) {
+            return Ok(());
+        }
+        let Some(snapshot) = self.snapshot() else {
+            return Ok(());
+        };
+        let known = &mut *guard;
+        let header = self.header(&snapshot)?;
+        let view = view_at(&self.store, &header)?;
+        let mut next = NextBlock::after(&self.store, &header)?;
+        let mut pools = snapshot.pools.clone();
+        let mut have: HashSet<_> = pools.iter().map(identity).collect();
+        let mut added = 0;
+        let time = next_header(&header).timestamp;
+        for entry in self.entries(a, b) {
+            let pairs = self.pairs_of(entry);
+            let mut found = uniswap(&view, &mut next, &pairs, known)?;
+            found.extend(known.curve.listed(&view, time, &pairs, &pools)?);
+            found.extend(known.curve.search(&view, time, &pairs, &pools)?);
+            found.extend(known.fluid.listed(&mut next, &view, &pairs)?);
+            known.find_probed(&mut next, &pairs);
+            found.retain(|pool| have.insert(identity(pool)));
+            added += found.len();
+            pools.extend(found);
+            // An address without pools must not push out a token that has some.
+            let on = |pool: &Pool| pairs.contains(&ordered(pool.token0, pool.token1));
+            let mut asked = self.asked.lock().unwrap_or_else(|e| e.into_inner());
+            if pools.iter().any(on) || known.probed.trades(on) {
+                known.pairs.add(&pairs);
+                let times = Times {
+                    asked: Instant::now(),
+                    searched: snapshot.number,
+                };
+                asked.0.insert(entry, times);
+            } else {
+                asked.0.remove(&entry);
+                known.pairs.drop(&pairs);
+            }
+        }
+        let bench = Bench::new(self, &header)?;
+        let fresh = known
+            .probed
+            .refresh(&bench, &mut next, &view, snapshot.number)?;
+        for pool in fresh {
+            pools.retain(|old| identity(old) != identity(&pool));
+            pools.push(pool);
+            added += 1;
+        }
+        if self.forget(known) {
+            pools.retain(|pool| known.pairs.has(pool.token0, pool.token1));
+        } else if added == 0 {
+            return Ok(());
+        }
+        let snapshot = Snapshot::new(snapshot.number, snapshot.hash, pools, &self.core);
+        self.publish(&Arc::new(snapshot));
+        debug!(?a, ?b, added, took = ?started.elapsed(), "Tokens followed");
+        Ok(())
+    }
+
+    /// Drops what was asked for longest ago, down to [`MAX_ASKED`]. Tells if it dropped any.
+    fn forget(&self, known: &mut crate::Known) -> bool {
+        let mut asked = self.asked.lock().unwrap_or_else(|e| e.into_inner());
+        if asked.0.len() <= self.max_asked {
+            return false;
+        }
+        let mut by_age: Vec<(Instant, Entry)> =
+            asked.0.iter().map(|(e, times)| (times.asked, *e)).collect();
+        by_age.sort_unstable();
+        for (_, entry) in &by_age[..by_age.len() - self.max_asked] {
+            asked.0.remove(entry);
+            known.pairs.drop(&self.pairs_of(*entry));
+        }
+        known.probed.keep(&known.pairs);
+        known.fluid.keep(&known.pairs);
+        known.curve.keep(&known.pairs);
+        true
+    }
+}
+
+/// How many can be asked for before the first are dropped.
+pub(crate) const fn most() -> usize {
+    MAX_ASKED
+}

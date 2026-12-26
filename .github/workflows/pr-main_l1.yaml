@@ -110,6 +110,7 @@ jobs:
       - name: Run cargo clippy
         run: |
           cargo clippy -- -D warnings
+          cargo clippy --lib --bins -F quote -- -D warnings
 
       - name: Run cargo fmt
         run: |
@@ -206,6 +207,13 @@ jobs:
             export RUST_TEST_THREADS=2
           fi
           cargo test --workspace --features rocksdb --exclude 'ethrex-l2*' --exclude ethrex-prover --exclude ethrex-guest-program
+
+      # Off by default, so the run above leaves them out.
+      - name: Run tests of the quote feature
+        if: ${{ matrix.runner == 'ubuntu-22.04' }}
+        run: |
+          cargo test -p ethrex -p ethrex-rpc --features ethrex/quote quote
+          cargo test -p ethrex-rpc --features quote makers
 
       - name: Run Blockchain EF tests
         if: ${{ github.event_name != 'merge_group' }}

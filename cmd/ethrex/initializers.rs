@@ -566,6 +566,24 @@ async fn init_rpc_api_with_prebound(
     )
     .await;
 
+    #[cfg(not(feature = "quote"))]
+    let quotes = Default::default();
+    #[cfg(feature = "quote")]
+    let quotes = (opts.quote_any || !opts.quote_pairs.is_empty()).then(|| {
+        let new = if opts.quote_any {
+            ethrex_quote_engine::QuoteEngine::for_any_token
+        } else {
+            ethrex_quote_engine::QuoteEngine::new
+        };
+        let engine = Arc::new(new(store.clone(), &opts.quote_pairs));
+        tracker.spawn(Arc::clone(&engine).run(cancel_token.clone()));
+        if let Some(url) = opts.quote_makers.clone() {
+            let engine = Arc::clone(&engine);
+            tracker.spawn(ethrex_rpc::follow_makers(engine, url, cancel_token.clone()));
+        }
+        engine
+    });
+
     let (http_addr, authrpc_addr, ws_addr) = match prebound.as_ref() {
         Some(p) => (p.http_addr, p.authrpc_addr, p.ws_addr),
         None => (
@@ -612,6 +630,7 @@ async fn init_rpc_api_with_prebound(
                 get_log_query_limits(opts),
                 // Saturating: the budget is clamped to what the semaphore can count anyway.
                 usize::try_from(opts.authrpc_max_inflight_body_size).unwrap_or(usize::MAX),
+                quotes,
                 prebound,
             )
             .await?
@@ -642,6 +661,7 @@ async fn init_rpc_api_with_prebound(
                 get_log_query_limits(opts),
                 // Saturating: the budget is clamped to what the semaphore can count anyway.
                 usize::try_from(opts.authrpc_max_inflight_body_size).unwrap_or(usize::MAX),
+                quotes,
                 ipc,
             )
             .await?

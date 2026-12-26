@@ -15,6 +15,7 @@ use ethrex_common::{
 };
 use ethrex_crypto::keccak::keccak_hash;
 use ethrex_p2p::sync_manager::SyncManager;
+use ethrex_quote_engine::{QuoteEngine, WETH};
 use ethrex_rlp::encode::RLPEncode as _;
 use ethrex_rpc::{
     RpcApiContext, RpcRequestWrapper,
@@ -148,6 +149,13 @@ struct SyncHold {
     _no_cycles: Box<dyn std::any::Any + Send + Sync>,
 }
 
+/// What the harness's quote engine pairs with WETH. The chain has no pools, so this covers what
+/// requests go through before a route is found.
+const USDC: Address = ethrex_common::H160([
+    0xa0, 0xb8, 0x69, 0x91, 0xc6, 0x21, 0x8b, 0x36, 0xc1, 0xd1, 0x9d, 0x4a, 0x2e, 0x9e, 0xb0, 0xce,
+    0x36, 0x06, 0xeb, 0x48,
+]);
+
 /// Blocks in the harness chain, after genesis.
 pub const HARNESS_CHAIN_LEN: u64 = 3;
 
@@ -224,6 +232,10 @@ pub const READ_ONLY_METHODS: &[&str] = &[
     "net_listening",
     "net_peerCount",
     "net_version",
+    "quote_exactInput",
+    "quote_pools",
+    "quote_route",
+    "quote_swap",
     "txpool_content",
     "txpool_contentFrom",
     "txpool_inspect",
@@ -407,7 +419,10 @@ impl RpcHarness {
             }
             None => dummy_peer_handler(store.clone()).await,
         };
+        let quotes = QuoteEngine::new(store.clone(), &[(WETH, USDC)]);
+        quotes.update().expect("quotes follow the harness chain");
         let mut context = context_without_p2p(store).into_detached();
+        context.quotes = Some(Arc::new(quotes));
         let cancel = CancellationToken::new();
         let syncer = dummy_sync_manager_with(peer_handler.clone(), cancel.clone()).await;
         let no_cycles = syncer

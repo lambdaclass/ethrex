@@ -21,7 +21,7 @@ lint-l1:
 		--release -- -D warnings
 
 lint-l2:
-	cargo clippy --all-targets -F debug,sync-test,l2,l2-sql \
+	cargo clippy --all-targets -F debug,sync-test,l2,l2-sql,quote \
 		--workspace --exclude ethrex-prover --exclude ethrex-guest-program \
 		--release -- -D warnings
 

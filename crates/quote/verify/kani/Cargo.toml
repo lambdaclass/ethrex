@@ -1,0 +1,13 @@
+[package]
+name = "ethrex-quote-proofs"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+ruint = { version = "=1.20.0", default-features = false, features = ["std"] }
+
+[lints.rust]
+unexpected_cfgs = { level = "allow", check-cfg = ["cfg(kani)"] }
+
+[workspace]

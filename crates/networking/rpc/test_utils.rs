@@ -319,6 +319,8 @@ pub fn all_namespaces_for_tests() -> HashSet<RpcNamespace> {
         RpcNamespace::Admin,
         RpcNamespace::Mempool,
         RpcNamespace::Testing,
+        #[cfg(feature = "quote")]
+        RpcNamespace::Quote,
     ])
 }
 
@@ -601,6 +603,7 @@ fn context_with(
         log_query_limits: Default::default(),
         allowed_namespaces: Arc::new(all_namespaces_for_tests()),
         result_cache: Default::default(),
+        quotes: Default::default(),
     };
     TestContext {
         context: Some(context),

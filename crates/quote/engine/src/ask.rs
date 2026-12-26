@@ -1,0 +1,104 @@
+//! Questions to contracts, answered by running them as in the block after the head: the first
+//! block a trader can still reach.
+//!
+//! Slipstream pools ask their factory for the fee on every swap, and the factory asks a contract
+//! that the exchange can replace. The usual one follows how far the price has moved lately, so
+//! the fee changes with every block even if nobody trades. Fluid pools move with the interest on
+//! what they lend and borrow, and with a price range that can shift over time.
+
+use crate::QuoteError;
+use bytes::Bytes;
+use ethrex_blockchain::vm::StoreVmDatabase;
+use ethrex_common::{
+    Address, U256,
+    types::{BlockHeader, GenericTransaction, TxKind},
+};
+use ethrex_crypto::NativeCrypto;
+use ethrex_storage::Store;
+use ethrex_vm::{Evm, ExecutionResult, VmDatabase, backends::ExecutionGasCap};
+use std::sync::Arc;
+
+/// Selector of `fee()`.
+const FEE: [u8; 4] = [0xdd, 0xca, 0x3f, 0x43];
+/// Selector of `balanceOf(address)`.
+const BALANCE: [u8; 4] = [0x70, 0xa0, 0x82, 0x31];
+/// Some reads and arithmetic.
+const GAS: u64 = 5_000_000;
+/// Seconds between blocks.
+const SLOT: u64 = 12;
+
+/// What is known of the block after `head`.
+pub(crate) fn next_header(head: &BlockHeader) -> BlockHeader {
+    BlockHeader {
+        number: head.number + 1,
+        timestamp: head.timestamp + SLOT,
+        parent_hash: head.hash(),
+        ..head.clone()
+    }
+}
+
+pub(crate) struct NextBlock {
+    vm: Evm,
+    header: BlockHeader,
+}
+
+impl NextBlock {
+    pub fn after(store: &Store, head: &BlockHeader) -> Result<Self, QuoteError> {
+        let db = StoreVmDatabase::new(store.clone(), head.clone())
+            .map_err(|_| QuoteError::StateUnavailable(head.number))?;
+        Ok(Self::over(db, head))
+    }
+
+    /// As [`Self::after`], on a state of the block's that may have changes on top.
+    pub fn over(state: impl VmDatabase + 'static, head: &BlockHeader) -> Self {
+        Self {
+            vm: Evm::new_for_l1(state, Arc::new(NativeCrypto)),
+            header: next_header(head),
+        }
+    }
+
+    pub fn time(&self) -> u64 {
+        self.header.timestamp
+    }
+
+    /// What a contract answers, or else what it reverts with. `None` if it does neither.
+    pub fn call(&mut self, to: Address, input: Vec<u8>) -> Option<Result<Bytes, Bytes>> {
+        let call = GenericTransaction {
+            to: TxKind::Call(to),
+            input: input.into(),
+            gas: Some(GAS),
+            ..Default::default()
+        };
+        let done = self
+            .vm
+            .simulate_tx_from_generic(&call, &self.header, ExecutionGasCap::Lifted);
+        match done {
+            Ok(ExecutionResult::Success { output, .. }) => Some(Ok(output)),
+            Ok(ExecutionResult::Revert { output, .. }) => Some(Err(output)),
+            _ => None,
+        }
+    }
+
+    /// What someone has of a token. `None` if the token does not say.
+    pub fn balance(&mut self, token: Address, owner: Address) -> Option<u128> {
+        let question = [&BALANCE[..], &[0; 12], owner.as_bytes()].concat();
+        let answer = self.call(token, question)?.ok()?;
+        (answer.len() == 32)
+            .then(|| u128::try_from(U256::from_big_endian(&answer)).ok())
+            .flatten()
+    }
+
+    /// The ETH someone has.
+    pub fn ether(&mut self, owner: Address) -> Option<u128> {
+        let account = self.vm.db.get_account(owner).ok()?;
+        u128::try_from(account.info.balance).ok()
+    }
+
+    /// The fee a pool will charge. `None` if it does not say.
+    pub fn fee(&mut self, pool: Address) -> Option<u32> {
+        let answer = self.call(pool, FEE.to_vec())?.ok()?;
+        (answer.len() == 32)
+            .then(|| u32::try_from(U256::from_big_endian(&answer)).ok())
+            .flatten()
+    }
+}
