@@ -362,9 +362,10 @@ impl Syncer {
         // snap/1, and snap/2 download + reconstruction).
         let _sync_fg_guard = self.blockchain.enter_foreground_activity();
         let start_time = Instant::now();
-        let sync_res = self
-            .sync_cycle_with_target(sync_head, store.clone(), target)
-            .await;
+        let sync_fut: std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<(), SyncError>> + Send + '_>,
+        > = Box::pin(self.sync_cycle_with_target(sync_head, store.clone(), target));
+        let sync_res = sync_fut.await;
         let (head_version, head_header) = store.canonical_head_snapshot();
         if head_version > 0 {
             self.blockchain

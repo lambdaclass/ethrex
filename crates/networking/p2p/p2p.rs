@@ -74,6 +74,8 @@
         clippy::unwrap_used,
     )
 )]
+#![recursion_limit = "256"]
+
 pub mod backend;
 pub mod discovery;
 pub mod discv4;

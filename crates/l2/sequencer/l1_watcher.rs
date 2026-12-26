@@ -22,7 +22,7 @@ use spawned_concurrency::{
     actor,
     error::ActorError,
     protocol,
-    tasks::{Actor, ActorRef, ActorStart as _, Context, Handler, Response, send_after},
+    tasks::{ActorRef, ActorStart as _, Context, Response, send_after},
 };
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -191,7 +191,7 @@ impl L1Watcher {
             sequencer_state,
             l2_url,
         )?;
-        Ok(state.start())
+        Ok(state.spawn())
     }
 
     #[started]

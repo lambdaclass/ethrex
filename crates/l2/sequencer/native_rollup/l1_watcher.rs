@@ -26,7 +26,7 @@ use spawned_concurrency::{
     actor,
     error::ActorError,
     protocol,
-    tasks::{Actor, ActorRef, ActorStart as _, Context, Handler, send_after},
+    tasks::{ActorRef, ActorStart as _, Context, send_after},
 };
 use tracing::{debug, error, info};
 
@@ -366,7 +366,7 @@ impl NativeL1Watcher {
             check_interval_ms,
             max_block_step,
         );
-        watcher.start()
+        watcher.spawn()
     }
 
     #[started]

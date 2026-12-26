@@ -3745,8 +3745,8 @@ dependencies = [
  "secp256k1 0.30.0",
  "serde",
  "serde_json",
- "spawned-concurrency 0.8.0",
- "spawned-rt 0.8.0",
+ "spawned-concurrency",
+ "spawned-rt",
  "tempfile",
  "thiserror 2.0.18",
  "tikv-jemallocator",
@@ -4029,8 +4029,8 @@ dependencies = [
  "serde_json",
  "serde_with",
  "sp1-sdk 5.0.8",
- "spawned-concurrency 0.8.0",
- "spawned-rt 0.8.0",
+ "spawned-concurrency",
+ "spawned-rt",
  "tempfile",
  "thiserror 2.0.18",
  "tokio",
@@ -4170,7 +4170,7 @@ dependencies = [
  "reqwest 0.12.28",
  "secp256k1 0.30.0",
  "serde",
- "spawned-concurrency 0.8.0",
+ "spawned-concurrency",
  "thiserror 2.0.18",
  "tokio",
  "tokio-util",
@@ -4219,8 +4219,8 @@ dependencies = [
  "serde",
  "sha2",
  "snap",
- "spawned-concurrency 0.8.0",
- "spawned-rt 0.8.0",
+ "spawned-concurrency",
+ "spawned-rt",
  "tempfile",
  "thiserror 2.0.18",
  "tokio",
@@ -4285,7 +4285,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sp1-sdk 6.9.0",
- "spawned-concurrency 0.8.0",
+ "spawned-concurrency",
  "thiserror 2.0.18",
  "tokio",
  "tracing",
@@ -4362,8 +4362,8 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
- "spawned-concurrency 0.8.0",
- "spawned-rt 0.8.0",
+ "spawned-concurrency",
+ "spawned-rt",
  "tempfile",
  "thiserror 2.0.18",
  "tokio",
@@ -4616,7 +4616,7 @@ dependencies = [
  "libc",
  "pulp",
  "rustix 1.1.6",
- "spawned-concurrency 0.9.2",
+ "spawned-concurrency",
  "thiserror 2.0.18",
  "tiny-keccak",
  "uuid 1.23.0",
@@ -12823,21 +12823,6 @@ dependencies = [
 
 [[package]]
 name = "spawned-concurrency"
-version = "0.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "da02834ca272603e01ffa99e4a62b66e39498ae066d8e21062d92e4622e28616"
-dependencies = [
- "futures",
- "parking_lot",
- "pin-project-lite",
- "spawned-macros 0.8.0",
- "spawned-rt 0.8.0",
- "thiserror 2.0.18",
- "tracing",
-]
-
-[[package]]
-name = "spawned-concurrency"
 version = "0.9.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0ed502f6715316abb9ea76cf1f9047fb16b16beddbae4892de9dd199d51c1a6c"
@@ -12845,21 +12830,10 @@ dependencies = [
  "futures",
  "parking_lot",
  "pin-project-lite",
- "spawned-macros 0.9.2",
- "spawned-rt 0.9.2",
+ "spawned-macros",
+ "spawned-rt",
  "thiserror 2.0.18",
  "tracing",
-]
-
-[[package]]
-name = "spawned-macros"
-version = "0.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e368e431187a02bb18bd41fa9b4e0dd890c74efd0caf2308d4fa33a1bb4c6216"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.117",
 ]
 
 [[package]]
@@ -12875,40 +12849,18 @@ dependencies = [
 
 [[package]]
 name = "spawned-rt"
-version = "0.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bf5a762cf874c37bb6b357a4ea82880da982ab59a38a108ace3264637b493c97"
-dependencies = [
- "ctrlc",
- "loom",
- "nix 0.30.1",
- "spawned-sim-libc 0.8.0",
- "tokio",
- "tokio-stream",
- "tokio-util",
- "tracing",
- "tracing-subscriber 0.3.23",
-]
-
-[[package]]
-name = "spawned-rt"
 version = "0.9.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8fc51813c6409f5b2dbd6b745c48cfb11a894b352de510bd43b70df921cff526"
 dependencies = [
  "ctrlc",
  "loom",
- "spawned-sim-libc 0.9.2",
+ "nix 0.30.1",
+ "spawned-sim-libc",
+ "tokio",
+ "tokio-stream",
+ "tokio-util",
  "tracing",
-]
-
-[[package]]
-name = "spawned-sim-libc"
-version = "0.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1797c45ec3d62c6e25e25c5c8b6f82d3e0ae1c28ecde4ee3a5da2fb9469d3186"
-dependencies = [
- "libc",
 ]
 
 [[package]]

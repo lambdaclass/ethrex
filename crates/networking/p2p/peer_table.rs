@@ -34,7 +34,7 @@ use spawned_concurrency::{
     actor,
     error::ActorError,
     protocol,
-    tasks::{Actor, ActorRef, ActorStart as _, Context, Handler, Response, send_message_on},
+    tasks::{ActorRef, ActorStart as _, Context, Response, send_message_on},
 };
 use std::{
     collections::VecDeque,
@@ -827,7 +827,7 @@ impl PeerTableServer {
         target_peers: usize,
         filter: impl PeerFilter + 'static,
     ) -> PeerTable {
-        PeerTableServer::new(local_node_id, target_peers, Box::new(filter)).start()
+        PeerTableServer::new(local_node_id, target_peers, Box::new(filter)).spawn()
     }
 
     pub(crate) fn new(
