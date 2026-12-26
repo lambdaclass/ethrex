@@ -1,0 +1,331 @@
+//! What the real `ethrex` binary does with a datadir that it must not simply open: the database of
+//! an archive node without its archive, and a snapshot restore that is not finished.
+
+#![cfg(all(unix, feature = "archive", feature = "ethrexdb", not(feature = "l2")))]
+
+use std::{
+    collections::BTreeMap,
+    fs::{self, File},
+    path::{Path, PathBuf},
+    process::{Command, ExitStatus},
+    time::{Duration, Instant},
+};
+
+use ethrex_storage::{
+    EngineType, SNAPSHOT_SYNC_DIR, SNAPSHOT_SYNC_JOURNAL_FILE, Store, has_archive_read_only,
+};
+
+/// Longer than any of these runs takes, unless a node starts that should have refused to.
+const DEADLINE: Duration = Duration::from_secs(90);
+
+/// Where the data of the test network is in a data directory.
+const NETWORK_DIR: &str = "chain-1729";
+
+/// How a run ended, and all it printed.
+struct Output {
+    status: ExitStatus,
+    text: String,
+}
+
+fn fixture(name: &str) -> String {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures");
+    path.join(name).to_str().expect("a UTF-8 path").to_string()
+}
+
+/// Runs `ethrex <command>` on `datadir` with these options, to the end.
+fn ethrex(datadir: &Path, options: &[&str], command: &[&str]) -> Output {
+    ethrex_with_env(datadir, options, command, &[])
+}
+
+fn ethrex_with_env(
+    datadir: &Path,
+    options: &[&str],
+    command: &[&str],
+    env: &[(&str, &str)],
+) -> Output {
+    let mut run = Command::new(env!("CARGO_BIN_EXE_ethrex"));
+    for name in [
+        "ETHREX_STORAGE_BACKEND",
+        "ETHREX_DATA_EPOCH",
+        "ETHREX_AUTO_RESET_ON_MISMATCH",
+        "ETHREX_AUTO_RESET_ON_CORRUPT",
+        "ETHREX_ARCHIVE",
+        "ETHREX_ARCHIVE_DATADIR",
+    ] {
+        run.env_remove(name);
+    }
+    run.envs(env.iter().copied());
+    // The archive's commands have these options themselves, after their name.
+    let datadir = ["--datadir", datadir.to_str().expect("a UTF-8 path")];
+    let network = ["--network", &fixture("genesis/perf-ci.json")].map(str::to_string);
+    run.env("ETHREXDB_CACHE_BYTES", "67108864");
+    if command.first() == Some(&"archive") {
+        run.args(command).args(network).args(datadir).args(options);
+    } else {
+        run.args(network).args(datadir).args(options).args(command);
+    }
+    let log = tempfile::NamedTempFile::new().expect("create a log");
+    let file = || File::options().append(true).open(log.path()).expect("open");
+    let mut child = run
+        .stdout(file())
+        .stderr(file())
+        .spawn()
+        .expect("run ethrex");
+    let started = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("wait") {
+            break status;
+        }
+        if started.elapsed() > DEADLINE {
+            child.kill().expect("kill");
+            break child.wait().expect("wait");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let text = fs::read_to_string(log.path()).expect("read the log");
+    Output { status, text }
+}
+
+#[track_caller]
+fn assert_succeeds(run: &Output) {
+    assert!(run.status.success(), "{}: {}", run.status, run.text);
+}
+
+#[track_caller]
+fn assert_refused(run: &Output, reason: &str) {
+    let output = &run.text;
+    assert!(
+        run.status.code().is_some_and(|code| code != 0),
+        "not refused:\n{output}"
+    );
+    assert!(output.contains(reason), "no {reason:?} in:\n{output}");
+}
+
+/// Number and hash of the last block whose state is on disk.
+fn durable_block(datadir: &Path) -> (u64, ethrex_common::H256) {
+    let store = Store::open_read_only(datadir).expect("open read only");
+    let edge = store.disk_edge_block_and_hash().expect("read");
+    edge.expect("a block on disk")
+}
+
+/// The files under `dir` with their contents.
+fn contents(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    let mut files = BTreeMap::new();
+    let mut dirs = vec![dir.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        for entry in fs::read_dir(&dir).expect("read dir") {
+            let path = entry.expect("entry").path();
+            if path.is_dir() {
+                files.insert(path.clone(), Vec::new());
+                dirs.push(path);
+            } else {
+                files.insert(path.clone(), fs::read(&path).expect("read"));
+            }
+        }
+    }
+    files
+}
+
+const NO_ARCHIVE: &str = "--archive.detach";
+
+/// The database of an archive node SHALL not be started nor imported into without its archive, nor
+/// be deleted by an automatic reset, wherever the archive is, until the operator gives the archive
+/// up. Exporting its blocks SHALL work all the same.
+#[test]
+fn an_archive_node_is_not_run_without_its_archive() {
+    let chain = fixture("blockchain/l2-loadtest.rlp");
+    for relocated in [false, true] {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let base = dir.path().join("data");
+        let datadir = base.join(NETWORK_DIR);
+        let elsewhere = dir.path().join("elsewhere");
+        let elsewhere = elsewhere.to_str().expect("a UTF-8 path");
+        let ethrexdb = ["--storage-backend", "ethrexdb"];
+        let archive: &[&str] = if relocated {
+            &["--archive", "--archive.datadir", elsewhere]
+        } else {
+            &["--archive"]
+        };
+        let with_archive = [&ethrexdb, archive].concat();
+        assert_succeeds(&ethrex(&base, &with_archive, &["import", &chain]));
+        assert!(has_archive_read_only(&datadir).expect("read"));
+        assert_eq!(datadir.join("archive").exists(), !relocated);
+        let state = || {
+            let database = fs::read(datadir.join("ethrexdb.dat")).expect("read");
+            (durable_block(&datadir), database)
+        };
+        let before = state();
+
+        // Ports that nothing listens on, should the node get as far as to listen.
+        let node = [
+            "--syncmode",
+            "full",
+            "--p2p.disabled",
+            "--http.port",
+            "0",
+            "--authrpc.port",
+            "0",
+        ];
+        for (options, command) in [
+            (&node[..], &[][..]),
+            (&[], &["import", &chain]),
+            (&[], &["import-bench", &chain]),
+        ] {
+            let options = [&ethrexdb, options].concat();
+            assert_refused(&ethrex(&base, &options, command), NO_ARCHIVE);
+            assert!(state() == before, "{command:?} changed the database");
+        }
+
+        let exported = dir.path().join("exported.rlp");
+        let export = ["export", exported.to_str().expect("a UTF-8 path")];
+        assert_succeeds(&ethrex(&base, &ethrexdb, &export));
+        let len = |path: &Path| fs::metadata(path).expect("stat").len();
+        assert!(
+            len(&exported) > len(Path::new(&chain)),
+            "genesis and the chain"
+        );
+        let stats: &[&str] = if relocated {
+            &["--archive.datadir", elsewhere]
+        } else {
+            &[]
+        };
+        let stats = [&ethrexdb, stats].concat();
+        assert_succeeds(&ethrex(&base, &stats, &["archive", "stats"]));
+
+        // Still with its archive, whose blocks are all there.
+        assert_succeeds(&ethrex(&base, &with_archive, &["import", &chain]));
+        assert!(has_archive_read_only(&datadir).expect("read"));
+
+        let detach = [&ethrexdb[..], &["--archive.detach"]].concat();
+        assert_succeeds(&ethrex(&base, &detach, &["import", &chain]));
+        assert!(!has_archive_read_only(&datadir).expect("read"));
+        assert_succeeds(&ethrex(&base, &ethrexdb, &["import", &chain]));
+    }
+}
+
+/// `--archive.detach` SHALL not come from a configuration that a node starts with every time, and
+/// SHALL not go with `--archive`.
+#[test]
+fn detaching_an_archive_is_asked_for_each_time() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let both = ["--archive", "--archive.detach"];
+    let run = ethrex(dir.path(), &both, &["export", "/dev/null"]);
+    assert_refused(&run, "cannot be used with");
+    let help = Command::new(env!("CARGO_BIN_EXE_ethrex"))
+        .arg("--help")
+        .output()
+        .expect("run ethrex");
+    let help = String::from_utf8(help.stdout).expect("UTF-8");
+    assert!(help.contains("--archive.detach"), "{help}");
+    assert!(!help.contains("ETHREX_ARCHIVE_DETACH"), "{help}");
+}
+
+/// While a snapshot restore is not finished, nothing but the restore SHALL touch the datadir: no
+/// node, import or archive command opens it, and no reset deletes what was downloaded.
+#[test]
+fn an_unfinished_snapshot_restore_is_left_alone() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let base = dir.path().join("data");
+    let datadir = base.join(NETWORK_DIR);
+    // As left by a restore that has its bootstrap and its state, and stopped in the archive.
+    drop(Store::new(&datadir, EngineType::EthrexDbHybrid).expect("create"));
+    let journal = datadir
+        .join(SNAPSHOT_SYNC_DIR)
+        .join(SNAPSHOT_SYNC_JOURNAL_FILE);
+    for file in [
+        journal,
+        datadir.join(SNAPSHOT_SYNC_DIR).join("unpacked/000012.sst"),
+        datadir.join("archive/segments/seg-00000000-00000005/CURRENT"),
+    ] {
+        fs::create_dir_all(file.parent().expect("a directory")).expect("create");
+        fs::write(file, b"precious").expect("write");
+    }
+    let before = contents(&base);
+    let era_dir = dir.path().to_str().expect("a UTF-8 path");
+    let chain = fixture("blockchain/l2-loadtest.rlp");
+    let tip = format!("{:#x}", ethrex_common::H256::zero());
+
+    let node = ["--http.port", "0", "--authrpc.port", "0"];
+    let archive_node = [&node[..], &["--archive", "--syncmode", "full"]].concat();
+    let rocksdb_node = [&node[..], &["--storage-backend", "rocksdb"]].concat();
+    // What would reset any other datadir.
+    let resets = [
+        ("ETHREX_AUTO_RESET_ON_MISMATCH", "1"),
+        ("ETHREX_AUTO_RESET_ON_CORRUPT", "1"),
+        ("ETHREX_DATA_EPOCH", "other"),
+    ];
+    let runs: [(&[&str], &[&str]); 17] = [
+        (&node, &[]),
+        (&archive_node, &[]),
+        (&rocksdb_node, &[]),
+        (&[], &["import", &chain]),
+        (&[], &["import-bench", &chain]),
+        (&[], &["export", "/dev/null"]),
+        (&[], &["archive", "import-era1", era_dir]),
+        (
+            &[],
+            &[
+                "archive",
+                "import-era",
+                "--era1-dir",
+                era_dir,
+                "--expected-end-hash",
+                &tip,
+                "--from",
+                "0",
+                "--to",
+                "1",
+            ],
+        ),
+        (&[], &["archive", "stats"]),
+        (&[], &["archive", "verify"]),
+        (
+            &[],
+            &[
+                "archive",
+                "export-checkpoint",
+                "--block",
+                "0",
+                "--out",
+                era_dir,
+            ],
+        ),
+        (
+            &[],
+            &["archive", "backfill-join", "--backfill-datadir", era_dir],
+        ),
+        (&[], &["archive", "anchor-pivot"]),
+        (
+            &[],
+            &[
+                "archive",
+                "export-bootstrap",
+                "--output",
+                era_dir,
+                "--block",
+                "0",
+            ],
+        ),
+        (&[], &["archive", "build-tx-locator"]),
+        (
+            &[],
+            &[
+                "archive",
+                "export-history",
+                "--from-block",
+                "0",
+                "--to-block",
+                "1",
+                "--output",
+                era_dir,
+            ],
+        ),
+        (&[], &["archive", "prune-history"]),
+    ];
+    for (options, command) in runs {
+        let run = ethrex_with_env(&base, options, command, &resets);
+        assert_refused(&run, "a snapshot restore into it is not finished");
+        assert!(run.text.contains("ethrex archive snapshot-sync"));
+        assert!(contents(&base) == before, "{command:?} changed files");
+    }
+}

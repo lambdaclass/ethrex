@@ -71,7 +71,7 @@ fn chain_data_key(index: ChainDataIndex) -> Vec<u8> {
     (index as u8).encode_to_vec()
 }
 /// Resume journal filename inside [`SNAPSHOT_SYNC_DIR`].
-pub const SYNC_JOURNAL_FILE: &str = "journal.json";
+pub const SYNC_JOURNAL_FILE: &str = ethrex_storage::SNAPSHOT_SYNC_JOURNAL_FILE;
 /// Longest wait for a connection to the snapshot server.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 /// Longest wait for the next bytes of a response. A chunk that hits it is asked again.

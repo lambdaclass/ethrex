@@ -1541,6 +1541,18 @@ impl Subcommand {
             }
             None => compute_effective_datadir(&opts.datadir, &network, opts.dev),
         };
+        if matches!(
+            &self,
+            Subcommand::Import {
+                removedb: false,
+                ..
+            } | Subcommand::ImportBench {
+                removedb: false,
+                ..
+            } | Subcommand::Export { .. }
+        ) {
+            crate::labs_self_heal::refuse_unfinished_snapshot_restore(&effective_datadir)?;
+        }
 
         // For subcommands that use the store, serialize any migration from the old unsuffixed
         // datadir layout under an exclusive lock on `opts.datadir`.
