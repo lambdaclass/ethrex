@@ -150,7 +150,7 @@ pub struct RefreshStatus {
 ///
 /// Attached inside `ReadOnlyBackend` after its `inner` database field so this guard stays alive
 /// across all cloned `Store`, `Blockchain`, and escaping `StorageReadView` handles, and decrements
-/// `live_db_instances` ONLY AFTER `RocksDB::drop` / `EthrexDB::drop` has completely finished.
+/// `live_db_instances` ONLY AFTER `EthrexDB::drop` has completely finished.
 struct DbInstanceLifetimeGuard {
     counter: Arc<AtomicUsize>,
 }
@@ -629,7 +629,7 @@ fn open_read_only_snapshot(
     let head_number = latest_header.number;
 
     // Validate refresh invariants INSIDE the blocking worker so any rejected `Store` (and its
-    // RocksDB/EthrexDB handles) is destroyed off the async Tokio runtime.
+    // EthrexDB handles) is destroyed off the async Tokio runtime.
     if let Some(inv) = invariants {
         if chain_id != inv.expected_chain_id {
             return Err(ReplicaError::ChainIdMismatch {
@@ -1094,7 +1094,7 @@ mod tests {
             "superblock root-page update must change fingerprint even with identical size & mtime"
         );
 
-        // Same-size, same-mtime overwrite of active RocksDB manifest tail!
+        // Same-size, same-mtime overwrite of active history manifest tail!
         {
             let mut f = fs::OpenOptions::new().write(true).open(&manifest).unwrap();
             use std::io::Write;

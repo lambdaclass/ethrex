@@ -117,14 +117,10 @@ fn recover_address_for_sk(sk: &SecretKey) -> Address {
     signer.address()
 }
 
-async fn setup_genesis(accounts: &Vec<Address>) -> (Store, Genesis) {
-    let storage_path = tempfile::TempDir::new().unwrap();
-    if std::fs::exists(&storage_path).unwrap_or(false) {
-        std::fs::remove_dir_all(&storage_path).unwrap();
-    }
+async fn setup_genesis(accounts: &[Address], storage_path: &std::path::Path) -> (Store, Genesis) {
     let genesis_file = include_bytes!("../../fixtures/genesis/l1.json");
     let mut genesis: Genesis = serde_json::from_slice(genesis_file).unwrap();
-    let mut store = Store::new(storage_path, EngineType::RocksDB).unwrap();
+    let mut store = Store::new(storage_path, EngineType::EthrexDbPureRust).unwrap();
     for address in accounts {
         let account_info = GenesisAccount {
             code: Bytes::new(),
@@ -214,15 +210,17 @@ pub fn build_block_benchmark(c: &mut Criterion<GasMeasurement>) {
             .iter_custom(|_iters| async move {
                 let mut total_duration = Duration::from_secs(0);
                 let mut total_gas_used = 0;
+                let storage_dir = tempfile::tempdir().unwrap();
                 let (blockchain, genesis_block, store) = {
                     let accounts = read_private_keys();
-                    let addresses = accounts
+                    let addresses: Vec<_> = accounts
                         .clone()
                         .into_iter()
                         .map(|sk| recover_address_for_sk(&sk))
                         .collect();
 
-                    let (store_with_genesis, genesis) = setup_genesis(&addresses).await;
+                    let (store_with_genesis, genesis) =
+                        setup_genesis(&addresses, storage_dir.path()).await;
                     let block_chain = Blockchain::new(
                         store_with_genesis.clone(),
                         BlockchainOptions {

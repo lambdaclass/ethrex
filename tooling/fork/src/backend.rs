@@ -61,7 +61,7 @@ pub(crate) fn current_process_uid() -> Option<u32> {
 ///
 /// Implementations are strictly read-only:
 /// - [`GenesisBase`]: `< 5 ms` clean devnet with pre-funded dev accounts and CREATE2 proxy.
-/// - [`LocalStoreBase`]: `< 50 ms` zero-copy read-only mount of an EthrexDB or RocksDB datadir.
+/// - [`LocalStoreBase`]: `< 50 ms` zero-copy read-only mount of an EthrexDB datadir.
 /// - [`VerifiedRpcBase`]: Remote JSON-RPC fork with `eth_getProof` MPT verification + NVMe cache.
 pub trait ForkBaseState: Send + Sync {
     fn backend_kind(&self) -> &'static str;
@@ -292,7 +292,7 @@ impl ForkBaseState for GenesisBase {
     }
 }
 
-/// Mode 1: `< 50 ms` zero-copy read-only mount of an existing EthrexDB or RocksDB datadir.
+/// Mode 1: `< 50 ms` zero-copy read-only mount of an existing EthrexDB datadir.
 ///
 /// Opens the underlying database strictly `O_RDONLY` under `flock(LOCK_SH | LOCK_NB)`.
 /// Zero bytes are copied and zero bytes can ever be written to the datadir.
@@ -300,7 +300,6 @@ pub struct LocalStoreBase {
     store: Store,
     base_header: BlockHeader,
     chain_config: ChainConfig,
-    is_ethrexdb: bool,
 }
 
 impl LocalStoreBase {
@@ -356,53 +355,24 @@ impl LocalStoreBase {
             chain_config.chain_id = cid;
         }
 
-        #[cfg(feature = "ethrexdb")]
-        let is_ethrexdb = if let Some(db) = store.read_only_ethrexdb() {
-            let db_head = db.head_block();
-            let db_hash = H256::from(db_head.hash.0);
-            let db_root = H256::from(db_head.state_root.0);
-            if base_header.number != db_head.number
-                || computed_hash != db_hash
-                || base_header.state_root != db_root
-            {
-                return Err(ForkError::InvalidParams(format!(
-                    "EthrexDB local datadir mount only supports forking at durable head #{} ({:#x}, root {:#x}); requested block #{target_num} ({:#x}, root {:#x}) does not match",
-                    db_head.number, db_hash, db_root, computed_hash, base_header.state_root
-                )));
-            }
-            true
-        } else {
-            false
-        };
-        #[cfg(not(feature = "ethrexdb"))]
-        let is_ethrexdb = false;
-
-        if !is_ethrexdb {
-            if !store.has_state_root(base_header.state_root).map_err(|e| {
-                ForkError::Storage(format!("check state root for #{target_num}: {e}"))
-            })? {
-                return Err(ForkError::NotFound(format!(
-                    "state root {:#x} for block #{target_num} is not available in datadir {}",
-                    base_header.state_root,
-                    path.display()
-                )));
-            }
-            if base_header.number > 0
-                && store
-                    .get_block_body_by_hash_sync(computed_hash)
-                    .map_err(|e| ForkError::Storage(format!("check body for #{target_num}: {e}")))?
-                    .is_none()
-            {
-                return Err(ForkError::NotFound(format!(
-                    "block body for #{target_num} is not available in datadir {}",
-                    path.display()
-                )));
-            }
+        let db = store
+            .read_only_ethrexdb()
+            .ok_or_else(|| ForkError::Storage("missing read-only EthrexDB handle".into()))?;
+        let db_head = db.head_block();
+        let db_hash = H256::from(db_head.hash.0);
+        let db_root = H256::from(db_head.state_root.0);
+        if base_header.number != db_head.number
+            || computed_hash != db_hash
+            || base_header.state_root != db_root
+        {
+            return Err(ForkError::InvalidParams(format!(
+                "EthrexDB local datadir mount only supports forking at durable head #{} ({:#x}, root {:#x}); requested block #{target_num} ({:#x}, root {:#x}) does not match",
+                db_head.number, db_hash, db_root, computed_hash, base_header.state_root
+            )));
         }
-
         info!(
             datadir = %path.display(),
-            backend = if is_ethrexdb { "ethrexdb-readonly-lock-sh" } else { "rocksdb-readonly" },
+            backend = "ethrexdb-readonly-lock-sh",
             fork_block = base_header.number,
             fork_hash = %computed_hash,
             state_root = %base_header.state_root,
@@ -414,18 +384,13 @@ impl LocalStoreBase {
             store,
             base_header,
             chain_config,
-            is_ethrexdb,
         })
     }
 }
 
 impl ForkBaseState for LocalStoreBase {
     fn backend_kind(&self) -> &'static str {
-        if self.is_ethrexdb {
-            "ethrexdb-readonly-lock-sh"
-        } else {
-            "rocksdb-readonly"
-        }
+        "ethrexdb-readonly-lock-sh"
     }
 
     fn chain_config(&self) -> ChainConfig {
