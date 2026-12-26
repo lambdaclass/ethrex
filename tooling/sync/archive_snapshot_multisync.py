@@ -16,7 +16,9 @@ adapted for bare-metal or containerized ``ethrex archive snapshot-sync`` nodes:
        - Canonical block hash & stateRoot verification against the manifest
          (and optional external reference RPC).
        - Historical flat-state RPC matrix across genesis, fork activations,
-         segment seams, durable snapshot cut, first live block, and tip.
+         segment seams, durable snapshot cut, first live block, and tip. Every
+         value is compared with the external reference RPC or, without one, with
+         what ``eth_getProof`` proves at that block.
        - Independent pure-Python Keccak-256 + RLP + MPT cryptographic
          verification of EIP-1186 ``eth_getProof`` account & storage proofs
          plus ``keccak256(code) == codeHash``.
@@ -25,6 +27,7 @@ adapted for bare-metal or containerized ``ethrex archive snapshot-sync`` nodes:
        - Graceful ``SIGINT`` shutdown, ``ethrex archive stats`` coverage check,
          optional offline ``ethrex archive verify``, fast restart recovery, and
          post-restart historical + live proof verification.
+     A check that is due and does not run fails the gate, as a wrong answer does.
   6. Persist logs, JSON summary, append-only ``run_history.log``, and optional
      Slack notifications. On failure, preserve the datadir for post-mortem
      inspection and exit non-zero; on success, loop cleanly (unless ``--once``).
@@ -36,6 +39,7 @@ import argparse
 import contextlib
 import dataclasses
 import fcntl
+import functools
 import io
 import json
 import os
@@ -443,6 +447,20 @@ def hex_to_int(h: str) -> int:
     return int(h, 16)
 
 
+def parse_quantity(value: Any) -> int:
+    """The integer in an RPC answer that has to be one: hex digits after ``0x``."""
+    if not isinstance(value, str) or not re.fullmatch(r"0x[0-9a-fA-F]+", value):
+        raise ValueError(f"expected a hex quantity, got {value!r}")
+    return int(value, 16)
+
+
+def parse_data(value: Any) -> bytes:
+    """The bytes in an RPC answer that has to hold some, or none as ``0x``."""
+    if not isinstance(value, str) or not re.fullmatch(r"0x([0-9a-fA-F]{2})*", value):
+        raise ValueError(f"expected hex data, got {str(value)[:80]!r}")
+    return bytes.fromhex(value[2:])
+
+
 def word32_hex(v: int) -> str:
     return "0x" + v.to_bytes(32, "big").hex()
 
@@ -715,12 +733,17 @@ class ValidationReport:
     proof_checks: int = 0
     history_checks: int = 0
     reference_matches: int = 0
-    temporal_isolation_passed: bool = False
+    # None when no two blocks after Cancun could be compared.
+    temporal_isolation_passed: Optional[bool] = None
     restart_recovery_sec: Optional[float] = None
     post_restart_checks: int = 0
     archive_stats_summary: str = ""
     failures: list[str] = field(default_factory=list)
     timings_sec: dict[str, float] = field(default_factory=dict)
+
+
+def history_requested(history_profile: Optional[str]) -> bool:
+    return (history_profile or "").strip().lower() not in ("", "none", "off")
 
 
 def resolve_expected_history_segments(
@@ -735,7 +758,7 @@ def resolve_expected_history_segments(
         key=lambda s: (int(s["from_block"]), int(s["to_block"])),
     )
     prof = history_profile.strip().lower()
-    if not segs or prof in ("", "none", "off"):
+    if not segs or not history_requested(history_profile):
         return []
     if prof == "all":
         floor = 0
@@ -754,35 +777,66 @@ def resolve_expected_history_segments(
     return [s for s in segs if int(s["to_block"]) >= floor and int(s["from_block"]) <= durable_block]
 
 
+def log_payload(log: dict[str, Any]) -> tuple[str, list[str], str]:
+    return log["address"].lower(), [topic.lower() for topic in log["topics"]], log["data"].lower()
+
+
+def check_history_capability(caps: Any, name: str, expected_oldest: Optional[int]) -> None:
+    """Raise unless ``eth_capabilities`` says that `name` is served, from `expected_oldest` on."""
+    entry = caps.get(name) if isinstance(caps, dict) else None
+    if not isinstance(entry, dict):
+        raise ValueError("it is missing")
+    if entry.get("disabled") is not False:
+        raise ValueError(f"disabled={entry.get('disabled')!r} when history was requested")
+    oldest = parse_quantity(entry.get("oldestBlock"))
+    if expected_oldest is not None and oldest != expected_oldest:
+        raise ValueError(f"oldestBlock={oldest} != expected {expected_oldest}")
+
+
+def check_block_transactions(raw_block: bytes, block: dict[str, Any]) -> None:
+    """Raise unless the RLP-encoded `raw_block` is `block` and holds the transactions that its
+    header commits to."""
+    header, txs = rlp_decode(raw_block)[:2]
+    if keccak256(rlp_encode(header)) != parse_data(block["hash"]):
+        raise ValueError(f"the raw block is not block {block['hash']}")
+    # A legacy transaction is a list, any other one a string that holds its envelope.
+    payloads = [tx if isinstance(tx, bytes) else rlp_encode(tx) for tx in txs]
+    root = compute_ordered_trie_root(payloads)
+    if not root == header[4] == parse_data(block["transactionsRoot"]):
+        raise ValueError(
+            f"reconstructed transactionsRoot 0x{root.hex()} != header {block['transactionsRoot']}"
+        )
+    if len(payloads) != len(block["transactions"]):
+        raise ValueError(f"{len(payloads)} raw transactions != {len(block['transactions'])}")
+
+
 def verify_chain_history_heights(
     rpc_url: str,
     heights: list[int],
     timeout: int,
     expected_oldest: Optional[int] = None,
+    oldest_state: int = 0,
 ) -> tuple[int, list[str]]:
-    """Independently verify block bodies, receipts MPT roots, logs blooms, tx lookups,
-    eth_getLogs parity, debug_traceBlockByNumber, eth_capabilities, and EIP-4444
-    boundary refusal (`4444`) below `expected_oldest`."""
+    """Independently verify transactionsRoot, receiptsRoot, and logs blooms, tx lookups,
+    eth_getLogs parity, debug_traceBlockByNumber of one block, eth_capabilities, and EIP-4444
+    boundary refusal (`4444`) below `expected_oldest`. Ommers and withdrawals are not checked.
+    The block traced is one after `oldest_state`, since it runs on the state before it."""
     checks = 0
     failures: list[str] = []
-    traced_one = False
+    traceable: list[tuple[int, int]] = []
 
     # Verify eth_capabilities reports active history matching expected_oldest.
     try:
         caps = rpc_call(rpc_url, "eth_capabilities", [], timeout=timeout)
-        for field_name in ("blocks", "receipts", "logs", "tx"):
-            entry = caps.get(field_name, {})
-            if entry.get("disabled") is True:
-                failures.append(f"eth_capabilities.{field_name} is disabled when history was requested")
-            elif expected_oldest is not None:
-                got_oldest = hex_to_int(entry.get("oldestBlock", "0x0"))
-                if got_oldest != expected_oldest:
-                    failures.append(
-                        f"eth_capabilities.{field_name}.oldestBlock={got_oldest} != expected {expected_oldest}"
-                    )
-        checks += 1
     except Exception as exc:
-        failures.append(f"eth_capabilities check failed: {exc}")
+        caps = None
+        failures.append(f"eth_capabilities failed: {exc}")
+    for field_name in ("blocks", "receipts", "logs", "tx"):
+        try:
+            check_history_capability(caps, field_name, expected_oldest)
+            checks += 1
+        except ValueError as exc:
+            failures.append(f"eth_capabilities.{field_name}: {exc}")
 
     # Verify EIP-4444 fail-closed refusal (`4444`) strictly below `expected_oldest` (when > 1).
     if expected_oldest is not None and expected_oldest > 1:
@@ -813,7 +867,13 @@ def verify_chain_history_heights(
             if not block:
                 failures.append(f"history block {blk}: eth_getBlockByNumber returned null")
                 continue
-            txs = block.get("transactions", [])
+            txs = block["transactions"]
+            raw_block = rpc_call(rpc_url, "debug_getRawBlock", [bhex], timeout=timeout)
+            try:
+                check_block_transactions(parse_data(raw_block), block)
+                checks += 1
+            except ValueError as exc:
+                failures.append(f"history block {blk}: {exc}")
             receipts = rpc_call(rpc_url, "eth_getBlockReceipts", [bhex], timeout=timeout)
             if receipts is None or len(receipts) != len(txs):
                 failures.append(
@@ -862,30 +922,127 @@ def verify_chain_history_heights(
                 )
             else:
                 for li, (gl, el) in enumerate(zip(got_logs, all_logs)):
-                    if gl["address"].lower() != el["address"].lower() or gl["data"].lower() != el["data"].lower():
+                    if log_payload(gl) != log_payload(el):
                         failures.append(f"history block {blk} log[{li}]: eth_getLogs payload mismatch")
                         break
             checks += 1
 
-            # Verify debug_traceBlockByNumber on one non-empty historical block (proves state + body join!).
-            if not traced_one and 0 < len(txs) <= 250 and blk > 0:
-                traces = rpc_call(
-                    rpc_url,
-                    "debug_traceBlockByNumber",
-                    [bhex, {"tracer": "callTracer"}],
-                    timeout=timeout,
-                )
-                if not isinstance(traces, list) or len(traces) != len(txs):
-                    failures.append(
-                        f"history block {blk}: debug_traceBlockByNumber returned {type(traces).__name__} len != {len(txs)}"
-                    )
-                else:
-                    checks += 1
-                    traced_one = True
+            if txs and blk > oldest_state:
+                traceable.append((len(txs), blk))
         except Exception as exc:
             failures.append(f"history validation block {blk}: {exc}")
 
+    # Verify debug_traceBlockByNumber on the smallest non-empty block (proves state + body join!).
+    if traceable:
+        count, blk = min(traceable)
+        try:
+            traces = rpc_call(
+                rpc_url,
+                "debug_traceBlockByNumber",
+                [hex(blk), {"tracer": "callTracer"}],
+                timeout=timeout,
+            )
+            if not isinstance(traces, list) or len(traces) != count:
+                raise ValueError(f"returned {type(traces).__name__} len != {count}")
+            checks += 1
+        except Exception as exc:
+            failures.append(f"history block {blk}: debug_traceBlockByNumber: {exc}")
+    else:
+        failures.append(
+            f"no block was traced: none of {heights} after {oldest_state} is known to have transactions"
+        )
+
     return checks, failures
+
+
+@dataclass(frozen=True)
+class AccountState:
+    """What an account holds at a block, with the values of the storage slots asked for."""
+
+    balance: int
+    nonce: int
+    code_hash: bytes
+    storage: tuple[int, ...]
+
+
+# The same few contracts are read at every block.
+hash_of_code = functools.lru_cache(maxsize=64)(keccak256)
+
+
+def read_account(
+    url: str, block_num: int, address: str, storage_slots: list[int], timeout: int
+) -> AccountState:
+    """The account as the flat-state methods return it."""
+
+    def read(method: str, *params: str) -> Any:
+        return rpc_call(url, method, [address, *params, hex(block_num)], timeout=timeout)
+
+    return AccountState(
+        balance=parse_quantity(read("eth_getBalance")),
+        nonce=parse_quantity(read("eth_getTransactionCount")),
+        code_hash=hash_of_code(parse_data(read("eth_getCode"))),
+        storage=tuple(
+            parse_quantity(read("eth_getStorageAt", word32_hex(slot))) for slot in storage_slots
+        ),
+    )
+
+
+def prove_account(
+    rpc_url: str,
+    block_num: int,
+    header: dict[str, Any],
+    address: str,
+    storage_slots: list[int],
+    timeout: int,
+) -> AccountState:
+    """The account as ``eth_getProof`` proves it against ``header['stateRoot']``."""
+    where = f"block {block_num} {address}"
+    slot_hexes = [word32_hex(s) for s in storage_slots]
+    proof = rpc_call(rpc_url, "eth_getProof", [address, slot_hexes, hex(block_num)], timeout=timeout)
+
+    state_root = hex_to_bytes(header["stateRoot"])
+    acct_rlp = verify_mpt_proof(state_root, keccak256(hex_to_bytes(address)), proof["accountProof"])
+    proof_code_hash = parse_data(proof["codeHash"])
+    if acct_rlp is None:
+        # Cryptographically proven account absence
+        balance, nonce, storage_root, code_hash = 0, 0, EMPTY_TRIE_ROOT, EMPTY_CODE_HASH
+        if proof_code_hash == b"\x00" * 32:
+            proof_code_hash = EMPTY_CODE_HASH
+    else:
+        decoded = rlp_decode(acct_rlp)
+        if not isinstance(decoded, list) or len(decoded) != 4:
+            raise ValueError(f"{where}: invalid RLP account tuple")
+        nonce, balance = (int.from_bytes(field, "big") for field in decoded[:2])
+        storage_root, code_hash = decoded[2:]
+        if storage_root != parse_data(proof["storageHash"]):
+            raise ValueError(f"{where}: MPT storageRoot != proof storageHash")
+    if (balance, nonce) != (parse_quantity(proof["balance"]), parse_quantity(proof["nonce"])):
+        raise ValueError(f"{where}: MPT balance or nonce != those of the proof")
+    if code_hash != proof_code_hash:
+        raise ValueError(f"{where}: MPT codeHash != proof codeHash")
+
+    storage = []
+    for idx, slot in enumerate(storage_slots):
+        sp = proof["storageProof"][idx]
+        if parse_quantity(sp["key"]) != slot:
+            raise ValueError(f"{where}: storageProof key mismatch")
+        val_rlp = verify_mpt_proof(storage_root, keccak256(slot.to_bytes(32, "big")), sp["proof"])
+        value = 0 if val_rlp is None else int.from_bytes(rlp_decode(val_rlp), "big")
+        if value != parse_quantity(sp["value"]):
+            raise ValueError(f"{where} slot {slot}: proven={value} proof_val={sp['value']}")
+        storage.append(value)
+    return AccountState(balance, nonce, code_hash, tuple(storage))
+
+
+def check_same_account(got: AccountState, expected: AccountState, source: str) -> None:
+    """Raise unless both are the same, naming what differs from what `source` has."""
+    differ = [
+        f"{name}: {getattr(got, name)!r} != {getattr(expected, name)!r}"
+        for name in ("balance", "nonce", "code_hash", "storage")
+        if getattr(got, name) != getattr(expected, name)
+    ]
+    if differ:
+        raise ValueError(f"mismatch vs {source}: {'; '.join(differ)}")
 
 
 def verify_account_and_storage_proof(
@@ -897,95 +1054,16 @@ def verify_account_and_storage_proof(
     timeout: int = 120,
     reference_rpc: Optional[str] = None,
 ) -> tuple[int, int]:
-    """Run ``eth_getProof`` + ``eth_getBalance`` + ``eth_getCode`` and independently
-    verify the MPT account proof, storage proofs, and bytecode Keccak hash against
-    ``header['stateRoot']``. Returns ``(proof_checks, ref_matches)``."""
-    bhex = hex(block_num)
-    slot_hexes = [word32_hex(s) for s in storage_slots]
-    proof = rpc_call(rpc_url, "eth_getProof", [address, slot_hexes, bhex], timeout=timeout)
-    bal = rpc_call(rpc_url, "eth_getBalance", [address, bhex], timeout=timeout)
-    nonce_rpc = rpc_call(rpc_url, "eth_getTransactionCount", [address, bhex], timeout=timeout)
-    code_hex = rpc_call(rpc_url, "eth_getCode", [address, bhex], timeout=timeout)
-    code_bytes = hex_to_bytes(code_hex)
-
-    state_root = hex_to_bytes(header["stateRoot"])
-    acct_key_hash = keccak256(hex_to_bytes(address))
-    acct_rlp = verify_mpt_proof(state_root, acct_key_hash, proof["accountProof"])
-
-    proof_balance = hex_to_int(proof["balance"])
-    proof_nonce = hex_to_int(proof["nonce"])
-    proof_storage_hash = hex_to_bytes(proof["storageHash"])
-    proof_code_hash = hex_to_bytes(proof["codeHash"])
-
-    if proof_balance != hex_to_int(bal):
-        raise ValueError(
-            f"block {block_num} {address}: balance mismatch proof={proof_balance} rpc={hex_to_int(bal)}"
-        )
-    if proof_nonce != hex_to_int(nonce_rpc):
-        raise ValueError(
-            f"block {block_num} {address}: nonce mismatch proof={proof_nonce} rpc={hex_to_int(nonce_rpc)}"
-        )
-
-    if acct_rlp is None:
-        # Cryptographically proven account absence
-        if proof_balance != 0 or proof_nonce != 0 or code_bytes != b"":
-            raise ValueError(
-                f"block {block_num} {address}: exclusion proof returned for non-empty account"
-            )
-        if proof_code_hash not in (EMPTY_CODE_HASH, b"\x00" * 32):
-            raise ValueError(
-                f"block {block_num} {address}: unexpected codeHash on absent account"
-            )
-        storage_root = EMPTY_TRIE_ROOT
-    else:
-        decoded = rlp_decode(acct_rlp)
-        if not isinstance(decoded, list) or len(decoded) != 4:
-            raise ValueError(f"block {block_num} {address}: invalid RLP account tuple")
-        d_nonce, d_bal, d_sroot, d_chash = decoded
-        if int.from_bytes(d_nonce, "big") != proof_nonce:
-            raise ValueError(f"block {block_num} {address}: MPT nonce != proof nonce")
-        if int.from_bytes(d_bal, "big") != proof_balance:
-            raise ValueError(f"block {block_num} {address}: MPT balance != proof balance")
-        if d_sroot != proof_storage_hash:
-            raise ValueError(f"block {block_num} {address}: MPT storageRoot != proof storageHash")
-        if d_chash != proof_code_hash:
-            raise ValueError(f"block {block_num} {address}: MPT codeHash != proof codeHash")
-        actual_code_hash = keccak256(code_bytes)
-        if actual_code_hash != d_chash:
-            raise ValueError(
-                f"block {block_num} {address}: keccak256(eth_getCode)={actual_code_hash.hex()} "
-                f"!= MPT codeHash={d_chash.hex()}"
-            )
-        storage_root = d_sroot
-
-    checks = 1
-    for idx, slot in enumerate(storage_slots):
-        sp = proof["storageProof"][idx]
-        if hex_to_int(sp["key"]) != slot:
-            raise ValueError(f"block {block_num} {address}: storageProof key mismatch")
-        val_rlp = verify_mpt_proof(storage_root, keccak256(slot.to_bytes(32, "big")), sp["proof"])
-        proven_val = 0 if val_rlp is None else int.from_bytes(rlp_decode(val_rlp), "big")
-        reported_val = hex_to_int(sp["value"])
-        rpc_stor = hex_to_int(rpc_call(rpc_url, "eth_getStorageAt", [address, word32_hex(slot), bhex], timeout=timeout))
-        if proven_val != reported_val or proven_val != rpc_stor:
-            raise ValueError(
-                f"block {block_num} {address} slot {slot}: proven={proven_val} "
-                f"proof_val={reported_val} rpc={rpc_stor}"
-            )
-        checks += 1
-
-    ref_matches = 0
+    """Verify the ``eth_getProof`` of an account, its storage slots and its code against
+    ``header['stateRoot']``, and that the flat-state methods, and those of `reference_rpc`, return
+    what it proves. Returns ``(proof_checks, ref_matches)``."""
+    proven = prove_account(rpc_url, block_num, header, address, storage_slots, timeout)
+    flat = read_account(rpc_url, block_num, address, storage_slots, timeout)
+    check_same_account(flat, proven, "the proof")
     if reference_rpc:
-        ref_bal = rpc_call(reference_rpc, "eth_getBalance", [address, bhex], timeout=timeout)
-        ref_nonce = rpc_call(reference_rpc, "eth_getTransactionCount", [address, bhex], timeout=timeout)
-        if hex_to_int(ref_bal) != proof_balance or hex_to_int(ref_nonce) != proof_nonce:
-            raise ValueError(
-                f"block {block_num} {address}: mismatch vs reference RPC "
-                f"(local bal={proof_balance} nonce={proof_nonce}, ref bal={ref_bal} nonce={ref_nonce})"
-            )
-        ref_matches += 1
-
-    return checks, ref_matches
+        reference = read_account(reference_rpc, block_num, address, storage_slots, timeout)
+        check_same_account(proven, reference, "reference RPC")
+    return 1 + len(storage_slots), int(bool(reference_rpc))
 
 
 def run_live_validation_gate(
@@ -1061,7 +1139,14 @@ def run_live_validation_gate(
         max_proof_heights=max_proof_heights,
     )
     accounts = canonical_accounts_for_network(network)
-    cancun_block = NETWORK_CANCUN_BLOCK.get(network.lower(), 0)
+    cancun_block = NETWORK_CANCUN_BLOCK.get(
+        network.lower(), int(manifest.get("forks", {}).get("cancun", 0))
+    )
+    # The first block that writes to the EIP-4788 contract: the genesis block calls none.
+    first_beacon_root = max(cancun_block, 1)
+
+    def beacon_root_slot(header: dict[str, Any]) -> int:
+        return parse_quantity(header["timestamp"]) % 8191 + 8191
 
     # 2. Historical flat-state matrix across all selected heights
     t1 = time.monotonic()
@@ -1073,33 +1158,35 @@ def run_live_validation_gate(
             rep.failures.append(f"flat header {blk}: {exc}")
             continue
         for acct in accounts:
-            addr = acct["address"]
+            addr, slots = acct["address"], acct["storage_slots"]
             try:
-                _ = rpc_call(rpc_url, "eth_getBalance", [addr, bhex], timeout=rpc_timeout)
-                _ = rpc_call(rpc_url, "eth_getTransactionCount", [addr, bhex], timeout=rpc_timeout)
-                code = rpc_call(rpc_url, "eth_getCode", [addr, bhex], timeout=rpc_timeout)
+                flat = read_account(rpc_url, blk, addr, slots, rpc_timeout)
+                if reference_rpc:
+                    expected_state = read_account(reference_rpc, blk, addr, slots, rpc_timeout)
+                    check_same_account(flat, expected_state, "reference RPC")
+                    rep.reference_matches += 1
+                else:
+                    expected_state = prove_account(rpc_url, blk, hdr, addr, slots, rpc_timeout)
+                    check_same_account(flat, expected_state, "the proof")
                 min_code_blk = acct.get("min_code_block")
-                if min_code_blk is not None and blk >= min_code_blk and len(hex_to_bytes(code)) == 0:
-                    rep.failures.append(f"block {blk} {acct['label']}: expected non-empty contract code")
-                rep.flat_state_checks += 3
-                for slot in acct["storage_slots"]:
-                    _ = rpc_call(rpc_url, "eth_getStorageAt", [addr, word32_hex(slot), bhex], timeout=rpc_timeout)
-                    rep.flat_state_checks += 1
+                if min_code_blk is not None and blk >= min_code_blk and flat.code_hash == EMPTY_CODE_HASH:
+                    raise ValueError("expected non-empty contract code")
+                rep.flat_state_checks += 3 + len(slots)
             except Exception as exc:
                 rep.failures.append(f"flat state block {blk} {acct['label']}: {exc}")
 
         # EIP-4788 live beacon roots eth_call + storage check post-Cancun
-        if blk >= cancun_block and hdr.get("parentBeaconBlockRoot"):
+        if blk >= first_beacon_root:
             try:
-                ts = hex_to_int(hdr["timestamp"])
-                slot = (ts % 8191) + 8191
-                expected = hex_to_bytes(hdr["parentBeaconBlockRoot"])
-                stor = hex_to_bytes(rpc_call(rpc_url, "eth_getStorageAt", [MAINNET_BEACON_ROOTS, hex(slot), bhex], timeout=rpc_timeout))
-                call_out = hex_to_bytes(rpc_call(rpc_url, "eth_call", [{"to": MAINNET_BEACON_ROOTS, "data": word32_hex(ts)}, bhex], timeout=rpc_timeout))
-                if stor != expected:
-                    rep.failures.append(f"block {blk} EIP-4788 storage != parentBeaconBlockRoot")
-                if call_out != expected:
-                    rep.failures.append(f"block {blk} EIP-4788 eth_call != parentBeaconBlockRoot")
+                expected = parse_data(hdr.get("parentBeaconBlockRoot"))
+                slot = hex(beacon_root_slot(hdr))
+                call = {"to": MAINNET_BEACON_ROOTS, "data": word32_hex(parse_quantity(hdr["timestamp"]))}
+                stor = rpc_call(rpc_url, "eth_getStorageAt", [MAINNET_BEACON_ROOTS, slot, bhex], timeout=rpc_timeout)
+                if parse_data(stor) != expected:
+                    raise ValueError("storage != parentBeaconBlockRoot")
+                call_out = rpc_call(rpc_url, "eth_call", [call, bhex], timeout=rpc_timeout)
+                if parse_data(call_out) != expected:
+                    raise ValueError("eth_call != parentBeaconBlockRoot")
                 rep.flat_state_checks += 2
             except Exception as exc:
                 rep.failures.append(f"block {blk} EIP-4788 check failed: {exc}")
@@ -1118,19 +1205,15 @@ def run_live_validation_gate(
         proof_targets: list[tuple[str, list[int]]] = []
         if network.lower() == "mainnet":
             proof_targets.append((MAINNET_VITALIK, []))
-            if blk >= cancun_block and hdr.get("parentBeaconBlockRoot"):
-                ts = hex_to_int(hdr["timestamp"])
-                slot = (ts % 8191) + 8191
-                proof_targets.append((MAINNET_BEACON_ROOTS, [slot]))
+            if blk >= first_beacon_root:
+                proof_targets.append((MAINNET_BEACON_ROOTS, [beacon_root_slot(hdr)]))
             elif blk >= 11_184_524:
                 proof_targets.append((MAINNET_DEPOSIT, [0]))
             else:
                 proof_targets.append((MAINNET_EF, []))
         else:
-            if blk >= cancun_block and hdr.get("parentBeaconBlockRoot"):
-                ts = hex_to_int(hdr["timestamp"])
-                slot = (ts % 8191) + 8191
-                proof_targets.append((MAINNET_BEACON_ROOTS, [slot]))
+            if blk >= first_beacon_root:
+                proof_targets.append((MAINNET_BEACON_ROOTS, [beacon_root_slot(hdr)]))
             else:
                 proof_targets.append(("0x0000000000000000000000000000000000000000", []))
 
@@ -1154,33 +1237,29 @@ def run_live_validation_gate(
     # 4. Negative temporal isolation check across durable cut or tip
     t3 = time.monotonic()
     iso_base = durable_block if durable_block + 1 <= live_tip else max(from_block, live_tip - 1)
-    if iso_base >= cancun_block and iso_base + 1 <= live_tip:
+    if first_beacon_root <= iso_base + 1 <= live_tip:
+        rep.temporal_isolation_passed = False
         try:
             hdr_next = fetch_header_via_rpc(rpc_url, iso_base + 1, timeout=rpc_timeout)
-            if hdr_next.get("parentBeaconBlockRoot"):
-                ts_next = hex_to_int(hdr_next["timestamp"])
-                slot_next = (ts_next % 8191) + 8191
-                v_prev = rpc_call(rpc_url, "eth_getStorageAt", [MAINNET_BEACON_ROOTS, hex(slot_next), hex(iso_base)], timeout=rpc_timeout)
-                v_next = rpc_call(rpc_url, "eth_getStorageAt", [MAINNET_BEACON_ROOTS, hex(slot_next), hex(iso_base + 1)], timeout=rpc_timeout)
-                expected_next = hex_to_bytes(hdr_next["parentBeaconBlockRoot"])
-                if v_prev.lower() == v_next.lower():
-                    rep.failures.append(
-                        f"temporal isolation failed at {iso_base}->{iso_base+1}: slot {slot_next} identical ({v_prev})"
-                    )
-                elif hex_to_bytes(v_next) != expected_next:
-                    rep.failures.append(
-                        f"temporal isolation value mismatch at {iso_base+1}: {v_next} != {hdr_next['parentBeaconBlockRoot']}"
-                    )
-                else:
-                    rep.temporal_isolation_passed = True
+            expected_next = parse_data(hdr_next.get("parentBeaconBlockRoot"))
+            slot = hex(beacon_root_slot(hdr_next))
+            v_prev, v_next = (
+                parse_data(rpc_call(rpc_url, "eth_getStorageAt", [MAINNET_BEACON_ROOTS, slot, hex(b)], timeout=rpc_timeout))
+                for b in (iso_base, iso_base + 1)
+            )
+            if v_prev == v_next:
+                raise ValueError(f"slot {slot} identical (0x{v_prev.hex()})")
+            if v_next != expected_next:
+                raise ValueError(f"0x{v_next.hex()} != {hdr_next['parentBeaconBlockRoot']}")
+            rep.temporal_isolation_passed = True
         except Exception as exc:
-            rep.failures.append(f"temporal isolation check failed: {exc}")
-    else:
-        rep.temporal_isolation_passed = True
+            rep.failures.append(f"temporal isolation failed at {iso_base}->{iso_base + 1}: {exc}")
     rep.timings_sec["temporal_isolation"] = round(time.monotonic() - t3, 3)
 
     # 5. Chain History cryptographic validation (when history was requested/mounted)
     selected_history_segs = resolve_expected_history_segments(manifest, durable_block, history_profile)
+    if not selected_history_segs and history_requested(history_profile):
+        rep.failures.append(f"history {history_profile!r} was requested, but no segment of the manifest has any of it")
     if selected_history_segs:
         expected_oldest = int(selected_history_segs[0]["from_block"])
         # Collect boundary heights across mounted history segments (first 2, mid, last 2) + durable cut + live tip.
@@ -1200,16 +1279,46 @@ def run_live_validation_gate(
             hist_heights,
             timeout=rpc_timeout,
             expected_oldest=expected_oldest,
+            oldest_state=from_block,
         )
         rep.history_checks += hc
         rep.failures.extend(hfail)
         rep.timings_sec["chain_history"] = round(time.monotonic() - t4, 3)
 
+    for name in ("anchor_checks", "flat_state_checks", "proof_checks"):
+        if getattr(rep, name) == 0:
+            rep.failures.append(f"no {name} passed")
     rep.timings_sec["total_live_validation"] = round(time.monotonic() - t_total, 3)
     # These are printed, logged and posted, and errors can quote the URL, which can hold a key.
     rep.failures = [redact(failure, url_secrets(reference_rpc)) for failure in rep.failures]
     rep.passed = len(rep.failures) == 0
     return rep
+
+
+def check_archive_coverage(stats: str, from_block: int, durable_block: int) -> str:
+    """The archived blocks that ``ethrex archive stats`` prints. Raise unless they go from
+    `from_block`, or before it, to the last block whose state is on disk, and that is not below
+    the snapshot's."""
+    def numbers(pattern: str) -> Optional[list[int]]:
+        found = re.findall(pattern, stats, re.MULTILINE)
+        if len(found) > 1:
+            raise ValueError(f"archive stats has more than one line like {pattern!r}")
+        return [int(number) for number in re.findall(r"\d+", found[0])] if found else None
+
+    archived = numbers(r"^archived blocks +(\d+\.\.=\d+)$")
+    if archived is None:
+        # With no block archived yet, it serves the one it starts from.
+        archived = numbers(r"^archived blocks +none yet; serves from block (\d+)$")
+    edge = numbers(r"^disk edge block +(\d+)$")
+    if archived is None or edge is None:
+        raise ValueError("archive stats does not tell the archived blocks or the disk edge block")
+    lowest, highest, edge = archived[0], archived[-1], edge[0]
+    if lowest > from_block or highest < edge or edge < durable_block:
+        raise ValueError(
+            f"archive has blocks {lowest}..={highest} with the state of block {edge} on disk, "
+            f"expected from {from_block} at most, to that block, and it to be {durable_block} at least"
+        )
+    return f"{lowest}..={highest}"
 
 
 # ---------------------------------------------------------------------------
@@ -1689,6 +1798,7 @@ def run_single_cycle(
             val.archive_stats_summary = " | ".join(
                 line.strip() for line in stats_out.splitlines() if line.strip()
             )[:400]
+            check_archive_coverage(stats_out, effective_from, durable_block)
         except Exception as exc:
             val.failures.append(f"archive stats failed: {exc}")
             val.passed = False
@@ -2033,6 +2143,397 @@ class DatadirTest(unittest.TestCase):
         self.assertEqual(os.listdir(self.datadir), [MARKER_NAME])
 
 
+class StubNode:
+    """A chain of a few blocks and the answers of an archive node that has it, proofs included."""
+
+    SEAM, DURABLE, TIP = 5, 10, 12
+    ZERO = "0x" + "00" * 20
+    CODE = b"\x60\x00"
+
+    def __init__(self) -> None:
+        self.blocks: list[dict[str, Any]] = []
+        self.raw_blocks: list[bytes] = []
+        self.receipts: list[list[dict[str, Any]]] = []
+        # Of each block: the accounts, as nonce, balance, storage and code; and its state trie.
+        self.states: list[dict[str, tuple[int, int, dict[int, int], bytes]]] = []
+        self.tries: list[tuple[bytes, list[str]]] = []
+        for number in range(self.TIP + 1):
+            self.add_block(number)
+        forks = {"genesis": 0, "cancun": 0}
+        segments = [self.boundary(0, self.SEAM), self.boundary(self.SEAM, self.DURABLE)]
+        self.manifest = {
+            "forks": forks,
+            "archive_segments": segments,
+            "state_snapshots": [self.boundary(0, self.DURABLE)],
+            "chain_history_segments": [
+                {"from_block": 0, "to_block": self.SEAM},
+                {"from_block": self.SEAM + 1, "to_block": self.DURABLE},
+            ],
+        }
+
+    @staticmethod
+    def trie(values: dict[bytes, bytes]) -> tuple[bytes, list[str]]:
+        """The root of a trie of `values` by hashed key and all of its nodes, which are a proof of
+        any key. It has a branch for every nibble that a trie would have an extension for."""
+        nodes: list[str] = []
+
+        def add(entries: list[tuple[list[int], bytes]], depth: int) -> bytes:
+            if len(entries) == 1:
+                node = [_pack_compact(entries[0][0][depth:], True), entries[0][1]]
+            else:
+                split = [[e for e in entries if e[0][depth] == nibble] for nibble in range(16)]
+                node = [add(part, depth + 1) if part else b"" for part in split] + [b""]
+            encoded = rlp_encode(node)
+            nodes.append("0x" + encoded.hex())
+            return keccak256(encoded)
+
+        entries = [(_to_nibbles(key), value) for key, value in values.items()]
+        return (add(entries, 0), nodes) if entries else (EMPTY_TRIE_ROOT, [])
+
+    def storage_trie(self, storage: dict[int, int]) -> tuple[bytes, list[str]]:
+        return self.trie(
+            {keccak256(slot.to_bytes(32, "big")): rlp_encode(_rlp_encode_int(v)) for slot, v in storage.items()}
+        )
+
+    def boundary(self, first: int, last: int) -> dict[str, Any]:
+        block = self.blocks[last]
+        return {
+            "from_block": first,
+            "to_block": last,
+            "block_hash": block["hash"],
+            "state_root": block["stateRoot"],
+        }
+
+    def add_block(self, number: int) -> None:
+        timestamp = 1_000 + 12 * number
+        beacon_root = keccak256(b"beacon root %d" % number) if number else bytes(32)
+        storage = dict(self.states[-1][MAINNET_BEACON_ROOTS][2]) if number else {}
+        if number:
+            storage[timestamp % 8191 + 8191] = int.from_bytes(beacon_root, "big")
+        state = {
+            MAINNET_BEACON_ROOTS: (1, 0, storage, self.CODE),
+            self.ZERO: (0, 1_000 + number, {}, b""),
+        }
+        accounts = {
+            keccak256(hex_to_bytes(address)): rlp_encode(
+                [_rlp_encode_int(nonce), _rlp_encode_int(balance), self.storage_trie(slots)[0], keccak256(code)]
+            )
+            for address, (nonce, balance, slots, code) in state.items()
+        }
+        self.states.append(state)
+        self.tries.append(self.trie(accounts))
+
+        # A legacy transaction and one with an envelope; the genesis block has none.
+        filler = [_rlp_encode_int(number), b"\x11" * 40]
+        txs = [filler, b"\x02" + rlp_encode(filler)] if number else []
+        payloads = [tx if isinstance(tx, bytes) else rlp_encode(tx) for tx in txs]
+        receipts = []
+        for index in range(len(txs)):
+            topics = ["0x" + keccak256(b"%d %d" % (number, index)).hex()]
+            logs = [{"address": "0x" + "aa" * 20, "topics": topics, "data": "0x01"}]
+            receipts.append(
+                {
+                    "type": hex(2 * index),
+                    "status": "0x1",
+                    "cumulativeGasUsed": hex(21_000 * (index + 1)),
+                    "logsBloom": "0x" + compute_logs_bloom(logs).hex(),
+                    "logs": logs,
+                    "transactionIndex": hex(index),
+                }
+            )
+        bloom = compute_logs_bloom([log for receipt in receipts for log in receipt["logs"]])
+        roots = [
+            self.tries[number][0],
+            compute_ordered_trie_root(payloads),
+            compute_ordered_trie_root([encode_rpc_receipt_consensus(r) for r in receipts]),
+        ]
+        header = [bytes(32), keccak256(b"\xc0"), bytes(20), *roots, bloom, b""]
+        header += [_rlp_encode_int(n) for n in (number, 30_000_000, 0, timestamp)]
+        header += [b"", bytes(32), bytes(8), beacon_root]
+        block_hash = "0x" + keccak256(rlp_encode(header)).hex()
+        for receipt in receipts:
+            receipt["blockHash"] = block_hash
+        self.receipts.append(receipts)
+        self.raw_blocks.append(rlp_encode([header, txs, []]))
+        names = ("stateRoot", "transactionsRoot", "receiptsRoot")
+        self.blocks.append(
+            {
+                "hash": block_hash,
+                "number": hex(number),
+                "timestamp": hex(timestamp),
+                "logsBloom": "0x" + bloom.hex(),
+                "parentBeaconBlockRoot": "0x" + beacon_root.hex(),
+                "transactions": [
+                    {
+                        "hash": "0x" + keccak256(payload).hex(),
+                        "blockHash": block_hash,
+                        "transactionIndex": hex(index),
+                    }
+                    for index, payload in enumerate(payloads)
+                ],
+                **{name: "0x" + root.hex() for name, root in zip(names, roots)},
+            }
+        )
+
+    def answer(self, method: str, params: list[Any]) -> Any:
+        if method == "eth_capabilities":
+            served = {"disabled": False, "oldestBlock": "0x0"}
+            return {name: dict(served) for name in ("blocks", "receipts", "logs", "tx", "state")}
+        if method in ("eth_getTransactionByHash", "eth_getTransactionReceipt"):
+            for block, receipts in zip(self.blocks, self.receipts):
+                for tx, receipt in zip(block["transactions"], receipts):
+                    if tx["hash"] == params[0]:
+                        return tx if method == "eth_getTransactionByHash" else receipt
+            return None
+        if method == "eth_getLogs":
+            receipts = self.receipts[hex_to_int(params[0]["fromBlock"])]
+            return [log for receipt in receipts for log in receipt["logs"]]
+        if method == "eth_call":
+            number, timestamp = hex_to_int(params[1]), hex_to_int(params[0]["data"])
+            storage = self.states[number][MAINNET_BEACON_ROOTS][2]
+            return word32_hex(storage[timestamp % 8191 + 8191])
+        if method in ("eth_getHeaderByNumber", "eth_getBlockByNumber"):
+            return self.blocks[hex_to_int(params[0])]
+        if method == "eth_getBlockReceipts":
+            return self.receipts[hex_to_int(params[0])]
+        if method == "debug_getRawBlock":
+            return "0x" + self.raw_blocks[hex_to_int(params[0])].hex()
+        if method == "debug_traceBlockByNumber":
+            return [{} for _ in self.receipts[hex_to_int(params[0])]]
+
+        address, number = params[0], hex_to_int(params[-1])
+        nonce, balance, storage, code = self.states[number][address]
+        if method == "eth_getBalance":
+            return hex(balance)
+        if method == "eth_getTransactionCount":
+            return hex(nonce)
+        if method == "eth_getCode":
+            return "0x" + code.hex()
+        if method == "eth_getStorageAt":
+            return word32_hex(storage.get(hex_to_int(params[1]), 0))
+        assert method == "eth_getProof", method
+        root, nodes = self.storage_trie(storage)
+        return {
+            "accountProof": self.tries[number][1],
+            "balance": hex(balance),
+            "nonce": hex(nonce),
+            "codeHash": "0x" + keccak256(code).hex(),
+            "storageHash": "0x" + root.hex(),
+            "storageProof": [
+                {"key": slot, "value": hex(storage.get(hex_to_int(slot), 0)), "proof": nodes}
+                for slot in params[1]
+            ],
+        }
+
+
+class GateTest(unittest.TestCase):
+    """The validation gate against a node whose answers are all right but for one."""
+
+    NODE, REFERENCE = "http://node", "http://reference"
+    AFTER_SEAM = StubNode.SEAM + 1
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        # The same few nodes and codes are hashed for every answer that is changed.
+        hashing = unittest.mock.patch.object(
+            sys.modules[__name__], "keccak256", functools.lru_cache(maxsize=None)(keccak256)
+        )
+        hashing.start()
+        cls.addClassCleanup(hashing.stop)
+        cls.stub = StubNode()
+
+    def with_answers(self, *changes: tuple[str, Any, Any]) -> Any:
+        """Changes are a method, the block or the server it is asked about, or None for all, and
+        what is answered instead: a value, or a function of the right answer."""
+
+        def rpc(url: str, method: str, params: Optional[list[Any]] = None, timeout: int = 0) -> Any:
+            answer = json.loads(json.dumps(self.stub.answer(method, params or [])))
+            # The block is the first or the last parameter, never one in between.
+            ends = (params[0], params[-1]) if params else ()
+            blocks = [int(end, 16) for end in ends if isinstance(end, str) and len(end) < 20]
+            for changed, where, new in changes:
+                # A wrong answer about one block is the node's, never the reference's.
+                here = where in (None, url) or (url == self.NODE and where in blocks)
+                if changed == method and here:
+                    answer = new(answer) if callable(new) else new
+            return answer
+
+        return unittest.mock.patch.object(sys.modules[__name__], "rpc_call", rpc)
+
+    def gate(self, *changes: tuple[str, Any, Any], **options: Any) -> ValidationReport:
+        accounts = canonical_accounts_for_network("hoodi")
+        accounts[0]["storage_slots"] = [1_012 % 8191 + 8191]
+        with (
+            self.with_answers(*changes),
+            unittest.mock.patch.object(
+                sys.modules[__name__], "canonical_accounts_for_network", lambda _network: accounts
+            ),
+        ):
+            return run_live_validation_gate(
+                **{
+                    "rpc_url": self.NODE,
+                    "network": "hoodi",
+                    "manifest": self.stub.manifest,
+                    "durable_block": StubNode.DURABLE,
+                    "live_tip": StubNode.TIP,
+                    "stride": 4,
+                    "history_profile": "all",
+                    **options,
+                }
+            )
+
+    def assert_fails(self, report: ValidationReport, reason: str) -> None:
+        self.assertFalse(report.passed)
+        self.assertTrue(report.failures)
+        for failure in report.failures:
+            self.assertRegex(failure, reason)
+
+    def test_right_answers_pass_and_every_value_is_counted(self) -> None:
+        flat, proofs = build_validation_heights(self.stub.manifest, StubNode.DURABLE, StubNode.TIP, 4)
+        self.assertIn(self.AFTER_SEAM, flat)
+        self.assertNotIn(self.AFTER_SEAM, proofs)
+        for reference in (None, self.REFERENCE):
+            report = self.gate(reference_rpc=reference)
+            self.assertEqual((report.failures, report.passed), ([], True))
+            self.assertIs(report.temporal_isolation_passed, True)
+            # Two accounts, one with a slot, and the beacon root but at the genesis block.
+            self.assertEqual(report.flat_state_checks, len(flat) * 7 + (len(flat) - 1) * 2)
+            self.assertEqual(report.anchor_checks, 3)
+            self.assertGreater(report.history_checks, 0)
+            self.assertEqual(report.reference_matches > 0, reference is not None)
+
+    def test_a_wrong_or_missing_value_next_to_a_seam_fails(self) -> None:
+        where = f"^flat state block {self.AFTER_SEAM} "
+        values = {
+            "eth_getBalance": ("0x7", None, "", "0x", "7", 7, "wrong"),
+            "eth_getTransactionCount": ("0x7", None, "0x"),
+            "eth_getCode": ("0x6001", None, "0x600", "6000"),
+        }
+        right = self.gate().flat_state_checks
+        for reference in (None, self.REFERENCE):
+            for method, wrong in values.items():
+                for value in wrong:
+                    with self.subTest(reference=reference, method=method, value=value):
+                        report = self.gate((method, self.AFTER_SEAM, value), reference_rpc=reference)
+                        self.assert_fails(report, where)
+                        self.assertEqual(len(report.failures), 2)
+                        self.assertEqual(report.flat_state_checks, right - 7)
+            for value in (word32_hex(7), None, "0x"):
+                with self.subTest(reference=reference, storage=value):
+                    report = self.gate(("eth_getStorageAt", self.AFTER_SEAM, value), reference_rpc=reference)
+                    self.assert_fails(report, f"^(flat state )?block {self.AFTER_SEAM} ")
+
+    def test_a_reference_that_does_not_answer_fails(self) -> None:
+        report = self.gate(("eth_getBalance", self.REFERENCE, None), reference_rpc=self.REFERENCE)
+        self.assert_fails(report, "expected a hex quantity, got None|^no (flat_state|proof)_checks passed$")
+
+    def test_a_check_that_is_due_and_does_not_run_fails(self) -> None:
+        without_root = {**self.stub.blocks[StubNode.DURABLE + 1]}
+        del without_root["parentBeaconBlockRoot"]
+        report = self.gate(("eth_getHeaderByNumber", StubNode.DURABLE + 1, without_root))
+        self.assert_fails(report, "^temporal isolation failed at 10->11|^block 11 EIP-4788 check failed")
+        self.assertIs(report.temporal_isolation_passed, False)
+        self.assertEqual(len(report.failures), 2)
+
+        manifest = {**self.stub.manifest, "chain_history_segments": []}
+        for profile in ("all", "cl-window", "2epochs", "from-fork:cancun"):
+            with self.subTest(profile=profile):
+                report = self.gate(manifest=manifest, history_profile=profile)
+                self.assert_fails(report, f"^history '{profile}' was requested, but no segment")
+        self.assertTrue(self.gate(manifest=manifest, history_profile="none").passed)
+
+        manifest = {**self.stub.manifest, "state_snapshots": [], "archive_segments": []}
+        self.assert_fails(self.gate(manifest=manifest), "^no anchor_checks passed$")
+
+    def test_isolation_is_not_claimed_where_it_cannot_be_checked(self) -> None:
+        tip = StubNode.DURABLE
+        report = self.gate(from_block=tip, live_tip=tip, history_profile="none")
+        self.assertEqual((report.failures, report.passed), ([], True))
+        self.assertIsNone(report.temporal_isolation_passed)
+
+    def test_history_without_a_trace_fails(self) -> None:
+        self.assert_fails(self.gate(("debug_traceBlockByNumber", None, None)), "debug_traceBlockByNumber: ")
+        self.assert_fails(self.gate(("debug_traceBlockByNumber", None, [{}])), "debug_traceBlockByNumber: ")
+        with self.with_answers():
+            checks, failures = verify_chain_history_heights(self.NODE, [0], timeout=1, expected_oldest=0)
+            self.assertGreater(checks, 0)
+            self.assertEqual(len(failures), 1)
+            self.assertRegex(failures[0], "^no block was traced")
+            # Nothing is known of the state that the oldest block runs on.
+            _, failures = verify_chain_history_heights(self.NODE, [6], timeout=1, oldest_state=6)
+            self.assertRegex(failures[0], "^no block was traced")
+            _, failures = verify_chain_history_heights(self.NODE, [6, 7], timeout=1, oldest_state=6)
+            self.assertEqual(failures, [])
+
+    def test_a_capability_that_is_missing_fails_although_history_starts_at_genesis(self) -> None:
+        for name in ("blocks", "receipts", "logs", "tx"):
+            for entry in (
+                ...,
+                None,
+                {},
+                {"disabled": False},
+                {"oldestBlock": "0x0"},
+                {"disabled": True, "oldestBlock": "0x0"},
+                {"disabled": False, "oldestBlock": None},
+                {"disabled": False, "oldestBlock": "0x1"},
+            ):
+
+                def change(capabilities: dict[str, Any]) -> dict[str, Any]:
+                    del capabilities[name]
+                    return capabilities if entry is ... else {**capabilities, name: entry}
+
+                with self.subTest(name=name, entry=entry):
+                    report = self.gate(("eth_capabilities", None, change))
+                    self.assert_fails(report, rf"^eth_capabilities\.{name}: ")
+        self.assert_fails(self.gate(("eth_capabilities", None, None)), r"^eth_capabilities\.")
+
+    def test_history_that_is_not_what_the_headers_commit_to_fails(self) -> None:
+        def other_topic(logs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+            logs[0]["topics"] = [word32_hex(7)]
+            return logs
+
+        def without_last_transaction(block: str) -> str:
+            header, txs, ommers = rlp_decode(hex_to_bytes(block))
+            return "0x" + rlp_encode([header, txs[:-1], ommers]).hex()
+
+        raw = "0x" + self.stub.raw_blocks[1].hex()
+        tip = StubNode.TIP
+        # The filter of eth_getLogs, not a block, says where: every block has the wrong topic.
+        logs = lambda answer: other_topic(answer) if answer else answer
+        self.assert_fails(self.gate(("eth_getLogs", None, logs)), r"log\[0\]: eth_getLogs payload mismatch$")
+        for answer, reason in (
+            (without_last_transaction, "reconstructed transactionsRoot"),
+            (raw, "the raw block is not block"),
+            (None, "expected hex data, got 'None'"),
+        ):
+            with self.subTest(reason=reason):
+                report = self.gate(("debug_getRawBlock", tip, answer))
+                self.assert_fails(report, f"^history block {tip}: {reason}")
+
+    def test_archive_stats_must_show_the_blocks_expected(self) -> None:
+        def stats(archived: str, edge: str = "disk edge block  10") -> str:
+            return "\n".join(("INFO opened", "mode             sparse", archived, edge, "head block       12 (x)"))
+
+        for archived, edge, from_block, expected in (
+            ("archived blocks  0..=10", "disk edge block  10", 0, "0..=10"),
+            ("archived blocks  5..=11", "disk edge block  11", 7, "5..=11"),
+            ("archived blocks  none yet; serves from block 10", "disk edge block  10", 10, "10..=10"),
+        ):
+            self.assertEqual(check_archive_coverage(stats(archived, edge), from_block, 10), expected)
+        for archived, edge in (
+            ("archived blocks  1..=10", "disk edge block  10"),
+            ("archived blocks  0..=9", "disk edge block  10"),
+            ("archived blocks  0..=9", "disk edge block  9"),
+            ("archived blocks  none yet; serves from block 0", "disk edge block  10"),
+            ("archived blocks  none yet", "disk edge block  10"),
+            ("archived blocks  0..=10", "disk edge block  none"),
+            ("", "disk edge block  10"),
+            ("archived blocks  0..=10\narchived blocks  0..=10", "disk edge block  10"),
+        ):
+            with self.subTest(archived=archived, edge=edge), self.assertRaises(ValueError):
+                check_archive_coverage(stats(archived, edge), 0, 10)
+
+
 class LoopTest(unittest.TestCase):
     """Whole runs of the script, with a script in place of ``ethrex``."""
 
@@ -2176,6 +2677,47 @@ class LoopTest(unittest.TestCase):
             time.sleep(0.01)
         os.kill(int(pid.read_text()), signal.SIGKILL)
 
+    def test_a_cycle_fails_unless_archive_stats_shows_the_snapshot(self) -> None:
+        self.script(
+            '[ "$2" = snapshot-sync ] && exit 0',
+            f'[ "$2" = stats ] && exec cat {self.root / "stats"}',
+            "exec sleep 60",
+        )
+        blocks = iter(range(6, 1_000))
+        header = {"hash": self.HASH, "stateRoot": self.HASH, "timestamp": hex(int(time.time()))}
+
+        def rpc(_url: str, method: str, *_params: Any, **_options: Any) -> Any:
+            return {
+                "eth_blockNumber": lambda: hex(next(blocks)),
+                "eth_syncing": lambda: False,
+                "eth_getHeaderByNumber": lambda: header,
+            }[method]()
+
+        def stop(node: subprocess.Popen[Any], timeout_sec: int) -> int:
+            node.kill()
+            node.wait()
+            return 0
+
+        module = sys.modules[__name__]
+        for archived, passes in (("0..=5", True), ("0..=4", False), ("1..=5", False)):
+            (self.root / "stats").write_text(f"archived blocks  {archived}\ndisk edge block  5\n")
+            with (
+                self.subTest(archived=archived),
+                unittest.mock.patch.object(module, "rpc_call", rpc),
+                unittest.mock.patch.object(module, "stop_process_gracefully", stop),
+                unittest.mock.patch.object(
+                    module, "run_live_validation_gate", lambda **_options: ValidationReport(passed=True)
+                ),
+                unittest.mock.patch.object(
+                    module, "verify_account_and_storage_proof", lambda **_options: (1, 0)
+                ),
+            ):
+                code, output = self.run_main(
+                    "--once", "--tip-soak-seconds", "0", "--check-interval", "0", "--http-port", "1"
+                )
+                self.assertEqual(code, 0 if passes else 1, output)
+                self.assertEqual("archive stats failed: archive has blocks" in output, not passes)
+
     def test_errors_of_the_reference_rpc_do_not_show_its_url(self) -> None:
         header = {"hash": self.HASH, "stateRoot": self.HASH, "timestamp": "0x1"}
         answers = {"eth_blockNumber": "0x6", "eth_syncing": False, "eth_getHeaderByNumber": header}
@@ -2249,7 +2791,7 @@ class LoopTest(unittest.TestCase):
 
 def run_self_test() -> int:
     suite = unittest.TestSuite()
-    for case in (CryptoAndPlannerTest, DatadirTest, LoopTest):
+    for case in (CryptoAndPlannerTest, DatadirTest, GateTest, LoopTest):
         suite.addTests(unittest.defaultTestLoader.loadTestsFromTestCase(case))
     result = unittest.TextTestRunner(verbosity=1).run(suite)
     for test, reason in result.skipped:

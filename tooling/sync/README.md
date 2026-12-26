@@ -265,6 +265,8 @@ Notifications include:
 | `SNAPSHOT_MANIFEST_URL` | none, required | `manifest.json` of the snapshot |
 | `ARCHIVE_REFERENCE_RPC` | none | Independent archive RPC to compare with |
 
+Every balance, nonce, bytecode and storage slot it reads is compared with what `ARCHIVE_REFERENCE_RPC` answers. Without one, it is compared with an `eth_getProof` at the same block, which a sparse archive has to rebuild a trie for. An answer that is not a number, or a check that is due and does not run, fails the cycle.
+
 Because the datadir is wiped, the script is strict about which directory it takes:
 
 - It wipes only a directory that holds a `.ethrex_multisync_disposable` file. It creates that file itself, but only in a directory that is new or empty, and never deletes it. A directory with anything else in it and no such file is refused and left as it is. To hand over a datadir of an earlier version of the script, check that everything in it can go, and create the file: `touch <datadir>/.ethrex_multisync_disposable`.
