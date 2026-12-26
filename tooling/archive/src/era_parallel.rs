@@ -1501,7 +1501,7 @@ impl EraStartRecord {
 
 /// Writes `bytes` as `dir/name` whole or not at all, and durably: into a temporary file,
 /// synced, then renamed over the name, the directory synced after.
-fn write_durably(dir: &Path, name: &str, bytes: &[u8]) -> Result<(), StoreError> {
+pub(crate) fn write_durably(dir: &Path, name: &str, bytes: &[u8]) -> Result<(), StoreError> {
     std::fs::create_dir_all(dir).map_err(|error| io_error(dir, error))?;
     let path = dir.join(name);
     let temp = dir.join(format!("{name}.tmp"));
@@ -4654,6 +4654,8 @@ fn io_error(path: &Path, error: std::io::Error) -> StoreError {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Read;
+
     use super::*;
     use crate::view::{account_leaf_key, hashed_storage_leaf_key};
     use ethrex_common::utils::keccak;
@@ -4887,6 +4889,31 @@ mod tests {
         let rt = ConsumeMergeState::from_rlp(&current.to_rlp()).expect("decode current 8-field");
         assert!(!rt.deferred_cleanup);
         assert_eq!(rt.active_retire, current.active_retire);
+    }
+
+    /// A file SHALL be replaced whole: one opened before still reads as it was, a write that
+    /// was interrupted before does not get in the way, and one that fails leaves the file alone.
+    #[test]
+    fn write_durably_replaces_a_file_whole() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().join("new");
+        let path = dir.join("state");
+        let temp = dir.join("state.tmp");
+        write_durably(&dir, "state", b"the first contents").expect("a new file");
+        assert_eq!(std::fs::read(&path).expect("read"), b"the first contents");
+
+        let mut before = File::open(&path).expect("open");
+        std::fs::write(&temp, b"left by an interrupted write, and longer").expect("write");
+        write_durably(&dir, "state", b"second").expect("overwrite");
+        assert_eq!(std::fs::read(&path).expect("read"), b"second");
+        let mut contents = Vec::new();
+        before.read_to_end(&mut contents).expect("read");
+        assert_eq!(contents, b"the first contents");
+        assert!(!temp.exists());
+
+        std::fs::create_dir(&temp).expect("nowhere to write");
+        write_durably(&dir, "state", b"third").expect_err("no temporary file");
+        assert_eq!(std::fs::read(&path).expect("read"), b"second");
     }
 
     #[test]

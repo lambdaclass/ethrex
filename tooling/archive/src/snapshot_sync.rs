@@ -42,6 +42,7 @@ use tokio::sync::mpsc;
 use tracing::{info, warn};
 
 use crate::{
+    era_parallel::write_durably,
     history_sync::{
         ResolvedHistoryPlan, verify_canonical_header_chain, verify_index_and_publish_history,
     },
@@ -2524,19 +2525,12 @@ fn finish_bootstrap(
             source_datadir.display()
         )));
     }
-    fs::copy(&src_meta_file, output_dir.join("metadata.json")).map_err(|e| {
-        StoreError::Custom(format!(
-            "failed to copy metadata.json into {}: {e}",
-            output_dir.display()
-        ))
-    })?;
+    let store_meta = fs::read(&src_meta_file).map_err(|e| io_error("read", &src_meta_file, e))?;
+    write_durably(output_dir, "metadata.json", &store_meta)?;
 
-    let meta_path = output_dir.join(BOOTSTRAP_META_FILE);
     let meta_json = serde_json::to_vec_pretty(meta)
         .map_err(|e| StoreError::Custom(format!("failed to serialize bootstrap meta: {e}")))?;
-    fs::write(&meta_path, meta_json)
-        .map_err(|e| StoreError::Custom(format!("failed to write {}: {e}", meta_path.display())))?;
-    Ok(())
+    write_durably(output_dir, BOOTSTRAP_META_FILE, &meta_json)
 }
 
 /// Reads the exported database in `dir` back from its files, and fails unless it holds the first
@@ -3238,6 +3232,36 @@ mod tests {
         })
         .expect_err("an empty body");
         assert!(error.contains("the transactions of block 2"), "{error}");
+    }
+
+    /// The metadata of a bootstrap SHALL replace what an earlier export left whole, so that no
+    /// interruption leaves part of a file: one opened before still reads as it was.
+    #[test]
+    fn bootstrap_metadata_replaces_its_files_whole() {
+        let source = tempfile::tempdir().expect("tempdir");
+        fs::write(source.path().join(STORE_METADATA_FILENAME), b"{}").expect("write");
+        let parent = tempfile::tempdir().expect("tempdir");
+        let dir = parent.path().join("bootstrap");
+        let (db, headers, meta) = bootstrap_database(&dir);
+        let names = [STORE_METADATA_FILENAME, BOOTSTRAP_META_FILE];
+        let before = names.map(|name| {
+            fs::write(dir.join(name), b"an earlier export").expect("write");
+            File::open(dir.join(name)).expect("open")
+        });
+
+        finish_bootstrap(db, &TABLES, &dir, source.path(), &headers, 0, &meta).expect("finish");
+        for mut file in before {
+            let mut contents = String::new();
+            file.read_to_string(&mut contents).expect("read");
+            assert_eq!(contents, "an earlier export");
+        }
+        let written = names.map(|name| fs::read(dir.join(name)).expect("read"));
+        assert_eq!(written[0], b"{}");
+        let meta: serde_json::Value = serde_json::from_slice(&written[1]).expect("JSON");
+        assert_eq!(meta["to_block"], 2);
+        for name in names {
+            assert!(!dir.join(format!("{name}.tmp")).exists());
+        }
     }
 
     #[test]
