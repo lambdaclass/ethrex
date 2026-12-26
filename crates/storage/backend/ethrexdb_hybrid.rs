@@ -14315,6 +14315,66 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
         })
     }
 
+    fn attach_l2_journal(
+        &self,
+        path: &Path,
+        create: bool,
+    ) -> Result<Vec<ethrex_common::types::Block>, StoreError> {
+        let store = self.state_store();
+        if create {
+            store.attach_block_journal(path)
+        } else {
+            store.attach_existing_block_journal(path)
+        }
+        .map_err(map_db_err)?;
+        store
+            .pending_journal_blocks()
+            .map_err(map_db_err)?
+            .into_iter()
+            .map(|entry| {
+                let block = ethrex_common::types::Block::decode(&entry.payload)?;
+                if block.header.number != entry.block.number
+                    || block.hash().0 != entry.block.hash.0
+                    || block.header.parent_hash.0 != entry.parent_hash.0
+                    || block.header.state_root.0 != entry.block.state_root.0
+                {
+                    return Err(StoreError::Custom(format!(
+                        "journal payload mismatch at block {}",
+                        entry.block.number
+                    )));
+                }
+                Ok(block)
+            })
+            .collect()
+    }
+    fn l2_journal_enabled(&self) -> bool {
+        self.state_store().block_journal().is_some()
+    }
+    fn append_l2_journal(
+        &self,
+        header: &ethrex_common::types::BlockHeader,
+        payload: &[u8],
+    ) -> Result<(), StoreError> {
+        let store = self.state_store();
+        let journal = store
+            .block_journal()
+            .ok_or_else(|| StoreError::Custom("missing L2 journal".into()))?;
+        let head = store.database().head_block();
+        if head.number != header.number
+            || head.hash.0 != header.hash().0
+            || head.state_root.0 != header.state_root.0
+        {
+            return Err(StoreError::Custom("L2 journal head mismatch".into()));
+        }
+        // Retain the fallback root's suffix even after the newer checkpoint is durable.
+        if head.number.is_multiple_of(256) {
+            store.prune_block_journal().map_err(map_db_err)?;
+        }
+        journal
+            .append_block(head, H256(header.parent_hash.0), payload)
+            .map_err(map_db_err)
+    }
+
     #[inline]
     fn inline_merkle_v2_durable_head_block(
         &self,

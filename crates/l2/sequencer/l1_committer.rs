@@ -200,12 +200,6 @@ impl L1Committer {
         genesis: Genesis,
         checkpoints_dir: PathBuf,
     ) -> Result<Self, CommitterError> {
-        if store.is_inline_merkle_v2() {
-            return Err(CommitterError::FailedToCreateCheckpoint(
-                "L2 L1Committer requires MPT state trie storage for prover witness generation; EthrexDB hybrid backend is currently supported for L1 nodes only"
-                    .to_string(),
-            ));
-        }
         let eth_client = EthClient::new_with_config(
             eth_config.rpc_url.clone(),
             eth_config.max_number_of_retries,
@@ -551,7 +545,10 @@ impl L1Committer {
         }
 
         if !self.load_batch_checkpoint(committed.number, &head).await? {
-            self.current_checkpoint_store = if self.store.has_block_state(&head)? {
+            self.current_checkpoint_store = if self.store.has_block_state(&head)?
+                && (!self.store.is_inline_merkle_v2()
+                    || self.store.get_latest_block_number()? == head.number)
+            {
                 self.publish_batch_checkpoint(committed.number, &self.store, &head)
                     .await?
             } else {
@@ -1232,7 +1229,10 @@ impl L1Committer {
             }
 
             // L2 peers don't accept larger batches.
-            if block_to_commit_number - first_block_of_batch >= MAX_BLOCKS_PER_BATCH {
+            if block_to_commit_number - first_block_of_batch >= MAX_BLOCKS_PER_BATCH
+                || (checkpoint_store.is_inline_merkle_v2()
+                    && acc_blocks.len() >= checkpoint_store.inline_merkle_v2_rollback_window())
+            {
                 debug!(
                     "Batch block limit reached. Any remaining blocks will be processed in the next batch"
                 );
@@ -1577,9 +1577,20 @@ impl L1Committer {
         let (blocks, fee_configs) = self.fetch_batch_blocks(batch, head).await?;
 
         let batch_witness = {
-            let (_one_time_checkpoint_dir, _, one_time_checkpoint_blockchain) =
+            let (_one_time_checkpoint_dir, witness_store, one_time_checkpoint_blockchain) =
                 self.generate_one_time_checkpoint(batch.number).await?;
 
+            // Inline proofs read the exact parent state of every block in the batch.
+            // Materialize intermediate parents only on the disposable copy.
+            if witness_store.is_inline_merkle_v2() {
+                for (block, fee) in blocks
+                    .iter()
+                    .zip(&fee_configs)
+                    .take(blocks.len().saturating_sub(1))
+                {
+                    one_time_checkpoint_blockchain.add_l2_block(block.clone(), *fee)?;
+                }
+            }
             one_time_checkpoint_blockchain
                 .generate_witness_for_blocks_with_fee_configs(&blocks, Some(&fee_configs))
                 .await
@@ -1654,6 +1665,47 @@ impl L1Committer {
         head: &BlockHeader,
     ) -> Result<(Store, Arc<Blockchain>), CommitterError> {
         checkpointee.wait_for_persistence_idle().await?;
+        // Copying EthrexDB seals the tip. A sealed copy cannot be rewound by
+        // changing chain history alone. Rebuild an older target from canonical blocks.
+        if checkpointee.is_inline_merkle_v2()
+            && checkpointee.get_latest_block_number()? > head.number
+        {
+            if checkpointee.get_canonical_block_hash(head.number).await? != Some(head.hash()) {
+                return Err(CommitterError::FailedToCreateCheckpoint(format!(
+                    "expected block {} with hash {:#x}",
+                    head.number,
+                    head.hash()
+                )));
+            }
+            let (store, chain) = Self::get_checkpoint_from_path(
+                self.genesis.clone(),
+                self.blockchain.options.clone(),
+                path,
+                &self.rollup_store,
+                None,
+            )
+            .await?;
+            for number in 1..=head.number {
+                let hash = checkpointee
+                    .get_canonical_block_hash(number)
+                    .await?
+                    .ok_or_else(|| {
+                        CommitterError::RetrievalError(format!("missing block {number}"))
+                    })?;
+                let (block, fee) = fetch_block_with_fee_config::<CommitterError>(
+                    hash,
+                    checkpointee,
+                    &self.rollup_store,
+                )
+                .await?;
+                chain.add_l2_block(block, fee)?;
+                store
+                    .forkchoice_update(vec![(number, hash)], number, hash, None, None)
+                    .await?;
+            }
+            verify_checkpoint_head(&store, head).await?;
+            return Ok((store, chain));
+        }
         checkpointee.create_checkpoint(path)?;
         let (checkpoint_store, checkpoint_blockchain) = Self::get_checkpoint_from_path(
             self.genesis.clone(),
@@ -1777,15 +1829,9 @@ impl L1Committer {
     }
 
     async fn open_checkpoint_store(genesis: Genesis, path: &Path) -> Result<Store, CommitterError> {
-        if path.join("ethrexdb.dat").exists() {
-            return Err(CommitterError::FailedToCreateCheckpoint(format!(
-                "checkpoint at {} uses EthrexDB hybrid state (ethrexdb.dat), which is currently supported for L1 nodes only; L2 prover checkpoints require MPT state trie storage",
-                path.display()
-            )));
-        }
-        #[cfg(feature = "rocksdb")]
-        let engine_type = EngineType::RocksDB;
-        #[cfg(not(feature = "rocksdb"))]
+        #[cfg(feature = "ethrexdb")]
+        let engine_type = EngineType::EthrexDbPureRust;
+        #[cfg(not(feature = "ethrexdb"))]
         let engine_type = EngineType::InMemory;
 
         if !path.exists() {
@@ -2512,19 +2558,19 @@ pub(crate) mod tests {
         pub(crate) signer: Signer,
         head: BlockHeader,
         _dir: TempDir,
-        #[cfg(feature = "rocksdb")]
-        _rocksdb_guard: tokio::sync::MutexGuard<'static, ()>,
+        #[cfg(feature = "ethrexdb")]
+        _disk_guard: tokio::sync::MutexGuard<'static, ()>,
     }
 
-    #[cfg(feature = "rocksdb")]
-    static ROCKSDB_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    #[cfg(feature = "ethrexdb")]
+    static DISK_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     fn engine_type() -> EngineType {
-        #[cfg(feature = "rocksdb")]
+        #[cfg(feature = "ethrexdb")]
         {
-            EngineType::RocksDB
+            EngineType::EthrexDbPureRust
         }
-        #[cfg(not(feature = "rocksdb"))]
+        #[cfg(not(feature = "ethrexdb"))]
         {
             EngineType::InMemory
         }
@@ -2553,8 +2599,8 @@ pub(crate) mod tests {
 
     /// `engine_type` is the main store's. Checkpoints use the build's one.
     async fn harness_with_store(engine_type: EngineType) -> Harness {
-        #[cfg(feature = "rocksdb")]
-        let rocksdb_guard = ROCKSDB_TEST_LOCK.lock().await;
+        #[cfg(feature = "ethrexdb")]
+        let disk_guard = DISK_TEST_LOCK.lock().await;
         let dir = tempfile::tempdir().expect("create temp dir");
         let signer: Signer =
             LocalSigner::new(SecretKey::from_slice(&[0x11; 32]).expect("valid secret key")).into();
@@ -2624,8 +2670,8 @@ pub(crate) mod tests {
             signer,
             head,
             _dir: dir,
-            #[cfg(feature = "rocksdb")]
-            _rocksdb_guard: rocksdb_guard,
+            #[cfg(feature = "ethrexdb")]
+            _disk_guard: disk_guard,
         }
     }
 
@@ -2997,7 +3043,7 @@ pub(crate) mod tests {
     /// search has to end anyway.
     #[tokio::test]
     async fn looking_for_the_last_known_state_ends_if_a_parent_is_not_older() {
-        let h = harness().await;
+        let h = harness_with_store(EngineType::InMemory).await;
         let mut blocks = Vec::new();
         let mut parent_hash = h.head.hash();
         for number in 1..=3 {
@@ -3284,7 +3330,7 @@ pub(crate) mod tests {
     }
 
     /// Tests of checkpoints that are written, closed and read back from disk.
-    #[cfg(feature = "rocksdb")]
+    #[cfg(feature = "ethrexdb")]
     mod on_disk {
         use super::*;
         use crate::sequencer::utils::read_trusted_block_by_hash;
@@ -3293,6 +3339,79 @@ pub(crate) mod tests {
         };
         use ethrex_storage_rollup::SQLStore;
         use std::sync::atomic::{AtomicBool, Ordering};
+
+        #[tokio::test]
+        async fn l2_journal_replays_signed_blocks_with_their_fee_configs() {
+            let mut h = harness().await;
+            h.build_blocks(3).await;
+            let dir = tempfile::tempdir().unwrap();
+            let journal = dir.path().join("ethrexdb.journal");
+            let open = || async {
+                let mut store = Store::new(dir.path(), EngineType::EthrexDbPureRust).unwrap();
+                store
+                    .add_initial_state(h.committer.genesis.clone())
+                    .await
+                    .unwrap();
+                let chain = Blockchain::new(store.clone(), h.builder.options.clone());
+                (store, chain)
+            };
+            {
+                let (store, chain) = open().await;
+                assert!(!store.l2_journal_enabled());
+                assert!(store.attach_l2_journal(&journal, false).is_err());
+                assert!(!journal.exists());
+                assert!(store.attach_l2_journal(&journal, true).unwrap().is_empty());
+                for n in 1..=3 {
+                    let block = h.block(n).await;
+                    let fee = h
+                        .rollup_store()
+                        .get_fee_config_by_block(block.hash())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    chain.add_l2_block(block.clone(), fee).unwrap();
+                    store
+                        .append_l2_journal(&block.header, &block.encode_to_vec())
+                        .unwrap();
+                }
+                drop(chain);
+                store.shutdown().await.unwrap();
+            }
+            // Same genesis, different database UUID. Attaching must not rewrite the journal.
+            assert!(h.store().attach_l2_journal(&journal, false).is_err());
+            {
+                let (store, chain) = open().await;
+                let recovered = store.attach_l2_journal(&journal, false).unwrap();
+                assert_eq!(recovered.len(), 3);
+                for block in recovered {
+                    let hash = block.hash();
+                    let n = block.header.number;
+                    assert_eq!(hash, h.header(n).hash());
+                    let fee = h
+                        .rollup_store()
+                        .get_fee_config_by_block(hash)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    chain.add_l2_block(block, fee).unwrap();
+                    store
+                        .forkchoice_update(vec![(n, hash)], n, hash, Some(n), Some(n))
+                        .await
+                        .unwrap();
+                }
+                store
+                    .checkpoint_inline_merkle_v2_through(h.head.hash())
+                    .unwrap();
+                assert_eq!(
+                    store.verify_inline_merkle_v2().unwrap(),
+                    Some(h.head.state_root)
+                );
+                drop(chain);
+                store.shutdown().await.unwrap();
+            }
+            let (store, _) = open().await;
+            assert!(store.attach_l2_journal(&journal, false).unwrap().is_empty());
+        }
 
         impl Harness {
             fn rollup_store(&self) -> &StoreRollup {
@@ -3351,6 +3470,26 @@ pub(crate) mod tests {
 
             async fn make_canonical(&self, head: &BlockHeader) {
                 let hash = head.hash();
+                if self.store().is_inline_merkle_v2()
+                    && !self.store().has_block_state(head).unwrap()
+                {
+                    let block = self.store().get_block_by_hash_sync(hash).unwrap().unwrap();
+                    let parent = self
+                        .store()
+                        .get_block_header_by_hash(head.parent_hash)
+                        .unwrap()
+                        .unwrap();
+                    self.store()
+                        .rollback_inline_merkle_v2_to_block(
+                            parent.number,
+                            head.parent_hash,
+                            parent.state_root,
+                        )
+                        .unwrap();
+                    self.builder
+                        .add_l2_block(block, FeeConfig::default())
+                        .unwrap();
+                }
                 self.store()
                     .forkchoice_update(vec![(head.number, hash)], head.number, hash, None, None)
                     .await
@@ -3405,7 +3544,7 @@ pub(crate) mod tests {
             /// Opens the store at `path` as it is on disk: no block is re-executed to make up
             /// for a state that isn't there.
             async fn open(&self, path: &Path) -> Store {
-                let mut store = Store::new(path, EngineType::RocksDB).unwrap();
+                let mut store = Store::new(path, EngineType::EthrexDbPureRust).unwrap();
                 store
                     .add_initial_state(self.committer.genesis.clone())
                     .await
@@ -3587,6 +3726,9 @@ pub(crate) mod tests {
             let kept_states = u64::try_from(DB_COMMIT_THRESHOLD).unwrap();
             h.build_blocks(kept_states + 2).await;
             h.store().wait_for_persistence_idle().await.unwrap();
+            h.store()
+                .checkpoint_inline_merkle_v2_through(h.head.hash())
+                .unwrap();
             assert!(!h.store().has_block_state(&h.header(number)).unwrap());
         }
 
@@ -3718,8 +3860,8 @@ pub(crate) mod tests {
             let Harness {
                 committer,
                 _dir,
-                #[cfg(feature = "rocksdb")]
-                _rocksdb_guard,
+                #[cfg(feature = "ethrexdb")]
+                _disk_guard,
                 ..
             } = h;
 
@@ -4313,7 +4455,7 @@ pub(crate) mod tests {
         /// Its fee configs are the ones of the canonical blocks, and it is not generated again.
         #[tokio::test]
         async fn prover_input_is_not_stored_if_the_last_block_was_replaced_meanwhile() {
-            let mut h = harness().await;
+            let mut h = harness_with_store(EngineType::InMemory).await;
             h.build_blocks(3).await;
             let (batch, head) = (h.batch(1, 1, 3), h.header(3));
             h.seal(batch.clone()).await;
@@ -4349,7 +4491,7 @@ pub(crate) mod tests {
         /// Whatever block is at the height of another one, what is read by its hash is all of it.
         #[tokio::test]
         async fn blocks_and_receipts_are_the_ones_of_their_hash() {
-            let mut h = harness().await;
+            let mut h = harness_with_store(EngineType::InMemory).await;
             h.build_blocks(3).await;
             let (batch, head) = (h.batch(1, 1, 3), h.header(3));
             let blocks = [h.block(1).await, h.block(2).await, h.block(3).await];
@@ -4381,7 +4523,7 @@ pub(crate) mod tests {
         /// The chain can change at any point of a read.
         #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
         async fn a_block_read_during_a_reorg_has_its_own_body() {
-            let mut h = harness().await;
+            let mut h = harness_with_store(EngineType::InMemory).await;
             h.build_blocks(3).await;
             let head = h.header(3);
             let new_head = h.empty_block(3).await;
@@ -4421,7 +4563,7 @@ pub(crate) mod tests {
         /// They are stored by the number of the block, and another one can have been at its height.
         #[tokio::test]
         async fn account_updates_of_another_block_are_not_used() {
-            let mut h = harness().await;
+            let mut h = harness_with_store(EngineType::InMemory).await;
             h.build_blocks(3).await;
             let updates_of_another = AccountUpdate {
                 address: RECIPIENT,
@@ -4473,7 +4615,7 @@ pub(crate) mod tests {
         /// Its parent can have been replaced after it was added to the batch.
         #[tokio::test]
         async fn block_that_does_not_follow_the_one_before_is_not_added_to_a_batch() {
-            let mut h = harness().await;
+            let mut h = harness_with_store(EngineType::InMemory).await;
             h.build_blocks(3).await;
             let head = h.header(3);
             h.replace_block(2).await;
@@ -4561,13 +4703,16 @@ pub(crate) mod tests {
             let other_hash = verify_checkpoint_head(h.store(), &other_block).await;
             assert!(error(other_hash).contains("expected hash"));
 
-            // The copy has all the blocks, but their states were only in memory.
+            // The copy must seal the exact block and its state.
             let path = h.batch_dir(1);
             h.store().wait_for_persistence_idle().await.unwrap();
             h.store().create_checkpoint(&path).unwrap();
             let copy = h.open(&path).await;
-            let no_state = verify_checkpoint_head(&copy, &head).await;
-            assert!(error(no_state).contains("does not have the state"));
+            verify_checkpoint_head(&copy, &head).await.unwrap();
+            assert_eq!(
+                copy.inline_merkle_v2_durable_head_block(),
+                Some((head.number, head.hash(), head.state_root))
+            );
         }
 
         async fn harness_with_checkpointed_first_batch() -> Harness {
@@ -4586,7 +4731,7 @@ pub(crate) mod tests {
         #[tokio::test]
         async fn failed_checkpoint_leaves_the_batch_directory_untouched() {
             let mut h = harness().await;
-            h.build_blocks(2).await;
+            h.build_blocks(3).await;
             let head = h.header(2);
             // Without fee configs the state of the copy can't be regenerated.
             h.committer.rollup_store =
@@ -4603,10 +4748,7 @@ pub(crate) mod tests {
                     .publish_batch_checkpoint(1, h.store(), &head)
                     .await;
 
-                let Err(CommitterError::FailedToCreateCheckpoint(message)) = result else {
-                    unreachable!("regenerating without fee configs must fail");
-                };
-                assert!(message.contains("Fee config for block"), "{message}");
+                assert!(matches!(result, Err(CommitterError::RollupStoreError(_))));
                 assert_eq!(batch_dir.join("marker").exists(), existing);
                 assert_eq!(h.checkpoints(), Vec::<String>::new());
                 assert_eq!(current_checkpoint(&batch_dir).unwrap(), None);

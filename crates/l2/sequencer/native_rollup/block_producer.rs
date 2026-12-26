@@ -422,14 +422,6 @@ impl NativeBlockProducer {
         let block_hash = block.hash();
         let transactions_count = block.body.transactions.len();
         let gas_used = built.context.cumulative_gas_spent;
-        if self.store.is_inline_merkle_v2() {
-            return Err(NativeBlockProducerError::Store(
-                ethrex_storage::error::StoreError::Custom(
-                    "NativeBlockProducer requires MPT state trie storage; EthrexDB hybrid backend is currently supported for L1 nodes only"
-                        .to_string(),
-                ),
-            ));
-        }
 
         // 8.-11. Store the block, make it canonical and take what it has off the queues.
         self.publish_block(built).await?;
@@ -3156,7 +3148,8 @@ mod tests {
         let genesis = native_genesis(vec![]);
         let dir = tempfile::tempdir().unwrap();
         let start = async || {
-            let mut store = Store::new(dir.path().join("chain"), EngineType::RocksDB).unwrap();
+            let mut store =
+                Store::new(dir.path().join("chain"), EngineType::EthrexDbPureRust).unwrap();
             store.add_initial_state(genesis.clone()).await.unwrap();
             let rollup_store =
                 StoreRollup::new(&dir.path().join("rollup"), EngineTypeRollup::SQL).unwrap();

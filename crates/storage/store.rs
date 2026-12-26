@@ -9438,6 +9438,20 @@ impl Store {
         self.backend.inline_merkle_v2_head_block()
     }
 
+    pub fn attach_l2_journal(&self, path: &Path, create: bool) -> Result<Vec<Block>, StoreError> {
+        self.backend.attach_l2_journal(path, create)
+    }
+    pub fn l2_journal_enabled(&self) -> bool {
+        self.backend.l2_journal_enabled()
+    }
+    pub fn append_l2_journal(
+        &self,
+        header: &BlockHeader,
+        payload: &[u8],
+    ) -> Result<(), StoreError> {
+        self.backend.append_l2_journal(header, payload)
+    }
+
     /// Current durable checkpoint `(block_number, block_hash, state_root)` persisted on disk in
     /// this Format v2 inline-Merkle backend.
     pub fn inline_merkle_v2_durable_head_block(&self) -> Option<(u64, H256, H256)> {

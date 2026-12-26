@@ -162,22 +162,35 @@ async fn open_blockchain(datadir: &Path) -> Store {
 
 /// Creates the blockchain store of a node with blocks 1 to 4 after the genesis one, and returns the
 /// hashes of all of them.
-async fn create_blocks(datadir: &Path) -> Vec<H256> {
+async fn create_blocks(datadir: &Path, durable: usize) -> Vec<H256> {
     let store = open_blockchain(datadir).await;
     let mut parent_hash = store
         .get_block_header(0)
         .expect("genesis")
         .expect("genesis")
         .hash();
+    let state_root = store.inline_merkle_v2_head_root().unwrap();
     let mut hashes = vec![parent_hash];
     let mut canonical = Vec::new();
     for number in 1..=4 {
         let header = BlockHeader {
             number,
             parent_hash,
+            state_root,
             ..Default::default()
         };
         let block = Block::new(header, Default::default());
+        store
+            .commit_flat_v2_block(
+                number - 1,
+                parent_hash,
+                state_root,
+                number,
+                block.hash(),
+                None,
+                &[],
+            )
+            .unwrap();
         parent_hash = block.hash();
         hashes.push(parent_hash);
         canonical.push((number, parent_hash));
@@ -187,6 +200,10 @@ async fn create_blocks(datadir: &Path) -> Vec<H256> {
         .forkchoice_update(canonical, 4, parent_hash, None, None)
         .await
         .expect("head");
+    store
+        .checkpoint_inline_merkle_v2_through(hashes[durable])
+        .unwrap();
+    store.shutdown().await.unwrap();
     hashes
 }
 
@@ -334,7 +351,7 @@ async fn the_blocks_after_the_batch_are_deleted() {
     // The last block of batch 0, which has no hash, is the genesis one.
     for last_kept in [0, 2, 3] {
         let dir = tempfile::tempdir().expect("temporary directory");
-        let blocks = create_blocks(dir.path()).await;
+        let blocks = create_blocks(dir.path(), last_kept as usize).await;
         create_batches_of(dir.path(), &blocks).await;
         assert_eq!(chain(dir.path()).await, (4, blocks.clone()));
 
@@ -367,7 +384,7 @@ async fn nothing_is_deleted_if_the_last_block_of_the_batch_is_another_one() {
         (None, "There is no record of the hash of block 2"),
     ] {
         let dir = tempfile::tempdir().expect("temporary directory");
-        let blocks = create_blocks(dir.path()).await;
+        let blocks = create_blocks(dir.path(), 2).await;
         seal_batches(dir.path(), |number| match number {
             2 => last_block_hash,
             _ => Some(blocks[number as usize]),
@@ -446,7 +463,7 @@ async fn an_interrupted_command_can_be_run_again() {
     ];
     for state in states {
         let dir = tempfile::tempdir().expect("temporary directory");
-        let blocks = create_blocks(dir.path()).await;
+        let blocks = create_blocks(dir.path(), 2).await;
         create_batches_of(dir.path(), &blocks).await;
         let (head, left) = match state {
             "before the head is changed" => {
@@ -494,7 +511,7 @@ async fn an_interrupted_command_can_be_run_again() {
 #[tokio::test]
 async fn nothing_is_deleted_if_the_batch_is_not_in_the_store() {
     let dir = tempfile::tempdir().expect("temporary directory");
-    let blocks = create_blocks(dir.path()).await;
+    let blocks = create_blocks(dir.path(), 2).await;
     create_batches_of(dir.path(), &blocks).await;
     let before = chain(dir.path()).await;
     let l1 = L1::start();
@@ -544,7 +561,7 @@ async fn nothing_is_deleted_if_the_last_block_of_the_batch_is_not_known() {
         ),
     ] {
         let dir = tempfile::tempdir().expect("temporary directory");
-        let blocks = create_blocks(dir.path()).await;
+        let blocks = create_blocks(dir.path(), 2).await;
         create_batches_of(dir.path(), &blocks).await;
         let before = chain(dir.path()).await;
         change_rollup_store(dir.path(), statement).await;

@@ -133,12 +133,6 @@ impl BlockProducer {
     }
 
     pub async fn produce_block(&mut self) -> Result<(), BlockProducerError> {
-        if self.store.is_inline_merkle_v2() {
-            return Err(BlockProducerError::Custom(
-                "L2 BlockProducer requires MPT state trie storage; EthrexDB hybrid backend is currently supported for L1 nodes only"
-                    .to_string(),
-            ));
-        }
         let version = 3;
         let head_header = {
             let current_block_number = self.store.get_latest_block_number()?;
@@ -235,6 +229,10 @@ impl BlockProducer {
         self.rollup_store
             .store_fee_config_by_block(block_hash, fee_config)
             .await?;
+        let journal_payload = self
+            .store
+            .l2_journal_enabled()
+            .then(|| ethrex_rlp::encode::RLPEncode::encode_to_vec(&block));
         let v2_gen_before = self.store.inline_merkle_v2_generation();
         self.blockchain
             .apply_and_store_block(block, &account_updates, execution_result)?;
@@ -311,6 +309,10 @@ impl BlockProducer {
             .store_account_updates_by_block_number(block_number, account_updates)
             .await?;
 
+        // Sync after the rollup metadata, before publishing or acknowledging this head.
+        if let Some(payload) = journal_payload {
+            self.store.append_l2_journal(&block_header, &payload)?;
+        }
         // Make the new head be part of the canonical chain
         apply_fork_choice(&self.store, block_hash, block_hash, block_hash, None).await?;
         v2_publish_guard.disarmed = true;

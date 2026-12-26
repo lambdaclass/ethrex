@@ -44,9 +44,9 @@ use std::{
 use tracing::info;
 
 // Compile-time check to ensure that at least one of the database features is enabled.
-#[cfg(not(feature = "rocksdb"))]
+#[cfg(not(feature = "ethrexdb"))]
 const _: () = {
-    compile_error!("Database feature must be enabled (Available: `rocksdb`).");
+    compile_error!("Database feature must be enabled (Available: `ethrexdb`).");
 };
 
 const PAUSE_CONTRACT_SELECTOR: &str = "pause()";
@@ -507,8 +507,8 @@ impl Command {
                     Some(&store_path),
                     "L2",
                 )?;
-                #[cfg(feature = "rocksdb")]
-                let store_type = EngineType::RocksDB;
+                #[cfg(feature = "ethrexdb")]
+                let store_type = EngineType::EthrexDbPureRust;
 
                 #[cfg(feature = "l2-sql")]
                 let rollup_store_type = ethrex_storage_rollup::EngineTypeRollup::SQL;
@@ -517,7 +517,7 @@ impl Command {
 
                 // Acquire exclusive datadir lock whenever any selected store is persistent
                 // (RocksDB or SQL rollup store, or any non-memory path).
-                let _datadir_lock = if cfg!(feature = "rocksdb")
+                let _datadir_lock = if cfg!(feature = "ethrexdb")
                     || cfg!(feature = "l2-sql")
                     || !crate::utils::is_memory_datadir(&store_path)
                 {
@@ -723,8 +723,14 @@ impl Command {
                         ));
                     }
                     Some(
-                        open_store_with_block(&datadir, network, last_kept_block, sealed_hash)
-                            .await?,
+                        open_store_with_block(
+                            &datadir,
+                            network,
+                            last_kept_block,
+                            sealed_hash,
+                            &rollup_store,
+                        )
+                        .await?,
                     )
                 } else {
                     None
@@ -892,6 +898,7 @@ async fn open_store_with_block(
     network: Option<Network>,
     block_number: u64,
     sealed_hash: Option<H256>,
+    rollup_store: &ethrex_storage_rollup::StoreRollup,
 ) -> eyre::Result<(Store, BlockHeader)> {
     let Some(network) = network else {
         return Err(eyre::eyre!("Network not provided"));
@@ -900,7 +907,7 @@ async fn open_store_with_block(
         datadir,
         network.get_genesis()?,
         ethrex_storage::StoreConfig::default(),
-        Some("rocksdb"),
+        Some("ethrexdb-pure"),
     )
     .await?;
     let Some(header) = store.get_block_header(block_number)? else {
@@ -915,6 +922,44 @@ async fn open_store_with_block(
         return Err(eyre::eyre!(
             "Block {block_number} is {hash:#x} in the blockchain store, and the batch was sealed with {sealed_hash:#x}. Nothing was changed"
         ));
+    }
+    // Do this before any L1 transaction or rollup deletion. A journal must
+    // never resurrect a block explicitly deleted by the operator.
+    if datadir.join("ethrexdb.journal").try_exists()?
+        && store.get_latest_block_number()? > block_number
+    {
+        return Err(eyre::eyre!(
+            "cannot delete blocks while a sequencer journal is present"
+        ));
+    }
+    if !store.has_block_state(&header)? {
+        if store
+            .inline_merkle_v2_rollback_floor()
+            .is_some_and(|floor| block_number < floor)
+        {
+            return Err(eyre::eyre!(
+                "block {block_number} is below the durable EthrexDB rollback floor"
+            ));
+        }
+        let blockchain = std::sync::Arc::new(Blockchain::new(
+            store.clone(),
+            BlockchainOptions {
+                r#type: BlockchainType::L2(L2Config::default()),
+                ..Default::default()
+            },
+        ));
+        ethrex_l2::sequencer::l1_committer::regenerate_state(
+            &store,
+            rollup_store,
+            &blockchain,
+            block_number.checked_add(1),
+        )
+        .await?;
+        if !store.has_block_state(&header)? {
+            return Err(eyre::eyre!(
+                "could not recover the state of block {block_number}"
+            ));
+        }
     }
     Ok((store, header))
 }

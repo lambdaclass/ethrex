@@ -682,6 +682,27 @@ pub trait StorageBackend: Debug + Send + Sync {
         None
     }
 
+    /// Optional sequencer WAL. Only a writable EthrexDB instance can attach one.
+    fn attach_l2_journal(
+        &self,
+        _path: &Path,
+        _create: bool,
+    ) -> Result<Vec<ethrex_common::types::Block>, StoreError> {
+        Err(StoreError::Custom(
+            "L2 journal requires writable EthrexDB".into(),
+        ))
+    }
+    fn l2_journal_enabled(&self) -> bool {
+        false
+    }
+    fn append_l2_journal(
+        &self,
+        _header: &ethrex_common::types::BlockHeader,
+        _payload: &[u8],
+    ) -> Result<(), StoreError> {
+        Err(StoreError::Custom("L2 journal unavailable".into()))
+    }
+
     /// Current durable checkpoint `(block_number, block_hash, state_root)` persisted on disk in
     /// this Format v2 inline-Merkle backend.
     fn inline_merkle_v2_durable_head_block(
