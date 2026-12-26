@@ -2117,6 +2117,7 @@ fn skip_tar_padding<R: Read>(reader: &mut R, size: u64) -> Result<(), StoreError
 /// 3. Every canonical block `0..=target_block` has its header present (zero gaps).
 /// 4. Strict parent-hash chain continuity across the tail 256-block window.
 /// 5. Every block of the tail windows has its body and its receipts.
+/// 6. All of that is in the files of `output_dir`, before the metadata that makes it a bootstrap.
 #[allow(clippy::too_many_arguments)]
 pub fn export_bootstrap_sidecar(
     source_datadir: &Path,
@@ -2464,13 +2465,55 @@ pub fn export_bootstrap_sidecar(
     let mut sync_opts = WriteOptions::default();
     sync_opts.set_sync(true);
     dst.write_opt(batch, &sync_opts).map_err(rocksdb_error)?;
+    let meta = BootstrapMeta {
+        version: 1,
+        network: network.to_string(),
+        chain_id: chain_config.chain_id,
+        from_block: 0,
+        to_block: target_block,
+        genesis_hash: expected_genesis_hash,
+        block_hash,
+        state_root,
+        headers_exported,
+        bodies_exported,
+        receipts_exported,
+        legacy_codes_exported,
+    };
+    finish_bootstrap(
+        dst,
+        &dst_cf_names,
+        output_dir,
+        source_datadir,
+        &tail_headers,
+        receipt_tail_start,
+        &meta,
+    )?;
+    Ok(meta)
+}
+
+/// Puts `tables` of the exported database `dst` on disk, checks what its files hold, and only then writes the
+/// metadata next to it: `meta`, and that of the database it was exported from.
+fn finish_bootstrap(
+    dst: DB,
+    tables: &[&str],
+    output_dir: &Path,
+    source_datadir: &Path,
+    tail_headers: &[BlockHeader],
+    receipt_tail_start: BlockNumber,
+    meta: &BootstrapMeta,
+) -> Result<(), StoreError> {
     dst.flush_wal(true).map_err(rocksdb_error)?;
-    for &name in &dst_cf_names {
-        if let Some(cf) = dst.cf_handle(name) {
-            let _ = dst.flush_cf(cf);
-        }
+    // Most rows were written without the log: until they are flushed, they are only in memory.
+    for name in tables {
+        let cf = dst
+            .cf_handle(name)
+            .ok_or_else(|| StoreError::Custom(format!("bootstrap DB missing table {name}")))?;
+        dst.flush_cf(cf).map_err(|error| {
+            StoreError::Custom(format!("failed to flush bootstrap table {name}: {error}"))
+        })?;
     }
     drop(dst);
+    check_bootstrap_files(output_dir, tail_headers, receipt_tail_start, meta)?;
 
     // Copy `metadata.json` (`STORE_SCHEMA_VERSION`) from source so `Store::open` recognizes the
     // exact schema version without treating the bootstrap as an unversioned legacy database.
@@ -2488,26 +2531,68 @@ pub fn export_bootstrap_sidecar(
         ))
     })?;
 
-    let meta = BootstrapMeta {
-        version: 1,
-        network: network.to_string(),
-        chain_id: chain_config.chain_id,
-        from_block: 0,
-        to_block: target_block,
-        genesis_hash: expected_genesis_hash,
-        block_hash,
-        state_root,
-        headers_exported,
-        bodies_exported,
-        receipts_exported,
-        legacy_codes_exported,
-    };
     let meta_path = output_dir.join(BOOTSTRAP_META_FILE);
-    let meta_json = serde_json::to_vec_pretty(&meta)
+    let meta_json = serde_json::to_vec_pretty(meta)
         .map_err(|e| StoreError::Custom(format!("failed to serialize bootstrap meta: {e}")))?;
     fs::write(&meta_path, meta_json)
         .map_err(|e| StoreError::Custom(format!("failed to write {}: {e}", meta_path.display())))?;
-    Ok(meta)
+    Ok(())
+}
+
+/// Reads the exported database in `dir` back from its files, and fails unless it holds the first
+/// and the last block of `meta`, and the body and the receipts of every block that must have them.
+fn check_bootstrap_files(
+    dir: &Path,
+    tail_headers: &[BlockHeader],
+    receipt_tail_start: BlockNumber,
+    meta: &BootstrapMeta,
+) -> Result<(), StoreError> {
+    let tables = DB::list_cf(&Options::default(), dir).map_err(rocksdb_error)?;
+    let db = DB::open_cf_for_read_only(&Options::default(), dir, &tables, false)
+        .map_err(rocksdb_error)?;
+    let read = |table: &str, key: &[u8], what: &str, number: BlockNumber| {
+        let cf = db
+            .cf_handle(table)
+            .ok_or_else(|| StoreError::Custom(format!("bootstrap DB missing table {table}")))?;
+        db.get_cf(cf, key)
+            .map_err(rocksdb_error)?
+            .filter(|row| !row.is_empty())
+            .ok_or_else(|| {
+                StoreError::Custom(format!(
+                    "the exported bootstrap lacks the {what} of block {number}"
+                ))
+            })
+    };
+    for (number, hash) in [(0, meta.genesis_hash), (meta.to_block, meta.block_hash)] {
+        let key = hash.encode_to_vec();
+        let canonical = read(
+            CANONICAL_BLOCK_HASHES,
+            &number.to_le_bytes(),
+            "canonical hash",
+            number,
+        )?;
+        let header = BlockHeader::decode(&read(HEADERS, &key, "header", number)?)?;
+        if canonical != key || header.number != number || header.hash() != hash {
+            return Err(StoreError::Custom(format!(
+                "the exported bootstrap has another block {number} than {hash:#x}"
+            )));
+        }
+        read(BODIES, &key, "body", number)?;
+    }
+    for header in tail_headers {
+        let (number, hash) = (header.number, header.hash());
+        let body = read(BODIES, &hash.encode_to_vec(), "body", number)?;
+        let body = BlockBody::decode(&body)?;
+        if body.transactions.is_empty() && header.transactions_root != *EMPTY_TRIE_HASH {
+            return Err(StoreError::Custom(format!(
+                "the exported bootstrap lacks the transactions of block {number}"
+            )));
+        }
+        if number >= receipt_tail_start && header.receipts_root != *EMPTY_TRIE_HASH {
+            read(RECEIPTS_V3, hash.as_bytes(), "receipts", number)?;
+        }
+    }
+    Ok(())
 }
 
 /// The body of a block whose header says that it holds nothing, as a genesis block does.
@@ -3024,6 +3109,135 @@ mod tests {
             "https://host/file",
             "http://host/file"
         ));
+    }
+
+    const TABLES: [&str; 4] = [CANONICAL_BLOCK_HASHES, HEADERS, BODIES, RECEIPTS_V3];
+
+    /// The database of a bootstrap of blocks 0 to 2, the last with a transaction, and what
+    /// [`finish_bootstrap`] is told of it. The rows are only in memory yet.
+    fn bootstrap_database(dir: &Path) -> (DB, Vec<BlockHeader>, BootstrapMeta) {
+        let mut options = Options::default();
+        options.create_if_missing(true);
+        options.create_missing_column_families(true);
+        let db = DB::open_cf(&options, dir, TABLES).expect("create");
+        let mut headers: Vec<BlockHeader> = Vec::new();
+        for number in 0..3 {
+            headers.push(BlockHeader {
+                number,
+                parent_hash: headers.last().map(BlockHeader::hash).unwrap_or_default(),
+                transactions_root: *EMPTY_TRIE_HASH,
+                receipts_root: *EMPTY_TRIE_HASH,
+                ..Default::default()
+            });
+        }
+        headers[2].transactions_root = H256::repeat_byte(1);
+        headers[2].receipts_root = H256::repeat_byte(2);
+        let mut unlogged = WriteOptions::default();
+        unlogged.disable_wal(true);
+        let put = |table: &str, key: &[u8], value: &[u8]| {
+            let cf = db.cf_handle(table).expect("table");
+            db.put_cf_opt(cf, key, value, &unlogged).expect("put");
+        };
+        for header in &headers {
+            let hash = header.hash();
+            let key = hash.encode_to_vec();
+            put(CANONICAL_BLOCK_HASHES, &header.number.to_le_bytes(), &key);
+            put(HEADERS, &key, &header.encode_to_vec());
+            let transactions = if header.number == 2 {
+                vec![ethrex_common::types::Transaction::LegacyTransaction(
+                    Default::default(),
+                )]
+            } else {
+                Vec::new()
+            };
+            let body = BlockBody {
+                transactions,
+                ommers: Vec::new(),
+                withdrawals: None,
+            };
+            put(BODIES, &key, &body.encode_to_vec());
+        }
+        put(RECEIPTS_V3, headers[2].hash().as_bytes(), b"receipts");
+        let meta = BootstrapMeta {
+            version: 1,
+            network: "test".to_string(),
+            chain_id: 1,
+            from_block: 0,
+            to_block: 2,
+            genesis_hash: headers[0].hash(),
+            block_hash: headers[2].hash(),
+            state_root: headers[2].state_root,
+            headers_exported: 3,
+            bodies_exported: 3,
+            receipts_exported: 1,
+            legacy_codes_exported: 0,
+        };
+        (db, headers, meta)
+    }
+
+    /// An exported bootstrap SHALL be given its metadata only once its files hold every row it
+    /// must have. One that was not flushed, or lacks a row, SHALL fail the export.
+    #[test]
+    fn a_bootstrap_whose_files_lack_a_row_gets_no_metadata() {
+        let source = tempfile::tempdir().expect("tempdir");
+        fs::write(source.path().join(STORE_METADATA_FILENAME), b"{}").expect("write");
+        let finish = |spoil: &dyn Fn(&DB, &[BlockHeader], &Path) -> PathBuf| {
+            let parent = tempfile::tempdir().expect("tempdir");
+            let dir = parent.path().join("bootstrap");
+            let (db, headers, meta) = bootstrap_database(&dir);
+            let left_in = spoil(&db, &headers, &dir);
+            let result = finish_bootstrap(db, &TABLES, &dir, source.path(), &headers, 0, &meta);
+            let written = [&dir, &left_in]
+                .iter()
+                .any(|dir| dir.join(BOOTSTRAP_META_FILE).exists());
+            assert_eq!(result.is_ok(), written);
+            result.map_err(|error| error.to_string())
+        };
+        assert_eq!(finish(&|_, _, dir| dir.to_path_buf()), Ok(()));
+
+        // Nowhere to write the files to.
+        let error = finish(&|_, _, dir| {
+            let moved = dir.with_extension("moved");
+            fs::rename(dir, &moved).expect("move");
+            moved
+        })
+        .expect_err("nothing was flushed");
+        assert!(error.contains("failed to flush"), "{error}");
+
+        let rows: [(&str, usize, &str); 7] = [
+            (CANONICAL_BLOCK_HASHES, 0, "the canonical hash of block 0"),
+            (CANONICAL_BLOCK_HASHES, 2, "the canonical hash of block 2"),
+            (HEADERS, 0, "the header of block 0"),
+            (HEADERS, 2, "the header of block 2"),
+            (BODIES, 0, "the body of block 0"),
+            (BODIES, 1, "the body of block 1"),
+            (RECEIPTS_V3, 2, "the receipts of block 2"),
+        ];
+        for (table, number, missing) in rows {
+            let error = finish(&|db, headers, dir| {
+                let hash = headers[number].hash();
+                let key = match table {
+                    CANONICAL_BLOCK_HASHES => headers[number].number.to_le_bytes().to_vec(),
+                    RECEIPTS_V3 => hash.as_bytes().to_vec(),
+                    _ => hash.encode_to_vec(),
+                };
+                db.delete_cf(db.cf_handle(table).expect("table"), key)
+                    .expect("delete");
+                dir.to_path_buf()
+            })
+            .expect_err(missing);
+            assert!(error.contains(missing), "{missing}: {error}");
+        }
+        // A body that says the block is empty, when its header says that it is not.
+        let error = finish(&|db, headers, dir| {
+            let empty = BlockBody::default().encode_to_vec();
+            let cf = db.cf_handle(BODIES).expect("table");
+            db.put_cf(cf, headers[2].hash().encode_to_vec(), empty)
+                .expect("put");
+            dir.to_path_buf()
+        })
+        .expect_err("an empty body");
+        assert!(error.contains("the transactions of block 2"), "{error}");
     }
 
     #[test]
