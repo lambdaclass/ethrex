@@ -155,6 +155,9 @@ pub const ETHREXDB_STATE_FILENAME: &str = "ethrexdb.dat";
 /// Directory a snapshot restore keeps in the datadir until it is done: its journal and the files
 /// still being written.
 pub const SNAPSHOT_SYNC_DIR: &str = ".snapshot_sync";
+/// The journal of a snapshot restore, in [`SNAPSHOT_SYNC_DIR`]. While it is there the restore is not
+/// done, and the database may lack anything.
+pub const SNAPSHOT_SYNC_JOURNAL_FILE: &str = "journal.json";
 /// Prefix used by temporary EthrexDB bulk-load staging files inside a datadir.
 pub const ETHREXDB_STAGING_PREFIX: &str = "ethrexdb.dat.staging.";
 /// Filename prefix for the pre-pivot backup created during atomic pivot installation.

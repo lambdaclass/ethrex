@@ -363,8 +363,20 @@ pub fn open_store_with_config(datadir: &Path, config: StoreConfig) -> Result<Sto
 }
 
 /// Opens a pre-existing Store or creates a new one with an explicit optional storage backend
-/// override (`"rocksdb"` or `"ethrexdb"`), falling back to `ETHREX_STORAGE_BACKEND`.
+/// override (`"rocksdb"` or `"ethrexdb"`), falling back to `ETHREX_STORAGE_BACKEND`. Refuses a
+/// datadir with an unfinished snapshot restore.
 pub fn open_store_with_backend(
+    datadir: &Path,
+    backend_override: Option<&str>,
+    config: StoreConfig,
+) -> Result<Store, StoreError> {
+    crate::labs_self_heal::refuse_unfinished_snapshot_restore(datadir)?;
+    open_restored_store(datadir, backend_override, config)
+}
+
+/// [`open_store_with_backend`] for the snapshot restore itself, which opens its database before it
+/// is finished.
+pub(crate) fn open_restored_store(
     datadir: &Path,
     backend_override: Option<&str>,
     config: StoreConfig,
@@ -1820,6 +1832,9 @@ pub async fn init_l1(
     );
 
     raise_fd_limit()?;
+
+    // Checked again under the lock, when the datadir is prepared.
+    crate::labs_self_heal::refuse_unfinished_snapshot_restore(&datadir)?;
 
     // Serialize any base->network datadir migration under an exclusive lock on `opts.datadir`
     // BEFORE creating the network subdirectory `datadir` (creating `datadir` first would make

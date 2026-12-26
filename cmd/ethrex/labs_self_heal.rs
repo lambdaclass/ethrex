@@ -282,6 +282,12 @@ pub fn assess_datadir_transition_readonly(
         return Ok(DatadirTransitionAssessment::Ready);
     }
 
+    if let Err(err) = refuse_unfinished_snapshot_restore(datadir) {
+        return Ok(DatadirTransitionAssessment::Refused {
+            reason: err.to_string(),
+        });
+    }
+
     // 1) Startup unconditionally refuses L1 operation against a datadir with L2 artifacts.
     if has_l2_datadir_artifacts(datadir)? {
         return Ok(DatadirTransitionAssessment::Refused {
@@ -1508,6 +1514,24 @@ fn path_exists_checked(path: &Path) -> Result<bool, StoreError> {
     })
 }
 
+/// Refuses a datadir with a snapshot restore that is not finished, which `ethrex archive
+/// snapshot-sync` alone may touch: a node started on it would run on whatever part of the database
+/// is in place, and a reset would delete what took hours to download.
+pub fn refuse_unfinished_snapshot_restore(datadir: &Path) -> Result<(), StoreError> {
+    let journal = datadir
+        .join(ethrex_storage::SNAPSHOT_SYNC_DIR)
+        .join(ethrex_storage::SNAPSHOT_SYNC_JOURNAL_FILE);
+    if !path_exists_checked(&journal)? {
+        return Ok(());
+    }
+    Err(StoreError::Custom(format!(
+        "refusing to use datadir {}: a snapshot restore into it is not finished ({}). Run `ethrex \
+         archive snapshot-sync` again to resume it, or delete the datadir to start over",
+        datadir.display(),
+        journal.display()
+    )))
+}
+
 fn is_rocksdb_presence_filename(name: &str) -> bool {
     if is_protected_operator_filename(name) || is_l2_artifact_name(name) {
         return false;
@@ -2441,6 +2465,7 @@ fn atomic_transition_wipe_and_write_meta(
     reason: &str,
 ) -> Result<(), StoreError> {
     let datadir = lock.datadir();
+    refuse_unfinished_snapshot_restore(datadir)?;
     // Validate identity symlink safety BEFORE durably publishing `.ethrex_transition_in_progress`,
     // so a refused identity check can NEVER leave an armed transition marker behind on disk.
     validate_identity_symlinks_for_wipe(datadir).map_err(|e| {
@@ -2622,6 +2647,7 @@ fn prepare_datadir_internal(
     expected_identity: Option<&ExpectedDbIdentity>,
 ) -> Result<DatadirPrepareOutcome, StoreError> {
     let datadir = lock.datadir();
+    refuse_unfinished_snapshot_restore(datadir)?;
     let requested_backend = normalize_storage_backend_name(Some(requested_backend))?;
     if requested_backend == "ethrexdb" && !cfg!(feature = "ethrexdb") {
         return Err(StoreError::Custom(
@@ -5907,6 +5933,61 @@ mod tests {
         assert!(!dev_policy.auto_reset_on_mismatch);
         assert!(!dev_policy.auto_reset_on_corrupt);
 
+        drop(lock);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// No automatic reset SHALL touch a datadir with a snapshot restore that is not finished,
+    /// whatever asks for it, nor a refusal over it, or over a missing archive, ask for one.
+    #[test]
+    fn an_unfinished_snapshot_restore_is_never_reset() {
+        let dir = temp_datadir("unfinished_restore");
+        let lock = DatadirLock::try_acquire(&dir).unwrap();
+        fs::write(dir.join("CURRENT"), b"MANIFEST-000001\n").unwrap();
+        fs::write(dir.join("000001.sst"), b"rocks").unwrap();
+        let journal = dir
+            .join(ethrex_storage::SNAPSHOT_SYNC_DIR)
+            .join(ethrex_storage::SNAPSHOT_SYNC_JOURNAL_FILE);
+        fs::create_dir_all(journal.parent().unwrap()).unwrap();
+
+        let native_lock = ethrex_storage::acquire_rocksdb_native_lock_guard(&dir).unwrap();
+        let reset = || {
+            atomic_transition_wipe_and_write_meta(
+                &lock,
+                &native_lock,
+                TransitionKind::Corrupt,
+                Some("rocksdb"),
+                "rocksdb",
+                None,
+                None,
+                "test",
+            )
+        };
+        fs::write(&journal, b"{}").unwrap();
+        for refused in [
+            reset(),
+            prepare_datadir_for_backend_and_epoch(&lock, "rocksdb", Some("other"), true)
+                .map(|_| ()),
+            prepare_datadir_non_destructive(&lock, "rocksdb", None, false).map(|_| ()),
+        ] {
+            let error = refused.unwrap_err();
+            assert!(error.to_string().contains("is not finished"), "{error}");
+            assert!(!is_auto_resettable_open_error(&error));
+        }
+        assert!(!is_auto_resettable_open_error(
+            &StoreError::ArchiveNotAttached
+        ));
+        assert!(is_protected_startup_error(
+            &StoreError::ArchiveNotAttached.into()
+        ));
+        assert!(journal.exists() && dir.join("000001.sst").exists());
+        assert!(!dir.join(TRANSITION_MARKER_FILENAME).exists());
+
+        // The same reset goes ahead without the journal.
+        fs::remove_file(&journal).unwrap();
+        reset().unwrap();
+        assert!(!dir.join("000001.sst").exists());
+        drop(native_lock);
         drop(lock);
         let _ = fs::remove_dir_all(&dir);
     }

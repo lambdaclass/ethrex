@@ -37,9 +37,10 @@ use crate::{
     cli::{Options, compute_effective_datadir},
     initializers::{
         get_network, init_blockchain, init_store_with_config_and_backend, init_tracing,
-        load_store_with_config_and_backend, migrate_datadir_if_needed, open_store_with_backend,
-        regenerate_head_state,
+        load_store_with_config_and_backend, migrate_datadir_if_needed, open_restored_store,
+        open_store_with_backend, regenerate_head_state,
     },
+    labs_self_heal::refuse_unfinished_snapshot_restore,
     utils::{init_datadir, is_memory_datadir},
 };
 
@@ -178,6 +179,13 @@ fn store_config(opts: &Options, archive: Option<Arc<dyn ArchiveBackend>>) -> Sto
         missing_archive: MissingArchive::Allow,
         ..opts.store_config()
     }
+}
+
+/// The data directory `opts` name, unless a snapshot restore into it is not finished.
+fn settled_datadir(opts: &Options, network: &Network) -> eyre::Result<PathBuf> {
+    let datadir = compute_effective_datadir(&opts.datadir, network, opts.dev);
+    refuse_unfinished_snapshot_restore(&datadir)?;
+    Ok(datadir)
 }
 
 /// Opens (or creates) the archive at `path` in the mode and trie stride the options ask for.
@@ -417,7 +425,7 @@ impl ImportEra1Command {
         let (_filter, _guard) = init_tracing(&self.opts);
         let opts = &self.opts;
         let network = get_network(opts);
-        let datadir = compute_effective_datadir(&opts.datadir, &network, opts.dev);
+        let datadir = settled_datadir(opts, &network)?;
         if is_memory_datadir(&datadir) {
             return Err(eyre::eyre!(
                 "importing era1 files needs a data directory on disk"
@@ -625,7 +633,7 @@ impl ImportEraCommand {
         let (_filter, _guard) = init_tracing(&self.opts);
         let opts = &self.opts;
         let network = get_network(opts);
-        let datadir = compute_effective_datadir(&opts.datadir, &network, opts.dev);
+        let datadir = settled_datadir(opts, &network)?;
         if is_memory_datadir(&datadir) {
             return Err(eyre::eyre!("an era runs into a data directory on disk"));
         }
@@ -1489,7 +1497,7 @@ impl ImportParallelCommand {
         if !self.skip_verify {
             let mut verify_opts = self.opts.clone();
             verify_opts.datadir = self.out_datadir.clone();
-            let (store, _archive, _) = open_for_inspection(&verify_opts).await?;
+            let (store, _archive, _) = open_settled_for_inspection(&verify_opts).await?;
             let verify_res = verify_archive(
                 &store,
                 &VerifyOptions {
@@ -1675,7 +1683,7 @@ impl BackfillJoinCommand {
     pub async fn run(self) -> eyre::Result<()> {
         let (_filter, _guard) = init_tracing(&self.opts);
         let (target_store, target_archive, target_archive_path) =
-            open_for_inspection(&self.opts).await?;
+            open_settled_for_inspection(&self.opts).await?;
         let pivot_base = match target_archive.pivot_base()? {
             Some(base) => base,
             None => {
@@ -1994,7 +2002,7 @@ impl AnchorPivotCommand {
         let (_filter, _guard) = init_tracing(&self.opts);
         let opts = &self.opts;
         let network = get_network(opts);
-        let datadir = compute_effective_datadir(&opts.datadir, &network, opts.dev);
+        let datadir = settled_datadir(opts, &network)?;
         if is_memory_datadir(&datadir) || !has_valid_db(&datadir) {
             return Err(eyre::eyre!("no database at {}", datadir.display()));
         }
@@ -2073,7 +2081,7 @@ impl ExportBootstrapCommand {
         let network = get_network(opts);
         let genesis = network.get_genesis()?;
         let genesis_hash = genesis.get_block().hash();
-        let datadir = compute_effective_datadir(&opts.datadir, &network, opts.dev);
+        let datadir = settled_datadir(opts, &network)?;
         if is_memory_datadir(&datadir) || !has_valid_db(&datadir) {
             return Err(eyre::eyre!("no database at {}", datadir.display()));
         }
@@ -2251,7 +2259,7 @@ impl SnapshotSyncCommand {
         // Closed again before the check below opens everything the way a node does.
         let restored = {
             let mut store =
-                open_store_with_backend(&datadir, backend_override, store_config(opts, None))
+                open_restored_store(&datadir, backend_override, store_config(opts, None))
                     .map_err(|error| eyre::eyre!("Failed to open restored database: {error}"))?;
             store.set_chain_config(&genesis.config).await?;
             store.load_initial_state().await?;
@@ -2324,7 +2332,7 @@ async fn open_era_datadir(
     opts: &Options,
 ) -> eyre::Result<(Store, Option<Arc<RocksDbArchiveStore>>)> {
     let network = get_network(opts);
-    let datadir = compute_effective_datadir(&opts.datadir, &network, opts.dev);
+    let datadir = settled_datadir(opts, &network)?;
     if is_memory_datadir(&datadir) || !has_valid_db(&datadir) {
         return Err(eyre::eyre!("no database at {}", datadir.display()));
     }
@@ -2357,9 +2365,17 @@ async fn open_era_datadir(
     Ok((store, archive))
 }
 
+/// [`open_for_inspection`], unless a snapshot restore into the data directory is not finished.
+async fn open_settled_for_inspection(
+    opts: &Options,
+) -> eyre::Result<(Store, Arc<RocksDbArchiveStore>, PathBuf)> {
+    settled_datadir(opts, &get_network(opts))?;
+    open_for_inspection(opts).await
+}
+
 /// Opens an existing archive node's database for inspection, the way the node opens it at
 /// start: the archive is attached (in the mode it was created in) and reconciled with the
-/// database.
+/// database. A snapshot restore checks what it restored with this before it is finished.
 async fn open_for_inspection(
     opts: &Options,
 ) -> eyre::Result<(Store, Arc<RocksDbArchiveStore>, PathBuf)> {
@@ -2385,7 +2401,7 @@ async fn open_for_inspection(
     let (backend_override, _) = resolve_archive_backend(opts)?;
     let genesis = network.get_genesis()?;
     let genesis_hash = genesis.get_block().hash();
-    let mut store = open_store_with_backend(&datadir, backend_override, store_config)
+    let mut store = open_restored_store(&datadir, backend_override, store_config)
         .map_err(|error| eyre::eyre!("Failed to open the database: {error}"))?;
     // Inspection never writes a genesis into a database that has none, and never opens
     // another network's database: both are refused before `add_initial_state`, which
@@ -2439,7 +2455,7 @@ pub struct StatsCommand {
 impl StatsCommand {
     pub async fn run(self) -> eyre::Result<()> {
         let (_filter, _guard) = init_tracing(&self.opts);
-        let (store, archive, archive_path) = open_for_inspection(&self.opts).await?;
+        let (store, archive, archive_path) = open_settled_for_inspection(&self.opts).await?;
         let body = print_stats(&store, &archive, &archive_path);
         with_shutdown(&store, body).await
     }
@@ -2556,7 +2572,7 @@ pub struct VerifyCommand {
 impl VerifyCommand {
     pub async fn run(self) -> eyre::Result<()> {
         let (_filter, _guard) = init_tracing(&self.opts);
-        let (store, archive, _) = open_for_inspection(&self.opts).await?;
+        let (store, archive, _) = open_settled_for_inspection(&self.opts).await?;
         let body = self.verify(&store, &archive).await;
         with_shutdown(&store, body).await
     }
@@ -2769,7 +2785,7 @@ impl BuildTxLocatorCommand {
         use ethrex_storage::tx_locator_v2::CompactTxLocatorV2Builder;
         let (_filter, _guard) = init_tracing(&self.opts);
         let network = get_network(&self.opts);
-        let datadir = compute_effective_datadir(&self.opts.datadir, &network, self.opts.dev);
+        let datadir = settled_datadir(&self.opts, &network)?;
         let (backend_override, _) = resolve_archive_backend(&self.opts)?;
         let mut store =
             open_store_with_backend(&datadir, backend_override, store_config(&self.opts, None))
@@ -2911,7 +2927,7 @@ impl ExportHistoryCommand {
             let to_blk = self
                 .to_block
                 .ok_or_else(|| eyre::eyre!("--to-block is required without --ere-dir"))?;
-            let datadir = compute_effective_datadir(&self.opts.datadir, &network, self.opts.dev);
+            let datadir = settled_datadir(&self.opts, &network)?;
             let (backend_override, _) = resolve_archive_backend(&self.opts)?;
             let mut store =
                 open_store_with_backend(&datadir, backend_override, store_config(&self.opts, None))
@@ -2960,7 +2976,7 @@ impl PruneHistoryCommand {
         let (_filter, _guard) = init_tracing(&self.opts);
         let network = get_network(&self.opts);
         let genesis = network.get_genesis()?;
-        let datadir = compute_effective_datadir(&self.opts.datadir, &network, self.opts.dev);
+        let datadir = settled_datadir(&self.opts, &network)?;
         let (backend_override, _) = resolve_archive_backend(&self.opts)?;
         let mut store =
             open_store_with_backend(&datadir, backend_override, store_config(&self.opts, None))
