@@ -27,7 +27,9 @@ use ethrex_blockchain::{BlockchainOptions, BlockchainType};
 use ethrex_common::{H256, fd_limit::raise_fd_limit};
 use ethrex_config::networks::Network;
 use ethrex_p2p::sync::{HistoryFiles, SyncMode};
-use ethrex_storage::{ArchiveBackend, Store, StoreConfig, error::StoreError, has_valid_db};
+use ethrex_storage::{
+    ArchiveBackend, MissingArchive, Store, StoreConfig, error::StoreError, has_valid_db,
+};
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use tracing::{info, warn};
 
@@ -118,6 +120,27 @@ pub fn open_archive(
     Ok(Some(Arc::new(archive)))
 }
 
+/// [`open_archive`] for `ethrex import` and `import-bench`, which execute every block whatever
+/// `--syncmode` says.
+pub fn open_archive_for_import(
+    opts: &Options,
+    datadir: &Path,
+    uses_ethrexdb: bool,
+) -> eyre::Result<Option<Arc<dyn ArchiveBackend>>> {
+    if !opts.archive {
+        return Ok(None);
+    }
+    raise_fd_limit()?;
+    init_datadir(datadir);
+    let opts = Options {
+        syncmode: SyncMode::Full,
+        ..opts.clone()
+    };
+    let backend = if uses_ethrexdb { "ethrexdb" } else { "rocksdb" };
+    let archive = open_archive(&opts, datadir, backend)?;
+    Ok(archive.map(|archive| archive as Arc<dyn ArchiveBackend>))
+}
+
 /// Resolves the storage backend for offline archive subcommands from `--storage-backend`
 /// (taking precedence over `ETHREX_STORAGE_BACKEND`), returning `(explicit_override, normalized_name)`.
 fn resolve_archive_backend(opts: &Options) -> eyre::Result<(Option<&'static str>, &'static str)> {
@@ -147,10 +170,12 @@ fn check_backend_archive_mode(requested_backend: &str, mode: ArchiveMode) -> eyr
     Ok(())
 }
 
-/// How a subcommand opens a database: as `opts` say, with `archive` attached.
+/// How a subcommand opens a database: as `opts` say, with `archive` attached. Those that attach
+/// none read the database, or bring it a new archive, and execute no block.
 fn store_config(opts: &Options, archive: Option<Arc<dyn ArchiveBackend>>) -> StoreConfig {
     StoreConfig {
         archive,
+        missing_archive: MissingArchive::Allow,
         ..opts.store_config()
     }
 }
@@ -3061,6 +3086,7 @@ mod tests {
                 "{command:?}"
             );
             assert_eq!(configured.ethrexdb.flat_cache_mib, Some(64), "{command:?}");
+            assert_eq!(configured.missing_archive, MissingArchive::Allow);
             assert_eq!(parse(&[]).ethrexdb, Default::default(), "{command:?}");
         }
     }

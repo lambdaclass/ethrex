@@ -1063,6 +1063,17 @@ pub struct Options {
         env = "ETHREX_ARCHIVE_DATADIR"
     )]
     pub archive_datadir: Option<PathBuf>,
+    // Without an environment variable, which would give the archive up again on every start.
+    #[cfg(feature = "archive")]
+    #[arg(
+        long = "archive.detach",
+        action = ArgAction::SetTrue,
+        default_value = "false",
+        conflicts_with = "archive",
+        help = "Open the database of an archive node without its archive, which is then given up for good: it would miss the blocks executed from here on. Without this, such a database is only opened with --archive.",
+        help_heading = "Archive options"
+    )]
+    pub archive_detach: bool,
     /// Typed `[storage.ethrexdb]` overrides loaded from `ethrex.toml` (not a CLI flag).
     #[arg(skip)]
     pub ethrexdb_config: ethrex_storage::EthrexDbConfig,
@@ -1115,16 +1126,26 @@ impl Options {
     }
 
     /// How to open the database: what these options, and the configuration file they were read
-    /// with, set.
+    /// with, set. Without `--archive.detach` the database of an archive node needs its archive,
+    /// which the caller attaches.
     pub fn store_config(&self) -> ethrex_storage::StoreConfig {
         ethrex_storage::StoreConfig {
             code_cache_size: self.code_cache_size,
+            missing_archive: self.missing_archive(),
             ethrexdb: self.ethrexdb_config.clone(),
             ..self
                 .rocksdb_block_cache_size
                 .map(ethrex_storage::StoreConfig::with_rocksdb_block_cache_size)
                 .unwrap_or_default()
         }
+    }
+
+    fn missing_archive(&self) -> ethrex_storage::MissingArchive {
+        #[cfg(feature = "archive")]
+        if self.archive_detach {
+            return ethrex_storage::MissingArchive::Detach;
+        }
+        ethrex_storage::MissingArchive::Refuse
     }
 }
 
@@ -1209,6 +1230,8 @@ impl Default for Options {
             archive_bulk_ingest: false,
             #[cfg(feature = "archive")]
             archive_datadir: None,
+            #[cfg(feature = "archive")]
+            archive_detach: false,
             ethrexdb_config: Default::default(),
             self_heal_config: Default::default(),
         }
@@ -1621,12 +1644,17 @@ impl Subcommand {
                     BlockchainType::L1
                 };
                 let store_config = ethrex_storage::StoreConfig {
-                    code_cache_size: opts.code_cache_size,
-                    ethrexdb: opts.ethrexdb_config.clone(),
-                    ..opts
-                        .rocksdb_block_cache_size
-                        .map(ethrex_storage::StoreConfig::with_rocksdb_block_cache_size)
-                        .unwrap_or_default()
+                    #[cfg(feature = "archive")]
+                    archive: if l2 {
+                        None
+                    } else {
+                        crate::archive::open_archive_for_import(
+                            opts,
+                            &effective_datadir,
+                            will_use_ethrexdb,
+                        )?
+                    },
+                    ..opts.store_config()
                 };
                 // Carry the pre-removal backend decision through `--removedb` so wiping an
                 // existing EthrexDB datadir does not silently switch to RocksDB on empty-dir
@@ -1711,12 +1739,17 @@ impl Subcommand {
                     BlockchainType::L1
                 };
                 let store_config = ethrex_storage::StoreConfig {
-                    code_cache_size: opts.code_cache_size,
-                    ethrexdb: opts.ethrexdb_config.clone(),
-                    ..opts
-                        .rocksdb_block_cache_size
-                        .map(ethrex_storage::StoreConfig::with_rocksdb_block_cache_size)
-                        .unwrap_or_default()
+                    #[cfg(feature = "archive")]
+                    archive: if l2 {
+                        None
+                    } else {
+                        crate::archive::open_archive_for_import(
+                            opts,
+                            &effective_datadir,
+                            will_use_ethrexdb,
+                        )?
+                    },
+                    ..opts.store_config()
                 };
                 let resolved_backend = opts
                     .storage_backend
@@ -1767,12 +1800,8 @@ impl Subcommand {
                     last,
                     opts.storage_backend.map(StorageBackendArg::as_str),
                     ethrex_storage::StoreConfig {
-                        code_cache_size: opts.code_cache_size,
-                        ethrexdb: opts.ethrexdb_config.clone(),
-                        ..opts
-                            .rocksdb_block_cache_size
-                            .map(ethrex_storage::StoreConfig::with_rocksdb_block_cache_size)
-                            .unwrap_or_default()
+                        missing_archive: ethrex_storage::MissingArchive::Allow,
+                        ..opts.store_config()
                     },
                 )
                 .await?;
@@ -2171,6 +2200,12 @@ async fn import_blocks_with_backend_and_lock(
             requested_epoch.as_deref(),
             &import_identity,
         )?;
+    }
+    #[cfg(feature = "archive")]
+    if store.has_archive() {
+        crate::archive::wait_for_flat_key_values(&store, true)
+            .await
+            .map_err(|e| ChainError::Custom(format!("flat key-value generation failed: {e}")))?;
     }
     let blockchain = init_blockchain(store.clone(), blockchain_opts);
     blockchain.warm_up_for_execution();
@@ -2985,6 +3020,12 @@ async fn import_blocks_bench_with_store_config_and_backend_and_lock(
             requested_epoch.as_deref(),
             &import_identity,
         )?;
+    }
+    #[cfg(feature = "archive")]
+    if store.has_archive() {
+        crate::archive::wait_for_flat_key_values(&store, true)
+            .await
+            .map_err(|e| ChainError::Custom(format!("flat key-value generation failed: {e}")))?;
     }
     let blockchain = init_blockchain(store.clone(), blockchain_opts);
     blockchain.warm_up_for_execution();

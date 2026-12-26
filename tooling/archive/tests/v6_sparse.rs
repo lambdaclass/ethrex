@@ -2739,7 +2739,11 @@ async fn v6_sparse_native_era_parallel_export_bootstrap_run_and_merge() {
         &[era1_dirs, EraDirs::of_datadir(&era2_root)],
         &merged_dirs,
         |path| {
-            let mut s = Store::new(path, EngineType::EthrexDbHybrid)?;
+            let mut s = Store::new_with_config(
+                path,
+                EngineType::EthrexDbHybrid,
+                common::without_archive(),
+            )?;
             let cfg = chain_cfg;
             tokio::task::block_in_place(|| {
                 tokio::runtime::Handle::current().block_on(s.set_chain_config(&cfg))
@@ -3281,7 +3285,11 @@ async fn v6_sparse_consuming_three_era_merge_and_concurrent_checkpoint_reads() {
         ],
         &EraDirs::of_datadir(&merged_root),
         |path| {
-            let mut s = Store::new(path, EngineType::EthrexDbHybrid)?;
+            let mut s = Store::new_with_config(
+                path,
+                EngineType::EthrexDbHybrid,
+                common::without_archive(),
+            )?;
             let cfg = chain_cfg;
             tokio::task::block_in_place(|| {
                 tokio::runtime::Handle::current().block_on(s.set_chain_config(&cfg))
@@ -3505,7 +3513,8 @@ async fn v6_sparse_merge_fails_closed_on_missing_native_dirty_prefix() {
 
     let chain_cfg = genesis.config;
     let open = |path: &std::path::Path| {
-        let mut s = Store::new(path, EngineType::EthrexDbHybrid)?;
+        let mut s =
+            Store::new_with_config(path, EngineType::EthrexDbHybrid, common::without_archive())?;
         let cfg = chain_cfg;
         tokio::task::block_in_place(|| {
             tokio::runtime::Handle::current().block_on(s.set_chain_config(&cfg))
@@ -3683,7 +3692,8 @@ async fn v6_sparse_consume_merge_rejects_nested_output_and_corrupt_interior_shar
 
     let chain_cfg = genesis.config;
     let open = |path: &std::path::Path| {
-        let mut s = Store::new(path, EngineType::EthrexDbHybrid)?;
+        let mut s =
+            Store::new_with_config(path, EngineType::EthrexDbHybrid, common::without_archive())?;
         let cfg = chain_cfg;
         tokio::task::block_in_place(|| {
             tokio::runtime::Handle::current().block_on(s.set_chain_config(&cfg))
@@ -3881,7 +3891,8 @@ async fn v6_sparse_consume_merge_parent_tail_wrong_commitment_and_resume() {
 
     let chain_cfg = genesis.config;
     let open = |path: &std::path::Path| {
-        let mut s = Store::new(path, EngineType::EthrexDbHybrid)?;
+        let mut s =
+            Store::new_with_config(path, EngineType::EthrexDbHybrid, common::without_archive())?;
         let cfg = chain_cfg;
         tokio::task::block_in_place(|| {
             tokio::runtime::Handle::current().block_on(s.set_chain_config(&cfg))
@@ -4209,7 +4220,7 @@ async fn v6_sparse_anchor_pivot_rotate_and_rejoin() {
     let mut store_no_arch = Store::new_with_config(
         dir.path().join("db"),
         EngineType::EthrexDbHybrid,
-        StoreConfig::default(),
+        common::without_archive(),
     )
     .expect("open without archive");
     store_no_arch
@@ -4370,7 +4381,7 @@ async fn v6_sparse_segment_router_off_stride_three_segments_and_fail_closed() {
         let mut s = Store::new_with_config(
             dir.path().join("db"),
             EngineType::EthrexDbHybrid,
-            StoreConfig::default(),
+            common::without_archive(),
         )
         .expect("open db for anchor 5");
         s.set_chain_config(&genesis.config).await.unwrap();
@@ -4440,7 +4451,7 @@ async fn v6_sparse_segment_router_off_stride_three_segments_and_fail_closed() {
         let mut s = Store::new_with_config(
             dir.path().join("db"),
             EngineType::EthrexDbHybrid,
-            StoreConfig::default(),
+            common::without_archive(),
         )
         .expect("open db for anchor 10");
         s.set_chain_config(&genesis.config).await.unwrap();
@@ -4721,8 +4732,11 @@ impl PublishedSnapshot {
         let lock = DatadirLock::try_acquire(&datadir)?;
         let mut journal = restore.begin(&lock)?;
         restore.download(&mut journal).await?;
-        let mut store =
-            Store::new_with_config(&datadir, EngineType::EthrexDbHybrid, StoreConfig::default())?;
+        let mut store = Store::new_with_config(
+            &datadir,
+            EngineType::EthrexDbHybrid,
+            common::without_archive(),
+        )?;
         store.set_chain_config(&self.genesis.config).await?;
         store.load_initial_state().await?;
         let stride = (mode == ArchiveMode::Sparse).then_some(4);
@@ -4806,7 +4820,7 @@ async fn publish_snapshot() -> PublishedSnapshot {
         let mut s = Store::new_with_config(
             src_dir.path().join("db"),
             EngineType::EthrexDbHybrid,
-            StoreConfig::default(),
+            common::without_archive(),
         )
         .expect("open store");
         s.set_chain_config(&genesis.config)
@@ -5139,7 +5153,7 @@ async fn v6_snapshot_restore_never_touches_an_existing_database() {
     let running = Store::new_with_config(
         node.join("db"),
         EngineType::EthrexDbHybrid,
-        StoreConfig::default(),
+        common::without_archive(),
     )
     .unwrap();
     let error = restore(node).await;
@@ -5350,6 +5364,12 @@ async fn v6_plain_snapshot_restore_does_not_claim_to_check_the_state_root() {
         .expect("restore");
     assert_eq!(restored.block_number, 10);
     assert!(!restored.state_root_recomputed);
+
+    // What was restored is an archive node's database, and opens as nothing else.
+    assert!(matches!(
+        Store::new(dir.path().join("db"), EngineType::EthrexDbHybrid),
+        Err(StoreError::ArchiveNotAttached)
+    ));
 }
 
 /// A bootstrap holds the bodies and receipts of its last blocks only, each kind from a block of

@@ -15,7 +15,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use tracing::warn;
 
 use crate::{
-    api::{StorageReadView, tables::MISC_VALUES},
+    api::{StorageBackend, StorageReadView, tables::MISC_VALUES},
     archive::HistoricalStateView,
     error::StoreError,
     store::{AccountUpdatesList, Store, hash_address_fixed, hash_key_fixed},
@@ -70,6 +70,59 @@ pub(crate) const DISK_EDGE_BLOCK_KEY: &[u8] = b"disk_edge_block";
 
 /// Key in [`MISC_VALUES`] recording the hash of the block at [`DISK_EDGE_BLOCK_KEY`].
 pub(crate) const DISK_EDGE_BLOCK_HASH_KEY: &[u8] = b"disk_edge_block_hash";
+
+/// Key in [`MISC_VALUES`] present while the database belongs to an archive node: from the moment an
+/// archive is attached to it, or anchored at its head, until the operator gives the archive up.
+const ARCHIVE_ATTACHED_KEY: &[u8] = b"archive_attached";
+
+/// Whether the database `read_view` reads from has an archive (see [`ARCHIVE_ATTACHED_KEY`]).
+pub(crate) fn is_archive_attached(read_view: &dyn StorageReadView) -> Result<bool, StoreError> {
+    Ok(read_view.get(MISC_VALUES, ARCHIVE_ATTACHED_KEY)?.is_some())
+}
+
+/// Durably records whether the database has an archive, unless it says so already.
+pub(crate) fn record_archive_attached(
+    backend: &dyn StorageBackend,
+    attached: bool,
+) -> Result<(), StoreError> {
+    if is_archive_attached(backend.begin_read()?.as_ref())? == attached {
+        return Ok(());
+    }
+    let mut tx = backend.begin_write()?;
+    if attached {
+        tx.put(MISC_VALUES, ARCHIVE_ATTACHED_KEY, &[1])?;
+    } else {
+        tx.delete(MISC_VALUES, ARCHIVE_ATTACHED_KEY)?;
+    }
+    tx.commit()?;
+    backend.sync_wal()
+}
+
+/// What opening a database that has an archive does when the archive is not attached (see
+/// [`crate::StoreConfig::missing_archive`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum MissingArchive {
+    /// Refuses with [`StoreError::ArchiveNotAttached`]: blocks executed without the archive would
+    /// be missing from it for good.
+    #[default]
+    Refuse,
+    /// Opens it, and leaves it an archive node's. Only for tools that execute no block.
+    Allow,
+    /// Opens it, and forgets the archive for good.
+    Detach,
+}
+
+impl MissingArchive {
+    /// Whether the archive of the database `read_view` reads from has to be left able to go on,
+    /// in an open that does not attach it.
+    pub(crate) fn check(self, read_view: &dyn StorageReadView) -> Result<bool, StoreError> {
+        match (is_archive_attached(read_view)?, self) {
+            (false, _) | (true, Self::Detach) => Ok(false),
+            (true, Self::Allow) => Ok(true),
+            (true, Self::Refuse) => Err(StoreError::ArchiveNotAttached),
+        }
+    }
+}
 
 /// Reads the block hash at [`DISK_EDGE_BLOCK_HASH_KEY`] through `read_view`.
 pub(crate) fn read_disk_edge_block_hash(

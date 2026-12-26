@@ -956,9 +956,11 @@ async fn assert_merged_eras_serve_as_reference(
 ) {
     let dirs: Vec<_> = eras.iter().map(|dir| common::eras::era_dirs(dir)).collect();
     let out = common::eras::era_dirs(merged);
-    merge_eras(&dirs, &out, |path| Store::new(path, EngineType::RocksDB))
-        .await
-        .expect("merge the eras");
+    merge_eras(&dirs, &out, |path| {
+        Store::new_with_config(path, EngineType::RocksDB, common::without_archive())
+    })
+    .await
+    .expect("merge the eras");
     let archive = Arc::new(
         RocksDbArchiveStore::open_existing(&out.archive).expect("open the merged archive"),
     );

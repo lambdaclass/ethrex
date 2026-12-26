@@ -2363,7 +2363,8 @@ pub fn check_era_seams(manifests: &[EraDoneManifest]) -> Result<(), StoreError> 
 
 /// Assembles in `out` the data of a node that ran the whole stretch of the chain the eras in
 /// `eras`, oldest first, ran on their own (see [`check_era_seams`]), opening main databases
-/// with `open_store`:
+/// with `open_store`, which must take them without their archives (see
+/// [`ethrex_storage::MissingArchive::Allow`]):
 /// - the main database is a copy of the last era's, which holds the state at the chain's last
 ///   block, with the blocks and codes of the eras before it copied in (see
 ///   [`Store::import_history_from`]), the trie nodes they left on disk that it lacks (see

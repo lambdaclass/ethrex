@@ -2424,6 +2424,8 @@ pub struct StoreConfig {
     pub persist_channel_capacity: usize,
     /// Optional archive backend recording historical state reverse diffs across commits.
     pub archive: Option<Arc<dyn crate::archive::ArchiveBackend>>,
+    /// What to do when the database has an archive and `archive` is `None`.
+    pub missing_archive: crate::MissingArchive,
     /// Which blocks' payloads (bodies, receipts, tx index) the store retains permanently.
     pub chain_history_retention: crate::chain_history::ChainHistoryRetention,
     /// Typed EthrexDB operational defaults loaded from `ethrex.toml` `[storage.ethrexdb]`.
@@ -2442,6 +2444,7 @@ impl StoreConfig {
             code_cache_size: None,
             persist_channel_capacity: DEFAULT_PERSIST_CHANNEL_CAPACITY,
             archive: None,
+            missing_archive: crate::MissingArchive::Refuse,
             chain_history_retention: crate::chain_history::ChainHistoryRetention::All,
             ethrexdb: EthrexDbConfig::default(),
         }
@@ -13633,6 +13636,8 @@ impl Store {
         } else {
             None
         };
+        // Before the archive starts, so that no node can run past it if this stops in between.
+        crate::archive_support::record_archive_attached(self.backend.as_ref(), true)?;
         archive.initialize_at_verified_pivot(
             block_number,
             block_hash,
@@ -14473,6 +14478,11 @@ impl Store {
                     // `receipts`) are still readable during the migration.
                     let rocksdb = RocksDBBackend::open(&path, config.rocksdb_block_cache_size)?;
                     rocksdb.set_exclusive_datadir_lock(lock);
+                    if config.archive.is_none() {
+                        config
+                            .missing_archive
+                            .check(rocksdb.begin_read()?.as_ref())?;
+                    }
                     let rocksdb = Arc::new(rocksdb);
                     crate::migrations::run_pending_migrations(rocksdb.as_ref(), &db_path, v)?;
                     rocksdb.drop_obsolete_cfs(&path);
@@ -14483,6 +14493,7 @@ impl Store {
                         DB_COMMIT_THRESHOLD,
                         config.persist_channel_capacity,
                         config.archive,
+                        config.missing_archive,
                     )?;
                     store.uses_cow_snapshots = false;
                     return Ok(store);
@@ -14517,6 +14528,7 @@ impl Store {
                     DB_COMMIT_THRESHOLD,
                     config.persist_channel_capacity,
                     config.archive,
+                    config.missing_archive,
                 )?;
                 store.uses_cow_snapshots = false;
                 store
@@ -14531,6 +14543,7 @@ impl Store {
                     &path,
                     config.rocksdb_block_cache_size,
                     config.archive.is_some(),
+                    config.missing_archive,
                     bulk_ingest,
                     &config.ethrexdb,
                 )?;
@@ -14556,6 +14569,7 @@ impl Store {
                     DB_COMMIT_THRESHOLD,
                     config.persist_channel_capacity,
                     config.archive,
+                    config.missing_archive,
                 )?;
                 store.uses_cow_snapshots = false;
                 store
@@ -14568,6 +14582,7 @@ impl Store {
                     IN_MEMORY_COMMIT_THRESHOLD,
                     config.persist_channel_capacity,
                     config.archive,
+                    config.missing_archive,
                 )?
             }
         };
@@ -14609,6 +14624,7 @@ impl Store {
             commit_threshold,
             persist_channel_capacity,
             None,
+            crate::MissingArchive::Refuse,
         )
     }
 
@@ -14618,8 +14634,11 @@ impl Store {
         commit_threshold: usize,
         persist_channel_capacity: usize,
         archive: Option<Arc<dyn crate::archive::ArchiveBackend>>,
+        missing_archive: crate::MissingArchive,
     ) -> Result<Self, StoreError> {
-        Self::from_backend_inner_with_options(
+        let has_archive =
+            archive.is_some() || missing_archive.check(backend.begin_read()?.as_ref())?;
+        let store = Self::from_backend_inner_with_options(
             backend,
             db_path,
             commit_threshold,
@@ -14628,7 +14647,11 @@ impl Store {
             true,
             false,
             archive,
-        )
+        )?;
+        // Recorded once the archive is known to be this database's, and before any block is
+        // executed.
+        crate::archive_support::record_archive_attached(store.backend.as_ref(), has_archive)?;
+        Ok(store)
     }
 
     #[cfg(test)]
@@ -31886,6 +31909,30 @@ pub fn has_canonical_block_1_body_read_only(path: &Path) -> Result<bool, StoreEr
         };
         let hash = H256::decode(&hash)?;
         has_body_read_only(&backend, view.as_ref(), 1, hash)
+    }
+    #[cfg(not(feature = "rocksdb"))]
+    {
+        let _ = path;
+        Ok(false)
+    }
+}
+
+/// Whether the database at `path` has an archive, wherever that is (see
+/// [`crate::MissingArchive`]), read strictly read-only.
+pub fn has_archive_read_only(path: &Path) -> Result<bool, StoreError> {
+    #[cfg(feature = "rocksdb")]
+    {
+        let has_current = path.join("CURRENT").try_exists().map_err(|e| {
+            StoreError::Custom(format!(
+                "failed to stat {}/CURRENT during read-only archive check: {e}",
+                path.display()
+            ))
+        })?;
+        if !has_current {
+            return Ok(false);
+        }
+        let backend = RocksDBBackend::open_read_only(path)?;
+        crate::archive_support::is_archive_attached(backend.begin_read()?.as_ref())
     }
     #[cfg(not(feature = "rocksdb"))]
     {

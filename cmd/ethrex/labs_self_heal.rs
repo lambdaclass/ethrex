@@ -2402,6 +2402,19 @@ fn verify_identity_before_reset_readonly(
         {
             return Err(full_history_datadir_error(datadir));
         }
+
+        // The archive may be outside the datadir, and the options may not name it.
+        match ethrex_storage::has_archive_read_only(datadir) {
+            Ok(false) => {}
+            Ok(true) => {
+                return Err(StoreError::Custom(format!(
+                    "datadir {} is the database of an archive node; refusing automatic reset",
+                    datadir.display()
+                )));
+            }
+            Err(err) if allow_corrupt_rocksdb && is_rocksdb_read_only_corruption_error(&err) => {}
+            Err(err) => return Err(err),
+        }
     }
 
     Ok(())
@@ -3160,6 +3173,7 @@ pub fn is_protected_startup_error(err: &eyre::Report) -> bool {
                 StoreError::IncompatibleChainConfig
                 | StoreError::NotFoundDBVersion
                 | StoreError::LockError
+                | StoreError::ArchiveNotAttached
                 | StoreError::MigrationFailed { .. } => return true,
                 StoreError::IncompatibleDBVersion { found, expected } if found > expected => {
                     return true;
@@ -3308,6 +3322,7 @@ pub fn is_auto_resettable_open_error(err: &StoreError) -> bool {
         StoreError::IncompatibleChainConfig
         | StoreError::NotFoundDBVersion
         | StoreError::LockError
+        | StoreError::ArchiveNotAttached
         | StoreError::MigrationFailed { .. } => false,
         StoreError::Custom(msg) => {
             let lower = msg.to_ascii_lowercase();
@@ -5892,6 +5907,55 @@ mod tests {
         assert!(!dev_policy.auto_reset_on_mismatch);
         assert!(!dev_policy.auto_reset_on_corrupt);
 
+        drop(lock);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The database of an archive node SHALL not be reset, though the node was started without
+    /// `--archive` and its archive is nowhere in the datadir.
+    #[cfg(feature = "archive")]
+    #[test]
+    fn the_database_of_an_archive_node_is_never_reset() {
+        use ethrex_archive::{ArchiveMode, RocksDbArchiveStore};
+        use ethrex_storage::{ArchiveBackend, EngineType, Store, StoreConfig};
+
+        let dir = temp_datadir("archive_database");
+        let elsewhere = tempfile::tempdir().unwrap();
+        let identity = ExpectedDbIdentity {
+            chain_id: 1,
+            genesis_hash: ethrex_common::H256::repeat_byte(7),
+            sync_mode: "snap",
+        };
+        let lock = DatadirLock::try_acquire(&dir).unwrap();
+        let archive = RocksDbArchiveStore::open(elsewhere.path(), ArchiveMode::Plain).unwrap();
+        let config = StoreConfig {
+            archive: Some(std::sync::Arc::new(archive) as std::sync::Arc<dyn ArchiveBackend>),
+            ..StoreConfig::with_rocksdb_block_cache_size(8 * 1024 * 1024)
+        };
+        drop(Store::new_with_config(&dir, EngineType::RocksDB, config).unwrap());
+        write_storage_meta(
+            &dir,
+            &StorageDatadirMeta::with_identity("rocksdb", None, Some(&identity)),
+        )
+        .unwrap();
+        let sst_count = || fs::read_dir(&dir).unwrap().count();
+        let before = sst_count();
+        let error = prepare_datadir_for_backend_and_epoch_checked(
+            &lock,
+            "rocksdb",
+            Some("other"),
+            true,
+            true,
+            true,
+            true,
+            &identity,
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("database of an archive node"),
+            "{error}"
+        );
+        assert_eq!(sst_count(), before);
         drop(lock);
         let _ = fs::remove_dir_all(&dir);
     }

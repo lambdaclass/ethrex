@@ -498,6 +498,8 @@ Stop every process using the relevant databases before offline `ethrex archive` 
 
 Continue using `--archive` and the original mode when restarting the live node. Supply the same `--archive.datadir` override to commands that open a relocated archive.
 
+The database of an archive node remembers that it has an archive. Without `--archive`, the node, `ethrex import` and `ethrex import-bench` refuse to open it, and nothing changes: blocks executed without the archive would be missing from it for good. To keep the database and give the archive up, start once with `--archive.detach`. The archive cannot be attached again afterwards. Commands that execute no block, such as `ethrex export`, open the database either way.
+
 With EthrexDB v6, archive RocksDB commits become durable **before EthrexDB's superblock advances**. Startup rolls back speculative archive suffixes, replays available canonical blocks when durable state lags the recorded head, and reconciles interrupted SnapSync pivot installations without manual database edits.
 
 An archive missing history below the already durable state boundary, or belonging to a different block identity, fails closed. Crash recovery cannot reconstruct history that was never archived. Back up the main database, bytecodes, and archive together while stopped.

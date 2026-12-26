@@ -6021,7 +6021,14 @@ impl EthrexDbHybridBackend<RocksDbChainHistory> {
         block_cache_size: usize,
         ethrexdb_cfg: &crate::store::EthrexDbConfig,
     ) -> Result<Self, StoreError> {
-        Self::open_with_options_and_config(path, block_cache_size, false, false, ethrexdb_cfg)
+        Self::open_with_options_and_config(
+            path,
+            block_cache_size,
+            false,
+            crate::MissingArchive::Refuse,
+            false,
+            ethrexdb_cfg,
+        )
     }
 
     /// Opens the hybrid backend. When `archive_attached` is `true` (an archive will be attached
@@ -6042,15 +6049,19 @@ impl EthrexDbHybridBackend<RocksDbChainHistory> {
             path,
             block_cache_size,
             archive_attached,
+            crate::MissingArchive::Refuse,
             bulk_ingest,
             &crate::store::EthrexDbConfig::default(),
         )
     }
 
+    /// [`Self::open_with_options`]. Without `archive_attached`, `missing_archive` says what to do
+    /// with a database that has an archive.
     pub fn open_with_options_and_config(
         path: impl AsRef<Path>,
         block_cache_size: usize,
         archive_attached: bool,
+        missing_archive: crate::MissingArchive,
         bulk_ingest: bool,
         ethrexdb_cfg: &crate::store::EthrexDbConfig,
     ) -> Result<Self, StoreError> {
@@ -6081,6 +6092,10 @@ impl EthrexDbHybridBackend<RocksDbChainHistory> {
                 RocksDbChainHistory::open_archival_sidecar(path.as_ref(), block_cache_size)?;
             (history, block_cache_size)
         };
+        // Ahead of the recovery of a pivot installation, which deletes the files that an archive
+        // that is not there yet needs to start at the pivot.
+        let archive_attached =
+            archive_attached || missing_archive.check(history.begin_read()?.as_ref())?;
         Self::open_with_owned_history_and_code_slab_env(
             path.as_ref(),
             Arc::new(history),
@@ -15338,6 +15353,7 @@ mod tests {
                 dir.path(),
                 8 * 1024 * 1024,
                 archive_attached,
+                crate::MissingArchive::Refuse,
                 false,
                 &config,
             )
