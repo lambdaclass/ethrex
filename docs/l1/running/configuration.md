@@ -212,7 +212,7 @@ ethrex doctor --datadir /var/lib/ethrex --json
 | `ETHREXDB_IO_BACKEND` | `[storage.ethrexdb]` `io_backend` | `"posix"`, `"uring-buffered"`, or `"uring-direct"` (legacy `"direct"` / `"uring"` -> `"uring-direct"`, `"buffered"` -> `"uring-buffered"`). |
 | `ETHREXDB_DIRECT_IO` | `[storage.ethrexdb]` `direct_io` | Boolean (`true` / `false`); on Linux, `direct_io = true` is equivalent to `io_backend = "uring-direct"`. |
 | `ETHREXDB_CODE_SLAB` | `[storage.ethrexdb]` `code_slab` | Boolean (`true` / `false`). |
-| `ETHREXDB_CODE_SLAB_PATH` | `[storage.ethrexdb]` `code_slab_path` | String path outside the datadir. |
+| `ETHREXDB_CODE_SLAB_PATH` | `[storage.ethrexdb]` `code_slab_path` | String path outside the datadir. Refused for a database that already has its bytecode in `<datadir>/ethrexdb.code`. |
 | `ETHREXDB_LIDX` | `[storage.ethrexdb]` `lidx` | Boolean (`true` / `false`). |
 | `ETHREXDB_AUTO_SFLT` | `[storage.ethrexdb]` `auto_sflt` | Boolean (`true` / `false`). |
 | `ETHREXDB_SFLT_PATH` | `[storage.ethrexdb]` `sflt_path` | String path to custom `.sflt` sidecar. |

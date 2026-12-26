@@ -3274,6 +3274,54 @@ pub(crate) fn configured_external_code_slab_paths_for<H: ChainHistoryStore>(
     Ok(out)
 }
 
+/// Refuses to bind a database to the CodeSlab `external` when it is bound to none yet and its
+/// managed one, `managed`, holds bytecode: the database would lose the contracts that are there.
+fn refuse_to_hide_managed_code_slab(managed: &Path, external: &Path) -> Result<(), StoreError> {
+    if external == managed || !path_has_content(managed)? {
+        return Ok(());
+    }
+    Err(StoreError::Custom(format!(
+        "refusing to use ETHREXDB_CODE_SLAB_PATH {} while {} holds the bytecode of this database (would hide persisted bytecodes); unset ETHREXDB_CODE_SLAB_PATH and storage.ethrexdb.code_slab_path, or move that file there first",
+        external.display(),
+        managed.display()
+    )))
+}
+
+fn path_has_content(path: &Path) -> Result<bool, StoreError> {
+    match std::fs::metadata(path) {
+        Ok(meta) => Ok(meta.len() > 0),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(StoreError::Custom(format!(
+            "failed to stat code slab {}: {err}",
+            path.display()
+        ))),
+    }
+}
+
+/// Fails if the environment or `cfg` has databases keep their bytecode elsewhere than in
+/// `<datadir>/ethrexdb.code`, or in no CodeSlab. A restored snapshot has it there.
+pub(crate) fn require_managed_code_slab(
+    cfg: &crate::store::EthrexDbConfig,
+) -> Result<(), StoreError> {
+    let external = read_env_utf8_strict("ETHREXDB_CODE_SLAB_PATH")?
+        .filter(|raw| !raw.trim().is_empty())
+        .map(PathBuf::from)
+        .or_else(|| cfg.code_slab_path.clone());
+    if let Some(external) = external {
+        return Err(StoreError::Custom(format!(
+            "the bytecode goes to <datadir>/{ETHREXDB_CODE_FILENAME}, not to {}: unset ETHREXDB_CODE_SLAB_PATH and storage.ethrexdb.code_slab_path, for the node that will run on the datadir too",
+            external.display()
+        )));
+    }
+    let enabled = read_env_utf8_strict("ETHREXDB_CODE_SLAB")?;
+    if parse_code_slab_env(enabled.as_deref())?.or(cfg.code_slab) == Some(false) {
+        return Err(StoreError::Custom(format!(
+            "the bytecode goes to <datadir>/{ETHREXDB_CODE_FILENAME}, which ETHREXDB_CODE_SLAB=0 or storage.ethrexdb.code_slab = false would hide: unset them, for the node that will run on the datadir too"
+        )));
+    }
+    Ok(())
+}
+
 fn parse_code_slab_env(raw: Option<&str>) -> Result<Option<bool>, StoreError> {
     match raw.map(str::trim) {
         None | Some("") => Ok(None),
@@ -3442,6 +3490,7 @@ pub(crate) fn validate_ethrexdb_code_slab_config_readonly(
     let mut external_bases: Vec<PathBuf> = Vec::new();
     let mut check_managed_slab = requested_external_slab.is_none();
     let mut persisted_bound_managed = false;
+    let mut bound = false;
     if let Some(ref req) = requested_external_slab {
         external_bases.push(req.clone());
     }
@@ -3493,6 +3542,7 @@ pub(crate) fn validate_ethrexdb_code_slab_config_readonly(
                 persisted_path.display()
             )));
         }
+        bound = true;
         if is_external {
             if !external_bases.contains(&persisted_path) {
                 external_bases.push(persisted_path);
@@ -3503,6 +3553,13 @@ pub(crate) fn validate_ethrexdb_code_slab_config_readonly(
             check_managed_slab = true;
             persisted_bound_managed = true;
         }
+    }
+
+    if !bound
+        && !ignore_persisted_metadata
+        && let Some(requested) = &requested_external_slab
+    {
+        refuse_to_hide_managed_code_slab(&managed_code_path, requested)?;
     }
 
     // 3) Validate every external CodeSlab path (and its `.cidx` / `.cidx.tmp` siblings) strictly
@@ -5839,6 +5896,11 @@ impl EthrexDbHybridBackend<RocksDbChainHistory> {
                     .filter(|s| !s.trim().is_empty())
                     .map(str::to_string)
             });
+        let (code_slab_env, env_code_slab_path_raw) = if ethrexdb_cfg.own_code_slab {
+            (None, None)
+        } else {
+            (code_slab_env, env_code_slab_path_raw)
+        };
         let env_code_slab_path = env_code_slab_path_raw
             .filter(|v| !v.trim().is_empty())
             .map(|v| normalize_slab_path(PathBuf::from(v)))
@@ -5880,6 +5942,9 @@ impl EthrexDbHybridBackend<RocksDbChainHistory> {
             }
             Some(persisted.clone())
         } else {
+            if let Some(requested) = &env_code_slab_path {
+                refuse_to_hide_managed_code_slab(&managed_code_path, requested)?;
+            }
             let candidate = env_code_slab_path.unwrap_or_else(|| managed_code_path.clone());
             let non_empty = match std::fs::metadata(&candidate) {
                 Ok(meta) => meta.len() > 0,
@@ -6542,6 +6607,13 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
             std::mem::forget(snap);
         }
 
+        // Whatever the settings of another database say, one that exists keeps its bytecode where
+        // it has it, and a new one never shares the other's file.
+        let (code_slab_env, env_code_slab_path_raw) = if ethrexdb_cfg.own_code_slab {
+            (code_slab_env.filter(|_| !existed), None)
+        } else {
+            (code_slab_env, env_code_slab_path_raw)
+        };
         let managed_code_path = dir.join(ETHREXDB_CODE_FILENAME);
         let normalize_slab_path = |p: PathBuf| -> Result<PathBuf, StoreError> {
             if p.is_absolute() {
@@ -6614,6 +6686,9 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
             }
             persisted.clone()
         } else {
+            if let Some(requested) = &env_code_slab_path {
+                refuse_to_hide_managed_code_slab(&managed_code_path, requested)?;
+            }
             env_code_slab_path.unwrap_or_else(|| managed_code_path.clone())
         };
         let persisted_code_slab_path = persisted_code_slab.map(|(p, _)| p);
@@ -15598,6 +15673,136 @@ mod tests {
                 .expect("snapshot post-snap legacy metadata lookup"),
             None
         );
+    }
+
+    fn put_code(backend: &EthrexDbHybridBackend, code: &'static [u8]) -> ethrex_common::H256 {
+        let code = ethrex_common::Bytes::from_static(code);
+        let hash = ethrex_common::utils::keccak(&code);
+        let mut tx = backend.begin_write().expect("begin_write");
+        tx.put(ACCOUNT_CODES, hash.as_bytes(), &code.encode_to_vec())
+            .expect("put code");
+        tx.commit().expect("commit code");
+        hash
+    }
+
+    fn has_code(backend: &EthrexDbHybridBackend, hash: ethrex_common::H256) -> bool {
+        let code = backend.get_raw_code_typed(hash.as_fixed_bytes());
+        code.expect("typed read supported").expect("read").is_some()
+    }
+
+    fn open_with(
+        dir: &Path,
+        cfg: &crate::store::EthrexDbConfig,
+    ) -> Result<EthrexDbHybridBackend, String> {
+        EthrexDbHybridBackend::open_with_config(dir, 16 * 1024 * 1024, cfg)
+            .map_err(|err| err.to_string())
+    }
+
+    /// A database not bound to a CodeSlab yet whose managed one holds bytecode, as a restored
+    /// snapshot is, SHALL not be opened with another one, for writing, reading or checking, nor
+    /// bound to it.
+    #[test]
+    fn an_external_code_slab_does_not_hide_the_managed_one() {
+        let parent = tempfile::tempdir().expect("tempdir");
+        let dir = parent.path().join("db");
+        let external = parent.path().join("external.code");
+        let managed_cfg = crate::store::EthrexDbConfig {
+            code_slab: Some(true),
+            ..Default::default()
+        };
+        let external_cfg = crate::store::EthrexDbConfig {
+            code_slab_path: Some(external.clone()),
+            ..managed_cfg.clone()
+        };
+        let disabled_cfg = crate::store::EthrexDbConfig {
+            code_slab: Some(false),
+            ..external_cfg.clone()
+        };
+        let backend = open_with(&dir, &managed_cfg).expect("create");
+        let hash = put_code(&backend, b"\x60\x00\x60\x00\xf3");
+        // As the bootstrap of a snapshot, which says nothing of a CodeSlab.
+        let mut tx = backend.begin_write().expect("begin_write");
+        tx.delete(MISC_VALUES, CODE_SLAB_PATH_META_KEY)
+            .expect("delete");
+        tx.commit().expect("commit");
+        drop(tx);
+        backend.flush_for_shutdown().expect("shutdown");
+        drop(backend);
+
+        for cfg in [&external_cfg, &disabled_cfg] {
+            let read_only = EthrexDbHybridBackend::open_read_only(&dir, cfg);
+            let checked = validate_ethrexdb_code_slab_config_readonly(&dir, cfg, false);
+            for error in [
+                open_with(&dir, cfg).map(|_| ()).expect_err("open"),
+                read_only.map(|_| ()).expect_err("open").to_string(),
+                checked.expect_err("check").to_string(),
+            ] {
+                assert!(error.contains("would hide persisted bytecodes"), "{error}");
+            }
+            assert!(!external.exists());
+        }
+        // It is about to be wiped, and its bytecode with it.
+        validate_ethrexdb_code_slab_config_readonly(&dir, &external_cfg, true).expect("a reset");
+
+        let backend = open_with(&dir, &managed_cfg).expect("its own");
+        assert!(has_code(&backend, hash));
+        drop(backend);
+        let error = open_with(&dir, &external_cfg).map(|_| ());
+        assert!(error.expect_err("bound").contains("refusing to switch"));
+    }
+
+    /// A database opened with the settings of another one SHALL keep its bytecode where it has it,
+    /// whatever they say of a CodeSlab, and a new one SHALL get a CodeSlab of its own, if any.
+    #[test]
+    fn a_database_opened_with_the_settings_of_another_keeps_its_own_code_slab() {
+        let parent = tempfile::tempdir().expect("tempdir");
+        let file = |name: &str| parent.path().join(name);
+        let with = |code_slab: bool, path: &str| crate::store::EthrexDbConfig {
+            code_slab: Some(code_slab),
+            code_slab_path: Some(file(path)),
+            ..Default::default()
+        };
+        let as_another = |cfg: crate::store::EthrexDbConfig| crate::store::EthrexDbConfig {
+            own_code_slab: true,
+            ..cfg
+        };
+
+        // One bound to a file of its own elsewhere, one to its managed file, and one to none.
+        let backend = open_with(&file("external"), &with(true, "its.code")).expect("create");
+        let in_external = put_code(&backend, b"\x60\x01");
+        drop(backend);
+        let managed = crate::store::EthrexDbConfig {
+            code_slab: Some(true),
+            ..Default::default()
+        };
+        let backend = open_with(&file("managed"), &managed).expect("create");
+        let in_managed = put_code(&backend, b"\x60\x02");
+        drop(backend);
+        let backend = open_with(&file("none"), &Default::default()).expect("create");
+        assert!(!backend.code_slab_enabled);
+        backend.flush_for_shutdown().expect("shutdown");
+        drop(backend);
+
+        for code_slab in [true, false] {
+            let cfg = as_another(with(code_slab, "the_node.code"));
+            let backend = open_with(&file("external"), &cfg).expect("open");
+            assert!(has_code(&backend, in_external));
+            assert_eq!(backend.code_slab_path, Some(file("its.code")));
+            drop(backend);
+            let backend = open_with(&file("managed"), &cfg).expect("open");
+            assert!(has_code(&backend, in_managed));
+            drop(backend);
+            EthrexDbHybridBackend::open_read_only(file("managed"), &cfg).expect("open");
+            let backend = open_with(&file("none"), &cfg).expect("open");
+            assert!(!backend.code_slab_enabled, "nothing asked it to have one");
+            drop(backend);
+
+            let new = file(&format!("new-{code_slab}"));
+            let backend = open_with(&new, &cfg).expect("create");
+            assert_eq!(backend.code_slab_enabled, code_slab);
+            assert_eq!(new.join(ETHREXDB_CODE_FILENAME).exists(), code_slab);
+        }
+        assert!(!file("the_node.code").exists());
     }
 
     #[test]

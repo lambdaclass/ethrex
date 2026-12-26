@@ -451,6 +451,20 @@ pub fn validate_ethrexdb_code_slab_config_readonly(
     }
 }
 
+/// Fails if the environment or `cfg` has databases keep their bytecode elsewhere than in
+/// `<datadir>/ethrexdb.code`, which is where a restored snapshot has it.
+pub fn require_managed_code_slab(cfg: &EthrexDbConfig) -> Result<(), error::StoreError> {
+    #[cfg(feature = "ethrexdb")]
+    {
+        backend::ethrexdb_hybrid::require_managed_code_slab(cfg)
+    }
+    #[cfg(not(feature = "ethrexdb"))]
+    {
+        let _ = cfg;
+        Ok(())
+    }
+}
+
 /// Returns configured and persisted external CodeSlab paths plus their `.cidx` and `.cidx.tmp`
 /// sibling index paths so CLI preflight can reject collisions with `--authrpc.jwtsecret`,
 /// `node.key`, or `--ipcpath`.

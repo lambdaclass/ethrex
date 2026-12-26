@@ -329,3 +329,119 @@ fn an_unfinished_snapshot_restore_is_left_alone() {
         assert!(contents(&base) == before, "{command:?} changed files");
     }
 }
+
+/// A snapshot restore SHALL not start with settings that would hide the bytecode it installs from
+/// the restored database, wherever they come from: nothing is asked of the server, and the datadir
+/// is left as it is.
+#[test]
+fn a_snapshot_restore_refuses_settings_that_hide_its_bytecode() {
+    use std::io::{Read, Write};
+
+    let server = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let url = format!(
+        "http://{}/mainnet/v1/manifest.json",
+        server.local_addr().expect("address")
+    );
+    let (request_seen, requests) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for socket in server.incoming() {
+            let mut socket = socket.expect("accept");
+            let _ = socket.read(&mut [0; 1024]);
+            let _ = request_seen.send(());
+            let _ = socket.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+        }
+    });
+    let dir = tempfile::tempdir().expect("temp dir");
+    let base = dir.path().join("data");
+    let external = dir.path().join("node.code");
+    let external = external.to_str().expect("a UTF-8 path");
+    let network = fixture("genesis/perf-ci.json");
+    let restore = |config: &str, env: &[(&str, &str)]| {
+        let file = dir.path().join("ethrex.toml");
+        fs::write(&file, config).expect("write");
+        let base = base.to_str().expect("a UTF-8 path");
+        let command = [
+            &["--config", file.to_str().expect("a UTF-8 path"), "archive"][..],
+            &["snapshot-sync", "--manifest-url", &url],
+            &["--network", &network, "--datadir", base],
+            &["--storage-backend", "ethrexdb"],
+        ];
+        ethrex_with_env(Path::new(base), &[], &command.concat(), env)
+    };
+    let enabled = "[storage.ethrexdb]\ncode_slab = true\n";
+    let elsewhere = format!("{enabled}code_slab_path = {external:?}\n");
+    let disabled = "[storage.ethrexdb]\ncode_slab = false\n";
+    for (config, env) in [
+        (elsewhere.as_str(), &[][..]),
+        (enabled, &[("ETHREXDB_CODE_SLAB_PATH", external)]),
+        (disabled, &[]),
+        (enabled, &[("ETHREXDB_CODE_SLAB", "0")]),
+    ] {
+        let run = restore(config, env);
+        assert_refused(&run, "the bytecode goes to <datadir>/ethrexdb.code");
+        assert!(requests.try_recv().is_err(), "{config}: asked the server");
+        assert!(!base.exists(), "{config}: {:?}", contents(&base));
+    }
+    // It does ask for the manifest without them.
+    assert_refused(&restore(enabled, &[]), "HTTP 404");
+    requests.try_recv().expect("a request");
+}
+
+/// The database that another one takes its blocks from, or that is exported, SHALL be read with
+/// its bytecode where it has it, and not in the bytecode file of the node.
+#[test]
+fn a_database_that_is_only_read_keeps_its_own_bytecode() {
+    /// The last block of the chain in the fixture.
+    const TIP: &str = "6";
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = |name: &str| {
+        let path = dir.path().join(name);
+        path.to_str().expect("a UTF-8 path").to_string()
+    };
+    let network = fixture("genesis/perf-ci.json");
+    let external = path("node.code");
+    let config = path("ethrex.toml");
+    let settings = format!("[storage.ethrexdb]\ncode_slab = true\ncode_slab_path = {external:?}\n");
+    fs::write(&config, settings).expect("write");
+    let run = |config: &[&str], datadir: &str, command: &[&str], env: &[(&str, &str)]| {
+        let options = ["--network", &network, "--datadir", datadir];
+        let backend = ["--storage-backend", "ethrexdb"];
+        let command = [config, &["archive"], command, &options, &backend].concat();
+        assert_succeeds(&ethrex_with_env(dir.path(), &[], &command, env));
+    };
+
+    let era = ["import-era", "--from", "0", "--to", TIP];
+    let chain = fixture("blockchain/l2-loadtest.rlp");
+    let from_file = [&era[..], &["--blocks-file", &chain]].concat();
+    let source = path("source");
+    // Without `--config`, the root command takes the place of its options.
+    let own_slab = [("ETHREXDB_CODE_SLAB", "1")];
+    run(&["--log.level", "info"], &source, &from_file, &own_slab);
+    let database = Path::new(&source).join(NETWORK_DIR);
+    let slab = fs::metadata(database.join("ethrexdb.code")).expect("a file of its own");
+    assert!(slab.len() > 0);
+
+    let database = database.to_str().expect("a UTF-8 path");
+    let config = ["--config", &config];
+    for (number, env) in [&[][..], &[("ETHREXDB_CODE_SLAB_PATH", external.as_str())]]
+        .into_iter()
+        .enumerate()
+    {
+        let checkpoint = path(&format!("checkpoint-{number}"));
+        let export = ["export-checkpoint", "--block", TIP, "--out", &checkpoint];
+        run(&config, &source, &export, env);
+        assert!(!Path::new(&external).exists(), "the node's file");
+
+        let from_database = [&era[..], &["--source-datadir", database]].concat();
+        let node = path(&format!("node-{number}"));
+        run(&config, &node, &from_database, env);
+        let written = fs::metadata(&external).expect("the node's own database uses it");
+        assert!(written.len() > 0);
+        for file in fs::read_dir(dir.path()).expect("list") {
+            let file = file.expect("entry").path();
+            if file.to_string_lossy().contains("node.code") {
+                fs::remove_file(file).expect("delete");
+            }
+        }
+    }
+}

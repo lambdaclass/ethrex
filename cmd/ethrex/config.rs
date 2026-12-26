@@ -119,7 +119,7 @@ pub struct StorageConfig {
 }
 
 /// Typed `[storage.ethrexdb]` configuration section in `ethrex.toml`.
-#[derive(Debug, Default, Clone, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct EthrexDbTomlConfig {
     /// EthrexDB page cache size in bytes (`ETHREXDB_CACHE_BYTES`).
@@ -148,6 +148,48 @@ pub struct EthrexDbTomlConfig {
     pub tight_stream: Option<bool>,
     /// Enable/disable the Ira shared read arena (`ETHREX_IRA_ARENA`).
     pub ira_arena: Option<bool>,
+}
+
+/// An `ethrex.toml` with the `[storage.ethrexdb]` settings `config`, for a process that works on
+/// another database: it leaves `code_slab_path` out, a file that belongs to one database.
+#[cfg(feature = "archive")]
+pub(crate) fn ethrexdb_toml_for_another_database(
+    config: &ethrex_storage::EthrexDbConfig,
+) -> eyre::Result<String> {
+    let ethrex_storage::EthrexDbConfig {
+        cache_bytes,
+        workers,
+        io_backend,
+        direct_io,
+        code_slab,
+        code_slab_path: _,
+        own_code_slab: _,
+        lidx,
+        auto_sflt,
+        sflt_path,
+        pin_base_snapshot,
+        flat_cache_mib,
+        tight_stream,
+        ira_arena,
+    } = config.clone();
+    let ethrexdb = EthrexDbTomlConfig {
+        cache_bytes,
+        workers,
+        io_backend: io_backend.map(|backend| backend.as_str().to_string()),
+        direct_io,
+        code_slab,
+        code_slab_path: None,
+        lidx,
+        auto_sflt,
+        sflt_path,
+        pin_base_snapshot,
+        flat_cache_mib,
+        tight_stream,
+        ira_arena,
+    };
+    let storage = std::collections::BTreeMap::from([("ethrexdb", ethrexdb)]);
+    let file = std::collections::BTreeMap::from([("storage", storage)]);
+    Ok(toml::to_string(&file)?)
 }
 
 /// Typed `[storage.self_heal]` configuration section in `ethrex.toml`.
@@ -550,6 +592,7 @@ impl EthrexConfig {
             direct_io: edb.direct_io,
             code_slab: edb.code_slab,
             code_slab_path: edb.code_slab_path.clone(),
+            own_code_slab: false,
             lidx: edb.lidx,
             auto_sflt: edb.auto_sflt,
             sflt_path: edb.sflt_path.clone(),
