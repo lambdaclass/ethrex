@@ -6,12 +6,15 @@ Swap quotes, routes and ready-to-send transactions from inside the node.
 - `ethrex-quote-engine`: follows the pools in the node's state, block by block.
 - The `quote` RPC namespace, in `crates/networking/rpc/quote.rs`.
 
+The node has all this only when built with the `quote` feature, which is off by default:
+
 ```
+cargo build --release --bin ethrex --features quote
 ethrex --http.api eth,quote --ws.enabled \
   --quote.pairs 0xa0b8…eb48/0xc02a…6cc2,0xa0b8…eb48/0xdac1…1ec7
 ```
 
-Routes go through all the pairs given. Amounts are hex. Address zero is ETH.
+`ethrex --help` then describes `--quote.pairs` and `--quote.makers`. Routes go through all the pairs given. Amounts are hex. Address zero is ETH.
 
 ## Methods
 

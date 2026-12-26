@@ -343,6 +343,7 @@ pub enum RpcNamespace {
     /// Disabled by default; must never be exposed on public-facing RPC APIs.
     Testing,
     /// Swap quotes from the node's own pool engine. Disabled by default.
+    #[cfg(feature = "quote")]
     Quote,
 }
 
@@ -361,6 +362,7 @@ impl RpcNamespace {
             RpcNamespace::Net => "net",
             RpcNamespace::Mempool => "txpool",
             RpcNamespace::Testing => "testing",
+            #[cfg(feature = "quote")]
             RpcNamespace::Quote => "quote",
         }
     }
@@ -376,6 +378,7 @@ impl RpcNamespace {
             "net" => Some(RpcNamespace::Net),
             "txpool" => Some(RpcNamespace::Mempool),
             "testing" => Some(RpcNamespace::Testing),
+            #[cfg(feature = "quote")]
             "quote" => Some(RpcNamespace::Quote),
             _ => None,
         }
@@ -759,6 +762,7 @@ mod tests {
             RpcNamespace::Net,
             RpcNamespace::Mempool,
             RpcNamespace::Testing,
+            #[cfg(feature = "quote")]
             RpcNamespace::Quote,
         ] {
             let prefix = namespace.as_prefix();

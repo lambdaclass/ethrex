@@ -138,7 +138,7 @@ pub async fn bind_api(
             allowed_namespaces: Arc::new(allowed_namespaces),
             log_query_limits,
             result_cache: Default::default(),
-            quotes: None,
+            quotes: Default::default(),
         },
         valid_delegation_addresses,
         sponsor_pk,

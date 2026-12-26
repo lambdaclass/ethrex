@@ -27,7 +27,7 @@ ethrex-crypto = { path = "../crates/common/crypto" }
 ethrex-p2p = { path = "../crates/networking/p2p", features = ["fuzzing"] }
 # `test-utils` builds an RPC context over an in-memory store, so the RPC targets drive the
 # node's own request handling without a listening server.
-ethrex-rpc = { path = "../crates/networking/rpc", features = ["test-utils"] }
+ethrex-rpc = { path = "../crates/networking/rpc", features = ["test-utils", "quote"] }
 ethrex-blockchain = { path = "../crates/blockchain" }
 ethrex-quote-engine = { path = "../crates/quote/engine" }
 ethrex-storage = { path = "../crates/storage" }

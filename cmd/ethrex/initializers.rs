@@ -10,7 +10,6 @@ use ethrex_blockchain::{Blockchain, BlockchainOptions, BlockchainType};
 use ethrex_common::fd_limit::raise_fd_limit;
 use ethrex_common::types::{BlockNumber, Genesis};
 use ethrex_config::networks::Network;
-use ethrex_quote_engine::QuoteEngine;
 use ethrex_rpc::WebSocketConfig;
 
 use ethrex_metrics::profiling::{
@@ -567,8 +566,14 @@ async fn init_rpc_api_with_prebound(
     )
     .await;
 
+    #[cfg(not(feature = "quote"))]
+    let quotes = Default::default();
+    #[cfg(feature = "quote")]
     let quotes = (!opts.quote_pairs.is_empty()).then(|| {
-        let engine = Arc::new(QuoteEngine::new(store.clone(), &opts.quote_pairs));
+        let engine = Arc::new(ethrex_quote_engine::QuoteEngine::new(
+            store.clone(),
+            &opts.quote_pairs,
+        ));
         tracker.spawn(Arc::clone(&engine).run(cancel_token.clone()));
         if let Some(url) = opts.quote_makers.clone() {
             let engine = Arc::clone(&engine);

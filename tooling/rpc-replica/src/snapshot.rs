@@ -757,6 +757,7 @@ fn open_read_only_snapshot(
         allowed_namespaces: Arc::new(replica_allowed_namespaces()),
         log_query_limits: LogQueryLimits::default(),
         result_cache: Arc::new(RpcResultCache::default()),
+        quotes: Default::default(),
     };
 
     Ok(OpenedSnapshot {

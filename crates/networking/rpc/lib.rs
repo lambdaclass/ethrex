@@ -72,10 +72,12 @@ pub mod ipc;
 #[cfg(not(unix))]
 #[path = "ipc_unsupported.rs"]
 pub mod ipc;
+#[cfg(feature = "quote")]
 mod makers;
 mod mempool;
 mod net;
 pub mod pgo_train;
+#[cfg(feature = "quote")]
 mod quote;
 mod response;
 pub mod rpc;
@@ -90,6 +92,7 @@ pub mod types;
 pub mod utils;
 pub use cache::RpcResultCache;
 pub use clients::{EngineClient, EthClient};
+#[cfg(feature = "quote")]
 pub use makers::follow_makers;
 
 pub use ipc::{IpcBindError, IpcListener};

@@ -309,20 +309,10 @@ RPC options:
           [default: 8545]
 
       --http.api <NAMESPACES>
-          Comma-separated list of JSON-RPC namespaces exposed on the public HTTP and WebSocket endpoints. Defaults to `eth,net,web3`. Enable `admin`, `debug`, `txpool`, `testing` or `quote` only when needed; the `engine` namespace is served on the authenticated RPC port and cannot be toggled here.
+          Comma-separated list of JSON-RPC namespaces exposed on the public HTTP and WebSocket endpoints. Defaults to `eth,net,web3`. Enable `admin`, `debug`, `txpool` or `testing` only when needed; the `engine` namespace is served on the authenticated RPC port and cannot be toggled here.
 
           [env: ETHREX_HTTP_API=]
           [default: eth,net,web3]
-
-      --quote.pairs <PAIRS>
-          Token pairs to keep exact swap quotes for, as TOKEN/TOKEN addresses separated by commas. The node follows the mainnet pools of each pair on Uniswap V2, V3 and V4 (without swap hooks), SushiSwap V2 and V3, PancakeSwap V2 and V3, Lista, Ring Swap, Slipstream (Aerodrome's design), Fluid, Curve, Balancer V2, Maverick V2, staking (Lido, ether.fi, Rocket Pool), and Sky, and answers `quote_exactInput`, `quote_route`, `quote_swap` and `quote_pools`; routes go through every token of the pairs; add `quote` to `--http.api` to serve them. Off unless set.
-
-          [env: ETHREX_QUOTE_PAIRS=]
-
-      --quote.makers <URL>
-          Endpoint that serves the prices market makers have given a block builder, such as Titan's https://eu.data.titanbuilder.xyz/data. The node asks it every second, and counts the makers in for `quote_route` and `quote_swap` requests with `makers: true`. In a block without those prices, `quote_swap` transactions take a second route through other pools. Off unless set.
-
-          [env: ETHREX_QUOTE_MAKERS=]
 
       --rpc.gascap <GAS>
           Upper bound on the gas a simulation RPC (eth_call, eth_estimateGas, eth_createAccessList, debug_traceCall) runs with, whatever the request asks for. The memory a call can use grows with its gas, so the cap bounds what one request can make the node allocate. 0 disables the cap.
@@ -579,7 +569,7 @@ RPC options:
           [default: 8545]
 
       --http.api <NAMESPACES>
-          Comma-separated list of JSON-RPC namespaces exposed on the public HTTP and WebSocket endpoints. Defaults to `eth,net,web3`. Enable `admin`, `debug`, `txpool`, `testing` or `quote` only when needed; the `engine` namespace is served on the authenticated RPC port and cannot be toggled here.
+          Comma-separated list of JSON-RPC namespaces exposed on the public HTTP and WebSocket endpoints. Defaults to `eth,net,web3`. Enable `admin`, `debug`, `txpool` or `testing` only when needed; the `engine` namespace is served on the authenticated RPC port and cannot be toggled here.
 
           [env: ETHREX_HTTP_API=]
           [default: eth,net,web3]
