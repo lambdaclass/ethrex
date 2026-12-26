@@ -2095,6 +2095,7 @@ fn skip_tar_padding<R: Read>(reader: &mut R, size: u64) -> Result<(), StoreError
 ///    `expected_state_root` (if provided).
 /// 3. Every canonical block `0..=target_block` has its header present (zero gaps).
 /// 4. Strict parent-hash chain continuity across the tail 256-block window.
+/// 5. Every block of the tail windows has its body and its receipts.
 #[allow(clippy::too_many_arguments)]
 pub fn export_bootstrap_sidecar(
     source_datadir: &Path,
@@ -2288,24 +2289,36 @@ pub fn export_bootstrap_sidecar(
     for hdr in &tail_headers {
         let h = hdr.hash();
         let h_rlp = h.encode_to_vec();
-        let raw_body = read_body_from_source(&src, hdr.number, h, &h_rlp)?;
-        if let Some(body_bytes) = raw_body {
-            batch.put_cf(dst_bodies, &h_rlp, &body_bytes);
-            bodies_exported += 1;
-        }
+        // The sidecar claims every body from its floor on, so a missing one fails the export. The
+        // header alone gives the body of a block that holds nothing.
+        let body_bytes = match read_body_from_source(&src, hdr.number, h, &h_rlp)? {
+            Some(body) => body,
+            None => empty_body_of(hdr)?.encode_to_vec(),
+        };
+        batch.put_cf(dst_bodies, &h_rlp, &body_bytes);
+        bodies_exported += 1;
     }
 
     // Export tail receipts (`receipt_tail_start..=target_block`), supporting `RECEIPTS_V3` and `RECEIPTS_V4`.
+    let dst_r3 = dst_cf(RECEIPTS_V3)?;
     let mut receipts_exported = 0u64;
-    if let Ok(dst_r3) = dst_cf(RECEIPTS_V3) {
-        for hdr in tail_headers
-            .iter()
-            .filter(|h| h.number >= receipt_tail_start)
-        {
-            let h = hdr.hash();
-            if let Some(r3_bytes) = read_receipts_v3_from_source(&src, hdr.number, h)? {
+    for hdr in tail_headers
+        .iter()
+        .filter(|h| h.number >= receipt_tail_start)
+    {
+        let h = hdr.hash();
+        match read_receipts_v3_from_source(&src, hdr.number, h)? {
+            Some(r3_bytes) => {
                 batch.put_cf(dst_r3, h.as_bytes(), &r3_bytes);
                 receipts_exported += 1;
+            }
+            // No row is written for a block without receipts.
+            None if hdr.receipts_root == *EMPTY_TRIE_HASH => {}
+            None => {
+                return Err(StoreError::Custom(format!(
+                    "source DB has no receipts for block {}, which has some",
+                    hdr.number
+                )));
             }
         }
     }

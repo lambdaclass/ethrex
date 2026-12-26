@@ -5424,3 +5424,56 @@ async fn bootstrap_brings_the_genesis_body_and_says_where_history_starts() {
         assert_eq!(store.get_receipt_floor().await.unwrap(), Some(300 - 63));
     }
 }
+
+/// A bootstrap says from which block on it holds every body and every receipt, so its export
+/// SHALL fail, naming the block, when the database lacks one of them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bootstrap_export_refuses_a_missing_tail_body_or_receipts() {
+    use ethrex_storage::api::tables::{BODIES, RECEIPTS_V3};
+
+    let snapshot = publish_snapshot().await;
+    let source = snapshot.src_dir.path().join("db");
+    let export = |name: &str| {
+        export_bootstrap_sidecar(
+            &source,
+            &snapshot.src_dir.path().join(name),
+            "mainnet",
+            &snapshot.genesis.config,
+            snapshot.headers[0].hash(),
+            10,
+            None,
+            None,
+        )
+    };
+    let whole = export("whole").expect("export");
+    assert_eq!(whole.bodies_exported, 11);
+    assert_eq!(whole.receipts_exported, 10, "genesis has none");
+
+    for (table, number) in [(BODIES, 7usize), (RECEIPTS_V3, 4)] {
+        let hash = snapshot.headers[number].hash();
+        let key = if table == BODIES {
+            hash.encode_to_vec()
+        } else {
+            hash.as_bytes().to_vec()
+        };
+        let row = {
+            let names = DB::list_cf(&Options::default(), &source).expect("list");
+            let db = DB::open_cf(&Options::default(), &source, names).expect("open");
+            let cf = db.cf_handle(table).expect("table");
+            let row = db.get_cf(cf, &key).expect("read").expect("row");
+            db.delete_cf(cf, &key).expect("delete");
+            db.flush_wal(true).expect("sync");
+            row
+        };
+        let error = export(&format!("without-{table}")).expect_err("a row is missing");
+        assert!(
+            error.to_string().contains(&format!("block {number},")),
+            "{table}: {error}"
+        );
+        let names = DB::list_cf(&Options::default(), &source).expect("list");
+        let db = DB::open_cf(&Options::default(), &source, names).expect("open");
+        db.put_cf(db.cf_handle(table).expect("table"), &key, row)
+            .expect("restore");
+    }
+    export("whole-again").expect("export");
+}
