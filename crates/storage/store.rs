@@ -9424,8 +9424,38 @@ impl Store {
         self.backend.inline_merkle_v2_head_block()
     }
 
+    /// Attaches the journal at `path`, and returns the blocks in it that are after the state's
+    /// head, for the caller to execute them again. `create` makes a new one if there is none.
     pub fn attach_l2_journal(&self, path: &Path, create: bool) -> Result<Vec<Block>, StoreError> {
+        if create && is_missing_or_empty(path)? {
+            self.seal_head_for_new_l2_journal()?;
+        }
         self.backend.attach_l2_journal(path, create)
+    }
+
+    /// A new journal starts at the durable block and has none of the ones before, so all of them
+    /// have to be durable. Checkpoints, and a clean shutdown, leave the latest ones unsealed.
+    fn seal_head_for_new_l2_journal(&self) -> Result<(), StoreError> {
+        let Some((number, hash, _)) = self.inline_merkle_v2_head_block() else {
+            return Ok(());
+        };
+        let durable = |store: &Self| {
+            store
+                .inline_merkle_v2_durable_head_block()
+                .map(|(number, hash, _)| (number, hash))
+        };
+        if durable(self) == Some((number, hash)) {
+            return Ok(());
+        }
+        // Only canonical blocks can be sealed, and once they are on disk with their bodies.
+        self.drain_persist_worker_sync()?;
+        self.checkpoint_inline_merkle_v2_through(hash)?;
+        if durable(self) != Some((number, hash)) {
+            return Err(StoreError::Custom(format!(
+                "can't create an L2 journal: block {number} ({hash:#x}), the head of the state, could not be sealed. It must be the canonical head"
+            )));
+        }
+        Ok(())
     }
     pub fn l2_journal_enabled(&self) -> bool {
         self.backend.l2_journal_enabled()
@@ -21235,6 +21265,16 @@ impl CapacityReliefOutcome {
     /// Whether the durable head advanced, which makes another attempt at the child worthwhile.
     pub fn advanced(self) -> bool {
         self == Self::Advanced
+    }
+}
+
+/// Whether there is nothing at `path` or a file without contents, as EthrexDB tells a journal that
+/// has to be created from an existing one.
+fn is_missing_or_empty(path: &Path) -> Result<bool, StoreError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) => Ok(metadata.is_file() && metadata.len() == 0),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Err(err) => Err(err.into()),
     }
 }
 

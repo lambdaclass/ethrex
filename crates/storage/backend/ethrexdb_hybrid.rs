@@ -6444,6 +6444,9 @@ pub struct EthrexDbHybridBackend<H: ChainHistoryStore = EthrexDbChainHistory> {
     /// backends. Declared LAST so `history` and `state_store` close BEFORE the OS lock is
     /// released, and propagated to escaping read views, read-only handles, and staging sessions.
     _datadir_lock: Option<Arc<dyn std::any::Any + Send + Sync>>,
+    /// The last block this process appended to the L2 journal. Only this one can be dropped from
+    /// it again, and only until it is canonical.
+    last_journaled: Mutex<Option<BlockId>>,
 }
 
 impl<H: ChainHistoryStore> Drop for EthrexDbHybridBackend<H> {
@@ -6951,6 +6954,7 @@ impl EthrexDbHybridBackend<HistorySnapshot> {
             #[cfg(any(test, feature = "testing"))]
             state_snapshots_opened: AtomicU64::new(0),
             _datadir_lock: Some(datadir_lock),
+            last_journaled: Mutex::new(None),
         })
     }
 }
@@ -8336,6 +8340,7 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
             #[cfg(any(test, feature = "testing"))]
             state_snapshots_opened: AtomicU64::new(0),
             _datadir_lock: None,
+            last_journaled: Mutex::new(None),
         })
     }
 
@@ -8517,7 +8522,13 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
             )));
         }
         self.check_rollback_keeps_checkpoint_target(parent_block_number, parent_block_hash)?;
-        let rolled = store.rollback_to_block(expected_parent).map_err(|e| {
+        let rolled = if store.block_journal().is_some() {
+            self.check_rollback_keeps_journaled_blocks(store, parent_block_number)?;
+            store.rollback_l2_to_block(expected_parent)
+        } else {
+            store.rollback_to_block(expected_parent)
+        }
+        .map_err(|e| {
             StoreError::Custom(format!(
                 "ethrexdb v2 parent mismatch (db head={} blk={} hash={}; requested={} blk={} hash={}): {e}",
                 current_head.state_root,
@@ -8537,6 +8548,44 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
             "Rolled back ethrexdb v2 head to common ancestor for reorg"
         );
         Ok(rolled)
+    }
+
+    /// Fails if going back to block `target_number` would drop a block from the L2 journal that
+    /// may have been acknowledged. EthrexDB's own rollback drops whatever is above the target.
+    ///
+    /// The only one that wasn't for sure is the last one, if this process appended it and it isn't
+    /// canonical. A block found in the journal at startup is not: it may have been published right
+    /// before a crash, so failing to replay it must not lose it.
+    fn check_rollback_keeps_journaled_blocks(
+        &self,
+        store: &EthrexStateStore,
+        target_number: u64,
+    ) -> Result<(), StoreError> {
+        let Some(tip) = store.block_journal().and_then(|journal| journal.head()) else {
+            return Ok(());
+        };
+        if tip.number <= target_number {
+            return Ok(());
+        }
+        let last_journaled = *self
+            .last_journaled
+            .lock()
+            .map_err(|_| StoreError::LockError)?;
+        let is_only_block_above = tip.number == target_number.saturating_add(1);
+        let is_canonical = self
+            .history
+            .begin_read()?
+            .get(CANONICAL_BLOCK_HASHES, &tip.number.to_le_bytes())?
+            .map(|hash| ethrex_common::H256::decode(&hash))
+            .transpose()?
+            .is_some_and(|hash| hash.0 == tip.hash.0);
+        if is_only_block_above && !is_canonical && last_journaled == Some(tip) {
+            return Ok(());
+        }
+        Err(StoreError::Custom(format!(
+            "rolling back to block {target_number} would drop blocks up to {} ({}) from the L2 journal, and they may have been published",
+            tip.number, tip.hash
+        )))
     }
 
     /// Takes the branch lock, unless this thread holds it, when making the parent the head
@@ -14372,7 +14421,12 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
         }
         journal
             .append_block(head, H256(header.parent_hash.0), payload)
-            .map_err(map_db_err)
+            .map_err(map_db_err)?;
+        *self
+            .last_journaled
+            .lock()
+            .map_err(|_| StoreError::LockError)? = Some(head);
+        Ok(())
     }
 
     #[inline]
@@ -14489,13 +14543,20 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
                 "ethrexdb v2 rollback of block {block_number} ({block_hash:#x}) conflicts with in-flight EthrexDB checkpoint at block {target_number} ({target_hash:#x})"
             )));
         }
-        store
-            .rollback_if_head(BlockId {
-                number: block_number,
-                hash: H256(block_hash.0),
-                state_root: H256(state_root.0),
-            })
-            .map_err(map_db_err)
+        let expected_head = BlockId {
+            number: block_number,
+            hash: H256(block_hash.0),
+            state_root: H256(state_root.0),
+        };
+        if store.block_journal().is_none() {
+            return store.rollback_if_head(expected_head).map_err(map_db_err);
+        }
+        // Blocks are committed under the branch lock too, so the head can't move in between.
+        if store.database().head_block() != expected_head {
+            return Ok(false);
+        }
+        self.check_rollback_keeps_journaled_blocks(&store, block_number.saturating_sub(1))?;
+        store.rollback_l2(1).map(|_| true).map_err(map_db_err)
     }
 
     fn rollback_inline_merkle_v2_to_block(

@@ -241,6 +241,41 @@ pub(crate) fn validate_l2_storage_backend_and_datadir(
     Ok(())
 }
 
+/// Whether to use an L2 journal, and if so whether it can be created. Creation is explicit: later
+/// starts find the file, or require it if `mode` is `existing`.
+///
+/// Fails if the node is one that adds blocks of other sequencers. Those aren't journaled, so the
+/// journal would have a gap: no block could be produced after it, and the node couldn't start.
+fn l2_journal_mode(
+    mode: Option<&str>,
+    journal: &Path,
+    is_based: bool,
+    start_at: u64,
+) -> eyre::Result<Option<bool>> {
+    let create = match mode {
+        Some("create") => true,
+        Some("existing") => false,
+        None if journal.try_exists()? => false,
+        None => return Ok(None),
+        Some(_) => {
+            return Err(eyre::eyre!(
+                "ETHREX_L2_BLOCK_JOURNAL must be create or existing"
+            ));
+        }
+    };
+    let role = if is_based {
+        "is based"
+    } else if start_at > 0 {
+        "follows another sequencer until block `--admin.start-at`"
+    } else {
+        return Ok(Some(create));
+    };
+    Err(eyre::eyre!(
+        "This node {role}, and the L2 journal only supports the only sequencer of a chain. Unset ETHREX_L2_BLOCK_JOURNAL, and if {} exists move it away once none of its blocks are needed",
+        journal.display()
+    ))
+}
+
 pub async fn init_l2(
     mut opts: L2Options,
     log_filter_handler: Option<reload::Handle<EnvFilter, Registry>>,
@@ -249,6 +284,14 @@ pub async fn init_l2(
     let datadir = opts.node_opts.datadir.clone();
     validate_l2_storage_backend_and_datadir(opts.node_opts.storage_backend, Some(&datadir), "L2")?;
     check_rollup_store_outlives_a_restart(&datadir, ROLLUP_STORE_ENGINE)?;
+    // Before anything is created or changed.
+    let journal = datadir.join("ethrexdb.journal");
+    let create_journal = l2_journal_mode(
+        crate::labs_self_heal::read_env_utf8_strict("ETHREX_L2_BLOCK_JOURNAL")?.as_deref(),
+        &journal,
+        opts.sequencer_opts.based,
+        opts.sequencer_opts.state_updater_opts.start_at,
+    )?;
     init_datadir(&opts.node_opts.datadir);
     let _datadir_lock = if cfg!(feature = "l2-sql") || !crate::utils::is_memory_datadir(&datadir) {
         Some(crate::labs_self_heal::DatadirLock::try_acquire(&datadir)?)
@@ -335,22 +378,9 @@ pub async fn init_l2(
 
     regenerate_state(&store, &rollup_store, &blockchain, None).await?;
 
-    // Creation is explicit. Subsequent starts require the existing journal and verify
-    // its database UUID and lineage before the sequencer or any RPC listener starts.
-    let journal = datadir.join("ethrexdb.journal");
-    let mode = crate::labs_self_heal::read_env_utf8_strict("ETHREX_L2_BLOCK_JOURNAL")?;
-    let create = match mode.as_deref() {
-        Some("create") => Some(true),
-        Some("existing") => Some(false),
-        None if journal.try_exists()? => Some(false),
-        None => None,
-        _ => {
-            return Err(eyre::eyre!(
-                "ETHREX_L2_BLOCK_JOURNAL must be create or existing"
-            ));
-        }
-    };
-    if let Some(create) = create {
+    // Attaching it verifies its database UUID and lineage before the sequencer or any RPC
+    // listener starts.
+    if let Some(create) = create_journal {
         for block in store.attach_l2_journal(&journal, create)? {
             let hash = block.hash();
             let fee = rollup_store
@@ -875,6 +905,31 @@ mod tests {
     use secp256k1::SecretKey;
     use serde_json::{Value, json};
 
+    #[test]
+    fn l2_journal_is_only_for_the_only_sequencer() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = dir.path().join("ethrexdb.journal");
+        let mode = |mode, is_based, start_at| {
+            l2_journal_mode(mode, &journal, is_based, start_at).map_err(|err| err.to_string())
+        };
+        assert_eq!(mode(Some("create"), false, 0), Ok(Some(true)));
+        assert_eq!(mode(Some("existing"), false, 0), Ok(Some(false)));
+        assert!(mode(Some("other"), false, 0).is_err());
+        for has_journal in [false, true] {
+            if has_journal {
+                std::fs::write(&journal, "").unwrap();
+            }
+            for (is_based, start_at) in [(true, 0), (false, 1)] {
+                for env in [Some("create"), Some("existing")] {
+                    assert!(mode(env, is_based, start_at).is_err());
+                }
+                // One that is there would be used without the variable too.
+                assert_eq!(mode(None, is_based, start_at).is_err(), has_journal);
+            }
+            assert_eq!(mode(None, false, 0), Ok(has_journal.then_some(false)));
+        }
+    }
+
     /// A peer handler whose peer table never gains a peer.
     fn peerless_handler(store: &Store, blockchain: Arc<Blockchain>) -> PeerHandler {
         let signer = SecretKey::new(&mut rand::rngs::OsRng);
@@ -1102,10 +1157,7 @@ mod tests {
     #[cfg(feature = "l2-sql")]
     #[tokio::test]
     async fn a_node_of_an_older_version_starts_with_the_fee_configs_that_it_had() {
-        use ethrex_common::{
-            H256,
-            types::{Block, BlockHeader},
-        };
+        use ethrex_common::types::{Block, BlockHeader};
         use ethrex_storage_rollup::SQLStore;
 
         let dir = tempfile::tempdir().expect("temporary directory");
@@ -1120,20 +1172,26 @@ mod tests {
                 .await
                 .expect("blockchain store");
         let parent = store.get_block_header(0).expect("genesis");
-        // Nothing has its state, so it is executed again. It isn't a valid one.
+        let parent = parent.expect("genesis");
+        // Its state is never written to disk, so it is executed again. It isn't a valid one.
         let header = BlockHeader {
             number: 1,
-            parent_hash: parent.expect("genesis").hash(),
-            state_root: H256::repeat_byte(1),
+            parent_hash: parent.hash(),
+            state_root: parent.state_root,
             ..Default::default()
         };
         let block = Block::new(header, Default::default());
         let hash = block.hash();
+        let state_root = parent.state_root;
+        store
+            .commit_flat_v2_block(0, parent.hash(), state_root, 1, hash, None, &[])
+            .expect("state");
         store.add_block(block).await.expect("block");
         store
             .forkchoice_update(vec![(1, hash)], 1, hash, None, None)
             .await
             .expect("head");
+        store.shutdown().await.expect("close the store");
         drop(store);
 
         let start = async || {
