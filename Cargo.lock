@@ -3831,6 +3831,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "ethrex-builder"
+version = "35.0.0"
+dependencies = [
+ "ethrex-common",
+ "ethrex-crypto",
+ "ethrex-levm",
+ "thiserror 2.0.18",
+]
+
+[[package]]
 name = "ethrex-common"
 version = "35.0.0"
 dependencies = [
