@@ -2184,16 +2184,16 @@ pub async fn init_l1(
     };
 
     // Only for an accepted datadir: a refused one does not open, and a reset one is not kept.
-    if prepare_outcome == crate::labs_self_heal::DatadirPrepareOutcome::Ready {
-        if storage_policy.auto_detected_existing_backend {
-            info!(
-                datadir = %datadir.display(),
-                storage_backend = requested_backend,
-                syncmode = ?opts.syncmode,
-                dev = opts.dev,
-                "Auto-detected existing datadir storage backend without explicit --storage-backend; opening safely without reset"
-            );
-        }
+    if prepare_outcome == crate::labs_self_heal::DatadirPrepareOutcome::Ready
+        && storage_policy.auto_detected_existing_backend
+    {
+        info!(
+            datadir = %datadir.display(),
+            storage_backend = requested_backend,
+            syncmode = ?opts.syncmode,
+            dev = opts.dev,
+            "Auto-detected existing datadir storage backend without explicit --storage-backend; opening safely without reset"
+        );
     }
 
     // Verify sidecar persisted chain ID before opening the store; authoritative persisted

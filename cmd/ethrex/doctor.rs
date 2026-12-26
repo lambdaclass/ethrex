@@ -1317,13 +1317,14 @@ fn check_datadir(
                 exists: false,
                 size_bytes: None,
             });
-            if has_ethrexdb_state_file && !pending_pre_open_wipe {
-                if matches!(effective_backend, Some("ethrexdb-pure" | "ethrexdb")) {
-                    status = CheckStatus::Error;
-                    details.push(format!(
+            if has_ethrexdb_state_file
+                && !pending_pre_open_wipe
+                && matches!(effective_backend, Some("ethrexdb-pure" | "ethrexdb"))
+            {
+                status = CheckStatus::Error;
+                details.push(format!(
                         "pure-Rust chain_history/ missing beside existing {ETHREXDB_STATE_FILENAME}; startup will refuse to open"
                     ));
-                }
             }
         }
         Err(err) => {

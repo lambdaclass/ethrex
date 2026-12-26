@@ -1554,12 +1554,12 @@ impl Subcommand {
                 let detected_backend =
                     offline_command_ethrexdb_backend(opts.storage_backend, &effective_datadir)?
                         .or(source_backend);
-                if let Some(backend) = detected_backend {
-                    if !cfg!(feature = "ethrexdb") {
-                        return Err(eyre::eyre!(
-                            "storage backend '{backend}' requested or detected on disk, but this ethrex binary was compiled without the `ethrexdb` Cargo feature"
-                        ));
-                    }
+                if let Some(backend) = detected_backend
+                    && !cfg!(feature = "ethrexdb")
+                {
+                    return Err(eyre::eyre!(
+                        "storage backend '{backend}' requested or detected on disk, but this ethrex binary was compiled without the `ethrexdb` Cargo feature"
+                    ));
                 }
             }
             Subcommand::Export { .. } => {
@@ -1655,12 +1655,12 @@ impl Subcommand {
             Subcommand::Import { path, removedb, l2 } => {
                 let ethrexdb_backend =
                     offline_command_ethrexdb_backend(opts.storage_backend, &effective_datadir)?;
-                if let Some(backend) = ethrexdb_backend {
-                    if !cfg!(feature = "ethrexdb") {
-                        return Err(eyre::eyre!(
-                            "storage backend '{backend}' requested, but this ethrex binary was compiled without the `ethrexdb` Cargo feature"
-                        ));
-                    }
+                if let Some(backend) = ethrexdb_backend
+                    && !cfg!(feature = "ethrexdb")
+                {
+                    return Err(eyre::eyre!(
+                        "storage backend '{backend}' requested, but this ethrex binary was compiled without the `ethrexdb` Cargo feature"
+                    ));
                 }
                 let genesis = validated_genesis.expect("validated genesis for Import");
                 let import_files = resolve_import_files(&path)?;
@@ -1748,12 +1748,12 @@ impl Subcommand {
             } => {
                 let ethrexdb_backend =
                     offline_command_ethrexdb_backend(opts.storage_backend, &effective_datadir)?;
-                if let Some(backend) = ethrexdb_backend {
-                    if !cfg!(feature = "ethrexdb") {
-                        return Err(eyre::eyre!(
-                            "storage backend '{backend}' requested, but this ethrex binary was compiled without the `ethrexdb` Cargo feature"
-                        ));
-                    }
+                if let Some(backend) = ethrexdb_backend
+                    && !cfg!(feature = "ethrexdb")
+                {
+                    return Err(eyre::eyre!(
+                        "storage backend '{backend}' requested, but this ethrex binary was compiled without the `ethrexdb` Cargo feature"
+                    ));
                 }
                 let genesis = validated_genesis.expect("validated genesis for ImportBench");
                 let import_files = resolve_import_files(&path)?;
