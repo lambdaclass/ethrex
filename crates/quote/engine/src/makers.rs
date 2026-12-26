@@ -58,15 +58,7 @@ impl QuoteEngine {
             return Err(AheadError::OtherBlock(prices.number));
         }
         let head = self.header(&snapshot)?;
-        // The builder has no say over tokens, pools and the router.
-        let mut fixed: HashSet<Address> = snapshot.pools.iter().map(|pool| pool.address).collect();
-        fixed.extend(self.pairs.iter().flat_map(|(a, b)| [*a, *b]));
-        fixed.extend([WETH, router()]);
-        let changes = prices.changes.iter();
-        let changes: Vec<AccountUpdate> = changes
-            .filter(|change| !fixed.contains(&change.address))
-            .cloned()
-            .collect();
+        let changes = self.allowed(&snapshot, &prices.changes);
         let bench = Bench::after(self, &head, changes.clone(), Some(prices.time))?;
         let state = StoreVmDatabase::new(self.store.clone(), head.clone())
             .map_err(|_| crate::QuoteError::StateUnavailable(head.number))?;
@@ -107,7 +99,12 @@ impl QuoteEngine {
         let priced = priced.filter(|pool| matches!(pool.state, State::Sampled(_)));
         let all = snapshot.pools.iter().cloned().chain(priced).collect();
         let ahead = Arc::new(Ahead {
-            snapshot: Arc::new(Snapshot::new(snapshot.number, snapshot.hash, all)),
+            snapshot: Arc::new(Snapshot::new(
+                snapshot.number,
+                snapshot.hash,
+                all,
+                &self.core,
+            )),
             transactions: 0,
             changes,
             time: Some(prices.time),
@@ -117,9 +114,48 @@ impl QuoteEngine {
         Ok(ahead)
     }
 
+    /// The changes that are a builder's to make: none to tokens, pools and the router.
+    fn allowed(&self, snapshot: &Snapshot, changes: &[AccountUpdate]) -> Vec<AccountUpdate> {
+        let pools = snapshot.pools.iter();
+        let mut fixed: HashSet<Address> = pools
+            .flat_map(|pool| [pool.address, pool.token0, pool.token1])
+            .collect();
+        fixed.extend(&self.core);
+        fixed.extend([WETH, router()]);
+        let allowed = changes.iter().filter(|c| !fixed.contains(&c.address));
+        allowed.cloned().collect()
+    }
+
     /// The pools with the makers among them, if their prices are for the next block.
     pub fn makers(&self) -> Option<Arc<Ahead>> {
         let makers = self.makers.load_full()?;
-        (makers.snapshot.hash == self.snapshot()?.hash).then_some(makers)
+        let snapshot = self.snapshot()?;
+        if makers.snapshot.hash != snapshot.hash {
+            return None;
+        }
+        let base = makers.without_makers.as_ref()?;
+        if Arc::ptr_eq(base, &snapshot) {
+            return Some(makers);
+        }
+        // Pools were added since.
+        let priced = makers.snapshot.pools.iter();
+        let priced = priced.filter(|pool| pool.kind == Kind::Maker).cloned();
+        let all = snapshot.pools.iter().cloned().chain(priced).collect();
+        let ahead = Arc::new(Ahead {
+            snapshot: Arc::new(Snapshot::new(
+                snapshot.number,
+                snapshot.hash,
+                all,
+                &self.core,
+            )),
+            transactions: 0,
+            changes: self.allowed(&snapshot, &makers.changes),
+            time: makers.time,
+            without_makers: Some(snapshot),
+        });
+        // Newer prices stay.
+        self.makers
+            .compare_and_swap(&makers, Some(Arc::clone(&ahead)));
+        Some(ahead)
     }
 }

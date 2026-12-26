@@ -7,6 +7,7 @@
 use crate::{
     Kind, Pool, QuoteError, State,
     ask::NextBlock,
+    asked::Pairs,
     hex,
     load::{View, index, low, mapping, read},
 };
@@ -63,6 +64,8 @@ struct Source {
 #[derive(Debug, Default)]
 pub(crate) struct Known {
     sources: Vec<Source>,
+    /// Those that trade no pair followed so far.
+    others: Vec<Source>,
     /// How many of the factory's pools have been looked at.
     listed: u64,
 }
@@ -73,7 +76,7 @@ impl Known {
         &mut self,
         next: &mut NextBlock,
         view: &View,
-        pairs: &[(Address, Address)],
+        pairs: &Pairs,
     ) -> Result<Vec<Pool>, QuoteError> {
         let count = ask(next, FACTORY, COUNT, &[]).and_then(|words| words.first().copied());
         let count = count.unwrap_or_default().min(MAX_LISTED.into()).low_u64();
@@ -83,13 +86,37 @@ impl Known {
             let Some(source) = Source::ask(next, self.listed) else {
                 continue;
             };
-            let [a, b] = source.tokens.map(crate::as_erc20);
-            if pairs.contains(&(a.min(b), a.max(b))) {
+            if pairs.has(source.tokens[0], source.tokens[1]) {
                 pools.extend(source.load(next, view)?);
                 self.sources.push(source);
+            } else {
+                self.others.push(source);
             }
         }
         Ok(pools)
+    }
+
+    /// Follows the pools known to trade one of `pairs`, and gives them.
+    pub fn listed(
+        &mut self,
+        next: &mut NextBlock,
+        view: &View,
+        pairs: &[(Address, Address)],
+    ) -> Result<Vec<Pool>, QuoteError> {
+        let pairs = Pairs::new(pairs);
+        let ours = |source: &Source| pairs.has(source.tokens[0], source.tokens[1]);
+        self.sources.extend(self.others.extract_if(.., |s| ours(s)));
+        let mut pools = Vec::new();
+        for source in self.sources.iter().filter(|source| ours(source)) {
+            pools.extend(source.load(next, view)?);
+        }
+        Ok(pools)
+    }
+
+    /// Follows no pools but those of `pairs`.
+    pub fn keep(&mut self, pairs: &Pairs) {
+        let lost = |source: &mut Source| !pairs.has(source.tokens[0], source.tokens[1]);
+        self.others.extend(self.sources.extract_if(.., lost));
     }
 
     /// The pools as of the head, without those that cannot trade.

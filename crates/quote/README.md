@@ -10,11 +10,23 @@ The node has all this only when built with the `quote` feature, which is off by 
 
 ```
 cargo build --release --bin ethrex --features quote
-ethrex --http.api eth,quote --ws.enabled \
-  --quote.pairs 0xa0b8…eb48/0xc02a…6cc2,0xa0b8…eb48/0xdac1…1ec7
+ethrex --http.api eth,quote --ws.enabled --quote.any
 ```
 
-`ethrex --help` then describes `--quote.pairs` and `--quote.makers`. Routes go through all the pairs given. Amounts are hex. Address zero is ETH.
+`ethrex --help` then describes `--quote.any`, `--quote.pairs` and `--quote.makers`. Amounts are hex. Address zero is ETH.
+
+## Any token, or some pairs
+
+With `--quote.any` the node quotes any token, with nothing to set up. It always follows WETH, USDC, USDT, WBTC and DAI. The first request that names another token looks up its pools with those five, and with the other token of the request, in the node's own state. From then on they are followed block by block like the rest.
+
+- A route goes through those five tokens and the two of the request, never through a token that somebody else asked for.
+- The node follows the 1,000 tokens asked for last, counting two tokens outside the five that are asked for together as one more. A token asked for again after an hour gets its new pools looked up too.
+- The five are looked up against each other and followed always. To have routes go through more tokens, add them with `--quote.pairs`.
+- On a small local chain held in memory, the first request for a token takes about 1 ms more. With 1,000 tokens and 3,005 pools, a block takes 1.7 ms to follow, a route 3 to 7 µs, and memory grows by 32 MB. Mainnet's state is on disk and has more kinds of pool, so expect more there: not measured yet.
+- V4 pools with unusual settings are known by their events. They are only found if they had one in the last 300 blocks before the node started, or since.
+- Anybody can make a token. `quote_swap` runs the swap, so it catches those that take a fee or refuse to be sold. `quote_route` and `quote_exactInput` go by the pools alone.
+
+With `--quote.pairs 0xa0b8…eb48/0xc02a…6cc2,0xa0b8…eb48/0xdac1…1ec7` alone, the node follows those pairs only, and routes go through all of them.
 
 ## Methods
 

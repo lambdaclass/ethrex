@@ -2230,6 +2230,245 @@ fn same_pools(engine: &QuoteEngine, ahead: &Ahead) {
     assert!(real == expected);
 }
 
+/// Tokens that are copies of USDC, and their pools with WETH: copies of [`PAIR`], [`V3_LOW`] and
+/// [`V3_MID`].
+const TOKENS: [(&str, [&str; 3]); 2] = [
+    (
+        "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+        [
+            "b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1",
+            "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
+            "b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3b3",
+        ],
+    ),
+    (
+        "a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2",
+        [
+            "c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1",
+            "c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2",
+            "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3",
+        ],
+    ),
+];
+
+/// The usual chain with [`TOKENS`].
+fn tokens_genesis() -> Genesis {
+    let mut genesis = genesis();
+    let factories = [
+        ("5c69bee701ef814a2b6a3edd4b1652cb9cc5aa6f", 2, None),
+        ("1f98431c8ad98523631ae4a59f267346ea31f984", 5, Some(500)),
+        ("1f98431c8ad98523631ae4a59f267346ea31f984", 5, Some(3_000)),
+    ];
+    let word = |a: &str| U256::from_big_endian(&address(a).0);
+    for (token, copies) in TOKENS {
+        let mut coin = genesis.alloc[&address(USDC)].clone();
+        for ((original, copy), (factory, slot, fee)) in
+            [PAIR, V3_LOW, V3_MID].iter().zip(copies).zip(factories)
+        {
+            let mut pool = genesis.alloc[&address(original)].clone();
+            // The V3 pools have their tokens and their own address in their code.
+            let code = hex::encode(&pool.code);
+            let code = code.replace(USDC, token).replace(original, copy);
+            pool.code = hex::decode(code).unwrap().into();
+            for value in pool.storage.values_mut() {
+                if *value == word(USDC) {
+                    *value = word(token);
+                }
+            }
+            genesis.alloc.insert(address(copy), pool);
+            let weth = genesis.alloc.get_mut(&address(WETH)).unwrap();
+            for (slots, slot) in [(&mut weth.storage, 3), (&mut coin.storage, 9)] {
+                let held = slots[&slot_of(address(original).into(), slot)];
+                slots.insert(slot_of(address(copy).into(), slot), held);
+            }
+            let nested = |a: Address, base: U256| {
+                U256::from_big_endian(&keccak([H256::from(a).0, base.to_big_endian()].concat()).0)
+            };
+            let mut place = nested(address(WETH), nested(address(token), slot.into()));
+            if let Some(fee) = fee {
+                let key = [H256::from_low_u64_be(fee).0, place.to_big_endian()];
+                place = U256::from_big_endian(&keccak(key.concat()).0);
+            }
+            let factory = genesis.alloc.get_mut(&address(factory)).unwrap();
+            factory.storage.insert(place, word(copy));
+        }
+        genesis.alloc.insert(address(token), coin);
+    }
+    genesis
+}
+
+/// An engine that is asked for tokens as it goes must know the same as one that was told of them
+/// at the start.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn follows_any_token_once_asked() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = Chain::new(dir.path(), tokens_genesis()).await;
+    let mut head = chain.store.get_block_header(0).unwrap().unwrap();
+    let [(one, ones), (two, twos)] = TOKENS;
+    // Of all three tokens, and of those that a route for one or the other can go through.
+    let told = [&[USDC, one, two][..], &[USDC, one], &[USDC, two]].map(|tokens| {
+        let pairs = tokens.iter().map(|token| (address(token), address(WETH)));
+        QuoteEngine::new(chain.store.clone(), &pairs.collect::<Vec<_>>())
+    });
+    let update = || {
+        for told in &told {
+            told.update().unwrap();
+        }
+    };
+    let engine = QuoteEngine::for_any_token(chain.store.clone(), &[]).with_at_most(3);
+    update();
+    engine.update().unwrap();
+    let count = || engine.snapshot().unwrap().pools.len();
+    let follow = |a: &str, b: &str| {
+        let t = Instant::now();
+        engine.follow_tokens(address(a), address(b)).unwrap();
+        println!("followed in {:?}", t.elapsed());
+    };
+    let route = |engine: &QuoteEngine, a: &str, b: &str, amount| {
+        let snapshot = engine.snapshot().unwrap();
+        snapshot.route(address(a), address(b), amount, 0.0)
+    };
+    let core = count();
+    assert!(core >= 5);
+    assert!(engine.follows(address(USDC), Address::zero()));
+    assert!(!engine.follows(address(one), address(USDC)));
+    assert!(route(&engine, one, USDC, E18).is_none());
+
+    // An address that is no token leaves nothing behind.
+    follow(USDC, "dddddddddddddddddddddddddddddddddddddddd");
+    assert_eq!(count(), core);
+
+    follow(one, USDC);
+    assert!(engine.follows(address(one), address(USDC)));
+    assert!(engine.follows(address(one), Address::zero()));
+    assert_eq!(count(), core + 3);
+    // Nothing links the two directly, so only their pools with WETH come.
+    follow(one, two);
+    assert_eq!(count(), core + 6);
+
+    const M: u128 = 1_000_000_000_000;
+    // The swapper pays in WETH and USDC only.
+    let steps: Vec<Vec<Call>> = vec![
+        vec![(ones[1], swap(false, 50 * E18))],
+        vec![],
+        vec![
+            (ones[2], swap(false, 90 * E18)),
+            (twos[2], swap(false, 200 * E18)),
+            (V3_LOW, swap(true, 3 * M)),
+        ],
+        vec![(V3_LOW, mint(203_000, 203_800, 3 * E18))],
+        vec![(twos[1], swap(false, 2_000 * E18))],
+    ];
+    let mut compared = 0;
+    let compare = |compared: &mut usize| {
+        let (ours, theirs) = (engine.snapshot().unwrap(), told[0].snapshot().unwrap());
+        assert_eq!(ours.hash, theirs.hash);
+        assert!(pools(&ours, true) == pools(&theirs, true));
+        for (a, b, most, same) in [
+            (one, USDC, 5 * M, 1),
+            (USDC, one, 5 * M, 1),
+            (one, two, 5 * M, 0),
+            (two, WETH, 5 * M, 2),
+            (WETH, one, 900 * E18, 1),
+        ] {
+            let told = &told[same];
+            for share in [1, 30, 1_000, 100_000] {
+                let [ours, theirs] = [&engine, told].map(|engine| {
+                    let route = route(engine, a, b, most / share);
+                    route.unwrap_or_else(|| panic!("no route for {} {a} in {b}", most / share))
+                });
+                let (ours, theirs) = (ours.amount_out as f64, theirs.amount_out as f64);
+                assert!((ours / theirs - 1.0).abs() < 1e-6, "{ours} {theirs}");
+                *compared += 1;
+            }
+            let worth = |engine: &QuoteEngine| {
+                let snapshot = engine.snapshot().unwrap();
+                snapshot.worth_of_wei(address(b)).unwrap()
+            };
+            // It prices gas. Going by the deepest pool is close enough while others are off.
+            let off = worth(&engine) / worth(told) - 1.0;
+            assert!(off.abs() < 0.03, "{a} {b} {off}");
+        }
+    };
+    compare(&mut compared);
+    for calls in steps {
+        let ahead = ahead_of(&chain, &engine, &head, &calls);
+        head = chain.block(&head, &calls).await;
+        chain.commit(&head).await;
+        engine.update().unwrap();
+        update();
+        same_pools(&engine, &ahead);
+        compare(&mut compared);
+    }
+    println!("{compared} routes compared");
+    // The router gets what the routes say.
+    let trades = [(one, USDC, 5 * M), (USDC, two, 5 * M), (one, two, 5 * M)];
+    println!("{:?}", check_swaps(&engine, &trades));
+
+    // A reorg loads everything again, what was asked for too.
+    let parent = chain.store.get_block_header_by_hash(head.parent_hash);
+    let calls = [(ones[2], swap(false, 70 * E18))];
+    let side = chain.block(&parent.unwrap().unwrap(), &calls).await;
+    chain.commit(&side).await;
+    engine.update().unwrap();
+    update();
+    compare(&mut compared);
+
+    // Room for one: the token asked for last stays.
+    let small = QuoteEngine::for_any_token(chain.store.clone(), &[]).with_at_most(1);
+    small.update().unwrap();
+    for token in [one, two, one, two] {
+        small.follow_tokens(address(token), address(USDC)).unwrap();
+        assert_eq!(small.snapshot().unwrap().pools.len(), core + 3);
+        assert!(small.follows(address(token), address(USDC)));
+        assert!(route(&small, token, USDC, M).is_some());
+    }
+    assert!(!small.follows(address(one), address(USDC)));
+    assert!(route(&small, one, USDC, M).is_none());
+}
+
+/// Pools of Curve and Fluid are listed by exchange rather than looked up by token. Those of a
+/// token outside the core must still come when it is asked for, and go with it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn follows_any_token_on_curve_and_fluid() {
+    let mut fluid = fluid_genesis();
+    let stable = fluid.alloc.get_mut(&address(FLUID_STABLE)).unwrap();
+    let code = hex::encode(&stable.code);
+    assert!(code.contains(USDT));
+    stable.code = hex::decode(code.replace(USDT, CRVUSD)).unwrap().into();
+    for (genesis, exchange) in [(curve_genesis(), "Curve"), (fluid, "Fluid")] {
+        let dir = tempfile::tempdir().unwrap();
+        let chain = Chain::new(dir.path(), genesis).await;
+        let told = [(USDC, CRVUSD), (USDT, CRVUSD), (DAI, CRVUSD)];
+        let told = told.map(|(a, b)| (address(a), address(b)));
+        let told = QuoteEngine::new(chain.store.clone(), &told);
+        let engine = QuoteEngine::for_any_token(chain.store.clone(), &[]);
+        told.update().unwrap();
+        engine.update().unwrap();
+        let ours = |engine: &QuoteEngine| {
+            let mut pools = pools(&engine.snapshot().unwrap(), true);
+            pools.retain(|name, _| name.starts_with(exchange));
+            pools
+        };
+        let core = ours(&engine);
+        let follow = |engine: &QuoteEngine| {
+            let usdc = address(USDC);
+            engine.follow_tokens(address(CRVUSD), usdc).unwrap();
+        };
+        follow(&engine);
+        let mut came = ours(&engine);
+        came.retain(|name, _| !core.contains_key(name));
+        assert_eq!(came.len(), 1, "{exchange}");
+        assert!(came == ours(&told), "{exchange}");
+        // With room for none, it goes at once, however often it is asked for.
+        let none = QuoteEngine::for_any_token(chain.store.clone(), &[]).with_at_most(0);
+        none.update().unwrap();
+        follow(&none);
+        follow(&none);
+        assert!(ours(&none) == core, "{exchange}");
+    }
+}
+
 const FLUID_STABLE: &str = "667701e51b4d1ca244f17c78f7ab8744b4c99f9b";
 const FLUID_ETHER: &str = "836951eb21f3df98273517b7249dceff270d34bf";
 /// Nearly empty.

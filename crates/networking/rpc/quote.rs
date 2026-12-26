@@ -1,4 +1,4 @@
-//! `quote_*`: swap quotes from the node's own pool engine (`--quote.pairs`).
+//! `quote_*`: swap quotes from the node's own pool engine (`--quote.pairs`, `--quote.any`).
 
 use crate::subscription_manager::{SubscriptionManagerProtocol, subscription_notification};
 use crate::{RpcApiContext, RpcErr, RpcHandler};
@@ -116,6 +116,7 @@ impl RpcHandler for ExactInputRequest {
 
     async fn handle(&self, context: RpcApiContext) -> Result<Value, RpcErr> {
         let amount = in_128_bits(self.amount_in, "amountIn")?;
+        follow(&engine(&context)?, self.token_in, self.token_out).await?;
         let snapshot = snapshot(&context)?;
         let (pool, out) = snapshot
             .best(self.token_in, self.token_out, amount)
@@ -253,8 +254,23 @@ impl After {
 
 fn engine(context: &RpcApiContext) -> Result<Arc<QuoteEngine>, RpcErr> {
     context.quotes.clone().ok_or_else(|| {
-        RpcErr::ServerError("quotes are off; start the node with --quote.pairs".to_string())
+        RpcErr::ServerError(
+            "quotes are off; start the node with --quote.pairs or --quote.any".to_string(),
+        )
     })
+}
+
+/// Has the engine follow two tokens, if it follows any token and does not know these yet.
+async fn follow(engine: &Arc<QuoteEngine>, a: Address, b: Address) -> Result<(), RpcErr> {
+    if engine.follows(a, b) {
+        return Ok(());
+    }
+    let engine = Arc::clone(engine);
+    // It reads the state and runs contracts, which is too long for an async thread.
+    tokio::task::spawn_blocking(move || engine.follow_tokens(a, b))
+        .await
+        .map_err(|e| RpcErr::Internal(e.to_string()))?
+        .map_err(|e| RpcErr::Internal(e.to_string()))
 }
 
 fn describe_legs(snapshot: &Snapshot, route: &Route) -> Vec<Value> {
@@ -283,6 +299,7 @@ impl RpcHandler for RouteRequest {
     }
 
     async fn handle(&self, context: RpcApiContext) -> Result<Value, RpcErr> {
+        follow(&engine(&context)?, self.token_in, self.token_out).await?;
         let ahead = ahead(&context, self.after.as_ref(), self.makers).await?;
         let snapshot = match &ahead {
             Some(ahead) => Arc::clone(&ahead.snapshot),
@@ -354,6 +371,7 @@ pub(crate) async fn subscribe_route(
         after: None,
         makers: false,
     };
+    follow(&engine(context)?, request.token_in, request.token_out).await?;
     // Bad requests fail here rather than in silence later.
     request.find(&*snapshot(context)?)?;
     let (Some(engine), Some(ws)) = (context.quotes.clone(), context.ws.as_ref()) else {
@@ -376,6 +394,10 @@ pub(crate) async fn subscribe_route(
                 () = stop.cancelled() => return,
                 () = sender.closed() => return,
                 changed = changes.changed() => if changed.is_err() { return },
+            }
+            // Its tokens stay followed as long as it lasts.
+            if let Err(error) = follow(&engine, request.token_in, request.token_out).await {
+                tracing::debug!(%error, "Tokens of a subscription not followed");
             }
             let Some(snapshot) = engine.snapshot() else {
                 continue;
@@ -478,6 +500,7 @@ impl RpcHandler for SwapRequest {
         if amount_in == 0 {
             return Err(RpcErr::BadParams("amountIn is zero".to_owned()));
         }
+        follow(&engine(&context)?, self.token_in, self.token_out).await?;
         let ahead = ahead(&context, self.after.as_ref(), self.makers).await?;
         let current = match &ahead {
             Some(ahead) => Arc::clone(&ahead.snapshot),

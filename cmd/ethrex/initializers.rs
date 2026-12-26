@@ -569,11 +569,13 @@ async fn init_rpc_api_with_prebound(
     #[cfg(not(feature = "quote"))]
     let quotes = Default::default();
     #[cfg(feature = "quote")]
-    let quotes = (!opts.quote_pairs.is_empty()).then(|| {
-        let engine = Arc::new(ethrex_quote_engine::QuoteEngine::new(
-            store.clone(),
-            &opts.quote_pairs,
-        ));
+    let quotes = (opts.quote_any || !opts.quote_pairs.is_empty()).then(|| {
+        let new = if opts.quote_any {
+            ethrex_quote_engine::QuoteEngine::for_any_token
+        } else {
+            ethrex_quote_engine::QuoteEngine::new
+        };
+        let engine = Arc::new(new(store.clone(), &opts.quote_pairs));
         tracker.spawn(Arc::clone(&engine).run(cancel_token.clone()));
         if let Some(url) = opts.quote_makers.clone() {
             let engine = Arc::clone(&engine);

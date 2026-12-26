@@ -19,6 +19,7 @@
 //! trying swaps in them.
 
 mod ask;
+mod asked;
 mod convert;
 mod curve;
 mod find;
@@ -32,6 +33,8 @@ mod v4;
 
 use arc_swap::ArcSwapOption;
 use ask::{NextBlock, next_header};
+pub use asked::CORE;
+use asked::{Asked, Pairs};
 use bytes::Bytes;
 pub use convert::Converter;
 use ethrex_common::{
@@ -39,7 +42,7 @@ use ethrex_common::{
     types::{AccountUpdate, BlockHeader, Log},
 };
 use ethrex_quote::{
-    AnyPool, Edge, FluidPool, SampledPool, StablePool, V2Pool, V3Pool, resting_prices, route,
+    AnyPool, Edge, FluidPool, SampledPool, StablePool, V2Pool, V3Pool, rate, resting_prices, route,
 };
 pub use ethrex_quote::{Leg, Route};
 use ethrex_storage::{Store, error::StoreError};
@@ -61,6 +64,8 @@ use tracing::{debug, warn};
 const MAX_CATCH_UP: usize = 32;
 /// Blocks searched for V4 pools at the start. Pools that trade less often turn up when they do.
 const FIRST_SEARCH: usize = 300;
+/// Settings of V4 pools remembered for tokens that somebody may ask for: some 20 MB.
+const MAX_KEYS: usize = 200_000;
 /// Blocks between looks at the factories of Curve and Fluid for new pools: about an hour.
 const NEXT_SEARCH: u64 = 300;
 
@@ -426,37 +431,100 @@ pub struct Snapshot {
     pub number: u64,
     pub hash: H256,
     pub pools: Vec<Pool>,
-    /// The tokens of the pools, ETH as WETH.
-    tokens: Vec<Address>,
-    /// The two tokens of each pool, by position in `tokens`.
+    /// The number of each token, ETH as WETH. The tokens that any route can go through come
+    /// first.
+    tokens: HashMap<Address, usize>,
+    /// How many those are.
+    core: usize,
+    /// The two tokens of each pool.
     ends: Vec<[usize; 2]>,
-    /// Where every route search starts, so that no quote has to work it out.
+    /// The pools between tokens of the core.
+    inner: Vec<usize>,
+    /// The pools of each other token.
+    outer: HashMap<usize, Vec<usize>>,
+    /// Where every route search starts, so that no quote has to work it out: a price for each
+    /// token of the core.
     resting: Vec<f64>,
 }
 
 impl Snapshot {
-    fn new(number: u64, hash: H256, pools: Vec<Pool>) -> Self {
-        let mut tokens = Vec::new();
-        let mut position = |token| {
-            let token = as_erc20(token);
-            let known = tokens.iter().position(|t| *t == token);
-            known.unwrap_or_else(|| {
-                tokens.push(token);
-                tokens.len() - 1
-            })
-        };
-        let ends: Vec<_> = pools
-            .iter()
-            .map(|pool| [pool.token0, pool.token1].map(&mut position))
-            .collect();
-        let resting = edges(&pools, &ends).map_or_else(Vec::new, |edges| resting_prices(&edges));
-        Self {
+    fn new(number: u64, hash: H256, pools: Vec<Pool>, core: &[Address]) -> Self {
+        let mut tokens: HashMap<Address, usize> =
+            core.iter().enumerate().map(|(i, t)| (*t, i)).collect();
+        let core = tokens.len();
+        let mut ends = Vec::with_capacity(pools.len());
+        let mut inner = Vec::new();
+        let mut outer: HashMap<usize, Vec<usize>> = HashMap::new();
+        for (i, pool) in pools.iter().enumerate() {
+            let sides = [pool.token0, pool.token1].map(|token| {
+                let next = tokens.len();
+                *tokens.entry(as_erc20(token)).or_insert(next)
+            });
+            ends.push(sides);
+            if sides.iter().all(|token| *token < core) {
+                inner.push(i);
+            }
+            for token in sides.into_iter().filter(|token| *token >= core) {
+                outer.entry(token).or_default().push(i);
+            }
+        }
+        let mut snapshot = Self {
             number,
             hash,
             pools,
             tokens,
+            core,
             ends,
-            resting,
+            inner,
+            outer,
+            resting: Vec::new(),
+        };
+        let edges = snapshot.around([None; 2], &[]).map(|(_, edges)| edges);
+        snapshot.resting = edges.map_or_else(Vec::new, |edges| resting_prices(&edges));
+        snapshot
+    }
+
+    fn token(&self, token: Address) -> Option<usize> {
+        self.tokens.get(&as_erc20(token)).copied()
+    }
+
+    /// The pools that a route between two tokens can use, and those pools as the route search
+    /// takes them: all of the core, and those that link the two to it or to each other. The two
+    /// have the numbers [`Self::near`] gives.
+    fn around(
+        &self,
+        asked: [Option<usize>; 2],
+        left_out: &[usize],
+    ) -> Option<(Vec<usize>, Vec<Edge<'_>>)> {
+        let mut kept = self.inner.clone();
+        for (i, token) in asked.iter().enumerate() {
+            let Some(token) = token.filter(|token| *token >= self.core) else {
+                continue;
+            };
+            // Pools between two tokens outside the core came with the first.
+            let earlier = |t: usize| t >= self.core && asked[..i].contains(&Some(t));
+            let links = self.outer.get(&token).into_iter().flatten().copied();
+            kept.extend(links.filter(|pool| {
+                let other = |t: usize| t < self.core || t == token || asked.contains(&Some(t));
+                let ends = self.ends[*pool];
+                ends.iter().all(|t| other(*t)) && !ends.iter().any(|t| earlier(*t))
+            }));
+        }
+        kept.retain(|pool| !left_out.contains(pool));
+        let edges = kept.iter().map(|pool| {
+            let ends = self.ends[*pool].map(|token| self.near(asked, token));
+            edge(&self.pools[*pool], ends)
+        });
+        let edges = edges.collect::<Option<_>>()?;
+        Some((kept, edges))
+    }
+
+    /// The number of a token among those of one search, which leave no gaps.
+    fn near(&self, asked: [Option<usize>; 2], token: usize) -> usize {
+        if token < self.core {
+            token
+        } else {
+            self.core + usize::from(asked[0] != Some(token))
         }
     }
 
@@ -497,11 +565,15 @@ impl Snapshot {
     /// What a wei is worth in another token at the prices the pools rest at. `None` if no pool
     /// links the two.
     pub fn worth_of_wei(&self, token: Address) -> Option<f64> {
-        let price = |token| {
-            let at = self.tokens.iter().position(|t| *t == as_erc20(token))?;
-            self.resting.get(at).copied().filter(|price| *price > 0.0)
-        };
-        Some(price(WETH)? / price(token)?)
+        let (wei, token) = (self.token(WETH)?, self.token(token)?);
+        let price = |token: usize| self.resting.get(token).copied().filter(|p| *p > 0.0);
+        if let (Some(wei), Some(token)) = (price(wei), price(token)) {
+            return Some(wei / token);
+        }
+        let asked = [Some(token), Some(wei)];
+        let (_, edges) = self.around(asked, &[])?;
+        let [token, wei] = [token, wei].map(|t| self.near(asked, t));
+        rate(&edges, wei, token, &self.resting)
     }
 
     /// As [`Self::route`], without some of the pools.
@@ -513,19 +585,13 @@ impl Snapshot {
         gas_price: f64,
         left_out: &[usize],
     ) -> Option<Route> {
-        let number = |token| {
-            let token = as_erc20(token);
-            self.tokens.iter().position(|t| *t == token)
-        };
-        let (token_in, token_out) = (number(token_in)?, number(token_out)?);
+        let (token_in, token_out) = (self.token(token_in)?, self.token(token_out)?);
         if token_in == token_out {
             return None;
         }
-        let mut edges = edges(&self.pools, &self.ends)?;
-        let kept: Vec<usize> = (0..edges.len()).filter(|i| !left_out.contains(i)).collect();
-        if !left_out.is_empty() {
-            edges = kept.iter().map(|i| edges[*i]).collect();
-        }
+        let asked = [Some(token_in), Some(token_out)];
+        let (kept, edges) = self.around(asked, left_out)?;
+        let [token_in, token_out] = [token_in, token_out].map(|t| self.near(asked, t));
         let resting = &self.resting;
         let mut route = route(&edges, token_in, token_out, amount_in, gas_price, resting)?;
         for leg in &mut route.legs {
@@ -535,32 +601,29 @@ impl Snapshot {
     }
 }
 
-/// The pools as the route search takes them. `ends` numbers the tokens of each.
-fn edges<'a>(pools: &'a [Pool], ends: &[[usize; 2]]) -> Option<Vec<Edge<'a>>> {
-    let edge = |(pool, [token0, token1]): (&'a Pool, &[usize; 2])| {
-        let any = match &pool.state {
-            State::V2(pool) => AnyPool::V2(pool),
-            State::V3(pool) => AnyPool::V3(pool),
-            State::Fluid(pool) => AnyPool::Fluid(pool),
-            State::Sampled(pool) => AnyPool::Sampled(pool),
-            State::Unknown => return None,
-            State::Stable(stable) => {
-                let (token0, token1) = pool.turned(true)?;
-                AnyPool::Stable {
-                    pool: stable,
-                    token0,
-                    token1,
-                }
+/// A pool as the route search takes it, with the numbers of its tokens.
+fn edge(pool: &Pool, [token0, token1]: [usize; 2]) -> Option<Edge<'_>> {
+    let any = match &pool.state {
+        State::V2(pool) => AnyPool::V2(pool),
+        State::V3(pool) => AnyPool::V3(pool),
+        State::Fluid(pool) => AnyPool::Fluid(pool),
+        State::Sampled(pool) => AnyPool::Sampled(pool),
+        State::Unknown => return None,
+        State::Stable(stable) => {
+            let (token0, token1) = pool.turned(true)?;
+            AnyPool::Stable {
+                pool: stable,
+                token0,
+                token1,
             }
-        };
-        Some(Edge {
-            pool: any,
-            token0: *token0,
-            token1: *token1,
-            gas: pool.gas(),
-        })
+        }
     };
-    pools.iter().zip(ends).map(edge).collect()
+    Some(Edge {
+        pool: any,
+        token0,
+        token1,
+        gas: pool.gas(),
+    })
 }
 
 /// What one update did.
@@ -578,7 +641,14 @@ pub struct Update {
 
 pub struct QuoteEngine {
     store: Store,
+    /// The pairs always followed.
     pairs: Vec<(Address, Address)>,
+    /// The tokens that any route can go through.
+    core: Vec<Address>,
+    /// Whether other tokens are followed when asked for, and how many at a time.
+    any: bool,
+    max_asked: usize,
+    asked: Mutex<Asked>,
     current: ArcSwapOption<Snapshot>,
     changes: watch::Sender<()>,
     /// Pools found so far. Held while updating, so two updates cannot publish out of order.
@@ -588,11 +658,20 @@ pub struct QuoteEngine {
     /// The pools with the makers priced last.
     makers: ArcSwapOption<Ahead>,
     /// The last look at the mempool.
-    ahead: Mutex<Option<(Instant, Arc<Ahead>)>>,
+    ahead: Mutex<Option<Look>>,
+}
+
+/// The mempool as of a moment, on top of a snapshot.
+struct Look {
+    at: Instant,
+    base: Arc<Snapshot>,
+    ahead: Arc<Ahead>,
 }
 
 #[derive(Default)]
 struct Known {
+    /// Every pair followed, those asked for too.
+    pairs: Pairs,
     v4: v4::Known,
     curve: curve::Known,
     fluid: fluid::Known,
@@ -601,7 +680,41 @@ struct Known {
     searched: Option<u64>,
 }
 
+impl Known {
+    /// Looks for the pools of some pairs that have rules of their own.
+    fn find_probed(&mut self, next: &mut NextBlock, pairs: &[(Address, Address)]) {
+        self.probed.find_vaults(next, pairs);
+        self.probed.find_converters(pairs);
+        let followed = |pool| self.curve.sources.iter().any(|s| s.address == pool);
+        self.probed.find_pools(next, pairs, followed);
+    }
+}
+
 impl QuoteEngine {
+    /// An engine for any token: it follows [`CORE`] and some pairs always, and other tokens once
+    /// they are asked for with [`Self::follow_tokens`].
+    pub fn for_any_token(store: Store, pairs: &[(Address, Address)]) -> Self {
+        let mut core: Vec<Address> = CORE.to_vec();
+        core.extend(pairs.iter().flat_map(|(a, b)| [as_erc20(*a), as_erc20(*b)]));
+        core.sort_unstable();
+        core.dedup();
+        let tokens = core.iter().enumerate();
+        let pairs: Vec<_> = tokens
+            .flat_map(|(i, a)| core[i + 1..].iter().map(move |b| (*a, *b)))
+            .collect();
+        let mut engine = Self::new(store, &pairs);
+        engine.any = true;
+        let known = engine.known.get_mut().unwrap_or_else(|e| e.into_inner());
+        known.probed.extra = asked::EXTRA_TRIED;
+        engine
+    }
+
+    /// Follows at most this many tokens and pairs besides those it always does.
+    pub fn with_at_most(mut self, tokens: usize) -> Self {
+        self.max_asked = tokens;
+        self
+    }
+
     /// An engine for the pools of each token pair. It has no snapshot until the first
     /// successful [`Self::update`].
     pub fn new(store: Store, pairs: &[(Address, Address)]) -> Self {
@@ -612,13 +725,24 @@ impl QuoteEngine {
             .collect();
         pairs.sort_unstable();
         pairs.dedup();
+        let mut core: Vec<Address> = pairs.iter().flat_map(|(a, b)| [*a, *b]).collect();
+        core.sort_unstable();
+        core.dedup();
+        let known = Known {
+            pairs: Pairs::new(&pairs),
+            ..Known::default()
+        };
         Self {
             store,
             pairs,
+            core,
+            any: false,
+            max_asked: asked::most(),
+            asked: Mutex::default(),
             current: ArcSwapOption::empty(),
             makers: ArcSwapOption::empty(),
             changes: watch::Sender::default(),
-            known: Mutex::default(),
+            known: Mutex::new(known),
             slots: Mutex::default(),
             ahead: Mutex::default(),
         }
@@ -663,7 +787,7 @@ impl QuoteEngine {
             None => None,
         };
         let Some((old, blocks)) = recent else {
-            let snapshot = load_all(&self.store, &self.pairs, &head, &mut known)?;
+            let snapshot = load_all(&self.store, &self.core, &head, &mut known)?;
             let loaded = snapshot.pools.len();
             let snapshot = Arc::new(snapshot);
             self.publish(&snapshot);
@@ -684,7 +808,7 @@ impl QuoteEngine {
         let view = view_at(&self.store, &head)?;
         let mut next = NextBlock::after(&self.store, &head)?;
         let (pools, mut done) = self.follow(&old.pools, &blocks, &view, &mut next, &mut known)?;
-        let snapshot = Arc::new(Snapshot::new(head.number, hash, pools));
+        let snapshot = Arc::new(Snapshot::new(head.number, hash, pools, &self.core));
         self.publish(&snapshot);
         // Only now, so that looking for new pools never holds back the known ones.
         (done.found, done.sampled) = self.discover(&snapshot, &blocks, &mut known)?;
@@ -723,10 +847,10 @@ impl QuoteEngine {
                     } else {
                         done.loaded += 1;
                     }
-                    State::V3(match moved {
-                        Some(v3) => v3,
-                        None => load::v3(view, &place)?,
-                    })
+                    match moved {
+                        Some(v3) => State::V3(v3),
+                        None => usable(load::v3(view, &place))?.map_or(State::Unknown, State::V3),
+                    }
                 }
                 State::V2(_) => {
                     done.moved += 1;
@@ -742,7 +866,8 @@ impl QuoteEngine {
             if !source.restless() && !blocks.iter().any(named) {
                 continue;
             }
-            let Some(stable) = source.load(view, next.time())?.map(Arc::new) else {
+            let stable = usable(source.load(view, next.time()))?.flatten();
+            let Some(stable) = stable.map(Arc::new) else {
                 pools.retain(|pool| pool.address != source.address);
                 continue;
             };
@@ -753,12 +878,18 @@ impl QuoteEngine {
                 followed = true;
             }
             if !followed {
-                pools.extend(source.pools(&self.pairs, &stable));
+                pools.extend(source.pools(known.pairs.list(), &stable));
             }
         }
         set_fees(next, &mut pools);
         set_limits(next, view, &mut pools)?;
-        pools.retain(|pool| !matches!(pool.state, State::Fluid(_) | State::Sampled(_)));
+        // Fluid and sampled pools come back below. Unknown now are those that cannot be used.
+        pools.retain(|pool| {
+            !matches!(
+                pool.state,
+                State::Fluid(_) | State::Sampled(_) | State::Unknown
+            )
+        });
         let same_block = blocks.iter().all(|block| block.logs.is_some());
         pools.extend(known.probed.settled(view, same_block)?);
         let fluid = known.fluid.load(next, view)?;
@@ -856,11 +987,8 @@ impl QuoteEngine {
                 .curve
                 .search(view, time, &self.pairs, &snapshot.pools)?;
             let mut next = NextBlock::after(&self.store, &header)?;
-            found.extend(known.fluid.search(&mut next, view, &self.pairs)?);
-            known.probed.find_vaults(&mut next, &self.pairs);
-            known.probed.find_converters(&self.pairs);
-            let followed = |pool| known.curve.sources.iter().any(|s| s.address == pool);
-            known.probed.find_pools(&mut next, &self.pairs, followed);
+            found.extend(known.fluid.search(&mut next, view, &known.pairs)?);
+            known.find_probed(&mut next, &self.pairs);
             known.searched = Some(snapshot.number);
         }
         for block in blocks {
@@ -883,14 +1011,21 @@ impl QuoteEngine {
                     Some(key) => Some(key),
                     None => v4::Key::from_position_manager(view, id)?,
                 };
-                let Some(key) = key.filter(|key| key.wanted(&self.pairs) && key.id() == id) else {
+                let Some(key) = key.filter(|key| key.id() == id) else {
                     continue;
                 };
+                let wanted = key.wanted(&known.pairs);
+                // Somebody may ask for its tokens later.
+                if wanted || self.any && known.v4.keys.len() < MAX_KEYS {
+                    known.v4.keys.insert(id, key);
+                }
+                if !wanted {
+                    continue;
+                }
                 if !key.plain() {
                     let (address, tokens, kind) = key.describe();
                     known.probed.add(address, tokens, kind);
-                } else if let Some(pool) = key.load(view)? {
-                    known.v4.pools.insert(id, key);
+                } else if let Some(pool) = usable(key.load(view))?.flatten() {
                     found.push(pool);
                 }
             }
@@ -913,7 +1048,7 @@ impl QuoteEngine {
         if !found.is_empty() {
             let mut pools = snapshot.pools.clone();
             pools.extend(found);
-            let snapshot = Snapshot::new(snapshot.number, snapshot.hash, pools);
+            let snapshot = Snapshot::new(snapshot.number, snapshot.hash, pools, &self.core);
             self.publish(&Arc::new(snapshot));
         }
         Ok((count, sampled))
@@ -956,6 +1091,17 @@ impl From<&BlockHeader> for Block {
             bloom: header.logs_bloom,
             logs: None,
         }
+    }
+}
+
+/// Leaves out a pool whose storage makes no sense, so that it does not hold back the others.
+fn usable<T>(pool: Result<T, QuoteError>) -> Result<Option<T>, QuoteError> {
+    match pool {
+        Err(error @ QuoteError::Inconsistent(_)) => {
+            warn!(%error, "Pool left out");
+            Ok(None)
+        }
+        pool => pool.map(Some),
     }
 }
 
@@ -1049,11 +1195,32 @@ fn set_limits(next: &mut NextBlock, view: &View, pools: &mut [Pool]) -> Result<(
 
 fn load_all(
     store: &Store,
-    pairs: &[(Address, Address)],
+    core: &[Address],
     head: &BlockHeader,
     known: &mut Known,
 ) -> Result<Snapshot, QuoteError> {
     let view = view_at(store, head)?;
+    let mut next = NextBlock::after(store, head)?;
+    let pairs = known.pairs.list().to_vec();
+    let mut pools = uniswap(&view, &mut next, &pairs, known)?;
+    for source in &mut known.curve.sources {
+        let stable = usable(source.load(&view, next_header(head).timestamp))?.flatten();
+        if let Some(pool) = stable {
+            pools.extend(source.pools(&pairs, &Arc::new(pool)));
+        }
+    }
+    pools.extend(known.fluid.load(&mut next, &view)?);
+    pools.extend(known.probed.settled(&view, false)?);
+    Ok(Snapshot::new(head.number, head.hash(), pools, core))
+}
+
+/// The pools of Uniswap and its relatives between some pairs, those of V4 too as far as known.
+fn uniswap(
+    view: &View,
+    next: &mut NextBlock,
+    pairs: &[(Address, Address)],
+    known: &mut Known,
+) -> Result<Vec<Pool>, QuoteError> {
     let mut pools = Vec::new();
     for (token0, token1) in pairs.iter().copied() {
         for factory in &V2_FACTORIES {
@@ -1062,18 +1229,18 @@ fn load_all(
             let mut tokens = [(token0, token0), (token1, token1)];
             if exchange == Exchange::Ring {
                 for (token, held) in &mut tokens {
-                    *held = wrapper(&view, *token)?;
+                    *held = wrapper(view, *token)?;
                 }
                 tokens.sort_by_key(|(_, held)| *held);
             }
             let [(token0, held0), (token1, held1)] = tokens;
-            if let Some(address) = factory.pool(&view, [held0, held1], None)? {
+            if let Some(address) = factory.pool(view, [held0, held1], None)? {
                 pools.push(Pool {
                     address,
                     token0,
                     token1,
                     kind: Kind::V2 { exchange },
-                    state: State::V2(load::v2(&view, address, exchange)?),
+                    state: State::V2(load::v2(view, address, exchange)?),
                 });
             }
         }
@@ -1088,36 +1255,35 @@ fn load_all(
         };
         for factory in &V3_FACTORIES {
             for (tier, kind) in factory.tiers() {
-                let Some(address) = factory.pool(&view, [token0, token1], Some(tier))? else {
+                let Some(address) = factory.pool(view, [token0, token1], Some(tier))? else {
                     continue;
                 };
                 let place = load::Place::new(address, kind);
                 // A pool can exist without a price.
-                if !load::price(&view, &place)?.sqrt_price.is_zero() {
-                    add(address, kind, State::V3(load::v3(&view, &place)?));
+                if !load::price(view, &place)?.sqrt_price.is_zero()
+                    && let Some(v3) = usable(load::v3(view, &place))?
+                {
+                    add(address, kind, State::V3(v3));
                 }
             }
         }
     }
-    let mut next = NextBlock::after(store, head)?;
-    set_fees(&mut next, &mut pools);
-    set_limits(&mut next, &view, &mut pools)?;
+    set_fees(next, &mut pools);
+    set_limits(next, view, &mut pools)?;
     let usual = pairs.iter().flat_map(v4::Key::usual);
     let mut keys: BTreeMap<H256, v4::Key> = usual.map(|key| (key.id(), key)).collect();
-    keys.extend(known.v4.pools.iter().map(|(id, key)| (*id, *key)));
+    let wanted = Pairs::new(pairs);
+    let seen = known.v4.keys.iter().filter(|(_, key)| key.wanted(&wanted));
+    keys.extend(seen.map(|(id, key)| (*id, *key)));
     for (id, key) in keys {
-        if let Some(pool) = key.load(&view)? {
+        if !key.plain() {
+            let (address, tokens, kind) = key.describe();
+            known.probed.add(address, tokens, kind);
+        } else if let Some(pool) = usable(key.load(view))?.flatten() {
             pools.push(pool);
             known.v4.seen.insert(id);
-            known.v4.pools.insert(id, key);
+            known.v4.keys.insert(id, key);
         }
     }
-    for source in &mut known.curve.sources {
-        if let Some(pool) = source.load(&view, next_header(head).timestamp)? {
-            pools.extend(source.pools(pairs, &Arc::new(pool)));
-        }
-    }
-    pools.extend(known.fluid.load(&mut next, &view)?);
-    pools.extend(known.probed.settled(&view, false)?);
-    Ok(Snapshot::new(head.number, head.hash(), pools))
+    Ok(pools)
 }

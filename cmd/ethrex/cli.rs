@@ -443,6 +443,10 @@ impl CLI {
 }
 
 #[derive(ClapParser, Debug, Clone)]
+#[cfg_attr(
+    feature = "quote",
+    command(group(clap::ArgGroup::new("quotes").multiple(true).args(["quote_pairs", "quote_any"])))
+)]
 pub struct Options {
     #[arg(
         long = "network",
@@ -820,9 +824,19 @@ pub struct Options {
     pub quote_pairs: Vec<(ethrex_common::Address, ethrex_common::Address)>,
     #[cfg(feature = "quote")]
     #[arg(
+        long = "quote.any",
+        default_value = "false",
+        help = "Quote swaps for any token. Off unless set.",
+        long_help = "Keep exact swap quotes for WETH, USDC, USDT, WBTC and DAI, and for any other token from the first request that names it. The node then finds that token's pools with those five, and those between the two tokens of the request, on the same exchanges as for `--quote.pairs`, and follows them. It follows the 1,000 tokens asked for last. The tokens of `--quote.pairs`, if given too, count as one more of the five. Off unless set.",
+        help_heading = "RPC options",
+        env = "ETHREX_QUOTE_ANY"
+    )]
+    pub quote_any: bool,
+    #[cfg(feature = "quote")]
+    #[arg(
         long = "quote.makers",
         value_name = "URL",
-        requires = "quote_pairs",
+        requires = "quotes",
         help = "Where to read the live prices of market makers, for quotes that ask for them. Off unless set.",
         long_help = "Endpoint that serves the prices market makers have given a block builder, such as Titan's https://eu.data.titanbuilder.xyz/data. The node asks it every second, and counts the makers in for `quote_route` and `quote_swap` requests with `makers: true`. In a block without those prices, `quote_swap` transactions take a second route through other pools. Off unless set.",
         help_heading = "RPC options",
@@ -1158,6 +1172,8 @@ impl Default for Options {
             http_api: ethrex_rpc::DEFAULT_HTTP_API.to_vec(),
             #[cfg(feature = "quote")]
             quote_pairs: vec![],
+            #[cfg(feature = "quote")]
+            quote_any: false,
             #[cfg(feature = "quote")]
             quote_makers: None,
             rpc_gas_cap: ethrex_rpc::DEFAULT_RPC_GAS_CAP,
@@ -4364,6 +4380,12 @@ mod tests {
         ] {
             assert!(CLI::try_parse_from(["ethrex", "--quote.pairs", &bad]).is_err());
         }
+        let any = CLI::parse_from(["ethrex", "--quote.any", "--quote.pairs", &pairs]);
+        assert!(any.opts.quote_any && !cli.opts.quote_any);
+        // Makers need one of the two.
+        let makers = ["ethrex", "--quote.makers", "http://localhost"];
+        assert!(CLI::try_parse_from(makers).is_err());
+        assert!(CLI::try_parse_from(makers.into_iter().chain(["--quote.any"])).is_ok());
     }
 
     #[test]

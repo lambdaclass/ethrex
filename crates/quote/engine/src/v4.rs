@@ -1,6 +1,8 @@
 //! Finding Uniswap V4 pools.
 
-use crate::{Kind, Pool, QuoteError, State, TIERS, V4_MANAGER, WETH, hex, load, load::View};
+use crate::{
+    Kind, Pool, QuoteError, State, TIERS, V4_MANAGER, WETH, asked::Pairs, hex, load, load::View,
+};
 use ethrex_common::{Address, H160, H256, U256, types::Log, utils::keccak};
 use std::collections::{BTreeMap, HashSet};
 
@@ -33,8 +35,8 @@ pub(crate) struct Key {
 
 #[derive(Default)]
 pub(crate) struct Known {
-    /// Pools of our pairs.
-    pub pools: BTreeMap<H256, Key>,
+    /// The settings of every pool seen, whatever its tokens.
+    pub keys: BTreeMap<H256, Key>,
     /// Every id looked up, ours or not.
     pub seen: HashSet<H256>,
 }
@@ -115,9 +117,8 @@ impl Key {
     }
 
     /// Whether the pool trades one of our pairs.
-    pub fn wanted(&self, pairs: &[(Address, Address)]) -> bool {
-        let (a, b) = (crate::as_erc20(self.token0), crate::as_erc20(self.token1));
-        pairs.contains(&(a.min(b), a.max(b)))
+    pub fn wanted(&self, pairs: &Pairs) -> bool {
+        pairs.has(self.token0, self.token1)
     }
 
     /// Whether swaps follow V4's own rules only.

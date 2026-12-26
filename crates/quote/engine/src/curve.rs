@@ -7,8 +7,11 @@
 //! grow on their own, or are shares of another pool.
 
 use crate::{
-    Kind, Pool, QuoteError, State, hex,
+    Kind, Pool, QuoteError, State,
+    asked::Pairs,
+    hex,
     load::{View, after, index, low, read},
+    usable,
 };
 use ethrex_common::{Address, H160, H256, U256, utils::keccak};
 use ethrex_quote::{StablePool, stable::StableState};
@@ -149,6 +152,14 @@ impl Source {
         Ok(StablePool::new(state))
     }
 
+    /// Whether two of its tokens are a pair that counts.
+    fn trades(&self, counts: impl Fn(Address, Address) -> bool) -> bool {
+        let tokens = self.tokens.iter().enumerate();
+        tokens
+            .flat_map(|(i, a)| self.tokens[i + 1..].iter().map(move |b| (*a, *b)))
+            .any(|(a, b)| counts(a, b))
+    }
+
     /// The pool once for each of our pairs it trades.
     pub fn pools(&self, pairs: &[(Address, Address)], pool: &Arc<StablePool>) -> Vec<Pool> {
         let at = |token| self.tokens.iter().position(|t| *t == token);
@@ -212,6 +223,42 @@ impl Default for Known {
 }
 
 impl Known {
+    /// The followed pools that trade one of `pairs`, once for each. `have` holds the pools
+    /// followed for other pairs: one pool has one state.
+    pub fn listed(
+        &mut self,
+        view: &View,
+        time: u64,
+        pairs: &[(Address, Address)],
+        have: &[Pool],
+    ) -> Result<Vec<Pool>, QuoteError> {
+        let mut pools = Vec::new();
+        for source in &mut self.sources {
+            if !source.trades(|a, b| pairs.contains(&(a.min(b), a.max(b)))) {
+                continue;
+            }
+            let known = have.iter().find_map(|pool| match &pool.state {
+                State::Stable(stable) if pool.address == source.address => Some(stable),
+                _ => None,
+            });
+            let stable = match known {
+                Some(stable) => Some(Arc::clone(stable)),
+                None => usable(source.load(view, time))?.flatten().map(Arc::new),
+            };
+            if let Some(stable) = stable {
+                pools.extend(source.pools(pairs, &stable));
+            }
+        }
+        Ok(pools)
+    }
+
+    /// Drops the pools of the factory that trade none of `pairs`.
+    pub fn keep(&mut self, pairs: &Pairs) {
+        self.sources.retain(|source| {
+            source.layout != Layout::Current || source.trades(|a, b| pairs.has(a, b))
+        });
+    }
+
     /// Pools of the factory not followed yet that are large enough to matter for one of `pairs`.
     pub fn search(
         &mut self,
@@ -236,7 +283,9 @@ impl Known {
                 if let Entry::Vacant(place) = seen.entry(address) {
                     let source = Source::from_factory(view, address)?;
                     place.insert(match source {
-                        Some(mut source) => source.load(view, time)?.map(|p| (source, Arc::new(p))),
+                        Some(mut source) => usable(source.load(view, time))?
+                            .flatten()
+                            .map(|p| (source, Arc::new(p))),
                         None => None,
                     });
                 }

@@ -286,6 +286,16 @@ pub fn resting_prices(edges: &[Edge]) -> Vec<f64> {
     search.price
 }
 
+/// What a unit of one token is worth in another, going by the deepest pools between them.
+/// `start` as for [`route`]. `None` if no pools link the two.
+pub fn rate(edges: &[Edge], from: usize, to: usize, start: &[f64]) -> Option<f64> {
+    if from == to {
+        return Some(1.0);
+    }
+    let search = Search::new(edges, from, to, 1, start)?;
+    search.price.get(from).copied()
+}
+
 /// The token sold and the token bought.
 fn ends(edge: &Edge, zero_for_one: bool) -> (usize, usize) {
     turned(edge.token0, edge.token1, zero_for_one)
@@ -349,6 +359,31 @@ struct Search<'a> {
     first_price: Vec<f64>,
 }
 
+/// Prices each token without a price by the deepest pool that links it to one with a price.
+fn link(sides: &[Side], price: &mut [f64]) {
+    loop {
+        let links = sides.iter().flat_map(|side| [(side, 0, 1), (side, 1, 0)]);
+        let deepest = links
+            .filter(|(side, from, to)| {
+                let known = |i: &usize| price[side.tokens[*i]] > 0.0;
+                !known(from) && known(to) && side.rate[*from] > 0.0
+            })
+            .map(|(side, from, to)| {
+                let depth = price[side.tokens[to]] * side.slope[to];
+                (
+                    depth,
+                    side.tokens[from],
+                    side.rate[from] * price[side.tokens[to]],
+                )
+            })
+            .max_by(|a, b| a.0.total_cmp(&b.0));
+        let Some((_, token, value)) = deepest else {
+            return;
+        };
+        price[token] = value;
+    }
+}
+
 impl<'a> Search<'a> {
     fn new(
         edges: &[Edge<'a>],
@@ -385,34 +420,21 @@ impl<'a> Search<'a> {
         // Going by the best rate instead would trust nearly empty pools, whose rates can be
         // absurd.
         let mut price = vec![0.0; tokens];
-        let unit = start.get(token_out).copied().filter(|p| *p > 0.0);
-        if let Some(unit) = unit {
-            for (price, start) in price.iter_mut().zip(start) {
-                *price = start / unit;
-            }
+        for (price, start) in price.iter_mut().zip(start) {
+            *price = *start;
+        }
+        if price[token_out] <= 0.0 && start.iter().any(|p| *p > 0.0) {
+            // A token that `start` lacks: price it by the others.
+            link(&sides, &mut price);
+        }
+        let unit = price[token_out];
+        if unit > 0.0 {
+            price.iter_mut().for_each(|price| *price /= unit);
+        } else {
+            price.fill(0.0);
         }
         price[token_out] = 1.0;
-        loop {
-            let links = sides.iter().flat_map(|side| [(side, 0, 1), (side, 1, 0)]);
-            let deepest = links
-                .filter(|(side, from, to)| {
-                    let known = |i: &usize| price[side.tokens[*i]] > 0.0;
-                    !known(from) && known(to) && side.rate[*from] > 0.0
-                })
-                .map(|(side, from, to)| {
-                    let depth = price[side.tokens[to]] * side.slope[to];
-                    (
-                        depth,
-                        side.tokens[from],
-                        side.rate[from] * price[side.tokens[to]],
-                    )
-                })
-                .max_by(|a, b| a.0.total_cmp(&b.0));
-            let Some((_, token, value)) = deepest else {
-                break;
-            };
-            price[token] = value;
-        }
+        link(&sides, &mut price);
         if token_in == token_out || (price[token_in] == 0.0 && amount_in > 0) {
             return None;
         }

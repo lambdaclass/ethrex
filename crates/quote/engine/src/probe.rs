@@ -7,6 +7,7 @@
 use crate::{
     Kind, Pool, QuoteError, State,
     ask::NextBlock,
+    asked::Pairs,
     convert, find,
     load::{View, read},
     swap::Bench,
@@ -17,6 +18,7 @@ use std::{
     collections::{BTreeMap, VecDeque},
     sync::Arc,
 };
+use tracing::debug;
 
 /// Selectors of `asset()` and `decimals()`.
 const ASSET: [u8; 4] = [0x38, 0xd5, 0x2e, 0x0f];
@@ -55,6 +57,8 @@ struct Source {
 #[derive(Debug, Default)]
 pub(crate) struct Known {
     sources: Vec<Source>,
+    /// How many to follow beyond [`MAX_POOLS`].
+    pub extra: usize,
 }
 
 impl Known {
@@ -65,7 +69,11 @@ impl Known {
             let pool = &s.pool;
             (pool.address, pool.kind, pool.token0, pool.token1) == (address, kind, token0, token1)
         };
-        if self.sources.len() == MAX_POOLS || self.sources.iter().any(known) {
+        if self.sources.iter().any(known) {
+            return;
+        }
+        if self.sources.len() >= MAX_POOLS + self.extra {
+            debug!(pool = ?address, "No room for another pool that needs trying");
             return;
         }
         self.sources.push(Source {
@@ -82,6 +90,17 @@ impl Known {
             sampled_at: None,
             decimals: None,
         });
+    }
+
+    /// Whether one of the pools does.
+    pub fn trades(&self, on: impl Fn(&Pool) -> bool) -> bool {
+        self.sources.iter().any(|source| on(&source.pool))
+    }
+
+    /// Drops the pools that trade none of `pairs`.
+    pub fn keep(&mut self, pairs: &Pairs) {
+        self.sources
+            .retain(|source| pairs.has(source.pool.token0, source.pool.token1));
     }
 
     /// Whether there is anything to refresh.

@@ -11,7 +11,7 @@ pub mod v2;
 pub mod v3;
 
 pub use fluid::FluidPool;
-pub use route::{AnyPool, Edge, Leg, Route, resting_prices, route};
+pub use route::{AnyPool, Edge, Leg, Route, rate, resting_prices, route};
 pub use sampled::SampledPool;
 pub use stable::StablePool;
 pub use v2::V2Pool;

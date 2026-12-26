@@ -6,7 +6,7 @@
 //! like.
 
 use crate::{
-    Block, QuoteEngine, QuoteError, Snapshot,
+    Block, Look, QuoteEngine, QuoteError, Snapshot,
     ask::{NextBlock, next_header},
     view_with,
 };
@@ -65,11 +65,11 @@ impl QuoteEngine {
         // Held meanwhile, so that everybody waits for one run instead of starting others.
         let mut last = self.ahead.lock().unwrap_or_else(|e| e.into_inner());
         let head = self.snapshot().ok_or(AheadError::NotReady)?;
-        if let Some((at, ahead)) = &*last
-            && at.elapsed() < FRESH
-            && ahead.snapshot.hash == head.hash
+        if let Some(look) = &*last
+            && look.at.elapsed() < FRESH
+            && Arc::ptr_eq(&look.base, &head)
         {
-            return Ok(Arc::clone(ahead));
+            return Ok(Arc::clone(&look.ahead));
         }
         let header = self.header(&head)?;
         let base_fee = next_with_fee(&header).base_fee_per_gas;
@@ -83,7 +83,11 @@ impl QuoteEngine {
             .map_err(QuoteError::from)?;
         let ordered = Ordered::new(waiting.into_values(), base_fee);
         let ahead = Arc::new(self.run_ahead(ordered, false)?);
-        *last = Some((Instant::now(), Arc::clone(&ahead)));
+        *last = Some(Look {
+            at: Instant::now(),
+            base: head,
+            ahead: Arc::clone(&ahead),
+        });
         Ok(ahead)
     }
 
@@ -168,7 +172,7 @@ impl QuoteEngine {
         let followed = self.follow(&old.pools, &blocks, &view, &mut asked, &mut known);
         let (pools, _) = followed?;
         Ok(Ahead {
-            snapshot: Arc::new(Snapshot::new(old.number, old.hash, pools)),
+            snapshot: Arc::new(Snapshot::new(old.number, old.hash, pools, &self.core)),
             transactions: ran,
             changes,
             time: None,
