@@ -4146,16 +4146,23 @@ async fn snap1_ethrexdb_direct_sync(
     let mut roots_fresh_for_current_pivot = single_pivot;
     let mut last_round_pivot_went_stale = false;
     let mut proactive_refresh_attempted = false;
+    // One early rotation per cycle, independent of the refresh on entry: that one happens before
+    // any storage rate is known.
+    let mut early_rotation_attempted = false;
+    let mut early_rotation_requested = false;
     let mut pivot_rotated_in_cycle = false;
     let mut pending_post_rotation_delta_unblock = false;
     let mut v6_stream: Option<Box<StreamingV6BulkCoordinator>> = None;
     while !disk_cursor.is_exhausted() || !storage_accounts.accounts_with_storage_root.is_empty() {
         let is_stale = block_is_stale(pivot_header) || last_round_pivot_went_stale;
+        // Consumed even if the pivot is stale by now, so it is never rotated twice in a row.
+        let rotate_early = std::mem::take(&mut early_rotation_requested);
         let proactive_entry_refresh = !is_stale
             && history.is_none()
-            && !proactive_refresh_attempted
-            && !pivot_rotated_in_cycle
-            && pivot_needs_proactive_storage_refresh(pivot_header, current_unix_time());
+            && (rotate_early
+                || (!proactive_refresh_attempted
+                    && !pivot_rotated_in_cycle
+                    && pivot_needs_proactive_storage_refresh(pivot_header, current_unix_time())));
         if is_stale {
             if let Err(err) = await_pending_history_ready(
                 &mut history,
@@ -4862,7 +4869,8 @@ async fn snap1_ethrexdb_direct_sync(
                 PendingHistoryBridge::new(&mut history, block_sync_state, &mut history_gate_tx)
                     .with_break_on_ready_if_proactive(
                         !proactive_refresh_attempted && !pivot_rotated_in_cycle,
-                    ),
+                    )
+                    .with_break_on_projected_overrun(!early_rotation_attempted),
             ),
             v6_stream.as_deref_mut(),
         )
@@ -4948,7 +4956,13 @@ async fn snap1_ethrexdb_direct_sync(
                         }
                     }
                 }
-                if round_stats.history_ready_for_proactive_refresh {
+                if round_stats.projected_pivot_overrun {
+                    early_rotation_attempted = true;
+                    early_rotation_requested = true;
+                }
+                if round_stats.history_ready_for_proactive_refresh
+                    || round_stats.projected_pivot_overrun
+                {
                     storage_attempts = storage_attempts.saturating_sub(1);
                 }
                 let cursor_advanced = disk_cursor.position() != cursor_before;
@@ -4960,7 +4974,8 @@ async fn snap1_ethrexdb_direct_sync(
                     || round_stats.accounts_reused > 0
                     || cursor_advanced
                     || flush_drained_healed
-                    || round_stats.history_ready_for_proactive_refresh;
+                    || round_stats.history_ready_for_proactive_refresh
+                    || round_stats.projected_pivot_overrun;
                 if made_progress {
                     consecutive_no_progress_rounds = 0;
                 } else {
@@ -8945,6 +8960,57 @@ pub(crate) fn pivot_needs_proactive_storage_refresh(pivot_header: &BlockHeader, 
     max_age > 0 && now.saturating_sub(pivot_header.timestamp) >= max_age
 }
 
+/// Time a pivot rotation costs before bulk storage resumes, mostly the flat state heal (measured
+/// at 110 s on Mainnet).
+const PIVOT_ROTATION_COST_SECS: u64 = 120;
+
+/// Kept free before pivot expiry for the final healing, which also needs servable state.
+const PIVOT_EXPIRY_MARGIN_SECS: u64 = 60;
+
+/// Decide whether bulk storage should give up its pivot now instead of at expiry.
+///
+/// A rotation changes accounts in every byte-shard, so all EthrexDB v6 shards built so far are
+/// lost. When the rest of the download cannot finish on this pivot, that loss is certain, and
+/// rotating earlier makes it smaller. `progress` is the share of the account key space streamed;
+/// the rate since the start of the round (`progress_at_start`, `elapsed`) gives the time left.
+///
+/// Returns `true` only if the rest overruns this pivot, fits on a refreshed one, and the refresh
+/// extends the deadline by more than it costs. If it does not fit yet, the answer can become
+/// `true` later in the round.
+pub(crate) fn should_rotate_pivot_early(
+    pivot_timestamp: u64,
+    now: u64,
+    elapsed: Duration,
+    progress_at_start: f64,
+    progress: f64,
+) -> bool {
+    const MIN_ELAPSED: Duration = Duration::from_secs(120);
+    const MIN_PROGRESS: f64 = 0.05;
+
+    let done = progress - progress_at_start;
+    if elapsed < MIN_ELAPSED || done < MIN_PROGRESS {
+        return false;
+    }
+    let remaining_work = elapsed.as_secs_f64() * (1.0 - progress).max(0.0) / done;
+    let window = staleness_window();
+    // Age of a refreshed pivot by the time storage resumes on it.
+    let resumed_age = PIVOT_DISTANCE
+        .saturating_mul(*SECONDS_PER_BLOCK)
+        .saturating_add(PIVOT_ROTATION_COST_SECS);
+    let usable = |age: u64| {
+        Duration::from_secs(
+            window
+                .saturating_sub(age)
+                .saturating_sub(PIVOT_EXPIRY_MARGIN_SECS),
+        )
+        .as_secs_f64()
+    };
+    let age = now.saturating_sub(pivot_timestamp);
+    age >= resumed_age.saturating_add(PIVOT_ROTATION_COST_SECS)
+        && remaining_work > usable(age)
+        && remaining_work <= usable(resumed_age)
+}
+
 /// Minimum remaining seconds before pivot staleness required to run the optional bounded
 /// post-rotation `deferred_delta_heal` unblock flush (on Mainnet `staleness_window() = 1536s`,
 /// a freshly rotated pivot starts `~300s` old from `PIVOT_DISTANCE = 25` plus `~120s` state
@@ -10694,6 +10760,41 @@ mod block_sync_state_tests {
             blocking_finished2.load(Ordering::Acquire),
             "persistent cycle barrier MUST serialize next cycle behind cancelled blocking builder (P1-2)"
         );
+    }
+
+    #[test]
+    fn early_rotation_only_when_rest_overruns_this_pivot_but_fits_the_next() {
+        if staleness_window() != 1_536 {
+            return; // devnet overrides
+        }
+        let now = 2_000_000_000u64;
+        let check = |age: u64, elapsed: u64, start: f64, progress: f64| {
+            should_rotate_pivot_early(
+                now - age,
+                now,
+                Duration::from_secs(elapsed),
+                start,
+                progress,
+            )
+        };
+        // 40% in 400 s leaves 600 s of work.
+        assert!(!check(800, 400, 0.0, 0.4), "676 s left on this pivot: fits");
+        assert!(
+            check(900, 400, 0.0, 0.4),
+            "576 s left on this pivot: overrun"
+        );
+        // 20% in 400 s leaves 1,600 s, more than any pivot offers; 45% in 900 s leaves 1,100 s.
+        assert!(!check(900, 400, 0.0, 0.2));
+        assert!(!check(1_400, 900, 0.0, 0.45));
+        // Progress made before this round must not inflate the rate: 10% in 200 s, 50% left.
+        assert!(check(700, 200, 0.4, 0.5));
+        // A refresh that buys less time than it costs is refused.
+        assert!(!check(539, 400, 0.0, 0.3));
+        assert!(check(700, 400, 0.0, 0.3));
+        // Too early to project, or nothing left to do.
+        assert!(!check(1_400, 119, 0.0, 0.1));
+        assert!(!check(1_400, 400, 0.0, 0.04));
+        assert!(!check(1_500, 900, 0.0, 1.0));
     }
 
     #[test]

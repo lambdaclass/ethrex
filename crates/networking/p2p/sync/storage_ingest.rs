@@ -211,6 +211,9 @@ pub struct StorageIngestStats {
     /// caller can proactively refresh to a fresh `0s`-old pivot before streaming EthrexDB v6
     /// shards.
     pub history_ready_for_proactive_refresh: bool,
+    /// Set to `true` when the round stopped early because the remaining storage was projected to
+    /// outlive the current pivot but to fit on a refreshed one.
+    pub projected_pivot_overrun: bool,
 }
 
 /// Outcome of polling an overlapped [`PendingHistoryBridge`].
@@ -237,6 +240,7 @@ pub struct PendingHistoryBridge<'a> {
     block_sync_state: &'a mut crate::sync::snap_sync::SnapBlockSyncState,
     on_ready_gate: &'a mut Option<tokio::sync::oneshot::Sender<()>>,
     break_on_ready_if_proactive: bool,
+    break_on_projected_overrun: bool,
 }
 
 impl<'a> PendingHistoryBridge<'a> {
@@ -252,6 +256,7 @@ impl<'a> PendingHistoryBridge<'a> {
             block_sync_state,
             on_ready_gate,
             break_on_ready_if_proactive: false,
+            break_on_projected_overrun: false,
         }
     }
 
@@ -260,6 +265,13 @@ impl<'a> PendingHistoryBridge<'a> {
     /// an overlapped EthrexDB v6 bulk-load session.
     pub fn with_break_on_ready_if_proactive(mut self, enabled: bool) -> Self {
         self.break_on_ready_if_proactive = enabled;
+        self
+    }
+
+    /// When enabled, a bulk storage round stops as soon as it is projected to outlive its pivot
+    /// while the rest would fit on a refreshed one (see `should_rotate_pivot_early`).
+    pub fn with_break_on_projected_overrun(mut self, enabled: bool) -> Self {
+        self.break_on_projected_overrun = enabled;
         self
     }
 
@@ -1541,6 +1553,9 @@ struct PendingV6Submission {
     flushed: ShardFlushAck,
 }
 
+/// How often the bulk loop projects whether it will finish before its pivot expires.
+const OVERRUN_CHECK_INTERVAL: Duration = Duration::from_secs(10);
+
 /// How often the bulk loop looks for newly quiescent byte-shards.
 const V6_QUIESCENT_CHECK_INTERVAL: Duration = Duration::from_secs(3);
 
@@ -1615,6 +1630,23 @@ impl StagingPendingStorageCursor {
             None => true,
             Some(lo) => acct < lo,
         }
+    }
+
+    /// Share of the account key space streamed so far, in `0.0..=1.0`. Account hashes are uniform,
+    /// so this tracks the share of contracts, though not the size of individual ones.
+    fn progress(&self) -> f64 {
+        const POSITIONS_PER_SHARD: u32 = 1 << 12;
+        let passed: u32 = self
+            .shard_next_keys
+            .iter()
+            .map(|next| match next {
+                Some(key) => {
+                    u32::from(u16::from_be_bytes([key.0[0], key.0[1]])) % POSITIONS_PER_SHARD
+                }
+                None => POSITIONS_PER_SHARD,
+            })
+            .sum();
+        f64::from(passed) / f64::from(POSITIONS_PER_SHARD.saturating_mul(16))
     }
 
     /// Returns `true` once every account under `byte_shard` was streamed. Accounts of a shard are
@@ -2431,6 +2463,8 @@ pub async fn stream_storage_ranges_flat_with_cursor_and_history(
     let mut progress_window = Instant::now();
     let mut last_v6_quiescent_check = Instant::now();
     let mut pending_v6_submissions: Vec<PendingV6Submission> = Vec::new();
+    let progress_at_start = disk_cursor.as_deref().map_or(1.0, |c| c.progress());
+    let mut last_overrun_check = Instant::now();
     let mut telemetry_window_start = SNAP_TELEMETRY.snapshot();
     let mut serving_peers: HashSet<H256> = HashSet::new();
     let mut failed_batches = 0u64;
@@ -2724,6 +2758,33 @@ pub async fn stream_storage_ranges_flat_with_cursor_and_history(
                         stats.history_failed = true;
                         break;
                     }
+                }
+            }
+            if last_overrun_check.elapsed() >= OVERRUN_CHECK_INTERVAL
+                && let Some(bridge) = pending_history.as_ref()
+                && bridge.break_on_projected_overrun
+                && bridge.rx.is_none()
+                && let Some(cursor) = disk_cursor.as_deref()
+            {
+                last_overrun_check = Instant::now();
+                let progress = cursor.progress();
+                let now = current_unix_time();
+                if crate::sync::snap_sync::should_rotate_pivot_early(
+                    pivot_header.timestamp,
+                    now,
+                    round_start.elapsed(),
+                    progress_at_start,
+                    progress,
+                ) {
+                    info!(
+                        pivot = pivot_header.number,
+                        pivot_age_s = now.saturating_sub(pivot_header.timestamp),
+                        progress,
+                        round_elapsed_s = round_start.elapsed().as_secs(),
+                        "Bulk storage is projected to outlive its pivot; refreshing the pivot now"
+                    );
+                    stats.projected_pivot_overrun = true;
+                    break;
                 }
             }
             // Continuous sliding-window refill: keep `tasks_queue_not_started` well above
@@ -3874,6 +3935,7 @@ pub async fn stream_storage_ranges_flat_with_cursor_and_history(
     let cancel_v6_inflight = stats.pivot_went_stale
         || mass_stale_triggered
         || stats.history_ready_for_proactive_refresh
+        || stats.projected_pivot_overrun
         || stats.history_failed
         || loop_res.is_err()
         || loop_err.is_some()
@@ -3958,6 +4020,7 @@ pub async fn stream_storage_ranges_flat_with_cursor_and_history(
                     && loop_res.is_ok()
                     && loop_err.is_none()
                     && !stats.history_ready_for_proactive_refresh
+                    && !stats.projected_pivot_overrun
                 {
                     account_storage_roots.increment_cross_pivot_retry(account)
                 } else {
@@ -6976,6 +7039,19 @@ mod tests {
         assert!(result.incomplete_accounts.contains(&acct_c));
         assert_eq!(result.verified_roots.try_get(&acct_c).unwrap(), None);
         writers.finish().await.expect("finish writers");
+    }
+
+    #[test]
+    fn cursor_progress_tracks_key_space() {
+        let mut cursor = StagingPendingStorageCursor::new();
+        assert_eq!(cursor.progress(), 0.0);
+        let mut half = H256::zero();
+        half.0[0] = 0x38;
+        cursor.shard_next_keys[0] = None;
+        cursor.shard_next_keys[3] = Some(half);
+        assert!((cursor.progress() - 1.5 / 16.0).abs() < 1e-9);
+        cursor.shard_next_keys = [None; SHARD_COUNT];
+        assert_eq!(cursor.progress(), 1.0);
     }
 
     #[test]
