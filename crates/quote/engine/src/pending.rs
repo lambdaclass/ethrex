@@ -43,6 +43,8 @@ pub struct Ahead {
     pub(crate) changes: Vec<AccountUpdate>,
     /// The time of the next block, if it is known.
     pub(crate) time: Option<u64>,
+    /// The same pools without market makers, if this has any.
+    pub(crate) without_makers: Option<Arc<Snapshot>>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -170,6 +172,7 @@ impl QuoteEngine {
             transactions: ran,
             changes,
             time: None,
+            without_makers: None,
         })
     }
 }

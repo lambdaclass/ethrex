@@ -823,7 +823,7 @@ pub struct Options {
         value_name = "URL",
         requires = "quote_pairs",
         help = "Where to read the live prices of market makers, for quotes that ask for them. Off unless set.",
-        long_help = "Endpoint that serves the prices market makers have given a block builder, such as Titan's https://eu.data.titanbuilder.xyz/data. The node asks it every second, and counts the makers in for `quote_route` and `quote_swap` requests with `makers: true`. Such swaps only fill in blocks with those prices. Off unless set.",
+        long_help = "Endpoint that serves the prices market makers have given a block builder, such as Titan's https://eu.data.titanbuilder.xyz/data. The node asks it every second, and counts the makers in for `quote_route` and `quote_swap` requests with `makers: true`. In a block without those prices, `quote_swap` transactions take a second route through other pools. Off unless set.",
         help_heading = "RPC options",
         env = "ETHREX_QUOTE_MAKERS"
     )]

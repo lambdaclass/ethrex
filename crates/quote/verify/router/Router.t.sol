@@ -63,10 +63,28 @@ contract RouterProof is World {
 
     /// (a), (b), (c) and (d) for a whole swap without legs, in or out of the manager's lock.
     function check_swap(bool locked) external {
+        whole(legs(locked, 0, 0));
+    }
+
+    /// The same for two routes, whichever of them runs.
+    function check_try(bool locked, bool locked2) external {
+        whole(
+            abi.encodePacked(
+                uint8(2),
+                uint128(svm.createUint(128, "least")),
+                uint32(svm.createUint(32, "gas")),
+                uint24(1),
+                legs(locked, 0, 0),
+                legs(locked2, 0, 0)
+            )
+        );
+    }
+
+    function whole(bytes memory route) internal {
         build();
         Ask memory a = ask();
         uint256 before = a.to.balance;
-        (bool ok, uint256 out) = go(a, legs(locked, 0, 0));
+        (bool ok, uint256 out) = go(a, route);
         if (!ok) return;
         reached();
         assert(out >= a.minOut && a.time <= a.deadline);

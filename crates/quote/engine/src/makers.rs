@@ -5,8 +5,8 @@
 //! had. The builder tells what it would write, as changes to storage. With those on top of the
 //! head, the makers are pools like others: swaps in them give a curve.
 //!
-//! A swap with such a leg only goes through in a block that has those prices. Elsewhere it
-//! reverts, or stops at the least output the sender accepts.
+//! A swap with such a leg only goes through in a block that has those prices. So the engine sends
+//! a second route along, without makers, that the router runs when the first gives less.
 
 use crate::{
     Ahead, AheadError, Kind, Pool, QuoteEngine, Snapshot, State, WETH, ask::NextBlock, hex,
@@ -111,6 +111,7 @@ impl QuoteEngine {
             transactions: 0,
             changes,
             time: Some(prices.time),
+            without_makers: Some(snapshot),
         });
         self.makers.store(Some(Arc::clone(&ahead)));
         Ok(ahead)

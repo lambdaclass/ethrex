@@ -320,7 +320,7 @@ RPC options:
           [env: ETHREX_QUOTE_PAIRS=]
 
       --quote.makers <URL>
-          Endpoint that serves the prices market makers have given a block builder, such as Titan's https://eu.data.titanbuilder.xyz/data. The node asks it every second, and counts the makers in for `quote_route` and `quote_swap` requests with `makers: true`. Such swaps only fill in blocks with those prices. Off unless set.
+          Endpoint that serves the prices market makers have given a block builder, such as Titan's https://eu.data.titanbuilder.xyz/data. The node asks it every second, and counts the makers in for `quote_route` and `quote_swap` requests with `makers: true`. In a block without those prices, `quote_swap` transactions take a second route through other pools. Off unless set.
 
           [env: ETHREX_QUOTE_MAKERS=]
 

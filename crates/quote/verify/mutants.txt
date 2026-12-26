@@ -31,6 +31,7 @@ maverickout | Router.sol | check_leg10 | MaverickSwap(amount, forward, false, | 
 unequal | Router.sol | check_leg11 | ICurveUnequal(pool).exchange(i, j, amount, 0); | IVault(pool).redeem(amount, address(this), msg.sender);
 slot | Router.sol | check_leg0 | uint256 constant PAYEE = 1 << 161; | uint256 constant PAYEE = 1;
 ring | Router.sol | check_leg6 | amount = IWrapper(wrapped).wrapTo(amount, pool); | IVault(wrapped).redeem(amount, pool, msg.sender);
+outsider | Router.sol | check_idle | if (msg.sender != address(this)) revert NotAllowed(); |
 guard | Router.sol | check_loan | if (msg.sender != address(V4)) revert NotAllowed(); |
 rounded | math.rs | float_below_is_the_floor | near.next_down() | near
 saturated | math.rs | float_below_is_the_floor | near >= u128::MAX as f64 || near as u128 > n | near as u128 > n

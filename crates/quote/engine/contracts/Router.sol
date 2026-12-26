@@ -155,7 +155,15 @@ interface IV4Manager {
 /// mistake or by rounding, goes to whoever asks for it next. It only ever takes tokens from its
 /// caller, so approving it does not let others spend them.
 ///
-/// `legs` starts with a byte that tells whether to run inside the Uniswap V4 manager's lock,
+/// `legs` is a route, or a route to try and another to run if that one does not work out:
+///
+///     0    1   TRY
+///     1   16   least output of the first route. With less, the second runs
+///    17    4   gas the first route may use
+///    21    3   length of the first route
+///    24        the first route, then the second
+///
+/// A route starts with a byte that tells whether to run inside the Uniswap V4 manager's lock,
 /// which V4 pools and loans need. Then come the swaps, `LEG` bytes each:
 ///
 ///     0    1   kind, plus FORWARD to sell the pool's first token, plus LOAN if it is not in hand yet
@@ -178,6 +186,7 @@ contract Router {
     uint256 constant LEG = 119;
     uint8 constant FORWARD = 0x80;
     uint8 constant LOAN = 0x40;
+    uint8 constant TRY = 2;
 
     uint160 constant LOWEST = 4295128740;
     uint160 constant HIGHEST = 1461446703485210103287273052203988822378723970341;
@@ -215,10 +224,19 @@ contract Router {
             if (msg.value != 0) revert NotAllowed();
             callToken(tokenIn, abi.encodeWithSelector(0x23b872dd, msg.sender, address(this), amountIn));
         }
-        if (legs[0] == 0) run(legs[1:]);
-        else V4.unlock(legs[1:]);
+        address held = asWeth(tokenOut);
+        if (uint8(legs[0]) == TRY) {
+            uint256 end = 24 + uint256(uint24(bytes3(legs[21:])));
+            uint256 most = uint32(bytes4(legs[17:]));
+            // A call of its own, so that what a failed route did is undone.
+            try this.attempt{gas: most}(held, uint128(bytes16(legs[1:])), legs[24:end]) {}
+            catch {
+                start(legs[end:]);
+            }
+        } else {
+            start(legs);
+        }
 
-        address held = tokenOut == address(0) ? WETH : tokenOut;
         out = IERC20(held).balanceOf(address(this));
         if (out < minOut) revert TooLittle(out);
         if (tokenOut == address(0)) {
@@ -229,6 +247,19 @@ contract Router {
             pay(tokenOut, to, out);
         }
         store(BUSY, 0);
+    }
+
+    /// The first of two routes. Only `swap` gets to call this.
+    function attempt(address held, uint256 least, bytes calldata legs) external {
+        if (msg.sender != address(this)) revert NotAllowed();
+        start(legs);
+        uint256 out = IERC20(held).balanceOf(address(this));
+        if (out < least) revert TooLittle(out);
+    }
+
+    function start(bytes calldata legs) private {
+        if (legs[0] == 0) run(legs[1:]);
+        else V4.unlock(legs[1:]);
     }
 
     function unlockCallback(bytes calldata legs) external returns (bytes memory) {

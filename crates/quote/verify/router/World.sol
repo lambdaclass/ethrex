@@ -253,6 +253,19 @@ contract World {
             vm.prank(who);
             (bool ok,) = ROUTER.call(data);
             vm.assertTrue(!ok);
+        } else if (what == 4) {
+            // Only the router itself tries a route.
+            bytes memory data = abi.encodeCall(
+                IRouter.attempt,
+                (
+                    svm.createAddress("held"),
+                    svm.createUint256("least"),
+                    svm.createBytes(1 + LEG, "legs4")
+                )
+            );
+            vm.prank(who);
+            (bool ok,) = ROUTER.call(data);
+            vm.assertTrue(!ok);
         } else {
             int256 a = int256(svm.createUint256("delta0"));
             int256 b = int256(svm.createUint256("delta1"));

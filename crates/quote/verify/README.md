@@ -17,6 +17,7 @@ It needs Nix and a network for the tools the first time. They go to `target/`. `
 | b | `unlockCallback` works only for the V4 manager while a swap runs. The V3 callbacks work only for the V3 pool being traded. With no swap running, all of them revert. | `check_idle`, and at every call out in the others |
 | c | A `swap` that returns has sent `out >= minOut` to `to`, before the deadline. `msg.value` was `amountIn` for ETH and zero for a token. | `check_swap` |
 | d | A `swap` inside a `swap` reverts. | at every call out |
+| | (a) to (e) hold for a swap with a second route too, whichever of the two runs. Nobody but the router calls `attempt`. | `check_try`, `check_idle`, and at every call out |
 | | A Maverick pool is paid the full amount before it is called, and gets no data, so it calls nobody back. | `check_leg10` |
 | e | A swap leaves BUSY and PAYEE at zero, and no debt behind. | `check_swap`, `check_leg0..11`, `check_unknown`, `check_loan` |
 

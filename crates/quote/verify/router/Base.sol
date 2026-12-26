@@ -26,6 +26,7 @@ interface IRouter {
         external
         payable
         returns (uint256);
+    function attempt(address, uint256, bytes calldata) external;
     function unlockCallback(bytes calldata) external returns (bytes memory);
     function uniswapV3SwapCallback(int256, int256, bytes calldata) external;
     function pancakeV3SwapCallback(int256, int256, bytes calldata) external;

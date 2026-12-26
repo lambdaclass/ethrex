@@ -50,6 +50,8 @@ const MAVERICK: u8 = 10;
 const CURVE_UNEQUAL: u8 = 11;
 const FORWARD: u8 = 0x80;
 const LOAN: u8 = 0x40;
+/// Marks two routes, the second for when the first does not work out.
+const TRY: u8 = 2;
 
 /// Selector of `swap(address,uint256,address,uint256,address,uint256,bytes)`.
 static SWAP: LazyLock<[u8; 4]> =
@@ -109,11 +111,25 @@ pub struct Swap {
     /// What came out in the test, and the gas it took.
     pub amount_out: u128,
     pub gas: u64,
+    /// Gas to send along.
+    pub gas_limit: u64,
+    /// What runs instead in a block without the makers' prices.
+    pub fallback: Option<Fallback>,
     /// The router still has to be deployed.
     pub undeployed: bool,
     /// What the sender still lacks: tokens, and leave for the router to take them. Only known
     /// with a sender.
     pub lacks: Option<Lacks>,
+}
+
+/// A route without market makers, and what the same transaction did when tried without their
+/// prices.
+#[derive(Clone, Debug)]
+pub struct Fallback {
+    pub snapshot: Arc<Snapshot>,
+    pub route: Route,
+    pub amount_out: u128,
+    pub gas: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -144,10 +160,93 @@ impl QuoteEngine {
         self.swap_from(order, snapshot, Vec::new(), None)
     }
 
-    /// As [`Self::swap`], after the transactions that `ahead` has run.
+    /// As [`Self::swap`], after the transactions that `ahead` has run. If that is the prices of
+    /// market makers, the swap also has a route for blocks without them.
     pub fn swap_after(&self, order: &Order, ahead: &Ahead) -> Result<Swap, SwapError> {
         let snapshot = Arc::clone(&ahead.snapshot);
-        self.swap_from(order, snapshot, ahead.changes.clone(), ahead.time)
+        let swap = self.swap_from(order, snapshot, ahead.changes.clone(), ahead.time)?;
+        let Some(without) = &ahead.without_makers else {
+            return Ok(swap);
+        };
+        let pools = &swap.snapshot.pools;
+        let mut legs = swap.route.legs.iter();
+        if !legs.any(|leg| pools[leg.pool].kind == Kind::Maker) {
+            return Ok(swap);
+        }
+        match self.swap_from(order, Arc::clone(without), Vec::new(), ahead.time) {
+            Ok(spare) => self.with_fallback(order, ahead, swap, spare),
+            // Nobody else fills it.
+            Err(SwapError::NoRoute | SwapError::Failed(_)) => Ok(swap),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// One transaction of two swaps: `first`, which needs the prices in `ahead`, and `spare` for
+    /// when it gives less than `spare` would. Gives `spare` alone where makers do not pay.
+    fn with_fallback(
+        &self,
+        order: &Order,
+        ahead: &Ahead,
+        first: Swap,
+        spare: Swap,
+    ) -> Result<Swap, SwapError> {
+        let encoded = |swap: &Swap| {
+            encode(
+                &swap.snapshot.pools,
+                &swap.route,
+                order.token_in,
+                order.amount_in,
+            )
+            .ok_or(SwapError::NoRoute)
+        };
+        let (tried, other) = (encoded(&first)?, encoded(&spare)?);
+        let most = u32::try_from(first.gas_limit).unwrap_or(u32::MAX);
+        let length = u32::try_from(tried.len()).map_err(|_| SwapError::NoRoute)?;
+        let mut legs = vec![TRY];
+        legs.extend(spare.amount_out.to_be_bytes());
+        legs.extend(most.to_be_bytes());
+        legs.extend(small(length));
+        legs.extend(tried);
+        legs.extend(other);
+        let header = self.header(&first.snapshot)?;
+        let sender = order.sender.unwrap_or(SOMEONE);
+        let deadline = order.deadline.unwrap_or(header.timestamp + PATIENCE);
+        let to = order.recipient.unwrap_or(sender);
+        let data = call(order, spare.min_out, to, deadline, &legs);
+        // The first route may use up all it gets before it fails.
+        let gas_limit = u64::from(most) + spare.gas_limit;
+        let run = |changes| {
+            let bench = Bench::after(self, &header, changes, ahead.time)?;
+            let (token, amount) = (order.token_in, order.amount_in);
+            bench.run(token, amount, sender, data.clone(), gas_limit)
+        };
+        let (Ok((with, gas)), Ok((without, fallback_gas))) =
+            (run(ahead.changes.clone())?, run(Vec::new())?)
+        else {
+            return Ok(spare);
+        };
+        // About every other block has the prices. So what they add has to pay for the gas lost in
+        // the others.
+        let extra = |gas: u64| (gas as f64 - spare.gas as f64) * order.gas_price;
+        let gain = with as f64 - spare.amount_out as f64 - extra(gas);
+        let loss = spare.amount_out as f64 - without as f64 + extra(fallback_gas);
+        if gain <= loss {
+            return Ok(spare);
+        }
+        Ok(Swap {
+            data,
+            min_out: spare.min_out,
+            amount_out: with,
+            gas,
+            gas_limit,
+            fallback: Some(Fallback {
+                snapshot: spare.snapshot,
+                route: spare.route,
+                amount_out: without,
+                gas: fallback_gas,
+            }),
+            ..first
+        })
     }
 
     fn swap_from(
@@ -198,7 +297,7 @@ impl QuoteEngine {
                 deadline,
                 &legs,
             );
-            match bench.run(order.token_in, order.amount_in, sender, data.clone())? {
+            match bench.run(order.token_in, order.amount_in, sender, data.clone(), GAS)? {
                 Ok((amount_out, gas)) => {
                     let lacks = match order.sender {
                         Some(sender) => {
@@ -214,6 +313,8 @@ impl QuoteEngine {
                         min_out,
                         amount_out,
                         gas,
+                        gas_limit: gas + gas / 2,
+                        fallback: None,
                         undeployed: bench.undeployed(),
                         lacks,
                         snapshot,
@@ -245,7 +346,10 @@ impl QuoteEngine {
                 };
                 let least = keep(leg.amount_out, order.slippage);
                 let data = call(&part, least, SOMEONE, deadline, &legs);
-                if !matches!(bench.run(sold, leg.amount_in, SOMEONE, data), Ok(Ok(_))) {
+                if !matches!(
+                    bench.run(sold, leg.amount_in, SOMEONE, data, GAS),
+                    Ok(Ok(_))
+                ) {
                     left_out.push(leg.pool);
                 }
             }
@@ -282,6 +386,11 @@ fn sides(pool: &Pool, zero_for_one: bool) -> (Address, Address) {
     }
 }
 
+/// The last three bytes of a number.
+fn small(n: u32) -> [u8; 3] {
+    [(n >> 16) as u8, (n >> 8) as u8, n as u8]
+}
+
 /// The route in the router's own format, which `Router.sol` describes.
 fn encode(pools: &[Pool], route: &Route, token_in: Address, amount_in: u128) -> Option<Vec<u8>> {
     let mut held: HashMap<Address, u128> = HashMap::from([(as_erc20(token_in), amount_in)]);
@@ -292,7 +401,6 @@ fn encode(pools: &[Pool], route: &Route, token_in: Address, amount_in: u128) -> 
         let pool = pools.get(leg.pool)?;
         let (sold, bought) = sides(pool, leg.zero_for_one);
         let token = as_erc20(sold);
-        let small = |n: u32| -> [u8; 3] { [(n >> 16) as u8, (n >> 8) as u8, n as u8] };
         let (kind, first, second, hooks) = match pool.kind {
             Kind::V2 { exchange } => {
                 let kind = if exchange == Exchange::Ring { RING } else { V2 };
@@ -417,8 +525,10 @@ impl<'a> Bench<'a> {
         amount: u128,
         sender: Address,
         data: Bytes,
+        gas: u64,
     ) -> Result<Result<(u128, u64), String>, SwapError> {
-        let (overrides, tx) = self.prepare(token, amount, sender, data)?;
+        let (overrides, mut tx) = self.prepare(token, amount, sender, data)?;
+        tx.gas = Some(gas);
         let done =
             self.vm(overrides)
                 .simulate_tx_from_generic(&tx, &self.next, ExecutionGasCap::Lifted);

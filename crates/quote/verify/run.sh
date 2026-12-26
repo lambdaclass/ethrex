@@ -78,10 +78,10 @@ router() {
     cmp "$work/build/Router.hex" "$contracts/Router.hex"
     stage router "$contracts/Router.hex"
     {
-        for t in check_idle check_callback check_loan check_swap $legs check_unknown; do
+        for t in check_idle check_callback check_loan check_swap check_try $legs check_unknown; do
             echo "router RouterProof $t pass"
         done
-        for t in check_swap $legs; do echo "router Reach $t fail"; done
+        for t in check_swap check_try $legs; do echo "router Reach $t fail"; done
     } | checks
 }
 

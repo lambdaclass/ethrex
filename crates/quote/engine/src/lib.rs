@@ -52,7 +52,7 @@ use std::{
     time::Instant,
 };
 use swap::Bench;
-pub use swap::{Lacks, Order, SWAP_GAS, Swap, SwapError, router};
+pub use swap::{Fallback, Lacks, Order, SWAP_GAS, Swap, SwapError, router};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};

@@ -430,6 +430,10 @@ fn differs(old: Option<&Route>, new: Option<&Route>, min_change: u32) -> bool {
 /// The transaction calls the router at `to`, which takes `tokenIn` from the sender. With a
 /// `sender`, `lacksBalance` and `lacksApproval` say what is still missing before it can be
 /// sent. Pools that fail in the run are left out of the route.
+///
+/// A route through market makers comes with a `fallback`: the route that the same transaction
+/// takes in a block without their prices, and what that gave. `minAmountOut` holds for both.
+/// Send `gasLimit` along, since an estimate on the head's state only sees the fallback.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SwapRequest {
@@ -510,6 +514,7 @@ impl RpcHandler for SwapRequest {
             "amountOut": format!("{:#x}", swap.amount_out),
             "minAmountOut": format!("{:#x}", swap.min_out),
             "gasUsed": format!("{:#x}", swap.gas),
+            "gasLimit": format!("{:#x}", swap.gas_limit),
             "to": swap.to,
             "value": format!("{:#x}", swap.value),
             "data": format!("0x{}", hex::encode(&swap.data)),
@@ -519,6 +524,13 @@ impl RpcHandler for SwapRequest {
         });
         if let Some(transactions) = transactions {
             answer["transactionsAhead"] = json!(transactions);
+        }
+        if let Some(fallback) = &swap.fallback {
+            answer["fallback"] = json!({
+                "amountOut": format!("{:#x}", fallback.amount_out),
+                "gasUsed": format!("{:#x}", fallback.gas),
+                "legs": describe_legs(&fallback.snapshot, &fallback.route),
+            });
         }
         if let Some(lacks) = swap.lacks {
             answer["lacksBalance"] = json!(lacks.balance);

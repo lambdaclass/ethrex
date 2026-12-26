@@ -1546,12 +1546,9 @@ async fn quotes_of_relatives_of_v2_equal_real_swaps() {
     }
 }
 
-/// Market makers with the prices a builder had for the next block, against what mainnet's own
-/// node answered for the same swaps.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn makers_give_what_mainnet_says() {
-    let file: Value =
-        serde_json::from_slice(&std::fs::read(format!("{DATA}makers.json")).unwrap()).unwrap();
+/// Market makers, and the prices a builder had for the next block. `alone` leaves all other
+/// pools out.
+fn makers_genesis(file: &Value, alone: bool) -> (Genesis, MakerPrices) {
     let word = |s: &str| U256::from_str_radix(s.trim_start_matches("0x"), 16).unwrap();
     let mut genesis = genesis();
     // Metric's prices are signed for a chain.
@@ -1562,7 +1559,10 @@ async fn makers_give_what_mainnet_says() {
         "1f98431c8ad98523631ae4a59f267346ea31f984",
         V4_MANAGER,
         V4_POSITIONS,
-    ] {
+    ]
+    .into_iter()
+    .filter(|_| alone)
+    {
         let account = genesis.alloc.get_mut(&address(factory)).unwrap();
         account.storage.clear();
     }
@@ -1612,6 +1612,16 @@ async fn makers_give_what_mainnet_says() {
     bad.added_storage
         .insert(H256::from_low_u64_be(6), U256::zero());
     prices.changes.push(bad);
+    (genesis, prices)
+}
+
+/// Makers against what mainnet's own node answered for the same swaps.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn makers_give_what_mainnet_says() {
+    let file: Value =
+        serde_json::from_slice(&std::fs::read(format!("{DATA}makers.json")).unwrap()).unwrap();
+    let word = |s: &str| U256::from_str_radix(s.trim_start_matches("0x"), 16).unwrap();
+    let (genesis, prices) = makers_genesis(&file, true);
     let dir = tempfile::tempdir().unwrap();
     let chain = Chain::new(dir.path(), genesis).await;
     let engine = QuoteEngine::new(chain.store.clone(), &[(address(USDC), address(WETH))]);
@@ -1691,6 +1701,153 @@ async fn makers_give_what_mainnet_says() {
         assert!(gain > -1e-4);
         // Without the prices nobody fills it.
         assert!(engine.swap(&order).is_err());
+    }
+}
+
+/// A swap through market makers brings a second route for blocks without their prices.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn swaps_through_makers_fall_back_to_other_pools() {
+    let file: Value =
+        serde_json::from_slice(&std::fs::read(format!("{DATA}makers.json")).unwrap()).unwrap();
+    let (mut genesis, prices) = makers_genesis(&file, false);
+    let deployed = GenesisAccount {
+        code: hex::decode(include_str!("../contracts/Router.hex").trim())
+            .unwrap()
+            .into(),
+        storage: BTreeMap::new(),
+        balance: U256::zero(),
+        nonce: 1,
+    };
+    genesis.alloc.insert(router(), deployed);
+    let executor = address(EXECUTOR);
+    for (token, allowances) in [(WETH, 4), (USDC, 10)] {
+        let by_spender = H256(slot_of(executor.into(), allowances).to_big_endian());
+        let slot = keccak([H256::from(router()).0, by_spender.0].concat());
+        let token = genesis.alloc.get_mut(&address(token)).unwrap();
+        let slot = U256::from_big_endian(&slot.0);
+        token.storage.insert(slot, U256::one() << 100);
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let chain = Chain::new(dir.path(), genesis).await;
+    let engine = QuoteEngine::new(chain.store.clone(), &[(address(USDC), address(WETH))]);
+    engine.update().unwrap();
+    let makers = engine.price_makers(&prices).unwrap();
+    let recipient = Address::repeat_byte(0x55);
+    let orders = [
+        (WETH, USDC, E18),
+        (WETH, USDC, 50 * E18),
+        (USDC, WETH, 3_000_000_000),
+        (USDC, WETH, 100_000_000_000),
+    ]
+    .map(|(token_in, token_out, amount_in)| Order {
+        token_in: address(token_in),
+        token_out: address(token_out),
+        amount_in,
+        gas_price: 0.0,
+        sender: Some(executor),
+        recipient: Some(recipient),
+        slippage: 0,
+        deadline: None,
+    });
+    let mut swaps = Vec::new();
+    for order in orders {
+        let swap = engine.swap_after(&order, &makers).unwrap();
+        let plain = engine.swap(&order).unwrap();
+        let Some(fallback) = &swap.fallback else {
+            assert_eq!(swap.data, plain.data);
+            continue;
+        };
+        println!(
+            "{}: {} with makers in {} gas, {} without in {} gas, {} gas for the plain swap",
+            order.amount_in,
+            swap.amount_out,
+            swap.gas,
+            fallback.amount_out,
+            fallback.gas,
+            plain.gas
+        );
+        // The better route where there are prices, and no less than the plain one elsewhere.
+        assert!(swap.amount_out > plain.amount_out);
+        assert_eq!(fallback.amount_out, plain.amount_out);
+        assert_eq!(swap.min_out, plain.min_out);
+        assert!(swap.gas < swap.gas_limit && fallback.gas < swap.gas_limit);
+        // Where gas costs more than the makers add, the plain route stays.
+        let dear = Order {
+            gas_price: swap.amount_out as f64,
+            ..order
+        };
+        assert!(
+            engine
+                .swap_after(&dear, &makers)
+                .unwrap()
+                .fallback
+                .is_none()
+        );
+        swaps.push((order, swap, plain));
+    }
+    assert!(!swaps.is_empty(), "no maker beats the pools");
+    // For real, in blocks without the prices.
+    let mut head = chain.store.get_block_header(0).unwrap().unwrap();
+    let target: &'static str = hex::encode(router()).leak();
+    let (order, swap, plain) = &swaps[0];
+    let slot = |token| {
+        let balances = if token == address(WETH) { 3 } else { 9 };
+        H256(slot_of(recipient.into(), balances).to_big_endian())
+    };
+    let got = |head: &BlockHeader| {
+        let view = chain.store.state_view(head.state_root).unwrap().unwrap();
+        let got = view.storage_at(order.token_out, slot(order.token_out));
+        got.unwrap().unwrap_or_default().as_u128()
+    };
+    head = chain
+        .block(&head, &[(target, hex::encode(&swap.data))])
+        .await;
+    chain.commit(&head).await;
+    let mut had = got(&head);
+    assert_eq!(had, plain.amount_out);
+    // Where the first route works, but for what it is asked for or the gas it gets. The second
+    // is no good in the first case, so there the first has to do.
+    engine.update().unwrap();
+    let legs_at = 4 + 8 * 32;
+    let bad = |good: &[u8]| {
+        let mut bad = good.to_vec();
+        bad[1] = 0x3f;
+        bad
+    };
+    for (least, gas, first_works) in [
+        (1, 3_000_000, true),
+        (u128::MAX, 3_000_000, false),
+        (1, 60_000, false),
+    ] {
+        let order = Order {
+            slippage: 1,
+            ..*order
+        };
+        let plain = engine.swap(&order).unwrap();
+        let length =
+            usize::try_from(U256::from_big_endian(&plain.data[legs_at - 32..legs_at])).unwrap();
+        let good = &plain.data[legs_at..legs_at + length];
+        let second = if first_works {
+            bad(good)
+        } else {
+            good.to_vec()
+        };
+        let mut legs = vec![2];
+        legs.extend(u128::to_be_bytes(least));
+        legs.extend(u32::to_be_bytes(gas));
+        legs.extend(&u32::try_from(length).unwrap().to_be_bytes()[1..]);
+        legs.extend(good);
+        legs.extend(second);
+        let mut data = plain.data[..legs_at - 32].to_vec();
+        data.extend(U256::from(legs.len()).to_big_endian());
+        data.extend(legs);
+        data.resize(data.len().next_multiple_of(32) + 4, 0);
+        head = chain.block(&head, &[(target, hex::encode(data))]).await;
+        chain.commit(&head).await;
+        let now = got(&head);
+        assert_eq!(now - had, plain.amount_out, "{least} {gas}");
+        had = now;
+        engine.update().unwrap();
     }
 }
 
