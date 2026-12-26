@@ -1,10 +1,10 @@
 #![forbid(unsafe_code)]
 
 //! `P0.G4` — Real Hybrid OS-Process `SIGKILL` & Failpoint Crash-Recovery, Sidecar-Corruption &
-//! Invalid-Block Rejection Parity Suite (`EthrexDbHybrid` + `RocksDB`).
+//! Invalid-Block Rejection Parity Suite (`EthrexDbHybrid` + `in-memory MPT`).
 //!
 //! Spawns real self-re-exec child OS processes (`std::env::current_exe()`) against real on-disk
-//! `EngineType::EthrexDbHybrid` (`ethrexdb.dat` + RocksDB + `ethrexdb.code` + `.lidx` + `.sflt`)
+//! `EngineType::EthrexDbPureRust` (`ethrexdb.dat` + in-memory MPT + `ethrexdb.code` + `.lidx` + `.sflt`)
 //! datadirs for 3 OS-process crash tests terminated with real OS `SIGKILL` (`Child::kill()`,
 //! verified via `status.signal() == Some(9)`, zero `unsafe`) AND deterministic
 //! `ethrex_storage::failpoint` mid-write / mid-FCU crashes (`SIGABRT`, `status.signal() == Some(6)`,
@@ -12,7 +12,7 @@
 //! parity test:
 //!   1. Repeated `SIGKILL` pre-checkpoint & deterministic `BlockDataBeforeWrite` mid-commit
 //!      kill-restart storm (3 kill/restart cycles across `B1..B12` on the same datadir): inspects
-//!      pre-anchoring RocksDB durability (`read_flushed_upto_opt() == Some(9)`, `B9` present,
+//!      pre-anchoring chain history durability (`read_flushed_upto_opt() == Some(9)`, `B9` present,
 //!      interrupted `B10` absent), verifies Two-DB head reconciliation (`ReplayableLag` + `Rewound`),
 //!      `verify_inline_merkle_v2()`, full `0..=12` header/body/hash-index verification (including
 //!      genesis body), post-shutdown cold-reopen `ReplayableLag` replay, and bit-identical
@@ -32,7 +32,7 @@
 //!      re-attachment, real OS `SIGKILL` advancing durable head to B36, stale-generation B34 `.sflt`
 //!      rejection against B36, truncated `.lidx` -> rebuild & same-generation B36 cold-reopen reuse
 //!      (unchanged bytes & `(ino, mtime)`), `ethrexdb.dat.sflt.tmp` orphan cleanup, and B40 parity.
-//!   4. In-process full-block invalid-block rejection parity across `EthrexDbHybrid` & `RocksDB`
+//!   4. In-process full-block invalid-block rejection parity across `EthrexDbHybrid` & `in-memory MPT`
 //!      (start of `P0.G5`): 7 consensus-invalid mutations (`state_root`, `receipts_root`, `gas_used`,
 //!      `logs_bloom`, invalid tx nonce, invalid tx signature, corrupted Amsterdam
 //!      `block_access_list_hash`) with per-mutation isolation checks (canonical tip, hybrid live
@@ -187,7 +187,7 @@ struct PersistedSnapshot {
 
 fn small_store_config() -> StoreConfig {
     StoreConfig {
-        rocksdb_block_cache_size: 32 * 1024 * 1024,
+        history_cache_size: 32 * 1024 * 1024,
         ..Default::default()
     }
 }
@@ -1675,7 +1675,7 @@ async fn p0g4_sigkill_child_worker() {
         (Some(backend), store)
     } else {
         let store =
-            Store::new_with_config(&datadir, EngineType::EthrexDbHybrid, small_store_config())
+            Store::new_with_config(&datadir, EngineType::EthrexDbPureRust, small_store_config())
                 .unwrap_or_else(|e| panic!("child {scenario} open EthrexDbHybrid: {e}"));
         (None, store)
     };
@@ -2058,7 +2058,7 @@ async fn p0g4_sigkill_child_worker() {
 /// on-disk `EthrexDbHybrid` datadir), verifying Two-DB head reconciliation (`ReplayableLag` +
 /// `Rewound`), `verify_inline_merkle_v2()`, full `0..=12` canonical header/body/hash-index rows,
 /// independent Prague semantic assertions, post-shutdown cold-reopen replay, and 100%
-/// bit-identical convergence at `B12` vs an unkilled `RocksDB` reference store.
+/// bit-identical convergence at `B12` vs an unkilled `in-memory MPT` reference store.
 #[tokio::test]
 async fn hybrid_sigkill_mid_commit_and_repeated_kill_restart_storm() {
     assert_no_external_storage_path_overrides();
@@ -2073,27 +2073,34 @@ async fn hybrid_sigkill_mid_commit_and_repeated_kill_restart_storm() {
     ) = build_prague_12_block_chain().await;
     let genesis_hash = genesis_header.hash();
 
-    // 1. Unkilled RocksDB reference executing B1..B12 cleanly.
-    let rocks_dir = tempfile::tempdir().unwrap_or_else(|e| panic!("rocks tempdir: {e}"));
-    let mut rocks_store =
-        Store::new_with_config(rocks_dir.path(), EngineType::RocksDB, small_store_config())
-            .unwrap_or_else(|e| panic!("open RocksDB: {e}"));
-    rocks_store
+    // 1. Unkilled in-memory MPT reference executing B1..B12 cleanly.
+    let serial_mpt_dir = tempfile::tempdir().unwrap_or_else(|e| panic!("serial_mpt tempdir: {e}"));
+    let mut serial_mpt_store = Store::new_with_config(
+        serial_mpt_dir.path(),
+        EngineType::InMemory,
+        small_store_config(),
+    )
+    .unwrap_or_else(|e| panic!("open in-memory MPT: {e}"));
+    serial_mpt_store
         .add_initial_state(genesis.clone())
         .await
-        .unwrap_or_else(|e| panic!("init RocksDB: {e}"));
-    let rocks_bc = Blockchain::default_with_store(rocks_store.clone());
+        .unwrap_or_else(|e| panic!("init in-memory MPT: {e}"));
+    let serial_mpt_bc = Blockchain::default_with_store(serial_mpt_store.clone());
     for blk in &blocks {
-        rocks_bc
+        serial_mpt_bc
             .add_block_pipeline(blk.clone(), None)
-            .unwrap_or_else(|e| panic!("rocks import B{}: {e}", blk.header.number));
-        apply_fork_choice_with_deep_reorg(&rocks_bc, blk.hash(), genesis_hash, genesis_hash)
+            .unwrap_or_else(|e| panic!("serial_mpt import B{}: {e}", blk.header.number));
+        apply_fork_choice_with_deep_reorg(&serial_mpt_bc, blk.hash(), genesis_hash, genesis_hash)
             .await
-            .unwrap_or_else(|e| panic!("rocks FCU B{}: {e}", blk.header.number));
+            .unwrap_or_else(|e| panic!("serial_mpt FCU B{}: {e}", blk.header.number));
     }
-    let rocks_b12 =
-        capture_persisted_snapshot(&rocks_store, &blocks[11], &watched_accounts, &watched_slots)
-            .await;
+    let serial_mpt_b12 = capture_persisted_snapshot(
+        &serial_mpt_store,
+        &blocks[11],
+        &watched_accounts,
+        &watched_slots,
+    )
+    .await;
 
     // Independent Prague semantic controls on the corpus (proving CREATE2 + EIP-6780 SELFDESTRUCT,
     // swept funds, withdrawals, and deployed child code actually executed, not silent shared failure!).
@@ -2106,14 +2113,14 @@ async fn hybrid_sigkill_mid_commit_and_repeated_kill_restart_storm() {
         .map(|s| 1_000_000 + s)
         .sum();
     assert_eq!(
-        rocks_b12.accounts[&WITHDRAWAL_ADDR_1]
+        serial_mpt_b12.accounts[&WITHDRAWAL_ADDR_1]
             .as_ref()
             .map(|a| a.balance),
         Some(U256::from(expected_w1_gwei * GWEI)),
         "WITHDRAWAL_ADDR_1 must hold exact cumulative odd-block withdrawals"
     );
     assert_eq!(
-        rocks_b12.accounts[&WITHDRAWAL_ADDR_2]
+        serial_mpt_b12.accounts[&WITHDRAWAL_ADDR_2]
             .as_ref()
             .map(|a| a.balance),
         Some(U256::from(expected_w2_gwei * GWEI)),
@@ -2122,14 +2129,14 @@ async fn hybrid_sigkill_mid_commit_and_repeated_kill_restart_storm() {
     // B4 swept 50_000 via CREATE2+SELFDESTRUCT; blocks 3,5,8,10,12 swept 10_000 each via CREATE+SELFDESTRUCT.
     let expected_swept = U256::from(50_000u64 + 5 * 10_000u64);
     assert_eq!(
-        rocks_b12.accounts[&SWEEP_BENEFICIARY]
+        serial_mpt_b12.accounts[&SWEEP_BENEFICIARY]
             .as_ref()
             .map(|a| a.balance),
         Some(expected_swept),
         "SWEEP_BENEFICIARY must receive exact swept CREATE2 + CREATE EIP-6780 SELFDESTRUCT funds"
     );
     assert!(
-        rocks_b12.accounts[&create2_b4_child].is_none(),
+        serial_mpt_b12.accounts[&create2_b4_child].is_none(),
         "same-tx CREATE2 + EIP-6780 SELFDESTRUCT child must be deleted from post-state"
     );
 
@@ -2144,7 +2151,7 @@ async fn hybrid_sigkill_mid_commit_and_repeated_kill_restart_storm() {
     {
         let mut store = Store::new_with_config(
             edb_dir.path(),
-            EngineType::EthrexDbHybrid,
+            EngineType::EthrexDbPureRust,
             small_store_config(),
         )
         .unwrap_or_else(|e| panic!("cycle1 reopen: {e}"));
@@ -2206,7 +2213,7 @@ async fn hybrid_sigkill_mid_commit_and_repeated_kill_restart_storm() {
     {
         let mut store = Store::new_with_config(
             edb_dir.path(),
-            EngineType::EthrexDbHybrid,
+            EngineType::EthrexDbPureRust,
             small_store_config(),
         )
         .unwrap_or_else(|e| panic!("cycle2 reopen: {e}"));
@@ -2256,11 +2263,11 @@ async fn hybrid_sigkill_mid_commit_and_repeated_kill_restart_storm() {
     {
         let mut store = Store::new_with_config(
             edb_dir.path(),
-            EngineType::EthrexDbHybrid,
+            EngineType::EthrexDbPureRust,
             small_store_config(),
         )
         .unwrap_or_else(|e| panic!("cycle3 reopen: {e}"));
-        // Inspect the raw RocksDB state BEFORE `add_initial_state()` / `anchor_to_durable_head()`
+        // Inspect the raw chain history state BEFORE `add_initial_state()` / `anchor_to_durable_head()`
         // repairs anything: B7..B9 MUST be durably flushed while the interrupted B10 batch MUST
         // NOT have committed!
         assert_eq!(
@@ -2314,7 +2321,7 @@ async fn hybrid_sigkill_mid_commit_and_repeated_kill_restart_storm() {
                 to_number: 6,
                 to_hash: blocks[5].hash(),
             },
-            "cycle3 must rewind RocksDB from exact pre-crash durable B9 back to EthrexDB durable B6"
+            "cycle3 must rewind chain history from exact pre-crash durable B9 back to EthrexDB durable B6"
         );
         assert_eq!(
             store
@@ -2324,7 +2331,7 @@ async fn hybrid_sigkill_mid_commit_and_repeated_kill_restart_storm() {
         );
         assert_full_canonical_chain_persisted(&store, &genesis_header, &blocks[..6]).await;
 
-        // Replay B7..B12 and assert 100% bit-identical convergence vs unkilled RocksDB!
+        // Replay B7..B12 and assert 100% bit-identical convergence vs unkilled in-memory MPT!
         let bc = Blockchain::default_with_store(store.clone());
         for blk in &blocks[6..12] {
             bc.add_block_pipeline(blk.clone(), None)
@@ -2338,17 +2345,17 @@ async fn hybrid_sigkill_mid_commit_and_repeated_kill_restart_storm() {
             capture_persisted_snapshot(&store, &blocks[11], &watched_accounts, &watched_slots)
                 .await;
         assert_eq!(
-            edb_b12, rocks_b12,
-            "EthrexDbHybrid after 2 SIGKILLs + B10 mid-commit crash diverged from unkilled RocksDB!"
+            edb_b12, serial_mpt_b12,
+            "EthrexDbHybrid after 2 SIGKILLs + B10 mid-commit crash diverged from unkilled in-memory MPT!"
         );
         assert_ethrexdb_code_slab_attached("storm B12", edb_dir.path(), &store);
         let cf_code = code_factory_code();
         let child_code = deployed_child_runtime_code();
         let c2_code = create2_and_selfdestruct_code();
         assert_code_and_metadata_parity(
-            "storm B12 vs RocksDB",
+            "storm B12 vs in-memory MPT",
             &store,
-            &rocks_store,
+            &serial_mpt_store,
             &[
                 (
                     "code_factory",
@@ -2390,7 +2397,7 @@ async fn hybrid_sigkill_mid_commit_and_repeated_kill_restart_storm() {
     {
         let mut reopened = Store::new_with_config(
             edb_dir.path(),
-            EngineType::EthrexDbHybrid,
+            EngineType::EthrexDbPureRust,
             small_store_config(),
         )
         .unwrap_or_else(|e| panic!("post-storm cold reopen: {e}"));
@@ -2432,8 +2439,8 @@ async fn hybrid_sigkill_mid_commit_and_repeated_kill_restart_storm() {
             capture_persisted_snapshot(&reopened, &blocks[11], &watched_accounts, &watched_slots)
                 .await;
         assert_eq!(
-            reopened_b12, rocks_b12,
-            "post-storm cold-reopened EthrexDbHybrid diverged from unkilled RocksDB!"
+            reopened_b12, serial_mpt_b12,
+            "post-storm cold-reopened EthrexDbHybrid diverged from unkilled in-memory MPT!"
         );
         reopened
             .shutdown()
@@ -2441,11 +2448,11 @@ async fn hybrid_sigkill_mid_commit_and_repeated_kill_restart_storm() {
             .unwrap_or_else(|e| panic!("post-storm reopen shutdown: {e}"));
     }
 
-    drop(rocks_bc);
-    rocks_store
+    drop(serial_mpt_bc);
+    serial_mpt_store
         .shutdown()
         .await
-        .unwrap_or_else(|e| panic!("rocks shutdown: {e}"));
+        .unwrap_or_else(|e| panic!("serial_mpt shutdown: {e}"));
 }
 
 /// Test 2 (`P0.G4`): Real OS `SIGKILL` staged-competing-branch crash AND deterministic in-progress
@@ -2453,7 +2460,7 @@ async fn hybrid_sigkill_mid_commit_and_repeated_kill_restart_storm() {
 /// `ForkchoiceAfterWrite` on Prague) across BOTH Prague (`C1 -> A2..A4` -> `C1 -> B2..B5`) AND
 /// Amsterdam BAL (`C1 -> A2..A3` -> `C1 -> B2..B4`), verifying poison-state cleanup, independent
 /// Prague semantic invariants (`CREATE2`, `SELFDESTRUCT`, `EIP-7702`, withdrawals),
-/// `verify_inline_merkle_v2()`, and persisted BAL parity on BOTH `EthrexDbHybrid` and `RocksDB`!
+/// `verify_inline_merkle_v2()`, and persisted BAL parity on BOTH `EthrexDbHybrid` and `in-memory MPT`!
 #[tokio::test]
 async fn hybrid_sigkill_mid_reorg_prague_and_amsterdam_convergence() {
     assert_no_external_storage_path_overrides();
@@ -2466,25 +2473,34 @@ async fn hybrid_sigkill_mid_reorg_prague_and_amsterdam_convergence() {
         canon_b_chain.push(corpus.c1.clone());
         canon_b_chain.extend(corpus.fork_b.iter().cloned());
 
-        let rocks_dir = tempfile::tempdir().unwrap_or_else(|e| panic!("prague rocks tempdir: {e}"));
-        let mut rocks_store =
-            Store::new_with_config(rocks_dir.path(), EngineType::RocksDB, small_store_config())
-                .unwrap_or_else(|e| panic!("open prague RocksDB: {e}"));
-        rocks_store
+        let serial_mpt_dir =
+            tempfile::tempdir().unwrap_or_else(|e| panic!("prague serial_mpt tempdir: {e}"));
+        let mut serial_mpt_store = Store::new_with_config(
+            serial_mpt_dir.path(),
+            EngineType::InMemory,
+            small_store_config(),
+        )
+        .unwrap_or_else(|e| panic!("open prague in-memory MPT: {e}"));
+        serial_mpt_store
             .add_initial_state(corpus.genesis.clone())
             .await
-            .unwrap_or_else(|e| panic!("init prague RocksDB: {e}"));
-        let rocks_bc = Blockchain::default_with_store(rocks_store.clone());
+            .unwrap_or_else(|e| panic!("init prague in-memory MPT: {e}"));
+        let serial_mpt_bc = Blockchain::default_with_store(serial_mpt_store.clone());
         for blk in &canon_b_chain {
-            rocks_bc
+            serial_mpt_bc
                 .add_block_pipeline(blk.clone(), None)
-                .unwrap_or_else(|e| panic!("rocks B{}: {e}", blk.header.number));
-            apply_fork_choice_with_deep_reorg(&rocks_bc, blk.hash(), genesis_hash, genesis_hash)
-                .await
-                .unwrap_or_else(|e| panic!("rocks FCU B{}: {e}", blk.header.number));
+                .unwrap_or_else(|e| panic!("serial_mpt B{}: {e}", blk.header.number));
+            apply_fork_choice_with_deep_reorg(
+                &serial_mpt_bc,
+                blk.hash(),
+                genesis_hash,
+                genesis_hash,
+            )
+            .await
+            .unwrap_or_else(|e| panic!("serial_mpt FCU B{}: {e}", blk.header.number));
         }
-        let rocks_b5 = capture_persisted_snapshot(
-            &rocks_store,
+        let serial_mpt_b5 = capture_persisted_snapshot(
+            &serial_mpt_store,
             &corpus.fork_b[3],
             &corpus.watched_accounts,
             &corpus.watched_slots,
@@ -2499,13 +2515,13 @@ async fn hybrid_sigkill_mid_reorg_prague_and_amsterdam_convergence() {
         // - EIP-7702 delegated account holds `0xef0100 || deployed_child` code and nonce == 1
         // - WITHDRAWAL_ADDR_1 holds exact sum of B2..B5 withdrawals
         assert_eq!(
-            rocks_b5.accounts[&SWEEP_BENEFICIARY]
+            serial_mpt_b5.accounts[&SWEEP_BENEFICIARY]
                 .as_ref()
                 .map(|a| a.balance),
             Some(U256::from(4 * 25_000u64 + 1_000u64)),
             "Fork B5 SWEEP_BENEFICIARY must receive exact 4x25_000 CREATE2+SELFDESTRUCT + 1_000 preexisting EIP-6780 sweep"
         );
-        let preexisting_info = rocks_b5.accounts[&PREEXISTING_DESTRUCT_ADDR]
+        let preexisting_info = serial_mpt_b5.accounts[&PREEXISTING_DESTRUCT_ADDR]
             .as_ref()
             .unwrap_or_else(|| {
                 panic!("EIP-6780 preexisting SELFDESTRUCT contract must remain in state")
@@ -2521,11 +2537,11 @@ async fn hybrid_sigkill_mid_reorg_prague_and_amsterdam_convergence() {
             "EIP-6780 preexisting SELFDESTRUCT contract code must be preserved"
         );
         assert!(
-            rocks_b5.accounts[&corpus.create2_b2_child].is_none(),
+            serial_mpt_b5.accounts[&corpus.create2_b2_child].is_none(),
             "Fork B2 CREATE2+SELFDESTRUCT child must not exist in post-state"
         );
         let expected_designator = eip7702_designator(corpus.deployed_child);
-        let delegated_info = rocks_b5.accounts[&corpus.delegated_addr]
+        let delegated_info = serial_mpt_b5.accounts[&corpus.delegated_addr]
             .as_ref()
             .unwrap_or_else(|| panic!("delegated account missing"));
         assert_eq!(
@@ -2539,7 +2555,7 @@ async fn hybrid_sigkill_mid_reorg_prague_and_amsterdam_convergence() {
         );
         let expected_b_wd_gwei: u128 = (1u128..=4).map(|s| 500_000 + s).sum();
         assert_eq!(
-            rocks_b5.accounts[&WITHDRAWAL_ADDR_1]
+            serial_mpt_b5.accounts[&WITHDRAWAL_ADDR_1]
                 .as_ref()
                 .map(|a| a.balance),
             Some(U256::from(expected_b_wd_gwei * GWEI)),
@@ -2557,7 +2573,7 @@ async fn hybrid_sigkill_mid_reorg_prague_and_amsterdam_convergence() {
         // Exercise ALL THREE crash windows on Prague reorg:
         // (1) Real OS SIGKILL after staging partial Fork B (B2, B3) while Fork A (A4) is canonical
         // (2) Deterministic failpoint `ForkchoiceBeforeWrite` mid-A->B FCU selecting B5
-        // (3) Deterministic failpoint `ForkchoiceAfterWrite` right after RocksDB switched to B5
+        // (3) Deterministic failpoint `ForkchoiceAfterWrite` right after chain history switched to B5
         for mode in [
             "prague_reorg_staged_sigkill",
             "prague_reorg_fcu_before_write_crash",
@@ -2591,7 +2607,7 @@ async fn hybrid_sigkill_mid_reorg_prague_and_amsterdam_convergence() {
 
             let mut store = Store::new_with_config(
                 edb_dir.path(),
-                EngineType::EthrexDbHybrid,
+                EngineType::EthrexDbPureRust,
                 small_store_config(),
             )
             .unwrap_or_else(|e| panic!("{mode} reopen: {e}"));
@@ -2688,8 +2704,8 @@ async fn hybrid_sigkill_mid_reorg_prague_and_amsterdam_convergence() {
             )
             .await;
             assert_eq!(
-                edb_b5, rocks_b5,
-                "{mode}: post-crash Prague reorg diverged from clean RocksDB Fork B!"
+                edb_b5, serial_mpt_b5,
+                "{mode}: post-crash Prague reorg diverged from clean in-memory MPT Fork B!"
             );
             assert_eq!(
                 edb_b5.storage[&(STORAGE_RW_ADDR, H256::from_low_u64_be(99))],
@@ -2704,9 +2720,9 @@ async fn hybrid_sigkill_mid_reorg_prague_and_amsterdam_convergence() {
             let cf_code = code_factory_code();
             let child_code = deployed_child_runtime_code();
             assert_code_and_metadata_parity(
-                &format!("{mode} vs RocksDB"),
+                &format!("{mode} vs in-memory MPT"),
                 &store,
-                &rocks_store,
+                &serial_mpt_store,
                 &[
                     (
                         "code_factory",
@@ -2743,11 +2759,11 @@ async fn hybrid_sigkill_mid_reorg_prague_and_amsterdam_convergence() {
                 .unwrap_or_else(|e| panic!("{mode} shutdown: {e}"));
         }
 
-        drop(rocks_bc);
-        rocks_store
+        drop(serial_mpt_bc);
+        serial_mpt_store
             .shutdown()
             .await
-            .unwrap_or_else(|e| panic!("prague rocks shutdown: {e}"));
+            .unwrap_or_else(|e| panic!("prague serial_mpt shutdown: {e}"));
     }
 
     // --- Part 2b: Amsterdam BAL reorg crashes (staged SIGKILL + FCU BeforeWrite mid-A->B!) ---
@@ -2759,36 +2775,45 @@ async fn hybrid_sigkill_mid_reorg_prague_and_amsterdam_convergence() {
         canon_b_chain.extend(corpus.fork_b.iter().cloned());
         let canon_b_blocks: Vec<Block> = canon_b_chain.iter().map(|(b, _)| b.clone()).collect();
 
-        let rocks_dir = tempfile::tempdir().unwrap_or_else(|e| panic!("ams rocks tempdir: {e}"));
-        let mut rocks_store =
-            Store::new_with_config(rocks_dir.path(), EngineType::RocksDB, small_store_config())
-                .unwrap_or_else(|e| panic!("open ams RocksDB: {e}"));
-        rocks_store
+        let serial_mpt_dir =
+            tempfile::tempdir().unwrap_or_else(|e| panic!("ams serial_mpt tempdir: {e}"));
+        let mut serial_mpt_store = Store::new_with_config(
+            serial_mpt_dir.path(),
+            EngineType::InMemory,
+            small_store_config(),
+        )
+        .unwrap_or_else(|e| panic!("open ams in-memory MPT: {e}"));
+        serial_mpt_store
             .add_initial_state(corpus.genesis.clone())
             .await
-            .unwrap_or_else(|e| panic!("init ams RocksDB: {e}"));
-        let rocks_bc = Blockchain::default_with_store(rocks_store.clone());
+            .unwrap_or_else(|e| panic!("init ams in-memory MPT: {e}"));
+        let serial_mpt_bc = Blockchain::default_with_store(serial_mpt_store.clone());
         for (blk, bal) in &canon_b_chain {
-            rocks_bc
+            serial_mpt_bc
                 .add_block_pipeline_bal(blk.clone(), Some(Arc::new(bal.clone())))
-                .unwrap_or_else(|e| panic!("rocks ams B{}: {e}", blk.header.number));
-            apply_fork_choice_with_deep_reorg(&rocks_bc, blk.hash(), genesis_hash, genesis_hash)
-                .await
-                .unwrap_or_else(|e| panic!("rocks ams FCU B{}: {e}", blk.header.number));
+                .unwrap_or_else(|e| panic!("serial_mpt ams B{}: {e}", blk.header.number));
+            apply_fork_choice_with_deep_reorg(
+                &serial_mpt_bc,
+                blk.hash(),
+                genesis_hash,
+                genesis_hash,
+            )
+            .await
+            .unwrap_or_else(|e| panic!("serial_mpt ams FCU B{}: {e}", blk.header.number));
         }
-        let rocks_b4 = capture_persisted_snapshot(
-            &rocks_store,
+        let serial_mpt_b4 = capture_persisted_snapshot(
+            &serial_mpt_store,
             &corpus.fork_b[2].0,
             &corpus.watched_accounts,
             &corpus.watched_slots,
         )
         .await;
-        // Verify RocksDB itself persisted every canonical BAL (non-vacuous reference parity!).
+        // Verify in-memory MPT itself persisted every canonical BAL (non-vacuous reference parity!).
         for (blk, expected_bal) in &canon_b_chain {
             assert_eq!(
-                rocks_store
+                serial_mpt_store
                     .get_block_access_list(blk.hash())
-                    .unwrap_or_else(|e| panic!("rocks get BAL B{}: {e}", blk.header.number)),
+                    .unwrap_or_else(|e| panic!("serial_mpt get BAL B{}: {e}", blk.header.number)),
                 Some(expected_bal.clone())
             );
         }
@@ -2825,7 +2850,7 @@ async fn hybrid_sigkill_mid_reorg_prague_and_amsterdam_convergence() {
 
             let mut store = Store::new_with_config(
                 edb_dir.path(),
-                EngineType::EthrexDbHybrid,
+                EngineType::EthrexDbPureRust,
                 small_store_config(),
             )
             .unwrap_or_else(|e| panic!("{mode} reopen: {e}"));
@@ -2914,8 +2939,8 @@ async fn hybrid_sigkill_mid_reorg_prague_and_amsterdam_convergence() {
             )
             .await;
             assert_eq!(
-                edb_b4, rocks_b4,
-                "{mode}: post-crash Amsterdam BAL reorg diverged from clean RocksDB Fork B!"
+                edb_b4, serial_mpt_b4,
+                "{mode}: post-crash Amsterdam BAL reorg diverged from clean in-memory MPT Fork B!"
             );
             assert_eq!(
                 edb_b4.storage[&(STORAGE_RW_ADDR, H256::from_low_u64_be(99))],
@@ -2926,11 +2951,11 @@ async fn hybrid_sigkill_mid_reorg_prague_and_amsterdam_convergence() {
                 let edb_bal = store
                     .get_block_access_list(blk.hash())
                     .unwrap_or_else(|e| panic!("{mode} get BAL B{}: {e}", blk.header.number));
-                let rocks_bal = rocks_store
+                let serial_mpt_bal = serial_mpt_store
                     .get_block_access_list(blk.hash())
-                    .unwrap_or_else(|e| panic!("rocks get BAL B{}: {e}", blk.header.number));
+                    .unwrap_or_else(|e| panic!("serial_mpt get BAL B{}: {e}", blk.header.number));
                 assert_eq!(edb_bal, Some(expected_bal.clone()));
-                assert_eq!(edb_bal, rocks_bal);
+                assert_eq!(edb_bal, serial_mpt_bal);
             }
             store
                 .checkpoint_inline_merkle_v2_through(corpus.fork_b[2].0.hash())
@@ -2949,11 +2974,11 @@ async fn hybrid_sigkill_mid_reorg_prague_and_amsterdam_convergence() {
                 .unwrap_or_else(|e| panic!("{mode} shutdown: {e}"));
         }
 
-        drop(rocks_bc);
-        rocks_store
+        drop(serial_mpt_bc);
+        serial_mpt_store
             .shutdown()
             .await
-            .unwrap_or_else(|e| panic!("ams rocks shutdown: {e}"));
+            .unwrap_or_else(|e| panic!("ams serial_mpt shutdown: {e}"));
     }
 }
 
@@ -2970,27 +2995,35 @@ async fn hybrid_sigkill_auto_sflt_and_corrupt_sidecars_fail_closed_recovery() {
         build_40_block_sflt_chain().await;
     let genesis_hash = genesis_header.hash();
 
-    // 1. Unkilled RocksDB reference executing B1..B40 cleanly.
-    let rocks_dir = tempfile::tempdir().unwrap_or_else(|e| panic!("sflt rocks tempdir: {e}"));
-    let mut rocks_store =
-        Store::new_with_config(rocks_dir.path(), EngineType::RocksDB, small_store_config())
-            .unwrap_or_else(|e| panic!("open sflt RocksDB: {e}"));
-    rocks_store
+    // 1. Unkilled in-memory MPT reference executing B1..B40 cleanly.
+    let serial_mpt_dir =
+        tempfile::tempdir().unwrap_or_else(|e| panic!("sflt serial_mpt tempdir: {e}"));
+    let mut serial_mpt_store = Store::new_with_config(
+        serial_mpt_dir.path(),
+        EngineType::InMemory,
+        small_store_config(),
+    )
+    .unwrap_or_else(|e| panic!("open sflt in-memory MPT: {e}"));
+    serial_mpt_store
         .add_initial_state(genesis.clone())
         .await
-        .unwrap_or_else(|e| panic!("init sflt RocksDB: {e}"));
-    let rocks_bc = Blockchain::default_with_store(rocks_store.clone());
+        .unwrap_or_else(|e| panic!("init sflt in-memory MPT: {e}"));
+    let serial_mpt_bc = Blockchain::default_with_store(serial_mpt_store.clone());
     for blk in &blocks {
-        rocks_bc
+        serial_mpt_bc
             .add_block_pipeline(blk.clone(), None)
-            .unwrap_or_else(|e| panic!("sflt rocks B{}: {e}", blk.header.number));
-        apply_fork_choice_with_deep_reorg(&rocks_bc, blk.hash(), genesis_hash, genesis_hash)
+            .unwrap_or_else(|e| panic!("sflt serial_mpt B{}: {e}", blk.header.number));
+        apply_fork_choice_with_deep_reorg(&serial_mpt_bc, blk.hash(), genesis_hash, genesis_hash)
             .await
-            .unwrap_or_else(|e| panic!("sflt rocks FCU B{}: {e}", blk.header.number));
+            .unwrap_or_else(|e| panic!("sflt serial_mpt FCU B{}: {e}", blk.header.number));
     }
-    let rocks_b40 =
-        capture_persisted_snapshot(&rocks_store, &blocks[39], &watched_accounts, &watched_slots)
-            .await;
+    let serial_mpt_b40 = capture_persisted_snapshot(
+        &serial_mpt_store,
+        &blocks[39],
+        &watched_accounts,
+        &watched_slots,
+    )
+    .await;
 
     let fixture_dir = tempfile::tempdir().unwrap_or_else(|e| panic!("sflt fixture dir: {e}"));
     let fixture_path = fixture_dir.path().join("sflt_40.rlp");
@@ -3141,7 +3174,7 @@ async fn hybrid_sigkill_auto_sflt_and_corrupt_sidecars_fail_closed_recovery() {
             backend.leaf_directory_stats().is_some(),
             "valid .lidx must still attach while stale .sflt is rejected"
         );
-        // Drop without calling `shutdown()` so B38 RocksDB lag stays intact for 3b-ii below!
+        // Drop without calling `shutdown()` so B38 in-memory MPT lag stays intact for 3b-ii below!
         drop(store);
         drop(backend);
     }
@@ -3192,7 +3225,7 @@ async fn hybrid_sigkill_auto_sflt_and_corrupt_sidecars_fail_closed_recovery() {
 
     // 3b-iii. Same-generation (B36) cold reopen proving the rebuilt `.lidx` is LOADED & REUSED
     // directly from disk (identical bytes, inode, and mtime — NOT rebuilt on every open!), then
-    // reconcile `38 -> 36`, replay `B37..B40`, and assert 100% parity vs unkilled RocksDB!
+    // reconcile `38 -> 36`, replay `B37..B40`, and assert 100% parity vs unkilled in-memory MPT!
     std::thread::sleep(Duration::from_millis(20));
     {
         let (backend, mut store) = open_hybrid_with_backend(edb_dir.path());
@@ -3250,8 +3283,8 @@ async fn hybrid_sigkill_auto_sflt_and_corrupt_sidecars_fail_closed_recovery() {
             capture_persisted_snapshot(&store, &blocks[39], &watched_accounts, &watched_slots)
                 .await;
         assert_eq!(
-            edb_b40, rocks_b40,
-            "EthrexDbHybrid after SIGKILL + corrupt sidecars diverged from unkilled RocksDB!"
+            edb_b40, serial_mpt_b40,
+            "EthrexDbHybrid after SIGKILL + corrupt sidecars diverged from unkilled in-memory MPT!"
         );
         assert_eq!(
             edb_b40.storage[&(STORAGE_RW_ADDR, absent_storage_slot_1())],
@@ -3265,9 +3298,9 @@ async fn hybrid_sigkill_auto_sflt_and_corrupt_sidecars_fail_closed_recovery() {
         let cf_code = code_factory_code();
         let child_code = deployed_child_runtime_code();
         assert_code_and_metadata_parity(
-            "3b-iii B40 vs RocksDB",
+            "3b-iii B40 vs in-memory MPT",
             &store,
-            &rocks_store,
+            &serial_mpt_store,
             &[
                 (
                     "code_factory",
@@ -3332,11 +3365,11 @@ async fn hybrid_sigkill_auto_sflt_and_corrupt_sidecars_fail_closed_recovery() {
             .unwrap_or_else(|e| panic!("3c shutdown: {e}"));
     }
 
-    drop(rocks_bc);
-    rocks_store
+    drop(serial_mpt_bc);
+    serial_mpt_store
         .shutdown()
         .await
-        .unwrap_or_else(|e| panic!("sflt rocks shutdown: {e}"));
+        .unwrap_or_else(|e| panic!("sflt serial_mpt shutdown: {e}"));
 }
 
 fn rebuild_block_with_header(mut header: BlockHeader, body: BlockBody) -> Block {
@@ -3344,7 +3377,7 @@ fn rebuild_block_with_header(mut header: BlockHeader, body: BlockBody) -> Block 
     Block::new(header, body)
 }
 
-/// Returns a stable inner classification string so `EthrexDbHybrid` and `RocksDB` must agree on
+/// Returns a stable inner classification string so `EthrexDbHybrid` and `in-memory MPT` must agree on
 /// the exact inner `InvalidBlockError` / `EvmError` variant (not just outer `ChainError`!).
 fn inner_error_class(err: &ChainError) -> &'static str {
     match err {
@@ -3364,13 +3397,13 @@ fn inner_error_class(err: &ChainError) -> &'static str {
 }
 
 /// Test 4 (`P0.G5` start): Full-block invalid-block rejection parity across `EthrexDbHybrid` and
-/// `RocksDB`: all 7 invalid-block mutations (`state_root`, `receipts_root`, `gas_used`,
+/// `in-memory MPT`: all 7 invalid-block mutations (`state_root`, `receipts_root`, `gas_used`,
 /// `logs_bloom`, invalid tx nonce, invalid tx signature, and corrupted Amsterdam BAL hash) MUST
 /// reject identically with exact inner error variant parity (`is_invalid_block() == true`), leave
 /// canonical tip, rejected-block artifacts, and `B1` state untouched IMMEDIATELY after EACH
 /// individual mutation, and cleanly accept the valid sibling block right afterward!
 #[tokio::test]
-async fn full_block_invalid_rejection_parity_ethrexdb_vs_rocksdb() {
+async fn full_block_invalid_rejection_parity_ethrexdb_vs_memory() {
     assert_no_external_storage_path_overrides();
 
     // --- Part 4a: Prague 6-mutation rejection parity + per-mutation isolation + valid B2 sibling ---
@@ -3477,8 +3510,8 @@ async fn full_block_invalid_rejection_parity_ethrexdb_vs_rocksdb() {
         let mut error_classes = Vec::with_capacity(2);
 
         for (label, engine) in [
-            ("rocksdb", EngineType::RocksDB),
-            ("ethrexdb", EngineType::EthrexDbHybrid),
+            ("memory", EngineType::InMemory),
+            ("ethrexdb", EngineType::EthrexDbPureRust),
         ] {
             let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{label} tempdir: {e}"));
             let mut store = Store::new_with_config(dir.path(), engine, small_store_config())
@@ -3530,7 +3563,7 @@ async fn full_block_invalid_rejection_parity_ethrexdb_vs_rocksdb() {
                         .unwrap_or_else(|e| panic!("{label}/{case_name} canon 2: {e}")),
                     None
                 );
-                if engine == EngineType::EthrexDbHybrid {
+                if engine == EngineType::EthrexDbPureRust {
                     assert_eq!(
                         store.inline_merkle_v2_head_block(),
                         Some((1, b1.hash(), b1.header.state_root)),
@@ -3582,7 +3615,7 @@ async fn full_block_invalid_rejection_parity_ethrexdb_vs_rocksdb() {
                 .unwrap_or_else(|e| panic!("{label} FCU valid sibling B2: {e}"));
             let snap_b2 =
                 capture_persisted_snapshot(&store, b2, &watched_accounts, &watched_slots).await;
-            if engine == EngineType::EthrexDbHybrid {
+            if engine == EngineType::EthrexDbPureRust {
                 store
                     .checkpoint_inline_merkle_v2_through(b2.hash())
                     .unwrap_or_else(|e| panic!("ethrexdb checkpoint B2: {e}"));
@@ -3600,11 +3633,11 @@ async fn full_block_invalid_rejection_parity_ethrexdb_vs_rocksdb() {
 
         assert_eq!(
             error_classes[0], error_classes[1],
-            "EthrexDbHybrid and RocksDB disagreed on exact inner error classes for invalid Prague blocks!"
+            "EthrexDbHybrid and in-memory MPT disagreed on exact inner error classes for invalid Prague blocks!"
         );
         assert_eq!(
             snapshots_b2[0], snapshots_b2[1],
-            "valid sibling B2 after invalid rejections diverged between EthrexDbHybrid and RocksDB!"
+            "valid sibling B2 after invalid rejections diverged between EthrexDbHybrid and in-memory MPT!"
         );
     }
 
@@ -3627,8 +3660,8 @@ async fn full_block_invalid_rejection_parity_ethrexdb_vs_rocksdb() {
         let mut ams_snaps = Vec::with_capacity(2);
         let mut ams_classes = Vec::with_capacity(2);
         for (label, engine) in [
-            ("rocksdb", EngineType::RocksDB),
-            ("ethrexdb", EngineType::EthrexDbHybrid),
+            ("memory", EngineType::InMemory),
+            ("ethrexdb", EngineType::EthrexDbPureRust),
         ] {
             let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("ams {label} tempdir: {e}"));
             let mut store = Store::new_with_config(dir.path(), engine, small_store_config())
@@ -3682,7 +3715,7 @@ async fn full_block_invalid_rejection_parity_ethrexdb_vs_rocksdb() {
                     .unwrap_or_else(|e| panic!("ams {label} canon 2: {e}")),
                 None
             );
-            if engine == EngineType::EthrexDbHybrid {
+            if engine == EngineType::EthrexDbPureRust {
                 assert_eq!(
                     store.inline_merkle_v2_head_block(),
                     Some((1, b1.hash(), b1.header.state_root)),
@@ -3747,7 +3780,7 @@ async fn full_block_invalid_rejection_parity_ethrexdb_vs_rocksdb() {
                     .unwrap_or_else(|e| panic!("ams {label} get BAL B2: {e}")),
                 Some(bal2.clone())
             );
-            if engine == EngineType::EthrexDbHybrid {
+            if engine == EngineType::EthrexDbPureRust {
                 store
                     .checkpoint_inline_merkle_v2_through(b2.hash())
                     .unwrap_or_else(|e| panic!("ams ethrexdb checkpoint B2: {e}"));
@@ -3773,11 +3806,11 @@ async fn full_block_invalid_rejection_parity_ethrexdb_vs_rocksdb() {
 
         assert_eq!(
             ams_classes[0], ams_classes[1],
-            "EthrexDbHybrid and RocksDB disagreed on inner error class for bad Amsterdam BAL hash!"
+            "EthrexDbHybrid and in-memory MPT disagreed on inner error class for bad Amsterdam BAL hash!"
         );
         assert_eq!(
             ams_snaps[0], ams_snaps[1],
-            "valid Amsterdam B2 sibling diverged between EthrexDbHybrid and RocksDB!"
+            "valid Amsterdam B2 sibling diverged between EthrexDbHybrid and in-memory MPT!"
         );
     }
 }

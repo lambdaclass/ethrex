@@ -6,8 +6,8 @@ name: Soundness
 #   core suite in two fast parallel jobs (`core & equiv` and `VOPR & sim`),
 #   skipping only docs/metadata-only (`inert_only`) changes, gated by a final
 #   fail-closed `Soundness` aggregate check so classification failures can never
-#   fail open. Also asserts zero transitive leakage of `soundness/` or
-#   `ethrexdb` into the default root release build graph.
+#   fail open. Also checks the default storage dependency and excludes
+#   test-only crates from the release graph.
 # - Nightly schedule / workflow_dispatch: additionally runs the isolated
 #   planted-bug mutation gate (`planted`) and 200-seed release VOPR soak
 #   (`vopr-soak`).
@@ -154,17 +154,19 @@ jobs:
             soundness -> target
             . -> target
 
-      - name: Verify zero leakage into default release graph
+      - name: Verify default storage and isolate the soundness workspace
         shell: bash
         run: |
           set -euo pipefail
           crates="$(cargo tree --locked --manifest-path Cargo.toml --edges normal --prefix none | awk '{print $1}' | sort -u)"
-          if echo "$crates" | grep -Eq '^(ethrex-soundness(-|$)|spawned-test$|ethrexdb$)'; then
-            echo "::error::Soundness/sim/ethrexdb leaked into default root Cargo.toml release dependency graph!"
-            echo "$crates" | grep -E '^(ethrex-soundness(-|$)|spawned-test$|ethrexdb$)'
+          grep -Fxq ethrexdb <<< "$crates" || {
+            echo "::error::Default release graph is missing EthrexDB"
+            exit 1
+          }
+          if grep -E '^(ethrex-soundness(-|$)|spawned-test$|rocksdb$|librocksdb-sys$)' <<< "$crates"; then
+            echo "::error::Unexpected storage or test dependency in default release graph"
             exit 1
           fi
-          echo "OK: default root workspace dependency graph has zero soundness/sim/ethrexdb leakage."
 
       - name: Format check
         run: make -C soundness fmt-check
@@ -183,6 +185,9 @@ jobs:
 
       - name: 6-way Cross-Backend Metamorphic Equivalence (In-memory MPT == EthrexDB v6)
         run: make -C soundness backend-equiv
+
+      - name: Extended history recovery and process kills
+        run: make -C soundness history-power-loss
 
   soundness-vopr:
     name: Soundness (VOPR & sim)

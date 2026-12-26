@@ -18,7 +18,7 @@ ethrex-crypto.workspace = true
 ethrex-guest-program = { path = "../../crates/guest-program" }
 ethrex-rlp.workspace = true
 ethrex-soundness-parallel-equiv = { path = "../parallel_equiv" }
-ethrex-storage = { path = "../../crates/storage", features = ["rocksdb", "testing"] }
+ethrex-storage = { path = "../../crates/storage", features = ["ethrexdb", "testing"] }
 ethrex-trie.workspace = true
 ethrex-vm.workspace = true
 secp256k1.workspace = true

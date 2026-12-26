@@ -13,7 +13,7 @@
 //! Independently verifies Ethereum Yellow Paper & Prague/Osaka consensus root invariants across:
 //! - **EthrexDB v6** inline-Merkle v2 (live overlay + `checkpoint_inline_merkle_v2_through` +
 //!   `verify_inline_merkle_v2()` + cold drop-and-reopen from disk),
-//! - **Cold sequential RocksDB**, and
+//! - **Cold sequential in-memory MPT**, and
 //! - **Standalone from-scratch Yellow Paper Appendix B/C/D RLP + MPT + Bloom + EIP-2718 +
 //!   EIP-4895 + EIP-7685 reference oracles** implemented directly in this file (sharing ZERO
 //!   production RLP/trie/root/bloom/request-hash encoding helpers!).
@@ -620,16 +620,16 @@ fn assert_no_external_storage_path_overrides() {
     }
 }
 
-fn open_rocksdb_cold_store(path: &Path) -> Store {
+fn open_memory_cold_store(path: &Path) -> Store {
     Store::new_with_config(
         path,
-        EngineType::RocksDB,
+        EngineType::InMemory,
         StoreConfig {
-            rocksdb_block_cache_size: 32 * 1024 * 1024,
+            history_cache_size: 32 * 1024 * 1024,
             ..Default::default()
         },
     )
-    .unwrap_or_else(|e| panic!("open RocksDB at {}: {e}", path.display()))
+    .unwrap_or_else(|e| panic!("open in-memory MPT at {}: {e}", path.display()))
 }
 
 fn open_ethrexdb_store(path: &Path) -> (Store, Arc<EthrexDbHybridBackend>) {
@@ -1055,7 +1055,7 @@ fn p0c5_yellow_paper_reference_mpt_self_test() {
 // ============================================================================
 // TEST 2: Adversarial MPT 31B/32B/33B Inline-RLP, Nibble Anchors (D=1..8),
 //         SplitChildren16 Saturation & Collapse, and 1,200+ Seeded Multi-Block Ops
-//         Across EthrexDB v6 (Live + Checkpoint + Cold Reopen) == RocksDB == Yellow Paper MPT
+//         Across EthrexDB v6 (Live + Checkpoint + Cold Reopen) == in-memory MPT == Yellow Paper MPT
 // ============================================================================
 
 #[tokio::test]
@@ -1120,7 +1120,7 @@ async fn p0c5_adversarial_mpt_31b_32b_inline_rlp_and_nibble_anchor_transitions()
     // Dedicated contract address exclusively holding the deterministic 31B/32B/33B boundary slots
     let boundary_addr = Address::repeat_byte(0xb3);
 
-    // 2. Initialize minimal Osaka genesis on BOTH EthrexDB v6 and RocksDB
+    // 2. Initialize minimal Osaka genesis on BOTH EthrexDB v6 and in-memory MPT
     let mut genesis = Genesis::default();
     genesis.config.chain_id = 9;
     genesis.config.homestead_block = Some(0);
@@ -1169,16 +1169,16 @@ async fn p0c5_adversarial_mpt_31b_32b_inline_rlp_and_nibble_anchor_transitions()
         .await
         .unwrap_or_else(|e| panic!("edb genesis: {e}"));
 
-    let rocks_dir = tempfile::tempdir().unwrap_or_else(|e| panic!("rocks tempdir: {e}"));
-    let mut rocks_store = open_rocksdb_cold_store(rocks_dir.path());
-    rocks_store
+    let serial_mpt_dir = tempfile::tempdir().unwrap_or_else(|e| panic!("serial_mpt tempdir: {e}"));
+    let mut serial_mpt_store = open_memory_cold_store(serial_mpt_dir.path());
+    serial_mpt_store
         .add_initial_state(genesis.clone())
         .await
-        .unwrap_or_else(|e| panic!("rocks genesis: {e}"));
+        .unwrap_or_else(|e| panic!("serial_mpt genesis: {e}"));
 
-    let genesis_hdr = rocks_store
+    let genesis_hdr = serial_mpt_store
         .get_block_header(0)
-        .unwrap_or_else(|e| panic!("rocks genesis hdr: {e}"))
+        .unwrap_or_else(|e| panic!("serial_mpt genesis hdr: {e}"))
         .unwrap_or_else(|| panic!("missing genesis hdr"));
     let mut init_stats = MptBoundaryStats::default();
     assert_eq!(
@@ -1195,7 +1195,7 @@ async fn p0c5_adversarial_mpt_31b_32b_inline_rlp_and_nibble_anchor_transitions()
     let commit_and_assert_block = |label: &str,
                                    updates: Vec<AccountUpdate>,
                                    edb_store: &Store,
-                                   rocks_store: &Store,
+                                   serial_mpt_store: &Store,
                                    ref_world: &mut BTreeMap<Address, RefAccount>,
                                    parent_num: u64,
                                    parent_hash: H256,
@@ -1206,14 +1206,14 @@ async fn p0c5_adversarial_mpt_31b_32b_inline_rlp_and_nibble_anchor_transitions()
         let mut blk_stats = MptBoundaryStats::default();
         let yp_root = yellow_paper_state_root(ref_world, &mut blk_stats);
 
-        let rocks_applied = rocks_store
+        let serial_mpt_applied = serial_mpt_store
             .apply_account_updates_batch(parent_hash, &updates)
-            .unwrap_or_else(|e| panic!("{label}: rocks apply_account_updates_batch: {e}"))
-            .unwrap_or_else(|| panic!("{label}: rocks apply returned None"));
-        let rocks_root = rocks_applied.state_trie_hash;
+            .unwrap_or_else(|e| panic!("{label}: serial_mpt apply_account_updates_batch: {e}"))
+            .unwrap_or_else(|| panic!("{label}: serial_mpt apply returned None"));
+        let serial_mpt_root = serial_mpt_applied.state_trie_hash;
         assert_eq!(
-            rocks_root, yp_root,
-            "{label} (blk {block_num}): RocksDB state_root != Yellow Paper MPT!"
+            serial_mpt_root, yp_root,
+            "{label} (blk {block_num}): in-memory MPT state_root != Yellow Paper MPT!"
         );
 
         let mut hdr = BlockHeader {
@@ -1254,19 +1254,19 @@ async fn p0c5_adversarial_mpt_31b_32b_inline_rlp_and_nibble_anchor_transitions()
             "{label} (blk {block_num}): EthrexDB v6 inline-Merkle state_root != Yellow Paper MPT!"
         );
 
-        let rocks_batch = UpdateBatch {
-            account_updates: rocks_applied.state_updates,
-            storage_updates: rocks_applied.storage_updates,
-            wiped_storages: rocks_applied.wiped_storages,
+        let serial_mpt_batch = UpdateBatch {
+            account_updates: serial_mpt_applied.state_updates,
+            storage_updates: serial_mpt_applied.storage_updates,
+            wiped_storages: serial_mpt_applied.wiped_storages,
             receipts: vec![(blk_hash, vec![])],
             blocks: vec![blk.clone()],
-            code_updates: rocks_applied.code_updates,
+            code_updates: serial_mpt_applied.code_updates,
             commit_depth: Some(0),
             wait_for_flush: true,
         };
-        rocks_store
-            .store_block_updates(rocks_batch)
-            .unwrap_or_else(|e| panic!("{label}: rocks store_block_updates: {e}"));
+        serial_mpt_store
+            .store_block_updates(serial_mpt_batch)
+            .unwrap_or_else(|e| panic!("{label}: serial_mpt store_block_updates: {e}"));
         let mut edb_code_updates = Vec::new();
         for u in &updates {
             if let (Some(info), Some(code)) = (&u.info, &u.code) {
@@ -1299,16 +1299,16 @@ async fn p0c5_adversarial_mpt_31b_32b_inline_rlp_and_nibble_anchor_transitions()
                 $label,
                 __updates,
                 &edb_store,
-                &rocks_store,
+                &serial_mpt_store,
                 &mut ref_world,
                 parent_num,
                 parent_hash,
                 parent_root,
             );
-            rocks_store
+            serial_mpt_store
                 .forkchoice_update(vec![(bnum, bhash)], bnum, bhash, None, None)
                 .await
-                .unwrap_or_else(|e| panic!("{}: rocks FCU: {e}", $label));
+                .unwrap_or_else(|e| panic!("{}: serial_mpt FCU: {e}", $label));
             edb_store
                 .forkchoice_update(vec![(bnum, bhash)], bnum, bhash, None, None)
                 .await
@@ -1472,7 +1472,7 @@ async fn p0c5_adversarial_mpt_31b_32b_inline_rlp_and_nibble_anchor_transitions()
         run_block!("B5_next_blk_resurrect", upds, false);
     }
 
-    // Block 6 (EXACT 31-byte INLINED & 32-byte HASHED storage leaves on EthrexDB v6 == RocksDB!):
+    // Block 6 (EXACT 31-byte INLINED & 32-byte HASHED storage leaves on EthrexDB v6 == in-memory MPT!):
     // - `(slot_k8_a, slot_k8_b)` share exactly 8 nibbles -> each leaf has 55 nibbles (28B HP) +
     //   `val = 1` (1B RLP) => exact **31-byte INLINED** child leaves (`inline_31_hits >= 2`)!
     // - `(slot_k6_a, slot_k6_b)` share exactly 6 nibbles -> each leaf has 57 nibbles (29B HP) +
@@ -1491,12 +1491,12 @@ async fn p0c5_adversarial_mpt_31b_32b_inline_rlp_and_nibble_anchor_transitions()
         let b6_stats = run_block!("B6_exact_31b_inline_and_32b_hashed", vec![ub], false);
         assert!(
             b6_stats.inline_31_hits >= 2,
-            "B6 must produce >= 2 exact 31-byte INLINED storage leaves on EthrexDB v6 & RocksDB, got {}",
+            "B6 must produce >= 2 exact 31-byte INLINED storage leaves on EthrexDB v6 & in-memory MPT, got {}",
             b6_stats.inline_31_hits
         );
         assert!(
             b6_stats.hash_32_hits >= 2,
-            "B6 must produce >= 2 exact 32-byte HASHED storage leaves on EthrexDB v6 & RocksDB, got {}",
+            "B6 must produce >= 2 exact 32-byte HASHED storage leaves on EthrexDB v6 & in-memory MPT, got {}",
             b6_stats.hash_32_hits
         );
     }
@@ -1523,7 +1523,7 @@ async fn p0c5_adversarial_mpt_31b_32b_inline_rlp_and_nibble_anchor_transitions()
         );
         assert!(
             b7_stats.hash_33_hits >= 2,
-            "B7 must produce >= 2 exact 33-byte HASHED storage leaves on EthrexDB v6 & RocksDB, got {}",
+            "B7 must produce >= 2 exact 33-byte HASHED storage leaves on EthrexDB v6 & in-memory MPT, got {}",
             b7_stats.hash_33_hits
         );
         // Verify all 4 boundary slots durably at B7 before B8 demotes from durable 33B -> 31B!
@@ -1537,12 +1537,12 @@ async fn p0c5_adversarial_mpt_31b_32b_inline_rlp_and_nibble_anchor_transitions()
                 .get_storage_at(7, boundary_addr, slot)
                 .unwrap_or_else(|e| panic!("B7 edb boundary slot: {e}"))
                 .unwrap_or_default();
-            let rocks_v = rocks_store
+            let serial_mpt_v = serial_mpt_store
                 .get_storage_at(7, boundary_addr, slot)
-                .unwrap_or_else(|e| panic!("B7 rocks boundary slot: {e}"))
+                .unwrap_or_else(|e| panic!("B7 serial_mpt boundary slot: {e}"))
                 .unwrap_or_default();
             assert_eq!(
-                (edb_v, rocks_v),
+                (edb_v, serial_mpt_v),
                 (exp, exp),
                 "B7 boundary slot {slot:#x} mismatch before demotion"
             );
@@ -1736,13 +1736,13 @@ async fn p0c5_adversarial_mpt_31b_32b_inline_rlp_and_nibble_anchor_transitions()
             .get_account_info(final_block, addr)
             .await
             .unwrap_or_else(|e| panic!("reopened get_account_info {addr:#x}: {e}"));
-        let rocks_acct = rocks_store
+        let serial_mpt_acct = serial_mpt_store
             .get_account_info(final_block, addr)
             .await
-            .unwrap_or_else(|e| panic!("rocks get_account_info {addr:#x}: {e}"));
+            .unwrap_or_else(|e| panic!("serial_mpt get_account_info {addr:#x}: {e}"));
         assert_eq!(
-            edb_acct, rocks_acct,
-            "cold-reopened EthrexDB != RocksDB for account {addr:#x}"
+            edb_acct, serial_mpt_acct,
+            "cold-reopened EthrexDB != in-memory MPT for account {addr:#x}"
         );
         match ref_world.get(&addr) {
             Some(ref_a) => {
@@ -1785,8 +1785,8 @@ async fn p0c5_adversarial_mpt_31b_32b_inline_rlp_and_nibble_anchor_transitions()
         }
     }
 
-    // 4. Independent RocksDB naive MPT reconstruction agrees with final_root too!
-    let (reconstructed, _, _) = independently_reconstruct_state_root(&rocks_store, final_root);
+    // 4. Independent in-memory MPT naive MPT reconstruction agrees with final_root too!
+    let (reconstructed, _, _) = independently_reconstruct_state_root(&serial_mpt_store, final_root);
     assert_eq!(reconstructed, final_root);
 }
 
@@ -2085,7 +2085,7 @@ fn expected_range_storage(start: u64, end: u64, base_val: u64) -> BTreeMap<H256,
 fn assert_contract_storage_exact(
     label: &str,
     edb_store: &Store,
-    rocks_store: &Store,
+    serial_mpt_store: &Store,
     block_num: u64,
     state_root: H256,
     addr: Address,
@@ -2094,12 +2094,12 @@ fn assert_contract_storage_exact(
 ) {
     let mut st = MptBoundaryStats::default();
     let exp_sr = yellow_paper_storage_root(expected_map, &mut st);
-    let rocks_acct_state = rocks_store
+    let serial_mpt_acct_state = serial_mpt_store
         .get_account_state_by_root(state_root, addr)
-        .unwrap_or_else(|e| panic!("{label}: rocks get_account_state_by_root {addr:#x}: {e}"))
+        .unwrap_or_else(|e| panic!("{label}: serial_mpt get_account_state_by_root {addr:#x}: {e}"))
         .unwrap_or_else(|| panic!("{label}: missing account {addr:#x}"));
     assert_eq!(
-        rocks_acct_state.storage_root, exp_sr,
+        serial_mpt_acct_state.storage_root, exp_sr,
         "{label}: contract {addr:#x} storage_root != independent Yellow Paper storage_root!"
     );
     for s in 1u64..=probe_slots_upto {
@@ -2109,12 +2109,12 @@ fn assert_contract_storage_exact(
             .get_storage_at(block_num, addr, key)
             .unwrap_or_else(|e| panic!("{label}: edb slot {s}: {e}"))
             .unwrap_or_default();
-        let rocks_v = rocks_store
+        let serial_mpt_v = serial_mpt_store
             .get_storage_at(block_num, addr, key)
-            .unwrap_or_else(|e| panic!("{label}: rocks slot {s}: {e}"))
+            .unwrap_or_else(|e| panic!("{label}: serial_mpt slot {s}: {e}"))
             .unwrap_or_default();
         assert_eq!(
-            (edb_v, rocks_v),
+            (edb_v, serial_mpt_v),
             (exp, exp),
             "{label}: contract {addr:#x} slot {s} mismatch (expected {exp})"
         );
@@ -2216,7 +2216,7 @@ async fn p0c5_storage_wipe_resurrection_eip6780_and_eip161_pruning_end_to_end() 
     }
 
     let builder_dir = tempfile::tempdir().unwrap_or_else(|e| panic!("builder tempdir: {e}"));
-    let mut builder_store = open_rocksdb_cold_store(builder_dir.path());
+    let mut builder_store = open_memory_cold_store(builder_dir.path());
     builder_store
         .add_initial_state(genesis.clone())
         .await
@@ -2502,7 +2502,7 @@ async fn p0c5_storage_wipe_resurrection_eip6780_and_eip161_pruning_end_to_end() 
         .unwrap_or_else(|e| panic!("b3 build: {e}"))
         .payload;
 
-    // Import all 3 blocks on EthrexDB v6 (optimized pipeline) AND cold sequential RocksDB!
+    // Import all 3 blocks on EthrexDB v6 (optimized pipeline) AND cold sequential in-memory MPT!
     let edb_dir = tempfile::tempdir().unwrap_or_else(|e| panic!("edb tempdir: {e}"));
     let (mut edb_store, edb_backend) = open_ethrexdb_store(edb_dir.path());
     edb_store
@@ -2511,13 +2511,13 @@ async fn p0c5_storage_wipe_resurrection_eip6780_and_eip161_pruning_end_to_end() 
         .unwrap_or_else(|e| panic!("edb genesis: {e}"));
     let edb_bc = build_optimized_blockchain(edb_store.clone());
 
-    let rocks_dir = tempfile::tempdir().unwrap_or_else(|e| panic!("rocks tempdir: {e}"));
-    let mut rocks_store = open_rocksdb_cold_store(rocks_dir.path());
-    rocks_store
+    let serial_mpt_dir = tempfile::tempdir().unwrap_or_else(|e| panic!("serial_mpt tempdir: {e}"));
+    let mut serial_mpt_store = open_memory_cold_store(serial_mpt_dir.path());
+    serial_mpt_store
         .add_initial_state(genesis.clone())
         .await
-        .unwrap_or_else(|e| panic!("rocks genesis: {e}"));
-    let rocks_bc = build_cold_serial_blockchain(rocks_store.clone());
+        .unwrap_or_else(|e| panic!("serial_mpt genesis: {e}"));
+    let serial_mpt_bc = build_cold_serial_blockchain(serial_mpt_store.clone());
 
     let preexist_8_slots = expected_range_storage(1, 8, 0x77);
     let expected_tx_counts = [10usize, 10, 3];
@@ -2530,12 +2530,12 @@ async fn p0c5_storage_wipe_resurrection_eip6780_and_eip161_pruning_end_to_end() 
             .await
             .unwrap_or_else(|e| panic!("edb genesis prefunded {prefunded:#x}: {e}"))
             .unwrap_or_else(|| panic!("missing genesis prefunded {prefunded:#x} in EthrexDB"));
-        let rocks_g = rocks_store
+        let serial_mpt_g = serial_mpt_store
             .get_account_info(0, prefunded)
             .await
-            .unwrap_or_else(|e| panic!("rocks genesis prefunded {prefunded:#x}: {e}"))
-            .unwrap_or_else(|| panic!("missing genesis prefunded {prefunded:#x} in RocksDB"));
-        assert_eq!(edb_g, rocks_g);
+            .unwrap_or_else(|e| panic!("serial_mpt genesis prefunded {prefunded:#x}: {e}"))
+            .unwrap_or_else(|| panic!("missing genesis prefunded {prefunded:#x} in in-memory MPT"));
+        assert_eq!(edb_g, serial_mpt_g);
         assert_eq!((edb_g.nonce, edb_g.balance), (0, U256::from(500u64)));
     }
 
@@ -2558,22 +2558,22 @@ async fn p0c5_storage_wipe_resurrection_eip6780_and_eip161_pruning_end_to_end() 
         edb_bc.flat_state_cache().settle();
         assert_eq!(edb_bc.flat_state_cache().tip(), Some(blk.hash()));
 
-        rocks_bc
+        serial_mpt_bc
             .add_block(decode_fresh_block(blk))
-            .unwrap_or_else(|e| panic!("rocks B{bnum}: {e}"));
-        apply_fork_choice_with_deep_reorg(&rocks_bc, blk.hash(), parent, genesis_hash)
+            .unwrap_or_else(|e| panic!("serial_mpt B{bnum}: {e}"));
+        apply_fork_choice_with_deep_reorg(&serial_mpt_bc, blk.hash(), parent, genesis_hash)
             .await
-            .unwrap_or_else(|e| panic!("rocks FCU B{bnum}: {e}"));
+            .unwrap_or_else(|e| panic!("serial_mpt FCU B{bnum}: {e}"));
 
         let edb_r = edb_store
             .get_receipts_for_block(&blk.hash())
             .await
             .unwrap_or_else(|e| panic!("edb receipts B{bnum}: {e}"));
-        let rocks_r = rocks_store
+        let serial_mpt_r = serial_mpt_store
             .get_receipts_for_block(&blk.hash())
             .await
-            .unwrap_or_else(|e| panic!("rocks receipts B{bnum}: {e}"));
-        assert_eq!(edb_r, rocks_r);
+            .unwrap_or_else(|e| panic!("serial_mpt receipts B{bnum}: {e}"));
+        assert_eq!(edb_r, serial_mpt_r);
         assert_eq!(
             edb_r.len(),
             expected_tx_counts[idx],
@@ -2595,7 +2595,7 @@ async fn p0c5_storage_wipe_resurrection_eip6780_and_eip161_pruning_end_to_end() 
             "B{bnum}: EthrexDB v6 verify_inline_merkle_v2 != block state_root!"
         );
         let (reconstructed, _, _) =
-            independently_reconstruct_state_root(&rocks_store, blk.header.state_root);
+            independently_reconstruct_state_root(&serial_mpt_store, blk.header.state_root);
         assert_eq!(reconstructed, blk.header.state_root);
 
         // Per-block exhaustive storage-map & Yellow Paper storage_root verification!
@@ -2604,7 +2604,7 @@ async fn p0c5_storage_wipe_resurrection_eip6780_and_eip161_pruning_end_to_end() 
                 assert_contract_storage_exact(
                     "B1_w1",
                     &edb_store,
-                    &rocks_store,
+                    &serial_mpt_store,
                     1,
                     blk.header.state_root,
                     WIPE_CONTRACT_1,
@@ -2614,7 +2614,7 @@ async fn p0c5_storage_wipe_resurrection_eip6780_and_eip161_pruning_end_to_end() 
                 assert_contract_storage_exact(
                     "B1_w2",
                     &edb_store,
-                    &rocks_store,
+                    &serial_mpt_store,
                     1,
                     blk.header.state_root,
                     WIPE_CONTRACT_2,
@@ -2624,7 +2624,7 @@ async fn p0c5_storage_wipe_resurrection_eip6780_and_eip161_pruning_end_to_end() 
                 assert_contract_storage_exact(
                     "B1_w16",
                     &edb_store,
-                    &rocks_store,
+                    &serial_mpt_store,
                     1,
                     blk.header.state_root,
                     WIPE_CONTRACT_16,
@@ -2634,7 +2634,7 @@ async fn p0c5_storage_wipe_resurrection_eip6780_and_eip161_pruning_end_to_end() 
                 assert_contract_storage_exact(
                     "B1_w64",
                     &edb_store,
-                    &rocks_store,
+                    &serial_mpt_store,
                     1,
                     blk.header.state_root,
                     WIPE_CONTRACT_64,
@@ -2644,7 +2644,7 @@ async fn p0c5_storage_wipe_resurrection_eip6780_and_eip161_pruning_end_to_end() 
                 assert_contract_storage_exact(
                     "B1_pre_other",
                     &edb_store,
-                    &rocks_store,
+                    &serial_mpt_store,
                     1,
                     blk.header.state_root,
                     EIP6780_PREEXIST_OTHER_ADDR,
@@ -2654,7 +2654,7 @@ async fn p0c5_storage_wipe_resurrection_eip6780_and_eip161_pruning_end_to_end() 
                 assert_contract_storage_exact(
                     "B1_pre_self",
                     &edb_store,
-                    &rocks_store,
+                    &serial_mpt_store,
                     1,
                     blk.header.state_root,
                     EIP6780_PREEXIST_SELF_ADDR,
@@ -2703,10 +2703,10 @@ async fn p0c5_storage_wipe_resurrection_eip6780_and_eip161_pruning_end_to_end() 
                         .get_account_info(1, prefunded)
                         .await
                         .unwrap_or_else(|e| panic!("B1 edb prefunded {prefunded:#x}: {e}"));
-                    let r_info = rocks_store
+                    let r_info = serial_mpt_store
                         .get_account_info(1, prefunded)
                         .await
-                        .unwrap_or_else(|e| panic!("B1 rocks prefunded {prefunded:#x}: {e}"));
+                        .unwrap_or_else(|e| panic!("B1 serial_mpt prefunded {prefunded:#x}: {e}"));
                     assert!(
                         e_info.is_some() && e_info == r_info,
                         "B1: untouched prefunded account {prefunded:#x} must still exist before B2!"
@@ -2719,7 +2719,7 @@ async fn p0c5_storage_wipe_resurrection_eip6780_and_eip161_pruning_end_to_end() 
                 assert_contract_storage_exact(
                     "B2_w1_wiped",
                     &edb_store,
-                    &rocks_store,
+                    &serial_mpt_store,
                     2,
                     blk.header.state_root,
                     WIPE_CONTRACT_1,
@@ -2729,7 +2729,7 @@ async fn p0c5_storage_wipe_resurrection_eip6780_and_eip161_pruning_end_to_end() 
                 assert_contract_storage_exact(
                     "B2_w16_wiped",
                     &edb_store,
-                    &rocks_store,
+                    &serial_mpt_store,
                     2,
                     blk.header.state_root,
                     WIPE_CONTRACT_16,
@@ -2739,7 +2739,7 @@ async fn p0c5_storage_wipe_resurrection_eip6780_and_eip161_pruning_end_to_end() 
                 assert_contract_storage_exact(
                     "B2_w64_wiped",
                     &edb_store,
-                    &rocks_store,
+                    &serial_mpt_store,
                     2,
                     blk.header.state_root,
                     WIPE_CONTRACT_64,
@@ -2750,7 +2750,7 @@ async fn p0c5_storage_wipe_resurrection_eip6780_and_eip161_pruning_end_to_end() 
                 assert_contract_storage_exact(
                     "B2_w2_same_blk_resurrect",
                     &edb_store,
-                    &rocks_store,
+                    &serial_mpt_store,
                     2,
                     blk.header.state_root,
                     WIPE_CONTRACT_2,
@@ -2800,24 +2800,24 @@ async fn p0c5_storage_wipe_resurrection_eip6780_and_eip161_pruning_end_to_end() 
                     "B2: pre-existing prefunded_pruned_child MUST be actively pruned in EthrexDB!"
                 );
                 assert_eq!(
-                    rocks_store
+                    serial_mpt_store
                         .get_account_info(2, prefunded_pruned_child)
                         .await
-                        .unwrap_or_else(|e| panic!("B2 rocks pruned child: {e}")),
+                        .unwrap_or_else(|e| panic!("B2 serial_mpt pruned child: {e}")),
                     None,
-                    "B2: pre-existing prefunded_pruned_child MUST be actively pruned in RocksDB!"
+                    "B2: pre-existing prefunded_pruned_child MUST be actively pruned in in-memory MPT!"
                 );
                 let rev_e = edb_store
                     .get_account_info(2, prefunded_revert_child)
                     .await
                     .unwrap_or_else(|e| panic!("B2 edb revert child: {e}"))
                     .unwrap_or_else(|| panic!("B2: reverted prefunded_revert_child must survive!"));
-                let rev_r = rocks_store
+                let rev_r = serial_mpt_store
                     .get_account_info(2, prefunded_revert_child)
                     .await
-                    .unwrap_or_else(|e| panic!("B2 rocks revert child: {e}"))
+                    .unwrap_or_else(|e| panic!("B2 serial_mpt revert child: {e}"))
                     .unwrap_or_else(|| {
-                        panic!("B2: reverted prefunded_revert_child must survive in RocksDB!")
+                        panic!("B2: reverted prefunded_revert_child must survive in in-memory MPT!")
                     });
                 assert_eq!(rev_e, rev_r);
                 assert_eq!((rev_e.nonce, rev_e.balance), (0, U256::from(500u64)));
@@ -2860,12 +2860,12 @@ async fn p0c5_storage_wipe_resurrection_eip6780_and_eip161_pruning_end_to_end() 
             "EIP-161/6780 account {absent:#x} must be pruned in EthrexDB!"
         );
         assert_eq!(
-            rocks_store
+            serial_mpt_store
                 .get_account_info(3, absent)
                 .await
-                .unwrap_or_else(|e| panic!("rocks absent {absent:#x}: {e}")),
+                .unwrap_or_else(|e| panic!("serial_mpt absent {absent:#x}: {e}")),
             None,
-            "EIP-161/6780 account {absent:#x} must be pruned in RocksDB!"
+            "EIP-161/6780 account {absent:#x} must be pruned in in-memory MPT!"
         );
     }
     let rev_e3 = reopened_edb
@@ -2873,11 +2873,13 @@ async fn p0c5_storage_wipe_resurrection_eip6780_and_eip161_pruning_end_to_end() 
         .await
         .unwrap_or_else(|e| panic!("reopened edb revert child: {e}"))
         .unwrap_or_else(|| panic!("reverted prefunded_revert_child must survive cold reopen!"));
-    let rev_r3 = rocks_store
+    let rev_r3 = serial_mpt_store
         .get_account_info(3, prefunded_revert_child)
         .await
-        .unwrap_or_else(|e| panic!("rocks revert child: {e}"))
-        .unwrap_or_else(|| panic!("reverted prefunded_revert_child must survive in RocksDB!"));
+        .unwrap_or_else(|e| panic!("serial_mpt revert child: {e}"))
+        .unwrap_or_else(|| {
+            panic!("reverted prefunded_revert_child must survive in in-memory MPT!")
+        });
     assert_eq!(rev_e3, rev_r3);
     assert_eq!((rev_e3.nonce, rev_e3.balance), (0, U256::from(500u64)));
 
@@ -2917,7 +2919,7 @@ async fn p0c5_storage_wipe_resurrection_eip6780_and_eip161_pruning_end_to_end() 
     assert_contract_storage_exact(
         "B3_pre_other",
         &reopened_edb,
-        &rocks_store,
+        &serial_mpt_store,
         3,
         b3.header.state_root,
         EIP6780_PREEXIST_OTHER_ADDR,
@@ -2936,7 +2938,7 @@ async fn p0c5_storage_wipe_resurrection_eip6780_and_eip161_pruning_end_to_end() 
     assert_contract_storage_exact(
         "B3_pre_self",
         &reopened_edb,
-        &rocks_store,
+        &serial_mpt_store,
         3,
         b3.header.state_root,
         EIP6780_PREEXIST_SELF_ADDR,
@@ -2948,7 +2950,7 @@ async fn p0c5_storage_wipe_resurrection_eip6780_and_eip161_pruning_end_to_end() 
     assert_contract_storage_exact(
         "B3_w1",
         &reopened_edb,
-        &rocks_store,
+        &serial_mpt_store,
         3,
         b3.header.state_root,
         WIPE_CONTRACT_1,
@@ -2958,7 +2960,7 @@ async fn p0c5_storage_wipe_resurrection_eip6780_and_eip161_pruning_end_to_end() 
     assert_contract_storage_exact(
         "B3_w2",
         &reopened_edb,
-        &rocks_store,
+        &serial_mpt_store,
         3,
         b3.header.state_root,
         WIPE_CONTRACT_2,
@@ -2968,7 +2970,7 @@ async fn p0c5_storage_wipe_resurrection_eip6780_and_eip161_pruning_end_to_end() 
     assert_contract_storage_exact(
         "B3_w16",
         &reopened_edb,
-        &rocks_store,
+        &serial_mpt_store,
         3,
         b3.header.state_root,
         WIPE_CONTRACT_16,
@@ -2978,7 +2980,7 @@ async fn p0c5_storage_wipe_resurrection_eip6780_and_eip161_pruning_end_to_end() 
     assert_contract_storage_exact(
         "B3_w64",
         &reopened_edb,
-        &rocks_store,
+        &serial_mpt_store,
         3,
         b3.header.state_root,
         WIPE_CONTRACT_64,
@@ -3384,7 +3386,7 @@ async fn p0c5_all_tx_types_receipts_bloom_withdrawals_and_eip7685_requests_hash(
     }
 
     let builder_dir = tempfile::tempdir().unwrap_or_else(|e| panic!("builder tempdir: {e}"));
-    let mut builder_store = open_rocksdb_cold_store(builder_dir.path());
+    let mut builder_store = open_memory_cold_store(builder_dir.path());
     builder_store
         .add_initial_state(genesis.clone())
         .await
@@ -3583,7 +3585,7 @@ async fn p0c5_all_tx_types_receipts_bloom_withdrawals_and_eip7685_requests_hash(
         .unwrap_or_else(|e| panic!("b3 build: {e}"))
         .payload;
 
-    // Import all 3 blocks on EthrexDB v6 AND cold sequential RocksDB!
+    // Import all 3 blocks on EthrexDB v6 AND cold sequential in-memory MPT!
     let edb_dir = tempfile::tempdir().unwrap_or_else(|e| panic!("edb tempdir: {e}"));
     let (mut edb_store, _edb_backend) = open_ethrexdb_store(edb_dir.path());
     edb_store
@@ -3592,13 +3594,13 @@ async fn p0c5_all_tx_types_receipts_bloom_withdrawals_and_eip7685_requests_hash(
         .unwrap_or_else(|e| panic!("edb genesis: {e}"));
     let edb_bc = build_optimized_blockchain(edb_store.clone());
 
-    let rocks_dir = tempfile::tempdir().unwrap_or_else(|e| panic!("rocks tempdir: {e}"));
-    let mut rocks_store = open_rocksdb_cold_store(rocks_dir.path());
-    rocks_store
+    let serial_mpt_dir = tempfile::tempdir().unwrap_or_else(|e| panic!("serial_mpt tempdir: {e}"));
+    let mut serial_mpt_store = open_memory_cold_store(serial_mpt_dir.path());
+    serial_mpt_store
         .add_initial_state(genesis.clone())
         .await
-        .unwrap_or_else(|e| panic!("rocks genesis: {e}"));
-    let rocks_bc = build_cold_serial_blockchain(rocks_store.clone());
+        .unwrap_or_else(|e| panic!("serial_mpt genesis: {e}"));
+    let serial_mpt_bc = build_cold_serial_blockchain(serial_mpt_store.clone());
 
     let expected_block_tx_counts = [6usize, 2, 0];
     let expected_block_wd_counts = [3usize, 0, 0];
@@ -3618,12 +3620,12 @@ async fn p0c5_all_tx_types_receipts_bloom_withdrawals_and_eip7685_requests_hash(
             .unwrap_or_else(|e| panic!("roots edb FCU B{bnum}: {e}"));
         edb_bc.flat_state_cache().settle();
 
-        rocks_bc
+        serial_mpt_bc
             .add_block(decode_fresh_block(blk))
-            .unwrap_or_else(|e| panic!("roots rocks B{bnum}: {e}"));
-        apply_fork_choice_with_deep_reorg(&rocks_bc, blk.hash(), parent, genesis_hash)
+            .unwrap_or_else(|e| panic!("roots serial_mpt B{bnum}: {e}"));
+        apply_fork_choice_with_deep_reorg(&serial_mpt_bc, blk.hash(), parent, genesis_hash)
             .await
-            .unwrap_or_else(|e| panic!("roots rocks FCU B{bnum}: {e}"));
+            .unwrap_or_else(|e| panic!("roots serial_mpt FCU B{bnum}: {e}"));
 
         edb_store
             .checkpoint_inline_merkle_v2_through(blk.hash())
@@ -3635,18 +3637,18 @@ async fn p0c5_all_tx_types_receipts_bloom_withdrawals_and_eip7685_requests_hash(
             Some(blk.header.state_root)
         );
         let (reconstructed, _, _) =
-            independently_reconstruct_state_root(&rocks_store, blk.header.state_root);
+            independently_reconstruct_state_root(&serial_mpt_store, blk.header.state_root);
         assert_eq!(reconstructed, blk.header.state_root);
 
         let edb_receipts = edb_store
             .get_receipts_for_block(&blk.hash())
             .await
             .unwrap_or_else(|e| panic!("edb receipts B{bnum}: {e}"));
-        let rocks_receipts = rocks_store
+        let serial_mpt_receipts = serial_mpt_store
             .get_receipts_for_block(&blk.hash())
             .await
-            .unwrap_or_else(|e| panic!("rocks receipts B{bnum}: {e}"));
-        assert_eq!(edb_receipts, rocks_receipts);
+            .unwrap_or_else(|e| panic!("serial_mpt receipts B{bnum}: {e}"));
+        assert_eq!(edb_receipts, serial_mpt_receipts);
         assert_eq!(
             edb_receipts.len(),
             expected_block_tx_counts[idx],
@@ -3794,9 +3796,9 @@ async fn p0c5_all_tx_types_receipts_bloom_withdrawals_and_eip7685_requests_hash(
         "B1 tx 2 inner REVERT_LOG_ADDR must have hit explicit REVERT_MARKER (not OOG)!"
     );
     assert_eq!(
-        rocks_store
+        serial_mpt_store
             .get_storage_at(3, LOG_EMITTER_ADDR, H256::zero())
-            .unwrap_or_else(|e| panic!("rocks log emitter slot 0: {e}")),
+            .unwrap_or_else(|e| panic!("serial_mpt log emitter slot 0: {e}")),
         Some(U256::one())
     );
     // Tx 3: top-level REVERT -> status=0 and 0 logs!
@@ -3920,10 +3922,10 @@ async fn p0c5_all_tx_types_receipts_bloom_withdrawals_and_eip7685_requests_hash(
         .get_account_info(3, senders[6].address)
         .await
         .unwrap_or_else(|e| panic!("pre sender6 edb: {e}"));
-    let pre_sender6_rocks = rocks_store
+    let pre_sender6_rocks = serial_mpt_store
         .get_account_info(3, senders[6].address)
         .await
-        .unwrap_or_else(|e| panic!("pre sender6 rocks: {e}"));
+        .unwrap_or_else(|e| panic!("pre sender6 serial_mpt: {e}"));
     assert!(
         pre_sender6_edb.is_some() && pre_sender6_edb == pre_sender6_rocks,
         "pre-B4 sender6 snapshot must be present and equal on both backends!"
@@ -3974,19 +3976,19 @@ async fn p0c5_all_tx_types_receipts_bloom_withdrawals_and_eip7685_requests_hash(
         ),
         "EthrexDB v6 rejected B4 for wrong reason (expected Invalid deposit request layout): {edb_err:?}"
     );
-    let rocks_err = rocks_bc
+    let serial_mpt_err = serial_mpt_bc
         .add_block(decode_fresh_block(&bad_blk))
-        .expect_err("RocksDB MUST reject malformed EIP-6110 deposit log!");
+        .expect_err("in-memory MPT MUST reject malformed EIP-6110 deposit log!");
     assert!(
         matches!(
-            &rocks_err,
+            &serial_mpt_err,
             ChainError::InvalidBlock(InvalidBlockError::InvalidTransaction(msg))
                 if msg.contains("Invalid deposit request layout")
         ),
-        "RocksDB rejected B4 for wrong reason (expected Invalid deposit request layout): {rocks_err:?}"
+        "in-memory MPT rejected B4 for wrong reason (expected Invalid deposit request layout): {serial_mpt_err:?}"
     );
 
-    // Exhaustive post-rejection state-integrity proof on BOTH EthrexDB v6 AND RocksDB:
+    // Exhaustive post-rejection state-integrity proof on BOTH EthrexDB v6 AND in-memory MPT:
     // FlatStateCache tip, live overlay head, durable head, canonical indices 3 & 4, absent header/body/receipts,
     // and sender[6] unchanged!
     edb_bc.flat_state_cache().settle();
@@ -4011,7 +4013,7 @@ async fn p0c5_all_tx_types_receipts_bloom_withdrawals_and_eip7685_requests_hash(
             .unwrap_or_else(|e| panic!("post-reject verify: {e}")),
         Some(b3.header.state_root)
     );
-    for (store_label, store) in [("ethrexdb", &edb_store), ("rocksdb", &rocks_store)] {
+    for (store_label, store) in [("ethrexdb", &edb_store), ("memory", &serial_mpt_store)] {
         assert_eq!(
             store
                 .get_latest_block_number()
@@ -4060,10 +4062,10 @@ async fn p0c5_all_tx_types_receipts_bloom_withdrawals_and_eip7685_requests_hash(
         pre_sender6_edb
     );
     assert_eq!(
-        rocks_store
+        serial_mpt_store
             .get_account_info(3, senders[6].address)
             .await
-            .unwrap_or_else(|e| panic!("post sender6 rocks: {e}")),
+            .unwrap_or_else(|e| panic!("post sender6 serial_mpt: {e}")),
         pre_sender6_rocks
     );
 
@@ -4092,12 +4094,12 @@ async fn p0c5_all_tx_types_receipts_bloom_withdrawals_and_eip7685_requests_hash(
         .await
         .unwrap_or_else(|e| panic!("valid B4 sibling edb FCU: {e}"));
     edb_bc.flat_state_cache().settle();
-    rocks_bc
+    serial_mpt_bc
         .add_block(decode_fresh_block(&b4_valid))
-        .unwrap_or_else(|e| panic!("valid B4 sibling rocks failed after B4 rejection: {e}"));
-    apply_fork_choice_with_deep_reorg(&rocks_bc, b4_valid.hash(), b3.hash(), genesis_hash)
+        .unwrap_or_else(|e| panic!("valid B4 sibling serial_mpt failed after B4 rejection: {e}"));
+    apply_fork_choice_with_deep_reorg(&serial_mpt_bc, b4_valid.hash(), b3.hash(), genesis_hash)
         .await
-        .unwrap_or_else(|e| panic!("valid B4 sibling rocks FCU: {e}"));
+        .unwrap_or_else(|e| panic!("valid B4 sibling serial_mpt FCU: {e}"));
     edb_store
         .checkpoint_inline_merkle_v2_through(b4_valid.hash())
         .unwrap_or_else(|e| panic!("valid B4 sibling ckpt: {e}"));
@@ -4114,9 +4116,9 @@ async fn p0c5_all_tx_types_receipts_bloom_withdrawals_and_eip7685_requests_hash(
         4
     );
     assert_eq!(
-        rocks_store
+        serial_mpt_store
             .get_latest_block_number()
-            .unwrap_or_else(|e| panic!("rocks height 4: {e}")),
+            .unwrap_or_else(|e| panic!("serial_mpt height 4: {e}")),
         4
     );
 }

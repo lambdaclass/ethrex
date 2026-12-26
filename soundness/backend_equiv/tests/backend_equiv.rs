@@ -3,10 +3,10 @@
 //! Cross-backend metamorphic equivalence tests (`P0.G2`).
 //!
 //! Proves bit-for-bit consensus equivalence across:
-//!   1. `EngineType::RocksDB`
-//!   2. `EngineType::EthrexDbHybrid` (Format v6)
-//!   3. `EngineType::EthrexDbHybrid` after clean shutdown & cold restart
-//!   4. `EngineType::EthrexDbHybrid` after live multi-block reorg (`A1 -> A2` -> `B1 -> B2 -> B3`)
+//!   1. `EngineType::InMemory`
+//!   2. `EngineType::EthrexDbPureRust` (Format v6)
+//!   3. `EngineType::EthrexDbPureRust` after clean shutdown & cold restart
+//!   4. `EngineType::EthrexDbPureRust` after live multi-block reorg (`A1 -> A2` -> `B1 -> B2 -> B3`)
 //!   5. `build_payload` (`StateBranch` preview + competing candidate isolation)
 //!   6. `generate_witness_for_blocks` + `ethrex_guest_program::l1::validate_blocks_statelessly`
 //!      (including negative 1-bit `state_root` mutation sensitivity)
@@ -78,7 +78,7 @@ struct CrossBackendSnapshot {
 
 fn small_store_config() -> StoreConfig {
     StoreConfig {
-        rocksdb_block_cache_size: 32 * 1024 * 1024,
+        history_cache_size: 32 * 1024 * 1024,
         ..Default::default()
     }
 }
@@ -717,8 +717,8 @@ fn seal_canonical_tip(store: &Store) {
 }
 
 /// 6-way Cross-Backend Metamorphic Equivalence Suite (`P0.G2`):
-///   1. RocksDB execution (`EngineType::RocksDB`)
-///   2. EthrexDB v6 execution (`EngineType::EthrexDbHybrid`)
+///   1. in-memory MPT execution (`EngineType::InMemory`)
+///   2. EthrexDB v6 execution (`EngineType::EthrexDbPureRust`)
 ///   3. EthrexDB v6 after clean shutdown & cold restart + follow-up block B3
 ///   4. EthrexDB v6 after live multi-block reorg (`A1 -> A2` -> `B1 -> B2 -> B3`)
 ///   5. `build_payload` (`StateBranch` preview) + competing-candidate isolation
@@ -728,38 +728,40 @@ fn seal_canonical_tip(store: &Store) {
 async fn six_way_cross_backend_metamorphic_equivalence_prague() {
     let corpus = build_prague_three_block_and_fork_corpus().await;
 
-    // --- 1. Reference: RocksDB execution across B1 -> B2 -> B3 ---
-    let rocks_dir = tempfile::tempdir().unwrap_or_else(|e| panic!("rocks tempdir: {e}"));
-    let mut rocks_store =
-        Store::new_with_config(rocks_dir.path(), EngineType::RocksDB, small_store_config())
-            .unwrap_or_else(|e| panic!("open RocksDB: {e}"));
-    rocks_store
+    // --- 1. Reference: in-memory MPT execution across B1 -> B2 -> B3 ---
+    let serial_mpt_dir = tempfile::tempdir().unwrap_or_else(|e| panic!("serial_mpt tempdir: {e}"));
+    let mut serial_mpt_store = Store::new_with_config(
+        serial_mpt_dir.path(),
+        EngineType::InMemory,
+        small_store_config(),
+    )
+    .unwrap_or_else(|e| panic!("open in-memory MPT: {e}"));
+    serial_mpt_store
         .add_initial_state(corpus.genesis.clone())
         .await
-        .unwrap_or_else(|e| panic!("init RocksDB: {e}"));
-    let genesis_hash = rocks_store
+        .unwrap_or_else(|e| panic!("init in-memory MPT: {e}"));
+    let genesis_hash = serial_mpt_store
         .get_block_header(0)
         .unwrap_or_else(|e| panic!("read genesis: {e}"))
         .unwrap_or_else(|| panic!("missing genesis"))
         .hash();
-    let rocks_bc = Blockchain::default_with_store(rocks_store.clone()).with_flat_state_cache(
-        FlatStateCacheBudget {
+    let serial_mpt_bc = Blockchain::default_with_store(serial_mpt_store.clone())
+        .with_flat_state_cache(FlatStateCacheBudget {
             slot_bytes: 8 << 20,
             account_bytes: 8 << 20,
-        },
-    );
+        });
 
-    let mut rocks_snaps = Vec::with_capacity(3);
+    let mut serial_mpt_snaps = Vec::with_capacity(3);
     for blk in [&corpus.b1, &corpus.b2, &corpus.b3] {
-        rocks_bc
+        serial_mpt_bc
             .add_block_pipeline(blk.clone(), None)
-            .unwrap_or_else(|e| panic!("RocksDB import block {}: {e}", blk.header.number));
-        apply_fork_choice_with_deep_reorg(&rocks_bc, blk.hash(), genesis_hash, genesis_hash)
+            .unwrap_or_else(|e| panic!("in-memory MPT import block {}: {e}", blk.header.number));
+        apply_fork_choice_with_deep_reorg(&serial_mpt_bc, blk.hash(), genesis_hash, genesis_hash)
             .await
-            .unwrap_or_else(|e| panic!("RocksDB FCU block {}: {e}", blk.header.number));
-        rocks_snaps.push(
+            .unwrap_or_else(|e| panic!("in-memory MPT FCU block {}: {e}", blk.header.number));
+        serial_mpt_snaps.push(
             capture_snapshot(
-                &rocks_store,
+                &serial_mpt_store,
                 blk,
                 &corpus.watched_accounts,
                 &corpus.watched_slots,
@@ -770,7 +772,7 @@ async fn six_way_cross_backend_metamorphic_equivalence_prague() {
 
     // Ground-truth semantic checks so tests can never pass vacuously.
     // B1 tx 2 is an intentional top-level revert; every other transaction in B1, B2, and B3 MUST succeed.
-    for (idx, snap) in rocks_snaps.iter().enumerate() {
+    for (idx, snap) in serial_mpt_snaps.iter().enumerate() {
         assert!(
             !snap.receipts.is_empty(),
             "block {} must contain transactions",
@@ -788,31 +790,31 @@ async fn six_way_cross_backend_metamorphic_equivalence_prague() {
         }
     }
     assert_eq!(
-        rocks_snaps[0].storage[&(STORAGE_RW_ADDR, H256::from_low_u64_be(8))],
+        serial_mpt_snaps[0].storage[&(STORAGE_RW_ADDR, H256::from_low_u64_be(8))],
         Some(U256::from(0x55u64))
     );
     assert_eq!(
-        rocks_snaps[1].storage[&(STORAGE_RW_ADDR, H256::from_low_u64_be(8))],
+        serial_mpt_snaps[1].storage[&(STORAGE_RW_ADDR, H256::from_low_u64_be(8))],
         None,
         "B2 must clear slot 8 to zero"
     );
     assert_eq!(
-        rocks_snaps[2].storage[&(STORAGE_RW_ADDR, H256::from_low_u64_be(8))],
+        serial_mpt_snaps[2].storage[&(STORAGE_RW_ADDR, H256::from_low_u64_be(8))],
         Some(U256::from(0xbeefu64)),
         "B3 must recreate previously cleared slot 8"
     );
     assert_eq!(
-        rocks_snaps[0].storage[&(CODE_FACTORY_ADDR, H256::from_low_u64_be(1))],
+        serial_mpt_snaps[0].storage[&(CODE_FACTORY_ADDR, H256::from_low_u64_be(1))],
         Some(U256::from(deployed_child_runtime_code().len() as u64)),
         "B1 must deploy child contract with exact runtime bytecode length"
     );
     assert_eq!(
-        rocks_snaps[0].storage[&(corpus.delegated_eoa, H256::from_low_u64_be(9))],
+        serial_mpt_snaps[0].storage[&(corpus.delegated_eoa, H256::from_low_u64_be(9))],
         Some(U256::from(0x7702u64)),
         "B1 EIP-7702 delegation must execute SSTORE in delegated EOA storage"
     );
     // Explicit EIP-7702 authority nonce & code_hash lifecycle across B1 -> B2 -> B3:
-    let b1_auth = rocks_snaps[0].accounts[&corpus.delegated_eoa]
+    let b1_auth = serial_mpt_snaps[0].accounts[&corpus.delegated_eoa]
         .as_ref()
         .unwrap_or_else(|| panic!("B1 delegated_eoa missing"));
     assert_eq!(b1_auth.nonce, 1, "B1 authority nonce must increment to 1");
@@ -820,7 +822,7 @@ async fn six_way_cross_backend_metamorphic_equivalence_prague() {
         b1_auth.code_hash, corpus.delegation_code_hash,
         "B1 authority must carry EIP-7702 delegation code_hash"
     );
-    let b2_auth = rocks_snaps[1].accounts[&corpus.delegated_eoa]
+    let b2_auth = serial_mpt_snaps[1].accounts[&corpus.delegated_eoa]
         .as_ref()
         .unwrap_or_else(|| panic!("B2 delegated_eoa missing"));
     assert_eq!(b2_auth.nonce, 1, "B2 authority nonce must remain 1");
@@ -829,18 +831,18 @@ async fn six_way_cross_backend_metamorphic_equivalence_prague() {
         "B2 authority must keep EIP-7702 delegation code_hash"
     );
     assert_eq!(
-        rocks_snaps[1].storage[&(CODE_FACTORY_ADDR, H256::from_low_u64_be(3))],
+        serial_mpt_snaps[1].storage[&(CODE_FACTORY_ADDR, H256::from_low_u64_be(3))],
         Some(U256::from(23u64)),
         "B2 final probe of delegated_eoa must record EXTCODESIZE == 23"
     );
     assert_eq!(
-        rocks_snaps[1].storage[&(CODE_FACTORY_ADDR, H256::from_low_u64_be(4))],
+        serial_mpt_snaps[1].storage[&(CODE_FACTORY_ADDR, H256::from_low_u64_be(4))],
         Some(U256::from_big_endian(
             corpus.delegation_code_hash.as_bytes()
         )),
         "B2 final probe of delegated_eoa must record EXTCODEHASH == delegation_code_hash"
     );
-    let b3_auth = rocks_snaps[2].accounts[&corpus.delegated_eoa]
+    let b3_auth = serial_mpt_snaps[2].accounts[&corpus.delegated_eoa]
         .as_ref()
         .unwrap_or_else(|| panic!("B3 delegated_eoa missing"));
     assert_eq!(
@@ -852,12 +854,12 @@ async fn six_way_cross_backend_metamorphic_equivalence_prague() {
         "B3 clearing authorization must restore EMPTY_KECCAK_HASH on authority"
     );
     assert_eq!(
-        rocks_snaps[2].storage[&(CODE_FACTORY_ADDR, H256::from_low_u64_be(3))],
+        serial_mpt_snaps[2].storage[&(CODE_FACTORY_ADDR, H256::from_low_u64_be(3))],
         None,
         "B3 clearing EIP-7702 delegation must transition factory slot 3 from 23 -> 0"
     );
     assert_eq!(
-        rocks_snaps[2].storage[&(CODE_FACTORY_ADDR, H256::from_low_u64_be(4))],
+        serial_mpt_snaps[2].storage[&(CODE_FACTORY_ADDR, H256::from_low_u64_be(4))],
         Some(U256::from_big_endian(EMPTY_KECCAK_HASH.as_bytes())),
         "B3 clearing EIP-7702 delegation must transition factory slot 4 to EMPTY_KECCAK_HASH (funded cleared EOA != nonexistent)"
     );
@@ -869,7 +871,7 @@ async fn six_way_cross_backend_metamorphic_equivalence_prague() {
     {
         let mut edb_store = Store::new_with_config(
             edb_dir.path(),
-            EngineType::EthrexDbHybrid,
+            EngineType::EthrexDbPureRust,
             small_store_config(),
         )
         .unwrap_or_else(|e| panic!("open EthrexDbHybrid: {e}"));
@@ -894,7 +896,10 @@ async fn six_way_cross_backend_metamorphic_equivalence_prague() {
             &corpus.watched_slots,
         )
         .await;
-        assert_eq!(edb_snap_b1, rocks_snaps[0], "EthrexDB B1 != RocksDB B1");
+        assert_eq!(
+            edb_snap_b1, serial_mpt_snaps[0],
+            "EthrexDB B1 != in-memory MPT B1"
+        );
 
         // --- 5. Competing build_payload (P1-11 StateBranch) isolation on B1 ---
         let expected_b1_head = Some((1, corpus.b1.hash(), corpus.b1.header.state_root));
@@ -960,7 +965,7 @@ async fn six_way_cross_backend_metamorphic_equivalence_prague() {
                 &corpus.watched_slots,
             )
             .await,
-            rocks_snaps[0],
+            serial_mpt_snaps[0],
             "discarded competing build_payload leaked mutations into B1 state"
         );
         assert_eq!(
@@ -997,7 +1002,7 @@ async fn six_way_cross_backend_metamorphic_equivalence_prague() {
                 &corpus.watched_slots,
             )
             .await,
-            rocks_snaps[0],
+            serial_mpt_snaps[0],
             "canonical build_payload preview leaked mutations into B1 before import"
         );
         assert_eq!(
@@ -1041,7 +1046,10 @@ async fn six_way_cross_backend_metamorphic_equivalence_prague() {
             &corpus.watched_slots,
         )
         .await;
-        assert_eq!(edb_snap_b2, rocks_snaps[1], "EthrexDB B2 != RocksDB B2");
+        assert_eq!(
+            edb_snap_b2, serial_mpt_snaps[1],
+            "EthrexDB B2 != in-memory MPT B2"
+        );
         assert_eq!(edb_store.ira_pin_counts(), (0, 0));
 
         // --- 6a. Stateless witness validation on EthrexDB B1 & built B2 ---
@@ -1070,7 +1078,7 @@ async fn six_way_cross_backend_metamorphic_equivalence_prague() {
     {
         let mut reopened_edb = Store::new_with_config(
             edb_dir.path(),
-            EngineType::EthrexDbHybrid,
+            EngineType::EthrexDbPureRust,
             small_store_config(),
         )
         .unwrap_or_else(|e| panic!("reopen EthrexDbHybrid after shutdown: {e}"));
@@ -1095,8 +1103,8 @@ async fn six_way_cross_backend_metamorphic_equivalence_prague() {
         )
         .await;
         assert_eq!(
-            reopened_snap_b2, rocks_snaps[1],
-            "reopened EthrexDB B2 state != RocksDB B2"
+            reopened_snap_b2, serial_mpt_snaps[1],
+            "reopened EthrexDB B2 state != in-memory MPT B2"
         );
         let expected_codes = corpus.expected_code_refs();
         assert_ethrexdb_code_slab_attached(
@@ -1105,9 +1113,9 @@ async fn six_way_cross_backend_metamorphic_equivalence_prague() {
             &reopened_edb,
         );
         assert_code_and_metadata_parity(
-            "reopened EthrexDB vs RocksDB after B2",
+            "reopened EthrexDB vs in-memory MPT after B2",
             &reopened_edb,
-            &rocks_store,
+            &serial_mpt_store,
             &expected_codes,
             &[ABSENT_CODE_HASH],
         );
@@ -1132,19 +1140,19 @@ async fn six_way_cross_backend_metamorphic_equivalence_prague() {
         )
         .await;
         assert_eq!(
-            reopened_snap_b3, rocks_snaps[2],
-            "reopened EthrexDB B3 != RocksDB B3"
+            reopened_snap_b3, serial_mpt_snaps[2],
+            "reopened EthrexDB B3 != in-memory MPT B3"
         );
         assert_code_and_metadata_parity(
-            "reopened EthrexDB vs RocksDB after B3",
+            "reopened EthrexDB vs in-memory MPT after B3",
             &reopened_edb,
-            &rocks_store,
+            &serial_mpt_store,
             &expected_codes,
             &[ABSENT_CODE_HASH],
         );
         assert_eq!(reopened_edb.ira_pin_counts(), (0, 0));
 
-        // --- 6b. Stateless witness validation on reopened B3 + RocksDB full 3-block batch ---
+        // --- 6b. Stateless witness validation on reopened B3 + in-memory MPT full 3-block batch ---
         assert_stateless_validation_and_negative_probe(
             "Reopened EthrexDB B3",
             &reopened_bc,
@@ -1152,8 +1160,8 @@ async fn six_way_cross_backend_metamorphic_equivalence_prague() {
         )
         .await;
         assert_stateless_validation_and_negative_probe(
-            "RocksDB full batch [B1, B2, B3]",
-            &rocks_bc,
+            "in-memory MPT full batch [B1, B2, B3]",
+            &serial_mpt_bc,
             &[corpus.b1.clone(), corpus.b2.clone(), corpus.b3.clone()],
         )
         .await;
@@ -1170,7 +1178,7 @@ async fn six_way_cross_backend_metamorphic_equivalence_prague() {
         let reorg_dir = tempfile::tempdir().unwrap_or_else(|e| panic!("reorg tempdir: {e}"));
         let mut reorg_edb = Store::new_with_config(
             reorg_dir.path(),
-            EngineType::EthrexDbHybrid,
+            EngineType::EthrexDbPureRust,
             small_store_config(),
         )
         .unwrap_or_else(|e| panic!("open reorg EthrexDbHybrid: {e}"));
@@ -1247,8 +1255,8 @@ async fn six_way_cross_backend_metamorphic_equivalence_prague() {
         )
         .await;
         assert_eq!(
-            reorg_snap_b3, rocks_snaps[2],
-            "post-reorg EthrexDB B3 != RocksDB B3"
+            reorg_snap_b3, serial_mpt_snaps[2],
+            "post-reorg EthrexDB B3 != in-memory MPT B3"
         );
         assert_eq!(
             reorg_snap_b3.storage[&(STORAGE_RW_ADDR, H256::from_low_u64_be(99))],
@@ -1262,9 +1270,9 @@ async fn six_way_cross_backend_metamorphic_equivalence_prague() {
             &reorg_edb,
         );
         assert_code_and_metadata_parity(
-            "post-reorg EthrexDB vs RocksDB after B3",
+            "post-reorg EthrexDB vs in-memory MPT after B3",
             &reorg_edb,
-            &rocks_store,
+            &serial_mpt_store,
             &expected_codes,
             &[ABSENT_CODE_HASH],
         );
@@ -1285,43 +1293,43 @@ async fn six_way_cross_backend_metamorphic_equivalence_prague() {
             .unwrap_or_else(|e| panic!("reorg EthrexDB shutdown: {e}"));
     }
 
-    drop(rocks_bc);
-    rocks_store
+    drop(serial_mpt_bc);
+    serial_mpt_store
         .shutdown()
         .await
-        .unwrap_or_else(|e| panic!("RocksDB shutdown: {e}"));
+        .unwrap_or_else(|e| panic!("in-memory MPT shutdown: {e}"));
 }
 
 /// Verifies `IraReadArena` forced OFF vs forced ON + `CodeSlab` `ACCOUNT_CODE_METADATA` parity
-/// against RocksDB across multi-tx Prague blocks (including fresh contract deployment, EIP-7702
+/// against in-memory MPT across multi-tx Prague blocks (including fresh contract deployment, EIP-7702
 /// delegation, `EXTCODESIZE`/`EXTCODEHASH` probes, storage clears/recreates, and cold restart),
 /// plus non-vacuous Ira activity and `(0, 0)` pin leak checks.
 #[tokio::test]
 async fn ira_read_arena_on_vs_off_and_codeslab_metadata_parity_on_ethrexdb() {
     let corpus = build_prague_three_block_and_fork_corpus().await;
 
-    let dir_rocks = tempfile::tempdir().unwrap_or_else(|e| panic!("rocks tempdir: {e}"));
+    let dir_rocks = tempfile::tempdir().unwrap_or_else(|e| panic!("serial_mpt tempdir: {e}"));
     let dir_off = tempfile::tempdir().unwrap_or_else(|e| panic!("ira-off tempdir: {e}"));
     let dir_on = tempfile::tempdir().unwrap_or_else(|e| panic!("ira-on tempdir: {e}"));
 
     let mut store_rocks =
-        Store::new_with_config(dir_rocks.path(), EngineType::RocksDB, small_store_config())
-            .unwrap_or_else(|e| panic!("open RocksDB: {e}"));
+        Store::new_with_config(dir_rocks.path(), EngineType::InMemory, small_store_config())
+            .unwrap_or_else(|e| panic!("open in-memory MPT: {e}"));
     let mut store_off = Store::new_with_config(
         dir_off.path(),
-        EngineType::EthrexDbHybrid,
+        EngineType::EthrexDbPureRust,
         small_store_config(),
     )
     .unwrap_or_else(|e| panic!("open EthrexDB Ira-OFF: {e}"));
     let mut store_on = Store::new_with_config(
         dir_on.path(),
-        EngineType::EthrexDbHybrid,
+        EngineType::EthrexDbPureRust,
         small_store_config(),
     )
     .unwrap_or_else(|e| panic!("open EthrexDB Ira-ON: {e}"));
 
     for (name, s) in [
-        ("rocks", &mut store_rocks),
+        ("serial_mpt", &mut store_rocks),
         ("ira_off", &mut store_off),
         ("ira_on", &mut store_on),
     ] {
@@ -1346,7 +1354,7 @@ async fn ira_read_arena_on_vs_off_and_codeslab_metadata_parity_on_ethrexdb() {
 
     for blk in [&corpus.b1, &corpus.b2, &corpus.b3] {
         for (name, bc) in [
-            ("rocks", &bc_rocks),
+            ("serial_mpt", &bc_rocks),
             ("ira_off", &bc_off),
             ("ira_on", &bc_on),
         ] {
@@ -1381,7 +1389,7 @@ async fn ira_read_arena_on_vs_off_and_codeslab_metadata_parity_on_ethrexdb() {
 
         assert_eq!(
             snap_off, snap_rocks,
-            "Ira-OFF != RocksDB at block {}",
+            "Ira-OFF != in-memory MPT at block {}",
             blk.header.number
         );
         assert_eq!(
@@ -1391,7 +1399,7 @@ async fn ira_read_arena_on_vs_off_and_codeslab_metadata_parity_on_ethrexdb() {
         );
         let expected_codes = corpus.expected_code_refs();
         assert_code_and_metadata_parity(
-            "Ira-ON vs RocksDB",
+            "Ira-ON vs in-memory MPT",
             &store_on,
             &store_rocks,
             &expected_codes,
@@ -1561,7 +1569,7 @@ async fn ira_read_arena_on_vs_off_and_codeslab_metadata_parity_on_ethrexdb() {
 
     let mut reopened_on = Store::new_with_config(
         dir_on.path(),
-        EngineType::EthrexDbHybrid,
+        EngineType::EthrexDbPureRust,
         small_store_config(),
     )
     .unwrap_or_else(|e| panic!("reopen store_on: {e}"));
@@ -1576,7 +1584,7 @@ async fn ira_read_arena_on_vs_off_and_codeslab_metadata_parity_on_ethrexdb() {
     );
     let expected_codes = corpus.expected_code_refs();
     assert_code_and_metadata_parity(
-        "cold-reopened EthrexDB CodeSlab vs RocksDB",
+        "cold-reopened EthrexDB CodeSlab vs in-memory MPT",
         &reopened_on,
         &store_rocks,
         &expected_codes,
@@ -1613,10 +1621,10 @@ async fn ira_read_arena_on_vs_off_and_codeslab_metadata_parity_on_ethrexdb() {
 }
 
 /// Verifies Amsterdam fork parallel BAL execution (`add_block_pipeline_bal`) produces bit-identical
-/// headers, BAL hashes, receipts, accounts, and storage across `EngineType::RocksDB` and
-/// `EngineType::EthrexDbHybrid`, and passes `validate_blocks_statelessly`.
+/// headers, BAL hashes, receipts, accounts, and storage across `EngineType::InMemory` and
+/// `EngineType::EthrexDbPureRust`, and passes `validate_blocks_statelessly`.
 #[tokio::test]
-async fn ethrexdb_amsterdam_bal_pipeline_matches_rocksdb_and_stateless_guest() {
+async fn ethrexdb_amsterdam_bal_pipeline_matches_memory_and_stateless_guest() {
     let s0 = TestAccount::from_seed_byte(1);
     let s1 = TestAccount::from_seed_byte(2);
     let s2 = TestAccount::from_seed_byte(3);
@@ -1646,33 +1654,36 @@ async fn ethrexdb_amsterdam_bal_pipeline_matches_rocksdb_and_stateless_guest() {
         (TRANSIENT_BOX_ADDR, H256::from_low_u64_be(1)),
     ];
 
-    let rocks_dir = tempfile::tempdir().unwrap_or_else(|e| panic!("rocks tempdir: {e}"));
+    let serial_mpt_dir = tempfile::tempdir().unwrap_or_else(|e| panic!("serial_mpt tempdir: {e}"));
     let edb_dir = tempfile::tempdir().unwrap_or_else(|e| panic!("edb tempdir: {e}"));
-    let mut rocks_store =
-        Store::new_with_config(rocks_dir.path(), EngineType::RocksDB, small_store_config())
-            .unwrap_or_else(|e| panic!("open RocksDB: {e}"));
+    let mut serial_mpt_store = Store::new_with_config(
+        serial_mpt_dir.path(),
+        EngineType::InMemory,
+        small_store_config(),
+    )
+    .unwrap_or_else(|e| panic!("open in-memory MPT: {e}"));
     let mut edb_store = Store::new_with_config(
         edb_dir.path(),
-        EngineType::EthrexDbHybrid,
+        EngineType::EthrexDbPureRust,
         small_store_config(),
     )
     .unwrap_or_else(|e| panic!("open EthrexDbHybrid: {e}"));
-    rocks_store
+    serial_mpt_store
         .add_initial_state(genesis.clone())
         .await
-        .unwrap_or_else(|e| panic!("init RocksDB: {e}"));
+        .unwrap_or_else(|e| panic!("init in-memory MPT: {e}"));
     edb_store
         .add_initial_state(genesis)
         .await
         .unwrap_or_else(|e| panic!("init EthrexDB: {e}"));
 
-    let genesis_hash = rocks_store
+    let genesis_hash = serial_mpt_store
         .get_block_header(0)
         .unwrap_or_else(|e| panic!("read genesis: {e}"))
         .unwrap_or_else(|| panic!("missing genesis"))
         .hash();
 
-    let rocks_bc = Blockchain::default_with_store(rocks_store.clone());
+    let serial_mpt_bc = Blockchain::default_with_store(serial_mpt_store.clone());
     let edb_bc = Blockchain::default_with_store(edb_store.clone());
 
     let bal_n = bal_n.unwrap_or_else(|| {
@@ -1698,17 +1709,17 @@ async fn ethrexdb_amsterdam_bal_pipeline_matches_rocksdb_and_stateless_guest() {
 
         // `add_block_pipeline_bal` returns `Ok(None)` strictly on the parallel BAL execution path
         // (sequential fallback returns `Ok(Some(bal))`).
-        let rocks_ret = rocks_bc
+        let serial_mpt_ret = serial_mpt_bc
             .add_block_pipeline_bal(blk.clone(), Some(Arc::new(expected_bal.clone())))
-            .unwrap_or_else(|e| panic!("RocksDB BAL block {}: {e}", blk.header.number));
+            .unwrap_or_else(|e| panic!("in-memory MPT BAL block {}: {e}", blk.header.number));
         assert!(
-            rocks_ret.is_none(),
-            "RocksDB Amsterdam block {} fell back to sequential execution instead of parallel BAL",
+            serial_mpt_ret.is_none(),
+            "in-memory MPT Amsterdam block {} fell back to sequential execution instead of parallel BAL",
             blk.header.number
         );
-        apply_fork_choice_with_deep_reorg(&rocks_bc, blk.hash(), genesis_hash, genesis_hash)
+        apply_fork_choice_with_deep_reorg(&serial_mpt_bc, blk.hash(), genesis_hash, genesis_hash)
             .await
-            .unwrap_or_else(|e| panic!("RocksDB FCU block {}: {e}", blk.header.number));
+            .unwrap_or_else(|e| panic!("in-memory MPT FCU block {}: {e}", blk.header.number));
 
         let edb_ret = edb_bc
             .add_block_pipeline_bal(blk.clone(), Some(Arc::new(expected_bal.clone())))
@@ -1722,31 +1733,42 @@ async fn ethrexdb_amsterdam_bal_pipeline_matches_rocksdb_and_stateless_guest() {
             .await
             .unwrap_or_else(|e| panic!("EthrexDB FCU block {}: {e}", blk.header.number));
 
-        let snap_r = capture_snapshot(&rocks_store, blk, &watched_accounts, &watched_slots).await;
+        let snap_r =
+            capture_snapshot(&serial_mpt_store, blk, &watched_accounts, &watched_slots).await;
         let snap_e = capture_snapshot(&edb_store, blk, &watched_accounts, &watched_slots).await;
         assert_eq!(
             snap_e, snap_r,
-            "Amsterdam BAL EthrexDB != RocksDB at block {}",
+            "Amsterdam BAL EthrexDB != in-memory MPT at block {}",
             blk.header.number
         );
 
-        let persisted_bal_r = rocks_store
+        let persisted_bal_r = serial_mpt_store
             .get_block_access_list(blk.hash())
-            .unwrap_or_else(|e| panic!("read RocksDB persisted BAL {}: {e}", blk.header.number))
-            .unwrap_or_else(|| panic!("RocksDB missing persisted BAL at {}", blk.header.number));
+            .unwrap_or_else(|e| {
+                panic!(
+                    "read in-memory MPT persisted BAL {}: {e}",
+                    blk.header.number
+                )
+            })
+            .unwrap_or_else(|| {
+                panic!(
+                    "in-memory MPT missing persisted BAL at {}",
+                    blk.header.number
+                )
+            });
         let persisted_bal_e = edb_store
             .get_block_access_list(blk.hash())
             .unwrap_or_else(|e| panic!("read EthrexDB persisted BAL {}: {e}", blk.header.number))
             .unwrap_or_else(|| panic!("EthrexDB missing persisted BAL at {}", blk.header.number));
         persisted_bal_r
             .validate_ordering()
-            .unwrap_or_else(|e| panic!("RocksDB persisted BAL ordering violation: {e}"));
+            .unwrap_or_else(|e| panic!("in-memory MPT persisted BAL ordering violation: {e}"));
         persisted_bal_e
             .validate_ordering()
             .unwrap_or_else(|e| panic!("EthrexDB persisted BAL ordering violation: {e}"));
         assert_eq!(
             persisted_bal_e, persisted_bal_r,
-            "persisted BAL contents diverged between EthrexDB and RocksDB at block {}",
+            "persisted BAL contents diverged between EthrexDB and in-memory MPT at block {}",
             blk.header.number
         );
         assert_eq!(
@@ -1771,18 +1793,18 @@ async fn ethrexdb_amsterdam_bal_pipeline_matches_rocksdb_and_stateless_guest() {
     .await;
 
     drop(edb_bc);
-    drop(rocks_bc);
+    drop(serial_mpt_bc);
     edb_store
         .shutdown()
         .await
         .unwrap_or_else(|e| panic!("shutdown EthrexDB: {e}"));
-    rocks_store
+    serial_mpt_store
         .shutdown()
         .await
-        .unwrap_or_else(|e| panic!("shutdown RocksDB: {e}"));
+        .unwrap_or_else(|e| panic!("shutdown in-memory MPT: {e}"));
 }
 
-/// Negative soundness gate: both `EngineType::RocksDB` and `EngineType::EthrexDbHybrid` MUST
+/// Negative soundness gate: both `EngineType::InMemory` and `EngineType::EthrexDbPureRust` MUST
 /// reject a 1-bit-corrupted `state_root` with `InvalidBlockError::StateRootMismatch` while leaving
 /// canonical state, Ira pin accounting, and subsequent valid execution untouched.
 #[tokio::test]
@@ -1810,8 +1832,8 @@ async fn ethrexdb_rejects_corrupted_state_root_and_preserves_canonical_state() {
     );
 
     for (label, engine) in [
-        ("RocksDB", EngineType::RocksDB),
-        ("EthrexDbHybrid", EngineType::EthrexDbHybrid),
+        ("in-memory MPT", EngineType::InMemory),
+        ("EthrexDbHybrid", EngineType::EthrexDbPureRust),
     ] {
         let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{label} tempdir: {e}"));
         let mut store = Store::new_with_config(dir.path(), engine, small_store_config())
@@ -1857,7 +1879,7 @@ async fn ethrexdb_rejects_corrupted_state_root_and_preserves_canonical_state() {
         );
         // Verify rejection rolled back speculative head & published zero artifacts BEFORE any
         // subsequent valid block retry could mask it.
-        if engine == EngineType::EthrexDbHybrid {
+        if engine == EngineType::EthrexDbPureRust {
             assert_eq!(
                 store.inline_merkle_v2_head_block(),
                 Some((1, corpus.b1.hash(), corpus.b1.header.state_root)),

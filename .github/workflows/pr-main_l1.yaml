@@ -159,7 +159,7 @@ jobs:
 
       # Crash-point matrix: each row aborts a child process at one storage write,
       # reopens the datadir as the node boots, and checks it with the checker above.
-      # About 15 s once built; the rows that hit known recovery bugs are ignored.
+      # The ignored child dispatcher is launched by the matrix itself.
       - name: Run storage crash matrix
         run: cargo test -p ethrex --test storage_crash_matrix
 
