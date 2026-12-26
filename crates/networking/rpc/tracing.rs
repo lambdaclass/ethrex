@@ -1463,7 +1463,7 @@ mod tests {
     use super::*;
     use crate::rpc::{dispatch_public_request, map_http_requests};
     use crate::test_utils::{TEST_GENESIS, context_without_p2p};
-    use crate::utils::RpcRequest;
+    use crate::utils::{RpcErrorMetadata, RpcRequest};
     use bytes::Bytes;
     use ethrex_common::{
         Address, U256,
@@ -2449,5 +2449,34 @@ mod tests {
                 Err(RpcErr::BadParams(_))
             ));
         }
+    }
+
+    /// The shared `BlockOverrides` schema requires a client that knows `difficulty` to
+    /// reject it with -32602 for a block after the merge, where the field has no meaning.
+    #[tokio::test]
+    async fn difficulty_override_after_the_merge_is_refused() {
+        let (store, _) = store().await;
+        let context = context_without_p2p(store);
+        let call = json!({"from": format!("{:#x}", sender()), "to": format!("{SLOTS:#x}")});
+        let config = json!({"tracer": "callTracer", "blockOverrides": {"difficulty": "0x1"}});
+        let req = request("debug_traceCall", json!([call, "0x1", config]));
+        let err = map_http_requests(&req, context.clone())
+            .await
+            .expect_err("a post-merge difficulty override must be refused");
+        let message = err.to_string();
+        assert!(
+            message.contains("difficulty"),
+            "the refusal should name the field, got: {message}"
+        );
+        assert_eq!(RpcErrorMetadata::from(err).code, -32602);
+
+        // The same call without the override traces, so the refusal is the override's.
+        let req = request(
+            "debug_traceCall",
+            json!([call, "0x1", {"tracer": "callTracer"}]),
+        );
+        map_http_requests(&req, context.clone())
+            .await
+            .expect("the call itself should trace");
     }
 }
