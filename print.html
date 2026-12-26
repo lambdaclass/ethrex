@@ -35,10 +35,10 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-41d313ae.js";
+            window.path_to_searchindex_js = "searchindex-fc9721ea.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="toc-7c02fb01.js"></script>
+        <script src="toc-964adcf2.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -2270,6 +2270,120 @@ ethrex-rpc-replica \
 </ul>
 <h3 id="stage-2-planned-in-ethrexdb--live-single-directory-cow-reader-epochs"><a class="header" href="#stage-2-planned-in-ethrexdb--live-single-directory-cow-reader-epochs">Stage 2 (Planned in <code>ethrexdb</code> — Live Single-Directory CoW Reader Epochs)</a></h3>
 <p>Directly sharing a <strong>live, actively writing</strong> <code>EthrexDB</code> directory without a snapshot/symlink indirection requires bounded <strong>CoW reader-epoch coordination</strong> inside <code>ethrexdb</code> (a shared-memory reader slot table with stale-PID reaping and max-pin TTL so the writer’s page allocator never reclaims a freed 4 KiB page while any replica holds a query pinned to <code>generation - k</code>). Until Stage 2 lands in <code>ethrexdb</code>, Stage 1 intentionally fails closed whenever a live writer holds <code>LOCK_EX</code> on the same directory so replicas can never observe torn or recycled pages.</p>
+<div style="break-before: page; page-break-before: always;"></div><link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.4/dist/katex.min.css">
+<h1 id="zero-trust-cryptographically-verified-rpc-ethrex-verified-rpc"><a class="header" href="#zero-trust-cryptographically-verified-rpc-ethrex-verified-rpc">Zero-Trust Cryptographically Verified RPC (<code>ethrex-verified-rpc</code>)</a></h1>
+<p><code>ethrex-verified-rpc</code> lets wallets, bots, auditors, and applications query <strong>any untrusted Ethereum JSON-RPC endpoint</strong> (Infura, Alchemy, public RPCs, or remote nodes) and execute <code>eth_call</code> <strong>locally inside pure-Rust <code>LEVM</code></strong> with <strong>zero trust in the RPC provider</strong>.</p>
+<p>Given a single trusted anchor — either a trusted <strong>block hash</strong> (<code>--block-hash</code>, required for <code>call</code>, <code>BLOCKHASH</code>, and <code>proxy</code>) or a trusted <strong>block number + <code>stateRoot</code></strong> (<code>--block-number</code> + <code>--state-root</code>, for verified state reads <code>balance</code>/<code>nonce</code>/<code>storage</code>/<code>code</code>) — every response from the upstream RPC is independently verified locally before being returned:</p>
+<ul>
+<li><strong>Block headers</strong>: <code>keccak256(rlp(header)) == trusted_block_hash</code> (and ancestor <code>BLOCKHASH</code> walks verify every intermediate <code>parentHash</code> link).</li>
+<li><strong>Accounts (<code>eth_getBalance</code>, <code>eth_getTransactionCount</code>)</strong>: Yellow Paper Appendix D / EIP-1186 Merkle-Patricia Trie inclusion and non-inclusion proofs verified against <code>header.state_root</code>, with every JSON field cross-checked against the proven <code>AccountState</code>.</li>
+<li><strong>Storage (<code>eth_getStorageAt</code>)</strong>: MPT inclusion and non-inclusion proofs verified against the proven <code>account.storage_root</code>, rejecting non-canonical RLP, truncated/corrupted nodes, and explicit zero leaves.</li>
+<li><strong>Bytecode (<code>eth_getCode</code>)</strong>: <code>keccak256(code) == account.code_hash</code>.</li>
+<li><strong>Smart-contract calls (<code>eth_call</code>)</strong>: executed locally inside <code>LEVM</code> (<code>VerifiedVmDatabase</code>) with on-demand MPT + bytecode verification of every touched account, slot, and <code>BLOCKHASH</code>.</li>
+</ul>
+<p>Any spoofed balance, forged storage value, modified bytecode, altered block header, or corrupted/truncated proof fails closed with a typed <code>VerifiedRpcError</code>.</p>
+<hr>
+<h2 id="quickstart-cli"><a class="header" href="#quickstart-cli">Quickstart CLI</a></h2>
+<p>Build the standalone binary from the workspace root:</p>
+<pre><code class="language-bash">cargo build --release --locked -p ethrex-verified-rpc
+</code></pre>
+<h3 id="verified-state-reads"><a class="header" href="#verified-state-reads">Verified State Reads</a></h3>
+<pre><code class="language-bash"># Verified ETH balance (wei)
+ethrex-verified-rpc \
+  --rpc https://eth.llamarpc.com \
+  --block-hash 0x&lt;TRUSTED_BLOCK_HASH&gt; \
+  --json \
+  balance 0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045
+
+# Verified account nonce
+ethrex-verified-rpc \
+  --rpc https://eth.llamarpc.com \
+  --block-hash 0x&lt;TRUSTED_BLOCK_HASH&gt; \
+  nonce 0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045
+
+# Verified storage slot
+ethrex-verified-rpc \
+  --rpc https://eth.llamarpc.com \
+  --block-hash 0x&lt;TRUSTED_BLOCK_HASH&gt; \
+  storage 0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48 0x0
+
+# Verified contract bytecode
+ethrex-verified-rpc \
+  --rpc https://eth.llamarpc.com \
+  --block-hash 0x&lt;TRUSTED_BLOCK_HASH&gt; \
+  code 0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48
+</code></pre>
+<h3 id="trustless-local-eth_call-in-levm"><a class="header" href="#trustless-local-eth_call-in-levm">Trustless Local <code>eth_call</code> in <code>LEVM</code></a></h3>
+<pre><code class="language-bash">ethrex-verified-rpc \
+  --rpc https://eth.llamarpc.com \
+  --block-hash 0x&lt;TRUSTED_BLOCK_HASH&gt; \
+  --json \
+  call \
+  --to 0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48 \
+  --data 0x18160ddd
+</code></pre>
+<p>Example <code>--json</code> output includes cryptographic <code>proofSummary</code> telemetry:</p>
+<pre><code class="language-json">{
+  "blockNumber": 21000000,
+  "blockHash": "0x...",
+  "output": "0x00000000000000000000000000000000000000000000000000000000...",
+  "gasUsed": 24312,
+  "proofSummary": {
+    "accountsVerified": 2,
+    "slotsVerified": 1,
+    "codeBytesVerified": 4381,
+    "blockHeadersVerified": 0,
+    "cacheHits": 1,
+    "verifyTimeUs": 184
+  }
+}
+</code></pre>
+<h3 id="read-only-local-verified-json-rpc-proxy"><a class="header" href="#read-only-local-verified-json-rpc-proxy">Read-Only Local Verified JSON-RPC Proxy</a></h3>
+<p>Pin a local <code>127.0.0.1</code> JSON-RPC endpoint so existing wallets, <code>cast</code>, <code>viem</code>, or <code>ethers.js</code> scripts receive cryptographically verified answers without changing client code:</p>
+<pre><code class="language-bash">ethrex-verified-rpc \
+  --rpc https://eth.llamarpc.com \
+  --block-hash 0x&lt;TRUSTED_BLOCK_HASH&gt; \
+  proxy --bind 127.0.0.1:8545
+</code></pre>
+<p>Supported read-only methods on the local proxy (pinned to the trusted block):</p>
+<ul>
+<li><code>eth_chainId</code>, <code>eth_blockNumber</code></li>
+<li><code>eth_getBalance</code>, <code>eth_getTransactionCount</code>, <code>eth_getStorageAt</code>, <code>eth_getCode</code>, <code>eth_call</code></li>
+<li><code>eth_getBlockByHash</code>, <code>eth_getBlockByNumber</code> (header-only for pinned blocks whose empty body is proven by <code>transactionsRoot</code>, <code>sha3Uncles</code>, and <code>withdrawalsRoot</code>; non-empty blocks fail closed rather than fabricating empty bodies)</li>
+<li><code>ethrex_verifiedProofSummary</code></li>
+</ul>
+<p>Mutating methods (e.g. <code>eth_sendRawTransaction</code>) and mismatched block tags are rejected cleanly.</p>
+<hr>
+<h2 id="rust-library-usage"><a class="header" href="#rust-library-usage">Rust Library Usage</a></h2>
+<pre class="playground"><code class="language-rust edition2024"><span class="boring">#![allow(unused)]
+</span><span class="boring">fn main() {
+</span>use bytes::Bytes;
+use ethrex_common::{Address, H256, types::{GenericTransaction, TxKind}};
+use ethrex_verified_rpc::{VerifiedRpcClient, VerifiedRpcConfig};
+
+let client = VerifiedRpcClient::from_trusted_block_hash(
+    "https://eth.llamarpc.com",
+    trusted_block_hash,
+    VerifiedRpcConfig::default(),
+)?;
+
+let balance = client.verified_get_balance(address)?;
+let slot0 = client.verified_get_storage_at(contract, H256::zero())?;
+let call = client.verified_call(GenericTransaction {
+    to: TxKind::Call(contract),
+    input: Bytes::from_static(&amp;[0x18, 0x16, 0x0d, 0xdd]),
+    ..Default::default()
+})?;
+println!("verified output: 0x{}, verify_time_us={}", hex::encode(&amp;call.output), call.proof_summary.verify_time_us);
+<span class="boring">}</span></code></pre>
+<h2 id="security-properties"><a class="header" href="#security-properties">Security Properties</a></h2>
+<ul>
+<li><code>#![forbid(unsafe_code)]</code> and <code>#![deny(clippy::unwrap_used)]</code> across the entire crate.</li>
+<li>Direct iterative Yellow Paper Appendix D MPT verifier (zero recursion, hard node-count &amp; node-size caps, strict <code>&lt; 32 B</code> inline-vs-hashed discipline, canonical RLP enforcement).</li>
+<li>Upstream HTTP redirects disabled (<code>Policy::none()</code>), response size capped at <code>8 MiB</code>, bytecode capped at <code>2 MiB</code>, and URL credentials, path segments (e.g. provider API keys), and query parameters redacted from all error messages and logs.</li>
+<li>State-root-only clients (<code>from_trusted_block_number_and_state_root</code>) are strictly limited to verified state reads (<code>balance</code>, <code>nonce</code>, <code>storage</code>, <code>code</code>) and fail closed on header-dependent <code>verified_call</code>, <code>BLOCKHASH</code>, or <code>proxy</code> operations unless anchored to an authenticated block header (<code>--block-hash</code>).</li>
+<li>Verified with an end-to-end adversarial MitM test suite (<code>tooling/verified-rpc/tests/verified_rpc_e2e_mitm.rs</code>) covering balance spoofing, storage spoofing, bytecode tampering, account existence/non-existence spoofing, block header spoofing, proof node bit-flips &amp; truncation, mid-<code>verified_call</code> storage spoofing, and ancestor <code>BLOCKHASH</code> header spoofing.</li>
+</ul>
 <div style="break-before: page; page-break-before: always;"></div><link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.4/dist/katex.min.css">
 <h1 id="monitoring-and-metrics"><a class="header" href="#monitoring-and-metrics">Monitoring and Metrics</a></h1>
 <p>Ethrex exposes metrics in Prometheus format on port <code>9090</code> by default. But the easiest way to monitor your node is to use the provided Docker Compose stack, which includes Prometheus and Grafana preconfigured. For that we are currently using port <code>3701</code>, this will match the default in the future but for now if running the containers we expected to have the ethrex metrics exposed on port <code>3701</code>.</p>
