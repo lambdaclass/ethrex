@@ -2196,23 +2196,49 @@ async fn import_blocks_with_backend_and_lock(
     let store =
         init_store_with_config_and_backend(datadir, genesis, store_config, Some(effective_backend))
             .await?;
-    if let Some(ref lock) = _datadir_lock {
-        let actual_genesis_hash = store
-            .get_canonical_block_hash(0)
-            .await?
-            .unwrap_or(expected_genesis_hash);
-        let import_identity = crate::labs_self_heal::ExpectedDbIdentity {
-            chain_id: expected_chain_id,
-            genesis_hash: actual_genesis_hash,
-            sync_mode: if is_l1 { "full" } else { "l2" },
-        };
-        crate::labs_self_heal::stamp_validated_storage_meta(
-            lock,
-            effective_backend,
-            requested_epoch.as_deref(),
-            &import_identity,
-        )?;
+    let imported = async {
+        if let Some(ref lock) = _datadir_lock {
+            let actual_genesis_hash = store
+                .get_canonical_block_hash(0)
+                .await?
+                .unwrap_or(expected_genesis_hash);
+            let import_identity = crate::labs_self_heal::ExpectedDbIdentity {
+                chain_id: expected_chain_id,
+                genesis_hash: actual_genesis_hash,
+                sync_mode: if is_l1 { "full" } else { "l2" },
+            };
+            crate::labs_self_heal::stamp_validated_storage_meta(
+                lock,
+                effective_backend,
+                requested_epoch.as_deref(),
+                &import_identity,
+            )?;
+        }
+        import_files_into_store(store.clone(), is_dir, &files, blockchain_opts, start_time).await
     }
+    .await;
+    shut_down_after_import(&store, imported).await
+}
+
+/// Flushes `store` and seals what was `imported` into it, the head included, whether or not the
+/// import failed. The import's error comes first.
+async fn shut_down_after_import(
+    store: &Store,
+    imported: Result<(), ChainError>,
+) -> Result<(), ChainError> {
+    let shutdown = store.shutdown().await;
+    imported?;
+    Ok(shutdown?)
+}
+
+/// The import of [`import_blocks`] into an open `store`, which the caller shuts down.
+async fn import_files_into_store(
+    store: Store,
+    is_dir: bool,
+    files: &[PathBuf],
+    blockchain_opts: BlockchainOptions,
+    start_time: Instant,
+) -> Result<(), ChainError> {
     #[cfg(feature = "archive")]
     if store.has_archive() {
         crate::archive::wait_for_flat_key_values(&store, true)
@@ -2232,7 +2258,7 @@ async fn import_blocks_with_backend_and_lock(
 
     let mut total_blocks_imported = 0;
     let mut failed_files = 0;
-    for file in &files {
+    for file in files {
         info!(path = %file.display(), "Importing blocks from file");
         let result = match utils::read_chain_file(file) {
             Ok(blocks) => import_chain(&store, &blockchain, blocks).await,
@@ -3016,23 +3042,52 @@ async fn import_blocks_bench_with_store_config_and_backend_and_lock(
     let store =
         init_store_with_config_and_backend(datadir, genesis, store_config, Some(effective_backend))
             .await?;
-    if let Some(ref lock) = _datadir_lock {
-        let actual_genesis_hash = store
-            .get_canonical_block_hash(0)
-            .await?
-            .unwrap_or(expected_genesis_hash);
-        let import_identity = crate::labs_self_heal::ExpectedDbIdentity {
-            chain_id: expected_chain_id,
-            genesis_hash: actual_genesis_hash,
-            sync_mode: if is_l1 { "full" } else { "l2" },
-        };
-        crate::labs_self_heal::stamp_validated_storage_meta(
-            lock,
-            effective_backend,
-            requested_epoch.as_deref(),
-            &import_identity,
-        )?;
+    let imported = async {
+        if let Some(ref lock) = _datadir_lock {
+            let actual_genesis_hash = store
+                .get_canonical_block_hash(0)
+                .await?
+                .unwrap_or(expected_genesis_hash);
+            let import_identity = crate::labs_self_heal::ExpectedDbIdentity {
+                chain_id: expected_chain_id,
+                genesis_hash: actual_genesis_hash,
+                sync_mode: if is_l1 { "full" } else { "l2" },
+            };
+            crate::labs_self_heal::stamp_validated_storage_meta(
+                lock,
+                effective_backend,
+                requested_epoch.as_deref(),
+                &import_identity,
+            )?;
+        }
+        import_bench_files_into_store(
+            store.clone(),
+            path,
+            is_dir,
+            &files,
+            blockchain_opts,
+            export_bal_path,
+            with_bal_path,
+            start_time,
+        )
+        .await
     }
+    .await;
+    shut_down_after_import(&store, imported).await
+}
+
+/// The import of [`import_blocks_bench`] into an open `store`, which the caller shuts down.
+#[allow(clippy::too_many_arguments)]
+async fn import_bench_files_into_store(
+    store: Store,
+    path: &str,
+    is_dir: bool,
+    files: &[PathBuf],
+    blockchain_opts: BlockchainOptions,
+    export_bal_path: Option<&str>,
+    with_bal_path: Option<&str>,
+    start_time: Instant,
+) -> Result<(), ChainError> {
     #[cfg(feature = "archive")]
     if store.has_archive() {
         crate::archive::wait_for_flat_key_values(&store, true)
@@ -3041,7 +3096,9 @@ async fn import_blocks_bench_with_store_config_and_backend_and_lock(
     }
     let blockchain = init_blockchain(store.clone(), blockchain_opts);
     blockchain.warm_up_for_execution();
-    regenerate_head_state(&store, &blockchain).await.unwrap();
+    regenerate_head_state(&store, &blockchain)
+        .await
+        .map_err(|e| ChainError::Custom(format!("regenerate_head_state failed: {e}")))?;
     blockchain.warm_up_head_storage();
 
     if let Some(bal_path) = export_bal_path {
@@ -3279,8 +3336,9 @@ async fn import_blocks_bench_with_store_config_and_backend_and_lock(
         for bal in &exported_bals {
             bal.encode(&mut buf);
         }
-        std::fs::write(bal_path, &buf)
-            .unwrap_or_else(|e| panic!("failed to write BAL file at {bal_path:?}: {e}"));
+        std::fs::write(bal_path, &buf).map_err(|e| {
+            ChainError::Custom(format!("failed to write BAL file at {bal_path:?}: {e}"))
+        })?;
         info!(count = exported_bals.len(), "Exported BALs to file");
     }
 

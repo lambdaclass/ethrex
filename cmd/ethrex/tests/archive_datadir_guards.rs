@@ -11,8 +11,15 @@ use std::{
     time::{Duration, Instant},
 };
 
+use ethrex_archive::RocksDbArchiveStore;
+use ethrex_common::{
+    H256,
+    types::{Block, BlockHeader},
+};
+use ethrex_rlp::encode::RLPEncode;
 use ethrex_storage::{
-    EngineType, SNAPSHOT_SYNC_DIR, SNAPSHOT_SYNC_JOURNAL_FILE, Store, has_archive_read_only,
+    ArchiveBackend, EngineType, SNAPSHOT_SYNC_DIR, SNAPSHOT_SYNC_JOURNAL_FILE, Store,
+    has_archive_read_only,
 };
 
 /// Longer than any of these runs takes, unless a node starts that should have refused to.
@@ -106,6 +113,12 @@ fn durable_block(datadir: &Path) -> (u64, ethrex_common::H256) {
     let store = Store::open_read_only(datadir).expect("open read only");
     let edge = store.disk_edge_block_and_hash().expect("read");
     edge.expect("a block on disk")
+}
+
+/// Number of the last block in the archive in `dir`.
+fn archived_block(dir: &Path) -> Option<u64> {
+    let archive = RocksDbArchiveStore::open_existing(dir).expect("open the archive");
+    archive.highest_archived_block().expect("bounds")
 }
 
 /// The files under `dir` with their contents.
@@ -441,6 +454,58 @@ fn a_database_that_is_only_read_keeps_its_own_bytecode() {
             let file = file.expect("entry").path();
             if file.to_string_lossy().contains("node.code") {
                 fs::remove_file(file).expect("delete");
+            }
+        }
+    }
+}
+
+/// The blocks an import adds SHALL be on disk with their state when it ends, up to the head and
+/// in the archive too, also when a later file fails: no node has to execute them again.
+#[test]
+fn an_import_leaves_its_head_on_disk() {
+    let chain = fixture("blockchain/l2-loadtest.rlp");
+    let blocks = ethrex::utils::read_chain_file(Path::new(&chain)).expect("read the chain");
+    let tip = blocks.last().expect("blocks");
+    assert_eq!(tip.header.number, 6);
+    let orphan = BlockHeader {
+        hash: Default::default(),
+        number: 7,
+        parent_hash: H256::repeat_byte(0xef),
+        ..tip.header.clone()
+    };
+    let orphan = Block::new(orphan, tip.body.clone()).encode_to_vec();
+
+    for command in ["import", "import-bench"] {
+        for with_archive in [false, true] {
+            for fails in [false, true] {
+                let case = format!("{command}, archive: {with_archive}, fails: {fails}");
+                let dir = tempfile::tempdir().expect("temp dir");
+                let files = dir.path().join("chain");
+                fs::create_dir(&files).expect("create");
+                fs::copy(&chain, files.join("1.rlp")).expect("copy");
+                if fails {
+                    fs::write(files.join("2.rlp"), &orphan).expect("write");
+                }
+                let base = dir.path().join("data");
+                let mut options = vec!["--storage-backend", "ethrexdb"];
+                if with_archive {
+                    options.push("--archive");
+                }
+                let files = files.to_str().expect("a UTF-8 path");
+                let run = ethrex(&base, &options, &[command, files]);
+                assert_eq!(
+                    run.status.code(),
+                    Some(i32::from(fails)),
+                    "{case}: {}",
+                    run.text
+                );
+
+                // Before any other command opens the database and seals blocks itself.
+                let datadir = base.join(NETWORK_DIR);
+                assert_eq!(durable_block(&datadir), (6, tip.hash()), "{case}");
+                if with_archive {
+                    assert_eq!(archived_block(&datadir.join("archive")), Some(6), "{case}");
+                }
             }
         }
     }
