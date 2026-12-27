@@ -6276,13 +6276,23 @@ fn canonical_ancestor_above(
     mut hash: ethrex_common::H256,
     durable: u64,
 ) -> Result<Option<u64>, StoreError> {
+    // Rows above the head may be staged for a publication, and are not canonical.
+    let head = view
+        .get(
+            CHAIN_DATA,
+            &chain_data_key(ChainDataIndex::LatestBlockNumber),
+        )?
+        .map(decode_block_number)
+        .transpose()?;
     while number > durable {
-        let canonical = view
-            .get(CANONICAL_BLOCK_HASHES, &number.to_le_bytes())?
-            .map(|bytes| ethrex_common::H256::decode(&bytes))
-            .transpose()?;
-        if canonical == Some(hash) {
-            return Ok(Some(number));
+        if head.is_some_and(|head| number <= head) {
+            let canonical = view
+                .get(CANONICAL_BLOCK_HASHES, &number.to_le_bytes())?
+                .map(|bytes| ethrex_common::H256::decode(&bytes))
+                .transpose()?;
+            if canonical == Some(hash) {
+                return Ok(Some(number));
+            }
         }
         let Some(header_bytes) = view.get(HEADERS, &hash.encode_to_vec())? else {
             return Ok(None);
@@ -22790,6 +22800,28 @@ mod tests {
             .expect("typed reads supported")
             .expect("read updated slot");
         assert_eq!(got_slot, Some(new_slot_val));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn removing_the_previous_state_waits_for_a_short_lock_only() {
+        use rustix::fs::{FlockOperation, flock};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ethrexdb.dat.prev");
+        std::fs::write(&path, [0u8; 64]).unwrap();
+        let holder = std::fs::File::open(&path).unwrap();
+        flock(&holder, FlockOperation::LockShared).unwrap();
+        safe_remove_prev_state_backup(&path, None).unwrap_err();
+        assert!(path.exists());
+
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(PREV_STATE_LOCK_WAIT / 5);
+            drop(holder);
+        });
+        safe_remove_prev_state_backup(&path, None).unwrap();
+        assert!(!path.exists());
+        release.join().unwrap();
     }
 
     #[test]
