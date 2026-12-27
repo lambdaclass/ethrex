@@ -3827,7 +3827,8 @@ fn no_server_uses_the_block_being_built() {
 }
 
 /// What quoting costs the builder: the same blocks from two builders on one store, of which one
-/// is followed. Run it as `latency`.
+/// is followed. Run it as `latency`. `FOLLOW` says which of the two, `0` or `1`, or `none` to see
+/// how much they differ by themselves.
 #[ignore = "a benchmark"]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn building_costs() {
@@ -3847,8 +3848,12 @@ async fn building_costs() {
     });
     let building = Arc::new(BuildingQuotes::new(Arc::clone(&engine)));
     let stop = tokio_util::sync::CancellationToken::new();
-    let feed = builders[1].follow_built_blocks().unwrap();
-    let following = tokio::spawn(Arc::clone(&building).run(feed, stop.clone()));
+    let which = std::env::var("FOLLOW").unwrap_or_else(|_| "1".to_owned());
+    let which = which.parse::<usize>().ok();
+    let following = which.map(|which| {
+        let feed = builders[which].follow_built_blocks().unwrap();
+        tokio::spawn(Arc::clone(&building).run(feed, stop.clone()))
+    });
 
     let mut random = 0;
     let mut quoted: Vec<Duration> = Vec::new();
@@ -3876,11 +3881,11 @@ async fn building_costs() {
                     waiting.push(random);
                     if pause {
                         let ready = Instant::now();
-                        while followed == 1 && building.latest().is_none() {
+                        while which == Some(followed) && building.latest().is_none() {
                             assert!(ready.elapsed() < Duration::from_secs(5));
                             tokio::task::yield_now().await;
                         }
-                        if followed == 1 {
+                        if which == Some(followed) {
                             quoted.push(ready.elapsed());
                         }
                         tokio::time::sleep(Duration::from_millis(2)).await;
@@ -3895,15 +3900,23 @@ async fn building_costs() {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         }
-        for (builder, took) in ["alone", "followed"].iter().zip(&mut took) {
+        for (i, took) in took.iter_mut().enumerate() {
+            let how = if which == Some(i) {
+                "followed"
+            } else {
+                "alone"
+            };
+            let builder = format!("{i} {how}");
             for (step, took) in ["start", "fetch"].iter().zip(took) {
                 print_shares(&format!("BUILDING,{pause},{builder},{step}"), took);
             }
         }
     }
-    print_shares("BUILDING,true,followed,quotes ready after", &mut quoted);
     stop.cancel();
-    following.await.unwrap();
+    if let Some(following) = following {
+        print_shares("BUILDING,true,followed,quotes ready after", &mut quoted);
+        following.await.unwrap();
+    }
 }
 
 fn print_shares(name: &str, took: &mut [Duration]) {
