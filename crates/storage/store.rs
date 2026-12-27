@@ -5744,12 +5744,19 @@ impl Store {
         Ok(())
     }
 
-    /// Add a batch of block headers
+    /// Add a batch of block headers.
+    ///
+    /// The database can hold up a commit for many seconds while it catches up with background work.
+    /// That must not happen on an async worker thread, where it would also hold up the tasks queued
+    /// there, such as the peer table every download depends on.
     pub async fn add_block_headers(
         &self,
         block_headers: Vec<BlockHeader>,
     ) -> Result<(), StoreError> {
-        self.add_block_headers_sync(block_headers)
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || store.add_block_headers_sync(block_headers))
+            .await
+            .map_err(|e| StoreError::Custom(format!("Task panicked: {}", e)))?
     }
 
     /// Obtain canonical block header
@@ -35562,16 +35569,18 @@ mod execution_record_tests {
     };
 
     /// An in-memory backend that fails the next write committed once `fail_next` is set, and
-    /// nothing of that write lands.
+    /// nothing of that write lands. The commit of the next write waits for `hold_next`, if set.
     #[derive(Debug)]
     struct FailingBackend {
         inner: InMemoryBackend,
         fail_next: Arc<AtomicBool>,
+        hold_next: Hold,
     }
 
     struct FailingBatch {
         inner: Box<dyn StorageWriteBatch>,
         fail_next: Arc<AtomicBool>,
+        hold_next: Hold,
     }
 
     impl StorageWriteBatch for FailingBatch {
@@ -35606,6 +35615,11 @@ mod execution_record_tests {
         }
 
         fn commit(&mut self) -> Result<(), StoreError> {
+            if let Some(release) = self.hold_next.lock().unwrap().take() {
+                release
+                    .recv_timeout(std::time::Duration::from_secs(10))
+                    .expect("the commit holds up the task that would release it");
+            }
             if self.fail_next.swap(false, Ordering::SeqCst) {
                 return Err(StoreError::Custom("simulated write failure".to_string()));
             }
@@ -35626,6 +35640,7 @@ mod execution_record_tests {
             Ok(Box::new(FailingBatch {
                 inner: self.inner.begin_write()?,
                 fail_next: self.fail_next.clone(),
+                hold_next: self.hold_next.clone(),
             }))
         }
 
@@ -35641,11 +35656,13 @@ mod execution_record_tests {
         }
     }
 
+    type Hold = Arc<Mutex<Option<std::sync::mpsc::Receiver<()>>>>;
     type Rows = BTreeMap<(&'static str, Box<[u8]>), Box<[u8]>>;
 
     struct Setup {
         store: Store,
         fail_next: Arc<AtomicBool>,
+        hold_next: Hold,
         /// A block with three transactions, not stored yet.
         block: Block,
         _dir: tempfile::TempDir,
@@ -35654,9 +35671,11 @@ mod execution_record_tests {
     impl Setup {
         fn new() -> Self {
             let fail_next = Arc::new(AtomicBool::new(false));
+            let hold_next = Hold::default();
             let backend = FailingBackend {
                 inner: InMemoryBackend::open().unwrap(),
                 fail_next: fail_next.clone(),
+                hold_next: hold_next.clone(),
             };
             let dir = tempfile::tempdir().unwrap();
             let store = Store::from_backend(
@@ -35685,6 +35704,7 @@ mod execution_record_tests {
             Self {
                 store,
                 fail_next,
+                hold_next,
                 block: Block::new(header, body),
                 _dir: dir,
             }
@@ -35733,6 +35753,22 @@ mod execution_record_tests {
 
     fn receipt(cumulative_gas_used: u64) -> Receipt {
         Receipt::new(TxType::Legacy, true, cumulative_gas_used, vec![])
+    }
+
+    /// A commit that takes long, as during a write stall of the database, SHALL NOT hold up other tasks,
+    /// here on the only thread of the runtime.
+    #[tokio::test]
+    async fn slow_header_commit_does_not_hold_up_other_tasks() {
+        let setup = Setup::new();
+        let (release, hold) = std::sync::mpsc::channel();
+        *setup.hold_next.lock().unwrap() = Some(hold);
+        let header = setup.block.header.clone();
+        let (added, ()) = tokio::join!(setup.store.add_block_headers(vec![header]), async {
+            release.send(()).unwrap();
+        });
+        added.unwrap();
+        let stored = setup.store.get_block_header_by_hash(setup.block.hash());
+        assert_eq!(stored.unwrap().unwrap().number, 1);
     }
 
     /// A replayed block whose flush fails stays in the buffer for the next flush. Restoring
