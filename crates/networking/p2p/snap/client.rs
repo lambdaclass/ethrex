@@ -1894,7 +1894,7 @@ pub(crate) async fn request_bytecodes_speculative_streaming(
         failures: u8,
     }
 
-    const MAX_BG_SPEC_INFLIGHT: usize = 32;
+    const MAX_BG_SPEC_INFLIGHT: usize = 64;
     const MAX_SPEC_RETRY_QUEUE: usize = 256;
     const BG_PERSIST_CHANNEL_CAP: usize = 8;
     const BG_PERSIST_BATCH_CODES: usize = 1_024;

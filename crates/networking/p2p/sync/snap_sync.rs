@@ -58,8 +58,8 @@ use crate::sync::snap2::{
 };
 use crate::sync::storage_ingest::{
     CleanEmptyScope, EarlyFlatStoragePipeline, ParallelFlatAccountWriters, PendingHistoryBridge,
-    StagingPendingStorageCursor, StorageRangeDeferralMode, stream_storage_ranges_flat,
-    stream_storage_ranges_flat_with_cursor_and_history,
+    StagingPendingStorageCursor, StateHealStorageOverlap, StorageRangeDeferralMode,
+    stream_storage_ranges_flat, stream_storage_ranges_flat_with_cursor_and_history,
 };
 use crate::utils::{
     current_unix_time, get_account_state_snapshots_dir, get_account_storages_snapshots_dir,
@@ -4042,8 +4042,8 @@ async fn snap1_ethrexdb_direct_sync(
 
         // Do NOT block Bulk Storage waiting for `anchored_history` (`0..pivot` historical headers):
         // Bulk Storage writes strictly to isolated `snap1_flat_staging` (leaving incremental
-        // header persistence to `anchored_history` while keeping speculative bytecodes and state
-        // publication strictly gated until headers reach the anchor). We poll `history`
+        // header persistence to `anchored_history` while keeping state publication strictly gated
+        // until headers reach the anchor). We poll `history`
         // non-blockingly during storage/healing and unconditionally `await` `history` before any
         // `update_pivot`, first durable manifest on late completion, bytecode reconciliation,
         // pivot body fetch, or pivot activation.
@@ -4077,24 +4077,16 @@ async fn snap1_ethrexdb_direct_sync(
 
     // Detached speculative background bytecode downloader: bounded, cancellable, and never
     // blocks pivot refreshes or final activation on obsolete/abandoned-fork code hashes (P0-2).
-    // When `anchored_history` is still running concurrently with Bulk Storage, gate `bg_codes`
-    // behind `history_gate_rx` so zero speculative bytecode reads/writes touch `store` until
-    // headers reach the anchor, waking once headers complete.
+    // Starts while `anchored_history` may still be running: bytecodes are verified against their own
+    // hash, so an anchor that fails later leaves unused entries behind but never wrong ones.
     *METRICS.bytecode_download_start_time.lock().await = Some(SystemTime::now());
-    let (mut history_gate_tx, history_gate_rx) = if history.is_some() {
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        (Some(tx), Some(rx))
-    } else {
-        (None, None)
-    };
     let bg_codes = code_hash_collector
-        .spawn_background_download_gated(peers.clone(), store.clone(), true, history_gate_rx)
+        .spawn_background_download(peers.clone(), store.clone(), true)
         .await?;
 
     async fn await_pending_history_ready(
         history: &mut Option<tokio::sync::oneshot::Receiver<AnchoredHistoryResult>>,
         block_sync_state: &mut SnapBlockSyncState,
-        history_gate_tx: &mut Option<tokio::sync::oneshot::Sender<()>>,
         diagnostics: &Arc<tokio::sync::RwLock<super::SyncDiagnostics>>,
     ) -> Result<(), SyncError> {
         let Some(rx) = history.take() else {
@@ -4104,15 +4096,9 @@ async fn snap1_ethrexdb_direct_sync(
         match rx.await {
             Ok(hist) => {
                 block_sync_state.install_anchored_history(hist);
-                if let Some(gate) = history_gate_tx.take() {
-                    let _ = gate.send(());
-                }
                 Ok(())
             }
-            Err(_) => {
-                *history_gate_tx = None;
-                Err(SyncError::NoBlockHeaders)
-            }
+            Err(_) => Err(SyncError::NoBlockHeaders),
         }
     }
 
@@ -4146,21 +4132,27 @@ async fn snap1_ethrexdb_direct_sync(
     let mut roots_fresh_for_current_pivot = single_pivot;
     let mut last_round_pivot_went_stale = false;
     let mut proactive_refresh_attempted = false;
+    // One early rotation per cycle, independent of the refresh on entry: that one happens before
+    // any storage rate is known.
+    let mut early_rotation_attempted = false;
+    let mut early_rotation_requested = None;
     let mut pivot_rotated_in_cycle = false;
     let mut pending_post_rotation_delta_unblock = false;
     let mut v6_stream: Option<Box<StreamingV6BulkCoordinator>> = None;
     while !disk_cursor.is_exhausted() || !storage_accounts.accounts_with_storage_root.is_empty() {
         let is_stale = block_is_stale(pivot_header) || last_round_pivot_went_stale;
+        // Consumed even if the pivot is stale by now, so it is never rotated twice in a row.
+        let rotate_early = std::mem::take(&mut early_rotation_requested);
         let proactive_entry_refresh = !is_stale
             && history.is_none()
-            && !proactive_refresh_attempted
-            && !pivot_rotated_in_cycle
-            && pivot_needs_proactive_storage_refresh(pivot_header, current_unix_time());
+            && (rotate_early.is_some()
+                || (!proactive_refresh_attempted
+                    && !pivot_rotated_in_cycle
+                    && pivot_needs_proactive_storage_refresh(pivot_header, current_unix_time())));
         if is_stale {
             if let Err(err) = await_pending_history_ready(
                 &mut history,
                 block_sync_state,
-                &mut history_gate_tx,
                 diagnostics,
             )
             .await
@@ -4255,6 +4247,7 @@ async fn snap1_ethrexdb_direct_sync(
                 diagnostics,
                 storage_accounts.accounts_with_storage_root.len(),
                 storage_accounts.reused_storage_accounts,
+                rotate_early,
             )
             .await
             {
@@ -4283,6 +4276,27 @@ async fn snap1_ethrexdb_direct_sync(
         if !roots_fresh_for_current_pivot && !block_is_stale(pivot_header) {
             let pre_heal_t0 = Instant::now();
             diagnostics.write().await.current_phase = "pre_storage_state_heal".to_string();
+            // Bulk storage waits for this heal, so download contracts it will reach later. On a
+            // resumed manifest, staged slots may exist without a trace in `storage_accounts`.
+            let storage_overlap = if has_resumed_manifest {
+                None
+            } else {
+                match StateHealStorageOverlap::start(
+                    peers,
+                    pivot_header,
+                    &staging,
+                    &disk_cursor,
+                    &mut storage_accounts,
+                )
+                .await
+                {
+                    Ok(overlap) => overlap,
+                    Err(err) => {
+                        let _ = bg_codes.cancel_and_drain().await;
+                        return Err(err);
+                    }
+                }
+            };
             let (idx_root, mut account_hash_index) = if let Some(prebuilt) =
                 prebuilt_account_hash_index.take()
             {
@@ -4290,7 +4304,10 @@ async fn snap1_ethrexdb_direct_sync(
             } else {
                 let hash_t0 = Instant::now();
                 let staging_for_idx = staging.clone();
-                let idx_guard = snap_cycle_barrier(datadir).read_owned().await;
+                let idx_guard = match &storage_overlap {
+                    Some(overlap) => overlap.cycle_guard(),
+                    None => super::snap_cycle_read(datadir).await,
+                };
                 let idx_res = tokio::task::spawn_blocking(move || {
                     let _guard = idx_guard;
                     staging_for_idx.flush_all_overlays()?;
@@ -4300,10 +4317,16 @@ async fn snap1_ethrexdb_direct_sync(
                 let pair = match idx_res {
                     Ok(Ok(pair)) => pair,
                     Ok(Err(err)) => {
+                        if let Some(overlap) = storage_overlap {
+                            overlap.cancel().await;
+                        }
                         let _ = bg_codes.cancel_and_drain().await;
                         return Err(err);
                     }
                     Err(join_err) => {
+                        if let Some(overlap) = storage_overlap {
+                            overlap.cancel().await;
+                        }
                         let _ = bg_codes.cancel_and_drain().await;
                         return Err(SyncError::from(join_err));
                     }
@@ -4328,7 +4351,7 @@ async fn snap1_ethrexdb_direct_sync(
                 // discarded during reconciliation.
                 storage_accounts.initial_bulk_cursor =
                     Some((disk_cursor.position(), !has_resumed_manifest));
-                let state_res = heal_flat_state_wrap(
+                let heal = heal_flat_state_wrap(
                     pivot_header.state_root,
                     &staging,
                     &mut account_hash_index,
@@ -4338,17 +4361,40 @@ async fn snap1_ethrexdb_direct_sync(
                     &mut storage_accounts,
                     &mut code_hash_collector,
                     &mut heal_timings,
-                )
-                .await;
+                );
+                let state_res = match &storage_overlap {
+                    Some(overlap) => overlap.during_heal(heal).await,
+                    None => heal.await,
+                };
                 storage_accounts.initial_bulk_cursor = None;
                 match state_res {
                     Ok(done) => done,
                     Err(err) => {
+                        if let Some(overlap) = storage_overlap {
+                            overlap.cancel().await;
+                        }
                         let _ = bg_codes.cancel_and_drain().await;
                         return Err(err);
                     }
                 }
             };
+            if let Some(overlap) = storage_overlap {
+                match overlap.finish(&staging, &mut storage_accounts).await {
+                    Ok(stats) => {
+                        wait_peer_ms = wait_peer_ms.saturating_add(stats.wait_peer_ms);
+                        verify_cpu_ms = verify_cpu_ms.saturating_add(stats.verify_cpu_ms);
+                        disk_write_ms = disk_write_ms.saturating_add(stats.disk_write_ms);
+                        downloaded_storage_accounts =
+                            downloaded_storage_accounts.saturating_add(stats.accounts_completed);
+                        downloaded_storage_slots =
+                            downloaded_storage_slots.saturating_add(stats.slots_downloaded);
+                    }
+                    Err(err) => {
+                        let _ = bg_codes.cancel_and_drain().await;
+                        return Err(err);
+                    }
+                }
+            }
             bg_codes.try_push(code_hash_collector.drain_buffer_hints());
             if let Err(err) = storage_accounts.check_healthy() {
                 let _ = bg_codes.cancel_and_drain().await;
@@ -4859,10 +4905,11 @@ async fn snap1_ethrexdb_direct_sync(
             replace_existing,
             initial_clean_empty,
             Some(
-                PendingHistoryBridge::new(&mut history, block_sync_state, &mut history_gate_tx)
+                PendingHistoryBridge::new(&mut history, block_sync_state)
                     .with_break_on_ready_if_proactive(
                         !proactive_refresh_attempted && !pivot_rotated_in_cycle,
-                    ),
+                    )
+                    .with_break_on_projected_overrun(!early_rotation_attempted),
             ),
             v6_stream.as_deref_mut(),
         )
@@ -4948,7 +4995,13 @@ async fn snap1_ethrexdb_direct_sync(
                         }
                     }
                 }
-                if round_stats.history_ready_for_proactive_refresh {
+                if let Some(remaining) = round_stats.projected_pivot_overrun {
+                    early_rotation_attempted = true;
+                    early_rotation_requested = Some(remaining);
+                }
+                if round_stats.history_ready_for_proactive_refresh
+                    || round_stats.projected_pivot_overrun.is_some()
+                {
                     storage_attempts = storage_attempts.saturating_sub(1);
                 }
                 let cursor_advanced = disk_cursor.position() != cursor_before;
@@ -4960,7 +5013,8 @@ async fn snap1_ethrexdb_direct_sync(
                     || round_stats.accounts_reused > 0
                     || cursor_advanced
                     || flush_drained_healed
-                    || round_stats.history_ready_for_proactive_refresh;
+                    || round_stats.history_ready_for_proactive_refresh
+                    || round_stats.projected_pivot_overrun.is_some();
                 if made_progress {
                     consecutive_no_progress_rounds = 0;
                 } else {
@@ -5079,7 +5133,7 @@ async fn snap1_ethrexdb_direct_sync(
         let mut consecutive_zero_progress_bulk_rounds: u8 = 0;
         let mut heal_group_cursor: usize = 0;
         while !healing_done {
-            if !PendingHistoryBridge::new(&mut history, block_sync_state, &mut history_gate_tx)
+            if !PendingHistoryBridge::new(&mut history, block_sync_state)
                 .poll_nonblocking()
             {
                 let _ = bg_codes.cancel_and_drain().await;
@@ -5089,7 +5143,6 @@ async fn snap1_ethrexdb_direct_sync(
                 if let Err(err) = await_pending_history_ready(
                     &mut history,
                     block_sync_state,
-                    &mut history_gate_tx,
                     diagnostics,
                 )
                 .await
@@ -5638,7 +5691,6 @@ async fn snap1_ethrexdb_direct_sync(
     if let Err(err) = await_pending_history_ready(
         &mut history,
         block_sync_state,
-        &mut history_gate_tx,
         diagnostics,
     )
     .await
@@ -5694,7 +5746,7 @@ async fn snap1_ethrexdb_direct_sync(
         bg_verified_codes,
     ))
     .await?;
-    debug!(
+    info!(
         speculative = spec_codes,
         reconciled = reconciled_codes.reconciled(),
         "Reconciled exact required bytecodes for final healed flat state"
@@ -6612,6 +6664,7 @@ async fn snap1_download_and_heal(
                     diagnostics,
                     storage_accounts.accounts_with_storage_root.len(),
                     storage_accounts.reused_storage_accounts,
+                    None,
                 )
                 .await?;
             }
@@ -8945,6 +8998,67 @@ pub(crate) fn pivot_needs_proactive_storage_refresh(pivot_header: &BlockHeader, 
     max_age > 0 && now.saturating_sub(pivot_header.timestamp) >= max_age
 }
 
+/// Time a pivot rotation costs before bulk storage resumes, mostly the flat state heal (measured
+/// at 110 s on Mainnet).
+const PIVOT_ROTATION_COST_SECS: u64 = 120;
+
+/// Kept free before pivot expiry for the final healing, which also needs servable state.
+const PIVOT_EXPIRY_MARGIN_SECS: u64 = 60;
+
+/// Decide whether bulk storage should give up its pivot now instead of at expiry.
+///
+/// A rotation changes accounts in every byte-shard, so all EthrexDB v6 shards built so far are
+/// lost. When the rest of the download cannot finish on this pivot, that loss is certain, and
+/// rotating earlier makes it smaller. `progress` is the share of the account key space streamed;
+/// the rate since the start of the round (`progress_at_start`, `elapsed`) gives the time left.
+///
+/// Returns the remaining duration only if the work overruns this pivot, fits on a refreshed
+/// one, and the refresh extends the deadline by more than it costs.
+pub(crate) fn projected_pivot_overrun(
+    pivot_timestamp: u64,
+    now: u64,
+    elapsed: Duration,
+    progress_at_start: f64,
+    progress: f64,
+) -> Option<Duration> {
+    const MIN_ELAPSED: Duration = Duration::from_secs(120);
+    const MIN_PROGRESS: f64 = 0.05;
+
+    let done = progress - progress_at_start;
+    if elapsed < MIN_ELAPSED || done < MIN_PROGRESS {
+        return None;
+    }
+    let remaining_work = elapsed.as_secs_f64() * (1.0 - progress).max(0.0) / done;
+    let remaining = Duration::try_from_secs_f64(remaining_work).ok()?;
+    let expected_age = PIVOT_DISTANCE.saturating_mul(*SECONDS_PER_BLOCK);
+    rotation_is_worthwhile(
+        pivot_timestamp,
+        now.saturating_sub(expected_age),
+        now,
+        remaining,
+    )
+    .then_some(remaining)
+}
+
+// Recheck at discovery time, before mutating the header chain or retiring the v6 session.
+// A lagging forkchoice head may advance by only one block, even after a long bulk round.
+fn rotation_is_worthwhile(old: u64, candidate: u64, now: u64, remaining: Duration) -> bool {
+    let usable = |age: u64| {
+        Duration::from_secs(
+            staleness_window()
+                .saturating_sub(age)
+                .saturating_sub(PIVOT_EXPIRY_MARGIN_SECS),
+        )
+    };
+    let age = now.saturating_sub(old);
+    let resumed_age = now
+        .saturating_sub(candidate)
+        .saturating_add(PIVOT_ROTATION_COST_SECS);
+    age >= resumed_age.saturating_add(PIVOT_ROTATION_COST_SECS)
+        && remaining > usable(age)
+        && remaining <= usable(resumed_age)
+}
+
 /// Minimum remaining seconds before pivot staleness required to run the optional bounded
 /// post-rotation `deferred_delta_heal` unblock flush (on Mainnet `staleness_window() = 1536s`,
 /// a freshly rotated pivot starts `~300s` old from `PIVOT_DISTANCE = 25` plus `~120s` state
@@ -8994,6 +9108,7 @@ async fn try_proactive_pre_storage_pivot_refresh(
     diagnostics: &Arc<tokio::sync::RwLock<super::SyncDiagnostics>>,
     pending_storage_accounts: usize,
     reused_storage_accounts: u64,
+    projected_remaining: Option<Duration>,
 ) -> Result<bool, SyncError> {
     // Bound best-effort discovery by remaining pivot freshness so a pivot near staleness never
     // expires during proactive discovery and triggers a spurious sync-cycle retry instead of
@@ -9012,11 +9127,13 @@ async fn try_proactive_pre_storage_pivot_refresh(
         diagnostics,
         pending_storage_accounts,
         reused_storage_accounts,
+        projected_remaining,
         bounded_timeout,
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn try_proactive_pre_storage_pivot_refresh_with_timeout(
     pivot_header: &mut BlockHeader,
     peers: &mut PeerHandler,
@@ -9024,6 +9141,7 @@ async fn try_proactive_pre_storage_pivot_refresh_with_timeout(
     diagnostics: &Arc<tokio::sync::RwLock<super::SyncDiagnostics>>,
     pending_storage_accounts: usize,
     reused_storage_accounts: u64,
+    projected_remaining: Option<Duration>,
     timeout: Duration,
 ) -> Result<bool, SyncError> {
     let old_pivot = pivot_header.number;
@@ -9056,6 +9174,22 @@ async fn try_proactive_pre_storage_pivot_refresh_with_timeout(
 
     match candidate {
         Ok(Ok((peer_id, new_pivot, validated_headers))) => {
+            if let Some(remaining) = projected_remaining
+                && !rotation_is_worthwhile(
+                    pivot_header.timestamp,
+                    new_pivot.timestamp,
+                    current_unix_time(),
+                    remaining,
+                )
+            {
+                info!(
+                    old_pivot,
+                    candidate = new_pivot.number,
+                    ?remaining,
+                    "Skipping early rotation with insufficient pivot lifetime"
+                );
+                return Ok(false);
+            }
             if let Some(updated) = commit_pivot_update(
                 peer_id,
                 new_pivot,
@@ -10697,6 +10831,47 @@ mod block_sync_state_tests {
     }
 
     #[test]
+    fn early_rotation_only_when_rest_overruns_this_pivot_but_fits_the_next() {
+        if staleness_window() != 1_536 {
+            return; // devnet overrides
+        }
+        let now = 2_000_000_000u64;
+        let check = |age: u64, elapsed: u64, start: f64, progress: f64| {
+            projected_pivot_overrun(
+                now - age,
+                now,
+                Duration::from_secs(elapsed),
+                start,
+                progress,
+            )
+            .is_some()
+        };
+        let old = now - 900;
+        let work = Duration::from_secs(600);
+        assert!(!rotation_is_worthwhile(old, old + 12, now, work));
+        assert!(!rotation_is_worthwhile(old, now - 760, now, work));
+        assert!(rotation_is_worthwhile(old, now - 300, now, work));
+        // 40% in 400 s leaves 600 s of work.
+        assert!(!check(800, 400, 0.0, 0.4), "676 s left on this pivot: fits");
+        assert!(
+            check(900, 400, 0.0, 0.4),
+            "576 s left on this pivot: overrun"
+        );
+        // 20% in 400 s leaves 1,600 s, more than any pivot offers; 45% in 900 s leaves 1,100 s.
+        assert!(!check(900, 400, 0.0, 0.2));
+        assert!(!check(1_400, 900, 0.0, 0.45));
+        // Progress made before this round must not inflate the rate: 10% in 200 s, 50% left.
+        assert!(check(700, 200, 0.4, 0.5));
+        // A refresh that buys less time than it costs is refused.
+        assert!(!check(539, 400, 0.0, 0.3));
+        assert!(check(700, 400, 0.0, 0.3));
+        // Too early to project, or nothing left to do.
+        assert!(!check(1_400, 119, 0.0, 0.1));
+        assert!(!check(1_400, 400, 0.0, 0.04));
+        assert!(!check(1_500, 900, 0.0, 1.0));
+    }
+
+    #[test]
     fn proactive_storage_pivot_refresh_triggers_at_420s_or_half_window() {
         let now = 2_000_000_000u64;
         let threshold = PROACTIVE_STORAGE_PIVOT_MAX_AGE_SECS.min(staleness_window() / 2);
@@ -10893,6 +11068,7 @@ mod block_sync_state_tests {
             &diagnostics,
             10,
             0,
+            None,
             Duration::from_millis(50),
         )
         .await
