@@ -5,7 +5,7 @@ S3-compatible or static HTTP host.
 
 ```sh
 ethrex clone download https://snapshots.example.org/mainnet ./data/mainnet \
-  --network mainnet --beacon-url http://127.0.0.1:5052
+  --network mainnet --beacon-url https://my-synced-beacon-node.example.org
 ethrex --network mainnet --datadir ./data --authrpc.jwtsecret jwt.hex
 ```
 
@@ -32,6 +32,10 @@ metadata, stored Merkle anchors) would be open doors when the bytes come from a 
 Checking every field of a hostile database is a list that is never finished. Rebuilding
 needs only a list of what is copied.
 
+One rule follows from it: **only the exact bytes that a hash commits to cross over.** Any
+value stored next to them for speed is recomputed. Examples are the jump destination bitmap
+stored with bytecode, the hash cached in a decoded header, and storage roots in account rows.
+
 ## Trust model
 
 ### Parties
@@ -57,33 +61,50 @@ answer: a lie produces a "no".
    `H = keccak(header)`. Number, state root, receipts root and timestamp are read from that
    header, and are exactly as trustworthy as `H`.
 2. The client reads genesis time and slot duration from the beacon node and computes the
-   slot from the header's timestamp. A timestamp that is not on a slot boundary is refused.
+   slot from the header's timestamp with checked arithmetic. It accepts `SLOT_DURATION_MS`
+   or the older `SECONDS_PER_SLOT`, and refuses if both are present and disagree. A timestamp
+   that is not on a slot boundary is refused. A future change of slot length would lead to
+   the wrong slot and so to a refusal, never to a false confirmation.
 3. It asks the beacon node for the block at that slot. Requirements:
-   - the response is marked `finalized: true`;
+   - the response is marked `finalized: true`. A missing field counts as false;
    - **up to Fulu**: the block's execution payload header has `block_hash == H`, and its
      block number and state root equal the header's;
    - **from Gloas on**: beacon blocks hold only a builder bid. A bid shows the payload was
      promised, not that it was delivered. The client therefore requires the bid's
      `block_hash == H` and also that the next beacon block that exists, itself finalized,
      has a bid with `parent_block_hash == H`.
-4. Several `--beacon-url` values may be given. All must confirm. Any error or disagreement
-   stops the command.
+4. Several `--beacon-url` values may be given. All must confirm.
+
+Beacon responses are limited to 64 MiB. The outcome for an index entry is one of:
+
+| Beacon answer | Outcome |
+|---|---|
+| Confirmed by all | Use this entry |
+| Block present but not finalized | Try the next older entry |
+| Block present, different hash, or not on the finalized chain | Report the entry as wrong, try the next |
+| No block at that slot (404) | Unknown: either a lie about the slot or history the beacon node lacks. Report both, try the next |
+| Connection error, malformed answer, or nodes that disagree | Stop |
+
+If no entry is confirmed the command stops, before downloading any chunk.
 
 Up to Fulu the client asks for the blinded block, because some consensus clients drop old
 payloads and rebuild them from the execution node, which does not exist yet. It falls back
 to the full block endpoint, which is also the one used for Gloas. Mainnet reaches Gloas
 with Amsterdam, scheduled in this binary for January 2027, so both paths are needed.
 
-`execution_optimistic: true` is accepted for a finalized block. The node being bootstrapped
-is the missing execution client, so the beacon node is necessarily optimistic. Finality
+`execution_optimistic: true` is accepted for a finalized block. Finality
 means two thirds of the stake attested to the chain that contains the payload. This is the
 same assumption snap sync makes about its pivot.
 
 With `--block-hash`, `H` must equal the operator's value and no beacon node is contacted.
 Finality is then the operator's claim.
 
-If the beacon node does not have the block (404, common shortly after checkpoint sync while
-it backfills), the command says so and stops before downloading the snapshot.
+**Which beacon node.** Use one that is already synced: another node of the operator, or a
+provider they trust, over HTTPS. A brand new beacon node paired with the execution client
+being bootstrapped may not work. Lighthouse, for one, pauses syncing while no execution
+client answers, so it may never obtain block `N`. Without a synced beacon node, take the
+finalized block hash from sources the operator trusts and pass `--block-hash`. Both
+failures are safe: the command refuses, and nothing is downloaded.
 
 ### What is authenticated, and by what
 
@@ -94,12 +115,17 @@ it backfills), the command says so and stops before downloading the snapshot.
 | Canonical hashes, block numbers | rebuilt | derived from those headers |
 | Accounts and storage slots | snapshot | state root in header `N`, recomputed while building the new state database |
 | Merkle nodes and anchors, allocator, page metadata | rebuilt | computed locally from the slots and accounts |
-| Contract code | snapshot | `keccak(code) == code_hash` for every code hash in the authenticated accounts |
+| Contract code | snapshot, raw bytecode only | `keccak(code) == code_hash` for every code hash in the authenticated accounts |
+| Jump destinations, code lengths | rebuilt | computed from that bytecode |
 | Bodies (transactions, ommers, withdrawals) | snapshot | roots in the block's header |
 | Receipts | snapshot | receipts root and logs bloom in the block's header |
 | Transaction index | rebuilt | derived from the authenticated bodies |
 | Head, earliest block, flush markers, schema, code index | rebuilt | written by the normal storage code |
-| Node record (`ethrex_storage_meta.json`) | rebuilt | written locally as a `snap` datadir with the trusted chain and genesis |
+| Node record (`ethrex_storage_meta.json`) | rebuilt | written locally: mode `snap`, trusted chain and genesis, and the data epoch a new node would get from the current settings |
+
+The record says `snap` even if the publisher ran a full-sync node. The copy holds what a
+snap-synced node holds and can be fetched again, so automatic resets may treat it like one.
+An operator who wants it protected boots it once with `--syncmode full`.
 
 Not carried over, whatever the snapshot contains: blocks above `N`, side-chain blocks,
 invalid-block records, bad blocks, pending blocks, snap sync progress, execution witnesses,
@@ -117,8 +143,10 @@ record, for example, would make it reject a valid chain.
   than 7 days old by its timestamp unless `--max-age-days` is raised. The local clock is
   used, so a wrong clock weakens only this check.
 - **Hostile parser input.** The archive's page, SST and WAL decoders read attacker-chosen
-  bytes. Checksums do not help, since an attacker computes them. EthrexDB contains `unsafe`
-  code that has not been audited for this. A decoder bug could crash the command or, at
+  bytes. Checksums do not help, since an attacker computes them. The history decoders forbid
+  `unsafe`. EthrexDB's `unsafe` code is mostly in its io_uring layer, which the client does
+  not use for the archive: it reads through plain file I/O. What remains has not been
+  audited for hostile input. A decoder bug could crash or stall the command or, at
   worst, run code as the user running it. Decoding happens in the short-lived `clone`
   process, not in the node, and only after the anchor is confirmed. Operators should run it
   as an unprivileged user. A later logical format (sorted accounts and slots, length-prefixed
@@ -164,9 +192,12 @@ different chain is reported and skipped. `--manifest` selects one entry.
 ### Publishing (not built here)
 
 `pack-dir --index` writes `index.json` next to the objects and keeps the newest three
-entries. A publisher then uploads objects first, the index last, with any S3 tool. Objects
-that no indexed manifest references can be deleted after 48 hours, which leaves running
-downloads time to finish. The source node must be stopped, or a copy taken, while packing.
+entries. It first runs the client's own checks on bodies and receipts, and reports the first
+block of the range that clients will be able to use. A publisher then uploads objects first, the index last, with any S3 tool. Objects
+can be deleted 48 hours after the last indexed manifest that needed them was removed, which
+leaves running downloads time to finish. A cleanup must not run between checking that a
+chunk exists and publishing an index that needs it, so the publisher checks all objects
+again just before uploading the index. The source node must be stopped, or a copy taken, while packing.
 
 Chunks are shared between snapshots whenever 8 MiB of file content is identical. Sealed
 history files should share well. The state file may not, since updates touch pages all over
@@ -176,14 +207,14 @@ it. This needs measurement before anyone counts on savings.
 
 At published R2 rates (checked 2026-12-27): storage is $0.015 per GB-month for existing
 subscriptions and $0.0185 for new ones from 2027, reads are $0.36 per million, writes are
-$4.50 per million, egress is free. For a 171 GB snapshot, the disk use measured after a
-Mainnet snap sync on the older storage layout:
+$4.50 per million, egress is free. For a snapshot of 171 GiB (184 GB), the disk use measured
+after a Mainnet snap sync on the older storage layout:
 
 | Item | Amount |
 |---|---|
-| Three snapshots, no sharing | about 513 GB, $7.70 to $9.50 per month |
-| One download | about 20,400 reads, under $0.01 |
-| One upload | about 20,400 writes, about $0.09 |
+| Three snapshots, no sharing | about 551 GB, $8.30 to $10.20 per month |
+| One download | about 21,900 reads, under $0.01 |
+| One upload | about 21,900 writes, about $0.10 |
 
 `r2.dev` addresses are rate limited and meant for development. Production needs a custom
 domain. Cloudflare does not cache objects without a file extension by default, so caching
@@ -239,14 +270,25 @@ index -> pick entry -> confirm anchor -> manifests -> limits and disk space
 
 ### Resuming
 
-The staging directory sits next to the destination as `.ethrex-clone-download-<manifest>`,
-mode 0700, with a lock file that allows one process at a time. On restart the client
-repeats the anchor check, then hashes each chunk range already in the archive and fetches
+The staging directory sits next to the destination as `.ethrex-clone-download-<name>`, where
+`<name>` is the destination's name. It is mode 0700 and holds a lock file that allows one
+process at a time, and a file naming the manifest. After taking the lock the client checks
+that the lock file on disk is still the one it opened.
+
+On restart the client looks there **before** choosing an entry. If the recorded manifest is
+still in the index, confirmed and young enough, it continues that one even when a newer
+snapshot exists. Otherwise it says why, and stops unless `--discard-partial` is given, which
+deletes the old archive and starts with the newest entry. A daily publication therefore
+never throws away a day of downloading, and old archives do not pile up.
+
+To continue, the client hashes each chunk range already in the archive and fetches
 only those that do not match. There is no separate progress file to trust or repair. The
 cost is reading the archive once, a few minutes for a Mainnet snapshot.
 
 Files are opened without following links, and an existing staging path that is not a
-directory owned by the user is refused. The rebuilt database is always started afresh.
+directory owned by the user is refused. The rebuilt database is always started afresh. If a
+crash hits between publishing and deleting the archive, the next run finds the destination in
+place and only removes the leftovers.
 
 ### Failures
 
@@ -254,40 +296,61 @@ directory owned by the user is refused. The rebuilt database is always started a
 |---|---|
 | Timeout, connection error, 408, 429, 5xx | Retry the chunk up to 8 times. Exponential delay with jitter from 0.5 s to 30 s. `Retry-After` is honoured up to 60 s |
 | Wrong length or hash | Same, since a cache or proxy may be at fault. Reported as corruption |
+| Slow transfer | Allowed. A request fails after 30 s without data, or when its average falls below 16 KiB/s after the first 30 s |
 | 401, 403, 404, other 4xx, redirects | Stop at once with the object name |
 | One chunk out of attempts | Stop all workers, keep the archive, explain how to resume |
-| Snapshot removed during a long download | 404 on a chunk. Re-running picks a newer snapshot. Shared chunks are not reused across staging directories in version 1 |
-| Authenticated records missing, or any mismatch with the anchor | The chunks matched the manifest, so the snapshot itself is bad. Delete staging and say which check failed |
+| Snapshot removed during a long download | 404 on a chunk. Re-running explains that the snapshot is gone and offers `--discard-partial` |
+| Authenticated records missing, or any mismatch with the anchor | Hash the archive again. If a chunk no longer matches, the local disk is at fault: keep the archive so that a retry repairs it. If all match, the snapshot is bad: delete the archive, say which check failed, and record the manifest as rejected so that the next run skips it |
 | Interrupted by a signal or crash | Destination untouched, archive kept |
 
-Connecting may take 10 s and a chunk 120 s, so a stalled server cannot hold a worker
-forever.
+Connecting may take 10 s. The rate floor means a stalling server holds a worker for at most
+about nine minutes per attempt, while a slow but honest link still finishes. At the default
+16 workers the floor is about 2 Mbit/s in total. Slower links need a lower `--jobs`.
 
 ### Rebuilding
 
 The archive must first pass the existing layout checks (known files only, no links, no
-external code path, no unfinished migration or rewind) and its durable block must be `N`.
+external code path) and its durable block must be `N`. The archive is never opened as a node
+store. Its three parts are read separately: the state file, the history files, the code slab.
+Before anything walks the state tree, EthrexDB's allocator audit runs. It proves that every
+page has exactly one owner, so a crafted tree cannot make a small file take forever to visit.
+
 A fresh pure EthrexDB store is created in `build/` and initialised from the trusted genesis.
 
 - **Headers.** Read in canonical order in batches. Each batch checks numbers, hashes and
-  parent links in parallel. The batches must join, start at the trusted genesis hash and
+  parent links in parallel. Hashes are computed from the header bytes. The storage getters
+  fill a header's cached hash from the database key, so that cached value is never used. The batches must join, start at the trusted genesis hash and
   end at `H`. A wrong header is only certain to be caught at the end of the walk, which is
   fine because the store is private and discarded on failure.
 - **Bodies and receipts.** Walk down from `N` while both are present and valid. The first
-  block that lacks either ends the range. If a present record is *invalid*, the snapshot is
-  rejected. The range is written through the function that historical backfill uses, which
+  block where either is missing or invalid ends the range, and the client reports it. This
+  gives an attacker nothing beyond the omission they can already cause, and one damaged old
+  receipt does not void a snapshot. Block `N` itself must be complete. The range is written through the function that historical backfill uses, which
   also creates the transaction index and sets the earliest block.
-- **State.** The archive's flat accounts and slots are streamed, sorted and in parallel by
+- **State.** The archive's accounts and slots are streamed, sorted and in parallel by
   first byte, into the bulk loader that snap sync uses for its final build. The loader
-  computes every storage root and the state root, compares the result with the header's
-  state root before it writes a valid superblock, and then verifies the written pages.
-- **Code.** Every distinct code hash in the accounts is read from the archive, hashed and
-  stored.
-- **Head.** Block `N` becomes canonical through the call that snap sync uses to publish its
-  pivot.
+  ignores the storage roots it is given and computes them, rejects duplicate or unsorted
+  keys, resets storage generations, and compares the state root with the header's before it
+  writes a valid superblock. It then verifies the written pages.
 
-Memory stays bounded: batches have fixed sizes, large contracts are streamed, and a key
-range that holds implausibly many accounts is an error instead of a large allocation.
+  This needs a reader that does not exist yet. For each of 256 shards it must offer an
+  account iterator and a slot iterator that can be reopened, since the loader reads large
+  contracts up to three times. It scans the state tree in bounded key ranges and halves a
+  range that spans too many pages. It drops slots whose storage generation differs from the
+  account's, because those are leftovers of a destroyed contract.
+- **Code.** For every distinct code hash in the accounts, the raw bytecode is read from the
+  archive and hashed, and a new code entry is built from those bytes alone.
+- **Head.** Mainnet has more than 26 million canonical blocks, and one history transaction
+  holds at most a million rows, so the call snap sync uses cannot be reused here. A new storage
+  function for unpublished stores writes the canonical rows in bounded batches together with
+  the headers. A last small transaction then sets the head and flush marker to `N`, after
+  checking that EthrexDB holds exactly that block and root. The store is closed and reopened
+  before use, so no cached head survives.
+
+Memory stays bounded: batches have fixed sizes, no list of all hashes is kept, large contracts
+are streamed, and a key range that holds implausibly many accounts is an error instead of a
+large allocation. The set of distinct code hashes is the one structure that grows with the
+chain, about 100 MB for Mainnet.
 
 The result is what snap sync would have left behind at pivot `N`. That is deliberate. No
 later code path has to know that the data came from a snapshot.
@@ -313,6 +376,7 @@ once it has a network source. That is separate work.
   body, receipt; removed records; planted invalid-block, side-chain and tail records;
   external code path. Each must fail, or be absent from the result.
 - Resume after a kill at several points, and with a corrupted partial archive.
+- Forged jump destinations, a page shared by many branches, and more than a million headers.
 - End to end through a local S3-compatible server, with signed requests, followed by a real
   node that catches up from a second node over devp2p.
 - Timing on the generated chain, and on a Mainnet database when one is available.
@@ -322,3 +386,15 @@ once it has a network source. That is separate work.
 Deltas between snapshots, a logical archive format, several mirrors, BitTorrent and peer
 sources, streaming the rebuild while downloading to avoid holding two copies, a publishing
 job, and Beacon light-client verification that removes trust in a remote beacon node.
+
+## Review record
+
+An independent review of the first draft (2026-12-27) found one blocker, three high, six
+medium and nine low issues. All were accepted and are reflected above, except one:
+
+- *Defer S3 request signing* (low): kept. It is about a hundred lines behind the source
+  interface, public buckets do not need it, and it lets a publisher test a private bucket
+  before opening it. Without it, a real R2 test would require public data.
+
+The suggestion to refuse unknown slot schedules was narrowed. The client cannot recognise a
+schedule it does not know, but a wrong slot can only lead to a refusal.
