@@ -1977,7 +1977,7 @@ impl Blockchain {
                     // AND hold `state_task` through eviction, registry insertion, speculative
                     // spawn, and `tx.send(Some(Ok(())))` (all synchronous O(1) ops, zero
                     // `.await`s) so publication is 100% linearizable with `BaselineWaiterGuard::drop`.
-                    let evicted = {
+                    let (evicted, missed) = {
                         let mut tracker_guard = worker_tracker_task.lock().await;
                         let mut payloads = self_task.payloads.lock().await;
                         let owns_reservation = tracker_guard
@@ -2082,16 +2082,19 @@ impl Blockchain {
                                     arrival_seq: baseline_entry_id,
                                     parent_hash,
                                     cancel: cancel_token,
-                                    latest: empty_arc,
+                                    latest: Arc::clone(&empty_arc),
                                     frozen: false,
                                 }),
                             ),
                         );
                         let _ = tx.send(Some(Ok(())));
                         drop(st);
-                        evicted
+                        // Under the `payloads` lock, so that a better block of the worker above
+                        // cannot come before this one.
+                        (evicted, self_task.built_blocks.publish(empty_arc))
                     };
                     drop(evicted);
+                    drop(missed);
                 });
 
                 tracker_guard
@@ -2282,6 +2285,7 @@ impl Blockchain {
                     // replace it when the new candidate achieves `block_value >= existing`.
                     // Keep the rebuild loop running when a lower-value candidate is skipped so
                     // a later, higher-value rebuild can still upgrade the payload.
+                    let mut kept = None;
                     let (keep_running, discarded) = {
                         let mut guard = self.payloads.lock().await;
                         if let Some((_, PayloadOrTask::Task(task))) =
@@ -2296,6 +2300,7 @@ impl Blockchain {
                                 && !is_parent_superseded(&self.storage, task.parent_hash)
                             {
                                 if should_replace_candidate(&task.latest, &built_arc) {
+                                    kept = Some(Arc::clone(&built_arc));
                                     let prev = std::mem::replace(&mut task.latest, built_arc);
                                     (true, Some(prev))
                                 } else {
@@ -2315,6 +2320,9 @@ impl Blockchain {
                         }
                     };
                     drop(discarded);
+                    if let Some(kept) = kept {
+                        drop(self.built_blocks.publish(kept));
+                    }
                     if !keep_running {
                         break;
                     }
