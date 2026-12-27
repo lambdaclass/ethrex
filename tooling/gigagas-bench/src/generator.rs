@@ -141,6 +141,22 @@ pub fn build_benchmark_genesis(
         genesis.config.amsterdam_time = None;
         let mut code = Vec::new();
         match workload {
+            WorkloadKind::OsakaChurn => {
+                // Write eight new keys and delete the previous block's eight.
+                // The raw slot is (caller << 32) + (block << 8) + i.
+                for i in 0..8 {
+                    // SSTORE(previous, 0), with a no-op for the first block.
+                    code.extend([0x5f, 0x60, 1, 0x43, 0x03]);
+                    code.extend([
+                        0x60, 8, 0x1b, 0x33, 0x60, 32, 0x1b, 0x01, 0x60, i, 0x01, 0x55,
+                    ]);
+                    // SSTORE(current, NUMBER).
+                    code.extend([0x43, 0x43]);
+                    code.extend([
+                        0x60, 8, 0x1b, 0x33, 0x60, 32, 0x1b, 0x01, 0x60, i, 0x01, 0x55,
+                    ]);
+                }
+            }
             WorkloadKind::OsakaCold => {
                 // SSTORE((caller << 8) + i, NUMBER), distinct cold keys per transaction.
                 for i in 0..16 {

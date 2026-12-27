@@ -76,6 +76,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn osaka_churn_deletes_only_previous_keys() -> anyhow::Result<()> {
+        let corpus = generate_corpus(WorkloadKind::OsakaChurn, 3, 4, 16, 0.0, 42).await?;
+        let mut store = Store::new("churn-check", EngineType::InMemory)?;
+        store.add_initial_state(corpus.genesis).await?;
+        let chain = Blockchain::default_with_store(store.clone());
+        for item in corpus.blocks {
+            assert!(item.bal.is_none());
+            let header = item.block.header.clone();
+            chain.add_block(item.block)?;
+            for account in corpus.accounts.iter().take(4) {
+                for number in 0..=header.number {
+                    for i in 0..8u64 {
+                        let key = (U256::from_big_endian(account.address.as_bytes()) << 32usize)
+                            + U256::from((number << 8) + i);
+                        let actual = store.get_storage_at_root(
+                            header.state_root,
+                            ERC20_ADDR,
+                            ethrex_common::H256(key.to_big_endian()),
+                        )?;
+                        assert_eq!(
+                            actual,
+                            (number == header.number).then_some(U256::from(number))
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn osaka_nested_reverts_half_the_writes() -> anyhow::Result<()> {
         let corpus = generate_corpus(WorkloadKind::OsakaNested, 2, 4, 16, 0.0, 42).await?;
         let mut store = Store::new("nested-check", EngineType::InMemory)?;
