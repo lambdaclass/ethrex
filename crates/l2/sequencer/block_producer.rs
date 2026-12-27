@@ -640,6 +640,97 @@ mod tests {
         assert_eq!(node.store.get_latest_block_number().unwrap(), 3);
     }
 
+    #[tokio::test]
+    async fn persistent_leader_follows_a_competing_peer_and_produces_again() {
+        use crate::sequencer::state_updater::tests::change_leader;
+        use ethrex_l2_common::sequencer_state::TrustedSequencer;
+        use ethrex_p2p::rlpx::l2::{block_importer::L2BlockImporter, messages::NewBlock};
+        let mut h = harness().await;
+        h.build_blocks(1).await;
+        let other = h.store().get_block_by_number(1).await.unwrap().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let journal = dir.path().join("ethrexdb.journal");
+        let mut node = producer(&h, dir.path()).await;
+        node.rollup_store =
+            StoreRollup::new(&dir.path().join("rollup"), EngineTypeRollup::SQL).unwrap();
+        node.rollup_store.init().await.unwrap();
+        let store = node.store.clone();
+        let sql = node.rollup_store.clone();
+        let state = node.sequencer_state.clone();
+        store.attach_l2_journal(&journal, true).unwrap();
+        produce(&mut node).await.unwrap();
+        let abandoned = store.get_block_header(1).unwrap().unwrap();
+        assert_ne!(abandoned.hash(), other.hash());
+        let batch = |header: &BlockHeader| ethrex_common::types::batch::Batch {
+            number: 1,
+            first_block: 1,
+            last_block: 1,
+            last_block_hash: Some(header.hash()),
+            state_root: header.state_root,
+            ..Default::default()
+        };
+        sql.seal_batch(batch(&abandoned)).await.unwrap();
+        change_leader(&store, &sql, &state, node.blockchain.clone(), 0, false)
+            .await
+            .unwrap();
+        assert!(!state.can_produce());
+        assert_eq!(sql.get_batch_number().await.unwrap(), Some(0));
+        assert_eq!(store.get_latest_block_number().unwrap(), 0);
+        let signer = Address::repeat_byte(5);
+        let importer = L2BlockImporter::new(state.clone(), TrustedSequencer::new(Some(signer)));
+        importer
+            .submit(
+                0,
+                NewBlock {
+                    block: Arc::new(other.clone()),
+                    fee_config: Default::default(),
+                    signature: Default::default(),
+                },
+                signer,
+            )
+            .unwrap();
+        importer
+            .import_ready_blocks(&store, &node.blockchain, &sql)
+            .await
+            .unwrap();
+        assert_eq!(
+            store.get_canonical_block_hash_sync(1).unwrap(),
+            Some(other.hash())
+        );
+        let receipts = store.get_receipts_for_block(&other.hash()).await.unwrap();
+        assert_eq!(receipts.len(), 1);
+        sql.seal_batch(batch(&other.header)).await.unwrap();
+        change_leader(&store, &sql, &state, node.blockchain.clone(), 1, true)
+            .await
+            .unwrap();
+        assert!(state.can_produce());
+        produce(&mut node).await.unwrap();
+        let tip = store.get_block_header(2).unwrap().unwrap();
+        assert_eq!(tip.parent_hash, other.hash());
+        // The sealed native floor must reject a later attempt to discard SQL batch 1.
+        store
+            .checkpoint_inline_merkle_v2_through(other.hash())
+            .unwrap();
+        assert!(
+            change_leader(&store, &sql, &state, node.blockchain.clone(), 0, false)
+                .await
+                .is_err()
+        );
+        assert_eq!(sql.get_batch_number().await.unwrap(), Some(1));
+        assert!(store.pending_l2_rewind().unwrap().is_none());
+        drop(node);
+        store.shutdown().await.unwrap();
+        drop(store);
+        let mut store = Store::new(dir.path(), EngineType::EthrexDbPureRust).unwrap();
+        store.add_initial_state(h.genesis().clone()).await.unwrap();
+        let pending = store.attach_l2_journal(&journal, false).unwrap();
+        assert_eq!(pending.last().unwrap().hash(), tip.hash());
+        assert_eq!(
+            store.get_receipts_for_block(&other.hash()).await.unwrap(),
+            receipts
+        );
+    }
+
     /// The journal keeps the published blocks and never brings the other one back.
     #[tokio::test]
     async fn a_block_that_was_taken_back_is_not_replayed() {

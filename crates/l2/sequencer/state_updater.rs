@@ -482,7 +482,7 @@ fn determine_new_status(
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use ethrex_common::{
         H256,
@@ -907,6 +907,30 @@ mod tests {
             .sequencer_state
             .new_status(SequencerStatus::Sequencing);
         updater
+    }
+
+    pub(in crate::sequencer) async fn change_leader(
+        store: &Store,
+        sql: &StoreRollup,
+        state: &SequencerState,
+        chain: Arc<Blockchain>,
+        committed: u64,
+        lead: bool,
+    ) -> Result<(), StateUpdaterError> {
+        let l1 = Arc::new(Mutex::new(CommittedOnL1::Batch(committed)));
+        let mut updater = former_leader(&[], l1.clone()).await;
+        updater.store = store.clone();
+        updater.rollup_store = sql.clone();
+        updater.blockchain = chain;
+        updater.sequencer_state = state.clone();
+        if lead {
+            updater.sequencer_address = Address::zero();
+        }
+        let headers = (0..=committed)
+            .map(|n| store.get_block_header(n).unwrap().unwrap())
+            .collect();
+        updater.eth_client = Arc::new(EthClient::new(rpc_node(l1, headers).await).unwrap());
+        updater.update_state().await
     }
 
     /// Otherwise it goes on producing blocks after ones that are not in the chain of L1, and it
