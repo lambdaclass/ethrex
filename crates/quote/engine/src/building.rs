@@ -1,16 +1,17 @@
 //! Quotes on the block that the node is building.
 //!
 //! Only for code inside the node, such as a block builder. They tell what is in a block before
-//! anybody has proposed it, so no RPC method or subscription may answer from them. That is why
-//! they are not part of [`QuoteEngine`], which the RPC server has.
+//! anybody has proposed it, so no RPC method or subscription may answer from them, and nothing
+//! here writes about them to the logs. That is why they are not part of [`QuoteEngine`], which
+//! the RPC server has.
 
 use crate::{Ahead, AheadError, QuoteEngine, Snapshot};
 use arc_swap::ArcSwapOption;
-use ethrex_blockchain::{built_blocks::BuiltBlockFeed, payload::PayloadBuildResult};
+use ethrex_blockchain::built_blocks::{BuiltBlock, BuiltBlockFeed};
 use ethrex_common::H256;
-use std::{sync::Arc, time::Instant};
+use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, warn};
+use tracing::{Dispatch, dispatcher, warn};
 
 /// The pools after a block that the node has built.
 pub struct Building {
@@ -18,6 +19,9 @@ pub struct Building {
     pub block: H256,
     /// Routes and swaps can be asked of it as of any other. See [`QuoteEngine::swap_after`].
     pub ahead: Arc<Ahead>,
+    built: Arc<BuiltBlock>,
+    /// The confirmed pools it started from.
+    base: Arc<Snapshot>,
 }
 
 /// Follows the blocks that the node builds. It works on a thread of its own, after the builder
@@ -25,6 +29,15 @@ pub struct Building {
 pub struct BuildingQuotes {
     engine: Arc<QuoteEngine>,
     latest: ArcSwapOption<Building>,
+}
+
+/// Leaves no quotes behind when the follower ends, however it does.
+struct Forget<'a>(&'a BuildingQuotes);
+
+impl Drop for Forget<'_> {
+    fn drop(&mut self) {
+        self.0.latest.store(None);
+    }
 }
 
 impl BuildingQuotes {
@@ -35,65 +48,81 @@ impl BuildingQuotes {
         }
     }
 
-    /// The pools after the latest block built on the engine's snapshot. `None` if the node is
-    /// building none, or its quotes are not ready.
+    /// The pools after the latest block that the node has built and may still propose. `None`
+    /// from when there is a later block, or later confirmed pools, until those are worked out,
+    /// and once the consensus client has taken the block or its slot is over.
     pub fn latest(&self) -> Option<Arc<Building>> {
-        let head = self.engine.snapshot()?;
+        let base = self.engine.snapshot()?;
         self.latest
             .load_full()
-            .filter(|building| building.ahead.snapshot.hash == head.hash)
+            .filter(|building| building.built.is_current() && Arc::ptr_eq(&building.base, &base))
     }
 
     /// Follows the builder until cancelled.
     pub async fn run(self: Arc<Self>, mut blocks: BuiltBlockFeed, cancel: CancellationToken) {
+        let _forget = Forget(&self);
         let mut changes = self.engine.changes();
-        // Kept until the head moves on. The first block often comes before the engine has the
+        // Kept while its build lasts. The first block often comes before the engine has the
         // pools of its parent, and those can change once more when it has found them all.
-        let mut built: Option<Arc<PayloadBuildResult>> = None;
-        // The snapshot that the latest quotes for `built` started from.
+        let mut built: Option<Arc<BuiltBlock>> = None;
+        // The snapshot that the quotes for `built` started from.
         let mut done: Option<Arc<Snapshot>> = None;
         loop {
+            let ended = async {
+                match &built {
+                    Some(built) => built.ended().await,
+                    None => std::future::pending().await,
+                }
+            };
             tokio::select! {
                 () = cancel.cancelled() => return,
                 block = blocks.next() => (built, done) = (Some(block), None),
                 changed = changes.changed() => if changed.is_err() { return },
+                () = ended => built = None,
             }
-            let (Some(block), Some(head)) = (&built, self.engine.snapshot()) else {
+            let Some(block) = built.as_ref().filter(|block| block.is_current()) else {
+                // Do not hold on to a large block that is of no use any more.
+                (built, done) = (None, None);
+                self.latest.store(None);
                 continue;
             };
-            let header = &block.payload.header;
-            if header.parent_hash != head.hash {
-                self.latest.store(None);
-                if head.number >= header.number {
-                    built = None;
-                }
+            let Some(base) = self.engine.snapshot() else {
+                continue;
+            };
+            let on_base = block.result.payload.header.parent_hash == base.hash;
+            if !on_base || done.as_ref().is_some_and(|done| Arc::ptr_eq(done, &base)) {
                 continue;
             }
-            if done.as_ref().is_some_and(|done| Arc::ptr_eq(done, &head)) {
-                continue;
-            }
-            let started = Instant::now();
+            let Some(work) = blocks.begin_work().await else {
+                return;
+            };
             let (engine, block) = (Arc::clone(&self.engine), Arc::clone(block));
             let quoted = tokio::task::spawn_blocking(move || {
-                let ahead = Arc::new(engine.after_block(&block)?);
-                let block = block.payload.header.hash();
-                Ok::<_, AheadError>(Building { block, ahead })
+                let _work = work;
+                let (base, ahead) = engine.ahead_of_block(&block.result)?;
+                Ok::<_, AheadError>(Building {
+                    block: block.result.payload.header.hash(),
+                    ahead: Arc::new(ahead),
+                    built: block,
+                    base,
+                })
             });
             match quoted.await {
                 Ok(Ok(building)) => {
-                    debug!(
-                        number = head.number + 1,
-                        transactions = building.ahead.transactions,
-                        took = ?started.elapsed(),
-                        "Quotes follow the block being built"
-                    );
+                    done = Some(Arc::clone(&building.base));
                     self.latest.store(Some(Arc::new(building)));
-                    done = Some(head);
                 }
-                // The next change tries again.
-                Ok(Err(error)) => debug!(%error, "No quotes on the block being built"),
-                Err(error) => warn!(%error, "Quoting on the block being built failed"),
+                // The next block or the next change tries again.
+                Ok(Err(_)) => {}
+                // Says nothing of the block, not even why.
+                Err(_) => warn!("Quoting inside the node failed unexpectedly"),
             }
         }
     }
+}
+
+/// Runs something without a word in the logs, whatever it calls. For work on a block that nobody
+/// has proposed: a warning about a pool would tell what the block does to it.
+pub(crate) fn quietly<T>(work: impl FnOnce() -> T) -> T {
+    dispatcher::with_default(&Dispatch::none(), work)
 }

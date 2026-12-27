@@ -41,7 +41,7 @@ fn ordered(a: Address, b: Address) -> Pair {
 }
 
 /// The token pairs followed: each in order, and ETH as WETH.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct Pairs {
     list: Vec<Pair>,
     set: HashSet<Pair>,

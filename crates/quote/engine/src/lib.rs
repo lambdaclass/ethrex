@@ -730,6 +730,19 @@ struct Known {
 }
 
 impl Known {
+    /// A copy to follow pools through blocks that may never land, without what that does not
+    /// need. What it learns on the way is not known of the chain, so it must not come back.
+    fn for_trial(&self) -> Self {
+        Self {
+            pairs: self.pairs.clone(),
+            v4: v4::Known::default(),
+            curve: self.curve.clone(),
+            fluid: self.fluid.clone(),
+            probed: self.probed.clone(),
+            searched: self.searched,
+        }
+    }
+
     /// Looks for the pools of some pairs that have rules of their own.
     fn find_probed(&mut self, next: &mut NextBlock, pairs: &[(Address, Address)]) {
         self.probed.find_vaults(next, pairs);

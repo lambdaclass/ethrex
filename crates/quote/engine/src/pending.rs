@@ -11,6 +11,7 @@
 use crate::{
     Block, Known, Look, QuoteEngine, QuoteError, Snapshot,
     ask::{NextBlock, next_header},
+    building::quietly,
     pinned, view_with,
 };
 use ethrex_blockchain::{
@@ -107,11 +108,27 @@ impl QuoteEngine {
     /// were added at its end. Runs none of its transactions: the builder kept their logs and what
     /// they changed.
     ///
-    /// It tells what is in the block, so it must not be served outside the node. Code that wants
-    /// it all the time has [`crate::BuildingQuotes`].
+    /// It tells what is in the block, so it must not be served outside the node, and it logs
+    /// nothing. Code that wants it all the time has [`crate::BuildingQuotes`].
     pub fn after_block(&self, built: &PayloadBuildResult) -> Result<Ahead, AheadError> {
-        let mut known = self.known.lock().unwrap_or_else(|e| e.into_inner());
-        let old = self.snapshot().ok_or(AheadError::NotReady)?;
+        self.ahead_of_block(built).map(|(_, ahead)| ahead)
+    }
+
+    /// [`Self::after_block`], and the snapshot it started from.
+    pub(crate) fn ahead_of_block(
+        &self,
+        built: &PayloadBuildResult,
+    ) -> Result<(Arc<Snapshot>, Ahead), AheadError> {
+        quietly(|| self.try_block(built))
+    }
+
+    fn try_block(&self, built: &PayloadBuildResult) -> Result<(Arc<Snapshot>, Ahead), AheadError> {
+        // Held to copy and no longer: updates and those who ask for quotes need it too.
+        let (known, old) = {
+            let known = self.known.lock().unwrap_or_else(|e| e.into_inner());
+            let old = self.snapshot().ok_or(AheadError::NotReady)?;
+            (known.for_trial(), old)
+        };
         let block = &built.payload.header;
         if block.parent_hash != old.hash {
             return Err(AheadError::OtherParent(block.number));
@@ -125,7 +142,8 @@ impl QuoteEngine {
             changes: built.account_updates.clone(),
             time: Some(block.timestamp),
         };
-        self.settle(&old, &head, state, ran, &mut known)
+        let ahead = self.settle(&old, &head, state, ran, known)?;
+        Ok((old, ahead))
     }
 
     fn run_ahead(
@@ -133,9 +151,10 @@ impl QuoteEngine {
         transactions: impl Iterator<Item = MempoolTransaction>,
         all: bool,
     ) -> Result<Ahead, AheadError> {
-        let started = Instant::now();
         // Keeps the pools that are known in step with the snapshot.
-        let mut known = self.known.lock().unwrap_or_else(|e| e.into_inner());
+        let known = self.known.lock().unwrap_or_else(|e| e.into_inner());
+        // Only now, so that waiting for others does not cost transactions.
+        let started = Instant::now();
         let old = self.snapshot().ok_or(AheadError::NotReady)?;
         let head = self.header(&old)?;
         let next = next_with_fee(&head);
@@ -190,7 +209,7 @@ impl QuoteEngine {
             changes,
             time: None,
         };
-        self.settle(&old, &head, state, ran, &mut known)
+        self.settle(&old, &head, state, ran, known.for_trial())
     }
 
     /// The pools once transactions have run on the state of `head`, the block of `old`.
@@ -200,7 +219,7 @@ impl QuoteEngine {
         head: &BlockHeader,
         state: StoreVmDatabase,
         ran: Ran,
-        known: &mut Known,
+        mut known: Known,
     ) -> Result<Ahead, AheadError> {
         let Ran {
             logs,
@@ -226,11 +245,7 @@ impl QuoteEngine {
         if let Some(time) = time {
             asked = asked.at(time);
         }
-        // Following a Curve pool also notes whether it still moves with time. That has to come
-        // from the chain alone, or the engine would stop reading a pool that still does.
-        let sources = known.curve.sources.clone();
-        let followed = self.follow(&old.pools, &blocks, &view, &mut asked, known);
-        known.curve.sources = sources;
+        let followed = self.follow(&old.pools, &blocks, &view, &mut asked, &mut known);
         let (pools, _) = followed?;
         Ok(Ahead {
             snapshot: Arc::new(Snapshot::new(old.number, old.hash, pools, &self.core)),

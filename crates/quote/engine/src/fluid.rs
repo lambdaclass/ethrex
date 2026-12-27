@@ -61,7 +61,7 @@ struct Source {
 }
 
 /// Pools followed so far.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct Known {
     sources: Vec<Source>,
     /// Those that trade no pair followed so far.

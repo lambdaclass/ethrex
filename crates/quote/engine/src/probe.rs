@@ -42,7 +42,7 @@ const MAX_SAMPLES: usize = 160;
 /// Blocks until a pool that refused every swap is tried again, if nothing changes before.
 const REST: u64 = 300;
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Source {
     /// The pool, with its last curve if it has one.
     pool: Pool,
@@ -50,14 +50,14 @@ struct Source {
     /// It goes by the state of other pools that are followed.
     leans: bool,
     /// The storage the samples read, and what was there.
-    watched: BTreeMap<(Address, H256), U256>,
+    watched: Arc<BTreeMap<(Address, H256), U256>>,
     /// The outcome changes with time alone.
     restless: bool,
     sampled_at: Option<u64>,
     decimals: Option<[u32; 2]>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct Known {
     sources: Vec<Source>,
     /// How many to follow beyond [`MAX_POOLS`].
@@ -89,7 +89,7 @@ impl Known {
             },
             works: false,
             leans: false,
-            watched: BTreeMap::new(),
+            watched: Arc::default(),
             restless: true,
             sampled_at: None,
             decimals: None,
@@ -224,7 +224,7 @@ impl Known {
 
 impl Source {
     fn unchanged(&self, view: &View) -> Result<bool, QuoteError> {
-        for ((address, slot), value) in &self.watched {
+        for ((address, slot), value) in &*self.watched {
             if read(view, *address, *slot)? != *value {
                 return Ok(false);
             }
@@ -249,7 +249,7 @@ impl Source {
         self.leans = self.leans_on(bench, others, decimals.map(|n| 10u128.saturating_pow(n)));
         if self.leans {
             self.works = false;
-            self.watched.clear();
+            self.watched = Arc::default();
             self.pool.state = State::Unknown;
             return Ok(());
         }
@@ -270,10 +270,9 @@ impl Source {
         let aside = |address: &Address| {
             matches!(self.pool.kind, Kind::V4 { .. } | Kind::Balancer) && tokens.contains(address)
         };
-        self.watched.clear();
+        self.watched = Arc::default();
         for (address, slot) in reads.into_iter().filter(|(address, _)| !aside(address)) {
-            self.watched
-                .insert((address, slot), read(view, address, slot)?);
+            Arc::make_mut(&mut self.watched).insert((address, slot), read(view, address, slot)?);
         }
         self.restless = restless;
         self.works = matches!(state, State::Sampled(_));

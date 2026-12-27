@@ -209,7 +209,7 @@ impl Source {
 }
 
 /// Curve pools followed so far.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct Known {
     pub sources: Vec<Source>,
 }

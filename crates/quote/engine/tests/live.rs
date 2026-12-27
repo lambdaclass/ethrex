@@ -3524,13 +3524,30 @@ async fn only_the_node_sees_the_block_being_built() {
             .await
             .unwrap();
     }
+    // Which subscription a message is for, and the block it tells of.
+    let mut hear = async || {
+        let wait = Duration::from_secs(10);
+        let message = tokio::time::timeout(wait, heard.recv()).await;
+        let message = message.expect("no message").expect("no more messages");
+        let message: Value = serde_json::from_str(&message).unwrap();
+        let params = &message["params"];
+        let id = params["subscription"].as_str().unwrap().to_owned();
+        (id, params["result"].clone())
+    };
+    let [route_id, pools_id] = [ids[0].clone(), ids[1].clone()];
     // Both start with how things are.
-    let quiet = Duration::from_millis(300);
-    let mut first = 0;
-    while let Ok(Some(_)) = tokio::time::timeout(quiet, heard.recv()).await {
-        first += 1;
+    let (mut route, mut every_pool) = (false, false);
+    while !(route && every_pool) {
+        let (id, told) = hear().await;
+        assert_eq!(told["blockHash"], serde_json::json!(genesis.hash()));
+        if id == route_id {
+            assert!(!told["legs"].as_array().unwrap().is_empty());
+            route = true;
+        } else {
+            assert_eq!(id, pools_id);
+            every_pool = told["complete"] == true;
+        }
     }
-    assert!(first >= 2, "{first} messages");
     let before = answers().await;
     let confirmed = engine.snapshot().unwrap();
 
@@ -3556,6 +3573,7 @@ async fn only_the_node_sees_the_block_being_built() {
     let latest = eventually("a better block", || with(2)).await;
 
     let built = chain.blockchain.get_payload(1).await.unwrap();
+    assert!(building.latest().is_none(), "nobody builds it any more");
     assert_eq!(latest.block, built.payload.header.hash());
     let again = engine.after_block(&built).unwrap();
     assert_eq!(
@@ -3576,8 +3594,6 @@ async fn only_the_node_sees_the_block_being_built() {
     // Nobody outside is any the wiser.
     assert!(Arc::ptr_eq(&confirmed, &engine.snapshot().unwrap()));
     assert_eq!(answers().await, before);
-    let heard_now = tokio::time::timeout(quiet, heard.recv()).await;
-    assert!(heard_now.is_err(), "{heard_now:?}");
     for method in ["quote_building", "quote_afterBlock", "quote_latest"] {
         let request = request(method, serde_json::json!([trade]));
         let answer = ethrex_rpc::map_http_requests(&request, context.clone()).await;
@@ -3620,12 +3636,86 @@ async fn only_the_node_sees_the_block_being_built() {
     engine.update().unwrap();
     let next = eventually("quotes on the next block", || building.latest()).await;
     assert_eq!(next.ahead.snapshot.hash, head.hash());
-    let heard_now = tokio::time::timeout(quiet, heard.recv()).await;
-    assert!(heard_now.is_ok(), "the subscriptions were alive all along");
+    // A build on a block that is not the head any more does not get in its way. Once it can be
+    // fetched, it would have.
+    let blockchain = Arc::clone(&chain.blockchain);
+    blockchain
+        .initiate_payload_build(chain.template(&genesis, 3), 3)
+        .await
+        .unwrap();
+    chain.blockchain.get_payload(3).await.unwrap();
+    assert!(Arc::ptr_eq(&next, &building.latest().unwrap()));
     assert_ne!(answers().await, before);
+    // Messages come in order. So if one had told of the block before it was in the chain, it
+    // would come before these.
+    let (mut route, mut every_pool) = (false, false);
+    while !(route && every_pool) {
+        let (id, told) = hear().await;
+        assert_eq!(told["blockHash"], serde_json::json!(head.hash()), "{told}");
+        route |= id == route_id;
+        every_pool |= id == pools_id && told["complete"] == true;
+    }
+
+    // Nothing is left when the node stops following.
 
     stop.cancel();
     following.await.unwrap();
+    assert!(building.latest().is_none());
+}
+
+/// Keeps what is logged on one thread.
+#[derive(Clone, Default)]
+struct Written(Arc<std::sync::Mutex<Vec<String>>>);
+
+impl tracing::Subscriber for Written {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn new_span(&self, span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        self.0.lock().unwrap().push(format!("{span:?}"));
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        self.0.lock().unwrap().push(format!("{event:?}"));
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+/// A pool that cannot be followed is worth a warning, but not when that comes from a block that
+/// nobody has proposed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_block_being_built_leaves_no_trace_in_the_logs() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = Chain::new(dir.path(), genesis()).await;
+    let head = chain.store.get_block_header(0).unwrap().unwrap();
+    let pairs = [(address(WETH), address(USDC))];
+    let engine = QuoteEngine::new(chain.store.clone(), &pairs);
+    engine.update().unwrap();
+    let calls = [(V3_LOW, mint(203_000, 203_800, 3 * E18))];
+    let txs = calls.iter().map(|(to, data)| chain.sign(0, to, data));
+    let mut built = chain.build(&head, txs.collect());
+    // The bitmap marks ticks that hold nothing.
+    let account = built.account_updates.iter_mut();
+    let pool = account.filter(|update| update.address == address(V3_LOW));
+    for update in pool {
+        for word in 70..90 {
+            update
+                .added_storage
+                .insert(H256(slot_of(signed(word), 6).to_big_endian()), U256::MAX);
+        }
+    }
+    let written = Written::default();
+    let ahead = tracing::subscriber::with_default(written.clone(), || {
+        tracing::warn!("heard");
+        engine.after_block(&built).unwrap()
+    });
+    let lost = engine.snapshot().unwrap().pools.len() - ahead.snapshot.pools.len();
+    assert_eq!(lost, 1, "the pool is left out, or this test shows nothing");
+    let written = written.0.lock().unwrap();
+    assert_eq!(written.len(), 1, "{written:?}");
 }
 
 fn request_subscription(name: &str) -> ethrex_rpc::utils::RpcRequest {
@@ -3713,6 +3803,7 @@ async fn building_costs() {
         for round in 0..60 {
             for followed in if round % 2 == 0 { [0, 1] } else { [1, 0] } {
                 // Without a pause a run of blocks keeps the follower busy while the next is built.
+                let mut waiting = Vec::new();
                 for i in 0..10 {
                     random += 1;
                     let template = chain.template(&head, random);
@@ -3723,25 +3814,27 @@ async fn building_costs() {
                         .await
                         .unwrap();
                     let started = t.elapsed();
-                    let ready = Instant::now();
-                    let built = builders[followed].get_payload(random).await.unwrap();
-                    let fetched = ready.elapsed();
-                    assert_eq!(built.payload.body.transactions.len(), 50);
                     if i > 0 {
                         took[followed][0].push(started);
-                        took[followed][1].push(fetched);
                     }
+                    waiting.push(random);
                     if pause {
+                        let ready = Instant::now();
+                        while followed == 1 && building.latest().is_none() {
+                            assert!(ready.elapsed() < Duration::from_secs(5));
+                            tokio::task::yield_now().await;
+                        }
                         if followed == 1 {
-                            let hash = built.payload.header.hash();
-                            while building.latest().is_none_or(|latest| latest.block != hash) {
-                                assert!(ready.elapsed() < Duration::from_secs(5));
-                                tokio::task::yield_now().await;
-                            }
                             quoted.push(ready.elapsed());
                         }
                         tokio::time::sleep(Duration::from_millis(2)).await;
                     }
+                }
+                for id in waiting {
+                    let t = Instant::now();
+                    let built = builders[followed].get_payload(id).await.unwrap();
+                    took[followed][1].push(t.elapsed());
+                    assert_eq!(built.payload.body.transactions.len(), 50);
                 }
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
