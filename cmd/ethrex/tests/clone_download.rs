@@ -3,7 +3,7 @@
 #![cfg(all(target_os = "linux", feature = "ethrexdb", not(feature = "l2")))]
 
 use bytes::Bytes;
-use ethrex::labs_self_heal::read_storage_meta_checked;
+use ethrex::labs_self_heal::{COMPILED_DATA_EPOCH, read_storage_meta_checked};
 use ethrex_blockchain::{
     Blockchain,
     fork_choice::apply_fork_choice_with_deep_reorg,
@@ -476,6 +476,8 @@ async fn download_builds_a_node_that_catches_up() {
     let datadir = chain.path("node/chain-1729");
     let record = read_storage_meta_checked(&datadir).unwrap().unwrap();
     assert_eq!(record.sync_mode.as_deref(), Some("snap"));
+    assert_eq!(record.data_epoch.as_deref(), Some(COMPILED_DATA_EPOCH));
+    assert_eq!(record.chain_id, Some(chain.genesis.config.chain_id));
     {
         let store = Store::open_read_only(&datadir).unwrap();
         assert_eq!(store.get_latest_block_header().hash(), head.hash());
@@ -1238,6 +1240,22 @@ async fn local_faults_do_not_condemn_a_snapshot() {
     assert!(!chain.path(".ethrex-clone-download-copy").exists());
 
     succeeded(chain.run(&args, &[]));
+
+    // Networks have names, and the snapshot has to be for the one asked for.
+    let named = |name| {
+        let args = ["download", &server, "named", "--network", name];
+        chain.run(&[&args[..], &common[2..], &anchor].concat(), &[])
+    };
+    failed(named("mainnet"), "for another block, chain or format");
+    failed(named("no-such-network"), "--network");
+
+    // The epoch that the node would use is recorded.
+    let args = [&["download", &server, "epoch"][..], &common, &anchor].concat();
+    succeeded(chain.run(&args, &[("ETHREX_DATA_EPOCH", "e1")]));
+    let record = read_storage_meta_checked(&chain.path("epoch"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(record.data_epoch.as_deref(), Some("e1"));
 
     // A problem with the local files stops the client, and the next run carries on.
     let staging = chain.path(".ethrex-clone-download-local");

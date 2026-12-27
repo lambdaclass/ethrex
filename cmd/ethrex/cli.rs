@@ -1434,24 +1434,30 @@ pub enum Subcommand {
     PartialStatefulNode(crate::partial::PartialCommand),
 }
 
+/// Run `ethrex clone` with this binary's networks and the data epoch that a new node would get.
+#[cfg(feature = "ethrexdb")]
+pub fn run_clone(command: ethrex_clone::CloneCommand) -> eyre::Result<()> {
+    let host = ethrex_clone::Host {
+        network: |name| {
+            let network = Network::from(name);
+            Ok((network.get_genesis()?, network.datadir_suffix()))
+        },
+        data_epoch: |datadir| {
+            let mode = SyncMode::Snap;
+            let policy = crate::labs_self_heal::resolve_l1_storage_policy(
+                datadir, false, None, &mode, false,
+            )?;
+            Ok(policy.data_epoch)
+        },
+    };
+    command.run_with(host).map_err(|err| eyre::eyre!("{err:#}"))
+}
+
 impl Subcommand {
     pub async fn run(self, opts: &Options) -> eyre::Result<()> {
         #[cfg(feature = "ethrexdb")]
         if let Self::Clone(command) = self {
-            let host = ethrex_clone::Host {
-                network: |name| {
-                    let network = Network::from(name);
-                    Ok((network.get_genesis()?, network.datadir_suffix()))
-                },
-                data_epoch: |datadir| {
-                    let mode = SyncMode::Snap;
-                    let policy = crate::labs_self_heal::resolve_l1_storage_policy(
-                        datadir, false, None, &mode, false,
-                    )?;
-                    Ok(policy.data_epoch)
-                },
-            };
-            return command.run_with(host).map_err(|err| eyre::eyre!("{err:#}"));
+            return run_clone(command);
         }
         let network = get_network(opts);
         // For subcommands that touch a network-suffixed datadir, parse and validate `genesis`
