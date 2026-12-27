@@ -2,6 +2,7 @@
 members = [
   "benches",
   "cmd/ethrex",
+  "cmd/ethrex-replay",
   "crates/blockchain",
   "crates/blockchain/dev",
   "crates/builder",
@@ -13,6 +14,7 @@ members = [
   "crates/l2/common",
   "crates/l2/prover",
   "crates/prover",
+  "crates/replay",
   "crates/guest-program",
   "crates/l2/sdk",
   "crates/l2/sdk/contract_utils",
