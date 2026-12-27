@@ -31,10 +31,10 @@
 //!
 //! ## Memory Model & Stage 3 Scaling Note
 //! Cold record payloads (`> 64 B`) live off-heap in `seg-*.dat` with a strictly byte-bounded LRU
-//! cache (`<= 32 MiB`) and bounded descriptor cache (`<= 64` FDs). In Stage 2b, table key-to-
-//! [`ValueLoc`] indexes are kept in per-table `Arc<BTreeMap>` structures (suitable for bounded
-//! test/burn-in histories); disk-backed/partitioned persistent indexes for billion-key archival
-//! history are tracked for Stage 3 before switching the production default.
+//! cache (`<= 32 MiB`) and bounded descriptor cache (`<= 64` FDs). Each table keeps its recent
+//! changes in a `BTreeMap` and the rest of its key-to-[`ValueLoc`] index in immutable
+//! `idx-NNNNNN.sst` files, grouped into sorted runs (see `pure_rust_index::SstRun`). Runs merge in
+//! tiers and in bounded steps, so a commit never waits for a table to be rewritten.
 
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
@@ -326,7 +326,7 @@ pub(super) enum StoredEntry {
 /// - `mem`: bounded recent delta (`Inline` | `Segment` | `Tombstone`), flushed to `idx-*.sst`
 ///   during manifest compaction once it grows past `sst_flush_threshold_entries`.
 /// - `range_deletes`: disjoint half-open intervals `[start, end)` shadowing older keys in `runs`
-///   for keys not subsequently re-inserted into `mem`. Cleared during k-way SST compaction.
+///   for keys not subsequently re-inserted into `mem`. They move to a run along with `mem`.
 /// - `runs`: immutable disk-backed `idx-NNNNNN.sst` files, as sorted runs ordered newest-to-oldest.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct TableIndex {
