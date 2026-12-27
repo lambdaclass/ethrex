@@ -167,11 +167,12 @@ async fn generate() {
     let mut parent = genesis.get_block().header;
     let genesis_hash = parent.hash();
     let mut recent = VecDeque::from([(0, genesis_hash, parent.state_root)]);
-    let (start, mut round, mut last) = (Instant::now(), 0, blocks);
+    let (start, mut round, mut last, mut cut) = (Instant::now(), 0, blocks, false);
     let mut number = 0;
     while number < last {
         number += 1;
-        if last == blocks && start.elapsed().as_secs() > budget {
+        if !cut && start.elapsed().as_secs() > budget {
+            cut = true;
             last = blocks.min(number + FULL_TAIL);
             println!("time budget reached at block {number}, stopping at {last}");
         }
