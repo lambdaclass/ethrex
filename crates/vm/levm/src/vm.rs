@@ -8153,6 +8153,7 @@ mod tx_entry_warmth_and_call_frame_pool_tests {
                 parent.extend([0x61, 0x7f, 0xff, op, 0x60, offset, 0x52]);
             }
             parent.extend([0x60, 128, 0x5f, 0xf3]);
+            let mut ready_gas = None;
             for (target, ready, success, output) in [
                 (answer(0xf3), true, 1, 42),
                 (answer(0xfd), true, 0, 42),
@@ -8239,6 +8240,12 @@ mod tx_entry_warmth_and_call_frame_pool_tests {
                         seeded || !ready,
                         "{op:#x}, seeded={seeded}, ready={ready}"
                     );
+                }
+                // The pending target follows the same code with a ready bitmap.
+                if ready {
+                    ready_gas = gas;
+                } else {
+                    assert_eq!(gas, ready_gas, "{op:#x}");
                 }
             }
         }
