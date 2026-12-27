@@ -63,7 +63,7 @@ async fn restored_checkpoint_fork_witness_and_streams() {
             "--network",
             genesis_path.to_str().unwrap(),
             "--storage-backend",
-            "ethrexdb",
+            "ethrexdb-pure",
             "import",
             "three.rlp",
         ],
@@ -141,22 +141,29 @@ async fn restored_checkpoint_fork_witness_and_streams() {
     assert!(!destination.exists());
     let bundle: serde_json::Value =
         serde_json::from_slice(&fs::read(cwd.join("objects").join(&id)).unwrap()).unwrap();
-    let code = bundle["files"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|item| item["name"] == "ethrexdb.code")
-        .unwrap();
-    let chunk = cwd
-        .join("objects")
-        .join(code["chunks"][0].as_str().unwrap());
-    let mut original = fs::read(&chunk).unwrap();
-    original[0] ^= 1;
-    fs::write(&chunk, &original).unwrap();
-    cli(cwd, &[restore.as_slice(), &anchor].concat(), false);
-    assert!(!destination.exists());
-    original[0] ^= 1;
-    fs::write(&chunk, &original).unwrap();
+    assert_eq!(bundle["version"], 3);
+    for name in [
+        "ethrexdb.code",
+        "chain_history/manifest.bin",
+        "chain_history/seg-000000.dat",
+    ] {
+        let code = bundle["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["name"] == name)
+            .unwrap();
+        let chunk = cwd
+            .join("objects")
+            .join(code["chunks"][0].as_str().unwrap());
+        let mut original = fs::read(&chunk).unwrap();
+        original[0] ^= 1;
+        fs::write(&chunk, &original).unwrap();
+        cli(cwd, &[restore.as_slice(), &anchor].concat(), false);
+        assert!(!destination.exists());
+        original[0] ^= 1;
+        fs::write(&chunk, &original).unwrap();
+    }
     cli(cwd, &[restore.as_slice(), &anchor].concat(), true);
     cli(cwd, &[restore.as_slice(), &anchor].concat(), false);
     cli(
@@ -171,6 +178,18 @@ async fn restored_checkpoint_fork_witness_and_streams() {
         fs::read(source.join("ethrexdb.code")).unwrap(),
         fs::read(destination.join("ethrexdb.code")).unwrap()
     );
+    for copy in [cwd.join("direct"), destination.clone()] {
+        assert!(!copy.join("CURRENT").exists());
+        for file in bundle["files"].as_array().unwrap() {
+            let name = file["name"].as_str().unwrap();
+            if name.starts_with("chain_history/") {
+                assert_eq!(
+                    fs::read(source.join(name)).unwrap(),
+                    fs::read(copy.join(name)).unwrap()
+                );
+            }
+        }
+    }
     {
         let fork = ForkEngine::new(ForkConfig {
             datadir: Some(destination.clone()),
@@ -199,7 +218,7 @@ async fn restored_checkpoint_fork_witness_and_streams() {
         assert_eq!(diff["truncated"], false);
     }
 
-    let mut store = Store::new(&destination, EngineType::EthrexDbHybrid).unwrap();
+    let mut store = Store::new(&destination, EngineType::EthrexDbPureRust).unwrap();
     store.add_initial_state(genesis.clone()).await.unwrap();
     cli(
         cwd,

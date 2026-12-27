@@ -5604,13 +5604,16 @@ pub fn inspect_pure_rust_history_readonly(
 }
 
 fn is_known_pure_rust_history_entry_name(name: &str) -> bool {
+    matches!(name, "manifest.bin.tmp" | "durable.bin.tmp")
+        || is_pure_rust_history_snapshot_file(name)
+}
+
+/// True only for canonical, persistent file basenames in chain_history.
+/// Temporary publication files must never travel with a snapshot.
+pub fn is_pure_rust_history_snapshot_file(name: &str) -> bool {
     matches!(
         name,
-        FORMAT_ID_FILENAME
-            | "manifest.bin"
-            | "manifest.bin.tmp"
-            | DURABLE_MARK_FILENAME
-            | "durable.bin.tmp"
+        FORMAT_ID_FILENAME | "manifest.bin" | DURABLE_MARK_FILENAME
     ) || is_canonical_u32_name(name, "seg-", ".dat").is_some()
         || is_canonical_u64_name(name, "wal-", ".log").is_some()
         || is_canonical_u64_name(name, "idx-", ".sst").is_some()

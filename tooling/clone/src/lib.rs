@@ -25,7 +25,7 @@ pub struct CloneCommand {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Clone a stopped hybrid datadir directly, without an intermediate object store.
+    /// Clone a stopped pure EthrexDB datadir directly, without an intermediate object store.
     #[cfg(all(feature = "datadir", target_os = "linux"))]
     Local {
         source: PathBuf,
@@ -36,7 +36,7 @@ enum Command {
     /// Print the durable checkpoint identity, without using it as a trust anchor.
     #[cfg(all(feature = "datadir", target_os = "linux"))]
     Inspect { directory: PathBuf },
-    /// Snapshot a stopped hybrid datadir, including history and managed bytecode.
+    /// Snapshot a stopped pure EthrexDB datadir, including history and managed bytecode.
     #[cfg(all(feature = "datadir", target_os = "linux"))]
     PackDir { source: PathBuf, objects: PathBuf },
     /// Reassemble and verify a complete directory, publishing it without replacement.

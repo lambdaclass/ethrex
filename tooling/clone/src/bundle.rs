@@ -1,10 +1,12 @@
-//! Offline hybrid EthrexDB bundle. Only the state file is committed by the execution
+//! Offline pure EthrexDB bundle. Only the state file is committed by the execution
 //! root. The caller must also pin the manifest to authenticate history and configuration.
 use super::*;
 use ethrex_storage::{
-    DATADIR_LOCK_FILENAME, ETHREXDB_CODE_FILENAME, ETHREXDB_STATE_FILENAME,
+    CHAIN_HISTORY_SUBDIR, DATADIR_LOCK_FILENAME, ETHREXDB_CODE_FILENAME, ETHREXDB_STATE_FILENAME,
     ETHREXDB_STORE_SCHEMA_VERSION, STORE_METADATA_FILENAME, Store, StoreConfig,
-    configured_external_code_slab_paths, store::read_store_schema_version,
+    configured_external_code_slab_paths, inspect_pure_rust_history_readonly,
+    is_pure_rust_history_snapshot_file, store::read_store_schema_version,
+    validate_pure_rust_history_dir_readonly,
 };
 use rustix::fs::{CWD, RenameFlags, renameat_with};
 use std::{collections::BTreeSet, fs};
@@ -37,25 +39,19 @@ struct Sidecar {
     chunks: Vec<String>,
 }
 
-fn numbered(s: &str) -> bool {
-    !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit())
-}
+// Version 2 contained flat RocksDB files. Never interpret them as native history.
+const BUNDLE_VERSION: u8 = 3;
 
-// Never archive the whole directory. In particular, node keys, JWTs, options,
-// diagnostics, volatile cache indexes and lock contents must stay on the source.
 fn allowed(name: &str) -> bool {
-    matches!(
-        name,
-        "CURRENT" | "IDENTITY" | STORE_METADATA_FILENAME | ETHREXDB_CODE_FILENAME
-    ) || name.strip_prefix("MANIFEST-").is_some_and(numbered)
-        || [".sst", ".log", ".blob"]
-            .iter()
-            .any(|ext| name.strip_suffix(ext).is_some_and(numbered))
+    matches!(name, STORE_METADATA_FILENAME | ETHREXDB_CODE_FILENAME)
+        || name.split_once('/').is_some_and(|(dir, file)| {
+            dir == CHAIN_HISTORY_SUBDIR && is_pure_rust_history_snapshot_file(file)
+        })
 }
 
 fn check_layout(dir: &Path) -> Result<()> {
     for name in [
-        "chain_history",
+        "CURRENT",
         ".ethrex_transition_in_progress",
         "ethrexdb.pivot_manifest",
         "ethrexdb.dat.prev",
@@ -66,7 +62,6 @@ fn check_layout(dir: &Path) -> Result<()> {
         );
     }
     for name in [
-        "CURRENT",
         DATADIR_LOCK_FILENAME,
         ETHREXDB_STATE_FILENAME,
         STORE_METADATA_FILENAME,
@@ -89,14 +84,7 @@ fn check_layout(dir: &Path) -> Result<()> {
             );
         }
     }
-    let current = dir.join("CURRENT");
-    ensure!(current.metadata()?.len() <= 128, "oversized CURRENT");
-    let text = fs::read_to_string(current)?;
-    let active = text.strip_suffix('\n').context("invalid CURRENT")?;
-    ensure!(
-        active.strip_prefix("MANIFEST-").is_some_and(numbered) && dir.join(active).is_file(),
-        "invalid active RocksDB manifest"
-    );
+    validate_pure_rust_history_dir_readonly(dir, CHAIN_HISTORY_SUBDIR)?;
     ensure!(
         read_store_schema_version(dir)? == Some(ETHREXDB_STORE_SCHEMA_VERSION),
         "incompatible database schema"
@@ -114,8 +102,12 @@ fn mount(dir: &Path) -> Result<(Store, Anchor)> {
     check_layout(dir)?;
     let (store, backend) =
         Store::open_read_only_strict_with_config(dir, StoreConfig::default(), None)?;
-    ensure!(backend == "ethrexdb", "expected hybrid EthrexDB");
+    ensure!(backend == "ethrexdb-pure", "expected pure EthrexDB");
     check_layout(dir)?;
+    let health = inspect_pure_rust_history_readonly(dir)?.context("missing chain history")?;
+    if !health.full_segment_crc_verified {
+        eprintln!("Large history: verified segment extents, skipped full payload CRC scan");
+    }
     store.verify_v2_genesis_compatibility()?;
     let header = store.try_get_latest_block_header()?;
     let genesis = store
@@ -185,6 +177,21 @@ fn sidecars(dir: &Path) -> Result<Vec<String>> {
             names.push(name);
         }
     }
+    for entry in fs::read_dir(dir.join(CHAIN_HISTORY_SUBDIR))? {
+        let entry = entry?;
+        let name = entry
+            .file_name()
+            .into_string()
+            .map_err(|_| anyhow::anyhow!("invalid history filename"))?;
+        if matches!(name.as_str(), "manifest.bin.tmp" | "durable.bin.tmp") {
+            continue;
+        }
+        ensure!(
+            entry.file_type()?.is_file() && is_pure_rust_history_snapshot_file(&name),
+            "invalid history file {name}"
+        );
+        names.push(format!("{CHAIN_HISTORY_SUBDIR}/{name}"));
+    }
     names.sort();
     Ok(names)
 }
@@ -231,7 +238,7 @@ pub(super) fn pack_dir(source: &Path, objects: &Path) -> Result<String> {
         });
     }
     let data = serde_json::to_vec(&Bundle {
-        version: 2,
+        version: BUNDLE_VERSION,
         anchor,
         state_manifest,
         files,
@@ -255,7 +262,7 @@ pub(super) fn restore_dir(
 ) -> Result<()> {
     let bundle: Bundle = serde_json::from_slice(&read_object(objects, id, MAX_MANIFEST)?)?;
     ensure!(
-        bundle.version == 2 && bundle.anchor == *expected,
+        bundle.version == BUNDLE_VERSION && bundle.anchor == *expected,
         "wrong bundle version or trusted checkpoint"
     );
     let mut names = BTreeSet::new();
@@ -299,7 +306,10 @@ fn stage(
         .unwrap_or(Path::new("."));
     let staging = tempfile::tempdir_in(parent)?;
     let dir = staging.path();
+    let history = dir.join(CHAIN_HISTORY_SUBDIR);
+    fs::create_dir(&history)?;
     populate(dir)?;
+    File::open(history)?.sync_all()?;
     File::create_new(dir.join(DATADIR_LOCK_FILENAME))?.sync_all()?;
     let (guard, anchor) = mount(dir)?;
     ensure!(
@@ -332,12 +342,14 @@ mod tests {
     }
 
     #[test]
-    fn sidecars_are_flat_and_explicit() {
+    fn sidecars_allow_only_canonical_history_and_managed_files() {
         for name in [
-            "CURRENT",
-            "MANIFEST-000001",
-            "000123.sst",
-            "001234.log",
+            "chain_history/format.id",
+            "chain_history/manifest.bin",
+            "chain_history/durable.bin",
+            "chain_history/seg-000000.dat",
+            "chain_history/idx-1234567.sst",
+            "chain_history/wal-000001.log",
             "ethrexdb.code",
             "metadata.json",
         ] {
@@ -346,6 +358,16 @@ mod tests {
         for name in [
             "",
             ".",
+            "CURRENT",
+            "MANIFEST-000001",
+            "000123.sst",
+            "001234.log",
+            "chain_history/../metadata.json",
+            "chain_history//manifest.bin",
+            "chain_history/manifest.bin.tmp",
+            "chain_history/idx-01.sst",
+            "chain_history/seg-4294967296.dat",
+            "chain_history/wal-0000000.log",
             "node.key",
             "jwt.hex",
             "LOCK",
@@ -371,7 +393,8 @@ mod tests {
         symlink(&src, tmp.path().join("alias"))?;
         assert!(outside_source(&src, &tmp.path().join("alias/objects")).is_err());
         assert!(!src.join("objects").exists());
-        symlink("node.key", src.join("123.sst"))?;
+        fs::create_dir(src.join(CHAIN_HISTORY_SUBDIR))?;
+        symlink("../node.key", src.join("chain_history/seg-000001.dat"))?;
         assert!(sidecars(&src).is_err());
         Ok(())
     }
@@ -398,11 +421,14 @@ mod tests {
         let target = tmp.path().join("snapshot");
         for (names, len) in [
             (vec!["../leak"], 0),
-            (vec!["CURRENT", "CURRENT"], 0),
-            (vec!["00001.sst"], 1),
+            (
+                vec!["chain_history/format.id", "chain_history/format.id"],
+                0,
+            ),
+            (vec!["chain_history/idx-000001.sst"], 1),
         ] {
             let bundle = Bundle {
-                version: 2,
+                version: BUNDLE_VERSION,
                 anchor: anchor(),
                 state_manifest: "missing".into(),
                 files: names
