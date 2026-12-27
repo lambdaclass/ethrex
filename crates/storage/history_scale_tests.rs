@@ -20,13 +20,15 @@ use ethrex_common::types::{AccountState, BlockBody, BlockHeader, Genesis};
 use ethrex_common::{H256, U256};
 use ethrex_rlp::encode::RLPEncode;
 
-use crate::api::tables::{CANONICAL_BLOCK_HASHES, CHAIN_DATA, RECEIPTS_V2, TRANSACTION_LOCATIONS};
+use crate::api::tables::{
+    CANONICAL_BLOCK_HASHES, CHAIN_DATA, MISC_VALUES, RECEIPTS_V2, TRANSACTION_LOCATIONS,
+};
 use crate::api::{BulkSlotIter, FlatStateSlotOpener, StorageBackend};
 use crate::backend::pure_rust_history::EthrexDbChainHistory;
 use crate::canonical_staging::{self, StagingMarker};
 use crate::error::StoreError;
 use crate::failpoint::{self, CrashPoint, Trigger};
-use crate::store::{EngineType, Store};
+use crate::store::{EngineType, Store, has_canonical_block_1_body_read_only};
 
 struct NoSlots;
 impl FlatStateSlotOpener for NoSlots {
@@ -297,8 +299,8 @@ fn bench_live_blocks() {
     );
 }
 
-/// More blocks than two batches of rows hold in this crate's tests.
-const CRASH_BLOCKS: u64 = 2 * canonical_staging::BATCH_ROWS as u64 + 2_345;
+/// More blocks than two batches of rows hold in this crate's tests, which is 5,000 each.
+const CRASH_BLOCKS: u64 = 12_345;
 const CRASH_DIR: &str = "ETHREX_PUBLICATION_CRASH_DIR";
 const CRASH_AT: &str = "ETHREX_PUBLICATION_CRASH_AT";
 
@@ -319,6 +321,10 @@ fn copy_dir(from: &Path, to: &Path) {
 async fn datadir_before_publication(dir: &Path, headers: &[BlockHeader]) {
     let store = open(dir).await;
     store.add_block_headers_sync(headers.to_vec()).unwrap();
+    store
+        .add_block_body(headers[0].hash(), BlockBody::default())
+        .await
+        .unwrap();
     store.shutdown().await.unwrap();
 }
 
@@ -351,6 +357,9 @@ async fn publication_child() {
     println!("publishing");
     publish_pivot(&store, &headers).await.unwrap();
     println!("published");
+    if crash_at == "wait" {
+        std::thread::sleep(std::time::Duration::from_secs(60));
+    }
 }
 
 fn crash(dir: &Path, crash_at: &str) {
@@ -379,10 +388,11 @@ fn canonical_rows(store: &Store) -> usize {
 
 /// Checks a crashed datadir before and after startup. `published` is whether the crash came after
 /// the head moved. Then publishes, if that is still to do, and checks the result.
-async fn recover(dir: &Path, headers: &[BlockHeader], published: bool, context: &str) {
+/// Returns whether a read-only mount showed the crashed datadir.
+async fn recover(dir: &Path, headers: &[BlockHeader], published: bool, context: &str) -> bool {
     let genesis = Genesis::default().get_block();
     let head = if published { CRASH_BLOCKS } else { 0 };
-    {
+    let mounted = {
         // A read-only mount cannot delete anything, and must not show staged rows either. It
         // refuses a datadir whose pivot was not reconciled yet.
         match Store::open_read_only(dir) {
@@ -391,13 +401,26 @@ async fn recover(dir: &Path, headers: &[BlockHeader], published: bool, context: 
                 for number in [1, 2, 7, CRASH_BLOCKS / 2, CRASH_BLOCKS] {
                     let hash = store.get_canonical_block_hash_sync(number).unwrap();
                     assert_eq!(hash.is_some(), published, "{context}, block {number}");
+                    let key = number.to_le_bytes().to_vec();
+                    let row = store.read(CANONICAL_BLOCK_HASHES, key).unwrap();
+                    assert_eq!(row.is_some(), published, "{context}, row {number}");
                 }
+                true
             }
-            Err(err) => assert!(
-                err.to_string().contains("pivot_manifest"),
-                "{context}: {err}"
-            ),
+            Err(err) => {
+                assert!(
+                    err.to_string().contains("pivot_manifest"),
+                    "{context}: {err}"
+                );
+                false
+            }
         }
+    };
+    if !published {
+        assert!(
+            !has_canonical_block_1_body_read_only(dir).unwrap(),
+            "{context}"
+        );
     }
     let store = open(dir).await;
     assert_eq!(marker(&store), None, "{context}");
@@ -427,6 +450,7 @@ async fn recover(dir: &Path, headers: &[BlockHeader], published: bool, context: 
             header.number
         );
     }
+    mounted
 }
 
 #[tokio::test]
@@ -468,7 +492,15 @@ async fn a_startup_killed_while_it_deletes_staged_rows_starts_over() {
         copy_dir(base.path(), dir.path());
         crash(dir.path(), crash_at);
         crash(dir.path(), crash_at);
-        recover(dir.path(), &headers, false, crash_at).await;
+        // Block 1 has a body, so only the head tells that its staged row does not count.
+        let staged = crate::backend::pure_rust_history::HistorySnapshot::open(dir.path()).unwrap();
+        let staged = staged.begin_read().unwrap();
+        assert!(StagingMarker::read(staged.as_ref()).unwrap().is_some());
+        drop(staged);
+        assert!(
+            recover(dir.path(), &headers, false, crash_at).await,
+            "{crash_at}: no read-only mount saw the staged rows"
+        );
     }
 }
 
@@ -481,15 +513,21 @@ async fn a_publication_killed_at_any_moment_is_all_or_nothing() {
     for kill in 0..16u64 {
         let dir = tempfile::tempdir().unwrap();
         copy_dir(base.path(), dir.path());
-        let mut child = child("publication_child", dir.path(), "never")
+        let mut child = child("publication_child", dir.path(), "wait")
             .spawn()
             .unwrap();
         let lines = std::io::BufReader::new(child.stdout.take().unwrap()).lines();
+        // The last kills come once the publication returned.
+        let (wait_for, delay) = if kill < 14 {
+            ("publishing", kill * kill * 8)
+        } else {
+            ("published", 0)
+        };
         lines
             .map(|line| line.unwrap())
-            .find(|line| line.contains("publishing"))
+            .find(|line| line.contains(wait_for))
             .unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(kill * kill * 8));
+        std::thread::sleep(std::time::Duration::from_millis(delay));
         child.kill().unwrap();
         child.wait().unwrap();
         let published = {
@@ -509,7 +547,7 @@ async fn a_publication_killed_at_any_moment_is_all_or_nothing() {
         recover(dir.path(), &headers, published, &format!("kill {kill}")).await;
     }
     println!("killed {before} times before and {after} times after the head moved");
-    assert!(before > 0);
+    assert!(before > 0 && after > 1);
 }
 
 /// A publication that fails while the node goes on deletes what it staged.
@@ -567,4 +605,64 @@ async fn a_head_moved_far_down_takes_its_canonical_rows_with_it() {
         assert_eq!(canonical_rows(&store), 0, "{crash_at}");
         assert_eq!(marker(&store), None, "{crash_at}");
     }
+}
+
+/// A forkchoice update to a much lower head, also when its commit reports an error although it was
+/// written.
+#[tokio::test]
+async fn a_rewind_larger_than_a_batch_leaves_no_canonical_rows_above_the_head() {
+    for (delay, ambiguous) in [(2, false), (3, true)] {
+        let headers = header_chain_at(delay, CRASH_BLOCKS);
+        let mut store = Store::new("", EngineType::InMemory).unwrap();
+        store.add_initial_state(Genesis::default()).await.unwrap();
+        store.add_block_headers_sync(headers.clone()).unwrap();
+        let chain = headers.iter().map(|h| (h.number, h.hash())).collect();
+        let head = headers.last().unwrap();
+        store
+            .forkchoice_update(chain, head.number, head.hash(), None, None)
+            .await
+            .unwrap();
+        assert_eq!(canonical_rows(&store), CRASH_BLOCKS as usize);
+
+        let target = &headers[9];
+        if ambiguous {
+            let mut fail = canonical_staging::FAIL_AFTER_COMMIT.lock().unwrap();
+            fail.push(target.hash());
+        }
+        store
+            .forkchoice_update(vec![], target.number, target.hash(), None, None)
+            .await
+            .unwrap();
+        assert_eq!(store.get_latest_block_number().unwrap(), 10);
+        assert_eq!(canonical_rows(&store), 10, "ambiguous {ambiguous}");
+        assert_eq!(marker(&store), None);
+        for number in [11, 5_000, CRASH_BLOCKS] {
+            assert_eq!(store.get_canonical_block_hash_sync(number).unwrap(), None);
+        }
+    }
+}
+
+#[test]
+fn staging_markers_are_checked_and_end_at_any_height() {
+    let store = Store::new("", EngineType::InMemory).unwrap();
+    let backend = store.backend_for_test().as_ref();
+    let put = |first: u64, last: u64| {
+        let mut tx = backend.begin_write().unwrap();
+        let marker = [first.to_be_bytes(), last.to_be_bytes()].concat();
+        tx.put(
+            MISC_VALUES,
+            canonical_staging::CANONICAL_STAGING_KEY,
+            &marker,
+        )
+        .unwrap();
+        tx.put(CANONICAL_BLOCK_HASHES, &u64::MAX.to_le_bytes(), b"stale")
+            .unwrap();
+        tx.commit().unwrap();
+    };
+    put(u64::MAX - 7_000, u64::MAX);
+    assert_eq!(canonical_staging::discard(backend).unwrap(), 7_001);
+    assert_eq!(canonical_rows(&store), 0);
+    assert_eq!(marker(&store), None);
+    put(8, 7);
+    assert!(canonical_staging::discard(backend).is_err());
 }

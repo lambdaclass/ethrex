@@ -4,10 +4,10 @@
 //! history write batch has a size limit, and a batch of that many rows takes gigabytes of memory
 //! to build, so the rows go in bounded batches and only the last, small one moves the head.
 //!
-//! - Rows above the head are written first ([`stage`]). Nothing reads a canonical row above the
-//!   head pointer: forkchoice updates exclude other canonical reads in this process, and startup
-//!   and read-only mounts start from the pointer. Rows at or below the head change what the
-//!   chain is, so they stay in the final batch.
+//! - Rows above the head are written first ([`stage`]). Nothing may take one for canonical:
+//!   forkchoice updates exclude other canonical reads in this process, and startup, read-only
+//!   mounts and reads of single rows are bounded by the head pointer. Rows at or below the head
+//!   change what the chain is, so they stay in the final batch.
 //! - Every such batch also writes a marker naming the heights staged so far. The final batch
 //!   deletes it together with moving the head, so the marker exists exactly while rows above the
 //!   head may be there without being canonical.
@@ -33,15 +33,27 @@ use crate::{
     utils::ChainDataIndex,
 };
 
-/// Rows one batch of a large write holds. Also keeps each of them in one memtable flush.
-#[cfg(not(test))]
-pub(crate) const BATCH_ROWS: usize = 100_000;
-#[cfg(test)]
-pub(crate) const BATCH_ROWS: usize = 5_000;
+/// Rows one batch of a large write holds.
+const BATCH_ROWS: usize = 100_000;
 /// Bytes of keys and values after which a batch of a large write ends.
 pub(crate) const BATCH_BYTES: usize = 64 * 1024 * 1024;
-/// Rows the final batch may hold: they are written together, below the limit of one batch.
-pub(crate) const MAX_FINAL_ROWS: usize = 500_000;
+
+/// [`BATCH_ROWS`]. Tests use fewer unless `ETHREX_TEST_BATCH_ROWS` says how many.
+pub(crate) fn batch_rows() -> usize {
+    #[cfg(test)]
+    {
+        static ROWS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        *ROWS.get_or_init(|| {
+            std::env::var("ETHREX_TEST_BATCH_ROWS")
+                .ok()
+                .and_then(|rows| rows.parse().ok())
+                .unwrap_or(5_000)
+                .min(BATCH_ROWS)
+        })
+    }
+    #[cfg(not(test))]
+    BATCH_ROWS
+}
 
 /// Key of the marker in `MISC_VALUES`.
 pub const CANONICAL_STAGING_KEY: &[u8] = b"canonical_staging_v1";
@@ -76,10 +88,17 @@ impl StagingMarker {
             buf.copy_from_slice(half);
             BlockNumber::from_be_bytes(buf)
         };
-        Ok(Some(Self {
+        let marker = Self {
             first: number(&bytes[..8]),
             last: number(&bytes[8..]),
-        }))
+        };
+        if marker.first > marker.last {
+            return Err(StoreError::Custom(format!(
+                "corrupt canonical staging marker: blocks {} to {}",
+                marker.first, marker.last
+            )));
+        }
+        Ok(Some(marker))
     }
 
     pub(crate) fn write(self, tx: &mut dyn StorageWriteBatch) -> Result<(), StoreError> {
@@ -90,6 +109,11 @@ impl StagingMarker {
 /// Blocks whose row makes [`stage`] fail.
 #[cfg(test)]
 pub(crate) static FAIL_AT: std::sync::Mutex<Vec<BlockHash>> = std::sync::Mutex::new(Vec::new());
+
+/// New heads whose update reports an error although its batch was written.
+#[cfg(test)]
+pub(crate) static FAIL_AFTER_COMMIT: std::sync::Mutex<Vec<BlockHash>> =
+    std::sync::Mutex::new(Vec::new());
 
 /// Writes the canonical rows in `rows`, all of them above the head, in batches that each may
 /// become durable alone.
@@ -106,7 +130,7 @@ pub(crate) fn stage(
     let mut staged: Option<StagingMarker> = None;
     while rows.peek().is_some() {
         let mut tx = backend.begin_write()?;
-        for (number, hash) in rows.by_ref().take(BATCH_ROWS) {
+        for (number, hash) in rows.by_ref().take(batch_rows()) {
             #[cfg(test)]
             if FAIL_AT.lock().is_ok_and(|blocks| blocks.contains(&hash)) {
                 return Err(StoreError::Custom("injected staging failure".to_string()));
@@ -165,7 +189,7 @@ pub(crate) fn discard(backend: &dyn StorageBackend) -> Result<u64, StoreError> {
     while next <= marker.last {
         let end = marker
             .last
-            .min(next.saturating_add(BATCH_ROWS as u64).saturating_sub(1));
+            .min(next.saturating_add(batch_rows() as u64 - 1));
         let mut tx = backend.begin_write()?;
         for number in next..=end {
             tx.delete(CANONICAL_BLOCK_HASHES, &number.to_le_bytes())?;
@@ -187,7 +211,7 @@ pub(crate) fn discard(backend: &dyn StorageBackend) -> Result<u64, StoreError> {
 
 /// Whether the rows of a head moving from `latest` down to `head` go in batches of their own.
 pub(crate) fn defers_truncation(head: BlockNumber, latest: BlockNumber) -> bool {
-    latest.saturating_sub(head) > BATCH_ROWS as u64
+    latest.saturating_sub(head) > batch_rows() as u64
 }
 
 /// Deletes the canonical rows above `head` in the batch that moves the head there, or, when

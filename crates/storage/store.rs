@@ -274,6 +274,26 @@ pub fn decode_header_parent_and_number(bytes: &[u8]) -> Result<(H256, BlockNumbe
     Ok((parent_hash, number))
 }
 
+/// Reads one row. A canonical row above the head counts as absent: a publication may have staged
+/// it (see [`crate::canonical_staging`]).
+fn read_row(
+    view: &dyn StorageReadView,
+    table: &'static str,
+    key: &[u8],
+) -> Result<Option<Vec<u8>>, StoreError> {
+    if table == CANONICAL_BLOCK_HASHES
+        && let Ok(number) = <[u8; 8]>::try_from(key)
+        && let Some(head) = view.get(
+            CHAIN_DATA,
+            &chain_data_key(ChainDataIndex::LatestBlockNumber),
+        )?
+        && BlockNumber::from_le_bytes(number) > decode_block_number(head)?
+    {
+        return Ok(None);
+    }
+    view.get(table, key)
+}
+
 fn read_canonical_hash_bounded(
     view: &dyn StorageReadView,
     latest_canonical: BlockNumber,
@@ -4358,18 +4378,11 @@ impl FcuCommitContext {
             // More rows than one batch holds go ahead of the head they belong to. Until the batch
             // below moves the head, nothing reads them, and a crash leaves a marker that makes
             // startup delete them.
-            let staged = new_canonical_blocks.len() > canonical_staging::BATCH_ROWS;
+            //
+            // Rows up to the head are replaced together with it. If they alone are more than a
+            // batch may hold, it is refused as a whole.
+            let staged = new_canonical_blocks.len() > canonical_staging::batch_rows();
             if staged {
-                let replaced = new_canonical_blocks
-                    .iter()
-                    .filter(|(number, _)| *number <= latest)
-                    .count();
-                if replaced > canonical_staging::MAX_FINAL_ROWS {
-                    return Err(StoreError::Custom(format!(
-                        "forkchoice_update replaces {replaced} canonical blocks, more than the {} one write batch may",
-                        canonical_staging::MAX_FINAL_ROWS
-                    )));
-                }
                 let above_head = new_canonical_blocks
                     .iter()
                     .filter(|(number, _)| *number > latest);
@@ -4525,7 +4538,18 @@ impl FcuCommitContext {
                 }
             }
             *commit_attempted = true;
-            if let Err(err) = txn.commit() {
+            let committed = txn.commit();
+            #[cfg(test)]
+            let committed = committed.and_then(|()| {
+                let fail = canonical_staging::FAIL_AFTER_COMMIT
+                    .lock()
+                    .is_ok_and(|heads| heads.contains(&head_hash));
+                if fail {
+                    return Err(StoreError::Custom("injected commit failure".to_string()));
+                }
+                Ok(())
+            });
+            if let Err(err) = committed {
                 if new_canonical_blocks.len() > CANONICAL_HASH_SLOTS {
                     canonical.clear_hashes();
                 } else {
@@ -5696,7 +5720,7 @@ impl Store {
         let (mut rows, mut bytes) = (0, 0);
 
         for header in block_headers {
-            if rows >= canonical_staging::BATCH_ROWS || bytes >= canonical_staging::BATCH_BYTES {
+            if rows >= canonical_staging::batch_rows() || bytes >= canonical_staging::BATCH_BYTES {
                 std::mem::replace(&mut txn, self.backend.begin_write()?).commit()?;
                 (rows, bytes) = (0, 0);
             }
@@ -9110,7 +9134,7 @@ impl Store {
 
         tokio::task::spawn_blocking(move || {
             let txn = backend.begin_read()?;
-            txn.get(table, &key)
+            read_row(txn.as_ref(), table, &key)
         })
         .await
         .map_err(|e| StoreError::Custom(format!("Task panicked: {}", e)))?
@@ -9121,7 +9145,7 @@ impl Store {
     pub fn read(&self, table: &'static str, key: Vec<u8>) -> Result<Option<Vec<u8>>, StoreError> {
         let backend = self.backend.clone();
         let txn = backend.begin_read()?;
-        txn.get(table, &key)
+        read_row(txn.as_ref(), table, &key)
     }
 
     /// [`Self::read`] of a chain-history table, through
@@ -10001,9 +10025,7 @@ impl Store {
                 &encode_h256_rlp_stack(*h),
             )?;
         }
-        for n in (target_num + 1)..=rocks_latest {
-            tx.delete(CANONICAL_BLOCK_HASHES, n.to_le_bytes().as_slice())?;
-        }
+        canonical_staging::truncate(tx.as_mut(), target_num, rocks_latest)?;
         tx.put(
             CANONICAL_BLOCK_HASHES,
             &target_num.to_le_bytes(),
@@ -10040,6 +10062,9 @@ impl Store {
             write_flushed_upto(tx.as_mut(), target_num)?;
         }
         tx.commit()?;
+        if canonical_staging::defers_truncation(target_num, rocks_latest) {
+            canonical_staging::discard(self.backend.as_ref())?;
+        }
 
         if let Some(flushed) = current_flushed
             && flushed > target_num
@@ -15026,6 +15051,8 @@ impl Store {
                         };
                         match reconcile {
                             CommitReconcile::ConfirmedLanded => {
+                                // A head that moved far down left its old rows for afterwards.
+                                ctx.discard_staged_canonical_rows();
                                 ctx.canonical.set_forkchoice_numbers(safe, finalized);
                                 ctx.canonical.epoch()
                             }
@@ -31267,7 +31294,8 @@ pub fn has_canonical_block_1_body_read_only(path: &Path) -> Result<bool, StoreEr
     let Some(view) = open_history_read_only_view(path, "history check")? else {
         return Ok(false);
     };
-    let Some(hash) = view.get(CANONICAL_BLOCK_HASHES, &1u64.to_le_bytes())? else {
+    let block_1 = 1u64.to_le_bytes();
+    let Some(hash) = read_row(view.as_ref(), CANONICAL_BLOCK_HASHES, &block_1)? else {
         return Ok(false);
     };
     let hash = H256::decode(&hash)?;
@@ -36553,6 +36581,8 @@ mod canonical_block_1_body_tests {
             )
             .unwrap();
         }
+        let head = chain_data_key(ChainDataIndex::LatestBlockNumber);
+        tx.put(CHAIN_DATA, &head, &2u64.to_le_bytes()).unwrap();
         tx.commit().unwrap();
         drop(tx);
         store.shutdown().await.unwrap();
