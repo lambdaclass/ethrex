@@ -1,0 +1,21 @@
+[package]
+name = "ethrex-clone"
+workspace = "../.."
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Local content-addressed snapshots of EthrexDB v6 state"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+ethrexdb = { git = "https://github.com/lambdaclass/ethrexdb.git", rev = "2ad1b338ba594235c9577b7e4327305f2e6e9308" }
+hex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

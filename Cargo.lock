@@ -3831,6 +3831,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "ethrex-clone"
+version = "35.0.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "ethrexdb",
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+]
+
+[[package]]
 name = "ethrex-common"
 version = "35.0.0"
 dependencies = [
