@@ -15,10 +15,19 @@
 //!   else reads the chain, and so does a publication that fails while the process goes on. The
 //!   rows go first and the marker last, so a crash on the way starts over.
 //!
+//! A chain that is still being downloaded can be staged as it arrives ([`EarlyRows`]), so that its
+//! publication only has to add the rows that are missing. Such rows are there for a long time, and
+//! canonical reads go on meanwhile, so the store hides everything above the head from them.
+//!
 //! Batches reach the disk in order: a crash keeps a prefix of them, never a later one alone.
 //!
 //! A head that moves down by more rows than a batch holds uses the same marker the other way
 //! around: the small batch moves the head and writes the marker, and the rows go afterwards.
+
+use std::sync::{
+    Mutex, MutexGuard, PoisonError,
+    atomic::{AtomicU64, Ordering},
+};
 
 use ethrex_common::types::{BlockHash, BlockNumber};
 use ethrex_rlp::encode::RLPEncode;
@@ -131,8 +140,17 @@ pub(crate) fn stage(
     // Startup and failed publications leave no marker. If one is there all the same, the rows it
     // names must not be forgotten when it is replaced.
     discard(backend)?;
+    extend(backend, None, rows)
+}
+
+/// Like [`stage`], but keeps the rows that `staged` names, which the marker in the database must
+/// name as well.
+pub(crate) fn extend(
+    backend: &dyn StorageBackend,
+    mut staged: Option<StagingMarker>,
+    rows: impl Iterator<Item = (BlockNumber, BlockHash)>,
+) -> Result<(), StoreError> {
     let mut rows = rows.peekable();
-    let mut staged: Option<StagingMarker> = None;
     while rows.peek().is_some() {
         let mut tx = backend.begin_write()?;
         for (number, hash) in rows.by_ref().take(batch_rows()) {
@@ -160,9 +178,143 @@ pub(crate) fn stage(
     Ok(())
 }
 
+/// The height above which [`EarlyRows`] hides rows from canonical reads, if it does not.
+pub(crate) const NO_CEILING: BlockNumber = BlockNumber::MAX;
+
+/// Rows staged while the chain they belong to is still being downloaded.
+///
+/// The lock is held while one batch of them is written, and by whatever moves the head, so that no
+/// batch can overwrite a row that has become canonical.
+#[derive(Debug, Default)]
+pub(crate) struct EarlyRows(Mutex<Option<EarlyRun>>);
+
+/// Consecutive rows, from one above the head.
+#[derive(Debug)]
+pub(crate) struct EarlyRun {
+    rows: StagingMarker,
+    /// Of all hashes, in order. The last one commits to the others already, as every block names
+    /// its parent, so this only has to notice mistakes.
+    digest: u64,
+    tip: BlockHash,
+}
+
+fn add_to_digest(digest: u64, hash: &BlockHash) -> u64 {
+    (digest.rotate_left(5) ^ hash.to_low_u64_le()).wrapping_mul(0x517c_c1b7_2722_0a95)
+}
+
+impl EarlyRun {
+    /// Whether `chain`, by ascending height, has exactly these rows from the first one on.
+    fn is_part_of(&self, chain: impl Iterator<Item = (BlockNumber, BlockHash)>) -> bool {
+        let mut digest = 0;
+        let chain = chain.skip_while(|(number, _)| *number < self.rows.first);
+        for (expected, (number, hash)) in (self.rows.first..).zip(chain) {
+            if number != expected {
+                return false;
+            }
+            digest = add_to_digest(digest, &hash);
+            if number == self.rows.last {
+                return digest == self.digest && hash == self.tip;
+            }
+        }
+        false
+    }
+}
+
+impl EarlyRows {
+    pub(crate) fn lock(&self) -> MutexGuard<'_, Option<EarlyRun>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Stages the rows of `hashes`, the blocks from `first` on. They must be linked to each other
+    /// and to those staged before, or else be the first ones above the head. Otherwise this returns
+    /// `false`, and the publication has to stage them. Sets `ceiling` to the head.
+    pub(crate) fn stage(
+        &self,
+        backend: &dyn StorageBackend,
+        ceiling: &AtomicU64,
+        first: BlockNumber,
+        hashes: &[BlockHash],
+    ) -> Result<bool, StoreError> {
+        let mut first = first;
+        for batch in hashes.chunks(batch_rows()) {
+            let mut run = self.lock();
+            let (head, marker) = {
+                let view = backend.begin_read()?;
+                (
+                    read_head(view.as_ref())?,
+                    StagingMarker::read(view.as_ref())?,
+                )
+            };
+            let Some(head) = head else {
+                return Ok(false);
+            };
+            // If this fails, it is not known what was written, but the marker says what may be.
+            let previous = run
+                .take()
+                .filter(|run| run.rows.first > head && run.rows.last.checked_add(1) == Some(first));
+            if previous.is_none() && head.checked_add(1) != Some(first) {
+                return Ok(false);
+            }
+            ceiling.store(head, Ordering::Release);
+            let rows = || (first..).zip(batch.iter().copied());
+            extend(backend, marker, rows())?;
+            let mut next = previous.unwrap_or(EarlyRun {
+                rows: StagingMarker { first, last: first },
+                digest: 0,
+                tip: BlockHash::zero(),
+            });
+            for (number, hash) in rows() {
+                next.rows.last = number;
+                next.digest = add_to_digest(next.digest, &hash);
+                next.tip = hash;
+            }
+            first = next.rows.last.saturating_add(1);
+            *run = Some(next);
+        }
+        Ok(true)
+    }
+}
+
+/// Takes the early rows for the publication of `chain` if they are part of it and there are no
+/// others. The chain goes from above `latest` to `head`.
+pub(crate) fn take_early(
+    backend: &dyn StorageBackend,
+    early: &mut Option<EarlyRun>,
+    latest: BlockNumber,
+    head: BlockNumber,
+    chain: impl Iterator<Item = (BlockNumber, BlockHash)>,
+) -> Result<Option<StagingMarker>, StoreError> {
+    let Some(run) = early.as_ref() else {
+        return Ok(None);
+    };
+    let rows = run.rows;
+    if rows.first <= latest
+        || rows.last > head
+        || StagingMarker::read(backend.begin_read()?.as_ref())? != Some(rows)
+        || !run.is_part_of(chain)
+    {
+        return Ok(None);
+    }
+    *early = None;
+    Ok(Some(rows))
+}
+
 /// Makes staged rows canonical, in the batch that moves the head over them.
 pub(crate) fn publish(tx: &mut dyn StorageWriteBatch) -> Result<(), StoreError> {
     tx.delete(MISC_VALUES, CANONICAL_STAGING_KEY)
+}
+
+fn read_head(view: &dyn StorageReadView) -> Result<Option<BlockNumber>, StoreError> {
+    view.get(
+        CHAIN_DATA,
+        &chain_data_key(ChainDataIndex::LatestBlockNumber),
+    )?
+    .map(|bytes| {
+        <[u8; 8]>::try_from(bytes.as_slice())
+            .map(BlockNumber::from_le_bytes)
+            .map_err(|_| StoreError::Custom("invalid latest block number".to_string()))
+    })
+    .transpose()
 }
 
 /// Deletes the rows above the head that the marker, if there is one, covers, and the marker.
@@ -173,18 +325,7 @@ pub(crate) fn discard(backend: &dyn StorageBackend) -> Result<u64, StoreError> {
         let Some(marker) = StagingMarker::read(view.as_ref())? else {
             return Ok(0);
         };
-        let head = view
-            .get(
-                CHAIN_DATA,
-                &chain_data_key(ChainDataIndex::LatestBlockNumber),
-            )?
-            .map(|bytes| {
-                <[u8; 8]>::try_from(bytes.as_slice())
-                    .map(BlockNumber::from_le_bytes)
-                    .map_err(|_| StoreError::Custom("invalid latest block number".to_string()))
-            })
-            .transpose()?;
-        (marker, head)
+        (marker, read_head(view.as_ref())?)
     };
     // Without a head no row is canonical.
     let mut discarded = 0u64;
@@ -232,14 +373,16 @@ pub(crate) fn defers_truncation(head: BlockNumber, latest: BlockNumber) -> bool 
 /// [`defers_truncation`] says so, only writes the marker. The caller then runs [`discard`]
 /// once the batch is committed.
 pub(crate) fn truncate(
+    backend: &dyn StorageBackend,
     tx: &mut dyn StorageWriteBatch,
     head: BlockNumber,
     latest: BlockNumber,
 ) -> Result<(), StoreError> {
     if defers_truncation(head, latest) {
+        let staged = StagingMarker::read(backend.begin_read()?.as_ref())?;
         return StagingMarker {
             first: head.saturating_add(1),
-            last: latest,
+            last: staged.map_or(latest, |staged| staged.last.max(latest)),
         }
         .write(tx);
     }

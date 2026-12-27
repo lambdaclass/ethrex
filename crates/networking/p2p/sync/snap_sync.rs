@@ -1094,14 +1094,23 @@ async fn anchored_history(
     ) -> Result<(), SyncError> {
         let store_bg = store.clone();
         let retained = pw.retained;
+        let first = retained.first().map(|header| header.number);
+        let batch_hashes = pw.batch_hashes;
+        let checkpoint = batch_hashes.last().copied();
         // Offload the synchronous RLP-encoding + chain history WriteBatch commit to the blocking pool
         // so concurrent header network fetches and account downloads never stall on Tokio workers.
         let wait = Wait::HeaderCommit.start();
-        tokio::task::spawn_blocking(move || store_bg.add_block_headers_sync(retained))
-            .await
-            .map_err(|e| {
-                SyncError::Store(StoreError::Custom(format!("header write join: {e}")))
-            })??;
+        let batch_hashes = tokio::task::spawn_blocking(move || {
+            store_bg.add_block_headers_sync(retained)?;
+            // Writing the canonical rows of the whole chain takes about a minute on Mainnet, which
+            // would otherwise pass at the end of the sync, when nothing else is left to do.
+            if let Some(first) = first {
+                store_bg.stage_canonical_hashes(first, &batch_hashes)?;
+            }
+            Ok::<_, StoreError>(batch_hashes)
+        })
+        .await
+        .map_err(|e| SyncError::Store(StoreError::Custom(format!("header write join: {e}"))))??;
         drop(wait);
 
         let hard_superseded = || {
@@ -1112,10 +1121,7 @@ async fn anchored_history(
         };
 
         if pw.checkpoint_authorized {
-            let checkpoint = *pw
-                .batch_hashes
-                .last()
-                .ok_or(SyncError::InvalidRangeReceived)?;
+            let checkpoint = checkpoint.ok_or(SyncError::InvalidRangeReceived)?;
             let fcu_guard = store.lock_fcu().await;
             let authorized = !sync_target.is_cancelled()
                 && store.is_snap_sync_active()
@@ -1136,7 +1142,7 @@ async fn anchored_history(
         }
 
         state.apply_header_contiguity(
-            &pw.batch_hashes,
+            &batch_hashes,
             pw.next_base_parent,
             pw.next_tip,
             pw.next_contiguous,
@@ -5924,7 +5930,7 @@ async fn snap1_ethrexdb_direct_sync(
                 Some(reconciled_codes),
             )
         });
-        // The pivot body, everything it depends on in the chain history and the validated header chain are
+        // The pivot body, everything it depends on in chain history and the validated header chain are
         // only needed for activation, which comes after both, so prepare them meanwhile. The build
         // only writes an off-line file, which is deleted if the pivot can not be activated.
         let authorized = async {
