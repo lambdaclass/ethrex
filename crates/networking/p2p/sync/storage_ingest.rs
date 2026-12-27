@@ -5450,6 +5450,12 @@ impl StateHealStorageOverlap {
         self.guard.clone()
     }
 
+    /// How long the queued contracts keep the link busy at least, by what Mainnet peers serve.
+    pub(crate) fn expected_secs(&self) -> u64 {
+        const CONTRACTS_PER_SEC: usize = 25_000;
+        u64::try_from(self.queued / CONTRACTS_PER_SEC).unwrap_or(0)
+    }
+
     /// Stop downloading and record every contract whose storage still matches its staged account.
     /// Slots of all other contracts written meanwhile are cleared again.
     pub(crate) async fn finish(
