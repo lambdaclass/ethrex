@@ -1,0 +1,204 @@
+//! Exercise the public CLI against real database files, then use the restored
+//! checkpoint with Fork, the witness coordinator and the canonical Streams hub.
+#![cfg(all(
+    target_os = "linux",
+    feature = "ethrexdb",
+    feature = "fork",
+    not(feature = "l2")
+))]
+
+use ethrex_blockchain::{
+    Blockchain,
+    fork_choice::apply_fork_choice_with_deep_reorg,
+    streams::{StreamEvent, StreamHub, StreamHubConfig},
+    witness_sync::{WitnessSyncConfig, WitnessSyncCoordinator, WitnessSyncError, WitnessSyncPhase},
+};
+use ethrex_common::{Address, H256, U256};
+use ethrex_config::networks::Network;
+use ethrex_fork::{ForkConfig, ForkEngine};
+use ethrex_rlp::encode::RLPEncode;
+use ethrex_storage::{EngineType, Store};
+use std::{fs, path::Path, process::Command, sync::Arc, time::Duration};
+use tokio_util::sync::CancellationToken;
+
+fn cli(cwd: &Path, args: &[&str], success: bool) -> String {
+    let out = Command::new(env!("CARGO_BIN_EXE_ethrex"))
+        .current_dir(cwd)
+        .env_clear()
+        .env("HOME", cwd)
+        .env("ETHREXDB_IO_BACKEND", "posix")
+        .env("ETHREXDB_CODE_SLAB", "1")
+        .args(args)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.success(), success, "{args:?}: {out:?}");
+    String::from_utf8(out.stdout).unwrap().trim().to_owned()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restored_checkpoint_fork_witness_and_streams() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd = tmp.path();
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures");
+    let genesis_path = root.join("genesis/perf-ci.json").canonicalize().unwrap();
+    let network = Network::GenesisPath(genesis_path.clone());
+    let genesis = network.get_genesis().unwrap();
+    let blocks = ethrex::decode::chain_file(
+        fs::File::open(root.join("blockchain/l2-loadtest.rlp")).unwrap(),
+    )
+    .unwrap();
+    let head = &blocks[2];
+    let next = &blocks[3];
+    assert_eq!(next.body.transactions.len(), 1680);
+    let mut rlp = Vec::new();
+    for block in &blocks[..3] {
+        block.encode(&mut rlp);
+    }
+    fs::write(cwd.join("three.rlp"), rlp).unwrap();
+    cli(
+        cwd,
+        &[
+            "--datadir",
+            "node",
+            "--network",
+            genesis_path.to_str().unwrap(),
+            "--storage-backend",
+            "ethrexdb",
+            "import",
+            "three.rlp",
+        ],
+        true,
+    );
+    let source = ethrex::cli::compute_effective_datadir_with_genesis(
+        &cwd.join("node"),
+        &network,
+        &genesis,
+        false,
+    );
+    assert!(source.join("ethrexdb.code").is_file());
+    for secret in ["node.key", "jwt.hex", "LOG", "local.toml"] {
+        fs::write(source.join(secret), b"private").unwrap();
+    }
+    let pack = ["clone", "pack-dir", source.to_str().unwrap(), "objects"];
+    let id = cli(cwd, &pack, true);
+    assert_eq!(id.len(), 64);
+    assert_eq!(cli(cwd, &pack, true), id);
+    let chain = genesis.config.chain_id.to_string();
+    let genesis_hash = format!("{:#x}", genesis.get_block().hash());
+    let hash = format!("{:#x}", head.hash());
+    let root_hash = format!("{:#x}", head.header.state_root);
+    let anchor = [
+        "--chain-id",
+        &chain,
+        "--genesis-hash",
+        &genesis_hash,
+        "--block-number",
+        "3",
+        "--block-hash",
+        &hash,
+        "--state-root",
+        &root_hash,
+    ];
+    let restore = ["clone", "restore-dir", "objects", &id, "restored"];
+    let mut wrong = anchor;
+    wrong[1] = "999";
+    cli(cwd, &[restore.as_slice(), &wrong].concat(), false);
+    let destination = cwd.join("restored");
+    assert!(!destination.exists());
+    cli(cwd, &[restore.as_slice(), &anchor].concat(), true);
+    cli(cwd, &[restore.as_slice(), &anchor].concat(), false);
+    cli(
+        cwd,
+        &[&["clone", "verify-dir", "restored"][..], &anchor].concat(),
+        true,
+    );
+    for secret in ["node.key", "jwt.hex", "LOG", "local.toml"] {
+        assert!(!destination.join(secret).exists());
+    }
+    assert_eq!(
+        fs::read(source.join("ethrexdb.code")).unwrap(),
+        fs::read(destination.join("ethrexdb.code")).unwrap()
+    );
+    {
+        let fork = ForkEngine::new(ForkConfig {
+            datadir: Some(destination.clone()),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(fork.chain_id(), genesis.config.chain_id);
+        assert_eq!(fork.head_header().hash(), head.hash());
+        let address = Address::repeat_byte(0x77);
+        fork.branch_create("experiment".into(), Some("main"))
+            .unwrap();
+        fork.branch_checkout("experiment").unwrap();
+        fork.set_balance(address, U256::from(123)).unwrap();
+        let diff = fork.branch_diff(Some("main"), Some("experiment")).unwrap();
+        assert_eq!(diff["accounts"][0]["balance"]["after"], "0x7b");
+        assert_eq!(diff["truncated"], false);
+    }
+
+    let mut store = Store::new(&destination, EngineType::EthrexDbHybrid).unwrap();
+    store.add_initial_state(genesis.clone()).await.unwrap();
+    let bc = Blockchain::default_with_store(store.clone());
+    let hub = Arc::new(StreamHub::new(StreamHubConfig::default()));
+    assert!(bc.enable_stream_hub(hub.clone()).is_ok());
+    let mut subscriber = hub.subscribe(None, Some((3, head.hash()))).unwrap();
+    let cancel = CancellationToken::new();
+    let dispatcher = tokio::spawn(hub.run_dispatcher(store.clone(), cancel.clone()));
+    let sync = Arc::new(
+        WitnessSyncCoordinator::new(genesis.config, WitnessSyncConfig::default())
+            .with_trusted_anchor(3, head.hash()),
+    );
+    assert!(bc.enable_witness_sync(sync.clone()).is_ok());
+    let witness = bc
+        .generate_witness_for_blocks(std::slice::from_ref(next))
+        .await
+        .unwrap();
+    sync.validate_and_apply_witness_block(next, witness, ethrex_crypto::native_crypto_arc())
+        .unwrap();
+    assert!(matches!(
+        sync.complete_handoff_to_local_store(&store).await,
+        Err(WitnessSyncError::LocalStoreBehindWitnessHead { .. })
+    ));
+    assert!(sync.is_stateless_live());
+    assert!(subscriber.try_recv().is_err());
+    bc.add_block(next.clone()).unwrap();
+    apply_fork_choice_with_deep_reorg(&bc, next.hash(), H256::zero(), H256::zero())
+        .await
+        .unwrap();
+    let event = tokio::time::timeout(Duration::from_secs(10), subscriber.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let StreamEvent::ChainCommitted {
+        blocks: emitted, ..
+    } = event.as_ref()
+    else {
+        panic!("unexpected reorg")
+    };
+    assert_eq!(emitted.len(), 1);
+    assert_eq!(emitted[0].hash, next.hash());
+    assert_eq!(emitted[0].parent_hash, head.hash());
+    assert_eq!(emitted[0].receipts.len(), 1680);
+    assert_eq!(
+        sync.complete_handoff_to_local_store(&store).await.unwrap(),
+        WitnessSyncPhase::HandedOff {
+            handoff_block_number: 4,
+            handoff_block_hash: next.hash(),
+            handoff_state_root: next.header.state_root
+        }
+    );
+    assert!(!sync.is_stateless_live());
+    cancel.cancel();
+    dispatcher.await.unwrap();
+    drop(bc);
+    store.shutdown().await.unwrap();
+    cli(
+        cwd,
+        &["clone", "verify-dir", source.to_str().unwrap()]
+            .into_iter()
+            .chain(anchor)
+            .collect::<Vec<_>>(),
+        true,
+    );
+}
