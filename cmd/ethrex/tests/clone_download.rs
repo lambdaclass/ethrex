@@ -29,6 +29,7 @@ use std::{
     fs,
     io::{BufRead, BufReader, Write},
     net::{TcpListener, TcpStream},
+    os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
     sync::Arc,
@@ -649,6 +650,9 @@ async fn hostile_snapshots_change_nothing() {
         chain.download(&server, "from-state", &anchor),
         "rejected by an earlier run",
     );
+    // Unless asked to forget that.
+    let again = [&anchor[..], &["--discard-partial"]].concat();
+    failed(chain.download(&server, "from-state", &again), "is invalid");
     assert!(!chain.path("from-state").exists());
 
     // A header that hides under the hash of the real one.
@@ -946,7 +950,15 @@ async fn interrupted_downloads_continue() {
         chain.download(&server, "copy", &anchor),
         "destination already exists",
     );
-    fs::write(staging.join("publishing"), "").unwrap();
+    // Only the directory that was being published counts, not another in its place.
+    fs::write(staging.join("publishing"), "1:1").unwrap();
+    failed(
+        chain.download(&server, "copy", &anchor),
+        "destination already exists",
+    );
+    let published = fs::metadata(chain.path("copy")).unwrap();
+    let marker = format!("{}:{}", published.dev(), published.ino());
+    fs::write(staging.join("publishing"), marker).unwrap();
     let output = chain.download(&server, "copy", &anchor);
     assert!(output.status.success(), "{}", text(&output));
     assert!(!staging.exists() && chain.path("copy").exists());
@@ -957,4 +969,282 @@ async fn interrupted_downloads_continue() {
     fs::write(staging.join("manifest"), "ab".repeat(32)).unwrap();
     let args = [&anchor[..], &["--discard-partial"]].concat();
     succeeded(chain.download(&server, "copy", &args));
+}
+
+/// CRC32C, which guards the history files against accidents but not against attackers.
+
+fn crc(data: &[u8]) -> u32 {
+    let mut c = !0u32;
+    for b in data {
+        c ^= *b as u32;
+        for _ in 0..8 {
+            c = if c & 1 != 0 {
+                (c >> 1) ^ 0x82F6_3B78
+            } else {
+                c >> 1
+            };
+        }
+    }
+    !c
+}
+
+type Row = (Vec<u8>, Vec<u8>);
+
+/// Move the rows of `table` from the manifest to a crafted SST: `change` picks the rows, in any
+/// order, and how often the sparse index names the one data block.
+fn craft(dir: &Path, table: usize, change: impl FnOnce(Vec<Row>) -> (Vec<Row>, usize)) {
+    let path = dir.join("chain_history/manifest.bin");
+    let raw = fs::read(&path).unwrap();
+    let body = &raw[..raw.len() - 4];
+    assert_eq!(crc(body).to_le_bytes(), raw[raw.len() - 4..]);
+    let u32_at = |at: usize| u32::from_le_bytes(body[at..at + 4].try_into().unwrap());
+    let u64_at = |at: usize| u64::from_le_bytes(body[at..at + 8].try_into().unwrap());
+    let id = u64_at(32);
+    let mut at = 40;
+    let mut start = at;
+    let mut rows = Vec::new();
+    for current in 0..=table {
+        start = at;
+        rows.clear();
+        let count = u64_at(at);
+        assert_eq!(
+            (u32_at(at + 8), u32_at(at + 12)),
+            (0, 0),
+            "table {current} has runs"
+        );
+        at += 16;
+        for _ in 0..count {
+            let klen = u32_at(at) as usize;
+            let key = body[at + 4..at + 4 + klen].to_vec();
+            at += 4 + klen;
+            let len = match body[at] {
+                1 => 5 + u32_at(at + 1) as usize,
+                2 => 21,
+                _ => 1,
+            };
+            rows.push((key, body[at..at + len].to_vec()));
+            at += len;
+        }
+    }
+    let (rows, repeats) = change(rows);
+    let mut block = Vec::new();
+    let mut extents = std::collections::BTreeMap::<u32, u64>::new();
+    for (key, entry) in &rows {
+        block.extend((key.len() as u32).to_le_bytes());
+        block.extend(key);
+        block.extend(entry);
+        if entry[0] == 2 {
+            let seg = u32::from_le_bytes(entry[1..5].try_into().unwrap());
+            let end = u64::from_le_bytes(entry[5..13].try_into().unwrap())
+                + u32::from_le_bytes(entry[13..17].try_into().unwrap()) as u64;
+            let slot = extents.entry(seg).or_default();
+            *slot = end.max(*slot);
+        }
+    }
+    block.extend(crc(&block).to_le_bytes());
+    let mut file = block.clone();
+    let end = file.len() as u64;
+    let min = rows.iter().map(|r| &r.0).min().unwrap().clone();
+    let max = rows.iter().map(|r| &r.0).max().unwrap().clone();
+    let mut index = Vec::new();
+    for _ in 0..repeats {
+        index.extend((min.len() as u32).to_le_bytes());
+        index.extend(&min);
+        index.extend(0u64.to_le_bytes());
+        index.extend((block.len() as u32).to_le_bytes());
+    }
+    index.extend(crc(&index).to_le_bytes());
+    file.extend(&index);
+    let mut footer = Vec::new();
+    footer.extend(b"EDBI");
+    footer.extend(2u32.to_le_bytes());
+    footer.extend(id.to_le_bytes());
+    footer.extend((table as u32).to_le_bytes());
+    footer.extend(0u32.to_le_bytes());
+    footer.extend((rows.len() as u64).to_le_bytes());
+    footer.extend(end.to_le_bytes());
+    footer.extend(end.to_le_bytes());
+    footer.extend(0u32.to_le_bytes());
+    footer.extend(0u32.to_le_bytes());
+    footer.extend(end.to_le_bytes());
+    footer.extend((index.len() as u32).to_le_bytes());
+    footer.extend((repeats as u32).to_le_bytes());
+    footer.extend(0u32.to_le_bytes());
+    let footer_crc = crc(&footer);
+    footer.extend(footer_crc.to_le_bytes());
+    assert_eq!(footer.len(), 80);
+    file.extend(&footer);
+    fs::write(dir.join(format!("chain_history/idx-{id:06}.sst")), &file).unwrap();
+
+    let mut out = body[..32].to_vec();
+    out.extend((id + 1).to_le_bytes());
+    out.extend(&body[40..start]);
+    out.extend(0u64.to_le_bytes());
+    out.extend(0u32.to_le_bytes());
+    out.extend(1u32.to_le_bytes());
+    out.extend([0u8, 0, 0]);
+    out.extend(0u32.to_le_bytes());
+    out.extend(1u32.to_le_bytes());
+    out.extend(id.to_le_bytes());
+    out.push(table as u8);
+    out.extend((file.len() as u64).to_le_bytes());
+    out.extend(footer_crc.to_le_bytes());
+    out.extend((rows.len() as u64).to_le_bytes());
+    out.push(0);
+    for key in [&min, &max] {
+        out.extend((key.len() as u32).to_le_bytes());
+        out.extend(key);
+    }
+    out.extend((extents.len() as u32).to_le_bytes());
+    for (seg, end) in extents {
+        out.extend(seg.to_le_bytes());
+        out.extend(end.to_le_bytes());
+    }
+    out.extend(&body[at..]);
+    out.extend(crc(&out).to_le_bytes());
+    fs::write(path, out).unwrap();
+}
+
+/// Table numbers in the history files.
+const HEADER_ROWS: usize = 0;
+const CANONICAL_ROWS: usize = 3;
+
+#[tokio::test(flavor = "multi_thread")]
+async fn crafted_index_files_are_refused() {
+    let chain = Fixture::new(TAIL + 1).await;
+    let trusted = format!("{:#x}", chain.head().hash());
+    let anchor = ["--block-hash", trusted.as_str()];
+    let compact = |dir: &Path| {
+        use ethrex_storage::{
+            api::StorageBackend, backend::pure_rust_history::EthrexDbChainHistory,
+        };
+        let history = EthrexDbChainHistory::open(dir, 1024 * 1024).unwrap();
+        history.flush().unwrap();
+    };
+    // The crafting works: the same rows in a new file are accepted.
+    let server = chain
+        .forge("moved", async |dir| {
+            compact(&dir);
+            craft(&dir, HEADER_ROWS, |rows| (rows, 1));
+        })
+        .await;
+    succeeded(chain.download(&server, "from-moved", &anchor));
+
+    // Leave out one header and repeat another, so that their number is right.
+    let missing = chain.blocks[19].hash().encode_to_vec();
+    let twice = chain.blocks[9].hash().encode_to_vec();
+    for apart in [true, false] {
+        let name = format!("hidden-{apart}");
+        let server = chain
+            .forge(&name, async |dir| {
+                compact(&dir);
+                craft(&dir, HEADER_ROWS, |rows| {
+                    let mut out = Vec::new();
+                    for row in rows {
+                        if row.0 == missing {
+                            continue;
+                        }
+                        out.push(row.clone());
+                        if row.0 == twice {
+                            if apart {
+                                let filler = [&twice[..], &[0]].concat();
+                                out.push((filler, vec![1, 1, 0, 0, 0, 0x80]));
+                            }
+                            out.push(row);
+                        }
+                    }
+                    (out, 1)
+                });
+            })
+            .await;
+        let reason = if apart {
+            "repeated or out of order"
+        } else {
+            "only 39 of 40 headers"
+        };
+        failed(
+            chain.download(&server, &format!("from-{name}"), &anchor),
+            reason,
+        );
+    }
+
+    // Name the same rows over and over, for a small file that never seems to end.
+    let server = chain
+        .forge("endless", async |dir| {
+            compact(&dir);
+            craft(&dir, CANONICAL_ROWS, |rows| {
+                // One scan reads all numbers that agree in the lowest byte.
+                let row = |n: u64| ((7 + 256 * n).to_le_bytes().to_vec(), rows[0].1.clone());
+                ((0..1_000).map(row).collect(), 100_000)
+            });
+        })
+        .await;
+    let started = Instant::now();
+    failed(
+        chain.download(&server, "from-endless", &anchor),
+        "repeated or out of order",
+    );
+    assert!(started.elapsed() < Duration::from_secs(20));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn local_faults_do_not_condemn_a_snapshot() {
+    let chain = Fixture::new(TAIL + 1).await;
+    let trusted = format!("{:#x}", chain.head().hash());
+    let anchor = ["--block-hash", trusted.as_str()];
+    let common = ["--network", "genesis.json", "--max-age-days", "100000"];
+    let server = chain.forge("honest", async |_| {}).await;
+
+    // A setting that would put the bytecode elsewhere.
+    let args = [&["download", &server, "copy"][..], &common, &anchor].concat();
+    let slab = [("ETHREXDB_CODE_SLAB_PATH", "/tmp/elsewhere.code")];
+    failed(chain.run(&args, &slab), "unset ETHREXDB_CODE_SLAB_PATH");
+    assert!(!chain.path(".ethrex-clone-download-copy").exists());
+
+    succeeded(chain.run(&args, &[]));
+
+    // A problem with the local files stops the client, and the next run carries on.
+    let staging = chain.path(".ethrex-clone-download-local");
+    let args = [&["download", &server, "local"][..], &common, &anchor].concat();
+    fs::create_dir(&staging).unwrap();
+    fs::set_permissions(&staging, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::create_dir(staging.join("build")).unwrap();
+    fs::write(staging.join("build/file"), "").unwrap();
+    fs::set_permissions(staging.join("build"), fs::Permissions::from_mode(0o500)).unwrap();
+    failed(chain.run(&args, &[]), "Permission denied");
+    fs::set_permissions(staging.join("build"), fs::Permissions::from_mode(0o700)).unwrap();
+    let output = chain.run(&args, &[]);
+    assert!(!staging.exists(), "{}", text(&output));
+    succeeded(output);
+
+    // Damage that came with the snapshot is its own fault, and does not trap the client.
+    let bad = chain
+        .forge("damaged", async |dir| {
+            let mut data = fs::read(dir.join("ethrexdb.code")).unwrap();
+            data[0] ^= 1;
+            fs::write(dir.join("ethrexdb.code"), data).unwrap();
+        })
+        .await;
+    failed(chain.download(&bad, "damaged-copy", &anchor), "is invalid");
+    succeeded(chain.download(&server, "damaged-copy", &anchor));
+
+    // Text from the host cannot control the terminal.
+    let escape =
+        respond(|_| Some(br#"{"version":1,"snapshots":[],"\u001b[2Jclone: done":1}"#.to_vec()));
+    let output = chain.download(&escape, "escape", &anchor);
+    failed(output.clone(), "malformed snapshot index");
+    assert!(!text(&output).contains("\u{1b}[2J"));
+
+    // A proxy never sees requests that stay on this machine.
+    let seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = seen.clone();
+    let proxy = respond(move |_| {
+        count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        None
+    });
+    let node = beacon(chain.genesis.timestamp, &chain.blocks);
+    let trust = ["--beacon-url", node.as_str()];
+    let args = [&["download", &server, "proxied"][..], &common, &trust].concat();
+    succeeded(chain.run(&args, &[("http_proxy", &proxy), ("all_proxy", &proxy)]));
+    assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 0);
 }
