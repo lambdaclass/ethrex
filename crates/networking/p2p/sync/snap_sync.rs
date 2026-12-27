@@ -3801,6 +3801,11 @@ async fn snap1_ethrexdb_direct_sync(
     .await??;
 
     let has_resumed_manifest = resumed_progress.is_some();
+    super::crash_point(if has_resumed_manifest {
+        "opened_checkpoint"
+    } else {
+        "opened_fresh"
+    });
     let mut manifest_saved = has_resumed_manifest;
     let mut destroy_staging_on_exit = false;
     let body_res: Result<bool, SyncError> = async {
@@ -5033,6 +5038,10 @@ async fn snap1_ethrexdb_direct_sync(
                     downloaded_storage_accounts.saturating_add(round_stats.accounts_completed);
                 downloaded_storage_slots =
                     downloaded_storage_slots.saturating_add(round_stats.slots_downloaded);
+                // Builders that ran into a broken staging area make further work on it pointless.
+                if let Some(Err(err)) = v6_stream.as_ref().map(|stream| stream.check_staging()) {
+                    return Err(bg_codes.fail_with(err).await);
+                }
                 if history.is_none() {
                     if let Err(err) = save_flat_staging_progress(
                         &staging,
@@ -5248,6 +5257,10 @@ async fn snap1_ethrexdb_direct_sync(
                 )
                 .await
                 {
+                    return Err(bg_codes.fail_with(err).await);
+                }
+                // Builders that ran into a broken staging area make further work on it pointless.
+                if let Some(Err(err)) = v6_stream.as_ref().map(|stream| stream.check_staging()) {
                     return Err(bg_codes.fail_with(err).await);
                 }
                 // P1-1: Persist the first durable manifest before a fallible healing pivot refresh.
@@ -5787,6 +5800,10 @@ async fn snap1_ethrexdb_direct_sync(
     )
     .await
     {
+        return Err(bg_codes.fail_with(err).await);
+    }
+    // Builders that ran into a broken staging area make further work on it pointless.
+    if let Some(Err(err)) = v6_stream.as_ref().map(|stream| stream.check_staging()) {
         return Err(bg_codes.fail_with(err).await);
     }
     if !manifest_saved {
@@ -10346,6 +10363,20 @@ mod block_sync_state_tests {
         );
         assert!(state.block_hashes.is_empty());
         assert!(!dir.path().join("snap1_trie_scratch").exists());
+    }
+
+    #[test]
+    fn a_local_failure_is_reported_first_among_equally_final_errors() {
+        let local = || SyncError::FileSystem("No space left on device".into());
+        for (first, second) in [
+            (SyncError::NoLatestCanonical, local()),
+            (local(), SyncError::NoLatestCanonical),
+        ] {
+            assert!(matches!(
+                SyncError::more_severe(first, second),
+                SyncError::FileSystem(_)
+            ));
+        }
     }
 
     #[test]

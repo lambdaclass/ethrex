@@ -34,13 +34,7 @@ use ethrex_common::{
 use ethrex_crypto::{Crypto, NativeCrypto};
 use ethrex_storage::{EngineType, Store, StoreConfig};
 use secp256k1::SecretKey;
-use std::{
-    collections::BTreeMap,
-    net::{Ipv4Addr, TcpListener},
-    path::Path,
-    sync::Arc,
-    time::Duration,
-};
+use std::{collections::BTreeMap, net::Ipv4Addr, path::Path, sync::Arc, time::Duration};
 use tokio::sync::RwLock;
 use tokio_util::task::TaskTracker;
 
@@ -199,11 +193,15 @@ fn assert_no_staging_files(dir: &Path) {
 
 fn p2p_context(key: u8, store: Store) -> P2PContext {
     let signer = SecretKey::from_byte_array(&[key; 32]).expect("test key");
-    let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-        .expect("bind")
-        .local_addr()
-        .expect("address")
-        .port();
+    // The server binds the port later. Keep it, or a test running meanwhile may get it as well, and
+    // the kernel would spread connections over both, as servers listen with `SO_REUSEPORT`.
+    let reservation = tokio::net::TcpSocket::new_v4().expect("socket");
+    reservation.set_reuseport(true).expect("reuse port");
+    reservation
+        .bind((Ipv4Addr::LOCALHOST, 0).into())
+        .expect("bind");
+    let port = reservation.local_addr().expect("address").port();
+    std::mem::forget(reservation);
     let node = Node::new(
         Ipv4Addr::LOCALHOST.into(),
         port,
@@ -8199,8 +8197,14 @@ impl RotatingChain {
         let client = p2p_context(110, store.clone());
         client.blockchain.set_state_sync_needs_trie_nodes(true);
         let initiator = RLPxInitiator::spawn(client.clone());
-        tokio::time::sleep(Duration::from_millis(50)).await;
         for node in nodes {
+            // Every node is dialled once only, so it has to listen by then.
+            while tokio::net::TcpStream::connect(node.tcp_addr())
+                .await
+                .is_err()
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
             initiator.initiate(node).expect("dial");
         }
         tokio::time::timeout(Duration::from_secs(10), async {
@@ -8290,7 +8294,6 @@ impl RotatingChain {
         // of empty blocks is not made for.
         let sync = tokio::spawn(async move {
             loop {
-                crate::sync::crash_point("sync_attempt");
                 syncer.start_sync(head, sync_store.clone()).await;
                 tokio::time::sleep(Duration::from_millis(200)).await;
             }
@@ -8501,14 +8504,18 @@ async fn sigkill_at_snap_sync_boundaries_recovers() {
             String::from_utf8_lossy(&output.stderr)
         );
         let points = std::fs::read_to_string(&points).expect("points passed");
-        // A later attempt may resume what the first one saved.
-        let resumed = points
-            .lines()
-            .skip_while(|line| *line != "sync_attempt")
-            .skip(1)
-            .take_while(|line| *line != "sync_attempt")
-            .any(|line| line == "resumed_from_checkpoint");
-        assert_eq!(resumed, has_checkpoint, "{point}: {points}");
+        // Later attempts may resume what the first one saved.
+        let opened = points.lines().find(|line| line.starts_with("opened_"));
+        let expected = if has_checkpoint {
+            "opened_checkpoint"
+        } else {
+            "opened_fresh"
+        };
+        assert_eq!(opened, Some(expected), "{point}: {points}");
+        assert!(
+            !has_checkpoint || points.lines().any(|line| line == "resumed_from_checkpoint"),
+            "{point}: {points}"
+        );
         // The storage phase starts after the first checkpoint was written.
         if !matches!(point, "before_history_anchor" | "during_code_writes") {
             assert!(has_checkpoint, "{point}: nothing to resume");

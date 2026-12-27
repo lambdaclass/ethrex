@@ -1250,8 +1250,9 @@ impl Drop for WriterFdLease {
 struct PendingSyncFile {
     file: File,
     /// Linux reports a failed writeback once per descriptor, so a second sync would succeed although
-    /// data is missing, and a manifest naming this file would become durable.
-    sync_failed: AtomicBool,
+    /// data is missing, and a manifest naming this file would become durable. Held during a sync, so
+    /// that nobody else syncs between the failure and its record here.
+    sync_failed: Mutex<bool>,
     _lease: Option<WriterFdLease>,
 }
 
@@ -1259,23 +1260,26 @@ impl PendingSyncFile {
     fn new_unleased(file: File) -> Self {
         Self {
             file,
-            sync_failed: AtomicBool::new(false),
+            sync_failed: Mutex::new(false),
             _lease: None,
         }
     }
 
     /// Syncs the file. Once that failed, it fails for good.
     fn sync_data(&self) -> std::io::Result<()> {
-        let result = self.file.sync_data();
-        self.remember_failure(result)
+        self.sync_with(File::sync_data)
     }
 
-    fn remember_failure(&self, result: std::io::Result<()>) -> std::io::Result<()> {
-        if result.is_err() {
-            self.sync_failed.store(true, Ordering::Release);
-        } else if self.sync_failed.load(Ordering::Acquire) {
+    fn sync_with(&self, sync: impl FnOnce(&File) -> std::io::Result<()>) -> std::io::Result<()> {
+        let mut failed = self
+            .sync_failed
+            .lock()
+            .map_err(|_| std::io::Error::other("an earlier sync of this file panicked"))?;
+        if *failed {
             return Err(std::io::Error::other("an earlier sync of this file failed"));
         }
+        let result = sync(&self.file);
+        *failed = result.is_err();
         result
     }
 }
@@ -12540,7 +12544,7 @@ mod tests {
     fn a_file_that_failed_to_sync_never_counts_as_synced() {
         let file = PendingSyncFile::new_unleased(tempfile::tempfile().unwrap());
         file.sync_data().unwrap();
-        let failed = file.remember_failure(Err(std::io::Error::other("writeback")));
+        let failed = file.sync_with(|_| Err(std::io::Error::other("writeback")));
         assert!(failed.is_err());
         assert!(file.sync_data().is_err());
     }
