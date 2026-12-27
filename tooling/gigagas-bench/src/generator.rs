@@ -163,6 +163,15 @@ pub fn build_benchmark_genesis(
                     code.extend([0x43, 0x33, 0x60, 8, 0x1b, 0x60, i, 0x01, 0x55]);
                 }
             }
+            WorkloadKind::OsakaJumpStatic | WorkloadKind::OsakaJumpComputed => {
+                // Count down from 10,000. Each taken JUMPI targets the JUMPDEST at pc 3.
+                code.extend([0x61, 0x27, 0x10, 0x5b, 0x60, 1, 0x90, 0x03, 0x80, 0x60, 3]);
+                if matches!(workload, WorkloadKind::OsakaJumpComputed) {
+                    // PUSH0, ADD keeps the target at 3 but separates PUSH1 from JUMPI.
+                    code.extend([0x5f, 0x01]);
+                }
+                code.extend([0x57, 0x00]);
+            }
             WorkloadKind::OsakaDirty => {
                 // One cold write then 127 warm updates of the same slot.
                 for i in 1..=128 {
@@ -182,11 +191,31 @@ pub fn build_benchmark_genesis(
                     },
                 );
             }
-            WorkloadKind::OsakaCalls => {
+            WorkloadKind::OsakaCalls | WorkloadKind::OsakaDelegated => {
+                let stop = Bytes::from_static(&[0x00]);
+                let target_code = if matches!(workload, WorkloadKind::OsakaDelegated) {
+                    // Preinstall an EIP-7702 delegation so this isolates target
+                    // resolution without charging authorization-list processing.
+                    let delegate = Address::repeat_byte(0xd7);
+                    genesis.alloc.insert(
+                        delegate,
+                        GenesisAccount {
+                            code: stop,
+                            storage: BTreeMap::new(),
+                            balance: U256::zero(),
+                            nonce: 1,
+                        },
+                    );
+                    let mut indicator = ethrex_common::types::EIP7702_DELEGATION_PREFIX.to_vec();
+                    indicator.extend_from_slice(delegate.as_bytes());
+                    Bytes::from(indicator)
+                } else {
+                    stop
+                };
                 genesis.alloc.insert(
                     DEFI_POOL_ADDR,
                     GenesisAccount {
-                        code: Bytes::from_static(&[0x00]),
+                        code: target_code,
                         storage: BTreeMap::new(),
                         balance: U256::zero(),
                         nonce: 1,

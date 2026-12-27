@@ -49,8 +49,9 @@ backend on this branch. The runner requires EthrexDB and rejects RocksDB depende
   checks hardware, settings, gas, state and receipt roots, and uses nearest-rank
   percentiles and total gas divided by total time. For A/B, alternate binaries in
   one exclusive allocation. Summarize each arm separately and run the command over
-  both sets to verify matching inputs and outputs. Also run `--compare-sequential`
-  on a small corpus to cross-check BAL and sequential execution.
+  both sets to verify matching inputs and outputs. Add `--per-run` to see each
+  process's percentiles for pipeline, fork choice and their per-block sum. For
+  Amsterdam only, use `--compare-sequential` to cross-check BAL and sequential execution.
 - The Criterion build_block benchmark measures payload construction. The import-bench
   workflow needs a synchronized database and matching chain.rlp. LEVM contract
   microbenchmarks and node pprof target different boundaries. None is interchangeable
@@ -92,8 +93,16 @@ The execution-only pass uses sequential LEVM. Before opening each subsequent
 parent view, it waits for the persistence worker to acknowledge the previous
 advance. The wait is outside the timer. The hardware metadata marks this as
 `exec_persistence_isolated`, so `report.py` rejects mixing older runs with these.
-Full import uses the standard
-pre-Amsterdam pipeline, including parallel warming. Use separate runs for
+This barrier covers only the block-data worker. Flat-cache and checkpoint workers
+may still overlap. The default checkpoint lag is 128 blocks, subject to the backend
+rollback window and capacity pressure. A periodic FCU spike alone does not identify
+a durable checkpoint. Osaka rejects `--compare-sequential` because both passes
+would use the same execution path.
+
+Execution-only omits the cross-block flat cache. Advancing the store by importing
+each block outside the timer can populate the slot digest table for the next block.
+This favors fixed keys. Always give full import results alongside execution-only.
+Full import uses the standard pre-Amsterdam pipeline, including parallel warming. Use separate runs for
 profiling and throughput. Each probe includes system operations and real
 signed transactions. The workload names describe synthetic blocks.
 
@@ -102,8 +111,11 @@ signed transactions. The workload names describe synthetic blocks.
 | `osaka-mixed` | ETH, ERC-20 and contended AMM swaps | 1024 |
 | `osaka-cold` | 16 distinct SSTORE keys per sender, updated each block | 256 |
 | `osaka-churn` | Eight new keys per sender and deletion of the previous eight | 128 |
-| `osaka-dirty` | 128 SSTOREs to one key, ending at 128 | 512 |
+| `osaka-dirty` | 128 SSTOREs to one key, ending at 128 with no net change after warmup | 512 |
+| `osaka-jump-static` | 10,000 countdown iterations with PUSH1 + JUMPI | 512 |
+| `osaka-jump-computed` | Same loop with a destination computed by ADD | 512 |
 | `osaka-calls` | 32 CALL and 32 CALLCODE operations into STOP | 512 |
+| `osaka-delegated` | Same 64 calls via a preinstalled EIP-7702 delegation to STOP | 512 |
 | `osaka-nested` | Eight calls into a mapping increment, four reverting after SSTORE | 512 |
 
 Use five warmups to measure updates to existing keys. The churn probe uses
@@ -112,3 +124,12 @@ first access within a transaction. The value may already reside in memory.
 Keep the default account count to avoid reusing senders in a block. Compare
 matching workloads across builds with `report.py`. Opcode workload Mgas/s
 depends on gas pricing and cannot be compared across rows as a speed ratio.
+
+The in-memory generator supplies expected roots independently of the EthrexDB
+digest table. Import checks the computed state root and gas against the header.
+Reading the header after the drain checks persistence only. The harness recomputes
+receipts roots and bloom from stored receipts and independently from execution-only
+receipts. Both paths share LEVM. A/B equality does not replace spec tests.
+
+For a large working set use `osaka-cold` with 1,280 transactions and at least
+2,560 accounts (20,480 distinct keys). Keep the account count identical across arms.

@@ -24,7 +24,10 @@ enum CliWorkload {
     OsakaMixed,
     OsakaCold,
     OsakaChurn,
+    OsakaJumpStatic,
+    OsakaJumpComputed,
     OsakaDirty,
+    OsakaDelegated,
     OsakaCalls,
     OsakaNested,
 
@@ -42,7 +45,10 @@ impl CliWorkload {
             CliWorkload::OsakaMixed => vec![WorkloadKind::OsakaMixed],
             CliWorkload::OsakaChurn => vec![WorkloadKind::OsakaChurn],
             CliWorkload::OsakaCold => vec![WorkloadKind::OsakaCold],
+            CliWorkload::OsakaJumpStatic => vec![WorkloadKind::OsakaJumpStatic],
+            CliWorkload::OsakaJumpComputed => vec![WorkloadKind::OsakaJumpComputed],
             CliWorkload::OsakaDirty => vec![WorkloadKind::OsakaDirty],
+            CliWorkload::OsakaDelegated => vec![WorkloadKind::OsakaDelegated],
             CliWorkload::OsakaCalls => vec![WorkloadKind::OsakaCalls],
             CliWorkload::OsakaNested => vec![WorkloadKind::OsakaNested],
             CliWorkload::All => WorkloadKind::ALL.to_vec(),
@@ -82,7 +88,7 @@ struct Cli {
     #[arg(long)]
     threads: Option<usize>,
 
-    /// Also run a forced-sequential baseline and verify bit-identical state roots + report speedup.
+    /// Amsterdam only. Also run a forced-sequential baseline and verify bit-identical state roots + report speedup.
     #[arg(long, default_value_t = false)]
     compare_sequential: bool,
 

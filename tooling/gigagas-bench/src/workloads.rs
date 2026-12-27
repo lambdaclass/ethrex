@@ -75,7 +75,10 @@ pub enum WorkloadKind {
     OsakaMixed,
     OsakaCold,
     OsakaChurn,
+    OsakaJumpStatic,
+    OsakaJumpComputed,
     OsakaDirty,
+    OsakaDelegated,
     OsakaCalls,
     OsakaNested,
 }
@@ -87,7 +90,10 @@ impl WorkloadKind {
             Self::OsakaMixed
                 | Self::OsakaCold
                 | Self::OsakaChurn
+                | Self::OsakaJumpStatic
+                | Self::OsakaJumpComputed
                 | Self::OsakaDirty
+                | Self::OsakaDelegated
                 | Self::OsakaCalls
                 | Self::OsakaNested
         )
@@ -107,7 +113,10 @@ impl WorkloadKind {
             Self::OsakaMixed => "osaka-mixed",
             Self::OsakaChurn => "osaka-churn",
             Self::OsakaCold => "osaka-cold",
+            Self::OsakaJumpStatic => "osaka-jump-static",
+            Self::OsakaJumpComputed => "osaka-jump-computed",
             Self::OsakaDirty => "osaka-dirty",
+            Self::OsakaDelegated => "osaka-delegated",
             Self::OsakaCalls => "osaka-calls",
             Self::OsakaNested => "osaka-nested",
             WorkloadKind::Sha256 => "sha256",
@@ -121,7 +130,10 @@ impl WorkloadKind {
             WorkloadKind::MixedDefi | Self::OsakaMixed => 0.25,
             Self::OsakaChurn
             | Self::OsakaCold
+            | Self::OsakaJumpStatic
+            | Self::OsakaJumpComputed
             | Self::OsakaDirty
+            | Self::OsakaDelegated
             | Self::OsakaCalls
             | Self::OsakaNested => 0.0,
             WorkloadKind::Sha256 => 0.0,
@@ -136,7 +148,10 @@ impl WorkloadKind {
             WorkloadKind::MixedDefi | Self::OsakaMixed => DEFI_SWAP_GAS_LIMIT,
             Self::OsakaChurn
             | Self::OsakaCold
+            | Self::OsakaJumpStatic
+            | Self::OsakaJumpComputed
             | Self::OsakaDirty
+            | Self::OsakaDelegated
             | Self::OsakaCalls
             | Self::OsakaNested => 400_000,
             WorkloadKind::Sha256 => 100_000,
@@ -152,7 +167,10 @@ impl WorkloadKind {
             WorkloadKind::MixedDefi | Self::OsakaMixed => 35_000,
             Self::OsakaChurn
             | Self::OsakaCold
+            | Self::OsakaJumpStatic
+            | Self::OsakaJumpComputed
             | Self::OsakaDirty
+            | Self::OsakaDelegated
             | Self::OsakaCalls
             | Self::OsakaNested => 2048,
             WorkloadKind::Sha256 => 12_000,
@@ -784,7 +802,10 @@ pub fn build_block_transactions(
             }
             WorkloadKind::OsakaCold
             | WorkloadKind::OsakaChurn
+            | WorkloadKind::OsakaJumpStatic
+            | WorkloadKind::OsakaJumpComputed
             | WorkloadKind::OsakaDirty
+            | WorkloadKind::OsakaDelegated
             | WorkloadKind::OsakaCalls
             | WorkloadKind::OsakaNested => {
                 ensure!(
