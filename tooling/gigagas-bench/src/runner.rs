@@ -80,6 +80,9 @@ pub struct HardwareInfo {
     /// Corpus generation runs in-process and populates ethrex's process-wide ECDSA signer cache,
     /// mirroring mempool-warmed live blocks. Timed runs therefore reflect warm-sender execution.
     pub sender_cache_mode: String,
+    /// The execution-only pass waits for the preceding import before starting its timer.
+    #[serde(default)]
+    pub exec_persistence_isolated: bool,
 }
 
 /// Explicit per-pass consensus and persistence verification summary.
@@ -240,6 +243,7 @@ pub fn detect_hardware(threads_requested: usize) -> HardwareInfo {
         parallel_bal_enabled: cfg!(feature = "rayon"),
         crate_nightly_tco_feature: cfg!(feature = "nightly-tco"),
         sender_cache_mode: "warm-in-process".to_string(),
+        exec_persistence_isolated: true,
     }
 }
 
@@ -704,6 +708,17 @@ async fn run_exec_only_pass(
     for (idx, item) in blocks.iter().enumerate() {
         let blk = &item.block;
         let bal = item.bal.clone();
+
+        // The previous advance enqueues persistence asynchronously. Drain it before
+        // opening the next parent view, including at the warmup boundary. The full
+        // import pass intentionally retains its normal execution/persistence overlap.
+        if idx != 0 {
+            opened
+                .store
+                .wait_for_persistence_idle_since(persist_epoch)
+                .await
+                .with_context(|| format!("drain before executing block {}", blk.header.number))?;
+        }
 
         // Exercise the exact selected exec-only path during BOTH warmup and measured blocks,
         // discarding warmup timings so caches and worker pools warm identically.

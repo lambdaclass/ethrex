@@ -74,6 +74,7 @@ pub enum WorkloadKind {
     Sha256,
     OsakaMixed,
     OsakaCold,
+    OsakaChurn,
     OsakaDirty,
     OsakaCalls,
     OsakaNested,
@@ -85,6 +86,7 @@ impl WorkloadKind {
             self,
             Self::OsakaMixed
                 | Self::OsakaCold
+                | Self::OsakaChurn
                 | Self::OsakaDirty
                 | Self::OsakaCalls
                 | Self::OsakaNested
@@ -103,6 +105,7 @@ impl WorkloadKind {
             WorkloadKind::Erc20Transfers => "erc20-transfers",
             WorkloadKind::MixedDefi => "mixed-defi",
             Self::OsakaMixed => "osaka-mixed",
+            Self::OsakaChurn => "osaka-churn",
             Self::OsakaCold => "osaka-cold",
             Self::OsakaDirty => "osaka-dirty",
             Self::OsakaCalls => "osaka-calls",
@@ -116,7 +119,11 @@ impl WorkloadKind {
         match self {
             WorkloadKind::EthTransfers | WorkloadKind::Erc20Transfers => 0.0,
             WorkloadKind::MixedDefi | Self::OsakaMixed => 0.25,
-            Self::OsakaCold | Self::OsakaDirty | Self::OsakaCalls | Self::OsakaNested => 0.0,
+            Self::OsakaChurn
+            | Self::OsakaCold
+            | Self::OsakaDirty
+            | Self::OsakaCalls
+            | Self::OsakaNested => 0.0,
             WorkloadKind::Sha256 => 0.0,
         }
     }
@@ -127,7 +134,11 @@ impl WorkloadKind {
             WorkloadKind::EthTransfers => ETH_TRANSFER_GAS_LIMIT,
             WorkloadKind::Erc20Transfers => ERC20_TRANSFER_GAS_LIMIT,
             WorkloadKind::MixedDefi | Self::OsakaMixed => DEFI_SWAP_GAS_LIMIT,
-            Self::OsakaCold | Self::OsakaDirty | Self::OsakaCalls | Self::OsakaNested => 400_000,
+            Self::OsakaChurn
+            | Self::OsakaCold
+            | Self::OsakaDirty
+            | Self::OsakaCalls
+            | Self::OsakaNested => 400_000,
             WorkloadKind::Sha256 => 100_000,
         }
     }
@@ -139,7 +150,11 @@ impl WorkloadKind {
             WorkloadKind::EthTransfers => 50_000,
             WorkloadKind::Erc20Transfers => 35_000,
             WorkloadKind::MixedDefi | Self::OsakaMixed => 35_000,
-            Self::OsakaCold | Self::OsakaDirty | Self::OsakaCalls | Self::OsakaNested => 2048,
+            Self::OsakaChurn
+            | Self::OsakaCold
+            | Self::OsakaDirty
+            | Self::OsakaCalls
+            | Self::OsakaNested => 2048,
             WorkloadKind::Sha256 => 12_000,
         }
     }
@@ -768,6 +783,7 @@ pub fn build_block_transactions(
                 }
             }
             WorkloadKind::OsakaCold
+            | WorkloadKind::OsakaChurn
             | WorkloadKind::OsakaDirty
             | WorkloadKind::OsakaCalls
             | WorkloadKind::OsakaNested => {

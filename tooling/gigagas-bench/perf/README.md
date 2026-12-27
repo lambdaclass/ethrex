@@ -88,7 +88,11 @@ WORKLOAD=osaka-mixed BLOCKS=60 TXS=1024 THREADS=16 SAMPLE=1 bash tooling/gigagas
 
 The harness retains the Osaka fork schedule through the end of each run. It
 rejects a generated BAL or header commitment and passes no BAL to the importer.
-The execution-only pass uses sequential LEVM. Full import uses the standard
+The execution-only pass uses sequential LEVM. Before opening each subsequent
+parent view, it waits for the persistence worker to acknowledge the previous
+advance. The wait is outside the timer. The hardware metadata marks this as
+`exec_persistence_isolated`, so `report.py` rejects mixing older runs with these.
+Full import uses the standard
 pre-Amsterdam pipeline, including parallel warming. Use separate runs for
 profiling and throughput. Each probe includes system operations and real
 signed transactions. The workload names describe synthetic blocks.
@@ -97,11 +101,13 @@ signed transactions. The workload names describe synthetic blocks.
 |---|---|---:|
 | `osaka-mixed` | ETH, ERC-20 and contended AMM swaps | 1024 |
 | `osaka-cold` | 16 distinct SSTORE keys per sender, updated each block | 256 |
+| `osaka-churn` | Eight new keys per sender and deletion of the previous eight | 128 |
 | `osaka-dirty` | 128 SSTOREs to one key, ending at 128 | 512 |
 | `osaka-calls` | 32 CALL and 32 CALLCODE operations into STOP | 512 |
 | `osaka-nested` | Eight calls into a mapping increment, four reverting after SSTORE | 512 |
 
-Use five warmups to measure updates to existing keys. EIP-2929 cold means
+Use five warmups to measure updates to existing keys. The churn probe uses
+a fresh block-number namespace each time, so only its deletion keys repeat. EIP-2929 cold means
 first access within a transaction. The value may already reside in memory.
 Keep the default account count to avoid reusing senders in a block. Compare
 matching workloads across builds with `report.py`. Opcode workload Mgas/s
