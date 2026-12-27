@@ -104,7 +104,7 @@ Medians in microseconds, from the ignored test `latency` in `crates/quote/engine
 
 The four RPC methods are measured from the request's body to the answer's, without a socket. `eth_call` already read through the pinned state.
 
-The database is a small one, made from saved mainnet pools, and fits in memory. What the pinned reads save on a full mainnet database, with its cold reads, has not been measured.
+The database is a small one, made from saved mainnet pools, and fits in memory. For the block being built there are numbers [from Mainnet](#on-mainnet). What the pinned reads save there has not been measured.
 
 ### What the builder pays
 
@@ -118,9 +118,27 @@ Blocks of 50 swaps from two builders on one store, one of them followed or neith
 
 So a followed builder takes 3 to 4% longer, some 75 to 100 µs for each block, going by the median of the runs of each kind. It is the same whichever of the two is followed, and also when the quotes are done long before the next build, so it is not waiting for them. Why it happens was not looked into. The node builds at most about once a second for a slot. Quotes are ready 0.26 ms after the block, and 0.4 ms at the 90th percentile.
 
-None of this was measured on a full mainnet database.
-
 With the views of its own that keep it apart, `after_block` with 10 swaps now takes 58 µs, in one run, and not the 50 in the table.
+
+### On Mainnet
+
+From `cmd/ethrex/examples/quote_costs.rs`, on a copy of a Mainnet database of 179 GiB at block 26,723,627, on a Ryzen 9 7950X3D with 32 threads that did nothing else. At each of the next 40 heights, three builders on one store made a block from the transactions of the real one, six times each and in turns, and quotes followed the third. The blocks had 242 transactions and 30 Mgas at the median, without those that carry blobs. The engine followed 1,201 to 1,256 pools: those of the 100 tokens with the most transfers in the last 100 blocks, besides the five it always follows.
+
+| | Median | 90% | 99% |
+|---|---|---|---|
+| Build, not followed | 30.2 and 30.5 ms | 46 ms | 140 and 161 ms |
+| Build, followed | 30.0 ms | 46 ms | 200 ms |
+| The third builder when nobody is followed | 30.0 ms | 46 ms | 202 ms |
+| Fetching the block, followed or not | 0.25 ms | 0.3 ms | 0.4 ms |
+| Quotes ready after the block | 24.7 ms | 27.2 ms | 29.0 ms |
+| `after_block` | 21.2 ms | 24.7 ms | 27.8 ms |
+| `swap_after`, 10 WETH to USDC | 2.8 ms | 3.2 ms | 3.9 ms |
+| `QuoteEngine::swap`, the same | 2.3 ms | 2.9 ms | 3.2 ms |
+| `QuoteEngine::update` after a block | 153 ms | 157 ms | 159 ms |
+
+**What the builder pays is lost in the noise.** Compared build by build at the same height, without the first and coldest round, the followed builder took 0.07% and 0.20% longer than the other two (95% of resamples between -0.1% and 0.5%). The other two differ by 0.16%. Against a second run of the same blocks with nobody followed, that makes some 70 to 80 µs, about what the small database shows, but here it is a quarter of a percent of a build.
+
+**The quotes take far longer than there**, 25 ms and not 0.3, as there are 1,200 pools and not a handful. That is on another thread. For a builder in the node it is the time from a block to the first quote on it, and it comes before every new build at most once a second. Where the 21 ms go has not been looked into.
 
 ## What comes next
 
