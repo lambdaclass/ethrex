@@ -425,7 +425,13 @@ impl BlockFetcher {
             };
             let _publication = self.store.lock_l2_publication().await?;
             let first_block = batch.blocks.first().map(|block| block.header.number);
-            if first_block != self.next_block_after_batch_before(batch_number).await? {
+            let expected = self.next_block_after_batch_before(batch_number).await?;
+            if expected.is_none() {
+                // A later log may arrive from a different RPC replica before
+                // the previous window's commitment becomes visible.
+                self.last_l1_block_fetched = self.deployment_cursor;
+            }
+            if first_block != expected {
                 return Err(BlockFetcherError::WrongBatchCalldata(format!(
                     "batch {batch_number} starts at block {first_block:?}, which isn't the one after the batch before"
                 )));
@@ -1195,14 +1201,18 @@ mod tests {
     #[tokio::test]
     async fn retry_finds_a_commit_behind_the_scan_cursor() {
         let mut h = harness().await;
-        let batches = committed_batches(&mut h, &[1]).await;
-        let l1 = l1_with(&h, &batches).await;
-        let mut node = new_node(&h, l1, FeeConfig::default()).await;
-        node.last_l1_block_fetched = 1.into();
-        assert!(node.do_fetch().await.is_err());
-        assert_eq!(node.last_l1_block_fetched, node.deployment_cursor);
-        node.do_fetch().await.unwrap();
-        assert_has(&node, &batches).await;
+        let batches = committed_batches(&mut h, &[1, 1]).await;
+        // Either the scan is empty, or the second commit is visible first.
+        for count in [1, 2] {
+            let batches = batches.get(..count).unwrap();
+            let l1 = l1_with(&h, batches).await;
+            let mut node = new_node(&h, l1, FeeConfig::default()).await;
+            node.last_l1_block_fetched = 1.into();
+            assert!(node.do_fetch().await.is_err());
+            assert_eq!(node.last_l1_block_fetched, node.deployment_cursor);
+            node.do_fetch().await.unwrap();
+            assert_has(&node, batches).await;
+        }
     }
 
     #[cfg(feature = "ethrexdb")]

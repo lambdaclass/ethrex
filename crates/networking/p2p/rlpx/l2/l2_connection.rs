@@ -141,22 +141,24 @@ impl MissedMessages {
 #[derive(Debug, Clone, Copy)]
 struct BroadcastHead {
     hash: H256,
-    epoch: u64,
+    // None until we catch up to a peer that advertised a higher head.
+    epoch: Option<u64>,
 }
 
 impl BroadcastHead {
     fn replaced(
         &mut self,
         epoch: u64,
+        below_cursor: bool,
         canonical: impl FnOnce() -> Result<Option<H256>, StoreError>,
     ) -> Result<bool, StoreError> {
-        if self.epoch == epoch {
+        if self.epoch == Some(epoch) || (self.epoch.is_none() && below_cursor) {
             return Ok(false);
         }
         if canonical()? != Some(self.hash) {
             return Ok(true);
         }
-        self.epoch = epoch;
+        self.epoch = Some(epoch);
         Ok(false)
     }
 }
@@ -442,12 +444,13 @@ impl L2ConnState {
             .ok()
             .flatten()
             .unwrap_or(0);
-        // An ahead-of-us advertisement is not a local canonical anchor.
-        state.broadcast_head = (state.latest_block_sent != 0
-            && storage
-                .get_latest_block_number()
-                .is_ok_and(|n| n >= state.latest_block_sent))
-        .then_some(BroadcastHead { hash, epoch });
+        let caught_up = storage
+            .get_latest_block_number()
+            .is_ok_and(|n| n >= state.latest_block_sent);
+        state.broadcast_head = (state.latest_block_sent != 0).then_some(BroadcastHead {
+            hash,
+            epoch: caught_up.then_some(epoch),
+        });
     }
 }
 
@@ -814,17 +817,17 @@ pub(crate) async fn send_new_block(
 ) -> Result<(), PeerConnectionError> {
     start_over_if_messages_were_missed(established).await?;
     let epoch = established.storage.fcu_epoch();
+    let latest_block_number = established.storage.get_latest_block_number()?;
     let state = established.l2_state.connection_state_mut()?;
     let cursor = state.latest_block_sent;
     if let Some(head) = &mut state.broadcast_head
-        && head.replaced(epoch, || {
+        && head.replaced(epoch, latest_block_number < cursor, || {
             established.storage.get_canonical_block_hash_sync(cursor)
         })?
     {
         // Renegotiate both block and batch cursors with the peer.
         return Err(disconnect_to_start_over(established).await);
     }
-    let latest_block_number = established.storage.get_latest_block_number()?;
     let latest_block_sent = established.l2_state.connection_state()?.latest_block_sent;
     // It starts at the head the peer advertised, which can be any number.
     let Some(next_block) = latest_block_sent.checked_add(1) else {
@@ -842,10 +845,18 @@ pub(crate) async fn send_new_block(
         if established.storage.fcu_epoch() != epoch {
             break;
         }
-        let (hash, message) =
+        let (hash, parent, message) =
             anchored_block_message(&established.storage, l2_state, block_number).await?;
         if established.storage.fcu_epoch() != epoch {
             break;
+        }
+        // Canonical replacement can become visible just before the FCU
+        // epoch advances. Never join two branches in that interval.
+        if l2_state
+            .broadcast_head
+            .is_some_and(|head| head.hash != parent)
+        {
+            return Err(disconnect_to_start_over(established).await);
         }
         match message {
             Outgoing::Send(new_block_msg) => send(established, new_block_msg.into()).await?,
@@ -854,7 +865,10 @@ pub(crate) async fn send_new_block(
         }
         let state = established.l2_state.connection_state_mut()?;
         state.latest_block_sent = block_number;
-        state.broadcast_head = Some(BroadcastHead { hash, epoch });
+        state.broadcast_head = Some(BroadcastHead {
+            hash,
+            epoch: Some(epoch),
+        });
     }
 
     Ok(())
@@ -878,14 +892,14 @@ pub async fn new_block_message(
 ) -> Result<Outgoing<NewBlock>, PeerConnectionError> {
     Ok(anchored_block_message(storage, l2_state, block_number)
         .await?
-        .1)
+        .2)
 }
 
 async fn anchored_block_message(
     storage: &Store,
     l2_state: &L2ConnectedState,
     block_number: u64,
-) -> Result<(H256, Outgoing<NewBlock>), PeerConnectionError> {
+) -> Result<(H256, H256, Outgoing<NewBlock>), PeerConnectionError> {
     let new_block_header =
         storage
             .get_block_header(block_number)?
@@ -894,6 +908,7 @@ async fn anchored_block_message(
             ))?;
     // The rest is read by hash: another block can replace this one meanwhile.
     let block_hash = new_block_header.hash();
+    let parent = new_block_header.parent_hash;
     let new_block_body = storage.get_block_body_by_hash(block_hash).await?.ok_or(
         PeerConnectionError::InternalError(
             "Block body not found after querying for the block number".to_owned(),
@@ -910,7 +925,7 @@ async fn anchored_block_message(
     else {
         // Synced from L1, which doesn't have it. The signature covers it.
         debug!("No fee config for block {block_number}, not broadcasting it");
-        return Ok((block_hash, Outgoing::Skip));
+        return Ok((block_hash, parent, Outgoing::Skip));
     };
 
     let cached = l2_state
@@ -929,9 +944,9 @@ async fn anchored_block_message(
         Outgoing::Send(signature) => signature,
         Outgoing::Skip => {
             debug!("No trusted sequencer signature for block {block_number}, not broadcasting it");
-            return Ok((block_hash, Outgoing::Skip));
+            return Ok((block_hash, parent, Outgoing::Skip));
         }
-        Outgoing::Wait => return Ok((block_hash, Outgoing::Wait)),
+        Outgoing::Wait => return Ok((block_hash, parent, Outgoing::Wait)),
     };
     if cached != Some(signature) {
         l2_state
@@ -942,6 +957,7 @@ async fn anchored_block_message(
 
     Ok((
         block_hash,
+        parent,
         Outgoing::Send(NewBlock {
             block: new_block.into(),
             signature,
@@ -1363,12 +1379,14 @@ mod tests {
         let old = H256::repeat_byte(1);
         let mut head = BroadcastHead {
             hash: old,
-            epoch: 1,
+            epoch: None,
         };
-        assert!(!head.replaced(2, || Ok(Some(old)))?);
-        assert!(!head.replaced(2, || unreachable!())?);
-        assert!(head.replaced(3, || Ok(None))?);
-        assert!(head.replaced(4, || Ok(Some(H256::repeat_byte(2))))?);
+        assert!(!head.replaced(1, true, || unreachable!())?);
+        assert!(head.replaced(2, false, || Ok(Some(H256::repeat_byte(3))))?);
+        assert!(!head.replaced(2, false, || Ok(Some(old)))?);
+        assert!(!head.replaced(2, false, || unreachable!())?);
+        assert!(head.replaced(3, true, || Ok(None))?);
+        assert!(head.replaced(4, false, || Ok(Some(H256::repeat_byte(2))))?);
         Ok(())
     }
 
