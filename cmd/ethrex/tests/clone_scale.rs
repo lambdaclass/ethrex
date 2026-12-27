@@ -19,10 +19,10 @@ use ethrex_blockchain::{
 };
 use ethrex_common::{
     Address, H256, U256,
-    types::{EIP1559Transaction, Genesis, GenesisAccount, Transaction, TxKind},
+    types::{Block, EIP1559Transaction, Genesis, GenesisAccount, Transaction, TxKind},
     utils::keccak,
 };
-use ethrex_storage::{EngineType, Store};
+use ethrex_storage::{EngineType, Store, offline_import::HistoryArchive};
 use rayon::prelude::*;
 use secp256k1::{Message, SECP256K1, SecretKey};
 use std::{collections::VecDeque, env, fs, path::PathBuf, sync::Arc, time::Instant};
@@ -267,6 +267,55 @@ async fn replay() {
         "opened in {opened:.2?}, replayed {} blocks in {replayed:.2?}",
         head.number - durable
     );
+    drop(chain);
+    store.shutdown().await.unwrap();
+}
+
+/// Import the blocks that the source holds beyond a downloaded copy, as full sync would after
+/// fetching them. `CLONE_SCALE_SOURCE` names the source and `CLONE_SCALE_COPY` the copy.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a copy downloaded from the generated datadir"]
+async fn catch_up() {
+    let path = |name| PathBuf::from(env::var(name).unwrap());
+    let source = HistoryArchive::open(&path("CLONE_SCALE_SOURCE")).unwrap();
+    let genesis = Genesis::try_from(path("CLONE_SCALE_DIR").join("genesis.json").as_path());
+    let copy = path("CLONE_SCALE_COPY");
+    let start = Instant::now();
+    let mut store = Store::new(&copy, EngineType::EthrexDbPureRust).unwrap();
+    store.add_initial_state(genesis.unwrap()).await.unwrap();
+    let chain = Arc::new(Blockchain::default_with_store(store.clone()));
+    ethrex::initializers::regenerate_head_state(&store, &chain)
+        .await
+        .unwrap();
+    println!("opened in {:.2?}", start.elapsed());
+    let first = store.get_latest_block_number().unwrap() + 1;
+    let anchors = fs::read_to_string(path("CLONE_SCALE_DIR").join("anchors.txt")).unwrap();
+    let last = anchors.lines().last().unwrap();
+    let tip: u64 = last.split(' ').next().unwrap().parse().unwrap();
+    let blocks: Vec<_> = source
+        .canonical_headers(first..=tip)
+        .unwrap()
+        .into_iter()
+        .map(|header| {
+            let (body, _) = source.block_data(&header).unwrap().unwrap();
+            Block::new(header, body)
+        })
+        .collect();
+    let start = Instant::now();
+    for block in blocks {
+        let hash = block.hash();
+        chain.add_block(block).unwrap();
+        apply_fork_choice_with_deep_reorg(&chain, hash, H256::zero(), H256::zero())
+            .await
+            .unwrap();
+    }
+    let elapsed = start.elapsed();
+    let head = store.get_latest_block_header();
+    assert_eq!(
+        last,
+        format!("{} {:#x} {:#x}", head.number, head.hash(), head.state_root)
+    );
+    println!("caught up {} blocks in {elapsed:.2?}", tip + 1 - first);
     drop(chain);
     store.shutdown().await.unwrap();
 }
