@@ -31,28 +31,28 @@ pub const MAX_TOTAL_BLOCKS: usize = 1_000;
 pub const MAX_TOTAL_TXS: usize = 250_000;
 pub const MAX_ACCOUNTS: usize = 250_000;
 
-/// A generated, cryptographically valid Amsterdam block paired with its canonical EIP-7928 BAL.
+/// A generated, cryptographically valid block with its EIP-7928 BAL on Amsterdam only.
 #[derive(Clone)]
 pub struct GeneratedBlock {
     pub block: Block,
-    pub bal: Arc<BlockAccessList>,
+    pub bal: Option<Arc<BlockAccessList>>,
     pub stats: BlockWorkloadStats,
 }
 
-/// Complete deterministic benchmark corpus: Amsterdam genesis + consecutive valid blocks.
+/// Complete deterministic benchmark corpus: fork-specific genesis + consecutive valid blocks.
 pub struct GeneratedCorpus {
     pub genesis: Genesis,
     pub accounts: Vec<BenchAccount>,
     pub blocks: Vec<GeneratedBlock>,
 }
 
-/// Build a self-contained Amsterdam (`EIP-7928 BAL`) genesis with:
+/// Build a self-contained Osaka or Amsterdam genesis with:
 /// - all canonical Amsterdam system contracts,
 /// - `accounts` pre-funded with `1,000,000 ETH` each,
 /// - deployed ERC-20 contract with pre-seeded per-account token balances,
 /// - deployed AMM pool contract with pre-seeded hot liquidity pools,
 /// - a block gas limit sized for `txs_per_block` transactions.
-pub fn build_amsterdam_genesis(
+pub fn build_benchmark_genesis(
     workload: WorkloadKind,
     txs_per_block: usize,
     accounts: &[BenchAccount],
@@ -65,7 +65,7 @@ pub fn build_amsterdam_genesis(
     let system_addrs: Vec<Address> = SYSTEM_CONTRACTS.iter().map(|c| c.address).collect();
     genesis.alloc.retain(|addr, _| system_addrs.contains(addr));
 
-    // Size the block gas limit generously so every generated transaction fits in one Amsterdam
+    // Size the block gas limit generously so every generated transaction fits in one
     // block (EIP-1559 base fee starts at 1 gwei in genesis and adjusts normally per block).
     let needed_gas = (txs_per_block as u64)
         .checked_mul(workload.max_gas_per_tx())
@@ -90,7 +90,7 @@ pub fn build_amsterdam_genesis(
     // Deploy ERC-20 contract with pre-seeded balances for every benchmark account.
     if matches!(
         workload,
-        WorkloadKind::Erc20Transfers | WorkloadKind::MixedDefi
+        WorkloadKind::Erc20Transfers | WorkloadKind::MixedDefi | WorkloadKind::OsakaMixed
     ) {
         let mut erc20_storage = BTreeMap::new();
         let initial_tokens = U256::from(INITIAL_ERC20_BALANCE);
@@ -110,7 +110,7 @@ pub fn build_amsterdam_genesis(
     }
 
     // Deploy hot synthetic constant-product AMM pools for `mixed-defi`.
-    if matches!(workload, WorkloadKind::MixedDefi) {
+    if matches!(workload, WorkloadKind::MixedDefi | WorkloadKind::OsakaMixed) {
         let mut pool_storage = BTreeMap::new();
         let initial_reserve = U256::from(INITIAL_POOL_RESERVE);
         for pool_id in 0..NUM_HOT_POOLS {
@@ -137,11 +137,75 @@ pub fn build_amsterdam_genesis(
         );
     }
 
+    if workload.osaka() {
+        genesis.config.amsterdam_time = None;
+        let mut code = Vec::new();
+        match workload {
+            WorkloadKind::OsakaCold => {
+                // SSTORE((caller << 8) + i, NUMBER), distinct cold keys per transaction.
+                for i in 0..16 {
+                    code.extend([0x43, 0x33, 0x60, 8, 0x1b, 0x60, i, 0x01, 0x55]);
+                }
+            }
+            WorkloadKind::OsakaDirty => {
+                // One cold write then 127 warm updates of the same slot.
+                for i in 1..=128 {
+                    code.extend([0x60, i, 0x33, 0x55]);
+                }
+            }
+            WorkloadKind::OsakaNested => {
+                let (parent, child) = crate::workloads::nested_storage_code()?;
+                code.extend_from_slice(&parent);
+                genesis.alloc.insert(
+                    DEFI_POOL_ADDR,
+                    GenesisAccount {
+                        code: child,
+                        storage: BTreeMap::new(),
+                        balance: U256::zero(),
+                        nonce: 1,
+                    },
+                );
+            }
+            WorkloadKind::OsakaCalls => {
+                genesis.alloc.insert(
+                    DEFI_POOL_ADDR,
+                    GenesisAccount {
+                        code: Bytes::from_static(&[0x00]),
+                        storage: BTreeMap::new(),
+                        balance: U256::zero(),
+                        nonce: 1,
+                    },
+                );
+                // Alternate CALL and CALLCODE to a STOP contract. Reject any child failure.
+                for i in 0..64 {
+                    code.extend([0x5f, 0x5f, 0x5f, 0x5f, 0x5f, 0x73]);
+                    code.extend(DEFI_POOL_ADDR.as_bytes());
+                    code.extend([0x5a, if i % 2 == 0 { 0xf1 } else { 0xf2 }]);
+                    let dest = u16::try_from(code.len() + 5)?;
+                    code.push(0x61);
+                    code.extend(dest.to_be_bytes());
+                    code.extend([0x57, 0xfe, 0x5b]);
+                }
+            }
+            _ => {}
+        }
+        if !code.is_empty() {
+            genesis.alloc.insert(
+                ERC20_ADDR,
+                GenesisAccount {
+                    code: code.into(),
+                    storage: BTreeMap::new(),
+                    balance: U256::zero(),
+                    nonce: 1,
+                },
+            );
+        }
+    }
     Ok(genesis)
 }
 
-/// Generate `total_blocks` consecutive, cryptographically valid Amsterdam blocks with exact
-/// `state_root`, `receipts_root`, `logs_bloom`, `gas_used`, `requests_hash`, and EIP-7928 BAL.
+/// Generate `total_blocks` consecutive, cryptographically valid blocks with exact
+/// `state_root`, `receipts_root`, `logs_bloom`, `gas_used`, `requests_hash`, and the EIP-7928 BAL when active.
 pub async fn generate_corpus(
     workload: WorkloadKind,
     total_blocks: usize,
@@ -173,7 +237,7 @@ pub async fn generate_corpus(
     );
 
     let accounts = generate_accounts(seed, num_accounts)?;
-    let genesis = build_amsterdam_genesis(workload, txs_per_block, &accounts)?;
+    let genesis = build_benchmark_genesis(workload, txs_per_block, &accounts)?;
 
     let mut store = Store::new("gigagas-generator", EngineType::InMemory)
         .context("create in-memory generator store")?;
@@ -212,7 +276,7 @@ pub async fn generate_corpus(
             random: H256::from_low_u64_be((block_idx as u64).saturating_add(1)),
             withdrawals: Some(Vec::new()),
             beacon_root: Some(H256::from_low_u64_be(0x1000 + block_idx as u64)),
-            slot_number: Some((block_idx as u64).saturating_add(1)),
+            slot_number: (!workload.osaka()).then_some((block_idx as u64).saturating_add(1)),
             version: 1,
             elasticity_multiplier: ELASTICITY_MULTIPLIER,
             gas_ceil: parent_header.gas_limit,
@@ -224,13 +288,6 @@ pub async fn generate_corpus(
             .with_context(|| format!("build payload for block {}", block_idx + 1))?;
 
         let block = built.payload;
-        let bal = built.block_access_list.with_context(|| {
-            format!(
-                "Amsterdam block {} missing generated BAL",
-                block.header.number
-            )
-        })?;
-
         ensure!(
             block.body.transactions.len() == expected_tx_count,
             "block {} included {} txs, expected {}",
@@ -238,29 +295,44 @@ pub async fn generate_corpus(
             block.body.transactions.len(),
             expected_tx_count
         );
-        let expected_bal_hash = block.header.block_access_list_hash.with_context(|| {
-            format!(
-                "Amsterdam block {} missing block_access_list_hash",
-                block.header.number
-            )
-        })?;
-        ensure!(
-            bal.compute_hash(&NativeCrypto) == expected_bal_hash,
-            "generated BAL hash mismatch at block {}",
-            block.header.number
-        );
-        bal.validate_ordering().map_err(|e| {
-            anyhow::anyhow!(
-                "generated BAL ordering error at block {}: {e}",
-                block.header.number
-            )
-        })?;
+        let bal_arc = if workload.osaka() {
+            ensure!(
+                built.block_access_list.is_none() && block.header.block_access_list_hash.is_none(),
+                "unexpected Osaka BAL"
+            );
+            None
+        } else {
+            let bal = built.block_access_list.with_context(|| {
+                format!(
+                    "Amsterdam block {} missing generated BAL",
+                    block.header.number
+                )
+            })?;
 
-        let bal_arc = Arc::new(bal);
+            let expected_bal_hash = block.header.block_access_list_hash.with_context(|| {
+                format!(
+                    "Amsterdam block {} missing block_access_list_hash",
+                    block.header.number
+                )
+            })?;
+            ensure!(
+                bal.compute_hash(&NativeCrypto) == expected_bal_hash,
+                "generated BAL hash mismatch at block {}",
+                block.header.number
+            );
+            bal.validate_ordering().map_err(|e| {
+                anyhow::anyhow!(
+                    "generated BAL ordering error at block {}: {e}",
+                    block.header.number
+                )
+            })?;
+
+            Some(Arc::new(bal))
+        };
         // Advance generator store so block N+1 builds on exact post-state of block N, and verify
         // that every generated transaction succeeded (no silent bytecode reverts).
         blockchain
-            .add_block_pipeline_bal(block.clone(), Some(Arc::clone(&bal_arc)))
+            .add_block_pipeline_bal(block.clone(), bal_arc.clone())
             .with_context(|| format!("generator import block {}", block.header.number))?;
 
         let receipts = store

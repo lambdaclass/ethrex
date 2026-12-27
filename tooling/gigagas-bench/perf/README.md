@@ -76,3 +76,33 @@ For endpoint latency, pass saved pages from the Mainnet int_engine_new_payload A
 (see docs/live_metrics.md) to `python3 tooling/gigagas-bench/perf/labs.py page*.json`.
 It matches VALID payloads by tier, slot and block hash and collapses duplicate timings
 with a median. The API reports elapsed milliseconds, including Engine API overhead.
+
+## Pre-Amsterdam execution
+
+Use an explicit Osaka workload. For example, inside the perf shell on an
+exclusive worker with an empty results directory, run
+
+```sh
+WORKLOAD=osaka-mixed BLOCKS=60 TXS=1024 THREADS=16 SAMPLE=1 bash tooling/gigagas-bench/perf/run.sh
+```
+
+The harness retains the Osaka fork schedule through the end of each run. It
+rejects a generated BAL or header commitment and passes no BAL to the importer.
+The execution-only pass uses sequential LEVM. Full import uses the standard
+pre-Amsterdam pipeline, including parallel warming. Use separate runs for
+profiling and throughput. Each probe includes system operations and real
+signed transactions. The workload names describe synthetic blocks.
+
+| Workload | Transaction body | Suggested transactions per block |
+|---|---|---:|
+| `osaka-mixed` | ETH, ERC-20 and contended AMM swaps | 1024 |
+| `osaka-cold` | 16 distinct SSTORE keys per sender, updated each block | 256 |
+| `osaka-dirty` | 128 SSTOREs to one key, ending at 128 | 512 |
+| `osaka-calls` | 32 CALL and 32 CALLCODE operations into STOP | 512 |
+| `osaka-nested` | Eight calls into a mapping increment, four reverting after SSTORE | 512 |
+
+Use five warmups to measure updates to existing keys. EIP-2929 cold means
+first access within a transaction. The value may already reside in memory.
+Keep the default account count to avoid reusing senders in a block. Compare
+matching workloads across builds with `report.py`. Opcode workload Mgas/s
+depends on gas pricing and cannot be compared across rows as a speed ratio.
