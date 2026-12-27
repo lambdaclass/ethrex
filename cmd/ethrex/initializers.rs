@@ -483,6 +483,11 @@ async fn init_rpc_api_with_prebound(
         };
         let engine = Arc::new(new(store.clone(), &opts.quote_pairs));
         tracker.spawn(Arc::clone(&engine).run(cancel_token.clone()));
+        // Never hand these to the RPC server: they tell what is in a block before it is proposed.
+        if let Some(blocks) = blockchain.follow_built_blocks() {
+            let building = ethrex_quote_engine::BuildingQuotes::new(Arc::clone(&engine));
+            tracker.spawn(Arc::new(building).run(blocks, cancel_token.clone()));
+        }
         if let Some(url) = opts.quote_makers.clone() {
             let engine = Arc::clone(&engine);
             tracker.spawn(ethrex_rpc::follow_makers(engine, url, cancel_token.clone()));
