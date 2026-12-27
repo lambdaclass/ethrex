@@ -93,6 +93,8 @@ pub mod integrity;
 pub mod journal;
 mod layering;
 pub mod migrations;
+#[cfg(feature = "ethrexdb")]
+pub mod offline_import;
 mod recent_headers;
 pub mod reorg_marker;
 pub mod rlp;
