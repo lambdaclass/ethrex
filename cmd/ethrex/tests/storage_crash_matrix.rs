@@ -904,6 +904,12 @@ impl Snapshot {
                 }
             }
             CheckpointBeforeWrite | CheckpointAfterWrite => assert_eq!(self.latest(), 300),
+            CanonicalStageBeforeWrite
+            | CanonicalStageAfterWrite
+            | CanonicalDiscardBeforeWrite
+            | CanonicalDiscardAfterWrite => {
+                panic!("{what}: these chains fit in one batch, see history_scale_tests")
+            }
             TrieBeforeWrite
             | TrieAfterWrite
             | FlatKeyValueBeforeWrite

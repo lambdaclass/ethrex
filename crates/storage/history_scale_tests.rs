@@ -86,10 +86,7 @@ async fn open(dir: &Path) -> Store {
     store
 }
 
-/// Publishes `headers` the way snap sync ends: the pivot's state is installed first, then its
-/// whole chain becomes canonical.
-async fn publish_pivot(store: &Store, headers: &[BlockHeader]) -> Result<(), StoreError> {
-    let pivot = headers.last().unwrap();
+async fn install_pivot(store: &Store, pivot: &BlockHeader) -> Result<(), StoreError> {
     store
         .add_block_body(pivot.hash(), BlockBody::default())
         .await?;
@@ -101,6 +98,38 @@ async fn publish_pivot(store: &Store, headers: &[BlockHeader]) -> Result<(), Sto
         Box::new(std::iter::once(Ok(pivot_account()))),
         &NoSlots,
     )?;
+    Ok(())
+}
+
+/// Publishes `headers` the way snap sync ends on EthrexDB: the pivot's state is installed first,
+/// then its whole chain becomes canonical.
+async fn publish_pivot(store: &Store, headers: &[BlockHeader]) -> Result<(), StoreError> {
+    let pivot = headers.last().unwrap();
+    install_pivot(store, pivot).await?;
+    let started = Instant::now();
+    let hashes = headers.iter().map(|header| header.hash()).collect();
+    let chain = store
+        .validate_canonical_chain_contiguous(pivot, hashes)
+        .await?
+        .expect("a valid chain");
+    let validated = started.elapsed();
+    let guard = store.lock_fcu().await;
+    let started = Instant::now();
+    store
+        .forkchoice_update_from_snap_contiguous_locked_with_callback(guard, chain, None, None)
+        .await?;
+    println!(
+        "{} blocks: validated in {validated:?}, published in {:?}",
+        headers.len(),
+        started.elapsed()
+    );
+    store.complete_pivot_installation(pivot.number, pivot.hash(), pivot.state_root)
+}
+
+/// [`publish_pivot`] with a list of blocks, newest first, which other backends use.
+async fn publish_pivot_as_list(store: &Store, headers: &[BlockHeader]) -> Result<(), StoreError> {
+    let pivot = headers.last().unwrap();
+    install_pivot(store, pivot).await?;
     let newest_first = headers.iter().rev().map(|h| (h.number, h.hash())).collect();
     let guard = store.lock_fcu().await;
     store
@@ -152,9 +181,7 @@ async fn a_pivot_with_more_blocks_than_a_write_batch_holds_is_published() {
     for batch in headers.chunks(200_000) {
         store.add_block_headers_sync(batch.to_vec()).unwrap();
     }
-    let started = Instant::now();
     publish_pivot(&store, &headers).await.unwrap();
-    println!("published 1200000 blocks in {:?}", started.elapsed());
     store.shutdown().await.unwrap();
     drop(store);
 
@@ -519,7 +546,7 @@ async fn a_publication_killed_at_any_moment_is_all_or_nothing() {
         let lines = std::io::BufReader::new(child.stdout.take().unwrap()).lines();
         // The last kills come once the publication returned.
         let (wait_for, delay) = if kill < 14 {
-            ("publishing", kill * kill * 8)
+            ("publishing", kill * kill / 3)
         } else {
             ("published", 0)
         };
@@ -561,7 +588,7 @@ async fn a_failed_publication_leaves_nothing_and_can_be_repeated() {
     // Rows go from the newest block to the oldest, so this one is in the last batch.
     let failing = headers[100].hash();
     canonical_staging::FAIL_AT.lock().unwrap().push(failing);
-    let error = publish_pivot(&store, &headers).await.unwrap_err();
+    let error = publish_pivot_as_list(&store, &headers).await.unwrap_err();
     assert!(error.to_string().contains("injected"), "{error}");
     assert_eq!(marker(&store), None);
     assert_eq!(canonical_rows(&store), 0);
@@ -572,7 +599,7 @@ async fn a_failed_publication_leaves_nothing_and_can_be_repeated() {
         .lock()
         .unwrap()
         .retain(|hash| *hash != failing);
-    publish_pivot(&store, &headers).await.unwrap();
+    publish_pivot_as_list(&store, &headers).await.unwrap();
     assert_eq!(canonical_rows(&store), CRASH_BLOCKS as usize);
 }
 
@@ -718,5 +745,63 @@ async fn reconciling_far_down_deletes_the_rows_or_stops_the_store() {
         assert_eq!(marker(&store), None);
         let head = store.read(CHAIN_DATA, head).unwrap().unwrap();
         assert_eq!(head, CRASH_BLOCKS.to_le_bytes());
+    }
+}
+
+/// Stages the canonical rows of Mainnet, then publishes them or deletes them as startup does after
+/// a crash right before the head would have moved.
+#[test]
+#[ignore = "benchmark"]
+fn bench_mainnet_publication() {
+    let blocks = env("HISTORY_BENCH_BLOCKS", 26_600_000);
+    let head_key = crate::store::chain_data_key(crate::utils::ChainDataIndex::LatestBlockNumber);
+    for publish in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = EthrexDbChainHistory::open(dir.path(), 32 << 20).unwrap();
+        let mut tx = db.begin_write().unwrap();
+        tx.put(CHAIN_DATA, &head_key, &0u64.to_le_bytes()).unwrap();
+        tx.commit().unwrap();
+        let start_written = bytes_written();
+        let started = Instant::now();
+        let mut seed = 2026;
+        let rows = (1..=blocks).map(|number| (number, random_hash(&mut seed)));
+        canonical_staging::stage(&db, rows).unwrap();
+        let written = bytes_written() - start_written;
+        println!(
+            "staged {blocks} rows in {:.1} s, {:.2} bytes written per byte",
+            started.elapsed().as_secs_f64(),
+            written as f64 / (blocks * 41) as f64
+        );
+        let started = Instant::now();
+        if publish {
+            let mut tx = db.begin_write().unwrap();
+            canonical_staging::publish(tx.as_mut()).unwrap();
+            tx.put(CHAIN_DATA, &head_key, &blocks.to_le_bytes())
+                .unwrap();
+            tx.commit().unwrap();
+            db.sync_wal().unwrap();
+            println!("moved the head in {:.3} s", started.elapsed().as_secs_f64());
+        } else {
+            assert_eq!(canonical_staging::discard(&db).unwrap(), blocks);
+            println!(
+                "deleted the rows in {:.1} s",
+                started.elapsed().as_secs_f64()
+            );
+        }
+        let started = Instant::now();
+        drop(db);
+        let db = EthrexDbChainHistory::open(dir.path(), 32 << 20).unwrap();
+        println!("reopened in {:.3} s", started.elapsed().as_secs_f64());
+        let view = db.begin_read().unwrap();
+        let mut seed = 2026;
+        for number in 1..=blocks {
+            let hash = random_hash(&mut seed);
+            if number % 9_973 == 0 {
+                let row = view
+                    .get(CANONICAL_BLOCK_HASHES, &number.to_le_bytes())
+                    .unwrap();
+                assert_eq!(row, publish.then(|| hash.encode_to_vec()));
+            }
+        }
     }
 }
