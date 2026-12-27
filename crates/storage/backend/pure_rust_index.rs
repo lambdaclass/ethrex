@@ -782,6 +782,10 @@ impl SstWriter {
 /// Decoded contents of a single 16 KiB SST data block (cached in [`SstBlockCache`]).
 type DecodedBlock = Arc<Vec<SstKeyEntry>>;
 
+/// Batch-local pin. Adjacent sorted keys often share one decoded SST block.
+#[derive(Default)]
+pub(super) struct BatchCursor(Option<(u64, u64, DecodedBlock)>);
+
 fn decode_data_block(raw: &[u8], sst_id: u64) -> Result<Vec<SstKeyEntry>, StoreError> {
     if raw.len() < 4 || raw.len() > MAX_SST_BLOCK_BYTES {
         return Err(StoreError::Custom(format!(
@@ -1098,11 +1102,12 @@ impl SstReaderPool {
 
     /// Point lookup inside a single SST (returns `Ok(Some(SstEntry))` including `Tombstone`,
     /// or `Ok(None)` if not present in this SST).
-    pub(super) fn get(
+    pub(super) fn get_with_cursor(
         &self,
         meta: &SstMeta,
         key: &[u8],
         fill_cache: bool,
+        cursor: &mut BatchCursor,
     ) -> Result<Option<SstEntry>, StoreError> {
         if !meta.may_contain_key_range(key) {
             return Ok(None);
@@ -1118,7 +1123,19 @@ impl SstReaderPool {
             return Ok(None);
         }
         let blk_meta = &loaded.blocks[pos - 1];
-        let block = self.read_block(meta, blk_meta.offset, blk_meta.len, fill_cache)?;
+        let block = match &cursor.0 {
+            Some((id, offset, block)) if (*id, *offset) == (meta.sst_id, blk_meta.offset) => block,
+            _ => {
+                &cursor
+                    .0
+                    .insert((
+                        meta.sst_id,
+                        blk_meta.offset,
+                        self.read_block(meta, blk_meta.offset, blk_meta.len, fill_cache)?,
+                    ))
+                    .2
+            }
+        };
         match block.binary_search_by(|(k, _)| k.as_ref().cmp(key)) {
             Ok(idx) => Ok(Some(block[idx].1.clone())),
             Err(_) => Ok(None),

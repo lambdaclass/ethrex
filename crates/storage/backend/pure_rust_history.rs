@@ -63,8 +63,8 @@ use crate::api::{
 };
 use crate::backend::chain_history::ChainHistoryStore;
 use crate::backend::pure_rust_index::{
-    DEFAULT_SST_BLOCK_CACHE_BYTES, SST_TARGET_FILE_BYTES, SstEntry, SstMergeIter, SstMeta,
-    SstReaderPool, is_key_in_range_deletes, sst_filename, table_last_live_key,
+    BatchCursor, DEFAULT_SST_BLOCK_CACHE_BYTES, SST_TARGET_FILE_BYTES, SstEntry, SstMergeIter,
+    SstMeta, SstReaderPool, is_key_in_range_deletes, sst_filename, table_last_live_key,
     verify_sst_file_footer, write_chunked_ssts,
 };
 use crate::error::StoreError;
@@ -339,6 +339,16 @@ impl TableIndex {
         sst_pool: &SstReaderPool,
         fill_cache: bool,
     ) -> Result<Option<StoredEntry>, StoreError> {
+        self.lookup_with_cursor(key, sst_pool, fill_cache, &mut BatchCursor::default())
+    }
+
+    fn lookup_with_cursor(
+        &self,
+        key: &[u8],
+        sst_pool: &SstReaderPool,
+        fill_cache: bool,
+        cursor: &mut BatchCursor,
+    ) -> Result<Option<StoredEntry>, StoreError> {
         if let Some(entry) = self.mem.get(key) {
             return Ok(entry.clone().into_stored());
         }
@@ -349,7 +359,7 @@ impl TableIndex {
             return Ok(None);
         }
         for sst in &self.ssts {
-            if let Some(entry) = sst_pool.get(sst, key, fill_cache)? {
+            if let Some(entry) = sst_pool.get_with_cursor(sst, key, fill_cache, cursor)? {
                 return Ok(entry.into_stored());
             }
         }
@@ -6569,6 +6579,29 @@ impl Drop for PureRustReadView {
 }
 
 impl StorageReadView for PureRustReadView {
+    fn multi_get(
+        &self,
+        table: &'static str,
+        keys: &[&[u8]],
+    ) -> Vec<Result<Option<Vec<u8>>, StoreError>> {
+        let Ok(TableRoute::Stored(id)) = route_table(table) else {
+            return keys.iter().map(|key| self.get(table, key)).collect();
+        };
+        let table = &self.snapshot.tables[id];
+        let mut cursor = BatchCursor::default();
+        keys.iter()
+            .map(
+                |key| match table.lookup_with_cursor(key, &self.ssts, true, &mut cursor)? {
+                    Some(StoredEntry::Inline(bytes)) => Ok(Some(bytes.into_vec())),
+                    Some(StoredEntry::Segment(loc)) => {
+                        Ok(Some(self.segments.read_value(loc, true)?.to_vec()))
+                    }
+                    None => Ok(None),
+                },
+            )
+            .collect()
+    }
+
     fn get(&self, table: &'static str, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
         let TableRoute::Stored(table_id) = route_table(table)? else {
             return Ok(None);
@@ -10628,6 +10661,45 @@ mod tests {
             assert!(
                 EthrexDbChainHistory::open(aliased.path(), 4 * 1024 * 1024).is_err(),
                 "symlinked chain_history/ must fail closed"
+            );
+        }
+    }
+
+    #[test]
+    fn canonical_multi_get_matches_scalar_after_flush_and_overwrite() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = EthrexDbChainHistory::open_with_sst_tuning_for_test(
+            dir.path(),
+            1 << 20,
+            64 << 10,
+            16,
+            8 << 10,
+        )
+        .expect("open");
+        let mut tx = db.begin_write().expect("write");
+        for n in 0..1024_u64 {
+            tx.put(CANONICAL_BLOCK_HASHES, &n.to_le_bytes(), &n.to_be_bytes())
+                .expect("put");
+        }
+        tx.commit().expect("commit");
+        db.flush().expect("flush to SST");
+        let mut tx = db.begin_write().expect("overwrite");
+        tx.delete(CANONICAL_BLOCK_HASHES, &2_u64.to_le_bytes())
+            .expect("delete");
+        tx.put(CANONICAL_BLOCK_HASHES, &3_u64.to_le_bytes(), b"new")
+            .expect("new");
+        tx.commit().expect("commit");
+        let view = db.begin_read().expect("snapshot");
+        let keys = [0_u64, 256, 512, 1, 1, 2, 3, 1023, 1100].map(u64::to_le_bytes);
+        let refs = keys.each_ref().map(|k| k.as_slice());
+        for (result, key) in view
+            .multi_get(CANONICAL_BLOCK_HASHES, &refs)
+            .into_iter()
+            .zip(refs)
+        {
+            assert_eq!(
+                result.expect("batch"),
+                view.get(CANONICAL_BLOCK_HASHES, key).expect("scalar")
             );
         }
     }
