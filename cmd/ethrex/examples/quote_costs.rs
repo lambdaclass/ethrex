@@ -5,7 +5,8 @@
 //!     <datadir of the network> <blocks.rlp> <blocks to use> <blocks to pass over> <follow|alone>
 //! ```
 //!
-//! **It writes to the datadir. Give it a copy.** The blocks of the file have to follow the head.
+//! **It writes to the datadir, of Mainnet. Give it a copy.** The file has to have the blocks after
+//! the head.
 //!
 //! At each height three builders on one store make a block from the transactions of the real next
 //! one, in turns. With `follow` the quotes follow the third. The first two show how much builders
@@ -14,7 +15,7 @@
 //! Prints one line per measurement: `COST,<block>,<round>,<builder>,<what>,<value>`, times in µs.
 
 use ethrex::{
-    initializers::{init_blockchain, load_store, regenerate_head_state},
+    initializers::{init_blockchain, init_store, regenerate_head_state},
     utils::read_chain_file,
 };
 use ethrex_blockchain::{
@@ -27,6 +28,7 @@ use ethrex_common::{
     types::{Block, MempoolTransaction, TxType},
     utils::keccak,
 };
+use ethrex_config::networks::{Network, PublicNetwork};
 use ethrex_crypto::NativeCrypto;
 use ethrex_quote_engine::{BuildingQuotes, CORE, Order, QuoteEngine, WETH};
 use ethrex_storage::Store;
@@ -122,15 +124,33 @@ async fn main() -> eyre::Result<()> {
         "{datadir} is read-only: give a copy"
     );
 
+    tracing_subscriber::fmt()
+        .with_env_filter("warn")
+        .with_writer(std::io::stderr)
+        .init();
+    let blocks = read_chain_file(Path::new(blocks)).map_err(|e| eyre::eyre!("{e:#}"))?;
+    let (taken, passed): (usize, usize) = (take.parse()?, skip.parse()?);
+
     let started = Instant::now();
-    let store = load_store(Path::new(datadir)).await?;
+    let genesis = Network::PublicNetwork(PublicNetwork::Mainnet).get_genesis()?;
+    let store = init_store(Path::new(datadir), genesis).await?;
     let node = init_blockchain(store.clone(), BlockchainOptions::default());
     regenerate_head_state(&store, &node).await?;
     node.set_synced();
-    println!("NOTE,ready to build after {:?}", started.elapsed());
-
-    let blocks = read_chain_file(Path::new(blocks)).map_err(|e| eyre::eyre!("{e:#}"))?;
-    let (taken, passed): (usize, usize) = (take.parse()?, skip.parse()?);
+    let (_, head) = store.canonical_head_snapshot();
+    println!(
+        "NOTE,at block {} after {:?}",
+        head.number,
+        started.elapsed()
+    );
+    // The node goes back to the state on disk when it cannot run the blocks after it.
+    ensure!(
+        blocks
+            .iter()
+            .any(|block| block.header.parent_hash == head.hash()),
+        "no block follows the head, {}",
+        head.number
+    );
     let import = async |block: Block| -> eyre::Result<()> {
         let hash = block.hash();
         let importing = Arc::clone(&node);
@@ -138,7 +158,6 @@ async fn main() -> eyre::Result<()> {
         apply_fork_choice_with_deep_reorg(&node, hash, H256::zero(), H256::zero()).await?;
         Ok(())
     };
-    let (_, head) = store.canonical_head_snapshot();
     let mut ahead = blocks
         .into_iter()
         .filter(|block| block.header.number > head.number);
