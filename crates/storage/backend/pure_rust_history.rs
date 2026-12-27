@@ -1867,6 +1867,8 @@ struct SegmentReaderPool {
     history_dir: HistoryDirHandle,
     readers: Mutex<LruCache<u32, Arc<ReadSegment>>>,
     cache: Mutex<BoundedValueCache>,
+    /// Longest value this pool reads. Lower for files that are not trusted.
+    max_value_bytes: u32,
 }
 
 impl SegmentReaderPool {
@@ -1876,6 +1878,7 @@ impl SegmentReaderPool {
             history_dir,
             readers: Mutex::new(LruCache::new(fd_cap)),
             cache: Mutex::new(BoundedValueCache::new(cache_bytes)),
+            max_value_bytes: MAX_RECORD_VALUE_BYTES,
         }
     }
 
@@ -1908,10 +1911,10 @@ impl SegmentReaderPool {
     }
 
     fn read_value(&self, loc: ValueLoc, use_cache: bool) -> Result<Arc<[u8]>, StoreError> {
-        if loc.len > MAX_RECORD_VALUE_BYTES {
+        if loc.len > self.max_value_bytes {
             return Err(StoreError::Custom(format!(
                 "segment record length {} exceeds limit {} in seg-{:06}.dat",
-                loc.len, MAX_RECORD_VALUE_BYTES, loc.seg_id
+                loc.len, self.max_value_bytes, loc.seg_id
             )));
         }
         if use_cache {
@@ -6477,6 +6480,15 @@ fn validate_pure_rust_history_dir_non_unix(
 pub(crate) fn open_pure_rust_history_read_only_view(
     datadir: &Path,
 ) -> Result<Option<Arc<dyn StorageReadView>>, StoreError> {
+    open_history_read_only_view_bounded(datadir, MAX_RECORD_VALUE_BYTES)
+}
+
+/// [`open_pure_rust_history_read_only_view`] that refuses to load values above a size, however
+/// many keys point to them.
+pub(crate) fn open_history_read_only_view_bounded(
+    datadir: &Path,
+    max_value_bytes: u32,
+) -> Result<Option<Arc<dyn StorageReadView>>, StoreError> {
     let history_dir = datadir.join(CHAIN_HISTORY_SUBDIR);
     let history_dir_handle = match fs::symlink_metadata(&history_dir) {
         Ok(meta) => {
@@ -6506,17 +6518,15 @@ pub(crate) fn open_pure_rust_history_read_only_view(
             continue;
         }
         let (index, _) = attempt?;
-        let pool = Arc::new(SegmentReaderPool::new(
-            history_dir_handle.clone(),
-            MIN_VALUE_CACHE_BYTES,
-        ));
+        let mut pool = SegmentReaderPool::new(history_dir_handle.clone(), MIN_VALUE_CACHE_BYTES);
+        pool.max_value_bytes = max_value_bytes.min(MAX_RECORD_VALUE_BYTES);
         let sst_pool = Arc::new(SstReaderPool::new(
             history_dir_handle,
             MIN_VALUE_CACHE_BYTES,
         ));
         return Ok(Some(Arc::new(PureRustReadView {
             owner: None,
-            segments: pool,
+            segments: Arc::new(pool),
             ssts: sst_pool,
             snapshot: index,
         })));
