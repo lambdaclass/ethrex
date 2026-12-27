@@ -5493,6 +5493,21 @@ pub struct PureRustHistoryHealth {
 pub fn inspect_pure_rust_history_readonly(
     datadir: &Path,
 ) -> Result<Option<PureRustHistoryHealth>, StoreError> {
+    inspect_history_with_limit(datadir, Some(MAX_READONLY_FULL_SEGMENT_CRC_BYTES))
+}
+
+/// Offline snapshot verification must cover all indexed records even for large histories.
+pub fn verify_pure_rust_history_readonly(
+    datadir: &Path,
+) -> Result<PureRustHistoryHealth, StoreError> {
+    inspect_history_with_limit(datadir, None)?
+        .ok_or_else(|| StoreError::Custom("missing pure history".into()))
+}
+
+fn inspect_history_with_limit(
+    datadir: &Path,
+    limit: Option<u64>,
+) -> Result<Option<PureRustHistoryHealth>, StoreError> {
     let history_dir = datadir.join(CHAIN_HISTORY_SUBDIR);
     let history_dir_handle = match fs::symlink_metadata(&history_dir) {
         Ok(meta) => {
@@ -5529,7 +5544,7 @@ pub fn inspect_pure_rust_history_readonly(
                 &history_dir_handle,
                 &index,
                 &rec,
-                Some(MAX_READONLY_FULL_SEGMENT_CRC_BYTES),
+                limit,
                 "read-only health check",
             )?;
             let segment_count = rec.seg_physical_lengths.len();

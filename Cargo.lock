@@ -3827,6 +3827,7 @@ version = "35.0.0"
 dependencies = [
  "anyhow",
  "clap",
+ "ethrex-common",
  "ethrex-storage",
  "ethrexdb",
  "hex",

@@ -4,9 +4,9 @@ use super::*;
 use ethrex_storage::{
     CHAIN_HISTORY_SUBDIR, DATADIR_LOCK_FILENAME, ETHREXDB_CODE_FILENAME, ETHREXDB_STATE_FILENAME,
     ETHREXDB_STORE_SCHEMA_VERSION, STORE_METADATA_FILENAME, Store, StoreConfig,
-    configured_external_code_slab_paths, inspect_pure_rust_history_readonly,
-    is_pure_rust_history_snapshot_file, store::read_store_schema_version,
-    validate_pure_rust_history_dir_readonly,
+    configured_external_code_slab_paths, is_pure_rust_history_snapshot_file,
+    store::read_store_schema_version, validate_pure_rust_history_dir_readonly,
+    verify_pure_rust_history_readonly,
 };
 use rustix::fs::{CWD, RenameFlags, renameat_with};
 use std::{collections::BTreeSet, fs};
@@ -20,6 +20,43 @@ pub(super) struct Anchor {
     genesis_hash: String,
     #[command(flatten)]
     checkpoint: Checkpoint,
+}
+
+#[derive(Args, Debug)]
+pub(super) struct Trust {
+    #[command(flatten)]
+    anchor: Anchor,
+    /// Independently trusted genesis JSON, including the full fork schedule.
+    #[arg(long)]
+    genesis_file: PathBuf,
+    /// Independently trusted canonical tip hash, required for any unsealed replay tail.
+    #[arg(long)]
+    replay_tip_hash: Option<String>,
+}
+
+impl Trust {
+    fn check(&self, store: &Store, anchor: &Anchor, tip: &HistoryTip) -> Result<()> {
+        ensure!(anchor == &self.anchor, "directory checkpoint mismatch");
+        let genesis = ethrex_common::types::Genesis::try_from(self.genesis_file.as_path())?;
+        ensure!(
+            genesis.config == store.get_chain_config()
+                && format!("{:#x}", genesis.get_block().hash()) == anchor.genesis_hash,
+            "trusted genesis or chain configuration mismatch"
+        );
+        if tip.number > anchor.checkpoint.block_number || self.replay_tip_hash.is_some() {
+            ensure!(
+                self.replay_tip_hash.as_ref() == Some(&tip.hash),
+                "replay tail requires an independently trusted --replay-tip-hash"
+            );
+        }
+        Ok(())
+    }
+}
+
+#[derive(Serialize)]
+struct HistoryTip {
+    number: u64,
+    hash: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -98,16 +135,18 @@ fn check_layout(dir: &Path) -> Result<()> {
 
 // Keep this guard alive throughout capture. Strict mount takes the same shared
 // datadir lock as the RPC replica and checks canonical history against the DB.
-fn mount(dir: &Path) -> Result<(Store, Anchor)> {
+fn mount(dir: &Path) -> Result<(Store, Anchor, HistoryTip)> {
     check_layout(dir)?;
     let (store, backend) =
         Store::open_read_only_strict_with_config(dir, StoreConfig::default(), None)?;
     ensure!(backend == "ethrexdb-pure", "expected pure EthrexDB");
     check_layout(dir)?;
-    let health = inspect_pure_rust_history_readonly(dir)?.context("missing chain history")?;
-    if !health.full_segment_crc_verified {
-        eprintln!("Large history: verified segment extents, skipped full payload CRC scan");
-    }
+    verify_pure_rust_history_readonly(dir)?;
+    let (number, hash) = store.verify_snapshot_history()?;
+    let tip = HistoryTip {
+        number,
+        hash: format!("{hash:#x}"),
+    };
     store.verify_v2_genesis_compatibility()?;
     let header = store.try_get_latest_block_header()?;
     let genesis = store
@@ -133,19 +172,44 @@ fn mount(dir: &Path) -> Result<(Store, Anchor)> {
     if code.try_exists()? {
         ethrexdb::CodeSlab::open_read_only(&code, 4 * 1024 * 1024)?.scrub_all()?;
     }
-    Ok((store, anchor))
+    let mut seen = std::collections::HashSet::new();
+    ensure!(
+        store.visit_inline_merkle_v2_accounts(&mut |_, account| {
+            if seen.insert(account.code_hash)
+                && !store.verify_account_code_integrity(account.code_hash)?
+            {
+                return Err(ethrex_storage::error::StoreError::Custom(format!(
+                    "missing or invalid bytecode {:#x}",
+                    account.code_hash
+                )));
+            }
+            Ok(())
+        })?,
+        "account enumeration unavailable"
+    );
+    Ok((store, anchor, tip))
 }
 
 pub(super) fn inspect(dir: &Path) -> Result<()> {
-    let (_guard, anchor) = mount(dir)?;
-    println!("{}", serde_json::to_string(&anchor)?);
+    let (_guard, anchor, tip) = mount(dir)?;
+    print_identity(&anchor, &tip)
+}
+
+fn print_identity(anchor: &Anchor, tip: &HistoryTip) -> Result<()> {
+    let mut value = serde_json::to_value(anchor)?;
+    value["history_tip"] = serde_json::to_value(tip)?;
+    println!("{value}");
     Ok(())
 }
 
-pub(super) fn verify_dir(dir: &Path, expected: &Anchor) -> Result<()> {
-    let (_guard, anchor) = mount(dir)?;
-    ensure!(anchor == *expected, "directory checkpoint mismatch");
-    verify(&dir.join(ETHREXDB_STATE_FILENAME), &expected.checkpoint)
+pub(super) fn verify_dir(dir: &Path, expected: &Trust) -> Result<()> {
+    let (guard, anchor, tip) = mount(dir)?;
+    expected.check(&guard, &anchor, &tip)?;
+    verify(
+        &dir.join(ETHREXDB_STATE_FILENAME),
+        &expected.anchor.checkpoint,
+    )?;
+    print_identity(&anchor, &tip)
 }
 
 fn outside_source(source: &Path, target: &Path) -> Result<()> {
@@ -196,28 +260,37 @@ fn sidecars(dir: &Path) -> Result<Vec<String>> {
     Ok(names)
 }
 
-pub(super) fn local(source: &Path, destination: &Path, expected: &Anchor) -> Result<()> {
+fn file_digest(path: &Path) -> Result<[u8; 32]> {
+    let mut hash = Sha256::new();
+    std::io::copy(&mut File::open(path)?, &mut hash)?;
+    Ok(hash.finalize().into())
+}
+
+pub(super) fn local(source: &Path, destination: &Path, expected: &Trust) -> Result<()> {
     outside_source(source, destination)?;
-    let (_guard, anchor) = mount(source)?;
-    ensure!(
-        anchor == *expected,
-        "source checkpoint mismatch: found {anchor:?}, expected {expected:?}"
-    );
+    let (guard, anchor, tip) = mount(source)?;
+    expected.check(&guard, &anchor, &tip)?;
     stage(destination, expected, |dir| {
         let snapshot = dir.join(ETHREXDB_STATE_FILENAME);
         open(&source.join(ETHREXDB_STATE_FILENAME))?.snapshot_to_file(&snapshot)?;
         for name in sidecars(source)? {
             let target = dir.join(&name);
-            fs::copy(source.join(name), &target)?;
-            File::open(target)?.sync_all()?;
+            let path = source.join(name);
+            fs::copy(&path, &target)?;
+            File::open(&target)?.sync_all()?;
+            ensure!(
+                file_digest(&path)? == file_digest(&target)?,
+                "sidecar copy mismatch: {}",
+                path.display()
+            );
         }
-        verify(&snapshot, &expected.checkpoint)
+        verify(&snapshot, &expected.anchor.checkpoint)
     })
 }
 
 pub(super) fn pack_dir(source: &Path, objects: &Path) -> Result<String> {
     outside_source(source, objects)?;
-    let (_guard, anchor) = mount(source)?;
+    let (_guard, anchor, _) = mount(source)?;
     fs::create_dir_all(objects)?;
     let state_manifest = pack(&source.join(ETHREXDB_STATE_FILENAME), objects)?;
     let state: Manifest =
@@ -258,11 +331,11 @@ pub(super) fn restore_dir(
     objects: &Path,
     id: &str,
     destination: &Path,
-    expected: &Anchor,
+    expected: &Trust,
 ) -> Result<()> {
     let bundle: Bundle = serde_json::from_slice(&read_object(objects, id, MAX_MANIFEST)?)?;
     ensure!(
-        bundle.version == BUNDLE_VERSION && bundle.anchor == *expected,
+        bundle.version == BUNDLE_VERSION && bundle.anchor == expected.anchor,
         "wrong bundle version or trusted checkpoint"
     );
     let mut names = BTreeSet::new();
@@ -281,7 +354,7 @@ pub(super) fn restore_dir(
             objects,
             &bundle.state_manifest,
             &dir.join(ETHREXDB_STATE_FILENAME),
-            &expected.checkpoint,
+            &expected.anchor.checkpoint,
         )?;
         for f in bundle.files {
             let mut file = File::create_new(dir.join(f.name))?;
@@ -296,7 +369,7 @@ pub(super) fn restore_dir(
 // and even a concurrent publication can never replace an existing directory.
 fn stage(
     destination: &Path,
-    expected: &Anchor,
+    expected: &Trust,
     populate: impl FnOnce(&Path) -> Result<()>,
 ) -> Result<()> {
     ensure!(!destination.try_exists()?, "destination already exists");
@@ -311,11 +384,8 @@ fn stage(
     populate(dir)?;
     File::open(history)?.sync_all()?;
     File::create_new(dir.join(DATADIR_LOCK_FILENAME))?.sync_all()?;
-    let (guard, anchor) = mount(dir)?;
-    ensure!(
-        anchor == *expected,
-        "restored history disagrees with checkpoint"
-    );
+    let (guard, anchor, tip) = mount(dir)?;
+    expected.check(&guard, &anchor, &tip)?;
     drop(guard);
     File::open(dir)?.sync_all()?;
     renameat_with(CWD, dir, CWD, destination, RenameFlags::NOREPLACE)?;
@@ -328,6 +398,14 @@ fn stage(
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;
+
+    fn trust() -> Trust {
+        Trust {
+            anchor: anchor(),
+            genesis_file: "unused".into(),
+            replay_tip_hash: None,
+        }
+    }
 
     fn anchor() -> Anchor {
         Anchor {
@@ -435,7 +513,7 @@ mod tests {
             files: vec![],
         };
         let id = publish(tmp.path(), &serde_json::to_vec(&legacy)?)?;
-        let error = restore_dir(tmp.path(), &id, &target, &anchor()).unwrap_err();
+        let error = restore_dir(tmp.path(), &id, &target, &trust()).unwrap_err();
         assert!(error.to_string().contains("version"));
         assert!(!target.exists());
         Ok(())
@@ -445,14 +523,14 @@ mod tests {
     fn failed_staging_leaves_no_destination_or_temp_files() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let target = tmp.path().join("snapshot");
-        let result = stage(&target, &anchor(), |dir| {
+        let result = stage(&target, &trust(), |dir| {
             fs::write(dir.join("CURRENT"), b"partial")?;
             anyhow::bail!("interrupted")
         });
         assert!(result.is_err());
         assert_eq!(fs::read_dir(tmp.path())?.count(), 0);
         fs::create_dir(&target)?;
-        assert!(stage(&target, &anchor(), |_| panic!("existing destination")).is_err());
+        assert!(stage(&target, &trust(), |_| panic!("existing destination")).is_err());
         assert!(target.is_dir());
         Ok(())
     }
@@ -483,7 +561,7 @@ mod tests {
                     .collect(),
             };
             let id = publish(tmp.path(), &serde_json::to_vec(&bundle)?)?;
-            let err = restore_dir(tmp.path(), &id, &target, &anchor()).unwrap_err();
+            let err = restore_dir(tmp.path(), &id, &target, &trust()).unwrap_err();
             assert!(err.to_string().contains("sidecar"), "{err}");
             assert!(!target.exists());
         }

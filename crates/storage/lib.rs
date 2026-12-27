@@ -91,6 +91,7 @@ pub use backend::pure_rust_history::{
     inspect_pure_rust_history_readonly, is_pure_rust_history_init_dirname,
     is_pure_rust_history_snapshot_file, validate_pure_rust_history_dir_for_wipe,
     validate_pure_rust_history_dir_readonly, validate_pure_rust_init_staging_readonly,
+    verify_pure_rust_history_readonly,
 };
 pub use backend::read_only::ReadOnlyBackend;
 #[cfg(feature = "ethrexdb")]

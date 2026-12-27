@@ -31,7 +31,7 @@ enum Command {
         source: PathBuf,
         destination: PathBuf,
         #[command(flatten)]
-        anchor: bundle::Anchor,
+        anchor: bundle::Trust,
     },
     /// Print the durable checkpoint identity, without using it as a trust anchor.
     #[cfg(all(feature = "datadir", target_os = "linux"))]
@@ -46,14 +46,14 @@ enum Command {
         manifest: String,
         destination: PathBuf,
         #[command(flatten)]
-        anchor: bundle::Anchor,
+        anchor: bundle::Trust,
     },
     /// Check a stopped datadir against a trusted execution checkpoint.
     #[cfg(all(feature = "datadir", target_os = "linux"))]
     VerifyDir {
         directory: PathBuf,
         #[command(flatten)]
-        anchor: bundle::Anchor,
+        anchor: bundle::Trust,
     },
     /// Create a snapshot in a local object directory and print the manifest SHA-256.
     Pack { source: PathBuf, objects: PathBuf },
@@ -108,6 +108,7 @@ fn open(path: &Path) -> Result<Database> {
 fn audit(path: &Path) -> Result<Checkpoint> {
     let db = open(path)?;
     db.audit_allocator()?;
+    db.scrub_all_pages()?;
     let head = db.durable_head().block;
     let root = db.verify_inline_merkle_v2()?;
     ensure!(root == head.state_root, "durable state root mismatch");

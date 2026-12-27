@@ -37,6 +37,15 @@ fn cli(cwd: &Path, args: &[&str], success: bool) -> String {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn restored_checkpoint_fork_witness_and_streams() {
+    handoff(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn replay_requires_a_trusted_tip() {
+    handoff(false).await;
+}
+
+async fn handoff(seal: bool) {
     let tmp = tempfile::tempdir().unwrap();
     let cwd = tmp.path();
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures");
@@ -75,6 +84,16 @@ async fn restored_checkpoint_fork_witness_and_streams() {
         &genesis,
         false,
     );
+    if seal {
+        let mut writer = Store::new(&source, EngineType::EthrexDbPureRust).unwrap();
+        writer.add_initial_state(genesis.clone()).await.unwrap();
+        let bc = Arc::new(Blockchain::default_with_store(writer.clone()));
+        ethrex::initializers::regenerate_head_state(&writer, &bc)
+            .await
+            .unwrap();
+        writer.flush_all_cfs().unwrap();
+        writer.shutdown().await.unwrap();
+    }
     assert!(source.join("ethrexdb.code").is_file());
     for secret in ["node.key", "jwt.hex", "node.log", "local.toml"] {
         fs::write(source.join(secret), b"private").unwrap();
@@ -105,10 +124,18 @@ async fn restored_checkpoint_fork_witness_and_streams() {
     ))
     .unwrap();
     let height = info["checkpoint"]["block_number"].as_u64().unwrap();
-    assert!(
-        height < head.header.number,
-        "expected a replay tail, found {info}"
-    );
+    if seal {
+        assert!(height > 0);
+        assert_eq!(height, head.header.number);
+    } else {
+        assert!(
+            height < head.header.number,
+            "expected a replay tail, found {info}"
+        );
+    }
+    assert_eq!(info["history_tip"]["number"], head.header.number);
+    let tip_hash = format!("{:#x}", head.hash());
+    assert_eq!(info["history_tip"]["hash"], tip_hash);
     let genesis_block = genesis.get_block();
     let durable = if height == 0 {
         &genesis_block
@@ -131,13 +158,34 @@ async fn restored_checkpoint_fork_witness_and_streams() {
         &hash,
         "--state-root",
         &root_hash,
+        "--genesis-file",
+        genesis_path.to_str().unwrap(),
+        "--replay-tip-hash",
+        &tip_hash,
     ];
     let local = ["clone", "local", source.to_str().unwrap(), "direct"];
-    let tip_hash = format!("{:#x}", head.hash());
-    let mut tip = anchor;
-    tip[5] = "3";
-    tip[7] = &tip_hash;
-    cli(cwd, &[local.as_slice(), &tip].concat(), false);
+    let mut wrong_tip = anchor;
+    wrong_tip[13] = &genesis_hash;
+    cli(cwd, &[local.as_slice(), &wrong_tip].concat(), false);
+    if !seal {
+        cli(cwd, &[local.as_slice(), &anchor[..12]].concat(), false);
+    }
+    let slab = source.join("ethrexdb.code");
+    let original_slab = fs::read(&slab).unwrap();
+    assert!(original_slab.len() > 64);
+    fs::write(&slab, &original_slab[..64]).unwrap();
+    cli(cwd, &pack, false);
+    cli(cwd, &[local.as_slice(), &anchor].concat(), false);
+    cli(
+        cwd,
+        &[
+            &["clone", "verify-dir", source.to_str().unwrap()][..],
+            &anchor,
+        ]
+        .concat(),
+        false,
+    );
+    fs::write(&slab, original_slab).unwrap();
     assert!(!cwd.join("direct").exists());
     cli(cwd, &[local.as_slice(), &anchor].concat(), true);
     cli(cwd, &[local.as_slice(), &anchor].concat(), false);

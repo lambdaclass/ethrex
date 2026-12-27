@@ -6855,6 +6855,25 @@ impl EthrexDbHybridBackend<HistorySnapshot> {
             if non_empty { Some(candidate) } else { None }
         };
 
+        // Scrubbing the records still present cannot detect loss of a complete suffix.
+        let mut verified_floor = (0, 0, [0u8; 32]);
+        if let Some(raw) = history
+            .begin_read()?
+            .get(MISC_VALUES, CODE_SLAB_FLOOR_META_KEY)?
+        {
+            let (bytes, codes, digest) = decode_code_slab_floor(&raw)?;
+            if bytes != 0 || codes != 0 {
+                let path = resolved_code_path.as_ref().ok_or_else(|| {
+                    StoreError::Custom("missing CodeSlab required by durable floor".into())
+                })?;
+                verified_floor = (
+                    bytes,
+                    codes,
+                    verify_code_slab_durable_prefix_readonly(path, bytes, codes, digest)?,
+                );
+            }
+        }
+
         let mut code_slab_enabled = false;
         let mut code_slab_path = None;
         if let Some(slab_path) = resolved_code_path {
@@ -6920,7 +6939,7 @@ impl EthrexDbHybridBackend<HistorySnapshot> {
             code_slab_op_path: code_slab_path.clone(),
             code_slab_ro_file: None,
             code_slab_write_lock: Arc::new(std::sync::RwLock::new(())),
-            persisted_code_slab_floor: Mutex::new((0, 0, [0u8; 32])),
+            persisted_code_slab_floor: Mutex::new(verified_floor),
             confirmed_flushed_code_slab: Arc::new(Mutex::new((0, 0, [0u8; 32]))),
             code_slab_path,
             commit_seq: Arc::new(AtomicU64::new(head.number)),

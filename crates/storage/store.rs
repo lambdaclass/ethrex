@@ -7970,6 +7970,46 @@ impl Store {
         Ok(safe)
     }
 
+    /// Authenticate an offline snapshot's canonical links, including the persisted
+    /// replay tail above the read-only state ceiling. Never expose it as live state.
+    pub fn verify_snapshot_history(&self) -> Result<(BlockNumber, BlockHash), StoreError> {
+        let view = self.backend.begin_read()?;
+        let tip = view
+            .get(
+                CHAIN_DATA,
+                &chain_data_key(ChainDataIndex::LatestBlockNumber),
+            )?
+            .map(decode_block_number)
+            .transpose()?
+            .ok_or(StoreError::MissingLatestBlockNumber)?;
+        let durable = self.try_get_latest_block_header()?;
+        if tip < durable.number || self.read_flushed_upto_opt()?.is_some_and(|n| n < tip) {
+            return Err(StoreError::Custom("incomplete snapshot history".into()));
+        }
+        let mut parent = H256::zero();
+        for number in 0..=tip {
+            let hash = read_canonical_hash_bounded(view.as_ref(), tip, number)?
+                .ok_or_else(|| StoreError::Custom(format!("missing canonical hash #{number}")))?;
+            let key = encode_h256_rlp_stack(hash);
+            let raw = view
+                .get(HEADERS, &key)?
+                .ok_or_else(|| StoreError::Custom(format!("missing header #{number}")))?;
+            let header = BlockHeader::decode(&raw)?;
+            if header.number != number
+                || header.compute_block_hash(&NativeCrypto) != hash
+                || (number != 0 && header.parent_hash != parent)
+                || (number == durable.number && hash != durable.hash())
+                || (number > durable.number && view.get(BODIES, &key)?.is_none())
+            {
+                return Err(StoreError::Custom(format!(
+                    "invalid canonical snapshot history at #{number}"
+                )));
+            }
+            parent = hash;
+        }
+        Ok((tip, parent))
+    }
+
     /// Obtain latest block number
     pub fn get_latest_block_number(&self) -> Result<BlockNumber, StoreError> {
         self.check_fcu_state_determinate()?;
