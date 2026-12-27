@@ -301,7 +301,7 @@ the new directory, so another directory at the destination is never mistaken for
 | 401, 403, 404, other 4xx, redirects | Stop at once with the object name |
 | One chunk out of attempts | Stop all workers, keep the archive, explain how to resume |
 | Snapshot removed during a long download | 404 on a chunk. Re-running explains that the snapshot is gone and offers `--discard-partial` |
-| Authenticated records missing, or any mismatch with the anchor | Hash the archive again. If a chunk no longer matches, the local disk is at fault: keep the archive so that a retry repairs it. If all match, the snapshot is bad: delete the archive, say which check failed, and record the manifest as rejected so that the next run skips it |
+| Authenticated records missing, or any mismatch with the anchor | Hash the archive again. If a chunk no longer matches, the local disk is at fault: keep the archive so that a retry repairs it. If all match, the snapshot is bad: delete the archive, say which check failed, and record the manifest as rejected so that the next run skips it. The rebuild is tried twice before that, since a passing shortage of memory or file handles can look the same |
 | Any other failure while rebuilding, such as a full disk | Keep the archive. Only errors from reading or checking the archive's contents reject it |
 | A setting that would place bytecode outside the new datadir (`ETHREXDB_CODE_SLAB_PATH`) | Refuse before contacting anyone |
 | Interrupted by a signal or crash | Destination untouched, archive kept |
@@ -329,8 +329,9 @@ A fresh pure EthrexDB store is created in `build/` and initialised from the trus
   missing one. Anything else in the table is ignored.
 
   A crafted index file can hold rows out of order, or name the same block of rows thousands of
-  times. The ordinary readers do not check for that. The client does, and stops at the first
-  row that does not sort after the one before. Looking headers up one by one gave the same guarantee but took six times longer,
+  times. The ordinary readers do not check for that. The client opens the files in a strict
+  mode that does: blocks must follow each other without overlap, hold at most 1 MiB, and
+  every row, deleted ones included, must sort after the one before. Looking headers up one by one gave the same guarantee but took six times longer,
   because each lookup decodes a block of the index. The storage getters fill a header's cached
   hash from the database key, so that cached value is never used.
 - **Bodies and receipts.** Walk down from `N` while both are present and valid. The first
@@ -358,10 +359,12 @@ A fresh pure EthrexDB store is created in `build/` and initialised from the trus
   checking that EthrexDB holds exactly that block and root. The store is closed and reopened
   before use, so no cached head survives.
 
-Memory stays bounded: no single record above 64 MiB is loaded, a body may have 16 MiB and a
-block's receipts 128 MiB, write-ahead logs, which are replayed into memory, may have 2 GiB in
-total, batches have fixed sizes, large contracts are streamed, and a key range
-that holds implausibly many accounts is an error instead of a large allocation. Two structures
+Memory stays bounded: a header record may have 64 KiB, a body 16 MiB and any other record 32 MiB,
+checked before loading. The number of transactions in a body and the size of a block's receipts
+are held against the gas in the authenticated header before anything is decoded. Write-ahead
+logs, which are replayed into memory, may have 512 MiB in total. Batches have fixed sizes, large contracts are streamed, and a crowded
+range of accounts is read in several steps. Anyone can create accounts whose hashes are close
+together, so crowding must not count against a snapshot. Two structures
 grow with the chain: the canonical hashes, about 850 MB for Mainnet, and the set of distinct
 code hashes, about 100 MB.
 
@@ -419,5 +422,7 @@ schedule it does not know, but a wrong slot can only lead to a refusal.
 An independent review of the implementation (2026-12-27) found one blocker, one high, two
 medium and four low issues, most of them reproduced. All were accepted and fixed. The blocker
 was a header count that a repeated row could satisfy in place of a missing header. The
-published node then lacked a header and refused valid blocks. The tests in
+published node then lacked a header and refused valid blocks. A recheck closed
+it and found two medium and three low issues in the new limits. Those were fixed without
+another review. The tests in
 `cmd/ethrex/tests/clone_download.rs` replay the reviewer's attacks.
