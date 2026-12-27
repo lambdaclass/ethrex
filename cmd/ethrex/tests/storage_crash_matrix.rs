@@ -197,6 +197,17 @@ const REORG_FINALIZING: Shape = Shape {
     finalize_after: true,
 };
 
+// Cross both the checkpoint lag and the native overlay window with successive batches.
+const CHECKPOINT_SYNC: Shape = Shape {
+    setup: &[
+        Step::Batch { from: 1, to: 120 },
+        Step::Batch { from: 121, to: 240 },
+    ],
+    workload: &[Step::Batch { from: 241, to: 300 }],
+    finalizes: false,
+    finalize_after: true,
+};
+
 /// A full-sync batch of 120 blocks: layers commit by depth while the canonical head
 /// stays at genesis until the batch ends.
 const FULL_SYNC: Shape = Shape {
@@ -227,10 +238,6 @@ const LONG_STALLED: Shape = Shape {
 enum Head {
     /// This block of this chain.
     At(Branch, BlockNumber),
-    /// The durable head on `A`: the forkchoice head, clamped to the flushed blocks. Read
-    /// from the crashed datadir and required within the bounds: the forkchoice update can
-    /// land while the persist worker is still flushing the last blocks, as in production.
-    Durable { min: BlockNumber, max: BlockNumber },
 }
 
 /// One row of the matrix.
@@ -311,10 +318,12 @@ const CASES: &[Case] = &[
     case("reorg/forkchoice-after-write-18", &REORG_SHORT, ForkchoiceAfterWrite, AtBlock(18), Head::At(B, 18)),
     case("reorg-long/forkchoice-after-write", &REORG_LONG, ForkchoiceAfterWrite, AtBlock(140), Head::At(B, 140)),
     case("reorg-finalizing/forkchoice-after-write", &REORG_FINALIZING, ForkchoiceAfterWrite, AtBlock(120), Head::At(B, 120)),
+    case("full-sync/checkpoint-before", &CHECKPOINT_SYNC, CheckpointBeforeWrite, Nth(1), Head::At(A,300)),
+    case("full-sync/checkpoint-after", &CHECKPOINT_SYNC, CheckpointAfterWrite, Nth(1), Head::At(A,300)),
     // Inline state has no legacy trie journal. Before the batch publication
     // the durable chain is still genesis. Afterwards it includes the batch.
     case("full-sync/forkchoice-before-write", &FULL_SYNC, ForkchoiceBeforeWrite, AtBlock(120), Head::At(A,0)),
-    case("full-sync/forkchoice-after-write", &FULL_SYNC, ForkchoiceAfterWrite, AtBlock(120), Head::Durable{min:1,max:120}),
+    case("full-sync/forkchoice-after-write", &FULL_SYNC, ForkchoiceAfterWrite, AtBlock(120), Head::At(A,120)),
 ];
 
 // ---------------------------------------------------------------------------
@@ -620,11 +629,17 @@ async fn run_step(store: &Store, blockchain: &Arc<Blockchain>, chains: &Chains, 
                 .await
                 .map_err(|(e, _)| e)
                 .unwrap();
+            store.wait_for_persistence_idle().await.unwrap();
             let (head_number, head_hash) = *canonical.last().unwrap();
             store
                 .forkchoice_update(canonical, head_number, head_hash, None, None)
                 .await
                 .unwrap();
+            if to == 300 {
+                store
+                    .checkpoint_inline_merkle_v2_through(head_hash)
+                    .unwrap();
+            }
         }
         Step::StoreSideChain => store.add_blocks(chains.b.clone()).await.unwrap(),
         Step::DeepReorg { to } => {
@@ -888,6 +903,7 @@ impl Snapshot {
                     assert_eq!(finalized, Some(written), "{what}: finalized");
                 }
             }
+            CheckpointBeforeWrite | CheckpointAfterWrite => assert_eq!(self.latest(), 300),
             TrieBeforeWrite
             | TrieAfterWrite
             | FlatKeyValueBeforeWrite
@@ -1056,19 +1072,18 @@ async fn run_case(case: &Case) {
         "{}: safe and finalized on disk after the crash",
         case.name
     );
-    let (branch, head) = match case.head {
-        Head::At(branch, head) => (branch, head),
-        Head::Durable { min, max } => {
-            let latest = snapshot.latest();
-            let durable = snapshot.flushed().map_or(latest, |f| f.min(latest));
-            assert!(
-                (min..=max).contains(&durable),
-                "{}: durable head {durable}, expected {min}..={max}",
-                case.name
-            );
-            (A, durable)
-        }
-    };
+    let Head::At(branch, head) = case.head;
+    if case.name.starts_with("full-sync/") {
+        // The worker acknowledged all bodies before the child attempted publication.
+        // Check the marker against that independent promise, never use it as the oracle.
+        let expected = if case.name.contains("checkpoint") {
+            300
+        } else {
+            120
+        };
+        assert_eq!(snapshot.flushed(), Some(expected));
+        snapshot.assert_block_data(case.name, chains.block(A, expected));
+    }
     drop(snapshot);
 
     if case.recovery_crash.is_some() {

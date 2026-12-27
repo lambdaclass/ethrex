@@ -10303,7 +10303,11 @@ impl Store {
     /// right after the update would otherwise seal nothing.
     pub fn checkpoint_inline_merkle_v2_through(&self, block_hash: H256) -> Result<(), StoreError> {
         self.drain_persist_worker_sync()?;
-        self.backend.checkpoint_inline_merkle_v2_through(block_hash)
+        crash_point!(CheckpointBeforeWrite, None, String::new);
+        self.backend
+            .checkpoint_inline_merkle_v2_through(block_hash)?;
+        crash_point!(CheckpointAfterWrite, None, String::new);
+        Ok(())
     }
 
     /// Flush attached `CodeSlab` durably to disk.
