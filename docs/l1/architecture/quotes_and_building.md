@@ -44,7 +44,30 @@ There are two ways to quote for the state after transactions that are in no bloc
 
 Both end in the same step: move the pools that the logs name, and put the changes under later trials. The tests build the same transactions both ways and compare all pools and a tried swap, for each kind of pool that the chain tests cover.
 
-`after_block` is a library call. No RPC method uses it, and none should without a decision on who may see what the node is building.
+### Following the builder
+
+With quotes on (`--quote.any` or `--quote.pairs`), the node quotes on the blocks it builds for its validator:
+
+1. `initiate_payload_build` and its rebuild loop leave each block they keep in `crates/blockchain/built_blocks.rs`. The builder never waits for the quotes. Only the latest block counts: one that was not picked up in time is dropped, and so are the quotes on it.
+2. `BuildingQuotes::run` takes the block and runs `after_block` on a thread of its own. If the engine does not have the pools of the parent yet, it tries again once it does.
+3. Code in the node asks `BuildingQuotes::latest`. It answers while that block is the latest, its build goes on, and the engine's snapshot is the one the quotes started from. After `engine_getPayload`, at the end of the slot, or with a new head there is nothing.
+
+Nothing in the node asks yet. This is for a block builder that runs inside it.
+
+A swap tried on such a block runs under the block's own header, after its last transaction and before its withdrawals. As in `eth_call` and the other quotes, `BASEFEE` is zero. What the system contracts wrote at the end of the block is there already.
+
+If quoting fails or panics, the block stays as it is. The work runs on a copy of what the engine knows, so it leaves no mark on the confirmed quotes, and holds the engine's lock only to make that copy. Shutdown waits up to five seconds for it before the store closes.
+
+### Only inside the node
+
+Quotes on a block being built tell what is in it before it is proposed. They stay in the node:
+
+- `BuildingQuotes` is not part of `QuoteEngine`, and the RPC server only has the engine. Every `quote_*` method and subscription goes by the engine's snapshot, which is of a block of the chain, or by the mempool with `after`.
+- `Blockchain::follow_built_blocks` works once. The node calls it before it serves anybody.
+- Nothing is logged, warnings about pools included. Only a panic shows, as a line without details from the node and whatever Rust itself prints to stderr.
+- State is read through views of their own, so it does not end up in the memory that RPC methods read from. The caches of contract code and of the file system are shared, as they are with the builder.
+
+The tests in `crates/quote/engine/tests/live.rs` run the build loop with the RPC handlers and two subscriptions next to it and compare every answer while the node has the quotes, catch anything logged, and fail if a server's source names these types.
 
 ### Where the two orders differ
 
@@ -83,9 +106,23 @@ The four RPC methods are measured from the request's body to the answer's, witho
 
 The database is a small one, made from saved mainnet pools, and fits in memory. What the pinned reads save on a full mainnet database, with its cold reads, has not been measured.
 
+### What the builder pays
+
+Blocks of 50 swaps from two builders on one store, one of them followed or neither. From the ignored test `building_costs`, same machine and database as above, three runs of each kind, interleaved. Ranges of the medians, in microseconds:
+
+| | Nobody follows | Followed |
+|---|---|---|
+| Starting a build, until the block can be fetched | 2,433 to 2,469 | 2,496 to 2,584 |
+| The same, one build right after another | 2,381 to 2,401 | 2,459 to 2,478 |
+| Fetching the block, as `engine_getPayload` does | 14 to 16 | 14 to 16 |
+
+So a followed builder takes 2 to 3% longer, some 60 to 80 µs for each block. It is the same whichever of the two is followed, and also when the quotes are done long before the next build, so it is not waiting for them. Why it happens was not looked into. The node builds at most about once a second for a slot. Quotes are ready 0.26 ms after the block, and 0.4 ms at the 90th percentile.
+
+With the views of its own that keep it apart, `after_block` with 10 swaps now takes 58 µs, in one run, and not the 50 in the table.
+
 ## What comes next
 
-1. **Quote on the block being built.** Have `build_payload_loop` publish each candidate it keeps, and the engine call `after_block` on it. The loop holds an `Arc<PayloadBuildResult>` already. Decide first who may read those quotes.
+1. **Use the quotes on the block being built.** A builder in the node can ask `BuildingQuotes` for routes and trials, and add what pays to its next block.
 2. **One ordering.** Replace the ordering in `pending.rs` with the builder's, so that the table above goes away for nodes that do not build.
 3. **Several orderings of one block.** `crates/builder` runs alternatives from a shared prefix, but on maps in memory and with Shanghai rules. The same checkpoints can sit on a `StateView`: `ReplayedVmDatabase` already layers changes over one. Bundles then need the builder to take back more than one transaction: `apply_tx_to_payload_if` takes back the last.
 4. **Seal late.** The build loop keeps the more valuable block already, but works out a state root for every candidate. [#7496](https://github.com/lambdaclass/ethrex/pull/7496) and [#7513](https://github.com/lambdaclass/ethrex/pull/7513) split filling from sealing. Both start from an older build loop.
