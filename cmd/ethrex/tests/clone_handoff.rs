@@ -282,6 +282,19 @@ async fn handoff(seal: bool) {
         &id,
     ];
     cli(cwd, &[pinned.as_slice(), &anchor].concat(), true);
+    // A semantically identical JSON file can pass schema checks but differs from the capture.
+    let metadata = destination.join("metadata.json");
+    let mut saved = fs::read(&metadata).unwrap();
+    saved.push(b' ');
+    fs::write(&metadata, &saved).unwrap();
+    cli(
+        cwd,
+        &[&["clone", "verify-dir", "restored"][..], &anchor].concat(),
+        true,
+    );
+    cli(cwd, &[pinned.as_slice(), &anchor].concat(), false);
+    saved.pop();
+    fs::write(&metadata, saved).unwrap();
     let hub = Arc::new(StreamHub::new(StreamHubConfig::default()));
     let mut subscriber = hub.subscribe(None, Some((3, head.hash()))).unwrap();
     {
