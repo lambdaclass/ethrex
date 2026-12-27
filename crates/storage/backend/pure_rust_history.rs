@@ -9309,9 +9309,10 @@ fn verify_indexed_segment_records(
         history_dir.clone(),
         MIN_VALUE_CACHE_BYTES,
     ));
-    // Bound the offline scan's sorting buffer independently of chain length.
+    // Bound the sorting buffer independently of chain length (24 MiB of locations). Keys are
+    // hashes, so small batches would revisit most segments each time. Tests cross the boundary.
     // For capped doctor scans, preserve the existing all-or-nothing threshold.
-    const BATCH: usize = 16 * 1024;
+    const BATCH: usize = if cfg!(test) { 4 } else { 1 << 20 };
     let mut refs: Vec<ValueLoc> = Vec::new();
     let mut total_live_bytes: u64 = 0;
     let mut push = |loc: ValueLoc| -> Result<bool, StoreError> {
@@ -12223,6 +12224,22 @@ mod tests {
         drop(ckpt_view);
         drop(ckpt_db);
         drop(db);
+
+        // Full scans flush bounded batches. Damage in the first and last batch must both surface.
+        verify_pure_rust_history_readonly(dir.path()).expect("full scan ok");
+        let seg_path = hdir.join(segment_filename(0));
+        let segment = fs::read(&seg_path).expect("read segment");
+        for offset in [segment.len() / 20, segment.len() - 1] {
+            let mut bad = segment.clone();
+            bad[offset] ^= 0xFF;
+            fs::write(&seg_path, &bad).expect("write corrupt segment");
+            assert!(
+                verify_pure_rust_history_readonly(dir.path()).is_err(),
+                "corruption at {offset} must fail the full scan"
+            );
+        }
+        fs::write(&seg_path, &segment).expect("restore segment");
+        verify_pure_rust_history_readonly(dir.path()).expect("restored segment ok");
 
         // 3. Corrupt 1 byte inside an SST data block -> doctor fails closed!
         let sst_name = fs::read_dir(&hdir)

@@ -26,9 +26,8 @@ use std::{
 };
 use tracing::{error, info, warn};
 
-pub const STORAGE_META_FILENAME: &str = "ethrex_storage_meta.json";
 pub const BOOT_FAILURES_FILENAME: &str = "ethrex_boot_failures.json";
-pub use ethrex_storage::{DATADIR_LOCK_FILENAME, DatadirLock};
+pub use ethrex_storage::{DATADIR_LOCK_FILENAME, DatadirLock, STORAGE_META_FILENAME};
 /// Crash-atomic transition marker written & fsynced before any DB state file is deleted, and
 /// removed only after the wipe + fresh `ethrex_storage_meta.json` write complete and are fsynced.
 pub const TRANSITION_MARKER_FILENAME: &str = ".ethrex_transition_in_progress";

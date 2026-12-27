@@ -3,13 +3,13 @@
 use super::*;
 use ethrex_storage::{
     CHAIN_HISTORY_SUBDIR, DATADIR_LOCK_FILENAME, ETHREXDB_CODE_FILENAME, ETHREXDB_STATE_FILENAME,
-    ETHREXDB_STORE_SCHEMA_VERSION, STORE_METADATA_FILENAME, Store, StoreConfig,
-    configured_external_code_slab_paths, is_pure_rust_history_snapshot_file,
+    ETHREXDB_STORE_SCHEMA_VERSION, STORAGE_META_FILENAME, STORE_METADATA_FILENAME, Store,
+    StoreConfig, configured_external_code_slab_paths, is_pure_rust_history_snapshot_file,
     store::read_store_schema_version, validate_pure_rust_history_dir_readonly,
     verify_pure_rust_history_readonly,
 };
 use rustix::fs::{CWD, RenameFlags, renameat_with};
-use std::{collections::BTreeSet, fs};
+use std::{collections::BTreeSet, fs, os::unix::fs::OpenOptionsExt};
 
 #[derive(Args, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -85,10 +85,57 @@ struct Sidecar {
 const BUNDLE_VERSION: u8 = 3;
 
 fn allowed(name: &str) -> bool {
-    matches!(name, STORE_METADATA_FILENAME | ETHREXDB_CODE_FILENAME)
-        || name.split_once('/').is_some_and(|(dir, file)| {
-            dir == CHAIN_HISTORY_SUBDIR && is_pure_rust_history_snapshot_file(file)
-        })
+    matches!(
+        name,
+        STORE_METADATA_FILENAME | STORAGE_META_FILENAME | ETHREXDB_CODE_FILENAME
+    ) || name.split_once('/').is_some_and(|(dir, file)| {
+        dir == CHAIN_HISTORY_SUBDIR && is_pure_rust_history_snapshot_file(file)
+    })
+}
+
+/// The node's own record of a datadir. Its `full` sync mode bars automatic resets, and a lost
+/// data epoch looks like a storage migration on the next boot, so a copy must keep both.
+#[derive(Deserialize)]
+struct NodeRecord {
+    backend: String,
+    sync_mode: Option<String>,
+    chain_id: Option<u64>,
+    genesis_hash: Option<String>,
+}
+
+// Stores written without the node have no record. Never invent one for them.
+fn check_node_record(dir: &Path, anchor: &Anchor) -> Result<()> {
+    let Some(raw) = ethrex_storage::read_datadir_regular_file_safe(dir, STORAGE_META_FILENAME)?
+    else {
+        return Ok(());
+    };
+    let record: NodeRecord =
+        serde_json::from_slice(&raw).with_context(|| format!("invalid {STORAGE_META_FILENAME}"))?;
+    ensure!(
+        record.backend.trim().eq_ignore_ascii_case("ethrexdb-pure")
+            && record
+                .sync_mode
+                .is_none_or(|mode| matches!(mode.as_str(), "snap" | "full" | "dev"))
+            && record.chain_id.is_none_or(|id| id == anchor.chain_id)
+            && record
+                .genesis_hash
+                .is_none_or(|hash| hash.trim().eq_ignore_ascii_case(&anchor.genesis_hash)),
+        "{STORAGE_META_FILENAME} disagrees with the database or is not an L1 record"
+    );
+    Ok(())
+}
+
+// Create the target with owner-only access. Copying the mode of a write-protected
+// source would leave a clone that its own writer cannot open.
+fn copy_file(source: &Path, target: &Path) -> Result<()> {
+    let mut out = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(target)?;
+    std::io::copy(&mut File::open(source)?, &mut out)?;
+    out.sync_all()?;
+    Ok(())
 }
 
 fn check_layout(dir: &Path) -> Result<()> {
@@ -182,6 +229,7 @@ fn mount(dir: &Path) -> Result<(Store, Anchor, HistoryTip)> {
             state_root: format!("{:#x}", header.state_root),
         },
     };
+    check_node_record(dir, &anchor)?;
     store.verify_snapshot_code_slab()?;
     let mut seen = std::collections::HashSet::new();
     ensure!(
@@ -340,8 +388,7 @@ pub(super) fn local(source: &Path, destination: &Path, expected: &Trust) -> Resu
         for name in sidecars(source)? {
             let target = dir.join(&name);
             let path = source.join(name);
-            fs::copy(&path, &target)?;
-            File::open(&target)?.sync_all()?;
+            copy_file(&path, &target)?;
             ensure!(
                 file_digest(&path)? == file_digest(&target)?,
                 "sidecar copy mismatch: {}",
@@ -540,6 +587,7 @@ mod tests {
             "chain_history/wal-000001.log",
             "ethrexdb.code",
             "metadata.json",
+            "ethrex_storage_meta.json",
         ] {
             assert!(allowed(name), "{name}");
         }
@@ -563,6 +611,7 @@ mod tests {
             "OPTIONS-000001",
             "ethrexdb.dat",
             "ethrexdb.code.cidx",
+            "ethrex_boot_failures.json",
             "../123.sst",
             "MANIFEST-../test",
             "/tmp/123.log",
@@ -571,6 +620,46 @@ mod tests {
         ] {
             assert!(!allowed(name), "{name}");
         }
+    }
+
+    #[test]
+    fn node_record_must_match_the_database() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join(STORAGE_META_FILENAME);
+        check_node_record(tmp.path(), &anchor())?;
+        for good in [
+            r#"{"backend":"ethrexdb-pure"}"#,
+            r#"{"backend":"ethrexdb-pure","data_epoch":"e1","sync_mode":"full","chain_id":1,"genesis_hash":"genesis"}"#,
+        ] {
+            fs::write(&path, good)?;
+            check_node_record(tmp.path(), &anchor())?;
+        }
+        for bad in [
+            "",
+            r#"{"sync_mode":"full"}"#,
+            r#"{"backend":"rocksdb"}"#,
+            r#"{"backend":"ethrexdb-pure","sync_mode":"l2"}"#,
+            r#"{"backend":"ethrexdb-pure","chain_id":2}"#,
+            r#"{"backend":"ethrexdb-pure","genesis_hash":"other"}"#,
+        ] {
+            fs::write(&path, bad)?;
+            assert!(check_node_record(tmp.path(), &anchor()).is_err(), "{bad}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn copies_of_protected_files_stay_writable() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir()?;
+        let (source, target) = (tmp.path().join("source"), tmp.path().join("target"));
+        fs::write(&source, b"data")?;
+        fs::set_permissions(&source, fs::Permissions::from_mode(0o444))?;
+        copy_file(&source, &target)?;
+        assert_eq!(fs::read(&target)?, b"data");
+        assert_eq!(target.metadata()?.permissions().mode() & 0o777, 0o600);
+        assert!(copy_file(&source, &target).is_err());
+        Ok(())
     }
 
     #[test]

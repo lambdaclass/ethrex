@@ -60,7 +60,12 @@ holding a shared read-only mount. It hashes both sides of each sidecar copy
 and verifies the state snapshot independently. It requires room for one copy. The output
 has independent files, with no hard links to the original. The final rename
 uses Linux `RENAME_NOREPLACE`. The tool does not copy node keys, JWT secrets,
-configuration, cache indexes or the contents of lock files. Like any raw
+configuration, cache indexes, crash counters or the contents of lock files.
+It does copy `ethrex_storage_meta.json`, the node's record of the sync mode and
+data epoch, after checking it against the database. A clone of a full-sync
+directory therefore stays protected from automatic resets. If the source has
+no such record, neither does the clone. In that case, first boot a clone that
+you want to keep with `--syncmode full`. Like any raw
 database export, the files may contain unused data. Keep them private.
 
 ## Reusable directory bundles
@@ -91,6 +96,9 @@ canonical header and parent link back to genesis. For each stored non-genesis
 body it checks the transaction, ommer and withdrawal commitments. All replay
 bodies and those within the retained history range must be present.
 This requires complete canonical headers and can be expensive on long chains.
+A node killed under load, or a snap-synced one whose earliest block was not
+recorded, can fail with incomplete history or a missing body. Start the node
+on the source, let it reconcile, stop it cleanly, then retry.
 Clone does not re-execute all historical blocks, compare receipts to their
 roots, authenticate all history metadata, or independently validate every
 stored Merkle anchor. The full slab digest check runs during offline snapshot

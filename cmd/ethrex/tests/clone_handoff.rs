@@ -7,6 +7,9 @@
     not(feature = "l2")
 ))]
 
+use ethrex::labs_self_heal::{
+    is_corrupt_reset_eligible_for_datadir, read_storage_meta_checked, write_storage_meta,
+};
 use ethrex_blockchain::{
     Blockchain,
     fork_choice::apply_fork_choice_with_deep_reorg,
@@ -22,7 +25,21 @@ use std::{fs, path::Path, process::Command, sync::Arc, time::Duration};
 use tokio_util::sync::CancellationToken;
 
 fn cli(cwd: &Path, args: &[&str], success: bool) -> String {
-    let out = Command::new(env!("CARGO_BIN_EXE_ethrex"))
+    let out = run(cwd, args);
+    assert_eq!(out.status.success(), success, "{args:?}: {out:?}");
+    String::from_utf8(out.stdout).unwrap().trim().to_owned()
+}
+
+/// Fail for the stated reason, not merely with a nonzero exit.
+fn rejected(cwd: &Path, args: &[&str], reason: &str) {
+    let out = run(cwd, args);
+    let text = String::from_utf8_lossy(&[out.stdout, out.stderr].concat()).into_owned();
+    assert!(!out.status.success(), "{args:?}: {text}");
+    assert!(text.contains(reason), "{args:?}: {text}");
+}
+
+fn run(cwd: &Path, args: &[&str]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_ethrex"))
         .current_dir(cwd)
         .env_clear()
         .env("HOME", cwd)
@@ -30,9 +47,7 @@ fn cli(cwd: &Path, args: &[&str], success: bool) -> String {
         .env("ETHREXDB_CODE_SLAB", "1")
         .args(args)
         .output()
-        .unwrap();
-    assert_eq!(out.status.success(), success, "{args:?}: {out:?}");
-    String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        .unwrap()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -43,6 +58,21 @@ async fn restored_checkpoint_fork_witness_and_streams() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn replay_requires_a_trusted_tip() {
     handoff(false).await;
+}
+
+/// Clear or restore owner write access on the database files, leaving directories alone.
+fn protect(dir: &Path, on: bool) {
+    use std::os::unix::fs::PermissionsExt;
+    for dir in [dir.to_path_buf(), dir.join("chain_history")] {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            // Mounting takes the shared lock through a writable handle.
+            if path.is_file() && !path.ends_with(".ethrex_datadir.lock") {
+                let mode = if on { 0o444 } else { 0o600 };
+                fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+            }
+        }
+    }
 }
 
 async fn handoff(seal: bool) {
@@ -95,9 +125,21 @@ async fn handoff(seal: bool) {
         writer.shutdown().await.unwrap();
     }
     assert!(source.join("ethrexdb.code").is_file());
-    for secret in ["node.key", "jwt.hex", "node.log", "local.toml"] {
+    let private = [
+        "node.key",
+        "jwt.hex",
+        "node.log",
+        "local.toml",
+        "ethrex_boot_failures.json",
+    ];
+    for secret in private {
         fs::write(source.join(secret), b"private").unwrap();
     }
+    // The importer records a full datadir. Add an epoch, as an operator can.
+    let mut record = read_storage_meta_checked(&source).unwrap().unwrap();
+    assert_eq!(record.sync_mode.as_deref(), Some("full"));
+    record.data_epoch = Some("e1".into());
+    write_storage_meta(&source, &record).unwrap();
     let pack = ["clone", "pack-dir", source.to_str().unwrap(), "objects"];
     // Never publish a mixed layout or archive foreign files from the history tree.
     for name in [
@@ -190,13 +232,21 @@ async fn handoff(seal: bool) {
         );
         fs::remove_file(path).unwrap();
     }
+    let mut foreign = record.clone();
+    foreign.chain_id = Some(genesis.config.chain_id + 1);
+    write_storage_meta(&source, &foreign).unwrap();
+    rejected(cwd, &pack, "ethrex_storage_meta.json disagrees");
+    write_storage_meta(&source, &record).unwrap();
     let mut wrong_tip = anchor;
     wrong_tip[13] = &genesis_hash;
     cli(cwd, &[local.as_slice(), &wrong_tip].concat(), false);
     if !seal {
+        // A write-protected source must still give a clone that can be rewound and opened.
+        protect(&source, true);
         let mut rewind = local;
         rewind[3] = "local-rewound";
         cli(cwd, &[rewind.as_slice(), &anchor[..12]].concat(), true);
+        protect(&source, false);
     }
     let slab = source.join("ethrexdb.code");
     let original_slab = fs::read(&slab).unwrap();
@@ -331,8 +381,22 @@ async fn handoff(seal: bool) {
         &[&["clone", "verify-dir", "restored"][..], &anchor].concat(),
         true,
     );
-    for secret in ["node.key", "jwt.hex", "node.log", "local.toml"] {
+    for secret in private {
         assert!(!destination.join(secret).exists());
+    }
+    // A default snap boot may wipe a datadir after repeated crashes or an epoch change. Every
+    // kind of copy must keep the record that protects a full one.
+    let mut copies = vec!["direct", "restored"];
+    if !seal {
+        copies.extend(["local-rewound", "restored-rewound"]);
+    }
+    for copy in copies {
+        let copy = cwd.join(copy);
+        assert_eq!(
+            read_storage_meta_checked(&copy).unwrap().as_ref(),
+            Some(&record)
+        );
+        assert!(!is_corrupt_reset_eligible_for_datadir(&copy, "snap").unwrap());
     }
     assert_eq!(
         fs::read(source.join("ethrexdb.code")).unwrap(),
@@ -528,19 +592,20 @@ async fn handoff(seal: bool) {
             .unwrap();
         writer.shutdown().await.unwrap();
     }
-    cli(
+    let reason = "invalid snapshot body #3";
+    rejected(
         cwd,
         &[
             &["clone", "verify-dir", source.to_str().unwrap()][..],
             &anchor,
         ]
         .concat(),
-        false,
+        reason,
     );
-    cli(cwd, &pack, false);
+    rejected(cwd, &pack, reason);
     let mut corrupt = local;
     corrupt[3] = "wrong-body";
-    cli(cwd, &[corrupt.as_slice(), &anchor].concat(), false);
+    rejected(cwd, &[corrupt.as_slice(), &anchor].concat(), reason);
     assert!(!cwd.join("wrong-body").exists());
 }
 
