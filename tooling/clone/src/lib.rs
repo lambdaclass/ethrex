@@ -98,6 +98,14 @@ struct Manifest {
     chunks: Vec<String>,
 }
 
+/// Report each long phase on stderr. Stdout carries only the machine-readable result.
+fn timed<T>(phase: &str, work: impl FnOnce() -> Result<T>) -> Result<T> {
+    let start = std::time::Instant::now();
+    let result = work()?;
+    eprintln!("clone: {phase} in {:.2?}", start.elapsed());
+    Ok(result)
+}
+
 fn open(path: &Path) -> Result<Database> {
     let store = PosixFileStore::open_read_only_shared_lock(path)?;
     let db = Database::open_read_only(
@@ -112,10 +120,15 @@ fn open(path: &Path) -> Result<Database> {
 
 fn audit(path: &Path) -> Result<Checkpoint> {
     let db = open(path)?;
-    db.audit_allocator()?;
-    db.scrub_all_pages()?;
+    timed("checked state pages", || {
+        db.audit_allocator()?;
+        Ok(db.scrub_all_pages()?)
+    })?;
     let head = db.durable_head().block;
-    let root = db.verify_inline_merkle_v2()?;
+    let root = timed(
+        "recomputed state root",
+        || Ok(db.verify_inline_merkle_v2()?),
+    )?;
     ensure!(root == head.state_root, "durable state root mismatch");
     Ok(Checkpoint {
         block_number: head.number,
@@ -221,7 +234,7 @@ fn pack(source: &Path, objects: &Path) -> Result<String> {
         .prefix(".ethrex-clone-pack-")
         .tempdir_in(objects)?;
     let snapshot = staging.path().join("state.dat");
-    db.snapshot_to_file(&snapshot)?;
+    timed("captured state", || Ok(db.snapshot_to_file(&snapshot)?))?;
     drop(db);
     let checkpoint = audit(&snapshot)?;
     let mut file = File::open(snapshot)?;
@@ -230,7 +243,7 @@ fn pack(source: &Path, objects: &Path) -> Result<String> {
         bytes.div_ceil(CHUNK as u64) <= MAX_MANIFEST / 67,
         "snapshot exceeds manifest capacity"
     );
-    let chunks = publish_chunks(objects, &mut file, bytes)?;
+    let chunks = timed("packed state", || publish_chunks(objects, &mut file, bytes))?;
     let manifest = serde_json::to_vec(&Manifest {
         version: 1,
         checkpoint,
@@ -263,8 +276,10 @@ fn restore(objects: &Path, id: &str, destination: &Path, expected: &Checkpoint) 
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     let mut tmp = NamedTempFile::new_in(parent)?;
-    assemble(objects, &mut tmp, manifest.bytes, manifest.chunks)?;
-    tmp.as_file().sync_all()?;
+    timed("restored state", || {
+        assemble(objects, &mut tmp, manifest.bytes, manifest.chunks)?;
+        Ok(tmp.as_file().sync_all()?)
+    })?;
     verify(tmp.path(), expected)?;
     tmp.persist_noclobber(destination)?;
     File::open(parent)

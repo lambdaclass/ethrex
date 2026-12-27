@@ -207,8 +207,12 @@ fn mount(dir: &Path) -> Result<(Store, Anchor, HistoryTip)> {
         store.pending_l2_rewind()?.is_none(),
         "unfinished L2 rewind; restart the node to complete it"
     );
-    verify_pure_rust_history_readonly(dir)?;
-    let (number, hash) = store.verify_snapshot_history()?;
+    timed("checked history files", || {
+        Ok(verify_pure_rust_history_readonly(dir)?)
+    })?;
+    let (number, hash) = timed("checked canonical headers and bodies", || {
+        Ok(store.verify_snapshot_history()?)
+    })?;
     let tip = HistoryTip {
         number,
         hash: format!("{hash:#x}"),
@@ -235,10 +239,12 @@ fn mount(dir: &Path) -> Result<(Store, Anchor, HistoryTip)> {
         },
     };
     check_node_record(dir, &anchor)?;
-    store.verify_snapshot_code_slab()?;
+    timed("checked code slab", || {
+        Ok(store.verify_snapshot_code_slab()?)
+    })?;
     let mut seen = std::collections::HashSet::new();
-    ensure!(
-        store.visit_inline_merkle_v2_accounts(&mut |_, account| {
+    let enumerated = timed("checked account bytecode", || {
+        Ok(store.visit_inline_merkle_v2_accounts(&mut |_, account| {
             if seen.insert(account.code_hash)
                 && !store.verify_account_code_integrity(account.code_hash)?
             {
@@ -248,9 +254,9 @@ fn mount(dir: &Path) -> Result<(Store, Anchor, HistoryTip)> {
                 )));
             }
             Ok(())
-        })?,
-        "account enumeration unavailable"
-    );
+        })?)
+    })?;
+    ensure!(enumerated, "account enumeration unavailable");
     Ok((store, anchor, tip))
 }
 
@@ -389,17 +395,22 @@ pub(super) fn local(source: &Path, destination: &Path, expected: &Trust) -> Resu
     }
     stage(destination, expected, |dir| {
         let snapshot = dir.join(ETHREXDB_STATE_FILENAME);
-        open(&source.join(ETHREXDB_STATE_FILENAME))?.snapshot_to_file(&snapshot)?;
-        for name in sidecars(source)? {
-            let target = dir.join(&name);
-            let path = source.join(name);
-            copy_file(&path, &target)?;
-            ensure!(
-                file_digest(&path)? == file_digest(&target)?,
-                "sidecar copy mismatch: {}",
-                path.display()
-            );
-        }
+        timed("captured state", || {
+            Ok(open(&source.join(ETHREXDB_STATE_FILENAME))?.snapshot_to_file(&snapshot)?)
+        })?;
+        timed("copied and compared sidecars", || {
+            for name in sidecars(source)? {
+                let target = dir.join(&name);
+                let path = source.join(name);
+                copy_file(&path, &target)?;
+                ensure!(
+                    file_digest(&path)? == file_digest(&target)?,
+                    "sidecar copy mismatch: {}",
+                    path.display()
+                );
+            }
+            Ok(())
+        })?;
         verify(&snapshot, &expected.anchor.checkpoint)
     })
 }
@@ -415,16 +426,19 @@ pub(super) fn pack_dir(source: &Path, objects: &Path) -> Result<String> {
         "snapshot and history disagree"
     );
     let mut files = Vec::new();
-    for name in sidecars(source)? {
-        let mut file = File::open(source.join(&name))?;
-        let bytes = file.metadata()?.len();
-        let chunks = publish_chunks(objects, &mut file, bytes)?;
-        files.push(Sidecar {
-            name,
-            bytes,
-            chunks,
-        });
-    }
+    timed("packed sidecars", || {
+        for name in sidecars(source)? {
+            let mut file = File::open(source.join(&name))?;
+            let bytes = file.metadata()?.len();
+            let chunks = publish_chunks(objects, &mut file, bytes)?;
+            files.push(Sidecar {
+                name,
+                bytes,
+                chunks,
+            });
+        }
+        Ok(())
+    })?;
     let data = serde_json::to_vec(&Bundle {
         version: BUNDLE_VERSION,
         anchor,
@@ -476,12 +490,14 @@ pub(super) fn restore_dir(
             &dir.join(ETHREXDB_STATE_FILENAME),
             &expected.anchor.checkpoint,
         )?;
-        for f in bundle.files {
-            let mut file = File::create_new(dir.join(f.name))?;
-            assemble(objects, &mut file, f.bytes, f.chunks)?;
-            file.sync_all()?;
-        }
-        Ok(())
+        timed("restored sidecars", || {
+            for f in bundle.files {
+                let mut file = File::create_new(dir.join(f.name))?;
+                assemble(objects, &mut file, f.bytes, f.chunks)?;
+                file.sync_all()?;
+            }
+            Ok(())
+        })
     })
 }
 
@@ -538,7 +554,7 @@ fn stage(
     if tip.number > anchor.checkpoint.block_number && expected.replay_tip_hash.is_none() {
         expected.check_identity(&guard, &anchor)?;
         drop(guard);
-        rewind_staging(dir)?;
+        timed("rewound replay tail", || rewind_staging(dir))?;
         let (guard, anchor, tip) = mount(dir)?;
         expected.check(&guard, &anchor, &tip)?;
         verify(&dir.join(ETHREXDB_STATE_FILENAME), &anchor.checkpoint)?;

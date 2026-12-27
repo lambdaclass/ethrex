@@ -25,7 +25,8 @@ The last imported block can be newer. EthrexDB deliberately retains a
 replayable tail for reorgs (up to 128 blocks by default). Use the reported
 height to look up an independent header. Both inspect and verify-dir print
 `checkpoint` (durable state) and `history_tip` (the last persisted canonical
-header). Inspect scans history, accounts and bytecode. It does not establish
+header). Every directory command reports the duration of each phase on stderr.
+Inspect scans history, accounts and bytecode. It does not establish
 trust or recompute the state root.
 
 Supply a trusted genesis JSON file for the complete chain configuration.
@@ -133,6 +134,9 @@ are outside this tool.
 cargo test --locked -p ethrex --features ethrexdb --test clone_handoff
 cargo test --locked -p ethrex-clone --features datadir
 ```
+
+To time the commands on a larger generated chain, see
+[clone_scale.rs](../../cmd/ethrex/tests/clone_scale.rs).
 
 ## State-file-only mode
 
