@@ -6021,6 +6021,11 @@ impl Store {
         .map_err(|e| StoreError::Custom(format!("Backfill write task panicked: {e}")))?
     }
 
+    #[cfg(test)]
+    pub(crate) fn backend_for_test(&self) -> &Arc<dyn StorageBackend> {
+        &self.backend
+    }
+
     /// Current chain history cache usage and capacity, if available.
     pub fn storage_stats(&self) -> Option<crate::api::StorageStats> {
         self.backend.db_stats()

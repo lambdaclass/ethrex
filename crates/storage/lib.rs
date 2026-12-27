@@ -72,6 +72,8 @@ mod checkpoint_worker;
 pub mod error;
 #[cfg(any(test, feature = "testing"))]
 pub mod failpoint;
+#[cfg(all(test, feature = "ethrexdb"))]
+mod history_scale_tests;
 pub mod integrity;
 pub mod journal;
 mod layering;
