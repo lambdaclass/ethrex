@@ -180,6 +180,7 @@ impl L2BlockImporter {
             let Some(_peer_work) = self.begin_peer_work() else {
                 return Ok(ImportStop::NoNextBlock);
             };
+            let publication = storage.lock_l2_publication().await?;
             let head = storage.get_latest_block_number()?;
             let next_block = self.take_next(head);
             self.room_freed.notify_waiters();
@@ -206,8 +207,15 @@ impl L2BlockImporter {
             // concedes. Every other bulk-import path in the tree (startup regeneration, RLP
             // import, L1 full sync, add_blocks_in_batch) already uses this entry point; the L2
             // importer was the one that did not.
-            tokio::task::spawn_blocking(move || {
-                importer.add_l2_block_pipeline_bounded(block, fee_config, DB_COMMIT_THRESHOLD)
+            let db = storage.clone();
+            let (_guard, speculative) = tokio::task::spawn_blocking(move || {
+                let speculative = ethrex_storage::speculative_block::SpeculativeBlock::new(
+                    &db,
+                    db.inline_merkle_v2_generation(),
+                    &block.header,
+                );
+                importer.add_l2_block_pipeline_bounded(block, fee_config, DB_COMMIT_THRESHOLD)?;
+                Ok::<_, ChainError>((publication, speculative))
             })
             .await
             .map_err(|e| {
@@ -237,6 +245,7 @@ impl L2BlockImporter {
                 self.queue().restore(msg, signer);
                 return Err(err);
             }
+            speculative.published();
             info!(
                 "Added new block {} with hash {:?}",
                 block_number, block_hash
@@ -288,6 +297,7 @@ async fn publish_block(
     let block_hash = msg.block.hash();
     let block_number = msg.block.header.number;
     store_metadata(store_rollup, msg).await?;
+    storage.journal_import(&msg.block)?;
     apply_fork_choice(storage, block_hash, block_hash, block_hash, None)
         .await
         .map_err(|e| {

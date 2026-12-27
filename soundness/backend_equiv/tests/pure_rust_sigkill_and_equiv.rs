@@ -782,6 +782,20 @@ async fn pure_rust_sigkill_child_dispatcher() {
     let bc = Blockchain::default_with_store(store.clone());
 
     match scenario.as_str() {
+        "journal-replay" => {
+            let path = datadir.join("ethrexdb.journal");
+            let pending = store
+                .attach_l2_journal(&path, false)
+                .expect("open for replay");
+            assert_eq!(pending, blocks[..1]);
+            bc.add_block_pipeline(pending[0].clone(), None)
+                .expect("execute replay");
+            assert_eq!(
+                store.inline_merkle_v2_head_block().expect("native head").1,
+                pending[0].hash()
+            );
+            emit_ready_and_park_for_sigkill()
+        }
         "journal" => {
             let path = datadir.join("ethrexdb.journal");
             assert!(
@@ -1354,7 +1368,10 @@ async fn journal_sigkill_before_publication_replays_once() {
     let dir = tempfile::tempdir().expect("create crash directory");
     let fixture = dir.path().join("fixture");
     write_blocks_fixture(&fixture, &corpus.common);
-    spawn_and_sigkill_at_ready("journal", dir.path(), &fixture);
+    for boundary in ["journal", "journal-replay", "journal-replay"] {
+        spawn_and_sigkill_at_ready(boundary, dir.path(), &fixture);
+        eprintln!("observed SIGKILL boundary {boundary}");
+    }
     let mut store = Store::new_with_config(
         dir.path(),
         EngineType::EthrexDbPureRust,

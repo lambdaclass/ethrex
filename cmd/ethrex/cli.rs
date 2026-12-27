@@ -1306,8 +1306,7 @@ pub enum Subcommand {
     #[command(
         name = "check-db",
         about = "Check the database for consistency (run it on a stopped node)",
-        long_about = "Check the database for consistency: walk the state tries from the state \
-                      root, rebuild the roots from the flat tables and check the canonical chain. \
+        long_about = "Verify the durable EthrexDB state root, contract bytecode and canonical chain. \
                       The database is opened read-only and never written to. Run it on a stopped \
                       node or on a checkpoint copy of its datadir: on a running node it sees the \
                       database as of the moment it opened it, without the state the node holds \
@@ -1318,10 +1317,10 @@ pub enum Subcommand {
         #[arg(
             long = "accounts-only",
             action = ArgAction::SetTrue,
-            help = "Check the account trie only: skip storage tries and flat storage entries"
+            help = "Skip legacy per-account storage checks (native verification covers the full state)"
         )]
         accounts_only: bool,
-        #[arg(long = "skip-trie", action = ArgAction::SetTrue, help = "Skip the trie walk")]
+        #[arg(long = "skip-trie", action = ArgAction::SetTrue, help = "Skip the trie check (native state and code are checked unless both state checks are skipped)")]
         skip_trie: bool,
         #[arg(
             long = "skip-flat",

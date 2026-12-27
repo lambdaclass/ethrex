@@ -244,14 +244,7 @@ pub(crate) fn validate_l2_storage_backend_and_datadir(
 /// Whether to use an L2 journal, and if so whether it can be created. Creation is explicit: later
 /// starts find the file, or require it if `mode` is `existing`.
 ///
-/// Fails if the node is one that adds blocks of other sequencers. Those aren't journaled, so the
-/// journal would have a gap: no block could be produced after it, and the node couldn't start.
-fn l2_journal_mode(
-    mode: Option<&str>,
-    journal: &Path,
-    is_based: bool,
-    start_at: u64,
-) -> eyre::Result<Option<bool>> {
+fn l2_journal_mode(mode: Option<&str>, journal: &Path) -> eyre::Result<Option<bool>> {
     let create = match mode {
         Some("create") => true,
         Some("existing") => false,
@@ -263,17 +256,83 @@ fn l2_journal_mode(
             ));
         }
     };
-    let role = if is_based {
-        "is based"
-    } else if start_at > 0 {
-        "follows another sequencer until block `--admin.start-at`"
+    Ok(Some(create))
+}
+
+/// Complete an interrupted leadership change and restore journaled blocks before RPC starts.
+pub async fn recover_l2_chain(
+    store: &Store,
+    rollup_store: &StoreRollup,
+    blockchain: &Arc<Blockchain>,
+    journal: &Path,
+    create_journal: Option<bool>,
+) -> eyre::Result<()> {
+    // Regenerate only through the target so abandoned blocks are never
+    // executed or checkpointed. Keep the intent until journal and SQL also agree.
+    let rewind = store.pending_l2_rewind()?;
+    if let Some((batch, hash, journaled)) = rewind {
+        let header = store
+            .get_block_header_by_hash(hash)?
+            .ok_or_else(|| eyre::eyre!("missing rewind header"))?;
+        let number = header.number;
+        if journaled != create_journal.is_some()
+            || store.get_canonical_block_hash_sync(number)? != Some(hash)
+            || rollup_store
+                .get_block_numbers_by_batch(batch)
+                .await?
+                .and_then(|v| v.last().copied())
+                != Some(number)
+            || store
+                .inline_merkle_v2_rollback_floor()
+                .is_some_and(|floor| number < floor)
+        {
+            return Err(eyre::eyre!(
+                "invalid L2 rewind target or journal configuration"
+            ));
+        }
+        // FCU requires the exact native block state. The target may itself
+        // have been in the unsealed suffix lost on process death. Regeneration
+        // takes an exclusive upper bound, even though FCU takes the head.
+        let end = number
+            .checked_add(1)
+            .ok_or_else(|| eyre::eyre!("L2 rewind height overflow"))?;
+        regenerate_state(store, rollup_store, blockchain, Some(end)).await?;
+        store
+            .forkchoice_update(vec![], number, hash, Some(number), Some(number))
+            .await?;
     } else {
-        return Ok(Some(create));
-    };
-    Err(eyre::eyre!(
-        "This node {role}, and the L2 journal only supports the only sequencer of a chain. Unset ETHREX_L2_BLOCK_JOURNAL, and if {} exists move it away once none of its blocks are needed",
-        journal.display()
-    ))
+        regenerate_state(store, rollup_store, blockchain, None).await?;
+    }
+
+    // Attaching it verifies its database UUID and lineage before the sequencer or any RPC
+    // listener starts.
+    if let Some(create) = create_journal {
+        let mut pending = store.attach_l2_journal(journal, create && rewind.is_none())?;
+        if let Some((_, hash, _)) = rewind {
+            let header = store
+                .get_block_header_by_hash(hash)?
+                .ok_or_else(|| eyre::eyre!("missing rewind target"))?;
+            store.apply_l2_rewind(&header)?;
+            pending.clear();
+        }
+        for block in pending {
+            let hash = block.hash();
+            let fee = rollup_store
+                .get_fee_config_by_block(hash)
+                .await?
+                .ok_or_else(|| eyre::eyre!("missing fee config for journal block {hash:#x}"))?;
+            blockchain.add_l2_block(block, fee)?;
+            ethrex_blockchain::fork_choice::apply_fork_choice(store, hash, hash, hash, None)
+                .await?;
+        }
+    }
+
+    if let Some((batch, _, _)) = rewind {
+        rollup_store.revert_to_batch(batch).await?;
+        store.complete_l2_rewind()?;
+    }
+
+    Ok(())
 }
 
 pub async fn init_l2(
@@ -289,8 +348,6 @@ pub async fn init_l2(
     let create_journal = l2_journal_mode(
         crate::labs_self_heal::read_env_utf8_strict("ETHREX_L2_BLOCK_JOURNAL")?.as_deref(),
         &journal,
-        opts.sequencer_opts.based,
-        opts.sequencer_opts.state_updater_opts.start_at,
     )?;
     init_datadir(&opts.node_opts.datadir);
     let _datadir_lock = if cfg!(feature = "l2-sql") || !crate::utils::is_memory_datadir(&datadir) {
@@ -376,22 +433,7 @@ pub async fn init_l2(
 
     let blockchain = init_blockchain(store.clone(), blockchain_opts.clone());
 
-    regenerate_state(&store, &rollup_store, &blockchain, None).await?;
-
-    // Attaching it verifies its database UUID and lineage before the sequencer or any RPC
-    // listener starts.
-    if let Some(create) = create_journal {
-        for block in store.attach_l2_journal(&journal, create)? {
-            let hash = block.hash();
-            let fee = rollup_store
-                .get_fee_config_by_block(hash)
-                .await?
-                .ok_or_else(|| eyre::eyre!("missing fee config for journal block {hash:#x}"))?;
-            blockchain.add_l2_block(block, fee)?;
-            ethrex_blockchain::fork_choice::apply_fork_choice(&store, hash, hash, hash, None)
-                .await?;
-        }
-    }
+    recover_l2_chain(&store, &rollup_store, &blockchain, &journal, create_journal).await?;
 
     let signer = get_signer(&datadir);
 
@@ -906,28 +948,21 @@ mod tests {
     use serde_json::{Value, json};
 
     #[test]
-    fn l2_journal_is_only_for_the_only_sequencer() {
+    fn journal_selection_is_independent_of_the_initial_role() {
         let dir = tempfile::tempdir().unwrap();
         let journal = dir.path().join("ethrexdb.journal");
-        let mode = |mode, is_based, start_at| {
-            l2_journal_mode(mode, &journal, is_based, start_at).map_err(|err| err.to_string())
-        };
-        assert_eq!(mode(Some("create"), false, 0), Ok(Some(true)));
-        assert_eq!(mode(Some("existing"), false, 0), Ok(Some(false)));
-        assert!(mode(Some("other"), false, 0).is_err());
-        for has_journal in [false, true] {
-            if has_journal {
-                std::fs::write(&journal, "").unwrap();
-            }
-            for (is_based, start_at) in [(true, 0), (false, 1)] {
-                for env in [Some("create"), Some("existing")] {
-                    assert!(mode(env, is_based, start_at).is_err());
-                }
-                // One that is there would be used without the variable too.
-                assert_eq!(mode(None, is_based, start_at).is_err(), has_journal);
-            }
-            assert_eq!(mode(None, false, 0), Ok(has_journal.then_some(false)));
-        }
+        assert_eq!(
+            l2_journal_mode(Some("create"), &journal).unwrap(),
+            Some(true)
+        );
+        assert_eq!(
+            l2_journal_mode(Some("existing"), &journal).unwrap(),
+            Some(false)
+        );
+        assert!(l2_journal_mode(Some("other"), &journal).is_err());
+        assert_eq!(l2_journal_mode(None, &journal).unwrap(), None);
+        std::fs::write(&journal, "").unwrap();
+        assert_eq!(l2_journal_mode(None, &journal).unwrap(), Some(false));
     }
 
     /// A peer handler whose peer table never gains a peer.

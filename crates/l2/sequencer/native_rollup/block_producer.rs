@@ -61,7 +61,7 @@ use tracing::{debug, error, info, warn};
 use super::l1_advancer::{NativeL1AdvancerError, processed_l1_messages};
 use super::settlement::{advance_regular_gas, advance_tx_size, can_settle, execute_input};
 use super::types::L1Message;
-use crate::sequencer::speculative_block::SpeculativeBlock;
+use ethrex_storage::speculative_block::SpeculativeBlock;
 
 /// Fixed gas the relayer tx reserves for `processL1Message`'s own body (nonce
 /// check, Merkle-proof verification, value transfer, event) on top of its calldata

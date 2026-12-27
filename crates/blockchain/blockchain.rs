@@ -7680,6 +7680,44 @@ impl Blockchain {
         Ok(witness)
     }
 
+    /// Generate one L2 batch witness on a disposable inline checkpoint. Keep only
+    /// the first proof reader pinned while advancing the canonical execution window.
+    /// This mutates the checkpoint and must never run on the sequencer's live store.
+    pub async fn generate_l2_checkpoint_witness(
+        &self,
+        blocks: &[Block],
+        fees: &[FeeConfig],
+    ) -> Result<ExecutionWitness, ChainError> {
+        if blocks.is_empty() || blocks.len() != fees.len() || !self.storage.is_inline_merkle_v2() {
+            return Err(ChainError::WitnessGeneration(
+                "invalid L2 witness checkpoint or fee count".into(),
+            ));
+        }
+        let mut batch: Option<ProofReplay> = None;
+        for (index, (block, fee)) in blocks.iter().zip(fees).enumerate() {
+            let mut replay = self.replay_blocks_for_proofs(
+                std::slice::from_ref(block),
+                Some(std::slice::from_ref(fee)),
+                &|| false,
+            )?;
+            if let Some(all) = &mut batch {
+                all.inputs.append(&mut replay.inputs);
+            } else {
+                batch = Some(replay);
+            }
+            if index + 1 < blocks.len() {
+                self.add_l2_block(block.clone(), *fee)?;
+                let (n, hash) = (block.header.number, block.hash());
+                self.storage
+                    .forkchoice_update(vec![(n, hash)], n, hash, None, None)
+                    .await?;
+            }
+        }
+        let batch = batch.ok_or(ChainError::ParentNotFound)?;
+        self.collect_replayed_proofs(&batch, &|| false)?
+            .into_execution_witness(self.storage.get_chain_config())
+    }
+
     fn validate_block_for_witness_persist(
         &self,
         block: &Block,

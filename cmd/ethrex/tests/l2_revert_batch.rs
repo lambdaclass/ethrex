@@ -589,3 +589,27 @@ async fn a_rollup_store_without_a_complete_first_batch_is_an_error() {
     let last_batch = rollup_store.get_batch_number().await;
     assert_eq!(last_batch.expect("batch"), Some(3));
 }
+
+#[tokio::test]
+async fn operator_revert_cannot_overtake_an_interrupted_handover() {
+    let dir = tempfile::tempdir().expect("directory");
+    let blocks = create_blocks(dir.path(), 2).await;
+    create_batches_of(dir.path(), &blocks).await;
+    let store = open_blockchain(dir.path()).await;
+    let target = store.get_block_header(2).expect("read").expect("target");
+    store.begin_l2_rewind(2, &target).expect("persist intent");
+    store.shutdown().await.expect("shutdown");
+    drop(store);
+    for args in [
+        vec!["--local-only", "1"],
+        [&DELETE_BLOCKS[..], &["1"]].concat(),
+    ] {
+        let output = revert_batch(dir.path(), &args, &[]);
+        assert!(!output.status.success());
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("unfinished L2 rewind"),
+            "{output:?}"
+        );
+        assert_eq!(last_batch(dir.path()).await, Some(3));
+    }
+}

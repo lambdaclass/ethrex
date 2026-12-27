@@ -14440,6 +14440,37 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
             })
             .collect()
     }
+    fn rewind_l2_journal(
+        &self,
+        header: &ethrex_common::types::BlockHeader,
+        apply: bool,
+    ) -> Result<(), StoreError> {
+        let _branch = self.v2_branch_lock.lock_unless_held()?;
+        let store = self.state_store();
+        let target = BlockId {
+            number: header.number,
+            hash: H256(header.hash().0),
+            state_root: H256(header.state_root.0),
+        };
+        self.check_rollback_keeps_checkpoint_target(header.number, header.hash())?;
+        let journal = store
+            .block_journal()
+            .ok_or_else(|| StoreError::Custom("missing L2 journal".into()))?;
+        journal
+            .validate_rollback_target(target)
+            .map_err(map_db_err)?;
+        if apply {
+            // The adapter validates the native ring first, then syncs a rollback record
+            // before it removes any overlays. Repeating the same target is idempotent.
+            store.rollback_l2_to_block(target).map_err(map_db_err)?;
+            *self
+                .last_journaled
+                .lock()
+                .map_err(|_| StoreError::LockError)? = None;
+        }
+        Ok(())
+    }
+
     fn l2_journal_enabled(&self) -> bool {
         self.state_store().block_journal().is_some()
     }
@@ -14819,6 +14850,46 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
             slab.scrub_all().map_err(map_db_err)?;
         }
         Ok(())
+    }
+
+    fn verify_live_account_code(&self) -> Result<(), StoreError> {
+        let existing_store = self.state_store();
+        let mut seen = std::collections::HashSet::new();
+        // A structurally valid slab can still lack code referenced by a live account.
+        // Read through the normal fallback for contracts stored in chain history.
+        let snapshot = existing_store
+            .database()
+            .begin_read(At::Head)
+            .map_err(map_db_err)?;
+        let view = self.begin_read()?;
+        let mut failure = None;
+        snapshot
+            .visit_live_accounts(|account, state| {
+                if failure.is_none()
+                    && state.code_hash != ethrexdb::EMPTY_KECCAK_HASH
+                    && seen.insert(state.code_hash.0)
+                {
+                    let hash = ethrex_common::H256(state.code_hash.0);
+                    failure = (|| {
+                        let raw = view.get(ACCOUNT_CODES, hash.as_bytes())?.ok_or_else(|| {
+                            StoreError::Custom(format!(
+                                "account {account:?} missing code {hash:#x}"
+                            ))
+                        })?;
+                        let code = crate::store::decode_code_slice(&hash, &raw)?;
+                        if ethrex_crypto::keccak::keccak_hash(code.code()) != hash.0 {
+                            return Err(StoreError::Custom(format!(
+                                "invalid bytecode for {hash:#x}"
+                            )));
+                        }
+                        Ok(())
+                    })()
+                    .err();
+                }
+                Ok(())
+            })
+            .map_err(map_db_err)?;
+        failure.map_or(Ok(()), Err)
     }
 
     fn rollback_pending_pivot_installation(&self) -> Result<(), StoreError> {
