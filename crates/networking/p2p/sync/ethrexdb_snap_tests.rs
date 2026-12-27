@@ -8437,9 +8437,32 @@ impl RotatingChain {
 
     /// The store holds exactly the second pivot: its chain, state, bytecodes and body.
     async fn assert_synced(&self, store: &Store) {
+        assert_eq!(
+            store.get_latest_block_number().unwrap(),
+            self.second_pivot.number
+        );
+        self.assert_synced_and_executed(store).await;
+        assert!(
+            store
+                .get_block_body(self.second_pivot.number)
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    /// The store holds the second pivot, and maybe some of the blocks above it, which full sync
+    /// executed. They do not change the state.
+    async fn assert_synced_and_executed(&self, store: &Store) {
         let pivot = &self.second_pivot;
-        assert_eq!(store.get_latest_block_number().unwrap(), pivot.number);
-        for number in 1..=pivot.number {
+        let head = store.get_latest_block_number().unwrap();
+        assert!((pivot.number..=Self::HEAD).contains(&head), "head {head}");
+        let head_hash = store.get_canonical_block_hash(head).await.unwrap().unwrap();
+        assert_eq!(
+            store.inline_merkle_v2_head_block(),
+            Some((head, head_hash, pivot.state_root))
+        );
+        for number in 1..=head {
             assert_eq!(
                 store.get_canonical_block_hash(number).await.unwrap(),
                 self.server_store
@@ -8457,12 +8480,15 @@ impl RotatingChain {
             store.clone(),
             pivot.state_root
         ));
+        // Snap sync downloads bodies from its pivot on, which may be a later block.
+        let mut bodies = Vec::new();
+        for number in pivot.number..=head {
+            bodies.push(store.get_block_body(number).await.unwrap().is_some());
+        }
         assert!(
-            store
-                .get_block_body_by_hash(pivot.hash())
-                .await
-                .unwrap()
-                .is_some()
+            bodies.is_sorted() && bodies.last() == Some(&true),
+            "bodies from {} on: {bodies:?}",
+            pivot.number
         );
     }
 }
@@ -8637,6 +8663,163 @@ async fn sigkill_at_snap_sync_boundaries_recovers() {
             assert!(has_checkpoint, "{point}: nothing to resume");
         }
     }
+}
+
+/// Kills a syncing node at random moments, several times per datadir, so also while it resumes from
+/// an earlier kill. Nothing may be live before a pivot is published, a published pivot must be
+/// complete, and the last process has to finish the sync. `ETHREX_KILL_SEED` picks the run and
+/// `ETHREX_KILLS` its length.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sigkill_at_random_moments_of_snap_sync_recovers() {
+    use std::os::unix::process::ExitStatusExt;
+
+    const DATADIR: &str = "ETHREX_SNAP_KILL_DIR";
+    const NOW: &str = "ETHREX_SNAP_KILL_NOW";
+    const POINT_LOG: &str = "ETHREX_SNAP_POINT_LOG";
+    const STARTED: &str = "node_started";
+    const SYNCED: &str = "node_synced";
+
+    if let Ok(datadir) = std::env::var(DATADIR) {
+        let now = std::env::var(NOW).unwrap().parse().unwrap();
+        let chain = RotatingChain::new(now, 600).await;
+        super::crash_point(STARTED);
+        chain.sync_as_restarted_node(Path::new(&datadir)).await;
+        super::crash_point(SYNCED);
+        return;
+    }
+
+    let number = |name, default| std::env::var(name).map_or(default, |v| v.parse().unwrap());
+    let seed: u64 = number("ETHREX_KILL_SEED", 1);
+    let kills: u64 = number("ETHREX_KILLS", 8);
+    // SplitMix64.
+    let mut state = seed.wrapping_mul(0xd134_2543_de82_ef95);
+    let mut below = |n: u64| {
+        state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        (z ^ (z >> 31)) % n
+    };
+
+    // Starts a node and kills it this long after it opened its database, if it gets that far.
+    // Returns the time it took to sync, or `None` if it was killed.
+    let run = async |name: &str, datadir: &Path, now: u64, kill_after: Option<Duration>| {
+        let points = datadir.with_extension("points");
+        let _ = std::fs::remove_file(&points);
+        let log = datadir.with_extension("log");
+        let output = std::fs::File::create(&log).unwrap();
+        let mut process = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "sync::ethrexdb_snap_tests::sigkill_at_random_moments_of_snap_sync_recovers",
+                "--nocapture",
+            ])
+            .env(DATADIR, datadir)
+            .env(NOW, now.to_string())
+            .env(POINT_LOG, &points)
+            // The chain is too short for a node to use snap sync on it otherwise.
+            .env("MIN_FULL_BLOCKS", "1")
+            .stdout(output.try_clone().unwrap())
+            .stderr(output)
+            .spawn()
+            .unwrap();
+        while process.try_wait().unwrap().is_none()
+            && !std::fs::read_to_string(&points).is_ok_and(|p| p.contains(STARTED))
+        {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let started = std::time::Instant::now();
+        let status =
+            match tokio::time::timeout(kill_after.unwrap_or(Duration::MAX), process.wait()).await {
+                Ok(status) => status.unwrap(),
+                Err(_) => {
+                    let _ = process.start_kill();
+                    process.wait().await.unwrap()
+                }
+            };
+        if kill_after.is_some() && status.signal() == Some(9) {
+            return None;
+        }
+        assert!(
+            status.success(),
+            "{name}: {status}\n{}",
+            std::fs::read_to_string(&log).unwrap()
+        );
+        Some(started.elapsed())
+    };
+
+    let (mut killed, mut resumed, mut published, mut datadirs) = (0, 0, 0, 0);
+    let mut duration = Duration::ZERO;
+    while killed < kills {
+        // Left behind on a failure.
+        let dir = tempfile::Builder::new()
+            .prefix(&format!("ethrex-kill-snap-{seed}-{datadirs}-"))
+            .tempdir()
+            .unwrap()
+            .keep();
+        let datadir = dir.join("node");
+        let now = current_unix_time();
+        let chain = RotatingChain::new(now, 600).await;
+        if datadirs == 0 {
+            duration = run("undisturbed", &dir.join("undisturbed"), now, None)
+                .await
+                .unwrap();
+        }
+        let rounds = 1 + below(6);
+        for round in 0..rounds {
+            let name = format!(
+                "seed {seed} datadir {datadirs} round {round} in {}",
+                dir.display()
+            );
+            let micros = u64::try_from(duration.as_micros()).unwrap();
+            let kill_after = Duration::from_micros(below(micros));
+            let done = run(&name, &datadir, now, Some(kill_after)).await;
+            if done.is_none() {
+                killed += 1;
+            }
+            let has_checkpoint = datadir
+                .join(super::flat_staging::FLAT_STAGING_DIR_NAME)
+                .join("manifest.bin")
+                .exists();
+            resumed += u64::from(has_checkpoint);
+            // Otherwise the next process is the first to open what this one left.
+            if done.is_some() || below(3) == 0 {
+                let store = chain.open_client(&datadir).await;
+                store
+                    .reconcile_v2_head_on_startup(true)
+                    .unwrap_or_else(|err| panic!("{name}: startup: {err}"));
+                if store.get_latest_block_number().unwrap() == 0 {
+                    assert!(done.is_none(), "{name}: nothing was published");
+                    assert_ne!(
+                        store.inline_merkle_v2_head_root(),
+                        Some(chain.second_pivot.state_root),
+                        "{name}: state is live without its chain"
+                    );
+                } else {
+                    published += 1;
+                    chain.assert_synced_and_executed(&store).await;
+                }
+            }
+            if done.is_some() {
+                break;
+            }
+        }
+        let name = format!("seed {seed} datadir {datadirs} in {}", dir.display());
+        run(&name, &datadir, now, None).await.unwrap();
+        let store = chain.open_client(&datadir).await;
+        store
+            .reconcile_v2_head_on_startup(true)
+            .unwrap_or_else(|err| panic!("{name}: startup: {err}"));
+        chain.assert_synced_and_executed(&store).await;
+        drop(store);
+        std::fs::remove_dir_all(&dir).unwrap();
+        datadirs += 1;
+    }
+    eprintln!(
+        "random kills: seed {seed}: {killed} kills on {datadirs} datadirs, {resumed} left a \
+         checkpoint, {published} intermediate checks found a published pivot, sync {duration:?}"
+    );
 }
 
 /// A bulk storage round is cut short for a pivot refresh while a request is still outstanding and a
