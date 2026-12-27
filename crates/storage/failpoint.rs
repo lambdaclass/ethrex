@@ -5,15 +5,8 @@
 //! backend. A test process arms one point with [`arm`], and when the write path reaches
 //! it the process aborts on the spot: no destructor runs, nothing is flushed, the persist
 //! worker and every buffer die with it. What is on disk is what the process left in the
-//! operating system when it died, with the RocksDB WAL and fsync settings the node uses
-//! in production.
-//!
-//! That models a process crash (`SIGKILL`, OOM kill, panic with `abort`), not a power
-//! loss. The node writes with `sync = false` and `use_fsync = false`: a write that
-//! returned is in the operating system's page cache, which survives the process but not
-//! the machine. After a power loss, `PointInTime` recovery drops the unsynced tail of
-//! the WAL, so the database should come back as it was at an earlier write, but nothing
-//! here cuts power or drops page-cache writes to check that.
+//! operating system when it died. Process death leaves the page cache intact.
+//! The separate history-power-loss suite tests lost WAL writes.
 //!
 //! Before aborting, the hook writes what the write being crashed around was doing (its
 //! block number and the values it writes) to the file named by
@@ -32,6 +25,8 @@ pub const REPORT_ENV: &str = "ETHREX_FAILPOINT_REPORT";
 /// A position in the storage write path, next to one atomic backend write.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CrashPoint {
+    CheckpointBeforeWrite,
+    CheckpointAfterWrite,
     /// `flush_block_data`: block headers, bodies, receipts, transaction locations, codes
     /// and the `flushed_upto` marker are staged but not written.
     BlockDataBeforeWrite,
@@ -68,11 +63,23 @@ pub enum CrashPoint {
     FlushedUptoBeforeWrite,
     /// `advance_flushed_upto`: written.
     FlushedUptoAfterWrite,
+    /// `canonical_staging::stage`: a batch of canonical rows above the head is staged but not
+    /// written.
+    CanonicalStageBeforeWrite,
+    /// `canonical_staging::stage`: that batch is written, the head has not moved.
+    CanonicalStageAfterWrite,
+    /// `canonical_staging::discard`: the deletion of a batch of rows above the head is staged but
+    /// not written.
+    CanonicalDiscardBeforeWrite,
+    /// `canonical_staging::discard`: that batch is written, the marker is still there.
+    CanonicalDiscardAfterWrite,
 }
 
 impl CrashPoint {
     /// Every point, in write-path order.
-    pub const ALL: [CrashPoint; 14] = [
+    pub const ALL: [CrashPoint; 20] = [
+        CrashPoint::CheckpointBeforeWrite,
+        CrashPoint::CheckpointAfterWrite,
         CrashPoint::BlockDataBeforeWrite,
         CrashPoint::BlockDataAfterWrite,
         CrashPoint::TrieBeforeWrite,
@@ -87,11 +94,17 @@ impl CrashPoint {
         CrashPoint::AnchorAfterWrite,
         CrashPoint::FlushedUptoBeforeWrite,
         CrashPoint::FlushedUptoAfterWrite,
+        CrashPoint::CanonicalStageBeforeWrite,
+        CrashPoint::CanonicalStageAfterWrite,
+        CrashPoint::CanonicalDiscardBeforeWrite,
+        CrashPoint::CanonicalDiscardAfterWrite,
     ];
 
     /// The point's name, as used in reports and row names.
     pub fn name(self) -> &'static str {
         match self {
+            CrashPoint::CheckpointBeforeWrite => "checkpoint-before-write",
+            CrashPoint::CheckpointAfterWrite => "checkpoint-after-write",
             CrashPoint::BlockDataBeforeWrite => "block-data-before-write",
             CrashPoint::BlockDataAfterWrite => "block-data-after-write",
             CrashPoint::TrieBeforeWrite => "trie-before-write",
@@ -106,6 +119,10 @@ impl CrashPoint {
             CrashPoint::AnchorAfterWrite => "anchor-after-write",
             CrashPoint::FlushedUptoBeforeWrite => "flushed-upto-before-write",
             CrashPoint::FlushedUptoAfterWrite => "flushed-upto-after-write",
+            CrashPoint::CanonicalStageBeforeWrite => "canonical-stage-before-write",
+            CrashPoint::CanonicalStageAfterWrite => "canonical-stage-after-write",
+            CrashPoint::CanonicalDiscardBeforeWrite => "canonical-discard-before-write",
+            CrashPoint::CanonicalDiscardAfterWrite => "canonical-discard-after-write",
         }
     }
 

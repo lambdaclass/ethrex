@@ -1948,8 +1948,9 @@ async fn a_block_that_is_not_canonical_any_more_is_imported_as_any_other() {
     assert_eq!(canonical, Some(incomplete.hash()));
 }
 
-/// The chain can get to the height of a block in another way while the importer has it. If the block
-/// isn't published in the end, or the node stops before that, the canonical one stays as it was.
+/// A competing writer must wait for the importer to publish or undo its speculative
+/// state. After failure or cancellation the other block must be executable and keep
+/// its own fee configuration, even if the importer already persisted metadata.
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn a_block_that_is_not_published_does_not_change_the_canonical_one() {
     let chain = build_chain(2).await;
@@ -2011,28 +2012,61 @@ async fn a_block_that_is_not_published_does_not_change_the_canonical_one() {
             let updated = node.store.forkchoice_update(vec![], 1, head, None, None);
             updated.await.unwrap();
         }
-        import_block(&node.blockchain, &node.store, canonical.clone()).await;
-        let fork_choice = match failure {
-            Failure::NodeStops => Some(node.store.lock_fcu().await),
-            _ => None,
-        };
-        writes.unblock().await;
-        if failure == Failure::NodeStops {
-            let is_stored = async {
-                while node.block_signature(&replacement).await.is_none() {
-                    tokio::time::sleep(Duration::from_millis(1)).await;
-                }
+        // Use the same exclusion as a competing L1 fetch. A direct pipeline
+        // call here would bypass the lock and execute on a speculative sibling.
+        {
+            // Drop the pending probe at the end of select: after success the
+            // importer reacquires this lock to inspect the next queue entry.
+            tokio::select! {
+                biased;
+                result = node.store.lock_l2_publication() => panic!("publication was not serialized: {result:?}"),
+                () = tokio::task::yield_now() => {}
+            }
+            let fork_choice = match failure {
+                Failure::NodeStops => Some(node.store.lock_fcu().await),
+                _ => None,
             };
-            tokio::time::timeout(Duration::from_secs(60), is_stored)
-                .await
-                .expect("it isn't stored before the fork choice");
-            importing.abort();
-            assert!(importing.await.unwrap_err().is_cancelled());
-        } else {
-            let imported = importing.await.unwrap();
-            assert_eq!(imported.is_ok(), failure == Failure::None, "{failure:?}");
+            writes.unblock().await;
+            if failure == Failure::NodeStops {
+                let is_stored = async {
+                    while node.block_signature(&replacement).await.is_none() {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                };
+                tokio::time::timeout(Duration::from_secs(60), is_stored)
+                    .await
+                    .expect("it isn't stored before the fork choice");
+                importing.abort();
+                assert!(importing.await.unwrap_err().is_cancelled());
+            } else {
+                let imported = tokio::time::timeout(Duration::from_secs(30), importing)
+                    .await
+                    .expect("importer did not finish")
+                    .unwrap();
+                assert_eq!(imported.is_ok(), failure == Failure::None, "{failure:?}");
+            }
+            drop(fork_choice);
+            let publication =
+                tokio::time::timeout(Duration::from_secs(10), node.store.lock_l2_publication())
+                    .await
+                    .expect("publication lock was not released")
+                    .unwrap();
+            if failure == Failure::None {
+                assert_eq!(
+                    node.store.get_canonical_block_hash_sync(2).unwrap(),
+                    Some(replacement.hash())
+                );
+            } else {
+                assert_eq!(node.head(), 1, "{failure:?}");
+                assert_eq!(
+                    node.store.inline_merkle_v2_head_block().unwrap().1,
+                    chain[0].hash(),
+                    "{failure:?}"
+                );
+                import_block(&node.blockchain, &node.store, canonical.clone()).await;
+            }
+            drop(publication);
         }
-        drop(fork_choice);
         node.store.flush_block_data_for_test().unwrap();
         drop((node, database));
 

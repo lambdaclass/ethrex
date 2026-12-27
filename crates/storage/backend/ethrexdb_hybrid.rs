@@ -498,6 +498,10 @@ fn remove_pivot_recovery_files(
     fsync_dir(dir)
 }
 
+/// How long [`safe_remove_prev_state_backup`] waits for somebody else's lock.
+#[cfg(unix)]
+const PREV_STATE_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// Safely removes an orphaned or superseded `ethrexdb.dat.prev` backup only after proving it is a
 /// non-symlinked regular file (not an active same-process `LOCK` inode) and either matches
 /// `expected_self_inode` (our own live active state hard link whose `flock` is held by this
@@ -530,12 +534,19 @@ fn safe_remove_prev_state_backup(
         #[cfg(unix)]
         {
             use rustix::fs::{FlockOperation, flock};
-            flock(&f, FlockOperation::NonBlockingLockExclusive).map_err(|e| {
-                StoreError::Custom(format!(
-                    "refusing to remove actively locked file at previous state backup {}: {e}",
-                    prev_path.display()
-                ))
-            })?;
+            // Something may hold the lock for a moment: a read-only mount that inspects the
+            // datadir, or a process that is just being spawned and inherited our own descriptor.
+            // That must not fail the last step of a snap sync.
+            let started = std::time::Instant::now();
+            while let Err(e) = flock(&f, FlockOperation::NonBlockingLockExclusive) {
+                if e != rustix::io::Errno::WOULDBLOCK || started.elapsed() > PREV_STATE_LOCK_WAIT {
+                    return Err(StoreError::Custom(format!(
+                        "refusing to remove actively locked file at previous state backup {}: {e}",
+                        prev_path.display()
+                    )));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
         }
         if meta.len() >= 8 {
             use std::io::Read as _;
@@ -6265,13 +6276,23 @@ fn canonical_ancestor_above(
     mut hash: ethrex_common::H256,
     durable: u64,
 ) -> Result<Option<u64>, StoreError> {
+    // Rows above the head may be staged for a publication, and are not canonical.
+    let head = view
+        .get(
+            CHAIN_DATA,
+            &chain_data_key(ChainDataIndex::LatestBlockNumber),
+        )?
+        .map(decode_block_number)
+        .transpose()?;
     while number > durable {
-        let canonical = view
-            .get(CANONICAL_BLOCK_HASHES, &number.to_le_bytes())?
-            .map(|bytes| ethrex_common::H256::decode(&bytes))
-            .transpose()?;
-        if canonical == Some(hash) {
-            return Ok(Some(number));
+        if head.is_some_and(|head| number <= head) {
+            let canonical = view
+                .get(CANONICAL_BLOCK_HASHES, &number.to_le_bytes())?
+                .map(|bytes| ethrex_common::H256::decode(&bytes))
+                .transpose()?;
+            if canonical == Some(hash) {
+                return Ok(Some(number));
+            }
         }
         let Some(header_bytes) = view.get(HEADERS, &hash.encode_to_vec())? else {
             return Ok(None);
@@ -6445,6 +6466,9 @@ pub struct EthrexDbHybridBackend<H: ChainHistoryStore = EthrexDbChainHistory> {
     /// backends. Declared LAST so `history` and `state_store` close BEFORE the OS lock is
     /// released, and propagated to escaping read views, read-only handles, and staging sessions.
     _datadir_lock: Option<Arc<dyn std::any::Any + Send + Sync>>,
+    /// The last block this process appended to the L2 journal. Only this one can be dropped from
+    /// it again, and only until it is canonical.
+    last_journaled: Mutex<Option<BlockId>>,
 }
 
 impl<H: ChainHistoryStore> Drop for EthrexDbHybridBackend<H> {
@@ -6953,6 +6977,7 @@ impl EthrexDbHybridBackend<HistorySnapshot> {
             #[cfg(any(test, feature = "testing"))]
             state_snapshots_opened: AtomicU64::new(0),
             _datadir_lock: Some(datadir_lock),
+            last_journaled: Mutex::new(None),
         })
     }
 }
@@ -8339,6 +8364,7 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
             #[cfg(any(test, feature = "testing"))]
             state_snapshots_opened: AtomicU64::new(0),
             _datadir_lock: None,
+            last_journaled: Mutex::new(None),
         })
     }
 
@@ -8520,7 +8546,13 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
             )));
         }
         self.check_rollback_keeps_checkpoint_target(parent_block_number, parent_block_hash)?;
-        let rolled = store.rollback_to_block(expected_parent).map_err(|e| {
+        let rolled = if store.block_journal().is_some() {
+            self.check_rollback_keeps_journaled_blocks(store, parent_block_number)?;
+            store.rollback_l2_to_block(expected_parent)
+        } else {
+            store.rollback_to_block(expected_parent)
+        }
+        .map_err(|e| {
             StoreError::Custom(format!(
                 "ethrexdb v2 parent mismatch (db head={} blk={} hash={}; requested={} blk={} hash={}): {e}",
                 current_head.state_root,
@@ -8540,6 +8572,44 @@ impl<H: ChainHistoryStore> EthrexDbHybridBackend<H> {
             "Rolled back ethrexdb v2 head to common ancestor for reorg"
         );
         Ok(rolled)
+    }
+
+    /// Fails if going back to block `target_number` would drop a block from the L2 journal that
+    /// may have been acknowledged. EthrexDB's own rollback drops whatever is above the target.
+    ///
+    /// The only one that wasn't for sure is the last one, if this process appended it and it isn't
+    /// canonical. A block found in the journal at startup is not: it may have been published right
+    /// before a crash, so failing to replay it must not lose it.
+    fn check_rollback_keeps_journaled_blocks(
+        &self,
+        store: &EthrexStateStore,
+        target_number: u64,
+    ) -> Result<(), StoreError> {
+        let Some(tip) = store.block_journal().and_then(|journal| journal.head()) else {
+            return Ok(());
+        };
+        if tip.number <= target_number {
+            return Ok(());
+        }
+        let last_journaled = *self
+            .last_journaled
+            .lock()
+            .map_err(|_| StoreError::LockError)?;
+        let is_only_block_above = tip.number == target_number.saturating_add(1);
+        let is_canonical = self
+            .history
+            .begin_read()?
+            .get(CANONICAL_BLOCK_HASHES, &tip.number.to_le_bytes())?
+            .map(|hash| ethrex_common::H256::decode(&hash))
+            .transpose()?
+            .is_some_and(|hash| hash.0 == tip.hash.0);
+        if is_only_block_above && !is_canonical && last_journaled == Some(tip) {
+            return Ok(());
+        }
+        Err(StoreError::Custom(format!(
+            "rolling back to block {target_number} would drop blocks up to {} ({}) from the L2 journal, and they may have been published",
+            tip.number, tip.hash
+        )))
     }
 
     /// Takes the branch lock, unless this thread holds it, when making the parent the head
@@ -14352,6 +14422,37 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
             })
             .collect()
     }
+    fn rewind_l2_journal(
+        &self,
+        header: &ethrex_common::types::BlockHeader,
+        apply: bool,
+    ) -> Result<(), StoreError> {
+        let _branch = self.v2_branch_lock.lock_unless_held()?;
+        let store = self.state_store();
+        let target = BlockId {
+            number: header.number,
+            hash: H256(header.hash().0),
+            state_root: H256(header.state_root.0),
+        };
+        self.check_rollback_keeps_checkpoint_target(header.number, header.hash())?;
+        let journal = store
+            .block_journal()
+            .ok_or_else(|| StoreError::Custom("missing L2 journal".into()))?;
+        journal
+            .validate_rollback_target(target)
+            .map_err(map_db_err)?;
+        if apply {
+            // The adapter validates the native ring first, then syncs a rollback record
+            // before it removes any overlays. Repeating the same target is idempotent.
+            store.rollback_l2_to_block(target).map_err(map_db_err)?;
+            *self
+                .last_journaled
+                .lock()
+                .map_err(|_| StoreError::LockError)? = None;
+        }
+        Ok(())
+    }
+
     fn l2_journal_enabled(&self) -> bool {
         self.state_store().block_journal().is_some()
     }
@@ -14377,7 +14478,12 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
         }
         journal
             .append_block(head, H256(header.parent_hash.0), payload)
-            .map_err(map_db_err)
+            .map_err(map_db_err)?;
+        *self
+            .last_journaled
+            .lock()
+            .map_err(|_| StoreError::LockError)? = Some(head);
+        Ok(())
     }
 
     #[inline]
@@ -14494,13 +14600,20 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
                 "ethrexdb v2 rollback of block {block_number} ({block_hash:#x}) conflicts with in-flight EthrexDB checkpoint at block {target_number} ({target_hash:#x})"
             )));
         }
-        store
-            .rollback_if_head(BlockId {
-                number: block_number,
-                hash: H256(block_hash.0),
-                state_root: H256(state_root.0),
-            })
-            .map_err(map_db_err)
+        let expected_head = BlockId {
+            number: block_number,
+            hash: H256(block_hash.0),
+            state_root: H256(state_root.0),
+        };
+        if store.block_journal().is_none() {
+            return store.rollback_if_head(expected_head).map_err(map_db_err);
+        }
+        // Blocks are committed under the branch lock too, so the head can't move in between.
+        if store.database().head_block() != expected_head {
+            return Ok(false);
+        }
+        self.check_rollback_keeps_journaled_blocks(&store, block_number.saturating_sub(1))?;
+        store.rollback_l2(1).map(|_| true).map_err(map_db_err)
     }
 
     fn rollback_inline_merkle_v2_to_block(
@@ -14719,6 +14832,46 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
             slab.scrub_all().map_err(map_db_err)?;
         }
         Ok(())
+    }
+
+    fn verify_live_account_code(&self) -> Result<(), StoreError> {
+        let existing_store = self.state_store();
+        let mut seen = std::collections::HashSet::new();
+        // A structurally valid slab can still lack code referenced by a live account.
+        // Read through the normal fallback for contracts stored in chain history.
+        let snapshot = existing_store
+            .database()
+            .begin_read(At::Head)
+            .map_err(map_db_err)?;
+        let view = self.begin_read()?;
+        let mut failure = None;
+        snapshot
+            .visit_live_accounts(|account, state| {
+                if failure.is_none()
+                    && state.code_hash != ethrexdb::EMPTY_KECCAK_HASH
+                    && seen.insert(state.code_hash.0)
+                {
+                    let hash = ethrex_common::H256(state.code_hash.0);
+                    failure = (|| {
+                        let raw = view.get(ACCOUNT_CODES, hash.as_bytes())?.ok_or_else(|| {
+                            StoreError::Custom(format!(
+                                "account {account:?} missing code {hash:#x}"
+                            ))
+                        })?;
+                        let code = crate::store::decode_code_slice(&hash, &raw)?;
+                        if ethrex_crypto::keccak::keccak_hash(code.code()) != hash.0 {
+                            return Err(StoreError::Custom(format!(
+                                "invalid bytecode for {hash:#x}"
+                            )));
+                        }
+                        Ok(())
+                    })()
+                    .err();
+                }
+                Ok(())
+            })
+            .map_err(map_db_err)?;
+        failure.map_or(Ok(()), Err)
     }
 
     fn rollback_pending_pivot_installation(&self) -> Result<(), StoreError> {
@@ -22643,6 +22796,28 @@ mod tests {
             .expect("typed reads supported")
             .expect("read updated slot");
         assert_eq!(got_slot, Some(new_slot_val));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn removing_the_previous_state_waits_for_a_short_lock_only() {
+        use rustix::fs::{FlockOperation, flock};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ethrexdb.dat.prev");
+        std::fs::write(&path, [0u8; 64]).unwrap();
+        let holder = std::fs::File::open(&path).unwrap();
+        flock(&holder, FlockOperation::LockShared).unwrap();
+        safe_remove_prev_state_backup(&path, None).unwrap_err();
+        assert!(path.exists());
+
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(PREV_STATE_LOCK_WAIT / 5);
+            drop(holder);
+        });
+        safe_remove_prev_state_backup(&path, None).unwrap();
+        assert!(!path.exists());
+        release.join().unwrap();
     }
 
     #[test]

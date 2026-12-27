@@ -55,7 +55,7 @@ use ethrex_rpc::{
     clients::eth::{EthClient, Overrides},
     types::block_identifier::{BlockIdentifier, BlockTag},
 };
-use ethrex_storage::{DB_COMMIT_THRESHOLD, DatadirLock, EngineType, Store};
+use ethrex_storage::{DatadirLock, EngineType, Store};
 use ethrex_storage_rollup::StoreRollup;
 use ethrex_vm::BlockExecutionResult;
 use serde::Serialize;
@@ -545,16 +545,17 @@ impl L1Committer {
         }
 
         if !self.load_batch_checkpoint(committed.number, &head).await? {
-            self.current_checkpoint_store = if self.store.has_block_state(&head)?
-                && (!self.store.is_inline_merkle_v2()
-                    || self.store.get_latest_block_number()? == head.number)
-            {
-                self.publish_batch_checkpoint(committed.number, &self.store, &head)
-                    .await?
-            } else {
-                self.regenerate_batch_checkpoint(committed.number, &head)
-                    .await?
-            };
+            // EthrexDB doesn't copy a database into its own directory, which is where the node has
+            // the checkpoints, and a copy has the state of the head only, which can change at any
+            // time. So the main store is never copied then.
+            self.current_checkpoint_store =
+                if !self.store.is_inline_merkle_v2() && self.store.has_block_state(&head)? {
+                    self.publish_batch_checkpoint(committed.number, &self.store, &head)
+                        .await?
+                } else {
+                    self.regenerate_batch_checkpoint(committed.number, &head)
+                        .await?
+                };
         }
         Ok(Some(head))
     }
@@ -945,34 +946,15 @@ impl L1Committer {
             )
             .await?;
 
-            // Update blockchain with the block's fee config
-            let BlockchainType::L2(l2_config) = &one_time_checkpoint_blockchain.options.r#type
-            else {
-                return Err(ChainError::WitnessGeneration(
-                    "Invalid blockchain type. Expected L2.".to_string(),
-                ))?;
-            };
-
-            {
-                let mut fee_config_guard = l2_config.fee_config.write().map_err(|_poison_err| {
-                    ChainError::WitnessGeneration("Fee config lock was poisoned.".to_string())
-                })?;
-
-                *fee_config_guard = fee_config;
-            }
-
             // There can be lots of blocks, and the states of the ones before are not needed again.
-            one_time_checkpoint_blockchain.add_block_pipeline_bounded(
+            execute_as_head(
+                one_time_checkpoint_store,
+                &one_time_checkpoint_blockchain,
                 block,
-                None,
-                DB_COMMIT_THRESHOLD,
-            )?;
-        }
-
-        let canonical_blocks = (batch.first_block..).zip(block_hashes).collect();
-        one_time_checkpoint_store
-            .forkchoice_update(canonical_blocks, head.number, head.hash(), None, None)
+                fee_config,
+            )
             .await?;
+        }
 
         Ok(())
     }
@@ -1095,6 +1077,7 @@ impl L1Committer {
             batch,
         } = prepared;
 
+        let _publication = self.store.lock_l2_publication().await?;
         // The main store's chain can have changed since the blocks were read. A sealed batch
         // is not produced again, so don't seal one that can't be committed.
         self.ensure_canonical(&batch, &head).await?;
@@ -1580,21 +1563,16 @@ impl L1Committer {
             let (_one_time_checkpoint_dir, witness_store, one_time_checkpoint_blockchain) =
                 self.generate_one_time_checkpoint(batch.number).await?;
 
-            // Inline proofs read the exact parent state of every block in the batch.
-            // Materialize intermediate parents only on the disposable copy.
             if witness_store.is_inline_merkle_v2() {
-                for (block, fee) in blocks
-                    .iter()
-                    .zip(&fee_configs)
-                    .take(blocks.len().saturating_sub(1))
-                {
-                    one_time_checkpoint_blockchain.add_l2_block(block.clone(), *fee)?;
-                }
+                one_time_checkpoint_blockchain
+                    .generate_l2_checkpoint_witness(&blocks, &fee_configs)
+                    .await
+            } else {
+                one_time_checkpoint_blockchain
+                    .generate_witness_for_blocks_with_fee_configs(&blocks, Some(&fee_configs))
+                    .await
             }
-            one_time_checkpoint_blockchain
-                .generate_witness_for_blocks_with_fee_configs(&blocks, Some(&fee_configs))
-                .await
-                .map_err(CommitterError::FailedToGenerateBatchWitness)?
+            .map_err(CommitterError::FailedToGenerateBatchWitness)?
         };
 
         // We still need to differentiate the validium case because for validium
@@ -1698,10 +1676,7 @@ impl L1Committer {
                     &self.rollup_store,
                 )
                 .await?;
-                chain.add_l2_block(block, fee)?;
-                store
-                    .forkchoice_update(vec![(number, hash)], number, hash, None, None)
-                    .await?;
+                execute_as_head(&store, &chain, block, fee).await?;
             }
             verify_checkpoint_head(&store, head).await?;
             return Ok((store, chain));
@@ -2403,6 +2378,26 @@ fn checkpoint_error(batch_dir: &Path, e: std::io::Error) -> CommitterError {
     CommitterError::FailedToCreateCheckpoint(format!("{}: {e}", batch_dir.display()))
 }
 
+/// Executes a block that follows the store's head, with the fee config it was produced with, and
+/// makes it the canonical head.
+///
+/// It is what to execute a chain of any length with. EthrexDB keeps the state of a limited number
+/// of blocks in memory, and only writes the ones of canonical blocks to disk: executing them all
+/// before a single forkchoice update runs out of room.
+async fn execute_as_head(
+    store: &Store,
+    blockchain: &Blockchain,
+    block: Block,
+    fee_config: FeeConfig,
+) -> Result<(), CommitterError> {
+    let (number, hash) = (block.header.number, block.hash());
+    blockchain.add_l2_block(block, fee_config)?;
+    store
+        .forkchoice_update(vec![(number, hash)], number, hash, None, None)
+        .await?;
+    Ok(())
+}
+
 /// Regenerates state by re-applying blocks from the last known state root.
 ///
 /// Since the path-based feature was added, the database stores the state 128
@@ -2544,6 +2539,7 @@ pub(crate) mod tests {
     };
     use ethrex_l2_rpc::signer::{LocalSigner, Signable};
     use ethrex_rpc::{clients::EthClientError, types::block::RpcBlock};
+    use ethrex_storage::DB_COMMIT_THRESHOLD;
     use ethrex_storage_rollup::EngineTypeRollup;
     use secp256k1::SecretKey;
     use serde_json::{Value as JsonValue, json};
@@ -3718,6 +3714,157 @@ pub(crate) mod tests {
             h.assert_holds_batch(&reopened, &batch).await;
             assert_eq!(h.checkpoints(), ["checkpoint_batch_1/generation_1"]);
             assert_eq!(h.store().get_latest_block_number().unwrap(), 8);
+        }
+
+        /// The node has the checkpoints in the directory of the main store.
+        #[tokio::test]
+        async fn checkpoint_of_the_head_is_created_in_the_directory_of_the_main_store() {
+            let mut h = harness().await;
+            h.committer.checkpoints_dir = h.store().get_store_directory().unwrap();
+            h.build_blocks(3).await;
+            let batch = h.batch(1, 1, 3);
+
+            h.ensure_checkpoint_for(&batch).await.unwrap();
+
+            let reopened = h.reopen_current_checkpoint().await;
+            h.assert_holds_batch(&reopened, &batch).await;
+        }
+
+        /// More blocks than the ones EthrexDB keeps in memory have to be executed at once if the
+        /// last checkpoint is that old.
+        #[tokio::test]
+        async fn checkpoint_is_rebuilt_from_more_blocks_than_the_ones_kept_in_memory() {
+            let mut h = harness().await;
+            let window = u64::try_from(h.store().inline_merkle_v2_rollback_window()).unwrap();
+            let last_block = window + 45;
+            h.build_blocks(last_block + 10).await;
+            let batch = h.batch(1, 1, last_block);
+
+            h.ensure_checkpoint_for(&batch).await.unwrap();
+
+            let reopened = h.reopen_current_checkpoint().await;
+            h.assert_holds_batch(&reopened, &batch).await;
+        }
+
+        #[tokio::test]
+        async fn prover_witness_spans_the_native_rollback_window() {
+            let mut h = harness().await;
+            let end = u64::try_from(h.store().inline_merkle_v2_rollback_window()).unwrap() + 5;
+            h.build_blocks(end).await;
+            let batch = h.batch(1, 1, end);
+            let head = h.header(end).clone();
+            let input = h
+                .committer
+                .generate_batch_prover_input(&batch, &head)
+                .await
+                .unwrap();
+            assert_eq!(input.blocks.last().unwrap().hash(), head.hash());
+            assert_eq!(input.blocks.len(), usize::try_from(end).unwrap());
+        }
+
+        /// Checkpoints, and a clean shutdown, leave the latest blocks unsealed. The node executes
+        /// them again when it starts, and then creates the journal.
+        #[tokio::test]
+        async fn l2_journal_can_be_created_on_a_chain_with_blocks() {
+            let mut h = harness().await;
+            h.build_blocks(4).await;
+            let dir = tempfile::tempdir().unwrap();
+            let journal = dir.path().join("ethrexdb.journal");
+            let open = || async {
+                let mut store = Store::new(dir.path(), EngineType::EthrexDbPureRust).unwrap();
+                let genesis = h.committer.genesis.clone();
+                store.add_initial_state(genesis).await.unwrap();
+                let chain = Arc::new(Blockchain::new(store.clone(), h.builder.options.clone()));
+                regenerate_state(&store, h.rollup_store(), &chain, None)
+                    .await
+                    .unwrap();
+                (store, chain)
+            };
+            {
+                let (store, chain) = open().await;
+                for number in 1..=3 {
+                    let block = h.block(number).await;
+                    execute_as_head(&store, &chain, block, FeeConfig::default())
+                        .await
+                        .unwrap();
+                }
+                drop(chain);
+                store.shutdown().await.unwrap();
+            }
+            {
+                let (store, chain) = open().await;
+                let durable = store.inline_merkle_v2_durable_head_block().unwrap();
+                assert!(durable.0 < 3, "the shutdown has to leave blocks unsealed");
+
+                // The head has to be sealed, and only a canonical one can.
+                let block = h.block(4).await;
+                chain
+                    .add_l2_block(block.clone(), FeeConfig::default())
+                    .unwrap();
+                assert!(store.attach_l2_journal(&journal, true).is_err());
+                assert!(!journal.exists());
+                store
+                    .rollback_inline_merkle_v2_if_head(4, block.hash(), block.header.state_root)
+                    .unwrap();
+
+                assert!(store.attach_l2_journal(&journal, true).unwrap().is_empty());
+                let durable = store.inline_merkle_v2_durable_head_block().unwrap();
+                assert_eq!((durable.0, durable.1), (3, h.header(3).hash()));
+
+                // Journaled, but the node stops before it is canonical.
+                chain
+                    .add_l2_block(block.clone(), FeeConfig::default())
+                    .unwrap();
+                store
+                    .append_l2_journal(&block.header, &block.encode_to_vec())
+                    .unwrap();
+                drop(chain);
+                store.shutdown().await.unwrap();
+            }
+            let (store, chain) = open().await;
+            // `create` can stay set.
+            let blocks = store.attach_l2_journal(&journal, true).unwrap();
+            assert_eq!(blocks, [h.block(4).await]);
+            for block in blocks {
+                execute_as_head(&store, &chain, block, FeeConfig::default())
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(store.get_latest_block_number().unwrap(), 4);
+        }
+
+        /// A block in the journal may have been published right before a crash, so nothing that
+        /// goes wrong while it is replayed can drop it.
+        #[tokio::test]
+        async fn a_replayed_block_is_not_dropped_from_the_l2_journal() {
+            let mut h = harness().await;
+            h.build_blocks(1).await;
+            let block = h.block(1).await;
+            let dir = tempfile::tempdir().unwrap();
+            let journal = dir.path().join("ethrexdb.journal");
+            for is_created in [true, false, false] {
+                let mut store = Store::new(dir.path(), EngineType::EthrexDbPureRust).unwrap();
+                let genesis = h.committer.genesis.clone();
+                store.add_initial_state(genesis).await.unwrap();
+                let chain = Blockchain::new(store.clone(), h.builder.options.clone());
+                let blocks = store.attach_l2_journal(&journal, is_created).unwrap();
+                assert_eq!(blocks.len(), usize::from(!is_created));
+                chain
+                    .add_l2_block(block.clone(), FeeConfig::default())
+                    .unwrap();
+                if is_created {
+                    store
+                        .append_l2_journal(&block.header, &block.encode_to_vec())
+                        .unwrap();
+                } else {
+                    let header = &block.header;
+                    store
+                        .rollback_inline_merkle_v2_if_head(1, block.hash(), header.state_root)
+                        .unwrap_err();
+                }
+                drop(chain);
+                store.shutdown().await.unwrap();
+            }
         }
 
         /// Builds blocks until the main store, which only keeps the latest states, doesn't have the

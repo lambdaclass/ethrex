@@ -1822,13 +1822,6 @@ pub async fn init_l1(
     // `migrate_datadir_if_needed` skip migrating an existing unsuffixed database).
     if !is_memory_datadir(&datadir) && opts.datadir != datadir && opts.datadir.exists() {
         let _base_migration_lock = crate::labs_self_heal::DatadirLock::try_acquire(&opts.datadir)?;
-        if ethrex_storage::inspect_datadir_layout(&datadir)?.has_rocksdb_files
-            || ethrex_storage::inspect_datadir_layout(&opts.datadir)?.has_rocksdb_files
-        {
-            return Err(eyre::eyre!(
-                "legacy RocksDB datadir is unsupported, use a fresh datadir"
-            ));
-        }
         migrate_datadir_if_needed_with_chain_id(
             &opts.datadir,
             &datadir,
@@ -2184,16 +2177,16 @@ pub async fn init_l1(
     };
 
     // Only for an accepted datadir: a refused one does not open, and a reset one is not kept.
-    if prepare_outcome == crate::labs_self_heal::DatadirPrepareOutcome::Ready {
-        if storage_policy.auto_detected_existing_backend {
-            info!(
-                datadir = %datadir.display(),
-                storage_backend = requested_backend,
-                syncmode = ?opts.syncmode,
-                dev = opts.dev,
-                "Auto-detected existing datadir storage backend without explicit --storage-backend; opening safely without reset"
-            );
-        }
+    if prepare_outcome == crate::labs_self_heal::DatadirPrepareOutcome::Ready
+        && storage_policy.auto_detected_existing_backend
+    {
+        info!(
+            datadir = %datadir.display(),
+            storage_backend = requested_backend,
+            syncmode = ?opts.syncmode,
+            dev = opts.dev,
+            "Auto-detected existing datadir storage backend without explicit --storage-backend; opening safely without reset"
+        );
     }
 
     // Verify sidecar persisted chain ID before opening the store; authoritative persisted
@@ -3054,6 +3047,11 @@ pub(crate) fn assess_legacy_datadir_migration_prelock(
     let dest_exists =
         ethrex_storage::verify_datadir_child_no_symlink(base_datadir, network_dir_name)?;
     if dest_exists {
+        if ethrex_storage::inspect_datadir_layout(network_datadir)?.has_rocksdb_files {
+            return Err(StoreError::Custom(
+                "legacy RocksDB datadir is unsupported, use a fresh datadir".into(),
+            ));
+        }
         match ethrex_storage::inspect_migrating_db_state(network_datadir)? {
             MigratingDbState::ValidDb | MigratingDbState::InterruptedTransition => {
                 // Destination either already holds a valid DB or has an active transition marker
@@ -3063,29 +3061,8 @@ pub(crate) fn assess_legacy_datadir_migration_prelock(
             MigratingDbState::Empty | MigratingDbState::IncompleteDestination => {}
         }
     }
-    match ethrex_storage::inspect_migrating_db_state(base_datadir)? {
-        MigratingDbState::Empty => return Ok(false),
-        MigratingDbState::InterruptedTransition => {
-            return Err(StoreError::Custom(format!(
-                "legacy base datadir {} has an interrupted transition marker (.ethrex_transition_in_progress); resolve it before migrating to {}",
-                base_datadir.display(),
-                network_datadir.display()
-            )));
-        }
-        MigratingDbState::IncompleteDestination => {
-            return Err(StoreError::Custom(format!(
-                "legacy base datadir {} contains metadata.json without initialized database files; remove the incomplete metadata or restore database files before restarting",
-                base_datadir.display()
-            )));
-        }
-        MigratingDbState::ValidDb => {}
-    }
-    if dest_exists {
-        return Err(StoreError::Custom(format!(
-            "ambiguous empty or incomplete migration destination {} exists alongside legacy database in {}; remove the empty/incomplete destination or finish migrating manually before restarting",
-            network_datadir.display(),
-            base_datadir.display()
-        )));
+    if no_migrate {
+        return Ok(false);
     }
     for entry in std::fs::read_dir(base_datadir).map_err(|e| {
         StoreError::Custom(format!(
@@ -3115,12 +3092,41 @@ pub(crate) fn assess_legacy_datadir_migration_prelock(
                     base_datadir.display()
                 )));
             }
-            if ft.is_dir() {
+            if ft.is_dir() && entry.path() != network_datadir {
                 return Ok(false);
             }
         }
     }
-    Ok(!no_migrate)
+    if ethrex_storage::inspect_datadir_layout(base_datadir)?.has_rocksdb_files {
+        return Err(StoreError::Custom(
+            "legacy RocksDB migration source is unsupported, use a fresh datadir".into(),
+        ));
+    }
+    match ethrex_storage::inspect_migrating_db_state(base_datadir)? {
+        MigratingDbState::Empty => return Ok(false),
+        MigratingDbState::InterruptedTransition => {
+            return Err(StoreError::Custom(format!(
+                "legacy base datadir {} has an interrupted transition marker (.ethrex_transition_in_progress); resolve it before migrating to {}",
+                base_datadir.display(),
+                network_datadir.display()
+            )));
+        }
+        MigratingDbState::IncompleteDestination => {
+            return Err(StoreError::Custom(format!(
+                "legacy base datadir {} contains metadata.json without initialized database files; remove the incomplete metadata or restore database files before restarting",
+                base_datadir.display()
+            )));
+        }
+        MigratingDbState::ValidDb => {}
+    }
+    if dest_exists {
+        return Err(StoreError::Custom(format!(
+            "ambiguous empty or incomplete migration destination {} exists alongside legacy database in {}; remove the empty/incomplete destination or finish migrating manually before restarting",
+            network_datadir.display(),
+            base_datadir.display()
+        )));
+    }
+    Ok(true)
 }
 
 /// Strictly read-only, fallible migration assessment shared between startup and `ethrex doctor`.
@@ -3770,6 +3776,9 @@ async fn regenerate_head_state_inner(
                     "EthrexDB startup replay failed; rewinding chain history canonical pointers to EthrexDB durable head so the CL can replay cleanly"
                 );
                 store.reconcile_v2_head_on_startup(true)?;
+                // If the replay failed in an unclear way, the databases agree again on disk, but
+                // this store would refuse to work with them.
+                store.check_writes_determinate()?;
                 return Ok(());
             }
             return Err(err.into());
@@ -4654,4 +4663,36 @@ mod tests {
             .collect();
         assert_eq!(names, ["node_config.json"]);
     }
+}
+
+#[cfg(test)]
+#[tokio::test]
+#[allow(clippy::unwrap_used)]
+async fn initialized_destination_takes_precedence_over_a_legacy_base() {
+    let base = tempfile::tempdir().unwrap();
+    let dest = base.path().join("mainnet");
+    let mut store =
+        ethrex_storage::Store::new(&dest, ethrex_storage::EngineType::EthrexDbPureRust).unwrap();
+    store.add_initial_state(Default::default()).await.unwrap();
+    store.shutdown().await.unwrap();
+    drop(store);
+    std::fs::write(base.path().join("CURRENT"), b"MANIFEST-000001\n").unwrap();
+    assert!(!assess_legacy_datadir_migration_prelock(base.path(), &dest, false).unwrap());
+}
+
+#[cfg(test)]
+#[test]
+#[allow(clippy::unwrap_used)]
+fn unrelated_legacy_base_does_not_shadow_selected_network() {
+    let base = tempfile::tempdir().unwrap();
+    let dest = base.path().join("mainnet");
+    let assess = |skip| assess_legacy_datadir_migration_prelock(base.path(), &dest, skip);
+    std::fs::write(base.path().join("CURRENT"), b"MANIFEST-000001\n").unwrap();
+    assert!(assess(false).is_err());
+    assert!(!assess(true).unwrap());
+    std::fs::create_dir(base.path().join("sepolia")).unwrap();
+    assert!(!assess(false).unwrap());
+    std::fs::create_dir(&dest).unwrap();
+    std::fs::write(dest.join("CURRENT"), b"MANIFEST-000001\n").unwrap();
+    assert!(assess(true).is_err());
 }

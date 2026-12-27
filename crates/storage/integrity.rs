@@ -443,12 +443,14 @@ fn check_backend(
         let (_, _, durable) = backend
             .inline_merkle_v2_durable_head_block()
             .ok_or_else(|| StoreError::Custom("missing durable EthrexDB head".into()))?;
+        if (opts.trie || opts.flat) && backend.verify_inline_merkle_v2()? != Some(durable) {
+            return Err(StoreError::Custom(
+                "EthrexDB verification disagrees with durable head".into(),
+            ));
+        }
         if opts.trie || opts.flat {
-            if backend.verify_inline_merkle_v2()? != Some(durable) {
-                return Err(StoreError::Custom(
-                    "EthrexDB verification disagrees with durable head".into(),
-                ));
-            }
+            backend.scrub_code_slab_on_disk()?;
+            backend.verify_live_account_code()?;
         }
         Some(durable)
     } else {

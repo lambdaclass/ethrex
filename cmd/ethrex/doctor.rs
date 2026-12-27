@@ -1317,13 +1317,14 @@ fn check_datadir(
                 exists: false,
                 size_bytes: None,
             });
-            if has_ethrexdb_state_file && !pending_pre_open_wipe {
-                if matches!(effective_backend, Some("ethrexdb-pure" | "ethrexdb")) {
-                    status = CheckStatus::Error;
-                    details.push(format!(
+            if has_ethrexdb_state_file
+                && !pending_pre_open_wipe
+                && matches!(effective_backend, Some("ethrexdb-pure" | "ethrexdb"))
+            {
+                status = CheckStatus::Error;
+                details.push(format!(
                         "pure-Rust chain_history/ missing beside existing {ETHREXDB_STATE_FILENAME}; startup will refuse to open"
                     ));
-                }
             }
         }
         Err(err) => {
@@ -2114,11 +2115,7 @@ Max open files            1024                 1048576              files     \n
                 json,
             });
             let report = serde_json::to_string(&report).unwrap();
-            assert_eq!(
-                report.contains("is kept and opened in place"),
-                false,
-                "{report}"
-            );
+            assert!(!report.contains("is kept and opened in place"), "{report}");
             assert_eq!(
                 report.contains("startup will refuse to open"),
                 !opens,

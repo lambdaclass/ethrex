@@ -4026,6 +4026,7 @@ dependencies = [
  "ethrex-storage-rollup",
  "ethrex-trie",
  "ethrex-vm",
+ "ethrexdb",
  "futures",
  "hex",
  "jsonwebtoken",

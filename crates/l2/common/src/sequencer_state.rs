@@ -98,11 +98,23 @@ pub struct SequencerState(Arc<Mutex<StateInner>>);
 struct StateInner {
     status: SequencerStatus,
     peer_work_allowed: bool,
+    production_paused: bool,
     /// How many [`PeerWork`]s exist.
     peer_work: usize,
 }
 
 impl SequencerState {
+    /// Keep the old status while retrying a failed L1 read, but never produce
+    /// another block while the leadership transfer is unresolved.
+    pub fn pause_production(&self) {
+        self.inner().production_paused = true;
+    }
+
+    pub fn can_produce(&self) -> bool {
+        let inner = self.inner();
+        inner.status == SequencerStatus::Sequencing && !inner.production_paused
+    }
+
     pub fn status(&self) -> SequencerStatus {
         self.inner().status
     }
@@ -112,6 +124,7 @@ impl SequencerState {
     pub fn new_status(&self, status: SequencerStatus) {
         let mut inner = self.inner();
         inner.status = status;
+        inner.production_paused = false;
         inner.peer_work_allowed = status != SequencerStatus::Sequencing;
     }
 
@@ -150,6 +163,7 @@ impl From<SequencerStatus> for SequencerState {
             status,
             peer_work_allowed: status != SequencerStatus::Sequencing,
             peer_work: 0,
+            production_paused: false,
         })))
     }
 }
