@@ -2064,6 +2064,7 @@ impl SnapFlatStaging {
     /// Flushes storage overlays BEFORE account overlays, durably fsyncs every unsynced active
     /// segment and shard directory in parallel, and only then atomically installs `manifest.bin`
     /// so a crash never observes verified roots pointing at unsynced segments.
+    #[cfg(test)]
     pub fn commit_manifest(
         &self,
         genesis_hash: H256,
@@ -2072,6 +2073,30 @@ impl SnapFlatStaging {
         pivot_hash: H256,
         pivot_state_root: H256,
         verified_storage_roots: &VerifiedStorageRoots,
+    ) -> Result<(), SyncError> {
+        self.commit_manifest_if(
+            genesis_hash,
+            accounts_complete,
+            pivot_number,
+            pivot_hash,
+            pivot_state_root,
+            verified_storage_roots,
+            || Ok(()),
+        )
+    }
+
+    /// [`Self::commit_manifest`], but keeps the previous manifest if `usable` fails right before
+    /// the new one would replace it, or if a file that the new one names is gone by then.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn commit_manifest_if(
+        &self,
+        genesis_hash: H256,
+        accounts_complete: bool,
+        pivot_number: u64,
+        pivot_hash: H256,
+        pivot_state_root: H256,
+        verified_storage_roots: &VerifiedStorageRoots,
+        usable: impl FnOnce() -> Result<(), SyncError>,
     ) -> Result<(), SyncError> {
         let _manifest_guard = self
             .manifest_lock
@@ -2355,6 +2380,11 @@ impl SnapFlatStaging {
         f.sync_data()
             .map_err(|e| io_err(format!("fsync manifest tmp: {e}")))?;
         drop(f);
+        for path in &active_paths {
+            fs::metadata(path)
+                .map_err(|e| io_err(format!("manifest names {}: {e}", path.display())))?;
+        }
+        usable()?;
         fs::rename(&tmp, &dst).map_err(|e| io_err(format!("rename manifest: {e}")))?;
         sync_dir(&self.root_dir)?;
         drop(_manifest_fd_guard);
@@ -7166,6 +7196,11 @@ impl StreamingV6BulkCoordinator {
             self.take_staging_error()
         })
         .await?
+    }
+
+    /// Where workers record the first failure of the staging area they run into.
+    pub(crate) fn staging_error(&self) -> Arc<Mutex<Option<SyncError>>> {
+        Arc::clone(&self.staging_err)
     }
 
     /// The first failure of the staging area a worker has run into so far, if any.
@@ -12538,6 +12573,37 @@ mod tests {
     use super::*;
     use ethrex_common::utils::keccak;
     use ethrex_trie::Trie;
+
+    /// A builder may fail, or find a file missing, while a manifest is being written.
+    #[test]
+    fn a_manifest_replaces_the_last_one_only_if_the_staging_area_is_usable() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("staging");
+        let staging = SnapFlatStaging::open_fresh(root.clone()).unwrap();
+        let account = |byte| (H256::repeat_byte(byte), make_account(1, 1));
+        let roots = VerifiedStorageRoots::default();
+        let manifest = || std::fs::read(root.join("manifest.bin")).unwrap();
+        let commit = |pivot, usable: fn() -> Result<(), SyncError>| {
+            let (genesis, root) = (H256::zero(), H256::zero());
+            staging.commit_manifest_if(genesis, true, pivot, H256::zero(), root, &roots, usable)
+        };
+        staging.write_account_batch(0, vec![account(0x01)]).unwrap();
+        commit(1, || Ok(())).unwrap();
+        let first = manifest();
+
+        staging.write_account_batch(0, vec![account(0x02)]).unwrap();
+        assert!(commit(2, || Err(SyncError::FlatStatePoisoned)).is_err());
+        assert_eq!(manifest(), first);
+
+        // Its open descriptor can still be synced.
+        staging.write_account_batch(1, vec![account(0x11)]).unwrap();
+        let run = staging.account_shards[1].read().unwrap().runs[0]
+            .path
+            .clone();
+        std::fs::remove_file(run).unwrap();
+        assert!(commit(3, || Ok(())).is_err());
+        assert_eq!(manifest(), first);
+    }
 
     /// Linux forgets a failed writeback once it was reported to a descriptor.
     #[test]
