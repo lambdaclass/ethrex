@@ -5470,7 +5470,16 @@ mod tests {
         wipe_upd.info = info(2, 10);
         wipe_upd.removed_storage = true;
         wipe_upd.added_storage.insert(hash(10), U256::from(999));
-        apply(&cache, block(1, 0, vec![wipe_upd], hash(100)));
+        // This test requires an uncontended try_view_at below. Enqueueing
+        // normally can leave a scheduled worker racing for the control lock
+        // even after settle() has drained its only entry.
+        {
+            let mut changes = block(1, 0, vec![wipe_upd], hash(100));
+            changes.generation = cache.generation();
+            let mut control = cache.control();
+            assert!(cache.push_queued(&mut control, changes));
+            cache.drain_queue(&mut control);
+        }
 
         // Old view is invalidated by epoch bump.
         assert_eq!(slot(&view0, 1, 10), None);
