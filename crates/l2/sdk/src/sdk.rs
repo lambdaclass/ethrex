@@ -1275,7 +1275,7 @@ pub async fn get_last_committed_batch_commitment(
     client: &EthClient,
     on_chain_proposer_address: Address,
 ) -> Result<LastCommittedBatch, EthClientError> {
-    let (number, hash) = committed_batch_tip(client, on_chain_proposer_address).await?;
+    let (number, hash, _) = committed_batch_tip(client, on_chain_proposer_address).await?;
     committed_batch_at(client, on_chain_proposer_address, number, hash).await
 }
 
@@ -1283,7 +1283,7 @@ pub async fn get_last_committed_batch_commitment(
 pub async fn committed_batch_tip(
     client: &EthClient,
     on_chain_proposer_address: Address,
-) -> Result<(u64, H256), EthClientError> {
+) -> Result<(u64, H256, u64), EthClientError> {
     let latest_block = client
         .get_block_by_number(BlockIdentifier::Tag(BlockTag::Latest), false)
         .await?;
@@ -1305,7 +1305,26 @@ pub async fn committed_batch_tip(
             EthClientError::Custom(format!("Last committed batch {number} is not a u64"))
         })?;
 
-    Ok((number, latest_block.hash))
+    Ok((number, latest_block.hash, latest_block.header.number))
+}
+
+/// The based proposer deletes commitments strictly below this batch.
+pub async fn verified_batch_at(
+    client: &EthClient,
+    proposer: Address,
+    hash: H256,
+) -> Result<u64, EthClientError> {
+    let response = client
+        .call(
+            proposer,
+            encode_calldata("lastVerifiedBatch()", &[])?.into(),
+            Overrides {
+                block: Some(BlockIdentifierOrHash::Hash(hash)),
+                ..Default::default()
+            },
+        )
+        .await?;
+    parse_u64_variable(&response)
 }
 
 /// Read an ancestor commitment from the same L1 view as the tip.

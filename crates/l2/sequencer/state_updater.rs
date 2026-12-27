@@ -224,7 +224,7 @@ impl StateUpdater {
         let lead_sequencer = self.update_trusted_sequencer().await?;
 
         let node_is_up_to_date =
-            if self.store.l2_journal_enabled() && current_state != SequencerStatus::Sequencing {
+            if self.store.is_inline_merkle_v2() && current_state != SequencerStatus::Sequencing {
                 let commitment = get_last_committed_batch_commitment(
                     &self.eth_client,
                     self.on_chain_proposer_address,

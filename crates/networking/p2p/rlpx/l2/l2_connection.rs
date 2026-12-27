@@ -1217,6 +1217,7 @@ async fn seal_queued_batches(
 ) -> Result<(), PeerConnectionError> {
     let _sealing = l2_state.batch_queue.sealing.lock().await;
     loop {
+        let _chain = storage.lock_l2_publication().await?;
         let Some(latest_stored_batch) = l2_state.store_rollup.get_batch_number().await? else {
             return Ok(());
         };
@@ -1243,7 +1244,6 @@ async fn seal_queued_batches(
             };
             (peer_work, msg.clone(), signer)
         };
-        let _chain = storage.lock_l2_publication().await?;
         let batch = msg.batch();
         match check_next_batch(storage, &l2_state.store_rollup, batch, latest_stored_batch).await? {
             NextBatch::MissingBlocks => {
