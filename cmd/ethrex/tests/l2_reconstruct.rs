@@ -350,6 +350,16 @@ async fn kill_branches() -> [(char, Vec<Block>); 2] {
     ]
 }
 
+/// As for an operator who asks for a journal until there is one, and then no longer sets the mode.
+#[cfg(unix)]
+fn creates_journal(dir: &Path) -> bool {
+    let journal = dir.join("ethrexdb.journal");
+    let mode = (!journal.exists()).then_some("create");
+    ethrex::l2::l2_journal_mode(mode, &journal)
+        .expect("journal mode")
+        .expect("a journal")
+}
+
 /// The head, which the ledger must allow. Its chain must be complete and on one branch, with
 /// the fee config of every block, and the sealed batches must be those of that chain.
 #[cfg(unix)]
@@ -421,8 +431,7 @@ async fn random_kill_child() {
     let branches = kill_branches().await;
     let ledger = Ledger::new(dir.join("ledger"));
     ledger.start();
-    let create = !dir.join("ethrexdb.journal").exists();
-    let node = journal_node(dir, create).await;
+    let node = journal_node(dir, creates_journal(dir)).await;
     let (_, store, sql) = &node;
     let (mut letter, mut head) = assert_l2_recovered(&node, &branches, &ledger).await;
     ledger.booted((letter, head));
@@ -513,7 +522,7 @@ async fn random_kills_keep_journal_history_and_sql_together() {
             }
         }
         stats.full_checks += 1;
-        let node = journal_node(&dir, !dir.join("ethrexdb.journal").exists()).await;
+        let node = journal_node(&dir, creates_journal(&dir)).await;
         let (letter, head) = assert_l2_recovered(&node, &branches, &ledger).await;
         let store = &node.1;
         if head > 0 {
