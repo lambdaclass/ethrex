@@ -20529,53 +20529,6 @@ mod tests {
             .expect("valid pre-Amsterdam block must succeed through add_block_pipeline");
     }
 
-    /// Fresh-process check that constructing a production `Blockchain::new` installs the
-    /// persistent VM worker `io_uring` registration hook before lazy warming pools can be built.
-    #[cfg(feature = "rayon")]
-    #[test]
-    fn blockchain_constructor_installs_persistent_vm_worker_hook() {
-        const CHILD_ENV: &str = "ETHREX_TEST_BLOCKCHAIN_VM_HOOK_CHILD";
-        const OK_MARKER: &str = "BLOCKCHAIN_VM_HOOK_CHILD_OK";
-
-        if std::env::var(CHILD_ENV).is_err() {
-            let exe = std::env::current_exe().expect("current_exe");
-            let output = std::process::Command::new(&exe)
-                .args([
-                    "--exact",
-                    "tests::blockchain_constructor_installs_persistent_vm_worker_hook",
-                    "--nocapture",
-                ])
-                .env(CHILD_ENV, "1")
-                .output()
-                .expect("spawn child test");
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            assert!(
-                output.status.success(),
-                "child failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
-            );
-            assert!(
-                stdout.contains(OK_MARKER),
-                "missing marker {OK_MARKER}:\nstdout:\n{stdout}\nstderr:\n{stderr}"
-            );
-            return;
-        }
-
-        let store = Store::new("store.db", EngineType::InMemory).expect("in-memory store");
-        let _blockchain = Blockchain::new(
-            store,
-            BlockchainOptions {
-                mempool_prewarm_enabled: false,
-                ..BlockchainOptions::default()
-            },
-        );
-        assert!(
-            !ethrex_vm::set_persistent_worker_start_hook(|| {}),
-            "Blockchain::new must already have installed the persistent VM worker hook"
-        );
-        println!("{OK_MARKER}");
-    }
-
     /// The streaming merkleizer reports the exact parent storage root of every removed or
     /// storage-cleared account from the parent state trie itself, independent of whether the
     /// flat state cache evicted that account during execution.

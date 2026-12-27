@@ -233,10 +233,10 @@ pub const BAL_MAX_REQUEST_HASHES: usize = 1024;
 // faster slots than this value makes that estimate wrong by the ratio, so the
 // new pivot lands short of the head and can be stale on arrival.
 //
-// Only overridable under `sync-test`, so a release binary cannot be talked into
+// Only overridable under `sync-test` and in unit tests, so a release binary cannot be talked into
 // a degraded sync by its environment.
 
-#[cfg(feature = "sync-test")]
+#[cfg(any(test, feature = "sync-test"))]
 #[allow(clippy::panic)]
 fn override_from_env<T: std::str::FromStr>(name: &str, default: T) -> T {
     match std::env::var(name) {
@@ -247,14 +247,14 @@ fn override_from_env<T: std::str::FromStr>(name: &str, default: T) -> T {
     }
 }
 
-#[cfg(feature = "sync-test")]
+#[cfg(any(test, feature = "sync-test"))]
 lazy_static::lazy_static! {
     pub static ref SNAP_LIMIT: usize = override_from_env("SNAP_LIMIT", SNAP_LIMIT_DEFAULT);
     pub static ref MIN_FULL_BLOCKS: u64 = override_from_env("MIN_FULL_BLOCKS", MIN_FULL_BLOCKS_DEFAULT);
     pub static ref SECONDS_PER_BLOCK: u64 = override_from_env("SECONDS_PER_BLOCK", SECONDS_PER_BLOCK_DEFAULT);
 }
 
-#[cfg(not(feature = "sync-test"))]
+#[cfg(not(any(test, feature = "sync-test")))]
 lazy_static::lazy_static! {
     pub static ref SNAP_LIMIT: usize = SNAP_LIMIT_DEFAULT;
     pub static ref MIN_FULL_BLOCKS: u64 = MIN_FULL_BLOCKS_DEFAULT;

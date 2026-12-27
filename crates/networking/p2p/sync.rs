@@ -869,6 +869,56 @@ pub(crate) fn snap_cycle_barrier(datadir: &Path) -> Arc<tokio::sync::RwLock<()>>
     )
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    /// Lets the first pivot expire before bulk storage starts on it.
+    pub(crate) static BULK_STORAGE_DELAY: std::time::Duration;
+}
+
+/// Kills the process with SIGKILL when a crash-recovery test asked for it at this `point`.
+#[cfg(test)]
+pub(crate) fn crash_point(point: &str) {
+    // Points that were passed, for the test to check.
+    if let Ok(path) = std::env::var("ETHREX_SNAP_POINT_LOG")
+        && let Ok(mut log) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+    {
+        let _ = std::io::Write::write_all(&mut log, format!("{point}\n").as_bytes());
+    }
+    if std::env::var("ETHREX_SNAP_CRASH_POINT").is_ok_and(|armed| armed == point) {
+        let pid = std::process::id().to_string();
+        let _ = std::process::Command::new("kill")
+            .args(["-KILL", &pid])
+            .status();
+        loop {
+            std::thread::park();
+        }
+    }
+}
+
+#[cfg(not(test))]
+#[inline(always)]
+pub(crate) fn crash_point(_point: &str) {}
+
+type SnapCycleGuard = Arc<tokio::sync::OwnedRwLockReadGuard<()>>;
+
+tokio::task_local! {
+    // Only the foreground heal inherits the overlap's guard. Detached blocking work clones it.
+    static HEAL_CYCLE_GUARD: SnapCycleGuard;
+}
+
+async fn snap_cycle_read(datadir: &Path) -> SnapCycleGuard {
+    let barrier = snap_cycle_barrier(datadir);
+    if let Ok(guard) = HEAL_CYCLE_GUARD.try_with(Arc::clone)
+        && Arc::ptr_eq(tokio::sync::OwnedRwLockReadGuard::rwlock(&guard), &barrier)
+    {
+        return guard;
+    }
+    Arc::new(barrier.read_owned().await)
+}
+
 /// Wait until all background builders and shard writers from any prior cycle on `datadir` exit.
 pub(crate) async fn wait_for_snap_cycle_barrier(datadir: &Path) {
     let barrier = snap_cycle_barrier(datadir);
@@ -2018,6 +2068,44 @@ pub enum SyncError {
 }
 
 impl SyncError {
+    /// Whether this comes from this machine, such as a full disk, and not from peers or the target.
+    /// [`Self::is_recoverable`] does not tell: a database error is worth another attempt too.
+    pub(crate) fn is_local_failure(&self) -> bool {
+        matches!(
+            self,
+            SyncError::Store(_)
+                | SyncError::FileSystem(_)
+                | SyncError::BytecodeFileError
+                | SyncError::FlatStatePoisoned
+                | SyncError::CorruptDB
+                | SyncError::JoinHandle(_)
+        )
+    }
+
+    /// Which of the errors of two concurrent tasks to report. One that must not be retried comes
+    /// first, then a failure of this machine, which neither another peer nor another target can
+    /// fix, then `first`.
+    pub(crate) fn more_severe(first: Self, second: Self) -> Self {
+        let severity = |error: &Self| (!error.is_recoverable(), error.is_local_failure());
+        if severity(&second) > severity(&first) {
+            second
+        } else {
+            first
+        }
+    }
+
+    /// The most severe error of `results`, if any. See [`Self::more_severe`].
+    pub(crate) fn worst(results: impl IntoIterator<Item = Result<(), Self>>) -> Result<(), Self> {
+        match results
+            .into_iter()
+            .filter_map(Result::err)
+            .reduce(Self::more_severe)
+        {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
+    }
+
     pub fn is_recoverable(&self) -> bool {
         // PeerHandler delegates to its own classification so that transient
         // peer/network errors retry while structural errors (dead actor,
