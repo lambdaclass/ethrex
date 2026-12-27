@@ -232,14 +232,13 @@ pub enum PendingHistoryPoll {
 
 /// Non-blocking bridge allowing Bulk Storage to run concurrently with `anchored_history`
 /// (`0..pivot` historical headers) while installing the complete [`AnchoredHistoryResult`]
-/// (hashes + verified contiguity metadata, P1-2) and waking the gated background bytecode
-/// downloader once headers arrive — or aborting Bulk Storage if header download fails.
+/// (hashes + verified contiguity metadata, P1-2) once headers arrive — or aborting Bulk Storage if
+/// header download fails.
 pub struct PendingHistoryBridge<'a> {
     rx: &'a mut Option<
         tokio::sync::oneshot::Receiver<crate::sync::snap_sync::AnchoredHistoryResult>,
     >,
     block_sync_state: &'a mut crate::sync::snap_sync::SnapBlockSyncState,
-    on_ready_gate: &'a mut Option<tokio::sync::oneshot::Sender<()>>,
     break_on_ready_if_proactive: bool,
     break_on_projected_overrun: bool,
 }
@@ -250,12 +249,10 @@ impl<'a> PendingHistoryBridge<'a> {
             tokio::sync::oneshot::Receiver<crate::sync::snap_sync::AnchoredHistoryResult>,
         >,
         block_sync_state: &'a mut crate::sync::snap_sync::SnapBlockSyncState,
-        on_ready_gate: &'a mut Option<tokio::sync::oneshot::Sender<()>>,
     ) -> Self {
         Self {
             rx,
             block_sync_state,
-            on_ready_gate,
             break_on_ready_if_proactive: false,
             break_on_projected_overrun: false,
         }
@@ -290,15 +287,11 @@ impl<'a> PendingHistoryBridge<'a> {
             Ok(hist) => {
                 self.block_sync_state.install_anchored_history(hist);
                 *self.rx = None;
-                if let Some(gate) = self.on_ready_gate.take() {
-                    let _ = gate.send(());
-                }
                 PendingHistoryPoll::JustCompleted
             }
             Err(tokio::sync::oneshot::error::TryRecvError::Empty) => PendingHistoryPoll::Pending,
             Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
                 *self.rx = None;
-                *self.on_ready_gate = None;
                 PendingHistoryPoll::Failed
             }
         }
@@ -1104,21 +1097,22 @@ impl ParallelFlatStorageWriters {
     /// [`SnapFlatStaging`]. The returned receiver resolves once they are published on disk, so the
     /// caller can keep dispatching downloads instead of waiting (used before handing quiescent
     /// byte-shards to [`StreamingV6BulkCoordinator`] for overlapped EthrexDB v6 building).
-    async fn begin_flush_shard(&self, shard: usize) -> Result<ShardFlushAck, SyncError> {
+    ///
+    /// Returns `None` if the writer is too far behind to take the request now.
+    fn try_begin_flush_shard(&self, shard: usize) -> Result<Option<ShardFlushAck>, SyncError> {
         let Some(Some(tx)) = self.senders.get(shard) else {
             return Err(SyncError::Snap(SnapError::InternalError(
                 "flat storage shard writer closed".into(),
             )));
         };
         let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
-        tx.send(FlatStorageWriterCmd::FlushAndAck(ack_tx))
-            .await
-            .map_err(|_| {
-                SyncError::Snap(SnapError::InternalError(
-                    "flat storage shard writer stopped".into(),
-                ))
-            })?;
-        Ok(ack_rx)
+        match tx.try_send(FlatStorageWriterCmd::FlushAndAck(ack_tx)) {
+            Ok(()) => Ok(Some(ack_rx)),
+            Err(mpsc::error::TrySendError::Full(_)) => Ok(None),
+            Err(mpsc::error::TrySendError::Closed(_)) => Err(SyncError::Snap(
+                SnapError::InternalError("flat storage shard writer stopped".into()),
+            )),
+        }
     }
 
     pub fn queue_depth(&self) -> usize {
@@ -2976,10 +2970,12 @@ pub async fn stream_storage_ranges_flat_with_cursor_and_history(
                 && let Some(cursor) = disk_cursor.as_deref()
             {
                 last_v6_quiescent_check = Instant::now();
+                let beside_writers = stream.builds_beside_writers();
                 let mut candidates: [Vec<u8>; SHARD_COUNT] = Default::default();
                 for b in 0..=u8::MAX {
                     let top = usize::from(b >> 4);
-                    if cursor.has_passed_byte_shard(b)
+                    let last_needed = if beside_writers { b } else { b | 0x0f };
+                    if cursor.has_passed_byte_shard(last_needed)
                         && !stream.is_byte_shard_submitted(b)
                         && !pending_v6_submissions.iter().any(|p| p.top_shard == top)
                         && let Some(bytes) = candidates.get_mut(top)
@@ -3000,8 +2996,9 @@ pub async fn stream_storage_ranges_flat_with_cursor_and_history(
                     }
                     for (top_shard, mut byte_shards) in candidates.into_iter().enumerate() {
                         byte_shards.retain(|&b| !busy.contains(b));
-                        if !byte_shards.is_empty() {
-                            let flushed = writers.begin_flush_shard(top_shard).await?;
+                        if !byte_shards.is_empty()
+                            && let Some(flushed) = writers.try_begin_flush_shard(top_shard)?
+                        {
                             pending_v6_submissions.push(PendingV6Submission {
                                 top_shard,
                                 byte_shards,
@@ -7645,17 +7642,12 @@ mod tests {
             ethrex_storage::EngineType::InMemory,
         )
         .unwrap();
-        // Ready path: populates block_hashes + contiguity metadata and fires gate.
+        // Ready path: populates block_hashes + contiguity metadata.
         let (tx, rx) = tokio::sync::oneshot::channel();
-        let (gate_tx, mut gate_rx) = tokio::sync::oneshot::channel();
         let mut opt_rx = Some(rx);
         let mut state = crate::sync::snap_sync::SnapBlockSyncState::new(store.clone());
-        let mut opt_gate = Some(gate_tx);
-        assert!(
-            PendingHistoryBridge::new(&mut opt_rx, &mut state, &mut opt_gate).poll_nonblocking()
-        );
+        assert!(PendingHistoryBridge::new(&mut opt_rx, &mut state).poll_nonblocking());
         assert!(state.block_hashes.is_empty());
-        assert!(gate_rx.try_recv().is_err());
 
         let h0 = H256::from_low_u64_be(0);
         let h1 = H256::from_low_u64_be(1);
@@ -7667,40 +7659,24 @@ mod tests {
             verified_contiguous: true,
         })
         .unwrap();
-        assert!(
-            PendingHistoryBridge::new(&mut opt_rx, &mut state, &mut opt_gate).poll_nonblocking()
-        );
+        assert!(PendingHistoryBridge::new(&mut opt_rx, &mut state).poll_nonblocking());
         assert_eq!(state.block_hashes, vec![h1]);
         assert_eq!(
             state.contiguity_metadata(),
             (Some((0, h0)), Some((1, h1)), Some((0, h0)), true)
         );
-        assert_eq!(gate_rx.try_recv(), Ok(()));
-        assert!(
-            PendingHistoryBridge::new(&mut opt_rx, &mut state, &mut opt_gate).poll_nonblocking()
-        );
+        assert!(PendingHistoryBridge::new(&mut opt_rx, &mut state).poll_nonblocking());
         assert!(opt_rx.is_none());
-        assert!(opt_gate.is_none());
 
-        // Failure path: closed sender drops gate without firing and returns `false`.
+        // Failure path: closed sender returns `false`.
         let (tx2, rx2) =
             tokio::sync::oneshot::channel::<crate::sync::snap_sync::AnchoredHistoryResult>();
         drop(tx2);
-        let (gate_tx2, mut gate_rx2) = tokio::sync::oneshot::channel();
         let mut opt_rx2 = Some(rx2);
         let mut state2 = crate::sync::snap_sync::SnapBlockSyncState::new(store);
-        let mut opt_gate2 = Some(gate_tx2);
-        assert!(
-            !PendingHistoryBridge::new(&mut opt_rx2, &mut state2, &mut opt_gate2)
-                .poll_nonblocking()
-        );
+        assert!(!PendingHistoryBridge::new(&mut opt_rx2, &mut state2).poll_nonblocking());
         assert!(opt_rx2.is_none());
-        assert!(opt_gate2.is_none());
         assert!(state2.block_hashes.is_empty());
-        assert!(matches!(
-            gate_rx2.try_recv(),
-            Err(tokio::sync::oneshot::error::TryRecvError::Closed)
-        ));
     }
 
     #[test]
@@ -7711,12 +7687,10 @@ mod tests {
         )
         .unwrap();
         let (tx, rx) = tokio::sync::oneshot::channel();
-        let (gate_tx, mut gate_rx) = tokio::sync::oneshot::channel();
         let mut opt_rx = Some(rx);
         let mut state = crate::sync::snap_sync::SnapBlockSyncState::new(store);
-        let mut opt_gate = Some(gate_tx);
 
-        let mut bridge = PendingHistoryBridge::new(&mut opt_rx, &mut state, &mut opt_gate)
+        let mut bridge = PendingHistoryBridge::new(&mut opt_rx, &mut state)
             .with_break_on_ready_if_proactive(true);
         assert!(bridge.break_on_ready_if_proactive());
         assert_eq!(bridge.poll_status(), PendingHistoryPoll::Pending);
@@ -7732,7 +7706,6 @@ mod tests {
         })
         .unwrap();
         assert_eq!(bridge.poll_status(), PendingHistoryPoll::JustCompleted);
-        assert_eq!(gate_rx.try_recv(), Ok(()));
         // Subsequent polls report AlreadyReady so proactive break triggers at most once.
         assert_eq!(bridge.poll_status(), PendingHistoryPoll::AlreadyReady);
     }

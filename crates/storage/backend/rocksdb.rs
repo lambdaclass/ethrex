@@ -3276,8 +3276,13 @@ impl RocksDBBackend {
             // 1 compaction max) and pace background flush/compaction writes to 32 MiB/s (~80x
             // live mainnet header/body/receipt archival rate) so LZ4 compactions do not steal
             // 6c/16c execution cores during block import.
+            //
+            // Snap sync writes tens of GB of headers and bytecodes through here, and at a fixed
+            // 32 MiB/s bytecodes hold it up. The auto-tuned limiter allows for that: after 10 s
+            // without demand it falls to 1/20 of its maximum, i.e. 32 MiB/s, and only sustained
+            // demand raises it from there, by 5% every 10 s.
             opts.set_max_background_jobs(2);
-            opts.set_ratelimiter(32 * 1024 * 1024, 100_000, 10);
+            opts.set_auto_tuned_ratelimiter(20 * 32 * 1024 * 1024, 100_000, 10);
         } else {
             // Scale background compaction/flush threads with available fast CPUs so low-core and
             // hybrid P/E-core hosts (e.g. Intel i7 NUCs) do not stall block execution behind 8 jobs.

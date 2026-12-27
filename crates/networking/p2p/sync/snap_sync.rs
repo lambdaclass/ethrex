@@ -4042,8 +4042,8 @@ async fn snap1_ethrexdb_direct_sync(
 
         // Do NOT block Bulk Storage waiting for `anchored_history` (`0..pivot` historical headers):
         // Bulk Storage writes strictly to isolated `snap1_flat_staging` (leaving incremental
-        // header persistence to `anchored_history` while keeping speculative bytecodes and state
-        // publication strictly gated until headers reach the anchor). We poll `history`
+        // header persistence to `anchored_history` while keeping state publication strictly gated
+        // until headers reach the anchor). We poll `history`
         // non-blockingly during storage/healing and unconditionally `await` `history` before any
         // `update_pivot`, first durable manifest on late completion, bytecode reconciliation,
         // pivot body fetch, or pivot activation.
@@ -4077,24 +4077,16 @@ async fn snap1_ethrexdb_direct_sync(
 
     // Detached speculative background bytecode downloader: bounded, cancellable, and never
     // blocks pivot refreshes or final activation on obsolete/abandoned-fork code hashes (P0-2).
-    // When `anchored_history` is still running concurrently with Bulk Storage, gate `bg_codes`
-    // behind `history_gate_rx` so zero speculative bytecode reads/writes touch `store` until
-    // headers reach the anchor, waking once headers complete.
+    // Starts while `anchored_history` may still be running: bytecodes are verified against their own
+    // hash, so an anchor that fails later leaves unused entries behind but never wrong ones.
     *METRICS.bytecode_download_start_time.lock().await = Some(SystemTime::now());
-    let (mut history_gate_tx, history_gate_rx) = if history.is_some() {
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        (Some(tx), Some(rx))
-    } else {
-        (None, None)
-    };
     let bg_codes = code_hash_collector
-        .spawn_background_download_gated(peers.clone(), store.clone(), true, history_gate_rx)
+        .spawn_background_download(peers.clone(), store.clone(), true)
         .await?;
 
     async fn await_pending_history_ready(
         history: &mut Option<tokio::sync::oneshot::Receiver<AnchoredHistoryResult>>,
         block_sync_state: &mut SnapBlockSyncState,
-        history_gate_tx: &mut Option<tokio::sync::oneshot::Sender<()>>,
         diagnostics: &Arc<tokio::sync::RwLock<super::SyncDiagnostics>>,
     ) -> Result<(), SyncError> {
         let Some(rx) = history.take() else {
@@ -4104,15 +4096,9 @@ async fn snap1_ethrexdb_direct_sync(
         match rx.await {
             Ok(hist) => {
                 block_sync_state.install_anchored_history(hist);
-                if let Some(gate) = history_gate_tx.take() {
-                    let _ = gate.send(());
-                }
                 Ok(())
             }
-            Err(_) => {
-                *history_gate_tx = None;
-                Err(SyncError::NoBlockHeaders)
-            }
+            Err(_) => Err(SyncError::NoBlockHeaders),
         }
     }
 
@@ -4167,7 +4153,6 @@ async fn snap1_ethrexdb_direct_sync(
             if let Err(err) = await_pending_history_ready(
                 &mut history,
                 block_sync_state,
-                &mut history_gate_tx,
                 diagnostics,
             )
             .await
@@ -4920,7 +4905,7 @@ async fn snap1_ethrexdb_direct_sync(
             replace_existing,
             initial_clean_empty,
             Some(
-                PendingHistoryBridge::new(&mut history, block_sync_state, &mut history_gate_tx)
+                PendingHistoryBridge::new(&mut history, block_sync_state)
                     .with_break_on_ready_if_proactive(
                         !proactive_refresh_attempted && !pivot_rotated_in_cycle,
                     )
@@ -5148,7 +5133,7 @@ async fn snap1_ethrexdb_direct_sync(
         let mut consecutive_zero_progress_bulk_rounds: u8 = 0;
         let mut heal_group_cursor: usize = 0;
         while !healing_done {
-            if !PendingHistoryBridge::new(&mut history, block_sync_state, &mut history_gate_tx)
+            if !PendingHistoryBridge::new(&mut history, block_sync_state)
                 .poll_nonblocking()
             {
                 let _ = bg_codes.cancel_and_drain().await;
@@ -5158,7 +5143,6 @@ async fn snap1_ethrexdb_direct_sync(
                 if let Err(err) = await_pending_history_ready(
                     &mut history,
                     block_sync_state,
-                    &mut history_gate_tx,
                     diagnostics,
                 )
                 .await
@@ -5707,7 +5691,6 @@ async fn snap1_ethrexdb_direct_sync(
     if let Err(err) = await_pending_history_ready(
         &mut history,
         block_sync_state,
-        &mut history_gate_tx,
         diagnostics,
     )
     .await
@@ -5763,7 +5746,7 @@ async fn snap1_ethrexdb_direct_sync(
         bg_verified_codes,
     ))
     .await?;
-    debug!(
+    info!(
         speculative = spec_codes,
         reconciled = reconciled_codes.reconciled(),
         "Reconciled exact required bytecodes for final healed flat state"

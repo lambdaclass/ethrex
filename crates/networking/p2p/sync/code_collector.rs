@@ -194,21 +194,6 @@ impl CodeHashCollector {
         store: Store,
         delete_spilled_after_read: bool,
     ) -> Result<BackgroundCodeDownloader, SyncError> {
-        self.spawn_background_download_gated(peers, store, delete_spilled_after_read, None)
-            .await
-    }
-
-    /// Same as [`Self::spawn_background_download`], optionally waiting on `start_gate` before
-    /// reading from or writing to `store` (used during overlapped cold sync so zero bytecodes are
-    /// persisted to `store` before `anchored_history` reaches the consensus anchor hash, while
-    /// still starting immediately once headers finish during Bulk Storage).
-    pub async fn spawn_background_download_gated(
-        &mut self,
-        peers: PeerHandler,
-        store: Store,
-        delete_spilled_after_read: bool,
-        start_gate: Option<tokio::sync::oneshot::Receiver<()>>,
-    ) -> Result<BackgroundCodeDownloader, SyncError> {
         while !self.disk_tasks.is_empty() {
             self.check_previous_task().await?;
         }
@@ -218,13 +203,12 @@ impl CodeHashCollector {
             self.buffer.iter().copied().collect()
         };
         let spill_files = async_fs::read_dir_paths(&self.snapshots_dir).await?;
-        Ok(BackgroundCodeDownloader::spawn_gated(
+        Ok(BackgroundCodeDownloader::spawn(
             peers,
             store,
             initial_buf,
             spill_files,
             delete_spilled_after_read,
-            start_gate,
         ))
     }
 
@@ -362,13 +346,12 @@ impl Drop for BackgroundCodeDownloader {
 }
 
 impl BackgroundCodeDownloader {
-    pub fn spawn_gated(
+    fn spawn(
         mut peers: PeerHandler,
         store: Store,
         initial_buf: Vec<H256>,
         spill_files: Vec<PathBuf>,
         delete_spilled_after_read: bool,
-        start_gate: Option<tokio::sync::oneshot::Receiver<()>>,
     ) -> Self {
         let (tx, mut rx) = mpsc::channel::<Vec<H256>>(BG_CODE_CHANNEL_CAPACITY);
         let cancel = CancellationToken::new();
@@ -377,17 +360,6 @@ impl BackgroundCodeDownloader {
         let worker_verified = Arc::clone(&verified_codes);
 
         let handle = tokio::spawn(async move {
-            if let Some(gate) = start_gate {
-                tokio::select! {
-                    biased;
-                    _ = worker_cancel.cancelled() => return Ok(0),
-                    res = gate => {
-                        if res.is_err() {
-                            return Ok(0);
-                        }
-                    }
-                }
-            }
             if worker_cancel.is_cancelled() {
                 return Ok(0);
             }
@@ -623,7 +595,7 @@ pub(crate) mod tests {
     use std::time::Duration;
 
     #[tokio::test]
-    async fn streaming_background_code_downloader_respects_gate_dedup_and_clean_cancel() {
+    async fn streaming_background_code_downloader_dedups_and_clean_cancel() {
         let store = Store::new("", EngineType::InMemory).expect("in-memory store");
         let existing_code = Code::from_bytecode(
             bytes::Bytes::from_static(&[0x60, 0x00, 0x60, 0x00, 0xf3]),
@@ -663,36 +635,19 @@ pub(crate) mod tests {
         let initiator = crate::rlpx::initiator::RLPxInitiator::spawn(ctx);
         let peers = PeerHandler::new(table, initiator);
 
-        // 1. Gated downloader stays dormant until gate fires and exits cleanly on cancel.
-        let (gate_tx, gate_rx) = tokio::sync::oneshot::channel();
-        let gated = BackgroundCodeDownloader::spawn_gated(
-            peers.clone(),
-            store.clone(),
-            vec![existing_hash, H256::from_low_u64_be(99)],
-            Vec::new(),
-            true,
-            Some(gate_rx),
-        );
-        assert_eq!(
-            gated.cancel_and_drain().await.expect("cancel while gated"),
-            0
-        );
-        drop(gate_tx);
-
-        // 2. Ungated downloader with already-stored hashes filters them out off-runtime without
-        //    requiring any peers and exits cleanly on `cancel_and_drain()`.
+        // Downloader with already-stored hashes filters them out off-runtime without
+        // requiring any peers and exits cleanly on `cancel_and_drain()`.
         let tmp = tempfile::tempdir().expect("tempdir");
         let spill_path = tmp.path().join("spill_0");
         let spill_bytes = vec![existing_hash, existing_hash].encode_to_vec();
         std::fs::write(&spill_path, spill_bytes).expect("write spill");
 
-        let bg = BackgroundCodeDownloader::spawn_gated(
+        let bg = BackgroundCodeDownloader::spawn(
             peers,
             store,
             vec![existing_hash, existing_hash],
             vec![spill_path.clone()],
             true,
-            None,
         );
         bg.try_push(vec![existing_hash]);
         // Poll deterministically until the producer removes the processed spill file.

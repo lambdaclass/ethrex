@@ -7838,14 +7838,98 @@ async fn streaming_v6_bulk_coordinator_builds_byte_shards_while_siblings_downloa
     );
 }
 
-/// Measures the EthrexDB v6 work left after the last storage slot arrives, for byte-shards released
+/// Building a byte-shard while its top-nibble shard is still being written must not compact that
+/// shard: the compaction holds the lock its writer needs, which stalls every download behind it.
+#[tokio::test]
+async fn background_v6_build_reads_uncompacted_runs_of_a_live_shard() {
+    use super::flat_staging::{
+        ACCOUNT_HASH_CACHE_DEPTH, SnapFlatStaging, StreamingV6BulkCoordinator,
+    };
+    use crate::sync::snap_cycle_barrier;
+
+    const RUNS: usize = 30;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store =
+        Store::new(dir.path().join("db"), EngineType::EthrexDbHybrid).expect("open EthrexDB store");
+    let staging = Arc::new(SnapFlatStaging::open_fresh(dir.path().join("staging")).expect("open"));
+
+    let slots: Vec<(H256, U256)> = (0..RUNS as u64)
+        .map(|i| (keccak(i.to_be_bytes()), U256::from(i + 1)))
+        .collect();
+    let mut trie = ethrex_trie::Trie::new_temp();
+    for (slot, value) in &slots {
+        trie.insert(
+            slot.as_bytes().to_vec(),
+            ethrex_rlp::encode::RLPEncode::encode_to_vec(value),
+        )
+        .expect("insert slot");
+    }
+    let storage_root = trie.hash_no_commit(&ethrex_crypto::NativeCrypto);
+    let account = H256::repeat_byte(0x01);
+    staging
+        .write_account_batch(
+            0,
+            vec![(
+                account,
+                AccountState {
+                    nonce: 1,
+                    balance: U256::one(),
+                    storage_root,
+                    code_hash: *ethrex_common::constants::EMPTY_KECCAK_HASH,
+                },
+            )],
+        )
+        .expect("write account");
+    // One run per slot, all of them overlapping byte-shard 0x01.
+    for &(slot, value) in &slots {
+        staging
+            .write_storage_batch(0, vec![(account, slot, value)])
+            .expect("write slot");
+    }
+    let (root, _) = staging
+        .build_account_hash_index(ACCOUNT_HASH_CACHE_DEPTH)
+        .expect("root");
+    assert_eq!(staging.max_shard_runs(), RUNS);
+
+    let guard = Arc::new(snap_cycle_barrier(dir.path()).read_owned().await);
+    let mut coord =
+        StreamingV6BulkCoordinator::try_open(store.clone(), staging.clone(), root, guard)
+            .expect("try_open")
+            .expect("Some");
+    if !coord.is_background_active() || !coord.builds_beside_writers() {
+        return; // Too few file descriptors; whole shards are submitted instead.
+    }
+    assert!(coord.submit_quiescent_byte_shards(0, vec![0x01]));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while coord.pre_built_count() < 1 && std::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(coord.pre_built_count(), 1);
+    assert_eq!(staging.max_shard_runs(), RUNS, "live shard was compacted");
+
+    coord.pause_bg_workers_async().await.expect("pause");
+    let (staged, stats) = tokio::task::spawn_blocking(move || {
+        coord.finish_with_stats(100, keccak(b"live-shard"), root, None)
+    })
+    .await
+    .expect("join")
+    .expect("finish");
+    assert_eq!(staged.computed_root(), root);
+    assert_eq!(stats.dirty_rebuilt_shards, 0);
+}
+
+/// Measures the EthrexDB v6 work left after the last storage slot arrives, and how long storage
+/// writes block on background builders meanwhile, for byte-shards released
 /// one by one (as the bulk cursor passes them) against whole top-nibble shards (`0x?0..=0x?f`).
 ///
 /// Storage is written straight to staging in cursor order (waves of 4 shards) at a fixed pace; no
 /// network, verification of proofs, healing or bytecodes. The pace sets how much build time fits
 /// into the download, so results only compare the two release policies with each other.
 ///
-/// `V6_OVERLAP_CONTRACTS` (default 400,000, 100 slots each), `V6_OVERLAP_SECS` (default 40).
+/// `V6_OVERLAP_CONTRACTS` (default 400,000, 100 slots each), `V6_OVERLAP_SECS` (default 40),
+/// `V6_OVERLAP_SHARDS` (default 16) to pack all contracts into the first top-nibble shards. Mainnet
+/// has about 100M slots per shard, enough for each byte-shard to span more runs than bulk
+/// ingestion reads without compacting.
 /// Run: `cargo test --release -p ethrex-p2p --features ethrexdb,test-utils --lib
 /// bench_v6_overlap_release_granularity -- --ignored --nocapture`
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
@@ -7870,6 +7954,7 @@ async fn bench_v6_overlap_release_granularity() {
     };
     let contracts = env("V6_OVERLAP_CONTRACTS", 400_000);
     let download = Duration::from_secs(env("V6_OVERLAP_SECS", 40));
+    let shards = usize::try_from(env("V6_OVERLAP_SHARDS", 16)).unwrap();
 
     // Every contract holds the same slots, so one storage root serves all of them.
     let mut slots: Vec<(H256, U256)> = (0..SLOTS_PER_CONTRACT)
@@ -7885,15 +7970,18 @@ async fn bench_v6_overlap_release_granularity() {
         .expect("insert slot");
     }
     let storage_root = trie.hash_no_commit(&ethrex_crypto::NativeCrypto);
-    let accounts: Vec<(H256, AccountState)> = (0..contracts)
-        .map(|i| {
+    let accounts: Vec<(H256, AccountState)> = (0u64..)
+        .map(|i| (i, keccak(i.to_be_bytes())))
+        .filter(|(_, key)| usize::from(key.0[0] >> 4) < shards)
+        .take(usize::try_from(contracts).unwrap())
+        .map(|(i, key)| {
             let state = AccountState {
                 nonce: 1,
                 balance: U256::from(i),
                 storage_root,
                 code_hash: *ethrex_common::constants::EMPTY_KECCAK_HASH,
             };
-            (keccak(i.to_be_bytes()), state)
+            (key, state)
         })
         .collect();
 
@@ -7925,15 +8013,17 @@ async fn bench_v6_overlap_release_granularity() {
                 .expect("Some");
         assert!(coord.is_background_active(), "needs background workers");
         let coord = std::sync::Mutex::new(coord);
+        let write_ms = std::sync::Mutex::new(Vec::<u128>::new());
 
         let start = Instant::now();
-        let wave_time = download / u32::try_from(SHARD_COUNT / WAVE).unwrap();
+        let wave_time = download / u32::try_from(shards.div_ceil(WAVE)).unwrap();
         tokio::task::block_in_place(|| {
             for (wave, wave_keys) in keys.chunks(WAVE).enumerate() {
                 let wave_start = start + wave_time * u32::try_from(wave).unwrap();
                 std::thread::scope(|scope| {
                     for (offset, shard_keys) in wave_keys.iter().enumerate() {
                         let (staging, coord, slots) = (&staging, &coord, &slots);
+                        let write_ms = &write_ms;
                         scope.spawn(move || {
                             let shard = wave * WAVE + offset;
                             let batches = shard_keys.len().div_ceil(CONTRACTS_PER_BATCH);
@@ -7943,9 +8033,14 @@ async fn bench_v6_overlap_release_granularity() {
                                     .iter()
                                     .flat_map(|&acct| slots.iter().map(move |&(s, v)| (acct, s, v)))
                                     .collect();
+                                let write_start = Instant::now();
                                 staging
                                     .write_storage_batch_sorted_mode(shard, entries, false)
                                     .expect("write slots");
+                                write_ms
+                                    .lock()
+                                    .unwrap()
+                                    .push(write_start.elapsed().as_millis());
                                 // A byte-shard is released only once its last slots "arrived".
                                 let due =
                                     wave_start + wave_time.mul_f64((i + 1) as f64 / batches as f64);
@@ -7985,8 +8080,13 @@ async fn bench_v6_overlap_release_granularity() {
         .expect("finish");
         let tail_ms = tail.elapsed().as_millis();
         assert_eq!(staged.computed_root(), root);
+        let mut write_ms = write_ms.into_inner().unwrap();
+        write_ms.sort_unstable();
+        let slow = write_ms.iter().filter(|&&ms| ms >= 1_000).count();
+        let p99 = write_ms[write_ms.len() * 99 / 100];
+        let max = write_ms.last().copied().unwrap_or_default();
         eprintln!(
-            "v6_overlap run={run} release={} slots={} download_ms={download_ms} tail_ms={tail_ms} pre_built={} burst={} dirty={}",
+            "v6_overlap run={run} release={} slots={} download_ms={download_ms} tail_ms={tail_ms} write_p99_ms={p99} write_max_ms={max} writes_over_1s={slow} pre_built={} burst={} dirty={}",
             if per_byte { "byte" } else { "top" },
             accounts.len() * SLOTS_PER_CONTRACT,
             stats.pre_built_shards,

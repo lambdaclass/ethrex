@@ -5719,8 +5719,8 @@ impl SnapFlatStaging {
     /// pending overlays and bound the number of runs any of them overlaps to `ingest_run_limit`.
     ///
     /// Unlike [`Self::flush_and_compact_shard_for_ingest`] this may run while sibling byte-shards
-    /// are still being downloaded. Bulk storage arrives in ascending account order, so most runs
-    /// do not overlap `byte_shards` and storage compaction is usually unnecessary.
+    /// are still being downloaded. Compacting storage then blocks their writer for as long as the
+    /// merge takes, so pass `MAX_RUNS_PER_SHARD`, which writers keep to, while there are any.
     pub(crate) fn prepare_byte_shards_for_ingest(
         &self,
         shard: usize,
@@ -5733,7 +5733,11 @@ impl SnapFlatStaging {
                 .lock()
                 .map_err(|_| SyncError::FlatStatePoisoned)?;
             self.flush_account_overlay_locked(shard)?;
-            self.compact_account_shard_to_limit_locked(shard, false, ingest_run_limit)?;
+            self.compact_account_shard_to_limit_locked(
+                shard,
+                false,
+                ingest_run_limit.min(MAX_INGEST_RUNS_PER_SHARD),
+            )?;
             self.flush_excess_unsynced_account_fds_locked(shard)?;
         }
         let _io = self
@@ -6268,6 +6272,8 @@ pub struct StreamingV6BulkCoordinator {
     /// Authoritative `SnapFlatStaging` compaction/durability/reader failure (MUST propagate fail-closed!).
     staging_err: Arc<Mutex<Option<SyncError>>>,
     bg_workers: usize,
+    /// Runs per byte-shard that background workers read without compacting first.
+    bg_run_limit: usize,
     submitted_byte_shards: Box<[bool]>,
     handles: Vec<std::thread::JoinHandle<()>>,
     _cycle_guard: Option<Arc<tokio::sync::OwnedRwLockReadGuard<()>>>,
@@ -6332,7 +6338,7 @@ impl StreamingV6BulkCoordinator {
         staging_err: &Arc<Mutex<Option<SyncError>>>,
         cycle_guard: &Arc<tokio::sync::OwnedRwLockReadGuard<()>>,
         #[cfg(all(test, feature = "ethrexdb"))] compaction_dequeued: &Arc<tokio::sync::Notify>,
-    ) -> Vec<std::thread::JoinHandle<()>> {
+    ) -> (Vec<std::thread::JoinHandle<()>>, usize) {
         let (soft_limit, open_fds) = probe_fd_limits_atomic();
         let max_workers = session.max_workers();
         // Confirmed >= 48 GiB UTILITY hosts with `max_workers > 16` (where EthrexDB selects the
@@ -6353,6 +6359,9 @@ impl StreamingV6BulkCoordinator {
             4
         };
         let mut bg_workers = 0usize;
+        // Reading every run a writer may leave behind takes more descriptors than reading a
+        // compacted shard, but does not need the shard writer to wait for a compaction.
+        let mut run_limit = MAX_INGEST_RUNS_PER_SHARD;
         for cand in [planned_bg, 4, 2] {
             if cand == 0 || cand > planned_bg {
                 continue;
@@ -6365,6 +6374,9 @@ impl StreamingV6BulkCoordinator {
             );
             if lim.is_some_and(|l| l >= MAX_INGEST_RUNS_PER_SHARD) {
                 bg_workers = cand;
+                if lim.is_some_and(|l| l >= MAX_RUNS_PER_SHARD) {
+                    run_limit = MAX_RUNS_PER_SHARD;
+                }
                 break;
             }
         }
@@ -6432,7 +6444,7 @@ impl StreamingV6BulkCoordinator {
                             if let Err(err) = w_staging.prepare_byte_shards_for_ingest(
                                 top_shard,
                                 &byte_shards,
-                                MAX_INGEST_RUNS_PER_SHARD,
+                                run_limit,
                             ) {
                                 // P1-3: Authoritative staging compaction/durability errors MUST
                                 // ALWAYS be latched (even during cancel) and propagated fail-closed
@@ -6571,7 +6583,7 @@ impl StreamingV6BulkCoordinator {
                 }
             }
         }
-        handles
+        (handles, run_limit)
     }
 
     /// Open a streaming EthrexDB v6 bulk session for `pivot_state_root` and spawn bounded
@@ -6604,7 +6616,7 @@ impl StreamingV6BulkCoordinator {
         #[cfg(all(test, feature = "ethrexdb"))]
         let compaction_dequeued = Arc::new(tokio::sync::Notify::new());
 
-        let handles = Self::spawn_bg_workers_for(
+        let (handles, bg_run_limit) = Self::spawn_bg_workers_for(
             &store,
             &staging,
             &session,
@@ -6643,6 +6655,7 @@ impl StreamingV6BulkCoordinator {
             bg_session_err,
             staging_err,
             bg_workers: actual_bg_workers,
+            bg_run_limit,
             submitted_byte_shards: vec![false; V6_SHARD_COUNT].into_boxed_slice(),
             handles,
             _cycle_guard: Some(cycle_guard),
@@ -6677,6 +6690,7 @@ impl StreamingV6BulkCoordinator {
             bg_session_err: Arc::new(AtomicBool::new(false)),
             staging_err: Arc::new(Mutex::new(None)),
             bg_workers: 0,
+            bg_run_limit: MAX_INGEST_RUNS_PER_SHARD,
             submitted_byte_shards: vec![false; V6_SHARD_COUNT].into_boxed_slice(),
             handles: Vec::new(),
             _cycle_guard: None,
@@ -6693,6 +6707,14 @@ impl StreamingV6BulkCoordinator {
     #[inline]
     pub fn pivot_state_root(&self) -> H256 {
         self.pivot_state_root
+    }
+
+    /// Whether byte-shards can be built while siblings in their top-nibble shard are still being
+    /// written, without making the shard writer wait for a compaction. If not, submit byte-shards
+    /// only once their whole top-nibble shard is quiescent.
+    #[inline]
+    pub fn builds_beside_writers(&self) -> bool {
+        self.bg_run_limit >= MAX_RUNS_PER_SHARD
     }
 
     #[inline]
@@ -6821,7 +6843,7 @@ impl StreamingV6BulkCoordinator {
                 q.closed = false;
             }
         }
-        let handles = Self::spawn_bg_workers_for(
+        let (handles, bg_run_limit) = Self::spawn_bg_workers_for(
             &self.store,
             &self.staging,
             &session,
@@ -6839,6 +6861,7 @@ impl StreamingV6BulkCoordinator {
             &self.compaction_dequeued,
         );
         self.bg_workers = handles.len();
+        self.bg_run_limit = bg_run_limit;
         self.handles = handles;
         self._cycle_guard = Some(cycle_guard);
         Ok(())
