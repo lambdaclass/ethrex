@@ -1,0 +1,41 @@
+# A workspace of its own, so that REVM and alloy stay out of ethrex's lockfile.
+[workspace]
+exclude = ["integration"]
+
+[package]
+name = "ethrex-builder-lab"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+default-run = "ethrex-builder"
+
+[dependencies]
+ethrex-builder = { path = "../../../crates/builder" }
+ethrex-trie = { path = "../../../crates/common/trie", default-features = false }
+ethrex-rlp = { path = "../../../crates/common/rlp", default-features = false }
+ethrex-common = { path = "../../../crates/common", default-features = false }
+ethrex-crypto = { path = "../../../crates/common/crypto", default-features = false, features = ["secp256k1"] }
+ethrex-levm = { path = "../../../crates/vm/levm", default-features = false }
+ethrex-vm = { path = "../../../crates/vm", default-features = false, features = ["secp256k1", "c-kzg"] }
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+flate2 = "1"
+sha2 = "0.10"
+thiserror = "2"
+ahash = "0.8"
+parking_lot = "0.12"
+alloy-primitives = "1.5"
+revm = { version = "=38.0.0", default-features = false, features = ["std", "secp256k1", "optional_balance_check", "c-kzg"] }
+uuid = "1"
+alloy-evm = { version = "=0.33.3", default-features = false }
+alloy-consensus = { version = "2", default-features = false }
+alloy-eips = { version = "2", default-features = false }
+
+[dev-dependencies]
+tempfile = "3"
+
+# The integration manifest compiles the same replay source with this feature.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("branches"))'] }

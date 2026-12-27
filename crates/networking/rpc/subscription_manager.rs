@@ -151,6 +151,8 @@ pub struct SubscriptionManager {
     /// `logs` subscribers, by ID, each with the flag its unsubscribe raises. The task
     /// behind `logs` holds their filters.
     log_subscribers: HashMap<String, (Sender<String>, Arc<AtomicBool>)>,
+    /// Subscriptions that each have a task of their own, with the token that stops it.
+    task_subscribers: HashMap<String, (Sender<String>, CancellationToken)>,
     /// Commands for the task that serves `logs` subscriptions.
     logs: mpsc::UnboundedSender<LogsCommand>,
 }
@@ -212,6 +214,14 @@ pub trait SubscriptionManagerProtocol: Send + Sync {
         filter: LogSubscriptionFilter,
     ) -> Response<Option<String>>;
 
+    /// Register a subscriber that the caller serves with a task of its own. Returns its ID
+    /// like [`Self::subscribe`], under the same global cap, and a token that is cancelled
+    /// when it unsubscribes.
+    fn subscribe_task(
+        &self,
+        sender: Sender<String>,
+    ) -> Response<Option<(String, CancellationToken)>>;
+
     /// Remove a subscriber by ID.
     ///
     /// Returns `true` if the subscription existed and was removed, `false`
@@ -242,6 +252,7 @@ impl SubscriptionManager {
             full_pending_tx_subscribers: HashMap::new(),
             pending_tx_subscriber_count: Arc::default(),
             log_subscribers: HashMap::new(),
+            task_subscribers: HashMap::new(),
             logs,
         }
         .spawn()
@@ -405,6 +416,22 @@ impl SubscriptionManager {
     }
 
     #[request_handler]
+    async fn handle_subscribe_task(
+        &mut self,
+        msg: subscription_manager_protocol::SubscribeTask,
+        _ctx: &Context<Self>,
+    ) -> Option<(String, CancellationToken)> {
+        if !self.below_cap() {
+            return None;
+        }
+        let id = generate_subscription_id();
+        let stop = CancellationToken::new();
+        self.task_subscribers
+            .insert(id.clone(), (msg.sender, stop.clone()));
+        Some((id, stop))
+    }
+
+    #[request_handler]
     async fn handle_unsubscribe(
         &mut self,
         msg: subscription_manager_protocol::Unsubscribe,
@@ -416,6 +443,10 @@ impl SubscriptionManager {
             || self.full_pending_tx_subscribers.remove(&msg.id).is_some();
         if removed {
             self.count_pending_tx_subscribers();
+            return true;
+        }
+        if let Some((_, stop)) = self.task_subscribers.remove(&msg.id) {
+            stop.cancel();
             return true;
         }
         if let Some((_, cancelled)) = self.log_subscribers.remove(&msg.id) {
@@ -463,11 +494,14 @@ impl SubscriptionManager {
         // they do not count against the cap.
         self.log_subscribers
             .retain(|_, (sender, _)| !sender.is_closed());
+        self.task_subscribers
+            .retain(|_, (sender, _)| !sender.is_closed());
         if self.subscribers.len()
             + self.syncing_subscribers.len()
             + self.pending_tx_subscribers.len()
             + self.full_pending_tx_subscribers.len()
             + self.log_subscribers.len()
+            + self.task_subscribers.len()
             >= MAX_TOTAL_SUBSCRIPTIONS
         {
             warn!(
@@ -875,7 +909,7 @@ pub fn spawn_syncing_feed(
 
 /// The standard Ethereum subscription notification for subscription `sub_id`, with
 /// `result` (already serialized JSON) spliced in as it is.
-fn subscription_notification(sub_id: &str, result: &str) -> String {
+pub(crate) fn subscription_notification(sub_id: &str, result: &str) -> String {
     const HEAD: &str = r#"{"jsonrpc":"2.0","method":"eth_subscription","params":{"subscription":"#;
     const MIDDLE: &str = r#","result":"#;
     let mut notification =
