@@ -748,6 +748,17 @@ async fn sealed_contract_storage_survives_pack_and_restore() {
         ],
         true,
     );
+    // An interrupted L2 rewind lives in chain history even when its rollup store is elsewhere.
+    {
+        let store = Store::new(cwd.join("replayed"), EngineType::EthrexDbPureRust).unwrap();
+        store.begin_l2_rewind(1, &block.header).unwrap();
+        store.shutdown().await.unwrap();
+    }
+    rejected(
+        cwd,
+        &["clone", "pack-dir", "replayed", "objects"],
+        "unfinished L2 rewind",
+    );
     let fork = ForkEngine::new(ForkConfig {
         datadir: Some(cwd.join("copy")),
         initial_balance: U256::zero(),

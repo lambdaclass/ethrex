@@ -202,6 +202,11 @@ fn mount(dir: &Path) -> Result<(Store, Anchor, HistoryTip)> {
         Store::open_read_only_strict_with_config(dir, StoreConfig::default(), None)?;
     ensure!(backend == "ethrexdb-pure", "expected pure EthrexDB");
     check_layout(dir)?;
+    // Rollup and chain state may disagree until the node finishes this at startup.
+    ensure!(
+        store.pending_l2_rewind()?.is_none(),
+        "unfinished L2 rewind; restart the node to complete it"
+    );
     verify_pure_rust_history_readonly(dir)?;
     let (number, hash) = store.verify_snapshot_history()?;
     let tip = HistoryTip {
