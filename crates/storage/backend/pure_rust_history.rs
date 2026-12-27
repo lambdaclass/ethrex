@@ -213,10 +213,39 @@ const CRC32C_TABLE: [u32; 256] = {
     table
 };
 
+// Slicing by eight. Row n is the contribution of a byte followed by n zero
+// bytes. Generate the 8 KiB table at compile time from the existing polynomial.
+static CRC32C_SLICES: [[u32; 256]; 8] = {
+    let mut slices = [CRC32C_TABLE; 8];
+    let mut row = 1;
+    while row < 8 {
+        let mut i = 0;
+        while i < 256 {
+            let prev = slices[row - 1][i];
+            slices[row][i] = (prev >> 8) ^ CRC32C_TABLE[(prev & 255) as usize];
+            i += 1;
+        }
+        row += 1;
+    }
+    slices
+};
+
 #[inline]
 pub(crate) fn crc32c_update(mut crc: u32, data: &[u8]) -> u32 {
     crc = !crc;
-    for &b in data {
+    let (chunks, tail) = data.as_chunks::<8>();
+    for &[a, b, c, d, e, f, g, h] in chunks {
+        let [w, x, y, z] = crc.to_le_bytes();
+        crc = CRC32C_SLICES[7][usize::from(w ^ a)]
+            ^ CRC32C_SLICES[6][usize::from(x ^ b)]
+            ^ CRC32C_SLICES[5][usize::from(y ^ c)]
+            ^ CRC32C_SLICES[4][usize::from(z ^ d)]
+            ^ CRC32C_SLICES[3][usize::from(e)]
+            ^ CRC32C_SLICES[2][usize::from(f)]
+            ^ CRC32C_SLICES[1][usize::from(g)]
+            ^ CRC32C_SLICES[0][usize::from(h)];
+    }
+    for &b in tail {
         let idx = ((crc ^ (b as u32)) & 0xFF) as usize;
         crc = (crc >> 8) ^ CRC32C_TABLE[idx];
     }
@@ -10029,6 +10058,26 @@ mod tests {
             .into_iter()
             .map(|(id, name)| (id, history_dir.join(name)))
             .collect())
+    }
+
+    #[test]
+    fn crc32c_slices_match_bytewise_for_offsets_tails_and_incremental_updates() {
+        let data: Vec<u8> = (0..=255u8).cycle().take(4104).collect();
+        for offset in 0..8 {
+            for len in (0..=65).chain([255, 256, 257, 4095, 4096]) {
+                let input = &data[offset..offset + len];
+                for seed in [0, 0x1357_9bdf, u32::MAX] {
+                    let expected = !input.iter().fold(!seed, |crc, &byte| {
+                        (crc >> 8) ^ CRC32C_TABLE[usize::from(crc as u8 ^ byte)]
+                    });
+                    assert_eq!(crc32c_update(seed, input), expected);
+                    for split in 0..=len.min(16) {
+                        let (a, b) = input.split_at(split);
+                        assert_eq!(crc32c_update(crc32c_update(seed, a), b), expected);
+                    }
+                }
+            }
+        }
     }
 
     #[test]
