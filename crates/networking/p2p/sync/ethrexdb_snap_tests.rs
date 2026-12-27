@@ -9001,6 +9001,9 @@ async fn bulk_storage_without_builders_releases_the_cycle_barrier() {
 /// `V6_OVERLAP_SHARDS` (default 16) to pack all contracts into the first top-nibble shards. Mainnet
 /// has about 100M slots per shard, enough for each byte-shard to span more runs than bulk
 /// ingestion reads without compacting.
+/// `V6_OVERLAP_RUN_LIMITS=48,256` compares limits of runs per shard instead, with byte-shards
+/// released one by one, the time to clear a contract of `V6_OVERLAP_LARGE` slots (default 3M) from
+/// the first shard and to save a checkpoint, and the bytes written to disk.
 /// Run: `cargo test --release -p ethrex-p2p --features ethrexdb,test-utils --lib
 /// bench_v6_overlap_release_granularity -- --ignored --nocapture`
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
@@ -9056,14 +9059,43 @@ async fn bench_v6_overlap_release_granularity() {
         })
         .collect();
 
-    for (run, per_byte) in [false, true, true, false, false, true]
-        .into_iter()
-        .enumerate()
-    {
+    let large_slots = env("V6_OVERLAP_LARGE", 3_000_000);
+    let mut variants: Vec<(bool, Option<usize>)> = [false, true, true, false, false, true]
+        .map(|per_byte| (per_byte, None))
+        .to_vec();
+    if let Ok(limits) = std::env::var("V6_OVERLAP_RUN_LIMITS") {
+        let limits = limits.split(',').map(|limit| limit.parse().unwrap());
+        variants = limits.map(|limit| (true, Some(limit))).collect();
+    }
+    let written_mib = || {
+        let io = std::fs::read_to_string("/proc/self/io").unwrap();
+        let bytes = io.lines().find_map(|l| l.strip_prefix("write_bytes: "));
+        bytes.unwrap().parse::<u64>().unwrap() >> 20
+    };
+    for (run, (per_byte, run_limit)) in variants.into_iter().enumerate() {
         let dir = tempfile::tempdir().expect("tempdir");
         let store = Store::new(dir.path().join("db"), EngineType::EthrexDbHybrid).expect("store");
-        let staging =
-            Arc::new(SnapFlatStaging::open_fresh(dir.path().join("staging")).expect("staging"));
+        let mut staging = SnapFlatStaging::open_fresh(dir.path().join("staging")).expect("staging");
+        let written_before = written_mib();
+        // In the byte-shard of the first shard that is released last.
+        let large = H256::repeat_byte(0x0f);
+        if let Some(limit) = run_limit {
+            staging.storage_run_limit = limit;
+            for part in 0..large_slots.div_ceil(200_000) {
+                let slots = (0..200_000u64).map(|i| {
+                    (
+                        large,
+                        keccak([part, i].map(u64::to_be_bytes).concat()),
+                        U256::one(),
+                    )
+                });
+                staging
+                    .write_storage_batch(0, slots.collect())
+                    .expect("large");
+            }
+        }
+        let staging = Arc::new(staging);
+        let clear_ms = std::sync::atomic::AtomicU64::new(0);
         let mut keys: Vec<Vec<H256>> = Vec::with_capacity(SHARD_COUNT);
         for (shard, batch) in partition_accounts_by_shard(accounts.clone())
             .into_iter()
@@ -9094,7 +9126,7 @@ async fn bench_v6_overlap_release_granularity() {
                 std::thread::scope(|scope| {
                     for (offset, shard_keys) in wave_keys.iter().enumerate() {
                         let (staging, coord, slots) = (&staging, &coord, &slots);
-                        let write_ms = &write_ms;
+                        let (write_ms, clear_ms) = (&write_ms, &clear_ms);
                         scope.spawn(move || {
                             let shard = wave * WAVE + offset;
                             let batches = shard_keys.len().div_ceil(CONTRACTS_PER_BATCH);
@@ -9117,6 +9149,16 @@ async fn bench_v6_overlap_release_granularity() {
                                     wave_start + wave_time.mul_f64((i + 1) as f64 / batches as f64);
                                 std::thread::sleep(due.saturating_duration_since(Instant::now()));
                                 let last = i + 1 == batches;
+                                if last && shard == 0 && run_limit.is_some() {
+                                    let started = Instant::now();
+                                    staging
+                                        .clear_accounts_storage_for_replacement_batch(0, &[large])
+                                        .expect("clear");
+                                    clear_ms.store(
+                                        started.elapsed().as_millis() as u64,
+                                        std::sync::atomic::Ordering::Relaxed,
+                                    );
+                                }
                                 let passed = if last {
                                     16
                                 } else if per_byte {
@@ -9140,9 +9182,24 @@ async fn bench_v6_overlap_release_granularity() {
             }
         });
         let download_ms = start.elapsed().as_millis();
-        let tail = Instant::now();
         let mut coord = coord.into_inner().unwrap();
         coord.pause_bg_workers_async().await.expect("pause");
+        let commit = Instant::now();
+        if run_limit.is_some() {
+            staging
+                .commit_manifest(
+                    H256::zero(),
+                    true,
+                    1,
+                    H256::zero(),
+                    root,
+                    &Default::default(),
+                )
+                .expect("checkpoint");
+        }
+        let commit_ms = commit.elapsed().as_millis();
+        let staging_written = written_mib() - written_before;
+        let tail = Instant::now();
         let (staged, stats) = tokio::task::spawn_blocking(move || {
             coord.finish_with_stats(100, keccak(b"overlap-bench"), root, None)
         })
@@ -9157,7 +9214,8 @@ async fn bench_v6_overlap_release_granularity() {
         let p99 = write_ms[write_ms.len() * 99 / 100];
         let max = write_ms.last().copied().unwrap_or_default();
         eprintln!(
-            "v6_overlap run={run} release={} slots={} download_ms={download_ms} tail_ms={tail_ms} write_p99_ms={p99} write_max_ms={max} writes_over_1s={slow} pre_built={} burst={} dirty={}",
+            "v6_overlap run={run} run_limit={run_limit:?} clear_ms={} commit_ms={commit_ms} written_before_tail_mib={staging_written} release={} slots={} download_ms={download_ms} tail_ms={tail_ms} write_p99_ms={p99} write_max_ms={max} writes_over_1s={slow} pre_built={} burst={} dirty={}",
+            clear_ms.load(std::sync::atomic::Ordering::Relaxed),
             if per_byte { "byte" } else { "top" },
             accounts.len() * SLOTS_PER_CONTRACT,
             stats.pre_built_shards,

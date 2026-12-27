@@ -5379,8 +5379,9 @@ impl EarlyFlatStoragePipeline {
     }
 }
 
-/// Cap on contracts queued for one overlap (64 bytes each, 192 MiB in total).
-const STATE_HEAL_OVERLAP_MAX_CONTRACTS: usize = 3_000_000;
+/// Cap on contracts queued for one overlap (64 bytes each, 256 MiB in total). Mainnet peers serve
+/// about 25,000 per second.
+const STATE_HEAL_OVERLAP_MAX_CONTRACTS: usize = 4_000_000;
 /// Contracts of a batch that one answer is compared with when roots may be stale.
 const STALE_BATCH_LOOKAHEAD: usize = 3;
 /// Contracts read per account shard between two checks of that cap.
