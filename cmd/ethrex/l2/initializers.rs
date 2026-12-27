@@ -244,12 +244,17 @@ pub(crate) fn validate_l2_storage_backend_and_datadir(
 /// Whether to use an L2 journal, and if so whether it can be created. Creation is explicit: later
 /// starts find the file, or require it if `mode` is `existing`.
 ///
-fn l2_journal_mode(mode: Option<&str>, journal: &Path) -> eyre::Result<Option<bool>> {
+/// An empty file is what a start that was killed while it created the journal leaves: the complete
+/// journal replaces it at once. So the next start creates the journal again.
+pub fn l2_journal_mode(mode: Option<&str>, journal: &Path) -> eyre::Result<Option<bool>> {
     let create = match mode {
         Some("create") => true,
         Some("existing") => false,
-        None if journal.try_exists()? => false,
-        None => return Ok(None),
+        None => match std::fs::symlink_metadata(journal) {
+            Ok(metadata) => metadata.is_file() && metadata.len() == 0,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err.into()),
+        },
         Some(_) => {
             return Err(eyre::eyre!(
                 "ETHREX_L2_BLOCK_JOURNAL must be create or existing"
@@ -961,7 +966,10 @@ mod tests {
         );
         assert!(l2_journal_mode(Some("other"), &journal).is_err());
         assert_eq!(l2_journal_mode(None, &journal).unwrap(), None);
+        // Its creation was interrupted.
         std::fs::write(&journal, "").unwrap();
+        assert_eq!(l2_journal_mode(None, &journal).unwrap(), Some(true));
+        std::fs::write(&journal, "contents").unwrap();
         assert_eq!(l2_journal_mode(None, &journal).unwrap(), Some(false));
     }
 
