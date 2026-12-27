@@ -3,7 +3,7 @@ use crate::{
     utils::RpcErr,
 };
 use ethrex_common::{
-    Address, H256, serde_utils,
+    Address, H256, U256, serde_utils,
     types::{
         BlockHash, BlockNumber, EIP1559Transaction, EIP2930Transaction, EIP7702Transaction,
         EnvelopeTxType, FeeTokenTransaction, FrameTransaction, LegacyTransaction,
@@ -29,11 +29,21 @@ pub struct RpcTransaction {
     pub hash: H256,
     #[serde(with = "serde_utils::u64::hex_str_opt")]
     transaction_index: Option<u64>,
+    // Transaction also reads gasPrice for legacy and EIP-2930 transactions.
+    #[serde(flatten)]
+    price: RpcGasPrice,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RpcGasPrice {
+    #[serde(rename = "gasPrice")]
+    gas_price: Option<U256>,
 }
 
 impl Serialize for RpcTransaction {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         RpcTransactionRef {
+            gas_price: self.price.gas_price,
             tx: &self.tx,
             block_number: self.block_number,
             block_hash: self.block_hash,
@@ -47,6 +57,7 @@ impl Serialize for RpcTransaction {
 
 /// What an [`RpcTransaction`] serializes as, borrowing the transaction.
 pub(crate) struct RpcTransactionRef<'a> {
+    pub(crate) gas_price: Option<U256>,
     pub(crate) tx: &'a Transaction,
     pub(crate) block_number: Option<BlockNumber>,
     pub(crate) block_hash: Option<BlockHash>,
@@ -57,7 +68,10 @@ pub(crate) struct RpcTransactionRef<'a> {
 
 impl Serialize for RpcTransactionRef<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use Transaction::{EIP1559Transaction, EIP4844Transaction, EIP7702Transaction};
+
         let RpcTransactionRef {
+            gas_price,
             tx,
             block_number,
             block_hash,
@@ -67,7 +81,13 @@ impl Serialize for RpcTransactionRef<'_> {
         } = self;
         // The transaction's own fields vary with its type, so the length is not given.
         let mut map = serializer.serialize_map(None)?;
-        tx.serialize(FlatFields(&mut map))?;
+        let fields = FlatFields(&mut map);
+        match (*tx, *gas_price) {
+            (EIP1559Transaction(tx), Some(price)) => tx.serialize_rpc(fields, price)?,
+            (EIP4844Transaction(tx), Some(price)) => tx.serialize_rpc(fields, price)?,
+            (EIP7702Transaction(tx), Some(price)) => tx.serialize_rpc(fields, price)?,
+            _ => tx.serialize(fields)?,
+        }
         map.serialize_entry("blockNumber", &HexU64Opt(*block_number))?;
         map.serialize_entry("blockHash", block_hash)?;
         map.serialize_entry("from", from)?;
@@ -78,6 +98,21 @@ impl Serialize for RpcTransactionRef<'_> {
 }
 
 impl RpcTransaction {
+    /// Only these transaction types use the block's base fee to serialize gasPrice.
+    pub fn needs_base_fee(&self) -> bool {
+        matches!(
+            self.tx,
+            Transaction::EIP1559Transaction(_)
+                | Transaction::EIP4844Transaction(_)
+                | Transaction::EIP7702Transaction(_)
+        )
+    }
+
+    /// Pending transactions keep the fee cap written by Transaction.
+    pub fn set_base_fee(&mut self, base_fee_per_gas: Option<u64>) {
+        self.price.gas_price = self.tx.effective_gas_price(base_fee_per_gas);
+    }
+
     pub fn build(
         tx: Transaction,
         block_number: Option<BlockNumber>,
@@ -88,6 +123,7 @@ impl RpcTransaction {
         let hash = tx.hash(&NativeCrypto);
         let transaction_index = transaction_index.map(|n| n as u64);
         Ok(RpcTransaction {
+            price: RpcGasPrice::default(),
             tx,
             block_number,
             block_hash,
@@ -129,6 +165,7 @@ impl RpcTransaction {
         hash: H256,
     ) -> Self {
         RpcTransaction {
+            price: RpcGasPrice::default(),
             tx,
             block_number,
             block_hash,
@@ -433,7 +470,7 @@ mod tests {
                     | Transaction::EIP7702Transaction(_)
             )
         }) {
-            let rpc_tx = RpcTransaction::build_with_sender_and_hash(
+            let mut rpc_tx = RpcTransaction::build_with_sender_and_hash(
                 tx,
                 Some(1),
                 Some(BlockHash::repeat_byte(0x77)),
@@ -441,8 +478,10 @@ mod tests {
                 Address::repeat_byte(0x99),
                 H256::repeat_byte(0x88),
             );
+            rpc_tx.set_base_fee(Some(3));
             let written = serde_json::to_vec(&rpc_tx).unwrap();
             let read: RpcTransaction = serde_json::from_slice(&written).unwrap();
+            assert_eq!(read.price.gas_price, rpc_tx.tx.effective_gas_price(Some(3)));
             assert_eq!(serde_json::to_vec(&read).unwrap(), written);
         }
     }

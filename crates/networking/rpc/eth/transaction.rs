@@ -354,7 +354,7 @@ impl TypedRpcHandler for GetTransactionByBlockNumberAndIndexRequest {
             Some(block_hash),
             Some(self.transaction_index),
         )?;
-        Ok(Some(tx))
+        Ok(Some(with_block_fee(tx, &context.storage, block_hash)?))
     }
 }
 
@@ -394,6 +394,21 @@ impl RawRpcHandler for GetTransactionByBlockNumberAndIndexRequest {
     }
 }
 
+fn with_block_fee(
+    mut tx: RpcTransaction,
+    storage: &Store,
+    block_hash: BlockHash,
+) -> Result<RpcTransaction, RpcErr> {
+    if !tx.needs_base_fee() {
+        return Ok(tx);
+    }
+    let header = storage
+        .get_block_header_by_hash(block_hash)?
+        .ok_or_else(|| RpcErr::Internal(format!("no header for block {block_hash:#x}")))?;
+    tx.set_base_fee(header.base_fee_per_gas);
+    Ok(tx)
+}
+
 /// The transaction at `index` of block `block_hash`, number `number`, serialized as the
 /// transaction getters answer it, from the result cache or read, built and kept there;
 /// `None` when the block has no body or no such transaction, which is not kept. On a miss
@@ -417,7 +432,7 @@ async fn serialized_transaction(
         };
         let transaction =
             RpcTransaction::build(transaction, Some(number), Some(block_hash), Some(index))?;
-        block::serialize_result(&transaction).map(Some)
+        block::serialize_result(&with_block_fee(transaction, &storage, block_hash)?).map(Some)
     })
     .await?;
     if let Some(json) = &json {
@@ -501,7 +516,7 @@ impl TypedRpcHandler for GetTransactionByBlockHashAndIndexRequest {
             _ => return Ok(None),
         };
         // The transaction is read from the canonical block at the hash's height.
-        let Some((_, tx)) =
+        let Some((block_hash, tx)) =
             canonical_transaction_at(&context.storage, block_number, self.transaction_index)
                 .await?
         else {
@@ -513,7 +528,7 @@ impl TypedRpcHandler for GetTransactionByBlockHashAndIndexRequest {
             Some(self.block),
             Some(self.transaction_index),
         )?;
-        Ok(Some(tx))
+        Ok(Some(with_block_fee(tx, &context.storage, block_hash)?))
     }
 }
 
@@ -602,12 +617,13 @@ impl TypedRpcHandler for GetTransactionByHashRequest {
             else {
                 return Ok(None);
             };
-            RpcTransaction::build(
+            let tx = RpcTransaction::build(
                 tx,
                 Some(block_number),
                 Some(block_hash),
                 Some(index as usize),
-            )?
+            )?;
+            with_block_fee(tx, storage, block_hash)?
         } else {
             let Some(tx) = context
                 .blockchain

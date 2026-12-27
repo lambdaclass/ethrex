@@ -121,6 +121,7 @@ impl Serialize for StreamingBlock<'_> {
             let transactions = transactions
                 .enumerate()
                 .map(|(index, tx)| RpcTransactionRef {
+                    gas_price: tx.effective_gas_price(header.base_fee_per_gas),
                     tx,
                     block_number: Some(header.number),
                     block_hash: Some(*block_hash),
@@ -816,14 +817,16 @@ mod response_oracle {
                 .zip(tx_hashes)
                 .enumerate()
                 .map(|(index, (tx, hash))| {
-                    RpcTransaction::build_with_sender_and_hash(
+                    let mut rpc = RpcTransaction::build_with_sender_and_hash(
                         tx,
                         Some(block_number),
                         Some(block_hash),
                         Some(index),
                         simulated.senders.get(index).copied().unwrap_or_default(),
                         hash,
-                    )
+                    );
+                    rpc.set_base_fee(simulated.block.header.base_fee_per_gas);
+                    rpc
                 })
                 .collect();
             RpcBlock {
