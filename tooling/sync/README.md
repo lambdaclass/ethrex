@@ -113,6 +113,16 @@ make multisync-loop-auto MULTISYNC_BUILD_PROFILE=release
 | `MULTISYNC_BUILD_PROFILE` | `release-with-debug-assertions` | Cargo build profile |
 | `MULTISYNC_LOCAL_IMAGE` | `ethrex-local:multisync` | Docker image tag |
 | `MULTISYNC_NETWORKS` | `hoodi,sepolia,mainnet` | Networks to sync |
+| `ETHLAMBDA_IMAGE` | `ghcr.io/lambdaclass/ethlambda:latest` | Consensus client image for every network |
+| `ETHLAMBDA_PULL_POLICY` | `always` | Pull policy for the consensus client image |
+
+`ETHLAMBDA_IMAGE` and `ETHLAMBDA_PULL_POLICY` have their defaults in `docker-compose.multisync.yaml`, not the Makefile. Set them in one place only. `docker_monitor.py` loads `.env` over its environment, so a value in `.env` overrides one given on the make command line for every cycle the monitor starts.
+
+To pair the ethrex under test with a specific ethlambda release or release candidate:
+
+```bash
+make multisync-loop-auto MULTISYNC_BRANCH=release/vX.Y.Z ETHLAMBDA_IMAGE=ghcr.io/lambdaclass/ethlambda:A.B.C-rc.N
+```
 
 **Run count persistence:** The run count is persisted across restarts by reading from the history log. If run #5 fails and you restart, the next run will be #6.
 
@@ -134,13 +144,26 @@ make multisync-run
 
 ### Docker Compose Setup
 
-The `docker-compose.multisync.yaml` file defines services for each network with isolated volumes. Each network uses Lighthouse as the consensus client with checkpoint sync.
+The `docker-compose.multisync.yaml` file defines services for each network with isolated volumes. Every network uses [ethlambda](https://github.com/lambdaclass/ethlambda) (`ethlambda beacon`) as the consensus client, with checkpoint sync and the network selected by its built-in `--network` name. The image is `ETHLAMBDA_IMAGE` (default `ghcr.io/lambdaclass/ethlambda:latest`).
 
 Host port mapping:
 - **hoodi**: `localhost:8545`
 - **sepolia**: `localhost:8546`
 - **mainnet**: `localhost:8547`
 - **hoodi-2**: `localhost:8548` (for additional testing)
+- **plataberget**: `localhost:8549`
+
+#### Platåberget
+
+[Platåberget](https://plataberget.dev/) is the public Glamsterdam testnet, run on the glamsterdam-devnet-8 spec. ethlambda ships its config built in (`--network plataberget`), so its services look like those of the named networks.
+
+The instance snap-syncs like the rest of the matrix (multisync validates snap sync; full-sync coverage belongs to the fullsync-bench tooling). It is not in the default network set; opt in explicitly:
+
+```bash
+make multisync-loop MULTISYNC_NETWORKS=plataberget
+```
+
+Note the network's config is compiled into the ethlambda image; after a respin or a move to a newer devnet spec, a failing plataberget matrix entry can mean that config is out of date, not that ethrex regressed.
 
 ### Environment Variables
 
@@ -192,7 +215,7 @@ multisync_logs/
 └── run_YYYYMMDD_HHMMSS/     # Per-run folder
     ├── summary.txt          # Run summary
     ├── ethrex-hoodi.log     # Ethrex logs per network
-    ├── consensus-hoodi.log  # Lighthouse logs per network
+    ├── consensus-hoodi.log  # ethlambda logs per network
     └── ...
 ```
 

@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","id":1,"method":"eth_getHeaderByHash","params":["0xe4199b9d6d546a70f3690362111ed585b619d9603ac72aed52e5d7fa07d06adc"]}

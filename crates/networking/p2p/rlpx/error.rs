@@ -30,6 +30,12 @@ pub enum PeerConnectionError {
     NoMatchingCapabilities,
     #[error("Too many peers")]
     TooManyPeers,
+    #[error("Already connected to this peer")]
+    AlreadyConnected,
+    #[error("Outbound send to peer timed out")]
+    OutboundSendTimeout,
+    #[error("Outbound queue full (peer not keeping up)")]
+    OutboundQueueFull,
     #[error("Peer disconnected")]
     Disconnected,
     #[error("Disconnect requested: {0}")]
@@ -83,6 +89,8 @@ pub enum PeerConnectionError {
     InvalidBlockRange,
     #[error("An L2 functionality was used but it was not previously negotiated")]
     L2CapabilityNotNegotiated,
+    #[error("No room to queue the next block or batch from an L2 peer")]
+    L2QueueFull,
     #[error("Received invalid block range update")]
     InvalidBlockRangeUpdate,
     #[error(transparent)]
@@ -139,6 +147,7 @@ impl From<SnapError> for PeerConnectionError {
             SnapError::Store(e) => PeerConnectionError::StoreError(e),
             SnapError::Protocol(e) => e,
             SnapError::BadRequest(msg) => PeerConnectionError::BadRequest(msg),
+            SnapError::Cancelled => PeerConnectionError::Disconnected,
             other => PeerConnectionError::InternalError(other.to_string()),
         }
     }

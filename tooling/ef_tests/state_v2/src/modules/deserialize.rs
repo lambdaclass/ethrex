@@ -71,6 +71,12 @@ where
                     "TransactionException.INSUFFICIENT_MAX_FEE_PER_BLOB_GAS" => {
                         TransactionExpectedException::InsufficientMaxFeePerBlobGas
                     }
+                    "TransactionException.INVALID_SIGNATURE_VRS" => {
+                        TransactionExpectedException::InvalidSignatureVrs
+                    }
+                    "TransactionException.INVALID_CHAINID" => {
+                        TransactionExpectedException::InvalidChainId
+                    }
                     _other => TransactionExpectedException::Other, //TODO: Support exceptions that enter here.
                 }
             })
@@ -145,8 +151,8 @@ where
         let fork = match fork_str.as_str() {
             "Frontier" => Fork::Frontier,
             "Homestead" => Fork::Homestead,
-            "EIP150" => Fork::Tangerine,
-            "EIP158" => Fork::SpuriousDragon,
+            "EIP150" | "TangerineWhistle" => Fork::Tangerine,
+            "EIP158" | "SpuriousDragon" => Fork::SpuriousDragon,
             "Byzantium" => Fork::Byzantium,
             "Constantinople" => Fork::Constantinople,
             "ConstantinopleFix" | "Petersburg" => Fork::Petersburg,
@@ -170,8 +176,29 @@ where
                 )));
             }
         };
-        post_parsed.insert(fork, values);
+        // Two names of one fork (`Paris` and `Merge`, ...) would otherwise overwrite each
+        // other's cases in hash-map order; geth runs both lists, so refuse rather than drop one.
+        if post_parsed.insert(fork, values).is_some() {
+            return Err(serde::de::Error::custom(format!(
+                "post lists {fork:?} under two names; split the fixture",
+            )));
+        }
     }
 
     Ok(post_parsed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn post_with_two_names_of_one_fork_is_refused() {
+        let parse = |json: &str| {
+            deserialize_post(&mut serde_json::Deserializer::from_str(json)).map(|post| post.len())
+        };
+        assert_eq!(parse(r#"{"Paris": [], "Shanghai": []}"#).unwrap(), 2);
+        let err = parse(r#"{"Paris": [], "Merge": []}"#).unwrap_err();
+        assert!(err.to_string().contains("under two names"), "{err}");
+    }
 }

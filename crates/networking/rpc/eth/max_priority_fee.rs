@@ -1,6 +1,7 @@
-use crate::rpc::{RpcApiContext, RpcHandler};
+use crate::eth::gas_tip_estimator::estimate_gas_tip;
+use crate::rpc::{RpcApiContext, RpcHandler, TypedRpcHandler};
 use crate::utils::RpcErr;
-use serde_json::Value;
+use serde_json::{Value, value::RawValue};
 
 // TODO: This does not need a struct,
 // but I'm leaving it like this for consistency
@@ -11,20 +12,26 @@ use serde_json::Value;
 pub struct MaxPriorityFee;
 
 impl RpcHandler for MaxPriorityFee {
-    fn parse(_: &Option<Vec<Value>>) -> Result<Self, RpcErr> {
+    fn parse(_: &Option<Vec<Box<RawValue>>>) -> Result<Self, RpcErr> {
         Ok(MaxPriorityFee {})
     }
 
     async fn handle(&self, context: RpcApiContext) -> Result<Value, RpcErr> {
-        let gas_tip = context
-            .gas_tip_estimator
-            .lock()
-            .await
-            .estimate_gas_tip(&context.storage)
-            .await?;
+        self.handle_typed(&context).await.map(Value::String)
+    }
+}
 
-        let gas_as_hex = format!("0x{gas_tip:x}");
-        Ok(serde_json::Value::String(gas_as_hex))
+impl TypedRpcHandler for MaxPriorityFee {
+    type Output = String;
+
+    async fn handle_typed(&self, context: &RpcApiContext) -> Result<String, RpcErr> {
+        let gas_tip = estimate_gas_tip(
+            &context.gas_tip_estimator,
+            &context.storage,
+            context.blockchain.options.min_tip_wei,
+        )
+        .await?;
+        Ok(format!("0x{gas_tip:x}"))
     }
 }
 
@@ -32,17 +39,18 @@ impl RpcHandler for MaxPriorityFee {
 mod tests {
     use super::*;
     use crate::test_utils::{
-        BASE_PRICE_IN_WEI, add_eip1559_tx_blocks, add_legacy_tx_blocks, add_mixed_tx_blocks,
-        default_context_with_storage, example_p2p_node, setup_store,
+        BASE_PRICE_IN_WEI, TestContext, add_blocks_with_transactions, add_eip1559_tx_blocks,
+        add_legacy_tx_blocks, add_mixed_tx_blocks, default_context_with_storage, setup_store,
+        tx_with_tip,
     };
     use crate::{
-        rpc::{RpcApiContext, RpcHandler, map_http_requests},
-        utils::{RpcRequest, parse_json_hex},
+        rpc::{RpcHandler, map_http_requests},
+        utils::{RpcRequest, parse_json_hex, value_to_raw},
     };
-    use ethrex_common::types::MIN_GAS_TIP;
+    use ethrex_common::{U256, types::MIN_GAS_TIP};
     use serde_json::json;
 
-    async fn default_context() -> RpcApiContext {
+    async fn default_context() -> TestContext {
         let storage = setup_store().await;
         default_context_with_storage(storage).await
     }
@@ -54,8 +62,8 @@ mod tests {
         add_legacy_tx_blocks(&context.storage, 100, 10).await;
 
         let gas_price = MaxPriorityFee {};
-        let response = gas_price.handle(context).await.unwrap();
-        let parsed_result = parse_json_hex(&response).unwrap();
+        let response = gas_price.handle(context.clone()).await.unwrap();
+        let parsed_result = parse_json_hex(&value_to_raw(&response)).unwrap();
         assert_eq!(parsed_result, BASE_PRICE_IN_WEI);
     }
 
@@ -66,8 +74,8 @@ mod tests {
         add_eip1559_tx_blocks(&context.storage, 100, 10).await;
 
         let gas_price = MaxPriorityFee {};
-        let response = gas_price.handle(context).await.unwrap();
-        let parsed_result = parse_json_hex(&response).unwrap();
+        let response = gas_price.handle(context.clone()).await.unwrap();
+        let parsed_result = parse_json_hex(&value_to_raw(&response)).unwrap();
         assert_eq!(parsed_result, BASE_PRICE_IN_WEI);
     }
 
@@ -78,8 +86,8 @@ mod tests {
         add_mixed_tx_blocks(&context.storage, 100, 10).await;
 
         let gas_price = MaxPriorityFee {};
-        let response = gas_price.handle(context).await.unwrap();
-        let parsed_result = parse_json_hex(&response).unwrap();
+        let response = gas_price.handle(context.clone()).await.unwrap();
+        let parsed_result = parse_json_hex(&value_to_raw(&response)).unwrap();
         assert_eq!(parsed_result, BASE_PRICE_IN_WEI);
     }
 
@@ -90,8 +98,8 @@ mod tests {
         add_mixed_tx_blocks(&context.storage, 100, 0).await;
 
         let gas_price = MaxPriorityFee {};
-        let response = gas_price.handle(context).await.unwrap();
-        let parsed_result = parse_json_hex(&response).unwrap();
+        let response = gas_price.handle(context.clone()).await.unwrap();
+        let parsed_result = parse_json_hex(&value_to_raw(&response)).unwrap();
         assert_eq!(parsed_result, MIN_GAS_TIP);
     }
 
@@ -100,9 +108,18 @@ mod tests {
         let context = default_context().await;
         let gas_price = MaxPriorityFee {};
 
-        let response = gas_price.handle(context).await.unwrap();
-        let parsed_result = parse_json_hex(&response).unwrap();
+        let response = gas_price.handle(context.clone()).await.unwrap();
+        let parsed_result = parse_json_hex(&value_to_raw(&response)).unwrap();
         assert_eq!(parsed_result, MIN_GAS_TIP);
+    }
+
+    #[tokio::test]
+    async fn a_median_tip_above_u64_is_returned_in_full() {
+        let context = default_context().await;
+        let tip = U256::from(u64::MAX) + 6;
+        add_blocks_with_transactions(&context.storage, 1, vec![tx_with_tip(tip)]).await;
+        let response = MaxPriorityFee {}.handle(context.clone()).await.unwrap();
+        assert_eq!(response, json!("0x10000000000000005"));
     }
 
     #[tokio::test]
@@ -115,12 +132,11 @@ mod tests {
         });
         let expected_response = json!("0x3b9aca00");
         let request: RpcRequest = serde_json::from_value(raw_json).expect("Test json is not valid");
-        let mut context = default_context().await;
-        context.node_data.local_p2p_node = example_p2p_node();
+        let context = default_context().await;
 
         add_eip1559_tx_blocks(&context.storage, 100, 3).await;
 
-        let response = map_http_requests(&request, context).await.unwrap();
+        let response = map_http_requests(&request, context.clone()).await.unwrap();
         assert_eq!(response, expected_response)
     }
 }

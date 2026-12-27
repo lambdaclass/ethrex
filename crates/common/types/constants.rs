@@ -3,6 +3,8 @@ pub const ELASTICITY_MULTIPLIER: u64 = 2;
 pub const BASE_FEE_MAX_CHANGE_DENOMINATOR: u128 = 8;
 pub const GAS_LIMIT_ADJUSTMENT_FACTOR: u64 = 1024;
 pub const GAS_LIMIT_MINIMUM: u64 = 5000;
+/// The highest gas limit a block can have: 2^63 - 1, so that it fits a signed 64-bit integer.
+pub const MAX_GAS_LIMIT: u64 = i64::MAX as u64;
 pub const DEFAULT_BUILDER_GAS_CEIL: u64 = 60_000_000;
 pub const GWEI_TO_WEI: u64 = 1_000_000_000;
 pub const INITIAL_BASE_FEE: u64 = 1_000_000_000; //Initial base fee as defined in [EIP-1559](https://eips.ethereum.org/EIPS/eip-1559)
@@ -12,10 +14,9 @@ pub const VERSIONED_HASH_VERSION_KZG: u8 = 0x01; // Defined in [EIP-4844](https:
 /// Minimum tip, obtained from geth's default miner config (https://github.com/ethereum/go-ethereum/blob/f750117ad19d623622cc4a46ea361a716ba7407e/miner/miner.go#L56)
 ///
 /// Scope: this constant is consumed only by the RPC gas-price estimators
-/// (`eth_gasPrice`, `eth_maxPriorityFeePerGas`). It is NOT a mempool
-/// admission gate — zero-tip transactions are currently admitted.
-///
-/// TODO: This should be configurable along with the tip filter on https://github.com/lambdaclass/ethrex/issues/680
+/// (`eth_gasPrice`, `eth_maxPriorityFeePerGas`). The mempool admission
+/// floor is a separate, lower default (see
+/// `ethrex_blockchain::DEFAULT_MIN_TIP_WEI`).
 pub const MIN_GAS_TIP: u64 = 1000000;
 
 // Blob size related
@@ -32,6 +33,10 @@ pub const FIELD_ELEMENTS_PER_EXT_BLOB: usize = 2 * FIELD_ELEMENTS_PER_BLOB;
 pub const FIELD_ELEMENTS_PER_CELL: usize = 64;
 pub const BYTES_PER_CELL: usize = FIELD_ELEMENTS_PER_CELL * BYTES_PER_FIELD_ELEMENT;
 pub const CELLS_PER_EXT_BLOB: usize = FIELD_ELEMENTS_PER_EXT_BLOB / FIELD_ELEMENTS_PER_CELL;
+/// Maximum blobs a single transaction may carry from Osaka onwards.
+pub const MAX_BLOB_COUNT: usize = 6;
+/// Maximum blobs a single transaction may carry before Osaka.
+pub const MAX_BLOB_COUNT_ELECTRA: usize = 9;
 
 // Mempool admission size caps — peer-policy defaults, not consensus.
 // Matches geth `txMaxSize` (legacypool) and `txMaxSize` (blobpool), reth

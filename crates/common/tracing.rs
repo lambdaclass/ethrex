@@ -18,10 +18,10 @@
 //!       from this endpoint. Consumers: Blockscout, Foundry, Tenderly, anything reading
 //!       `debug_traceTransaction`.
 //!     - [`Eip3155Step`] — strict [EIP-3155](https://eips.ethereum.org/EIPS/eip-3155)
-//!       shape: numeric `op` byte + separate `opName`, `"0xN"` hex `gas`/`gasCost`/`refund`,
-//!       `stack:[]` (never null) when disabled. Used by streaming sinks that want
-//!       spec-conformant per-step JSONL — e.g. the `ef-tests-statev2 statetest` subcommand
-//!       feeding goevmlab.
+//!       shape: numeric `op` byte + separate `opName`, `"0xN"` hex `gas`/`gasCost`,
+//!       numeric `refund`, `stack:[]` (never null) when disabled. Used by streaming sinks
+//!       that want spec-conformant per-step JSONL — e.g. `ethrex-evm statetest` and the
+//!       `ef-tests-statev2 statetest` subcommand, both feeding goevmlab.
 //!
 //! Adding a third format (Parity-style flat call, opcode-count tracers, …) means another
 //! newtype with its own `Serialize` impl. No changes to the data types or capture layer.
@@ -40,6 +40,7 @@ use ethereum_types::H256;
 use ethereum_types::{Address, U256};
 use serde::Serialize;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 /// Collection of traces of each call frame as defined in geth's `callTracer` output
 /// https://geth.ethereum.org/docs/developers/evm-tracing/built-in-tracers#call-tracer
@@ -55,27 +56,63 @@ pub struct CallTraceFrame {
     pub call_type: CallType,
     /// Address that initiated the call
     pub from: Address,
-    /// Address that received the call
-    pub to: Address,
-    /// Amount transfered
-    pub value: U256,
+    /// Address that received the call. Omitted when absent (geth's `to,omitempty`),
+    /// e.g. nil'd for a failed CREATE/CREATE2.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub to: Option<Address>,
+    /// Amount transferred. Omitted when absent (geth's `value,omitempty`) — notably
+    /// `STATICCALL`, which geth traces with a nil value.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub value: Option<U256>,
     /// Gas provided for the call
     #[serde(with = "crate::serde_utils::u64::hex_str")]
     pub gas: u64,
     /// Gas used by the call
     #[serde(with = "crate::serde_utils::u64::hex_str")]
     pub gas_used: u64,
-    /// Call data
+    /// EIP-8037 gross (pre-refund) regular gas used by the transaction — its contribution
+    /// to `block_regular_gas_used` (EIP-7778). Set only on the top-level frame of an
+    /// Amsterdam+ transaction; sub-frame attribution is unspecified.
+    #[serde(
+        default,
+        with = "crate::serde_utils::u64::hex_str_opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub regular_gas_used: Option<u64>,
+    /// EIP-8037 gross (pre-refund) state gas used by the transaction, net of source-based
+    /// state-gas refunds — its contribution to `block_state_gas_used`. Set only on the
+    /// top-level frame of an Amsterdam+ transaction.
+    #[serde(
+        default,
+        with = "crate::serde_utils::u64::hex_str_opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub state_gas_used: Option<u64>,
+    /// EIP-3529 gas refund applied to the transaction. Set only on the top-level frame of
+    /// an Amsterdam+ transaction.
+    #[serde(
+        default,
+        with = "crate::serde_utils::u64::hex_str_opt",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub gas_refund: Option<u64>,
+    /// Call data (always present, matching geth's non-optional `input`)
     #[serde(with = "crate::serde_utils::bytes")]
     pub input: Bytes,
-    /// Return data
-    #[serde(with = "crate::serde_utils::bytes")]
+    /// Return data. Omitted when empty (geth's `output,omitempty`).
+    #[serde(
+        with = "crate::serde_utils::bytes",
+        skip_serializing_if = "Bytes::is_empty"
+    )]
     pub output: Bytes,
-    /// Error returned if the call failed
+    /// Error returned if the call failed. Omitted when absent (geth's `error,omitempty`).
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
-    /// Revert reason if the call reverted
+    /// Revert reason if the call reverted. Omitted when absent (geth's `revertReason,omitempty`).
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub revert_reason: Option<String>,
-    /// List of nested sub-calls
+    /// List of nested sub-calls. Omitted when empty (geth's `calls,omitempty`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub calls: Vec<CallTraceFrame>,
     /// Logs (if enabled)
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -101,6 +138,12 @@ pub struct CallLog {
     pub topics: Vec<H256>,
     #[serde(with = "crate::serde_utils::bytes")]
     pub data: Bytes,
+    /// Block-absolute log index, matching geth's `log.Index` (a counter running across
+    /// every tx in the block). Seeded per tx from the preceding txs' log count.
+    #[serde(with = "crate::serde_utils::u64::hex_str")]
+    pub index: u64,
+    /// Position of this log relative to the subcalls of the enclosing frame.
+    #[serde(with = "crate::serde_utils::u64::hex_str")]
     pub position: u64,
 }
 
@@ -196,8 +239,9 @@ pub struct OpcodeStep {
     /// `Some(map)` at SLOAD/SSTORE steps when storage capture is enabled; `None`
     /// otherwise. The map is a cumulative snapshot of every slot touched by an
     /// SLOAD/SSTORE so far in the transaction — matching geth's structLogger.
-    /// The tracer maintains this in `LevmOpcodeTracer::cumulative_storage`.
-    pub storage: Option<BTreeMap<H256, H256>>,
+    /// The tracer maintains this in `LevmOpcodeTracer::cumulative_storage`; steps between
+    /// two changes to it share one snapshot instead of each holding a copy.
+    pub storage: Option<Arc<BTreeMap<H256, H256>>>,
     pub error: Option<String>,
 }
 
@@ -643,7 +687,8 @@ impl serde::Serialize for StructLoggerResult<'_> {
 //
 //   - `op`: numeric opcode byte (e.g. `96` for PUSH1).
 //   - `opName`: separate string mnemonic, always emitted (technically optional per spec).
-//   - `gas`, `gasCost`, `refund`: `"0xN"` hex strings ("Hex-Number" per spec).
+//   - `gas`, `gasCost`: `"0xN"` hex strings ("Hex-Number" per spec).
+//   - `refund`, `memSize`: plain JSON numbers ("Number" per spec; geth agrees).
 //   - `stack`: always an array, never null (spec: "All array attributes MUST be
 //     initialized to empty arrays NOT to null").
 //
@@ -700,7 +745,7 @@ impl serde::Serialize for Eip3155Step<'_> {
             "returnData",
             &format!("0x{}", hex::encode(&step.return_data)),
         )?;
-        map.serialize_entry("refund", &format!("{:#x}", step.refund))?;
+        map.serialize_entry("refund", &step.refund)?;
 
         // Optional fields in spec order: opName, error, memory, storage.
         // opName always emitted (covers both known and unknown opcode bytes).
@@ -726,5 +771,75 @@ impl serde::Serialize for Eip3155Step<'_> {
         }
 
         map.end()
+    }
+}
+
+#[cfg(test)]
+mod opcode_step_wire_tests {
+    use super::*;
+
+    fn step(op: u8, storage: Option<Arc<BTreeMap<H256, H256>>>) -> OpcodeStep {
+        OpcodeStep {
+            pc: 7,
+            op,
+            gas: 1000,
+            gas_cost: 100,
+            mem_size: 0,
+            depth: 1,
+            return_data: Bytes::new(),
+            refund: 0,
+            stack: Some(vec![U256::from(1)]),
+            memory: None,
+            storage,
+            error: None,
+        }
+    }
+
+    /// A shared storage snapshot SHALL serialize exactly as the map it holds, in both
+    /// step formats, and two steps sharing one snapshot SHALL serialize alike.
+    #[test]
+    fn shared_storage_snapshots_keep_the_wire_format() {
+        let snapshot = Arc::new(BTreeMap::from([(
+            H256::from_low_u64_be(1),
+            H256::from_low_u64_be(0x0a),
+        )]));
+        let first = step(0x54, Some(Arc::clone(&snapshot)));
+        let second = step(0x54, Some(snapshot));
+        let key = format!("0x{}", "0".repeat(63) + "1");
+        let value = format!("0x{}", "0".repeat(63) + "a");
+        let emit = StructLoggerEmit::default();
+        let struct_logger =
+            serde_json::to_string(&StructLoggerStep { step: &first, emit }).unwrap();
+        assert_eq!(
+            struct_logger,
+            format!(
+                r#"{{"pc":7,"op":"SLOAD","gas":1000,"gasCost":100,"depth":1,"stack":["0x1"],"storage":{{"{key}":"{value}"}}}}"#
+            )
+        );
+        assert_eq!(
+            struct_logger,
+            serde_json::to_string(&StructLoggerStep {
+                step: &second,
+                emit
+            })
+            .unwrap()
+        );
+        let eip3155 = serde_json::to_string(&Eip3155Step(&first)).unwrap();
+        assert!(
+            eip3155.contains(&format!(r#""storage":{{"{key}":"{value}"}}"#)),
+            "{eip3155}"
+        );
+        assert_eq!(
+            eip3155,
+            serde_json::to_string(&Eip3155Step(&second)).unwrap()
+        );
+        assert!(
+            !serde_json::to_string(&StructLoggerStep {
+                step: &step(0x60, None),
+                emit
+            })
+            .unwrap()
+            .contains("storage")
+        );
     }
 }

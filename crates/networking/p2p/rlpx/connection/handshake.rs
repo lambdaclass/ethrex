@@ -1,15 +1,18 @@
 use super::{
-    codec::RLPxCodec,
+    codec::{AwaitedResponses, RLPxCodec},
     server::{Initiator, Receiver},
 };
 #[cfg(feature = "l2")]
 use crate::rlpx::l2::l2_connection::L2ConnState;
 use crate::{
     rlpx::{
-        connection::server::{ConnectionState, Established},
+        connection::server::{ConnectionId, ConnectionState, Established, WindowCounter},
         error::PeerConnectionError,
-        message::EthCapVersion,
-        utils::{compress_pubkey, decompress_pubkey, ecdh_xchng, kdf, sha256, sha256_hmac},
+        message::{EthCapVersion, SnapCapVersion},
+        utils::{
+            compress_pubkey, decompress_pubkey, ecdh_xchng, kdf, sha256, sha256_hmac,
+            sha256_hmac_verify,
+        },
     },
     types::Node,
 };
@@ -40,7 +43,11 @@ use tokio::{
 use tokio_util::codec::Framed;
 use tracing::{debug, trace};
 
-type Aes128Ctr64BE = ctr::Ctr64BE<aes::Aes128>;
+/// AES-128 in CTR mode, the whole IV being the counter (NIST SP 800-38A).
+type Aes128Ctr128BE = ctr::Ctr128BE<aes::Aes128>;
+
+/// `auth-vsn` and `ack-vsn`, the version of the handshake messages.
+const HANDSHAKE_VERSION: u64 = 4;
 
 // https://github.com/ethereum/go-ethereum/blob/master/p2p/peer.go#L44
 pub const P2P_MAX_MESSAGE_SIZE: usize = 2048;
@@ -58,11 +65,79 @@ pub(crate) struct LocalState {
     pub(crate) init_message: Vec<u8>,
 }
 
+/// Shared wrapper around `Arc<TcpStream>` allowing the RLPx reader task to observe
+/// peer TCP `READ_CLOSED` (`EPOLLRDHUP` / `EV_EOF`) independently of inbound mailbox
+/// backpressure while `Framed<ArcTcpStream, RLPxCodec>` owns frame I/O.
+#[derive(Clone, Debug)]
+pub(crate) struct ArcTcpStream(pub(crate) Arc<TcpStream>);
+
+impl AsyncRead for ArcTcpStream {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        loop {
+            match self.0.try_read(buf.initialize_unfilled()) {
+                Ok(n) => {
+                    buf.advance(n);
+                    return std::task::Poll::Ready(Ok(()));
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    futures::ready!(self.0.poll_read_ready(cx))?;
+                }
+                Err(e) => return std::task::Poll::Ready(Err(e)),
+            }
+        }
+    }
+}
+
+impl AsyncWrite for ArcTcpStream {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        loop {
+            match self.0.try_write(buf) {
+                Ok(n) => return std::task::Poll::Ready(Ok(n)),
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    futures::ready!(self.0.poll_write_ready(cx))?;
+                }
+                Err(e) => return std::task::Poll::Ready(Err(e)),
+            }
+        }
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
 pub(crate) async fn perform(
     state: ConnectionState,
     eth_version: Arc<RwLock<EthCapVersion>>,
-) -> Result<(Established, SplitStream<Framed<TcpStream, RLPxCodec>>), PeerConnectionError> {
-    let (context, node, framed) = match state {
+    snap_version: Arc<RwLock<Option<SnapCapVersion>>>,
+    awaited_responses: Arc<std::sync::Mutex<AwaitedResponses>>,
+) -> Result<
+    (
+        Established,
+        SplitStream<Framed<ArcTcpStream, RLPxCodec>>,
+        Arc<TcpStream>,
+    ),
+    PeerConnectionError,
+> {
+    let (context, node, peer_socket, framed, is_inbound) = match state {
         ConnectionState::Initiator(Initiator { context, node }) => {
             let addr = SocketAddr::new(node.ip, node.tcp_port);
             let mut stream = match tcp_stream(addr).await {
@@ -79,9 +154,18 @@ pub(crate) async fn perform(
             // keccak256(nonce || initiator-nonce)
             let hashed_nonces: [u8; 32] =
                 keccak_hash([remote_state.nonce.0, local_state.nonce.0].concat());
-            let codec = RLPxCodec::new(&local_state, &remote_state, hashed_nonces, eth_version)?;
+            let codec = RLPxCodec::new(
+                &local_state,
+                &remote_state,
+                hashed_nonces,
+                eth_version,
+                snap_version,
+            )?
+            .with_awaited_responses(Arc::clone(&awaited_responses));
             trace!(peer=%node, "Completed handshake as initiator");
-            (context, node, Framed::new(stream, codec))
+            let peer_socket = Arc::new(stream);
+            let framed = Framed::new(ArcTcpStream(Arc::clone(&peer_socket)), codec);
+            (context, node, peer_socket, framed, false)
         }
         ConnectionState::Receiver(Receiver {
             context,
@@ -99,7 +183,14 @@ pub(crate) async fn perform(
             // keccak256(nonce || initiator-nonce)
             let hashed_nonces: [u8; 32] =
                 keccak_hash([local_state.nonce.0, remote_state.nonce.0].concat());
-            let codec = RLPxCodec::new(&local_state, &remote_state, hashed_nonces, eth_version)?;
+            let codec = RLPxCodec::new(
+                &local_state,
+                &remote_state,
+                hashed_nonces,
+                eth_version,
+                snap_version,
+            )?
+            .with_awaited_responses(Arc::clone(&awaited_responses));
             let node = Node::new(
                 peer_addr.ip(),
                 peer_addr.port(),
@@ -107,7 +198,9 @@ pub(crate) async fn perform(
                 remote_state.public_key,
             );
             trace!(peer=%node, "Completed handshake as receiver");
-            (context, node, Framed::new(stream, codec))
+            let peer_socket = Arc::new(stream);
+            let framed = Framed::new(ArcTcpStream(Arc::clone(&peer_socket)), codec);
+            (context, node, peer_socket, framed, true)
         }
         ConnectionState::Established(_) => {
             return Err(PeerConnectionError::StateError(
@@ -122,12 +215,31 @@ pub(crate) async fn perform(
             ));
         }
     };
+    // Do not hold Hello, Status or a small snap request waiting for
+    // acknowledgement of a previous write.
+    if let Err(err) = peer_socket.set_nodelay(true) {
+        debug!(%err, "Could not enable TCP_NODELAY for RLPx");
+    }
     let (sink, stream) = framed.split();
+    let connection_closed = context.shutdown.child_token();
+    // Move the socket sink into a dedicated writer task; the actor keeps only a bounded
+    // sender, so it never blocks on a slow peer's network write (see `spawn_outbound_writer`).
+    let (outbound_tx, outbound_writer_timed_out) =
+        crate::rlpx::connection::server::spawn_outbound_writer(sink, connection_closed.clone());
     Ok((
         Established {
             signer: context.signer,
-            sink,
+            outbound_tx,
+            outbound_writer_timed_out,
+            awaited_responses,
+            snap_serving_limiter: context.snap_serving_limiter.clone(),
+            eth_serving_limiter: context.eth_serving_limiter.clone(),
+            cells_serving_limiter: context.cells_serving_limiter.clone(),
+            tx_admission_limiter: context.tx_admission_limiter.clone(),
+            node_shutdown: context.shutdown.clone(),
+            connection_closed,
             node,
+            is_inbound,
             storage: context.storage.clone(),
             blockchain: context.blockchain.clone(),
             capabilities: vec![],
@@ -135,7 +247,14 @@ pub(crate) async fn perform(
             negotiated_snap_capability: None,
             last_block_range_update_block: 0,
             requested_pooled_txs: HashMap::new(),
+            requested_pooled_txs_72: HashMap::new(),
             pending_tx_requests: Vec::new(),
+            pending_tx_requests_72: Vec::new(),
+            pending_cell_requests: Vec::new(),
+            pending_flush_timer: None,
+            pending_flush_generation: 0,
+            requested_cells: HashMap::new(),
+            last_custody_generation: 0,
             client_version: context.client_version.clone(),
             connection_broadcast_send: context.broadcast.clone(),
             peer_table: context.table.clone(),
@@ -147,12 +266,18 @@ pub(crate) async fn perform(
             current_requests: HashMap::new(),
             disconnect_reason: None,
             is_validated: false,
-            serve_request_window_start: std::time::Instant::now(),
-            serve_requests_in_window: 0,
+            serve_requests: WindowCounter::new(),
+            announced_hashes: WindowCounter::new(),
+            short_tx_answer_strikes: 0,
+            connection_id: ConnectionId::next(),
+            broadcaster_session_id: None,
             txs_sent_to_peer: 0,
             received_txs_from_peer: false,
+            missed_pongs: 0,
+            closed: false,
         },
         stream,
+        peer_socket,
     ))
 }
 
@@ -204,7 +329,7 @@ async fn send_ack<S: AsyncWrite + std::marker::Unpin>(
     })
 }
 
-async fn receive_auth<S: AsyncRead + std::marker::Unpin>(
+pub(crate) async fn receive_auth<S: AsyncRead + std::marker::Unpin>(
     signer: &SecretKey,
     stream: S,
 ) -> Result<RemoteState, PeerConnectionError> {
@@ -225,7 +350,7 @@ async fn receive_auth<S: AsyncRead + std::marker::Unpin>(
     })
 }
 
-async fn receive_ack<S: AsyncRead + std::marker::Unpin>(
+pub(crate) async fn receive_ack<S: AsyncRead + std::marker::Unpin>(
     signer: &SecretKey,
     remote_public_key: H512,
     stream: S,
@@ -250,6 +375,7 @@ async fn receive_ack<S: AsyncRead + std::marker::Unpin>(
     })
 }
 
+#[allow(clippy::as_conversions, clippy::indexing_slicing)]
 async fn receive_handshake_msg<S: AsyncRead + std::marker::Unpin>(
     mut stream: S,
 ) -> Result<Vec<u8>, PeerConnectionError> {
@@ -370,8 +496,11 @@ fn decrypt_message(
     let (iv, rest) = rest
         .split_at_checked(16)
         .ok_or_else(|| PeerConnectionError::InvalidMessageLength)?;
+    // `checked_sub`: a message too short to hold the MAC must be rejected, not underflow.
     let (c, d) = rest
-        .split_at_checked(rest.len() - 32)
+        .len()
+        .checked_sub(32)
+        .and_then(|len| rest.split_at_checked(len))
         .ok_or_else(|| PeerConnectionError::InvalidMessageLength)?;
 
     // Derive the message shared secret.
@@ -388,17 +517,17 @@ fn decrypt_message(
     let aes_key = &buf[..16];
     let mac_key = sha256(&buf[16..]);
 
-    // Verify the MAC.
-    let expected_d = sha256_hmac(&mac_key, &[iv, c], size_data)
+    // Verify the MAC, in constant time.
+    let mac_ok = sha256_hmac_verify(&mac_key, &[iv, c], size_data, d)
         .map_err(|error| PeerConnectionError::CryptographyError(error.to_string()))?;
-    if d != expected_d {
+    if !mac_ok {
         return Err(PeerConnectionError::HandshakeError(String::from(
             "Invalid MAC",
         )));
     }
 
     // Decrypt the message with the AES key.
-    let mut stream_cipher = Aes128Ctr64BE::new_from_slices(aes_key, iv)?;
+    let mut stream_cipher = Aes128Ctr128BE::new_from_slices(aes_key, iv)?;
     let mut decoded = c.to_vec();
     stream_cipher.try_apply_keystream(&mut decoded)?;
     Ok(decoded)
@@ -406,17 +535,41 @@ fn decrypt_message(
 
 fn encrypt_message(
     remote_static_pubkey: &PublicKey,
-    mut encoded_msg: Vec<u8>,
+    encoded_msg: Vec<u8>,
 ) -> Result<Vec<u8>, PeerConnectionError> {
-    const SIGNATURE_SIZE: u16 = 65;
-    const IV_SIZE: u16 = 16;
-    const MAC_FOOTER_SIZE: u16 = 32;
-
     let mut rng = rand::thread_rng();
 
     // Pad with random amount of data. the amount needs to be at least 100 bytes to make
     // the message distinguishable from pre-EIP-8 handshakes.
     let padding_length = rng.gen_range(100..=300);
+
+    // Generate a keypair just for this message.
+    let message_secret_key = SecretKey::new(&mut rng);
+    let iv = H128::random_using(&mut rng);
+
+    encrypt_message_with(
+        remote_static_pubkey,
+        encoded_msg,
+        padding_length,
+        &message_secret_key,
+        iv,
+    )
+}
+
+/// [`encrypt_message`] with its random inputs (padding length, per-message key and IV) given,
+/// so the fuzz harness can build deterministic handshake messages.
+#[allow(clippy::arithmetic_side_effects)]
+pub(crate) fn encrypt_message_with(
+    remote_static_pubkey: &PublicKey,
+    mut encoded_msg: Vec<u8>,
+    padding_length: usize,
+    message_secret_key: &SecretKey,
+    iv: H128,
+) -> Result<Vec<u8>, PeerConnectionError> {
+    const SIGNATURE_SIZE: u16 = 65;
+    const IV_SIZE: u16 = 16;
+    const MAC_FOOTER_SIZE: u16 = 32;
+
     encoded_msg.resize(encoded_msg.len() + padding_length, 0);
 
     // Precompute the size of the message. This is needed for computing the MAC.
@@ -425,19 +578,17 @@ fn encrypt_message(
         .len()
         .try_into()
         .map_err(|_| PeerConnectionError::CryptographyError("Invalid message length".to_owned()))?;
-    let auth_size = ecies_overhead + encoded_msg_len;
+    let auth_size = ecies_overhead.checked_add(encoded_msg_len).ok_or_else(|| {
+        PeerConnectionError::CryptographyError("Invalid message length".to_owned())
+    })?;
     let auth_size_bytes = auth_size.to_be_bytes();
 
-    // Generate a keypair just for this message.
-    let message_secret_key = SecretKey::new(&mut rng);
-
     // Derive a shared secret for this message.
-    let message_secret =
-        ecdh_xchng(&message_secret_key, remote_static_pubkey).map_err(|error| {
-            PeerConnectionError::CryptographyError(format!(
-                "Invalid generated message secret:  {error}"
-            ))
-        })?;
+    let message_secret = ecdh_xchng(message_secret_key, remote_static_pubkey).map_err(|error| {
+        PeerConnectionError::CryptographyError(format!(
+            "Invalid generated message secret:  {error}"
+        ))
+    })?;
 
     // Derive the AES and MAC keys from the message secret.
     let mut secret_keys = [0; 32];
@@ -447,8 +598,7 @@ fn encrypt_message(
     let mac_key = sha256(&secret_keys[16..]);
 
     // Use the AES secret to encrypt the auth message.
-    let iv = H128::random_using(&mut rng);
-    let mut aes_cipher = Aes128Ctr64BE::new_from_slices(aes_key, &iv.0)?;
+    let mut aes_cipher = Aes128Ctr128BE::new_from_slices(aes_key, &iv.0)?;
     aes_cipher.try_apply_keystream(&mut encoded_msg)?;
     let encrypted_auth_msg = encoded_msg;
 
@@ -481,7 +631,7 @@ fn retrieve_remote_ephemeral_key(
     Ok(secp256k1::SECP256K1.recover_ecdsa(&msg, &sig)?)
 }
 
-fn sign_shared_secret(
+pub(crate) fn sign_shared_secret(
     shared_secret: H256,
     local_nonce: H256,
     local_ephemeral_key: &SecretKey,
@@ -507,9 +657,9 @@ pub(crate) struct AuthMessage {
     pub public_key: H512,
     /// The nonce generated by the initiator.
     pub nonce: H256,
-    /// The version of RLPx used by the sender.
-    /// The current version is 5.
-    pub version: u8,
+    /// `auth-vsn`, the handshake version of the sender. EIP-8 has receivers ignore a
+    /// mismatch, so it is not restricted to the versions this node knows.
+    pub version: u64,
 }
 
 impl AuthMessage {
@@ -518,7 +668,7 @@ impl AuthMessage {
             signature,
             public_key,
             nonce,
-            version: 5,
+            version: HANDSHAKE_VERSION,
         }
     }
 }
@@ -560,9 +710,9 @@ pub struct AckMessage {
     pub ephemeral_pubkey: H512,
     /// The nonce generated by the recipient.
     pub nonce: H256,
-    /// The version of RLPx used by the recipient.
-    /// The current version is 5.
-    pub version: u8,
+    /// `ack-vsn`, the handshake version of the recipient. EIP-8 has receivers ignore a
+    /// mismatch, so it is not restricted to the versions this node knows.
+    pub version: u64,
 }
 
 impl AckMessage {
@@ -570,7 +720,7 @@ impl AckMessage {
         Self {
             ephemeral_pubkey,
             nonce,
-            version: 5,
+            version: HANDSHAKE_VERSION,
         }
     }
 
@@ -604,5 +754,139 @@ impl RLPDecode for AckMessage {
             version,
         };
         Ok((this, rest))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aes::cipher::{BlockEncrypt, KeyInit};
+
+    fn key(byte: u8) -> SecretKey {
+        SecretKey::from_byte_array(&[byte; 32]).expect("valid key")
+    }
+
+    /// The counter of CTR mode is the whole 16-byte IV: a carry out of its low 8 bytes goes
+    /// into its high 8 bytes. Random IVs almost never carry, so only a chosen one shows it.
+    #[test]
+    fn handshake_cipher_carries_the_counter_into_the_high_half_of_the_iv() {
+        let (static_key, message_key) = (key(1), key(2));
+        let static_public_key = static_key.public_key(secp256k1::SECP256K1);
+        let mut iv = [0xff; 16];
+        iv[..8].copy_from_slice(&[0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef]);
+        let body: Vec<u8> = (0..=u8::MAX).collect();
+        let padding = 32;
+
+        let message = encrypt_message_with(
+            &static_public_key,
+            body.clone(),
+            padding,
+            &message_key,
+            H128(iv),
+        )
+        .expect("encrypts");
+
+        // size (2) || public key (65) || IV (16) || ciphertext || MAC (32)
+        let ciphertext = &message[2 + 65 + 16..message.len() - 32];
+        let secret = ecdh_xchng(&message_key, &static_public_key).expect("shared secret");
+        let mut keys = [0; 32];
+        kdf(&secret, &mut keys).expect("keys");
+        let block_cipher = aes::Aes128::new_from_slice(&keys[..16]).expect("AES key");
+        let mut expected = [body.clone(), vec![0; padding]].concat();
+        for (i, block) in expected.chunks_mut(16).enumerate() {
+            let counter = u128::from_be_bytes(iv).wrapping_add(i as u128);
+            let mut keystream = counter.to_be_bytes().into();
+            block_cipher.encrypt_block(&mut keystream);
+            for (byte, mask) in block.iter_mut().zip(keystream) {
+                *byte ^= mask;
+            }
+        }
+        assert_eq!(ciphertext, expected);
+
+        let decrypted =
+            decrypt_message(&static_key, &message[2..], &message[..2]).expect("decrypts");
+        assert_eq!(decrypted[..body.len()], body);
+    }
+
+    #[test]
+    fn handshake_messages_carry_version_4() {
+        let auth = AuthMessage::new(Signature::zero(), H512::zero(), H256::zero());
+        assert_eq!(
+            AuthMessage::decode(&auth.encode_to_vec()).map(|auth| auth.version),
+            Ok(4)
+        );
+        let ack = AckMessage::new(H512::zero(), H256::zero());
+        assert_eq!(
+            AckMessage::decode(&ack.encode_to_vec()).map(|ack| ack.version),
+            Ok(4)
+        );
+    }
+
+    /// EIP-8: a receiver ignores a version it does not know, and any extra list element.
+    #[test]
+    fn handshake_messages_of_a_later_version_are_accepted() {
+        let (initiator, recipient) = (key(1), key(2));
+        let (initiator_ephemeral, recipient_ephemeral) = (key(3), key(4));
+        let nonce = H256([7; 32]);
+        for version in [0u64, 5, 255, 256, u64::MAX] {
+            let shared_secret = ecdh_xchng(&initiator, &recipient.public_key(secp256k1::SECP256K1))
+                .expect("shared secret");
+            let signature = sign_shared_secret(shared_secret.into(), nonce, &initiator_ephemeral)
+                .expect("signature");
+            let mut auth = Vec::new();
+            Encoder::new(&mut auth)
+                .encode_field(&signature)
+                .encode_field(&decompress_pubkey(
+                    &initiator.public_key(secp256k1::SECP256K1),
+                ))
+                .encode_field(&nonce)
+                .encode_field(&version)
+                .encode_bytes(&[1, 2, 3])
+                .finish();
+            let auth = encrypt_message(&recipient.public_key(secp256k1::SECP256K1), auth)
+                .expect("encrypts");
+            let (auth, ephemeral_key) =
+                decode_auth_message(&recipient, &auth[2..], &auth[..2]).expect("auth");
+            assert_eq!(auth.version, version);
+            assert_eq!(
+                ephemeral_key,
+                initiator_ephemeral.public_key(secp256k1::SECP256K1)
+            );
+
+            let mut ack = Vec::new();
+            Encoder::new(&mut ack)
+                .encode_field(&decompress_pubkey(
+                    &recipient_ephemeral.public_key(secp256k1::SECP256K1),
+                ))
+                .encode_field(&nonce)
+                .encode_field(&version)
+                .encode_bytes(&[1, 2, 3])
+                .finish();
+            let ack = encrypt_message(&initiator.public_key(secp256k1::SECP256K1), ack)
+                .expect("encrypts");
+            let ack = decode_ack_message(&initiator, &ack[2..], &ack[..2]).expect("ack");
+            assert_eq!(ack.version, version);
+            assert_eq!(
+                ack.get_ephemeral_pubkey(),
+                Some(recipient_ephemeral.public_key(secp256k1::SECP256K1))
+            );
+        }
+    }
+
+    /// Found by the `rlpx_handshake` fuzz target: an auth or ack shorter than
+    /// pubkey (65) + IV (16) + MAC (32) bytes underflowed `rest.len() - 32`, which panics
+    /// in builds with overflow checks (debug, `release-fast`); release builds wrapped and
+    /// happened to reject it.
+    #[test]
+    fn handshake_message_too_short_for_its_mac_is_rejected() {
+        let key = SecretKey::from_byte_array(&[7; 32]).expect("valid key");
+        for len in [81, 100, 112] {
+            let msg = vec![0x04; len];
+            let size = u16::try_from(len).expect("short").to_be_bytes();
+            assert!(matches!(
+                decrypt_message(&key, &msg, &size),
+                Err(PeerConnectionError::InvalidMessageLength)
+            ));
+        }
     }
 }

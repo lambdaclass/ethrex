@@ -3,7 +3,7 @@ use aes_gcm::{Aes128Gcm, KeyInit, aead::AeadMutInPlace};
 use bytes::{BufMut, Bytes};
 use ethrex_common::H256;
 use ethrex_rlp::{
-    decode::RLPDecode,
+    decode::{RLPDecode, decode_rlp_item},
     encode::RLPEncode,
     error::RLPDecodeError,
     structs::{Decoder, Encoder},
@@ -70,6 +70,7 @@ pub struct Packet {
 }
 
 impl Packet {
+    #[allow(clippy::indexing_slicing)]
     pub fn decode(dest_id: &H256, encoded_packet: &[u8]) -> Result<Packet, PacketCodecError> {
         if encoded_packet.len() < MIN_PACKET_SIZE || encoded_packet.len() > MAX_PACKET_SIZE {
             return Err(PacketCodecError::InvalidSize);
@@ -117,6 +118,7 @@ pub struct PacketHeader {
 }
 
 impl PacketHeader {
+    #[allow(clippy::as_conversions, clippy::indexing_slicing)]
     fn decode<T: StreamCipher>(
         cipher: &mut T,
         encoded_packet: &[u8],
@@ -162,6 +164,7 @@ impl PacketHeader {
         })
     }
 
+    #[allow(clippy::as_conversions)]
     fn encode<T: StreamCipher>(
         &self,
         buf: &mut dyn BufMut,
@@ -189,6 +192,7 @@ pub trait PacketTrait {
     fn encode_authdata(&self, buf: &mut dyn BufMut) -> Result<(), PacketCodecError>;
     fn get_encoded_message(&self) -> Vec<u8>;
 
+    #[allow(clippy::arithmetic_side_effects)]
     fn build_header(&self, nonce: &[u8; 12]) -> Result<PacketHeader, PacketCodecError> {
         let mut authdata = Vec::new();
         self.encode_authdata(&mut authdata)?;
@@ -213,6 +217,7 @@ pub trait PacketTrait {
     }
 
     /// Encodes the packet
+    #[allow(clippy::indexing_slicing)]
     fn encode(
         &self,
         nonce: &[u8; 12],
@@ -264,15 +269,24 @@ impl PacketTrait for Ordinary {
 }
 
 impl Ordinary {
-    pub fn decode(packet: &Packet, decrypt_key: &[u8]) -> Result<Ordinary, PacketCodecError> {
+    /// Extracts the 32-byte source node id from an ordinary packet's authdata.
+    ///
+    /// The authdata length is peer-controlled, so this is length-checked: an ordinary packet
+    /// carries exactly the 32-byte src-id as authdata, and anything else is rejected rather
+    /// than panicking in `H256::from_slice`. Callers that need the src-id before decrypting
+    /// (e.g. to look up the session key) must go through here, not `H256::from_slice` directly.
+    pub fn src_id(packet: &Packet) -> Result<H256, PacketCodecError> {
         if packet.header.authdata.len() != 32 {
             return Err(PacketCodecError::InvalidSize);
         }
+        Ok(H256::from_slice(&packet.header.authdata))
+    }
+
+    pub fn decode(packet: &Packet, decrypt_key: &[u8]) -> Result<Ordinary, PacketCodecError> {
+        let src_id = Self::src_id(packet)?;
 
         let mut message = packet.encrypted_message.to_vec();
         decrypt_message(decrypt_key, packet, &mut message)?;
-
-        let src_id = H256::from_slice(&packet.header.authdata);
 
         let message = Message::decode(&message).map_err(|_e| {
             PacketCodecError::InvalidMessage(message.first().copied().unwrap_or(0))
@@ -283,6 +297,7 @@ impl Ordinary {
 
 /// Decrypts a message using AES-128-GCM.
 /// The message is decrypted in place.
+#[allow(clippy::indexing_slicing)]
 pub fn decrypt_message(
     key: &[u8],
     packet: &Packet,
@@ -340,8 +355,15 @@ impl PacketTrait for WhoAreYou {
 }
 
 impl WhoAreYou {
+    #[allow(clippy::indexing_slicing)]
     pub fn decode(packet: &Packet) -> Result<WhoAreYou, PacketCodecError> {
-        let authdata = packet.header.authdata.clone();
+        // A peer controls the authdata length. WHOAREYOU authdata is exactly a 16-byte
+        // id-nonce followed by an 8-byte enr-seq; reject anything else before slicing so a
+        // short authdata can't panic on `authdata[..16]`.
+        let authdata = &packet.header.authdata;
+        if authdata.len() != 24 {
+            return Err(PacketCodecError::InvalidSize);
+        }
         let id_nonce = u128::from_be_bytes(authdata[..16].try_into()?);
         let enr_seq = u64::from_be_bytes(authdata[16..].try_into()?);
 
@@ -363,6 +385,11 @@ impl HandshakeAuthdata {
     /// Decodes the authdata from a handshake packet header.
     /// This can be called before decryption to extract the ephemeral public key
     /// needed for session key derivation.
+    #[allow(
+        clippy::arithmetic_side_effects,
+        clippy::as_conversions,
+        clippy::indexing_slicing
+    )]
     pub fn decode(authdata: &[u8]) -> Result<Self, PacketCodecError> {
         if authdata.len() < HANDSHAKE_AUTHDATA_HEAD {
             return Err(PacketCodecError::InvalidSize);
@@ -530,6 +557,7 @@ impl Message {
         }
     }
 
+    #[allow(clippy::indexing_slicing)]
     pub fn decode(message: &[u8]) -> Result<Message, RLPDecodeError> {
         let &message_type = message.first().ok_or(RLPDecodeError::InvalidLength)?;
         match message_type {
@@ -704,7 +732,21 @@ impl RLPDecode for NodesMessage {
         let decoder = Decoder::new(rlp)?;
         let (req_id, decoder) = decoder.decode_field("req_id")?;
         let (total, decoder) = decoder.decode_field("total")?;
-        let (nodes, decoder) = decoder.decode_field("nodes")?;
+        let (encoded_nodes, decoder) = decoder.get_encoded_item_ref()?;
+        let (is_list, mut records, _) = decode_rlp_item(encoded_nodes)?;
+        if !is_list {
+            return Err(RLPDecodeError::UnexpectedString);
+        }
+        // The sender passes on records other nodes signed, so one that does not decode is
+        // skipped: failing the response over it would lose the rest of them.
+        let mut nodes = Vec::new();
+        while !records.is_empty() {
+            let (encoded_record, rest) = split_declared_item(records)?;
+            if let Ok(record) = NodeRecord::decode(encoded_record) {
+                nodes.push(record);
+            }
+            records = rest;
+        }
 
         Ok((
             Self {
@@ -715,6 +757,37 @@ impl RLPDecode for NodesMessage {
             decoder.finish()?,
         ))
     }
+}
+
+/// Splits the first item, header included, off `items`, the payload of an RLP list.
+///
+/// The item is as long as its header declares, even if that is not the canonical header for the
+/// length (it has leading zeros, or the long form for a short item). Refusing such an item is
+/// left to its decoding, so the items after it are still found. This fails only if the item does
+/// not end within `items`.
+fn split_declared_item(items: &[u8]) -> Result<(&[u8], &[u8]), RLPDecodeError> {
+    let prefix = *items.first().ok_or(RLPDecodeError::InvalidLength)?;
+    // The bytes the length takes after the prefix, or the length the prefix holds itself.
+    let (length_size, short_length) = match prefix {
+        0x00..=0x7f => (0, 0),
+        0x80..=0xb7 => (0, prefix.saturating_sub(0x80)),
+        0xb8..=0xbf => (prefix.saturating_sub(0xb7), 0),
+        0xc0..=0xf7 => (0, prefix.saturating_sub(0xc0)),
+        0xf8..=0xff => (prefix.saturating_sub(0xf7), 0),
+    };
+    let header_length = usize::from(length_size).saturating_add(1);
+    items
+        .get(1..header_length)
+        .and_then(|length| {
+            length
+                .iter()
+                .try_fold(usize::from(short_length), |length, byte| {
+                    length.checked_mul(256)?.checked_add(usize::from(*byte))
+                })
+        })
+        .and_then(|length| header_length.checked_add(length))
+        .and_then(|end| items.split_at_checked(end))
+        .ok_or(RLPDecodeError::InvalidLength)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -814,5 +887,75 @@ impl RLPDecode for TicketMessage {
             },
             decoder.finish()?,
         ))
+    }
+}
+
+#[cfg(test)]
+mod authdata_tests {
+    use super::*;
+
+    fn packet_with_authdata(flag: u8, authdata: Vec<u8>) -> Packet {
+        Packet {
+            masking_iv: [0u8; IV_MASKING_SIZE],
+            header: PacketHeader {
+                static_header: [0u8; STATIC_HEADER_SIZE],
+                flag,
+                nonce: [0u8; 12],
+                authdata,
+                header_end_offset: 0,
+            },
+            encrypted_message: Vec::new(),
+        }
+    }
+
+    /// A WHOAREYOU packet needs 24 authdata bytes (16-byte id-nonce + 8-byte enr-seq). A peer
+    /// can forge a shorter one; decoding must return an error, not panic on `authdata[..16]`.
+    #[test]
+    fn who_are_you_decode_rejects_short_authdata() {
+        let packet = packet_with_authdata(WhoAreYou::TYPE_FLAG, vec![0u8; 8]);
+        assert!(
+            matches!(
+                WhoAreYou::decode(&packet),
+                Err(PacketCodecError::InvalidSize)
+            ),
+            "short WHOAREYOU authdata must be rejected, not panic"
+        );
+    }
+
+    /// The length check is exact (`!= 24`), so over-length authdata is rejected too — a peer
+    /// can't smuggle trailing bytes past `authdata[16..]`.
+    #[test]
+    fn who_are_you_decode_rejects_over_length_authdata() {
+        let packet = packet_with_authdata(WhoAreYou::TYPE_FLAG, vec![0u8; 32]);
+        assert!(
+            matches!(
+                WhoAreYou::decode(&packet),
+                Err(PacketCodecError::InvalidSize)
+            ),
+            "over-length WHOAREYOU authdata must be rejected"
+        );
+    }
+
+    /// The ordinary-packet handler reads the 32-byte source id straight from `authdata` before
+    /// the session lookup; a peer can send authdata of any length, so extracting the id must be
+    /// length-checked rather than panicking in `H256::from_slice`.
+    #[test]
+    fn ordinary_src_id_rejects_short_authdata() {
+        let packet = packet_with_authdata(Ordinary::TYPE_FLAG, vec![0u8; 8]);
+        assert!(
+            matches!(
+                Ordinary::src_id(&packet),
+                Err(PacketCodecError::InvalidSize)
+            ),
+            "short ordinary authdata must be rejected, not panic"
+        );
+    }
+
+    /// A well-formed 32-byte ordinary authdata still yields the src id.
+    #[test]
+    fn ordinary_src_id_accepts_32_byte_authdata() {
+        let packet = packet_with_authdata(Ordinary::TYPE_FLAG, vec![7u8; 32]);
+        let src_id = Ordinary::src_id(&packet).expect("32-byte authdata must decode");
+        assert_eq!(src_id, H256::from_slice(&[7u8; 32]));
     }
 }

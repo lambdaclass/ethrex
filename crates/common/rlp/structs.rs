@@ -125,6 +125,72 @@ impl<'a> Decoder<'a> {
     }
 }
 
+/// Counts the items of `list` without decoding them. A list of more than `max_items` is an error.
+pub fn count_bounded_rlp_items(
+    list: &[u8],
+    field_name: &str,
+    max_items: usize,
+) -> Result<usize, RLPDecodeError> {
+    let mut items = Decoder::new(list)?;
+    let mut count = 0usize;
+    while !items.is_done() {
+        if count >= max_items {
+            return Err(RLPDecodeError::Custom(format!(
+                "field '{field_name}' exceeded maximum {max_items} elements"
+            )));
+        }
+        (_, items) = items.get_encoded_item_ref()?;
+        count = count.saturating_add(1);
+    }
+    items.finish()?;
+    Ok(count)
+}
+
+/// Most memory [`decode_bounded_items`] asks for at once. It counts items before it knows whether
+/// they are valid, and 16 MiB hold as many malformed one-byte items as would take over 1 GiB.
+pub const MAX_RESERVED_MEMORY: usize = 160 * 1024 * 1024;
+
+/// Decodes `list`, of at most `max_items` items. They are counted before any is decoded, so a
+/// longer list is refused without allocating for its items, and a list that is accepted has no
+/// room for more than it holds, where decoding it as a `Vec` may leave room for twice as many.
+///
+/// Where the length of the list limits its items, because the shortest valid one takes several
+/// bytes, `max_items` should say so. If they would take over [`MAX_RESERVED_MEMORY`], there is
+/// only room for that much until the items that fill it have been decoded.
+pub fn decode_bounded_items<T: RLPDecode>(
+    list: &[u8],
+    field_name: &str,
+    max_items: usize,
+) -> Result<Vec<T>, RLPDecodeError> {
+    let count = count_bounded_rlp_items(list, field_name, max_items)?;
+    let max_reserved = MAX_RESERVED_MEMORY
+        .checked_div(size_of::<T>())
+        .unwrap_or(count);
+    let mut out = Vec::new();
+    let mut items = Decoder::new(list)?;
+    while !items.is_done() {
+        if out.len() == out.capacity() {
+            out.reserve_exact(count.saturating_sub(out.len()).min(max_reserved));
+        }
+        let (item, rest) = items.decode_field::<T>(field_name)?;
+        out.push(item);
+        items = rest;
+    }
+    items.finish()?;
+    Ok(out)
+}
+
+/// Decodes the next field as a list with [`decode_bounded_items`].
+pub fn decode_bounded_list<'a, T: RLPDecode>(
+    decoder: Decoder<'a>,
+    field_name: &str,
+    max_items: usize,
+) -> Result<(Vec<T>, Decoder<'a>), RLPDecodeError> {
+    let (list, rest) = decoder.get_encoded_item_ref()?;
+    let items = decode_bounded_items(list, field_name, max_items)?;
+    Ok((items, rest))
+}
+
 fn field_decode_error<T>(field_name: &str, err: RLPDecodeError) -> RLPDecodeError {
     let typ = core::any::type_name::<T>();
     let err_msg = format!("Error decoding field '{field_name}' of type {typ}: {err}");
@@ -234,5 +300,32 @@ impl<'a> Encoder<'a> {
     pub fn encode_bytes(mut self, value: &[u8]) -> Self {
         <[u8] as RLPEncode>::encode(value, &mut self.temp_buf);
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An item encoded in one byte that takes 64 KiB.
+    struct Page(#[allow(dead_code)] [u8; 1 << 16]);
+
+    impl RLPDecode for Page {
+        fn decode_unfinished(rlp: &[u8]) -> Result<(Self, &[u8]), RLPDecodeError> {
+            let (byte, rest) = u8::decode_unfinished(rlp)?;
+            Ok((Self([byte; 1 << 16]), rest))
+        }
+    }
+
+    /// A list that takes more than is reserved at once is decoded whole, and still has no room for
+    /// more than it holds.
+    #[test]
+    fn a_list_over_the_reserved_memory_is_decoded_whole() {
+        let count = MAX_RESERVED_MEMORY / size_of::<Page>() + 1;
+        let mut list = Vec::new();
+        encode_length(count, &mut list);
+        list.resize(list.len() + count, 1);
+        let pages = decode_bounded_items::<Page>(&list, "pages", usize::MAX).unwrap();
+        assert_eq!((pages.len(), pages.capacity()), (count, count));
     }
 }

@@ -1,0 +1,309 @@
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use anyhow::{Context, Result, ensure};
+use bytes::Bytes;
+use ethrex_blockchain::Blockchain;
+use ethrex_blockchain::payload::{BuildPayloadArgs, create_payload};
+use ethrex_common::types::block_access_list::BlockAccessList;
+use ethrex_common::types::{
+    Block, ELASTICITY_MULTIPLIER, Genesis, GenesisAccount, compute_receipts_root_and_logs_bloom,
+};
+use ethrex_common::{Address, H256, U256};
+use ethrex_crypto::NativeCrypto;
+use ethrex_storage::{EngineType, Store};
+use ethrex_vm::system_contracts::SYSTEM_CONTRACTS;
+
+use crate::workloads::{
+    BenchAccount, BlockWorkloadStats, DEFI_POOL_ADDR, ERC20_ADDR, FEE_RECIPIENT,
+    INITIAL_ERC20_BALANCE, INITIAL_POOL_RESERVE, NUM_HOT_POOLS, WorkloadKind,
+    build_block_transactions, defi_pool_bytecode, defi_pool_reserve_slot, defi_user_slot,
+    erc20_balance_slot, erc20_bytecode, generate_accounts,
+};
+
+/// Embedded Amsterdam (`EIP-7928 BAL`) genesis template carrying the canonical system contract
+/// predeploys (EIP-4788, EIP-2935, EIP-6110, EIP-7002, EIP-7251, EIP-8282).
+const AMSTERDAM_GENESIS_JSON: &str = include_str!("../../../fixtures/genesis/l1-bal.json");
+
+/// Practical upper bounds guarding CLI/library callers against accidental OOM, allocation panics,
+/// or exceeding Ethereum's 8 MiB Osaka RLP block-size limit.
+pub const MAX_TOTAL_BLOCKS: usize = 1_000;
+pub const MAX_TOTAL_TXS: usize = 250_000;
+pub const MAX_ACCOUNTS: usize = 250_000;
+
+/// A generated, cryptographically valid Amsterdam block paired with its canonical EIP-7928 BAL.
+#[derive(Clone)]
+pub struct GeneratedBlock {
+    pub block: Block,
+    pub bal: Arc<BlockAccessList>,
+    pub stats: BlockWorkloadStats,
+}
+
+/// Complete deterministic benchmark corpus: Amsterdam genesis + consecutive valid blocks.
+pub struct GeneratedCorpus {
+    pub genesis: Genesis,
+    pub accounts: Vec<BenchAccount>,
+    pub blocks: Vec<GeneratedBlock>,
+}
+
+/// Build a self-contained Amsterdam (`EIP-7928 BAL`) genesis with:
+/// - all canonical Amsterdam system contracts,
+/// - `accounts` pre-funded with `1,000,000 ETH` each,
+/// - deployed ERC-20 contract with pre-seeded per-account token balances,
+/// - deployed AMM pool contract with pre-seeded hot liquidity pools,
+/// - a block gas limit sized for `txs_per_block` transactions.
+pub fn build_amsterdam_genesis(
+    workload: WorkloadKind,
+    txs_per_block: usize,
+    accounts: &[BenchAccount],
+) -> Result<Genesis> {
+    let mut genesis: Genesis = serde_json::from_str(AMSTERDAM_GENESIS_JSON)
+        .context("parse embedded Amsterdam genesis fixture")?;
+
+    // Keep ONLY the canonical system contracts from the fixture (drop unrelated fixture EOAs)
+    // so genesis state stays lean and deterministic.
+    let system_addrs: Vec<Address> = SYSTEM_CONTRACTS.iter().map(|c| c.address).collect();
+    genesis.alloc.retain(|addr, _| system_addrs.contains(addr));
+
+    // Size the block gas limit generously so every generated transaction fits in one Amsterdam
+    // block (EIP-1559 base fee starts at 1 gwei in genesis and adjusts normally per block).
+    let needed_gas = (txs_per_block as u64)
+        .checked_mul(workload.max_gas_per_tx())
+        .and_then(|v| v.checked_mul(2))
+        .context("block gas limit calculation overflowed u64")?;
+    genesis.gas_limit = needed_gas.max(60_000_000);
+    genesis.base_fee_per_gas = Some(1_000_000_000);
+
+    let rich_eth = U256::from(1_000_000u64) * U256::from(1_000_000_000_000_000_000u128);
+    for acc in accounts {
+        genesis.alloc.insert(
+            acc.address,
+            GenesisAccount {
+                code: Bytes::new(),
+                storage: BTreeMap::new(),
+                balance: rich_eth,
+                nonce: 0,
+            },
+        );
+    }
+
+    // Deploy ERC-20 contract with pre-seeded balances for every benchmark account.
+    if matches!(
+        workload,
+        WorkloadKind::Erc20Transfers | WorkloadKind::MixedDefi
+    ) {
+        let mut erc20_storage = BTreeMap::new();
+        let initial_tokens = U256::from(INITIAL_ERC20_BALANCE);
+        for acc in accounts {
+            let slot = U256::from_big_endian(erc20_balance_slot(acc.address).as_bytes());
+            erc20_storage.insert(slot, initial_tokens);
+        }
+        genesis.alloc.insert(
+            ERC20_ADDR,
+            GenesisAccount {
+                code: erc20_bytecode()?,
+                storage: erc20_storage,
+                balance: U256::zero(),
+                nonce: 1,
+            },
+        );
+    }
+
+    // Deploy hot synthetic constant-product AMM pools for `mixed-defi`.
+    if matches!(workload, WorkloadKind::MixedDefi) {
+        let mut pool_storage = BTreeMap::new();
+        let initial_reserve = U256::from(INITIAL_POOL_RESERVE);
+        for pool_id in 0..NUM_HOT_POOLS {
+            let r0 = U256::from_big_endian(defi_pool_reserve_slot(pool_id, 0).as_bytes());
+            let r1 = U256::from_big_endian(defi_pool_reserve_slot(pool_id, 1).as_bytes());
+            pool_storage.insert(r0, initial_reserve);
+            pool_storage.insert(r1, initial_reserve);
+        }
+        // Pre-seed per-caller output balance slots to non-zero so swaps measure steady-state EVM
+        // execution gas rather than Amsterdam EIP-8037 cold state-creation gas.
+        let one = U256::from(1u64);
+        for acc in accounts {
+            let slot = U256::from_big_endian(defi_user_slot(acc.address).as_bytes());
+            pool_storage.insert(slot, one);
+        }
+        genesis.alloc.insert(
+            DEFI_POOL_ADDR,
+            GenesisAccount {
+                code: defi_pool_bytecode()?,
+                storage: pool_storage,
+                balance: U256::zero(),
+                nonce: 1,
+            },
+        );
+    }
+
+    Ok(genesis)
+}
+
+/// Generate `total_blocks` consecutive, cryptographically valid Amsterdam blocks with exact
+/// `state_root`, `receipts_root`, `logs_bloom`, `gas_used`, `requests_hash`, and EIP-7928 BAL.
+pub async fn generate_corpus(
+    workload: WorkloadKind,
+    total_blocks: usize,
+    txs_per_block: usize,
+    num_accounts: usize,
+    conflict_ratio: f64,
+    seed: u64,
+) -> Result<GeneratedCorpus> {
+    let max_txs = workload.max_txs_per_block();
+    ensure!(
+        (1..=MAX_TOTAL_BLOCKS).contains(&total_blocks),
+        "total_blocks must be in 1..={MAX_TOTAL_BLOCKS}, got {total_blocks}"
+    );
+    ensure!(
+        (1..=max_txs).contains(&txs_per_block),
+        "txs_per_block for {} must be in 1..={max_txs}, got {txs_per_block}",
+        workload.as_str()
+    );
+    let total_txs = total_blocks
+        .checked_mul(txs_per_block)
+        .context("total_blocks * txs_per_block overflowed usize")?;
+    ensure!(
+        total_txs <= MAX_TOTAL_TXS,
+        "total corpus transactions ({total_txs}) exceeds maximum {MAX_TOTAL_TXS}"
+    );
+    ensure!(
+        (2..=MAX_ACCOUNTS).contains(&num_accounts),
+        "accounts must be in 2..={MAX_ACCOUNTS}, got {num_accounts}"
+    );
+
+    let accounts = generate_accounts(seed, num_accounts)?;
+    let genesis = build_amsterdam_genesis(workload, txs_per_block, &accounts)?;
+
+    let mut store = Store::new("gigagas-generator", EngineType::InMemory)
+        .context("create in-memory generator store")?;
+    store
+        .add_initial_state(genesis.clone())
+        .await
+        .context("initialize generator genesis state")?;
+
+    let chain_id = store.get_chain_config().chain_id;
+    let blockchain = Blockchain::default_with_store(store.clone());
+
+    let mut parent_header = store
+        .get_block_header(0)
+        .context("read generator genesis header")?
+        .context("generator genesis header missing")?;
+
+    let mut nonces = vec![0u64; accounts.len()];
+    let mut blocks = Vec::with_capacity(total_blocks);
+
+    for block_idx in 0..total_blocks {
+        let (txs, stats) = build_block_transactions(
+            workload,
+            chain_id,
+            block_idx,
+            txs_per_block,
+            conflict_ratio,
+            &accounts,
+            &mut nonces,
+        )?;
+        let expected_tx_count = txs.len();
+
+        let args = BuildPayloadArgs {
+            parent: parent_header.hash(),
+            timestamp: parent_header.timestamp.saturating_add(12),
+            fee_recipient: FEE_RECIPIENT,
+            random: H256::from_low_u64_be((block_idx as u64).saturating_add(1)),
+            withdrawals: Some(Vec::new()),
+            beacon_root: Some(H256::from_low_u64_be(0x1000 + block_idx as u64)),
+            slot_number: Some((block_idx as u64).saturating_add(1)),
+            version: 1,
+            elasticity_multiplier: ELASTICITY_MULTIPLIER,
+            gas_ceil: parent_header.gas_limit,
+        };
+        let template = create_payload(&args, &store, Bytes::new())
+            .with_context(|| format!("create payload template for block {}", block_idx + 1))?;
+        let built = blockchain
+            .build_payload_with_transactions(template, txs)
+            .with_context(|| format!("build payload for block {}", block_idx + 1))?;
+
+        let block = built.payload;
+        let bal = built.block_access_list.with_context(|| {
+            format!(
+                "Amsterdam block {} missing generated BAL",
+                block.header.number
+            )
+        })?;
+
+        ensure!(
+            block.body.transactions.len() == expected_tx_count,
+            "block {} included {} txs, expected {}",
+            block.header.number,
+            block.body.transactions.len(),
+            expected_tx_count
+        );
+        let expected_bal_hash = block.header.block_access_list_hash.with_context(|| {
+            format!(
+                "Amsterdam block {} missing block_access_list_hash",
+                block.header.number
+            )
+        })?;
+        ensure!(
+            bal.compute_hash(&NativeCrypto) == expected_bal_hash,
+            "generated BAL hash mismatch at block {}",
+            block.header.number
+        );
+        bal.validate_ordering().map_err(|e| {
+            anyhow::anyhow!(
+                "generated BAL ordering error at block {}: {e}",
+                block.header.number
+            )
+        })?;
+
+        let bal_arc = Arc::new(bal);
+        // Advance generator store so block N+1 builds on exact post-state of block N, and verify
+        // that every generated transaction succeeded (no silent bytecode reverts).
+        blockchain
+            .add_block_pipeline_bal(block.clone(), Some(Arc::clone(&bal_arc)))
+            .with_context(|| format!("generator import block {}", block.header.number))?;
+
+        let receipts = store
+            .get_receipts_for_block(&block.hash())
+            .await
+            .with_context(|| {
+                format!("read generated receipts for block {}", block.header.number)
+            })?;
+        ensure!(
+            receipts.len() == expected_tx_count,
+            "block {} stored {} receipts, expected {}",
+            block.header.number,
+            receipts.len(),
+            expected_tx_count
+        );
+        for (tx_i, receipt) in receipts.iter().enumerate() {
+            ensure!(
+                receipt.succeeded,
+                "generated workload transaction {tx_i} reverted in block {} (workload={})",
+                block.header.number,
+                workload.as_str()
+            );
+        }
+        let (calc_receipts_root, calc_bloom) =
+            compute_receipts_root_and_logs_bloom(&receipts, &NativeCrypto);
+        ensure!(
+            calc_receipts_root == block.header.receipts_root
+                && calc_bloom == block.header.logs_bloom,
+            "receipts root or logs bloom mismatch during generation at block {}",
+            block.header.number
+        );
+
+        parent_header = block.header.clone();
+        blocks.push(GeneratedBlock {
+            block,
+            bal: bal_arc,
+            stats,
+        });
+    }
+
+    Ok(GeneratedCorpus {
+        genesis,
+        accounts,
+        blocks,
+    })
+}

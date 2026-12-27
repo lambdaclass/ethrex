@@ -36,7 +36,7 @@ The algorithm is implemented in ethrex currently in `crates/networking/p2p/sync/
 
 ### API
 
-The API used is the ethereum capability snap/1, documented at https://github.com/ethereum/devp2p/blob/master/caps/snap.md and for healing the only method used is `GetTrieNodes`. This method allows us to ask our peers for nodes in a trie. We ask the nodes by **path** to the node, not by hash. 
+The API used is the ethereum capability snap/1, documented at https://github.com/ethereum/network-specs/blob/master/execution/snap.md and for healing the only method used is `GetTrieNodes`. This method allows us to ask our peers for nodes in a trie. We ask the nodes by **path** to the node, not by hash. 
 
 ```rust
 pub struct GetTrieNodes {    

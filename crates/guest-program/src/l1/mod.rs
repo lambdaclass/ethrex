@@ -1,17 +1,9 @@
 mod input;
-mod output;
 mod program;
 
-pub use input::ProgramInput;
-#[cfg(feature = "eip-8025")]
-pub use input::{
-    CanonicalChainConfig, CanonicalExecutionWitness, CanonicalStatelessInput, DecodedEip8025,
-    EIP8025_VERSION_CANONICAL, EIP8025_VERSION_LEGACY, decode_canonical_stateless_input_bytes,
-    decode_eip8025, encode_eip8025,
+pub use input::{StatelessInputDecodeError, decode_stateless_input};
+pub use program::{
+    GuestTrace, NoTrace, new_payload_request_to_block, run_stateless_guest,
+    run_stateless_guest_traced, validate_blocks_statelessly, validate_stateless_execution,
+    verify_stateless_block,
 };
-#[cfg(feature = "eip-8025")]
-pub use input::{ProgramInputDecodeError, ProgramInputEncodeError};
-pub use output::ProgramOutput;
-#[cfg(feature = "eip-8025")]
-pub use program::execute_decoded;
-pub use program::execution_program;

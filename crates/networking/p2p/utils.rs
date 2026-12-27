@@ -20,6 +20,7 @@ pub fn current_unix_time() -> u64 {
         .as_secs()
 }
 
+#[allow(clippy::arithmetic_side_effects)]
 pub fn get_msg_expiration_from_seconds(seconds: u64) -> u64 {
     (SystemTime::now() + Duration::from_secs(seconds))
         .duration_since(UNIX_EPOCH)
@@ -27,6 +28,7 @@ pub fn get_msg_expiration_from_seconds(seconds: u64) -> u64 {
         .as_secs()
 }
 
+#[allow(clippy::as_conversions)]
 pub fn is_msg_expired(expiration: u64) -> bool {
     // this cast to a signed integer is needed as the rlp decoder doesn't take into account the sign
     // otherwise if a msg contains a negative expiration, it would pass since as it would wrap around the u64.
@@ -40,17 +42,32 @@ pub fn public_key_from_signing_key(signer: &SecretKey) -> H512 {
 }
 
 /// Deletes the snap folders needed for downloading the leaves during the initial
+/// step of snap sync using shutdown-cancellable, no-follow directory-handle traversal.
+pub fn delete_leaves_folder_cancellable(
+    datadir: &Path,
+    cancel: &tokio_util::sync::CancellationToken,
+) {
+    let dirs: &[PathBuf] = &[
+        get_account_state_snapshots_dir(datadir),
+        get_account_storages_snapshots_dir(datadir),
+        get_code_hashes_snapshots_dir(datadir),
+        #[cfg(feature = "rocksdb")]
+        get_rocksdb_temp_accounts_dir(datadir),
+        #[cfg(feature = "rocksdb")]
+        get_rocksdb_temp_storage_dir(datadir),
+    ];
+    for dir in dirs {
+        if cancel.is_cancelled() {
+            return;
+        }
+        let _ = ethrex_storage::remove_dir_all_cancellable_nofollow(dir, || cancel.is_cancelled());
+    }
+}
+
+/// Deletes the snap folders needed for downloading the leaves during the initial
 /// step of snap sync.
 pub fn delete_leaves_folder(datadir: &Path) {
-    // We ignore the errors because this can happen when the folders don't exist
-    let _ = std::fs::remove_dir_all(get_account_state_snapshots_dir(datadir));
-    let _ = std::fs::remove_dir_all(get_account_storages_snapshots_dir(datadir));
-    let _ = std::fs::remove_dir_all(get_code_hashes_snapshots_dir(datadir));
-    #[cfg(feature = "rocksdb")]
-    {
-        let _ = std::fs::remove_dir_all(get_rocksdb_temp_accounts_dir(datadir));
-        let _ = std::fs::remove_dir_all(get_rocksdb_temp_storage_dir(datadir));
-    };
+    delete_leaves_folder_cancellable(datadir, &tokio_util::sync::CancellationToken::new());
 }
 
 pub fn get_account_storages_snapshots_dir(datadir: &Path) -> PathBuf {

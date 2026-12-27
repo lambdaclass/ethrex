@@ -71,6 +71,7 @@ fn create_legacy_tx(nonce: u64, gas: u64, to: Address, value: U256, data: Bytes)
         s: U256::zero(),
         inner_hash: OnceCell::new(),
         sender_cache: OnceCell::new(),
+        verified_digest: Default::default(),
     })
 }
 
@@ -124,6 +125,7 @@ fn test_privileged_tx_to_precompile_with_insufficient_gas_fails_gracefully() {
         LevmCallTracer::disabled(),
         VMType::L2(FeeConfig::default()),
         &NativeCrypto,
+        None,
     )
     .expect("Failed to create VM");
 
@@ -180,6 +182,7 @@ fn test_privileged_tx_to_precompile_with_sufficient_gas_succeeds() {
         LevmCallTracer::disabled(),
         VMType::L2(FeeConfig::default()),
         &NativeCrypto,
+        None,
     )
     .expect("Failed to create VM");
 
@@ -232,6 +235,7 @@ fn test_negative_gas_remaining_causes_immediate_failure() {
         LevmCallTracer::disabled(),
         VMType::L2(FeeConfig::default()),
         &NativeCrypto,
+        None,
     )
     .expect("Failed to create VM");
 

@@ -1,3 +1,12 @@
+// Benchmarks, like tests, may panic: the crate's panic lints apply to the code they measure.
+#![allow(
+    clippy::arithmetic_side_effects,
+    clippy::as_conversions,
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic,
+    clippy::unwrap_used
+)]
 use bytes::Bytes;
 use criterion::{BatchSize, Bencher, BenchmarkId, Criterion, criterion_group, criterion_main};
 use ethereum_types::{Address, Bloom, H256, U256};
@@ -58,6 +67,7 @@ fn random_block_header(rng: &mut impl Rng) -> BlockHeader {
         requests_hash: Some(H256(rng.random())),
         block_access_list_hash: None,
         slot_number: None,
+        burned_fees: None,
     }
 }
 
@@ -74,6 +84,7 @@ fn random_legacy_tx(rng: &mut impl Rng) -> LegacyTransaction {
         s: U256(rng.random()),
         inner_hash: OnceCell::new(),
         sender_cache: OnceCell::new(),
+        verified_digest: Default::default(),
     }
 }
 
@@ -81,19 +92,20 @@ fn random_eip1559_tx(rng: &mut impl Rng) -> EIP1559Transaction {
     EIP1559Transaction {
         chain_id: 1,
         nonce: rng.random(),
-        max_priority_fee_per_gas: rng.random(),
-        max_fee_per_gas: rng.random(),
+        max_priority_fee_per_gas: U256::from(rng.random::<u64>()),
+        max_fee_per_gas: U256::from(rng.random::<u64>()),
         gas_limit: rng.random(),
         to: TxKind::Call(Address::from(rng.random::<[u8; 20]>())),
         value: U256(rng.random()),
         data: Bytes::from((0..32).map(|_| rng.random::<u8>()).collect::<Vec<_>>()),
         access_list: vec![],
-        signature_y_parity: rng.random(),
+        signature_y_parity: rng.random::<u8>().into(),
         signature_r: U256(rng.random()),
         signature_s: U256(rng.random()),
         inner_hash: OnceCell::new(),
         sender_cache: OnceCell::new(),
         cached_canonical: OnceCell::new(),
+        verified_digest: Default::default(),
     }
 }
 
@@ -498,6 +510,8 @@ fn bench_encode_common_types(c: &mut Criterion) {
                         succeeded: rng.random(),
                         cumulative_gas_used: rng.random(),
                         logs: (0..2).map(|_| random_log(&mut rng)).collect(),
+                        payer: None,
+                        frame_receipts: None,
                     })
                     .collect::<Vec<_>>()
             },

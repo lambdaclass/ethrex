@@ -2,13 +2,31 @@ name: Ethrex Release
 
 on:
   push:
-    # On tags, this generates a release and pushes docker images with the tag name
+    # On tags, this generates a release and pushes docker images with the tag name.
+    # GitHub Actions does not evaluate `paths-ignore` for tag pushes, so release tags
+    # (`v*.*.*-*`) still trigger unconditionally even if the tagged commit only touched docs.
     tags:
       - "v*.*.*-*"
     # On pushes to main, this silently builds and pushes docker images tagged as 'main'
     branches:
       - main
+    # Skip 75-minute release/Labs Docker builds for docs-only merges to `main`.
+    paths-ignore:
+      - "README.md"
+      - "ROADMAP.md"
+      - "docs/**"
+      - "**/*.md"
   workflow_dispatch:
+
+# Ensure back-to-back pushes to `main` cancel superseded `:main` image builds so an
+# older run can never finish last and overwrite `ghcr.io/lambdaclass/ethrex:main`,
+# while manual `workflow_dispatch` dry runs stay in a separate concurrency group.
+# Push builds keep the existing `ethrex-release-<ref>` group name so rollout cancels
+# any already-running push build seamlessly.
+# Tag releases (`refs/tags/v*`) use distinct per-tag groups and are never cancelled.
+concurrency:
+  group: ${{ github.event_name == 'workflow_dispatch' && format('ethrex-release-dispatch-{0}', github.ref) || format('ethrex-release-{0}', github.ref) }}
+  cancel-in-progress: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
 
 permissions:
   contents: write
@@ -48,16 +66,26 @@ jobs:
           - platform: macos-latest
             os: macos
             arch: aarch64
+          # Same storage features as the L1 Docker image: new snap-sync datadirs use EthrexDB.
+          - platform: ubuntu-22.04
+            stack: l1
+            features: ethrexdb,rocksdb-io-uring
+          - platform: ubuntu-22.04-arm
+            stack: l1
+            features: ethrexdb,rocksdb-io-uring
           - platform: macos-latest
             os: macos
             stack: l2
             features: l2,l2-sql
+          # risc0 temporarily dropped from features: the c-kzg 2.1.8 floor exceeds the highest
+          # risc0 c-kzg fork tag (v2.1.7-risczero.0), so the risc0 guest can't build. Re-add
+          # ",risc0" once risc0/c-kzg-4844 publishes a >=2.1.8 tag.
           - platform: ubuntu-22.04
             stack: l2
-            features: l2,l2-sql,sp1,risc0
+            features: l2,l2-sql,sp1
           - platform: ubuntu-22.04
             stack: l2_gpu
-            features: l2,l2-sql,sp1,risc0,gpu
+            features: l2,l2-sql,sp1,gpu
           - platform: ubuntu-22.04-arm
             stack: l2
             features: l2,l2-sql,sp1
@@ -73,24 +101,26 @@ jobs:
     runs-on: ${{ matrix.platform }}
     steps:
       - name: Checkout code
-        uses: actions/checkout@v6
+        uses: actions/checkout@v6.1.0
 
       - name: Free Disk Space
         if: ${{ matrix.os == 'linux' }}
-        uses: ./.github/actions/free-disk
+        uses: $/.github/actions/free-disk
 
       - name: Setup Rust Environment
-        uses: ./.github/actions/setup-rust
+        uses: $/.github/actions/setup-rust
+        with:
+          cache-pool: l2
 
       - name: Install SP1 (only Linux)
         if: ${{ matrix.os == 'linux' }}
         env:
           SHELL: /bin/bash
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        uses: ./.github/actions/install-sp1
+        uses: $/.github/actions/install-sp1
       - name: Set up QEMU (only Linux ARM)
         if: ${{ matrix.platform == 'ubuntu-22.04-arm' }}
-        uses: docker/setup-qemu-action@v4
+        uses: docker/setup-qemu-action@v4.4.0
         with:
           platforms: amd64
 
@@ -98,7 +128,7 @@ jobs:
         if: ${{ matrix.platform == 'ubuntu-22.04' }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        uses: ./.github/actions/install-risc0
+        uses: $/.github/actions/install-risc0
 
       - name: Install CUDA (only Linux x86 GPU)
         uses: Jimver/cuda-toolkit@v0.2.35
@@ -110,12 +140,33 @@ jobs:
           sub-packages: '["nvcc"]'
 
       - name: Install Protoc
-        uses: arduino/setup-protoc@v3
+        uses: arduino/setup-protoc@v3.0.0
         with:
           repo-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Install solc
-        uses: ./.github/actions/install-solc
+        uses: $/.github/actions/install-solc
+
+      # `rocksdb-io-uring` needs liburing >= 2.1, and the Ubuntu 22.04 package reports 2.0. Build
+      # the version the Docker images use (2.3), as a static library only, so the binary keeps
+      # running on hosts without liburing.so.2.
+      - name: Build static liburing (only Linux L1)
+        if: ${{ matrix.os == 'linux' && matrix.stack == 'l1' }}
+        env:
+          LIBURING_COMMIT: 4915f2af869876d892a1f591ee2c21be21c6fc5c # liburing-2.3
+        run: |
+          set -euo pipefail
+          source .github/scripts/retry.sh
+          src="$RUNNER_TEMP/liburing"
+          prefix="$RUNNER_TEMP/liburing-static"
+          git init -q "$src"
+          retry git -C "$src" fetch -q --depth 1 https://github.com/axboe/liburing.git "$LIBURING_COMMIT"
+          git -C "$src" checkout -q FETCH_HEAD
+          (cd "$src" && ./configure --prefix="$prefix" && make ENABLE_SHARED=0 install)
+          {
+            echo "LIBURING_STATIC=1"
+            echo "PKG_CONFIG_PATH=$prefix/lib/pkgconfig"
+          } >> "$GITHUB_ENV"
 
       - name: Build ethrex
         run: |
@@ -123,167 +174,308 @@ jobs:
           chmod +x target/release/ethrex
           mv target/release/ethrex ethrex${{ matrix.l2_suffix }}-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.gpu_suffix }}
 
+      # A matrix entry that stops matching would silently drop the features.
+      - name: Check storage features (only Linux L1)
+        if: ${{ matrix.os == 'linux' && matrix.stack == 'l1' }}
+        run: |
+          set -euo pipefail
+          bin="./ethrex-${{ matrix.os }}-${{ matrix.arch }}"
+          dynamic="$(LC_ALL=C readelf -d "$bin")"
+          if grep -qiE '\(NEEDED\).*liburing' <<< "$dynamic"; then
+            echo "::error::$bin depends on liburing.so"
+            exit 1
+          fi
+          # `doctor` may exit non-zero for reasons that belong to the runner.
+          report="$("$bin" doctor --datadir "$RUNNER_TEMP/empty-datadir" || true)"
+          if ! grep -qF 'storage.backend (effective): ethrexdb' <<< "$report"; then
+            printf '%s\n' "$report"
+            echo "::error::a new snap-sync datadir would not use EthrexDB"
+            exit 1
+          fi
+
       - name: Copy verification keys
         if: ${{ matrix.platform == 'ubuntu-22.04' && matrix.stack == 'l2_gpu' }} # Run only once
         run: |
           mkdir -p ./verification_keys
-          mv crates/guest-program/bin/risc0/out/riscv32im-risc0-vk verification_keys/ethrex-riscv32im-risc0-vk
+          # risc0 vk temporarily not produced (risc0 disabled; see build-ethrex features note).
           mv crates/guest-program/bin/sp1/out/riscv32im-succinct-zkvm-vk-bn254 verification_keys/ethrex-riscv32im-succinct-zkvm-vk-bn254
           mv crates/guest-program/bin/sp1/out/riscv32im-succinct-zkvm-vk-u32 verification_keys/ethrex-riscv32im-succinct-zkvm-vk-u32
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v6.0.0
         with:
           name: ethrex${{ matrix.l2_suffix }}-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.gpu_suffix }}
           path: ethrex${{ matrix.l2_suffix }}-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.gpu_suffix }}
 
       - name: Upload verification keys
         if: ${{ matrix.platform == 'ubuntu-22.04' && matrix.stack == 'l2_gpu' }} # Run only once
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v6.0.0
         with:
           name: verification_keys
           path: verification_keys/
 
-  # There's a separate job to build the guest programs for SP1, RISC0, and ZisK
-  # since they need to be built without the l2 features.
-  build-ethrex-guest:
+  # Builds the stateless-validator guest ELFs and verification keys through the
+  # Ere toolchain, so the published artifacts are what eth-act/ere-guests can
+  # consume directly, then proves ere-guests can consume them: each ELF is run
+  # under ere-server against a generated conformance vector and its
+  # statelessOutputBytes must match byte-for-byte. That is the only check
+  # exercising the real zkVM IO path, so it is what catches a framing mismatch —
+  # and running it before the upload means an ELF that fails it is never
+  # published. Replaces the old build-ethrex-guest/package-ethrex-guest pair,
+  # which built the L1 batch guest that no longer exists. See issue #7011.
+  build-stateless-validator-guest:
     strategy:
+      fail-fast: false
       matrix:
         zkvm:
-          - sp1
-          - risc0
           - zisk
-    runs-on: ubuntu-latest
+          - sp1
+          - openvm
+    runs-on: ubuntu-26.04
     steps:
       - name: Checkout code
-        uses: actions/checkout@v6
+        uses: actions/checkout@v6.1.0
+
+      # Derived rather than hardcoded: the guests are compiled by ere's compiler
+      # image and then executed under ere's server image, so both have to be the
+      # ere release the manifests pin. Stating the version here as well means two
+      # places to update and nothing comparing them. The script owns that version
+      # and refuses to print it if any guest manifest has moved off it.
+      - name: Resolve ere tag
+        run: echo "ERE_TAG=$(.github/scripts/zkvm-version.sh --ere-tag --docker)" >> "$GITHUB_ENV"
 
       - name: Free Disk Space
-        uses: ./.github/actions/free-disk
+        uses: $/.github/actions/free-disk
 
       - name: Setup Rust Environment
-        uses: ./.github/actions/setup-rust
+        uses: $/.github/actions/setup-rust
 
-      - name: Install SP1
-        if: ${{ matrix.zkvm == 'sp1' }}
-        env:
-          SHELL: /bin/bash
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        uses: ./.github/actions/install-sp1
+      - name: Install uv
+        run: curl -LsSf https://astral.sh/uv/install.sh | sh
 
-      - name: Install RISC0
-        if: ${{ matrix.zkvm == 'risc0' }}
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        uses: ./.github/actions/install-risc0
-
-      - name: Install ZisK
-        if: ${{ matrix.zkvm == 'zisk' }}
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          SETUP_KEY: none
-        uses: ./.github/actions/install-zisk
-
-      - name: Build ethrex elf - ${{ matrix.zkvm }}
-        env:
-          REF_NAME: ${{ github.ref_name }}
+      - name: Resolve artifact name
+        id: artifact
         run: |
-          # Sanitize ref name by replacing '/' with '-' for valid file names
-          SANITIZED_REF=$(echo "$REF_NAME" | tr '/' '-')
-          cargo build --release --package ethrex-guest-program --features "${{ matrix.zkvm }}-build-elf,ci"
-          mkdir -p ${{ matrix.zkvm }}_verification_keys
-          if [ "${{ matrix.zkvm }}" = "sp1" ]; then
-            mv crates/guest-program/bin/${{ matrix.zkvm }}/out/riscv32im-succinct-zkvm-elf ethrex-riscv32im-${{ matrix.zkvm }}-elf-$SANITIZED_REF
-            mv crates/guest-program/bin/${{ matrix.zkvm }}/out/riscv32im-succinct-zkvm-vk-bn254 ${{ matrix.zkvm }}_verification_keys/ethrex-riscv32im-${{ matrix.zkvm }}-vk-bn254-$SANITIZED_REF
-            mv crates/guest-program/bin/${{ matrix.zkvm }}/out/riscv32im-succinct-zkvm-vk-u32 ${{ matrix.zkvm }}_verification_keys/ethrex-riscv32im-${{ matrix.zkvm }}-vk-u32-$SANITIZED_REF
-            echo "ELF_ARTIFACT=ethrex-riscv32im-${{ matrix.zkvm }}-elf-$SANITIZED_REF" >> $GITHUB_ENV
-          elif [ "${{ matrix.zkvm }}" = "risc0" ]; then
-            mv crates/guest-program/bin/${{ matrix.zkvm }}/out/riscv32im-risc0-elf ethrex-riscv32im-${{ matrix.zkvm }}-elf-$SANITIZED_REF
-            mv crates/guest-program/bin/${{ matrix.zkvm }}/out/riscv32im-risc0-vk ${{ matrix.zkvm }}_verification_keys/ethrex-riscv32im-${{ matrix.zkvm }}-vk-$SANITIZED_REF
-            echo "ELF_ARTIFACT=ethrex-riscv32im-${{ matrix.zkvm }}-elf-$SANITIZED_REF" >> $GITHUB_ENV
-          elif [ "${{ matrix.zkvm }}" = "zisk" ]; then
-            mv crates/guest-program/bin/${{ matrix.zkvm }}/out/riscv64ima-zisk-elf ethrex-riscv64ima-${{ matrix.zkvm }}-elf-$SANITIZED_REF
-            echo "ELF_ARTIFACT=ethrex-riscv64ima-${{ matrix.zkvm }}-elf-$SANITIZED_REF" >> $GITHUB_ENV
+          VERSION=$(.github/scripts/zkvm-version.sh ${{ matrix.zkvm }})
+          NAME=stateless-validator-ethrex-${{ matrix.zkvm }}-${VERSION}
+          echo "name=${NAME}" >> $GITHUB_OUTPUT
+          echo "Artifact name: ${NAME}"
+
+      - name: Pull Ere images
+        run: |
+          docker pull ghcr.io/eth-act/ere/ere-compiler-${{ matrix.zkvm }}:${ERE_TAG}
+          docker pull ghcr.io/eth-act/ere/ere-server-${{ matrix.zkvm }}:${ERE_TAG}
+
+      - name: Compile guest
+        run: |
+          compiler_env=()
+          if [ "${{ matrix.zkvm }}" = "zisk" ]; then
+            compiler_env+=(-e "ERE_PROFILE=ethrex")
+          fi
+          mkdir -p output
+          docker run \
+            "${compiler_env[@]}" \
+            -e RUST_LOG=info \
+            -v $PWD:/ethrex \
+            -v $PWD/output:/output \
+            ghcr.io/eth-act/ere/ere-compiler-${{ matrix.zkvm }}:${ERE_TAG} \
+            --compiler-kind rust-customized \
+            --guest-dir /ethrex/crates/guest-program/stateless-validator/bin/${{ matrix.zkvm }} \
+            --output-dir /output \
+            --elf-name ${{ steps.artifact.outputs.name }}.elf
+
+      - name: Generate program VK
+        run: |
+          docker run \
+            -e RUST_LOG=info \
+            -v $PWD/output:/output \
+            ghcr.io/eth-act/ere/ere-server-${{ matrix.zkvm }}:${ERE_TAG} \
+            --elf-path /output/${{ steps.artifact.outputs.name }}.elf \
+            keygen \
+            --program-vk-path /output/${{ steps.artifact.outputs.name }}.vk
+
+      # `if-no-files-found: error` only fires when NOTHING matches, so a
+      # multi-line `path:` where one pattern matches and another does not
+      # uploads a subset and still reports success. That is how the verification
+      # keys went missing: `--program-vk-path` was relative, so ere-server wrote
+      # each .vk inside the container and it died with it, while the .elf still
+      # matched and the upload went green. Assert both files explicitly.
+      - name: Assert the ELF and VK both exist
+        run: |
+          set -euo pipefail
+          missing=0
+          for ext in elf vk; do
+            file="output/${{ steps.artifact.outputs.name }}.$ext"
+            if [ ! -s "$file" ]; then
+              echo "::error::$file is missing or empty"
+              missing=1
+            else
+              echo "  $file  $(wc -c < "$file" | tr -d ' ') bytes"
+            fi
+          done
+          if [ "$missing" -ne 0 ]; then
+            echo "--- contents of output/ ---"
+            ls -la output/
+            exit 1
           fi
 
-      - name: Upload ethrex guest elf artifact - ${{ matrix.zkvm }}
-        uses: actions/upload-artifact@v6
-        with:
-          name: ${{ env.ELF_ARTIFACT }}
-          path: ${{ env.ELF_ARTIFACT }}
+      - name: Download conformance vectors
+        run: make -C tooling/ef_tests/blockchain zkevm-vectors
 
-      - name: Upload ethrex guest verification keys - ${{ matrix.zkvm }}
-        uses: actions/upload-artifact@v6
-        with:
-          name: ${{ matrix.zkvm }}_verification_keys
-          path: ${{ matrix.zkvm }}_verification_keys/
+      - name: Extract a true-success fixture
+        run: .github/scripts/extract-stateless-fixture.sh
 
-  # Creates ethrex-guests.tar.gz artifact including SP1, RISC0, and ZisK
-  # elf and verification keys.
-  package-ethrex-guest:
-    needs:
-      - build-ethrex-guest
-    runs-on: ubuntu-latest
-    env:
-      # Sanitize ref name by replacing '/' with '-' to match artifact names
-      SANITIZED_REF: ${{ github.ref_name }}
-    steps:
-      - name: Sanitize ref name
+      # `ere-server` has no `execute` subcommand: its only commands are the
+      # server itself and `keygen`. Execution is the Twirp RPC
+      # `/twirp/api.ZkvmService/Execute`, served while it runs in server mode.
+      - name: Start ere-server
         run: |
-          SANITIZED=$(echo "${{ github.ref_name }}" | tr '/' '-')
-          echo "SANITIZED_REF=$SANITIZED" >> $GITHUB_ENV
+          # ZisK executes on its ASM emulator, which takes up to 1.7 GiB of
+          # /dev/shm per service, far over Docker's 64 MiB default.
+          docker run -d --name ere-server \
+            --shm-size 4g \
+            -e RUST_LOG=info \
+            -p 3000:3000 \
+            -v $PWD/output:/output \
+            ghcr.io/eth-act/ere/ere-server-${{ matrix.zkvm }}:${ERE_TAG} \
+            --port 3000 \
+            --elf-path /output/${{ steps.artifact.outputs.name }}.elf \
+            cpu
 
-      - name: Download SP1 elf artifact
-        uses: actions/download-artifact@v6
-        with:
-          name: ethrex-riscv32im-sp1-elf-${{ env.SANITIZED_REF }}
-          path: ethrex_guests/sp1/
+          # `/health` flips to 200 once the server is ready. Allow a long window:
+          # openvm runs a full STARK keygen on startup before it serves, which is
+          # minutes of work, and it does so even though we only ever execute. The
+          # container-exit check below means a genuine crash still fails fast
+          # instead of burning the whole window.
+          deadline=$((SECONDS + 900))
+          while [ "$SECONDS" -lt "$deadline" ]; do
+            if curl -sf http://localhost:3000/health > /dev/null; then
+              echo "ere-server is up after ${SECONDS}s"
+              exit 0
+            fi
+            if [ -z "$(docker ps -q -f name=ere-server)" ]; then
+              echo "::error::ere-server exited before becoming healthy"
+              docker logs ere-server
+              exit 1
+            fi
+            if [ $((SECONDS % 60)) -lt 3 ]; then
+              echo "  still waiting for ere-server (${SECONDS}s elapsed)"
+            fi
+            sleep 3
+          done
+          echo "::error::ere-server did not become healthy within 900s"
+          docker logs ere-server 2>&1 | tail -50
+          exit 1
 
-      - name: Download SP1 verification keys artifacts
-        uses: actions/download-artifact@v6
-        with:
-          name: sp1_verification_keys
-          path: ethrex_guests/sp1/
-
-      - name: Download RISC0 elf artifact
-        uses: actions/download-artifact@v6
-        with:
-          name: ethrex-riscv32im-risc0-elf-${{ env.SANITIZED_REF }}
-          path: ethrex_guests/risc0/
-
-      - name: Download RISC0 verification keys artifacts
-        uses: actions/download-artifact@v6
-        with:
-          name: risc0_verification_keys
-          path: ethrex_guests/risc0/
-
-      - name: Download ZisK elf artifact
-        uses: actions/download-artifact@v6
-        with:
-          name: ethrex-riscv64ima-zisk-elf-${{ env.SANITIZED_REF }}
-          path: ethrex_guests/zisk/
-
-      - name: Archive ethrex guests
+      - name: Execute ELF under ere-server
         run: |
-          cd ethrex_guests/
-          tar -czvf ../ethrex-guests.tar.gz .
+          .github/scripts/ere-execute.py \
+            http://localhost:3000/twirp/api.ZkvmService/Execute \
+            output/stateless-input.bin \
+            output/stateless-output.bin
 
-      - name: Upload ethrex guests artifact
-        uses: actions/upload-artifact@v6
+      - name: ere-server logs
+        if: always()
+        run: docker logs ere-server 2>&1 | tail -50 || true
+
+      # The committed public values must BEGIN with the spec's
+      # statelessOutputBytes, and anything after them must be zero. ZisK enforces
+      # a fixed 256-byte output at the runtime level (see ere's zisk platform.rs),
+      # so its 43 meaningful bytes always arrive zero-padded and an exact-length
+      # rule would fail every correct run. Every meaningful byte is still pinned.
+      #
+      # `head -c | cmp -` rather than `cmp -n`: BSD cmp reports EOF on the shorter
+      # file as a difference even inside the byte limit.
+      - name: Compare against the fixture
+        run: |
+          set -euo pipefail
+          expected_len=$(wc -c < output/expected-output.bin | tr -d ' ')
+          actual_len=$(wc -c < output/stateless-output.bin | tr -d ' ')
+          dump() {
+            echo "expected: $(xxd -p output/expected-output.bin | tr -d '\n')"
+            echo "actual:   $(xxd -p output/stateless-output.bin | tr -d '\n')"
+            exit 1
+          }
+
+          if [ "$actual_len" -lt "$expected_len" ]; then
+            echo "::error::output is $actual_len bytes, shorter than the expected $expected_len"
+            dump
+          fi
+          if ! head -c "$expected_len" output/stateless-output.bin \
+               | cmp -s - output/expected-output.bin; then
+            echo "::error::statelessOutputBytes mismatch in the first $expected_len bytes"
+            dump
+          fi
+          padding=$((actual_len - expected_len))
+          if [ "$padding" -gt 0 ]; then
+            nonzero=$(tail -c "+$((expected_len + 1))" output/stateless-output.bin | tr -d '\000' | wc -c | tr -d ' ')
+            if [ "$nonzero" -ne 0 ]; then
+              echo "::error::$nonzero non-zero byte(s) past the expected $expected_len"
+              dump
+            fi
+          fi
+          echo "statelessOutputBytes match ($expected_len bytes, plus $padding bytes of runtime zero padding)"
+
+      # The run above does not show that the ZisK guest can be proven. ere-server
+      # executes on ZisK's Fast emulator, the smallest of the emulators ZisK
+      # generates from an ELF. Proving runs the minimal-trace, ROM-histogram and
+      # memory-operations emulators, which are larger, and ZisK links every one
+      # of them below a fixed address (0x0FF00000 in 1.4.0-alpha, which leaves
+      # about 251 MiB per emulator). A guest can pass the check above and still
+      # outgrow that limit, which is how v32.0.0-rc.1 published a guest that
+      # could not be set up for proving (issue #7561).
+      #
+      # `cargo-zisk execute --asm` builds the proving emulators and then starts
+      # them. Only the build is checked here: the build peaks at about 7 GiB of
+      # memory, but the started emulators lock more than this runner has (the
+      # whole command peaks at about 17 GiB), and the one ZisK command that
+      # builds without starting (`cargo-zisk setup`) needs the proving key. So
+      # the start is made to fail at once with a zero `memlock` limit, the exit
+      # status is ignored, and the step passes only if ZisK reported that it
+      # generated every emulator. ere-server is removed first to give its memory
+      # back, and the memory limit keeps a build that outgrows the runner from
+      # taking the runner down with it. `--memory-swap` is set to the same value
+      # because Docker otherwise lets the container use as much swap again.
+      - name: Build the ZisK proving emulators
+        if: matrix.zkvm == 'zisk'
+        run: |
+          docker rm -f ere-server > /dev/null 2>&1 || true
+          docker run --rm \
+            --memory 12g \
+            --memory-swap 12g \
+            --ulimit memlock=0:0 \
+            -v $PWD/output:/output \
+            --entrypoint cargo-zisk \
+            ghcr.io/eth-act/ere/ere-server-zisk:${ERE_TAG} \
+            execute \
+            --elf /output/${{ steps.artifact.outputs.name }}.elf \
+            --asm \
+            2>&1 | tee zisk-proving-emulators.log || true
+          if ! grep -q "ASM binaries generated" zisk-proving-emulators.log; then
+            echo "::error::ZisK could not build the proving emulators for this ELF"
+            exit 1
+          fi
+          echo "ZisK built every proving emulator"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v6.0.0
         with:
-          name: ethrex-guests.tar.gz
-          path: ethrex-guests.tar.gz
+          name: ${{ steps.artifact.outputs.name }}
+          path: |
+            output/${{ steps.artifact.outputs.name }}.elf
+            output/${{ steps.artifact.outputs.name }}.vk
+          if-no-files-found: error
 
   package-contracts:
     needs:
       - build-ethrex
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     steps:
       - name: Checkout code
-        uses: actions/checkout@v6
+        uses: actions/checkout@v6.1.0
 
       - name: Download verification keys artifacts
-        uses: actions/download-artifact@v6
+        uses: actions/download-artifact@v6.0.0
         with:
           name: verification_keys
           path: crates/l2/contracts/src/
@@ -294,7 +486,7 @@ jobs:
           tar -czvf ../../../../ethrex-contracts.tar.gz .
 
       - name: Upload contracts artifact
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v6.0.0
         with:
           name: ethrex-contracts.tar.gz
           path: ethrex-contracts.tar.gz
@@ -304,10 +496,10 @@ jobs:
     strategy:
       matrix:
         platform:
-          - ubuntu-latest
+          - ubuntu-26.04
           - ubuntu-22.04-arm
         include:
-          - platform: ubuntu-latest
+          - platform: ubuntu-26.04
             arch: amd64
           - platform: ubuntu-22.04-arm
             arch: arm64
@@ -322,10 +514,10 @@ jobs:
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v6
+        uses: actions/checkout@v6.1.0
 
       - name: Free Disk Space
-        uses: ./.github/actions/free-disk
+        uses: $/.github/actions/free-disk
 
       - name: Determine tag version
         id: tag_version
@@ -346,7 +538,7 @@ jobs:
 
       - name: Build L1 Docker image
         id: build_l1
-        uses: ./.github/actions/build-docker
+        uses: $/.github/actions/build-docker
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
@@ -354,13 +546,21 @@ jobs:
           dockerhub_username: ${{ vars.DOCKERHUB_USERNAME }}
           dockerhub_password: ${{ secrets.DOCKERHUB_TOKEN }}
           push: ${{ github.event_name != 'workflow_dispatch'}}
+          # A manual dispatch must not write shared state. `push` alone is not
+          # enough: buildkit's `cache-to` writes cache layers to the registry
+          # independently of it, and for any ref that is neither main nor a PR
+          # the cache scope resolves to `main` — so a dispatch from a feature
+          # branch would overwrite main's cache tags. Falling back to the GHA
+          # cache keeps the build warm without touching GHCR.
+          cache_write: ${{ github.event_name != 'workflow_dispatch' }}
           tags: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ env.TAG_VERSION }}-${{ matrix.arch }}
+          pgo: "1"
           platforms: linux/${{ matrix.arch }}
           variant: l1
 
       - name: Build L2 Docker image
         id: build_l2
-        uses: ./.github/actions/build-docker
+        uses: $/.github/actions/build-docker
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
@@ -368,6 +568,8 @@ jobs:
           dockerhub_username: ${{ vars.DOCKERHUB_USERNAME }}
           dockerhub_password: ${{ secrets.DOCKERHUB_TOKEN }}
           push: ${{ github.event_name != 'workflow_dispatch'}}
+          # See the L1 image above: a manual dispatch must not write GHCR cache.
+          cache_write: ${{ github.event_name != 'workflow_dispatch' }}
           tags: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ env.TAG_VERSION }}-l2-${{ matrix.arch }}
           build_args: BUILD_FLAGS=--features l2,l2-sql
           platforms: linux/${{ matrix.arch }}
@@ -375,7 +577,7 @@ jobs:
 
   publish-docker:
     name: "Create and push multi-arch Docker manifests"
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     if: ${{ github.event_name != 'workflow_dispatch'}}
     needs: build-docker
 
@@ -385,7 +587,7 @@ jobs:
 
     steps:
       - name: Login to Docker registry
-        uses: docker/login-action@v4
+        uses: docker/login-action@v4.7.0
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
@@ -404,39 +606,225 @@ jobs:
             ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ needs.build-docker.outputs.tag }}-l2-arm64
 
   # Creates a release on GitHub with the binaries
+  # Everything `finalize-release` does except publishing, on `workflow_dispatch`.
+  # Download, sign, attach was the only part of the release path that could not be
+  # exercised without cutting a tag, and it is the part holding the signing key.
+  # Signs the REAL artifacts from this run with the REAL secrets, through the same
+  # composite action `finalize-release` uses, then uploads the signed set as a
+  # workflow artifact instead of creating a release.
+  dry-run-release-assets:
+    if: github.event_name == 'workflow_dispatch'
+    needs:
+      - build-stateless-validator-guest
+    runs-on: ubuntu-26.04
+    env:
+      HAS_MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY != '' }}
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v6.1.0
+
+      # Only the guest artifacts are signed, so only those are needed here. An
+      # unanchored `*ethrex*` would also pull the docker jobs' `.dockerbuild`
+      # build records, which download-artifact cannot extract. This job does not
+      # wait on the docker jobs, so it usually runs before those records exist —
+      # which is exactly why the rehearsal passed while finalize-release failed.
+      - name: Download stateless-validator artifacts
+        uses: actions/download-artifact@v6.0.0
+        with:
+          path: ./bin
+          pattern: "stateless-validator-ethrex-*"
+
+      - name: Skip notice
+        if: env.HAS_MINISIGN_SECRET_KEY != 'true'
+        run: |
+          echo "::warning::MINISIGN_SECRET_KEY is not configured; nothing to rehearse."
+
+      - name: Sign stateless-validator artifacts
+        if: env.HAS_MINISIGN_SECRET_KEY == 'true'
+        uses: $/.github/actions/sign-stateless
+        with:
+          artifact-dir: ./bin
+          secret-key: ${{ secrets.MINISIGN_SECRET_KEY }}
+          password: ${{ secrets.MINISIGN_PASSWORD }}
+          public-key: ${{ secrets.MINISIGN_PUBLIC_KEY }}
+          # Marked as a rehearsal so a signature produced here can never be
+          # mistaken for one covering a released artifact.
+          trusted-comment-suffix: "ethrex DRY-RUN ${{ github.ref_name }} ${{ github.sha }}"
+
+      # Verify independently of the script, against the committed key rather
+      # than anything this run produced — the check a downloader would perform.
+      - name: Verify every signature as a consumer would
+        if: env.HAS_MINISIGN_SECRET_KEY == 'true'
+        run: |
+          set -euo pipefail
+          count=0
+          while IFS= read -r -d '' file; do
+            minisign -V -m "$file" -p .github/minisign.pub -x "$file.minisig"
+            count=$((count + 1))
+          done < <(find ./bin -type f -name 'stateless-validator-ethrex-*' \
+                     \( -name '*.elf' -o -name '*.vk' \) -print0)
+          # Both kinds must be present: an ELF-only release is what a silently
+          # partial upload produces, and the handbook requires both signed.
+          elfs=$(find ./bin -type f -name 'stateless-validator-ethrex-*.elf' | wc -l | tr -d ' ')
+          vks=$(find ./bin -type f -name 'stateless-validator-ethrex-*.vk' | wc -l | tr -d ' ')
+          echo "signed $elfs ELF(s) and $vks verification key(s)"
+          if [ "$count" -eq 0 ] || [ "$elfs" -eq 0 ] || [ "$vks" -eq 0 ]; then
+            echo "::error::expected both ELFs and verification keys; got $elfs ELF(s), $vks VK(s)"
+            find ./bin -type f | sort
+            exit 1
+          fi
+          if [ "$elfs" -ne "$vks" ]; then
+            echo "::error::$elfs ELF(s) but $vks verification key(s) — every ELF needs its VK"
+            find ./bin -type f | sort
+            exit 1
+          fi
+          echo "Verified $count signature(s) against the committed public key."
+
+      - name: Summarise
+        if: env.HAS_MINISIGN_SECRET_KEY == 'true'
+        run: |
+          {
+            echo "### Release-asset dry run"
+            echo
+            echo "Signed and verified against \`.github/minisign.pub\`; nothing was published."
+            echo
+            echo '```'
+            find ./bin -type f \( -name '*.minisig' -o -name 'minisign.pub' \) | sort
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the signed set
+        if: env.HAS_MINISIGN_SECRET_KEY == 'true'
+        uses: actions/upload-artifact@v6.0.0
+        with:
+          name: dry-run-signed-release-assets
+          path: ./bin
+          if-no-files-found: error
+
   finalize-release:
     if: github.ref_type == 'tag' && github.event_name != 'workflow_dispatch'
     needs:
       - build-ethrex
-      - build-ethrex-guest
+      - build-stateless-validator-guest
       - build-docker
       - publish-docker
       - package-contracts
-      - package-ethrex-guest
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
+    env:
+      # Signing is skipped entirely when the secret is absent, so forks and
+      # repos that have not configured a keypair still produce a release.
+      HAS_MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY != '' }}
     steps:
       - name: Checkout Code
-        uses: actions/checkout@v6
+        uses: actions/checkout@v6.1.0
         with:
           fetch-depth: 0
 
-      - name: Download artifacts
-        uses: actions/download-artifact@v6
+      # Two anchored patterns, not one `*ethrex*`. The release needs `ethrex-*`
+      # (binaries, contracts tarball) and `stateless-validator-ethrex-*` (guest
+      # ELF/VK), but an unanchored pattern also matches the build records the
+      # docker jobs upload as `<org>~ethrex~<id>.dockerbuild`. Those are not zip
+      # archives, so download-artifact cannot extract them and fails the job —
+      # taking the whole release down before anything is published.
+      - name: Download release binaries
+        uses: actions/download-artifact@v6.0.0
         with:
           path: ./bin
-          pattern: "ethrex*" # This includes the binaries, elf files, ethrex-verification-keys.tar.gz, and ethrex-contracts.tar.gz
+          pattern: "ethrex*"
 
+      - name: Download stateless-validator artifacts
+        uses: actions/download-artifact@v6.0.0
+        with:
+          path: ./bin
+          pattern: "stateless-validator-ethrex-*"
+
+      # The zkEVM guest handbook requires the stateless-validator ELF and
+      # verification key to ship as signed release assets:
+      # https://github.com/eth-act/zkevm-standards/blob/main/handbooks/guest-handbook.md
+      #
+      # This runs here rather than in the matrix build so the signing key is
+      # exposed to one job instead of three. The build job already gates its
+      # upload on the conformance check, so an ELF that failed it never gets here.
+      - name: Sign stateless-validator artifacts
+        if: env.HAS_MINISIGN_SECRET_KEY == 'true'
+        uses: $/.github/actions/sign-stateless
+        with:
+          artifact-dir: ./bin
+          secret-key: ${{ secrets.MINISIGN_SECRET_KEY }}
+          password: ${{ secrets.MINISIGN_PASSWORD }}
+          # Not used to sign or to publish: the script derives the public key
+          # from the secret key, and cross-checks this against it so a stale
+          # secret is caught rather than trusted.
+          public-key: ${{ secrets.MINISIGN_PUBLIC_KEY }}
+          # Signed alongside the artifact, so the signature also attests which
+          # tag and commit produced it.
+          trusted-comment-suffix: "ethrex ${{ github.ref_name }} ${{ github.sha }}"
+
+      # Deliberately NOT gated on HAS_MINISIGN_SECRET_KEY: the failure this
+      # exists to catch is signing being skipped entirely, which would leave the
+      # step above green and publish an unsigned release. `dry-run-release-assets`
+      # has the same post-condition, but it is `workflow_dispatch`-only and so
+      # never runs on the tag path that actually publishes.
+      - name: Assert the release is fully signed before publishing
+        run: |
+          set -euo pipefail
+          elfs=$(find ./bin -type f -name 'stateless-validator-ethrex-*.elf' | wc -l | tr -d ' ')
+          vks=$(find ./bin -type f -name 'stateless-validator-ethrex-*.vk' | wc -l | tr -d ' ')
+
+          if [ "${HAS_MINISIGN_SECRET_KEY}" != "true" ]; then
+            # Forks without a keypair may publish unsigned. The canonical repo
+            # may not: a missing secret there means the key was removed or the
+            # environment gate failed, and shipping unsigned would be silent.
+            if [ "${{ github.repository }}" = "lambdaclass/ethrex" ]; then
+              echo "::error::MINISIGN_SECRET_KEY is absent; refusing to publish $elfs ELF(s) and $vks VK(s) unsigned"
+              exit 1
+            fi
+            echo "::warning::no signing key configured; publishing unsigned (fork)"
+            exit 0
+          fi
+
+          if [ "$elfs" -eq 0 ] || [ "$vks" -eq 0 ] || [ "$elfs" -ne "$vks" ]; then
+            echo "::error::expected matching ELFs and VKs; got $elfs ELF(s), $vks VK(s)"
+            find ./bin -type f | sort
+            exit 1
+          fi
+
+          # Every stateless artifact must carry a signature that verifies against
+          # the committed trust anchor, not merely exist alongside one.
+          count=0
+          while IFS= read -r -d '' file; do
+            if [ ! -f "$file.minisig" ]; then
+              echo "::error::unsigned artifact would be published: $file"
+              exit 1
+            fi
+            minisign -V -m "$file" -p .github/minisign.pub -x "$file.minisig" > /dev/null
+            count=$((count + 1))
+          done < <(find ./bin -type f -name 'stateless-validator-ethrex-*' \
+                     \( -name '*.elf' -o -name '*.vk' \) -print0)
+          echo "ok  $count signed artifact(s) verified against .github/minisign.pub"
+
+      # Only `vX.Y.Z` tags are stable releases. Each grep exits 1 when nothing
+      # matches, which is a valid outcome: a repo may have no stable release yet.
       - name: Get previous tag
         run: |
-          last_tag=$(git --no-pager tag --sort=creatordate | grep -v -E '^v[0-9]+\.[0-9]+\.[0-9]+-' | grep -v '${{ github.ref_name }}' | tail -1)
+          set -euo pipefail
+          last_tag=$(git --no-pager tag --sort=creatordate \
+            | { grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' || true; } \
+            | { grep -Fxv "$GITHUB_REF_NAME" || true; } \
+            | tail -1)
           echo "Last tag: $last_tag"
-          common_parent=$(git merge-base ${{ github.ref_name }} $last_tag)
-          echo "PREVIOUS_TAG: $common_parent"
-          echo "PREVIOUS_TAG=$common_parent" >> $GITHUB_ENV
+          echo "LAST_TAG=$last_tag" >> "$GITHUB_ENV"
+          if [ -n "$last_tag" ]; then
+            common_parent=$(git merge-base "$GITHUB_REF_NAME" "$last_tag")
+            echo "PREVIOUS_TAG: $common_parent"
+            echo "PREVIOUS_TAG=$common_parent" >> "$GITHUB_ENV"
+          fi
 
+      # Without an earlier stable tag there is no range to build a changelog from.
       - name: Update CHANGELOG
         id: changelog
-        uses: requarks/changelog-action@v1
+        if: env.LAST_TAG != ''
+        uses: requarks/changelog-action@v1.10.3
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
           fromTag: ${{ github.ref_name }}
@@ -445,8 +833,154 @@ jobs:
           restrictToTypes: feat,fix,perf,refactor,revert
           excludeTypes: build,docs,other,style,chore
 
+      # GitHub keeps release assets in one flat list, so files are listed by
+      # basename, the name they are downloaded under. Two files sharing one would
+      # overwrite each other on upload, so that fails the release. The list is
+      # moved into ./bin only once complete, so it never contains itself. It goes
+      # one directory deep, matching every other artifact (and `minisign.pub`), so
+      # the `./bin/**/*` glob of `Finalize Release` covers it.
+      - name: Generate SHA256SUMS
+        run: |
+          set -euo pipefail
+          sums=$(mktemp)
+          find ./bin -type f ! -path ./bin/checksums/SHA256SUMS -print0 \
+            | while IFS= read -r -d '' file; do
+                hash=$(sha256sum < "$file")
+                printf '%s  %s\n' "${hash%% *}" "${file##*/}"
+              done \
+            | LC_ALL=C sort -k 2 > "$sums"
+
+          if [ ! -s "$sums" ]; then
+            echo "::error::no release files found under ./bin"
+            exit 1
+          fi
+
+          # SHA256SUMS is a release asset too, so its own name must stay free.
+          duplicates=$({ cut -d ' ' -f 3- "$sums"; echo SHA256SUMS; } | LC_ALL=C sort | uniq -d)
+          if [ -n "$duplicates" ]; then
+            echo "::error::release files share a basename: ${duplicates//$'\n'/, }"
+            find ./bin -type f | sort
+            exit 1
+          fi
+
+          mkdir -p ./bin/checksums && mv "$sums" ./bin/checksums/SHA256SUMS
+          cat ./bin/checksums/SHA256SUMS
+
+      # Written outside ./bin, because everything under ./bin is uploaded as a
+      # release asset. Backticks in the heredocs are escaped so the shell writes
+      # them literally, and GitHub renders Markdown inside <details> only when
+      # blank lines separate it from the tags. The table lists what the
+      # `build-ethrex` matrix produces: change them together.
+      - name: Write release notes
+        env:
+          TAG: ${{ github.ref_name }}
+          # The tag `publish-docker` pushed, which is not always the git tag
+          # without its leading `v`.
+          IMAGE_TAG: ${{ needs.build-docker.outputs.tag }}
+          LAST_TAG: ${{ env.LAST_TAG }}
+          CHANGELOG: ${{ steps.changelog.outputs.changes }}
+          REGISTRY: ${{ env.REGISTRY }}
+          IMAGE_NAME: ${{ env.IMAGE_NAME }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          VERSION="${TAG#v}"
+          VERSION="${VERSION%%-*}"
+          IMAGE_TAG="${IMAGE_TAG:-${TAG#v}}"
+          IMAGE="${REGISTRY}/${IMAGE_NAME}:${IMAGE_TAG}"
+          REPO_URL="https://github.com/${GITHUB_REPOSITORY}"
+          DOWNLOAD_URL="${REPO_URL}/releases/download/${TAG}"
+
+          # An unsigned release has no signatures or public key to verify with.
+          VERIFY_METHODS="SHA-256"
+          GUEST_SIGNATURES=""
+          if [ "$HAS_MINISIGN_SECRET_KEY" = "true" ]; then
+            VERIFY_METHODS="SHA-256 and minisign"
+            GUEST_SIGNATURES=", with matching \`.minisig\` signatures"
+          fi
+
+          cat > release-notes.md <<EOF
+          > [!NOTE]
+          > This is a Release Candidate for ethrex \`${VERSION}\`. It becomes the final release once promoted; see [release-process.md](${REPO_URL}/blob/main/docs/developers/release-process.md) for the release process and [docs.ethrex.xyz](https://docs.ethrex.xyz/) for installation and running.
+
+          ## Quick Upgrade
+
+          L1:
+
+          \`\`\`bash
+          docker pull ${IMAGE}
+          \`\`\`
+
+          L2:
+
+          \`\`\`bash
+          docker pull ${IMAGE}-l2
+          \`\`\`
+
+          ## Binaries, Images & Verification
+
+          | Artifact | Platform | Download |
+          | --- | --- | --- |
+          | L1 binary | Linux x86_64 | [\`ethrex-linux-x86_64\`](${DOWNLOAD_URL}/ethrex-linux-x86_64) |
+          | L1 binary | Linux aarch64 | [\`ethrex-linux-aarch64\`](${DOWNLOAD_URL}/ethrex-linux-aarch64) |
+          | L1 binary | macOS aarch64 | [\`ethrex-macos-aarch64\`](${DOWNLOAD_URL}/ethrex-macos-aarch64) |
+          | L2 binary | Linux x86_64 | [\`ethrex-l2-linux-x86_64\`](${DOWNLOAD_URL}/ethrex-l2-linux-x86_64) |
+          | L2 binary (GPU) | Linux x86_64 | [\`ethrex-l2-linux-x86_64-gpu\`](${DOWNLOAD_URL}/ethrex-l2-linux-x86_64-gpu) |
+          | L2 binary | Linux aarch64 | [\`ethrex-l2-linux-aarch64\`](${DOWNLOAD_URL}/ethrex-l2-linux-aarch64) |
+          | L2 binary (GPU) | Linux aarch64 | [\`ethrex-l2-linux-aarch64-gpu\`](${DOWNLOAD_URL}/ethrex-l2-linux-aarch64-gpu) |
+          | L2 binary | macOS aarch64 | [\`ethrex-l2-macos-aarch64\`](${DOWNLOAD_URL}/ethrex-l2-macos-aarch64) |
+          | Contracts | Any | [\`ethrex-contracts.tar.gz\`](${DOWNLOAD_URL}/ethrex-contracts.tar.gz) |
+          | Checksums | Any | [\`SHA256SUMS\`](${DOWNLOAD_URL}/SHA256SUMS) |
+          | L1 Docker image | Linux amd64, arm64 | \`${IMAGE}\` |
+          | L2 Docker image | Linux amd64, arm64 | \`${IMAGE}-l2\` |
+
+          The stateless-validator zkVM guest artifacts are attached as \`stateless-validator-ethrex-*.elf\` and \`.vk\`${GUEST_SIGNATURES}.
+
+          <details><summary>Verify downloads (${VERIFY_METHODS})</summary>
+
+          Download \`SHA256SUMS\` into the directory that holds the release files, then run:
+
+          \`\`\`bash
+          sha256sum -c SHA256SUMS
+          \`\`\`
+
+          Add \`--ignore-missing\` if you downloaded only some of the files. On macOS, use \`shasum -a 256\` instead of \`sha256sum\`.
+
+          EOF
+
+          if [ "$HAS_MINISIGN_SECRET_KEY" = "true" ]; then
+            cat >> release-notes.md <<EOF
+          The stateless-validator artifacts are also signed. Verify each one with the attached \`minisign.pub\`, which must match [the key committed in the repository](${REPO_URL}/blob/${TAG}/.github/minisign.pub):
+
+          \`\`\`bash
+          minisign -V -m <file> -p minisign.pub -x <file>.minisig
+          \`\`\`
+
+          EOF
+          fi
+
+          printf '</details>\n\n## Full Changelog\n' >> release-notes.md
+          if [ -n "$CHANGELOG" ]; then
+            cat >> release-notes.md <<EOF
+
+          <details><summary>Categorized changes${LAST_TAG:+ since ${LAST_TAG}}</summary>
+
+          ${CHANGELOG}
+
+          </details>
+          EOF
+          fi
+
+          # Without an earlier stable tag there is nothing to compare with, so
+          # link the commits that lead to this tag.
+          COMMITS_URL="${REPO_URL}/commits/${TAG}"
+          if [ -n "$LAST_TAG" ]; then
+            COMMITS_URL="${REPO_URL}/compare/${LAST_TAG}...${TAG}"
+          fi
+          printf '\n**Full Changelog**: %s\n' "$COMMITS_URL" >> release-notes.md
+
       - name: Finalize Release
-        uses: softprops/action-gh-release@v3
+        uses: softprops/action-gh-release@v3.0.3
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
@@ -455,7 +989,4 @@ jobs:
           prerelease: true
           tag_name: ${{ github.ref_name }}
           name: "ethrex: ${{ github.ref_name }}"
-          body: >
-            Installation and running instructions can be found in [our docs](https://docs.ethrex.xyz/)
-
-            ${{ steps.changelog.outputs.changes }}
+          body_path: release-notes.md

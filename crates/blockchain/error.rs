@@ -1,6 +1,6 @@
 use ethrex_common::{
-    H256,
-    types::{BlobsBundleError, BlockHash},
+    Address, H256, U256,
+    types::{BlobsBundleError, BlockHash, FrameValidationError},
 };
 use ethrex_rlp::error::RLPDecodeError;
 use ethrex_storage::error::StoreError;
@@ -52,6 +52,30 @@ impl From<EvmError> for ChainError {
     }
 }
 
+impl ChainError {
+    /// Whether the error proves the block invalid, as opposed to a failure of this node
+    /// (its database, an internal invariant, missing data) that says nothing about the
+    /// block. Only an error for which this holds may get a block recorded as bad, its
+    /// descendants marked as having an invalid ancestor, or answered as `INVALID`.
+    ///
+    /// The match is exhaustive on purpose: a new variant has to be classified here
+    /// before it compiles.
+    pub fn is_invalid_block(&self) -> bool {
+        match self {
+            ChainError::InvalidBlock(_) | ChainError::InvalidTransaction(_) => true,
+            ChainError::EvmError(error) => !error.is_local_failure(),
+            ChainError::ParentNotFound
+            | ChainError::ParentStateNotFound
+            | ChainError::StoreError(_)
+            | ChainError::TrieError(_)
+            | ChainError::RLPDecodeError(_)
+            | ChainError::WitnessGeneration(_)
+            | ChainError::Custom(_)
+            | ChainError::UnknownPayload => false,
+        }
+    }
+}
+
 #[cfg(feature = "metrics")]
 impl ChainError {
     pub fn to_metric(&self) -> &str {
@@ -83,15 +107,29 @@ pub enum MempoolError {
     TxMaxInitCodeSizeError,
     #[error("Transaction encoded size ({actual} bytes) exceeds the {limit}-byte limit")]
     TxSizeExceeded { actual: usize, limit: usize },
+    #[error("Tip cap {actual} wei below the configured minimum of {limit} wei")]
+    TipBelowMinimum { actual: u64, limit: u64 },
+    #[error(
+        "Sender {sender:#x} has {count} queued (future-nonce) transactions (per-account cap {limit}); rejecting new future transaction"
+    )]
+    MaxQueuedTxsPerAccountExceeded {
+        sender: Address,
+        count: usize,
+        limit: usize,
+    },
+    #[error("Transaction sender is a contract account (EIP-3607)")]
+    SenderIsContract,
     #[error("Transaction gas limit exceeded")]
     TxGasLimitExceededError,
     #[error(
         "Transaction gas limit exceeds maximum. Transaction hash: {0}, transaction gas limit: {1}"
     )]
     TxMaxGasLimitExceededError(H256, u64),
-    #[error("Transaction priority fee above gas fee")]
-    TxGasOverflowError,
     #[error("Transaction intrinsic gas overflow")]
+    TxGasOverflowError,
+    #[error("Could not compute transaction intrinsic gas: {0}")]
+    IntrinsicGasError(String),
+    #[error("Transaction priority fee above gas fee")]
     TxTipAboveFeeCapError,
     #[error("Transaction intrinsic gas cost above gas limit")]
     TxIntrinsicGasCostAboveLimitError,
@@ -107,6 +145,8 @@ pub enum MempoolError {
     InvalidChainId(u64),
     #[error("Account does not have enough balance to cover the tx cost")]
     NotEnoughBalance,
+    #[error("Sender's cumulative pending-tx cost ({required}) exceeds balance ({available})")]
+    InsufficientCumulativeBalance { required: U256, available: U256 },
     #[error("Transaction gas fields are invalid")]
     InvalidTxGasvalues,
     #[error("Invalid pooled TxType, expected: {0}")]
@@ -115,10 +155,66 @@ pub enum MempoolError {
     InvalidPooledTxSize,
     #[error("Requested pooled transaction was not received")]
     RequestedPooledTxNotFound,
+    #[error("Received a duplicate pooled transaction (more txs than requested)")]
+    DuplicatePooledTx,
     #[error("Transaction sender is invalid {0}")]
     InvalidTxSender(#[from] ethrex_crypto::CryptoError),
     #[error("Attempted to replace a pooled transaction with an underpriced transaction")]
     UnderpricedReplacement,
+    #[error(
+        "Attempted to replace a pooled transaction with one of a different category (blob vs. non-blob)"
+    )]
+    ReplacementTypeMismatch,
+    #[error("Frame transactions (EIP-8141) are not supported before the Hegota fork")]
+    FrameTxPreFork,
+    #[error("Frame transaction expiry deadline has passed")]
+    FrameTxExpired,
+    #[error("Invalid frame transaction: {0}")]
+    InvalidFrameTransaction(String),
+    #[error("Invalid frame transaction signature")]
+    InvalidFrameSignature,
+    #[error("Frame transaction blobs are not yet supported")]
+    FrameTxBlobsUnsupported,
+    #[error("Frame transaction signature verification cost exceeds MAX_VERIFY_GAS")]
+    FrameTxVerifyGasExceeded,
+    #[error("Frame transaction validation prefix does not match any recognized shape")]
+    FrameTxUnrecognizedPrefix,
+    #[error("Frame transaction prefix structure is invalid: {0}")]
+    FrameTxInvalidPrefixStructure(String),
+    #[error("Frame transaction prefix gas budget (frames + sig cost) exceeds MAX_VERIFY_GAS")]
+    FrameTxVerifyGasBudgetExceeded,
+    #[error("A pending frame transaction from this sender is already in the pool")]
+    FrameTxSenderAlreadyPending,
+    #[error("Frame transaction validation-prefix simulation failed: {0}")]
+    FrameTxValidationFailed(String),
+    #[error("Frame transaction paymaster has insufficient balance to cover the reserved max cost")]
+    FrameTxPaymasterUnderfunded,
+    #[error(
+        "Non-canonical paymaster already sponsors the maximum number of pending frame transactions"
+    )]
+    FrameTxNonCanonicalPaymasterLimit,
+    #[error("EIP-7702 transaction has an empty authorization list")]
+    EmptyAuthorizationList,
+    #[error("EIP-7702 (type-4) transaction is not valid before Prague")]
+    Eip7702TxPreFork,
+    #[error("Mempool {occupancy_pct}% full; rejecting gapped-nonce tx (nonce gap = {nonce_gap})")]
+    GapAdmissionDeniedUnderPressure { occupancy_pct: u8, nonce_gap: u64 },
+    #[error("L2-only transaction type is not valid on an L1 node")]
+    L2OnlyTransactionType,
+    #[error("KZG verification queue is full; try again later")]
+    KzgVerificationOverloaded,
+}
+
+impl From<FrameValidationError> for MempoolError {
+    fn from(err: FrameValidationError) -> Self {
+        match err {
+            FrameValidationError::UnrecognizedPrefix => MempoolError::FrameTxUnrecognizedPrefix,
+            FrameValidationError::VerifyGasBudgetExceeded { .. } => {
+                MempoolError::FrameTxVerifyGasBudgetExceeded
+            }
+            other => MempoolError::FrameTxInvalidPrefixStructure(other.to_string()),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -158,4 +254,46 @@ pub enum InvalidForkChoice {
     // TODO(#5564): handle arbitrary reorgs
     #[error("State root of the new head is not reachable from the database")]
     StateNotReachable,
+    /// The bodies of these side-chain blocks, whose headers are stored, are needed to
+    /// replay the branch and are missing: data to fetch, not a reason to reject it.
+    #[error("Bodies of {} side-chain blocks to replay are missing", ._0.len())]
+    MissingBodies(Vec<H256>),
+    /// A deep reorg was put off for a moment (an execution-witness request was still
+    /// executing a block) and nothing was changed: retry, no data is missing.
+    #[error("The deep reorg was deferred; retry the update")]
+    ReorgDeferred,
+    /// The head is stored, its link to the canonical chain has reachable state, but this
+    /// node has no record of executing the head and could not execute it now. Main took
+    /// the reachable root as proof enough and answered VALID. Answered SYNCING without
+    /// starting a sync, which main would not have started either.
+    #[error("The head was not executed here and cannot be executed now")]
+    UnexecutedHead,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_protocol_violations_prove_a_block_invalid() {
+        let local = [
+            ChainError::from(EvmError::DB("read failed".to_string())),
+            ChainError::from(EvmError::Internal("lock poisoned".to_string())),
+            ChainError::StoreError(StoreError::Custom("read failed".to_string())),
+            ChainError::ParentStateNotFound,
+            ChainError::Custom("execution thread panicked".to_string()),
+        ];
+        for error in local {
+            assert!(!error.is_invalid_block(), "{error:?}");
+        }
+        let invalid = [
+            ChainError::from(EvmError::Transaction("nonce too low".to_string())),
+            ChainError::from(EvmError::Custom("BAL validation failed".to_string())),
+            ChainError::from(EvmError::SystemContractCallFailed(String::new())),
+            ChainError::InvalidBlock(InvalidBlockError::StateRootMismatch),
+        ];
+        for error in invalid {
+            assert!(error.is_invalid_block(), "{error:?}");
+        }
+    }
 }

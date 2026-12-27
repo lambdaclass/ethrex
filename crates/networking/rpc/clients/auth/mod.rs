@@ -1,11 +1,15 @@
 use crate::{
     engine::{
         ExchangeCapabilitiesRequest,
-        fork_choice::ForkChoiceUpdatedV3,
-        payload::{GetPayloadV5Request, NewPayloadV4Request, NewPayloadV5Request},
+        fork_choice::{ForkChoiceUpdatedV3, ForkChoiceUpdatedV4},
+        payload::{
+            GetPayloadV5Request, GetPayloadV6Request, NewPayloadV4Request, NewPayloadV5Request,
+        },
     },
     types::{
-        fork_choice::{ForkChoiceResponse, ForkChoiceState, PayloadAttributesV3},
+        fork_choice::{
+            ForkChoiceResponse, ForkChoiceState, PayloadAttributesV3, PayloadAttributesV4,
+        },
         payload::{ExecutionPayload, ExecutionPayloadResponse, PayloadStatus},
     },
     utils::{RpcRequest, RpcResponse},
@@ -39,7 +43,8 @@ impl EngineClient {
     }
 
     async fn send_request(&self, request: RpcRequest) -> Result<RpcResponse, EngineClientError> {
-        self.client
+        let response = self
+            .client
             .post(&self.execution_client_url)
             .bearer_auth(self.auth_token()?)
             .header("content-type", "application/json")
@@ -47,7 +52,24 @@ impl EngineClient {
                 EngineClientError::FailedToSerializeRequestBody(format!("{error}: {request:?}"))
             })?)
             .send()
-            .await?
+            .await?;
+        // A request the server turns away before handling it (bad token, body too large,
+        // no room in the budget, body too slow) gets an error status. A 401 carries a
+        // plain-text reason, the others usually a JSON-RPC error with a null id, which
+        // `RpcResponse` cannot decode.
+        let status = response.status();
+        if !status.is_success() {
+            let text = response.text().await?;
+            if status == reqwest::StatusCode::UNAUTHORIZED {
+                return Err(EngineClientError::Unauthorized(text));
+            }
+            let reason = serde_json::from_str::<serde_json::Value>(&text)
+                .ok()
+                .and_then(|body| body["error"]["message"].as_str().map(str::to_owned))
+                .unwrap_or(text);
+            return Err(EngineClientError::Rejected(status, reason));
+        }
+        response
             .json::<RpcResponse>()
             .await
             .map_err(EngineClientError::from)
@@ -64,7 +86,7 @@ impl EngineClient {
                 let error_message = if let Some(data) = error_response.error.data {
                     format!("{}: {:?}", error_response.error.message, data)
                 } else {
-                    error_response.error.message.to_string()
+                    error_response.error.message
                 };
                 Err(ExchangeCapabilitiesError::RPCError(error_message).into())
             }
@@ -79,6 +101,7 @@ impl EngineClient {
         let request = RpcRequest::from(ForkChoiceUpdatedV3 {
             fork_choice_state: state,
             payload_attributes,
+            payload_attributes_error: None,
         });
 
         match self.send_request(request).await? {
@@ -89,7 +112,36 @@ impl EngineClient {
                 let error_message = if let Some(data) = error_response.error.data {
                     format!("{}: {:?}", error_response.error.message, data)
                 } else {
-                    error_response.error.message.to_string()
+                    error_response.error.message
+                };
+                Err(ForkChoiceUpdatedError::RPCError(error_message).into())
+            }
+        }
+    }
+
+    pub async fn engine_forkchoice_updated_v4(
+        &self,
+        state: ForkChoiceState,
+        payload_attributes: Option<PayloadAttributesV4>,
+    ) -> Result<ForkChoiceResponse, EngineClientError> {
+        let request = RpcRequest::from(ForkChoiceUpdatedV4 {
+            fork_choice_state: state,
+            payload_attributes,
+            payload_attributes_error: None,
+            // This client is not a custody-providing consensus node, so the
+            // third parameter is null (EIP-8070, engine_forkchoiceUpdatedV4).
+            custody_columns: None,
+        });
+
+        match self.send_request(request).await? {
+            RpcResponse::Success(result) => serde_json::from_value(result.result)
+                .map_err(ForkChoiceUpdatedError::SerdeJSONError)
+                .map_err(EngineClientError::from),
+            RpcResponse::Error(error_response) => {
+                let error_message = if let Some(data) = error_response.error.data {
+                    format!("{}: {:?}", error_response.error.message, data)
+                } else {
+                    error_response.error.message
                 };
                 Err(ForkChoiceUpdatedError::RPCError(error_message).into())
             }
@@ -110,7 +162,28 @@ impl EngineClient {
                 let error_message = if let Some(data) = error_response.error.data {
                     format!("{}: {:?}", error_response.error.message, data)
                 } else {
-                    error_response.error.message.to_string()
+                    error_response.error.message
+                };
+                Err(GetPayloadError::RPCError(error_message).into())
+            }
+        }
+    }
+
+    pub async fn engine_get_payload_v6(
+        &self,
+        payload_id: u64,
+    ) -> Result<ExecutionPayloadResponse, EngineClientError> {
+        let request = GetPayloadV6Request { payload_id }.into();
+
+        match self.send_request(request).await? {
+            RpcResponse::Success(result) => serde_json::from_value(result.result)
+                .map_err(GetPayloadError::SerdeJSONError)
+                .map_err(EngineClientError::from),
+            RpcResponse::Error(error_response) => {
+                let error_message = if let Some(data) = error_response.error.data {
+                    format!("{}: {:?}", error_response.error.message, data)
+                } else {
+                    error_response.error.message
                 };
                 Err(GetPayloadError::RPCError(error_message).into())
             }
@@ -139,7 +212,7 @@ impl EngineClient {
                 let error_message = if let Some(data) = error_response.error.data {
                     format!("{}: {:?}", error_response.error.message, data)
                 } else {
-                    error_response.error.message.to_string()
+                    error_response.error.message
                 };
                 Err(NewPayloadError::RPCError(error_message).into())
             }
@@ -148,7 +221,7 @@ impl EngineClient {
 
     /// Amsterdam (EIP-7928) variant. The Block Access List travels inside
     /// `execution_payload.block_access_list`; the server derives its hash from
-    /// the raw payload bytes, so no separate BAL argument is needed here.
+    /// the bytes it receives, so no separate BAL argument is needed here.
     pub async fn engine_new_payload_v5(
         &self,
         execution_payload: ExecutionPayload,
@@ -163,7 +236,7 @@ impl EngineClient {
             // so blocks driven through this client carry no execution requests; this
             // matches the V4 path and is not suitable for deposit-bearing Amsterdam tests.
             execution_requests: vec![],
-            raw_bal_hash: None,
+            raw_block_access_list: None,
         }
         .into();
 
@@ -175,7 +248,7 @@ impl EngineClient {
                 let error_message = if let Some(data) = error_response.error.data {
                     format!("{}: {:?}", error_response.error.message, data)
                 } else {
-                    error_response.error.message.to_string()
+                    error_response.error.message
                 };
                 Err(NewPayloadError::RPCError(error_message).into())
             }

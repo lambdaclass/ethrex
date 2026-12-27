@@ -1,0 +1,71 @@
+{
+ "sender_only": {
+  "_info": {
+   "comment": "A transaction given by its sender alone, with neither secretKey nor txbytes: run unsigned from that sender, as geth does."
+  },
+  "env": {
+   "currentCoinbase": "0x2adc25665018aa1fe0e6bc666dac8fc2697ff9ba",
+   "currentGasLimit": "0x07270e00",
+   "currentNumber": "0x01",
+   "currentTimestamp": "0x03e8",
+   "currentRandom": "0x0000000000000000000000000000000000000000000000000000000000000000",
+   "currentDifficulty": "0x00",
+   "currentBaseFee": "0x07",
+   "currentExcessBlobGas": "0x00",
+   "slotNumber": "0x00"
+  },
+  "pre": {
+   "0xa94f5374fce5edbc8e2a8697c15331677e6ebf0b": {
+    "nonce": "0x00",
+    "balance": "0x3635c9adc5dea00000",
+    "code": "0x",
+    "storage": {}
+   },
+   "0x00000000000000000000000000000000000c0de0": {
+    "nonce": "0x01",
+    "balance": "0x00",
+    "code": "0x335f55325f5500",
+    "storage": {}
+   }
+  },
+  "transaction": {
+   "nonce": "0x00",
+   "gasPrice": "0x10",
+   "gasLimit": [
+    "0x0f4240"
+   ],
+   "to": "0x00000000000000000000000000000000000c0de0",
+   "value": [
+    "0x00"
+   ],
+   "data": [
+    "0x"
+   ],
+   "sender": "0xa94f5374fce5edbc8e2a8697c15331677e6ebf0b"
+  },
+  "post": {
+   "Osaka": [
+    {
+     "hash": "0xd65311bc6de9ba1d79994437edcd74864501d79b70e8111566a7b049088588f5",
+     "logs": "0x1dcc4de8dec75d7aab85b567b6ccd41ad312451b948a7413f0a142fd40d49347",
+     "indexes": {
+      "data": 0,
+      "gas": 0,
+      "value": 0
+     }
+    }
+   ],
+   "Amsterdam": [
+    {
+     "hash": "0x503dd4a9aea912b5c0347490c4e92c993a7e42e02b61b342a540a2d29fddef55",
+     "logs": "0x1dcc4de8dec75d7aab85b567b6ccd41ad312451b948a7413f0a142fd40d49347",
+     "indexes": {
+      "data": 0,
+      "gas": 0,
+      "value": 0
+     }
+    }
+   ]
+  }
+ }
+}

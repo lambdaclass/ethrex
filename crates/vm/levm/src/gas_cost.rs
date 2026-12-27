@@ -1,15 +1,17 @@
 use crate::{
     call_frame::CallFrame,
-    constants::{WORD_SIZE, WORD_SIZE_IN_BYTES_U64},
+    constants::{TX_BASE_COST, TX_BASE_COST_AMSTERDAM, WORD_SIZE, WORD_SIZE_IN_BYTES_U64},
     errors::{ExceptionalHalt, InternalError, PrecompileError, VMError},
     memory,
 };
 use ExceptionalHalt::OutOfGas;
-use bytes::Bytes;
 /// Contains the gas costs of the EVM instructions
-use ethrex_common::{U256, types::Fork, types::tx_fields::AccessList};
+use ethrex_common::{
+    Address, U256,
+    types::{Fork, TxKind, tx_fields::AccessList},
+};
+use malachite::Natural;
 use malachite::base::num::logic::traits::*;
-use malachite::{Natural, base::num::basic::traits::Zero as _};
 
 // Opcodes cost
 pub const STOP: u64 = 0;
@@ -63,6 +65,27 @@ pub const BASEFEE: u64 = 2;
 pub const BLOBHASH: u64 = 3;
 pub const BLOBBASEFEE: u64 = 2;
 pub const SLOTNUM: u64 = 2;
+// EIP-8141 Frame Transaction opcodes
+pub const TXPARAM: u64 = 2;
+pub const FRAMEDATALOAD: u64 = 3;
+pub const FRAMEDATACOPY_STATIC: u64 = 3;
+pub const FRAMEDATACOPY_DYNAMIC_BASE: u64 = 3;
+pub const FRAMEPARAM: u64 = 2;
+pub const SIGPARAM: u64 = 2;
+
+pub fn framedatacopy(
+    new_memory_size: usize,
+    current_memory_size: usize,
+    size: usize,
+) -> Result<u64, VMError> {
+    copy_behavior(
+        new_memory_size,
+        current_memory_size,
+        size,
+        FRAMEDATACOPY_DYNAMIC_BASE,
+        FRAMEDATACOPY_STATIC,
+    )
+}
 pub const POP: u64 = 2;
 pub const MLOAD_STATIC: u64 = 3;
 pub const MSTORE_STATIC: u64 = 3;
@@ -165,7 +188,6 @@ pub const CREATE_BASE_COST: u64 = 32000;
 pub const STATE_BYTES_PER_NEW_ACCOUNT: u64 = 120;
 pub const STATE_BYTES_PER_STORAGE_SET: u64 = 64;
 pub const STATE_BYTES_PER_AUTH_BASE: u64 = 23; // 23-byte delegation indicator slot
-pub const STATE_BYTES_PER_AUTH_TOTAL: u64 = 143; // 120 account + 23 auth-specific
 
 /// EIP-8037 cost_per_state_byte. Pinned to the fixed value 1530.
 /// The dynamic formula derived from the block gas limit
@@ -174,7 +196,6 @@ pub fn cost_per_state_byte(_block_gas_limit: u64) -> u64 {
     1530
 }
 
-pub const REGULAR_GAS_CREATE: u64 = 9000; // replaces CREATE_BASE_COST for Amsterdam
 pub const CODE_DEPOSIT_REGULAR_COST_PER_WORD: u64 = 6; // keccak hash cost per 32-byte word
 
 // Calldata costs
@@ -188,6 +209,138 @@ pub const BLOB_GAS_PER_BLOB: u64 = 131072;
 // Access lists costs
 pub const ACCESS_LIST_STORAGE_KEY_COST: u64 = 1900;
 pub const ACCESS_LIST_ADDRESS_COST: u64 = 2400;
+
+// ===== EIP-8038 Amsterdam values =====
+pub const COLD_ACCOUNT_ACCESS_AMSTERDAM: u64 = 3000;
+pub const COLD_STORAGE_ACCESS_AMSTERDAM: u64 = 2100;
+// Prepaying an access-list entry is gas neutral with the cold access it replaces:
+// the entry costs the cold charge minus the WARM_ACCESS the later touch still pays.
+// EIP-2930's extra 100 discount is deliberately not restored.
+pub const ACCESS_LIST_ADDRESS_COST_AMSTERDAM: u64 =
+    COLD_ACCOUNT_ACCESS_AMSTERDAM - WARM_ADDRESS_ACCESS_COST;
+pub const ACCESS_LIST_STORAGE_KEY_COST_AMSTERDAM: u64 =
+    COLD_STORAGE_ACCESS_AMSTERDAM - WARM_ADDRESS_ACCESS_COST;
+pub const STORAGE_WRITE_AMSTERDAM: u64 = 10000;
+pub const ACCOUNT_WRITE_AMSTERDAM: u64 = 9000;
+pub const CALL_VALUE_AMSTERDAM: u64 = ACCOUNT_WRITE_AMSTERDAM + CALL_POSITIVE_VALUE_STIPEND;
+#[expect(
+    clippy::as_conversions,
+    reason = "compile-time constant well below i64::MAX"
+)]
+pub const STORAGE_CLEAR_REFUND_AMSTERDAM: i64 =
+    ((STORAGE_WRITE_AMSTERDAM + COLD_STORAGE_ACCESS_AMSTERDAM) * 4800 / 5000) as i64;
+pub const CREATE_ACCESS_AMSTERDAM: u64 = ACCOUNT_WRITE_AMSTERDAM + COLD_ACCOUNT_ACCESS_AMSTERDAM;
+
+// ===== EIP-2780 Amsterdam values =====
+// Resource-based intrinsic transaction gas. The flat 21000 base is decomposed
+// into: sender base (TX_BASE_COST_AMSTERDAM = 12000), recipient access, and a
+// value-transfer charge covering both the recipient balance write and the
+// EIP-7708 transfer log.
+pub const TX_VALUE_COST_AMSTERDAM: u64 = 6000;
+
+// EIP-8038: size in bytes of one RLP-encoded authorization tuple, used to
+// derive its calldata-floor contribution below.
+pub const AUTH_TUPLE_BYTES_AMSTERDAM: u64 = 101;
+
+// EIP-8038: regular cost per EIP-7702 authorization, in addition to ACCOUNT_WRITE.
+// This is EELS `REGULAR_PER_AUTH_BASE_COST`: the fixed *regular*-gas charge levied
+// per authorization tuple, independent of the (separate) state-gas charge for a
+// newly-materialized authority account.
+// AUTH_TUPLE_BYTES_AMSTERDAM * 16 (calldata floor) + ECRECOVER (3000)
+//   + COLD_ACCOUNT_ACCESS (3000) + 2*WARM (2*100) = 101*16 + 3000 + 3000 + 200 = 7816.
+pub const PER_AUTH_BASE_COST_AMSTERDAM: u64 = 7816;
+
+/// Transaction base cost (sender-side). EIP-2780 lowers the flat 21000 base to
+/// 12000 at Amsterdam (ECDSA recovery + sender account access + write); the
+/// remaining cost is recovered via resource-based recipient/value charges.
+pub fn tx_base_cost(fork: Fork) -> u64 {
+    if fork >= Fork::Amsterdam {
+        TX_BASE_COST_AMSTERDAM
+    } else {
+        TX_BASE_COST
+    }
+}
+
+/// Cold account access cost. EIP-8038 raises this from 2600 to 3000 at Amsterdam.
+pub fn cold_account_access_cost(fork: Fork) -> u64 {
+    if fork >= Fork::Amsterdam {
+        COLD_ACCOUNT_ACCESS_AMSTERDAM
+    } else {
+        COLD_ADDRESS_ACCESS_COST
+    }
+}
+
+/// Cold storage slot access cost. EIP-8038 raises this from 2100 to 3000 at Amsterdam.
+pub fn cold_storage_access_cost(fork: Fork) -> u64 {
+    if fork >= Fork::Amsterdam {
+        COLD_STORAGE_ACCESS_AMSTERDAM
+    } else {
+        SLOAD_COLD_DYNAMIC
+    }
+}
+
+/// Per-address access-list cost. EIP-8038 raises this from 2400 to 2900 at Amsterdam.
+pub fn access_list_address_cost(fork: Fork) -> u64 {
+    if fork >= Fork::Amsterdam {
+        ACCESS_LIST_ADDRESS_COST_AMSTERDAM
+    } else {
+        ACCESS_LIST_ADDRESS_COST
+    }
+}
+
+/// Per-storage-key access-list cost. EIP-8038 raises this from 1900 to 2900 at Amsterdam.
+pub fn access_list_storage_key_cost(fork: Fork) -> u64 {
+    if fork >= Fork::Amsterdam {
+        ACCESS_LIST_STORAGE_KEY_COST_AMSTERDAM
+    } else {
+        ACCESS_LIST_STORAGE_KEY_COST
+    }
+}
+
+/// Upfront positive-value cost for CALL / CALLCODE. EIP-8038 raises this from
+/// 9000 to `CALL_VALUE_AMSTERDAM` at Amsterdam. This is the charge
+/// applied to the *caller* before the call; it is NOT the 2300 stipend
+/// (`CALL_POSITIVE_VALUE_STIPEND`) forwarded to the callee, which is unchanged.
+pub fn call_positive_value_cost(fork: Fork) -> u64 {
+    if fork >= Fork::Amsterdam {
+        CALL_VALUE_AMSTERDAM
+    } else {
+        CALL_POSITIVE_VALUE
+    }
+}
+
+/// Regular-gas contribution of the `tx.to` / `tx.value` charges (EIP-2780,
+/// items 2-3 of EELS `calculate_intrinsic_cost`). Returns 0 pre-Amsterdam.
+/// Excludes the sender-side base cost (`tx_base_cost`) and the EIP-3860
+/// init-code-word cost — both are applied separately by callers. Shared by
+/// `VM::get_intrinsic_gas`, `intrinsic_gas_dimensions`, and the calldata-floor
+/// anchor so all three stay in lock-step.
+pub fn recipient_regular_gas(to: &TxKind, value: U256, sender: Address, fork: Fork) -> u64 {
+    if fork < Fork::Amsterdam {
+        return 0;
+    }
+
+    let is_self_transfer = matches!(to, TxKind::Call(addr) if *addr == sender);
+    if is_self_transfer {
+        return 0;
+    }
+
+    // A contract creation charges no value cost: the recipient balance write is
+    // already covered by CREATE_ACCESS.
+    if matches!(to, TxKind::Create) {
+        return CREATE_ACCESS_AMSTERDAM;
+    }
+
+    #[expect(
+        clippy::arithmetic_side_effects,
+        reason = "sum of small constant gas costs (<= ~9000), cannot overflow u64"
+    )]
+    if value.is_zero() {
+        cold_account_access_cost(fork)
+    } else {
+        cold_account_access_cost(fork) + TX_VALUE_COST_AMSTERDAM
+    }
+}
 
 // Precompile costs
 pub const ECRECOVER_COST: u64 = 3000;
@@ -398,18 +551,22 @@ pub fn log(
         .ok_or(OutOfGas.into())
 }
 
+#[inline(always)]
 pub fn mload(new_memory_size: usize, current_memory_size: usize) -> Result<u64, VMError> {
     mem_expansion_behavior(new_memory_size, current_memory_size, MLOAD_STATIC)
 }
 
+#[inline(always)]
 pub fn mstore(new_memory_size: usize, current_memory_size: usize) -> Result<u64, VMError> {
     mem_expansion_behavior(new_memory_size, current_memory_size, MSTORE_STATIC)
 }
 
+#[inline(always)]
 pub fn mstore8(new_memory_size: usize, current_memory_size: usize) -> Result<u64, VMError> {
     mem_expansion_behavior(new_memory_size, current_memory_size, MSTORE8_STATIC)
 }
 
+#[inline(always)]
 fn mem_expansion_behavior(
     new_memory_size: usize,
     current_memory_size: usize,
@@ -422,10 +579,10 @@ fn mem_expansion_behavior(
         .ok_or(OutOfGas.into())
 }
 
-pub fn sload(storage_slot_was_cold: bool) -> Result<u64, VMError> {
+pub fn sload(storage_slot_was_cold: bool, fork: Fork) -> Result<u64, VMError> {
     let static_gas = SLOAD_STATIC;
     let dynamic_cost = if storage_slot_was_cold {
-        SLOAD_COLD_DYNAMIC
+        cold_storage_access_cost(fork)
     } else {
         SLOAD_WARM_DYNAMIC
     };
@@ -441,17 +598,32 @@ pub fn sstore(
 ) -> Result<u64, VMError> {
     let static_gas = SSTORE_STATIC;
 
+    // EIP-8038 (Amsterdam): access (cold XOR warm) is always charged; STORAGE_WRITE
+    // (10000) is added separately on the first change to the slot this tx. The cold
+    // access is the full cost, not a surcharge on top of the warm cost.
+    if fork >= Fork::Amsterdam {
+        let access = if storage_slot_was_cold {
+            cold_storage_access_cost(fork)
+        } else {
+            SSTORE_DEFAULT_DYNAMIC
+        };
+        let write = if current_value == original_value && new_value != current_value {
+            STORAGE_WRITE_AMSTERDAM
+        } else {
+            0
+        };
+        return static_gas
+            .checked_add(access)
+            .ok_or(OutOfGas)?
+            .checked_add(write)
+            .ok_or(OutOfGas.into());
+    }
+
     let mut base_dynamic_gas = if new_value == current_value {
         SSTORE_DEFAULT_DYNAMIC
     } else if current_value == original_value {
         if original_value.is_zero() {
-            // For Amsterdam+, new slot creation uses MODIFICATION cost in regular gas;
-            // the state cost (STATE_BYTES_PER_STORAGE_SET * cost_per_state_byte) is charged separately.
-            if fork >= Fork::Amsterdam {
-                SSTORE_STORAGE_MODIFICATION
-            } else {
-                SSTORE_STORAGE_CREATION
-            }
+            SSTORE_STORAGE_CREATION
         } else {
             SSTORE_STORAGE_MODIFICATION
         }
@@ -461,7 +633,7 @@ pub fn sstore(
     // https://eips.ethereum.org/EIPS/eip-2929
     if storage_slot_was_cold {
         base_dynamic_gas = base_dynamic_gas
-            .checked_add(SSTORE_COLD_DYNAMIC)
+            .checked_add(cold_storage_access_cost(fork))
             .ok_or(OutOfGas)?;
     }
     static_gas
@@ -559,8 +731,10 @@ fn compute_gas_create(
         0
     };
 
+    // EIP-8038: CREATE/CREATE2 opcode regular base is CREATE_ACCESS; the
+    // new-account leaf is charged separately in state gas.
     let create_base_cost = if fork >= Fork::Amsterdam {
-        REGULAR_GAS_CREATE
+        CREATE_ACCESS_AMSTERDAM
     } else {
         CREATE_BASE_COST
     };
@@ -579,9 +753,9 @@ fn compute_gas_create(
 /// Base cost of SELFDESTRUCT before evaluating NEW_ACCOUNT.
 /// Used for EIP-7928 two-phase gas check: first verify base cost is
 /// available (to allow BAL state access), then charge the full cost.
-pub fn selfdestruct_base(address_was_cold: bool) -> Result<u64, VMError> {
+pub fn selfdestruct_base(address_was_cold: bool, fork: Fork) -> Result<u64, VMError> {
     let cold_cost = if address_was_cold {
-        COLD_ADDRESS_ACCESS_COST
+        cold_account_access_cost(fork)
     } else {
         0
     };
@@ -597,17 +771,28 @@ pub fn selfdestruct(
     fork: Fork,
 ) -> Result<u64, VMError> {
     let mut dynamic_cost = if address_was_cold {
-        COLD_ADDRESS_ACCESS_COST
+        cold_account_access_cost(fork)
     } else {
         0
     };
 
     // If a positive balance is sent to an empty account, the dynamic gas is 25000.
-    // For Amsterdam+, this cost is moved to state gas (charged separately).
-    if account_is_empty && balance_to_transfer > U256::zero() && fork < Fork::Amsterdam {
-        dynamic_cost = dynamic_cost
-            .checked_add(SELFDESTRUCT_DYNAMIC)
-            .ok_or(OutOfGas)?;
+    // For Amsterdam+, the EIP-7928 new-account cost is moved to state gas (charged
+    // separately via `vm.state_gas_new_account`).
+    if account_is_empty && balance_to_transfer > U256::zero() {
+        if fork >= Fork::Amsterdam {
+            // EIP-8038 (Amsterdam+): an additional ACCOUNT_WRITE (8000) of REGULAR gas
+            // is charged for sending a positive balance to an EIP-161-empty account.
+            // This is a different gas dimension from the EIP-8037 state-gas new-account
+            // charge applied in the SELFDESTRUCT handler, so it is NOT a double-charge.
+            dynamic_cost = dynamic_cost
+                .checked_add(ACCOUNT_WRITE_AMSTERDAM)
+                .ok_or(OutOfGas)?;
+        } else {
+            dynamic_cost = dynamic_cost
+                .checked_add(SELFDESTRUCT_DYNAMIC)
+                .ok_or(OutOfGas)?;
+        }
     }
 
     SELFDESTRUCT_STATIC
@@ -615,7 +800,7 @@ pub fn selfdestruct(
         .ok_or(OutOfGas.into())
 }
 
-pub fn tx_calldata(calldata: &Bytes) -> Result<u64, VMError> {
+pub fn tx_calldata(calldata: &[u8]) -> Result<u64, VMError> {
     // This cost applies both for call and create
     // 4 gas for each zero byte in the transaction data, 16 gas for each non-zero byte.
     // Counting non-zero bytes in a single pass autovectorizes; the previous per-byte
@@ -659,11 +844,14 @@ pub fn floor_tokens_in_access_list(access_list: &AccessList) -> u64 {
 fn address_access_cost(
     address_was_cold: bool,
     static_cost: u64,
-    cold_dynamic_cost: u64,
+    _cold_dynamic_cost: u64,
     warm_dynamic_cost: u64,
+    fork: Fork,
 ) -> Result<u64, VMError> {
+    // EIP-8038 (Amsterdam+) reprices the cold account access component; the
+    // cold constant is selected by fork rather than the per-opcode literal.
     let dynamic_cost: u64 = if address_was_cold {
-        cold_dynamic_cost
+        cold_account_access_cost(fork)
     } else {
         warm_dynamic_cost
     };
@@ -671,22 +859,33 @@ fn address_access_cost(
     static_cost.checked_add(dynamic_cost).ok_or(OutOfGas.into())
 }
 
-pub fn balance(address_was_cold: bool) -> Result<u64, VMError> {
+pub fn balance(address_was_cold: bool, fork: Fork) -> Result<u64, VMError> {
     address_access_cost(
         address_was_cold,
         BALANCE_STATIC,
         BALANCE_COLD_DYNAMIC,
         BALANCE_WARM_DYNAMIC,
+        fork,
     )
 }
 
-pub fn extcodesize(address_was_cold: bool) -> Result<u64, VMError> {
-    address_access_cost(
+pub fn extcodesize(address_was_cold: bool, fork: Fork) -> Result<u64, VMError> {
+    let access_cost = address_access_cost(
         address_was_cold,
         EXTCODESIZE_STATIC,
         EXTCODESIZE_COLD_DYNAMIC,
         EXTCODESIZE_WARM_DYNAMIC,
-    )
+        fork,
+    )?;
+    // EIP-8038 (Amsterdam+): EXTCODESIZE performs two DB reads (account + code),
+    // so it is charged an ADDITIONAL WARM_ACCESS (100) on top of its access cost,
+    // regardless of warm/cold. BALANCE/EXTCODEHASH do NOT get this surcharge.
+    let extra = if fork >= Fork::Amsterdam {
+        WARM_ADDRESS_ACCESS_COST
+    } else {
+        0
+    };
+    access_cost.checked_add(extra).ok_or(OutOfGas.into())
 }
 
 pub fn extcodecopy(
@@ -694,6 +893,7 @@ pub fn extcodecopy(
     new_memory_size: usize,
     current_memory_size: usize,
     address_was_cold: bool,
+    fork: Fork,
 ) -> Result<u64, VMError> {
     let base_access_cost = copy_behavior(
         new_memory_size,
@@ -707,19 +907,55 @@ pub fn extcodecopy(
         EXTCODECOPY_STATIC,
         EXTCODECOPY_COLD_DYNAMIC,
         EXTCODECOPY_WARM_DYNAMIC,
+        fork,
     )?;
+
+    // EIP-8038 (Amsterdam+): EXTCODECOPY performs two DB reads (account + code),
+    // so it is charged an ADDITIONAL WARM_ACCESS (100) on top of its access cost,
+    // regardless of warm/cold. BALANCE/EXTCODEHASH do NOT get this surcharge.
+    let extra = if fork >= Fork::Amsterdam {
+        WARM_ADDRESS_ACCESS_COST
+    } else {
+        0
+    };
 
     base_access_cost
         .checked_add(expansion_access_cost)
+        .ok_or(OutOfGas)?
+        .checked_add(extra)
         .ok_or(OutOfGas.into())
 }
 
-pub fn extcodehash(address_was_cold: bool) -> Result<u64, VMError> {
+pub fn extcodehash(address_was_cold: bool, fork: Fork) -> Result<u64, VMError> {
     address_access_cost(
         address_was_cold,
         EXTCODEHASH_STATIC,
         EXTCODEHASH_COLD_DYNAMIC,
         EXTCODEHASH_WARM_DYNAMIC,
+        fork,
+    )
+}
+
+/// Computes `(gas_cost, gas_limit)` for CALL/CALLCODE/DELEGATECALL/STATICCALL from an already
+/// checked `static_cost` (`memory_expansion_cost + address_access_cost + positive_value_cost`)
+/// plus optional `extra_cost` (`CALL_TO_EMPTY_ACCOUNT` on pre-Amsterdam CALL), avoiding
+/// recomputing memory expansion and access cost after `check_call_static_gas`.
+#[inline(always)]
+pub fn call_from_static_cost(
+    static_cost: u64,
+    extra_cost: u64,
+    value_is_zero: bool,
+    gas_from_stack: U256,
+    gas_left: u64,
+    stipend: u64,
+) -> Result<(u64, u64), VMError> {
+    let call_gas_costs = static_cost.checked_add(extra_cost).ok_or(OutOfGas)?;
+    calculate_cost_and_gas_limit_call(
+        value_is_zero,
+        gas_from_stack,
+        gas_left,
+        call_gas_costs,
+        stipend,
     )
 }
 
@@ -741,9 +977,10 @@ pub fn call(
         CALL_STATIC,
         CALL_COLD_DYNAMIC,
         CALL_WARM_DYNAMIC,
+        fork,
     )?;
     let positive_value_cost = if !value_to_transfer.is_zero() {
-        CALL_POSITIVE_VALUE
+        call_positive_value_cost(fork)
     } else {
         0
     };
@@ -780,6 +1017,7 @@ pub fn callcode(
     value_to_transfer: U256,
     gas_from_stack: U256,
     gas_left: u64,
+    fork: Fork,
 ) -> Result<(u64, u64), VMError> {
     let memory_expansion_cost = memory::expansion_cost(new_memory_size, current_memory_size)?;
     let address_access_cost = address_access_cost(
@@ -787,10 +1025,11 @@ pub fn callcode(
         DELEGATECALL_STATIC,
         DELEGATECALL_COLD_DYNAMIC,
         DELEGATECALL_WARM_DYNAMIC,
+        fork,
     )?;
 
     let positive_value_cost = if !value_to_transfer.is_zero() {
-        CALLCODE_POSITIVE_VALUE
+        call_positive_value_cost(fork)
     } else {
         0
     };
@@ -815,6 +1054,7 @@ pub fn delegatecall(
     address_was_cold: bool,
     gas_from_stack: U256,
     gas_left: u64,
+    fork: Fork,
 ) -> Result<(u64, u64), VMError> {
     let memory_expansion_cost = memory::expansion_cost(new_memory_size, current_memory_size)?;
 
@@ -823,6 +1063,7 @@ pub fn delegatecall(
         DELEGATECALL_STATIC,
         DELEGATECALL_COLD_DYNAMIC,
         DELEGATECALL_WARM_DYNAMIC,
+        fork,
     )?;
 
     let call_gas_costs = memory_expansion_cost
@@ -838,6 +1079,7 @@ pub fn staticcall(
     address_was_cold: bool,
     gas_from_stack: U256,
     gas_left: u64,
+    fork: Fork,
 ) -> Result<(u64, u64), VMError> {
     let memory_expansion_cost = memory::expansion_cost(new_memory_size, current_memory_size)?;
 
@@ -846,6 +1088,7 @@ pub fn staticcall(
         STATICCALL_STATIC,
         STATICCALL_COLD_DYNAMIC,
         STATICCALL_WARM_DYNAMIC,
+        fork,
     )?;
 
     let call_gas_costs = memory_expansion_cost
@@ -869,6 +1112,24 @@ pub fn identity(data_size: usize) -> Result<u64, VMError> {
 
 pub fn modexp(
     exponent_first_32_bytes: &Natural,
+    base_size: usize,
+    exponent_size: usize,
+    modulus_size: usize,
+    fork: Fork,
+) -> Result<u64, VMError> {
+    modexp_with_head_bits(
+        exponent_first_32_bytes.significant_bits(),
+        base_size,
+        exponent_size,
+        modulus_size,
+        fork,
+    )
+}
+
+/// Computes `MODEXP` gas cost directly from the significant bit length of the
+/// first (up to 32) bytes of the exponent, avoiding heap allocation of a `Natural`.
+pub fn modexp_with_head_bits(
+    exponent_head_significant_bits: u64,
     base_size: usize,
     exponent_size: usize,
     modulus_size: usize,
@@ -908,27 +1169,25 @@ pub fn modexp(
         MODEXP_EXPONENT_FACTOR
     };
 
-    let calculate_iteration_count =
-        if exponent_size <= 32 && *exponent_first_32_bytes != Natural::ZERO {
-            exponent_first_32_bytes
-                .significant_bits()
-                .checked_sub(1)
-                .ok_or(InternalError::Underflow)?
-        } else if exponent_size > 32 {
-            let extra_size = (exponent_size
-                .checked_sub(32)
-                .ok_or(InternalError::Underflow)?)
-            .checked_mul(modexp_exponent_factor)
-            .ok_or(OutOfGas)?;
-            extra_size
-                .checked_add(exponent_first_32_bytes.significant_bits().max(1))
-                .ok_or(OutOfGas)?
-                .checked_sub(1)
-                .ok_or(InternalError::Underflow)?
-        } else {
-            0
-        }
-        .max(1);
+    let calculate_iteration_count = if exponent_size <= 32 && exponent_head_significant_bits != 0 {
+        exponent_head_significant_bits
+            .checked_sub(1)
+            .ok_or(InternalError::Underflow)?
+    } else if exponent_size > 32 {
+        let extra_size = (exponent_size
+            .checked_sub(32)
+            .ok_or(InternalError::Underflow)?)
+        .checked_mul(modexp_exponent_factor)
+        .ok_or(OutOfGas)?;
+        extra_size
+            .checked_add(exponent_head_significant_bits.max(1))
+            .ok_or(OutOfGas)?
+            .checked_sub(1)
+            .ok_or(InternalError::Underflow)?
+    } else {
+        0
+    }
+    .max(1);
 
     let modexp_static_cost = if fork >= Fork::Osaka {
         MODEXP_STATIC_COST_OSAKA

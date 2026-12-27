@@ -35,25 +35,25 @@ pub struct Genesis {
     pub difficulty: U256,
     #[serde(default, with = "crate::serde_utils::bytes")]
     pub extra_data: Bytes,
-    #[serde(with = "crate::serde_utils::u64::hex_str")]
+    #[serde(with = "crate::serde_utils::u64::hex_or_dec")]
     pub gas_limit: u64,
-    #[serde(with = "crate::serde_utils::u64::hex_str")]
+    #[serde(with = "crate::serde_utils::u64::hex_or_dec")]
     pub nonce: u64,
     #[serde(alias = "mixHash", alias = "mixhash")]
     pub mix_hash: H256,
-    #[serde(deserialize_with = "crate::serde_utils::u64::deser_hex_or_dec_str")]
+    #[serde(deserialize_with = "crate::serde_utils::u64::hex_or_dec::deserialize")]
     #[serde(serialize_with = "crate::serde_utils::u256::serialize_number")]
     pub timestamp: u64,
-    #[serde(default, with = "crate::serde_utils::u64::hex_str_opt")]
+    #[serde(default, with = "crate::serde_utils::u64::hex_or_dec_opt")]
     pub base_fee_per_gas: Option<u64>,
-    #[serde(default, with = "crate::serde_utils::u64::hex_str_opt")]
+    #[serde(default, with = "crate::serde_utils::u64::hex_or_dec_opt")]
     pub blob_gas_used: Option<u64>,
-    #[serde(default, with = "crate::serde_utils::u64::hex_str_opt")]
+    #[serde(default, with = "crate::serde_utils::u64::hex_or_dec_opt")]
     pub excess_blob_gas: Option<u64>,
     pub requests_hash: Option<H256>,
     // Amsterdam fork fields (EIP-7928)
     pub block_access_list_hash: Option<H256>,
-    #[serde(default, with = "crate::serde_utils::u64::hex_str_opt")]
+    #[serde(default, with = "crate::serde_utils::u64::hex_or_dec_opt")]
     pub slot_number: Option<u64>,
 }
 
@@ -128,6 +128,14 @@ pub struct ForkBlobSchedule {
     pub base_fee_update_fraction: u64,
     pub max: u32,
     pub target: u32,
+}
+
+impl ForkBlobSchedule {
+    /// Whether the blob gas formulas are defined for the schedule: they divide by the update
+    /// fraction and by the maximum, and EIP-7918 subtracts the target from the maximum.
+    pub fn is_valid(&self) -> bool {
+        self.base_fee_update_fraction != 0 && self.max != 0 && self.target <= self.max
+    }
 }
 
 #[allow(unused)]
@@ -268,10 +276,26 @@ pub struct ChainConfig {
     pub bpo4_time: Option<u64>,
     pub bpo5_time: Option<u64>,
     pub amsterdam_time: Option<u64>,
+    /// `hezeTime`/`heze_time`, and `bogotaTime`/`bogota_time` in genesis JSON
+    /// to track upstream rename of the post-Glamsterdam fork
+    /// (Bogotá → Hegotá → Hezé). The ethereum-genesis-generator (6.0.5)
+    /// currently emits `bogotaTime` regardless of which name kurtosis args
+    /// use. Internal name stays `hegota_time` until upstream picks a final
+    /// name; this is purely a parsing alias.
+    #[serde(
+        alias = "hezeTime",
+        alias = "heze_time",
+        alias = "bogotaTime",
+        alias = "bogota_time"
+    )]
+    pub hegota_time: Option<u64>,
+    pub lstar_time: Option<u64>,
 
     /// Amount of total difficulty reached by the network that triggers the consensus upgrade.
-    #[serde(default, with = "crate::serde_utils::u128::hex_str_opt")]
-    pub terminal_total_difficulty: Option<u128>,
+    /// A 256-bit quantity, like the total difficulty it is compared with.
+    #[serde(default, with = "crate::serde_utils::u256::hex_str_or_number_opt")]
+    #[rkyv(with = rkyv_utils::OptionU256Wrapper)]
+    pub terminal_total_difficulty: Option<U256>,
     /// Network has already passed the terminal total difficult
     #[serde(default)]
     pub terminal_total_difficulty_passed: bool,
@@ -291,6 +315,7 @@ lazy_static::lazy_static! {
             (1, "mainnet"),
             (11155111, "sepolia"),
             (560048, "hoodi"),
+            (7091047534, "plataberget"),
             (9, "L1 local devnet"),
             (65536999, "L2 local devnet"),
         ])
@@ -327,7 +352,33 @@ pub enum Fork {
     BPO4 = 23,
     BPO5 = 24,
     Amsterdam = 25,
+    Hegota = 26,
+    LStar = 27,
 }
+
+/// Every fork scheduled by timestamp, in schedule order.
+///
+/// NOTE: every timestamp-based fork MUST appear here. Omitting a fork makes
+/// `ChainConfig::next_fork` silently skip it. Forks activating at the same timestamp resolve
+/// by position, so the order also encodes the canonical schedule independent of the `Fork`
+/// enum's discriminants.
+///
+/// `ChainConfig::gather_forks`, which the fork id and `eth_config` read, holds all of them
+/// too, and `verkle_time`, which has no `Fork`.
+pub const TIMESTAMP_SCHEDULED_FORKS: [Fork; 12] = [
+    Fork::Shanghai,
+    Fork::Cancun,
+    Fork::Prague,
+    Fork::Osaka,
+    Fork::BPO1,
+    Fork::BPO2,
+    Fork::BPO3,
+    Fork::BPO4,
+    Fork::BPO5,
+    Fork::Amsterdam,
+    Fork::Hegota,
+    Fork::LStar,
+];
 
 impl From<Fork> for &str {
     fn from(fork: Fork) -> Self {
@@ -358,11 +409,21 @@ impl From<Fork> for &str {
             Fork::BPO4 => "BPO4",
             Fork::BPO5 => "BPO5",
             Fork::Amsterdam => "Amsterdam",
+            Fork::Hegota => "Hegota",
+            Fork::LStar => "LStar",
         }
     }
 }
 
 impl ChainConfig {
+    pub fn is_hegota_activated(&self, block_timestamp: u64) -> bool {
+        self.hegota_time.is_some_and(|time| time <= block_timestamp)
+    }
+
+    pub fn is_lstar_activated(&self, block_timestamp: u64) -> bool {
+        self.lstar_time.is_some_and(|time| time <= block_timestamp)
+    }
+
     pub fn is_amsterdam_activated(&self, block_timestamp: u64) -> bool {
         self.amsterdam_time
             .is_some_and(|time| time <= block_timestamp)
@@ -428,6 +489,7 @@ impl ChainConfig {
             ("Verkle", self.verkle_time),
             ("Osaka", self.osaka_time),
             ("Amsterdam", self.amsterdam_time),
+            ("Hegota", self.hegota_time),
         ];
 
         let active_forks: Vec<_> = post_merge_forks
@@ -446,21 +508,34 @@ impl ChainConfig {
         output
     }
 
+    /// The fork whose rules apply at `block_timestamp`.
+    ///
+    /// A BPO fork takes the rules of the fork before it and changes only the blob parameters
+    /// (EIP-7892), which come from [`Self::get_fork_blob_schedule`]. The BPO variants of
+    /// [`Fork`] compare above Osaka, so they are returned only once Osaka is active: on a
+    /// chain that schedules a BPO fork without it, the rules stay those of the fork before
+    /// Osaka.
     pub fn get_fork(&self, block_timestamp: u64) -> Fork {
-        if self.is_amsterdam_activated(block_timestamp) {
+        if self.is_lstar_activated(block_timestamp) {
+            Fork::LStar
+        } else if self.is_hegota_activated(block_timestamp) {
+            Fork::Hegota
+        } else if self.is_amsterdam_activated(block_timestamp) {
             Fork::Amsterdam
-        } else if self.is_bpo5_activated(block_timestamp) {
-            Fork::BPO5
-        } else if self.is_bpo4_activated(block_timestamp) {
-            Fork::BPO4
-        } else if self.is_bpo3_activated(block_timestamp) {
-            Fork::BPO3
-        } else if self.is_bpo2_activated(block_timestamp) {
-            Fork::BPO2
-        } else if self.is_bpo1_activated(block_timestamp) {
-            Fork::BPO1
         } else if self.is_osaka_activated(block_timestamp) {
-            Fork::Osaka
+            if self.is_bpo5_activated(block_timestamp) {
+                Fork::BPO5
+            } else if self.is_bpo4_activated(block_timestamp) {
+                Fork::BPO4
+            } else if self.is_bpo3_activated(block_timestamp) {
+                Fork::BPO3
+            } else if self.is_bpo2_activated(block_timestamp) {
+                Fork::BPO2
+            } else if self.is_bpo1_activated(block_timestamp) {
+                Fork::BPO1
+            } else {
+                Fork::Osaka
+            }
         } else if self.is_prague_activated(block_timestamp) {
             Fork::Prague
         } else if self.is_cancun_activated(block_timestamp) {
@@ -473,44 +548,39 @@ impl ChainConfig {
     }
 
     pub fn get_fork_blob_schedule(&self, block_timestamp: u64) -> Option<ForkBlobSchedule> {
-        // Amsterdam (and BPO3-5) don't independently define blob params in Hive;
-        // they inherit from the highest activated BPO fork. If the fork-specific
-        // entry is None, fall through to find the right BPO schedule.
-        if self.is_amsterdam_activated(block_timestamp)
-            && let Some(schedule) = self.blob_schedule.amsterdam
-        {
-            return Some(schedule);
-        }
-        // Fall through to BPO chain
-        if self.is_bpo5_activated(block_timestamp)
-            && let Some(schedule) = self.blob_schedule.bpo5
-        {
-            return Some(schedule);
-        }
-        if self.is_bpo4_activated(block_timestamp)
-            && let Some(schedule) = self.blob_schedule.bpo4
-        {
-            return Some(schedule);
-        }
-        if self.is_bpo3_activated(block_timestamp)
-            && let Some(schedule) = self.blob_schedule.bpo3
-        {
-            return Some(schedule);
-        }
-        // Amsterdam implies BPO2 blob params when no explicit schedule is set.
-        if self.is_bpo2_activated(block_timestamp) || self.is_amsterdam_activated(block_timestamp) {
-            Some(self.blob_schedule.bpo2)
-        } else if self.is_bpo1_activated(block_timestamp) {
-            Some(self.blob_schedule.bpo1)
-        } else if self.is_osaka_activated(block_timestamp) {
-            Some(self.blob_schedule.osaka)
-        } else if self.is_prague_activated(block_timestamp) {
-            Some(self.blob_schedule.prague)
-        } else if self.is_cancun_activated(block_timestamp) {
-            Some(self.blob_schedule.cancun)
-        } else {
-            None
-        }
+        // EIP-7892: from Prague onward the blob schedule only changes at BPO forks.
+        // Named forks (Osaka, Amsterdam, Hegotá, LStar) carry no blob params of their own
+        // and inherit the latest activated BPO entry. A genesis that pins an entry for
+        // Amsterdam anyway applies from the first of Amsterdam, Hegotá and LStar to
+        // activate.
+        //
+        // The entry in force is the one activated last. BPO3 and later may come after
+        // Amsterdam, as they do on the test forks since tests@v21.0.2, so a fixed
+        // precedence between the two cannot work. Entries that activate at the same
+        // timestamp resolve in the order below, where BPO3 and later follow Amsterdam.
+        let amsterdam_time = [self.amsterdam_time, self.hegota_time, self.lstar_time]
+            .into_iter()
+            .flatten()
+            .min();
+        [
+            (self.cancun_time, Some(self.blob_schedule.cancun)),
+            (self.prague_time, Some(self.blob_schedule.prague)),
+            (self.osaka_time, Some(self.blob_schedule.osaka)),
+            (self.bpo1_time, Some(self.blob_schedule.bpo1)),
+            (self.bpo2_time, Some(self.blob_schedule.bpo2)),
+            (amsterdam_time, self.blob_schedule.amsterdam),
+            (self.bpo3_time, self.blob_schedule.bpo3),
+            (self.bpo4_time, self.blob_schedule.bpo4),
+            (self.bpo5_time, self.blob_schedule.bpo5),
+        ]
+        .into_iter()
+        .enumerate()
+        .filter_map(|(pos, (time, schedule))| {
+            let time = time.filter(|&time| time <= block_timestamp)?;
+            Some((time, pos, schedule?))
+        })
+        .max_by_key(|&(time, pos, _)| (time, pos))
+        .map(|(_, _, schedule)| schedule)
     }
 
     pub fn fork(&self, block_timestamp: u64) -> Fork {
@@ -521,36 +591,26 @@ impl ChainConfig {
         // Pick the scheduled fork with the smallest activation timestamp strictly
         // greater than `block_timestamp`. Iterating all timestamp-based forks avoids
         // bugs when intermediate forks (e.g. BPOs) are skipped in a network's schedule.
-        //
-        // NOTE: every timestamp-based fork MUST appear here in chronological order.
-        // Omitting a fork will silently cause `next_fork` to skip it; ties are
-        // broken by array position, so the order also encodes the canonical
-        // schedule independent of the `Fork` enum's discriminants.
-        [
-            Fork::Shanghai,
-            Fork::Cancun,
-            Fork::Prague,
-            Fork::Osaka,
-            Fork::BPO1,
-            Fork::BPO2,
-            Fork::BPO3,
-            Fork::BPO4,
-            Fork::BPO5,
-            Fork::Amsterdam,
-        ]
-        .into_iter()
-        .enumerate()
-        .filter_map(|(pos, fork)| {
-            self.get_activation_timestamp_for_fork(fork)
-                .filter(|&t| t > block_timestamp)
-                .map(|t| (fork, t, pos))
-        })
-        .min_by(|a, b| a.1.cmp(&b.1).then_with(|| a.2.cmp(&b.2)))
-        .map(|(fork, _, _)| fork)
+        // Forks scheduled at one timestamp activate together, so a tie goes to the later
+        // one in `TIMESTAMP_SCHEDULED_FORKS`, the fork in force from that timestamp on.
+        TIMESTAMP_SCHEDULED_FORKS
+            .into_iter()
+            .enumerate()
+            .filter_map(|(pos, fork)| {
+                self.get_activation_timestamp_for_fork(fork)
+                    .filter(|&t| t > block_timestamp)
+                    .map(|t| (fork, t, pos))
+            })
+            .min_by(|a, b| a.1.cmp(&b.1).then_with(|| b.2.cmp(&a.2)))
+            .map(|(fork, _, _)| fork)
     }
 
     pub fn get_last_scheduled_fork(&self) -> Fork {
-        if self.amsterdam_time.is_some() {
+        if self.lstar_time.is_some() {
+            Fork::LStar
+        } else if self.hegota_time.is_some() {
+            Fork::Hegota
+        } else if self.amsterdam_time.is_some() {
             Fork::Amsterdam
         } else if self.bpo5_time.is_some() {
             Fork::BPO5
@@ -573,8 +633,12 @@ impl ChainConfig {
         }
     }
 
+    /// The activation timestamp of a timestamp-scheduled fork. `None` when the fork is
+    /// not scheduled, or is activated by block number (Paris and earlier), since a block
+    /// number is not a timestamp.
     pub fn get_activation_timestamp_for_fork(&self, fork: Fork) -> Option<u64> {
         match fork {
+            Fork::Shanghai => self.shanghai_time,
             Fork::Cancun => self.cancun_time,
             Fork::Prague => self.prague_time,
             Fork::Osaka => self.osaka_time,
@@ -584,36 +648,23 @@ impl ChainConfig {
             Fork::BPO4 => self.bpo4_time,
             Fork::BPO5 => self.bpo5_time,
             Fork::Amsterdam => self.amsterdam_time,
-            Fork::Homestead => self.homestead_block,
-            Fork::DaoFork => self.dao_fork_block,
-            Fork::Byzantium => self.byzantium_block,
-            Fork::Constantinople => self.constantinople_block,
-            Fork::Petersburg => self.petersburg_block,
-            Fork::Istanbul => self.istanbul_block,
-            Fork::MuirGlacier => self.muir_glacier_block,
-            Fork::Berlin => self.berlin_block,
-            Fork::London => self.london_block,
-            Fork::ArrowGlacier => self.arrow_glacier_block,
-            Fork::GrayGlacier => self.gray_glacier_block,
-            Fork::Paris => self.merge_netsplit_block,
-            Fork::Shanghai => self.shanghai_time,
+            Fork::Hegota => self.hegota_time,
+            Fork::LStar => self.lstar_time,
             _ => None,
         }
     }
 
     pub fn get_blob_schedule_for_fork(&self, fork: Fork) -> Option<ForkBlobSchedule> {
-        match fork {
-            Fork::Cancun => Some(self.blob_schedule.cancun),
-            Fork::Prague => Some(self.blob_schedule.prague),
-            Fork::Osaka => Some(self.blob_schedule.osaka),
-            Fork::BPO1 => Some(self.blob_schedule.bpo1),
-            Fork::BPO2 => Some(self.blob_schedule.bpo2),
-            Fork::BPO3 => self.blob_schedule.bpo3,
-            Fork::BPO4 => self.blob_schedule.bpo4,
-            Fork::BPO5 => self.blob_schedule.bpo5,
-            Fork::Amsterdam => self.blob_schedule.amsterdam,
-            _ => None,
+        // Blob params are timestamp-scheduled from Cancun onward; earlier forks are
+        // activated by block number and have no blob schedule. Resolving through the
+        // fork's activation timestamp keeps this in step with the inheritance rules in
+        // `get_fork_blob_schedule`, so a named fork that declares no entry of its own
+        // reports the entry actually in force at its activation.
+        if fork < Fork::Cancun {
+            return None;
         }
+        self.get_activation_timestamp_for_fork(fork)
+            .and_then(|timestamp| self.get_fork_blob_schedule(timestamp))
     }
 
     pub fn gather_forks(&self, genesis_header: BlockHeader) -> (Vec<u64>, Vec<u64>) {
@@ -657,6 +708,8 @@ impl ChainConfig {
             self.bpo4_time,
             self.bpo5_time,
             self.amsterdam_time,
+            self.hegota_time,
+            self.lstar_time,
             self.verkle_time,
         ]
         .into_iter()
@@ -682,9 +735,9 @@ pub struct GenesisAccount {
     pub code: Bytes,
     #[serde(default)]
     pub storage: BTreeMap<U256, U256>,
-    #[serde(deserialize_with = "crate::serde_utils::u256::deser_hex_or_dec_str")]
+    #[serde(deserialize_with = "crate::serde_utils::u256::hex_or_dec::deserialize")]
     pub balance: U256,
-    #[serde(default, with = "crate::serde_utils::u64::hex_str")]
+    #[serde(default, with = "crate::serde_utils::u64::hex_or_dec")]
     pub nonce: u64,
 }
 
@@ -805,11 +858,10 @@ mod tests {
             r#"{{"chainId":1,"terminalTotalDifficulty":58750000000000000000000,{dca}}}"#
         ))
         .expect("number-encoded TTD should parse");
-        // f64 cast is lossy above u64::MAX; assert the known, stable
-        // approximation so a regression to Some(0) can't silently pass.
+        // Every digit counts: through an f64 this would be 58749999999999996329984.
         assert_eq!(
             from_number.terminal_total_difficulty,
-            Some(58749999999999996329984u128)
+            Some(U256::from(58750000000000000000000u128))
         );
 
         let from_hex: ChainConfig = serde_json::from_str(&format!(
@@ -818,23 +870,331 @@ mod tests {
         .expect("hex-string TTD should parse");
         assert_eq!(
             from_hex.terminal_total_difficulty,
-            Some(58750000000000000000000u128)
+            Some(U256::from(58750000000000000000000u128))
         );
 
         let small: ChainConfig = serde_json::from_str(&format!(
             r#"{{"chainId":1,"terminalTotalDifficulty":17000000000000000,{dca}}}"#
         ))
         .expect("small number TTD should parse");
-        assert_eq!(small.terminal_total_difficulty, Some(17000000000000000u128));
+        assert_eq!(
+            small.terminal_total_difficulty,
+            Some(U256::from(17000000000000000u128))
+        );
+    }
 
-        // A negative bare number must error, not silently saturate to Some(0).
-        let negative = serde_json::from_str::<ChainConfig>(&format!(
-            r#"{{"chainId":1,"terminalTotalDifficulty":-1,{dca}}}"#
-        ));
-        let err = negative.expect_err("negative TTD must be rejected");
+    #[test]
+    fn terminal_total_difficulty_is_absent_only_when_null_or_omitted() {
+        let dca = r#""depositContractAddress":"0x00000000219ab540356cbb839cbe05303d7705fa""#;
+        let omitted: ChainConfig =
+            serde_json::from_str(&format!(r#"{{"chainId":1,{dca}}}"#)).unwrap();
+        assert_eq!(omitted.terminal_total_difficulty, None);
+
+        let read = |ttd: &str| {
+            serde_json::from_str::<ChainConfig>(&format!(
+                r#"{{"chainId":1,"terminalTotalDifficulty":{ttd},{dca}}}"#
+            ))
+            .map(|config| config.terminal_total_difficulty)
+        };
+        assert_eq!(read("null").unwrap(), None);
+
+        let above_max =
+            "115792089237316195423570985008687907853269984665640564039457584007913129639936";
+        let above_max_hex = format!(r#""0x1{}""#, "0".repeat(64));
+        for malformed in [
+            // Numbers that are not whole decimal digits.
+            "-1",
+            "-0",
+            "1.5",
+            "17.0",
+            "58750000000000000000000.5",
+            "5.875e22",
+            "1e78",
+            // 2^256.
+            above_max,
+            &above_max_hex,
+            // Strings that are not one optional 0x and hex digits.
+            r#""""#,
+            r#""0x""#,
+            r#""0x0x1""#,
+            r#""0X1""#,
+            r#""0xg""#,
+            r#""-0x1""#,
+            r#""+1""#,
+            r#""0x1_0""#,
+            r#"" 0x1""#,
+            r#""0x1 ""#,
+            r#""1.5""#,
+            // Other JSON types.
+            "true",
+            "false",
+            "[]",
+            "[1]",
+            "{}",
+            r#"{"value":1}"#,
+        ] {
+            let error = read(malformed)
+                .expect_err(&format!("{malformed} is not a terminal total difficulty"));
+            assert!(
+                error.to_string().contains("a u256 value must be"),
+                "{malformed}: {error}"
+            );
+        }
+    }
+
+    /// A `ChainConfig` with a different value in each field, so that a field read at the
+    /// wrong offset shows.
+    fn config_with_distinct_fields() -> ChainConfig {
+        ChainConfig {
+            chain_id: 0x0101,
+            homestead_block: Some(0x0201),
+            dao_fork_block: Some(0x0202),
+            dao_fork_support: true,
+            eip150_block: Some(0x0203),
+            eip155_block: Some(0x0204),
+            eip158_block: Some(0x0205),
+            byzantium_block: Some(0x0206),
+            constantinople_block: Some(0x0207),
+            petersburg_block: Some(0x0208),
+            istanbul_block: Some(0x0209),
+            muir_glacier_block: Some(0x020a),
+            berlin_block: Some(0x020b),
+            london_block: Some(0x020c),
+            arrow_glacier_block: Some(0x020d),
+            gray_glacier_block: Some(0x020e),
+            merge_netsplit_block: Some(0x020f),
+            shanghai_time: Some(0x0301),
+            cancun_time: Some(0x0302),
+            prague_time: Some(0x0303),
+            verkle_time: None,
+            osaka_time: Some(0x0304),
+            bpo1_time: Some(0x0305),
+            bpo2_time: Some(0x0306),
+            amsterdam_time: Some(0x0307),
+            terminal_total_difficulty: Some(U256::from(58_750_000_000_000_000_000_000u128)),
+            terminal_total_difficulty_passed: true,
+            blob_schedule: BlobSchedule {
+                bpo3: Some(ForkBlobSchedule {
+                    target: 0x0401,
+                    max: 0x0402,
+                    base_fee_update_fraction: 0x0403,
+                }),
+                ..Default::default()
+            },
+            deposit_contract_address: H160::repeat_byte(0xdc),
+            enable_verkle_at_genesis: true,
+            ..Default::default()
+        }
+    }
+
+    /// The rkyv archive of [`config_with_distinct_fields`] written when
+    /// `terminal_total_difficulty` was an `Option<u128>`. The L2 rollup store keeps such
+    /// archives, inside prover inputs, and reads them back after an upgrade.
+    const ARCHIVE_WITH_U128_TERMINAL_TOTAL_DIFFICULTY: &[u8] = &hex_literal::hex!(
+        "01010000000000000101020000000000000102020000000000000101030200000000000001040200"
+        "00000000000105020000000000000106020000000000000107020000000000000108020000000000"
+        "00010902000000000000010a02000000000000010b02000000000000010c02000000000000010d02"
+        "000000000000010e02000000000000010f0200000000000001010300000000000001020300000000"
+        "00000103030000000000000000000000000000000104030000000000000105030000000000000106"
+        "03000000000000000000000000000000000000000000000000000000000000000000010703000000"
+        "00000000000000000000000000000000000000000001000038d728a108d8700c00000000000001ed"
+        "f0320000000000060000000300000064694c0000000000090000000600000064694c000000000009"
+        "00000006000000515a7f00000000000f0000000a0000003f4bb20000000000150000000e00000001"
+        "03040000000000000204000001040000000000000000000000000000000000000000000000000000"
+        "000000000000000000000000000000000000000000000000000000dcdcdcdcdcdcdcdcdcdcdcdcdc"
+        "dcdcdcdcdcdcdc01"
+    );
+
+    #[test]
+    fn chain_config_archived_with_a_u128_terminal_total_difficulty_still_reads() {
+        let archive = ARCHIVE_WITH_U128_TERMINAL_TOTAL_DIFFICULTY;
+        let config = config_with_distinct_fields();
+        assert_eq!(
+            rkyv::from_bytes::<ChainConfig, rkyv::rancor::Error>(archive).unwrap(),
+            config
+        );
+        // The bytes are the same in the other direction, so a node still on the previous
+        // version reads what this one writes.
+        assert_eq!(
+            rkyv::to_bytes::<rkyv::rancor::Error>(&config)
+                .unwrap()
+                .as_slice(),
+            archive
+        );
+    }
+
+    #[test]
+    fn chain_config_archive_keeps_a_terminal_total_difficulty_above_u128_max() {
+        for ttd in [U256::from(u128::MAX) + 1, U256::MAX] {
+            let config = ChainConfig {
+                terminal_total_difficulty: Some(ttd),
+                ..config_with_distinct_fields()
+            };
+            let archive = rkyv::to_bytes::<rkyv::rancor::Error>(&config).unwrap();
+            assert_eq!(
+                rkyv::from_bytes::<ChainConfig, rkyv::rancor::Error>(&archive).unwrap(),
+                config
+            );
+        }
+    }
+
+    #[test]
+    fn terminal_total_difficulty_holds_256_bit_values_and_keeps_its_hex_form() {
+        let dca = r#""depositContractAddress":"0x00000000219ab540356cbb839cbe05303d7705fa""#;
+        let read = |ttd: &str| {
+            serde_json::from_str::<ChainConfig>(&format!(
+                r#"{{"chainId":1,"terminalTotalDifficulty":{ttd},{dca}}}"#
+            ))
+            .map(|config| config.terminal_total_difficulty)
+        };
+        let two_to_the = |bits: usize| U256::one() << bits;
+
+        // Hex strings are read exactly, above u128::MAX too, with or without `0x`.
+        let undecided = U256::MAX - U256::from(1023);
+        assert_eq!(
+            read(&format!(r#""{undecided:#x}""#)).unwrap(),
+            Some(undecided)
+        );
+        assert_eq!(
+            read(&format!(r#""{:#x}""#, two_to_the(128))).unwrap(),
+            Some(two_to_the(128))
+        );
+        assert_eq!(read(r#""1f""#).unwrap(), Some(U256::from(0x1f)));
+        // So are bare numbers, whether the reader is given the file's text or a parsed
+        // `Value`, which can only hold a number exactly up to u64::MAX.
+        for value in [
+            U256::from(u64::MAX) + 1,
+            two_to_the(128) + 1,
+            two_to_the(200) + 1,
+            undecided,
+            U256::MAX,
+        ] {
+            assert_eq!(read(&value.to_string()).unwrap(), Some(value));
+        }
+        let parsed = serde_json::json!({
+            "chainId": 1,
+            "terminalTotalDifficulty": u64::MAX,
+            "depositContractAddress": Address::zero(),
+        });
+        assert_eq!(
+            serde_json::from_value::<ChainConfig>(parsed)
+                .unwrap()
+                .terminal_total_difficulty,
+            Some(U256::from(u64::MAX))
+        );
+
+        // Written as a 0x-hex string, the form it had as a u128, so a stored
+        // configuration reads back the same.
+        let mut config = ChainConfig {
+            terminal_total_difficulty: Some(U256::zero()),
+            ..Default::default()
+        };
+        let written = |config: &ChainConfig| {
+            serde_json::to_value(config).unwrap()["terminalTotalDifficulty"].clone()
+        };
+        assert_eq!(written(&config), serde_json::json!("0x0"));
+        config.terminal_total_difficulty = Some(U256::from(58750000000000000000000u128));
+        assert_eq!(written(&config), serde_json::json!("0xc70d808a128d7380000"));
+        config.terminal_total_difficulty = Some(undecided);
+        assert_eq!(
+            written(&config),
+            serde_json::json!("0xfffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffc00")
+        );
+        let round_trip: ChainConfig =
+            serde_json::from_str(&serde_json::to_string(&config).unwrap()).unwrap();
+        assert_eq!(round_trip, config);
+        config.terminal_total_difficulty = None;
+        assert_eq!(written(&config), serde_json::Value::Null);
+    }
+
+    #[test]
+    fn genesis_quantities_accept_numbers_and_hex_or_decimal_strings() {
+        // geth reads these fields as a JSON number, a 0x-hex string or a decimal
+        // string, and genesis files written by other tooling use all three. An
+        // unprefixed string is decimal, so "10" must not be read as 0x10.
+        let fixture: serde_json::Value = serde_json::from_reader(BufReader::new(
+            File::open("../../fixtures/genesis/l1.json").expect("Failed to open genesis file"),
+        ))
+        .expect("Failed to deserialize genesis file");
+        for encoded in [
+            serde_json::json!(10),
+            serde_json::json!("0xa"),
+            serde_json::json!("0XA"),
+            serde_json::json!("10"),
+        ] {
+            let account: GenesisAccount =
+                serde_json::from_value(serde_json::json!({"balance": encoded, "nonce": encoded}))
+                    .expect("account quantities should parse");
+            assert_eq!(
+                (account.balance, account.nonce),
+                (U256::from(10), 10),
+                "account quantities {encoded}"
+            );
+
+            let mut genesis = fixture.clone();
+            for field in [
+                "gasLimit",
+                "nonce",
+                "timestamp",
+                "baseFeePerGas",
+                "blobGasUsed",
+                "excessBlobGas",
+                "slotNumber",
+            ] {
+                genesis[field] = encoded.clone();
+            }
+            let genesis: Genesis =
+                serde_json::from_value(genesis).expect("genesis header fields should parse");
+            assert_eq!(
+                (genesis.gas_limit, genesis.nonce, genesis.timestamp),
+                (10, 10, 10),
+                "genesis header fields {encoded}"
+            );
+            assert_eq!(
+                (
+                    genesis.base_fee_per_gas,
+                    genesis.blob_gas_used,
+                    genesis.excess_blob_gas,
+                    genesis.slot_number
+                ),
+                (Some(10), Some(10), Some(10), Some(10)),
+                "optional genesis header fields {encoded}"
+            );
+        }
+
+        // As in geth, an empty string is 0.
+        let account: GenesisAccount =
+            serde_json::from_value(serde_json::json!({"balance": "", "nonce": ""}))
+                .expect("empty account quantities should parse");
+        assert_eq!((account.balance, account.nonce), (U256::zero(), 0));
+
+        for invalid in [
+            serde_json::json!(-1),
+            serde_json::json!("0xzz"),
+            serde_json::json!("0x"),
+            serde_json::json!("0x0x10"),
+            serde_json::json!("+10"),
+            serde_json::json!(true),
+        ] {
+            assert!(
+                serde_json::from_value::<GenesisAccount>(
+                    serde_json::json!({"balance": "0", "nonce": invalid})
+                )
+                .is_err(),
+                "account nonce {invalid} must be rejected"
+            );
+            assert!(
+                serde_json::from_value::<GenesisAccount>(serde_json::json!({"balance": invalid}))
+                    .is_err(),
+                "account balance {invalid} must be rejected"
+            );
+        }
+        // serde_json holds an integer this large as a float, so it must be rejected
+        // rather than rounded.
         assert!(
-            err.to_string().contains("finite, non-negative"),
-            "error should name the sign/finiteness cause, got: {err}"
+            serde_json::from_str::<GenesisAccount>(r#"{"balance": 1000000000000000000000000}"#)
+                .is_err(),
+            "a balance above u64::MAX given as a JSON number must be rejected"
         );
     }
 
@@ -849,7 +1209,7 @@ mod tests {
         assert!(is_unsupported_pow_genesis(&g));
 
         // Mainnet-style: non-zero difficulty but TTD configured -> supported.
-        g.config.terminal_total_difficulty = Some(58750000000000000000000);
+        g.config.terminal_total_difficulty = Some(U256::from(58750000000000000000000u128));
         assert!(!is_unsupported_pow_genesis(&g));
 
         // Merge-netsplit block configured (no TTD) -> supported.
@@ -859,7 +1219,7 @@ mod tests {
 
         // TTD = Some(0) sentinel (PoS from genesis), non-zero difficulty -> supported.
         g.config.merge_netsplit_block = None;
-        g.config.terminal_total_difficulty = Some(0);
+        g.config.terminal_total_difficulty = Some(U256::zero());
         assert!(!is_unsupported_pow_genesis(&g));
 
         // terminal_total_difficulty_passed with no TTD value (post-merge snapshot
@@ -895,7 +1255,7 @@ mod tests {
             shanghai_time: Some(0),
             cancun_time: Some(0),
             prague_time: Some(1718232101),
-            terminal_total_difficulty: Some(0),
+            terminal_total_difficulty: Some(U256::zero()),
             terminal_total_difficulty_passed: true,
             deposit_contract_address: H160::from_str("0x4242424242424242424242424242424242424242")
                 .unwrap(),
@@ -1235,6 +1595,160 @@ mod tests {
     }
 
     #[test]
+    fn lstar_fork_ordering_and_activation() {
+        // LStar is the highest fork and strictly greater than Amsterdam.
+        assert!(Fork::LStar > Fork::Amsterdam);
+        assert_eq!(<&str>::from(Fork::LStar), "LStar");
+
+        let mut cfg = ChainConfig {
+            lstar_time: Some(100),
+            ..Default::default()
+        };
+        assert!(!cfg.is_lstar_activated(99));
+        assert!(cfg.is_lstar_activated(100));
+        assert!(cfg.is_lstar_activated(101));
+
+        cfg.lstar_time = None;
+        assert!(!cfg.is_lstar_activated(u64::MAX));
+    }
+
+    #[test]
+    fn native_l2_genesis_activates_amsterdam() {
+        let file = File::open("../../fixtures/genesis/native_l2.json")
+            .expect("Failed to open native_l2.json");
+        let reader = BufReader::new(file);
+        let genesis: Genesis =
+            serde_json::from_reader(reader).expect("Failed to deserialize native_l2.json");
+        assert_eq!(
+            genesis.config.get_fork(0),
+            Fork::Amsterdam,
+            "native_l2.json genesis should activate Amsterdam at timestamp 0"
+        );
+        // Confirm blobSchedule falls back to bpo2 (no explicit amsterdam entry).
+        let bs = genesis
+            .config
+            .get_fork_blob_schedule(0)
+            .expect("Amsterdam implies bpo2 blob schedule");
+        assert_eq!(bs.max, 21, "Amsterdam should inherit bpo2 max=21");
+    }
+
+    #[test]
+    fn lstar_fork_resolution() {
+        // Genesis-activated Amsterdam + LStar (LStar at a later time).
+        let cfg = ChainConfig {
+            cancun_time: Some(0),
+            prague_time: Some(0),
+            amsterdam_time: Some(0),
+            lstar_time: Some(1000),
+            ..Default::default()
+        };
+
+        // Before LStar: highest active fork is Amsterdam.
+        assert_eq!(cfg.get_fork(999), Fork::Amsterdam);
+        // At/after LStar: highest active fork is LStar.
+        assert_eq!(cfg.get_fork(1000), Fork::LStar);
+
+        // next_fork: at Amsterdam (pre-LStar) the next scheduled fork is LStar; at LStar there is none.
+        assert_eq!(cfg.next_fork(999), Some(Fork::LStar));
+        assert_eq!(cfg.next_fork(1000), None);
+
+        // get_last_scheduled_fork reflects LStar once scheduled.
+        assert_eq!(cfg.get_last_scheduled_fork(), Fork::LStar);
+
+        // Activation timestamp round-trips.
+        assert_eq!(
+            cfg.get_activation_timestamp_for_fork(Fork::LStar),
+            Some(1000)
+        );
+
+        // Blob schedule at LStar inherits Amsterdam's (which inherits bpo2, max=9 default).
+        let sched_lstar = cfg
+            .get_fork_blob_schedule(1000)
+            .expect("lstar blob schedule");
+        let sched_amsterdam = cfg
+            .get_fork_blob_schedule(999)
+            .expect("amsterdam blob schedule");
+        assert_eq!(sched_lstar.max, sched_amsterdam.max);
+    }
+
+    #[test]
+    fn test_hegota_after_amsterdam() {
+        // Discriminant ordering: Hegota strictly follows Amsterdam.
+        assert!(Fork::Hegota > Fork::Amsterdam);
+        assert_eq!(Fork::Hegota as u8, 26);
+        assert_eq!(Fork::Amsterdam as u8, 25);
+
+        // String conversion.
+        let hegota_str: &str = Fork::Hegota.into();
+        assert_eq!(hegota_str, "Hegota");
+
+        // Activation predicate boundary behavior.
+        let mut config = ChainConfig {
+            chain_id: 1,
+            deposit_contract_address: Address::default(),
+            ..Default::default()
+        };
+        config.hegota_time = Some(1000);
+        assert!(!config.is_hegota_activated(999));
+        assert!(config.is_hegota_activated(1000));
+        assert!(config.is_hegota_activated(1001));
+
+        // None means inactive.
+        config.hegota_time = None;
+        assert!(!config.is_hegota_activated(0));
+        assert!(!config.is_hegota_activated(u64::MAX));
+
+        // get_fork returns Hegota when both Amsterdam and Hegota are active.
+        let mut config = ChainConfig {
+            chain_id: 1,
+            deposit_contract_address: Address::default(),
+            ..Default::default()
+        };
+        config.amsterdam_time = Some(500);
+        config.hegota_time = Some(1000);
+        assert_eq!(config.get_fork(499), Fork::Paris);
+        assert_eq!(config.get_fork(500), Fork::Amsterdam);
+        assert_eq!(config.get_fork(999), Fork::Amsterdam);
+        assert_eq!(config.get_fork(1000), Fork::Hegota);
+        assert_eq!(config.get_fork(2000), Fork::Hegota);
+
+        // next_fork transitions correctly.
+        assert_eq!(config.next_fork(500), Some(Fork::Hegota));
+        assert_eq!(config.next_fork(1000), None);
+
+        // get_last_scheduled_fork picks Hegota when scheduled.
+        assert_eq!(config.get_last_scheduled_fork(), Fork::Hegota);
+
+        // get_activation_timestamp_for_fork returns the right value.
+        assert_eq!(
+            config.get_activation_timestamp_for_fork(Fork::Hegota),
+            Some(1000)
+        );
+    }
+
+    #[test]
+    fn chain_config_accepts_heze_and_bogota_aliases_for_hegota_time() {
+        for key in [
+            "hegotaTime",
+            "hezeTime",
+            "heze_time",
+            "bogotaTime",
+            "bogota_time",
+        ] {
+            let json = format!(
+                r#"{{
+                    "chainId": 1,
+                    "depositContractAddress": "0x0000000000000000000000000000000000000000",
+                    "{key}": 1700000000
+                }}"#
+            );
+            let cfg: ChainConfig = serde_json::from_str(&json)
+                .unwrap_or_else(|e| panic!("alias {key} must deserialize: {e}"));
+            assert_eq!(cfg.hegota_time, Some(1_700_000_000), "alias {key}");
+        }
+    }
+
+    #[test]
     fn next_fork_skips_unscheduled_intermediate_forks() {
         // bal-devnet-7 layout: every post-merge fork up to Osaka at t=0, Amsterdam
         // scheduled later, no BPOs scheduled. `next_fork` must return Amsterdam
@@ -1275,5 +1789,193 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(config.next_fork(0), None);
+    }
+
+    #[test]
+    fn block_number_forks_have_no_activation_timestamp() {
+        let config = ChainConfig {
+            london_block: Some(5),
+            merge_netsplit_block: Some(7),
+            shanghai_time: Some(100),
+            ..Default::default()
+        };
+        assert_eq!(config.get_activation_timestamp_for_fork(Fork::London), None);
+        assert_eq!(config.get_activation_timestamp_for_fork(Fork::Paris), None);
+        assert_eq!(
+            config.get_activation_timestamp_for_fork(Fork::Shanghai),
+            Some(100)
+        );
+    }
+
+    #[test]
+    fn next_fork_at_a_shared_timestamp_is_the_later_one() {
+        let config = ChainConfig {
+            shanghai_time: Some(0),
+            cancun_time: Some(0),
+            prague_time: Some(200),
+            osaka_time: Some(200),
+            ..Default::default()
+        };
+        assert_eq!(config.next_fork(100), Some(Fork::Osaka));
+    }
+
+    /// The rules at a BPO fork without Osaka are those of the fork before it, with the BPO
+    /// fork's blob parameters.
+    #[test]
+    fn bpo_fork_without_osaka_keeps_the_rules_before_it() {
+        let bpo3 = ForkBlobSchedule {
+            target: 20,
+            max: 30,
+            base_fee_update_fraction: 12_345_678,
+        };
+        let mut config = ChainConfig {
+            shanghai_time: Some(0),
+            cancun_time: Some(0),
+            prague_time: Some(0),
+            bpo3_time: Some(2000),
+            ..Default::default()
+        };
+        config.blob_schedule.bpo3 = Some(bpo3);
+        assert_eq!(config.get_fork(1999), Fork::Prague);
+        assert_eq!(config.get_fork(2000), Fork::Prague);
+        assert_eq!(config.get_fork_blob_schedule(2000), Some(bpo3));
+
+        // Osaka after it brings its own rules, and the BPO fork is then on top of it.
+        config.osaka_time = Some(3000);
+        config.amsterdam_time = Some(4000);
+        assert_eq!(config.get_fork(2999), Fork::Prague);
+        assert_eq!(config.get_fork(3000), Fork::BPO3);
+        assert_eq!(config.get_fork(4000), Fork::Amsterdam);
+    }
+
+    /// The fork id folds in every fork scheduled by timestamp, `verkle_time` included.
+    #[test]
+    fn fork_id_forks_hold_every_timestamp_fork() {
+        let config = ChainConfig {
+            shanghai_time: Some(1),
+            cancun_time: Some(2),
+            prague_time: Some(3),
+            osaka_time: Some(4),
+            bpo1_time: Some(5),
+            bpo2_time: Some(6),
+            bpo3_time: Some(7),
+            bpo4_time: Some(8),
+            bpo5_time: Some(9),
+            amsterdam_time: Some(10),
+            hegota_time: Some(11),
+            lstar_time: Some(12),
+            verkle_time: Some(13),
+            ..Default::default()
+        };
+        let (_, timestamp_forks) = config.gather_forks(BlockHeader::default());
+        let scheduled = TIMESTAMP_SCHEDULED_FORKS
+            .map(|fork| config.get_activation_timestamp_for_fork(fork).unwrap());
+        assert_eq!(timestamp_forks, [&scheduled[..], &[13]].concat());
+    }
+
+    #[test]
+    fn amsterdam_inherits_highest_activated_bpo_schedule() {
+        // EIP-7892: Amsterdam declares no blob params of its own, so a genesis that
+        // schedules BPO1 and then Amsterdam keeps BPO1's target and max across the
+        // Amsterdam boundary. An unscheduled BPO2 must never contribute its schedule.
+        let config: ChainConfig = serde_json::from_str(
+            r#"{
+                "chainId": 1,
+                "depositContractAddress": "0x00000000219ab540356cbb839cbe05303d7705fa",
+                "osakaTime": 0,
+                "bpo1Time": 0,
+                "amsterdamTime": 100,
+                "blobSchedule": {
+                    "cancun": {"target": 3, "max": 6, "baseFeeUpdateFraction": 3338477},
+                    "prague": {"target": 6, "max": 9, "baseFeeUpdateFraction": 5007716},
+                    "bpo1": {"target": 10, "max": 15, "baseFeeUpdateFraction": 8346193}
+                }
+            }"#,
+        )
+        .expect("genesis should parse");
+
+        let bpo1 = ForkBlobSchedule {
+            target: 10,
+            max: 15,
+            base_fee_update_fraction: 8346193,
+        };
+        assert_eq!(config.get_fork_blob_schedule(99), Some(bpo1));
+        assert_eq!(config.get_fork_blob_schedule(100), Some(bpo1));
+    }
+
+    #[test]
+    fn blob_schedule_for_fork_reports_the_inherited_entry() {
+        // `eth_config` (EIP-7910) must report the blob params actually in force at a
+        // fork's activation, which for Amsterdam is the highest activated BPO entry.
+        let config = ChainConfig {
+            osaka_time: Some(0),
+            bpo1_time: Some(0),
+            amsterdam_time: Some(100),
+            ..Default::default()
+        };
+
+        let schedule = config
+            .get_blob_schedule_for_fork(Fork::Amsterdam)
+            .expect("Amsterdam must report a blob schedule");
+        assert_eq!((schedule.target, schedule.max), (10, 15));
+
+        // Forks that were never scheduled have nothing to report, and pre-Cancun forks
+        // are activated by block number rather than timestamp.
+        assert_eq!(config.get_blob_schedule_for_fork(Fork::BPO2), None);
+        assert_eq!(config.get_blob_schedule_for_fork(Fork::London), None);
+    }
+
+    #[test]
+    fn amsterdam_prefers_explicitly_pinned_schedule() {
+        let mut config = ChainConfig {
+            osaka_time: Some(0),
+            bpo1_time: Some(0),
+            bpo2_time: Some(50),
+            amsterdam_time: Some(100),
+            ..Default::default()
+        };
+        assert_eq!(
+            config.get_fork_blob_schedule(100),
+            Some(default_bpo2_schedule())
+        );
+
+        let pinned = ForkBlobSchedule {
+            target: 16,
+            max: 24,
+            base_fee_update_fraction: 13353910,
+        };
+        config.blob_schedule.amsterdam = Some(pinned);
+        assert_eq!(config.get_fork_blob_schedule(100), Some(pinned));
+    }
+
+    #[test]
+    fn bpo3_after_amsterdam_replaces_its_schedule() {
+        // tests@v21.0.2 schedules BPO3 after Amsterdam (`AmsterdamBPOIncrease`), with
+        // the Amsterdam entry pinned to the BPO2 values. BPO3 must take over from its
+        // activation on, including when both activate at the same timestamp.
+        let bpo3 = ForkBlobSchedule {
+            target: 21,
+            max: 32,
+            base_fee_update_fraction: 17527006,
+        };
+        let mut config = ChainConfig {
+            osaka_time: Some(0),
+            bpo1_time: Some(0),
+            bpo2_time: Some(0),
+            amsterdam_time: Some(0),
+            bpo3_time: Some(15_000),
+            ..Default::default()
+        };
+        config.blob_schedule.amsterdam = Some(default_bpo2_schedule());
+        config.blob_schedule.bpo3 = Some(bpo3);
+
+        assert_eq!(
+            config.get_fork_blob_schedule(14_999),
+            Some(default_bpo2_schedule())
+        );
+        assert_eq!(config.get_fork_blob_schedule(15_000), Some(bpo3));
+
+        config.bpo3_time = Some(0);
+        assert_eq!(config.get_fork_blob_schedule(0), Some(bpo3));
     }
 }

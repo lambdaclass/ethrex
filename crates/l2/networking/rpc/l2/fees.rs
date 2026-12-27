@@ -1,5 +1,11 @@
+use std::sync::Arc;
+
+use ethrex_common::types::fee_config::FeeConfig;
+use ethrex_rpc::OperatorFeeLookup;
 use ethrex_rpc::types::block_identifier::BlockIdentifier;
-use serde_json::Value;
+use ethrex_storage_rollup::StoreRollup;
+use serde_json::{Value, value::RawValue};
+use tokio::runtime::Handle;
 use tracing::debug;
 
 use crate::{
@@ -7,38 +13,68 @@ use crate::{
     utils::RpcErr,
 };
 
+/// The operator fee per gas each block was executed with, from the fee configs in
+/// `rollup_store`: `0` for a block whose config sets none. Call from an async context.
+pub fn operator_fee_lookup(rollup_store: StoreRollup) -> OperatorFeeLookup {
+    let runtime = Handle::current();
+    Arc::new(move |block_hash| {
+        let fee_config = runtime
+            .block_on(rollup_store.get_fee_config_by_block(block_hash))
+            .map_err(|error| ethrex_rpc::RpcErr::Internal(error.to_string()))?;
+        Ok(fee_config.map(|config| {
+            config
+                .operator_fee_config
+                .map_or(0, |operator_fee| operator_fee.operator_fee_per_gas)
+        }))
+    })
+}
+
+/// Returns the fee config that a canonical block was produced with, which can be missing, or `None`
+/// if `block` isn't the number of any.
+///
+/// It is read by hash. Another block may be replacing this one, and its fee config is stored first.
+async fn fee_config_of(
+    block: &BlockIdentifier,
+    context: &RpcApiContext,
+) -> Result<Option<Option<FeeConfig>>, RpcErr> {
+    let storage = &context.l1_ctx.storage;
+    let Some(block_number) = block.resolve_block_number(storage).await? else {
+        return Ok(None);
+    };
+    let Some(block_hash) = storage.get_canonical_block_hash(block_number).await? else {
+        // There is no block with this number yet.
+        return Ok(Some(None));
+    };
+    let fee_config = context
+        .rollup_store
+        .get_fee_config_by_block(block_hash)
+        .await?;
+    Ok(Some(fee_config))
+}
+
 pub struct GetBaseFeeVaultAddress {
     pub block: BlockIdentifier,
 }
 
 impl RpcHandler for GetBaseFeeVaultAddress {
-    fn parse(params: &Option<Vec<Value>>) -> Result<GetBaseFeeVaultAddress, RpcErr> {
+    fn parse(params: &Option<Vec<Box<RawValue>>>) -> Result<GetBaseFeeVaultAddress, RpcErr> {
         let params = params.as_ref().ok_or(ethrex_rpc::RpcErr::BadParams(
             "No params provided".to_owned(),
         ))?;
         if params.len() != 1 {
-            return Err(ethrex_rpc::RpcErr::BadParams("Expected 1 param".to_owned()))?;
+            return Err(ethrex_rpc::RpcErr::BadParams("Expected 1 param".to_owned()).into());
         };
-        let block = BlockIdentifier::parse(params[0].clone(), 0)?;
+        let block = BlockIdentifier::parse_param(&params[0], 0)?;
 
         Ok(GetBaseFeeVaultAddress { block })
     }
 
     async fn handle(&self, context: RpcApiContext) -> Result<Value, RpcErr> {
         debug!("Requested BaseFeeVault with block number: {}", self.block);
-        let block_number = match self
-            .block
-            .resolve_block_number(&context.l1_ctx.storage)
-            .await?
-        {
-            Some(block_number) => block_number,
-            _ => return Ok(Value::Null),
+        let Some(fee_config) = fee_config_of(&self.block, &context).await? else {
+            return Ok(Value::Null);
         };
-        let base_fee_vault_address = context
-            .rollup_store
-            .get_fee_config_by_block(block_number)
-            .await?
-            .and_then(|fc| fc.base_fee_vault);
+        let base_fee_vault_address = fee_config.and_then(|fc| fc.base_fee_vault);
 
         Ok(
             serde_json::to_value(base_fee_vault_address.map(|addr| format!("{:#x}", addr)))
@@ -57,15 +93,15 @@ pub struct GetOperatorFeeVaultAddress {
 }
 
 impl RpcHandler for GetOperatorFeeVaultAddress {
-    fn parse(params: &Option<Vec<Value>>) -> Result<GetOperatorFeeVaultAddress, RpcErr> {
+    fn parse(params: &Option<Vec<Box<RawValue>>>) -> Result<GetOperatorFeeVaultAddress, RpcErr> {
         let params = params.as_ref().ok_or(ethrex_rpc::RpcErr::BadParams(
             "No params provided".to_owned(),
         ))?;
         if params.len() != 1 {
-            return Err(ethrex_rpc::RpcErr::BadParams("Expected 1 param".to_owned()))?;
+            return Err(ethrex_rpc::RpcErr::BadParams("Expected 1 param".to_owned()).into());
         };
         // Parse BlockNumber
-        let block = BlockIdentifier::parse(params[0].clone(), 0)?;
+        let block = BlockIdentifier::parse_param(&params[0], 0)?;
 
         Ok(GetOperatorFeeVaultAddress { block })
     }
@@ -75,19 +111,10 @@ impl RpcHandler for GetOperatorFeeVaultAddress {
             "Requested OperatorFeeVault with block number: {}",
             self.block
         );
-        let block_number = match self
-            .block
-            .resolve_block_number(&context.l1_ctx.storage)
-            .await?
-        {
-            Some(block_number) => block_number,
-            _ => return Ok(Value::Null),
+        let Some(fee_config) = fee_config_of(&self.block, &context).await? else {
+            return Ok(Value::Null);
         };
-        let operator_fee_config = context
-            .rollup_store
-            .get_fee_config_by_block(block_number)
-            .await?
-            .and_then(|fc| fc.operator_fee_config);
+        let operator_fee_config = fee_config.and_then(|fc| fc.operator_fee_config);
 
         Ok(serde_json::to_value(
             operator_fee_config.map(|config| format!("{:#x}", config.operator_fee_vault)),
@@ -106,32 +133,24 @@ pub struct GetOperatorFee {
 }
 
 impl RpcHandler for GetOperatorFee {
-    fn parse(params: &Option<Vec<Value>>) -> Result<GetOperatorFee, RpcErr> {
+    fn parse(params: &Option<Vec<Box<RawValue>>>) -> Result<GetOperatorFee, RpcErr> {
         let params = params.as_ref().ok_or(ethrex_rpc::RpcErr::BadParams(
             "No params provided".to_owned(),
         ))?;
         if params.len() != 1 {
-            return Err(ethrex_rpc::RpcErr::BadParams("Expected 1 param".to_owned()))?;
+            return Err(ethrex_rpc::RpcErr::BadParams("Expected 1 param".to_owned()).into());
         };
-        let block = BlockIdentifier::parse(params[0].clone(), 0)?;
+        let block = BlockIdentifier::parse_param(&params[0], 0)?;
 
         Ok(GetOperatorFee { block })
     }
 
     async fn handle(&self, context: RpcApiContext) -> Result<Value, RpcErr> {
         debug!("Requested OperatorFee with block number: {}", self.block);
-        let block_number = match self
-            .block
-            .resolve_block_number(&context.l1_ctx.storage)
-            .await?
-        {
-            Some(block_number) => block_number,
-            _ => return Ok(Value::Null),
+        let Some(fee_config) = fee_config_of(&self.block, &context).await? else {
+            return Ok(Value::Null);
         };
-        let operator_fee_per_gas = context
-            .rollup_store
-            .get_fee_config_by_block(block_number)
-            .await?
+        let operator_fee_per_gas = fee_config
             .and_then(|fc| fc.operator_fee_config)
             .map(|config| config.operator_fee_per_gas)
             .unwrap_or(0);
@@ -146,33 +165,24 @@ pub struct GetL1FeeVaultAddress {
 }
 
 impl RpcHandler for GetL1FeeVaultAddress {
-    fn parse(params: &Option<Vec<Value>>) -> Result<GetL1FeeVaultAddress, RpcErr> {
+    fn parse(params: &Option<Vec<Box<RawValue>>>) -> Result<GetL1FeeVaultAddress, RpcErr> {
         let params = params.as_ref().ok_or(ethrex_rpc::RpcErr::BadParams(
             "No params provided".to_owned(),
         ))?;
         if params.len() != 1 {
-            return Err(ethrex_rpc::RpcErr::BadParams("Expected 1 param".to_owned()))?;
+            return Err(ethrex_rpc::RpcErr::BadParams("Expected 1 param".to_owned()).into());
         };
-        let block = BlockIdentifier::parse(params[0].clone(), 0)?;
+        let block = BlockIdentifier::parse_param(&params[0], 0)?;
 
         Ok(GetL1FeeVaultAddress { block })
     }
 
     async fn handle(&self, context: RpcApiContext) -> Result<Value, RpcErr> {
         debug!("Requested L1FeeVault with block number: {}", self.block);
-        let block_number = match self
-            .block
-            .resolve_block_number(&context.l1_ctx.storage)
-            .await?
-        {
-            Some(block_number) => block_number,
-            _ => return Ok(Value::Null),
+        let Some(fee_config) = fee_config_of(&self.block, &context).await? else {
+            return Ok(Value::Null);
         };
-        let l1_fee_config = context
-            .rollup_store
-            .get_fee_config_by_block(block_number)
-            .await?
-            .and_then(|fc| fc.l1_fee_config);
+        let l1_fee_config = fee_config.and_then(|fc| fc.l1_fee_config);
 
         Ok(
             serde_json::to_value(l1_fee_config.map(|config| format!("{:#x}", config.l1_fee_vault)))
@@ -191,33 +201,25 @@ pub struct GetL1BlobBaseFeeRequest {
 }
 
 impl RpcHandler for GetL1BlobBaseFeeRequest {
-    fn parse(params: &Option<Vec<Value>>) -> Result<GetL1BlobBaseFeeRequest, RpcErr> {
+    fn parse(params: &Option<Vec<Box<RawValue>>>) -> Result<GetL1BlobBaseFeeRequest, RpcErr> {
         let params = params.as_ref().ok_or(ethrex_rpc::RpcErr::BadParams(
             "No params provided".to_owned(),
         ))?;
         if params.len() != 1 {
-            return Err(ethrex_rpc::RpcErr::BadParams("Expected 1 param".to_owned()))?;
+            return Err(ethrex_rpc::RpcErr::BadParams("Expected 1 param".to_owned()).into());
         };
-        let block = BlockIdentifier::parse(params[0].clone(), 0)?;
+        let block = BlockIdentifier::parse_param(&params[0], 0)?;
 
         Ok(GetL1BlobBaseFeeRequest { block })
     }
 
     async fn handle(&self, context: RpcApiContext) -> Result<Value, RpcErr> {
         debug!("Requested L1BlobBaseFee for block {}", self.block);
-        let block_number = match self
-            .block
-            .resolve_block_number(&context.l1_ctx.storage)
-            .await?
-        {
-            Some(block_number) => block_number,
-            _ => return Ok(Value::Null),
+        let Some(fee_config) = fee_config_of(&self.block, &context).await? else {
+            return Ok(Value::Null);
         };
 
-        let l1_blob_base_fee = context
-            .rollup_store
-            .get_fee_config_by_block(block_number)
-            .await?
+        let l1_blob_base_fee = fee_config
             .and_then(|fc| fc.l1_fee_config)
             .map(|cfg| cfg.l1_fee_per_blob_gas)
             .unwrap_or_default();

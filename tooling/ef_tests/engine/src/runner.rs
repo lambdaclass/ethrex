@@ -11,7 +11,31 @@ use crate::harness::{Backend, EngineApiHarness};
 #[derive(Debug)]
 pub struct RunOptions {
     pub backend: Backend,
+    /// Check an `INVALID` payload's `validationError` against the fixture's, as
+    /// the cargo engine harness does: a mismatch is warned about, or fails the
+    /// fixture with `strict_exceptions`. Without it a fixture's verdict depends
+    /// only on which payloads it expects to be rejected (and the JSON-RPC error
+    /// code it expects).
+    pub check_exception_names: bool,
     pub strict_exceptions: bool,
+    /// Run blocks that carry an access list on the BAL-driven parallel executor,
+    /// as a node does unless started with `--no-bal-parallel-exec`.
+    pub bal_parallel_exec: bool,
+    /// Cache precompile results within a block, as a node does unless started with
+    /// `--no-precompile-cache`.
+    pub precompile_cache: bool,
+}
+
+impl Default for RunOptions {
+    fn default() -> Self {
+        Self {
+            backend: Backend::InMemory,
+            check_exception_names: true,
+            strict_exceptions: false,
+            bal_parallel_exec: true,
+            precompile_cache: true,
+        }
+    }
 }
 
 impl RunOptions {
@@ -21,6 +45,7 @@ impl RunOptions {
             strict_exceptions: std::env::var("ETHREX_ENGINE_STRICT_EXCEPTIONS")
                 .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
                 .unwrap_or(false),
+            ..Self::default()
         }
     }
 }
@@ -39,6 +64,18 @@ fn parse_backend_env() -> Backend {
             }
         ),
     }
+}
+
+/// A payload the client rejected, with an `INVALID` status or a JSON-RPC error.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rejection {
+    /// The payload's position in the fixture's `engineNewPayloads`, from 0.
+    pub index: usize,
+    /// The payload's `blockHash`, for an `INVALID` status.
+    pub hash: Option<H256>,
+    /// The `validationError`, or for a JSON-RPC error `<code>: <message>` and,
+    /// when the error carries data, `: <data>`.
+    pub error: String,
 }
 
 #[derive(Debug)]
@@ -95,9 +132,18 @@ pub enum FixtureFailure {
         index: usize,
         detail: String,
     },
+    WitnessMismatch {
+        index: usize,
+        detail: String,
+    },
     FollowupFcu {
         index: usize,
         msg: String,
+    },
+    HeadRpc(String),
+    LastBlockHashMismatch {
+        expected: H256,
+        got: H256,
     },
 }
 
@@ -173,8 +219,18 @@ impl fmt::Display for FixtureFailure {
             FixtureFailure::MalformedResponse { index, detail } => {
                 write!(f, "malformed_response[{index}]  detail={detail}")
             }
+            FixtureFailure::WitnessMismatch { index, detail } => {
+                write!(f, "witness_mismatch[{index}]  {detail}")
+            }
             FixtureFailure::FollowupFcu { index, msg } => {
                 write!(f, "followup_fcu[{index}]  error={msg}")
+            }
+            FixtureFailure::HeadRpc(e) => write!(f, "head_rpc  error={e}"),
+            FixtureFailure::LastBlockHashMismatch { expected, got } => {
+                write!(
+                    f,
+                    "lastblockhash_mismatch  expected={expected:#x}  got={got:#x}"
+                )
             }
         }
     }
@@ -182,10 +238,13 @@ impl fmt::Display for FixtureFailure {
 
 // ─── Main entry point ─────────────────────────────────────────────────────────
 
+/// Run one fixture, adding each payload the client rejects to `rejections` as it
+/// happens, so they are there even when the fixture then fails.
 pub async fn run_fixture(
     name: &str,
     fix: &EngineFixture,
     opts: &RunOptions,
+    rejections: &mut Vec<Rejection>,
 ) -> Result<(), FixtureFailure> {
     // 1. Pre-Paris skip
     let fork = fix
@@ -199,7 +258,7 @@ pub async fn run_fixture(
     let genesis = fix
         .build_genesis()
         .map_err(|e| FixtureFailure::FixtureParse(e.to_string()))?;
-    let harness = Box::pin(EngineApiHarness::from_genesis(genesis, opts.backend))
+    let harness = Box::pin(EngineApiHarness::from_genesis(genesis, opts))
         .await
         .map_err(|e| FixtureFailure::HarnessSetup(e.to_string()))?;
 
@@ -230,13 +289,40 @@ pub async fn run_fixture(
 
     // 5. Per-payload loop (mirrors test_via_engine.py:124–240)
     for (i, payload) in fix.engine_new_payloads.iter().enumerate() {
-        let resp = Box::pin(harness.new_payload(payload.new_payload_version, &payload.params))
-            .await
-            .map_err(|e| FixtureFailure::PayloadRpc {
+        // zkevm fixtures carry an expected witness per payload: route those
+        // through `engine_newPayloadWithWitnessV{4,5}` (same params, same status
+        // semantics as the plain call) so the engine-side witness generation is
+        // exercised and its output verified against the fixture. Only V4 and V5
+        // have a witness variant; a witnessed payload at any other version would
+        // be a fixture-format change to look at, not something to route silently.
+        let with_witness =
+            matches!(payload.new_payload_version, 4 | 5) && payload.execution_witness.is_some();
+        let resp = if with_witness {
+            Box::pin(harness.new_payload_with_witness(payload.new_payload_version, &payload.params))
+                .await
+        } else {
+            Box::pin(harness.new_payload(payload.new_payload_version, &payload.params)).await
+        }
+        .map_err(|e| FixtureFailure::PayloadRpc {
+            index: i,
+            msg: e.to_string(),
+        })?;
+        if let Some(error) = rejection_error(&resp) {
+            let hash = if resp.get("error").is_some() {
+                None
+            } else {
+                payload.head_block_hash().ok()
+            };
+            rejections.push(Rejection {
                 index: i,
-                msg: e.to_string(),
-            })?;
-        check_payload_response(&resp, payload, i, opts.strict_exceptions, name)?;
+                hash,
+                error,
+            });
+        }
+        check_payload_response(&resp, payload, i, opts, name)?;
+        if with_witness && payload.valid() {
+            check_witness_response(&resp, payload, i, name)?;
+        }
         if payload.valid() {
             let head = payload
                 .head_block_hash()
@@ -255,16 +341,180 @@ pub async fn run_fixture(
         }
     }
 
+    // 6. The head the payloads and forkchoice updates left must be `lastblockhash`.
+    let block = Box::pin(harness.get_latest_block())
+        .await
+        .map_err(|e| FixtureFailure::HeadRpc(e.to_string()))?;
+    let head = parse_block_hash(&block).map_err(FixtureFailure::HeadRpc)?;
+    if head != fix.lastblockhash {
+        return Err(FixtureFailure::LastBlockHashMismatch {
+            expected: fix.lastblockhash,
+            got: head,
+        });
+    }
+
     Ok(())
 }
 
 // ─── Private helpers ──────────────────────────────────────────────────────────
 
+/// Verify the witness returned by `engine_newPayloadWithWitnessV{4,5}` against the
+/// fixture's expected `executionWitness`. The endpoint returns geth's
+/// `ExtWitness` shape — an RLP list `(headers, codes, state, keys)` with
+/// headers ascending by block number and codes/state sorted lexicographically —
+/// which is the same canonical ordering the EEST fixture witness carries, so
+/// the comparison is exact per section. `keys` is optional in the fixture
+/// (geth emits it empty) and compared symmetrically: an absent section is
+/// treated as empty.
+fn check_witness_response(
+    resp: &Value,
+    payload: &FixturePayload,
+    index: usize,
+    name: &str,
+) -> Result<(), FixtureFailure> {
+    use ethrex_common::types::block_execution_witness::ExtWitness;
+    use ethrex_rlp::{decode::RLPDecode, encode::RLPEncode};
+
+    // EEST consumption-validation fixtures (`witness_validation_*`,
+    // `*extra_unused*`) deliberately ship corrupted or padded witnesses to
+    // test the consumer side; they are not generation oracles.
+    if name.contains("witness_validation") || name.contains("extra_unused") {
+        return Ok(());
+    }
+
+    let mismatch = |detail: String| FixtureFailure::WitnessMismatch { index, detail };
+
+    let expected = payload
+        .execution_witness
+        .as_ref()
+        .expect("caller gates on execution_witness presence");
+
+    let witness_hex = resp
+        .get("result")
+        .and_then(|r| r.get("witness"))
+        .and_then(|w| w.as_str())
+        .ok_or_else(|| mismatch("missing 'witness' in response".into()))?;
+    let witness_bytes = hex::decode(witness_hex.strip_prefix("0x").unwrap_or(witness_hex))
+        .map_err(|e| mismatch(format!("witness hex decode failed: {e}")))?;
+
+    let witness = ExtWitness::decode(&witness_bytes)
+        .map_err(|e| mismatch(format!("witness RLP decode failed: {e}")))?;
+
+    let got_headers: Vec<Vec<u8>> = witness.headers.iter().map(|h| h.encode_to_vec()).collect();
+    let got_codes: Vec<Vec<u8>> = witness.codes.iter().map(|b| b.to_vec()).collect();
+    let got_state: Vec<Vec<u8>> = witness.state.iter().map(|b| b.to_vec()).collect();
+
+    for (section, got) in [
+        ("headers", got_headers),
+        ("codes", got_codes),
+        ("state", got_state),
+    ] {
+        let exp = parse_witness_hex_array(expected, section).map_err(mismatch)?;
+        if got != exp {
+            return Err(mismatch(witness_diff_detail(section, &got, &exp)));
+        }
+    }
+
+    // `keys` is optional in EEST fixtures (geth emits it empty). Compare it
+    // symmetrically — an absent fixture section counts as empty — so a non-empty
+    // `keys` is diffed like the other sections instead of being blindly
+    // rejected, and an empty response against a populated fixture is caught.
+    let got_keys: Vec<Vec<u8>> = witness.keys.iter().map(|b| b.to_vec()).collect();
+    let exp_keys = parse_optional_witness_hex_array(expected, "keys").map_err(mismatch)?;
+    if got_keys != exp_keys {
+        return Err(mismatch(witness_diff_detail("keys", &got_keys, &exp_keys)));
+    }
+    Ok(())
+}
+
+/// Parse one `executionWitness` section (array of hex strings) into bytes.
+fn parse_witness_hex_array(expected: &Value, key: &str) -> Result<Vec<Vec<u8>>, String> {
+    expected
+        .get(key)
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| format!("fixture executionWitness missing '{key}' array"))?
+        .iter()
+        .map(|v| {
+            let s = v
+                .as_str()
+                .ok_or_else(|| format!("non-string item in executionWitness '{key}'"))?;
+            hex::decode(s.strip_prefix("0x").unwrap_or(s))
+                .map_err(|e| format!("hex decode failed in executionWitness '{key}': {e}"))
+        })
+        .collect()
+}
+
+/// Like [`parse_witness_hex_array`] but treats an absent or null section as an
+/// empty list. Used for the optional `keys` section, which EEST fixtures omit
+/// and geth emits empty.
+fn parse_optional_witness_hex_array(expected: &Value, key: &str) -> Result<Vec<Vec<u8>>, String> {
+    match expected.get(key) {
+        Some(v) if !v.is_null() => parse_witness_hex_array(expected, key),
+        _ => Ok(Vec::new()),
+    }
+}
+
+/// Compact diff summary for a mismatched witness section.
+fn witness_diff_detail(section: &str, got: &[Vec<u8>], exp: &[Vec<u8>]) -> String {
+    use std::collections::BTreeSet;
+    let fmt_items = |items: &[&&[u8]]| {
+        items
+            .iter()
+            .take(4)
+            .map(|b| format!("0x{}…({}B)", hex::encode(&b[..b.len().min(8)]), b.len()))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let got_set: BTreeSet<&[u8]> = got.iter().map(|v| v.as_slice()).collect();
+    let exp_set: BTreeSet<&[u8]> = exp.iter().map(|v| v.as_slice()).collect();
+    let missing: Vec<&&[u8]> = exp_set.difference(&got_set).collect();
+    let extra: Vec<&&[u8]> = got_set.difference(&exp_set).collect();
+    if missing.is_empty() && extra.is_empty() {
+        format!(
+            "{section}: same items, different order/multiplicity (got {}, expected {})",
+            got.len(),
+            exp.len()
+        )
+    } else {
+        format!(
+            "{section}: got {} items, expected {}; missing=[{}]  extra=[{}]",
+            got.len(),
+            exp.len(),
+            fmt_items(&missing),
+            fmt_items(&extra)
+        )
+    }
+}
+
+/// The client's error for a `newPayload` response that rejects the payload: its
+/// `validationError` for an `INVALID` status, or the JSON-RPC error as
+/// `<code>: <message>`, plus `: <data>` when the error carries data (a string as
+/// is, anything else as compact JSON).
+fn rejection_error(resp: &Value) -> Option<String> {
+    if let Some(err) = resp.get("error") {
+        let code = err.get("code").map(Value::to_string).unwrap_or_default();
+        let message = err.get("message").and_then(Value::as_str).unwrap_or("");
+        let mut error = format!("{code}: {message}");
+        match err.get("data") {
+            None | Some(Value::Null) => {}
+            Some(Value::String(data)) => error.push_str(&format!(": {data}")),
+            Some(data) => error.push_str(&format!(": {data}")),
+        }
+        return Some(error);
+    }
+    let result = resp.get("result")?;
+    if result.get("status").and_then(Value::as_str) != Some("INVALID") {
+        return None;
+    }
+    let validation_error = result.get("validationError").and_then(Value::as_str);
+    Some(validation_error.unwrap_or_default().to_string())
+}
+
 fn check_payload_response(
     resp: &Value,
     payload: &FixturePayload,
     index: usize,
-    strict: bool,
+    opts: &RunOptions,
     name: &str,
 ) -> Result<(), FixtureFailure> {
     // JSON-RPC error path
@@ -331,7 +581,7 @@ fn check_payload_response(
     }
 
     // INVALID payloads: check validationError only when the fixture expects one
-    if status == "INVALID" {
+    if status == "INVALID" && opts.check_exception_names {
         let got_ve = result
             .get("validationError")
             .and_then(|v| v.as_str())
@@ -355,9 +605,9 @@ fn check_payload_response(
                         index,
                         expected: candidates.iter().map(|s| s.to_string()).collect(),
                         got,
-                        strict,
+                        strict: opts.strict_exceptions,
                     };
-                    if strict {
+                    if opts.strict_exceptions {
                         return Err(f);
                     } else {
                         eprintln!("warn [{name}]: {f}");
@@ -413,8 +663,38 @@ mod tests {
     fn inmem_opts() -> RunOptions {
         RunOptions {
             backend: Backend::InMemory,
+            check_exception_names: true,
             strict_exceptions: false,
+            bal_parallel_exec: true,
+            precompile_cache: true,
         }
+    }
+
+    #[test]
+    fn rejection_error_is_the_clients_error() {
+        let error = |resp: Value| rejection_error(&resp);
+        assert_eq!(
+            error(serde_json::json!({"result": {"status": "INVALID", "validationError": "bad"}})),
+            Some("bad".to_string())
+        );
+        assert_eq!(
+            error(serde_json::json!({"result": {"status": "VALID", "validationError": null}})),
+            None
+        );
+        assert_eq!(
+            error(serde_json::json!({"error": {"code": -38005, "message": "Unsupported fork"}})),
+            Some("-38005: Unsupported fork".to_string())
+        );
+        assert_eq!(
+            error(serde_json::json!({"error": {"code": -32602, "message": "m", "data": "d"}})),
+            Some("-32602: m: d".to_string())
+        );
+        assert_eq!(
+            error(
+                serde_json::json!({"error": {"code": -32602, "message": "m", "data": {"err": "e"}}})
+            ),
+            Some(r#"-32602: m: {"err":"e"}"#.to_string())
+        );
     }
 
     /// Pre-Paris fixtures must return SkippedPreParis (is_skip() == true).
@@ -448,7 +728,7 @@ mod tests {
         let fixtures: EngineFixtureFile = serde_json::from_str(&raw).unwrap();
         let opts = inmem_opts();
         let (name, fixture) = fixtures.iter().next().unwrap();
-        let err = run_fixture(name, fixture, &opts)
+        let err = run_fixture(name, fixture, &opts, &mut Vec::new())
             .await
             .expect_err("London fixture must be skipped");
         assert!(err.is_skip(), "expected SkippedPreParis, got: {err}");

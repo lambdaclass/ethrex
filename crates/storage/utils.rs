@@ -8,26 +8,12 @@ pub enum ChainDataIndex {
     SafeBlockNumber = 3,
     LatestBlockNumber = 4,
     PendingBlockNumber = 5,
-}
-
-impl From<u8> for ChainDataIndex {
-    fn from(value: u8) -> Self {
-        match value {
-            x if x == ChainDataIndex::ChainConfig as u8 => ChainDataIndex::ChainConfig,
-            x if x == ChainDataIndex::EarliestBlockNumber as u8 => {
-                ChainDataIndex::EarliestBlockNumber
-            }
-            x if x == ChainDataIndex::FinalizedBlockNumber as u8 => {
-                ChainDataIndex::FinalizedBlockNumber
-            }
-            x if x == ChainDataIndex::SafeBlockNumber as u8 => ChainDataIndex::SafeBlockNumber,
-            x if x == ChainDataIndex::LatestBlockNumber as u8 => ChainDataIndex::LatestBlockNumber,
-            x if x == ChainDataIndex::PendingBlockNumber as u8 => {
-                ChainDataIndex::PendingBlockNumber
-            }
-            _ => panic!("Invalid value when casting to ChainDataIndex: {value}"),
-        }
-    }
+    TxIndexFloor = 6,
+    // First written, by unreleased builds only, as the marker of a reconciled
+    // transaction index floor alone. The reconciliation that wrote it corrected
+    // `EarliestBlockNumber` first, so it already stood for both bounds and the value
+    // is kept.
+    HistoryBoundsReconciled = 7,
 }
 
 /// Represents the key for each unique value of the snap state stored in the db
@@ -45,17 +31,4 @@ pub enum SnapStateIndex {
     StateTrieRebuildCheckpoint = 3,
     // Storage tries awaiting rebuild (AccountHash, ExpectedRoot)
     StorageTrieRebuildPending = 4,
-}
-
-impl From<u8> for SnapStateIndex {
-    fn from(value: u8) -> Self {
-        match value {
-            0 => SnapStateIndex::HeaderDownloadCheckpoint,
-            1 => SnapStateIndex::StateTrieKeyCheckpoint,
-            2 => SnapStateIndex::StateHealPaths,
-            3 => SnapStateIndex::StateTrieRebuildCheckpoint,
-            4 => SnapStateIndex::StorageTrieRebuildPending,
-            _ => panic!("Invalid value when casting to SnapDataIndex: {value}"),
-        }
-    }
 }

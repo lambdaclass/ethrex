@@ -1,5 +1,6 @@
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use ethrex_common::serde_utils::is_data;
+use serde::{Deserialize, Deserializer, Serialize, de::Error};
+use serde_json::{Value, value::RawValue};
 use tracing::debug;
 
 use crate::{
@@ -17,28 +18,64 @@ use crate::{
 pub struct ClientVersionV1 {
     /// Two-letter client code (e.g., "GE" for go-ethereum, "NM" for nethermind).
     /// Ethrex uses "EX".
+    #[serde(deserialize_with = "deserialize_code")]
     pub code: String,
     /// Human-readable name of the client (e.g., "ethrex", "go-ethereum").
     pub name: String,
     /// Version string of the client (e.g., "v0.1.0", "1.0.0-alpha.1").
     pub version: String,
-    /// First four bytes of the latest commit hash, hex-encoded (e.g., "fa4ff922").
+    /// First four bytes of the latest commit hash, as `DATA` (e.g., "0xfa4ff922").
+    #[serde(deserialize_with = "deserialize_commit")]
     pub commit: String,
+}
+
+/// Any two ASCII letters: a client the specification reserves no code for picks its own.
+fn deserialize_code<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    let code = String::deserialize(deserializer)?;
+    if code.len() == 2 && code.bytes().all(|byte| byte.is_ascii_alphabetic()) {
+        Ok(code)
+    } else {
+        Err(D::Error::custom("code must be two letters"))
+    }
+}
+
+/// `DATA`, 4 bytes.
+fn deserialize_commit<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    let commit = String::deserialize(deserializer)?;
+    if commit.len() == "0x".len() + 2 * 4 && is_data(&commit) {
+        Ok(commit)
+    } else {
+        Err(D::Error::custom("commit must be 4 bytes of hex data"))
+    }
 }
 
 impl ClientVersionV1 {
     /// Creates a new ClientVersionV1 for the ethrex client from the ClientVersion struct.
     pub fn from_client_version(cv: &ClientVersion) -> Self {
-        // Take up to the first 8 characters (4 bytes) of the full commit hash.
-        // Using chars().take() avoids panicking if the commit string is shorter.
-        let commit = cv.commit.chars().take(8).collect::<String>();
-
         Self {
             code: "EX".to_string(),
             name: cv.name.clone(),
             version: format!("v{}", cv.version),
-            commit,
+            commit: commit_data(&cv.commit),
         }
+    }
+}
+
+/// The first four bytes of `commit` as `DATA, 4 bytes`: `0x` and eight lowercase hex
+/// digits (execution-apis identification.md, `ClientVersionV1`; common.md, "Encoding":
+/// `DATA` is 0x-prefixed). A commit that does not start with eight hex digits, as in a
+/// build without git metadata, is reported as zero rather than as malformed `DATA`.
+fn commit_data(commit: &str) -> String {
+    let digits = commit.strip_prefix("0x").unwrap_or(commit);
+    match digits.get(..8) {
+        Some(first_four_bytes)
+            if first_four_bytes
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit()) =>
+        {
+            format!("0x{}", first_four_bytes.to_ascii_lowercase())
+        }
+        _ => "0x00000000".to_string(),
     }
 }
 
@@ -64,14 +101,22 @@ impl std::fmt::Display for GetClientVersionV1Request {
 }
 
 impl RpcHandler for GetClientVersionV1Request {
-    fn parse(params: &Option<Vec<Value>>) -> Result<Self, RpcErr> {
+    fn parse(params: &Option<Vec<Box<RawValue>>>) -> Result<Self, RpcErr> {
         let params = params
             .as_ref()
             .ok_or(RpcErr::BadParams("No params provided".to_owned()))?;
         if params.len() != 1 {
             return Err(RpcErr::BadParams("Expected 1 param".to_owned()));
         }
-        let consensus_client: ClientVersionV1 = serde_json::from_value(params[0].clone())?;
+        // Serde would also read the structure from an array of its values in field order. The
+        // parameter is valid JSON, so an object is exactly a text starting with `{`.
+        let text = params[0].get();
+        if !text.trim_start().starts_with('{') {
+            return Err(RpcErr::BadParams(
+                "ClientVersionV1 must be a JSON object".to_owned(),
+            ));
+        }
+        let consensus_client: ClientVersionV1 = serde_json::from_str(text)?;
         Ok(GetClientVersionV1Request { consensus_client })
     }
 

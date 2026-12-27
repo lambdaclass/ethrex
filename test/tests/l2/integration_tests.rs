@@ -101,6 +101,9 @@ const DEFAULT_ON_CHAIN_PROPOSER_ADDRESS: Address = H160([
 const DEFAULT_RICH_KEYS_FILE_PATH: &str = "fixtures/keys/private_keys_l1.txt";
 const DEFAULT_TEST_KEYS_FILE_PATH: &str = "fixtures/keys/private_keys_tests.txt";
 
+const PREFUNDING_POLL_INTERVAL: Duration = Duration::from_secs(2);
+const PREFUNDING_MAX_ATTEMPTS: u32 = 60;
+
 #[tokio::test]
 async fn l2_integration_test() -> Result<(), Box<dyn std::error::Error>> {
     read_env_file_by_config();
@@ -112,6 +115,8 @@ async fn l2_integration_test() -> Result<(), Box<dyn std::error::Error>> {
     let withdrawals_count = std::env::var("INTEGRATION_TEST_WITHDRAW_COUNT")
         .map(|amount| amount.parse().expect("Invalid withdrawal amount value"))
         .unwrap_or(5);
+
+    wait_for_prefunded_accounts(&l2_client, &private_keys).await?;
 
     // Not thread-safe (fee vault and bridge balance checks).
     test_deposit(&l1_client, &l2_client, &private_keys.pop().unwrap()).await?;
@@ -221,6 +226,12 @@ async fn l2_integration_test() -> Result<(), Box<dyn std::error::Error>> {
     ));
 
     set.spawn(test_erc20_withdraw_l1_address_mismatch(
+        l1_client.clone(),
+        l2_client.clone(),
+        private_keys.pop().unwrap(),
+    ));
+
+    set.spawn(test_send_intent_to_l1(
         l1_client.clone(),
         l2_client.clone(),
         private_keys.pop().unwrap(),
@@ -1084,6 +1095,245 @@ async fn test_erc20_withdraw_l1_address_mismatch(
     Ok(deploy_fees + approve_fees + withdraw_fees)
 }
 
+/// Test sending an intent to L1 and consuming it there
+/// 1. Sends an intent from L2, carrying the payload an ETH withdrawal would have produced
+/// 2. Checks that the L1 bridge computes the same intent hash the L2 bridge sent
+/// 3. Checks that an address other than the named consumer cannot consume it
+/// 4. Checks that the intent cannot be consumed under a different L2 sender
+/// 5. Checks that the payload cannot be claimed as a withdrawal
+/// 6. Consumes the message on L1 once its batch is verified
+/// 7. Checks that its message id is marked as consumed in claimedWithdrawalIDs
+/// 8. Checks that consuming the same message again reverts
+async fn test_send_intent_to_l1(
+    l1_client: EthClient,
+    l2_client: EthClient,
+    rich_wallet_private_key: SecretKey,
+) -> Result<FeesDetails> {
+    let rich_address = get_address_from_secret_key(&rich_wallet_private_key.secret_bytes())
+        .expect("Failed to get address");
+    let claimed_amount = U256::from(1);
+    let eth_token = Address::from_slice(&hex::decode("EeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE")?);
+
+    // The payload a withdrawal to rich_address would commit to. The bridge has to keep an intent
+    // carrying it from ever being spent as that withdrawal.
+    let mut withdrawal_payload = eth_token.as_bytes().to_vec();
+    withdrawal_payload.extend_from_slice(eth_token.as_bytes());
+    withdrawal_payload.extend_from_slice(rich_address.as_bytes());
+    withdrawal_payload.extend_from_slice(&claimed_amount.to_big_endian());
+    let payload_hash = keccak(&withdrawal_payload);
+
+    println!("test_send_intent_to_l1: Sending intent on L2");
+    let intent_signature = "sendIntentToL1(bytes32,address)";
+    let intent_args = [
+        Value::FixedBytes(payload_hash.0.to_vec().into()),
+        Value::Address(rich_address),
+    ];
+    let intent_receipt = test_send(
+        &l2_client,
+        &rich_wallet_private_key,
+        COMMON_BRIDGE_L2_ADDRESS,
+        intent_signature,
+        &intent_args,
+        "test_send_intent_to_l1",
+    )
+    .await?;
+    assert!(intent_receipt.receipt.status);
+
+    let transaction_size =
+        calculate_transaction_size(encode_calldata(intent_signature, &intent_args)?.into());
+    let intent_fees = get_fees_details_l2(&intent_receipt, &l2_client, transaction_size).await?;
+
+    println!("test_send_intent_to_l1: Checking that L1 computes the intent hash sent from L2");
+    let intent_initiated_topic = keccak(b"IntentInitiated(address,address,bytes32,bytes32)");
+    let l2_intent_hash = intent_receipt
+        .logs
+        .iter()
+        .find(|log| {
+            log.log.address == COMMON_BRIDGE_L2_ADDRESS
+                && log.log.topics.first() == Some(&intent_initiated_topic)
+        })
+        .and_then(|log| log.log.topics.get(3).copied())
+        .context("IntentInitiated event not found in the intent receipt")?;
+    let l1_intent_hash = l1_client
+        .call(
+            bridge_address()?,
+            encode_calldata(
+                "intentHash(address,address,bytes32)",
+                &[
+                    Value::Address(rich_address),
+                    Value::Address(rich_address),
+                    Value::FixedBytes(payload_hash.0.to_vec().into()),
+                ],
+            )?
+            .into(),
+            Overrides::default(),
+        )
+        .await?;
+    assert_eq!(
+        H256::from_slice(&hex::decode(l1_intent_hash.trim_start_matches("0x"))?),
+        l2_intent_hash,
+        "Expected the L1 bridge to compute the same intent hash the L2 bridge sent"
+    );
+
+    println!("test_send_intent_to_l1: Waiting for message proof on L2");
+    let proof = wait_for_verified_proof(
+        &l1_client,
+        &l2_client,
+        intent_receipt.tx_info.transaction_hash,
+    )
+    .await;
+
+    let merkle_proof = Value::Array(
+        proof
+            .merkle_proof
+            .iter()
+            .map(|hash| Value::FixedBytes(hash.as_fixed_bytes().to_vec().into()))
+            .collect(),
+    );
+
+    println!("test_send_intent_to_l1: Attempting to consume the message as another address");
+    let consume_signature = "verifyAndConsume(address,bytes32,uint256,uint256,bytes32[])";
+    let consume_args = [
+        Value::Address(rich_address),
+        Value::FixedBytes(payload_hash.0.to_vec().into()),
+        Value::Uint(proof.batch_number.into()),
+        Value::Uint(proof.message_id),
+        merkle_proof.clone(),
+    ];
+    let stranger_result = l1_client
+        .call(
+            bridge_address()?,
+            encode_calldata(consume_signature, &consume_args)?.into(),
+            Overrides {
+                from: Some(Address::random()),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(
+        stranger_result.is_err(),
+        "Expected eth_call to fail because the caller is not the consumer the intent named"
+    );
+    let error_message = stranger_result.unwrap_err().to_string();
+    assert!(
+        error_message.contains("Invalid proof"),
+        "Expected revert reason to contain 'Invalid proof', got: {error_message}"
+    );
+
+    println!("test_send_intent_to_l1: Attempting to consume the message under another L2 sender");
+    let wrong_sender_args = [
+        Value::Address(Address::random()),
+        Value::FixedBytes(payload_hash.0.to_vec().into()),
+        Value::Uint(proof.batch_number.into()),
+        Value::Uint(proof.message_id),
+        merkle_proof.clone(),
+    ];
+    let wrong_sender_result = l1_client
+        .call(
+            bridge_address()?,
+            encode_calldata(consume_signature, &wrong_sender_args)?.into(),
+            Overrides {
+                from: Some(rich_address),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(
+        wrong_sender_result.is_err(),
+        "Expected eth_call to fail because the intent was not sent by that L2 address"
+    );
+    let error_message = wrong_sender_result.unwrap_err().to_string();
+    assert!(
+        error_message.contains("Invalid proof"),
+        "Expected revert reason to contain 'Invalid proof', got: {error_message}"
+    );
+
+    // Must run before the intent is consumed: afterwards its message id is marked in
+    // claimedWithdrawalIDs and the claim would revert before reaching the proof check.
+    println!("test_send_intent_to_l1: Attempting to claim the intent as a withdrawal");
+    let claim_result = l1_client
+        .call(
+            bridge_address()?,
+            encode_calldata(
+                "claimWithdrawal(uint256,uint256,uint256,bytes32[])",
+                &[
+                    Value::Uint(claimed_amount),
+                    Value::Uint(proof.batch_number.into()),
+                    Value::Uint(proof.message_id),
+                    merkle_proof,
+                ],
+            )?
+            .into(),
+            Overrides {
+                from: Some(rich_address),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(
+        claim_result.is_err(),
+        "Expected eth_call to fail because an intent is not a withdrawal"
+    );
+    let error_message = claim_result.unwrap_err().to_string();
+    assert!(
+        error_message.contains("Invalid proof"),
+        "Expected revert reason to contain 'Invalid proof', got: {error_message}"
+    );
+
+    println!("test_send_intent_to_l1: Consuming the message on L1");
+    let consume_receipt = test_send(
+        &l1_client,
+        &rich_wallet_private_key,
+        bridge_address()?,
+        consume_signature,
+        &consume_args,
+        "test_send_intent_to_l1",
+    )
+    .await?;
+    assert!(consume_receipt.receipt.status);
+
+    let consumed = l1_client
+        .call(
+            bridge_address()?,
+            encode_calldata(
+                "claimedWithdrawalIDs(uint256)",
+                &[Value::Uint(proof.message_id)],
+            )?
+            .into(),
+            Overrides::default(),
+        )
+        .await?;
+    assert_eq!(
+        U256::from_str_radix(consumed.trim_start_matches("0x"), 16)?,
+        U256::one(),
+        "Expected the intent's message id to be marked in claimedWithdrawalIDs"
+    );
+
+    println!("test_send_intent_to_l1: Attempting to consume the message a second time");
+    let replay_result = l1_client
+        .call(
+            bridge_address()?,
+            encode_calldata(consume_signature, &consume_args)?.into(),
+            Overrides {
+                from: Some(rich_address),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(
+        replay_result.is_err(),
+        "Expected eth_call to fail because the intent was already consumed"
+    );
+    let error_message = replay_result.unwrap_err().to_string();
+    assert!(
+        error_message.contains("already consumed"),
+        "Expected revert reason to contain 'already consumed', got: {error_message}"
+    );
+
+    println!("test_send_intent_to_l1: Intent consumed once and not claimable as a withdrawal");
+    Ok(intent_fees)
+}
+
 /// Tests that the aliasing is done correctly when calling from L1 to L2
 /// 1. Deploys a contract on L1 that will call the CommonBridge contract sendToL2 function
 /// 2. Calls the contract to send a message to L2
@@ -1244,7 +1494,7 @@ async fn test_forced_withdrawal(
         .get_balance(rich_address, BlockIdentifier::Tag(BlockTag::Latest))
         .await?;
     let transfer_value = U256::from(100);
-    let mut l1_gas_costs = 0;
+    let mut l1_gas_costs = U256::zero();
 
     let calldata = encode_calldata("withdraw(address)", &[Value::Address(rich_address)])?;
 
@@ -1272,8 +1522,8 @@ async fn test_forced_withdrawal(
 
     assert!(l1_to_l2_tx_receipt.receipt.status);
 
-    l1_gas_costs +=
-        l1_to_l2_tx_receipt.tx_info.gas_used * l1_to_l2_tx_receipt.tx_info.effective_gas_price;
+    l1_gas_costs += U256::from(l1_to_l2_tx_receipt.tx_info.gas_used)
+        * l1_to_l2_tx_receipt.tx_info.effective_gas_price;
     println!("forced_withdrawal: Waiting for L1 to L2 transaction receipt on L2");
 
     let res = wait_for_l2_deposit_receipt(&l1_to_l2_tx_receipt, &l1_client, &l2_client).await?;
@@ -1318,7 +1568,7 @@ async fn test_forced_withdrawal(
     .await
     .expect("forced_withdrawal: error while claiming");
     let res = wait_for_transaction_receipt(withdraw_claim_tx, &l1_client, 5).await?;
-    l1_gas_costs += res.tx_info.gas_used * res.tx_info.effective_gas_price;
+    l1_gas_costs += U256::from(res.tx_info.gas_used) * res.tx_info.effective_gas_price;
     assert_eq!(
         find_withdrawal_with_widget(
             bridge_address()?,
@@ -1483,7 +1733,8 @@ async fn test_deposit(
         depositor_l1_balance_after_deposit,
         depositor_l1_initial_balance
             - deposit_value
-            - deposit_tx_receipt.tx_info.gas_used * deposit_tx_receipt.tx_info.effective_gas_price,
+            - U256::from(deposit_tx_receipt.tx_info.gas_used)
+                * deposit_tx_receipt.tx_info.effective_gas_price,
         "Depositor L1 balance didn't decrease as expected after deposit"
     );
 
@@ -2111,10 +2362,11 @@ async fn test_n_withdraws(
         .get_balance(withdrawer_address, BlockIdentifier::Tag(BlockTag::Latest))
         .await?;
 
-    let gas_used_value: u64 = withdraw_claim_txs_receipts
+    let gas_used_value = withdraw_claim_txs_receipts
         .iter()
-        .map(|x| x.tx_info.gas_used * x.tx_info.effective_gas_price)
-        .sum();
+        .fold(U256::zero(), |total, x| {
+            total + U256::from(x.tx_info.gas_used) * x.tx_info.effective_gas_price
+        });
 
     assert_eq!(
         withdrawer_l1_balance_after_claim,
@@ -2360,7 +2612,7 @@ async fn test_call_to_contract_with_deposit(
     assert_eq!(
         caller_l1_balance_after_call,
         caller_l1_balance_before_call
-            - l1_to_l2_tx_receipt.tx_info.gas_used
+            - U256::from(l1_to_l2_tx_receipt.tx_info.gas_used)
                 * l1_to_l2_tx_receipt.tx_info.effective_gas_price,
         "{test}: Caller L1 balance didn't decrease as expected after call"
     );
@@ -2601,7 +2853,7 @@ async fn test_fee_token(
         data: Bytes::new(),
         ..Default::default()
     });
-    let tx_size = tx.encode_canonical_to_vec().len().try_into().unwrap();
+    let tx_size = tx.encode_canonical_len().try_into().unwrap();
     let transfer_fees = get_fees_details_l2(&transfer_receipt, &l2_client, tx_size).await?;
 
     let sender_fee_token_spent = sender_token_balance_before_transfer
@@ -2735,8 +2987,8 @@ async fn get_fees_details_l2(
         .unwrap()
         .unwrap();
     let tx_gas_used = tx_receipt.tx_info.gas_used;
-    let max_fee_per_gas = rpc_tx.tx.max_fee_per_gas().unwrap();
-    let max_priority_fee_per_gas: u64 = rpc_tx.tx.max_priority_fee().unwrap();
+    let max_fee_per_gas = u64::try_from(rpc_tx.tx.max_fee_per_gas().unwrap()).unwrap();
+    let max_priority_fee_per_gas = u64::try_from(rpc_tx.tx.max_priority_fee().unwrap()).unwrap();
     let block_number = tx_receipt.block_info.block_number;
 
     let l1_blob_base_fee_per_gas = get_l1_blob_base_fee_per_gas(l2_client, block_number).await?;
@@ -2984,6 +3236,43 @@ fn on_chain_proposer_address() -> Address {
     std::env::var("ETHREX_COMMITTER_ON_CHAIN_PROPOSER_ADDRESS")
         .map(|address| address.parse().expect("Invalid proposer address"))
         .unwrap_or(DEFAULT_ON_CHAIN_PROPOSER_ADDRESS)
+}
+
+/// Waits until every test account has been credited on L2.
+///
+/// A node started with `--dev` funds the rich accounts by depositing through the
+/// bridge, and the deployer only awaits the L1 receipts. The credits reach L2
+/// asynchronously through the L1 watcher, a batch or more after the RPC starts
+/// answering, so a balance read before that returns zero and every balance-delta
+/// assertion below it is off by the pre-funded amount.
+async fn wait_for_prefunded_accounts(
+    l2_client: &EthClient,
+    private_keys: &[SecretKey],
+) -> Result<(), Box<dyn std::error::Error>> {
+    for private_key in private_keys {
+        let address = get_address_from_secret_key(&private_key.secret_bytes())?;
+
+        for attempt in 1..=PREFUNDING_MAX_ATTEMPTS {
+            let balance = l2_client
+                .get_balance(address, BlockIdentifier::Tag(BlockTag::Latest))
+                .await?;
+
+            if !balance.is_zero() {
+                break;
+            }
+
+            assert!(
+                attempt < PREFUNDING_MAX_ATTEMPTS,
+                "L2 balance of test account {address:#x} is still zero after \
+                 {PREFUNDING_MAX_ATTEMPTS} attempts; the --dev pre-funding deposits never landed"
+            );
+
+            println!("Waiting for the L2 pre-funding of {address:#x} (attempt {attempt})");
+            tokio::time::sleep(PREFUNDING_POLL_INTERVAL).await;
+        }
+    }
+
+    Ok(())
 }
 
 /// Waits until the batch containing L2->L1 message is verified on L1, and returns the proof for that message

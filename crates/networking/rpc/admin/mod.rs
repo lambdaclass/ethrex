@@ -46,10 +46,17 @@ struct EthProtocolInfo {
 }
 
 pub async fn node_info(storage: Store, node_data: &NodeData) -> Result<Value, RpcErr> {
-    let enode_url = node_data.local_p2p_node.enode_url();
-    let enr_url = match node_data.local_node_record.enr_url() {
-        Ok(enr) => enr,
-        Err(_) => "".into(),
+    // One snapshot of the live identity, so the node and its record agree.
+    let (enode_url, enr_url, node_id, ip, udp_port, tcp_port) = {
+        let local = node_data.shared_local_node.load();
+        let node = &local.node;
+        let enode_url = node.enode_url();
+        let enr_url = local.record.enr_url().unwrap_or_default();
+        let node_id = hex::encode(node.node_id());
+        let ip = node.ip.to_string();
+        let udp_port = node.udp_port;
+        let tcp_port = node.tcp_port;
+        (enode_url, enr_url, node_id, ip, udp_port, tcp_port)
     };
 
     let chain_config = storage.get_chain_config();
@@ -79,16 +86,13 @@ pub async fn node_info(storage: Store, node_data: &NodeData) -> Result<Value, Rp
     let node_info = NodeInfo {
         enode: enode_url,
         enr: enr_url,
-        id: hex::encode(node_data.local_p2p_node.node_id()),
-        ip: node_data.local_p2p_node.ip.to_string(),
-        listen_addr: format!(
-            "{}:{}",
-            node_data.local_p2p_node.ip, node_data.local_p2p_node.tcp_port
-        ),
+        id: node_id,
+        ip: ip.clone(),
+        listen_addr: format!("{ip}:{tcp_port}"),
         name: node_data.client_version.to_string(),
         ports: Ports {
-            discovery: node_data.local_p2p_node.udp_port,
-            listener: node_data.local_p2p_node.tcp_port,
+            discovery: udp_port,
+            listener: tcp_port,
         },
         protocols,
     };
@@ -105,11 +109,11 @@ pub fn set_log_level(
         .ok_or(RpcErr::MissingParam("log level".to_string()))?;
     let log_level = params
         .first()
-        .ok_or(RpcErr::MissingParam("log level".to_string()))?
-        .as_str()
-        .ok_or(RpcErr::WrongParam("Expected string".to_string()))?;
+        .ok_or(RpcErr::MissingParam("log level".to_string()))?;
+    let log_level = serde_json::from_str::<String>(log_level.get())
+        .map_err(|_| RpcErr::WrongParam("Expected string".to_string()))?;
 
-    let filter = EnvFilter::try_new(log_level)
+    let filter = EnvFilter::try_new(&log_level)
         .map_err(|_| RpcErr::BadParams(format!("Cannot parse {log_level} as a log directive")))?;
 
     if let Some(handle) = log_filter_handler {

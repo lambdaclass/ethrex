@@ -322,17 +322,17 @@ mod tests {
     fn complete_dot_h() {
         let helper = make_helper();
         let matches = get_completions(&helper, ".h");
-        assert!(matches.contains(&".help".to_string()));
-        assert!(matches.contains(&".history".to_string()));
-        assert!(!matches.contains(&".exit".to_string()));
+        assert!(matches.iter().any(|m| m == ".help"));
+        assert!(matches.iter().any(|m| m == ".history"));
+        assert!(!matches.iter().any(|m| m == ".exit"));
     }
 
     #[test]
     fn complete_dot_e() {
         let helper = make_helper();
         let matches = get_completions(&helper, ".e");
-        assert!(matches.contains(&".exit".to_string()));
-        assert!(!matches.contains(&".help".to_string()));
+        assert!(matches.iter().any(|m| m == ".exit"));
+        assert!(!matches.iter().any(|m| m == ".help"));
     }
 
     #[test]
@@ -348,14 +348,14 @@ mod tests {
     fn complete_namespace_eth() {
         let helper = make_helper();
         let matches = get_completions(&helper, "et");
-        assert!(matches.contains(&"eth.".to_string()));
+        assert!(matches.iter().any(|m| m == "eth."));
     }
 
     #[test]
     fn complete_namespace_net() {
         let helper = make_helper();
         let matches = get_completions(&helper, "ne");
-        assert!(matches.contains(&"net.".to_string()));
+        assert!(matches.iter().any(|m| m == "net."));
     }
 
     #[test]
@@ -412,16 +412,16 @@ mod tests {
     fn complete_utility_to() {
         let helper = make_helper();
         let matches = get_completions(&helper, "to");
-        assert!(matches.contains(&"toWei".to_string()));
-        assert!(matches.contains(&"toHex".to_string()));
-        assert!(matches.contains(&"toChecksumAddress".to_string()));
+        assert!(matches.iter().any(|m| m == "toWei"));
+        assert!(matches.iter().any(|m| m == "toHex"));
+        assert!(matches.iter().any(|m| m == "toChecksumAddress"));
     }
 
     #[test]
     fn complete_utility_keccak() {
         let helper = make_helper();
         let matches = get_completions(&helper, "keccak");
-        assert!(matches.contains(&"keccak256".to_string()));
+        assert!(matches.iter().any(|m| m == "keccak256"));
     }
 
     #[test]
@@ -429,7 +429,7 @@ mod tests {
         let helper = make_helper();
         let matches = get_completions(&helper, "towei");
         // Case-insensitive matching should find "toWei"
-        assert!(matches.contains(&"toWei".to_string()));
+        assert!(matches.iter().any(|m| m == "toWei"));
     }
 
     #[test]
@@ -475,9 +475,9 @@ mod tests {
     fn complete_dollar_lists_all_vars() {
         let helper = make_helper_with_vars();
         let matches = get_completions(&helper, "$");
-        assert!(matches.contains(&"$head".to_string()));
-        assert!(matches.contains(&"$payload".to_string()));
-        assert!(matches.contains(&"$ts".to_string()));
+        assert!(matches.iter().any(|m| m == "$head"));
+        assert!(matches.iter().any(|m| m == "$payload"));
+        assert!(matches.iter().any(|m| m == "$ts"));
     }
 
     #[test]
@@ -491,9 +491,9 @@ mod tests {
     fn complete_dollar_name_dot_lists_fields() {
         let helper = make_helper_with_vars();
         let matches = get_completions(&helper, "$head.");
-        assert!(matches.contains(&"$head.hash".to_string()));
-        assert!(matches.contains(&"$head.number".to_string()));
-        assert!(matches.contains(&"$head.nested".to_string()));
+        assert!(matches.iter().any(|m| m == "$head.hash"));
+        assert!(matches.iter().any(|m| m == "$head.number"));
+        assert!(matches.iter().any(|m| m == "$head.nested"));
     }
 
     #[test]
@@ -507,8 +507,16 @@ mod tests {
     fn complete_nested_field() {
         let helper = make_helper_with_vars();
         let matches = get_completions(&helper, "$payload.executionPayload.");
-        assert!(matches.contains(&"$payload.executionPayload.blockHash".to_string()));
-        assert!(matches.contains(&"$payload.executionPayload.stateRoot".to_string()));
+        assert!(
+            matches
+                .iter()
+                .any(|m| m == "$payload.executionPayload.blockHash")
+        );
+        assert!(
+            matches
+                .iter()
+                .any(|m| m == "$payload.executionPayload.stateRoot")
+        );
     }
 
     #[test]

@@ -30,5 +30,5 @@ fn test_ack_decoding() {
 
     assert_eq!(ack.ephemeral_pubkey, expected_ephemeral_key_b);
     assert_eq!(ack.nonce, expected_nonce_b);
-    assert_eq!(ack.version, 4u8);
+    assert_eq!(ack.version, 4);
 }

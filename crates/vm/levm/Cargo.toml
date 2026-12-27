@@ -5,6 +5,8 @@ edition.workspace = true
 authors.workspace = true
 documentation.workspace = true
 license.workspace = true
+description = "Native EVM implementation for the ethrex Ethereum execution client"
+repository.workspace = true
 
 [dependencies]
 ethrex-common = { workspace = true, default-features = false }
@@ -21,21 +23,22 @@ strum = { version = "0.27.1", features = ["derive"] }
 rustc-hash.workspace = true
 rayon = { workspace = true, optional = true }
 
+libssz = { workspace = true }
 
 [features]
-default = []
+default = ["nightly-tco"]
 c-kzg = ["ethrex-common/c-kzg", "ethrex-crypto/c-kzg"]
-eip-8025 = ["ethrex-common/eip-8025"]
 ethereum_foundation_tests = []
 debug = []
 openvm = ["ethrex-common/openvm"]
 perf_opcode_timings = []
+nightly-tco = []
 # zkVM feature stubs — implementations have moved to ethrex-crypto's NativeCrypto/ZkVMCrypto
 sp1 = []
 risc0 = ["c-kzg"]
 zisk = []
 rayon = ["dep:rayon"]
-secp256k1 = ["rayon"]
+secp256k1 = []
 
 [lints.rust]
 unsafe_code = "warn"

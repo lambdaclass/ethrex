@@ -1,0 +1,42 @@
+name: Daily blockchain EF tests in every store mode
+
+# The L1 workflow runs the blockchain EF tests on complete flat key-value tables
+# (the Test job) and, when a pull request touches storage, the blockchain, the VM
+# or the EF tooling, in the other store modes too (ef-tests-store-modes). This runs
+# every mode each night whatever changed, so a change elsewhere that breaks a
+# store read path is caught within a day. See "Store modes" in
+# docs/developers/l1/testing/ef-tests.md.
+on:
+  schedule:
+    - cron: "0 4 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+  CARGO_NET_RETRY: "10"
+
+jobs:
+  store-modes:
+    name: Blockchain EF tests (all store modes)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@v6.1.0
+
+      - name: Free Disk Space
+        uses: $/.github/actions/free-disk
+
+      - name: Setup Rust Environment
+        uses: $/.github/actions/setup-rust
+        with:
+          cache-pool: l1
+
+      - name: Run Blockchain EF tests on complete flat tables
+        run: make -C tooling/ef_tests/blockchain test-levm
+
+      - name: Run Blockchain EF tests in the other store modes
+        run: make -C tooling/ef_tests/blockchain test-store-modes

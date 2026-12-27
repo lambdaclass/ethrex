@@ -104,7 +104,7 @@ impl Database for TestDatabase {
         for acc in self.accounts.values() {
             if acc.info.code_hash == code_hash {
                 return Ok(CodeMetadata {
-                    length: acc.code.bytecode.len() as u64,
+                    length: acc.code.len() as u64,
                 });
             }
         }
@@ -313,8 +313,8 @@ fn fee_token_ratio_cached_between_prepare_and_finalize() {
     let tx = Transaction::EIP1559Transaction(EIP1559Transaction {
         chain_id: 1,
         nonce: 0,
-        max_priority_fee_per_gas: gas_price,
-        max_fee_per_gas: gas_price,
+        max_priority_fee_per_gas: U256::from(gas_price),
+        max_fee_per_gas: U256::from(gas_price),
         gas_limit,
         to: TxKind::Call(to_addr),
         value: U256::zero(),
@@ -352,6 +352,7 @@ fn fee_token_ratio_cached_between_prepare_and_finalize() {
         LevmCallTracer::disabled(),
         VMType::L2(fee_config),
         &NativeCrypto,
+        None,
     )
     .expect("VM creation should succeed");
 

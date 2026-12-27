@@ -1,0 +1,19 @@
+Planted bug for the rlp_decode fuzz target (see .github/workflows/pr-daily_fuzz.yaml).
+Drops the bound check on short RLP strings, so a truncated item such as `0x85 0x01`
+slices past the end of the input and panics. The scheduled job applies this and
+requires a short fuzz run to crash; pull requests only check that it still applies.
+
+Expect: crates/common/rlp/decode.rs
+Expect: out of range for slice
+
+--- a/crates/common/rlp/decode.rs
++++ b/crates/common/rlp/decode.rs
+@@ -379,7 +379,7 @@
+         0..=0x7F => Ok((false, &data[..1], &data[1..])),
+         0x80..=0xB7 => {
+             let length = (first_byte - 0x80) as usize;
+-            if length > MAX_RLP_BYTES || data.len() < length + 1 {
++            if length > MAX_RLP_BYTES {
+                 return Err(RLPDecodeError::InvalidLength);
+             }
+             let payload = &data[1..length + 1];

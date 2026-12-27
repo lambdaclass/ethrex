@@ -20,20 +20,17 @@ env:
 
 jobs:
   detect-changes:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     outputs:
       run_tests: ${{ steps.finish.outputs.run_tests }}
     steps:
-      - uses: actions/checkout@v6
-      - uses: dorny/paths-filter@v4
-        id: filter
-        with:
-          filters: |
-            run_tests:
-              - '!docs/**'
+      - uses: actions/checkout@v6.1.0
+      - uses: $/.github/actions/detect-changes
+        id: changes
       - name: finish
         id: finish
-        run: echo "run_tests=${{ steps.filter.outputs.run_tests }}" >> "$GITHUB_OUTPUT"
+        # Documentation and repository metadata only: no job here builds it.
+        run: echo "run_tests=${{ steps.changes.outputs.inert_only == 'false' }}" >> "$GITHUB_OUTPUT"
       - name: Print result
         run: echo "run_tests=${{ steps.finish.outputs.run_tests }}"
 
@@ -42,13 +39,13 @@ jobs:
     name: Test
     needs: detect-changes
     if: ${{ needs.detect-changes.outputs.run_tests == 'true' && always() }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     steps:
       - name: Checkout sources
-        uses: actions/checkout@v6
+        uses: actions/checkout@v6.1.0
 
       - name: Set up Nix
-        uses: cachix/install-nix-action@v31
+        uses: cachix/install-nix-action@v31.11.3
         with:
           # crates.io 403s any User-Agent containing "curl/", which is what Nix's
           # fetchurl sends by default, breaking crate downloads during the image

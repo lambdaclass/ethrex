@@ -21,20 +21,17 @@ env:
 
 jobs:
   detect-changes:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     outputs:
       run_tests: ${{ steps.finish.outputs.run_tests }}
     steps:
-      - uses: actions/checkout@v6
-      - uses: dorny/paths-filter@v4
-        id: filter
-        with:
-          filters: |
-            run_tests:
-              - '!docs/**'
+      - uses: actions/checkout@v6.1.0
+      - uses: $/.github/actions/detect-changes
+        id: changes
       - name: finish
         id: finish
-        run: echo "run_tests=${{ steps.filter.outputs.run_tests }}" >> "$GITHUB_OUTPUT"
+        # Documentation and repository metadata only: no job here builds it.
+        run: echo "run_tests=${{ steps.changes.outputs.inert_only == 'false' }}" >> "$GITHUB_OUTPUT"
       - name: Print result
         run: echo "run_tests=${{ steps.finish.outputs.run_tests }}"
 
@@ -42,39 +39,42 @@ jobs:
     name: Lint ${{ matrix.backend }} backend
     needs: detect-changes
     if: ${{ needs.detect-changes.outputs.run_tests == 'true' }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     strategy:
       matrix:
         # Note: openvm backend linting is disabled due to a problem in the installation https://github.com/lambdaclass/ethrex/issues/5509
-        backend: ["sp1", "risc0", "zisk"]
+        # Note: risc0 backend linting is temporarily disabled: the c-kzg 2.1.8 floor exceeds the
+        # highest risc0 c-kzg fork tag (v2.1.7-risczero.0), so the guest workspace can't resolve.
+        # Re-add "risc0" once risc0/c-kzg-4844 publishes a >=2.1.8 tag.
+        backend: ["sp1", "zisk"]
     steps:
       - name: Checkout sources
-        uses: actions/checkout@v6
+        uses: actions/checkout@v6.1.0
 
       - name: Free Disk Space
-        uses: ./.github/actions/free-disk
+        uses: $/.github/actions/free-disk
 
       - name: Add Rust Cache
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@v2.9.3
 
       - name: Install RISC0
         if: matrix.backend == 'risc0'
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        uses: ./.github/actions/install-risc0
+        uses: $/.github/actions/install-risc0
 
       - name: Install SP1
         if: matrix.backend == 'sp1'
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        uses: ./.github/actions/install-sp1
+        uses: $/.github/actions/install-sp1
 
       - name: Install ZisK
         if: matrix.backend == 'zisk'
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           SETUP_KEY: none
-        uses: ./.github/actions/install-zisk
+        uses: $/.github/actions/install-zisk
 
       - name: RISC-V OpenVM toolchain install
         if: matrix.backend == 'openvm'
@@ -97,16 +97,30 @@ jobs:
         run: |
           git diff --exit-code -- crates/guest-program/bin/${{ matrix.backend }}/Cargo.lock
 
+      # zkevm_bench is a standalone workspace excluded from the root workspace
+      # (it hard-depends on x86-64-only zisk), so it must be linted explicitly.
+      # --all-targets compiles the smoke test without running it (the test needs
+      # a full guest ELF, which CI skips). --locked doubles as a lockfile check.
+      - name: Clippy zkevm_bench
+        if: matrix.backend == 'zisk'
+        run: |
+          cargo clippy --locked --manifest-path tooling/zkevm_bench/Cargo.toml --all-targets
+
+      - name: Check zkevm_bench Cargo.lock modified but not committed
+        if: matrix.backend == 'zisk'
+        run: |
+          git diff --exit-code -- tooling/zkevm_bench/Cargo.lock
+
   lint_exec:
     name: Lint exec backend
     needs: detect-changes
     if: ${{ needs.detect-changes.outputs.run_tests == 'true' }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     steps:
       - name: Checkout sources
-        uses: actions/checkout@v6
+        uses: actions/checkout@v6.1.0
       - name: Add Rust Cache
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@v2.9.3
 
       - name: Check exec
         run: |
@@ -114,17 +128,20 @@ jobs:
       - name: Clippy exec
         run: |
           cargo clippy -p ethrex-prover --all-targets
+      - name: Test exec
+        run: |
+          cargo test -p ethrex-prover --features l2 --lib
 
   lint_tdx:
     name: Lint tdx backend
     needs: detect-changes
     if: ${{ needs.detect-changes.outputs.run_tests == 'true' }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     steps:
       - name: Checkout sources
-        uses: actions/checkout@v6
+        uses: actions/checkout@v6.1.0
       - name: Add Rust Cache
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@v2.9.3
       - name: Check tdx
         run: |
           cd crates/l2/tee/quote-gen
@@ -138,7 +155,7 @@ jobs:
   all-tests:
     # "Lint" is a required check, don't change the name
     name: Lint
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     needs: [detect-changes, lint_exec, lint_tdx, lint_zk]
     # Make sure this job runs even if the previous jobs failed or were skipped
     if: ${{ needs.detect-changes.outputs.run_tests == 'true' && always() && needs.lint_exec.result != 'skipped' && needs.lint_tdx.result != 'skipped' && needs.lint_zk.result != 'skipped' }}

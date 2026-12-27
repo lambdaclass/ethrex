@@ -1,6 +1,7 @@
 use bytes::Bytes;
 use calldata::encode_calldata;
 use ethereum_types::{H160, H256, U256};
+use ethrex_blockchain::{DEFAULT_BLOB_PRICE_BUMP_PERCENT, DEFAULT_PRICE_BUMP_PERCENT};
 use ethrex_common::types::EIP7702Transaction;
 use ethrex_common::types::FeeTokenTransaction;
 use ethrex_common::types::Fork;
@@ -19,7 +20,7 @@ use ethrex_l2_rpc::{
 };
 use ethrex_rlp::encode::RLPEncode;
 use ethrex_rpc::clients::eth::{EthClient, Overrides, errors::EthClientError};
-use ethrex_rpc::types::block_identifier::{BlockIdentifier, BlockTag};
+use ethrex_rpc::types::block_identifier::{BlockIdentifier, BlockIdentifierOrHash, BlockTag};
 use ethrex_rpc::types::receipt::RpcReceipt;
 use secp256k1::SecretKey;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -154,13 +155,7 @@ pub async fn transfer(
     client: &EthClient,
 ) -> Result<H256, EthClientError> {
     println!("Transferring {amount} from {from:#x} to {to:#x}");
-    let gas_price = client
-        .get_gas_price_with_extra(20)
-        .await?
-        .try_into()
-        .map_err(|_| {
-            EthClientError::InternalError("Failed to convert gas_price to a u64".to_owned())
-        })?;
+    let gas_price = client.get_gas_price_with_extra(20).await?;
 
     let tx = build_generic_tx(
         client,
@@ -337,7 +332,7 @@ pub async fn deposit_erc20(
     from_signer: &Signer,
     eth_client: &EthClient,
 ) -> Result<H256, EthClientError> {
-    println!("Claiming {amount} from bridge to {from:#x}");
+    println!("Depositing {amount} from {from:#x} to bridge");
 
     const DEPOSIT_ERC20_SIGNATURE: &str = "depositERC20(address,address,address,uint256)";
 
@@ -682,13 +677,7 @@ async fn build_create2_deploy_tx(
     overrides: Overrides,
 ) -> Result<GenericTransaction, EthClientError> {
     let calldata = [salt, init_code].concat();
-    let gas_price = eth_client
-        .get_gas_price_with_extra(20)
-        .await?
-        .try_into()
-        .map_err(|_| {
-            EthClientError::InternalError("Failed to convert gas_price to a u64".to_owned())
-        })?;
+    let gas_price = eth_client.get_gas_price_with_extra(20).await?;
 
     build_generic_tx(
         eth_client,
@@ -805,6 +794,24 @@ pub fn get_address_alias(address: Address) -> Address {
 
 const WAIT_TIME_FOR_RECEIPT_SECONDS: u64 = 2;
 
+/// Fee bump applied before resending a transaction that is already pooled at
+/// the same `(sender, nonce)`.
+///
+/// A resend only replaces the pooled transaction if it clears the mempool's
+/// replacement threshold; below it the send is rejected as an underpriced
+/// replacement and the attempt is spent for nothing. Taken from the mempool's
+/// own default so the two cannot drift apart.
+const FEE_BUMP_PERCENT: u64 = DEFAULT_PRICE_BUMP_PERCENT;
+
+/// Fee bump applied when the transaction carries blobs.
+///
+/// Blob sidecars are expensive to re-propagate, so the replacement threshold for
+/// a blob transaction is far higher than for a regular one: ethrex and its peers
+/// require the fee to *double*. Bumping by `FEE_BUMP_PERCENT` here would leave a
+/// batch commitment unable to replace itself for as long as the pooled copy
+/// lives.
+const BLOB_FEE_BUMP_PERCENT: u64 = DEFAULT_BLOB_PRICE_BUMP_PERCENT;
+
 pub async fn send_generic_transaction(
     client: &EthClient,
     generic_tx: GenericTransaction,
@@ -858,15 +865,23 @@ pub async fn send_generic_transaction(
     client.send_raw_transaction(encoded_tx.as_slice()).await
 }
 
+/// Sends a transaction and waits for it to be included, raising its fees if it takes long.
+///
+/// Fails with [`EthClientError::TransactionReverted`] if it was included but reverted.
 pub async fn send_tx_bump_gas_exponential_backoff(
     client: &EthClient,
     mut tx: GenericTransaction,
     signer: &Signer,
 ) -> Result<H256, EthClientError> {
     let mut number_of_retries = 0;
+    let mut previous_fee_bid: Option<FeeBid> = None;
+    // Hash of the most recent attempt the node accepted, so a later failure can
+    // tell "this nonce is gone because our own transaction landed" apart from
+    // "this nonce is gone because something else took it".
+    let mut last_accepted_hash: Option<H256> = None;
 
     'outer: while number_of_retries < client.max_number_of_retries {
-        if let Some(max_fee_per_gas) = client.maximum_allowed_max_fee_per_gas {
+        if let Some(max_fee_per_gas) = client.maximum_allowed_max_fee_per_gas.map(U256::from) {
             let (Some(tx_max_fee), Some(tx_max_priority_fee)) =
                 (&mut tx.max_fee_per_gas, &mut tx.max_priority_fee_per_gas)
             else {
@@ -900,6 +915,22 @@ pub async fn send_tx_bump_gas_exponential_backoff(
                 "max_fee_per_blob_gas exceeds the allowed limit, adjusting it to {max_fee_per_blob_gas}"
             );
         }
+
+        // The clamps above can cancel out the bump applied at the end of the
+        // previous iteration. When that happens the bid is identical to one the
+        // mempool already rejected, so every remaining attempt would be spent
+        // re-sending the same transaction; stop with the reason instead.
+        let current_fee_bid = fee_bid(&tx);
+        if previous_fee_bid.as_ref() == Some(&current_fee_bid) {
+            return Err(EthClientError::Custom(format!(
+                "Cannot raise transaction fees any further after {number_of_retries} attempt(s): \
+                 the bump is capped by maximum_allowed_max_fee_per_gas / \
+                 maximum_allowed_max_fee_per_blob_gas, so a replacement would keep being \
+                 rejected as underpriced"
+            )));
+        }
+        previous_fee_bid = Some(current_fee_bid);
+
         let Ok(tx_hash) = send_generic_transaction(client, tx.clone(), signer)
             .await
             .inspect_err(|e| {
@@ -909,10 +940,41 @@ pub async fn send_tx_bump_gas_exponential_backoff(
                 );
             })
         else {
-            bump_gas_generic_tx(&mut tx, 30);
+            // Once the account has moved past this transaction's nonce, no fee
+            // is high enough to get it included: every remaining attempt fails
+            // the same way and the caller is told "max retries reached", which
+            // hides the real reason. Ask the chain rather than parse the
+            // rejection text, so this holds whatever wording the node uses.
+            if let Some(tx_nonce) = tx.nonce
+                && let Ok(account_nonce) = client
+                    .get_nonce(tx.from, BlockIdentifier::Tag(BlockTag::Latest))
+                    .await
+                && tx_nonce < account_nonce
+            {
+                // The nonce being consumed does not by itself mean this send
+                // failed: an earlier attempt of ours may have been mined while
+                // we were resending. Report success in that case rather than an
+                // error for a transaction that is on chain.
+                if let Some(hash) = last_accepted_hash
+                    && let Ok(Some(receipt)) = client.get_transaction_receipt(hash).await
+                {
+                    warn!(
+                        "Transaction {hash:#x} was already included; the last send failed because its nonce {tx_nonce} is now below the account nonce {account_nonce}"
+                    );
+                    return hash_if_succeeded(hash, &receipt);
+                }
+                warn!(
+                    "Transaction nonce {tx_nonce} is below the account nonce {account_nonce}; giving up instead of retrying"
+                );
+                return Err(EthClientError::UnreachableNonce);
+            }
+
+            bump_gas_generic_tx(&mut tx);
             number_of_retries += 1;
             continue;
         };
+
+        last_accepted_hash = Some(tx_hash);
 
         if number_of_retries > 0 {
             warn!(
@@ -921,8 +983,6 @@ pub async fn send_tx_bump_gas_exponential_backoff(
             );
         }
 
-        let mut receipt = client.get_transaction_receipt(tx_hash).await?;
-
         let mut attempt = 1;
 
         #[allow(clippy::as_conversions)]
@@ -930,11 +990,15 @@ pub async fn send_tx_bump_gas_exponential_backoff(
             .backoff_factor
             .pow(number_of_retries as u32)
             .clamp(client.min_retry_delay, client.max_retry_delay);
-        while receipt.is_none() {
+        let receipt = loop {
+            if let Some(receipt) = client.get_transaction_receipt(tx_hash).await? {
+                break receipt;
+            }
+
             if attempt >= (attempts_to_wait_in_seconds / WAIT_TIME_FOR_RECEIPT_SECONDS) {
                 // We waited long enough for the receipt but did not find it, bump gas
                 // and go to the next one.
-                bump_gas_generic_tx(&mut tx, 30);
+                bump_gas_generic_tx(&mut tx);
 
                 number_of_retries += 1;
                 continue 'outer;
@@ -946,29 +1010,73 @@ pub async fn send_tx_bump_gas_exponential_backoff(
                 WAIT_TIME_FOR_RECEIPT_SECONDS,
             ))
             .await;
+        };
 
-            receipt = client.get_transaction_receipt(tx_hash).await?;
-        }
-
-        return Ok(tx_hash);
+        return hash_if_succeeded(tx_hash, &receipt);
     }
 
     Err(EthClientError::TimeoutError)
 }
 
-fn bump_gas_generic_tx(tx: &mut GenericTransaction, bump_percentage: u64) {
+/// A transaction that reverts is included too, and has a receipt that says so.
+fn hash_if_succeeded(tx_hash: H256, receipt: &RpcReceipt) -> Result<H256, EthClientError> {
+    if !receipt.receipt.status {
+        return Err(EthClientError::TransactionReverted(tx_hash));
+    }
+    Ok(tx_hash)
+}
+
+/// Raises every fee dimension of `tx` so that a resend can replace whatever is
+/// already pooled at the same `(sender, nonce)`.
+///
+/// Blob-carrying transactions are bumped by `BLOB_FEE_BUMP_PERCENT` on all
+/// dimensions, not just on the blob fee: a mempool that requires a doubled blob
+/// fee requires the same of the fee cap and the tip, and a replacement has to
+/// clear every dimension at once.
+fn bump_gas_generic_tx(tx: &mut GenericTransaction) {
+    let bump_percentage = if tx.max_fee_per_blob_gas.is_some() {
+        BLOB_FEE_BUMP_PERCENT
+    } else {
+        FEE_BUMP_PERCENT
+    };
+
     if let (Some(max_fee_per_gas), Some(max_priority_fee_per_gas)) =
         (&mut tx.max_fee_per_gas, &mut tx.max_priority_fee_per_gas)
     {
-        *max_fee_per_gas = (*max_fee_per_gas * (100 + bump_percentage)) / 100;
-        *max_priority_fee_per_gas = (*max_priority_fee_per_gas * (100 + bump_percentage)) / 100;
+        *max_fee_per_gas = bump_u256(*max_fee_per_gas, bump_percentage);
+        *max_priority_fee_per_gas = bump_u256(*max_priority_fee_per_gas, bump_percentage);
     }
     if let Some(max_fee_per_blob_gas) = &mut tx.max_fee_per_blob_gas {
-        let factor = 1 + (bump_percentage / 100) * 10;
-        *max_fee_per_blob_gas = max_fee_per_blob_gas
-            .saturating_mul(U256::from(factor))
-            .div(10);
+        *max_fee_per_blob_gas = bump_u256(*max_fee_per_blob_gas, bump_percentage);
     }
+}
+
+/// `value` raised by `bump_percent`.
+///
+/// Adds the increment to `value` instead of scaling `value` by
+/// `100 + bump_percent`: the latter saturates the *product*, and dividing a
+/// saturated product by 100 lands below where it started, so a fee near
+/// `U256::MAX` would be bumped downwards. Adding keeps the result monotonic, and
+/// the `+ 1` guarantees a strict increase where the percentage rounds to zero
+/// (a fee under `100 / bump_percent` wei), which a mempool comparing
+/// `new > pooled` would otherwise reject as an underpriced replacement.
+fn bump_u256(value: U256, bump_percent: u64) -> U256 {
+    let increment = value
+        .saturating_mul(U256::from(bump_percent))
+        .div(U256::from(100));
+    value.saturating_add(increment.max(U256::one()))
+}
+
+/// The fee dimensions a mempool compares when deciding whether a resend
+/// replaces the transaction pooled at the same `(sender, nonce)`.
+type FeeBid = (Option<U256>, Option<U256>, Option<U256>);
+
+fn fee_bid(tx: &GenericTransaction) -> FeeBid {
+    (
+        tx.max_fee_per_gas,
+        tx.max_priority_fee_per_gas,
+        tx.max_fee_per_blob_gas,
+    )
 }
 
 /// Build a GenericTransaction with the given parameters.
@@ -990,7 +1098,7 @@ pub async fn build_generic_tx(
         | TxType::EIP7702
         | TxType::Privileged
         | TxType::FeeToken => {}
-        TxType::EIP2930 | TxType::Legacy => {
+        TxType::EIP2930 | TxType::Legacy | TxType::Frame => {
             return Err(EthClientError::Custom(
                 "Unsupported tx type in build_generic_tx".to_owned(),
             ));
@@ -1032,17 +1140,42 @@ pub async fn build_generic_tx(
         authorization_list: overrides.authorization_list,
         ..Default::default()
     };
-    tx.gas_price = U256::from(tx.max_fee_per_gas.unwrap_or_default());
+    tx.gas_price = tx.max_fee_per_gas.unwrap_or_default();
     if let Some(blobs_bundle) = &overrides.blobs_bundle {
         tx.blob_versioned_hashes = blobs_bundle.generate_versioned_hashes();
         add_blobs_to_generic_tx(&mut tx, blobs_bundle);
     }
     tx.gas = Some(match overrides.gas_limit {
         Some(gas) => gas,
-        None => client.estimate_gas(tx.clone()).await?,
+        // `eth_estimateGas` answers what the transaction needs against the state it was
+        // asked about. By the time this transaction is mined that state has moved, so the
+        // estimate is a floor, not a safe limit: a cross-chain commitment in particular is
+        // built against one head and included against another. Headroom belongs here, in
+        // the sender, rather than in the estimator — an estimator that pads cannot be asked
+        // for the minimum, while a sender that pads costs nothing extra, since unused gas is
+        // not charged. This mirrors what wallets do (geth's estimator comments cite a 20-25%
+        // bump) and restores the slack every caller here previously got for free from the
+        // estimator's own 1.5% tolerance.
+        None => estimate_gas_with_headroom(client, tx.clone()).await?,
     });
 
     Ok(tx)
+}
+
+/// Fraction of the estimate added as headroom before submission. Unused gas is refunded,
+/// so the only cost is a larger up-front balance requirement.
+const GAS_LIMIT_HEADROOM_PERCENT: u64 = 20;
+
+async fn estimate_gas_with_headroom(
+    client: &EthClient,
+    tx: GenericTransaction,
+) -> Result<u64, EthClientError> {
+    let estimate = client.estimate_gas(tx).await?;
+    Ok(estimate.saturating_add(
+        estimate
+            .saturating_mul(GAS_LIMIT_HEADROOM_PERCENT)
+            .saturating_div(100),
+    ))
 }
 
 pub fn add_blobs_to_generic_tx(tx: &mut GenericTransaction, bundle: &BlobsBundle) {
@@ -1068,30 +1201,24 @@ async fn get_nonce_from_overrides_or_rpc(
 
 async fn get_fee_from_override_or_get_gas_price(
     client: &EthClient,
-    maybe_gas_fee: Option<u64>,
-) -> Result<u64, EthClientError> {
+    maybe_gas_fee: Option<U256>,
+) -> Result<U256, EthClientError> {
     if let Some(gas_fee) = maybe_gas_fee {
         return Ok(gas_fee);
     }
-    client
-        .get_gas_price()
-        .await?
-        .try_into()
-        .map_err(|_| EthClientError::Custom("Failed to get gas for fee".to_owned()))
+    client.get_gas_price().await
 }
 
 async fn priority_fee_from_override_or_rpc(
     client: &EthClient,
-    maybe_priority_fee: Option<u64>,
-) -> Result<u64, EthClientError> {
+    maybe_priority_fee: Option<U256>,
+) -> Result<U256, EthClientError> {
     if let Some(priority_fee) = maybe_priority_fee {
         return Ok(priority_fee);
     }
 
-    if let Ok(priority_fee) = client.get_max_priority_fee().await
-        && let Ok(priority_fee_u64) = priority_fee.try_into()
-    {
-        return Ok(priority_fee_u64);
+    if let Ok(priority_fee) = client.get_max_priority_fee().await {
+        return Ok(priority_fee);
     }
 
     get_fee_from_override_or_get_gas_price(client, None).await
@@ -1128,6 +1255,99 @@ pub async fn get_last_committed_batch(
     on_chain_proposer_address: Address,
 ) -> Result<u64, EthClientError> {
     _call_u64_variable(client, b"lastCommittedBatch()", on_chain_proposer_address).await
+}
+
+/// The last batch committed on L1, as the OnChainProposer has it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LastCommittedBatch {
+    pub number: u64,
+    pub state_root: H256,
+    /// Hash of the batch's last block. The contract has zero for batch 0, the genesis state.
+    pub last_block_hash: H256,
+}
+
+/// Gets the last committed batch along with what was committed for it.
+///
+/// Both are read at the same L1 block: batches can be reverted, and committed again with
+/// other blocks, in between two reads of the latest one. The block is given by its hash, because
+/// the one with its number can change too, or be another one on another node.
+pub async fn get_last_committed_batch_commitment(
+    client: &EthClient,
+    on_chain_proposer_address: Address,
+) -> Result<LastCommittedBatch, EthClientError> {
+    let latest_block = client
+        .get_block_by_number(BlockIdentifier::Tag(BlockTag::Latest), false)
+        .await?;
+    let block = BlockIdentifierOrHash::Hash(latest_block.hash);
+
+    let number = client
+        .call(
+            on_chain_proposer_address,
+            encode_calldata("lastCommittedBatch()", &[])?.into(),
+            Overrides {
+                block: Some(block.clone()),
+                ..Default::default()
+            },
+        )
+        .await?;
+    let number = U256::from_str_radix(number.trim_start_matches("0x"), 16)?
+        .try_into()
+        .map_err(|_| {
+            EthClientError::Custom(format!("Last committed batch {number} is not a u64"))
+        })?;
+
+    let commitment =
+        call_batch_commitments(client, on_chain_proposer_address, number, Some(block)).await?;
+    Ok(LastCommittedBatch {
+        number,
+        state_root: H256(batch_commitment_field(&commitment, 0)?),
+        last_block_hash: H256(batch_commitment_field(&commitment, 4)?),
+    })
+}
+
+pub async fn get_native_rollup_block_number(
+    client: &EthClient,
+    contract_address: Address,
+) -> Result<u64, EthClientError> {
+    _call_native_rollup_variable(client, b"blockNumber()", contract_address).await
+}
+
+/// The number of the last L2 block that is settled in the last finalized L1 block, so that no L1
+/// reorg can make the rollup ask for it again. 0 if the finalized chain does not have the contract
+/// yet.
+pub async fn get_native_rollup_finalized_block_number(
+    client: &EthClient,
+    contract_address: Address,
+) -> Result<u64, EthClientError> {
+    let finalized = BlockIdentifier::Tag(BlockTag::Finalized);
+    let settled = _call_u64_variable_at(client, b"blockNumber()", contract_address, finalized);
+    Ok(settled.await?.unwrap_or_default())
+}
+
+/// The L1 block that has the rollup contract, by the last finalized L1 block, so that no L1 reorg
+/// can move the deployment to another one. `None` if the finalized chain does not have the
+/// contract yet.
+pub async fn get_native_rollup_finalized_deployment_block(
+    client: &EthClient,
+    contract_address: Address,
+) -> Result<Option<u64>, EthClientError> {
+    let finalized = BlockIdentifier::Tag(BlockTag::Finalized);
+    _call_u64_variable_at(client, b"lastFetchedL1Block()", contract_address, finalized).await
+}
+
+/// The chain id that `NativeRollup.advance()` requires of every L2 block.
+pub async fn get_native_rollup_chain_id(
+    client: &EthClient,
+    contract_address: Address,
+) -> Result<u64, EthClientError> {
+    _call_native_rollup_variable(client, b"chainId()", contract_address).await
+}
+
+pub async fn get_native_rollup_l1_message_index(
+    client: &EthClient,
+    contract_address: Address,
+) -> Result<u64, EthClientError> {
+    _call_native_rollup_variable(client, b"l1MessageIndex()", contract_address).await
 }
 
 pub async fn get_last_verified_batch(
@@ -1188,40 +1408,57 @@ pub async fn get_batch_commit_hash(
     on_chain_proposer_address: Address,
     batch_number: u64,
 ) -> Result<[u8; 32], EthClientError> {
-    // batchCommitments(uint256) returns the BatchCommitmentInfo struct
-    // The auto-generated getter returns: (newStateRoot, blobKZGVersionedHash,
-    // processedPrivilegedTransactionsRollingHash, withdrawalsLogsMerkleRoot, lastBlockHash,
-    // nonPrivilegedTransactions, commitHash) - arrays are not included
+    let commitment =
+        call_batch_commitments(client, on_chain_proposer_address, batch_number, None).await?;
+    batch_commitment_field(&commitment, 6)
+}
+
+/// Calls the getter of the batchCommitments mapping, at the latest L1 block if none is given.
+///
+/// It returns the fields of the BatchCommitmentInfo struct that aren't arrays: (newStateRoot,
+/// blobKZGVersionedHash, processedPrivilegedTransactionsRollingHash, withdrawalsLogsMerkleRoot,
+/// lastBlockHash, nonPrivilegedTransactions, commitHash).
+async fn call_batch_commitments(
+    client: &EthClient,
+    on_chain_proposer_address: Address,
+    batch_number: u64,
+    block: Option<BlockIdentifierOrHash>,
+) -> Result<String, EthClientError> {
     let values = vec![Value::Uint(U256::from(batch_number))];
     let calldata = encode_calldata("batchCommitments(uint256)", &values)?;
 
-    let response = client
+    client
         .call(
             on_chain_proposer_address,
             calldata.into(),
-            Default::default(),
+            Overrides {
+                block,
+                ..Default::default()
+            },
         )
-        .await?;
+        .await
+}
 
-    // The response contains multiple 32-byte values. commitHash is at index 6 (7th value).
-    // Each value is 32 bytes (64 hex chars), so commitHash starts at offset 6*64 = 384
-    let hex = response.strip_prefix("0x").ok_or(EthClientError::Custom(
-        "Couldn't strip '0x' prefix from response".to_owned(),
-    ))?;
+/// Decodes the field at the given index, 32 bytes long as all of them, from what
+/// [`call_batch_commitments`] returns.
+fn batch_commitment_field(commitment: &str, index: usize) -> Result<[u8; 32], EthClientError> {
+    const FIELD_HEX_LEN: usize = 64;
 
-    // commitHash is the 7th field (index 6), at offset 6*64 = 384, length 64
-    let commit_hash_hex = hex.get(384..448).ok_or(EthClientError::Custom(
-        "Response too short to contain commitHash".to_owned(),
-    ))?;
-
-    let bytes = hex::decode(commit_hash_hex)
-        .map_err(|e| EthClientError::Custom(format!("Failed to decode commit hash hex: {e}")))?;
-
-    let arr: [u8; 32] = bytes.try_into().map_err(|_| {
-        EthClientError::Custom("Failed to convert commit hash bytes to [u8; 32]".to_owned())
+    let field = commitment
+        .strip_prefix("0x")
+        .and_then(|fields| fields.get(index * FIELD_HEX_LEN..(index + 1) * FIELD_HEX_LEN))
+        .ok_or_else(|| {
+            EthClientError::Custom(format!(
+                "Batch commitment without field {index}: {commitment}"
+            ))
+        })?;
+    let mut bytes = [0; 32];
+    hex::decode_to_slice(field, &mut bytes).map_err(|e| {
+        EthClientError::Custom(format!(
+            "Failed to decode batch commitment field {index}: {e}"
+        ))
     })?;
-
-    Ok(arr)
+    Ok(bytes)
 }
 
 /// Gets the verification key from the verificationKeys(commitHash, verifierId) mapping.
@@ -1333,32 +1570,95 @@ async fn _generic_call(
     selector: &[u8],
     contract_address: Address,
 ) -> Result<String, EthClientError> {
+    let latest = BlockIdentifier::Tag(BlockTag::Latest);
+    _generic_call_at(client, selector, contract_address, latest).await
+}
+
+async fn _generic_call_at(
+    client: &EthClient,
+    selector: &[u8],
+    contract_address: Address,
+    block: BlockIdentifier,
+) -> Result<String, EthClientError> {
     let selector = keccak(selector)
         .as_bytes()
         .get(..4)
         .ok_or(EthClientError::Custom("Failed to get selector.".to_owned()))?
         .to_vec();
     let hex_string = client
-        .call(contract_address, selector.into(), Overrides::default())
+        .call(
+            contract_address,
+            selector.into(),
+            Overrides {
+                block: Some(BlockIdentifierOrHash::Identifier(block)),
+                ..Default::default()
+            },
+        )
         .await?;
 
     Ok(hex_string)
 }
 
+/// The value of a `uint256` variable of a contract, or 0 if there is no contract at the address.
 async fn _call_u64_variable(
     client: &EthClient,
     selector: &[u8],
     contract_address: Address,
 ) -> Result<u64, EthClientError> {
-    let hex_string = _generic_call(client, selector, contract_address).await?;
+    let latest = BlockIdentifier::Tag(BlockTag::Latest);
+    let value = _call_u64_variable_at(client, selector, contract_address, latest).await?;
+    Ok(value.unwrap_or_default())
+}
 
-    let value = U256::from_str_radix(hex_string.trim_start_matches("0x"), 16)?
-        .try_into()
-        .map_err(|_| {
-            EthClientError::Custom("Failed to convert from_hex_string_to_u256()".to_owned())
-        })?;
+/// The value of a `uint256` variable of the native rollup contract. Fails if there is no contract at
+/// the address.
+async fn _call_native_rollup_variable(
+    client: &EthClient,
+    selector: &[u8],
+    contract_address: Address,
+) -> Result<u64, EthClientError> {
+    let latest = BlockIdentifier::Tag(BlockTag::Latest);
+    _call_u64_variable_at(client, selector, contract_address, latest)
+        .await?
+        .ok_or_else(|| {
+            EthClientError::Custom(format!(
+                "there is no native rollup contract at {contract_address:#x}"
+            ))
+        })
+}
 
-    Ok(value)
+/// The value of a `uint256` variable of a contract in `block`. `None` if the block does not have the
+/// contract: a call to an address without code succeeds, and returns nothing.
+async fn _call_u64_variable_at(
+    client: &EthClient,
+    selector: &[u8],
+    contract_address: Address,
+    block: BlockIdentifier,
+) -> Result<Option<u64>, EthClientError> {
+    let return_data = _generic_call_at(client, selector, contract_address, block).await?;
+    if return_data == "0x" {
+        return Ok(None);
+    }
+    parse_u64_variable(&return_data).map(Some)
+}
+
+/// Decodes the return data of a call that returns one `uint256`, which is a word of 32 bytes. Any
+/// other length is no value of the contract, but a reply that was cut or made up.
+fn parse_u64_variable(return_data: &str) -> Result<u64, EthClientError> {
+    let mut word = [0; 32];
+    let digits = return_data.strip_prefix("0x").ok_or_else(|| {
+        EthClientError::Custom("the return data of the call does not start with 0x".to_owned())
+    })?;
+    hex::decode_to_slice(digits, &mut word).map_err(|e| {
+        EthClientError::Custom(format!(
+            "the call has to return a 32-byte word, and returned {} hex digits: {e}",
+            digits.len()
+        ))
+    })?;
+    let value = U256::from_big_endian(&word);
+    value.try_into().map_err(|_| {
+        EthClientError::Custom(format!("the call returned {value}, which is over 64 bits"))
+    })
 }
 
 async fn _call_address_variable(
@@ -1473,4 +1773,358 @@ pub async fn wait_for_l2_deposit_receipt(
         .ok_or_else(|| EthClientError::Custom("Empty transaction hash".to_owned()))?;
 
     wait_for_transaction_receipt(l2_deposit_tx_hash, l2_client, 10000).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ethrex_common::types::{
+        EIP4844Transaction, GenericTransactionError, PrivilegedL2Transaction,
+    };
+    use ethrex_rpc::test_utils::spawn_fixed_result_server;
+
+    /// Mempool replacement thresholds these bumps have to clear, read from the
+    /// mempool's own defaults so a change on either side is caught here.
+    const MEMPOOL_PRICE_BUMP_PERCENT: u64 = DEFAULT_PRICE_BUMP_PERCENT;
+    const MEMPOOL_BLOB_PRICE_BUMP_PERCENT: u64 = DEFAULT_BLOB_PRICE_BUMP_PERCENT;
+
+    /// The `uint256` that a contract returns is a word of 32 bytes. Return data of any other length
+    /// has no value, and neither has a word over 64 bits.
+    #[test]
+    #[allow(clippy::unwrap_used, clippy::indexing_slicing)]
+    fn u64_variable_is_one_abi_word() {
+        for value in [0, 1, 0x1234, u64::MAX - 1, u64::MAX] {
+            let word = format!("0x{value:064x}");
+            assert_eq!(parse_u64_variable(&word).unwrap(), value);
+            assert_eq!(
+                parse_u64_variable(&word.to_uppercase().replace('X', "x")).unwrap(),
+                value
+            );
+        }
+        let word = format!("{:064x}", 0x1234);
+        let over_64_bits = U256::from(u64::MAX) + 1;
+        for return_data in [
+            String::new(),
+            "0x".to_owned(),
+            "0x0".to_owned(),
+            "0x01".to_owned(),
+            "0x1234".to_owned(),
+            // An odd number of digits.
+            "0x123".to_owned(),
+            format!("0x{}", &word[1..]),
+            format!("0x0{word}"),
+            // 31, 33 and 64 bytes.
+            format!("0x{}", &word[2..]),
+            format!("0x00{word}"),
+            format!("0x{word}{word}"),
+            // 32 bytes that are not in hex, or not after one 0x.
+            format!("0x{}zz", &word[2..]),
+            format!("0x{}", " ".repeat(64)),
+            word.clone(),
+            format!("0x0x{}", &word[2..]),
+            format!("0x{over_64_bits:064x}"),
+            format!("0x01{}", &word[2..]),
+            format!("{:#066x}", U256::MAX),
+        ] {
+            let result = parse_u64_variable(&return_data);
+            assert!(
+                matches!(result, Err(EthClientError::Custom(_))),
+                "{return_data}: {result:?}"
+            );
+        }
+    }
+
+    /// The mempool admits a replacement when the new bid is at least the pooled
+    /// bid raised by `bump_percent`, rounded down. Mirrors `is_bumped_u256`.
+    fn clears_threshold(pooled: U256, new: U256, bump_percent: u64) -> bool {
+        new >= pooled * U256::from(100 + bump_percent) / U256::from(100)
+    }
+
+    fn regular_tx() -> GenericTransaction {
+        GenericTransaction {
+            max_fee_per_gas: Some(U256::from(1_000_000_000u64)),
+            max_priority_fee_per_gas: Some(U256::from(1_000_000_000u64)),
+            ..Default::default()
+        }
+    }
+
+    fn blob_tx() -> GenericTransaction {
+        GenericTransaction {
+            max_fee_per_gas: Some(U256::from(1_000_000_000u64)),
+            max_priority_fee_per_gas: Some(U256::from(1_000_000_000u64)),
+            max_fee_per_blob_gas: Some(U256::from(1_000_000_000u64)),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn bump_raises_a_regular_tx_above_the_replacement_threshold() {
+        let pooled = regular_tx();
+        let mut resend = pooled.clone();
+        bump_gas_generic_tx(&mut resend);
+
+        for (pooled_fee, new_fee) in [
+            (pooled.max_fee_per_gas, resend.max_fee_per_gas),
+            (
+                pooled.max_priority_fee_per_gas,
+                resend.max_priority_fee_per_gas,
+            ),
+        ] {
+            assert!(clears_threshold(
+                pooled_fee.unwrap(),
+                new_fee.unwrap(),
+                MEMPOOL_PRICE_BUMP_PERCENT,
+            ));
+        }
+    }
+
+    #[test]
+    fn bump_raises_every_blob_tx_dimension_above_the_blob_threshold() {
+        // Regression test. The blob fee used to be computed as
+        // `1 + (bump / 100) * 10` and then divided by 10, which for the only
+        // bump the callers passed (30) evaluated to `* 1 / 10`: every retry
+        // *lowered* the blob fee by 90%, so a batch commitment could never
+        // replace its own pooled copy.
+        let pooled = blob_tx();
+        let mut resend = pooled.clone();
+        bump_gas_generic_tx(&mut resend);
+
+        assert!(clears_threshold(
+            pooled.max_fee_per_blob_gas.unwrap(),
+            resend.max_fee_per_blob_gas.unwrap(),
+            MEMPOOL_BLOB_PRICE_BUMP_PERCENT,
+        ));
+        // A blob replacement must clear the same threshold on the fee cap and
+        // the tip, not only on the blob fee.
+        assert!(clears_threshold(
+            pooled.max_fee_per_gas.unwrap(),
+            resend.max_fee_per_gas.unwrap(),
+            MEMPOOL_BLOB_PRICE_BUMP_PERCENT,
+        ));
+        assert!(clears_threshold(
+            pooled.max_priority_fee_per_gas.unwrap(),
+            resend.max_priority_fee_per_gas.unwrap(),
+            MEMPOOL_BLOB_PRICE_BUMP_PERCENT,
+        ));
+    }
+
+    #[test]
+    fn blob_fee_never_decreases() {
+        let mut tx = blob_tx();
+        let mut previous = tx.max_fee_per_blob_gas.unwrap();
+        for _ in 0..10 {
+            bump_gas_generic_tx(&mut tx);
+            let current = tx.max_fee_per_blob_gas.unwrap();
+            assert!(
+                current > previous,
+                "blob fee went from {previous} to {current}"
+            );
+            previous = current;
+        }
+    }
+
+    #[test]
+    fn bump_saturates_upwards_on_absurd_fees() {
+        // A fee this large cannot be raised, but it must never come back
+        // *lower*: scaling by `100 + bump` saturates the product and dividing
+        // that by 100 lands two orders of magnitude below the input, which is a
+        // fee cut dressed up as a bump.
+        let mut tx = GenericTransaction {
+            max_fee_per_gas: Some(U256::MAX),
+            max_priority_fee_per_gas: Some(U256::MAX),
+            max_fee_per_blob_gas: Some(U256::MAX),
+            ..Default::default()
+        };
+        bump_gas_generic_tx(&mut tx);
+        assert_eq!(tx.max_fee_per_gas, Some(U256::MAX));
+        assert_eq!(tx.max_priority_fee_per_gas, Some(U256::MAX));
+        assert_eq!(tx.max_fee_per_blob_gas, Some(U256::MAX));
+
+        // Just below saturation the bump still has to move upwards.
+        let mut tx = GenericTransaction {
+            max_fee_per_gas: Some(U256::MAX / U256::from(2)),
+            max_priority_fee_per_gas: Some(U256::MAX / U256::from(2)),
+            max_fee_per_blob_gas: Some(U256::MAX / U256::from(2)),
+            ..Default::default()
+        };
+        bump_gas_generic_tx(&mut tx);
+        assert!(tx.max_fee_per_gas.unwrap() > U256::MAX / U256::from(2));
+        assert!(tx.max_fee_per_blob_gas.unwrap() > U256::MAX / U256::from(2));
+    }
+
+    #[test]
+    fn bump_strictly_increases_tiny_fees() {
+        // With a percentage alone the increment floors to zero below
+        // `100 / bump_percent` wei, so the "bumped" transaction would carry the
+        // pooled transaction's exact fee and be rejected as an underpriced
+        // replacement. Every dimension must move by at least one wei.
+        for fee in [1u64, 2, 9, 99] {
+            let mut tx = GenericTransaction {
+                max_fee_per_gas: Some(U256::from(fee)),
+                max_priority_fee_per_gas: Some(U256::from(fee)),
+                max_fee_per_blob_gas: Some(U256::from(fee)),
+                ..Default::default()
+            };
+            bump_gas_generic_tx(&mut tx);
+            assert!(
+                tx.max_fee_per_gas.unwrap() > U256::from(fee),
+                "fee cap did not move for {fee} wei"
+            );
+            assert!(
+                tx.max_priority_fee_per_gas.unwrap() > U256::from(fee),
+                "tip did not move for {fee} wei"
+            );
+            assert!(
+                tx.max_fee_per_blob_gas.unwrap() > U256::from(fee),
+                "blob fee did not move for {fee} wei"
+            );
+        }
+    }
+
+    #[test]
+    fn fee_bid_detects_a_bid_the_mempool_already_saw() {
+        let tx = blob_tx();
+        let mut bumped = tx.clone();
+        bump_gas_generic_tx(&mut bumped);
+        assert_ne!(fee_bid(&tx), fee_bid(&bumped));
+        assert_eq!(fee_bid(&tx), fee_bid(&tx.clone()));
+    }
+
+    #[test]
+    fn the_previous_blob_formula_fails_the_same_checks() {
+        // Keeps the two tests above honest: they must reject the formula that
+        // shipped before this fix, not merely accept the new one. Evaluated for
+        // the bump both call sites passed (30), the old expression collapsed to
+        // `fee * 1 / 10`.
+        let pooled = U256::from(1_000_000_000u64);
+        let shipped_bump: u64 = 30;
+        let old_factor = 1 + (shipped_bump / 100) * 10;
+        let old_result = pooled
+            .saturating_mul(U256::from(old_factor))
+            .div(U256::from(10));
+
+        assert!(
+            old_result < pooled,
+            "the old formula lowered the blob fee: {pooled} -> {old_result}"
+        );
+        assert!(!clears_threshold(
+            pooled,
+            old_result,
+            MEMPOOL_BLOB_PRICE_BUMP_PERCENT,
+        ));
+        // It did not even clear the regular threshold it was presumably aiming at.
+        assert!(!clears_threshold(
+            pooled,
+            old_result,
+            MEMPOOL_PRICE_BUMP_PERCENT,
+        ));
+    }
+
+    /// Builds a transaction of type `tx_type` for a node whose gas price and priority fee are
+    /// `node_gas_price` and `node_priority_fee`, with the fees of `overrides`.
+    async fn build_tx(
+        tx_type: TxType,
+        node_gas_price: U256,
+        node_priority_fee: U256,
+        overrides: Overrides,
+    ) -> GenericTransaction {
+        let url = spawn_fixed_result_server(&[
+            ("eth_gasPrice", format!("{node_gas_price:#x}").into()),
+            (
+                "eth_maxPriorityFeePerGas",
+                format!("{node_priority_fee:#x}").into(),
+            ),
+            ("eth_estimateGas", "0x5208".into()),
+        ])
+        .await;
+        build_generic_tx(
+            &EthClient::new(url).unwrap(),
+            tx_type,
+            Address::repeat_byte(0x11),
+            Address::repeat_byte(0x22),
+            Bytes::new(),
+            Overrides {
+                chain_id: Some(1),
+                nonce: Some(0),
+                fee_token: (tx_type == TxType::FeeToken).then_some(Address::repeat_byte(0x33)),
+                authorization_list: (tx_type == TxType::EIP7702).then(Vec::new),
+                ..overrides
+            },
+        )
+        .await
+        .unwrap()
+    }
+
+    /// The fee cap and the tip of `tx` once converted to its own transaction type.
+    fn typed_fees(tx: GenericTransaction) -> Result<(U256, U256), GenericTransactionError> {
+        Ok(match tx.r#type {
+            TxType::EIP1559 => {
+                let tx = EIP1559Transaction::try_from(tx)?;
+                (tx.max_fee_per_gas, tx.max_priority_fee_per_gas)
+            }
+            TxType::EIP4844 => {
+                let tx = EIP4844Transaction::try_from(tx)?;
+                (tx.max_fee_per_gas, tx.max_priority_fee_per_gas)
+            }
+            TxType::EIP7702 => {
+                let tx = EIP7702Transaction::try_from(tx)?;
+                (tx.max_fee_per_gas, tx.max_priority_fee_per_gas)
+            }
+            TxType::FeeToken => {
+                let tx = FeeTokenTransaction::try_from(tx)?;
+                (
+                    tx.max_fee_per_gas.into(),
+                    tx.max_priority_fee_per_gas.into(),
+                )
+            }
+            TxType::Privileged => {
+                let tx = PrivilegedL2Transaction::try_from(tx)?;
+                (
+                    tx.max_fee_per_gas.into(),
+                    tx.max_priority_fee_per_gas.into(),
+                )
+            }
+            other => return Err(GenericTransactionError::InvalidTxType(other)),
+        })
+    }
+
+    /// Fees above `u64::MAX` reach EIP-1559, EIP-4844 and EIP-7702 transactions whole, both
+    /// the ones the node suggests and the ones a caller sets.
+    #[tokio::test]
+    async fn fees_above_u64_reach_the_transaction() {
+        let gas_price = U256::from(u64::MAX) + 5;
+        let priority_fee = U256::from(u64::MAX) + 1;
+        for tx_type in [TxType::EIP1559, TxType::EIP4844, TxType::EIP7702] {
+            let suggested = build_tx(tx_type, gas_price, priority_fee, Overrides::default()).await;
+            assert_eq!(suggested.gas_price, gas_price);
+            assert_eq!(typed_fees(suggested).unwrap(), (gas_price, priority_fee));
+
+            let overrides = Overrides {
+                max_fee_per_gas: Some(gas_price * 2),
+                max_priority_fee_per_gas: Some(priority_fee * 2),
+                ..Default::default()
+            };
+            let set = build_tx(tx_type, gas_price, priority_fee, overrides).await;
+            assert_eq!(typed_fees(set).unwrap(), (gas_price * 2, priority_fee * 2));
+        }
+    }
+
+    /// The L2 transaction types hold their fees in 64 bits, so converting to them fails when
+    /// a fee takes more, instead of cutting it.
+    #[tokio::test]
+    async fn fees_above_u64_do_not_fit_the_l2_transaction_types() {
+        let highest = U256::from(u64::MAX);
+        for tx_type in [TxType::FeeToken, TxType::Privileged] {
+            let fits = build_tx(tx_type, highest, highest, Overrides::default()).await;
+            assert_eq!(typed_fees(fits).unwrap(), (highest, highest));
+
+            for (gas_price, priority_fee) in [(highest + 1, highest), (highest, highest + 1)] {
+                let wide = build_tx(tx_type, gas_price, priority_fee, Overrides::default()).await;
+                assert!(matches!(
+                    typed_fees(wide),
+                    Err(GenericTransactionError::InvalidField(_))
+                ));
+            }
+        }
+    }
 }

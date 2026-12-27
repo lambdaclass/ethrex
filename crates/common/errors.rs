@@ -9,10 +9,20 @@ pub enum InvalidBlockError {
     RequestsHashMismatch,
     #[error("Block access list hash does not match the one in the header after executing")]
     BlockAccessListHashMismatch,
+    #[error("Burned fees do not match the ones in the header after executing")]
+    BurnedFeesMismatch,
     #[error("Block access list contains index {index} exceeding max valid index {max}")]
     BlockAccessListIndexOutOfBounds { index: u32, max: u32 },
     #[error("Block access list exceeds gas limit, {items} items exceeds limit of {max_items}")]
     BlockAccessListSizeExceeded { items: u64, max_items: u64 },
+    #[error(
+        "Block access list code change for {address:?} is {size} bytes, above the maximum code size {max}"
+    )]
+    BlockAccessListCodeTooLarge {
+        address: crate::Address,
+        size: usize,
+        max: u64,
+    },
     #[error("World State Root does not match the one in the header after executing")]
     StateRootMismatch,
     #[error("Receipts Root does not match the one in the header after executing")]

@@ -84,7 +84,7 @@ impl Database for TestDatabase {
         for acc in self.accounts.values() {
             if acc.info.code_hash == code_hash {
                 return Ok(CodeMetadata {
-                    length: acc.code.bytecode.len() as u64,
+                    length: acc.code.len() as u64,
                 });
             }
         }
@@ -172,7 +172,7 @@ fn fee_token_lock_reverted_on_validation_failure() {
         slot_number: U256::zero(),
         chain_id: U256::from(1),
         base_fee_per_gas: U256::from(gas_price),
-        base_blob_fee_per_gas: U256::from(1),
+        base_blob_fee_per_gas: Some(U256::from(1)),
         gas_price: U256::from(gas_price),
         block_excess_blob_gas: None,
         block_blob_gas_used: None,
@@ -185,6 +185,11 @@ fn fee_token_lock_reverted_on_validation_failure() {
         is_privileged: false,
         fee_token: Some(fee_token),
         disable_balance_check: false,
+        disable_nonce_check: false,
+        trace_eth_transfers: false,
+        disable_gas_allowance_check: false,
+        disable_sender_eoa_check: false,
+        disable_execution_gas_cap: false,
         is_system_call: false,
     };
 
@@ -193,8 +198,8 @@ fn fee_token_lock_reverted_on_validation_failure() {
         value: U256::zero(),
         data: Bytes::new(),
         gas_limit,
-        max_fee_per_gas: gas_price,
-        max_priority_fee_per_gas: 1,
+        max_fee_per_gas: U256::from(gas_price),
+        max_priority_fee_per_gas: U256::from(1u64),
         ..Default::default()
     });
 
@@ -205,6 +210,7 @@ fn fee_token_lock_reverted_on_validation_failure() {
         LevmCallTracer::disabled(),
         VMType::L2(Default::default()),
         &NativeCrypto,
+        None,
     )
     .unwrap();
 

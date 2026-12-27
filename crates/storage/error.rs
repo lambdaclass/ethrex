@@ -1,6 +1,14 @@
+use ethrex_common::H256;
 use ethrex_rlp::error::RLPDecodeError;
 use ethrex_trie::TrieError;
 use thiserror::Error;
+
+/// Details for [`StoreError::StateUnavailable`], boxed to avoid growing `StoreError` / `ChainError`.
+#[derive(Debug)]
+pub struct StateUnavailableError {
+    pub state_root: H256,
+    pub reason: String,
+}
 
 // TODO improve errors
 #[derive(Debug, Error)]
@@ -12,6 +20,8 @@ pub enum StoreError {
     RocksdbError(#[from] rocksdb::Error),
     #[error("{0}")]
     Custom(String),
+    #[error("cannot read state {:#x}: {}", .0.state_root, .0.reason)]
+    StateUnavailable(Box<StateUnavailableError>),
     #[error(transparent)]
     RLPDecode(#[from] RLPDecodeError),
     #[error(transparent)]
@@ -52,4 +62,57 @@ pub enum StoreError {
     IncompatibleDBVersion { found: u64, expected: u64 },
     #[error("Migration from v{from} to v{to} failed: {reason}")]
     MigrationFailed { from: u64, to: u64, reason: String },
+    #[error("State root mismatch: expected {:#x}, got {:#x}", .0.0, .0.1)]
+    StateRootMismatch(Box<(ethrex_common::H256, ethrex_common::H256)>),
+    #[error(
+        "ethrexdb unsealed rollback window full (block={block_number}, durable={durable_number}, window={window}); a durable checkpoint is needed to free capacity"
+    )]
+    RollbackWindowFull {
+        block_number: u64,
+        durable_number: u64,
+        window: u64,
+    },
+    #[error(
+        "ethrexdb unsealed overlay memory budget exceeded ({used} > {budget} bytes); a durable checkpoint is needed to free capacity"
+    )]
+    OverlayBudgetExceeded { used: usize, budget: usize },
+    /// EthrexDB `refused` a block for lack of room above its durable checkpoint, and sealing
+    /// older canonical blocks to make room stopped for a reason that may pass (`outcome` is one
+    /// of the deferrals of [`crate::CapacityReliefOutcome`]), so the block may fit later.
+    #[error("{refused}; sealing older blocks to make room was deferred ({outcome:?})")]
+    UnsealedCapacityReliefDeferred {
+        refused: Box<StoreError>,
+        outcome: crate::CapacityReliefOutcome,
+    },
+    #[error("preview branch overlay budget of {limit} bytes exceeded")]
+    PreviewOverlayBudgetExceeded { limit: usize },
+    /// A durable checkpoint through `block_number` was refused: it would seal past the newest
+    /// canonical ancestor of a block that a child is being committed on, leaving that child
+    /// nothing to be committed on. Trying again once the child is committed may succeed.
+    #[error(
+        "ethrexdb checkpoint through block {block_number} would seal away the parent of a block being committed; retry once that commit ends"
+    )]
+    CheckpointConflictsWithHeldBlock { block_number: u64 },
+}
+
+impl StoreError {
+    pub fn state_unavailable(state_root: H256, reason: impl Into<String>) -> Self {
+        Self::StateUnavailable(Box::new(StateUnavailableError {
+            state_root,
+            reason: reason.into(),
+        }))
+    }
+
+    /// Whether EthrexDB refused a block because its unsealed overlays ran out of depth or
+    /// memory, including when sealing older blocks to make room was deferred. The block itself
+    /// is not at fault: advancing the durable checkpoint frees capacity, after which the same
+    /// block can be committed.
+    pub fn is_unsealed_capacity_exhausted(&self) -> bool {
+        matches!(
+            self,
+            Self::RollbackWindowFull { .. }
+                | Self::OverlayBudgetExceeded { .. }
+                | Self::UnsealedCapacityReliefDeferred { .. }
+        )
+    }
 }

@@ -8,8 +8,13 @@ use crate::{
 pub fn version(_req: &RpcRequest, context: RpcApiContext) -> Result<Value, RpcErr> {
     let chain_spec = context.storage.get_chain_config();
 
-    let value = serde_json::to_value(format!("{}", chain_spec.chain_id))?;
+    let value = serde_json::to_value(format!("{}", chain_spec.chain_id))
+        .map_err(|error| RpcErr::Internal(error.to_string()))?;
     Ok(value)
+}
+
+pub fn listening(_req: &RpcRequest, context: RpcApiContext) -> Result<Value, RpcErr> {
+    Ok(json!(context.peer_handler.is_some()))
 }
 
 pub async fn peer_count(_req: &RpcRequest, mut context: RpcApiContext) -> Result<Value, RpcErr> {

@@ -18,8 +18,8 @@ pub mod sp1;
 #[cfg(feature = "zisk")]
 pub mod zisk;
 
-#[cfg(feature = "openvm")]
-pub mod openvm;
+#[cfg(feature = "zisk")]
+pub mod zisk_profile;
 
 pub use error::BackendError;
 
@@ -35,8 +35,8 @@ pub use sp1::Sp1Backend;
 #[cfg(feature = "zisk")]
 pub use zisk::ZiskBackend;
 
-#[cfg(feature = "openvm")]
-pub use openvm::OpenVmBackend;
+#[cfg(feature = "zisk")]
+pub use zisk_profile::{ZiskAirCost, parse_air_cost};
 
 /// Enum for selecting which backend to use (for CLI/config).
 #[derive(Default, Debug, Deserialize, Serialize, Copy, Clone, ValueEnum, PartialEq)]
@@ -49,8 +49,6 @@ pub enum BackendType {
     RISC0,
     #[cfg(feature = "zisk")]
     ZisK,
-    #[cfg(feature = "openvm")]
-    OpenVM,
 }
 
 // Needed for Clap
@@ -66,8 +64,6 @@ impl FromStr for BackendType {
             "risc0" => Ok(BackendType::RISC0),
             #[cfg(feature = "zisk")]
             "zisk" => Ok(BackendType::ZisK),
-            #[cfg(feature = "openvm")]
-            "openvm" => Ok(BackendType::OpenVM),
             _ => Err(Self::Err::from("Invalid backend")),
         }
     }
@@ -75,7 +71,7 @@ impl FromStr for BackendType {
 
 /// Trait defining the interface for prover backends.
 ///
-/// All proving backends (SP1, RISC0, ZisK, OpenVM, Exec) implement this trait,
+/// All proving backends (SP1, RISC0, ZisK, Exec) implement this trait,
 /// providing a unified interface for execution, proving, verification, and
 /// batch proof conversion.
 pub trait ProverBackend {

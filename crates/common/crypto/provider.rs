@@ -23,9 +23,19 @@ pub enum CryptoError {
     InvalidInput(&'static str),
     #[error("verification failed")]
     VerificationFailed,
+    #[error("unsupported: {0}")]
+    Unsupported(&'static str),
     #[error("{0}")]
     Other(String),
 }
+
+/// Error returned by the BLS12-381 trait defaults when no backend is available:
+/// the host backend (`blst`) is compiled out and no provider override is in
+/// place. zkVM guest providers override these methods, so this is never hit on
+/// the guest; on the host the `blst` feature (default-on) supplies the backend.
+#[cfg(not(feature = "blst"))]
+const BLS_UNSUPPORTED: &str =
+    "bls12_381 requires the `blst` feature (host/L1) or a zkVM provider override";
 
 /// All cryptographic operations the EVM needs.
 ///
@@ -177,6 +187,42 @@ pub trait Crypto: Send + Sync + core::fmt::Debug {
         crate::keccak::keccak_hash(input)
     }
 
+    /// Whether `keccak256_batch` accelerates multi-input hashing (e.g. AVX-512/AVX2 SIMD).
+    /// Scalar providers (including zkVM guests) return `false` so callers keep zero-allocation
+    /// scalar traversal paths instead of allocating batch buffers.
+    fn supports_keccak256_batch(&self) -> bool {
+        false
+    }
+
+    /// Whether this provider is [`crate::NativeCrypto`] (or 100% semantically identical across
+    /// every `Crypto` primitive, including hashing, signature recovery, and all precompiles) on
+    /// both host and zkVM targets. Defaults to `false` so custom or mock providers neither reuse
+    /// per-transaction memoization cells across providers nor capture/replay speculative `WarmedTx`
+    /// execution results produced under a different crypto provider.
+    fn is_native_crypto(&self) -> bool {
+        false
+    }
+
+    /// Whether this provider guarantees `NativeCrypto`-equivalent `keccak256` AND `recover_signer`
+    /// (including equivalent deterministic error results) on non-zkVM host builds, so it may safely
+    /// share the process-level transaction hash, sender, and EIP-7702 authority caches. Defaults to
+    /// `false` so custom, mock, or zkVM providers neither bypass their own crypto nor poison cached
+    /// entries for `NativeCrypto`.
+    fn uses_global_recovery_cache(&self) -> bool {
+        false
+    }
+
+    /// Batched Keccak-256 hash for multiple independent inputs.
+    ///
+    /// Computes `outputs[i] = keccak256(inputs[i])` for every `i`. Callers must pass
+    /// equal-length slices (`inputs.len() == outputs.len()`). Native x86_64 hosts override
+    /// this with 8-way AVX-512 / 4-way AVX2 lockstep hashing.
+    fn keccak256_batch(&self, inputs: &[&[u8]], outputs: &mut [[u8; 32]]) {
+        for (input, output) in inputs.iter().zip(outputs.iter_mut()) {
+            *output = self.keccak256(input);
+        }
+    }
+
     /// SHA-256 hash. Used by SHA2-256 precompile (0x02) and KZG point evaluation.
     fn sha256(&self, input: &[u8]) -> [u8; 32] {
         sha2::Sha256::digest(input).into()
@@ -198,6 +244,8 @@ pub trait Crypto: Send + Sync + core::fmt::Debug {
     /// G1 point addition. Used by ECADD precompile (0x06).
     /// Input: two uncompressed G1 points (64 bytes each as big-endian x||y).
     /// Output: uncompressed G1 point (64 bytes).
+    /// Callers must reject coordinates `>= p` first, as the precompile does: implementations
+    /// differ there (`NativeCrypto` rejects them, this default reduces them mod p).
     fn bn254_g1_add(&self, p1: &[u8], p2: &[u8]) -> Result<[u8; 64], CryptoError> {
         use ark_bn254::Fq;
         use ark_ec::CurveGroup;
@@ -236,6 +284,8 @@ pub trait Crypto: Send + Sync + core::fmt::Debug {
     /// G1 scalar multiplication. Used by ECMUL precompile (0x07).
     /// Input: uncompressed G1 point (64 bytes) + scalar (32 bytes big-endian).
     /// Output: uncompressed G1 point (64 bytes).
+    /// Callers must reject coordinates `>= p` first, as the precompile does: implementations
+    /// differ there (`NativeCrypto` rejects them, this default reduces them mod p).
     fn bn254_g1_mul(&self, point: &[u8], scalar: &[u8]) -> Result<[u8; 64], CryptoError> {
         use ark_bn254::{Fq, Fr as FrArk};
         use ark_ec::CurveGroup;
@@ -274,6 +324,8 @@ pub trait Crypto: Send + Sync + core::fmt::Debug {
     /// Pairing check. Used by ECPAIRING precompile (0x08).
     /// Input: pairs of (G1 64 bytes, G2 128 bytes) as raw byte slices.
     /// Returns true if the pairing equation holds.
+    /// Callers must reject coordinates `>= p` first, as the precompile does: implementations
+    /// differ there (`NativeCrypto` rejects them, this default reduces them mod p).
     fn bn254_pairing_check(&self, pairs: &[(&[u8], &[u8])]) -> Result<bool, CryptoError> {
         use ark_bn254::{Bn254, Fq, G1Affine, G2Affine};
         use ark_ec::pairing::Pairing;
@@ -335,28 +387,7 @@ pub trait Crypto: Send + Sync + core::fmt::Debug {
     /// Used by MODEXP precompile (0x05).
     #[cfg(feature = "std")]
     fn modexp(&self, base: &[u8], exp: &[u8], modulus: &[u8]) -> Result<Vec<u8>, CryptoError> {
-        use malachite::base::num::arithmetic::traits::ModPow as _;
-        use malachite::base::num::basic::traits::Zero as _;
-        use malachite::{Natural, base::num::conversion::traits::*};
-
-        let base_nat = Natural::from_power_of_2_digits_desc(8u64, base.iter().cloned())
-            .ok_or(CryptoError::InvalidInput("base"))?;
-        let exp_nat = Natural::from_power_of_2_digits_desc(8u64, exp.iter().cloned())
-            .ok_or(CryptoError::InvalidInput("exponent"))?;
-        let mod_nat = Natural::from_power_of_2_digits_desc(8u64, modulus.iter().cloned())
-            .ok_or(CryptoError::InvalidInput("modulus"))?;
-
-        let result = if mod_nat == Natural::ZERO {
-            Natural::ZERO
-        } else if exp_nat == Natural::ZERO {
-            Natural::from(1_u8) % &mod_nat
-        } else {
-            let base_mod = base_nat % &mod_nat;
-            base_mod.mod_pow(&exp_nat, &mod_nat)
-        };
-
-        let res_bytes: Vec<u8> = result.to_power_of_2_digits_desc(8);
-        pad_modexp_output(res_bytes, modulus.len())
+        modexp_arbitrary_precision(base, exp, modulus)
     }
 
     #[cfg(not(feature = "std"))]
@@ -380,28 +411,15 @@ pub trait Crypto: Send + Sync + core::fmt::Debug {
     }
 
     /// 256-bit modular multiplication.
-    /// Used by the MULMOD opcode. Default impl uses standard bigint arithmetic.
+    /// Used by the MULMOD opcode. Default impl reduces the 512-bit product with
+    /// [`crate::u256_div::mul_mod`].
     /// ZisK overrides with a native circuit instruction.
     fn mulmod256(&self, a: &[u8; 32], b: &[u8; 32], m: &[u8; 32]) -> [u8; 32] {
         let a = ethereum_types::U256::from_big_endian(a);
         let b = ethereum_types::U256::from_big_endian(b);
         let m = ethereum_types::U256::from_big_endian(m);
 
-        let result = if m.is_zero() {
-            ethereum_types::U256::zero()
-        } else {
-            let product = a.full_mul(b);
-            let m512 = ethereum_types::U512::from(m);
-            if product < m512 {
-                // Product fits below modulus — no division needed.
-                product.try_into().unwrap_or(ethereum_types::U256::zero())
-            } else {
-                let (_, rem) = product.div_mod(m512);
-                rem.try_into().unwrap_or(ethereum_types::U256::zero())
-            }
-        };
-
-        result.to_big_endian()
+        crate::u256_div::mul_mod(a, b, m).to_big_endian()
     }
 
     // ── Blake2 ─────────────────────────────────────────────────────────
@@ -461,7 +479,26 @@ pub trait Crypto: Send + Sync + core::fmt::Debug {
     // ── KZG ────────────────────────────────────────────────────────────
 
     /// KZG point evaluation. Used by POINT_EVALUATION precompile (0x0a, Cancun).
-    #[cfg(feature = "c-kzg")]
+    ///
+    /// Prefer direct `blst` verification whenever `blst` is enabled: it uses the exact same
+    /// BLS12-381 pairing library as `c-kzg` and achieves full acceptance parity across all
+    /// EIP-4844 test vectors (returning typed `InvalidInput`/`InvalidPoint` errors rather than
+    /// `Other`, which precompile `0x0a` maps uniformly to `ParsingInputError`), while needing only
+    /// the single `[τ]₂` G2 setup point (`< 0.1 ms`) instead of blocking the first
+    /// `engine_newPayload` for ~2 seconds on `c_kzg::ethereum_kzg_settings(8)`'s 4096-point MSM
+    /// precompute table (which is only needed for full blob/cell verification).
+    #[cfg(feature = "blst")]
+    fn verify_kzg_proof(
+        &self,
+        z: &[u8; 32],
+        y: &[u8; 32],
+        commitment: &[u8; 48],
+        proof: &[u8; 48],
+    ) -> Result<(), CryptoError> {
+        crate::bls_blst::verify_kzg_proof(z, y, commitment, proof)
+    }
+
+    #[cfg(all(not(feature = "blst"), feature = "c-kzg"))]
     fn verify_kzg_proof(
         &self,
         z: &[u8; 32],
@@ -487,7 +524,7 @@ pub trait Crypto: Send + Sync + core::fmt::Debug {
             })
     }
 
-    #[cfg(not(feature = "c-kzg"))]
+    #[cfg(all(not(feature = "blst"), not(feature = "c-kzg")))]
     fn verify_kzg_proof(
         &self,
         z: &[u8; 32],
@@ -508,6 +545,7 @@ pub trait Crypto: Send + Sync + core::fmt::Debug {
 
     /// Verify blob KZG proof. Used by blob transaction validation.
     #[cfg(feature = "c-kzg")]
+    #[allow(unknown_lints, clippy::large_unopt_stack_frames)]
     fn verify_blob_kzg_proof(
         &self,
         blob: &[u8],
@@ -527,6 +565,7 @@ pub trait Crypto: Send + Sync + core::fmt::Debug {
     }
 
     #[cfg(not(feature = "c-kzg"))]
+    #[allow(unknown_lints, clippy::large_unopt_stack_frames)]
     fn verify_blob_kzg_proof(
         &self,
         blob: &[u8],
@@ -545,20 +584,29 @@ pub trait Crypto: Send + Sync + core::fmt::Debug {
 
     // ── BLS12-381 (Prague, EIP-2537) ───────────────────────────────────
 
+    // The BLS12-381 (EIP-2537) operations default to the assembly-optimized
+    // `blst` backend on the host (the `blst` feature, default-on). When `blst`
+    // is compiled out — i.e. zkVM guest builds — these defaults return an error
+    // and the guest `Crypto` providers (Sp1/Risc0/OpenVm via the portable
+    // `bls12_381` crate, Zisk via FFI) override every one of them. The portable
+    // pure-Rust implementation lives in `ethrex-guest-program`, so the published
+    // `ethrex-crypto` crate carries no git dependency.
+
     /// G1 addition. Returns 96-byte unpadded G1 point.
     fn bls12_381_g1_add(
         &self,
         a: ([u8; 48], [u8; 48]),
         b: ([u8; 48], [u8; 48]),
     ) -> Result<[u8; 96], CryptoError> {
-        use bls12_381::{G1Affine, G1Projective};
-
-        let pa = parse_bls12_g1(a)?;
-        let pb = parse_bls12_g1(b)?;
-
-        #[allow(clippy::arithmetic_side_effects)]
-        let result = G1Affine::from(G1Projective::from(pa) + G1Projective::from(pb));
-        serialize_bls12_g1(&result)
+        #[cfg(feature = "blst")]
+        {
+            crate::bls_blst::g1_add(a, b)
+        }
+        #[cfg(not(feature = "blst"))]
+        {
+            let _ = (a, b);
+            Err(CryptoError::Unsupported(BLS_UNSUPPORTED))
+        }
     }
 
     /// G1 multi-scalar multiplication. Returns 96-byte unpadded G1 point.
@@ -567,29 +615,15 @@ pub trait Crypto: Send + Sync + core::fmt::Debug {
         &self,
         pairs: &[(([u8; 48], [u8; 48]), [u8; 32])],
     ) -> Result<[u8; 96], CryptoError> {
-        use bls12_381::{G1Affine, G1Projective};
-        use ff::Field as _;
-
-        let mut result = G1Projective::identity();
-
-        for (point_bytes, scalar_bytes) in pairs {
-            let point = parse_bls12_g1(*point_bytes)?;
-            if !bool::from(point.is_torsion_free()) {
-                return Err(CryptoError::InvalidPoint("G1 point not in subgroup"));
-            }
-            let scalar = parse_bls12_scalar(scalar_bytes);
-
-            if !bool::from(scalar.is_zero()) {
-                #[allow(clippy::arithmetic_side_effects)]
-                let scaled: G1Projective = G1Projective::from(point) * scalar;
-                #[allow(clippy::arithmetic_side_effects)]
-                {
-                    result += scaled;
-                }
-            }
+        #[cfg(feature = "blst")]
+        {
+            crate::bls_blst::g1_msm(pairs)
         }
-
-        serialize_bls12_g1(&G1Affine::from(result))
+        #[cfg(not(feature = "blst"))]
+        {
+            let _ = pairs;
+            Err(CryptoError::Unsupported(BLS_UNSUPPORTED))
+        }
     }
 
     /// G2 addition. Returns 192-byte unpadded G2 point.
@@ -598,14 +632,15 @@ pub trait Crypto: Send + Sync + core::fmt::Debug {
         a: ([u8; 48], [u8; 48], [u8; 48], [u8; 48]),
         b: ([u8; 48], [u8; 48], [u8; 48], [u8; 48]),
     ) -> Result<[u8; 192], CryptoError> {
-        use bls12_381::{G2Affine, G2Projective};
-
-        let pa = parse_bls12_g2(a)?;
-        let pb = parse_bls12_g2(b)?;
-
-        #[allow(clippy::arithmetic_side_effects)]
-        let result = G2Affine::from(G2Projective::from(pa) + G2Projective::from(pb));
-        serialize_bls12_g2(&result)
+        #[cfg(feature = "blst")]
+        {
+            crate::bls_blst::g2_add(a, b)
+        }
+        #[cfg(not(feature = "blst"))]
+        {
+            let _ = (a, b);
+            Err(CryptoError::Unsupported(BLS_UNSUPPORTED))
+        }
     }
 
     /// G2 multi-scalar multiplication. Returns 192-byte unpadded G2 point.
@@ -614,29 +649,15 @@ pub trait Crypto: Send + Sync + core::fmt::Debug {
         &self,
         pairs: &[(([u8; 48], [u8; 48], [u8; 48], [u8; 48]), [u8; 32])],
     ) -> Result<[u8; 192], CryptoError> {
-        use bls12_381::{G2Affine, G2Projective};
-        use ff::Field as _;
-
-        let mut result = G2Projective::identity();
-
-        for (point_bytes, scalar_bytes) in pairs {
-            let point = parse_bls12_g2(*point_bytes)?;
-            if !bool::from(point.is_torsion_free()) {
-                return Err(CryptoError::InvalidPoint("G2 point not in subgroup"));
-            }
-            let scalar = parse_bls12_scalar(scalar_bytes);
-
-            if !bool::from(scalar.is_zero()) {
-                #[allow(clippy::arithmetic_side_effects)]
-                let scaled: G2Projective = G2Projective::from(point) * scalar;
-                #[allow(clippy::arithmetic_side_effects)]
-                {
-                    result += scaled;
-                }
-            }
+        #[cfg(feature = "blst")]
+        {
+            crate::bls_blst::g2_msm(pairs)
         }
-
-        serialize_bls12_g2(&G2Affine::from(result))
+        #[cfg(not(feature = "blst"))]
+        {
+            let _ = pairs;
+            Err(CryptoError::Unsupported(BLS_UNSUPPORTED))
+        }
     }
 
     /// BLS12-381 pairing check.
@@ -648,55 +669,57 @@ pub trait Crypto: Send + Sync + core::fmt::Debug {
             ([u8; 48], [u8; 48], [u8; 48], [u8; 48]),
         )],
     ) -> Result<bool, CryptoError> {
-        use bls12_381::{G1Affine, G2Prepared, Gt, multi_miller_loop};
-
-        let mut points: Vec<(G1Affine, G2Prepared)> = Vec::with_capacity(pairs.len());
-
-        for (g1_bytes, g2_bytes) in pairs {
-            let g1 = parse_bls12_g1(*g1_bytes)?;
-            let g2 = parse_bls12_g2(*g2_bytes)?;
-            // EIP-2537: pairing requires subgroup membership
-            if !bool::from(g1.is_torsion_free()) {
-                return Err(CryptoError::InvalidPoint("G1 not in subgroup"));
-            }
-            if !bool::from(g2.is_torsion_free()) {
-                return Err(CryptoError::InvalidPoint("G2 not in subgroup"));
-            }
-            points.push((g1, G2Prepared::from(g2)));
+        #[cfg(feature = "blst")]
+        {
+            crate::bls_blst::pairing_check(pairs)
         }
-
-        let refs: Vec<(&G1Affine, &G2Prepared)> = points.iter().map(|(g1, g2)| (g1, g2)).collect();
-
-        let result: Gt = multi_miller_loop(&refs).final_exponentiation();
-        Ok(result == Gt::identity())
+        #[cfg(not(feature = "blst"))]
+        {
+            let _ = pairs;
+            Err(CryptoError::Unsupported(BLS_UNSUPPORTED))
+        }
     }
 
     /// Map field element to G1 point.
     fn bls12_381_fp_to_g1(&self, fp: &[u8; 48]) -> Result<[u8; 96], CryptoError> {
-        use bls12_381::{Fp, G1Affine, G1Projective, hash_to_curve::MapToCurve};
-
-        let fp_elem = Fp::from_bytes(fp)
-            .into_option()
-            .ok_or(CryptoError::InvalidInput("invalid Fp element"))?;
-
-        let point = G1Projective::map_to_curve(&fp_elem).clear_h();
-        serialize_bls12_g1(&G1Affine::from(point))
+        #[cfg(feature = "blst")]
+        {
+            crate::bls_blst::fp_to_g1(fp)
+        }
+        #[cfg(not(feature = "blst"))]
+        {
+            let _ = fp;
+            Err(CryptoError::Unsupported(BLS_UNSUPPORTED))
+        }
     }
 
     /// Map field element pair to G2 point.
     fn bls12_381_fp2_to_g2(&self, fp2: ([u8; 48], [u8; 48])) -> Result<[u8; 192], CryptoError> {
-        use bls12_381::{Fp, Fp2, G2Affine, G2Projective, hash_to_curve::MapToCurve};
+        #[cfg(feature = "blst")]
+        {
+            crate::bls_blst::fp2_to_g2(fp2)
+        }
+        #[cfg(not(feature = "blst"))]
+        {
+            let _ = fp2;
+            Err(CryptoError::Unsupported(BLS_UNSUPPORTED))
+        }
+    }
+}
 
-        let c0 = Fp::from_bytes(&fp2.0)
-            .into_option()
-            .ok_or(CryptoError::InvalidInput("invalid Fp2.c0 element"))?;
-        let c1 = Fp::from_bytes(&fp2.1)
-            .into_option()
-            .ok_or(CryptoError::InvalidInput("invalid Fp2.c1 element"))?;
-
-        let fp2_elem = Fp2 { c0, c1 };
-        let point = G2Projective::map_to_curve(&fp2_elem).clear_h();
-        serialize_bls12_g2(&G2Affine::from(point))
+impl dyn Crypto + '_ {
+    /// Returns `true` iff this trait object refers to one of the process-wide native singletons
+    /// returned by [`crate::native_crypto`] (on targets with 8-bit atomics) or (with `std`)
+    /// `native_crypto_arc`. On `no_std` targets without 8-bit atomics this conservatively returns
+    /// `false`.
+    ///
+    /// Compares only the thin data pointer against private, non-zero-sized, interior-mutable
+    /// singleton allocations, so this check runs no user code, does not require `Crypto: 'static`
+    /// (borrowed providers remain supported), does not depend on vtable pointer identity, and
+    /// cannot be forged or forwarded by wrapper providers in safe Rust.
+    #[inline]
+    pub fn is_native_keccak256(&self) -> bool {
+        crate::native::is_native_crypto_ref(self)
     }
 }
 
@@ -714,109 +737,37 @@ fn pad_modexp_output(res_bytes: Vec<u8>, modulus_len: usize) -> Result<Vec<u8>, 
     Ok(out)
 }
 
-// ── BLS12-381 helpers (used by trait default methods) ──────────────────────
+// The BLS12-381 point parse/serialize helpers that backed the portable trait
+// defaults now live in `ethrex-guest-program` alongside the guest `Crypto`
+// providers, so this crate no longer depends on the `bls12_381` git fork.
 
-/// Parse an unpadded BLS12-381 G1 point from two 48-byte field elements.
-///
-/// `Fp::from_bytes` validates that each coordinate is strictly less than the
-/// field modulus, which also prevents the top bits from being misinterpreted
-/// as BLS serialization flags.
-fn parse_bls12_g1(
-    (x_bytes, y_bytes): ([u8; 48], [u8; 48]),
-) -> Result<bls12_381::G1Affine, CryptoError> {
-    use bls12_381::{Fp, G1Affine};
+/// MODEXP over arbitrary-precision integers (the generic path, any operand size).
+#[cfg(feature = "std")]
+pub(crate) fn modexp_arbitrary_precision(
+    base: &[u8],
+    exp: &[u8],
+    modulus: &[u8],
+) -> Result<Vec<u8>, CryptoError> {
+    use malachite::base::num::arithmetic::traits::ModPow as _;
+    use malachite::base::num::basic::traits::Zero as _;
+    use malachite::{Natural, base::num::conversion::traits::*};
 
-    let x = Fp::from_bytes(&x_bytes)
-        .into_option()
-        .ok_or(CryptoError::InvalidInput(
-            "G1 x coordinate >= field modulus",
-        ))?;
-    let y = Fp::from_bytes(&y_bytes)
-        .into_option()
-        .ok_or(CryptoError::InvalidInput(
-            "G1 y coordinate >= field modulus",
-        ))?;
+    let base_nat = Natural::from_power_of_2_digits_desc(8u64, base.iter().cloned())
+        .ok_or(CryptoError::InvalidInput("base"))?;
+    let exp_nat = Natural::from_power_of_2_digits_desc(8u64, exp.iter().cloned())
+        .ok_or(CryptoError::InvalidInput("exponent"))?;
+    let mod_nat = Natural::from_power_of_2_digits_desc(8u64, modulus.iter().cloned())
+        .ok_or(CryptoError::InvalidInput("modulus"))?;
 
-    if x.is_zero().into() && y.is_zero().into() {
-        return Ok(G1Affine::identity());
-    }
+    let result = if mod_nat == Natural::ZERO {
+        Natural::ZERO
+    } else if exp_nat == Natural::ZERO {
+        Natural::from(1_u8) % &mod_nat
+    } else {
+        let base_mod = base_nat % &mod_nat;
+        base_mod.mod_pow(&exp_nat, &mod_nat)
+    };
 
-    let affine = G1Affine::new_unchecked(x, y);
-
-    if !bool::from(affine.is_on_curve()) {
-        return Err(CryptoError::InvalidPoint("G1 point not on curve"));
-    }
-
-    Ok(affine)
-}
-
-/// Parse an unpadded BLS12-381 G2 point from four 48-byte field elements.
-/// EIP-2537 encodes G2 as (x_0, x_1, y_0, y_1) where x = x_0 + x_1*u in Fp2.
-fn parse_bls12_g2(
-    (x0, x1, y0, y1): ([u8; 48], [u8; 48], [u8; 48], [u8; 48]),
-) -> Result<bls12_381::G2Affine, CryptoError> {
-    use bls12_381::{Fp, Fp2, G2Affine};
-
-    let x0 = Fp::from_bytes(&x0)
-        .into_option()
-        .ok_or(CryptoError::InvalidInput("G2 x0 >= field modulus"))?;
-    let x1 = Fp::from_bytes(&x1)
-        .into_option()
-        .ok_or(CryptoError::InvalidInput("G2 x1 >= field modulus"))?;
-    let y0 = Fp::from_bytes(&y0)
-        .into_option()
-        .ok_or(CryptoError::InvalidInput("G2 y0 >= field modulus"))?;
-    let y1 = Fp::from_bytes(&y1)
-        .into_option()
-        .ok_or(CryptoError::InvalidInput("G2 y1 >= field modulus"))?;
-
-    if x0.is_zero().into() && x1.is_zero().into() && y0.is_zero().into() && y1.is_zero().into() {
-        return Ok(G2Affine::identity());
-    }
-
-    let affine = G2Affine::new_unchecked(Fp2 { c0: x0, c1: x1 }, Fp2 { c0: y0, c1: y1 });
-
-    if !bool::from(affine.is_on_curve()) {
-        return Err(CryptoError::InvalidPoint("G2 point not on curve"));
-    }
-
-    Ok(affine)
-}
-
-/// Parse a 32-byte big-endian scalar as a BLS12-381 Scalar.
-fn parse_bls12_scalar(scalar_bytes: &[u8; 32]) -> bls12_381::Scalar {
-    let scalar_le = [
-        u64::from_be_bytes(scalar_bytes[24..32].try_into().unwrap_or([0u8; 8])),
-        u64::from_be_bytes(scalar_bytes[16..24].try_into().unwrap_or([0u8; 8])),
-        u64::from_be_bytes(scalar_bytes[8..16].try_into().unwrap_or([0u8; 8])),
-        u64::from_be_bytes(scalar_bytes[0..8].try_into().unwrap_or([0u8; 8])),
-    ];
-    bls12_381::Scalar::from_raw(scalar_le)
-}
-
-/// Serialize a BLS12-381 G1Affine point to 96 unpadded bytes (x || y, each 48 bytes).
-fn serialize_bls12_g1(point: &bls12_381::G1Affine) -> Result<[u8; 96], CryptoError> {
-    if bool::from(point.is_identity()) {
-        return Ok([0u8; 96]);
-    }
-
-    let uncompressed = point.to_uncompressed();
-    Ok(uncompressed)
-}
-
-/// Serialize a BLS12-381 G2Affine point to 192 unpadded bytes.
-/// bls12_381 serializes as x_1 || x_0 || y_1 || y_0 (192 bytes).
-/// We output as x_0 || x_1 || y_0 || y_1 to match EIP-2537 convention.
-fn serialize_bls12_g2(point: &bls12_381::G2Affine) -> Result<[u8; 192], CryptoError> {
-    if bool::from(point.is_identity()) {
-        return Ok([0u8; 192]);
-    }
-
-    let raw = point.to_uncompressed();
-    let mut out = [0u8; 192];
-    out[0..48].copy_from_slice(&raw[48..96]); // x_0
-    out[48..96].copy_from_slice(&raw[0..48]); // x_1
-    out[96..144].copy_from_slice(&raw[144..192]); // y_0
-    out[144..192].copy_from_slice(&raw[96..144]); // y_1
-    Ok(out)
+    let res_bytes: Vec<u8> = result.to_power_of_2_digits_desc(8);
+    pad_modexp_output(res_bytes, modulus.len())
 }

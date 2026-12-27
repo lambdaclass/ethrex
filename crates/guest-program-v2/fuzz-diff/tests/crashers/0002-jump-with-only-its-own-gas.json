@@ -1,0 +1,55 @@
+{
+  "id": "0002-jump-with-only-its-own-gas",
+  "fork": "amsterdam",
+  "checks": "JUMP charges its 8 gas, then raises InvalidJumpDestError for a destination that is not a JUMPDEST; a JUMPDEST's own gas is charged only where a jump lands (vm/instructions/control_flow.py jump): a jump to an invalid destination with exactly 8 gas left halts with InvalidJumpDest.",
+  "case": {
+    "env": {
+      "coinbase": "0x5cbdd86a2fa8dc4bddd8a8f69dba48572eec07fb",
+      "gasLimit": "0x2255100",
+      "number": "0xa93277",
+      "timestamp": "0xfe948160fe",
+      "prevRandao": "0xa2f6a8d639010ad86ba6f1043086964fc46790b41f40bec0e3fe37d4765f4a6b",
+      "baseFee": "0x7",
+      "excessBlobGas": "0x0",
+      "slotNumber": "0xb73d7ff"
+    },
+    "pre": {
+      "0x5cbdd86a2fa8dc4bddd8a8f69dba48572eec07fb": {
+        "nonce": "0x0",
+        "balance": "0x38eff844c78463afe25c3447f140122957c694e477a9bcf1",
+        "code": "0x",
+        "storage": {}
+      },
+      "0xc0de000000000000000000000000000000000001": {
+        "nonce": "0x1",
+        "balance": "0xde0b6b3a7640000",
+        "code": "0x7f5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b56",
+        "storage": {}
+      }
+    },
+    "tx": {
+      "type": "0x2",
+      "chainId": "0x1",
+      "nonce": "0x0",
+      "gasLimit": "0x6267",
+      "gasPrice": "0xfd",
+      "priorityFee": "0xfd",
+      "to": "0xc0de000000000000000000000000000000000001",
+      "value": "0x948b",
+      "data": "0x",
+      "accessList": [
+        {
+          "address": "0x5cbdd86a2fa8dc4bddd8a8f69dba48572eec07fb",
+          "keys": []
+        }
+      ],
+      "maxFeePerBlobGas": "0x0",
+      "blobHashes": [],
+      "authorizations": [],
+      "key": "0x3333333333333333333333333333333333333333333333333333333333333333",
+      "signature": "valid",
+      "sender": "0x5cbdd86a2fa8dc4bddd8a8f69dba48572eec07fb",
+      "raw": "0x02f87d018081fd81fd82626794c0de00000000000000000000000000000000000182948b80d7d6945cbdd86a2fa8dc4bddd8a8f69dba48572eec07fbc001a02e0e270412339c05be11d8239735a3cf97383b1fe824f3f5df2b1ebdc8a2984ea07f32a26650e215fe114f792b5f437493620a823540c4e29ec045607458fd2107"
+    }
+  }
+}

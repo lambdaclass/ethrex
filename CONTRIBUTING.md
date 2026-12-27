@@ -52,6 +52,10 @@ If you're contributing from a **fork**, your PR's `GITHUB_TOKEN` has read-only a
 
 If a CI job fails with a `403 Forbidden` / `denied: installation not allowed to Write organization package` error, please open an issue — this should not happen.
 
+## Dependency Checks
+
+PRs that change a `Cargo.toml`, a `Cargo.lock` or a `deny.toml` run [cargo-deny](https://embarkstudios.github.io/cargo-deny/) for RustSec advisories and dependency sources; it also runs daily on `main`. Run it locally with `cargo install --locked cargo-deny` and `make deny`. If an advisory fires, update the crate if a compatible fix exists; otherwise add it to the config's `ignore` list with a reason. See [Cargo Deny](docs/developers/ci/cargo_deny.md) for the details, including why the zkVM guest lockfiles have their own config.
+
 ## Review Process
 
 - All PRs require review and approval by multiple maintainers.

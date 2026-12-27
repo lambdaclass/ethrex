@@ -2,7 +2,7 @@ use super::{
     message::RLPxMessage,
     utils::{decompress_pubkey, snappy_compress},
 };
-use crate::rlpx::utils::{compress_pubkey, snappy_decompress};
+use crate::rlpx::utils::{compress_pubkey, finish_exact, snappy_decompress};
 use bytes::BufMut;
 use ethrex_common::H512;
 use ethrex_rlp::structs::{Decoder, Encoder};
@@ -14,13 +14,102 @@ use ethrex_rlp::{
 use secp256k1::PublicKey;
 use serde::Serialize;
 
-pub const SUPPORTED_ETH_CAPABILITIES: [Capability; 4] = [
+pub const SUPPORTED_ETH_CAPABILITIES: [Capability; 5] = [
     Capability::eth(68),
     Capability::eth(69),
     Capability::eth(70),
     Capability::eth(71),
+    Capability::eth(72),
 ];
-pub const SUPPORTED_SNAP_CAPABILITIES: [Capability; 1] = [Capability::snap(1)];
+pub const SUPPORTED_SNAP_CAPABILITIES: [Capability; 2] = [Capability::snap(1), Capability::snap(2)];
+
+/// Peers usable for `GetTrieNodes`-based healing. snap/2 (EIP-8189) removes
+/// `GetTrieNodes` / `TrieNodes`, so trie-node healing must restrict peer
+/// selection to snap/1 capability.
+pub const SNAP1_ONLY_CAPABILITIES: [Capability; 1] = [Capability::snap(1)];
+
+/// The snap versions to advertise on a new connection.
+///
+/// EIP-8189 ("Backwards Compatibility") tells a node that is synchronizing data to use a
+/// single snap version for state sync, and to serve both only once synchronization is
+/// complete. snap/2 removes `GetTrieNodes`, so negotiating it costs a node running a
+/// snap/1 state sync the only trie reconciliation it has.
+///
+/// The gate is that dependency, not whether the chain is at the head: a node that is not
+/// state-syncing never asks for trie nodes, and neither does one on the snap/2 path,
+/// which reconciles by applying access lists instead. Gating on "caught up" would leave
+/// a node that imported its chain by other means, which is how the hive devp2p suite
+/// runs one, permanently unable to negotiate snap/2.
+pub const fn advertised_snap_capabilities(needs_trie_nodes: bool) -> &'static [Capability] {
+    if needs_trie_nodes {
+        &SNAP1_ONLY_CAPABILITIES
+    } else {
+        &SUPPORTED_SNAP_CAPABILITIES
+    }
+}
+
+/// Returns the snap capabilities to advertise in `Hello` given the active storage backend.
+///
+/// Format v2/v6 inline-Merkle (`EthrexDB`) nodes do not yet serve native v6 snap ranges/nodes;
+/// they negotiate snap capabilities ONLY while actively state-syncing (`state_sync_active == true`,
+/// offering `snap/1` pre-Amsterdam when `needs_trie_nodes == true` and `snap/1 + snap/2`
+/// post-Amsterdam when `needs_trie_nodes == false`), and withhold snap capabilities once synced so
+/// peers do not issue state-range or trie-node requests that the hybrid backend cannot fulfill.
+pub const fn advertised_snap_capabilities_for_store(
+    state_sync_active: bool,
+    needs_trie_nodes: bool,
+    is_inline_merkle_v2: bool,
+) -> &'static [Capability] {
+    if is_inline_merkle_v2 {
+        if state_sync_active {
+            advertised_snap_capabilities(needs_trie_nodes)
+        } else {
+            &[]
+        }
+    } else {
+        advertised_snap_capabilities(needs_trie_nodes)
+    }
+}
+
+#[cfg(test)]
+mod capability_tests {
+    use super::*;
+
+    #[test]
+    fn a_node_that_still_needs_trie_nodes_withholds_snap2() {
+        let advertised = advertised_snap_capabilities(true);
+        assert!(advertised.contains(&Capability::snap(1)));
+        assert!(!advertised.contains(&Capability::snap(2)));
+    }
+
+    #[test]
+    fn a_node_with_no_trie_node_dependency_offers_both_versions() {
+        let advertised = advertised_snap_capabilities(false);
+        assert!(advertised.contains(&Capability::snap(1)));
+        assert!(advertised.contains(&Capability::snap(2)));
+    }
+
+    #[test]
+    fn ethrexdb_hybrid_node_withholds_snap_when_synced_and_offers_snap_while_syncing() {
+        // Synced EthrexDB withholds snap/* completely.
+        assert!(advertised_snap_capabilities_for_store(false, false, true).is_empty());
+        // Pre-Amsterdam active EthrexDB snap sync advertises snap/1 only.
+        assert_eq!(
+            advertised_snap_capabilities_for_store(true, true, true),
+            &SNAP1_ONLY_CAPABILITIES
+        );
+        // Post-Amsterdam active EthrexDB snap sync advertises snap/1 + snap/2!
+        assert_eq!(
+            advertised_snap_capabilities_for_store(true, false, true),
+            &SUPPORTED_SNAP_CAPABILITIES
+        );
+        // RocksDB behavior unchanged.
+        assert_eq!(
+            advertised_snap_capabilities_for_store(false, false, false),
+            &SUPPORTED_SNAP_CAPABILITIES
+        );
+    }
+}
 
 /// The version of the base P2P protocol we support.
 /// This is sent at the start of the Hello message instead of the capabilities list.
@@ -30,6 +119,7 @@ const CAPABILITY_NAME_MAX_LENGTH: usize = 8;
 
 // Pads the input array to the right with zeros to ensure it is 8 bytes long.
 // Panics if the input is longer than 8 bytes.
+#[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 const fn pad_right<const N: usize>(input: &[u8; N]) -> [u8; 8] {
     assert!(
         N <= CAPABILITY_NAME_MAX_LENGTH,
@@ -74,6 +164,7 @@ impl Capability {
         }
     }
 
+    #[allow(clippy::expect_used, clippy::indexing_slicing)]
     pub fn protocol(&self) -> &str {
         let len = self
             .protocol
@@ -94,12 +185,17 @@ impl RLPEncode for Capability {
 }
 
 impl RLPDecode for Capability {
+    #[allow(clippy::indexing_slicing)]
     fn decode_unfinished(rlp: &[u8]) -> Result<(Self, &[u8]), RLPDecodeError> {
-        let (protocol_name, rest) = String::decode_unfinished(&rlp[1..])?;
+        // `[name, version]`. Decoded as a list, so the header's kind and length are checked
+        // against the fields; this used to skip one byte, assuming a short list header.
+        let decoder = Decoder::new(rlp)?;
+        let (protocol_name, decoder): (String, _) = decoder.decode_field("name")?;
         if protocol_name.len() > CAPABILITY_NAME_MAX_LENGTH {
             return Err(RLPDecodeError::InvalidLength);
         }
-        let (version, rest) = u8::decode_unfinished(rest)?;
+        let (version, decoder): (u8, _) = decoder.decode_field("version")?;
+        let rest = decoder.finish()?;
         let mut protocol = [0; CAPABILITY_NAME_MAX_LENGTH];
         protocol[..protocol_name.len()].copy_from_slice(protocol_name.as_bytes());
         Ok((Capability { protocol, version }, rest))
@@ -145,14 +241,18 @@ impl RLPxMessage for HelloMessage {
         Ok(())
     }
 
+    #[allow(clippy::as_conversions)]
     fn decode(msg_data: &[u8]) -> Result<Self, RLPDecodeError> {
         // decode hello message: [protocolVersion: P, clientId: B, capabilities, listenPort: P, nodeId: B_64, ...]
         let decoder = Decoder::new(msg_data)?;
         let (protocol_version, decoder): (u64, _) = decoder.decode_field("protocolVersion")?;
 
-        if protocol_version != SUPPORTED_P2P_CAPABILITY_VERSION as u64 {
+        // Implementations must ignore any difference in protocol version, so a higher version
+        // is accepted and the session runs at ours. A version below 5 runs without Snappy
+        // compression (EIP-706), which this implementation does not support.
+        if protocol_version < SUPPORTED_P2P_CAPABILITY_VERSION as u64 {
             return Err(RLPDecodeError::IncompatibleProtocol(format!(
-                "Received message is encoded in p2p version {} when negotiated p2p version was {} ",
+                "Received p2p version {} is below the supported p2p version {}",
                 protocol_version, SUPPORTED_P2P_CAPABILITY_VERSION
             )));
         }
@@ -273,6 +373,7 @@ impl From<u8> for DisconnectReason {
 }
 
 impl From<DisconnectReason> for u8 {
+    #[allow(clippy::as_conversions)]
     fn from(val: DisconnectReason) -> Self {
         val as u8
     }
@@ -311,23 +412,25 @@ impl RLPxMessage for DisconnectMessage {
     }
 
     fn decode(msg_data: &[u8]) -> Result<Self, RLPDecodeError> {
-        // decode disconnect message: [reason (optional)]
-        // The msg data may be compressed or not
-        let msg_data = if let Ok(decompressed) = snappy_decompress(msg_data) {
-            decompressed
-        } else {
-            msg_data.to_vec()
+        // The body is `[reason]`, or the empty list for no reason. Older peers send a reason
+        // as one bare byte, or as the bare RLP integer, where 0 is `0x80`. Either may be
+        // snappy-compressed or not, and the bare reason 0x00 is also how snappy writes no
+        // bytes at all, so it is read before decompressing.
+        let msg_data = match msg_data {
+            [0x00] => msg_data.to_vec(),
+            _ => snappy_decompress(msg_data).unwrap_or_else(|_| msg_data.to_vec()),
         };
-        // It seems that disconnect reason can be encoded in different ways:
-        let reason = match msg_data.len() {
-            0 => None,
-            // As a single u8
-            1 => Some(msg_data[0]),
-            // As an RLP encoded Vec<u8>
+        let reason = match msg_data.as_slice() {
+            [] => None,
+            [0x80] => Some(0),
+            // Any other byte below 0xc0 is not a list header.
+            &[reason] if reason < 0xc0 => Some(reason),
+            [0xc0] => None,
+            // The reason is the only item of the list, and nothing follows the list.
             _ => {
-                let decoder = Decoder::new(&msg_data)?;
-                let (reason, _): (Option<u8>, _) = decoder.decode_optional_field();
-                reason
+                let (reason, decoder): (u8, _) = Decoder::new(&msg_data)?.decode_field("reason")?;
+                finish_exact(decoder)?;
+                Some(reason)
             }
         };
 
@@ -350,13 +453,16 @@ impl RLPxMessage for PingMessage {
     }
 
     fn decode(msg_data: &[u8]) -> Result<Self, RLPDecodeError> {
-        // decode ping message: data is empty list [] or string but it is snappy compressed
+        // The body is the empty list `0xc0`, snappy-compressed. The empty string `0x80` is
+        // accepted too: it carries nothing either, and go-ethereum discards a ping's body
+        // unread, so rejecting it would only cost interop. Anything with content is rejected.
         let decompressed_data = snappy_decompress(msg_data)?;
         let (_, payload, remaining) = decode_rlp_item(&decompressed_data)?;
 
-        let empty: &[u8] = &[];
-        assert_eq!(payload, empty, "Ping payload should be &[]");
-        assert_eq!(remaining, empty, "Ping remaining should be &[]");
+        // Peer-controlled: a non-empty ping is a protocol error, not a bug here.
+        if !payload.is_empty() || !remaining.is_empty() {
+            return Err(RLPDecodeError::MalformedData);
+        }
         Ok(Self {})
     }
 }
@@ -380,9 +486,204 @@ impl RLPxMessage for PongMessage {
         let decompressed_data = snappy_decompress(msg_data)?;
         let (_, payload, remaining) = decode_rlp_item(&decompressed_data)?;
 
-        let empty: &[u8] = &[];
-        assert_eq!(payload, empty, "Pong payload should be &[]");
-        assert_eq!(remaining, empty, "Pong remaining should be &[]");
+        // Peer-controlled: a non-empty pong is a protocol error, not a bug here.
+        if !payload.is_empty() || !remaining.is_empty() {
+            return Err(RLPDecodeError::MalformedData);
+        }
         Ok(Self {})
+    }
+}
+
+#[cfg(test)]
+mod decode_tests {
+    use super::*;
+    use crate::rlpx::utils::snappy_compress;
+
+    /// The reason that a body decodes to, sent raw and sent compressed.
+    fn decoded(body: &[u8]) -> [Option<DisconnectReason>; 2] {
+        let compressed = snappy_compress(body.to_vec()).expect("compress");
+        [body, &compressed].map(|data| DisconnectMessage::decode(data).expect("decode").reason)
+    }
+
+    #[test]
+    fn disconnect_without_a_reason_round_trips() {
+        let mut encoded = vec![];
+        DisconnectMessage::new(None)
+            .encode(&mut encoded)
+            .expect("encode");
+        let message = DisconnectMessage::decode(&encoded).expect("decode");
+        assert_eq!(message.reason, None);
+        // The empty list, raw or compressed.
+        assert_eq!(decoded(&[0xc0]), [None, None]);
+        // No body at all. Its compressed form is the bare reason 0x00.
+        assert_eq!(
+            DisconnectMessage::decode(&[]).map(|message| message.reason),
+            Ok(None)
+        );
+    }
+
+    #[test]
+    fn disconnect_reasons_round_trip() {
+        for reason in DisconnectReason::all() {
+            let mut encoded = vec![];
+            DisconnectMessage::new(Some(reason))
+                .encode(&mut encoded)
+                .expect("encode");
+            let message = DisconnectMessage::decode(&encoded).expect("decode");
+            assert_eq!(message.reason, Some(reason));
+        }
+    }
+
+    /// Every form peers send: a list holding the reason, the bare reason byte, or the bare RLP
+    /// integer, each raw or snappy-compressed. `0x80` is the RLP form of 0.
+    #[test]
+    fn disconnect_reasons_are_read_from_every_wire_form() {
+        let defined = DisconnectReason::all()
+            .into_iter()
+            .filter(|reason| *reason != DisconnectReason::InvalidReason);
+        for reason in defined {
+            let code = u8::from(reason);
+            assert_eq!(decoded(&[code]), [Some(reason); 2], "bare {code:#04x}");
+            let item = if code == 0 { 0x80 } else { code };
+            assert_eq!(decoded(&[item]), [Some(reason); 2], "bare {item:#04x}");
+            assert_eq!(
+                decoded(&[0xc1, item]),
+                [Some(reason); 2],
+                "list {item:#04x}"
+            );
+        }
+        // Bytes that are no reason, and not a list either.
+        for code in [0x0c, 0x0f, 0x11, 0x7f, 0x81, 0xbf] {
+            assert_eq!(
+                decoded(&[code]),
+                [Some(DisconnectReason::InvalidReason); 2],
+                "bare {code:#04x}"
+            );
+        }
+    }
+
+    /// A list that holds anything but one reason, or that something follows, is malformed. It is
+    /// not a disconnect without a reason.
+    #[test]
+    fn malformed_disconnect_lists_are_rejected() {
+        for body in [
+            // A reason that is no canonical byte: 0x0100, 0 and 4 with a longer encoding, a
+            // truncated one, a list.
+            &[0xc3, 0x82, 0x01, 0x00][..],
+            &[0xc1, 0x00],
+            &[0xc2, 0x81, 0x04],
+            &[0xc1, 0x81],
+            &[0xc1, 0xc0],
+            &[0xc2, 0xc1, 0x04],
+            // An item after the reason.
+            &[0xc2, 0x04, 0x04],
+            &[0xc2, 0x80, 0xc0],
+            // Bytes after the list.
+            &[0xc0, 0x00],
+            &[0xc0, 0xc0],
+            &[0xc1, 0x04, 0x00],
+            &[0xc1, 0x04, 0xc1, 0x04],
+            // A list longer than the body.
+            &[0xc2, 0x04],
+            // A string that is not a bare byte.
+            &[0x82, 0x04, 0x04],
+        ] {
+            let compressed = snappy_compress(body.to_vec()).expect("compress");
+            for data in [body, &compressed] {
+                let decoded = DisconnectMessage::decode(data);
+                assert!(decoded.is_err(), "{body:02x?} as {data:02x?}: {decoded:?}");
+            }
+        }
+    }
+
+    /// Found by the `p2p_message` and `rlpx_frame` fuzz targets: a ping or pong whose body
+    /// was not the empty list hit an `assert_eq!` and panicked the connection task. Any
+    /// peer could send one, before or after Hello.
+    #[test]
+    fn ping_and_pong_with_a_body_are_rejected_not_panicked() {
+        for body in [
+            vec![0x01],
+            vec![0xc1, 0x01],
+            vec![0xc0, 0xc0],
+            vec![0x81, 0xff],
+        ] {
+            let data = snappy_compress(body).expect("compress");
+            assert!(PingMessage::decode(&data).is_err());
+            assert!(PongMessage::decode(&data).is_err());
+        }
+        // The empty list, and the empty string, which carries nothing either (see decode).
+        for body in [vec![0xc0], vec![0x80]] {
+            let empty = snappy_compress(body).expect("compress");
+            assert!(PingMessage::decode(&empty).is_ok());
+            assert!(PongMessage::decode(&empty).is_ok());
+        }
+    }
+
+    /// Capability used to skip its first byte as if it were a short list header, without
+    /// checking it: a string, a long-list header or a list whose length disagrees with
+    /// its fields was decoded anyway, as long as the bytes after it parsed.
+    #[test]
+    fn capability_checks_its_list_header() {
+        let eth = Capability::eth(68);
+        let encoded = eth.encode_to_vec();
+        assert_eq!(Capability::decode(&encoded), Ok(eth));
+
+        // `0x83 "eth" 0x44` behind a string header instead of a list header.
+        let mut as_string = encoded.clone();
+        as_string[0] = 0x80 + (as_string[0] - 0xc0);
+        assert!(Capability::decode(&as_string).is_err());
+
+        // A list header claiming one byte more than the input holds.
+        let mut too_long = encoded.clone();
+        too_long[0] += 1;
+        assert!(Capability::decode(&too_long).is_err());
+
+        // An extra field.
+        let mut extra = encoded;
+        extra[0] += 1;
+        extra.push(0x01);
+        assert!(Capability::decode(&extra).is_err());
+    }
+}
+
+#[cfg(test)]
+mod hello_tests {
+    use super::*;
+    use secp256k1::{SECP256K1, SecretKey};
+
+    /// The Hello message data with the given `protocolVersion` and the fields of `hello`.
+    fn encode_hello_with_version(hello: &HelloMessage, protocol_version: u64) -> Vec<u8> {
+        let mut buf = vec![];
+        Encoder::new(&mut buf)
+            .encode_field(&protocol_version)
+            .encode_field(&hello.client_id)
+            .encode_field(&hello.capabilities)
+            .encode_field(&0u8)
+            .encode_field(&decompress_pubkey(&hello.node_id))
+            .finish();
+        buf
+    }
+
+    fn hello() -> HelloMessage {
+        let key = SecretKey::from_slice(&[1; 32]).unwrap();
+        HelloMessage::new(
+            vec![Capability::eth(68)],
+            PublicKey::from_secret_key(SECP256K1, &key),
+            "test".to_string(),
+        )
+    }
+
+    #[test]
+    fn hello_with_a_higher_p2p_version_is_accepted() {
+        let hello = hello();
+        let decoded = HelloMessage::decode(&encode_hello_with_version(&hello, 6)).unwrap();
+        assert_eq!(decoded.node_id, hello.node_id);
+        assert_eq!(decoded.capabilities, hello.capabilities);
+    }
+
+    #[test]
+    fn hello_with_a_p2p_version_below_5_is_rejected() {
+        let hello = hello();
+        assert!(HelloMessage::decode(&encode_hello_with_version(&hello, 4)).is_err());
     }
 }

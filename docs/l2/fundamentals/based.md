@@ -32,11 +32,11 @@ To keep the system simple and avoid intricate inter-process communication, the S
 
 The **State Updater** is a new component tasked with maintaining and updating the Sequencer State. It interacts with the **Sequencer Registry** contract on L1 to determine the current lead Sequencer and adjusts the node’s state based on this information and local conditions. Its responsibilities include:
 
-- **Periodic Monitoring**: The State Updater runs at regular intervals, querying the `SequencerRegistry` contract to identify the current lead Sequencer.
+- **Periodic Monitoring**: The State Updater runs at regular intervals, querying the `SequencerRegistry` contract to identify the current lead Sequencer. If it can't read the contract for a while (30 seconds, or four intervals if that is longer), the node stops accepting blocks and batches from peers until it can, since the last lead Sequencer it knows of may have been replaced. Peers send each block and batch once per connection, so it then connects again to the ones whose blocks or batches it dropped.
 - **State Transitions**: It manages transitions between `Sequencing` and `Following` states based on these rules:
   - If the node is designated as the lead Sequencer, it enters the `Sequencing` state.
   - If the node is not the lead Sequencer, it enters the `Following` state.
-  - When a node ceases to be the lead Sequencer, it transitions to `Following` and reverts any uncommitted state to ensure consistency with the network.
+  - When a node ceases to be the lead Sequencer, it transitions to `Following` and reverts any uncommitted state to ensure consistency with the network. If its batch with the number of the last committed one isn't the one on L1, it stops sequencing without reverting anything, and logs the `ethrex l2 revert-batch --local-only <N>` command that fixes it. The node has to be stopped to run it, and gets the committed batches from L1 when it starts again.
   - When a node becomes the lead Sequencer, it transitions to `Sequencing` only if it is fully synced (i.e., has processed all blocks up to the last committed batch). If not, it remains in `Following` until it catches up.
 
 This component ensures that the node’s behavior aligns with its role, preventing conflicts and maintaining the integrity of the L2 state across the network.
@@ -367,7 +367,7 @@ For this we'll divide nodes into two different states:
 - **Following nodes**: These will keep up-to-date via the based P2P.
 - **Syncing nodes**: These will sync via 2 different mechanisms:
   - **P2P Syncing:** This is the same as full-sync and snap-sync on L1, but with some changes.
-  - **L1 Syncing:** Also used by provers to download batches from the L1.
+  - **L1 Syncing:** Also used by provers to download batches from the L1. The blocks come from the calldata of `commitBatch`, which doesn't have their fee configs: those are only in the blobs. So the node executes the blocks with its own fee config, and can't sync the ones that were produced with another one if it changes what their execution leads to.
   - In practice, these methods will compete to sync the node.
 
 ## Downsides

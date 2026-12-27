@@ -19,7 +19,7 @@ use ethrex_crypto::NativeCrypto;
 use ethrex_levm::{
     db::{Database, gen_db::GeneralizedDatabase},
     environment::{EVMConfig, Environment},
-    errors::{DatabaseError, TxValidationError, VMError},
+    errors::{DatabaseError, InternalError, TxValidationError, VMError},
     tracing::LevmCallTracer,
     vm::{VM, VMType},
 };
@@ -54,6 +54,41 @@ impl Database for TestDatabase {
 
     fn get_code_metadata(&self, _code_hash: H256) -> Result<CodeMetadata, DatabaseError> {
         Ok(CodeMetadata { length: 0 })
+    }
+}
+
+/// [`TestDatabase`], except that reading the L1 fee vault's account fails, as a
+/// transient database fault would.
+struct VaultReadFailsDatabase;
+
+impl Database for VaultReadFailsDatabase {
+    fn get_account_state(&self, address: Address) -> Result<AccountState, DatabaseError> {
+        if address == l1_fee_vault_addr() {
+            return Err(DatabaseError::Custom(
+                "injected vault read failure".to_string(),
+            ));
+        }
+        TestDatabase.get_account_state(address)
+    }
+
+    fn get_storage_value(&self, address: Address, key: H256) -> Result<U256, DatabaseError> {
+        TestDatabase.get_storage_value(address, key)
+    }
+
+    fn get_block_hash(&self, block_number: u64) -> Result<H256, DatabaseError> {
+        TestDatabase.get_block_hash(block_number)
+    }
+
+    fn get_chain_config(&self) -> Result<ChainConfig, DatabaseError> {
+        TestDatabase.get_chain_config()
+    }
+
+    fn get_account_code(&self, code_hash: H256) -> Result<Code, DatabaseError> {
+        TestDatabase.get_account_code(code_hash)
+    }
+
+    fn get_code_metadata(&self, code_hash: H256) -> Result<CodeMetadata, DatabaseError> {
+        TestDatabase.get_code_metadata(code_hash)
     }
 }
 
@@ -108,8 +143,8 @@ fn make_tx_with_calldata(gas_limit: u64, to: Address, data: Bytes) -> Transactio
     Transaction::EIP1559Transaction(EIP1559Transaction {
         chain_id: 1,
         nonce: 0,
-        max_priority_fee_per_gas: 0,
-        max_fee_per_gas: GAS_PRICE,
+        max_priority_fee_per_gas: U256::from(0u64),
+        max_fee_per_gas: U256::from(GAS_PRICE),
         gas_limit,
         to: TxKind::Call(to),
         value: U256::zero(),
@@ -143,7 +178,7 @@ fn make_env(gas_limit: u64) -> Environment {
         slot_number: U256::zero(),
         chain_id: U256::from(1),
         base_fee_per_gas: U256::from(GAS_PRICE),
-        base_blob_fee_per_gas: U256::from(1),
+        base_blob_fee_per_gas: Some(U256::from(1)),
         gas_price: U256::from(GAS_PRICE),
         block_excess_blob_gas: None,
         block_blob_gas_used: None,
@@ -156,6 +191,11 @@ fn make_env(gas_limit: u64) -> Environment {
         is_privileged: false,
         fee_token: None,
         disable_balance_check: false,
+        disable_nonce_check: false,
+        trace_eth_transfers: false,
+        disable_gas_allowance_check: false,
+        disable_sender_eoa_check: false,
+        disable_execution_gas_cap: false,
         is_system_call: false,
     }
 }
@@ -186,6 +226,12 @@ fn make_db_with_accounts(
 
 /// A transaction with gas_limit = intrinsic_gas (21000) should be rejected upfront
 /// when L1 fee config is set, because there's no room for l1_gas after intrinsic gas.
+///
+/// The variant must be `L1GasReservationTooLow`, not `IntrinsicGasTooLow`: the
+/// shortfall is against the reserved `l1_gas`, which tracks L1 fees and the block's
+/// gas price, so the same tx can succeed in a later block. The payload builders
+/// evict on `IntrinsicGasTooLow`, so conflating the two would drop recoverable txs
+/// from the mempool.
 #[test]
 fn test_insufficient_gas_for_l1_fee_rejected() {
     let gas_limit = 21_000;
@@ -205,6 +251,7 @@ fn test_insufficient_gas_for_l1_fee_rejected() {
         LevmCallTracer::disabled(),
         VMType::L2(fee_config()),
         &NativeCrypto,
+        None,
     )
     .unwrap();
 
@@ -212,9 +259,10 @@ fn test_insufficient_gas_for_l1_fee_rejected() {
     assert!(
         matches!(
             result,
-            Err(VMError::TxValidation(TxValidationError::IntrinsicGasTooLow))
+            Err(VMError::TxValidation(ref e))
+                if matches!(e.as_ref(), TxValidationError::L1GasReservationTooLow)
         ),
-        "Expected IntrinsicGasTooLow, got {result:?}"
+        "Expected L1GasReservationTooLow, got {result:?}"
     );
 }
 
@@ -242,6 +290,7 @@ fn test_gas_limit_exactly_covers_intrinsic_plus_l1() {
         LevmCallTracer::disabled(),
         VMType::L2(fee_config()),
         &NativeCrypto,
+        None,
     )
     .unwrap();
 
@@ -274,6 +323,7 @@ fn test_no_l1_fee_config_21000_is_enough() {
         LevmCallTracer::disabled(),
         VMType::L2(no_l1_fee_config),
         &NativeCrypto,
+        None,
     )
     .unwrap();
 
@@ -303,6 +353,7 @@ fn test_l1_fee_vault_receives_full_payment() {
         LevmCallTracer::disabled(),
         VMType::L2(fee_config()),
         &NativeCrypto,
+        None,
     )
     .unwrap();
 
@@ -369,6 +420,7 @@ fn test_contract_execution_with_l1_gas_reservation() {
         LevmCallTracer::disabled(),
         VMType::L2(fee_config()),
         &NativeCrypto,
+        None,
     )
     .unwrap();
 
@@ -433,6 +485,7 @@ fn test_oog_revert_still_pays_l1_fee_vault() {
         LevmCallTracer::disabled(),
         VMType::L2(fee_config()),
         &NativeCrypto,
+        None,
     )
     .unwrap();
 
@@ -520,6 +573,7 @@ fn test_eip7623_floor_plus_l1_gas_rejected_when_insufficient() {
         LevmCallTracer::disabled(),
         VMType::L2(fee_config()),
         &NativeCrypto,
+        None,
     )
     .unwrap();
 
@@ -527,9 +581,10 @@ fn test_eip7623_floor_plus_l1_gas_rejected_when_insufficient() {
     assert!(
         matches!(
             result,
-            Err(VMError::TxValidation(TxValidationError::IntrinsicGasTooLow))
+            Err(VMError::TxValidation(ref e))
+                if matches!(e.as_ref(), TxValidationError::L1GasReservationTooLow)
         ),
-        "Expected IntrinsicGasTooLow when gas_limit < floor + l1_gas, got {result:?}"
+        "Expected L1GasReservationTooLow when gas_limit < floor + l1_gas, got {result:?}"
     );
 }
 
@@ -560,6 +615,7 @@ fn test_eip7623_floor_plus_l1_gas_exactly_covered_succeeds() {
         LevmCallTracer::disabled(),
         VMType::L2(fee_config()),
         &NativeCrypto,
+        None,
     )
     .unwrap();
 
@@ -575,5 +631,50 @@ fn test_eip7623_floor_plus_l1_gas_exactly_covered_succeeds() {
     assert_eq!(
         l1_vault_balance, expected_l1_fee,
         "L1 fee vault should receive full l1_gas * gas_price"
+    );
+}
+
+/// A failed read of the L1 fee vault's account is a database failure: it must reach
+/// the caller as one, not be recast as `InsufficientAccountFunds`, which would reject
+/// a valid transaction (and with it the block) because of a fault of this node.
+#[test]
+fn test_l1_fee_vault_read_failure_is_a_database_error() {
+    let tx = make_tx(22_000);
+    let gas_limit = 21_000 + compute_l1_gas(&tx);
+    let tx = make_tx(gas_limit);
+
+    let env = make_env(gas_limit);
+    let accounts: FxHashMap<Address, Account> = [(
+        sender_addr(),
+        Account::new(
+            U256::from(SENDER_BALANCE),
+            Code::default(),
+            0,
+            FxHashMap::default(),
+        ),
+    )]
+    .into_iter()
+    .collect();
+    let mut db =
+        GeneralizedDatabase::new_with_account_state(Arc::new(VaultReadFailsDatabase), accounts);
+
+    let mut vm = VM::new(
+        env,
+        &mut db,
+        &tx,
+        LevmCallTracer::disabled(),
+        VMType::L2(fee_config()),
+        &NativeCrypto,
+        None,
+    )
+    .unwrap();
+
+    let result = vm.execute();
+    assert!(
+        matches!(
+            result,
+            Err(VMError::Internal(ref e)) if matches!(e.as_ref(), InternalError::Database(_))
+        ),
+        "Expected the vault read's database error, got {result:?}"
     );
 }

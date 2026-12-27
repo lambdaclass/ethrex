@@ -25,8 +25,6 @@ pub enum UtilsError {
     RetrievalError(String),
     #[error("Inconsistent Storage: {0}")]
     InconsistentStorage(String),
-    #[error("Conversion Error: {0}")]
-    ConversionError(String),
     #[error("Failed due to a Store error: {0}")]
     StoreError(#[from] ethrex_storage::error::StoreError),
     #[error("Failed to produce the blob bundle")]

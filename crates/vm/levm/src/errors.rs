@@ -7,16 +7,36 @@ use ethrex_common::{
 use serde::{Deserialize, Serialize};
 use thiserror;
 
+use crate::memory::ReturnData;
+
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, Serialize, Deserialize, Display)]
 pub enum VMError {
     /// Errors that break execution, they shouldn't ever happen. Contains subcategory `DatabaseError`.
-    Internal(#[from] InternalError),
+    /// Boxed to keep `VMError` (and every hot `Result<_, VMError>` in the opcode loop) at 16 bytes.
+    Internal(Box<InternalError>),
     /// Returned when a transaction doesn't pass all validations before executing.
-    TxValidation(#[from] TxValidationError),
+    /// Boxed to keep `VMError` at 16 bytes.
+    TxValidation(Box<TxValidationError>),
     /// Errors contemplated by the EVM, they revert and consume all gas of the current context.
     ExceptionalHalt(#[from] ExceptionalHalt),
     /// Revert Opcode called. It behaves like ExceptionalHalt, except it doesn't consume all gas left.
     RevertOpcode,
+}
+
+impl From<InternalError> for VMError {
+    #[cold]
+    #[inline(never)]
+    fn from(err: InternalError) -> Self {
+        VMError::Internal(Box::new(err))
+    }
+}
+
+impl From<TxValidationError> for VMError {
+    #[cold]
+    #[inline(never)]
+    fn from(err: TxValidationError) -> Self {
+        VMError::TxValidation(Box::new(err))
+    }
 }
 
 impl VMError {
@@ -30,11 +50,20 @@ impl VMError {
     pub fn is_revert_opcode(&self) -> bool {
         matches!(self, VMError::RevertOpcode)
     }
+
+    /// Whether this is a failure of the node's database rather than a verdict on the
+    /// transaction. Code that turns execution errors into a revert or an invalid
+    /// transaction must propagate these instead.
+    pub fn is_database(&self) -> bool {
+        matches!(self, VMError::Internal(e) if matches!(e.as_ref(), InternalError::Database(_)))
+    }
 }
 
 impl From<DatabaseError> for VMError {
+    #[cold]
+    #[inline(never)]
     fn from(err: DatabaseError) -> Self {
-        VMError::Internal(InternalError::Database(err))
+        VMError::Internal(Box::new(InternalError::Database(err)))
     }
 }
 
@@ -47,8 +76,10 @@ impl From<PrecompileError> for VMError {
 /// Useful to use ? in try_into, specially when slicing with known bounds to fixed size arrays,
 /// which is a error that never really happens.
 impl From<std::array::TryFromSliceError> for VMError {
+    #[cold]
+    #[inline(never)]
     fn from(_: std::array::TryFromSliceError) -> Self {
-        VMError::Internal(InternalError::TypeConversion)
+        VMError::Internal(Box::new(InternalError::TypeConversion))
     }
 }
 
@@ -103,6 +134,16 @@ pub enum TxValidationError {
     IntrinsicGasTooLow,
     #[error("Transaction gas limit lower than the gas cost floor for calldata tokens")]
     IntrinsicGasBelowFloorGasCost,
+    /// L2-only. Raised by the L2 hook's `reserve_l1_gas` when the gas limit cannot
+    /// cover the L1 data-availability gas reserved on top of the intrinsic cost or
+    /// the calldata floor. Distinct from [`TxValidationError::IntrinsicGasTooLow`]
+    /// on purpose: the reserved amount is derived from the L1 fee config and the
+    /// block's gas price, so this failure is TRANSIENT — the same transaction can
+    /// succeed in a later block once L1 fees drop. Consumers that classify errors
+    /// as permanent-vs-transient (the payload builders' `is_deterministic_invalid`)
+    /// rely on the two not being conflated.
+    #[error("Transaction gas limit cannot cover the reserved L1 data availability gas")]
+    L1GasReservationTooLow,
     #[error(
         "Gas allowance exceeded. Block gas limit: {block_gas_limit}, transaction gas limit: {tx_gas_limit}"
     )]
@@ -119,6 +160,10 @@ pub enum TxValidationError {
         base_fee_per_blob_gas: U256,
         tx_max_fee_per_blob_gas: U256,
     },
+    #[error("Type 1 transactions are not supported before the Berlin fork")]
+    Type1TxPreFork,
+    #[error("Type 2 transactions are not supported before the London fork")]
+    Type2TxPreFork,
     #[error("Type 3 transactions are not supported before the Cancun fork")]
     Type3TxPreFork,
     #[error("Type 3 transaction without blobs")]
@@ -140,12 +185,16 @@ pub enum TxValidationError {
     Type4TxAuthorizationListIsEmpty,
     #[error("Contract creation in type 4 transaction")]
     Type4TxContractCreation,
+    #[error("Frame transactions (EIP-8141) are not supported before the Hegota fork")]
+    FrameTxPreFork,
     #[error("Gas limit price product overflow")]
     GasLimitPriceProductOverflow,
     #[error(
         "Transaction gas limit exceeds maximum. Transaction hash: {tx_hash}, transaction gas limit: {tx_gas_limit}"
     )]
     TxMaxGasLimitExceeded { tx_hash: H256, tx_gas_limit: u64 },
+    #[error("Invalid frame transaction: VERIFY frame did not call APPROVE or payer not approved")]
+    InvalidFrameTransaction,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, Serialize, Deserialize)]
@@ -187,6 +236,27 @@ impl InternalError {
     pub fn msg(msg: &'static str) -> Self {
         Self::Custom(msg.to_owned())
     }
+
+    /// `fallback`, the verdict the caller gives a failed balance or nonce update, unless
+    /// `self` is a database failure: that is propagated as itself, never recast as a
+    /// verdict on the transaction.
+    pub fn unless_database(self, fallback: impl Into<VMError>) -> VMError {
+        match self {
+            InternalError::Database(_) => self.into(),
+            _ => fallback.into(),
+        }
+    }
+
+    /// `self` with `context` prepended. A database failure stays one, so callers up the
+    /// stack can still tell it from a broken invariant.
+    pub fn with_context(self, context: &str) -> Self {
+        match self {
+            InternalError::Database(DatabaseError::Custom(msg)) => {
+                InternalError::Database(DatabaseError::Custom(format!("{context}: {msg}")))
+            }
+            other => InternalError::Custom(format!("{context}: {other}")),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, Serialize, Deserialize)]
@@ -211,6 +281,14 @@ pub enum PrecompileError {
     ModExpModulusTooLarge,
     #[error("Coordinate Exceeds Field Modulus")]
     CoordinateExceedsFieldModulus,
+    /// EXECUTE precompile: the L1-submitted block failed stateless validation.
+    /// Attacker-controllable: tx continues, forwarded gas is consumed, tx is includable.
+    #[error("EXECUTE: stateless validation failed")]
+    ExecuteValidationFailed,
+    /// EXECUTE precompile: the calldata is malformed or violates L2 constraints.
+    /// Attacker-controllable input: treat as CALL-level failure, not an internal invariant.
+    #[error("EXECUTE: invalid input for native-rollup execution")]
+    ExecuteInvalidInput,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error, Serialize, Deserialize)]
@@ -249,6 +327,12 @@ pub struct ExecutionReport {
     pub state_gas_used: u64,
     pub output: Bytes,
     pub logs: Vec<Log>,
+    /// For frame transactions: the address that paid for gas
+    pub payer_address: Option<Address>,
+    /// For frame transactions: per-frame results (status, gas_used, logs).
+    /// `status` is a `FRAME_RECEIPT_STATUS_*` code (0 = failure, 1 = success,
+    /// 3 = skipped due to failed atomic batch, per EIP-8141 receipt encoding).
+    pub frame_results: Option<Vec<(u8, u64, Vec<Log>)>>,
 }
 
 impl ExecutionReport {
@@ -264,7 +348,7 @@ pub struct ContextResult {
     pub gas_used: u64,
     /// Gas spent after refunds (what the user actually pays).
     pub gas_spent: u64,
-    pub output: Bytes,
+    pub output: ReturnData,
 }
 
 impl ContextResult {

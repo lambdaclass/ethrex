@@ -10,6 +10,7 @@
 //! of a committed slot must still resolve to the committed value, not `0`.
 
 use bytes::Bytes;
+use ethrex_common::seeded_hash::SeededHashMap;
 use ethrex_common::{
     Address, H256, U256,
     constants::EMPTY_KECCAK_HASH,
@@ -90,7 +91,7 @@ fn env(fork: Fork) -> Environment {
         slot_number: U256::zero(),
         chain_id: U256::from(1),
         base_fee_per_gas: U256::zero(),
-        base_blob_fee_per_gas: U256::from(1),
+        base_blob_fee_per_gas: Some(U256::from(1)),
         gas_price: U256::zero(),
         block_excess_blob_gas: None,
         block_blob_gas_used: None,
@@ -103,6 +104,11 @@ fn env(fork: Fork) -> Environment {
         is_privileged: false,
         fee_token: None,
         disable_balance_check: true,
+        disable_nonce_check: false,
+        trace_eth_transfers: false,
+        disable_gas_allowance_check: false,
+        disable_sender_eoa_check: false,
+        disable_execution_gas_cap: false,
         is_system_call: false,
     }
 }
@@ -111,8 +117,8 @@ fn dummy_tx() -> Transaction {
     Transaction::EIP1559Transaction(EIP1559Transaction {
         chain_id: 1,
         nonce: 0,
-        max_priority_fee_per_gas: 0,
-        max_fee_per_gas: 0,
+        max_priority_fee_per_gas: U256::from(0u64),
+        max_fee_per_gas: U256::from(0u64),
         gas_limit: 1_000_000,
         to: TxKind::Call(Address::from_low_u64_be(RECIPIENT)),
         value: U256::zero(),
@@ -125,7 +131,7 @@ fn dummy_tx() -> Transaction {
 /// A `DestroyedModified` account holding only the slots written after recreation,
 /// as the per-flush drain-back leaves it in `initial_accounts_state`.
 fn destroyed_modified_with(slot: H256, value: U256) -> LevmAccount {
-    let mut storage = FxHashMap::default();
+    let mut storage = SeededHashMap::default();
     storage.insert(slot, value);
     LevmAccount {
         info: AccountInfo {
@@ -133,7 +139,7 @@ fn destroyed_modified_with(slot: H256, value: U256) -> LevmAccount {
             balance: U256::zero(),
             nonce: 1,
         },
-        storage,
+        storage: storage.into(),
         // Trie storage was wiped on destruction; only in-block writes are valid.
         has_storage: false,
         status: AccountStatus::DestroyedModified,
@@ -154,6 +160,7 @@ fn sload_after_flush_returns_committed_value_for_destroyed_modified() {
         LevmCallTracer::disabled(),
         VMType::L1,
         &NativeCrypto,
+        None,
     )
     .expect("VM::new");
 
@@ -197,6 +204,7 @@ fn sload_unwritten_slot_on_destroyed_modified_reads_zero_not_stale_initial() {
         LevmCallTracer::disabled(),
         VMType::L1,
         &NativeCrypto,
+        None,
     )
     .expect("VM::new");
 

@@ -34,6 +34,7 @@ pub fn migrate_block_header(header: LibmdbxBlockHeader) -> BlockHeader {
         requests_hash: header.requests_hash,
         block_access_list_hash: None,
         slot_number: None,
+        burned_fees: None,
     }
 }
 
@@ -65,8 +66,8 @@ pub fn migrate_transaction(tx: LibmdbxTransaction) -> Transaction {
             Transaction::EIP1559Transaction(EIP1559Transaction {
                 chain_id: tx.chain_id,
                 nonce: tx.nonce,
-                max_priority_fee_per_gas: tx.max_priority_fee_per_gas,
-                max_fee_per_gas: tx.max_fee_per_gas,
+                max_priority_fee_per_gas: tx.max_priority_fee_per_gas.into(),
+                max_fee_per_gas: tx.max_fee_per_gas.into(),
                 gas_limit: tx.gas_limit,
                 to: match tx.to {
                     LibmdbxTxKind::Create => TxKind::Create,
@@ -75,12 +76,13 @@ pub fn migrate_transaction(tx: LibmdbxTransaction) -> Transaction {
                 value: tx.value,
                 data: tx.data,
                 access_list: tx.access_list,
-                signature_y_parity: tx.signature_y_parity,
+                signature_y_parity: u8::from(tx.signature_y_parity).into(),
                 signature_r: tx.signature_r,
                 signature_s: tx.signature_s,
                 inner_hash: tx.inner_hash,
                 sender_cache: Default::default(),
                 cached_canonical: Default::default(),
+                verified_digest: Default::default(),
             })
         }
         LibmdbxTransaction::LegacyTransaction(tx) => {
@@ -99,6 +101,7 @@ pub fn migrate_transaction(tx: LibmdbxTransaction) -> Transaction {
                 s: tx.s,
                 inner_hash: tx.inner_hash,
                 sender_cache: Default::default(),
+                verified_digest: Default::default(),
             })
         }
         LibmdbxTransaction::EIP2930Transaction(tx) => {
@@ -114,20 +117,21 @@ pub fn migrate_transaction(tx: LibmdbxTransaction) -> Transaction {
                 value: tx.value,
                 data: tx.data,
                 access_list: tx.access_list,
-                signature_y_parity: tx.signature_y_parity,
+                signature_y_parity: u8::from(tx.signature_y_parity).into(),
                 signature_r: tx.signature_r,
                 signature_s: tx.signature_s,
                 inner_hash: tx.inner_hash,
                 sender_cache: Default::default(),
                 cached_canonical: Default::default(),
+                verified_digest: Default::default(),
             })
         }
         LibmdbxTransaction::EIP4844Transaction(tx) => {
             Transaction::EIP4844Transaction(EIP4844Transaction {
                 chain_id: tx.chain_id,
                 nonce: tx.nonce,
-                max_priority_fee_per_gas: tx.max_priority_fee_per_gas,
-                max_fee_per_gas: tx.max_fee_per_gas,
+                max_priority_fee_per_gas: tx.max_priority_fee_per_gas.into(),
+                max_fee_per_gas: tx.max_fee_per_gas.into(),
                 gas: tx.gas,
                 to: tx.to,
                 value: tx.value,
@@ -135,20 +139,21 @@ pub fn migrate_transaction(tx: LibmdbxTransaction) -> Transaction {
                 access_list: tx.access_list,
                 max_fee_per_blob_gas: tx.max_fee_per_blob_gas,
                 blob_versioned_hashes: tx.blob_versioned_hashes,
-                signature_y_parity: tx.signature_y_parity,
+                signature_y_parity: u8::from(tx.signature_y_parity).into(),
                 signature_r: tx.signature_r,
                 signature_s: tx.signature_s,
                 inner_hash: tx.inner_hash,
                 sender_cache: Default::default(),
                 cached_canonical: Default::default(),
+                verified_digest: Default::default(),
             })
         }
         LibmdbxTransaction::EIP7702Transaction(tx) => {
             Transaction::EIP7702Transaction(EIP7702Transaction {
                 chain_id: tx.chain_id,
                 nonce: tx.nonce,
-                max_priority_fee_per_gas: tx.max_priority_fee_per_gas,
-                max_fee_per_gas: tx.max_fee_per_gas,
+                max_priority_fee_per_gas: tx.max_priority_fee_per_gas.into(),
+                max_fee_per_gas: tx.max_fee_per_gas.into(),
                 gas_limit: tx.gas_limit,
                 to: tx.to,
                 value: tx.value,
@@ -166,12 +171,13 @@ pub fn migrate_transaction(tx: LibmdbxTransaction) -> Transaction {
                         s_signature: auth.s_signature,
                     })
                     .collect(),
-                signature_y_parity: tx.signature_y_parity,
+                signature_y_parity: u8::from(tx.signature_y_parity).into(),
                 signature_r: tx.signature_r,
                 signature_s: tx.signature_s,
                 inner_hash: tx.inner_hash,
                 sender_cache: Default::default(),
                 cached_canonical: Default::default(),
+                verified_digest: Default::default(),
             })
         }
         LibmdbxTransaction::PrivilegedL2Transaction(tx) => {

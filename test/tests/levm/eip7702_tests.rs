@@ -81,6 +81,7 @@ fn create_legacy_tx(nonce: u64, gas: u64, to: Address, value: U256, data: Bytes)
         s: U256::zero(),
         inner_hash: OnceCell::new(),
         sender_cache: OnceCell::new(),
+        verified_digest: Default::default(),
     })
 }
 
@@ -162,6 +163,7 @@ fn test_initial_tx_to_delegated_account_no_cold_access_charge() {
         LevmCallTracer::disabled(),
         VMType::L1,
         &NativeCrypto,
+        None,
     )
     .expect("Failed to create VM");
 
@@ -255,6 +257,7 @@ fn test_delegated_address_is_warmed_after_resolution() {
         LevmCallTracer::disabled(),
         VMType::L1,
         &NativeCrypto,
+        None,
     )
     .expect("Failed to create VM");
 

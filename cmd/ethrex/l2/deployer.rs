@@ -1,7 +1,7 @@
 use std::{
     fs::{File, OpenOptions, read_to_string},
     io::{BufWriter, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
     str::FromStr,
 };
@@ -9,12 +9,16 @@ use std::{
 use bytes::Bytes;
 use clap::Parser;
 use ethrex_common::H256;
+use ethrex_common::constants::TX_MAX_GAS_LIMIT_AMSTERDAM;
 use ethrex_common::utils::keccak;
 use ethrex_common::{
     Address, U256,
-    types::{Genesis, TxType},
+    types::{Genesis, GenesisError, TxType, child_gas_limits},
 };
-use ethrex_l2::{sequencer::utils::get_git_commit_hash, utils::test_data_io::read_genesis_file};
+use ethrex_l2::sequencer::native_rollup::settlement::{
+    BLOCK_INPUT_RESERVE, MIN_L2_GAS_LIMIT, can_settle, check_l2_rules,
+};
+use ethrex_l2::sequencer::utils::get_git_commit_hash;
 use ethrex_l2_common::{calldata::Value, prover::ProverType, utils::get_address_from_secret_key};
 use ethrex_l2_rpc::signer::{LocalSigner, Signer};
 use ethrex_l2_sdk::{
@@ -41,6 +45,8 @@ use url::Url;
 use ethrex_config::networks::{
     LOCAL_DEVNET_GENESIS_CONTENTS, LOCAL_DEVNET_PRIVATE_KEYS, LOCAL_DEVNETL2_GENESIS_CONTENTS,
 };
+
+use ethrex_common::types::GenesisAccount;
 
 #[derive(Parser)]
 pub struct DeployerOptions {
@@ -265,17 +271,21 @@ pub struct DeployerOptions {
         value_name = "ADDRESS",
         env = "ETHREX_ON_CHAIN_PROPOSER_OWNER",
         help_heading = "Deployer options",
-        help = "Address of the owner of the OnChainProposer contract, who can upgrade the contract."
+        help = "Address of the owner of the OnChainProposer contract, who can upgrade the contract.",
+        required_unless_present = "native_rollups",
+        conflicts_with = "native_rollups"
     )]
-    pub on_chain_proposer_owner: Address,
+    pub on_chain_proposer_owner: Option<Address>,
     #[arg(
         long,
         value_name = "ADDRESS",
         env = "ETHREX_BRIDGE_OWNER",
         help_heading = "Deployer options",
-        help = "Address of the owner of the CommonBridge contract, who can upgrade the contract."
+        help = "Address of the owner of the CommonBridge contract, who can upgrade the contract.",
+        required_unless_present = "native_rollups",
+        conflicts_with = "native_rollups"
     )]
-    pub bridge_owner: Address,
+    pub bridge_owner: Option<Address>,
     #[arg(
         long,
         value_name = "PRIVATE_KEY",
@@ -380,6 +390,41 @@ pub struct DeployerOptions {
         help = "This address will be registered as an initial fee token"
     )]
     pub initial_fee_token: Option<Address>,
+    #[arg(
+        long = "native-rollups",
+        default_value = "false",
+        value_name = "BOOLEAN",
+        env = "ETHREX_NATIVE_ROLLUPS",
+        action = ArgAction::SetTrue,
+        help_heading = "Native rollups options",
+        help = "If set, deploy NativeRollup.sol instead of the standard L2 contracts."
+    )]
+    pub native_rollups: bool,
+    #[arg(
+        long = "native-rollups.relayer-pk",
+        value_name = "PRIVATE_KEY",
+        value_parser = parse_private_key,
+        env = "ETHREX_NATIVE_ROLLUPS_RELAYER_PK",
+        help_heading = "Native rollups options",
+        help = "Private key for the relayer account on L2 (signs processL1Message txs). Required with --native-rollups."
+    )]
+    pub native_rollups_relayer_pk: Option<SecretKey>,
+    #[arg(
+        long = "native-rollups.advancer-address",
+        value_name = "ADDRESS",
+        env = "ETHREX_NATIVE_ROLLUPS_ADVANCER_ADDRESS",
+        help_heading = "Native rollups options",
+        help = "L1 address authorized to call NativeRollup.advance(). Defaults to the deployer address."
+    )]
+    pub native_rollups_advancer_address: Option<Address>,
+    #[arg(
+        long = "native-rollups.finality-delay",
+        value_name = "SECONDS",
+        env = "ETHREX_NATIVE_ROLLUPS_FINALITY_DELAY",
+        help_heading = "Native rollups options",
+        help = "Seconds a state root must age on L1 before its withdrawals can be claimed (NativeRollup.FINALITY_DELAY, immutable). Required with --native-rollups — no default, so a deploy can't silently bake 0. Pass 0 explicitly for a local demo (instant finality); production must pass a reorg-safe value."
+    )]
+    pub native_rollups_finality_delay: Option<u64>,
 }
 
 impl Default for DeployerOptions {
@@ -431,15 +476,15 @@ impl Default for DeployerOptions {
             // 0x4417092b70a3e5f10dc504d0947dd256b965fc62
             // Private Key: 0x941e103320615d394a55708be13e45994c7d93b932b064dbcb2b511fe3254e2e
             // (also found on fixtures/keys/private_keys_l1.txt)
-            on_chain_proposer_owner: H160([
+            on_chain_proposer_owner: Some(H160([
                 0x44, 0x17, 0x09, 0x2b, 0x70, 0xa3, 0xe5, 0xf1, 0x0d, 0xc5, 0x04, 0xd0, 0x94, 0x7d,
                 0xd2, 0x56, 0xb9, 0x65, 0xfc, 0x62,
-            ]),
+            ])),
             // 0x4417092b70a3e5f10dc504d0947dd256b965fc62
-            bridge_owner: H160([
+            bridge_owner: Some(H160([
                 0x44, 0x17, 0x09, 0x2b, 0x70, 0xa3, 0xe5, 0xf1, 0x0d, 0xc5, 0x04, 0xd0, 0x94, 0x7d,
                 0xd2, 0x56, 0xb9, 0x65, 0xfc, 0x62,
-            ]),
+            ])),
             // Private Key: 0x941e103320615d394a55708be13e45994c7d93b932b064dbcb2b511fe3254e2e
             bridge_owner_pk: Some(
                 SecretKey::from_slice(
@@ -457,11 +502,21 @@ impl Default for DeployerOptions {
             deploy_based_contracts: false,
             sequencer_registry_owner: None,
             inclusion_max_wait: 3000,
-            l2_gas_limit: 30_000_000,
+            // Native-rollup L2 blocks are re-executed on L1 by the EXECUTE precompile,
+            // which charges `l2GasLimit` of *regular/compute* gas. EIP-8037 (Amsterdam+)
+            // caps a tx's regular gas at TX_MAX_GAS_LIMIT_AMSTERDAM (2^24 ≈ 16.77M), so
+            // l2GasLimit must stay below that (with headroom for the witness charge and
+            // the 63/64 call-gas rule) or advance() can never fund EXECUTE. 15M leaves
+            // room for an EXECUTE input of ~43 KB; see `native_rollup::settlement`.
+            l2_gas_limit: 15_000_000,
             use_compiled_genesis: true,
             router: None,
             deploy_router: false,
             initial_fee_token: None,
+            native_rollups: false,
+            native_rollups_relayer_pk: None,
+            native_rollups_advancer_address: None,
+            native_rollups_finality_delay: None,
         }
     }
 }
@@ -503,6 +558,8 @@ pub enum DeployerError {
     BytecodeNotFound,
     #[error("Failed to parse genesis")]
     Genesis,
+    #[error("Failed to read the genesis {0}: {1}")]
+    GenesisFile(PathBuf, GenesisError),
     #[error("Transaction receipt error")]
     TransactionReceiptError,
 }
@@ -556,6 +613,18 @@ const SP1_VERIFIER_BYTECODE: &[u8] = include_bytes!(concat!(
     "/contracts/solc_out/SP1Verifier.bytecode"
 ));
 
+/// Creation bytecode of the NativeRollup contract (for deployment to L1).
+const NATIVE_ROLLUP_BYTECODE: &[u8] = include_bytes!(concat!(
+    env!("OUT_DIR"),
+    "/contracts/solc_out/NativeRollup.bytecode"
+));
+
+/// Runtime bytecode of the L2Bridge contract (for L2 genesis predeploy).
+const L2_BRIDGE_RUNTIME_BYTECODE: &[u8] = include_bytes!(concat!(
+    env!("OUT_DIR"),
+    "/contracts/solc_out/L2Bridge.bytecode"
+));
+
 const INITIALIZE_ON_CHAIN_PROPOSER_SIGNATURE_BASED: &str = "initialize(bool,address,bool,bool,bool,bool,address,address,address,address,bytes32,bytes32,bytes32,bytes32,address,uint256,address)";
 const INITIALIZE_ON_CHAIN_PROPOSER_SIGNATURE: &str = "initialize(bool,address,bool,bool,bool,bool,address,address,address,address,bytes32,bytes32,bytes32,bytes32,uint256,address)";
 const INITIALIZE_TIMELOCK_SIGNATURE: &str = "initialize(uint256,address[],address,address,address)";
@@ -572,6 +641,12 @@ const ROUTER_REGISTER_SIGNATURE: &str = "register(uint256,address)";
 // deploy transaction is still pending
 const TRANSACTION_GAS_LIMIT: u64 = 10_000_000;
 
+// NativeRollup.sol is a large contract (~14 KiB runtime). At Amsterdam+ the
+// EIP-8037 code-deposit cost is ~1530 gas per code byte, so deploying it costs
+// ~23M gas — far above TRANSACTION_GAS_LIMIT. Give the native-rollup deploy its
+// own higher limit (kept below the native L1 block gas limit).
+const NATIVE_ROLLUP_DEPLOY_GAS_LIMIT: u64 = 60_000_000;
+
 #[derive(Clone)]
 pub struct ContractAddresses {
     pub on_chain_proposer_address: Address,
@@ -583,6 +658,22 @@ pub struct ContractAddresses {
     pub aligned_aggregator_address: Address,
     pub router: Option<Address>,
     pub timelock_address: Option<Address>,
+}
+
+fn read_genesis(path: &Path) -> Result<Genesis, DeployerError> {
+    Genesis::try_from(path).map_err(|e| DeployerError::GenesisFile(path.to_path_buf(), e))
+}
+
+/// The genesis of the L1, whose rich accounts make the deposits of `--deposit-rich`.
+fn read_l1_genesis(opts: &DeployerOptions) -> Result<Genesis, DeployerError> {
+    if opts.use_compiled_genesis {
+        return serde_json::from_str(LOCAL_DEVNET_GENESIS_CONTENTS)
+            .map_err(|_| DeployerError::Genesis);
+    }
+    let genesis_path = opts.genesis_l1_path.as_ref();
+    read_genesis(genesis_path.ok_or(DeployerError::ConfigValueNotSet(
+        "--genesis-l1-path".to_string(),
+    ))?)
 }
 
 pub async fn deploy_l1_contracts(
@@ -606,12 +697,14 @@ pub async fn deploy_l1_contracts(
     let genesis: Genesis = if opts.use_compiled_genesis {
         serde_json::from_str(LOCAL_DEVNETL2_GENESIS_CONTENTS).map_err(|_| DeployerError::Genesis)?
     } else {
-        read_genesis_file(
-            opts.genesis_l2_path
-                .to_str()
-                .ok_or(DeployerError::FailedToGetStringFromPath)?,
-        )
+        read_genesis(&opts.genesis_l2_path)?
     };
+    // Only the deposits need it, and they come last. One that cannot be read stops the deployment
+    // here, before anything is sent to the L1.
+    let genesis_l1 = opts
+        .deposit_rich
+        .then(|| read_l1_genesis(&opts))
+        .transpose()?;
 
     let (contract_addresses, deploy_tx_hashes) =
         deploy_contracts(&eth_client, &opts, &signer).await?;
@@ -653,12 +746,17 @@ pub async fn deploy_l1_contracts(
         });
     }
 
-    if opts.deposit_rich {
-        let _ = make_deposits(contract_addresses.bridge_address, &eth_client, &opts)
-            .await
-            .inspect_err(|err| {
-                warn!("Failed to make deposits: {err}");
-            });
+    if let Some(genesis_l1) = genesis_l1 {
+        let _ = make_deposits(
+            contract_addresses.bridge_address,
+            &eth_client,
+            &opts,
+            &genesis_l1,
+        )
+        .await
+        .inspect_err(|err| {
+            warn!("Failed to make deposits: {err}");
+        });
     }
 
     write_contract_addresses_to_env(contract_addresses.clone(), opts.env_file_path)?;
@@ -677,13 +775,7 @@ async fn deploy_contracts(
 ) -> Result<(ContractAddresses, Vec<H256>), DeployerError> {
     trace!("Deploying contracts");
 
-    let gas_price = eth_client
-        .get_gas_price_with_extra(20)
-        .await?
-        .try_into()
-        .map_err(|_| {
-            EthClientError::InternalError("Failed to convert gas_price to a u64".to_owned())
-        })?;
+    let gas_price = eth_client.get_gas_price_with_extra(20).await?;
 
     let mut nonce = eth_client
         .get_nonce(deployer.address(), BlockIdentifier::Tag(BlockTag::Latest))
@@ -1121,14 +1213,18 @@ async fn initialize_contracts(
     initializer: &Signer,
 ) -> Result<Vec<H256>, DeployerError> {
     trace!("Initializing contracts");
+
+    let on_chain_proposer_owner =
+        opts.on_chain_proposer_owner
+            .ok_or(DeployerError::ConfigValueNotSet(
+                "on-chain-proposer-owner".to_owned(),
+            ))?;
+    let bridge_owner = opts
+        .bridge_owner
+        .ok_or(DeployerError::ConfigValueNotSet("bridge-owner".to_owned()))?;
+
     let mut tx_hashes = vec![];
-    let gas_price = eth_client
-        .get_gas_price_with_extra(20)
-        .await?
-        .try_into()
-        .map_err(|_| {
-            EthClientError::InternalError("Failed to convert gas_price to a u64".to_owned())
-        })?;
+    let gas_price = eth_client.get_gas_price_with_extra(20).await?;
 
     trace!(committer_l1_address = %opts.committer_l1_address, "Using committer L1 address for OnChainProposer initialization");
 
@@ -1158,8 +1254,8 @@ async fn initialize_contracts(
                     Value::Address(opts.committer_l1_address),
                     Value::Address(opts.proof_sender_l1_address),
                 ]),
-                Value::Address(opts.on_chain_proposer_owner), // owner
-                Value::Address(opts.on_chain_proposer_owner), // securityCouncil
+                Value::Address(on_chain_proposer_owner), // owner
+                Value::Address(on_chain_proposer_owner), // securityCouncil
                 Value::Address(contract_addresses.on_chain_proposer_address), // onChainProposer
             ];
             let timelock_initialization_calldata =
@@ -1192,7 +1288,7 @@ async fn initialize_contracts(
         // Initialize OnChainProposer with Based config and SequencerRegistry
         let calldata_values = vec![
             Value::Bool(opts.validium),
-            Value::Address(opts.on_chain_proposer_owner),
+            Value::Address(on_chain_proposer_owner),
             Value::Bool(opts.risc0),
             Value::Bool(opts.sp1),
             Value::Bool(opts.tdx),
@@ -1412,7 +1508,7 @@ async fn initialize_contracts(
         tx_hashes.push(register_tx_hash);
     }
 
-    if opts.bridge_owner != initializer.address() {
+    if bridge_owner != initializer.address() {
         let initializer_nonce = eth_client
             .get_nonce(
                 initializer.address(),
@@ -1421,7 +1517,7 @@ async fn initialize_contracts(
             .await?;
         let transfer_calldata = encode_calldata(
             TRANSFER_OWNERSHIP_SIGNATURE,
-            &[Value::Address(opts.bridge_owner)],
+            &[Value::Address(bridge_owner)],
         )?;
         let transfer_tx_hash = initialize_contract_no_wait(
             contract_addresses.bridge_address,
@@ -1450,7 +1546,7 @@ async fn initialize_contracts(
                 eth_client,
                 TxType::EIP1559,
                 contract_addresses.bridge_address,
-                opts.bridge_owner,
+                bridge_owner,
                 accept_calldata.into(),
                 Overrides {
                     gas_limit: Some(TRANSACTION_GAS_LIMIT),
@@ -1515,22 +1611,9 @@ async fn make_deposits(
     bridge: Address,
     eth_client: &EthClient,
     opts: &DeployerOptions,
+    genesis: &Genesis,
 ) -> Result<(), DeployerError> {
     trace!("Making deposits");
-
-    let genesis: Genesis = if opts.use_compiled_genesis {
-        serde_json::from_str(LOCAL_DEVNET_GENESIS_CONTENTS).map_err(|_| DeployerError::Genesis)?
-    } else {
-        read_genesis_file(
-            opts.genesis_l1_path
-                .clone()
-                .ok_or(DeployerError::ConfigValueNotSet(
-                    "--genesis-l1-path".to_string(),
-                ))?
-                .to_str()
-                .ok_or(DeployerError::FailedToGetStringFromPath)?,
-        )
-    };
 
     let pks = if let Some(path) = &opts.private_keys_file_path {
         &read_to_string(path).map_err(|_| DeployerError::FailedToGetStringFromPath)?
@@ -1696,4 +1779,589 @@ fn write_contract_addresses_to_env(
     )?;
     trace!(?env_file_path, "Contract addresses written to .env");
     Ok(())
+}
+
+// =============================================================================
+// Native Rollups Deployment
+// =============================================================================
+
+pub async fn deploy_native_rollup_contracts(
+    opts: DeployerOptions,
+) -> Result<Address, DeployerError> {
+    use ethrex_common::genesis_utils::write_genesis_as_json;
+    use ethrex_l2_common::utils::get_address_from_secret_key;
+
+    info!("Starting native rollup deployment");
+
+    let signer: Signer = LocalSigner::new(opts.private_key).into();
+    let eth_client = EthClient::new_with_config(
+        vec![opts.rpc_url.clone()],
+        opts.max_number_of_retries,
+        opts.backoff_factor,
+        opts.min_retry_delay,
+        opts.max_retry_delay,
+        Some(opts.maximum_allowed_max_fee_per_gas),
+        Some(opts.maximum_allowed_max_fee_per_blob_gas),
+    )?;
+
+    // 1. Derive relayer address from the relayer private key
+    let native_rollups_relayer_pk = opts.native_rollups_relayer_pk.ok_or_else(|| {
+        DeployerError::InternalError("--native-rollups.relayer-pk is required".into())
+    })?;
+    let relayer_address = get_address_from_secret_key(&native_rollups_relayer_pk.secret_bytes())
+        .map_err(DeployerError::InternalError)?;
+    info!("Relayer address: {relayer_address:#x}");
+
+    // 2. Read the existing L2 genesis (preserves system contracts and other
+    //    pre-configured entries), then merge deployer-generated accounts on top.
+    let genesis_path = &opts.genesis_l2_path;
+    let mut genesis = read_genesis(genesis_path)?;
+    check_native_l2_gas_limit(&genesis, opts.l2_gas_limit)?;
+    let deployer_alloc = build_native_l2_alloc(relayer_address)?;
+    for (addr, account) in deployer_alloc {
+        genesis.alloc.insert(addr, account);
+    }
+
+    // 3. Write merged genesis back
+    info!("Writing native L2 genesis to {}", genesis_path.display());
+    write_genesis_as_json(genesis.clone(), genesis_path)
+        .map_err(|e| DeployerError::InternalError(format!("Failed to write genesis: {e}")))?;
+
+    // 4. Derive L2 genesis state root and block hash straight from the Genesis
+    //    struct (trie built from `alloc`, block hash computed over the genesis
+    //    header). No database needed.
+    let genesis_block = genesis.get_block();
+    let initial_state_root = genesis_block.header.state_root;
+    let initial_block_hash = genesis_block.hash();
+    info!("L2 genesis state root: {initial_state_root:#x}");
+    info!("L2 genesis block hash: {initial_block_hash:#x}");
+
+    // 5. Deploy NativeRollup.sol with constructor(initialStateRoot, initialBlockHash, blockGasLimit, chainId, advancer, finalityDelay)
+
+    let l2_chain_id = genesis.config.chain_id;
+    let advancer = opts
+        .native_rollups_advancer_address
+        .unwrap_or_else(|| signer.address());
+    info!("Advancer address (authorized for advance()): {advancer:#x}");
+    // Exit window before a withdrawal can be claimed on L1. Baked immutably into
+    // the contract at construction, so --native-rollups.finality-delay has NO
+    // default and is required: a scripted/CI deploy that forgot to set it fails
+    // loudly here rather than silently minting FINALITY_DELAY=0. Passing 0
+    // explicitly is a conscious choice (instant finality, local demo only).
+    let finality_delay: u64 = opts.native_rollups_finality_delay.ok_or_else(|| {
+        DeployerError::InternalError(
+            "--native-rollups.finality-delay is required (seconds); it is baked into the \
+             immutable contract. Pass a reorg-safe value, or 0 for a local demo."
+                .into(),
+        )
+    })?;
+    if finality_delay == 0 {
+        warn!(
+            "NativeRollup FINALITY_DELAY set to 0 (instant finality). LOCAL DEMO ONLY — \
+             a production deployment must use a reorg-safe delay."
+        );
+    }
+    let constructor_args = encode_calldata(
+        "constructor(bytes32,bytes32,uint256,uint256,address,uint256)",
+        &[
+            Value::FixedBytes(initial_state_root.as_bytes().to_vec().into()),
+            Value::FixedBytes(initial_block_hash.as_bytes().to_vec().into()),
+            Value::Uint(U256::from(opts.l2_gas_limit)),
+            Value::Uint(U256::from(l2_chain_id)),
+            Value::Address(advancer),
+            Value::Uint(U256::from(finality_delay)),
+        ],
+    )?;
+    // Strip the 4-byte selector from the encoded constructor args
+    let constructor_args_bytes: Bytes = constructor_args
+        .get(4..)
+        .ok_or_else(|| DeployerError::InternalError("Constructor args too short".to_string()))?
+        .to_vec()
+        .into();
+
+    // Build creation bytecode: contract bytecode + constructor args
+    let mut deploy_bytecode = NATIVE_ROLLUP_BYTECODE.to_vec();
+    deploy_bytecode.extend_from_slice(&constructor_args_bytes);
+
+    let gas_price = eth_client.get_gas_price_with_extra(20).await?;
+
+    info!("Deploying NativeRollup.sol...");
+    // Salt must be exactly 32 bytes for the deterministic deployment proxy.
+    let salt = H256::zero().as_bytes().to_vec();
+    let (deploy_tx_hash, contract_address) = create2_deploy_from_bytecode_no_wait(
+        &constructor_args_bytes,
+        NATIVE_ROLLUP_BYTECODE,
+        &signer,
+        &salt,
+        &eth_client,
+        Overrides {
+            gas_limit: Some(NATIVE_ROLLUP_DEPLOY_GAS_LIMIT),
+            max_fee_per_gas: Some(gas_price),
+            max_priority_fee_per_gas: Some(gas_price),
+            ..Default::default()
+        },
+    )
+    .await?;
+    info!("NativeRollup.sol deployment tx: {deploy_tx_hash:#x}");
+
+    wait_for_transaction_receipt(deploy_tx_hash, &eth_client, 100).await?;
+
+    // Verify the contract was actually deployed (CREATE2 can fail silently)
+    let code = eth_client
+        .get_code(contract_address, BlockIdentifier::Tag(BlockTag::Latest))
+        .await?;
+    if code.is_empty() {
+        return Err(DeployerError::InternalError(
+            "NativeRollup.sol deployment failed: no code at expected address".to_string(),
+        ));
+    }
+    info!("NativeRollup.sol deployed at: {contract_address:#x}");
+
+    // The contract is intentionally NOT pre-funded with L1 ETH. Under the
+    // escrow-solvency invariant (I7), `claimWithdrawal` only ever pays out up to
+    // `totalDeposited` — incremented solely by value-bearing `sendL1Message`
+    // deposits — so any ETH transferred in directly would be untracked and
+    // permanently unclaimable (and `NativeRollup.receive()` now rejects it).
+    // Deposits fund the escrow; that is what backs withdrawals.
+
+    // 6. Write contract address to .env
+    let env_file_path = opts
+        .env_file_path
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.env"));
+    if !env_file_path.exists() {
+        File::create(&env_file_path).map_err(|err| {
+            DeployerError::InternalError(format!(
+                "Failed to create .env file at {}: {err}",
+                env_file_path.display()
+            ))
+        })?;
+    }
+    let env_file = OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .open(&env_file_path)?;
+    let mut writer = BufWriter::new(env_file);
+    writeln!(
+        writer,
+        "ETHREX_NATIVE_ROLLUP_CONTRACT_ADDRESS={contract_address:#x}"
+    )?;
+    info!("Contract address written to {}", env_file_path.display());
+
+    info!("Native rollup deployment complete");
+    Ok(contract_address)
+}
+
+/// Check that a native rollup L2 that starts from `genesis` can run with `l2_gas_limit`, which
+/// the NativeRollup contract never changes: `advance()` settles only blocks with this gas limit,
+/// in order, so if block 1 cannot be settled no block ever is.
+fn check_native_l2_gas_limit(genesis: &Genesis, l2_gas_limit: u64) -> Result<(), DeployerError> {
+    // advance() re-executes the whole L2 block inside one L1 tx via the EXECUTE
+    // precompile, and has to pay for the block's gas limit and witness under the L1
+    // per-tx gas cap (EIP-7825). Fail loud here rather than let the CLI's 30M default
+    // (or any oversized value) get to the constructor, which checks the same.
+    if !can_settle(l2_gas_limit, BLOCK_INPUT_RESERVE, 1) {
+        return Err(DeployerError::InternalError(format!(
+            "with --l2-gas-limit {l2_gas_limit}, advance() cannot settle a block: it re-executes \
+             the block in a single L1 tx, whose regular gas is capped at \
+             {TX_MAX_GAS_LIMIT_AMSTERDAM} (EIP-7825). Use a smaller value (e.g. 15000000)."
+        )));
+    }
+    // The constructor checks this too, but after the genesis is written and the
+    // deployment is paid for.
+    if l2_gas_limit < MIN_L2_GAS_LIMIT {
+        return Err(DeployerError::InternalError(format!(
+            "with --l2-gas-limit {l2_gas_limit}, no block can deliver an L1 message, and the \
+             NativeRollup constructor refuses it. Use at least {MIN_L2_GAS_LIMIT}."
+        )));
+    }
+    check_l2_rules(genesis).map_err(DeployerError::InternalError)?;
+    // By those rules, the gas limit of block 1, as of any other block, is less than a 1024th
+    // of its parent's away from it. Only the block that activates London can have twice that.
+    let reachable = child_gas_limits(genesis.gas_limit, 1);
+    if !reachable
+        .as_ref()
+        .is_some_and(|limits| limits.contains(&l2_gas_limit))
+    {
+        return Err(DeployerError::InternalError(format!(
+            "block 1 cannot have the gas limit of --l2-gas-limit {l2_gas_limit}, which advance() \
+             requires of every block: the gas limit of the L2 genesis is {}, so block 1 can have \
+             {}. Set the genesis gasLimit to {l2_gas_limit:#x}.",
+            genesis.gas_limit,
+            reachable.map_or("none".to_string(), |limits| format!(
+                "{} to {}",
+                limits.start(),
+                limits.end()
+            )),
+        )));
+    }
+    Ok(())
+}
+
+/// Build the deployer-generated alloc entries for the native rollup L2.
+///
+/// Returns the accounts that the deployer needs to inject: L2Bridge predeploy,
+/// relayer account, and prefunded test accounts. These are merged into the
+/// existing genesis (which already contains system contracts, chain config, etc.).
+fn build_native_l2_alloc(
+    relayer_address: Address,
+) -> Result<std::collections::BTreeMap<Address, GenesisAccount>, DeployerError> {
+    use ethrex_l2_common::messages::NATIVE_ROLLUP_L2_BRIDGE;
+    use std::collections::BTreeMap;
+
+    let one_eth = U256::from(10).pow(U256::from(18));
+
+    let mut alloc = BTreeMap::new();
+
+    // L2Bridge predeploy at 0x...fffd
+    // Storage slot 0 = relayer address (the authorized relayer)
+    let mut l2_bridge_storage = BTreeMap::new();
+    l2_bridge_storage.insert(
+        U256::zero(),
+        U256::from_big_endian(relayer_address.as_bytes()),
+    );
+    alloc.insert(
+        NATIVE_ROLLUP_L2_BRIDGE,
+        GenesisAccount {
+            code: Bytes::from(L2_BRIDGE_RUNTIME_BYTECODE.to_vec()),
+            storage: l2_bridge_storage,
+            balance: U256::MAX / 2, // Effectively infinite — the bridge sends ETH to deposit recipients
+            nonce: 1,
+        },
+    );
+
+    // Relayer account — gas for L2 transactions
+    alloc.insert(
+        relayer_address,
+        GenesisAccount {
+            code: Bytes::new(),
+            storage: BTreeMap::new(),
+            balance: U256::from(100) * one_eth, // 100 ETH
+            nonce: 0,
+        },
+    );
+
+    // Prefund test accounts from private_keys_l1.txt (first 10)
+    let test_private_keys = [
+        "0x941e103320615d394a55708be13e45994c7d93b932b064dbcb2b511fe3254e2e",
+        "0xbcdf20249abf0ed6d944c0288fad489e33f66b3960d9e6229c1cd214ed3bbe31",
+        "0x39725efee3fb28614de3bacaffe4cc4bd8c436257e2c8bb887c4b5c4be45e76d",
+        "0x53321db7c1e331d93a11a41d16f004d7ff63972ec8ec7c25db329728ceeb1710",
+        "0xab63b23eb7941c1251757e24b3d2350d2bc05c3c388d06f8fe6feafefb1e8c70",
+    ];
+    for pk_hex in &test_private_keys {
+        if let Ok(sk) = parse_private_key(pk_hex)
+            && let Ok(addr) =
+                ethrex_l2_common::utils::get_address_from_secret_key(&sk.secret_bytes())
+        {
+            alloc.entry(addr).or_insert(GenesisAccount {
+                code: Bytes::new(),
+                storage: BTreeMap::new(),
+                balance: U256::from(10) * one_eth, // 10 ETH
+                nonce: 0,
+            });
+        }
+    }
+
+    Ok(alloc)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use ethrex_blockchain::payload::{BuildPayloadArgs, create_payload};
+    use ethrex_common::genesis_utils::write_genesis_as_json;
+    use ethrex_common::types::block_execution_witness::amsterdam_chain_config;
+    use ethrex_common::types::{ChainConfig, ELASTICITY_MULTIPLIER, validate_block_header};
+    use ethrex_l2::utils::test_data_io::read_genesis_file;
+    use ethrex_storage::{EngineType, Store};
+    use std::time::Duration;
+
+    const NATIVE_L2_GENESIS: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../fixtures/genesis/native_l2.json"
+    );
+
+    /// Whether the EXECUTE precompile takes the header of the block 1 that the L2 makes from
+    /// `genesis`, for a gas limit of `l2_gas_limit`.
+    async fn execute_takes_block_1(genesis: &Genesis, l2_gas_limit: u64) -> bool {
+        let mut store = Store::new("", EngineType::InMemory).unwrap();
+        store.add_initial_state(genesis.clone()).await.unwrap();
+        let parent = genesis.get_block().header;
+        let arguments = BuildPayloadArgs {
+            parent: parent.hash(),
+            timestamp: parent.timestamp + 1,
+            fee_recipient: Address::zero(),
+            random: H256::zero(),
+            withdrawals: Some(vec![]),
+            beacon_root: Some(H256::zero()),
+            slot_number: Some(1),
+            version: 3,
+            elasticity_multiplier: ELASTICITY_MULTIPLIER,
+            gas_ceil: l2_gas_limit,
+        };
+        let Ok(block) = create_payload(&arguments, &store, Bytes::new()) else {
+            return false;
+        };
+        let config = amsterdam_chain_config(genesis.config.chain_id);
+        block.header.gas_limit == l2_gas_limit
+            && validate_block_header(&block.header, &parent, &config, ELASTICITY_MULTIPLIER).is_ok()
+    }
+
+    /// Block 1 can have only a gas limit less than a 1024th of the genesis' away from it, by the
+    /// rules of the EXECUTE precompile.
+    #[tokio::test]
+    async fn native_l2_gas_limit_has_to_be_reachable_from_the_genesis() {
+        let mut genesis = read_genesis_file(NATIVE_L2_GENESIS).unwrap();
+        assert_eq!(genesis.gas_limit, 15_000_000);
+        for (l2_gas_limit, reachable) in [
+            (15_000_000, true),
+            (14_985_353, true),
+            (14_985_352, false),
+            (15_014_647, true),
+            (15_014_648, false),
+            (12_000_000, false),
+            (0, false),
+        ] {
+            let check = check_native_l2_gas_limit(&genesis, l2_gas_limit);
+            assert_eq!(check.is_ok(), reachable, "{l2_gas_limit}: {check:?}");
+            let settles = execute_takes_block_1(&genesis, l2_gas_limit).await;
+            assert_eq!(settles, reachable, "{l2_gas_limit}");
+        }
+        // The block that activates London is bounded by twice the gas limit of its parent. The L2
+        // can make it, but the EXECUTE precompile has London active in the genesis.
+        genesis.config.london_block = Some(1);
+        for (genesis_gas_limit, l2_gas_limit) in [
+            (7_500_000, 15_000_000),
+            (7_500_000, 7_500_000),
+            (15_000_000, 15_000_000),
+        ] {
+            genesis.gas_limit = genesis_gas_limit;
+            let check = check_native_l2_gas_limit(&genesis, l2_gas_limit);
+            let error = check.unwrap_err().to_string();
+            assert!(error.contains("has to activate London"), "{error}");
+            assert!(!execute_takes_block_1(&genesis, l2_gas_limit).await);
+        }
+        genesis.config.london_block = Some(0);
+        genesis.gas_limit = 7_500_000;
+        assert!(check_native_l2_gas_limit(&genesis, 15_000_000).is_err());
+        assert!(!execute_takes_block_1(&genesis, 15_000_000).await);
+        assert!(check_native_l2_gas_limit(&genesis, 7_500_000).is_ok());
+        assert!(execute_takes_block_1(&genesis, 7_500_000).await);
+        genesis.config.amsterdam_time = None;
+        assert!(check_native_l2_gas_limit(&genesis, 7_500_000).is_err());
+        genesis.config.amsterdam_time = Some(0);
+        // Reachable, but over what one L1 transaction can settle, or under what it takes to
+        // deliver an L1 message.
+        for (gas_limit, accepted) in [
+            (TX_MAX_GAS_LIMIT_AMSTERDAM, false),
+            (30_000_000, false),
+            (400_000, false),
+            (MIN_L2_GAS_LIMIT - 1, false),
+            (MIN_L2_GAS_LIMIT, true),
+        ] {
+            genesis.gas_limit = gas_limit;
+            let check = check_native_l2_gas_limit(&genesis, gas_limit);
+            assert_eq!(check.is_ok(), accepted, "{gas_limit}: {check:?}");
+        }
+    }
+
+    /// The deployment stops at a gas limit that no block 1 can have, or that the constructor
+    /// refuses, before it writes the genesis or sends anything to the L1.
+    #[tokio::test]
+    async fn native_deployment_stops_at_a_gas_limit_that_cannot_work() {
+        let mut genesis = read_genesis_file(NATIVE_L2_GENESIS).unwrap();
+        for (genesis_gas_limit, london_block, l2_gas_limit, reason) in [
+            (
+                15_000_000,
+                0,
+                12_000_000,
+                "block 1 cannot have the gas limit",
+            ),
+            (
+                7_500_000,
+                0,
+                15_000_000,
+                "block 1 cannot have the gas limit",
+            ),
+            (7_500_000, 1, 15_000_000, "has to activate London"),
+            (400_000, 0, 400_000, "no block can deliver an L1 message"),
+            (30_000_000, 0, 30_000_000, "advance() cannot settle a block"),
+        ] {
+            genesis.gas_limit = genesis_gas_limit;
+            genesis.config.london_block = Some(london_block);
+            let dir = tempfile::tempdir().unwrap();
+            let genesis_l2_path = dir.path().join("native_l2.json");
+            write_genesis_as_json(genesis.clone(), &genesis_l2_path).unwrap();
+            let before = std::fs::read(&genesis_l2_path).unwrap();
+            let options = DeployerOptions {
+                native_rollups: true,
+                native_rollups_relayer_pk: Some(SecretKey::from_slice(&[1; 32]).unwrap()),
+                native_rollups_finality_delay: Some(0),
+                genesis_l2_path: genesis_l2_path.clone(),
+                l2_gas_limit,
+                ..Default::default()
+            };
+            let error = deploy_native_rollup_contracts(options).await.unwrap_err();
+            assert!(error.to_string().contains(reason), "{error}");
+            assert_eq!(std::fs::read(genesis_l2_path).unwrap(), before);
+        }
+    }
+
+    /// A genesis that cannot be read stops the deployments with an error that names it, before they
+    /// send anything to the L1. The one of the L1 is only for the deposits.
+    #[tokio::test]
+    async fn deployments_stop_at_a_genesis_that_cannot_be_read() {
+        let l1 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l1.set_nonblocking(true).unwrap();
+        let rpc_url = Url::parse(&format!("http://{}", l1.local_addr().unwrap())).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let genesis = std::fs::read(NATIVE_L2_GENESIS).unwrap();
+        // This L1 never answers, so a deployment that asks it for something would not end.
+        let deploy_stack = async |options| {
+            let deployment = deploy_l1_contracts(options);
+            let result = tokio::time::timeout(Duration::from_secs(60), deployment).await;
+            result.expect("no request to the L1").map(|_| ())
+        };
+        for (name, contents, reason) in [
+            ("missing.json", None, "open"),
+            ("empty.json", Some(&[][..]), "decode"),
+            ("text.json", Some(&b"no genesis"[..]), "decode"),
+            ("other.json", Some(&b"{\"config\": 1}"[..]), "decode"),
+            ("cut.json", Some(&genesis[..genesis.len() / 2]), "decode"),
+        ] {
+            let unreadable = dir.path().join(name);
+            if let Some(contents) = contents {
+                std::fs::write(&unreadable, contents).unwrap();
+            }
+            let options = || DeployerOptions {
+                rpc_url: rpc_url.clone(),
+                native_rollups_relayer_pk: Some(SecretKey::from_slice(&[1; 32]).unwrap()),
+                native_rollups_finality_delay: Some(0),
+                genesis_l2_path: unreadable.clone(),
+                use_compiled_genesis: false,
+                ..Default::default()
+            };
+            let native = deploy_native_rollup_contracts(options()).await.map(|_| ());
+            let stack = deploy_stack(options()).await;
+            let deposits = deploy_stack(DeployerOptions {
+                deposit_rich: true,
+                genesis_l1_path: Some(unreadable.clone()),
+                genesis_l2_path: NATIVE_L2_GENESIS.into(),
+                ..options()
+            });
+            for result in [native, stack, deposits.await] {
+                let error = result.unwrap_err();
+                assert!(matches!(error, DeployerError::GenesisFile(..)), "{error}");
+                let error = error.to_string();
+                assert!(error.contains(name) && error.contains(reason), "{error}");
+            }
+            assert_eq!(unreadable.exists(), contents.is_some());
+        }
+        let options = |deposit_rich| DeployerOptions {
+            rpc_url: rpc_url.clone(),
+            deposit_rich,
+            genesis_l1_path: None,
+            genesis_l2_path: NATIVE_L2_GENESIS.into(),
+            use_compiled_genesis: false,
+            ..Default::default()
+        };
+        let error = deploy_stack(options(true)).await.unwrap_err().to_string();
+        assert!(error.contains("--genesis-l1-path"), "{error}");
+        let connection = l1.accept().map(|(_, address)| address);
+        assert_eq!(
+            connection.unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+
+        // Without the deposits, the deployment goes on to the L1.
+        let l1 = tokio::net::TcpListener::from_std(l1).unwrap();
+        tokio::select! {
+            connection = l1.accept() => assert!(connection.is_ok()),
+            result = deploy_stack(options(false)) => panic!("no request to the L1: {result:?}"),
+        }
+    }
+
+    /// A path of a file on Unix, where paths do not have to be UTF-8.
+    #[cfg(unix)]
+    fn path_that_is_not_utf8(dir: &tempfile::TempDir) -> PathBuf {
+        use std::os::unix::ffi::OsStrExt;
+        let name = std::ffi::OsStr::from_bytes(b"genesis-\xff.json");
+        let path = dir.path().join(name);
+        assert!(path.to_str().is_none());
+        path
+    }
+
+    // The file systems of macOS refuse to make a file with such a name.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn genesis_at_a_path_that_is_not_utf8_is_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = path_that_is_not_utf8(&dir);
+        std::fs::copy(NATIVE_L2_GENESIS, &path).unwrap();
+        let expected = read_genesis_file(NATIVE_L2_GENESIS).unwrap().get_block();
+        assert_eq!(read_genesis(&path).unwrap().get_block(), expected);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn missing_genesis_at_a_path_that_is_not_utf8_is_an_error_with_that_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = path_that_is_not_utf8(&dir);
+        match read_genesis(&missing).unwrap_err() {
+            DeployerError::GenesisFile(path, GenesisError::File(error)) => {
+                assert_eq!(path, missing);
+                assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+            }
+            error => panic!("{error}"),
+        }
+    }
+
+    /// The deployment stops at a genesis whose blocks would have other rules than those that
+    /// advance() checks them by, before it writes the genesis or sends anything to the L1.
+    #[tokio::test]
+    async fn native_deployment_stops_at_a_genesis_with_other_rules_than_advance() {
+        type Change = fn(&mut ChainConfig);
+        let l1 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l1.set_nonblocking(true).unwrap();
+        let rpc_url = format!("http://{}", l1.local_addr().unwrap());
+        let refused: [(&str, Change); 6] = [
+            ("cannot schedule LStar", |c| c.lstar_time = Some(0)),
+            ("cannot schedule LStar", |c| c.lstar_time = Some(u64::MAX)),
+            ("cannot schedule Hegota", |c| c.hegota_time = Some(0)),
+            ("has to activate Amsterdam", |c| c.amsterdam_time = Some(1)),
+            ("has to activate Osaka", |c| c.osaka_time = Some(1)),
+            ("has the deposit contract", |c| {
+                c.deposit_contract_address = Address::repeat_byte(0xd0)
+            }),
+        ];
+        for (reason, change) in refused {
+            let mut genesis = read_genesis_file(NATIVE_L2_GENESIS).unwrap();
+            change(&mut genesis.config);
+            let dir = tempfile::tempdir().unwrap();
+            let genesis_l2_path = dir.path().join("native_l2.json");
+            write_genesis_as_json(genesis.clone(), &genesis_l2_path).unwrap();
+            let before = std::fs::read(&genesis_l2_path).unwrap();
+            let options = DeployerOptions {
+                rpc_url: Url::parse(&rpc_url).unwrap(),
+                native_rollups: true,
+                native_rollups_relayer_pk: Some(SecretKey::from_slice(&[1; 32]).unwrap()),
+                native_rollups_finality_delay: Some(0),
+                genesis_l2_path: genesis_l2_path.clone(),
+                l2_gas_limit: genesis.gas_limit,
+                ..Default::default()
+            };
+            // This L1 never answers, so a deployment that asks it for something would not end.
+            let deployment = deploy_native_rollup_contracts(options);
+            let result = tokio::time::timeout(Duration::from_secs(60), deployment).await;
+            let error = result.expect("no request to the L1").unwrap_err();
+            assert!(error.to_string().contains(reason), "{reason}: {error}");
+            assert_eq!(std::fs::read(genesis_l2_path).unwrap(), before);
+            let connection = l1.accept().map(|(_, address)| address);
+            assert_eq!(
+                connection.unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+        }
+    }
 }

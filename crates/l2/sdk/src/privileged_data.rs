@@ -111,8 +111,8 @@ impl PrivilegedTransactionData {
                     // TODO(CHECK): Seems that when we start the L2, we need to set the gas.
                     // Otherwise, the transaction is not included in the mempool.
                     // We should override the blockchain to always include the transaction.
-                    max_fee_per_gas: Some(gas_price),
-                    max_priority_fee_per_gas: Some(gas_price),
+                    max_fee_per_gas: Some(gas_price.into()),
+                    max_priority_fee_per_gas: Some(gas_price.into()),
                     ..Default::default()
                 },
             )

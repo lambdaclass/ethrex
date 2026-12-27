@@ -18,14 +18,14 @@ fn call_contract_tx(contract: Address, sender: Address, slot: H256, nonce: u64) 
     let tx = EIP1559Transaction {
         chain_id: 1,
         nonce,
-        max_priority_fee_per_gas: 1,
-        max_fee_per_gas: 10,
+        max_priority_fee_per_gas: U256::from(1u64),
+        max_fee_per_gas: U256::from(10u64),
         gas_limit: 100_000,
         to: TxKind::Call(contract),
         value: U256::zero(),
         data: Bytes::from(slot.0.to_vec()),
         access_list: vec![],
-        signature_y_parity: false,
+        signature_y_parity: 0u8.into(),
         signature_r: U256::one(),
         signature_s: U256::one(),
         inner_hash: OnceCell::new(),
@@ -35,6 +35,7 @@ fn call_contract_tx(contract: Address, sender: Address, slot: H256, nonce: u64) 
             cell
         },
         cached_canonical: OnceCell::new(),
+        verified_digest: Default::default(),
     };
     Transaction::EIP1559Transaction(tx)
 }
@@ -120,6 +121,7 @@ fn prestate_trace_includes_newly_accessed_storage_slots() {
         &mut db,
         VMType::L1,
         &NativeCrypto,
+        None,
     )
     .expect("tx_a should succeed");
 
@@ -205,6 +207,7 @@ fn prestate_diff_mode_includes_newly_accessed_storage_slots() {
         &mut db,
         VMType::L1,
         &NativeCrypto,
+        None,
     )
     .expect("tx_a should succeed");
 
@@ -282,6 +285,7 @@ fn prestate_trace_excludes_storage_slots_from_previous_txs() {
         &mut db,
         VMType::L1,
         &NativeCrypto,
+        None,
     )
     .expect("tx_a should succeed");
 
@@ -383,14 +387,14 @@ fn prestate_diff_includes_created_account() {
         let inner = EIP1559Transaction {
             chain_id: 1,
             nonce: 0,
-            max_priority_fee_per_gas: 1,
-            max_fee_per_gas: 10,
+            max_priority_fee_per_gas: U256::from(1u64),
+            max_fee_per_gas: U256::from(10u64),
             gas_limit: 500_000,
             to: TxKind::Call(factory_addr),
             value: U256::zero(),
             data: Bytes::new(),
             access_list: vec![],
-            signature_y_parity: false,
+            signature_y_parity: 0u8.into(),
             signature_r: U256::one(),
             signature_s: U256::one(),
             inner_hash: OnceCell::new(),
@@ -400,6 +404,7 @@ fn prestate_diff_includes_created_account() {
                 cell
             },
             cached_canonical: OnceCell::new(),
+            verified_digest: Default::default(),
         };
         Transaction::EIP1559Transaction(inner)
     };
@@ -911,14 +916,14 @@ fn prestate_diff_post_emits_only_changed_fields() {
         let inner = EIP1559Transaction {
             chain_id: 1,
             nonce: 0,
-            max_priority_fee_per_gas: 1,
-            max_fee_per_gas: 10,
+            max_priority_fee_per_gas: U256::from(1u64),
+            max_fee_per_gas: U256::from(10u64),
             gas_limit: 100_000,
             to: TxKind::Call(contract_addr),
             value: U256::one(),
             data: Bytes::from(dummy_slot.0.to_vec()),
             access_list: vec![],
-            signature_y_parity: false,
+            signature_y_parity: 0u8.into(),
             signature_r: U256::one(),
             signature_s: U256::one(),
             inner_hash: OnceCell::new(),
@@ -928,6 +933,7 @@ fn prestate_diff_post_emits_only_changed_fields() {
                 cell
             },
             cached_canonical: OnceCell::new(),
+            verified_digest: Default::default(),
         };
         Transaction::EIP1559Transaction(inner)
     };
@@ -1116,6 +1122,7 @@ fn prestate_pre_storage_excludes_slots_not_present_in_post() {
         &mut db,
         VMType::L1,
         &NativeCrypto,
+        None,
     )
     .expect("warmup tx should succeed");
 

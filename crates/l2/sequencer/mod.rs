@@ -7,6 +7,7 @@ use crate::sequencer::state_updater::StateUpdater;
 use crate::{BlockFetcher, SequencerConfig};
 use block_producer::BlockProducer;
 use ethrex_blockchain::Blockchain;
+use ethrex_common::Address;
 use ethrex_common::types::Genesis;
 use ethrex_l2_common::prover::ProverType;
 use ethrex_monitor::{EthrexMonitor, MonitorConfig as ExternalMonitorConfig};
@@ -28,6 +29,7 @@ use utils::get_needed_proof_types;
 
 mod admin_server;
 pub mod block_producer;
+mod checkpoint_generations;
 pub mod l1_committer;
 pub mod l1_proof_sender;
 pub mod l1_proof_verifier;
@@ -35,20 +37,53 @@ pub mod l1_watcher;
 #[cfg(feature = "metrics")]
 pub mod metrics;
 pub mod proof_coordinator;
-pub use ethrex_l2_common::sequencer_state::{SequencerState, SequencerStatus};
+pub use ethrex_l2_common::sequencer_state::{SequencerState, SequencerStatus, TrustedSequencer};
 pub mod state_updater;
+
+pub mod native_rollup;
 
 pub mod configs;
 pub mod errors;
 pub mod setup;
 pub mod utils;
 
+pub fn initial_sequencer_status(cfg: &SequencerConfig) -> SequencerStatus {
+    sequencer_status_at_start(cfg.based.enabled, cfg.state_updater.start_at)
+}
+
+pub fn initial_trusted_sequencer(cfg: &SequencerConfig) -> TrustedSequencer {
+    trusted_sequencer_at_start(cfg.based.enabled, cfg.l1_committer.signer.address())
+}
+
+fn sequencer_status_at_start(based: bool, start_at: u64) -> SequencerStatus {
+    if based {
+        SequencerStatus::default()
+    } else if start_at > 0 {
+        SequencerStatus::Syncing
+    } else {
+        SequencerStatus::Sequencing
+    }
+}
+
+fn trusted_sequencer_at_start(based: bool, committer: Address) -> TrustedSequencer {
+    if based {
+        TrustedSequencer::new(None)
+    } else {
+        TrustedSequencer::new(Some(committer))
+    }
+}
+
+/// `sequencer_state` and `trusted_sequencer` are shared with the L2 P2P capability, and must
+/// start as [`initial_sequencer_status`] and [`initial_trusted_sequencer`] of `cfg`.
 #[expect(clippy::too_many_arguments)]
+#[allow(clippy::result_large_err)]
 pub async fn start_l2(
     store: Store,
     rollup_store: StoreRollup,
     blockchain: Arc<Blockchain>,
     cfg: SequencerConfig,
+    sequencer_state: SequencerState,
+    trusted_sequencer: TrustedSequencer,
     cancellation_token: CancellationToken,
     l2_url: Url,
     genesis: Genesis,
@@ -63,13 +98,7 @@ pub async fn start_l2(
     ),
     errors::SequencerError,
 > {
-    let initial_status = if cfg.based.enabled {
-        SequencerStatus::default()
-    } else if cfg.state_updater.start_at > 0 {
-        SequencerStatus::Syncing
-    } else {
-        SequencerStatus::Sequencing
-    };
+    let initial_status = sequencer_state.status();
 
     if let Some(batch_gas_limit) = cfg.l1_committer.batch_gas_limit {
         let block_gas_limit = l2_gas_limit;
@@ -83,7 +112,7 @@ pub async fn start_l2(
 
     info!("Starting Sequencer in {initial_status} mode");
 
-    let shared_state = SequencerState::from(initial_status);
+    let shared_state = sequencer_state;
 
     let Ok(needed_proof_types) = get_needed_proof_types(
         cfg.eth.rpc_url.clone(),
@@ -188,6 +217,7 @@ pub async fn start_l2(
     let state_updater = StateUpdater::spawn(
         cfg.clone(),
         shared_state.clone(),
+        trusted_sequencer,
         blockchain.clone(),
         store.clone(),
         rollup_store.clone(),
@@ -212,14 +242,23 @@ pub async fn start_l2(
 
     if cfg.monitor.enabled {
         let monitor_cfg = monitor_config_from(&cfg);
-        EthrexMonitor::spawn(
+        if let Err(err) = EthrexMonitor::spawn(
             shared_state.clone(),
             store.clone(),
             rollup_store.clone(),
             &monitor_cfg,
             cancellation_token.clone(),
         )
-        .await?;
+        .await
+        {
+            if let Ok(committer) = l1_committer.as_ref() {
+                let _ = committer.send(l1_committer::l1_committer_protocol::Abort);
+            }
+            if let Ok(producer) = block_producer.as_ref() {
+                let _ = producer.send(block_producer::block_producer_protocol::Abort);
+            }
+            return Err(err.into());
+        }
     }
 
     let l1_committer_handle = l1_committer.ok();
@@ -291,5 +330,38 @@ fn handle_verifier_result(res: Result<Result<(), SequencerError>, tokio::task::J
         Ok(Ok(_)) => {}
         Ok(Err(err)) => error!("verifier error: {err}"),
         Err(err) => error!("verifier task join error: {err}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_non_based_sequencer_starting_at_genesis_starts_sequencing() {
+        assert_eq!(sequencer_status_at_start(true, 0), SequencerStatus::Syncing);
+        assert_eq!(sequencer_status_at_start(true, 5), SequencerStatus::Syncing);
+        assert_eq!(
+            sequencer_status_at_start(false, 0),
+            SequencerStatus::Sequencing
+        );
+        assert_eq!(
+            sequencer_status_at_start(false, 5),
+            SequencerStatus::Syncing
+        );
+    }
+
+    #[test]
+    fn only_a_non_based_node_trusts_its_committer_at_start() {
+        let committer = Address::repeat_byte(1);
+        assert_eq!(
+            trusted_sequencer_at_start(false, committer).address(),
+            Some(committer)
+        );
+        assert_eq!(trusted_sequencer_at_start(true, committer).address(), None);
+        assert_eq!(
+            trusted_sequencer_at_start(false, Address::zero()).address(),
+            None
+        );
     }
 }

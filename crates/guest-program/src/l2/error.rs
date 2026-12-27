@@ -36,6 +36,8 @@ pub enum L2ExecutionError {
     GuestProgramState(#[from] GuestProgramStateError),
     #[error("Invalid initial state trie")]
     InvalidInitialStateTrie,
+    #[error("Invalid state trie after block {0}, which isn't the last one of the batch")]
+    InvalidIntermediateStateTrie(u64),
     #[error("Invalid final state trie")]
     InvalidFinalStateTrie,
     #[error("Invalid hash of block {0} (it's not the parent hash of its successor)")]
@@ -65,6 +67,9 @@ impl From<crate::common::ExecutionError> for L2ExecutionError {
             ExecutionError::EmptyBatch => L2ExecutionError::EmptyBatch,
             ExecutionError::GuestProgramState(e) => L2ExecutionError::GuestProgramState(e),
             ExecutionError::InvalidInitialStateTrie => L2ExecutionError::InvalidInitialStateTrie,
+            ExecutionError::InvalidIntermediateStateTrie(n) => {
+                L2ExecutionError::InvalidIntermediateStateTrie(n)
+            }
             ExecutionError::InvalidFinalStateTrie => L2ExecutionError::InvalidFinalStateTrie,
             ExecutionError::InvalidBlockHash(n) => L2ExecutionError::InvalidBlockHash(n),
             ExecutionError::Internal(s) => L2ExecutionError::Internal(s),

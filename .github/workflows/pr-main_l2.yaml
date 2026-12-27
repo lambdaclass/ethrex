@@ -24,18 +24,20 @@ env:
 
 jobs:
   detect-changes:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     outputs:
       run_tests: ${{ steps.finish.outputs.run_tests }}
+      run_store_tests: ${{ steps.finish.outputs.run_store_tests }}
     steps:
-      - uses: actions/checkout@v6
-      - uses: dorny/paths-filter@v4
+      - uses: actions/checkout@v6.1.0
+      - uses: dorny/paths-filter@v4.0.3
         id: filter
         with:
           filters: |
             run_tests:
               - "crates/l2/**"
               - "test/tests/l2/**"
+              - "cmd/ethrex/tests/l2_revert_batch.rs"
               - "fixtures/keys/**"
               - "fixtures/genesis/l1.json"
               - "fixtures/genesis/l2.json"
@@ -49,6 +51,21 @@ jobs:
               - "crates/networking/rpc/debug/execution_witness.rs"
               - ".github/workflows/pr-main_l2.yaml"
               - "cmd/ethrex/l2/**"
+              - "cmd/ethrex/tests/l2_startup.rs"
+              - "crates/networking/p2p/rlpx/l2/**"
+            # The rollup store's persisted rows (rkyv prover inputs) must stay
+            # readable across storage, type and dependency changes; see
+            # test/tests/l2/storage/prover_input_compat_tests.rs.
+            store_tests:
+              - "crates/l2/storage/**"
+              - "crates/l2/common/**"
+              - "crates/common/**"
+              - "test/tests/l2/storage/**"
+              - "fixtures/rollup_store/**"
+              - "fixtures/cache/**"
+              - "Cargo.lock"
+              - "**/Cargo.toml"
+              - ".github/workflows/pr-main_l2.yaml"
             non_docs:
               - "!docs/**"
             code_changed:
@@ -60,39 +77,46 @@ jobs:
         run: |
           if [[ "${{ steps.filter.outputs.non_docs_count }}" == 0 ]]; then
               echo "run_tests=false" >> "$GITHUB_OUTPUT"
+              echo "run_store_tests=false" >> "$GITHUB_OUTPUT"
           elif [[ "${GITHUB_EVENT_NAME}" == "merge_group" ]]; then
               # In merge queue, only run lint if code files changed
               echo "run_tests=${{ steps.filter.outputs.code_changed }}" >> "$GITHUB_OUTPUT"
+              echo "run_store_tests=${{ steps.filter.outputs.code_changed }}" >> "$GITHUB_OUTPUT"
           elif [[ "${GITHUB_EVENT_NAME}" != "pull_request" ]]; then
               echo "run_tests=true" >> "$GITHUB_OUTPUT"
+              echo "run_store_tests=true" >> "$GITHUB_OUTPUT"
           else
               echo "run_tests=${{ steps.filter.outputs.run_tests }}" >> "$GITHUB_OUTPUT"
+              echo "run_store_tests=${{ steps.filter.outputs.store_tests }}" >> "$GITHUB_OUTPUT"
           fi
       - name: Print result
-        run: echo "run_tests=${{ steps.finish.outputs.run_tests }}"
+        run: |
+          echo "run_tests=${{ steps.finish.outputs.run_tests }}"
+          echo "run_store_tests=${{ steps.finish.outputs.run_store_tests }}"
 
   lint:
     # "Lint L2" is a required check, don't change the name
     name: Lint L2
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     needs: detect-changes
     if: ${{ needs.detect-changes.outputs.run_tests == 'true' }}
     steps:
       - name: Checkout sources
-        uses: actions/checkout@v6
+        uses: actions/checkout@v6.1.0
 
       - name: Free Disk Space
-        uses: ./.github/actions/free-disk
+        uses: $/.github/actions/free-disk
 
       - name: Setup Rust Environment
-        uses: ./.github/actions/setup-rust
+        uses: $/.github/actions/setup-rust
         with:
+          cache-pool: l2
           components: rustfmt, clippy
 
       - name: Install RISC0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        uses: ./.github/actions/install-risc0
+        uses: $/.github/actions/install-risc0
 
       - name: Create placeholder SP1 ELF
         run: |
@@ -102,14 +126,87 @@ jobs:
       - name: Run cargo check
         run: cargo check --workspace --features l2,l2-sql
 
+
       - name: Run cargo clippy
         run: |
           cargo clippy --workspace --features l2,l2-sql -- -D warnings
           make lint
 
+      - name: Install solc
+        uses: $/.github/actions/install-solc
+
+      - name: Run ethrex-l2 unit tests
+        run: |
+          cargo test -p ethrex-l2 --lib
+          cargo test -p ethrex-l2 --lib --features rocksdb
+          cargo test -p ethrex-storage-rollup --lib
+
+      - name: Run L2 command tests
+        run: cargo test -p ethrex --features l2,l2-sql --test l2_revert_batch
+
+      - name: Run native rollup unit tests
+        run: |
+          cargo test -p ethrex-l2 --lib native_rollup
+          cargo test -p ethrex --features l2,l2-sql --lib l2::
+          # Without l2-sql the rollup store is in memory, and a native rollup on disk does not start.
+          cargo test -p ethrex --features l2 --lib l2::initializers
+          cargo test -p ethrex --features l2 --test l2_dev_native_rollup
+
+      - name: Run proof coordinator unit tests
+        run: cargo test -p ethrex-l2 --lib proof_coordinator
+
+      - name: Run native rollup integration tests (merkle + ssz)
+        run: |
+          cargo test -p ethrex-test --features l2 --test ethrex_tests l2::native_rollup_l1_messages_root
+          cargo test -p ethrex-test --features l2 --test ethrex_tests l2::ssz_round_trip
+          # Pins NativeRollup.sol's byte offsets and constants against the Rust
+          # encoding. NativeRollup is immutable once deployed, so a drift here is
+          # not recoverable in place — it must fail on the PR that causes it.
+          cargo test -p ethrex-test --features l2 --test ethrex_tests l2::native_rollup_sol_offsets
+          # Runs NativeRollup.sol, compiled with solc, against what the block producer does.
+          cargo test -p ethrex-test --features l2 --test ethrex_tests l2::native_rollup_contract
+
+      - name: Run L2 P2P block sync and peer validation tests
+        run: |
+          cargo test -p ethrex-test --features l2 --test ethrex_tests l2::p2p_block_import
+          cargo test -p ethrex-test --features l2 --test ethrex_tests l2::p2p_peer_validation
+          cargo test -p ethrex-test --features l2 --test ethrex_tests l2::block_producer
+          cargo test -p ethrex-p2p --features l2 --lib l2::
+          cargo test -p ethrex-common --lib fee_config
+          cargo test -p ethrex-l2-rpc --lib
+          cargo test -p ethrex-l2-common --lib
+
+      - name: Run L2 startup tests
+        # Without l2-sql, the only build where a node can refuse to start for it.
+        run: cargo test -p ethrex --features l2 --test l2_startup
+
       - name: Run cargo fmt
         run: |
           cargo fmt --all -- --check
+
+  # The L1 suite runs these too, but it is skipped for PRs that only touch
+  # crates/l2/**, and the L2 jobs only compile them. Run them here on storage,
+  # type and dependency changes, so an rkyv bump or a schema change that strands
+  # rows a node already persisted fails on the PR.
+  rollup-store-tests:
+    name: Rollup store tests
+    runs-on: ubuntu-26.04
+    needs: detect-changes
+    if: ${{ needs.detect-changes.outputs.run_store_tests == 'true' }}
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@v6.1.0
+
+      - name: Free Disk Space
+        uses: $/.github/actions/free-disk
+
+      - name: Setup Rust Environment
+        uses: $/.github/actions/setup-rust
+        with:
+          cache-pool: l2
+
+      - name: Run rollup store tests (incl. persisted prover input compatibility)
+        run: cargo test -p ethrex-test --features l2 --test ethrex_tests "l2::storage::"
 
   validate-blobs:
     # Fast validation to catch stale blobs early
@@ -118,15 +215,17 @@ jobs:
     # - docs/workflows/regenerate-blobs.md (agent workflow)
     # - docs/developers/l2/state-reconstruction-blobs.md (step-by-step guide)
     name: Validate Blob Fixtures
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     needs: detect-changes
     if: ${{ needs.detect-changes.outputs.run_tests == 'true' && github.event_name != 'merge_group' }}
     steps:
       - name: Checkout sources
-        uses: actions/checkout@v6
+        uses: actions/checkout@v6.1.0
 
       - name: Setup Rust Environment
-        uses: ./.github/actions/setup-rust
+        uses: $/.github/actions/setup-rust
+        with:
+          cache-pool: l2
 
       - name: Validate blobs match genesis
         run: |
@@ -135,18 +234,18 @@ jobs:
 
   build-docker:
     name: Build docker image
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     needs: detect-changes
     if: ${{ needs.detect-changes.outputs.run_tests == 'true' && github.event_name != 'merge_group' }}
     steps:
       - name: Checkout sources
-        uses: actions/checkout@v6
+        uses: actions/checkout@v6.1.0
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
+        uses: docker/setup-buildx-action@v4.4.1
 
       - name: Build L1 docker image
-        uses: ./.github/actions/build-docker
+        uses: $/.github/actions/build-docker
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -158,7 +257,7 @@ jobs:
           cache_write: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.fork != true }}
 
       - name: Upload artifacts
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v6.0.0
         with:
           name: ethrex_image
           path: /tmp/ethrex_image.tar
@@ -167,18 +266,18 @@ jobs:
   # The build args for l2.
   build-docker-l2:
     name: Build docker image L2
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     needs: detect-changes
     if: ${{ needs.detect-changes.outputs.run_tests == 'true' && github.event_name != 'merge_group' }}
     steps:
       - name: Checkout sources
-        uses: actions/checkout@v6
+        uses: actions/checkout@v6.1.0
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v4
+        uses: docker/setup-buildx-action@v4.4.1
 
       - name: Build L2 docker image
-        uses: ./.github/actions/build-docker
+        uses: $/.github/actions/build-docker
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -192,29 +291,31 @@ jobs:
           cache_write: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.fork != true }}
 
       - name: Upload artifacts
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v6.0.0
         with:
           name: ethrex_image_l2
           path: /tmp/ethrex_image_l2.tar
 
   uniswap-swap:
     name: Uniswap Swap Token Flow
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     needs: [detect-changes]
     if: ${{ needs.detect-changes.outputs.run_tests == 'true' && github.event_name != 'merge_group' }}
     timeout-minutes: 60
     steps:
       - name: Checkout sources
-        uses: actions/checkout@v6
+        uses: actions/checkout@v6.1.0
 
       - name: Free Disk Space
-        uses: ./.github/actions/free-disk
+        uses: $/.github/actions/free-disk
 
       - name: Setup Rust Environment
-        uses: ./.github/actions/setup-rust
+        uses: $/.github/actions/setup-rust
+        with:
+          cache-pool: l2
 
       - name: Setup Node.js
-        uses: actions/setup-node@v6
+        uses: actions/setup-node@v6.5.0
         with:
           node-version: "20"
 
@@ -222,13 +323,10 @@ jobs:
         run: npm install -g yarn
 
       - name: Install solc
-        uses: ./.github/actions/install-solc
+        uses: $/.github/actions/install-solc
 
       - name: Install rex
-        run: |
-          curl -L https://github.com/lambdaclass/rex/releases/download/v8.0.0/rex-linux-x86_64 -o /tmp/rex
-          chmod +x /tmp/rex
-          sudo mv /tmp/rex /usr/local/bin/rex
+        uses: $/.github/actions/install-rex
 
       - name: Build ethrex with L2 features and contracts
         env:
@@ -308,7 +406,7 @@ jobs:
 
   integration-test:
     name: Integration Test - ${{ matrix.name }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     needs: [detect-changes, build-docker, build-docker-l2]
     if: ${{ needs.detect-changes.outputs.run_tests == 'true' && github.event_name != 'merge_group' }}
     strategy:
@@ -337,12 +435,15 @@ jobs:
             compose_targets: [docker-compose.yaml]
     steps:
       - name: Checkout sources
-        uses: actions/checkout@v6
+        uses: actions/checkout@v6.1.0
       - name: Setup Rust Environment
-        uses: ./.github/actions/setup-rust
+        uses: $/.github/actions/setup-rust
+        with:
+          cache-pool: l2
+          save-cache: 'true'
 
       - name: Install solc
-        uses: ./.github/actions/install-solc
+        uses: $/.github/actions/install-solc
 
       - name: Build prover
         run: |
@@ -352,7 +453,7 @@ jobs:
 
       - name: Build test
         run: |
-          cargo test -p ethrex-test l2:: --no-run --release
+          cargo test -p ethrex-test l2:: --no-run --release --features l2
 
       - name: Start Web3Signer
         if: matrix.web3signer
@@ -361,7 +462,7 @@ jobs:
           docker compose -f ${{ join(matrix.compose_targets, ' -f ') }} up --detach web3signer
 
       - name: Download ethrex image artifact
-        uses: actions/download-artifact@v6
+        uses: actions/download-artifact@v6.0.0
         with:
           name: ethrex_image
           path: /tmp
@@ -371,7 +472,7 @@ jobs:
           docker load --input /tmp/ethrex_image.tar
 
       - name: Download ethrex L2 image artifact
-        uses: actions/download-artifact@v6
+        uses: actions/download-artifact@v6.0.0
         with:
           name: ethrex_image_l2
           path: /tmp
@@ -386,10 +487,7 @@ jobs:
           ETHREX_LOG_LEVEL=debug docker compose up --detach ethrex_l1
 
       - name: Install rex
-        run: |
-          curl -L https://github.com/lambdaclass/rex/releases/download/v8.0.0/rex-linux-x86_64 -o /tmp/rex
-          chmod +x /tmp/rex
-          sudo mv /tmp/rex /usr/local/bin/rex
+        uses: $/.github/actions/install-rex
 
       - name: Deploy contracts
         run: |
@@ -492,24 +590,26 @@ jobs:
 
   integration-test-tdx:
     name: Integration Test - TDX
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     needs: [detect-changes, build-docker, build-docker-l2]
     if: ${{ needs.detect-changes.outputs.run_tests == 'true' && github.event_name != 'merge_group' }}
     steps:
       - name: Checkout sources
-        uses: actions/checkout@v6
+        uses: actions/checkout@v6.1.0
 
       - name: Free Disk Space
-        uses: ./.github/actions/free-disk
+        uses: $/.github/actions/free-disk
 
       - name: Setup Rust Environment
-        uses: ./.github/actions/setup-rust
+        uses: $/.github/actions/setup-rust
+        with:
+          cache-pool: l2
 
       - name: Install solc
-        uses: ./.github/actions/install-solc
+        uses: $/.github/actions/install-solc
 
       - name: Download ethrex image artifact
-        uses: actions/download-artifact@v6
+        uses: actions/download-artifact@v6.0.0
         with:
           name: ethrex_image
           path: /tmp
@@ -519,7 +619,7 @@ jobs:
           docker load --input /tmp/ethrex_image.tar
 
       - name: Download ethrex L2 image artifact
-        uses: actions/download-artifact@v6
+        uses: actions/download-artifact@v6.0.0
         with:
           name: ethrex_image_l2
           path: /tmp
@@ -529,7 +629,7 @@ jobs:
           docker load --input /tmp/ethrex_image_l2.tar
 
       - name: Set up Nix
-        uses: cachix/install-nix-action@v31
+        uses: cachix/install-nix-action@v31.11.3
         with:
           # crates.io 403s any User-Agent containing "curl/", which is what Nix's
           # fetchurl sends by default, breaking crate downloads during the image
@@ -639,17 +739,19 @@ jobs:
     # - docs/workflows/regenerate-blobs.md (agent workflow)
     # - docs/developers/l2/state-reconstruction-blobs.md (step-by-step guide)
     name: State Reconstruction Tests
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     needs: [detect-changes, build-docker, build-docker-l2, validate-blobs]
     if: ${{ needs.detect-changes.outputs.run_tests == 'true' && github.event_name != 'merge_group' }}
     steps:
       - name: Checkout sources
-        uses: actions/checkout@v6
+        uses: actions/checkout@v6.1.0
       - name: Setup Rust Environment
-        uses: ./.github/actions/setup-rust
+        uses: $/.github/actions/setup-rust
+        with:
+          cache-pool: l2
 
       - name: Download ethrex image artifact
-        uses: actions/download-artifact@v6
+        uses: actions/download-artifact@v6.0.0
         with:
           name: ethrex_image
           path: /tmp
@@ -659,7 +761,7 @@ jobs:
           docker load --input /tmp/ethrex_image.tar
 
       - name: Download ethrex L2 image artifact
-        uses: actions/download-artifact@v6
+        uses: actions/download-artifact@v6.0.0
         with:
           name: ethrex_image_l2
           path: /tmp
@@ -669,7 +771,7 @@ jobs:
           docker load --input /tmp/ethrex_image_l2.tar
 
       - name: Install solc
-        uses: ./.github/actions/install-solc
+        uses: $/.github/actions/install-solc
 
       - name: Start L1 & Deploy contracts
         run: |
@@ -698,7 +800,7 @@ jobs:
 
   integration-test-shared-bridge:
     name: Integration Test Shared Bridge - ${{ matrix.name }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     needs: [detect-changes, build-docker, build-docker-l2]
     if: ${{ needs.detect-changes.outputs.run_tests == 'true' && github.event_name != 'merge_group' }}
     strategy:
@@ -711,18 +813,17 @@ jobs:
 
     steps:
       - name: Checkout sources
-        uses: actions/checkout@v6
+        uses: actions/checkout@v6.1.0
       - name: Setup Rust Environment
-        uses: ./.github/actions/setup-rust
+        uses: $/.github/actions/setup-rust
+        with:
+          cache-pool: l2
 
       - name: Install solc
-        uses: ./.github/actions/install-solc
+        uses: $/.github/actions/install-solc
 
       - name: Install rex
-        run: |
-          curl -L https://github.com/lambdaclass/rex/releases/download/v8.0.0/rex-linux-x86_64 -o /tmp/rex
-          chmod +x /tmp/rex
-          sudo mv /tmp/rex /usr/local/bin/rex
+        uses: $/.github/actions/install-rex
 
       - name: Build prover
         run: |
@@ -732,10 +833,10 @@ jobs:
 
       - name: Build test
         run: |
-          cargo test -p ethrex-test l2:: --no-run --release
+          cargo test -p ethrex-test l2:: --no-run --release --features l2
 
       - name: Download ethrex image artifact
-        uses: actions/download-artifact@v6
+        uses: actions/download-artifact@v6.0.0
         with:
           name: ethrex_image
           path: /tmp
@@ -745,7 +846,7 @@ jobs:
           docker load --input /tmp/ethrex_image.tar
 
       - name: Download ethrex L2 image artifact
-        uses: actions/download-artifact@v6
+        uses: actions/download-artifact@v6.0.0
         with:
           name: ethrex_image_l2
           path: /tmp
@@ -944,7 +1045,7 @@ jobs:
   all-tests:
     # "Integration Test L2" is a required check, don't change the name
     name: Integration Test L2
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     needs:
       [
         detect-changes,
@@ -954,27 +1055,37 @@ jobs:
         uniswap-swap,
         integration-test-shared-bridge,
       ]
-    # Make sure this job runs even if the previous jobs failed or were skipped
-    if: ${{ needs.detect-changes.outputs.run_tests == 'true' && always() && needs.integration-test.result != 'skipped' && needs.state-diff-test.result != 'skipped' && needs.integration-test-tdx.result != 'skipped' && needs.uniswap-swap.result != 'skipped' && needs.integration-test-shared-bridge.result != 'skipped' }}
+    # The integration suites are intentionally skipped in the merge queue.
+    if: ${{ always() && (needs.detect-changes.result != 'success' || (needs.detect-changes.outputs.run_tests == 'true' && github.event_name != 'merge_group')) }}
     steps:
-      - name: Check if any job failed
+      - name: Check change detection and integration suites
         run: |
+          if [ "${{ needs.detect-changes.result }}" != "success" ]; then
+            echo "Change detection did not succeed"
+            exit 1
+          fi
+
           if [ "${{ needs.integration-test.result }}" != "success" ]; then
-            echo "Job Integration Tests failed"
+            echo "L2 integration tests did not succeed"
             exit 1
           fi
 
           if [ "${{ needs.state-diff-test.result }}" != "success" ]; then
-            echo "Job State Reconstruction Tests failed"
+            echo "State reconstruction tests did not succeed"
+            exit 1
+          fi
+
+          if [ "${{ needs.integration-test-tdx.result }}" != "success" ]; then
+            echo "TDX integration tests did not succeed"
             exit 1
           fi
 
           if [ "${{ needs.uniswap-swap.result }}" != "success" ]; then
-            echo "Job Uniswap Swap Token Flow failed"
+            echo "Uniswap swap token flow did not succeed"
             exit 1
           fi
 
           if [ "${{ needs.integration-test-shared-bridge.result }}" != "success" ]; then
-            echo "Job Integration test shared bridge failed"
+            echo "Shared bridge integration tests did not succeed"
             exit 1
           fi

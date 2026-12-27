@@ -46,6 +46,8 @@ pub enum FeeConfigError {
     InvalidFeeConfigType(u8),
     #[error("DecoderError error: {0}")]
     DecoderError(#[from] DecoderError),
+    #[error("{0} bytes left after the fee config")]
+    TrailingBytes(usize),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -79,6 +81,9 @@ impl From<FeeConfigType> for u8 {
 }
 
 impl FeeConfigType {
+    /// Every type, as the bits of the fee config type byte.
+    const ALL: u8 = Self::BaseFeeVault as u8 | Self::OperatorFee as u8 | Self::L1Fee as u8;
+
     // Checks if the type is present in the given value
     pub fn is_in(&self, value: u8) -> bool {
         value & u8::from(*self) == u8::from(*self)
@@ -123,6 +128,17 @@ impl FeeConfig {
         result
     }
 
+    /// Decodes a fee config that takes up all of `bytes`. Only accepts what [`Self::to_vec`]
+    /// returns, so each fee config has a single encoding.
+    pub fn decode_exact(bytes: &[u8]) -> Result<Self, FeeConfigError> {
+        let (consumed, fee_config) = Self::decode(bytes)?;
+        match bytes.len().saturating_sub(consumed) {
+            0 => Ok(fee_config),
+            left => Err(FeeConfigError::TrailingBytes(left)),
+        }
+    }
+
+    /// Decodes the fee config `bytes` start with, and returns how many of them it takes up.
     pub fn decode(bytes: &[u8]) -> Result<(usize, Self), FeeConfigError> {
         let mut decoder = Decoder::new(bytes);
 
@@ -134,6 +150,9 @@ impl FeeConfig {
 
         // Read fee config type
         let fee_config_type = decoder.get_u8()?;
+        if fee_config_type & !FeeConfigType::ALL != 0 {
+            return Err(FeeConfigError::InvalidFeeConfigType(fee_config_type));
+        }
 
         // Read base fee vault if present
         let base_fee_vault = if FeeConfigType::BaseFeeVault.is_in(fee_config_type) {
@@ -243,5 +262,73 @@ impl Decoder {
         self.offset += 8;
 
         Ok(res)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn every_shape() -> Vec<FeeConfig> {
+        let base = Some(Address::repeat_byte(1));
+        let operator = Some(OperatorFeeConfig {
+            operator_fee_vault: Address::repeat_byte(2),
+            operator_fee_per_gas: 7,
+        });
+        let l1 = Some(L1FeeConfig {
+            l1_fee_vault: Address::repeat_byte(3),
+            l1_fee_per_blob_gas: u64::MAX,
+        });
+        (0..8u8)
+            .map(|shape| FeeConfig {
+                base_fee_vault: base.filter(|_| shape & 1 != 0),
+                operator_fee_config: operator.filter(|_| shape & 2 != 0),
+                l1_fee_config: l1.filter(|_| shape & 4 != 0),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn decode_exact_only_takes_the_canonical_encoding() {
+        for fee_config in every_shape() {
+            let encoded = fee_config.to_vec();
+            let decoded = FeeConfig::decode_exact(&encoded).unwrap();
+            assert_eq!(decoded.to_vec(), encoded);
+
+            let trailing = [encoded.as_slice(), &[0]].concat();
+            assert!(matches!(
+                FeeConfig::decode_exact(&trailing),
+                Err(FeeConfigError::TrailingBytes(1))
+            ));
+            for len in 0..encoded.len() {
+                assert!(FeeConfig::decode_exact(&encoded[..len]).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn unknown_fee_config_types_are_rejected() {
+        for bit in 3..8 {
+            for fee_config in every_shape() {
+                let mut encoded = fee_config.to_vec();
+                encoded[1] |= 1 << bit;
+                assert!(matches!(
+                    FeeConfig::decode(&encoded),
+                    Err(FeeConfigError::InvalidFeeConfigType(_))
+                ));
+            }
+        }
+    }
+
+    /// Batch blobs hold several fee configs in a row.
+    #[test]
+    fn decode_leaves_the_bytes_after_the_fee_config() {
+        for fee_config in every_shape() {
+            let encoded = fee_config.to_vec();
+            let (consumed, decoded) =
+                FeeConfig::decode(&[encoded.as_slice(), &[1, 2, 3]].concat()).unwrap();
+            assert_eq!(consumed, encoded.len());
+            assert_eq!(decoded.to_vec(), encoded);
+        }
     }
 }

@@ -19,6 +19,8 @@ use ethrex_storage::Store;
 pub struct StatusMessage68 {
     pub eth_version: u8,
     pub network_id: u64,
+    /// Total difficulty of the sender's best chain. This node sends its terminal total
+    /// difficulty instead; see [`StatusMessage68::new`].
     pub total_difficulty: U256,
     pub block_hash: BlockHash,
     pub genesis: BlockHash,
@@ -43,6 +45,7 @@ impl RLPxMessage for StatusMessage68 {
         Ok(())
     }
 
+    #[allow(clippy::as_conversions)]
     fn decode(msg_data: &[u8]) -> Result<Self, RLPDecodeError> {
         let decompressed_data = snappy_decompress(msg_data)?;
         let decoder = Decoder::new(&decompressed_data)?;
@@ -75,17 +78,24 @@ impl RLPxMessage for StatusMessage68 {
 }
 
 impl StatusMessage68 {
-    pub async fn new(storage: &Store) -> Result<Self, PeerConnectionError> {
+    /// The status of this node's canonical head.
+    ///
+    /// The store keeps no cumulative difficulty for any block, so `total_difficulty` is the
+    /// chain configuration's terminal total difficulty, or 0 when it sets none, and not the
+    /// total difficulty of the head. Past the merge the two differ only by what the terminal
+    /// block overshot the threshold, since every later block has difficulty 0. Nothing past
+    /// the merge rests on the value: EIP-3675 replaced the choice of chain by total
+    /// difficulty, and eth/69 (EIP-7642) drops the field.
+    pub fn new(storage: &Store) -> Result<Self, PeerConnectionError> {
         let chain_config = storage.get_chain_config();
-        let total_difficulty =
-            U256::from(chain_config.terminal_total_difficulty.unwrap_or_default());
+        let total_difficulty = chain_config.terminal_total_difficulty.unwrap_or_default();
         let network_id = chain_config.chain_id;
 
         // These blocks must always be available
         let genesis_header = storage
             .get_block_header(0)?
             .ok_or(PeerConnectionError::NotFound("Genesis Block".to_string()))?;
-        let latest_block = storage.get_latest_block_number().await?;
+        let latest_block = storage.get_latest_block_number()?;
         let block_header =
             storage
                 .get_block_header(latest_block)?

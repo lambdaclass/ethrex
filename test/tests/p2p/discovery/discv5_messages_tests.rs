@@ -358,11 +358,10 @@ fn encode_ping_handshake_packet_with_enr() {
             tcp_port: None,
             udp_port: None,
             secp256k1: Some(H264::from_str(key).unwrap()),
-            eth: None,
-            snap: None,
-            other: vec![],
+            ..Default::default()
         },
-    );
+    )
+    .unwrap();
 
     let handshake = Handshake {
         src_id,
@@ -615,7 +614,7 @@ fn nodes_packet_codec_roundtrip() {
     let pkt = NodesMessage {
         req_id: Bytes::from_static(&[1, 2, 3, 4]),
         total: 2,
-        nodes: vec![NodeRecord::new(H512::random(), 4321, pairs)],
+        nodes: vec![NodeRecord::new(H512::random(), 4321, pairs).unwrap()],
     };
 
     let buf = pkt.encode_to_vec();

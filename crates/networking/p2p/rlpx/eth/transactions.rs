@@ -1,22 +1,66 @@
+use std::collections::{HashMap, HashSet};
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
+
 use crate::rlpx::{
+    eth::{
+        decoded_memory::{MAX_TRANSACTIONS_MEMORY, check_transactions_memory},
+        eth72::transactions::elided_canonical_len,
+    },
     message::RLPxMessage,
-    utils::{snappy_compress, snappy_decompress},
+    tx_admission::{
+        MAX_TXS_PER_ADMISSION_QUANTUM, TxAdmissionError, TxAdmissionLimiter, estimated_p2p_tx_bytes,
+    },
+    utils::{decode_leading_hashes, snappy_compress, snappy_decompress, snappy_decompress_bounded},
 };
 use crate::types::Node;
 use bytes::BufMut;
 use bytes::Bytes;
 use ethrex_blockchain::Blockchain;
 use ethrex_blockchain::error::MempoolError;
-use ethrex_common::types::Fork;
-use ethrex_common::types::P2PTransaction;
-use ethrex_common::types::WrappedEIP4844Transaction;
+use ethrex_common::types::{
+    Fork, P2PTransaction, wrapped_eip4844_canonical_len_from_sidecar_fields,
+};
 use ethrex_common::{H256, types::Transaction};
+use ethrex_crypto::NativeCrypto;
 use ethrex_rlp::{
+    decode::{RLPDecode, decode_rlp_item, get_item_with_prefix},
     error::{RLPDecodeError, RLPEncodeError},
-    structs::{Decoder, Encoder},
+    structs::{Decoder, Encoder, decode_bounded_items},
 };
 use ethrex_storage::error::StoreError;
+use tokio_util::sync::CancellationToken;
 use tracing::debug;
+
+/// Allowed skew between a peer's announced pooled-transaction size and the size we compute
+/// from the received transaction. The announced size is a soft hint that varies slightly
+/// between clients (e.g. geth's `Transaction.Size()` omits the v1 blob-sidecar wrapper
+/// version byte), so we tolerate a few bytes before treating it as a protocol violation.
+/// Matches go-ethereum's tx fetcher (`eth/fetcher/tx_fetcher.go`).
+pub(crate) const POOLED_TX_SIZE_TOLERANCE: usize = 8;
+
+/// Upper bound on the decompressed size of a `PooledTransactions` response, enforced before
+/// decompression so an oversized reply is rejected without materializing it. Tighter than the
+/// global frame/snappy cap (`MAX_SNAPPY_DECOMPRESSED_LEN`, ~16 MiB): go-ethereum soft-limits a
+/// response to `softResponseLimit` (2 MiB) and stops after the first tx that crosses it, so a
+/// well-behaved reply is at most ~2 MiB plus one max-size tx (~1 MiB blob wrapper). 4 MiB clears
+/// that with margin while staying 4× below the frame cap.
+pub(crate) const MAX_POOLED_TRANSACTIONS_BYTES: usize = 4 * 1024 * 1024;
+
+/// Target maximum size of a `PooledTransactions` response we *serve*, matching go-ethereum's
+/// `softResponseLimit` (2 MiB). We stop before a transaction would push the response over this,
+/// so what we emit stays well under any peer's inbound decode cap
+/// ([`MAX_POOLED_TRANSACTIONS_BYTES`]). Partial responses are protocol-legal — the requester
+/// re-requests whatever it still needs.
+pub(crate) const MAX_POOLED_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+
+/// Maximum number of transaction hashes probed per `GetPooledTransactions` request, matching
+/// ethrex's own request batch cap and go-ethereum's `maxTxRetrievals` (256). Bounds both
+/// mempool read-lock churn and `seen` set allocation when a peer sends an oversized all-miss
+/// request; partial responses are protocol-legal.
+pub const MAX_POOLED_TX_LOOKUPS: usize = 256;
 
 // https://github.com/ethereum/devp2p/blob/master/caps/eth.md#transactions-0x02
 // Broadcast message
@@ -48,6 +92,7 @@ impl RLPxMessage for Transactions {
 
     fn decode(msg_data: &[u8]) -> Result<Self, RLPDecodeError> {
         let decompressed_data = snappy_decompress(msg_data)?;
+        check_transactions_memory(&decompressed_data, MAX_TRANSACTIONS_MEMORY)?;
         let mut decoder = Decoder::new(&decompressed_data)?;
         let mut transactions: Vec<Transaction> = vec![];
         // This is done like this because the blanket Vec<T> implementation
@@ -66,9 +111,40 @@ impl RLPxMessage for Transactions {
 // Broadcast message
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct NewPooledTransactionHashes {
-    pub(crate) transaction_types: Bytes,
-    pub(crate) transaction_sizes: Vec<usize>,
+    pub transaction_types: Bytes,
+    pub transaction_sizes: Vec<usize>,
     pub transaction_hashes: Vec<H256>,
+}
+
+/// Borrowed view of a transaction with optional precomputed immutable metadata used to build
+/// `NewPooledTransactionHashes` / `NewPooledTransactionHashes72` announcements without cloning
+/// `Transaction` or `BlobsBundle` structs across peers.
+#[derive(Debug, Clone, Copy)]
+pub struct BroadcastTxView<'a> {
+    pub tx: &'a Transaction,
+    pub hash: H256,
+    pub tx_type: u8,
+    /// Precomputed canonical length for ordinary (non-blob) transactions; `None` for blob
+    /// transactions whose wrapped size depends on the live mempool bundle.
+    pub ordinary_canonical_len: Option<usize>,
+}
+
+impl<'a> BroadcastTxView<'a> {
+    #[allow(clippy::as_conversions)]
+    pub fn from_tx(tx: &'a Transaction) -> Self {
+        let tx_type = tx.tx_type() as u8;
+        let hash = tx.hash(&NativeCrypto);
+        let ordinary_canonical_len = match tx {
+            Transaction::EIP4844Transaction(_) => None,
+            _ => Some(tx.encode_canonical_len()),
+        };
+        Self {
+            tx,
+            hash,
+            tx_type,
+            ordinary_canonical_len,
+        }
+    }
 }
 
 impl NewPooledTransactionHashes {
@@ -89,38 +165,83 @@ impl NewPooledTransactionHashes {
         transactions: Vec<Transaction>,
         blockchain: &Blockchain,
     ) -> Result<Self, StoreError> {
-        let transactions_len = transactions.len();
-        let mut transaction_types = Vec::with_capacity(transactions_len);
-        let mut transaction_sizes = Vec::with_capacity(transactions_len);
-        let mut transaction_hashes = Vec::with_capacity(transactions_len);
-        for transaction in transactions {
-            let transaction_type = transaction.tx_type();
-            transaction_types.push(transaction_type as u8);
-            let transaction_hash = transaction.hash();
-            transaction_hashes.push(transaction_hash);
+        Self::from_transactions(transactions.iter(), blockchain)
+    }
+
+    /// Build a pre-eth/72 announcement from borrowed transactions without cloning any
+    /// `Transaction` or `BlobsBundle`.
+    pub fn from_transactions<'a, I>(
+        transactions: I,
+        blockchain: &Blockchain,
+    ) -> Result<Self, StoreError>
+    where
+        I: IntoIterator<Item = &'a Transaction>,
+    {
+        let iter = transactions.into_iter();
+        let (lower, _) = iter.size_hint();
+        let mut views = Vec::with_capacity(lower);
+        for tx in iter {
+            views.push(BroadcastTxView::from_tx(tx));
+        }
+        Self::from_tx_views(views.iter().copied(), blockchain)
+    }
+
+    /// Build a pre-eth/72 announcement from borrowed [`BroadcastTxView`]s, reusing
+    /// precomputed immutable metadata for ordinary transactions while reading fresh blob
+    /// bundle availability and size under a single mempool read lock.
+    pub fn from_tx_views<'a, I>(views: I, blockchain: &Blockchain) -> Result<Self, StoreError>
+    where
+        I: IntoIterator<Item = BroadcastTxView<'a>>,
+    {
+        let iter = views.into_iter();
+        let (lower, _) = iter.size_hint();
+        let mut transaction_types = Vec::with_capacity(lower);
+        let mut transaction_sizes = Vec::with_capacity(lower);
+        let mut transaction_hashes = Vec::with_capacity(lower);
+        for view in iter {
             // size is defined as the len of the canonical encoding of the transaction
             // as it would appear in a PooledTransactions response.
             // https://eips.ethereum.org/EIPS/eip-2718
-            let transaction_size = match transaction {
+            let transaction_size = match view.tx {
                 // Blob transactions use the network (wrapped) representation
                 // which includes the blobs bundle.
                 // https://eips.ethereum.org/EIPS/eip-4844#networking
                 Transaction::EIP4844Transaction(eip4844_tx) => {
-                    let tx_blobs_bundle = blockchain
-                        .mempool
-                        .get_blobs_bundle(transaction_hash)?
-                        .unwrap_or_default();
-                    let p2p_tx =
-                        P2PTransaction::EIP4844TransactionWithBlobs(WrappedEIP4844Transaction {
-                            tx: eip4844_tx,
-                            wrapper_version: (tx_blobs_bundle.version != 0)
-                                .then_some(tx_blobs_bundle.version),
-                            blobs_bundle: tx_blobs_bundle,
-                        });
-                    p2p_tx.encode_canonical_to_vec().len()
+                    // If the bundle is gone (the tx was evicted or pulled into a payload
+                    // between the broadcaster's snapshot and now) we cannot serve this tx
+                    // either: `Blockchain::get_p2p_transaction_by_hash` errors out on a
+                    // blob tx with no bundle, so `GetPooledTransactions` skips it. Skip it
+                    // here too. Substituting an empty bundle would announce ~162 bytes for
+                    // a ~137 KB transaction, and peers that check the announced size
+                    // against the delivered one (geth's tx fetcher, and our own
+                    // `validate_requested` below, both with an 8-byte tolerance) will
+                    // disconnect us for the mismatch.
+                    let Some(info) = blockchain.mempool.blob_announcement_info(view.hash)? else {
+                        continue;
+                    };
+                    // A tx ingested over eth/72 may hold an elided bundle (commitments
+                    // and proofs, no blobs; cells travel separately). This pre-72
+                    // announcement promises a full-blob delivery, but the serve path
+                    // drops elided txs from pre-72 responses (`GetPooledTransactions`
+                    // arm in `connection/server.rs`), so we would announce a hash we
+                    // never deliver — and with a size no full-blob delivery can match.
+                    // geth's tx fetcher checks a delivered tx against every peer that
+                    // announced its hash, so when another peer delivers the full tx the
+                    // mismatch is charged to us. Skip it, mirroring the serve path.
+                    if !info.is_full_bundle {
+                        continue;
+                    }
+                    wrapped_eip4844_canonical_len_from_sidecar_fields(
+                        eip4844_tx,
+                        info.sidecar_fields_rlp_len,
+                    )
                 }
-                _ => transaction.encode_canonical_to_vec().len(),
+                _ => view
+                    .ordinary_canonical_len
+                    .unwrap_or_else(|| view.tx.encode_canonical_len()),
             };
+            transaction_types.push(view.tx_type);
+            transaction_hashes.push(view.hash);
             transaction_sizes.push(transaction_size);
         }
         Ok(Self {
@@ -144,24 +265,88 @@ impl NewPooledTransactionHashes {
     }
 
     /// Extract only the entries for the given `requested` hashes from this announcement.
-    /// Returns a trimmed announcement containing just those hashes with their types and sizes.
+    /// Returns a trimmed announcement containing just those hashes with their types and sizes,
+    /// in announcement order, taking the first entry of a hash announced twice.
     pub fn filter_to(&self, requested: &[H256]) -> NewPooledTransactionHashes {
-        let mut types = Vec::with_capacity(requested.len());
-        let mut sizes = Vec::with_capacity(requested.len());
-        let mut hashes = Vec::with_capacity(requested.len());
-        for &hash in requested {
-            if let Some(pos) = self.transaction_hashes.iter().position(|h| *h == hash) {
-                types.push(self.transaction_types[pos]);
-                sizes.push(self.transaction_sizes[pos]);
-                hashes.push(hash);
-            }
-        }
+        let (types, sizes, hashes) = filter_announced(
+            &self.transaction_types,
+            &self.transaction_sizes,
+            &self.transaction_hashes,
+            requested,
+        );
         NewPooledTransactionHashes {
             transaction_types: types.into(),
             transaction_sizes: sizes,
             transaction_hashes: hashes,
         }
     }
+}
+
+/// The entries of an announcement whose hash is in `requested`, in announcement order and
+/// once per hash. One pass over the announcement, so trimming a large one stays linear.
+pub(crate) fn filter_announced(
+    types: &[u8],
+    sizes: &[usize],
+    hashes: &[H256],
+    requested: &[H256],
+) -> (Vec<u8>, Vec<usize>, Vec<H256>) {
+    let mut wanted: HashSet<H256> = requested.iter().copied().collect();
+    let mut kept_types = Vec::with_capacity(wanted.len());
+    let mut kept_sizes = Vec::with_capacity(wanted.len());
+    let mut kept_hashes = Vec::with_capacity(wanted.len());
+    for ((hash, tx_type), size) in hashes.iter().zip(types).zip(sizes) {
+        if wanted.remove(hash) {
+            kept_types.push(*tx_type);
+            kept_sizes.push(*size);
+            kept_hashes.push(*hash);
+        }
+    }
+    (kept_types, kept_sizes, kept_hashes)
+}
+
+/// Decodes the `types`, `sizes` and `hashes` fields that every `NewPooledTransactionHashes`
+/// version starts with. The three must announce the same number of transactions, and that is
+/// checked from the RLP headers alone, before any of them is decoded, so a malformed
+/// announcement is rejected without building its vectors.
+pub(crate) fn decode_announced_txs(
+    decoder: Decoder<'_>,
+) -> Result<(Bytes, Vec<usize>, Vec<H256>, Decoder<'_>), RLPDecodeError> {
+    let (types, decoder) = decoder.get_encoded_item_ref()?;
+    let (sizes, decoder) = decoder.get_encoded_item_ref()?;
+    let (hashes, decoder) = decoder.get_encoded_item_ref()?;
+
+    let types_count = match decode_rlp_item(types)? {
+        (false, payload, _) => payload.len(),
+        (true, _, _) => return Err(RLPDecodeError::UnexpectedList),
+    };
+    if rlp_list_len(sizes)? != types_count || rlp_list_len(hashes)? != types_count {
+        return Err(RLPDecodeError::Custom(
+            "transaction_hashes, transaction_sizes and transaction_types must have the same length"
+                .to_string(),
+        ));
+    }
+
+    Ok((
+        Bytes::decode(types)?,
+        Vec::<usize>::decode(sizes)?,
+        Vec::<H256>::decode(hashes)?,
+        decoder,
+    ))
+}
+
+/// Number of items in the RLP list `rlp`, walking their headers without decoding them.
+#[allow(clippy::arithmetic_side_effects)]
+fn rlp_list_len(rlp: &[u8]) -> Result<usize, RLPDecodeError> {
+    let (is_list, mut items, _) = decode_rlp_item(rlp)?;
+    if !is_list {
+        return Err(RLPDecodeError::UnexpectedString);
+    }
+    let mut count = 0;
+    while !items.is_empty() {
+        (_, items) = get_item_with_prefix(items)?;
+        count += 1;
+    }
+    Ok(count)
 }
 
 impl RLPxMessage for NewPooledTransactionHashes {
@@ -182,25 +367,18 @@ impl RLPxMessage for NewPooledTransactionHashes {
     fn decode(msg_data: &[u8]) -> Result<Self, RLPDecodeError> {
         let decompressed_data = snappy_decompress(msg_data)?;
         let decoder = Decoder::new(&decompressed_data)?;
-        let (transaction_types, decoder): (Bytes, _) = decoder.decode_field("transactionTypes")?;
-        let (transaction_sizes, decoder): (Vec<usize>, _) =
-            decoder.decode_field("transactionSizes")?;
-        let (transaction_hashes, _): (Vec<H256>, _) = decoder.decode_field("transactionHashes")?;
+        let (transaction_types, transaction_sizes, transaction_hashes, decoder) =
+            decode_announced_txs(decoder)?;
+        // The announcement is exactly three fields until eth/72 adds `cell_mask`
+        // (EIP-8070). Reject a longer list instead of ignoring the extra fields,
+        // so a peer encoding a newer shape on this session is caught here.
+        decoder.finish()?;
 
-        if transaction_hashes.len() == transaction_sizes.len()
-            && transaction_sizes.len() == transaction_types.len()
-        {
-            Ok(Self {
-                transaction_types,
-                transaction_sizes,
-                transaction_hashes,
-            })
-        } else {
-            Err(RLPDecodeError::Custom(
-                "transaction_hashes, transaction_sizes and transaction_types must have the same length"
-                    .to_string(),
-            ))
-        }
+        Ok(Self {
+            transaction_types,
+            transaction_sizes,
+            transaction_hashes,
+        })
     }
 }
 
@@ -221,21 +399,69 @@ impl GetPooledTransactions {
         }
     }
 
-    pub fn handle(&self, blockchain: &Blockchain) -> Result<PooledTransactions, StoreError> {
-        // TODO(#1615): get transactions in batch instead of iterating over them.
-        let txs = self
-            .transaction_hashes
-            .iter()
+    /// Answers the request from the pool. With `elide_blobs`, blob transactions are measured
+    /// as an eth/72 answer carries them, without their blobs, so the response limit applies to
+    /// what is actually sent.
+    #[allow(clippy::expect_used)]
+    pub fn handle(
+        &self,
+        blockchain: &Blockchain,
+        elide_blobs: bool,
+    ) -> Result<PooledTransactions, StoreError> {
+        let cancel = CancellationToken::new();
+        self.handle_cancellable(blockchain, elide_blobs, &cancel)
+            .map(|opt| opt.expect("uncancelled token cannot cancel"))
+    }
+
+    /// Cooperative-cancellation variant of [`Self::handle`] used by the P2P serving limiter.
+    /// Returns `Ok(None)` if `cancel` is triggered before completion.
+    #[allow(clippy::arithmetic_side_effects)]
+    pub fn handle_cancellable(
+        &self,
+        blockchain: &Blockchain,
+        elide_blobs: bool,
+        cancel: &CancellationToken,
+    ) -> Result<Option<PooledTransactions>, StoreError> {
+        let mut pooled_transactions = Vec::new();
+        let lookup_limit = self.transaction_hashes.len().min(MAX_POOLED_TX_LOOKUPS);
+        let mut seen = HashSet::with_capacity(lookup_limit);
+        let mut bytes_used = 0usize;
+        for hash in self.transaction_hashes.iter().take(MAX_POOLED_TX_LOOKUPS) {
+            if cancel.is_cancelled() {
+                return Ok(None);
+            }
+            // Serve each requested hash at most once: a peer padding the request with duplicates
+            // must not amplify the response or force repeated mempool lookups (the lookup is
+            // skipped for a repeat, so an all-duplicate request costs one probe, not N).
+            if !seen.insert(*hash) {
+                continue;
+            }
             // As per the spec, skipping unavailable transactions is perfectly acceptable,
             // for example if a transaction was taken out of the mempool due to payload
             // building after being advertised.
-            .filter_map(|hash| blockchain.get_p2p_transaction_by_hash(hash).ok())
-            .collect::<Vec<_>>();
+            let Some(tx) = blockchain.find_p2p_transaction_by_hash(hash)? else {
+                continue;
+            };
+            // Cap the response size (geth `softResponseLimit`): stop before a tx would push the
+            // response over the budget so we never emit more than a peer's inbound cap accepts.
+            // Always serve at least one tx so a lone oversized (blob) tx still goes out.
+            let tx_size = match &tx {
+                P2PTransaction::EIP4844TransactionWithBlobs(wrapped) if elide_blobs => {
+                    elided_canonical_len(wrapped)
+                }
+                _ => tx.encode_canonical_len(),
+            };
+            if !pooled_transactions.is_empty() && bytes_used + tx_size > MAX_POOLED_RESPONSE_BYTES {
+                break;
+            }
+            bytes_used += tx_size;
+            pooled_transactions.push(tx);
+        }
 
-        Ok(PooledTransactions {
+        Ok(Some(PooledTransactions {
             id: self.id,
-            pooled_transactions: txs,
-        })
+            pooled_transactions,
+        }))
     }
 }
 
@@ -257,7 +483,9 @@ impl RLPxMessage for GetPooledTransactions {
         let decompressed_data = snappy_decompress(msg_data)?;
         let decoder = Decoder::new(&decompressed_data)?;
         let (id, decoder): (u64, _) = decoder.decode_field("request-id")?;
-        let (transaction_hashes, _): (Vec<H256>, _) = decoder.decode_field("transactionHashes")?;
+        // A request may name more transactions than one answer serves; the rest go unanswered.
+        let (transaction_hashes, _) =
+            decode_leading_hashes(decoder, "transactionHashes", MAX_POOLED_TX_LOOKUPS)?;
 
         Ok(Self::new(id, transaction_hashes))
     }
@@ -280,17 +508,29 @@ impl PooledTransactions {
         }
     }
 
-    /// validates if the received TXs match the request
+    /// Validates that the received TXs match the request, returning each one's hash with its
+    /// size as delivered.
+    #[allow(clippy::as_conversions, clippy::indexing_slicing)]
     pub fn validate_requested(
         &self,
         requested: &NewPooledTransactionHashes,
         fork: Fork,
-    ) -> Result<(), MempoolError> {
+    ) -> Result<HashMap<H256, usize>, MempoolError> {
+        // A well-formed response contains each requested tx at most once. Track seen hashes so
+        // a peer can't send duplicates (or more txs than requested) — each would otherwise pass
+        // the per-tx checks below, letting a response balloon to the frame cap regardless of
+        // how little we asked for.
+        let mut delivered = HashMap::with_capacity(self.pooled_transactions.len());
         for tx in &self.pooled_transactions {
+            // Reject duplicates before any per-tx work (blob validation, hash lookup) so a peer
+            // echoing the same tx N times can't force N rounds of that work — fail fast.
+            let tx_hash = tx.compute_hash();
+            if delivered.contains_key(&tx_hash) {
+                return Err(MempoolError::DuplicatePooledTx);
+            }
             if let P2PTransaction::EIP4844TransactionWithBlobs(itx) = tx {
                 itx.blobs_bundle.validate_cheap(&itx.tx, fork)?;
             }
-            let tx_hash = tx.compute_hash();
             let Some(pos) = requested
                 .transaction_hashes
                 .iter()
@@ -304,21 +544,33 @@ impl PooledTransactions {
             if tx.tx_type() as u8 != expected_type {
                 return Err(MempoolError::InvalidPooledTxType(expected_type));
             }
-            let tx_size = tx.encode_canonical_to_vec().len();
-            if tx_size != expected_size {
+            // The announced size is a soft hint, not an exact value. geth's
+            // `Transaction.Size()` under-counts a v1 (EIP-7594 cell-proof) blob sidecar by
+            // one byte — it omits the wrapper version byte — so a strict equality check
+            // would disconnect geth peers on every v1 blob-tx announcement. Match geth's tx
+            // fetcher, which tolerates up to 8 bytes of skew before treating it as a
+            // violation (go-ethereum eth/fetcher/tx_fetcher.go).
+            let tx_size = tx.encode_canonical_len();
+            if tx_size.abs_diff(expected_size) > POOLED_TX_SIZE_TOLERANCE {
                 return Err(MempoolError::InvalidPooledTxSize);
             }
+            delivered.insert(tx_hash, tx_size);
         }
-        Ok(())
+        Ok(delivered)
     }
 
     /// Saves every incoming pooled transaction to the mempool.
+    ///
+    /// Returns the hashes of any blob transactions that could not be verified because the
+    /// local KZG verification queue was full, so the caller can keep/retry their alternate
+    /// announcers instead of discarding them.
     pub async fn handle(
         self,
         node: &Node,
         blockchain: &Blockchain,
         is_l2_mode: bool,
-    ) -> Result<(), MempoolError> {
+    ) -> Result<Vec<H256>, MempoolError> {
+        let mut overloaded = Vec::new();
         for tx in self.pooled_transactions {
             if let P2PTransaction::EIP4844TransactionWithBlobs(itx) = tx {
                 if is_l2_mode {
@@ -328,12 +580,17 @@ impl PooledTransactions {
                     );
                     continue;
                 }
+                let tx_hash = ethrex_common::types::Transaction::EIP4844Transaction(itx.tx.clone())
+                    .hash(&ethrex_crypto::NativeCrypto);
                 if let Err(e) = blockchain
                     .add_blob_transaction_to_pool(itx.tx, itx.blobs_bundle)
                     .await
                 {
                     if matches!(e, MempoolError::BlobsBundleError(_)) {
                         return Err(e);
+                    }
+                    if matches!(e, MempoolError::KzgVerificationOverloaded) {
+                        overloaded.push(tx_hash);
                     }
                     debug!(
                         peer=%node,
@@ -356,8 +613,297 @@ impl PooledTransactions {
                 }
             }
         }
-        Ok(())
+        Ok(overloaded)
     }
+
+    /// Bounded counterpart of [`Self::handle`] that routes consecutive regular-transaction
+    /// runs through the shared node-wide [`TxAdmissionLimiter`] off the Tokio workers while
+    /// preserving exact wire order and keeping C-KZG blob verification independent.
+    pub async fn handle_bounded(
+        self,
+        node: &Node,
+        blockchain: &Arc<Blockchain>,
+        is_l2_mode: bool,
+        is_requested: bool,
+        limiter: &TxAdmissionLimiter,
+        cancel: &CancellationToken,
+    ) -> Result<PooledHandleOutcome, MempoolError> {
+        handle_pooled_transactions_bounded(
+            self.pooled_transactions,
+            node,
+            blockchain,
+            is_l2_mode,
+            is_requested,
+            limiter,
+            cancel,
+        )
+        .await
+    }
+}
+
+/// Abort details when bounded pooled-transaction admission is cut short by cancellation or
+/// a blocking-worker panic before all delivered transactions were processed.
+#[derive(Debug)]
+pub struct PooledHandleAbort {
+    pub error: TxAdmissionError,
+    /// Hashes of delivered transactions in this response that were not processed before
+    /// aborting, so the caller can retry them on alternate announcers before disconnecting.
+    pub unprocessed: Vec<H256>,
+}
+
+/// Outcome of bounded pooled-transaction admission for both pre-72 and eth/72 responses.
+#[derive(Debug, Default)]
+pub struct PooledHandleOutcome {
+    /// Hashes skipped because either the KZG verification queue or the regular P2P tx
+    /// admission queue was overloaded (callers keep and retry alternate announcers).
+    pub overloaded: Vec<H256>,
+    /// Set if cancellation or a worker panic interrupted admission mid-response.
+    pub aborted: Option<PooledHandleAbort>,
+}
+
+/// Processes a `PooledTransactions` / `PooledTransactions72` list in exact wire order:
+/// - Consecutive regular transactions are batched through `limiter` on Tokio's blocking pool
+///   in bounded quanta, releasing the regular permit and queue reservation BEFORE any blob
+///   transaction enters `add_blob_transaction_to_pool` (keeping KZG verification independent).
+/// - Exact `TryInto<Transaction>` conversion error position (e.g. `FeeTokenTransaction`) and
+///   same-nonce / cumulative-balance ordering across categories are preserved.
+#[allow(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+pub(crate) async fn handle_pooled_transactions_bounded(
+    mut pooled_transactions: Vec<P2PTransaction>,
+    node: &Node,
+    blockchain: &Arc<Blockchain>,
+    is_l2_mode: bool,
+    is_requested: bool,
+    limiter: &TxAdmissionLimiter,
+    cancel: &CancellationToken,
+) -> Result<PooledHandleOutcome, MempoolError> {
+    let mut outcome = PooledHandleOutcome::default();
+    let peer_label = node.to_string();
+
+    // Charge the entire response's regular-transaction footprint up front so mixed
+    // blob+regular responses never retain uncharged regular tails in memory while awaiting
+    // KZG verification or a regular permit. Requested responses use the reserved pooled
+    // headroom; unsolicited responses compete under the stricter detached per-peer & global
+    // limits. Active CPU permits are still acquired only during regular quanta (never held
+    // during KZG), and the reservation is dropped as soon as the last regular tx finishes.
+    let mut remaining_regular_count = 0usize;
+    let mut total_regular_bytes = 0usize;
+    for p2p_tx in &pooled_transactions {
+        if !matches!(p2p_tx, P2PTransaction::EIP4844TransactionWithBlobs(_)) {
+            remaining_regular_count += 1;
+            total_regular_bytes =
+                total_regular_bytes.saturating_add(estimated_p2p_tx_bytes(p2p_tx));
+        }
+    }
+    let mut regular_reservation = if remaining_regular_count > 0 {
+        let reserve_result = if is_requested {
+            limiter.try_reserve_pooled(total_regular_bytes)
+        } else {
+            limiter.try_reserve_detached(node.node_id(), total_regular_bytes)
+        };
+        match reserve_result {
+            Ok(res) => Some(res),
+            Err(TxAdmissionError::Overloaded) => {
+                debug!(
+                    peer=%peer_label,
+                    count=remaining_regular_count,
+                    bytes=total_regular_bytes,
+                    is_requested,
+                    "Regular P2P tx admission queue overloaded; dropping regular txs and continuing blobs"
+                );
+                // Immediately drop rejected regular payloads BEFORE any blob transaction
+                // awaits KZG so uncharged regular txs are never retained in memory across
+                // KZG awaits. Only hash overloaded regular txs for requested responses.
+                if is_requested {
+                    outcome.overloaded.extend(
+                        pooled_transactions
+                            .iter()
+                            .filter(|tx| {
+                                !matches!(tx, P2PTransaction::EIP4844TransactionWithBlobs(_))
+                            })
+                            .map(|tx| tx.compute_hash()),
+                    );
+                }
+                pooled_transactions
+                    .retain(|tx| matches!(tx, P2PTransaction::EIP4844TransactionWithBlobs(_)));
+                remaining_regular_count = 0;
+                None
+            }
+            Err(error) => {
+                let unprocessed = if is_requested {
+                    pooled_transactions
+                        .iter()
+                        .map(|tx| tx.compute_hash())
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                outcome.aborted = Some(PooledHandleAbort { error, unprocessed });
+                return Ok(outcome);
+            }
+        }
+    } else {
+        None
+    };
+
+    let mut iter = pooled_transactions.into_iter().peekable();
+
+    while iter.peek().is_some() {
+        if cancel.is_cancelled() {
+            let unprocessed = if is_requested {
+                iter.map(|tx| tx.compute_hash()).collect()
+            } else {
+                Vec::new()
+            };
+            outcome.aborted = Some(PooledHandleAbort {
+                error: TxAdmissionError::Cancelled,
+                unprocessed,
+            });
+            return Ok(outcome);
+        }
+
+        if matches!(
+            iter.peek(),
+            Some(P2PTransaction::EIP4844TransactionWithBlobs(_))
+        ) {
+            let Some(P2PTransaction::EIP4844TransactionWithBlobs(itx)) = iter.next() else {
+                continue;
+            };
+            if is_l2_mode {
+                debug!(
+                    peer=%peer_label,
+                    "Rejecting blob transaction in L2 mode - blob transactions are not supported in L2",
+                );
+                continue;
+            }
+            let tx_hash = is_requested
+                .then(|| Transaction::EIP4844Transaction(itx.tx.clone()).hash(&NativeCrypto));
+            if let Err(e) = blockchain
+                .add_blob_transaction_to_pool(itx.tx, itx.blobs_bundle)
+                .await
+            {
+                if matches!(e, MempoolError::BlobsBundleError(_)) {
+                    return Err(e);
+                }
+                if matches!(e, MempoolError::KzgVerificationOverloaded)
+                    && let Some(hash) = tx_hash
+                {
+                    outcome.overloaded.push(hash);
+                }
+                debug!(
+                    peer=%peer_label,
+                    error=%e,
+                    "Error adding transaction"
+                );
+            }
+            continue;
+        }
+
+        // Collect a consecutive wire-order run of regular transactions. If an unsupported
+        // variant fails `TryInto<Transaction>` mid-run, flush the preceding valid regular txs
+        // first so the error fires at the exact wire position.
+        let mut regular_run: Vec<Transaction> = Vec::new();
+        let mut deferred_convert_err: Option<String> = None;
+        while let Some(next_tx) = iter.peek() {
+            if matches!(next_tx, P2PTransaction::EIP4844TransactionWithBlobs(_)) {
+                break;
+            }
+            let Some(tx) = iter.next() else {
+                break;
+            };
+            remaining_regular_count = remaining_regular_count.saturating_sub(1);
+            match TryInto::<Transaction>::try_into(tx) {
+                Ok(regular_tx) => regular_run.push(regular_tx),
+                Err(err) => {
+                    deferred_convert_err = Some(err);
+                    break;
+                }
+            }
+        }
+
+        if !regular_run.is_empty()
+            && let Some(reservation) = regular_reservation.as_ref()
+        {
+            let mut remaining = regular_run.into_iter();
+            while remaining.len() > 0 {
+                let chunk: Vec<Transaction> = remaining
+                    .by_ref()
+                    .take(MAX_TXS_PER_ADMISSION_QUANTUM)
+                    .collect();
+                let chunk_hashes: Vec<H256> = if is_requested {
+                    chunk.iter().map(|tx| tx.hash(&NativeCrypto)).collect()
+                } else {
+                    Vec::new()
+                };
+                let processed = Arc::new(AtomicUsize::new(0));
+                let processed_in_worker = Arc::clone(&processed);
+                let bc = Arc::clone(blockchain);
+                let peer_for_worker = peer_label.clone();
+
+                match limiter
+                    .run_quantum(reservation, cancel, move |cancel| {
+                        for tx in chunk {
+                            if cancel.is_cancelled() {
+                                return true;
+                            }
+                            if let Err(e) = bc.add_transaction_to_pool_sync(tx) {
+                                debug!(
+                                    peer=%peer_for_worker,
+                                    error=%e,
+                                    "Error adding transaction"
+                                );
+                            }
+                            processed_in_worker.fetch_add(1, Ordering::Release);
+                        }
+                        false
+                    })
+                    .await
+                {
+                    Ok(false) => {}
+                    Ok(true) => {
+                        let unprocessed = if is_requested {
+                            let done = processed.load(Ordering::Acquire);
+                            let mut rest = chunk_hashes[done..].to_vec();
+                            rest.extend(remaining.map(|tx| tx.hash(&NativeCrypto)));
+                            rest.extend(iter.map(|tx| tx.compute_hash()));
+                            rest
+                        } else {
+                            Vec::new()
+                        };
+                        outcome.aborted = Some(PooledHandleAbort {
+                            error: TxAdmissionError::Cancelled,
+                            unprocessed,
+                        });
+                        return Ok(outcome);
+                    }
+                    Err(error) => {
+                        let unprocessed = if is_requested {
+                            let done = processed.load(Ordering::Acquire);
+                            let mut rest = chunk_hashes[done..].to_vec();
+                            rest.extend(remaining.map(|tx| tx.hash(&NativeCrypto)));
+                            rest.extend(iter.map(|tx| tx.compute_hash()));
+                            rest
+                        } else {
+                            Vec::new()
+                        };
+                        outcome.aborted = Some(PooledHandleAbort { error, unprocessed });
+                        return Ok(outcome);
+                    }
+                }
+            }
+        }
+        // Release the queue reservation immediately once no regular transactions remain in
+        // `iter` (before any trailing blob transactions enter KZG verification).
+        if remaining_regular_count == 0 {
+            drop(regular_reservation.take());
+        }
+
+        if let Some(error) = deferred_convert_err {
+            return Err(MempoolError::StoreError(StoreError::Custom(error)));
+        }
+    }
+
+    Ok(outcome)
 }
 
 impl RLPxMessage for PooledTransactions {
@@ -374,12 +920,336 @@ impl RLPxMessage for PooledTransactions {
     }
 
     fn decode(msg_data: &[u8]) -> Result<Self, RLPDecodeError> {
-        let decompressed_data = snappy_decompress(msg_data)?;
+        // Reject an oversized response by its declared decompressed length before allocating and
+        // materializing the transaction list (which for blob txs pulls large sidecars into
+        // memory). See `MAX_POOLED_TRANSACTIONS_BYTES`.
+        let decompressed_data = snappy_decompress_bounded(msg_data, MAX_POOLED_TRANSACTIONS_BYTES)?;
         let decoder = Decoder::new(&decompressed_data)?;
         let (id, decoder): (u64, _) = decoder.decode_field("request-id")?;
-        let (pooled_transactions, _): (Vec<P2PTransaction>, _) =
-            decoder.decode_field("pooledTransactions")?;
+        let pooled_transactions = decode_pooled_transactions(decoder)?;
 
         Ok(Self::new(id, pooled_transactions))
+    }
+}
+
+/// Decodes the next field as the transactions of a response to `GetPooledTransactions`, as many
+/// as the longest request sent names and [`MAX_TRANSACTIONS_MEMORY`] at most.
+pub(crate) fn decode_pooled_transactions(
+    decoder: Decoder<'_>,
+) -> Result<Vec<P2PTransaction>, RLPDecodeError> {
+    let (list, _) = decoder.get_encoded_item_ref()?;
+    check_transactions_memory(list, MAX_TRANSACTIONS_MEMORY)?;
+    decode_bounded_items(list, "pooledTransactions", MAX_POOLED_TX_LOOKUPS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Asserts that `result` is the refusal of a list for how many items it has.
+    fn assert_too_many<T: std::fmt::Debug>(result: Result<T, RLPDecodeError>) {
+        let error = result.expect_err("too many").to_string();
+        assert!(error.contains("exceeded maximum"), "{error}");
+    }
+
+    /// A response has no more transactions than a request asks for.
+    #[test]
+    fn pooled_transactions_with_too_many_transactions_are_refused() {
+        use crate::rlpx::utils::test_rlp::{list_of, message};
+        use ethrex_rlp::encode::RLPEncode;
+        let transaction = Transaction::LegacyTransaction(Default::default()).encode_to_vec();
+        let pooled = |count| PooledTransactions::decode(&message(&[&list_of(count, &transaction)]));
+        let accepted = pooled(MAX_POOLED_TX_LOOKUPS).unwrap();
+        assert_eq!(accepted.pooled_transactions.len(), MAX_POOLED_TX_LOOKUPS);
+        assert_too_many(pooled(MAX_POOLED_TX_LOOKUPS + 1));
+    }
+
+    /// A request that names more transactions than it is served is accepted for the first ones.
+    #[test]
+    fn a_long_pooled_transactions_request_keeps_the_hashes_served() {
+        let hashes: Vec<_> = (0..MAX_POOLED_TX_LOOKUPS as u64 + 10)
+            .map(H256::from_low_u64_be)
+            .collect();
+        let mut encoded = Vec::new();
+        GetPooledTransactions::new(1, hashes.clone())
+            .encode(&mut encoded)
+            .unwrap();
+        let decoded = GetPooledTransactions::decode(&encoded).unwrap();
+        assert_eq!(decoded.transaction_hashes, hashes[..MAX_POOLED_TX_LOOKUPS]);
+    }
+    use crate::rlpx::eth::eth72::transactions::NewPooledTransactionHashes72;
+    use ethrex_common::types::EIP1559Transaction;
+
+    /// A compressed announcement with `types`, `sizes` and `hashes` as given, so the field
+    /// lengths can disagree, plus an empty `cell_mask` when `eth72` is set. Each hash is
+    /// `hash_len` bytes long: a wrong length can only be caught by decoding the item.
+    fn raw_announcement(
+        types: usize,
+        sizes: usize,
+        hashes: usize,
+        hash_len: usize,
+        eth72: bool,
+    ) -> Vec<u8> {
+        let hashes: Vec<Bytes> = (0..hashes)
+            .map(|i| Bytes::from(vec![i as u8 + 1; hash_len]))
+            .collect();
+        let mut encoded = vec![];
+        let encoder = Encoder::new(&mut encoded)
+            .encode_field(&Bytes::from(vec![2u8; types]))
+            .encode_field(&vec![100usize; sizes])
+            .encode_field(&hashes);
+        if eth72 {
+            encoder.encode_field(&Bytes::new()).finish();
+        } else {
+            encoder.finish();
+        }
+        snappy_compress(encoded).unwrap()
+    }
+
+    fn decode_announcement(msg: &[u8], eth72: bool) -> Result<usize, RLPDecodeError> {
+        if eth72 {
+            NewPooledTransactionHashes72::decode(msg).map(|a| a.transaction_hashes.len())
+        } else {
+            NewPooledTransactionHashes::decode(msg).map(|a| a.transaction_hashes.len())
+        }
+    }
+
+    #[test]
+    fn announcements_with_matching_field_lengths_decode() {
+        for eth72 in [false, true] {
+            assert_eq!(
+                decode_announcement(&raw_announcement(3, 3, 3, 32, eth72), eth72),
+                Ok(3)
+            );
+        }
+    }
+
+    #[test]
+    fn announcements_with_mismatched_field_lengths_are_rejected() {
+        let mismatch = || {
+            RLPDecodeError::Custom(
+                "transaction_hashes, transaction_sizes and transaction_types must have the same length"
+                    .to_string(),
+            )
+        };
+        for eth72 in [false, true] {
+            for (types, sizes, hashes) in [(2, 3, 3), (3, 2, 3), (3, 3, 2), (0, 0, 1)] {
+                assert_eq!(
+                    decode_announcement(&raw_announcement(types, sizes, hashes, 32, eth72), eth72),
+                    Err(mismatch()),
+                    "types {types}, sizes {sizes}, hashes {hashes}, eth72 {eth72}"
+                );
+            }
+            // The lengths are compared before any hash is decoded: 31-byte hashes are only
+            // caught by decoding them, so a mismatch must be reported first.
+            assert_eq!(
+                decode_announcement(&raw_announcement(2, 2, 3, 31, eth72), eth72),
+                Err(mismatch())
+            );
+            assert_ne!(
+                decode_announcement(&raw_announcement(3, 3, 3, 31, eth72), eth72),
+                Err(mismatch())
+            );
+        }
+    }
+
+    #[test]
+    fn filter_to_keeps_announcement_order_and_first_entries() {
+        let h = |n| H256::from_low_u64_be(n);
+        let announcement = NewPooledTransactionHashes::from_raw(
+            vec![0u8, 1, 2, 3].into(),
+            vec![10, 11, 12, 13],
+            vec![h(1), h(2), h(3), h(2)],
+        );
+        let trimmed = announcement.filter_to(&[h(3), h(2), h(9)]);
+        assert_eq!(trimmed.transaction_hashes, vec![h(2), h(3)]);
+        assert_eq!(trimmed.transaction_types.as_ref(), &[1, 2]);
+        assert_eq!(trimmed.transaction_sizes, vec![11, 12]);
+    }
+
+    fn p2p_tx(nonce: u64) -> P2PTransaction {
+        P2PTransaction::EIP1559Transaction(EIP1559Transaction {
+            nonce,
+            ..Default::default()
+        })
+    }
+
+    fn announcement_for(txs: &[P2PTransaction]) -> NewPooledTransactionHashes {
+        NewPooledTransactionHashes::from_raw(
+            txs.iter()
+                .map(|t| t.tx_type() as u8)
+                .collect::<Vec<_>>()
+                .into(),
+            txs.iter().map(|t| t.encode_canonical_len()).collect(),
+            txs.iter().map(|t| t.compute_hash()).collect(),
+        )
+    }
+
+    #[test]
+    fn validate_requested_accepts_each_requested_tx_once() {
+        let txs = vec![p2p_tx(0), p2p_tx(1)];
+        let announced = announcement_for(&txs);
+        let delivered: HashMap<H256, usize> = txs
+            .iter()
+            .map(|tx| (tx.compute_hash(), tx.encode_canonical_len()))
+            .collect();
+        let response = PooledTransactions::new(0, txs);
+        assert_eq!(
+            response
+                .validate_requested(&announced, Fork::Cancun)
+                .unwrap(),
+            delivered,
+            "each delivered tx with its size as delivered"
+        );
+    }
+
+    #[test]
+    fn validate_requested_rejects_duplicate_tx() {
+        // We requested one tx; the peer echoes it twice. Both copies pass the per-tx type/size
+        // checks, so without the duplicate guard the response could balloon past what we asked.
+        let announced = announcement_for(&[p2p_tx(0)]);
+        let response = PooledTransactions::new(0, vec![p2p_tx(0), p2p_tx(0)]);
+        assert!(matches!(
+            response.validate_requested(&announced, Fork::Cancun),
+            Err(MempoolError::DuplicatePooledTx)
+        ));
+    }
+
+    #[tokio::test]
+    async fn unsolicited_pooled_transactions_cannot_consume_reserved_pooled_headroom() {
+        use crate::rlpx::tx_admission::TxAdmissionConfig;
+        use ethrex_common::types::EIP1559Transaction;
+        use ethrex_storage::{EngineType, Store};
+        use tokio_util::sync::CancellationToken;
+
+        let store = Store::new("memory", EngineType::InMemory).expect("store");
+        let blockchain = Arc::new(Blockchain::default_with_store(store));
+        let node = Node::from_enode_url(
+            "enode://d860a01f9722d78051619d1e2351aba3f43f943f6f00718d1b9baa4101932a1f5011f16bb2b1bb35db20d6fe28fa0bf09636d26a87d31de9ec6203eeedb1f666@127.0.0.1:30303",
+        )
+        .expect("node");
+
+        // Detached budget allows 1 batch / 1024B; pooled headroom adds 1 batch / 1024B more.
+        let limiter = TxAdmissionLimiter::new(TxAdmissionConfig {
+            active_permits: 1,
+            max_pending_batches: 2,
+            max_detached_batches: 1,
+            max_pending_bytes: 2048,
+            max_detached_bytes: 1024,
+            max_detached_batches_per_peer: 1,
+            max_detached_bytes_per_peer: 1024,
+        });
+        let other_peer = H256::from_low_u64_be(0x99);
+        // Saturate the entire detached budget so only pooled headroom remains.
+        let _detached = limiter
+            .try_reserve_detached(other_peer, 1024)
+            .expect("detached");
+
+        let big_tx = P2PTransaction::EIP1559Transaction(EIP1559Transaction {
+            nonce: 0,
+            data: Bytes::from(vec![0xab; 1200]),
+            ..Default::default()
+        });
+        let big_hash = big_tx.compute_hash();
+        let cancel = CancellationToken::new();
+
+        // Unsolicited (`is_requested = false`) must NOT consume the reserved pooled headroom
+        // and must avoid hashing overloaded regular txs for alternate retries.
+        let unsolicited_outcome = PooledTransactions::new(7, vec![big_tx.clone()])
+            .handle_bounded(&node, &blockchain, false, false, &limiter, &cancel)
+            .await
+            .expect("unsolicited handled");
+        assert!(unsolicited_outcome.overloaded.is_empty());
+        assert_eq!(limiter.pending_batches(), 1);
+        assert_eq!(limiter.pending_bytes(), 1024);
+
+        // Matched request (`is_requested = true`) CAN use the reserved pooled headroom
+        // (even though the detached budget is saturated), and reports overload if it exceeds
+        // the remaining pooled headroom.
+        let requested_overloaded = PooledTransactions::new(8, vec![big_tx])
+            .handle_bounded(&node, &blockchain, false, true, &limiter, &cancel)
+            .await
+            .expect("requested overloaded");
+        assert_eq!(requested_overloaded.overloaded, vec![big_hash]);
+
+        let small_tx = p2p_tx(1);
+        let requested_outcome = PooledTransactions::new(9, vec![small_tx])
+            .handle_bounded(&node, &blockchain, false, true, &limiter, &cancel)
+            .await
+            .expect("requested handled");
+        assert!(requested_outcome.overloaded.is_empty());
+        assert!(requested_outcome.aborted.is_none());
+    }
+
+    #[test]
+    fn get_pooled_transactions_caps_lookups_at_max_pooled_tx_lookups() {
+        use ethrex_common::{Address, types::MempoolTransaction};
+        use ethrex_storage::{EngineType, Store};
+
+        let store = Store::new("memory", EngineType::InMemory).expect("store");
+        let blockchain = Blockchain::default_with_store(store);
+
+        // Insert 300 distinct transactions into the mempool.
+        let mut real_hashes = Vec::with_capacity(300);
+        for i in 0..300u64 {
+            let sender = Address::from_low_u64_be(i + 1);
+            let tx = Transaction::EIP1559Transaction(EIP1559Transaction {
+                nonce: i,
+                ..Default::default()
+            });
+            let hash = tx.hash(&NativeCrypto);
+            blockchain
+                .mempool
+                .add_transaction(
+                    hash,
+                    sender,
+                    MempoolTransaction::new(tx, sender),
+                    None,
+                    None,
+                )
+                .expect("insert tx");
+            real_hashes.push(hash);
+        }
+
+        // Case 1: 256 missing hashes followed by a real hash at index 256 (plus 1,743 more misses
+        // for 2,000 total). Lookups must stop after MAX_POOLED_TX_LOOKUPS (256), so the real tx
+        // at index 256 is never probed or returned.
+        let mut hashes = (0..MAX_POOLED_TX_LOOKUPS)
+            .map(|i| H256::from_low_u64_be(0x10_0000 + i as u64))
+            .collect::<Vec<_>>();
+        hashes.push(real_hashes[0]);
+        hashes.extend(
+            (0..(2000 - hashes.len())).map(|i| H256::from_low_u64_be(0x20_0000 + i as u64)),
+        );
+        assert_eq!(hashes.len(), 2000);
+
+        let response = GetPooledTransactions::new(42, hashes)
+            .handle(&blockchain, false)
+            .expect("handle");
+        assert_eq!(response.id, 42);
+        assert!(
+            response.pooled_transactions.is_empty(),
+            "tx past index MAX_POOLED_TX_LOOKUPS must not be looked up"
+        );
+
+        // Case 2: Requesting all 300 real txs returns at most MAX_POOLED_TX_LOOKUPS (256),
+        // preserving exact request order for the first 256 hashes.
+        let response = GetPooledTransactions::new(43, real_hashes.clone())
+            .handle(&blockchain, false)
+            .expect("handle");
+        let returned_hashes: Vec<H256> = response
+            .pooled_transactions
+            .iter()
+            .map(P2PTransaction::compute_hash)
+            .collect();
+        assert_eq!(returned_hashes, real_hashes[..MAX_POOLED_TX_LOOKUPS]);
+
+        // Case 3: Cooperative cancellation aborts immediately without probing.
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let cancelled = GetPooledTransactions::new(44, real_hashes)
+            .handle_cancellable(&blockchain, false, &cancel)
+            .expect("handle_cancellable");
+        assert!(cancelled.is_none());
     }
 }

@@ -62,12 +62,27 @@
 //! - **eth/68**: Block and transaction exchange
 //! - **snap/1**: State snapshot synchronization
 //!
+// Tests may panic: the crate's panic lints (see Cargo.toml) apply to the code they test.
+#![cfg_attr(
+    test,
+    allow(
+        clippy::arithmetic_side_effects,
+        clippy::as_conversions,
+        clippy::expect_used,
+        clippy::indexing_slicing,
+        clippy::panic,
+        clippy::unwrap_used,
+    )
+)]
+#![recursion_limit = "256"]
+
 pub mod backend;
 pub mod discovery;
 pub mod discv4;
 pub mod discv5;
 pub(crate) mod metrics;
 pub mod network;
+pub mod peer_filter;
 pub mod peer_handler;
 pub mod peer_table;
 pub mod rlpx;
@@ -77,6 +92,9 @@ pub mod sync_manager;
 pub mod tx_broadcaster;
 pub mod types;
 pub mod utils;
+
+#[cfg(any(test, feature = "test-utils"))]
+pub mod test_utils;
 
 pub use discovery::DiscoveryConfig;
 pub use network::periodically_show_peer_stats;

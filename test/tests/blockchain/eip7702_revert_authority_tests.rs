@@ -152,8 +152,8 @@ async fn create_revert_touch_tx(
     let mut tx = Transaction::EIP1559Transaction(EIP1559Transaction {
         chain_id,
         nonce,
-        max_priority_fee_per_gas: 0,
-        max_fee_per_gas: TEST_MAX_FEE_PER_GAS,
+        max_priority_fee_per_gas: U256::from(0u64),
+        max_fee_per_gas: U256::from(TEST_MAX_FEE_PER_GAS),
         gas_limit: TEST_GAS_LIMIT,
         to: TxKind::Call(helper),
         value: U256::zero(),
@@ -174,8 +174,8 @@ async fn create_eip7702_tx(
     let mut tx = Transaction::EIP7702Transaction(EIP7702Transaction {
         chain_id,
         nonce,
-        max_priority_fee_per_gas: 0,
-        max_fee_per_gas: TEST_MAX_FEE_PER_GAS,
+        max_priority_fee_per_gas: U256::from(0u64),
+        max_fee_per_gas: U256::from(TEST_MAX_FEE_PER_GAS),
         gas_limit: TEST_GAS_LIMIT,
         to,
         value: U256::zero(),

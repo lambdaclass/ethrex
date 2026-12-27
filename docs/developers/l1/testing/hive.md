@@ -7,9 +7,9 @@ End-to-End tests with Hive. Hive is a system which sends RPC commands to Ethereu
 This project uses three key repositories for Hive testing:
 
 1. **[ethereum/hive](https://github.com/ethereum/hive)** - The main Hive testing framework
-   - Current commit: `0921fb7833e3de180eacdc9f26de6e51dcab0dba`
-2. **[ethereum/execution-spec-tests](https://github.com/ethereum/execution-spec-tests)** - Test fixtures and vectors
-   - Current version: `bal@v5.5.1` (Amsterdam fork support)
+   - Commit: the `hive_version` pinned in `.github/config/hive/pins.yaml`
+2. **[ethereum/execution-specs](https://github.com/ethereum/execution-specs)** - Test fixtures and vectors (the former `ethereum/execution-spec-tests` repo is archived)
+   - Fixtures: the release pinned in `tooling/ef_tests/.fixtures_url`, which carries every fork through Amsterdam
 3. **[ethereum/execution-specs](https://github.com/ethereum/execution-specs)** - Fork specifications
    - Current branch: `forks/amsterdam`
 
@@ -275,84 +275,63 @@ rm -rf ./hive
 
 The project pins specific versions of the three repositories for Amsterdam fork support:
 
-### Makefile Configuration
+### Pin file (.github/config/hive/pins.yaml)
 
-```makefile
-# ethereum/hive branch
-HIVE_BRANCH ?= master
+One file holds what the hive runs are pinned to: `tag`, the EELS simulator image tag of the fixture release; `hive_version`, the hive commit; and the pins of the two simulators that need their own, rpc-compat and consume-wirex. Each key carries a comment that says why it has the value it has.
+
+PR CI (`pr-main_l1.yaml`) and the daily report (`daily_hive_report.yaml`) both get their hive flags and hive commit from `.github/scripts/hive-flags.sh`, which reads that file:
+
+```bash
+$ .github/scripts/hive-flags.sh --simulation ethereum/eels/consume-enginex
+flags=--sim.parallelism 4 --sim.loglevel 3 --docker.buildoutput --sim.buildarg tag=<tag>
+hive_version=<hive_version>
 ```
 
-### Workflow Configuration (.github/workflows/daily_hive_report.yaml)
-
-The workflow uses fork-specific fixtures to ensure comprehensive test coverage:
-
-```yaml
-# Amsterdam tests use fixtures_bal (includes BAL-specific tests)
-if [[ "$SIM_LIMIT" == *"fork_Amsterdam"* ]]; then
-  FLAGS+=" --sim.buildarg fixtures=https://github.com/ethereum/execution-spec-tests/releases/download/bal%40v6.0.0/fixtures_bal.tar.gz"
-  FLAGS+=" --sim.buildarg branch=devnets/bal/4"
-else
-  # Other forks use fixtures_develop (comprehensive coverage including static tests)
-  FLAGS+=" --sim.buildarg fixtures=https://github.com/ethereum/execution-spec-tests/releases/download/v5.3.0/fixtures_develop.tar.gz"
-  FLAGS+=" --sim.buildarg branch=forks/osaka"
-fi
-```
+The root `Makefile` reads `tag` and `hive_version` from the same file, so `make setup-hive` checks out the hive commit CI runs and the local `run-hive-eels*` targets run the image CI runs. With `SIMULATION=ethereum/rpc-compat` or `SIMULATION=ethereum/eels/consume-wirex`, `make run-hive` takes that simulator's own pins instead, as CI does. Set `HIVE_BRANCH` to a branch or to another commit, by its full hash, to try a different hive.
 
 ### Fixtures URL Files
 
-- `tooling/ef_tests/blockchain/.fixtures_url` — Used by `run-hive-eels` Makefile target (non-Amsterdam forks)
-- `tooling/ef_tests/blockchain/.fixtures_url_amsterdam` — Amsterdam-specific fixtures with BAL support
+Local ef_tests runners (blockchain, state, engine) share one set of fixture URL files under `tooling/ef_tests/`:
+
+- `tooling/ef_tests/.fixtures_url` — mainnet bundle, which from `tests@v21.0.0` on also carries the Amsterdam and BAL fixtures
+- `tooling/ef_tests/.fixtures_url_zkevm` — zkEVM (EIP-8025 stateless) fixtures
+
+There is no separate Amsterdam file any more. The mainnet bundle absorbed the `tests-glamsterdam-devnet` series and ships more Amsterdam fixtures than it did, so overlaying the devnet bundle on top would replace the richer subtrees with poorer ones.
 
 Contents:
 
 ```
 # .fixtures_url
-https://github.com/ethereum/execution-spec-tests/releases/download/v5.3.0/fixtures_develop.tar.gz
-
-# .fixtures_url_amsterdam
-https://github.com/ethereum/execution-spec-tests/releases/download/bal%40v6.0.0/fixtures_bal.tar.gz
+https://github.com/ethereum/execution-specs/releases/download/tests%40v21.0.2/fixtures.tar.gz
 ```
 
-**Note**: The CI workflow uses `fixtures_bal` with `branch=devnets/bal/4` for Amsterdam tests, and `fixtures_develop` with `branch=forks/osaka` for other forks.
+`tag` in `.github/config/hive/pins.yaml` is the EELS simulator image tag of that same fixture release. The images, `ghcr.io/ethereum/execution-specs/hive/<simulator>:<tag>`, are published by execution-specs and carry that release's fixtures and framework, so hive pulls them instead of building the simulator from source; release tags such as `v21.0.1` are immutable.
 
 ## Updating Repository Versions
 
-To update to a different fork or newer versions:
-
-1. **Update Hive commit** in `Makefile`:
-
-   ```makefile
-   HIVE_BRANCH ?= <new-commit-hash>
-   ```
-
-2. **Update execution-spec-tests versions** in `.github/workflows/daily_hive_report.yaml`:
-
-   For Amsterdam tests (fixtures_bal):
-
-   ```yaml
-   FLAGS+=" --sim.buildarg fixtures=https://github.com/ethereum/execution-spec-tests/releases/download/bal%40<version>/fixtures_bal.tar.gz"
-   FLAGS+=" --sim.buildarg branch=devnets/bal/4"
-   ```
-
-   For other forks (fixtures_develop):
-
-   ```yaml
-   FLAGS+=" --sim.buildarg fixtures=https://github.com/ethereum/execution-spec-tests/releases/download/v<version>/fixtures_develop.tar.gz"
-   FLAGS+=" --sim.buildarg branch=forks/<fork-name>"
-   ```
-
-3. **Update fixtures URL files**:
+1. **Fixture release.** Run the bump script, which moves `tooling/ef_tests/.fixtures_url`, `tag` in the pin file and the documents that name the release, after checking that the release has a fixture bundle and that execution-specs has published the image of every simulator we run for it:
 
    ```bash
-   # For Amsterdam fixtures
-   echo "https://github.com/ethereum/execution-spec-tests/releases/download/bal%40<version>/fixtures_bal.tar.gz" > tooling/ef_tests/blockchain/.fixtures_url_amsterdam
-   # For other forks
-   echo "https://github.com/ethereum/execution-spec-tests/releases/download/v<version>/fixtures_develop.tar.gz" > tooling/ef_tests/blockchain/.fixtures_url
+   .github/scripts/bump-fixtures.sh v<version> --zkevm v<zkevm version>
    ```
 
-4. **Update fork references** in code if switching to a different fork:
-   - `.github/workflows/daily_hive_report.yaml` - Test names and patterns
-   - `tooling/hive_report/src/main.rs` - Fork ranking and result processing
+   A zkEVM bundle is filled from one `tests@` release, so a new base needs `--zkevm` with a zkEVM release filled from it, and the script refuses the bump without one, before it edits anything. To move only the zkEVM bundle, leave the base out:
+
+   ```bash
+   .github/scripts/bump-fixtures.sh --zkevm v<zkevm version>
+   ```
+
+   consume-wirex does not move with the bump: it keeps the image in `consume_wirex_tag`, with the fixtures that image was built from, until that pin is moved by hand. It runs in PR CI on that image, so once the client follows a release that changed what a test expects, the `consume-wirex` jobs fail on those tests until the pin is moved to an image built from the new fixtures.
+
+   `make check-fixture-pins` fails when these places name different releases. It runs in PR CI.
+
+2. **Hive commit.** Edit `hive_version` in `.github/config/hive/pins.yaml`. CI and `make setup-hive` both follow it.
+
+3. **New forks.** If the release adds forks or networks:
+   - `tooling/ef_tests/blockchain/fork.rs` and `tooling/ef_tests/engine/src/fixture.rs` - the ef-test runners' fork definitions
+   - `.github/workflows/daily_hive_report.yaml` - the fork each daily job's limit selects
+   - `.github/workflows/pr-main_l1.yaml` - the `fork` list of the `consume-enginex` and `consume-wirex` jobs, one job per fork and two for Amsterdam: a fork that is not in it does not run in PR CI
+   - `tooling/hive_report/src/main.rs` - `FORK_ORDER`, the order the report lists forks in
 
 ## Troubleshooting
 
@@ -381,7 +360,7 @@ If EELS tests fail due to missing fixtures:
 
 ```bash
 # Verify fixtures URL is accessible
-curl -I $(cat tooling/ef_tests/blockchain/.fixtures_url)
+curl -I $(cat tooling/ef_tests/.fixtures_url)
 
 # Re-download fixtures (they're downloaded automatically during test execution)
 ```
@@ -410,6 +389,6 @@ Results are posted to Slack and available in GitHub Actions artifacts.
 ## Additional Resources
 
 - [Hive Documentation](https://github.com/ethereum/hive/blob/master/docs/overview.md)
-- [Execution Spec Tests](https://github.com/ethereum/execution-spec-tests)
+- [Execution Specs (test fixtures)](https://github.com/ethereum/execution-specs)
 - [Ethereum Execution APIs](https://github.com/ethereum/execution-apis)
 - [Amsterdam Fork (Glamsterdam) Details](https://eips.ethereum.org/EIPS/eip-7928)

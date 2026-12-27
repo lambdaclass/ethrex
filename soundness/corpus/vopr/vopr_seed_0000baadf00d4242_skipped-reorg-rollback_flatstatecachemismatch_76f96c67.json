@@ -1,0 +1,52 @@
+{
+  "schema_version": 1,
+  "description": "CLI minimized VOPR failure seed=0xbaadf00d4242 (24 -> 2 actions, 18 -> 1 faults): [tick 2] node 0 FlatStateCache mismatch: stale storage slot in FlatStateCache for 0x1111111111111111111111111111111111111111[0x0000000000000000000000000000000000000000000000000000000000000007] at height 2: cached=0xdeadbeef vs store=0x73e",
+  "seed": 205256219509314,
+  "original_steps": 24,
+  "original_action_count": 24,
+  "original_fault_count": 18,
+  "minimized_action_count": 2,
+  "minimized_fault_count": 1,
+  "planted_bug": "SkippedReorgRollback",
+  "expected_violation": {
+    "kind_tag": "FlatStateCacheMismatch",
+    "reason": "",
+    "node_id": 0,
+    "mutation": null
+  },
+  "expected_run_digest": null,
+  "expected_final_height": null,
+  "config": {
+    "seed": 205256219509314,
+    "honest_nodes": 4,
+    "byzantine_peers": 1,
+    "max_reorg_depth": 10,
+    "payload_cadence": 3,
+    "reorg_prob_pct": 19,
+    "invalid_block_prob_pct": 26,
+    "missed_slot_prob_pct": 22,
+    "partition_prob_pct": 23,
+    "reorder_delay_prob_pct": 25,
+    "crash_prob_pct": 18,
+    "volatile_drop_all_prob_pct": 65,
+    "byzantine_attack_prob_pct": 48,
+    "l2_l1_reorg_prob_pct": 30,
+    "l2_gas_spike_prob_pct": 22,
+    "l2_stale_rpc_prob_pct": 25,
+    "l2_tx_drop_prob_pct": 19
+  },
+  "actions": [
+    {
+      "ExtendCanonical": {
+        "count": 1,
+        "slot_skip_seconds": 0
+      }
+    },
+    {
+      "Reorg": {
+        "depth": 1,
+        "extra_blocks": 1
+      }
+    }
+  ]
+}

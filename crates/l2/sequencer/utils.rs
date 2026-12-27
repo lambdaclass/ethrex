@@ -1,7 +1,8 @@
 use aligned_sdk::types::Network;
-use ethrex_common::types::Block;
 use ethrex_common::types::batch::Batch;
 use ethrex_common::types::fee_config::FeeConfig;
+use ethrex_common::types::normalize_legacy_withdrawals;
+use ethrex_common::types::{Block, BlockHash, BlockNumber};
 use ethrex_common::utils::keccak;
 use ethrex_common::{Address, H256, types::TxType};
 use ethrex_l2_common::prover::{ProverType, verifier_getter};
@@ -56,13 +57,7 @@ pub async fn send_verify_tx(
     on_chain_proposer_address: Address,
     l1_signer: &Signer,
 ) -> Result<H256, EthClientError> {
-    let gas_price = eth_client
-        .get_gas_price_with_extra(20)
-        .await?
-        .try_into()
-        .map_err(|_| {
-            EthClientError::InternalError("Failed to convert gas_price to a u64".to_owned())
-        })?;
+    let gas_price = eth_client.get_gas_price_with_extra(20).await?;
 
     let verify_tx = build_generic_tx(
         eth_client,
@@ -179,8 +174,88 @@ where
     Ok(is_up_to_date)
 }
 
+/// Reads a block from immutable local history, normalizing the legacy
+/// omitted-withdrawals body shape that older ethrex versions stored (see
+/// [`normalize_legacy_withdrawals`]).
+///
+/// Every read of a stored block that can end up in a batch has to go through
+/// here, and the reason is byte-equality rather than canonicality: the guest
+/// re-encodes the blocks it is handed and KZG-checks the result against the
+/// committed blob, while `BlockBody`'s RLP omits an absent `withdrawals` field
+/// and writes `0xc0` for an empty one. A block read with normalization on the
+/// path that builds the blob and without it on the path that builds the prover
+/// input therefore differs by one byte, and the mismatch surfaces inside the
+/// zkVM as `InvalidBlobProof`.
+///
+/// Returns `Ok(None)` when the body is absent, which callers walking forward
+/// through the chain read as "no further block yet" rather than as an error.
+/// Never use this for blocks received from the network.
+pub async fn read_trusted_block(
+    store: &Store,
+    block_number: BlockNumber,
+) -> Result<Option<Block>, StoreError> {
+    let Some(hash) = store.get_canonical_block_hash(block_number).await? else {
+        return Ok(None);
+    };
+    read_trusted_block_by_hash(store, hash).await
+}
+
+/// Same as [`read_trusted_block`] for the block with the given hash, canonical or not.
+///
+/// The header and the body are both looked up by the hash. Another block can become the one at
+/// its height in between two reads by number.
+pub async fn read_trusted_block_by_hash(
+    store: &Store,
+    hash: BlockHash,
+) -> Result<Option<Block>, StoreError> {
+    let Some(body) = store.get_block_body_by_hash(hash).await? else {
+        return Ok(None);
+    };
+    let header = store.get_block_header_by_hash(hash)?.ok_or_else(|| {
+        StoreError::Custom(format!(
+            "found a body but no header for block {hash:#x} in storage"
+        ))
+    })?;
+
+    let mut block = Block::new(header, body);
+    normalize_legacy_withdrawals(&block.header, &mut block.body);
+
+    Ok(Some(block))
+}
+
+/// Returns the hashes of a batch's blocks, in order: the chain that ends at `last_block_hash`,
+/// whatever the canonical one is.
+pub fn batch_block_hashes(
+    batch: &Batch,
+    last_block_hash: BlockHash,
+    store: &Store,
+) -> Result<Vec<BlockHash>, StoreError> {
+    let mut hashes = Vec::new();
+    let mut hash = last_block_hash;
+    for block_number in (batch.first_block..=batch.last_block).rev() {
+        let header = store.get_block_header_by_hash(hash)?.ok_or_else(|| {
+            StoreError::Custom(format!(
+                "header of block {block_number}, {hash:#x}, not found in storage"
+            ))
+        })?;
+        if header.number != block_number {
+            return Err(StoreError::Custom(format!(
+                "expected block {block_number}, {hash:#x} is block {}",
+                header.number
+            )));
+        }
+        hashes.push(hash);
+        hash = header.parent_hash;
+    }
+    hashes.reverse();
+    Ok(hashes)
+}
+
+/// Reads a batch's blocks, the ones up to `last_block_hash`, and their respective fee configs
+/// from the local stores, through [`read_trusted_block_by_hash`].
 pub async fn fetch_blocks_with_respective_fee_configs<E>(
     batch: &Batch,
+    last_block_hash: BlockHash,
     store: &Store,
     rollup_store: &StoreRollup,
 ) -> Result<(Vec<Block>, Vec<FeeConfig>), E>
@@ -190,34 +265,38 @@ where
     let mut blocks = Vec::new();
     let mut fee_configs = vec![];
 
-    for block_number in batch.first_block..=batch.last_block {
-        let block_header = store
-            .get_block_header(block_number)?
-            .ok_or(StoreError::Custom(
-                "failed to retrieve block header from storage".to_string(),
-            ))?;
-
-        let block_body = store
-            .get_block_body(block_number)
-            .await?
-            .ok_or(StoreError::Custom(
-                "failed to retrieve block body from storage".to_string(),
-            ))?;
-
-        let block = Block::new(block_header, block_body);
-
+    for hash in batch_block_hashes(batch, last_block_hash, store)? {
+        let (block, fee_config) =
+            fetch_block_with_fee_config::<E>(hash, store, rollup_store).await?;
         blocks.push(block);
-
-        // Fetch the L1 fee config for this block
-        let fee_config = rollup_store
-            .get_fee_config_by_block(block_number)
-            .await?
-            .ok_or(RollupStoreError::Custom("Fee config not found".to_string()))?;
-
         fee_configs.push(fee_config);
     }
 
     Ok((blocks, fee_configs))
+}
+
+/// Reads a block and its fee config from the local stores, through
+/// [`read_trusted_block_by_hash`].
+pub async fn fetch_block_with_fee_config<E>(
+    block_hash: BlockHash,
+    store: &Store,
+    rollup_store: &StoreRollup,
+) -> Result<(Block, FeeConfig), E>
+where
+    E: From<StoreError> + From<RollupStoreError>,
+{
+    let block = read_trusted_block_by_hash(store, block_hash)
+        .await?
+        .ok_or(StoreError::Custom(
+            "failed to retrieve block body from storage".to_string(),
+        ))?;
+
+    let fee_config = rollup_store
+        .get_fee_config_by_block(block_hash)
+        .await?
+        .ok_or(RollupStoreError::Custom("Fee config not found".to_string()))?;
+
+    Ok((block, fee_config))
 }
 
 /// Returns the git commit hash of the current build.
@@ -225,8 +304,29 @@ pub fn get_git_commit_hash() -> String {
     env!("VERGEN_GIT_SHA").to_string()
 }
 
+const BATCH_CHECKPOINT_PREFIX: &str = "checkpoint_batch_";
+
 pub fn batch_checkpoint_name(batch_number: u64) -> String {
-    format!("checkpoint_batch_{batch_number}")
+    format!("{BATCH_CHECKPOINT_PREFIX}{batch_number}")
+}
+
+/// Returns the numbers of the batches that have a checkpoint directory, in no order.
+pub fn batches_with_checkpoint(checkpoints_dir: &std::path::Path) -> std::io::Result<Vec<u64>> {
+    let mut batches = Vec::new();
+    let entries = match std::fs::read_dir(checkpoints_dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(batches),
+        entries => entries?,
+    };
+    for entry in entries {
+        let name = entry?.file_name();
+        let number = name
+            .to_str()
+            .and_then(|name| name.strip_prefix(BATCH_CHECKPOINT_PREFIX))
+            .and_then(|number| number.parse().ok());
+        // Other names can be read as a number too, like the ones with zeros before it.
+        batches.extend(number.filter(|number| name == *batch_checkpoint_name(*number)));
+    }
+    Ok(batches)
 }
 
 /// Removes the checkpoint directory for the previous batch (`checkpoint_batch_{batch_number - 1}`).

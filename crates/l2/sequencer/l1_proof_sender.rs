@@ -28,7 +28,7 @@ use spawned_concurrency::{
     actor,
     error::ActorError,
     protocol,
-    tasks::{Actor, ActorRef, ActorStart as _, Context, Handler, Response, send_after},
+    tasks::{ActorRef, ActorStart as _, Context, Init, Response, send_after},
 };
 use tracing::{error, info, warn};
 
@@ -47,9 +47,7 @@ use crate::{
 use ethrex_l2_common::sequencer_state::{SequencerState, SequencerStatus};
 
 #[cfg(feature = "sp1")]
-use ethrex_guest_program::ZKVM_SP1_PROGRAM_ELF;
-#[cfg(feature = "sp1")]
-use sp1_sdk::{HashableKey, Prover, SP1ProofWithPublicValues, SP1VerifyingKey};
+use sp1_sdk::{SP1ProofWithPublicValues, SP1VerifyingKey};
 
 const VERIFY_BATCHES_FUNCTION_SIGNATURE: &str = "verifyBatches(uint256,bytes[],bytes[],bytes[])";
 
@@ -147,11 +145,14 @@ impl L1ProofSender {
 
     #[cfg(feature = "sp1")]
     fn init_sp1_vk() -> Result<SP1VerifyingKey, ProofSenderError> {
-        // Setup the prover client to get the verifying key
-        let client = sp1_sdk::CpuProver::new();
-        let (_pk, vk) = client.setup(ZKVM_SP1_PROGRAM_ELF);
-        info!("Initialized SP1 verifying key: {}", vk.bytes32());
-        Ok(vk)
+        // The SP1 guest is built with SP1 6, while the Aligned SDK still uses SP1 5,
+        // whose types and verifier cannot take SP1 6 proofs or programs. Aligned mode
+        // with SP1 is unavailable until the Aligned SDK moves to SP1 6.
+        Err(ProofSenderError::UnexpectedError(
+            "Aligned mode does not support SP1 proofs yet: the SP1 guest is built with SP1 6 \
+             and the Aligned SDK still uses SP1 5"
+                .to_string(),
+        ))
     }
 
     pub async fn spawn(
@@ -172,15 +173,13 @@ impl L1ProofSender {
             checkpoints_dir,
         )
         .await?;
-        let actor_ref = state.start();
-        Ok(actor_ref)
+        Ok(state.start().await?)
     }
 
     #[started]
-    async fn started(&mut self, ctx: &Context<Self>) {
-        let _ = ctx
-            .send(l1_proof_sender_protocol::SendProof)
-            .inspect_err(|e| error!("Failed to send initial SendProof: {e}"));
+    async fn started(&mut self, _ctx: &Context<Self>) -> Init<Self> {
+        // The first round runs before any other message.
+        Init::continue_with(l1_proof_sender_protocol::SendProof)
     }
 
     #[send_handler]

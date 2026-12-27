@@ -5,16 +5,30 @@ edition.workspace = true
 authors.workspace = true
 documentation.workspace = true
 license.workspace = true
+description = "JSON-RPC and Engine API server for the ethrex Ethereum execution client"
+repository.workspace = true
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [dependencies]
-axum = { features = ["ws"], workspace = true }
+axum = { features = ["ws", "http2"], workspace = true }
 tower-http.workspace = true
+tower = { version = "0.5", features = ["util"] }
+hyper = { version = "1", features = ["server", "http1", "http2"] }
+hyper-util = { version = "0.1", features = [
+    "server",
+    "server-auto",
+    "service",
+    "tokio",
+    "http1",
+    "http2",
+] }
 serde.workspace = true
-serde_json = "1.0.117"
+serde_json = { version = "1.0.117", features = ["raw_value"] }
 tokio = { workspace = true, features = ["full"] }
 bytes.workspace = true
+futures.workspace = true
+arc-swap.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 ethrex-common.workspace = true
@@ -44,10 +58,9 @@ spawned-rt.workspace = true
 spawned-concurrency.workspace = true
 # Used by test_utils to share a single merkleization pool across test contexts.
 rayon.workspace = true
+lru.workspace = true
 
 # EIP-8025 dependencies (optional)
-libssz-merkle = { workspace = true, optional = true }
-libssz-types = { workspace = true, optional = true }
 
 # Clients
 envy = "0.4.2"
@@ -58,6 +71,13 @@ hex-literal = "0.4.1"
 
 [dev-dependencies]
 hex-literal = "0.4.1"
+tempfile.workspace = true
+tokio-tungstenite = "0.29"
+ethrex-rpc = { path = ".", features = ["test-utils"] }
+# `testing` exposes the store's read fault injection to the engine API tests.
+ethrex-storage = { workspace = true, features = ["testing"] }
+ethrex-blockchain = { workspace = true, features = ["metrics"] }
+tokio = { workspace = true, features = ["test-util"] }
 
 [lib]
 path = "./lib.rs"
@@ -68,4 +88,9 @@ redundant_clone = "warn"
 
 [features]
 jemalloc_profiling = ["dep:jemalloc_pprof"]
-eip-8025 = ["ethrex-blockchain/eip-8025", "ethrex-common/eip-8025"]
+c-kzg = ["ethrex-common/c-kzg", "ethrex-crypto/c-kzg"]
+# Exposes the `test_utils` module (test scaffolding) to other crates' test
+# builds. Off by default so it is excluded from the published library.
+test-utils = []
+# Runs the tests that need an EthrexDB store, including those that serve requests from it.
+ethrexdb = ["ethrex-storage/ethrexdb", "ethrex-blockchain/ethrexdb"]
