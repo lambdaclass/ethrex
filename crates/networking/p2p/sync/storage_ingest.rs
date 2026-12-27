@@ -1153,14 +1153,20 @@ impl ParallelFlatStorageWriters {
 
     /// Cancel all 16 shard writers immediately (skipping buffered tail flushes) and await every
     /// spawned writer task so all `Arc<SnapFlatStaging>` clones are deterministically released.
-    pub async fn cancel_and_drain(mut self) {
+    /// Returns the first failure of a writer.
+    pub async fn cancel_and_drain(mut self) -> Result<(), SyncError> {
         self.cancelled.store(true, Ordering::Release);
         for slot in &mut self.senders {
             let _ = slot.take();
         }
+        let mut result = Ok(());
         for handle in std::mem::take(&mut self.handles) {
-            let _ = handle.await;
+            let written = handle.await.unwrap_or_else(|err| Err(err.into()));
+            if result.is_ok() {
+                result = written;
+            }
         }
+        result
     }
 }
 
@@ -5320,8 +5326,12 @@ impl EarlyFlatStoragePipeline {
             while worker_set.join_next().await.is_some() {}
 
             if cancelled_worker.load(Ordering::Acquire) {
-                writers.cancel_and_drain().await;
-                return Ok(result);
+                writers.cancel_and_drain().await?;
+                // Peers may well fail once cancelled, but this machine must not.
+                return match loop_res {
+                    Err(err) if err.is_local_failure() || !err.is_recoverable() => Err(err),
+                    _ => Ok(result),
+                };
             }
             let finish_res = writers.finish().await;
             loop_res?;
@@ -5487,9 +5497,16 @@ impl StateHealStorageOverlap {
         Ok(stats)
     }
 
-    /// Abandon the overlap and wait until nothing writes to staging any more.
-    pub(crate) async fn cancel(self) {
-        let _ = self.pipeline.cancel_and_finish().await;
+    /// Abandon the overlap because of `error` and wait until nothing writes to staging any more.
+    /// Returns the error to report, which is another one if writing to staging failed as well.
+    pub(crate) async fn cancel(self, error: SyncError) -> SyncError {
+        match self.pipeline.cancel_and_finish().await {
+            Ok(_) => error,
+            Err(storage_error) => {
+                warn!(%error, %storage_error, "Storage downloaded during healing failed as well");
+                SyncError::more_severe(error, storage_error)
+            }
+        }
     }
 }
 

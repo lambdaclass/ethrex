@@ -3436,7 +3436,7 @@ async fn snap_sync_with_history(
             target.cancel_token().clone(),
         )
         .await;
-        return snap1_ethrexdb_direct_sync(
+        return Box::pin(snap1_ethrexdb_direct_sync(
             peers,
             store,
             block_sync_state,
@@ -3447,7 +3447,7 @@ async fn snap_sync_with_history(
             diagnostics,
             target,
             pending,
-        )
+        ))
         .await;
     }
 
@@ -3813,7 +3813,8 @@ async fn snap1_ethrexdb_direct_sync(
     });
     let mut manifest_saved = has_resumed_manifest;
     let mut destroy_staging_on_exit = false;
-    let body_res: Result<bool, SyncError> = async {
+    // On the heap, as unoptimized builds would copy a future of this size over the stack.
+    let body_res: Result<bool, SyncError> = Box::pin(async {
         let mut storage_accounts = AccountStorageRoots::default();
         storage_accounts.set_spill_dir(staging.verified_roots_spill_dir());
         storage_accounts.set_storage_response_budget(snap_storage_response_budget(datadir));
@@ -4062,11 +4063,17 @@ async fn snap1_ethrexdb_direct_sync(
         single_pivot = match dl_res {
             Ok(sp) => sp,
             Err(err) => {
-                return Err(match err {
+                let err = match err {
                     crate::snap::SnapError::TargetSuperseded => SyncError::TargetSuperseded,
                     crate::snap::SnapError::PivotUpdate(sync_err) => *sync_err,
                     other => SyncError::Snap(other),
-                });
+                };
+                // A failure to write what was downloaded must not look like one of a peer.
+                let writer_errors = [writers_res.err(), early_res.and_then(|res| res.err())];
+                return Err(writer_errors
+                    .into_iter()
+                    .flatten()
+                    .fold(err, SyncError::more_severe));
             }
         };
         disk_write_ms = disk_write_ms.saturating_add(writers_res?);
@@ -4390,16 +4397,19 @@ async fn snap1_ethrexdb_direct_sync(
                 let pair = match idx_res {
                     Ok(Ok(pair)) => pair,
                     Ok(Err(err)) => {
-                        if let Some(overlap) = storage_overlap {
-                            overlap.cancel().await;
-                        }
+                        let err = match storage_overlap {
+                            Some(overlap) => overlap.cancel(err).await,
+                            None => err,
+                        };
                         return Err(bg_codes.fail_with(err).await);
                     }
                     Err(join_err) => {
-                        if let Some(overlap) = storage_overlap {
-                            overlap.cancel().await;
-                        }
-                        return Err(bg_codes.fail_with(SyncError::from(join_err)).await);
+                        let err = SyncError::from(join_err);
+                        let err = match storage_overlap {
+                            Some(overlap) => overlap.cancel(err).await,
+                            None => err,
+                        };
+                        return Err(bg_codes.fail_with(err).await);
                     }
                 };
                 let hash_elapsed = hash_t0.elapsed();
@@ -4422,7 +4432,7 @@ async fn snap1_ethrexdb_direct_sync(
                 // discarded during reconciliation.
                 storage_accounts.initial_bulk_cursor =
                     Some((disk_cursor.position(), !has_resumed_manifest));
-                let heal = heal_flat_state_wrap(
+                let heal = Box::pin(heal_flat_state_wrap(
                     pivot_header.state_root,
                     &staging,
                     &mut account_hash_index,
@@ -4432,7 +4442,7 @@ async fn snap1_ethrexdb_direct_sync(
                     &mut storage_accounts,
                     &mut code_hash_collector,
                     &mut heal_timings,
-                );
+                ));
                 let state_res = match &storage_overlap {
                     Some(overlap) => overlap.during_heal(heal).await,
                     None => heal.await,
@@ -4441,9 +4451,10 @@ async fn snap1_ethrexdb_direct_sync(
                 match state_res {
                     Ok(done) => done,
                     Err(err) => {
-                        if let Some(overlap) = storage_overlap {
-                            overlap.cancel().await;
-                        }
+                        let err = match storage_overlap {
+                            Some(overlap) => overlap.cancel(err).await,
+                            None => err,
+                        };
                         return Err(bg_codes.fail_with(err).await);
                     }
                 }
@@ -4819,7 +4830,7 @@ async fn snap1_ethrexdb_direct_sync(
                     }
                 }
             };
-            let flush = run_mid_bulk_healing_flush(
+            let flush = Box::pin(run_mid_bulk_healing_flush(
                 pivot_header,
                 &staging,
                 &mut storage_accounts,
@@ -4833,50 +4844,49 @@ async fn snap1_ethrexdb_direct_sync(
                 &mut heal_timings,
                 flush_max_secs,
                 flush_reason,
-            );
+            ));
             let flush_res = match &storage_overlap {
                 Some(overlap) => overlap.during_heal(flush).await,
                 None => flush.await,
             };
-            if let Some(overlap) = storage_overlap {
-                if flush_res.is_err() {
-                    overlap.cancel().await;
-                } else {
-                    match overlap.finish(&staging, &mut storage_accounts).await {
-                        Ok(stats) => {
-                            wait_peer_ms = wait_peer_ms.saturating_add(stats.wait_peer_ms);
-                            verify_cpu_ms = verify_cpu_ms.saturating_add(stats.verify_cpu_ms);
-                            disk_write_ms = disk_write_ms.saturating_add(stats.disk_write_ms);
-                            downloaded_storage_accounts = downloaded_storage_accounts
-                                .saturating_add(stats.accounts_completed);
-                            downloaded_storage_slots =
-                                downloaded_storage_slots.saturating_add(stats.slots_downloaded);
-                        }
-                        Err(err) => {
-                            return Err(bg_codes.fail_with(err).await);
-                        }
-                    }
-                }
-            }
-            match flush_res {
-                Ok((_drained, went_stale)) => {
-                    if went_stale {
-                        last_round_pivot_went_stale = true;
-                        // P1-3: Ensure the next usable pivot dispatches bulk storage FIRST before
-                        // another potentially unsuccessful trie-node recovery attempt.
-                        skip_pre_bulk_recovery_once = true;
-                    }
-                    // P1-6: Always yield back to the bulk feeder after spending up to
-                    // `flush_max_secs` on a fresh pivot so broken trie-node peers can
-                    // never monopolize successive pivot windows (re-arms automatically if bulk
-                    // hits saturation again).
-                    pending_mid_bulk_healing_flush = false;
-                    pending_post_rotation_delta_unblock = false;
-                }
+            let went_stale = match flush_res {
+                Ok((_drained, went_stale)) => went_stale,
                 Err(err) => {
+                    let err = match storage_overlap {
+                        Some(overlap) => overlap.cancel(err).await,
+                        None => err,
+                    };
                     return Err(bg_codes.fail_with(err).await);
                 }
+            };
+            if let Some(overlap) = storage_overlap {
+                match overlap.finish(&staging, &mut storage_accounts).await {
+                    Ok(stats) => {
+                        wait_peer_ms = wait_peer_ms.saturating_add(stats.wait_peer_ms);
+                        verify_cpu_ms = verify_cpu_ms.saturating_add(stats.verify_cpu_ms);
+                        disk_write_ms = disk_write_ms.saturating_add(stats.disk_write_ms);
+                        downloaded_storage_accounts =
+                            downloaded_storage_accounts.saturating_add(stats.accounts_completed);
+                        downloaded_storage_slots =
+                            downloaded_storage_slots.saturating_add(stats.slots_downloaded);
+                    }
+                    Err(err) => {
+                        return Err(bg_codes.fail_with(err).await);
+                    }
+                }
             }
+            if went_stale {
+                last_round_pivot_went_stale = true;
+                // P1-3: Ensure the next usable pivot dispatches bulk storage FIRST before
+                // another potentially unsuccessful trie-node recovery attempt.
+                skip_pre_bulk_recovery_once = true;
+            }
+            // P1-6: Always yield back to the bulk feeder after spending up to
+            // `flush_max_secs` on a fresh pivot so broken trie-node peers can
+            // never monopolize successive pivot windows (re-arms automatically if bulk
+            // hits saturation again).
+            pending_mid_bulk_healing_flush = false;
+            pending_post_rotation_delta_unblock = false;
             if last_round_pivot_went_stale || block_is_stale(pivot_header) {
                 continue;
             }
@@ -6007,7 +6017,7 @@ async fn snap1_ethrexdb_direct_sync(
         destroy_staging_on_exit = true;
     }
     Ok(published)
-    }
+    })
     .await;
 
     // P2-3: Centralized staging lifecycle cleanup after all local writers, index builders, and
@@ -6069,9 +6079,19 @@ pub(super) async fn save_flat_staging_progress(
     storage_accounts: &mut AccountStorageRoots,
     accounts_complete: bool,
 ) -> Result<(), SyncError> {
-    if let Some(builders) = builders {
-        builders.check_staging()?;
-    }
+    // Builders carry on meanwhile, so look again right before the new manifest replaces the old one.
+    let builder_error = builders.map(StreamingV6BulkCoordinator::staging_error);
+    let usable = move || {
+        let Some(error) = &builder_error else {
+            return Ok(());
+        };
+        let failure = error
+            .lock()
+            .map_err(|_| SyncError::FlatStatePoisoned)?
+            .take();
+        failure.map_or(Ok(()), Err)
+    };
+    usable()?;
     let st = staging.clone();
     let pivot_number = pivot_header.number;
     let pivot_hash = pivot_header.hash();
@@ -6080,13 +6100,14 @@ pub(super) async fn save_flat_staging_progress(
     let guard = snap_cycle_barrier(datadir).read_owned().await;
     let (verified, res) = tokio::task::spawn_blocking(move || {
         let _guard = guard;
-        let res = st.commit_manifest(
+        let res = st.commit_manifest_if(
             genesis_hash,
             accounts_complete,
             pivot_number,
             pivot_hash,
             pivot_state_root,
             &verified,
+            usable,
         );
         (verified, res)
     })
