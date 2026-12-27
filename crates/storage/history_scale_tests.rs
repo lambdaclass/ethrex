@@ -761,6 +761,8 @@ fn bench_mainnet_publication() {
         let mut tx = db.begin_write().unwrap();
         tx.put(CHAIN_DATA, &head_key, &0u64.to_le_bytes()).unwrap();
         tx.commit().unwrap();
+        // A write batch keeps the directory locked.
+        drop(tx);
         let start_written = bytes_written();
         let started = Instant::now();
         let mut seed = 2026;
