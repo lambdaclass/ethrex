@@ -7,7 +7,14 @@
 //! Nothing here decides what is trusted. A caller must check that the headers start at its own
 //! genesis and end at a block hash it got from consensus.
 
-use std::{ops::RangeInclusive, path::Path, sync::Arc};
+use std::{
+    ops::RangeInclusive,
+    path::Path,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+    },
+};
 
 use ethrex_common::{
     H256,
@@ -91,10 +98,6 @@ pub struct HeaderRecord {
 }
 
 impl HeaderRecord {
-    pub fn number(&self) -> BlockNumber {
-        self.number
-    }
-
     pub fn new(header: &BlockHeader) -> Self {
         let encoded = header.encode_to_vec();
         Self {
@@ -123,6 +126,152 @@ fn strictly_ordered<'a>(
     })
 }
 
+/// The hashes stored as canonical for numbers up to `end` that are `low` modulo 256. At most one
+/// per number. Unproven until headers link them.
+fn read_canonical_hashes(
+    view: &dyn StorageReadView,
+    low: u8,
+    end: BlockNumber,
+) -> Result<Vec<(BlockNumber, H256)>, StoreError> {
+    // Keys are little-endian, so the lowest byte comes first.
+    let rows = view.prefix_iterator(CANONICAL_BLOCK_HASHES, &[low])?;
+    let rows = strictly_ordered(rows).take_while(|row| {
+        row.as_ref()
+            .map_or(true, |(key, _)| key.first() == Some(&low))
+    });
+    let mut hashes = Vec::new();
+    for row in rows {
+        let (key, value) = row?;
+        let key: [u8; 8] = key
+            .as_ref()
+            .try_into()
+            .map_err(|_| invalid("malformed canonical row".into()))?;
+        let number = BlockNumber::from_le_bytes(key);
+        if number <= end {
+            hashes.push((number, H256::decode(&value)?));
+        }
+    }
+    Ok(hashes)
+}
+
+/// Visit the headers whose hash starts with `first` and that `canonical` links to their parent,
+/// by their number. All others are ignored.
+fn visit_linked_headers(
+    view: &dyn StorageReadView,
+    first: u8,
+    canonical: &[H256],
+    visit: &mut dyn FnMut(&BlockHeader, HeaderRecord) -> Result<(), StoreError>,
+) -> Result<(), StoreError> {
+    // Keys are RLP strings of 32 bytes.
+    let prefix = [0xa0, first];
+    let rows = view.prefix_iterator(HEADERS, &prefix)?;
+    let rows = strictly_ordered(rows).take_while(|row| {
+        row.as_ref()
+            .map_or(true, |(key, _)| key.starts_with(&prefix))
+    });
+    for row in rows {
+        let (key, value) = row?;
+        let Ok(header) = BlockHeader::decode(&value) else {
+            continue;
+        };
+        let record = HeaderRecord::new(&header);
+        let linked = usize::try_from(header.number).ok().is_some_and(|number| {
+            number > 0
+                && canonical.get(number) == Some(&record.hash)
+                && canonical[number - 1] == header.parent_hash
+        });
+        // A header can also be stored under a hash that is not its own.
+        if linked && key[1..] == record.hash.0 {
+            visit(&header, record)?;
+        }
+    }
+    Ok(())
+}
+
+/// Run `work` for every byte on all processors, and stop at the first error.
+///
+/// These are threads of their own because `work` may wait for another thread that needs the
+/// shared pool.
+fn for_each_byte(work: &(dyn Fn(u8) -> Result<(), StoreError> + Sync)) -> Result<(), StoreError> {
+    let next = AtomicUsize::new(0);
+    let run = || {
+        while let Ok(byte) = u8::try_from(next.fetch_add(1, Ordering::Relaxed)) {
+            if let Err(err) = work(byte) {
+                next.store(256, Ordering::Relaxed);
+                return Err(err);
+            }
+        }
+        Ok(())
+    };
+    let threads = std::thread::available_parallelism().map_or(4, usize::from);
+    std::thread::scope(|scope| {
+        let threads: Vec<_> = (0..threads).map(|_| scope.spawn(run)).collect();
+        let results: Vec<_> = threads.into_iter().map(|thread| thread.join()).collect();
+        results.into_iter().try_for_each(|result| {
+            result.map_err(|_| StoreError::Custom("history reader crashed".into()))?
+        })
+    })
+}
+
+/// Visit every header from 1 to `end` once, in no particular order and from several threads, and
+/// fail unless they form one chain from `genesis` to `head`. Until this returns, a visited header
+/// is only a claim.
+///
+/// Every header visited hashes to the entry for its number and names the entry before it as its
+/// parent, and the first and last entry are the hashes given. This holds one hash per block in
+/// memory, 850 MB for Mainnet. Reading the tables in order is many times faster than looking
+/// headers up one by one.
+pub(crate) fn visit_canonical_chain(
+    view: &dyn StorageReadView,
+    genesis: H256,
+    end: BlockNumber,
+    head: H256,
+    visit: &(dyn Fn(&BlockHeader, HeaderRecord) -> Result<(), StoreError> + Sync),
+) -> Result<(), StoreError> {
+    let len = usize::try_from(end)
+        .ok()
+        .and_then(|end| end.checked_add(1))
+        .ok_or_else(|| invalid("too many blocks".into()))?;
+    let mut hashes = Vec::new();
+    hashes
+        .try_reserve_exact(len)
+        .map_err(|_| StoreError::Custom("not enough memory for the chain's hashes".into()))?;
+    hashes.resize(len, H256::zero());
+    let shared = Mutex::new(hashes);
+    for_each_byte(&|low| {
+        let rows = read_canonical_hashes(view, low, end)?;
+        let mut hashes = shared.lock().map_err(|_| StoreError::LockError)?;
+        for (number, hash) in rows {
+            hashes[number as usize] = hash;
+        }
+        Ok(())
+    })?;
+    let mut canonical = shared.into_inner().map_err(|_| StoreError::LockError)?;
+    canonical[0] = genesis;
+    canonical[len - 1] = head;
+
+    // A count is not enough: a repeated header could stand in for a missing one.
+    let seen: Vec<AtomicU64> = (0..len / 64 + 1).map(|_| AtomicU64::new(0)).collect();
+    let count = AtomicUsize::new(0);
+    for_each_byte(&|first| {
+        visit_linked_headers(view, first, &canonical, &mut |header, record| {
+            let (word, bit) = (header.number as usize / 64, 1 << (header.number % 64));
+            if seen[word].fetch_or(bit, Ordering::Relaxed) & bit != 0 {
+                return Err(invalid(format!("header #{} is repeated", header.number)));
+            }
+            count.fetch_add(1, Ordering::Relaxed);
+            visit(header, record)
+        })
+    })?;
+    let count = count.into_inner();
+    if count != len - 1 {
+        return Err(invalid(format!(
+            "only {count} of {end} headers lead from genesis to the expected block"
+        )));
+    }
+    Ok(())
+}
+
 /// Read-only access to the history files of a datadir that is not trusted.
 pub struct HistoryArchive {
     /// For headers and hashes, which are small.
@@ -138,68 +287,15 @@ impl HistoryArchive {
         Ok(Self { small, view })
     }
 
-    /// The hashes that the archive calls canonical, for numbers up to `end` that are `low` modulo
-    /// 256. At most one per number. Unproven until headers link them.
-    pub fn read_canonical_hashes(
+    /// [`visit_canonical_chain`] over this archive.
+    pub fn visit_canonical_chain(
         &self,
-        low: u8,
+        genesis: H256,
         end: BlockNumber,
-    ) -> Result<Vec<(BlockNumber, H256)>, StoreError> {
-        // Keys are little-endian, so the lowest byte comes first.
-        let rows = self.small.prefix_iterator(CANONICAL_BLOCK_HASHES, &[low])?;
-        let rows = strictly_ordered(rows).take_while(|row| {
-            row.as_ref()
-                .map_or(true, |(key, _)| key.first() == Some(&low))
-        });
-        let mut hashes = Vec::new();
-        for row in rows {
-            let (key, value) = row?;
-            let key: [u8; 8] = key
-                .as_ref()
-                .try_into()
-                .map_err(|_| invalid("malformed canonical row".into()))?;
-            let number = BlockNumber::from_le_bytes(key);
-            if number <= end {
-                hashes.push((number, H256::decode(&value)?));
-            }
-        }
-        Ok(hashes)
-    }
-
-    /// Visit the headers whose hash starts with `first` and that `canonical` links to their
-    /// parent, by their number. All others are ignored.
-    ///
-    /// Going through the table in order is over ten times faster than looking headers up.
-    pub fn visit_linked_headers(
-        &self,
-        first: u8,
-        canonical: &[H256],
-        visit: &mut dyn FnMut(HeaderRecord) -> Result<(), StoreError>,
+        head: H256,
+        visit: &(dyn Fn(&BlockHeader, HeaderRecord) -> Result<(), StoreError> + Sync),
     ) -> Result<(), StoreError> {
-        // Keys are RLP strings of 32 bytes.
-        let prefix = [0xa0, first];
-        let rows = self.small.prefix_iterator(HEADERS, &prefix)?;
-        let rows = strictly_ordered(rows).take_while(|row| {
-            row.as_ref()
-                .map_or(true, |(key, _)| key.starts_with(&prefix))
-        });
-        for row in rows {
-            let (key, value) = row?;
-            let Ok(header) = BlockHeader::decode(&value) else {
-                continue;
-            };
-            let record = HeaderRecord::new(&header);
-            let linked = usize::try_from(header.number).ok().is_some_and(|number| {
-                number > 0
-                    && canonical.get(number) == Some(&record.hash)
-                    && canonical[number - 1] == header.parent_hash
-            });
-            // A header can also be stored under a hash that is not its own.
-            if linked && key[1..] == record.hash.0 {
-                visit(record)?;
-            }
-        }
-        Ok(())
+        visit_canonical_chain(self.small.as_ref(), genesis, end, head, visit)
     }
 
     /// Read headers by canonical number. Each one has the number asked for and is the child of

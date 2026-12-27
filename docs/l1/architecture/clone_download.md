@@ -332,7 +332,8 @@ A fresh pure EthrexDB store is created in `build/` and initialised from the trus
   times. The ordinary readers do not check for that. The client opens the files in a strict
   mode that does: blocks must follow each other without overlap, hold at most 1 MiB, and
   every row, deleted ones included, must sort after the one before. Looking headers up one by one gave the same guarantee but took six times longer,
-  because each lookup decodes a block of the index. The storage getters fill a header's cached
+  because each lookup
+  decodes a block of the index. Checking a trusted capture uses the same scan. The storage getters fill a header's cached
   hash from the database key, so that cached value is never used.
 - **Bodies and receipts.** Walk down from `N` while both are present and valid. The first
   block where either is missing or invalid ends the range, and the client reports it. This

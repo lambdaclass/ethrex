@@ -272,13 +272,14 @@ async fn replay() {
 }
 
 /// Import the blocks that the source holds beyond a downloaded copy, as full sync would after
-/// fetching them. `CLONE_SCALE_SOURCE` names the source and `CLONE_SCALE_COPY` the copy.
+/// fetching them. `CLONE_SCALE_SOURCE` names the source, `CLONE_SCALE_COPY` the copy,
+/// `CLONE_SCALE_TIP` the last block and `CLONE_SCALE_GENESIS` the genesis file.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs a copy downloaded from the generated datadir"]
 async fn catch_up() {
     let path = |name| PathBuf::from(env::var(name).unwrap());
     let source = HistoryArchive::open(&path("CLONE_SCALE_SOURCE")).unwrap();
-    let genesis = Genesis::try_from(path("CLONE_SCALE_DIR").join("genesis.json").as_path());
+    let genesis = Genesis::try_from(path("CLONE_SCALE_GENESIS").as_path());
     let copy = path("CLONE_SCALE_COPY");
     let start = Instant::now();
     let mut store = Store::new(&copy, EngineType::EthrexDbPureRust).unwrap();
@@ -289,9 +290,7 @@ async fn catch_up() {
         .unwrap();
     println!("opened in {:.2?}", start.elapsed());
     let first = store.get_latest_block_number().unwrap() + 1;
-    let anchors = fs::read_to_string(path("CLONE_SCALE_DIR").join("anchors.txt")).unwrap();
-    let last = anchors.lines().last().unwrap();
-    let tip: u64 = last.split(' ').next().unwrap().parse().unwrap();
+    let tip = env::var("CLONE_SCALE_TIP").unwrap().parse::<u64>().unwrap();
     let blocks: Vec<_> = source
         .canonical_headers(first..=tip)
         .unwrap()
@@ -301,6 +300,10 @@ async fn catch_up() {
             Block::new(header, body)
         })
         .collect();
+    let last = blocks
+        .last()
+        .map(|block| (block.header.number, block.hash()));
+    let last = last.expect("the source has no newer blocks");
     let start = Instant::now();
     for block in blocks {
         let hash = block.hash();
@@ -311,10 +314,7 @@ async fn catch_up() {
     }
     let elapsed = start.elapsed();
     let head = store.get_latest_block_header();
-    assert_eq!(
-        last,
-        format!("{} {:#x} {:#x}", head.number, head.hash(), head.state_root)
-    );
+    assert_eq!((head.number, head.hash()), last);
     println!("caught up {} blocks in {elapsed:.2?}", tip + 1 - first);
     drop(chain);
     store.shutdown().await.unwrap();

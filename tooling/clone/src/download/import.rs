@@ -74,94 +74,39 @@ async fn fill(
 }
 
 fn headers(history: &HistoryArchive, store: &Store, target: &Target<'_>) -> Result<()> {
-    // One hash per block, 850 MB for Mainnet. Rows of the archive fill the middle. The ends are
-    // the two hashes that are trusted.
-    let end = usize::try_from(target.header.number)?;
-    let mut canonical = Vec::new();
-    canonical
-        .try_reserve_exact(end + 1)
-        .context("not enough memory for the chain's hashes")?;
-    canonical.resize(end + 1, H256::zero());
-    for low in (0..=255u8).collect::<Vec<_>>().chunks(16) {
-        let rows = low
-            .par_iter()
-            .map(|low| history.read_canonical_hashes(*low, target.header.number))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(bad)?;
-        for (number, hash) in rows.into_iter().flatten() {
-            if let Some(slot) = usize::try_from(number)
-                .ok()
-                .and_then(|number| canonical.get_mut(number))
-            {
-                *slot = hash;
-            }
-        }
-    }
-    canonical[0] = target.genesis.get_block().hash();
-    canonical[end] = target.hash;
-
-    // Every header that arrives here hashes to its entry and names the entry before it as its
-    // parent. If one arrives for each number, the trusted hash vouches for them all. A count is
-    // not enough for that: a repeated header could stand in for a missing one.
-    let mut seen = vec![0u64; end / 64 + 1];
     let (sender, receiver) = std::sync::mpsc::sync_channel::<Vec<HeaderRecord>>(QUEUED_BATCHES);
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let scan = |sender: std::sync::mpsc::SyncSender<Vec<HeaderRecord>>| -> Result<()> {
-        let closed = || StoreError::Custom("the writer stopped".into());
-        let mut batch = Vec::new();
-        while let Ok(first) = u8::try_from(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
-        {
-            history
-                .visit_linked_headers(first, &canonical, &mut |record| {
+    let genesis = target.genesis.get_block().hash();
+    let (read, written) = std::thread::scope(|scope| {
+        let reader = scope.spawn(move || {
+            let pending = std::sync::Mutex::new(Vec::new());
+            let closed = || StoreError::Custom("the writer stopped".into());
+            history.visit_canonical_chain(
+                genesis,
+                target.header.number,
+                target.hash,
+                &|_, record| {
+                    let mut batch = pending.lock().map_err(|_| StoreError::LockError)?;
                     batch.push(record);
-                    if batch.len() == HEADERS {
-                        sender
-                            .send(std::mem::take(&mut batch))
-                            .map_err(|_| closed())?;
+                    if batch.len() < HEADERS {
+                        return Ok(());
                     }
-                    Ok(())
-                })
-                .map_err(bad)?;
-        }
-        Ok(sender.send(batch).map_err(|_| closed())?)
-    };
-    let count = std::thread::scope(|scope| {
-        let readers: Vec<_> = (0..rayon::current_num_threads())
-            .map(|_| {
-                let sender = sender.clone();
-                let scan = &scan;
-                scope.spawn(move || scan(sender))
-            })
-            .collect();
-        drop(sender);
-        let mut count = 0;
+                    let full = std::mem::take(&mut *batch);
+                    drop(batch);
+                    sender.send(full).map_err(|_| closed())
+                },
+            )?;
+            let rest = pending.into_inner().map_err(|_| StoreError::LockError)?;
+            sender.send(rest).map_err(|_| closed())
+        });
         // Leaving early drops the receiver, which stops the readers.
-        for batch in receiver {
-            for header in &batch {
-                let number = usize::try_from(header.number())?;
-                let word = seen.get_mut(number / 64).context("header above the end")?;
-                let bit = 1 << (number % 64);
-                if *word & bit != 0 {
-                    return Err(bad(format!("header #{number} is repeated")));
-                }
-                *word |= bit;
-            }
-            store.import_canonical_headers(&batch)?;
-            count += batch.len();
-        }
-        for reader in readers {
-            reader
-                .join()
-                .map_err(|_| anyhow!("header reader crashed"))??;
-        }
-        anyhow::Ok(count)
-    })?;
-    if count != end {
-        return Err(bad(format!(
-            "only {count} of {end} headers lead from genesis to the trusted block"
-        )));
-    }
-    Ok(())
+        let written = receiver
+            .into_iter()
+            .try_for_each(|batch| store.import_canonical_headers(&batch));
+        (reader.join(), written)
+    });
+    written?;
+    read.map_err(|_| anyhow!("header reader crashed"))?
+        .map_err(bad)
 }
 
 async fn blocks(history: &HistoryArchive, store: &Store, target: &Target<'_>) -> Result<u64> {

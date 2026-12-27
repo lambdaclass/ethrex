@@ -8189,33 +8189,39 @@ impl Store {
             ));
         }
         let earliest = self.get_earliest_block_number_sync()?;
-        let mut parent = H256::zero();
-        for number in 0..=tip {
-            let hash = read_canonical_hash_bounded(view.as_ref(), tip, number)?
-                .ok_or_else(|| StoreError::Custom(format!("missing canonical hash #{number}")))?;
-            let key = encode_h256_rlp_stack(hash);
-            let raw = view
-                .get(HEADERS, &key)?
-                .ok_or_else(|| StoreError::Custom(format!("missing header #{number}")))?;
-            let header = BlockHeader::decode(&raw)?;
-            if header.number != number
-                || header.compute_block_hash(&NativeCrypto) != hash
-                || (number != 0 && header.parent_hash != parent)
-                || (number == durable.number && hash != durable.hash())
-            {
-                return Err(StoreError::Custom(format!(
-                    "invalid canonical snapshot history at #{number}"
-                )));
-            }
-            // Storage checksums cannot catch a validly encoded body filed under
-            // the wrong hash. Check the persisted bytes, including the replay tail
-            // above the read-only head. Historical bodies can be pruned.
-            if number > 0 {
-                if let Some(bytes) = view.get(BODIES, &key)? {
+        let canonical = |number| {
+            read_canonical_hash_bounded(view.as_ref(), tip, number)?
+                .ok_or_else(|| StoreError::Custom(format!("missing canonical hash #{number}")))
+        };
+        let (genesis, head) = (canonical(0)?, canonical(tip)?);
+        let first = view
+            .get(HEADERS, &encode_h256_rlp_stack(genesis))?
+            .map(|raw| BlockHeader::decode(&raw))
+            .transpose()?;
+        if first.is_none_or(|header| {
+            header.number != 0 || header.compute_block_hash(&NativeCrypto) != genesis
+        }) || canonical(durable.number)? != durable.hash()
+        {
+            return Err(StoreError::Custom(
+                "invalid canonical snapshot history".into(),
+            ));
+        }
+        crate::offline_import::visit_canonical_chain(
+            view.as_ref(),
+            genesis,
+            tip,
+            head,
+            &|header, _| {
+                // Storage checksums cannot catch a validly encoded body filed under
+                // the wrong hash. Check the persisted bytes, including the replay tail
+                // above the read-only head. Historical bodies can be pruned.
+                let number = header.number;
+                let hash = header.compute_block_hash(&NativeCrypto);
+                if let Some(bytes) = view.get(BODIES, &encode_h256_rlp_stack(hash))? {
                     let mut body = BlockBodyRLP::from_bytes(bytes).to()?;
-                    ethrex_common::types::normalize_legacy_withdrawals(&header, &mut body);
+                    ethrex_common::types::normalize_legacy_withdrawals(header, &mut body);
                     ethrex_common::types::validate_historical_block_body(
-                        &header,
+                        header,
                         &body,
                         &NativeCrypto,
                     )
@@ -8227,10 +8233,10 @@ impl Store {
                         "missing snapshot body #{number} (recorded earliest block {earliest}); if the source was snap-synced, run it with a consensus client until it reaches the head and corrects its earliest block, then stop it cleanly"
                     )));
                 }
-            }
-            parent = hash;
-        }
-        Ok((tip, parent))
+                Ok(())
+            },
+        )?;
+        Ok((tip, head))
     }
 
     /// Obtain latest block number
