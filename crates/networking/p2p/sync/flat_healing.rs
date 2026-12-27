@@ -1008,7 +1008,8 @@ const PEAK_HEALING_RUNS_PER_SHARD: usize = MAX_HEALING_RUNS_PER_SHARD + 1;
 /// Hard ceiling on total open segment reader FDs held across ALL concurrent flat storage healing
 /// reader caches (background prefetch + foreground parallel shard apply + heavy parallel nibble
 /// hashing: `17 * PEAK_HEALING_RUNS_PER_SHARD = 1,105` on high-`ulimit` hosts, further clamped to
-/// `soft_nofile / 4` on low-`ulimit` hosts).
+/// `soft_nofile / 4` on low-`ulimit` hosts). Up to 4,641 where shards may have more runs, see
+/// [`healing_reader_cache_fd_budget`].
 const MAX_STORAGE_PREP_CACHE_FDS: usize = (SHARD_COUNT + 1) * PEAK_HEALING_RUNS_PER_SHARD;
 
 /// Yield cadence on Tokio async loops over large candidate cohorts so `PeerTable` / RPC stay responsive.
