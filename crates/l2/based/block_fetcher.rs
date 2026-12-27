@@ -134,6 +134,11 @@ impl BlockFetcher {
             );
 
             self.process_new_l1_blocks().await?;
+            if self.last_sealed_batch().await? == last_l2_batch_number_known {
+                return Err(BlockFetcherError::RetrievalError(
+                    "L1 scan made no progress toward the committed batch".into(),
+                ));
+            }
         }
 
         info!("Node is up to date");
@@ -1018,7 +1023,7 @@ mod tests {
                             let mut words = [H256::zero(); 7];
                             if n == 0 && self.verified == 0 {
                                 words[0] = self.genesis;
-                            } else if n > 0 && n as u64 >= self.verified {
+                            } else if n > 0 && u64::try_from(n).unwrap() >= self.verified {
                                 let tx = &self.transactions.get(n - 1).unwrap().0;
                                 let batch = decode_batch_from_calldata(tx.data()).unwrap();
                                 words[0] = batch.state_root;
@@ -1223,62 +1228,64 @@ mod tests {
     #[cfg(feature = "ethrexdb")]
     #[tokio::test]
     async fn fetched_batch_keeps_the_journal_contiguous_for_the_next_leader() {
-        let mut h = harness().await;
-        let batches = committed_batches(&mut h, &[3, 1, 1]).await;
-        let l1 = l1_with(&h, batches.get(..2).unwrap()).await;
-        l1.lock().unwrap().verified = 2;
-        let mut node = new_node(&h, l1, FeeConfig::default()).await;
-        let dir = tempfile::tempdir().unwrap();
-        let journal = dir.path().join("ethrexdb.journal");
-        let mut store = Store::new(dir.path(), EngineType::EthrexDbPureRust).unwrap();
-        store.add_initial_state(h.genesis().clone()).await.unwrap();
-        store.attach_l2_journal(&journal, true).unwrap();
-        node.blockchain = Arc::new(Blockchain::new(
-            store.clone(),
-            node.blockchain.options.clone(),
-        ));
-        node.store = store.clone();
-        let first = &batches.first().unwrap().2;
-        // Two uncommitted peer blocks. The next L1 batch replaces the second
-        // while this node remains a follower throughout the branch change.
-        let mut peer = first.get(..2).unwrap().to_vec();
-        let conflicting = &mut peer.last_mut().unwrap().header;
-        conflicting.extra_data = b"old leader".to_vec().into();
-        conflicting.hash = Default::default();
-        node.store_batch(&peer).await.unwrap();
-        assert_ne!(
-            store.get_canonical_block_hash_sync(2).unwrap(),
-            Some(h.header(2).hash())
-        );
-        let old = peer.last().unwrap();
-        node.rollup_store
-            .seal_batch(Batch {
-                number: 1,
-                first_block: 1,
-                last_block: 2,
-                last_block_hash: None,
-                state_root: old.header.state_root,
-                ..Default::default()
-            })
-            .await
-            .unwrap();
-        node.last_l1_block_fetched = 1.into();
-        node.do_fetch().await.unwrap();
-        assert_has(&node, batches.get(..2).unwrap()).await;
-        node.store_batch(first).await.unwrap();
-        let next = batches.last().unwrap().2.last().unwrap();
-        node.blockchain
-            .add_l2_block(next.clone(), FeeConfig::default())
-            .unwrap();
-        store.journal_import(next).unwrap();
-        drop(node);
-        store.shutdown().await.unwrap();
-        drop(store);
-        let mut store = Store::new(dir.path(), EngineType::EthrexDbPureRust).unwrap();
-        store.add_initial_state(h.genesis().clone()).await.unwrap();
-        let replay = store.attach_l2_journal(&journal, false).unwrap();
-        assert_eq!(replay.last().unwrap().hash(), next.hash());
-        assert_eq!(replay.len(), 5);
+        for committed in [1, 2] {
+            let mut h = harness().await;
+            let batches = committed_batches(&mut h, &[3, 1, 1]).await;
+            let l1 = l1_with(&h, batches.get(..committed).unwrap()).await;
+            l1.lock().unwrap().verified = u64::try_from(committed).unwrap();
+            let mut node = new_node(&h, l1, FeeConfig::default()).await;
+            let dir = tempfile::tempdir().unwrap();
+            let journal = dir.path().join("ethrexdb.journal");
+            let mut store = Store::new(dir.path(), EngineType::EthrexDbPureRust).unwrap();
+            store.add_initial_state(h.genesis().clone()).await.unwrap();
+            store.attach_l2_journal(&journal, true).unwrap();
+            node.blockchain = Arc::new(Blockchain::new(
+                store.clone(),
+                node.blockchain.options.clone(),
+            ));
+            node.store = store.clone();
+            let first = &batches.first().unwrap().2;
+            // Two uncommitted peer blocks. The next L1 batch replaces the second
+            // while this node remains a follower throughout the branch change.
+            let mut peer = first.get(..2).unwrap().to_vec();
+            let conflicting = &mut peer.last_mut().unwrap().header;
+            conflicting.extra_data = b"old leader".to_vec().into();
+            conflicting.hash = Default::default();
+            node.store_batch(&peer).await.unwrap();
+            assert_ne!(
+                store.get_canonical_block_hash_sync(2).unwrap(),
+                Some(h.header(2).hash())
+            );
+            let old = peer.last().unwrap();
+            node.rollup_store
+                .seal_batch(Batch {
+                    number: 1,
+                    first_block: 1,
+                    last_block: 2,
+                    last_block_hash: None,
+                    state_root: old.header.state_root,
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            node.last_l1_block_fetched = 1.into();
+            node.do_fetch().await.unwrap();
+            assert_has(&node, batches.get(..committed).unwrap()).await;
+            node.store_batch(first).await.unwrap();
+            let next = batches.get(committed).unwrap().2.last().unwrap();
+            node.blockchain
+                .add_l2_block(next.clone(), FeeConfig::default())
+                .unwrap();
+            store.journal_import(next).unwrap();
+            drop(node);
+            store.shutdown().await.unwrap();
+            drop(store);
+            let mut store = Store::new(dir.path(), EngineType::EthrexDbPureRust).unwrap();
+            store.add_initial_state(h.genesis().clone()).await.unwrap();
+            let replay = store.attach_l2_journal(&journal, false).unwrap();
+            assert_eq!(replay.last().unwrap().hash(), next.hash());
+            assert_eq!(replay.len(), 3 + committed);
+        }
     }
 
     /// They can come from a peer, or have been left there by an attempt that failed to seal them.
