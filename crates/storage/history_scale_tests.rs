@@ -651,6 +651,156 @@ async fn a_failed_publication_leaves_nothing_and_can_be_repeated() {
     }
 }
 
+fn stage(store: &Store, headers: &[BlockHeader]) -> bool {
+    let hashes: Vec<_> = headers.iter().map(|header| header.hash()).collect();
+    store
+        .stage_canonical_hashes(headers[0].number, &hashes)
+        .unwrap()
+}
+
+async fn assert_hidden(store: &Store, headers: &[BlockHeader]) {
+    for header in [&headers[0], &headers[4_999], headers.last().unwrap()] {
+        let number = header.number;
+        assert_eq!(store.get_canonical_block_hash_sync(number).unwrap(), None);
+        assert_eq!(store.get_canonical_block_hash(number).await.unwrap(), None);
+        assert_eq!(store.get_block_header(number).unwrap(), None);
+        let bodies = store.get_block_bodies(number, number).await.unwrap();
+        assert!(bodies.iter().all(|body| body.is_none()));
+        let run = store
+            .get_canonical_header_run_sync(number, number, |_, _| false, |_| true)
+            .unwrap();
+        assert!(run.headers.is_empty());
+    }
+}
+
+/// Rows staged while the chain was downloaded are not written again, but only seen once the chain
+/// is published, with the blocks that came after them.
+#[tokio::test]
+async fn a_chain_staged_during_the_download_is_published() {
+    let headers = header_chain_at(5, CRASH_BLOCKS);
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(dir.path()).await;
+    store.add_block_headers_sync(headers.clone()).unwrap();
+    store
+        .add_block_body(headers[0].hash(), BlockBody::default())
+        .await
+        .unwrap();
+    assert!(!stage(&store, &headers[1..10]), "a gap above the head");
+    assert_eq!(canonical_rows(&store), 0);
+    // A sync that starts over stages the same rows again.
+    assert!(stage(&store, &headers[..700]));
+    assert!(stage(&store, &headers[..6_000]));
+    assert!(stage(&store, &headers[6_000..12_000]));
+    assert!(!stage(&store, &headers[12_100..12_200]), "a gap");
+    assert!(stage(&store, &headers[..6_000]));
+    assert!(stage(&store, &headers[6_000..12_000]));
+    assert_eq!(canonical_rows(&store), 12_000);
+    assert_hidden(&store, &headers).await;
+
+    // Writing this row again would fail.
+    let written = headers[100].hash();
+    canonical_staging::FAIL_AT.lock().unwrap().push(written);
+    publish_with_pivot(&store, &headers).await.unwrap();
+    assert_eq!(marker(&store), None);
+    assert_eq!(canonical_rows(&store), CRASH_BLOCKS as usize);
+    for header in headers.iter().step_by(1_111).chain(headers.last()) {
+        let hash = store.get_canonical_block_hash_sync(header.number).unwrap();
+        assert_eq!(hash, Some(header.hash()));
+    }
+    store.shutdown().await.unwrap();
+    drop(store);
+    let store = open(dir.path()).await;
+    assert_eq!(store.get_latest_block_number().unwrap(), CRASH_BLOCKS);
+    assert_eq!(canonical_rows(&store), CRASH_BLOCKS as usize);
+}
+
+/// Neither the rows of another chain nor more of them than the published chain has may stay.
+#[tokio::test]
+async fn rows_staged_for_another_chain_are_replaced() {
+    let published = header_chain_at(6, 7_000);
+    let other = header_chain_at(7, CRASH_BLOCKS);
+    let mut forked = published[..6_500].to_vec();
+    forked.extend_from_slice(&other[6_500..6_800]);
+    // Also longer than the published one, but the same up to there.
+    let short = header_chain_at(6, 6_900);
+    for (staged, publish) in [
+        (&other, &published),
+        (&forked, &published),
+        (&published, &short),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(dir.path()).await;
+        store.add_block_headers_sync(publish.clone()).unwrap();
+        assert!(stage(&store, staged));
+        publish_with_pivot(&store, publish).await.unwrap();
+        assert_eq!(marker(&store), None);
+        assert_eq!(canonical_rows(&store), publish.len());
+        for header in publish.iter().step_by(499) {
+            let hash = store.get_canonical_block_hash_sync(header.number).unwrap();
+            assert_eq!(hash, Some(header.hash()));
+        }
+    }
+}
+
+/// The rows staged first may be there without the ones after them, or without any publication.
+#[tokio::test]
+async fn startup_deletes_rows_staged_during_a_download() {
+    let headers = header_chain_at(8, CRASH_BLOCKS);
+    let dir = tempfile::tempdir().unwrap();
+    let store = open(dir.path()).await;
+    store.add_block_headers_sync(headers.clone()).unwrap();
+    assert!(stage(&store, &headers));
+    store.shutdown().await.unwrap();
+    drop(store);
+    recover(dir.path(), &headers, false, "staged during the download").await;
+}
+
+/// Another forkchoice update, such as one of a full sync that takes over, moves the head without
+/// the staged rows. They stay hidden, and no more of them are written over canonical ones.
+#[tokio::test]
+async fn staged_rows_stay_hidden_when_another_chain_becomes_canonical() {
+    let other = header_chain_at(9, CRASH_BLOCKS);
+    let headers = header_chain_at(10, CRASH_BLOCKS);
+    let mut store = Store::new("", EngineType::InMemory).unwrap();
+    store.add_initial_state(Genesis::default()).await.unwrap();
+    store.add_block_headers_sync(headers.clone()).unwrap();
+    assert!(stage(&store, &other[..6_000]));
+    let head = &headers[9];
+    // A failed update leaves the staged rows alone.
+    store
+        .forkchoice_update(vec![(11, other[10].hash())], 10, head.hash(), None, None)
+        .await
+        .unwrap_err();
+    assert_eq!(canonical_rows(&store), 6_000);
+    let chain = headers[..10].iter().map(|h| (h.number, h.hash())).collect();
+    store
+        .forkchoice_update(chain, 10, head.hash(), None, None)
+        .await
+        .unwrap();
+    assert!(!stage(&store, &other[6_000..6_100]));
+    assert!(!stage(&store, &other[..6_100]));
+    let hash = |number| store.get_canonical_block_hash_sync(number).unwrap();
+    assert_eq!(hash(1), Some(headers[0].hash()));
+    assert_eq!(hash(10), Some(head.hash()));
+    assert_eq!(hash(11), None);
+    assert_eq!(hash(6_000), None);
+
+    // A publication from there on replaces them.
+    let chain = headers[10..].iter().map(|h| (h.number, h.hash())).collect();
+    let head = headers.last().unwrap();
+    store
+        .forkchoice_update(chain, head.number, head.hash(), None, None)
+        .await
+        .unwrap();
+    assert_eq!(marker(&store), None);
+    assert_eq!(canonical_rows(&store), CRASH_BLOCKS as usize);
+    for number in [1, 11, 5_999, 6_000, 6_001, CRASH_BLOCKS] {
+        let expected = headers[usize::try_from(number).unwrap() - 1].hash();
+        let stored = store.get_canonical_block_hash_sync(number).unwrap();
+        assert_eq!(stored, Some(expected));
+    }
+}
+
 /// Startup moves the head down when block data is missing, here by more rows than a batch holds.
 #[tokio::test]
 async fn a_head_moved_far_down_takes_its_canonical_rows_with_it() {
