@@ -19,12 +19,11 @@ use super::GenesisAccount;
 use crate::constants::{EMPTY_KECCAK_HASH, EMPTY_TRIE_HASH};
 
 std::thread_local! {
-    /// Shared empty jumpdest bitmap. `Code::default()` and any bytecode without a
-    /// `JUMPDEST` clone this (a refcount bump) instead of allocating a fresh empty
-    /// `Arc` header each time. This matters because the per-tx `Code::default()`
-    /// placeholder and every EOA / empty-code load would otherwise each allocate.
-    /// One per thread: with a single process-wide `Arc`, threads executing
-    /// transactions in parallel all bump the same reference count and contend on it.
+    // Separate handles per thread avoid sharing a hot reference count across workers.
+    static EMPTY_CODE: Arc<CodeData> = Arc::new(CodeData {
+        bytecode: Bytes::from_static(&[0u8; BYTECODE_PADDING]),
+        jumpdests: OnceLock::from(empty_jumpdests()),
+    });
     static EMPTY_JUMPDESTS: Arc<[u8]> = Arc::from(Vec::new());
 }
 
@@ -40,6 +39,7 @@ fn empty_jumpdests() -> Arc<[u8]> {
 pub struct InitcodeBuffer {
     bytecode: BytesMut,
     jumpdests: Option<Arc<[u8]>>,
+    recycled: Option<Arc<CodeData>>,
 }
 
 impl InitcodeBuffer {
@@ -76,13 +76,14 @@ impl InitcodeBuffer {
 
     /// Whether the buffer holds any allocation worth keeping.
     pub fn is_allocated(&self) -> bool {
-        self.bytecode.capacity() > 0 || self.jumpdests.is_some()
+        self.bytecode.capacity() > 0 || self.jumpdests.is_some() || self.recycled.is_some()
     }
 
     /// Approximate total heap bytes retained by the bytecode buffer and jumpdest bitmap.
     pub fn allocated_bytes(&self) -> usize {
         self.bytecode
             .capacity()
+            .saturating_add(self.recycled.as_ref().map_or(0, |_| Code::DATA_BYTES))
             .saturating_add(self.jumpdests.as_ref().map_or(0, |bitmap| bitmap.len()))
     }
 }
@@ -138,18 +139,12 @@ fn mark_jumpdests(code: &[u8], bitmap: &mut [u8]) -> bool {
 /// padding regardless of which opcode sits at the last real byte.
 pub const BYTECODE_PADDING: usize = 33;
 
-/// JUMPDEST bitmap storage for [`Code`].
-///
-/// Precomputed bytecodes (loaded from disk via [`Code::from_parts_unchecked`], empty bytecodes,
-/// and pooled initcode buffers) store the bitmap inline as `Ready(Arc<[u8]>)` with zero extra
-/// heap allocation or pointer indirection on the hot execution path. Freshly deployed bytecodes
-/// (`CREATE`/`CREATE2` outputs via [`Code::from_bytecode`]) defer scanning until first execution
-/// via `Lazy(Arc<OnceLock<Arc<[u8]>>>)` so never-called data contracts (e.g. SSTORE2 24 KiB blobs)
-/// pay zero JUMPDEST scan or bitmap allocation cost.
-#[derive(Clone, Debug)]
-enum Jumpdests {
-    Ready(Arc<[u8]>),
-    Lazy(Arc<OnceLock<Arc<[u8]>>>),
+/// One immutable owner per deployed code. Nested calls clone one reference,
+/// including when many execution workers are calling the same contract.
+#[derive(Clone, Debug, Default)]
+struct CodeData {
+    bytecode: Bytes,
+    jumpdests: OnceLock<Arc<[u8]>>,
 }
 
 #[derive(Clone, Debug)]
@@ -160,14 +155,9 @@ pub struct Code {
     // We use a bogus H256::zero() value for initcodes as there is no way for the VM or
     // endpoints to access that hash, saving one expensive Keccak hash.
     pub hash: H256,
-    /// Bytecode padded with 33 zeroes (STOP opcodes, due to PUSH32) to avoid checks on the hot path.
-    bytecode: Bytes,
-    /// The real bytecode length, needed for some opcodes; `bytecode` is padded with 33 STOPs to avoid checked adds on hot loop.
+    /// Logical length, excluding the 33 STOPs appended to the dispatch buffer.
     bytecode_len: usize,
-    /// One bit per bytecode byte, set when that offset holds a `JUMPDEST` that is not
-    /// part of a `PUSH` immediate. Precomputed for disk loads (`Ready`) and lazily populated
-    /// on first execution for freshly deployed `CREATE`/`CREATE2` bytecodes (`Lazy`).
-    jumpdests: Jumpdests,
+    data: Arc<CodeData>,
 }
 
 impl PartialEq for Code {
@@ -194,9 +184,7 @@ impl Code {
         if bytecode_len == 0 {
             return Self {
                 hash,
-                bytecode: Bytes::from_static(&[0u8; BYTECODE_PADDING]),
-                bytecode_len: 0,
-                jumpdests: Jumpdests::Ready(empty_jumpdests()),
+                ..Self::default()
             };
         }
         let mut padded_code = Vec::with_capacity(bytecode_len + BYTECODE_PADDING);
@@ -204,9 +192,11 @@ impl Code {
         padded_code.extend_from_slice(&[0u8; BYTECODE_PADDING]);
         Self {
             hash,
-            bytecode: Bytes::from_owner(padded_code),
             bytecode_len,
-            jumpdests: Jumpdests::Lazy(Arc::new(OnceLock::new())),
+            data: Arc::new(CodeData {
+                bytecode: Bytes::from_owner(padded_code),
+                jumpdests: OnceLock::new(),
+            }),
         }
     }
 
@@ -242,9 +232,11 @@ impl Code {
         padded_code.extend_from_slice(&[0u8; BYTECODE_PADDING]);
         Self {
             hash,
-            bytecode: Bytes::from_owner(padded_code),
             bytecode_len,
-            jumpdests: Jumpdests::Ready(jumpdests),
+            data: Arc::new(CodeData {
+                bytecode: Bytes::from_owner(padded_code),
+                jumpdests: OnceLock::from(jumpdests),
+            }),
         }
     }
 
@@ -261,6 +253,7 @@ impl Code {
         let InitcodeBuffer {
             mut bytecode,
             jumpdests,
+            recycled,
         } = buffer;
         let bytecode_len = bytecode.len();
         let bitmap_len = bytecode_len.div_ceil(8);
@@ -269,30 +262,38 @@ impl Code {
         // `bitmap_len` bytes, and the rest stay zero.
         mark_jumpdests(&bytecode, &mut Arc::make_mut(&mut jumpdests)[..bitmap_len]);
         bytecode.extend_from_slice(&[0u8; BYTECODE_PADDING]);
+        let mut data = recycled.unwrap_or_default();
+        // The buffer holds a uniquely owned, empty allocation. Never mutate
+        // data still referenced by another frame.
+        let inner = Arc::make_mut(&mut data);
+        inner.bytecode = bytecode.freeze();
+        inner.jumpdests = OnceLock::from(jumpdests);
         Self {
             hash: H256::zero(),
-            bytecode: bytecode.freeze(),
             bytecode_len,
-            jumpdests: Jumpdests::Ready(jumpdests),
+            data,
         }
     }
 
     /// Hands back the allocations of initcode built by [`Code::from_initcode_buffer`], each
     /// only when nothing else references it. The bytecode buffer comes back empty, so handing
     /// back any other `Code`'s is harmless too: no stale bytecode can be built from again.
-    pub fn into_initcode_buffer(self) -> InitcodeBuffer {
-        let mut bytecode = self.bytecode.try_into_mut().unwrap_or_default();
-        bytecode.clear();
-        let jumpdests = match self.jumpdests {
-            Jumpdests::Ready(mut jd) => Arc::get_mut(&mut jd).is_some().then_some(jd),
-            Jumpdests::Lazy(cell) => Arc::try_unwrap(cell)
-                .ok()
-                .and_then(OnceLock::into_inner)
-                .and_then(|mut jd| Arc::get_mut(&mut jd).is_some().then_some(jd)),
+    pub fn into_initcode_buffer(mut self) -> InitcodeBuffer {
+        let Some(inner) = Arc::get_mut(&mut self.data) else {
+            return InitcodeBuffer::default();
         };
+        let mut bytecode = std::mem::take(&mut inner.bytecode)
+            .try_into_mut()
+            .unwrap_or_default();
+        bytecode.clear();
+        let jumpdests = inner
+            .jumpdests
+            .take()
+            .and_then(|mut jd| Arc::get_mut(&mut jd).is_some().then_some(jd));
         InitcodeBuffer {
             bytecode,
             jumpdests,
+            recycled: Some(self.data),
         }
     }
 
@@ -337,53 +338,51 @@ impl Code {
     /// The raw [`Code::jumpdests`] bitmap, lazily computed on first access if not pre-populated.
     #[inline]
     pub fn jumpdests(&self) -> &[u8] {
-        match &self.jumpdests {
-            Jumpdests::Ready(bitmap) => bitmap,
-            Jumpdests::Lazy(cell) => match cell.get() {
-                Some(bitmap) => bitmap,
-                None => self.jumpdests_lazy_cold(cell),
-            },
+        match self.data.jumpdests.get() {
+            Some(bitmap) => bitmap,
+            None => self.jumpdests_lazy_cold(&self.data.jumpdests),
         }
     }
 
-    /// Whether the JUMPDEST bitmap has already been populated (without triggering computation).
+    /// Give a VM's call-target map its own reference count. The byte buffer and
+    /// bitmap remain shared. Keep a pending scan shared too, so repeated loads
+    /// of a newly deployed contract never duplicate its jumpdest analysis.
+    pub fn into_call_target(mut self) -> Self {
+        if !self.is_empty() && self.has_computed_jumpdests() {
+            Arc::make_mut(&mut self.data);
+        }
+        self
+    }
+
+    /// Checks initialization without scanning the code.
     #[inline]
     pub fn has_computed_jumpdests(&self) -> bool {
-        match &self.jumpdests {
-            Jumpdests::Ready(_) => true,
-            Jumpdests::Lazy(cell) => cell.get().is_some(),
-        }
+        self.data.jumpdests.get().is_some()
     }
 
-    /// Conservative upper bound on the JUMPDEST bitmap length in bytes without triggering lazy
-    /// computation (exact when already initialized, `ceil(len / 8)` while lazy).
+    /// Exact bitmap size when ready, otherwise the largest possible size.
     #[inline]
     pub fn jumpdests_size_bound(&self) -> usize {
-        match &self.jumpdests {
-            Jumpdests::Ready(bitmap) => bitmap.len(),
-            Jumpdests::Lazy(cell) => cell
-                .get()
-                .map_or_else(|| self.bytecode_len.div_ceil(8), |bitmap| bitmap.len()),
-        }
+        self.data
+            .jumpdests
+            .get()
+            .map_or_else(|| self.bytecode_len.div_ceil(8), |bitmap| bitmap.len())
     }
 
-    /// Extra heap overhead of the lazy `Arc<OnceLock<Arc<[u8]>>>` wrapper (0 for `Ready` codes).
-    #[inline]
-    pub fn lazy_jumpdests_wrapper_bytes(&self) -> usize {
-        match &self.jumpdests {
-            Jumpdests::Ready(_) => 0,
-            Jumpdests::Lazy(_) => 2 * size_of::<usize>() + size_of::<OnceLock<Arc<[u8]>>>(),
-        }
-    }
+    /// Shared payload and Arc counters, excluding the buffers they reference.
+    pub const DATA_BYTES: usize = 2 * size_of::<usize>() + size_of::<CodeData>();
 
     #[inline]
     pub fn code(&self) -> &[u8] {
-        self.bytecode.get(..self.bytecode_len).unwrap_or_default()
+        self.data
+            .bytecode
+            .get(..self.bytecode_len)
+            .unwrap_or_default()
     }
 
     #[inline]
     pub fn code_bytes(&self) -> Bytes {
-        self.bytecode.slice(..self.bytecode_len)
+        self.data.bytecode.slice(..self.bytecode_len)
     }
 
     #[inline]
@@ -401,7 +400,7 @@ impl Code {
     /// Use [`Code::code`] for the real, unpadded bytecode.
     #[inline]
     pub fn dispatch_buf(&self) -> &[u8] {
-        &self.bytecode
+        &self.data.bytecode
     }
 
     /// Estimates the size of the Code struct in bytes
@@ -416,10 +415,10 @@ impl Code {
     ///
     /// usize - Estimated size in bytes
     pub fn size(&self) -> usize {
-        let hash_size = size_of::<H256>();
-        let bytes_size = size_of::<Bytes>() + self.bytecode.len();
-        let bitmap_size = size_of::<Jumpdests>() + self.jumpdests_size_bound();
-        hash_size + bytes_size + bitmap_size
+        size_of::<Self>()
+            + Self::DATA_BYTES
+            + self.data.bytecode.len()
+            + self.jumpdests_size_bound()
     }
 }
 
@@ -913,10 +912,9 @@ impl Default for AccountState {
 impl Default for Code {
     fn default() -> Self {
         Self {
-            bytecode: Bytes::from_static(&[0u8; BYTECODE_PADDING]),
             bytecode_len: 0,
             hash: *EMPTY_KECCAK_HASH,
-            jumpdests: Jumpdests::Ready(empty_jumpdests()),
+            data: EMPTY_CODE.with(Arc::clone),
         }
     }
 }
@@ -1544,6 +1542,37 @@ mod test {
 
         assert!(bitmap.len() >= 8);
         assert!(bitmap.iter().all(|&byte| byte == 0));
+    }
+
+    #[test]
+    fn call_targets_share_buffers_and_pending_scans() {
+        let code = Code::from_bytecode(Bytes::from_static(&[0x60, 0x5b, 0x5b]), &NativeCrypto);
+        let lazy = code.clone().into_call_target();
+        assert!(Arc::ptr_eq(&code.data, &lazy.data));
+        assert!(lazy.is_valid_jumpdest(2));
+        let local = code.clone().into_call_target();
+        assert!(!Arc::ptr_eq(&code.data, &local.data));
+        assert_eq!(code.code().as_ptr(), local.code().as_ptr());
+        assert_eq!(code.jumpdests().as_ptr(), local.jumpdests().as_ptr());
+        assert!(!local.is_valid_jumpdest(1));
+        assert!(local.is_valid_jumpdest(2));
+    }
+
+    #[test]
+    fn recycling_shared_initcode_preserves_live_frames() {
+        let mut buffer = InitcodeBuffer::default();
+        buffer.set(&[0x60, 0x5b, 0x5b]);
+        let code = Code::from_initcode_buffer(buffer);
+        let live = code.clone();
+        let mut recycled = code.into_initcode_buffer();
+        assert!(!recycled.is_allocated());
+        recycled.set(&[0x5b]);
+        let next = Code::from_initcode_buffer(recycled);
+        assert!(next.is_valid_jumpdest(0));
+        assert_eq!(live.code(), &[0x60, 0x5b, 0x5b]);
+        assert!(!live.is_valid_jumpdest(1));
+        assert!(live.is_valid_jumpdest(2));
+        assert!(live.into_initcode_buffer().is_allocated());
     }
 
     #[test]
