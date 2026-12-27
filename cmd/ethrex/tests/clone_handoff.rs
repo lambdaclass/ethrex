@@ -76,12 +76,12 @@ async fn restored_checkpoint_fork_witness_and_streams() {
         false,
     );
     assert!(source.join("ethrexdb.code").is_file());
-    for secret in ["node.key", "jwt.hex", "LOG", "local.toml"] {
+    for secret in ["node.key", "jwt.hex", "node.log", "local.toml"] {
         fs::write(source.join(secret), b"private").unwrap();
     }
     let pack = ["clone", "pack-dir", source.to_str().unwrap(), "objects"];
     // Never publish a mixed layout or archive foreign files from the history tree.
-    for name in ["CURRENT", "chain_history/node.key"] {
+    for name in ["CURRENT", "LOG", "chain_history/node.key"] {
         let path = source.join(name);
         fs::write(&path, b"private").unwrap();
         cli(cwd, &pack, false);
@@ -184,7 +184,7 @@ async fn restored_checkpoint_fork_witness_and_streams() {
         &[&["clone", "verify-dir", "restored"][..], &anchor].concat(),
         true,
     );
-    for secret in ["node.key", "jwt.hex", "LOG", "local.toml"] {
+    for secret in ["node.key", "jwt.hex", "node.log", "local.toml"] {
         assert!(!destination.join(secret).exists());
     }
     assert_eq!(
