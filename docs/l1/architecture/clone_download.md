@@ -301,6 +301,7 @@ place and only removes the leftovers.
 | One chunk out of attempts | Stop all workers, keep the archive, explain how to resume |
 | Snapshot removed during a long download | 404 on a chunk. Re-running explains that the snapshot is gone and offers `--discard-partial` |
 | Authenticated records missing, or any mismatch with the anchor | Hash the archive again. If a chunk no longer matches, the local disk is at fault: keep the archive so that a retry repairs it. If all match, the snapshot is bad: delete the archive, say which check failed, and record the manifest as rejected so that the next run skips it |
+| Any other failure while rebuilding, such as a full disk | Keep the archive. Only errors that are certainly the snapshot's fault reject it |
 | Interrupted by a signal or crash | Destination untouched, archive kept |
 
 Connecting may take 10 s. The rate floor means a stalling server holds a worker for at most
@@ -317,11 +318,14 @@ page has exactly one owner, so a crafted tree cannot make a small file take fore
 
 A fresh pure EthrexDB store is created in `build/` and initialised from the trusted genesis.
 
-- **Headers.** Read in canonical order in batches. Each batch checks numbers, hashes and
-  parent links in parallel. Hashes are computed from the header bytes. The storage getters
-  fill a header's cached hash from the database key, so that cached value is never used. The batches must join, start at the trusted genesis hash and
-  end at `H`. A wrong header is only certain to be caught at the end of the walk, which is
-  fine because the store is private and discarded on failure.
+- **Headers.** The archive's canonical hashes are loaded into memory, 32 bytes per block, and
+  the first and last are replaced by the trusted genesis hash and `H`. Then all headers are
+  read in the order they are stored, in parallel. A header is kept if the hash computed from
+  its contents is the entry for its number, and its parent hash is the entry before that. If
+  one is kept for every number, `H` vouches for them all. Anything else in the table is
+  ignored. Looking headers up one by one gave the same guarantee but took six times longer,
+  because each lookup decodes a block of the index. The storage getters fill a header's cached
+  hash from the database key, so that cached value is never used.
 - **Bodies and receipts.** Walk down from `N` while both are present and valid. The first
   block where either is missing or invalid ends the range, and the client reports it. This
   gives an attacker nothing beyond the omission they can already cause, and one damaged old
@@ -347,10 +351,10 @@ A fresh pure EthrexDB store is created in `build/` and initialised from the trus
   checking that EthrexDB holds exactly that block and root. The store is closed and reopened
   before use, so no cached head survives.
 
-Memory stays bounded: batches have fixed sizes, no list of all hashes is kept, large contracts
-are streamed, and a key range that holds implausibly many accounts is an error instead of a
-large allocation. The set of distinct code hashes is the one structure that grows with the
-chain, about 100 MB for Mainnet.
+Memory stays bounded: batches have fixed sizes, large contracts are streamed, and a key range
+that holds implausibly many accounts is an error instead of a large allocation. Two structures
+grow with the chain: the canonical hashes, about 850 MB for Mainnet, and the set of distinct
+code hashes, about 100 MB.
 
 The result is what snap sync would have left behind at pivot `N`. That is deliberate. No
 later code path has to know that the data came from a snapshot.
@@ -376,7 +380,8 @@ once it has a network source. That is separate work.
   body, receipt; removed records; planted invalid-block, side-chain and tail records;
   external code path. Each must fail, or be absent from the result.
 - Resume after a kill at several points, and with a corrupted partial archive.
-- Forged jump destinations, a page shared by many branches, and more than a million headers.
+- Forged jump destinations, and more than a million headers. Pages shared by many branches are
+  left to the tests of EthrexDB's allocator audit.
 - End to end through a local S3-compatible server, with signed requests, followed by a real
   node that catches up from a second node over devp2p.
 - Timing on the generated chain, and on a Mainnet database when one is available.

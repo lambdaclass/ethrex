@@ -1,9 +1,48 @@
 # Ethrex Clone
 
 Clone an offline EthrexDB v6 database into a **new** local directory, or pack
-it into reusable content-addressed objects. Stop the writer before capture.
-Use a local filesystem and paths you control. This prototype does not download
-public snapshots or obtain a consensus checkpoint.
+it into reusable content-addressed objects. Or build a new datadir from a
+snapshot on an untrusted host. Stop the writer before capture. Use a local
+filesystem and paths you control.
+
+## Download a snapshot (Linux)
+
+```sh
+ethrex clone download https://snapshots.example.org/mainnet ./data/mainnet \
+  --network mainnet --beacon-url https://my-synced-beacon-node.example.org
+ethrex --network mainnet --datadir ./data --authrpc.jwtsecret jwt.hex
+```
+
+No public snapshots exist yet. The address stands for any static web host, public
+R2 or S3 bucket, or private bucket that holds `index.json` and the objects.
+
+The host is not trusted. The only trust anchor is a finalized execution block
+hash, from beacon nodes you trust (`--beacon-url`, repeatable) or from
+`--block-hash`. The beacon node must already be synced, so the one you are about
+to pair with this new node will usually not do. Clone downloads the files as raw
+material, checks every record against that hash, and builds new databases from
+them. The [design](../../docs/l1/architecture/clone_download.md) lists what is
+authenticated, what is not, and what an attacker can do.
+
+The result is what snap sync would have left behind: all headers, the state at
+the snapshot's block, and as many recent bodies and receipts as the snapshot
+holds. The command prints the first such block. The node then fetches and
+executes the missing blocks from peers by itself.
+
+Expect to need free space for a bit more than twice the snapshot. Interrupted
+downloads continue when the same command is run again. Other options: `--jobs`,
+`--max-age-days`, `--max-size-gb`, `--require-history-from`, `--manifest` and
+`--discard-partial`.
+
+For a private bucket set `ETHREX_CLONE_S3_ACCESS_KEY_ID` and
+`ETHREX_CLONE_S3_SECRET_ACCESS_KEY`, and if needed `ETHREX_CLONE_S3_SESSION_TOKEN`
+and `ETHREX_CLONE_S3_REGION` (default `auto`, as R2 expects). The address is then
+`https://<account>.r2.cloudflarestorage.com/<bucket>/<prefix>`. Read access to
+objects is enough.
+
+To publish, add `--index` to `pack-dir`. It checks what clients will import and
+lists the newest three snapshots (`--keep`) in `objects/index.json`. Upload the
+other objects first and `index.json` last, with any S3 tool.
 
 ## Local directory clone (Linux)
 
@@ -102,9 +141,10 @@ A node killed under load can fail with incomplete history. Start it on the
 source, let it reconcile, stop it cleanly, then retry. A snap-synced node whose
 earliest block was recorded wrongly fails with a missing body. It corrects this
 only after reaching the head, so run it with a consensus client until then.
-Clone does not re-execute all historical blocks, compare receipts to their
-roots, authenticate all history metadata, or independently validate every
-stored Merkle anchor. The full slab digest check runs during offline snapshot
+The directory commands do not re-execute all historical blocks, compare receipts
+to their roots, authenticate all history metadata, or independently validate every
+stored Merkle anchor. That is why they are only for captures you trust.
+`download` closes these gaps except re-execution. The full slab digest check runs during offline snapshot
 verification. Ordinary read-only mounts check the saved size and count floors.
 
 Use `--objects` and `--manifest` together for byte comparison against a
@@ -133,6 +173,7 @@ dispatcher. Live network witness acquisition and automatic store replacement
 are outside this tool.
 
 ```sh
+cargo test --locked -p ethrex --features ethrexdb --test clone_download
 cargo test --locked -p ethrex --features ethrexdb --test clone_handoff
 cargo test --locked -p ethrex-clone --features datadir
 ```
