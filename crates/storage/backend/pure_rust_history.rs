@@ -6480,15 +6480,24 @@ fn validate_pure_rust_history_dir_non_unix(
 pub(crate) fn open_pure_rust_history_read_only_view(
     datadir: &Path,
 ) -> Result<Option<Arc<dyn StorageReadView>>, StoreError> {
-    open_history_read_only_view_bounded(datadir, MAX_RECORD_VALUE_BYTES)
+    let views = open_history_read_only_views(datadir, [MAX_RECORD_VALUE_BYTES], false)?;
+    Ok(views.map(|[view]| view))
 }
 
-/// [`open_pure_rust_history_read_only_view`] that refuses to load values above a size, however
-/// many keys point to them.
-pub(crate) fn open_history_read_only_view_bounded(
+/// Views of history files that are not trusted, one per limit on the size of the values that it
+/// loads. The limit holds however many keys point to the same value.
+pub(crate) fn open_untrusted_history_views<const N: usize>(
     datadir: &Path,
-    max_value_bytes: u32,
-) -> Result<Option<Arc<dyn StorageReadView>>, StoreError> {
+    max_value_bytes: [u32; N],
+) -> Result<Option<[Arc<dyn StorageReadView>; N]>, StoreError> {
+    open_history_read_only_views(datadir, max_value_bytes, true)
+}
+
+fn open_history_read_only_views<const N: usize>(
+    datadir: &Path,
+    max_value_bytes: [u32; N],
+    strict: bool,
+) -> Result<Option<[Arc<dyn StorageReadView>; N]>, StoreError> {
     let history_dir = datadir.join(CHAIN_HISTORY_SUBDIR);
     let history_dir_handle = match fs::symlink_metadata(&history_dir) {
         Ok(meta) => {
@@ -6518,17 +6527,18 @@ pub(crate) fn open_history_read_only_view_bounded(
             continue;
         }
         let (index, _) = attempt?;
-        let mut pool = SegmentReaderPool::new(history_dir_handle.clone(), MIN_VALUE_CACHE_BYTES);
-        pool.max_value_bytes = max_value_bytes.min(MAX_RECORD_VALUE_BYTES);
-        let sst_pool = Arc::new(SstReaderPool::new(
-            history_dir_handle,
-            MIN_VALUE_CACHE_BYTES,
-        ));
-        return Ok(Some(Arc::new(PureRustReadView {
-            owner: None,
-            segments: Arc::new(pool),
-            ssts: sst_pool,
-            snapshot: index,
+        let sst_pool = SstReaderPool::new(history_dir_handle.clone(), MIN_VALUE_CACHE_BYTES);
+        let sst_pool = Arc::new(if strict { sst_pool.strict() } else { sst_pool });
+        return Ok(Some(max_value_bytes.map(|limit| {
+            let mut pool =
+                SegmentReaderPool::new(history_dir_handle.clone(), MIN_VALUE_CACHE_BYTES);
+            pool.max_value_bytes = limit.min(MAX_RECORD_VALUE_BYTES);
+            Arc::new(PureRustReadView {
+                owner: None,
+                segments: Arc::new(pool),
+                ssts: Arc::clone(&sst_pool),
+                snapshot: index.clone(),
+            }) as Arc<dyn StorageReadView>
         })));
     }
     Err(StoreError::Custom(format!(
