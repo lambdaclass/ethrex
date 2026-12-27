@@ -322,7 +322,7 @@ pub trait TipStateReader: Send + Sync {
     }
 }
 
-/// [`TipStateReader`] adapter directly over Ethrex's live [`Store`] (`EthrexDB v6` or `RocksDB`),
+/// [`TipStateReader`] adapter directly over Ethrex's live [`Store`] (`EthrexDB v6`),
 /// atomically pinned to one consistent `(tip_block_number, tip_block_hash, tip_state_root)` snapshot.
 #[derive(Clone)]
 pub struct EthrexStoreTipReader {

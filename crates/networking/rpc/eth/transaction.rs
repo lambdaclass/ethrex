@@ -1402,6 +1402,7 @@ pub(crate) fn simulate_tx_with_overrides(
     // ancestor walks resolve against actual chain state. The EVM env is built
     // from the SYNTHETIC header so number/timestamp/etc. reflect the override.
     let inner = StoreVmDatabase::new_with_state_view_ref(storage, real_header)?;
+    inner.warm_call_accounts([transaction]);
     simulate_tx_with_db(
         transaction,
         real_header,

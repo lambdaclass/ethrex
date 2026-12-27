@@ -61,6 +61,7 @@ use tracing::{debug, error, info, warn};
 use super::l1_advancer::{NativeL1AdvancerError, processed_l1_messages};
 use super::settlement::{advance_regular_gas, advance_tx_size, can_settle, execute_input};
 use super::types::L1Message;
+use crate::sequencer::speculative_block::SpeculativeBlock;
 
 /// Fixed gas the relayer tx reserves for `processL1Message`'s own body (nonce
 /// check, Merkle-proof verification, value transfer, event) on top of its calldata
@@ -292,6 +293,13 @@ pub enum NativeBlockProducerError {
     Evm(#[from] ethrex_vm::EvmError),
     #[error("VM error: {0}")]
     Vm(String),
+    #[error(
+        "{cause}. The block could not be taken back either, so no other block can be produced until the node restarts: {rollback}"
+    )]
+    UnpublishedBlockNotRolledBack {
+        cause: Box<NativeBlockProducerError>,
+        rollback: StoreError,
+    },
     #[error("parent header not found in store")]
     MissingParentHeader,
     #[error("canonical block {0} not found in store")]
@@ -422,14 +430,6 @@ impl NativeBlockProducer {
         let block_hash = block.hash();
         let transactions_count = block.body.transactions.len();
         let gas_used = built.context.cumulative_gas_spent;
-        if self.store.is_inline_merkle_v2() {
-            return Err(NativeBlockProducerError::Store(
-                ethrex_storage::error::StoreError::Custom(
-                    "NativeBlockProducer requires MPT state trie storage; EthrexDB hybrid backend is currently supported for L1 nodes only"
-                        .to_string(),
-                ),
-            ));
-        }
 
         // 8.-11. Store the block, make it canonical and take what it has off the queues.
         self.publish_block(built).await?;
@@ -534,7 +534,7 @@ impl NativeBlockProducer {
         account_updates: &[AccountUpdate],
         receipts: Vec<Receipt>,
     ) -> Result<(), NativeBlockProducerError> {
-        let block_number = block.header.number;
+        let header = block.header.clone();
         let block_hash = block.hash();
         let execution_result = BlockExecutionResult {
             receipts,
@@ -544,55 +544,23 @@ impl NativeBlockProducer {
             tx_gas_breakdowns: Vec::new(),
             precomputed_receipts_root_and_bloom: None,
         };
-        let block_state_root = block.header.state_root;
         let v2_gen_before = self.store.inline_merkle_v2_generation();
         self.blockchain
             .apply_and_store_block(block, account_updates, execution_result)?;
 
-        struct V2SpeculativePublishGuard<'a> {
-            store: &'a Store,
-            v2_gen_before: u64,
-            block_number: u64,
-            block_hash: H256,
-            block_state_root: H256,
-            disarmed: bool,
+        let speculative_block = SpeculativeBlock::new(&self.store, v2_gen_before, &header);
+        if let Err(cause) =
+            apply_fork_choice(&self.store, block_hash, block_hash, block_hash, None).await
+        {
+            return Err(match speculative_block.roll_back() {
+                Ok(()) => cause.into(),
+                Err(rollback) => NativeBlockProducerError::UnpublishedBlockNotRolledBack {
+                    cause: Box::new(cause.into()),
+                    rollback,
+                },
+            });
         }
-        impl Drop for V2SpeculativePublishGuard<'_> {
-            fn drop(&mut self) {
-                if self.disarmed || !self.store.is_inline_merkle_v2() {
-                    return;
-                }
-                if self
-                    .store
-                    .get_canonical_block_hash_sync(self.block_number)
-                    .ok()
-                    .flatten()
-                    == Some(self.block_hash)
-                {
-                    return;
-                }
-                if let Ok(_v2_guard) = self.store.lock_v2_branch_mutation()
-                    && self.store.inline_merkle_v2_generation() == self.v2_gen_before
-                {
-                    let _ = self.store.rollback_inline_merkle_v2_if_head(
-                        self.block_number,
-                        self.block_hash,
-                        self.block_state_root,
-                    );
-                }
-            }
-        }
-        let mut v2_publish_guard = V2SpeculativePublishGuard {
-            store: &self.store,
-            v2_gen_before,
-            block_number,
-            block_hash,
-            block_state_root,
-            disarmed: false,
-        };
-
-        apply_fork_choice(&self.store, block_hash, block_hash, block_hash, None).await?;
-        v2_publish_guard.disarmed = true;
+        speculative_block.published();
         Ok(())
     }
 
@@ -3156,7 +3124,8 @@ mod tests {
         let genesis = native_genesis(vec![]);
         let dir = tempfile::tempdir().unwrap();
         let start = async || {
-            let mut store = Store::new(dir.path().join("chain"), EngineType::RocksDB).unwrap();
+            let mut store =
+                Store::new(dir.path().join("chain"), EngineType::EthrexDbPureRust).unwrap();
             store.add_initial_state(genesis.clone()).await.unwrap();
             let rollup_store =
                 StoreRollup::new(&dir.path().join("rollup"), EngineTypeRollup::SQL).unwrap();

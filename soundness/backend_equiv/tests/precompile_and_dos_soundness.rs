@@ -20,7 +20,7 @@
 //!      - Exact `gas_used` vs `gas_used - 1` OOG boundary on cold LEVM, `revm`, AND warm `PrecompileCache` (proving a cached entry NEVER bypasses an OOG check!).
 //!
 //! 2. **`p0c3_precompile_call_modes_and_eip7702_edge_cases_vs_revm`**:
-//!    - Full-block differential test (`EthrexDbHybrid` v6 + `FlatStateCache` + `PrecompileCache` + Warmer == cold sequential `RocksDB` == `revm 43.0.3`) across BOTH `Prague` and `Osaka`:
+//!    - Full-block differential test (`EthrexDbHybrid` v6 + `FlatStateCache` + `PrecompileCache` + Warmer == cold sequential `in-memory MPT` == `revm 43.0.3`) across BOTH `Prague` and `Osaka`:
 //!      - `CALL(value=0)`, `CALL(value>0)` to succeeding precompile (balance credited) AND halting precompile (value transfer rolled back!), `STATICCALL`, and `DELEGATECALL` to precompiles.
 //!      - EIP-7702 authority edge cases (locking down the `test_set_code_to_non_empty_storage` Prague audit):
 //!        - Authority with non-empty storage + `nonce == 1` (`test_set_code_to_non_empty_storage_non_zero_nonce`)
@@ -37,7 +37,7 @@
 //!      - 4,000× `LOG4` bloom-saturation bomb (verified via `receipt.logs.len() == 4000`)
 //!      - 100-tuple EIP-7702 authorization-list bomb (all 50 authorities verified!)
 //!      - 2,400-call `PrecompileCache`-flooding + `>4096 B` oversized-input bomb
-//!    - Wrapped in a hard OS watchdog thread (`90s`, plus `timeout --kill-after=10s 180s` in `soundness/Makefile`) to guarantee termination on any hang, and verifies ZERO panics, ZERO stack overflow, and bit-for-bit parity (`state_root`, `verify_inline_merkle_v2`, `receipts_root`, `logs_bloom`, `gas_used`, receipts, independent naive MPT) across `EthrexDbHybrid` v6 and cold sequential `RocksDB`.
+//!    - Wrapped in a hard OS watchdog thread (`90s`, plus `timeout --kill-after=10s 180s` in `soundness/Makefile`) to guarantee termination on any hang, and verifies ZERO panics, ZERO stack overflow, and bit-for-bit parity (`state_root`, `verify_inline_merkle_v2`, `receipts_root`, `logs_bloom`, `gas_used`, receipts, independent naive MPT) across `EthrexDbHybrid` v6 and cold sequential `in-memory MPT`.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -1805,7 +1805,7 @@ fn p0c3_all_18_precompiles_differential_vs_revm_and_cache_parity() {
 // ============================================================================
 // TEST 2: Precompile Call Modes (CALL value=0 / value>0 / halt rollback / STATICCALL / DELEGATECALL)
 //         + EIP-7702 Authority Edge Cases (Non-empty storage, non-existent, funded, duplicate, 2-hop chain)
-//         Full-block differential parity: EthrexDB v6 == Cold Serial RocksDB == revm 43.0.3!
+//         Full-block differential parity: EthrexDB v6 == Cold Serial in-memory MPT == revm 43.0.3!
 // ============================================================================
 
 /// Contract at `CALL_MODES_CONTRACT_ADDR` (funded with 1 ETH in genesis):
@@ -1906,7 +1906,7 @@ fn eip7702_sstore_inc_code() -> Bytes {
 
 fn small_store_config() -> StoreConfig {
     StoreConfig {
-        rocksdb_block_cache_size: 32 * 1024 * 1024,
+        history_cache_size: 32 * 1024 * 1024,
         ..Default::default()
     }
 }
@@ -1937,9 +1937,9 @@ fn assert_no_external_storage_path_overrides() {
     }
 }
 
-fn open_rocksdb_cold_store(path: &Path) -> Store {
-    Store::new_with_config(path, EngineType::RocksDB, small_store_config())
-        .unwrap_or_else(|e| panic!("open RocksDB at {}: {e}", path.display()))
+fn open_memory_cold_store(path: &Path) -> Store {
+    Store::new_with_config(path, EngineType::InMemory, small_store_config())
+        .unwrap_or_else(|e| panic!("open in-memory MPT at {}: {e}", path.display()))
 }
 
 fn open_ethrexdb_store(path: &Path) -> (Store, Arc<EthrexDbHybridBackend>) {
@@ -2277,7 +2277,7 @@ async fn p0c3_precompile_call_modes_and_eip7702_edge_cases_vs_revm() {
         );
 
         let builder_dir = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
-        let mut builder_store = open_rocksdb_cold_store(builder_dir.path());
+        let mut builder_store = open_memory_cold_store(builder_dir.path());
         builder_store
             .add_initial_state(genesis.clone())
             .await
@@ -2419,7 +2419,7 @@ async fn p0c3_precompile_call_modes_and_eip7702_edge_cases_vs_revm() {
             }
         }
 
-        // Run Path A (EthrexDB v6 optimized), Path B (cold sequential RocksDB), and Path C (revm 43.0.3)!
+        // Run Path A (EthrexDB v6 optimized), Path B (cold sequential in-memory MPT), and Path C (revm 43.0.3)!
         let edb_dir = tempfile::tempdir().unwrap_or_else(|e| panic!("edb tempdir: {e}"));
         let (mut edb_store, _edb_backend) = open_ethrexdb_store(edb_dir.path());
         edb_store
@@ -2428,13 +2428,14 @@ async fn p0c3_precompile_call_modes_and_eip7702_edge_cases_vs_revm() {
             .unwrap_or_else(|e| panic!("{fork_label} edb genesis: {e}"));
         let edb_bc = build_optimized_blockchain(edb_store.clone());
 
-        let rocks_dir = tempfile::tempdir().unwrap_or_else(|e| panic!("rocks tempdir: {e}"));
-        let mut rocks_store = open_rocksdb_cold_store(rocks_dir.path());
-        rocks_store
+        let serial_mpt_dir =
+            tempfile::tempdir().unwrap_or_else(|e| panic!("serial_mpt tempdir: {e}"));
+        let mut serial_mpt_store = open_memory_cold_store(serial_mpt_dir.path());
+        serial_mpt_store
             .add_initial_state(genesis.clone())
             .await
-            .unwrap_or_else(|e| panic!("{fork_label} rocks genesis: {e}"));
-        let rocks_bc = build_cold_serial_blockchain(rocks_store.clone());
+            .unwrap_or_else(|e| panic!("{fork_label} serial_mpt genesis: {e}"));
+        let serial_mpt_bc = build_cold_serial_blockchain(serial_mpt_store.clone());
 
         edb_bc
             .add_block_pipeline(decode_fresh_block(&block), None)
@@ -2446,12 +2447,12 @@ async fn p0c3_precompile_call_modes_and_eip7702_edge_cases_vs_revm() {
         assert_eq!(edb_bc.flat_state_cache().tip(), Some(block.hash()));
         assert_ethrexdb_code_slab_attached(fork_label, edb_dir.path(), &edb_store);
 
-        rocks_bc
+        serial_mpt_bc
             .add_block(decode_fresh_block(&block))
-            .unwrap_or_else(|e| panic!("{fork_label} rocks add_block: {e}"));
-        apply_fork_choice_with_deep_reorg(&rocks_bc, block.hash(), genesis_hash, genesis_hash)
+            .unwrap_or_else(|e| panic!("{fork_label} serial_mpt add_block: {e}"));
+        apply_fork_choice_with_deep_reorg(&serial_mpt_bc, block.hash(), genesis_hash, genesis_hash)
             .await
-            .unwrap_or_else(|e| panic!("{fork_label} rocks FCU: {e}"));
+            .unwrap_or_else(|e| panic!("{fork_label} serial_mpt FCU: {e}"));
 
         let (revm_tx_res, revm_accts, revm_slots) = execute_single_block_in_revm(
             &genesis,
@@ -2465,11 +2466,11 @@ async fn p0c3_precompile_call_modes_and_eip7702_edge_cases_vs_revm() {
             .get_receipts_for_block(&block.hash())
             .await
             .unwrap_or_else(|e| panic!("{fork_label} edb receipts: {e}"));
-        let rocks_receipts = rocks_store
+        let serial_mpt_receipts = serial_mpt_store
             .get_receipts_for_block(&block.hash())
             .await
-            .unwrap_or_else(|e| panic!("{fork_label} rocks receipts: {e}"));
-        assert_eq!(edb_receipts, rocks_receipts);
+            .unwrap_or_else(|e| panic!("{fork_label} serial_mpt receipts: {e}"));
+        assert_eq!(edb_receipts, serial_mpt_receipts);
         assert_eq!(
             edb_receipts.len(),
             6,
@@ -2521,19 +2522,19 @@ async fn p0c3_precompile_call_modes_and_eip7702_edge_cases_vs_revm() {
             }
         }
 
-        // Exact watched account & storage parity across EthrexDB == RocksDB == revm!
+        // Exact watched account & storage parity across EthrexDB == in-memory MPT == revm!
         for &addr in &watched_accounts {
             let edb_acct = edb_store
                 .get_account_info(1, addr)
                 .await
                 .unwrap_or_else(|e| panic!("{fork_label} edb acct {addr:#x}: {e}"));
-            let rocks_acct = rocks_store
+            let serial_mpt_acct = serial_mpt_store
                 .get_account_info(1, addr)
                 .await
-                .unwrap_or_else(|e| panic!("{fork_label} rocks acct {addr:#x}: {e}"));
+                .unwrap_or_else(|e| panic!("{fork_label} serial_mpt acct {addr:#x}: {e}"));
             assert_eq!(
-                edb_acct, rocks_acct,
-                "[{fork_label}] edb != rocks for {addr:#x}"
+                edb_acct, serial_mpt_acct,
+                "[{fork_label}] edb != serial_mpt for {addr:#x}"
             );
             let edb_tuple = edb_acct.map(|a: AccountInfo| (a.nonce, a.balance, a.code_hash));
             assert_eq!(
@@ -2546,13 +2547,13 @@ async fn p0c3_precompile_call_modes_and_eip7702_edge_cases_vs_revm() {
                 .get_storage_at(1, addr, slot)
                 .unwrap_or_else(|e| panic!("{fork_label} edb slot: {e}"))
                 .unwrap_or_default();
-            let rocks_v = rocks_store
+            let serial_mpt_v = serial_mpt_store
                 .get_storage_at(1, addr, slot)
-                .unwrap_or_else(|e| panic!("{fork_label} rocks slot: {e}"))
+                .unwrap_or_else(|e| panic!("{fork_label} serial_mpt slot: {e}"))
                 .unwrap_or_default();
             assert_eq!(
-                edb_v, rocks_v,
-                "[{fork_label}] edb != rocks slot ({addr:#x}, {slot:#x})"
+                edb_v, serial_mpt_v,
+                "[{fork_label}] edb != serial_mpt slot ({addr:#x}, {slot:#x})"
             );
             assert_eq!(
                 edb_v,
@@ -2636,7 +2637,7 @@ async fn p0c3_precompile_call_modes_and_eip7702_edge_cases_vs_revm() {
             U256::zero()
         );
 
-        // Explicit EthrexDB v6 checkpoint + inline-Merkle root verification + independent RocksDB MPT reconstruction!
+        // Explicit EthrexDB v6 checkpoint + inline-Merkle root verification + independent in-memory MPT MPT reconstruction!
         edb_store
             .checkpoint_inline_merkle_v2_through(block.hash())
             .unwrap_or_else(|e| panic!("{fork_label} edb checkpoint: {e}"));
@@ -2648,7 +2649,7 @@ async fn p0c3_precompile_call_modes_and_eip7702_edge_cases_vs_revm() {
             "[{fork_label}] EthrexDB v6 inline-Merkle root diverged from block state_root!"
         );
         let (reconstructed, _, _) =
-            independently_reconstruct_state_root(&rocks_store, block.header.state_root);
+            independently_reconstruct_state_root(&serial_mpt_store, block.header.state_root);
         assert_eq!(reconstructed, block.header.state_root);
     }
 }
@@ -3078,7 +3079,7 @@ async fn run_p1s3_adversarial_dos_blocks() {
 
     // Build 2 heavy >=36M-gas-limit adversarial Osaka blocks using an isolated reference builder.
     let builder_dir = tempfile::tempdir().unwrap_or_else(|e| panic!("builder tempdir: {e}"));
-    let mut builder_store = open_rocksdb_cold_store(builder_dir.path());
+    let mut builder_store = open_memory_cold_store(builder_dir.path());
     builder_store
         .add_initial_state(genesis.clone())
         .await
@@ -3243,7 +3244,7 @@ async fn run_p1s3_adversarial_dos_blocks() {
         b2.header.gas_used
     );
 
-    // Execute BOTH adversarial blocks on EthrexDB v6 (optimized pipeline) AND cold sequential RocksDB!
+    // Execute BOTH adversarial blocks on EthrexDB v6 (optimized pipeline) AND cold sequential in-memory MPT!
     let edb_dir = tempfile::tempdir().unwrap_or_else(|e| panic!("dos edb tempdir: {e}"));
     let (mut edb_store, _edb_backend) = open_ethrexdb_store(edb_dir.path());
     edb_store
@@ -3252,13 +3253,14 @@ async fn run_p1s3_adversarial_dos_blocks() {
         .unwrap_or_else(|e| panic!("dos edb genesis: {e}"));
     let edb_bc = Arc::new(build_optimized_blockchain(edb_store.clone()));
 
-    let rocks_dir = tempfile::tempdir().unwrap_or_else(|e| panic!("dos rocks tempdir: {e}"));
-    let mut rocks_store = open_rocksdb_cold_store(rocks_dir.path());
-    rocks_store
+    let serial_mpt_dir =
+        tempfile::tempdir().unwrap_or_else(|e| panic!("dos serial_mpt tempdir: {e}"));
+    let mut serial_mpt_store = open_memory_cold_store(serial_mpt_dir.path());
+    serial_mpt_store
         .add_initial_state(genesis.clone())
         .await
-        .unwrap_or_else(|e| panic!("dos rocks genesis: {e}"));
-    let rocks_bc = Arc::new(build_cold_serial_blockchain(rocks_store.clone()));
+        .unwrap_or_else(|e| panic!("dos serial_mpt genesis: {e}"));
+    let serial_mpt_bc = Arc::new(build_cold_serial_blockchain(serial_mpt_store.clone()));
 
     let mut exec_only_elapsed = Duration::ZERO;
     let mut parent = genesis_hash;
@@ -3284,18 +3286,18 @@ async fn run_p1s3_adversarial_dos_blocks() {
         assert_eq!(edb_bc.flat_state_cache().tip(), Some(blk.hash()));
 
         {
-            let bc = rocks_bc.clone();
+            let bc = serial_mpt_bc.clone();
             let fresh = decode_fresh_block(blk);
             tokio::task::spawn_blocking(move || {
                 bc.add_block(fresh)
-                    .unwrap_or_else(|e| panic!("dos rocks B{block_num}: {e}"));
+                    .unwrap_or_else(|e| panic!("dos serial_mpt B{block_num}: {e}"));
             })
             .await
-            .unwrap_or_else(|e| panic!("dos rocks join B{block_num}: {e}"));
+            .unwrap_or_else(|e| panic!("dos serial_mpt join B{block_num}: {e}"));
         }
-        apply_fork_choice_with_deep_reorg(&rocks_bc, blk.hash(), parent, genesis_hash)
+        apply_fork_choice_with_deep_reorg(&serial_mpt_bc, blk.hash(), parent, genesis_hash)
             .await
-            .unwrap_or_else(|e| panic!("dos rocks FCU B{block_num}: {e}"));
+            .unwrap_or_else(|e| panic!("dos serial_mpt FCU B{block_num}: {e}"));
         exec_only_elapsed += import_start.elapsed();
 
         // Explicit EthrexDB v6 durable checkpoint + inline-Merkle root verification!
@@ -3314,10 +3316,10 @@ async fn run_p1s3_adversarial_dos_blocks() {
             .get_block_header(block_num)
             .unwrap_or_else(|e| panic!("edb hdr: {e}"))
             .unwrap_or_else(|| panic!("missing edb hdr"));
-        let rocks_hdr = rocks_store
+        let serial_mpt_hdr = serial_mpt_store
             .get_block_header(block_num)
-            .unwrap_or_else(|e| panic!("rocks hdr: {e}"))
-            .unwrap_or_else(|| panic!("missing rocks hdr"));
+            .unwrap_or_else(|e| panic!("serial_mpt hdr: {e}"))
+            .unwrap_or_else(|| panic!("missing serial_mpt hdr"));
         let edb_digest = DosBlockDigest {
             block_hash: edb_hdr.hash(),
             state_root: edb_hdr.state_root,
@@ -3329,20 +3331,20 @@ async fn run_p1s3_adversarial_dos_blocks() {
                 .await
                 .unwrap_or_else(|e| panic!("edb receipts: {e}")),
         };
-        let rocks_digest = DosBlockDigest {
-            block_hash: rocks_hdr.hash(),
-            state_root: rocks_hdr.state_root,
-            receipts_root: rocks_hdr.receipts_root,
-            logs_bloom: rocks_hdr.logs_bloom,
-            gas_used: rocks_hdr.gas_used,
-            receipts: rocks_store
-                .get_receipts_for_block(&rocks_hdr.hash())
+        let serial_mpt_digest = DosBlockDigest {
+            block_hash: serial_mpt_hdr.hash(),
+            state_root: serial_mpt_hdr.state_root,
+            receipts_root: serial_mpt_hdr.receipts_root,
+            logs_bloom: serial_mpt_hdr.logs_bloom,
+            gas_used: serial_mpt_hdr.gas_used,
+            receipts: serial_mpt_store
+                .get_receipts_for_block(&serial_mpt_hdr.hash())
                 .await
-                .unwrap_or_else(|e| panic!("rocks receipts: {e}")),
+                .unwrap_or_else(|e| panic!("serial_mpt receipts: {e}")),
         };
         assert_eq!(
-            edb_digest, rocks_digest,
-            "DoS block B{block_num}: EthrexDB != RocksDB consensus divergence!"
+            edb_digest, serial_mpt_digest,
+            "DoS block B{block_num}: EthrexDB != in-memory MPT consensus divergence!"
         );
         assert_eq!(
             edb_digest.receipts.len(),
@@ -3360,7 +3362,7 @@ async fn run_p1s3_adversarial_dos_blocks() {
         }
 
         let (reconstructed, _, _) =
-            independently_reconstruct_state_root(&rocks_store, blk.header.state_root);
+            independently_reconstruct_state_root(&serial_mpt_store, blk.header.state_root);
         assert_eq!(reconstructed, blk.header.state_root);
         parent = blk.hash();
     }
@@ -3414,19 +3416,19 @@ async fn run_p1s3_adversarial_dos_blocks() {
         "Deep CALL bomb must reach >= 400 nested frames (EIP-150 gas-bounded ceiling under 12M gas) without stack overflow, got {max_call_depth}"
     );
     // Verify the 150-slot SSTORE create/modify/wipe churn loop actually completed and wiped all 150 slots
-    // in BOTH EthrexDB and RocksDB!
+    // in BOTH EthrexDB and in-memory MPT!
     let edb_churn_done = edb_store
         .get_storage_at(2, DEEP_CALL_SSTORE_BOMB_ADDR, H256::from_low_u64_be(1))
         .unwrap_or_else(|e| panic!("edb read churn_done: {e}"))
         .unwrap_or_default();
-    let rocks_churn_done = rocks_store
+    let serial_mpt_churn_done = serial_mpt_store
         .get_storage_at(2, DEEP_CALL_SSTORE_BOMB_ADDR, H256::from_low_u64_be(1))
-        .unwrap_or_else(|e| panic!("rocks read churn_done: {e}"))
+        .unwrap_or_else(|e| panic!("serial_mpt read churn_done: {e}"))
         .unwrap_or_default();
     assert_eq!(
-        (edb_churn_done, rocks_churn_done),
+        (edb_churn_done, serial_mpt_churn_done),
         (U256::from(150u64), U256::from(150u64)),
-        "Deep CALL + SSTORE bomb must complete all 150 SSTORE create/modify/wipe churn iterations in both EthrexDB and RocksDB"
+        "Deep CALL + SSTORE bomb must complete all 150 SSTORE create/modify/wipe churn iterations in both EthrexDB and in-memory MPT"
     );
     for slot_i in 10u64..160u64 {
         let key = H256::from_low_u64_be(slot_i);
@@ -3434,14 +3436,14 @@ async fn run_p1s3_adversarial_dos_blocks() {
             .get_storage_at(2, DEEP_CALL_SSTORE_BOMB_ADDR, key)
             .unwrap_or_else(|e| panic!("edb read churn slot {slot_i}: {e}"))
             .unwrap_or_default();
-        let rocks_v = rocks_store
+        let serial_mpt_v = serial_mpt_store
             .get_storage_at(2, DEEP_CALL_SSTORE_BOMB_ADDR, key)
-            .unwrap_or_else(|e| panic!("rocks read churn slot {slot_i}: {e}"))
+            .unwrap_or_else(|e| panic!("serial_mpt read churn slot {slot_i}: {e}"))
             .unwrap_or_default();
         assert_eq!(
-            (edb_v, rocks_v),
+            (edb_v, serial_mpt_v),
             (U256::zero(), U256::zero()),
-            "churned slot {slot_i} must be wiped to 0 in both EthrexDB and RocksDB"
+            "churned slot {slot_i} must be wiped to 0 in both EthrexDB and in-memory MPT"
         );
     }
     // Exact receipt log count proof: 4,000 genuine LOG4 events in B2 tx 0 receipt!

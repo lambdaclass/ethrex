@@ -8,7 +8,7 @@
 //! (bit rot, a bad compaction), because it recomputes from what is actually on
 //! disk right now.
 //!
-//! RocksDB is single-process, so point this at a snapshot (a hard-link copy of a
+//! A running writer holds an exclusive lock, so point this at a snapshot (a hard-link copy of a
 //! cleanly-stopped datadir) rather than at a live node's directory.
 
 use std::sync::{
@@ -50,7 +50,7 @@ struct Counts {
 #[tokio::main]
 async fn main() {
     let args = Args::parse();
-    let store = Store::new(&args.datadir, EngineType::RocksDB).expect("open store");
+    let store = Store::new(&args.datadir, EngineType::EthrexDbPureRust).expect("open store");
     let counts = Arc::new(Counts::default());
     let total = args.last - args.first + 1;
     let started = Instant::now();

@@ -29,12 +29,8 @@ use ethrex_common::{
     },
 };
 use ethrex_l2_rpc::signer::{LocalSigner, Signable, Signer};
-use ethrex_storage::{EngineType, Store};
-// Only the `rocksdb`-gated tests below reference the commit threshold; the InMemory
-// backend does not use it. Keep the import on the same cfg as its call sites so a
-// build without `rocksdb` does not leave it unused.
-#[cfg(feature = "rocksdb")]
 use ethrex_storage::DB_COMMIT_THRESHOLD;
+use ethrex_storage::{EngineType, Store};
 use secp256k1::SecretKey;
 
 /// Test private key from fixtures/keys/private_keys_tests.txt.
@@ -186,10 +182,13 @@ async fn non_canonical_blocks_do_not_prune_genesis() {
     );
 }
 
-/// Best-effort removal of a test RocksDB directory (ignores absence / transient locks).
-#[cfg(feature = "rocksdb")]
-fn remove_test_db(path: &str) {
-    let _ = std::fs::remove_dir_all(path);
+// The layered MPT commit gate is independent of native EthrexDB's checkpoint policy.
+fn layered_store() -> Store {
+    let store = Store::new("", EngineType::InMemory).expect("MPT store");
+    store
+        .set_commit_threshold_for_test(DB_COMMIT_THRESHOLD)
+        .expect("production commit threshold");
+    store
 }
 
 /// Commit-on-forkchoice regression (hive devp2p `snap`/`AccountRange` Test 11).
@@ -206,10 +205,6 @@ fn remove_test_db(path: &str) {
 /// fix that advances `safe_commit_root` and pokes the worker to flush the backlog up to
 /// `head - 128`, advancing the disk past genesis so the genesis root is no longer
 /// serveable, while recent (head) state stays available.
-///
-/// RocksDB-only: it is the backend that uses `DB_COMMIT_THRESHOLD` (128); the InMemory
-/// backend's threshold is 10000, too high to reach the commit branch with this few blocks.
-#[cfg(feature = "rocksdb")]
 #[tokio::test]
 async fn forkchoice_flushes_committable_backlog_and_prunes_genesis() {
     // Strictly greater than DB_COMMIT_THRESHOLD (128) so the canonical block at
@@ -220,11 +215,8 @@ async fn forkchoice_flushes_committable_backlog_and_prunes_genesis() {
     let sender = sender_from_key(&sk);
     let signer: Signer = LocalSigner::new(sk).into();
 
-    let path = format!("commit-flush-test-db-{:x}", H256::random());
-    remove_test_db(&path); // clean any stale dir from a previous failed run
-
     let (genesis, chain_id) = load_funded_genesis(sender);
-    let mut store = Store::new(&path, EngineType::RocksDB).expect("Failed to build RocksDB store");
+    let mut store = layered_store();
     store
         .add_initial_state(genesis)
         .await
@@ -309,7 +301,6 @@ async fn forkchoice_flushes_committable_backlog_and_prunes_genesis() {
 
     drop(blockchain);
     drop(store);
-    remove_test_db(&path);
 }
 
 /// Regression (OOM): startup state regeneration, full-sync block-by-block, and block
@@ -332,10 +323,6 @@ async fn forkchoice_flushes_committable_backlog_and_prunes_genesis() {
 ///       memory and serve CORRECT historical state — a balance query at a mid-window root
 ///       returns that block's value, not the latest/disk root's (the historical-window
 ///       clobber the retained window guards against).
-///
-/// RocksDB-only: it is the backend whose disk commit path-clobbers older roots, which is
-/// what makes (a)'s `has_state_root(genesis) == false` load-bearing.
-#[cfg(feature = "rocksdb")]
 #[tokio::test]
 async fn bounded_reexec_without_fcu_bounds_memory_and_serves_window() {
     // Comfortably above DB_COMMIT_THRESHOLD (128) so the depth gate fires, the flush
@@ -347,12 +334,9 @@ async fn bounded_reexec_without_fcu_bounds_memory_and_serves_window() {
     let signer: Signer = LocalSigner::new(sk).into();
     let recipient = Address::from_low_u64_be(0xBEEF); // transfer_tx sends 1 wei/block here
 
-    let path = format!("bounded-reexec-test-db-{:x}", H256::random());
-    remove_test_db(&path); // clean any stale dir from a previous failed run
-
     let (genesis, chain_id) = load_funded_genesis(sender);
 
-    // Pre-build the 135-block chain on an in-memory store so the RocksDB replay below
+    // Pre-build the 135-block chain on an in-memory store so the bounded replay below
     // matches real `regenerate_head_state` / `run_blocks_pipeline` / `import` (replaying
     // existing blocks without calling `add_transaction_to_pool` against genesis after the
     // depth gate intentionally prunes genesis state off disk).
@@ -379,7 +363,7 @@ async fn bounded_reexec_without_fcu_bounds_memory_and_serves_window() {
     drop(builder_blockchain);
     drop(builder_store);
 
-    let mut store = Store::new(&path, EngineType::RocksDB).expect("Failed to build RocksDB store");
+    let mut store = layered_store();
     store
         .add_initial_state(genesis)
         .await
@@ -478,5 +462,4 @@ async fn bounded_reexec_without_fcu_bounds_memory_and_serves_window() {
 
     drop(blockchain);
     drop(store);
-    remove_test_db(&path);
 }

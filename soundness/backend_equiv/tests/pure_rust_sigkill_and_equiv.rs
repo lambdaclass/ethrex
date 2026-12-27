@@ -3,9 +3,9 @@
 //! Wave A Stage 3b — Pure-Rust `EngineType::EthrexDbPureRust` Three-Way Differential Equivalence,
 //! Real OS `SIGKILL` & Failpoint Crash-Recovery, and Disk-Backed SST Archival Checkpoint Soundness.
 //!
-//! Proves zero-RocksDB consensus and crash-recovery parity across:
-//!   1. `pure_rust_three_way_metamorphic_equiv_vs_rocksdb_and_hybrid`:
-//!      Bit-for-bit equivalence across `RocksDB`, `EthrexDbHybrid`, and `EthrexDbPureRust`
+//! Checks consensus and recovery against an independent in-memory MPT:
+//!   1. `pure_rust_metamorphic_equiv_vs_memory_and_compatibility_alias`:
+//!      Bit-for-bit equivalence across `in-memory MPT`, `EthrexDbHybrid`, and `EthrexDbPureRust`
 //!      (including `SSTORE`, `CREATE` + `CodeSlab`, `EIP-7702`, EIP-6780 `SELFDESTRUCT`,
 //!      withdrawals, live multi-block reorg `A1->A2` -> `B1->B2->B3`, cold reopen,
 //!      and stateless witness validation) with zero RocksDB artifacts on disk.
@@ -15,7 +15,7 @@
 //!      `BlockDataBeforeWrite` mid-commit failpoint `SIGABRT` (`signal 6`), and deterministic
 //!      `ForkchoiceBeforeWrite` mid-reorg failpoint `SIGABRT` (`signal 6`), proving Two-DB
 //!      reconciliation, `verify_inline_merkle_v2()`, `inspect_pure_rust_history_readonly()`, zero
-//!      RocksDB files, and bit-identical convergence with an unkilled `RocksDB` reference store.
+//!      RocksDB files, and bit-identical convergence with an unkilled in-memory MPT reference store.
 //!   3. `pure_rust_sst_archival_scale_checkpoint_and_reopen_soundness`:
 //!      Crosses Stage 3a's `4,096`-entry SST flush threshold inside a live `EthrexDbPureRust`
 //!      `Store`, verifying `idx-*.sst` creation, tiny `manifest.bin` (`< 16 KiB`), self-contained
@@ -88,7 +88,7 @@ struct PersistedSnapshot {
 
 fn small_store_config() -> StoreConfig {
     StoreConfig {
-        rocksdb_block_cache_size: 32 * 1024 * 1024,
+        history_cache_size: 32 * 1024 * 1024,
         ..Default::default()
     }
 }
@@ -471,7 +471,7 @@ async fn build_prague_fork_corpus() -> ForkCorpus {
     let builder_dir = tempfile::tempdir().unwrap_or_else(|e| panic!("builder dir: {e}"));
     let mut store = Store::new_with_config(
         builder_dir.path(),
-        EngineType::RocksDB,
+        EngineType::InMemory,
         small_store_config(),
     )
     .unwrap_or_else(|e| panic!("open builder store: {e}"));
@@ -782,6 +782,23 @@ async fn pure_rust_sigkill_child_dispatcher() {
     let bc = Blockchain::default_with_store(store.clone());
 
     match scenario.as_str() {
+        "journal" => {
+            let path = datadir.join("ethrexdb.journal");
+            assert!(
+                store
+                    .attach_l2_journal(&path, true)
+                    .expect("create block journal")
+                    .is_empty()
+            );
+            let block = &blocks[0];
+            bc.add_block_pipeline(block.clone(), None)
+                .expect("execute before publication");
+            store
+                .append_l2_journal(&block.header, &block.encode_to_vec())
+                .expect("sync journal");
+            emit_ready_and_park_for_sigkill()
+        }
+
         "cycle1_sigkill_b4_ckpt_b2" => {
             // blocks[0..4] = B1..B4; checkpoint durable EthrexDB head at B2 while
             // pure-Rust history advances to B4, then park for real OS SIGKILL!
@@ -864,11 +881,11 @@ async fn pure_rust_sigkill_child_dispatcher() {
     }
 }
 
-/// Test 1 (Stage 3b): Bit-for-bit three-way differential equivalence across `RocksDB`,
+/// Test 1 (Stage 3b): Bit-for-bit three-way differential equivalence across `in-memory MPT`,
 /// `EthrexDbHybrid`, and `EthrexDbPureRust` (Prague + reorg + CodeSlab + cold reopen +
 /// stateless witness validation) with zero RocksDB files in the pure-Rust datadir.
 #[tokio::test]
-async fn pure_rust_three_way_metamorphic_equiv_vs_rocksdb_and_hybrid() {
+async fn pure_rust_metamorphic_equiv_vs_memory_and_compatibility_alias() {
     assert_no_external_storage_path_overrides();
     let corpus = build_prague_fork_corpus().await;
     let genesis_hash = corpus.genesis_header.hash();
@@ -918,19 +935,23 @@ async fn pure_rust_three_way_metamorphic_equiv_vs_rocksdb_and_hybrid() {
         }
     };
 
-    let rocks_dir = tempfile::tempdir().unwrap_or_else(|e| panic!("rocks dir: {e}"));
+    let serial_mpt_dir = tempfile::tempdir().unwrap_or_else(|e| panic!("serial_mpt dir: {e}"));
     let hybrid_dir = tempfile::tempdir().unwrap_or_else(|e| panic!("hybrid dir: {e}"));
     let pure_dir = tempfile::tempdir().unwrap_or_else(|e| panic!("pure dir: {e}"));
 
-    let (rocks_store, rocks_snap) = run_backend(EngineType::RocksDB, rocks_dir.path()).await;
+    let (serial_mpt_store, serial_mpt_snap) =
+        run_backend(EngineType::InMemory, serial_mpt_dir.path()).await;
     let (_hybrid_store, hybrid_snap) =
         run_backend(EngineType::EthrexDbHybrid, hybrid_dir.path()).await;
     let (pure_store, pure_snap) = run_backend(EngineType::EthrexDbPureRust, pure_dir.path()).await;
 
-    assert_eq!(rocks_snap, hybrid_snap, "RocksDB != EthrexDbHybrid at B7_B");
     assert_eq!(
-        rocks_snap, pure_snap,
-        "RocksDB != EthrexDbPureRust at B7_B after multi-block reorg"
+        serial_mpt_snap, hybrid_snap,
+        "in-memory MPT != EthrexDbHybrid at B7_B"
+    );
+    assert_eq!(
+        serial_mpt_snap, pure_snap,
+        "in-memory MPT != EthrexDbPureRust at B7_B after multi-block reorg"
     );
     assert_eq!(
         pure_snap.storage[&(STORAGE_RW_ADDR, H256::from_low_u64_be(99))],
@@ -947,8 +968,8 @@ async fn pure_rust_three_way_metamorphic_equiv_vs_rocksdb_and_hybrid() {
     let factory_code = code_factory_code();
     let factory_hash = ethrex_common::utils::keccak(&factory_code);
     assert_code_and_metadata_parity(
-        "RocksDB vs EthrexDbPureRust CodeSlab",
-        &rocks_store,
+        "in-memory MPT vs EthrexDbPureRust CodeSlab",
+        &serial_mpt_store,
         &pure_store,
         &[
             ("deployed_child", child_code_hash, &child_code),
@@ -1007,42 +1028,45 @@ async fn pure_rust_three_way_metamorphic_equiv_vs_rocksdb_and_hybrid() {
     )
     .await;
     assert_eq!(
-        reopened_snap, rocks_snap,
-        "cold reopen diverged from RocksDB"
+        reopened_snap, serial_mpt_snap,
+        "cold reopen diverged from in-memory MPT"
     );
 }
 
 /// Test 2 (Stage 3b): Real OS `SIGKILL` (`signal 9`) + deterministic `BlockDataBeforeWrite`
 /// & `ForkchoiceBeforeWrite` failpoint `SIGABRT` (`signal 6`) crash-recovery storm on a real
 /// on-disk `EngineType::EthrexDbPureRust` datadir, proving zero RocksDB files, clean Two-DB
-/// reconciliation, and bit-identical convergence with an unkilled `RocksDB` reference store.
+/// reconciliation, and bit-identical convergence with an unkilled `in-memory MPT` reference store.
 #[tokio::test]
 async fn pure_rust_real_os_sigkill_and_failpoint_reorg_convergence() {
     assert_no_external_storage_path_overrides();
     let corpus = build_prague_fork_corpus().await;
     let genesis_hash = corpus.genesis_header.hash();
 
-    // Unkilled RocksDB reference running common B1..B4 + winning Fork B (B5_B..B7_B).
-    let rocks_dir = tempfile::tempdir().unwrap_or_else(|e| panic!("rocks dir: {e}"));
-    let mut rocks_store =
-        Store::new_with_config(rocks_dir.path(), EngineType::RocksDB, small_store_config())
-            .unwrap_or_else(|e| panic!("open RocksDB: {e}"));
-    rocks_store
+    // Unkilled in-memory MPT reference running common B1..B4 + winning Fork B (B5_B..B7_B).
+    let serial_mpt_dir = tempfile::tempdir().unwrap_or_else(|e| panic!("serial_mpt dir: {e}"));
+    let mut serial_mpt_store = Store::new_with_config(
+        serial_mpt_dir.path(),
+        EngineType::InMemory,
+        small_store_config(),
+    )
+    .unwrap_or_else(|e| panic!("open in-memory MPT: {e}"));
+    serial_mpt_store
         .add_initial_state(corpus.genesis.clone())
         .await
-        .unwrap_or_else(|e| panic!("init RocksDB: {e}"));
-    let rocks_bc = Blockchain::default_with_store(rocks_store.clone());
+        .unwrap_or_else(|e| panic!("init in-memory MPT: {e}"));
+    let serial_mpt_bc = Blockchain::default_with_store(serial_mpt_store.clone());
     for blk in corpus.common.iter().chain(corpus.fork_b.iter()) {
-        rocks_bc
+        serial_mpt_bc
             .add_block_pipeline(blk.clone(), None)
-            .unwrap_or_else(|e| panic!("rocks B{}: {e}", blk.header.number));
-        apply_fork_choice_with_deep_reorg(&rocks_bc, blk.hash(), genesis_hash, genesis_hash)
+            .unwrap_or_else(|e| panic!("serial_mpt B{}: {e}", blk.header.number));
+        apply_fork_choice_with_deep_reorg(&serial_mpt_bc, blk.hash(), genesis_hash, genesis_hash)
             .await
-            .unwrap_or_else(|e| panic!("rocks FCU B{}: {e}", blk.header.number));
+            .unwrap_or_else(|e| panic!("serial_mpt FCU B{}: {e}", blk.header.number));
     }
     let tip_b = corpus.fork_b.last().expect("fork_b");
-    let rocks_tip = capture_persisted_snapshot(
-        &rocks_store,
+    let serial_mpt_tip = capture_persisted_snapshot(
+        &serial_mpt_store,
         tip_b,
         &corpus.watched_accounts,
         &corpus.watched_slots,
@@ -1116,7 +1140,7 @@ async fn pure_rust_real_os_sigkill_and_failpoint_reorg_convergence() {
     assert_zero_rocksdb_and_healthy_pure_rust("after cycle3 reorg failpoint", pure_dir.path());
 
     // Final recovery: reopen EthrexDbPureRust, reconcile back to durable anchor B4, replay
-    // winning Fork B (B5_B..B7_B), and verify 100% bit-identical convergence with RocksDB!
+    // winning Fork B (B5_B..B7_B), and verify 100% bit-identical convergence with in-memory MPT!
     let mut final_store = Store::new_with_config(
         pure_dir.path(),
         EngineType::EthrexDbPureRust,
@@ -1161,8 +1185,8 @@ async fn pure_rust_real_os_sigkill_and_failpoint_reorg_convergence() {
     )
     .await;
     assert_eq!(
-        final_snap, rocks_tip,
-        "post-SIGKILL/failpoint EthrexDbPureRust must converge bit-identically with RocksDB"
+        final_snap, serial_mpt_tip,
+        "post-SIGKILL/failpoint EthrexDbPureRust must converge bit-identically with in-memory MPT"
     );
     assert_eq!(
         final_snap.storage[&(STORAGE_RW_ADDR, H256::from_low_u64_be(99))],
@@ -1321,4 +1345,55 @@ async fn pure_rust_sst_archival_scale_checkpoint_and_reopen_soundness() {
         assert_eq!(live_val.as_deref(), Some(expected.as_slice()));
         assert_eq!(ckpt_val.as_deref(), Some(expected.as_slice()));
     }
+}
+
+/// Kill between journal sync and fork choice, then recover the exact block from the WAL.
+#[tokio::test]
+async fn journal_sigkill_before_publication_replays_once() {
+    let corpus = build_prague_fork_corpus().await;
+    let dir = tempfile::tempdir().expect("create crash directory");
+    let fixture = dir.path().join("fixture");
+    write_blocks_fixture(&fixture, &corpus.common);
+    spawn_and_sigkill_at_ready("journal", dir.path(), &fixture);
+    let mut store = Store::new_with_config(
+        dir.path(),
+        EngineType::EthrexDbPureRust,
+        small_store_config(),
+    )
+    .expect("open crashed store");
+    store
+        .add_initial_state(corpus.genesis)
+        .await
+        .expect("restore genesis");
+    let path = dir.path().join("ethrexdb.journal");
+    let pending = store
+        .attach_l2_journal(&path, false)
+        .expect("reopen journal");
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].encode_to_vec(), corpus.common[0].encode_to_vec());
+    let bc = Blockchain::default_with_store(store.clone());
+    let hash = pending[0].hash();
+    bc.add_block_pipeline(pending[0].clone(), None)
+        .expect("replay journal block");
+    let genesis = corpus.genesis_header.hash();
+    apply_fork_choice_with_deep_reorg(&bc, hash, genesis, genesis)
+        .await
+        .expect("publish replay");
+    store
+        .checkpoint_inline_merkle_v2_through(hash)
+        .expect("seal replay");
+    drop(bc);
+    store.shutdown().await.expect("close recovered store");
+    drop(store);
+    let db = Store::new_with_config(
+        dir.path(),
+        EngineType::EthrexDbPureRust,
+        small_store_config(),
+    )
+    .expect("reopen checkpoint");
+    assert!(
+        db.attach_l2_journal(&path, false)
+            .expect("check replay suffix")
+            .is_empty()
+    );
 }

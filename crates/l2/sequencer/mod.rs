@@ -37,6 +37,7 @@ pub mod l1_watcher;
 #[cfg(feature = "metrics")]
 pub mod metrics;
 pub mod proof_coordinator;
+mod speculative_block;
 pub use ethrex_l2_common::sequencer_state::{SequencerState, SequencerStatus, TrustedSequencer};
 pub mod state_updater;
 

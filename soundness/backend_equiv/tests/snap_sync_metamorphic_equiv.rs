@@ -4,7 +4,7 @@
 //! Verification (`P0.G5`).
 //!
 //! Proves bit-for-bit consensus and storage equivalence across:
-//! 1. **Real Snap Sync == Full Sync (EthrexDB v6 + `.lidx` + `CodeSlab` vs RocksDB & EthrexDB Full):**
+//! 1. **Real Snap Sync == Full Sync (EthrexDB v6 + `.lidx` + `CodeSlab` vs in-memory MPT & EthrexDB Full):**
 //!    - Rich multi-block, multi-tx Prague chain (EOAs, storage-heavy contracts with writes &
 //!      deletions, 4,200-slot large contract above the 4,096 streaming threshold, 32-slot medium
 //!      contract above the 20-slot split threshold, small contracts, `CREATE`, `CREATE2`, EIP-6780
@@ -12,7 +12,7 @@
 //!      delegation, withdrawals, EIP-4788/2935 system calls, and multiple unique bytecodes).
 //!    - Brand-new empty `EthrexDbHybrid` v6 store synced via real production `Syncer::start_sync`
 //!      (Phase 3 overlapped cold Snap/1 -> EthrexDB v6 + `.lidx` + `CodeSlab`) over localhost RLPx
-//!      against the Reference RocksDB Full-Sync store, with positive Snap-specific diagnostics &
+//!      against the Reference in-memory MPT Full-Sync store, with positive Snap-specific diagnostics &
 //!      headers-only pre-pivot proof (`has_block_body_sync(B1/B2) == false`, `B3 == true`).
 //!    - Exhaustive verification: attached `.lidx` `LeafDirStats`, physical `CodeSlab` storage,
 //!      direct `ACCOUNT_CODE_METADATA` + `get_account_code_no_cache` for EVERY live contract code
@@ -26,10 +26,10 @@
 //!      inside the 4,200-slot contract), deploying new `CREATE2` contracts, toggling EIP-7702
 //!      delegation, verified across `add_block_pipeline` + explicit Block-STM `WarmedTxs`
 //!      speculative pre-warm & reuse, `build_payload_with_transactions`, naive serial `add_block`
-//!      on RocksDB reference, and `generate_witness_for_blocks` + `validate_blocks_statelessly`
+//!      on in-memory MPT reference, and `generate_witness_for_blocks` + `validate_blocks_statelessly`
 //!      (+ negative 1-bit probe).
 //!    - Multi-block reorg (`B4 -> B5..B7` reorged to `B4 -> C5..C8`) compared against BOTH a
-//!      reorged RocksDB store AND a completely independent clean C-only RocksDB reference (which
+//!      reorged in-memory MPT store AND a completely independent clean C-only in-memory MPT reference (which
 //!      never executed `B5..B7`), verifying speculative `B7` canonical visibility prior to FCU,
 //!      full winning lineage (`0..=8` + snapshots for `C5..C8`), second cold restart, and live
 //!      continuation block `C9` on top of the restarted post-reorg store.
@@ -154,14 +154,14 @@ const SMALL_BLOCK_CACHE_BYTES: usize = 32 * 1024 * 1024;
 
 fn small_store_config() -> StoreConfig {
     StoreConfig {
-        rocksdb_block_cache_size: SMALL_BLOCK_CACHE_BYTES,
+        history_cache_size: SMALL_BLOCK_CACHE_BYTES,
         ..Default::default()
     }
 }
 
-fn open_rocksdb_store(path: &Path) -> Store {
-    Store::new_with_config(path, EngineType::RocksDB, small_store_config())
-        .unwrap_or_else(|e| panic!("open RocksDB at {}: {e}", path.display()))
+fn open_memory_store(path: &Path) -> Store {
+    Store::new_with_config(path, EngineType::InMemory, small_store_config())
+        .unwrap_or_else(|e| panic!("open in-memory MPT at {}: {e}", path.display()))
 }
 
 /// Fail closed if the caller's environment overrides managed EthrexDB sidecar paths so direct
@@ -529,8 +529,8 @@ fn collect_ethrexdb_all_accounts(label: &str, store: &Store) -> BTreeMap<H256, A
     accounts
 }
 
-/// Collect EVERY account from a RocksDB store's MPT at `state_root`.
-fn collect_rocksdb_all_accounts(
+/// Collect EVERY account from a in-memory MPT store's MPT at `state_root`.
+fn collect_memory_all_accounts(
     label: &str,
     store: &Store,
     state_root: H256,
@@ -538,12 +538,12 @@ fn collect_rocksdb_all_accounts(
     let mut accounts = BTreeMap::new();
     let iter = store
         .iter_accounts(state_root)
-        .unwrap_or_else(|e| panic!("{label}: rocksdb iter_accounts({state_root:#x}): {e}"));
+        .unwrap_or_else(|e| panic!("{label}: memory iter_accounts({state_root:#x}): {e}"));
     for (acct_hash, state) in iter {
         let prev = accounts.insert(acct_hash, state);
         assert!(
             prev.is_none(),
-            "{label}: duplicate account hash {acct_hash:#x} in RocksDB trie"
+            "{label}: duplicate account hash {acct_hash:#x} in in-memory MPT trie"
         );
     }
     accounts
@@ -578,9 +578,9 @@ fn recompute_storage_mpt_from_scratch(slots: &BTreeMap<H256, U256>) -> H256 {
 }
 
 /// Verify hash-addressed physical `CodeSlab` residency for EVERY live contract code hash:
-/// 1. Queries the live RocksDB `ACCOUNT_CODES` column family directly via
-///    `ethrexdb_backend.begin_locked(ACCOUNT_CODES)` (which delegates straight to RocksDB without
-///    CodeSlab fallback and avoids competing `open_read_only` handles racing against RocksDB
+/// 1. Queries the live in-memory MPT `ACCOUNT_CODES` column family directly via
+///    `ethrexdb_backend.begin_locked(ACCOUNT_CODES)` (which delegates straight to in-memory MPT without
+///    CodeSlab fallback and avoids competing `open_read_only` handles racing against in-memory MPT
 ///    background compaction!) and proves `ACCOUNT_CODES` has `None` for EVERY live `code_hash`.
 /// 2. Queries `ethrexdb_backend.get_raw_code_typed` + `get_pinned_with(ACCOUNT_CODE_METADATA)`
 ///    for EVERY live `code_hash` and asserts exact byte-for-byte, length, and keccak match.
@@ -591,7 +591,7 @@ fn assert_codeslab_hash_addressed_residency(
     ethrexdb_backend: &EthrexDbHybridBackend,
     live_codes: &BTreeMap<H256, Bytes>,
 ) {
-    let rocks_codes_view = ethrexdb_backend
+    let serial_mpt_codes_view = ethrexdb_backend
         .begin_locked(ACCOUNT_CODES)
         .unwrap_or_else(|e| panic!("{label}: ethrexdb_backend.begin_locked(ACCOUNT_CODES): {e}"));
 
@@ -599,17 +599,17 @@ fn assert_codeslab_hash_addressed_residency(
     for (&code_hash, expected_bytes) in live_codes {
         total_live_bytes = total_live_bytes.saturating_add(expected_bytes.len() as u64);
 
-        // 1. Prove RocksDB `ACCOUNT_CODES` CF holds NONE of the live bytecodes (zero fallback!).
-        let rocks_entry = rocks_codes_view
+        // 1. Prove in-memory MPT `ACCOUNT_CODES` CF holds NONE of the live bytecodes (zero fallback!).
+        let serial_mpt_entry = serial_mpt_codes_view
             .get(code_hash.as_bytes())
-            .unwrap_or_else(|e| panic!("{label}: rocks ACCOUNT_CODES({code_hash:#x}): {e}"));
+            .unwrap_or_else(|e| panic!("{label}: serial_mpt ACCOUNT_CODES({code_hash:#x}): {e}"));
         assert!(
-            rocks_entry.is_none(),
-            "{label}: live bytecode {code_hash:#x} unexpectedly persisted in RocksDB ACCOUNT_CODES instead of CodeSlab-only storage"
+            serial_mpt_entry.is_none(),
+            "{label}: live bytecode {code_hash:#x} unexpectedly persisted in in-memory MPT ACCOUNT_CODES instead of CodeSlab-only storage"
         );
 
         // 2. Hash-addressed lookup through `EthrexDbHybridBackend` MUST serve exact bytes & len
-        //    directly from `CodeSlab` (since RocksDB `ACCOUNT_CODES` was just proved empty!).
+        //    directly from `CodeSlab` (since in-memory MPT `ACCOUNT_CODES` was just proved empty!).
         let raw_opt = ethrexdb_backend
             .get_raw_code_typed(&code_hash.0)
             .unwrap_or_else(|| {
@@ -664,18 +664,18 @@ fn assert_codeslab_hash_addressed_residency(
 }
 
 /// Exhaustive bit-identical equivalence oracle comparing an `EthrexDbHybrid` v6 store against a
-/// Reference RocksDB Full-Sync store (and optionally a Reference EthrexDB Full-Sync store).
+/// Reference in-memory MPT Full-Sync store (and optionally a Reference EthrexDB Full-Sync store).
 ///
 /// Proves:
 /// 1. `verify_inline_merkle_v2() == Some(state_root)` AND live `.lidx` attachment (`leaf_directory_stats()`).
-/// 2. 100% world-state account equality (`BTreeMap<H256, AccountState>`) across RocksDB Full Sync,
+/// 2. 100% world-state account equality (`BTreeMap<H256, AccountState>`) across in-memory MPT Full Sync,
 ///    Snap EthrexDB, and (when provided) EthrexDB Full Sync.
 /// 3. Exhaustive storage slot equivalence for EVERY non-empty storage-bearing account in world
 ///    state (including genesis allocations & EIP-4788/2935 system contracts, ZERO omissions!)
 ///    across all stores, plus bottom-up independent scratch MPT recomputation (recomputed storage
 ///    roots -> synthesized accounts -> recomputed `state_root` without trusting stored roots!).
 /// 4. Explicit zero/deleted storage slot verification (`slot_preimages`) across flat & height APIs.
-/// 5. Hash-addressed physical `CodeSlab` residency (with RocksDB `ACCOUNT_CODES` proved empty!),
+/// 5. Hash-addressed physical `CodeSlab` residency (with in-memory MPT `ACCOUNT_CODES` proved empty!),
 ///    direct persisted `ACCOUNT_CODE_METADATA`, and `verify_account_code_integrity` for EVERY
 ///    distinct non-empty `code_hash` in world state.
 #[allow(clippy::too_many_arguments)]
@@ -684,7 +684,7 @@ async fn assert_full_state_bit_identical(
     ethrexdb_dir: &Path,
     ethrexdb_backend: &EthrexDbHybridBackend,
     ethrexdb_store: &Store,
-    rocks_store: &Store,
+    serial_mpt_store: &Store,
     full_ethrexdb: Option<(&Store, &EthrexDbHybridBackend)>,
     block_num: u64,
     expected_state_root: H256,
@@ -708,16 +708,17 @@ async fn assert_full_state_bit_identical(
         "{label}: full disk verify_inline_merkle_v2 diverged"
     );
 
-    // 2. 100% world-state account map equality across RocksDB trie, EthrexDB Snap, and EthrexDB Full.
-    let rocks_accounts = collect_rocksdb_all_accounts(label, rocks_store, expected_state_root);
+    // 2. 100% world-state account map equality across in-memory MPT trie, EthrexDB Snap, and EthrexDB Full.
+    let serial_mpt_accounts =
+        collect_memory_all_accounts(label, serial_mpt_store, expected_state_root);
     let snap_accounts = collect_ethrexdb_all_accounts(label, ethrexdb_store);
     assert!(
-        !rocks_accounts.is_empty(),
+        !serial_mpt_accounts.is_empty(),
         "{label}: reference world state must be non-empty"
     );
     assert_eq!(
-        snap_accounts, rocks_accounts,
-        "{label}: 100% world-state AccountState map diverged between EthrexDB v6 and RocksDB Full Sync"
+        snap_accounts, serial_mpt_accounts,
+        "{label}: 100% world-state AccountState map diverged between EthrexDB v6 and in-memory MPT Full Sync"
     );
     if let Some((full_edb, _)) = full_ethrexdb {
         assert_eq!(
@@ -746,16 +747,18 @@ async fn assert_full_state_bit_identical(
     });
     let mut synthesized_accounts = BTreeMap::new();
     let mut non_empty_storage_accounts_checked = 0usize;
-    for (&acct_hash, &ref_acct) in &rocks_accounts {
+    for (&acct_hash, &ref_acct) in &serial_mpt_accounts {
         let recomputed_storage_root = if ref_acct.storage_root == *EMPTY_TRIE_HASH {
             *EMPTY_TRIE_HASH
         } else {
             non_empty_storage_accounts_checked += 1;
-            let iter = rocks_store
+            let iter = serial_mpt_store
                 .iter_storage_from(expected_state_root, acct_hash, H256::zero())
-                .unwrap_or_else(|e| panic!("{label}: rocks iter_storage_from({acct_hash:#x}): {e}"))
+                .unwrap_or_else(|e| {
+                    panic!("{label}: serial_mpt iter_storage_from({acct_hash:#x}): {e}")
+                })
                 .unwrap_or_else(|| {
-                    panic!("{label}: rocks missing non-empty storage trie for {acct_hash:#x}")
+                    panic!("{label}: serial_mpt missing non-empty storage trie for {acct_hash:#x}")
                 });
             let mut snap_slots = BTreeMap::new();
             for (slot_hash, ref_val) in iter {
@@ -771,7 +774,7 @@ async fn assert_full_state_bit_identical(
                 assert_eq!(
                     snap_val,
                     Some(ref_val),
-                    "{label}: ethrexdb flat storage diverged from RocksDB trie at ({acct_hash:#x}, {slot_hash:#x})"
+                    "{label}: ethrexdb flat storage diverged from in-memory MPT trie at ({acct_hash:#x}, {slot_hash:#x})"
                 );
                 if let Some(full_view) = &full_edb_raw_view {
                     let full_val = full_view
@@ -825,11 +828,11 @@ async fn assert_full_state_bit_identical(
         .unwrap_or_else(|| {
             panic!("{label}: ethrexdb missing state_view for {expected_state_root:#x}")
         });
-    let rocks_view = rocks_store
+    let serial_mpt_view = serial_mpt_store
         .state_view_no_cache(expected_state_root)
-        .unwrap_or_else(|e| panic!("{label}: rocks state_view_no_cache: {e}"))
+        .unwrap_or_else(|e| panic!("{label}: serial_mpt state_view_no_cache: {e}"))
         .unwrap_or_else(|| {
-            panic!("{label}: rocks missing state_view for {expected_state_root:#x}")
+            panic!("{label}: serial_mpt missing state_view for {expected_state_root:#x}")
         });
     let full_edb_view = full_ethrexdb.map(|(s, _)| {
         s.state_view_no_cache(expected_state_root)
@@ -841,20 +844,20 @@ async fn assert_full_state_bit_identical(
 
     for &addr in watched_addresses {
         let acct_hash = keccak(addr.as_bytes());
-        let expected_trie_state = rocks_accounts.get(&acct_hash).copied();
+        let expected_trie_state = serial_mpt_accounts.get(&acct_hash).copied();
         let edb_flat = edb_view
             .account_state(addr)
             .unwrap_or_else(|e| panic!("{label}: edb flat account_state({addr:?}): {e}"));
-        let rocks_flat = rocks_view
+        let serial_mpt_flat = serial_mpt_view
             .account_state(addr)
-            .unwrap_or_else(|e| panic!("{label}: rocks flat account_state({addr:?}): {e}"));
+            .unwrap_or_else(|e| panic!("{label}: serial_mpt flat account_state({addr:?}): {e}"));
         assert_eq!(
             edb_flat, expected_trie_state,
             "{label}: ethrexdb flat state_view disagreed with trie for {addr:?}"
         );
         assert_eq!(
-            rocks_flat, expected_trie_state,
-            "{label}: rocksdb flat state_view disagreed with trie for {addr:?}"
+            serial_mpt_flat, expected_trie_state,
+            "{label}: memory flat state_view disagreed with trie for {addr:?}"
         );
         if let Some(full_v) = &full_edb_view {
             let full_flat = full_v
@@ -870,28 +873,28 @@ async fn assert_full_state_bit_identical(
             .get_account_info(block_num, addr)
             .await
             .unwrap_or_else(|e| panic!("{label}: edb get_account_info({addr:?}): {e}"));
-        let rocks_info = rocks_store
+        let serial_mpt_info = serial_mpt_store
             .get_account_info(block_num, addr)
             .await
-            .unwrap_or_else(|e| panic!("{label}: rocks get_account_info({addr:?}): {e}"));
+            .unwrap_or_else(|e| panic!("{label}: serial_mpt get_account_info({addr:?}): {e}"));
         assert_eq!(
-            edb_info, rocks_info,
+            edb_info, serial_mpt_info,
             "{label}: get_account_info diverged for {addr:?}"
         );
     }
 
     // 5. Explicit non-zero AND deleted storage slot verification (`slot_preimages`) across flat
-    //    state views, height-indexed `get_storage_at`, and RocksDB trie (ensuring SSTORE-0 /
+    //    state views, height-indexed `get_storage_at`, and in-memory MPT trie (ensuring SSTORE-0 /
     //    SELFDESTRUCT deletions return None/0 across all three backends).
     for (&addr, slots) in slot_preimages {
         let acct_hash = keccak(addr.as_bytes());
-        let mut rocks_trie_slots = BTreeMap::new();
-        if let Some(iter) = rocks_store
+        let mut serial_mpt_trie_slots = BTreeMap::new();
+        if let Some(iter) = serial_mpt_store
             .iter_storage_from(expected_state_root, acct_hash, H256::zero())
-            .unwrap_or_else(|e| panic!("{label}: rocks iter_storage_from({addr:?}): {e}"))
+            .unwrap_or_else(|e| panic!("{label}: serial_mpt iter_storage_from({addr:?}): {e}"))
         {
             for (slot_hash, val) in iter {
-                rocks_trie_slots.insert(slot_hash, val);
+                serial_mpt_trie_slots.insert(slot_hash, val);
             }
         }
 
@@ -904,11 +907,11 @@ async fn assert_full_state_bit_identical(
                     panic!("{label}: edb view.storage_at({addr:?}, {slot:#x}): {e}")
                 })
                 .filter(|v| !v.is_zero());
-            let rocks_trie_val = rocks_trie_slots.get(&slot_hash).copied();
+            let serial_mpt_trie_val = serial_mpt_trie_slots.get(&slot_hash).copied();
 
             assert_eq!(
-                edb_flat_val, rocks_trie_val,
-                "{label}: ethrexdb flat storage diverged from RocksDB trie at ({addr:?}, {slot:#x})"
+                edb_flat_val, serial_mpt_trie_val,
+                "{label}: ethrexdb flat storage diverged from in-memory MPT trie at ({addr:?}, {slot:#x})"
             );
             if let Some(full_v) = &full_edb_view {
                 let full_flat_val = full_v
@@ -918,11 +921,11 @@ async fn assert_full_state_bit_identical(
                     })
                     .filter(|v| !v.is_zero());
                 assert_eq!(
-                    full_flat_val, rocks_trie_val,
-                    "{label}: full_edb flat storage diverged from RocksDB trie at ({addr:?}, {slot:#x})"
+                    full_flat_val, serial_mpt_trie_val,
+                    "{label}: full_edb flat storage diverged from in-memory MPT trie at ({addr:?}, {slot:#x})"
                 );
             }
-            // Cross-check height-indexed `get_storage_at` + RocksDB flat view on all small/medium
+            // Cross-check height-indexed `get_storage_at` + in-memory MPT flat view on all small/medium
             // contracts and boundary/mutated/deleted slots of the 4,200-slot contract.
             if slots.len() <= 64
                 || idx < 8
@@ -935,19 +938,19 @@ async fn assert_full_state_bit_identical(
                         panic!("{label}: edb get_storage_at({addr:?}, {slot:#x}): {e}")
                     })
                     .filter(|v| !v.is_zero());
-                let rocks_flat_val = rocks_view
+                let serial_mpt_flat_val = serial_mpt_view
                     .storage_at(addr, slot)
                     .unwrap_or_else(|e| {
-                        panic!("{label}: rocks view.storage_at({addr:?}, {slot:#x}): {e}")
+                        panic!("{label}: serial_mpt view.storage_at({addr:?}, {slot:#x}): {e}")
                     })
                     .filter(|v| !v.is_zero());
                 assert_eq!(
-                    edb_api_val, rocks_trie_val,
-                    "{label}: ethrexdb get_storage_at diverged from RocksDB trie at ({addr:?}, {slot:#x})"
+                    edb_api_val, serial_mpt_trie_val,
+                    "{label}: ethrexdb get_storage_at diverged from in-memory MPT trie at ({addr:?}, {slot:#x})"
                 );
                 assert_eq!(
-                    rocks_flat_val, rocks_trie_val,
-                    "{label}: rocksdb flat storage diverged from RocksDB trie at ({addr:?}, {slot:#x})"
+                    serial_mpt_flat_val, serial_mpt_trie_val,
+                    "{label}: memory flat storage diverged from in-memory MPT trie at ({addr:?}, {slot:#x})"
                 );
             }
             if let Some(v) = edb_flat_val {
@@ -955,8 +958,8 @@ async fn assert_full_state_bit_identical(
             }
         }
         assert_eq!(
-            edb_reconstructed_slots, rocks_trie_slots,
-            "{label}: EthrexDB reconstructed non-zero slot set diverged from RocksDB trie for {addr:?}"
+            edb_reconstructed_slots, serial_mpt_trie_slots,
+            "{label}: EthrexDB reconstructed non-zero slot set diverged from in-memory MPT trie for {addr:?}"
         );
     }
 
@@ -966,7 +969,7 @@ async fn assert_full_state_bit_identical(
     assert_code_and_metadata_parity(
         label,
         ethrexdb_store,
-        rocks_store,
+        serial_mpt_store,
         expected_present_codes,
         &[ABSENT_CODE_HASH],
     );
@@ -981,13 +984,13 @@ async fn assert_full_state_bit_identical(
     );
     let mut live_codes_map = BTreeMap::new();
     for code_hash in all_live_code_hashes {
-        let rocks_code = rocks_store
+        let serial_mpt_code = serial_mpt_store
             .get_account_code_no_cache(code_hash)
             .unwrap_or_else(|e| {
-                panic!("{label}: rocks get_account_code_no_cache({code_hash:#x}): {e}")
+                panic!("{label}: serial_mpt get_account_code_no_cache({code_hash:#x}): {e}")
             })
-            .unwrap_or_else(|| panic!("{label}: rocks missing live code {code_hash:#x}"));
-        let expected_len = rocks_code.code().len() as u64;
+            .unwrap_or_else(|| panic!("{label}: serial_mpt missing live code {code_hash:#x}"));
+        let expected_len = serial_mpt_code.code().len() as u64;
         // Direct backend `ACCOUNT_CODE_METADATA` check (zero cache bypass) for EVERY live code hash!
         let raw_meta = ethrexdb_store
             .read(ACCOUNT_CODE_METADATA, code_hash.as_bytes().to_vec())
@@ -1027,7 +1030,7 @@ async fn assert_full_state_bit_identical(
             .unwrap_or_else(|| panic!("{label}: edb missing live code {code_hash:#x}"));
         assert_eq!(
             edb_code.code(),
-            rocks_code.code(),
+            serial_mpt_code.code(),
             "{label}: uncached bytecode bytes diverged for live code {code_hash:#x}"
         );
         assert!(
@@ -1038,10 +1041,10 @@ async fn assert_full_state_bit_identical(
                 )),
             "{label}: code integrity check failed for live code {code_hash:#x}"
         );
-        live_codes_map.insert(code_hash, Bytes::copy_from_slice(rocks_code.code()));
+        live_codes_map.insert(code_hash, Bytes::copy_from_slice(serial_mpt_code.code()));
     }
 
-    // Hash-addressed physical CodeSlab residency check (RocksDB `ACCOUNT_CODES` proved empty +
+    // Hash-addressed physical CodeSlab residency check (in-memory MPT `ACCOUNT_CODES` proved empty +
     // exact byte/length/hash lookup through `CodeSlab`).
     ethrexdb_store
         .flush_all_cfs()
@@ -2180,7 +2183,7 @@ async fn run_real_loopback_snap_sync(
         .await
         .unwrap_or_else(|e| panic!("client add_initial_state: {e}"));
 
-    // Launch 6 localhost RLPx servers serving the RocksDB Full-Sync reference store,
+    // Launch 6 localhost RLPx servers serving the in-memory MPT Full-Sync reference store,
     // binding each TcpListener BEFORE dialing so there is zero port-reuse race.
     let mut targets = Vec::with_capacity(6);
     let mut server_handles = Vec::with_capacity(6);
@@ -2341,7 +2344,7 @@ async fn run_real_loopback_snap_sync(
 }
 
 /// 1. Real Snap Sync (`Syncer::start_sync` -> EthrexDB v6 + `.lidx` + `CodeSlab`) == Full Sync
-///    (RocksDB AND EthrexDB v6) Metamorphic Equivalence across a rich multi-block Prague chain.
+///    (in-memory MPT AND EthrexDB v6) Metamorphic Equivalence across a rich multi-block Prague chain.
 #[test]
 fn snap1_real_sync_ethrexdb_v6_lidx_vs_full_sync_metamorphic_equiv() {
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -2353,26 +2356,26 @@ fn snap1_real_sync_ethrexdb_v6_lidx_vs_full_sync_metamorphic_equiv() {
     let rt_out = rt.block_on(rt.spawn(async {
         let corpus = shared_prague_snap_corpus();
 
-        // --- Reference 1: RocksDB Full Sync (B1 -> B2 -> B3) ---
-        let rocks_dir = tempfile::tempdir().unwrap_or_else(|e| panic!("rocks tempdir: {e}"));
-        let mut rocks_store = open_rocksdb_store(rocks_dir.path());
-        rocks_store
+        // --- Reference 1: in-memory MPT Full Sync (B1 -> B2 -> B3) ---
+        let serial_mpt_dir = tempfile::tempdir().unwrap_or_else(|e| panic!("serial_mpt tempdir: {e}"));
+        let mut serial_mpt_store = open_memory_store(serial_mpt_dir.path());
+        serial_mpt_store
             .add_initial_state(corpus.genesis.clone())
             .await
-            .unwrap_or_else(|e| panic!("rocks init: {e}"));
-        let genesis_hash = rocks_store
+            .unwrap_or_else(|e| panic!("serial_mpt init: {e}"));
+        let genesis_hash = serial_mpt_store
             .get_block_header(0)
-            .unwrap_or_else(|e| panic!("rocks genesis header: {e}"))
-            .unwrap_or_else(|| panic!("rocks missing genesis"))
+            .unwrap_or_else(|e| panic!("serial_mpt genesis header: {e}"))
+            .unwrap_or_else(|| panic!("serial_mpt missing genesis"))
             .hash();
-        let rocks_bc = Blockchain::default_with_store(rocks_store.clone());
+        let serial_mpt_bc = Blockchain::default_with_store(serial_mpt_store.clone());
         for blk in &corpus.pre_pivot {
-            rocks_bc
+            serial_mpt_bc
                 .add_block(blk.clone())
-                .unwrap_or_else(|e| panic!("RocksDB full sync block {}: {e}", blk.header.number));
-            apply_fork_choice_with_deep_reorg(&rocks_bc, blk.hash(), genesis_hash, genesis_hash)
+                .unwrap_or_else(|e| panic!("in-memory MPT full sync block {}: {e}", blk.header.number));
+            apply_fork_choice_with_deep_reorg(&serial_mpt_bc, blk.hash(), genesis_hash, genesis_hash)
                 .await
-                .unwrap_or_else(|e| panic!("RocksDB FCU block {}: {e}", blk.header.number));
+                .unwrap_or_else(|e| panic!("in-memory MPT FCU block {}: {e}", blk.header.number));
         }
 
         // --- Reference 2: EthrexDB v6 Full Sync (B1 -> B2 -> B3) ---
@@ -2399,7 +2402,7 @@ fn snap1_real_sync_ethrexdb_v6_lidx_vs_full_sync_metamorphic_equiv() {
         let snap_dir = tempfile::tempdir().unwrap_or_else(|e| panic!("snap tempdir: {e}"));
         let snap_dir_path = snap_dir.path().to_path_buf();
         let (snap_store, snap_backend) =
-            run_real_loopback_snap_sync(rocks_store.clone(), &corpus, &snap_dir_path, 10).await;
+            run_real_loopback_snap_sync(serial_mpt_store.clone(), &corpus, &snap_dir_path, 10).await;
 
         // Non-vacuous semantic assertions on the synced pivot state:
         let pivot = corpus.pivot();
@@ -2466,7 +2469,7 @@ fn snap1_real_sync_ethrexdb_v6_lidx_vs_full_sync_metamorphic_equiv() {
             snap_dir.path(),
             &snap_backend,
             &snap_store,
-            &rocks_store,
+            &serial_mpt_store,
             Some((&full_edb_store, &full_edb_backend)),
             pivot.header.number,
             pivot.header.state_root,
@@ -2481,9 +2484,9 @@ fn snap1_real_sync_ethrexdb_v6_lidx_vs_full_sync_metamorphic_equiv() {
                 snap_store
                     .get_canonical_block_hash_sync(height)
                     .unwrap_or_else(|e| panic!("snap canonical hash {height}: {e}")),
-                rocks_store
+                serial_mpt_store
                     .get_canonical_block_hash_sync(height)
-                    .unwrap_or_else(|e| panic!("rocks canonical hash {height}: {e}")),
+                    .unwrap_or_else(|e| panic!("serial_mpt canonical hash {height}: {e}")),
                 "canonical header hash mismatch at height {height}"
             );
         }
@@ -2491,17 +2494,17 @@ fn snap1_real_sync_ethrexdb_v6_lidx_vs_full_sync_metamorphic_equiv() {
         // Return live code map + snap_dir so we can perform a clean cold-cache CodeSlab residency
         // verification AFTER `rt.shutdown_timeout` releases every background P2P actor handle.
         let live_codes_map: BTreeMap<H256, Bytes> =
-            collect_rocksdb_all_accounts("snap1_cold_codes", &rocks_store, pivot.header.state_root)
+            collect_memory_all_accounts("snap1_cold_codes", &serial_mpt_store, pivot.header.state_root)
                 .values()
                 .map(|a| a.code_hash)
                 .filter(|h| *h != *EMPTY_KECCAK_HASH)
                 .collect::<BTreeSet<_>>()
                 .into_iter()
                 .map(|h| {
-                    let c = rocks_store
+                    let c = serial_mpt_store
                         .get_account_code_no_cache(h)
-                        .unwrap_or_else(|e| panic!("rocks code {h:#x}: {e}"))
-                        .unwrap_or_else(|| panic!("rocks missing code {h:#x}"));
+                        .unwrap_or_else(|e| panic!("serial_mpt code {h:#x}: {e}"))
+                        .unwrap_or_else(|| panic!("serial_mpt missing code {h:#x}"));
                     (h, Bytes::copy_from_slice(c.code()))
                 })
                 .collect();
@@ -2513,7 +2516,7 @@ fn snap1_real_sync_ethrexdb_v6_lidx_vs_full_sync_metamorphic_equiv() {
 
     // Cold-cache CodeSlab physical residency check: all live stores & P2P actors have exited,
     // so reopening `EthrexDbHybridBackend` starts with 100% empty in-memory caches while
-    // `begin_locked(ACCOUNT_CODES)` proves RocksDB `ACCOUNT_CODES` is completely empty!
+    // `begin_locked(ACCOUNT_CODES)` proves in-memory MPT `ACCOUNT_CODES` is completely empty!
     let (_cold_store, cold_backend) = open_hybrid_store(snap_dir.path());
     assert_codeslab_hash_addressed_residency(
         "snap1_cold_reopen_codeslab_residency",
@@ -2525,15 +2528,15 @@ fn snap1_real_sync_ethrexdb_v6_lidx_vs_full_sync_metamorphic_equiv() {
 
 /// 2. Post-Snap Cold Restart + Live `newPayload` (4 blocks, sequential vs Block-STM `WarmedTxs` +
 ///    `build_payload` + `guest-program` stateless validation) + Multi-Block Reorg (via
-///    `apply_fork_choice_with_deep_reorg`) vs BOTH reorged RocksDB AND an independent clean C-only
-///    RocksDB reference + Second Cold Restart + Live Continuation Block `C9`.
+///    `apply_fork_choice_with_deep_reorg`) vs BOTH reorged in-memory MPT AND an independent clean C-only
+///    in-memory MPT reference + Second Cold Restart + Live Continuation Block `C9`.
 #[test]
 fn post_snap_cold_restart_live_blocks_block_stm_guest_and_deep_reorg_equiv() {
-    let rocks_dir = tempfile::tempdir().unwrap_or_else(|e| panic!("rocks tempdir: {e}"));
+    let serial_mpt_dir = tempfile::tempdir().unwrap_or_else(|e| panic!("serial_mpt tempdir: {e}"));
     let clean_c_dir = tempfile::tempdir().unwrap_or_else(|e| panic!("clean C tempdir: {e}"));
     let snap_dir = tempfile::tempdir().unwrap_or_else(|e| panic!("snap tempdir: {e}"));
 
-    // Phase 1: Sync RocksDB reference to pivot B3 and run real loopback Snap Sync into a
+    // Phase 1: Sync in-memory MPT reference to pivot B3 and run real loopback Snap Sync into a
     // brand-new EthrexDB v6 store inside a dedicated Tokio runtime, then shut down the runtime
     // cleanly so every Store & backend handle drops before cold reopen.
     let rt1 = tokio::runtime::Builder::new_multi_thread()
@@ -2542,49 +2545,50 @@ fn post_snap_cold_restart_live_blocks_block_stm_guest_and_deep_reorg_equiv() {
         .enable_all()
         .build()
         .unwrap_or_else(|e| panic!("build rt1: {e}"));
-    let rocks_path = rocks_dir.path().to_path_buf();
+    let serial_mpt_path = serial_mpt_dir.path().to_path_buf();
     let snap_path = snap_dir.path().to_path_buf();
-    let (corpus, rocks_store) = rt1
+    let (corpus, serial_mpt_store) = rt1
         .block_on(rt1.spawn(async move {
             let corpus = shared_prague_snap_corpus();
-            let mut rocks_store = open_rocksdb_store(&rocks_path);
-            rocks_store
+            let mut serial_mpt_store = open_memory_store(&serial_mpt_path);
+            serial_mpt_store
                 .add_initial_state(corpus.genesis.clone())
                 .await
-                .unwrap_or_else(|e| panic!("rocks init: {e}"));
-            let genesis_hash = rocks_store
+                .unwrap_or_else(|e| panic!("serial_mpt init: {e}"));
+            let genesis_hash = serial_mpt_store
                 .get_block_header(0)
-                .unwrap_or_else(|e| panic!("rocks genesis: {e}"))
+                .unwrap_or_else(|e| panic!("serial_mpt genesis: {e}"))
                 .unwrap_or_else(|| panic!("missing genesis"))
                 .hash();
-            let rocks_bc = Blockchain::default_with_store(rocks_store.clone());
+            let serial_mpt_bc = Blockchain::default_with_store(serial_mpt_store.clone());
             for blk in &corpus.pre_pivot {
-                rocks_bc
-                    .add_block(blk.clone())
-                    .unwrap_or_else(|e| panic!("rocks pivot block {}: {e}", blk.header.number));
+                serial_mpt_bc.add_block(blk.clone()).unwrap_or_else(|e| {
+                    panic!("serial_mpt pivot block {}: {e}", blk.header.number)
+                });
                 apply_fork_choice_with_deep_reorg(
-                    &rocks_bc,
+                    &serial_mpt_bc,
                     blk.hash(),
                     genesis_hash,
                     genesis_hash,
                 )
                 .await
-                .unwrap_or_else(|e| panic!("rocks pivot FCU {}: {e}", blk.header.number));
+                .unwrap_or_else(|e| panic!("serial_mpt pivot FCU {}: {e}", blk.header.number));
             }
 
             let (snap_store, snap_backend) =
-                run_real_loopback_snap_sync(rocks_store.clone(), &corpus, &snap_path, 40).await;
+                run_real_loopback_snap_sync(serial_mpt_store.clone(), &corpus, &snap_path, 40)
+                    .await;
             drop(snap_store);
             drop(snap_backend);
-            (corpus, rocks_store)
+            (corpus, serial_mpt_store)
         }))
         .unwrap_or_else(|e| panic!("rt1 join: {e}"));
     rt1.shutdown_timeout(Duration::from_secs(2));
 
     // Phase 2: Cold-reopen snap-synced EthrexDB v6 from disk, verify pivot + `.lidx`, run direct
     // Block-STM `WarmedTxs` + `build_payload` + 4 live blocks `B4..B7` + stateless guest +
-    // multi-block reorg `B5..B7 -> C5..C8` verified against BOTH reorged RocksDB AND an
-    // independent clean C-only RocksDB reference (which never executed `B5..B7`), then drop!
+    // multi-block reorg `B5..B7 -> C5..C8` verified against BOTH reorged in-memory MPT AND an
+    // independent clean C-only in-memory MPT reference (which never executed `B5..B7`), then drop!
     let rt2 = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
         .thread_stack_size(8 * 1024 * 1024)
@@ -2614,7 +2618,7 @@ fn post_snap_cold_restart_live_blocks_block_stm_guest_and_deep_reorg_equiv() {
                 &snap_path_2,
                 &snap_backend_2,
                 &snap_reopened,
-                &rocks_store,
+                &serial_mpt_store,
                 None,
                 pivot.header.number,
                 pivot.header.state_root,
@@ -2624,7 +2628,7 @@ fn post_snap_cold_restart_live_blocks_block_stm_guest_and_deep_reorg_equiv() {
             )
             .await;
 
-            let rocks_bc = Blockchain::default_with_store(rocks_store.clone());
+            let serial_mpt_bc = Blockchain::default_with_store(serial_mpt_store.clone());
             let snap_bc = Blockchain::default_with_store(snap_reopened.clone())
                 .with_flat_state_cache(FlatStateCacheBudget {
                     slot_bytes: 8 << 20,
@@ -2712,11 +2716,11 @@ fn post_snap_cold_restart_live_blocks_block_stm_guest_and_deep_reorg_equiv() {
             assert_eq!(stm_logs_bloom, b4.header.logs_bloom);
             assert_eq!(stm_res.block_gas_used, b4.header.gas_used);
 
-            // Independently execute B4 serially on the Full-Sync RocksDB reference at pivot B3
+            // Independently execute B4 serially on the Full-Sync in-memory MPT reference at pivot B3
             // and prove the explicit Block-STM warmed execution produced bit-identical receipts,
             // EIP-7685 requests, AND cumulative AccountUpdate state transitions (balances, nonces,
             // deployed codes, removed flags, and every storage slot write)!
-            let serial_vm_db = StoreVmDatabase::new(rocks_store.clone(), pivot.header.clone())
+            let serial_vm_db = StoreVmDatabase::new(serial_mpt_store.clone(), pivot.header.clone())
                 .unwrap_or_else(|e| panic!("StoreVmDatabase for serial B4 ref: {e}"));
             let mut serial_evm = Evm::new_for_l1(serial_vm_db, Arc::new(NativeCrypto));
             let (serial_res, _) = serial_evm
@@ -2724,7 +2728,7 @@ fn post_snap_cold_restart_live_blocks_block_stm_guest_and_deep_reorg_equiv() {
                 .unwrap_or_else(|e| panic!("serial execute_block B4 ref: {e}"));
             assert_eq!(
                 stm_res.receipts, serial_res.receipts,
-                "Block-STM warmed B4 receipts diverged from serial RocksDB execution"
+                "Block-STM warmed B4 receipts diverged from serial in-memory MPT execution"
             );
             let stm_encoded_requests: Vec<_> =
                 stm_res.requests.iter().map(|r| r.encode()).collect();
@@ -2738,7 +2742,7 @@ fn post_snap_cold_restart_live_blocks_block_stm_guest_and_deep_reorg_equiv() {
                 .collect();
             assert_eq!(
                 stm_req_bytes, serial_req_bytes,
-                "Block-STM warmed B4 EIP-7685 requests diverged from serial RocksDB execution"
+                "Block-STM warmed B4 EIP-7685 requests diverged from serial in-memory MPT execution"
             );
             assert_eq!(
                 Some(compute_requests_hash(&stm_encoded_requests)),
@@ -2748,7 +2752,7 @@ fn post_snap_cold_restart_live_blocks_block_stm_guest_and_deep_reorg_equiv() {
             // Assert ZERO residual updates remain unstreamed in `b4_evm`, then fold the streamed
             // `merkle_rx` batches ALONE via production `AccountUpdate::merge` and compare EVERY
             // field (including `removed`, `removed_storage`, `info`, `(Code.hash, Code.code())`,
-            // and every sorted storage write) bit-for-bit against naive serial execution on RocksDB!
+            // and every sorted storage write) bit-for-bit against naive serial execution on in-memory MPT!
             let residual_stm = b4_evm
                 .get_state_transitions()
                 .unwrap_or_else(|e| panic!("Block-STM B4 residual get_state_transitions: {e}"));
@@ -2804,21 +2808,21 @@ fn post_snap_cold_restart_live_blocks_block_stm_guest_and_deep_reorg_equiv() {
             );
             assert_eq!(
                 stm_updates, serial_updates,
-                "Block-STM warmed B4 streamed state transitions diverged from naive serial execution on RocksDB!"
+                "Block-STM warmed B4 streamed state transitions diverged from naive serial execution on in-memory MPT!"
             );
 
             // 3) Execute 4 subsequent live blocks B4 -> B5 -> B6 -> B7:
-            //    - RocksDB Reference: naive sequential `add_block`
+            //    - in-memory MPT Reference: naive sequential `add_block`
             //    - Restarted Snap-Synced EthrexDB v6: optimized pipeline `add_block_pipeline`
             let pivot_hash = pivot.hash();
             for blk in &corpus.post_snap {
-                rocks_bc.add_block(blk.clone()).unwrap_or_else(|e| {
-                    panic!("RocksDB serial live block {}: {e}", blk.header.number)
+                serial_mpt_bc.add_block(blk.clone()).unwrap_or_else(|e| {
+                    panic!("in-memory MPT serial live block {}: {e}", blk.header.number)
                 });
-                apply_fork_choice_with_deep_reorg(&rocks_bc, blk.hash(), pivot_hash, pivot_hash)
+                apply_fork_choice_with_deep_reorg(&serial_mpt_bc, blk.hash(), pivot_hash, pivot_hash)
                     .await
                     .unwrap_or_else(|e| {
-                        panic!("RocksDB FCU live block {}: {e}", blk.header.number)
+                        panic!("in-memory MPT FCU live block {}: {e}", blk.header.number)
                     });
 
                 snap_bc
@@ -2839,7 +2843,7 @@ fn post_snap_cold_restart_live_blocks_block_stm_guest_and_deep_reorg_equiv() {
                     });
 
                 let snap_r = capture_block_snapshot(
-                    &rocks_store,
+                    &serial_mpt_store,
                     blk,
                     &corpus.watched_addresses,
                     &corpus.watched_slots,
@@ -2854,7 +2858,7 @@ fn post_snap_cold_restart_live_blocks_block_stm_guest_and_deep_reorg_equiv() {
                 .await;
                 assert_eq!(
                     snap_e, snap_r,
-                    "live block {} snapshot diverged between snap-synced EthrexDB and RocksDB Full Sync",
+                    "live block {} snapshot diverged between snap-synced EthrexDB and in-memory MPT Full Sync",
                     blk.header.number
                 );
             }
@@ -2893,14 +2897,14 @@ fn post_snap_cold_restart_live_blocks_block_stm_guest_and_deep_reorg_equiv() {
             assert_code_and_metadata_parity(
                 "post_snap_after_live_b7_codes",
                 &snap_reopened,
-                &rocks_store,
+                &serial_mpt_store,
                 &b7_codes,
                 &[ABSENT_CODE_HASH],
             );
 
-            // 5) Build a completely independent CLEAN C-only RocksDB reference (B1..B4 -> C5..C8,
+            // 5) Build a completely independent CLEAN C-only in-memory MPT reference (B1..B4 -> C5..C8,
             //    NEVER executed B5..B7!) so reorg verification cannot suffer from correlated bugs!
-            let mut clean_c_store = open_rocksdb_store(&clean_c_path);
+            let mut clean_c_store = open_memory_store(&clean_c_path);
             clean_c_store
                 .add_initial_state(corpus.genesis.clone())
                 .await
@@ -2934,9 +2938,9 @@ fn post_snap_cold_restart_live_blocks_block_stm_guest_and_deep_reorg_equiv() {
             //    speculatively FIRST, verifying canonical head remains B7 prior to FCU!
             let b4_hash = corpus.post_snap[0].hash();
             for blk in &corpus.reorg_branch {
-                rocks_bc
+                serial_mpt_bc
                     .add_block(blk.clone())
-                    .unwrap_or_else(|e| panic!("RocksDB fork block {}: {e}", blk.header.number));
+                    .unwrap_or_else(|e| panic!("in-memory MPT fork block {}: {e}", blk.header.number));
                 snap_bc
                     .add_block_pipeline(blk.clone(), None)
                     .unwrap_or_else(|e| {
@@ -2969,9 +2973,9 @@ fn post_snap_cold_restart_live_blocks_block_stm_guest_and_deep_reorg_equiv() {
             );
 
             let c8 = &corpus.reorg_branch[3];
-            apply_fork_choice_with_deep_reorg(&rocks_bc, c8.hash(), b4_hash, b4_hash)
+            apply_fork_choice_with_deep_reorg(&serial_mpt_bc, c8.hash(), b4_hash, b4_hash)
                 .await
-                .unwrap_or_else(|e| panic!("RocksDB multi-block reorg to C8: {e}"));
+                .unwrap_or_else(|e| panic!("in-memory MPT multi-block reorg to C8: {e}"));
             apply_fork_choice_with_deep_reorg(&snap_bc, c8.hash(), b4_hash, b4_hash)
                 .await
                 .unwrap_or_else(|e| panic!("Snap-synced EthrexDB multi-block reorg to C8: {e}"));
@@ -2989,11 +2993,11 @@ fn post_snap_cold_restart_live_blocks_block_stm_guest_and_deep_reorg_equiv() {
                     "post-reorg canonical hash mismatch at height {height} vs clean C-only reference"
                 );
                 assert_eq!(
-                    rocks_store
+                    serial_mpt_store
                         .get_canonical_block_hash_sync(height)
-                        .unwrap_or_else(|e| panic!("reorged RocksDB canonical {height}: {e}")),
+                        .unwrap_or_else(|e| panic!("reorged chain history canonical {height}: {e}")),
                     expected,
-                    "reorged RocksDB canonical hash mismatch at height {height}"
+                    "reorged chain history canonical hash mismatch at height {height}"
                 );
             }
 
@@ -3006,7 +3010,7 @@ fn post_snap_cold_restart_live_blocks_block_stm_guest_and_deep_reorg_equiv() {
             .await;
 
             // Verify persisted headers/bodies/receipts for EVERY winning fork block C5..C8
-            // against BOTH reorged RocksDB AND clean C-only RocksDB!
+            // against BOTH reorged in-memory MPT AND clean C-only in-memory MPT!
             for blk in &corpus.reorg_branch {
                 let snap_clean = capture_block_snapshot(
                     &clean_c_store,
@@ -3023,7 +3027,7 @@ fn post_snap_cold_restart_live_blocks_block_stm_guest_and_deep_reorg_equiv() {
                 )
                 .await;
                 let snap_r = capture_block_snapshot(
-                    &rocks_store,
+                    &serial_mpt_store,
                     blk,
                     &corpus.watched_addresses,
                     &corpus.watched_slots,
@@ -3036,7 +3040,7 @@ fn post_snap_cold_restart_live_blocks_block_stm_guest_and_deep_reorg_equiv() {
                 );
                 assert_eq!(
                     snap_e, snap_r,
-                    "post-reorg block {} diverged between snap-synced EthrexDB and reorged RocksDB",
+                    "post-reorg block {} diverged between snap-synced EthrexDB and reorged in-memory MPT",
                     blk.header.number
                 );
             }
@@ -3101,7 +3105,7 @@ fn post_snap_cold_restart_live_blocks_block_stm_guest_and_deep_reorg_equiv() {
     rt2.shutdown_timeout(Duration::from_secs(2));
 
     // Phase 3: Second cold restart AFTER the post-snap multi-block reorg + execute live
-    // continuation block C9 on top of the restarted post-reorg store vs clean C-only RocksDB!
+    // continuation block C9 on top of the restarted post-reorg store vs clean C-only in-memory MPT!
     let rt3 = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .thread_stack_size(8 * 1024 * 1024)
@@ -3425,32 +3429,33 @@ async fn mid_sync_pivot_advance_chunked_healing_and_amsterdam_bal_snap2_equiv() 
     // =========================================================================
     let corpus = shared_prague_snap_corpus();
 
-    let rocks_dir = tempfile::tempdir().unwrap_or_else(|e| panic!("rocks tempdir: {e}"));
-    let mut rocks_store = open_rocksdb_store(rocks_dir.path());
-    rocks_store
+    let serial_mpt_dir = tempfile::tempdir().unwrap_or_else(|e| panic!("serial_mpt tempdir: {e}"));
+    let mut serial_mpt_store = open_memory_store(serial_mpt_dir.path());
+    serial_mpt_store
         .add_initial_state(corpus.genesis.clone())
         .await
-        .unwrap_or_else(|e| panic!("rocks init: {e}"));
-    let genesis_hash = rocks_store
+        .unwrap_or_else(|e| panic!("serial_mpt init: {e}"));
+    let genesis_hash = serial_mpt_store
         .get_block_header(0)
-        .unwrap_or_else(|e| panic!("rocks genesis: {e}"))
+        .unwrap_or_else(|e| panic!("serial_mpt genesis: {e}"))
         .unwrap_or_else(|| panic!("missing genesis"))
         .hash();
-    let rocks_bc = Blockchain::default_with_store(rocks_store.clone());
+    let serial_mpt_bc = Blockchain::default_with_store(serial_mpt_store.clone());
 
     for blk in &corpus.pre_pivot[..2] {
-        rocks_bc
+        serial_mpt_bc
             .add_block(blk.clone())
-            .unwrap_or_else(|e| panic!("rocks B{}: {e}", blk.header.number));
-        apply_fork_choice_with_deep_reorg(&rocks_bc, blk.hash(), genesis_hash, genesis_hash)
+            .unwrap_or_else(|e| panic!("serial_mpt B{}: {e}", blk.header.number));
+        apply_fork_choice_with_deep_reorg(&serial_mpt_bc, blk.hash(), genesis_hash, genesis_hash)
             .await
-            .unwrap_or_else(|e| panic!("rocks FCU B{}: {e}", blk.header.number));
+            .unwrap_or_else(|e| panic!("serial_mpt FCU B{}: {e}", blk.header.number));
     }
     let b2 = &corpus.pre_pivot[1];
 
     // 1. Download verified multi-chunk account ranges at B2 (512 B budget -> multiple chunks!)
     let (b2_accounts, acct_chunks) =
-        download_verified_account_ranges_chunked(&rocks_store, b2.header.state_root, 512).await;
+        download_verified_account_ranges_chunked(&serial_mpt_store, b2.header.state_root, 512)
+            .await;
     assert!(
         acct_chunks >= 2,
         "account range test must exercise multi-chunk pagination (got {acct_chunks} chunks)"
@@ -3472,7 +3477,7 @@ async fn mid_sync_pivot_advance_chunked_healing_and_amsterdam_bal_snap2_equiv() 
             continue;
         }
         let (slots, chunks) = download_verified_storage_ranges_chunked(
-            &rocks_store,
+            &serial_mpt_store,
             b2.header.state_root,
             acct_hash,
             acct.storage_root,
@@ -3496,12 +3501,12 @@ async fn mid_sync_pivot_advance_chunked_healing_and_amsterdam_bal_snap2_equiv() 
 
     // 3. Pivot advances B2 -> B3!
     let b3 = &corpus.pre_pivot[2];
-    rocks_bc
+    serial_mpt_bc
         .add_block(b3.clone())
-        .unwrap_or_else(|e| panic!("rocks B3: {e}"));
-    apply_fork_choice_with_deep_reorg(&rocks_bc, b3.hash(), genesis_hash, genesis_hash)
+        .unwrap_or_else(|e| panic!("serial_mpt B3: {e}"));
+    apply_fork_choice_with_deep_reorg(&serial_mpt_bc, b3.hash(), genesis_hash, genesis_hash)
         .await
-        .unwrap_or_else(|e| panic!("rocks FCU B3: {e}"));
+        .unwrap_or_else(|e| panic!("serial_mpt FCU B3: {e}"));
     assert_ne!(
         b2.header.state_root, b3.header.state_root,
         "pivot B3 must mutate state root relative to B2"
@@ -3514,7 +3519,7 @@ async fn mid_sync_pivot_advance_chunked_healing_and_amsterdam_bal_snap2_equiv() 
         .collect();
     let (healed_acct_rlps, state_nodes_fetched, state_subtrees_reused) =
         heal_trie_via_get_trie_nodes(
-            &rocks_store,
+            &serial_mpt_store,
             b3.header.state_root,
             None,
             b3.header.state_root,
@@ -3556,7 +3561,7 @@ async fn mid_sync_pivot_advance_chunked_healing_and_amsterdam_bal_snap2_equiv() 
             .map(|(&k, &v)| (k, v.encode_to_vec()))
             .collect();
         let (healed_slot_rlps, nodes_fetched, subtrees_reused) = heal_trie_via_get_trie_nodes(
-            &rocks_store,
+            &serial_mpt_store,
             b3.header.state_root,
             Some(acct_hash),
             new_acct.storage_root,
@@ -3582,9 +3587,9 @@ async fn mid_sync_pivot_advance_chunked_healing_and_amsterdam_bal_snap2_equiv() 
             healed_storages.insert(acct_hash, decoded_slots);
         }
     }
-    let b3_ref_accounts = collect_rocksdb_all_accounts(
+    let b3_ref_accounts = collect_memory_all_accounts(
         "b3_expected_mutated_contracts",
-        &rocks_store,
+        &serial_mpt_store,
         b3.header.state_root,
     );
     let expected_mutated_contracts: BTreeSet<H256> = b3_ref_accounts
@@ -3653,7 +3658,7 @@ async fn mid_sync_pivot_advance_chunked_healing_and_amsterdam_bal_snap2_equiv() 
             hashes: required_code_hashes.clone(),
             bytes: 512 * 1024,
         },
-        rocks_store.clone(),
+        serial_mpt_store.clone(),
     )
     .await
     .unwrap_or_else(|e| panic!("process_byte_codes_request: {e}"));
@@ -3709,7 +3714,7 @@ async fn mid_sync_pivot_advance_chunked_healing_and_amsterdam_bal_snap2_equiv() 
         &healed_edb_dir,
         &healed_backend,
         &healed_edb,
-        &rocks_store,
+        &serial_mpt_store,
         None,
         b3.header.number,
         b3.header.state_root,
@@ -3725,7 +3730,7 @@ async fn mid_sync_pivot_advance_chunked_healing_and_amsterdam_bal_snap2_equiv() 
     // slot-7 mutation + slot-8 deletion applied via `apply_bal_flat`!) from
     // `upper_storage_addr` (ABOVE cursor -> skipped by `apply_bal_flat` and fetched
     // from AB2!)) -> `EthrexDbHybrid` v6 + `.lidx` -> live `add_block_pipeline_bal` +
-    // `validate_blocks_statelessly` == RocksDB Full Sync!
+    // `validate_blocks_statelessly` == in-memory MPT Full Sync!
     // =========================================================================
     let s0 = TestAccount::from_seed_byte(11);
     let s1 = TestAccount::from_seed_byte(12);
@@ -3764,12 +3769,13 @@ async fn mid_sync_pivot_advance_chunked_healing_and_amsterdam_bal_snap2_equiv() 
     );
     let ams_chain_id = ams_genesis.config.chain_id;
 
-    let ams_rocks_dir = tempfile::tempdir().unwrap_or_else(|e| panic!("ams rocks tempdir: {e}"));
-    let mut ams_rocks = open_rocksdb_store(ams_rocks_dir.path());
+    let ams_rocks_dir =
+        tempfile::tempdir().unwrap_or_else(|e| panic!("ams serial_mpt tempdir: {e}"));
+    let mut ams_rocks = open_memory_store(ams_rocks_dir.path());
     ams_rocks
         .add_initial_state(ams_genesis.clone())
         .await
-        .unwrap_or_else(|e| panic!("ams rocks init: {e}"));
+        .unwrap_or_else(|e| panic!("ams serial_mpt init: {e}"));
     let ams_gen_hdr = ams_rocks
         .get_block_header(0)
         .unwrap_or_else(|e| panic!("ams genesis header: {e}"))
@@ -3921,14 +3927,14 @@ async fn mid_sync_pivot_advance_chunked_healing_and_amsterdam_bal_snap2_equiv() 
         let blk = built.payload;
         let ret = ams_rocks_bc
             .add_block_pipeline_bal(blk.clone(), Some(Arc::new(bal.clone())))
-            .unwrap_or_else(|e| panic!("ams rocks add_block_pipeline_bal AB{num}: {e}"));
+            .unwrap_or_else(|e| panic!("ams serial_mpt add_block_pipeline_bal AB{num}: {e}"));
         assert!(
             ret.is_none(),
-            "RocksDB Amsterdam AB{num} must use parallel BAL execution"
+            "in-memory MPT Amsterdam AB{num} must use parallel BAL execution"
         );
         apply_fork_choice_with_deep_reorg(&ams_rocks_bc, blk.hash(), ams_gen_hash, ams_gen_hash)
             .await
-            .unwrap_or_else(|e| panic!("ams rocks FCU AB{num}: {e}"));
+            .unwrap_or_else(|e| panic!("ams serial_mpt FCU AB{num}: {e}"));
         prev_hdr = blk.header.clone();
         ams_blocks.push((blk, bal));
     }
@@ -3950,8 +3956,7 @@ async fn mid_sync_pivot_advance_chunked_healing_and_amsterdam_bal_snap2_equiv() 
         .unwrap_or_else(|e| panic!("ams edb init: {e}"));
 
     let mut cursor = DownloadCursor::new(1);
-    let ab1_accounts =
-        collect_rocksdb_all_accounts("ab1_source", &ams_rocks, ab1.header.state_root);
+    let ab1_accounts = collect_memory_all_accounts("ab1_source", &ams_rocks, ab1.header.state_root);
     let mut code_hashes_needed = BTreeSet::new();
     for (&acct_hash, acct) in &ab1_accounts {
         if acct_hash > midpoint {
@@ -4022,8 +4027,7 @@ async fn mid_sync_pivot_advance_chunked_healing_and_amsterdam_bal_snap2_equiv() 
     );
 
     // Download upper half `(midpoint, HASH_MAX]` at AB2!
-    let ab2_accounts =
-        collect_rocksdb_all_accounts("ab2_source", &ams_rocks, ab2.header.state_root);
+    let ab2_accounts = collect_memory_all_accounts("ab2_source", &ams_rocks, ab2.header.state_root);
     for (&acct_hash, acct) in &ab2_accounts {
         if acct_hash <= midpoint {
             continue;
@@ -4382,7 +4386,7 @@ async fn adversarial_byzantine_snap_proof_bytecode_and_incomplete_pivot_rejectio
 
     // --- 4.2 Forged Chunked Storage Range Proofs MUST fail closed ---
     let large_acct_hash = keccak(LARGE_STORAGE_ADDR.as_bytes());
-    let large_storage_root = collect_rocksdb_all_accounts("adv_large", &provider, pivot_root)
+    let large_storage_root = collect_memory_all_accounts("adv_large", &provider, pivot_root)
         .get(&large_acct_hash)
         .unwrap_or_else(|| panic!("missing LARGE_STORAGE_ADDR"))
         .storage_root;
@@ -4598,7 +4602,7 @@ async fn adversarial_byzantine_snap_proof_bytecode_and_incomplete_pivot_rejectio
     let pre_code_hash = file_keccak("pre ethrexdb.code", &edb_dir.join(ETHREXDB_CODE_FILENAME));
     let pre_dir_entries = list_sorted_dir_names("pre edb_dir", &edb_dir);
 
-    let all_pivot_accounts = collect_rocksdb_all_accounts("adv_incomplete", &provider, pivot_root);
+    let all_pivot_accounts = collect_memory_all_accounts("adv_incomplete", &provider, pivot_root);
     let dropped_slot_hash = keccak(H256::from_low_u64_be(4097).as_bytes());
 
     // Attack A: Missing 1 single storage slot out of 4,200!
@@ -4877,7 +4881,7 @@ async fn adversarial_byzantine_snap_proof_bytecode_and_incomplete_pivot_rejectio
 
     // Snapshot genesis accounts & storage slots before (c) advances `ams_store`'s trie to block 1.
     let ams_gen_snapshot: Vec<_> =
-        collect_rocksdb_all_accounts("ams_adv_gen", &ams_store, ams_gen_hdr.state_root)
+        collect_memory_all_accounts("ams_adv_gen", &ams_store, ams_gen_hdr.state_root)
             .into_iter()
             .map(|(acct_hash, acct)| {
                 let mut slots = Vec::new();

@@ -16,7 +16,6 @@ use ethrex_common::{
     constants::{EMPTY_KECCAK_HASH, EMPTY_TRIE_HASH},
 };
 use ethrex_rlp::decode::RLPDecode;
-#[cfg(not(feature = "rocksdb"))]
 use ethrex_rlp::encode::RLPEncode;
 use ethrex_storage::{Store, error::StoreError, store::ValidatedCanonicalChain};
 use rayon::iter::{IntoParallelIterator, ParallelBridge, ParallelIterator};
@@ -261,7 +260,7 @@ impl SnapBlockSyncState {
         if checkpoint == canonical_hash {
             return Ok(canonical_hash);
         }
-        // Offload the persisted header chain walk (up to ~27M RocksDB lookups on Mainnet) to
+        // Offload the persisted header chain walk (up to ~27M chain history lookups on Mainnet) to
         // `spawn_blocking` so Tokio workers, PeerTable, discovery, and RPC stay responsive.
         let store = self.store.clone();
         let (resumed_head, block_hashes) = tokio::task::spawn_blocking(
@@ -1087,7 +1086,7 @@ async fn anchored_history(
     ) -> Result<(), SyncError> {
         let store_bg = store.clone();
         let retained = pw.retained;
-        // Offload the synchronous RLP-encoding + RocksDB WriteBatch commit to the blocking pool
+        // Offload the synchronous RLP-encoding + chain history WriteBatch commit to the blocking pool
         // so concurrent header network fetches and account downloads never stall on Tokio workers.
         tokio::task::spawn_blocking(move || store_bg.add_block_headers_sync(retained))
             .await
@@ -1159,7 +1158,7 @@ async fn anchored_history(
         }
         let _ = peers.peer_table.prune_table();
         let write_in_flight = pending_write.take();
-        // Overlap persisting the validated prior 500k-header batch into RocksDB concurrently
+        // Overlap persisting the validated prior 500k-header batch into chain history concurrently
         // with fetching the next 500k-header batch from peers (bounded to 1 in-flight batch via
         // cooperative `tx.closed()` + `tokio::join!`: zero detached blocking writes even when
         // account download fails mid-write, strict sequential checkpoints!).
@@ -1269,7 +1268,7 @@ async fn anchored_history(
         // Revalidate same-epoch target replacement before committing each durable checkpoint so a
         // competing explicit FCU replacing `sync_target` cannot have stale anchored checkpoints
         // written over it (P1-2). If a normal 12s Mainnet slot tick races with resolution or the
-        // RocksDB header write at the SAME `fcu_epoch`, retain the persisted headers in memory
+        // chain history header write at the SAME `fcu_epoch`, retain the persisted headers in memory
         // without advancing `HeaderDownloadCheckpoint` instead of tearing down overlapped sync.
         let (batch_hashes, next_base_parent, next_tip, next_contiguous) =
             state.plan_header_contiguity(&retained);
@@ -1794,7 +1793,7 @@ pub(crate) async fn sync_cycle_snap_with_target(
     target: super::full::SyncTargetGuard,
 ) -> Result<(), SyncError> {
     if store.is_canonical_wal_sync_pending() {
-        // A prior snap pivot publication committed to RocksDB memtables but failed WAL fsync;
+        // A prior snap pivot publication committed to chain history but failed WAL fsync;
         // confirm canonical WAL durability before starting any new snap cycle or fallback path.
         let store_for_wal = store.clone();
         tokio::task::spawn_blocking(move || store_for_wal.confirm_canonical_wal_sync()).await??;
@@ -2178,7 +2177,7 @@ async fn sequential_snap(
                     )?);
         if can_fallback {
             if store.is_canonical_wal_sync_pending() {
-                // A prior snap pivot publication committed to RocksDB memtables but failed WAL
+                // A prior snap pivot publication committed to chain history but failed WAL
                 // fsync; confirm WAL durability before discarding staging or reopening FullSync.
                 let store_for_wal = store.clone();
                 tokio::task::spawn_blocking(move || store_for_wal.confirm_canonical_wal_sync())
@@ -2731,7 +2730,7 @@ async fn sequential_snap(
                 // memory without advancing `HeaderDownloadCheckpoint` until the new revision is
                 // stable or preflight-verified, while preserving incrementally verified
                 // contiguity so `ensure_contiguous_pivot_chain` stays O(1) instead of rescanning
-                // 26M+ headers one-by-one from RocksDB.
+                // 26M+ headers one-by-one from chain history.
                 store.add_block_headers(headers_vec).await?;
                 block_sync_state.apply_header_contiguity(
                     &batch_hashes,
@@ -3370,7 +3369,7 @@ async fn snap_sync_with_history(
         .await;
     }
 
-    // P0 #2: On EthrexDB (`is_inline_merkle_v2()`), bypass `snap1_trie_scratch` RocksDB
+    // P0 #2: On EthrexDB (`is_inline_merkle_v2()`), bypass `snap1_trie_scratch` chain history
     // completely and run direct 16-shard flat-state staging -> single-pass EthrexDB v6 bulk load!
     if store.is_inline_merkle_v2() {
         cleanup_scratch_dir(
@@ -3698,7 +3697,7 @@ async fn run_mid_bulk_healing_flush(
 }
 
 /// Direct EthrexDB Snap/1 sync pipeline:
-/// - Zero intermediate RocksDB trie (`snap1_trie_scratch` eliminated).
+/// - Zero intermediate trie (`snap1_trie_scratch` eliminated).
 /// - 16-shard parallel flat account & storage writers feeding [`SnapFlatStaging`].
 /// - Detached background bytecode downloader and immediate stale-pivot refresh (zero 27-min stall).
 /// - Unchanged `storage_root` preservation across pivot updates.
@@ -5033,7 +5032,7 @@ async fn snap1_ethrexdb_direct_sync(
         .saturating_add(u64::try_from(stor_t0.elapsed().as_millis()).unwrap_or(u64::MAX));
     *METRICS.storage_tries_download_end_time.lock().await = Some(SystemTime::now());
 
-    // Flat State & Storage Healing (ZERO RocksDB trie!).
+    // Flat State & Storage Healing (ZERO intermediate trie!).
     diagnostics.write().await.current_phase = "healing".to_string();
     *METRICS.heal_start_time.lock().await = Some(SystemTime::now());
 
@@ -5674,11 +5673,11 @@ async fn snap1_ethrexdb_direct_sync(
     // 1. P0-3 + P1-7: Cancel any in-flight speculative bytecode fetches, discard speculative spill
     //    files (best-effort, NEVER a correctness dependency), stream exact missing required
     //    bytecodes directly from the final healed flat accounts in bounded 1,000-hash batches,
-    //    download the pivot body, and flush CodeSlab + RocksDB.
+    //    download the pivot body, and flush CodeSlab + chain history.
     // 2. Enforce release-mode bytecode completeness while streaming sorted flat shards directly
     //    into `EthrexDbHybrid::bulk_load_inline_merkle_v2_staged_pivot` (exact root verification +
     //    post-load Merkle verify + durable pivot manifest).
-    // 3. Commit RocksDB canonical mappings + `flushed_upto` + earliest frontier, complete manifest,
+    // 3. Commit chain history canonical mappings + `flushed_upto` + earliest frontier, complete manifest,
     //    and only then delete `snap1_flat_staging`.
     let bg_verified_codes = bg_codes.verified_codes();
     let spec_codes = bg_codes.cancel_and_drain().await?;
@@ -5788,7 +5787,7 @@ async fn snap1_ethrexdb_direct_sync(
                 disk_write_ms,
                 reused_storage_accounts = storage_accounts.reused_storage_accounts,
                 staging_mib,
-                "Direct flat-shard snap/1 state verified in off-line ethrexdb Format v6 staging file (zero RocksDB trie)"
+                "Direct flat-shard snap/1 state verified in off-line ethrexdb Format v6 staging file (zero intermediate trie)"
             );
             staged
         }
@@ -6342,7 +6341,7 @@ async fn run_decoupled_storage_while_building<R: DecoupledStorageRound>(
 }
 
 /// P0-3 + P1-5 barrier: guarantees `build_accounts_handle` (including any in-flight
-/// `spawn_blocking` RocksDB trie writes) is ALWAYS joined on every returned path AND signals
+/// `spawn_blocking` intermediate trie writes) is ALWAYS joined on every returned path AND signals
 /// cooperative cancellation immediately if the enclosing future is dropped/cancelled mid-flight.
 #[allow(clippy::too_many_arguments)]
 async fn join_decoupled_storage_and_builder<R: DecoupledStorageRound>(
@@ -6556,7 +6555,7 @@ async fn snap1_download_and_heal(
             }
             info!(
                 rebuild_ms = u64::try_from(rebuild_t0.elapsed().as_millis()).unwrap_or(u64::MAX),
-                "Finished RocksDB account trie construction"
+                "Finished account trie construction"
             );
             root
         } else {
@@ -6584,7 +6583,7 @@ async fn snap1_download_and_heal(
             *METRICS.account_tries_insert_end_time.lock().await = Some(SystemTime::now());
             info!(
                 rebuild_ms = u64::try_from(rebuild_t0.elapsed().as_millis()).unwrap_or(u64::MAX),
-                "Finished RocksDB account trie construction"
+                "Finished account trie construction"
             );
             diagnostics.write().await.current_phase = "storage_ranges".to_string();
             *METRICS.storage_tries_download_start_time.lock().await = Some(SystemTime::now());
@@ -6933,7 +6932,7 @@ async fn snap2_sync(
     if store.is_inline_merkle_v2() {
         // Download and durably persist bytecodes + stashed pivot body BEFORE activating
         // `ethrexdb.dat`, enforce bytecode completeness in release mode, preauthorize target &
-        // `max_reorg_depth`, activate under the durable pivot manifest, commit RocksDB canonical
+        // `max_reorg_depth`, activate under the durable pivot manifest, commit chain history canonical
         // metadata + `flushed_upto` + recovery cleanup atomically under `Store::lock_fcu`,
         // complete manifest, and only then destroy `flat`.
         if let Err(err) = prepare_pivot_dependencies(
@@ -7876,7 +7875,7 @@ async fn publish_snap_pivot_if_current_with_callback(
 }
 
 /// Download the pivot block body, stash it WITH its durable `STASHED_ACCEPTED` marker, and
-/// durably flush CodeSlab + RocksDB BEFORE activating state.
+/// durably flush CodeSlab + chain history BEFORE activating state.
 ///
 /// Stashing (rather than bare `add_block`) ensures an abandoned or superseded pivot can never
 /// leave an unexecuted body in `BODIES` that a later shallow FCU mistakes for an executed block;
@@ -7891,7 +7890,7 @@ async fn prepare_pivot_body_and_flush(
     let body = fetch_single_block_body(pivot_header, peers.clone(), store, target).await?;
     let block = Block::new(pivot_header.clone(), body);
     store.stash_accepted_block(block).await?;
-    // Flush CodeSlab + RocksDB so bytecodes and stashed pivot body are durable before state activation.
+    // Flush CodeSlab + chain history so bytecodes and stashed pivot body are durable before state activation.
     store.flush_code_slab()?;
     store.flush_all_cfs()?;
     Ok(())
@@ -8226,7 +8225,7 @@ pub(super) async fn publish_ethrexdb_snap_pivot_if_current(
         move |succeeded| {
             if succeeded {
                 // Separate mandatory canonical WAL durability (~1 ms `fdatasync`) from
-                // best-effort manifest cleanup: confirm RocksDB's canonical pivot commit is
+                // best-effort manifest cleanup: confirm chain history's canonical pivot commit is
                 // power-loss durable BEFORE finalizing the manifest or reopening Full execution.
                 let deferred_manifest =
                     complete_v2_manifest.then_some((pivot_num, pivot_hash, pivot_state_root));
@@ -8238,7 +8237,7 @@ pub(super) async fn publish_ethrexdb_snap_pivot_if_current(
                         error!(
                             pivot = pivot_num,
                             error = %err,
-                            "Post-commit RocksDB sync_wal failed under fcu_guard; deferring Full execution reopen until WAL durability is confirmed"
+                            "Post-commit chain history sync_wal failed under fcu_guard; deferring Full execution reopen until WAL durability is confirmed"
                         );
                         return;
                     }
@@ -8272,7 +8271,7 @@ pub(super) async fn publish_ethrexdb_snap_pivot_if_current(
     ));
 
     // Drain persistence FIRST (before any live DB mutation), then move `fcu_guard`, `staged_pivot`
-    // activation, RocksDB canonical FCU commit, confirmed-failure rollback, and
+    // activation, chain history canonical FCU commit, confirmed-failure rollback, and
     // `on_commit_finished` into ONE cancellation-safe blocking task so external cancellation can
     // never release `fcu_guard` early or leave an uncommitted pivot live.
     let fcu_t0 = Instant::now();
@@ -8320,7 +8319,7 @@ pub(super) async fn publish_ethrexdb_snap_pivot_if_current(
     );
 
     // Best-effort post-publication maintenance: clear any remaining ancestor stash markers,
-    // update earliest body frontier, sync RocksDB WAL, schedule async CF SST flush, and clean up
+    // update earliest body frontier, sync chain history WAL, schedule background flush, and clean up
     // code hash scratch dir.
     for hash in stashed_ancestors_to_clear {
         if let Err(err) = store.clear_stashed_accepted_block(hash) {
@@ -8344,7 +8343,7 @@ pub(super) async fn publish_ethrexdb_snap_pivot_if_current(
             warn!("Post-snap frontier reconciliation failed (pivot already published): {err}");
         }
     }
-    // Fsync RocksDB WAL (~1 ms) after post-publication metadata updates so `earliest_block_number`
+    // Fsync chain history WAL (~1 ms) after post-publication metadata updates so `earliest_block_number`
     // and cleared ancestor stashes are guaranteed durable before reporting success or spawning
     // asynchronous SST materialization.
     {
@@ -8354,7 +8353,9 @@ pub(super) async fn publish_ethrexdb_snap_pivot_if_current(
     if store.is_inline_merkle_v2()
         && let Err(err) = store.spawn_background_flush_all_cfs()
     {
-        warn!("Post-snap background RocksDB flush spawn failed (pivot already WAL-durable): {err}");
+        warn!(
+            "Post-snap background chain history flush spawn failed (pivot already WAL-durable): {err}"
+        );
     }
     let code_hashes_dir = get_code_hashes_snapshots_dir(datadir);
     if let Err(err) = crate::sync::remove_dir_under_cycle_barrier_cancellable(
@@ -9834,7 +9835,6 @@ pub fn validate_bytecodes(store: Store, state_root: H256) -> bool {
 }
 
 /// Build the account trie using the served storage roots.
-#[cfg(not(feature = "rocksdb"))]
 async fn insert_accounts(
     store: Store,
     account_state_snapshots_dir: &Path,
@@ -9907,97 +9907,6 @@ async fn insert_accounts(
     }
     info!("computed_state_root {computed_state_root}");
     Ok(computed_state_root)
-}
-
-/// Ingest and stream account leaves in key order with a single database open.
-#[cfg(feature = "rocksdb")]
-#[allow(clippy::expect_used)]
-async fn insert_accounts(
-    store: Store,
-    account_state_snapshots_dir: &Path,
-    datadir: &Path,
-    cancel: &Arc<AtomicBool>,
-    cycle_guard: tokio::sync::OwnedRwLockReadGuard<()>,
-) -> Result<H256, SyncError> {
-    use crate::utils::get_rocksdb_temp_accounts_dir;
-    use ethrex_trie::trie_sorted::trie_from_sorted_accounts_wrap;
-
-    let file_paths = async_fs::read_dir_paths(account_state_snapshots_dir).await?;
-    let snap_dir = account_state_snapshots_dir.to_path_buf();
-    let temp_dir = get_rocksdb_temp_accounts_dir(datadir);
-    let db_path = temp_dir.clone();
-    let cancel_inner = cancel.clone();
-    // P1-1: Hold `cycle_guard` on the blocking thread all the way through `remove_dir_all` so
-    // external cancellation can NEVER release the barrier while directory cleanup is still running.
-    let root = tokio::task::spawn_blocking(move || -> Result<H256, SyncError> {
-        let _cycle_guard = cycle_guard;
-        if cancel_inner.load(Ordering::Acquire) {
-            return Ok(*EMPTY_TRIE_HASH);
-        }
-        let mut db_options = rocksdb::Options::default();
-        db_options.create_if_missing(true);
-        let db = rocksdb::DB::open(&db_options, db_path)
-            .map_err(|e| SyncError::AccountTempDBDirNotFound(e.to_string()))?;
-        // Both directories live on the same filesystem. Move SSTs to avoid a copy.
-        let mut ingest_opts = rocksdb::IngestExternalFileOptions::default();
-        ingest_opts.set_move_files(true);
-        db.ingest_external_file_opts(&ingest_opts, file_paths)
-            .map_err(|err| SyncError::RocksDBError(err.into_string()))?;
-
-        if cancel_inner.load(Ordering::Acquire) {
-            return Ok(*EMPTY_TRIE_HASH);
-        }
-
-        let trie = store.open_direct_state_trie(*EMPTY_TRIE_HASH)?;
-        let mut read_error = None;
-        let mut entries = db
-            .full_iterator(rocksdb::IteratorMode::Start)
-            .map_while(|row| {
-                if cancel_inner.load(Ordering::Relaxed) {
-                    return None;
-                }
-                match row {
-                    Ok((key, value)) => {
-                        METRICS
-                            .account_tries_inserted
-                            .fetch_add(1, Ordering::Relaxed);
-                        Some((H256::from_slice(&key), value.into_vec()))
-                    }
-                    Err(err) => {
-                        read_error = Some(SyncError::RocksDBError(err.into_string()));
-                        None
-                    }
-                }
-            });
-        let root = trie_from_sorted_accounts_wrap(trie.db(), &mut entries)
-            .map_err(SyncError::TrieGenerationError)?;
-        drop(entries);
-        drop(db);
-        if let Some(err) = read_error {
-            return Err(err);
-        }
-        if !cancel_inner.load(Ordering::Acquire) {
-            ethrex_storage::remove_dir_all_cancellable_nofollow(&snap_dir, || {
-                cancel_inner.load(Ordering::Acquire)
-            })
-            .map_err(|e| {
-                SyncError::Store(StoreError::Custom(format!(
-                    "failed to remove account state snapshots dir: {e}"
-                )))
-            })?;
-            ethrex_storage::remove_dir_all_cancellable_nofollow(&temp_dir, || {
-                cancel_inner.load(Ordering::Acquire)
-            })
-            .map_err(|e| {
-                SyncError::Store(StoreError::Custom(format!(
-                    "failed to remove rocksdb temp accounts dir: {e}"
-                )))
-            })?;
-        }
-        Ok(root)
-    })
-    .await??;
-    Ok(root)
 }
 
 #[cfg(test)]
@@ -10375,7 +10284,7 @@ mod block_sync_state_tests {
         let mut peers = PeerHandler::new(client_ctx.table.clone(), initiator);
         *peers.latest_fcu_head.lock().await = head_hash;
 
-        // Deliberately slow account-trie build (10s!) simulating a 30-min Mainnet RocksDB trie build.
+        // Deliberately slow account-trie build (10s!) simulating a 30-min Mainnet intermediate trie build.
         let mut slow_build_accounts: tokio::task::JoinHandle<Result<H256, SyncError>> =
             tokio::spawn(async {
                 tokio::time::sleep(Duration::from_secs(10)).await;

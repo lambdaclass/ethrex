@@ -1,4 +1,4 @@
-#![cfg(feature = "rocksdb")]
+#![cfg(feature = "ethrexdb")]
 
 use std::fs::OpenOptions;
 use std::sync::atomic::AtomicBool;
@@ -594,25 +594,26 @@ async fn read_only_backend_history_read_refuses_state_and_retains_datadir_lock()
 }
 
 #[tokio::test]
-async fn store_open_read_only_rocksdb_enforces_datadir_lock_live_writer_and_escaping_view_lifetime()
-{
+async fn store_open_read_only_ethrexdb_pure_enforces_datadir_lock_live_writer_and_escaping_view_lifetime()
+ {
     let dir = tempfile::tempdir().expect("tempdir");
     let (genesis, addr, slot, val, code) = seed_genesis_account();
 
-    // 1. Seed a legacy RocksDB datadir and verify a live `Store::new(..., RocksDB)` writer
+    // 1. Seed a pure EthrexDB datadir and verify a live `Store::new(..., EthrexDB)` writer
     //    blocks `Store::open_read_only` directly (even without an outer CLI `DatadirLock`).
     {
-        let mut store = Store::new(dir.path(), EngineType::RocksDB).expect("open rocksdb");
+        let mut store =
+            Store::new(dir.path(), EngineType::EthrexDbPureRust).expect("open ethrexdb_pure");
         store.add_initial_state(genesis).await.expect("add genesis");
         assert!(
             Store::open_read_only(dir.path()).is_err(),
-            "open_read_only must fail closed while a direct RocksDB Store writer is open"
+            "open_read_only must fail closed while a direct EthrexDB Store writer is open"
         );
-        store.shutdown().await.expect("shutdown rocksdb");
+        store.shutdown().await.expect("shutdown ethrexdb_pure");
     }
 
     // 2. When an outer CLI `DatadirLock` holds LOCK_EX, `Store::open_read_only` MUST fail closed,
-    //    while `Store::new(..., RocksDB)` in the SAME process upgrades and retains LOCK_EX so
+    //    while `Store::new(..., EthrexDB)` in the SAME process upgrades and retains LOCK_EX so
     //    dropping the outer `DatadirLock` (and even dropping `Store` while an escaping writable
     //    trie remains alive) STILL blocks `Store::open_read_only`!
     {
@@ -621,7 +622,7 @@ async fn store_open_read_only_rocksdb_enforces_datadir_lock_live_writer_and_esca
             Store::open_read_only(dir.path()).is_err(),
             "open_read_only must fail closed while CLI DatadirLock holds LOCK_EX"
         );
-        let store = Store::new(dir.path(), EngineType::RocksDB)
+        let store = Store::new(dir.path(), EngineType::EthrexDbPureRust)
             .expect("Store::new in same process must cooperate with outer CLI DatadirLock");
         // Drop the outer CLI lock while Store is still alive: Store's backend MUST retain LOCK_EX!
         drop(cli_lock);
@@ -636,7 +637,7 @@ async fn store_open_read_only_rocksdb_enforces_datadir_lock_live_writer_and_esca
         let escaping_writable_trie = store
             .open_direct_state_trie(header0.state_root)
             .expect("open writable trie");
-        store.shutdown().await.expect("shutdown rocksdb");
+        store.shutdown().await.expect("shutdown ethrexdb_pure");
         drop(store);
         assert!(
             Store::open_read_only(dir.path()).is_err(),
@@ -645,7 +646,7 @@ async fn store_open_read_only_rocksdb_enforces_datadir_lock_live_writer_and_esca
         drop(escaping_writable_trie);
     }
 
-    // 3. Multiple concurrent read-only RocksDB mounts succeed simultaneously with 0 writer threads.
+    // 3. Multiple concurrent read-only EthrexDB mounts succeed simultaneously with 0 writer threads.
     let mut ro1 = Store::open_read_only(dir.path()).expect("open ro1");
     let ro2 = Store::open_read_only(dir.path()).expect("open ro2");
 
@@ -701,7 +702,7 @@ async fn store_open_read_only_rocksdb_enforces_datadir_lock_live_writer_and_esca
     //    fail closed.
     assert!(DatadirLock::try_acquire(dir.path()).is_err());
     assert!(
-        Store::new(dir.path(), EngineType::RocksDB).is_err(),
+        Store::new(dir.path(), EngineType::EthrexDbPureRust).is_err(),
         "direct Store::new must fail closed while read-only mounts hold LOCK_SH"
     );
 
@@ -725,7 +726,7 @@ async fn store_open_read_only_rocksdb_enforces_datadir_lock_live_writer_and_esca
         "escaping trie handle must keep LOCK_SH held after Store drops"
     );
     assert!(
-        Store::new(dir.path(), EngineType::RocksDB).is_err(),
+        Store::new(dir.path(), EngineType::EthrexDbPureRust).is_err(),
         "direct Store::new must stay blocked while escaping trie handle is alive"
     );
 
@@ -742,9 +743,10 @@ async fn store_open_read_only_on_0555_directory_requires_existing_lock_file() {
     let dir = tempfile::tempdir().expect("tempdir");
     let (genesis, addr, _slot, _val, _code) = seed_genesis_account();
     {
-        let mut store = Store::new(dir.path(), EngineType::RocksDB).expect("open rocksdb");
+        let mut store =
+            Store::new(dir.path(), EngineType::EthrexDbPureRust).expect("open ethrexdb_pure");
         store.add_initial_state(genesis).await.expect("add genesis");
-        store.shutdown().await.expect("shutdown rocksdb");
+        store.shutdown().await.expect("shutdown ethrexdb_pure");
     }
 
     let lock_path = dir.path().join(DATADIR_LOCK_FILENAME);

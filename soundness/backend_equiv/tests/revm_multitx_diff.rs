@@ -4,7 +4,7 @@
 //! Oracle (`revm 43.0.3`) (`P0.G6`).
 //!
 //! Proves bit-for-bit consensus equivalence across 6 execution engines/paths:
-//!   `revm 43.0.3 (independent EVM reference oracle) ≡ serial LEVM (RocksDB)
+//!   `revm 43.0.3 (independent EVM reference oracle) ≡ serial LEVM (in-memory MPT)
 //!    ≡ EthrexDB v6 + .lidx + CodeSlab ≡ Block-STM speculative parallel (WarmedTxs)
 //!    ≡ build_payload_with_transactions ≡ ethrex-guest-program stateless validation`
 //!
@@ -58,14 +58,14 @@
 //! 3. **`mutated_invalid_multitx_blocks_differential_parity_vs_revm`**:
 //!    - 15 multi-tx transaction-level consensus violations (with 2 valid independent prefix txs and
 //!      independent prefix validity proof on `txs[..tx_idx]` across `revm` + `LEVM` on both
-//!      `RocksDB` and `EthrexDB`!) across the `revm`-backed oracle (14 `revm::InvalidTransaction` +
-//!      1 harness-checked cumulative `BlockGasLimitExceeded`, all with exact `tx_idx`), `RocksDB`
+//!      `in-memory MPT` and `EthrexDB`!) across the `revm`-backed oracle (14 `revm::InvalidTransaction` +
+//!      1 harness-checked cumulative `BlockGasLimitExceeded`, all with exact `tx_idx`), `in-memory MPT`
 //!      (15/15), `EthrexDB v6` (15/15), `guest-program` stateless validation (15/15), and explicit
 //!      `Block-STM` (14/14 EVM-layer cases with exact `reused_holds_passed() == tx_idx` Pigeonhole
 //!      proof that every prefix tx `0..tx_idx` was captured & canonically reused before rejection;
-//!      `invalid_chain_id` is enforced pre-EVM by `validate_block` across RocksDB/EthrexDB/guest) —
+//!      `invalid_chain_id` is enforced pre-EVM by `validate_block` across in-memory MPT/EthrexDB/guest) —
 //!      PLUS 6 block-commitment & signature corruptions (`state_root`, `receipts_root`,
-//!      `logs_bloom`, `gas_used`, `requests_hash`, invalid tx signature) across `RocksDB`,
+//!      `logs_bloom`, `gas_used`, `requests_hash`, invalid tx signature) across `in-memory MPT`,
 //!      `EthrexDB v6`, and `guest-program` (with sender-recovery-specific diagnostic checks and
 //!      shared recovery probe on the oracle), asserting complete live + durable + direct flat +
 //!      absent-body + `inline_merkle_v2_has_block` (under both advertised & valid-B2 roots)
@@ -112,7 +112,7 @@ use ethrex_soundness_parallel_equiv::{
 use ethrex_storage::api::StorageBackend;
 use ethrex_storage::api::tables::{ACCOUNT_CODE_METADATA, ACCOUNT_CODES};
 use ethrex_storage::backend::ethrexdb_hybrid::EthrexDbHybridBackend;
-use ethrex_storage::backend::rocksdb::RocksDBBackend;
+use ethrex_storage::backend::pure_rust_history::HistorySnapshot;
 use ethrex_storage::{ETHREXDB_CODE_FILENAME, EngineType, Store, StoreConfig};
 use ethrex_trie::Trie;
 use ethrex_vm::backends::VMType;
@@ -192,16 +192,16 @@ fn assert_no_external_storage_path_overrides() {
     }
 }
 
-fn open_rocksdb_store(path: &Path) -> Store {
+fn open_memory_store(path: &Path) -> Store {
     Store::new_with_config(
         path,
-        EngineType::RocksDB,
+        EngineType::InMemory,
         StoreConfig {
-            rocksdb_block_cache_size: SMALL_BLOCK_CACHE_BYTES,
+            history_cache_size: SMALL_BLOCK_CACHE_BYTES,
             ..Default::default()
         },
     )
-    .unwrap_or_else(|e| panic!("open RocksDB at {}: {e}", path.display()))
+    .unwrap_or_else(|e| panic!("open in-memory MPT at {}: {e}", path.display()))
 }
 
 fn open_hybrid_store(path: &Path) -> (Store, Arc<EthrexDbHybridBackend>) {
@@ -235,16 +235,16 @@ fn assert_ethrexdb_lidx_attached(label: &str, datadir: &Path, backend: &EthrexDb
 
 /// Hash-addressed physical `CodeSlab` residency check: verifies every live contract code hash is
 /// served byte-identically from `CodeSlab` with matching `ACCOUNT_CODE_METADATA` length, cleanly
-/// closes the primary EthrexDB/RocksDB writer handles (eliminating any background compaction race
-/// against `open_read_only`), and proves every live code hash is absent from RocksDB's
-/// `ACCOUNT_CODES` CF (so RocksDB fallback is impossible).
+/// closes the primary EthrexDB/in-memory MPT writer handles (eliminating any background compaction race
+/// against `open_read_only`), and proves every live code hash is absent from in-memory MPT's
+/// `ACCOUNT_CODES` CF (so in-memory MPT fallback is impossible).
 fn assert_codeslab_hash_addressed_residency(
     label: &str,
     edb_dir: &Path,
     edb_bc: Blockchain,
     edb_backend: Arc<EthrexDbHybridBackend>,
     edb_store: Store,
-    rocks_store: &Store,
+    serial_mpt_store: &Store,
     accounts: &AccountMap,
 ) {
     let live_hashes: BTreeSet<H256> = accounts
@@ -259,10 +259,10 @@ fn assert_codeslab_hash_addressed_residency(
 
     let mut total_bytes = 0u64;
     for &code_hash in &live_hashes {
-        let ref_code = rocks_store
+        let ref_code = serial_mpt_store
             .get_account_code_no_cache(code_hash)
-            .unwrap_or_else(|e| panic!("{label}: rocks get_account_code({code_hash:#x}): {e}"))
-            .unwrap_or_else(|| panic!("{label}: rocks missing live code {code_hash:#x}"));
+            .unwrap_or_else(|e| panic!("{label}: serial_mpt get_account_code({code_hash:#x}): {e}"))
+            .unwrap_or_else(|| panic!("{label}: serial_mpt missing live code {code_hash:#x}"));
         total_bytes = total_bytes.saturating_add(ref_code.code().len() as u64);
 
         let raw_opt = edb_backend
@@ -301,28 +301,30 @@ fn assert_codeslab_hash_addressed_residency(
     edb_store
         .flush_code_slab()
         .unwrap_or_else(|e| panic!("{label}: edb flush_code_slab: {e}"));
-    // Close primary writer handles BEFORE opening RocksDB read-only so background compaction
+    // Close primary writer handles BEFORE opening in-memory MPT read-only so background compaction
     // cannot delete SSTs mid-open!
     drop(edb_bc);
     drop(edb_store);
     drop(edb_backend);
 
-    let rocks_ro = RocksDBBackend::open_read_only(edb_dir).unwrap_or_else(|e| {
+    let serial_mpt_ro = HistorySnapshot::open(edb_dir).unwrap_or_else(|e| {
         panic!(
-            "{label}: RocksDBBackend::open_read_only({}) failed: {e}",
+            "{label}: HistorySnapshot::open({}) failed: {e}",
             edb_dir.display()
         )
     });
-    let rocks_ro_view = rocks_ro
+    let serial_mpt_ro_view = serial_mpt_ro
         .begin_read()
-        .unwrap_or_else(|e| panic!("{label}: rocks_ro.begin_read: {e}"));
+        .unwrap_or_else(|e| panic!("{label}: serial_mpt_ro.begin_read: {e}"));
     for &code_hash in &live_hashes {
-        let rocks_entry = rocks_ro_view
+        let serial_mpt_entry = serial_mpt_ro_view
             .get(ACCOUNT_CODES, code_hash.as_bytes())
-            .unwrap_or_else(|e| panic!("{label}: rocks_ro ACCOUNT_CODES({code_hash:#x}): {e}"));
+            .unwrap_or_else(|e| {
+                panic!("{label}: serial_mpt_ro ACCOUNT_CODES({code_hash:#x}): {e}")
+            });
         assert!(
-            rocks_entry.is_none(),
-            "{label}: live bytecode {code_hash:#x} unexpectedly persisted in RocksDB ACCOUNT_CODES instead of CodeSlab-only storage"
+            serial_mpt_entry.is_none(),
+            "{label}: live bytecode {code_hash:#x} unexpectedly persisted in in-memory MPT ACCOUNT_CODES instead of CodeSlab-only storage"
         );
     }
 
@@ -2018,7 +2020,7 @@ fn build_block_args(
     }
 }
 
-fn collect_rocksdb_world_state(
+fn collect_memory_world_state(
     label: &str,
     store: &Store,
     state_root: H256,
@@ -2027,12 +2029,14 @@ fn collect_rocksdb_world_state(
     let mut storages = BTreeMap::new();
     for (acct_hash, acct) in store
         .iter_accounts_from(state_root, H256::zero())
-        .unwrap_or_else(|e| panic!("{label}: rocks iter_accounts_from: {e}"))
+        .unwrap_or_else(|e| panic!("{label}: serial_mpt iter_accounts_from: {e}"))
     {
         if acct.storage_root != *EMPTY_TRIE_HASH
             && let Some(iter) = store
                 .iter_storage_from(state_root, acct_hash, H256::zero())
-                .unwrap_or_else(|e| panic!("{label}: rocks iter_storage_from({acct_hash:#x}): {e}"))
+                .unwrap_or_else(|e| {
+                    panic!("{label}: serial_mpt iter_storage_from({acct_hash:#x}): {e}")
+                })
         {
             let mut slots = BTreeMap::new();
             for (sh, v) in iter {
@@ -2415,13 +2419,13 @@ struct ChainDiffResult {
 }
 
 /// Core 6-way differential runner executing a sequence of multi-tx blocks across:
-///   1. `build_payload_with_transactions` (RocksDB & EthrexDB v6 — full `PayloadBuildResult` parity!)
+///   1. `build_payload_with_transactions` (in-memory MPT & EthrexDB v6 — full `PayloadBuildResult` parity!)
 ///   2. Independent `revm 43.0.3` full-block reference oracle
-///   3. Serial LEVM on `RocksDB` (`add_block`)
+///   3. Serial LEVM on `in-memory MPT` (`add_block`)
 ///   4. Optimized pipeline on `EthrexDbHybrid` v6 + `.lidx` + `CodeSlab` (`add_block_pipeline` +
 ///      `FlatStateCache` + `verify_inline_merkle_v2()` + flat storage + hash-addressed CodeSlab)
 ///   5. Explicit Block-STM (`WarmedTxs` + `LEVM::warm_block` + `execute_block_pipeline`)
-///   6. Stateless `ethrex-guest-program` (per-block on EthrexDB + full 8-block chain on RocksDB +
+///   6. Stateless `ethrex-guest-program` (per-block on EthrexDB + full 8-block chain on in-memory MPT +
 ///      1-bit `InvalidFinalStateTrie` negative probe)
 async fn run_six_way_chain_differential(
     suite_label: &str,
@@ -2429,21 +2433,21 @@ async fn run_six_way_chain_differential(
     spec: SpecId,
     block_specs: Vec<(BuildPayloadArgs, Vec<Transaction>, usize)>,
 ) -> ChainDiffResult {
-    let rocks_dir = tempfile::tempdir().unwrap_or_else(|e| panic!("rocks tempdir: {e}"));
+    let serial_mpt_dir = tempfile::tempdir().unwrap_or_else(|e| panic!("serial_mpt tempdir: {e}"));
     let edb_dir = tempfile::tempdir().unwrap_or_else(|e| panic!("edb tempdir: {e}"));
 
-    let mut rocks_store = open_rocksdb_store(rocks_dir.path());
-    rocks_store
+    let mut serial_mpt_store = open_memory_store(serial_mpt_dir.path());
+    serial_mpt_store
         .add_initial_state(genesis.clone())
         .await
-        .unwrap_or_else(|e| panic!("{suite_label}: rocks genesis: {e}"));
+        .unwrap_or_else(|e| panic!("{suite_label}: serial_mpt genesis: {e}"));
     let (mut edb_store, edb_backend) = open_hybrid_store(edb_dir.path());
     edb_store
         .add_initial_state(genesis.clone())
         .await
         .unwrap_or_else(|e| panic!("{suite_label}: edb genesis: {e}"));
 
-    let genesis_hdr = rocks_store
+    let genesis_hdr = serial_mpt_store
         .get_block_header(0)
         .unwrap_or_else(|e| panic!("{suite_label}: genesis hdr: {e}"))
         .unwrap_or_else(|| panic!("{suite_label}: missing genesis hdr"));
@@ -2457,7 +2461,7 @@ async fn run_six_way_chain_differential(
         "{suite_label}: revm genesis state_root MUST match ethrex genesis state_root"
     );
 
-    let rocks_bc = Blockchain::default_with_store(rocks_store.clone());
+    let serial_mpt_bc = Blockchain::default_with_store(serial_mpt_store.clone());
     let edb_bc = Blockchain::default_with_store(edb_store.clone()).with_flat_state_cache(
         FlatStateCacheBudget {
             slot_bytes: 8 << 20,
@@ -2490,14 +2494,14 @@ async fn run_six_way_chain_differential(
         let block_label = format!("{suite_label}_block_{}", idx + 1);
         args.parent = parent_hdr.hash();
 
-        // 1. Build block via `build_payload_with_transactions` on BOTH RocksDB and EthrexDB v6,
+        // 1. Build block via `build_payload_with_transactions` on BOTH in-memory MPT and EthrexDB v6,
         //    asserting COMPLETE `PayloadBuildResult` parity (all 7 fields: payload, block_value,
         //    receipts, requests, account_updates, blobs_bundle + fork version, block_access_list)!
-        let rocks_tpl = create_payload(&args, &rocks_store, Bytes::new())
-            .unwrap_or_else(|e| panic!("{block_label}: rocks create_payload: {e}"));
-        let rocks_built = rocks_bc
-            .build_payload_with_transactions(rocks_tpl, txs.clone())
-            .unwrap_or_else(|e| panic!("{block_label}: rocks build_payload: {e}"));
+        let serial_mpt_tpl = create_payload(&args, &serial_mpt_store, Bytes::new())
+            .unwrap_or_else(|e| panic!("{block_label}: serial_mpt create_payload: {e}"));
+        let serial_mpt_built = serial_mpt_bc
+            .build_payload_with_transactions(serial_mpt_tpl, txs.clone())
+            .unwrap_or_else(|e| panic!("{block_label}: serial_mpt build_payload: {e}"));
 
         let edb_tpl = create_payload(&args, &edb_store, Bytes::new())
             .unwrap_or_else(|e| panic!("{block_label}: edb create_payload: {e}"));
@@ -2506,69 +2510,73 @@ async fn run_six_way_chain_differential(
             .unwrap_or_else(|e| panic!("{block_label}: edb build_payload: {e}"));
 
         assert_eq!(
-            rocks_built.payload.header, edb_built.payload.header,
-            "{block_label}: build_payload header diverged between RocksDB and EthrexDB v6"
+            serial_mpt_built.payload.header, edb_built.payload.header,
+            "{block_label}: build_payload header diverged between in-memory MPT and EthrexDB v6"
         );
         assert_eq!(
-            rocks_built.payload.body, edb_built.payload.body,
-            "{block_label}: build_payload body diverged between RocksDB and EthrexDB v6"
+            serial_mpt_built.payload.body, edb_built.payload.body,
+            "{block_label}: build_payload body diverged between in-memory MPT and EthrexDB v6"
         );
         assert_eq!(
-            rocks_built.payload.body.transactions, txs,
+            serial_mpt_built.payload.body.transactions, txs,
             "{block_label}: build_payload dropped or reordered input transactions"
         );
         assert_eq!(
-            rocks_built.block_value, edb_built.block_value,
+            serial_mpt_built.block_value, edb_built.block_value,
             "{block_label}: build_payload block_value diverged"
         );
         assert_eq!(
-            rocks_built.receipts, edb_built.receipts,
+            serial_mpt_built.receipts, edb_built.receipts,
             "{block_label}: build_payload receipts diverged"
         );
-        let r_req_bytes: Vec<&[u8]> = rocks_built.requests.iter().map(|r| r.0.as_ref()).collect();
+        let r_req_bytes: Vec<&[u8]> = serial_mpt_built
+            .requests
+            .iter()
+            .map(|r| r.0.as_ref())
+            .collect();
         let e_req_bytes: Vec<&[u8]> = edb_built.requests.iter().map(|r| r.0.as_ref()).collect();
         assert_eq!(
             r_req_bytes, e_req_bytes,
             "{block_label}: build_payload requests diverged"
         );
         assert_eq!(
-            merge_and_canonicalize_updates(vec![rocks_built.account_updates.clone()]),
+            merge_and_canonicalize_updates(vec![serial_mpt_built.account_updates.clone()]),
             merge_and_canonicalize_updates(vec![edb_built.account_updates.clone()]),
             "{block_label}: build_payload account_updates diverged"
         );
         assert_eq!(
-            rocks_built.blobs_bundle, edb_built.blobs_bundle,
+            serial_mpt_built.blobs_bundle, edb_built.blobs_bundle,
             "{block_label}: build_payload blobs_bundle diverged"
         );
         assert_eq!(
-            rocks_built.blobs_bundle.version, expected_blobs_bundle_version,
+            serial_mpt_built.blobs_bundle.version, expected_blobs_bundle_version,
             "{block_label}: unexpected blobs_bundle fork version"
         );
         assert!(
-            rocks_built.blobs_bundle.blobs.is_empty()
-                && rocks_built.blobs_bundle.commitments.is_empty()
-                && rocks_built.blobs_bundle.proofs.is_empty(),
+            serial_mpt_built.blobs_bundle.blobs.is_empty()
+                && serial_mpt_built.blobs_bundle.commitments.is_empty()
+                && serial_mpt_built.blobs_bundle.proofs.is_empty(),
             "{block_label}: non-blob corpus must produce empty blobs_bundle contents"
         );
         assert_eq!(
-            rocks_built.block_access_list, edb_built.block_access_list,
+            serial_mpt_built.block_access_list, edb_built.block_access_list,
             "{block_label}: build_payload block_access_list diverged"
         );
         assert!(
-            rocks_built.block_access_list.is_none(),
+            serial_mpt_built.block_access_list.is_none(),
             "{block_label}: Prague/Osaka build_payload must have block_access_list == None"
         );
-        let block = rocks_built.payload;
+        let block = serial_mpt_built.payload;
 
         // 2. Execute the exact multi-tx block on the independent `revm 43.0.3` reference oracle!
         let revm_out = revm_oracle
             .execute_block(&block)
             .unwrap_or_else(|e| panic!("{block_label}: revm oracle rejected valid block: {e:?}"));
         assert_eq!(
-            rocks_built.receipts, revm_out.receipts,
+            serial_mpt_built.receipts, revm_out.receipts,
             "{block_label}: build_payload receipts diverged vs revm"
         );
-        let built_non_empty_reqs: Vec<Bytes> = rocks_built
+        let built_non_empty_reqs: Vec<Bytes> = serial_mpt_built
             .requests
             .iter()
             .filter(|r| r.0.len() > 1)
@@ -2603,13 +2611,13 @@ async fn run_six_way_chain_differential(
             min_warmed_senders,
         );
 
-        // 4. Import block on BOTH RocksDB (serial `add_block`) AND EthrexDB v6 (`add_block_pipeline`)!
-        rocks_bc
+        // 4. Import block on BOTH in-memory MPT (serial `add_block`) AND EthrexDB v6 (`add_block_pipeline`)!
+        serial_mpt_bc
             .add_block(block.clone())
-            .unwrap_or_else(|e| panic!("{block_label}: RocksDB serial add_block: {e}"));
-        apply_fork_choice_with_deep_reorg(&rocks_bc, block.hash(), genesis_hash, genesis_hash)
+            .unwrap_or_else(|e| panic!("{block_label}: in-memory MPT serial add_block: {e}"));
+        apply_fork_choice_with_deep_reorg(&serial_mpt_bc, block.hash(), genesis_hash, genesis_hash)
             .await
-            .unwrap_or_else(|e| panic!("{block_label}: RocksDB FCU: {e}"));
+            .unwrap_or_else(|e| panic!("{block_label}: in-memory MPT FCU: {e}"));
 
         edb_bc
             .add_block_pipeline(block.clone(), None)
@@ -2659,11 +2667,11 @@ async fn run_six_way_chain_differential(
 
         let mut prev_cum_gas = 0u64;
         for (tx_idx, expected_tx) in revm_out.tx_outcomes.iter().enumerate() {
-            let r_receipt = rocks_store
+            let r_receipt = serial_mpt_store
                 .get_receipt(block.header.number, tx_idx as u64)
                 .await
-                .unwrap_or_else(|e| panic!("{block_label}: rocks get_receipt({tx_idx}): {e}"))
-                .unwrap_or_else(|| panic!("{block_label}: rocks missing receipt {tx_idx}"));
+                .unwrap_or_else(|e| panic!("{block_label}: serial_mpt get_receipt({tx_idx}): {e}"))
+                .unwrap_or_else(|| panic!("{block_label}: serial_mpt missing receipt {tx_idx}"));
             let e_receipt = edb_store
                 .get_receipt(block.header.number, tx_idx as u64)
                 .await
@@ -2671,7 +2679,7 @@ async fn run_six_way_chain_differential(
                 .unwrap_or_else(|| panic!("{block_label}: edb missing receipt {tx_idx}"));
             assert_eq!(
                 r_receipt, e_receipt,
-                "{block_label} tx[{tx_idx}]: RocksDB vs EthrexDB receipt diverged"
+                "{block_label} tx[{tx_idx}]: in-memory MPT vs EthrexDB receipt diverged"
             );
             assert_eq!(
                 r_receipt, revm_out.receipts[tx_idx],
@@ -2699,21 +2707,21 @@ async fn run_six_way_chain_differential(
             }
         }
 
-        // Full world-state AccountState + storage map equality: `revm` == `RocksDB` == `EthrexDB v6`!
-        let (rocks_accounts, rocks_storages) =
-            collect_rocksdb_world_state(&block_label, &rocks_store, block.header.state_root);
+        // Full world-state AccountState + storage map equality: `revm` == `in-memory MPT` == `EthrexDB v6`!
+        let (serial_mpt_accounts, serial_mpt_storages) =
+            collect_memory_world_state(&block_label, &serial_mpt_store, block.header.state_root);
         let edb_accounts = collect_ethrexdb_accounts(&block_label, &edb_store);
         assert_eq!(
-            rocks_accounts, revm_out.accounts,
-            "{block_label}: full world-state AccountState map diverged between RocksDB and revm!"
+            serial_mpt_accounts, revm_out.accounts,
+            "{block_label}: full world-state AccountState map diverged between in-memory MPT and revm!"
         );
         assert_eq!(
             edb_accounts, revm_out.accounts,
             "{block_label}: full world-state AccountState map diverged between EthrexDB v6 and revm!"
         );
         assert_eq!(
-            rocks_storages, revm_out.storages,
-            "{block_label}: full world-state storage slots diverged between RocksDB and revm!"
+            serial_mpt_storages, revm_out.storages,
+            "{block_label}: full world-state storage slots diverged between in-memory MPT and revm!"
         );
         assert_ethrexdb_flat_storage_matches_revm(
             &block_label,
@@ -2760,15 +2768,15 @@ async fn run_six_way_chain_differential(
         edb_bc,
         edb_backend,
         edb_store,
-        &rocks_store,
+        &serial_mpt_store,
         &final_revm.accounts,
     );
 
     // 6. Full 8-block chain stateless `ethrex-guest-program` validation + negative 1-bit probe!
-    let witness = rocks_bc
+    let witness = serial_mpt_bc
         .generate_witness_for_blocks(&built_blocks)
         .await
-        .unwrap_or_else(|e| panic!("{suite_label}: rocks generate_witness_for_blocks: {e}"));
+        .unwrap_or_else(|e| panic!("{suite_label}: serial_mpt generate_witness_for_blocks: {e}"));
     validate_blocks_statelessly(&built_blocks, witness.clone(), Arc::new(NativeCrypto))
         .unwrap_or_else(|e| panic!("{suite_label}: validate_blocks_statelessly failed: {e}"));
 
@@ -4805,27 +4813,28 @@ async fn mutated_invalid_multitx_blocks_differential_parity_vs_revm() {
         },
     );
 
-    let rocks_dir = tempfile::tempdir().unwrap_or_else(|e| panic!("inv rocks tempdir: {e}"));
+    let serial_mpt_dir =
+        tempfile::tempdir().unwrap_or_else(|e| panic!("inv serial_mpt tempdir: {e}"));
     let edb_dir = tempfile::tempdir().unwrap_or_else(|e| panic!("inv edb tempdir: {e}"));
-    let mut rocks_store = open_rocksdb_store(rocks_dir.path());
-    rocks_store
+    let mut serial_mpt_store = open_memory_store(serial_mpt_dir.path());
+    serial_mpt_store
         .add_initial_state(genesis.clone())
         .await
-        .unwrap_or_else(|e| panic!("inv rocks genesis: {e}"));
+        .unwrap_or_else(|e| panic!("inv serial_mpt genesis: {e}"));
     let (mut edb_store, edb_backend) = open_hybrid_store(edb_dir.path());
     edb_store
         .add_initial_state(genesis.clone())
         .await
         .unwrap_or_else(|e| panic!("inv edb genesis: {e}"));
 
-    let genesis_hdr = rocks_store
+    let genesis_hdr = serial_mpt_store
         .get_block_header(0)
         .unwrap_or_else(|e| panic!("inv genesis hdr: {e}"))
         .unwrap_or_else(|| panic!("missing inv genesis hdr"));
     let genesis_hash = genesis_hdr.hash();
 
     let mut revm_parent = RevmChainOracle::from_genesis(&genesis, genesis_hash, SpecId::OSAKA);
-    let rocks_bc = Blockchain::default_with_store(rocks_store.clone());
+    let serial_mpt_bc = Blockchain::default_with_store(serial_mpt_store.clone());
     let edb_bc = Blockchain::default_with_store(edb_store.clone());
 
     // Parent Block 1: advances senders[0] nonce 0 -> 1 so `nonce_too_low` is testable.
@@ -4848,9 +4857,9 @@ async fn mutated_invalid_multitx_blocks_differential_parity_vs_revm() {
             120_000,
         ),
     ];
-    let b1_tpl = create_payload(&b1_args, &rocks_store, Bytes::new())
+    let b1_tpl = create_payload(&b1_args, &serial_mpt_store, Bytes::new())
         .unwrap_or_else(|e| panic!("b1 create_payload: {e}"));
-    let b1 = rocks_bc
+    let b1 = serial_mpt_bc
         .build_payload_with_transactions(b1_tpl, b1_txs)
         .unwrap_or_else(|e| panic!("b1 build_payload: {e}"))
         .payload;
@@ -4859,12 +4868,12 @@ async fn mutated_invalid_multitx_blocks_differential_parity_vs_revm() {
         .unwrap_or_else(|e| panic!("revm B1 failed: {e:?}"));
     assert_eq!(revm_b1.state_root, b1.header.state_root);
 
-    rocks_bc
+    serial_mpt_bc
         .add_block(b1.clone())
-        .unwrap_or_else(|e| panic!("rocks B1: {e}"));
-    apply_fork_choice_with_deep_reorg(&rocks_bc, b1.hash(), genesis_hash, genesis_hash)
+        .unwrap_or_else(|e| panic!("serial_mpt B1: {e}"));
+    apply_fork_choice_with_deep_reorg(&serial_mpt_bc, b1.hash(), genesis_hash, genesis_hash)
         .await
-        .unwrap_or_else(|e| panic!("rocks B1 FCU: {e}"));
+        .unwrap_or_else(|e| panic!("serial_mpt B1 FCU: {e}"));
     edb_bc
         .add_block_pipeline(b1.clone(), None)
         .unwrap_or_else(|e| panic!("edb B1: {e}"));
@@ -4933,9 +4942,9 @@ async fn mutated_invalid_multitx_blocks_differential_parity_vs_revm() {
             30_000,
         ),
     ];
-    let b2_tpl = create_payload(&b2_args, &rocks_store, Bytes::new())
+    let b2_tpl = create_payload(&b2_args, &serial_mpt_store, Bytes::new())
         .unwrap_or_else(|e| panic!("b2 create_payload: {e}"));
-    let valid_b2 = rocks_bc
+    let valid_b2 = serial_mpt_bc
         .build_payload_with_transactions(b2_tpl, valid_b2_txs)
         .unwrap_or_else(|e| panic!("b2 build_payload: {e}"))
         .payload;
@@ -4951,7 +4960,7 @@ async fn mutated_invalid_multitx_blocks_differential_parity_vs_revm() {
 
     // Build reusable witness on a clean temporary store covering ALL Part A & Part B accounts!
     let witness_store_dir = tempfile::tempdir().unwrap_or_else(|e| panic!("witness tempdir: {e}"));
-    let mut witness_store = open_rocksdb_store(witness_store_dir.path());
+    let mut witness_store = open_memory_store(witness_store_dir.path());
     witness_store
         .add_initial_state(genesis.clone())
         .await
@@ -4978,7 +4987,7 @@ async fn mutated_invalid_multitx_blocks_differential_parity_vs_revm() {
     .unwrap_or_else(|e| panic!("valid B2 stateless control failed: {e}"));
 
     // Capture FULL pre-rejection state snapshot (durable, live store, AND direct uncached backend
-    // flat-storage views!) on BOTH RocksDB and EthrexDB v6!
+    // flat-storage views!) on BOTH in-memory MPT and EthrexDB v6!
     let b1_hdr = &b1.header;
     let b1_hash = b1.hash();
     let b1_root = b1.header.state_root;
@@ -4987,7 +4996,8 @@ async fn mutated_invalid_multitx_blocks_differential_parity_vs_revm() {
         valid_b2_root, b1_root,
         "valid_b2 must mutate state_root so rejected-root absence probes are non-vacuous"
     );
-    let pre_rocks_world = collect_rocksdb_world_state("pre_rejection_rocks", &rocks_store, b1_root);
+    let pre_rocks_world =
+        collect_memory_world_state("pre_rejection_rocks", &serial_mpt_store, b1_root);
     let pre_edb_accounts = collect_ethrexdb_accounts("pre_rejection_edb", &edb_store);
     let pre_edb_head_block = edb_store.inline_merkle_v2_head_block();
     let pre_edb_gen = edb_store.inline_merkle_v2_generation();
@@ -5093,85 +5103,87 @@ async fn mutated_invalid_multitx_blocks_differential_parity_vs_revm() {
         let bad_hash = bad_block.hash();
         let bad_root = bad_block.header.state_root;
         assert_eq!(
-            rocks_store
+            serial_mpt_store
                 .get_latest_block_number()
-                .unwrap_or_else(|e| panic!("{case_name}: rocks latest: {e}")),
+                .unwrap_or_else(|e| panic!("{case_name}: serial_mpt latest: {e}")),
             1,
-            "{case_name}: RocksDB canonical height mutated"
+            "{case_name}: chain history canonical height mutated"
         );
         assert_eq!(
-            rocks_store
+            serial_mpt_store
                 .get_canonical_block_hash_sync(1)
-                .unwrap_or_else(|e| panic!("{case_name}: rocks canon[1]: {e}")),
+                .unwrap_or_else(|e| panic!("{case_name}: serial_mpt canon[1]: {e}")),
             Some(b1_hash)
         );
         assert_eq!(
-            rocks_store
+            serial_mpt_store
                 .get_canonical_block_hash_sync(2)
-                .unwrap_or_else(|e| panic!("{case_name}: rocks canon[2]: {e}")),
+                .unwrap_or_else(|e| panic!("{case_name}: serial_mpt canon[2]: {e}")),
             None
         );
         assert_eq!(
-            rocks_store
+            serial_mpt_store
                 .get_block_number_sync(bad_hash)
-                .unwrap_or_else(|e| panic!("{case_name}: rocks bad block_number: {e}")),
+                .unwrap_or_else(|e| panic!("{case_name}: serial_mpt bad block_number: {e}")),
             None,
-            "{case_name}: rejected block hash indexed in RocksDB"
+            "{case_name}: rejected block hash indexed in in-memory MPT"
         );
         assert!(
-            !rocks_store
+            !serial_mpt_store
                 .has_block_body_sync(bad_hash)
-                .unwrap_or_else(|e| panic!("{case_name}: rocks has_block_body: {e}")),
-            "{case_name}: rejected block body cached/present in RocksDB"
+                .unwrap_or_else(|e| panic!("{case_name}: serial_mpt has_block_body: {e}")),
+            "{case_name}: rejected block body cached/present in in-memory MPT"
         );
         assert_eq!(
-            rocks_store
+            serial_mpt_store
                 .get_block_body_by_hash_sync(bad_hash)
-                .unwrap_or_else(|e| panic!("{case_name}: rocks bad body: {e}")),
+                .unwrap_or_else(|e| panic!("{case_name}: serial_mpt bad body: {e}")),
             None,
-            "{case_name}: rejected block body persisted in RocksDB"
+            "{case_name}: rejected block body persisted in in-memory MPT"
         );
         assert_eq!(
-            rocks_store
+            serial_mpt_store
                 .get_block_header_by_hash(bad_hash)
-                .unwrap_or_else(|e| panic!("{case_name}: rocks bad header: {e}")),
+                .unwrap_or_else(|e| panic!("{case_name}: serial_mpt bad header: {e}")),
             None,
-            "{case_name}: rejected block header persisted in RocksDB"
+            "{case_name}: rejected block header persisted in in-memory MPT"
         );
         assert!(
-            !rocks_store
+            !serial_mpt_store
                 .has_state_root(valid_b2_root)
                 .unwrap_or_else(|e| panic!(
-                    "{case_name}: rocks has_state_root(valid_b2_root): {e}"
+                    "{case_name}: serial_mpt has_state_root(valid_b2_root): {e}"
                 )),
-            "{case_name}: RocksDB must NOT expose uncommitted/rejected valid_b2 state root"
+            "{case_name}: in-memory MPT must NOT expose uncommitted/rejected valid_b2 state root"
         );
         assert!(
             matches!(
-                rocks_store.open_locked_state_trie(valid_b2_root),
+                serial_mpt_store.open_locked_state_trie(valid_b2_root),
                 Err(ethrex_storage::error::StoreError::StateUnavailable(_))
             ),
-            "{case_name}: RocksDB locked state trie must reject uncommitted valid_b2_root with StateUnavailable"
+            "{case_name}: in-memory MPT locked state trie must reject uncommitted valid_b2_root with StateUnavailable"
         );
         if bad_root != b1_root {
             assert!(
-                !rocks_store
+                !serial_mpt_store
                     .has_state_root(bad_root)
-                    .unwrap_or_else(|e| panic!("{case_name}: rocks has_state_root(bad_root): {e}")),
-                "{case_name}: RocksDB must NOT expose rejected advertised state root"
+                    .unwrap_or_else(|e| panic!(
+                        "{case_name}: serial_mpt has_state_root(bad_root): {e}"
+                    )),
+                "{case_name}: in-memory MPT must NOT expose rejected advertised state root"
             );
             assert!(
                 matches!(
-                    rocks_store.open_locked_state_trie(bad_root),
+                    serial_mpt_store.open_locked_state_trie(bad_root),
                     Err(ethrex_storage::error::StoreError::StateUnavailable(_))
                 ),
-                "{case_name}: RocksDB locked state trie must reject advertised bad_root with StateUnavailable"
+                "{case_name}: in-memory MPT locked state trie must reject advertised bad_root with StateUnavailable"
             );
         }
         assert_eq!(
-            collect_rocksdb_world_state(case_name, &rocks_store, b1_root),
+            collect_memory_world_state(case_name, &serial_mpt_store, b1_root),
             pre_rocks_world,
-            "{case_name}: RocksDB world state mutated on rejected block"
+            "{case_name}: in-memory MPT world state mutated on rejected block"
         );
 
         assert_eq!(
@@ -5293,7 +5305,7 @@ async fn mutated_invalid_multitx_blocks_differential_parity_vs_revm() {
     };
 
     // -----------------------------------------------------------------------
-    // Part A: 15 Multi-Tx Consensus Violations (`revm`-backed oracle == `RocksDB` == `EthrexDB` ==
+    // Part A: 15 Multi-Tx Consensus Violations (`revm`-backed oracle == `in-memory MPT` == `EthrexDB` ==
     //         `Block-STM (with Pigeonhole prefix capture reuse!)` == `guest-program stateless`!)
     // -----------------------------------------------------------------------
     let tx_invalid_cases: Vec<(&str, ExpectedTxInvalid, Block)> = vec![
@@ -5646,7 +5658,7 @@ async fn mutated_invalid_multitx_blocks_differential_parity_vs_revm() {
         let tx_idx = expected_kind.tx_idx();
 
         // 0) Exact prefix validity proof: independently execute `txs[..tx_idx]` on `revm` AND on
-        //    `LEVM` backed by BOTH `RocksDB` and `EthrexDB`, confirming exact `prefix_gas_used`
+        //    `LEVM` backed by BOTH `in-memory MPT` and `EthrexDB`, confirming exact `prefix_gas_used`
         //    so adding `txs[tx_idx]` strictly causes rejection!
         let prefix_block = fabricate_block_with_txs(
             b1_hdr,
@@ -5661,17 +5673,18 @@ async fn mutated_invalid_multitx_blocks_differential_parity_vs_revm() {
             });
         let prefix_gas_used = revm_prefix_out.total_gas_used;
 
-        let rocks_prefix_db = StoreVmDatabase::new(rocks_store.clone(), b1_hdr.clone())
-            .unwrap_or_else(|e| panic!("{case_name}: rocks prefix StoreVmDatabase: {e}"));
-        let mut rocks_prefix_evm = Evm::new_for_l1(rocks_prefix_db, Arc::new(NativeCrypto));
-        let (rocks_prefix_res, _) = rocks_prefix_evm
+        let serial_mpt_prefix_db = StoreVmDatabase::new(serial_mpt_store.clone(), b1_hdr.clone())
+            .unwrap_or_else(|e| panic!("{case_name}: serial_mpt prefix StoreVmDatabase: {e}"));
+        let mut serial_mpt_prefix_evm =
+            Evm::new_for_l1(serial_mpt_prefix_db, Arc::new(NativeCrypto));
+        let (serial_mpt_prefix_res, _) = serial_mpt_prefix_evm
             .execute_block(&prefix_block)
             .unwrap_or_else(|e| {
-                panic!("{case_name}: RocksDB LEVM prefix txs[..{tx_idx}] must be valid: {e}")
+                panic!("{case_name}: in-memory MPT LEVM prefix txs[..{tx_idx}] must be valid: {e}")
             });
         assert_eq!(
-            rocks_prefix_res.block_gas_used, prefix_gas_used,
-            "{case_name}: RocksDB prefix gas diverged from revm"
+            serial_mpt_prefix_res.block_gas_used, prefix_gas_used,
+            "{case_name}: in-memory MPT prefix gas diverged from revm"
         );
 
         let edb_prefix_db = StoreVmDatabase::new(edb_store.clone(), b1_hdr.clone())
@@ -5701,10 +5714,10 @@ async fn mutated_invalid_multitx_blocks_differential_parity_vs_revm() {
             &revm_err,
         );
 
-        // 2) RocksDB serial `add_block` MUST reject with exact complete diagnostic!
-        let r_err = rocks_bc
+        // 2) in-memory MPT serial `add_block` MUST reject with exact complete diagnostic!
+        let r_err = serial_mpt_bc
             .add_block(bad_block.clone())
-            .expect_err(&format!("{case_name}: RocksDB add_block MUST reject"));
+            .expect_err(&format!("{case_name}: in-memory MPT add_block MUST reject"));
         assert_chain_tx_error_matches(
             &format!("{case_name}_rocks"),
             *expected_kind,
@@ -5844,7 +5857,7 @@ async fn mutated_invalid_multitx_blocks_differential_parity_vs_revm() {
 
     // -----------------------------------------------------------------------
     // Part B: 6 Block-Commitment & Tx-Signature Corruptions (EXACT error parity
-    //         across `RocksDB` == `EthrexDB v6` == `guest-program` stateless!)
+    //         across `in-memory MPT` == `EthrexDB v6` == `guest-program` stateless!)
     // -----------------------------------------------------------------------
     let header_corruptions: Vec<(&str, ExpectedHeaderCorruption, Block)> = vec![
         (
@@ -5939,9 +5952,9 @@ async fn mutated_invalid_multitx_blocks_differential_parity_vs_revm() {
     );
 
     for (case_name, expected, bad_block) in &header_corruptions {
-        let r_err = rocks_bc
+        let r_err = serial_mpt_bc
             .add_block(bad_block.clone())
-            .expect_err(&format!("{case_name}: RocksDB add_block MUST reject"));
+            .expect_err(&format!("{case_name}: in-memory MPT add_block MUST reject"));
         let e_err = edb_bc
             .add_block_pipeline(bad_block.clone(), None)
             .expect_err(&format!(
@@ -5973,7 +5986,7 @@ async fn mutated_invalid_multitx_blocks_differential_parity_vs_revm() {
 
     // -----------------------------------------------------------------------
     // Part C: Positive Control — unmutated sibling `valid_b2` is accepted cleanly & identically
-    //         by `revm`, `RocksDB`, `EthrexDB v6`, `Block-STM`, and `guest-program` stateless!
+    //         by `revm`, `in-memory MPT`, `EthrexDB v6`, `Block-STM`, and `guest-program` stateless!
     // -----------------------------------------------------------------------
     let revm_b2 = revm_parent
         .execute_block(&valid_b2)
@@ -5994,12 +6007,12 @@ async fn mutated_invalid_multitx_blocks_differential_parity_vs_revm() {
         4,
     );
 
-    rocks_bc
+    serial_mpt_bc
         .add_block(valid_b2.clone())
-        .unwrap_or_else(|e| panic!("RocksDB valid B2 control failed: {e}"));
-    apply_fork_choice_with_deep_reorg(&rocks_bc, valid_b2.hash(), b1_hash, b1_hash)
+        .unwrap_or_else(|e| panic!("in-memory MPT valid B2 control failed: {e}"));
+    apply_fork_choice_with_deep_reorg(&serial_mpt_bc, valid_b2.hash(), b1_hash, b1_hash)
         .await
-        .unwrap_or_else(|e| panic!("RocksDB valid B2 FCU: {e}"));
+        .unwrap_or_else(|e| panic!("in-memory MPT valid B2 FCU: {e}"));
 
     edb_bc
         .add_block_pipeline(valid_b2.clone(), None)

@@ -707,6 +707,18 @@ pub fn snapshot_post_block(
     watched_accounts: &[Address],
     watched_slots: &[(Address, u64)],
 ) -> PostBlockSnapshot {
+    snapshot_with_key_source(store, block, watched_accounts, watched_slots, store)
+}
+
+/// The serial oracle supplies only the key set. Read every value from the tested
+/// backend and rebuild the root, so extra or missing leaves change the result.
+pub fn snapshot_with_key_source(
+    store: &Store,
+    block: &Block,
+    watched_accounts: &[Address],
+    watched_slots: &[(Address, u64)],
+    keys: &Store,
+) -> PostBlockSnapshot {
     let header = &block.header;
     let block_hash = header.hash();
     let hash_key = block_hash.encode_to_vec();
@@ -751,7 +763,25 @@ pub fn snapshot_post_block(
     // Independently walk EVERY account and storage leaf from the store and rebuild
     // fresh in-memory MPTs from scratch directly via `reconstruct_state_root_from_leaves`
     // (ZERO circular NodeRef::Hash reuse and ZERO intermediate wrapper indirection!).
-    let leaves = collect_state_leaves(store, stored_header.state_root);
+    let mut leaves = collect_state_leaves(keys, stored_header.state_root);
+    if store.is_inline_merkle_v2() {
+        let reader = store
+            .open_inline_merkle_v2_proof_reader(stored_header.state_root)
+            .expect("open proof reader")
+            .expect("native proofs unavailable");
+        for (address, account, slots) in &mut leaves {
+            let hashes: Vec<_> = slots.iter().map(|s| s.0).collect();
+            let proof = reader
+                .prove_hashed(*address, &hashes)
+                .expect("read account and slot proof");
+            *account = proof.account.expect("missing reference account");
+            *slots = proof
+                .storage_proofs
+                .into_iter()
+                .map(|(k, v, _)| (k, v))
+                .collect();
+        }
+    }
     let (persisted_state_root, trie_account_leaf_count, trie_storage_leaf_count) =
         reconstruct_state_root_from_leaves(leaves).unwrap_or_else(|e| {
             panic!(

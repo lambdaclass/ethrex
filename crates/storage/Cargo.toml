@@ -22,7 +22,6 @@ tracing.workspace = true
 thiserror.workspace = true
 serde.workspace = true
 serde_json = "1.0.117"
-rocksdb = { workspace = true, optional = true }
 ethrexdb = { git = "https://github.com/lambdaclass/ethrexdb.git", rev = "2ad1b338ba594235c9577b7e4327305f2e6e9308", optional = true }
 rustc-hash.workspace = true
 tokio = { workspace = true, features = ["rt", "sync", "time"] }
@@ -38,9 +37,7 @@ rustix = { version = "1.1", features = ["fs"] }
 
 [features]
 default = []
-rocksdb = ["dep:rocksdb"]
-rocksdb-io-uring = ["rocksdb", "rocksdb/io-uring"]
-ethrexdb = ["rocksdb", "dep:ethrexdb"]
+ethrexdb = ["dep:ethrexdb"]
 testing = []
 
 [dev-dependencies]

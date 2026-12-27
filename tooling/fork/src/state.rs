@@ -619,7 +619,7 @@ pub struct ForkVmDb {
     /// Historical block hashes mined in this fork up to the executing block.
     mined_block_hashes: Arc<BTreeMap<u64, H256>>,
     /// Address cache mapping `code_hash -> address` (only allocated for remote RPC forks; `None`
-    /// for Genesis & Local EthrexDB/RocksDB so `get_account_state` is 100% lock-free!).
+    /// for Genesis & Local EthrexDB so `get_account_state` is 100% lock-free!).
     observed_code_owners: Option<Arc<Mutex<SeededHashMap<H256, Address>>>>,
 }
 

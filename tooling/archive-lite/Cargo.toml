@@ -15,7 +15,7 @@ ethrexdb = ["ethrex-storage/ethrexdb"]
 [dependencies]
 ethrex-common.workspace = true
 ethrex-crypto = { workspace = true, default-features = true }
-ethrex-storage = { workspace = true, features = ["rocksdb"] }
+ethrex-storage = { workspace = true, features = ["ethrexdb"] }
 ethrex-vm = { workspace = true, default-features = false, features = ["secp256k1"] }
 
 bytes.workspace = true

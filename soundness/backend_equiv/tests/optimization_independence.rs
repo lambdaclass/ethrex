@@ -116,7 +116,7 @@ struct PersistedSnapshot {
 
 fn small_store_config() -> StoreConfig {
     StoreConfig {
-        rocksdb_block_cache_size: 32 * 1024 * 1024,
+        history_cache_size: 32 * 1024 * 1024,
         ..Default::default()
     }
 }
@@ -1063,13 +1063,13 @@ async fn opt_indep_missing_wrong_and_stale_predictions_produce_exact_canonical_s
     let stale_dir = tempfile::tempdir().unwrap_or_else(|e| panic!("stale tempdir: {e}"));
     let mut edb_store = Store::new_with_config(
         edb_dir.path(),
-        EngineType::EthrexDbHybrid,
+        EngineType::EthrexDbPureRust,
         small_store_config(),
     )
     .unwrap_or_else(|e| panic!("open canonical EthrexDB: {e}"));
     let mut stale_store = Store::new_with_config(
         stale_dir.path(),
-        EngineType::EthrexDbHybrid,
+        EngineType::EthrexDbPureRust,
         small_store_config(),
     )
     .unwrap_or_else(|e| panic!("open stale EthrexDB: {e}"));
@@ -1806,7 +1806,7 @@ async fn opt_indep_worker_counts_and_single_flight_concurrency_orders() {
     let edb_dir = tempfile::tempdir().unwrap_or_else(|e| panic!("edb tempdir: {e}"));
     let mut edb_store = Store::new_with_config(
         edb_dir.path(),
-        EngineType::EthrexDbHybrid,
+        EngineType::EthrexDbPureRust,
         small_store_config(),
     )
     .unwrap_or_else(|e| panic!("open EthrexDB: {e}"));
@@ -2131,38 +2131,40 @@ async fn opt_indep_worker_counts_and_single_flight_concurrency_orders() {
 async fn opt_indep_cold_warm_and_partially_populated_caches() {
     let corpus = build_opt_indep_corpus().await;
 
-    // 1. Reference: cold naive serial (FlatStateCache disabled, Ira-OFF, precompile_cache OFF) on RocksDB.
-    let rocks_dir = tempfile::tempdir().unwrap_or_else(|e| panic!("rocks tempdir: {e}"));
-    let mut rocks_store =
-        Store::new_with_config(rocks_dir.path(), EngineType::RocksDB, small_store_config())
-            .unwrap_or_else(|e| panic!("open RocksDB: {e}"));
-    rocks_store
+    // 1. Reference: cold naive serial (FlatStateCache disabled, Ira-OFF, precompile_cache OFF) on in-memory MPT.
+    let serial_mpt_dir = tempfile::tempdir().unwrap_or_else(|e| panic!("serial_mpt tempdir: {e}"));
+    let mut serial_mpt_store = Store::new_with_config(
+        serial_mpt_dir.path(),
+        EngineType::InMemory,
+        small_store_config(),
+    )
+    .unwrap_or_else(|e| panic!("open in-memory MPT: {e}"));
+    serial_mpt_store
         .add_initial_state(corpus.genesis.clone())
         .await
-        .unwrap_or_else(|e| panic!("init RocksDB: {e}"));
-    let genesis_hash = rocks_store
+        .unwrap_or_else(|e| panic!("init in-memory MPT: {e}"));
+    let genesis_hash = serial_mpt_store
         .get_block_header(0)
         .unwrap_or_else(|e| panic!("read genesis: {e}"))
         .unwrap_or_else(|| panic!("missing genesis"))
         .hash();
-    let mut rocks_bc = Blockchain::default_with_store(rocks_store.clone()).with_flat_state_cache(
-        FlatStateCacheBudget {
+    let mut serial_mpt_bc = Blockchain::default_with_store(serial_mpt_store.clone())
+        .with_flat_state_cache(FlatStateCacheBudget {
             slot_bytes: 0,
             account_bytes: 0,
-        },
-    );
-    assert!(!rocks_bc.flat_state_cache().is_enabled());
-    rocks_bc.options.precompile_cache_enabled = false;
+        });
+    assert!(!serial_mpt_bc.flat_state_cache().is_enabled());
+    serial_mpt_bc.options.precompile_cache_enabled = false;
     for blk in [&corpus.b1, &corpus.b2] {
-        rocks_bc
+        serial_mpt_bc
             .add_block(blk.clone())
-            .unwrap_or_else(|e| panic!("serial RocksDB block {}: {e}", blk.header.number));
-        apply_fork_choice_with_deep_reorg(&rocks_bc, blk.hash(), genesis_hash, genesis_hash)
+            .unwrap_or_else(|e| panic!("serial in-memory MPT block {}: {e}", blk.header.number));
+        apply_fork_choice_with_deep_reorg(&serial_mpt_bc, blk.hash(), genesis_hash, genesis_hash)
             .await
-            .unwrap_or_else(|e| panic!("serial RocksDB FCU {}: {e}", blk.header.number));
+            .unwrap_or_else(|e| panic!("serial in-memory MPT FCU {}: {e}", blk.header.number));
     }
     let ref_b2 = capture_persisted_snapshot(
-        &rocks_store,
+        &serial_mpt_store,
         &corpus.b2,
         &corpus.watched_accounts,
         &corpus.watched_slots,
@@ -2232,7 +2234,7 @@ async fn opt_indep_cold_warm_and_partially_populated_caches() {
         {
             let mut store = Store::new_with_config(
                 dir.path(),
-                EngineType::EthrexDbHybrid,
+                EngineType::EthrexDbPureRust,
                 small_store_config(),
             )
             .unwrap_or_else(|e| panic!("{label} open EthrexDB: {e}"));
@@ -2357,13 +2359,13 @@ async fn opt_indep_cold_warm_and_partially_populated_caches() {
                 .await;
                 assert_eq!(
                     snap, ref_b2,
-                    "{label}: B2 diverged from cold serial RocksDB"
+                    "{label}: B2 diverged from cold serial in-memory MPT"
                 );
                 assert_ethrexdb_code_slab_attached(label, dir.path(), &store);
                 assert_code_and_metadata_parity(
                     label,
                     &store,
-                    &rocks_store,
+                    &serial_mpt_store,
                     &expected_codes,
                     &[ABSENT_CODE_HASH],
                 );
@@ -2385,7 +2387,7 @@ async fn opt_indep_cold_warm_and_partially_populated_caches() {
         if cold_reopen_before_b2 {
             let mut reopened = Store::new_with_config(
                 dir.path(),
-                EngineType::EthrexDbHybrid,
+                EngineType::EthrexDbPureRust,
                 small_store_config(),
             )
             .unwrap_or_else(|e| panic!("{label} reopen EthrexDB: {e}"));
@@ -2424,12 +2426,12 @@ async fn opt_indep_cold_warm_and_partially_populated_caches() {
             .await;
             assert_eq!(
                 snap, ref_b2,
-                "{label}: cold-reopened B2 diverged from cold serial RocksDB"
+                "{label}: cold-reopened B2 diverged from cold serial in-memory MPT"
             );
             assert_code_and_metadata_parity(
                 label,
                 &reopened,
-                &rocks_store,
+                &serial_mpt_store,
                 &expected_codes,
                 &[ABSENT_CODE_HASH],
             );
@@ -2451,7 +2453,7 @@ async fn opt_indep_cold_warm_and_partially_populated_caches() {
     );
 
     // 6. Amsterdam BAL toggle matrix across BOTH EthrexDB (`bal_parallel_exec`, `bal_prefetch`)
-    // and RocksDB (where synthesized `bal_parallel_trie_enabled` is active, unlike EthrexDB v6
+    // and in-memory MPT (where synthesized `bal_parallel_trie_enabled` is active, unlike EthrexDB v6
     // which intentionally bypasses synthesized BAL trie execution per `blockchain.rs:5560-5568`),
     // verifying bit-identical persisted snapshots AND persisted `get_block_access_list()` equality!
     {
@@ -2471,11 +2473,17 @@ async fn opt_indep_cold_warm_and_partially_populated_caches() {
 
         let mut baseline_snap = None;
         for (engine, engine_label, bal_par_exec, bal_prefetch, bal_par_trie) in [
-            (EngineType::EthrexDbHybrid, "ethrexdb", false, false, false),
-            (EngineType::EthrexDbHybrid, "ethrexdb", true, false, false),
-            (EngineType::EthrexDbHybrid, "ethrexdb", true, true, true),
-            (EngineType::RocksDB, "rocksdb", true, true, false),
-            (EngineType::RocksDB, "rocksdb", true, true, true),
+            (
+                EngineType::EthrexDbPureRust,
+                "ethrexdb",
+                false,
+                false,
+                false,
+            ),
+            (EngineType::EthrexDbPureRust, "ethrexdb", true, false, false),
+            (EngineType::EthrexDbPureRust, "ethrexdb", true, true, true),
+            (EngineType::InMemory, "memory", true, true, false),
+            (EngineType::InMemory, "memory", true, true, true),
         ] {
             let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("ams tempdir: {e}"));
             let mut store = Store::new_with_config(dir.path(), engine, small_store_config())
@@ -2535,11 +2543,11 @@ async fn opt_indep_cold_warm_and_partially_populated_caches() {
         }
     }
 
-    drop(rocks_bc);
-    rocks_store
+    drop(serial_mpt_bc);
+    serial_mpt_store
         .shutdown()
         .await
-        .unwrap_or_else(|e| panic!("shutdown rocks_store: {e}"));
+        .unwrap_or_else(|e| panic!("shutdown serial_mpt_store: {e}"));
 }
 
 /// Dimension 4 (`P0.G3`): Deterministic cancellation during speculative execution:
@@ -2555,7 +2563,7 @@ async fn opt_indep_cancellation_during_speculative_execution_and_prewarm() {
     let edb_dir = tempfile::tempdir().unwrap_or_else(|e| panic!("edb tempdir: {e}"));
     let mut edb_store = Store::new_with_config(
         edb_dir.path(),
-        EngineType::EthrexDbHybrid,
+        EngineType::EthrexDbPureRust,
         small_store_config(),
     )
     .unwrap_or_else(|e| panic!("open EthrexDB: {e}"));
@@ -2894,7 +2902,7 @@ async fn opt_indep_reorg_during_and_after_speculative_work() {
     let clean_dir = tempfile::tempdir().unwrap_or_else(|e| panic!("clean tempdir: {e}"));
     let mut clean_store = Store::new_with_config(
         clean_dir.path(),
-        EngineType::EthrexDbHybrid,
+        EngineType::EthrexDbPureRust,
         small_store_config(),
     )
     .unwrap_or_else(|e| panic!("open clean EthrexDB: {e}"));
@@ -2928,7 +2936,7 @@ async fn opt_indep_reorg_during_and_after_speculative_work() {
     let reorg_dir = tempfile::tempdir().unwrap_or_else(|e| panic!("reorg tempdir: {e}"));
     let mut reorg_store = Store::new_with_config(
         reorg_dir.path(),
-        EngineType::EthrexDbHybrid,
+        EngineType::EthrexDbPureRust,
         small_store_config(),
     )
     .unwrap_or_else(|e| panic!("open reorg EthrexDB: {e}"));

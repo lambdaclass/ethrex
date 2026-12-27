@@ -28,9 +28,9 @@ jobs:
         with:
           cache-pool: l1
 
-      - name: Build ethrex (release, rocksdb + metrics)
+      - name: Build ethrex (release, ethrexdb + metrics)
         run: |
-          cargo build --release --bin ethrex --features rocksdb,metrics
+          cargo build --release --bin ethrex --features ethrexdb,metrics
 
       - name: Build ethrex Docker image
         run: |

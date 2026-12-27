@@ -13,7 +13,7 @@ use crate::{
     rlpx::initiator::{RLPxInitiator, RlpxInitiatorProtocol as _},
     types::{NetworkConfig, Node},
     utils::{
-        current_unix_time, dump_accounts_to_rocks_db, dump_storages_to_rocks_db,
+        current_unix_time, dump_accounts_to_file, dump_storages_to_file,
         public_key_from_signing_key,
     },
 };
@@ -61,9 +61,9 @@ fn load_l1_genesis_clean() -> Genesis {
 fn open_hybrid_store(path: &Path) -> Store {
     Store::new_with_config(
         path,
-        EngineType::EthrexDbHybrid,
+        EngineType::EthrexDbPureRust,
         StoreConfig {
-            rocksdb_block_cache_size: 64 * 1024 * 1024,
+            history_cache_size: 64 * 1024 * 1024,
             ..Default::default()
         },
     )
@@ -302,16 +302,19 @@ async fn snap2_reconstruct_ethrexdb_bounded_large_contract() {
     let flat = snap2::FlatState::open(&flat_dir).expect("open flat");
     let accts_dir = tempfile::tempdir_in(&flat_dir).expect("accts dir");
     let slots_dir = tempfile::tempdir_in(&flat_dir).expect("slots dir");
-    dump_accounts_to_rocks_db(
-        &accts_dir.path().join("accounts.sst"),
+    dump_accounts_to_file(
+        &accts_dir.path().join("accounts.rlp"),
         flat_records.iter().map(|(k, st, _)| (*k, *st)).collect(),
     )
     .expect("dump accounts");
-    dump_storages_to_rocks_db(
-        &slots_dir.path().join("slots.sst"),
+    dump_storages_to_file(
+        &slots_dir.path().join("slots.rlp"),
         flat_records
             .iter()
-            .flat_map(|(k, _, slots)| slots.iter().map(move |(s, v)| (*k, *s, *v)))
+            .map(|(k, _, slots)| crate::utils::AccountsWithStorage {
+                accounts: vec![*k],
+                storages: slots.iter().map(|(s, v)| (*s, *v)).collect(),
+            })
             .collect(),
     )
     .expect("dump slots");
@@ -941,7 +944,8 @@ fn check_snap1_handoff(genesis: Genesis, populate_tail: bool) {
 #[tokio::test]
 async fn snap1_scratch_lookup_resolves_account_without_pivot_header() {
     let scratch_dir = tempfile::tempdir().expect("scratch tempdir");
-    let scratch = Store::new(scratch_dir.path(), EngineType::RocksDB).expect("scratch store");
+    let scratch =
+        Store::new(scratch_dir.path(), EngineType::EthrexDbPureRust).expect("scratch store");
 
     let contract_addr = Address::from_low_u64_be(0x4242);
     let contract_hash = keccak(contract_addr.as_bytes());
@@ -1152,9 +1156,9 @@ fn genesis_restart_snap_restart_preserves_pivot_and_flushed_upto() {
 }
 
 /// Regression test for P0-1 & P0-2: crash recovery across pivot installation boundaries.
-/// 1. Crash after `bulk_load_inline_merkle_v2_staged_pivot` BEFORE RocksDB FCU commits restores
+/// 1. Crash after `bulk_load_inline_merkle_v2_staged_pivot` BEFORE chain history FCU commits restores
 ///    the exact previous EthrexDB generation on restart.
-/// 2. Crash AFTER RocksDB FCU + `flushed_upto` BEFORE `complete_pivot_installation` keeps the
+/// 2. Crash AFTER chain history FCU + `flushed_upto` BEFORE `complete_pivot_installation` keeps the
 ///    new EthrexDB generation and cleans up manifest + `.prev` on restart.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pivot_installation_crash_recovery_restores_or_keeps_generation() {
@@ -1207,7 +1211,7 @@ async fn pivot_installation_crash_recovery_restores_or_keeps_generation() {
         }
     }
 
-    // Case A: Crash AFTER staged pivot activation BEFORE RocksDB FCU -> must roll back to genesis.
+    // Case A: Crash AFTER staged pivot activation BEFORE chain history FCU -> must roll back to genesis.
     let case_a_dir = dir.path().join("case_a");
     {
         let mut store = open_hybrid_store(&case_a_dir);
@@ -1233,7 +1237,7 @@ async fn pivot_installation_crash_recovery_restores_or_keeps_generation() {
             .expect("staged pivot a");
         assert!(case_a_dir.join("ethrexdb.pivot_manifest").exists());
         assert!(case_a_dir.join("ethrexdb.dat.prev").exists());
-        // Simulate crash before RocksDB FCU (drop without FCU or complete_pivot_installation).
+        // Simulate crash before chain history FCU (drop without FCU or complete_pivot_installation).
     }
     {
         let mut recovered = open_hybrid_store(&case_a_dir);
@@ -1245,13 +1249,13 @@ async fn pivot_installation_crash_recovery_restores_or_keeps_generation() {
         assert_eq!(
             recovered.inline_merkle_v2_head_root(),
             Some(genesis_root),
-            "crash before RocksDB FCU must restore previous EthrexDB generation"
+            "crash before chain history FCU must restore previous EthrexDB generation"
         );
         assert!(!case_a_dir.join("ethrexdb.pivot_manifest").exists());
         assert!(!case_a_dir.join("ethrexdb.dat.prev").exists());
     }
 
-    // Case B: Crash AFTER RocksDB FCU + flushed_upto BEFORE complete_pivot_installation -> must keep pivot.
+    // Case B: Crash AFTER chain history FCU + flushed_upto BEFORE complete_pivot_installation -> must keep pivot.
     let case_b_dir = dir.path().join("case_b");
     {
         let mut store = open_hybrid_store(&case_b_dir);
@@ -1291,7 +1295,7 @@ async fn pivot_installation_crash_recovery_restores_or_keeps_generation() {
         assert_eq!(
             recovered.inline_merkle_v2_head_root(),
             Some(pivot_root),
-            "crash after RocksDB FCU must keep the activated pivot generation"
+            "crash after chain history FCU must keep the activated pivot generation"
         );
         assert!(!case_b_dir.join("ethrexdb.pivot_manifest").exists());
         assert!(!case_b_dir.join("ethrexdb.dat.prev").exists());
@@ -1583,7 +1587,7 @@ async fn ethrexdb_v6_execution_soundness_forks_bookkeeping_reads_and_checkpoint(
         .await
         .expect("fcu b3a");
 
-    // P1-7: Hybrid checkpoint captures BOTH RocksDB and ethrexdb.dat and restores cleanly!
+    // P1-7: Hybrid checkpoint captures BOTH chain history and ethrexdb.dat and restores cleanly!
     let ckpt_dir = dir.path().join("hybrid_ckpt");
     store
         .create_checkpoint(&ckpt_dir)
@@ -1620,7 +1624,7 @@ async fn ethrexdb_v6_execution_soundness_forks_bookkeeping_reads_and_checkpoint(
 
 /// Regression test for pivot-manifest retry, checkpoint and recovery safety:
 /// - `create_checkpoint` refuses to run while a pivot manifest is pending.
-/// - Retrying `bulk_load_inline_merkle_v2_staged_pivot` after a failed RocksDB finalization
+/// - Retrying `bulk_load_inline_merkle_v2_staged_pivot` after a failed chain history finalization
 ///   preserves the original `.prev` generation (never overwriting it with an uncommitted pivot).
 /// - A truncated `.prev` backup never clobbers an intact live `ethrexdb.dat` on recovery.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1685,7 +1689,7 @@ async fn pivot_manifest_retry_checkpoint_guard_and_corrupt_prev_safety() {
         .expect("init genesis");
     store.flush_all_cfs().expect("flush genesis");
 
-    // Attempt 1: staged pivot swap to P1 (without RocksDB finalization).
+    // Attempt 1: staged pivot swap to P1 (without chain history finalization).
     let p1_acct = vec![Ok((
         keccak(p1_addr.as_bytes()),
         ethrex_common::types::AccountState {
@@ -1735,7 +1739,7 @@ async fn pivot_manifest_retry_checkpoint_guard_and_corrupt_prev_safety() {
         )
         .expect("retry staged pivot P2");
 
-    // Simulate crash before RocksDB reaches P2 -> reopen must restore ORIGINAL genesis!
+    // Simulate crash before chain history reaches P2 -> reopen must restore ORIGINAL genesis!
     drop(store);
     let reopened = open_hybrid_store(dir.path());
     assert_eq!(
@@ -2132,7 +2136,7 @@ async fn unchanged_storage_root_preserved_across_pivot_and_changed_contract_heal
 }
 
 /// P0 #2 + P0-2 + P1-2 + P1 restart test: proves EthrexDB Snap/1 sync:
-/// - Creates ZERO `snap1_trie_scratch` RocksDB directory.
+/// - Creates ZERO `snap1_trie_scratch` chain history directory.
 /// - Cleanly resumes from a crash-consistent `snap1_flat_staging/manifest.bin` checkpoint.
 /// - Reuses already-verified storage accounts (zero redundant fetches for pre-verified contracts, P2-1).
 /// - Clears stale slots from an earlier crash via complete-range replacement (P1-2).
@@ -2373,7 +2377,7 @@ async fn ethrexdb_snap1_zero_rocksdb_trie_and_resumes_flat_staging_checkpoint() 
 
     assert!(
         !client_dir.join("snap1_trie_scratch").exists(),
-        "EthrexDB Snap/1 must NEVER create snap1_trie_scratch RocksDB directory"
+        "EthrexDB Snap/1 must NEVER create snap1_trie_scratch chain history directory"
     );
     assert!(
         !staging_dir.exists(),
@@ -4770,7 +4774,7 @@ async fn startup_two_db_reconciler_rewinds_sigkill_gap_and_graceful_shutdown_kee
         Some((2, b2_hash))
     );
 
-    // Advance canonical RocksDB to blocks 3 & 4 without sealing EthrexDB past 2, then simulate
+    // Advance canonical chain history to blocks 3 & 4 without sealing EthrexDB past 2, then simulate
     // SIGKILL by dropping `store` without calling `store.shutdown()`.
     let b3 = build_valid_block(&chain, &store, &b2.header, vec![], fee_a);
     let b3_hash = b3.hash();
@@ -4789,7 +4793,7 @@ async fn startup_two_db_reconciler_rewinds_sigkill_gap_and_graceful_shutdown_kee
     drop(chain);
     drop(store);
 
-    // Reopen after simulated SIGKILL: EthrexDB durable head is at 2 while RocksDB latest is at 4.
+    // Reopen after simulated SIGKILL: EthrexDB durable head is at 2 while chain history latest is at 4.
     let mut reopened = open_hybrid_store(dir.path());
     reopened
         .add_initial_state(genesis.clone())
@@ -4801,7 +4805,7 @@ async fn startup_two_db_reconciler_rewinds_sigkill_gap_and_graceful_shutdown_kee
             .map(|(n, h, _)| (n, h)),
         Some((2, b2_hash))
     );
-    // Forced rewind (matching SIGKILL missing-body or replay-failure fallback) rewinds RocksDB
+    // Forced rewind (matching SIGKILL missing-body or replay-failure fallback) rewinds chain history
     // canonical/safe/finalized pointers cleanly back to block 2.
     let outcome = reopened
         .reconcile_v2_head_on_startup(true)
@@ -5163,7 +5167,7 @@ async fn fcu_with_unknown_finalized_block_leaves_the_ethrexdb_head_in_place() {
 ///
 /// Exercises two real OS process lifecycles against a persistent hybrid datadir:
 /// 1. Subprocess A writes blocks 1..=4, checkpoints durable base at block 2, and is terminated by
-///    a real OS `SIGKILL` (`kill -9`). On reopen, the startup Two-DB Reconciler rewinds RocksDB
+///    a real OS `SIGKILL` (`kill -9`). On reopen, the startup Two-DB Reconciler rewinds chain history
 ///    canonical/safe/finalized pointers cleanly to block 2, replays 3..=4, and imports new block 5.
 /// 2. Subprocess B writes blocks 1..=4 (unsealed above 2), installs a real `SIGTERM` signal
 ///    handler, receives real OS `SIGTERM`, executes graceful `store.shutdown().await`, and exits 0.
@@ -5278,7 +5282,7 @@ async fn real_subprocess_sigkill_and_sigterm_crash_recovery_on_ethrexdb() {
             "child must terminate via real OS SIGKILL (signal 9)"
         );
 
-        // Reopen datadir after real OS SIGKILL: EthrexDB durable head is 2, RocksDB latest is 4.
+        // Reopen datadir after real OS SIGKILL: EthrexDB durable head is 2, chain history latest is 4.
         let mut reopened = open_hybrid_store(dir.path());
         reopened
             .add_initial_state(genesis.clone())
@@ -5509,7 +5513,7 @@ async fn ethrexdb_snap_pivot_publication_enforces_target_auth_and_clears_recover
             .expect("stash b2b");
         assert!(store.is_block_stashed_accepted(b2b.hash()));
 
-        // Materialize `b2b` in EthrexDB while keeping RocksDB canonical head at `b2a` and
+        // Materialize `b2b` in EthrexDB while keeping chain history canonical head at `b2a` and
         // `STASHED_ACCEPTED` intact on `b2b`.
         store
             .rollback_inline_merkle_v2_to_block(0, genesis_hdr.hash(), genesis_hdr.state_root)
@@ -5724,7 +5728,7 @@ async fn ethrexdb_snap_pivot_publication_enforces_target_auth_and_clears_recover
 /// 1. (P0-1) If an abandoned competing pivot A is live in `ethrexdb.dat` with `.prev` = canonical
 ///    generation B, and a retry writes a `staged` manifest targeting already-canonical B then
 ///    crashes BEFORE renaming B into place, startup recovery MUST NOT accept the manifest as
-///    committed based solely on RocksDB already naming B — it MUST verify live `ethrexdb.dat`,
+///    committed based solely on chain history already naming B — it MUST verify live `ethrexdb.dat`,
 ///    detect the mismatch (live A != target B), and restore `.prev` (B).
 /// 2. (P1-1) Dropping an off-line staged pivot handle without activation (e.g. when final FCU
 ///    authorization rejects a competing target) leaves live `ethrexdb.dat` completely untouched
@@ -5817,7 +5821,7 @@ async fn abandoned_live_pivot_with_already_canonical_retry_manifest_restores_pre
         assert_no_staging_files(dir.path());
 
         // Part 2 (P0-1): Activate competing pivot A (leaving pending manifest + `.prev` = genesis)
-        // WITHOUT committing A in RocksDB.
+        // WITHOUT committing A in chain history.
         store
             .bulk_load_inline_merkle_v2_staged_pivot(
                 5,
@@ -5874,7 +5878,7 @@ async fn abandoned_live_pivot_with_already_canonical_retry_manifest_restores_pre
 /// - Advances durable canonical head to block 2.
 /// - Pins a live read view (`state_trie`) on block 2 (retaining the hard-linked `.prev` inode's
 ///   exclusive `flock`).
-/// - Stages and activates an already-canonical ancestor pivot (block 1) while RocksDB remains at
+/// - Stages and activates an already-canonical ancestor pivot (block 1) while chain history remains at
 ///   block 2.
 /// - Invokes `rollback_pending_pivot_installation()` WHILE the pinned reader is STILL ALIVE:
 ///   1. Must NOT fail with `FileLocked` (reuses retained `pending_prev_store`),
@@ -5931,7 +5935,7 @@ async fn rollback_pending_pivot_succeeds_with_pinned_reader_and_already_canonica
         .expect("pin live reader on b2");
 
     // Stage and activate an already-canonical ancestor pivot targeting height 1 (`b1.hash()`),
-    // while RocksDB canonical head remains at height 2 (`b2.hash()`).
+    // while chain history canonical head remains at height 2 (`b2.hash()`).
     let staged_b1 = store
         .stage_inline_merkle_v2_pivot(
             1,
@@ -5953,7 +5957,7 @@ async fn rollback_pending_pivot_succeeds_with_pinned_reader_and_already_canonica
     assert!(dir.path().join("ethrexdb.dat.prev").exists());
 
     // Roll back WHILE `pinned_trie` is still alive AND while block 1 is an already-canonical
-    // ancestor in RocksDB!
+    // ancestor in chain history!
     store.rollback_pending_pivot_installation().expect(
         "rollback must succeed instantaneously despite pinned reader and canonical ancestor",
     );
@@ -6431,19 +6435,12 @@ async fn ethrexdb_v6_direct_flat_bulk_build_throughput_and_integrity_bench() {
     );
 
     // P1-1 cryptographic + JUMPDEST integrity checks (end-to-end through v6 bulk ingest +
-    // bitmap-backed RocksDB store independent of `ETHREXDB_CODE_SLAB`):
+    // bitmap-backed reference store independent of `ETHREXDB_CODE_SLAB`):
     // 1. A persisted entry in `ACCOUNT_CODES` whose bytes hash to a different code_hash MUST fail
     //    either at write time (when `ETHREXDB_CODE_SLAB` enforces hash-keyed writes) OR during
     //    `verify_account_code_integrity` AND `ingest_into_ethrexdb_v6_with_verified_codes`.
-    let bitmap_store = Store::new_with_config(
-        dir.path().join("bitmap_code_store"),
-        EngineType::RocksDB,
-        StoreConfig {
-            rocksdb_block_cache_size: 16 * 1024 * 1024,
-            ..Default::default()
-        },
-    )
-    .expect("open bitmap store");
+    // Exercise bitmap-only code storage even when ETHREXDB_CODE_SLAB=1 is inherited.
+    let bitmap_store = Store::new("", EngineType::InMemory).expect("open bitmap store");
     let wrong_hash = keccak(b"expected-hash-mismatch");
     let wrong_code = Code::from_bytecode(
         Bytes::from_static(&[0x60, 0x00, 0x00]),
@@ -6522,7 +6519,7 @@ async fn ethrexdb_v6_direct_flat_bulk_build_throughput_and_integrity_bench() {
     // 2. A persisted entry with a VALID keccak256(bytecode) == code_hash but a CORRUPT JUMPDEST
     //    bitmap MUST ALSO fail `verify_account_code_integrity` AND fail closed during v6 ingest!
     //    Test BOTH write-side cache invalidation (code + metadata) AND verification-side eviction
-    //    independently on the bitmap-backed RocksDB store!
+    //    independently on the bitmap-backed reference store!
     let valid_bytes = [0x5b, 0x60, 0x5b, 0x00]; // JUMPDEST at 0, PUSH1 0x5b (not a jumpdest at 2), STOP
     let valid_hash = keccak(valid_bytes);
     let corrupt_jumpdests: Arc<[u8]> = Arc::from([0xffu8]); // flips PUSH1 immediate bit into fake JUMPDEST
@@ -7434,7 +7431,7 @@ async fn streaming_v6_bulk_coordinator_overlaps_rebuilds_dirty_shard_and_verifie
 
     let dir = tempfile::tempdir().expect("tempdir");
     let store_dir = dir.path().join("ethrexdb_stream_v6");
-    let store = Store::new(&store_dir, EngineType::EthrexDbHybrid).expect("open EthrexDB store");
+    let store = Store::new(&store_dir, EngineType::EthrexDbPureRust).expect("open EthrexDB store");
     let staging = Arc::new(SnapFlatStaging::open_fresh(dir.path().join("staging")).expect("open"));
 
     let code_bytes = ethrex_common::Bytes::from_static(&[0x60, 0x2a, 0x60, 0x00, 0x52]);
@@ -7699,7 +7696,7 @@ async fn streaming_v6_bulk_coordinator_abort_cleans_staging_and_rejects_missing_
 
     let dir = tempfile::tempdir().expect("tempdir");
     let store_dir = dir.path().join("ethrexdb_stream_abort");
-    let store = Store::new(&store_dir, EngineType::EthrexDbHybrid).expect("open EthrexDB store");
+    let store = Store::new(&store_dir, EngineType::EthrexDbPureRust).expect("open EthrexDB store");
     let staging = Arc::new(SnapFlatStaging::open_fresh(dir.path().join("staging")).expect("open"));
 
     let missing_code_hash = keccak(b"missing-contract-bytecode");
@@ -7787,7 +7784,7 @@ async fn streaming_v6_bulk_coordinator_drop_and_cancel_hold_cycle_barrier_until_
 
     let dir = tempfile::tempdir().expect("tempdir");
     let store_dir = dir.path().join("ethrexdb_stream_cancel");
-    let store = Store::new(&store_dir, EngineType::EthrexDbHybrid).expect("open EthrexDB store");
+    let store = Store::new(&store_dir, EngineType::EthrexDbPureRust).expect("open EthrexDB store");
     let staging = Arc::new(SnapFlatStaging::open_fresh(dir.path().join("staging")).expect("open"));
     let (root, _) = staging
         .build_account_hash_index(ACCOUNT_HASH_CACHE_DEPTH)
@@ -7845,7 +7842,7 @@ async fn streaming_v6_bulk_coordinator_cancel_during_pause_holds_cycle_barrier_u
 
     let dir = tempfile::tempdir().expect("tempdir");
     let store_dir = dir.path().join("ethrexdb_stream_cancel_pause");
-    let store = Store::new(&store_dir, EngineType::EthrexDbHybrid).expect("open EthrexDB store");
+    let store = Store::new(&store_dir, EngineType::EthrexDbPureRust).expect("open EthrexDB store");
     let staging = Arc::new(SnapFlatStaging::open_fresh(dir.path().join("staging")).expect("open"));
     let (root, _) = staging
         .build_account_hash_index(ACCOUNT_HASH_CACHE_DEPTH)
@@ -7938,9 +7935,9 @@ async fn streaming_v6_finish_rejects_code_slab_corruption_after_reconciliation_t
 
     let dir = tempfile::tempdir().expect("tempdir");
     let store_dir = dir.path().join("ethrexdb_post_token_corrupt");
-    let mut store_cfg = ethrex_storage::StoreConfig::with_rocksdb_block_cache_size(4 * 1024 * 1024);
+    let mut store_cfg = ethrex_storage::StoreConfig::with_history_cache_size(4 * 1024 * 1024);
     store_cfg.ethrexdb.code_slab = Some(true);
-    let store = Store::new_with_config(&store_dir, EngineType::EthrexDbHybrid, store_cfg)
+    let store = Store::new_with_config(&store_dir, EngineType::EthrexDbPureRust, store_cfg)
         .expect("open EthrexDB store with CodeSlab");
     let staging = Arc::new(SnapFlatStaging::open_fresh(dir.path().join("staging")).expect("open"));
 
@@ -8053,11 +8050,17 @@ async fn streaming_v6_finish_rejects_code_slab_corruption_after_reconciliation_t
     // Also verify cold-cache burst corruption (Pass #6 P1): reopen store with an empty SIEVE RAM
     // cache and run burst-only `finish(..., None)` — cold-cache CRC32C/integrity read failure MUST
     // ALSO be classified non-recoverable (`!err.is_recoverable()`)!
+    // Restore before reopening. Recovery can legitimately truncate an uncommitted
+    // torn tail. Inject the fault after open so the cold read sees a corrupt record.
+    raw[last_idx] ^= 0xff;
+    std::fs::write(&code_path, &raw).expect("restore slab before reopening");
     drop(store);
-    let mut cold_cfg = ethrex_storage::StoreConfig::with_rocksdb_block_cache_size(4 * 1024 * 1024);
+    let mut cold_cfg = ethrex_storage::StoreConfig::with_history_cache_size(4 * 1024 * 1024);
     cold_cfg.ethrexdb.code_slab = Some(true);
-    let cold_store = Store::new_with_config(&store_dir, EngineType::EthrexDbHybrid, cold_cfg)
+    let cold_store = Store::new_with_config(&store_dir, EngineType::EthrexDbPureRust, cold_cfg)
         .expect("reopen cold EthrexDB store");
+    raw[last_idx] ^= 0xff;
+    std::fs::write(&code_path, &raw).expect("corrupt cold slab");
     let cold_staging = staging.clone();
     let cold_res = tokio::task::spawn_blocking(move || {
         let burst = StreamingV6BulkCoordinator::open_burst_only(cold_store, cold_staging, root)?;

@@ -1,12 +1,4 @@
-// Backend bench measurements (`bench_backends_100`):
-//
-//   InMemory:  3 ms/fixture mean over 100 iters
-//   RocksDB:   10 ms/fixture mean over 100 iters (tmpfs)
-//   Host:      Linux debian 6.12.74+deb13+1-amd64 #1 SMP PREEMPT_DYNAMIC x86_64
-//
-// Targets: <5 ms InMemory, <50 ms RocksDB on tmpfs.
-
-#[cfg(feature = "rocksdb")]
+#[cfg(feature = "ethrexdb")]
 use std::path::PathBuf;
 
 use ethrex_common::{H256, types::Genesis};
@@ -26,10 +18,10 @@ use serde_json::Value;
 pub enum Backend {
     /// Fully in-memory; fast, no disk I/O, no cleanup needed.
     InMemory,
-    /// RocksDB on a temporary directory; cleaned up on `Drop` via `_tempdir`.
-    /// Requires the `rocksdb` feature.
-    #[cfg(feature = "rocksdb")]
-    RocksDB,
+    /// EthrexDB on a temporary directory; cleaned up on `Drop` via `_tempdir`.
+    /// Requires the `ethrexdb` feature.
+    #[cfg(feature = "ethrexdb")]
+    EthrexDb,
 }
 
 /// A self-contained in-process harness for exercising the engine API against a
@@ -38,14 +30,14 @@ pub enum Backend {
 /// allocated once per process (see `engine_only_context`).
 pub struct EngineApiHarness {
     pub ctx: RpcApiContext,
-    /// Keeps the RocksDB temp directory alive for the lifetime of the harness.
+    /// Keeps the EthrexDB temp directory alive for the lifetime of the harness.
     /// `None` for `Backend::InMemory`.
     pub _tempdir: Option<tempfile::TempDir>,
 }
 
-/// Returns `/dev/shm` if it exists and is writable (tmpfs, good for RocksDB
+/// Returns `/dev/shm` if it exists and is writable (tmpfs, good for EthrexDB
 /// benchmarks), otherwise falls back to `std::env::temp_dir()`.
-#[cfg(feature = "rocksdb")]
+#[cfg(feature = "ethrexdb")]
 fn prefer_tmpfs_dir() -> PathBuf {
     let shm = PathBuf::from("/dev/shm");
     if shm.is_dir()
@@ -73,10 +65,10 @@ impl EngineApiHarness {
                 let store = Store::new("", EngineType::InMemory)?;
                 (store, None)
             }
-            #[cfg(feature = "rocksdb")]
-            Backend::RocksDB => {
+            #[cfg(feature = "ethrexdb")]
+            Backend::EthrexDb => {
                 let dir = tempfile::TempDir::new_in(prefer_tmpfs_dir())?;
-                let store = Store::new(dir.path(), EngineType::RocksDB)?;
+                let store = Store::new(dir.path(), EngineType::EthrexDbPureRust)?;
                 (store, Some(dir))
             }
         };
@@ -208,16 +200,16 @@ mod tests {
         assert_eq!(p1, p2, "both harnesses must share the same SyncManager Arc");
     }
 
-    /// Smoke test: RocksDB harness constructs and drops cleanly, tempdir is set.
+    /// Smoke test: EthrexDB harness constructs and drops cleanly, tempdir is set.
     ///
-    /// Requires the `rocksdb` feature: `cargo test -p ef_tests-engine --features rocksdb`.
-    #[cfg(feature = "rocksdb")]
+    /// Requires the `ethrexdb` feature: `cargo test -p ef_tests-engine --features ethrexdb`.
+    #[cfg(feature = "ethrexdb")]
     #[tokio::test]
-    async fn rocksdb_harness_builds_and_tempdir_is_some() {
-        let h = EngineApiHarness::from_genesis_json(GENESIS, Backend::RocksDB)
+    async fn ethrexdb_harness_builds_and_tempdir_is_some() {
+        let h = EngineApiHarness::from_genesis_json(GENESIS, Backend::EthrexDb)
             .await
-            .expect("RocksDB harness construction failed");
-        assert!(h._tempdir.is_some(), "_tempdir must be Some for RocksDB");
+            .expect("EthrexDB harness construction failed");
+        assert!(h._tempdir.is_some(), "_tempdir must be Some for EthrexDB");
         drop(h); // TempDir RAII cleanup
     }
 
@@ -225,15 +217,15 @@ mod tests {
     /// stated targets for both backends over 100 iterations.
     ///
     /// Run with:
-    ///   `cargo test -p ef_tests-engine --release --features rocksdb \
+    ///   `cargo test -p ef_tests-engine --release --features ethrexdb \
     ///       -- --include-ignored bench_backends_100`
     #[ignore = "timing guard; run with --release --include-ignored"]
     #[tokio::test]
     async fn bench_backends_100() {
         const ITERATIONS: u32 = 100;
         const INMEM_LIMIT_MS: u128 = 5;
-        #[cfg(feature = "rocksdb")]
-        const ROCKSDB_LIMIT_MS: u128 = 50;
+        #[cfg(feature = "ethrexdb")]
+        const ETHREXDB_LIMIT_MS: u128 = 50;
 
         // InMemory
         let t0 = std::time::Instant::now();
@@ -244,33 +236,33 @@ mod tests {
         }
         let inmem_mean_ms = t0.elapsed().as_millis() / u128::from(ITERATIONS);
 
-        // RocksDB (tmpfs when available)
-        #[cfg(feature = "rocksdb")]
-        let rocksdb_mean_ms = {
+        // EthrexDB (tmpfs when available)
+        #[cfg(feature = "ethrexdb")]
+        let ethrexdb_mean_ms = {
             let t1 = std::time::Instant::now();
             for _ in 0..ITERATIONS {
-                let _h = EngineApiHarness::from_genesis_json(GENESIS, Backend::RocksDB)
+                let _h = EngineApiHarness::from_genesis_json(GENESIS, Backend::EthrexDb)
                     .await
-                    .expect("RocksDB harness construction failed in bench");
+                    .expect("EthrexDB harness construction failed in bench");
             }
             t1.elapsed().as_millis() / u128::from(ITERATIONS)
         };
-        #[cfg(not(feature = "rocksdb"))]
-        let rocksdb_mean_ms: u128 = 0;
+        #[cfg(not(feature = "ethrexdb"))]
+        let ethrexdb_mean_ms: u128 = 0;
 
         eprintln!(
-            "bench_backends_100: InMemory={inmem_mean_ms} ms/iter  RocksDB={rocksdb_mean_ms} ms/iter  ratio={:.1}x",
-            rocksdb_mean_ms as f64 / inmem_mean_ms.max(1) as f64,
+            "bench_backends_100: InMemory={inmem_mean_ms} ms/iter  EthrexDB={ethrexdb_mean_ms} ms/iter  ratio={:.1}x",
+            ethrexdb_mean_ms as f64 / inmem_mean_ms.max(1) as f64,
         );
 
         assert!(
             inmem_mean_ms <= INMEM_LIMIT_MS,
             "InMemory mean ({inmem_mean_ms} ms) exceeded {INMEM_LIMIT_MS} ms limit"
         );
-        #[cfg(feature = "rocksdb")]
+        #[cfg(feature = "ethrexdb")]
         assert!(
-            rocksdb_mean_ms <= ROCKSDB_LIMIT_MS,
-            "RocksDB mean ({rocksdb_mean_ms} ms) exceeded {ROCKSDB_LIMIT_MS} ms limit"
+            ethrexdb_mean_ms <= ETHREXDB_LIMIT_MS,
+            "EthrexDB mean ({ethrexdb_mean_ms} ms) exceeded {ETHREXDB_LIMIT_MS} ms limit"
         );
     }
 

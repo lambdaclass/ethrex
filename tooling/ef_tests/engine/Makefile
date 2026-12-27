@@ -1,4 +1,4 @@
-.PHONY: download-test-vectors clean-vectors test test-rocksdb test-strict help
+.PHONY: download-test-vectors clean-vectors test test-ethrexdb test-strict help
 
 VECTORS_ROOT := vectors
 FIXTURES_FILE := ../.fixtures_url
@@ -34,8 +34,8 @@ clean-vectors: ## 🗑️  Clean test vectors
 test: $(VECTORS_TARGETS) ## 🧪 Run engine-format fixture suite (InMemory, release)
 	cargo test -p ef_tests-engine --release
 
-test-rocksdb: $(VECTORS_TARGETS) ## 🧪 Run with RocksDB backend
-	cargo test -p ef_tests-engine --release --features rocksdb
+test-ethrexdb: $(VECTORS_TARGETS) ## 🧪 Run with EthrexDB backend
+	cargo test -p ef_tests-engine --release --features ethrexdb
 
 test-strict: $(VECTORS_TARGETS) ## 🧪 Run with strict validationError checking
 	ETHREX_ENGINE_STRICT_EXCEPTIONS=1 cargo test -p ef_tests-engine --release

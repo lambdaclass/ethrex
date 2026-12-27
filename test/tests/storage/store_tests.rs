@@ -18,10 +18,10 @@ async fn test_in_memory_store() {
     test_store_suite(EngineType::InMemory).await;
 }
 
-#[cfg(feature = "rocksdb")]
+#[cfg(feature = "ethrexdb")]
 #[tokio::test]
-async fn test_rocksdb_store() {
-    test_store_suite(EngineType::RocksDB).await;
+async fn test_ethrexdb_store() {
+    test_store_suite(EngineType::EthrexDbPureRust).await;
 }
 
 // Creates an empty store, runs the test and then removes the store (if needed)
@@ -54,8 +54,11 @@ async fn test_store_suite(engine_type: EngineType) {
     run_test(test_store_block_tags, engine_type).await;
     run_test(test_chain_config_storage, engine_type).await;
     run_test(test_genesis_block, engine_type).await;
-    run_test(test_iter_accounts, engine_type).await;
-    run_test(test_iter_storage, engine_type).await;
+    // Raw trie-node iteration only exists on the layered MPT backend.
+    if matches!(engine_type, EngineType::InMemory) {
+        run_test(test_iter_accounts, engine_type).await;
+        run_test(test_iter_storage, engine_type).await;
+    }
     run_test(test_bad_blocks, engine_type).await;
 }
 
@@ -207,9 +210,60 @@ fn remove_test_dbs(path: &str) {
     }
 }
 
-async fn test_store_block(store: Store) {
-    let (block_header, block_body) = create_block_for_testing();
+// Materialize the empty transitions leading to the requested head. Native fork choice
+// checks the header identity and state root even for these history-only fixtures.
+async fn history_header(store: &mut Store, number: u64) -> BlockHeader {
+    let genesis = Genesis::default();
+    let mut parent = genesis.get_block().header;
+    store
+        .add_initial_state(genesis)
+        .await
+        .expect("history genesis");
+    for height in 1..=number {
+        let header = BlockHeader {
+            number: height,
+            parent_hash: parent.hash(),
+            state_root: parent.state_root,
+            ..Default::default()
+        };
+        if store.is_inline_merkle_v2() {
+            store
+                .commit_flat_v2_block(
+                    height - 1,
+                    parent.hash(),
+                    parent.state_root,
+                    height,
+                    header.hash(),
+                    None,
+                    &[],
+                )
+                .expect("history state");
+        }
+        if height < number {
+            store
+                .add_block(Block::new(header.clone(), BlockBody::default()))
+                .await
+                .expect("store ancestor");
+            store
+                .forkchoice_update(
+                    vec![(height, header.hash())],
+                    height,
+                    header.hash(),
+                    None,
+                    None,
+                )
+                .await
+                .expect("canonical ancestor");
+        }
+        parent = header;
+    }
+    parent
+}
+
+async fn test_store_block(mut store: Store) {
+    let (_, block_body) = create_block_for_testing();
     let block_number = 6;
+    let block_header = history_header(&mut store, block_number).await;
     let hash = block_header.hash();
 
     store
@@ -341,7 +395,7 @@ async fn test_store_block_number(store: Store) {
     assert_eq!(stored_number, block_number);
 }
 
-async fn test_store_block_receipt(store: Store) {
+async fn test_store_block_receipt(mut store: Store) {
     let receipt = Receipt {
         tx_type: TxType::EIP2930,
         succeeded: true,
@@ -352,7 +406,7 @@ async fn test_store_block_receipt(store: Store) {
     };
     let block_number = 6;
     let index = 4;
-    let block_header = BlockHeader::default();
+    let block_header = history_header(&mut store, block_number).await;
 
     store
         .add_receipt(block_header.hash(), index, receipt.clone())
@@ -389,15 +443,15 @@ async fn test_store_account_code(store: Store) {
     assert_eq!(stored_code, code);
 }
 
-async fn test_store_block_tags(store: Store) {
+async fn test_store_block_tags(mut store: Store) {
     let earliest_block_number = 0;
-    let finalized_block_number = 7;
-    let safe_block_number = 6;
+    let finalized_block_number = 6;
+    let safe_block_number = 7;
     let latest_block_number = 8;
     let pending_block_number = 9;
 
-    let (mut block_header, block_body) = create_block_for_testing();
-    block_header.number = latest_block_number;
+    let (_, block_body) = create_block_for_testing();
+    let block_header = history_header(&mut store, latest_block_number).await;
     let hash = block_header.hash();
 
     store

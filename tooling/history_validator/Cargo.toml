@@ -7,7 +7,7 @@ license.workspace = true
 [dependencies]
 ethrex-common.workspace = true
 ethrex-crypto.workspace = true
-ethrex-storage = { workspace = true, features = ["rocksdb"] }
+ethrex-storage = { workspace = true, features = ["ethrexdb"] }
 clap.workspace = true
 tokio = { workspace = true, features = ["full"] }
 

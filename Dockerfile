@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1.10
 
 # --- Chef base ---
-# Slim rust image + apt deps needed to compile native crates (rocksdb, openssl-sys, bindgen).
+# Slim rust image + apt deps needed to compile native crates (openssl-sys, bindgen).
 FROM rust:1.93-slim-bookworm AS chef
 
 RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
@@ -10,29 +10,11 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
         build-essential \
         libclang-dev \
         libssl-dev \
-        liburing-dev \
         pkg-config \
         ca-certificates \
         curl \
         git
 
-# Stage `liburing.a` and its `.pc` file outside `/usr` so the Rust `pkg-config`
-# crate honors `LIBURING_STATIC=1` (it refuses `static=` for search dirs under
-# `/usr`). Keeps `libssl`/`libcrypto` dynamic while guaranteeing `ethrex` has no
-# `DT_NEEDED` dependency on `liburing.so.2` (required by upstream ethereum/hive,
-# which copies `/usr/local/bin/ethrex` into a bare `ubuntu:24.04` image).
-RUN set -eux; \
-    MULTIARCH="$(dpkg-architecture -qDEB_HOST_MULTIARCH)"; \
-    mkdir -p /opt/liburing-static/lib/pkgconfig; \
-    cp "/usr/lib/${MULTIARCH}/liburing.a" /opt/liburing-static/lib/liburing.a; \
-    sed -e "s|^libdir=.*|libdir=/opt/liburing-static/lib|" \
-        -e "s|^Libs:.*|Libs: -L\${libdir} -luring|" \
-        "/usr/lib/${MULTIARCH}/pkgconfig/liburing.pc" \
-        > /opt/liburing-static/lib/pkgconfig/liburing.pc; \
-    PKG_CONFIG_PATH=/opt/liburing-static/lib/pkgconfig pkg-config --libs --static liburing \
-        | grep -q -- '-L/opt/liburing-static/lib'
-ENV LIBURING_STATIC=1 \
-    PKG_CONFIG_PATH=/opt/liburing-static/lib/pkgconfig
 
 # Match rust-toolchain.toml (pinned nightly for `nightly-tco` tail-call EVM interpreter).
 # Include `llvm-tools` so version-matched `llvm-profdata` is available for PGO=1 builds.
@@ -162,19 +144,7 @@ EOF
 
 ARG PROFILE=release
 ARG BUILD_FLAGS=""
-# Enable RocksDB io_uring batched async I/O by default on Linux Docker builds
-# (`liburing.a` is linked statically via `LIBURING_STATIC=1` above so the binary
-# has zero runtime dependency on `liburing.so.2`; RocksDB falls back silently to
-# synchronous `pread` when a container's seccomp profile blocks `io_uring_setup`).
-# Pass `--build-arg IO_URING_FLAGS=""` to opt out.
-ARG IO_URING_FLAGS="--features rocksdb-io-uring"
-# Compile the EthrexDB hybrid storage backend into Linux Docker builds. L1 snap-sync nodes
-# use it for new volumes, while a volume that already holds a RocksDB datadir (e.g. from
-# v34) is opened in place. Do not set `ETHREX_AUTO_RESET_ON_MISMATCH=1` in this image: it
-# would delete those databases on upgrade. Operators opt in to that reset themselves.
-# `ethrexdb` uses the pure-Rust `io-uring` crate (zero `liburing.so` dependency) and falls
-# back to POSIX I/O when a container's seccomp profile blocks `io_uring_setup`.
-# Pass `--build-arg ETHREXDB_FLAGS=""` to opt out at build time.
+# EthrexDB uses the Rust io-uring crate with a POSIX fallback.
 ARG ETHREXDB_FLAGS="--features ethrexdb"
 
 # vergen-git2 reads .git unless these env vars are set. Pass via build args
@@ -196,7 +166,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
 set -eu
 case "$PGO" in
     0)
-        cargo chef cook --profile "$PROFILE" --recipe-path recipe.json ${IO_URING_FLAGS:-} ${ETHREXDB_FLAGS:-} ${BUILD_FLAGS:-}
+        cargo chef cook --profile "$PROFILE" --recipe-path recipe.json ${ETHREXDB_FLAGS:-} ${BUILD_FLAGS:-}
         ;;
     1)
         ;;
@@ -250,7 +220,7 @@ mkdir -p /ethrex/bin
 
 case "$PGO" in
     0)
-        cargo build --profile "$PROFILE" ${IO_URING_FLAGS:-} ${ETHREXDB_FLAGS:-} ${BUILD_FLAGS:-}
+        cargo build --profile "$PROFILE" ${ETHREXDB_FLAGS:-} ${BUILD_FLAGS:-}
         cp "/ethrex/target/${PROFILE_DIR}/ethrex" /ethrex/bin/ethrex
         ;;
     1)
@@ -296,7 +266,7 @@ case "$PGO" in
                 --target "$HOST_TRIPLE" \
                 --profile "$PROFILE" \
                 --config "target.${HOST_TRIPLE}.rustflags=[\"-Cprofile-generate=/tmp/pgo-raw\"]" \
-                ${IO_URING_FLAGS:-} ${ETHREXDB_FLAGS:-} ${BUILD_FLAGS:-}
+                ${ETHREXDB_FLAGS:-} ${BUILD_FLAGS:-}
 
         # Belt-and-suspenders: clear /tmp/pgo-raw before training so only the
         # steady-state training run's profiles can be merged.
@@ -359,14 +329,14 @@ case "$PGO" in
         # Pass 2: build final PGO-optimized binary using the merged profile.
         # On amd64, preserve relocations (`-Wl,--emit-relocs`) so post-link
         # instrumented LLVM BOLT can optimize code layout across both Rust and
-        # statically linked C/C++ crates (RocksDB, secp256k1, jemalloc).
+        # statically linked C/C++ crates (secp256k1, jemalloc).
         if [ "$TARGETARCH" = "amd64" ]; then
             CARGO_TARGET_DIR=/tmp/pgo-target \
                 cargo build \
                     --target "$HOST_TRIPLE" \
                     --profile "$PROFILE" \
                     --config "target.${HOST_TRIPLE}.rustflags=[\"-Cprofile-use=/tmp/pgo.profdata\", \"-Clink-arg=-Wl,--emit-relocs\"]" \
-                    ${IO_URING_FLAGS:-} ${ETHREXDB_FLAGS:-} ${BUILD_FLAGS:-}
+                    ${ETHREXDB_FLAGS:-} ${BUILD_FLAGS:-}
 
             PASS2_BIN="/tmp/pgo-target/${HOST_TRIPLE}/${PROFILE_DIR}/ethrex"
             if ! LC_ALL=C readelf -S "$PASS2_BIN" | grep -q '\.rela\.text'; then
@@ -469,7 +439,7 @@ case "$PGO" in
             # Functional verification of the final BOLT-rewritten binary inside
             # the builder so every release build (including tag_release.yaml and
             # manual_docker_performance_publish.yaml) validates version output,
-            # TCO execution, RocksDB SSTs/BlobDB, Engine API, and both canonical
+            # TCO execution, chain history, Engine API, and both canonical
             # tips before copying the binary to /ethrex/bin/ethrex.
             /tmp/bolt-out/ethrex --version
             if ! RAYON_NUM_THREADS=4 \
@@ -505,7 +475,7 @@ case "$PGO" in
                     --target "$HOST_TRIPLE" \
                     --profile "$PROFILE" \
                     --config "target.${HOST_TRIPLE}.rustflags=[\"-Cprofile-use=/tmp/pgo.profdata\"]" \
-                    ${IO_URING_FLAGS:-} ${ETHREXDB_FLAGS:-} ${BUILD_FLAGS:-}
+                    ${ETHREXDB_FLAGS:-} ${BUILD_FLAGS:-}
 
             cp "/tmp/pgo-target/${HOST_TRIPLE}/${PROFILE_DIR}/ethrex" /ethrex/bin/ethrex
         fi

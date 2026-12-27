@@ -3,8 +3,8 @@
 //! Engine API & Fork-Choice Adversarial Consensus Suite (`P0.C4`).
 //!
 //! Exercises `engine_newPayloadV3`/`V4`, `engine_forkchoiceUpdatedV3`, and
-//! `engine_getPayloadV3`/`V4` end-to-end across BOTH `EngineType::RocksDB` AND
-//! `EngineType::EthrexDbHybrid` (Format v6), asserting exact Engine API spec
+//! `engine_getPayloadV3`/`V4` end-to-end across BOTH `EngineType::InMemory` AND
+//! `EngineType::EthrexDbPureRust` (Format v6), asserting exact Engine API spec
 //! compliance and bit-identical consensus state (`state_root`, canonical chain,
 //! receipts, `safe`/`finalized` markers, `latestValidHash`, `FlatStateCache`
 //! coherence, and JSON-RPC error codes):
@@ -91,13 +91,13 @@ struct BackendNode {
 }
 
 struct DualBackendHarness {
-    rocks: BackendNode,
+    serial_mpt: BackendNode,
     ethrexdb: BackendNode,
 }
 
 fn small_store_config() -> StoreConfig {
     StoreConfig {
-        rocksdb_block_cache_size: 32 * 1024 * 1024,
+        history_cache_size: 32 * 1024 * 1024,
         ..Default::default()
     }
 }
@@ -364,7 +364,7 @@ impl BackendNode {
             // branch while FlatStateCache's tip may still sit on a recently executed side branch
             // until the next block extends canonical head. Whenever `tip_hash`'s state root is
             // currently readable from `store` (always true when `tip_hash == head_hash` and always
-            // true on RocksDB within layer retention), verify EVERY resident entry bit-for-bit.
+            // true on in-memory MPT within layer retention), verify EVERY resident entry bit-for-bit.
             let tip_state_available = tip_hash == head_hash
                 || store
                     .has_state_root(tip_header.state_root)
@@ -434,14 +434,23 @@ impl BackendNode {
 
 impl DualBackendHarness {
     async fn new(genesis: &Genesis, gated: bool) -> Self {
-        let rocks = BackendNode::open("RocksDB", EngineType::RocksDB, genesis, gated).await;
-        let ethrexdb =
-            BackendNode::open("EthrexDbHybrid", EngineType::EthrexDbHybrid, genesis, gated).await;
+        let serial_mpt =
+            BackendNode::open("in-memory MPT", EngineType::InMemory, genesis, gated).await;
+        let ethrexdb = BackendNode::open(
+            "EthrexDbHybrid",
+            EngineType::EthrexDbPureRust,
+            genesis,
+            gated,
+        )
+        .await;
         assert!(
             ethrexdb.ctx.storage.is_inline_merkle_v2(),
             "EthrexDbHybrid node must run inline-Merkle v2 (Format v6)"
         );
-        Self { rocks, ethrexdb }
+        Self {
+            serial_mpt,
+            ethrexdb,
+        }
     }
 
     async fn new_payload_v4_both(
@@ -450,10 +459,10 @@ impl DualBackendHarness {
         execution_requests: Vec<EncodedRequests>,
     ) -> PayloadStatus {
         let r = self
-            .rocks
+            .serial_mpt
             .new_payload_v4(block, execution_requests.clone())
             .await
-            .unwrap_or_else(|e| panic!("RocksDB new_payload_v4 unexpected RpcErr: {e:?}"));
+            .unwrap_or_else(|e| panic!("in-memory MPT new_payload_v4 unexpected RpcErr: {e:?}"));
         let e = self
             .ethrexdb
             .new_payload_v4(block, execution_requests)
@@ -465,10 +474,10 @@ impl DualBackendHarness {
 
     async fn new_payload_v3_both(&self, block: &Block) -> PayloadStatus {
         let r = self
-            .rocks
+            .serial_mpt
             .new_payload_v3(block)
             .await
-            .unwrap_or_else(|e| panic!("RocksDB new_payload_v3 unexpected RpcErr: {e:?}"));
+            .unwrap_or_else(|e| panic!("in-memory MPT new_payload_v3 unexpected RpcErr: {e:?}"));
         let e = self
             .ethrexdb
             .new_payload_v3(block)
@@ -493,10 +502,10 @@ impl DualBackendHarness {
             parent_beacon_block_root: a.parent_beacon_block_root,
         });
         let r = self
-            .rocks
+            .serial_mpt
             .fcu_v3(head, safe, finalized, attrs_clone)
             .await
-            .unwrap_or_else(|e| panic!("RocksDB fcu_v3 unexpected RpcErr: {e:?}"));
+            .unwrap_or_else(|e| panic!("in-memory MPT fcu_v3 unexpected RpcErr: {e:?}"));
         let e = self
             .ethrexdb
             .fcu_v3(head, safe, finalized, attrs)
@@ -506,7 +515,7 @@ impl DualBackendHarness {
         assert_eq!(
             r.payload_id.is_some(),
             e.payload_id.is_some(),
-            "RocksDB vs EthrexDbHybrid payloadId presence diverged"
+            "in-memory MPT vs EthrexDbHybrid payloadId presence diverged"
         );
         e
     }
@@ -519,7 +528,7 @@ impl DualBackendHarness {
         watched_slots: &[(Address, H256)],
     ) -> EngineStateSnapshot {
         let r = self
-            .rocks
+            .serial_mpt
             .capture_snapshot(max_height_probe, watched_accounts, watched_slots)
             .await;
         let e = self
@@ -528,28 +537,28 @@ impl DualBackendHarness {
             .await;
         assert_eq!(
             r, e,
-            "RocksDB vs EthrexDbHybrid EngineStateSnapshot diverged at stage '{stage}'"
+            "in-memory MPT vs EthrexDbHybrid EngineStateSnapshot diverged at stage '{stage}'"
         );
         e
     }
 }
 
-fn assert_payload_status_parity(rocks: &PayloadStatus, ethrexdb: &PayloadStatus, op: &str) {
+fn assert_payload_status_parity(serial_mpt: &PayloadStatus, ethrexdb: &PayloadStatus, op: &str) {
     assert_eq!(
-        rocks.status, ethrexdb.status,
-        "{op}: status diverged (RocksDB={:?}, EthrexDbHybrid={:?})",
-        rocks.status, ethrexdb.status
+        serial_mpt.status, ethrexdb.status,
+        "{op}: status diverged (in-memory MPT={:?}, EthrexDbHybrid={:?})",
+        serial_mpt.status, ethrexdb.status
     );
     assert_eq!(
-        rocks.latest_valid_hash, ethrexdb.latest_valid_hash,
-        "{op}: latestValidHash diverged (RocksDB={:?}, EthrexDbHybrid={:?})",
-        rocks.latest_valid_hash, ethrexdb.latest_valid_hash
+        serial_mpt.latest_valid_hash, ethrexdb.latest_valid_hash,
+        "{op}: latestValidHash diverged (in-memory MPT={:?}, EthrexDbHybrid={:?})",
+        serial_mpt.latest_valid_hash, ethrexdb.latest_valid_hash
     );
     assert_eq!(
-        rocks.validation_error.is_some(),
+        serial_mpt.validation_error.is_some(),
         ethrexdb.validation_error.is_some(),
-        "{op}: validationError presence diverged (RocksDB={:?}, EthrexDbHybrid={:?})",
-        rocks.validation_error,
+        "{op}: validationError presence diverged (in-memory MPT={:?}, EthrexDbHybrid={:?})",
+        serial_mpt.validation_error,
         ethrexdb.validation_error
     );
 }
@@ -669,11 +678,11 @@ fn recompute_block_hash(block: &mut Block) {
 }
 
 /// 1. Multi-branch & deep reorgs (`A1->A2->A3` -> `B1->B2->B3->B4` -> back to `A3`)
-///    across BOTH `RocksDB` and `EthrexDbHybrid` v6, verifying canonical hashes,
+///    across BOTH `in-memory MPT` and `EthrexDbHybrid` v6, verifying canonical hashes,
 ///    receipt lookups, `state_root`, `FlatStateCache` coherence (zero stale slots/accounts
 ///    from reverted forks), `safe`/`finalized` markers, and clean cold-restart parity.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn p0c4_multi_branch_and_deep_reorg_rocksdb_vs_ethrexdb_equivalence() {
+async fn p0c4_multi_branch_and_deep_reorg_memory_vs_ethrexdb_equivalence() {
     let s0 = TestAccount::from_seed_byte(1);
     let s1 = TestAccount::from_seed_byte(2);
     let accounts = [s0.clone(), s1.clone()];
@@ -1023,16 +1032,22 @@ async fn p0c4_multi_branch_and_deep_reorg_rocksdb_vs_ethrexdb_equivalence() {
     let edb_path = harness.ethrexdb._dir.path().to_path_buf();
     let edb_store = harness.ethrexdb.ctx.storage.clone();
     edb_store
+        .checkpoint_inline_merkle_v2_through(a4.hash())
+        .expect("seal canonical head before reopen");
+    edb_store
         .shutdown()
         .await
         .unwrap_or_else(|e| panic!("EthrexDbHybrid shutdown failed: {e}"));
     drop(edb_store);
-    let DualBackendHarness { rocks, ethrexdb } = harness;
+    let DualBackendHarness {
+        serial_mpt,
+        ethrexdb,
+    } = harness;
     let edb_dir_keep = ethrexdb._dir;
     let weak_bc = Arc::downgrade(&ethrexdb.ctx.blockchain);
     drop(ethrexdb.ctx);
     // Wait boundedly for any background FCU pool-maintenance closure holding `Arc<Blockchain>`
-    // (and thus a `Store` clone) to exit so RocksDB releases its sidecar `LOCK` cleanly.
+    // (and thus a `Store` clone) to exit so in-memory MPT releases its sidecar `LOCK` cleanly.
     let release_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     while weak_bc.strong_count() > 0 {
         assert!(
@@ -1042,9 +1057,12 @@ async fn p0c4_multi_branch_and_deep_reorg_rocksdb_vs_ethrexdb_equivalence() {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
 
-    let mut reopened_store =
-        Store::new_with_config(&edb_path, EngineType::EthrexDbHybrid, small_store_config())
-            .unwrap_or_else(|e| panic!("EthrexDbHybrid cold reopen failed: {e}"));
+    let mut reopened_store = Store::new_with_config(
+        &edb_path,
+        EngineType::EthrexDbPureRust,
+        small_store_config(),
+    )
+    .unwrap_or_else(|e| panic!("EthrexDbHybrid cold reopen failed: {e}"));
     reopened_store
         .add_initial_state(genesis.clone())
         .await
@@ -1064,7 +1082,7 @@ async fn p0c4_multi_branch_and_deep_reorg_rocksdb_vs_ethrexdb_equivalence() {
         snap_reopened, snap_a4,
         "EthrexDbHybrid cold restart after double reorg + A4 diverged from reference snapshot"
     );
-    drop(rocks);
+    drop(serial_mpt);
 }
 
 /// 2. `INVALID` block & transitive `INVALID` ancestor propagation across BOTH backends:
@@ -1287,10 +1305,10 @@ async fn p0c4_invalid_block_and_invalid_ancestor_propagation_matrix() {
     bad_hash_payload.block_hash.0[0] ^= 0xff;
     let beacon = valid_a3.header.parent_beacon_block_root.unwrap_or_default();
     let r_bad_hash = harness
-        .rocks
+        .serial_mpt
         .new_payload_v4_raw(bad_hash_payload.clone(), beacon, vec![])
         .await
-        .unwrap_or_else(|e| panic!("RocksDB bad block_hash unexpected RpcErr: {e:?}"));
+        .unwrap_or_else(|e| panic!("in-memory MPT bad block_hash unexpected RpcErr: {e:?}"));
     let e_bad_hash = harness
         .ethrexdb
         .new_payload_v4_raw(bad_hash_payload, beacon, vec![])
@@ -1357,7 +1375,7 @@ async fn p0c4_invalid_block_and_invalid_ancestor_propagation_matrix() {
     direct_fcu_child.header.transactions_root =
         compute_transactions_root(&direct_fcu_child.body.transactions, &NativeCrypto);
     recompute_block_hash(&mut direct_fcu_child);
-    for node in [&harness.rocks, &harness.ethrexdb] {
+    for node in [&harness.serial_mpt, &harness.ethrexdb] {
         node.ctx
             .storage
             .add_block_headers(vec![direct_fcu_child.header.clone()])
@@ -1409,7 +1427,7 @@ async fn p0c4_invalid_block_and_invalid_ancestor_propagation_matrix() {
 /// 3. Invalid `ForkchoiceState` (`-38002`) & `PayloadAttributes` (`-38003`) edge cases,
 ///    unknown head (`SYNCING`), finalized-ancestor reaffirmation (PR 786), and full
 ///    `FCU(with attrs) -> getPayloadV4 -> newPayloadV4 -> FCU` block-building round-trip
-///    across BOTH `RocksDB` and `EthrexDbHybrid`.
+///    across BOTH `in-memory MPT` and `EthrexDbHybrid`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn p0c4_invalid_forkchoice_state_and_payload_attributes_matrix() {
     let s0 = TestAccount::from_seed_byte(21);
@@ -1537,9 +1555,9 @@ async fn p0c4_invalid_forkchoice_state_and_payload_attributes_matrix() {
         ),
     ];
     for (label, head, safe, finalized) in invalid_fcu_cases {
-        let r = harness.rocks.fcu_v3(head, safe, finalized, None).await;
+        let r = harness.serial_mpt.fcu_v3(head, safe, finalized, None).await;
         let e = harness.ethrexdb.fcu_v3(head, safe, finalized, None).await;
-        assert_rpc_err_code(r, -38002, &format!("{label} (RocksDB)"));
+        assert_rpc_err_code(r, -38002, &format!("{label} (in-memory MPT)"));
         assert_rpc_err_code(e, -38002, &format!("{label} (EthrexDbHybrid)"));
     }
 
@@ -1655,14 +1673,14 @@ async fn p0c4_invalid_forkchoice_state_and_payload_attributes_matrix() {
             parent_beacon_block_root: attrs.parent_beacon_block_root,
         };
         let r = harness
-            .rocks
+            .serial_mpt
             .fcu_v3(a3.hash(), a2.hash(), a2.hash(), Some(attrs_clone))
             .await;
         let e = harness
             .ethrexdb
             .fcu_v3(a3.hash(), a2.hash(), a2.hash(), Some(attrs))
             .await;
-        assert_rpc_err_code(r, -38003, &format!("{label} (RocksDB)"));
+        assert_rpc_err_code(r, -38003, &format!("{label} (in-memory MPT)"));
         assert_rpc_err_code(e, -38003, &format!("{label} (EthrexDbHybrid)"));
     }
 
@@ -1684,7 +1702,7 @@ async fn p0c4_invalid_forkchoice_state_and_payload_attributes_matrix() {
         parent_beacon_block_root: bad_attrs_on_reorg.parent_beacon_block_root,
     };
     let r_reorg_bad_attr = harness
-        .rocks
+        .serial_mpt
         .fcu_v3(b2.hash(), b1.hash(), b1.hash(), Some(bad_attrs_on_reorg_r))
         .await;
     let e_reorg_bad_attr = harness
@@ -1694,7 +1712,7 @@ async fn p0c4_invalid_forkchoice_state_and_payload_attributes_matrix() {
     assert_rpc_err_code(
         r_reorg_bad_attr,
         -38003,
-        "valid reorg + invalid attrs (RocksDB)",
+        "valid reorg + invalid attrs (in-memory MPT)",
     );
     assert_rpc_err_code(
         e_reorg_bad_attr,
@@ -1748,10 +1766,10 @@ async fn p0c4_invalid_forkchoice_state_and_payload_attributes_matrix() {
     };
 
     let fcu_r = harness
-        .rocks
+        .serial_mpt
         .fcu_v3(a3.hash(), a2.hash(), a2.hash(), Some(build_attrs_rocks))
         .await
-        .unwrap_or_else(|e| panic!("RocksDB FCU build failed: {e:?}"));
+        .unwrap_or_else(|e| panic!("in-memory MPT FCU build failed: {e:?}"));
     let fcu_e = harness
         .ethrexdb
         .fcu_v3(a3.hash(), a2.hash(), a2.hash(), Some(build_attrs))
@@ -1761,28 +1779,28 @@ async fn p0c4_invalid_forkchoice_state_and_payload_attributes_matrix() {
     assert_eq!(fcu_e.payload_status.status, PayloadValidationStatus::Valid);
     let id_r = fcu_r
         .payload_id
-        .unwrap_or_else(|| panic!("RocksDB FCU must return payloadId"));
+        .unwrap_or_else(|| panic!("in-memory MPT FCU must return payloadId"));
     let id_e = fcu_e
         .payload_id
         .unwrap_or_else(|| panic!("EthrexDbHybrid FCU must return payloadId"));
 
     let built_r = harness
-        .rocks
+        .serial_mpt
         .get_payload_v4(id_r)
         .await
-        .unwrap_or_else(|e| panic!("RocksDB getPayloadV4 failed: {e:?}"));
+        .unwrap_or_else(|e| panic!("in-memory MPT getPayloadV4 failed: {e:?}"));
     let built_e = harness
         .ethrexdb
         .get_payload_v4(id_e)
         .await
         .unwrap_or_else(|e| panic!("EthrexDbHybrid getPayloadV4 failed: {e:?}"));
     let built_r_json = serde_json::to_value(&built_r)
-        .unwrap_or_else(|e| panic!("serialize RocksDB getPayloadV4 response: {e}"));
+        .unwrap_or_else(|e| panic!("serialize in-memory MPT getPayloadV4 response: {e}"));
     let built_e_json = serde_json::to_value(&built_e)
         .unwrap_or_else(|e| panic!("serialize EthrexDbHybrid getPayloadV4 response: {e}"));
     assert_eq!(
         built_r_json, built_e_json,
-        "RocksDB vs EthrexDbHybrid getPayloadV4 full response diverged"
+        "in-memory MPT vs EthrexDbHybrid getPayloadV4 full response diverged"
     );
     assert_eq!(built_e.execution_payload.block_number, 4);
     assert_eq!(built_e.execution_payload.timestamp, expected_ts);
@@ -1799,18 +1817,17 @@ async fn p0c4_invalid_forkchoice_state_and_payload_attributes_matrix() {
         serde_json::json!(expected_randao)
     );
 
-    let reqs_r = built_r
-        .execution_requests
-        .clone()
-        .unwrap_or_else(|| panic!("Prague getPayloadV4 (RocksDB) must include executionRequests"));
+    let reqs_r = built_r.execution_requests.clone().unwrap_or_else(|| {
+        panic!("Prague getPayloadV4 (in-memory MPT) must include executionRequests")
+    });
     let reqs_e = built_e.execution_requests.clone().unwrap_or_else(|| {
         panic!("Prague getPayloadV4 (EthrexDbHybrid) must include executionRequests")
     });
     let st_r = harness
-        .rocks
+        .serial_mpt
         .new_payload_v4_raw(built_r.execution_payload.clone(), next_beacon_root, reqs_r)
         .await
-        .unwrap_or_else(|e| panic!("RocksDB newPayloadV4(built) failed: {e:?}"));
+        .unwrap_or_else(|e| panic!("in-memory MPT newPayloadV4(built) failed: {e:?}"));
     let st_e = harness
         .ethrexdb
         .new_payload_v4_raw(built_e.execution_payload.clone(), next_beacon_root, reqs_e)
@@ -1843,7 +1860,7 @@ async fn p0c4_invalid_forkchoice_state_and_payload_attributes_matrix() {
 /// 4. Idempotent / duplicate `newPayload` (already-canonical & already-known side-branch),
 ///    out-of-order orphan (`SYNCING`) followed by missing parent + FCU catchup, and
 ///    deterministic concurrent `newPayloadV4` + `forkchoiceUpdatedV3` (via `ExecutorGate`)
-///    across BOTH `RocksDB` and `EthrexDbHybrid`.
+///    across BOTH `in-memory MPT` and `EthrexDbHybrid`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn p0c4_idempotent_duplicate_out_of_order_and_concurrent_newpayload_fcu() {
     let s0 = TestAccount::from_seed_byte(31);
@@ -2049,7 +2066,7 @@ async fn p0c4_idempotent_duplicate_out_of_order_and_concurrent_newpayload_fcu() 
     //    Arm before the very first block A1 so the executor pauses deterministically right after A1,
     //    then confirm A2 is registered via `is_payload_in_flight` before firing concurrent FCU(A2).
     let gated_harness = DualBackendHarness::new(&genesis, true).await;
-    for node in [&gated_harness.rocks, &gated_harness.ethrexdb] {
+    for node in [&gated_harness.serial_mpt, &gated_harness.ethrexdb] {
         let gate = node
             .gate
             .as_ref()
@@ -2183,7 +2200,7 @@ async fn p0c4_idempotent_duplicate_out_of_order_and_concurrent_newpayload_fcu() 
 }
 
 /// 5. Cancun-only `engine_newPayloadV3` + `engine_getPayloadV3` reorg equivalence across
-///    BOTH `RocksDB` and `EthrexDbHybrid`, plus strict `-38005 Unsupported fork` checks
+///    BOTH `in-memory MPT` and `EthrexDbHybrid`, plus strict `-38005 Unsupported fork` checks
 ///    (`engine_newPayloadV4` rejected on Cancun, `engine_newPayloadV3` rejected on Prague).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn p0c4_cancun_newpayload_v3_and_fork_boundary_compliance() {
@@ -2270,14 +2287,14 @@ async fn p0c4_cancun_newpayload_v3_and_fork_boundary_compliance() {
 
     // Fork boundary check 1: `engine_newPayloadV4` on Cancun timestamp MUST return -38005 UnsupportedFork.
     let v4_on_cancun_r = cancun_harness
-        .rocks
+        .serial_mpt
         .new_payload_v4(&branch_a[0], vec![])
         .await;
     let v4_on_cancun_e = cancun_harness
         .ethrexdb
         .new_payload_v4(&branch_a[0], vec![])
         .await;
-    assert_rpc_err_code(v4_on_cancun_r, -38005, "V4 on Cancun (RocksDB)");
+    assert_rpc_err_code(v4_on_cancun_r, -38005, "V4 on Cancun (in-memory MPT)");
     assert_rpc_err_code(v4_on_cancun_e, -38005, "V4 on Cancun (EthrexDbHybrid)");
 
     // Import Branch A via engine_newPayloadV3 -> canonicalize A2.
@@ -2361,7 +2378,7 @@ async fn p0c4_cancun_newpayload_v3_and_fork_boundary_compliance() {
         parent_beacon_block_root: attrs_b4.parent_beacon_block_root,
     };
     let fcu_build_r = cancun_harness
-        .rocks
+        .serial_mpt
         .fcu_v3(
             branch_b[2].hash(),
             branch_b[1].hash(),
@@ -2369,7 +2386,7 @@ async fn p0c4_cancun_newpayload_v3_and_fork_boundary_compliance() {
             Some(attrs_b4_r),
         )
         .await
-        .unwrap_or_else(|e| panic!("RocksDB Cancun FCU build: {e:?}"));
+        .unwrap_or_else(|e| panic!("in-memory MPT Cancun FCU build: {e:?}"));
     let fcu_build_e = cancun_harness
         .ethrexdb
         .fcu_v3(
@@ -2381,14 +2398,14 @@ async fn p0c4_cancun_newpayload_v3_and_fork_boundary_compliance() {
         .await
         .unwrap_or_else(|e| panic!("EthrexDbHybrid Cancun FCU build: {e:?}"));
     let p3_r = cancun_harness
-        .rocks
+        .serial_mpt
         .get_payload_v3(
             fcu_build_r
                 .payload_id
-                .unwrap_or_else(|| panic!("RocksDB Cancun payloadId missing")),
+                .unwrap_or_else(|| panic!("in-memory MPT Cancun payloadId missing")),
         )
         .await
-        .unwrap_or_else(|e| panic!("RocksDB getPayloadV3: {e:?}"));
+        .unwrap_or_else(|e| panic!("in-memory MPT getPayloadV3: {e:?}"));
     let p3_e = cancun_harness
         .ethrexdb
         .get_payload_v3(
@@ -2400,10 +2417,10 @@ async fn p0c4_cancun_newpayload_v3_and_fork_boundary_compliance() {
         .unwrap_or_else(|e| panic!("EthrexDbHybrid getPayloadV3: {e:?}"));
     assert_eq!(
         serde_json::to_value(&p3_r)
-            .unwrap_or_else(|e| panic!("serialize RocksDB getPayloadV3 response: {e}")),
+            .unwrap_or_else(|e| panic!("serialize in-memory MPT getPayloadV3 response: {e}")),
         serde_json::to_value(&p3_e)
             .unwrap_or_else(|e| panic!("serialize EthrexDbHybrid getPayloadV3 response: {e}")),
-        "RocksDB vs EthrexDbHybrid getPayloadV3 full response mismatch"
+        "in-memory MPT vs EthrexDbHybrid getPayloadV3 full response mismatch"
     );
 
     // Fork boundary check 2: `engine_newPayloadV3` on Prague timestamp MUST return -38005 UnsupportedFork.
@@ -2418,11 +2435,14 @@ async fn p0c4_cancun_newpayload_v3_and_fork_boundary_compliance() {
     )
     .await;
     let prague_harness = DualBackendHarness::new(&prague_genesis, false).await;
-    let v3_on_prague_r = prague_harness.rocks.new_payload_v3(&prague_blocks[0]).await;
+    let v3_on_prague_r = prague_harness
+        .serial_mpt
+        .new_payload_v3(&prague_blocks[0])
+        .await;
     let v3_on_prague_e = prague_harness
         .ethrexdb
         .new_payload_v3(&prague_blocks[0])
         .await;
-    assert_rpc_err_code(v3_on_prague_r, -38005, "V3 on Prague (RocksDB)");
+    assert_rpc_err_code(v3_on_prague_r, -38005, "V3 on Prague (in-memory MPT)");
     assert_rpc_err_code(v3_on_prague_e, -38005, "V3 on Prague (EthrexDbHybrid)");
 }

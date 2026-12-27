@@ -46,9 +46,8 @@ use crate::{
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
 pub enum StorageBackendArg {
-    #[default]
-    Rocksdb,
     Ethrexdb,
+    #[default]
     #[value(name = "ethrexdb-pure")]
     EthrexdbPure,
 }
@@ -56,7 +55,6 @@ pub enum StorageBackendArg {
 impl StorageBackendArg {
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::Rocksdb => "rocksdb",
             Self::Ethrexdb => "ethrexdb",
             Self::EthrexdbPure => "ethrexdb-pure",
         }
@@ -480,34 +478,19 @@ pub struct Options {
         long = "storage-backend",
         value_name = "BACKEND",
         value_enum,
-        help = "Storage backend engine (`rocksdb`, `ethrexdb`, or `ethrexdb-pure`). When omitted, an \
-                existing datadir keeps the backend it was created with, and a new one uses \
-                `ethrexdb` for L1 snap sync on Linux builds compiled with `--features ethrexdb` \
-                (the release binaries and Docker images) and `rocksdb` otherwise. A backend that \
-                does not match the existing datadir is refused, and nothing is deleted unless \
-                `ETHREX_AUTO_RESET_ON_MISMATCH=1` is set. `ethrexdb-pure` is the opt-in \
-                zero-RocksDB pure-Rust backend (EthrexDB v6 + pure-Rust chain history). Selecting \
-                `ethrexdb` or `ethrexdb-pure` requires building with `--features ethrexdb` and is \
-                currently supported for L1 nodes only.",
+        help = "Use ethrexdb-pure (default) for EthrexDB v6 and pure-Rust chain history. The ethrexdb alias selects the same format. Legacy datadirs require a fresh sync.",
         help_heading = "Storage options",
         env = "ETHREX_STORAGE_BACKEND"
     )]
     pub storage_backend: Option<StorageBackendArg>,
     #[arg(
-        long = "rocksdb.block-cache-size",
+        long = "history.cache-size",
         value_name = "BYTES",
-        help = "RocksDB shared block cache size in bytes, the effective ceiling on RocksDB's \
-                resident memory. Defaults to 40% of the memory available to the process \
-                (physical or cgroup limit, whichever is lower), clamped to 512 MiB..=12 GiB \
-                (..=8.5 GiB when that memory is 8 to 32 GiB; separately, the flat state cache \
-                defaults to 2 GiB on 8..<28 GiB hosts, 3 GiB on 28..=32 GiB hosts, and 4 GiB \
-                on >32 GiB hosts); where no \
-                limit can be detected (no readable /proc, e.g. outside Linux) it defaults to \
-                the 12 GiB ceiling.",
+        help = "Chain history cache budget in bytes (default 32 MiB, SST blocks capped at 16 MiB).",
         help_heading = "Storage options",
-        env = "ETHREX_ROCKSDB_BLOCK_CACHE_SIZE"
+        env = "ETHREX_HISTORY_CACHE_SIZE"
     )]
-    pub rocksdb_block_cache_size: Option<usize>,
+    pub history_cache_size: Option<usize>,
     #[arg(
         long = "code-cache-size",
         value_name = "BYTES",
@@ -1163,7 +1146,7 @@ impl Default for Options {
             bootnodes: Default::default(),
             datadir: Default::default(),
             storage_backend: None,
-            rocksdb_block_cache_size: None,
+            history_cache_size: None,
             code_cache_size: None,
             syncmode: Default::default(),
             snap_version: Default::default(),
@@ -1479,7 +1462,7 @@ impl Subcommand {
         };
 
         // Validate `import --l2` / `import-bench --l2` backend AND existing datadir layout
-        // (regardless of explicit `--storage-backend rocksdb`) BEFORE tracing/log-dir creation,
+        // before tracing/log-dir creation,
         // base datadir locking, or migration so rejected L2 imports create zero side effects.
         // Always inspect `effective_datadir`; inspect the unsuffixed base `opts.datadir` ONLY
         // when it is an eligible migration source (chain-aware), so an unrelated legacy EthrexDB
@@ -1487,7 +1470,7 @@ impl Subcommand {
         if let Subcommand::Import { l2: true, .. } | Subcommand::ImportBench { l2: true, .. } =
             &self
         {
-            reject_l2_ethrexdb_selection_and_datadir(
+            validate_l2_selection_and_datadir(
                 opts.storage_backend,
                 Some(&effective_datadir),
                 "L2 import",
@@ -1503,7 +1486,7 @@ impl Subcommand {
                     opts.no_migrate,
                 )?
             {
-                reject_l2_ethrexdb_selection_and_datadir(
+                validate_l2_selection_and_datadir(
                     opts.storage_backend,
                     Some(&opts.datadir),
                     "L2 import",
@@ -1544,10 +1527,7 @@ impl Subcommand {
             });
         }
 
-        // For subcommands that use the store, reject unsupported `ethrexdb` / `ethrexdb-pure`
-        // selections OR existing unsuffixed EthrexDB/pure-Rust migration sources (even when
-        // `--storage-backend rocksdb` was explicitly selected!) BEFORE performing legacy migration,
-        // so a default (non-`ethrexdb`) or L2 invocation never moves files only to fail afterwards.
+        // Validate the requested backend and any legacy migration source before moving files.
         let detect_dir_ethrexdb_only = |dir: &Path| -> eyre::Result<Option<&'static str>> {
             if is_memory_datadir(dir) || !dir.exists() {
                 return Ok(None);
@@ -1564,7 +1544,7 @@ impl Subcommand {
             Ok(existing.as_deref().and_then(ethrexdb_backend_static_name))
         };
         match &self {
-            Subcommand::Import { l2, .. } | Subcommand::ImportBench { l2, .. } => {
+            Subcommand::Import { .. } | Subcommand::ImportBench { .. } => {
                 let expected_cid = validated_genesis.as_ref().map(|g| g.config.chain_id);
                 let migration_candidate = !is_memory_datadir(&effective_datadir)
                     && opts.datadir != effective_datadir
@@ -1583,17 +1563,12 @@ impl Subcommand {
                 let detected_backend =
                     offline_command_ethrexdb_backend(opts.storage_backend, &effective_datadir)?
                         .or(source_backend);
-                if let Some(backend) = detected_backend {
-                    if *l2 {
-                        return Err(eyre::eyre!(
-                            "EthrexDB backend (`--storage-backend {backend}`) is currently supported for L1 nodes only"
-                        ));
-                    }
-                    if !cfg!(feature = "ethrexdb") {
-                        return Err(eyre::eyre!(
-                            "storage backend '{backend}' requested or detected on disk, but this ethrex binary was compiled without the `ethrexdb` Cargo feature"
-                        ));
-                    }
+                if let Some(backend) = detected_backend
+                    && !cfg!(feature = "ethrexdb")
+                {
+                    return Err(eyre::eyre!(
+                        "storage backend '{backend}' requested or detected on disk, but this ethrex binary was compiled without the `ethrexdb` Cargo feature"
+                    ));
                 }
             }
             Subcommand::Export { .. } => {
@@ -1689,17 +1664,12 @@ impl Subcommand {
             Subcommand::Import { path, removedb, l2 } => {
                 let ethrexdb_backend =
                     offline_command_ethrexdb_backend(opts.storage_backend, &effective_datadir)?;
-                if let Some(backend) = ethrexdb_backend {
-                    if l2 {
-                        return Err(eyre::eyre!(
-                            "EthrexDB backend (`--storage-backend {backend}`) is currently supported for L1 nodes only"
-                        ));
-                    }
-                    if !cfg!(feature = "ethrexdb") {
-                        return Err(eyre::eyre!(
-                            "storage backend '{backend}' requested, but this ethrex binary was compiled without the `ethrexdb` Cargo feature"
-                        ));
-                    }
+                if let Some(backend) = ethrexdb_backend
+                    && !cfg!(feature = "ethrexdb")
+                {
+                    return Err(eyre::eyre!(
+                        "storage backend '{backend}' requested, but this ethrex binary was compiled without the `ethrexdb` Cargo feature"
+                    ));
                 }
                 let genesis = validated_genesis.expect("validated genesis for Import");
                 let import_files = resolve_import_files(&path)?;
@@ -1707,8 +1677,8 @@ impl Subcommand {
                     &opts.self_heal_config,
                 )?;
                 ethrex_storage::validate_ethrexdb_io_config(&opts.ethrexdb_config)?;
-                if let Some(cache_size) = opts.rocksdb_block_cache_size {
-                    ethrex_storage::validate_rocksdb_block_cache_size(cache_size)?;
+                if let Some(cache_size) = opts.history_cache_size {
+                    ethrex_storage::validate_history_cache_size(cache_size)?;
                 }
                 if ethrexdb_backend.is_some()
                     && !crate::utils::is_memory_datadir(&effective_datadir)
@@ -1752,13 +1722,11 @@ impl Subcommand {
                     code_cache_size: opts.code_cache_size,
                     ethrexdb: opts.ethrexdb_config.clone(),
                     ..opts
-                        .rocksdb_block_cache_size
-                        .map(ethrex_storage::StoreConfig::with_rocksdb_block_cache_size)
+                        .history_cache_size
+                        .map(ethrex_storage::StoreConfig::with_history_cache_size)
                         .unwrap_or_default()
                 };
-                // Carry the pre-removal backend decision through `--removedb` so wiping an
-                // existing EthrexDB datadir does not silently switch to RocksDB on empty-dir
-                // re-detection.
+                // Preserve the selected backend across --removedb.
                 let resolved_backend = opts
                     .storage_backend
                     .map(StorageBackendArg::as_str)
@@ -1789,17 +1757,12 @@ impl Subcommand {
             } => {
                 let ethrexdb_backend =
                     offline_command_ethrexdb_backend(opts.storage_backend, &effective_datadir)?;
-                if let Some(backend) = ethrexdb_backend {
-                    if l2 {
-                        return Err(eyre::eyre!(
-                            "EthrexDB backend (`--storage-backend {backend}`) is currently supported for L1 nodes only"
-                        ));
-                    }
-                    if !cfg!(feature = "ethrexdb") {
-                        return Err(eyre::eyre!(
-                            "storage backend '{backend}' requested, but this ethrex binary was compiled without the `ethrexdb` Cargo feature"
-                        ));
-                    }
+                if let Some(backend) = ethrexdb_backend
+                    && !cfg!(feature = "ethrexdb")
+                {
+                    return Err(eyre::eyre!(
+                        "storage backend '{backend}' requested, but this ethrex binary was compiled without the `ethrexdb` Cargo feature"
+                    ));
                 }
                 let genesis = validated_genesis.expect("validated genesis for ImportBench");
                 let import_files = resolve_import_files(&path)?;
@@ -1807,8 +1770,8 @@ impl Subcommand {
                     &opts.self_heal_config,
                 )?;
                 ethrex_storage::validate_ethrexdb_io_config(&opts.ethrexdb_config)?;
-                if let Some(cache_size) = opts.rocksdb_block_cache_size {
-                    ethrex_storage::validate_rocksdb_block_cache_size(cache_size)?;
+                if let Some(cache_size) = opts.history_cache_size {
+                    ethrex_storage::validate_history_cache_size(cache_size)?;
                 }
                 if ethrexdb_backend.is_some()
                     && !crate::utils::is_memory_datadir(&effective_datadir)
@@ -1830,7 +1793,7 @@ impl Subcommand {
                 }
                 // Validate `--export-bal` up front (and when `--removedb` is requested, re-capture
                 // persisted external CodeSlab exclusions + re-validate STRICTLY UNDER BOTH
-                // `DatadirLock` and the native RocksDB `LOCK` immediately before wiping a single
+                // `DatadirLock` and the native history `LOCK` immediately before wiping a single
                 // file so no concurrent writer can swap bindings in the pre-wipe window!).
                 if let Some(bal_out) = export_bal.as_deref() {
                     validate_export_output_path(
@@ -1893,8 +1856,8 @@ impl Subcommand {
                     code_cache_size: opts.code_cache_size,
                     ethrexdb: opts.ethrexdb_config.clone(),
                     ..opts
-                        .rocksdb_block_cache_size
-                        .map(ethrex_storage::StoreConfig::with_rocksdb_block_cache_size)
+                        .history_cache_size
+                        .map(ethrex_storage::StoreConfig::with_history_cache_size)
                         .unwrap_or_default()
                 };
                 let resolved_backend = opts
@@ -1957,8 +1920,8 @@ impl Subcommand {
                         code_cache_size: opts.code_cache_size,
                         ethrexdb: opts.ethrexdb_config.clone(),
                         ..opts
-                            .rocksdb_block_cache_size
-                            .map(ethrex_storage::StoreConfig::with_rocksdb_block_cache_size)
+                            .history_cache_size
+                            .map(ethrex_storage::StoreConfig::with_history_cache_size)
                             .unwrap_or_default()
                     },
                 )
@@ -2104,40 +2067,16 @@ enum RemoveDbOutcome {
     Canceled,
 }
 
-/// Rejects existing EthrexDB / pure-Rust / CodeSlab / interrupted-transition datadir layouts
-/// for L2 operations without re-reading `ETHREX_STORAGE_BACKEND` (so callers that already
-/// resolved an explicit CLI `--storage-backend rocksdb` override never get rejected by an
-/// overridden env var).
-fn reject_l2_datadir_layout(datadir: &Path, role: &str) -> eyre::Result<()> {
-    if is_memory_datadir(datadir) {
-        return Ok(());
-    }
-    let layout = ethrex_storage::inspect_datadir_layout(datadir)?;
-    if layout.has_any_pure_rust() || layout.has_ethrexdb_files || layout.has_ethrexdb_code_slab {
-        return Err(eyre::eyre!(
-            "datadir {} contains EthrexDB / pure-Rust / CodeSlab artifacts, which are supported for L1 nodes only; {role} requires MPT state trie storage",
-            datadir.display()
-        ));
-    }
-    if let Some(meta) = crate::labs_self_heal::read_storage_meta_checked(datadir)?
-        && crate::labs_self_heal::is_ethrexdb_backend(&meta.backend)
-    {
-        return Err(eyre::eyre!(
-            "datadir {} has persisted storage metadata for backend '{}', which is supported for L1 nodes only; {role} requires MPT state trie storage",
-            datadir.display(),
-            meta.backend
-        ));
-    }
-    if datadir
-        .join(crate::labs_self_heal::TRANSITION_MARKER_FILENAME)
-        .try_exists()?
-    {
-        let (source, target) = crate::labs_self_heal::read_transition_marker_backends(datadir)?;
-        if crate::labs_self_heal::is_ethrexdb_backend(target)
-            || source.is_some_and(crate::labs_self_heal::is_ethrexdb_backend)
+pub(crate) fn validate_l2_datadir_layout(datadir: &Path, role: &str) -> eyre::Result<()> {
+    if !is_memory_datadir(datadir) && datadir.try_exists()? {
+        let layout = ethrex_storage::inspect_datadir_layout(datadir)?;
+        if layout.has_rocksdb_files
+            || datadir
+                .join(crate::labs_self_heal::TRANSITION_MARKER_FILENAME)
+                .try_exists()?
         {
             return Err(eyre::eyre!(
-                "datadir {} has an interrupted transition marker (source={source:?}, target='{target}') involving EthrexDB / pure-Rust storage, which is supported for L1 nodes only; {role} requires MPT state trie storage",
+                "legacy or interrupted {role} datadir {}",
                 datadir.display()
             ));
         }
@@ -2145,9 +2084,7 @@ fn reject_l2_datadir_layout(datadir: &Path, role: &str) -> eyre::Result<()> {
     Ok(())
 }
 
-/// Rejects EthrexDB / pure-Rust selection OR existing EthrexDB / pure-Rust / interrupted-marker
-/// datadir layouts for L2 operations (regardless of explicit `--storage-backend rocksdb`).
-fn reject_l2_ethrexdb_selection_and_datadir(
+fn validate_l2_selection_and_datadir(
     cli_backend: Option<StorageBackendArg>,
     datadir: Option<&Path>,
     role: &str,
@@ -2160,13 +2097,9 @@ fn reject_l2_ethrexdb_selection_and_datadir(
             crate::labs_self_heal::normalize_storage_backend_name(env_backend.as_deref())?
         }
     };
-    if crate::labs_self_heal::is_ethrexdb_backend(effective_backend) {
-        return Err(eyre::eyre!(
-            "EthrexDB backends (`--storage-backend ethrexdb` / `ethrexdb-pure`) are currently supported for L1 nodes only; {role} requires MPT state trie storage"
-        ));
-    }
+    crate::labs_self_heal::normalize_storage_backend_name(Some(effective_backend))?;
     if let Some(dir) = datadir {
-        reject_l2_datadir_layout(dir, role)?;
+        validate_l2_datadir_layout(dir, role)?;
     }
     Ok(())
 }
@@ -2574,7 +2507,7 @@ where
     let lock = crate::labs_self_heal::DatadirLock::try_acquire(datadir)
         .map_err(|e| eyre::eyre!("Failed to acquire datadir lock before removing DB: {e}"))?;
     if enforce_l2_guard {
-        reject_l2_ethrexdb_selection_and_datadir(l2_cli_backend, Some(datadir), "L2 removedb")?;
+        validate_l2_selection_and_datadir(l2_cli_backend, Some(datadir), "L2 removedb")?;
     }
     let guards = crate::labs_self_heal::preflight_explicit_removedb(&lock).map_err(|e| {
         eyre::eyre!(
@@ -2594,7 +2527,7 @@ where
     }
     // Run the authoritative pre-wipe discovery & validation hook strictly AFTER interactive
     // confirmation and immediately before deletion (while BOTH `DatadirLock` and the native
-    // RocksDB `LOCK` + managed slab guards are held).
+    // history `LOCK` + managed slab guards are held).
     pre_wipe_hook(datadir)?;
     crate::labs_self_heal::wipe_db_state_for_explicit_removedb_with_guards(&lock, guards).map_err(
         |e| {
@@ -2695,37 +2628,11 @@ pub async fn check_db(
     if is_memory_datadir(datadir) || !has_valid_db(datadir) {
         return Err(eyre::eyre!("no ethrex database found at {datadir:?}"));
     }
-    let (detected_backend, _, _) = crate::labs_self_heal::detect_existing_datadir_state(datadir)?;
-    if let Some(backend) = detected_backend
-        .as_deref()
-        .and_then(ethrexdb_backend_static_name)
-    {
-        return Err(eyre::eyre!(
-            "datadir {} uses the EthrexDB `{backend}` backend (state trie and flat state live in \
-             ethrexdb.dat, not RocksDB); `check-db` currently supports RocksDB-only datadirs",
-            datadir.display()
-        ));
-    }
-    match ethrex_storage::store::read_store_schema_version(datadir)? {
-        Some(version) if version == ethrex_storage::STORE_SCHEMA_VERSION => {}
-        other => {
-            return Err(eyre::eyre!(
-                "database schema version {other:?} differs from this binary's {}; run the \
-                 matching ethrex version",
-                ethrex_storage::STORE_SCHEMA_VERSION
-            ));
-        }
-    }
-    #[cfg(not(feature = "rocksdb"))]
-    return Err(eyre::eyre!(
-        "check-db needs a binary built with the rocksdb feature ({opts:?})"
-    ));
-    #[cfg(feature = "rocksdb")]
     {
         info!("Checking database at {datadir:?} (read-only)");
         let path = datadir.to_path_buf();
         let report = tokio::task::spawn_blocking(move || {
-            ethrex_storage::integrity::check_rocksdb_read_only(&path, &opts)
+            ethrex_storage::integrity::check_history_read_only(&path, &opts)
         })
         .await??;
         println!("{report}");
@@ -2817,16 +2724,10 @@ async fn import_blocks_with_backend_and_lock(
         });
     if !is_l1 {
         if let Some(raw) = explicit_raw {
-            let norm = crate::labs_self_heal::normalize_storage_backend_name(Some(raw))?;
-            if crate::labs_self_heal::is_ethrexdb_backend(norm) {
-                return Err(ethrex_storage::error::StoreError::Custom(format!(
-                    "EthrexDB backend '{norm}' is currently supported for L1 nodes only"
-                ))
-                .into());
-            }
+            crate::labs_self_heal::normalize_storage_backend_name(Some(raw))?;
         }
         if !is_memory_datadir(datadir) && datadir.exists() {
-            reject_l2_datadir_layout(datadir, "L2 import")
+            validate_l2_datadir_layout(datadir, "L2 import")
                 .map_err(|e| ethrex_storage::error::StoreError::Custom(e.to_string()))?;
         }
     }
@@ -2861,15 +2762,9 @@ async fn import_blocks_with_backend_and_lock(
     {
         detected
     } else {
-        "rocksdb"
+        "ethrexdb-pure"
     };
     let is_l1 = matches!(blockchain_opts.r#type, BlockchainType::L1);
-    if !is_l1 && crate::labs_self_heal::is_ethrexdb_backend(effective_backend) {
-        return Err(ethrex_storage::error::StoreError::Custom(format!(
-            "EthrexDB backend '{effective_backend}' is currently supported for L1 nodes only"
-        ))
-        .into());
-    }
     let requested_epoch = if let Some(ref lock) = _datadir_lock {
         let requested_epoch =
             crate::labs_self_heal::requested_data_epoch_from_env_or_config(self_heal_config)?
@@ -3412,7 +3307,7 @@ async fn import_chain_v2_bounded(
             )
             .await
         {
-            // FCU was attempted: require positive evidence from RocksDB's durable head before
+            // FCU was attempted: require positive evidence from the durable chain history head before
             // rolling EthrexDB back so we never undo an already-committed canonical FCU or
             // silently act on an ambiguous durability read.
             match store.durable_canonical_head_hash().await {
@@ -3459,8 +3354,7 @@ async fn add_chain_blocks(
     blocks: Vec<Block>,
 ) -> Result<(), ChainError> {
     const IMPORT_BATCH_SIZE: usize = 1024;
-    // This value is higher than the spec (128) as the latter block's state nodes will be kept in memory and not committed when using rocksdb
-    // This means we need to run some extra-blocks to ensure we commit their state and don't need to regenerate the full block range upon node restart
+    // Leave room for the checkpoint lag when importing a full batch.
     const MIN_FULL_BLOCKS: usize = 132;
 
     let mut block_batch: Vec<Block> = vec![];
@@ -3665,16 +3559,10 @@ async fn import_blocks_bench_with_store_config_and_backend_and_lock(
         });
     if !is_l1 {
         if let Some(raw) = explicit_raw {
-            let norm = crate::labs_self_heal::normalize_storage_backend_name(Some(raw))?;
-            if crate::labs_self_heal::is_ethrexdb_backend(norm) {
-                return Err(ethrex_storage::error::StoreError::Custom(format!(
-                    "EthrexDB backend '{norm}' is currently supported for L1 nodes only"
-                ))
-                .into());
-            }
+            crate::labs_self_heal::normalize_storage_backend_name(Some(raw))?;
         }
         if !is_memory_datadir(datadir) && datadir.exists() {
-            reject_l2_datadir_layout(datadir, "L2 import")
+            validate_l2_datadir_layout(datadir, "L2 import")
                 .map_err(|e| ethrex_storage::error::StoreError::Custom(e.to_string()))?;
         }
     }
@@ -3715,15 +3603,9 @@ async fn import_blocks_bench_with_store_config_and_backend_and_lock(
     {
         detected
     } else {
-        "rocksdb"
+        "ethrexdb-pure"
     };
     let is_l1 = matches!(blockchain_opts.r#type, BlockchainType::L1);
-    if !is_l1 && crate::labs_self_heal::is_ethrexdb_backend(effective_backend) {
-        return Err(ethrex_storage::error::StoreError::Custom(format!(
-            "EthrexDB backend '{effective_backend}' is currently supported for L1 nodes only"
-        ))
-        .into());
-    }
     let requested_epoch = if let Some(ref lock) = _datadir_lock {
         let requested_epoch =
             crate::labs_self_heal::requested_data_epoch_from_env_or_config(self_heal_config)?
@@ -4651,7 +4533,7 @@ mod tests {
             "--datadir",
             "/tmp/l2-parse-test",
             "--storage-backend",
-            "rocksdb",
+            "ethrexdb-pure",
         ];
         nested_args.extend_from_slice(&required_l2_args);
         let matches = CLI::command().try_get_matches_from(nested_args).unwrap();
@@ -4669,7 +4551,7 @@ mod tests {
         );
         assert_eq!(
             l2_opts.node_opts.storage_backend,
-            Some(StorageBackendArg::Rocksdb)
+            Some(StorageBackendArg::EthrexdbPure)
         );
 
         let mut root_args = vec![
@@ -4677,7 +4559,7 @@ mod tests {
             "--datadir",
             "/tmp/l2-root-datadir-test",
             "--storage-backend",
-            "rocksdb",
+            "ethrexdb-pure",
             "l2",
             "--http.port",
             "18546",
@@ -4696,7 +4578,7 @@ mod tests {
         );
         assert_eq!(
             root_l2_opts.node_opts.storage_backend,
-            Some(StorageBackendArg::Rocksdb)
+            Some(StorageBackendArg::EthrexdbPure)
         );
     }
 }

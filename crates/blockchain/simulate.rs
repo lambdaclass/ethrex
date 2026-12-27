@@ -1759,6 +1759,7 @@ impl Blockchain {
 
         let store_db = StoreVmDatabase::new_with_state_view(self.storage.clone(), base.clone())
             .map_err(internal)?;
+        store_db.warm_call_accounts(blocks.iter().flat_map(|block| &block.spec.calls));
         // Format v2/v6 inline-Merkle storage (`EthrexDB`) stores no tries: a private branch of
         // the base block takes each root step's changes instead. One step per block, and one
         // more ahead of each block with an override that may empty an account's storage.
@@ -2806,7 +2807,7 @@ mod inline_merkle_simulation_tests {
             dir,
             EngineType::EthrexDbHybrid,
             StoreConfig {
-                rocksdb_block_cache_size: 32 * 1024 * 1024,
+                history_cache_size: 32 * 1024 * 1024,
                 ..Default::default()
             },
         )

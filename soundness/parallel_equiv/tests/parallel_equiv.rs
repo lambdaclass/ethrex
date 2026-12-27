@@ -2,7 +2,7 @@
 
 //! End-to-end equivalence and live reorg tests proving Optimized Pipeline ≡ Naive
 //! Serial across multi-tx blocks `N` and `N+1` on Prague & Amsterdam forks,
-//! 1-block & multi-block live reorgs, and disk-backed RocksDB reorg + reopen.
+//! 1-block & multi-block live reorgs, and disk-backed EthrexDB reorg + reopen.
 
 use std::sync::Arc;
 
@@ -1420,11 +1420,11 @@ async fn live_multi_block_reorg_a1_a3_to_b1_b4_matches_clean_serial_chain() {
     );
 }
 
-/// Real disk-backed (`EngineType::RocksDB` in a `TempDir`) 1-block live reorg +
+/// Real disk-backed (`EngineType::EthrexDbPureRust` in a `TempDir`) 1-block live reorg +
 /// shutdown + reopen + startup recovery + `N+2_b` continuation test, asserting
 /// canonical height mappings after EVERY decisive FCU.
 #[tokio::test]
-async fn live_rocksdb_one_block_reorg_survives_shutdown_reopen_and_n_plus_2() {
+async fn live_ethrexdb_one_block_reorg_survives_shutdown_reopen_and_n_plus_2() {
     let accounts = [
         TestAccount::from_seed_byte(51),
         TestAccount::from_seed_byte(52),
@@ -1524,17 +1524,17 @@ async fn live_rocksdb_one_block_reorg_survives_shutdown_reopen_and_n_plus_2() {
     let watched_slots = [(STORAGE_RW_ADDR, 7), (STORAGE_RW_ADDR, 8)];
 
     let tmp_dir =
-        tempfile::tempdir().unwrap_or_else(|e| panic!("failed to create rocksdb tempdir: {e}"));
+        tempfile::tempdir().unwrap_or_else(|e| panic!("failed to create ethrexdb tempdir: {e}"));
     let genesis_hash: H256;
 
-    // Phase 1: Disk-backed RocksDB node imports N_a -> FCU(N_a) -> N_b -> FCU(N_b) -> N+1_b -> FCU(N+1_b), then shuts down!
+    // Phase 1: Disk-backed EthrexDB node imports N_a -> FCU(N_a) -> N_b -> FCU(N_b) -> N+1_b -> FCU(N+1_b), then shuts down!
     {
-        let mut store = Store::new(tmp_dir.path(), EngineType::RocksDB)
-            .unwrap_or_else(|e| panic!("open RocksDB store: {e}"));
+        let mut store = Store::new(tmp_dir.path(), EngineType::EthrexDbPureRust)
+            .unwrap_or_else(|e| panic!("open EthrexDB store: {e}"));
         store
             .add_initial_state(genesis.clone())
             .await
-            .unwrap_or_else(|e| panic!("init RocksDB genesis: {e}"));
+            .unwrap_or_else(|e| panic!("init EthrexDB genesis: {e}"));
         genesis_hash = store
             .get_block_header(0)
             .unwrap_or_else(|e| panic!("read genesis header: {e}"))
@@ -1550,42 +1550,42 @@ async fn live_rocksdb_one_block_reorg_survives_shutdown_reopen_and_n_plus_2() {
         // 1. Confirm N_a becomes canonical first!
         chain
             .add_block_pipeline(block_na.clone(), None)
-            .unwrap_or_else(|e| panic!("RocksDB import N_a: {e}"));
+            .unwrap_or_else(|e| panic!("EthrexDB import N_a: {e}"));
         apply_fork_choice_with_deep_reorg(&chain, block_na.hash(), genesis_hash, genesis_hash)
             .await
-            .unwrap_or_else(|e| panic!("RocksDB FCU(N_a): {e}"));
+            .unwrap_or_else(|e| panic!("EthrexDB FCU(N_a): {e}"));
         assert_eq!(
             store
                 .get_canonical_block_hash_sync(1)
-                .unwrap_or_else(|e| panic!("RocksDB read canonical 1 (N_a): {e}")),
+                .unwrap_or_else(|e| panic!("EthrexDB read canonical 1 (N_a): {e}")),
             Some(block_na.hash())
         );
 
         // 2. Switch canonical height 1 to N_b immediately!
         chain
             .add_block_pipeline(block_nb.clone(), None)
-            .unwrap_or_else(|e| panic!("RocksDB import N_b: {e}"));
+            .unwrap_or_else(|e| panic!("EthrexDB import N_b: {e}"));
         apply_fork_choice_with_deep_reorg(&chain, block_nb.hash(), genesis_hash, genesis_hash)
             .await
-            .unwrap_or_else(|e| panic!("RocksDB FCU(N_b): {e}"));
+            .unwrap_or_else(|e| panic!("EthrexDB FCU(N_b): {e}"));
         assert_eq!(
             store
                 .get_canonical_block_hash_sync(1)
-                .unwrap_or_else(|e| panic!("RocksDB read canonical 1 (N_b): {e}")),
+                .unwrap_or_else(|e| panic!("EthrexDB read canonical 1 (N_b): {e}")),
             Some(block_nb.hash())
         );
 
         // 3. Extend to N+1_b and confirm canonical height 2!
         chain
             .add_block_pipeline(block_n1b.clone(), None)
-            .unwrap_or_else(|e| panic!("RocksDB import N+1_b: {e}"));
+            .unwrap_or_else(|e| panic!("EthrexDB import N+1_b: {e}"));
         apply_fork_choice_with_deep_reorg(&chain, block_n1b.hash(), genesis_hash, genesis_hash)
             .await
-            .unwrap_or_else(|e| panic!("RocksDB FCU(N+1_b): {e}"));
+            .unwrap_or_else(|e| panic!("EthrexDB FCU(N+1_b): {e}"));
         assert_eq!(
             store
                 .get_canonical_block_hash_sync(2)
-                .unwrap_or_else(|e| panic!("RocksDB read canonical 2 (N+1_b): {e}")),
+                .unwrap_or_else(|e| panic!("EthrexDB read canonical 2 (N+1_b): {e}")),
             Some(block_n1b.hash())
         );
         chain.flat_state_cache().settle();
@@ -1594,31 +1594,31 @@ async fn live_rocksdb_one_block_reorg_survives_shutdown_reopen_and_n_plus_2() {
         assert_eq!(
             pre_shutdown_slots.get(&(STORAGE_RW_ADDR, H256::from_low_u64_be(7))),
             Some(&U256::from(0x3335u64)),
-            "RocksDB pre-shutdown FlatStateCache must reflect N+1_b slot 7 = 0x3335"
+            "EthrexDB pre-shutdown FlatStateCache must reflect N+1_b slot 7 = 0x3335"
         );
         assert_eq!(
             pre_shutdown_slots.get(&(STORAGE_RW_ADDR, H256::from_low_u64_be(8))),
             Some(&U256::from(0x0007u64)),
-            "RocksDB pre-shutdown FlatStateCache must reflect N+1_b slot 8 = 0x0007 (not N_a poison)"
+            "EthrexDB pre-shutdown FlatStateCache must reflect N+1_b slot 8 = 0x0007 (not N_a poison)"
         );
 
         drop(chain);
         store
             .shutdown()
             .await
-            .unwrap_or_else(|e| panic!("RocksDB store shutdown failed: {e}"));
+            .unwrap_or_else(|e| panic!("EthrexDB store shutdown failed: {e}"));
     }
 
-    // Phase 2: Reopen RocksDB from disk, check durable canonical head, bodies, AND
+    // Phase 2: Reopen EthrexDB from disk, check durable canonical head, bodies, AND
     //          receipts BEFORE state regeneration, recover any deep-reorg marker +
     //          replay canonical tail via `add_block_pipeline_bounded(..., DB_COMMIT_THRESHOLD)`
     //          (asserting replay actually executed!), and execute N+2_b!
-    let mut reopened_store = Store::new(tmp_dir.path(), EngineType::RocksDB)
-        .unwrap_or_else(|e| panic!("reopen RocksDB store: {e}"));
+    let mut reopened_store = Store::new(tmp_dir.path(), EngineType::EthrexDbPureRust)
+        .unwrap_or_else(|e| panic!("reopen EthrexDB store: {e}"));
     reopened_store
         .add_initial_state(genesis.clone())
         .await
-        .unwrap_or_else(|e| panic!("reopened RocksDB add_initial_state: {e}"));
+        .unwrap_or_else(|e| panic!("reopened EthrexDB add_initial_state: {e}"));
 
     assert_eq!(
         reopened_store
@@ -1631,17 +1631,17 @@ async fn live_rocksdb_one_block_reorg_survives_shutdown_reopen_and_n_plus_2() {
             .get_canonical_block_hash_sync(1)
             .unwrap_or_else(|e| panic!("read reopened canonical 1: {e}")),
         Some(block_nb.hash()),
-        "RocksDB reopened canonical height 1 must be N_b (not N_a)"
+        "EthrexDB reopened canonical height 1 must be N_b (not N_a)"
     );
     assert_eq!(
         reopened_store
             .get_canonical_block_hash_sync(2)
             .unwrap_or_else(|e| panic!("read reopened canonical 2: {e}")),
         Some(block_n1b.hash()),
-        "RocksDB reopened canonical height 2 must be N+1_b"
+        "EthrexDB reopened canonical height 2 must be N+1_b"
     );
     // Check complete durable headers, bodies (incl. withdrawals!), AND receipt commitments
-    // directly from raw RocksDB backend tables BEFORE state regeneration!
+    // directly from raw EthrexDB backend tables BEFORE state regeneration!
     for blk in [block_nb, block_n1b] {
         let h = blk.hash();
         let hash_key = h.encode_to_vec();
@@ -1748,24 +1748,42 @@ async fn live_rocksdb_one_block_reorg_survives_shutdown_reopen_and_n_plus_2() {
     assert_eq!(
         replayed_heights,
         vec![1, 2],
-        "RocksDB reopen must regenerate uncommitted canonical heights [1, 2]"
+        "EthrexDB reopen must regenerate uncommitted canonical heights [1, 2]"
     );
     reopened_store
         .wait_for_persistence_idle()
         .await
         .unwrap_or_else(|e| panic!("persist after regen: {e}"));
 
-    let reopened_snap_n1b = snapshot_post_block(
+    // Reference: Clean naive serial InMemory node that only ever executed genesis -> N_b -> N+1_b -> N+2_b
+    let mut ref_store = Store::new("ref_ethrexdb.db", EngineType::InMemory)
+        .unwrap_or_else(|e| panic!("create ref store: {e}"));
+    ref_store
+        .add_initial_state(genesis)
+        .await
+        .unwrap_or_else(|e| panic!("init ref genesis: {e}"));
+    let ref_chain = Blockchain::default_with_store(ref_store.clone());
+    for blk in &branch_b {
+        ref_chain
+            .add_block(blk.clone())
+            .unwrap_or_else(|e| panic!("ref add_block {}: {e}", blk.header.number));
+    }
+    ref_store
+        .wait_for_persistence_idle()
+        .await
+        .unwrap_or_else(|e| panic!("ref ethrexdb wait_for_persistence_idle: {e}"));
+    let reopened_snap_n1b = ethrex_soundness_parallel_equiv::snapshot_with_key_source(
         &reopened_store,
         block_n1b,
         &watched_accounts,
         &watched_slots,
+        &ref_store,
     );
 
-    // Execute N+2_b on the reopened RocksDB store & assert final canonical head immediately!
+    // Execute N+2_b on the reopened EthrexDB store & assert final canonical head immediately!
     reopened_chain
         .add_block_pipeline(block_n2b.clone(), None)
-        .unwrap_or_else(|e| panic!("RocksDB import N+2_b after reopen: {e}"));
+        .unwrap_or_else(|e| panic!("EthrexDB import N+2_b after reopen: {e}"));
     reopened_store
         .wait_for_persistence_idle()
         .await
@@ -1777,7 +1795,7 @@ async fn live_rocksdb_one_block_reorg_survives_shutdown_reopen_and_n_plus_2() {
         genesis_hash,
     )
     .await
-    .unwrap_or_else(|e| panic!("RocksDB FCU(N+2_b) after reopen: {e}"));
+    .unwrap_or_else(|e| panic!("EthrexDB FCU(N+2_b) after reopen: {e}"));
     assert_eq!(
         reopened_store
             .get_latest_block_number()
@@ -1795,36 +1813,20 @@ async fn live_rocksdb_one_block_reorg_survives_shutdown_reopen_and_n_plus_2() {
         &reopened_store,
         &block_n2b.header,
     );
-    let reopened_snap_n2b = snapshot_post_block(
+    let reopened_snap_n2b = ethrex_soundness_parallel_equiv::snapshot_with_key_source(
         &reopened_store,
         block_n2b,
         &watched_accounts,
         &watched_slots,
+        &ref_store,
     );
 
     drop(reopened_chain);
     reopened_store
         .shutdown()
         .await
-        .unwrap_or_else(|e| panic!("reopened RocksDB store shutdown failed: {e}"));
+        .unwrap_or_else(|e| panic!("reopened EthrexDB store shutdown failed: {e}"));
 
-    // Reference: Clean naive serial InMemory node that only ever executed genesis -> N_b -> N+1_b -> N+2_b
-    let mut ref_store = Store::new("ref_rocksdb.db", EngineType::InMemory)
-        .unwrap_or_else(|e| panic!("create ref store: {e}"));
-    ref_store
-        .add_initial_state(genesis)
-        .await
-        .unwrap_or_else(|e| panic!("init ref genesis: {e}"));
-    let ref_chain = Blockchain::default_with_store(ref_store.clone());
-    for blk in &branch_b {
-        ref_chain
-            .add_block(blk.clone())
-            .unwrap_or_else(|e| panic!("ref add_block {}: {e}", blk.header.number));
-    }
-    ref_store
-        .wait_for_persistence_idle()
-        .await
-        .unwrap_or_else(|e| panic!("ref rocksdb wait_for_persistence_idle: {e}"));
     let ref_snap_n1b =
         snapshot_post_block(&ref_store, block_n1b, &watched_accounts, &watched_slots);
     let ref_snap_n2b =
@@ -1832,11 +1834,11 @@ async fn live_rocksdb_one_block_reorg_survives_shutdown_reopen_and_n_plus_2() {
 
     assert_eq!(
         reopened_snap_n1b, ref_snap_n1b,
-        "RocksDB reopened N+1_b diverged from clean serial oracle!"
+        "EthrexDB reopened N+1_b diverged from clean serial oracle!"
     );
     assert_eq!(
         reopened_snap_n2b, ref_snap_n2b,
-        "RocksDB post-reopen N+2_b diverged from clean serial oracle!"
+        "EthrexDB post-reopen N+2_b diverged from clean serial oracle!"
     );
     assert_eq!(
         reopened_snap_n2b.storage[&(STORAGE_RW_ADDR, H256::from_low_u64_be(7))],

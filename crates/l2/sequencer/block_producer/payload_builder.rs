@@ -574,6 +574,7 @@ mod tests {
             router_address: Address::zero(),
             subscription_manager: None,
             last_block_stored_at: None,
+            failing_step: None,
         };
         (producer, store)
     }

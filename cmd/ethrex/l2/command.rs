@@ -44,9 +44,9 @@ use std::{
 use tracing::info;
 
 // Compile-time check to ensure that at least one of the database features is enabled.
-#[cfg(not(feature = "rocksdb"))]
+#[cfg(not(feature = "ethrexdb"))]
 const _: () = {
-    compile_error!("Database feature must be enabled (Available: `rocksdb`).");
+    compile_error!("Database feature must be enabled (Available: `ethrexdb`).");
 };
 
 const PAUSE_CONTRACT_SELECTOR: &str = "pause()";
@@ -507,8 +507,8 @@ impl Command {
                     Some(&store_path),
                     "L2",
                 )?;
-                #[cfg(feature = "rocksdb")]
-                let store_type = EngineType::RocksDB;
+                #[cfg(feature = "ethrexdb")]
+                let store_type = EngineType::EthrexDbPureRust;
 
                 #[cfg(feature = "l2-sql")]
                 let rollup_store_type = ethrex_storage_rollup::EngineTypeRollup::SQL;
@@ -517,7 +517,7 @@ impl Command {
 
                 // Acquire exclusive datadir lock whenever any selected store is persistent
                 // (RocksDB or SQL rollup store, or any non-memory path).
-                let _datadir_lock = if cfg!(feature = "rocksdb")
+                let _datadir_lock = if cfg!(feature = "ethrexdb")
                     || cfg!(feature = "l2-sql")
                     || !crate::utils::is_memory_datadir(&store_path)
                 {
@@ -545,6 +545,8 @@ impl Command {
                     .init()
                     .await
                     .wrap_err("Failed to init rollup store")?;
+
+                let checkpoint_staging = checkpoint_staging_dir(&store_path)?;
 
                 // Iterate over each blob
                 let files: Vec<std::fs::DirEntry> = read_dir(blobs_dir)?.try_collect()?;
@@ -602,49 +604,27 @@ impl Command {
                     };
                     let blockchain = Blockchain::new(store.clone(), opts);
 
+                    if blocks.is_empty() {
+                        eyre::bail!("Batch is empty");
+                    }
                     for (i, block) in blocks.iter().enumerate() {
-                        // Update blockchain with the block's fee config
-                        let fee_config = fee_configs
+                        let fee_config = *fee_configs
                             .get(i)
-                            .cloned()
                             .ok_or_eyre("Fee config not found for block")?;
-
-                        let BlockchainType::L2(l2_config) = &blockchain.options.r#type else {
-                            panic!("Invalid blockchain type. Expected L2.");
-                        };
-
-                        {
-                            let Ok(mut fee_config_guard) = l2_config.fee_config.write() else {
-                                panic!("Fee config lock was poisoned.");
-                            };
-
-                            *fee_config_guard = fee_config;
-                        }
-
-                        // Execute block
-                        blockchain.add_block_pipeline(block.clone(), None)?;
+                        let hash = block.hash();
+                        blockchain.add_l2_block(block.clone(), fee_config)?;
 
                         // Add fee config to rollup store
                         rollup_store
-                            .store_fee_config_by_block(block.hash(), fee_config)
+                            .store_fee_config_by_block(hash, fee_config)
                             .await?;
 
-                        info!(
-                            "Added block {} with hash {:#x}",
-                            block.header.number,
-                            block.hash(),
-                        );
+                        // Before the next block, not at the end of the batch: only the states of
+                        // canonical blocks can leave memory, which has room for a limited number.
+                        apply_fork_choice(&store, hash, hash, hash, None).await?;
+
+                        info!("Added block {} with hash {hash:#x}", block.header.number);
                     }
-                    // Apply fork choice
-                    let latest_hash_on_batch = blocks.last().ok_or_eyre("Batch is empty")?.hash();
-                    apply_fork_choice(
-                        &store,
-                        latest_hash_on_batch,
-                        latest_hash_on_batch,
-                        latest_hash_on_batch,
-                        None,
-                    )
-                    .await?;
 
                     // Prepare batch sealing
                     let blob = blobs_bundle::blob_from_bytes(Bytes::copy_from_slice(&blob))
@@ -675,12 +655,15 @@ impl Command {
                     rollup_store.seal_batch(batch).await?;
 
                     // Create checkpoint
-                    let checkpoint_path =
-                        store_path.join(format!("checkpoint_batch_{batch_number}"));
-                    store.create_checkpoint(&checkpoint_path)?;
+                    let name = format!("checkpoint_batch_{batch_number}");
+                    let staged = checkpoint_staging.path().join(&name);
+                    store.create_checkpoint(&staged)?;
+                    std::fs::rename(&staged, store_path.join(&name))
+                        .wrap_err_with(|| format!("Failed to move {name} into the store"))?;
 
                     info!("Sealed batch {batch_number}.");
                 }
+                store.shutdown().await?;
             }
             Command::RevertBatch {
                 batch,
@@ -723,8 +706,14 @@ impl Command {
                         ));
                     }
                     Some(
-                        open_store_with_block(&datadir, network, last_kept_block, sealed_hash)
-                            .await?,
+                        open_store_with_block(
+                            &datadir,
+                            network,
+                            last_kept_block,
+                            sealed_hash,
+                            &rollup_store,
+                        )
+                        .await?,
                     )
                 } else {
                     None
@@ -865,6 +854,32 @@ impl ContractCallOptions {
     }
 }
 
+/// Creates a temporary directory next to `store_path` for its checkpoints. A node has them in the
+/// directory of the store, but EthrexDB doesn't copy a database into its own, so they are moved.
+///
+/// Fails if they can't be, which is only the case if the directory is the root of a filesystem.
+fn checkpoint_staging_dir(store_path: &Path) -> eyre::Result<tempfile::TempDir> {
+    let store_path = store_path.canonicalize()?;
+    let parent = store_path.parent().unwrap_or(&store_path);
+    let error = || {
+        format!(
+            "The checkpoints are created in {} and moved to {}, and it isn't possible. The store has to be a directory inside of a volume, not the volume itself",
+            parent.display(),
+            store_path.display()
+        )
+    };
+    let staging = tempfile::Builder::new()
+        .prefix(".ethrex_reconstruct_")
+        .tempdir_in(parent)
+        .wrap_err_with(error)?;
+    let probe = staging.path().join("probe");
+    let moved = store_path.join(".ethrex_reconstruct_probe");
+    std::fs::create_dir(&probe).wrap_err_with(error)?;
+    std::fs::rename(&probe, &moved).wrap_err_with(error)?;
+    std::fs::remove_dir(&moved)?;
+    Ok(staging)
+}
+
 /// Returns the last block of a batch. Without it there is no telling which blocks come after the
 /// batch, so it is an error if the batch or its blocks aren't in the rollup store.
 async fn last_block_of_batch(rollup_store: &StoreRollup, batch: u64) -> eyre::Result<u64> {
@@ -892,6 +907,7 @@ async fn open_store_with_block(
     network: Option<Network>,
     block_number: u64,
     sealed_hash: Option<H256>,
+    rollup_store: &ethrex_storage_rollup::StoreRollup,
 ) -> eyre::Result<(Store, BlockHeader)> {
     let Some(network) = network else {
         return Err(eyre::eyre!("Network not provided"));
@@ -900,7 +916,7 @@ async fn open_store_with_block(
         datadir,
         network.get_genesis()?,
         ethrex_storage::StoreConfig::default(),
-        Some("rocksdb"),
+        Some("ethrexdb-pure"),
     )
     .await?;
     let Some(header) = store.get_block_header(block_number)? else {
@@ -915,6 +931,44 @@ async fn open_store_with_block(
         return Err(eyre::eyre!(
             "Block {block_number} is {hash:#x} in the blockchain store, and the batch was sealed with {sealed_hash:#x}. Nothing was changed"
         ));
+    }
+    // Do this before any L1 transaction or rollup deletion. A journal must
+    // never resurrect a block explicitly deleted by the operator.
+    if datadir.join("ethrexdb.journal").try_exists()?
+        && store.get_latest_block_number()? > block_number
+    {
+        return Err(eyre::eyre!(
+            "cannot delete blocks while a sequencer journal is present"
+        ));
+    }
+    if !store.has_block_state(&header)? {
+        if store
+            .inline_merkle_v2_rollback_floor()
+            .is_some_and(|floor| block_number < floor)
+        {
+            return Err(eyre::eyre!(
+                "block {block_number} is below the durable EthrexDB rollback floor"
+            ));
+        }
+        let blockchain = std::sync::Arc::new(Blockchain::new(
+            store.clone(),
+            BlockchainOptions {
+                r#type: BlockchainType::L2(L2Config::default()),
+                ..Default::default()
+            },
+        ));
+        ethrex_l2::sequencer::l1_committer::regenerate_state(
+            &store,
+            rollup_store,
+            &blockchain,
+            block_number.checked_add(1),
+        )
+        .await?;
+        if !store.has_block_state(&header)? {
+            return Err(eyre::eyre!(
+                "could not recover the state of block {block_number}"
+            ));
+        }
     }
     Ok((store, header))
 }

@@ -37,7 +37,7 @@ use crate::{
     },
     labs_self_heal::{
         DatadirTransitionAssessment, ExpectedDbIdentity, assess_datadir_transition_readonly,
-        existing_rocksdb_kept_notice, is_ethrexdb_backend, resolve_l1_storage_policy_with_config,
+        is_ethrexdb_backend, resolve_l1_storage_policy_with_config,
     },
     utils::is_memory_datadir,
 };
@@ -426,7 +426,7 @@ pub fn collect_doctor_report(inputs: &DoctorInputs) -> DoctorReport {
                     && effective_opts.snap_version == ethrex_p2p::sync::SnapVersion::V2
                 {
                     config_errors.push(
-                        "storage backend 'ethrexdb-pure' does not yet support --snap-version 2 (Snap/2 flat staging still uses RocksDB); use --snap-version auto or --snap-version 1"
+                        "storage backend 'ethrexdb-pure' does not yet support --snap-version 2 (Snap/2 flat staging is memory-only); use --snap-version auto or --snap-version 1"
                             .to_string(),
                     );
                 }
@@ -449,12 +449,7 @@ pub fn collect_doctor_report(inputs: &DoctorInputs) -> DoctorReport {
                         expected_identity.as_ref(),
                         effective_opts.skip_genesis_validation,
                     ) {
-                        Ok(DatadirTransitionAssessment::Ready) => {
-                            if policy.keeps_existing_rocksdb {
-                                config_warnings
-                                    .push(existing_rocksdb_kept_notice(assessment_datadir));
-                            }
-                        }
+                        Ok(DatadirTransitionAssessment::Ready) => {}
                         Ok(DatadirTransitionAssessment::PendingReset {
                             reason,
                             pre_open_wipe,
@@ -522,8 +517,8 @@ pub fn collect_doctor_report(inputs: &DoctorInputs) -> DoctorReport {
             config_errors.push(format!("{err:#}"));
         }
     }
-    if let Some(cache_size) = effective_opts.rocksdb_block_cache_size
-        && let Err(err) = ethrex_storage::validate_rocksdb_block_cache_size(cache_size)
+    if let Some(cache_size) = effective_opts.history_cache_size
+        && let Err(err) = ethrex_storage::validate_history_cache_size(cache_size)
     {
         config_errors.push(format!("{err}"));
     }
@@ -729,7 +724,7 @@ fn evaluate_deprecated_env_vars(report: &DeprecatedEnvReport) -> DoctorCheck {
         )
     } else {
         format!(
-            "{} legacy RocksDB tuning environment variable(s) set (scheduled for removal when RocksDB support is retired)",
+            "{} legacy RocksDB tuning environment variable(s) set (ignored by EthrexDB)",
             report.active.len()
         )
     };
@@ -1322,20 +1317,14 @@ fn check_datadir(
                 exists: false,
                 size_bytes: None,
             });
-            if has_ethrexdb_state_file && !pending_pre_open_wipe {
-                if effective_backend == Some("ethrexdb-pure") {
-                    status = CheckStatus::Error;
-                    details.push(format!(
+            if has_ethrexdb_state_file
+                && !pending_pre_open_wipe
+                && matches!(effective_backend, Some("ethrexdb-pure" | "ethrexdb"))
+            {
+                status = CheckStatus::Error;
+                details.push(format!(
                         "pure-Rust chain_history/ missing beside existing {ETHREXDB_STATE_FILENAME}; startup will refuse to open"
                     ));
-                } else if effective_backend == Some("ethrexdb")
-                    && !artifact_dir.join("CURRENT").is_file()
-                {
-                    status = CheckStatus::Error;
-                    details.push(format!(
-                        "RocksDB CURRENT missing beside existing {ETHREXDB_STATE_FILENAME}; startup will refuse to open without a history sidecar"
-                    ));
-                }
             }
         }
         Err(err) => {
@@ -1927,10 +1916,10 @@ Max open files            1024                 1048576              files     \n
             serde_json::from_str(&serde_json::to_string_pretty(&report).unwrap()).unwrap();
         assert_eq!(parsed["healthy"], false);
 
-        // `storage.rocksdb_block_cache_size = 0` is rejected deterministically by doctor:
+        // `storage.history_cache_size = 0` is rejected deterministically by doctor:
         let dir = TempDir::new().unwrap();
         let mut cfg_zero = NamedTempFile::new().unwrap();
-        writeln!(cfg_zero, "[storage]\nrocksdb_block_cache_size = 0\n").unwrap();
+        writeln!(cfg_zero, "[storage]\nhistory_cache_size = 0\n").unwrap();
         let (cli2, rt2) = crate::cli::CLI::try_parse_from_with_config([
             "ethrex",
             "doctor",
@@ -1976,7 +1965,7 @@ Max open files            1024                 1048576              files     \n
         let mut cfg_mismatch = NamedTempFile::new().unwrap();
         writeln!(
             cfg_mismatch,
-            "[storage]\nbackend = \"rocksdb\"\n[storage.self_heal]\ndata_epoch = \"v2\"\nauto_reset_on_mismatch = false\n"
+            "[storage]\nbackend = \"ethrexdb-pure\"\n[storage.self_heal]\ndata_epoch = \"v2\"\nauto_reset_on_mismatch = false\n"
         )
         .unwrap();
         let (cli3, rt3) = crate::cli::CLI::try_parse_from_with_config([
@@ -2084,12 +2073,13 @@ Max open files            1024                 1048576              files     \n
     /// The notice says that the datadir opens in place, so it must not show next to a refusal.
     #[cfg(all(target_os = "linux", feature = "ethrexdb", not(feature = "l2")))]
     #[tokio::test]
-    async fn doctor_only_says_rocksdb_is_kept_when_startup_opens_it() {
+    async fn doctor_reports_pure_epoch_refusal() {
         let dir = TempDir::new().unwrap();
         let eff = dir.path().join("mainnet");
         {
             let mut store =
-                ethrex_storage::Store::new(&eff, ethrex_storage::EngineType::RocksDB).unwrap();
+                ethrex_storage::Store::new(&eff, ethrex_storage::EngineType::EthrexDbPureRust)
+                    .unwrap();
             let genesis = ethrex_config::networks::Network::mainnet()
                 .get_genesis()
                 .unwrap();
@@ -2127,7 +2117,7 @@ Max open files            1024                 1048576              files     \n
             let report = serde_json::to_string(&report).unwrap();
             assert_eq!(
                 report.contains("is kept and opened in place"),
-                opens,
+                false,
                 "{report}"
             );
             assert_eq!(
@@ -2249,7 +2239,7 @@ Max open files            1024                 1048576              files     \n
             backend: "rocksdb",
             is_default_backend: false,
             auto_detected_existing_backend: false,
-            keeps_existing_rocksdb: false,
+
             explicit_mismatch_opt_in: false,
             explicit_corrupt_opt_in: false,
             data_epoch: None,
@@ -2304,13 +2294,13 @@ Max open files            1024                 1048576              files     \n
         std::fs::create_dir_all(&eff_mk).unwrap();
         std::fs::write(
             eff_mk.join(".ethrex_transition_in_progress"),
-            r#"{"version":1,"reset_kind":"corrupt","target_backend":"rocksdb","target_epoch":null,"target_chain_id":1,"target_genesis_hash":"0xd4e56740f876aef8c010b86a40d5f56745a118d0906a34e69aec8c0db1cb8fa3","target_sync_mode":"snap","reason":"test","started_unix":1700000000}"#,
+            r#"{"version":1,"reset_kind":"corrupt","target_backend":"ethrexdb-pure","target_epoch":null,"target_chain_id":1,"target_genesis_hash":"0xd4e56740f876aef8c010b86a40d5f56745a118d0906a34e69aec8c0db1cb8fa3","target_sync_mode":"snap","reason":"test","started_unix":1700000000}"#,
         )
         .unwrap();
         let mut cfg_no_corrupt = NamedTempFile::new().unwrap();
         writeln!(
             cfg_no_corrupt,
-            "[storage]\nbackend = \"rocksdb\"\n[storage.self_heal]\nauto_reset_on_corrupt = false\n"
+            "[storage]\nbackend = \"ethrexdb-pure\"\n[storage.self_heal]\nauto_reset_on_corrupt = false\n"
         )
         .unwrap();
         let (cli_mk, rt_mk) = crate::cli::CLI::try_parse_from_with_config([

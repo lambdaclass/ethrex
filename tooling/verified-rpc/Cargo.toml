@@ -36,7 +36,7 @@ ethrexdb = ["ethrex-fork/ethrexdb", "ethrex-storage/ethrexdb"]
 
 [dev-dependencies]
 ethrex-fork = { workspace = true }
-ethrex-storage = { workspace = true, features = ["rocksdb"] }
+ethrex-storage = { workspace = true, features = ["ethrexdb"] }
 tempfile.workspace = true
 
 [lints]

@@ -1,18 +1,8 @@
 #![forbid(unsafe_code)]
 
-//! Clean zero-overhead [`crate::backend::chain_history::ChainHistoryStore`] trait boundary
-//! decoupling `EthrexDbHybridBackend`'s cold chain-history & metadata sidecar from RocksDB.
-//!
-//! Today `RocksDbChainHistory` (`RocksDBBackend`, enabled with `--features rocksdb`) remains the
-//! default production implementation via static dispatch
-//! (`EthrexDbHybridBackend<H: ChainHistoryStore = RocksDbChainHistory>`), adding zero vtable
-//! indirection, zero extra boxing on the hot `newPayload` path, zero disk-format changes to the
-//! RocksDB sidecar, and zero new `unsafe`. The shared generic `EthrexDbHybridBackend<H>` constructor
-//! also records and validates `CodeSlab` durability-floor metadata when `CodeSlab` is enabled.
-//!
-//! Stage 2 of RocksDB removal replaces `H` with pure-Rust flat static files + compact
-//! metadata store without touching EthrexDB's live state, inline Merkle, `CodeSlab`,
-//! `.lidx`/`.sflt` accelerators, or Two-DB reconciliation invariants.
+//! Static dispatch boundary for cold chain history and mutable metadata.
+//! The default sidecar is the pure-Rust segment, WAL and SST implementation.
+//! Replica mounts use an immutable snapshot of the same format.
 
 use std::path::Path;
 
@@ -24,8 +14,6 @@ use crate::api::tables::{
     RECEIPTS_V2, SNAP_STATE, STATE_HISTORY, STORAGE_FLATKEYVALUE, STORAGE_TRIE_NODES,
     TRANSACTION_LOCATIONS,
 };
-#[cfg(feature = "rocksdb")]
-use crate::backend::rocksdb::RocksDBBackend;
 use crate::error::StoreError;
 
 /// Category 1 — Cold chain history tables served by the [`ChainHistoryStore`] sidecar today
@@ -152,9 +140,7 @@ pub trait ChainHistoryStore: StorageBackend + 'static {
     /// Whether fresh datadirs backed by this [`ChainHistoryStore`] should enable `CodeSlab`
     /// (`ethrexdb.code`) by default when `ETHREXDB_CODE_SLAB` is unset.
     ///
-    /// `RocksDbChainHistory` preserves the existing `false` default so existing RocksDB hybrid
-    /// datadirs keep `CodeSlab` opt-in; pure-Rust [`crate::backend::pure_rust_history::EthrexDbChainHistory`]
-    /// overrides this to `true` so bytecodes live natively in `CodeSlab` on fresh datadirs.
+    /// The pure-Rust sidecar enables this so bytecodes live in CodeSlab on fresh datadirs.
     fn default_code_slab_enabled() -> bool {
         false
     }
@@ -335,97 +321,6 @@ pub trait ChainHistoryStore: StorageBackend + 'static {
     /// so escaping read views or transactions cannot release `.ethrex_datadir.lock` (`LOCK_EX`)
     /// before the sidecar fully closes.
     fn set_exclusive_datadir_lock(&self, _lock: std::sync::Arc<dyn std::any::Any + Send + Sync>) {}
-}
-
-/// Default production [`ChainHistoryStore`] implementation backed by `RocksDBBackend`
-/// (opened via `RocksDBBackend::open_archival_sidecar`).
-#[cfg(feature = "rocksdb")]
-pub type RocksDbChainHistory = RocksDBBackend;
-
-#[cfg(feature = "rocksdb")]
-impl ChainHistoryStore for RocksDBBackend {
-    fn open_archival_sidecar(dir: &Path, block_cache_size: usize) -> Result<Self, StoreError> {
-        RocksDBBackend::open_archival_sidecar(dir, block_cache_size)
-    }
-
-    #[cfg(unix)]
-    fn pinned_datadir_fd(&self) -> Option<&rustix::fd::OwnedFd> {
-        RocksDBBackend::pinned_datadir_fd(self)
-    }
-
-    fn drop_obsolete_cfs(&self, dir: &Path) {
-        RocksDBBackend::drop_obsolete_cfs(self, dir);
-    }
-
-    fn set_exclusive_datadir_lock(&self, lock: std::sync::Arc<dyn std::any::Any + Send + Sync>) {
-        RocksDBBackend::set_exclusive_datadir_lock(self, lock);
-    }
-
-    fn has_existing_chain_history(&self) -> Result<bool, StoreError> {
-        let view = self.begin_read()?;
-        for table in CHAIN_HISTORY_TABLES
-            .iter()
-            .chain(SIDECAR_METADATA_TABLES.iter())
-            .chain(CODE_TABLES_WITH_LEGACY_FALLBACK.iter())
-        {
-            if view.first_key(table)?.is_some() {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
-
-    fn rebind_checkpoint_metadata(
-        checkpoint_dir: &Path,
-        table: &'static str,
-        key: &[u8],
-        value: &[u8],
-    ) -> Result<(), StoreError> {
-        let ckpt_rocks = RocksDBBackend::open(checkpoint_dir, 8 * 1024 * 1024)?;
-        let mut tx = ckpt_rocks.begin_write()?;
-        tx.put(table, key, value)?;
-        tx.commit()?;
-        ckpt_rocks.flush()?;
-        Ok(())
-    }
-
-    fn read_metadata_value_readonly(
-        datadir: &Path,
-        table: &'static str,
-        key: &[u8],
-    ) -> Result<Option<Vec<u8>>, StoreError> {
-        let has_current = datadir.join("CURRENT").try_exists().map_err(|e| {
-            StoreError::Custom(format!(
-                "failed to stat {}/CURRENT while checking persisted CodeSlab path: {e}",
-                datadir.display()
-            ))
-        })?;
-        if !has_current {
-            return Ok(None);
-        }
-        match RocksDBBackend::open_read_only(datadir) {
-            Ok(rocks) => {
-                let view = rocks.begin_snapshot_read()?;
-                match view.get(table, key) {
-                    Ok(val) => Ok(val),
-                    Err(e) => {
-                        if crate::is_rocksdb_structural_remnant_error(&e) {
-                            Ok(None)
-                        } else {
-                            Err(e)
-                        }
-                    }
-                }
-            }
-            Err(e) => {
-                if crate::is_rocksdb_structural_remnant_error(&e) {
-                    Ok(None)
-                } else {
-                    Err(e)
-                }
-            }
-        }
-    }
 }
 
 #[cfg(test)]
