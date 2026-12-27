@@ -142,7 +142,7 @@ async fn handoff(seal: bool) {
     // Never publish a mixed layout or archive foreign files from the history tree.
     for (name, reason) in [
         ("CURRENT", "storage layout: CURRENT"),
-        ("LOG", "LOG"),
+        ("LOG", "RocksDB artifacts"),
         ("chain_history/node.key", "node.key"),
         ("ethrexdb.journal", "storage layout: ethrexdb.journal"),
         ("rollup_store", "unsupported L2 artifact"),
