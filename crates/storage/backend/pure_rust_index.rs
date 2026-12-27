@@ -15,12 +15,12 @@
 //! | Data Block 1: [ ... | crc32c u32 ]                             |
 //! | ...                                                            |
 //! +---------------------------------------------------------------+
-//! | Bloom Filter: [ bitset bytes | bloom_crc32c u32 ]              |  (10 bits/key, k=7)
+//! | Bloom Filter: [ bitset bytes | bloom_crc32c u32 ]              |  (16 bits/key, k=11)
 //! +---------------------------------------------------------------+
 //! | Sparse Block Index: [ (klen u32 | first_key | off u64 | len u32)* | index_crc32c u32 ]
 //! +---------------------------------------------------------------+
 //! | Fixed 80-Byte Footer:                                          |
-//! |   magic("EDBI", 4) | version(1, u32) | sst_id(u64) |           |
+//! |   magic("EDBI", 4) | version(2, u32) | sst_id(u64) |           |
 //! |   table_id(u32) | flags(u32) | entry_count(u64) |              |
 //! |   data_end_offset(u64) | bloom_offset(u64) | bloom_len(u32) |  |
 //! |   bloom_hash_k(u32) | index_offset(u64) | index_len(u32) |     |
@@ -33,6 +33,8 @@ use std::collections::{BTreeMap, BinaryHeap};
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::num::NonZeroUsize;
+use std::ops::Range;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use lru::LruCache;
@@ -45,7 +47,10 @@ use crate::backend::pure_rust_history::{
 use crate::error::StoreError;
 
 pub(crate) const SST_MAGIC: [u8; 4] = *b"EDBI";
-pub(crate) const SST_VERSION: u32 = 1;
+/// Files of version 1 have a Bloom filter with 10 bits per key and two hashes that are not
+/// independent of each other. Everything else is the same in both versions.
+const SST_VERSION_V1: u32 = 1;
+pub(crate) const SST_VERSION: u32 = 2;
 pub(crate) const SST_FOOTER_LEN: usize = 80;
 pub(crate) const SST_FLAG_HAS_TOMBSTONES: u32 = 1 << 0;
 
@@ -64,9 +69,20 @@ const MAX_SST_INDEX_BYTES: usize = 64 * 1024 * 1024;
 pub(crate) const DEFAULT_SST_BLOCK_CACHE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_SST_BLOCK_CACHE_ENTRIES: usize = 4_096;
 /// Upper cap for open read-only SST file descriptors.
-const MAX_OPEN_SST_FDS: usize = 64;
-/// Upper cap for cached loaded SST metadata (sparse index + Bloom filter).
-const MAX_LOADED_SST_METAS: usize = 256;
+const MAX_OPEN_SST_FDS: usize = 256;
+/// Byte budget for cached SST metadata (sparse index + Bloom filter). It takes about 2.4 bytes per
+/// row with 32-byte keys, so this covers some 170 million rows. Past that, lookups read filters
+/// from disk again.
+const MAX_LOADED_SST_META_BYTES: usize = 384 * 1024 * 1024;
+
+/// Runs of one level that merge into one run of the next.
+pub(super) const RUN_FANOUT: usize = 4;
+/// Runs of this level do not merge further. No table reaches it: each level holds [`RUN_FANOUT`]
+/// times the rows of the one before.
+const MAX_RUN_LEVEL: u8 = 40;
+/// Complete runs a level may have waiting for a merge before a commit merges them whatever it
+/// costs, which bounds the runs a read visits.
+pub(super) const MAX_WAITING_RUNS: usize = 2 * RUN_FANOUT;
 
 const SST_ENTRY_TAG_INLINE: u8 = 1;
 const SST_ENTRY_TAG_SEGMENT: u8 = 2;
@@ -80,7 +96,15 @@ pub(crate) fn sst_filename(id: u64) -> String {
 /// Entry stored inside an immutable SST file or in-memory memtable.
 pub(super) type SstKeyEntry = (Box<[u8]>, SstEntry);
 pub(super) type SstFileIdentity = Option<(u64, u64)>;
-pub(super) type WrittenSstBatch = (Vec<(SstMeta, SstFileIdentity)>, Vec<String>);
+
+/// SST files written for one run, in key order.
+#[derive(Default)]
+pub(super) struct WrittenSsts {
+    pub(super) files: Vec<(SstMeta, SstFileIdentity)>,
+    /// Every file created, to unlink on a later failure.
+    pub(super) names: Vec<String>,
+    pub(super) seg_extents: BTreeMap<u32, u64>,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum SstEntry {
@@ -107,7 +131,7 @@ impl SstEntry {
     }
 }
 
-/// Compact metadata describing one immutable `idx-NNNNNN.sst` file, persisted in `manifest.bin` v3.
+/// Compact metadata describing one immutable `idx-NNNNNN.sst` file, persisted in `manifest.bin`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SstMeta {
     pub(crate) sst_id: u64,
@@ -118,28 +142,14 @@ pub(crate) struct SstMeta {
     pub(crate) has_tombstones: bool,
     pub(crate) min_key: Box<[u8]>,
     pub(crate) max_key: Box<[u8]>,
-    /// Exact maximum byte offset referenced in each `seg-NNNNNN.dat` by entries inside this SST.
-    /// Allows O(#SSTs) segment GC and extent verification with zero SST disk reads.
-    pub(crate) seg_extents: BTreeMap<u32, u64>,
 }
 
 impl SstMeta {
-    /// Exact serialized byte contribution of this descriptor inside `manifest.bin` v3.
+    /// Exact serialized byte contribution of this descriptor inside `manifest.bin` v4.
     pub(crate) fn serialized_bytes(&self) -> u64 {
         // sst_id(8) + table_id(1) + file_len(8) + footer_crc32c(4) + entry_count(8)
         // + has_tombstones(1) + min_key(4+len) + max_key(4+len)
-        // + seg_extents_count(4) + seg_extents*(4+8)
-        8 + 1
-            + 8
-            + 4
-            + 8
-            + 1
-            + 4
-            + (self.min_key.len() as u64)
-            + 4
-            + (self.max_key.len() as u64)
-            + 4
-            + (self.seg_extents.len() as u64) * 12
+        8 + 1 + 8 + 4 + 8 + 1 + 4 + (self.min_key.len() as u64) + 4 + (self.max_key.len() as u64)
     }
 
     pub(crate) fn encode<F>(&self, mut write: F) -> Result<(), StoreError>
@@ -160,15 +170,13 @@ impl SstMeta {
             .map_err(|_| StoreError::Custom("SST max_key exceeds u32::MAX".to_string()))?;
         write(&max_len.to_le_bytes())?;
         write(&self.max_key)?;
-        let seg_count = u32::try_from(self.seg_extents.len()).map_err(|_| {
-            StoreError::Custom("SST seg_extents count exceeds u32::MAX".to_string())
-        })?;
-        write(&seg_count.to_le_bytes())?;
-        for (&seg_id, &max_end) in &self.seg_extents {
-            write(&seg_id.to_le_bytes())?;
-            write(&max_end.to_le_bytes())?;
-        }
         Ok(())
+    }
+
+    /// Decodes a `manifest.bin` v3 descriptor, which the file's own segment extents follow.
+    pub(super) fn decode_v3(bytes: &mut &[u8]) -> Result<(Self, BTreeMap<u32, u64>), StoreError> {
+        let meta = Self::decode(bytes)?;
+        Ok((meta, decode_seg_extents(bytes)?))
     }
 
     pub(crate) fn decode(bytes: &mut &[u8]) -> Result<Self, StoreError> {
@@ -195,13 +203,6 @@ impl SstMeta {
                 "corrupt manifest SST meta for idx-{sst_id:06}.sst: invalid entry_count or key bounds"
             )));
         }
-        let seg_count = read_u32(bytes)? as usize;
-        let mut seg_extents = BTreeMap::new();
-        for _ in 0..seg_count {
-            let seg_id = read_u32(bytes)?;
-            let max_end = read_u64(bytes)?;
-            seg_extents.insert(seg_id, max_end);
-        }
         Ok(Self {
             sst_id,
             table_id,
@@ -211,7 +212,6 @@ impl SstMeta {
             has_tombstones,
             min_key,
             max_key,
-            seg_extents,
         })
     }
 
@@ -221,9 +221,426 @@ impl SstMeta {
     }
 }
 
+fn decode_seg_extents(bytes: &mut &[u8]) -> Result<BTreeMap<u32, u64>, StoreError> {
+    let count = read_u32(bytes)?;
+    let mut extents: BTreeMap<u32, u64> = BTreeMap::new();
+    for _ in 0..count {
+        let seg_id = read_u32(bytes)?;
+        if extents
+            .last_key_value()
+            .is_some_and(|(&last, _)| last >= seg_id)
+        {
+            return Err(StoreError::Custom(
+                "corrupt manifest segment extents: not in order".to_string(),
+            ));
+        }
+        extents.insert(seg_id, read_u64(bytes)?);
+    }
+    Ok(extents)
+}
+
+/// A sorted run: SST files that hold disjoint key ranges, in key order.
+///
+/// A table lists its runs from the newest to the oldest, and a row in one hides the rows with the
+/// same key in the ones after it. Levels never decrease along that list. When
+/// [`RUN_FANOUT`] complete runs of a level exist, the oldest ones merge into one run of the next
+/// level, so a row is rewritten once per level.
+///
+/// A merge goes in steps, so that a commit only waits for a share of it that follows from the rows
+/// flushed and the levels, not from the size of the table. Between commits a merge can stay
+/// unfinished, published as it is by the manifest. The output run follows its inputs in the list. After a step it holds their rows with keys
+/// below a resume key, and the inputs only count from that key on ([`Self::resume_at`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct SstRun {
+    pub(super) level: u8,
+    /// How many of the runs right before this one are still being merged into it.
+    pub(super) merging: u8,
+    /// Set on the inputs of a merge in progress: rows below this key moved to its output.
+    pub(super) resume_at: Option<Box<[u8]>>,
+    /// Disjoint half-open key ranges deleted from every older run. The run's own rows were
+    /// written after the deletion.
+    pub(super) range_deletes: BTreeMap<Vec<u8>, Vec<u8>>,
+    pub(super) files: Vec<Arc<SstMeta>>,
+    /// Highest byte offset the rows reference in each `seg-NNNNNN.dat`. Allows segment GC and
+    /// extent verification without reading any SST. Stays as it is while the run is an input.
+    pub(super) seg_extents: BTreeMap<u32, u64>,
+}
+
+impl SstRun {
+    fn holds(&self, key: &[u8]) -> bool {
+        self.resume_at.as_deref().is_none_or(|resume| key >= resume)
+    }
+
+    /// Rows and range deletes a merge of this run still has to read, or somewhat more.
+    fn rows_left(&self) -> u64 {
+        let rows: u64 = self.files.iter().map(|f| f.entry_count).sum();
+        rows + self.range_deletes.len() as u64
+    }
+
+    /// The file whose key range covers `key`.
+    fn file_for(&self, key: &[u8]) -> Option<&Arc<SstMeta>> {
+        let at = self.files.partition_point(|f| f.max_key.as_ref() < key);
+        self.files.get(at).filter(|f| f.min_key.as_ref() <= key)
+    }
+
+    pub(super) fn serialized_bytes(&self) -> u64 {
+        // level(1) + merging(1) + has_resume(1) + resume(4+len) + range_delete_count(4)
+        // + range_deletes*(8+lens) + file_count(4) + files + extent_count(4) + extents*(4+8)
+        let resume = self
+            .resume_at
+            .as_ref()
+            .map_or(0, |key| 4 + key.len() as u64);
+        let deletes: u64 = self
+            .range_deletes
+            .iter()
+            .map(|(start, end)| 8 + (start.len() + end.len()) as u64)
+            .sum();
+        let files: u64 = self.files.iter().map(|f| f.serialized_bytes()).sum();
+        3 + resume + 4 + deletes + 4 + files + 4 + self.seg_extents.len() as u64 * 12
+    }
+
+    pub(super) fn encode<F>(&self, mut write: F) -> Result<(), StoreError>
+    where
+        F: FnMut(&[u8]) -> Result<(), StoreError>,
+    {
+        let count = |len: usize| {
+            u32::try_from(len)
+                .map(u32::to_le_bytes)
+                .map_err(|_| StoreError::Custom("manifest run field exceeds u32::MAX".to_string()))
+        };
+        write(&[self.level, self.merging, u8::from(self.resume_at.is_some())])?;
+        if let Some(key) = &self.resume_at {
+            write(&count(key.len())?)?;
+            write(key)?;
+        }
+        write(&count(self.range_deletes.len())?)?;
+        for (start, end) in &self.range_deletes {
+            write(&count(start.len())?)?;
+            write(start)?;
+            write(&count(end.len())?)?;
+            write(end)?;
+        }
+        write(&count(self.files.len())?)?;
+        for file in &self.files {
+            file.encode(&mut write)?;
+        }
+        write(&count(self.seg_extents.len())?)?;
+        for (seg_id, end) in &self.seg_extents {
+            write(&seg_id.to_le_bytes())?;
+            write(&end.to_le_bytes())?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn decode(bytes: &mut &[u8]) -> Result<Self, StoreError> {
+        let corrupt = |what: &str| StoreError::Custom(format!("corrupt manifest run: {what}"));
+        let level = read_u8(bytes)?;
+        let merging = read_u8(bytes)?;
+        let resume_at = match read_u8(bytes)? {
+            0 => None,
+            1 => {
+                let len = read_u32(bytes)? as usize;
+                Some(read_slice(bytes, len)?.into())
+            }
+            _ => return Err(corrupt("invalid resume flag")),
+        };
+        let mut range_deletes: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+        for _ in 0..read_u32(bytes)? {
+            let len = read_u32(bytes)? as usize;
+            let start = read_slice(bytes, len)?.to_vec();
+            let len = read_u32(bytes)? as usize;
+            let end = read_slice(bytes, len)?.to_vec();
+            let after_last = range_deletes
+                .last_key_value()
+                .is_none_or(|(_, last_end)| *last_end <= start);
+            if start >= end || !after_last {
+                return Err(corrupt("invalid range deletes"));
+            }
+            range_deletes.insert(start, end);
+        }
+        let mut files: Vec<Arc<SstMeta>> = Vec::new();
+        for _ in 0..read_u32(bytes)? {
+            let file = SstMeta::decode(bytes)?;
+            if files
+                .last()
+                .is_some_and(|last| last.max_key >= file.min_key)
+            {
+                return Err(corrupt("overlapping files"));
+            }
+            files.push(Arc::new(file));
+        }
+        Ok(Self {
+            level,
+            merging,
+            resume_at,
+            range_deletes,
+            files,
+            seg_extents: decode_seg_extents(bytes)?,
+        })
+    }
+}
+
+/// Checks what [`SstRun`] documents about a table's list of runs.
+pub(super) fn validate_runs(runs: &[Arc<SstRun>]) -> Result<(), StoreError> {
+    let corrupt = |what: &str| Err(StoreError::Custom(format!("corrupt manifest runs: {what}")));
+    if runs.windows(2).any(|pair| pair[0].level > pair[1].level) {
+        return corrupt("levels out of order");
+    }
+    if runs.iter().any(|run| run.level > MAX_RUN_LEVEL) {
+        return corrupt("unknown level");
+    }
+    let mut inputs = 0;
+    for (at, output) in runs.iter().enumerate().filter(|(_, run)| run.merging > 0) {
+        let Some(first) = at.checked_sub(usize::from(output.merging)) else {
+            return corrupt("merge without its inputs");
+        };
+        let merged = &runs[first..at];
+        let resume = merged[0].resume_at.as_deref();
+        let consistent = resume.is_some_and(|resume| {
+            merged.len() == RUN_FANOUT
+                && output.level == merged[0].level + 1
+                // The resume key is one of a row that is still to merge.
+                && merged.iter().any(|run| !run.files.is_empty())
+                // Nothing else hides the older rows below it that the inputs delete.
+                && (at + 1 == runs.len() || output.range_deletes == merged_range_deletes(merged))
+                && output.resume_at.is_none()
+                && output
+                    .files
+                    .last()
+                    .is_none_or(|f| f.max_key.as_ref() < resume)
+                && merged.iter().all(|run| {
+                    run.merging == 0
+                        && run.level == merged[0].level
+                        && run.resume_at.as_deref() == Some(resume)
+                        && run.files.iter().all(|f| f.max_key.as_ref() >= resume)
+                })
+        });
+        if !consistent {
+            return corrupt("inconsistent merge");
+        }
+        inputs += merged.len();
+    }
+    if runs.iter().filter(|run| run.resume_at.is_some()).count() != inputs {
+        return corrupt("merge input without an output");
+    }
+    Ok(())
+}
+
+/// The level a run of `rows` belongs to when memtables of `flush_rows` are written.
+pub(super) fn level_for_rows(rows: u64, flush_rows: u64) -> u8 {
+    let mut level = 0;
+    let mut capacity = flush_rows.max(1).saturating_mul(RUN_FANOUT as u64);
+    while rows >= capacity && level < MAX_RUN_LEVEL {
+        level += 1;
+        capacity = capacity.saturating_mul(RUN_FANOUT as u64);
+    }
+    level
+}
+
+/// Groups the SST list of `manifest.bin` v3, newest first, into runs. Neighbours that continue
+/// each other's key range, which is how that version stored the chunks of one merge, form one run.
+/// Depends on nothing but the list, so opening the same manifest twice gives the same runs.
+pub(super) fn runs_from_v3(
+    ssts: Vec<(SstMeta, BTreeMap<u32, u64>)>,
+    flush_rows: u64,
+) -> Vec<Arc<SstRun>> {
+    let mut runs: Vec<SstRun> = Vec::new();
+    for (file, extents) in ssts {
+        let continues = runs
+            .last()
+            .and_then(|run| run.files.last())
+            .is_some_and(|last| last.max_key < file.min_key);
+        if !continues {
+            runs.push(SstRun::default());
+        }
+        if let Some(run) = runs.last_mut() {
+            run.files.push(Arc::new(file));
+            merge_extents(&mut run.seg_extents, extents);
+        }
+    }
+    let mut level = 0;
+    for run in &mut runs {
+        let rows = run.files.iter().map(|f| f.entry_count).sum();
+        level = level.max(level_for_rows(rows, flush_rows));
+        run.level = level;
+    }
+    runs.into_iter().map(Arc::new).collect()
+}
+
+pub(super) fn merge_extents(into: &mut BTreeMap<u32, u64>, from: BTreeMap<u32, u64>) {
+    for (seg_id, end) in from {
+        let slot = into.entry(seg_id).or_insert(0);
+        *slot = end.max(*slot);
+    }
+}
+
+/// A merge to start or to continue, as positions in a table's list of runs.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct PendingMerge {
+    pub(super) level: u8,
+    /// Complete runs of the level that wait for the merge after this one.
+    pub(super) waiting: usize,
+    pub(super) inputs: Range<usize>,
+    /// Whether an earlier step already put the output after the inputs.
+    pub(super) started: bool,
+}
+
+impl PendingMerge {
+    /// Rows to merge now so that the merge is done before its level fills up with waiting runs, if
+    /// that goes on as fast as it can: a flush adds one run to the lowest level, and the
+    /// [`RUN_FANOUT`] times fewer merges of each level one run to the next.
+    pub(super) fn rows_due(&self, runs: &[Arc<SstRun>]) -> u64 {
+        let left: u64 = runs[self.inputs.clone()]
+            .iter()
+            .map(|run| run.rows_left())
+            .sum();
+        let slots = MAX_WAITING_RUNS.saturating_sub(self.waiting).max(1) as u64;
+        let flushes = (RUN_FANOUT as u64).saturating_pow(self.level.into());
+        left.div_ceil(slots.saturating_mul(flushes))
+    }
+}
+
+/// The pending merges, at most one per level, lowest level first. A merge takes the oldest runs of
+/// its level, so that every run stays between its neighbours in age.
+pub(super) fn pending_merges(runs: &[Arc<SstRun>]) -> Vec<PendingMerge> {
+    let mut merges = Vec::new();
+    let mut start = 0;
+    while let Some(level) = runs
+        .get(start)
+        .map(|run| run.level)
+        .filter(|&l| l < MAX_RUN_LEVEL)
+    {
+        let end = start + runs[start..].partition_point(|run| run.level <= level);
+        // An unfinished output of the level below cannot be merged further yet.
+        let complete = runs[start..end]
+            .iter()
+            .filter(|run| run.merging == 0)
+            .count();
+        // The output of a merge of this level comes right after its inputs, first in the next one.
+        let started = runs.get(end).is_some_and(|run| run.merging > 0);
+        if started || complete >= RUN_FANOUT {
+            merges.push(PendingMerge {
+                level,
+                waiting: complete.saturating_sub(RUN_FANOUT),
+                inputs: end - RUN_FANOUT..end,
+                started,
+            });
+        }
+        start = end;
+    }
+    merges
+}
+
+/// Runs `merge` for up to `row_limit` input rows and replaces the runs it touches in `runs`.
+/// Returns the rows read and range deletes carried over. The files written are added to `written`, whose names the caller unlinks
+/// if it does not publish the result.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn advance_merge(
+    history_dir: &HistoryDirHandle,
+    table_id: u8,
+    next_sst_id: &mut u64,
+    runs: &mut Vec<Arc<SstRun>>,
+    merge: PendingMerge,
+    pool: &Arc<SstReaderPool>,
+    row_limit: u64,
+    target_file_bytes: u64,
+    created: &mut Vec<(SstMeta, SstFileIdentity)>,
+    created_names: &mut Vec<String>,
+) -> Result<u64, StoreError> {
+    let PendingMerge {
+        level,
+        inputs,
+        started,
+        ..
+    } = merge;
+    let after = inputs.end + usize::from(started);
+    // Tombstones and range deletes hide rows of older runs, so they go only when there are none.
+    let oldest = after == runs.len();
+    let merged = &runs[inputs.clone()];
+    let mut rows = SstMergeIter::new(
+        Vec::new(),
+        BTreeMap::new(),
+        merged,
+        pool,
+        None,
+        false,
+        oldest,
+    )?;
+    rows.row_limit = Some(row_limit);
+    let written = write_chunked_ssts(
+        history_dir,
+        table_id,
+        next_sst_id,
+        &mut rows,
+        target_file_bytes,
+    )?;
+    created_names.extend(written.names);
+    created.extend(written.files.iter().cloned());
+
+    let mut output = if started {
+        (*runs[inputs.end]).clone()
+    } else {
+        SstRun {
+            level: level + 1,
+            range_deletes: merged_range_deletes(merged),
+            ..Default::default()
+        }
+    };
+    if oldest {
+        output.range_deletes.clear();
+    }
+    output
+        .files
+        .extend(written.files.into_iter().map(|(meta, _)| Arc::new(meta)));
+    merge_extents(&mut output.seg_extents, written.seg_extents);
+
+    let mut replacement = Vec::with_capacity(RUN_FANOUT + 1);
+    output.merging = 0;
+    if let Some(resume) = rows.resume_key() {
+        for run in merged {
+            let mut run = (**run).clone();
+            run.files.retain(|f| f.max_key.as_ref() >= resume);
+            run.resume_at = Some(resume.into());
+            replacement.push(Arc::new(run));
+        }
+        output.merging = u8::try_from(merged.len())
+            .map_err(|_| StoreError::Custom("too many runs in one merge".to_string()))?;
+    }
+    if output.merging > 0 || !output.files.is_empty() || !output.range_deletes.is_empty() {
+        replacement.push(Arc::new(output));
+    }
+    let deletes: usize = merged.iter().map(|run| run.range_deletes.len()).sum();
+    let rows_read = rows.rows_read + deletes as u64;
+    drop(rows);
+    runs.splice(inputs.start..after, replacement);
+    Ok(rows_read)
+}
+
+/// Every key some run in `runs` deletes by range, as disjoint ranges.
+fn merged_range_deletes(runs: &[Arc<SstRun>]) -> BTreeMap<Vec<u8>, Vec<u8>> {
+    let mut ranges: Vec<(&Vec<u8>, &Vec<u8>)> =
+        runs.iter().flat_map(|run| &run.range_deletes).collect();
+    ranges.sort_unstable();
+    let mut merged: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+    for (start, end) in ranges {
+        match merged.last_entry() {
+            Some(mut last) if last.get() >= start => {
+                if last.get() < end {
+                    last.insert(end.clone());
+                }
+            }
+            _ => {
+                merged.insert(start.clone(), end.clone());
+            }
+        }
+    }
+    merged
+}
+
 /// Decoded fixed 80-byte SST footer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct SstFooter {
+    pub(crate) version: u32,
     pub(crate) sst_id: u64,
     pub(crate) table_id: u32,
     pub(crate) flags: u32,
@@ -242,7 +659,7 @@ impl SstFooter {
     fn encode(&self) -> [u8; SST_FOOTER_LEN] {
         let mut buf = [0u8; SST_FOOTER_LEN];
         buf[0..4].copy_from_slice(&SST_MAGIC);
-        buf[4..8].copy_from_slice(&SST_VERSION.to_le_bytes());
+        buf[4..8].copy_from_slice(&self.version.to_le_bytes());
         buf[8..16].copy_from_slice(&self.sst_id.to_le_bytes());
         buf[16..20].copy_from_slice(&self.table_id.to_le_bytes());
         buf[20..24].copy_from_slice(&self.flags.to_le_bytes());
@@ -274,7 +691,7 @@ impl SstFooter {
             ));
         }
         let version = u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]);
-        if version != SST_VERSION {
+        if version != SST_VERSION && version != SST_VERSION_V1 {
             return Err(StoreError::Custom(format!(
                 "unsupported SST version {version}"
             )));
@@ -339,6 +756,7 @@ impl SstFooter {
             )));
         }
         Ok(Self {
+            version,
             sst_id,
             table_id,
             flags,
@@ -394,29 +812,48 @@ pub(crate) fn verify_sst_file_footer(file: &File, meta: &SstMeta) -> Result<SstF
     Ok(footer)
 }
 
+/// The two hashes that give a key's bits in the filter of a file of `version`.
 #[inline]
-fn bloom_pair_hash(key: &[u8]) -> (u32, u32) {
-    let h1 = crc32c(key);
-    let h2 = crc32c_update(0x9e37_79b9, key) | 1;
-    (h1, h2)
+fn bloom_pair_hash(version: u32, key: &[u8]) -> (u32, u32) {
+    if version == SST_VERSION_V1 {
+        // Two CRCs of keys of the same length always differ by the same bits.
+        return (crc32c(key), crc32c_update(0x9e37_79b9, key) | 1);
+    }
+    let mix = |hash: u64| {
+        let hash = (hash ^ (hash >> 32)).wrapping_mul(0xd6e8_feb8_6659_fd93);
+        hash ^ (hash >> 32)
+    };
+    let mut hash = 0x9e37_79b9_7f4a_7c15 ^ key.len() as u64;
+    for chunk in key.chunks(8) {
+        let mut word = [0; 8];
+        word[..chunk.len()].copy_from_slice(chunk);
+        hash = mix(hash ^ u64::from_le_bytes(word));
+    }
+    hash = mix(hash);
+    (hash as u32, (hash >> 32) as u32 | 1)
 }
 
-/// Simple pure-Rust Bloom filter using Kirsch-Mitzenmacher double hashing (`k = 7`, 10 bits/key).
+/// Simple pure-Rust Bloom filter using Kirsch-Mitzenmacher double hashing (`k = 11`, 16 bits/key, and
+/// `k = 7`, 10 bits/key in files of version 1).
 #[derive(Clone, Debug)]
 struct BloomFilter {
+    version: u32,
     bits: Box<[u8]>,
     hash_k: u32,
 }
 
 impl BloomFilter {
-    fn build(hashes: &[(u32, u32)]) -> (Vec<u8>, u32) {
+    fn build(version: u32, hashes: &[(u32, u32)]) -> (Vec<u8>, u32) {
         if hashes.is_empty() {
             return (Vec::new(), 0);
         }
-        let target_bits = hashes.len().saturating_mul(10).max(512);
+        let (bits_per_key, hash_k) = match version {
+            SST_VERSION_V1 => (10, 7),
+            _ => (16, 11),
+        };
+        let target_bits = hashes.len().saturating_mul(bits_per_key).max(512);
         let byte_len = target_bits.div_ceil(8).min(MAX_SST_BLOOM_BYTES);
         let num_bits = (byte_len * 8) as u64;
-        let hash_k: u32 = 7;
         let mut bits = vec![0u8; byte_len];
         for &(h1, h2) in hashes {
             let mut h = u64::from(h1);
@@ -431,12 +868,11 @@ impl BloomFilter {
     }
 
     #[inline]
-    fn may_contain(&self, key: &[u8]) -> bool {
+    fn may_contain(&self, (h1, h2): (u32, u32)) -> bool {
         if self.bits.is_empty() || self.hash_k == 0 {
             return true;
         }
         let num_bits = (self.bits.len() * 8) as u64;
-        let (h1, h2) = bloom_pair_hash(key);
         let mut h = u64::from(h1);
         let step = u64::from(h2);
         for _ in 0..self.hash_k {
@@ -457,8 +893,16 @@ struct BlockIndexEntry {
     len: u32,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Version of the files this thread writes, to test reading the older one.
+    pub(super) static WRITE_VERSION: std::cell::Cell<u32> =
+        const { std::cell::Cell::new(SST_VERSION) };
+}
+
 /// Streaming writer for a single immutable `idx-NNNNNN.sst` file.
 pub(crate) struct SstWriter {
+    version: u32,
     sst_id: u64,
     table_id: u8,
     writer: BufWriter<File>,
@@ -483,6 +927,10 @@ impl SstWriter {
         let name = sst_filename(sst_id);
         let file = history_dir.create_new_rw(&name)?;
         Ok(Self {
+            #[cfg(not(test))]
+            version: SST_VERSION,
+            #[cfg(test)]
+            version: WRITE_VERSION.get(),
             sst_id,
             table_id,
             writer: BufWriter::with_capacity(256 * 1024, file),
@@ -586,7 +1034,7 @@ impl SstWriter {
             }
         }
 
-        self.bloom_hashes.push(bloom_pair_hash(key));
+        self.bloom_hashes.push(bloom_pair_hash(self.version, key));
         self.entry_count = self
             .entry_count
             .checked_add(1)
@@ -629,8 +1077,10 @@ impl SstWriter {
         Ok(())
     }
 
-    /// Finalizes, fsyncs, and returns `(SstMeta, open File, unix (dev, ino))`.
-    pub(super) fn finish(mut self) -> Result<(SstMeta, File, SstFileIdentity), StoreError> {
+    /// Finalizes, fsyncs, and returns the file's descriptor, unix `(dev, ino)` and segment extents.
+    pub(super) fn finish(
+        mut self,
+    ) -> Result<(SstMeta, SstFileIdentity, BTreeMap<u32, u64>), StoreError> {
         if self.entry_count == 0 {
             return Err(StoreError::Custom(format!(
                 "refusing to finalize empty SST idx-{:06}.sst",
@@ -642,7 +1092,7 @@ impl SstWriter {
 
         // 1. Bloom filter + CRC32C.
         let bloom_offset = self.file_offset;
-        let (bloom_bits, bloom_hash_k) = BloomFilter::build(&self.bloom_hashes);
+        let (bloom_bits, bloom_hash_k) = BloomFilter::build(self.version, &self.bloom_hashes);
         let bloom_len: u32 = if bloom_bits.is_empty() {
             0
         } else {
@@ -708,6 +1158,7 @@ impl SstWriter {
         let block_count = u32::try_from(self.sparse_index.len())
             .map_err(|_| StoreError::Custom("SST block_count exceeds u32::MAX".to_string()))?;
         let footer = SstFooter {
+            version: self.version,
             sst_id: self.sst_id,
             table_id: u32::from(self.table_id),
             flags,
@@ -773,18 +1224,23 @@ impl SstWriter {
             has_tombstones: self.has_tombstones,
             min_key: self.min_key.unwrap_or_default(),
             max_key: self.max_key.unwrap_or_default(),
-            seg_extents: self.seg_extents,
         };
-        Ok((sst_meta, file, file_id))
+        Ok((sst_meta, file_id, self.seg_extents))
     }
 }
 
 /// Decoded contents of a single 16 KiB SST data block (cached in [`SstBlockCache`]).
 type DecodedBlock = Arc<Vec<SstKeyEntry>>;
 
-/// Batch-local pin. Adjacent sorted keys often share one decoded SST block.
+/// What the lookups of a batch share.
 #[derive(Default)]
-pub(super) struct BatchCursor(Option<(u64, u64, DecodedBlock)>);
+pub(super) struct BatchCursor {
+    /// Adjacent sorted keys often share one decoded SST block.
+    block: Option<(u64, u64, DecodedBlock)>,
+    /// Bloom filter hashes of the key being looked up, for files of one version. Every run is
+    /// asked about them.
+    key_hash: Option<(u32, (u32, u32))>,
+}
 
 fn decode_data_block(raw: &[u8], sst_id: u64) -> Result<Vec<SstKeyEntry>, StoreError> {
     if raw.len() < 4 || raw.len() > MAX_SST_BLOCK_BYTES {
@@ -915,13 +1371,62 @@ impl SstBlockCache {
 struct SstLoaded {
     bloom: BloomFilter,
     blocks: Vec<BlockIndexEntry>,
+    bytes: usize,
+    /// [`LoadedSsts::clock`] at the last use.
+    last_used: AtomicU64,
+}
+
+/// Loaded metadata within a byte budget. The least recently used files are dropped a quarter of
+/// the budget at a time, so that a lookup needs no exclusive lock.
+#[derive(Default)]
+struct LoadedSsts {
+    files: FxHashMap<u64, Arc<SstLoaded>>,
+    bytes: usize,
+    clock: AtomicU64,
+}
+
+impl LoadedSsts {
+    fn get(&self, sst_id: u64) -> Option<Arc<SstLoaded>> {
+        let loaded = self.files.get(&sst_id)?;
+        let now = self.clock.fetch_add(1, Ordering::Relaxed);
+        loaded.last_used.store(now, Ordering::Relaxed);
+        Some(Arc::clone(loaded))
+    }
+
+    fn insert(&mut self, sst_id: u64, loaded: Arc<SstLoaded>, max_bytes: usize) {
+        self.remove(sst_id);
+        if self.bytes.saturating_add(loaded.bytes) > max_bytes {
+            let mut by_age: Vec<(u64, u64)> = self
+                .files
+                .iter()
+                .map(|(&id, file)| (file.last_used.load(Ordering::Relaxed), id))
+                .collect();
+            by_age.sort_unstable();
+            for (_, id) in by_age {
+                if self.bytes.saturating_add(loaded.bytes) <= max_bytes / 4 * 3 {
+                    break;
+                }
+                self.remove(id);
+            }
+        }
+        let now = self.clock.fetch_add(1, Ordering::Relaxed);
+        loaded.last_used.store(now, Ordering::Relaxed);
+        self.bytes = self.bytes.saturating_add(loaded.bytes);
+        self.files.insert(sst_id, loaded);
+    }
+
+    fn remove(&mut self, sst_id: u64) {
+        if let Some(old) = self.files.remove(&sst_id) {
+            self.bytes = self.bytes.saturating_sub(old.bytes);
+        }
+    }
 }
 
 /// Shared bounded FD + sparse-index + decoded-block cache pool for reading `idx-NNNNNN.sst`.
 pub(super) struct SstReaderPool {
     history_dir: HistoryDirHandle,
     fds: Mutex<LruCache<u64, Arc<File>>>,
-    loaded: RwLock<FxHashMap<u64, Arc<SstLoaded>>>,
+    loaded: RwLock<LoadedSsts>,
     blocks: Mutex<SstBlockCache>,
 }
 
@@ -932,7 +1437,7 @@ impl SstReaderPool {
             fds: Mutex::new(LruCache::new(
                 NonZeroUsize::new(MAX_OPEN_SST_FDS).unwrap_or(NonZeroUsize::MIN),
             )),
-            loaded: RwLock::new(FxHashMap::default()),
+            loaded: RwLock::new(LoadedSsts::default()),
             blocks: Mutex::new(SstBlockCache::new(block_cache_bytes)),
         }
     }
@@ -967,8 +1472,8 @@ impl SstReaderPool {
                 .loaded
                 .read()
                 .map_err(|_| StoreError::Custom("SST loaded meta lock poisoned".to_string()))?;
-            if let Some(l) = loaded.get(&meta.sst_id) {
-                return Ok(Arc::clone(l));
+            if let Some(l) = loaded.get(meta.sst_id) {
+                return Ok(l);
             }
         }
         let file = self.get_or_open_fd(meta)?;
@@ -977,6 +1482,7 @@ impl SstReaderPool {
         // Load and verify Bloom filter.
         let bloom = if footer.bloom_len == 0 {
             BloomFilter {
+                version: footer.version,
                 bits: Box::new([]),
                 hash_k: 0,
             }
@@ -999,6 +1505,7 @@ impl SstReaderPool {
                 )));
             }
             BloomFilter {
+                version: footer.version,
                 bits: body.into(),
                 hash_k: footer.bloom_hash_k,
             }
@@ -1050,15 +1557,18 @@ impl SstReaderPool {
             )));
         }
 
-        let arc = Arc::new(SstLoaded { bloom, blocks });
+        let keys: usize = blocks.iter().map(|b| b.first_key.len()).sum();
+        let arc = Arc::new(SstLoaded {
+            bytes: bloom.bits.len() + keys + std::mem::size_of_val(blocks.as_slice()),
+            bloom,
+            blocks,
+            last_used: AtomicU64::new(0),
+        });
         let mut loaded = self
             .loaded
             .write()
             .map_err(|_| StoreError::Custom("SST loaded meta write lock poisoned".to_string()))?;
-        if loaded.len() >= MAX_LOADED_SST_METAS {
-            loaded.clear();
-        }
-        loaded.insert(meta.sst_id, Arc::clone(&arc));
+        loaded.insert(meta.sst_id, Arc::clone(&arc), MAX_LOADED_SST_META_BYTES);
         Ok(arc)
     }
 
@@ -1100,9 +1610,31 @@ impl SstReaderPool {
         Ok(arc)
     }
 
+    /// The newest row for `key` in `runs`, or `None` if they hold none or delete it.
+    pub(super) fn get_in_runs(
+        &self,
+        runs: &[Arc<SstRun>],
+        key: &[u8],
+        fill_cache: bool,
+        cursor: &mut BatchCursor,
+    ) -> Result<Option<SstEntry>, StoreError> {
+        cursor.key_hash = None;
+        for run in runs.iter().filter(|run| run.holds(key)) {
+            if let Some(file) = run.file_for(key)
+                && let Some(entry) = self.get_with_cursor(file, key, fill_cache, cursor)?
+            {
+                return Ok(Some(entry));
+            }
+            if is_key_in_range_deletes(&run.range_deletes, key) {
+                return Ok(None);
+            }
+        }
+        Ok(None)
+    }
+
     /// Point lookup inside a single SST (returns `Ok(Some(SstEntry))` including `Tombstone`,
     /// or `Ok(None)` if not present in this SST).
-    pub(super) fn get_with_cursor(
+    fn get_with_cursor(
         &self,
         meta: &SstMeta,
         key: &[u8],
@@ -1113,7 +1645,16 @@ impl SstReaderPool {
             return Ok(None);
         }
         let loaded = self.get_or_load_meta(meta)?;
-        if !loaded.bloom.may_contain(key) {
+        let version = loaded.bloom.version;
+        let hash = match cursor.key_hash {
+            Some((known, hash)) if known == version => hash,
+            _ => {
+                let hash = bloom_pair_hash(version, key);
+                cursor.key_hash = Some((version, hash));
+                hash
+            }
+        };
+        if !loaded.bloom.may_contain(hash) {
             return Ok(None);
         }
         let pos = loaded
@@ -1123,11 +1664,11 @@ impl SstReaderPool {
             return Ok(None);
         }
         let blk_meta = &loaded.blocks[pos - 1];
-        let block = match &cursor.0 {
+        let block = match &cursor.block {
             Some((id, offset, block)) if (*id, *offset) == (meta.sst_id, blk_meta.offset) => block,
             _ => {
                 &cursor
-                    .0
+                    .block
                     .insert((
                         meta.sst_id,
                         blk_meta.offset,
@@ -1143,7 +1684,7 @@ impl SstReaderPool {
     }
 
     /// Creates a streaming block-by-block iterator over `meta`, starting at the first key `>= start_key`.
-    pub(super) fn iter_from(
+    fn iter_from(
         self: &Arc<Self>,
         meta: Arc<SstMeta>,
         start_key: Option<&[u8]>,
@@ -1184,7 +1725,7 @@ impl SstReaderPool {
             fds.pop(&sst_id);
         }
         if let Ok(mut loaded) = self.loaded.write() {
-            loaded.remove(&sst_id);
+            loaded.remove(sst_id);
         }
         if let Ok(mut cache) = self.blocks.lock() {
             cache.evict_sst(sst_id);
@@ -1199,7 +1740,35 @@ impl SstReaderPool {
 
     /// Creates a lazy reverse iterator over `meta` starting from its highest key (holds at most
     /// one 16 KiB decoded block in memory).
-    pub(super) fn iter_rev(
+    /// Iterates over the rows of a run from `start_key` on, one open file at a time.
+    fn iter_run(
+        self: &Arc<Self>,
+        run: &Arc<SstRun>,
+        start_key: Option<&[u8]>,
+        fill_cache: bool,
+    ) -> RunIter {
+        let start: Option<Box<[u8]>> = start_key.max(run.resume_at.as_deref()).map(Into::into);
+        let next_file = start.as_deref().map_or(0, |start: &[u8]| {
+            run.files.partition_point(|f| f.max_key.as_ref() < start)
+        });
+        RunIter {
+            pool: Arc::clone(self),
+            run: Arc::clone(run),
+            next_file,
+            start,
+            rows: None,
+            fill_cache,
+        }
+    }
+
+    pub(super) fn iter_all(
+        self: &Arc<Self>,
+        file: &Arc<SstMeta>,
+    ) -> Result<SstRangeIter, StoreError> {
+        self.iter_from(Arc::clone(file), None, false)
+    }
+
+    fn iter_rev(
         self: &Arc<Self>,
         meta: Arc<SstMeta>,
         fill_cache: bool,
@@ -1218,8 +1787,90 @@ impl SstReaderPool {
     }
 }
 
+struct RunIter {
+    pool: Arc<SstReaderPool>,
+    run: Arc<SstRun>,
+    next_file: usize,
+    start: Option<Box<[u8]>>,
+    rows: Option<SstRangeIter>,
+    fill_cache: bool,
+}
+
+impl RunIter {
+    fn next_entry(&mut self) -> Result<Option<SstKeyEntry>, StoreError> {
+        loop {
+            if let Some(rows) = &mut self.rows {
+                if let Some(entry) = rows.next_entry()? {
+                    return Ok(Some(entry));
+                }
+                self.rows = None;
+            }
+            let Some(file) = self.run.files.get(self.next_file) else {
+                return Ok(None);
+            };
+            self.next_file += 1;
+            self.rows = Some(self.pool.iter_from(
+                Arc::clone(file),
+                self.start.as_deref(),
+                self.fill_cache,
+            )?);
+        }
+    }
+}
+
+/// [`RunIter`] from the highest key down.
+struct RunRevIter {
+    pool: Arc<SstReaderPool>,
+    run: Arc<SstRun>,
+    files_left: usize,
+    rows: Option<SstRevIter>,
+}
+
+impl RunRevIter {
+    fn next_entry(&mut self) -> Result<Option<SstKeyEntry>, StoreError> {
+        loop {
+            if let Some(rows) = &mut self.rows {
+                if let Some(entry) = rows.next_entry()? {
+                    return Ok(self.run.holds(&entry.0).then_some(entry));
+                }
+                self.rows = None;
+            }
+            let Some(last) = self.files_left.checked_sub(1) else {
+                return Ok(None);
+            };
+            self.files_left = last;
+            let file = Arc::clone(&self.run.files[last]);
+            self.rows = Some(self.pool.iter_rev(file, false)?);
+        }
+    }
+}
+
+/// Range deletes of runs, for merging rows out of several of them.
+struct RunDeletes(Vec<(usize, Arc<SstRun>)>);
+
+impl RunDeletes {
+    /// Ranks are positions in `runs` plus one, as in the merge heaps.
+    fn new(runs: &[Arc<SstRun>]) -> Self {
+        Self(
+            runs.iter()
+                .enumerate()
+                .filter(|(_, run)| !run.range_deletes.is_empty())
+                .map(|(at, run)| (at + 1, Arc::clone(run)))
+                .collect(),
+        )
+    }
+
+    /// Whether a run newer than the one at `rank` deletes `key`.
+    fn hide(&self, key: &[u8], rank: usize) -> bool {
+        self.0
+            .iter()
+            .take_while(|(newer, _)| *newer < rank)
+            .any(|(_, run)| run.holds(key) && is_key_in_range_deletes(&run.range_deletes, key))
+    }
+}
+
 /// Lazy reverse block-by-block iterator over a single immutable SST (highest key first).
-pub(super) struct SstRevIter {
+struct SstRevIter {
     pool: Arc<SstReaderPool>,
     meta: Arc<SstMeta>,
     loaded: Arc<SstLoaded>,
@@ -1284,15 +1935,15 @@ impl Ord for RevMergeHeapItem {
 }
 
 /// Finds the highest live (non-tombstone, non-range-deleted) key across `mem`, `range_deletes`,
-/// and `ssts` in O(1 block) via reverse k-way merge (with an O(#SSTs) zero-I/O fast path when
+/// and `runs` in O(1 block) via reverse k-way merge (with an O(#SSTs) zero-I/O fast path when
 /// no tombstones or range deletes are present).
 pub(super) fn table_last_live_key(
     mem: &BTreeMap<Box<[u8]>, SstEntry>,
     range_deletes: &BTreeMap<Vec<u8>, Vec<u8>>,
-    ssts: &[Arc<SstMeta>],
+    runs: &[Arc<SstRun>],
     pool: &Arc<SstReaderPool>,
 ) -> Result<Option<Vec<u8>>, StoreError> {
-    if ssts.is_empty() {
+    if runs.is_empty() {
         return Ok(mem
             .iter()
             .rev()
@@ -1301,10 +1952,18 @@ pub(super) fn table_last_live_key(
     }
     // Zero-I/O fast path when there are no tombstones or range deletes anywhere in this table.
     let has_mem_tombstone = mem.values().any(|e| matches!(e, SstEntry::Tombstone));
-    let has_sst_tombstone = ssts.iter().any(|s| s.has_tombstones);
-    if range_deletes.is_empty() && !has_mem_tombstone && !has_sst_tombstone {
+    let run_deletes = RunDeletes::new(runs);
+    let has_sst_tombstone = runs
+        .iter()
+        .any(|run| run.files.iter().any(|f| f.has_tombstones));
+    if range_deletes.is_empty()
+        && run_deletes.0.is_empty()
+        && !has_mem_tombstone
+        && !has_sst_tombstone
+    {
         let mut best: Option<&[u8]> = mem.last_key_value().map(|(k, _)| k.as_ref());
-        for sst in ssts {
+        // Files of a run being merged were dropped once their highest key moved to the output.
+        for sst in runs.iter().filter_map(|run| run.files.last()) {
             if best.is_none_or(|b| sst.max_key.as_ref() > b) {
                 best = Some(sst.max_key.as_ref());
             }
@@ -1314,8 +1973,8 @@ pub(super) fn table_last_live_key(
 
     // General exact reverse k-way merge (reads only the tail block(s) needed).
     let mut mem_rev = mem.iter().rev();
-    let mut sst_iters = Vec::with_capacity(ssts.len());
-    let mut heap: BinaryHeap<RevMergeHeapItem> = BinaryHeap::with_capacity(ssts.len() + 1);
+    let mut sst_iters = Vec::with_capacity(runs.len());
+    let mut heap: BinaryHeap<RevMergeHeapItem> = BinaryHeap::with_capacity(runs.len() + 1);
     if let Some((k, e)) = mem_rev.next() {
         heap.push(RevMergeHeapItem {
             key: k.clone(),
@@ -1323,8 +1982,13 @@ pub(super) fn table_last_live_key(
             entry: e.clone(),
         });
     }
-    for (i, sst) in ssts.iter().enumerate() {
-        let mut it = pool.iter_rev(Arc::clone(sst), false)?;
+    for (i, run) in runs.iter().enumerate() {
+        let mut it = RunRevIter {
+            pool: Arc::clone(pool),
+            run: Arc::clone(run),
+            files_left: run.files.len(),
+            rows: None,
+        };
         if let Some((k, e)) = it.next_entry()? {
             heap.push(RevMergeHeapItem {
                 key: k,
@@ -1374,7 +2038,10 @@ pub(super) fn table_last_live_key(
                 });
             }
         }
-        if winner.rank > 0 && is_key_in_range_deletes(range_deletes, &winner.key) {
+        if winner.rank > 0
+            && (is_key_in_range_deletes(range_deletes, &winner.key)
+                || run_deletes.hide(&winner.key, winner.rank))
+        {
             continue;
         }
         if matches!(winner.entry, SstEntry::Tombstone) {
@@ -1501,29 +2168,39 @@ impl Ord for MergeHeapItem {
 }
 
 /// Streaming k-way merge iterator combining an in-memory delta (`rank = 0`), optional range
-/// tombstones shadowing SST keys (`rank > 0`), and `N` immutable SSTs ordered newest-to-oldest.
+/// tombstones shadowing SST keys (`rank > 0`), and `N` runs ordered newest-to-oldest.
 pub(super) struct SstMergeIter {
     mem_entries: std::vec::IntoIter<(Box<[u8]>, SstEntry)>,
-    sst_iters: Vec<SstRangeIter>,
+    sst_iters: Vec<RunIter>,
     range_deletes: BTreeMap<Vec<u8>, Vec<u8>>,
+    run_deletes: RunDeletes,
     heap: BinaryHeap<Reverse<MergeHeapItem>>,
     drop_tombstones: bool,
     failed: bool,
+    /// Rows taken from the sources, including the ones not returned.
+    rows_read: u64,
+    /// Ends the iteration before a new key once this many rows were read.
+    row_limit: Option<u64>,
 }
 
 impl SstMergeIter {
+    /// The first key not merged, when [`Self::row_limit`] ended the iteration.
+    fn resume_key(&self) -> Option<&[u8]> {
+        self.heap.peek().map(|Reverse(next)| next.key.as_ref())
+    }
+
     pub(super) fn new(
         mem_entries: Vec<(Box<[u8]>, SstEntry)>,
         range_deletes: BTreeMap<Vec<u8>, Vec<u8>>,
-        ssts: &[Arc<SstMeta>],
+        runs: &[Arc<SstRun>],
         pool: &Arc<SstReaderPool>,
         start_key: Option<&[u8]>,
         fill_cache: bool,
         drop_tombstones: bool,
     ) -> Result<Self, StoreError> {
         let mut mem_iter = mem_entries.into_iter();
-        let mut sst_iters = Vec::with_capacity(ssts.len());
-        let mut heap = BinaryHeap::with_capacity(ssts.len() + 1);
+        let mut sst_iters = Vec::with_capacity(runs.len());
+        let mut heap = BinaryHeap::with_capacity(runs.len() + 1);
 
         if let Some((k, e)) = mem_iter.next() {
             heap.push(Reverse(MergeHeapItem {
@@ -1532,8 +2209,8 @@ impl SstMergeIter {
                 entry: e,
             }));
         }
-        for (i, sst) in ssts.iter().enumerate() {
-            let mut it = pool.iter_from(Arc::clone(sst), start_key, fill_cache)?;
+        for (i, run) in runs.iter().enumerate() {
+            let mut it = pool.iter_run(run, start_key, fill_cache);
             if let Some((k, e)) = it.next_entry()? {
                 heap.push(Reverse(MergeHeapItem {
                     key: k,
@@ -1548,9 +2225,12 @@ impl SstMergeIter {
             mem_entries: mem_iter,
             sst_iters,
             range_deletes,
+            run_deletes: RunDeletes::new(runs),
             heap,
             drop_tombstones,
             failed: false,
+            rows_read: 0,
+            row_limit: None,
         })
     }
 
@@ -1577,7 +2257,11 @@ impl SstMergeIter {
         if self.failed {
             return Ok(None);
         }
-        while let Some(Reverse(winner)) = self.heap.pop() {
+        while self.row_limit.is_none_or(|limit| self.rows_read < limit) {
+            let Some(Reverse(winner)) = self.heap.pop() else {
+                break;
+            };
+            self.rows_read += 1;
             if let Err(err) = self.refill(winner.rank) {
                 self.failed = true;
                 return Err(err);
@@ -1590,6 +2274,7 @@ impl SstMergeIter {
                 let Some(Reverse(dup)) = self.heap.pop() else {
                     break;
                 };
+                self.rows_read += 1;
                 if let Err(err) = self.refill(dup.rank) {
                     self.failed = true;
                     return Err(err);
@@ -1597,7 +2282,10 @@ impl SstMergeIter {
             }
             // SST entries (`rank > 0`) are shadowed by `range_deletes` unless `mem` (`rank == 0`)
             // re-inserted the key after the range delete.
-            if winner.rank > 0 && is_key_in_range_deletes(&self.range_deletes, &winner.key) {
+            if winner.rank > 0
+                && (is_key_in_range_deletes(&self.range_deletes, &winner.key)
+                    || self.run_deletes.hide(&winner.key, winner.rank))
+            {
                 continue;
             }
             if self.drop_tombstones && matches!(winner.entry, SstEntry::Tombstone) {
@@ -1624,20 +2312,18 @@ impl Iterator for SstMergeIter {
 /// Streams `iter` into one or more immutable, non-overlapping `idx-NNNNNN.sst` files
 /// (chunked at `SST_TARGET_FILE_BYTES`), allocating IDs from `next_sst_id`.
 ///
-/// Returns `(Vec<(SstMeta, Option<(u64, u64)>)>, created_filenames)` — on any error, caller can
-/// unlink all `created_filenames` cleanly.
+/// On any error the files created so far are unlinked.
 pub(super) fn write_chunked_ssts<I>(
     history_dir: &HistoryDirHandle,
     table_id: u8,
     next_sst_id: &mut u64,
     mut iter: I,
     target_file_bytes: u64,
-) -> Result<WrittenSstBatch, StoreError>
+) -> Result<WrittenSsts, StoreError>
 where
     I: Iterator<Item = Result<SstKeyEntry, StoreError>>,
 {
-    let mut created_files: Vec<String> = Vec::new();
-    let mut out: Vec<(SstMeta, SstFileIdentity)> = Vec::new();
+    let mut out = WrittenSsts::default();
     let mut current: Option<SstWriter> = None;
 
     let run: Result<(), StoreError> = (|| {
@@ -1648,37 +2334,39 @@ where
                 && w.approximate_bytes_written() >= target_file_bytes
                 && let Some(finished) = current.take()
             {
-                let (meta, _file, fid) = finished.finish()?;
-                out.push((meta, fid));
+                let (meta, fid, extents) = finished.finish()?;
+                out.files.push((meta, fid));
+                merge_extents(&mut out.seg_extents, extents);
             }
             if current.is_none() {
                 let sst_id = *next_sst_id;
                 *next_sst_id = sst_id
                     .checked_add(1)
                     .ok_or_else(|| StoreError::Custom("SST id overflow".to_string()))?;
-                created_files.push(sst_filename(sst_id));
                 current = Some(SstWriter::create(history_dir, sst_id, table_id)?);
+                out.names.push(sst_filename(sst_id));
             }
             if let Some(ref mut writer) = current {
                 writer.add(&key, &entry)?;
             }
         }
         if let Some(finished) = current.take() {
-            let (meta, _file, fid) = finished.finish()?;
-            out.push((meta, fid));
+            let (meta, fid, extents) = finished.finish()?;
+            out.files.push((meta, fid));
+            merge_extents(&mut out.seg_extents, extents);
         }
         Ok(())
     })();
 
     if let Err(err) = run {
         drop(current);
-        for fname in &created_files {
+        for fname in &out.names {
             let _ = history_dir.remove_file_if_present(fname);
         }
         return Err(err);
     }
 
-    Ok((out, created_files))
+    Ok(out)
 }
 
 #[inline]
@@ -1729,4 +2417,45 @@ fn read_slice<'a>(buf: &mut &'a [u8], len: usize) -> Result<&'a [u8], StoreError
     let (head, tail) = buf.split_at(len);
     *buf = tail;
     Ok(head)
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::as_conversions)]
+    use super::*;
+
+    #[test]
+    fn filters_find_every_key_and_few_others() {
+        let key = |n: u64| {
+            let mut key = [0u8; 32];
+            for (i, word) in key.chunks_mut(8).enumerate() {
+                let mixed = (n * 4 + i as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                word.copy_from_slice(&(mixed ^ (mixed >> 29)).to_le_bytes());
+            }
+            key
+        };
+        let keys = 40_000u64;
+        // Hashes, block numbers and short text keys, as the tables have them.
+        let kinds: [&dyn Fn(u64) -> Vec<u8>; 3] =
+            [&|n| key(n).to_vec(), &|n| n.to_le_bytes().to_vec(), &|n| {
+                format!("k{n}").into_bytes()
+            }];
+        for (kind, key) in kinds.into_iter().enumerate() {
+            let hashes: Vec<_> = (0..keys)
+                .map(|n| bloom_pair_hash(SST_VERSION, &key(n)))
+                .collect();
+            let (bits, hash_k) = BloomFilter::build(SST_VERSION, &hashes);
+            let filter = BloomFilter {
+                version: SST_VERSION,
+                bits: bits.into(),
+                hash_k,
+            };
+            assert!(hashes.iter().all(|&hash| filter.may_contain(hash)));
+            let wrong = (keys..11 * keys)
+                .filter(|&n| filter.may_contain(bloom_pair_hash(SST_VERSION, &key(n))))
+                .count();
+            // 0.05% in theory.
+            assert!(wrong < 400, "kind {kind}: {wrong} of {} keys", 10 * keys);
+        }
+    }
 }

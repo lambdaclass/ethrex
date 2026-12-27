@@ -63,11 +63,21 @@ pub enum CrashPoint {
     FlushedUptoBeforeWrite,
     /// `advance_flushed_upto`: written.
     FlushedUptoAfterWrite,
+    /// `canonical_staging::stage`: a batch of canonical rows above the head is staged but not
+    /// written.
+    CanonicalStageBeforeWrite,
+    /// `canonical_staging::stage`: that batch is written, the head has not moved.
+    CanonicalStageAfterWrite,
+    /// `canonical_staging::discard`: the deletion of a batch of rows above the head is staged but
+    /// not written.
+    CanonicalDiscardBeforeWrite,
+    /// `canonical_staging::discard`: that batch is written, the marker is still there.
+    CanonicalDiscardAfterWrite,
 }
 
 impl CrashPoint {
     /// Every point, in write-path order.
-    pub const ALL: [CrashPoint; 16] = [
+    pub const ALL: [CrashPoint; 20] = [
         CrashPoint::CheckpointBeforeWrite,
         CrashPoint::CheckpointAfterWrite,
         CrashPoint::BlockDataBeforeWrite,
@@ -84,6 +94,10 @@ impl CrashPoint {
         CrashPoint::AnchorAfterWrite,
         CrashPoint::FlushedUptoBeforeWrite,
         CrashPoint::FlushedUptoAfterWrite,
+        CrashPoint::CanonicalStageBeforeWrite,
+        CrashPoint::CanonicalStageAfterWrite,
+        CrashPoint::CanonicalDiscardBeforeWrite,
+        CrashPoint::CanonicalDiscardAfterWrite,
     ];
 
     /// The point's name, as used in reports and row names.
@@ -105,6 +119,10 @@ impl CrashPoint {
             CrashPoint::AnchorAfterWrite => "anchor-after-write",
             CrashPoint::FlushedUptoBeforeWrite => "flushed-upto-before-write",
             CrashPoint::FlushedUptoAfterWrite => "flushed-upto-after-write",
+            CrashPoint::CanonicalStageBeforeWrite => "canonical-stage-before-write",
+            CrashPoint::CanonicalStageAfterWrite => "canonical-stage-after-write",
+            CrashPoint::CanonicalDiscardBeforeWrite => "canonical-discard-before-write",
+            CrashPoint::CanonicalDiscardAfterWrite => "canonical-discard-after-write",
         }
     }
 
