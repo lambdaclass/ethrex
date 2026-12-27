@@ -490,6 +490,8 @@ pub(crate) struct Bench<'a> {
     state: ReplayedVmDatabase<StoreVmDatabase>,
     head: u64,
     next: BlockHeader,
+    /// It has changes that are in no block yet.
+    ahead: bool,
 }
 
 type Overrides = BTreeMap<Address, StateOverride>;
@@ -510,6 +512,7 @@ impl<'a> Bench<'a> {
         next.timestamp = time.unwrap_or(next.timestamp);
         let state = pinned(&engine.store, head)?;
         Ok(Self {
+            ahead: !changes.is_empty(),
             engine,
             state: ReplayedVmDatabase::new(state, changes),
             head: head.number,
@@ -667,6 +670,10 @@ impl<'a> Bench<'a> {
                 && output.len() == 32
                 && U256::from_big_endian(&output) == marker
             {
+                // Transactions that never land must not decide where to look later.
+                if self.ahead {
+                    return Ok(slot);
+                }
                 if slots.len() >= MAX_SLOTS {
                     slots.clear();
                 }

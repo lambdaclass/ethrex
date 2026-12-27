@@ -13,15 +13,15 @@ use ethrex_blockchain::{
 use ethrex_common::{
     Address, H256, U256,
     types::{
-        AccountUpdate, BlockHeader, EIP1559Transaction, GenericTransaction, Genesis,
+        AccountUpdate, Block, BlockHeader, EIP1559Transaction, GenericTransaction, Genesis,
         GenesisAccount, Log, MempoolTransaction, Transaction, TxKind,
     },
     utils::keccak,
 };
 use ethrex_crypto::{Crypto, NativeCrypto};
 use ethrex_quote_engine::{
-    Ahead, AheadError, Exchange, Feed, Kind, Lacks, MAKERS, MakerPrices, Order, Pool, QuoteEngine,
-    SWAP_GAS, Snapshot, State, Update, router,
+    Ahead, AheadError, BuildingQuotes, Exchange, Feed, Kind, Lacks, MAKERS, MakerPrices, Order,
+    Pool, QuoteEngine, SWAP_GAS, Snapshot, State, Update, router,
     stream::{self, Book},
 };
 use ethrex_storage::{EngineType, Store, backend::ethrexdb_hybrid::EthrexDbHybridBackend};
@@ -396,11 +396,18 @@ impl Chain {
 
     /// The block after `parent` with these transactions, by the node's own builder.
     fn build(&self, parent: &BlockHeader, txs: Vec<Transaction>) -> PayloadBuildResult {
+        self.blockchain
+            .build_payload_with_transactions(self.template(parent, 0), txs)
+            .unwrap()
+    }
+
+    /// What the consensus client asks for: a block after `parent`. `random` tells them apart.
+    fn template(&self, parent: &BlockHeader, random: u64) -> Block {
         let args = BuildPayloadArgs {
             parent: parent.hash(),
             timestamp: parent.timestamp + 12,
             fee_recipient: Address::repeat_byte(0xcb),
-            random: H256::zero(),
+            random: H256::from_low_u64_be(random),
             withdrawals: Some(vec![]),
             beacon_root: Some(H256::zero()),
             slot_number: None,
@@ -408,10 +415,7 @@ impl Chain {
             elasticity_multiplier: 2,
             gas_ceil: 30_000_000,
         };
-        let payload = create_payload(&args, &self.store, Bytes::new()).unwrap();
-        self.blockchain
-            .build_payload_with_transactions(payload, txs)
-            .unwrap()
+        create_payload(&args, &self.store, Bytes::new()).unwrap()
     }
 
     /// Makes a block the canonical head, as the consensus client would.
@@ -1265,6 +1269,11 @@ async fn curve_quotes_follow_the_chain() {
     let mut compared = 0;
     for (name, calls, read) in steps {
         let ahead = ahead_of(&chain, &engine, &head, &calls);
+        // In a block that comes much later the amplification is at rest. That block is never
+        // proposed, so the engine must still see to it that the pool moves with time.
+        let mut late = chain.build(&head, Vec::new());
+        late.payload.header.timestamp += 100_000;
+        engine.after_block(&late).unwrap();
         head = chain.block(&head, &calls).await;
         chain.commit(&head).await;
         let t = Instant::now();
@@ -3424,4 +3433,333 @@ async fn latency() {
         });
     });
     drop(context);
+}
+
+/// Waits for something that another task does.
+async fn eventually<T>(what: &str, mut look: impl FnMut() -> Option<T>) -> T {
+    let started = Instant::now();
+    loop {
+        if let Some(found) = look() {
+            return found;
+        }
+        assert!(started.elapsed() < Duration::from_secs(10), "never: {what}");
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+}
+
+/// Leaves a transaction for the node's builder.
+fn wait_in(blockchain: &Blockchain, transaction: Transaction) {
+    let hash = transaction.hash(&NativeCrypto);
+    let transaction = MempoolTransaction::new(transaction, sender());
+    blockchain
+        .mempool
+        .add_transaction(hash, sender(), transaction, None, None)
+        .unwrap();
+}
+
+/// The node's own build loop feeds the quotes on the block being built, and nobody outside can
+/// tell: every answer and every subscription goes by the last block of the chain.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_the_node_sees_the_block_being_built() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = Chain::new(dir.path(), genesis()).await;
+    let genesis = chain.store.get_block_header(0).unwrap().unwrap();
+    let pairs = [(address(WETH), address(USDC))];
+    let engine = Arc::new(QuoteEngine::new(chain.store.clone(), &pairs));
+    engine.update().unwrap();
+
+    // As in `cmd/ethrex`: the node takes the feed before it serves anybody.
+    let feed = chain.blockchain.follow_built_blocks().unwrap();
+    let building = Arc::new(BuildingQuotes::new(Arc::clone(&engine)));
+    let stop = tokio_util::sync::CancellationToken::new();
+    let following = tokio::spawn(Arc::clone(&building).run(feed, stop.clone()));
+
+    // What the RPC server has.
+    let guard = ethrex_rpc::test_utils::context_without_p2p(chain.store.clone());
+    let mut context = (*guard).clone();
+    context.blockchain = Arc::clone(&chain.blockchain);
+    context.blockchain.set_synced();
+    context.quotes = Some(Arc::clone(&engine));
+    let subscriptions = ethrex_rpc::SubscriptionManager::spawn(chain.store.clone());
+    context.ws = Some(ethrex_rpc::WebSocketConfig {
+        addr: ([127, 0, 0, 1], 0).into(),
+        subscription_manager: subscriptions,
+    });
+    assert!(context.blockchain.follow_built_blocks().is_none());
+
+    let request = |method: &str, params: Value| -> ethrex_rpc::utils::RpcRequest {
+        serde_json::from_value(serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": method, "params": params,
+        }))
+        .unwrap()
+    };
+    let trade = serde_json::json!({
+        "tokenIn": address(WETH), "tokenOut": address(USDC), "amountIn": format!("{E18:#x}"),
+    });
+    let mut signed = trade.clone();
+    signed["sender"] = serde_json::json!(sender());
+    let methods = [
+        ("quote_exactInput", serde_json::json!([trade])),
+        ("quote_route", serde_json::json!([trade])),
+        ("quote_swap", serde_json::json!([signed])),
+        ("quote_pools", serde_json::json!([])),
+    ];
+    let answers = || async {
+        let mut answers = Vec::new();
+        for (method, params) in &methods {
+            let request = request(method, params.clone());
+            let answer = ethrex_rpc::map_http_requests(&request, context.clone()).await;
+            answers.push(answer.unwrap_or_else(|e| panic!("{method}: {e:?}")));
+        }
+        answers
+    };
+    let (told, mut heard) = tokio::sync::mpsc::channel::<String>(64);
+    let mut ids = Vec::new();
+    for params in [
+        serde_json::json!(["quoteRoute", trade]),
+        serde_json::json!(["quotePools"]),
+    ] {
+        let request = request("eth_subscribe", params);
+        ethrex_rpc::handle_eth_subscribe(&request, &context, &told, &mut ids)
+            .await
+            .unwrap();
+    }
+    // Both start with how things are.
+    let quiet = Duration::from_millis(300);
+    let mut first = 0;
+    while let Ok(Some(_)) = tokio::time::timeout(quiet, heard.recv()).await {
+        first += 1;
+    }
+    assert!(first >= 2, "{first} messages");
+    let before = answers().await;
+    let confirmed = engine.snapshot().unwrap();
+
+    // The first block is ready at once, and a later transaction makes a better one.
+    wait_in(
+        &chain.blockchain,
+        chain.sign(0, V3_LOW, &swap(false, 400 * E18)),
+    );
+    let blockchain = Arc::clone(&chain.blockchain);
+    blockchain
+        .initiate_payload_build(chain.template(&genesis, 1), 1)
+        .await
+        .unwrap();
+    let with = |many| {
+        let latest = building.latest();
+        latest.filter(|latest| latest.ahead.transactions == many)
+    };
+    eventually("the first block", || with(1)).await;
+    wait_in(
+        &chain.blockchain,
+        chain.sign(1, V3_MID, &swap(false, 400 * E18)),
+    );
+    let latest = eventually("a better block", || with(2)).await;
+
+    let built = chain.blockchain.get_payload(1).await.unwrap();
+    assert_eq!(latest.block, built.payload.header.hash());
+    let again = engine.after_block(&built).unwrap();
+    assert_eq!(
+        pools(&latest.ahead.snapshot, true),
+        pools(&again.snapshot, true)
+    );
+    assert_ne!(
+        pools(&latest.ahead.snapshot, true),
+        pools(&confirmed, true),
+        "the block moves prices, or this test shows nothing"
+    );
+    // Too much to sell only in pools that the block leaves alone.
+    let order = sell_weth(2_000 * E18);
+    let inside = engine.swap_after(&order, &latest.ahead).unwrap();
+    assert_eq!(inside.amount_out, inside.route.amount_out);
+    assert!(inside.amount_out < engine.swap(&order).unwrap().amount_out);
+
+    // Nobody outside is any the wiser.
+    assert!(Arc::ptr_eq(&confirmed, &engine.snapshot().unwrap()));
+    assert_eq!(answers().await, before);
+    let heard_now = tokio::time::timeout(quiet, heard.recv()).await;
+    assert!(heard_now.is_err(), "{heard_now:?}");
+    for method in ["quote_building", "quote_afterBlock", "quote_latest"] {
+        let request = request(method, serde_json::json!([trade]));
+        let answer = ethrex_rpc::map_http_requests(&request, context.clone()).await;
+        assert!(
+            matches!(answer, Err(ethrex_rpc::RpcErr::MethodNotFound(_))),
+            "{method}: {answer:?}"
+        );
+    }
+    for wanted in ["building", "after_block"] {
+        let mut asked = trade.clone();
+        asked["after"] = serde_json::json!(wanted);
+        let request = request("quote_route", serde_json::json!([asked]));
+        let answer = ethrex_rpc::map_http_requests(&request, context.clone()).await;
+        assert!(answer.is_err(), "{wanted}: {answer:?}");
+        let request = request_subscription(wanted);
+        let subscribed =
+            ethrex_rpc::handle_eth_subscribe(&request, &context, &told, &mut ids).await;
+        assert!(subscribed.is_err(), "{wanted}");
+    }
+
+    // Once it is in the chain everybody hears. The next block is built before the engine knows,
+    // and quoted when it does.
+    let block = built.payload;
+    let head = block.header.clone();
+    let importing = Arc::clone(&chain.blockchain);
+    tokio::task::spawn_blocking(move || importing.add_block_pipeline(block, None))
+        .await
+        .unwrap()
+        .unwrap();
+    chain.commit(&head).await;
+    let blockchain = Arc::clone(&chain.blockchain);
+    blockchain
+        .initiate_payload_build(chain.template(&head, 2), 2)
+        .await
+        .unwrap();
+    eventually("the old quotes are gone", || {
+        building.latest().is_none().then_some(())
+    })
+    .await;
+    engine.update().unwrap();
+    let next = eventually("quotes on the next block", || building.latest()).await;
+    assert_eq!(next.ahead.snapshot.hash, head.hash());
+    let heard_now = tokio::time::timeout(quiet, heard.recv()).await;
+    assert!(heard_now.is_ok(), "the subscriptions were alive all along");
+    assert_ne!(answers().await, before);
+
+    stop.cancel();
+    following.await.unwrap();
+}
+
+fn request_subscription(name: &str) -> ethrex_rpc::utils::RpcRequest {
+    serde_json::from_value(serde_json::json!({
+        "jsonrpc": "2.0", "id": 1, "method": "eth_subscribe", "params": [name],
+    }))
+    .unwrap()
+}
+
+/// No server names what gives quotes on the block being built. This is what stops somebody who
+/// adds a method later, as the test above only knows today's.
+#[test]
+fn no_server_uses_the_block_being_built() {
+    fn sources(at: &Path, found: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(at).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                sources(&path, found);
+            } else if path.extension().is_some_and(|kind| kind == "rs") {
+                found.push(path);
+            }
+        }
+    }
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let mut files = Vec::new();
+    for servers in [
+        "crates/networking",
+        "crates/l2",
+        "cmd",
+        "tooling/rpc-replica",
+    ] {
+        sources(&root.join(servers), &mut files);
+    }
+    assert!(files.len() > 100, "{} files", files.len());
+    let mut uses = Vec::new();
+    for file in files {
+        let text = std::fs::read_to_string(&file).unwrap();
+        for name in ["BuildingQuotes", "follow_built_blocks", ".after_block("] {
+            if text.contains(name) {
+                uses.push((file.strip_prefix(&root).unwrap().to_owned(), name));
+            }
+        }
+    }
+    // The node itself, which starts them.
+    let node = Path::new("cmd/ethrex/initializers.rs").to_owned();
+    assert_eq!(
+        uses,
+        [
+            (node.clone(), "BuildingQuotes"),
+            (node, "follow_built_blocks")
+        ]
+    );
+}
+
+/// What quoting costs the builder: the same blocks from two builders on one store, of which one
+/// is followed. Run it as `latency`.
+#[ignore = "a benchmark"]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn building_costs() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = Chain::new(dir.path(), genesis()).await;
+    let head = chain.store.get_block_header(0).unwrap().unwrap();
+    let pairs = [(address(WETH), address(USDC))];
+    let engine = Arc::new(QuoteEngine::new(chain.store.clone(), &pairs));
+    engine.update().unwrap();
+    let builders = [false, true].map(|_| {
+        let builder = Arc::new(Blockchain::default_with_store(chain.store.clone()));
+        for nonce in 0..50 {
+            let swap = swap(false, 5 * E18);
+            wait_in(&builder, chain.sign_with_gas(nonce, V3_LOW, &swap, 400_000));
+        }
+        builder
+    });
+    let building = Arc::new(BuildingQuotes::new(Arc::clone(&engine)));
+    let stop = tokio_util::sync::CancellationToken::new();
+    let feed = builders[1].follow_built_blocks().unwrap();
+    let following = tokio::spawn(Arc::clone(&building).run(feed, stop.clone()));
+
+    let mut random = 0;
+    let mut quoted: Vec<Duration> = Vec::new();
+    println!("BUILDING,pause,builder,step,p50_us,p90_us,p99_us");
+    for pause in [true, false] {
+        // The time to start a build and to fetch the block, for each builder.
+        let mut took: [[Vec<Duration>; 2]; 2] = Default::default();
+        for round in 0..60 {
+            for followed in if round % 2 == 0 { [0, 1] } else { [1, 0] } {
+                // Without a pause a run of blocks keeps the follower busy while the next is built.
+                for i in 0..10 {
+                    random += 1;
+                    let template = chain.template(&head, random);
+                    let builder = Arc::clone(&builders[followed]);
+                    let t = Instant::now();
+                    builder
+                        .initiate_payload_build(template, random)
+                        .await
+                        .unwrap();
+                    let started = t.elapsed();
+                    let ready = Instant::now();
+                    let built = builders[followed].get_payload(random).await.unwrap();
+                    let fetched = ready.elapsed();
+                    assert_eq!(built.payload.body.transactions.len(), 50);
+                    if i > 0 {
+                        took[followed][0].push(started);
+                        took[followed][1].push(fetched);
+                    }
+                    if pause {
+                        if followed == 1 {
+                            let hash = built.payload.header.hash();
+                            while building.latest().is_none_or(|latest| latest.block != hash) {
+                                assert!(ready.elapsed() < Duration::from_secs(5));
+                                tokio::task::yield_now().await;
+                            }
+                            quoted.push(ready.elapsed());
+                        }
+                        tokio::time::sleep(Duration::from_millis(2)).await;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+        for (builder, took) in ["alone", "followed"].iter().zip(&mut took) {
+            for (step, took) in ["start", "fetch"].iter().zip(took) {
+                print_shares(&format!("BUILDING,{pause},{builder},{step}"), took);
+            }
+        }
+    }
+    print_shares("BUILDING,true,followed,quotes ready after", &mut quoted);
+    stop.cancel();
+    following.await.unwrap();
+}
+
+fn print_shares(name: &str, took: &mut [Duration]) {
+    took.sort_unstable();
+    let at =
+        |share: usize| took[(took.len() * share / 100).min(took.len() - 1)].as_secs_f64() * 1e6;
+    println!("{name},{:.2},{:.2},{:.2}", at(50), at(90), at(99));
 }

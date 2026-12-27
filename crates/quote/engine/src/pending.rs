@@ -106,6 +106,9 @@ impl QuoteEngine {
     /// After a block that the node has built on the head and nobody has proposed yet, as if a swap
     /// were added at its end. Runs none of its transactions: the builder kept their logs and what
     /// they changed.
+    ///
+    /// It tells what is in the block, so it must not be served outside the node. Code that wants
+    /// it all the time has [`crate::BuildingQuotes`].
     pub fn after_block(&self, built: &PayloadBuildResult) -> Result<Ahead, AheadError> {
         let mut known = self.known.lock().unwrap_or_else(|e| e.into_inner());
         let old = self.snapshot().ok_or(AheadError::NotReady)?;
@@ -223,7 +226,11 @@ impl QuoteEngine {
         if let Some(time) = time {
             asked = asked.at(time);
         }
+        // Following a Curve pool also notes whether it still moves with time. That has to come
+        // from the chain alone, or the engine would stop reading a pool that still does.
+        let sources = known.curve.sources.clone();
         let followed = self.follow(&old.pools, &blocks, &view, &mut asked, known);
+        known.curve.sources = sources;
         let (pools, _) = followed?;
         Ok(Ahead {
             snapshot: Arc::new(Snapshot::new(old.number, old.hash, pools, &self.core)),

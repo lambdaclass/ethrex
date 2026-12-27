@@ -20,6 +20,7 @@
 
 mod ask;
 mod asked;
+mod building;
 mod convert;
 mod curve;
 mod feed;
@@ -36,6 +37,7 @@ use arc_swap::ArcSwapOption;
 use ask::{NextBlock, next_header};
 pub use asked::CORE;
 use asked::{Asked, Pairs};
+pub use building::{Building, BuildingQuotes};
 use bytes::Bytes;
 pub use convert::Converter;
 use ethrex_blockchain::vm::StoreVmDatabase;
