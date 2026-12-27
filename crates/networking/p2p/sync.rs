@@ -869,6 +869,30 @@ pub(crate) fn snap_cycle_barrier(datadir: &Path) -> Arc<tokio::sync::RwLock<()>>
     )
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    /// Lets the first pivot expire before bulk storage starts on it.
+    pub(crate) static BULK_STORAGE_DELAY: std::time::Duration;
+}
+
+/// Kills the process with SIGKILL when a crash-recovery test asked for it at this `point`.
+#[cfg(test)]
+pub(crate) fn crash_point(point: &str) {
+    if std::env::var("ETHREX_SNAP_CRASH_POINT").is_ok_and(|armed| armed == point) {
+        let pid = std::process::id().to_string();
+        let _ = std::process::Command::new("kill")
+            .args(["-KILL", &pid])
+            .status();
+        loop {
+            std::thread::park();
+        }
+    }
+}
+
+#[cfg(not(test))]
+#[inline(always)]
+pub(crate) fn crash_point(_point: &str) {}
+
 type SnapCycleGuard = Arc<tokio::sync::OwnedRwLockReadGuard<()>>;
 
 tokio::task_local! {

@@ -26,8 +26,8 @@ use ethrex_common::{
     Address, H256, U256,
     constants::{EMPTY_KECCAK_HASH, EMPTY_TRIE_HASH},
     types::{
-        AccountState, Block, BlockHeader, EIP1559Transaction, Genesis, GenesisAccount, Transaction,
-        TxKind,
+        AccountInfo, AccountState, AccountUpdate, Block, BlockHeader, EIP1559Transaction, Genesis,
+        GenesisAccount, Transaction, TxKind,
     },
     utils::keccak,
 };
@@ -7916,6 +7916,756 @@ async fn background_v6_build_reads_uncompacted_runs_of_a_live_shard() {
     .expect("finish");
     assert_eq!(staged.computed_root(), root);
     assert_eq!(stats.dirty_rebuilt_shards, 0);
+}
+
+/// After the last storage slot, workers build every idle byte-shard while healing goes on. A shard
+/// healing touches meanwhile, before or after it was built, must be rebuilt, and one held back must
+/// be built at the end.
+#[tokio::test]
+async fn background_v6_drain_builds_idle_shards_and_rebuilds_healed_ones() {
+    use super::flat_staging::{
+        ACCOUNT_HASH_CACHE_DEPTH, SnapFlatStaging, StreamingV6BulkCoordinator,
+    };
+    use crate::sync::snap_cycle_barrier;
+
+    const HELD_BACK: u8 = 0x42;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store =
+        Store::new(dir.path().join("db"), EngineType::EthrexDbHybrid).expect("open EthrexDB store");
+    let staging = Arc::new(SnapFlatStaging::open_fresh(dir.path().join("staging")).expect("open"));
+
+    let slot = keccak(b"slot");
+    let value = U256::from(7);
+    let mut trie = ethrex_trie::Trie::new_temp();
+    trie.insert(
+        slot.as_bytes().to_vec(),
+        ethrex_rlp::encode::RLPEncode::encode_to_vec(&value),
+    )
+    .expect("insert slot");
+    let storage_root = trie.hash_no_commit(&ethrex_crypto::NativeCrypto);
+    let account_of = |byte_shard: u8| {
+        let mut key = keccak([byte_shard]);
+        key.0[0] = byte_shard;
+        key
+    };
+    for byte_shard in 0..=u8::MAX {
+        let top_shard = usize::from(byte_shard >> 4);
+        let account = account_of(byte_shard);
+        let state = AccountState {
+            nonce: 1,
+            balance: U256::one(),
+            storage_root,
+            code_hash: *ethrex_common::constants::EMPTY_KECCAK_HASH,
+        };
+        staging
+            .write_account_batch(top_shard, vec![(account, state)])
+            .expect("write account");
+        staging
+            .write_storage_batch(top_shard, vec![(account, slot, value)])
+            .expect("write slot");
+    }
+    let (root, _) = staging
+        .build_account_hash_index(ACCOUNT_HASH_CACHE_DEPTH)
+        .expect("root");
+
+    let guard = Arc::new(snap_cycle_barrier(dir.path()).read_owned().await);
+    let mut coord =
+        StreamingV6BulkCoordinator::try_open(store.clone(), staging.clone(), root, guard)
+            .expect("try_open")
+            .expect("Some");
+    if !coord.is_background_active() {
+        return; // Too few file descriptors for background workers.
+    }
+    let idle: Vec<u8> = (0..=u8::MAX).filter(|&b| b != HELD_BACK).collect();
+    coord.build_rest_in_background(&idle);
+    assert!(coord.is_draining());
+
+    // Healing writes to some of them while they are queued, building or built.
+    for byte_shard in [0x00u8, 0x7f, 0xff] {
+        staging
+            .write_storage_batch(
+                usize::from(byte_shard >> 4),
+                vec![(account_of(byte_shard), slot, value)],
+            )
+            .expect("heal slot");
+    }
+    // A new cycle waits for the workers only, not for the coordinator.
+    let next_cycle = snap_cycle_barrier(dir.path()).write_owned();
+    drop(
+        tokio::time::timeout(Duration::from_secs(30), next_cycle)
+            .await
+            .expect("workers exit once the queue is empty"),
+    );
+
+    let (staged, stats) = tokio::task::spawn_blocking(move || {
+        coord.finish_with_stats(100, keccak(b"drained"), root, None)
+    })
+    .await
+    .expect("join")
+    .expect("finish");
+    assert_eq!(staged.computed_root(), root);
+    assert!(!stats.reset_session);
+    assert!(
+        (1..=4).contains(&stats.burst_shards),
+        "{}",
+        stats.burst_shards
+    );
+    assert_eq!(stats.pre_built_shards + stats.burst_shards, 256);
+}
+
+/// A chain whose state changes above the first pivot, served by loopback peers.
+struct RotatingChain {
+    genesis: Genesis,
+    server_store: Store,
+    /// Old enough for the proactive refresh that precedes bulk storage.
+    first_pivot: BlockHeader,
+    /// `PIVOT_DISTANCE` below the forkchoice head, where a refresh lands.
+    second_pivot: BlockHeader,
+    forkchoice_head: H256,
+}
+
+impl RotatingChain {
+    const FIRST_PIVOT: u64 = 10;
+    const SECOND_PIVOT: u64 = 15;
+    const HEAD: u64 = Self::SECOND_PIVOT + crate::snap::constants::PIVOT_DISTANCE;
+
+    /// Deterministic for a given `now`, so that a restarted process sees the same chain. The first
+    /// pivot is `first_pivot_age` seconds old then.
+    async fn new(now: u64, first_pivot_age: u64) -> Self {
+        let genesis = load_l1_genesis_clean();
+        let mut server_store = Store::new("", EngineType::InMemory).expect("server store");
+        server_store
+            .add_initial_state(genesis.clone())
+            .await
+            .expect("server genesis");
+
+        let contract = |seed: u64, slots: u64| GenesisAccount {
+            balance: U256::from(10_000 + seed),
+            nonce: seed,
+            code: vec![
+                0x60,
+                u8::try_from(seed % 251).unwrap(),
+                0x60,
+                0x00,
+                0x55,
+                0x00,
+            ]
+            .into(),
+            storage: (1..=slots)
+                .map(|slot| (U256::from(slot), U256::from(seed * 100_000 + slot)))
+                .collect(),
+        };
+        let address = |seed: u64| Address::from_low_u64_be(0xc000 + seed);
+        let mut alloc: BTreeMap<Address, GenesisAccount> = (1..=96)
+            .map(|seed| (address(seed), contract(seed, 8)))
+            .collect();
+        // Served in several ranges.
+        alloc.insert(address(100), contract(100, 6_000));
+        let first_root = server_store
+            .setup_genesis_state_trie(alloc)
+            .await
+            .expect("first state");
+
+        // Changed, emptied, deleted and created contracts, and a change in the large one. Seeding a
+        // second state would replace the first, so it is added as the updates of a block.
+        let storage = |slots: &[(u64, u64)]| {
+            slots
+                .iter()
+                .map(|&(slot, value)| (H256::from_low_u64_be(slot), U256::from(value)))
+                .collect()
+        };
+        let created = contract(101, 8);
+        let created_code =
+            ethrex_common::types::Code::from_bytecode(created.code.clone(), &NativeCrypto);
+        let updates = [
+            AccountUpdate {
+                added_storage: storage(&[(1, 77), (9, 99)]),
+                ..AccountUpdate::new(address(1))
+            },
+            AccountUpdate {
+                added_storage: storage(&[1, 2, 3, 4, 5, 6, 7, 8].map(|slot| (slot, 0))),
+                ..AccountUpdate::new(address(2))
+            },
+            AccountUpdate::removed(address(3)),
+            AccountUpdate {
+                info: Some(AccountInfo {
+                    code_hash: created_code.hash,
+                    balance: created.balance,
+                    nonce: created.nonce,
+                }),
+                code: Some(created_code),
+                added_storage: created
+                    .storage
+                    .iter()
+                    .map(|(slot, value)| (H256(slot.to_big_endian()), *value))
+                    .collect(),
+                ..AccountUpdate::new(address(101))
+            },
+            AccountUpdate {
+                added_storage: storage(&[(3_000, 7), (5_999, 0)]),
+                ..AccountUpdate::new(address(100))
+            },
+        ];
+
+        let mut parent = genesis.get_block();
+        let mut headers = Vec::new();
+        let mut canonical = Vec::new();
+        let mut second_root = None;
+        for number in 1..=Self::HEAD {
+            let mut block = genesis.get_block();
+            block.header.parent_hash = parent.hash();
+            block.header.number = number;
+            block.header.timestamp = if number <= Self::FIRST_PIVOT {
+                now - first_pivot_age - (Self::FIRST_PIVOT - number) * 12
+            } else {
+                now - (Self::HEAD - number) * 8
+            };
+            let applied = (number == Self::FIRST_PIVOT + 1).then(|| {
+                server_store
+                    .apply_account_updates_batch(parent.hash(), &updates)
+                    .expect("apply updates")
+                    .expect("first state")
+            });
+            if let Some(applied) = &applied {
+                second_root = Some(applied.state_trie_hash);
+            }
+            block.header.state_root = second_root.unwrap_or(first_root);
+            block.header.hash = Default::default();
+            canonical.push((number, block.hash()));
+            headers.push(block.header.clone());
+            match applied {
+                Some(applied) => server_store
+                    .store_block_updates(ethrex_storage::UpdateBatch {
+                        account_updates: applied.state_updates,
+                        storage_updates: applied.storage_updates,
+                        wiped_storages: applied.wiped_storages,
+                        receipts: vec![(block.hash(), vec![])],
+                        blocks: vec![block.clone()],
+                        code_updates: applied.code_updates,
+                        commit_depth: None,
+                        wait_for_flush: false,
+                    })
+                    .expect("store second state"),
+                None => server_store
+                    .add_block(block.clone())
+                    .await
+                    .expect("add block"),
+            }
+            parent = block;
+        }
+        let forkchoice_head = parent.hash();
+        server_store
+            .forkchoice_update(canonical, Self::HEAD, forkchoice_head, None, None)
+            .await
+            .expect("server forkchoice");
+        assert_ne!(second_root, Some(first_root));
+        let header = |number: u64| headers[usize::try_from(number).unwrap() - 1].clone();
+        Self {
+            genesis,
+            server_store,
+            first_pivot: header(Self::FIRST_PIVOT),
+            second_pivot: header(Self::SECOND_PIVOT),
+            forkchoice_head,
+        }
+    }
+
+    async fn open_client(&self, datadir: &Path) -> Store {
+        std::fs::create_dir_all(datadir).expect("datadir");
+        let mut store = open_hybrid_store(&datadir.join("db"));
+        store
+            .add_initial_state(self.genesis.clone())
+            .await
+            .expect("client genesis");
+        store
+    }
+
+    /// Runs one snap sync cycle that starts on the first pivot. Pivot refreshes find the
+    /// forkchoice head once `head_known_after` has passed.
+    async fn sync(
+        &self,
+        store: &Store,
+        datadir: &Path,
+        head_known_after: Duration,
+    ) -> Result<(), SyncError> {
+        let mut servers = Vec::new();
+        let mut nodes = Vec::new();
+        for key in 101u8..=104 {
+            let server = p2p_context(key, self.server_store.clone());
+            server.blockchain.set_synced();
+            nodes.push(server.local_node.clone());
+            servers.push(tokio::spawn(serve_p2p_requests(server)));
+        }
+        let client = p2p_context(110, store.clone());
+        client.blockchain.set_state_sync_needs_trie_nodes(true);
+        let initiator = RLPxInitiator::spawn(client.clone());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        for node in nodes {
+            initiator.initiate(node).expect("dial");
+        }
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while client.table.peer_count().await.expect("peer count") < 4 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("connect");
+
+        let mut peers = PeerHandler::new(client.table.clone(), initiator);
+        let known_head = Arc::clone(&peers.latest_fcu_head);
+        *known_head.lock().await = if head_known_after.is_zero() {
+            self.forkchoice_head
+        } else {
+            H256::repeat_byte(0xee)
+        };
+        let forkchoice_head = self.forkchoice_head;
+        let reveal_head = tokio::spawn(async move {
+            tokio::time::sleep(head_known_after).await;
+            *known_head.lock().await = forkchoice_head;
+        });
+        let diagnostics = Arc::new(RwLock::new(SyncDiagnostics::default()));
+        let result = tokio::time::timeout(
+            Duration::from_secs(90),
+            super::snap_sync::run_overlapped_snap_cycle_toward(
+                &mut peers,
+                client.blockchain.clone(),
+                self.first_pivot.clone(),
+                self.forkchoice_head,
+                store,
+                datadir,
+                &diagnostics,
+            ),
+        )
+        .await;
+        reveal_head.abort();
+        for server in servers {
+            server.abort();
+        }
+        match result {
+            Ok(Ok(published)) => {
+                assert!(published, "the pivot was not published");
+                Ok(())
+            }
+            Ok(Err(err)) => Err(err),
+            Err(_) => panic!("sync timed out: {:?}", diagnostics.read().await),
+        }
+    }
+
+    /// The store holds exactly the second pivot: its chain, state, bytecodes and body.
+    async fn assert_synced(&self, store: &Store) {
+        let pivot = &self.second_pivot;
+        assert_eq!(store.get_latest_block_number().unwrap(), pivot.number);
+        for number in 1..=pivot.number {
+            assert_eq!(
+                store.get_canonical_block_hash(number).await.unwrap(),
+                self.server_store
+                    .get_canonical_block_hash(number)
+                    .await
+                    .unwrap(),
+                "canonical block {number}"
+            );
+        }
+        assert_eq!(
+            store.verify_inline_merkle_v2().expect("verify state"),
+            Some(pivot.state_root)
+        );
+        assert!(snap_sync::validate_bytecodes(
+            store.clone(),
+            pivot.state_root
+        ));
+        assert!(
+            store
+                .get_block_body_by_hash(pivot.hash())
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
+}
+
+/// The pivot moves while bytecodes are being persisted in the background, to a state where
+/// contracts that were already downloaded changed, vanished or lost their storage.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pivot_rotation_replaces_storage_downloaded_for_the_previous_pivot() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let chain = RotatingChain::new(current_unix_time(), 600).await;
+    let store = chain.open_client(dir.path()).await;
+    chain
+        .sync(&store, dir.path(), Duration::ZERO)
+        .await
+        .expect("sync");
+    chain.assert_synced(&store).await;
+}
+
+/// The refresh before bulk storage fails because no peer knows the forkchoice head yet. The pivot
+/// then expires, and the next refresh has to succeed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn expired_pivot_is_replaced_after_a_failed_proactive_refresh() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let window =
+        *crate::snap::constants::SNAP_LIMIT as u64 * *crate::snap::constants::SECONDS_PER_BLOCK;
+    // The refresh gives up at the latest 5 seconds before the pivot expires.
+    let chain = RotatingChain::new(current_unix_time(), window - 9).await;
+    let store = chain.open_client(dir.path()).await;
+    super::BULK_STORAGE_DELAY
+        .scope(
+            Duration::from_secs(10),
+            chain.sync(&store, dir.path(), Duration::from_secs(5)),
+        )
+        .await
+        .expect("sync");
+    chain.assert_synced(&store).await;
+}
+
+/// Kills a syncing process with SIGKILL at each boundary of the snap sync, then syncs again in the
+/// same datadir. No state may be live before activation, and the result must be complete.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sigkill_at_snap_sync_boundaries_recovers() {
+    use std::os::unix::process::ExitStatusExt;
+
+    const POINT: &str = "ETHREX_SNAP_CRASH_POINT";
+    const DATADIR: &str = "ETHREX_SNAP_CRASH_DIR";
+    const NOW: &str = "ETHREX_SNAP_CRASH_NOW";
+    // Between the activation of the new state and the canonical commit, in the storage crate.
+    const BEFORE_CANONICAL_COMMIT: &str = "before_canonical_commit";
+
+    if let Ok(point) = std::env::var(POINT) {
+        let datadir = std::path::PathBuf::from(std::env::var(DATADIR).unwrap());
+        let now = std::env::var(NOW).unwrap().parse().unwrap();
+        let chain = RotatingChain::new(now, 600).await;
+        let store = chain.open_client(&datadir).await;
+        if point == BEFORE_CANONICAL_COMMIT {
+            ethrex_storage::failpoint::arm(
+                ethrex_storage::failpoint::CrashPoint::ForkchoiceBeforeWrite,
+                ethrex_storage::failpoint::Trigger::Nth(1),
+                None,
+            );
+        }
+        let result = chain.sync(&store, &datadir, Duration::ZERO).await;
+        panic!("{point} was not reached: {result:?}");
+    }
+
+    for point in [
+        "before_history_anchor",
+        "during_code_writes",
+        "during_pivot_rotation",
+        "during_shard_preparation",
+        "before_activation",
+        BEFORE_CANONICAL_COMMIT,
+        "after_activation",
+    ] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let now = current_unix_time();
+        let output = tokio::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "--exact",
+                "sync::ethrexdb_snap_tests::sigkill_at_snap_sync_boundaries_recovers",
+                "--nocapture",
+            ])
+            .env(POINT, point)
+            .env(DATADIR, dir.path())
+            .env(NOW, now.to_string())
+            .output()
+            .await
+            .expect("run child");
+        // The storage crate's crash points abort instead, which runs no more code either.
+        let signal = if point == BEFORE_CANONICAL_COMMIT {
+            6
+        } else {
+            9
+        };
+        assert_eq!(
+            output.status.signal(),
+            Some(signal),
+            "{point}: {}\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        let chain = RotatingChain::new(now, 600).await;
+        let store = chain.open_client(dir.path()).await;
+        store
+            .reconcile_v2_head_on_startup(true)
+            .unwrap_or_else(|err| panic!("{point}: startup: {err}"));
+        if point == "after_activation" {
+            chain.assert_synced(&store).await;
+            continue;
+        }
+        assert_eq!(store.get_latest_block_number().unwrap(), 0, "{point}");
+        assert_ne!(
+            store.inline_merkle_v2_head_root(),
+            Some(chain.second_pivot.state_root),
+            "{point}: state is live without its chain"
+        );
+        chain
+            .sync(&store, dir.path(), Duration::ZERO)
+            .await
+            .unwrap_or_else(|err| panic!("{point}: {err}"));
+        chain.assert_synced(&store).await;
+    }
+}
+
+/// A bulk storage round is cut short for a pivot refresh while a request is still outstanding and a
+/// shard writer has not acknowledged the flush that releases its idle byte-shard to the builders.
+/// The round has to wait for the writer, must not hand the byte-shard on, and the next pivot must
+/// find everything it needs. With too few file descriptors, the outstanding request must also keep
+/// the builders away from the whole shard, which they would have to compact.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn interrupted_bulk_round_with_outstanding_request_and_pending_flush_converges() {
+    use super::flat_staging::{
+        ACCOUNT_HASH_CACHE_DEPTH, SnapFlatStaging, StreamingV6BulkCoordinator,
+        partition_accounts_by_shard,
+    };
+    use super::snap_sync::AnchoredHistoryResult;
+    use super::storage_ingest::{
+        CleanEmptyScope, PendingHistoryBridge, StagingPendingStorageCursor,
+        StorageRangeDeferralMode, stream_storage_ranges_flat_with_cursor_and_history,
+    };
+    use crate::sync::{AccountStorageRoots, snap_cycle_barrier};
+    use std::sync::atomic::Ordering;
+
+    const RUNS: u64 = 24;
+    // Longer than two checks for idle byte-shards.
+    const ROUND: Duration = Duration::from_millis(1_500);
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Case {
+        PendingFlush,
+        BuiltBesideWriters,
+        FewDescriptors,
+    }
+
+    // One contract stored by an earlier pivot in many runs, one to download, both in 0x01.
+    let address_in = |byte_shard: u8, from: u64| {
+        (from..)
+            .map(Address::from_low_u64_be)
+            .find(|address| keccak(address.as_bytes()).0[0] == byte_shard)
+            .unwrap()
+    };
+    let stored = address_in(0x01, 1);
+    let downloaded = address_in(0x01, 1_000_000);
+    let genesis = load_l1_genesis_clean();
+    let contract = |slots: u64| GenesisAccount {
+        balance: U256::one(),
+        nonce: 1,
+        code: Bytes::new(),
+        storage: (1..=slots)
+            .map(|slot| (U256::from(slot), U256::from(slot + 7)))
+            .collect(),
+    };
+    let alloc = BTreeMap::from([(stored, contract(RUNS)), (downloaded, contract(9))]);
+    let mut provider = Store::new("", EngineType::InMemory).expect("provider");
+    provider
+        .add_initial_state(genesis.clone())
+        .await
+        .expect("provider genesis");
+    let mut pivot = genesis.get_block();
+    pivot.header.parent_hash = pivot.hash();
+    pivot.header.number = 1;
+    // Old enough to be refreshed as soon as the headers are complete.
+    pivot.header.timestamp = current_unix_time() - 600;
+    pivot.header.state_root = provider
+        .setup_genesis_state_trie(alloc.clone())
+        .await
+        .expect("state");
+    pivot.header.hash = Default::default();
+    let root = pivot.header.state_root;
+    let pivot_hash = pivot.hash();
+    provider.add_block(pivot.clone()).await.expect("add pivot");
+    provider
+        .forkchoice_update(vec![(1, pivot_hash)], 1, pivot_hash, None, None)
+        .await
+        .expect("forkchoice");
+    let accounts: Vec<(H256, AccountState)> = alloc
+        .keys()
+        .map(|address| {
+            let key = keccak(address.as_bytes());
+            let state = provider
+                .get_account_state_by_root_and_acc_hash(root, key)
+                .unwrap()
+                .unwrap();
+            (key, state)
+        })
+        .collect();
+    // A contract of the first pivot that is gone since: no peer answers for it.
+    let mut gone = H256::repeat_byte(0x55);
+    gone.0[0] = 0x0e;
+    let gone_state = AccountState {
+        storage_root: H256::repeat_byte(0x77),
+        ..Default::default()
+    };
+
+    let mut nodes = Vec::new();
+    let mut servers = Vec::new();
+    for key in 121u8..=122 {
+        let server = p2p_context(key, provider.clone());
+        server.blockchain.set_synced();
+        nodes.push(server.local_node.clone());
+        servers.push(tokio::spawn(serve_p2p_requests(server)));
+    }
+
+    for (index, case) in [
+        Case::PendingFlush,
+        Case::BuiltBesideWriters,
+        Case::FewDescriptors,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut store = open_hybrid_store(&dir.path().join("db"));
+        store
+            .add_initial_state(genesis.clone())
+            .await
+            .expect("client genesis");
+        let client = p2p_context(125 + u8::try_from(index).unwrap(), store.clone());
+        client.blockchain.set_state_sync_needs_trie_nodes(true);
+        let initiator = RLPxInitiator::spawn(client.clone());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        for node in &nodes {
+            initiator.initiate(node.clone()).expect("dial");
+        }
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while client.table.peer_count().await.expect("peer count") < 2 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("connect");
+        let mut peers = PeerHandler::new(client.table.clone(), initiator);
+
+        let staging =
+            Arc::new(SnapFlatStaging::open_fresh(dir.path().join("staging")).expect("staging"));
+        staging
+            .few_descriptors
+            .store(case == Case::FewDescriptors, Ordering::Relaxed);
+        let mut staged = accounts.clone();
+        staged.push((gone, gone_state));
+        for (shard, batch) in partition_accounts_by_shard(staged).into_iter().enumerate() {
+            staging.write_account_batch(shard, batch).expect("accounts");
+        }
+        let stored_key = keccak(stored.as_bytes());
+        for (slot, value) in &alloc[&stored].storage {
+            let slot = keccak(slot.to_big_endian());
+            staging
+                .write_storage_batch(0, vec![(stored_key, slot, *value)])
+                .expect("slot");
+        }
+        let runs = staging.max_shard_runs();
+        assert_eq!(runs, usize::try_from(RUNS).unwrap());
+        let mut roots = AccountStorageRoots::default();
+        let stored_root = accounts.iter().find(|(key, _)| *key == stored_key).unwrap();
+        roots.record_verified_storage_root(stored_key, stored_root.1.storage_root);
+
+        let guard = Arc::new(snap_cycle_barrier(dir.path()).read_owned().await);
+        let mut builders =
+            StreamingV6BulkCoordinator::try_open(store.clone(), staging.clone(), root, guard)
+                .expect("open builders")
+                .expect("EthrexDB");
+        if !builders.is_background_active()
+            || (case != Case::FewDescriptors && !builders.builds_beside_writers())
+        {
+            return; // Too few file descriptors to tell the cases apart.
+        }
+
+        // Keep the writer of shard 0 from storing the downloaded contract.
+        let (release_writer, writer_released) = std::sync::mpsc::channel::<()>();
+        let writer_block = (case == Case::PendingFlush).then(|| {
+            let (blocked, is_blocked) = std::sync::mpsc::channel();
+            let staging = Arc::clone(&staging);
+            let thread = std::thread::spawn(move || {
+                let _writes = staging.hold_storage_writes(0);
+                blocked.send(()).unwrap();
+                let _ = writer_released.recv();
+            });
+            is_blocked.recv().unwrap();
+            thread
+        });
+        let (history_done, history) = tokio::sync::oneshot::channel();
+        let interrupt = tokio::spawn(async move {
+            tokio::time::sleep(ROUND).await;
+            let _ = history_done.send(AnchoredHistoryResult {
+                block_hashes: Vec::new(),
+                verified_base_parent: None,
+                verified_tip: None,
+                verified_canonical_anchor: None,
+                verified_contiguous: true,
+            });
+            // The round is waiting for its writers by now.
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            drop(release_writer);
+        });
+        let mut history = Some(history);
+        let mut sync_state = SnapBlockSyncState::new(store.clone());
+        let mut cursor = StagingPendingStorageCursor::new();
+        let round_start = std::time::Instant::now();
+        let stats = stream_storage_ranges_flat_with_cursor_and_history(
+            &mut peers,
+            &mut roots,
+            Some(&mut cursor),
+            &pivot.header,
+            &staging,
+            StorageRangeDeferralMode::StrictFreshRoots,
+            true,
+            CleanEmptyScope::All,
+            Some(
+                PendingHistoryBridge::new(&mut history, &mut sync_state)
+                    .with_break_on_ready_if_proactive(true),
+            ),
+            Some(&mut builders),
+        )
+        .await
+        .expect("bulk round");
+        interrupt.await.expect("interrupt");
+        if let Some(thread) = writer_block {
+            thread.join().expect("writer block");
+        }
+
+        assert!(
+            stats.history_ready_for_proactive_refresh,
+            "{case:?}: the round ended by itself after {:?}",
+            round_start.elapsed()
+        );
+        assert!(cursor.is_exhausted(), "{case:?}");
+        assert!(
+            roots.accounts_with_storage_root.contains_key(&gone)
+                || roots.healed_accounts.contains(&gone),
+            "{case:?}: the outstanding contract was dropped"
+        );
+        assert_eq!(
+            builders.is_byte_shard_submitted(0x01),
+            case == Case::BuiltBesideWriters,
+            "{case:?}"
+        );
+        assert!(
+            staging.max_shard_runs() >= runs,
+            "{case:?}: the shard was compacted beside an outstanding request"
+        );
+
+        // The next pivot no longer has the unanswered contract.
+        builders.abort_async().await;
+        roots.accounts_with_storage_root.clear();
+        roots.healed_accounts.clear();
+        staging
+            .delete_account_range(gone, gone, None, |_| Ok(()))
+            .expect("delete account");
+        let (staged_root, _) = staging
+            .build_account_hash_index(ACCOUNT_HASH_CACHE_DEPTH)
+            .expect("staged root");
+        assert_eq!(staged_root, root, "{case:?}");
+        let store = store.clone();
+        let staged = tokio::task::spawn_blocking(move || {
+            StreamingV6BulkCoordinator::open_burst_only(store, staging, root)?
+                .finish(1, pivot_hash, root, None)
+        })
+        .await
+        .expect("join")
+        .unwrap_or_else(|err| panic!("{case:?}: {err}"));
+        assert_eq!(staged.computed_root(), root, "{case:?}");
+    }
+    for server in servers {
+        server.abort();
+    }
 }
 
 /// Measures the EthrexDB v6 work left after the last storage slot arrives, and how long storage

@@ -1871,6 +1871,7 @@ impl<T> Drop for AbortOnDrop<T> {
 /// - **Bounded retries**: chunks failing `max_failures_per_chunk` times are dropped cleanly so
 ///   obsolete/abandoned-fork hashes never stall sync; final reconciliation verifies 100% of
 ///   required healed-state bytecodes before activation.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn request_bytecodes_speculative_streaming(
     peers: &mut PeerHandler,
     store: &Store,
@@ -1879,6 +1880,7 @@ pub(crate) async fn request_bytecodes_speculative_streaming(
     storage_peer_reserve: usize,
     cancel: &CancellationToken,
     verified_codes: &std::sync::Arc<crate::sync::flat_staging::VerifiedCodeSet>,
+    stats: &std::sync::Arc<crate::sync::code_collector::SpeculativeCodeStats>,
 ) -> Result<u64, crate::sync::SyncError> {
     use ethrex_common::types::Code;
 
@@ -1908,6 +1910,7 @@ pub(crate) async fn request_bytecodes_speculative_streaming(
         tokio::sync::mpsc::channel::<Vec<(H256, Code)>>(BG_PERSIST_CHANNEL_CAP);
     let writer_store = store.clone();
     let writer_verified = std::sync::Arc::clone(verified_codes);
+    let writer_stats = std::sync::Arc::clone(stats);
     let mut persist_guard = AbortOnDrop::new(tokio::spawn(async move {
         let mut buf: Vec<(H256, Code)> = Vec::with_capacity(BG_PERSIST_BATCH_CODES);
         let mut buf_bytes = 0usize;
@@ -1916,6 +1919,7 @@ pub(crate) async fn request_bytecodes_speculative_streaming(
         async fn flush_bg_codes(
             store: &Store,
             verified_codes: &crate::sync::flat_staging::VerifiedCodeSet,
+            stats: &crate::sync::code_collector::SpeculativeCodeStats,
             buf: &mut Vec<(H256, Code)>,
             buf_bytes: &mut usize,
             total_written: &mut u64,
@@ -1924,11 +1928,15 @@ pub(crate) async fn request_bytecodes_speculative_streaming(
                 return Ok(());
             }
             let batch = std::mem::take(buf);
-            *buf_bytes = 0;
+            let batch_bytes = u64::try_from(std::mem::take(buf_bytes)).unwrap_or(u64::MAX);
             let count = u64::try_from(batch.len()).unwrap_or(u64::MAX);
             let hashes: Vec<H256> = batch.iter().map(|(h, _)| *h).collect();
             let write_start = Instant::now();
+            let wait = super::stall_probe::Wait::CodeCommit.start();
             store.write_account_code_batch(batch).await?;
+            drop(wait);
+            stats.record_persisted(batch_bytes);
+            crate::sync::crash_point("during_code_writes");
             SNAP_TELEMETRY.record_disk_write(write_start.elapsed());
             // P1-1: Verify persistent code integrity before adding to `verified_codes` so a
             // pre-existing corrupt entry deduplicated by `CodeSlab::put_batch` can never bypass
@@ -1966,6 +1974,7 @@ pub(crate) async fn request_bytecodes_speculative_streaming(
                         flush_bg_codes(
                             &writer_store,
                             &writer_verified,
+                            &writer_stats,
                             &mut buf,
                             &mut buf_bytes,
                             &mut total_written,
@@ -1985,6 +1994,7 @@ pub(crate) async fn request_bytecodes_speculative_streaming(
                     flush_bg_codes(
                         &writer_store,
                         &writer_verified,
+                        &writer_stats,
                         &mut buf,
                         &mut buf_bytes,
                         &mut total_written,
@@ -1996,6 +2006,7 @@ pub(crate) async fn request_bytecodes_speculative_streaming(
         flush_bg_codes(
             &writer_store,
             &writer_verified,
+            &writer_stats,
             &mut buf,
             &mut buf_bytes,
             &mut total_written,
@@ -2115,6 +2126,8 @@ pub(crate) async fn request_bytecodes_speculative_streaming(
 
             let made_progress = !matched.is_empty();
             if made_progress {
+                let matched_bytes: usize = matched.iter().map(|(_, code)| code.len()).sum();
+                stats.record_buffered(u64::try_from(matched_bytes).unwrap_or(u64::MAX));
                 let sent = tokio::select! {
                     biased;
                     _ = cancel.cancelled() => {
@@ -2322,6 +2335,7 @@ async fn flush_streaming_code_batch(
     let flushed_hashes: Vec<H256> = batch.iter().map(|(h, _)| *h).collect();
     let write_start = Instant::now();
     store.write_account_code_batch(batch).await?;
+    crate::sync::crash_point("during_code_writes");
     SNAP_TELEMETRY.record_disk_write(write_start.elapsed());
     // P1-1 + P1-3: Verify every bounded write batch incrementally off the Tokio executor BEFORE
     // marking hashes persisted (eliminating any unbounded global reconciliation Vec while

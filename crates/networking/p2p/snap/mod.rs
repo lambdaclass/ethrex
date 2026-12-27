@@ -18,6 +18,7 @@ pub mod constants;
 pub mod error;
 pub mod peer_scheduler;
 mod server;
+pub(crate) mod stall_probe;
 pub mod telemetry;
 
 use bytes::Bytes;

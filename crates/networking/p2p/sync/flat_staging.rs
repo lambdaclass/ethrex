@@ -51,6 +51,7 @@ use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 use tracing::{debug, info, warn};
 
+use crate::snap::stall_probe::Wait;
 use crate::sync::SyncError;
 use crate::sync::verified_roots::VerifiedStorageRoots;
 
@@ -1403,6 +1404,9 @@ static NEXT_STAGING_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Thread-safe, 16-shard sorted flat-state staging store for EthrexDB Snap/1 sync.
 pub struct SnapFlatStaging {
+    /// Lets background builders behave as with too few file descriptors to read uncompacted shards.
+    #[cfg(all(test, feature = "ethrexdb"))]
+    pub(crate) few_descriptors: AtomicBool,
     instance_id: u64,
     root_dir: PathBuf,
     account_shards: [RwLock<AccountShard>; SHARD_COUNT],
@@ -1614,6 +1618,8 @@ impl SnapFlatStaging {
             .map_err(|_| SyncError::FlatStatePoisoned)?;
 
         Ok(Self {
+            #[cfg(all(test, feature = "ethrexdb"))]
+            few_descriptors: AtomicBool::new(false),
             instance_id: NEXT_STAGING_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
             root_dir,
             account_shards,
@@ -1783,6 +1789,8 @@ impl SnapFlatStaging {
             .map_err(|_| SyncError::FlatStatePoisoned)?;
 
         Ok(Some(Self {
+            #[cfg(all(test, feature = "ethrexdb"))]
+            few_descriptors: AtomicBool::new(false),
             instance_id: NEXT_STAGING_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
             root_dir,
             account_shards,
@@ -1965,6 +1973,12 @@ impl SnapFlatStaging {
     }
 
     #[inline]
+    /// Blocks every write to the storage of `shard` until dropped.
+    #[cfg(all(test, feature = "ethrexdb"))]
+    pub(crate) fn hold_storage_writes(&self, shard: usize) -> std::sync::MutexGuard<'_, ()> {
+        self.storage_io_lock(shard).unwrap().lock().unwrap()
+    }
+
     fn storage_io_lock(&self, shard: usize) -> Result<&Mutex<()>, SyncError> {
         self.storage_io_locks
             .get(shard)
@@ -2957,10 +2971,12 @@ impl SnapFlatStaging {
                 *word |= 1u64 << (b & 63);
             }
         }
+        let wait = Wait::ShardLock.start();
         let _io_guard = self
             .storage_io_lock(shard)?
             .lock()
             .map_err(|_| SyncError::FlatStatePoisoned)?;
+        drop(wait);
         // Flush any pending overlay entries (e.g. healing tombstones from deleted/cleared slots)
         // FIRST so they receive a strictly lower `seq` than this bulk run and can NEVER shadow
         // newly downloaded storage values.
@@ -2980,12 +2996,14 @@ impl SnapFlatStaging {
 
         let fd_guard = self.reserve_fds(true, shard, 1, 1)?;
         let dir = storage_shard_dir(&self.root_dir, shard);
+        let wait = Wait::ShardWrite.start();
         let mut meta = write_storage_run_file(
             &dir,
             file_id,
             seq,
             entries.into_iter().map(|(a, s, v)| (a, s, Some(v))),
         )?;
+        drop(wait);
         let runs_len = {
             let mut guard = self
                 .storage_shard(shard)?
@@ -4142,6 +4160,7 @@ impl SnapFlatStaging {
             // eviction/writeback corruption without issuing thousands of NVMe `fdatasync()`
             // barriers on doomed temporary input runs; `new_meta`'s own writing FD is
             // `sync_data()`ed before any manifest references it.
+            let _wait = Wait::ShardCompaction.start();
             let mut merged = StorageMergeIter::from_runs_for_compaction(&window, keep_tombstones)?;
 
             let old_file_ids: HashSet<u64> = window.iter().map(|r| r.file_id).collect();
@@ -5745,6 +5764,7 @@ impl SnapFlatStaging {
             .lock()
             .map_err(|_| SyncError::FlatStatePoisoned)?;
         self.flush_storage_overlay_locked(shard)?;
+        crate::sync::crash_point("during_shard_preparation");
         for &byte_shard in byte_shards {
             if self.overlapping_run_counts(byte_shard)?.1 > ingest_run_limit {
                 self.compact_storage_shard_to_limit_locked(shard, false, ingest_run_limit)?;
@@ -6207,6 +6227,9 @@ struct BgV6ShardQueue {
     /// giant mega-contract byte-shards build concurrently during Bulk Storage instead of tailing
     /// solo during finalization.
     ready_byte_shards: BinaryHeap<(u64, u8)>,
+    /// Top-shard groups being prepared, whose byte-shards are about to become ready.
+    preparing: usize,
+    /// No more byte-shards will be submitted. Workers exit once everything queued is built.
     closed: bool,
 }
 
@@ -6220,6 +6243,21 @@ impl BgV6ShardQueue {
             .map(|(idx, _)| idx)?;
         let (_, top_shard, bytes) = self.pending_top_shards.swap_remove(best_idx);
         Some((top_shard, bytes))
+    }
+}
+
+/// Marks a top-shard group taken from [`BgV6ShardQueue`] as prepared when dropped, also if the
+/// worker panics, so workers of a closed queue never wait for it forever.
+struct PreparingGuard<'a>(&'a (Mutex<BgV6ShardQueue>, Condvar));
+
+impl Drop for PreparingGuard<'_> {
+    fn drop(&mut self) {
+        let (lock, cvar) = self.0;
+        let mut queue = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        queue.preparing = queue.preparing.saturating_sub(1);
+        cvar.notify_all();
     }
 }
 
@@ -6274,6 +6312,8 @@ pub struct StreamingV6BulkCoordinator {
     bg_workers: usize,
     /// Runs per byte-shard that background workers read without compacting first.
     bg_run_limit: usize,
+    /// The last byte-shards were submitted and workers build them until the queue is empty.
+    draining: bool,
     submitted_byte_shards: Box<[bool]>,
     handles: Vec<std::thread::JoinHandle<()>>,
     _cycle_guard: Option<Arc<tokio::sync::OwnedRwLockReadGuard<()>>>,
@@ -6337,6 +6377,7 @@ impl StreamingV6BulkCoordinator {
         bg_session_err: &Arc<AtomicBool>,
         staging_err: &Arc<Mutex<Option<SyncError>>>,
         cycle_guard: &Arc<tokio::sync::OwnedRwLockReadGuard<()>>,
+        extra_workers: Option<usize>,
         #[cfg(all(test, feature = "ethrexdb"))] compaction_dequeued: &Arc<tokio::sync::Notify>,
     ) -> (Vec<std::thread::JoinHandle<()>>, usize) {
         let (soft_limit, open_fds) = probe_fd_limits_atomic();
@@ -6351,6 +6392,8 @@ impl StreamingV6BulkCoordinator {
             .is_some_and(|limit| limit >= BG_V6_UTILITY_8_MIN_RAM_BYTES);
         let planned_bg = if soft_limit.is_some_and(|s| s < MIN_SOFT_NOFILE_FOR_BG_V6_BUILD) {
             0
+        } else if let Some(extra) = extra_workers {
+            extra
         } else if max_workers <= 8 {
             2
         } else if is_confirmed_large_utility && max_workers > 16 {
@@ -6362,7 +6405,7 @@ impl StreamingV6BulkCoordinator {
         // Reading every run a writer may leave behind takes more descriptors than reading a
         // compacted shard, but does not need the shard writer to wait for a compaction.
         let mut run_limit = MAX_INGEST_RUNS_PER_SHARD;
-        for cand in [planned_bg, 4, 2] {
+        for cand in [planned_bg, planned_bg / 2, 4, 2] {
             if cand == 0 || cand > planned_bg {
                 continue;
             }
@@ -6374,6 +6417,14 @@ impl StreamingV6BulkCoordinator {
             );
             if lim.is_some_and(|l| l >= MAX_INGEST_RUNS_PER_SHARD) {
                 bg_workers = cand;
+                #[cfg(all(test, feature = "ethrexdb"))]
+                let lim = lim.map(|l| {
+                    if staging.few_descriptors.load(Ordering::Relaxed) {
+                        l.min(MAX_INGEST_RUNS_PER_SHARD)
+                    } else {
+                        l
+                    }
+                });
                 if lim.is_some_and(|l| l >= MAX_RUNS_PER_SHARD) {
                     run_limit = MAX_RUNS_PER_SHARD;
                 }
@@ -6420,12 +6471,13 @@ impl StreamingV6BulkCoordinator {
                             // their byte-shards enter the global LPT max-heap before workers grab
                             // smaller byte-shards from an earlier top-shard.
                             if let Some((top_shard, bytes)) = q.pop_heaviest_pending_top_shard() {
+                                q.preparing = q.preparing.saturating_add(1);
                                 break Some(Ok((top_shard, bytes)));
                             }
                             if let Some((_weight, byte_shard)) = q.ready_byte_shards.pop() {
                                 break Some(Err(byte_shard));
                             }
-                            if q.closed {
+                            if q.closed && q.preparing == 0 {
                                 break None;
                             }
                             let Ok(next_q) = cvar.wait(q) else {
@@ -6439,6 +6491,7 @@ impl StreamingV6BulkCoordinator {
                     };
                     match job {
                         Ok((top_shard, byte_shards)) => {
+                            let _preparing = PreparingGuard(&w_work);
                             #[cfg(all(test, feature = "ethrexdb"))]
                             w_compaction_dequeued.notify_waiters();
                             if let Err(err) = w_staging.prepare_byte_shards_for_ingest(
@@ -6630,6 +6683,7 @@ impl StreamingV6BulkCoordinator {
             &bg_session_err,
             &staging_err,
             &cycle_guard,
+            None,
             #[cfg(all(test, feature = "ethrexdb"))]
             &compaction_dequeued,
         );
@@ -6656,6 +6710,7 @@ impl StreamingV6BulkCoordinator {
             staging_err,
             bg_workers: actual_bg_workers,
             bg_run_limit,
+            draining: false,
             submitted_byte_shards: vec![false; V6_SHARD_COUNT].into_boxed_slice(),
             handles,
             _cycle_guard: Some(cycle_guard),
@@ -6691,6 +6746,7 @@ impl StreamingV6BulkCoordinator {
             staging_err: Arc::new(Mutex::new(None)),
             bg_workers: 0,
             bg_run_limit: MAX_INGEST_RUNS_PER_SHARD,
+            draining: false,
             submitted_byte_shards: vec![false; V6_SHARD_COUNT].into_boxed_slice(),
             handles: Vec::new(),
             _cycle_guard: None,
@@ -6840,6 +6896,7 @@ impl StreamingV6BulkCoordinator {
             if let Ok(mut q) = lock.lock() {
                 q.pending_top_shards.clear();
                 q.ready_byte_shards.clear();
+                q.preparing = 0;
                 q.closed = false;
             }
         }
@@ -6857,6 +6914,7 @@ impl StreamingV6BulkCoordinator {
             &self.bg_session_err,
             &self.staging_err,
             &cycle_guard,
+            None,
             #[cfg(all(test, feature = "ethrexdb"))]
             &self.compaction_dequeued,
         );
@@ -6918,9 +6976,68 @@ impl StreamingV6BulkCoordinator {
             })
             .await;
         }
+        self.draining = false;
         self.bg_workers = 0;
         let _ = self._cycle_guard.take();
         self.take_staging_error()
+    }
+
+    /// Build `byte_shards` and everything still queued with as many workers as [`Self::finish`]
+    /// would use, and return at once. For use after the last storage slot has arrived: healing and
+    /// bytecodes can go on meanwhile, and a byte-shard they change is rebuilt by [`Self::finish`],
+    /// which first waits for the workers.
+    ///
+    /// Workers keep the cycle barrier's read guard until they exit. The coordinator gives up its
+    /// own, so a queued exclusive waiter is only ever held up by work that does not wait for it.
+    pub fn build_rest_in_background(&mut self, byte_shards: &[u8]) {
+        if !self.is_background_active() {
+            return;
+        }
+        for top_shard in 0..SHARD_COUNT {
+            let ready = byte_shards
+                .iter()
+                .copied()
+                .filter(|b| usize::from(b >> 4) == top_shard)
+                .collect();
+            self.submit_quiescent_byte_shards(top_shard, ready);
+        }
+        let (Some(session), Some(cycle_guard)) = (self.session.as_ref(), self._cycle_guard.take())
+        else {
+            return;
+        };
+        let extra_workers = session.max_workers().saturating_sub(self.handles.len());
+        let (extra, _) = Self::spawn_bg_workers_for(
+            &self.store,
+            &self.staging,
+            session,
+            &self.work,
+            &self.built_gens,
+            &self.bg_built_count,
+            &self.bg_failed_attempts,
+            &self.bg_abandoned_builds,
+            &self.cancel,
+            &self.hard_cancel,
+            &self.bg_session_err,
+            &self.staging_err,
+            &cycle_guard,
+            Some(extra_workers),
+            #[cfg(all(test, feature = "ethrexdb"))]
+            &self.compaction_dequeued,
+        );
+        self.handles.extend(extra);
+        self.bg_workers = self.handles.len();
+        self.draining = true;
+        let (lock, cvar) = &*self.work;
+        if let Ok(mut q) = lock.lock() {
+            q.closed = true;
+            cvar.notify_all();
+        }
+    }
+
+    /// Whether [`Self::build_rest_in_background`] was called and no pause or resume since.
+    #[inline]
+    pub fn is_draining(&self) -> bool {
+        self.draining
     }
 
     /// Enqueue quiescent `byte_shards` belonging to `top_shard` (`0..16`) for background
@@ -6969,6 +7086,10 @@ impl StreamingV6BulkCoordinator {
                 cvar.notify_all();
             }
         }
+        self.join_bg_workers();
+    }
+
+    fn join_bg_workers(&mut self) {
         for handle in self.handles.drain(..) {
             if handle.join().is_err() {
                 tracing::error!("Background v6 shard worker thread panicked");
@@ -7053,10 +7174,15 @@ impl StreamingV6BulkCoordinator {
     > {
         let total_t0 = Instant::now();
         // Step 1: Stop background workers immediately so remaining shards burst at full
-        // `max_workers` (32 on UTILITY / 8 on SIGMA) rather than draining at 2–4 threads,
+        // `max_workers` (32 on UTILITY / 8 on SIGMA) rather than draining at 2–4 threads (or wait
+        // for them if they already are that many, see `build_rest_in_background`),
         // and propagate any authoritative staging compaction/durability/reader error fail-closed.
         let drain_t0 = Instant::now();
-        self.stop_and_join_bg_workers();
+        if self.draining {
+            self.join_bg_workers();
+        } else {
+            self.stop_and_join_bg_workers();
+        }
         self.take_staging_error()?;
         let drain_ms = u64::try_from(drain_t0.elapsed().as_millis()).unwrap_or(u64::MAX);
 

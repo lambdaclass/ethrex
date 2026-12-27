@@ -26,6 +26,7 @@ use crate::metrics::{CurrentStepValue, METRICS};
 use crate::peer_handler::{BlockRequestOrder, HeaderFetchOutcome, PeerHandler};
 use crate::peer_table::PeerTableServerProtocol as _;
 use crate::rlpx::p2p::{Capability, SUPPORTED_ETH_CAPABILITIES};
+use crate::snap::stall_probe::Wait;
 use crate::snap::{
     async_fs,
     client::{
@@ -99,6 +100,9 @@ pub struct SnapBlockSyncState {
     /// preflight `ensure_contiguous_pivot_chain` on resumed checkpoints so pivot refreshes
     /// rejoining the retained suffix preserve the exact canonical ancestor for `max_reorg_depth`).
     verified_canonical_anchor: Option<(u64, H256)>,
+    /// Shared with the background bytecode download, which starts before the header chain reached
+    /// the consensus anchor.
+    pub(crate) speculative_codes: Arc<super::code_collector::SpeculativeCodeStats>,
     /// True iff every header currently in `block_hashes` was verified parent-hash- and
     /// height-contiguous as it was ingested.
     verified_contiguous: bool,
@@ -143,6 +147,7 @@ impl SnapBlockSyncState {
             verified_canonical_anchor: None,
             verified_contiguous: true,
             max_reorg_depth,
+            speculative_codes: Default::default(),
             target: None,
             publication_cleanup: None,
             persist_checkpoint: true,
@@ -194,6 +199,7 @@ impl SnapBlockSyncState {
         self.verified_tip = history.verified_tip;
         self.verified_canonical_anchor = history.verified_canonical_anchor;
         self.verified_contiguous = history.verified_contiguous;
+        self.speculative_codes.mark_anchored();
     }
 
     #[cfg(test)]
@@ -464,7 +470,9 @@ impl SnapBlockSyncState {
             // Keep the expensive header write outside `fcu_lock`, then revalidate
             // authorization under `fcu_lock` before committing the checkpoint so a
             // concurrent superseding FCU can never have a stale checkpoint written over it.
+            let wait = Wait::HeaderCommit.start();
             self.store.add_block_headers(block_headers_vec).await?;
+            drop(wait);
             let fcu_guard = self.store.lock_fcu().await;
             if let Some(target) = self.target.as_ref() {
                 let authorized = !target.is_cancelled()
@@ -1334,6 +1342,7 @@ async fn anchored_history(
         height = head.number,
         "Historical headers reached the snap pivot"
     );
+    super::crash_point("before_history_anchor");
     let _ = tx.send(AnchoredHistoryResult {
         block_hashes: state.block_hashes,
         verified_base_parent: state.verified_base_parent,
@@ -1661,6 +1670,25 @@ pub(super) async fn run_overlapped_snap_cycle(
     datadir: &Path,
     diagnostics: &Arc<tokio::sync::RwLock<super::SyncDiagnostics>>,
 ) -> Result<(), SyncError> {
+    let target = head.hash();
+    run_overlapped_snap_cycle_toward(peers, blockchain, head, target, store, datadir, diagnostics)
+        .await
+        .map(drop)
+}
+
+/// Starts on the pivot `head` while the consensus client follows `target`. Returns whether a pivot
+/// was published.
+#[cfg(all(test, feature = "ethrexdb"))]
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn run_overlapped_snap_cycle_toward(
+    peers: &mut PeerHandler,
+    blockchain: Arc<Blockchain>,
+    head: BlockHeader,
+    target: H256,
+    store: &Store,
+    datadir: &Path,
+    diagnostics: &Arc<tokio::sync::RwLock<super::SyncDiagnostics>>,
+) -> Result<bool, SyncError> {
     struct ResetGuard<'a>(&'a Store, bool);
     impl Drop for ResetGuard<'_> {
         fn drop(&mut self) {
@@ -1669,8 +1697,8 @@ pub(super) async fn run_overlapped_snap_cycle(
     }
     let _active = ResetGuard(store, store.is_snap_sync_active());
     store.set_snap_sync_active(true);
-    let target = super::full::SyncTargetGuard::from_epoch(store.fcu_epoch(), head.hash());
-    let _ = run_overlapped_snap_cycle_with_target(
+    let target = super::full::SyncTargetGuard::from_epoch(store.fcu_epoch(), target);
+    run_overlapped_snap_cycle_with_target(
         peers,
         blockchain,
         None,
@@ -1681,8 +1709,7 @@ pub(super) async fn run_overlapped_snap_cycle(
         diagnostics,
         &target,
     )
-    .await?;
-    Ok(())
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2732,7 +2759,9 @@ async fn sequential_snap(
                 // stable or preflight-verified, while preserving incrementally verified
                 // contiguity so `ensure_contiguous_pivot_chain` stays O(1) instead of rescanning
                 // 26M+ headers one-by-one from RocksDB.
+                let wait = Wait::HeaderCommit.start();
                 store.add_block_headers(headers_vec).await?;
+                drop(wait);
                 block_sync_state.apply_header_contiguity(
                     &batch_hashes,
                     next_base_parent,
@@ -4080,8 +4109,16 @@ async fn snap1_ethrexdb_direct_sync(
     // Starts while `anchored_history` may still be running: bytecodes are verified against their own
     // hash, so an anchor that fails later leaves unused entries behind but never wrong ones.
     *METRICS.bytecode_download_start_time.lock().await = Some(SystemTime::now());
+    if history.is_none() {
+        block_sync_state.speculative_codes.mark_anchored();
+    }
     let bg_codes = code_hash_collector
-        .spawn_background_download(peers.clone(), store.clone(), true)
+        .spawn_background_download(
+            peers.clone(),
+            store.clone(),
+            true,
+            Arc::clone(&block_sync_state.speculative_codes),
+        )
         .await?;
 
     async fn await_pending_history_ready(
@@ -4157,8 +4194,7 @@ async fn snap1_ethrexdb_direct_sync(
             )
             .await
             {
-                let _ = bg_codes.cancel_and_drain().await;
-                return Err(err);
+                return Err(bg_codes.fail_with(err).await);
             }
             // P1-1: Commit the first durable manifest at the earliest writer-drained boundary
             // after `anchored_history` succeeds, BEFORE attempting a fallible `update_pivot`,
@@ -4174,8 +4210,7 @@ async fn snap1_ethrexdb_direct_sync(
                 )
                 .await
                 {
-                    let _ = bg_codes.cancel_and_drain().await;
-                    return Err(err);
+                    return Err(bg_codes.fail_with(err).await);
                 }
                 manifest_saved = true;
             }
@@ -4216,8 +4251,7 @@ async fn snap1_ethrexdb_direct_sync(
                     last_round_pivot_went_stale = false;
                 }
                 Err(err) => {
-                    let _ = bg_codes.cancel_and_drain().await;
-                    return Err(err);
+                    return Err(bg_codes.fail_with(err).await);
                 }
             }
         } else if proactive_entry_refresh {
@@ -4235,8 +4269,7 @@ async fn snap1_ethrexdb_direct_sync(
                 )
                 .await
                 {
-                    let _ = bg_codes.cancel_and_drain().await;
-                    return Err(err);
+                    return Err(bg_codes.fail_with(err).await);
                 }
                 manifest_saved = true;
             }
@@ -4262,8 +4295,7 @@ async fn snap1_ethrexdb_direct_sync(
                 }
                 Ok(false) => {}
                 Err(err) => {
-                    let _ = bg_codes.cancel_and_drain().await;
-                    return Err(err);
+                    return Err(bg_codes.fail_with(err).await);
                 }
             }
         }
@@ -4292,8 +4324,7 @@ async fn snap1_ethrexdb_direct_sync(
                 {
                     Ok(overlap) => overlap,
                     Err(err) => {
-                        let _ = bg_codes.cancel_and_drain().await;
-                        return Err(err);
+                        return Err(bg_codes.fail_with(err).await);
                     }
                 }
             };
@@ -4320,15 +4351,13 @@ async fn snap1_ethrexdb_direct_sync(
                         if let Some(overlap) = storage_overlap {
                             overlap.cancel().await;
                         }
-                        let _ = bg_codes.cancel_and_drain().await;
-                        return Err(err);
+                        return Err(bg_codes.fail_with(err).await);
                     }
                     Err(join_err) => {
                         if let Some(overlap) = storage_overlap {
                             overlap.cancel().await;
                         }
-                        let _ = bg_codes.cancel_and_drain().await;
-                        return Err(SyncError::from(join_err));
+                        return Err(bg_codes.fail_with(SyncError::from(join_err)).await);
                     }
                 };
                 let hash_elapsed = hash_t0.elapsed();
@@ -4373,8 +4402,7 @@ async fn snap1_ethrexdb_direct_sync(
                         if let Some(overlap) = storage_overlap {
                             overlap.cancel().await;
                         }
-                        let _ = bg_codes.cancel_and_drain().await;
-                        return Err(err);
+                        return Err(bg_codes.fail_with(err).await);
                     }
                 }
             };
@@ -4390,19 +4418,18 @@ async fn snap1_ethrexdb_direct_sync(
                             downloaded_storage_slots.saturating_add(stats.slots_downloaded);
                     }
                     Err(err) => {
-                        let _ = bg_codes.cancel_and_drain().await;
-                        return Err(err);
+                        return Err(bg_codes.fail_with(err).await);
                     }
                 }
             }
             bg_codes.try_push(code_hash_collector.drain_buffer_hints());
             if let Err(err) = storage_accounts.check_healthy() {
-                let _ = bg_codes.cancel_and_drain().await;
-                return Err(SyncError::FileSystem(format!(
+                return Err(bg_codes.fail_with(SyncError::FileSystem(format!(
                     "storage roots spill I/O error during state heal: {err}"
-                )));
+                ))).await);
             }
 
+            super::crash_point("during_pivot_rotation");
             if state_done {
                 const MAX_RECONCILE_CHUNK: usize = 65_536;
                 // P1-3: Drain `healed_accounts` into a compact `Vec<H256>` (immediately freeing
@@ -4480,15 +4507,13 @@ async fn snap1_ethrexdb_direct_sync(
                             for acct in pending_healed {
                                 storage_accounts.insert_healed_account(acct);
                             }
-                            let _ = bg_codes.cancel_and_drain().await;
-                            return Err(err);
+                            return Err(bg_codes.fail_with(err).await);
                         }
                         Err(join_err) => {
                             for acct in pending_healed {
                                 storage_accounts.insert_healed_account(acct);
                             }
-                            let _ = bg_codes.cancel_and_drain().await;
-                            return Err(SyncError::from(join_err));
+                            return Err(bg_codes.fail_with(SyncError::from(join_err)).await);
                         }
                     };
                     // P2-4: Batch verified-root lookups per sorted shard (one sequential 64 KiB
@@ -4510,10 +4535,9 @@ async fn snap1_ethrexdb_direct_sync(
                                     for h in pending_healed {
                                         storage_accounts.insert_healed_account(h);
                                     }
-                                    let _ = bg_codes.cancel_and_drain().await;
-                                    return Err(SyncError::FileSystem(format!(
+                                    return Err(bg_codes.fail_with(SyncError::FileSystem(format!(
                                         "verified storage roots shard {shard_idx} read during reconcile: {err}"
-                                    )));
+                                    ))).await);
                                 }
                             }
                         };
@@ -4532,10 +4556,9 @@ async fn snap1_ethrexdb_direct_sync(
                                             for h in pending_healed {
                                                 storage_accounts.insert_healed_account(h);
                                             }
-                                            let _ = bg_codes.cancel_and_drain().await;
-                                            return Err(SyncError::FileSystem(format!(
+                                            return Err(bg_codes.fail_with(SyncError::FileSystem(format!(
                                                 "verified storage roots remove during reconcile: {err}"
-                                            )));
+                                            ))).await);
                                         }
                                     }
                                     storage_accounts.clear_delta_heal_eligible(&acct);
@@ -4631,10 +4654,9 @@ async fn snap1_ethrexdb_direct_sync(
                     roots_fresh_for_current_pivot = true;
                 }
                 if let Err(err) = storage_accounts.check_healthy() {
-                    let _ = bg_codes.cancel_and_drain().await;
-                    return Err(SyncError::FileSystem(format!(
+                    return Err(bg_codes.fail_with(SyncError::FileSystem(format!(
                         "storage roots spill I/O error during reconcile: {err}"
-                    )));
+                    ))).await);
                 }
                 let post_rotation_delta_unblock = should_flush_post_rotation_delta_heal(
                     skip_pre_bulk_recovery_once,
@@ -4706,10 +4728,9 @@ async fn snap1_ethrexdb_direct_sync(
                     }
                 }
                 if let Err(err) = storage_accounts.spill_healed_accounts_batch(spill_target) {
-                    let _ = bg_codes.cancel_and_drain().await;
-                    return Err(SyncError::FileSystem(format!(
+                    return Err(bg_codes.fail_with(SyncError::FileSystem(format!(
                         "spill saturated healed accounts before bulk: {err}"
-                    )));
+                    ))).await);
                 }
                 prune_recovery_bookkeeping(
                     &storage_accounts,
@@ -4736,7 +4757,27 @@ async fn snap1_ethrexdb_direct_sync(
             } else {
                 (MID_BULK_HEAL_MAX_SECONDS, "recovery_set_saturated")
             };
-            match run_mid_bulk_healing_flush(
+            // Keep the link busy: the drain only touches contracts in the recovery set, and the
+            // overlap only contracts outside of it.
+            let storage_overlap = if has_resumed_manifest || !roots_fresh_for_current_pivot {
+                None
+            } else {
+                match StateHealStorageOverlap::start(
+                    peers,
+                    pivot_header,
+                    &staging,
+                    &disk_cursor,
+                    &mut storage_accounts,
+                )
+                .await
+                {
+                    Ok(overlap) => overlap,
+                    Err(err) => {
+                        return Err(bg_codes.fail_with(err).await);
+                    }
+                }
+            };
+            let flush = run_mid_bulk_healing_flush(
                 pivot_header,
                 &staging,
                 &mut storage_accounts,
@@ -4750,9 +4791,32 @@ async fn snap1_ethrexdb_direct_sync(
                 &mut heal_timings,
                 flush_max_secs,
                 flush_reason,
-            )
-            .await
-            {
+            );
+            let flush_res = match &storage_overlap {
+                Some(overlap) => overlap.during_heal(flush).await,
+                None => flush.await,
+            };
+            if let Some(overlap) = storage_overlap {
+                if flush_res.is_err() {
+                    overlap.cancel().await;
+                } else {
+                    match overlap.finish(&staging, &mut storage_accounts).await {
+                        Ok(stats) => {
+                            wait_peer_ms = wait_peer_ms.saturating_add(stats.wait_peer_ms);
+                            verify_cpu_ms = verify_cpu_ms.saturating_add(stats.verify_cpu_ms);
+                            disk_write_ms = disk_write_ms.saturating_add(stats.disk_write_ms);
+                            downloaded_storage_accounts = downloaded_storage_accounts
+                                .saturating_add(stats.accounts_completed);
+                            downloaded_storage_slots =
+                                downloaded_storage_slots.saturating_add(stats.slots_downloaded);
+                        }
+                        Err(err) => {
+                            return Err(bg_codes.fail_with(err).await);
+                        }
+                    }
+                }
+            }
+            match flush_res {
                 Ok((_drained, went_stale)) => {
                     if went_stale {
                         last_round_pivot_went_stale = true;
@@ -4768,8 +4832,7 @@ async fn snap1_ethrexdb_direct_sync(
                     pending_post_rotation_delta_unblock = false;
                 }
                 Err(err) => {
-                    let _ = bg_codes.cancel_and_drain().await;
-                    return Err(err);
+                    return Err(bg_codes.fail_with(err).await);
                 }
             }
             if last_round_pivot_went_stale || block_is_stale(pivot_header) {
@@ -4853,11 +4916,16 @@ async fn snap1_ethrexdb_direct_sync(
                 (*old_stream).abort_async().await;
             }
             if let Some(stream) = v6_stream.as_mut() {
+                // More storage turned up after all, so builders have to be told apart from it again.
+                if stream.is_draining()
+                    && let Err(err) = stream.pause_bg_workers_async().await
+                {
+                    return Err(bg_codes.fail_with(err).await);
+                }
                 if !stream.is_background_active() {
                     let resume_guard = Arc::new(snap_cycle_barrier(datadir).read_owned().await);
                     if let Err(err) = stream.resume_bg_workers_async(resume_guard).await {
-                        let _ = bg_codes.cancel_and_drain().await;
-                        return Err(err);
+                        return Err(bg_codes.fail_with(err).await);
                     }
                 }
             } else {
@@ -4894,6 +4962,12 @@ async fn snap1_ethrexdb_direct_sync(
                 }
             }
         }
+        #[cfg(test)]
+        if !pivot_rotated_in_cycle
+            && let Ok(delay) = super::BULK_STORAGE_DELAY.try_with(|delay| *delay)
+        {
+            tokio::time::sleep(delay).await;
+        }
         let cursor_before = disk_cursor.position();
         match stream_storage_ranges_flat_with_cursor_and_history(
             peers,
@@ -4917,8 +4991,7 @@ async fn snap1_ethrexdb_direct_sync(
         {
             Ok(round_stats) => {
                 if round_stats.history_failed {
-                    let _ = bg_codes.cancel_and_drain().await;
-                    return Err(SyncError::NoBlockHeaders);
+                    return Err(bg_codes.fail_with(SyncError::NoBlockHeaders).await);
                 }
                 wait_peer_ms = wait_peer_ms.saturating_add(round_stats.wait_peer_ms);
                 verify_cpu_ms = verify_cpu_ms.saturating_add(round_stats.verify_cpu_ms);
@@ -4938,8 +5011,7 @@ async fn snap1_ethrexdb_direct_sync(
                     )
                     .await
                     {
-                        let _ = bg_codes.cancel_and_drain().await;
-                        return Err(err);
+                        return Err(bg_codes.fail_with(err).await);
                     }
                     manifest_saved = true;
                 }
@@ -4990,8 +5062,7 @@ async fn snap1_ethrexdb_direct_sync(
                             pending_post_rotation_delta_unblock = false;
                         }
                         Err(err) => {
-                            let _ = bg_codes.cancel_and_drain().await;
-                            return Err(err);
+                            return Err(bg_codes.fail_with(err).await);
                         }
                     }
                 }
@@ -5078,8 +5149,7 @@ async fn snap1_ethrexdb_direct_sync(
                 }
             }
             Err(err) => {
-                let _ = bg_codes.cancel_and_drain().await;
-                return Err(err);
+                return Err(bg_codes.fail_with(err).await);
             }
         }
     }
@@ -5107,12 +5177,10 @@ async fn snap1_ethrexdb_direct_sync(
             {
                 Ok(Ok(pair)) => pair,
                 Ok(Err(err)) => {
-                    let _ = bg_codes.cancel_and_drain().await;
-                    return Err(err);
+                    return Err(bg_codes.fail_with(err).await);
                 }
                 Err(join_err) => {
-                    let _ = bg_codes.cancel_and_drain().await;
-                    return Err(SyncError::from(join_err));
+                    return Err(bg_codes.fail_with(SyncError::from(join_err)).await);
                 }
             };
             let hash_elapsed = hash_t0.elapsed();
@@ -5136,8 +5204,7 @@ async fn snap1_ethrexdb_direct_sync(
             if !PendingHistoryBridge::new(&mut history, block_sync_state)
                 .poll_nonblocking()
             {
-                let _ = bg_codes.cancel_and_drain().await;
-                return Err(SyncError::NoBlockHeaders);
+                return Err(bg_codes.fail_with(SyncError::NoBlockHeaders).await);
             }
             if block_is_stale(pivot_header) {
                 if let Err(err) = await_pending_history_ready(
@@ -5147,8 +5214,7 @@ async fn snap1_ethrexdb_direct_sync(
                 )
                 .await
                 {
-                    let _ = bg_codes.cancel_and_drain().await;
-                    return Err(err);
+                    return Err(bg_codes.fail_with(err).await);
                 }
                 // P1-1: Persist the first durable manifest before a fallible healing pivot refresh.
                 if !manifest_saved {
@@ -5162,8 +5228,7 @@ async fn snap1_ethrexdb_direct_sync(
                     )
                     .await
                     {
-                        let _ = bg_codes.cancel_and_drain().await;
-                        return Err(err);
+                        return Err(bg_codes.fail_with(err).await);
                     }
                     manifest_saved = true;
                 }
@@ -5206,8 +5271,7 @@ async fn snap1_ethrexdb_direct_sync(
                         *pivot_header = new_pivot;
                     }
                     Err(err) => {
-                        let _ = bg_codes.cancel_and_drain().await;
-                        return Err(err);
+                        return Err(bg_codes.fail_with(err).await);
                     }
                 }
             }
@@ -5229,8 +5293,7 @@ async fn snap1_ethrexdb_direct_sync(
                 {
                     Ok(done) => done,
                     Err(err) => {
-                        let _ = bg_codes.cancel_and_drain().await;
-                        return Err(err);
+                        return Err(bg_codes.fail_with(err).await);
                     }
                 }
             };
@@ -5238,10 +5301,9 @@ async fn snap1_ethrexdb_direct_sync(
             // Forward newly discovered healing code hashes as non-blocking speculative hints.
             bg_codes.try_push(code_hash_collector.drain_buffer_hints());
             if let Err(err) = storage_accounts.check_healthy() {
-                let _ = bg_codes.cancel_and_drain().await;
-                return Err(SyncError::FileSystem(format!(
+                return Err(bg_codes.fail_with(SyncError::FileSystem(format!(
                     "storage roots spill I/O error during final state heal: {err}"
-                )));
+                ))).await);
             }
 
             // P1-3 + P2-1: Prune retired/deleted accounts from recovery bookkeeping right after
@@ -5260,10 +5322,9 @@ async fn snap1_ethrexdb_direct_sync(
                 && storage_accounts.healed_accounts.len() < crate::sync::MAX_HEALED_ACCOUNTS_RAM / 2
                 && let Err(err) = storage_accounts.refill_healed_accounts_from_overflow()
             {
-                let _ = bg_codes.cancel_and_drain().await;
-                return Err(SyncError::FileSystem(format!(
+                return Err(bg_codes.fail_with(SyncError::FileSystem(format!(
                     "refill healed overflow during final heal: {err}"
-                )));
+                ))).await);
             }
 
             // Route empty-local-storage and incomplete-bulk accounts in `healed_accounts` through
@@ -5293,8 +5354,7 @@ async fn snap1_ethrexdb_direct_sync(
                 {
                     Ok(p) => p,
                     Err(err) => {
-                        let _ = bg_codes.cancel_and_drain().await;
-                        return Err(err);
+                        return Err(bg_codes.fail_with(err).await);
                     }
                 }
             };
@@ -5368,8 +5428,7 @@ async fn snap1_ethrexdb_direct_sync(
                 let round_stats = match bulk_res {
                     Ok(s) => s,
                     Err(err) => {
-                        let _ = bg_codes.cancel_and_drain().await;
-                        return Err(err);
+                        return Err(bg_codes.fail_with(err).await);
                     }
                 };
                 wait_peer_ms = wait_peer_ms.saturating_add(round_stats.wait_peer_ms);
@@ -5472,8 +5531,7 @@ async fn snap1_ethrexdb_direct_sync(
                     )
                     .await
                     {
-                        let _ = bg_codes.cancel_and_drain().await;
-                        return Err(err);
+                        return Err(bg_codes.fail_with(err).await);
                     }
                     manifest_saved = true;
                 }
@@ -5587,8 +5645,7 @@ async fn snap1_ethrexdb_direct_sync(
                 {
                     Ok(outcome) => outcome,
                     Err(err) => {
-                        let _ = bg_codes.cancel_and_drain().await;
-                        return Err(err);
+                        return Err(bg_codes.fail_with(err).await);
                     }
                 }
             };
@@ -5605,10 +5662,9 @@ async fn snap1_ethrexdb_direct_sync(
                     );
                     if storage_accounts.has_healed_overflow() {
                         if let Err(err) = storage_accounts.refill_healed_accounts_from_overflow() {
-                            let _ = bg_codes.cancel_and_drain().await;
-                            return Err(SyncError::FileSystem(format!(
+                            return Err(bg_codes.fail_with(SyncError::FileSystem(format!(
                                 "refill healed overflow during final heal: {err}"
-                            )));
+                            ))).await);
                         }
                     } else {
                         healing_done = true;
@@ -5662,8 +5718,7 @@ async fn snap1_ethrexdb_direct_sync(
                         )
                         .await
                         {
-                            let _ = bg_codes.cancel_and_drain().await;
-                            return Err(err);
+                            return Err(bg_codes.fail_with(err).await);
                         }
                         cleared_empty_accounts.extend(escalated_to_clear);
                     }
@@ -5678,10 +5733,9 @@ async fn snap1_ethrexdb_direct_sync(
     disk_write_ms = disk_write_ms.saturating_add(heal_timings.disk_write_ms);
     // P2-2: Verify no spill/read I/O error was latched during final healing before discarding map.
     if let Err(err) = storage_accounts.verified_storage_roots.check_healthy() {
-        let _ = bg_codes.cancel_and_drain().await;
-        return Err(SyncError::FileSystem(format!(
+        return Err(bg_codes.fail_with(SyncError::FileSystem(format!(
             "verified storage roots I/O error during final healing: {err}"
-        )));
+        ))).await);
     }
     // Strictly await `anchored_history` BEFORE committing any late first durable manifest,
     // reclaiming `verified_storage_roots`, bytecode reconciliation, pivot body fetch, EthrexDB v6
@@ -5695,8 +5749,7 @@ async fn snap1_ethrexdb_direct_sync(
     )
     .await
     {
-        let _ = bg_codes.cancel_and_drain().await;
-        return Err(err);
+        return Err(bg_codes.fail_with(err).await);
     }
     if !manifest_saved {
         if let Err(err) = save_flat_staging_progress(
@@ -5709,8 +5762,7 @@ async fn snap1_ethrexdb_direct_sync(
         )
         .await
         {
-            let _ = bg_codes.cancel_and_drain().await;
-            return Err(err);
+            return Err(bg_codes.fail_with(err).await);
         }
         manifest_saved = true;
     }
@@ -5749,9 +5801,14 @@ async fn snap1_ethrexdb_direct_sync(
     info!(
         speculative = spec_codes,
         reconciled = reconciled_codes.reconciled(),
+        persisted_bytes = block_sync_state.speculative_codes.persisted_bytes(),
+        persisted_before_anchor_bytes =
+            block_sync_state.speculative_codes.persisted_before_anchor_bytes(),
+        peak_buffered_bytes = block_sync_state.speculative_codes.peak_buffered_bytes(),
         "Reconciled exact required bytecodes for final healed flat state"
     );
-    prepare_pivot_body_and_flush(peers, store, pivot_header, Some(target)).await?;
+    // The build reads `ethrexdb.code` back from disk, so that file has to be complete by now.
+    flush_blocking(store, Store::flush_code_slab).await?;
 
     {
         let mut diag = diagnostics.write().await;
@@ -5777,22 +5834,6 @@ async fn snap1_ethrexdb_direct_sync(
         })
         .await?;
 
-    let Some((validated, validate_ms)) = preauthorize_ethrexdb_snap_pivot(
-        store,
-        peers,
-        target,
-        block_sync_state,
-        pivot_header,
-        blockchain.options.max_reorg_depth,
-    )
-    .await?
-    else {
-        if let Some(old_stream) = v6_stream.take() {
-            (*old_stream).abort_async().await;
-        }
-        return Ok(false);
-    };
-
     let rebuild_t0 = Instant::now();
     let target_store = store.clone();
     let staging_ingest = staging.clone();
@@ -5801,9 +5842,9 @@ async fn snap1_ethrexdb_direct_sync(
     let pivot_state_root = pivot_header.state_root;
     let active_v6_stream = v6_stream.take();
     let ingest_guard = snap_cycle_barrier(datadir).read_owned().await;
-    let stage_res = {
+    let (stage_res, authorized) = {
         let _rebuild_timer = SNAP_TELEMETRY.time_rebuild();
-        tokio::task::spawn_blocking(move || {
+        let build = tokio::task::spawn_blocking(move || {
             let _guard = ingest_guard;
             let coordinator = match active_v6_stream {
                 Some(stream) => *stream,
@@ -5819,8 +5860,27 @@ async fn snap1_ethrexdb_direct_sync(
                 pivot_state_root,
                 Some(reconciled_codes),
             )
-        })
-        .await?
+        });
+        // The pivot body, everything it depends on in RocksDB and the validated header chain are
+        // only needed for activation, which comes after both, so prepare them meanwhile. The build
+        // only writes an off-line file, which is deleted if the pivot can not be activated.
+        let authorized = async {
+            prepare_pivot_body_and_flush(peers, store, pivot_header, Some(target)).await?;
+            preauthorize_ethrexdb_snap_pivot(
+            store,
+            peers,
+            target,
+            block_sync_state,
+            pivot_header,
+            blockchain.options.max_reorg_depth,
+            )
+            .await
+        }
+        .await;
+        (build.await?, authorized)
+    };
+    let Some((validated, validate_ms)) = authorized? else {
+        return Ok(false);
     };
     let rebuild_ms = u64::try_from(rebuild_t0.elapsed().as_millis()).unwrap_or(u64::MAX);
 
@@ -5862,6 +5922,7 @@ async fn snap1_ethrexdb_direct_sync(
         }
     };
 
+    super::crash_point("before_activation");
     let published = publish_ethrexdb_snap_pivot_if_current(
         store,
         Some(peers),
@@ -5876,6 +5937,7 @@ async fn snap1_ethrexdb_direct_sync(
         Some(staged_pivot),
     )
     .await?;
+    super::crash_point("after_activation");
     if published {
         blockchain.clear_flat_state_cache();
         debug_assert!(validate_state_root(store.clone(), pivot_header.state_root).await);
@@ -6536,7 +6598,12 @@ async fn snap1_download_and_heal(
             // P0-3: Spawn speculative background bytecodes BEFORE spawning `build_accounts_handle`
             // so no early `?` can ever leave the blocking trie builder running unjoined!
             let detached_codes = code_hash_collector
-                .spawn_background_download(peers.clone(), code_store.clone(), false)
+                .spawn_background_download(
+                    peers.clone(),
+                    code_store.clone(),
+                    false,
+                    Default::default(),
+                )
                 .await?;
             bg_codes = Some(detached_codes);
 
@@ -6591,10 +6658,10 @@ async fn snap1_download_and_heal(
             {
                 Ok(res) => res,
                 Err(err) => {
-                    if let Some(codes) = bg_codes.take() {
-                        let _ = codes.cancel_and_drain().await;
-                    }
-                    return Err(err);
+                    return Err(match bg_codes.take() {
+                        Some(codes) => codes.fail_with(err).await,
+                        None => err,
+                    });
                 }
             };
 
@@ -7935,6 +8002,15 @@ async fn publish_snap_pivot_if_current_with_callback(
 /// leave an unexecuted body in `BODIES` that a later shallow FCU mistakes for an executed block;
 /// atomic canonical publication deletes the stash marker in the same commit batch.
 /// Never rescans speculative `code_hashes_snapshot_dir` spill files (P0-3).
+/// Runs a flush, which can take many seconds, away from the async worker threads.
+async fn flush_blocking(
+    store: &Store,
+    flush: impl FnOnce(&Store) -> Result<(), StoreError> + Send + 'static,
+) -> Result<(), SyncError> {
+    let store = store.clone();
+    Ok(tokio::task::spawn_blocking(move || flush(&store)).await??)
+}
+
 async fn prepare_pivot_body_and_flush(
     peers: &mut PeerHandler,
     store: &Store,
@@ -7945,9 +8021,11 @@ async fn prepare_pivot_body_and_flush(
     let block = Block::new(pivot_header.clone(), body);
     store.stash_accepted_block(block).await?;
     // Flush CodeSlab + RocksDB so bytecodes and stashed pivot body are durable before state activation.
-    store.flush_code_slab()?;
-    store.flush_all_cfs()?;
-    Ok(())
+    flush_blocking(store, |store| {
+        store.flush_code_slab()?;
+        store.flush_all_cfs()
+    })
+    .await
 }
 
 /// Download pending bytecodes and the stashed pivot block body and flush them durably to disk

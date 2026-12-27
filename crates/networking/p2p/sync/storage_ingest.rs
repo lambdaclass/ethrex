@@ -46,6 +46,7 @@ use crate::snap::constants::{ACCOUNT_RANGE_CHUNK_COUNT, HASH_MAX, STORAGE_BATCH_
 use crate::snap::peer_scheduler::{
     MAX_ADAPTIVE_STORAGE_BATCH, PeerRequestTuning, SnapInFlightGuard, SnapSlotReservation,
 };
+use crate::snap::stall_probe::{StallProbe, Wait};
 use crate::snap::telemetry::SNAP_TELEMETRY;
 use crate::snap::{SnapError, encodable_to_proof};
 use crate::sync::flat_staging::{
@@ -1083,6 +1084,7 @@ impl ParallelFlatStorageWriters {
             ));
         };
         self.queue_depth.fetch_add(1, Ordering::Relaxed);
+        let _wait = Wait::WriterQueue.start();
         tx.send(FlatStorageWriterCmd::Write(FlatStorageWriteMsg {
             account,
             slots,
@@ -1553,7 +1555,8 @@ struct PendingV6Submission {
 const OVERRUN_CHECK_INTERVAL: Duration = Duration::from_secs(10);
 
 /// How often the bulk loop looks for newly quiescent byte-shards.
-const V6_QUIESCENT_CHECK_INTERVAL: Duration = Duration::from_secs(3);
+const V6_QUIESCENT_CHECK_INTERVAL: Duration =
+    Duration::from_millis(if cfg!(test) { 300 } else { 3_000 });
 
 /// 256-bit set over the first byte of an account hash.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -1572,6 +1575,27 @@ impl ByteShardSet {
         self.0
             .get(usize::from(byte_shard >> 6))
             .is_some_and(|word| word & (1u64 << (byte_shard & 63)) != 0)
+    }
+}
+
+/// Drops the `byte_shards` of `top_shard` that may still be written. Unless they can be built
+/// `beside_writers`, preparing one compacts the whole top-nibble shard, so then a single busy
+/// sibling holds back all of them.
+fn keep_idle_byte_shards(
+    byte_shards: &mut Vec<u8>,
+    top_shard: usize,
+    busy: &ByteShardSet,
+    beside_writers: bool,
+) {
+    let shard_is_busy = || {
+        (0..=u8::MAX)
+            .filter(|b| usize::from(b >> 4) == top_shard)
+            .any(|b| busy.contains(b))
+    };
+    if !beside_writers && shard_is_busy() {
+        byte_shards.clear();
+    } else {
+        byte_shards.retain(|&b| !busy.contains(b));
     }
 }
 
@@ -2438,6 +2462,7 @@ pub async fn stream_storage_ranges_flat_with_cursor_and_history(
     )
     .await;
 
+    let _stall_probe = StallProbe::start();
     let mut worker_set: JoinSet<(FlatStorageTaskResult, Option<Arc<OwnedSemaphorePermit>>)> =
         JoinSet::new();
     let mut inflight_tasks: FxHashMap<tokio::task::Id, FlatStorageTask> = FxHashMap::default();
@@ -2890,6 +2915,7 @@ pub async fn stream_storage_ranges_flat_with_cursor_and_history(
                     && let Some(cursor) = disk_cursor.as_deref_mut()
                     && !cursor.is_exhausted()
                 {
+                    let wait = Wait::CursorRefill.start();
                     let (raw_pairs, reused) = cursor
                         .next_pending_batch(
                             staging,
@@ -2900,6 +2926,7 @@ pub async fn stream_storage_ranges_flat_with_cursor_and_history(
                             disk_budget,
                         )
                         .await?;
+                    drop(wait);
                     account_storage_roots.reused_storage_accounts = account_storage_roots
                         .reused_storage_accounts
                         .saturating_add(reused);
@@ -2995,7 +3022,7 @@ pub async fn stream_storage_ranges_flat_with_cursor_and_history(
                         busy.insert(acct.0[0]);
                     }
                     for (top_shard, mut byte_shards) in candidates.into_iter().enumerate() {
-                        byte_shards.retain(|&b| !busy.contains(b));
+                        keep_idle_byte_shards(&mut byte_shards, top_shard, &busy, beside_writers);
                         if !byte_shards.is_empty()
                             && let Some(flushed) = writers.try_begin_flush_shard(top_shard)?
                         {
@@ -3813,11 +3840,14 @@ pub async fn stream_storage_ranges_flat_with_cursor_and_history(
                 continue;
             }
 
-            let Some((peer_id, connection, permit, tuning, sched_guard)) = peers
+            let wait = Wait::PeerSelection.start();
+            let selected = peers
                 .select_snap_peer(&SUPPORTED_SNAP_CAPABILITIES)
                 .await
                 .inspect_err(|err| warn!(%err, "Error requesting a peer for flat storage ranges"))
-                .unwrap_or(None)
+                .unwrap_or(None);
+            drop(wait);
+            let Some((peer_id, connection, permit, tuning, sched_guard)) = selected
             else {
                 if !peers_busy {
                     trace!("Missing free peers in stream_storage_ranges_flat");
@@ -3945,15 +3975,32 @@ pub async fn stream_storage_ranges_flat_with_cursor_and_history(
         }
     };
     let (finish_res, ()) = tokio::join!(writers.finish(), drain_submissions);
-    // Pause background v6 shard workers and release the shared cycle-barrier read guard before
+    // After the last round nothing is written but healed contracts, so let the workers build the
+    // other byte-shards while the caller heals and reconciles bytecodes. Otherwise pause
+    // background v6 shard workers and release the shared cycle-barrier read guard before
     // returning to `save_flat_staging_progress` / `flat_healing` (preserving all pre-built shards
     // inside `v6_stream` while guaranteeing zero nested `snap_cycle_barrier` read acquisitions and
     // propagating any authoritative staging compaction/durability error fail-closed, P1-3).
     let cancel_v6_inflight = interrupted || finish_res.is_err();
+    let bulk_is_done = !cancel_v6_inflight
+        && disk_cursor.as_ref().is_some_and(|c| c.is_exhausted())
+        && slab.active_accounts.is_empty()
+        && account_storage_roots.accounts_with_storage_root.is_empty()
+        && !account_storage_roots.has_healed_overflow();
     let v6_pause_res = if let Some(stream) = v6_stream {
-        stream
-            .pause_or_abort_bg_workers_async(cancel_v6_inflight)
-            .await
+        if bulk_is_done {
+            let mut busy = ByteShardSet::default();
+            for acct in &account_storage_roots.healed_accounts {
+                busy.insert(acct.0[0]);
+            }
+            let idle: Vec<u8> = (0..=u8::MAX).filter(|&b| !busy.contains(b)).collect();
+            stream.build_rest_in_background(&idle);
+            Ok(())
+        } else {
+            stream
+                .pause_or_abort_bg_workers_async(cancel_v6_inflight)
+                .await
+        }
     } else {
         Ok(())
     };
@@ -5326,8 +5373,8 @@ impl EarlyFlatStoragePipeline {
     }
 }
 
-/// Cap on contracts queued for one state heal (64 bytes each, 128 MiB in total).
-const STATE_HEAL_OVERLAP_MAX_CONTRACTS: usize = 2_000_000;
+/// Cap on contracts queued for one overlap (64 bytes each, 192 MiB in total).
+const STATE_HEAL_OVERLAP_MAX_CONTRACTS: usize = 3_000_000;
 /// Contracts of a batch that one answer is compared with when roots may be stale.
 const STALE_BATCH_LOOKAHEAD: usize = 3;
 /// Contracts read per account shard between two checks of that cap.
@@ -5416,7 +5463,7 @@ impl StateHealStorageOverlap {
             discarded,
             drain_ms,
             merge_ms = t0.elapsed().as_millis().saturating_sub(drain_ms),
-            "Downloaded contract storage during the state heal"
+            "Downloaded contract storage during healing"
         );
         Ok(stats)
     }
@@ -7633,6 +7680,21 @@ mod tests {
             }
         }
         assert_eq!(seen, expected);
+    }
+
+    #[test]
+    fn busy_byte_shard_holds_back_its_siblings_unless_builders_can_run_beside_writers() {
+        let mut busy = ByteShardSet::default();
+        busy.insert(0x0e);
+        let keep = |top_shard: usize, beside_writers| {
+            let base = u8::try_from(top_shard << 4).unwrap();
+            let mut byte_shards = vec![base | 0x01, base | 0x0e];
+            keep_idle_byte_shards(&mut byte_shards, top_shard, &busy, beside_writers);
+            byte_shards
+        };
+        assert_eq!(keep(0, true), [0x01]);
+        assert!(keep(0, false).is_empty(), "the 0x0e writer shares the lock");
+        assert_eq!(keep(1, false), [0x11, 0x1e]);
     }
 
     #[test]
