@@ -4,20 +4,24 @@
 //! of the head, and moves the pools by their logs, as it does with a new block. The real block
 //! can still differ: builders see transactions that never reach the mempool, and order as they
 //! like.
+//!
+//! When the node builds a block itself, that block has been run already: see
+//! [`QuoteEngine::after_block`].
 
 use crate::{
-    Block, Look, QuoteEngine, QuoteError, Snapshot,
+    Block, Known, Look, QuoteEngine, QuoteError, Snapshot,
     ask::{NextBlock, next_header},
-    view_with,
+    pinned, view_with,
 };
 use ethrex_blockchain::{
     mempool::{Mempool, PendingTxFilter},
+    payload::PayloadBuildResult,
     vm::{ReplayedVmDatabase, StoreVmDatabase},
 };
 use ethrex_common::{
     Bloom, BloomInput, H256, U256,
     types::{
-        AccountUpdate, BlockHeader, ELASTICITY_MULTIPLIER, MempoolTransaction,
+        AccountUpdate, BlockHeader, ELASTICITY_MULTIPLIER, Log, MempoolTransaction,
         calculate_base_fee_per_gas,
     },
 };
@@ -57,6 +61,8 @@ pub enum AheadError {
     CannotRun(H256, String),
     #[error("these prices are for block {0}, not the next one")]
     OtherBlock(u64),
+    #[error("block {0} is not built on the block of the quotes")]
+    OtherParent(u64),
 }
 
 impl QuoteEngine {
@@ -97,6 +103,28 @@ impl QuoteEngine {
         self.run_ahead(transactions.into_iter(), true)
     }
 
+    /// After a block that the node has built on the head and nobody has proposed yet, as if a swap
+    /// were added at its end. Runs none of its transactions: the builder kept their logs and what
+    /// they changed.
+    pub fn after_block(&self, built: &PayloadBuildResult) -> Result<Ahead, AheadError> {
+        let mut known = self.known.lock().unwrap_or_else(|e| e.into_inner());
+        let old = self.snapshot().ok_or(AheadError::NotReady)?;
+        let block = &built.payload.header;
+        if block.parent_hash != old.hash {
+            return Err(AheadError::OtherParent(block.number));
+        }
+        let head = self.header(&old)?;
+        let state = pinned(&self.store, &head)?;
+        let logs = built.receipts.iter().flat_map(|receipt| &receipt.logs);
+        let ran = Ran {
+            logs: logs.cloned().collect(),
+            transactions: built.payload.body.transactions.len(),
+            changes: built.account_updates.clone(),
+            time: Some(block.timestamp),
+        };
+        self.settle(&old, &head, state, ran, &mut known)
+    }
+
     fn run_ahead(
         &self,
         transactions: impl Iterator<Item = MempoolTransaction>,
@@ -108,8 +136,7 @@ impl QuoteEngine {
         let old = self.snapshot().ok_or(AheadError::NotReady)?;
         let head = self.header(&old)?;
         let next = next_with_fee(&head);
-        let state = StoreVmDatabase::new(self.store.clone(), head.clone())
-            .map_err(|_| QuoteError::StateUnavailable(head.number))?;
+        let state = pinned(&self.store, &head)?;
         let mut vm = Evm::new_for_l1(state.clone(), Arc::new(NativeCrypto));
         let mut logs = Vec::new();
         let mut gas = 0;
@@ -154,6 +181,30 @@ impl QuoteEngine {
         let changes = vm
             .get_state_transitions()
             .map_err(|error| QuoteError::Vm(error.to_string()))?;
+        let ran = Ran {
+            logs,
+            transactions: ran,
+            changes,
+            time: None,
+        };
+        self.settle(&old, &head, state, ran, &mut known)
+    }
+
+    /// The pools once transactions have run on the state of `head`, the block of `old`.
+    fn settle(
+        &self,
+        old: &Snapshot,
+        head: &BlockHeader,
+        state: StoreVmDatabase,
+        ran: Ran,
+        known: &mut Known,
+    ) -> Result<Ahead, AheadError> {
+        let Ran {
+            logs,
+            transactions,
+            changes,
+            time,
+        } = ran;
         let mut bloom = Bloom::zero();
         for log in &logs {
             bloom.accrue(BloomInput::Raw(log.address.as_bytes()));
@@ -166,19 +217,31 @@ impl QuoteEngine {
             bloom,
             logs: Some(logs),
         }];
-        let view = view_with(&self.store, &head, &changes)?;
+        let view = view_with(&self.store, head, &changes)?;
         let state = ReplayedVmDatabase::new(state, changes.clone());
-        let mut asked = NextBlock::over(state, &head);
-        let followed = self.follow(&old.pools, &blocks, &view, &mut asked, &mut known);
+        let mut asked = NextBlock::over(state, head);
+        if let Some(time) = time {
+            asked = asked.at(time);
+        }
+        let followed = self.follow(&old.pools, &blocks, &view, &mut asked, known);
         let (pools, _) = followed?;
         Ok(Ahead {
             snapshot: Arc::new(Snapshot::new(old.number, old.hash, pools, &self.core)),
-            transactions: ran,
+            transactions,
             changes,
-            time: None,
+            time,
             without_makers: None,
         })
     }
+}
+
+/// What transactions did, wherever they ran.
+struct Ran {
+    logs: Vec<Log>,
+    transactions: usize,
+    changes: Vec<AccountUpdate>,
+    /// The time of their block, if it is known.
+    time: Option<u64>,
 }
 
 fn next_with_fee(head: &BlockHeader) -> BlockHeader {

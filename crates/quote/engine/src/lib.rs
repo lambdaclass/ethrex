@@ -38,6 +38,7 @@ pub use asked::CORE;
 use asked::{Asked, Pairs};
 use bytes::Bytes;
 pub use convert::Converter;
+use ethrex_blockchain::vm::StoreVmDatabase;
 use ethrex_common::{
     Address, Bloom, BloomInput, H256,
     types::{AccountUpdate, BlockHeader, Log},
@@ -1163,6 +1164,20 @@ fn as_erc20(token: Address) -> Address {
 /// Whether a logs bloom may contain an address or topic.
 fn names(bloom: &Bloom, item: &[u8]) -> bool {
     bloom.contains_input(BloomInput::Raw(item))
+}
+
+/// The state of a block for running contracts, all read from one database snapshot. For a recent
+/// head it is the one that `eth_call` and the other quotes read through, with what they have read
+/// so far. A block that lands meanwhile cannot take the state away.
+fn pinned(store: &Store, header: &BlockHeader) -> Result<StoreVmDatabase, QuoteError> {
+    let view = store
+        .state_view(header.state_root)?
+        .ok_or(QuoteError::StateUnavailable(header.number))?;
+    Ok(StoreVmDatabase::from_state_view(
+        store.clone(),
+        header.clone(),
+        Arc::new(view),
+    ))
 }
 
 fn view_at(store: &Store, header: &BlockHeader) -> Result<View, QuoteError> {

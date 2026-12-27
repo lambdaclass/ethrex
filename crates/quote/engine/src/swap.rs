@@ -7,7 +7,7 @@
 
 use crate::{
     Ahead, Exchange, Kind, Pool, QuoteEngine, QuoteError, Snapshot, V4_MANAGER, as_erc20,
-    ask::next_header, hex,
+    ask::next_header, hex, pinned,
 };
 use bytes::Bytes;
 use ethrex_blockchain::vm::{
@@ -508,8 +508,7 @@ impl<'a> Bench<'a> {
     ) -> Result<Self, QuoteError> {
         let mut next = next_header(head);
         next.timestamp = time.unwrap_or(next.timestamp);
-        let state = StoreVmDatabase::new(engine.store.clone(), head.clone())
-            .map_err(|_| QuoteError::StateUnavailable(head.number))?;
+        let state = pinned(&engine.store, head)?;
         Ok(Self {
             engine,
             state: ReplayedVmDatabase::new(state, changes),

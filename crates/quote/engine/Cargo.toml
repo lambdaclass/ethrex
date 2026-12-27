@@ -25,6 +25,11 @@ tokio-util.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+axum.workspace = true
+# For the benchmark in `tests`. It depends on this crate in turn, which Cargo allows here.
+ethrex-rpc = { workspace = true, features = ["quote", "test-utils"] }
+# To count the snapshots that the database opens.
+ethrex-storage = { workspace = true, features = ["testing"] }
 secp256k1.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true

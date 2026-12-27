@@ -9,10 +9,10 @@
 //! a second route along, without makers, that the router runs when the first gives less.
 
 use crate::{
-    Ahead, AheadError, Kind, Pool, QuoteEngine, Snapshot, State, WETH, ask::NextBlock, hex,
+    Ahead, AheadError, Kind, Pool, QuoteEngine, Snapshot, State, WETH, ask::NextBlock, hex, pinned,
     probe::trace, router, swap::Bench,
 };
-use ethrex_blockchain::vm::{ReplayedVmDatabase, StoreVmDatabase};
+use ethrex_blockchain::vm::ReplayedVmDatabase;
 use ethrex_common::{Address, H160, types::AccountUpdate};
 use std::{collections::HashSet, sync::Arc};
 
@@ -60,8 +60,7 @@ impl QuoteEngine {
         let head = self.header(&snapshot)?;
         let changes = self.allowed(&snapshot, &prices.changes);
         let bench = Bench::after(self, &head, changes.clone(), Some(prices.time))?;
-        let state = StoreVmDatabase::new(self.store.clone(), head.clone())
-            .map_err(|_| crate::QuoteError::StateUnavailable(head.number))?;
+        let state = pinned(&self.store, &head)?;
         let state = ReplayedVmDatabase::new(state, changes.clone());
         let mut next = NextBlock::over(state, &head);
         let mut pools = Vec::new();

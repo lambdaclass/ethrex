@@ -6,9 +6,8 @@
 //! the fee changes with every block even if nobody trades. Fluid pools move with the interest on
 //! what they lend and borrow, and with a price range that can shift over time.
 
-use crate::QuoteError;
+use crate::{QuoteError, pinned};
 use bytes::Bytes;
-use ethrex_blockchain::vm::StoreVmDatabase;
 use ethrex_common::{
     Address, U256,
     types::{BlockHeader, GenericTransaction, TxKind},
@@ -44,9 +43,7 @@ pub(crate) struct NextBlock {
 
 impl NextBlock {
     pub fn after(store: &Store, head: &BlockHeader) -> Result<Self, QuoteError> {
-        let db = StoreVmDatabase::new(store.clone(), head.clone())
-            .map_err(|_| QuoteError::StateUnavailable(head.number))?;
-        Ok(Self::over(db, head))
+        Ok(Self::over(pinned(store, head)?, head))
     }
 
     /// As [`Self::after`], on a state of the block's that may have changes on top.
@@ -55,6 +52,12 @@ impl NextBlock {
             vm: Evm::new_for_l1(state, Arc::new(NativeCrypto)),
             header: next_header(head),
         }
+    }
+
+    /// The same with another time, if that is known.
+    pub fn at(mut self, time: u64) -> Self {
+        self.header.timestamp = time;
+        self
     }
 
     pub fn time(&self) -> u64 {

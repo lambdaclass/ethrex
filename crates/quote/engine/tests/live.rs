@@ -7,13 +7,13 @@ use ethrex_blockchain::{
     Blockchain,
     fork_choice::apply_fork_choice_with_deep_reorg,
     mempool::Mempool,
-    payload::{BuildPayloadArgs, create_payload},
+    payload::{BuildPayloadArgs, PayloadBuildResult, create_payload},
     vm::StoreVmDatabase,
 };
 use ethrex_common::{
     Address, H256, U256,
     types::{
-        AccountUpdate, Block, BlockHeader, EIP1559Transaction, GenericTransaction, Genesis,
+        AccountUpdate, BlockHeader, EIP1559Transaction, GenericTransaction, Genesis,
         GenesisAccount, Log, MempoolTransaction, Transaction, TxKind,
     },
     utils::keccak,
@@ -24,7 +24,7 @@ use ethrex_quote_engine::{
     SWAP_GAS, Snapshot, State, Update, router,
     stream::{self, Book},
 };
-use ethrex_storage::{EngineType, Store};
+use ethrex_storage::{EngineType, Store, backend::ethrexdb_hybrid::EthrexDbHybridBackend};
 use ethrex_vm::{Evm, ExecutionResult, backends::ExecutionGasCap};
 use secp256k1::{Message, PublicKey, SECP256K1, SecretKey};
 use serde_json::Value;
@@ -374,24 +374,7 @@ impl Chain {
             .zip(first..)
             .map(|((to, data), nonce)| self.sign(nonce, to, data))
             .collect();
-        let args = BuildPayloadArgs {
-            parent: parent.hash(),
-            timestamp: parent.timestamp + 12,
-            fee_recipient: Address::repeat_byte(0xcb),
-            random: H256::zero(),
-            withdrawals: Some(vec![]),
-            beacon_root: Some(H256::zero()),
-            slot_number: None,
-            version: 3,
-            elasticity_multiplier: 2,
-            gas_ceil: 30_000_000,
-        };
-        let payload = create_payload(&args, &self.store, Bytes::new()).unwrap();
-        let block: Block = self
-            .blockchain
-            .build_payload_with_transactions(payload, txs)
-            .unwrap()
-            .payload;
+        let block = self.build(parent, txs).payload;
         let header = block.header.clone();
         let chain = Arc::clone(&self.blockchain);
         tokio::task::spawn_blocking(move || chain.add_block_pipeline(block, None))
@@ -411,6 +394,26 @@ impl Chain {
         header
     }
 
+    /// The block after `parent` with these transactions, by the node's own builder.
+    fn build(&self, parent: &BlockHeader, txs: Vec<Transaction>) -> PayloadBuildResult {
+        let args = BuildPayloadArgs {
+            parent: parent.hash(),
+            timestamp: parent.timestamp + 12,
+            fee_recipient: Address::repeat_byte(0xcb),
+            random: H256::zero(),
+            withdrawals: Some(vec![]),
+            beacon_root: Some(H256::zero()),
+            slot_number: None,
+            version: 3,
+            elasticity_multiplier: 2,
+            gas_ceil: 30_000_000,
+        };
+        let payload = create_payload(&args, &self.store, Bytes::new()).unwrap();
+        self.blockchain
+            .build_payload_with_transactions(payload, txs)
+            .unwrap()
+    }
+
     /// Makes a block the canonical head, as the consensus client would.
     async fn commit(&self, header: &BlockHeader) {
         let zero = H256::zero();
@@ -420,6 +423,10 @@ impl Chain {
     }
 
     fn sign(&self, nonce: u64, target: &str, data: &str) -> Transaction {
+        self.sign_with_gas(nonce, target, data, 5_000_000)
+    }
+
+    fn sign_with_gas(&self, nonce: u64, target: &str, data: &str, gas_limit: u64) -> Transaction {
         let v4 = target == V4_EXECUTOR;
         let data = if v4 {
             data.to_owned()
@@ -431,7 +438,7 @@ impl Chain {
             nonce,
             max_priority_fee_per_gas: U256::one(),
             max_fee_per_gas: U256::from(100_000_000_000_u64),
-            gas_limit: 5_000_000,
+            gas_limit,
             to: TxKind::Call(address(if v4 { V4_EXECUTOR } else { EXECUTOR })),
             data: hex::decode(data).unwrap().into(),
             ..Default::default()
@@ -2293,6 +2300,11 @@ fn ahead_of(
     assert_eq!(ahead.transactions, calls.len());
     let given = engine.after(waiting.clone()).unwrap();
     assert_eq!(pools(&given.snapshot, true), pools(&ahead.snapshot, true));
+    // The node's own builder has run them too, and nothing needs to run again.
+    let txs = waiting.iter().map(|tx| tx.transaction().clone()).collect();
+    let built = engine.after_block(&chain.build(head, txs)).unwrap();
+    assert_eq!(built.transactions, calls.len());
+    assert_eq!(pools(&built.snapshot, true), pools(&ahead.snapshot, true));
     // A route has to work right after them.
     let deep = ahead.snapshot.pools.iter().find(|pool| {
         matches!(
@@ -2317,6 +2329,8 @@ fn ahead_of(
         };
         let swap = engine.swap_after(&order, &ahead).unwrap();
         assert_eq!(swap.amount_out, swap.route.amount_out);
+        let same = engine.swap_after(&order, &built).unwrap();
+        assert_eq!(same.amount_out, swap.amount_out);
     }
     if waiting.len() > 1 {
         waiting.remove(0);
@@ -3123,4 +3137,291 @@ async fn pools_with_rules_of_their_own_are_followed_by_trying_them() {
         );
         assert!(swap.amount_out + 9 >= swap.route.amount_out, "{swap:?}");
     }
+}
+
+/// Counts the database snapshots opened of one state.
+struct Opened(Arc<std::sync::atomic::AtomicUsize>);
+
+impl Opened {
+    fn take(&self) -> usize {
+        self.0.swap(0, std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+/// The usual chain, and a count of the snapshots it opens of its first state.
+async fn counted_chain(path: &Path) -> (Chain, BlockHeader, Opened) {
+    let backend = Arc::new(EthrexDbHybridBackend::open(path, 64 * 1024 * 1024).unwrap());
+    let mut store = Store::from_backend_for_test(backend.clone(), path).unwrap();
+    store.add_initial_state(genesis()).await.unwrap();
+    let head = store.get_block_header(0).unwrap().unwrap();
+    let opened = Opened(Arc::default());
+    let (count, wanted) = (Arc::clone(&opened.0), head.state_root);
+    backend.set_snapshot_open_hook(Some(Arc::new(move |root| {
+        if root == wanted {
+            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    })));
+    let chain = Chain {
+        blockchain: Arc::new(Blockchain::default_with_store(store.clone())),
+        store,
+        crypto: Arc::new(NativeCrypto),
+    };
+    (chain, head, opened)
+}
+
+fn sell_weth(amount_in: u128) -> Order {
+    Order {
+        token_in: address(WETH),
+        token_out: address(USDC),
+        amount_in,
+        gas_price: 0.0,
+        sender: None,
+        recipient: None,
+        slippage: 0,
+        deadline: None,
+    }
+}
+
+/// On EthrexDB each snapshot costs as much as many reads, and what is read through one is lost
+/// with it. So trying swaps, before or after waiting transactions, must not open its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn trials_read_through_the_snapshot_of_the_head() {
+    let dir = tempfile::tempdir().unwrap();
+    let (chain, head, opened) = counted_chain(dir.path()).await;
+    let pairs = [(address(WETH), address(USDC))];
+    let engine = QuoteEngine::new(chain.store.clone(), &pairs);
+    engine.update().unwrap();
+    opened.take();
+    for amount in [E18, 700 * E18] {
+        let swap = engine.swap(&sell_weth(amount)).unwrap();
+        assert_eq!(swap.amount_out, swap.route.amount_out);
+    }
+    let first = chain.sign(0, V3_LOW, &swap(false, 50 * E18));
+    let ahead = engine
+        .after(vec![MempoolTransaction::new(first, sender())])
+        .unwrap();
+    engine.swap_after(&sell_weth(E18), &ahead).unwrap();
+    assert_eq!(opened.take(), 0, "the update already opened the head's");
+    // A block on another parent says nothing about these pools.
+    let mut built = chain.build(&head, Vec::new());
+    built.payload.header.parent_hash = H256::repeat_byte(1);
+    assert!(matches!(
+        engine.after_block(&built),
+        Err(AheadError::OtherParent(1))
+    ));
+    assert_eq!(engine.snapshot().unwrap().hash, head.hash());
+}
+
+/// The node's own block builder reads its parent's state through one snapshot, however much the
+/// transactions read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_block_is_built_on_one_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let (chain, head, opened) = counted_chain(dir.path()).await;
+    let mut counts = Vec::new();
+    for many in [1, 4] {
+        let txs = (0..many)
+            .map(|nonce| chain.sign(nonce, V3_LOW, &swap(false, 5 * E18)))
+            .collect();
+        opened.take();
+        let built = chain.build(&head, txs);
+        assert_eq!(built.payload.body.transactions.len() as u64, many);
+        assert!(built.receipts.iter().all(|receipt| receipt.succeeded));
+        counts.push(opened.take());
+        let block = built.payload;
+        // What it built is what validation makes of it, state root included.
+        let blockchain = Arc::clone(&chain.blockchain);
+        tokio::task::spawn_blocking(move || blockchain.add_block_pipeline(block, None))
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    assert_eq!(counts[0], counts[1], "more transactions, more snapshots");
+}
+
+/// Swaps tried while blocks land must work, and give what their own block's state gives. This
+/// guards against mixing states; it does not depend on how many snapshots that takes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn swaps_hold_while_blocks_land() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = Chain::new(dir.path(), genesis()).await;
+    let mut head = chain.store.get_block_header(0).unwrap().unwrap();
+    let pairs = [(address(WETH), address(USDC))];
+    let engine = Arc::new(QuoteEngine::new(chain.store.clone(), &pairs));
+    engine.update().unwrap();
+    let stop = tokio_util::sync::CancellationToken::new();
+    let following = tokio::spawn(Arc::clone(&engine).run(stop.clone()));
+    let trying: Vec<_> = (0..2u128)
+        .map(|i| {
+            let (engine, stop) = (Arc::clone(&engine), stop.clone());
+            tokio::task::spawn_blocking(move || {
+                let mut blocks = BTreeSet::new();
+                while !stop.is_cancelled() {
+                    let swap = engine.swap(&sell_weth((1 + 300 * i) * E18)).unwrap();
+                    assert_eq!(swap.amount_out, swap.route.amount_out);
+                    blocks.insert(swap.snapshot.hash);
+                }
+                blocks.len()
+            })
+        })
+        .collect();
+    for i in 0..60 {
+        let calls = if i % 2 == 0 {
+            [(V3_LOW, swap(true, 90_000_000_000))]
+        } else {
+            [(V3_LOW, swap(false, 40 * E18))]
+        };
+        head = chain.block(&head, &calls).await;
+        chain.commit(&head).await;
+    }
+    stop.cancel();
+    for blocks in trying {
+        let blocks = blocks.await.unwrap();
+        assert!(blocks > 10, "swaps were tried on {blocks} blocks only");
+    }
+    following.await.unwrap();
+}
+
+/// What a quote costs from outside the node and from inside it. For numbers that mean something:
+/// `cargo test --release -p ethrex-quote-engine --features ethrexdb --test live -- --ignored
+/// --nocapture latency`
+#[ignore = "a benchmark"]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn latency() {
+    use axum::body::{Body, to_bytes};
+    use std::hint::black_box;
+
+    fn report(name: &str, runs: usize, mut run: impl FnMut()) {
+        for _ in 0..runs / 10 {
+            run();
+        }
+        let mut took: Vec<f64> = (0..runs)
+            .map(|_| {
+                let t = Instant::now();
+                run();
+                t.elapsed().as_secs_f64() * 1e6
+            })
+            .collect();
+        took.sort_by(f64::total_cmp);
+        let at = |share: usize| took[(runs * share / 100).min(runs - 1)];
+        println!("LATENCY,{name},{:.2},{:.2},{:.2}", at(50), at(90), at(99));
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let chain = Chain::new(dir.path(), genesis()).await;
+    let mut head = chain.store.get_block_header(0).unwrap().unwrap();
+    let pairs = [(address(WETH), address(USDC))];
+    let engine = Arc::new(QuoteEngine::new(chain.store.clone(), &pairs));
+    engine.update().unwrap();
+    for _ in 0..3 {
+        head = chain.block(&head, &[(V3_LOW, swap(false, 5 * E18))]).await;
+        chain.commit(&head).await;
+        engine.update().unwrap();
+    }
+    let guard = ethrex_rpc::test_utils::context_without_p2p(chain.store.clone());
+    guard.blockchain.set_synced();
+    let mut context = (*guard).clone();
+    context.quotes = Some(Arc::clone(&engine));
+
+    // A request body in, a response body out: all a node does for a client but the socket.
+    let runtime = tokio::runtime::Handle::current();
+    let ask = |method: &str, params: Value| {
+        let body = serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": method, "params": params,
+        })
+        .to_string();
+        let request = axum::http::Request::post("/")
+            .header("content-type", "application/json")
+            .body(Body::from(body))
+            .unwrap();
+        let answer = runtime.block_on(async {
+            let answer =
+                ethrex_rpc::serve_read_only_http_request(&context, request, |_| true).await;
+            to_bytes(answer.into_body(), usize::MAX).await.unwrap()
+        });
+        assert!(answer.windows(8).any(|w| w == b"\"result\""), "{answer:?}");
+        answer
+    };
+    let amount = E18;
+    let (weth, usdc) = (address(WETH), address(USDC));
+    let quoter = format!(
+        "c6a5026a{WETH:0>64}{USDC:0>64}{amount:064x}{:064x}{:064x}",
+        500, 0
+    );
+    let call = GenericTransaction {
+        to: TxKind::Call(address(V3_QUOTER)),
+        gas: Some(30_000_000),
+        input: hex::decode(&quoter).unwrap().into(),
+        ..Default::default()
+    };
+    let evm = |db: StoreVmDatabase| {
+        let mut vm = Evm::new_for_l1(db, Arc::clone(&chain.crypto));
+        let done = vm.simulate_tx_from_generic(&call, &head, ExecutionGasCap::Lifted);
+        assert!(matches!(done, Ok(ExecutionResult::Success { .. })));
+    };
+    let store = &chain.store;
+    let snapshot = engine.snapshot().unwrap();
+    let route = serde_json::json!([{
+        "tokenIn": weth, "tokenOut": usdc, "amountIn": format!("{amount:#x}"),
+    }]);
+    let mut order = route.clone();
+    order[0]["sender"] = serde_json::json!(sender());
+    let txs = |many: u64| -> Vec<Transaction> {
+        (3..3 + many)
+            .map(|nonce| chain.sign_with_gas(nonce, V3_LOW, &swap(false, 5 * E18), 400_000))
+            .collect()
+    };
+    let (ten, fifty) = (txs(10), txs(50));
+    let waiting: Vec<_> = ten
+        .iter()
+        .map(|tx| MempoolTransaction::new(tx.clone(), sender()))
+        .collect();
+
+    println!("LATENCY,what,p50_us,p90_us,p99_us");
+    tokio::task::block_in_place(|| {
+        report("rpc eth_call of the V3 quoter (one pool)", 5_000, || {
+            let call = serde_json::json!([
+                {"to": address(V3_QUOTER), "data": format!("0x{quoter}")}, "latest"
+            ]);
+            black_box(ask("eth_call", call));
+        });
+        report("evm quoter; a snapshot per read", 2_000, || {
+            evm(StoreVmDatabase::new(store.clone(), head.clone()).unwrap());
+        });
+        report("evm quoter; pinned head", 5_000, || {
+            evm(StoreVmDatabase::new_with_state_view(store.clone(), head.clone()).unwrap());
+        });
+        report("native best pool of 5", 20_000, || {
+            black_box(snapshot.best(weth, usdc, black_box(amount)));
+        });
+        report("native route over 5 pools", 20_000, || {
+            black_box(snapshot.route(weth, usdc, black_box(amount), 0.0));
+        });
+        report("rpc quote_exactInput", 5_000, || {
+            black_box(ask("quote_exactInput", route.clone()));
+        });
+        report("rpc quote_route", 5_000, || {
+            black_box(ask("quote_route", route.clone()));
+        });
+        report("engine swap: route and trial", 2_000, || {
+            black_box(engine.swap(&sell_weth(amount)).unwrap());
+        });
+        report("rpc quote_swap: route and trial", 2_000, || {
+            black_box(ask("quote_swap", order.clone()));
+        });
+        report("engine after 10 waiting swaps", 500, || {
+            black_box(engine.after(waiting.clone()).unwrap());
+        });
+        let candidate = chain.build(&head, ten.clone());
+        report("engine after a built block of 10 swaps", 500, || {
+            black_box(engine.after_block(&candidate).unwrap());
+        });
+        report("builder: block of 10 swaps", 500, || {
+            black_box(chain.build(&head, ten.clone()));
+        });
+        report("builder: block of 50 swaps", 200, || {
+            black_box(chain.build(&head, fifty.clone()));
+        });
+    });
+    drop(context);
 }
