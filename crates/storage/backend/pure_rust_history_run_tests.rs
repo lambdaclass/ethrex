@@ -1,15 +1,20 @@
 //! Sorted runs of the history index: merges in steps, the cost of rewriting rows, manifests of
 //! the previous version, and kills at any point.
 
+#![allow(clippy::unwrap_used, clippy::as_conversions)]
+
 use std::io::{BufRead as _, BufReader};
 use std::ops::Range;
 use std::process::{Command, Stdio};
 
 use super::*;
+use crate::backend::pure_rust_index::RUN_FANOUT;
 
 /// Memtable rows in these tests. One merge step reads 16 times as many.
 const FLUSH_ROWS: usize = 16;
 const TABLE: &str = HEADERS;
+
+type Model = BTreeMap<Vec<u8>, Vec<u8>>;
 
 fn open(dir: &Path) -> EthrexDbChainHistory {
     EthrexDbChainHistory::open_with_sst_tuning_for_test(
@@ -41,7 +46,7 @@ fn runs(db: &EthrexDbChainHistory) -> Vec<Arc<SstRun>> {
     db.inner.index.read().unwrap().tables[0].runs.clone()
 }
 
-fn check(view: &dyn StorageReadView, model: &BTreeMap<Vec<u8>, Vec<u8>>, keys: u64, context: &str) {
+fn check(view: &dyn StorageReadView, model: &Model, keys: u64, context: &str) {
     for n in 0..keys {
         let key = key(n);
         assert_eq!(
@@ -87,7 +92,7 @@ fn random_changes_match_a_map_while_merges_are_in_progress() {
         let mut model = BTreeMap::new();
         // Few keys overwrite each other all the time, many fill several levels.
         let keys = [60, 900, 6_000][seed as usize % 3];
-        let mut old: Option<(Arc<dyn StorageReadView>, BTreeMap<Vec<u8>, Vec<u8>>)> = None;
+        let mut old: Option<(Arc<dyn StorageReadView>, Model)> = None;
         for round in 0..260 {
             let mut tx = db.begin_write().unwrap();
             for _ in 0..random.below(30) {
@@ -119,7 +124,16 @@ fn random_changes_match_a_map_while_merges_are_in_progress() {
             deletes_in_runs_seen += usize::from(runs.iter().any(|r| !r.range_deletes.is_empty()));
             let context = format!("seed {seed}, round {round}");
             match random.below(12) {
-                0 => db.flush().unwrap(),
+                0 => {
+                    db.flush().unwrap();
+                    let manifest = dir.path().join(CHAIN_HISTORY_SUBDIR).join("manifest.bin");
+                    let index = db.inner.index.read().unwrap();
+                    assert_eq!(
+                        fs::metadata(manifest).unwrap().len(),
+                        MANIFEST_BASE_BYTES + index.table_manifest_bytes.iter().sum::<u64>(),
+                        "{context}"
+                    );
+                }
                 1 => {
                     if let Some((view, model)) = old.take() {
                         check(view.as_ref(), &model, keys, &format!("{context}, old view"));
@@ -236,52 +250,171 @@ fn deletions_survive_until_the_oldest_run() {
     );
 }
 
+fn put_random_rows(
+    db: &EthrexDbChainHistory,
+    random: &mut Random,
+    tables: &[&'static str],
+    rows: u64,
+) {
+    let mut tx = db.begin_write().unwrap();
+    for table in tables {
+        for _ in 0..rows {
+            let key = [random.below(u64::MAX), random.below(u64::MAX)].map(u64::to_be_bytes);
+            tx.put(table, &key.concat(), b"value").unwrap();
+        }
+    }
+    tx.commit().unwrap();
+}
+
+/// Rows written to index files so far, including files that were merged right away.
+fn rows_written(db: &EthrexDbChainHistory) -> u64 {
+    db.inner.index_rows_written.load(Ordering::Relaxed)
+}
+
+/// Checks that no level of any table has more runs than one merge takes and may wait.
+fn check_run_count(db: &EthrexDbChainHistory, context: &str) {
+    for table in &db.inner.index.read().unwrap().tables {
+        for level in 0..=table.runs.last().map_or(0, |run| run.level) {
+            let runs = table.runs.iter().filter(|run| run.level == level).count();
+            // The output of an unfinished merge may be one more.
+            let most = RUN_FANOUT + MAX_WAITING_RUNS + 1;
+            assert!(runs <= most, "{context}: {runs} runs of level {level}");
+        }
+    }
+}
+
 /// The rows written per row stored follow the number of levels, and no flush writes more than a
-/// bounded number of them.
+/// share of the table that does not grow with it.
 #[test]
 fn rows_are_rewritten_once_per_level_and_no_commit_merges_everything() {
     let dir = tempfile::tempdir().unwrap();
     let db = open(dir.path());
-    let mut seen = HashSet::new();
-    let (mut rewritten, mut most) = (0u64, 0u64);
     let flushes = 4_096u64;
     let mut random = Random(7);
-    for _ in 0..flushes {
-        let mut tx = db.begin_write().unwrap();
-        for _ in 0..FLUSH_ROWS {
-            let key = [random.below(u64::MAX), random.below(u64::MAX)].map(u64::to_be_bytes);
-            tx.put(TABLE, &key.concat(), b"value").unwrap();
-        }
-        tx.commit().unwrap();
-        let written: u64 = runs(&db)
-            .iter()
-            .flat_map(|run| run.files.clone())
-            .filter(|file| seen.insert(file.sst_id))
-            .map(|file| file.entry_count)
-            .sum();
-        rewritten += written;
-        most = most.max(written);
+    let mut most = 0;
+    for flush in 0..flushes {
+        let before = rows_written(&db);
+        put_random_rows(&db, &mut random, &[TABLE], FLUSH_ROWS as u64);
+        most = most.max(rows_written(&db) - before);
+        check_run_count(&db, &format!("flush {flush}"));
     }
     let rows = flushes * FLUSH_ROWS as u64;
     let levels = u64::from(runs(&db).last().unwrap().level) + 1;
     assert!(levels <= 7, "{levels} levels for 4^6 flushes");
+    let written = rows_written(&db);
     assert!(
-        rewritten <= rows * levels,
-        "{rewritten} rows written for {rows} rows"
+        written <= rows * levels,
+        "{written} rows written for {rows} rows"
     );
-    // Two steps, the second one started within the budget, and the flushed rows.
+    // Steps start while less than one step was merged, and the flushed rows come on top.
     let step = (FLUSH_ROWS * MERGE_STEP_MEMTABLES) as u64;
     assert!(
         most <= 2 * step + FLUSH_ROWS as u64,
         "{most} rows written by one commit"
     );
-    // Merges keep up: a level has the runs waiting for the next merge and those being merged.
-    let count = runs(&db).len() as u64;
-    assert!(count <= levels * 2 * 4, "{count} runs");
+}
+
+/// Small flushes after large ones do not pile up behind the merge of the large ones.
+#[test]
+fn runs_stay_few_when_flush_sizes_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    let mut random = Random(11);
+    let large = 4_000u64;
+    for (flush, rows) in [16, large, large, 16]
+        .into_iter()
+        .chain([16; 60])
+        .enumerate()
+    {
+        let before = rows_written(&db);
+        put_random_rows(&db, &mut random, &[TABLE], rows);
+        check_run_count(&db, &format!("flush {flush}"));
+        let written = rows_written(&db) - before;
+        // The merge of the two large runs is spread over the flushes that follow it.
+        assert!(
+            rows == large || written <= large,
+            "flush {flush} of {rows} rows wrote {written}"
+        );
+    }
+
+    let mut total = 0;
+    for flush in 0..600 {
+        let rows = [1, 5, 16, 17, 60, 300, 2_500][random.below(7) as usize];
+        let tables = [
+            &[TABLE] as &[_],
+            &[TABLE, BODIES, RECEIPTS_V2],
+            &[RECEIPTS_V2],
+        ][random.below(3) as usize];
+        put_random_rows(&db, &mut random, tables, rows);
+        total += rows * tables.len() as u64;
+        check_run_count(&db, &format!("mixed flush {flush}"));
+        if random.below(9) == 0 {
+            db.flush().unwrap();
+        }
+    }
+    assert!(
+        rows_written(&db) < total * 10,
+        "{} for {total}",
+        rows_written(&db)
+    );
+}
+
+/// A merge reads files its own commit has just created. If that commit cannot publish them, the
+/// next one must not find them in a cache under the ids of its own files.
+#[test]
+fn a_failed_compaction_does_not_leak_into_the_next_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(dir.path());
+    let mut model = BTreeMap::new();
+    let mut write = |keys: Range<u64>, value: &[u8]| {
+        let mut tx = db.begin_write().unwrap();
+        for n in keys {
+            tx.put(TABLE, &key(n), value).unwrap();
+            model.insert(key(n), value.to_vec());
+        }
+        tx.commit().unwrap();
+        model.clone()
+    };
+    for round in 0..3 {
+        write(round * 100..round * 100 + 20, b"first");
+    }
+    assert_eq!(runs(&db).len(), 3);
+    // The manifest cannot be written while its temporary file exists.
+    let obstacle = dir
+        .path()
+        .join(CHAIN_HISTORY_SUBDIR)
+        .join("manifest.bin.tmp");
+    fs::write(&obstacle, b"").unwrap();
+    write(300..320, b"lost?");
+    assert_eq!(runs(&db).len(), 3, "the compaction did not fail");
+    fs::remove_file(&obstacle).unwrap();
+    // The same number of files, with other rows in them.
+    write(300..310, b"second");
+    let model = write(330..340, b"second");
+    assert!(
+        runs(&db).iter().all(|run| run.level == 1),
+        "{:?}",
+        runs(&db)
+    );
+    check(
+        db.begin_read().unwrap().as_ref(),
+        &model,
+        400,
+        "after the retry",
+    );
+    drop(db);
+    check(
+        open(dir.path()).begin_read().unwrap().as_ref(),
+        &model,
+        400,
+        "reopened",
+    );
 }
 
 /// `index` the way version 3 wrote it: a flat list of files that each carry their extents.
-fn v3_manifest(index: &IndexState, writer: &WriterState) -> Vec<u8> {
+fn v3_manifest(db: &EthrexDbChainHistory) -> Vec<u8> {
+    let index = db.inner.index.read().unwrap().clone();
+    let writer = db.inner.writer.lock().unwrap();
     let mut out = Vec::new();
     out.extend_from_slice(&MANIFEST_MAGIC);
     out.extend_from_slice(&MANIFEST_VERSION_V3.to_le_bytes());
@@ -303,8 +436,16 @@ fn v3_manifest(index: &IndexState, writer: &WriterState) -> Vec<u8> {
                     Ok(())
                 })
                 .unwrap();
-                out.extend_from_slice(&(run.seg_extents.len() as u32).to_le_bytes());
-                for (seg_id, end) in &run.seg_extents {
+                let mut extents: BTreeMap<u32, u64> = BTreeMap::new();
+                let mut rows = db.inner.ssts.iter_all(file).unwrap();
+                while let Some((_, entry)) = rows.next_entry().unwrap() {
+                    if let SstEntry::Segment(loc) = entry {
+                        let end = extents.entry(loc.seg_id).or_default();
+                        *end = loc.record_end().unwrap().max(*end);
+                    }
+                }
+                out.extend_from_slice(&(extents.len() as u32).to_le_bytes());
+                for (seg_id, end) in &extents {
                     out.extend_from_slice(&seg_id.to_le_bytes());
                     out.extend_from_slice(&end.to_le_bytes());
                 }
@@ -341,8 +482,7 @@ fn a_version_3_manifest_opens_as_runs_and_is_upgraded() {
         let written = runs(&db);
         assert_eq!(written.len(), 3);
         assert!(written[2].files.len() > 3);
-        let index = db.inner.index.read().unwrap().clone();
-        let bytes = v3_manifest(&index, &db.inner.writer.lock().unwrap());
+        let bytes = v3_manifest(&db);
         drop(db);
         fs::write(&manifest, bytes).unwrap();
         written
@@ -353,8 +493,13 @@ fn a_version_3_manifest_opens_as_runs_and_is_upgraded() {
     let again = decode_manifest(&v3).unwrap().0;
     assert_eq!(decoded.tables, again.tables, "migration is deterministic");
     let migrated = &decoded.tables[0].runs;
-    let files = |runs: &[Arc<SstRun>]| runs.iter().map(|r| r.files.clone()).collect::<Vec<_>>();
-    assert_eq!(files(migrated), files(&written));
+    let content = |runs: &[Arc<SstRun>]| -> Vec<_> {
+        runs.iter()
+            .map(|r| (r.files.clone(), r.seg_extents.clone()))
+            .collect()
+    };
+    assert_eq!(content(migrated), content(&written));
+    assert!(written[2].seg_extents.len() > 1);
     assert_eq!(
         decoded.table_manifest_bytes[0],
         decoded.tables[0].recompute_manifest_bytes()
@@ -434,28 +579,36 @@ fn inconsistent_runs_are_refused() {
     let check =
         |runs: Vec<SstRun>| validate_runs(&runs.into_iter().map(Arc::new).collect::<Vec<_>>());
     let input = || run(0, 0, Some(b"m"), &[file(1, b"a", b"z")]);
-    let output = || run(1, 2, None, &[file(2, b"a", b"l")]);
-    check(vec![input(), input(), output()]).unwrap();
-    check(vec![
-        run(0, 0, None, &[]),
-        input(),
-        input(),
-        output(),
-        run(1, 0, None, &[]),
-    ])
-    .unwrap();
+    let inputs = |last: SstRun| vec![input(), input(), input(), last];
+    let output = |level, merging| run(level, merging, None, &[file(2, b"a", b"l")]);
+    let merge = |mut inputs: Vec<SstRun>, output| {
+        inputs.push(output);
+        inputs
+    };
+    check(merge(inputs(input()), output(1, 4))).unwrap();
+    let mut around = merge(inputs(input()), output(1, 4));
+    around.insert(0, run(0, 0, None, &[]));
+    around.push(run(1, 0, None, &[]));
+    check(around).unwrap();
     for broken in [
-        vec![input(), output()],
-        vec![input(), input()],
-        vec![input(), run(0, 0, Some(b"n"), &[]), output()],
-        vec![input(), run(0, 0, None, &[]), output()],
-        vec![
-            input(),
-            run(0, 0, Some(b"m"), &[file(3, b"a", b"c")]),
-            output(),
-        ],
-        vec![input(), input(), run(1, 2, None, &[file(2, b"a", b"m")])],
+        // Too few, too many or no inputs, or no output.
+        merge(vec![input(), input()], output(1, 2)),
+        merge(merge(inputs(input()), input()), output(1, 5)),
+        vec![input(), output(1, 4)],
+        inputs(input()),
+        // Inputs that differ, or hold rows that moved to the output.
+        merge(inputs(run(0, 0, Some(b"n"), &[])), output(1, 4)),
+        merge(inputs(run(0, 0, None, &[])), output(1, 4)),
+        merge(
+            inputs(run(0, 0, Some(b"m"), &[file(3, b"a", b"c")])),
+            output(1, 4),
+        ),
+        // An output of the wrong level, or with rows that are still in the inputs.
+        merge(inputs(input()), output(0, 4)),
+        merge(inputs(input()), output(2, 4)),
+        merge(inputs(input()), run(1, 4, None, &[file(2, b"a", b"m")])),
         vec![run(1, 0, None, &[]), run(0, 0, None, &[])],
+        vec![run(41, 0, None, &[])],
     ] {
         assert!(check(broken.clone()).is_err(), "{broken:?}");
     }
@@ -466,18 +619,36 @@ fn inconsistent_runs_are_refused() {
             Ok(())
         })
         .unwrap();
-    assert!(SstRun::decode(&mut bytes.as_slice()).is_err());
+    assert!(
+        SstRun::decode(&mut bytes.as_slice()).is_err(),
+        "overlapping files"
+    );
+
+    let extents = SstRun {
+        seg_extents: BTreeMap::from([(1, 10), (2, 20)]),
+        ..Default::default()
+    };
+    bytes.clear();
+    extents
+        .encode(|chunk| {
+            bytes.extend_from_slice(chunk);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(SstRun::decode(&mut bytes.as_slice()).unwrap(), extents);
+    let second = bytes.len() - 12;
+    bytes[second] = 1;
+    assert!(
+        SstRun::decode(&mut bytes.as_slice()).is_err(),
+        "a segment listed twice"
+    );
 }
 
 const KILL_DIR: &str = "ETHREX_HISTORY_RUNS_KILL_DIR";
 const KILL_KEYS: u64 = 700;
 
 /// What round `round` of the writer below does to `model`, and to `tx` if it is given.
-fn kill_round(
-    round: u64,
-    model: &mut BTreeMap<Vec<u8>, Vec<u8>>,
-    mut tx: Option<&mut dyn StorageWriteBatch>,
-) {
+fn kill_round(round: u64, model: &mut Model, mut tx: Option<&mut dyn StorageWriteBatch>) {
     let mut random = Random(round.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
     for _ in 0..12 {
         let n = random.below(KILL_KEYS);

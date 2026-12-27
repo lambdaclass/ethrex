@@ -34,8 +34,9 @@
 //! cache (`<= 32 MiB`) and bounded descriptor cache (`<= 64` FDs). Each table keeps its recent
 //! changes in a `BTreeMap` and the rest of its key-to-[`ValueLoc`] index in immutable
 //! `idx-NNNNNN.sst` files, grouped into sorted runs (see `pure_rust_index::SstRun`). Runs merge in
-//! tiers and in bounded steps, so a commit never waits for a table to be rewritten.
+//! tiers and in steps, so a commit never waits for a table to be rewritten.
 
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 #[cfg(not(unix))]
@@ -63,10 +64,10 @@ use crate::api::{
 };
 use crate::backend::chain_history::ChainHistoryStore;
 use crate::backend::pure_rust_index::{
-    BatchCursor, DEFAULT_SST_BLOCK_CACHE_BYTES, SST_TARGET_FILE_BYTES, SstEntry, SstFileIdentity,
-    SstMergeIter, SstMeta, SstReaderPool, SstRun, advance_merge, is_key_in_range_deletes,
-    level_for_rows, next_merge, runs_from_v3, sst_filename, table_last_live_key, validate_runs,
-    verify_sst_file_footer, write_chunked_ssts,
+    BatchCursor, DEFAULT_SST_BLOCK_CACHE_BYTES, MAX_WAITING_RUNS, SST_TARGET_FILE_BYTES, SstEntry,
+    SstFileIdentity, SstMergeIter, SstMeta, SstReaderPool, SstRun, advance_merge,
+    is_key_in_range_deletes, level_for_rows, pending_merges, runs_from_v3, sst_filename,
+    table_last_live_key, validate_runs, verify_sst_file_footer, write_chunked_ssts,
 };
 use crate::error::StoreError;
 use crate::store::{HistoryLockGuard, acquire_history_lock_guard};
@@ -97,7 +98,7 @@ const MANIFEST_VERSION_V3: u32 = 3; // v3 adds disk-backed immutable idx-*.sst d
 const MANIFEST_VERSION: u32 = 4; // v4 groups the SSTs of a table into sorted runs with levels
 /// Tables under this fraction of the flush threshold stay in `manifest.bin` when others are flushed.
 const MIN_FLUSH_FRACTION: usize = 4;
-/// Rows one step of a run merge reads, in memtables. Bounds the work a commit waits for.
+/// Rows one step of a run merge reads, in memtables, and the least a commit merges if it can.
 const MERGE_STEP_MEMTABLES: usize = 16;
 
 /// Values `<= 64` bytes are stored inline in WAL/manifest (zero extra disk seek for small
@@ -2509,6 +2510,9 @@ struct PureRustHistoryInner {
     ssts: Arc<SstReaderPool>,
     sst_flush_threshold_entries: usize,
     sst_target_file_bytes: u64,
+    /// Rows written to index files, including the ones a later merge replaced.
+    #[cfg(test)]
+    index_rows_written: std::sync::atomic::AtomicU64,
     /// Number of currently live `PureRustReadView` / `PureRustLockedView` snapshots. Dead sealed
     /// segments and dead SST index files are reclaimed only when `active_snapshots == 0`.
     active_snapshots: AtomicUsize,
@@ -3135,6 +3139,8 @@ impl EthrexDbChainHistory {
                 ssts,
                 sst_flush_threshold_entries: sst_flush_threshold_entries.max(1),
                 sst_target_file_bytes: sst_target_file_bytes.max(4096),
+                #[cfg(test)]
+                index_rows_written: Default::default(),
                 active_snapshots: AtomicUsize::new(0),
                 exclusive_datadir_lock: std::sync::OnceLock::new(),
             }),
@@ -3223,7 +3229,7 @@ impl PureRustHistoryInner {
                 })?;
                 let resolved =
                     resolve_tx_location_merges(&idx_read, &self.segments, &self.ssts, &ops)?;
-                let has_unflushed_mem = idx_read.tables.iter().any(|t| !t.mem.is_empty());
+                let has_unflushed_mem = idx_read.tables.iter().any(|t| flush_due(t, 1));
                 match preflight_batch_limits(&idx_read, &ops, &resolved) {
                     Ok((frame_len, _projected_manifest_bytes)) => Ok((resolved, frame_len, false)),
                     Err(e)
@@ -3528,6 +3534,22 @@ impl PureRustHistoryInner {
         writer: &mut WriterState,
         force_flush_mem: bool,
     ) -> Result<(), StoreError> {
+        let first_id = writer.next_sst_id;
+        let compacted = self.compact_manifest(writer, force_flush_mem);
+        if compacted.is_err() {
+            // Merges read files that this attempt created and may have unlinked since.
+            for sst_id in first_id..writer.next_sst_id {
+                self.ssts.evict_sst(sst_id);
+            }
+        }
+        compacted
+    }
+
+    fn compact_manifest(
+        &self,
+        writer: &mut WriterState,
+        force_flush_mem: bool,
+    ) -> Result<(), StoreError> {
         writer.check_not_poisoned()?;
         let snapshot = {
             let idx = self.index.read().map_err(|_| {
@@ -3587,9 +3609,10 @@ impl PureRustHistoryInner {
 
         {
             let sst_build_res: Result<(), StoreError> = (|| {
-                // Rows a commit may merge. Every row passes through each level once, so twice the
-                // rows flushed for each level keeps up with all merges and leaves the work of
-                // one commit in proportion to the number of levels, not to the size of the table.
+                // Rows a commit merges: at least one step, and enough to keep up. Every row
+                // passes through each level once, so twice the rows flushed for each level is
+                // enough in the long run, and what the pending merges need in time covers flushes
+                // that get smaller after large ones.
                 let step_rows = self
                     .sst_flush_threshold_entries
                     .saturating_mul(MERGE_STEP_MEMTABLES) as u64;
@@ -3602,7 +3625,7 @@ impl PureRustHistoryInner {
                         runs: slot.runs.clone(),
                         ..Default::default()
                     };
-                    let rows = slot.mem.len() as u64;
+                    let rows = (slot.mem.len() + slot.range_deletes.len()) as u64;
                     // Without older runs there is nothing left for a deletion to hide.
                     let oldest = tbl.runs.is_empty();
                     let written = write_chunked_ssts(
@@ -3641,19 +3664,33 @@ impl PureRustHistoryInner {
                     *slot = Arc::new(tbl);
                     changed[tid] = true;
                 }
-                let merge_budget = merge_budget.max(step_rows);
+                let rows_due: u64 = compacted_index
+                    .tables
+                    .iter()
+                    .flat_map(|tbl| {
+                        pending_merges(&tbl.runs)
+                            .into_iter()
+                            .map(|merge| merge.rows_due(&tbl.runs))
+                    })
+                    .sum();
+                let merge_budget = merge_budget.max(rows_due).max(step_rows);
                 let mut merged_rows = 0u64;
-                while merged_rows < merge_budget {
-                    // Short merges first: they keep the number of runs a read visits low.
-                    let Some((tid, merge)) = compacted_index
-                        .tables
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(tid, tbl)| Some((tid, next_merge(&tbl.runs)?)))
-                        .min_by_key(|(tid, merge)| (merge.level, *tid))
-                    else {
+                // The level with the most waiting runs goes first, then the lowest one, whose
+                // merges are the shortest.
+                while let Some((tid, merge)) = compacted_index
+                    .tables
+                    .iter()
+                    .enumerate()
+                    .flat_map(|(tid, tbl)| {
+                        pending_merges(&tbl.runs)
+                            .into_iter()
+                            .map(move |merge| (tid, merge))
+                    })
+                    .min_by_key(|(tid, merge)| (Reverse(merge.waiting), merge.level, *tid))
+                {
+                    if merged_rows >= merge_budget && merge.waiting < MAX_WAITING_RUNS {
                         break;
-                    };
+                    }
                     let slot = &mut compacted_index.tables[tid];
                     let mut runs = slot.runs.clone();
                     merged_rows += advance_merge(
@@ -3680,6 +3717,13 @@ impl PureRustHistoryInner {
                 }
                 Ok(())
             })();
+            // Reserved even if nothing is published: caches know files by their id alone.
+            writer.next_sst_id = next_sst_id;
+            #[cfg(test)]
+            self.index_rows_written.fetch_add(
+                created_ssts.iter().map(|(sst, _)| sst.entry_count).sum(),
+                Ordering::Relaxed,
+            );
             if let Err(err) = sst_build_res {
                 for fname in &created_sst_files {
                     let _ = self.history_dir.remove_file_if_present(fname);
@@ -3900,7 +3944,6 @@ impl PureRustHistoryInner {
         writer.manifest_clean = true;
         writer.new_dir_entry_needs_sync = false;
         writer.last_manifest_identity = published_manifest_id;
-        writer.next_sst_id = next_sst_id;
         for (sst, fid) in created_ssts {
             writer
                 .known_sst_identities

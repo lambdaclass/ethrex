@@ -73,9 +73,12 @@ const MAX_LOADED_SST_META_BYTES: usize = 256 * 1024 * 1024;
 
 /// Runs of one level that merge into one run of the next.
 pub(super) const RUN_FANOUT: usize = 4;
-/// Levels past this one are not told apart, which no table reaches: each one holds
-/// [`RUN_FANOUT`] times the rows of the one before.
+/// Runs of this level do not merge further. No table reaches it: each level holds [`RUN_FANOUT`]
+/// times the rows of the one before.
 const MAX_RUN_LEVEL: u8 = 40;
+/// Complete runs a level may have waiting for a merge before a commit merges them whatever it
+/// costs, which bounds the runs a read visits.
+pub(super) const MAX_WAITING_RUNS: usize = 2 * RUN_FANOUT;
 
 const SST_ENTRY_TAG_INLINE: u8 = 1;
 const SST_ENTRY_TAG_SEGMENT: u8 = 2;
@@ -216,9 +219,17 @@ impl SstMeta {
 
 fn decode_seg_extents(bytes: &mut &[u8]) -> Result<BTreeMap<u32, u64>, StoreError> {
     let count = read_u32(bytes)?;
-    let mut extents = BTreeMap::new();
+    let mut extents: BTreeMap<u32, u64> = BTreeMap::new();
     for _ in 0..count {
         let seg_id = read_u32(bytes)?;
+        if extents
+            .last_key_value()
+            .is_some_and(|(&last, _)| last >= seg_id)
+        {
+            return Err(StoreError::Custom(
+                "corrupt manifest segment extents: not in order".to_string(),
+            ));
+        }
         extents.insert(seg_id, read_u64(bytes)?);
     }
     Ok(extents)
@@ -231,8 +242,9 @@ fn decode_seg_extents(bytes: &mut &[u8]) -> Result<BTreeMap<u32, u64>, StoreErro
 /// [`RUN_FANOUT`] complete runs of a level exist, the oldest ones merge into one run of the next
 /// level, so a row is rewritten once per level.
 ///
-/// A merge goes in steps, each published by its own manifest, so that no commit waits for all of
-/// it. The output run follows its inputs in the list. After a step it holds their rows with keys
+/// A merge goes in steps, so that a commit only waits for a share of it that follows from the rows
+/// flushed and the levels, not from the size of the table. Between commits a merge can stay
+/// unfinished, published as it is by the manifest. The output run follows its inputs in the list. After a step it holds their rows with keys
 /// below a resume key, and the inputs only count from that key on ([`Self::resume_at`]).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct SstRun {
@@ -253,6 +265,12 @@ pub(super) struct SstRun {
 impl SstRun {
     fn holds(&self, key: &[u8]) -> bool {
         self.resume_at.as_deref().is_none_or(|resume| key >= resume)
+    }
+
+    /// Rows and range deletes a merge of this run still has to read, or somewhat more.
+    fn rows_left(&self) -> u64 {
+        let rows: u64 = self.files.iter().map(|f| f.entry_count).sum();
+        rows + self.range_deletes.len() as u64
     }
 
     /// The file whose key range covers `key`.
@@ -364,6 +382,9 @@ pub(super) fn validate_runs(runs: &[Arc<SstRun>]) -> Result<(), StoreError> {
     if runs.windows(2).any(|pair| pair[0].level > pair[1].level) {
         return corrupt("levels out of order");
     }
+    if runs.iter().any(|run| run.level > MAX_RUN_LEVEL) {
+        return corrupt("unknown level");
+    }
     let mut inputs = 0;
     for (at, output) in runs.iter().enumerate().filter(|(_, run)| run.merging > 0) {
         let Some(first) = at.checked_sub(usize::from(output.merging)) else {
@@ -372,7 +393,9 @@ pub(super) fn validate_runs(runs: &[Arc<SstRun>]) -> Result<(), StoreError> {
         let merged = &runs[first..at];
         let resume = merged[0].resume_at.as_deref();
         let consistent = resume.is_some_and(|resume| {
-            output.resume_at.is_none()
+            merged.len() == RUN_FANOUT
+                && output.level == merged[0].level + 1
+                && output.resume_at.is_none()
                 && output
                     .files
                     .last()
@@ -447,44 +470,61 @@ pub(super) fn merge_extents(into: &mut BTreeMap<u32, u64>, from: BTreeMap<u32, u
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct PendingMerge {
     pub(super) level: u8,
+    /// Complete runs of the level that wait for the merge after this one.
+    pub(super) waiting: usize,
     pub(super) inputs: Range<usize>,
     /// Whether an earlier step already put the output after the inputs.
     pub(super) started: bool,
 }
 
-/// The pending merge of the lowest level. One merge per level is in progress at a time, and it
-/// takes the oldest runs, so that every run stays between its neighbours in age.
-pub(super) fn next_merge(runs: &[Arc<SstRun>]) -> Option<PendingMerge> {
+impl PendingMerge {
+    /// Rows to merge now so that the merge is done before its level fills up with waiting runs, if
+    /// that goes on as fast as it can: a flush adds one run to the lowest level, and the
+    /// [`RUN_FANOUT`] times fewer merges of each level one run to the next.
+    pub(super) fn rows_due(&self, runs: &[Arc<SstRun>]) -> u64 {
+        let left: u64 = runs[self.inputs.clone()]
+            .iter()
+            .map(|run| run.rows_left())
+            .sum();
+        let slots = MAX_WAITING_RUNS.saturating_sub(self.waiting).max(1) as u64;
+        let flushes = (RUN_FANOUT as u64).saturating_pow(self.level.into());
+        left.div_ceil(slots.saturating_mul(flushes))
+    }
+}
+
+/// The pending merges, at most one per level, lowest level first. A merge takes the oldest runs of
+/// its level, so that every run stays between its neighbours in age.
+pub(super) fn pending_merges(runs: &[Arc<SstRun>]) -> Vec<PendingMerge> {
+    let mut merges = Vec::new();
     let mut start = 0;
-    while let Some(level) = runs.get(start).map(|run| run.level) {
+    while let Some(level) = runs
+        .get(start)
+        .map(|run| run.level)
+        .filter(|&l| l < MAX_RUN_LEVEL)
+    {
         let end = start + runs[start..].partition_point(|run| run.level <= level);
-        // The output of a merge of this level comes first in a later one, right after its inputs.
-        if let Some(output) = runs.get(end).filter(|run| run.merging > 0) {
-            return Some(PendingMerge {
-                level,
-                inputs: end - usize::from(output.merging)..end,
-                started: true,
-            });
-        }
         // An unfinished output of the level below cannot be merged further yet.
         let complete = runs[start..end]
             .iter()
             .filter(|run| run.merging == 0)
             .count();
-        if complete >= RUN_FANOUT {
-            return Some(PendingMerge {
+        // The output of a merge of this level comes right after its inputs, first in the next one.
+        let started = runs.get(end).is_some_and(|run| run.merging > 0);
+        if started || complete >= RUN_FANOUT {
+            merges.push(PendingMerge {
                 level,
+                waiting: complete.saturating_sub(RUN_FANOUT),
                 inputs: end - RUN_FANOUT..end,
-                started: false,
+                started,
             });
         }
         start = end;
     }
-    None
+    merges
 }
 
 /// Runs `merge` for up to `row_limit` input rows and replaces the runs it touches in `runs`.
-/// Returns the rows read. The files written are added to `written`, whose names the caller unlinks
+/// Returns the rows read and range deletes carried over. The files written are added to `written`, whose names the caller unlinks
 /// if it does not publish the result.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn advance_merge(
@@ -503,6 +543,7 @@ pub(super) fn advance_merge(
         level,
         inputs,
         started,
+        ..
     } = merge;
     let after = inputs.end + usize::from(started);
     // Tombstones and range deletes hide rows of older runs, so they go only when there are none.
@@ -532,7 +573,7 @@ pub(super) fn advance_merge(
         (*runs[inputs.end]).clone()
     } else {
         SstRun {
-            level: level.saturating_add(1).min(MAX_RUN_LEVEL),
+            level: level + 1,
             range_deletes: merged_range_deletes(merged),
             ..Default::default()
         }
@@ -560,7 +601,8 @@ pub(super) fn advance_merge(
     if output.merging > 0 || !output.files.is_empty() || !output.range_deletes.is_empty() {
         replacement.push(Arc::new(output));
     }
-    let rows_read = rows.rows_read;
+    let deletes: usize = merged.iter().map(|run| run.range_deletes.len()).sum();
+    let rows_read = rows.rows_read + deletes as u64;
     drop(rows);
     runs.splice(inputs.start..after, replacement);
     Ok(rows_read)
