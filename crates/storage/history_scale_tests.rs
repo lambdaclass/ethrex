@@ -663,6 +663,60 @@ fn staging_markers_are_checked_and_end_at_any_height() {
     assert_eq!(canonical_staging::discard(backend).unwrap(), 7_001);
     assert_eq!(canonical_rows(&store), 0);
     assert_eq!(marker(&store), None);
+    let mut tx = backend.begin_write().unwrap();
+    let head = crate::store::chain_data_key(crate::utils::ChainDataIndex::LatestBlockNumber);
+    tx.put(CHAIN_DATA, &head, &u64::MAX.to_le_bytes()).unwrap();
+    tx.commit().unwrap();
+    put(u64::MAX - 3, u64::MAX);
+    assert_eq!(canonical_staging::discard(backend).unwrap(), 0);
+    assert_eq!(canonical_rows(&store), 1, "the head's own row");
     put(8, 7);
     assert!(canonical_staging::discard(backend).is_err());
+}
+
+/// Startup finds the chain history far ahead of EthrexDB, without the blocks to catch up.
+#[tokio::test]
+async fn reconciling_far_down_deletes_the_rows_or_stops_the_store() {
+    for (ahead, fails) in [(7_001, false), (7_002, true)] {
+        let headers = header_chain(CRASH_BLOCKS);
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(dir.path()).await;
+        store.add_block_headers_sync(headers.clone()).unwrap();
+        publish_pivot(&store, &headers).await.unwrap();
+        let latest = CRASH_BLOCKS + ahead;
+        let mut tx = store.backend_for_test().begin_write().unwrap();
+        for number in CRASH_BLOCKS + 1..=latest {
+            let hash = H256::from_low_u64_be(number).encode_to_vec();
+            tx.put(CANONICAL_BLOCK_HASHES, &number.to_le_bytes(), &hash)
+                .unwrap();
+        }
+        let head = crate::store::chain_data_key(crate::utils::ChainDataIndex::LatestBlockNumber);
+        tx.put(CHAIN_DATA, &head, &latest.to_le_bytes()).unwrap();
+        tx.commit().unwrap();
+        drop(tx);
+
+        if fails {
+            canonical_staging::FAIL_DISCARD_TO
+                .lock()
+                .unwrap()
+                .push(latest);
+        }
+        let reconciled = store.reconcile_v2_head_on_startup(true);
+        assert_eq!(reconciled.is_err(), fails, "{reconciled:?}");
+        if fails {
+            // Not even a repetition, which finds both heads equal, may go on with the old rows.
+            store.reconcile_v2_head_on_startup(true).unwrap_err();
+            store.get_canonical_block_hash_sync(latest).unwrap_err();
+            canonical_staging::FAIL_DISCARD_TO
+                .lock()
+                .unwrap()
+                .retain(|last| *last != latest);
+        }
+        drop(store);
+        let store = Store::new(dir.path(), EngineType::EthrexDbPureRust).unwrap();
+        assert_eq!(canonical_rows(&store), CRASH_BLOCKS as usize);
+        assert_eq!(marker(&store), None);
+        let head = store.read(CHAIN_DATA, head).unwrap().unwrap();
+        assert_eq!(head, CRASH_BLOCKS.to_le_bytes());
+    }
 }

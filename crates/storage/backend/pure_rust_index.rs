@@ -395,6 +395,10 @@ pub(super) fn validate_runs(runs: &[Arc<SstRun>]) -> Result<(), StoreError> {
         let consistent = resume.is_some_and(|resume| {
             merged.len() == RUN_FANOUT
                 && output.level == merged[0].level + 1
+                // The resume key is one of a row that is still to merge.
+                && merged.iter().any(|run| !run.files.is_empty())
+                // Nothing else hides the older rows below it that the inputs delete.
+                && (at + 1 == runs.len() || output.range_deletes == merged_range_deletes(merged))
                 && output.resume_at.is_none()
                 && output
                     .files

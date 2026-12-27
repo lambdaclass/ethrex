@@ -48,7 +48,7 @@ pub(crate) fn batch_rows() -> usize {
                 .ok()
                 .and_then(|rows| rows.parse().ok())
                 .unwrap_or(5_000)
-                .min(BATCH_ROWS)
+                .clamp(1, BATCH_ROWS)
         })
     }
     #[cfg(not(test))]
@@ -109,6 +109,11 @@ impl StagingMarker {
 /// Blocks whose row makes [`stage`] fail.
 #[cfg(test)]
 pub(crate) static FAIL_AT: std::sync::Mutex<Vec<BlockHash>> = std::sync::Mutex::new(Vec::new());
+
+/// Last heights of markers whose rows [`discard`] fails to delete.
+#[cfg(test)]
+pub(crate) static FAIL_DISCARD_TO: std::sync::Mutex<Vec<BlockNumber>> =
+    std::sync::Mutex::new(Vec::new());
 
 /// New heads whose update reports an error although its batch was written.
 #[cfg(test)]
@@ -182,15 +187,24 @@ pub(crate) fn discard(backend: &dyn StorageBackend) -> Result<u64, StoreError> {
         (marker, head)
     };
     // Without a head no row is canonical.
-    let mut next = head.map_or(marker.first, |head| {
-        marker.first.max(head.saturating_add(1))
-    });
     let mut discarded = 0u64;
-    while next <= marker.last {
+    // Nothing is above the highest height there is.
+    let first = head.map_or(Some(marker.first), |head| {
+        Some(marker.first.max(head.checked_add(1)?))
+    });
+    let mut next = first.unwrap_or(BlockNumber::MAX);
+    while first.is_some() && next <= marker.last {
         let end = marker
             .last
             .min(next.saturating_add(batch_rows() as u64 - 1));
         let mut tx = backend.begin_write()?;
+        #[cfg(test)]
+        if FAIL_DISCARD_TO
+            .lock()
+            .is_ok_and(|last| last.contains(&marker.last))
+        {
+            return Err(StoreError::Custom("injected discard failure".to_string()));
+        }
         for number in next..=end {
             tx.delete(CANONICAL_BLOCK_HASHES, &number.to_le_bytes())?;
         }
@@ -229,8 +243,10 @@ pub(crate) fn truncate(
         }
         .write(tx);
     }
-    for number in head.saturating_add(1)..=latest {
-        tx.delete(CANONICAL_BLOCK_HASHES, &number.to_le_bytes())?;
+    if head < latest {
+        for number in head + 1..=latest {
+            tx.delete(CANONICAL_BLOCK_HASHES, &number.to_le_bytes())?;
+        }
     }
     Ok(())
 }

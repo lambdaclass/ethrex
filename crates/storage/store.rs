@@ -164,8 +164,8 @@ impl ValidatedCanonicalChain {
 
 /// Canonical `(block_number, block_hash)` updates passed into `forkchoice_update_inner_entries`.
 /// `Contiguous` avoids materializing a `1+ GiB` `Vec<(BlockNumber, BlockHash)>` for 26M+ snap-sync
-/// canonicalizations while still committing all mappings and `LatestBlockNumber` in ONE single
-/// atomic database transaction.
+/// canonicalizations. All mappings become visible at once, with `LatestBlockNumber`, however many
+/// batches they take (see [`crate::canonical_staging`]).
 enum CanonicalUpdateEntries {
     Pairs(Vec<(BlockNumber, BlockHash)>),
     Contiguous {
@@ -274,7 +274,7 @@ pub fn decode_header_parent_and_number(bytes: &[u8]) -> Result<(H256, BlockNumbe
     Ok((parent_hash, number))
 }
 
-/// Reads one row. A canonical row above the head counts as absent: a publication may have staged
+/// Reads one row. A canonical row above the head, or without one, counts as absent: a publication may have staged
 /// it (see [`crate::canonical_staging`]).
 fn read_row(
     view: &dyn StorageReadView,
@@ -283,13 +283,17 @@ fn read_row(
 ) -> Result<Option<Vec<u8>>, StoreError> {
     if table == CANONICAL_BLOCK_HASHES
         && let Ok(number) = <[u8; 8]>::try_from(key)
-        && let Some(head) = view.get(
-            CHAIN_DATA,
-            &chain_data_key(ChainDataIndex::LatestBlockNumber),
-        )?
-        && BlockNumber::from_le_bytes(number) > decode_block_number(head)?
     {
-        return Ok(None);
+        let head = view
+            .get(
+                CHAIN_DATA,
+                &chain_data_key(ChainDataIndex::LatestBlockNumber),
+            )?
+            .map(decode_block_number)
+            .transpose()?;
+        if head.is_none_or(|head| BlockNumber::from_le_bytes(number) > head) {
+            return Ok(None);
+        }
     }
     view.get(table, key)
 }
@@ -9773,6 +9777,7 @@ impl Store {
         if !self.backend.is_inline_merkle_v2() {
             return Ok(V2StartupReconcileOutcome::NotApplicable);
         }
+        self.check_fcu_state_determinate()?;
         let _v2_guard = self.lock_v2_branch_mutation()?;
         let Some((d_num, d_hash, d_root)) = self.backend.inline_merkle_v2_durable_head_block()
         else {
@@ -10062,9 +10067,6 @@ impl Store {
             write_flushed_upto(tx.as_mut(), target_num)?;
         }
         tx.commit()?;
-        if canonical_staging::defers_truncation(target_num, rocks_latest) {
-            canonical_staging::discard(self.backend.as_ref())?;
-        }
 
         if let Some(flushed) = current_flushed
             && flushed > target_num
@@ -10088,6 +10090,11 @@ impl Store {
         self.canonical
             .set_forkchoice_numbers(new_safe, new_finalized);
         self.notify_sync_status_changed();
+        // The head has moved, on disk and here. Old rows that cannot be deleted stop this store.
+        if canonical_staging::defers_truncation(target_num, rocks_latest) {
+            self.fcu_commit_ctx.discard_staged_canonical_rows();
+            self.check_fcu_state_determinate()?;
+        }
         warn!(
             from_latest = rocks_latest,
             to_number = target_num,
@@ -15408,8 +15415,8 @@ impl Store {
         .map_err(|e| StoreError::Custom(format!("Task panicked: {}", e)))?
     }
 
-    /// Commits a [`ValidatedCanonicalChain`] and advances canonical head in ONE single atomic
-    /// database transaction under `fcu_lock`.
+    /// Commits a [`ValidatedCanonicalChain`] and advances the canonical head to it in one atomic
+    /// step under `fcu_lock`, after writing what does not fit in one batch ahead of it.
     ///
     /// Re-verifies the validated canonical anchor under `fcu_lock` before staging any writes or
     /// updating memory, and moves `OwnedMutexGuard` + `latest_block_header` commit/rollback into
@@ -15504,7 +15511,7 @@ impl Store {
     /// Updates the canonical chain.
     /// Inserts new canonical blocks, removes blocks beyond the new head,
     /// and updates the head, safe, and finalized block pointers.
-    /// All operations are performed in a single database transaction.
+    /// They become visible together, in the write batch that moves the head.
     pub async fn forkchoice_update(
         &self,
         new_canonical_blocks: Vec<(BlockNumber, BlockHash)>,
@@ -21113,7 +21120,8 @@ impl Store {
             }
             crash_point!(AnchorAfterWrite, Some(head), detail);
             if reanchor && canonical_staging::defers_truncation(head, latest) {
-                canonical_staging::discard(self.backend.as_ref())?;
+                self.fcu_commit_ctx.discard_staged_canonical_rows();
+                self.check_fcu_state_determinate()?;
             }
         }
         // Always synchronize the in-memory buffer watermark with the durable resolved head (even

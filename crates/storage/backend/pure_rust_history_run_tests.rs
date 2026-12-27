@@ -607,6 +607,16 @@ fn inconsistent_runs_are_refused() {
         merge(inputs(input()), output(0, 4)),
         merge(inputs(input()), output(2, 4)),
         merge(inputs(input()), run(1, 4, None, &[file(2, b"a", b"m")])),
+        // A deletion that the output must hold for the older run, and does not.
+        {
+            let mut deleting = input();
+            deleting.range_deletes.insert(b"b".to_vec(), b"y".to_vec());
+            let mut runs = merge(inputs(deleting), output(1, 4));
+            runs.push(run(1, 0, None, &[file(3, b"a", b"z")]));
+            runs
+        },
+        // No row left to merge.
+        merge(vec![run(0, 0, Some(b"m"), &[]); 4], output(1, 4)),
         vec![run(1, 0, None, &[]), run(0, 0, None, &[])],
         vec![run(41, 0, None, &[])],
     ] {
