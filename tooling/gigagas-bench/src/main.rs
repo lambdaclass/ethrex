@@ -11,6 +11,10 @@ use ethrex_gigagas_bench::{
 };
 use serde::Serialize;
 
+#[cfg(all(feature = "jemalloc", not(target_env = "msvc")))]
+#[global_allocator]
+static ALLOC: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum CliWorkload {
     #[value(name = "eth-transfers")]
