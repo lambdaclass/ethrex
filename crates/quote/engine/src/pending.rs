@@ -40,6 +40,8 @@ use std::{
 const FRESH: Duration = Duration::from_millis(250);
 /// Most time to spend running transactions. Those that pay most have run by then.
 const PATIENCE: Duration = Duration::from_millis(300);
+/// Withdrawals are counted in these.
+const GWEI: u64 = 1_000_000_000;
 
 /// The pools after some transactions that are in no block yet.
 pub struct Ahead {
@@ -147,7 +149,7 @@ impl QuoteEngine {
         let ran = Ran {
             logs: logs.cloned().collect(),
             transactions: built.payload.body.transactions.len(),
-            changes: built.account_updates.clone(),
+            changes: before_withdrawals(built),
             built: Some(block.clone()),
         };
         let ahead = self.settle(&old, &head, state, view, ran, known)?;
@@ -268,6 +270,22 @@ impl QuoteEngine {
             without_makers: None,
         })
     }
+}
+
+/// What the transactions of a block changed. Withdrawals are paid after the last one, so a swap at
+/// the end of the block cannot spend them. The system contracts called after that stay as they
+/// are then: no pool asks them.
+fn before_withdrawals(built: &PayloadBuildResult) -> Vec<AccountUpdate> {
+    let mut changes = built.account_updates.clone();
+    for withdrawal in built.payload.body.withdrawals.iter().flatten() {
+        let paid = U256::from(withdrawal.amount) * U256::from(GWEI);
+        let mut accounts = changes.iter_mut();
+        let account = accounts.find(|account| account.address == withdrawal.address);
+        if let Some(info) = account.and_then(|account| account.info.as_mut()) {
+            info.balance = info.balance.saturating_sub(paid);
+        }
+    }
+    changes
 }
 
 /// What transactions did, wherever they ran.

@@ -22,6 +22,8 @@ pub struct Building {
     built: Arc<BuiltBlock>,
     /// The confirmed pools it started from.
     base: Arc<Snapshot>,
+    /// Tells the follower to stop.
+    stop: CancellationToken,
 }
 
 /// Follows the blocks that the node builds. It works on a thread of its own, after the builder
@@ -55,7 +57,9 @@ impl BuildingQuotes {
         // The snapshot is read last. Read first, it could be an old one that still fits.
         let building = self.latest.load_full()?;
         let base = self.engine.snapshot()?;
-        let holds = building.built.is_current() && Arc::ptr_eq(&building.base, &base);
+        let holds = building.built.is_current()
+            && !building.stop.is_cancelled()
+            && Arc::ptr_eq(&building.base, &base);
         holds.then_some(building)
     }
 
@@ -110,6 +114,7 @@ impl BuildingQuotes {
                     ahead: Arc::new(ahead),
                     built: block,
                     base,
+                    stop,
                 }))
             });
             match quoted.await {

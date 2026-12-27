@@ -679,46 +679,49 @@ impl<'a> Bench<'a> {
     /// they keep balances, so this looks at what the answer reads.
     fn slot(&self, token: Address, question: Bytes) -> Result<H256, SwapError> {
         let key = (token, question.clone());
-        let mut slots = self.engine.slots.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(slot) = slots.get(&key) {
-            return Ok(*slot);
-        }
+        let slots = || self.engine.slots.lock().unwrap_or_else(|e| e.into_inner());
         let tx = GenericTransaction {
             to: TxKind::Call(token),
             input: question,
             gas: Some(GAS),
             ..Default::default()
         };
-        let odd = || SwapError::OddToken(token);
-        let read = self
-            .vm(Overrides::new())
-            .create_access_list(&tx, &self.next)
-            .map_err(|_| odd())?;
-        let of_token = read.1.into_iter().filter(|(address, _)| *address == token);
-        let marker = U256::from(0x5e11_e2f0_0d5e_u64);
-        for slot in of_token.flat_map(|(_, slots)| slots) {
+        // Whether the answer is what the slot holds.
+        let decides = |slot: H256| {
+            let marker = U256::from(0x5e11_e2f0_0d5e_u64);
             let changed = StateOverride {
                 storage_mode: StorageMode::Diff(BTreeMap::from([(slot, marker)])),
                 ..StateOverride::default()
             };
             let mut vm = self.vm(Overrides::from([(token, changed)]));
             let done = vm.simulate_tx_from_generic(&tx, &self.next, ExecutionGasCap::Lifted);
-            if let Ok(ExecutionResult::Success { output, .. }) = done
-                && output.len() == 32
-                && U256::from_big_endian(&output) == marker
-            {
-                // Transactions that never land must not decide where to look later.
-                if self.ahead {
-                    return Ok(slot);
-                }
-                if slots.len() >= MAX_SLOTS {
-                    slots.clear();
-                }
-                slots.insert(key, slot);
-                return Ok(slot);
-            }
+            matches!(done, Ok(ExecutionResult::Success { output, .. })
+                if output.len() == 32 && U256::from_big_endian(&output) == marker)
+        };
+        let known = slots().get(&key).copied();
+        // The transactions ahead can have changed the token's code.
+        if let Some(slot) = known.filter(|slot| !self.ahead || decides(*slot)) {
+            return Ok(slot);
         }
-        Err(odd())
+        let odd = || SwapError::OddToken(token);
+        let read = self
+            .vm(Overrides::new())
+            .create_access_list(&tx, &self.next)
+            .map_err(|_| odd())?;
+        let of_token = read.1.into_iter().filter(|(address, _)| *address == token);
+        let slot = of_token
+            .flat_map(|(_, slots)| slots)
+            .find(|slot| decides(*slot))
+            .ok_or_else(odd)?;
+        // Transactions that never land must not decide where to look later.
+        if !self.ahead {
+            let mut slots = slots();
+            if slots.len() >= MAX_SLOTS {
+                slots.clear();
+            }
+            slots.insert(key, slot);
+        }
+        Ok(slot)
     }
 
     /// What `sender` really has.

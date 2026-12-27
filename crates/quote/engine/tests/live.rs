@@ -14,7 +14,7 @@ use ethrex_common::{
     Address, H256, U256,
     types::{
         AccountUpdate, Block, BlockHeader, EIP1559Transaction, GenericTransaction, Genesis,
-        GenesisAccount, Log, MempoolTransaction, Transaction, TxKind,
+        GenesisAccount, Log, MempoolTransaction, Transaction, TxKind, Withdrawal,
     },
     utils::keccak,
 };
@@ -3556,6 +3556,7 @@ async fn only_the_node_sees_the_block_being_built() {
     }
     let before = answers().await;
     let confirmed = engine.snapshot().unwrap();
+    let mut public = engine.changes();
 
     // The first block is ready at once, and a later transaction makes a better one.
     wait_in(
@@ -3623,6 +3624,9 @@ async fn only_the_node_sees_the_block_being_built() {
         assert!(subscribed.is_err(), "{wanted}");
     }
 
+    // Subscriptions wake up for this alone, and it says nothing.
+    assert!(!public.has_changed().unwrap());
+    public.mark_unchanged();
     // Once it is in the chain everybody hears. The next block is built before the engine knows,
     // and quoted when it does.
     let block = built.payload;
@@ -3670,6 +3674,40 @@ async fn only_the_node_sees_the_block_being_built() {
     stop.cancel();
     following.await.unwrap();
     assert!(building.latest().is_none());
+}
+
+/// Withdrawals are paid after the last transaction, so a swap cannot spend them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_swap_in_the_block_being_built_comes_before_withdrawals() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = Chain::new(dir.path(), genesis()).await;
+    let head = chain.store.get_block_header(0).unwrap().unwrap();
+    let pairs = [(address(WETH), address(USDC))];
+    let engine = QuoteEngine::new(chain.store.clone(), &pairs);
+    engine.update().unwrap();
+    let owner = Address::repeat_byte(0x77);
+    let mut template = chain.template(&head, 0);
+    template.body.withdrawals = Some(vec![Withdrawal {
+        index: 0,
+        validator_index: 0,
+        address: owner,
+        amount: 32_000_000_000,
+    }]);
+    let built = chain
+        .blockchain
+        .build_payload_with_transactions(template, vec![]);
+    let built = built.unwrap();
+    let paid = built.account_updates.iter().find(|a| a.address == owner);
+    let paid = paid.and_then(|a| a.info.as_ref()).unwrap().balance;
+    assert_eq!(paid, U256::from(32 * E18));
+    let ahead = engine.after_block(&built).unwrap();
+    let order = Order {
+        token_in: address(ETH),
+        sender: Some(owner),
+        ..sell_weth(E18)
+    };
+    let swap = engine.swap_after(&order, &ahead).unwrap();
+    assert!(swap.lacks.unwrap().balance);
 }
 
 /// Keeps what is logged on one thread.

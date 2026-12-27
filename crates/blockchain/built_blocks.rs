@@ -101,6 +101,10 @@ impl BuiltBlocks {
         until: Instant,
     ) -> Option<Arc<BuiltBlock>> {
         let slot = self.slot.get()?.upgrade()?;
+        // Its slot is over, so it must not take the place of one that can still be proposed.
+        if Instant::now() >= until {
+            return None;
+        }
         let number = slot.newest.fetch_add(1, Ordering::AcqRel) + 1;
         let missed = slot.latest.swap(Some(Arc::new(BuiltBlock {
             result: Arc::clone(result),
@@ -215,6 +219,8 @@ mod tests {
         assert!(!first.is_current(), "even before the next is picked up");
         let second = feed.next().await;
         assert!(second.is_current());
+        assert!(blocks.publish(&block(9), &build, Instant::now()).is_none());
+        assert!(second.is_current(), "what comes too late changes nothing");
         build.cancel();
         assert!(!second.is_current());
         second.ended().await;
