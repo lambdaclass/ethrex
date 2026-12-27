@@ -35,10 +35,10 @@
             const path_to_root = "";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "searchindex-917fff66.js";
+            window.path_to_searchindex_js = "searchindex-775a39a4.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="toc-d19d1559.js"></script>
+        <script src="toc-62f5f761.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -15599,10 +15599,10 @@ with <code>schema_id</code> little-endian at offset 41.</li>
 <tbody>
 <tr><td><code>ethrex-replay block</code></td><td>Replay a single block.</td></tr>
 <tr><td><code>ethrex-replay blocks</code></td><td>Replay a list of specific block numbers, a range of blocks, or from a specific block to the latest (see <code>ethrex-replay blocks --help</code>)</td></tr>
-<tr><td><code>ethrex-replay block-composition</code></td><td></td></tr>
-<tr><td><code>ethrex-replay custom</code></td><td>Build your block before replaying it.</td></tr>
+<tr><td><code>ethrex-replay block-composition</code></td><td>Chart what the transactions of blocks are, as HTML files.</td></tr>
+<tr><td><code>ethrex-replay custom</code></td><td>Generate and replay synthetic blocks: transfers, ERC20, Uniswap, deployments, compute and state stress. See <a href="#custom-l1-blocks">Custom blocks</a>.</td></tr>
 <tr><td><code>ethrex-replay transaction</code></td><td>Replay a single transaction of a block.</td></tr>
-<tr><td><code>ethrex-replay cache</code></td><td>Generate witness data prior to block replay (see <code>ethrex-replay cache --help</code>)</td></tr>
+<tr><td><code>ethrex-replay generate-input</code></td><td>Generate the input of the guest program, to call a zkVM directly. See <a href="#generate-input">Generate input</a>.</td></tr>
 </tbody>
 </table>
 </div>
@@ -15648,20 +15648,21 @@ You can set the max requests per second to the RPC url with the environment vari
 <div class="table-wrapper">
 <table>
 <thead>
-<tr><th>zkVM</th><th>Hoodi</th><th>Sepolia</th><th>Mainnet</th><th>Public ethrex L2s</th></tr>
+<tr><th>zkVM</th><th>L1 blocks from Amsterdam on</th><th>Public ethrex L2s</th></tr>
 </thead>
 <tbody>
-<tr><td>RISC0</td><td>✅</td><td>✅</td><td>✅</td><td>✅</td></tr>
-<tr><td>SP1</td><td>✅</td><td>✅</td><td>✅</td><td>✅</td></tr>
-<tr><td>OpenVM</td><td>⚠️</td><td>🔜</td><td>🔜</td><td>🔜</td></tr>
-<tr><td>ZisK</td><td>🔜</td><td>🔜</td><td>⚠️</td><td>🔜</td></tr>
-<tr><td>Jolt</td><td>🔜</td><td>🔜</td><td>🔜</td><td>🔜</td></tr>
-<tr><td>Nexus</td><td>🔜</td><td>🔜</td><td>🔜</td><td>🔜</td></tr>
-<tr><td>Pico</td><td>🔜</td><td>🔜</td><td>🔜</td><td>🔜</td></tr>
-<tr><td>Ziren</td><td>🔜</td><td>🔜</td><td>🔜</td><td>🔜</td></tr>
+<tr><td>RISC0</td><td>⚠️</td><td>✅</td></tr>
+<tr><td>SP1</td><td>⚠️</td><td>✅</td></tr>
+<tr><td>ZisK</td><td>⚠️</td><td>🔜</td></tr>
+<tr><td>Jolt</td><td>🔜</td><td>🔜</td></tr>
+<tr><td>Nexus</td><td>🔜</td><td>🔜</td></tr>
+<tr><td>Pico</td><td>🔜</td><td>🔜</td></tr>
+<tr><td>Ziren</td><td>🔜</td><td>🔜</td></tr>
 </tbody>
 </table>
 </div>
+<p>The input of the L1 guest programs is the one of the execution specs, which has no form for blocks from before the Amsterdam fork. Those can be executed without a zkVM, but not proven.</p>
+<p>The input for L1 blocks is tested by running the guest program natively. It has not been run in a zkVM yet.</p>
 <h2 id="getting-started-1"><a class="header" href="#getting-started-1">Getting Started</a></h2>
 <h3 id="dependencies-1"><a class="header" href="#dependencies-1">Dependencies</a></h3>
 <p>These dependencies are optional, install them only if you want to run with the features <code>risc0</code> or <code>sp1</code> respectively.
@@ -15778,6 +15779,7 @@ cargo r -r -p ethrex-replay --features l2,risc0,gpu -- &lt;COMMAND&gt; [ARGS]
 <li><a href="#prove-an-l2-batch">Prove an L2 batch</a></li>
 <li><a href="#execute-a-transaction">Execute a transaction</a></li>
 <li><a href="#plot-block-composition">Plot block composition</a></li>
+<li><a href="#generate-input">Generate input</a></li>
 </ul>
 <blockquote class="blockquote-tag blockquote-tag-important">
 <p class="blockquote-tag-title"><svg viewbox="0 0 16 16" width="18" height="18"><path d="M0 1.75C0 .784.784 0 1.75 0h12.5C15.216 0 16 .784 16 1.75v9.5A1.75 1.75 0 0 1 14.25 13H8.06l-2.573 2.573A1.458 1.458 0 0 1 3 14.543V13H1.75A1.75 1.75 0 0 1 0 11.25Zm1.75-.25a.25.25 0 0 0-.25.25v9.5c0 .138.112.25.25.25h2a.75.75 0 0 1 .75.75v2.19l2.72-2.72a.749.749 0 0 1 .53-.22h6.5a.25.25 0 0 0 .25-.25v-9.5a.25.25 0 0 0-.25-.25Zm7 2.25v2.5a.75.75 0 0 1-1.5 0v-2.5a.75.75 0 0 1 1.5 0ZM9 9a1 1 0 1 1-2 0 1 1 0 0 1 2 0Z"></path></svg>Important</p>
@@ -15832,6 +15834,26 @@ ethrex-replay l2 transaction &lt;TX_HASH&gt; --execute --rpc-url &lt;RPC_URL&gt;
 </code></pre>
 <h3 id="plot-block-composition"><a class="header" href="#plot-block-composition">Plot block composition</a></h3>
 <pre><code>ethrex-replay block-composition --start-block &lt;START_BLOCK&gt; --end-block &lt;END_BLOCK&gt; --rpc-url &lt;RPC_URL&gt; --network &lt;NETWORK&gt;
+</code></pre>
+<h3 id="generate-input"><a class="header" href="#generate-input">Generate input</a></h3>
+<p>Generate the binary input for the guest program so you can generate a proof without using <code>ethrex-replay</code>, by invoking the zkVM directly. This is useful when you want to pass the guest ELF file (which you can download in the <a href="https://github.com/lambdaclass/ethrex">ethrex</a> releases) and the input (generated with this command) directly to the zkVM prover.</p>
+<blockquote class="blockquote-tag blockquote-tag-note">
+<p class="blockquote-tag-title"><svg viewbox="0 0 16 16" width="18" height="18"><path d="M0 8a8 8 0 1 1 16 0A8 8 0 0 1 0 8Zm8-6.5a6.5 6.5 0 1 0 0 13 6.5 6.5 0 0 0 0-13ZM6.5 7.75A.75.75 0 0 1 7.25 7h1a.75.75 0 0 1 .75.75v2.75h.25a.75.75 0 0 1 0 1.5h-2a.75.75 0 0 1 0-1.5h.25v-2h-.25a.75.75 0 0 1-.75-.75ZM8 6a1 1 0 1 1 0-2 1 1 0 0 1 0 2Z"></path></svg>Note</p>
+<ol>
+<li>You can specify a single block with <code>--block</code>, a list of blocks with <code>--blocks</code>, or a range with <code>--from</code> and <code>--to</code>.</li>
+<li>If <code>--to</code> is not specified when using <code>--from</code>, the latest block will be used.</li>
+<li>The output files are named <code>ethrex_&lt;network&gt;_&lt;block&gt;_input.bin</code> and stored in the specified output directory.</li>
+<li>The <code>generate-input</code> command is only available for L1 (not available with the <code>l2</code> feature).</li>
+</ol>
+</blockquote>
+<pre><code># Generate input for a single block
+ethrex-replay generate-input --block &lt;BLOCK_NUMBER&gt; --rpc-url &lt;RPC_URL&gt;
+
+# Generate input for a range of blocks
+ethrex-replay generate-input --from &lt;START_BLOCK&gt; --to &lt;END_BLOCK&gt; --rpc-url &lt;RPC_URL&gt;
+
+# Generate input for specific blocks with a custom output directory
+ethrex-replay generate-input --blocks &lt;BLOCK_1&gt;,&lt;BLOCK_2&gt;,&lt;BLOCK_3&gt; --output-dir ./my_inputs --rpc-url &lt;RPC_URL&gt;
 </code></pre>
 <hr>
 <h2 id="benchmarking--profiling"><a class="header" href="#benchmarking--profiling">Benchmarking &amp; Profiling</a></h2>
@@ -15899,9 +15921,602 @@ Here they mention two different solutions that we have to implement in order to 
 <p>In our code we only applied the first solution by injecting all possible nodes to the execution witness that we build when using <code>eth_getProof</code>, that’s why the witness when using this method will be larger than the witness obtained with <code>debug_executionWitness</code>.</p>
 <p>We didn’t apply the second change because it needs a change to the MPT that we don’t want in our code. However we were able to solve it for execution without using a zkVM by injecting some “fake nodes” to the trie just before execution that have the expected hash but their RLP content doesn’t match to it. This way we can “trick” the Trie into thinking that it has the branch nodes when in fact, it doesn’t.</p>
 <div style="break-before: page; page-break-before: always;"></div><link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.4/dist/katex.min.css">
+<h1 id="custom-l1-blocks"><a class="header" href="#custom-l1-blocks">Custom L1 Blocks</a></h1>
+<p><code>ethrex-replay custom</code> generates synthetic L1 blocks in-process and executes or
+proves them, with no live network or RPC endpoint. It is a benchmark-grade
+workload generator: each block is filled with a single chosen workload so you
+can measure how ethrex (and the zkVM backends) handle a specific kind of load —
+plain transfers, ERC20 activity, a Uniswap swap mix, contract deployments, or
+targeted compute/state stress.</p>
+<h2 id="quick-start-4"><a class="header" href="#quick-start-4">Quick start</a></h2>
+<pre><code class="language-bash"># A block of 1,000 ETH transfers, executed without a zkVM.
+ethrex-replay custom block --tx eth-transfer --n-txs 1000 --no-zkvm
+
+# A block of ERC20 transfers, executed (default action) on the Exec backend.
+ethrex-replay custom block --tx erc20-transfer --n-txs 500
+
+# A 3-block batch of Uniswap V2 swaps.
+ethrex-replay custom batch --n-blocks 3 --tx uniswap-v2-swap --n-txs 200
+
+# Fill a block to ~100M gas of keccak hashing and profile it over 10 runs.
+ethrex-replay custom block --tx keccak --gas-target 100000000 --no-zkvm --repeat 10
+</code></pre>
+<p>Example output (the per-block line, followed by the batch summary):</p>
+<pre><code>[local-devnet] Block: 1, Gas: 9934290, #Txs: 10, Execution Time: 00s 174ms
+Custom workload 'keccak' (seed 0): 1 block(s), 10 transaction(s), 9934290 total gas
+</code></pre>
+<h2 id="workload-catalog"><a class="header" href="#workload-catalog">Workload catalog</a></h2>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Workload</th><th>What it stresses</th><th>Per-tx gas</th><th>Knobs</th></tr>
+</thead>
+<tbody>
+<tr><td><code>eth-transfer</code></td><td>Signature recovery and account-trie updates; no EVM</td><td>~21k</td><td>—</td></tr>
+<tr><td><code>erc20-transfer</code></td><td>Light EVM, warm storage reads/writes, logs</td><td>~52k</td><td>—</td></tr>
+<tr><td><code>uniswap-v2-swap</code></td><td>Realistic DeFi: 4-contract call graph (router → token.transferFrom / pair.swap → token.transfer), fixed-point math</td><td>~85k</td><td>—</td></tr>
+<tr><td><code>contract-deploy</code></td><td>CREATE, initcode execution, code-deposit cost, code-growth witness</td><td>tunable</td><td><code>--deploy-code-size</code></td></tr>
+<tr><td><code>keccak</code></td><td>KECCAK256 hashing throughput</td><td><code>--tx-gas</code></td><td><code>--tx-gas</code></td></tr>
+<tr><td><code>mulmod</code></td><td>256-bit modular multiplication (worst-case operands)</td><td><code>--tx-gas</code></td><td><code>--tx-gas</code></td></tr>
+<tr><td><code>ecrecover</code></td><td>secp256k1 recovery precompile (valid signature, real work)</td><td><code>--tx-gas</code></td><td><code>--tx-gas</code></td></tr>
+<tr><td><code>sstore-fresh</code></td><td>State growth: every write hits a fresh keccak-spread slot</td><td><code>--tx-gas</code></td><td><code>--tx-gas</code></td></tr>
+<tr><td><code>sload-cold</code></td><td>Witness size: cold reads over pre-seeded storage</td><td><code>--tx-gas</code></td><td><code>--tx-gas</code>, <code>--prestate-slots</code></td></tr>
+</tbody>
+</table>
+</div>
+<p>The compute and state workloads (<code>keccak</code>, <code>mulmod</code>, <code>ecrecover</code>, <code>sstore-fresh</code>,
+<code>sload-cold</code>) all run the same bytecode loop template, sized so each transaction
+burns close to <code>--tx-gas</code>. Identical gas, very different cost profiles — for
+example, at 1M gas/tx a <code>mulmod</code> block takes far longer to execute than an
+<code>sstore-fresh</code> block, which is exactly the signal the generator exists to
+expose.</p>
+<h2 id="block-sizing"><a class="header" href="#block-sizing">Block sizing</a></h2>
+<p>Two mutually exclusive ways to size a block:</p>
+<ul>
+<li><code>--n-txs N</code>: include exactly <code>N</code> transactions per block. If they don’t all fit
+under the block gas limit, a warning names how many were left out.</li>
+<li><code>--gas-target G</code>: fill each block to roughly <code>G</code> gas. The transaction count is
+derived from the workload’s per-transaction cost, and the genesis gas limit is
+raised so the target is reachable (a block’s gas limit can otherwise only grow
+by 1/1024 per block).</li>
+</ul>
+<p>In a batch (<code>custom batch --n-blocks N</code>), the sizing applies to <strong>each</strong> block:
+<code>--n-txs 100 --n-blocks 3</code> produces three 100-transaction blocks, and a single
+execution witness spans all three. Generator state (sender nonces, storage-slot
+cursors) threads continuously across blocks, so <code>sstore-fresh</code>/<code>sload-cold</code>
+touch disjoint slots in every block and state grows monotonically across the
+batch.</p>
+<h2 id="determinism-and-reproducibility"><a class="header" href="#determinism-and-reproducibility">Determinism and reproducibility</a></h2>
+<ul>
+<li>
+<p><code>--seed S</code> drives all randomness (sender keys, recipients, generated values).
+Two identical invocations produce byte-identical blocks.</p>
+</li>
+<li>
+<p><code>--n-senders K</code> (default 8) derives <code>K</code> sender accounts from the seed and funds
+them in genesis. Transactions are distributed round-robin so each sender’s
+nonces stay sequential.</p>
+</li>
+<li>
+<p>Every run persists its cache. Re-run the exact same block without regenerating
+it with <code>--cached</code>:</p>
+<pre><code class="language-bash">ethrex-replay custom block --tx erc20-transfer --n-txs 500 --seed 7
+ethrex-replay custom block --tx erc20-transfer --n-txs 500 --seed 7 --cached
+</code></pre>
+</li>
+</ul>
+<h2 id="replay-options"><a class="header" href="#replay-options">Replay options</a></h2>
+<p>The custom subcommands accept the standard replay options:</p>
+<ul>
+<li><code>--no-zkvm</code> executes through <code>Blockchain::add_block_pipeline</code> instead of a zkVM
+backend, and <code>--repeat N</code> runs it <code>N</code> times and reports timing statistics
+(median, p95, …) — the path used for native performance profiling.</li>
+<li><code>--zkvm &lt;backend&gt; --action prove</code> proves the generated block.</li>
+<li><code>--save-program-input &lt;path&gt;</code> writes the serialized guest <code>ProgramInput</code>.</li>
+<li><code>--bench</code> writes the <code>bench_latest.json</code> used by the benchmarks pipeline.</li>
+</ul>
+<p><code>--no-zkvm</code> currently supports single-block runs only; use <code>custom block</code> (not a
+multi-block batch) when profiling.</p>
+<h2 id="architecture-4"><a class="header" href="#architecture-4">Architecture</a></h2>
+<pre><code class="language-text"> base LocalDevnet genesis
+        │
+        ▼
+ ┌─────────────────────────────────────────────────────────┐
+ │ genesis enrichment (build time, never in a block)       │
+ │  • fund seed-derived senders                            │
+ │  • prepare_genesis: inject synthetic contracts /        │
+ │    pre-seeded storage (compute &amp; state workloads)       │
+ │  • setup_txs executed on a scratch chain, the resulting │
+ │    account updates folded into genesis.alloc            │
+ │    (ERC20 deploy + mints, Uniswap deploy + liquidity)   │
+ └─────────────────────────────────────────────────────────┘
+        │  enriched genesis = the world
+        ▼
+ produce N blocks ── each contains ONLY workload transactions
+        │
+        ▼
+ generate execution witness (spans all blocks)
+        │
+        ▼
+ Cache { blocks, witness } ──► execute / prove / profile ──► Report
+</code></pre>
+<p>The <strong>pure-blocks invariant</strong> is the central design choice: every block produced
+by <code>custom</code> contains only transactions of the requested workload. Provisioning
+(token deploys, mints, liquidity) never appears as a transaction in a block.
+Instead, setup transactions run at build time on a throwaway chain, and their
+resulting state (balances, nonces, code, storage) is folded into the genesis
+allocation that the real chain starts from. This keeps measured blocks clean and
+makes <code>custom block</code> produce exactly one block.</p>
+<p>For contracts whose storage layout we own (the compute/state loop contracts and
+the <code>sload-cold</code> pre-state), genesis state is injected directly. For third-party
+contracts (ERC20, Uniswap), the genesis fold runs their real setup transactions
+so the storage layout is computed by the EVM rather than hand-crafted — correct
+by construction.</p>
+<h2 id="adding-a-workload"><a class="header" href="#adding-a-workload">Adding a workload</a></h2>
+<ol>
+<li>Add a variant to the <code>Workload</code> enum in <code>src/workloads/mod.rs</code> and give it a
+name in <code>name()</code>.</li>
+<li>Implement its behavior. For a contract-call workload, add a module with
+<code>setup_txs</code> (folded into genesis) and <code>next_tx</code> (the per-block transaction).
+For a compute/state workload, add a bytecode builder in
+<code>src/workloads/bytecode.rs</code> and wire it through <code>src/workloads/loops.rs</code>.</li>
+<li>If the workload needs pre-existing state, inject it in <code>prepare_genesis</code>
+(direct injection for contracts you author) or provision it in <code>setup_txs</code>
+(genesis fold for third-party contracts).</li>
+<li>Add an estimated per-transaction gas to <code>estimated_tx_gas</code> so <code>--gas-target</code>
+can size blocks.</li>
+<li>Add a test in <code>tests/custom_workloads.rs</code> asserting the block is pure and the
+transactions execute successfully.</li>
+</ol>
+<h2 id="prior-art"><a class="header" href="#prior-art">Prior art</a></h2>
+<p>The workload taxonomy and generation techniques draw on existing tools:</p>
+<ul>
+<li><strong>ethrex <code>tooling/load_test</code></strong> — the <code>TestToken</code> ERC20 fixture and <code>freeMint()</code>
+setup pattern, and the embedded-bytecode-constant convention.</li>
+<li><strong>spamoor</strong> (ethpandaops) — the gas-bounded bytecode loop for compute stress,
+the fresh-slot SSTORE pattern, and seed-derived sender keys.</li>
+<li><strong>EEST <code>tests/benchmark/</code></strong> (ethereum/execution-specs) — the <code>JumpLoop</code>
+contract shape, analytic gas-budget sizing, and the cold/warm state-access
+taxonomy.</li>
+<li><strong>Nethermind <code>gas-benchmarks</code></strong> — the measurement methodology (unmeasured
+setup, repeated runs, gas-per-second reporting).</li>
+</ul>
+<h2 id="possible-follow-ups"><a class="header" href="#possible-follow-ups">Possible follow-ups</a></h2>
+<p>Not yet implemented:</p>
+<ul>
+<li>Blob (type-3) transactions and EIP-7702 set-code transactions.</li>
+<li>Weighted mixes of multiple workloads in a single block.</li>
+<li>Consuming EEST benchmark fixtures directly (<code>custom from-fixture</code>).</li>
+<li>L2 custom workloads beyond <code>eth-transfer</code>.</li>
+</ul>
+<div style="break-before: page; page-break-before: always;"></div><link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.4/dist/katex.min.css">
+<h1 id="profiling-ethrex-block-execution"><a class="header" href="#profiling-ethrex-block-execution">Profiling ethrex Block Execution</a></h1>
+<p>This document describes how to profile ethrex’s block execution pipeline using <code>ethrex-replay</code>’s <code>--no-zkvm</code> mode, and how to analyze the results.</p>
+<h2 id="overview-8"><a class="header" href="#overview-8">Overview</a></h2>
+<p>The <code>--no-zkvm</code> flag replays Ethereum blocks through ethrex’s <code>add_block_pipeline</code> natively, without zkVM overhead. This matches how a real ethrex node processes blocks, making it the right target for profiling ethrex’s execution performance.</p>
+<p>The <code>--repeat N</code> flag runs the block multiple times to get statistically meaningful measurements (median, stddev, percentiles).</p>
+<h2 id="prerequisites-25"><a class="header" href="#prerequisites-25">Prerequisites</a></h2>
+<h3 id="linux-server-recommended"><a class="header" href="#linux-server-recommended">Linux Server (recommended)</a></h3>
+<p>Linux is required for <code>perf</code>-based profiling (folded stacks and hardware counters). macOS can only do repeat runs and samply (GUI-based).</p>
+<pre><code class="language-bash"># Install perf
+sudo apt-get install linux-perf
+
+# Allow non-root perf access
+sudo sysctl -w kernel.perf_event_paranoid=-1
+sudo sysctl -w kernel.kptr_restrict=0
+
+# Install FlameGraph tools (for stackcollapse-perf.pl)
+git clone https://github.com/brendangregg/FlameGraph ~/FlameGraph
+export PATH=$HOME/FlameGraph:$PATH
+</code></pre>
+<h3 id="build-profiles"><a class="header" href="#build-profiles">Build Profiles</a></h3>
+<pre><code class="language-bash"># Release build (for timing and hardware counters)
+cargo build -p ethrex-replay --release
+
+# Release with debug symbols (for perf record / samply)
+cargo build -p ethrex-replay --profile release-with-debug
+</code></pre>
+<p>The <code>release-with-debug</code> profile is defined in <code>Cargo.toml</code> — it’s a release build with <code>debuginfo = 2</code> so <code>perf</code> can resolve function names.</p>
+<h2 id="step-1-baseline-timing-with-repeat"><a class="header" href="#step-1-baseline-timing-with-repeat">Step 1: Baseline Timing with –repeat</a></h2>
+<p>Get statistically stable execution times:</p>
+<pre><code class="language-bash">cargo run -p ethrex-replay --release -- block 24443168 --no-zkvm --repeat 10 --rpc-url &lt;RPC_URL&gt;
+</code></pre>
+<p>This produces:</p>
+<ul>
+<li>Per-run timings</li>
+<li>Min, max, mean, median, stddev</li>
+<li>95th/99th percentiles (with enough repeats)</li>
+<li>Ggas/s throughput</li>
+</ul>
+<p>The first run may be slow due to cache miss (fetching block data from RPC). Subsequent runs use the local cache.</p>
+<p>Example output:</p>
+<pre><code>Individual runs: 59.23ms, 59.62ms, 60.40ms, 59.75ms, 60.12ms, ...
+Stats (10 runs): min=59.23ms, max=60.98ms, median=59.75ms, stddev=0.88ms
+Throughput: 0.63 Ggas/s
+</code></pre>
+<h2 id="step-2-hardware-counters-with-perf-stat"><a class="header" href="#step-2-hardware-counters-with-perf-stat">Step 2: Hardware Counters with perf stat</a></h2>
+<p>Measure CPU-level metrics:</p>
+<pre><code class="language-bash">perf stat -e cycles,instructions,cache-misses,cache-references,branch-misses,L1-dcache-load-misses \
+  -- ./target/release/ethrex-replay block 24443168 --no-zkvm --rpc-url &lt;RPC_URL&gt;
+</code></pre>
+<p>Key metrics to watch:</p>
+<ul>
+<li><strong>IPC (instructions per cycle)</strong>: Higher is better. &gt;2.0 is good, &lt;1.0 means the CPU is stalling.</li>
+<li><strong>Cache miss rate</strong> (<code>cache-misses / cache-references</code>): Lower is better. &gt;10% suggests data locality issues.</li>
+<li><strong>L1-dcache-load-misses</strong>: Absolute count of L1 cache misses. High values indicate poor memory access patterns.</li>
+<li><strong>Branch misses</strong>: High values suggest unpredictable control flow.</li>
+</ul>
+<h2 id="step-3-folded-stacks-cpu-profiling"><a class="header" href="#step-3-folded-stacks-cpu-profiling">Step 3: Folded Stacks (CPU Profiling)</a></h2>
+<p>Capture where CPU time is spent:</p>
+<pre><code class="language-bash">perf record -g --call-graph dwarf -F 997 \
+  -- ./target/release-with-debug/ethrex-replay block 24443168 --no-zkvm --rpc-url &lt;RPC_URL&gt;
+perf script | stackcollapse-perf.pl &gt; stacks.folded
+</code></pre>
+<p>The <code>-F 997</code> flag samples at 997 Hz (a prime to avoid aliasing with periodic program behavior). <code>--call-graph dwarf</code> gives accurate stack traces even through optimized code.</p>
+<h3 id="generating-a-flamegraph"><a class="header" href="#generating-a-flamegraph">Generating a Flamegraph</a></h3>
+<pre><code class="language-bash">flamegraph.pl stacks.folded &gt; flamegraph.svg
+# Open in a browser for interactive exploration
+</code></pre>
+<h3 id="analyzing-folded-stacks-text-based"><a class="header" href="#analyzing-folded-stacks-text-based">Analyzing Folded Stacks (text-based)</a></h3>
+<p>The <code>stacks.folded</code> file contains one line per unique stack trace, with a sample count. This is the most useful format for automated analysis.</p>
+<h4 id="top-hotspots-by-leaf-function-self-time"><a class="header" href="#top-hotspots-by-leaf-function-self-time">Top hotspots by leaf function (self time)</a></h4>
+<pre><code class="language-bash"># Aggregate samples by the function at the top of the stack (where CPU was actually executing)
+perl -ne 'chomp; if (/^(.*)\s+(\d+)$/) {
+  @frames = split(/;/, $1);
+  $leaf = $frames[-1];
+  $total{$leaf} += $2;
+} END {
+  for (sort { $total{$b} &lt;=&gt; $total{$a} } keys %total) {
+    printf "%12d  %s\n", $total{$_}, $_;
+  }
+}' stacks.folded | head -30
+</code></pre>
+<h4 id="who-calls-a-specific-function"><a class="header" href="#who-calls-a-specific-function">Who calls a specific function</a></h4>
+<pre><code class="language-bash"># Find which ethrex functions trigger a specific hotspot (e.g., KeccakF1600)
+grep 'KeccakF1600' stacks.folded | perl -ne 'chomp; if (/^(.*)\s+(\d+)$/) {
+  @f = split(/;/, $1);
+  for my $i (0..$#f) {
+    if ($f[$i] =~ /KeccakF1600/) {
+      for my $j (reverse 0..$i-1) {
+        if ($f[$j] =~ /ethrex/) { $total{$f[$j]} += $2; last; }
+      }
+      last;
+    }
+  }
+} END {
+  for (sort { $total{$b} &lt;=&gt; $total{$a} } keys %total) {
+    printf "%12d  %s\n", $total{$_}, $_;
+  }
+}' | head -10
+</code></pre>
+<h4 id="module-level-breakdown"><a class="header" href="#module-level-breakdown">Module-level breakdown</a></h4>
+<pre><code class="language-bash"># Which ethrex crate is consuming the most time
+perl -ne 'chomp; if (/^(.*)\s+(\d+)$/) {
+  @f = split(/;/, $1);
+  my $found = 0;
+  for my $frame (@f) {
+    if ($frame =~ /(ethrex_\w+)::/) { $total{$1} += $2; $found = 1; last; }
+  }
+  $total{"&lt;other&gt;"} += $2 unless $found;
+} END {
+  my $grand = 0; $grand += $total{$_} for keys %total;
+  for (sort { $total{$b} &lt;=&gt; $total{$a} } keys %total) {
+    printf "%12d  %5.1f%%  %s\n", $total{$_}, 100*$total{$_}/$grand, $_;
+  }
+}' stacks.folded
+</code></pre>
+<h2 id="step-4-macos-profiling-with-samply"><a class="header" href="#step-4-macos-profiling-with-samply">Step 4: macOS Profiling with samply</a></h2>
+<p>On macOS, <code>perf</code> is not available. Use <code>samply</code> instead:</p>
+<pre><code class="language-bash">cargo install samply
+cargo build -p ethrex-replay --profile release-with-debug
+samply record ./target/release-with-debug/ethrex-replay block 24443168 --no-zkvm --rpc-url &lt;RPC_URL&gt;
+</code></pre>
+<p>This opens a browser-based profiler UI. Useful for interactive exploration but not for automated/text-based analysis.</p>
+<h2 id="interpreting-results"><a class="header" href="#interpreting-results">Interpreting Results</a></h2>
+<h3 id="what-to-look-for-1"><a class="header" href="#what-to-look-for-1">What to look for</a></h3>
+<ol>
+<li><strong>Leaf function hotspots</strong>: The functions where the CPU is actually spending time (not just calling other functions). These are the direct optimization targets.</li>
+<li><strong>Allocation pressure</strong>: <code>malloc</code>, <code>cfree</code>, <code>realloc</code> in the top hotspots indicates excessive heap allocation. Trace callers to find which ethrex code is allocating.</li>
+<li><strong>Data structure overhead</strong>: <code>BTreeMap::find_key_index</code>, <code>SliceOrd::compare</code> indicate expensive key lookups. Consider whether a HashMap would suffice.</li>
+<li><strong>I/O vs execution</strong>: Distinguish between cache loading (serde_json), state preparation, and actual block execution. Only the execution portion is relevant for ethrex core optimization.</li>
+</ol>
+<h3 id="phase-separation"><a class="header" href="#phase-separation">Phase separation</a></h3>
+<p>The profiling captures the entire program lifecycle. Time is distributed across phases:</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Phase</th><th>What it includes</th></tr>
+</thead>
+<tbody>
+<tr><td>Cache I/O</td><td>JSON deserialization of witness data, hex decoding</td></tr>
+<tr><td>State preparation</td><td>Building in-memory trie from witness, dummy node injection</td></tr>
+<tr><td>Block execution</td><td><code>add_block_pipeline</code>: validation, EVM execution, merkleization, storage</td></tr>
+<tr><td>Cleanup</td><td>Cache saving, process shutdown</td></tr>
+</tbody>
+</table>
+</div>
+<p>When optimizing ethrex core, focus on the block execution phase. The <code>[METRIC]</code> log line from <code>add_block_pipeline</code> gives the execution-only timing (e.g., <code>TIME SPENT: 60 ms</code>), while the total program time includes all phases.</p>
+<h2 id="reference-block-24443168-baseline"><a class="header" href="#reference-block-24443168-baseline">Reference: Block 24443168 Baseline</a></h2>
+<p>Profiled 2025-02-12 on ethrex-office-4 (32-core AMD, 60GB RAM, Linux):</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Metric</th><th>Value</th></tr>
+</thead>
+<tbody>
+<tr><td>Block</td><td>24443168 (mainnet)</td></tr>
+<tr><td>Transactions</td><td>442</td></tr>
+<tr><td>Gas used</td><td>37.5M (62% of limit)</td></tr>
+<tr><td>Execution time (median, 10 runs)</td><td>59.75ms</td></tr>
+<tr><td>Throughput</td><td>0.63 Ggas/s</td></tr>
+<tr><td>IPC</td><td>2.54</td></tr>
+<tr><td>L1 cache miss rate</td><td>12.56%</td></tr>
+</tbody>
+</table>
+</div>
+<h3 id="top-hotspots-leaf-function-self-time"><a class="header" href="#top-hotspots-leaf-function-self-time">Top hotspots (leaf function self time)</a></h3>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Function</th><th>Samples</th><th>%</th><th>What</th></tr>
+</thead>
+<tbody>
+<tr><td><code>__KeccakF1600</code></td><td>255M</td><td>10.0%</td><td>SHA3/Keccak hashing</td></tr>
+<tr><td><code>SliceOrd::compare</code></td><td>175M</td><td>6.9%</td><td>Byte comparisons in BTreeMap</td></tr>
+<tr><td><code>BTreeMap::find_key_index</code></td><td>101M</td><td>4.0%</td><td>In-memory storage lookups</td></tr>
+<tr><td><code>cfree</code></td><td>89M</td><td>3.5%</td><td>Memory deallocation</td></tr>
+<tr><td><code>ethrex_rlp::get_item_with_prefix</code></td><td>85M</td><td>3.3%</td><td>RLP decoding</td></tr>
+<tr><td><code>serde_json IoRead::next</code></td><td>79M</td><td>3.1%</td><td>JSON parsing (cache I/O)</td></tr>
+<tr><td><code>realloc</code></td><td>68M</td><td>2.7%</td><td>Memory reallocation</td></tr>
+<tr><td><code>secp256k1 fe_mul_inner</code></td><td>67M</td><td>2.6%</td><td>ECDSA signature verification</td></tr>
+<tr><td><code>hex::val</code></td><td>57M</td><td>2.2%</td><td>Hex string parsing (cache I/O)</td></tr>
+<tr><td><code>malloc</code></td><td>49M</td><td>1.9%</td><td>Memory allocation</td></tr>
+</tbody>
+</table>
+</div>
+<h3 id="execution-breakdown-within-add_block_pipeline"><a class="header" href="#execution-breakdown-within-add_block_pipeline">Execution breakdown (within add_block_pipeline)</a></h3>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Function</th><th>Samples</th><th>What</th></tr>
+</thead>
+<tbody>
+<tr><td><code>get_storage_slot</code> (SLOAD path)</td><td>75M</td><td>Storage reads — 48.5% of blockchain time</td></tr>
+<tr><td><code>handle_merkleization</code></td><td>37M</td><td>Trie hash computation</td></tr>
+<tr><td><code>get_account_state</code></td><td>20M</td><td>Account lookups</td></tr>
+</tbody>
+</table>
+</div>
+<h3 id="levm-opcode-hotspots"><a class="header" href="#levm-opcode-hotspots">LEVM opcode hotspots</a></h3>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Opcode</th><th>Samples</th></tr>
+</thead>
+<tbody>
+<tr><td>SLOAD</td><td>74M</td></tr>
+<tr><td>STATICCALL</td><td>45M</td></tr>
+<tr><td>CALL</td><td>10M</td></tr>
+<tr><td>DELEGATECALL</td><td>2M</td></tr>
+</tbody>
+</table>
+</div>
+<div style="break-before: page; page-break-before: always;"></div><link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.4/dist/katex.min.css">
+<h1 id="zisk-execution-benchmark--custom-l1-workloads"><a class="header" href="#zisk-execution-benchmark--custom-l1-workloads">ZisK Execution Benchmark — Custom L1 Workloads</a></h1>
+<p>ZisK-zkVM execution cost of every <code>ethrex-replay custom</code> L1 workload, measured
+across 1/10/100/1000 transactions per block. The headline metric is <strong>ZisK
+steps per gas</strong> — how much zkVM work each kind of transaction costs, normalized
+by EVM gas. It exposes where gas pricing and zkVM proving cost diverge.</p>
+<h2 id="tldr"><a class="header" href="#tldr">TL;DR</a></h2>
+<p>At equal gas, workloads differ by <strong>~130×</strong> in ZisK cost:</p>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th>Rank</th><th>Workload</th><th style="text-align: right">ZisK steps/gas</th><th>What it stresses</th></tr>
+</thead>
+<tbody>
+<tr><td>1 (cheapest)</td><td><code>contract-deploy</code></td><td style="text-align: right"><strong>0.89</strong></td><td>CREATE + code deposit</td></tr>
+<tr><td>2</td><td><code>sstore-fresh</code></td><td style="text-align: right"><strong>1.16</strong></td><td>Cold SSTORE (state growth)</td></tr>
+<tr><td>3</td><td><code>erc20-transfer</code></td><td style="text-align: right"><strong>2.60</strong></td><td>Warm storage + logs</td></tr>
+<tr><td>4</td><td><code>eth-transfer</code></td><td style="text-align: right"><strong>3.66</strong></td><td>Signature recovery + trie</td></tr>
+<tr><td>5</td><td><code>ecrecover</code></td><td style="text-align: right"><strong>5.59</strong></td><td>secp256k1 recover precompile</td></tr>
+<tr><td>6</td><td><code>uniswap-v2-swap</code></td><td style="text-align: right"><strong>5.76</strong></td><td>4-contract DeFi call graph</td></tr>
+<tr><td>7</td><td><code>sload-cold</code></td><td style="text-align: right"><strong>6.06</strong></td><td>Cold SLOAD (witness growth)</td></tr>
+<tr><td>8</td><td><code>keccak</code></td><td style="text-align: right"><strong>11.36</strong></td><td>KECCAK256 hashing</td></tr>
+<tr><td>9 (priciest)</td><td><code>mulmod</code></td><td style="text-align: right"><strong>116.92</strong></td><td>256-bit modular arithmetic</td></tr>
+</tbody>
+</table>
+</div>
+<p>(steps/gas at the largest measured block; see per-workload tables for scaling.)</p>
+<p><strong>Two findings stand out:</strong></p>
+<ul>
+<li><strong>Gas mis-prices zkVM cost in both directions.</strong> State-growth ops are <em>gas-expensive but step-cheap</em> (<code>sstore-fresh</code> 1.16, <code>contract-deploy</code> 0.89), while 256-bit arithmetic is <em>gas-cheap but step-expensive</em> (<code>mulmod</code> 117). A gas-metered block of <code>mulmod</code> is ~130× harder to prove than a gas-equal block of deploys.</li>
+<li><strong>Steps/gas falls as blocks grow</strong>, because fixed per-block/per-tx overhead (the witness, signature recovery, block setup) amortizes. A 1-tx block looks 3–7× more expensive per gas than a full one (e.g. <code>eth-transfer</code> 25.4 → 3.66).</li>
+</ul>
+<h2 id="methodology-1"><a class="header" href="#methodology-1">Methodology</a></h2>
+<ul>
+<li><strong>Backend:</strong> ZisK 0.16.1, <strong>execution</strong> (the <code>ziskemu</code> emulator), CPU-only. No proving (the host has no GPU). ZisK <em>steps</em> are the proxy for proving cost.</li>
+<li><strong>Host:</strong> ethrex-office-5 — 32 cores, 60 GB RAM, Debian 13, no GPU.</li>
+<li><strong>ethrex:</strong> rev <code>55e696e</code> (ziskos 0.16.1). Built <code>--features "zisk-build-elf,ci" --locked</code> (<code>zisk-build-elf</code> compiles the real guest; <code>ci</code> skips the proving-only <code>rom-setup</code>).</li>
+<li><strong>Per case:</strong> <code>ethrex-replay custom block --tx &lt;workload&gt; --n-txs &lt;n&gt; [--tx-gas G] --zkvm zisk --action execute</code> generates the block and serializes the guest input; then <code>ziskemu --elf &lt;guest&gt; --inputs &lt;input&gt; -m</code> reports <code>steps</code>, emulation <code>duration</code>, and throughput (<code>Msteps/s</code>). Genesis gas limit is raised so each block reaches its true size (no truncation).</li>
+<li><strong>Sizing:</strong>
+<ul>
+<li>Transaction-shaped workloads (<code>eth-transfer</code>, <code>erc20-transfer</code>, <code>uniswap-v2-swap</code>, <code>contract-deploy</code>) scale naturally by transaction count.</li>
+<li>Compute/witness loop workloads (<code>keccak</code>, <code>mulmod</code>, <code>ecrecover</code>, <code>sload-cold</code>) use <code>--tx-gas 60000</code>, so 1000 txs ≈ a <strong>mainnet-sized 60M-gas block</strong>.</li>
+<li><code>sstore-fresh</code> uses <code>--tx-gas 200000</code>: a single cold SSTORE is 22.1k gas, so a 60k budget can’t fit one after intrinsic + the loop’s OOG-safety margin. 200k lets each tx perform several real cold writes. Its absolute gas is therefore larger, but steps/gas (the comparison metric) is budget-independent.</li>
+</ul>
+</li>
+<li>All blocks are deterministic (<code>--seed 0</code>), single-block, the LocalDevnet (Prague) chain.</li>
+</ul>
+<h2 id="per-workload-scaling"><a class="header" href="#per-workload-scaling">Per-workload scaling</a></h2>
+<p>Columns: transactions, total block gas, ZisK steps, steps/gas, emulation time, throughput.</p>
+<h3 id="eth-transfer--baseline-sig-recovery--account-trie"><a class="header" href="#eth-transfer--baseline-sig-recovery--account-trie">eth-transfer — baseline (sig recovery + account trie)</a></h3>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th style="text-align: right">txs</th><th style="text-align: right">gas</th><th style="text-align: right">steps</th><th style="text-align: right">steps/gas</th><th style="text-align: right">emu (s)</th><th style="text-align: right">Msteps/s</th></tr>
+</thead>
+<tbody>
+<tr><td style="text-align: right">1</td><td style="text-align: right">21,000</td><td style="text-align: right">533,567</td><td style="text-align: right">25.41</td><td style="text-align: right">0.014</td><td style="text-align: right">37.7</td></tr>
+<tr><td style="text-align: right">10</td><td style="text-align: right">210,000</td><td style="text-align: right">1,419,230</td><td style="text-align: right">6.76</td><td style="text-align: right">0.104</td><td style="text-align: right">13.7</td></tr>
+<tr><td style="text-align: right">100</td><td style="text-align: right">2,100,000</td><td style="text-align: right">8,181,649</td><td style="text-align: right">3.90</td><td style="text-align: right">0.977</td><td style="text-align: right">8.4</td></tr>
+<tr><td style="text-align: right">1000</td><td style="text-align: right">21,000,000</td><td style="text-align: right">76,796,961</td><td style="text-align: right">3.66</td><td style="text-align: right">9.71</td><td style="text-align: right">7.9</td></tr>
+</tbody>
+</table>
+</div>
+<h3 id="erc20-transfer--warm-storage--logs"><a class="header" href="#erc20-transfer--warm-storage--logs">erc20-transfer — warm storage + logs</a></h3>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th style="text-align: right">txs</th><th style="text-align: right">gas</th><th style="text-align: right">steps</th><th style="text-align: right">steps/gas</th><th style="text-align: right">emu (s)</th><th style="text-align: right">Msteps/s</th></tr>
+</thead>
+<tbody>
+<tr><td style="text-align: right">1</td><td style="text-align: right">52,117</td><td style="text-align: right">689,784</td><td style="text-align: right">13.24</td><td style="text-align: right">0.015</td><td style="text-align: right">44.9</td></tr>
+<tr><td style="text-align: right">10</td><td style="text-align: right">521,158</td><td style="text-align: right">2,147,724</td><td style="text-align: right">4.12</td><td style="text-align: right">0.110</td><td style="text-align: right">19.6</td></tr>
+<tr><td style="text-align: right">100</td><td style="text-align: right">5,211,616</td><td style="text-align: right">14,031,894</td><td style="text-align: right">2.69</td><td style="text-align: right">1.030</td><td style="text-align: right">13.6</td></tr>
+<tr><td style="text-align: right">1000</td><td style="text-align: right">52,116,076</td><td style="text-align: right">135,727,533</td><td style="text-align: right">2.60</td><td style="text-align: right">10.17</td><td style="text-align: right">13.3</td></tr>
+</tbody>
+</table>
+</div>
+<h3 id="uniswap-v2-swap--defi-composite-router--pair--token"><a class="header" href="#uniswap-v2-swap--defi-composite-router--pair--token">uniswap-v2-swap — DeFi composite (router → pair → token)</a></h3>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th style="text-align: right">txs</th><th style="text-align: right">gas</th><th style="text-align: right">steps</th><th style="text-align: right">steps/gas</th><th style="text-align: right">emu (s)</th><th style="text-align: right">Msteps/s</th></tr>
+</thead>
+<tbody>
+<tr><td style="text-align: right">1</td><td style="text-align: right">77,249</td><td style="text-align: right">1,202,832</td><td style="text-align: right">15.57</td><td style="text-align: right">0.019</td><td style="text-align: right">62.7</td></tr>
+<tr><td style="text-align: right">10</td><td style="text-align: right">892,190</td><td style="text-align: right">5,581,771</td><td style="text-align: right">6.26</td><td style="text-align: right">0.136</td><td style="text-align: right">41.0</td></tr>
+<tr><td style="text-align: right">100</td><td style="text-align: right">7,844,600</td><td style="text-align: right">45,446,116</td><td style="text-align: right">5.79</td><td style="text-align: right">1.277</td><td style="text-align: right">35.6</td></tr>
+<tr><td style="text-align: right">1000</td><td style="text-align: right">77,368,700</td><td style="text-align: right">446,021,675</td><td style="text-align: right">5.76</td><td style="text-align: right">12.55</td><td style="text-align: right">35.5</td></tr>
+</tbody>
+</table>
+</div>
+<h3 id="contract-deploy--create--code-deposit-1-kib-runtime"><a class="header" href="#contract-deploy--create--code-deposit-1-kib-runtime">contract-deploy — CREATE + code deposit (1 KiB runtime)</a></h3>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th style="text-align: right">txs</th><th style="text-align: right">gas</th><th style="text-align: right">steps</th><th style="text-align: right">steps/gas</th><th style="text-align: right">emu (s)</th><th style="text-align: right">Msteps/s</th></tr>
+</thead>
+<tbody>
+<tr><td style="text-align: right">1</td><td style="text-align: right">262,354</td><td style="text-align: right">703,661</td><td style="text-align: right">2.68</td><td style="text-align: right">0.015</td><td style="text-align: right">47.8</td></tr>
+<tr><td style="text-align: right">10</td><td style="text-align: right">2,623,540</td><td style="text-align: right">2,967,431</td><td style="text-align: right">1.13</td><td style="text-align: right">0.113</td><td style="text-align: right">26.4</td></tr>
+<tr><td style="text-align: right">100</td><td style="text-align: right">26,235,400</td><td style="text-align: right">23,821,844</td><td style="text-align: right">0.91</td><td style="text-align: right">1.064</td><td style="text-align: right">22.4</td></tr>
+<tr><td style="text-align: right">1000</td><td style="text-align: right">262,354,000</td><td style="text-align: right">233,192,076</td><td style="text-align: right">0.89</td><td style="text-align: right">10.55</td><td style="text-align: right">22.1</td></tr>
+</tbody>
+</table>
+</div>
+<h3 id="keccak--keccak256-hashing---tx-gas-60000"><a class="header" href="#keccak--keccak256-hashing---tx-gas-60000">keccak — KECCAK256 hashing (<code>--tx-gas 60000</code>)</a></h3>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th style="text-align: right">txs</th><th style="text-align: right">gas</th><th style="text-align: right">steps</th><th style="text-align: right">steps/gas</th><th style="text-align: right">emu (s)</th><th style="text-align: right">Msteps/s</th></tr>
+</thead>
+<tbody>
+<tr><td style="text-align: right">1</td><td style="text-align: right">51,965</td><td style="text-align: right">1,061,598</td><td style="text-align: right">20.43</td><td style="text-align: right">0.018</td><td style="text-align: right">60.7</td></tr>
+<tr><td style="text-align: right">10</td><td style="text-align: right">519,650</td><td style="text-align: right">6,521,403</td><td style="text-align: right">12.55</td><td style="text-align: right">0.137</td><td style="text-align: right">47.6</td></tr>
+<tr><td style="text-align: right">100</td><td style="text-align: right">5,196,500</td><td style="text-align: right">59,404,993</td><td style="text-align: right">11.43</td><td style="text-align: right">1.305</td><td style="text-align: right">45.5</td></tr>
+<tr><td style="text-align: right">1000</td><td style="text-align: right">51,965,000</td><td style="text-align: right">590,169,032</td><td style="text-align: right">11.36</td><td style="text-align: right">13.06</td><td style="text-align: right">45.2</td></tr>
+</tbody>
+</table>
+</div>
+<h3 id="mulmod--256-bit-modular-multiplication---tx-gas-60000"><a class="header" href="#mulmod--256-bit-modular-multiplication---tx-gas-60000">mulmod — 256-bit modular multiplication (<code>--tx-gas 60000</code>)</a></h3>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th style="text-align: right">txs</th><th style="text-align: right">gas</th><th style="text-align: right">steps</th><th style="text-align: right">steps/gas</th><th style="text-align: right">emu (s)</th><th style="text-align: right">Msteps/s</th></tr>
+</thead>
+<tbody>
+<tr><td style="text-align: right">1</td><td style="text-align: right">50,606</td><td style="text-align: right">6,407,708</td><td style="text-align: right">126.62</td><td style="text-align: right">0.061</td><td style="text-align: right">105.8</td></tr>
+<tr><td style="text-align: right">10</td><td style="text-align: right">506,060</td><td style="text-align: right">59,806,392</td><td style="text-align: right">118.18</td><td style="text-align: right">0.572</td><td style="text-align: right">104.5</td></tr>
+<tr><td style="text-align: right">100</td><td style="text-align: right">5,060,600</td><td style="text-align: right">592,078,640</td><td style="text-align: right">117.00</td><td style="text-align: right">5.682</td><td style="text-align: right">104.2</td></tr>
+<tr><td style="text-align: right">1000</td><td style="text-align: right">50,606,000</td><td style="text-align: right">5,916,728,986</td><td style="text-align: right">116.92</td><td style="text-align: right">56.32</td><td style="text-align: right">105.1</td></tr>
+</tbody>
+</table>
+</div>
+<h3 id="ecrecover--secp256k1-recover-precompile---tx-gas-60000"><a class="header" href="#ecrecover--secp256k1-recover-precompile---tx-gas-60000">ecrecover — secp256k1 recover precompile (<code>--tx-gas 60000</code>)</a></h3>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th style="text-align: right">txs</th><th style="text-align: right">gas</th><th style="text-align: right">steps</th><th style="text-align: right">steps/gas</th><th style="text-align: right">emu (s)</th><th style="text-align: right">Msteps/s</th></tr>
+</thead>
+<tbody>
+<tr><td style="text-align: right">1</td><td style="text-align: right">52,637</td><td style="text-align: right">781,133</td><td style="text-align: right">14.84</td><td style="text-align: right">0.105</td><td style="text-align: right">7.4</td></tr>
+<tr><td style="text-align: right">10</td><td style="text-align: right">526,370</td><td style="text-align: right">3,578,335</td><td style="text-align: right">6.80</td><td style="text-align: right">1.014</td><td style="text-align: right">3.5</td></tr>
+<tr><td style="text-align: right">100</td><td style="text-align: right">5,263,700</td><td style="text-align: right">29,844,393</td><td style="text-align: right">5.67</td><td style="text-align: right">10.05</td><td style="text-align: right">3.0</td></tr>
+<tr><td style="text-align: right">1000</td><td style="text-align: right">52,637,000</td><td style="text-align: right">294,433,692</td><td style="text-align: right">5.59</td><td style="text-align: right">100.14</td><td style="text-align: right">2.9</td></tr>
+</tbody>
+</table>
+</div>
+<blockquote>
+<p><code>ecrecover</code> has a <em>low</em> step count per gas but the <strong>lowest emulation
+throughput</strong> (2.9 Msteps/s vs 100+ for <code>mulmod</code>): each step is heavy, so its
+1000-tx block took 100 s to emulate despite only ~294M steps. This is the
+workload to watch for proving wall-time.</p>
+</blockquote>
+<h3 id="sstore-fresh--cold-sstore--state-growth---tx-gas-200000"><a class="header" href="#sstore-fresh--cold-sstore--state-growth---tx-gas-200000">sstore-fresh — cold SSTORE / state growth (<code>--tx-gas 200000</code>)</a></h3>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th style="text-align: right">txs</th><th style="text-align: right">gas</th><th style="text-align: right">steps</th><th style="text-align: right">steps/gas</th><th style="text-align: right">emu (s)</th><th style="text-align: right">Msteps/s</th></tr>
+</thead>
+<tbody>
+<tr><td style="text-align: right">1</td><td style="text-align: right">154,357</td><td style="text-align: right">649,378</td><td style="text-align: right">4.21</td><td style="text-align: right">0.015</td><td style="text-align: right">42.9</td></tr>
+<tr><td style="text-align: right">10</td><td style="text-align: right">1,543,678</td><td style="text-align: right">2,418,376</td><td style="text-align: right">1.57</td><td style="text-align: right">0.112</td><td style="text-align: right">21.6</td></tr>
+<tr><td style="text-align: right">100</td><td style="text-align: right">15,437,800</td><td style="text-align: right">18,338,201</td><td style="text-align: right">1.19</td><td style="text-align: right">1.064</td><td style="text-align: right">17.2</td></tr>
+<tr><td style="text-align: right">1000</td><td style="text-align: right">154,380,664</td><td style="text-align: right">178,979,716</td><td style="text-align: right">1.16</td><td style="text-align: right">10.57</td><td style="text-align: right">16.9</td></tr>
+</tbody>
+</table>
+</div>
+<h3 id="sload-cold--cold-sload--witness-growth---tx-gas-60000"><a class="header" href="#sload-cold--cold-sload--witness-growth---tx-gas-60000">sload-cold — cold SLOAD / witness growth (<code>--tx-gas 60000</code>)</a></h3>
+<div class="table-wrapper">
+<table>
+<thead>
+<tr><th style="text-align: right">txs</th><th style="text-align: right">gas</th><th style="text-align: right">steps</th><th style="text-align: right">steps/gas</th><th style="text-align: right">emu (s)</th><th style="text-align: right">Msteps/s</th></tr>
+</thead>
+<tbody>
+<tr><td style="text-align: right">1</td><td style="text-align: right">51,218</td><td style="text-align: right">1,113,041</td><td style="text-align: right">21.73</td><td style="text-align: right">0.018</td><td style="text-align: right">62.6</td></tr>
+<tr><td style="text-align: right">10</td><td style="text-align: right">512,300</td><td style="text-align: right">5,854,546</td><td style="text-align: right">11.43</td><td style="text-align: right">0.131</td><td style="text-align: right">44.6</td></tr>
+<tr><td style="text-align: right">100</td><td style="text-align: right">5,124,080</td><td style="text-align: right">41,743,937</td><td style="text-align: right">8.15</td><td style="text-align: right">1.200</td><td style="text-align: right">34.8</td></tr>
+<tr><td style="text-align: right">1000</td><td style="text-align: right">51,241,844</td><td style="text-align: right">310,760,414</td><td style="text-align: right">6.06</td><td style="text-align: right">11.29</td><td style="text-align: right">27.5</td></tr>
+</tbody>
+</table>
+</div>
+<h2 id="interpreting-the-numbers"><a class="header" href="#interpreting-the-numbers">Interpreting the numbers</a></h2>
+<ul>
+<li><strong>For proving-cost estimation</strong>, <code>steps/gas</code> is the number to use, not gas. A
+gas-full mainnet block dominated by arithmetic/hashing precompiles is far
+costlier to prove than its gas suggests; a block of transfers, ERC20 activity
+or state writes is cheaper.</li>
+<li><strong><code>mulmod</code> is the outlier</strong> (117 steps/gas): 256-bit modular multiplication
+has no ZisK precompile acceleration here, so it dominates zkVM cost while
+being cheap in gas. Worth flagging for any 256-bit-math-heavy contract.</li>
+<li><strong><code>ecrecover</code> trades step count for step weight.</strong> Few steps per gas, but the
+slowest to emulate per step. Step count alone understates its cost.</li>
+<li><strong>State growth is cheap in steps.</strong> Both <code>contract-deploy</code> and <code>sstore-fresh</code>
+sit below 1.2 steps/gas — the EVM prices state expansion highly in gas
+(22.1k/slot, 200/byte) for reasons unrelated to zkVM proving work.</li>
+<li><strong>Block fill matters.</strong> Per-gas cost roughly halves from a 1-tx to a full
+block as fixed witness/recovery/setup overhead amortizes; benchmark against
+realistically full blocks.</li>
+</ul>
+<h2 id="caveats"><a class="header" href="#caveats">Caveats</a></h2>
+<ul>
+<li><strong>Execution, not proving.</strong> Steps are a proxy for proving cost; actual proof
+generation (memory, FFT, recursion) may scale differently per workload and
+needs a GPU host to measure. These numbers rank <em>relative</em> zkVM cost.</li>
+<li><strong><code>sstore-fresh</code> uses a larger per-tx budget</strong> (200k vs 60k) because one cold
+SSTORE exceeds a 60k working budget; its absolute gas/steps are larger but
+steps/gas is comparable.</li>
+<li><strong><code>contract-deploy</code> 1000-tx is a 262M-gas block</strong> (4× mainnet) — included for
+scaling, not realism. Single-block, LocalDevnet (Prague), deterministic seed.</li>
+<li>Emulation times are wall-clock on a 32-core CPU box and are
+machine-dependent; <code>steps</code> and <code>steps/gas</code> are not.</li>
+</ul>
+<div style="break-before: page; page-break-before: always;"></div><link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.4/dist/katex.min.css">
 <h1 id="interactive-repl"><a class="header" href="#interactive-repl">Interactive REPL</a></h1>
 <p>The ethrex REPL is an interactive Read-Eval-Print Loop for Ethereum JSON-RPC. It lets you query any Ethereum node directly from your terminal using a concise <code>namespace.method</code> syntax.</p>
-<h2 id="quick-start-4"><a class="header" href="#quick-start-4">Quick Start</a></h2>
+<h2 id="quick-start-5"><a class="header" href="#quick-start-5">Quick Start</a></h2>
 <pre><code class="language-bash"># Via the ethrex binary
 ethrex repl
 
@@ -18005,7 +18620,7 @@ docker buildx imagetools create \
 <p>Settled TPS is computed as a ratio of totals over a window, never as a mean of per-batch ratios: <code>sum of transactions in the batches verified inside the window / (timestamp of the last verification - timestamp of the first verification)</code>. The first verification opens the window and its own batches are excluded, since the time they took is not inside it. The window must be long enough for the pipeline to reach steady state, that is, for the prover to be working on a backlog rather than waiting for batches.</p>
 <p>The block producer schedules the next block <code>block_time_ms</code> after the previous one is stored, so the real block period is the build and store time plus the block time; the per-block TPS is measured against that interval. Block timestamps have second resolution, so the batch figure is a sustained rate, not a per-block one. The committer seals at most one batch per commit interval, whatever the backlog, so the commit interval is a cap on settlement of its own: it is set to one block interval here so that the prover, not the committer, sets the pace.</p>
 <p>A run is sized so that the load always exceeds what the sequencer includes: the load test sends every account’s transactions as fast as the RPC accepts them, the mempool limit is raised so nothing is evicted, and the test restarts as soon as a round is included. Blocks are then full for the whole measurement window, and the per-block TPS is the sequencer’s capacity for that workload rather than the load generator’s pace.</p>
-<h2 id="prerequisites-25"><a class="header" href="#prerequisites-25">Prerequisites</a></h2>
+<h2 id="prerequisites-26"><a class="header" href="#prerequisites-26">Prerequisites</a></h2>
 <ul>
 <li>A Linux x86-64 host with an NVIDIA GPU. SP1 6.x downloads and runs its own <code>sp1-gpu-server</code>, which needs the CUDA 12 runtime; ZisK v1.3.2-alpha needs more than 24 GB of VRAM for GPU proving (the ZisK L2 backend and its guide arrive with the ZisK prover pull request).</li>
 <li>The backend’s toolchain installed: <code>sp1up</code> for SP1, the ZisK bundle with the STARK and PLONK keys for ZisK.</li>
@@ -18376,7 +18991,7 @@ done
 </table>
 </div>
 <h1 id="ethrex-trie-optimization-for-zkvm"><a class="header" href="#ethrex-trie-optimization-for-zkvm">ethrex-trie optimization for zkvm</a></h1>
-<h1 id="overview-8"><a class="header" href="#overview-8">Overview</a></h1>
+<h1 id="overview-9"><a class="header" href="#overview-9">Overview</a></h1>
 <p>Using the risc0-trie we get the next perf. gains in cycle count over our ethrex-trie:</p>
 <ul>
 <li><code>rebuild_storage_trie()</code> 218.999 -&gt; 64.435 (x3.4)</li>

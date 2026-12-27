@@ -34,10 +34,10 @@
             const path_to_root = "../";
             const default_light_theme = "light";
             const default_dark_theme = "navy";
-            window.path_to_searchindex_js = "../searchindex-917fff66.js";
+            window.path_to_searchindex_js = "../searchindex-775a39a4.js";
         </script>
         <!-- Start loading toc.js asap -->
-        <script src="../toc-d19d1559.js"></script>
+        <script src="../toc-62f5f761.js"></script>
     </head>
     <body>
     <div id="mdbook-help-container">
@@ -189,10 +189,10 @@
 <tbody>
 <tr><td><code>ethrex-replay block</code></td><td>Replay a single block.</td></tr>
 <tr><td><code>ethrex-replay blocks</code></td><td>Replay a list of specific block numbers, a range of blocks, or from a specific block to the latest (see <code>ethrex-replay blocks --help</code>)</td></tr>
-<tr><td><code>ethrex-replay block-composition</code></td><td></td></tr>
-<tr><td><code>ethrex-replay custom</code></td><td>Build your block before replaying it.</td></tr>
+<tr><td><code>ethrex-replay block-composition</code></td><td>Chart what the transactions of blocks are, as HTML files.</td></tr>
+<tr><td><code>ethrex-replay custom</code></td><td>Generate and replay synthetic blocks: transfers, ERC20, Uniswap, deployments, compute and state stress. See <a href="./custom_blocks.html">Custom blocks</a>.</td></tr>
 <tr><td><code>ethrex-replay transaction</code></td><td>Replay a single transaction of a block.</td></tr>
-<tr><td><code>ethrex-replay cache</code></td><td>Generate witness data prior to block replay (see <code>ethrex-replay cache --help</code>)</td></tr>
+<tr><td><code>ethrex-replay generate-input</code></td><td>Generate the input of the guest program, to call a zkVM directly. See <a href="#generate-input">Generate input</a>.</td></tr>
 </tbody>
 </table>
 </div>
@@ -238,20 +238,21 @@ You can set the max requests per second to the RPC url with the environment vari
 <div class="table-wrapper">
 <table>
 <thead>
-<tr><th>zkVM</th><th>Hoodi</th><th>Sepolia</th><th>Mainnet</th><th>Public ethrex L2s</th></tr>
+<tr><th>zkVM</th><th>L1 blocks from Amsterdam on</th><th>Public ethrex L2s</th></tr>
 </thead>
 <tbody>
-<tr><td>RISC0</td><td>✅</td><td>✅</td><td>✅</td><td>✅</td></tr>
-<tr><td>SP1</td><td>✅</td><td>✅</td><td>✅</td><td>✅</td></tr>
-<tr><td>OpenVM</td><td>⚠️</td><td>🔜</td><td>🔜</td><td>🔜</td></tr>
-<tr><td>ZisK</td><td>🔜</td><td>🔜</td><td>⚠️</td><td>🔜</td></tr>
-<tr><td>Jolt</td><td>🔜</td><td>🔜</td><td>🔜</td><td>🔜</td></tr>
-<tr><td>Nexus</td><td>🔜</td><td>🔜</td><td>🔜</td><td>🔜</td></tr>
-<tr><td>Pico</td><td>🔜</td><td>🔜</td><td>🔜</td><td>🔜</td></tr>
-<tr><td>Ziren</td><td>🔜</td><td>🔜</td><td>🔜</td><td>🔜</td></tr>
+<tr><td>RISC0</td><td>⚠️</td><td>✅</td></tr>
+<tr><td>SP1</td><td>⚠️</td><td>✅</td></tr>
+<tr><td>ZisK</td><td>⚠️</td><td>🔜</td></tr>
+<tr><td>Jolt</td><td>🔜</td><td>🔜</td></tr>
+<tr><td>Nexus</td><td>🔜</td><td>🔜</td></tr>
+<tr><td>Pico</td><td>🔜</td><td>🔜</td></tr>
+<tr><td>Ziren</td><td>🔜</td><td>🔜</td></tr>
 </tbody>
 </table>
 </div>
+<p>The input of the L1 guest programs is the one of the execution specs, which has no form for blocks from before the Amsterdam fork. Those can be executed without a zkVM, but not proven.</p>
+<p>The input for L1 blocks is tested by running the guest program natively. It has not been run in a zkVM yet.</p>
 <h2 id="getting-started"><a class="header" href="#getting-started">Getting Started</a></h2>
 <h3 id="dependencies"><a class="header" href="#dependencies">Dependencies</a></h3>
 <p>These dependencies are optional, install them only if you want to run with the features <code>risc0</code> or <code>sp1</code> respectively.
@@ -368,6 +369,7 @@ cargo r -r -p ethrex-replay --features l2,risc0,gpu -- &lt;COMMAND&gt; [ARGS]
 <li><a href="#prove-an-l2-batch">Prove an L2 batch</a></li>
 <li><a href="#execute-a-transaction">Execute a transaction</a></li>
 <li><a href="#plot-block-composition">Plot block composition</a></li>
+<li><a href="#generate-input">Generate input</a></li>
 </ul>
 <blockquote class="blockquote-tag blockquote-tag-important">
 <p class="blockquote-tag-title"><svg viewbox="0 0 16 16" width="18" height="18"><path d="M0 1.75C0 .784.784 0 1.75 0h12.5C15.216 0 16 .784 16 1.75v9.5A1.75 1.75 0 0 1 14.25 13H8.06l-2.573 2.573A1.458 1.458 0 0 1 3 14.543V13H1.75A1.75 1.75 0 0 1 0 11.25Zm1.75-.25a.25.25 0 0 0-.25.25v9.5c0 .138.112.25.25.25h2a.75.75 0 0 1 .75.75v2.19l2.72-2.72a.749.749 0 0 1 .53-.22h6.5a.25.25 0 0 0 .25-.25v-9.5a.25.25 0 0 0-.25-.25Zm7 2.25v2.5a.75.75 0 0 1-1.5 0v-2.5a.75.75 0 0 1 1.5 0ZM9 9a1 1 0 1 1-2 0 1 1 0 0 1 2 0Z"></path></svg>Important</p>
@@ -422,6 +424,26 @@ ethrex-replay l2 transaction &lt;TX_HASH&gt; --execute --rpc-url &lt;RPC_URL&gt;
 </code></pre>
 <h3 id="plot-block-composition"><a class="header" href="#plot-block-composition">Plot block composition</a></h3>
 <pre><code>ethrex-replay block-composition --start-block &lt;START_BLOCK&gt; --end-block &lt;END_BLOCK&gt; --rpc-url &lt;RPC_URL&gt; --network &lt;NETWORK&gt;
+</code></pre>
+<h3 id="generate-input"><a class="header" href="#generate-input">Generate input</a></h3>
+<p>Generate the binary input for the guest program so you can generate a proof without using <code>ethrex-replay</code>, by invoking the zkVM directly. This is useful when you want to pass the guest ELF file (which you can download in the <a href="https://github.com/lambdaclass/ethrex">ethrex</a> releases) and the input (generated with this command) directly to the zkVM prover.</p>
+<blockquote class="blockquote-tag blockquote-tag-note">
+<p class="blockquote-tag-title"><svg viewbox="0 0 16 16" width="18" height="18"><path d="M0 8a8 8 0 1 1 16 0A8 8 0 0 1 0 8Zm8-6.5a6.5 6.5 0 1 0 0 13 6.5 6.5 0 0 0 0-13ZM6.5 7.75A.75.75 0 0 1 7.25 7h1a.75.75 0 0 1 .75.75v2.75h.25a.75.75 0 0 1 0 1.5h-2a.75.75 0 0 1 0-1.5h.25v-2h-.25a.75.75 0 0 1-.75-.75ZM8 6a1 1 0 1 1 0-2 1 1 0 0 1 0 2Z"></path></svg>Note</p>
+<ol>
+<li>You can specify a single block with <code>--block</code>, a list of blocks with <code>--blocks</code>, or a range with <code>--from</code> and <code>--to</code>.</li>
+<li>If <code>--to</code> is not specified when using <code>--from</code>, the latest block will be used.</li>
+<li>The output files are named <code>ethrex_&lt;network&gt;_&lt;block&gt;_input.bin</code> and stored in the specified output directory.</li>
+<li>The <code>generate-input</code> command is only available for L1 (not available with the <code>l2</code> feature).</li>
+</ol>
+</blockquote>
+<pre><code># Generate input for a single block
+ethrex-replay generate-input --block &lt;BLOCK_NUMBER&gt; --rpc-url &lt;RPC_URL&gt;
+
+# Generate input for a range of blocks
+ethrex-replay generate-input --from &lt;START_BLOCK&gt; --to &lt;END_BLOCK&gt; --rpc-url &lt;RPC_URL&gt;
+
+# Generate input for specific blocks with a custom output directory
+ethrex-replay generate-input --blocks &lt;BLOCK_1&gt;,&lt;BLOCK_2&gt;,&lt;BLOCK_3&gt; --output-dir ./my_inputs --rpc-url &lt;RPC_URL&gt;
 </code></pre>
 <hr>
 <h2 id="benchmarking--profiling"><a class="header" href="#benchmarking--profiling">Benchmarking &amp; Profiling</a></h2>
