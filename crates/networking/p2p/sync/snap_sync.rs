@@ -3571,7 +3571,11 @@ const MID_BULK_HEAL_MAX_SECONDS: u64 = 60;
 /// `deferred_delta_heal` contracts on a freshly rotated pivot (`< PROACTIVE_STORAGE_PIVOT_MAX_AGE_SECS`)
 /// before entering bulk storage, clearing `healed_accounts` so all 256 byte-shards unblock for
 /// overlapped EthrexDB v6 builds. Any final escalation clear/compaction finishes cleanly afterwards.
-const POST_ROTATION_DELTA_UNBLOCK_MAX_SECONDS: u64 = 90;
+///
+/// The drain comes to the giant contracts last. On Mainnet it took 90 seconds to all but 13 of 6,233,
+/// and 45 more for those. If it stops before, their byte-shards can only be built at the very end,
+/// which takes one thread up to 6 minutes. Storage is downloaded meanwhile, so waiting costs little.
+const POST_ROTATION_DELTA_UNBLOCK_MAX_SECONDS: u64 = 240;
 
 /// Bounded mid-bulk healing drain shared between post-reconciliation saturation / post-rotation
 /// delta-unblock checks (P1-3) and post-round saturation / 3-retry transfer checks (P1-4).

@@ -30,7 +30,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, RwLock};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -405,6 +405,26 @@ const STORAGE_SPARSE_INDEX_STRIDE: usize = 1024;
 /// size-tiered compaction (`48` gives plenty of headroom across logarithmic power-of-8 tiers so
 /// heavy mega-contract shards never fall into quadratic tail-merging).
 const MAX_RUNS_PER_SHARD: usize = 48;
+
+/// [`MAX_RUNS_PER_SHARD`] of storage where file descriptors are plentiful.
+///
+/// A Mainnet shard gets about 550 runs of 20 MB, in account order, so whoever reads one byte-shard
+/// or contract opens only a few dozen of them. With this limit it is enough to merge the smallest
+/// ones now and then. With 48, whole shards of 7 GB are rewritten several times, which blocks their
+/// writer for up to 25 seconds each time.
+const MANY_STORAGE_RUNS_PER_SHARD: usize = 256;
+
+/// `RLIMIT_NOFILE` from which [`MANY_STORAGE_RUNS_PER_SHARD`] applies. Builders, healing and writers
+/// open at most about 15,000 run files together then.
+const MANY_STORAGE_RUNS_MIN_NOFILE: u64 = 65_536;
+
+fn storage_run_limit(soft_nofile: Option<u64>) -> usize {
+    if soft_nofile.is_some_and(|limit| limit >= MANY_STORAGE_RUNS_MIN_NOFILE) {
+        MANY_STORAGE_RUNS_PER_SHARD
+    } else {
+        MAX_RUNS_PER_SHARD
+    }
+}
 
 /// Maximum runs per shard retained right before 16-shard parallel EthrexDB v6 bulk ingestion
 /// (`16 shards × (16 account + 16 storage) = 512` max reader FDs, safely under `ulimit -n 1024`
@@ -784,7 +804,9 @@ fn compute_ingest_run_limit_for_workers(
             let max_runs =
                 usize::try_from(reader_budget.checked_div(readers_per_run_slot).unwrap_or(0))
                     .unwrap_or(MAX_HEALING_RUNS_PER_SHARD);
-            Some(max_runs.clamp(1, MAX_HEALING_RUNS_PER_SHARD))
+            let healing_run_limit = storage_run_limit(Some(soft))
+                .saturating_add(MAX_HEALING_RUNS_PER_SHARD - MAX_RUNS_PER_SHARD);
+            Some(max_runs.clamp(1, healing_run_limit))
         }
         (soft_opt, None) => {
             if fd_probe_supported {
@@ -1429,6 +1451,8 @@ pub struct SnapFlatStaging {
     /// Lets background builders behave as if the file descriptors only sufficed for this many runs.
     #[cfg(all(test, feature = "ethrexdb"))]
     pub(crate) max_runs_by_descriptors: AtomicUsize,
+    /// Runs a storage shard may have before some are merged, see [`MANY_STORAGE_RUNS_PER_SHARD`].
+    pub(crate) storage_run_limit: usize,
     instance_id: u64,
     root_dir: PathBuf,
     account_shards: [RwLock<AccountShard>; SHARD_COUNT],
@@ -1642,6 +1666,7 @@ impl SnapFlatStaging {
         Ok(Self {
             #[cfg(all(test, feature = "ethrexdb"))]
             max_runs_by_descriptors: AtomicUsize::new(usize::MAX),
+            storage_run_limit: storage_run_limit(process_nofile_soft_limit()),
             instance_id: NEXT_STAGING_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
             root_dir,
             account_shards,
@@ -1813,6 +1838,7 @@ impl SnapFlatStaging {
         Ok(Some(Self {
             #[cfg(all(test, feature = "ethrexdb"))]
             max_runs_by_descriptors: AtomicUsize::new(usize::MAX),
+            storage_run_limit: storage_run_limit(process_nofile_soft_limit()),
             instance_id: NEXT_STAGING_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
             root_dir,
             account_shards,
@@ -3071,8 +3097,12 @@ impl SnapFlatStaging {
             guard.runs.len()
         };
         if let Some(cap) = self.headroom_run_cap_for_runs(runs_len) {
-            self.compact_storage_shard_to_limit_locked(shard, false, cap.min(MAX_RUNS_PER_SHARD))?;
-        } else if runs_len > MAX_RUNS_PER_SHARD {
+            self.compact_storage_shard_to_limit_locked(
+                shard,
+                false,
+                cap.min(self.storage_run_limit),
+            )?;
+        } else if runs_len > self.storage_run_limit {
             self.compact_storage_shard_locked(shard, false)?;
         }
         self.flush_excess_unsynced_storage_fds_locked(shard)?;
@@ -3389,6 +3419,10 @@ impl SnapFlatStaging {
 /// that triggers immediate full-shard compaction (`max_runs = 1`, dropping all tombstones at
 /// `start_idx == 0`) so clearing an incomplete mega-contract immediately reclaims gigabytes of
 /// dead slots instead of dragging dead tombstone runs through Bulk Storage and EthrexDB v6 build.
+///
+/// Not with [`MANY_STORAGE_RUNS_PER_SHARD`]: rewriting a Mainnet shard takes about 20 seconds, in
+/// which nothing can be downloaded to it, while its readers only skip the dead slots of that one
+/// contract.
 const MEGA_CLEAR_COMPACT_THRESHOLD: u64 = 250_000;
 
 /// Helper matching `CachedStorageRun::position_for_range` account range + Bloom pre-filter.
@@ -3755,11 +3789,18 @@ impl SnapFlatStaging {
             guard.runs.len()
         };
 
-        if tombstoned_slots >= MEGA_CLEAR_COMPACT_THRESHOLD && runs_len > 1 {
+        if tombstoned_slots >= MEGA_CLEAR_COMPACT_THRESHOLD
+            && runs_len > 1
+            && self.storage_run_limit <= MAX_RUNS_PER_SHARD
+        {
             self.compact_storage_shard_to_limit_locked(shard, false, 1)?;
         } else if let Some(cap) = self.headroom_run_cap_for_runs(runs_len) {
-            self.compact_storage_shard_to_limit_locked(shard, false, cap.min(MAX_RUNS_PER_SHARD))?;
-        } else if runs_len > MAX_RUNS_PER_SHARD {
+            self.compact_storage_shard_to_limit_locked(
+                shard,
+                false,
+                cap.min(self.storage_run_limit),
+            )?;
+        } else if runs_len > self.storage_run_limit {
             self.compact_storage_shard_locked(shard, true)?;
         }
         self.flush_excess_unsynced_storage_fds_locked(shard)?;
@@ -3975,8 +4016,12 @@ impl SnapFlatStaging {
             guard.runs.len()
         };
         if let Some(cap) = self.headroom_run_cap_for_runs(runs_len) {
-            self.compact_storage_shard_to_limit_locked(shard, false, cap.min(MAX_RUNS_PER_SHARD))?;
-        } else if runs_len > MAX_RUNS_PER_SHARD {
+            self.compact_storage_shard_to_limit_locked(
+                shard,
+                false,
+                cap.min(self.storage_run_limit),
+            )?;
+        } else if runs_len > self.storage_run_limit {
             self.compact_storage_shard_locked(shard, true)?;
         }
         self.flush_excess_unsynced_storage_fds_locked(shard)?;
@@ -4132,7 +4177,17 @@ impl SnapFlatStaging {
         shard: usize,
         healing_defer_heavy: bool,
     ) -> Result<(), SyncError> {
-        self.compact_storage_shard_to_limit_locked(shard, healing_defer_heavy, MAX_RUNS_PER_SHARD)
+        self.compact_storage_shard_to_limit_locked(
+            shard,
+            healing_defer_heavy,
+            self.storage_run_limit,
+        )
+    }
+
+    /// Runs a storage shard may have while it is healed before large ones are merged.
+    pub(crate) fn storage_healing_run_limit(&self) -> usize {
+        self.storage_run_limit
+            .saturating_add(MAX_HEALING_RUNS_PER_SHARD - MAX_RUNS_PER_SHARD)
     }
 
     fn compact_storage_shard_to_limit_locked(
@@ -4140,6 +4195,37 @@ impl SnapFlatStaging {
         shard: usize,
         healing_defer_heavy: bool,
         max_runs: usize,
+    ) -> Result<(), SyncError> {
+        let healing_run_limit = self.storage_healing_run_limit();
+        let started = Instant::now();
+        let mut merged_bytes = 0u64;
+        let result = self.merge_storage_runs_to_limit_locked(
+            shard,
+            healing_defer_heavy,
+            max_runs,
+            healing_run_limit,
+            &mut merged_bytes,
+        );
+        let elapsed = started.elapsed();
+        if elapsed >= Duration::from_secs(2) {
+            info!(
+                shard,
+                max_runs,
+                merged_mib = merged_bytes >> 20,
+                elapsed_ms = elapsed.as_millis(),
+                "Slow merge of staged storage runs"
+            );
+        }
+        result
+    }
+
+    fn merge_storage_runs_to_limit_locked(
+        &self,
+        shard: usize,
+        healing_defer_heavy: bool,
+        max_runs: usize,
+        healing_run_limit: usize,
+        merged_bytes: &mut u64,
     ) -> Result<(), SyncError> {
         loop {
             {
@@ -4150,7 +4236,7 @@ impl SnapFlatStaging {
                 if guard.runs.len() <= max_runs {
                     return Ok(());
                 }
-                if healing_defer_heavy && guard.runs.len() <= MAX_HEALING_RUNS_PER_SHARD {
+                if healing_defer_heavy && guard.runs.len() <= healing_run_limit {
                     let sizes: Vec<u64> = guard.runs.iter().map(|r| r.size_bytes).collect();
                     if pick_small_healing_compaction_window_with_fan_in(&sizes, MAX_COMPACT_FAN_IN)
                         .is_none()
@@ -4179,17 +4265,16 @@ impl SnapFlatStaging {
                     return Ok(());
                 }
                 let sizes: Vec<u64> = guard.runs.iter().map(|r| r.size_bytes).collect();
-                let (s, e) =
-                    if healing_defer_heavy && guard.runs.len() <= MAX_HEALING_RUNS_PER_SHARD {
-                        let Some(win) =
-                            pick_small_healing_compaction_window_with_fan_in(&sizes, max_fan_in)
-                        else {
-                            return Ok(());
-                        };
-                        win
-                    } else {
-                        pick_tiered_compaction_window_with_fan_in(&sizes, max_fan_in)
+                let (s, e) = if healing_defer_heavy && guard.runs.len() <= healing_run_limit {
+                    let Some(win) =
+                        pick_small_healing_compaction_window_with_fan_in(&sizes, max_fan_in)
+                    else {
+                        return Ok(());
                     };
+                    win
+                } else {
+                    pick_tiered_compaction_window_with_fan_in(&sizes, max_fan_in)
+                };
                 let mut slice = guard
                     .runs
                     .get(s..=e)
@@ -4213,6 +4298,9 @@ impl SnapFlatStaging {
             // barriers on doomed temporary input runs; `new_meta`'s own writing FD is
             // `sync_data()`ed before any manifest references it.
             let _wait = Wait::ShardCompaction.start();
+            *merged_bytes = window
+                .iter()
+                .fold(*merged_bytes, |sum, run| sum.saturating_add(run.size_bytes));
             let mut merged = StorageMergeIter::from_runs_for_compaction(&window, keep_tombstones)?;
 
             let old_file_ids: HashSet<u64> = window.iter().map(|r| r.file_id).collect();
@@ -5246,7 +5334,9 @@ impl SnapFlatStaging {
     /// live_headroom)`) for standalone parallel storage hash index construction.
     #[inline]
     fn storage_hash_index_cache_fd_budget(soft_nofile: usize, live_headroom: usize) -> usize {
-        let max_cache_fds = (SHARD_COUNT + 1).saturating_mul(MAX_HEALING_RUNS_PER_SHARD + 1);
+        let peak_runs = storage_run_limit(u64::try_from(soft_nofile).ok())
+            .saturating_add(MAX_HEALING_RUNS_PER_SHARD - MAX_RUNS_PER_SHARD + 1);
+        let max_cache_fds = (SHARD_COUNT + 1).saturating_mul(peak_runs);
         (soft_nofile / 4).min(max_cache_fds).min(live_headroom)
     }
 
@@ -5791,7 +5881,7 @@ impl SnapFlatStaging {
     ///
     /// Unlike [`Self::flush_and_compact_shard_for_ingest`] this may run while sibling byte-shards
     /// are still being downloaded. Compacting storage then blocks their writer for as long as the
-    /// merge takes, so pass `MAX_RUNS_PER_SHARD`, which writers keep to, while there are any.
+    /// merge takes, so pass [`Self::storage_run_limit`], which writers keep to, while there are any.
     pub(crate) fn prepare_byte_shards_for_ingest(
         &self,
         shard: usize,
@@ -5804,11 +5894,13 @@ impl SnapFlatStaging {
                 .lock()
                 .map_err(|_| SyncError::FlatStatePoisoned)?;
             self.flush_account_overlay_locked(shard)?;
-            self.compact_account_shard_to_limit_locked(
-                shard,
-                false,
-                ingest_run_limit.min(MAX_INGEST_RUNS_PER_SHARD),
-            )?;
+            // Without need, these would be merged for every group of byte-shards that gets ready.
+            let account_run_limit = if ingest_run_limit >= MAX_RUNS_PER_SHARD {
+                MAX_RUNS_PER_SHARD
+            } else {
+                ingest_run_limit.min(MAX_INGEST_RUNS_PER_SHARD)
+            };
+            self.compact_account_shard_to_limit_locked(shard, false, account_run_limit)?;
             self.flush_excess_unsynced_account_fds_locked(shard)?;
         }
         let _io = self
@@ -6298,6 +6390,29 @@ impl BgV6ShardQueue {
     }
 }
 
+/// A byte-shard takes a few seconds, unless a giant contract in it keeps one thread busy.
+fn log_slow_shard_build(
+    staging: &SnapFlatStaging,
+    byte_shard: u8,
+    started: Instant,
+    phase: &'static str,
+) {
+    let elapsed = started.elapsed();
+    if elapsed >= Duration::from_secs(45) {
+        let weights =
+            staging.active_byte_shard_weight_bytes_for_top_shard(usize::from(byte_shard >> 4));
+        info!(
+            byte_shard,
+            phase,
+            staged_mib = weights
+                .get(usize::from(byte_shard & 0x0f))
+                .map_or(0, |weight| weight >> 20),
+            elapsed_ms = elapsed.as_millis(),
+            "Slow EthrexDB byte-shard build"
+        );
+    }
+}
+
 /// Workers that join those already serving a queue.
 struct ExtraWorkers {
     count: usize,
@@ -6494,8 +6609,8 @@ impl StreamingV6BulkCoordinator {
                 bg_workers = cand;
                 if extra_workers.is_some() {
                     run_limit = least_run_limit;
-                } else if lim.is_some_and(|l| l >= MAX_RUNS_PER_SHARD) {
-                    run_limit = MAX_RUNS_PER_SHARD;
+                } else if lim.is_some_and(|l| l >= staging.storage_run_limit) {
+                    run_limit = staging.storage_run_limit;
                 }
                 break;
             }
@@ -6627,8 +6742,10 @@ impl StreamingV6BulkCoordinator {
                                 code_commitment_out: Some(Arc::clone(&code_hasher)),
                                 hard_cancel: Some(w_hard_cancel.as_ref()),
                             };
+                            let build_t0 = Instant::now();
                             let build_res =
                                 w_session.build_and_verify_shard(usize::from(byte_shard), &source);
+                            log_slow_shard_build(&w_staging, byte_shard, build_t0, "background");
                             let snapshot_stable =
                                 w_staging.byte_shard_gen(byte_shard) == gen_before;
                             match build_res {
@@ -6839,7 +6956,7 @@ impl StreamingV6BulkCoordinator {
     /// only once their whole top-nibble shard is quiescent.
     #[inline]
     pub fn builds_beside_writers(&self) -> bool {
-        self.bg_run_limit >= MAX_RUNS_PER_SHARD
+        self.bg_run_limit >= self.staging.storage_run_limit
     }
 
     #[inline]
@@ -7635,8 +7752,12 @@ impl StreamingV6BulkCoordinator {
                             let Some(&shard_idx) = remaining_ref.get(pos) else {
                                 break;
                             };
-                            if let Err(err) = session_ref.build_and_verify_shard(shard_idx, &source)
-                            {
+                            let build_t0 = Instant::now();
+                            let build_res = session_ref.build_and_verify_shard(shard_idx, &source);
+                            if let Ok(byte_shard) = u8::try_from(shard_idx) {
+                                log_slow_shard_build(staging_ref, byte_shard, build_t0, "final");
+                            }
+                            if let Err(err) = build_res {
                                 abort_flag.store(true, Ordering::Release);
                                 if let Ok(mut slot) = first_err.lock()
                                     && slot.is_none()
@@ -13025,7 +13146,8 @@ mod tests {
 
         // 1. Write 4 runs and commit manifest M0.
         {
-            let staging = SnapFlatStaging::open_fresh(staging_path.clone()).expect("fresh");
+            let mut staging = SnapFlatStaging::open_fresh(staging_path.clone()).expect("fresh");
+            staging.storage_run_limit = MAX_RUNS_PER_SHARD;
             for i in 0u64..4 {
                 staging
                     .write_storage_batch(
@@ -13815,7 +13937,7 @@ mod tests {
         // Linux headroom fails explicitly (`None`).
         assert_eq!(
             compute_ingest_run_limit(Some(65_536), Some(2_000), true),
-            Some(MAX_HEALING_RUNS_PER_SHARD)
+            Some(MANY_STORAGE_RUNS_PER_SHARD + 16)
         );
         assert_eq!(
             compute_ingest_run_limit(Some(8_192), Some(3_712), true),
@@ -13828,7 +13950,7 @@ mod tests {
         );
         assert_eq!(
             compute_ingest_run_limit_for_workers(Some(65_536), Some(2_000), true, 32),
-            Some(MAX_HEALING_RUNS_PER_SHARD)
+            Some(MANY_STORAGE_RUNS_PER_SHARD + 16)
         );
         assert_eq!(
             compute_ingest_run_limit(Some(8_192), Some(7_800), true),
@@ -15529,7 +15651,8 @@ mod tests {
     #[test]
     fn clear_accounts_storage_for_replacement_streams_single_run_and_reclaims_mega_contract() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let st = SnapFlatStaging::open_fresh(dir.path().join("staging")).expect("open_fresh");
+        let mut st = SnapFlatStaging::open_fresh(dir.path().join("staging")).expect("open_fresh");
+        st.storage_run_limit = MAX_RUNS_PER_SHARD;
 
         // Place a mega-contract (300,000 slots > MEGA_CLEAR_COMPACT_THRESHOLD across 3 runs)
         // alongside a live sibling contract in shard 1.
@@ -15591,6 +15714,57 @@ mod tests {
             .scan_slots_range(sibling_acct, H256::zero(), H256::repeat_byte(0xff))
             .expect("scan sibling");
         assert_eq!(got_sibling.len(), 128);
+    }
+
+    /// With many runs allowed, only the smallest ones are merged, and nothing rewrites a whole
+    /// shard: neither its writers, nor a builder, nor the removal of a large contract.
+    #[test]
+    fn many_runs_are_kept_and_large_ones_not_rewritten() {
+        const SLOTS: u64 = 300_000;
+        let dir = tempfile::tempdir().unwrap();
+        let mut st = SnapFlatStaging::open_fresh(dir.path().join("staging")).unwrap();
+        st.storage_run_limit = MANY_STORAGE_RUNS_PER_SHARD;
+        let large = H256::repeat_byte(0x11);
+        let slots = (0..SLOTS).map(|i| (large, keccak(i.to_be_bytes()), U256::one()));
+        st.write_storage_batch(1, slots.collect()).unwrap();
+        let ids = || -> HashSet<u64> {
+            let shard = st.storage_shards[1].read().unwrap();
+            shard.runs.iter().map(|run| run.file_id).collect()
+        };
+        let large_run = ids();
+        let other = H256::repeat_byte(0x12);
+        let slot = |i: u64| keccak(i.to_le_bytes());
+        for i in 0..400 {
+            let entry = (other, slot(i), U256::from(i + 1));
+            st.write_storage_batch(1, vec![entry]).unwrap();
+            assert!(ids().len() <= MANY_STORAGE_RUNS_PER_SHARD);
+        }
+        assert!(ids().len() > MANY_STORAGE_RUNS_PER_SHARD - MAX_COMPACT_FAN_IN);
+        assert!(ids().is_superset(&large_run), "the large run was merged");
+
+        let limit = compute_ingest_run_limit_for_workers(Some(65_536), Some(2_000), true, 8);
+        assert!(limit.unwrap() >= MANY_STORAGE_RUNS_PER_SHARD);
+        st.prepare_byte_shards_for_ingest(1, &[0x11, 0x12], MANY_STORAGE_RUNS_PER_SHARD)
+            .unwrap();
+        st.clear_accounts_storage_for_replacement_batch(1, &[large])
+            .unwrap();
+        assert!(ids().is_superset(&large_run), "the shard was rewritten");
+
+        let all = |account| {
+            st.scan_slots_range(account, H256::zero(), H256::repeat_byte(0xff))
+                .unwrap()
+        };
+        assert!(all(large).is_empty());
+        let mut expected: Vec<_> = (0..400).map(|i| (slot(i), U256::from(i + 1))).collect();
+        expected.sort_unstable();
+        assert_eq!(all(other), expected);
+    }
+
+    #[test]
+    fn runs_per_storage_shard_depend_on_the_descriptor_limit() {
+        assert_eq!(storage_run_limit(None), MAX_RUNS_PER_SHARD);
+        assert_eq!(storage_run_limit(Some(65_535)), MAX_RUNS_PER_SHARD);
+        assert_eq!(storage_run_limit(Some(65_536)), MANY_STORAGE_RUNS_PER_SHARD);
     }
 
     #[test]
