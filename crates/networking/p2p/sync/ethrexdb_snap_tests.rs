@@ -7641,7 +7641,7 @@ async fn streaming_v6_bulk_coordinator_overlaps_rebuilds_dirty_shard_and_verifie
     assert!(staging.byte_shard_gen(0x07) > gen_07_before);
 
     // Abort the first coordinator cleanly first so no stray staging files exist.
-    coord.abort_async().await;
+    coord.abort_async().await.expect("healthy staging");
 
     let (staged, stats) = tokio::task::spawn_blocking(move || {
         coord_same_pivot.finish_with_stats(100, keccak(b"stream-v6-block-100"), final_root, None)
@@ -7919,8 +7919,8 @@ async fn background_v6_build_reads_uncompacted_runs_of_a_live_shard() {
 }
 
 /// After the last storage slot, workers build every idle byte-shard while healing goes on. A shard
-/// healing touches meanwhile, before or after it was built, must be rebuilt, and one held back must
-/// be built at the end.
+/// that healing touches after it was built must be built again, and one held back must be built at
+/// the end.
 #[tokio::test]
 async fn background_v6_drain_builds_idle_shards_and_rebuilds_healed_ones() {
     use super::flat_staging::{
@@ -7977,10 +7977,17 @@ async fn background_v6_drain_builds_idle_shards_and_rebuilds_healed_ones() {
         return; // Too few file descriptors for background workers.
     }
     let idle: Vec<u8> = (0..=u8::MAX).filter(|&b| b != HELD_BACK).collect();
-    coord.build_rest_in_background(&idle);
+    assert!(coord.build_rest_in_background(&idle));
     assert!(coord.is_draining());
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while coord.pre_built_count() < idle.len() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("all idle byte-shards are built");
 
-    // Healing writes to some of them while they are queued, building or built.
+    // The final state is fixed by the pivot, so all a built shard can see is a slot written again.
     for byte_shard in [0x00u8, 0x7f, 0xff] {
         staging
             .write_storage_batch(
@@ -8005,12 +8012,9 @@ async fn background_v6_drain_builds_idle_shards_and_rebuilds_healed_ones() {
     .expect("finish");
     assert_eq!(staged.computed_root(), root);
     assert!(!stats.reset_session);
-    assert!(
-        (1..=4).contains(&stats.burst_shards),
-        "{}",
-        stats.burst_shards
-    );
-    assert_eq!(stats.pre_built_shards + stats.burst_shards, 256);
+    assert_eq!(stats.dirty_rebuilt_shards, 3);
+    assert_eq!(stats.burst_shards, 4);
+    assert_eq!(stats.pre_built_shards, 252);
 }
 
 /// A chain whose state changes above the first pivot, served by loopback peers.
@@ -8179,14 +8183,11 @@ impl RotatingChain {
         store
     }
 
-    /// Runs one snap sync cycle that starts on the first pivot. Pivot refreshes find the
-    /// forkchoice head once `head_known_after` has passed.
-    async fn sync(
+    /// Serves the chain from four loopback peers and connects a client to them.
+    async fn connect(
         &self,
         store: &Store,
-        datadir: &Path,
-        head_known_after: Duration,
-    ) -> Result<(), SyncError> {
+    ) -> (P2PContext, PeerHandler, Vec<tokio::task::JoinHandle<()>>) {
         let mut servers = Vec::new();
         let mut nodes = Vec::new();
         for key in 101u8..=104 {
@@ -8210,7 +8211,19 @@ impl RotatingChain {
         .await
         .expect("connect");
 
-        let mut peers = PeerHandler::new(client.table.clone(), initiator);
+        let peers = PeerHandler::new(client.table.clone(), initiator);
+        (client, peers, servers)
+    }
+
+    /// Runs one snap sync cycle that starts on the first pivot. Pivot refreshes find the
+    /// forkchoice head once `head_known_after` has passed.
+    async fn sync(
+        &self,
+        store: &Store,
+        datadir: &Path,
+        head_known_after: Duration,
+    ) -> Result<(), SyncError> {
+        let (client, mut peers, servers) = self.connect(store).await;
         let known_head = Arc::clone(&peers.latest_fcu_head);
         *known_head.lock().await = if head_known_after.is_zero() {
             self.forkchoice_head
@@ -8250,6 +8263,58 @@ impl RotatingChain {
         }
     }
 
+    /// Opens the datadir and syncs to the forkchoice head through [`Syncer`], as a node does after
+    /// it was killed, until a pivot with the final state is published.
+    async fn sync_as_restarted_node(&self, datadir: &Path) {
+        let store = self.open_client(datadir).await;
+        store
+            .reconcile_v2_head_on_startup(true)
+            .expect("startup reconciliation");
+        let (client, peers, servers) = self.connect(&store).await;
+        *peers.latest_fcu_head.lock().await = self.forkchoice_head;
+        let diagnostics = Arc::new(RwLock::new(SyncDiagnostics::default()));
+        let mut syncer = super::Syncer::new(
+            peers,
+            Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            true,
+            crate::sync::SnapVersion::Auto,
+            tokio_util::sync::CancellationToken::new(),
+            client.blockchain.clone(),
+            datadir.to_path_buf(),
+            Arc::clone(&diagnostics),
+        );
+        store.set_snap_sync_active(true);
+        let head = self.forkchoice_head;
+        let sync_store = store.clone();
+        // Retries, as the sync manager does. It goes on with full sync afterwards, which this chain
+        // of empty blocks is not made for.
+        let sync = tokio::spawn(async move {
+            loop {
+                syncer.start_sync(head, sync_store.clone()).await;
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        });
+        let published = tokio::time::timeout(Duration::from_secs(60), async {
+            while store.get_latest_block_number().unwrap() < Self::SECOND_PIVOT {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        assert!(
+            published.is_ok(),
+            "no pivot was published: {:?}",
+            diagnostics.read().await
+        );
+        sync.abort();
+        let _ = sync.await;
+        for server in servers {
+            server.abort();
+        }
+        let root = self.second_pivot.state_root;
+        assert_eq!(store.verify_inline_merkle_v2().unwrap(), Some(root));
+        assert!(snap_sync::validate_bytecodes(store.clone(), root));
+    }
+
     /// The store holds exactly the second pivot: its chain, state, bytecodes and body.
     async fn assert_synced(&self, store: &Store) {
         let pivot = &self.second_pivot;
@@ -8282,8 +8347,8 @@ impl RotatingChain {
     }
 }
 
-/// The pivot moves while bytecodes are being persisted in the background, to a state where
-/// contracts that were already downloaded changed, vanished or lost their storage.
+/// The pivot moves to a state where contracts that were already downloaded changed, vanished or lost
+/// their storage. The background bytecode download, started for the first pivot, carries on.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pivot_rotation_replaces_storage_downloaded_for_the_previous_pivot() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -8316,8 +8381,9 @@ async fn expired_pivot_is_replaced_after_a_failed_proactive_refresh() {
     chain.assert_synced(&store).await;
 }
 
-/// Kills a syncing process with SIGKILL at each boundary of the snap sync, then syncs again in the
-/// same datadir. No state may be live before activation, and the result must be complete.
+/// Kills a syncing process at each boundary of the snap sync, then starts another one in the same
+/// datadir, which syncs the way a restarted node does. No state may be live before activation, a
+/// checkpoint must be resumed rather than downloaded again, and the result must be complete.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sigkill_at_snap_sync_boundaries_recovers() {
@@ -8326,9 +8392,18 @@ async fn sigkill_at_snap_sync_boundaries_recovers() {
     const POINT: &str = "ETHREX_SNAP_CRASH_POINT";
     const DATADIR: &str = "ETHREX_SNAP_CRASH_DIR";
     const NOW: &str = "ETHREX_SNAP_CRASH_NOW";
+    const RESTART: &str = "ETHREX_SNAP_CRASH_RESTART";
+    const POINT_LOG: &str = "ETHREX_SNAP_POINT_LOG";
     // Between the activation of the new state and the canonical commit, in the storage crate.
     const BEFORE_CANONICAL_COMMIT: &str = "before_canonical_commit";
 
+    if std::env::var(RESTART).is_ok() {
+        let datadir = std::path::PathBuf::from(std::env::var(DATADIR).unwrap());
+        let now = std::env::var(NOW).unwrap().parse().unwrap();
+        let chain = RotatingChain::new(now, 600).await;
+        chain.sync_as_restarted_node(&datadir).await;
+        return;
+    }
     if let Ok(point) = std::env::var(POINT) {
         let datadir = std::path::PathBuf::from(std::env::var(DATADIR).unwrap());
         let now = std::env::var(NOW).unwrap().parse().unwrap();
@@ -8397,11 +8472,40 @@ async fn sigkill_at_snap_sync_boundaries_recovers() {
             Some(chain.second_pivot.state_root),
             "{point}: state is live without its chain"
         );
-        chain
-            .sync(&store, dir.path(), Duration::ZERO)
+        drop(store);
+        let has_checkpoint = dir
+            .path()
+            .join(super::flat_staging::FLAT_STAGING_DIR_NAME)
+            .join("manifest.bin")
+            .exists();
+        let points = dir.path().join("points");
+        let output = tokio::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "--exact",
+                "sync::ethrexdb_snap_tests::sigkill_at_snap_sync_boundaries_recovers",
+                "--nocapture",
+            ])
+            .env(RESTART, "1")
+            .env(DATADIR, dir.path())
+            .env(NOW, now.to_string())
+            .env(POINT_LOG, &points)
+            // The chain is too short for a node to use snap sync on it otherwise.
+            .env("MIN_FULL_BLOCKS", "1")
+            .output()
             .await
-            .unwrap_or_else(|err| panic!("{point}: {err}"));
-        chain.assert_synced(&store).await;
+            .expect("run restarted child");
+        assert!(
+            output.status.success(),
+            "{point}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let points = std::fs::read_to_string(&points).expect("points passed");
+        let resumed = points.lines().any(|line| line == "resumed_from_checkpoint");
+        assert_eq!(resumed, has_checkpoint, "{point}: {points}");
+        // The storage phase starts after the first checkpoint was written.
+        if !matches!(point, "before_history_anchor" | "during_code_writes") {
+            assert!(has_checkpoint, "{point}: nothing to resume");
+        }
     }
 }
 
@@ -8536,9 +8640,9 @@ async fn interrupted_bulk_round_with_outstanding_request_and_pending_flush_conve
 
         let staging =
             Arc::new(SnapFlatStaging::open_fresh(dir.path().join("staging")).expect("staging"));
-        staging
-            .few_descriptors
-            .store(case == Case::FewDescriptors, Ordering::Relaxed);
+        if case == Case::FewDescriptors {
+            staging.max_runs_by_descriptors.store(16, Ordering::Relaxed);
+        }
         let mut staged = accounts.clone();
         staged.push((gone, gone_state));
         for (shard, batch) in partition_accounts_by_shard(staged).into_iter().enumerate() {
@@ -8643,7 +8747,7 @@ async fn interrupted_bulk_round_with_outstanding_request_and_pending_flush_conve
         );
 
         // The next pivot no longer has the unanswered contract.
-        builders.abort_async().await;
+        builders.abort_async().await.expect("healthy staging");
         roots.accounts_with_storage_root.clear();
         roots.healed_accounts.clear();
         staging
@@ -8666,6 +8770,121 @@ async fn interrupted_bulk_round_with_outstanding_request_and_pending_flush_conve
     for server in servers {
         server.abort();
     }
+}
+
+/// A builder that can not read the staging area while the last byte-shards are built must not be
+/// forgotten when the pivot moves and its session is given up: the area is kept for the next one.
+#[tokio::test]
+async fn aborted_v6_drain_reports_unreadable_staging() {
+    use super::flat_staging::{SnapFlatStaging, StreamingV6BulkCoordinator};
+    use crate::sync::snap_cycle_barrier;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store =
+        Store::new(dir.path().join("db"), EngineType::EthrexDbHybrid).expect("open EthrexDB store");
+    let staging_dir = dir.path().join("staging");
+    let staging = Arc::new(SnapFlatStaging::open_fresh(staging_dir.clone()).expect("open"));
+    let account = H256::repeat_byte(0x01);
+    let state = AccountState {
+        storage_root: H256::repeat_byte(0x33),
+        ..Default::default()
+    };
+    staging
+        .write_account_batch(0, vec![(account, state)])
+        .expect("write account");
+    staging
+        .write_storage_batch(0, vec![(account, keccak(b"slot"), U256::one())])
+        .expect("write slot");
+    let guard = Arc::new(snap_cycle_barrier(dir.path()).read_owned().await);
+    let mut coord =
+        StreamingV6BulkCoordinator::try_open(store, staging, H256::repeat_byte(0x44), guard)
+            .expect("try_open")
+            .expect("Some");
+    if !coord.is_background_active() {
+        return; // Too few file descriptors for background workers.
+    }
+
+    let mut dirs = vec![staging_dir];
+    let mut removed = 0;
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(dir).expect("read staging") {
+            let path = entry.expect("staging entry").path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else {
+                std::fs::remove_file(path).expect("remove run");
+                removed += 1;
+            }
+        }
+    }
+    assert!(removed >= 2, "no runs on disk");
+    assert!(coord.build_rest_in_background(&[0x01]));
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        snap_cycle_barrier(dir.path()).write_owned(),
+    )
+    .await
+    .expect("workers exit");
+    assert!(coord.abort_async().await.is_err());
+}
+
+/// Without builders, as with very few file descriptors, the end of bulk storage must let go of the
+/// cycle barrier. Otherwise a queued exclusive waiter keeps the rest of the cycle from getting its
+/// own guards.
+#[tokio::test]
+async fn bulk_storage_without_builders_releases_the_cycle_barrier() {
+    use super::flat_staging::{SnapFlatStaging, StreamingV6BulkCoordinator};
+    use super::storage_ingest::{
+        CleanEmptyScope, StagingPendingStorageCursor, StorageRangeDeferralMode,
+        stream_storage_ranges_flat_with_cursor_and_history,
+    };
+    use crate::sync::{AccountStorageRoots, snap_cycle_barrier};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let store =
+        Store::new(dir.path().join("db"), EngineType::EthrexDbHybrid).expect("open EthrexDB store");
+    let staging = Arc::new(SnapFlatStaging::open_fresh(dir.path().join("staging")).expect("open"));
+    staging
+        .max_runs_by_descriptors
+        .store(0, std::sync::atomic::Ordering::Relaxed);
+    let pivot = BlockHeader {
+        timestamp: current_unix_time(),
+        ..Default::default()
+    };
+    let guard = Arc::new(snap_cycle_barrier(dir.path()).read_owned().await);
+    let mut coord = StreamingV6BulkCoordinator::try_open(
+        store.clone(),
+        staging.clone(),
+        pivot.state_root,
+        guard,
+    )
+    .expect("try_open")
+    .expect("Some");
+    assert!(!coord.is_background_active());
+
+    let mut cursor = StagingPendingStorageCursor::new();
+    stream_storage_ranges_flat_with_cursor_and_history(
+        &mut super::code_collector::tests::peerless_handler(&store),
+        &mut AccountStorageRoots::default(),
+        Some(&mut cursor),
+        &pivot,
+        &staging,
+        StorageRangeDeferralMode::StrictFreshRoots,
+        false,
+        CleanEmptyScope::All,
+        None,
+        Some(&mut coord),
+    )
+    .await
+    .expect("nothing to download");
+    assert!(cursor.is_exhausted());
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        snap_cycle_barrier(dir.path()).write_owned(),
+    )
+    .await
+    .expect("the coordinator holds no guard");
+    drop(coord);
 }
 
 /// Measures the EthrexDB v6 work left after the last storage slot arrives, and how long storage
@@ -8899,7 +9118,7 @@ async fn streaming_v6_bulk_coordinator_abort_cleans_staging_and_rejects_missing_
         .expect("try_open 1")
         .expect("Some");
     assert!(count_staging_files() >= 1);
-    coord1.abort_async().await;
+    coord1.abort_async().await.expect("healthy staging");
     assert_eq!(count_staging_files(), 0);
 
     // 2. Pre-build shard 0x01 in background (where verify_codes=false), then finish without a

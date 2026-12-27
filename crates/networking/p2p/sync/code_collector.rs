@@ -329,21 +329,6 @@ async fn flush_bg_candidate_batch(
     Ok(true)
 }
 
-/// Whether `error` comes from this machine, such as a full disk, and not from peers or the target.
-/// [`SyncError::is_recoverable`] does not tell: a database error is worth another attempt too.
-fn is_local_failure(error: &SyncError) -> bool {
-    matches!(
-        error,
-        SyncError::Store(_)
-            | SyncError::RocksDBError(_)
-            | SyncError::FileSystem(_)
-            | SyncError::BytecodeFileError
-            | SyncError::FlatStatePoisoned
-            | SyncError::CorruptDB
-            | SyncError::JoinHandle(_)
-    )
-}
-
 /// What the background bytecode download of one sync cycle costs, in bytes of bytecode.
 ///
 /// Stored bytecodes are never deleted, so those a failed cycle persisted stay behind unless a later
@@ -667,26 +652,11 @@ impl BackgroundCodeDownloader {
             peak_buffered_bytes = stats.peak_buffered_bytes(),
             "Stopped the background bytecode download of a failed sync cycle"
         );
-        match result {
-            Err(persist_error) if is_local_failure(&persist_error) && !is_local_failure(&error) => {
-                error!(%persist_error, cycle_error = %error, "Background bytecode download failed");
-                persist_error
-            }
-            Err(persist_error) => {
-                error!(%persist_error, "Background bytecode download failed");
-                error
-            }
-            Ok(_) => error,
-        }
-    }
-
-    /// Cancel and abort immediately on unrecoverable sync failure.
-    pub fn abort(mut self) {
-        self.cancel.cancel();
-        let _ = self.tx.take();
-        if let Some(handle) = self.handle.take() {
-            handle.abort();
-        }
+        let Err(persist_error) = result else {
+            return error;
+        };
+        error!(%persist_error, cycle_error = %error, "Background bytecode download failed");
+        SyncError::more_severe(error, persist_error)
     }
 }
 
@@ -844,10 +814,11 @@ pub(crate) mod tests {
             assert!(matches!(reported, SyncError::Store(_)), "{reported}");
         }
         let reported = finished_download(Err(full_disk()))
-            .fail_with(SyncError::FlatStatePoisoned)
+            .fail_with(SyncError::NoLatestCanonical)
             .await;
+        // It ends the sync, and a database error must not turn that into a retry.
         assert!(
-            matches!(reported, SyncError::FlatStatePoisoned),
+            matches!(reported, SyncError::NoLatestCanonical),
             "{reported}"
         );
         let reported = finished_download(Ok(3))

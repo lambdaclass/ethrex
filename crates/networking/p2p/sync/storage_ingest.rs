@@ -3988,13 +3988,25 @@ pub async fn stream_storage_ranges_flat_with_cursor_and_history(
         && account_storage_roots.accounts_with_storage_root.is_empty()
         && !account_storage_roots.has_healed_overflow();
     let v6_pause_res = if let Some(stream) = v6_stream {
-        if bulk_is_done {
+        let builds_on = bulk_is_done && {
             let mut busy = ByteShardSet::default();
             for acct in &account_storage_roots.healed_accounts {
                 busy.insert(acct.0[0]);
             }
-            let idle: Vec<u8> = (0..=u8::MAX).filter(|&b| !busy.contains(b)).collect();
-            stream.build_rest_in_background(&idle);
+            // Healing writes to the busy ones from now on, just as downloads did.
+            let beside_writers = stream.builds_beside_writers();
+            let idle: Vec<u8> = (0..SHARD_COUNT)
+                .flat_map(|top_shard| {
+                    let mut byte_shards: Vec<u8> = (0..=u8::MAX)
+                        .filter(|b| usize::from(b >> 4) == top_shard)
+                        .collect();
+                    keep_idle_byte_shards(&mut byte_shards, top_shard, &busy, beside_writers);
+                    byte_shards
+                })
+                .collect();
+            stream.build_rest_in_background(&idle)
+        };
+        if builds_on {
             Ok(())
         } else {
             stream

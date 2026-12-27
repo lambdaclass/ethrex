@@ -1404,9 +1404,9 @@ static NEXT_STAGING_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Thread-safe, 16-shard sorted flat-state staging store for EthrexDB Snap/1 sync.
 pub struct SnapFlatStaging {
-    /// Lets background builders behave as with too few file descriptors to read uncompacted shards.
+    /// Lets background builders behave as if the file descriptors only sufficed for this many runs.
     #[cfg(all(test, feature = "ethrexdb"))]
-    pub(crate) few_descriptors: AtomicBool,
+    pub(crate) max_runs_by_descriptors: AtomicUsize,
     instance_id: u64,
     root_dir: PathBuf,
     account_shards: [RwLock<AccountShard>; SHARD_COUNT],
@@ -1619,7 +1619,7 @@ impl SnapFlatStaging {
 
         Ok(Self {
             #[cfg(all(test, feature = "ethrexdb"))]
-            few_descriptors: AtomicBool::new(false),
+            max_runs_by_descriptors: AtomicUsize::new(usize::MAX),
             instance_id: NEXT_STAGING_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
             root_dir,
             account_shards,
@@ -1790,7 +1790,7 @@ impl SnapFlatStaging {
 
         Ok(Some(Self {
             #[cfg(all(test, feature = "ethrexdb"))]
-            few_descriptors: AtomicBool::new(false),
+            max_runs_by_descriptors: AtomicUsize::new(usize::MAX),
             instance_id: NEXT_STAGING_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
             root_dir,
             account_shards,
@@ -6246,6 +6246,13 @@ impl BgV6ShardQueue {
     }
 }
 
+/// Workers that join those already serving a queue.
+struct ExtraWorkers {
+    count: usize,
+    /// The run limit of the others.
+    run_limit: usize,
+}
+
 /// Marks a top-shard group taken from [`BgV6ShardQueue`] as prepared when dropped, also if the
 /// worker panics, so workers of a closed queue never wait for it forever.
 struct PreparingGuard<'a>(&'a (Mutex<BgV6ShardQueue>, Condvar));
@@ -6377,7 +6384,7 @@ impl StreamingV6BulkCoordinator {
         bg_session_err: &Arc<AtomicBool>,
         staging_err: &Arc<Mutex<Option<SyncError>>>,
         cycle_guard: &Arc<tokio::sync::OwnedRwLockReadGuard<()>>,
-        extra_workers: Option<usize>,
+        extra_workers: Option<ExtraWorkers>,
         #[cfg(all(test, feature = "ethrexdb"))] compaction_dequeued: &Arc<tokio::sync::Notify>,
     ) -> (Vec<std::thread::JoinHandle<()>>, usize) {
         let (soft_limit, open_fds) = probe_fd_limits_atomic();
@@ -6392,8 +6399,8 @@ impl StreamingV6BulkCoordinator {
             .is_some_and(|limit| limit >= BG_V6_UTILITY_8_MIN_RAM_BYTES);
         let planned_bg = if soft_limit.is_some_and(|s| s < MIN_SOFT_NOFILE_FOR_BG_V6_BUILD) {
             0
-        } else if let Some(extra) = extra_workers {
-            extra
+        } else if let Some(extra) = &extra_workers {
+            extra.count
         } else if max_workers <= 8 {
             2
         } else if is_confirmed_large_utility && max_workers > 16 {
@@ -6405,6 +6412,10 @@ impl StreamingV6BulkCoordinator {
         // Reading every run a writer may leave behind takes more descriptors than reading a
         // compacted shard, but does not need the shard writer to wait for a compaction.
         let mut run_limit = MAX_INGEST_RUNS_PER_SHARD;
+        // Workers of one queue must agree on whether they compact a shard before reading it.
+        let least_run_limit = extra_workers
+            .as_ref()
+            .map_or(MAX_INGEST_RUNS_PER_SHARD, |extra| extra.run_limit);
         for cand in [planned_bg, planned_bg / 2, 4, 2] {
             if cand == 0 || cand > planned_bg {
                 continue;
@@ -6415,17 +6426,13 @@ impl StreamingV6BulkCoordinator {
                 FD_PROBE_SUPPORTED,
                 cand,
             );
-            if lim.is_some_and(|l| l >= MAX_INGEST_RUNS_PER_SHARD) {
+            #[cfg(all(test, feature = "ethrexdb"))]
+            let lim = lim.map(|l| l.min(staging.max_runs_by_descriptors.load(Ordering::Relaxed)));
+            if lim.is_some_and(|l| l >= least_run_limit) {
                 bg_workers = cand;
-                #[cfg(all(test, feature = "ethrexdb"))]
-                let lim = lim.map(|l| {
-                    if staging.few_descriptors.load(Ordering::Relaxed) {
-                        l.min(MAX_INGEST_RUNS_PER_SHARD)
-                    } else {
-                        l
-                    }
-                });
-                if lim.is_some_and(|l| l >= MAX_RUNS_PER_SHARD) {
+                if extra_workers.is_some() {
+                    run_limit = least_run_limit;
+                } else if lim.is_some_and(|l| l >= MAX_RUNS_PER_SHARD) {
                     run_limit = MAX_RUNS_PER_SHARD;
                 }
                 break;
@@ -6989,9 +6996,12 @@ impl StreamingV6BulkCoordinator {
     ///
     /// Workers keep the cycle barrier's read guard until they exit. The coordinator gives up its
     /// own, so a queued exclusive waiter is only ever held up by work that does not wait for it.
-    pub fn build_rest_in_background(&mut self, byte_shards: &[u8]) {
-        if !self.is_background_active() {
-            return;
+    ///
+    /// Returns `false` and does nothing if there are no workers, and then still has the guard.
+    #[must_use]
+    pub fn build_rest_in_background(&mut self, byte_shards: &[u8]) -> bool {
+        if !self.is_background_active() || self._cycle_guard.is_none() {
+            return false;
         }
         for top_shard in 0..SHARD_COUNT {
             let ready = byte_shards
@@ -7003,7 +7013,7 @@ impl StreamingV6BulkCoordinator {
         }
         let (Some(session), Some(cycle_guard)) = (self.session.as_ref(), self._cycle_guard.take())
         else {
-            return;
+            return false;
         };
         let extra_workers = session.max_workers().saturating_sub(self.handles.len());
         let (extra, _) = Self::spawn_bg_workers_for(
@@ -7020,7 +7030,10 @@ impl StreamingV6BulkCoordinator {
             &self.bg_session_err,
             &self.staging_err,
             &cycle_guard,
-            Some(extra_workers),
+            Some(ExtraWorkers {
+                count: extra_workers,
+                run_limit: self.bg_run_limit,
+            }),
             #[cfg(all(test, feature = "ethrexdb"))]
             &self.compaction_dequeued,
         );
@@ -7032,6 +7045,7 @@ impl StreamingV6BulkCoordinator {
             q.closed = true;
             cvar.notify_all();
         }
+        true
     }
 
     /// Whether [`Self::build_rest_in_background`] was called and no pause or resume since.
@@ -7111,11 +7125,20 @@ impl StreamingV6BulkCoordinator {
 
     /// Offload [`Self::abort`] onto `spawn_blocking` so Tokio workers never block waiting for an
     /// in-flight background shard build to finish on pivot rotation or cancel.
-    pub async fn abort_async(mut self) {
-        let _ = tokio::task::spawn_blocking(move || {
+    ///
+    /// The staging area outlives the session, so a failure to read or write it that a worker ran
+    /// into is returned even though the session is given up.
+    pub async fn abort_async(mut self) -> Result<(), SyncError> {
+        tokio::task::spawn_blocking(move || {
             self.abort();
+            self.take_staging_error()
         })
-        .await;
+        .await?
+    }
+
+    /// The first failure of the staging area a worker has run into so far, if any.
+    pub fn check_staging(&self) -> Result<(), SyncError> {
+        self.take_staging_error()
     }
 
     /// Stop background workers, compact any remaining uncompacted shards, rebuild ONLY unbuilt or

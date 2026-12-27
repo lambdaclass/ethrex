@@ -878,6 +878,15 @@ tokio::task_local! {
 /// Kills the process with SIGKILL when a crash-recovery test asked for it at this `point`.
 #[cfg(test)]
 pub(crate) fn crash_point(point: &str) {
+    // Points that were passed, for the test to check.
+    if let Ok(path) = std::env::var("ETHREX_SNAP_POINT_LOG")
+        && let Ok(mut log) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+    {
+        let _ = std::io::Write::write_all(&mut log, format!("{point}\n").as_bytes());
+    }
     if std::env::var("ETHREX_SNAP_CRASH_POINT").is_ok_and(|armed| armed == point) {
         let pid = std::process::id().to_string();
         let _ = std::process::Command::new("kill")
@@ -2061,6 +2070,36 @@ pub enum SyncError {
 }
 
 impl SyncError {
+    /// Whether this comes from this machine, such as a full disk, and not from peers or the target.
+    /// [`Self::is_recoverable`] does not tell: a database error is worth another attempt too.
+    pub(crate) fn is_local_failure(&self) -> bool {
+        matches!(
+            self,
+            SyncError::Store(_)
+                | SyncError::FileSystem(_)
+                | SyncError::BytecodeFileError
+                | SyncError::FlatStatePoisoned
+                | SyncError::CorruptDB
+                | SyncError::JoinHandle(_)
+        )
+    }
+
+    /// Which of the errors of two concurrent tasks to report. One that must not be retried comes
+    /// first, then a failure of this machine, which neither another peer nor another target can
+    /// fix, then `first`.
+    pub(crate) fn more_severe(first: Self, second: Self) -> Self {
+        let severity = |error: &Self| match error {
+            error if !error.is_recoverable() => 2,
+            error if error.is_local_failure() => 1,
+            _ => 0,
+        };
+        if severity(&second) > severity(&first) {
+            second
+        } else {
+            first
+        }
+    }
+
     pub fn is_recoverable(&self) -> bool {
         // PeerHandler delegates to its own classification so that transient
         // peer/network errors retry while structural errors (dead actor,
