@@ -202,13 +202,62 @@ fn print_identity(anchor: &Anchor, tip: &HistoryTip) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn verify_dir(dir: &Path, expected: &Trust) -> Result<()> {
+fn compare_chunks(path: &Path, bytes: u64, chunks: &[String]) -> Result<()> {
+    let mut file = File::open(path)?;
+    ensure!(
+        file.metadata()?.len() == bytes && bytes.div_ceil(CHUNK as u64) == chunks.len() as u64,
+        "manifest length mismatch: {}",
+        path.display()
+    );
+    let mut buf = vec![0; CHUNK];
+    let mut remaining = bytes;
+    for id in chunks {
+        let n = remaining.min(CHUNK as u64) as usize;
+        file.read_exact(&mut buf[..n])?;
+        ensure!(
+            digest(&buf[..n]) == *id,
+            "manifest digest mismatch: {}",
+            path.display()
+        );
+        remaining -= n as u64;
+    }
+    Ok(())
+}
+
+pub(super) fn verify_dir(
+    dir: &Path,
+    expected: &Trust,
+    pinned: Option<(&Path, &str)>,
+) -> Result<()> {
     let (guard, anchor, tip) = mount(dir)?;
     expected.check(&guard, &anchor, &tip)?;
     verify(
         &dir.join(ETHREXDB_STATE_FILENAME),
         &expected.anchor.checkpoint,
     )?;
+    if let Some((objects, id)) = pinned {
+        let bundle = read_bundle(objects, id, expected)?;
+        let state: Manifest =
+            serde_json::from_slice(&read_object(objects, &bundle.state_manifest, MAX_MANIFEST)?)?;
+        ensure!(
+            state.version == 1 && state.checkpoint == anchor.checkpoint,
+            "state manifest mismatch"
+        );
+        compare_chunks(
+            &dir.join(ETHREXDB_STATE_FILENAME),
+            state.bytes,
+            &state.chunks,
+        )?;
+        ensure!(
+            sidecars(dir)?
+                .iter()
+                .eq(bundle.files.iter().map(|f| &f.name)),
+            "manifest file set mismatch"
+        );
+        for file in bundle.files {
+            compare_chunks(&dir.join(file.name), file.bytes, &file.chunks)?;
+        }
+    }
     print_identity(&anchor, &tip)
 }
 
@@ -291,7 +340,6 @@ pub(super) fn local(source: &Path, destination: &Path, expected: &Trust) -> Resu
 pub(super) fn pack_dir(source: &Path, objects: &Path) -> Result<String> {
     outside_source(source, objects)?;
     let (_guard, anchor, _) = mount(source)?;
-    fs::create_dir_all(objects)?;
     let state_manifest = pack(&source.join(ETHREXDB_STATE_FILENAME), objects)?;
     let state: Manifest =
         serde_json::from_slice(&read_object(objects, &state_manifest, MAX_MANIFEST)?)?;
@@ -327,12 +375,7 @@ pub(super) fn pack_dir(source: &Path, objects: &Path) -> Result<String> {
     Ok(id)
 }
 
-pub(super) fn restore_dir(
-    objects: &Path,
-    id: &str,
-    destination: &Path,
-    expected: &Trust,
-) -> Result<()> {
+fn read_bundle(objects: &Path, id: &str, expected: &Trust) -> Result<Bundle> {
     let bundle: Bundle = serde_json::from_slice(&read_object(objects, id, MAX_MANIFEST)?)?;
     ensure!(
         bundle.version == BUNDLE_VERSION && bundle.anchor == expected.anchor,
@@ -349,6 +392,16 @@ pub(super) fn restore_dir(
             "invalid sidecar length"
         );
     }
+    Ok(bundle)
+}
+
+pub(super) fn restore_dir(
+    objects: &Path,
+    id: &str,
+    destination: &Path,
+    expected: &Trust,
+) -> Result<()> {
+    let bundle = read_bundle(objects, id, expected)?;
     stage(destination, expected, |dir| {
         restore(
             objects,
@@ -377,7 +430,9 @@ fn stage(
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    let staging = tempfile::tempdir_in(parent)?;
+    let staging = tempfile::Builder::new()
+        .prefix(".ethrex-clone-restore-")
+        .tempdir_in(parent)?;
     let dir = staging.path();
     let history = dir.join(CHAIN_HISTORY_SUBDIR);
     fs::create_dir(&history)?;
@@ -390,7 +445,9 @@ fn stage(
     File::open(dir)?.sync_all()?;
     renameat_with(CWD, dir, CWD, destination, RenameFlags::NOREPLACE)?;
     let _ = staging.keep();
-    File::open(parent)?.sync_all()?;
+    File::open(parent)
+        .and_then(|f| f.sync_all())
+        .context("destination published, durability unknown")?;
     Ok(())
 }
 

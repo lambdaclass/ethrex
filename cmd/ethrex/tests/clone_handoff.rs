@@ -199,6 +199,19 @@ async fn handoff(seal: bool) {
     wrong[1] = "999";
     cli(cwd, &[restore.as_slice(), &wrong].concat(), false);
     let destination = cwd.join("restored");
+    if !seal {
+        cli(cwd, &[restore.as_slice(), &anchor[..12]].concat(), false);
+    }
+    let mut wrong_genesis = genesis.clone();
+    wrong_genesis.config.dao_fork_support = !wrong_genesis.config.dao_fork_support;
+    fs::write(
+        cwd.join("other.json"),
+        serde_json::to_vec(&wrong_genesis).unwrap(),
+    )
+    .unwrap();
+    let mut wrong_config = anchor;
+    wrong_config[11] = "other.json";
+    cli(cwd, &[restore.as_slice(), &wrong_config].concat(), false);
     assert!(!destination.exists());
     let bundle: serde_json::Value =
         serde_json::from_slice(&fs::read(cwd.join("objects").join(&id)).unwrap()).unwrap();
@@ -259,6 +272,18 @@ async fn handoff(seal: bool) {
         false,
     );
     assert_eq!(cli(cwd, &pack, true), id);
+    let pinned = [
+        "clone",
+        "verify-dir",
+        "restored",
+        "--objects",
+        "objects",
+        "--manifest",
+        &id,
+    ];
+    cli(cwd, &[pinned.as_slice(), &anchor].concat(), true);
+    let hub = Arc::new(StreamHub::new(StreamHubConfig::default()));
+    let mut subscriber = hub.subscribe(None, Some((3, head.hash()))).unwrap();
     {
         let fork = ForkEngine::new(ForkConfig {
             datadir: Some(destination.clone()),
@@ -282,11 +307,19 @@ async fn handoff(seal: bool) {
             .unwrap();
         fork.branch_checkout("experiment").unwrap();
         fork.set_balance(address, U256::from(123)).unwrap();
+        let slot = H256::from_low_u64_be(7);
+        fork.set_storage_at(address, slot, U256::from(42)).unwrap();
+        assert_eq!(
+            fork.get_storage_at(address, slot, None).unwrap(),
+            U256::from(42)
+        );
         let diff = fork.branch_diff(Some("main"), Some("experiment")).unwrap();
         assert_eq!(diff["accounts"][0]["balance"]["after"], "0x7b");
         assert_eq!(diff["truncated"], false);
     }
 
+    assert!(subscriber.try_recv().is_err());
+    cli(cwd, &[pinned.as_slice(), &anchor].concat(), true);
     let mut store = Store::new(&destination, EngineType::EthrexDbPureRust).unwrap();
     store.add_initial_state(genesis.clone()).await.unwrap();
     cli(
@@ -300,9 +333,7 @@ async fn handoff(seal: bool) {
         .await
         .unwrap();
     assert_eq!(store.get_latest_block_header().hash(), head.hash());
-    let hub = Arc::new(StreamHub::new(StreamHubConfig::default()));
     assert!(bc.enable_stream_hub(hub.clone()).is_ok());
-    let mut subscriber = hub.subscribe(None, Some((3, head.hash()))).unwrap();
     let cancel = CancellationToken::new();
     let dispatcher = tokio::spawn(hub.run_dispatcher(store.clone(), cancel.clone()));
     let sync = Arc::new(
@@ -352,7 +383,34 @@ async fn handoff(seal: bool) {
     cancel.cancel();
     dispatcher.await.unwrap();
     drop(bc);
+    if seal {
+        store.flush_all_cfs().unwrap();
+    }
     store.shutdown().await.unwrap();
+    drop(store);
+    if seal {
+        assert_ne!(next.header.state_root, head.header.state_root);
+        let block_hash = format!("{:#x}", next.hash());
+        let state_root = format!("{:#x}", next.header.state_root);
+        let mut executed = anchor;
+        executed[5] = "4";
+        executed[7] = &block_hash;
+        executed[9] = &state_root;
+        cli(
+            cwd,
+            &[
+                &["clone", "local", "restored", "executed"][..],
+                &executed[..12],
+            ]
+            .concat(),
+            true,
+        );
+        cli(
+            cwd,
+            &[&["clone", "verify-dir", "executed"][..], &executed[..12]].concat(),
+            true,
+        );
+    }
     cli(
         cwd,
         &["clone", "verify-dir", source.to_str().unwrap()]

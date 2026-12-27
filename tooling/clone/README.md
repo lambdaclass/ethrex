@@ -20,8 +20,16 @@ Use an existing parent directory outside the source for all outputs.
 Run `ethrex clone inspect "$SOURCE_DIR"` to see the durable checkpoint.
 The last imported block can be newer. EthrexDB deliberately retains a
 replayable tail for reorgs (up to 128 blocks by default). Use the reported
-height to look up an independent header. Inspect reads local metadata and
-does not establish trust or perform the full state audit.
+height to look up an independent header. Both inspect and verify-dir print
+`checkpoint` (durable state) and `history_tip` (the last persisted canonical
+header). Inspect scans history, accounts and bytecode. It does not establish
+trust or recompute the state root.
+
+Supply a trusted genesis JSON file for the complete chain configuration.
+If the history tip is ahead, obtain its hash independently too. Local clone,
+restore and verification refuse a replay tail without that exact tip hash.
+This preserves the read-only source and lets startup replay the authenticated
+chain. To avoid replay entirely, capture a source sealed at its canonical tip.
 
 Supply the chain ID and genesis hash, plus the number, hash and state root
 of the durable execution block, from an independent trusted source. Use decimal
@@ -29,9 +37,12 @@ numbers and lowercase 0x-prefixed 32-byte hashes. For example, in Bash
 
 ```bash
 ETHREX=./target/debug/ethrex
-anchor=(--chain-id "$CHAIN_ID" --genesis-hash "$GENESIS_HASH"
+anchor=(--genesis-file "$GENESIS_FILE" --chain-id "$CHAIN_ID" --genesis-hash "$GENESIS_HASH"
         --block-number "$BLOCK_NUMBER" --block-hash "$BLOCK_HASH"
         --state-root "$STATE_ROOT")
+if [[ -n ${REPLAY_TIP_HASH:-} ]]; then
+    anchor+=(--replay-tip-hash "$REPLAY_TIP_HASH")
+fi
 
 "$ETHREX" clone local "$SOURCE_DIR" ./sandbox "${anchor[@]}"
 "$ETHREX" clone verify-dir ./sandbox "${anchor[@]}"
@@ -39,7 +50,8 @@ anchor=(--chain-id "$CHAIN_ID" --genesis-hash "$GENESIS_HASH"
 ```
 
 The direct path takes one state snapshot and copies database sidecars while
-holding a shared read-only mount. It requires room for one copy. The output
+holding a shared read-only mount. It hashes both sides of each sidecar copy
+and verifies the state snapshot independently. It requires room for one copy. The output
 has independent files, with no hard links to the original. The final rename
 uses Linux `RENAME_NOREPLACE`. The tool does not copy node keys, JWT secrets,
 configuration, cache indexes or the contents of lock files. Like any raw
@@ -50,7 +62,7 @@ database export, the files may contain unused data. Keep them private.
 ```bash
 ID=$("$ETHREX" clone pack-dir "$SOURCE_DIR" ./objects)
 "$ETHREX" clone restore-dir ./objects "$ID" ./restored "${anchor[@]}"
-"$ETHREX" clone verify-dir ./restored "${anchor[@]}"
+"$ETHREX" clone verify-dir ./restored --objects ./objects --manifest "$ID" "${anchor[@]}"
 ```
 
 Keep the manifest ID from your trusted local pack. The version 3 directory
@@ -66,14 +78,21 @@ and genesis, audit the state allocator, recompute the execution state root
 and scrub the managed code slab when present. They publish only after these
 checks succeed. A failed pack may leave reusable unreferenced objects.
 
-The execution root authenticates the logical state. It cannot authenticate
-local configuration, all historical blocks, or every physical database byte.
-The manifest ID protects the exact bytes from the original capture.
-`verify-dir` validates the database at the requested checkpoint without
-comparing all historical files against a manifest. The storage health check
-limits its full segment CRC scan to 256 MiB of live records and warns on
-stderr when it skips that scan. Restore still checks the SHA-256 digest of
-every chunk, regardless of database size. Use trusted local inputs.
+The execution root authenticates logical state. Clone checks each distinct
+account code hash, the saved slab floor, page structure, native SSTs and
+indexed segment records without the diagnostic 256 MiB cap. It checks every
+canonical header and parent link back to genesis. This requires complete
+canonical headers and can be expensive on long chains. It does not re-execute
+all historical bodies or independently validate every stored Merkle anchor.
+
+Use `--objects` and `--manifest` together for byte comparison against a
+trusted pack before starting a writer. This checks the exact sidecar set
+and every captured chunk of state and history. Without these options,
+verify-dir checks database integrity and the supplied trust inputs only.
+Neither mode establishes consensus finality. Use only trusted local captures.
+If a process is killed, check for leftover `.ethrex-clone-pack-*` or
+`.ethrex-clone-restore-*` directories before retrying. Confirm the creating
+process has stopped before removing any leftovers.
 
 ## Instant Sync, Fork and Streams
 

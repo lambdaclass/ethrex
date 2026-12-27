@@ -52,6 +52,11 @@ enum Command {
     #[cfg(all(feature = "datadir", target_os = "linux"))]
     VerifyDir {
         directory: PathBuf,
+        /// Compare captured file bytes against this pinned directory manifest.
+        #[arg(long, requires = "objects")]
+        manifest: Option<String>,
+        #[arg(long, requires = "manifest")]
+        objects: Option<PathBuf>,
         #[command(flatten)]
         anchor: bundle::Trust,
     },
@@ -166,7 +171,12 @@ fn publish(objects: &Path, data: &[u8]) -> Result<String> {
         let mut tmp = NamedTempFile::new_in(objects)?;
         tmp.write_all(data)?;
         tmp.as_file().sync_all()?;
-        tmp.persist_noclobber(path)?;
+        if let Err(err) = tmp.persist_noclobber(path) {
+            if err.error.kind() != std::io::ErrorKind::AlreadyExists {
+                return Err(err.into());
+            }
+            read_object(objects, &id, data.len() as u64)?;
+        }
     }
     Ok(id)
 }
@@ -184,16 +194,42 @@ fn publish_chunks(objects: &Path, file: &mut impl Read, bytes: u64) -> Result<Ve
     Ok(chunks)
 }
 
+// Persist each new directory entry before an object ID can escape to the caller.
+fn prepare_objects(objects: &Path) -> Result<()> {
+    let mut created = Vec::new();
+    for path in objects.ancestors() {
+        if path.as_os_str().is_empty() || path.try_exists()? {
+            break;
+        }
+        created.push(path);
+    }
+    std::fs::create_dir_all(objects)?;
+    for path in created {
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        File::open(parent)?.sync_all()?;
+    }
+    Ok(())
+}
+
 fn pack(source: &Path, objects: &Path) -> Result<String> {
     let db = open(source)?;
-    std::fs::create_dir_all(objects)?;
-    let staging = tempfile::tempdir_in(objects)?;
+    prepare_objects(objects)?;
+    let staging = tempfile::Builder::new()
+        .prefix(".ethrex-clone-pack-")
+        .tempdir_in(objects)?;
     let snapshot = staging.path().join("state.dat");
     db.snapshot_to_file(&snapshot)?;
     drop(db);
     let checkpoint = audit(&snapshot)?;
     let mut file = File::open(snapshot)?;
     let bytes = file.metadata()?.len();
+    ensure!(
+        bytes.div_ceil(CHUNK as u64) <= MAX_MANIFEST / 67,
+        "snapshot exceeds manifest capacity"
+    );
     let chunks = publish_chunks(objects, &mut file, bytes)?;
     let manifest = serde_json::to_vec(&Manifest {
         version: 1,
@@ -231,7 +267,9 @@ fn restore(objects: &Path, id: &str, destination: &Path, expected: &Checkpoint) 
     tmp.as_file().sync_all()?;
     verify(tmp.path(), expected)?;
     tmp.persist_noclobber(destination)?;
-    File::open(parent)?.sync_all()?;
+    File::open(parent)
+        .and_then(|f| f.sync_all())
+        .context("destination published, durability unknown")?;
     Ok(())
 }
 
@@ -281,7 +319,16 @@ impl CloneCommand {
                 anchor,
             } => bundle::restore_dir(&objects, &manifest, &destination, &anchor)?,
             #[cfg(all(feature = "datadir", target_os = "linux"))]
-            Command::VerifyDir { directory, anchor } => bundle::verify_dir(&directory, &anchor)?,
+            Command::VerifyDir {
+                directory,
+                anchor,
+                objects,
+                manifest,
+            } => bundle::verify_dir(
+                &directory,
+                &anchor,
+                objects.as_deref().zip(manifest.as_deref()),
+            )?,
             Command::Pack { source, objects } => println!("{}", pack(&source, &objects)?),
             Command::Verify { state, checkpoint } => verify(&state, &checkpoint)?,
             Command::Restore {
