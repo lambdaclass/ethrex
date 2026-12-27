@@ -3694,10 +3694,10 @@ async fn a_swap_in_the_block_being_built_comes_before_withdrawals() {
         index: 0,
         validator_index: 0,
         address,
-        amount: 32_000_000_000,
+        amount: 16_000_000_000,
     };
     let mut template = chain.template(&head, 0);
-    template.body.withdrawals = Some(vec![withdrawal(owner), withdrawal(spender)]);
+    template.body.withdrawals = Some([owner, owner, spender, spender].map(withdrawal).to_vec());
     let mut built = chain
         .blockchain
         .build_payload_with_transactions(template, vec![])
@@ -3705,8 +3705,13 @@ async fn a_swap_in_the_block_being_built_comes_before_withdrawals() {
     let paid = built.account_updates.iter().find(|a| a.address == owner);
     let paid = paid.and_then(|a| a.info.as_ref()).unwrap().balance;
     assert_eq!(paid, U256::from(32 * E18));
-    // As if it had spent all it had before, and got the same back.
-    built.account_updates.retain(|a| a.address != spender);
+    // As if it had spent all it had before, and got the same back. Of such an account only the
+    // storage can have changed.
+    let spent = built.account_updates.iter_mut();
+    for account in spent.filter(|a| a.address == spender) {
+        account.info = None;
+        account.added_storage.insert(H256::zero(), U256::one());
+    }
     let ahead = engine.after_block(&built).unwrap();
     for seller in [owner, spender] {
         let order = Order {
@@ -3717,6 +3722,72 @@ async fn a_swap_in_the_block_being_built_comes_before_withdrawals() {
         let swap = engine.swap_after(&order, &ahead).unwrap();
         assert!(swap.lacks.unwrap().balance, "{seller:#x}");
     }
+}
+
+/// Contracts tried in a block being built see that block, not a guess at the next one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn swaps_in_the_block_being_built_run_under_its_header() {
+    // Takes ETH only where the parent has a hash and the fee recipient is that of the block.
+    let picky = "2424242424242424242424242424242424242424";
+    let code = format!(
+        "60014303401560245741{}{}18602457005b5f5ffd",
+        "73",
+        "cb".repeat(20)
+    );
+    let mut genesis = genesis();
+    let account = GenesisAccount {
+        code: hex::decode(code).unwrap().into(),
+        storage: BTreeMap::new(),
+        balance: U256::zero(),
+        nonce: 1,
+    };
+    genesis.alloc.insert(address(picky), account);
+    let dir = tempfile::tempdir().unwrap();
+    let chain = Chain::new(dir.path(), genesis).await;
+    let head = chain.store.get_block_header(0).unwrap().unwrap();
+    let pairs = [(address(WETH), address(USDC))];
+    let engine = QuoteEngine::new(chain.store.clone(), &pairs);
+    engine.update().unwrap();
+    let order = Order {
+        token_in: address(USDC),
+        token_out: address(ETH),
+        amount_in: 1_000_000_000,
+        recipient: Some(address(picky)),
+        ..sell_weth(0)
+    };
+    let mut built = chain.build(&head, Vec::new());
+    let ahead = engine.after_block(&built).unwrap();
+    engine.swap_after(&order, &ahead).unwrap();
+    // The contract does look.
+    built.payload.header.coinbase = Address::zero();
+    let ahead = engine.after_block(&built).unwrap();
+    assert!(engine.swap_after(&order, &ahead).is_err());
+}
+
+/// A token whose answer never changes has no slot that decides it, even if the answer is one of
+/// the values that slots are tried with.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_constant_answer_is_not_taken_for_a_balance() {
+    let mut genesis = genesis();
+    let token = genesis.alloc.get_mut(&address(USDC)).unwrap();
+    // Reads slot 0, and answers 0x5e11e2f00d5e.
+    token.code = hex::decode("5f5450655e11e2f00d5e5f5260205ff3")
+        .unwrap()
+        .into();
+    let dir = tempfile::tempdir().unwrap();
+    let chain = Chain::new(dir.path(), genesis).await;
+    let pairs = [(address(WETH), address(USDC))];
+    let engine = QuoteEngine::new(chain.store.clone(), &pairs);
+    engine.update().unwrap();
+    let order = Order {
+        token_in: address(USDC),
+        token_out: address(WETH),
+        ..sell_weth(1_000_000_000)
+    };
+    let odd = engine.swap(&order);
+    assert!(
+        matches!(odd, Err(ethrex_quote_engine::SwapError::OddToken(token)) if token == address(USDC))
+    );
 }
 
 /// Keeps what is logged on one thread.
