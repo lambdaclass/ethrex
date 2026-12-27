@@ -239,8 +239,8 @@ The HTTP source sends `GET <base>/<name>`. If `ETHREX_CLONE_S3_ACCESS_KEY_ID` an
 `ETHREX_CLONE_S3_SECRET_ACCESS_KEY` are set, it signs requests with AWS Signature Version 4
 (`ETHREX_CLONE_S3_SESSION_TOKEN` optional, `ETHREX_CLONE_S3_REGION` defaults to `auto`, R2's
 region). Credentials are read from the environment only, never printed, and refused over
-plain HTTP except to loopback. Redirects are not followed, response decompression is off,
-and other hosts are never contacted.
+plain HTTP except to loopback. Redirects are not followed. A proxy set in the environment is
+used, except for loopback addresses. Text from the host is escaped before it is printed.
 
 ### Steps
 
@@ -277,8 +277,8 @@ that the lock file on disk is still the one it opened.
 
 On restart the client looks there **before** choosing an entry. If the recorded manifest is
 still in the index, confirmed and young enough, it continues that one even when a newer
-snapshot exists. Otherwise it says why, and stops unless `--discard-partial` is given, which
-deletes the old archive and starts with the newest entry. A daily publication therefore
+snapshot exists. Otherwise it says why and stops. `--discard-partial` always deletes the old archive, forgets
+rejected snapshots and starts with the newest entry. A daily publication therefore
 never throws away a day of downloading, and old archives do not pile up.
 
 To continue, the client hashes each chunk range already in the archive and fetches
@@ -288,7 +288,8 @@ cost is reading the archive once, a few minutes for a Mainnet snapshot.
 Files are opened without following links, and an existing staging path that is not a
 directory owned by the user is refused. The rebuilt database is always started afresh. If a
 crash hits between publishing and deleting the archive, the next run finds the destination in
-place and only removes the leftovers.
+place and only removes the leftovers. A marker written before publishing holds the identity of
+the new directory, so another directory at the destination is never mistaken for it.
 
 ### Failures
 
@@ -301,7 +302,8 @@ place and only removes the leftovers.
 | One chunk out of attempts | Stop all workers, keep the archive, explain how to resume |
 | Snapshot removed during a long download | 404 on a chunk. Re-running explains that the snapshot is gone and offers `--discard-partial` |
 | Authenticated records missing, or any mismatch with the anchor | Hash the archive again. If a chunk no longer matches, the local disk is at fault: keep the archive so that a retry repairs it. If all match, the snapshot is bad: delete the archive, say which check failed, and record the manifest as rejected so that the next run skips it |
-| Any other failure while rebuilding, such as a full disk | Keep the archive. Only errors that are certainly the snapshot's fault reject it |
+| Any other failure while rebuilding, such as a full disk | Keep the archive. Only errors from reading or checking the archive's contents reject it |
+| A setting that would place bytecode outside the new datadir (`ETHREXDB_CODE_SLAB_PATH`) | Refuse before contacting anyone |
 | Interrupted by a signal or crash | Destination untouched, archive kept |
 
 Connecting may take 10 s. The rate floor means a stalling server holds a worker for at most
@@ -322,8 +324,13 @@ A fresh pure EthrexDB store is created in `build/` and initialised from the trus
   the first and last are replaced by the trusted genesis hash and `H`. Then all headers are
   read in the order they are stored, in parallel. A header is kept if the hash computed from
   its contents is the entry for its number, and its parent hash is the entry before that. If
-  one is kept for every number, `H` vouches for them all. Anything else in the table is
-  ignored. Looking headers up one by one gave the same guarantee but took six times longer,
+  one is kept for every number, `H` vouches for them all. The client marks each number it has
+  seen and refuses a repeat, because a count alone would let a repeated header stand in for a
+  missing one. Anything else in the table is ignored.
+
+  A crafted index file can hold rows out of order, or name the same block of rows thousands of
+  times. The ordinary readers do not check for that. The client does, and stops at the first
+  row that does not sort after the one before. Looking headers up one by one gave the same guarantee but took six times longer,
   because each lookup decodes a block of the index. The storage getters fill a header's cached
   hash from the database key, so that cached value is never used.
 - **Bodies and receipts.** Walk down from `N` while both are present and valid. The first
@@ -351,7 +358,9 @@ A fresh pure EthrexDB store is created in `build/` and initialised from the trus
   checking that EthrexDB holds exactly that block and root. The store is closed and reopened
   before use, so no cached head survives.
 
-Memory stays bounded: batches have fixed sizes, large contracts are streamed, and a key range
+Memory stays bounded: no single record above 64 MiB is loaded, a body may have 16 MiB and a
+block's receipts 128 MiB, write-ahead logs, which are replayed into memory, may have 2 GiB in
+total, batches have fixed sizes, large contracts are streamed, and a key range
 that holds implausibly many accounts is an error instead of a large allocation. Two structures
 grow with the chain: the canonical hashes, about 850 MB for Mainnet, and the set of distinct
 code hashes, about 100 MB.
@@ -382,8 +391,11 @@ once it has a network source. That is separate work.
 - Resume after a kill at several points, and with a corrupted partial archive.
 - Forged jump destinations, and more than a million headers. Pages shared by many branches are
   left to the tests of EthrexDB's allocator audit.
-- End to end through a local S3-compatible server, with signed requests, followed by a real
-  node that catches up from a second node over devp2p.
+- Crafted index files that hide a missing header or never seem to end.
+- Local faults, which must not condemn a good snapshot.
+- A real node that starts from the result with default settings and catches up from a second
+  node over devp2p.
+- Outside this repository's tests: end to end through a local S3 server with signed requests.
 - Timing on the generated chain, and on a Mainnet database when one is available.
 
 ## Later work
@@ -403,3 +415,9 @@ medium and nine low issues. All were accepted and are reflected above, except on
 
 The suggestion to refuse unknown slot schedules was narrowed. The client cannot recognise a
 schedule it does not know, but a wrong slot can only lead to a refusal.
+
+An independent review of the implementation (2026-12-27) found one blocker, one high, two
+medium and four low issues, most of them reproduced. All were accepted and fixed. The blocker
+was a header count that a repeated row could satisfy in place of a missing header. The
+published node then lacked a header and refused valid blocks. The tests in
+`cmd/ethrex/tests/clone_download.rs` replay the reviewer's attacks.

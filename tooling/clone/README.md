@@ -31,8 +31,9 @@ executes the missing blocks from peers by itself.
 
 Expect to need free space for a bit more than twice the snapshot. Interrupted
 downloads continue when the same command is run again. Other options: `--jobs`,
-`--max-age-days`, `--max-size-gb`, `--require-history-from`, `--manifest` and
-`--discard-partial`.
+`--max-age-days`, `--max-size-gb`, `--require-history-from` and `--manifest`.
+A snapshot that fails a check is deleted and skipped from then on.
+`--discard-partial` forgets that, deletes any unfinished download and starts again.
 
 For a private bucket set `ETHREX_CLONE_S3_ACCESS_KEY_ID` and
 `ETHREX_CLONE_S3_SECRET_ACCESS_KEY`, and if needed `ETHREX_CLONE_S3_SESSION_TOKEN`
