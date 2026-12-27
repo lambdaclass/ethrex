@@ -80,6 +80,19 @@ async fn restored_checkpoint_fork_witness_and_streams() {
         fs::write(source.join(secret), b"private").unwrap();
     }
     let pack = ["clone", "pack-dir", source.to_str().unwrap(), "objects"];
+    // Never publish a mixed layout or archive foreign files from the history tree.
+    for name in ["CURRENT", "chain_history/node.key"] {
+        let path = source.join(name);
+        fs::write(&path, b"private").unwrap();
+        cli(cwd, &pack, false);
+        assert!(!cwd.join("objects").exists());
+        fs::remove_file(path).unwrap();
+    }
+    let history_link = source.join("chain_history/idx-999999.sst");
+    fs::hard_link(source.join("node.key"), &history_link).unwrap();
+    cli(cwd, &pack, false);
+    assert!(!cwd.join("objects").exists());
+    fs::remove_file(history_link).unwrap();
     let id = cli(cwd, &pack, true);
     assert_eq!(id.len(), 64);
     assert_eq!(cli(cwd, &pack, true), id);
@@ -147,7 +160,7 @@ async fn restored_checkpoint_fork_witness_and_streams() {
         "chain_history/manifest.bin",
         "chain_history/seg-000000.dat",
     ] {
-        let code = bundle["files"]
+        let sidecar = bundle["files"]
             .as_array()
             .unwrap()
             .iter()
@@ -155,7 +168,7 @@ async fn restored_checkpoint_fork_witness_and_streams() {
             .unwrap();
         let chunk = cwd
             .join("objects")
-            .join(code["chunks"][0].as_str().unwrap());
+            .join(sidecar["chunks"][0].as_str().unwrap());
         let mut original = fs::read(&chunk).unwrap();
         original[0] ^= 1;
         fs::write(&chunk, &original).unwrap();
@@ -190,6 +203,14 @@ async fn restored_checkpoint_fork_witness_and_streams() {
             }
         }
     }
+    // Damage the direct copy independently. The restored copy and source must remain usable.
+    fs::remove_file(cwd.join("direct/chain_history/manifest.bin")).unwrap();
+    cli(
+        cwd,
+        &[&["clone", "verify-dir", "direct"][..], &anchor].concat(),
+        false,
+    );
+    assert_eq!(cli(cwd, &pack, true), id);
     {
         let fork = ForkEngine::new(ForkConfig {
             datadir: Some(destination.clone()),

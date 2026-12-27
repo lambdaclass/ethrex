@@ -400,6 +400,48 @@ mod tests {
     }
 
     #[test]
+    fn capture_excludes_history_temps_and_rejects_foreign_entries() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let history = tmp.path().join(CHAIN_HISTORY_SUBDIR);
+        fs::create_dir(&history)?;
+        for name in [
+            "manifest.bin.tmp",
+            "durable.bin.tmp",
+            "wal-000001.log",
+            "idx-000002.sst",
+        ] {
+            fs::write(history.join(name), b"test")?;
+        }
+        assert_eq!(
+            sidecars(tmp.path())?,
+            [
+                "chain_history/idx-000002.sst",
+                "chain_history/wal-000001.log"
+            ]
+        );
+        fs::write(history.join("node.key"), b"private")?;
+        assert!(sidecars(tmp.path()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn reject_legacy_directory_before_reading_state() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let target = tmp.path().join("restored");
+        let legacy = Bundle {
+            version: 2,
+            anchor: anchor(),
+            state_manifest: "missing".into(),
+            files: vec![],
+        };
+        let id = publish(tmp.path(), &serde_json::to_vec(&legacy)?)?;
+        let error = restore_dir(tmp.path(), &id, &target, &anchor()).unwrap_err();
+        assert!(error.to_string().contains("version"));
+        assert!(!target.exists());
+        Ok(())
+    }
+
+    #[test]
     fn failed_staging_leaves_no_destination_or_temp_files() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let target = tmp.path().join("snapshot");

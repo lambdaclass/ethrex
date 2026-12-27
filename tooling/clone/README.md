@@ -8,11 +8,13 @@ public snapshots or obtain a consensus checkpoint.
 ## Local directory clone (Linux)
 
 Build `cargo build --locked -p ethrex --features ethrexdb` from the workspace
-root. The directory commands support the hybrid EthrexDB backend used by
+root. The directory commands support the pure-Rust EthrexDB backend used by
 `ethrex fork --datadir` in this checkout. Point `SOURCE_DIR` at the effective
-network directory containing `ethrexdb.dat`, `metadata.json`, `CURRENT` and
-`.ethrex_datadir.lock`. External code slabs, pure-Rust `chain_history/`,
+network directory containing `ethrexdb.dat`, `metadata.json`, `chain_history/`
+and `.ethrex_datadir.lock`. External code slabs, legacy RocksDB datadirs,
 interrupted transitions and unresolved pivot installations are rejected.
+Use the original hybrid checkout for version 2 bundles. This branch does
+not migrate history between storage backends.
 Use an existing parent directory outside the source for all outputs.
 
 Run `ethrex clone inspect "$SOURCE_DIR"` to see the durable checkpoint.
@@ -51,9 +53,12 @@ ID=$("$ETHREX" clone pack-dir "$SOURCE_DIR" ./objects)
 "$ETHREX" clone verify-dir ./restored "${anchor[@]}"
 ```
 
-Keep the manifest ID from your trusted local pack. The version 2 directory
+Keep the manifest ID from your trusted local pack. The version 3 directory
 manifest references a version 1 state manifest and an ordered list of
-database files with their sizes and SHA-256 chunk IDs. Pack may temporarily
+database files with their sizes and SHA-256 chunk IDs. Native history includes
+the format identifier, manifest, durability marker, segments, WALs and SSTs.
+Temporary history files are excluded. Unknown history entries, links and
+noncanonical names fail capture. Pack may temporarily
 require a full state copy in addition to the unique objects. Restore verifies
 each chunk while assembling the new database. Both directory paths reopen
 the candidate using the strict read-only Store, check its canonical header
@@ -65,7 +70,10 @@ The execution root authenticates the logical state. It cannot authenticate
 local configuration, all historical blocks, or every physical database byte.
 The manifest ID protects the exact bytes from the original capture.
 `verify-dir` validates the database at the requested checkpoint without
-comparing all historical files against a manifest. Use trusted local inputs.
+comparing all historical files against a manifest. The storage health check
+limits its full segment CRC scan to 256 MiB of live records and warns on
+stderr when it skips that scan. Restore still checks the SHA-256 digest of
+every chunk, regardless of database size. Use trusted local inputs.
 
 ## Instant Sync, Fork and Streams
 
