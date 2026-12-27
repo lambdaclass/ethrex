@@ -536,6 +536,7 @@ fn a_version_3_manifest_opens_as_runs_and_is_upgraded() {
         "version 3",
     );
     // Go on until the files of the old version were merged away.
+    let mut mixed_rounds = 0;
     for round in 0..900u64 {
         let mut tx = db.begin_write().unwrap();
         for n in 0..20 {
@@ -543,6 +544,18 @@ fn a_version_3_manifest_opens_as_runs_and_is_upgraded() {
             model.insert(key(4_000 + round * 20 + n), b"new".to_vec());
         }
         tx.commit().unwrap();
+        if round < 40 || round % 90 == 5 {
+            // Reads and merges find files of both versions, in one table and by one cursor.
+            let mixed = sst_versions().len() == 2;
+            mixed_rounds += usize::from(mixed);
+            let view = db.begin_read().unwrap();
+            let keys: Vec<_> = (0..4_700).step_by(3).map(key).collect();
+            let refs: Vec<_> = keys.iter().map(Vec::as_slice).collect();
+            for (key, row) in keys.iter().zip(view.multi_get(TABLE, &refs)) {
+                assert_eq!(row.unwrap(), model.get(key).cloned(), "round {round}");
+                assert_eq!(view.get(TABLE, key).unwrap(), model.get(key).cloned());
+            }
+        }
     }
     db.flush().unwrap();
     let left: HashSet<u64> = runs(&db)
@@ -558,6 +571,10 @@ fn a_version_3_manifest_opens_as_runs_and_is_upgraded() {
     );
     drop(db);
     assert_eq!(sst_versions(), HashSet::from([SST_VERSION]));
+    assert!(
+        mixed_rounds > 3,
+        "{mixed_rounds} rounds with files of both versions"
+    );
     assert_eq!(
         fs::read(&manifest).unwrap()[4..8],
         MANIFEST_VERSION.to_le_bytes()
