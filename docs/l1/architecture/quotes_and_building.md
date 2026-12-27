@@ -116,7 +116,9 @@ Blocks of 50 swaps from two builders on one store, one of them followed or neith
 | The same, one build right after another | 2,381 to 2,401 | 2,459 to 2,478 |
 | Fetching the block, as `engine_getPayload` does | 14 to 16 | 14 to 16 |
 
-So a followed builder takes 2 to 3% longer, some 60 to 80 µs for each block. It is the same whichever of the two is followed, and also when the quotes are done long before the next build, so it is not waiting for them. Why it happens was not looked into. The node builds at most about once a second for a slot. Quotes are ready 0.26 ms after the block, and 0.4 ms at the 90th percentile.
+So a followed builder takes 3 to 4% longer, some 75 to 100 µs for each block, going by the median of the runs of each kind. It is the same whichever of the two is followed, and also when the quotes are done long before the next build, so it is not waiting for them. Why it happens was not looked into. The node builds at most about once a second for a slot. Quotes are ready 0.26 ms after the block, and 0.4 ms at the 90th percentile.
+
+None of this was measured on a full mainnet database.
 
 With the views of its own that keep it apart, `after_block` with 10 swaps now takes 58 µs, in one run, and not the 50 in the table.
 
