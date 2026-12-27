@@ -115,6 +115,7 @@ signed transactions. The workload names describe synthetic blocks.
 | `osaka-jump-static` | 10,000 countdown iterations with PUSH1 + JUMPI | 512 |
 | `osaka-jump-computed` | Same loop with a destination computed by ADD | 512 |
 | `osaka-calls` | 32 CALL and 32 CALLCODE operations into STOP | 512 |
+| `osaka-delegate-once` | One delegated CALL per transaction, distinct authority and code hash per index, checked return word | 512 |
 | `osaka-delegated` | Same 64 calls via a preinstalled EIP-7702 delegation to STOP | 512 |
 | `osaka-nested` | Eight calls into a mapping increment, four reverting after SSTORE | 512 |
 

@@ -65,6 +65,7 @@ mod tests {
             WorkloadKind::OsakaJumpStatic,
             WorkloadKind::OsakaJumpComputed,
             WorkloadKind::OsakaDirty,
+            WorkloadKind::OsakaDelegateOnce,
             WorkloadKind::OsakaDelegated,
             WorkloadKind::OsakaCalls,
         ] {

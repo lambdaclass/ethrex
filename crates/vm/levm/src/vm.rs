@@ -8082,6 +8082,123 @@ mod tx_entry_warmth_and_call_frame_pool_tests {
         Ok(())
     }
 
+    /// Force a real store miss for the delegate and compare against a preseeded
+    /// code map. Both calls must observe the same result across frame returns.
+    #[test]
+    fn delegated_code_miss_matches_seeded_return_revert_and_single_hop() -> Result<(), VMError> {
+        struct DelegateStore(Code);
+        impl crate::db::Database for DelegateStore {
+            fn get_account_state(
+                &self,
+                _: Address,
+            ) -> Result<ethrex_common::types::AccountState, DatabaseError> {
+                Ok(Default::default())
+            }
+            fn get_storage_value(&self, _: Address, _: H256) -> Result<U256, DatabaseError> {
+                Ok(U256::zero())
+            }
+            fn get_block_hash(&self, _: u64) -> Result<H256, DatabaseError> {
+                Ok(H256::zero())
+            }
+            fn get_chain_config(&self) -> Result<ChainConfig, DatabaseError> {
+                Ok(ChainConfig::default())
+            }
+            fn get_account_code(&self, hash: H256) -> Result<Code, DatabaseError> {
+                assert_eq!(hash, self.0.hash);
+                Ok(self.0.clone())
+            }
+            fn get_code_metadata(&self, hash: H256) -> Result<CodeMetadata, DatabaseError> {
+                assert_eq!(hash, self.0.hash);
+                Ok(CodeMetadata {
+                    length: self.0.code().len() as u64,
+                })
+            }
+        }
+        let code = |bytes: Vec<u8>| {
+            Code::from_bytecode(Bytes::from(bytes), ethrex_crypto::native_crypto())
+        };
+        let indicator = |target| {
+            code(
+                SET_CODE_DELEGATION_BYTES
+                    .into_iter()
+                    .chain(addr(target).0)
+                    .collect(),
+            )
+        };
+        let answer = |op| code(vec![0x60, 42, 0x5f, 0x52, 0x60, 32, 0x5f, op]);
+        for op in [0xf1, 0xf2, 0xf4, 0xfa] {
+            let mut parent = Vec::new();
+            for offset in [0u8, 64] {
+                // Two output words per invocation, success bit and returned data.
+                parent.extend([0x60, 32, 0x60, offset + 32, 0x5f, 0x5f]);
+                if matches!(op, 0xf1 | 0xf2) {
+                    parent.push(0x5f);
+                }
+                parent.push(0x73);
+                parent.extend(addr(DELEGATED).0);
+                parent.extend([0x61, 0x7f, 0xff, op, 0x60, offset, 0x52]);
+            }
+            parent.extend([0x60, 128, 0x5f, 0xf3]);
+            for (target, success, output) in [
+                (answer(0xf3), 1, 42),
+                (answer(0xfd), 0, 42),
+                (indicator(OTHER), 0, 0),
+            ] {
+                // Exercise the ready-bitmap path, including the empty bitmap.
+                let _ = target.jumpdests();
+                let mut expected = [0u8; 128];
+                for base in [0usize, 64] {
+                    expected[base + 31] = success;
+                    expected[base + 63] = output;
+                }
+                let mut gas = None;
+                for seeded in [false, true] {
+                    let mut accounts = FxHashMap::default();
+                    for (who, bytecode) in [
+                        (ORIGIN, Code::default()),
+                        (RECIPIENT, code(parent.clone())),
+                        (DELEGATED, indicator(DELEGATE)),
+                        (DELEGATE, target.clone()),
+                        (OTHER, answer(0xf3)),
+                    ] {
+                        accounts.insert(
+                            addr(who),
+                            Account::new(U256::from(1_000_000), bytecode, 0, FxHashMap::default()),
+                        );
+                    }
+                    let mut db = GeneralizedDatabase::new_with_account_state(
+                        Arc::new(DelegateStore(target.clone())),
+                        accounts,
+                    );
+                    if !seeded {
+                        assert!(db.codes.remove(&target.hash).is_some());
+                    }
+                    let tx = call_to_recipient();
+                    let mut env = environment(Fork::Osaka);
+                    env.block_gas_limit = 30_000_000;
+                    let mut vm = VM::new(
+                        env,
+                        &mut db,
+                        &tx,
+                        LevmCallTracer::disabled(),
+                        VMType::L1,
+                        ethrex_crypto::native_crypto(),
+                        None,
+                    )?;
+                    let report = vm.execute()?;
+                    assert!(report.is_success(), "{op:#x}: {:?}", report.result);
+                    assert_eq!(
+                        report.output.as_ref(),
+                        expected.as_slice(),
+                        "{op:#x}, seeded={seeded}"
+                    );
+                    assert_eq!(*gas.get_or_insert(report.gas_used), report.gas_used);
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// EIP-7702 with value: CALL and CALLCODE to a delegated account charge the value cost
     /// and both accesses, then enter a frame that runs the delegate's code, in the target's
     /// context for CALL and in the caller's for CALLCODE.
