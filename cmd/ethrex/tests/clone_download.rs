@@ -1133,10 +1133,14 @@ async fn crafted_index_files_are_refused() {
     // Leave out one header and repeat another, so that their number is right.
     let missing = chain.blocks[19].hash().encode_to_vec();
     let twice = chain.blocks[9].hash().encode_to_vec();
-    for apart in [true, false] {
-        let name = format!("hidden-{apart}");
+    // Repeated rows can be apart or side by side. Without any, the count is what is wrong.
+    for (name, copies, apart) in [
+        ("hidden-apart", 2, true),
+        ("hidden-beside", 2, false),
+        ("missing", 1, false),
+    ] {
         let server = chain
-            .forge(&name, async |dir| {
+            .forge(name, async |dir| {
                 compact(&dir);
                 craft(&dir, HEADER_ROWS, |rows| {
                     let mut out = Vec::new();
@@ -1145,7 +1149,7 @@ async fn crafted_index_files_are_refused() {
                             continue;
                         }
                         out.push(row.clone());
-                        if row.0 == twice {
+                        if copies == 2 && row.0 == twice {
                             if apart {
                                 let filler = [&twice[..], &[0]].concat();
                                 out.push((filler, vec![1, 1, 0, 0, 0, 0x80]));
@@ -1157,8 +1161,8 @@ async fn crafted_index_files_are_refused() {
                 });
             })
             .await;
-        let reason = if apart {
-            "repeated or out of order"
+        let reason = if copies == 2 {
+            "are repeated or out of order"
         } else {
             "only 39 of 40 headers"
         };
@@ -1182,9 +1186,41 @@ async fn crafted_index_files_are_refused() {
     let started = Instant::now();
     failed(
         chain.download(&server, "from-endless", &anchor),
-        "repeated or out of order",
+        "is repeated, out of order or oversized",
     );
     assert!(started.elapsed() < Duration::from_secs(20));
+
+    // The same with deleted rows, which readers drop before anyone sees them, and one block of
+    // rows that is far larger than any the node writes.
+    let server = chain
+        .forge("deleted", async |dir| {
+            compact(&dir);
+            craft(&dir, CANONICAL_ROWS, |mut rows| {
+                let first = rows[0].0.clone();
+                rows.insert(0, (first, vec![3]));
+                (rows, 1)
+            });
+        })
+        .await;
+    failed(
+        chain.download(&server, "from-deleted", &anchor),
+        "are repeated or out of order",
+    );
+    let server = chain
+        .forge("large", async |dir| {
+            compact(&dir);
+            craft(&dir, CANONICAL_ROWS, |rows| {
+                let row = |n: u64| ((7 + 256 * n).to_le_bytes().to_vec(), rows[0].1.clone());
+                let mut rows: Vec<_> = (0..40_000).map(row).collect();
+                rows.sort();
+                (rows, 1)
+            });
+        })
+        .await;
+    failed(
+        chain.download(&server, "from-large", &anchor),
+        "is repeated, out of order or oversized",
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
