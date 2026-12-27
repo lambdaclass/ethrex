@@ -543,9 +543,16 @@ fn a_version_3_manifest_opens_as_runs_and_is_upgraded() {
             tx.put(TABLE, &key(4_000 + round * 20 + n), b"new").unwrap();
             model.insert(key(4_000 + round * 20 + n), b"new".to_vec());
         }
+        if round < 40 {
+            // New files over the key range of the old ones, so that a lookup asks both.
+            for n in 0..20 {
+                let key = key(n * 150 + round);
+                tx.put(TABLE, &key, b"spread").unwrap();
+                model.insert(key, b"spread".to_vec());
+            }
+        }
         tx.commit().unwrap();
         if round < 40 || round % 90 == 5 {
-            // Reads and merges find files of both versions, in one table and by one cursor.
             let mixed = sst_versions().len() == 2;
             mixed_rounds += usize::from(mixed);
             let view = db.begin_read().unwrap();

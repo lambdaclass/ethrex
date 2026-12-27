@@ -577,30 +577,78 @@ async fn a_publication_killed_at_any_moment_is_all_or_nothing() {
     assert!(before > 0 && after > 1);
 }
 
-/// A publication that fails while the node goes on deletes what it staged.
+/// Snap sync's own call on EthrexDB, which installs the pivot's state in the same step.
+async fn publish_with_pivot(store: &Store, headers: &[BlockHeader]) -> Result<(), StoreError> {
+    let pivot = headers.last().unwrap();
+    store
+        .add_block_body(pivot.hash(), BlockBody::default())
+        .await?;
+    let staged = store.stage_inline_merkle_v2_pivot(
+        pivot.number,
+        pivot.hash(),
+        Some(pivot.state_root),
+        true,
+        Box::new(std::iter::once(Ok(pivot_account()))),
+        &NoSlots,
+    )?;
+    let hashes = headers.iter().map(|header| header.hash()).collect();
+    let chain = store
+        .validate_canonical_chain_contiguous(pivot, hashes)
+        .await?
+        .expect("a valid chain");
+    let guard = store.lock_fcu().await;
+    store
+        .forkchoice_update_from_snap_contiguous_locked_with_callback(
+            guard,
+            chain,
+            Some(staged),
+            None,
+        )
+        .await?;
+    store.complete_pivot_installation(pivot.number, pivot.hash(), pivot.state_root)
+}
+
+/// A publication that fails while the node goes on deletes what it staged, and the state of a
+/// pivot it installed goes back too.
 #[tokio::test]
 async fn a_failed_publication_leaves_nothing_and_can_be_repeated() {
-    // The failure is injected for a block that no other test publishes.
-    let headers = header_chain_at(1, CRASH_BLOCKS);
-    let dir = tempfile::tempdir().unwrap();
-    let store = open(dir.path()).await;
-    store.add_block_headers_sync(headers.clone()).unwrap();
-    // Rows go from the newest block to the oldest, so this one is in the last batch.
-    let failing = headers[100].hash();
-    canonical_staging::FAIL_AT.lock().unwrap().push(failing);
-    let error = publish_pivot_as_list(&store, &headers).await.unwrap_err();
-    assert!(error.to_string().contains("injected"), "{error}");
-    assert_eq!(marker(&store), None);
-    assert_eq!(canonical_rows(&store), 0);
-    assert_eq!(store.get_latest_block_number().unwrap(), 0);
-    assert_eq!(store.get_canonical_block_hash_sync(1).unwrap(), None);
+    let genesis_root = Genesis::default().get_block().header.state_root;
+    // The failure is injected for a block that no other test publishes, in the last batch.
+    for (delay, as_list) in [(1, true), (4, false)] {
+        let headers = header_chain_at(delay, CRASH_BLOCKS);
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(dir.path()).await;
+        store.add_block_headers_sync(headers.clone()).unwrap();
+        let last_batch = if as_list { 100 } else { headers.len() - 100 };
+        let failing = headers[last_batch].hash();
+        canonical_staging::FAIL_AT.lock().unwrap().push(failing);
+        let error = if as_list {
+            publish_pivot_as_list(&store, &headers).await.unwrap_err()
+        } else {
+            publish_with_pivot(&store, &headers).await.unwrap_err()
+        };
+        assert!(error.to_string().contains("injected"), "{error}");
+        assert_eq!(marker(&store), None);
+        assert_eq!(canonical_rows(&store), 0);
+        assert_eq!(store.get_latest_block_number().unwrap(), 0);
+        assert_eq!(store.get_canonical_block_hash_sync(1).unwrap(), None);
+        if !as_list {
+            assert_eq!(store.inline_merkle_v2_head_root(), Some(genesis_root));
+        }
 
-    canonical_staging::FAIL_AT
-        .lock()
-        .unwrap()
-        .retain(|hash| *hash != failing);
-    publish_pivot_as_list(&store, &headers).await.unwrap();
-    assert_eq!(canonical_rows(&store), CRASH_BLOCKS as usize);
+        canonical_staging::FAIL_AT
+            .lock()
+            .unwrap()
+            .retain(|hash| *hash != failing);
+        if as_list {
+            publish_pivot_as_list(&store, &headers).await.unwrap();
+        } else {
+            publish_with_pivot(&store, &headers).await.unwrap();
+        }
+        assert_eq!(canonical_rows(&store), CRASH_BLOCKS as usize);
+        let root = store.inline_merkle_v2_head_root();
+        assert_eq!(root, Some(pivot_state_root()));
+    }
 }
 
 /// Startup moves the head down when block data is missing, here by more rows than a batch holds.

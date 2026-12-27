@@ -70,9 +70,10 @@ pub(crate) const DEFAULT_SST_BLOCK_CACHE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_SST_BLOCK_CACHE_ENTRIES: usize = 4_096;
 /// Upper cap for open read-only SST file descriptors.
 const MAX_OPEN_SST_FDS: usize = 256;
-/// Byte budget for cached SST metadata (sparse index + Bloom filter), about what 200 files of
-/// [`SST_TARGET_FILE_BYTES`] need.
-const MAX_LOADED_SST_META_BYTES: usize = 256 * 1024 * 1024;
+/// Byte budget for cached SST metadata (sparse index + Bloom filter). It takes about 2.4 bytes per
+/// row with 32-byte keys, so this covers some 170 million rows. Past that, lookups read filters
+/// from disk again.
+const MAX_LOADED_SST_META_BYTES: usize = 384 * 1024 * 1024;
 
 /// Runs of one level that merge into one run of the next.
 pub(super) const RUN_FANOUT: usize = 4;

@@ -8101,6 +8101,18 @@ impl Store {
     }
 
     #[inline]
+    /// Fails after [`FcuCommitContext::discard_staged_canonical_rows`] did, or an ambiguous
+    /// forkchoice commit. Unlike [`Self::check_fcu_state_determinate`] it lets an ambiguous trie
+    /// commit pass, which rewinding at startup recovers from.
+    fn check_canonical_rows_deleted(&self) -> Result<(), StoreError> {
+        if self.fcu_state_indeterminate.load(Ordering::Acquire) {
+            return Err(StoreError::Custom(
+                "canonical rows above the head could not be deleted; restart required".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
     fn check_fcu_state_determinate(&self) -> Result<(), StoreError> {
         check_canonical_state_determinate(&self.fcu_state_indeterminate, &self.trie_commits)
     }
@@ -9777,7 +9789,7 @@ impl Store {
         if !self.backend.is_inline_merkle_v2() {
             return Ok(V2StartupReconcileOutcome::NotApplicable);
         }
-        self.check_fcu_state_determinate()?;
+        self.check_canonical_rows_deleted()?;
         let _v2_guard = self.lock_v2_branch_mutation()?;
         let Some((d_num, d_hash, d_root)) = self.backend.inline_merkle_v2_durable_head_block()
         else {
@@ -10093,7 +10105,7 @@ impl Store {
         // The head has moved, on disk and here. Old rows that cannot be deleted stop this store.
         if canonical_staging::defers_truncation(target_num, rocks_latest) {
             self.fcu_commit_ctx.discard_staged_canonical_rows();
-            self.check_fcu_state_determinate()?;
+            self.check_canonical_rows_deleted()?;
         }
         warn!(
             from_latest = rocks_latest,
@@ -21121,7 +21133,7 @@ impl Store {
             crash_point!(AnchorAfterWrite, Some(head), detail);
             if reanchor && canonical_staging::defers_truncation(head, latest) {
                 self.fcu_commit_ctx.discard_staged_canonical_rows();
-                self.check_fcu_state_determinate()?;
+                self.check_canonical_rows_deleted()?;
             }
         }
         // Always synchronize the in-memory buffer watermark with the durable resolved head (even
