@@ -19,7 +19,7 @@ use std::{
 
 /// Accounts are read by the first two bytes of their hash. Mainnet has about 5,000 in each such
 /// range. Many more means a crafted file.
-const MAX_ACCOUNTS_PER_RANGE: usize = 1 << 21;
+const MAX_ACCOUNTS_PER_RANGE: usize = 1 << 17;
 /// Slots are read in ranges of at most this many leaf pages.
 const MAX_LEAVES: usize = 64;
 /// Mainnet has about two million distinct contracts.

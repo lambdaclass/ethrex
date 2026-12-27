@@ -23,8 +23,9 @@ use ethrex_common::{
 use ethrex_crypto::NativeCrypto;
 use ethrex_rlp::{decode::RLPDecode, encode::RLPEncode};
 use ethrex_storage::{
-    CHAIN_HISTORY_SUBDIR, DATADIR_LOCK_FILENAME, ETHREXDB_STATE_FILENAME, STORAGE_META_FILENAME,
-    configured_external_code_slab_paths, offline_import::HistoryArchive,
+    CHAIN_HISTORY_SUBDIR, DATADIR_LOCK_FILENAME, ETHREXDB_STATE_FILENAME, EthrexDbConfig,
+    STORAGE_META_FILENAME, configured_external_code_slab_paths_without_datadir,
+    offline_import::HistoryArchive,
 };
 use ethrexdb::PAGE_SIZE;
 use import::Target;
@@ -49,6 +50,9 @@ const MAX_ENTRIES: usize = 64;
 const MAX_FILES: usize = 65_536;
 const MAX_JOBS: usize = 64;
 const GB: u64 = 1_000_000_000;
+/// Opening the history replays its write-ahead logs into memory. A stopped node has one or two of
+/// at most 512 MiB.
+const MAX_WAL: u64 = 2 * 1024 * 1024 * 1024;
 
 /// A network's genesis and the name of its directory inside a node's `--datadir`.
 pub type Network = (Genesis, Option<String>);
@@ -111,7 +115,7 @@ pub(crate) struct Download {
     /// Parallel downloads, at most 64.
     #[arg(long, default_value_t = 16)]
     jobs: usize,
-    /// Delete an unfinished download of a snapshot that can no longer be used.
+    /// Delete any unfinished download, forget rejected snapshots, and start again.
     #[arg(long)]
     discard_partial: bool,
 }
@@ -142,11 +146,11 @@ struct Candidate {
 impl Entry {
     fn parse(&self) -> Result<Candidate> {
         object(Path::new(""), &self.manifest)?;
-        let raw = hex::decode(
-            self.header
-                .strip_prefix("0x")
-                .context("header without 0x")?,
-        )?;
+        let digits = self
+            .header
+            .strip_prefix("0x")
+            .context("header without 0x")?;
+        let raw = hex::decode(digits).map_err(|_| anyhow!("header is not hexadecimal"))?;
         let header = BlockHeader::decode(&raw)?;
         Ok(Candidate {
             manifest: self.manifest.clone(),
@@ -172,6 +176,34 @@ impl std::error::Error for BadSnapshot {}
 /// Mark a failure as the snapshot's fault.
 fn bad(err: impl std::fmt::Display) -> anyhow::Error {
     BadSnapshot(format!("{err:#}")).into()
+}
+
+/// Text for the terminal that may quote the snapshot host.
+fn printable(text: impl std::fmt::Display) -> String {
+    let mut out = String::new();
+    for c in text.to_string().chars() {
+        if c.is_control() {
+            out.extend(c.escape_default());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn parse_json<T: serde::de::DeserializeOwned>(raw: &[u8], what: &str) -> Result<T> {
+    serde_json::from_slice(raw).map_err(|err| anyhow!("malformed {what}: {}", printable(err)))
+}
+
+/// Limits that apply to every snapshot, checked by publishers and clients.
+fn check_logs(files: &[Sidecar]) -> Result<()> {
+    let prefix = format!("{CHAIN_HISTORY_SUBDIR}/wal-");
+    let logs = files.iter().filter(|file| file.name.starts_with(&prefix));
+    ensure!(
+        logs.fold(0u64, |sum, file| sum.saturating_add(file.bytes)) <= MAX_WAL,
+        "the snapshot's write-ahead logs are too large"
+    );
+    Ok(())
 }
 
 enum Trust {
@@ -309,6 +341,11 @@ impl Staging {
     }
 }
 
+fn identity(dir: &Path) -> Result<String> {
+    let meta = fs::symlink_metadata(dir)?;
+    Ok(format!("{}:{}", meta.dev(), meta.ino()))
+}
+
 fn parent(path: &Path) -> &Path {
     path.parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -323,6 +360,11 @@ pub(crate) fn run(args: &Download, host: &Host) -> Result<()> {
     if let Some(id) = &args.manifest {
         object(Path::new(""), id)?;
     }
+    // Checked before anything can be blamed on the snapshot.
+    ensure!(
+        configured_external_code_slab_paths_without_datadir(&EthrexDbConfig::default())?.is_empty(),
+        "unset ETHREXDB_CODE_SLAB_PATH, the new datadir must hold its own bytecode"
+    );
     let trust = Trust::new(args)?;
     let source = HttpSource::new(&args.source)?;
     let (genesis, name) = (host.network)(&args.network).context("--network")?;
@@ -331,8 +373,10 @@ pub(crate) fn run(args: &Download, host: &Host) -> Result<()> {
     if args.destination.symlink_metadata().is_ok() {
         ensure!(left, "destination already exists");
         let staging = Staging::open(path)?;
+        // The marker names the directory that was about to be published.
+        let published = identity(&args.destination)?;
         ensure!(
-            staging.read("publishing")?.is_some() && !staging.join("build").try_exists()?,
+            staging.read("publishing")? == Some(published),
             "destination already exists"
         );
         // Interrupted after publishing. Only the archive is left to remove.
@@ -395,7 +439,9 @@ fn attempt(
     let archive = staging.join("archive");
     staging.write("manifest", &chosen.manifest)?;
     fs::create_dir_all(archive.join(CHAIN_HISTORY_SUBDIR))?;
-    staging.remove("build")?;
+    for leftover in ["publishing", "build"] {
+        staging.remove(leftover)?;
+    }
     let rebuilt = total + total / 20 + GB;
     require_space(
         &staging.path,
@@ -419,7 +465,7 @@ fn attempt(
         );
     }
     import::seal(&build, &target)?;
-    staging.write("publishing", "")?;
+    staging.write("publishing", &identity(&build)?)?;
     renameat_with(CWD, &build, CWD, &args.destination, RenameFlags::NOREPLACE)
         .context("publish the datadir")?;
     File::open(parent(&args.destination))
@@ -442,10 +488,6 @@ fn rebuild(archive: &Path, build: &Path, target: &Target<'_>) -> Result<u64> {
     }
     bundle::check_layout(archive).map_err(bad)?;
     fs::DirBuilder::new().mode(0o700).create(build)?;
-    ensure!(
-        configured_external_code_slab_paths(build)?.is_empty(),
-        "unset ETHREXDB_CODE_SLAB_PATH, the new datadir must hold its own bytecode"
-    );
     import::import(archive, build, target)
 }
 
@@ -517,6 +559,10 @@ fn choose(
         }
         trust.check(candidate)
     };
+    if args.discard_partial {
+        staging.discard()?;
+        staging.remove("rejected")?;
+    }
     if let Some(started) = staging.read("manifest")? {
         let problem = match candidates.iter().position(|c| c.manifest == started) {
             None => "it is no longer in the index".to_owned(),
@@ -531,11 +577,10 @@ fn choose(
                 Err(why) => why,
             },
         };
-        ensure!(
-            args.discard_partial,
-            "an unfinished download of snapshot {started} cannot continue: {problem}. Use --discard-partial to delete it and start again"
+        bail!(
+            "an unfinished download of snapshot {} cannot continue: {problem}. Use --discard-partial to delete it and start again",
+            printable(started)
         );
-        staging.discard()?;
     }
     let rejected = staging.rejected()?;
     for candidate in candidates {
@@ -547,7 +592,7 @@ fn choose(
             continue;
         }
         let verdict = if rejected.contains(&candidate.manifest) {
-            Err("rejected by an earlier run".to_owned())
+            Err("rejected by an earlier run. --discard-partial forgets that".to_owned())
         } else {
             usable(&candidate)?
         };
@@ -569,7 +614,7 @@ fn choose(
 
 /// Entries by block number, newest first.
 fn parse_index(raw: &[u8]) -> Result<Vec<Candidate>> {
-    let index: Index = serde_json::from_slice(raw).context("malformed snapshot index")?;
+    let index: Index = parse_json(raw, "snapshot index")?;
     ensure!(
         index.version == INDEX_VERSION && index.snapshots.len() <= MAX_ENTRIES,
         "unsupported snapshot index"
@@ -578,7 +623,10 @@ fn parse_index(raw: &[u8]) -> Result<Vec<Candidate>> {
     for entry in &index.snapshots {
         match entry.parse() {
             Ok(candidate) => candidates.push(candidate),
-            Err(err) => eprintln!("clone: skipping a malformed index entry: {err:#}"),
+            Err(err) => eprintln!(
+                "clone: skipping a malformed index entry: {}",
+                printable(format!("{err:#}"))
+            ),
         }
     }
     candidates.sort_by_key(|candidate| std::cmp::Reverse(candidate.header.number));
@@ -595,8 +643,7 @@ fn manifests(
     let fetch = |id: &str| -> Result<Vec<u8>, FetchError> {
         fetch::get_hashed(source, id, MAX_MANIFEST, None, &AtomicBool::new(false))
     };
-    let bundle: Bundle = serde_json::from_slice(&fetch(&chosen.manifest)?)
-        .context("malformed directory manifest")?;
+    let bundle: Bundle = parse_json(&fetch(&chosen.manifest)?, "directory manifest")?;
     let anchor = bundle::Anchor::new(
         target.genesis.config.chain_id,
         target.genesis.get_block().hash(),
@@ -608,8 +655,7 @@ fn manifests(
         "the manifest is for another block, chain or format"
     );
     object(Path::new(""), &bundle.state_manifest)?;
-    let state: Manifest = serde_json::from_slice(&fetch(&bundle.state_manifest)?)
-        .context("malformed state manifest")?;
+    let state: Manifest = parse_json(&fetch(&bundle.state_manifest)?, "state manifest")?;
     ensure!(
         state.version == 1
             && state.checkpoint == anchor.checkpoint
@@ -647,6 +693,7 @@ fn manifests(
             .filter(|total| *total <= max_size)
             .context("the snapshot is larger than --max-size-gb allows")?;
     }
+    check_logs(&files)?;
     Ok(files)
 }
 
@@ -690,6 +737,7 @@ pub(crate) fn add_to_index(
     let read = |id: &str| crate::read_object(objects, id, MAX_MANIFEST);
     let bundle: Bundle = serde_json::from_slice(&read(manifest)?)?;
     let state: Manifest = serde_json::from_slice(&read(&bundle.state_manifest)?)?;
+    check_logs(&bundle.files)?;
     let path = objects.join(INDEX);
     let mut index = match fs::read(&path) {
         Ok(raw) => serde_json::from_slice(&raw).context("malformed index.json")?,

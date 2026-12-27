@@ -31,7 +31,7 @@ use crate::{
             RECEIPTS_V2,
         },
     },
-    backend::pure_rust_history::open_pure_rust_history_read_only_view,
+    backend::pure_rust_history::open_history_read_only_view_bounded,
     error::StoreError,
     rlp::BlockBodyRLP,
     store::{chain_data_key, receipt_key, write_flushed_upto},
@@ -40,8 +40,12 @@ use crate::{
 
 /// Far above any real header, whose only variable field is 32 bytes on Mainnet.
 const MAX_HEADER_BYTES: usize = 64 * 1024;
-/// Far above any block that fits the gas limit.
-const MAX_BLOCK_BYTES: usize = 256 * 1024 * 1024;
+/// Blocks are limited to 10 MiB since Osaka, and gas kept older ones smaller.
+const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
+/// Logs cost 8 gas per byte, so this is several times what a block can produce.
+const MAX_RECEIPTS_BYTES: usize = 128 * 1024 * 1024;
+/// No single record is larger. Checked before anything is allocated.
+const MAX_VALUE_BYTES: u32 = 64 * 1024 * 1024;
 
 fn invalid(what: String) -> StoreError {
     StoreError::Custom(format!("snapshot history: {what}"))
@@ -55,6 +59,10 @@ pub struct HeaderRecord {
 }
 
 impl HeaderRecord {
+    pub fn number(&self) -> BlockNumber {
+        self.number
+    }
+
     pub fn new(header: &BlockHeader) -> Self {
         let encoded = header.encode_to_vec();
         Self {
@@ -65,6 +73,24 @@ impl HeaderRecord {
     }
 }
 
+type Row = Result<(Box<[u8]>, Box<[u8]>), StoreError>;
+
+/// Rows of a crafted index file can repeat or come in any order. An honest one is sorted, so stop
+/// at the first row that does not follow the one before.
+fn strictly_ordered<'a>(
+    rows: Box<dyn Iterator<Item = Row> + 'a>,
+) -> impl Iterator<Item = Row> + 'a {
+    let mut last: Option<Box<[u8]>> = None;
+    rows.map(move |row| {
+        let (key, value) = row?;
+        if last.as_ref().is_some_and(|last| *last >= key) {
+            return Err(invalid("index rows are repeated or out of order".into()));
+        }
+        last = Some(key.clone());
+        Ok((key, value))
+    })
+}
+
 /// Read-only access to the history files of a datadir that is not trusted.
 pub struct HistoryArchive {
     view: Arc<dyn StorageReadView>,
@@ -72,22 +98,24 @@ pub struct HistoryArchive {
 
 impl HistoryArchive {
     pub fn open(datadir: &Path) -> Result<Self, StoreError> {
-        let view = open_pure_rust_history_read_only_view(datadir)?
+        let view = open_history_read_only_view_bounded(datadir, MAX_VALUE_BYTES)?
             .ok_or_else(|| invalid("missing chain_history".into()))?;
         Ok(Self { view })
     }
 
-    /// The hashes that the archive calls canonical, for numbers from 1 to below `hashes.len()`
-    /// whose number is `low` modulo 256. Unproven until headers link them.
-    pub fn read_canonical_hashes(&self, low: u8) -> Result<Vec<(BlockNumber, H256)>, StoreError> {
+    /// The hashes that the archive calls canonical, for numbers up to `end` that are `low` modulo
+    /// 256. At most one per number. Unproven until headers link them.
+    pub fn read_canonical_hashes(
+        &self,
+        low: u8,
+        end: BlockNumber,
+    ) -> Result<Vec<(BlockNumber, H256)>, StoreError> {
         // Keys are little-endian, so the lowest byte comes first.
-        let rows = self
-            .view
-            .prefix_iterator(CANONICAL_BLOCK_HASHES, &[low])?
-            .take_while(|row| {
-                row.as_ref()
-                    .map_or(true, |(key, _)| key.first() == Some(&low))
-            });
+        let rows = self.view.prefix_iterator(CANONICAL_BLOCK_HASHES, &[low])?;
+        let rows = strictly_ordered(rows).take_while(|row| {
+            row.as_ref()
+                .map_or(true, |(key, _)| key.first() == Some(&low))
+        });
         let mut hashes = Vec::new();
         for row in rows {
             let (key, value) = row?;
@@ -95,13 +123,16 @@ impl HistoryArchive {
                 .as_ref()
                 .try_into()
                 .map_err(|_| invalid("malformed canonical row".into()))?;
-            hashes.push((BlockNumber::from_le_bytes(key), H256::decode(&value)?));
+            let number = BlockNumber::from_le_bytes(key);
+            if number <= end {
+                hashes.push((number, H256::decode(&value)?));
+            }
         }
         Ok(hashes)
     }
 
     /// Visit the headers whose hash starts with `first` and that `canonical` links to their
-    /// parent, by their number. All others are ignored. Each number is visited at most once.
+    /// parent, by their number. All others are ignored.
     ///
     /// Going through the table in order is over ten times faster than looking headers up.
     pub fn visit_linked_headers(
@@ -112,13 +143,11 @@ impl HistoryArchive {
     ) -> Result<(), StoreError> {
         // Keys are RLP strings of 32 bytes.
         let prefix = [0xa0, first];
-        let rows = self
-            .view
-            .prefix_iterator(HEADERS, &prefix)?
-            .take_while(|row| {
-                row.as_ref()
-                    .map_or(true, |(key, _)| key.starts_with(&prefix))
-            });
+        let rows = self.view.prefix_iterator(HEADERS, &prefix)?;
+        let rows = strictly_ordered(rows).take_while(|row| {
+            row.as_ref()
+                .map_or(true, |(key, _)| key.starts_with(&prefix))
+        });
         for row in rows {
             let (key, value) = row?;
             if value.len() > MAX_HEADER_BYTES {
@@ -133,7 +162,7 @@ impl HistoryArchive {
                     && canonical.get(number) == Some(&record.hash)
                     && canonical[number - 1] == header.parent_hash
             });
-            // The key check keeps a header stored twice from being visited twice.
+            // A header can also be stored under a hash that is not its own.
             if linked && key[1..] == record.hash.0 {
                 visit(record)?;
             }
@@ -184,8 +213,7 @@ impl HistoryArchive {
         let Some(raw) = self.view.get(BODIES, &hash.encode_to_vec())? else {
             return Ok(Err("no body".into()));
         };
-        let mut size = raw.len();
-        if size > MAX_BLOCK_BYTES {
+        if raw.len() > MAX_BODY_BYTES {
             return Ok(Err("oversized body".into()));
         }
         let mut body = match BlockBodyRLP::from_bytes(raw).to() {
@@ -196,6 +224,7 @@ impl HistoryArchive {
         if let Err(err) = validate_historical_block_body(header, &body, &NativeCrypto) {
             return Ok(Err(format!("body does not match its header: {err}")));
         }
+        let mut size = 0;
         let mut receipts = Vec::with_capacity(body.transactions.len());
         let keys: Vec<_> = (0..body.transactions.len() as u64)
             .map(|index| receipt_key(&hash, index))
@@ -211,7 +240,7 @@ impl HistoryArchive {
                 return Ok(Err(format!("no receipt {index}")));
             };
             size += raw.len();
-            if size > MAX_BLOCK_BYTES {
+            if size > MAX_RECEIPTS_BYTES {
                 return Ok(Err("oversized receipts".into()));
             }
             match Receipt::decode_storage(&raw) {

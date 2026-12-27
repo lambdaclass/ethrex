@@ -68,9 +68,14 @@ pub(crate) fn is_loopback(url: &Url) -> bool {
     }
 }
 
-/// A client that talks to the given host only: a redirect is an answer, not an instruction.
-pub(crate) fn client() -> Result<Client> {
-    Ok(Client::builder()
+/// A client that talks to the host of `url` only: a redirect is an answer, not an instruction.
+/// A proxy from the environment is used, but never between this machine and itself.
+pub(crate) fn client(url: &Url) -> Result<Client> {
+    let mut builder = Client::builder();
+    if is_loopback(url) {
+        builder = builder.no_proxy();
+    }
+    Ok(builder
         .connect_timeout(CONNECT_TIMEOUT)
         // The blocking client applies this to each wait, not to the whole transfer.
         .timeout(IDLE_TIMEOUT)
@@ -131,7 +136,7 @@ impl HttpSource {
             "refusing to use S3 credentials over plain http"
         );
         Ok(Self {
-            client: client()?,
+            client: client(&url)?,
             base: url,
             credentials,
         })
@@ -231,7 +236,7 @@ impl Credentials {
         if let Some(token) = &self.session_token {
             headers.push(("x-amz-security-token", token.clone()));
         }
-        let authorization = self.authorization(url.path(), &headers, &time);
+        let authorization = self.authorization(&canonical_path(url.path()), &headers, &time);
         // The client writes `host` itself.
         headers.remove(0);
         headers.push(("authorization", authorization));
@@ -264,6 +269,33 @@ impl Credentials {
             hex::encode(hmac(&key, &text))
         )
     }
+}
+
+/// The path as AWS signs it: every byte percent-encoded except letters, digits and `-._~/`.
+/// URLs leave more characters alone.
+fn canonical_path(path: &str) -> String {
+    let (mut out, mut bytes) = (String::new(), path.as_bytes());
+    while let [first, rest @ ..] = bytes {
+        let (byte, rest) = match (first, rest) {
+            (b'%', [high, low, rest @ ..]) => {
+                match (
+                    char::from(*high).to_digit(16),
+                    char::from(*low).to_digit(16),
+                ) {
+                    (Some(high), Some(low)) => ((high * 16 + low) as u8, rest),
+                    _ => (b'%', &bytes[1..]),
+                }
+            }
+            _ => (*first, rest),
+        };
+        if byte.is_ascii_alphanumeric() || b"-._~/".contains(&byte) {
+            out.push(char::from(byte));
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+        bytes = rest;
+    }
+    out
 }
 
 fn hmac(key: &[u8], text: &str) -> Vec<u8> {
@@ -338,6 +370,45 @@ mod tests {
             ),
             "{authorization}"
         );
+    }
+
+    #[test]
+    fn requests_are_signed_for_the_address_they_go_to() -> Result<()> {
+        let mut credentials = Credentials {
+            access_key: "id".into(),
+            secret_key: "secret".into(),
+            session_token: None,
+            region: "auto".into(),
+        };
+        let now = 1_369_353_600;
+        let sign = |credentials: &Credentials, url: &str| -> Result<Vec<(&str, String)>> {
+            Ok(credentials.sign(&Url::parse(url)?, now))
+        };
+        let signed = sign(&credentials, "http://127.0.0.1:9000/b/date=2026/a%20b+c")?;
+        let names: Vec<_> = signed.iter().map(|(name, _)| *name).collect();
+        assert_eq!(
+            names,
+            ["x-amz-content-sha256", "x-amz-date", "authorization"]
+        );
+        let headers = [
+            ("host", "127.0.0.1:9000".to_owned()),
+            (names[0], signed[0].1.clone()),
+            (names[1], signed[1].1.clone()),
+        ];
+        // AWS encodes characters that a URL may leave alone.
+        let path = "/b/date%3D2026/a%20b%2Bc";
+        let expected = credentials.authorization(path, &headers, &timestamp(now));
+        assert_eq!(signed[2].1, expected);
+        assert!(expected.contains("SignedHeaders=host;x-amz-content-sha256;x-amz-date,"));
+        assert!(expected.contains("Credential=id/20130524/auto/s3/aws4_request,"));
+        assert!(!signed.iter().any(|(_, value)| value.contains("secret")));
+
+        // Default ports are not part of the host, and a token is signed as well.
+        credentials.session_token = Some("token".into());
+        let signed = sign(&credentials, "https://account.example:443/b/x")?;
+        assert_eq!(signed[2], ("x-amz-security-token", "token".to_owned()));
+        assert!(signed[3].1.contains("x-amz-date;x-amz-security-token,"));
+        Ok(())
     }
 
     #[test]

@@ -58,7 +58,7 @@ impl BeaconNode {
             "the beacon node is the trust anchor, so plain http to another machine needs --allow-insecure-beacon"
         );
         Ok(Self {
-            client: client()?,
+            client: client(&base)?,
             base,
         })
     }

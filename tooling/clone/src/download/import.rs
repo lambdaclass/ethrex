@@ -85,7 +85,7 @@ fn headers(history: &HistoryArchive, store: &Store, target: &Target<'_>) -> Resu
     for low in (0..=255u8).collect::<Vec<_>>().chunks(16) {
         let rows = low
             .par_iter()
-            .map(|low| history.read_canonical_hashes(*low))
+            .map(|low| history.read_canonical_hashes(*low, target.header.number))
             .collect::<Result<Vec<_>, _>>()
             .map_err(bad)?;
         for (number, hash) in rows.into_iter().flatten() {
@@ -101,7 +101,9 @@ fn headers(history: &HistoryArchive, store: &Store, target: &Target<'_>) -> Resu
     canonical[end] = target.hash;
 
     // Every header that arrives here hashes to its entry and names the entry before it as its
-    // parent. If one arrives for each number, the trusted hash vouches for them all.
+    // parent. If one arrives for each number, the trusted hash vouches for them all. A count is
+    // not enough for that: a repeated header could stand in for a missing one.
+    let mut seen = vec![0u64; end / 64 + 1];
     let (sender, receiver) = std::sync::mpsc::sync_channel::<Vec<HeaderRecord>>(QUEUED_BATCHES);
     let next = std::sync::atomic::AtomicUsize::new(0);
     let scan = |sender: std::sync::mpsc::SyncSender<Vec<HeaderRecord>>| -> Result<()> {
@@ -135,6 +137,15 @@ fn headers(history: &HistoryArchive, store: &Store, target: &Target<'_>) -> Resu
         let mut count = 0;
         // Leaving early drops the receiver, which stops the readers.
         for batch in receiver {
+            for header in &batch {
+                let number = usize::try_from(header.number())?;
+                let word = seen.get_mut(number / 64).context("header above the end")?;
+                let bit = 1 << (number % 64);
+                if *word & bit != 0 {
+                    return Err(bad(format!("header #{number} is repeated")));
+                }
+                *word |= bit;
+            }
             store.import_canonical_headers(&batch)?;
             count += batch.len();
         }
@@ -172,7 +183,7 @@ async fn blocks(history: &HistoryArchive, store: &Store, target: &Target<'_>) ->
         }
         let loaded = headers
             .into_par_iter()
-            .map(|header| Ok((history.block_data(&header)?, header)))
+            .map(|header| Ok((history.block_data(&header).map_err(bad)?, header)))
             .collect::<Result<Vec<_>>>()?;
         let (mut good, mut stopped) = (Vec::new(), None);
         for (data, header) in loaded {
@@ -250,7 +261,8 @@ async fn codes(
     let slab = path
         .try_exists()?
         .then(|| ethrexdb::CodeSlab::open_read_only(&path, 0))
-        .transpose()?;
+        .transpose()
+        .map_err(bad)?;
     let mut hashes: Vec<_> = hashes.into_iter().collect();
     hashes.retain(|hash| *hash != *EMPTY_KECCAK_HASH);
     hashes.sort_unstable();
@@ -260,7 +272,8 @@ async fn codes(
             .map(|hash| {
                 let stored = match &slab {
                     Some(slab) => slab
-                        .get(ethrexdb::H256(hash.0))?
+                        .get(ethrexdb::H256(hash.0))
+                        .map_err(bad)?
                         .filter(|code| keccak_hash(code) == hash.0)
                         .map(|code| code.to_vec()),
                     None => None,
@@ -268,7 +281,8 @@ async fn codes(
                 let code = match stored {
                     Some(code) => code,
                     None => history
-                        .bytecode(*hash)?
+                        .bytecode(*hash)
+                        .map_err(bad)?
                         .ok_or_else(|| bad(format!("bytecode {hash:#x} is missing or wrong")))?,
                 };
                 // Built from the bytes alone, so nothing stored beside them comes along.
