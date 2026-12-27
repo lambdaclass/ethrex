@@ -15,12 +15,12 @@
 //! | Data Block 1: [ ... | crc32c u32 ]                             |
 //! | ...                                                            |
 //! +---------------------------------------------------------------+
-//! | Bloom Filter: [ bitset bytes | bloom_crc32c u32 ]              |  (10 bits/key, k=7)
+//! | Bloom Filter: [ bitset bytes | bloom_crc32c u32 ]              |  (16 bits/key, k=11)
 //! +---------------------------------------------------------------+
 //! | Sparse Block Index: [ (klen u32 | first_key | off u64 | len u32)* | index_crc32c u32 ]
 //! +---------------------------------------------------------------+
 //! | Fixed 80-Byte Footer:                                          |
-//! |   magic("EDBI", 4) | version(1, u32) | sst_id(u64) |           |
+//! |   magic("EDBI", 4) | version(2, u32) | sst_id(u64) |           |
 //! |   table_id(u32) | flags(u32) | entry_count(u64) |              |
 //! |   data_end_offset(u64) | bloom_offset(u64) | bloom_len(u32) |  |
 //! |   bloom_hash_k(u32) | index_offset(u64) | index_len(u32) |     |
@@ -47,7 +47,10 @@ use crate::backend::pure_rust_history::{
 use crate::error::StoreError;
 
 pub(crate) const SST_MAGIC: [u8; 4] = *b"EDBI";
-pub(crate) const SST_VERSION: u32 = 1;
+/// Files of version 1 have a Bloom filter with 10 bits per key and two hashes that are not
+/// independent of each other. Everything else is the same in both versions.
+const SST_VERSION_V1: u32 = 1;
+pub(crate) const SST_VERSION: u32 = 2;
 pub(crate) const SST_FOOTER_LEN: usize = 80;
 pub(crate) const SST_FLAG_HAS_TOMBSTONES: u32 = 1 << 0;
 
@@ -636,6 +639,7 @@ fn merged_range_deletes(runs: &[Arc<SstRun>]) -> BTreeMap<Vec<u8>, Vec<u8>> {
 /// Decoded fixed 80-byte SST footer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct SstFooter {
+    pub(crate) version: u32,
     pub(crate) sst_id: u64,
     pub(crate) table_id: u32,
     pub(crate) flags: u32,
@@ -654,7 +658,7 @@ impl SstFooter {
     fn encode(&self) -> [u8; SST_FOOTER_LEN] {
         let mut buf = [0u8; SST_FOOTER_LEN];
         buf[0..4].copy_from_slice(&SST_MAGIC);
-        buf[4..8].copy_from_slice(&SST_VERSION.to_le_bytes());
+        buf[4..8].copy_from_slice(&self.version.to_le_bytes());
         buf[8..16].copy_from_slice(&self.sst_id.to_le_bytes());
         buf[16..20].copy_from_slice(&self.table_id.to_le_bytes());
         buf[20..24].copy_from_slice(&self.flags.to_le_bytes());
@@ -686,7 +690,7 @@ impl SstFooter {
             ));
         }
         let version = u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]);
-        if version != SST_VERSION {
+        if version != SST_VERSION && version != SST_VERSION_V1 {
             return Err(StoreError::Custom(format!(
                 "unsupported SST version {version}"
             )));
@@ -751,6 +755,7 @@ impl SstFooter {
             )));
         }
         Ok(Self {
+            version,
             sst_id,
             table_id,
             flags,
@@ -806,29 +811,48 @@ pub(crate) fn verify_sst_file_footer(file: &File, meta: &SstMeta) -> Result<SstF
     Ok(footer)
 }
 
+/// The two hashes that give a key's bits in the filter of a file of `version`.
 #[inline]
-fn bloom_pair_hash(key: &[u8]) -> (u32, u32) {
-    let h1 = crc32c(key);
-    let h2 = crc32c_update(0x9e37_79b9, key) | 1;
-    (h1, h2)
+fn bloom_pair_hash(version: u32, key: &[u8]) -> (u32, u32) {
+    if version == SST_VERSION_V1 {
+        // Two CRCs of keys of the same length always differ by the same bits.
+        return (crc32c(key), crc32c_update(0x9e37_79b9, key) | 1);
+    }
+    let mix = |hash: u64| {
+        let hash = (hash ^ (hash >> 32)).wrapping_mul(0xd6e8_feb8_6659_fd93);
+        hash ^ (hash >> 32)
+    };
+    let mut hash = 0x9e37_79b9_7f4a_7c15 ^ key.len() as u64;
+    for chunk in key.chunks(8) {
+        let mut word = [0; 8];
+        word[..chunk.len()].copy_from_slice(chunk);
+        hash = mix(hash ^ u64::from_le_bytes(word));
+    }
+    hash = mix(hash);
+    (hash as u32, (hash >> 32) as u32 | 1)
 }
 
-/// Simple pure-Rust Bloom filter using Kirsch-Mitzenmacher double hashing (`k = 7`, 10 bits/key).
+/// Simple pure-Rust Bloom filter using Kirsch-Mitzenmacher double hashing (`k = 11`, 16 bits/key, and
+/// `k = 7`, 10 bits/key in files of version 1).
 #[derive(Clone, Debug)]
 struct BloomFilter {
+    version: u32,
     bits: Box<[u8]>,
     hash_k: u32,
 }
 
 impl BloomFilter {
-    fn build(hashes: &[(u32, u32)]) -> (Vec<u8>, u32) {
+    fn build(version: u32, hashes: &[(u32, u32)]) -> (Vec<u8>, u32) {
         if hashes.is_empty() {
             return (Vec::new(), 0);
         }
-        let target_bits = hashes.len().saturating_mul(10).max(512);
+        let (bits_per_key, hash_k) = match version {
+            SST_VERSION_V1 => (10, 7),
+            _ => (16, 11),
+        };
+        let target_bits = hashes.len().saturating_mul(bits_per_key).max(512);
         let byte_len = target_bits.div_ceil(8).min(MAX_SST_BLOOM_BYTES);
         let num_bits = (byte_len * 8) as u64;
-        let hash_k: u32 = 7;
         let mut bits = vec![0u8; byte_len];
         for &(h1, h2) in hashes {
             let mut h = u64::from(h1);
@@ -868,8 +892,16 @@ struct BlockIndexEntry {
     len: u32,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Version of the files this thread writes, to test reading the older one.
+    pub(super) static WRITE_VERSION: std::cell::Cell<u32> =
+        const { std::cell::Cell::new(SST_VERSION) };
+}
+
 /// Streaming writer for a single immutable `idx-NNNNNN.sst` file.
 pub(crate) struct SstWriter {
+    version: u32,
     sst_id: u64,
     table_id: u8,
     writer: BufWriter<File>,
@@ -894,6 +926,10 @@ impl SstWriter {
         let name = sst_filename(sst_id);
         let file = history_dir.create_new_rw(&name)?;
         Ok(Self {
+            #[cfg(not(test))]
+            version: SST_VERSION,
+            #[cfg(test)]
+            version: WRITE_VERSION.get(),
             sst_id,
             table_id,
             writer: BufWriter::with_capacity(256 * 1024, file),
@@ -997,7 +1033,7 @@ impl SstWriter {
             }
         }
 
-        self.bloom_hashes.push(bloom_pair_hash(key));
+        self.bloom_hashes.push(bloom_pair_hash(self.version, key));
         self.entry_count = self
             .entry_count
             .checked_add(1)
@@ -1055,7 +1091,7 @@ impl SstWriter {
 
         // 1. Bloom filter + CRC32C.
         let bloom_offset = self.file_offset;
-        let (bloom_bits, bloom_hash_k) = BloomFilter::build(&self.bloom_hashes);
+        let (bloom_bits, bloom_hash_k) = BloomFilter::build(self.version, &self.bloom_hashes);
         let bloom_len: u32 = if bloom_bits.is_empty() {
             0
         } else {
@@ -1121,6 +1157,7 @@ impl SstWriter {
         let block_count = u32::try_from(self.sparse_index.len())
             .map_err(|_| StoreError::Custom("SST block_count exceeds u32::MAX".to_string()))?;
         let footer = SstFooter {
+            version: self.version,
             sst_id: self.sst_id,
             table_id: u32::from(self.table_id),
             flags,
@@ -1199,8 +1236,9 @@ type DecodedBlock = Arc<Vec<SstKeyEntry>>;
 pub(super) struct BatchCursor {
     /// Adjacent sorted keys often share one decoded SST block.
     block: Option<(u64, u64, DecodedBlock)>,
-    /// Bloom filter hashes of the key being looked up, which every run is asked about.
-    key_hash: Option<(u32, u32)>,
+    /// Bloom filter hashes of the key being looked up, for files of one version. Every run is
+    /// asked about them.
+    key_hash: Option<(u32, (u32, u32))>,
 }
 
 fn decode_data_block(raw: &[u8], sst_id: u64) -> Result<Vec<SstKeyEntry>, StoreError> {
@@ -1443,6 +1481,7 @@ impl SstReaderPool {
         // Load and verify Bloom filter.
         let bloom = if footer.bloom_len == 0 {
             BloomFilter {
+                version: footer.version,
                 bits: Box::new([]),
                 hash_k: 0,
             }
@@ -1465,6 +1504,7 @@ impl SstReaderPool {
                 )));
             }
             BloomFilter {
+                version: footer.version,
                 bits: body.into(),
                 hash_k: footer.bloom_hash_k,
             }
@@ -1604,7 +1644,15 @@ impl SstReaderPool {
             return Ok(None);
         }
         let loaded = self.get_or_load_meta(meta)?;
-        let hash = *cursor.key_hash.get_or_insert_with(|| bloom_pair_hash(key));
+        let version = loaded.bloom.version;
+        let hash = match cursor.key_hash {
+            Some((known, hash)) if known == version => hash,
+            _ => {
+                let hash = bloom_pair_hash(version, key);
+                cursor.key_hash = Some((version, hash));
+                hash
+            }
+        };
         if !loaded.bloom.may_contain(hash) {
             return Ok(None);
         }
@@ -2368,4 +2416,45 @@ fn read_slice<'a>(buf: &mut &'a [u8], len: usize) -> Result<&'a [u8], StoreError
     let (head, tail) = buf.split_at(len);
     *buf = tail;
     Ok(head)
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::as_conversions)]
+    use super::*;
+
+    #[test]
+    fn filters_find_every_key_and_few_others() {
+        let key = |n: u64| {
+            let mut key = [0u8; 32];
+            for (i, word) in key.chunks_mut(8).enumerate() {
+                let mixed = (n * 4 + i as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                word.copy_from_slice(&(mixed ^ (mixed >> 29)).to_le_bytes());
+            }
+            key
+        };
+        let keys = 40_000u64;
+        // Hashes, block numbers and short text keys, as the tables have them.
+        let kinds: [&dyn Fn(u64) -> Vec<u8>; 3] =
+            [&|n| key(n).to_vec(), &|n| n.to_le_bytes().to_vec(), &|n| {
+                format!("k{n}").into_bytes()
+            }];
+        for (kind, key) in kinds.into_iter().enumerate() {
+            let hashes: Vec<_> = (0..keys)
+                .map(|n| bloom_pair_hash(SST_VERSION, &key(n)))
+                .collect();
+            let (bits, hash_k) = BloomFilter::build(SST_VERSION, &hashes);
+            let filter = BloomFilter {
+                version: SST_VERSION,
+                bits: bits.into(),
+                hash_k,
+            };
+            assert!(hashes.iter().all(|&hash| filter.may_contain(hash)));
+            let wrong = (keys..11 * keys)
+                .filter(|&n| filter.may_contain(bloom_pair_hash(SST_VERSION, &key(n))))
+                .count();
+            // 0.05% in theory.
+            assert!(wrong < 400, "kind {kind}: {wrong} of {} keys", 10 * keys);
+        }
+    }
 }

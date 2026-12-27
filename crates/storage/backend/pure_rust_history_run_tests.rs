@@ -8,7 +8,7 @@ use std::ops::Range;
 use std::process::{Command, Stdio};
 
 use super::*;
-use crate::backend::pure_rust_index::RUN_FANOUT;
+use crate::backend::pure_rust_index::{RUN_FANOUT, SST_VERSION, WRITE_VERSION};
 
 /// Memtable rows in these tests. One merge step reads 16 times as many.
 const FLUSH_ROWS: usize = 16;
@@ -462,7 +462,20 @@ fn a_version_3_manifest_opens_as_runs_and_is_upgraded() {
     let dir = tempfile::tempdir().unwrap();
     let manifest = dir.path().join(CHAIN_HISTORY_SUBDIR).join("manifest.bin");
     let mut model = BTreeMap::new();
+    let sst_versions = || -> HashSet<u32> {
+        fs::read_dir(dir.path().join(CHAIN_HISTORY_SUBDIR))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "sst"))
+            .map(|path| {
+                let bytes = fs::read(path).unwrap();
+                let footer = &bytes[bytes.len() - 80..];
+                u32::from_le_bytes(footer[4..8].try_into().unwrap())
+            })
+            .collect()
+    };
     let written = {
+        WRITE_VERSION.set(1);
         let db = open(dir.path());
         // A base of several files, and newer runs over parts of it.
         for (keys, step) in [(0..3_000u64, 1), (0..3_000, 40), (7..2_000, 60)] {
@@ -485,6 +498,8 @@ fn a_version_3_manifest_opens_as_runs_and_is_upgraded() {
         let bytes = v3_manifest(&db);
         drop(db);
         fs::write(&manifest, bytes).unwrap();
+        WRITE_VERSION.set(SST_VERSION);
+        assert_eq!(sst_versions(), HashSet::from([1]));
         written
     };
 
@@ -542,6 +557,7 @@ fn a_version_3_manifest_opens_as_runs_and_is_upgraded() {
             .all(|f| !left.contains(&f.sst_id))
     );
     drop(db);
+    assert_eq!(sst_versions(), HashSet::from([SST_VERSION]));
     assert_eq!(
         fs::read(&manifest).unwrap()[4..8],
         MANIFEST_VERSION.to_le_bytes()
