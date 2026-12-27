@@ -1126,25 +1126,7 @@ impl ParallelFlatStorageWriters {
         for slot in &mut self.senders {
             let _ = slot.take();
         }
-        let mut first_err: Option<SyncError> = None;
-        for handle in std::mem::take(&mut self.handles) {
-            match handle.await {
-                Ok(Ok(())) => {}
-                Ok(Err(err)) => {
-                    if first_err.is_none() {
-                        first_err = Some(err);
-                    }
-                }
-                Err(join_err) => {
-                    if first_err.is_none() {
-                        first_err = Some(SyncError::JoinHandle(join_err));
-                    }
-                }
-            }
-        }
-        if let Some(err) = first_err {
-            return Err(err);
-        }
+        self.join_all().await?;
         Ok((
             self.disk_write_us.load(Ordering::Relaxed) / 1_000,
             self.slots_written.load(Ordering::Relaxed),
@@ -1153,20 +1135,21 @@ impl ParallelFlatStorageWriters {
 
     /// Cancel all 16 shard writers immediately (skipping buffered tail flushes) and await every
     /// spawned writer task so all `Arc<SnapFlatStaging>` clones are deterministically released.
-    /// Returns the first failure of a writer.
+    /// Returns the worst failure of a writer.
     pub async fn cancel_and_drain(mut self) -> Result<(), SyncError> {
         self.cancelled.store(true, Ordering::Release);
         for slot in &mut self.senders {
             let _ = slot.take();
         }
-        let mut result = Ok(());
+        self.join_all().await
+    }
+
+    async fn join_all(&mut self) -> Result<(), SyncError> {
+        let mut results = Vec::with_capacity(self.handles.len());
         for handle in std::mem::take(&mut self.handles) {
-            let written = handle.await.unwrap_or_else(|err| Err(err.into()));
-            if result.is_ok() {
-                result = written;
-            }
+            results.push(handle.await.unwrap_or_else(|err| Err(err.into())));
         }
-        result
+        SyncError::worst(results)
     }
 }
 
@@ -5326,12 +5309,17 @@ impl EarlyFlatStoragePipeline {
             while worker_set.join_next().await.is_some() {}
 
             if cancelled_worker.load(Ordering::Acquire) {
-                writers.cancel_and_drain().await?;
+                let drained = writers.cancel_and_drain().await;
                 // Peers may well fail once cancelled, but this machine must not.
-                return match loop_res {
-                    Err(err) if err.is_local_failure() || !err.is_recoverable() => Err(err),
-                    _ => Ok(result),
-                };
+                let loop_res =
+                    loop_res.or_else(
+                        |err| match err.is_local_failure() || !err.is_recoverable() {
+                            true => Err(err),
+                            false => Ok(()),
+                        },
+                    );
+                SyncError::worst([loop_res, drained])?;
+                return Ok(result);
             }
             let finish_res = writers.finish().await;
             loop_res?;
@@ -7716,6 +7704,60 @@ mod tests {
             }
         }
         assert_eq!(seen, expected);
+    }
+
+    fn failed_writers() -> Vec<JoinHandle<Result<(), SyncError>>> {
+        vec![
+            tokio::spawn(async { panic!("a writer panics") }),
+            tokio::spawn(async { Err(SyncError::FileSystem("full disk".into())) }),
+        ]
+    }
+
+    /// Whether the download went on or was cancelled, the full disk must not hide behind an error
+    /// that asks for another attempt.
+    #[tokio::test]
+    async fn the_worst_failure_of_the_writers_is_reported() {
+        for cancel in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let staging = Arc::new(SnapFlatStaging::open_fresh(dir.path().join("s")).unwrap());
+            let mut writers = ParallelFlatStorageWriters::spawn(staging).await;
+            writers.handles.extend(failed_writers());
+            let result = if cancel {
+                writers.cancel_and_drain().await
+            } else {
+                writers.finish().await.map(|_| ())
+            };
+            assert!(
+                matches!(result, Err(SyncError::FileSystem(_))),
+                "{result:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_storage_overlap_reports_that_writing_failed() {
+        let dir = tempfile::tempdir().unwrap();
+        let barrier = crate::sync::snap_cycle_barrier(dir.path());
+        let guard = Arc::new(barrier.read_owned().await);
+        let overlap = |result: Result<EarlyStorageResult, SyncError>| StateHealStorageOverlap {
+            pipeline: EarlyFlatStoragePipeline {
+                tx: None,
+                pivot_tx: watch::channel((0, BlockHeader::default())).0,
+                pivot_epoch: Default::default(),
+                cancelled: Default::default(),
+                handle: Some(tokio::spawn(async { result })),
+            },
+            queued: 0,
+            guard: guard.clone(),
+        };
+        let full_disk = SyncError::FileSystem("full disk".into());
+        let reported = overlap(Err(full_disk))
+            .cancel(SyncError::NoBlockHeaders)
+            .await;
+        assert!(matches!(reported, SyncError::FileSystem(_)), "{reported}");
+        let stopped = overlap(Ok(EarlyStorageResult::default()));
+        let reported = stopped.cancel(SyncError::NoBlockHeaders).await;
+        assert!(matches!(reported, SyncError::NoBlockHeaders), "{reported}");
     }
 
     #[test]

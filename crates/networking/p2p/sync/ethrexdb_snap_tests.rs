@@ -8794,7 +8794,7 @@ async fn interrupted_bulk_round_with_outstanding_request_and_pending_flush_conve
 /// forgotten when the pivot moves and its session is given up: the area is kept for the next one.
 #[tokio::test]
 async fn aborted_v6_drain_reports_unreadable_staging() {
-    if let Some((coord, _staging, _dir)) = v6_drain_with_unreadable_staging().await {
+    if let Some((coord, _staging, _dir)) = drained_v6_builders(false).await {
         assert!(coord.abort_async().await.is_err());
     }
 }
@@ -8802,7 +8802,7 @@ async fn aborted_v6_drain_reports_unreadable_staging() {
 /// Nor may progress be recorded on it while builders carry on beside healing.
 #[tokio::test]
 async fn progress_is_not_saved_on_staging_a_builder_could_not_read() {
-    let Some((coord, staging, dir)) = v6_drain_with_unreadable_staging().await else {
+    let Some((coord, staging, dir)) = drained_v6_builders(false).await else {
         return;
     };
     let mut roots = crate::sync::AccountStorageRoots::default();
@@ -8820,8 +8820,62 @@ async fn progress_is_not_saved_on_staging_a_builder_could_not_read() {
     assert!(!dir.path().join("staging").join("manifest.bin").exists());
 }
 
+/// A builder may also fail after the save has begun, here while that waits for the cycle barrier.
+#[tokio::test]
+async fn progress_is_not_saved_if_a_builder_fails_meanwhile() {
+    use crate::sync::snap_cycle_barrier;
+
+    let Some((coord, staging, dir)) = drained_v6_builders(true).await else {
+        return;
+    };
+    let manifest = dir.path().join("staging").join("manifest.bin");
+    let mut roots = crate::sync::AccountStorageRoots::default();
+    let barrier = snap_cycle_barrier(dir.path()).write_owned().await;
+    let pivot = BlockHeader::default();
+    let genesis = H256::zero();
+    let builders = Some(&coord);
+    let save = snap_sync::save_flat_staging_progress(
+        &staging,
+        builders,
+        dir.path(),
+        genesis,
+        &pivot,
+        &mut roots,
+        true,
+    );
+    let fail = async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        *coord.staging_error().lock().unwrap() = Some(SyncError::FlatStatePoisoned);
+        drop(barrier);
+    };
+    let (saved, ()) = tokio::join!(save, fail);
+    assert!(
+        matches!(saved, Err(SyncError::FlatStatePoisoned)),
+        "{saved:?}"
+    );
+    assert!(!manifest.exists());
+
+    let mut save = async || {
+        snap_sync::save_flat_staging_progress(
+            &staging,
+            builders,
+            dir.path(),
+            genesis,
+            &pivot,
+            &mut roots,
+            true,
+        )
+        .await
+    };
+    save().await.expect("nothing is wrong any more");
+    assert!(manifest.exists());
+}
+
+/// Builders that have finished, after the files of the staging area were deleted unless `readable`.
 /// Returns `None` if there are too few file descriptors for background workers.
-async fn v6_drain_with_unreadable_staging() -> Option<(
+async fn drained_v6_builders(
+    readable: bool,
+) -> Option<(
     super::flat_staging::StreamingV6BulkCoordinator,
     Arc<super::flat_staging::SnapFlatStaging>,
     tempfile::TempDir,
@@ -8858,7 +8912,7 @@ async fn v6_drain_with_unreadable_staging() -> Option<(
         return None;
     }
 
-    let mut dirs = vec![staging_dir];
+    let mut dirs = if readable { vec![] } else { vec![staging_dir] };
     let mut removed = 0;
     while let Some(dir) = dirs.pop() {
         for entry in std::fs::read_dir(dir).expect("read staging") {
@@ -8871,7 +8925,7 @@ async fn v6_drain_with_unreadable_staging() -> Option<(
             }
         }
     }
-    assert!(removed >= 2, "no runs on disk");
+    assert!(readable || removed >= 2, "no runs on disk");
     assert!(coord.build_rest_in_background(&[0x01]));
     tokio::time::timeout(
         Duration::from_secs(30),

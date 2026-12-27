@@ -80,22 +80,19 @@ fn header_chain_at(delay: u64, count: u64) -> Vec<BlockHeader> {
     headers
 }
 
-/// Opens the store at `dir`. The lock of a store that was just closed can live on for a moment, in a child
-/// process that another test is starting and that has not dropped the inherited descriptors yet.
 async fn open(dir: &Path) -> Store {
-    let started = std::time::Instant::now();
+    // A child process that another test is just spawning inherits the locks of a store closed a
+    // moment ago, until it runs its own program.
+    let started = Instant::now();
     let mut store = loop {
         match Store::new(dir, EngineType::EthrexDbPureRust) {
-            Err(err)
-                if err
-                    .to_string()
-                    .contains("is locked by another ethrex process")
-                    && started.elapsed() < std::time::Duration::from_secs(5) =>
-            {
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
-            opened => break opened.unwrap(),
+            Ok(store) => break store,
+            Err(err) => assert!(
+                err.to_string().contains("locked") && started.elapsed().as_secs() < 5,
+                "{err}"
+            ),
         }
+        std::thread::sleep(std::time::Duration::from_millis(10));
     };
     store.add_initial_state(Genesis::default()).await.unwrap();
     store
@@ -863,6 +860,18 @@ async fn nothing_sees_rows_while_they_are_staged() {
     let dir = tempfile::tempdir().unwrap();
     let store = open(dir.path()).await;
     store.add_block_headers_sync(headers.clone()).unwrap();
+    // The first batch is staged right after a read has found that nothing is hidden.
+    let (racing, batch) = (store.clone(), headers[..500].to_vec());
+    let mut staged = false;
+    crate::store::set_canonical_read_after_gen_hook(Some(Box::new(move || {
+        if !std::mem::replace(&mut staged, true) {
+            assert!(stage(&racing, &batch));
+        }
+    })));
+    assert_eq!(store.get_canonical_block_hash_sync(400).unwrap(), None);
+    crate::store::set_canonical_read_after_gen_hook(None);
+    assert_eq!(canonical_rows(&store), 500);
+
     let done = std::sync::atomic::AtomicBool::new(false);
     std::thread::scope(|scope| {
         for reader in 0..3 {

@@ -4084,10 +4084,14 @@ async fn snap1_ethrexdb_direct_sync(
                     .fold(err, SyncError::more_severe));
             }
         };
-        disk_write_ms = disk_write_ms.saturating_add(writers_res?);
+        let (written_ms, early_res) = match (writers_res, early_res.transpose()) {
+            (Ok(written_ms), Ok(early_res)) => (written_ms, early_res),
+            (Err(err), Err(early_err)) => return Err(SyncError::more_severe(err, early_err)),
+            (Err(err), _) | (_, Err(err)) => return Err(err),
+        };
+        disk_write_ms = disk_write_ms.saturating_add(written_ms);
 
         if let Some(early_out) = early_res {
-            let early_out = early_out?;
             wait_peer_ms = wait_peer_ms.saturating_add(early_out.stats.wait_peer_ms);
             verify_cpu_ms = verify_cpu_ms.saturating_add(early_out.stats.verify_cpu_ms);
             disk_write_ms = disk_write_ms.saturating_add(early_out.stats.disk_write_ms);
