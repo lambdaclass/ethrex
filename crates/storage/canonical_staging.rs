@@ -288,7 +288,8 @@ pub(crate) fn take_early(
         return Ok(None);
     };
     let rows = run.rows;
-    if rows.first <= latest
+    // Rows between the head and these would be missing.
+    if latest.checked_add(1) != Some(rows.first)
         || rows.last > head
         || StagingMarker::read(backend.begin_read()?.as_ref())? != Some(rows)
         || !run.is_part_of(chain)
