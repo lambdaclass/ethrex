@@ -863,7 +863,7 @@ impl PayloadBuildContext {
             .get_block_header_by_hash(payload.header.parent_hash)
             .map_err(|e| EvmError::DB(e.to_string()))?
             .ok_or_else(|| EvmError::DB("parent header not found".to_string()))?;
-        let vm_db = StoreVmDatabase::new_with_block_hash_cache(
+        let vm_db = StoreVmDatabase::new_with_unshared_state_view_and_block_hash_cache(
             storage.clone(),
             parent_header,
             block_hash_cache,

@@ -1070,12 +1070,41 @@ impl StoreVmDatabase {
     pub fn new_with_shared_state_and_block_hash_cache(
         store: Store,
         block_header: BlockHeader,
-        mut block_hash_cache: BTreeMap<BlockNumber, BlockHash>,
+        block_hash_cache: BTreeMap<BlockNumber, BlockHash>,
     ) -> Result<Self, EvmError> {
-        let Some(view) = store
+        let view = store
             .shared_state_view(block_header.state_root)
-            .map_err(|e| EvmError::DB(e.to_string()))?
-        else {
+            .map_err(|e| EvmError::DB(e.to_string()))?;
+        Self::with_view_and_block_hash_cache(store, block_header, block_hash_cache, view)
+    }
+
+    /// [`Self::new_with_block_hash_cache`] whose state reads all go through one pinned view of
+    /// its own (see [`Store::unshared_state_view`]).
+    ///
+    /// On EthrexDB a database without a view opens a snapshot for every account and slot it
+    /// reads, and fails once a checkpoint seals the state away. This opens one, and lets go of
+    /// the state with its last clone: unlike [`Store::state_view`], it leaves nothing pinned for
+    /// later readers.
+    pub fn new_with_unshared_state_view_and_block_hash_cache(
+        store: Store,
+        block_header: BlockHeader,
+        block_hash_cache: BTreeMap<BlockNumber, BlockHash>,
+    ) -> Result<Self, EvmError> {
+        let view = store
+            .unshared_state_view(block_header.state_root)
+            .map_err(|e| EvmError::DB(e.to_string()))?;
+        Self::with_view_and_block_hash_cache(store, block_header, block_hash_cache, view)
+    }
+
+    /// Without a view, falls back to [`Self::new_with_block_hash_cache`], which is also where a
+    /// missing state is reported.
+    fn with_view_and_block_hash_cache(
+        store: Store,
+        block_header: BlockHeader,
+        mut block_hash_cache: BTreeMap<BlockNumber, BlockHash>,
+        view: Option<StateView>,
+    ) -> Result<Self, EvmError> {
+        let Some(view) = view else {
             return Self::new_with_block_hash_cache(store, block_header, block_hash_cache);
         };
         let block_hash = block_header.hash();
