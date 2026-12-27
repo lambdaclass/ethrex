@@ -9309,45 +9309,63 @@ fn verify_indexed_segment_records(
         history_dir.clone(),
         MIN_VALUE_CACHE_BYTES,
     ));
+    // Bound the offline scan's sorting buffer independently of chain length.
+    // For capped doctor scans, preserve the existing all-or-nothing threshold.
+    const BATCH: usize = 16 * 1024;
     let mut refs: Vec<ValueLoc> = Vec::new();
     let mut total_live_bytes: u64 = 0;
+    let mut push = |loc: ValueLoc| -> Result<bool, StoreError> {
+        total_live_bytes = total_live_bytes
+            .saturating_add(SEGMENT_RECORD_HEADER_LEN as u64)
+            .saturating_add(loc.len as u64);
+        if max_total_bytes.is_some_and(|cap| total_live_bytes > cap) {
+            return Ok(false);
+        }
+        refs.push(loc);
+        if max_total_bytes.is_none() && refs.len() == BATCH {
+            verify_segment_batch(history_dir, info, context, &mut refs)?;
+        }
+        Ok(true)
+    };
 
     // Collect & validate every live cold segment reference from BOTH `mem` AND every
     // referenced immutable SST (which simultaneously verifies every SST's Bloom filter,
     // sparse index, and every data block's CRC32C checksum!).
     for tbl in &index.tables {
         for entry in tbl.mem.values() {
-            if let SstEntry::Segment(loc) = entry {
-                total_live_bytes = total_live_bytes
-                    .saturating_add(SEGMENT_RECORD_HEADER_LEN as u64)
-                    .saturating_add(loc.len as u64);
-                if max_total_bytes.is_some_and(|cap| total_live_bytes > cap) {
-                    return Ok(false);
-                }
-                refs.push(*loc);
+            if let SstEntry::Segment(loc) = entry
+                && !push(*loc)?
+            {
+                return Ok(false);
             }
         }
         for sst in &tbl.ssts {
             let mut it = sst_pool.iter_from(Arc::clone(sst), None, false)?;
             while let Some((_k, entry)) = it.next_entry()? {
-                if let SstEntry::Segment(loc) = entry {
-                    total_live_bytes = total_live_bytes
-                        .saturating_add(SEGMENT_RECORD_HEADER_LEN as u64)
-                        .saturating_add(loc.len as u64);
-                    if max_total_bytes.is_some_and(|cap| total_live_bytes > cap) {
-                        return Ok(false);
-                    }
-                    refs.push(loc);
+                if let SstEntry::Segment(loc) = entry
+                    && !push(loc)?
+                {
+                    return Ok(false);
                 }
             }
         }
     }
+    verify_segment_batch(history_dir, info, context, &mut refs)?;
+    Ok(true)
+}
+
+fn verify_segment_batch(
+    history_dir: &HistoryDirHandle,
+    info: &RecoveryInfo,
+    context: &str,
+    refs: &mut Vec<ValueLoc>,
+) -> Result<(), StoreError> {
     refs.sort_unstable_by_key(|loc| (loc.seg_id, loc.offset));
     refs.dedup();
 
     let mut cur_seg: Option<(u32, File)> = None;
     let mut rec_buf: Vec<u8> = Vec::new();
-    for loc in refs {
+    for loc in refs.drain(..) {
         let seg_file = match cur_seg {
             Some((sid, ref mut f)) if sid == loc.seg_id => f,
             _ => {
@@ -9436,7 +9454,7 @@ fn verify_indexed_segment_records(
             )));
         }
     }
-    Ok(true)
+    Ok(())
 }
 
 /// Validates complete staged checkpoint integrity BEFORE atomic publication:

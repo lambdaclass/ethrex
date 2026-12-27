@@ -96,7 +96,6 @@ fn check_layout(dir: &Path) -> Result<()> {
         "CURRENT",
         // A sequencer journal can hold blocks newer than the history tip.
         "ethrexdb.journal",
-        "rollup_store",
         ".ethrex_transition_in_progress",
         "ethrexdb.pivot_manifest",
         "ethrexdb.dat.prev",
@@ -122,7 +121,13 @@ fn check_layout(dir: &Path) -> Result<()> {
     }
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
-        if entry.file_name().to_str().is_some_and(allowed) {
+        let name = entry.file_name();
+        let bytes = name.as_encoded_bytes();
+        ensure!(
+            !bytes.starts_with(b"rollup_store") && !bytes.starts_with(b"checkpoint_batch_"),
+            "unsupported L2 artifact: {name:?}"
+        );
+        if name.to_str().is_some_and(allowed) {
             ensure!(
                 entry.file_type()?.is_file(),
                 "invalid database sidecar {:?}",
@@ -177,10 +182,7 @@ fn mount(dir: &Path) -> Result<(Store, Anchor, HistoryTip)> {
             state_root: format!("{:#x}", header.state_root),
         },
     };
-    let code = dir.join(ETHREXDB_CODE_FILENAME);
-    if code.try_exists()? {
-        ethrexdb::CodeSlab::open_read_only(&code, 4 * 1024 * 1024)?.scrub_all()?;
-    }
+    store.verify_snapshot_code_slab()?;
     let mut seen = std::collections::HashSet::new();
     ensure!(
         store.visit_inline_merkle_v2_accounts(&mut |_, account| {
@@ -326,8 +328,12 @@ fn file_digest(path: &Path) -> Result<[u8; 32]> {
 
 pub(super) fn local(source: &Path, destination: &Path, expected: &Trust) -> Result<()> {
     outside_source(source, destination)?;
-    let (guard, anchor, _) = mount(source)?;
-    expected.check_identity(&guard, &anchor)?;
+    let (guard, anchor, tip) = mount(source)?;
+    if expected.replay_tip_hash.is_some() {
+        expected.check(&guard, &anchor, &tip)?;
+    } else {
+        expected.check_identity(&guard, &anchor)?;
+    }
     stage(destination, expected, |dir| {
         let snapshot = dir.join(ETHREXDB_STATE_FILENAME);
         open(&source.join(ETHREXDB_STATE_FILENAME))?.snapshot_to_file(&snapshot)?;

@@ -7970,6 +7970,32 @@ impl Store {
         Ok(safe)
     }
 
+    /// Verify the managed CodeSlab on a locked offline snapshot, including
+    /// records beyond its durable prefix. Never create or repair a cache.
+    #[cfg(feature = "ethrexdb")]
+    pub fn verify_snapshot_code_slab(&self) -> Result<(), StoreError> {
+        if !self.is_read_only() {
+            return Err(StoreError::Custom(
+                "snapshot check requires a read-only store".into(),
+            ));
+        }
+        let path = self.db_path().join(crate::ETHREXDB_CODE_FILENAME);
+        let covered = crate::backend::ethrexdb_hybrid::verify_snapshot_code_floor(
+            self.backend.begin_read()?.as_ref(),
+            &path,
+        )?;
+        if !covered
+            && path
+                .try_exists()
+                .map_err(|e| StoreError::Custom(e.to_string()))?
+        {
+            ethrexdb::CodeSlab::open_read_only(&path, 4 * 1024 * 1024)
+                .and_then(|slab| slab.scrub_all())
+                .map_err(|e| StoreError::Custom(e.to_string()))?;
+        }
+        Ok(())
+    }
+
     /// Authenticate an offline snapshot's canonical links, including the persisted
     /// replay tail above the read-only state ceiling. Never expose it as live state.
     pub fn verify_snapshot_history(&self) -> Result<(BlockNumber, BlockHash), StoreError> {
@@ -8010,7 +8036,8 @@ impl Store {
             // above the read-only head. Historical bodies can be pruned.
             if number > 0 {
                 if let Some(bytes) = view.get(BODIES, &key)? {
-                    let body = BlockBodyRLP::from_bytes(bytes).to()?;
+                    let mut body = BlockBodyRLP::from_bytes(bytes).to()?;
+                    ethrex_common::types::normalize_legacy_withdrawals(&header, &mut body);
                     ethrex_common::types::validate_historical_block_body(
                         &header,
                         &body,

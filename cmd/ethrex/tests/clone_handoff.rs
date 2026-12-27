@@ -170,6 +170,26 @@ async fn handoff(seal: bool) {
         &tip_hash,
     ];
     let local = ["clone", "local", source.to_str().unwrap(), "direct"];
+    for marker in [
+        "ethrexdb.journal",
+        "rollup_store.sqlite-wal",
+        "checkpoint_batch_123",
+    ] {
+        let path = source.join(marker);
+        fs::write(&path, b"sequencer state").unwrap();
+        cli(cwd, &pack, false);
+        cli(cwd, &[local.as_slice(), &anchor].concat(), false);
+        cli(
+            cwd,
+            &[
+                &["clone", "verify-dir", source.to_str().unwrap()][..],
+                &anchor,
+            ]
+            .concat(),
+            false,
+        );
+        fs::remove_file(path).unwrap();
+    }
     let mut wrong_tip = anchor;
     wrong_tip[13] = &genesis_hash;
     cli(cwd, &[local.as_slice(), &wrong_tip].concat(), false);
@@ -182,6 +202,7 @@ async fn handoff(seal: bool) {
     let original_slab = fs::read(&slab).unwrap();
     assert!(original_slab.len() > 64);
     fs::write(&slab, &original_slab[..64]).unwrap();
+    assert!(Store::open_read_only(&source).is_err());
     cli(cwd, &pack, false);
     cli(cwd, &[local.as_slice(), &anchor].concat(), false);
     cli(
@@ -194,6 +215,43 @@ async fn handoff(seal: bool) {
         false,
     );
     fs::write(&slab, original_slab).unwrap();
+    // Substitute a valid same-sized slab. Ordinary mounts check extent and
+    // count; only the offline verification path needs the saved prefix digest.
+    {
+        use ethrex_storage::ethrexdb::{CodeSlab, H256 as DbHash};
+        let other = cwd.join("other.code");
+        let mut bytes = genesis
+            .alloc
+            .values()
+            .find(|a| !a.code.is_empty())
+            .unwrap()
+            .code
+            .to_vec();
+        bytes[0] ^= 1;
+        let replacement = CodeSlab::open_or_create(&other, 4096).unwrap();
+        replacement
+            .put(DbHash(ethrex_common::utils::keccak(&bytes).0), &bytes)
+            .unwrap();
+        replacement.sync_and_save_index().unwrap();
+        drop(replacement);
+        assert_eq!(
+            fs::metadata(&other).unwrap().len(),
+            fs::metadata(&slab).unwrap().len()
+        );
+        let saved = cwd.join("saved.code");
+        fs::rename(&slab, &saved).unwrap();
+        fs::rename(other, &slab).unwrap();
+        let cache = source.join("ethrexdb.code.cidx");
+        if cache.exists() {
+            fs::remove_file(cache).unwrap();
+        }
+        let ordinary = Store::open_read_only(&source).unwrap();
+        let err = ordinary.verify_snapshot_code_slab().unwrap_err();
+        assert!(err.to_string().contains("digest mismatch"), "{err}");
+        drop(ordinary);
+        cli(cwd, &pack, false);
+        fs::rename(saved, &slab).unwrap();
+    }
     assert!(!cwd.join("direct").exists());
     cli(cwd, &[local.as_slice(), &anchor].concat(), true);
     cli(cwd, &[local.as_slice(), &anchor].concat(), false);
@@ -543,12 +601,65 @@ async fn sealed_contract_storage_survives_pack_and_restore() {
             writer.get_storage_at(1, contract, slot).unwrap(),
             Some(U256::from(42))
         );
-        writer.flush_all_cfs().unwrap();
         writer.shutdown().await.unwrap();
         block
     };
     assert_ne!(block.header.state_root, parent.header.state_root);
-    let id = cli(cwd, &["clone", "pack-dir", "source", "objects"], true);
+    // Rewind the unsealed state-changing block, then compare a fresh import
+    // against replay from the identical, explicitly pinned history.
+    let chain_id = genesis.config.chain_id.to_string();
+    let genesis_hash = format!("{:#x}", parent.hash());
+    let root = format!("{:#x}", parent.header.state_root);
+    let tip = format!("{:#x}", block.hash());
+    for (name, retain) in [("rewound", false), ("replayed", true)] {
+        let mut args = vec![
+            "clone",
+            "local",
+            "source",
+            name,
+            "--genesis-file",
+            "genesis.json",
+            "--chain-id",
+            &chain_id,
+            "--genesis-hash",
+            &genesis_hash,
+            "--block-number",
+            "0",
+            "--block-hash",
+            &genesis_hash,
+            "--state-root",
+            &root,
+        ];
+        if retain {
+            args.extend(["--replay-tip-hash", &tip]);
+        }
+        cli(cwd, &args, true);
+        let mut store = Store::new(cwd.join(name), EngineType::EthrexDbPureRust).unwrap();
+        store.add_initial_state(genesis.clone()).await.unwrap();
+        let bc = Arc::new(Blockchain::default_with_store(store.clone()));
+        ethrex::initializers::regenerate_head_state(&store, &bc)
+            .await
+            .unwrap();
+        if !retain {
+            assert_eq!(store.get_latest_block_header().hash(), parent.hash());
+            assert_eq!(
+                store.get_storage_at(0, contract, slot).unwrap(),
+                Some(U256::from(9))
+            );
+            bc.add_block(block.clone()).unwrap();
+            apply_fork_choice_with_deep_reorg(&bc, block.hash(), H256::zero(), H256::zero())
+                .await
+                .unwrap();
+        }
+        assert_eq!(store.get_latest_block_header().hash(), block.hash());
+        assert_eq!(
+            store.get_storage_at(1, contract, slot).unwrap(),
+            Some(U256::from(42))
+        );
+        store.flush_all_cfs().unwrap();
+        store.shutdown().await.unwrap();
+    }
+    let id = cli(cwd, &["clone", "pack-dir", "replayed", "objects"], true);
     cli(
         cwd,
         &[

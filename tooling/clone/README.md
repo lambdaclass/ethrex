@@ -89,13 +89,17 @@ account code hash, the saved slab floor, page structure, native SSTs and
 indexed segment records without the diagnostic 256 MiB cap. It checks every
 canonical header and parent link back to genesis. For each stored non-genesis
 body it checks the transaction, ommer and withdrawal commitments. All replay
-bodies and those within the retained history range must be present. This requires complete
-canonical headers and can be expensive on long chains. It does not re-execute
-all historical bodies or independently validate every stored Merkle anchor.
+bodies and those within the retained history range must be present.
+This requires complete canonical headers and can be expensive on long chains.
+Clone does not re-execute all historical blocks, compare receipts to their
+roots, authenticate all history metadata, or independently validate every
+stored Merkle anchor. The full slab digest check runs during offline snapshot
+verification. Ordinary read-only mounts check the saved size and count floors.
 
 Use `--objects` and `--manifest` together for byte comparison against a
-trusted pack before starting a writer. This checks the exact sidecar set
-and every captured chunk of state and history. Without these options,
+trusted pack before starting a writer. This compares the managed sidecars
+and every captured chunk of state and history. Uncaptured cache files such
+as `.sflt`, `.lidx` and `.cidx` are outside this comparison. Without these options,
 verify-dir checks database integrity and the supplied trust inputs only.
 Neither mode establishes consensus finality. Use only trusted local captures.
 If a process is killed, check for leftover `.ethrex-clone-pack-*` or
