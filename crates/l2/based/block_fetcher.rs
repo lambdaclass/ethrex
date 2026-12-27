@@ -135,6 +135,9 @@ impl BlockFetcher {
 
             self.process_new_l1_blocks().await?;
             if self.last_sealed_batch().await? == last_l2_batch_number_known {
+                // A reorg or a lagging logs RPC may have hidden the commit
+                // behind the cursor. Retry from the bridge on the next tick.
+                self.last_l1_block_fetched = self.deployment_cursor;
                 return Err(BlockFetcherError::RetrievalError(
                     "L1 scan made no progress toward the committed batch".into(),
                 ));
@@ -1189,6 +1192,19 @@ mod tests {
         assert_eq!(logs_read_from, [1, 1, 1, 3, 3, 3, 5, 5]);
     }
 
+    #[tokio::test]
+    async fn retry_finds_a_commit_behind_the_scan_cursor() {
+        let mut h = harness().await;
+        let batches = committed_batches(&mut h, &[1]).await;
+        let l1 = l1_with(&h, &batches).await;
+        let mut node = new_node(&h, l1, FeeConfig::default()).await;
+        node.last_l1_block_fetched = 1.into();
+        assert!(node.do_fetch().await.is_err());
+        assert_eq!(node.last_l1_block_fetched, node.deployment_cursor);
+        node.do_fetch().await.unwrap();
+        assert_has(&node, &batches).await;
+    }
+
     #[cfg(feature = "ethrexdb")]
     #[tokio::test]
     async fn fresh_and_lagging_followers_catch_up_after_verification_prunes_parents() {
@@ -1228,7 +1244,7 @@ mod tests {
     #[cfg(feature = "ethrexdb")]
     #[tokio::test]
     async fn fetched_batch_keeps_the_journal_contiguous_for_the_next_leader() {
-        for committed in [1, 2] {
+        for (committed, journaled) in [(1, true), (2, true), (2, false)] {
             let mut h = harness().await;
             let batches = committed_batches(&mut h, &[3, 1, 1]).await;
             let l1 = l1_with(&h, batches.get(..committed).unwrap()).await;
@@ -1238,7 +1254,9 @@ mod tests {
             let journal = dir.path().join("ethrexdb.journal");
             let mut store = Store::new(dir.path(), EngineType::EthrexDbPureRust).unwrap();
             store.add_initial_state(h.genesis().clone()).await.unwrap();
-            store.attach_l2_journal(&journal, true).unwrap();
+            if journaled {
+                store.attach_l2_journal(&journal, true).unwrap();
+            }
             node.blockchain = Arc::new(Blockchain::new(
                 store.clone(),
                 node.blockchain.options.clone(),
@@ -1276,6 +1294,11 @@ mod tests {
             node.blockchain
                 .add_l2_block(next.clone(), FeeConfig::default())
                 .unwrap();
+            if !journaled {
+                assert_eq!(store.inline_merkle_v2_head_block().unwrap().1, next.hash());
+                store.shutdown().await.unwrap();
+                continue;
+            }
             store.journal_import(next).unwrap();
             drop(node);
             store.shutdown().await.unwrap();
