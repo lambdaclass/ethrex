@@ -947,3 +947,34 @@ async fn pure_database_passes_and_rejects_truncated_state() {
     std::fs::write(dir.path().join("ethrexdb.dat"), b"truncated").unwrap();
     assert!(ethrex_storage::integrity::check_history_read_only(dir.path(), &opts()).is_err());
 }
+
+#[cfg(feature = "ethrexdb")]
+#[tokio::test]
+async fn offline_check_rejects_corrupt_or_missing_contract_code() {
+    for remove in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let mut store =
+                Store::new(dir.path().to_str().unwrap(), EngineType::EthrexDbPureRust).unwrap();
+            store.add_initial_state(genesis()).await.unwrap();
+            store.shutdown().await.unwrap();
+        }
+        let check = || ethrex_storage::integrity::check_history_read_only(dir.path(), &opts());
+        assert_clean(&check().unwrap());
+        let index = dir.path().join("ethrexdb.code.cidx");
+        // A stale acceleration index is disposable. The read-only opener must
+        // recover from the records without repairing the file or masking damage.
+        std::fs::write(&index, b"stale index").unwrap();
+        assert_clean(&check().unwrap());
+        assert_eq!(std::fs::read(&index).unwrap(), b"stale index");
+        let slab = dir.path().join("ethrexdb.code");
+        if remove {
+            std::fs::remove_file(slab).unwrap();
+        } else {
+            let mut data = std::fs::read(&slab).unwrap();
+            *data.last_mut().unwrap() ^= 1;
+            std::fs::write(slab, data).unwrap();
+        }
+        assert!(check().is_err(), "accepted damaged code (missing={remove})");
+    }
+}

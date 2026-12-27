@@ -498,6 +498,10 @@ fn remove_pivot_recovery_files(
     fsync_dir(dir)
 }
 
+/// How long [`safe_remove_prev_state_backup`] waits for somebody else's lock.
+#[cfg(unix)]
+const PREV_STATE_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// Safely removes an orphaned or superseded `ethrexdb.dat.prev` backup only after proving it is a
 /// non-symlinked regular file (not an active same-process `LOCK` inode) and either matches
 /// `expected_self_inode` (our own live active state hard link whose `flock` is held by this
@@ -530,12 +534,19 @@ fn safe_remove_prev_state_backup(
         #[cfg(unix)]
         {
             use rustix::fs::{FlockOperation, flock};
-            flock(&f, FlockOperation::NonBlockingLockExclusive).map_err(|e| {
-                StoreError::Custom(format!(
-                    "refusing to remove actively locked file at previous state backup {}: {e}",
-                    prev_path.display()
-                ))
-            })?;
+            // Something may hold the lock for a moment: a read-only mount that inspects the
+            // datadir, or a process that is just being spawned and inherited our own descriptor.
+            // That must not fail the last step of a snap sync.
+            let started = std::time::Instant::now();
+            while let Err(e) = flock(&f, FlockOperation::NonBlockingLockExclusive) {
+                if e != rustix::io::Errno::WOULDBLOCK || started.elapsed() > PREV_STATE_LOCK_WAIT {
+                    return Err(StoreError::Custom(format!(
+                        "refusing to remove actively locked file at previous state backup {}: {e}",
+                        prev_path.display()
+                    )));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
         }
         if meta.len() >= 8 {
             use std::io::Read as _;
@@ -6265,13 +6276,23 @@ fn canonical_ancestor_above(
     mut hash: ethrex_common::H256,
     durable: u64,
 ) -> Result<Option<u64>, StoreError> {
+    // Rows above the head may be staged for a publication, and are not canonical.
+    let head = view
+        .get(
+            CHAIN_DATA,
+            &chain_data_key(ChainDataIndex::LatestBlockNumber),
+        )?
+        .map(decode_block_number)
+        .transpose()?;
     while number > durable {
-        let canonical = view
-            .get(CANONICAL_BLOCK_HASHES, &number.to_le_bytes())?
-            .map(|bytes| ethrex_common::H256::decode(&bytes))
-            .transpose()?;
-        if canonical == Some(hash) {
-            return Ok(Some(number));
+        if head.is_some_and(|head| number <= head) {
+            let canonical = view
+                .get(CANONICAL_BLOCK_HASHES, &number.to_le_bytes())?
+                .map(|bytes| ethrex_common::H256::decode(&bytes))
+                .transpose()?;
+            if canonical == Some(hash) {
+                return Ok(Some(number));
+            }
         }
         let Some(header_bytes) = view.get(HEADERS, &hash.encode_to_vec())? else {
             return Ok(None);
@@ -14396,6 +14417,37 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
             })
             .collect()
     }
+    fn rewind_l2_journal(
+        &self,
+        header: &ethrex_common::types::BlockHeader,
+        apply: bool,
+    ) -> Result<(), StoreError> {
+        let _branch = self.v2_branch_lock.lock_unless_held()?;
+        let store = self.state_store();
+        let target = BlockId {
+            number: header.number,
+            hash: H256(header.hash().0),
+            state_root: H256(header.state_root.0),
+        };
+        self.check_rollback_keeps_checkpoint_target(header.number, header.hash())?;
+        let journal = store
+            .block_journal()
+            .ok_or_else(|| StoreError::Custom("missing L2 journal".into()))?;
+        journal
+            .validate_rollback_target(target)
+            .map_err(map_db_err)?;
+        if apply {
+            // The adapter validates the native ring first, then syncs a rollback record
+            // before it removes any overlays. Repeating the same target is idempotent.
+            store.rollback_l2_to_block(target).map_err(map_db_err)?;
+            *self
+                .last_journaled
+                .lock()
+                .map_err(|_| StoreError::LockError)? = None;
+        }
+        Ok(())
+    }
+
     fn l2_journal_enabled(&self) -> bool {
         self.state_store().block_journal().is_some()
     }
@@ -14775,6 +14827,46 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
             slab.scrub_all().map_err(map_db_err)?;
         }
         Ok(())
+    }
+
+    fn verify_live_account_code(&self) -> Result<(), StoreError> {
+        let existing_store = self.state_store();
+        let mut seen = std::collections::HashSet::new();
+        // A structurally valid slab can still lack code referenced by a live account.
+        // Read through the normal fallback for contracts stored in chain history.
+        let snapshot = existing_store
+            .database()
+            .begin_read(At::Head)
+            .map_err(map_db_err)?;
+        let view = self.begin_read()?;
+        let mut failure = None;
+        snapshot
+            .visit_live_accounts(|account, state| {
+                if failure.is_none()
+                    && state.code_hash != ethrexdb::EMPTY_KECCAK_HASH
+                    && seen.insert(state.code_hash.0)
+                {
+                    let hash = ethrex_common::H256(state.code_hash.0);
+                    failure = (|| {
+                        let raw = view.get(ACCOUNT_CODES, hash.as_bytes())?.ok_or_else(|| {
+                            StoreError::Custom(format!(
+                                "account {account:?} missing code {hash:#x}"
+                            ))
+                        })?;
+                        let code = crate::store::decode_code_slice(&hash, &raw)?;
+                        if ethrex_crypto::keccak::keccak_hash(code.code()) != hash.0 {
+                            return Err(StoreError::Custom(format!(
+                                "invalid bytecode for {hash:#x}"
+                            )));
+                        }
+                        Ok(())
+                    })()
+                    .err();
+                }
+                Ok(())
+            })
+            .map_err(map_db_err)?;
+        failure.map_or(Ok(()), Err)
     }
 
     fn rollback_pending_pivot_installation(&self) -> Result<(), StoreError> {
@@ -22708,6 +22800,28 @@ mod tests {
             .expect("typed reads supported")
             .expect("read updated slot");
         assert_eq!(got_slot, Some(new_slot_val));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn removing_the_previous_state_waits_for_a_short_lock_only() {
+        use rustix::fs::{FlockOperation, flock};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ethrexdb.dat.prev");
+        std::fs::write(&path, [0u8; 64]).unwrap();
+        let holder = std::fs::File::open(&path).unwrap();
+        flock(&holder, FlockOperation::LockShared).unwrap();
+        safe_remove_prev_state_backup(&path, None).unwrap_err();
+        assert!(path.exists());
+
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(PREV_STATE_LOCK_WAIT / 5);
+            drop(holder);
+        });
+        safe_remove_prev_state_backup(&path, None).unwrap();
+        assert!(!path.exists());
+        release.join().unwrap();
     }
 
     #[test]

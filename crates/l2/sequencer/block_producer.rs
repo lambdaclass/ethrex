@@ -36,11 +36,12 @@ use spawned_concurrency::{
 use tracing::{debug, error, info, warn};
 
 use crate::{BlockProducerConfig, SequencerConfig};
-use ethrex_l2_common::sequencer_state::{SequencerState, SequencerStatus};
+use ethrex_l2_common::sequencer_state::SequencerState;
 
 use std::str::FromStr;
 
-use super::{errors::BlockProducerError, speculative_block::SpeculativeBlock};
+use super::errors::BlockProducerError;
+use ethrex_storage::speculative_block::SpeculativeBlock;
 
 use ethrex_metrics::metrics;
 #[cfg(feature = "metrics")]
@@ -81,6 +82,8 @@ pub struct BlockProducer {
 enum PublicationStep {
     AccountUpdates,
     Journal,
+    RejectedAppend,
+    LostSyncAck,
     ForkChoice,
     Acknowledgement,
 }
@@ -151,6 +154,10 @@ impl BlockProducer {
     }
 
     pub async fn produce_block(&mut self) -> Result<(), BlockProducerError> {
+        let _publication = self.store.lock_l2_publication().await?;
+        if !self.sequencer_state.can_produce() {
+            return Ok(());
+        }
         let version = 3;
         let head_header = {
             let current_block_number = self.store.get_latest_block_number()?;
@@ -252,11 +259,10 @@ impl BlockProducer {
             .l2_journal_enabled()
             .then(|| ethrex_rlp::encode::RLPEncode::encode_to_vec(&block));
         let v2_gen_before = self.store.inline_merkle_v2_generation();
+        // Arm before the commit, since the history write can fail after native execution.
+        let speculative_block = SpeculativeBlock::new(&self.store, v2_gen_before, &block_header);
         self.blockchain
             .apply_and_store_block(block, &account_updates, execution_result)?;
-
-        // Until the block is canonical it has to be taken back if anything fails.
-        let speculative_block = SpeculativeBlock::new(&self.store, v2_gen_before, &block_header);
         // The next block is scheduled `block_time_ms` after this one is stored, so
         // the real block period is the build and store time plus the block time.
         // Throughput is measured against that interval, not the configured one.
@@ -334,6 +340,17 @@ impl BlockProducer {
         self.fail_before(PublicationStep::Journal)?;
         // Sync after the rollup metadata, before publishing or acknowledging this head.
         if let Some(payload) = journal_payload {
+            #[cfg(test)]
+            {
+                use ethrexdb::block_journal::fault_hooks::{JournalFault, arm_fault};
+                match self.failing_step {
+                    Some(PublicationStep::RejectedAppend) => {
+                        arm_fault(JournalFault::FailWritePartial)
+                    }
+                    Some(PublicationStep::LostSyncAck) => arm_fault(JournalFault::FailSyncAppend),
+                    _ => {}
+                }
+            }
             self.store.append_l2_journal(header, &payload)?;
         }
 
@@ -443,11 +460,14 @@ impl BlockProducer {
         _msg: block_producer_protocol::Produce,
         ctx: &Context<Self>,
     ) {
-        if let SequencerStatus::Sequencing = self.sequencer_state.status() {
-            let _ = self
-                .produce_block()
-                .await
-                .inspect_err(|e| error!("Block Producer Error: {e}"));
+        if self.sequencer_state.can_produce()
+            && let Err(err) = self.produce_block().await
+        {
+            error!("Block Producer Error: {err}");
+            if self.store.l2_publication_stopped().await {
+                ctx.stop();
+                return;
+            }
         }
         send_after(
             Duration::from_millis(self.block_time_ms),
@@ -512,7 +532,7 @@ mod tests {
             store,
             rollup_store,
             blockchain,
-            SequencerStatus::Sequencing.into(),
+            ethrex_l2_common::sequencer_state::SequencerStatus::Sequencing.into(),
             Address::zero(),
             30_000_000,
             None,
@@ -580,6 +600,195 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn rejected_append_can_retry_but_lost_sync_ack_requires_replay() {
+        let h = harness().await;
+        let dir = tempfile::tempdir().unwrap();
+        let journal = dir.path().join("ethrexdb.journal");
+        let mut node = producer(&h, dir.path()).await;
+        node.store.attach_l2_journal(&journal, true).unwrap();
+        node.failing_step = Some(PublicationStep::RejectedAppend);
+        assert!(
+            produce(&mut node)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("partial write fault")
+        );
+        node.failing_step = None;
+        produce(&mut node).await.unwrap();
+        node.failing_step = Some(PublicationStep::LostSyncAck);
+        assert!(produce(&mut node).await.is_err());
+        assert!(node.store.lock_l2_publication().await.is_err());
+        node.store.shutdown().await.unwrap();
+        drop(node);
+        let mut node = producer(&h, dir.path()).await;
+        let pending = node.store.attach_l2_journal(&journal, false).unwrap();
+        assert_eq!(pending.len(), 2);
+        for block in pending {
+            let hash = block.hash();
+            node.blockchain
+                .add_l2_block(block, Default::default())
+                .unwrap();
+            apply_fork_choice(&node.store, hash, hash, hash, None)
+                .await
+                .unwrap();
+        }
+        produce(&mut node).await.unwrap();
+        assert_eq!(node.store.get_latest_block_number().unwrap(), 3);
+    }
+
+    #[tokio::test]
+    async fn persistent_leader_follows_a_competing_peer_and_produces_again() {
+        use crate::sequencer::state_updater::tests::change_leader;
+        use ethrex_l2_common::sequencer_state::TrustedSequencer;
+        use ethrex_p2p::rlpx::l2::{block_importer::L2BlockImporter, messages::NewBlock};
+        let mut h = harness().await;
+        h.build_blocks(1).await;
+        let other = h.store().get_block_by_number(1).await.unwrap().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let journal = dir.path().join("ethrexdb.journal");
+        let mut node = producer(&h, dir.path()).await;
+        node.rollup_store =
+            StoreRollup::new(&dir.path().join("rollup"), EngineTypeRollup::SQL).unwrap();
+        node.rollup_store.init().await.unwrap();
+        let store = node.store.clone();
+        let sql = node.rollup_store.clone();
+        let state = node.sequencer_state.clone();
+        store.attach_l2_journal(&journal, true).unwrap();
+        produce(&mut node).await.unwrap();
+        let abandoned = store.get_block_header(1).unwrap().unwrap();
+        assert_ne!(abandoned.hash(), other.hash());
+        let batch = |header: &BlockHeader| ethrex_common::types::batch::Batch {
+            number: 1,
+            first_block: 1,
+            last_block: 1,
+            last_block_hash: Some(header.hash()),
+            state_root: header.state_root,
+            ..Default::default()
+        };
+        sql.seal_batch(batch(&abandoned)).await.unwrap();
+        change_leader(&store, &sql, &state, node.blockchain.clone(), 0, false)
+            .await
+            .unwrap();
+        assert!(!state.can_produce());
+        assert_eq!(sql.get_batch_number().await.unwrap(), Some(0));
+        assert_eq!(store.get_latest_block_number().unwrap(), 0);
+        let signer = Address::repeat_byte(5);
+        let importer = L2BlockImporter::new(state.clone(), TrustedSequencer::new(Some(signer)));
+        importer
+            .submit(
+                0,
+                NewBlock {
+                    block: Arc::new(other.clone()),
+                    fee_config: Default::default(),
+                    signature: Default::default(),
+                },
+                signer,
+            )
+            .unwrap();
+        use ethrexdb::block_journal::fault_hooks::{JournalFault, arm_fault};
+        arm_fault(JournalFault::FailWritePartial);
+        assert!(
+            importer
+                .import_ready_blocks(&store, &node.blockchain, &sql)
+                .await
+                .is_err()
+        );
+        assert!(importer.is_queued(1));
+        assert_eq!(store.inline_merkle_v2_head_block().unwrap().0, 0);
+        importer
+            .import_ready_blocks(&store, &node.blockchain, &sql)
+            .await
+            .unwrap();
+        assert_eq!(
+            store.get_canonical_block_hash_sync(1).unwrap(),
+            Some(other.hash())
+        );
+        let receipts = store.get_receipts_for_block(&other.hash()).await.unwrap();
+        assert_eq!(receipts.len(), 1);
+        sql.seal_batch(batch(&other.header)).await.unwrap();
+        change_leader(&store, &sql, &state, node.blockchain.clone(), 1, true)
+            .await
+            .unwrap();
+        assert!(state.can_produce());
+        produce(&mut node).await.unwrap();
+        let tip = store.get_block_header(2).unwrap().unwrap();
+        assert_eq!(tip.parent_hash, other.hash());
+        // The sealed native floor must reject a later attempt to discard SQL batch 1.
+        store
+            .checkpoint_inline_merkle_v2_through(other.hash())
+            .unwrap();
+        let err = change_leader(&store, &sql, &state, node.blockchain.clone(), 0, false)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("resync"), "{err}");
+        assert!(store.l2_publication_stopped().await);
+        assert_eq!(sql.get_batch_number().await.unwrap(), Some(1));
+        assert!(store.pending_l2_rewind().unwrap().is_none());
+        drop(node);
+        store.shutdown().await.unwrap();
+        drop(store);
+        let mut store = Store::new(dir.path(), EngineType::EthrexDbPureRust).unwrap();
+        store.add_initial_state(h.genesis().clone()).await.unwrap();
+        let pending = store.attach_l2_journal(&journal, false).unwrap();
+        assert_eq!(pending.last().unwrap().hash(), tip.hash());
+        assert_eq!(
+            store.get_receipts_for_block(&other.hash()).await.unwrap(),
+            receipts
+        );
+    }
+
+    #[tokio::test]
+    async fn successful_rewind_does_not_stop_concurrent_publishers() {
+        let h = harness().await;
+        let dir = tempfile::tempdir().unwrap();
+        let node = producer(&h, dir.path()).await;
+        let store = node.store.clone();
+        let guard = store.lock_l2_publication().await.unwrap();
+        store
+            .begin_l2_rewind(0, &store.get_block_header(0).unwrap().unwrap())
+            .unwrap();
+        let other = store.clone();
+        let waiter = tokio::spawn(async move { other.l2_publication_stopped().await });
+        tokio::task::yield_now().await;
+        assert!(!waiter.is_finished());
+        store.complete_l2_rewind().unwrap();
+        drop(guard);
+        assert!(!waiter.await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn failed_rollback_sync_keeps_the_intent_until_reopen() {
+        use ethrexdb::block_journal::fault_hooks::{JournalFault, arm_fault};
+        let h = harness().await;
+        let dir = tempfile::tempdir().unwrap();
+        let journal = dir.path().join("ethrexdb.journal");
+        let mut node = producer(&h, dir.path()).await;
+        node.store.attach_l2_journal(&journal, true).unwrap();
+        produce(&mut node).await.unwrap();
+        let genesis = node.store.get_block_header(0).unwrap().unwrap();
+        arm_fault(JournalFault::FailSyncRollback);
+        assert!(node.store.begin_l2_rewind(0, &genesis).is_err());
+        assert_eq!(node.store.get_latest_block_number().unwrap(), 1);
+        assert!(node.store.l2_recovery_required());
+        drop(node);
+        let mut node = producer(&h, dir.path()).await;
+        assert_eq!(
+            node.store.pending_l2_rewind().unwrap(),
+            Some((0, genesis.hash(), true))
+        );
+        node.store
+            .forkchoice_update(vec![], 0, genesis.hash(), Some(0), Some(0))
+            .await
+            .unwrap();
+        node.store.attach_l2_journal(&journal, false).unwrap();
+        node.store.apply_l2_rewind(&genesis).unwrap();
+        node.store.complete_l2_rewind().unwrap();
+        produce(&mut node).await.unwrap();
+        assert_eq!(node.store.get_latest_block_number().unwrap(), 1);
     }
 
     /// The journal keeps the published blocks and never brings the other one back.

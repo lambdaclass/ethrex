@@ -156,6 +156,39 @@ pub fn resolve_aligned_network(network: &str) -> Network {
     }
 }
 
+/// A peer batch may have no recorded hash, and even a matching state root
+/// does not identify its branch. Check the canonical header against L1.
+pub(crate) async fn matches_commitment<E>(
+    store: &Store,
+    sql: &StoreRollup,
+    commitment: ethrex_l2_sdk::LastCommittedBatch,
+) -> Result<bool, E>
+where
+    E: From<StoreError> + From<RollupStoreError>,
+{
+    let n = commitment.number;
+    let Some(number) = sql
+        .get_block_numbers_by_batch(n)
+        .await?
+        .and_then(|v| v.last().copied())
+    else {
+        return Ok(false);
+    };
+    let Some(header) = store.get_block_header(number)? else {
+        return Ok(false);
+    };
+    if n == 0 {
+        return Ok(number == 0 && header.state_root == commitment.state_root);
+    }
+    Ok(header.hash() == commitment.last_block_hash
+        && header.state_root == commitment.state_root
+        && sql.get_state_root_by_batch(n).await? == Some(commitment.state_root)
+        && sql
+            .get_last_block_hash_by_batch(n)
+            .await?
+            .is_none_or(|h| h == commitment.last_block_hash))
+}
+
 pub async fn node_is_up_to_date<E>(
     eth_client: &EthClient,
     on_chain_proposer_address: Address,

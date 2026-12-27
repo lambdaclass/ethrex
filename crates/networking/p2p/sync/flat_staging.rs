@@ -49,8 +49,9 @@ use ethrex_trie::node::{BranchNode, ExtensionNode, LeafNode, Node};
 use ethrex_trie::{Nibbles, NodeHash};
 use rayon::prelude::*;
 use sha2::{Digest, Sha256};
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
+use crate::snap::stall_probe::Wait;
 use crate::sync::SyncError;
 use crate::sync::verified_roots::VerifiedStorageRoots;
 
@@ -1248,16 +1249,38 @@ impl Drop for WriterFdLease {
 #[derive(Debug)]
 struct PendingSyncFile {
     file: File,
+    /// Linux reports a failed writeback once per descriptor, so a second sync would succeed although
+    /// data is missing, and a manifest naming this file would become durable. Held during a sync, so
+    /// that nobody else syncs between the failure and its record here.
+    sync_failed: Mutex<bool>,
     _lease: Option<WriterFdLease>,
 }
 
 impl PendingSyncFile {
     fn new_unleased(file: File) -> Self {
-        Self { file, _lease: None }
+        Self {
+            file,
+            sync_failed: Mutex::new(false),
+            _lease: None,
+        }
     }
 
+    /// Syncs the file. Once that failed, it fails for good.
     fn sync_data(&self) -> std::io::Result<()> {
-        self.file.sync_data()
+        self.sync_with(File::sync_data)
+    }
+
+    fn sync_with(&self, sync: impl FnOnce(&File) -> std::io::Result<()>) -> std::io::Result<()> {
+        let mut failed = self
+            .sync_failed
+            .lock()
+            .map_err(|_| std::io::Error::other("an earlier sync of this file panicked"))?;
+        if *failed {
+            return Err(std::io::Error::other("an earlier sync of this file failed"));
+        }
+        let result = sync(&self.file);
+        *failed = result.is_err();
+        result
     }
 }
 
@@ -1403,6 +1426,9 @@ static NEXT_STAGING_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Thread-safe, 16-shard sorted flat-state staging store for EthrexDB Snap/1 sync.
 pub struct SnapFlatStaging {
+    /// Lets background builders behave as if the file descriptors only sufficed for this many runs.
+    #[cfg(all(test, feature = "ethrexdb"))]
+    pub(crate) max_runs_by_descriptors: AtomicUsize,
     instance_id: u64,
     root_dir: PathBuf,
     account_shards: [RwLock<AccountShard>; SHARD_COUNT],
@@ -1426,12 +1452,10 @@ pub struct SnapFlatStaging {
     /// tombstone, or replacement clear). Allows [`StreamingV6BulkCoordinator`] to verify whether
     /// a pre-built byte-shard is still exact at finalization and rebuild ONLY mutated shards.
     byte_shard_gen: [AtomicU64; 256],
-    /// Independent per-top-nibble-shard seqlock epochs tracking physical account and storage
-    /// overlay-to-run transitions (odd while an overlay flush is in flight outside the shard write
-    /// lock, even when quiescent). Separate account and storage epochs prevent concurrent account +
-    /// storage flushes from cancelling parity.
+    /// Per-top-nibble-shard epoch tracking account overlay-to-run transitions (odd while an account
+    /// overlay flush is in flight outside the shard write lock, even when quiescent). Storage needs
+    /// no counterpart: in-flight storage entries stay visible in `StorageShard::flushing_overlay`.
     acct_phys_epoch: [AtomicU64; SHARD_COUNT],
-    stor_phys_epoch: [AtomicU64; SHARD_COUNT],
 }
 
 fn io_err(msg: impl Into<String>) -> SyncError {
@@ -1616,6 +1640,8 @@ impl SnapFlatStaging {
             .map_err(|_| SyncError::FlatStatePoisoned)?;
 
         Ok(Self {
+            #[cfg(all(test, feature = "ethrexdb"))]
+            max_runs_by_descriptors: AtomicUsize::new(usize::MAX),
             instance_id: NEXT_STAGING_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
             root_dir,
             account_shards,
@@ -1628,7 +1654,6 @@ impl SnapFlatStaging {
             retired_committed_files: Mutex::new(Vec::new()),
             byte_shard_gen: std::array::from_fn(|_| AtomicU64::new(0)),
             acct_phys_epoch: std::array::from_fn(|_| AtomicU64::new(0)),
-            stor_phys_epoch: std::array::from_fn(|_| AtomicU64::new(0)),
         })
     }
 
@@ -1786,6 +1811,8 @@ impl SnapFlatStaging {
             .map_err(|_| SyncError::FlatStatePoisoned)?;
 
         Ok(Some(Self {
+            #[cfg(all(test, feature = "ethrexdb"))]
+            max_runs_by_descriptors: AtomicUsize::new(usize::MAX),
             instance_id: NEXT_STAGING_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
             root_dir,
             account_shards,
@@ -1798,7 +1825,6 @@ impl SnapFlatStaging {
             retired_committed_files: Mutex::new(Vec::new()),
             byte_shard_gen: std::array::from_fn(|_| AtomicU64::new(0)),
             acct_phys_epoch: std::array::from_fn(|_| AtomicU64::new(0)),
-            stor_phys_epoch: std::array::from_fn(|_| AtomicU64::new(0)),
         }))
     }
 
@@ -1865,49 +1891,65 @@ impl SnapFlatStaging {
             .map_or(1, |epoch| epoch.load(Ordering::SeqCst))
     }
 
-    /// Current physical storage overlay-transition epoch for `top_shard` (`0..16`). Even = quiescent;
-    /// odd = storage overlay flush in flight.
-    #[inline]
-    fn stor_phys_epoch(&self, top_shard: usize) -> u64 {
-        self.stor_phys_epoch
-            .get(top_shard)
-            .map_or(1, |epoch| epoch.load(Ordering::SeqCst))
-    }
-
-    /// Returns `true` if `top_shard` (`0..16`) currently holds any unflushed account or storage
-    /// overlay entries (which read-only bulk cursors with `overlay_known_empty = true` do not scan).
-    fn top_shard_has_pending_overlay(&self, top_shard: usize) -> bool {
-        let acct_dirty = self
+    /// Returns `true` if any account or storage mutation under `byte_shard` has not reached a
+    /// published run yet (read-only bulk cursors with `overlay_known_empty = true` do not scan
+    /// overlays). Pending writes to sibling byte-shards of the same top-nibble shard are ignored.
+    ///
+    /// Together with an unchanged [`Self::byte_shard_gen`] sampled before this call and after a
+    /// build, a `false` result proves that the build saw every mutation of `byte_shard`: no entry
+    /// was waiting when it started, and a later one would have advanced the generation.
+    fn byte_shard_has_pending_overlay(&self, byte_shard: u8) -> bool {
+        let top_shard = usize::from(byte_shard >> 4);
+        let (lo, hi) = byte_shard_key_range(byte_shard);
+        // The epoch turns odd under the same write lock that empties the overlay, so both must be
+        // read under one read guard.
+        let acct_pending = self
             .account_shard(top_shard)
             .ok()
             .and_then(|l| l.read().ok())
-            .is_none_or(|g| !g.overlay.is_empty());
-        if acct_dirty {
+            .is_none_or(|g| {
+                !self.acct_phys_epoch(top_shard).is_multiple_of(2)
+                    || g.overlay.range(lo..=hi).next().is_some()
+            });
+        if acct_pending {
             return true;
         }
         self.storage_shard(top_shard)
             .ok()
             .and_then(|l| l.read().ok())
-            .is_none_or(|g| !g.overlay.is_empty() || g.flushing_overlay.is_some())
+            .is_none_or(|g| {
+                let slot_lo = (lo, H256::zero());
+                let slot_hi = (hi, H256::repeat_byte(0xff));
+                g.overlay.range(slot_lo..=slot_hi).next().is_some()
+                    || g.flushing_overlay.as_ref().is_some_and(|entries| {
+                        let first = entries.partition_point(|&(key, _)| key < slot_lo);
+                        entries.get(first).is_some_and(|&(key, _)| key <= slot_hi)
+                    })
+            })
     }
 
-    /// Maximum total open runs (`account_runs + storage_runs`) across any single top-nibble shard.
-    fn max_combined_runs_in_any_shard(&self) -> usize {
-        let mut max_combined = 0usize;
-        for shard in 0..SHARD_COUNT {
-            let a = self
-                .account_shard(shard)
-                .ok()
-                .and_then(|l| l.read().ok())
-                .map_or(MAX_INGEST_RUNS_PER_SHARD, |g| g.runs.len());
-            let s = self
-                .storage_shard(shard)
-                .ok()
-                .and_then(|l| l.read().ok())
-                .map_or(MAX_INGEST_RUNS_PER_SHARD, |g| g.runs.len());
-            max_combined = max_combined.max(a.saturating_add(s));
-        }
-        max_combined.max(1)
+    /// Number of `(account, storage)` runs whose key range overlaps `byte_shard`, i.e. the files a
+    /// bulk worker opens to build it.
+    fn overlapping_run_counts(&self, byte_shard: u8) -> Result<(usize, usize), SyncError> {
+        let top_shard = usize::from(byte_shard >> 4);
+        let (lo, hi) = byte_shard_key_range(byte_shard);
+        let accounts = self
+            .account_shard(top_shard)?
+            .read()
+            .map_err(|_| SyncError::FlatStatePoisoned)?
+            .runs
+            .iter()
+            .filter(|r| r.max_key >= lo && r.min_key <= hi)
+            .count();
+        let storage = self
+            .storage_shard(top_shard)?
+            .read()
+            .map_err(|_| SyncError::FlatStatePoisoned)?
+            .runs
+            .iter()
+            .filter(|r| r.max_account >= lo && r.min_account <= hi)
+            .count();
+        Ok((accounts, storage))
     }
 
     #[inline]
@@ -1953,6 +1995,12 @@ impl SnapFlatStaging {
     }
 
     #[inline]
+    /// Blocks every write to the storage of `shard` until dropped.
+    #[cfg(all(test, feature = "ethrexdb"))]
+    pub(crate) fn hold_storage_writes(&self, shard: usize) -> std::sync::MutexGuard<'_, ()> {
+        self.storage_io_lock(shard).unwrap().lock().unwrap()
+    }
+
     fn storage_io_lock(&self, shard: usize) -> Result<&Mutex<()>, SyncError> {
         self.storage_io_locks
             .get(shard)
@@ -1981,9 +2029,8 @@ impl SnapFlatStaging {
         F: FnOnce(&SnapFlatStaging) -> Result<T, SyncError> + Send + 'static,
         T: Send + 'static,
     {
-        let barrier =
-            crate::sync::snap_cycle_barrier(self.root_dir.parent().unwrap_or(&self.root_dir));
-        let cycle_guard = barrier.read_owned().await;
+        let cycle_guard =
+            crate::sync::snap_cycle_read(self.root_dir.parent().unwrap_or(&self.root_dir)).await;
         let staging = self.clone();
         tokio::task::spawn_blocking(move || {
             let _guard = cycle_guard;
@@ -2017,6 +2064,7 @@ impl SnapFlatStaging {
     /// Flushes storage overlays BEFORE account overlays, durably fsyncs every unsynced active
     /// segment and shard directory in parallel, and only then atomically installs `manifest.bin`
     /// so a crash never observes verified roots pointing at unsynced segments.
+    #[cfg(test)]
     pub fn commit_manifest(
         &self,
         genesis_hash: H256,
@@ -2025,6 +2073,30 @@ impl SnapFlatStaging {
         pivot_hash: H256,
         pivot_state_root: H256,
         verified_storage_roots: &VerifiedStorageRoots,
+    ) -> Result<(), SyncError> {
+        self.commit_manifest_if(
+            genesis_hash,
+            accounts_complete,
+            pivot_number,
+            pivot_hash,
+            pivot_state_root,
+            verified_storage_roots,
+            || Ok(()),
+        )
+    }
+
+    /// [`Self::commit_manifest`], but keeps the previous manifest if `usable` fails right before
+    /// the new one would replace it, or if a file that the new one names is gone by then.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn commit_manifest_if(
+        &self,
+        genesis_hash: H256,
+        accounts_complete: bool,
+        pivot_number: u64,
+        pivot_hash: H256,
+        pivot_state_root: H256,
+        verified_storage_roots: &VerifiedStorageRoots,
+        usable: impl FnOnce() -> Result<(), SyncError>,
     ) -> Result<(), SyncError> {
         let _manifest_guard = self
             .manifest_lock
@@ -2308,6 +2380,11 @@ impl SnapFlatStaging {
         f.sync_data()
             .map_err(|e| io_err(format!("fsync manifest tmp: {e}")))?;
         drop(f);
+        for path in &active_paths {
+            fs::metadata(path)
+                .map_err(|e| io_err(format!("manifest names {}: {e}", path.display())))?;
+        }
+        usable()?;
         fs::rename(&tmp, &dst).map_err(|e| io_err(format!("rename manifest: {e}")))?;
         sync_dir(&self.root_dir)?;
         drop(_manifest_fd_guard);
@@ -2946,10 +3023,12 @@ impl SnapFlatStaging {
                 *word |= 1u64 << (b & 63);
             }
         }
+        let wait = Wait::ShardLock.start();
         let _io_guard = self
             .storage_io_lock(shard)?
             .lock()
             .map_err(|_| SyncError::FlatStatePoisoned)?;
+        drop(wait);
         // Flush any pending overlay entries (e.g. healing tombstones from deleted/cleared slots)
         // FIRST so they receive a strictly lower `seq` than this bulk run and can NEVER shadow
         // newly downloaded storage values.
@@ -2969,12 +3048,14 @@ impl SnapFlatStaging {
 
         let fd_guard = self.reserve_fds(true, shard, 1, 1)?;
         let dir = storage_shard_dir(&self.root_dir, shard);
+        let wait = Wait::ShardWrite.start();
         let mut meta = write_storage_run_file(
             &dir,
             file_id,
             seq,
             entries.into_iter().map(|(a, s, v)| (a, s, Some(v))),
         )?;
+        drop(wait);
         let runs_len = {
             let mut guard = self
                 .storage_shard(shard)?
@@ -3671,9 +3752,6 @@ impl SnapFlatStaging {
                     self.bump_byte_shard_gen(shard_hi | off);
                 }
             }
-            if let Some(ep) = self.stor_phys_epoch.get(shard) {
-                ep.fetch_add(2, Ordering::SeqCst);
-            }
             guard.runs.len()
         };
 
@@ -3862,22 +3940,8 @@ impl SnapFlatStaging {
             let seq = guard.next_seq;
             guard.next_file_id = guard.next_file_id.saturating_add(1);
             guard.next_seq = guard.next_seq.saturating_add(1);
-            if let Some(ep) = self.stor_phys_epoch.get(shard) {
-                ep.fetch_add(1, Ordering::SeqCst);
-            }
             (flushing, file_id, seq)
         };
-        struct StorPhysEpochGuard<'a>(&'a [AtomicU64; SHARD_COUNT], usize, bool);
-        impl Drop for StorPhysEpochGuard<'_> {
-            fn drop(&mut self) {
-                if !self.2
-                    && let Some(ep) = self.0.get(self.1)
-                {
-                    ep.fetch_add(1, Ordering::SeqCst);
-                }
-            }
-        }
-        let mut phys_guard = StorPhysEpochGuard(&self.stor_phys_epoch, shard, false);
         let dir = storage_shard_dir(&self.root_dir, shard);
         let mut meta = match write_storage_run_file(
             &dir,
@@ -3894,10 +3958,6 @@ impl SnapFlatStaging {
                     for &((a, s), v) in flushing.iter() {
                         guard.overlay.entry((a, s)).or_insert(v);
                     }
-                    if let Some(ep) = self.stor_phys_epoch.get(shard) {
-                        ep.fetch_add(1, Ordering::SeqCst);
-                        phys_guard.2 = true;
-                    }
                 }
                 return Err(err);
             }
@@ -3912,10 +3972,6 @@ impl SnapFlatStaging {
             guard.runs.push(meta);
             guard.runs.sort_by_key(|r| r.seq);
             guard.runs_epoch = guard.runs_epoch.wrapping_add(1);
-            if let Some(ep) = self.stor_phys_epoch.get(shard) {
-                ep.fetch_add(1, Ordering::SeqCst);
-                phys_guard.2 = true;
-            }
             guard.runs.len()
         };
         if let Some(cap) = self.headroom_run_cap_for_runs(runs_len) {
@@ -4156,6 +4212,7 @@ impl SnapFlatStaging {
             // eviction/writeback corruption without issuing thousands of NVMe `fdatasync()`
             // barriers on doomed temporary input runs; `new_meta`'s own writing FD is
             // `sync_data()`ed before any manifest references it.
+            let _wait = Wait::ShardCompaction.start();
             let mut merged = StorageMergeIter::from_runs_for_compaction(&window, keep_tombstones)?;
 
             let old_file_ids: HashSet<u64> = window.iter().map(|r| r.file_id).collect();
@@ -4238,6 +4295,51 @@ impl SnapFlatStaging {
         lo: H256,
     ) -> Result<LiveAccountIter, SyncError> {
         self.open_account_shard_range_with_extra(shard, lo, H256::repeat_byte(0xff), 0)
+    }
+
+    /// Up to `limit` `(account_hash, storage_root)` pairs of accounts with storage in `shard`,
+    /// ascending from inclusive `from`. Fewer than `limit` means the shard is exhausted.
+    pub fn contracts_in_shard_from(
+        &self,
+        shard: usize,
+        from: H256,
+        limit: usize,
+    ) -> Result<Vec<(H256, H256)>, SyncError> {
+        self.iter_account_shard_from(shard, from)?
+            .filter_map(|entry| match entry {
+                Ok((acct, state)) => (state.storage_root != *EMPTY_TRIE_HASH)
+                    .then_some(Ok((acct, state.storage_root))),
+                Err(err) => Some(Err(err)),
+            })
+            .take(limit)
+            .collect()
+    }
+
+    /// Accounts of `expected` (ascending `(account_hash, storage_root)` pairs within `shard`) that
+    /// are missing or have another storage root.
+    pub fn accounts_with_other_root(
+        &self,
+        shard: usize,
+        expected: &[(H256, H256)],
+    ) -> Result<Vec<H256>, SyncError> {
+        let (Some(&(first, _)), Some(&(last, _))) = (expected.first(), expected.last()) else {
+            return Ok(Vec::new());
+        };
+        let mut other = Vec::new();
+        let mut expected = expected.iter().copied().peekable();
+        for entry in self.open_account_shard_range(shard, first, last)? {
+            let (acct, state) = entry?;
+            while let Some((missing, _)) = expected.next_if(|&(key, _)| key < acct) {
+                other.push(missing);
+            }
+            if let Some((_, root)) = expected.next_if(|&(key, _)| key == acct)
+                && root != state.storage_root
+            {
+                other.push(acct);
+            }
+        }
+        other.extend(expected.map(|(missing, _)| missing));
+        Ok(other)
     }
 
     fn open_account_shard_range(
@@ -5684,6 +5786,47 @@ impl SnapFlatStaging {
         Ok(())
     }
 
+    /// Prepare `byte_shards` of the top-nibble shard `shard` for EthrexDB v6 building: publish
+    /// pending overlays and bound the number of runs any of them overlaps to `ingest_run_limit`.
+    ///
+    /// Unlike [`Self::flush_and_compact_shard_for_ingest`] this may run while sibling byte-shards
+    /// are still being downloaded. Compacting storage then blocks their writer for as long as the
+    /// merge takes, so pass `MAX_RUNS_PER_SHARD`, which writers keep to, while there are any.
+    pub(crate) fn prepare_byte_shards_for_ingest(
+        &self,
+        shard: usize,
+        byte_shards: &[u8],
+        ingest_run_limit: usize,
+    ) -> Result<(), SyncError> {
+        {
+            let _io = self
+                .account_io_lock(shard)?
+                .lock()
+                .map_err(|_| SyncError::FlatStatePoisoned)?;
+            self.flush_account_overlay_locked(shard)?;
+            self.compact_account_shard_to_limit_locked(
+                shard,
+                false,
+                ingest_run_limit.min(MAX_INGEST_RUNS_PER_SHARD),
+            )?;
+            self.flush_excess_unsynced_account_fds_locked(shard)?;
+        }
+        let _io = self
+            .storage_io_lock(shard)?
+            .lock()
+            .map_err(|_| SyncError::FlatStatePoisoned)?;
+        self.flush_storage_overlay_locked(shard)?;
+        crate::sync::crash_point("during_shard_preparation");
+        for &byte_shard in byte_shards {
+            if self.overlapping_run_counts(byte_shard)?.1 > ingest_run_limit {
+                self.compact_storage_shard_to_limit_locked(shard, false, ingest_run_limit)?;
+                self.flush_excess_unsynced_storage_fds_locked(shard)?;
+                break;
+            }
+        }
+        Ok(())
+    }
+
     /// Total number of on-disk bytes currently occupied by the staging directory.
     pub fn disk_usage_bytes(&self) -> u64 {
         dir_size_bytes(&self.root_dir)
@@ -5787,6 +5930,16 @@ impl SnapFlatStaging {
 
 /// Number of single-byte prefix shards (`0x00..=0xff`) used by EthrexDB v6 streaming bulk load.
 pub const V6_SHARD_COUNT: usize = 256;
+
+/// Inclusive account-hash range covered by `byte_shard`.
+#[inline]
+fn byte_shard_key_range(byte_shard: u8) -> (H256, H256) {
+    let mut lo = H256::zero();
+    let mut hi = H256::repeat_byte(0xff);
+    lo.0[0] = byte_shard;
+    hi.0[0] = byte_shard;
+    (lo, hi)
+}
 
 /// Maximum number of pre-built or raced byte-shards that may be rebuilt in-place before
 /// [`StreamingV6BulkCoordinator::finish`] discards the staging file and opens a fresh session.
@@ -6119,13 +6272,16 @@ impl ShardedFlatStateSource for SnapStagingShardedSource<'_> {
 
 #[derive(Default)]
 struct BgV6ShardQueue {
-    /// Quiescent top-nibble shards `(weight_bytes, top_shard, byte_shards)` awaiting one-time
-    /// compaction before fanning out `byte_shards` into `ready_byte_shards`, popped heaviest-first.
+    /// Quiescent byte-shards grouped as `(weight_bytes, top_shard, byte_shards)` awaiting overlay
+    /// flush and run-count bounding before fanning out `byte_shards` into `ready_byte_shards`, popped heaviest-first.
     pending_top_shards: Vec<(u64, usize, Vec<u8>)>,
     /// Compacted byte-shards `(weight_bytes, byte_shard)` prioritized heaviest-first (LPT) so
     /// giant mega-contract byte-shards build concurrently during Bulk Storage instead of tailing
     /// solo during finalization.
     ready_byte_shards: BinaryHeap<(u64, u8)>,
+    /// Top-shard groups being prepared, whose byte-shards are about to become ready.
+    preparing: usize,
+    /// No more byte-shards will be submitted. Workers exit once everything queued is built.
     closed: bool,
 }
 
@@ -6142,6 +6298,28 @@ impl BgV6ShardQueue {
     }
 }
 
+/// Workers that join those already serving a queue.
+struct ExtraWorkers {
+    count: usize,
+    /// The run limit of the others.
+    run_limit: usize,
+}
+
+/// Marks a top-shard group taken from [`BgV6ShardQueue`] as prepared when dropped, also if the
+/// worker panics, so workers of a closed queue never wait for it forever.
+struct PreparingGuard<'a>(&'a (Mutex<BgV6ShardQueue>, Condvar));
+
+impl Drop for PreparingGuard<'_> {
+    fn drop(&mut self) {
+        let (lock, cvar) = self.0;
+        let mut queue = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        queue.preparing = queue.preparing.saturating_sub(1);
+        cvar.notify_all();
+    }
+}
+
 type BuiltShardGens = Arc<Mutex<Box<[Option<(u64, [u8; 32])>]>>>;
 
 /// Streams quiescent byte-shards (`0x00..=0xff`) from [`SnapFlatStaging`] directly into an
@@ -6153,9 +6331,10 @@ type BuiltShardGens = Arc<Mutex<Box<[Option<(u64, [u8; 32])>]>>>;
 ///   `>= 48 GiB` UTILITY hosts with `max_workers > 16` (where EthrexDB uses `4+4 = 8 MiB/worker`
 ///   -> `<= 64 MiB` aggregate EthrexDB scratch plus bounded staging reader buffers & rewind
 ///   caches), stepping down (`8 -> 4 -> 2 -> 0`) under tight FD headroom (`ulimit -n < 4096`).
-/// - **Snapshot & dirty-shard tracking:** Snapshots [`SnapFlatStaging::byte_shard_gen`] and
-///   independent account/storage physical overlay-flush epochs in strict seqlock order before &
-///   after every background build; any mutated or torn shard is rebuilt at [`Self::finish`].
+/// - **Snapshot & dirty-shard tracking:** Compares [`SnapFlatStaging::byte_shard_gen`] before and
+///   after every background build and requires that no mutation of the byte-shard was still waiting
+///   in an overlay when the build started; any mutated shard is rebuilt at [`Self::finish`].
+///   Sibling byte-shards of the same top-nibble shard may still be downloading during a build.
 ///   Authoritative staging compaction/durability/reader errors are latched separately from
 ///   disposable session errors and propagated fail-closed.
 /// - **Verification & durability boundary:** Every shard's flat and Merkle pages are verified
@@ -6190,7 +6369,10 @@ pub struct StreamingV6BulkCoordinator {
     /// Authoritative `SnapFlatStaging` compaction/durability/reader failure (MUST propagate fail-closed!).
     staging_err: Arc<Mutex<Option<SyncError>>>,
     bg_workers: usize,
-    submitted_top_shards: [bool; SHARD_COUNT],
+    /// Runs per byte-shard that background workers read without compacting first.
+    bg_run_limit: usize,
+    /// The last byte-shards were submitted and workers build them until the queue is empty.
+    draining: bool,
     submitted_byte_shards: Box<[bool]>,
     handles: Vec<std::thread::JoinHandle<()>>,
     _cycle_guard: Option<Arc<tokio::sync::OwnedRwLockReadGuard<()>>>,
@@ -6216,6 +6398,14 @@ impl Drop for StreamingV6BulkCoordinator {
         let handles = std::mem::take(&mut self.handles);
         let session = self.session.take();
         let guard = self._cycle_guard.take();
+        let staging_err = Arc::clone(&self.staging_err);
+        let log_unreported_error = move || {
+            if let Ok(mut err) = staging_err.lock()
+                && let Some(err) = err.take()
+            {
+                error!(%err, "Background v6 build could not read or write the staging area");
+            }
+        };
         // P2-3: Offload BOTH active worker join AND paused/zero-worker PageStore teardown + unlink
         // whenever a Tokio runtime is available so Drop never blocks an executor thread.
         if (!handles.is_empty() || session.is_some())
@@ -6225,6 +6415,7 @@ impl Drop for StreamingV6BulkCoordinator {
                 for handle in handles {
                     let _ = handle.join();
                 }
+                log_unreported_error();
                 drop(session);
                 drop(guard);
             });
@@ -6233,6 +6424,7 @@ impl Drop for StreamingV6BulkCoordinator {
         for handle in handles {
             let _ = handle.join();
         }
+        log_unreported_error();
         drop(session);
         drop(guard);
     }
@@ -6254,8 +6446,9 @@ impl StreamingV6BulkCoordinator {
         bg_session_err: &Arc<AtomicBool>,
         staging_err: &Arc<Mutex<Option<SyncError>>>,
         cycle_guard: &Arc<tokio::sync::OwnedRwLockReadGuard<()>>,
+        extra_workers: Option<ExtraWorkers>,
         #[cfg(all(test, feature = "ethrexdb"))] compaction_dequeued: &Arc<tokio::sync::Notify>,
-    ) -> Vec<std::thread::JoinHandle<()>> {
+    ) -> (Vec<std::thread::JoinHandle<()>>, usize) {
         let (soft_limit, open_fds) = probe_fd_limits_atomic();
         let max_workers = session.max_workers();
         // Confirmed >= 48 GiB UTILITY hosts with `max_workers > 16` (where EthrexDB selects the
@@ -6268,6 +6461,8 @@ impl StreamingV6BulkCoordinator {
             .is_some_and(|limit| limit >= BG_V6_UTILITY_8_MIN_RAM_BYTES);
         let planned_bg = if soft_limit.is_some_and(|s| s < MIN_SOFT_NOFILE_FOR_BG_V6_BUILD) {
             0
+        } else if let Some(extra) = &extra_workers {
+            extra.count
         } else if max_workers <= 8 {
             2
         } else if is_confirmed_large_utility && max_workers > 16 {
@@ -6276,7 +6471,14 @@ impl StreamingV6BulkCoordinator {
             4
         };
         let mut bg_workers = 0usize;
-        for cand in [planned_bg, 4, 2] {
+        // Reading every run a writer may leave behind takes more descriptors than reading a
+        // compacted shard, but does not need the shard writer to wait for a compaction.
+        let mut run_limit = MAX_INGEST_RUNS_PER_SHARD;
+        // Workers of one queue must agree on whether they compact a shard before reading it.
+        let least_run_limit = extra_workers
+            .as_ref()
+            .map_or(MAX_INGEST_RUNS_PER_SHARD, |extra| extra.run_limit);
+        for cand in [planned_bg, planned_bg / 2, 4, 2] {
             if cand == 0 || cand > planned_bg {
                 continue;
             }
@@ -6286,8 +6488,15 @@ impl StreamingV6BulkCoordinator {
                 FD_PROBE_SUPPORTED,
                 cand,
             );
-            if lim.is_some_and(|l| l >= MAX_INGEST_RUNS_PER_SHARD) {
+            #[cfg(all(test, feature = "ethrexdb"))]
+            let lim = lim.map(|l| l.min(staging.max_runs_by_descriptors.load(Ordering::Relaxed)));
+            if lim.is_some_and(|l| l >= least_run_limit) {
                 bg_workers = cand;
+                if extra_workers.is_some() {
+                    run_limit = least_run_limit;
+                } else if lim.is_some_and(|l| l >= MAX_RUNS_PER_SHARD) {
+                    run_limit = MAX_RUNS_PER_SHARD;
+                }
                 break;
             }
         }
@@ -6331,12 +6540,13 @@ impl StreamingV6BulkCoordinator {
                             // their byte-shards enter the global LPT max-heap before workers grab
                             // smaller byte-shards from an earlier top-shard.
                             if let Some((top_shard, bytes)) = q.pop_heaviest_pending_top_shard() {
+                                q.preparing = q.preparing.saturating_add(1);
                                 break Some(Ok((top_shard, bytes)));
                             }
                             if let Some((_weight, byte_shard)) = q.ready_byte_shards.pop() {
                                 break Some(Err(byte_shard));
                             }
-                            if q.closed {
+                            if q.closed && q.preparing == 0 {
                                 break None;
                             }
                             let Ok(next_q) = cvar.wait(q) else {
@@ -6350,11 +6560,13 @@ impl StreamingV6BulkCoordinator {
                     };
                     match job {
                         Ok((top_shard, byte_shards)) => {
+                            let _preparing = PreparingGuard(&w_work);
                             #[cfg(all(test, feature = "ethrexdb"))]
                             w_compaction_dequeued.notify_waiters();
-                            if let Err(err) = w_staging.flush_and_compact_shard_for_ingest(
+                            if let Err(err) = w_staging.prepare_byte_shards_for_ingest(
                                 top_shard,
-                                MAX_INGEST_RUNS_PER_SHARD,
+                                &byte_shards,
+                                run_limit,
                             ) {
                                 // P1-3: Authoritative staging compaction/durability errors MUST
                                 // ALWAYS be latched (even during cancel) and propagated fail-closed
@@ -6393,22 +6605,14 @@ impl StreamingV6BulkCoordinator {
                             }
                         }
                         Err(byte_shard) => {
-                            let top_shard = usize::from(byte_shard >> 4);
-                            // P2-1: Strict seqlock sampling order:
-                            //   Before: logical gen -> acct_ep & stor_ep (both even) -> empty overlays
-                            //   After:  empty overlays -> acct_ep & stor_ep -> logical gen
+                            // Sample the generation BEFORE checking overlays (see
+                            // `byte_shard_has_pending_overlay`). Writes to sibling byte-shards may
+                            // continue throughout the build and do not affect either check.
                             let gen_before = w_staging.byte_shard_gen(byte_shard);
-                            let acct_ep_before = w_staging.acct_phys_epoch(top_shard);
-                            let stor_ep_before = w_staging.stor_phys_epoch(top_shard);
-                            if !acct_ep_before.is_multiple_of(2)
-                                || !stor_ep_before.is_multiple_of(2)
-                                || w_staging.top_shard_has_pending_overlay(top_shard)
-                            {
+                            if w_staging.byte_shard_has_pending_overlay(byte_shard) {
                                 debug!(
                                     byte_shard,
-                                    acct_ep_before,
-                                    stor_ep_before,
-                                    "Skipping background v6 byte-shard build during overlay transition"
+                                    "Skipping background v6 byte-shard build with pending overlay entries"
                                 );
                                 continue;
                             }
@@ -6425,14 +6629,8 @@ impl StreamingV6BulkCoordinator {
                             };
                             let build_res =
                                 w_session.build_and_verify_shard(usize::from(byte_shard), &source);
-                            let overlay_after = w_staging.top_shard_has_pending_overlay(top_shard);
-                            let acct_ep_after = w_staging.acct_phys_epoch(top_shard);
-                            let stor_ep_after = w_staging.stor_phys_epoch(top_shard);
-                            let gen_after = w_staging.byte_shard_gen(byte_shard);
-                            let snapshot_stable = !overlay_after
-                                && acct_ep_after == acct_ep_before
-                                && stor_ep_after == stor_ep_before
-                                && gen_after == gen_before;
+                            let snapshot_stable =
+                                w_staging.byte_shard_gen(byte_shard) == gen_before;
                             match build_res {
                                 Ok(()) => {
                                     // P1-4: A completed shard with a strictly stable snapshot is
@@ -6507,7 +6705,7 @@ impl StreamingV6BulkCoordinator {
                 }
             }
         }
-        handles
+        (handles, run_limit)
     }
 
     /// Open a streaming EthrexDB v6 bulk session for `pivot_state_root` and spawn bounded
@@ -6540,7 +6738,7 @@ impl StreamingV6BulkCoordinator {
         #[cfg(all(test, feature = "ethrexdb"))]
         let compaction_dequeued = Arc::new(tokio::sync::Notify::new());
 
-        let handles = Self::spawn_bg_workers_for(
+        let (handles, bg_run_limit) = Self::spawn_bg_workers_for(
             &store,
             &staging,
             &session,
@@ -6554,6 +6752,7 @@ impl StreamingV6BulkCoordinator {
             &bg_session_err,
             &staging_err,
             &cycle_guard,
+            None,
             #[cfg(all(test, feature = "ethrexdb"))]
             &compaction_dequeued,
         );
@@ -6579,7 +6778,8 @@ impl StreamingV6BulkCoordinator {
             bg_session_err,
             staging_err,
             bg_workers: actual_bg_workers,
-            submitted_top_shards: [false; SHARD_COUNT],
+            bg_run_limit,
+            draining: false,
             submitted_byte_shards: vec![false; V6_SHARD_COUNT].into_boxed_slice(),
             handles,
             _cycle_guard: Some(cycle_guard),
@@ -6614,7 +6814,8 @@ impl StreamingV6BulkCoordinator {
             bg_session_err: Arc::new(AtomicBool::new(false)),
             staging_err: Arc::new(Mutex::new(None)),
             bg_workers: 0,
-            submitted_top_shards: [false; SHARD_COUNT],
+            bg_run_limit: MAX_INGEST_RUNS_PER_SHARD,
+            draining: false,
             submitted_byte_shards: vec![false; V6_SHARD_COUNT].into_boxed_slice(),
             handles: Vec::new(),
             _cycle_guard: None,
@@ -6633,6 +6834,14 @@ impl StreamingV6BulkCoordinator {
         self.pivot_state_root
     }
 
+    /// Whether byte-shards can be built while siblings in their top-nibble shard are still being
+    /// written, without making the shard writer wait for a compaction. If not, submit byte-shards
+    /// only once their whole top-nibble shard is quiescent.
+    #[inline]
+    pub fn builds_beside_writers(&self) -> bool {
+        self.bg_run_limit >= MAX_RUNS_PER_SHARD
+    }
+
     #[inline]
     pub fn is_background_active(&self) -> bool {
         self.bg_workers > 0
@@ -6641,10 +6850,11 @@ impl StreamingV6BulkCoordinator {
             && self.staging_err.lock().is_ok_and(|slot| slot.is_none())
     }
 
+    /// Returns `true` if `byte_shard` is already queued, building or built for this pivot.
     #[inline]
-    pub fn is_top_shard_submitted(&self, top_shard: usize) -> bool {
-        self.submitted_top_shards
-            .get(top_shard)
+    pub fn is_byte_shard_submitted(&self, byte_shard: u8) -> bool {
+        self.submitted_byte_shards
+            .get(usize::from(byte_shard))
             .copied()
             .unwrap_or(true)
     }
@@ -6744,21 +6954,8 @@ impl StreamingV6BulkCoordinator {
             return Ok(());
         }
         if let Ok(gens) = self.built_gens.lock() {
-            for top in 0..SHARD_COUNT {
-                let mut all_built = true;
-                for off in 0..16 {
-                    let idx = top.saturating_mul(16).saturating_add(off);
-                    let built = gens.get(idx).and_then(|g| *g).is_some();
-                    if let Some(slot) = self.submitted_byte_shards.get_mut(idx) {
-                        *slot = built;
-                    }
-                    if !built {
-                        all_built = false;
-                    }
-                }
-                if let Some(top_slot) = self.submitted_top_shards.get_mut(top) {
-                    *top_slot = all_built;
-                }
+            for (slot, built) in self.submitted_byte_shards.iter_mut().zip(gens.iter()) {
+                *slot = built.is_some();
             }
         }
         self.cancel.store(false, Ordering::Release);
@@ -6768,10 +6965,11 @@ impl StreamingV6BulkCoordinator {
             if let Ok(mut q) = lock.lock() {
                 q.pending_top_shards.clear();
                 q.ready_byte_shards.clear();
+                q.preparing = 0;
                 q.closed = false;
             }
         }
-        let handles = Self::spawn_bg_workers_for(
+        let (handles, bg_run_limit) = Self::spawn_bg_workers_for(
             &self.store,
             &self.staging,
             &session,
@@ -6785,10 +6983,12 @@ impl StreamingV6BulkCoordinator {
             &self.bg_session_err,
             &self.staging_err,
             &cycle_guard,
+            None,
             #[cfg(all(test, feature = "ethrexdb"))]
             &self.compaction_dequeued,
         );
         self.bg_workers = handles.len();
+        self.bg_run_limit = bg_run_limit;
         self.handles = handles;
         self._cycle_guard = Some(cycle_guard);
         Ok(())
@@ -6845,24 +7045,85 @@ impl StreamingV6BulkCoordinator {
             })
             .await;
         }
+        self.draining = false;
         self.bg_workers = 0;
         let _ = self._cycle_guard.take();
         self.take_staging_error()
     }
 
-    /// Enqueue quiescent `byte_shards` belonging to `top_shard` (`0..16`) for one-time compaction
-    /// and background `build_and_verify_shard`. Returns `true` if queued.
-    pub fn submit_quiescent_top_shard(&mut self, top_shard: usize, byte_shards: Vec<u8>) -> bool {
+    /// Build `byte_shards` and everything still queued with as many workers as [`Self::finish`]
+    /// would use, and return at once. For use after the last storage slot has arrived: healing and
+    /// bytecodes can go on meanwhile, and a byte-shard they change is rebuilt by [`Self::finish`],
+    /// which first waits for the workers.
+    ///
+    /// Workers keep the cycle barrier's read guard until they exit. The coordinator gives up its
+    /// own, so a queued exclusive waiter is only ever held up by work that does not wait for it.
+    ///
+    /// Returns `false` and does nothing if there are no workers, and then still has the guard.
+    #[must_use]
+    pub fn build_rest_in_background(&mut self, byte_shards: &[u8]) -> bool {
+        if !self.is_background_active() || self._cycle_guard.is_none() {
+            return false;
+        }
+        for top_shard in 0..SHARD_COUNT {
+            let ready = byte_shards
+                .iter()
+                .copied()
+                .filter(|b| usize::from(b >> 4) == top_shard)
+                .collect();
+            self.submit_quiescent_byte_shards(top_shard, ready);
+        }
+        let (Some(session), Some(cycle_guard)) = (self.session.as_ref(), self._cycle_guard.take())
+        else {
+            return false;
+        };
+        let extra_workers = session.max_workers().saturating_sub(self.handles.len());
+        let (extra, _) = Self::spawn_bg_workers_for(
+            &self.store,
+            &self.staging,
+            session,
+            &self.work,
+            &self.built_gens,
+            &self.bg_built_count,
+            &self.bg_failed_attempts,
+            &self.bg_abandoned_builds,
+            &self.cancel,
+            &self.hard_cancel,
+            &self.bg_session_err,
+            &self.staging_err,
+            &cycle_guard,
+            Some(ExtraWorkers {
+                count: extra_workers,
+                run_limit: self.bg_run_limit,
+            }),
+            #[cfg(all(test, feature = "ethrexdb"))]
+            &self.compaction_dequeued,
+        );
+        self.handles.extend(extra);
+        self.bg_workers = self.handles.len();
+        self.draining = true;
+        let (lock, cvar) = &*self.work;
+        if let Ok(mut q) = lock.lock() {
+            q.closed = true;
+            cvar.notify_all();
+        }
+        true
+    }
+
+    /// Whether [`Self::build_rest_in_background`] was called and no pause or resume since.
+    #[inline]
+    pub fn is_draining(&self) -> bool {
+        self.draining
+    }
+
+    /// Enqueue quiescent `byte_shards` belonging to `top_shard` (`0..16`) for background
+    /// `build_and_verify_shard`. May be called repeatedly for one `top_shard` as more of its
+    /// byte-shards become quiescent; already submitted ones are ignored. Returns `true` if any
+    /// byte-shard was queued.
+    pub fn submit_quiescent_byte_shards(&mut self, top_shard: usize, byte_shards: Vec<u8>) -> bool {
         if !self.is_background_active() {
             return false;
         }
-        let Some(top_slot) = self.submitted_top_shards.get_mut(top_shard) else {
-            return false;
-        };
-        if *top_slot {
-            return false;
-        }
-        *top_slot = true;
         let mut filtered = Vec::with_capacity(byte_shards.len());
         for b in byte_shards {
             if usize::from(b >> 4) != top_shard {
@@ -6901,6 +7162,10 @@ impl StreamingV6BulkCoordinator {
                 cvar.notify_all();
             }
         }
+        self.join_bg_workers();
+    }
+
+    fn join_bg_workers(&mut self) {
         for handle in self.handles.drain(..) {
             if handle.join().is_err() {
                 tracing::error!("Background v6 shard worker thread panicked");
@@ -6922,11 +7187,25 @@ impl StreamingV6BulkCoordinator {
 
     /// Offload [`Self::abort`] onto `spawn_blocking` so Tokio workers never block waiting for an
     /// in-flight background shard build to finish on pivot rotation or cancel.
-    pub async fn abort_async(mut self) {
-        let _ = tokio::task::spawn_blocking(move || {
+    ///
+    /// The staging area outlives the session, so a failure to read or write it that a worker ran
+    /// into is returned even though the session is given up.
+    pub async fn abort_async(mut self) -> Result<(), SyncError> {
+        tokio::task::spawn_blocking(move || {
             self.abort();
+            self.take_staging_error()
         })
-        .await;
+        .await?
+    }
+
+    /// Where workers record the first failure of the staging area they run into.
+    pub(crate) fn staging_error(&self) -> Arc<Mutex<Option<SyncError>>> {
+        Arc::clone(&self.staging_err)
+    }
+
+    /// The first failure of the staging area a worker has run into so far, if any.
+    pub fn check_staging(&self) -> Result<(), SyncError> {
+        self.take_staging_error()
     }
 
     /// Stop background workers, compact any remaining uncompacted shards, rebuild ONLY unbuilt or
@@ -6985,10 +7264,15 @@ impl StreamingV6BulkCoordinator {
     > {
         let total_t0 = Instant::now();
         // Step 1: Stop background workers immediately so remaining shards burst at full
-        // `max_workers` (32 on UTILITY / 8 on SIGMA) rather than draining at 2–4 threads,
+        // `max_workers` (32 on UTILITY / 8 on SIGMA) rather than draining at 2–4 threads (or wait
+        // for them if they already are that many, see `build_rest_in_background`),
         // and propagate any authoritative staging compaction/durability/reader error fail-closed.
         let drain_t0 = Instant::now();
-        self.stop_and_join_bg_workers();
+        if self.draining {
+            self.join_bg_workers();
+        } else {
+            self.stop_and_join_bg_workers();
+        }
         self.take_staging_error()?;
         let drain_ms = u64::try_from(drain_t0.elapsed().as_millis()).unwrap_or(u64::MAX);
 
@@ -7006,8 +7290,8 @@ impl StreamingV6BulkCoordinator {
                 .map_err(SyncError::Store)?,
         };
 
-        // Step 3: Flush overlays, drain retained unsynced FDs, and compact all 16 top-nibble
-        // shards to live FD headroom sized for actual `session.max_workers()` (P1-4).
+        // Step 3: Flush overlays, drain retained unsynced FDs, and size the per-shard run limit to
+        // live FD headroom for actual `session.max_workers()` (P1-4).
         let compact_t0 = Instant::now();
         self.staging.flush_all_overlays()?;
         {
@@ -7032,21 +7316,6 @@ impl StreamingV6BulkCoordinator {
                  (soft_limit={soft_limit:?}, open_fds={open_fds:?}, planned_workers={planned_workers}); raise `ulimit -n` (recommended >= 65536)"
             )))
         })?;
-        let compact_shard = |shard: usize| -> Result<(), SyncError> {
-            self.staging
-                .flush_and_compact_shard_for_ingest(shard, ingest_run_limit)
-        };
-        if ingest_run_limit >= MAX_INGEST_RUNS_PER_SHARD {
-            (0..SHARD_COUNT)
-                .into_par_iter()
-                .try_for_each(compact_shard)?;
-        } else {
-            for shard in 0..SHARD_COUNT {
-                compact_shard(shard)?;
-            }
-        }
-        let compact_ms = u64::try_from(compact_t0.elapsed().as_millis()).unwrap_or(u64::MAX);
-
         // Step 4: Classify clean pre-built, dirty-rebuilt, and unbuilt byte-shards via exact
         // `byte_shard_gen`, and enforce shard-count, abandoned-build, and unconditional physical
         // staging-file bloat guards (P1-4).
@@ -7126,6 +7395,36 @@ impl StreamingV6BulkCoordinator {
             dirty_rebuilt_count = 0;
             remaining_shards = (0..V6_SHARD_COUNT).collect();
         }
+
+        // Bound open runs only for byte-shards that still have to be built. Shards whose
+        // byte-shards were all pre-built are not read again and need no compaction.
+        let mut remaining_by_top: [Vec<u8>; SHARD_COUNT] = Default::default();
+        for &shard_idx in &remaining_shards {
+            if let Ok(b) = u8::try_from(shard_idx)
+                && let Some(bytes) = remaining_by_top.get_mut(usize::from(b >> 4))
+            {
+                bytes.push(b);
+            }
+        }
+        let prepare_shard = |(shard, bytes): (usize, &Vec<u8>)| -> Result<(), SyncError> {
+            if bytes.is_empty() {
+                return Ok(());
+            }
+            self.staging
+                .prepare_byte_shards_for_ingest(shard, bytes, ingest_run_limit)
+        };
+        if ingest_run_limit >= MAX_INGEST_RUNS_PER_SHARD {
+            remaining_by_top
+                .par_iter()
+                .enumerate()
+                .try_for_each(prepare_shard)?;
+        } else {
+            remaining_by_top
+                .iter()
+                .enumerate()
+                .try_for_each(prepare_shard)?;
+        }
+        let compact_ms = u64::try_from(compact_t0.elapsed().as_millis()).unwrap_or(u64::MAX);
 
         let staging_id = self.staging.instance_id();
         let store_token = self.store.backend_instance_token();
@@ -7220,13 +7519,14 @@ impl StreamingV6BulkCoordinator {
             0
         } else {
             let (post_soft, post_open) = probe_fd_limits_atomic();
-            let fds_per_worker = u64::try_from(
-                self.staging
-                    .max_combined_runs_in_any_shard()
-                    .saturating_add(2),
-            )
-            .unwrap_or(64)
-            .max(1);
+            let mut max_open_runs = 0usize;
+            for &b in remaining_by_top.iter().flatten() {
+                let (accounts, storage) = self.staging.overlapping_run_counts(b)?;
+                max_open_runs = max_open_runs.max(accounts.saturating_add(storage));
+            }
+            let fds_per_worker = u64::try_from(max_open_runs.max(1).saturating_add(2))
+                .unwrap_or(64)
+                .max(1);
             let fd_capped_workers = match (post_soft, post_open) {
                 (Some(soft), Some(open)) => {
                     const BURST_FD_RESERVE: u64 = 4_096 + 256;
@@ -9368,23 +9668,6 @@ impl ActiveShardCursor {
         overlay_known_empty: bool,
         range_filter: Option<(H256, H256)>,
     ) -> Result<Self, StoreError> {
-        let metas: Vec<StorageRunMeta> = {
-            let guard = staging
-                .storage_shards
-                .get(shard)
-                .ok_or_else(|| store_io_err("invalid storage shard index"))?
-                .read()
-                .map_err(|_| store_io_err("storage shard lock poisoned"))?;
-            guard
-                .runs
-                .iter()
-                .filter(|meta| {
-                    range_filter
-                        .is_none_or(|(lo, hi)| !(meta.max_account < lo || meta.min_account > hi))
-                })
-                .cloned()
-                .collect()
-        };
         let account_runs_in_shard = {
             let guard = staging
                 .account_shards
@@ -9400,14 +9683,36 @@ impl ActiveShardCursor {
                 })
                 .count()
         };
-        let read_buf_cap = bulk_storage_read_buf_capacity_for_runs(
-            metas.len().saturating_add(account_runs_in_shard),
-        );
-        let mut runs = Vec::with_capacity(metas.len());
         let start_account = range_filter.map(|(lo, _)| lo);
-        for meta in metas {
-            runs.push(OpenStorageRun::open_at(meta, start_account, read_buf_cap)?);
-        }
+        // Open every file while holding the shard lock: writers of sibling byte-shards may compact
+        // concurrently, and compaction unlinks its inputs once they leave `runs`.
+        let runs = {
+            let guard = staging
+                .storage_shards
+                .get(shard)
+                .ok_or_else(|| store_io_err("invalid storage shard index"))?
+                .read()
+                .map_err(|_| store_io_err("storage shard lock poisoned"))?;
+            let metas: Vec<&StorageRunMeta> = guard
+                .runs
+                .iter()
+                .filter(|meta| {
+                    range_filter
+                        .is_none_or(|(lo, hi)| !(meta.max_account < lo || meta.min_account > hi))
+                })
+                .collect();
+            let read_buf_cap = bulk_storage_read_buf_capacity_for_runs(
+                metas.len().saturating_add(account_runs_in_shard),
+            );
+            let mut runs = Vec::with_capacity(metas.len());
+            for meta in metas {
+                let mut meta = meta.clone();
+                // Do not extend the lifetime of the writer's descriptor for the whole build.
+                meta.pending_sync_file = None;
+                runs.push(OpenStorageRun::open_at(meta, start_account, read_buf_cap)?);
+            }
+            runs
+        };
         let min_next_account = runs
             .iter()
             .filter_map(|r| r.peeked.map(|(a, _, _)| a))
@@ -12269,6 +12574,47 @@ mod tests {
     use ethrex_common::utils::keccak;
     use ethrex_trie::Trie;
 
+    /// A builder may fail, or find a file missing, while a manifest is being written.
+    #[test]
+    fn a_manifest_replaces_the_last_one_only_if_the_staging_area_is_usable() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("staging");
+        let staging = SnapFlatStaging::open_fresh(root.clone()).unwrap();
+        let account = |byte| (H256::repeat_byte(byte), make_account(1, 1));
+        let roots = VerifiedStorageRoots::default();
+        let manifest = || std::fs::read(root.join("manifest.bin")).unwrap();
+        let commit = |pivot, usable: fn() -> Result<(), SyncError>| {
+            let (genesis, root) = (H256::zero(), H256::zero());
+            staging.commit_manifest_if(genesis, true, pivot, H256::zero(), root, &roots, usable)
+        };
+        staging.write_account_batch(0, vec![account(0x01)]).unwrap();
+        commit(1, || Ok(())).unwrap();
+        let first = manifest();
+
+        staging.write_account_batch(0, vec![account(0x02)]).unwrap();
+        assert!(commit(2, || Err(SyncError::FlatStatePoisoned)).is_err());
+        assert_eq!(manifest(), first);
+
+        // Its open descriptor can still be synced.
+        staging.write_account_batch(1, vec![account(0x11)]).unwrap();
+        let run = staging.account_shards[1].read().unwrap().runs[0]
+            .path
+            .clone();
+        std::fs::remove_file(run).unwrap();
+        assert!(commit(3, || Ok(())).is_err());
+        assert_eq!(manifest(), first);
+    }
+
+    /// Linux forgets a failed writeback once it was reported to a descriptor.
+    #[test]
+    fn a_file_that_failed_to_sync_never_counts_as_synced() {
+        let file = PendingSyncFile::new_unleased(tempfile::tempfile().unwrap());
+        file.sync_data().unwrap();
+        let failed = file.sync_with(|_| Err(std::io::Error::other("writeback")));
+        assert!(failed.is_err());
+        assert!(file.sync_data().is_err());
+    }
+
     fn make_account(nonce: u64, balance: u64) -> AccountState {
         AccountState {
             nonce,
@@ -12540,6 +12886,128 @@ mod tests {
             resumed_after_loss.is_none(),
             "missing committed segment must invalidate manifest instead of restoring stale verified roots"
         );
+    }
+
+    /// Kill a separate process with uncommitted runs still open. Recovery must use the
+    /// committed pivot and its exact verified set even after a sibling compaction or clear.
+    #[cfg(unix)]
+    #[test]
+    fn snap_overlap_sigkill_recovers_committed_generation() {
+        use std::io::{BufRead, Write};
+        use std::os::unix::process::ExitStatusExt;
+        use std::process::{Command, Stdio};
+
+        const CHILD_DIR: &str = "ETHREX_SNAP_OVERLAP_CRASH_DIR";
+        const PHASE: &str = "ETHREX_SNAP_OVERLAP_CRASH_PHASE";
+        let genesis = keccak(b"genesis");
+        let pivot = keccak(b"committed pivot");
+        let base = H256::repeat_byte(0x21);
+        let sibling = H256::repeat_byte(0x22);
+        let slot = keccak(b"slot");
+        let shard = shard_for_account(base);
+
+        if let Some(path) = std::env::var_os(CHILD_DIR) {
+            let phase = std::env::var(PHASE).expect("phase");
+            let (st, progress) =
+                SnapFlatStaging::open_or_resume(path.into(), genesis).expect("open");
+            assert!(progress.is_some());
+            let stop = |point: &str| {
+                if phase == point {
+                    println!("READY_FOR_KILL");
+                    std::io::stdout().flush().expect("flush marker");
+                    std::thread::sleep(std::time::Duration::from_secs(30));
+                    panic!("parent failed to kill child");
+                }
+            };
+            st.upsert_account(sibling, make_account(2, 2))
+                .expect("rotated account");
+            st.flush_all_overlays().expect("publish account");
+            stop("rotated");
+            st.write_storage_batch(shard, vec![(sibling, slot, U256::from(2))])
+                .expect("speculative slots");
+            stop("published");
+            let (lo, hi) = byte_shard_key_range(base.0[0]);
+            let _reader =
+                ActiveShardCursor::open(&st, shard, true, Some((lo, hi))).expect("pin v6 inputs");
+            st.compact_storage_shard_to_run_limit(shard, 1)
+                .expect("compact siblings");
+            assert!(
+                !st.retired_committed_files
+                    .lock()
+                    .expect("retired")
+                    .is_empty()
+            );
+            stop("compacted");
+            st.clear_accounts_storage_for_replacement_batch(shard, &[sibling])
+                .expect("clear mismatch");
+            stop("cleared");
+            panic!("unknown crash phase");
+        }
+
+        for phase in ["rotated", "published", "compacted", "cleared"] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join("stage");
+            let st = SnapFlatStaging::open_fresh(path.clone()).expect("fresh");
+            st.write_storage_batch(shard, vec![(base, slot, U256::one())])
+                .expect("base slots");
+            let storage_root = st
+                .build_storage_hash_index(base, 2)
+                .expect("storage root")
+                .0;
+            let mut account = make_account(1, 1);
+            account.storage_root = storage_root;
+            st.write_account_batch(shard, vec![(base, account)])
+                .expect("base account");
+            let root = st.build_account_hash_index(2).expect("root").0;
+            let mut verified = VerifiedStorageRoots::new();
+            verified.insert_no_prev(base, storage_root);
+            st.commit_manifest(genesis, true, 10, pivot, root, &verified)
+                .expect("checkpoint");
+            drop(st);
+
+            let mut child = Command::new(std::env::current_exe().expect("test binary"))
+                .args([
+                    "--exact",
+                    "sync::flat_staging::tests::snap_overlap_sigkill_recovers_committed_generation",
+                    "--nocapture",
+                ])
+                .env(CHILD_DIR, &path)
+                .env(PHASE, phase)
+                .stdout(Stdio::piped())
+                .spawn()
+                .expect("spawn child");
+            let stdout = child.stdout.take().expect("stdout");
+            let ready = BufReader::new(stdout)
+                .lines()
+                .map_while(Result::ok)
+                .any(|line| line.contains("READY_FOR_KILL"));
+            if ready {
+                child.kill().expect("SIGKILL");
+            }
+            let status = child.wait().expect("reap child");
+            assert!(ready && status.signal() == Some(9), "{phase}: {status}");
+            let (st, progress) = SnapFlatStaging::open_or_resume(path, genesis).expect("resume");
+            let progress = progress.expect("committed generation");
+            assert_eq!(progress.pivot_hash, pivot);
+            assert_eq!(progress.pivot_state_root, root);
+            assert_eq!(progress.verified_storage_roots.len(), 1);
+            assert_eq!(
+                progress.verified_storage_roots.get(&base),
+                Some(storage_root)
+            );
+            assert_eq!(
+                st.build_storage_hash_index(base, 2).expect("base").0,
+                storage_root
+            );
+            assert_eq!(
+                st.build_storage_hash_index(sibling, 2).expect("sibling").0,
+                *EMPTY_TRIE_HASH
+            );
+            assert_eq!(
+                st.build_account_hash_index(2).expect("recovered state").0,
+                root
+            );
+        }
     }
 
     /// P1-1 + P1-3 regression test:
@@ -15228,5 +15696,37 @@ mod tests {
             top2[0x0a],
             top2[0x00]
         );
+    }
+
+    #[test]
+    fn pending_overlay_check_ignores_sibling_byte_shards() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = SnapFlatStaging::open_fresh(dir.path().join("staging")).unwrap();
+        let mut key = [0x11u8; 32];
+        key[0] = 0x25;
+        let acct = H256::from(key);
+        let slot = H256::repeat_byte(0x77);
+
+        assert!(!st.byte_shard_has_pending_overlay(0x25));
+        st.upsert_slot(acct, slot, U256::one()).unwrap();
+        assert!(st.byte_shard_has_pending_overlay(0x25));
+        assert!(!st.byte_shard_has_pending_overlay(0x24));
+        assert!(!st.byte_shard_has_pending_overlay(0x26));
+
+        // Entries taken by an in-flight storage flush are still pending until published.
+        {
+            let mut guard = st.storage_shards[2].write().unwrap();
+            let taken: Vec<_> = std::mem::take(&mut guard.overlay).into_iter().collect();
+            guard.flushing_overlay = Some(Arc::new(taken));
+        }
+        assert!(st.byte_shard_has_pending_overlay(0x25));
+        assert!(!st.byte_shard_has_pending_overlay(0x26));
+        st.storage_shards[2].write().unwrap().flushing_overlay = None;
+        assert!(!st.byte_shard_has_pending_overlay(0x25));
+
+        // An account flush does not expose its entries, so it blocks the whole top-nibble shard.
+        st.acct_phys_epoch[2].fetch_add(1, Ordering::SeqCst);
+        assert!(st.byte_shard_has_pending_overlay(0x26));
+        assert!(!st.byte_shard_has_pending_overlay(0x36));
     }
 }
