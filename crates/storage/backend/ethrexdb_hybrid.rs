@@ -14774,7 +14774,38 @@ impl<H: ChainHistoryStore> StorageBackend for EthrexDbHybridBackend<H> {
         if let Some(slab) = existing_store.code_slab() {
             slab.scrub_all().map_err(map_db_err)?;
         }
-        Ok(())
+        // A structurally valid slab can still lack code referenced by a live account.
+        // Read through the normal fallback for contracts stored in chain history.
+        let snapshot = existing_store
+            .database()
+            .begin_read(At::Head)
+            .map_err(map_db_err)?;
+        let view = self.begin_read()?;
+        let mut failure = None;
+        snapshot
+            .visit_live_accounts(|account, state| {
+                if state.code_hash != ethrexdb::EMPTY_KECCAK_HASH && failure.is_none() {
+                    let hash = ethrex_common::H256(state.code_hash.0);
+                    failure = (|| {
+                        let raw = view.get(ACCOUNT_CODES, hash.as_bytes())?.ok_or_else(|| {
+                            StoreError::Custom(format!(
+                                "account {account:?} missing code {hash:#x}"
+                            ))
+                        })?;
+                        let code = crate::store::decode_code_slice(&hash, &raw)?;
+                        if ethrex_crypto::keccak::keccak_hash(code.code()) != hash.0 {
+                            return Err(StoreError::Custom(format!(
+                                "invalid bytecode for {hash:#x}"
+                            )));
+                        }
+                        Ok(())
+                    })()
+                    .err();
+                }
+                Ok(())
+            })
+            .map_err(map_db_err)?;
+        failure.map_or(Ok(()), Err)
     }
 
     fn rollback_pending_pivot_installation(&self) -> Result<(), StoreError> {

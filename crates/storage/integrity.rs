@@ -448,6 +448,9 @@ fn check_backend(
                 "EthrexDB verification disagrees with durable head".into(),
             ));
         }
+        if opts.trie || opts.flat {
+            backend.scrub_code_slab_on_disk()?;
+        }
         Some(durable)
     } else {
         None
