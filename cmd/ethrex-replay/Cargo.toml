@@ -1,0 +1,30 @@
+[package]
+name = "ethrex-replay"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+documentation.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "ethrex-replay"
+path = "./main.rs"
+
+[dependencies]
+ethrex-replay-core = { path = "../../crates/replay" }
+
+clap.workspace = true
+tikv-jemallocator = { version = "0.6.0", optional = true }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[features]
+risc0 = ["ethrex-replay-core/risc0"]
+sp1 = ["ethrex-replay-core/sp1"]
+zisk = ["ethrex-replay-core/zisk"]
+gpu = ["ethrex-replay-core/gpu"]
+l2 = ["ethrex-replay-core/l2"]
+ci = ["ethrex-replay-core/ci"]
+profiling = ["ethrex-replay-core/profiling"]
+jemalloc = ["dep:tikv-jemallocator"]
